@@ -3177,6 +3177,7 @@ def derive_offload_namespace(
     offloaded_group_ids: tuple[int, ...] | None = None,
     skip_draft_kv: bool = False,
     staged_rows: bool = False,
+    hash_block_size: int | None = None,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -3256,6 +3257,10 @@ def derive_offload_namespace(
                 material_fields += ("tpu-raiden-offload-ns6-wide-dma",)
             if envs.TPU_RAIDEN_STAGING_CONTIGUOUS_LEFTOVER_DMA:
                 material_fields += ("tpu-raiden-offload-ns6-contig-leftover-dma",)
+    if hash_block_size is not None:
+        # Fine-grained DCP request hashing chains per `hash_block_size` tokens
+        # rather than per logical block, producing distinct chunk hashes.
+        material_fields += ("tpu-raiden-offload-ns8-hash-unit", hash_block_size)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -4563,6 +4568,12 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             offloaded_group_ids=tuple(group.group_id for group in config.groups),
             skip_draft_kv=self.skip_draft_kv or self.draft_kv_swa_cap,
             staged_rows=self.staging_blocks > 0,
+            hash_block_size=(
+                config.cache.tokens_per_hash
+                if len(config.groups) == 1
+                and config.cache.tokens_per_hash != self.logical_block_tokens
+                else None
+            ),
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.

@@ -1519,3 +1519,371 @@ def test_stage3_producer_prompt_minus_one_boundary_and_decode_sliding_window():
     assert not hbm_d.is_pinned(d_blocks_init[4])
     assert not hbm_d.is_pinned(d_blocks_init[5])
     assert hbm_d.is_pinned(kv_d.get_blocks("d-long").blocks[0][6].block_id)
+
+
+class _CowFakeKVCacheManager(_FakeKVCacheManager):
+    """Extends _FakeKVCacheManager to simulate FullAttentionManager CoW on
+    sub-block partial local prefix hits."""
+
+    def allocate_slots(
+        self,
+        request,
+        num_new_tokens: int,
+        num_new_computed_tokens: int = 0,
+        new_computed_blocks=None,
+        num_lookahead_tokens: int = 0,
+        num_external_computed_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+        num_encoder_tokens: int = 0,
+        full_sequence_must_fit: bool = False,
+        reserved_blocks: int = 0,
+        has_scheduled_reqs: bool = True,
+        skip_zeroing_group_ids=(),
+    ):
+        cur = self.req_blocks.setdefault(request.request_id, [])
+        partial = (
+            new_computed_blocks is not None
+            and not cur
+            and num_new_computed_tokens % 1024 != 0
+            and len(new_computed_blocks.blocks[0])
+            == num_new_computed_tokens // 1024 + 1
+        )
+        if new_computed_blocks is not None and not cur:
+            for b in new_computed_blocks.blocks[0]:
+                b.ref_cnt += 1
+                cur.append(b)
+        fresh: list[_FakeBlock] = []
+        if partial:
+            cow_blk = self.block_pool.get_new_blocks(1)[0]
+            cur[-1] = cow_blk
+            fresh.append(cow_blk)
+        total_tokens = (
+            int(request.num_computed_tokens)
+            + int(num_new_computed_tokens)
+            + int(num_external_computed_tokens)
+            + int(num_new_tokens)
+            + int(num_lookahead_tokens)
+        )
+        need_blocks = max(0, (total_tokens + 1023) // 1024 - len(cur))
+        extra = self.block_pool.get_new_blocks(need_blocks)
+        cur.extend(extra)
+        fresh.extend(extra)
+        return _FakeBlocks(fresh)
+
+
+def test_compact_draft_hbm_partial_hit_cow_alloc_and_source_pin():
+    """Partial-hit CoW inside the active SWA window must:
+    1. Count the CoW dst block in both needed_slots and n_alloc_blocks so
+       can_satisfy_alloc fails closed at the exact 1-slot boundary.
+    2. Pin the CoW src block's draft slot for the step so allocating dst with
+       zero free slots cannot evict src even when src sits at the LRU head.
+    3. Allocate a fresh draft slot for dst and clear dst from missing_block_ids.
+    4. Leave a CoW block strictly before first_swa slotless without failing."""
+    # Sub-test 1: exact 1-slot boundary on both needed_slots and n_alloc_blocks.
+    # Capacity = 7 slots. Request A (5 blocks) + Request X (1 block) free ->
+    # 1 free slot, 6 unpinned active slots (a[0..4], x[0]).
+    # Request B (5,500 tokens, partial hit 4,608 inside a[4]): window is 1..5
+    # (kept = a[1..4]), so unpinned_outside = 2 (a[0], x[0]).
+    # CoW needs needed_slots = 2 (dst[4], blk[5]) and n_alloc_blocks = 2.
+    # worst_case_available = 1 + max(0, 2 - 2) = 1 < 2 -> must refuse.
+    # Reverting either n_alloc_blocks (+1) or needed_slots (alloc_start) would
+    # falsely admit (1 + (2 - 1) = 2 >= 2, or 1 >= 1).
+    kv = _CowFakeKVCacheManager(num_blocks=64)
+    guard = attach_draft_swa_prefix_guard(
+        kv,
+        sliding_window=4096,
+        logical_block_tokens=1024,
+        hbm_slot_capacity=7,
+        is_stage3_producer=True,
+    )
+    hbm_dir = guard.hbm_slot_dir
+    assert hbm_dir is not None
+
+    req_a = _make_req("a", num_prompt_tokens=4800)
+    assert kv.allocate_slots(req_a, num_new_tokens=4800) is not None
+    a_blocks = list(kv.get_blocks("a").blocks[0])
+    assert len(a_blocks) == 5
+    kv.free(req_a)
+
+    req_x = _make_req("x", num_prompt_tokens=1024)
+    assert kv.allocate_slots(req_x, num_new_tokens=1024) is not None
+    kv.free(req_x)
+    hbm_dir.take_slot_updates()
+
+    recorded_alloc_checks: list[tuple[int, int]] = []
+    orig_can_satisfy = hbm_dir.can_satisfy_alloc
+
+    def spy_can_satisfy(*args, **kwargs):
+        recorded_alloc_checks.append((kwargs["needed_slots"], kwargs["n_alloc_blocks"]))
+        return orig_can_satisfy(*args, **kwargs)
+
+    hbm_dir.can_satisfy_alloc = spy_can_satisfy
+    req_b_tight = _make_req("b-tight", num_prompt_tokens=5500)
+    assert (
+        kv.allocate_slots(
+            req_b_tight,
+            num_new_tokens=5500 - 4608,
+            num_new_computed_tokens=4608,
+            new_computed_blocks=_FakeBlocks(a_blocks),
+        )
+        is None
+    )
+    assert recorded_alloc_checks == [(2, 2)]
+
+    # Sub-test 2: zero free slots with src2_bid at the LRU head right when
+    # cow_dst allocates via eviction. Capacity = 7 slots: A2 (5 blocks) + Y
+    # (2 blocks) free -> 0 free slots, LRU order [a2[0..4], y[0], y[1]].
+    # B2 (4,700 tokens, partial hit 4,608, window 0..4) pins a2[0..3] (moving
+    # them to MRU), leaving a2[4] (CoW src) at the very front of the LRU queue.
+    # pin_cow_source must protect a2[4] so eviction takes y[0] instead.
+    kv2 = _CowFakeKVCacheManager(num_blocks=64)
+    guard2 = attach_draft_swa_prefix_guard(
+        kv2,
+        sliding_window=4096,
+        logical_block_tokens=1024,
+        hbm_slot_capacity=7,
+        is_stage3_producer=True,
+    )
+    hbm2 = guard2.hbm_slot_dir
+    assert hbm2 is not None
+    req_a2 = _make_req("a2", num_prompt_tokens=4800)
+    assert kv2.allocate_slots(req_a2, num_new_tokens=4800) is not None
+    a2_blocks = list(kv2.get_blocks("a2").blocks[0])
+    src2_bid = a2_blocks[4].block_id
+    src2_slot = hbm2.get_slot(src2_bid)
+    kv2.free(req_a2)
+
+    req_y = _make_req("y", num_prompt_tokens=2048)
+    assert kv2.allocate_slots(req_y, num_new_tokens=2048) is not None
+    y_blocks = list(kv2.get_blocks("y").blocks[0])
+    y0_bid = y_blocks[0].block_id
+    y0_slot = hbm2.get_slot(y0_bid)
+    kv2.free(req_y)
+    hbm2.take_slot_updates()
+    assert hbm2.active_slots == 7
+
+    # Mark the next fresh block missing to verify guarded_allocate_slots clears
+    # missing_block_ids on the CoW destination block at index 4.
+    next_cow_bid = kv2.block_pool.free_queue[0].block_id
+    guard2.mark_draft_missing([next_cow_bid])
+
+    req_b2 = _make_req("b2", num_prompt_tokens=4700)
+    res_b2 = kv2.allocate_slots(
+        req_b2,
+        num_new_tokens=4700 - 4608,
+        num_new_computed_tokens=4608,
+        new_computed_blocks=_FakeBlocks(a2_blocks),
+    )
+    assert res_b2 is not None
+    b2_blocks = list(kv2.get_blocks("b2").blocks[0])
+    cow_dst_bid = b2_blocks[4].block_id
+    assert cow_dst_bid == next_cow_bid
+    assert cow_dst_bid != src2_bid
+    # Missing flag cleared for CoW dst and recorded in reallocated_missing.
+    assert cow_dst_bid not in guard2.missing_block_ids
+    assert cow_dst_bid in guard2.reallocated_missing
+    # One eviction occurred: y[0] was evicted instead of CoW src a2[4].
+    assert hbm2.evictions == 1
+    assert hbm2.get_slot(src2_bid) == src2_slot
+    assert hbm2.is_pinned(src2_bid)
+    assert hbm2.get_slot(y0_bid) == 0
+    cow_dst_slot = hbm2.get_slot(cow_dst_bid)
+    assert cow_dst_slot == y0_slot
+    assert cow_dst_slot != src2_slot
+    updates = dict(hbm2.take_slot_updates())
+    assert updates.get(src2_bid) is None  # src slot never cleared in CoW step
+    assert updates[y0_bid] == 0
+    assert updates[cow_dst_bid] == cow_dst_slot
+    # Step pin clears after take_slot_updates().
+    assert not hbm2.is_pinned(src2_bid)
+
+    # Sub-test 3: partial hit strictly before first_swa (4,608 hit on a 12k
+    # prompt -> first_swa(11999)=7 > cow_idx=4). Src has no draft slot; CoW
+    # succeeds and dst stays slotless.
+    kv3 = _CowFakeKVCacheManager(num_blocks=64)
+    guard3 = attach_draft_swa_prefix_guard(
+        kv3,
+        sliding_window=4096,
+        logical_block_tokens=1024,
+        hbm_slot_capacity=12,
+        is_stage3_producer=True,
+    )
+    hbm3 = guard3.hbm_slot_dir
+    assert hbm3 is not None
+    req_short = _make_req("short", num_prompt_tokens=4800)
+    assert kv3.allocate_slots(req_short, num_new_tokens=4800) is not None
+    short_blocks = list(kv3.get_blocks("short").blocks[0])
+    kv3.free(req_short)
+    hbm3.release_blocks([short_blocks[4].block_id])
+    hbm3.take_slot_updates()
+    assert hbm3.get_slot(short_blocks[4].block_id) == 0
+
+    req_long = _make_req("long", num_prompt_tokens=12000)
+    res_long = kv3.allocate_slots(
+        req_long,
+        num_new_tokens=12000 - 4608,
+        num_new_computed_tokens=4608,
+        new_computed_blocks=_FakeBlocks(short_blocks),
+    )
+    assert res_long is not None
+    long_blocks = list(kv3.get_blocks("long").blocks[0])
+    assert long_blocks[4].block_id != short_blocks[4].block_id
+    assert hbm3.get_slot(long_blocks[4].block_id) == 0
+    for idx in range(7, 12):
+        assert hbm3.get_slot(long_blocks[idx].block_id) > 0
+
+
+def test_dense_kv_cow_copy_compact_draft_pools_and_connector_order(monkeypatch):
+    """Verify dense KV CoW copies with M>0 compact draft pools:
+    1. _dense_kv_copy_supported keys on kv_cache_config.cache_hit_alignment_tokens.
+    2. Target pools copy by raw block IDs; compact draft pools (identified by
+       draft_kv_caches even when num_blocks == draft_num_blocks) translate via
+       LUT and stage all index H2D uploads in _unfenced_h2d_sources.
+    3. Pairs with dst_slot == 0 (outside SWA window) skip draft copy; pairs with
+       dst_slot > 0 and src_slot == 0 fail fast.
+    4. With an active KV connector, _update_states defers dense CoW copies and
+       maybe_setup_kv_connector flushes them right after handle_preemptions,
+       bind_connector_metadata, and start_load_kv."""
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+    import vllm_torchtpu
+    import vllm_torchtpu.runner.tpu_runner as runner_mod
+    from vllm_torchtpu.runner.min_tokens import MinTokensTracker
+
+    monkeypatch.setattr(vllm_torchtpu, "_dcp_fine_prefix_match_unit", lambda *_: 128)
+
+    def _make_runner(
+        kv_caches, num_blocks, vllm_config=None, cache_hit_alignment_tokens=None
+    ):
+        r = object.__new__(TPUModelRunner)
+        r.requests = {}
+        r._mamba_state_pos = {}
+        r._mamba_offset_seeded = set()
+        r._pre_async_results = None
+        r._min_tokens = MinTokensTracker()
+        r._unified_kv_layout = False
+        r.kv_cache_raw_tensors = []
+        r._registered_h2d_sources = set()
+        r._unfenced_h2d_sources = []
+        r._install_spec_token_room_guard = lambda: None
+        r.kv_cache_config = SimpleNamespace(
+            num_blocks=num_blocks,
+            has_mamba_layers=False,
+            cache_hit_alignment_tokens=cache_hit_alignment_tokens,
+        )
+        r.vllm_config = vllm_config
+        r.kv_caches = kv_caches
+        r.device = "cpu"
+        r._draft_hbm_num_blocks = None
+        r._draft_hbm_layer_names = frozenset()
+        r._draft_hbm_caches = ()
+        r._draft_hbm_slot_lut = None
+        r._pending_dense_kv_block_copies = None
+        return r
+
+    # 1. Consumer (1024-aligned) vs Producer / Offload (128-aligned) vs unset.
+    for alignment, expected in ((1024, False), (128, True), (None, True)):
+        r_gate = _make_runner(
+            [torch.zeros(8, 4)],
+            num_blocks=8,
+            cache_hit_alignment_tokens=alignment,
+        )
+        assert TPUModelRunner._dense_kv_copy_supported(r_gate) is expected
+
+    # 2. Target + Compact Draft pools copy with equal num_blocks == draft_num_blocks
+    # to prove identity-based classification (not shape guesswork).
+    num_blocks = 8
+    target = torch.arange(num_blocks * 4, dtype=torch.float32).reshape(num_blocks, 4)
+    draft = torch.arange(100, 100 + num_blocks * 3, dtype=torch.float32).reshape(
+        num_blocks, 3
+    )
+    before_target, before_draft = target.clone(), draft.clone()
+    r = _make_runner([target, draft], num_blocks=num_blocks)
+    TPUModelRunner.init_draft_hbm_slot_lut(
+        r,
+        num_target_blocks=num_blocks,
+        draft_num_blocks=num_blocks,
+        draft_layer_names={"draft_0"},
+        draft_kv_caches=[draft],
+    )
+    # Pair A (2 -> 5): inside SWA window (LUT 2->3, 5->6).
+    # Pair B (1 -> 4): outside SWA window (LUT 1->0, 4->0) -> skip draft copy.
+    TPUModelRunner.apply_draft_hbm_slot_updates(r, [(2, 3), (5, 6)])
+
+    def _cpu_copy(pools, src, dst):
+        for pool in pools:
+            pool[dst.long()] = pool[src.long()]
+
+    monkeypatch.setattr(runner_mod, "copy_pool_blocks", _cpu_copy)
+    copies = [
+        KVCacheBlockCopy(src_block_id=2, dst_block_id=5),
+        KVCacheBlockCopy(src_block_id=1, dst_block_id=4),
+    ]
+    TPUModelRunner._apply_dense_kv_cache_block_copies(r, copies)
+    # All 4 index uploads (target src/dst + draft src/dst) are H2D-staged.
+    assert len(r._unfenced_h2d_sources) == 4
+    torch.testing.assert_close(target[5], before_target[2])
+    torch.testing.assert_close(target[4], before_target[1])
+    torch.testing.assert_close(draft[6], before_draft[3])
+    # Slot 0 and slot 4 remain untouched in the draft pool.
+    torch.testing.assert_close(draft[0], before_draft[0])
+    torch.testing.assert_close(draft[4], before_draft[4])
+
+    # 3. Missing src draft slot for a live dst draft slot must fail fast.
+    TPUModelRunner.apply_draft_hbm_slot_updates(r, [(2, 0)])
+    with pytest.raises(RuntimeError, match="null draft slot 0"):
+        TPUModelRunner._apply_dense_kv_cache_block_copies(
+            r, [KVCacheBlockCopy(src_block_id=2, dst_block_id=5)]
+        )
+
+    # 4. Deferred ordering through real maybe_setup_kv_connector.
+    events: list[str] = []
+    monkeypatch.setattr(
+        GPUModelRunner,
+        "_update_states",
+        lambda _self, _out: events.append("base"),
+    )
+    connector = SimpleNamespace(
+        handle_preemptions=lambda _m: events.append("handle_preemptions"),
+        bind_connector_metadata=lambda _m: events.append("bind_connector_metadata"),
+        start_load_kv=lambda *_a, **_kw: events.append("start_load_kv"),
+    )
+    monkeypatch.setattr(runner_mod, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(runner_mod, "get_kv_transfer_group", lambda: connector)
+    r_defer = _make_runner([torch.zeros(8, 4)], num_blocks=8)
+    r_defer._apply_dense_kv_cache_block_copies = lambda c: events.append(
+        f"dense:{len(c)}"
+    )
+    sched_out = SchedulerOutput.make_empty()
+    sched_out.kv_connector_metadata = object()
+    sched_out.kv_cache_block_copies = [KVCacheBlockCopy(src_block_id=2, dst_block_id=5)]
+    TPUModelRunner._update_states(r_defer, sched_out)
+    assert events == ["base"]
+    # Overwriting unflushed deferred copies fails loudly.
+    with pytest.raises(AssertionError, match="not flushed"):
+        TPUModelRunner._update_states(r_defer, sched_out)
+    # Remove the extra "base" recorded before the assertion raised.
+    events.pop()
+
+    TPUModelRunner.maybe_setup_kv_connector(r_defer, sched_out)
+    assert events == [
+        "base",
+        "handle_preemptions",
+        "bind_connector_metadata",
+        "start_load_kv",
+        "dense:1",
+    ]
+    # A subsequent connector setup with no pending copies does not re-run dense.
+    TPUModelRunner.maybe_setup_kv_connector(r_defer, sched_out)
+    assert events == [
+        "base",
+        "handle_preemptions",
+        "bind_connector_metadata",
+        "start_load_kv",
+        "dense:1",
+        "handle_preemptions",
+        "bind_connector_metadata",
+        "start_load_kv",
+    ]

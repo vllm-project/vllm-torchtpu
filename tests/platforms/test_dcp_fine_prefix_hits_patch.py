@@ -27,6 +27,7 @@ from vllm import SamplingParams
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
+    KVTransferConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
@@ -37,8 +38,12 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_coordinator, kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    register_all_kvcache_specs,
+)
 from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     MambaSpec,
@@ -70,6 +75,16 @@ def patched(monkeypatch):
         "resolve_kv_cache_block_sizes",
         inspect.unwrap(kv_cache_utils.resolve_kv_cache_block_sizes),
     )
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "resolve_cache_hit_alignment_tokens",
+        inspect.unwrap(kv_cache_utils.resolve_cache_hit_alignment_tokens),
+    )
+    monkeypatch.setattr(
+        FullAttentionManager,
+        "_cache_partial_tail_block",
+        inspect.unwrap(FullAttentionManager._cache_partial_tail_block),
+    )
     _patch_vllm_dcp_fine_prefix_hits()
 
 
@@ -90,8 +105,34 @@ def _kv_cache_config(*specs, num_blocks=64):
 
 
 def _stub_config(
-    *, unit=UNIT, dcp=DCP, pcp=1, caching=True, connector=False, block_size=BLOCK_SIZE
+    *,
+    unit=UNIT,
+    dcp=DCP,
+    pcp=1,
+    caching=True,
+    connector=False,
+    block_size=BLOCK_SIZE,
+    is_kv_consumer=False,
+    children=None,
 ):
+    if isinstance(connector, str):
+        extra = {}
+        if connector == "TPUMultiConnector":
+            child_names = (
+                ("TPURaidenConnector", "TPURaidenOffloadingConnector")
+                if children is None
+                else children
+            )
+            extra = {"connectors": [{"kv_connector": name} for name in child_names]}
+        kv_tc = SimpleNamespace(
+            kv_connector=connector,
+            kv_connector_extra_config=extra,
+            is_kv_consumer=is_kv_consumer,
+        )
+    elif connector:
+        kv_tc = object()
+    else:
+        kv_tc = None
     return SimpleNamespace(
         cache_config=SimpleNamespace(
             block_size=block_size,
@@ -102,13 +143,7 @@ def _stub_config(
             decode_context_parallel_size=dcp,
             prefill_context_parallel_size=pcp,
         ),
-        kv_transfer_config=(
-            SimpleNamespace(kv_connector=connector)
-            if isinstance(connector, str)
-            else object()
-            if connector
-            else None
-        ),
+        kv_transfer_config=kv_tc,
     )
 
 
@@ -163,7 +198,9 @@ def test_resolve_leaves_multi_group_to_previous_resolver():
     assert _resolve(config, vllm_config) == upstream(config, vllm_config)
 
 
-def _scheduler(monkeypatch, *, prefix_match_unit, use_mtp=False):
+def _scheduler(
+    monkeypatch, *, prefix_match_unit, use_mtp=False, kv_transfer_config=None
+):
     """Build a real Scheduler at DCP=16 the way EngineCore does."""
     # opt-125m's 2048 positions are irrelevant: the scheduler never runs it.
     monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
@@ -208,9 +245,25 @@ def _scheduler(monkeypatch, *, prefix_match_unit, use_mtp=False):
     kv_cache_config = _kv_cache_config(_mla_spec(), num_blocks=64)
     vllm_config.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
     register_all_kvcache_specs(vllm_config)
-    # EngineCore: resolve, then build the scheduler and request hasher.
+    # Attach kv_transfer_config only for resolution (EngineCore resolves block
+    # sizes and hit alignment before building the scheduler; avoid spinning up a
+    # live connector inside this CPU scheduler test).
+    resolve_vllm_config = SimpleNamespace(
+        cache_config=vllm_config.cache_config,
+        parallel_config=vllm_config.parallel_config,
+        kv_transfer_config=kv_transfer_config,
+    )
     scheduler_block_size, hash_block_size = kv_cache_utils.resolve_kv_cache_block_sizes(
-        kv_cache_config, vllm_config
+        kv_cache_config, resolve_vllm_config
+    )
+    kv_cache_config.hash_block_size = hash_block_size
+    kv_cache_config.cache_hit_alignment_tokens = (
+        kv_cache_utils.resolve_cache_hit_alignment_tokens(
+            kv_cache_config,
+            resolve_vllm_config,
+            scheduler_block_size,
+            hash_block_size,
+        )
     )
     scheduler = Scheduler(
         vllm_config=vllm_config,
@@ -336,7 +389,166 @@ def test_base_init_accepts_every_unitary_init_parameter():
 
 def test_patch_is_idempotent():
     resolve = kv_cache_utils.resolve_kv_cache_block_sizes
+    resolve_alignment = kv_cache_utils.resolve_cache_hit_alignment_tokens
     init = kv_cache_coordinator.UnitaryKVCacheCoordinator.__init__
+    partial_tail = FullAttentionManager._cache_partial_tail_block
     _patch_vllm_dcp_fine_prefix_hits()
     assert kv_cache_utils.resolve_kv_cache_block_sizes is resolve
+    assert kv_cache_utils.resolve_cache_hit_alignment_tokens is resolve_alignment
     assert kv_cache_coordinator.UnitaryKVCacheCoordinator.__init__ is init
+    assert FullAttentionManager._cache_partial_tail_block is partial_tail
+
+
+def test_resolve_pd_connectors_gated_by_env(monkeypatch):
+    """P/D connectors opt in to fine DCP hashing only with TPU_DCP_PD_FINE_PREFIX=1."""
+    mla = _kv_cache_config(_mla_spec())
+    for name in ("TPUMultiConnector", "TPUConnector", "TPURaidenConnector"):
+        monkeypatch.setenv("TPU_DCP_PD_FINE_PREFIX", "0")
+        assert _resolve(mla, _stub_config(connector=name)) == (
+            LOGICAL_BLOCK,
+            LOGICAL_BLOCK,
+        )
+        monkeypatch.setenv("TPU_DCP_PD_FINE_PREFIX", "1")
+        assert _resolve(mla, _stub_config(connector=name)) == (LOGICAL_BLOCK, UNIT)
+
+    # Unsupported P/D connectors and TPUMultiConnector with unsupported or empty
+    # children stay fail-closed even when opted in.
+    monkeypatch.setenv("TPU_DCP_PD_FINE_PREFIX", "1")
+    assert _resolve(mla, _stub_config(connector="NixlConnector")) == (
+        LOGICAL_BLOCK,
+        LOGICAL_BLOCK,
+    )
+    assert _resolve(
+        mla,
+        _stub_config(
+            connector="TPUMultiConnector",
+            children=("NixlConnector", "TPURaidenOffloadingConnector"),
+        ),
+    ) == (LOGICAL_BLOCK, LOGICAL_BLOCK)
+    assert _resolve(
+        mla,
+        _stub_config(connector="TPUMultiConnector", children=()),
+    ) == (LOGICAL_BLOCK, LOGICAL_BLOCK)
+
+
+def test_pd_consumer_keeps_block_aligned_hits_with_fine_hashes(monkeypatch):
+    """A P/D consumer shares the producer's fine request hashing (for shared
+    offload parity) while keeping block-aligned local hits and zero CoW copies
+    for Stage-3 skip_tokens alignment, driven through EngineCore's
+    resolve_cache_hit_alignment_tokens."""
+    monkeypatch.setenv("TPU_DCP_PD_FINE_PREFIX", "1")
+    mla = _kv_cache_config(_mla_spec())
+
+    # Standalone offload with kv_role=kv_both (is_kv_consumer=True) stays fine.
+    offload_cfg = _stub_config(
+        connector="TPURaidenOffloadingConnector", is_kv_consumer=True
+    )
+    assert (
+        kv_cache_utils.resolve_cache_hit_alignment_tokens(
+            mla, offload_cfg, LOGICAL_BLOCK, UNIT
+        )
+        == UNIT
+    )
+
+    # Producer side: fine hit alignment, mid-block hits, and CoW copies.
+    prod_tc = KVTransferConfig(
+        kv_connector="TPUMultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "TPURaidenConnector"},
+                {"kv_connector": "TPURaidenOffloadingConnector"},
+            ]
+        },
+    )
+    prod_sched, prod_hasher = _scheduler(
+        monkeypatch, prefix_match_unit=UNIT, kv_transfer_config=prod_tc
+    )
+    assert prod_sched.kv_cache_config.cache_hit_alignment_tokens == UNIT
+    assert prod_sched.kv_cache_manager.coordinator.enable_partial_hash_hits is True
+    _, prod_b, prod_out_b = _schedule_a_then_b(prod_sched, prod_hasher)
+    assert prod_b.num_computed_tokens == TAIL_BOUNDARY
+    assert len(prod_out_b.kv_cache_block_copies or ()) == 1
+
+    # Consumer side: same fine hash_block_size, but block-aligned local hits
+    # and no partial-tail caching or CoW copies.
+    cons_tc = KVTransferConfig(
+        kv_connector="TPUMultiConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "TPURaidenConnector"},
+                {"kv_connector": "TPURaidenOffloadingConnector"},
+            ]
+        },
+    )
+    cons_sched, cons_hasher = _scheduler(
+        monkeypatch, prefix_match_unit=UNIT, kv_transfer_config=cons_tc
+    )
+    assert cons_sched.hash_block_size == UNIT
+    assert cons_sched.kv_cache_config.cache_hit_alignment_tokens == LOGICAL_BLOCK
+    assert cons_sched.kv_cache_manager.coordinator.enable_partial_hash_hits is False
+    req_a_cons, cons_b, cons_out_b = _schedule_a_then_b(cons_sched, cons_hasher)
+    assert cons_b.num_computed_tokens == LOGICAL_BLOCK
+    assert not cons_out_b.kv_cache_block_copies
+    # Producer and consumer compute identical chunk hashes for shared DRAM.
+    req_a_prod = _request("a-check", PROMPT_A, prod_hasher)
+    assert req_a_cons.block_hashes == req_a_prod.block_hashes
+    # Consumer did not register an unusable partial-tail hash on A's block 1.
+    tail_hash = req_a_cons.block_hashes[TAIL_BOUNDARY // UNIT - 1]
+    assert (
+        cons_sched.kv_cache_manager.block_pool.get_cached_block(tail_hash, [0]) is None
+    )
+
+
+@pytest.mark.parametrize("env_flag", ["0", "1"])
+def test_hybrid_mamba_align_consumer_untouched_by_dcp_fine_prefix(
+    monkeypatch, env_flag
+):
+    """Multi-group Mamba-align DCP consumers keep upstream partial-hit
+    alignment untouched regardless of TPU_DCP_PD_FINE_PREFIX."""
+    monkeypatch.setenv("TPU_DCP_PD_FINE_PREFIX", env_flag)
+    full = FullAttentionSpec(
+        block_size=256, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    mamba = MambaSpec(
+        block_size=256,
+        shapes=((3, 64),),
+        dtypes=(torch.bfloat16,),
+        mamba_cache_mode="align",
+    )
+    kv_cfg = _kv_cache_config(full, mamba, num_blocks=32)
+    stub = _stub_config(
+        unit=None,
+        dcp=2,
+        block_size=256,
+        connector="TPURaidenConnector",
+        is_kv_consumer=True,
+    )
+    upstream_sizes = inspect.unwrap(kv_cache_utils.resolve_kv_cache_block_sizes)
+    upstream_align = inspect.unwrap(kv_cache_utils.resolve_cache_hit_alignment_tokens)
+
+    sched_bs, hash_bs = _resolve(kv_cfg, stub)
+    assert (sched_bs, hash_bs) == upstream_sizes(kv_cfg, stub)
+    align = kv_cache_utils.resolve_cache_hit_alignment_tokens(
+        kv_cfg, stub, sched_bs, hash_bs
+    )
+    assert align == upstream_align(kv_cfg, stub, sched_bs, hash_bs) == 256
+
+    coord = kv_cache_coordinator.HybridKVCacheCoordinator(
+        kv_cfg,
+        max_model_len=4096,
+        max_in_flight_tokens=4096,
+        use_eagle=False,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=2,
+        pcp_world_size=1,
+        scheduler_block_size=sched_bs,
+        hash_block_size=hash_bs,
+    )
+    assert coord.enable_partial_hash_hits is True
+    assert [m.cache_hit_alignment_tokens for m in coord.single_type_managers] == [
+        256,
+        256,
+    ]

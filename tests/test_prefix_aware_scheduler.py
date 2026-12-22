@@ -959,3 +959,55 @@ def test_local_hit_respects_draft_swa_prefix_guard_without_mutating_stats():
     assert s._local_hit(req) == 8_192
     assert guard.truncations == 0
     assert guard.truncated_blocks == 0
+
+
+def test_partial_tail_local_hit_aligns_external_warmth_and_load_gate():
+    """Mid-block fine prefix hits align down to block_size before probing the
+    external tier, matching upstream Scheduler.schedule()."""
+    seen_locals: list[tuple[str, int]] = []
+
+    class _AlignedProbe:
+        def has_probeable_external_prefix(self, request, num_local_tokens):
+            if num_local_tokens % 1024 != 0:
+                return False
+            return num_local_tokens + 1024 <= request.num_tokens - 1
+
+        def peek_external_prefix_tokens(self, request, num_local_tokens):
+            seen_locals.append((request.request_id, num_local_tokens))
+            if request.request_id == "ext_supersedes":
+                return 6_144
+            return 0
+
+    r_sup = _make_request("ext_supersedes", num_tokens=11_200)
+    r_miss = _make_request("ext_miss", num_tokens=11_200)
+    r_tail = _make_request("final_block_tail", num_tokens=4_700)
+    for r in (r_sup, r_miss, r_tail):
+        r.status = RequestStatus.WAITING
+    s = _make_scheduler(
+        [r_sup, r_miss, r_tail],
+        {"ext_supersedes": 4_608, "ext_miss": 4_608, "final_block_tail": 4_608},
+    )
+    s.block_size = 1024
+    s._paw_probe = _AlignedProbe()
+    s._paw_external_cache = {}
+    s._paw_external_remote_cache = {}
+    s._paw_max_inflight_loads = 4
+    s._paw_step_has_ext = {}
+
+    # External hit (6144 > partial_tail=512) supersedes local partial tail.
+    assert s._prefix_warmth_tiers(r_sup) == (4_096, 6_144, 0)
+    assert s._paw_step_has_ext["ext_supersedes"] is True
+
+    # No external hit: keep local 4608 partial tail, skip external loading.
+    assert s._prefix_warmth_tiers(r_miss) == (4_608, 0, 0)
+    assert s._paw_step_has_ext["ext_miss"] is False
+
+    # Prompt ends inside the same block (4700 < 4096 + 1024): 0-RPC skip.
+    assert s._prefix_warmth_tiers(r_tail) == (4_608, 0, 0)
+    assert seen_locals == [("ext_supersedes", 4_096), ("ext_miss", 4_096)]
+
+    # _would_start_external_load agrees when _paw_step_has_ext is cold.
+    s._paw_step_has_ext.clear()
+    assert s._would_start_external_load(r_sup) is True
+    assert s._would_start_external_load(r_miss) is False
+    assert s._would_start_external_load(r_tail) is False

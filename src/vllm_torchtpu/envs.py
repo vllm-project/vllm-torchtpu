@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A: bool = False
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
+    TPU_DCP_PD_FINE_PREFIX: bool = False
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
     JAX_PLATFORMS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
@@ -802,6 +803,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
+    # Opt in to fine-grained DCP prefix matching (`--prefix-match-unit`) with
+    # disaggregated Raiden P/D and TPUMultiConnector. Producers get fine-grained
+    # local prefix hits (with CoW); consumers keep block-aligned local hits for
+    # Stage-3 skip_tokens alignment while sharing the same hash granularity.
+    "TPU_DCP_PD_FINE_PREFIX": env_bool("TPU_DCP_PD_FINE_PREFIX", default=False),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
     # them in VMEM and its output aliases q_nope (512 wide), instead of the

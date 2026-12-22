@@ -617,6 +617,9 @@ class DraftHbmSlotDirectory:
         # for immediate slot return if _align_load_blocks_to_host_order permutes
         # them below first_swa before any worker sees them).
         self._step_allocated_blocks: set[int] = set()
+        # CoW source blocks whose resident draft slot must stay intact until
+        # this step's dense KV CoW copy finishes on workers.
+        self._step_cow_pinned_blocks: set[int] = set()
         # When True, TPURaidenOffloadingConnector owns draining take_slot_updates.
         self.offload_transport_active: bool = False
         # Telemetry counters.
@@ -631,7 +634,9 @@ class DraftHbmSlotDirectory:
     @property
     def pinned_blocks(self) -> int:
         return len(
-            self._block_pin_counts.keys() | self._deferred_pin_counts.keys()
+            self._block_pin_counts.keys()
+            | self._deferred_pin_counts.keys()
+            | self._step_cow_pinned_blocks
         )
 
     def has_slot(self, block_id: int) -> bool:
@@ -662,7 +667,25 @@ class DraftHbmSlotDirectory:
         return (
             self._block_pin_counts.get(bid, 0) > 0
             or self._deferred_pin_counts.get(bid, 0) > 0
+            or bid in self._step_cow_pinned_blocks
         )
+
+    def pin_cow_source(self, block_id: int) -> None:
+        """Pin a CoW source block's resident draft slot for the current step.
+
+        Prevents later allocations in the same step from evicting the source
+        block before the worker runs the dense KV CoW copy.
+        """
+        bid = int(block_id)
+        if bid <= 0:
+            return
+        if bid not in self._block_to_slot:
+            raise RuntimeError(
+                f"DraftHbmSlotDirectory: CoW source target block {bid} has no "
+                "resident draft HBM slot"
+            )
+        self._block_to_slot.move_to_end(bid)
+        self._step_cow_pinned_blocks.add(bid)
 
     def _allocate_slot(self) -> int:
         if self._free_slots:
@@ -945,6 +968,7 @@ class DraftHbmSlotDirectory:
         self._pending_updates.clear()
         self._reallocated_old_slots.clear()
         self._step_allocated_blocks.clear()
+        self._step_cow_pinned_blocks.clear()
         if self._quarantined_slots:
             for slot_id in sorted(self._quarantined_slots, reverse=True):
                 self._free_slots.append(slot_id)
@@ -1269,6 +1293,19 @@ def attach_draft_swa_prefix_guard(
         alloc_start = 0
         is_async_load = num_external_computed_tokens > 0 and num_new_tokens == 0
         extra_reserve = 0
+        logical_b = guard.logical_block_tokens
+        prev_computed = int(
+            request.__dict__.get("num_computed_tokens", 0)
+            if isinstance(request, SimpleNamespace)
+            else request.num_computed_tokens
+        )
+        local_computed = prev_computed + int(num_new_computed_tokens)
+        local_full_blocks = local_computed // logical_b
+        has_partial_cow = (
+            adopted_count > 0
+            and local_computed % logical_b != 0
+            and adopted_count == local_full_blocks + 1
+        )
         if hbm_slot_dir is not None:
             window_start = _window_start_for_alloc(
                 request,
@@ -1277,15 +1314,13 @@ def attach_draft_swa_prefix_guard(
                 num_external_computed_tokens=num_external_computed_tokens,
                 prev_count=prev_count,
             )
-            logical_b = guard.logical_block_tokens
-            prev_computed = int(request.num_computed_tokens)
-            local_full_blocks = (
-                prev_computed + int(num_new_computed_tokens)
-            ) // logical_b
-            alloc_start = max(local_full_blocks, adopted_count)
+            alloc_start = (
+                local_full_blocks
+                if has_partial_cow
+                else max(local_full_blocks, adopted_count)
+            )
             total_tokens_after = (
-                prev_computed
-                + int(num_new_computed_tokens)
+                local_computed
                 + int(num_external_computed_tokens)
                 + int(num_new_tokens)
                 + int(num_lookahead_tokens)
@@ -1296,7 +1331,9 @@ def attach_draft_swa_prefix_guard(
                 else 0
             )
             existing_count = max(prev_count, adopted_count)
-            n_alloc_blocks = max(0, total_blocks_after - existing_count)
+            n_alloc_blocks = max(0, total_blocks_after - existing_count) + (
+                1 if has_partial_cow else 0
+            )
             needed_slots = 0
             for idx in range(max(window_start, alloc_start), total_blocks_after):
                 if idx < prev_count:
@@ -1343,7 +1380,11 @@ def attach_draft_swa_prefix_guard(
             req_blocks = kv_cache_manager.get_blocks(request.request_id)
             if guard.missing_block_ids:
                 if req_blocks is not None and req_blocks.blocks:
-                    fresh_start = max(prev_count, adopted_count)
+                    fresh_start = (
+                        local_full_blocks
+                        if has_partial_cow
+                        else max(prev_count, adopted_count)
+                    )
                     for block in req_blocks.blocks[0][fresh_start:]:
                         bid = int(block.block_id)
                         if bid in guard.missing_block_ids:
@@ -1360,6 +1401,15 @@ def attach_draft_swa_prefix_guard(
                 and req_blocks is not None
                 and req_blocks.blocks
             ):
+                if has_partial_cow and local_full_blocks >= window_start:
+                    cow_src_bid = int(adopted_group[local_full_blocks].block_id)
+                    req_group = req_blocks.blocks[0]
+                    if (
+                        cow_src_bid != 0
+                        and local_full_blocks < len(req_group)
+                        and int(req_group[local_full_blocks].block_id) != cow_src_bid
+                    ):
+                        hbm_slot_dir.pin_cow_source(cow_src_bid)
                 hbm_slot_dir.pin_request_window(
                     request.request_id,
                     req_blocks.blocks[0],

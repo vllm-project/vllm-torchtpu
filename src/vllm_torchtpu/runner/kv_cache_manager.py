@@ -2230,10 +2230,18 @@ class KVCacheManager:
             )
 
         if compact_draft_num_blocks is not None:
+            compact_draft_tensors: list[torch.Tensor] = []
+            for layer_name in compact_draft_layers:
+                bound = kv_caches.get(layer_name)
+                if isinstance(bound, (list, tuple)):
+                    compact_draft_tensors.extend(bound)
+                elif bound is not None:
+                    compact_draft_tensors.append(bound)
             self.runner.init_draft_hbm_slot_lut(
                 num_target_blocks=kv_cache_config.num_blocks,
                 draft_num_blocks=compact_draft_num_blocks,
                 draft_layer_names=compact_draft_layers,
+                draft_kv_caches=compact_draft_tensors,
             )
             logger.info(
                 "Allocated compact draft HBM KV caches: %d draft layers x %d "

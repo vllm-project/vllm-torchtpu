@@ -104,6 +104,7 @@ All environment variables read by `vllm-torchtpu` are declared and validated in 
 | `TPU_KV_RESHARD_TRANSPORT` | `"zmq"` | Transport protocol (`"zmq"` or `"tcp"`) for host-side KV resharding. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Port used by `TPUConnector` for KV cache transfer. |
 | `TPU_SIDE_CHANNEL_PORT` | `"9600"` | Port used by `TPUConnector` for side-channel handshake metadata. |
+| `TPU_DCP_PD_FINE_PREFIX` | `False` | Opts single-group DCP disaggregated P/D connectors (`TPUConnector`, `TPURaidenConnector`, `TPUMultiConnector` with allowed children) into fine-grained `--prefix-match-unit` hashing; Prefill matches at the hash unit with CoW while Decode keeps logical-block-aligned local hits and shares the fine hash chain for offload parity. |
 
 ---
 

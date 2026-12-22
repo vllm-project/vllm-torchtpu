@@ -183,6 +183,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     WINDOW = DEFAULT_PAW_WINDOW
 
     # Class-level defaults so partially constructed instances (tests) work.
+    block_size: int = 0
     _paw_max_wait_s: float = DEFAULT_PAW_MAX_WAIT_S
     _paw_external_weight: float = DEFAULT_PAW_EXTERNAL_WEIGHT
     _paw_remote_weight: float | None = None
@@ -283,6 +284,12 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             - self._effective_remote_weight() * remote_ext
         )
 
+    def _align_local_for_external_lookup(self, local: int) -> tuple[int, int]:
+        """Return ``(block_aligned_local, partial_tail)`` mirroring upstream
+        ``Scheduler.schedule()``."""
+        partial_tail = local % self.block_size if self.block_size > 0 else 0
+        return local - partial_tail, partial_tail
+
     def _can_have_external_prefix(self, request: Request, local: int) -> bool:
         """O(1) zero-RPC check: whether ``request`` could have an external hit
         past ``local`` tokens."""
@@ -315,9 +322,19 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                     "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
                 )
             return 0, 0, 0
+        aligned_local, partial_tail = self._align_local_for_external_lookup(local)
         local_ext, remote_ext, deferred = self._external_warmth_tiers_with_status(
-            request, local, allow_defer=allow_defer
+            request, aligned_local, allow_defer=allow_defer
         )
+        if partial_tail:
+            # Mirror upstream Scheduler.schedule(): a strictly longer external
+            # hit supersedes the local sub-block tail; otherwise keep the local
+            # partial hit and skip external loading.
+            if local_ext + remote_ext > partial_tail:
+                local = aligned_local
+            else:
+                local_ext = 0
+                remote_ext = 0
         if (
             self._paw_max_inflight_loads > 0
             and self._paw_step_has_ext is not None
@@ -483,7 +500,8 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                     "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
                 )
             return False
-        if not self._can_have_external_prefix(request, local):
+        aligned_local, partial_tail = self._align_local_for_external_lookup(local)
+        if not self._can_have_external_prefix(request, aligned_local):
             if step_cache is not None:
                 step_cache[request.request_id] = False
             return False
@@ -495,9 +513,9 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             # so neither the probe cap nor the in-flight load cap is bypassed.
             return True
         local_ext, remote_ext, _ = self._external_warmth_tiers_with_status(
-            request, local, allow_defer=False
+            request, aligned_local, allow_defer=False
         )
-        has_ext = (local_ext + remote_ext) > 0
+        has_ext = (local_ext + remote_ext) > partial_tail
         if step_cache is not None:
             step_cache[request.request_id] = has_ext
         return has_ext
@@ -661,7 +679,10 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         ):
             return False
         # The connector loads it: a DMA, not a prefill, so do not wait.
-        return local + self._external_warmth(request, local, allow_defer=False) < end
+        aligned_local, partial_tail = self._align_local_for_external_lookup(local)
+        ext = self._external_warmth(request, aligned_local, allow_defer=False)
+        covered = aligned_local + ext if ext > partial_tail else local
+        return covered < end
 
     def _rank_and_warmth(
         self, request: Request

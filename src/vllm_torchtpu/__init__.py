@@ -1233,10 +1233,56 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
 _OFFLOADING_CONNECTORS = frozenset(
     {"OffloadingConnector", "TPURaidenOffloadingConnector"}
 )
+_PD_FINE_PREFIX_CHILDREN = (
+    frozenset({"TPUConnector", "TPURaidenConnector"}) | _OFFLOADING_CONNECTORS
+)
+_PD_FINE_PREFIX_CONNECTORS = frozenset(
+    {"TPUMultiConnector", "TPUConnector", "TPURaidenConnector"}
+)
 
 
 def is_offloading_connector(kv_transfer_config) -> bool:
     return getattr(kv_transfer_config, "kv_connector", None) in _OFFLOADING_CONNECTORS
+
+
+def _is_pd_consumer_connector(kv_transfer_config) -> bool:
+    """Whether ``kv_transfer_config`` is a P/D consumer (non-offload)."""
+    return (
+        kv_transfer_config is not None
+        and not is_offloading_connector(kv_transfer_config)
+        and bool(kv_transfer_config.is_kv_consumer)
+    )
+
+
+def allows_dcp_fine_prefix_connector(kv_transfer_config) -> bool:
+    """Whether ``kv_transfer_config`` permits fine-grained DCP prefix hashing."""
+    if kv_transfer_config is None or is_offloading_connector(kv_transfer_config):
+        return True
+    if not envs.TPU_DCP_PD_FINE_PREFIX:
+        return False
+    connector_name = kv_transfer_config.kv_connector
+    if connector_name not in _PD_FINE_PREFIX_CONNECTORS:
+        return False
+    if connector_name == "TPUMultiConnector":
+        extra = kv_transfer_config.kv_connector_extra_config
+        children = extra.get("connectors") if isinstance(extra, dict) else None
+        if not children or not all(
+            isinstance(child, dict)
+            and child.get("kv_connector") in _PD_FINE_PREFIX_CHILDREN
+            for child in children
+        ):
+            return False
+    return True
+
+
+def is_offload_lookup_aligned(kv_group_configs, num_local_tokens: int) -> bool:
+    """Whether ``num_local_tokens`` lands on chunk boundaries for every
+    fine-hashed offload group."""
+    return not any(
+        group_config.hashes_per_chunk > 1
+        and num_local_tokens % group_config.tokens_per_chunk != 0
+        for group_config in kv_group_configs
+    )
 
 
 def _patch_vllm_offload_fine_prefix_alignment() -> None:
@@ -1260,13 +1306,10 @@ def _patch_vllm_offload_fine_prefix_alignment() -> None:
     original_lookup = OffloadingConnectorScheduler._lookup
 
     def _lookup(self, req_status, *args, **kwargs):
-        local_tokens = req_status.num_locally_computed_tokens
-        for group_config in self.config.kv_group_configs:
-            if (
-                group_config.hashes_per_chunk > 1
-                and local_tokens % group_config.tokens_per_chunk
-            ):
-                return 0
+        if not is_offload_lookup_aligned(
+            self.config.kv_group_configs, req_status.num_locally_computed_tokens
+        ):
+            return 0
         return original_lookup(self, req_status, *args, **kwargs)
 
     OffloadingConnectorScheduler._lookup = _lookup
@@ -1280,8 +1323,9 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
     """Return the fine prefix-hit unit for a single-group DCP model, or None.
 
     Opt-in: only a single full-attention (incl. MLA) group under DCP with
-    prefix caching, no PCP, no KV connector other than a CPU offloading one,
-    and an explicit ``--prefix-match-unit`` smaller than the logical block
+    prefix caching, no PCP, an allowed connector (none, CPU offloading, or a
+    supported P/D connector with ``TPU_DCP_PD_FINE_PREFIX=1``), and an
+    explicit ``--prefix-match-unit`` smaller than the logical block
     (block_size * dcp). Everything else keeps upstream behavior (hash ==
     scheduler block).
 
@@ -1301,14 +1345,12 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
     groups = kv_cache_config.kv_cache_groups
     if (
         unit is None
+        # P/D connectors default to block-granularity hashes unless opted in
+        # via TPU_DCP_PD_FINE_PREFIX=1.
+        or not allows_dcp_fine_prefix_connector(vllm_config.kv_transfer_config)
         or not cache_config.enable_prefix_caching
         or dcp <= 1
         or parallel_config.prefill_context_parallel_size != 1
-        # P/D connectors consume block hashes at block granularity.
-        or (
-            vllm_config.kv_transfer_config is not None
-            and not is_offloading_connector(vllm_config.kv_transfer_config)
-        )
         or len(groups) != 1
     ):
         return None
@@ -1362,10 +1404,11 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
     import sys
 
     from vllm.v1.core import kv_cache_coordinator, kv_cache_utils
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
-    # (1) Block-size resolution. Wrap whatever is installed (the hybrid PCP
-    # wrapper runs first in the registry) and republish the direct-name
-    # imports, as EngineCore imports the function by name.
+    # (1) Block-size and hit-alignment resolution. Wrap whatever is installed
+    # (the hybrid PCP wrapper runs first in the registry) and republish the
+    # direct-name imports, as EngineCore imports both functions by name.
     resolve = kv_cache_utils.resolve_kv_cache_block_sizes
     if not getattr(resolve, "_tpu_dcp_fine_prefix_patch", False):
         previous_resolve = resolve
@@ -1381,9 +1424,10 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
                 ):
                     logger.warning(
                         "prefix_match_unit=%s is not applied under DCP for this "
-                        "config (needs prefix caching, no PCP, no KV connector, "
-                        "a single full-attention/MLA group, and a unit smaller "
-                        "than block_size*dcp); prefix hits stay block-aligned.",
+                        "config (needs prefix caching, no PCP, an allowed KV "
+                        "connector, a single full-attention/MLA group, and a "
+                        "unit smaller than block_size*dcp); prefix hits stay "
+                        "block-aligned.",
                         vllm_config.cache_config.prefix_match_unit,
                     )
                     orig_unit = vllm_config.cache_config.prefix_match_unit
@@ -1419,7 +1463,63 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
         if module is not None and hasattr(module, "resolve_kv_cache_block_sizes"):
             module.resolve_kv_cache_block_sizes = resolve
 
-    # (2) Coordinator. Patch the class (not the factory, which the hybrid PCP
+    # EngineCore writes cache_hit_alignment_tokens onto both the scheduler and
+    # worker kv_cache_configs. A P/D consumer shares the producer's fine
+    # request hashes (for shared offload parity) while keeping local hits
+    # logical-block-aligned so Stage-3 skip_tokens stay block-aligned and
+    # Decode emits zero CoW copies.
+    resolve_alignment = kv_cache_utils.resolve_cache_hit_alignment_tokens
+    if not getattr(resolve_alignment, "_tpu_dcp_fine_prefix_patch", False):
+        previous_resolve_alignment = resolve_alignment
+
+        @functools.wraps(previous_resolve_alignment)
+        def resolve_cache_hit_alignment_tokens(
+            kv_cache_config,
+            vllm_config,
+            scheduler_block_size,
+            hash_block_size,
+        ):
+            unit = _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config)
+            if unit is not None:
+                if _is_pd_consumer_connector(vllm_config.kv_transfer_config):
+                    return scheduler_block_size
+                return hash_block_size
+            return previous_resolve_alignment(
+                kv_cache_config,
+                vllm_config,
+                scheduler_block_size,
+                hash_block_size,
+            )
+
+        setattr(  # noqa: B010
+            resolve_cache_hit_alignment_tokens, "_tpu_dcp_fine_prefix_patch", True
+        )
+        kv_cache_utils.resolve_cache_hit_alignment_tokens = (
+            resolve_cache_hit_alignment_tokens
+        )
+        resolve_alignment = resolve_cache_hit_alignment_tokens
+    for module_name in ("vllm.v1.engine.core",):
+        module = sys.modules.get(module_name)
+        if module is not None and "resolve_cache_hit_alignment_tokens" in vars(module):
+            vars(module)["resolve_cache_hit_alignment_tokens"] = resolve_alignment
+
+    # (2) Skip registering partial-tail entries when hits stay block-aligned
+    # (e.g. a P/D consumer sharing fine request hashes for offload parity).
+    orig_cache_partial = FullAttentionManager._cache_partial_tail_block
+    if not getattr(orig_cache_partial, "_tpu_dcp_fine_prefix_patch", False):
+
+        @functools.wraps(orig_cache_partial)
+        def _cache_partial_tail_block(self, request, num_tokens):
+            if self.cache_hit_alignment_tokens >= self.block_size:
+                return
+            return orig_cache_partial(self, request, num_tokens)
+
+        setattr(  # noqa: B010
+            _cache_partial_tail_block, "_tpu_dcp_fine_prefix_patch", True
+        )
+        FullAttentionManager._cache_partial_tail_block = _cache_partial_tail_block
+
+    # (3) Coordinator. Patch the class (not the factory, which the hybrid PCP
     # patch owns) so a hash finer than the manager block is accepted only in
     # the DCP single-group case; otherwise the upstream __init__ runs as-is.
     cls = kv_cache_coordinator.UnitaryKVCacheCoordinator
@@ -1472,17 +1572,26 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
                 f"prefix_match_unit={hash_block_size} must divide the DCP "
                 f"manager block size {self.block_size}."
             )
-        # EAGLE/MTP drops one hash unit (not a whole block) from each hit; it
-        # must still cover the multi-module prefill lookahead.
-        if self.eagle_group_ids and hash_block_size < num_prefill_lookahead:
+        alignment = kv_cache_config.cache_hit_alignment_tokens
+        partial_hits = alignment is None or alignment < self.block_size
+        # EAGLE/MTP drops one hash unit (not a whole block) from each fine hit;
+        # it must still cover the multi-module prefill lookahead.
+        if (
+            partial_hits
+            and self.eagle_group_ids
+            and hash_block_size < num_prefill_lookahead
+        ):
             raise ValueError(
                 f"prefix_match_unit={hash_block_size} must be >= "
                 f"num_speculative_tokens={num_prefill_lookahead}."
             )
-        self.enable_partial_hash_hits = True
+        self.enable_partial_hash_hits = partial_hits
         # Lets cache_blocks' reachability mask and the partial-tail entry use
-        # hash-unit boundaries.
-        manager.cache_hit_alignment_tokens = hash_block_size
+        # hash-unit boundaries when partial hits are enabled, or stay
+        # block-aligned on P/D consumers.
+        manager.cache_hit_alignment_tokens = (
+            hash_block_size if partial_hits else self.block_size
+        )
 
     @functools.wraps(original_find)
     def find_longest_cache_hit(self, block_hashes, max_cache_hit_length):

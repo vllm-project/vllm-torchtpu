@@ -338,6 +338,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     # Scheduler prefix-cache hit length only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
+    # Scheduler/hashing & CoW copy gate only; never enters compiled forward graphs.
+    "TPU_DCP_PD_FINE_PREFIX",
     # Scheduler-only HBM free-queue prefix protection; never enters the graph.
     "VLLM_TPU_EVICT_PROTECT_PREFIX_BLOCKS",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",

@@ -1600,3 +1600,105 @@ def test_contiguous_alloc_scan_factor_env_override(monkeypatch):
         pool_on = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
         s_default.attach_block_pool(pool_on)
         assert getattr(pool_on, "_tpu_contiguous_alloc", False) is True
+
+
+def test_offload_namespace_isolates_fine_hash_unit():
+    from vllm_torchtpu.offload.raiden_store import derive_offload_namespace
+
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="minimax-m3", revision="main", quantization="fp8"
+        ),
+        cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256"),
+    )
+    kwargs = dict(
+        kernel_block_size=128,
+        per_block_shape=(128, 1, 576),
+        kv_dtype="torch.bfloat16",
+        device_block_size=128,
+        world_size=8,
+        num_kv_cache_groups=1,
+        num_kv_cache_tensors=1,
+        cp_geometry=(1, 8, 128),
+    )
+    ns_default = derive_offload_namespace(vllm_cfg, **kwargs)
+    ns_none = derive_offload_namespace(vllm_cfg, **kwargs, hash_block_size=None)
+    ns_128 = derive_offload_namespace(vllm_cfg, **kwargs, hash_block_size=128)
+    ns_256 = derive_offload_namespace(vllm_cfg, **kwargs, hash_block_size=256)
+    assert ns_default == ns_none
+    assert ns_128 != ns_default
+    assert ns_128 != ns_256
+
+
+def test_unaligned_fine_prefix_skips_probe_and_prefetch(monkeypatch):
+    """When hashes_per_chunk > 1 and num_local_tokens ends mid-chunk, offload
+    eligibility, tiered warmth probing, and remote lookup prefetch must
+    short-circuit with zero RPCs (matching _patch_vllm_offload_fine_prefix_alignment).
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+    from vllm.v1.kv_offload.base import make_offload_key
+
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+    )
+    # 1024-token chunks with 128-token fine hashes (hashes_per_chunk = 8).
+    fine_hashes = [f"h{i}".encode() for i in range(24)]
+    for chunk_idx in range(3):
+        seed_global_entries(
+            store, make_offload_key(fine_hashes[(chunk_idx + 1) * 8 - 1], 0), 1
+        )
+    s, _ = _scheduler(window_blocks=4)
+    s._raiden_manager = mgr
+    s.manager = mgr
+    s.config = SimpleNamespace(
+        kv_group_configs=(
+            SimpleNamespace(
+                group_idx=0,
+                tokens_per_block=1024,
+                tokens_per_chunk=1024,
+                hashes_per_chunk=8,
+                sliding_window_size_in_chunks=None,
+                is_eagle_group=False,
+            ),
+        ),
+        blocks_per_chunk=1,
+    )
+    req = SimpleNamespace(
+        request_id="fine-req",
+        num_tokens=3072,
+        block_hashes=fine_hashes,
+        skip_reading_prefix_cache=False,
+        kv_transfer_params=None,
+    )
+
+    # Mid-chunk hit (1024 + 128 = 1152): probe & prefetch must skip (0 RPCs).
+    store.calls.clear()
+    assert s.has_probeable_external_prefix(req, 1152) is False
+    assert s.peek_external_prefix_tokens_by_tier(req, 1152) == (0, 0)
+    with patch.object(
+        OffloadingConnectorScheduler,
+        "get_num_new_matched_tokens",
+        lambda _self, _req, _n, *_a, **_kw: (0, False),
+    ):
+        assert s.get_num_new_matched_tokens(req, 1152) == (0, False)
+    assert store.calls_named("lookup") == []
+
+    # Chunk-aligned hit (1024): probe & prefetch DO run and find chunks 1..2.
+    assert s.has_probeable_external_prefix(req, 1024) is True
+    assert s.peek_external_prefix_tokens_by_tier(req, 1024) == (0, 2047)
+    store.calls.clear()
+    with patch.object(
+        OffloadingConnectorScheduler,
+        "get_num_new_matched_tokens",
+        lambda _self, _req, _n, *_a, **_kw: (0, False),
+    ):
+        assert s.get_num_new_matched_tokens(req, 1024) == (0, False)
+    assert len(store.calls_named("lookup")) == 1

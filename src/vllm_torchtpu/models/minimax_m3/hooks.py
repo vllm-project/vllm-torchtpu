@@ -129,13 +129,11 @@ def _verify_dcp(vllm_config: "VllmConfig", block_size: int) -> None:
             f"--cp-kv-cache-interleave-size {block_size} (or leave it unset), "
             f"got {interleave}."
         )
-    from vllm_torchtpu import is_offloading_connector
+    from vllm_torchtpu import allows_dcp_fine_prefix_connector
 
     cache_config = vllm_config.cache_config
     kv_transfer_config = vllm_config.kv_transfer_config
-    allows_fine_prefix = kv_transfer_config is None or is_offloading_connector(
-        kv_transfer_config
-    )
+    allows_fine_prefix = allows_dcp_fine_prefix_connector(kv_transfer_config)
     if (
         cache_config.enable_prefix_caching
         and cache_config.prefix_match_unit is None
@@ -145,7 +143,7 @@ def _verify_dcp(vllm_config: "VllmConfig", block_size: int) -> None:
         # unit a prefix hit stops at that boundary (DCP 8: 1024 tokens). Hit
         # at sparse-block granularity, as without DCP (the patched single-
         # group coordinator copy-on-writes a partly shared block). P/D
-        # connectors (including TPUMultiConnector) hash at full logical blocks.
+        # connectors opt in via TPU_DCP_PD_FINE_PREFIX=1.
         cache_config.prefix_match_unit = block_size
     if (
         vllm_config.speculative_config is not None

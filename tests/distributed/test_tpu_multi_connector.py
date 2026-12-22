@@ -822,6 +822,86 @@ def test_prefix_match_unit_cleared_only_for_single_group_dcp():
     assert cfg_multi.cache_config.prefix_match_unit == 128
 
 
+def test_prefix_match_unit_preserved_when_pd_fine_prefix_enabled(monkeypatch):
+    import sys
+
+    import torch
+    from vllm.v1.kv_cache_interface import (
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MLAAttentionSpec,
+        SlidingWindowSpec,
+    )
+
+    monkeypatch.setenv("TPU_DCP_PD_FINE_PREFIX", "1")
+    mod = sys.modules[__name__]
+    monkeypatch.setattr(
+        mod, "TPURaidenConnector", _PrefixMatchUnitObserverChild, raising=False
+    )
+    monkeypatch.setattr(
+        mod,
+        "TPURaidenOffloadingConnector",
+        _PrefixMatchUnitObserverChild,
+        raising=False,
+    )
+    mla_group = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layer0"],
+                MLAAttentionSpec(
+                    block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+                ),
+            )
+        ],
+    )
+    cfg = _make_composed_config(
+        children=("TPURaidenConnector", "TPURaidenOffloadingConnector"),
+        dcp_size=8,
+    )
+    cfg.cache_config.enable_prefix_caching = True
+    cfg.cache_config.prefix_match_unit = 128
+    conn = TPUMultiConnector(cfg, KVConnectorRole.SCHEDULER, mla_group)
+    assert [c.seen_pmu for c in conn._connectors] == [128, 128]
+    assert cfg.cache_config.prefix_match_unit == 128
+
+    # Unsupported child connector fails closed and clears prefix_match_unit.
+    cfg_unsupported = _make_composed_config(
+        children=("_PrefixMatchUnitObserverChild", "TPURaidenOffloadingConnector"),
+        dcp_size=8,
+    )
+    cfg_unsupported.cache_config.enable_prefix_caching = True
+    cfg_unsupported.cache_config.prefix_match_unit = 128
+    conn_unsupported = TPUMultiConnector(
+        cfg_unsupported, KVConnectorRole.SCHEDULER, mla_group
+    )
+    assert [c.seen_pmu for c in conn_unsupported._connectors] == [None, None]
+    assert cfg_unsupported.cache_config.prefix_match_unit == 128
+
+    # Non-FullAttentionManager group must still clear prefix_match_unit so
+    # children agree with EngineCore's fallback to block-aligned hashes.
+    swa_group = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layer0"],
+                SlidingWindowSpec(
+                    block_size=128,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.bfloat16,
+                    sliding_window=256,
+                ),
+            )
+        ],
+    )
+    conn_swa = TPUMultiConnector(cfg, KVConnectorRole.SCHEDULER, swa_group)
+    assert [c.seen_pmu for c in conn_swa._connectors] == [None, None]
+    assert cfg.cache_config.prefix_match_unit == 128
+
+
 def test_composed_alignment_includes_pcp_size():
     # block_size=128 * max(pcp=2, dcp=1) -> 256-token logical block boundary.
     sched = TPUMultiConnector(

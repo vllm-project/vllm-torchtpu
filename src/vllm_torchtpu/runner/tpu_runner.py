@@ -860,6 +860,11 @@ class TPUModelRunner(GPUModelRunner):
     # Default for a runner built without __init__.
     _pp_wave: PPWave | PPRing | None = None
     _dp_step_other_decode: bool = False
+    _draft_hbm_num_blocks: int | None = None
+    _draft_hbm_layer_names: frozenset[str] = frozenset()
+    _draft_hbm_caches: tuple[torch.Tensor, ...] = ()
+    _draft_hbm_slot_lut: np.ndarray | None = None
+    _pending_dense_kv_block_copies: list[Any] | None = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -1030,7 +1035,9 @@ class TPUModelRunner(GPUModelRunner):
         # scheduler's `DraftHbmSlotDirectory`.
         self._draft_hbm_num_blocks: int | None = None
         self._draft_hbm_layer_names: frozenset[str] = frozenset()
+        self._draft_hbm_caches: tuple[torch.Tensor, ...] = ()
         self._draft_hbm_slot_lut: np.ndarray | None = None
+        self._pending_dense_kv_block_copies: list[Any] | None = None
         # req_id -> physical mamba slot id, plus the free-slot pool. Slots are
         # allocated when a request first appears and retained until its KV
         # ownership ends. Keying on req_id (rather than persistent-batch
@@ -1534,6 +1541,10 @@ class TPUModelRunner(GPUModelRunner):
             )
         else:
             kv_connector.start_load_kv(None)
+        # Apply deferred dense KV CoW copies after connector LUT updates
+        # (bind_connector_metadata) and urgent victim packs (start_load_kv)
+        # have read any evicted destination blocks.
+        self._flush_pending_dense_kv_block_copies()
 
     def maybe_wait_for_kv_save(self, nan_check: KVSaveNanCheck | None = None) -> None:
         if has_kv_transfer_group():
@@ -2124,6 +2135,7 @@ class TPUModelRunner(GPUModelRunner):
         num_target_blocks: int,
         draft_num_blocks: int,
         draft_layer_names: Collection[str],
+        draft_kv_caches: Sequence[torch.Tensor] = (),
     ) -> None:
         """Initialize the worker-side target-block -> draft-HBM-slot LUT."""
         if num_target_blocks <= 0 or draft_num_blocks <= 1:
@@ -2133,6 +2145,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         self._draft_hbm_num_blocks = int(draft_num_blocks)
         self._draft_hbm_layer_names = frozenset(draft_layer_names)
+        self._draft_hbm_caches = tuple(draft_kv_caches)
         self._draft_hbm_slot_lut = np.zeros(int(num_target_blocks), dtype=np.int32)
 
     def apply_draft_hbm_slot_updates(
@@ -2693,8 +2706,9 @@ class TPUModelRunner(GPUModelRunner):
         """Whether CoW copies run on the per-layer KV cache tensors.
 
         Only when DCP fine-grained prefix hits are active (see
-        ``_patch_vllm_dcp_fine_prefix_hits``), the one config whose copies
-        this path precompiles; any other emitter keeps the generic path.
+        ``_patch_vllm_dcp_fine_prefix_hits``) and local hits are fine-aligned
+        (excluding P/D consumers whose ``cache_hit_alignment_tokens`` stays at
+        the logical block size). Any other emitter keeps the generic path.
         Attention-only models outside the unified pool bind one tensor per
         layer whose dim 0 is the (kernel-granular) block axis. Mamba state
         without the unified pool is not block-indexed that way.
@@ -2713,38 +2727,85 @@ class TPUModelRunner(GPUModelRunner):
         cached = getattr(self, "_dense_kv_copy_cache", None)
         if cached is None or cached[0] is not kv_cache_config:
             unit = _dcp_fine_prefix_match_unit(kv_cache_config, self.vllm_config)
-            cached = (kv_cache_config, unit is not None)
+            alignment = kv_cache_config.cache_hit_alignment_tokens
+            supported = unit is not None and (alignment is None or alignment == unit)
+            cached = (kv_cache_config, supported)
             self._dense_kv_copy_cache = cached
         return cached[1]
 
-    def _dense_kv_copy_pool_sets(self) -> dict[int, list[torch.Tensor]]:
-        """Group the unique per-layer caches by manager-block split.
+    def _dense_kv_copy_target_and_draft_pool_sets(
+        self,
+    ) -> tuple[dict[int, list[torch.Tensor]], dict[int, list[torch.Tensor]]]:
+        """Group unique per-layer target and compact-draft caches by split.
 
         ``kv_caches`` may alias one tensor under several layers (shared KV).
         A manager block spans ``split = dim0 // num_blocks`` consecutive
         kernel blocks (under DCP, the rank-local slice of the logical block;
-        every rank copies its own slice under the same block ids). The MLA
-        latent cache and the DSA indexer cache are both such tensors.
+        every rank copies its own slice under the same block ids). Compact
+        draft layers (``TPU_RAIDEN_DRAFT_KV_HBM_SLOTS > 0``) have dim 0 scaled
+        by ``_draft_hbm_num_blocks`` and are translated through
+        ``_draft_hbm_slot_lut`` instead of raw target block IDs.
         """
         assert self.kv_cache_config is not None
-        if self._draft_hbm_num_blocks is not None:
-            raise NotImplementedError(
-                "Dense KV CoW block copies are unsupported with "
-                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS > 0"
-            )
         num_blocks = self.kv_cache_config.num_blocks
-        pool_sets: dict[int, list[torch.Tensor]] = {}
+        draft_num_blocks = self._draft_hbm_num_blocks
+        draft_cache_ids = (
+            frozenset(id(t) for t in self._draft_hbm_caches)
+            if draft_num_blocks is not None
+            else frozenset()
+        )
+        target_pool_sets: dict[int, list[torch.Tensor]] = {}
+        draft_pool_sets: dict[int, list[torch.Tensor]] = {}
         seen: set[int] = set()
         for cache in self.kv_caches:
-            if id(cache) in seen:
+            cache_id = id(cache)
+            if cache_id in seen:
                 continue
-            seen.add(id(cache))
-            assert cache.shape[0] % num_blocks == 0, (
-                f"KV cache dim 0 ({cache.shape[0]}) is not a multiple of "
-                f"num_blocks ({num_blocks})"
+            seen.add(cache_id)
+            if draft_num_blocks is not None and cache_id in draft_cache_ids:
+                assert cache.shape[0] % draft_num_blocks == 0, (
+                    f"Compact draft KV cache dim 0 ({cache.shape[0]}) is not a "
+                    f"multiple of draft_num_blocks ({draft_num_blocks})"
+                )
+                draft_pool_sets.setdefault(
+                    cache.shape[0] // draft_num_blocks, []
+                ).append(cache)
+            else:
+                assert cache.shape[0] % num_blocks == 0, (
+                    f"KV cache dim 0 ({cache.shape[0]}) is not a multiple of "
+                    f"num_blocks ({num_blocks})"
+                )
+                target_pool_sets.setdefault(cache.shape[0] // num_blocks, []).append(
+                    cache
+                )
+        if (
+            draft_num_blocks is not None
+            and self._draft_hbm_layer_names
+            and not draft_pool_sets
+        ):
+            raise RuntimeError(
+                "Compact draft HBM layers configured, but none found in kv_caches"
             )
-            pool_sets.setdefault(cache.shape[0] // num_blocks, []).append(cache)
-        return pool_sets
+        return target_pool_sets, draft_pool_sets
+
+    def _dense_kv_copy_pool_sets(self) -> dict[int, list[torch.Tensor]]:
+        """Group the unique per-layer target caches by manager-block split."""
+        target_pool_sets, _ = self._dense_kv_copy_target_and_draft_pool_sets()
+        return target_pool_sets
+
+    def _flush_pending_dense_kv_block_copies(self) -> None:
+        """Apply deferred dense KV CoW copies after connector setup finishes.
+
+        When a KV connector is active, `bind_connector_metadata` (which updates
+        the compact draft HBM LUT) and `start_load_kv` (which packs evicted
+        blocks' old contents for urgent write-back stores) must run before CoW
+        copies overwrite destination blocks.
+        """
+        copies = self._pending_dense_kv_block_copies
+        if not copies:
+            return
+        self._pending_dense_kv_block_copies = None
+        self._apply_dense_kv_cache_block_copies(copies)
 
     def _apply_dense_kv_cache_block_copies(self, copies) -> None:
         """Copy CoW blocks in every per-layer KV cache tensor.
@@ -2754,18 +2815,68 @@ class TPUModelRunner(GPUModelRunner):
         few fixed shapes instead of one per copy count.
         """
         assert copies, "dense KV block copy requires at least one pair"
-        for split, pools in self._dense_kv_copy_pool_sets().items():
+        target_pool_sets, draft_pool_sets = (
+            self._dense_kv_copy_target_and_draft_pool_sets()
+        )
+        for split, pools in target_pool_sets.items():
             pairs = [
                 (c.src_block_id * split + j, c.dst_block_id * split + j)
                 for c in copies
                 for j in range(split)
             ]
             pairs = self._pad_to_bucket(pairs, pad=(0, 0))
-            src_t = torch.tensor([s for s, _ in pairs], dtype=torch.int32).to(
-                self.device, non_blocking=True
+            src_t = stage_h2d_upload(
+                self, torch.tensor([s for s, _ in pairs], dtype=torch.int32)
             )
-            dst_t = torch.tensor([d for _, d in pairs], dtype=torch.int32).to(
-                self.device, non_blocking=True
+            dst_t = stage_h2d_upload(
+                self, torch.tensor([d for _, d in pairs], dtype=torch.int32)
+            )
+            copy_pool_blocks(pools, src_t, dst_t)
+
+        if not draft_pool_sets:
+            return
+        lut = self._draft_hbm_slot_lut
+        if lut is None:
+            raise RuntimeError(
+                "Dense KV CoW copy with compact draft pools requires an "
+                "initialized draft HBM slot LUT"
+            )
+        lut_len = len(lut)
+        draft_slot_pairs: list[tuple[int, int]] = []
+        for c in copies:
+            src_bid = int(c.src_block_id)
+            dst_bid = int(c.dst_block_id)
+            if not (0 <= src_bid < lut_len and 0 <= dst_bid < lut_len):
+                raise IndexError(
+                    f"Dense KV CoW copy target block out of LUT range [0, {lut_len}): "
+                    f"src={src_bid}, dst={dst_bid}"
+                )
+            dst_slot = int(lut[dst_bid])
+            if dst_slot == 0:
+                # CoW block lies outside the request's active draft SWA window.
+                continue
+            src_slot = int(lut[src_bid])
+            if src_slot <= 0:
+                raise RuntimeError(
+                    f"Dense KV CoW copy: target block {src_bid} has null draft "
+                    f"slot 0 while destination block {dst_bid} has live draft "
+                    f"slot {dst_slot}"
+                )
+            draft_slot_pairs.append((src_slot, dst_slot))
+        if not draft_slot_pairs:
+            return
+        for split, pools in draft_pool_sets.items():
+            pairs = [
+                (src_slot * split + j, dst_slot * split + j)
+                for src_slot, dst_slot in draft_slot_pairs
+                for j in range(split)
+            ]
+            pairs = self._pad_to_bucket(pairs, pad=(0, 0))
+            src_t = stage_h2d_upload(
+                self, torch.tensor([s for s, _ in pairs], dtype=torch.int32)
+            )
+            dst_t = stage_h2d_upload(
+                self, torch.tensor([d for _, d in pairs], dtype=torch.int32)
             )
             copy_pool_blocks(pools, src_t, dst_t)
 
@@ -2779,19 +2890,22 @@ class TPUModelRunner(GPUModelRunner):
         """
         if not self._dense_kv_copy_supported():
             return
-        pool_sets = self._dense_kv_copy_pool_sets()
+        target_pool_sets, draft_pool_sets = (
+            self._dense_kv_copy_target_and_draft_pool_sets()
+        )
         # At most one CoW pair per newly scheduled request per step.
         with self._precompile_timed("dense KV CoW copies"), torch.no_grad():
-            for split, pools in pool_sets.items():
-                synchronize_tensors(pools)
-                limit = self._bucket_len(self.max_num_reqs * split)
-                n = 8
-                while n <= limit:
-                    src = torch.zeros(n, dtype=torch.int32).to(self.device)
-                    dst = torch.zeros(n, dtype=torch.int32).to(self.device)
-                    copy_pool_blocks(pools, src, dst)
-                    n *= 4
-                synchronize_tensors(pools)
+            for pool_sets in (target_pool_sets, draft_pool_sets):
+                for split, pools in pool_sets.items():
+                    synchronize_tensors(pools)
+                    limit = self._bucket_len(self.max_num_reqs * split)
+                    n = 8
+                    while n <= limit:
+                        src = torch.zeros(n, dtype=torch.int32).to(self.device)
+                        dst = torch.zeros(n, dtype=torch.int32).to(self.device)
+                        copy_pool_blocks(pools, src, dst)
+                        n *= 4
+                    synchronize_tensors(pools)
 
     def _prepare_async_token_substitution_indices(
         self, start_index: int, num_reqs: int, num_scheduled_tokens_per_req: np.ndarray
@@ -3204,7 +3318,13 @@ class TPUModelRunner(GPUModelRunner):
         if use_page_local_copy:
             self._apply_kv_cache_block_copies(copies)
         elif use_dense_copy:
-            self._apply_dense_kv_cache_block_copies(copies)
+            if has_kv_transfer_group():
+                assert not self._pending_dense_kv_block_copies, (
+                    "Previous step's deferred dense KV CoW copies were not flushed"
+                )
+                self._pending_dense_kv_block_copies = list(copies)
+            else:
+                self._apply_dense_kv_cache_block_copies(copies)
         return result
 
     def _modify_prev_results(self):

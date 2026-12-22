@@ -2306,8 +2306,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
             max_caps = [c for c in (arg_max, req_max) if c is not None]
             cap = min(max_caps) if max_caps else None
-            if (req_status is None or not req_status.transfer_jobs) and (
-                cap is None or cap > 0
+            if (
+                (req_status is None or not req_status.transfer_jobs)
+                and (cap is None or cap > 0)
+                and self._is_offload_lookup_aligned(num_computed_tokens)
             ):
                 found = self._prefix_offload_keys(request, num_computed_tokens)
                 if found is not None and found[1]:
@@ -2513,12 +2515,21 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         ):
             self._refresh_chain(req_id)
 
+    def _is_offload_lookup_aligned(self, num_local_tokens: int) -> bool:
+        """Whether ``num_local_tokens`` lands on chunk boundaries for every
+        fine-hashed group (matching `_patch_vllm_offload_fine_prefix_alignment`)."""
+        from vllm_torchtpu import is_offload_lookup_aligned
+
+        return is_offload_lookup_aligned(self.config.kv_group_configs, num_local_tokens)
+
     def has_probeable_external_prefix(
         self, request: Request, num_local_tokens: int
     ) -> bool:
         """O(1) zero-RPC check: True iff at least one full external chunk
         remains past ``num_local_tokens`` for every offloaded prefix group."""
-        if request.skip_reading_prefix_cache:
+        if request.skip_reading_prefix_cache or not self._is_offload_lookup_aligned(
+            num_local_tokens
+        ):
             return False
         limit = max(request.num_tokens - 1, 0)
         if num_local_tokens >= limit:

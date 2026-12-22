@@ -162,17 +162,19 @@ class TPUMultiConnector(MultiConnector):
     def __init__(self, vllm_config, role, kv_cache_config):
         _validate_draft_kv_swa_cap_agreement(vllm_config)
         # MultiConnector replaces kv_transfer_config with each child's config
-        # when constructing children. Under single-group DCP, EngineCore
-        # disables fine-grained prefix hits for the parent TPUMultiConnector
-        # (vllm_torchtpu.__init__._patch_vllm_dcp_fine_prefix_hits), so clear
-        # prefix_match_unit under the same single-group condition while
-        # constructing children so an offloading child resolves the same
-        # block-aligned tokens_per_hash as EngineCore's block hasher.
+        # when constructing children. Under single-group DCP, clear
+        # prefix_match_unit while constructing children whenever EngineCore
+        # itself does not apply fine-grained DCP hashing for this parent
+        # config, so an offloading child resolves the exact same
+        # tokens_per_hash as EngineCore's block hasher.
+        from vllm_torchtpu import _dcp_fine_prefix_match_unit
+
         clear_pmu = (
             kv_cache_config is not None
             and len(kv_cache_config.kv_cache_groups) == 1
             and vllm_config.parallel_config.decode_context_parallel_size > 1
             and vllm_config.cache_config.prefix_match_unit is not None
+            and _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) is None
         )
         orig_pmu = vllm_config.cache_config.prefix_match_unit if clear_pmu else None
         if clear_pmu:

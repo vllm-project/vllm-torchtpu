@@ -58,3 +58,57 @@ class TestMinimaxDcpPrefixMatchUnit:
         )
         _verify_dcp(vllm_config, block_size=128)
         assert vllm_config.cache_config.prefix_match_unit == expected_pmu
+
+    @pytest.mark.parametrize(
+        ("connector_name", "extra", "expected_pmu"),
+        [
+            ("TPURaidenConnector", {}, 128),
+            (
+                "TPUMultiConnector",
+                {
+                    "connectors": [
+                        {"kv_connector": "TPURaidenConnector"},
+                        {"kv_connector": "TPURaidenOffloadingConnector"},
+                    ]
+                },
+                128,
+            ),
+            (
+                "TPUMultiConnector",
+                {
+                    "connectors": [
+                        {"kv_connector": "NixlConnector"},
+                        {"kv_connector": "TPURaidenOffloadingConnector"},
+                    ]
+                },
+                None,
+            ),
+            ("NixlConnector", {}, None),
+        ],
+    )
+    def test_verify_dcp_prefix_match_unit_opts_in_pd_connectors(
+        self, monkeypatch, connector_name, extra, expected_pmu
+    ):
+        monkeypatch.setenv("TPU_DCP_PD_FINE_PREFIX", "1")
+        vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=8,
+                decode_context_parallel_size=8,
+                cp_kv_cache_interleave_size=128,
+            ),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(num_key_value_heads=4)
+            ),
+            cache_config=SimpleNamespace(
+                enable_prefix_caching=True,
+                prefix_match_unit=None,
+            ),
+            kv_transfer_config=SimpleNamespace(
+                kv_connector=connector_name,
+                kv_connector_extra_config=extra,
+            ),
+            speculative_config=None,
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        )
+        _verify_dcp(vllm_config, block_size=128)
+        assert vllm_config.cache_config.prefix_match_unit == expected_pmu
