@@ -545,11 +545,10 @@ SUITES: dict[str, Suite] = {
         ),
         Suite(
             "functional",
-            "every lane with the nightly tests and the light perf/eval steps,"
-            " no heavy perf",
-            stages=(_ALL_LANES,),
+            "CPU checks, test wheels, TPU tests, integration, and verify with"
+            " nightly tests (no perf)",
+            stages=((*_CPU_STAGE, *_DEFAULT_TPU),),
             nightly=True,
-            heavy_perf=False,
         ),
         Suite(
             "performance",
@@ -1922,8 +1921,8 @@ def run_bootstrap(
     suite = choose_suite(ctx)
     nightly = ctx.nightly_env or suite.nightly
     # The suite decides the heavy perf steps, else they follow NIGHTLY. There
-    # is no build-level input: CI_SUITE=functional/performance are the ways to
-    # ask for one without the other.
+    # is no build-level input: CI_SUITE=performance is the way to ask for heavy
+    # perf without NIGHTLY=1.
     heavy_perf = nightly if suite.heavy_perf is None else suite.heavy_perf
     # A build tied to a PR (a push, `/ci run`, `/ci precheck` or a merge-queue
     # build) fails fast: its first failure already answers whether the change
