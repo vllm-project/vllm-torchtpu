@@ -1418,6 +1418,8 @@ class TestTpuCompilerCache:
     ):
         import threading
 
+        import torch
+
         from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
