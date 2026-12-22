@@ -8,12 +8,15 @@ records (`load_measurements`) without requiring TPU hardware or serving imports.
 
 ## Supported Models
 
-Three locked basis models are shipped in `data/presets/models.json`, each verified
+Six locked basis models are shipped in `data/presets/models.json`, each verified
 against a pinned HuggingFace `config.json` snapshot and Hub parameter manifest:
 
 - `qwen3.5-397b` (`Qwen/Qwen3.5-397B-A17B-FP8`)
 - `kimi-k3` (`moonshotai/Kimi-K3`)
 - `glm-5.2` (`zai-org/GLM-5.2-FP8`)
+- `qwen3.8-flash-next` (`Qwen/Qwen3.8-Flash-Next-FP8`)
+- `deepseek-v4.1-flash` (`deepseek-ai/DeepSeek-V4.1-Flash`)
+- `minimax-m3.1-flash` (`MiniMaxAI/MiniMax-M3.1-Flash`)
 
 Any HuggingFace config whose architecture does not match a validated preset raises
 `UnsupportedArchitectureError`.
@@ -99,3 +102,5 @@ Run `python -m vllm_torchtpu.megakernel.advisor serve --help` for workbench serv
    `tests/megakernel/data/advisor/hf_configs/`.
 2. Add the model geometry and dtype entry to `data/presets/models.json` and
    reference topologies to `data/presets/deployments.json`.
+3. Update the reference parameter count entry in
+   `tests/megakernel/data/advisor/hub_param_totals.json`.
