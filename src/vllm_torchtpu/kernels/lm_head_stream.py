@@ -56,7 +56,7 @@ def vmem_bytes(rows: int, hidden: int, vocab: int) -> int:
     tail = _tail(vocab) or 16  # unused (16 rows) when there is no tail
     return (
         rows * hidden * 2  # activation rows (bf16)
-        + (SLOTS * CHUNK_ROWS + tail) * hidden * 2  # weight ring + tail chunk
+        + (SLOTS + 1) * CHUNK_ROWS * hidden * 2  # weight ring + tail chunk
         + (OUT_SLOTS * CHUNK_ROWS + tail) * rows * 2  # output staging
         + rows * CHUNK_ROWS * 4  # f32 product
     )
@@ -82,13 +82,19 @@ def _dot(x, w):
     )
 
 
-def _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit):
+def _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit, pad_tail=False):
     """Walk the weight in `CHUNK_ROWS`-row chunks (the last one the tail),
     calling ``emit(c, cols, logits)`` per chunk: ``c`` its index (traced for
     full chunks, the Python int ``full`` for the tail), ``cols`` its output
-    column slice, ``logits`` the f32 product."""
+    column slice, ``logits`` the f32 product. ``pad_tail``: ``tbuf`` is a
+    whole chunk whose rows past the tail are zeroed, so the tail's product
+    and column slice are a whole chunk wide (zero columns past the vocab)."""
     ch, ns = CHUNK_ROWS, SLOTS
     full, tail = vocab // ch, _tail(vocab)
+    if pad_tail and tail:
+        tbuf[pl.ds(tail, ch - tail), :] = jnp.zeros(
+            (ch - tail, tbuf.shape[1]), tbuf.dtype
+        )
 
     def copy(c, slot):
         rows = pl.ds(pl.multiple_of(c * ch, ch), ch)
@@ -96,7 +102,8 @@ def _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit):
 
     tcopy = None
     if tail:
-        tcopy = pltpu.make_async_copy(w_hbm.at[pl.ds(full * ch, tail)], tbuf, tsem)
+        dst = tbuf.at[pl.ds(0, tail)] if pad_tail else tbuf
+        tcopy = pltpu.make_async_copy(w_hbm.at[pl.ds(full * ch, tail)], dst, tsem)
     for c in range(min(ns - 1, full)):
         copy(c, c).start()
     if tail and full < ns - 1:
@@ -123,14 +130,18 @@ def _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit):
     lax.fori_loop(0, full, body, 0)
     if tail:
         tcopy.wait()
-        emit(full, pl.ds(full * ch, tail), _dot(x_ref[...], tbuf[...]))
+        emit(
+            full,
+            pl.ds(full * ch, ch if pad_tail else tail),
+            _dot(x_ref[...], tbuf[...]),
+        )
 
 
-def _scratch(rows, hidden, vocab, dtype, stage_shape):
+def _scratch(rows, hidden, vocab, dtype, stage_shape, pad_tail=False):
     tail = _tail(vocab) or 16  # unused (16 rows) when there is no tail
     return [
         pltpu.VMEM((SLOTS, CHUNK_ROWS, hidden), dtype),
-        pltpu.VMEM((tail, hidden), dtype),
+        pltpu.VMEM((CHUNK_ROWS if pad_tail else tail, hidden), dtype),
         pltpu.VMEM((OUT_SLOTS, *stage_shape, CHUNK_ROWS), dtype),
         pltpu.VMEM((*stage_shape, tail), dtype),
         pltpu.SemaphoreType.DMA((SLOTS,)),
@@ -144,6 +155,9 @@ def lm_head_logits(x: jax.Array, w: jax.Array, interpret=False) -> jax.Array:
     rows, hidden = x.shape
     vocab = w.shape[0]
     full, tail = vocab // CHUNK_ROWS, _tail(vocab)
+    # The tail as a zero-padded whole chunk (the fused all-to-all's form, so
+    # both give a row the same dot) when it is whole bf16 sublane tiles.
+    pad = tail % 16 == 0
 
     def kernel(x_ref, w_hbm, o_hbm, buf, tbuf, stage, tstage, sem, tsem, osem):
         def out_copy(c, s, cols):
@@ -156,8 +170,8 @@ def lm_head_logits(x: jax.Array, w: jax.Array, interpret=False) -> jax.Array:
             )
 
         def emit(c, cols, logits):
-            if isinstance(c, int):  # the tail chunk
-                tstage[...] = logits.astype(tstage.dtype)
+            if isinstance(c, int):  # the tail chunk (a whole chunk when padded)
+                tstage[...] = logits[:, :tail].astype(tstage.dtype)
                 tail_out.start()
                 return
             s = lax.rem(c, OUT_SLOTS)
@@ -172,7 +186,7 @@ def lm_head_logits(x: jax.Array, w: jax.Array, interpret=False) -> jax.Array:
             stage[s] = logits.astype(stage.dtype)
             out_copy(c, s, cols).start()
 
-        _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit)
+        _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit, pad_tail=pad)
         for c in range(max(full - OUT_SLOTS, 0), full):
             out_copy(c, c % OUT_SLOTS, pl.ds(c * CHUNK_ROWS, CHUNK_ROWS)).wait()
         if tail:
@@ -187,7 +201,7 @@ def lm_head_logits(x: jax.Array, w: jax.Array, interpret=False) -> jax.Array:
         out_specs=pl.BlockSpec(memory_space=pl.ANY),
         out_shape=jax.ShapeDtypeStruct((rows, vocab), x.dtype),
         scratch_shapes=[
-            *_scratch(rows, hidden, vocab, w.dtype, (rows,)),
+            *_scratch(rows, hidden, vocab, w.dtype, (rows,), pad_tail=pad),
             pltpu.SemaphoreType.DMA((OUT_SLOTS + 1,)),
         ],
         compiler_params=pltpu.CompilerParams(
@@ -196,6 +210,29 @@ def lm_head_logits(x: jax.Array, w: jax.Array, interpret=False) -> jax.Array:
         name="lm_head_stream",
         interpret=interpret,
     )(x, w)
+
+
+def padded_vocab(vocab: int) -> int:
+    """Output columns of `lm_head_logits_all_to_all`: whole chunks."""
+    return pl.cdiv(vocab, CHUNK_ROWS) * CHUNK_ROWS
+
+
+def a2a_vmem_bytes(rows_out: int, rows: int, hidden: int, vocab: int) -> int:
+    """VMEM of a `lm_head_logits_all_to_all` call delivering ``rows_out``
+    rows (from every rank) on each rank."""
+    return vmem_bytes(rows, hidden, vocab) + rows_out * padded_vocab(vocab) * 2
+
+
+def fits_all_to_all(
+    rows_out: int, rows: int, hidden: int, vocab: int, budget: int
+) -> bool:
+    """Whether a fused call fits ``budget`` bytes of VMEM (its tail must be
+    a whole number of bf16 sublane tiles: it is zero-padded to a chunk)."""
+    return (
+        fits(rows, hidden, vocab, budget)
+        and _tail(vocab) % 16 == 0
+        and a2a_vmem_bytes(rows_out, rows, hidden, vocab) <= budget
+    )
 
 
 def lm_head_logits_all_to_all(
@@ -213,19 +250,25 @@ def lm_head_logits_all_to_all(
     ``shard_map`` over a 1-D mesh of ``n`` ranks; ``rank`` (int32 ``[1]``) is
     this device's mesh index.
 
-    Returns ``[n, rpr, vocab]``: ``[s]`` is rank ``s``'s logits of this
-    rank's row block, what `lm_head_logits` on every rank then an all-to-all
-    of its ``[n, rpr, vocab]`` output deliver (the same per-row dot, moved).
-    ``gather``: every rank receives all of ``x``'s rows instead (an
-    all-gather, ``rpr`` = rows)."""
+    Returns ``[n, rpr, padded_vocab(vocab)]``: ``[s, :, :vocab]`` is rank
+    ``s``'s logits of this rank's row block, what `lm_head_logits` on every
+    rank then an all-to-all of its ``[n, rpr, vocab]`` output deliver (the
+    same per-row dot, moved); the pad columns are 0. ``gather``: every rank
+    receives all of ``x``'s rows instead (an all-gather, ``rpr`` = rows).
+
+    Peers write into a VMEM receive buffer (the same scratch offset on every
+    rank), which goes to the output in HBM once every chunk has arrived."""
     rows, hidden = x.shape
     vocab = w.shape[0]
     blocks = 1 if gather else n
     rpr = rows // blocks
     if rpr * blocks != rows:
         raise ValueError(f"{rows} rows do not split over {n} ranks")
+    if _tail(vocab) % 16:
+        raise ValueError(f"a {vocab}-row shard's tail is not whole sublane tiles")
     ch = CHUNK_ROWS
-    full, tail = vocab // ch, _tail(vocab)
+    chunks = pl.cdiv(vocab, ch)
+    vp = chunks * ch
     mesh = pl.DeviceIdType.MESH
 
     def kernel(
@@ -236,32 +279,44 @@ def lm_head_logits_all_to_all(
         buf,
         tbuf,
         stage,
-        tstage,
+        recv,
         sem,
         tsem,
         send_sem,
         recv_sem,
+        out_sem,
     ):
         me = rank_ref[0]
 
         def block(d):
             return 0 if gather else d
 
-        def sends(src, s, cols):
-            """The chunk's copies from staging ``src`` (send semaphore ``s``):
-            this rank's own block, then one per peer, the i-th to me + i (no
-            two ranks' i-th sends share a target)."""
-            out = [
-                pltpu.make_async_copy(
-                    src.at[block(me)], o_hbm.at[me, :, cols], send_sem.at[s]
-                )
-            ]
+        def cols(c):
+            start = c * ch if isinstance(c, int) else pl.multiple_of(c * ch, ch)
+            return pl.ds(start, ch)
+
+        def when(cond, fn):
+            """`pl.when` for a traced chunk index, plain Python for the tail's."""
+            if isinstance(cond, bool):
+                if cond:
+                    fn()
+            else:
+                pl.when(cond)(fn)
+
+        def sends(c):
+            """Chunk ``c``'s copies from its staging slot: this rank's own
+            block, then one per peer, the i-th to me + i (no two ranks' i-th
+            sends share a target)."""
+            s = c % OUT_SLOTS if isinstance(c, int) else lax.rem(c, OUT_SLOTS)
+            src = stage.at[s]
+            dst = recv.at[me, :, cols(c)]
+            out = [pltpu.make_async_copy(src.at[block(me)], dst, send_sem.at[s])]
             for step in range(1, n):
                 d = lax.rem(me + step, n)
                 out.append(
                     pltpu.make_async_remote_copy(
                         src.at[block(d)],
-                        o_hbm.at[me, :, cols],
+                        dst,
                         send_sem.at[s],
                         recv_sem.at[me],
                         device_id=(d,),
@@ -270,63 +325,47 @@ def lm_head_logits_all_to_all(
                 )
             return out
 
-        def wait_sends(copies):
+        def wait_sends(c):
+            copies = sends(c)
             copies[0].wait()
-            for c in copies[1:]:
-                c.wait_send()
+            for cp in copies[1:]:
+                cp.wait_send()
 
-        def chunk_cols(c):
-            return pl.ds(pl.multiple_of(c * ch, ch), ch)
+        def barrier():
+            # Every peer is in the call (its receive buffer may be written);
+            # the first weight chunks are already streaming.
+            sem_ = pltpu.get_barrier_semaphore()
+            for d in range(n):
+                pl.semaphore_signal(sem_, inc=1, device_id=(d,), device_id_type=mesh)
+            pl.semaphore_wait(sem_, n)
 
-        def emit(c, cols, logits):
+        def emit(c, _, logits):
             logits = logits.astype(stage.dtype)
-            if isinstance(c, int):  # the tail chunk
-                for d in range(blocks):
-                    tstage[d] = logits[d * rpr : (d + 1) * rpr]
-                for cp in sends(tstage, OUT_SLOTS, cols):
-                    cp.start()
-                return
-            s = lax.rem(c, OUT_SLOTS)
-
-            @pl.when(c == 0)
-            def _():
-                # Every peer is in the call (its output may be written); the
-                # first weight chunks are already streaming.
-                barrier = pltpu.get_barrier_semaphore()
-                for d in range(n):
-                    pl.semaphore_signal(
-                        barrier, inc=1, device_id=(d,), device_id_type=mesh
-                    )
-                pl.semaphore_wait(barrier, n)
-
-            @pl.when(c >= OUT_SLOTS)
-            def _():
-                wait_sends(sends(stage.at[s], s, chunk_cols(c - OUT_SLOTS)))
-
+            s = c % OUT_SLOTS if isinstance(c, int) else lax.rem(c, OUT_SLOTS)
+            when(c == 0, barrier)
+            when(c >= OUT_SLOTS, lambda: wait_sends(c - OUT_SLOTS))
             for d in range(blocks):
                 stage[s, d] = logits[d * rpr : (d + 1) * rpr]
-            for cp in sends(stage.at[s], s, cols):
+            for cp in sends(c):
                 cp.start()
 
-        _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit)
-        for c in range(max(full - OUT_SLOTS, 0), full):
-            wait_sends(sends(stage.at[c % OUT_SLOTS], c % OUT_SLOTS, chunk_cols(c)))
-        if tail:
-            wait_sends(sends(tstage, OUT_SLOTS, pl.ds(full * ch, tail)))
-        # Each peer sends one [rpr, chunk] block per chunk (staging blocks
-        # stand in for their byte counts).
+        _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit, pad_tail=True)
+        for c in range(max(chunks - OUT_SLOTS, 0), chunks):
+            wait_sends(c)
+        # Each peer sends one [rpr, chunk] block per chunk (a staging block
+        # stands in for its byte count).
+        blk = stage.at[0, 0]
         for step in range(1, n):
             src = lax.rem(me + n - step, n)
-            blk = stage.at[0, 0]
 
-            def recv(i, carry, src=src, blk=blk):
+            def wait_recv(i, carry, src=src):
                 pltpu.make_async_copy(blk, blk, recv_sem.at[src]).wait()
                 return carry
 
-            lax.fori_loop(0, full, recv, 0)
-            if tail:
-                tblk = tstage.at[0]
-                pltpu.make_async_copy(tblk, tblk, recv_sem.at[src]).wait()
+            lax.fori_loop(0, chunks, wait_recv, 0)
+        out = pltpu.make_async_copy(recv, o_hbm, out_sem.at[0])
+        out.start()
+        out.wait()
 
     return pl.pallas_call(
         kernel,
@@ -335,19 +374,25 @@ def lm_head_logits_all_to_all(
             pl.BlockSpec(memory_space=pltpu.VMEM),
             pl.BlockSpec(memory_space=pl.ANY),
         ],
-        # In HBM: peers write its column slices, the tail's not 128-aligned.
         out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-        out_shape=jax.ShapeDtypeStruct((n, rpr, vocab), x.dtype),
+        out_shape=jax.ShapeDtypeStruct((n, rpr, vp), x.dtype),
         scratch_shapes=[
-            *_scratch(rows, hidden, vocab, w.dtype, (blocks, rpr)),
-            pltpu.SemaphoreType.DMA((OUT_SLOTS + 1,)),
+            pltpu.VMEM((SLOTS, ch, hidden), w.dtype),
+            pltpu.VMEM((ch, hidden), w.dtype),
+            pltpu.VMEM((OUT_SLOTS, blocks, rpr, ch), x.dtype),
+            pltpu.VMEM((n, rpr, vp), x.dtype),
+            pltpu.SemaphoreType.DMA((SLOTS,)),
+            pltpu.SemaphoreType.DMA(()),
+            pltpu.SemaphoreType.DMA((OUT_SLOTS,)),
             pltpu.SemaphoreType.DMA((n,)),
+            pltpu.SemaphoreType.DMA((1,)),
         ],
         compiler_params=pltpu.CompilerParams(
             # Its barrier spans every rank of the 1-D TP mesh, as the Pallas
             # TP all-reduce's does.
             collective_id=ar.COLLECTIVE_ID,
-            vmem_limit_bytes=vmem_bytes(rows, hidden, vocab) + VMEM_HEADROOM,
+            vmem_limit_bytes=a2a_vmem_bytes(n * rpr, rows, hidden, vocab)
+            + VMEM_HEADROOM,
         ),
         name="lm_head_stream_ag" if gather else "lm_head_stream_a2a",
         interpret=interpret,

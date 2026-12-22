@@ -89,7 +89,9 @@ def _make_a2a_op(mesh, gather: bool):
     )
     blocks = 1 if gather else n
     op.register_fake(
-        lambda x, w, rank: x.new_empty((n, x.shape[0] // blocks, w.shape[0]))
+        lambda x, w, rank: x.new_empty(
+            (n, x.shape[0] // blocks, kernel.padded_vocab(w.shape[0]))
+        )
     )
     return op
 
@@ -108,17 +110,18 @@ class _AllToAll:
 def selected_logits_all_gather(
     head: torch.nn.Module, x: torch.Tensor
 ) -> torch.Tensor | None:
-    """``[n, rows, shard]``: block ``s`` is TP rank ``s``'s LM head shard
-    logits of every row of ``x [rows, hidden]``, from the fused kernel's
-    all-gather form (`arm_all_to_all`): what the head and an all-gather of
-    its output give. None when it is not armed or the call does not fit it
-    (a static shape test: the caller keeps the unfused head and gather)."""
+    """``[n, rows, padded shard]``: block ``s`` is TP rank ``s``'s LM head
+    shard logits of every row of ``x [rows, hidden]`` (columns past the
+    shard are 0), from the fused kernel's all-gather form (`arm_all_to_all`):
+    what the head and an all-gather of its output give. None when it is not
+    armed or the call does not fit it (a static shape test: the caller keeps
+    the unfused head and gather)."""
     method = getattr(head, "quant_method", None)
     a2a = getattr(method, "a2a", None)
     if (
         a2a is None
         or a2a.gather_op is None
-        or not method.streams(x.shape[0], x, head.weight)
+        or not method.fuses(a2a.n * x.shape[0], x.shape[0], x, head.weight)
     ):
         return None
     return a2a.gather_op(x.contiguous(), head.weight, a2a.rank)
@@ -141,6 +144,15 @@ class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
         too many rows, not bf16, or its buffers do not fit VMEM)."""
         return x.dtype == weight.dtype == torch.bfloat16 and kernel.fits(
             rows, weight.shape[1], weight.shape[0], self.vmem_budget
+        )
+
+    def fuses(
+        self, rows_out: int, rows: int, x: torch.Tensor, weight: torch.Tensor
+    ) -> bool:
+        """Whether a ``rows``-row call delivering ``rows_out`` rows per rank
+        takes the fused all-to-all / all-gather kernel."""
+        return x.dtype == weight.dtype == torch.bfloat16 and kernel.fits_all_to_all(
+            rows_out, rows, weight.shape[1], weight.shape[0], self.vmem_budget
         )
 
     def apply(
@@ -186,10 +198,11 @@ def arm(model: torch.nn.Module) -> bool:
 def verify_rows_all_to_all(
     head: torch.nn.Module, x: torch.Tensor
 ) -> torch.Tensor | None:
-    """``[n, rows / n, shard]``: block ``s`` is TP rank ``s``'s LM head shard
-    logits of this rank's row block of ``x [rows, hidden]`` (block ``d``
-    goes to TP rank ``d``), from the fused kernel (`arm_all_to_all`): what
-    the head and an all-to-all of its ``[n, rows / n, shard]`` output give.
+    """``[n, rows / n, padded shard]``: block ``s`` is TP rank ``s``'s LM
+    head shard logits of this rank's row block of ``x [rows, hidden]``
+    (block ``d`` goes to TP rank ``d``; columns past the shard are 0), from
+    the fused kernel (`arm_all_to_all`): what the head and an all-to-all of
+    its ``[n, rows / n, shard]`` output give.
     None when it is not armed or the call does not fit it (a static shape
     test: the caller keeps the unfused head and all-to-all)."""
     method = getattr(head, "quant_method", None)
@@ -199,7 +212,7 @@ def verify_rows_all_to_all(
         a2a is None
         or a2a.op is None
         or rows % a2a.n
-        or not method.streams(rows, x, head.weight)
+        or not method.fuses(rows, rows, x, head.weight)
     ):
         return None
     return a2a.op(x.contiguous(), head.weight, a2a.rank)
@@ -284,7 +297,11 @@ def _a2a_selftest(model, head, tp, device) -> tuple[bool, dict[bool, int]]:
                 )
             if isinstance(ref, funcol.AsyncCollectiveTensor):
                 ref = funcol.wait_tensor(ref)
-            ok = ok and _bitwise_equal(got, ref.view(n, rpr, vocab))
+            ok = (
+                ok
+                and _bitwise_equal(got[..., :vocab], ref.view(n, rpr, vocab))
+                and not got[..., vocab:].any().item()
+            )
             checked[gather] += 1
     finally:
         faulthandler.cancel_dump_traceback_later()

@@ -94,16 +94,20 @@ def _unfused(x, w, gather=False):
 def test_fused_equals_head_then_all_to_all(interpret, rows, vocab):
     x, w = _inputs(rows, vocab)
     got, want = _fused(x, w), _unfused(x, w)
-    assert got.shape == want.shape == (N * N, rows // N, vocab)
-    assert np.array_equal(got.view(np.int16), want.view(np.int16))
+    vp = kernel.padded_vocab(vocab)
+    assert got.shape == (N * N, rows // N, vp) and want.shape[-1] == vocab
+    assert np.array_equal(got[..., :vocab].view(np.int16), want.view(np.int16))
+    assert not got[..., vocab:].astype(np.float32).any()
 
 
 @pytest.mark.parametrize("rows,vocab", [(16, 3 * 512 + 432), (3, 512)])
 def test_fused_gather_equals_head_then_all_gather(interpret, rows, vocab):
     x, w = _inputs(rows, vocab)
     got, want = _fused(x, w, gather=True), _unfused(x, w, gather=True)
-    assert got.shape == want.shape == (N * N, rows, vocab)
-    assert np.array_equal(got.view(np.int16), want.view(np.int16))
+    vp = kernel.padded_vocab(vocab)
+    assert got.shape == (N * N, rows, vp) and want.shape == (N * N, rows, vocab)
+    assert np.array_equal(got[..., :vocab].view(np.int16), want.view(np.int16))
+    assert not got[..., vocab:].astype(np.float32).any()
 
 
 def test_rows_must_split(interpret):

@@ -12109,6 +12109,7 @@ class TPUModelRunner(GPUModelRunner):
         recv = lm_head_stream.selected_logits_all_gather(head, selected)
         if recv is None:
             return None
+        recv = recv[..., : head.weight.shape[0]]  # whole-chunk pad columns
         vocab = self.model.logits_processor.org_vocab_size
         return recv.permute(1, 0, 2).reshape(recv.shape[1], -1)[:, :vocab]
 
@@ -12281,6 +12282,7 @@ class TPUModelRunner(GPUModelRunner):
         recv = lm_head_stream.verify_rows_all_to_all(head, send.reshape(-1, hidden))
         if recv is None:
             return None
+        recv = recv[..., : head.weight.shape[0]]  # whole-chunk pad columns
         per_rank = num_rows // tp
         vocab = self.model.logits_processor.org_vocab_size
         block = recv.permute(1, 0, 2).reshape(recv.shape[1], -1)[:, :vocab]
