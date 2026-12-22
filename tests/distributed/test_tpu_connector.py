@@ -249,6 +249,7 @@ def _make_vllm_config(
     cfg.kv_transfer_config.is_kv_producer = is_producer
     cfg.kv_transfer_config.kv_connector_extra_config = {}
     cfg.cache_config.block_size = block_size
+    cfg.num_hash_lookahead_tokens = 0
     cfg.cache_config.enable_prefix_caching = enable_prefix_caching
     cfg.model_config.max_model_len = 64
     cfg.model_config.architecture = architecture
@@ -317,7 +318,7 @@ def _make_raiden_scheduler(
     )
     cfg.additional_config = {"raiden_pd_send_completion": send_completion}
     cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
-    return TPURaidenConnectorScheduler(cfg)
+    return TPURaidenConnectorScheduler(cfg, hash_block_size=block_size)
 
 
 def _make_raiden_worker(
@@ -629,10 +630,12 @@ class TestTPUConnector:
         )
         cfg = _make_vllm_config(pcp_size=4)
 
-        connector = connector_cls(cfg, role, _make_test_kv_cache_config())
+        cache = _make_test_kv_cache_config()
+        cache.hash_block_size = 8
+        connector = connector_cls(cfg, role, cache)
 
         if role == KVConnectorRole.SCHEDULER:
-            mock_sched_cls.assert_called_once_with(cfg)
+            mock_sched_cls.assert_called_once_with(cfg, hash_block_size=8)
             mock_worker_cls.assert_not_called()
             assert connector.connector_scheduler is mock_sched_cls.return_value
             assert connector.connector_worker is None
@@ -1131,6 +1134,7 @@ class TestTPURaidenConnectorScheduler:
             consumer._stage3_mamba_group_indices = [1]
         req = SimpleNamespace(
             request_id="short",
+            truncate_block_hashes=MagicMock(),
             prompt_token_ids=[0] * prompt_tokens,
             _all_token_ids=[0] * prompt_tokens,
             num_prompt_tokens=prompt_tokens,
@@ -9523,3 +9527,105 @@ class TestStage3DmaDrainSafety:
         assert worker._stage3_draining_cancelled_loads == {}
         assert worker._stage3_cancel_receive_error_logged == set()
         assert worker.get_block_ids_with_load_errors() == {7}
+
+
+class TestStage3HandoffAlign:
+    @pytest.mark.parametrize(
+        "key,value",
+        [
+            ("destination_hash_block_size", -1),
+            ("destination_num_hash_lookahead_tokens", -1),
+            ("destination_drop_eagle_block", "false"),
+        ],
+    )
+    def test_invalid_destination_config_fails_at_startup(self, key, value):
+        cfg = _make_vllm_config(is_producer=True)
+        cfg.kv_transfer_config.kv_connector_extra_config = {key: value}
+        with pytest.raises(ValueError, match=key):
+            TPURaidenConnectorScheduler(cfg)
+
+    @pytest.mark.parametrize(
+        "length,unit,drop,lookahead,keep",
+        [
+            (33, 16, False, 0, 32),
+            (40, 16, False, 0, 32),
+            (40, 16, True, 0, 16),
+            (33, 16, False, 2, 16),
+            (16, 16, False, 0, 15),
+            (10, 16, False, 0, 9),
+            (31, 16, True, 0, 30),
+            (64, 16, False, 0, 48),
+            (48, 32, False, 0, 32),
+            (32, 0, False, 0, 31),
+        ],
+    )
+    def test_mamba_truncation_aligns_and_refreshes_block_hashes(
+        self, monkeypatch, raiden_pd_env, length, unit, drop, lookahead, keep
+    ):
+        from vllm.sampling_params import SamplingParams
+        from vllm.utils.hashing import sha256
+        from vllm.v1.core import kv_cache_utils
+        from vllm.v1.request import Request
+
+        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", None, raising=False)
+        kv_cache_utils.init_none_hash(sha256)
+        cfg = _make_vllm_config(is_producer=True, block_size=8)
+        cfg.num_hash_lookahead_tokens = 1 if unit == 32 else 0
+        cfg.kv_transfer_config.kv_connector_extra_config = {
+            "destination_hash_block_size": unit,
+            "destination_drop_eagle_block": drop,
+            "destination_num_hash_lookahead_tokens": lookahead,
+        }
+        cache = _make_stage3_hybrid_kv_cache_config()
+        cache.hash_block_size = 16
+        producer = TPURaidenConnector(cfg, KVConnectorRole.SCHEDULER, cache)
+        hasher = kv_cache_utils.get_request_block_hasher(
+            16, sha256, cfg.num_hash_lookahead_tokens
+        )
+        tokens = [3 * i + 7 for i in range(length)]
+
+        def make_request(ids):
+            return Request(
+                request_id="req-align",
+                prompt_token_ids=ids,
+                sampling_params=SamplingParams(max_tokens=1),
+                pooling_params=None,
+                block_hasher=hasher,
+            )
+
+        req = make_request(tokens.copy())
+        producer.on_new_request(req)
+        assert req.num_prompt_tokens == keep
+        assert req.prompt_token_ids == req._all_token_ids == tokens[:keep]
+        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == tokens[keep]
+        assert req.block_hashes == make_request(tokens[:keep]).block_hashes
+
+    @pytest.mark.parametrize(
+        "offset,expected", [(20, 32), (25, 32), (26, 39), (32, 39), (None, 39)]
+    )
+    def test_alignment_preserves_mm_items_and_skips_window_only(self, offset, expected):
+        cfg = _make_vllm_config(is_producer=True)
+        cfg.kv_transfer_config.kv_connector_extra_config = {
+            "destination_hash_block_size": 16
+        }
+        producer = TPURaidenConnectorScheduler(cfg, hash_block_size=16)
+        producer._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16, window_tokens=64),
+        )
+        producer._stage3_mamba_group_indices = [] if offset is None else [1]
+        req = SimpleNamespace(
+            request_id="req-window",
+            prompt_token_ids=list(range(40)),
+            _all_token_ids=list(range(40)),
+            num_prompt_tokens=40,
+            kv_transfer_params=None,
+            truncate_block_hashes=MagicMock(),
+            mm_features=[]
+            if offset is None
+            else [
+                SimpleNamespace(mm_position=SimpleNamespace(offset=offset, length=7))
+            ],
+        )
+        producer.on_new_request(req)
+        assert req.num_prompt_tokens == expected
+        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == expected
