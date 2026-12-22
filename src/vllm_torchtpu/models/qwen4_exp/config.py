@@ -147,7 +147,6 @@ ONLINE_FP8_KEY = "tpu_online_fp8"
 QSA_ONLINE_FP8_TARGETS = ("*.self_attn.qkv_proj", "*.self_attn.o_proj")
 # Matches the single QSA layer built under `prefix="mtp"` by `Qwen4ExpMTP` (mtp.py).
 _MTP_QSA_ATTENTION_PREFIX = "mtp.layers.0.self_attn"
-_MTP_ONLINE_FP8_EXCLUDE = ("mtp.*",)
 # Checkpoints name the text model `model.language_model.`; the model's
 # `hf_to_vllm_mapper` renames it to `model.`, which the quant config then sees.
 _CHECKPOINT_TEXT_PREFIX = "model.language_model."
@@ -162,7 +161,7 @@ def qsa_online_fp8_config(*, exclude_mtp: bool = False) -> dict[str, object]:
         "weight_scheme": "per_channel",
     }
     if exclude_mtp:
-        config["exclude"] = list(_MTP_ONLINE_FP8_EXCLUDE)
+        config["exclude"] = ["mtp.*"]
     return config
 
 

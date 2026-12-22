@@ -164,6 +164,8 @@ def test_each_injection_is_a_fresh_dict(monkeypatch: pytest.MonkeyPatch) -> None
     default_qsa_online_fp8(cast("VllmConfig", second))
     assert second.additional_config[ONLINE_FP8_KEY] == EXPECTED
     assert qsa_online_fp8_config() == EXPECTED
+    excluded = qsa_online_fp8_config(exclude_mtp=True)
+    cast("list[str]", excluded["exclude"]).append("extra.*")
     assert qsa_online_fp8_config(exclude_mtp=True) == EXPECTED_EXCLUDE_MTP
 
 
@@ -556,32 +558,38 @@ _GDN = "model.layers.0.linear_attn"
 _GDN_FUSED = ("in_proj_qkvz", "in_proj_ba", "out_proj")
 
 
-def _fp8_checkpoint_config() -> VllmFp8Config:
-    """An FP8 checkpoint config that, like the release, leaves the attention
-    and GDN projections in BF16."""
-    not_converted = [
-        *(f"{_QSA}.{name}" for name in ("q_proj", "k_proj", "v_proj", "o_proj")),
-        f"{_QSA}.indexer.index_qk_proj",
-        *(
-            f"{_GDN}.{name}"
-            for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
-        ),
-        f"{_GDN}.out_proj",
-    ]
-    quant_config = VllmFp8Config.from_config(
-        {
+def _fp8_checkpoint_config(
+    quant_cfg: dict[str, Any] | None = None,
+    online_fp8: dict[str, object] | None = None,
+) -> VllmFp8Config:
+    """An FP8 checkpoint config wired with online FP8 for `Qwen4ExpForCausalLM`."""
+    if quant_cfg is None:
+        not_converted = [
+            *(f"{_QSA}.{name}" for name in ("q_proj", "k_proj", "v_proj", "o_proj")),
+            f"{_QSA}.indexer.index_qk_proj",
+            *(
+                f"{_GDN}.{name}"
+                for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
+            ),
+            f"{_GDN}.out_proj",
+        ]
+        quant_cfg = {
             "quant_method": "fp8",
             "activation_scheme": "dynamic",
             "weight_block_size": [128, 128],
             "modules_to_not_convert": not_converted,
         }
-    )
+    quant_config = VllmFp8Config.from_config(quant_cfg)
     attach_online_fp8(
         quant_config,
         cast(
             "VllmConfig",
             SimpleNamespace(
-                additional_config={ONLINE_FP8_KEY: qsa_online_fp8_config()}
+                additional_config={
+                    ONLINE_FP8_KEY: (
+                        qsa_online_fp8_config() if online_fp8 is None else online_fp8
+                    )
+                }
             ),
         ),
     )
@@ -694,10 +702,51 @@ def test_only_qsa_qkv_and_o_proj_convert(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.mark.usefixtures("tensor_parallel_group")
+@pytest.mark.parametrize(
+    (
+        "mtp_qsa",
+        "quantize_on_load_prefixes",
+        "collision_match",
+        "expected_online_fp8",
+        "expected_draft_methods",
+    ),
+    [
+        pytest.param(
+            ("q_proj", "k_proj", "v_proj", "o_proj"),
+            None,
+            None,
+            EXPECTED,
+            {"qkv_proj": "online_fp8", "o_proj": "online_fp8"},
+            id="bf16_draft",
+        ),
+        pytest.param(
+            (),
+            None,
+            "mtp.layers.0.self_attn.qkv_proj already has checkpoint method",
+            EXPECTED_EXCLUDE_MTP,
+            {"qkv_proj": "fp8", "o_proj": "fp8"},
+            id="fp8_draft",
+        ),
+        pytest.param(
+            ("q_proj", "k_proj", "v_proj", "o_proj"),
+            "mtp.layers.0.self_attn.o_proj",
+            "QUANTIZE_ON_LOAD_PREFIXES",
+            EXPECTED_EXCLUDE_MTP,
+            {"qkv_proj": "bf16", "o_proj": "fp8"},
+            id="quantize_on_load_draft",
+        ),
+    ],
+)
 def test_mtp_exclude_avoids_draft_qsa_online_fp8_collision(
     monkeypatch: pytest.MonkeyPatch,
+    mtp_qsa: tuple[str, ...],
+    quantize_on_load_prefixes: str | None,
+    collision_match: str | None,
+    expected_online_fp8: dict[str, object],
+    expected_draft_methods: dict[str, str],
 ) -> None:
-    """`exclude=["mtp.*"]` lets target QSA convert when draft QSA is FP8 or QOL.
+    """`exclude=["mtp.*"]` lets target QSA convert when draft QSA is FP8 or
+    selected by `QUANTIZE_ON_LOAD_PREFIXES`.
 
     Builds the QSA linears in model-loading order. `TPUModelRunner.load_model`
     builds one quant config and loads the target with it. Then
@@ -705,15 +754,10 @@ def test_mtp_exclude_avoids_draft_qsa_online_fp8_collision(
     draft's `initialize_model` configures that same object for `Qwen4ExpMTP`.
     """
     _set_tpu_type(monkeypatch, "tpu8i-4")
+    if quantize_on_load_prefixes is not None:
+        monkeypatch.setenv("QUANTIZE_ON_LOAD_PREFIXES", quantize_on_load_prefixes)
     draft_qsa = "mtp.layers.0.self_attn"
     projs = ("qkv_proj", "o_proj")
-
-    def default_online_fp8(quant_cfg: dict[str, Any]) -> dict[str, object]:
-        config = _config(
-            quant_cfg=quant_cfg, speculative_config=SimpleNamespace(method="mtp")
-        )
-        default_qsa_online_fp8(cast("VllmConfig", config))
-        return config.additional_config[ONLINE_FP8_KEY]
 
     def make_linear(quant_config: VllmFp8Config, prefix: str) -> ReplicatedLinear:
         return ReplicatedLinear(
@@ -729,15 +773,7 @@ def test_mtp_exclude_avoids_draft_qsa_online_fp8_collision(
     def load_qsa_methods(
         quant_cfg: dict[str, Any], online_fp8: dict[str, object]
     ) -> dict[str, str]:
-        quant_config = VllmFp8Config.from_config(quant_cfg)
-        attach_online_fp8(
-            quant_config,
-            cast(
-                "VllmConfig",
-                SimpleNamespace(additional_config={ONLINE_FP8_KEY: online_fp8}),
-            ),
-        )
-        configure_quant_config(quant_config, Qwen4ExpForCausalLM)
+        quant_config = _fp8_checkpoint_config(quant_cfg, online_fp8)
         linears = [make_linear(quant_config, f"{_QSA}.{proj}") for proj in projs]
         configure_quant_config(quant_config, Qwen4ExpMTP)
         linears += [make_linear(quant_config, f"{draft_qsa}.{proj}") for proj in projs]
@@ -751,39 +787,21 @@ def test_mtp_exclude_avoids_draft_qsa_online_fp8_collision(
                 methods[linear.prefix] = "bf16"
         return methods
 
-    target_online = {f"{_QSA}.{proj}": "online_fp8" for proj in projs}
+    quant_cfg = _release_quant_cfg(mtp_qsa=mtp_qsa)
+    if collision_match is not None:
+        with pytest.raises(ValueError, match=collision_match):
+            load_qsa_methods(quant_cfg, qsa_online_fp8_config())
 
-    # BF16 draft QSA, no QUANTIZE_ON_LOAD_PREFIXES: nothing is excluded, so the
-    # draft's QSA projections convert along with the target's.
-    bf16_draft_cfg = _release_quant_cfg()
-    online_fp8 = default_online_fp8(bf16_draft_cfg)
-    assert online_fp8 == EXPECTED
-    assert load_qsa_methods(bf16_draft_cfg, online_fp8) == {
-        **target_online,
-        **{f"{draft_qsa}.{proj}": "online_fp8" for proj in projs},
-    }
-
-    # FP8 draft QSA in the checkpoint.
-    fp8_draft_cfg = _release_quant_cfg(mtp_qsa=())
-    with pytest.raises(
-        ValueError, match=f"{draft_qsa}.qkv_proj already has checkpoint method"
-    ):
-        load_qsa_methods(fp8_draft_cfg, qsa_online_fp8_config())
-    online_fp8 = default_online_fp8(fp8_draft_cfg)
-    assert online_fp8 == EXPECTED_EXCLUDE_MTP
-    assert load_qsa_methods(fp8_draft_cfg, online_fp8) == {
-        **target_online,
-        **{f"{draft_qsa}.{proj}": "fp8" for proj in projs},
-    }
-
-    # BF16 draft QSA with QUANTIZE_ON_LOAD_PREFIXES on the draft's o_proj.
-    monkeypatch.setenv("QUANTIZE_ON_LOAD_PREFIXES", f"{draft_qsa}.o_proj")
-    with pytest.raises(ValueError, match="QUANTIZE_ON_LOAD_PREFIXES"):
-        load_qsa_methods(bf16_draft_cfg, qsa_online_fp8_config())
-    online_fp8 = default_online_fp8(bf16_draft_cfg)
-    assert online_fp8 == EXPECTED_EXCLUDE_MTP
-    assert load_qsa_methods(bf16_draft_cfg, online_fp8) == {
-        **target_online,
-        f"{draft_qsa}.qkv_proj": "bf16",
-        f"{draft_qsa}.o_proj": "fp8",
+    config = _config(
+        quant_cfg=quant_cfg, speculative_config=SimpleNamespace(method="mtp")
+    )
+    default_qsa_online_fp8(cast("VllmConfig", config))
+    online_fp8 = config.additional_config[ONLINE_FP8_KEY]
+    assert online_fp8 == expected_online_fp8
+    assert load_qsa_methods(quant_cfg, online_fp8) == {
+        **{f"{_QSA}.{proj}": "online_fp8" for proj in projs},
+        **{
+            f"{draft_qsa}.{proj}": method
+            for proj, method in expected_draft_methods.items()
+        },
     }
