@@ -27,7 +27,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     random_sampler_variants,
 )
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import spec_verify_argmax, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
@@ -92,6 +92,10 @@ def _logits(dummy_logits, bonus_logits_indices, target_logits_indices):
     return bonus_logits_indices, dummy_logits
 
 
+def _argmax_ids(dummy_logits, bonus_logits_indices, target_logits_indices):
+    return bonus_logits_indices.to(torch.int64), target_logits_indices.to(torch.int64)
+
+
 def _runner():
     runner = SimpleNamespace(
         _is_async_drafter=True,
@@ -103,7 +107,6 @@ def _runner():
         vocab_size=4,
         _hidden_states_dtype=torch.float32,
         device="cpu",
-        spec_bonus_and_target_logits=_logits,
         spec_gather_bonus_and_target_logits=_logits,
         _precompile_timed=lambda name: contextlib.nullcontext(),
         # The greedy top-token verify and top-k candidate warmups are off,
@@ -126,6 +129,7 @@ def _runner():
 
 def _sweep(monkeypatch, flag, rank=3):
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setattr(spec_verify_argmax, "spec_bonus_and_target_argmax", _argmax_ids)
     monkeypatch.setenv("LOCAL_RANK", str(rank))
     if flag is None:
         monkeypatch.delenv(FLAG, raising=False)
@@ -133,10 +137,10 @@ def _sweep(monkeypatch, flag, rank=3):
         monkeypatch.setenv(FLAG, flag)
     runner, calls = _runner()
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
-    # Each warmup shape runs the greedy verify path and the non-greedy one with
-    # and without top-k/top-p.
-    assert calls[::3] == calls[1::3] == calls[2::3]
-    return calls[::3]
+    # Each warmup shape runs the argmax-first greedy verify path, its dense
+    # greedy fallback, and the non-greedy path with and without top-k/top-p.
+    assert calls[::4] == calls[1::4] == calls[2::4] == calls[3::4]
+    return calls[::4]
 
 
 # The reachable (padded_logits_length, padded_num_reqs) pairs for these
@@ -187,6 +191,7 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(
     drafter warms each variant again with a [num_tokens, vocab] float32 q,
     the q gather_draft_probs returns; a greedy one does not."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setattr(spec_verify_argmax, "spec_bonus_and_target_argmax", _argmax_ids)
     monkeypatch.delenv(FLAG, raising=False)
     runner, _ = _runner()
     runner._topk_candidate_blocks = lambda: blocks
@@ -243,6 +248,7 @@ def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
     input dtypes and the dtypes `spec_bonus_and_target_tokens` gets at
     serving, so no greedy-top-tokens step compiles while serving."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setattr(spec_verify_argmax, "spec_bonus_and_target_argmax", _argmax_ids)
     monkeypatch.delenv(FLAG, raising=False)
     runner, _ = _runner()
     runner.rejection_sampler = sampler = _DtypeSampler()
@@ -266,12 +272,16 @@ def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
     )
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
     stock_calls = len(sampler.calls)
+    stock_inputs = len(sampler.inputs)
     TPUModelRunner._precompile_top_token_verify_sweep(runner)  # type: ignore[arg-type]
     assert sampler.calls[stock_calls:] == PAIRS
-    stock_dtypes = {d for top, d in sampler.inputs if not top}
-    top_dtypes = [d for top, d in sampler.inputs if top]
-    assert len(stock_dtypes) == 1 and len(top_dtypes) == len(PAIRS)
-    assert set(top_dtypes) == stock_dtypes
+    argmax_first_dtypes = {d for top, d in sampler.inputs[:stock_inputs] if top}
+    dense_fallback_dtypes = {d for top, d in sampler.inputs[:stock_inputs] if not top}
+    top_dtypes = [d for top, d in sampler.inputs[stock_inputs:] if top]
+    assert len(dense_fallback_dtypes) == 1
+    assert argmax_first_dtypes == dense_fallback_dtypes
+    assert len(top_dtypes) == len(PAIRS)
+    assert set(top_dtypes) == dense_fallback_dtypes
     assert heads == [
         (torch.Size([n, 1]), torch.int64, r, torch.int32, torch.int32) for n, r in PAIRS
     ]
@@ -353,8 +363,10 @@ def test_rotated_sweep_holds_no_collective(
         device="cpu",
         _precompile_timed=lambda name: contextlib.nullcontext(),
     )
-    runner.spec_bonus_and_target_logits = functools.partial(
-        _recording(TPUModelRunner.spec_bonus_and_target_logits, graphs), None
+    monkeypatch.setattr(
+        spec_verify_argmax,
+        "spec_bonus_and_target_argmax",
+        _recording(spec_verify_argmax.spec_bonus_and_target_argmax, graphs),
     )
     runner.spec_gather_bonus_and_target_logits = functools.partial(
         _recording(TPUModelRunner.spec_gather_bonus_and_target_logits, graphs), None
@@ -406,6 +418,7 @@ def test_rotated_sweep_holds_no_collective(
     # under a probabilistic drafter.
     shapes = len(sampler_graphs["_greedy_rejection_sample_with_segment"])
     assert shapes > 0
+    assert len(sampler_graphs["_greedy_rejection_sample_from_argmax"]) == shapes
     variants = 3 if optional_paths else 2
     passes = 2 if probabilistic else 1
     assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == (

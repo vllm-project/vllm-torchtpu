@@ -14,7 +14,7 @@
 """Tests for the per-chunk sampling helpers of ``TPUModelRunner``."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -22,7 +22,7 @@ import torch
 from vllm import SamplingParams
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
-from vllm_torchtpu.runner import min_tokens
+from vllm_torchtpu.runner import min_tokens, spec_verify_argmax
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
@@ -79,7 +79,6 @@ def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleName
         TPUModelRunner._mask_min_tokens,
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
-        TPUModelRunner.spec_bonus_and_target_logits,
         TPUModelRunner.spec_bonus_and_target_tokens,
         TPUModelRunner.spec_gather_bonus_and_target_logits,
     ):
@@ -192,9 +191,7 @@ def _verify_md(drafts: list[int], pad_tokens: int = 4, pad_reqs: int = 4):
 @pytest.mark.parametrize("mode", ["greedy", "top_tokens", "random"])
 def test_spec_verify_chunk_accepts_drafts_and_samples_the_bonus(mode: str) -> None:
     runner = _runner(all_greedy=mode != "random", spec_k=2)
-    fused = MagicMock(side_effect=runner.spec_bonus_and_target_logits)
     gathered = MagicMock(side_effect=runner.spec_gather_bonus_and_target_logits)
-    runner.spec_bonus_and_target_logits = fused
     runner.spec_gather_bonus_and_target_logits = gathered
     # The target rows prefer the drafts 30 and 31 and the bonus row 32, far above
     # every other logit, so sampling at temperature 0.7 agrees with greedy.
@@ -203,18 +200,23 @@ def test_spec_verify_chunk_accepts_drafts_and_samples_the_bonus(mode: str) -> No
         logits[row, tok] = 6.0
     values = torch.argmax(logits, -1, keepdim=True) if mode == "top_tokens" else logits
 
-    out = runner._sample_spec_verify_chunk(
-        values,
-        _verify_md([30, 31]),
-        None,
-        SimpleNamespace(scheduled_spec_decode_tokens={}),
-        0,
-        1,
-        mode != "random",
-        torch.Generator().manual_seed(0),
-        mode == "top_tokens",
-        {},
-    )
+    with patch.object(
+        spec_verify_argmax,
+        "spec_bonus_and_target_argmax",
+        side_effect=spec_verify_argmax.spec_bonus_and_target_argmax,
+    ) as fused:
+        out = runner._sample_spec_verify_chunk(
+            values,
+            _verify_md([30, 31]),
+            None,
+            SimpleNamespace(scheduled_spec_decode_tokens={}),
+            0,
+            1,
+            mode != "random",
+            torch.Generator().manual_seed(0),
+            mode == "top_tokens",
+            {},
+        )
 
     assert out[0].tolist() == [30, 31, 32]
     # Only an all-greedy chunk on the full logits takes the fused verify prelude.
@@ -563,9 +565,7 @@ def test_spec_verify_chunk_uses_what_the_processors_return(
     mode: str, change: dict, expected: list[int]
 ) -> None:
     runner = _runner(all_greedy=mode != "random", spec_k=2)
-    fused = MagicMock(side_effect=runner.spec_bonus_and_target_logits)
     gathered = MagicMock(side_effect=runner.spec_gather_bonus_and_target_logits)
-    runner.spec_bonus_and_target_logits = fused
     runner.spec_gather_bonus_and_target_logits = gathered
     logits = torch.full((4, 128), -20.0)
     for row, tok in enumerate((30, 31, 32)):
@@ -573,19 +573,24 @@ def test_spec_verify_chunk_uses_what_the_processors_return(
     values = torch.argmax(logits, -1, keepdim=True) if mode == "top_tokens" else logits
     events: list[str] = []
 
-    out = runner._sample_spec_verify_chunk(
-        values,
-        _verify_md([30, 31]),
-        None,
-        SimpleNamespace(scheduled_spec_decode_tokens={}),
-        0,
-        1,
-        mode != "random",
-        torch.Generator().manual_seed(0),
-        mode == "top_tokens",
-        {},
-        [_SpecRecorder("p1", events), _SpecRecorder("p2", events, **change)],
-    )
+    with patch.object(
+        spec_verify_argmax,
+        "spec_bonus_and_target_argmax",
+        side_effect=spec_verify_argmax.spec_bonus_and_target_argmax,
+    ) as fused:
+        out = runner._sample_spec_verify_chunk(
+            values,
+            _verify_md([30, 31]),
+            None,
+            SimpleNamespace(scheduled_spec_decode_tokens={}),
+            0,
+            1,
+            mode != "random",
+            torch.Generator().manual_seed(0),
+            mode == "top_tokens",
+            {},
+            [_SpecRecorder("p1", events), _SpecRecorder("p2", events, **change)],
+        )
 
     assert out[0].tolist() == expected
     prepare = "prepare_tokens" if mode == "top_tokens" else "prepare_logits"

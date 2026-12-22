@@ -30,7 +30,7 @@ from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
-from vllm_torchtpu.runner import min_tokens
+from vllm_torchtpu.runner import min_tokens, spec_verify_argmax
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncPreResults,
@@ -854,7 +854,6 @@ def _spec_step_runner(num_output, logits_list, md_list, req_ids):
     for name in (
         "_sample_spec_verify_chunk",
         "_gather_spec_draft_probs",
-        "spec_bonus_and_target_logits",
         "spec_gather_bonus_and_target_logits",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
@@ -959,8 +958,6 @@ def _verify(
         torch.ones((2, 1)),
     )
     runner._sampler_topk_candidates = lambda *_args: 0
-    fused = MagicMock(wraps=runner.spec_bonus_and_target_logits)
-    runner.spec_bonus_and_target_logits = fused
     grammar_output = None
     if grammar:  # a grammar that allows every token ...
         grammar_output = object()
@@ -975,7 +972,14 @@ def _verify(
         runner.structured_decoding_manager = SimpleNamespace(
             mask_spec_logits=mask_spec_logits
         )
-    with torch.compiler.set_stance("force_eager"):
+    with (
+        patch.object(
+            spec_verify_argmax,
+            "spec_bonus_and_target_argmax",
+            wraps=spec_verify_argmax.spec_bonus_and_target_argmax,
+        ) as fused,
+        torch.compiler.set_stance("force_eager"),
+    ):
         out = TPUModelRunner._sample_spec_verify_chunk(
             runner,
             logits,
