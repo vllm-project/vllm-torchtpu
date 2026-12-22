@@ -305,6 +305,9 @@ class TileSizes:
     bucket_base: int
     # Smallest bucket a step runs in, a multiple of bucket_base (0: bucket_base).
     min_bucket_m: int = 0
+    # Contract the weights in the lhs dtype, cast in VMEM (exact for 8-bit
+    # floats and int8 into bf16); their scale still multiplies the result.
+    cast_rhs: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -607,6 +610,9 @@ def inner_kernel(
             tiled_rhs_dequant = tiled_rhs_dequant * tiled_rhs_scale
             tiled_rhs = tiled_rhs_dequant.reshape(cfgs.tiles.tile_k, rhs_tile_n)
             rhs_qbs = cfgs.tiles.tile_k
+
+        if cfgs.tiles.cast_rhs:
+            tiled_rhs = tiled_rhs.astype(cfgs.lhs_cfgs.dtype)
 
         valid_k = cfgs.dims.size_k % cfgs.tiles.tile_k
         if is_last_k_step and valid_k != 0:
@@ -1117,14 +1123,15 @@ def calculate_tiling(
         rhs_cfgs.should_dequantize_after_matmul
         and not lhs_cfgs.should_quantize
         and rhs_bits == 8
+        and lhs_bits >= 16
+    )
+    sparse = (
+        dims.size_group > 1
+        and dims.size_m < SPARSE_ROWS_PER_GROUP * dims.size_lhs_group
     )
     if lhs_cfgs.should_quantize:
         tile_m *= 2
-    elif (
-        (rhs_cfgs.should_dequantize_before_matmul or fp8_scaled_after)
-        and dims.size_group > 1
-        and dims.size_m < SPARSE_ROWS_PER_GROUP * dims.size_lhs_group
-    ):
+    elif (rhs_cfgs.should_dequantize_before_matmul or fp8_scaled_after) and sparse:
         # Sparse groups (decode expert groups of a few rows) of scaled weights
         # against the bf16 lhs: buckets from one lhs sublane block, so a group
         # of a few rows runs as 16 rows, not tile_m's.
@@ -1262,9 +1269,15 @@ def calculate_tiling(
             break
         tile_m = new_tile_m
 
+    # Dense groups contract 8-bit per-channel weights as bf16, as dequantized
+    # ones: at hundreds of rows per group the fp8 contraction gains nothing
+    # there, and a GMM bound on its weight stream exposes the HBM traffic of
+    # the steps that run beside it. Sparse groups, bound on the MXU's weight
+    # push, keep the fp8 one.
+    cast_rhs = fp8_scaled_after and not sparse
     min_bucket_m = 0
     if (
-        rhs_cfgs.should_dequantize_before_matmul
+        (rhs_cfgs.should_dequantize_before_matmul or cast_rhs)
         and dims.size_group > 1
         and max_num_buckets > 1
         and tile_m >= DEQUANT_MIN_BUCKET_ROWS
@@ -1278,6 +1291,7 @@ def calculate_tiling(
         tile_n=tile_n,
         bucket_base=bucket_base,
         min_bucket_m=min_bucket_m,
+        cast_rhs=cast_rhs,
     )
 
 

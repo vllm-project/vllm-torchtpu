@@ -19,6 +19,7 @@ test runner.
 """
 
 import collections
+import dataclasses
 from types import SimpleNamespace
 
 import jax
@@ -450,6 +451,40 @@ def test_gmm_v2_fused_down_matches_two_calls(with_scale):
     np.testing.assert_array_equal(
         np.asarray(actual[:rows].astype(jnp.float32)),
         np.asarray(expected[:rows].astype(jnp.float32)),
+    )
+
+
+@pytest.mark.tpu_test
+def test_gmm_v2_cast_rhs_matches_the_fp8_contraction():
+    """A dense batch of fp8 weights with one scale per output channel, its
+    tile cast to bf16 in VMEM (cast_rhs, as calculate_tiling picks for it),
+    gives the bits of the same tiling contracting the fp8 weights: groups that
+    end inside a bucket and rows past the groups."""
+    _require_tpu()
+    num_groups, size_k, size_n = 4, 512, 512
+    sizes = jnp.array([300, 77, 0, 500], dtype=jnp.int32)
+    size_m = 1024  # 877 grouped rows
+    k1, k2, k3 = jax.random.split(jax.random.key(5), 3)
+    lhs = jax.random.normal(k1, (size_m, size_k), jnp.bfloat16)
+    rhs = jax.random.normal(k2, (num_groups, size_k, size_n)).astype(jnp.float8_e4m3fn)
+    scale = jnp.exp2(jax.random.randint(k3, (num_groups, 1, 1, size_n), -8, -5))
+    scale = scale.astype(jnp.float32)
+    tiles = TileSizes(
+        tile_m=256, tile_k=size_k, tile_n=size_n, bucket_base=32, min_bucket_m=128
+    )
+    common = dict(rhs_scale=scale, maybe_quantize_lhs=False, zero_initialize=False)
+    cast = gmm_v2(
+        lhs,
+        rhs,
+        sizes,
+        tile_info=dataclasses.replace(tiles, cast_rhs=True),
+        **common,
+    )
+    fp8 = gmm_v2(lhs, rhs, sizes, tile_info=tiles, **common)
+    rows = int(sizes.sum())
+    np.testing.assert_array_equal(
+        np.asarray(cast[:rows].astype(jnp.float32)),
+        np.asarray(fp8[:rows].astype(jnp.float32)),
     )
 
 
@@ -1044,16 +1079,17 @@ def test_calculate_tiling_buckets_dequantized_groups(
 
 
 @pytest.mark.parametrize(
-    ("size_m", "bucket_base", "tile_m"),
-    [(256, 16, 64), (65536, 64, 256)],
+    ("size_m", "bucket_base", "min_bucket_m", "tile_m", "cast_rhs"),
+    [(256, 16, 0, 64, False), (65536, 32, 128, 256, True)],
     ids=["decode_sparse", "mixed"],
 )
 def test_calculate_tiling_buckets_per_channel_fp8_groups(
-    monkeypatch, size_m, bucket_base, tile_m
+    monkeypatch, size_m, bucket_base, min_bucket_m, tile_m, cast_rhs
 ):
     """e4m3 weights with one scale per output channel against a bf16 lhs
     (W8A16, scaled after the matmul) bucket sparse groups from 16 rows like
-    dequantized ones; dense batches keep the default 64-row ladder."""
+    dequantized ones and contract them as fp8; dense batches cast them to
+    bf16 and take the dequantized weights' 32-row ladder."""
     _validation_tpu_info(monkeypatch)
     dims = Dimensions(
         size_m=size_m,
@@ -1072,10 +1108,11 @@ def test_calculate_tiling_buckets_per_channel_fp8_groups(
     lhs_cfgs = InputConfigs(quant_dtype=None, quant_block_size=512, dtype=jnp.bfloat16)
     assert rhs_cfgs.should_dequantize_after_matmul
     tiles = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, int(58 * 1024 * 1024), "silu")
-    assert (tiles.bucket_base, tiles.min_bucket_m, tiles.tile_m) == (
+    assert (tiles.bucket_base, tiles.min_bucket_m, tiles.tile_m, tiles.cast_rhs) == (
         bucket_base,
-        0,
+        min_bucket_m,
         tile_m,
+        cast_rhs,
     ), tiles
 
 
