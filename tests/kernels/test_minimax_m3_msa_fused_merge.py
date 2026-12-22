@@ -32,7 +32,6 @@ from jax.sharding import PartitionSpec as P  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
     msa_attention_lse,
     msa_dcp,
-    msa_dcp_heads,
     msa_dcp_merge_rh,
     msa_fp4,
 )
@@ -54,7 +53,10 @@ def _table():
 
 def test_fused_table_needs_sibling_blocks():
     assert msa_dcp_merge_rh.fused_table(_table(), G) is not None
-    devs = [_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in (0, 2, 4, 6, 1, 3, 5, 7)]
+    devs = [
+        _Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2)
+        for i in (0, 2, 4, 6, 1, 3, 5, 7)
+    ]
     assert msa_dcp_merge_rh.fused_table(msa_dcp_merge_rh.layout_table(devs), G) is None
     assert msa_dcp_merge_rh.fused_table(_table(), 2) is None
 
@@ -100,23 +102,36 @@ def _inputs(reqs, pool, seed):
             cand = rng.choice(nb - 1, size=pool, replace=False)
             for r in range(ROWS):
                 sel[b * ROWS + r, h, 0] = nb - 1
-                sel[b * ROWS + r, h, 1:] = np.sort(rng.choice(cand, TOPK - 1, replace=False))[::-1]
+                sel[b * ROWS + r, h, 1:] = np.sort(
+                    rng.choice(cand, TOPK - 1, replace=False)
+                )[::-1]
     q = (rng.standard_normal((tokens, G * HG, D)) * 0.5).astype(np.float32)
-    return (jnp.asarray(q, jnp.float8_e4m3fn), jnp.asarray(kv), jnp.asarray(sc),
-            jnp.asarray(sel), jnp.asarray(seq_lens), jnp.asarray(table.reshape(-1)),
-            jnp.asarray(cu))
+    return (
+        jnp.asarray(q, jnp.float8_e4m3fn),
+        jnp.asarray(kv),
+        jnp.asarray(sc),
+        jnp.asarray(sel),
+        jnp.asarray(seq_lens),
+        jnp.asarray(table.reshape(-1)),
+        jnp.asarray(cu),
+    )
 
 
 def _merge_ref(out, lse, tab):
     """`msa_dcp_merge_rh.merge` of every rank's partials (8 CPU devices)."""
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
 
-    def body(o, l, rank):
-        y = msa_dcp_merge_rh.merge(o[0], l[0], rank, tab, "x", wire="bf16", interpret=True)
+    def body(o, lse, rank):
+        y = msa_dcp_merge_rh.merge(
+            o[0], lse[0], rank, tab, "x", wire="bf16", interpret=True
+        )
         return y.reshape(1, o.shape[2], -1)
 
-    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P("x"),) * 3, out_specs=P("x"),
-                              check_vma=False))
+    f = jax.jit(
+        jax.shard_map(
+            body, mesh=mesh, in_specs=(P("x"),) * 3, out_specs=P("x"), check_vma=False
+        )
+    )
     return np.asarray(f(out, lse, jnp.arange(N, dtype=jnp.int32)).astype(jnp.float32))
 
 
@@ -137,8 +152,16 @@ def _fused_stub(out, lse, tab, ftab):
     def kernel(mref, o_hbm, l_hbm, had_ref, y_ref, parts, lses, *scratch):
         *mscratch, sem = scratch
         merge = msa_dcp_merge_rh.FusedMerge(
-            mref, had_ref, y_ref, mscratch, local=local, num_tokens=T, head_dim=D, axis="x",
-            interpret=True)
+            mref,
+            had_ref,
+            y_ref,
+            mscratch,
+            local=local,
+            num_tokens=T,
+            head_dim=D,
+            axis="x",
+            interpret=True,
+        )
         b = pl.program_id(0)
         pl.when(b == 0)(merge.signal)
         rows = pl.ds(merge.field(msa_dcp_merge_rh._F_HEAD, b) * HG, HG)
@@ -154,25 +177,32 @@ def _fused_stub(out, lse, tab, ftab):
         kernel,
         out_shape=jax.ShapeDtypeStruct((T, local * D), jnp.bfloat16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1, grid=(4,),
+            num_scalar_prefetch=1,
+            grid=(4,),
             in_specs=[pl.BlockSpec(memory_space=pl.ANY)] * 2
             + [pl.BlockSpec(memory_space=pltpu.VMEM)],
             out_specs=pl.BlockSpec((T, local * D), lambda b, *_: (0, 0)),
-            scratch_shapes=[pltpu.VMEM((2, HG, T, D), jnp.bfloat16),
-                            pltpu.VMEM((2, HG, lse_cols), jnp.float32),
-                            *msa_dcp_merge_rh.fused_scratch(local, T, D, lse_cols),
-                            pltpu.SemaphoreType.DMA(())]),
+            scratch_shapes=[
+                pltpu.VMEM((2, HG, T, D), jnp.bfloat16),
+                pltpu.VMEM((2, HG, lse_cols), jnp.float32),
+                *msa_dcp_merge_rh.fused_scratch(local, T, D, lse_cols),
+                pltpu.SemaphoreType.DMA(()),
+            ],
+        ),
         compiler_params=pltpu.CompilerParams(collective_id=0),
         interpret=pltpu.InterpretParams(),
     )
 
-    def body(o, l, rank):
+    def body(o, lse, rank):
         mref = jnp.concatenate([rank, jnp.asarray(ftab.reshape(-1))])
-        lp = jnp.pad(l[0], ((0, 0), (0, lse_cols - T)))
+        lp = jnp.pad(lse[0], ((0, 0), (0, lse_cols - T)))
         return call(mref, o[0], lp, hadamard).reshape(1, T, -1)
 
-    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P("x"),) * 3, out_specs=P("x"),
-                              check_vma=False))
+    f = jax.jit(
+        jax.shard_map(
+            body, mesh=mesh, in_specs=(P("x"),) * 3, out_specs=P("x"), check_vma=False
+        )
+    )
     return np.asarray(f(out, lse, jnp.arange(N, dtype=jnp.int32)).astype(jnp.float32))
 
 
@@ -217,7 +247,9 @@ def test_fused_merge_schedule_fault_detected():
     ftab = msa_dcp_merge_rh.fused_table(tab, G).copy()
     h = msa_dcp_merge_rh._F_HEAD
     ftab[0, h], ftab[0, h + 1] = ftab[0, h + 1], ftab[0, h]
-    assert not np.array_equal(_merge_ref(out, lse, tab), _fused_stub(out, lse, tab, ftab))
+    assert not np.array_equal(
+        _merge_ref(out, lse, tab), _fused_stub(out, lse, tab, ftab)
+    )
 
 
 class _Probe:
@@ -238,10 +270,12 @@ class _Probe:
     def boundary(self, i, o_ref, l_ref):
         if i == self.step:
             for h in range(HG // 2):
-                self.y[:, h * self.D:(h + 1) * self.D] = o_ref[h]
+                self.y[:, h * self.D : (h + 1) * self.D] = o_ref[h]
 
 
-@pytest.mark.parametrize("reqs,pool,rank", [(4, 20, 0), (8, 30, 5), (12, 30, 6), (16, 40, 3)])
+@pytest.mark.parametrize(
+    "reqs,pool,rank", [(4, 20, 0), (8, 30, 5), (12, 30, 6), (16, 40, 3)]
+)
 def test_fused_attention_heads(served, reqs, pool, rank):
     """Grid step i of the fused call attends KV head `_F_HEAD[i]` of the
     rank's order into slot i: the bits of the separate call's head (one
@@ -249,18 +283,24 @@ def test_fused_attention_heads(served, reqs, pool, rank):
     q, kv, sc, sel, seq_lens, table, cu = _inputs(reqs, pool, seed=reqs + 1)
     tab = _table()
     ftab = msa_dcp_merge_rh.fused_table(tab, G)
-    attend = dict(sm_scale=D**-0.5, rank=jnp.int32(0), dcp=N, scale_cache=sc[0],
-                  interpret=True)
+    attend = dict(
+        sm_scale=D**-0.5, rank=jnp.int32(0), dcp=N, scale_cache=sc[0], interpret=True
+    )
     jax.clear_caches()
-    out, _ = msa_dcp.msa_attend_selected_dcp(q, kv[0], sel, seq_lens, table, cu, **attend)
+    out, _ = msa_dcp.msa_attend_selected_dcp(
+        q, kv[0], sel, seq_lens, table, cu, **attend
+    )
     served.setattr(msa_dcp_merge_rh, "FusedMerge", _Probe)
-    mref = jnp.concatenate([jnp.full((1,), rank, jnp.int32), jnp.asarray(ftab.reshape(-1))])
+    mref = jnp.concatenate(
+        [jnp.full((1,), rank, jnp.int32), jnp.asarray(ftab.reshape(-1))]
+    )
     hadamard = jnp.zeros((D, D), jnp.bfloat16)
     for step in range(4):
         served.setattr(_Probe, "step", step)
         jax.clear_caches()
-        y = msa_dcp.msa_attend_selected_dcp(q, kv[0], sel, seq_lens, table, cu,
-                                            fused=(mref, hadamard, "x"), **attend)
+        y = msa_dcp.msa_attend_selected_dcp(
+            q, kv[0], sel, seq_lens, table, cu, fused=(mref, hadamard, "x"), **attend
+        )
         head = int(ftab[rank, msa_dcp_merge_rh._F_HEAD + step])
-        want = out[head * HG:head * HG + HG // 2].transpose(1, 0, 2).reshape(y.shape)
+        want = out[head * HG : head * HG + HG // 2].transpose(1, 0, 2).reshape(y.shape)
         np.testing.assert_array_equal(np.asarray(want), np.asarray(y))
