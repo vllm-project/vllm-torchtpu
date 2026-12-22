@@ -3065,8 +3065,9 @@ class TestBootstrapUnits(unittest.TestCase):
                 "BUILDKITE_BRANCH": "main",
             }
         )
+        self.assertIn("perf:v7x", [u[0] for u in nightly.uploads])
+        self.assertNotIn("perf:v7x", [u[0] for u in functional.uploads])
         for fx in (nightly, functional):
-            self.assertIn("perf:v7x", [u[0] for u in fx.uploads])
             self.assertIn(
                 "Diff-aware recording on for lanes: integration, tests", fx.stdout
             )
@@ -3740,17 +3741,22 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertTrue(
             functional.annotations[0][2].startswith(
-                "CI suite: functional [NIGHTLY=1] [no heavy perf]: "
+                "CI suite: functional [NIGHTLY=1]: "
             )
         )
         self.assertEqual(
             {tag.split(":")[0] for tag, _, _ in functional.uploads},
-            {"build", "cpu", "build_wheels", "tests", "integration", "perf", "verify"},
+            {"build", "cpu", "build_wheels", "tests", "integration", "verify"},
         )
         for _, content, _ in functional.uploads:
             self.assertNotIn('build.env("NIGHTLY")', content)
-        self.assertFalse(heavy(functional))
-        self.assertEqual(functional.uploads[-1][2]["HEAVY_PERF"], "0")
+        # Even with HEAVY_PERF=1 in the env, functional never uploads perf.
+        functional_env_heavy = self._run_bootstrap(
+            {"CI_SUITE": "functional", "HEAVY_PERF": "1"}
+        )
+        self.assertNotIn(
+            "perf", {tag.split(":")[0] for tag, _, _ in functional_env_heavy.uploads}
+        )
 
         performance = self._run_bootstrap({"CI_SUITE": "performance"})
         self.assertTrue(
@@ -3770,7 +3776,6 @@ class TestBootstrapUnits(unittest.TestCase):
             # decides.
             ({"CI_SUITE": "perf", "HEAVY_PERF": "1"}, False),
             ({"NIGHTLY": "1", "HEAVY_PERF": "0"}, True),
-            ({"CI_SUITE": "functional", "HEAVY_PERF": "1"}, False),
         ):
             with self.subTest(env=env):
                 self.assertEqual(heavy(self._run_bootstrap(env)), expected)
@@ -3825,13 +3830,13 @@ class TestBootstrapUnits(unittest.TestCase):
         for selector, lanes in (
             (
                 {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional"},
-                {"build", "tests", "perf", "verify"},
+                {"build", "tests", "integration", "verify"},
             ),
             (
                 {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance"},
                 {"build", "perf"},
             ),
-            ({"CI_SUITE": "functional"}, {"build", "tests", "perf", "verify"}),
+            ({"CI_SUITE": "functional"}, {"build", "tests", "integration", "verify"}),
             ({"CI_SUITE": "performance"}, {"build", "perf"}),
         ):
             for message in ("docs: tweak", "docs: tweak [skip ci]"):
@@ -3847,6 +3852,8 @@ class TestBootstrapUnits(unittest.TestCase):
                     )
                     uploaded = {tag.split(":")[0] for tag, _, _ in run.uploads}
                     self.assertLessEqual(lanes, uploaded)
+                    if "perf" not in lanes:
+                        self.assertNotIn("perf", uploaded)
 
     def test_pipeline_yaml_validation_and_nightly_report_keys(self) -> None:
         bp = self.bp
@@ -4429,9 +4436,33 @@ class TestBootstrapUnits(unittest.TestCase):
             checked_split_steps,
         )
         for gen in gens.TPU_GENERATION_FILES[".buildkite/pipeline_tests.yml"]:
-            self.assertIn(
-                f"{gen.key_prefix}unit_tests_multichip_pr",
-                checked_split_steps,
+            for key in (
+                "unit_tests_multichip_pr",
+                "unit_tests_multichip_nightly",
+                "unit_tests_spec_decode_multichip_nightly",
+            ):
+                self.assertIn(
+                    f"{gen.key_prefix}{key}",
+                    checked_split_steps,
+                )
+            by_key = {s["key"]: s for s in uploaded[f"tests:{gen.name}"] if "key" in s}
+            self.assertEqual(
+                by_key[f"{gen.key_prefix}unit_tests_general_nightly"].get(
+                    "parallelism"
+                ),
+                8,
+            )
+            self.assertEqual(
+                by_key[f"{gen.key_prefix}unit_tests_multichip_nightly"].get(
+                    "parallelism"
+                ),
+                6,
+            )
+            self.assertEqual(
+                by_key[f"{gen.key_prefix}unit_tests_spec_decode_multichip_nightly"].get(
+                    "parallelism"
+                ),
+                3,
             )
 
     def test_resolve_image_marker_prefix_and_metadata(self) -> None:
