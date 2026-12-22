@@ -149,6 +149,10 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
 # them): a scale tile on two buffers waits on its fetch once a step's matmul is
 # shorter than that fetch, as small-batch decode steps are.
 RHS_BUFFER_COUNT = 3
+# With a fused down GMM (gmm_v2's down_rhs) both weight streams are
+# double-buffered: a step's fetch is twice as long as its matmuls (the GMMs are
+# bound on the weight stream), so a third buffer only takes VMEM.
+FUSED_RHS_BUFFER_COUNT = 2
 
 
 # Rows per lhs group below which a GMM of weights dequantized before the matmul,
@@ -458,10 +462,13 @@ def generate_block_specs(
         index_map.lhs_index_map,
     )
 
+    rhs_buffers = RHS_BUFFER_COUNT
+    if cfgs.down_cfgs is not None:
+        rhs_buffers = FUSED_RHS_BUFFER_COUNT
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=RHS_BUFFER_COUNT),
+        pipeline_mode=pl.Buffered(buffer_count=rhs_buffers),
     )
     rhs_scale_block_spec = rhs_bias_block_spec = rhs_global_scale_spec = None
     if cfgs.rhs_cfgs.has_bias:
@@ -476,7 +483,7 @@ def generate_block_specs(
         rhs_scale_block_spec = pl.BlockSpec(
             scale_shape,
             index_map.rhs_scale_index_map,
-            pipeline_mode=pl.Buffered(buffer_count=RHS_BUFFER_COUNT),
+            pipeline_mode=pl.Buffered(buffer_count=rhs_buffers),
         )
     if cfgs.rhs_cfgs.has_global_scale:
         rhs_global_scale_spec = pl.BlockSpec(
@@ -499,14 +506,14 @@ def generate_block_specs(
             weight=pl.BlockSpec(
                 (None, cfgs.out_size_n, cfgs.down_size_n),
                 index_map.down_index_map,
-                pipeline_mode=pl.Buffered(buffer_count=RHS_BUFFER_COUNT),
+                pipeline_mode=pl.Buffered(buffer_count=FUSED_RHS_BUFFER_COUNT),
             ),
             scale=None
             if not cfgs.down_cfgs.has_scale
             else pl.BlockSpec(
                 (None, 1, 1, cfgs.down_size_n),
                 index_map.down_scale_index_map,
-                pipeline_mode=pl.Buffered(buffer_count=RHS_BUFFER_COUNT),
+                pipeline_mode=pl.Buffered(buffer_count=FUSED_RHS_BUFFER_COUNT),
             ),
             bias=None,
         )
@@ -1691,7 +1698,7 @@ def gmm_v2(
         down_out = jnp.dtype(down_preferred_element_type or lhs.dtype)
         down_scale_bytes = 0 if down_rhs_scale is None else down_rhs.shape[-1] * 4
         tiling_vmem_bytes -= (
-            RHS_BUFFER_COUNT
+            FUSED_RHS_BUFFER_COUNT
             * (
                 down_rhs.size // down_rhs.shape[0] * down_rhs.dtype.itemsize
                 + down_scale_bytes
