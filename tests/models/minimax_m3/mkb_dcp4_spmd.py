@@ -11,7 +11,9 @@ drops its candidates: the output changes and still matches), ``mutate`` (a
 stage whose page keys skip the ownership test must differ), ``merge``
 (`attend_merged` vs the partials + all-to-all merge), ``route``
 (TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS routes `msa_dcp_heads.attend_and_merge`
-to the stage, bitwise to the flag-off path with the all-to-all merge)."""
+to the stage, bitwise to the flag-off path with the all-to-all merge),
+``route_xq`` (the same with TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS: the query
+heads gathered by XLA ahead of the call)."""
 
 import os
 import sys
@@ -31,6 +33,9 @@ from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
     msa_dcp_heads,
     msa_fp4,
 )
+
+
+XQ_ENV = "TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS"
 
 
 def mutated_module():
@@ -108,7 +113,7 @@ def main():
         out, lse = res
         return np.asarray(out.astype(jnp.float32)), np.asarray(lse)
 
-    if "route" in modes:
+    if "route" in modes or "route_xq" in modes:
         # TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS routes attend_and_merge to the
         # stage (counted); off, the served path with the a2a merge gives the
         # same bits and the bf16 reduce-scatter merge the last bits only.
@@ -142,7 +147,8 @@ def main():
                         os.environ[k] = v
 
         stage_env, a2a_env = dcp4_stage.STAGE_ENV, "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS"
-        on = with_env(**{stage_env: "512", a2a_env: "0"})
+        xq = "1" if "route_xq" in modes else "0"
+        on = with_env(**{stage_env: "512", a2a_env: "0", XQ_ENV: xq})
         assert calls[0] == 1, f"stage not routed ({calls[0]})"
         off = with_env(**{stage_env: "0", a2a_env: "512"})
         rs = with_env(**{stage_env: "0", a2a_env: "0"})
@@ -151,8 +157,8 @@ def main():
         assert same.all(), f"route differs {int((~same).sum())} of {on.size}"
         print("route vs rs maxabs", float(np.nanmax(np.abs(on - rs))))
         dcp4_stage.attend_merged = merged_fn
-        print("OK route", num_tokens)
-        if modes == {"route"}:
+        print("OK route" + ("_xq" if xq == "1" else ""), num_tokens)
+        if modes <= {"route", "route_xq"}:
             return
     if "merge" in modes:
         # The stage through the merge vs the partials + all-to-all merge.

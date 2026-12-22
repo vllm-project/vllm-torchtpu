@@ -56,6 +56,9 @@ MAX_TOKENS = 512
 # 7 axis_all_gather.)
 _COLLECTIVE_ID = 11
 _Q, _CAND = range(2)
+# The smallest bf16 VMEM buffer: the q_all scratch of a call whose input
+# already holds the group's query heads (never read).
+_MIN_TILE = (1, 16, 128)
 
 
 STAGE_ENV = "TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS"
@@ -127,7 +130,8 @@ def _block(ref, block_shape, index):
     return ref.at[tuple(idx)]
 
 
-def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False):
+def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
+          q_gathered=False):
     attn = parts.attn
     g_ = num_kv
     (rank_ref,), refs = refs[:1], refs[1:]
@@ -144,6 +148,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False):
         xchg = had_ref = merged_ref = None
     (
         q_ref,  # [Hl, T, D] this rank's rotated query heads, head-major
+        # (`q_gathered`: [dcp Hl, T, D], the group's, and q_all is unused)
         cand_ref,  # [T, G * 2 * topk] f32 packed candidates
         local_page_ref,  # [T, 1]
         local_limit_ref,  # [T, 1]
@@ -167,7 +172,9 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False):
         local_sem,  # DMA [1]
     ), scratch = refs[:22], refs[22:]
     num_tokens = q_ref.shape[1]
-    num_heads = q_ref.shape[0]  # Hl
+    num_heads = q_ref.shape[0] // (dcp if q_gathered else 1)  # Hl
+    if q_gathered:
+        q_all = q_ref
     block_q = parts.block_q
     me = rank_ref[0]
     shift = dcp.bit_length() - 1
@@ -194,13 +201,15 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False):
             )
         pl.semaphore_wait(barrier, dcp - 1)
     mine = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
-    for k in peers:
-        remote(q_ref, q_all.at[mine], _Q, k).start()
+    if not q_gathered:
+        for k in peers:
+            remote(q_ref, q_all.at[mine], _Q, k).start()
     own_rows = pl.ds(0, num_tokens)
     for k in peers:
         remote(cand_ref, cand_all.at[me, own_rows], _CAND, k).start()
     # Under the gathers: this rank's own slots and the call's scalars.
-    q_all[mine] = q_ref[...]
+    if not q_gathered:
+        q_all[mine] = q_ref[...]
     cand_all[me, own_rows] = cand_ref[...]
     merge_kernel, merge_rows, merge_padded = _merge_body(num_tokens)
     if merge_padded > num_tokens:
@@ -234,8 +243,9 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False):
     )
     copy = pltpu.make_async_copy(work_v.at[0], work_s, local_sem.at[0])
     copy.start()
-    for k in peers:
-        msa_dcp_fused._wait(q_all.at[pl.ds(0, num_heads)], recv_sem.at[_Q, k])
+    if not q_gathered:
+        for k in peers:
+            msa_dcp_fused._wait(q_all.at[pl.ds(0, num_heads)], recv_sem.at[_Q, k])
     copy.wait()
 
     # 3. The served attention body, step by step of its grid.
@@ -264,7 +274,8 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False):
             num_heads=num_heads, parts=parts, interpret=interpret, local=local,
         )
     for k in peers:
-        msa_dcp_fused._wait(q_ref, send_sem.at[_Q, k])
+        if not q_gathered:
+            msa_dcp_fused._wait(q_ref, send_sem.at[_Q, k])
         msa_dcp_fused._wait(cand_ref, send_sem.at[_CAND, k])
     if merge:
         _merge(me, xchg, had_ref, merged_ref, dcp=dcp, num_kv=g_,
@@ -383,6 +394,7 @@ def attend_partials(
 def attend_merged(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
     *, axis, dcp, sm_scale, topk, interpret=False, q_head_major=False, local=False,
+    q_gathered=False,
 ):
     """`attend_partials` through the merge: this rank's heads' attention
     output, unrotated, ``[T, Hl, D]``, as `msa_dcp_heads._merge_partials_a2a`
@@ -391,11 +403,16 @@ def attend_merged(
     their ranks step by step under the attention. `q_head_major`: ``q`` is
     ``[Hl, T, D]`` (`msa_fp4.rotate_queries_head_major`). `local` (bench
     only, TPU): every copy goes to this rank itself (the same copies with no
-    communication; wrong outputs), for the stage's exposed communication."""
+    communication; wrong outputs), for the stage's exposed communication.
+    `q_gathered`: ``q`` is the group's rotated query heads ``[T, dcp * Hl,
+    D]``, gathered by the caller ahead of the call
+    (TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS), so the call sends no query
+    heads."""
     return _call(
         rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables,
         cu_q_lens, axis=axis, dcp=dcp, sm_scale=sm_scale, topk=topk,
         merge=True, interpret=interpret, q_head_major=q_head_major, local=local,
+        q_gathered=q_gathered,
     )
 
 
@@ -426,16 +443,20 @@ def _vmem_limit(scratch_shapes, vmem_operands) -> int:
 def _call(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
     *, axis, dcp, sm_scale, topk, merge, interpret, q_head_major=False,
-    local=False,
+    local=False, q_gathered=False,
 ):
     if dcp != DCP:
         raise ValueError(f"the DCP-4 stage takes dcp={DCP}, got {dcp}")
     if scale_cache is None:
         raise ValueError("the DCP-4 stage takes 4-bit caches")
+    if q_gathered and q_head_major:
+        raise ValueError("q_gathered takes token-major query heads")
     if q_head_major:
         num_heads, num_tokens, head_dim = q.shape
     else:
         num_tokens, num_heads, head_dim = q.shape
+    if q_gathered:
+        num_heads //= dcp
     width = candidates.shape[1]
     num_kv = width // (2 * topk)
     group_heads = dcp * num_heads
@@ -496,7 +517,9 @@ def _call(
         pltpu.SemaphoreType.DMA((2,)),
     ] if merge else []
     scratch_shapes = [
-        pltpu.VMEM((group_heads, num_tokens, head_dim), q.dtype),
+        # q_all (`q_gathered`: the input holds it; one row stands in).
+        pltpu.VMEM(_MIN_TILE if q_gathered else (group_heads, num_tokens, head_dim),
+                   q.dtype),
         pltpu.VMEM((dcp, merge_padded, width), jnp.float32),
         pltpu.VMEM((merge_padded, num_kv * topk), jnp.int32),
         pltpu.VMEM((num_kv, num_tokens, topk), jnp.int32),
@@ -528,7 +551,7 @@ def _call(
     result = pl.pallas_call(
         functools.partial(
             _body, axis=axis, dcp=dcp, topk=topk, num_kv=num_kv, parts=parts,
-            merge=merge, interpret=interpret, local=local,
+            merge=merge, interpret=interpret, local=local, q_gathered=q_gathered,
         ),
         grid_spec=grid_spec,
         out_shape=out_shape,

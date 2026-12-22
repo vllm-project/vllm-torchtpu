@@ -1970,8 +1970,15 @@ def attend_and_merge(
             num_kv=candidates.shape[1] // (2 * topk),
             num_heads=q.shape[1],
         ):
+            from vllm_torchtpu import envs
+
+            xla_q_min = envs.TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS
+            xla_q = 0 < xla_q_min <= num_tokens
+            if xla_q:
+                # This rank's rotated heads, gathered as `_dcp_attend` does.
+                q = jax.lax.all_gather(q, axis, axis=1, tiled=True)
             msa_attention_lse._proof(
-                f"DCP4_STAGE_MAX_TOKENS@T{num_tokens}",
+                f"DCP4_STAGE_MAX_TOKENS@T{num_tokens}{'+xla_q' if xla_q else ''}",
                 "MSA DCP-4 decode gathers + attention + merge in one call "
                 "(mkb.dcp4_stage)",
             )
@@ -1989,6 +1996,7 @@ def attend_and_merge(
                 sm_scale=sm_scale,
                 topk=topk,
                 interpret=interpret,
+                q_gathered=xla_q,
             )
     if (
         small
