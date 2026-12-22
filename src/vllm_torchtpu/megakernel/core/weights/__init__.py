@@ -16,6 +16,13 @@
 from __future__ import annotations
 
 from .eplb import default_eplb_cores, encode_eplb_ecopy, resolve_mapping_ecopy
+from .loader import MappingWeightSource, load_module_layer, load_weights
+from .logical import (
+    load_hf,
+    load_logical_weights,
+    pack_logical_weights,
+    resolve_spec_and_norms,
+)
 from .ops import (
     ArrayOps,
     JaxArrayOps,
@@ -35,16 +42,23 @@ from .spec_pack import pack_spec_logical_weights, switch_branch_for_layer
 __all__ = [
     "ArrayOps",
     "JaxArrayOps",
+    "MappingWeightSource",
     "WeightSource",
     "apply_decl_pad",
     "coerce_canonical_hf_entry",
     "default_eplb_cores",
     "encode_eplb_ecopy",
+    "load_hf",
+    "load_logical_weights",
+    "load_module_layer",
+    "load_weights",
+    "pack_logical_weights",
     "pack_spec_inputs",
     "pack_spec_logical_weights",
     "random_spec_inputs",
     "random_spec_logical_weights",
     "resolve_mapping_ecopy",
+    "resolve_spec_and_norms",
     "slice_alias_targets",
     "switch_branch_for_layer",
     "target_axis_widths",
