@@ -3,7 +3,7 @@
 #   D_ADDR_GLOB=<gs glob of D's pd/d_addr> bash scripts/dsv41_bench/probes/p_task.sh
 # PHASES (default "smoke 1a 1b 2"), gated as plan_agentx_pd.md v5.1 probe BC:
 #   smoke  DP16 receiver: pd_logprob_check at 3K/20K through D ranks 0 and last (<= 10 min)
-#   1a     P saturated: AgentX 800 users, D output capped at 64: p, hit, h2d, MemAvailable
+#   1a     P saturated: AgentX 800 users for AGENTX_SECONDS (default 3600), D output capped at 64: p, hit, h2d, MemAvailable
 #   1b     DCN: D prefix cache salted, 147K-token bases + 1K new tokens, concurrency ramp: GB/s
 #   2      x 197 point: AgentX 570 users, n <= 11 per D rank (reported, not gated)
 # Every exit writes $OUT/done, which ends D's hold (d_ep8.sh). The proxy runs here, next to P.
@@ -107,7 +107,7 @@ proxy_up() {  # proxy_up <phase> <D slots per rank> <D max tokens, 0 = off> <sal
 agentx() {  # agentx <phase> <users>: InferenceX AgentX replay through the proxy, P's /metrics
   DSV41_SERVER_URL=http://127.0.0.1:8000 AGENTX_METRICS_URL=http://127.0.0.1:8100 \
     AGENTX_RPC_URL=http://127.0.0.1:8100 AGENTX_TRACE_AT=${TRACE_AT:-} \
-    DSV41_AGENTX_CONC="$2" DSV41_AGENTX_SECONDS=900 AGENTX_CHIPS=12 AGENTX_OUT="$OUT/$1" \
+    DSV41_AGENTX_CONC="$2" DSV41_AGENTX_SECONDS="${AGENTX_SECONDS:-3600}" AGENTX_CHIPS=12 AGENTX_OUT="$OUT/$1" \
     bash "$B/agentx/agentx_sweep.sh" > "$OUT/$1.log" 2>&1
   log "phase $1 agentx rc=$?"
 }
