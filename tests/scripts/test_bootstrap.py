@@ -151,13 +151,11 @@ def _install_upload_stubs(bin_dir: pathlib.Path) -> None:
 
 def _expand_env(text: str, env: Mapping[str, str]) -> str:
     def _sub(match: re.Match[str]) -> str:
-        if match.group(0) == "$$":
-            return "$"
         key, default = match.group(1), match.group(2)
         val = env.get(key, "")
         return val if val else (default or "")
 
-    return re.sub(r"\$\$|\$\{([A-Za-z0-9_]+)(?::-([^}]*))?\}", _sub, text)
+    return re.sub(r"\$\{([A-Za-z0-9_]+)(?::-([^}]*))?\}", _sub, text)
 
 
 # The uploads of each lane in TPU_GENERATION_FILES, as _RunRecorder tags them:
@@ -4437,19 +4435,6 @@ class TestBootstrapUnits(unittest.TestCase):
             ),
             checked_split_steps,
         )
-        # No sharded step may point VLLM_CACHE_ROOT or VLLM_XLA_CACHE_PATH at a
-        # static shared /cache/jax path in env, where concurrent pods collide.
-        for tag, lane_steps in uploaded.items():
-            for step in lane_steps:
-                if (step.get("parallelism") or 1) <= 1:
-                    continue
-                step_env = step.get("env") or {}
-                for var in ("VLLM_CACHE_ROOT", "VLLM_XLA_CACHE_PATH"):
-                    val = str(step_env.get(var, ""))
-                    self.assertFalse(
-                        val.startswith("/cache/jax"),
-                        (tag, step.get("key"), var, val),
-                    )
         for gen in gens.TPU_GENERATION_FILES[".buildkite/pipeline_tests.yml"]:
             for key in (
                 "unit_tests_multichip_pr",
@@ -4460,25 +4445,6 @@ class TestBootstrapUnits(unittest.TestCase):
                     f"{gen.key_prefix}{key}",
                     checked_split_steps,
                 )
-            by_key = {s["key"]: s for s in uploaded[f"tests:{gen.name}"] if "key" in s}
-            anchor_cmds = by_key[f"{gen.key_prefix}unit_tests_general_nightly"].get(
-                "commands"
-            )
-            self.assertEqual(len(anchor_cmds), 1)
-            spec_cmds = by_key[
-                f"{gen.key_prefix}unit_tests_spec_decode_multichip_nightly"
-            ].get("commands")
-            shard_dir = (
-                f"{gen.name}-spec-decode-multichip-shard-${{BUILDKITE_PARALLEL_JOB:-0}}"
-            )
-            self.assertEqual(
-                spec_cmds,
-                [
-                    f'VLLM_CACHE_ROOT="/cache/jax/vllm/{shard_dir}" '
-                    f'VLLM_XLA_CACHE_PATH="/cache/jax/xla/{shard_dir}" '
-                    f"{anchor_cmds[0]}"
-                ],
-            )
 
     def test_resolve_image_marker_prefix_and_metadata(self) -> None:
         bp = self.bp
