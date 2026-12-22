@@ -210,3 +210,75 @@ def test_install_replaces_each_aot_forward_once():
     assert lean is not forward and lean.__lean_source__
     assert lean_forward.install(model) == 0
     assert model.aot_compiled_fn.fn is lean
+
+
+def _wide_model(num_layers):
+    import torch
+
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList()
+    for i in range(num_layers):
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(torch.full((1,), float(i)))
+        layer.register_buffer("scale", torch.full((1,), 10.0 + i))
+        model.layers.append(layer)
+    return model
+
+
+def _wide_forward(num_layers, calls):
+    """A transformed forward whose graph call takes every layer's weight and
+    scale, then a live argument."""
+    loads = ", ".join(
+        f"tmp_0['layers']._modules['{i}']._parameters['weight'], "
+        f"tmp_0['layers']._modules['{i}']._buffers['scale']"
+        for i in range(num_layers)
+    )
+    source = (
+        "def forward(self, positions):\n"
+        "    tmp_0 = self._modules\n"
+        f"    out = compiled({loads}, positions)\n"
+        "    return out\n"
+    )
+
+    def compiled(*args):
+        calls.append(args)
+        return len(args)
+
+    namespace = {"compiled": compiled}
+    exec(source, namespace)
+    return namespace["forward"]
+
+
+def test_the_graph_call_keeps_its_parameters_until_one_is_registered():
+    import torch
+
+    # Two held arguments per layer; Python compiles a call of more than about
+    # 30 arguments with list-building instructions Dynamo does not emit.
+    num_layers = lean_forward._MIN_HELD_ARGS // 2
+    model = _wide_model(num_layers)
+    calls = []
+    forward = _wide_forward(num_layers, calls)
+    lean = lean_forward.lean_function(forward, model)
+    assert "_args" in lean.__lean_source__
+
+    forward(model, "p")
+    lean(model, "p")
+    want, got = calls
+    assert len(got) == len(want) == 2 * num_layers + 1
+    assert all(a is b for a, b in zip(got, want))
+
+    # Assigning a parameter or a buffer registers it: the next call reads
+    # the new objects.
+    new_weight = torch.nn.Parameter(torch.zeros(1))
+    model.layers[3].weight = new_weight
+    model.layers[5].scale = torch.ones(1)
+    lean(model, "q")
+    assert calls[-1][6] is new_weight
+    assert calls[-1][11] is model.layers[5].scale
+    assert calls[-1][-1] == "q"
+    # Setting .data keeps the parameter object, which the call still gets.
+    with torch.no_grad():
+        model.layers[1].weight.data = torch.full((1,), 7.0)
+    lean(model, "r")
+    assert calls[-1][2] is model.layers[1].weight
+    assert torch.equal(calls[-1][2], torch.full((1,), 7.0))
