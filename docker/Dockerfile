@@ -34,7 +34,10 @@ RUN apt-get update && \
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.95
 
-ARG VLLM_ROUTER_COMMIT=5d3c3af9a41dec2d5ecff412024b7a743763472d
+# v0.1.18.1. From router#266 on, a prefill hop that answers an HTTP error fails
+# the request; before it, decode got the request without kv_transfer_params
+# and prefilled it locally.
+ARG VLLM_ROUTER_COMMIT=c8703ba0c5835e23eae4ff36fd28a845e83e6b6f
 WORKDIR /build/router
 RUN git clone --quiet --filter=blob:none https://github.com/vllm-project/router.git . && \
     git checkout --quiet "${VLLM_ROUTER_COMMIT}"

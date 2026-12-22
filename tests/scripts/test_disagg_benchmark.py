@@ -249,6 +249,19 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
+def _stub_path(bin_dir: pathlib.Path) -> str:
+    """PATH for a run: the stubs first, then the real curl's directory."""
+    path_entries = [str(bin_dir)]
+    if _CURL is not None:
+        curl_dir = str(pathlib.Path(_CURL).parent)
+        if curl_dir not in path_entries:
+            path_entries.append(curl_dir)
+    for sys_dir in ("/usr/bin", "/bin"):
+        if sys_dir not in path_entries:
+            path_entries.append(sys_dir)
+    return ":".join(path_entries)
+
+
 def _cmd_args(calls: list[dict[str, object]], cmd: str) -> list[list[str]]:
     return [c["args"] for c in calls if c["cmd"] == cmd and isinstance(c["args"], list)]
 
@@ -317,15 +330,6 @@ os.execv({_CURL!r}, [{_CURL!r}, *args])
 """,
         )
 
-    path_entries = [str(bin_dir)]
-    if _CURL is not None:
-        curl_dir = str(pathlib.Path(_CURL).parent)
-        if curl_dir not in path_entries:
-            path_entries.append(curl_dir)
-    for sys_dir in ("/usr/bin", "/bin"):
-        if sys_dir not in path_entries:
-            path_entries.append(sys_dir)
-
     call_log = tmp_path / "calls.jsonl"
     cmd = [
         _BASH,
@@ -348,7 +352,7 @@ os.execv({_CURL!r}, [{_CURL!r}, *args])
         )
 
     env = {
-        "PATH": ":".join(path_entries),
+        "PATH": _stub_path(bin_dir),
         "TEST_CALL_LOG": str(call_log),
         **({"BQ_UPLOAD": "1"} if bq_env is None else bq_env),
         "PYTHONPATH": str(tmp_path / "site"),
@@ -403,6 +407,8 @@ def test_every_cell_runs_through_vllm_router_and_is_published(tmp_path, make_gat
             "--health-check-interval-secs",
             "30",
             "--disable-retries",
+            "--listen-backlog",
+            "1024",
             "--prometheus-host",
             "0.0.0.0",
             "--prometheus-port",
@@ -498,6 +504,8 @@ def test_defaults_derive_engine_hosts_from_workload_name_and_use_default_ports(
             "--health-check-interval-secs",
             "30",
             "--disable-retries",
+            "--listen-backlog",
+            "1024",
             "--prometheus-host",
             "0.0.0.0",
             "--prometheus-port",
@@ -557,10 +565,15 @@ def test_a_router_that_exits_mid_sweep_stops_it_at_the_next_cell(
 
 
 def test_a_router_that_never_answers_health_times_out(tmp_path):
+    # Without curl every probe fails, and the timeout passes without one.
+    if _CURL is None:
+        pytest.skip("curl not found on PATH")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # Up, but never listening.
-    write_stub(bin_dir, "vllm-router", "import time\ntime.sleep(30)\n")
+    # Up, but never listening. It outlives the run's timeout, so if
+    # start_disagg_proxy left it running it would hold the pipes open and time
+    # the run out.
+    write_stub(bin_dir, "vllm-router", "import time\ntime.sleep(60)\n")
     # A no-op sleep, so the wait ends on its SECONDS deadline.
     write_stub(bin_dir, "sleep", "")
     proxy_port = _free_port()
@@ -572,12 +585,12 @@ def test_a_router_that_never_answers_health_times_out(tmp_path):
             f"start_disagg_proxy 127.0.0.1 127.0.0.1 8000 {proxy_port} 1",
         ],
         env={
-            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "PATH": _stub_path(bin_dir),
             "TEST_CALL_LOG": str(tmp_path / "calls.jsonl"),
         },
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=15,
     )
 
     assert proc.returncode == 1, proc.stdout + proc.stderr

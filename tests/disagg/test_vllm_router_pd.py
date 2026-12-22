@@ -52,6 +52,9 @@ COMPLETIONS_DECODE_CHUNKS = [
     {"choices": [{"index": 0, "text": "4"}]},
     {"choices": [{"index": 0, "text": "", "finish_reason": "stop"}]},
 ]
+CHAT_FIELDS = {"messages": [{"role": "user", "content": "2+2?"}]}
+# The streaming path disagg_benchmark.sh's cells drive.
+COMPLETIONS_FIELDS = {"prompt": "2+2=", "ignore_eos": True}
 
 
 def _router_binary() -> str | None:
@@ -75,6 +78,7 @@ class _StubEngine:
     def __init__(self, role: str):
         self.role = role
         self.requests: list[dict] = []
+        self.prefill_status = 200
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -114,6 +118,18 @@ class _StubEngine:
                     }
                 )
                 is_completions = self.path.startswith("/v1/completions")
+                if stub.role == "prefill" and stub.prefill_status != 200:
+                    self._json(
+                        stub.prefill_status,
+                        {
+                            "error": {
+                                "message": "prefill failed",
+                                "type": "InternalServerError",
+                                "code": stub.prefill_status,
+                            }
+                        },
+                    )
+                    return
                 if stub.role == "prefill":
                     if is_completions:
                         prefill_body = {
@@ -282,18 +298,32 @@ def pd_router():
         decode.close()
 
 
-def test_router_pd_two_hops_match_the_toy_proxy(pd_router):
+@pytest.mark.parametrize(
+    ("path", "payload_fields", "expected_chunks"),
+    [
+        pytest.param("/v1/chat/completions", CHAT_FIELDS, DECODE_CHUNKS, id="chat"),
+        pytest.param(
+            "/v1/completions",
+            COMPLETIONS_FIELDS,
+            COMPLETIONS_DECODE_CHUNKS,
+            id="completions",
+        ),
+    ],
+)
+def test_router_pd_two_hops_match_the_toy_proxy(
+    pd_router, path, payload_fields, expected_chunks
+):
     base, prefill, decode = pd_router
     request = {
         "model": "m",
-        "messages": [{"role": "user", "content": "2+2?"}],
+        **payload_fields,
         "max_tokens": 32,
         "temperature": 0,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
     req = urllib.request.Request(
-        f"{base}/v1/chat/completions",
+        f"{base}{path}",
         data=json.dumps(request).encode(),
         headers={"Content-Type": "application/json"},
     )
@@ -309,22 +339,24 @@ def test_router_pd_two_hops_match_the_toy_proxy(pd_router):
     # Hop 1: prefill, one token, not streamed, told that decode happens elsewhere.
     assert len(prefill.requests) == 1, prefill.requests
     p = prefill.requests[0]
-    assert p["path"] == "/v1/chat/completions"
+    assert p["path"] == path
     assert p["body"]["max_tokens"] == 1
     assert p["body"]["stream"] is False
     assert "stream_options" not in p["body"]
-    assert p["body"]["messages"] == request["messages"]
+    for field, value in payload_fields.items():
+        assert p["body"][field] == value, field
     assert p["body"]["kv_transfer_params"]["do_remote_decode"] is True
     assert p["body"]["kv_transfer_params"]["do_remote_prefill"] is False
 
     # Hop 2: decode, the original request plus what prefill answered with.
     assert len(decode.requests) == 1, decode.requests
     d = decode.requests[0]
-    assert d["path"] == "/v1/chat/completions"
+    assert d["path"] == path
     assert d["body"]["max_tokens"] == 32
     assert d["body"]["stream"] is True
     assert d["body"]["stream_options"] == {"include_usage": True}
-    assert d["body"]["messages"] == request["messages"]
+    for field, value in payload_fields.items():
+        assert d["body"][field] == value, field
     assert d["body"]["kv_transfer_params"] == PREFILL_KV_PARAMS
 
     # Both hops carry the same request id, as the toy proxy's do.
@@ -334,64 +366,43 @@ def test_router_pd_two_hops_match_the_toy_proxy(pd_router):
     # The client sees decode's stream, unchanged, through to [DONE].
     data = [line[len("data:") :].strip() for line in lines if line.startswith("data:")]
     assert data[-1] == "[DONE]", lines
-    assert [json.loads(x) for x in data[:-1]] == DECODE_CHUNKS
+    assert [json.loads(x) for x in data[:-1]] == expected_chunks
 
 
-def test_router_pd_two_hops_for_completions(pd_router):
-    """Covers the /v1/completions streaming path that disagg_benchmark.sh drives."""
+@pytest.mark.parametrize(
+    ("path", "payload_fields"),
+    [
+        pytest.param("/v1/chat/completions", CHAT_FIELDS, id="chat"),
+        pytest.param("/v1/completions", COMPLETIONS_FIELDS, id="completions"),
+    ],
+)
+def test_router_pd_fails_the_request_when_prefill_fails(
+    pd_router, path, payload_fields
+):
+    # A router that sent decode on anyway would have decode prefill locally,
+    # so a broken prefill engine would still give a green sweep.
     base, prefill, decode = pd_router
+    prefill.prefill_status = 500
     request = {
         "model": "m",
-        "prompt": "2+2=",
+        **payload_fields,
         "max_tokens": 32,
         "temperature": 0,
-        "ignore_eos": True,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
     req = urllib.request.Request(
-        f"{base}/v1/completions",
+        f"{base}{path}",
         data=json.dumps(request).encode(),
         headers={"Content-Type": "application/json"},
     )
-    lines: list[str] = []
-    with urllib.request.urlopen(req, timeout=30) as response:
-        assert response.status == 200
-        assert response.headers.get("Content-Type", "").startswith("text/event-stream")
-        for raw in response:
-            line = raw.decode().strip()
-            if line:
-                lines.append(line)
+    with pytest.raises(urllib.error.HTTPError) as failed:
+        urllib.request.urlopen(req, timeout=30)
+    failed.value.close()
 
-    # Hop 1: prefill, one token, not streamed, told that decode happens elsewhere.
+    assert failed.value.code >= 500
     assert len(prefill.requests) == 1, prefill.requests
-    p = prefill.requests[0]
-    assert p["path"] == "/v1/completions"
-    assert p["body"]["prompt"] == request["prompt"]
-    assert p["body"]["max_tokens"] == 1
-    assert p["body"]["ignore_eos"] is True
-    assert p["body"]["stream"] is False
-    assert "stream_options" not in p["body"]
-    assert p["body"]["kv_transfer_params"]["do_remote_decode"] is True
-    assert p["body"]["kv_transfer_params"]["do_remote_prefill"] is False
-
-    # Hop 2: decode, the original request plus what prefill answered with.
-    assert len(decode.requests) == 1, decode.requests
-    d = decode.requests[0]
-    assert d["path"] == "/v1/completions"
-    assert d["body"]["prompt"] == request["prompt"]
-    assert d["body"]["max_tokens"] == 32
-    assert d["body"]["ignore_eos"] is True
-    assert d["body"]["stream"] is True
-    assert d["body"]["stream_options"] == {"include_usage": True}
-    assert d["body"]["kv_transfer_params"] == PREFILL_KV_PARAMS
-
-    assert p["headers"].get("x-request-id")
-    assert p["headers"]["x-request-id"] == d["headers"].get("x-request-id")
-
-    data = [line[len("data:") :].strip() for line in lines if line.startswith("data:")]
-    assert data[-1] == "[DONE]", lines
-    assert [json.loads(x) for x in data[:-1]] == COMPLETIONS_DECODE_CHUNKS
+    assert decode.requests == []
 
 
 def test_router_pd_serves_v1_models(pd_router):
