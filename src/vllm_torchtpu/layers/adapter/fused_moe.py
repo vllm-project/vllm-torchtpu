@@ -18,11 +18,17 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
+import jax
 import torch
 from torch.tpu import pallas
+from torch_tpu._internal.pallas import pallas as pallas_impl
 from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    FP8_LHS_PACKING,
+    quantize_pack_fp8_lhs,
+)
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     quantize_nmajor_to_packed_fp4_kmajor,
@@ -43,7 +49,7 @@ logger = init_logger(__name__)
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool], Callable
+    tuple[int, str, bool, Any, bool, bool, bool, bool, torch.dtype | None], Callable
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
@@ -242,6 +248,33 @@ def unpack_packed_fp4_kmajor_torch(w_u8: torch.Tensor) -> torch.Tensor:
     return _unpack_packed_fp4_kmajor_op(w_u8)
 
 
+def _quantize_rows_jax(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    return quantize_pack_fp8_lhs(x)
+
+
+_quantize_rows_op = pallas.jax_op("pallas::moe_quantize_pack_rows", _quantize_rows_jax)
+
+
+def _fake_quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    num_tokens, hidden_size = x.shape
+    return (
+        x.new_empty((num_tokens, hidden_size // FP8_LHS_PACKING), dtype=torch.int32),
+        x.new_empty((num_tokens, 1), dtype=torch.float32),
+    )
+
+
+_quantize_rows_op.register_fake(_fake_quantize_rows)
+
+
+def quantize_rows_for_moe(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row fp8 rows of `x` for `fused_moe_gmm`'s `lhs_scale` path.
+
+    Returns int32 [num_tokens, hidden // 4] rows and float32 [num_tokens, 1]
+    scales; both gather along the token axis.
+    """
+    return _quantize_rows_op(x)
+
+
 def _allocate_kernel_instance_id() -> int:
     global _kernel_instance_counter
     kernel_instance_id = _kernel_instance_counter
@@ -258,6 +291,7 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    fp8_rows_act_dtype: torch.dtype | None = None,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
@@ -273,6 +307,7 @@ def _build_fused_moe_custom_op(
     # Pass experts_start as a runtime tensor rather than static closure arg so every EP
     # rank compiles an identical program.
     # See fa8faaf5 for background on rank-uniform sharding in compiled Pallas graphs.
+    has_lhs_scale = fp8_rows_act_dtype is not None
     wrapped_fn = functools.partial(
         fused_moe_func,
         topk=topk,
@@ -284,6 +319,11 @@ def _build_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        act_dtype=(
+            pallas_impl.TORCH_TO_JAX_DTYPE_MAP[fp8_rows_act_dtype]
+            if has_lhs_scale
+            else None
+        ),
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
@@ -291,10 +331,16 @@ def _build_fused_moe_custom_op(
     # We must overwrite the default fake implementation as vLLM uses dynamic
     # dimensions for the hidden_states.
     def _fake_fused_moe(hidden_states, *args, **kwargs):
+        num_tokens, hidden_size = hidden_states.shape
+        dtype = hidden_states.dtype
+        if has_lhs_scale:
+            hidden_size *= FP8_LHS_PACKING
+            dtype = fp8_rows_act_dtype
         if return_rows:
-            num_tokens, hidden_size = hidden_states.shape
-            return hidden_states.new_empty((num_tokens, topk, hidden_size))
-        return torch.empty_like(hidden_states)
+            return hidden_states.new_empty((num_tokens, topk, hidden_size), dtype=dtype)
+        if not has_lhs_scale:
+            return torch.empty_like(hidden_states)
+        return hidden_states.new_empty((num_tokens, hidden_size), dtype=dtype)
 
     fused_moe_kernel_impl.register_fake(_fake_fused_moe)
     return fused_moe_kernel_impl
@@ -310,9 +356,11 @@ def _get_fused_moe_custom_op(
     has_row_info: bool,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    fp8_rows_act_dtype: torch.dtype | None = None,
 ) -> Callable:
-    # A custom op is always called with the same operands, so the variant that
-    # takes ``row_info`` (the BF16 row padding mask) is a separate op.
+    # A custom op is always called with the same operands, so the variants that
+    # take ``row_info`` (the BF16 row padding mask) or pre-quantized fp8 rows
+    # (with their scales) are separate ops.
     cache_key = (
         topk,
         activation,
@@ -322,6 +370,7 @@ def _get_fused_moe_custom_op(
         topk_weights_float32,
         has_row_info,
         return_rows,
+        fp8_rows_act_dtype,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -333,6 +382,7 @@ def _get_fused_moe_custom_op(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             return_rows=return_rows,
+            fp8_rows_act_dtype=fp8_rows_act_dtype,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -348,11 +398,13 @@ def prebuild_fused_moe_kernel(
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
     return_rows: bool = False,
+    fp8_rows_act_dtype: torch.dtype | None = None,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
     ``has_row_info=True`` prebuilds the op that ``fused_moe_gmm`` calls with a
-    ``row_info`` tensor.
+    ``row_info`` tensor, and ``fp8_rows_act_dtype`` the one it calls with
+    pre-quantized rows for activations of that dtype.
     """
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -365,6 +417,7 @@ def prebuild_fused_moe_kernel(
         has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        fp8_rows_act_dtype=fp8_rows_act_dtype,
     )
 
 
@@ -386,6 +439,8 @@ def fused_moe_gmm(
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
+    lhs_scale: torch.Tensor | None = None,
+    act_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
@@ -406,9 +461,15 @@ def fused_moe_gmm(
 
     With ``return_rows`` the result is the unweighted expert rows
     [num_tokens, topk, hidden].
+
+    With ``lhs_scale``, ``hidden_states`` are the int32 rows of
+    ``quantize_rows_for_moe`` and ``lhs_scale`` their [num_tokens, 1] float32
+    scales; the result is in ``act_dtype``, the dtype they were quantized from.
     """
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
+    if lhs_scale is not None and act_dtype is None:
+        raise ValueError("pre-quantized rows (lhs_scale) need act_dtype")
     use_ep = experts_start is not None
     fused_moe = _get_fused_moe_custom_op(
         topk=topk,
@@ -419,6 +480,7 @@ def fused_moe_gmm(
         has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        fp8_rows_act_dtype=None if lhs_scale is None else act_dtype,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
@@ -436,5 +498,7 @@ def fused_moe_gmm(
         topk_weights,
         topk_ids,
         experts_start,
-        *(() if row_info is None else (row_info,)),
+        # fused_moe_func's optional operands, in its order: row_info, lhs_scale.
+        *((row_info, lhs_scale) if lhs_scale is not None else ()),
+        *((row_info,) if lhs_scale is None and row_info is not None else ()),
     )

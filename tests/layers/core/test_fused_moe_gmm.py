@@ -23,9 +23,14 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    apply_act_fn,
+    interleave_lane,
+    quantize_pack_fp8_lhs,
+)
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    dequantize_packed_rows,
     fused_moe_func,
     moe_gmm,
     prepare_routed_gmm_inputs,
@@ -1884,3 +1889,82 @@ def test_prepare_routed_row_info_rejects_mismatched_length():
             skip_padded_tokens=True,
             row_info=jnp.zeros((8,), dtype=jnp.bool_),
         )
+
+
+def _fp8_moe_inputs(num_tokens, num_experts=16, hidden=1024, inter=512, topk=8):
+    keys = jax.random.split(jax.random.key(3), 4)
+    hidden_states = jax.random.normal(keys[0], (num_tokens, hidden), jnp.float32)
+    hidden_states = hidden_states.astype(jnp.bfloat16)
+
+    def fp8_weights(key, k, n):
+        w = jax.random.normal(key, (num_experts, k, n), jnp.float32)
+        scale = jnp.max(jnp.abs(w), axis=1, keepdims=True) / 448
+        return (w / scale).astype(jnp.float8_e4m3fn), scale
+
+    w1, s1 = fp8_weights(keys[1], hidden, 2 * inter)
+    w2, s2 = fp8_weights(keys[2], inter, hidden)
+    topk_ids = jax.random.permutation(
+        keys[3],
+        jnp.tile(jnp.arange(num_experts), (num_tokens, 1)),
+        axis=1,
+        independent=True,
+    )[:, :topk].astype(jnp.int32)
+    topk_weights = jnp.full((num_tokens, topk), 1 / topk, jnp.bfloat16)
+    return hidden_states, w1, w2, s1, s2, topk_weights, topk_ids, topk
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens", [8, 256])
+def test_fused_moe_fp8_rows_match_dequantized_rows(num_tokens):
+    """Rows handed over still quantized: within the fp8 noise of the same rows
+    dequantized on the routed path, and bit-identical on the one-hot path
+    (8 tokens x top-8), which dequantizes them first."""
+    _require_tpu()
+    hidden_states, w1, w2, s1, s2, topk_weights, topk_ids, topk = _fp8_moe_inputs(
+        num_tokens
+    )
+    rows, scale = quantize_pack_fp8_lhs(hidden_states)
+    kwargs = dict(
+        topk=topk,
+        activation="silu",
+        use_ep=True,
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=fused_moe_gmm.resolve_onehot_permute_threshold(),
+    )
+    experts_start = jnp.zeros((), jnp.int32)
+    dequantized = dequantize_packed_rows(rows, scale, jnp.bfloat16)
+    expected = fused_moe_func(
+        dequantized,
+        w1,
+        w2,
+        s1,
+        s2,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        **kwargs,
+    )
+    actual = fused_moe_func(
+        rows,
+        w1,
+        w2,
+        s1,
+        s2,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        lhs_scale=scale,
+        act_dtype=jnp.bfloat16,
+        **kwargs,
+    )
+    assert actual.shape == expected.shape and actual.dtype == jnp.bfloat16
+    actual, expected = np.asarray(actual, np.float32), np.asarray(expected, np.float32)
+    if num_tokens * topk <= kwargs["onehot_moe_permute_threshold"]:
+        np.testing.assert_array_equal(actual, expected)
+    else:
+        scale_out = np.abs(expected).max()
+        np.testing.assert_allclose(actual / scale_out, expected / scale_out, atol=0.05)

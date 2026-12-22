@@ -498,9 +498,9 @@ def test_fp8_all_gather_keeps_bf16_for_fp4_weights(chunk_size):
     """DP 4 with native fp4 experts (W4A16): gmm keeps bf16 activations for
     them, so the gather must not round the rows to fp8 either, in the
     single-chunk and the pipelined path. Control: fp8 weights take the int8
-    wire."""
-    hidden_states = torch.randn(64, 512, dtype=torch.bfloat16)
-    w1_fp4 = torch.empty((2, 512, 8), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    wire (a hidden size that does not pack keeps it)."""
+    hidden_states = torch.randn(64, 384, dtype=torch.bfloat16)
+    w1_fp4 = torch.empty((2, 384, 8), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
 
     group = _MockCollectiveGroup(world_size=4, rank=0)
     with patch("vllm_torchtpu.layers.adapter.pipelined_fused_moe.logger") as logger:
@@ -527,7 +527,7 @@ def test_fp8_all_gather_keeps_bf16_for_fp4_weights(chunk_size):
             hidden_states,
             group=control,
             chunk_size=chunk_size,
-            w1=torch.empty((2, 512, 16), dtype=torch.float8_e4m3fn),
+            w1=torch.empty((2, 384, 16), dtype=torch.float8_e4m3fn),
         )
     assert not [
         c
@@ -535,6 +535,78 @@ def test_fp8_all_gather_keeps_bf16_for_fp4_weights(chunk_size):
         if "TPU_MOE_FP8_ALL_GATHER=1 is skipped" in c.args[0]
     ]
     assert torch.int8 in [c[2] for c in control.call_log if c[0] == "all_gather"]
+
+
+@pytest.mark.parametrize("chunk_size", [0, 128])
+def test_fp8_all_gather_hands_fp8_rows_to_the_kernel(chunk_size):
+    """FP8 weights over a hidden size that packs: each rank's rows are
+    quantized once, gathered as int32 rows with float32 scales, and handed to
+    the kernel that way, in the single-chunk and the pipelined path."""
+    seq_len, hidden_dim, topk = 64, 512, 2
+    hidden_states = torch.randn(seq_len, hidden_dim, dtype=torch.bfloat16)
+    group = _MockCollectiveGroup(world_size=4, rank=0)
+    calls = []
+
+    def mock_quantize(hs):
+        return (
+            torch.zeros(hs.shape[0], hs.shape[1] // 4, dtype=torch.int32),
+            torch.ones(hs.shape[0], 1, dtype=torch.float32),
+        )
+
+    def mock_kernel_fn(**kwargs):
+        calls.append(kwargs)
+        rows = kwargs["hidden_states"]
+        return torch.zeros(rows.shape[0], rows.shape[1] * 4, dtype=kwargs["act_dtype"])
+
+    with (
+        patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", chunk_size),
+        patch.object(envs, "TPU_MOE_FP8_ALL_GATHER", True),
+        patch(
+            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_pcp_group",
+            return_value=None,
+        ),
+        patch(
+            "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
+            return_value=group,
+        ),
+        patch(
+            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.quantize_rows_for_moe",
+            side_effect=mock_quantize,
+        ),
+        # The weights' check reads the TPU's MXU and fp8 support.
+        patch(
+            "vllm_torchtpu.layers.adapter.pipelined_fused_moe._gmm_takes_fp8_rows",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.fused_moe_gmm",
+            side_effect=mock_kernel_fn,
+        ),
+    ):
+        out = pipelined_fused_moe_gmm(
+            hidden_states=hidden_states,
+            w1=torch.empty((2, hidden_dim, 16), dtype=torch.float8_e4m3fn),
+            w2=torch.empty(0),
+            w1_scale=None,
+            w2_scale=None,
+            w1_bias=None,
+            w2_bias=None,
+            topk_weights=torch.ones(seq_len, topk, dtype=torch.bfloat16) / topk,
+            topk_ids=torch.zeros(seq_len, topk, dtype=torch.int32),
+            experts_start=None,
+            topk=topk,
+            activation="silu",
+        )
+
+    assert out.shape == (seq_len, hidden_dim) and out.dtype == torch.bfloat16
+    gathered = [c[2] for c in group.call_log if c[0] == "all_gather"]
+    assert gathered[:2] == [torch.int32, torch.float32]
+    assert torch.int8 not in gathered
+    assert calls
+    for call in calls:
+        assert call["hidden_states"].dtype is torch.int32
+        assert call["lhs_scale"].shape == (call["hidden_states"].shape[0], 1)
+        assert call["act_dtype"] is torch.bfloat16
 
 
 class TestMoEForwardPrecisionBranches:
@@ -552,10 +624,13 @@ class TestMoEForwardPrecisionBranches:
         sig_pipelined = inspect.signature(pipelined_fused_moe_gmm)
 
         pipelined_only = {"is_sequence_parallel"}
+        # The pipeline passes these for the rows it gathers itself.
+        fused_only = {"lhs_scale", "act_dtype"}
         pipelined_shared = [
             k for k in sig_pipelined.parameters if k not in pipelined_only
         ]
-        assert list(sig_fused.parameters.keys()) == pipelined_shared, (
+        fused_shared = [k for k in sig_fused.parameters if k not in fused_only]
+        assert fused_shared == pipelined_shared, (
             "Signature parameter mismatch between "
             f"fused_moe_gmm ({list(sig_fused.parameters.keys())}) "
             f"and pipelined_fused_moe_gmm ({list(sig_pipelined.parameters.keys())})."

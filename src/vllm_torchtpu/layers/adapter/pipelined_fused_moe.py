@@ -23,7 +23,9 @@ import math
 from collections.abc import Sequence
 from typing import cast
 
+import jax
 import torch
+from jax import numpy as jnp
 from vllm.distributed.parallel_state import get_tp_group
 
 import vllm_torchtpu.envs as envs
@@ -31,7 +33,15 @@ from vllm_torchtpu.distributed.collectives import quantized_all_gather
 from vllm_torchtpu.distributed.hier_reduce_scatter import moe_combine_reduce_scatter
 from vllm_torchtpu.distributed.pcp import get_pcp_group
 from vllm_torchtpu.distributed.tpu_communicator import moe_collective_group
-from vllm_torchtpu.layers.adapter.fused_moe import fused_moe_gmm
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    FP8_LHS_BLOCK_WORDS,
+    FP8_LHS_PACKING,
+    takes_prequantized_lhs,
+)
+from vllm_torchtpu.layers.adapter.fused_moe import (
+    fused_moe_gmm,
+    quantize_rows_for_moe,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -190,6 +200,32 @@ def _get_moe_collective_group(is_sequence_parallel: bool = False):
 
 
 @torch.compiler.assume_constant_result
+def _gmm_takes_fp8_rows(w1_shape: tuple[int, ...], scale_blocks: int) -> bool:
+    """`takes_prequantized_lhs` for fp8 weights of this shape whose K axis has
+    `scale_blocks` scale blocks (0: no scale)."""
+    rhs = jax.ShapeDtypeStruct(w1_shape, jnp.float8_e4m3fn)
+    rhs_scale = None
+    if scale_blocks:
+        rhs_scale = jax.ShapeDtypeStruct((w1_shape[0], scale_blocks), jnp.float32)
+    return takes_prequantized_lhs(rhs, rhs_scale)
+
+
+def gathers_fp8_rows(w1: torch.Tensor, w1_scale: torch.Tensor | None) -> bool:
+    """Whether TPU_MOE_FP8_ALL_GATHER hands this layer's gathered rows to the
+    MoE kernel still quantized (`fused_moe_gmm`'s `lhs_scale`) rather than
+    dequantized: FP8 weights gmm_v2 pairs with an fp8 lhs, over a hidden size
+    that packs (`pack_fp8_lhs`)."""
+    return (
+        envs.TPU_MOE_FP8_ALL_GATHER
+        and w1.dtype == torch.float8_e4m3fn
+        and w1.shape[1] % (FP8_LHS_PACKING * FP8_LHS_BLOCK_WORDS) == 0
+        and _gmm_takes_fp8_rows(
+            tuple(w1.shape), 0 if w1_scale is None else int(w1_scale.shape[1])
+        )
+    )
+
+
+@torch.compiler.assume_constant_result
 def _log_active_chunk_pipeline(collective_kind: str, parallel_size: int) -> None:
     """Emit trace-time evidence without passing symbolic values to logging."""
     logger.info_once(
@@ -313,6 +349,27 @@ def pipelined_fused_moe_gmm(
     quantize_ag = fp8_ag_requested and not skip_fp8_ag_for_fp4
     if skip_fp8_ag_for_fp4:
         _log_fp4_keeps_bf16_gather(collective_kind, parallel_size)
+    # The rows reach the kernel in fp8 with their scales (one per row) instead
+    # of being dequantized after the gather.
+    gather_fp8_rows = (
+        quantize_ag
+        and gathers_fp8_rows(w1, w1_scale)
+        and hidden_states.shape[-1] == w1.shape[1]
+    )
+    act_dtype = hidden_states.dtype
+
+    def _all_gather_hs(hs):
+        """The rows, all-gathered: (activations, None) or (fp8 rows, scales)."""
+        assert collective_group is not None
+        if gather_fp8_rows:
+            rows, scales = quantize_rows_for_moe(hs)
+            return (
+                collective_group.all_gather(rows, dim=0),
+                collective_group.all_gather(scales, dim=0),
+            )
+        if quantize_ag:
+            return quantized_all_gather(hs, collective_group), None
+        return collective_group.all_gather(hs, dim=0), None
 
     # Gather per-rank padding masks once (encoded as int8 because TPU
     # collectives may not support bool); single-chunk forwards pass it directly
@@ -324,13 +381,11 @@ def pipelined_fused_moe_gmm(
     )
 
     if num_chunks == 1 or parallel_size == 1:
+        ag_scales = None
         if parallel_size > 1:
             # parallel_size > 1 only when collective_group is set.
             assert collective_group is not None
-            if quantize_ag:
-                ag_hidden_states = quantized_all_gather(hidden_states, collective_group)
-            else:
-                ag_hidden_states = collective_group.all_gather(hidden_states, dim=0)
+            ag_hidden_states, ag_scales = _all_gather_hs(hidden_states)
             ag_topk_weights = (
                 collective_group.all_gather(topk_weights, dim=0)
                 if topk_weights is not None
@@ -364,6 +419,8 @@ def pipelined_fused_moe_gmm(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             row_info=ag_row_info,
+            lhs_scale=ag_scales,
+            act_dtype=act_dtype,
         )
 
         if parallel_size > 1:
@@ -396,13 +453,8 @@ def pipelined_fused_moe_gmm(
         else [None] * num_chunks
     )
 
-    def _all_gather_hs(hs_slice):
-        if quantize_ag:
-            return quantized_all_gather(hs_slice, collective_group)
-        return collective_group.all_gather(hs_slice, dim=0)
-
     # Prime pipeline with initial all-gather for chunk 0
-    ag_hs_curr = _all_gather_hs(hs_slices[0])
+    ag_hs_curr, ag_scales_curr = _all_gather_hs(hs_slices[0])
     ag_tw_curr = (
         collective_group.all_gather(weights_slices[0], dim=0)
         if weights_slices[0] is not None
@@ -423,10 +475,10 @@ def pipelined_fused_moe_gmm(
     rs_outputs = []
 
     for i in range(num_chunks):
-        ag_hs_next = ag_tw_next = ag_ti_next = None
+        ag_hs_next = ag_scales_next = ag_tw_next = ag_ti_next = None
         # Issue asynchronous all-gather for next chunk if available
         if i + 1 < num_chunks:
-            ag_hs_next = _all_gather_hs(hs_slices[i + 1])
+            ag_hs_next, ag_scales_next = _all_gather_hs(hs_slices[i + 1])
             # Locals let the None checks below narrow; subscripts do not.
             weights_next = weights_slices[i + 1]
             ag_tw_next = (
@@ -465,6 +517,8 @@ def pipelined_fused_moe_gmm(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             row_info=chunk_row_info,
+            lhs_scale=ag_scales_curr,
+            act_dtype=act_dtype,
         )
 
         # Reduce-scatter partial output for current chunk. The group's
@@ -476,5 +530,6 @@ def pipelined_fused_moe_gmm(
         if i + 1 < num_chunks:
             assert ag_hs_next is not None
             ag_hs_curr, ag_tw_curr, ag_ti_curr = ag_hs_next, ag_tw_next, ag_ti_next
+            ag_scales_curr = ag_scales_next
 
     return torch.cat(rs_outputs, dim=0)

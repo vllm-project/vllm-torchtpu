@@ -106,6 +106,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
 )
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
+    gathers_fp8_rows,
     pipelined_fused_moe_gmm,
 )
 from vllm_torchtpu.layers.adapter.quantization import fp4_moe_requant
@@ -1168,6 +1169,14 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
         )
+        if gathers_fp8_rows(layer.w13_weight, layer.w13_weight_scale_inv):
+            prebuild_fused_moe_kernel(
+                topk_weights_float32=self._tpu_topk_weights_float32,
+                topk=layer.moe_config.experts_per_token,
+                activation=activation_str,
+                use_ep=layer.moe_config.moe_parallel_config.use_ep,
+                fp8_rows_act_dtype=layer.moe_config.in_dtype,
+            )
         if is_fp4:
             fp4_moe_requant.log_fp4_gmm(requant_block_size)
             return
