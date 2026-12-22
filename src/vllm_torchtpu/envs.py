@@ -216,6 +216,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_SD_SHM_BITMASK: bool = False
 
 
 def env_with_choices(
@@ -1398,6 +1399,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Pass structured-output grammar bitmasks from EngineCore to local
+    # MultiprocExecutor TPU workers through a zero-copy POSIX /dev/shm ring
+    # buffer instead of copying the full bitmask through shm_broadcast.
+    # Opt-in (disabled by default); set to 1 to enable.
+    "VLLM_TPU_SD_SHM_BITMASK": env_bool("VLLM_TPU_SD_SHM_BITMASK", default=False),
 }
 
 
