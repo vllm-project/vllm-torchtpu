@@ -37,6 +37,13 @@ MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 
+# Opt-in single-exchange packed all_to_all GQA decode merge under DCP (default
+# off; falls back to cp_lse_ag_out_rs above 512 tokens). Changes the compiled
+# graph, so it stays out of HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+# Removal condition (R-6.2): remove once packed all_to_all is validated as the
+# default GQA DCP decode merge path or superseded by a unified collective path.
+DCP_COMM_PACKED_A2A_KEY = "tpu_dcp_comm_packed_a2a"
+
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
 # tokens still need new HBM blocks at admission; it becomes the default (and

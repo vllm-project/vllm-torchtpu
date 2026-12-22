@@ -47,6 +47,10 @@ from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_flags import (
+    DCP_COMM_PACKED_A2A_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -58,6 +62,7 @@ from vllm_torchtpu.distributed.dcp import (
     get_or_create_dcp_mesh,
 )
 from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
+from vllm_torchtpu.distributed.dcp_comm import prebuild_packed_a2a_op
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
@@ -1044,6 +1049,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # Whether kernels consume the merged block-major unified pool via
         # `kernel_view` and block tables remapped by `flat_kernel_ids`.
         self._bm_kernel = unified_block_major_enabled(vllm_config)
+        self.dcp_comm_packed_a2a = additional_config_bool(
+            vllm_config, DCP_COMM_PACKED_A2A_KEY
+        )
         self._pool_is_seq_along_lane = (
             isinstance(self, PallasBatchedRPAAttentionBackendImpl)
             and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
@@ -1074,6 +1082,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.sharded_draft_dcp_kv_heads = 0
         self.rpa_dcp_cache_kernel = None  # CACHE_ONLY pass, returns (out, lse)
         self.rpa_dcp_new_kernel = None  # NEW_TOKENS_ONLY pass, returns (out, lse)
+        self.dcp_packed_a2a_op = None
         # Block-major bundled kernel and pre-allocated layer index. Initialized by
         # setup_bundled() after bundle allocation and prior to torch.compile tracing.
         # During profile_run, ctx.kv_cache_bundle is None and forward falls back to
@@ -1455,6 +1464,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             dcp_rank=self.dcp_rank,
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
+            dcp_comm_packed_a2a=self.dcp_comm_packed_a2a,
+            packed_a2a_op=self.dcp_packed_a2a_op,
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
@@ -1707,6 +1718,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     cp_rank=self.dcp_rank,
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
+                )
+                self.dcp_packed_a2a_op = (
+                    prebuild_packed_a2a_op(dcp_group)
+                    if self.dcp_comm_packed_a2a and self.dcp_world_size > 1
+                    else None
                 )
             return
 
