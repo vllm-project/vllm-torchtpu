@@ -785,6 +785,26 @@ def _dumps(obj: Any) -> bytes:
     return json.dumps(obj, separators=(",", ":")).encode()
 
 
+def _loads(body: bytes) -> Any:
+    return orjson.loads(body) if orjson is not None else json.loads(body)
+
+
+_PROMPT_IDS_KEY = re.compile(rb'"prompt_token_ids"\s*:\s*\[')
+
+
+def _prefill_answer(body: bytes) -> dict:
+    """P's JSON answer, its prompt_token_ids kept as raw JSON (orjson.Fragment):
+    the proxy only forwards the ~10^5 ids to D, and turning them into Python
+    ints costs 4 (orjson) to 9 ms (stdlib) per request on the event loop."""
+    m = _PROMPT_IDS_KEY.search(body) if orjson is not None and _HIT_DIAG is None else None
+    if m is None:
+        return _loads(body)
+    end = body.index(b"]", m.end()) + 1
+    answer = orjson.loads(body[: m.end() - 1] + b"null" + body[end:])
+    answer["prompt_token_ids"] = orjson.Fragment(body[m.end() - 1 : end])
+    return answer
+
+
 def _session_key(req_data: dict) -> int | None:
     """Stable key of the conversation `req_data` belongs to, or None."""
     if _SESSION_AFFINITY_DP <= 1:
@@ -919,16 +939,9 @@ class _PrefixRouter:
         prompt = req_data.get("prompt")
         return prompt if isinstance(prompt, str) else None
 
-    def assign(self, req_data: dict) -> tuple[int, int] | None:
-        text = self._text(req_data)
-        if text is None:
-            return None
-        raw = text.encode("utf-8", "surrogatepass")
-        step, prev, hashes = self.BLOCK_CHARS, b"", []
-        for i in range(0, len(raw) - step + 1, step):
-            prev = hashlib.blake2b(prev + raw[i : i + step], digest_size=8).digest()
-            hashes.append(prev)
-        total = len(raw) / self.CHARS_PER_TOKEN
+    def assign(self, hashes: list[bytes], n_bytes: int) -> tuple[int, int]:
+        step = self.BLOCK_CHARS
+        total = n_bytes / self.CHARS_PER_TOKEN
         matches, costs = [], []
         for r in range(self.dp):
             cache, n = self.caches[r], 0
@@ -1004,7 +1017,8 @@ class _DecodeRouter:
         self.moves = 0  # requests sent away from their longest-prefix rank
 
     @staticmethod
-    def hashes(req_data: dict) -> list[bytes] | None:
+    def blocks(req_data: dict) -> tuple[list[bytes], int] | None:
+        """Chained block hashes of the prompt text and its byte length."""
         text = _PrefixRouter._text(req_data)
         if text is None:
             return None
@@ -1013,7 +1027,7 @@ class _DecodeRouter:
         for i in range(0, len(raw) - step + 1, step):
             prev = hashlib.blake2b(prev + raw[i : i + step], digest_size=8).digest()
             out.append(prev)
-        return out
+        return out, len(raw)
 
     def assign(self, hashes: list[bytes]) -> tuple[int, int, bool]:
         matches = []
@@ -1298,7 +1312,7 @@ async def _handle_completions(api: str, request: Request):
     unreleased_route: tuple[int, int] | None = None
     try:
         t_request_recv_perf = time.perf_counter()
-        req_data = await request.json()
+        req_data = _loads(await request.body())
         request_id = str(uuid.uuid4())
         if _SHORT_LOCAL_TOKENS > 0:
             _txt = _PrefixRouter._text(req_data)
@@ -1321,7 +1335,7 @@ async def _handle_completions(api: str, request: Request):
             pin = request.headers.get("X-decode-rank")
             pin = None if pin is None else int(pin)
             tokens = _context_tokens(req_data)
-            hashes = _DecodeRouter.hashes(req_data) if _CONTEXT_ROUTER.caches is not None else None
+            hashes = (blocks[0] if blocks else None) if _CONTEXT_ROUTER.caches is not None else None
             t_reserve = time.perf_counter()
             if window and p_rank is not None and _D_LATE:
                 await _CONTEXT_ROUTER.admit(tokens, p_rank, d=False)
@@ -1341,6 +1355,7 @@ async def _handle_completions(api: str, request: Request):
                 flush=True,
             )
 
+        blocks = _DecodeRouter.blocks(req_data)
         window = _CONTEXT_ROUTER is not None and _CONTEXT_ROUTER.p_window > 0
         if _CONTEXT_ROUTER is not None and not window:
             await reserve_decode(None)
@@ -1354,13 +1369,13 @@ async def _handle_completions(api: str, request: Request):
         session_key = None
         client_rank = "X-data-parallel-rank" in forwarded
         d_hashes = (
-            _DecodeRouter.hashes(req_data)
+            (blocks[0] if blocks else None)
             if _DECODE_ROUTER is not None and not client_rank
             else None
         )
         router = _PREFIX_ROUTER or _SESSION_ROUTER
         if "X-data-parallel-rank" not in forwarded and _PREFIX_ROUTER is not None:
-            routed = _PREFIX_ROUTER.assign(req_data)
+            routed = _PREFIX_ROUTER.assign(*blocks) if blocks is not None else None
             if routed is not None:
                 forwarded["X-data-parallel-rank"] = str(routed[0] % _SESSION_AFFINITY_DP)
                 session_key = _session_key(req_data)
@@ -1475,7 +1490,7 @@ async def _handle_completions(api: str, request: Request):
         )
 
         # Extract the needed fields
-        response_json = response.json()
+        response_json = _prefill_answer(response.content)
         kv_transfer_params = response_json.get("kv_transfer_params", {})
         kv_uuid = kv_transfer_params.get("uuid") if kv_transfer_params else None
         kv_uuid_log = f" kv_uuid={kv_uuid}" if kv_uuid is not None else ""
