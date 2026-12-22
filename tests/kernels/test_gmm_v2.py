@@ -408,6 +408,72 @@ def test_gmm_fused_activation_matches_reference(fuse_act):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("with_scale", [True, False])
+def test_gmm_v2_fused_down_matches_two_calls(with_scale):
+    """A down GMM fused after the activation (down_rhs) gives the bits of a
+    second gmm_v2 call on the first call's output: fp8 weights with one scale
+    per output channel and a bf16 lhs, groups that start and end inside lhs
+    sublane blocks, an empty group, and rows past the groups."""
+    _require_tpu()
+    num_groups, size_k, size_n, down_n = 8, 512, 512, 768
+    sizes = jnp.array([3, 0, 7, 1, 13, 2, 9, 5], dtype=jnp.int32)
+    size_m = 48  # 40 grouped rows
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(3), 5)
+    lhs = jax.random.normal(k1, (size_m, size_k), jnp.bfloat16)
+    w1 = jax.random.normal(k2, (num_groups, size_k, size_n)).astype(jnp.float8_e4m3fn)
+    w2 = jax.random.normal(k3, (num_groups, size_n // 2, down_n)).astype(
+        jnp.float8_e4m3fn
+    )
+    s1 = s2 = None
+    if with_scale:
+        s1 = jnp.exp2(jax.random.randint(k4, (num_groups, 1, 1, size_n), -8, -5))
+        s2 = jnp.exp2(jax.random.randint(k5, (num_groups, 1, 1, down_n), -8, -5))
+        s1, s2 = s1.astype(jnp.float32), s2.astype(jnp.float32)
+    common = dict(maybe_quantize_lhs=False, zero_initialize=False)
+    h = gmm_v2(lhs, w1, sizes, rhs_scale=s1, fuse_act="silu", **common)
+    expected = gmm_v2(
+        h, w2, sizes, rhs_scale=s2, preferred_element_type=jnp.bfloat16, **common
+    )
+    actual = gmm_v2(
+        lhs,
+        w1,
+        sizes,
+        rhs_scale=s1,
+        fuse_act="silu",
+        down_rhs=w2,
+        down_rhs_scale=s2,
+        down_preferred_element_type=jnp.bfloat16,
+        **common,
+    )
+    rows = int(sizes.sum())
+    assert actual.shape == (size_m, down_n) and actual.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(
+        np.asarray(actual[:rows].astype(jnp.float32)),
+        np.asarray(expected[:rows].astype(jnp.float32)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("down_shape", "match"),
+    [((2, 128, 256), "fuse_act"), ((2, 256, 256), "shape")],
+)
+def test_gmm_v2_rejects_a_down_rhs_off_the_activation_output(
+    monkeypatch, down_shape, match
+):
+    _validation_tpu_info(monkeypatch)
+    fuse_act = "silu" if match == "shape" else None
+    with pytest.raises(ValueError, match=match):
+        gmm_v2(
+            jnp.zeros((32, 256), jnp.bfloat16),
+            jnp.zeros((2, 256, 256), jnp.bfloat16),
+            jnp.full((2,), 16, dtype=jnp.int32),
+            maybe_quantize_lhs=False,
+            fuse_act=fuse_act,
+            down_rhs=jnp.zeros(down_shape, jnp.bfloat16),
+        )
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "weight_dtype,maybe_quantize_lhs",
     [(None, False), (jnp.int8, False), (jnp.int8, True)],

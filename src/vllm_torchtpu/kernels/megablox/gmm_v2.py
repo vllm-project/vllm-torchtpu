@@ -363,6 +363,11 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None
+    # The fused second GMM (gmm_v2's down_rhs): its weights' configs, output
+    # columns and output dtype; None runs the first GMM alone.
+    down_cfgs: InputConfigs | None = None
+    down_size_n: int = 0
+    down_out_dtype: jnp.dtype | None = None
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -414,6 +419,14 @@ class IndexMaps:
         if self.cfgs.rhs_cfgs.has_compact_scale:
             return (group_id, b_tile_id, n_id)
         return (group_id, b_tile_id, 0, n_id)
+
+    def down_index_map(self, _: jax.Array, gm_id: jax.Array, __: jax.Array):
+        group_id = self.metadata_ref.gm_id_to_group_id[gm_id]
+        return (group_id, 0, 0)
+
+    def down_scale_index_map(self, _: jax.Array, gm_id: jax.Array, __: jax.Array):
+        group_id = self.metadata_ref.gm_id_to_group_id[gm_id]
+        return (group_id, 0, 0, 0)
 
     def out_index_map(self, n_id: jax.Array, gm_id: jax.Array, _: jax.Array):
         is_last_gm = gm_id == (pl.num_programs(1) - 1)
@@ -474,12 +487,34 @@ def generate_block_specs(
         global_scale=rhs_global_scale_spec,
     )
 
+    down_block_spec = None
+    out_n = cfgs.tiles.tile_n
+    if cfgs.down_cfgs is not None:
+        # One block of a group's down weights (and scales) per step: the
+        # first GMM's output tile is all of its K.
+        down_block_spec = WeightsRef(
+            weight=pl.BlockSpec(
+                (None, cfgs.out_size_n, cfgs.down_size_n),
+                index_map.down_index_map,
+                pipeline_mode=pl.Buffered(buffer_count=RHS_BUFFER_COUNT),
+            ),
+            scale=None
+            if not cfgs.down_cfgs.has_scale
+            else pl.BlockSpec(
+                (None, 1, 1, cfgs.down_size_n),
+                index_map.down_scale_index_map,
+                pipeline_mode=pl.Buffered(buffer_count=RHS_BUFFER_COUNT),
+            ),
+            bias=None,
+        )
+        out_n = cfgs.down_size_n
+
     out_block_spec = pl.BlockSpec(
-        (bounded_slice_gm, cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_n),
+        (bounded_slice_gm, cfgs.dims.size_lhs_sublane, out_n),
         index_map.out_index_map,
     )
 
-    return (lhs_block_spec, rhs_block_spec), out_block_spec
+    return (lhs_block_spec, rhs_block_spec, down_block_spec), out_block_spec
 
 
 # Define kernels.
@@ -490,14 +525,7 @@ def inner_kernel(
     tiled_lhs_ref: jax.Array,
     # [tile_m // size_lhs_sublane, size_lhs_sublane, tile_k]
     tiled_rhs_ref: RhsRef,  # [tile_k, tile_n]
-    # Out
-    tiled_out_ref: jax.Array,
-    # [tile_m // size_lhs_sublane, size_lhs_sublane, tile_n]
-    # Scratch
-    partial_out_ref: jax.Array,  # [size_lhs_sublane, tile_n]
-    acc_ref: jax.Array,  # [tile_m, tile_n]
-    metadata_ref: MetadataRef,
-    *,
+    *refs,
     cfgs: GmmConfigs,
 ):
     """Inner kernel invoked by emit_pipeline to perform matmul.
@@ -512,6 +540,8 @@ def inner_kernel(
         tiled_lhs_ref: Contains value lhs[m_start:m_end, k_start:k_end]
         tiled_rhs_ref: Contains value rhs[g_id, k_start:k_end, n_start:n_end]. where
             g_id is the group associated with lhs[m_start:m_end, :]
+        refs: With a fused second GMM (cfgs.down_cfgs), first tiled_down_ref,
+            the group's down weights [size_n / 2, down_size_n]. Then:
         tiled_out_ref: Contains value out[m_start:m_end, n_start:n_end]
         partial_out_ref: Contains last size_lhs_sublane rows of the previous output.
             Will be initialized to zero if this is first tile for grid[n_id, :, :].
@@ -519,6 +549,10 @@ def inner_kernel(
         metadata_ref: Reference to the metadata.
         cfgs: GmmConfigs.
     """
+    tiled_down_ref = None
+    if cfgs.down_cfgs is not None:
+        tiled_down_ref, *refs = refs
+    tiled_out_ref, partial_out_ref, acc_ref, metadata_ref = refs
 
     gm_id = pl.program_id(1)
     m_start = metadata_ref.gm_id_to_m_offset[gm_id]
@@ -527,6 +561,27 @@ def inner_kernel(
 
     m_start_local = m_start - m_offset
     m_end_local = m_end - m_offset
+
+    def _down_matmul(h: jax.Array, bucket_m: int) -> jax.Array:
+        """The fused second GMM of the first one's output rows ``h``, as a
+        gmm_v2 call of them on the down weights (one K block) computes it."""
+        assert tiled_down_ref is not None and cfgs.down_cfgs is not None
+        mxu_size = pltpu.get_tpu_info().mxu_column_size
+        w = tiled_down_ref.get_weight()
+        acc_list = []
+        for start_n in range(0, cfgs.down_size_n, mxu_size):
+            end_n = min(cfgs.down_size_n, start_n + mxu_size)
+            acc_n = jnp.zeros((bucket_m, end_n - start_n), dtype=jnp.float32)
+            block_acc = jnp.matmul(
+                h, w[:, start_n:end_n], preferred_element_type=jnp.float32
+            )
+            if cfgs.down_cfgs.has_scale:
+                block_acc *= tiled_down_ref.get_scale(replicate_size=bucket_m)[
+                    0, :, start_n:end_n
+                ]
+            acc_n += block_acc
+            acc_list.append(acc_n)
+        return jnp.concatenate(acc_list, axis=1)
 
     def _matmul(is_first_k_step: bool, is_last_k_step: bool, bucket_m: int):
         tpu_info = pltpu.get_tpu_info()
@@ -672,9 +727,17 @@ def inner_kernel(
             iota = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
             mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
             acc_masked = jnp.where(mask, acc, 0)
+            if cfgs.down_cfgs is not None:
+                # The rows as the first GMM's output stores them, then the
+                # second GMM on them.
+                h = acc_masked.astype(cfgs.out_dtype)
+                down = _down_matmul(h, acc_m)
+                iota = lax.broadcasted_iota(jnp.int32, down.shape, 0)
+                mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
+                acc_masked = jnp.where(mask, down, 0)
 
             # Write the final output to the output ref.
-            tiled_out_2d_ref = tiled_out_ref.reshape(-1, cfgs.tiles.tile_n)
+            tiled_out_2d_ref = tiled_out_ref.reshape(-1, tiled_out_ref.shape[-1])
             tiled_out_2d_ref[:acc_m] = acc_masked.astype(tiled_out_ref.dtype)
 
             # If this is the first tile for grid[n_id, :, :], we initialize the
@@ -926,10 +989,11 @@ def kernel_main(
     # In
     lhs_ref: jax.Array,  # [size_m, size_k]
     rhs_ref: WeightsRef,  # [size_group, size_k, size_n]
+    down_ref: WeightsRef | None,  # [size_group, size_n / 2, down_size_n]
     # Out
-    out_ref: jax.Array,  # [size_m, size_n]
+    out_ref: jax.Array,  # [size_m, size_n or down_size_n]
     # Scratch memory
-    partial_out_ref: jax.Array,  # [size_lhs_sublane, tile_n]
+    partial_out_ref: jax.Array,  # [size_lhs_sublane, tile_n or down_size_n]
     acc_ref: jax.Array,  # [tile_m, tile_n]
     metadata_ref: MetadataRef,
     zero_ref: jax.Array | None,  # [tile_zero_m, num_lanes]
@@ -993,7 +1057,7 @@ def kernel_main(
             dims=cfgs.dims,
         )
 
-    (lhs_spec, rhs_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
+    (lhs_spec, rhs_spec, down_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
 
     if cfgs.fuse_act is not None:
         rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs.out_size_n :], rhs_ref)
@@ -1008,7 +1072,9 @@ def kernel_main(
     pipeline_fn = pltpu.emit_pipeline(
         functools.partial(inner_kernel, cfgs=cfgs),
         grid=(num_n, num_gm, num_k),
-        in_specs=(lhs_spec, rhs_spec),
+        in_specs=(lhs_spec, rhs_spec)
+        if down_spec is None
+        else (lhs_spec, rhs_spec, down_spec),
         out_specs=out_spec,
     )
 
@@ -1017,7 +1083,8 @@ def kernel_main(
     lhs_in = lhs_ref.reshape(-1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1])
     out_in = out_ref.reshape(-1, cfgs.dims.size_lhs_sublane, out_ref.shape[-1])
     scratches = [partial_out_ref, acc_ref, metadata_ref]
-    pipeline_fn(lhs_in, rhs_ref, out_in, scratches=scratches)
+    ins = (lhs_in, rhs_ref) if down_ref is None else (lhs_in, rhs_ref, down_ref)
+    pipeline_fn(*ins, out_in, scratches=scratches)
 
     if cfgs.zero_init:
         zero_out_end(out_ref, cast(jax.Array, semaphore_ref), zero_size, dims=cfgs.dims)
@@ -1293,6 +1360,21 @@ def get_cost_estimate(cfgs: GmmConfigs):
         rhs_bytes += dims.size_group * dims.size_n * fp32_bytes
 
     out_bytes = dims.size_m * cfgs.out_size_n * cfgs.out_dtype.itemsize
+    if cfgs.down_cfgs is not None:
+        # The fused second GMM: its weights and scales stream, its output
+        # replaces the first GMM's.
+        down_k = cfgs.out_size_n
+        flops += 2 * dims.size_m * down_k * cfgs.down_size_n
+        rhs_bytes += (
+            dims.size_group
+            * down_k
+            * cfgs.down_size_n
+            * (jax.dtypes.itemsize_bits(cfgs.down_cfgs.dtype) // 8)
+        )
+        if cfgs.down_cfgs.has_scale:
+            rhs_bytes += dims.size_group * cfgs.down_size_n * fp32_bytes
+        out_dtype = cast(jnp.dtype, cfgs.down_out_dtype)
+        out_bytes = dims.size_m * cfgs.down_size_n * out_dtype.itemsize
 
     total_bytes = lhs_bytes + rhs_bytes + out_bytes
 
@@ -1306,9 +1388,10 @@ def get_cost_estimate(cfgs: GmmConfigs):
 def get_scope_name(cfgs: GmmConfigs) -> str:
     dims = cfgs.dims
     tiles = cfgs.tiles
+    down = "" if cfgs.down_cfgs is None else f"-down_{cfgs.down_size_n}"
     return (
         f"gmm_v2-g_{dims.size_group}-m_{dims.size_m}-k_{dims.size_k}-act_{cfgs.fuse_act}"
-        f"-n_{dims.size_n}-tm_{tiles.tile_m}-tk_{tiles.tile_k}-tn_{tiles.tile_n}"
+        f"-n_{dims.size_n}-tm_{tiles.tile_m}-tk_{tiles.tile_k}-tn_{tiles.tile_n}{down}"
     )
 
 
@@ -1425,6 +1508,56 @@ def make_gmm_configs(
     )
 
 
+def _with_down(
+    cfgs: GmmConfigs,
+    down_rhs: jax.Array,
+    down_rhs_scale: jax.Array | None,
+    down_out_dtype: jnp.dtype | None,
+) -> GmmConfigs:
+    """``cfgs`` with gmm_v2's fused second GMM (``down_rhs``)."""
+    dims, tiles = cfgs.dims, cfgs.tiles
+    expected = (dims.size_group, cfgs.out_size_n)
+    if cfgs.fuse_act is None or down_rhs.shape[:2] != expected:
+        raise ValueError(
+            f"down_rhs fuses a GMM on the activation output: it needs fuse_act "
+            f"and shape {list(expected)} + [down_size_n]; got fuse_act="
+            f"{cfgs.fuse_act}, shape {down_rhs.shape}"
+        )
+    size_n = down_rhs.shape[2]
+    if down_rhs_scale is not None and (
+        down_rhs_scale.dtype != jnp.float32
+        or down_rhs_scale.shape != (dims.size_group, 1, 1, size_n)
+    ):
+        raise ValueError(
+            f"down_rhs_scale must be one FP32 scale per output channel "
+            f"[{dims.size_group}, 1, 1, {size_n}]; got dtype "
+            f"{down_rhs_scale.dtype}, shape {down_rhs_scale.shape}"
+        )
+    if (
+        tiles.tile_k != dims.size_k
+        or tiles.tile_n != cfgs.out_size_n
+        or cfgs.lhs_cfgs.should_quantize
+        or cfgs.rhs_cfgs.has_bias
+    ):
+        raise NotImplementedError(
+            f"A fused down GMM needs the first GMM in one K and one N tile with "
+            f"a bf16 lhs and no bias; got {tiles}, lhs quantized: "
+            f"{cfgs.lhs_cfgs.should_quantize}, bias: {cfgs.rhs_cfgs.has_bias}"
+        )
+    down_cfgs = InputConfigs(
+        quant_dtype=down_rhs.dtype if down_rhs_scale is not None else None,
+        quant_block_size=cfgs.out_size_n,
+        dtype=down_rhs.dtype,
+        has_scale=down_rhs_scale is not None,
+    )
+    return dataclasses.replace(
+        cfgs,
+        down_cfgs=down_cfgs,
+        down_size_n=size_n,
+        down_out_dtype=jnp.dtype(down_out_dtype or cfgs.out_dtype),
+    )
+
+
 def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
     cfgs_dict = dataclasses.asdict(cfgs)
     ret = {}
@@ -1447,6 +1580,7 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "down_preferred_element_type",
     ]
 )
 def gmm_v2(
@@ -1467,6 +1601,9 @@ def gmm_v2(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    down_rhs: jax.Array | None = None,
+    down_rhs_scale: jax.Array | None = None,
+    down_preferred_element_type: jnp.dtype | None = None,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1498,9 +1635,19 @@ def gmm_v2(
         rhs_global_scale: Optional FP32 [size_group, 1, out_size]
             per-output-channel multiplier, applied to the FP32 accumulator once
             per output tile.
+        down_rhs: Optional second GMM fused after the activation, [size_group,
+            size_n / 2, down_size_n]: each group's activation rows, rounded to
+            the first GMM's output dtype, are multiplied by its down weights in
+            VMEM, so the result is ``gmm_v2(gmm_v2(lhs, rhs, fuse_act=...),
+            down_rhs)`` with one weight stream and no intermediate in HBM.
+            Needs ``fuse_act``, the first GMM in one K and one N tile, a bf16
+            lhs, and ``down_rhs_scale`` None or one FP32 scale per output
+            channel [size_group, 1, 1, down_size_n].
+        down_preferred_element_type: The fused second GMM's output dtype.
 
     Returns:
-        Output of shape [size_m, size_n].
+        Output of shape [size_m, size_n] ([size_m, down_size_n] in
+        down_preferred_element_type with down_rhs).
     """
 
     del precision
@@ -1523,6 +1670,21 @@ def gmm_v2(
     if vmem_limit_bytes is None:
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
+    tiling_vmem_bytes = vmem_limit_bytes
+    if down_rhs is not None:
+        # The fused second GMM's weight buffers and wider output tiles (at the
+        # largest tile_m) come off what the first GMM's tiling may use.
+        down_out = jnp.dtype(down_preferred_element_type or lhs.dtype)
+        down_scale_bytes = 0 if down_rhs_scale is None else down_rhs.shape[-1] * 4
+        tiling_vmem_bytes -= (
+            RHS_BUFFER_COUNT
+            * (
+                down_rhs.size // down_rhs.shape[0] * down_rhs.dtype.itemsize
+                + down_scale_bytes
+            )
+            + 2 * min(size_m, 256) * down_rhs.shape[-1] * down_out.itemsize
+        )
+
     cfgs = make_gmm_configs(
         lhs,
         rhs,
@@ -1531,7 +1693,7 @@ def gmm_v2(
         group_sizes,
         group_offset,
         tile_info=tile_info,
-        vmem_limit_bytes=vmem_limit_bytes,
+        vmem_limit_bytes=tiling_vmem_bytes,
         out_dtype=preferred_element_type,
         acc_dtype=acc_dtype,
         maybe_quantize_lhs=maybe_quantize_lhs,
@@ -1540,6 +1702,8 @@ def gmm_v2(
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
     )
+    if down_rhs is not None:
+        cfgs = _with_down(cfgs, down_rhs, down_rhs_scale, down_preferred_element_type)
     dims = cfgs.dims
     tiles = cfgs.tiles
 
@@ -1594,11 +1758,14 @@ def gmm_v2(
         rhs_bias_spec = pl.BlockSpec(memory_space=pltpu.HBM)
 
     # Initialize scratch shapes.
+    out_tile_n, final_out_dtype = tiles.tile_n, cfgs.out_dtype
+    if cfgs.down_cfgs is not None:
+        out_tile_n, final_out_dtype = cfgs.down_size_n, cfgs.down_out_dtype
     max_num_gm = dims.size_group + pl.cdiv(dims.size_m, tiles.tile_m) - 1
     acc_cols = 2 * tiles.tile_n if cfgs.fuse_act is not None else tiles.tile_n
     scratch_shapes = [
         # partial_out_ref
-        pltpu.VMEM((dims.size_lhs_sublane, tiles.tile_n), cfgs.out_dtype),
+        pltpu.VMEM((dims.size_lhs_sublane, out_tile_n), final_out_dtype),
         # acc_ref
         pltpu.VMEM((tiles.tile_m, acc_cols), cfgs.acc_dtype),
         # metadata_ref
@@ -1623,22 +1790,33 @@ def gmm_v2(
         # (which is smallest allowed column size for DMA) and reuse the buffer by
         # size_n//num_lanes times in a single tile, we can significantly increase
         # tile_zero_m without triggering OOM.
-        out_bytes = jnp.dtype(cfgs.out_dtype).itemsize
+        out_bytes = jnp.dtype(final_out_dtype).itemsize
         tile_zero_m = target_zero_ref_bytes // num_lanes // out_bytes
         tile_zero_m = min(tile_zero_m, dims.size_m)
 
         scratch_shapes += [
-            pltpu.VMEM((tile_zero_m, num_lanes), cfgs.out_dtype),
+            pltpu.VMEM((tile_zero_m, num_lanes), final_out_dtype),
             pltpu.SemaphoreType.DMA((1,)),
         ]
     else:
         scratch_shapes += [None, None]
 
-    aligned_n = align_to(cfgs.out_size_n, num_lanes)
-    out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
+    final_n = cfgs.out_size_n if cfgs.down_cfgs is None else cfgs.down_size_n
+    aligned_n = align_to(final_n, num_lanes)
+    out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), final_out_dtype)
     rhs_weights = WeightsRef(
         weight=rhs, scale=rhs_scale, bias=rhs_bias, global_scale=rhs_global_scale
     )
+    down_weights = down_spec = None
+    if down_rhs is not None:
+        down_weights = WeightsRef(weight=down_rhs, scale=down_rhs_scale, bias=None)
+        down_spec = WeightsRef(
+            weight=pl.BlockSpec(memory_space=pltpu.HBM),
+            scale=None
+            if down_rhs_scale is None
+            else pl.BlockSpec(memory_space=pltpu.HBM),
+            bias=None,
+        )
 
     return pl.pallas_call(
         functools.partial(kernel_main, cfgs=cfgs),
@@ -1653,6 +1831,7 @@ def gmm_v2(
                     bias=rhs_bias_spec,
                     global_scale=rhs_global_scale_spec,
                 ),
+                down_spec,
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=scratch_shapes,
@@ -1664,4 +1843,4 @@ def gmm_v2(
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
         metadata=get_metadata(cfgs),
-    )(group_sizes, group_offset, lhs, rhs_weights)[:size_m, : cfgs.out_size_n]
+    )(group_sizes, group_offset, lhs, rhs_weights, down_weights)[:size_m, :final_n]

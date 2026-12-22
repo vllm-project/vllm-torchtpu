@@ -23,7 +23,11 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
 )
-from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    SPARSE_ROWS_PER_GROUP,
+    get_packing_factor,
+    gmm_v2,
+)
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
@@ -592,6 +596,34 @@ def _routed_gmm(
     """Both grouped GEMMs over the expert-sorted rows ``x``; rows past the
     groups are left unwritten."""
     group_offset = jnp.array([0], dtype=jnp.int32)
+    if (
+        not quantize_activations
+        and rhs_quant_dtype is None
+        and w1_bias is None
+        and w2_bias is None
+        and w1_scale is not None
+        and w1_scale.shape[1] == 1
+        and w2_scale is not None
+        and w2_scale.shape[1] == 1
+        and x.shape[0] < SPARSE_ROWS_PER_GROUP * group_sizes.shape[0]
+    ):
+        # Decode groups of W8A16 per-channel weights: both GEMMs in one call
+        # (gmm_v2's down_rhs), so each group's down weights stream with its
+        # gate/up weights and no call boundary or HBM intermediate sits
+        # between them. Bit-identical to the two calls below.
+        return gmm_v2(
+            x,
+            w1,
+            group_sizes,
+            rhs_scale=w1_scale,
+            group_offset=group_offset[0],
+            maybe_quantize_lhs=False,
+            zero_initialize=False,
+            fuse_act=activation,
+            down_rhs=w2,
+            down_rhs_scale=w2_scale,
+            down_preferred_element_type=x.dtype,
+        )
     gmm1_res = gmm_wrapper(
         x,
         w1,
