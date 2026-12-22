@@ -19,7 +19,8 @@
 #                   RECIPE-dp16 workbench, d16.env)
 #   PHASES          p_task.sh phases; SYS_USERS, SYS_SLOTS set its    smoke 1a
 #                   system phase 2, scored on all P and D chips
-#   P_JOB, D_JOB    reuse ready workbenches (P_JOB: the driving host) ""
+#   P_JOB, D_JOB    reuse ready workbenches (P_JOB: the driving host; ""
+#                   one too old to outlive the run is replaced)
 #   PEER_JOBS       reuse ready workbenches as the other P hosts      ""
 #   D_LATE          1: the proxy takes a D slot only once P answered  0
 #   D_AFFINITY      1: the proxy prefers the D rank caching the prefix 0
@@ -71,11 +72,23 @@ submit() {  # submit <inbox> <task> <command>: the pod runs <command> in this HE
   gcloud storage cp -q "$work/$2.tar" "$1/$2.tar"
 }
 
+# cdk kills a job 12 h after it starts (job create --active-deadline-seconds, default 43200): a
+# reused workbench must outlive D's cold start (~50 min), the window and the drain (~20 min).
+lives() {  # lives <job>: created recently enough to outlive this run
+  local c; c=$($CDK job list -o json | python3 -c "import json,sys; print(next((j['create_time'] for j in json.load(sys.stdin) if j['id'] == sys.argv[1]), ''))" "$1")
+  [[ -n $c ]] && (( $(date -d "$c" +%s) + 43200 > $(date +%s) + AGENTX_SECONDS + 5400 ))
+}
+for v in P_JOB D_JOB; do
+  [[ -n ${!v:-} ]] && ! lives "${!v}" && { log "not reusing ${!v}: its 12 h limit ends within this run"; printf -v "$v" ''; }
+done
+read -ra peers <<< "${PEER_JOBS:-}"
+for i in "${!peers[@]}"; do lives "${peers[$i]}" || { log "not reusing ${peers[$i]}: its 12 h limit ends within this run"; unset "peers[$i]"; }; done
+peers=("${peers[@]}")
+
 created=()
 [[ -n ${P_JOB:-} ]] || { P_JOB=$(create "$RECIPE"); created+=("$P_JOB"); }
 [[ -n ${D_JOB:-} ]] || { D_JOB=$(create "$D_RECIPE"); created+=("$D_JOB"); }
 CLIENT_POD=${CLIENT_POD:-0}; n_peers=$(( K_P - 1 + CLIENT_POD ))
-read -ra peers <<< "${PEER_JOBS:-}"
 while (( ${#peers[@]} < n_peers )); do j=$(create "$RECIPE"); [[ -n $j ]] || break; peers+=("$j"); created+=("$j"); done
 [[ -n $P_JOB && -n $D_JOB && ${#peers[@]} == "$n_peers" ]] || { log "job create failed"; exit 1; }
 log "HEAD $head, P $P_JOB ${peers[*]}, D $D_JOB ($D_TOPO), image ${IMAGE##*@}, cluster ${CLUSTER:-default}"
