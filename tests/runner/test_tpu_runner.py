@@ -55,9 +55,11 @@ from vllm.v1.kv_cache_interface import (
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
+from vllm_torchtpu.kernels.experimental.batched_rpa import configs as rpa_configs
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
+    PallasAttentionBackendImpl,
     PallasMLAttentionBackend,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
@@ -76,6 +78,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
+from vllm_torchtpu.runner.kernel_block_table import KernelBlockTable
 from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
@@ -86,6 +89,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncPreResults,
     AsyncTPUModelRunnerOutput,
 )
+from vllm_torchtpu.runner.vllm_v1.worker.block_table import BlockTable
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
@@ -571,6 +575,69 @@ def test_smem_caps_refresh_keeps_block_size_until_platform_finalizes_it():
     TPUModelRunner._refresh_smem_request_caps(runner)
     assert runner.block_size == 384
     assert runner.max_num_blocks_per_req == 86
+
+
+def _dcp_page_run_runner(block_table, layer_names=("attn.0", "attn.1", "attn.2")):
+    """A runner whose one attention group (640-token manager blocks) reads
+    `block_table`, with a DCP layer `attn.0`, a non-DCP layer `attn.1` and a
+    DCP layer `attn.2` on the NHD (HEAD_ALONG_SUBLANE) layout."""
+    layers = {}
+    for name in layer_names:
+        impl = object.__new__(PallasAttentionBackendImpl)
+        impl.dcp_world_size = 1 if name == "attn.1" else 8
+        impl.kv_layout = (
+            rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
+            if name == "attn.2"
+            else rpa_configs.KVLayout.SEQ_ALONG_LANE
+        )
+        impl.kv_page_run = 1
+        impl.initialize_kernel = MagicMock()
+        layers[name] = SimpleNamespace(impl=impl)
+    spec = FullAttentionSpec(
+        block_size=640, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
+    )
+    runner = SimpleNamespace(
+        mesh=None,
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context=layers)
+        ),
+        input_batch=SimpleNamespace(block_table=_BlockTables([block_table])),
+    )
+    config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec, layer_names=layer_names)]
+    )
+    return runner, config, layers
+
+
+def test_dcp_layers_get_their_block_table_page_run():
+    # 640-token manager blocks over 128-token kernel pages: runs of 5.
+    table = KernelBlockTable.from_block_table(
+        BlockTable(640, 4, 8, 64, False, torch.device("cpu"), 1), 128
+    )
+    runner, config, layers = _dcp_page_run_runner(table)
+
+    TPUModelRunner._set_dcp_kv_page_runs(runner, config)
+    dcp = layers["attn.0"].impl
+    assert dcp.kv_page_run == 5
+    dcp.initialize_kernel.assert_called_once_with(layers["attn.0"])
+    # Runs are a SEQ_ALONG_LANE cache-pass feature; other layers keep 1.
+    for name in ("attn.1", "attn.2"):
+        assert layers[name].impl.kv_page_run == 1
+        layers[name].impl.initialize_kernel.assert_not_called()
+
+    # Unchanged runs rebuild nothing.
+    TPUModelRunner._set_dcp_kv_page_runs(runner, config)
+    dcp.initialize_kernel.assert_called_once()
+
+
+def test_dcp_page_run_refuses_a_table_that_does_not_split_manager_blocks():
+    # A plain table of 128-token blocks holds no 5-page runs of the group's
+    # 640-token manager blocks.
+    table = BlockTable(128, 4, 40, 64, False, torch.device("cpu"), 1)
+    runner, config, layers = _dcp_page_run_runner(table)
+    with pytest.raises(ValueError, match="does not split 640-token"):
+        TPUModelRunner._set_dcp_kv_page_runs(runner, config)
+    assert layers["attn.0"].impl.kv_page_run == 1
 
 
 def test_may_reinitialize_input_batch_requires_kernel_block_sizes():

@@ -119,10 +119,12 @@ def _pallas_rpa_kernel_dcp(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    kv_page_run: int = 1,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """One DCP pass (CACHE_ONLY or NEW_TOKENS_ONLY). Returns (new_kv_cache,
     output, lse). decode_query_size widens the DECODE bucket so speculative
-    verify windows (K + 1 tokens) run there instead of in MIXED.
+    verify windows (K + 1 tokens) run there instead of in MIXED. kv_page_run
+    is ragged_paged_attention's promise about block_tables.
     cp_group_size/cp_rank select schedule_cp.CPMetadataComputer
     inside ragged_paged_attention, needed by both scopes: CACHE_ONLY to
     compute this rank's local cache length, NEW_TOKENS_ONLY to land the
@@ -155,6 +157,7 @@ def _pallas_rpa_kernel_dcp(
         kv_layout=kv_layout,
         # The metadata rule for unreached LSE rows assumes no window.
         init_lse=sliding_window is not None,
+        kv_page_run=kv_page_run,
     )
     return new_kv_cache, output, lse
 
@@ -224,8 +227,11 @@ def build_dcp_kernels(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    kv_page_run: int = 1,
 ) -> tuple:
-    """Build and cache the CACHE_ONLY and NEW_TOKENS_ONLY jax_ops.
+    """Build and cache the CACHE_ONLY and NEW_TOKENS_ONLY jax_ops. The
+    CACHE_ONLY op fetches runs of kv_page_run pages per DMA, so each sequence's
+    block-table row must be such runs (`kernel_block_table.kernel_page_run`).
 
     Returns:
         (cache_kernel, new_kernel) where each is callable as
@@ -252,7 +258,7 @@ def build_dcp_kernels(
         kv_layout,
         decode_query_size,
     )
-    cache_key = ("dcp_cache", *base_key)
+    cache_key = ("dcp_cache", *base_key, kv_page_run)
     new_key = ("dcp_new", *base_key)
 
     cached_cache = _DCP_KERNEL_REGISTRY.get(cache_key)
@@ -274,6 +280,7 @@ def build_dcp_kernels(
             attention_scope=_batched_rpa_configs.AttentionScope.CACHE_ONLY,
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
+            kv_page_run=kv_page_run,
         )
         cached_cache = _DCP_KERNEL_REGISTRY[cache_key] = _build_dcp_kernel_op(
             f"{_RPA_DCP_OP_PREFIX}cache_{_alloc_instance_id()}", fn
@@ -441,6 +448,7 @@ def forward_with_dcp(
     ),
     decode_query_size: int = 1,
     remote_dma_ops: DcpRemoteDmaOps | None = None,
+    kv_page_run: int = 1,
 ) -> torch.Tensor:
     """Two-pass DCP attention forward.
     1. CACHE_ONLY: query is all-gathered by heads to attend every rank's KV
@@ -475,6 +483,7 @@ def forward_with_dcp(
         cp_rank=dcp_rank,
         kv_layout=kv_layout,
         decode_query_size=decode_query_size,
+        kv_page_run=kv_page_run,
     )
 
     remote_dma = remote_dma_ops is not None and _use_remote_dma_dcp(

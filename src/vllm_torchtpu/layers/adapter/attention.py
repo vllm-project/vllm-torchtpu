@@ -1064,6 +1064,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # attends like a non-DCP layer, over pages of block_size * dcp tokens
         # that line up with the DCP-sharded layers' logical blocks.
         self.kv_replicated_over_dcp = False
+        # Set before initialize_kernel() by the runner to the page run of the
+        # block table this layer reads (`kernel_block_table.kernel_page_run`):
+        # the DCP cache pass fetches each run of pages with one DMA.
+        self.kv_page_run = 1
         self.rpa_dcp_cache_kernel = None  # CACHE_ONLY pass, returns (out, lse)
         self.rpa_dcp_new_kernel = None  # NEW_TOKENS_ONLY pass, returns (out, lse)
         # Block-major bundled kernel and pre-allocated layer index. Initialized by
@@ -1396,6 +1400,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
             remote_dma_ops=self.dcp_remote_dma_ops,
+            kv_page_run=self.kv_page_run,
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
@@ -1643,6 +1648,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     cp_rank=self.dcp_rank,
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
+                    kv_page_run=self.kv_page_run,
                 )
                 if envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS > 0:
                     self.dcp_remote_dma_ops = _build_dcp_remote_dma_ops(

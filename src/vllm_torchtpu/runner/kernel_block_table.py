@@ -85,6 +85,30 @@ class KernelBlockTable(BlockTable):
         super().append_row(kernel_ids.reshape(-1).tolist(), row_idx)
 
 
+def kernel_page_run(table: BlockTable, kv_cache_block_size: int) -> int:
+    """Consecutive pool pages each ``kv_cache_block_size``-token manager block
+    is in ``table``'s rows: a row is runs of that many consecutive kernel block
+    ids, starting at entries that are multiples of it.
+
+    Raises unless ``table`` is a ``KernelBlockTable`` splitting those manager
+    blocks into its kernel blocks, or a plain table of those manager blocks
+    (runs of 1).
+    """
+    if isinstance(table, KernelBlockTable):
+        split = table.blocks_per_kv_block
+        manager_block_size = table.kv_cache_block_size
+    else:
+        split = 1
+        manager_block_size = table.block_size
+    if manager_block_size != kv_cache_block_size:
+        raise ValueError(
+            f"{type(table).__name__} of {table.block_size}-token blocks "
+            f"({split} per manager block) does not split "
+            f"{kv_cache_block_size}-token manager blocks into consecutive pages"
+        )
+    return split
+
+
 def install_kernel_block_tables(
     block_tables: MultiGroupBlockTable, kernel_block_sizes: Sequence[int]
 ) -> None:

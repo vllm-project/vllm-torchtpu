@@ -19,6 +19,7 @@ import torch
 from vllm_torchtpu.runner.kernel_block_table import (
     KernelBlockTable,
     install_kernel_block_tables,
+    kernel_page_run,
 )
 from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
     MultiGroupBlockTable,
@@ -112,3 +113,29 @@ def test_install_rejects_bad_inputs():
     tables.add_row(([1],), 0)
     with pytest.raises(RuntimeError, match="holds requests"):
         install_kernel_block_tables(tables, [256])
+
+
+def test_kernel_page_run_is_the_split_of_manager_blocks():
+    tables = _block_tables([640, 128])
+    install_kernel_block_tables(tables, [128, 128])
+    split, unsplit = tables.block_tables
+
+    assert kernel_page_run(split, 640) == 5
+    assert kernel_page_run(unsplit, 128) == 1
+    # A row is runs of 5 consecutive ids starting at multiples of 5.
+    tables.add_row(([7, 2], [3]), 0)
+    assert split.get_numpy_array()[0, :10].tolist() == list(range(35, 40)) + list(
+        range(10, 15)
+    )
+
+
+def test_kernel_page_run_refuses_tables_that_do_not_split_manager_blocks():
+    tables = _block_tables([640, 128])
+    install_kernel_block_tables(tables, [128, 128])
+    split, unsplit = tables.block_tables
+
+    # A plain table of 128-token blocks holds no runs of 640-token blocks.
+    with pytest.raises(ValueError, match="does not split 640-token"):
+        kernel_page_run(unsplit, 640)
+    with pytest.raises(ValueError, match="does not split 1280-token"):
+        kernel_page_run(split, 1280)

@@ -329,6 +329,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # with a `subpage_split`, which scales its block tables. The packed and
     # padded layouts can share pool and block-table shapes.
     "vllm_torchtpu/kv_cache_spec_normalizer.py",
+    # `kernel_page_run` decides the `kv_page_run` the DCP cache-pass RPA op is
+    # built with.
+    "vllm_torchtpu/runner/kernel_block_table.py",
     "vllm_torchtpu/layers/adapter/linear_common.py",
     "vllm_torchtpu/layers/adapter/router_topk.py",
     "vllm_torchtpu/layers/adapter/quantization",

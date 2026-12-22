@@ -198,7 +198,10 @@ from vllm_torchtpu.runner import (
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
 from vllm_torchtpu.runner import utils as runner_utils
-from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
+from vllm_torchtpu.runner.kernel_block_table import (
+    install_kernel_block_tables,
+    kernel_page_run,
+)
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
     MMEncoderManager,
@@ -10412,6 +10415,7 @@ class TPUModelRunner(GPUModelRunner):
             raise ValueError("kernel_block_sizes is required on TPU")
         super().may_reinitialize_input_batch(kv_cache_config)
         install_kernel_block_tables(self.input_batch.block_table, kernel_block_sizes)
+        self._set_dcp_kv_page_runs(kv_cache_config)
         if self.input_batch.block_table:
             self.max_num_blocks_per_req = self.input_batch.block_table[
                 0
@@ -10426,6 +10430,46 @@ class TPUModelRunner(GPUModelRunner):
                     device="cpu",
                 )
         self._refresh_smem_request_caps(kv_cache_config)
+
+    def _set_dcp_kv_page_runs(self, kv_cache_config: KVCacheConfig) -> None:
+        """Give each DCP attention layer on the SEQ_ALONG_LANE layout, whose
+        cache pass fetches page runs, the page run of its group's block table
+        (`kernel_page_run`, which refuses a table that does not split the
+        group's manager blocks into consecutive pages) and rebuild its kernels
+        when the run changed. Kernels are built at model load, before the KV
+        cache groups and their tables exist, and before any trace."""
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+
+        static_ctx = self.vllm_config.compilation_config.static_forward_context
+        changed = []
+        for gid, group in enumerate(kv_cache_config.kv_cache_groups):
+            for name in group.layer_names:
+                layer = static_ctx.get(name)
+                impl = getattr(layer, "impl", None)
+                if (
+                    not isinstance(impl, PallasAttentionBackendImpl)
+                    or impl.dcp_world_size == 1
+                    or impl.kv_layout is not rpa_configs.KVLayout.SEQ_ALONG_LANE
+                ):
+                    continue
+                run = kernel_page_run(
+                    self.input_batch.block_table[gid],
+                    group.kv_cache_spec.block_size,
+                )
+                if run != impl.kv_page_run:
+                    impl.kv_page_run = run
+                    changed.append(layer)
+        if changed:
+            with set_vllm_model_wrapper_context(
+                mesh=self.mesh, vllm_config=self.vllm_config
+            ):
+                for layer in changed:
+                    layer.impl.initialize_kernel(cast(AttentionLayer, layer))
+            logger.info(
+                "DCP cache pass: %d attention layers fetch runs of %s KV pages",
+                len(changed),
+                sorted({layer.impl.kv_page_run for layer in changed}),
+            )
 
     def _token_padding_update(self, num_tokens_padded: int) -> None:
         """Record which of this step's token rows are padding."""
