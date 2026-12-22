@@ -224,6 +224,18 @@ def test_should_sync_dp_replay_plans_and_scatter_any_rank_without_conflicts(
         padded_num_tokens=8,
         is_identity=True,
     )
+    # Upgrading an all-kept narrowed plan to an intermediate peer bucket
+    # (4 -> 8 < num_tokens=16) must keep is_identity=False.
+    s_mid_upgraded = ced_mod.sync_decoder_replay_plan(
+        plan_narrow_all, meta_id, 16, object()
+    )
+    assert s_mid_upgraded == DecoderReplayPlan(
+        indices=(0, 1, 2, 3),
+        query_start_loc=(0, 4),
+        ced_replay_starts=(0,),
+        padded_num_tokens=8,
+        is_identity=False,
+    )
     s_none = ced_mod.sync_decoder_replay_plan(None, meta, 8, object())
     assert s_none == DecoderReplayPlan(
         indices=(),
@@ -238,7 +250,7 @@ def test_should_sync_dp_replay_plans_and_scatter_any_rank_without_conflicts(
 
     peer_state = [0, 0]
     assert ced_mod.sync_decoder_replay_plan(None, meta, 8, object()) is None
-    assert reduce_calls == [ced_mod.dist.ReduceOp.MAX] * 5
+    assert reduce_calls == [ced_mod.dist.ReduceOp.MAX] * 6
 
     inv = build_decoder_inverse_rows((1, 3), padded=4, total=5, device="cpu")
     assert inv.tolist() == [4, 0, 4, 1, 4]
@@ -358,12 +370,13 @@ def test_should_build_self_contained_v41_moe_and_delegate_gate_to_runner(
     assert m_draft.gate.e_score_correction_bias is not None
     assert m_draft.shared_experts is not None
     assert isinstance(m_draft.shared_experts.act_fn, SiluAndMulWithClamp)
-    # Verify SwiGLU clamping at swiglu_limit=7.0: silu(100) * 100 would far
-    # exceed 7.0 * 7.0 without clamp.
-    clamped_act = m_draft.shared_experts.act_fn(
-        torch.tensor([[100.0, 100.0]], dtype=torch.float32)
-    )
-    assert clamped_act.item() <= 7.0 * 7.0 + 1e-4
+    # Verify SwiGLU clamping matches SiluAndMulWithClamp(7.0) exactly (a wrong
+    # smaller limit like 1.0 would fail equality).
+    clamp_in = torch.tensor([[100.0, 100.0]], dtype=torch.float32)
+    clamped_act = m_draft.shared_experts.act_fn(clamp_in)
+    with set_current_vllm_config(shared_clamped_vcfg):
+        expected_clamped = SiluAndMulWithClamp(7.0)(clamp_in)
+    assert torch.allclose(clamped_act, expected_clamped, atol=1e-5, rtol=1e-5)
     shared_out = m_draft.shared_experts(torch.ones((2, 16), dtype=torch.float32))
     assert shared_out.shape == (2, 16)
 
