@@ -114,14 +114,17 @@ done
 [[ -n $addr ]] || { log "no D address after 120 min"; exit 5; }
 read -r D_IP D_PORT D_DP < <(gcloud storage cat "$addr")
 curl -sf --max-time 10 "$D_IP:$D_PORT/health" > /dev/null || { log "D at $D_IP:$D_PORT not healthy"; exit 5; }
-# The proxy's D budget: slots under the largest compiled bucket, 0.85 x a rank's KV tokens.
-if [[ $D_DP == 16 ]]; then D_SLOTS=47 D_RANK_TOKENS=13940000; else D_SLOTS=39 D_RANK_TOKENS=10438000; fi
+# The proxy's D budget: slots under the largest compiled bucket, 0.85 x a rank's KV tokens
+# (D's log: "TPU KV cache size").
+if [[ $D_DP == 16 ]]; then D_SLOTS=47 D_KV_TOKENS=7607361; else D_SLOTS=39 D_KV_TOKENS=12280000; fi
+D_RANK_TOKENS=$(( D_KV_TOKENS * 85 / 100 ))
 log "D at $D_IP:$D_PORT dp=$D_DP"
 
 proxy_up() {  # proxy_up <phase> <D slots per rank> <D max tokens, 0 = off> <salt D cache 0|1>
   stop "$PROXY"
   PREFILL_HOST=$P_HOSTS PROXY_PREFILL_INSTANCES=$(wc -w <<< "$P_HOSTS") DECODE_HOST=$D_IP DECODE_PORT=$D_PORT \
     PROXY_PYTHON=python3 PROXY_D_LATE="${D_LATE:-0}" \
+    PROXY_DECODE_AFFINITY="${D_AFFINITY:-0}" PROXY_DECODE_CACHE_TOKENS="$D_KV_TOKENS" \
     TOKENIZERS_PARALLELISM=true PROXY_TOKENIZER="$TOKENIZER_DIR" PROXY_KEEP_ALIVE_S=330 \
     PROXY_SESSION_AFFINITY_DP=8 PROXY_PREFIX_RANK_TOKENS=41400000 \
     PROXY_DECODE_ROUTING="${D_ROUTING:-context}" PROXY_DECODE_DP="$D_DP" PROXY_DECODE_SLOTS="$2" \

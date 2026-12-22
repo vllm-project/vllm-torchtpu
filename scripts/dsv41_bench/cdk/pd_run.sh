@@ -22,6 +22,7 @@
 #   P_JOB, D_JOB    reuse ready workbenches (P_JOB: the driving host) ""
 #   PEER_JOBS       reuse ready workbenches as the other P hosts      ""
 #   D_LATE          1: the proxy takes a D slot only once P answered  0
+#   D_AFFINITY      1: the proxy prefers the D rank caching the prefix 0
 #   CDK, TAGS       cdk command and job tags                          cdk, workbench
 # Only committed code runs (git archive HEAD): commit a change before measuring it.
 set -euo pipefail
@@ -85,7 +86,7 @@ for i in "${!peers[@]}"; do
 done
 PP=$(ready "$P_JOB")
 submit "$PP/inbox" "$name-p" "AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
-P_SERVE=$(( 1 - CLIENT_POD )) D_LATE=${D_LATE:-0} SYS_USERS=$SYS_USERS SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=$(( 4 * K_P + D_CHIPS )) P_PEER_GLOBS='$peer_globs' \
+P_SERVE=$(( 1 - CLIENT_POD )) D_LATE=${D_LATE:-0} D_AFFINITY=${D_AFFINITY:-0} SYS_USERS=$SYS_USERS SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=$(( 4 * K_P + D_CHIPS )) P_PEER_GLOBS='$peer_globs' \
 D_ADDR_GLOB='$(outbox "$D_JOB" "$name-d")/pd/d_addr' bash scripts/dsv41_bench/probes/p_task.sh"
 log "queued; P startup ~6 min, D ~35 min (v7x-16 cold: ~50), then $PHASES"
 for _ in $(seq 1440); do  # <= 4 h

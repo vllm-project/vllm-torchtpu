@@ -1077,9 +1077,19 @@ class _ContextDecodeRouter:
     12 requests per P rank, 192 of D's 256 slots). The P-rank slot is then
     held until D takes the request, which bounds the finished KV pinned in
     P's HBM by the window.
+
+    PROXY_DECODE_AFFINITY=1 also sends a request to the D rank holding its
+    longest cached prefix (block hashes as _DecodeRouter, an LRU of
+    PROXY_DECODE_CACHE_TOKENS per rank), as long as that does not raise the
+    largest summed context: D pulls only the uncached KV, and each pulled
+    token stalls every rank in lockstep (s200d: 19% of D's time, with 3.7% of
+    the KV skipped while P hit 96%).
     """
 
-    def __init__(self, dp: int, slots: int, rank_tokens: int, p_ranks: int = 0, p_window: int = 0):
+    def __init__(
+        self, dp: int, slots: int, rank_tokens: int, p_ranks: int = 0, p_window: int = 0,
+        cache_tokens: int = 0,
+    ):
         if dp < 1 or slots < 1:
             raise ValueError("context routing needs PROXY_DECODE_DP and PROXY_DECODE_SLOTS >= 1")
         self.dp = dp
@@ -1091,9 +1101,49 @@ class _ContextDecodeRouter:
         self._cond = asyncio.Condition()
         self.p_window = p_window
         self.p_inflight = [0] * p_ranks
-        # Window mode waiters: [arrival seq, tokens, D ranks, P rank or None, future].
+        # Window mode waiters: [arrival seq, tokens, D ranks, P rank or None, future, prefix hashes].
         self._waiters: list[list] = []
         self._seq = 0
+        self.caches = (
+            [collections.OrderedDict() for _ in range(dp)] if cache_tokens > 0 else None
+        )
+        self.cache_blocks = int(
+            cache_tokens * _PrefixRouter.CHARS_PER_TOKEN / _PrefixRouter.BLOCK_CHARS
+        )
+        self.matched = self.hashed = 0  # prefix blocks found on the chosen rank / sent
+
+    def _pick(self, ranks, tokens: int, hashes: list[bytes] | None) -> int:
+        """Charges the request to a rank that fits: the least summed context,
+        or with affinity the longest cached prefix among the ranks that keep
+        the largest summed context no higher than that choice would."""
+        fits = [r for r in ranks if self._fits(r, tokens)]
+        best = min(fits, key=lambda r: (self.context[r], self.active[r], r))
+        if self.caches is not None and hashes:
+            ceiling = max(max(self.context), self.context[best] + tokens)
+
+            def match(r: int) -> int:
+                n = 0
+                for h in hashes:
+                    if h not in self.caches[r]:
+                        break
+                    n += 1
+                return n
+
+            m = {r: match(r) for r in fits if self.context[r] + tokens <= ceiling}
+            home = max(m, key=lambda r: (m[r], -self.context[r]))
+            if m[home] > m.get(best, 0):
+                best = home
+            self.matched += m.get(best, 0)
+            self.hashed += len(hashes)
+            cache = self.caches[best]
+            for h in hashes:
+                cache[h] = None
+                cache.move_to_end(h)
+            while len(cache) > self.cache_blocks:
+                cache.popitem(last=False)
+        self.active[best] += 1
+        self.context[best] += tokens
+        return best
 
     def _fits(self, rank: int, tokens: int) -> bool:
         # An empty rank takes any request, so one over the token cap still runs.
@@ -1101,20 +1151,19 @@ class _ContextDecodeRouter:
             self.active[rank] == 0 or self.context[rank] + tokens <= self.rank_tokens
         )
 
-    async def reserve(self, tokens: int, rank: int | None = None) -> int:
+    async def reserve(
+        self, tokens: int, rank: int | None = None, hashes: list[bytes] | None = None
+    ) -> int:
         """Waits for a rank (`rank` pins one) and charges the request to it."""
         ranks = range(self.dp) if rank is None else [rank]
         async with self._cond:
             self.waiting += 1
             try:
-                while not (fits := [r for r in ranks if self._fits(r, tokens)]):
+                while not any(self._fits(r, tokens) for r in ranks):
                     await self._cond.wait()
             finally:
                 self.waiting -= 1
-            best = min(fits, key=lambda r: (self.context[r], self.active[r], r))
-            self.active[best] += 1
-            self.context[best] += tokens
-            return best
+            return self._pick(ranks, tokens, hashes)
 
     def _admit(self) -> None:
         """Window mode: admits waiters, fewest-in-flight P rank first, while
@@ -1123,7 +1172,7 @@ class _ContextDecodeRouter:
         while True:
             best = None
             for w in self._waiters:
-                seq, tokens, ranks, p_rank, fut = w
+                seq, tokens, ranks, p_rank, fut, _ = w
                 if fut.done() or (p_rank is not None and self.p_inflight[p_rank] >= self.p_window):
                     continue
                 key = (self.p_inflight[p_rank] if p_rank is not None else 0, seq)
@@ -1131,13 +1180,9 @@ class _ContextDecodeRouter:
                     best = (key, w)
             if best is None:
                 break
-            seq, tokens, ranks, p_rank, fut = w = best[1]
+            seq, tokens, ranks, p_rank, fut, hashes = w = best[1]
             self._waiters.remove(w)
-            d = -1
-            if ranks is not None:
-                d = min((r for r in ranks if self._fits(r, tokens)), key=lambda r: (self.context[r], self.active[r], r))
-                self.active[d] += 1
-                self.context[d] += tokens
+            d = -1 if ranks is None else self._pick(ranks, tokens, hashes)
             if p_rank is not None:
                 self.p_inflight[p_rank] += 1
             fut.set_result(d)
@@ -1145,7 +1190,8 @@ class _ContextDecodeRouter:
         self.waiting = len(self._waiters)
 
     async def admit(
-        self, tokens: int, p_rank: int | None, rank: int | None = None, d: bool = True
+        self, tokens: int, p_rank: int | None, rank: int | None = None, d: bool = True,
+        hashes: list[bytes] | None = None,
     ) -> int:
         """Window mode reserve: waits for a slot of P rank `p_rank` and, with
         `d`, a D rank (`rank` pins one); release them with release_p() and
@@ -1153,7 +1199,7 @@ class _ContextDecodeRouter:
         fut = asyncio.get_running_loop().create_future()
         self._seq += 1
         ranks = None if not d else range(self.dp) if rank is None else [rank]
-        self._waiters.append([self._seq, tokens, ranks, p_rank, fut])
+        self._waiters.append([self._seq, tokens, ranks, p_rank, fut, hashes])
         self._admit()
         try:
             return await fut
@@ -1197,6 +1243,11 @@ _CONTEXT_ROUTER = (
         _env_int("PROXY_DECODE_RANK_TOKENS", 8874043),
         p_ranks=max(_SESSION_AFFINITY_DP, 1) * _PREFILL_INSTANCES,
         p_window=_env_int("PROXY_P_RANK_WINDOW", 0),
+        cache_tokens=(
+            _env_int("PROXY_DECODE_CACHE_TOKENS", 0)
+            if os.environ.get("PROXY_DECODE_AFFINITY", "0") == "1"
+            else 0
+        ),
     )
     if os.environ.get("PROXY_DECODE_ROUTING") == "context"
     else None
@@ -1263,21 +1314,23 @@ async def _handle_completions(api: str, request: Request):
             pin = request.headers.get("X-decode-rank")
             pin = None if pin is None else int(pin)
             tokens = _context_tokens(req_data)
+            hashes = _DecodeRouter.hashes(req_data) if _CONTEXT_ROUTER.caches is not None else None
             t_reserve = time.perf_counter()
             if window and p_rank is not None and _D_LATE:
                 await _CONTEXT_ROUTER.admit(tokens, p_rank, d=False)
                 p_slot = p_rank
                 return
             if window and not late_d:
-                rank = await _CONTEXT_ROUTER.admit(tokens, p_rank, pin)
+                rank = await _CONTEXT_ROUTER.admit(tokens, p_rank, pin, hashes=hashes)
                 p_slot = p_rank
             else:
-                rank = await _CONTEXT_ROUTER.reserve(tokens, pin)
+                rank = await _CONTEXT_ROUTER.reserve(tokens, pin, hashes)
             d_reserved = (rank, tokens)
             print(
                 f"PERF PROXY decode_reserve req_id={request_id} rank={rank} "
                 f"tokens={tokens} wait_ms={(time.perf_counter() - t_reserve) * 1000:.2f} "
-                f"active={_CONTEXT_ROUTER.active[rank]} context={_CONTEXT_ROUTER.context[rank]}",
+                f"active={_CONTEXT_ROUTER.active[rank]} context={_CONTEXT_ROUTER.context[rank]} "
+                f"prefix_matched={_CONTEXT_ROUTER.matched}/{_CONTEXT_ROUTER.hashed}",
                 flush=True,
             )
 

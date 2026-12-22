@@ -86,3 +86,21 @@ def test_d_late_takes_p_slot_only():
         assert gate.active == [1] and gate.p_inflight == [1]
 
     asyncio.run(scenario())
+
+
+def test_affinity_prefers_cached_prefix_without_raising_max():
+    async def scenario():
+        gate = _router_cls()(dp=3, slots=4, rank_tokens=10**9, cache_tokens=10**6)
+        a, b = [b"a1", b"a2"], [b"b1"]
+        assert await gate.reserve(10, hashes=a) == 0
+        assert await gate.reserve(30, hashes=b) == 1
+        # Rank 0 holds a's prefix and stays under the largest context: chosen
+        # over the empty rank 2.
+        assert await gate.reserve(10, hashes=a + [b"a3"]) == 0
+        assert gate.matched == 2
+        # Rank 1 holds b's prefix but would raise the largest context: the
+        # least-loaded rank wins.
+        assert await gate.reserve(10, hashes=b) == 2
+        assert gate.context == [20, 30, 10]
+
+    asyncio.run(scenario())
