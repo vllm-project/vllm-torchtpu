@@ -731,6 +731,7 @@ def _kernel(
     first_copies: str = "",
     packed_ids: bool = False,
     lean: bool = False,
+    lean_full_width: bool = False,
     q_ready=None,
     lse_heads: bool = False,
     heads_per_step: int = 1,
@@ -1963,7 +1964,9 @@ def _kernel(
         # costs per score column, filled or not (~2.3 us at 16 pages, ~1.1 us
         # at 4, twin standalone j-952e8a64), plus ~0.7 us whatever its width
         # (j-aec3278d).
-        def run_widths(count=count, first=first, last=last):
+        def run_widths(count=count, first=first, last=last, full_only=False):
+            """The group at the narrowest step width holding its pages; with
+            `full_only`, at the full width (fewer bodies)."""
             single = first & last
             if k16_nop:  # timing probe: no attention work, zero outputs
                 pl.when(count > 0)(empty)
@@ -1975,6 +1978,8 @@ def _kernel(
                 )
                 return
             widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
+            if full_only:
+                widths = [pages_per_step]
             for i, width in enumerate(widths):
                 fits = count > (widths[i - 1] if i else 0)
                 if width < pages_per_step:
@@ -2093,6 +2098,7 @@ def _kernel(
         packed_ids=packed_ids,
         steps_per_head=tiles_per_head // tiles_per_step if tiles_per_head else 0,
         lean=lean,
+        full_width=lean_full_width,
         q_ready=q_ready,
         rows=(
             None
@@ -2108,6 +2114,7 @@ def _pair_loop(
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
     group_head, o_ref, n_par=2, rows=None, sorted_sets=False, packed_ids=False,
     steps_per_head=0, lean=False, q_ready=None, cache_head=lambda h: h,
+    full_width=False,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
@@ -2278,7 +2285,12 @@ def _pair_loop(
         start_if(w + n_par)
         wait(w)
         g = group(w, mode="setup")
-        g.run_widths()
+        # `full_width` (`decode_lean_full_width`): every group taken one by
+        # one (several-group tiles, rare at DCP 8, `msa_dcp`
+        # DECODE_PAIR_PAGES_PER_STEP; unpaired steps) runs at the full width
+        # only, without the narrow one-tile bodies (~4.8k bundles every call
+        # loads). Same values (slots past a group's pages masked).
+        g.run_widths(full_only=full_width)
         pl.when(g.count == 0)(g.empty)
         return carry
 
@@ -2993,6 +3005,7 @@ def _attention_call(
             sorted_sets=bool(pair) and pair_sorted,
             packed_ids=pair_ids,
             lean=bool(pair) and decode_lean(num_tokens),
+            lean_full_width=bool(pair) and decode_lean_full_width(num_tokens),
             lse_heads=lse_heads,
             heads_per_step=heads_per_step,
             head_order=dcp_send is not None,
@@ -5060,6 +5073,7 @@ _LEAN_MIN_TOKENS = 48
 # intervals run sets of this many tiles (`decode_small_sets`).
 DECODE_SMALL_SETS_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS"
 DECODE_SMALL_SETS_LEAN_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN"
+DECODE_LEAN_FULL_WIDTH_ENV = "TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH"
 _SMALL_SET_TILES = 4
 # `pair` decode calls whose work list comes from `_packed_work_kernel` order
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
@@ -5173,6 +5187,29 @@ def decode_lean(num_tokens: int) -> bool:
     return num_tokens >= _LEAN_MIN_TOKENS and (
         not decode_small_sets(num_tokens) or decode_small_sets_lean(num_tokens)
     )
+
+
+def decode_lean_full_width(num_tokens: int) -> bool:
+    """Whether a lean paired decode call of `num_tokens` tokens runs the
+    groups it takes one by one at the full step width only
+    (TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH token intervals, read when the
+    program is traced). Same bits, 2.0-2.6k fewer final bundles (25510 ->
+    22906 at 96 tokens, 15647 -> 13628 small + lean at 160; deviceless
+    compile), for the full width's compute on the rare steps that would take a
+    narrow body: a smaller call loads sooner where its entry load is exposed."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
+
+    spans = msa_dcp_send_merge._intervals(
+        DECODE_LEAN_FULL_WIDTH_ENV, envs.TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH
+    )
+    hit = decode_lean(num_tokens) and any(lo <= num_tokens <= hi for lo, hi in spans)
+    if hit:
+        _proof(
+            DECODE_LEAN_FULL_WIDTH_ENV,
+            f"MSA lean decode one-by-one groups at full width at {num_tokens} tokens",
+        )
+    return hit
 
 
 def decode_wide_widths(num_tokens: int) -> bool:

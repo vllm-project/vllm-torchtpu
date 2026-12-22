@@ -484,6 +484,48 @@ def test_small_sets_same_bits(served, reqs, lean):
     _same(ref, got)
 
 
+@pytest.mark.parametrize("small", [False, True])
+@pytest.mark.parametrize("reqs", [6, 16])
+def test_lean_full_width_same_bits(served, reqs, small):
+    """TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH: lean paired one-call calls
+    (default or small + lean sets) run the groups they take one by one (the
+    `wide` requests' several-group tiles) at the full width only: same bits."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    rows = 512
+    tokens = reqs * 8
+    rng = np.random.default_rng(reqs * 23)
+    args = _inputs(rng, 4, 16, reqs, rows, 12, wide=(1, reqs - 2))
+    sel = np.asarray(args[2])
+    for r in (1, reqs - 2):  # the wide requests' tiles hold more than one group
+        assert len(np.unique(sel[r * 8 : r * 8 + 8, 0])) > 16
+    span = f"{tokens}-{tokens}"
+    served.setenv(msa_attention_lse.DECODE_SMALL_SETS_ENV, span if small else "")
+    served.setenv(msa_attention_lse.DECODE_SMALL_SETS_LEAN_ENV, span if small else "")
+    served.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows")
+    widths = msa_dcp.DECODE_PAIR_STEP_WIDTHS
+    if not small:
+        widths = msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE
+
+    def run(full_width):
+        served.setenv(msa_attention_lse.DECODE_LEAN_FULL_WIDTH_ENV, full_width)
+        jax.clear_caches()
+        q, kv, sel, local, limit, table, sc = args
+        return msa_attention_lse.msa_sparse_attention_lse_heads(
+            q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+            scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+            step_widths=widths, token_base=jnp.asarray(
+                (np.arange(tokens) // 8) * rows, jnp.int32
+            ), row_words=rows,
+        )  # fmt: skip
+
+    ref = run("")
+    assert not msa_attention_lse.decode_lean_full_width(tokens)
+    got = run(span)
+    assert msa_attention_lse.decode_lean_full_width(tokens)
+    _same(ref, got)
+
+
 def test_work_list_in_call_intervals(monkeypatch):
     """TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL names the token counts whose
     calls build their work list in the call."""

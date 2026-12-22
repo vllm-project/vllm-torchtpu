@@ -499,6 +499,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN: str = ""
+    TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH: str = ""
     TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT: str = ""
     TPU_MINIMAX_M3_MSA_MAX_FREE: bool = False
@@ -3748,6 +3749,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # +0.9k bundles of the ~12k, about half the small sets' extra time.
     "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN": env_str(
         "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN", ""
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS) whose lean
+    # paired decode calls run the groups they take one by one at the full step
+    # width only: same bits, ~2-2.6k fewer bundles. "" = off.
+    "TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH", ""
     ),
     # MiniMax M3 MSA sparse attention softmax with no running max: at load the
     # model bounds |q . k| * head_dim**-0.5 from its q / k RMS-norm weights
