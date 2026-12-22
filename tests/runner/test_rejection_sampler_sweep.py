@@ -80,6 +80,7 @@ def _runner():
 def _sweep(monkeypatch, flag, rank=3):
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.setenv("LOCAL_RANK", str(rank))
+    monkeypatch.delenv("TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", raising=False)
     if flag is None:
         monkeypatch.delenv(FLAG, raising=False)
     else:
@@ -202,6 +203,7 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         monkeypatch.setattr(torch.distributed, name, _no_collectives)
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.delenv(FLAG, raising=False)
+    monkeypatch.delenv("TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", raising=False)
 
     spec_config = (
         SimpleNamespace(
@@ -324,6 +326,7 @@ def test_keyed_rng_skips_unreachable_unkeyed_non_greedy_warmup(monkeypatch, keye
     and keyed verify paths."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.delenv(FLAG, raising=False)
+    monkeypatch.delenv("TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", raising=False)
     monkeypatch.setenv("TPU_SAMPLER_KEYED_RNG", "1" if keyed_rng else "0")
 
     runner, _ = _runner()
@@ -389,6 +392,7 @@ def test_keyed_rng_serving_verify_routes_all_non_greedy_paths(
     every non-greedy real verify (including grammar and min_tokens) to
     `_sample_real_verify_keyed`, never to unkeyed
     `rejection_sampler(..., do_sampling=True)`."""
+    monkeypatch.delenv("TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", raising=False)
     monkeypatch.setenv("TPU_SAMPLER_KEYED_RNG", "1" if keyed_rng else "0")
 
     sampler = _Sampler()

@@ -15,6 +15,7 @@
 only the sampler variants serving can pick, and serving's verify steps then
 compile nothing new."""
 
+import contextlib
 import functools
 from types import SimpleNamespace
 
@@ -285,3 +286,401 @@ def test_wrong_guess_compiles_on_first_use_and_logs(monkeypatch):
     assert served["synthetic_sample_and_assemble_rng"] == 1
     assert served["synthetic_verify_rows_rng"] == 0
     assert len(warnings) == 1 and "no_topk_topp, not warmed" in warnings[0]
+
+
+def test_real_verify_keyed_warms_only_configured_variants(monkeypatch):
+    """`_precompile_real_verify_keyed` honors `TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS`
+    instead of compiling all 4 sampler variants per bucket."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    recorded: list[tuple[int, bool, bool]] = []
+
+    def fake_keyed(
+        draft_token_ids,
+        target_logits,
+        bonus_logits,
+        draft_lengths,
+        segment_ids,
+        group_indices,
+        num_spec_tokens,
+        temps,
+        top_k,
+        top_p,
+        counter,
+        rates,
+        synthetic_mode,
+        topk_candidates,
+        apply_topk_topp,
+        apply_top_k,
+        *row_split_args,
+    ):
+        recorded.append((topk_candidates, apply_topk_topp, apply_top_k))
+        return torch.zeros((draft_lengths.shape[0], K + 1), dtype=torch.int32), counter
+
+    monkeypatch.setattr(tpu_runner, "random_rejection_sample_keyed", fake_keyed)
+    runner = _runner(MINIMAX)
+    runner._keyed_row_split_args = lambda logits: ()
+    runner._precompile_real_verify_keyed = functools.partial(
+        TPUModelRunner._precompile_real_verify_keyed, runner
+    )
+
+    dummy_logits = torch.zeros((16, VOCAB))
+    args = (
+        dummy_logits,
+        dummy_logits,
+        torch.zeros(16, dtype=torch.int32),
+        torch.zeros(16, dtype=torch.int64),
+        torch.zeros(16, dtype=torch.int32),
+        torch.zeros(4, dtype=torch.int32),
+    )
+
+    monkeypatch.setenv(ENV, "auto")
+    runner._precompile_real_verify_keyed(*args)
+    assert recorded == [(0, True, False)]
+
+    recorded.clear()
+    runner._warm_sampler_variant_names_cache = None
+    monkeypatch.delenv(ENV, raising=False)
+    runner._precompile_real_verify_keyed(*args)
+    assert recorded == [
+        (0, True, True),
+        (0, False, True),
+        (0, True, False),
+        (BLOCKS, True, True),
+    ]
+
+
+@pytest.mark.parametrize("env_value", [None, "auto"])
+@pytest.mark.parametrize("coarse_pad", [False, True])
+def test_keyed_sweep_skips_shadowed_full_logits_only_when_env_set_and_covered(
+    monkeypatch, env_value, coarse_pad
+):
+    """When `TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS` is set and row-scoped verify
+    covers a bucket (and coarse-pad does not route pure-decode rows there),
+    skip the shadowed full-logits keyed verify and its gather; uncovered and
+    coarse-fit target buckets still warm full-logits keyed verify."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
+    monkeypatch.setenv("TPU_SAMPLER_KEYED_RNG", "1")
+    if env_value is None:
+        monkeypatch.delenv(ENV, raising=False)
+    else:
+        monkeypatch.setenv(ENV, env_value)
+
+    gather_calls: list[tuple[int, int]] = []
+    full_keyed_calls: list[tuple[int, int]] = []
+    row_scoped_calls: list[tuple[int, int]] = []
+
+    class _FakeSampler:
+        synthetic_mode = False
+        verify_row_split = None
+
+        def __call__(self, *, draft_token_ids, num_draft_tokens, **kwargs):
+            return draft_token_ids
+
+    runner = SimpleNamespace(
+        _is_async_drafter=True,
+        _is_dspark_pd_producer=False,
+        _spec_verify_coarse_pad=coarse_pad,
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+        rejection_sampler=_FakeSampler(),
+        num_tokens_paddings=[16, 24, 32],
+        num_reqs_paddings=[4, 8],
+        max_num_reqs=8,
+        vocab_size=VOCAB,
+        _hidden_states_dtype=torch.float32,
+        device="cpu",
+        vllm_config=SimpleNamespace(additional_config={}),
+        model_config=SimpleNamespace(get_diff_sampling_param=lambda: dict(MINIMAX)),
+        spec_bonus_and_target_logits=lambda x, b, t: (b, x),
+        spec_gather_bonus_and_target_logits=lambda x, b, t: (
+            gather_calls.append((x.shape[0], b.shape[0])) or (b, x)
+        ),
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        _greedy_head_owner=None,
+        _topk_candidate_blocks=lambda: BLOCKS,
+        _precompile_synthetic_verify_heads=lambda pairs: None,
+    )
+    _bind(
+        runner,
+        "_spec_verify_bucket_reachable",
+        "_verify_rows_fits",
+        "_warm_sampler_variant_names",
+        "_warm_sampler_variants",
+    )
+
+    def fake_keyed(
+        dummy_logits,
+        target_logits,
+        draft_token_ids,
+        segment_ids,
+        group_indices,
+        draft_lengths,
+    ):
+        full_keyed_calls.append((draft_token_ids.shape[0], draft_lengths.shape[0]))
+
+    def fake_row_scoped(
+        dummy_logits,
+        draft_token_ids,
+        target_logits_indices,
+        segment_ids,
+        group_indices,
+        draft_lengths,
+        bonus_logits_indices,
+    ) -> bool:
+        pair = (draft_token_ids.shape[0], draft_lengths.shape[0])
+        row_scoped_calls.append(pair)
+        # Simulate TP=8: only num_reqs divisible by 8 is covered.
+        return pair[1] % 8 == 0
+
+    runner._precompile_real_verify_keyed = fake_keyed
+    runner._precompile_verify_row_scoped = fake_row_scoped
+
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+
+    if coarse_pad:
+        # Coarse ladder is [8, 16, 32]: fine 16->8 and 24->32 are coarse fits,
+        # so 8 and 32 are coarse-fit targets (stay warm even when row-scoped
+        # covers them), while (16, 8) is NOT a coarse-fit target and is skipped.
+        expected_pairs = [(8, 4), (8, 8), (16, 4), (16, 8), (32, 8)]
+        assert row_scoped_calls == expected_pairs
+        if env_value == "auto":
+            assert full_keyed_calls == [(8, 4), (8, 8), (16, 4), (32, 8)]
+            assert gather_calls == [(8, 4), (8, 8), (16, 4), (32, 8)]
+        else:
+            assert full_keyed_calls == expected_pairs
+            assert gather_calls == expected_pairs
+    else:
+        expected_pairs = [(16, 4), (16, 8), (24, 8), (32, 8)]
+        assert row_scoped_calls == expected_pairs
+        if env_value == "auto":
+            assert full_keyed_calls == [(16, 4)]
+            assert gather_calls == [(16, 4)]
+        else:
+            assert full_keyed_calls == expected_pairs
+            assert gather_calls == expected_pairs
+
+
+def test_precompile_verify_row_scoped_returns_coverage_bool(monkeypatch):
+    """Real `_precompile_verify_row_scoped` returns True only when armed and
+    the bucket divides cleanly over the TP row split."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    keyed_calls: list[tuple[int, int]] = []
+    head_calls: list[int] = []
+
+    runner = _runner(MINIMAX)
+    runner._verify_row_scoped_armed = lambda: False
+    runner._precompile_verify_row_scoped = functools.partial(
+        TPUModelRunner._precompile_verify_row_scoped, runner
+    )
+
+    def fake_keyed(
+        dummy_logits,
+        target_logits,
+        draft_token_ids,
+        segment_ids,
+        group_indices,
+        draft_lengths,
+        bonus_logits=None,
+        row_split=None,
+    ):
+        assert bonus_logits is not None and row_split is not None
+        keyed_calls.append((draft_token_ids.shape[0], draft_lengths.shape[0]))
+
+    runner._precompile_real_verify_keyed = fake_keyed
+    runner._dummy_final_hidden = lambda n: (torch.zeros((n, 8)), None)
+
+    def fake_verify_head(h, li, ti, bi, rs):
+        head_calls.append(h.shape[0])
+        return torch.zeros((2, VOCAB)), torch.zeros((1, VOCAB))
+
+    runner.compute_verify_logit_rows = fake_verify_head
+    runner.rejection_sampler.row_split_for = lambda n, vocab, has_draft_probs: (
+        (torch.tensor([0], dtype=torch.int32), 8) if n % 8 == 0 else ()
+    )
+
+    def call_pair(num_tokens: int, num_reqs: int) -> bool:
+        return runner._precompile_verify_row_scoped(
+            torch.zeros((num_tokens, VOCAB)),
+            torch.zeros(num_tokens, dtype=torch.int32),
+            torch.zeros(num_tokens, dtype=torch.int32),
+            torch.zeros(num_tokens, dtype=torch.int64),
+            torch.zeros(num_tokens, dtype=torch.int32),
+            torch.zeros(num_reqs, dtype=torch.int32),
+            torch.zeros(num_reqs, dtype=torch.int32),
+        )
+
+    assert call_pair(16, 8) is False
+    runner._verify_row_scoped_armed = lambda: True
+    assert call_pair(16, 4) is False
+    assert call_pair(12, 8) is False
+    assert call_pair(16, 8) is True
+    assert head_calls == [16]
+    assert keyed_calls == [(16, 8)]
+
+
+@pytest.mark.parametrize("env_value", [None, "auto"])
+def test_unkeyed_verify_precompile_and_serving_note_sampler_variants(
+    monkeypatch, env_value
+):
+    """Unkeyed `do_sampling=True` warmup honors `TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS`,
+    and `_sample_spec_verify_chunk` logs unwarmed/warmed serving variants."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
+    monkeypatch.setenv("TPU_SAMPLER_KEYED_RNG", "0")
+    if env_value is None:
+        monkeypatch.delenv(ENV, raising=False)
+    else:
+        monkeypatch.setenv(ENV, env_value)
+
+    recorded_variants: list[tuple[int, bool, bool]] = []
+
+    class _FakeSampler:
+        synthetic_mode = False
+        verify_row_split = None
+
+        def __call__(self, *, draft_token_ids, do_sampling=False, **kwargs):
+            if do_sampling:
+                recorded_variants.append(
+                    (
+                        kwargs.get("topk_candidates", 0),
+                        kwargs.get("apply_topk_topp", True),
+                        kwargs.get("apply_top_k", True),
+                    )
+                )
+            return draft_token_ids
+
+    runner = SimpleNamespace(
+        _is_async_drafter=True,
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+        rejection_sampler=_FakeSampler(),
+        num_tokens_paddings=[16],
+        num_reqs_paddings=[4],
+        max_num_reqs=4,
+        vocab_size=VOCAB,
+        _hidden_states_dtype=torch.float32,
+        device="cpu",
+        model_config=SimpleNamespace(get_diff_sampling_param=lambda: dict(MINIMAX)),
+        spec_bonus_and_target_logits=lambda x, b, t: (b, x),
+        spec_gather_bonus_and_target_logits=lambda x, b, t: (b, x),
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        _greedy_head_owner=None,
+        _topk_candidate_blocks=lambda: BLOCKS,
+        _precompile_synthetic_verify_heads=lambda pairs: None,
+    )
+    _bind(
+        runner,
+        "_spec_verify_bucket_reachable",
+        "_warm_sampler_variant_names",
+        "_warm_sampler_variants",
+        "_note_sampler_variant",
+        "_keyed_real_verify",
+    )
+
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    if env_value == "auto":
+        assert recorded_variants == [(0, True, False)]
+    else:
+        assert recorded_variants == [
+            (0, True, True),
+            (0, False, True),
+            (0, True, False),
+            (BLOCKS, True, True),
+        ]
+
+    if env_value == "auto":
+        infos: list[str] = []
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            tpu_runner.logger, "info", lambda msg, *args: infos.append(msg % args)
+        )
+        monkeypatch.setattr(
+            tpu_runner.logger,
+            "warning",
+            lambda msg, *args: warnings.append(msg % args),
+        )
+        runner._build_padded_sampling_params = lambda s, e, bl: (
+            torch.ones((4, 1)),
+            torch.zeros((4, 1), dtype=torch.int32),
+            torch.ones((4, 1)),
+        )
+        runner._sampler_topk_candidates = lambda s, e, g: 0
+        runner._sampler_applies_topk_topp = lambda: True
+        runner._sampler_applies_top_k = lambda: False
+        runner.sample_from_logits_func = lambda *a, **kw: torch.zeros(
+            (4, 1), dtype=torch.int32
+        )
+        md = SimpleNamespace(
+            draft_token_ids=torch.zeros(16, dtype=torch.int32),
+            draft_lengths=torch.full((4,), K, dtype=torch.int32),
+            draft_lengths_cpu=torch.full((4,), K, dtype=torch.int32),
+            bonus_logits_indices=torch.zeros(4, dtype=torch.int32),
+            target_logits_indices=torch.zeros(16, dtype=torch.int32),
+            segment_ids=torch.zeros(16, dtype=torch.int64),
+            group_indices=torch.zeros(16, dtype=torch.int32),
+            synthetic_output=None,
+            synthetic_verify=None,
+            row_scoped_bonus_logits=None,
+        )
+        sched = SimpleNamespace(scheduled_spec_decode_tokens={})
+        TPUModelRunner._sample_spec_verify_chunk(
+            runner,  # type: ignore[arg-type]
+            torch.zeros((16, VOCAB)),
+            md,
+            None,
+            sched,
+            0,
+            4,
+            False,
+            None,
+        )
+        assert any("top_p (warmed)" in msg for msg in infos)
+        assert warnings == []
+
+
+def test_sample_real_verify_keyed_notes_variant(monkeypatch):
+    """`_sample_real_verify_keyed` logs warmed vs unwarmed sampler variants."""
+    monkeypatch.setenv(ENV, "top_p")
+    infos: list[str] = []
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        tpu_runner.logger, "info", lambda msg, *args: infos.append(msg % args)
+    )
+    monkeypatch.setattr(
+        tpu_runner.logger, "warning", lambda msg, *args: warnings.append(msg % args)
+    )
+    monkeypatch.setattr(
+        tpu_runner,
+        "random_rejection_sample_keyed",
+        lambda *args: (torch.zeros((4, K + 1), dtype=torch.int32), args[10]),
+    )
+
+    runner = _runner({})
+    runner._keyed_row_split_args = lambda logits: ()
+    runner._padded_sampling_params = lambda s, e, n, dtype, device: (
+        torch.ones((n, 1), dtype=torch.float32),
+        torch.zeros((n, 1), dtype=torch.int32),
+        torch.ones((n, 1), dtype=torch.float32),
+    )
+    runner._sample_real_verify_keyed = functools.partial(
+        TPUModelRunner._sample_real_verify_keyed, runner
+    )
+    md = SimpleNamespace(
+        draft_token_ids=torch.zeros(16, dtype=torch.int32),
+        draft_lengths=torch.full((4,), K, dtype=torch.int32),
+        segment_ids=torch.zeros(16, dtype=torch.int64),
+        group_indices=torch.zeros(16, dtype=torch.int32),
+    )
+    # 1. Unwarmed variant (`no_topk_topp`) logs a warning.
+    runner._sample_real_verify_keyed(
+        torch.zeros((4, VOCAB)), torch.zeros((16, VOCAB)), md, None, 0, 4
+    )
+    assert len(warnings) == 1 and "no_topk_topp, not warmed" in warnings[0]
+    assert not any("warmed)" in msg for msg in infos)
+
+    # 2. Warmed variant (`top_p`) logs `(warmed)` without a new warning.
+    runner.input_batch = _input_batch(MINIMAX, 4)
+    runner._sample_real_verify_keyed(
+        torch.zeros((4, VOCAB)), torch.zeros((16, VOCAB)), md, None, 0, 4
+    )
+    assert any("top_p (warmed)" in msg for msg in infos)
+    assert len(warnings) == 1

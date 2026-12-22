@@ -6192,6 +6192,10 @@ class TPUModelRunner(GPUModelRunner):
             recover_u = _verify_rows_uniform(
                 md, tuple(target_logits.shape), target_logits.device, sampling_generator
             )
+        apply_topk_topp = self._sampler_applies_topk_topp()
+        apply_top_k = self._sampler_applies_top_k()
+        if envs.TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS:
+            self._note_sampler_variant(topk_candidates, apply_topk_topp, apply_top_k)
         return self.rejection_sampler(
             draft_token_ids=md.draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -6207,8 +6211,8 @@ class TPUModelRunner(GPUModelRunner):
             recover_u=recover_u,
             do_sampling=True,
             topk_candidates=topk_candidates,
-            apply_topk_topp=self._sampler_applies_topk_topp(),
-            apply_top_k=self._sampler_applies_top_k(),
+            apply_topk_topp=apply_topk_topp,
+            apply_top_k=apply_top_k,
         )
 
     def _keyed_real_verify(self) -> bool:
@@ -6243,6 +6247,12 @@ class TPUModelRunner(GPUModelRunner):
             bonus_logits.dtype,
             bonus_logits.device,
         )
+        topk_candidates = self._sampler_topk_candidates(
+            cur_start_idx, cur_end_idx, grammar_output
+        )
+        apply_topk_topp = self._sampler_applies_topk_topp()
+        apply_top_k = self._sampler_applies_top_k()
+        self._note_sampler_variant(topk_candidates, apply_topk_topp, apply_top_k)
         out, self._synthetic_rng_counter = random_rejection_sample_keyed(
             md.draft_token_ids,
             target_logits,
@@ -6257,9 +6267,9 @@ class TPUModelRunner(GPUModelRunner):
             self._get_synthetic_rng_counter(),
             self.rejection_sampler.synthetic_conditional_rates,
             self.rejection_sampler.synthetic_mode,
-            self._sampler_topk_candidates(cur_start_idx, cur_end_idx, grammar_output),
-            self._sampler_applies_topk_topp(),
-            self._sampler_applies_top_k(),
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
             *(
                 self._keyed_row_split_args(target_logits)
                 if row_split is None
@@ -8425,18 +8435,24 @@ class TPUModelRunner(GPUModelRunner):
                 "synthetic one-row verify at %d rejection-sampler buckets",
                 len(pairs),
             )
-        if (
-            envs.TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS
-            and envs.TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY
-            and self.rejection_sampler.synthetic_mode
-        ):
+        if envs.TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS:
             logger.info(
-                "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS=%s: warming synthetic "
-                "verify sampler variants %s and the row selection on serving's "
-                "inputs",
+                "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS=%s: warming verify "
+                "sampler variants %s%s",
                 envs.TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS,
                 ",".join(self._warm_sampler_variant_names()),
+                (
+                    " and synthetic row selection on serving's inputs"
+                    if envs.TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY
+                    and self.rejection_sampler.synthetic_mode
+                    else ""
+                ),
             )
+        coarse_fit_targets = (
+            {rows for _, rows in self._verify_rows_fits()}
+            if envs.TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS and envs.TPU_SAMPLER_KEYED_RNG
+            else set()
+        )
         with self._precompile_timed("rejection_sampler"):
             # padded_logits_length-shaped inputs, rebuilt when the length
             # changes; dtypes mirror get_spec_decode_metadata so the graph is
@@ -8514,23 +8530,19 @@ class TPUModelRunner(GPUModelRunner):
                         warm_accept_u,
                     )
                 # --- non-greedy verify path (do_sampling=True) ---
-                _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
-                    dummy_logits, bonus_logits_indices, target_logits_indices
-                )
                 if envs.TPU_SAMPLER_KEYED_RNG:
                     # For non-synthetic steps, `_sample_spec_verify_chunk`
                     # routes non-greedy verify to `_sample_real_verify_keyed`
                     # when TPU_SAMPLER_KEYED_RNG is set, so the unkeyed
                     # `do_sampling=True` path is unreachable at serving time.
-                    self._precompile_real_verify_keyed(
-                        dummy_logits,
-                        target_logits_ng,
-                        draft_token_ids,
-                        segment_ids,
-                        group_indices,
-                        draft_lengths,
-                    )
-                    self._precompile_verify_row_scoped(
+                    # When TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS is set and
+                    # row-scoped verify covers this bucket (and coarse-pad does
+                    # not route pure-decode rows here via fine_logits_indices),
+                    # skip the shadowed full-logits keyed verify; fallback paths
+                    # (grammar, logprobs, min_tokens, or mixed prefill+decode
+                    # verify chunks where rows != num_tokens_padded) compile on
+                    # first use instead.
+                    row_scoped_covered = self._precompile_verify_row_scoped(
                         dummy_logits,
                         draft_token_ids,
                         target_logits_indices,
@@ -8539,7 +8551,28 @@ class TPUModelRunner(GPUModelRunner):
                         draft_lengths,
                         bonus_logits_indices,
                     )
+                    if not (
+                        envs.TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS
+                        and row_scoped_covered
+                        and num_tokens not in coarse_fit_targets
+                    ):
+                        _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
+                            dummy_logits,
+                            bonus_logits_indices,
+                            target_logits_indices,
+                        )
+                        self._precompile_real_verify_keyed(
+                            dummy_logits,
+                            target_logits_ng,
+                            draft_token_ids,
+                            segment_ids,
+                            group_indices,
+                            draft_lengths,
+                        )
                 else:
+                    _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
+                        dummy_logits, bonus_logits_indices, target_logits_indices
+                    )
                     warm_temps = torch.zeros(
                         (num_tokens, 1),
                         dtype=self._hidden_states_dtype,
@@ -8554,59 +8587,17 @@ class TPUModelRunner(GPUModelRunner):
                         (num_tokens, self.vocab_size),
                         dtype=torch.float32,
                     ).to(self.device)
-                    out = self.rejection_sampler(
-                        draft_token_ids=draft_token_ids,
-                        num_draft_tokens=draft_lengths,
-                        target_logits=target_logits_ng,
-                        bonus_token_ids=bonus_token_ids,
-                        segment_ids=segment_ids,
-                        group_indices=group_indices,
-                        max_draft_tokens=k,
-                        temperatures=warm_temps,
-                        top_k=warm_top_k,
-                        top_p=warm_top_p,
-                        accept_u=warm_accept_u,
-                        recover_u=warm_recover_u,
-                        do_sampling=True,
-                    )
-                    synchronize_tensors(out)
-                    # Same path without top-k/top-p (no request sets them).
-                    out = self.rejection_sampler(
-                        draft_token_ids=draft_token_ids,
-                        num_draft_tokens=draft_lengths,
-                        target_logits=target_logits_ng,
-                        bonus_token_ids=bonus_token_ids,
-                        segment_ids=segment_ids,
-                        group_indices=group_indices,
-                        max_draft_tokens=k,
-                        temperatures=warm_temps,
-                        top_k=warm_top_k,
-                        top_p=warm_top_p,
-                        accept_u=warm_accept_u,
-                        recover_u=warm_recover_u,
-                        do_sampling=True,
-                        apply_topk_topp=False,
-                    )
-                    synchronize_tensors(out)
-                    # Same path with top-p only (no request sets top-k).
-                    out = self.rejection_sampler(
-                        draft_token_ids=draft_token_ids,
-                        num_draft_tokens=draft_lengths,
-                        target_logits=target_logits_ng,
-                        bonus_token_ids=bonus_token_ids,
-                        segment_ids=segment_ids,
-                        group_indices=group_indices,
-                        max_draft_tokens=k,
-                        temperatures=warm_temps,
-                        top_k=warm_top_k,
-                        top_p=warm_top_p,
-                        accept_u=warm_accept_u,
-                        recover_u=warm_recover_u,
-                        do_sampling=True,
-                        apply_top_k=False,
-                    )
-                    synchronize_tensors(out)
-                    if blocks := self._topk_candidate_blocks():
+                    if envs.TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS:
+                        unkeyed_variants = self._warm_sampler_variants()
+                    else:
+                        unkeyed_variants = [
+                            {},
+                            {"apply_topk_topp": False},
+                            {"apply_top_k": False},
+                        ]
+                        if blocks := self._topk_candidate_blocks():
+                            unkeyed_variants.append({"topk_candidates": blocks})
+                    for variant in unkeyed_variants:
                         out = self.rejection_sampler(
                             draft_token_ids=draft_token_ids,
                             num_draft_tokens=draft_lengths,
@@ -8621,7 +8612,7 @@ class TPUModelRunner(GPUModelRunner):
                             accept_u=warm_accept_u,
                             recover_u=warm_recover_u,
                             do_sampling=True,
-                            topk_candidates=blocks,
+                            **variant,
                         )
                         synchronize_tensors(out)
                 if (
@@ -8673,10 +8664,7 @@ class TPUModelRunner(GPUModelRunner):
         top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
         top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
         counter = torch.zeros((), dtype=torch.int32).to(self.device)
-        variants = [(0, True, True), (0, False, True), (0, True, False)]
-        if blocks := self._topk_candidate_blocks():
-            variants.append((blocks, True, True))
-        for topk_candidates, apply_topk_topp, apply_top_k in variants:
+        for variant in self._warm_sampler_variants():
             out, _ = random_rejection_sample_keyed(
                 draft_token_ids,
                 target_logits,
@@ -8691,9 +8679,9 @@ class TPUModelRunner(GPUModelRunner):
                 counter,
                 self.rejection_sampler.synthetic_conditional_rates,
                 self.rejection_sampler.synthetic_mode,
-                topk_candidates,
-                apply_topk_topp,
-                apply_top_k,
+                variant.get("topk_candidates", 0),
+                variant.get("apply_topk_topp", True),
+                variant.get("apply_top_k", True),
                 *(
                     self._keyed_row_split_args(target_logits)
                     if row_split is None
@@ -8711,17 +8699,19 @@ class TPUModelRunner(GPUModelRunner):
         group_indices: torch.Tensor,
         draft_lengths: torch.Tensor,
         bonus_logits_indices: torch.Tensor,
-    ) -> None:
+    ) -> bool:
         """TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS' head (`compute_verify_logit_rows`)
         and keyed verify on its rows at one (padded_logits_length,
-        padded_num_reqs) pair, when `_verify_row_scoped` can pick them there."""
+        padded_num_reqs) pair, when `_verify_row_scoped` can pick them there.
+
+        Returns True when this bucket was warmed on the row-scoped path."""
         assert self.rejection_sampler is not None
         num_tokens = draft_token_ids.shape[0]
         if not self._verify_row_scoped_armed():
-            return
+            return False
         split = self.rejection_sampler.row_split_for(num_tokens, self.vocab_size, False)
         if not split or draft_lengths.shape[0] % split[1]:
-            return
+            return False
         hidden, row_shards = self._dummy_final_hidden(num_tokens)
         target_block, bonus_logits = self.compute_verify_logit_rows(
             hidden,
@@ -8741,6 +8731,7 @@ class TPUModelRunner(GPUModelRunner):
             bonus_logits,
             split,
         )
+        return True
 
     def _precompile_synthetic_verify(
         self,
@@ -10832,7 +10823,7 @@ class TPUModelRunner(GPUModelRunner):
         return num_blocks
 
     def _warm_sampler_variant_names(self) -> tuple[str, ...]:
-        """The synthetic-verify sampler variants warm-up compiles, by
+        """The verify sampler variants warm-up compiles, by
         TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS (empty: all of them)."""
         cached = getattr(self, "_warm_sampler_variant_names_cache", None)
         if cached is not None:
@@ -10860,7 +10851,7 @@ class TPUModelRunner(GPUModelRunner):
         return names
 
     def _warm_sampler_variants(self) -> list[dict]:
-        """Keyword arguments of the synthetic-verify sampler variants to warm,
+        """Keyword arguments of the verify sampler variants to warm,
         in SAMPLER_VARIANTS order."""
         names = self._warm_sampler_variant_names()
         variants: dict[str, dict] = {
@@ -10875,7 +10866,7 @@ class TPUModelRunner(GPUModelRunner):
     def _note_sampler_variant(
         self, topk_candidates: int, apply_topk_topp: bool, apply_top_k: bool
     ) -> None:
-        """Logs, once per variant, the synthetic-verify sampler variants
+        """Logs, once per variant, the verify sampler variants
         serving runs and whether warm-up compiled them."""
         if not envs.TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS:
             return

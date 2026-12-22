@@ -2982,17 +2982,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # draft bucket) pair for the seeded builder (several prompt chunks packed
     # into one budget-sized step). Warmup only, same programs and tokens.
     "TPU_SPEC_WARMUP_FULL_GRID": env_bool("TPU_SPEC_WARMUP_FULL_GRID", default=False),
-    # Which sampler variants of the synthetic one-row verify
-    # (synthetic_sample_and_assemble[_rng], synthetic_verify_head) warm-up
-    # compiles at each rejection-sampler bucket. Each step picks one of
-    # `full` (top-k and top-p), `no_topk_topp` (no request sets either),
+    # Which sampler variants of spec verify (synthetic one-row verify,
+    # synthetic_verify_head, keyed/row-scoped real verify, and unkeyed real
+    # verify) warm-up compiles at each rejection-sampler bucket. Each step picks
+    # one of `full` (top-k and top-p), `no_topk_topp` (no request sets either),
     # `top_p` (top-p set, no top-k) and `topk_candidates` from its requests'
     # sampling params. Empty (default): all of them. `auto`: the one a batch
     # of requests on the model's default sampling params (generation config)
-    # picks. Otherwise a comma list of names. A step that picks a variant not
-    # warmed compiles it on first use (logged once). Also warms the verify
-    # row selection on its runtime inputs. Host memory only; outputs
-    # unchanged.
+    # picks. Otherwise a comma list of names. When set and row-scoped verify
+    # (`TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS`) covers a bucket (without coarse-pad
+    # fit), also skips the shadowed full-logits keyed verify (fallback paths
+    # such as grammar, logprobs, min_tokens, or mixed prefill+decode verify
+    # chunks where rows != num_tokens_padded compile on first use). A step that
+    # picks a variant not warmed compiles it on first use (logged once). Also
+    # warms the synthetic verify row selection on its runtime inputs. Host
+    # memory only; outputs unchanged.
     "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS": env_str(
         "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", ""
     ),
