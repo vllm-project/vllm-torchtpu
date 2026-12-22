@@ -38,6 +38,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     _stage_unless_unchanged,
     zeros_h2d_source,
 )
+from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -282,6 +283,10 @@ class DFlashProposer:
         # buffer the draft attention metadata reads seq_lens from; the folded
         # draft program writes it before the draft layers read it.
         self._fold_seq_lens: dict[int, torch.Tensor] = {}
+        # Counters for prefill handoff chunks skipped when compact draft HBM
+        # maps every touched logical block to null slot 0.
+        self._prefill_draft_kv_chunks_total = 0
+        self._prefill_draft_kv_chunks_skipped = 0
 
     @property
     def block_size(self) -> int:
@@ -849,6 +854,77 @@ class DFlashProposer:
                 target_hidden, positions, draft_md_tuple
             )
 
+    def _chunk_has_active_draft_slots(self, chunk: DraftChunkInputs) -> bool:
+        """Whether any token in ``chunk`` writes to a non-null compact draft
+        HBM slot (``lut[bid] > 0``).
+
+        Under compact HBM draft KV (``_draft_hbm_slot_lut``), ``cp_draft_attention``
+        drops every write whose translated page ID is ``0`` to out-of-range
+        ``num_pages``. When every logical block touched by a prefill handoff
+        chunk maps to slot ``0``, skipping the draft context KV projection and
+        scatter is bit-exact identical to executing it.
+
+        Fails closed (returns ``True``) whenever the compact LUT is absent,
+        positions are overridden, PCP/async-scheduling/DP-lockstep is active,
+        or block-table bounds cannot be verified.
+        """
+        lut = self.runner._draft_hbm_slot_lut
+        if lut is None or self._dp_lockstep_sharded():
+            return True
+        if chunk.num_reqs <= 0:
+            return False
+        if chunk.attn_ctx.position_ids_override is not None:
+            return True
+        if chunk.sequence_layout_plan.kind is not SequenceLayoutKind.ALL:
+            return True
+        if self.vllm_config.scheduler_config.async_scheduling:
+            return True
+        input_batch = self.runner.input_batch
+        if input_batch is None or input_batch.block_table is None:
+            return True
+        try:
+            block_table_obj = input_batch.block_table[0]
+        except IndexError:
+            return True
+        page_size = int(block_table_obj.block_size)
+        dcp_size = max(
+            1,
+            int(self.vllm_config.parallel_config.decode_context_parallel_size or 1),
+        )
+        logical_block_tokens = page_size * dcp_size
+        if logical_block_tokens <= 0:
+            return True
+        num_computed = input_batch.num_computed_tokens_cpu
+        q_starts = chunk.query_start_loc_np
+        if q_starts is None or len(q_starts) < chunk.num_reqs + 1:
+            return True
+        source = block_table_obj.get_cpu_tensor().numpy()
+        lut_len = len(lut)
+        max_rows, max_cols = source.shape[0], source.shape[1]
+        for r in range(chunk.num_reqs):
+            q_len = int(q_starts[r + 1]) - int(q_starts[r])
+            if q_len < 0:
+                return True
+            if q_len == 0:
+                continue
+            row = chunk.start_index + r
+            if row < 0 or row >= max_rows or row >= len(num_computed):
+                return True
+            start_pos = int(num_computed[row])
+            if start_pos < 0:
+                return True
+            end_pos = start_pos + q_len - 1
+            col_start = start_pos // logical_block_tokens
+            col_end = end_pos // logical_block_tokens
+            if col_start < 0 or col_end >= max_cols:
+                return True
+            bids = source[row, col_start : col_end + 1]
+            if np.any((bids < 0) | (bids >= lut_len)):
+                return True
+            if np.any(lut[bids] > 0):
+                return True
+        return False
+
     def _update_context_kv(self, chunks: list[DraftChunkInputs]) -> int:
         """Update all context chunks before any draft forward (DP lockstep)."""
         for chunk in chunks:
@@ -879,7 +955,31 @@ class DFlashProposer:
                 raise RuntimeError(
                     "PD context update requires target aux hidden states."
                 )
-        self._update_context_kv(chunks)
+        if self._dp_lockstep_sharded():
+            self._update_context_kv(chunks)
+            return
+        active_chunks = [
+            chunk for chunk in chunks if self._chunk_has_active_draft_slots(chunk)
+        ]
+        skipped = len(chunks) - len(active_chunks)
+        if skipped:
+            first_skip = self._prefill_draft_kv_chunks_skipped == 0
+            self._prefill_draft_kv_chunks_total += len(chunks)
+            self._prefill_draft_kv_chunks_skipped += skipped
+            if first_skip or self._prefill_draft_kv_chunks_total % 500 < len(chunks):
+                logger.info(
+                    "Compact draft HBM prefill handoff: skipped %d/%d "
+                    "zero-slot chunks (%.1f%%)",
+                    self._prefill_draft_kv_chunks_skipped,
+                    self._prefill_draft_kv_chunks_total,
+                    100.0
+                    * self._prefill_draft_kv_chunks_skipped
+                    / self._prefill_draft_kv_chunks_total,
+                )
+        elif self.runner._draft_hbm_slot_lut is not None:
+            self._prefill_draft_kv_chunks_total += len(chunks)
+        if active_chunks:
+            self._update_context_kv(active_chunks)
 
     @torch.no_grad()
     def propose(

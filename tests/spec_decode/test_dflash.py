@@ -681,6 +681,7 @@ def test_update_draft_kv_cache_from_target_unit():
         num_tokens_paddings=[8, 16, 32],
         mesh=None,
         _dp_lockstep_enabled=lambda: False,
+        _draft_hbm_slot_lut=None,
     )
 
     draft_model = mock.MagicMock()
@@ -1321,3 +1322,226 @@ def test_without_layerwise_kv_connector_avoids_dynamo_recompiles_for_pd_multi(
     assert _run_four_phases(hide=True) == 1
     # Fault control: without hiding, all four connector/metadata states recompile.
     assert _run_four_phases(hide=False) == 4
+
+
+def _make_prefill_skip_proposer(
+    *,
+    lut: np.ndarray | None,
+    block_table_tensor: torch.Tensor,
+    num_computed: np.ndarray,
+    block_size: int = 128,
+    dcp_size: int = 8,
+    async_scheduling: bool = False,
+    dp_lockstep: bool = False,
+):
+    proposer = _make_proposer(draft_tp=8, target_tp=8)
+    proposer.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    proposer.vllm_config.scheduler_config = SimpleNamespace(
+        async_scheduling=async_scheduling
+    )
+    bt = SimpleNamespace(
+        block_size=block_size,
+        get_cpu_tensor=lambda: block_table_tensor,
+    )
+    proposer.runner = SimpleNamespace(
+        _draft_hbm_slot_lut=lut,
+        input_batch=SimpleNamespace(
+            block_table=[bt],
+            num_computed_tokens_cpu=num_computed,
+        ),
+        _dp_lockstep_enabled=lambda: dp_lockstep,
+        _dp_step_num_chunks=1,
+    )
+    proposer._update_context_kv = mock.MagicMock(return_value=0)
+    return proposer
+
+
+def test_prepare_prefill_handoff_skips_zero_draft_slot_chunks():
+    """Prefill chunks whose touched logical blocks all map to compact draft HBM
+    slot 0 skip the draft context KV projection; chunks touching any block with
+    lut[bid] > 0 still run."""
+    # logical_block_tokens = 128 * 8 = 1024; request has 12 blocks (1..12),
+    # only tail blocks 9..12 (cols 8..11) have non-zero draft HBM slots.
+    lut = np.zeros(20, dtype=np.int32)
+    lut[9:13] = np.array([1, 2, 3, 4], dtype=np.int32)
+    bt = torch.arange(1, 13, dtype=torch.int32).unsqueeze(0)
+
+    # Chunk 0: tokens [0, 8192) -> cols 0..7 -> bids 1..8 -> all lut == 0 -> SKIP.
+    proposer = _make_prefill_skip_proposer(
+        lut=lut,
+        block_table_tensor=bt,
+        num_computed=np.array([0], dtype=np.int32),
+    )
+    chunk_early = _make_chunk(
+        num_reqs=1,
+        start_index=0,
+        device=torch.device("cpu"),
+        query_start_loc_np=np.array([0, 8192], dtype=np.int32),
+        position_ids=torch.zeros(8192, dtype=torch.int32),
+    )
+    proposer.draft_chunks = [chunk_early]
+    proposer.prepare_prefill_handoff()
+    proposer._update_context_kv.assert_not_called()
+    assert proposer._prefill_draft_kv_chunks_skipped == 1
+    assert proposer._prefill_draft_kv_chunks_total == 1
+
+    # Chunk 1: tokens [8192, 12288) -> cols 8..11 -> bids 9..12 -> lut > 0 -> RUN.
+    proposer.runner.input_batch.num_computed_tokens_cpu = np.array(
+        [8192], dtype=np.int32
+    )
+    chunk_tail = _make_chunk(
+        num_reqs=1,
+        start_index=0,
+        device=torch.device("cpu"),
+        query_start_loc_np=np.array([0, 4096], dtype=np.int32),
+        position_ids=torch.zeros(4096, dtype=torch.int32),
+    )
+    proposer.draft_chunks = [chunk_tail]
+    proposer.prepare_prefill_handoff()
+    proposer._update_context_kv.assert_called_once_with([chunk_tail])
+    assert proposer._prefill_draft_kv_chunks_skipped == 1
+    assert proposer._prefill_draft_kv_chunks_total == 2
+
+
+def test_prepare_prefill_handoff_runs_if_any_req_in_chunk_touches_active_slot():
+    """A multi-request chunk where one request touches only slot 0 and another
+    touches a non-zero draft slot must NOT be skipped."""
+    lut = np.zeros(20, dtype=np.int32)
+    lut[15] = 7
+    bt = torch.tensor(
+        [
+            [1, 2, 3, 4],
+            [11, 12, 15, 16],
+        ],
+        dtype=torch.int32,
+    )
+    proposer = _make_prefill_skip_proposer(
+        lut=lut,
+        block_table_tensor=bt,
+        num_computed=np.array([0, 2048], dtype=np.int32),
+    )
+    # Req 0 touches col 0 (bid 1 -> 0); Req 1 touches col 2 (bid 15 -> 7).
+    chunk = _make_chunk(
+        num_reqs=2,
+        start_index=0,
+        device=torch.device("cpu"),
+        query_start_loc_np=np.array([0, 1024, 1536], dtype=np.int32),
+        position_ids=torch.zeros(1536, dtype=torch.int32),
+    )
+    proposer.draft_chunks = [chunk]
+    proposer.prepare_prefill_handoff()
+    proposer._update_context_kv.assert_called_once_with([chunk])
+
+
+def test_prepare_prefill_handoff_filters_multi_chunk_with_nonzero_start_index():
+    """Multi-chunk prefill handoff selectively skips zero-slot chunks while
+    honoring each chunk's `start_index` offset into `input_batch`."""
+    lut = np.zeros(20, dtype=np.int32)
+    lut[12] = 3
+    bt = torch.tensor(
+        [
+            [1, 2, 3, 4],  # row 0: all zero-slot
+            [11, 12, 13, 14],  # row 1: col 1 -> bid 12 -> active slot 3
+        ],
+        dtype=torch.int32,
+    )
+    proposer = _make_prefill_skip_proposer(
+        lut=lut,
+        block_table_tensor=bt,
+        num_computed=np.array([0, 1024], dtype=np.int32),
+    )
+    chunk_zero = _make_chunk(
+        num_reqs=1,
+        start_index=0,
+        device=torch.device("cpu"),
+        query_start_loc_np=np.array([0, 2048], dtype=np.int32),
+        position_ids=torch.zeros(2048, dtype=torch.int32),
+    )
+    chunk_active = _make_chunk(
+        num_reqs=1,
+        start_index=1,
+        device=torch.device("cpu"),
+        query_start_loc_np=np.array([0, 1024], dtype=np.int32),
+        position_ids=torch.zeros(1024, dtype=torch.int32),
+    )
+    chunk_empty_q = _make_chunk(
+        num_reqs=1,
+        start_index=1,
+        device=torch.device("cpu"),
+        query_start_loc_np=np.array([0, 0], dtype=np.int32),
+        position_ids=torch.zeros(1, dtype=torch.int32),
+    )
+    chunk_zero_reqs = _make_chunk(
+        num_reqs=0,
+        start_index=0,
+        device=torch.device("cpu"),
+        query_start_loc_np=np.array([0], dtype=np.int32),
+        position_ids=torch.zeros(1, dtype=torch.int32),
+    )
+    proposer.draft_chunks = [chunk_zero, chunk_active, chunk_empty_q, chunk_zero_reqs]
+    proposer.prepare_prefill_handoff()
+    proposer._update_context_kv.assert_called_once_with([chunk_active])
+    assert proposer._prefill_draft_kv_chunks_skipped == 3
+    assert proposer._prefill_draft_kv_chunks_total == 4
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_lut",
+        "position_ids_override",
+        "non_all_layout",
+        "async_scheduling",
+        "dp_lockstep",
+        "col_out_of_bounds",
+        "bid_out_of_bounds",
+        "negative_bid",
+        "negative_start_pos",
+        "negative_q_len",
+    ],
+)
+def test_prepare_prefill_handoff_fails_closed_on_unsafe_conditions(case):
+    """Every safety boundary must fail closed (run `_update_context_kv`) rather
+    than risk skipping a live draft KV write."""
+    from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
+
+    lut = None if case == "no_lut" else np.zeros(10, dtype=np.int32)
+    bt = torch.tensor([[1, 2, 3, 4]], dtype=torch.int32)
+    if case == "bid_out_of_bounds":
+        bt = torch.tensor([[99, 2, 3, 4]], dtype=torch.int32)
+    elif case == "negative_bid":
+        bt = torch.tensor([[-1, 2, 3, 4]], dtype=torch.int32)
+    num_computed = np.array(
+        [
+            5 * 1024
+            if case == "col_out_of_bounds"
+            else (-1 if case == "negative_start_pos" else 0)
+        ],
+        dtype=np.int32,
+    )
+    proposer = _make_prefill_skip_proposer(
+        lut=lut,
+        block_table_tensor=bt,
+        num_computed=num_computed,
+        async_scheduling=(case == "async_scheduling"),
+        dp_lockstep=(case == "dp_lockstep"),
+    )
+    q_starts = (
+        np.array([1024, 0], dtype=np.int32)
+        if case == "negative_q_len"
+        else np.array([0, 1024], dtype=np.int32)
+    )
+    chunk = _make_chunk(
+        num_reqs=1,
+        start_index=0,
+        device=torch.device("cpu"),
+        query_start_loc_np=q_starts,
+        position_ids=torch.zeros(1024, dtype=torch.int32),
+    )
+    if case == "position_ids_override":
+        chunk.attn_ctx.position_ids_override = torch.zeros(1024, dtype=torch.int32)
+    if case == "non_all_layout":
+        chunk.sequence_layout_plan = SimpleNamespace(kind=SequenceLayoutKind.PARTIAL)
+    proposer.draft_chunks = [chunk]
+    proposer.prepare_prefill_handoff()
+    proposer._update_context_kv.assert_called_once_with([chunk])
