@@ -151,9 +151,10 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
 RHS_BUFFER_COUNT = 3
 
 
-# Rows per lhs group below which a weight-dequantizing GMM is sparse and
-# buckets from 16 rows (calculate_tiling): upstream PR #2667's empirical cut,
-# which keeps 64-row buckets once most groups fill one.
+# Rows per lhs group below which a GMM of weights dequantized before the matmul,
+# or of 8-bit weights scaled per channel after it against a bf16 lhs, is sparse
+# and buckets from 16 rows (calculate_tiling): upstream PR #2667's empirical
+# cut, which keeps 64-row buckets once most groups fill one.
 SPARSE_ROWS_PER_GROUP = 24
 
 
@@ -1044,16 +1045,22 @@ def calculate_tiling(
     bf16_bf16_tile_m = 128
     rhs_mod = min(pl.cdiv(16, rhs_bits), 2)
     tile_m = bf16_bf16_tile_m // rhs_mod
+    # 8-bit weights scaled per channel after the matmul against a bf16 lhs.
+    fp8_scaled_after = (
+        rhs_cfgs.should_dequantize_after_matmul
+        and not lhs_cfgs.should_quantize
+        and rhs_bits == 8
+    )
     if lhs_cfgs.should_quantize:
         tile_m *= 2
     elif (
-        rhs_cfgs.should_dequantize_before_matmul
+        (rhs_cfgs.should_dequantize_before_matmul or fp8_scaled_after)
         and dims.size_group > 1
         and dims.size_m < SPARSE_ROWS_PER_GROUP * dims.size_lhs_group
     ):
-        # Sparse groups (decode expert groups of a few rows) of weights
-        # dequantized to the bf16 lhs: buckets from one lhs sublane block, so
-        # a group of a few rows runs as 16 rows, not tile_m's.
+        # Sparse groups (decode expert groups of a few rows) of scaled weights
+        # against the bf16 lhs: buckets from one lhs sublane block, so a group
+        # of a few rows runs as 16 rows, not tile_m's.
         tile_m = min(tile_m, dims.size_lhs_sublane)
     tile_m = min(tile_m, dims.size_m)
 

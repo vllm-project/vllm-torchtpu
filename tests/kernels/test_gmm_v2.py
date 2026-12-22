@@ -977,6 +977,42 @@ def test_calculate_tiling_buckets_dequantized_groups(
     ), tiles
 
 
+@pytest.mark.parametrize(
+    ("size_m", "bucket_base", "tile_m"),
+    [(256, 16, 64), (65536, 64, 256)],
+    ids=["decode_sparse", "mixed"],
+)
+def test_calculate_tiling_buckets_per_channel_fp8_groups(
+    monkeypatch, size_m, bucket_base, tile_m
+):
+    """e4m3 weights with one scale per output channel against a bf16 lhs
+    (W8A16, scaled after the matmul) bucket sparse groups from 16 rows like
+    dequantized ones; dense batches keep the default 64-row ladder."""
+    _validation_tpu_info(monkeypatch)
+    dims = Dimensions(
+        size_m=size_m,
+        size_k=4608,
+        size_n=2304,
+        size_group=72,
+        size_lhs_group=72,
+        size_lhs_sublane=16,
+    )
+    rhs_cfgs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn,
+        quant_block_size=4608,
+        dtype=jnp.float8_e4m3fn,
+        has_scale=True,
+    )
+    lhs_cfgs = InputConfigs(quant_dtype=None, quant_block_size=512, dtype=jnp.bfloat16)
+    assert rhs_cfgs.should_dequantize_after_matmul
+    tiles = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, int(58 * 1024 * 1024), "silu")
+    assert (tiles.bucket_base, tiles.min_bucket_m, tiles.tile_m) == (
+        bucket_base,
+        0,
+        tile_m,
+    ), tiles
+
+
 @pytest.mark.parametrize("min_bucket_m", [48, 512])
 def test_gmm_v2_rejects_invalid_min_bucket(monkeypatch, min_bucket_m):
     _validation_tpu_info(monkeypatch)

@@ -1043,9 +1043,11 @@ def test_nvfp4_global_scale_reaches_the_kernel_scales():
         torch.testing.assert_close(decoded, expected, rtol=0, atol=0)
 
 
-def test_mxfp8_experts_reach_the_kernel_exactly():
-    """K-major e4m3 weights and fp32 block-32 scales reproduce the
-    checkpoint's MXFP8 values with no requantization."""
+def test_mxfp8_experts_reach_the_kernel_per_channel():
+    """K-major e4m3 weights with one fp32 scale per output channel reproduce
+    the checkpoint's MXFP8 values: exactly where the rescaled value is an e4m3
+    normal, within half an e4m3 subnormal step of the channel scale where it
+    is not. The GMMs keep bf16 activations (W8A16)."""
     layer, method, w13, w2 = _loaded_expert_layer("mxfp8")
     with (
         patch.object(quant_mod.moe_routing, "register_experts_start_buffer"),
@@ -1054,13 +1056,36 @@ def test_mxfp8_experts_reach_the_kernel_exactly():
         method.process_weights_after_loading(layer)
     assert prebuild.call_args.kwargs["activation"] == "situ:4.0:25.0"
     assert prebuild.call_args.kwargs["ring_replicas"] is None
+    assert prebuild.call_args.kwargs["quantize_activations"] is False
     assert layer.w13_weight.dtype == torch.float8_e4m3fn
-    assert layer.w13_weight_scale_inv.shape == (4, 128 // 32, 1, 256)
+    assert layer.w13_weight_scale_inv.shape == (4, 1, 1, 256)
     for name, expected in (("w13", w13), ("w2", w2)):
-        decoded = _kmajor_dequant(
-            getattr(layer, f"{name}_weight"), getattr(layer, f"{name}_weight_scale_inv")
-        )
-        torch.testing.assert_close(decoded, expected, rtol=0, atol=0)
+        scale = getattr(layer, f"{name}_weight_scale_inv")
+        decoded = _kmajor_dequant(getattr(layer, f"{name}_weight"), scale)
+        channel = scale[:, 0, 0].double()[:, :, None]  # [E, N, 1]
+        normal = expected.abs() >= channel * 2.0**-6
+        torch.testing.assert_close(decoded[normal], expected[normal], rtol=0, atol=0)
+        assert ((decoded - expected).abs() <= channel * 2.0**-10).all()
+
+
+def test_mxfp8_per_channel_rescale_rounds_only_subnormals():
+    """Values of a block two binades below its channel's largest scale keep
+    their bits unless they fall among the e4m3 subnormals; those round to the
+    nearest subnormal step."""
+    values = torch.tensor([448.0, 1.0, 0.125, 2.0**-6, 2.0**-7 * 1.5])
+    weight = torch.zeros(1, 2, 64)
+    weight[0, 0, :5] = values  # block 0 of channel 0: scale 2**-12
+    weight[0, 0, 32] = 1.0  # block 1 of channel 0: scale 2**-10 (the top)
+    weight = weight.to(torch.float8_e4m3fn)
+    scale = torch.tensor([[[115, 117], [117, 117]]], dtype=torch.uint8)
+    kernel_weight, kernel_scale = quant_mod.mxfp8_to_kernel_layout(weight, scale)
+    assert kernel_weight.shape == (1, 64, 2) and kernel_scale.shape == (1, 1, 1, 2)
+    assert kernel_scale.flatten().tolist() == [2.0**-10, 2.0**-10]
+    rescaled = kernel_weight[0, :5, 0].float()
+    # 2**-6 / 4 is the e4m3 subnormal 2**-8; 1.5 * 2**-9 rounds to even 2**-8.
+    expected = torch.tensor([112.0, 0.25, 2.0**-5, 2.0**-8, 2.0**-8])
+    torch.testing.assert_close(rescaled, expected, rtol=0, atol=0)
+    assert kernel_weight[0, 32, 0].float() == 1.0
 
 
 def test_experts_refuse_an_unaligned_shard():

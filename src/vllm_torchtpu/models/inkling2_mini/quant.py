@@ -369,12 +369,16 @@ class Inkling2Nvfp4MoEMethod(VllmNvfp4MoEMethod):
 
 
 class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
-    """MXFP8 experts on the TPU FP8 GMM path, without requantization.
+    """MXFP8 experts on the TPU FP8 GMM path, W8A16.
 
-    The e4m3 weights go K-major as stored and the ue8m0 scales become the
-    kernel's fp32 block-32 scales ``[E, K/32, 1, N]``, so the GMM reproduces
-    the checkpoint's values exactly (W8A16).
+    Each output channel's e4m3 values are rescaled to its largest ue8m0 block
+    scale, which becomes the kernel's one fp32 scale per channel ``[E, 1, 1,
+    N]`` (``mxfp8_to_kernel_layout``). The MXU then contracts the bf16 rows
+    with the stored fp8 weights instead of a bf16 copy dequantized per call,
+    and the scale multiplies the FP32 result.
     """
+
+    quantize_activations = False
 
     def __init__(self, moe_config) -> None:
         # The parent's __init__ reads an Fp8Config.
@@ -456,17 +460,18 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
                 ]
             )
         logger.info_once(
-            "Inkling2 MXFP8 MoE weights prepared (fp8 block-%d): w13=%s, w2=%s",
+            "Inkling2 MXFP8 MoE weights prepared (fp8, one scale per channel "
+            "from block-%d scales): w13=%s, w2=%s",
             MXFP8_BLOCK,
             tuple(layer.w13_weight.shape),
             tuple(layer.w2_weight.shape),
         )
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
-        if self.ring_replicas is not None and moe_owns_collectives():
+        if moe_owns_collectives():
             raise NotImplementedError(
-                "Ring-replicated experts run on fused_moe_gmm, not on the "
-                "pipelined collective path."
+                "Ring-replicated and W8A16 experts run on fused_moe_gmm, not on "
+                "the pipelined collective path."
             )
         # One tensor for every layer: the decode ring routing kernel takes its
         # group from it in SMEM, a synchronous load per distinct buffer.
@@ -481,6 +486,7 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
                 topk=layer.moe_config.experts_per_token,
                 activation=activation_str,
                 use_ep=layer.moe_config.moe_parallel_config.use_ep,
+                quantize_activations=self.quantize_activations,
                 ring_replicas=self.ring_replicas,
                 rows_packed=rows_packed,
             )
@@ -491,6 +497,7 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
                 topk=layer.moe_config.experts_per_token,
                 activation=activation_str,
                 use_ep=layer.moe_config.moe_parallel_config.use_ep,
+                quantize_activations=self.quantize_activations,
                 skip_padded_tokens=True,
                 has_row_info=True,
                 ring_replicas=self.ring_replicas,
@@ -502,6 +509,7 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
                     activation=activation_str,
                     ring_replicas=self.ring_replicas,
                     combined=combined,
+                    quantize_activations=self.quantize_activations,
                 )
         self._onehot_permute_threshold = resolve_onehot_permute_threshold()
 
@@ -548,6 +556,7 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
             activation=self._checked_activation(),
             ring_replicas=self.ring_replicas,
             combined=combined,
+            quantize_activations=self.quantize_activations,
         )
 
     def routes_in_kernel(self, layer: RoutedExperts, x: torch.Tensor) -> bool:
@@ -577,15 +586,54 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
         )
 
 
+# Experts rescaled per step of mxfp8_to_kernel_layout's loop: bounds its fp32
+# copies of the values (2304 x 4608 x 4 B = 42 MB per Inkling-2-Small w13
+# expert on a TP16 rank).
+_RESCALE_EXPERTS = 8
+# Fraction of rounded values above which the rescale warns: 20x what
+# Inkling-2-Small's checkpoint rounds (4.5e-5).
+_RESCALE_ROUNDED_WARN = 1e-3
+
+
 def mxfp8_to_kernel_layout(
     weight: torch.Tensor, scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``[E, N, K]`` e4m3 + ``[E, N, K/32]`` ue8m0 -> the GMM kernel's K-major
-    ``[E, K, N]`` e4m3 and fp32 ``[E, K/32, 1, N]`` scales."""
+    ``[E, K, N]`` e4m3 and one fp32 scale per output channel ``[E, 1, 1, N]``.
+
+    A channel's scale is its largest block scale; the values of a block 2**j
+    below it are multiplied by 2**-j and rounded to e4m3, which is exact
+    unless they land among the e4m3 subnormals (values below 2**-6 times the
+    channel scale). On Inkling-2-Small's checkpoint a channel's block scales
+    span one or two binades, and 4.5e-5 of the values round, by at most
+    2**-10 of the channel scale.
+    """
     assert weight.shape[-1] == scale.shape[-1] * MXFP8_BLOCK, (
         weight.shape,
         scale.shape,
     )
-    kernel_weight = fresh_buffer(weight.transpose(1, 2).contiguous())
-    kernel_scale = e8m0_to_fp32_bits(scale).transpose(1, 2).contiguous()
+    top = scale.amax(dim=-1, keepdim=True)  # [E, N, 1]
+    # 2**-(top - scale) as fp32 bits; shifts past the fp32 normals (only
+    # random dummy weights have them) flush the values to zero.
+    shift = (top - scale).to(torch.int32)
+    factor = e8m0_to_fp32_bits((127 - shift).clamp(min=1).to(torch.uint8))
+    factor = torch.where(shift < 127, factor, 0.0)
+    chunks = []
+    rounded = torch.zeros((), dtype=torch.int64, device=weight.device)
+    for e in range(0, weight.shape[0], _RESCALE_EXPERTS):
+        w = weight[e : e + _RESCALE_EXPERTS]
+        blocks = w.to(torch.float32).unflatten(-1, (-1, MXFP8_BLOCK))
+        rescaled = (blocks * factor[e : e + _RESCALE_EXPERTS].unsqueeze(-1)).flatten(-2)
+        chunks.append(rescaled.to(torch.float8_e4m3fn))
+        rounded += (chunks[-1].to(torch.float32) != rescaled).sum()
+    fraction = rounded.item() / weight.numel()
+    if fraction > _RESCALE_ROUNDED_WARN:
+        logger.warning_once(
+            "Per-channel rescale of MXFP8 experts rounded %.2e of the values "
+            "(the e4m3 subnormals); this checkpoint's block scales spread "
+            "wider than Inkling-2-Small's.",
+            fraction,
+        )
+    kernel_weight = fresh_buffer(torch.cat(chunks).transpose(1, 2).contiguous())
+    kernel_scale = e8m0_to_fp32_bits(top).transpose(1, 2).contiguous()
     return kernel_weight, fresh_buffer(kernel_scale.unsqueeze(2))

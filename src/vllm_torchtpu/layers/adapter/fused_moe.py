@@ -261,6 +261,7 @@ def _build_fused_moe_custom_op(
     use_ep: bool,
     skip_padded_tokens: bool,
     rhs_quant_dtype=None,
+    quantize_activations: bool = True,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     ring_replicas: tuple[int, int] | None = None,
@@ -288,6 +289,7 @@ def _build_fused_moe_custom_op(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
         skip_padded_tokens=skip_padded_tokens,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
@@ -318,6 +320,7 @@ def _get_fused_moe_custom_op(
     activation: str,
     use_ep: bool,
     rhs_quant_dtype=None,
+    quantize_activations: bool = True,
     skip_padded_tokens: bool,
     has_row_info: bool,
     topk_weights_float32: bool = False,
@@ -332,6 +335,7 @@ def _get_fused_moe_custom_op(
         activation,
         use_ep,
         rhs_quant_dtype,
+        quantize_activations,
         skip_padded_tokens,
         topk_weights_float32,
         has_row_info,
@@ -346,6 +350,7 @@ def _get_fused_moe_custom_op(
             activation=activation,
             use_ep=use_ep,
             rhs_quant_dtype=rhs_quant_dtype,
+            quantize_activations=quantize_activations,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             return_rows=return_rows,
@@ -362,6 +367,7 @@ def prebuild_fused_moe_kernel(
     activation: str,
     use_ep: bool,
     rhs_quant_dtype=None,
+    quantize_activations: bool = True,
     skip_padded_tokens: bool | None = None,
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
@@ -382,6 +388,7 @@ def prebuild_fused_moe_kernel(
         activation=activation,
         use_ep=use_ep,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
         skip_padded_tokens=skip_padded_tokens,
         has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
@@ -398,10 +405,11 @@ def get_fused_moe_from_scores_op(
     activation: str,
     ring_replicas: tuple[int, int],
     combined: bool = True,
+    quantize_activations: bool = True,
 ) -> Callable:
     """The custom op of ``fused_moe_gmm_from_scores``; call it once outside
     compile-time tracing first, as ``prebuild_fused_moe_kernel``."""
-    key = (topk, scale, activation, ring_replicas, combined)
+    key = (topk, scale, activation, ring_replicas, combined, quantize_activations)
     op = _fused_moe_from_scores_ops.get(key)
     if op is None:
         op = pallas.jax_op(
@@ -414,6 +422,7 @@ def get_fused_moe_from_scores_op(
                 scale=scale,
                 activation=activation,
                 ring_replicas=ring_replicas,
+                quantize_activations=quantize_activations,
             ),
         )
 
@@ -449,6 +458,7 @@ def fused_moe_gmm_from_scores(
     activation: str,
     ring_replicas: tuple[int, int],
     combined: bool = True,
+    quantize_activations: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``fused_moe_gmm`` of a ring-replicated EP decode call routed inside its
     routing kernel: the routes are the top ``topk`` of ``choice`` with
@@ -468,6 +478,7 @@ def fused_moe_gmm_from_scores(
         activation=activation,
         ring_replicas=ring_replicas,
         combined=combined,
+        quantize_activations=quantize_activations,
     )
     return op(
         hidden_states,
@@ -498,6 +509,7 @@ def fused_moe_gmm(
     topk: int,
     activation: str,
     rhs_quant_dtype=None,
+    quantize_activations: bool = True,
     skip_padded_tokens: bool | None = None,
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
@@ -526,7 +538,8 @@ def fused_moe_gmm(
 
     ``ring_replicas`` places routes over ring-replicated experts, and
     ``rows_packed`` takes int32 ``hidden_states`` holding bf16 rows packed as
-    column halves (see ``fused_moe_gmm.fused_moe_func``).
+    column halves, and ``quantize_activations=False`` serves the weights
+    W8A16 (see ``fused_moe_gmm.fused_moe_func``).
     """
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -536,6 +549,7 @@ def fused_moe_gmm(
         activation=activation,
         use_ep=use_ep,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
         skip_padded_tokens=skip_padded_tokens,
         has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,

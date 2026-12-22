@@ -838,6 +838,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
     # Only the fused_moe_gmm path places routes over replicas: such a subclass
     # must arm none of the other apply_monolithic paths, which remap linearly.
     ring_replicas: tuple[int, int] | None = None
+    # False: the GMMs keep bf16 activations (W8A16), for a subclass that loads
+    # its weights with one scale per output channel. Only the fused_moe_gmm
+    # path serves it.
+    quantize_activations: bool = True
 
     def __init__(
         self,
@@ -1421,6 +1425,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         }
         if self.ring_replicas is not None:
             kwargs["ring_replicas"] = self.ring_replicas
+        if not self.quantize_activations:
+            kwargs["quantize_activations"] = False
         if rows_packed:
             if not self.takes_packed_rows(layer):
                 raise ValueError("Packed rows on a layer that does not take them")
@@ -1429,6 +1435,11 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             kwargs["row_info"] = row_info
             kwargs["skip_padded_tokens"] = True
         if owns_collectives:
+            if not self.quantize_activations:
+                raise NotImplementedError(
+                    "W8A16 experts run on fused_moe_gmm, not on the pipelined "
+                    "collective path."
+                )
             return pipelined_fused_moe_gmm(
                 **kwargs,
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,

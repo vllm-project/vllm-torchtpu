@@ -55,8 +55,9 @@ The checkpoint's `config.json` declares an `fp8` stub; its real precisions are
 in `hf_quant_config.json` (`quant_method: inkling2`), which
 `TPUInkling2Config` loads and serves as `inkling2`. Do not pass
 `--quantization`. Every routed expert is MXFP8 and runs W8A16 on the FP8 GMM
-path with the checkpoint's values; every other weight is bf16 (the router
-bias and attention-residual queries fp32).
+path, its values rescaled at load to one scale per output channel (exact but
+for values that land among the e4m3 subnormals); every other weight is bf16
+(the router bias and attention-residual queries fp32).
 
 The fp8 KV cache is the serving standard this plan is measured under. With one
 KV head per rank the backend pads K and V to the e4m3 packing, so a page holds

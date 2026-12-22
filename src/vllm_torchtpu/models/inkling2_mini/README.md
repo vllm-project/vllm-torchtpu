@@ -48,7 +48,8 @@ LoRA, pipeline or context parallelism, prompt embeddings, EPLB.
   inkling2_loop` / `inkling2_loop_text`), registered by
   `models/vllm.register_models()`.
 - `quant.py`: the checkpoint format: bf16 linears, NVFP4 experts on the TPU
-  NVFP4 GMM method, MXFP8 experts on the FP8 GMM path (exact).
+  NVFP4 GMM method, MXFP8 experts on the FP8 GMM path (W8A16, one scale per
+  output channel: exact but for values rescaled into the e4m3 subnormals).
 - `model.py`: the looped decoder (block attention residuals, loop messages,
   rel-bias + sink attention, short convs, sigmoid-routed MoE with the
   softcapped SwiGLU), the per-visit cache owners and the checkpoint loader;

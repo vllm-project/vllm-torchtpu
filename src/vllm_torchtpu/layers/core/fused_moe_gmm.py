@@ -274,10 +274,12 @@ def gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
+    quantize_activations=True,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
-    # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act.
+    # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act
+    # unless the model serves them W8A16 (``quantize_activations=False``).
     is_fp4_weight = (
         jnp.issubdtype(rhs.dtype, jnp.floating)
         and jax.dtypes.itemsize_bits(rhs.dtype) == 4
@@ -292,7 +294,7 @@ def gmm_wrapper(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
-        maybe_quantize_lhs=not is_fp4_weight,
+        maybe_quantize_lhs=quantize_activations and not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
     )
 
@@ -585,6 +587,7 @@ def _routed_gmm(
     *,
     activation: str,
     rhs_quant_dtype: jnp.dtype | None,
+    quantize_activations: bool = True,
 ) -> jax.Array:
     """Both grouped GEMMs over the expert-sorted rows ``x``; rows past the
     groups are left unwritten."""
@@ -599,6 +602,7 @@ def _routed_gmm(
         zero_initialize=False,
         fuse_act=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
     )
     packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
     gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
@@ -612,6 +616,7 @@ def _routed_gmm(
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
     )
 
 
@@ -636,6 +641,7 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    quantize_activations: bool = True,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -656,6 +662,7 @@ def moe_gmm(
         group_sizes,
         activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
     )
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
@@ -800,6 +807,7 @@ def moe_gmm_rows(
     num_tokens: int,
     topk: int,
     rhs_quant_dtype: jnp.dtype | None = None,
+    quantize_activations: bool = True,
 ) -> jax.Array:
     """Run grouped GEMM and return one row per token and selected expert.
 
@@ -820,6 +828,7 @@ def moe_gmm_rows(
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
     )
     gate, up = jnp.split(gate_up, 2, axis=-1)
     activated = (jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)).astype(
@@ -835,6 +844,7 @@ def moe_gmm_rows(
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
     )
     rows = jnp.where(valid_mask_flat[:, None], rows[argsort_revert_indices], 0)
     return rows.reshape(num_tokens, topk, rows.shape[-1])
@@ -879,6 +889,7 @@ def _ring_onehot_moe(
     hidden_size: int,
     activation: str,
     rhs_quant_dtype,
+    quantize_activations: bool = True,
     combined: bool = True,
 ) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
     """The GMMs and combine of the decode one-hot ring path, from the routing
@@ -897,6 +908,7 @@ def _ring_onehot_moe(
         group_sizes,
         activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
     )
     if not combined:
         if gmm2_res.shape[1] != hidden_size:
@@ -929,6 +941,7 @@ def _fused_moe_from_scores(
     activation: str,
     ring_replicas: tuple[int, int],
     rhs_quant_dtype: jnp.dtype | None,
+    quantize_activations: bool,
     combined: bool,
 ) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
     """``fused_moe_func``'s decode one-hot ring path on the bias-corrected
@@ -975,13 +988,21 @@ def _fused_moe_from_scores(
         hidden_size=hidden_size,
         activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
         combined=combined,
     )
 
 
 @functools.partial(
     jax.jit,
-    static_argnames=("topk", "scale", "activation", "rhs_quant_dtype", "ring_replicas"),
+    static_argnames=(
+        "topk",
+        "scale",
+        "activation",
+        "rhs_quant_dtype",
+        "quantize_activations",
+        "ring_replicas",
+    ),
 )
 def fused_moe_from_scores_func(
     hidden_states: jax.Array,
@@ -1001,6 +1022,7 @@ def fused_moe_from_scores_func(
     activation: str,
     ring_replicas: tuple[int, int],
     rhs_quant_dtype: jnp.dtype | None = None,
+    quantize_activations: bool = True,
 ) -> jax.Array:
     """``_fused_moe_from_scores``, combined: this rank's partial MoE output."""
     return _fused_moe_from_scores(
@@ -1020,13 +1042,21 @@ def fused_moe_from_scores_func(
         activation=activation,
         ring_replicas=ring_replicas,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
         combined=True,
     )
 
 
 @functools.partial(
     jax.jit,
-    static_argnames=("topk", "scale", "activation", "rhs_quant_dtype", "ring_replicas"),
+    static_argnames=(
+        "topk",
+        "scale",
+        "activation",
+        "rhs_quant_dtype",
+        "quantize_activations",
+        "ring_replicas",
+    ),
 )
 def fused_moe_from_scores_uncombined_func(
     hidden_states: jax.Array,
@@ -1046,6 +1076,7 @@ def fused_moe_from_scores_uncombined_func(
     activation: str,
     ring_replicas: tuple[int, int],
     rhs_quant_dtype: jnp.dtype | None = None,
+    quantize_activations: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``_fused_moe_from_scores`` left uncombined: the combine's operands
     ``(combine, computed, rows)``."""
@@ -1066,6 +1097,7 @@ def fused_moe_from_scores_uncombined_func(
         activation=activation,
         ring_replicas=ring_replicas,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
         combined=False,
     )
 
@@ -1079,6 +1111,7 @@ def fused_moe_from_scores_uncombined_func(
         "use_sparse_core",
         "onehot_moe_permute_threshold",
         "rhs_quant_dtype",
+        "quantize_activations",
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
@@ -1104,6 +1137,7 @@ def fused_moe_func(
     use_sparse_core: bool = True,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    quantize_activations: bool = True,
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
@@ -1128,6 +1162,11 @@ def fused_moe_func(
     weights. Currently, only INT4 logical weights packed inside INT32 or UINT32 carrier
     containers are supported. Weights must be packed along the contracting dimension
     (K-axis) in LSB-first order.
+
+    ``quantize_activations=False`` keeps the GMMs' activations bf16 against
+    quantized weights (W8A16): with one scale per output channel (a single
+    scale block over K), the MXU contracts bf16 rows with the fp8 weights and
+    the scale multiplies the FP32 result.
 
     With ``return_rows``, the result is the unweighted expert rows
     [num_tokens, topk, hidden] (see ``moe_gmm_rows``) instead of their
@@ -1243,6 +1282,7 @@ def fused_moe_func(
             hidden_size=hidden_size,
             activation=activation,
             rhs_quant_dtype=rhs_quant_dtype,
+            quantize_activations=quantize_activations,
         )
     if use_ep and experts_start is not None:
         if ring_replicas is None:
@@ -1271,6 +1311,7 @@ def fused_moe_func(
     if (
         row_info is None
         and not return_rows
+        and quantize_activations
         and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD
         and can_use_dense_expert(
             hidden_states,
@@ -1327,6 +1368,7 @@ def fused_moe_func(
             num_tokens=num_tokens,
             topk=topk,
             rhs_quant_dtype=rhs_quant_dtype,
+            quantize_activations=quantize_activations,
         )
         return rows[..., :hidden_size]
     x = moe_gmm(
@@ -1349,5 +1391,6 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
     )
     return x[:num_tokens, :hidden_size]
