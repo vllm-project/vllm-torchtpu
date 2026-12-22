@@ -223,6 +223,7 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `VLLM_TPU_SD_SHM_BITMASK` | `False` | Transport structured-output grammar bitmasks from `EngineCore` to local `MultiprocExecutor` workers via a zero-copy POSIX `/dev/shm` ring buffer instead of copying the full bitmask through `shm_broadcast`. Opt-in (disabled by default); set to `1` to enable. |
+| `VLLM_TPU_SD_BATCH_MATCHER` | `False` | Use chunked `xgrammar.BatchGrammarMatcher(max_threads=1)` bitmask filling and cached `stop_token_ids` termination checks in `EngineCore`. Opt-in (disabled by default); set to `1` to enable. |
 
 ### Vocab-parallel sampling
 
