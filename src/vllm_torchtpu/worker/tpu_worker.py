@@ -557,16 +557,6 @@ class TPUWorker(WorkerBase):
             tpu_device_local_world = binding.slice_local_world_size
             local_rank_for_init = binding.init_local_rank
             dist_world_size = binding.world_size
-            # Each DP EngineCore spawns workers under its own ppid, so an
-            # inherited TORCH_TPU_DEVICES_PER_HOST causes TorchTPU's ppid-keyed
-            # node-local store to wait for ranks belonging to other EngineCores.
-            dropped_dph = os.environ.pop("TORCH_TPU_DEVICES_PER_HOST", None)
-            if dropped_dph is not None:
-                logger.info_once(
-                    "Cleared inherited TORCH_TPU_DEVICES_PER_HOST=%s for "
-                    "multi-DP worker.",
-                    dropped_dph,
-                )
             logger.info(
                 "TPU DP worker: dp_size=%d dp_rank=%d per_engine_world=%d "
                 "self.rank=%d self.local_rank=%d -> tpu_rank=%d "

@@ -2669,13 +2669,12 @@ def _run_spawn_probes():
     [
         "external_launcher_full_host_dp",
         "external_launcher_partial_host",
-        "ep_dp",
     ],
 )
-def test_init_device_external_launcher_and_dp_devices_per_host(monkeypatch, mode):
+def test_init_device_external_launcher_devices_per_host(monkeypatch, mode):
     """Verify external_launcher init_device branch: conditional
     TORCH_TPU_DEVICES_PER_HOST cleanup, data_parallel_rank_local alignment,
-    single-path TPU_VISIBLE_DEVICE_PATHS preservation, and EP DP cleanup."""
+    and single-path TPU_VISIBLE_DEVICE_PATHS preservation."""
     _unset_init_device_env(monkeypatch)
     monkeypatch.setenv("TORCH_TPU_DEVICES_PER_HOST", "8")
     monkeypatch.setenv(
@@ -2728,25 +2727,7 @@ def test_init_device_external_launcher_and_dp_devices_per_host(monkeypatch, mode
         expect_paths = None
         expected_dp_rank_local = None
     else:
-        monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", _POD_DEVICE_PATHS)
-        pc = ParallelConfig(
-            tensor_parallel_size=4,
-            data_parallel_size=2,
-            data_parallel_size_local=2,
-            enable_expert_parallel=True,
-            numa_bind=False,
-        )
-        pc.data_parallel_index = 1
-        monkeypatch.setenv("TORCH_TPU_DP_MASTER_PORT", "29600")
-        worker.rank = 0
-        worker.local_rank = 0
-        worker.distributed_init_method = "tcp://127.0.0.1:29500"
-        expected_env_rank, expected_env_world = "4", "8"
-        expected_init_rank, expected_init_world = 0, 4
-        expected_init_method = "tcp://127.0.0.1:29500"
-        expect_dph_kept = False
-        expect_paths = None
-        expected_dp_rank_local = 1
+        raise AssertionError(f"Unhandled mode {mode}")
 
     worker.parallel_config = pc
 
