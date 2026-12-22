@@ -90,10 +90,14 @@
 
 # Existing model directories (mamba keeps prior umbrella owners)
 /src/vllm_torchtpu/models/bailing_moe_v3/ @sixiang-google @guowei-dev @qizzzh @Nanfang-Li
+# TODO(Nanfang-Li): Replace this per-file rule with directory ownership when
+# the Bailing tests move to /tests/models/bailing_moe_v3/.
 /tests/models/test_bailing_moe_v3.py @sixiang-google @guowei-dev @qizzzh @Nanfang-Li
 /src/vllm_torchtpu/models/mamba/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
 /tests/models/mamba/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
 /src/vllm_torchtpu/models/vllm/kimi_k3/ @yiw-wang @qizzzh @Nanfang-Li @QiliangCui
+# TODO(Nanfang-Li): Remove this per-file rule when the Kimi test moves to
+# /tests/models/kimi_k3/, which already has directory owners.
 /tests/models/vllm/test_kimi_k3.py @yiw-wang @qizzzh @Nanfang-Li @QiliangCui
 
 # Kernels: Umbrella Fallback
