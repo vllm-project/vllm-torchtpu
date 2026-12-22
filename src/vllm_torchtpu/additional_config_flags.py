@@ -65,6 +65,17 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
+# Opt-in shared-stop-set min_tokens mask fused into
+# spec_bonus_and_target_argmax_masked via a 1D [vocab] boolean mask built from
+# STOP_IDS_WIDTH scalar comparisons instead of scattering into a flattened
+# [rows * vocab] copy. Off by default (per R-6.2 tradeoff) so servers that do
+# not use min_tokens skip compiling one extra spec_bonus_and_target_argmax_masked
+# graph per verify bucket during _precompile_rejection_sampler; falls back to
+# apply_stop_table for heterogeneous, wide (> 8), or structured-output restore
+# stop tables. Kept in the compile cache key because it compiles
+# spec_bonus_and_target_argmax_masked.
+MIN_TOKENS_SHARED_STOP_WHERE_KEY = "tpu_min_tokens_shared_stop_where"
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",
