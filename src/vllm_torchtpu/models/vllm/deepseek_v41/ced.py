@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -51,12 +51,6 @@ class DecoderReplayPlan:
     is_identity: bool = False
 
 
-def _as_int_sequence(values: Sequence[int] | torch.Tensor) -> Sequence[int]:
-    if isinstance(values, torch.Tensor):
-        return values.tolist()
-    return values
-
-
 def plan_decoder_replay(
     metadata: Any,
     window: int,
@@ -68,16 +62,11 @@ def plan_decoder_replay(
     if host_schedule is None:
         return None
 
-    query_bounds = _as_int_sequence(host_schedule.query_start_loc)
-    seq_lengths = _as_int_sequence(host_schedule.seq_lens)
-    prompt_lengths = _as_int_sequence(host_schedule.prompt_lens)
-    sched_replay_starts = host_schedule.replay_starts
+    query_bounds = host_schedule.query_start_loc
+    seq_lengths = host_schedule.seq_lens
+    prompt_lengths = host_schedule.prompt_lens
+    replay_hits = host_schedule.replay_starts
     num_reqs = len(seq_lengths)
-    replay_hits = (
-        (0,) * num_reqs
-        if sched_replay_starts is None
-        else _as_int_sequence(sched_replay_starts)
-    )
     invalid_lengths = (
         len(query_bounds),
         len(prompt_lengths),
@@ -89,7 +78,12 @@ def plan_decoder_replay(
         or query_bounds[0] != 0
         or query_bounds[-1] > num_tokens
     ):
-        raise ValueError("Invalid decoder replay scheduling metadata")
+        raise ValueError(
+            "Invalid decoder replay scheduling metadata: "
+            f"window={window}, num_tokens={num_tokens}, num_reqs={num_reqs}, "
+            f"query_bounds={query_bounds}, prompt_len_count={len(prompt_lengths)}, "
+            f"replay_hit_count={len(replay_hits)}"
+        )
 
     ced_replay_starts: list[int] = []
     kept_indices: list[int] = []
@@ -102,7 +96,10 @@ def plan_decoder_replay(
         replay_hits,
     ):
         if end < start or seq_len < end - start or prompt_len < 0:
-            raise ValueError("Invalid scheduled query or prompt length")
+            raise ValueError(
+                "Invalid scheduled query or prompt length: "
+                f"start={start}, end={end}, seq_len={seq_len}, prompt_len={prompt_len}"
+            )
         prompt_tail_start = prompt_len - window if prompt_len > window else 0
         # `BoundedReplayTracker.update` records `hit_start` from
         # `new_req.replay_start` (prefix-hit token count minus `window` on warm
@@ -171,11 +168,7 @@ def sync_decoder_replay_plan(
     if plan.padded_num_tokens == target_tokens:
         return plan
     host_schedule = metadata.host_schedule
-    query_bounds = (
-        None
-        if host_schedule is None
-        else _as_int_sequence(host_schedule.query_start_loc)
-    )
+    query_bounds = None if host_schedule is None else host_schedule.query_start_loc
     kept_count = len(plan.indices)
     is_identity = (
         kept_count > 0

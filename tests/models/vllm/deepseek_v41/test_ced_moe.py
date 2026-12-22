@@ -16,11 +16,12 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 import torch
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
@@ -73,7 +74,7 @@ def test_should_validate_prefix_replay_flags_and_decoder_replay_metadata() -> No
             query_start_loc=(0, 10),
             seq_lens=(4,),
             prompt_lens=(4,),
-            replay_starts=cast(Any, None),
+            replay_starts=(0,),
         )
     )
     with pytest.raises(ValueError, match="Invalid decoder replay scheduling"):
@@ -95,18 +96,41 @@ def test_should_sync_dp_replay_plans_and_scatter_any_rank_without_conflicts(
 ) -> None:
     meta = SimpleNamespace(
         host_schedule=HostScheduleSnapshot(
-            query_start_loc=cast(Any, torch.tensor([0, 6, 7], dtype=torch.int32)),
-            seq_lens=cast(Any, torch.tensor([6, 10], dtype=torch.int32)),
-            prompt_lens=cast(Any, torch.tensor([6, 9], dtype=torch.int32)),
-            replay_starts=cast(Any, None),
+            query_start_loc=(0, 6, 7),
+            seq_lens=(6, 10),
+            prompt_lens=(6, 9),
+            replay_starts=(0, 0),
         ),
         seq_lens=torch.tensor([6, 10], dtype=torch.int32),
     )
     plan = ced_mod.plan_decoder_replay(
         meta, window=4, num_tokens=8, compile_sizes=[4, 8]
     )
-    assert plan is not None and plan.indices == (2, 3, 4, 5, 6)
+    assert plan is not None
+    assert plan.indices == (2, 3, 4, 5, 6)
+    assert plan.query_start_loc == (0, 4, 5)
+    assert plan.ced_replay_starts == (2, 5)
     assert plan.padded_num_tokens == 8 and not plan.is_identity
+
+    # Padded inactive request slots (trailing zeros) + straddling second prefill
+    # chunk (`chunk_start_pos=6 > 0` straddling `ced_replay_start=8`).
+    meta_straddle_padded = SimpleNamespace(
+        host_schedule=HostScheduleSnapshot(
+            query_start_loc=(0, 6, 6, 6),
+            seq_lens=(12, 0, 0),
+            prompt_lens=(12, 0, 0),
+            replay_starts=(0, 0, 0),
+        ),
+        seq_lens=torch.tensor([12, 0, 0], dtype=torch.int32),
+    )
+    plan_straddle = ced_mod.plan_decoder_replay(
+        meta_straddle_padded, window=4, num_tokens=8, compile_sizes=[4, 8]
+    )
+    assert plan_straddle is not None
+    assert plan_straddle.indices == (2, 3, 4, 5)
+    assert plan_straddle.query_start_loc == (0, 4, 4, 4)
+    assert plan_straddle.ced_replay_starts == (8, 0, 0)
+    assert plan_straddle.padded_num_tokens == 4 and not plan_straddle.is_identity
 
     meta_hit = SimpleNamespace(
         host_schedule=HostScheduleSnapshot(
@@ -122,8 +146,9 @@ def test_should_sync_dp_replay_plans_and_scatter_any_rank_without_conflicts(
     )
     assert plan_hit is not None
     assert plan_hit.ced_replay_starts == (4,)
+    assert plan_hit.query_start_loc == (0, 2)
     assert plan_hit.indices == (4, 5)
-    assert plan_hit.padded_num_tokens == 2
+    assert plan_hit.padded_num_tokens == 2 and not plan_hit.is_identity
 
     meta_skip = SimpleNamespace(
         host_schedule=HostScheduleSnapshot(
@@ -137,7 +162,10 @@ def test_should_sync_dp_replay_plans_and_scatter_any_rank_without_conflicts(
         meta_skip, window=4, num_tokens=8, compile_sizes=[4, 8]
     )
     assert plan_skip is not None
-    assert plan_skip.indices == () and plan_skip.padded_num_tokens == 0
+    assert plan_skip.indices == ()
+    assert plan_skip.query_start_loc == (0, 0)
+    assert plan_skip.ced_replay_starts == (16,)
+    assert plan_skip.padded_num_tokens == 0 and not plan_skip.is_identity
 
     meta_id = SimpleNamespace(
         host_schedule=HostScheduleSnapshot(
@@ -148,7 +176,20 @@ def test_should_sync_dp_replay_plans_and_scatter_any_rank_without_conflicts(
         )
     )
     plan_id = ced_mod.plan_decoder_replay(meta_id, 4, 4, [4])
-    assert plan_id is not None and plan_id.is_identity
+    assert plan_id is not None
+    assert plan_id.indices == (0, 1, 2, 3)
+    assert plan_id.query_start_loc == (0, 4)
+    assert plan_id.ced_replay_starts == (0,)
+    assert plan_id.padded_num_tokens == 4 and plan_id.is_identity
+
+    # All tokens kept, narrowed to smaller bucket (4 < 8) -> is_identity=False
+    # until DP sync upgrades target_tokens back to num_tokens (8).
+    plan_narrow_all = ced_mod.plan_decoder_replay(meta_id, 4, 8, [4, 8])
+    assert plan_narrow_all is not None
+    assert plan_narrow_all.indices == (0, 1, 2, 3)
+    assert plan_narrow_all.query_start_loc == (0, 4)
+    assert plan_narrow_all.ced_replay_starts == (0,)
+    assert plan_narrow_all.padded_num_tokens == 4 and not plan_narrow_all.is_identity
 
     assert ced_mod.sync_decoder_replay_plan(plan, meta, 8, None) is plan
 
@@ -166,16 +207,38 @@ def test_should_sync_dp_replay_plans_and_scatter_any_rank_without_conflicts(
 
     peer_state = [1, 8]
     s_upgraded = ced_mod.sync_decoder_replay_plan(plan_hit, meta_hit, 8, object())
-    assert s_upgraded is not None and s_upgraded.padded_num_tokens == 8
+    assert s_upgraded == DecoderReplayPlan(
+        indices=(4, 5),
+        query_start_loc=(0, 2),
+        ced_replay_starts=(4,),
+        padded_num_tokens=8,
+        is_identity=False,
+    )
+    s_id_upgraded = ced_mod.sync_decoder_replay_plan(
+        plan_narrow_all, meta_id, 8, object()
+    )
+    assert s_id_upgraded == DecoderReplayPlan(
+        indices=(0, 1, 2, 3),
+        query_start_loc=(0, 4),
+        ced_replay_starts=(0,),
+        padded_num_tokens=8,
+        is_identity=True,
+    )
     s_none = ced_mod.sync_decoder_replay_plan(None, meta, 8, object())
-    assert isinstance(s_none, DecoderReplayPlan) and s_none.padded_num_tokens == 8
+    assert s_none == DecoderReplayPlan(
+        indices=(),
+        query_start_loc=(0, 0, 0),
+        ced_replay_starts=(0, 0),
+        padded_num_tokens=8,
+        is_identity=False,
+    )
 
     peer_state = [1, 4]
     assert ced_mod.sync_decoder_replay_plan(plan, meta, 8, object()) is plan
 
     peer_state = [0, 0]
     assert ced_mod.sync_decoder_replay_plan(None, meta, 8, object()) is None
-    assert reduce_calls == [ced_mod.dist.ReduceOp.MAX] * 4
+    assert reduce_calls == [ced_mod.dist.ReduceOp.MAX] * 5
 
     inv = build_decoder_inverse_rows((1, 3), padded=4, total=5, device="cpu")
     assert inv.tolist() == [4, 0, 4, 1, 4]
@@ -291,8 +354,16 @@ def test_should_build_self_contained_v41_moe_and_delegate_gate_to_runner(
     assert m_draft.reduce_results is False
     assert m_draft.experts.moe_config.skip_final_all_reduce is True
     assert m_draft.n_routed_experts == 4
+    assert m_draft.experts.moe_config.experts_per_token == 2
     assert m_draft.gate.e_score_correction_bias is not None
     assert m_draft.shared_experts is not None
+    assert isinstance(m_draft.shared_experts.act_fn, SiluAndMulWithClamp)
+    # Verify SwiGLU clamping at swiglu_limit=7.0: silu(100) * 100 would far
+    # exceed 7.0 * 7.0 without clamp.
+    clamped_act = m_draft.shared_experts.act_fn(
+        torch.tensor([[100.0, 100.0]], dtype=torch.float32)
+    )
+    assert clamped_act.item() <= 7.0 * 7.0 + 1e-4
     shared_out = m_draft.shared_experts(torch.ones((2, 16), dtype=torch.float32))
     assert shared_out.shape == (2, 16)
 
@@ -301,6 +372,8 @@ def test_should_build_self_contained_v41_moe_and_delegate_gate_to_runner(
     with set_current_vllm_config(shared_plain_vcfg):
         m_shared = DeepseekV41MoE(shared_plain_vcfg, prefix="layers.2.ffn")
     assert m_shared.shared_experts is not None
+    assert m_shared.experts.moe_config.experts_per_token == 1
+    assert type(m_shared.shared_experts.act_fn) is SiluAndMul
     assert m_shared.gate.e_score_correction_bias is None
     assert m_shared.shared_experts(torch.ones((2, 16), dtype=torch.float32)).shape == (
         2,
@@ -366,6 +439,8 @@ def test_tpu_should_scatter_decoder_outputs_on_tpu() -> None:
     assert torch.allclose(out[1], narrow[0].cpu())
     assert torch.allclose(out[3], narrow[1].cpu())
     assert torch.all(out[0] == 0)
+    assert torch.all(out[2] == 0)
+    assert torch.all(out[4] == 0)
 
     def _compile_scatter(x: torch.Tensor) -> torch.Tensor:
         return ced_mod.scatter_decoder_outputs(x, inv)

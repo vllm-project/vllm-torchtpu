@@ -31,6 +31,8 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.utils import extract_layer_index
 
 
+# Self-contained shared MLP so `deepseek_v41` stays independent as a standalone
+# model package without coupling to legacy model packages.
 class _DeepseekV41SharedMLP(nn.Module):
     def __init__(
         self,
@@ -95,6 +97,8 @@ class DeepseekV41MoE(nn.Module):
         self.prefix = prefix
         self.tp_size = get_tensor_model_parallel_world_size()
         self.reduce_results = reduce_results
+        # Attributes inspected by upstream DeepSeek-V4.1 model and weight-loader
+        # hooks to confirm the non-mega-MoE, zero-redundant-expert path.
         self.use_native_mega_moe: bool = False
         self.n_redundant_experts: int = 0
 
