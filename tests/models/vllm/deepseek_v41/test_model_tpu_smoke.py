@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU smoke test for the model.py-owned compute of DeepSeek-V4.1 (local, not upstream).
+"""TPU smoke test for the compute that DeepSeek-V4.1 ``model.py`` owns.
 
 Compiles the delayed-mHC layer loop of ``DeepseekV41Model`` for a real TPU with
 the Pallas mHC post op, and compares it with the CPU eager reference. Attention
@@ -62,13 +62,11 @@ def _load_test_model_helpers() -> Any:
     return module
 
 
-def _report(label: str, tpu_out: torch.Tensor, cpu_ref: torch.Tensor) -> None:
+def _assert_matches(label: str, tpu_out: torch.Tensor, cpu_ref: torch.Tensor) -> None:
     got = tpu_out.detach().float().cpu()
     ref = cpu_ref.detach().float()
     assert got.shape == ref.shape, (label, got.shape, ref.shape)
     assert torch.isfinite(got).all(), label
-    max_abs = (got - ref).abs().max().item()
-    print(f"[tpu-smoke] {label}: shape={tuple(got.shape)} max_abs_diff={max_abs:.3e}")
     torch.testing.assert_close(got, ref, atol=_ATOL, rtol=_RTOL, msg=label)
 
 
@@ -133,14 +131,14 @@ def test_tpu_delayed_mhc_stages_match_cpu_reference(
         full, full_aux = _split(compiled_full(ids_d, pos_d, None, None, None, None))
 
     assert hidden.device.type == "tpu" and dec.device.type == "tpu"
-    _report("encoder.hidden", hidden, ref_hidden)
-    _report("encoder.pre_mix", pre_mix, ref_pre_mix)
-    _report("decoder.out", dec, ref_dec)
-    _report("full.out", full, ref_full)
+    _assert_matches("encoder.hidden", hidden, ref_hidden)
+    _assert_matches("encoder.pre_mix", pre_mix, ref_pre_mix)
+    _assert_matches("decoder.out", dec, ref_dec)
+    _assert_matches("full.out", full, ref_full)
     assert len(enc_aux) == len(ref_enc_aux)
     assert len(dec_aux) == len(ref_dec_aux)
     assert len(full_aux) == len(ref_full_aux) == len(aux_layers)
     for idx, (got, ref) in enumerate(zip(dec_aux, ref_dec_aux, strict=True)):
-        _report(f"decoder.aux[{idx}]", got, ref)
+        _assert_matches(f"decoder.aux[{idx}]", got, ref)
     for idx, (got, ref) in enumerate(zip(full_aux, ref_full_aux, strict=True)):
-        _report(f"full.aux[{idx}]", got, ref)
+        _assert_matches(f"full.aux[{idx}]", got, ref)
