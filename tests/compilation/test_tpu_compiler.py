@@ -1229,7 +1229,9 @@ def test_save_and_replay_evict_artifact_page_cache(tmp_path, monkeypatch):
     events.clear()
     monkeypatch.setattr(envs, "TPU_PRECOMPILE_PEER_REPLAY", True)
     monkeypatch.setattr(
-        adaptor, "_run_backend", lambda g, inp: (lambda *a: "live", "entry-2")
+        adaptor,
+        "_run_backend",
+        lambda g, inp, size=None: (lambda *a: "live", "entry-2"),
     )
     fn, saved, had_entry = adaptor._compile_and_save(
         key="k",
