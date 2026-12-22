@@ -33,15 +33,12 @@ DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 def _select_tile_n(num_tokens: int, *, cap: int, align_sublane: bool) -> int:
     """Pick token tile size dividing ``num_tokens`` (at most ``cap``).
 
-    For 2D inputs, dim 0 is the sublane-tiled axis so multi-tile slicing
-    requires ``tile_n`` to be a multiple of ``SUBLANE`` (8).
+    For 2D multi-head inputs, dim 0 is the sublane-tiled axis so multi-tile
+    slicing requires ``tile_n`` to be a multiple of ``SUBLANE`` (8). Callers
+    fall back to the 3D path when ``num_tokens > cap`` is not divisible by 8.
     """
     if align_sublane and num_tokens > cap:
-        if num_tokens % SUBLANE != 0:
-            raise ValueError(
-                f"2D input with num_tokens={num_tokens} > {cap} must be "
-                f"divisible by {SUBLANE}"
-            )
+        assert num_tokens % SUBLANE == 0
         return largest_divisor(num_tokens // SUBLANE, cap=cap // SUBLANE) * SUBLANE
     return largest_divisor(num_tokens, cap=cap)
 
@@ -127,7 +124,8 @@ def _rope_body(
     inverse: bool,
     out_dtype: jnp.dtype,
     quant_dtype: jax.typing.DTypeLike | None,
-    head_dim: int | None = None,
+    head_dim: int,
+    reshape_heads: bool = False,
 ) -> None:
     """Process one ``(tile_n, [num_heads,] LANE)`` chunk.
 
@@ -136,8 +134,7 @@ def _rope_body(
     ``(q_ref, scale_ref)`` outputs instead.
     """
     x = x_ref[...].astype(jnp.float32)
-    if x.ndim == 2 and quant_dtype is not None and out_refs[0].ndim == 3:
-        assert head_dim is not None
+    if reshape_heads:
         x = x.reshape(x.shape[0], -1, head_dim)
     cos, sin = _cos_sin_lanes(cos_sin_ref[...], rotary_dim=rotary_dim, inverse=inverse)
     if x.ndim == 3:  # [tokens, heads, lanes]: cos/sin are per token
@@ -180,6 +177,7 @@ def _kernel(
     out_dtype: jnp.dtype,
     cos_sin_dtype: jnp.dtype,
     quant_dtype: jax.typing.DTypeLike | None,
+    reshape_heads: bool = False,
 ) -> None:
     def in_index_map(i):
         if len(in_block_shape) == 3:
@@ -241,6 +239,7 @@ def _kernel(
             out_dtype=out_dtype,
             quant_dtype=quant_dtype,
             head_dim=head_dim,
+            reshape_heads=reshape_heads,
         ),
         grid=(num_tiles,),
         in_specs=[in_spec, cos_sin_spec],
@@ -270,7 +269,7 @@ def _qnorm_rope_body(
     inverse: bool,
     out_dtype: jnp.dtype,
 ) -> None:
-    """Process one token block: per-head RMSNorm over head_dim then RoPE."""
+    """Process one token block: per-head RMSNorm (no weight) over head_dim then RoPE."""
     x = x_ref[...]
     if x.ndim == 2:
         x = x.reshape(x.shape[0], -1, head_dim)
@@ -407,7 +406,19 @@ def _rope_call(
 
     num_tokens = x.shape[0]
     rotary_dim = cos_sin.shape[1]
-    tile_n = _select_tile_n(num_tokens, cap=128, align_sublane=(x.ndim == 2))
+
+    # Fall back to the 3D path when a 2D multi-head input has num_tokens > 128
+    # not divisible by SUBLANE (8), so custom serving buckets never fail.
+    if x.ndim == 2 and quant_dtype is not None and head_dim is not None:
+        if x.shape[1] % head_dim != 0:
+            raise ValueError(
+                f"channels {x.shape[1]} must be divisible by head_dim {head_dim}"
+            )
+        if num_tokens > 128 and num_tokens % SUBLANE != 0:
+            x = x.reshape(num_tokens, x.shape[1] // head_dim, head_dim)
+
+    is_2d_multihead = x.ndim == 2 and quant_dtype is not None and head_dim is not None
+    tile_n = _select_tile_n(num_tokens, cap=128, align_sublane=is_2d_multihead)
     assert num_tokens % tile_n == 0
 
     if x.ndim == 3:
@@ -438,7 +449,8 @@ def _rope_call(
             input_output_aliases = {}
     else:
         if quant_dtype is None:
-            resolved_head_dim = int(x.shape[-1]) if head_dim is None else head_dim
+            assert head_dim is None
+            resolved_head_dim = int(x.shape[-1])
             in_block_shape = (tile_n, LANE)
             out_block_shape = in_block_shape
             scale_block_shape = ()
@@ -466,11 +478,6 @@ def _rope_call(
         else:
             # Multi-head 2D input [T, H * head_dim]: reshape in VMEM to 3D.
             resolved_head_dim = head_dim
-            if x.shape[1] % resolved_head_dim != 0:
-                raise ValueError(
-                    f"channels {x.shape[1]} must be divisible by "
-                    f"head_dim {resolved_head_dim}"
-                )
             rows_per_token = x.shape[1] // resolved_head_dim
             in_block_shape = (tile_n, x.shape[1])
             out_block_shape = (tile_n, rows_per_token, resolved_head_dim)
@@ -518,6 +525,7 @@ def _rope_call(
         out_dtype=x.dtype,
         cos_sin_dtype=cos_sin.dtype,
         quant_dtype=quant_dtype,
+        reshape_heads=is_2d_multihead,
     )
 
     grid_spec = pl.GridSpec(
@@ -579,7 +587,8 @@ def rope(
 
 
 # Cannot use donate_argnames=("x",) here because 2D [T, H * D] inputs have a
-# different rank than the 3D [T, H, D] output (JAX rejects shape-mismatched donation).
+# different rank than the 3D [T, H, D] output (JAX warns and ignores
+# shape-mismatched donation).
 @functools.partial(
     jax.jit,
     static_argnames=("eps", "inverse", "name", "head_dim"),
@@ -603,6 +612,19 @@ def qnorm_rope(
 
     num_tokens = x.shape[0]
     rotary_dim = cos_sin.shape[1]
+
+    if x.ndim == 2:
+        if head_dim is None:
+            raise ValueError("head_dim is required for 2D qnorm_rope input")
+        if x.shape[1] % head_dim != 0:
+            raise ValueError(
+                f"channels {x.shape[1]} must be divisible by head_dim {head_dim}"
+            )
+        # Fall back to the 3D path when num_tokens > 64 is not divisible by
+        # SUBLANE (8), so custom serving buckets never fail.
+        if num_tokens > 64 and num_tokens % SUBLANE != 0:
+            x = x.reshape(num_tokens, x.shape[1] // head_dim, head_dim)
+
     tile_n = _select_tile_n(num_tokens, cap=64, align_sublane=(x.ndim == 2))
 
     if x.ndim == 3:
@@ -617,14 +639,8 @@ def qnorm_rope(
         out_shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
         input_output_aliases = {0: 0}
     else:
-        if head_dim is None:
-            raise ValueError("head_dim is required for 2D qnorm_rope input")
+        assert head_dim is not None
         resolved_head_dim = head_dim
-        if x.shape[1] % resolved_head_dim != 0:
-            raise ValueError(
-                f"channels {x.shape[1]} must be divisible by "
-                f"head_dim {resolved_head_dim}"
-            )
         rows_per_token = x.shape[1] // resolved_head_dim
         in_block_shape = (tile_n, x.shape[1])
         out_block_shape = (tile_n, rows_per_token, resolved_head_dim)

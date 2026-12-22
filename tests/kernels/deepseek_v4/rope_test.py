@@ -194,7 +194,7 @@ class RopeQuantTest(parameterized.TestCase):
         assert_bits_equal(q, q_expected)
 
     @parameterized.product(
-        num_tokens=(8, 64, 200, 256),
+        num_tokens=(8, 64, 130, 200, 256),
         inverse=(False, True),
     )
     def test_matches_reference_2d(self, num_tokens, inverse):
@@ -273,13 +273,6 @@ class RopeQuantTest(parameterized.TestCase):
                 jnp.zeros((192, 128), dtype=jnp.bfloat16),
                 jnp.zeros((192, ROTARY_DIM), dtype=jnp.float32),
                 quant_dtype=jnp.float8_e4m3fn,
-            )
-        with pytest.raises(ValueError, match="must be divisible by 8"):
-            rope_quant(
-                jnp.zeros((129, 256), dtype=jnp.bfloat16),
-                jnp.zeros((129, ROTARY_DIM), dtype=jnp.float32),
-                quant_dtype=jnp.float8_e4m3fn,
-                head_dim=128,
             )
         with pytest.raises(ValueError, match="does not match 3D"):
             rope_quant(
@@ -363,12 +356,27 @@ class QNormRopeTest(parameterized.TestCase):
             qnorm_rope(jnp.zeros((8, 512), dtype=jnp.bfloat16), cos_sin)
         with pytest.raises(ValueError, match="must be divisible by head_dim"):
             qnorm_rope(jnp.zeros((8, 384), dtype=jnp.bfloat16), cos_sin, head_dim=256)
-        with pytest.raises(ValueError, match="must be divisible by 8"):
+        with pytest.raises(ValueError, match="does not match 3D"):
             qnorm_rope(
-                jnp.zeros((65, 512), dtype=jnp.bfloat16),
-                jnp.zeros((65, ROTARY_DIM), dtype=jnp.float32),
-                head_dim=256,
+                jnp.zeros((8, 2, 256), dtype=jnp.bfloat16), cos_sin, head_dim=512
             )
+
+    def test_2d_fallback_and_inverse(self):
+        """2D qnorm_rope handles non-8-divisible T>64 fallback and inverse=True."""
+        for num_tokens, inverse in ((65, False), (64, True)):
+            shape_3d = (num_tokens, 64, HEAD_DIM)
+            rng = np.random.default_rng(4)
+            x_3d = jnp.asarray(rng.normal(size=shape_3d), dtype=jnp.bfloat16)
+            x_2d = x_3d.reshape(num_tokens, 64 * HEAD_DIM)
+            positions = rng.integers(0, 4096, size=(num_tokens,)).astype(np.int32)
+            cos_sin = jnp.asarray(make_cos_sin_cache(4096, ROTARY_DIM, 4)[positions])
+
+            out_3d = qnorm_rope(x_3d, cos_sin, eps=1e-6, inverse=inverse)
+            out_2d = qnorm_rope(
+                x_2d, cos_sin, eps=1e-6, inverse=inverse, head_dim=HEAD_DIM
+            )
+            assert out_2d.shape == shape_3d
+            assert_bits_equal(out_2d, out_3d)
 
 
 if __name__ == "__main__":
