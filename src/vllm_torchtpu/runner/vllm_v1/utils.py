@@ -160,6 +160,10 @@ def get_next_input_positions_tensor(
     context_len: int,
     num_new_tokens: int,
 ):
+    if num_new_tokens == 1:
+        # A decode token: one scalar write per row, cheaper than the arange.
+        out[:, out_offset] = mrope_position_delta + context_len
+        return
     values = np.arange(
         mrope_position_delta + context_len,
         mrope_position_delta + context_len + num_new_tokens,
