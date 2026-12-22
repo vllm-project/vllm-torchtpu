@@ -84,6 +84,7 @@ def _topk_body(
     slice_len: int,
     num_waves: int,
     write_empty: bool,
+    slices: int = 1,
 ):
     # `keys_hbm` is i32[padded_b, k]: the fp32 score bits of each winner, paired
     # slot for slot with out_hbm, so the caller need not gather the scores back.
@@ -97,6 +98,18 @@ def _topk_body(
 
     lane_iota = jnp.arange(LANES, dtype=jnp.int32)
     neg_inf_key = jnp.int32(KEY_NEG_INF)
+    cores_per_chip = num_sc_cores * num_subcores
+
+    def physical_row(w):
+        """The input/output row wave `w` hands this subcore. Rows are `slices`
+        consecutive slices of each logical row; wave slots take them slice-major,
+        so every subcore gets each slice position in turn rather than always the
+        same one (a short row leaves its later slices empty)."""
+        slot = w * cores_per_chip + flat
+        if slices == 1:
+            return slot
+        rows = b // slices
+        return jnp.where(slot < b, slot % rows * slices + slot // rows, slot)
 
     def vec_at(ref, idx):
         return ref[pl.ds(idx, LANES)][0]
@@ -156,7 +169,7 @@ def _topk_body(
 
     def pipeline_step(scores_vmem, len_slice_vmem, out_vmem, keys_vmem):
         w = pl.program_id(0)
-        row = w * (num_sc_cores * num_subcores) + flat
+        row = physical_row(w)
         active = row < b
         eff_len = jnp.minimum(vec_at(len_slice_vmem, 0), n)
         eff_len = jnp.where(active, eff_len, 0)
@@ -320,29 +333,28 @@ def _topk_body(
 
         plsc.parallel_loop(0, k // LANES, unroll=4)(copy_out)
 
-    cores_per_chip = num_sc_cores * num_subcores
     buf_count = 1 if num_waves == 1 else 2
     in_specs = (
         pl.BlockSpec(
             (slice_len,),
-            lambda w: (w * cores_per_chip + flat,),
+            lambda w: (physical_row(w),),
             pipeline_mode=pl.Buffered(buf_count),
         ),
         pl.BlockSpec(
             (LANES,),
-            lambda w: (w * cores_per_chip + flat,),
+            lambda w: (physical_row(w),),
             pipeline_mode=pl.Buffered(buf_count),
         ),
     )
     out_specs = (
         pl.BlockSpec(
             (k,),
-            lambda w: (w * cores_per_chip + flat,),
+            lambda w: (physical_row(w),),
             pipeline_mode=pl.Buffered(buf_count),
         ),
         pl.BlockSpec(
             (k,),
-            lambda w: (w * cores_per_chip + flat,),
+            lambda w: (physical_row(w),),
             pipeline_mode=pl.Buffered(buf_count),
         ),
     )
@@ -369,6 +381,7 @@ def _topk_kernel(
     slice_len: int,
     num_waves: int,
     write_empty: bool,
+    slices: int,
 ):
     """Indices plus each winner's score."""
     _topk_body(
@@ -385,6 +398,7 @@ def _topk_kernel(
         slice_len=slice_len,
         num_waves=num_waves,
         write_empty=write_empty,
+        slices=slices,
     )
 
 
@@ -400,11 +414,14 @@ def _sc_topk_direct(
     *,
     write_empty: bool = True,
     scheduling_group_id: int | None = None,
+    slices: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
     """Single-stage lock-free SparseCore top-k on 32 subcores.
 
     ``scores`` may be f32 or the same values already bitcast to i32; the kernel
-    compares raw bits either way.
+    compares raw bits either way. ``slices``: each run of that many consecutive
+    rows is one row cut into slices (stage 1 of `sparsecore_topk`); subcores
+    then take the rows slice-major (`_topk_body`), which changes no result.
 
     Returns each winner's score as i32 bits, paired slot-for-slot with the
     returned indices, and the bits of ``-inf`` in the pad slots.
@@ -455,6 +472,7 @@ def _sc_topk_direct(
             slice_len=slice_len,
             num_waves=num_waves,
             write_empty=write_empty,
+            slices=slices,
         ),
         out_type=out_type,
         compiler_params=pltpu.CompilerParams(
@@ -573,6 +591,7 @@ def sparsecore_topk(
         lengths_p,
         write_empty=True,
         scheduling_group_id=scheduling_group_id,
+        slices=p,
     )
     local_indices = local_slots.reshape(b, p, k_p)
     cand_scores = cand_scores.reshape(b, p * k_p)
@@ -584,8 +603,10 @@ def sparsecore_topk(
         offsets[None, :, None] + local_indices,
     ).reshape(b, p * k_p)
 
-    # Stage 2: Merge the P * k_p candidates to select the final top-k
-    cand_lengths = jnp.where(row_lengths > 0, jnp.int32(p * k_p), jnp.int32(0))
+    # Stage 2: Merge the P * k_p candidates to select the final top-k. Slices at
+    # or past the row's length hold only -inf pads, which are never selected:
+    # the merge stops before them.
+    cand_lengths = jnp.clip(row_lengths + (n_p - 1), 0, p * n_p) // n_p * k_p
 
     if p * k_p > MAX_SLICE_WORDS:
         # Too wide for one slice; recurse so stage 2 partitions in turn. `k_p`
