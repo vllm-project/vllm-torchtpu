@@ -15,6 +15,7 @@
 import copy
 import math
 import os
+import pickle
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ import torch
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
+    DeviceConfig,
     KVTransferConfig,
     LoadConfig,
     LoRAConfig,
@@ -42,7 +44,10 @@ from vllm.v1.engine.input_processor import InputProcessor
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
-from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
+from vllm_torchtpu.additional_config_flags import (
+    MOE_ROUTING_COUNTS_DIR_KEY,
+    TPU_EP_DEVICE_CONTROL_KEY,
+)
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
@@ -355,6 +360,234 @@ class TestTpuPlatform:
         vllm_config.kv_transfer_config = None
         vllm_config.additional_config = {}
         return vllm_config
+
+    @pytest.mark.parametrize(
+        "name,backend,nnodes,restore_ep",
+        [
+            ("EngineCoreActor", "ray", 1, False),
+            ("EngineCoreActor", "mp", 1, False),
+            ("DPMoEEngineCoreActor", "ray", 1, False),
+            ("DPMoEEngineCoreActor", "mp", 1, True),
+            ("DPMoEEngineCoreActor", "", 1, True),
+            ("DPMoEEngineCoreActor", "mp", 2, False),
+        ],
+    )
+    def test_ray_dp_actor_setup_precedes_constructor(
+        self,
+        monkeypatch,
+        vllm_config,
+        ray_actor_registry,
+        name,
+        backend,
+        nnodes,
+        restore_ep,
+    ):
+        from vllm.v1.engine import core
+
+        from vllm_torchtpu import tpu_info
+        from vllm_torchtpu.core import pp_chunk_scheduler
+        from vllm_torchtpu.distributed import pp_engine, ray_dp_actor
+
+        config = vllm_config
+        pc = config.parallel_config
+        pc.data_parallel_backend = "ray"
+        pc.data_parallel_size = 2
+        pc.data_parallel_size_local = 1
+        pc.world_size_across_dp = 2
+        pc.data_parallel_master_ip = ""
+        pc.enable_expert_parallel = name == "DPMoEEngineCoreActor"
+        pc.nnodes = nnodes
+        if backend:
+            monkeypatch.setenv("TPU_MULTIHOST_BACKEND", backend)
+        else:
+            monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        monkeypatch.setattr(TpuPlatform, "device_control_env_var", "TPU_VISIBLE_CHIPS")
+        if backend == "ray":
+            from vllm_torchtpu.executors.ray_distributed_executor_v2 import (
+                RayDistributedExecutorV2,
+            )
+
+            with patch.dict(os.environ):
+                TpuPlatform.check_and_update_config(config)
+            assert pc.distributed_executor_backend is RayDistributedExecutorV2
+        elif nnodes == 1:
+            from vllm_torchtpu.distributed import tpu_mp_multihost
+
+            pc.data_parallel_size_local = 2
+            with (
+                patch.dict(os.environ),
+                patch.object(TpuPlatform, "_get_tpu_topology", return_value="1x2"),
+                patch.object(
+                    tpu_mp_multihost, "prepare_mp_multihost_dp_env", return_value=False
+                ),
+            ):
+                TpuPlatform.check_and_update_config(config)
+            assert TpuPlatform.device_control_env_var == (
+                "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
+                if restore_ep
+                else "TPU_VISIBLE_CHIPS"
+            )
+        else:
+            ray_actor_registry.apply("platform_activation", vllm_config=config)
+        assert config.additional_config[TPU_EP_DEVICE_CONTROL_KEY] is restore_ep
+        cls = getattr(core, name)
+        assert cls is getattr(ray_dp_actor, name)
+        # Retry activation with the fresh actor's conflicting environment.
+        if backend == "ray":
+            monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        else:
+            monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "ray")
+        ray_actor_registry.apply("platform_activation", vllm_config=config)
+        assert getattr(core, name) is cls
+        assert config.additional_config[TPU_EP_DEVICE_CONTROL_KEY] is restore_ep
+        # A fresh actor imports the default platform class.
+        monkeypatch.setattr(TpuPlatform, "device_control_env_var", "TPU_VISIBLE_CHIPS")
+        events = []
+
+        def record(label):
+            return lambda *args, **kwargs: events.append((label, args, kwargs))
+
+        monkeypatch.setattr(
+            tpu_platform.model_features, "configure", record("configure")
+        )
+        monkeypatch.setattr(tpu_info, "configure_num_chips", record("chips"))
+        monkeypatch.setattr(patch_registry, "apply", record("apply"))
+        monkeypatch.setattr(
+            pp_engine, "patch_executor_for_pp_buffered", record("executor")
+        )
+        monkeypatch.setattr(
+            pp_chunk_scheduler, "patch_engine_core_for_pp_chunks", record("chunks")
+        )
+        monkeypatch.setattr(tpu_platform, "_register_tpu_kv_connectors", record("kv"))
+        monkeypatch.setattr(
+            tpu_platform, "_register_tpu_weight_transfer_engines", record("weights")
+        )
+        kwargs = dict(
+            local_client=True,
+            addresses=object(),
+            executor_class=Mock,
+            log_stats=False,
+            dp_rank=1,
+            local_dp_rank=1,
+        )
+
+        def init(*args, **kwargs):
+            expected = (
+                "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
+                if restore_ep
+                else "TPU_VISIBLE_CHIPS"
+            )
+            assert TpuPlatform.device_control_env_var == expected
+            record("init")(*args, **kwargs)
+
+        with (
+            patch.object(cls.__base__, "__init__", autospec=True, side_effect=init),
+        ):
+            actor = cls(vllm_config=config, **kwargs)
+        assert events == [
+            ("configure", (config,), {}),
+            ("chips", (config,), {}),
+            (
+                "apply",
+                ("platform_activation",),
+                {"model_config": config.model_config, "vllm_config": config},
+            ),
+            ("apply", ("engine_core",), {}),
+            ("executor", (config,), {}),
+            ("chunks", (config,), {}),
+            ("kv", (), {}),
+            ("weights", (), {}),
+            ("init", (actor, config), kwargs),
+        ]
+
+        if name == "DPMoEEngineCoreActor" and backend == "ray":
+            # Without the driver's decision, use the actor's default backend.
+            del config.additional_config[TPU_EP_DEVICE_CONTROL_KEY]
+            ray_dp_actor._setup_actor(config)
+            assert TpuPlatform.device_control_env_var == (
+                "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
+            )
+
+    @pytest.mark.parametrize("is_moe", [False, True])
+    def test_ray_dp_manager_selects_tpu_actor(self, ray_actor_registry, is_moe):
+        import ray
+        from vllm.v1.engine.utils import CoreEngineActorManager
+
+        from vllm_torchtpu.distributed import ray_dp_actor
+
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(is_moe=is_moe),
+            parallel_config=SimpleNamespace(
+                data_parallel_backend="ray",
+                data_parallel_size=2,
+                data_parallel_size_local=1,
+                data_parallel_master_ip="localhost",
+                world_size=1,
+                nnodes=1,
+                enable_expert_parallel=is_moe,
+                enable_elastic_ep=False,
+                eplb_config=SimpleNamespace(),
+            ),
+            instance_id="test",
+            kv_transfer_config=None,
+            additional_config={},
+        )
+        ray_actor_registry.apply("platform_activation", vllm_config=config)
+        expected = (
+            ray_dp_actor.DPMoEEngineCoreActor
+            if is_moe
+            else ray_dp_actor.EngineCoreActor
+        )
+
+        class ActorSelected(Exception):
+            pass
+
+        # Stop at the first Ray boundary, after each upstream class lookup.
+        with (
+            patch.object(ray, "is_initialized", return_value=True),
+            patch.object(ray, "remote", side_effect=ActorSelected) as remote,
+        ):
+            with pytest.raises(ActorSelected):
+                CoreEngineActorManager(
+                    config, Mock(), Mock, False, [Mock(), Mock()], [0, 0]
+                )
+            remote.assert_called_once_with(expected)
+            remote.reset_mock()
+            manager = Mock(spec=CoreEngineActorManager)
+            manager.local_engine_actors = [Mock()]
+            manager.remote_engine_actors = [Mock()]
+            manager.env_vars_dict = {}
+            manager.add_dp_placement_groups.return_value = (
+                [Mock(bundle_specs=[])],
+                [0],
+            )
+            with pytest.raises(ActorSelected):
+                CoreEngineActorManager.scale_up_elastic_ep(manager, config, 3, 0)
+            remote.assert_called_once_with(expected)
+
+    def test_mp_leaves_ray_dp_actors_untouched(self, vllm_config, ray_actor_registry):
+        from vllm.v1.engine import core
+
+        from vllm_torchtpu.distributed import tpu_mp_multihost
+
+        pc = vllm_config.parallel_config
+        pc.data_parallel_backend = "mp"
+        pc.data_parallel_size = pc.world_size_across_dp = 2
+        pc.data_parallel_size_local = 2
+        pc.data_parallel_master_ip = ""
+        originals = core.EngineCoreActor, core.DPMoEEngineCoreActor
+        with (
+            patch.dict(os.environ, TPU_MULTIHOST_BACKEND="mp"),
+            patch.object(core, "EngineCoreActor", originals[0]),
+            patch.object(core, "DPMoEEngineCoreActor", originals[1]),
+            patch.object(TpuPlatform, "_get_tpu_topology", return_value="1x2"),
+            patch.object(
+                tpu_mp_multihost, "prepare_mp_multihost_dp_env", return_value=False
+            ),
+        ):
+            TpuPlatform.check_and_update_config(vllm_config)
+            assert TPU_EP_DEVICE_CONTROL_KEY not in vllm_config.additional_config
+            assert (core.EngineCoreActor, core.DPMoEEngineCoreActor) == originals
 
     @patch("vllm_torchtpu.patch_registry.apply")
     # The engine patches a pipeline installs for the whole process.
@@ -794,13 +1027,14 @@ class TestTpuPlatform:
             assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
 
     @pytest.mark.parametrize(
-        "nnodes,backend,external_lb,error,match",
+        "nnodes,backend,dp_backend,external_lb,error,match",
         [
-            (2, "", True, NotImplementedError, "nnodes > 1"),
-            (2, "mp", True, NotImplementedError, "nnodes > 1"),
-            (1, "ray", True, NotImplementedError, "TPU_MULTIHOST_BACKEND=ray"),
-            (2, "ray", True, NotImplementedError, "nnodes > 1"),
-            (1, "", False, ValueError, "not a rank of"),
+            (2, "", "mp", True, NotImplementedError, "nnodes > 1"),
+            (2, "mp", "mp", True, NotImplementedError, "nnodes > 1"),
+            (1, "ray", "mp", True, NotImplementedError, "TPU_MULTIHOST_BACKEND=ray"),
+            (2, "ray", "mp", True, NotImplementedError, "nnodes > 1"),
+            (1, "mp", "ray", True, NotImplementedError, "--data-parallel-backend ray"),
+            (1, "", "mp", False, ValueError, "not a rank of"),
         ],
     )
     @patch("vllm_torchtpu.patch_registry.apply")
@@ -817,6 +1051,7 @@ class TestTpuPlatform:
         monkeypatch,
         nnodes,
         backend,
+        dp_backend,
         external_lb,
         error,
         match,
@@ -830,6 +1065,7 @@ class TestTpuPlatform:
         vllm_config.additional_config = {"tpu_multiport_dp": {"enabled": True}}
         pc = vllm_config.parallel_config
         pc.nnodes = nnodes
+        pc.data_parallel_backend = dp_backend
         pc.data_parallel_size = 4
         pc.data_parallel_external_lb = external_lb
         with pytest.raises(error, match=match):
@@ -2372,15 +2608,120 @@ def test_qwen_wrappers_are_installed_once_across_model_loads(
     assert [getattr(target, name) for target, name in targets] == wrappers
 
 
-def test_engine_core_stage_precedes_original_entrypoint(monkeypatch):
+@pytest.mark.parametrize("config", [None, object()], ids=["missing", "supplied"])
+def test_engine_core_stage_precedes_original_entrypoint(monkeypatch, config):
+    from vllm_torchtpu import model_features, tpu_info
+    from vllm_torchtpu.core import pp_chunk_scheduler
+    from vllm_torchtpu.distributed import pp_engine
+
     events = []
+
+    def record(name):
+        def check(received):
+            assert received is config
+            events.append(name)
+
+        return check
+
+    monkeypatch.setattr(model_features, "configure", record("features"))
+    monkeypatch.setattr(tpu_info, "configure_num_chips", record("chips"))
+    monkeypatch.setattr(pp_engine, "patch_executor_for_pp_buffered", record("executor"))
+    monkeypatch.setattr(
+        pp_chunk_scheduler, "patch_engine_core_for_pp_chunks", record("chunks")
+    )
     monkeypatch.setattr(patch_registry, "apply", lambda stage: events.append(stage))
     run = Mock(side_effect=lambda *args, **kwargs: events.append((args, kwargs)))
     monkeypatch.setattr(
         EngineCoreProc, "_tpu_original_run_engine_core", run, raising=False
     )
-    plugin._run_engine_core_with_tpu_patches("engine", rank=2)
-    assert events == ["engine_core", (("engine",), {"rank": 2})]
+    kwargs = {} if config is None else {"vllm_config": config}
+    plugin._run_engine_core_with_tpu_patches("engine", rank=2, **kwargs)
+    assert events == [
+        "features",
+        "chips",
+        "engine_core",
+        "executor",
+        "chunks",
+        (("engine",), {"rank": 2, **kwargs}),
+    ]
+    assert run.call_args.kwargs.get("vllm_config") is config
+
+
+@pytest.fixture
+def ray_actor_registry(isolated_registry, monkeypatch):
+    from vllm.v1.engine import core
+
+    from vllm_torchtpu.distributed import ray_dp_actor
+
+    for name in ("EngineCoreActor", "DPMoEEngineCoreActor"):
+        monkeypatch.setattr(core, name, getattr(ray_dp_actor, name).__base__)
+    patches = tuple(
+        p
+        for p in isolated_registry.PATCHES
+        if p.target.endswith(":_install_ray_dp_actors")
+    )
+    monkeypatch.setattr(isolated_registry, "PATCHES", patches)
+    return isolated_registry
+
+
+@pytest.fixture
+def ray_dp_config(tmp_path_factory, monkeypatch):
+    from tests.scheduler_test_utils import _local_model_config
+
+    monkeypatch.setattr(TpuPlatform, "_prepare_singlehost_tpu_env", Mock())
+    config = VllmConfig(
+        model_config=_local_model_config(tmp_path_factory),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    config.parallel_config.data_parallel_backend = "ray"
+    return config
+
+
+def test_ray_dp_decision_survives_hf_reconstruction(ray_actor_registry, ray_dp_config):
+    ray_actor_registry.apply("platform_activation", vllm_config=ray_dp_config)
+    rebuilt = ray_dp_config.with_hf_config(ray_dp_config.model_config.hf_config)
+    assert TPU_EP_DEVICE_CONTROL_KEY not in vars(ray_dp_config)
+    assert rebuilt.additional_config[TPU_EP_DEVICE_CONTROL_KEY] is False
+
+
+@pytest.mark.parametrize("decision", [False, True])
+def test_ray_dp_decision_survives_serialization(
+    ray_actor_registry, ray_dp_config, monkeypatch, decision
+):
+    config = ray_dp_config
+    config.parallel_config.data_parallel_size = 2
+    config.parallel_config.enable_expert_parallel = True
+    monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "mp" if decision else "ray")
+    ray_actor_registry.apply("platform_activation", vllm_config=config)
+    actor_config = pickle.loads(pickle.dumps(copy.deepcopy(config)))
+    monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "ray" if decision else "mp")
+    ray_actor_registry.apply("platform_activation", vllm_config=actor_config)
+    assert actor_config.additional_config[TPU_EP_DEVICE_CONTROL_KEY] is decision
+
+
+@pytest.mark.parametrize("value", ["false", 0, None])
+def test_ray_dp_rejects_invalid_decision(ray_actor_registry, value):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_backend="ray"),
+        additional_config={TPU_EP_DEVICE_CONTROL_KEY: value},
+    )
+    with pytest.raises(
+        ValueError, match=f"{TPU_EP_DEVICE_CONTROL_KEY}.*must be a bool"
+    ):
+        ray_actor_registry.apply("platform_activation", vllm_config=config)
+
+
+@pytest.mark.parametrize("extra", [None, SimpleNamespace(compile_factors=lambda: {})])
+def test_ray_dp_requires_dict_for_decision(ray_actor_registry, extra):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_backend="ray"),
+        additional_config=extra,
+    )
+    with pytest.raises(TypeError, match="requires a dict additional_config"):
+        ray_actor_registry.apply("platform_activation", vllm_config=config)
+    with pytest.raises(TypeError, match="requires a dict additional_config"):
+        TpuPlatform.check_and_update_config(config)
+    assert config.additional_config is extra
 
 
 def test_multimodal_stage_refreshes_direct_imports(isolated_registry, monkeypatch):

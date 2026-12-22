@@ -808,6 +808,68 @@ def _register_tpu_weight_transfer_engines() -> None:
         )
 
 
+def _should_configure_ep_device_control(
+    vllm_config: VllmConfig, multihost_backend: str
+) -> bool:
+    pc = vllm_config.parallel_config
+    return (
+        (multihost_backend == "mp" or not multihost_backend)
+        and pc.nnodes <= 1
+        and pc.data_parallel_size > 1
+        and pc.enable_expert_parallel
+    )
+
+
+def _ray_dp_additional_config(vllm_config: VllmConfig) -> dict:
+    extra = vllm_config.additional_config
+    if not isinstance(extra, dict):
+        raise TypeError(
+            "TPU Ray DP requires a dict additional_config to transport "
+            "the driver's EP device control decision."
+        )
+    return extra
+
+
+def _resolve_ray_dp_ep_device_control(vllm_config: VllmConfig) -> bool:
+    extra = _ray_dp_additional_config(vllm_config)
+    key = additional_config_flags.TPU_EP_DEVICE_CONTROL_KEY
+    if key in extra:
+        return additional_config_flags.additional_config_bool(vllm_config, key)
+    return extra.setdefault(
+        key,
+        _should_configure_ep_device_control(vllm_config, envs.TPU_MULTIHOST_BACKEND),
+    )
+
+
+def _install_ray_dp_actors(vllm_config: "VllmConfig | None") -> bool:
+    # Return False so the registry rechecks the backend on every config.
+    if (
+        vllm_config is None
+        or vllm_config.parallel_config.data_parallel_backend != "ray"
+    ):
+        return False
+
+    # The same callback runs in actors and elastic replicas. Preserve the
+    # launch decision even if their environment or DP width has changed.
+    _resolve_ray_dp_ep_device_control(vllm_config)
+
+    from vllm.v1.engine import core
+
+    from vllm_torchtpu.distributed import ray_dp_actor
+
+    if (
+        core.EngineCoreActor is ray_dp_actor.EngineCoreActor
+        and core.DPMoEEngineCoreActor is ray_dp_actor.DPMoEEngineCoreActor
+    ):
+        return False
+
+    # Scale-up also resolves actor classes from this module.
+    core.EngineCoreActor = ray_dp_actor.EngineCoreActor
+    core.DPMoEEngineCoreActor = ray_dp_actor.DPMoEEngineCoreActor
+    logger.info("Applied TPU patch: Ray DP actor classes")
+    return False
+
+
 class TpuPlatform(Platform):
     # Registered via the `vllm.platform_plugins` entry point in pyproject.toml.
     _enum = PlatformEnum.OOT
@@ -1003,6 +1065,10 @@ class TpuPlatform(Platform):
         if world_size == 1 and cls.dist_backend == "tpu_dist":
             return "gloo"
         return cls.dist_backend
+
+    @classmethod
+    def _configure_ep_device_control(cls) -> None:
+        cls.device_control_env_var = "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
 
     @classmethod
     def _prepare_singlehost_tpu_env(cls, world_size: int) -> None:
@@ -1225,6 +1291,12 @@ class TpuPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+        # Report unsupported Ray transport before the legacy mapping checks.
+        if (
+            not isinstance(vllm_config.additional_config, dict)
+            and vllm_config.parallel_config.data_parallel_backend == "ray"
+        ):
+            _ray_dp_additional_config(vllm_config)
         assert "sharding" not in cast(dict, vllm_config.additional_config), (
             "Legacy additional_config['sharding'] is no longer supported. "
             "Use --data-parallel-size and --enable-expert-parallel instead."
@@ -1676,15 +1748,13 @@ class TpuPlatform(Platform):
                 os.environ.setdefault(
                     "TORCH_TPU_DP_MASTER_PORT", str(portpicker.pick_unused_port())
                 )
-                if parallel_config.enable_expert_parallel:
+                if _should_configure_ep_device_control(vllm_config, multihost_backend):
                     # EP's expert-combine collective genuinely spans every
                     # DP*TP worker, so torch_tpu needs one shared slice
                     # across all of them; the worker spawn shim exposes a
                     # DP-adjusted chip ordinal to TorchTPU for physical
                     # binding.
-                    cls.device_control_env_var = (
-                        "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
-                    )
+                    cls._configure_ep_device_control()
                 # Genuine multi-host DP (this host only owns a slice of the
                 # DP ranks) needs a TCPStore rendezvous across hosts instead
                 # of the single-host localhost/PCI-scan bootstrap below.
