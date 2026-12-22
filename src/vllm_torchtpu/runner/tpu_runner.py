@@ -977,6 +977,10 @@ class TPUModelRunner(GPUModelRunner):
         # subclass.
         self._mamba_slot_by_req_id: dict[str, int] = {}
         self._free_mamba_slots: list[int] = []
+        # The last `_build_padded_sampling_params` host tensors and uploads.
+        self._sampling_params_upload: (
+            tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None
+        ) = None
         # The last `_build_mamba_state_indices` upload, keyed on its content.
         self._mamba_state_indices_upload: (
             tuple[tuple[int, tuple[int, ...]], torch.Tensor] | None
@@ -10477,11 +10481,25 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
-        return (
+        hosts = (temps_cpu, top_k_cpu, top_p_cpu)
+        # The running requests' params repeat step after step: reuse the
+        # device copies instead of three H2D transfers. The sampler only reads
+        # them. The entry keeps the host tensors alive while an upload of them
+        # may still read them. One entry, for single-chunk steps; steps with
+        # several sampled chunks upload as before.
+        cached = self._sampling_params_upload
+        if cached is not None and all(
+            prev.dtype == new.dtype and torch.equal(prev, new)
+            for prev, new in zip(cached[0], hosts, strict=True)
+        ):
+            return cached[1]
+        devices = (
             temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
             top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
             top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
         )
+        self._sampling_params_upload = (hosts, devices)
+        return devices
 
     def _topk_candidate_blocks(self) -> int:
         """`topk_candidate_blocks` for TPU_SAMPLER_TOPK_CANDIDATES and this

@@ -4249,6 +4249,36 @@ def test_sampler_applies_topk_topp_only_when_a_request_sets_them(
         assert TPUModelRunner._sampler_applies_topk_topp(runner) is expected
 
 
+def test_padded_sampling_params_reuse_the_upload_until_they_change():
+    """Steady decode repeats the running requests' params: the device copies
+    are reused, and a changed value uploads again."""
+    runner = SimpleNamespace(
+        vocab_size=64,
+        _sampling_params_upload=None,
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.tensor([0.7, 1.0, 1.0]),
+            top_k_cpu_tensor=torch.tensor([5, 64, 0], dtype=torch.int32),
+            top_p_cpu_tensor=torch.tensor([0.9, 1.0, 1.0]),
+        ),
+    )
+    logits = torch.zeros(4, 64)
+
+    def build():
+        return TPUModelRunner._build_padded_sampling_params(runner, 0, 2, logits)
+
+    first = build()
+    assert [x.flatten().tolist() for x in first] == [
+        pytest.approx([0.7, 1.0, 1.0, 1.0]),
+        [5, 0, 0, 0],
+        pytest.approx([0.9, 1.0, 1.0, 1.0]),
+    ]
+    assert all(a is b for a, b in zip(build(), first, strict=True))
+    runner.input_batch.temperature_cpu_tensor[1] = 0.5
+    changed = build()
+    assert changed[0] is not first[0]
+    assert changed[0].flatten().tolist() == pytest.approx([0.7, 0.5, 1.0, 1.0])
+
+
 @pytest.mark.parametrize("candidate_blocks", [0, 8])
 @pytest.mark.parametrize("speculative_config", [None, SimpleNamespace()])
 def test_every_runtime_sampler_variant_is_precompiled(
