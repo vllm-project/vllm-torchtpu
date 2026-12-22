@@ -2541,7 +2541,9 @@ def _get_msa_dcp_fp4_op(
                 and q_send_op is not None
                 and indexed_hm_qs is not None
                 and msa_fp4.rotate_send_rows_ok(
-                    q.shape[0], kv_head_replicas, msa_dcp_heads.Q_SEND_RUN
+                    q.shape[0],
+                    kv_head_replicas,
+                    msa_dcp_heads.q_send_run(q.shape[0], kv_head_replicas),
                 )
             )
             if q_sent:

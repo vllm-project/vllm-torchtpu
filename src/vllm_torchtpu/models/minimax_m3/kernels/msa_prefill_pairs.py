@@ -54,6 +54,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_attention,
     msa_attention_lse,
     msa_fp4,
+    sp_quant_rows,
 )
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
@@ -114,6 +115,11 @@ _ROW_SHIFT = _HEAD_ALIGN.bit_length() - 1
 _NONE = jnp.iinfo(jnp.int32).max
 _LOG2_E = math.log2(math.e)
 _VMEM_LIMIT_BYTES = 52 * 1024 * 1024
+# Sent outputs as token rows (`_kernel`'s `rows`): tokens per run of the row
+# split (one bf16 sublane tile, so a run lands as whole tiles), and the
+# finish's staging slots (a tile's copies are waited two tiles later).
+ROWS_RUN = 16
+_ROWS_SLOTS = 3
 
 
 def threshold() -> float:
@@ -1012,7 +1018,9 @@ def _kernel(
     # kv_hbm [pages, S / 8, 4, G * 2D] 4-bit cache
     # scale_hbm [pages, R, S] scales
     # Out
-    # out_hbm [H, N * C, D] (HBM; with `send`, [replicas, H / replicas, N * C, D])
+    # out_hbm [H, N * C, D] (HBM; with `send`, [replicas, H / replicas, N * C, D];
+    #   with `rows`, [N * C / 16, replicas, 16, H / replicas * D])
+    # amax_ref [replicas * N * C / 1024, 1024] block (with `rows` only)
     # lse_ref [H, C] block
     # Scratch (`msa_sparse_attention_lse_pairs`'s scratch_shapes)
     *refs,
@@ -1027,6 +1035,7 @@ def _kernel(
     identity_table: bool,
     interpret: bool,
     send: tuple | None = None,
+    rows: bool = False,
 ):
     """A pair word (`_plan`) is its token t times the rows a token's queries
     take in q_vmem (f32 bits of q, H / 2 rows), which also address its
@@ -1044,11 +1053,23 @@ def _kernel(
     replicas]``, by remote DMA for the other replicas: the outputs land as
     `msa_dcp_heads._attend_row_split`'s all-to-all would land them. Every
     rank of `axis` must make the call (as every rank joins that
-    all-to-all): its entry barrier counts all of them."""
+    all-to-all): its entry barrier counts all of them.
+
+    `rows` (with `send`): each finished tile is unrotated (``x @ H / D`` per
+    head, `msa_fp4.unrotate_split_rows`' arithmetic) and lands as token-major
+    rows of its owner's heads, the row split's runs of `ROWS_RUN` tokens in
+    token order: local run j of replica r is token run ``j * replicas + r``.
+    Each token's max |row| over its owner's heads goes to the owner too, which
+    puts them in token order (``amax_ref``, `sp_quant_rows.amax_shape`) at
+    the last grid step. Needs 2 replicas."""
     if send is None:
         rank_ref = None
     else:
         rank_ref, *refs = refs
+    amax_ref = None
+    if rows:
+        *ins, out_hbm, amax_ref, lse_ref = refs[:10]
+        refs = [*ins, out_hbm, lse_ref, *refs[10:]]
     (
         q_hbm,
         tokens_hbm,
@@ -1061,6 +1082,15 @@ def _kernel(
         lse_ref,
         *scratch,
     ) = refs
+    if rows:
+        # amax_part [replicas, N * C / 128, 8, 128]: this replica's tiles'
+        # token amax of replica k's heads at [k], lane g * 16 + (t % 2) * 8 +
+        # t // 2 for token g * 16 + t of the tile (the one-hot relayout's
+        # order); amax_in the same of every replica's tiles of this one's
+        # heads, at [replica].
+        *scratch, h_vmem, stage, amax_tmp, amax_part, amax_in, amax_sems, amax_recv = (
+            scratch
+        )
     if send is not None:
         *scratch, send_sems, recv_sem = scratch
     if direct:
@@ -1146,14 +1176,27 @@ def _kernel(
     def out_tokens(t0):
         return pl.ds(token_chunk * chunk + t0, 128)
 
+    def sent_tile(t0, k):
+        """(source, destination) of tokens [t0, t0 + 128)'s outputs of replica
+        k's heads (`send`)."""
+        tile = t0 // 128
+        if rows:
+            # Local run j of the tile is token run (j0 + j) * replicas + mine.
+            runs = 128 // ROWS_RUN
+            j0 = pl.multiple_of((token_chunk * chunk + t0) // ROWS_RUN, runs)
+            return stage.at[tile % _ROWS_SLOTS, k], out_hbm.at[pl.ds(j0, runs), mine]
+        return (
+            out_tiles.at[pl.ds(tile * num_heads + k * group_heads, group_heads)],
+            out_hbm.at[mine, :, out_tokens(t0)],
+        )
+
     def remote_copy(t0, k):
         """Tokens [t0, t0 + 128)'s outputs of replica (me + k) % replicas's
         heads, to that replica (`send`)."""
         tile = t0 // 128
         peer = (mine + k) % replicas
         return pltpu.make_async_remote_copy(
-            out_tiles.at[pl.ds(tile * num_heads + peer * group_heads, group_heads)],
-            out_hbm.at[mine, :, out_tokens(t0)],
+            *sent_tile(t0, peer),
             send_sems.at[tile],
             recv_sem,
             device_id={send_axis: me - mine + peer},
@@ -1164,12 +1207,7 @@ def _kernel(
         """The chunk's output tokens [t0, t0 + 128) (`finish`) to HBM (with
         `send`, this replica's heads; `remote_copy` the others')."""
         if send is not None:
-            tile = t0 // 128
-            return pltpu.make_async_copy(
-                out_tiles.at[pl.ds(tile * num_heads + mine * group_heads, group_heads)],
-                out_hbm.at[mine, :, out_tokens(t0)],
-                out_sems.at[tile],
-            )
+            return pltpu.make_async_copy(*sent_tile(t0, mine), out_sems.at[t0 // 128])
         if direct:
             tile = t0 // 128
             return pltpu.make_async_copy(
@@ -1631,6 +1669,19 @@ def _kernel(
         out_words = q_vmem.reshape(-1, 64, head_dim)
     else:
         out_words = out_vmem.bitcast(jnp.float32)
+    if rows:
+        # [slots, replicas, 8, 8, H / replicas * D]: a tile's 16-token group g
+        # of replica k's heads at [slot, k, g], token-major words.
+        stage_words = stage.bitcast(jnp.float32)
+
+        @pl.when(chunk_id == 0)
+        def _():
+            # `msa_fp4.hadamard`: H[i, j] = (-1)^popcount(i & j) (Sylvester).
+            i = jax.lax.broadcasted_iota(jnp.int32, h_vmem.shape, 0)
+            x = i & jax.lax.broadcasted_iota(jnp.int32, h_vmem.shape, 1)
+            for shift in (16, 8, 4, 2, 1):  # x's parity, in its low bit
+                x = x ^ jax.lax.shift_right_logical(x, shift)
+            h_vmem[...] = (1 - 2 * (x & 1)).astype(h_vmem.dtype)
 
     def zero_group(t0):
         """Tokens [t0, t0 + 16)'s accumulator rows, for the next chunk."""
@@ -1664,7 +1715,11 @@ def _kernel(
             out = group(out_ref, t0) * (1.0 / jnp.maximum(total, tiny))
             if next_chunk:
                 zero_group(t0)
-            out = out.astype(out_vmem.dtype).reshape(16, num_heads // 8, 8, head_dim)
+            out = out.astype(out_vmem.dtype)
+            if rows:  # `msa_fp4.unrotate_split_rows`' arithmetic, row by row
+                out = _dot(out, h_vmem[...], 0, interpret) * (1.0 / head_dim)
+                out = out.astype(out_vmem.dtype)
+            out = out.reshape(16, num_heads // 8, 8, head_dim)
             for part in range(num_heads // 8):
                 # Rows t * 8 + h -> h * 16 + (t % 2) * 8 + t // 2 of 8 heads on
                 # the MXU: a one-hot product of bf16 values is exact, so each
@@ -1679,7 +1734,19 @@ def _kernel(
                 words = (bits[:, 1] & jnp.uint32(0xFFFF0000)) | (
                     jax.lax.shift_right_logical(bits[:, 0], jnp.uint32(16))
                 )
-                if direct:
+                if rows:
+                    k, first = divmod(part * 8, group_heads)
+                    words = pltpu.bitcast(words, jnp.float32)
+                    for h in range(8):
+                        cols = pl.ds((first + h) * head_dim, head_dim)
+                        stage_words[tile % _ROWS_SLOTS, k, g, :, cols] = words[h]
+                    # |row| max over the part's heads: row (t % 2) * 8 + t // 2.
+                    top = jnp.max(jnp.abs(moved).reshape(8, 16, head_dim), axis=0)
+                    at = pl.ds(g * 16, 16)
+                    if first:
+                        top = jnp.maximum(top, amax_tmp[k, at, :])
+                    amax_tmp[k, at, :] = top
+                elif direct:
                     out_words[
                         pl.ds(tile * num_heads + part * 8, 8), pl.ds(g * 8, 8), :
                     ] = pltpu.bitcast(words, jnp.float32)
@@ -1698,6 +1765,11 @@ def _kernel(
                 axis=0,
             )
         lse_ref[:, pl.ds(pl.multiple_of(tile * 128, 128), 128)] = jnp.log(lse)
+        if rows:
+            for k in range(replicas):
+                top = jnp.max(jnp.transpose(amax_tmp[k]), axis=0, keepdims=True)
+                at = token_chunk * (chunk // 128) + tile
+                amax_part[k, at] = jnp.broadcast_to(top, amax_part.shape[2:])
         out_copy(pl.multiple_of(tile * 128, 128)).start()
         if send is not None:
             for k in range(1, replicas):
@@ -1709,12 +1781,50 @@ def _kernel(
     if direct:
         tiles = chunk // 128
 
+        def amax_copy(k):
+            """Every tile's token amax of replica (me + k) % replicas's heads,
+            to that replica (`rows`)."""
+            peer = (mine + k) % replicas
+            src, dst = amax_part.at[peer], amax_in.at[mine]
+            if k == 0:
+                return pltpu.make_async_copy(src, dst, amax_sems.at[0])
+            return pltpu.make_async_remote_copy(
+                src,
+                dst,
+                amax_sems.at[1],
+                amax_recv,
+                device_id={send_axis: me - mine + peer},
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+
+        def amax_in_order():
+            """amax_in as each token's, in token order: 1024 tokens a row,
+            256 (one tile of each replica) at a time; the one-hot product of
+            bf16 values (a max of bf16 outputs is one) is exact."""
+            rows_out = amax_ref.shape[0]
+            ci = jax.lax.broadcasted_iota(jnp.int32, (256, 256), 0)
+            co = jax.lax.broadcasted_iota(jnp.int32, (256, 256), 1)
+            lane = ci % 128
+            g, t = lane // 16, 2 * (lane % 8) + (lane // 8) % 2
+            # Local run 8 u + g of replica r is token run 16 u + 2 g + r.
+            to_tokens = (co == 32 * g + 16 * (ci // 128) + t).astype(jnp.bfloat16)
+            for c in range(4):
+                parts = [
+                    amax_in[r, pl.ds(c, rows_out, stride=4), 0, :]
+                    for r in range(replicas)
+                ]
+                x = jnp.concatenate(parts, axis=1).astype(jnp.bfloat16)
+                amax_ref[:, pl.ds(256 * c, 256)] = _dot(x, to_tokens, 0, interpret)
+
         def finish_all(next_chunk):
             if next_chunk:  # the turns are done with the lists
                 start_lists(chunk_id + 1)
             jax.lax.fori_loop(
                 0, tiles, functools.partial(finish, next_chunk=next_chunk), 0
             )
+            if rows and not next_chunk:
+                for k in range(replicas):
+                    amax_copy(k).start()
             for i in range(max(0, tiles - lag), tiles):
                 next_piece(i, next_chunk)
 
@@ -1729,6 +1839,12 @@ def _kernel(
 
             @pl.when(jnp.logical_not(has_next))
             def _():
+                if rows:  # under the replica's last copies of this one's rows
+                    amax_copy(0).wait()
+                    amax_copy(1).wait_send()
+                    amax_copy(1).wait_recv()
+                    amax_in_order()
+
                 def wait(_, carry):  # every tile's copy is the same size
                     remote_copy(0, 1).wait_recv()
                     return carry
@@ -1762,6 +1878,15 @@ def _layout(q_shape, topk: int, num_keys: int, q_head_major: bool):
     num_chunks = pl.cdiv(num_tokens, max(step, most // step * step))
     chunk = pl.cdiv(pl.cdiv(num_tokens, num_chunks), step) * step
     return num_heads, num_tokens, direct, word_heads, num_chunks, chunk
+
+
+def rows_take(q_shape, topk: int, num_keys: int) -> bool:
+    """Whether `msa_sparse_attention_lse_pairs` takes `rows` for token-major
+    queries of one KV head ``q_shape``: whole chunks of a multiple of 512
+    tokens (the last grid step orders the row amax 1024 tokens a row, two
+    replicas' 512)."""
+    _, num_tokens, direct, _, chunks, chunk = _layout(q_shape, topk, num_keys, False)
+    return direct and chunks * chunk == num_tokens and num_tokens % 512 == 0
 
 
 def _kv_heads(selected) -> int:
@@ -1823,6 +1948,7 @@ def plan_pairs(
         "interpret",
         "scheduling_group",
         "send",
+        "rows",
     ),
 )
 def msa_sparse_attention_lse_pairs(
@@ -1845,7 +1971,8 @@ def msa_sparse_attention_lse_pairs(
     scheduling_group: int | None = None,
     send: tuple[str, int, int, int] | None = None,
     rank: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array]:
+    rows: bool = False,
+) -> tuple[jax.Array, ...]:
     """`msa_attention_lse.msa_sparse_attention_lse` of a 4-bit cache with
     head-major results, page-major: ``q [T, H, D]`` (``[H, T, D]`` with
     `q_head_major`) attending cache-row KV head `head`, ``selected [T, K]``
@@ -1868,7 +1995,12 @@ def msa_sparse_attention_lse_pairs(
     ranks), and ``out [replicas, H / replicas, T, D]`` holds at ``[r]`` replica
     r's outputs of this rank's heads, each finished tile copied to its owner
     by the kernel (the all-to-all of `msa_dcp_heads._attend_row_split`; one
-    KV head, token-major queries of a multiple of 16 heads)."""
+    KV head, token-major queries of a multiple of 16 heads). `rows` (with
+    `send`, and whole 128-token tiles in whole chunks): returns ``(rows,
+    amax, lse)``, ``rows [replicas * T, H / replicas * D]`` this rank's heads'
+    unrotated outputs of the replica group's tokens (`_kernel`'s `rows`: the
+    row split in runs of `ROWS_RUN` tokens) and ``amax`` f32 their max |row|
+    (`sp_quant_rows.amax_shape`)."""
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
             "page-major MSA prefill attention needs the max-free softmax "
@@ -1912,6 +2044,11 @@ def msa_sparse_attention_lse_pairs(
             f"outputs sent to {send[2]} replicas: want token-major queries of one "
             f"KV head, a multiple of 16 and {send[2]} heads (not {num_heads}) and "
             "a rank"
+        )
+    if rows and (send is None or send[2] != 2 or (num_heads // 2) % 8):
+        raise ValueError(
+            f"outputs as rows: want outputs sent to 2 replicas, a multiple of 8 "
+            f"heads each (not {num_heads} heads, send {send})"
         )
     if num_heads % _HEAD_ALIGN:  # zero query heads, dropped from the outputs
         extra = -num_heads % _HEAD_ALIGN
@@ -1964,6 +2101,11 @@ def msa_sparse_attention_lse_pairs(
             f"lists of {chunk} tokens x top-{topk}"
         )
     pad = num_chunks * chunk - num_tokens
+    if rows and not rows_take(q.shape, topk, page_table_lib.num_keys(page_table)):
+        raise ValueError(
+            f"outputs as rows: {num_tokens} tokens in chunks of {chunk}, not whole "
+            "chunks of 512-token multiples"
+        )
     q = jnp.pad(
         q, ((0, 0), (0, pad), (0, 0)) if q_head_major else ((0, pad), (0, 0), (0, 0))
     )
@@ -2003,17 +2145,56 @@ def msa_sparse_attention_lse_pairs(
             pltpu.VMEM((num_heads, chunk, head_dim), q.dtype),
         ]
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    lse_spec = pl.BlockSpec(
+        (num_heads, chunk), lambda p, *_: (p // num_chunks, p % num_chunks)
+    )
+    lse_shape = jax.ShapeDtypeStruct(
+        (kv_heads * num_heads, num_chunks * chunk), jnp.float32
+    )
+    rows_scratch = []
+    if rows:
+        replicas = send[2]
+        width = num_heads // replicas * head_dim
+        tiles = num_tokens // 128
+        amax_shape = sp_quant_rows.amax_shape(replicas * num_tokens)
+        out_specs = [
+            any_spec,
+            pl.BlockSpec(amax_shape, lambda p, *_: (0, 0)),
+            lse_spec,
+        ]
+        out_shape = [
+            jax.ShapeDtypeStruct(
+                (num_tokens // ROWS_RUN, replicas, ROWS_RUN, width), q.dtype
+            ),
+            jax.ShapeDtypeStruct(amax_shape, jnp.float32),
+            lse_shape,
+        ]
+        tile_amax = pltpu.VMEM((replicas, tiles, 8, 128), jnp.float32)
+        rows_scratch = [
+            pltpu.VMEM((head_dim, head_dim), q.dtype),
+            pltpu.VMEM((_ROWS_SLOTS, replicas, 8, 16, width), q.dtype),
+            pltpu.VMEM((replicas, 128, 128), jnp.float32),
+            tile_amax,
+            tile_amax,
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA(()),
+        ]
+    else:
+        out_specs = [any_spec, lse_spec]
+        out_shape = [
+            jax.ShapeDtypeStruct(
+                (kv_heads * num_heads, num_chunks * chunk, head_dim)
+                if send is None
+                else (send[2], num_heads // send[2], num_chunks * chunk, head_dim),
+                q.dtype,
+            ),
+            lse_shape,
+        ]
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=2 if send is None else 3,
         grid=(lists,),
         in_specs=[any_spec] * 7,
-        out_specs=[
-            any_spec,
-            pl.BlockSpec(
-                (num_heads, chunk),
-                lambda p, *_: (p // num_chunks, p % num_chunks),
-            ),
-        ],
+        out_specs=out_specs,
         scratch_shapes=q_scratch
         + [
             pltpu.VMEM((_RING, 1, rows_per_page, packing, row_width), kv_cache.dtype),
@@ -2035,9 +2216,10 @@ def msa_sparse_attention_lse_pairs(
             [pltpu.SemaphoreType.DMA((chunk // 128,)), pltpu.SemaphoreType.DMA(())]
             if send is not None
             else []
-        ),
+        )
+        + rows_scratch,
     )
-    out, lse = pl.pallas_call(
+    outs = pl.pallas_call(
         functools.partial(
             _kernel,
             sm_scale=sm_scale,
@@ -2051,19 +2233,10 @@ def msa_sparse_attention_lse_pairs(
             identity_table=identity_table,
             interpret=interpret,
             send=None if send is None else send[:3],
+            rows=rows,
         ),
         grid_spec=grid_spec,
-        out_shape=[
-            jax.ShapeDtypeStruct(
-                (kv_heads * num_heads, num_chunks * chunk, head_dim)
-                if send is None
-                else (send[2], num_heads // send[2], num_chunks * chunk, head_dim),
-                q.dtype,
-            ),
-            jax.ShapeDtypeStruct(
-                (kv_heads * num_heads, num_chunks * chunk), jnp.float32
-            ),
-        ],
+        out_shape=out_shape,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_VMEM_LIMIT_BYTES,
@@ -2097,7 +2270,11 @@ def msa_sparse_attention_lse_pairs(
         scale_cache,
     )
     if scheduling_group is not None:
-        out, lse = xla_metadata.set_xla_metadata(
-            (out, lse), _scheduling_group_id=scheduling_group
+        outs = xla_metadata.set_xla_metadata(
+            tuple(outs), _scheduling_group_id=scheduling_group
         )
+    if rows:
+        out, amax, lse = outs
+        return out.reshape(-1, out.shape[-1]), amax, lse
+    out, lse = outs
     return out[..., :num_tokens, :], lse[:, :num_tokens]
