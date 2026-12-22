@@ -1056,8 +1056,10 @@ def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
             model_runner=SimpleNamespace(capture_model=lambda: None),
             compilation_config=SimpleNamespace(compilation_time=0.0),
             speculative_config=None,
-            vllm_config=SimpleNamespace(additional_config={cpu_pinning.KEY: pin}),
-            parallel_config=SimpleNamespace(numa_bind=numa_bind),
+            vllm_config=SimpleNamespace(
+                additional_config={cpu_pinning.KEY: pin},
+                parallel_config=SimpleNamespace(numa_bind=numa_bind),
+            ),
             rank=3,
             local_rank=1,
         )
@@ -1075,6 +1077,39 @@ def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
     assert applied == [(3, 1)]
 
 
+def test_load_model_pins_the_loading_thread_before_loading(monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        cpu_pinning, "pin_this_thread", lambda *args: events.append(("pin", args))
+    )
+    monkeypatch.setattr(patch_registry, "apply", lambda stage, **kwargs: None)
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker._release_free_host_heap", lambda: None
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker.set_torch_threads_for_runtime", lambda: None
+    )
+
+    def worker(pin, numa_bind=False):
+        return SimpleNamespace(
+            model_config=object(),
+            vllm_config=SimpleNamespace(
+                additional_config={cpu_pinning.KEY: pin},
+                parallel_config=SimpleNamespace(numa_bind=numa_bind),
+            ),
+            model_runner=SimpleNamespace(load_model=lambda: events.append("load")),
+            rank=3,
+            local_rank=1,
+        )
+
+    TPUWorker.load_model(worker(False))
+    TPUWorker.load_model(worker(True, numa_bind=True))
+    assert events == ["load", "load"]
+    events.clear()
+    TPUWorker.load_model(worker(True))
+    assert events == [("pin", (3, 1)), "load"]
+
+
 @pytest.mark.parametrize("managed_by_vllm, runtime_threads", [(True, 1), (False, 2)])
 def test_load_model_patches_loads_releases_then_sets_runtime_threads(
     monkeypatch, managed_by_vllm, runtime_threads
@@ -1090,7 +1125,8 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
         monkeypatch.delenv(OMP_NUM_THREADS_SET_BY_VLLM, raising=False)
     events = []
     config = object()
-    vllm_config = object()
+    # CPU pinning is off (the default), so the loading thread is not pinned.
+    vllm_config = SimpleNamespace(additional_config={})
     monkeypatch.setattr(
         patch_registry, "apply", lambda stage, **kwargs: events.append((stage, kwargs))
     )
