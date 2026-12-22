@@ -17,11 +17,15 @@ NumPy top-k, in Pallas interpret mode: decode row counts (partial last
 blocks, several blocks), ranks, slot-list depths down to 1 (many passes),
 coarse scores (many ties), rows that see fewer blocks than topk or none,
 garbage (NaN / inf) past every row's context, and picks crowded into one
-column slot."""
+column slot; each with the served picks and with `sentinel` (the c32 split
+layer's)."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_select
 
@@ -71,19 +75,45 @@ def _inputs(num_rows, num_cols, *, dcp, seed, crowd=False):
     return scores, pos
 
 
-def _both(scores, pos, depth, pair=2, **kw):
+def _sentinel_packed(scores, pos, *, depth, pair, rank, **kw):
+    """`decode_candidates_packed`'s call with `_slot_candidates_kernel` sentinel."""
+    num_rows, num_cols = scores.shape
+    parts = msa_dcp.decode_candidates_parts(
+        num_rows, num_cols, block_size=BLOCK_SIZE, topk=TOPK, depth=depth, pair=pair,
+        sentinel=True, **kw,
+    )
+    p = np.full((1, parts["pos_lanes"]), -BLOCK_SIZE, np.int32)
+    p[0, :num_rows] = pos
+    return pl.pallas_call(
+        parts["kern"],
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pl.ANY),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        out_shape=jax.ShapeDtypeStruct((num_rows, 2 * TOPK), jnp.float32),
+        scratch_shapes=list(parts["scratch"]),
+        interpret=True,
+    )(msa_dcp.rank_array(rank), jnp.asarray(p), jnp.asarray(scores))
+
+
+def _both(scores, pos, depth, pair=2, sentinel=False, **kw):
     s = jnp.asarray(scores[:, None, :])
     p = jnp.asarray(pos)
-    got = msa_dcp.decode_candidates_packed(
-        s,
-        p,
-        block_size=BLOCK_SIZE,
-        topk=TOPK,
-        depth=depth,
-        pair=pair,
-        interpret=True,
-        **kw,
-    )
+    if sentinel:
+        got = _sentinel_packed(scores, pos, depth=depth, pair=pair, **kw)
+    else:
+        got = msa_dcp.decode_candidates_packed(
+            s,
+            p,
+            block_size=BLOCK_SIZE,
+            topk=TOPK,
+            depth=depth,
+            pair=pair,
+            interpret=True,
+            **kw,
+        )
     base = msa_dcp.pack_candidates(
         *msa_dcp.local_candidates(
             s, p, block_size=BLOCK_SIZE, topk=TOPK, interpret=True, **kw
@@ -104,27 +134,30 @@ def _both(scores, pos, depth, pair=2, **kw):
     ],
 )
 @pytest.mark.parametrize("rank,dcp", [(0, 4), (3, 4), (1, 2)])
-def test_slot_candidates_bitwise(num_rows, num_cols, depth, crowd, rank, dcp):
+@pytest.mark.parametrize("sentinel", [False, True])
+def test_slot_candidates_bitwise(num_rows, num_cols, depth, crowd, rank, dcp, sentinel):
     scores, pos = _inputs(
         num_rows, num_cols, dcp=dcp, seed=num_rows + num_cols + rank, crowd=crowd
     )
     kw = dict(init_blocks=1, local_blocks=2, rank=rank, dcp=dcp)
-    got, base = _both(scores, pos, depth, **kw)
+    got, base = _both(scores, pos, depth, sentinel=sentinel, **kw)
     want = _reference(scores, pos, **kw)
     np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
     np.testing.assert_array_equal(got, want)
 
 
 @pytest.mark.parametrize("pair", [1, 2])
-def test_slot_candidates_block_pairs(pair):
+@pytest.mark.parametrize("sentinel", [False, True])
+def test_slot_candidates_block_pairs(pair, sentinel):
     """Blocks picking alone or in pairs, with an odd block count."""
     scores, pos = _inputs(300, 256, dcp=4, seed=11, crowd=True)
     kw = dict(init_blocks=1, local_blocks=2, rank=1, dcp=4)
-    got, base = _both(scores, pos, 3, pair=pair, **kw)
+    got, base = _both(scores, pos, 3, pair=pair, sentinel=sentinel, **kw)
     np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
 
 
-def test_slot_candidates_all_equal_scores():
+@pytest.mark.parametrize("sentinel", [False, True])
+def test_slot_candidates_all_equal_scores(sentinel):
     """All-equal scores: picks are the lowest blocks; one slot list per
     column mod 32 runs out after `depth` picks of its slot."""
     scores = np.zeros((40, 256), np.float32)
@@ -132,37 +165,38 @@ def test_slot_candidates_all_equal_scores():
     pos[1::2] = 9 * 4 * BLOCK_SIZE
     kw = dict(init_blocks=0, local_blocks=0, rank=2, dcp=4)
     for depth in (1, 3):
-        got, base = _both(scores, pos, depth, **kw)
+        got, base = _both(scores, pos, depth, sentinel=sentinel, **kw)
         np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
 
 
-def test_reference_catches_a_wrong_order():
+@pytest.mark.parametrize("sentinel", [False, True])
+def test_reference_catches_a_wrong_order(sentinel):
     """Control: the bitwise comparison sees the picks of a row reversed."""
     scores, pos = _inputs(96, 256, dcp=4, seed=3)
     kw = dict(init_blocks=1, local_blocks=2, rank=0, dcp=4)
-    got, base = _both(scores, pos, 4, **kw)
+    got, base = _both(scores, pos, 4, sentinel=sentinel, **kw)
     assert not np.array_equal(got[:, TOPK - 1 :: -1], base[:, :TOPK])
 
 
-@pytest.mark.parametrize("num_rows,num_cols,rank,dcp,loop_blocks", [
-    (64, 256, 5, 8, False), (128, 384, 2, 8, False), (96, 256, 1, 2, False),
-    (256, 256, 3, 8, True), (384, 384, 6, 8, True),  # c32 split T64 / T96: the blocks in a loop
+@pytest.mark.parametrize("num_rows,num_cols,rank,dcp,loop_blocks,sentinel,scores_vmem", [
+    (64, 256, 5, 8, False, False, False), (128, 384, 2, 8, False, False, False), (96, 256, 1, 2, False, False, False),
+    (256, 256, 3, 8, True, False, False), (384, 384, 6, 8, True, False, False),  # T64 / T96: the blocks in a loop
+    (64, 256, 5, 8, False, True, False), (96, 256, 1, 2, False, True, False),  # c32 split: sentinel
+    (256, 384, 2, 8, False, True, True), (384, 384, 6, 8, True, True, True),  # c32 split: the scores in VMEM
 ])
-def test_candidates_parts_in_parent(num_rows, num_cols, rank, dcp, loop_blocks):
+def test_candidates_parts_in_parent(num_rows, num_cols, rank, dcp, loop_blocks, sentinel, scores_vmem):
     """decode_candidates_parts run as an MKB stage (stage.run, scratch in run_scoped, output copied to HBM) =
     decode_candidates_packed, bit for bit (c32 split: vrank = lane * 2 + dcp rank, vdcp = 8), with the blocks
-    unrolled in pairs or in a loop (loop_blocks)."""
-    import jax
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import tpu as pltpu
-
+    unrolled in pairs or in a loop (loop_blocks), the served or the sentinel picks, the scores in HBM or VMEM
+    (scores_vmem)."""
     from vllm_torchtpu.kernels.experimental.mkb import stage
 
     scores, pos = _inputs(num_rows, num_cols, dcp=dcp, seed=num_rows + rank)
     kw = dict(block_size=BLOCK_SIZE, topk=TOPK, init_blocks=1, local_blocks=4, dcp=dcp, depth=6)
     want = msa_dcp.decode_candidates_packed(jnp.asarray(scores[:, None, :]), jnp.asarray(pos), rank=rank,
                                             interpret=True, **kw)
-    parts = msa_dcp.decode_candidates_parts(num_rows, num_cols, loop_blocks=loop_blocks, **kw)
+    parts = msa_dcp.decode_candidates_parts(num_rows, num_cols, loop_blocks=loop_blocks, sentinel=sentinel,
+                                            scores_in_vmem=scores_vmem, **kw)
     p = np.full((1, parts["pos_lanes"]), -BLOCK_SIZE, np.int32)
     p[0, :num_rows] = pos
 
@@ -172,7 +206,7 @@ def test_candidates_parts_in_parent(num_rows, num_cols, rank, dcp, loop_blocks):
     got = pl.pallas_call(
         parent,
         in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), pl.BlockSpec(memory_space=pltpu.VMEM),
-                  pl.BlockSpec(memory_space=pl.ANY)],
+                  pl.BlockSpec(memory_space=pltpu.VMEM if scores_vmem else pl.ANY)],
         out_specs=pl.BlockSpec(memory_space=pl.ANY),
         out_shape=jax.ShapeDtypeStruct((num_rows, 2 * TOPK), jnp.float32),
         interpret=True,

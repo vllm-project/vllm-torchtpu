@@ -179,7 +179,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
                                          local_blocks=1, dcp=g.dcp * lanes,
                                          depth=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS,
                                          loop_blocks=nrows >= CANDIDATES_LOOP_MIN_ROWS
-                                         and nrows % msa_dcp._SLOT_ROWS == 0)
+                                         and nrows % msa_dcp._SLOT_ROWS == 0,
+                                         sentinel=True, scores_in_vmem=nrows % msa_dcp._SLOT_ROWS == 0)
     assert cp["pos_lanes"] == plan.cand_pos.shape[1], (cp["pos_lanes"], plan.cand_pos.shape)
     idx_scratch, idx_scr_bytes = indexer_loop.scratch_shapes(
         idx.shape, idx.dtype, plan.itable.shape, plan.itable.dtype, block_q=plan.block_q,

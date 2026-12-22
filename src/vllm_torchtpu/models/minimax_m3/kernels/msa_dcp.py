@@ -481,7 +481,7 @@ _SLOTS = 32
 def _slot_candidates_kernel(
     rank_ref,
     pos_ref,
-    scores_hbm,
+    scores_ref,
     out_ref,
     raw_ref,
     s_ref,
@@ -500,6 +500,8 @@ def _slot_candidates_kernel(
     depth,
     pair,
     loop_blocks=False,
+    sentinel=False,
+    scores_in_vmem=False,
 ):
     """`_candidates_kernel_t`'s picks in about one pass instead of `topk`.
 
@@ -522,19 +524,36 @@ def _slot_candidates_kernel(
 
     `loop_blocks` (pair 1, whole blocks): the blocks run in a loop rather than
     unrolled, so the code holds one block's passes (a parent kernel whose code is
-    reloaded at every call). The same picks."""
+    reloaded at every call). The same picks.
+
+    `sentinel`: the same picks by shorter dependent chains. A row stops at a
+    sentinel entry instead of a per-pick run-out reduction (`emit`), list
+    columns and the block's column count are f32 (exact integers), every pass
+    of a block runs one emit body, and later passes rescan only the 32-column
+    groups a row sees. `scores_in_vmem` (with `sentinel`, whole blocks):
+    ``scores_ref`` is in VMEM and its chunks are transposed from there
+    (``raw_ref`` and ``sem`` unused)."""
     rank = rank_ref[0]
-    num_cols = scores_hbm.shape[1]
+    num_cols = scores_ref.shape[1]
     max_chunks = num_cols // _SLOT_CHUNK
     num_blocks = -(-num_rows // _SLOT_ROWS)
     groups = _SLOT_CHUNK // _SLOTS
     max_passes = -(-topk // depth)
     neg = jnp.float32(_NEG_INF)
     iota = jax.lax.broadcasted_iota(jnp.int32, (_SLOTS, _SLOT_ROWS), 0)
+    if sentinel:
+        # The lists' doubled columns (`emit`) as f32 (exact: below 2**24), so a
+        # pick's lowest-column reduction is a chain of f32 mins.
+        col2_iota = (2 * iota).astype(jnp.float32)
+        no_col = jnp.float32(_NO_COLUMN)
     out_row = jax.lax.broadcasted_iota(jnp.int32, (topk, _SLOT_ROWS), 0)
 
     assert not loop_blocks or (pair == 1 and num_rows % _SLOT_ROWS == 0), (
         pair,
+        num_rows,
+    )
+    assert not scores_in_vmem or (sentinel and num_rows % _SLOT_ROWS == 0), (
+        sentinel,
         num_rows,
     )
 
@@ -547,18 +566,33 @@ def _slot_candidates_kernel(
     def lanes_of(b):
         return pl.ds(row0_of(b), _SLOT_ROWS)
 
+    # `sentinel`: chunks_ref holds each block's column count instead.
     for b in range(num_blocks):
         lanes = lanes_of(b)
         nv = pos_ref[:, lanes] // block_size + 1
         cols = jnp.maximum(nv - rank + dcp - 1, 0) // dcp
-        chunks = jnp.minimum(-(-cols // _SLOT_CHUNK), max_chunks)
-        chunks_ref[b] = jnp.max(chunks)
+        if sentinel:
+            # f32 (exact): an int32 lane max lowers to two dependent cross-lane reductions.
+            chunks_ref[b] = jnp.max(cols.astype(jnp.float32)).astype(jnp.int32)
+        else:
+            chunks = jnp.minimum(-(-cols // _SLOT_CHUNK), max_chunks)
+            chunks_ref[b] = jnp.max(chunks)
+
+    def spans(b, width):
+        """`sentinel`: block ``b``'s spans of ``width`` (a power of two)
+        columns holding a column one of its rows sees (a shift: the count is
+        not negative)."""
+        last = (chunks_ref[b] + width - 1) >> (width.bit_length() - 1)
+        return jnp.minimum(last, -(-num_cols // width))
+
+    def num_chunks(b):
+        return spans(b, _SLOT_CHUNK) if sentinel else chunks_ref[b]
 
     def copy(b, j):
         rows = _SLOT_ROWS if loop_blocks else min(_SLOT_ROWS, num_rows - b * _SLOT_ROWS)
         base = pl.multiple_of(j * _SLOT_CHUNK, _SLOT_CHUNK)
         return pltpu.make_async_copy(
-            scores_hbm.at[pl.ds(row0_of(b), rows), pl.ds(base, _SLOT_CHUNK)],
+            scores_ref.at[pl.ds(row0_of(b), rows), pl.ds(base, _SLOT_CHUNK)],
             raw_ref.at[j, pl.ds(0, rows)],
             sem.at[j],
         )
@@ -568,7 +602,7 @@ def _slot_candidates_kernel(
             copy(b, j).start()
             return carry
 
-        jax.lax.fori_loop(0, chunks_ref[b], body, 0)
+        jax.lax.fori_loop(0, num_chunks(b), body, 0)
 
     def insert(lists, x, xc):
         # x's columns follow every listed one of their slots: x goes before
@@ -587,10 +621,11 @@ def _slot_candidates_kernel(
             new_cols.append(c)
         return tuple(new_vals), tuple(new_cols)
 
-    empty = (
-        (jnp.full((_SLOTS, _SLOT_ROWS), _NEG_INF, jnp.float32),) * depth,
-        (jnp.full((_SLOTS, _SLOT_ROWS), _NO_COLUMN, jnp.int32),) * depth,
-    )
+    empty_vals = (jnp.full((_SLOTS, _SLOT_ROWS), _NEG_INF, jnp.float32),) * depth
+    if sentinel:
+        empty = (empty_vals, (jnp.full((_SLOTS, _SLOT_ROWS), no_col, jnp.float32),) * depth)
+    else:
+        empty = (empty_vals, (jnp.full((_SLOTS, _SLOT_ROWS), _NO_COLUMN, jnp.int32),) * depth)
 
     def emit(items):
         """Up to `topk` picks per unfinished row from each ``(slot lists,
@@ -629,37 +664,105 @@ def _slot_candidates_kernel(
             active = active & (ran_out == 0) & (~finished)
             return vals, cols, full, pops, out_s, out_b, cnt, active, done, ts, tc
 
+        def sentinel_step(carry):
+            """`step` on doubled f32 columns (`col2`): a full slot's list is
+            refilled from below by a sentinel just after its last entry (same
+            score, column ``2 c + 1``); a row stops when the sentinel wins a
+            pick, i.e. when the slot's unlisted scores could hold the next pick,
+            with no per-pick reduction of its own."""
+            vals, cols, fill_v, fill_c, pp, out_s, out_b, cnt, active, done, ts, tc = carry
+            m = jnp.max(vals[0], axis=0, keepdims=True)
+            c = jnp.min(jnp.where(vals[0] == m, cols[0], no_col), axis=0, keepdims=True)
+            ci = c.astype(jnp.int32)
+            real = m > _NEG_INF
+            live = active & ~(real & ((ci & 1) == 1))
+            at = live & (out_row == cnt)
+            out_s = jnp.where(at, m, out_s)
+            out_b = jnp.where(at, jnp.where(real, (ci >> 1) * dcp + rank, -1), out_b)
+            # Ungated: a row that does not take this pick never reads its lists again.
+            # Levels below the head shift for the previous pick only now (off
+            # this pick's chain); the head shifts at once.
+            vals = vals[:1] + tuple(
+                jnp.where(pp, vals[i + 1] if i + 1 < depth else fill_v, vals[i])
+                for i in range(1, depth)
+            )
+            cols = cols[:1] + tuple(
+                jnp.where(pp, cols[i + 1] if i + 1 < depth else fill_c, cols[i])
+                for i in range(1, depth)
+            )
+            pop = cols[0] == c
+            vals = (jnp.where(pop, vals[1] if depth > 1 else fill_v, vals[0]),) + vals[1:]
+            cols = (jnp.where(pop, cols[1] if depth > 1 else fill_c, cols[0]),) + cols[1:]
+            ts = jnp.where(live, m, ts)
+            tc = jnp.where(live, c, tc)
+            cnt = cnt + live.astype(jnp.int32)
+            finished = live & ((~real) | (cnt >= topk))
+            done = done | finished
+            active = live & (~finished)
+            return vals, cols, fill_v, fill_c, pop, out_s, out_b, cnt, active, done, ts, tc
+
         carries = []
         for (vals, cols), blk in items:
             done = pos_state_ref[blk, 1, 1:2] > 0
+            if sentinel:  # (fill_v, fill_c, previous pops): `sentinel_step`
+                runout = (
+                    jnp.where(vals[depth - 1] > _NEG_INF, vals[depth - 1], neg),
+                    cols[depth - 1] + 1,
+                    jnp.zeros((_SLOTS, _SLOT_ROWS), jnp.bool_),
+                )
+            else:  # (full, pops): `step`
+                runout = (
+                    vals[depth - 1] > _NEG_INF,
+                    jnp.zeros((_SLOTS, _SLOT_ROWS), jnp.int32),
+                )
             carries.append(
                 (
                     vals,
                     cols,
-                    vals[depth - 1] > _NEG_INF,
-                    jnp.zeros((_SLOTS, _SLOT_ROWS), jnp.int32),
+                    *runout,
                     state_ref[blk, 0],
                     pos_state_ref[blk, 0],
                     pos_state_ref[blk, 1, 0:1],
                     ~done,
                     done,
                     state_ref[blk, 1, 0:1],
-                    pos_state_ref[blk, 1, 2:3],
+                    pos_state_ref[blk, 1, 2:3].astype(jnp.float32)
+                    if sentinel
+                    else pos_state_ref[blk, 1, 2:3],
                 )
             )
         # Unrolled: Mosaic does not carry the [1, rows] lane state through
         # a loop (layouts differ in and out).
         for _ in range(topk):
-            carries = [step(carry) for carry in carries]
+            carries = [(sentinel_step if sentinel else step)(carry) for carry in carries]
         for carry, (_, blk) in zip(carries, items):
-            _, _, _, _, out_s, out_b, cnt, _, done, ts, tc = carry
+            out_s, out_b, cnt, _, done, ts, tc = carry[-7:]
             state_ref[blk, 0] = out_s
             pos_state_ref[blk, 0] = out_b
             state_ref[blk, 1, 0:1] = ts
             pos_state_ref[blk, 1, 0:1] = cnt
             pos_state_ref[blk, 1, 1:2] = done.astype(jnp.int32)
-            pos_state_ref[blk, 1, 2:3] = tc
-            flag_ref[blk] = jnp.min(done.astype(jnp.int32))
+            if sentinel:
+                pos_state_ref[blk, 1, 2:3] = tc.astype(jnp.int32)
+                flag_ref[blk] = jnp.min(done.astype(jnp.float32)).astype(jnp.int32)
+            else:
+                pos_state_ref[blk, 1, 2:3] = tc
+                flag_ref[blk] = jnp.min(done.astype(jnp.int32))
+
+    def init_state(b):
+        state_ref[b, 0] = jnp.full((topk, _SLOT_ROWS), _NEG_INF, jnp.float32)
+        state_ref[b, 1] = jnp.full((topk, _SLOT_ROWS), _NEG_INF, jnp.float32)
+        pos_state_ref[b, 0] = jnp.full((topk, _SLOT_ROWS), -1, jnp.int32)
+        pos_state_ref[b, 1] = jnp.zeros((topk, _SLOT_ROWS), jnp.int32)
+
+    def start_next(b):
+        """The raw chunks are all read: copy the next block's meanwhile."""
+        if scores_in_vmem:
+            return
+        if loop_blocks:
+            pl.when(b + 1 < num_blocks)(lambda: start(b + 1))
+        elif b + 1 < num_blocks:
+            start(b + 1)
 
     def first_pass(b):
         num_chunks = chunks_ref[b]
@@ -688,19 +791,12 @@ def _slot_candidates_kernel(
                 lists = insert(lists, s, col)
             return lists
 
-        state_ref[b, 0] = jnp.full((topk, _SLOT_ROWS), _NEG_INF, jnp.float32)
-        state_ref[b, 1] = jnp.full((topk, _SLOT_ROWS), _NEG_INF, jnp.float32)
-        pos_state_ref[b, 0] = jnp.full((topk, _SLOT_ROWS), -1, jnp.int32)
-        pos_state_ref[b, 1] = jnp.zeros((topk, _SLOT_ROWS), jnp.int32)
+        init_state(b)
         lists = jax.lax.fori_loop(0, num_chunks, first, empty)
-        # The raw chunks are all read: copy the next block's meanwhile.
-        if loop_blocks:
-            pl.when(b + 1 < num_blocks)(lambda: start(b + 1))
-        elif b + 1 < num_blocks:
-            start(b + 1)
+        start_next(b)
         return lists
 
-    def finish(b):
+    def later_passes(b):
         num_chunks = chunks_ref[b]
         par = b % pair
 
@@ -724,6 +820,81 @@ def _slot_candidates_kernel(
             return carry
 
         jax.lax.fori_loop(1, max_passes, again, 0)
+
+    def sentinel_first_lists(b):
+        """Pass 0's slot lists of block ``b``: its chunks transposed, masked,
+        stored to ``s_ref`` for later passes and inserted."""
+        nv = pos_ref[:, lanes_of(b)] // block_size + 1
+        par = b % pair
+
+        def first(j, lists):
+            if scores_in_vmem:
+                base = pl.multiple_of(j * _SLOT_CHUNK, _SLOT_CHUNK)
+                block = scores_ref[lanes_of(b), pl.ds(base, _SLOT_CHUNK)].T
+            else:
+                copy(b, j).wait()
+                block = raw_ref[j].T
+            for h in range(groups):
+                base = j * _SLOT_CHUNK + h * _SLOTS
+                s = slot_mask(
+                    block[h * _SLOTS : (h + 1) * _SLOTS], iota + base, nv, rank,
+                    dcp=dcp, init_blocks=init_blocks, local_blocks=local_blocks,
+                )
+                s_ref[par, pl.ds(pl.multiple_of(base, _SLOTS), _SLOTS), :] = s
+                lists = insert(lists, s, col2_iota + (2 * base).astype(jnp.float32))
+            return lists
+
+        lists = jax.lax.fori_loop(0, spans(b, _SLOT_CHUNK), first, empty)
+        start_next(b)
+        return lists
+
+    def sentinel_rescan_lists(b):
+        """A later pass's slot lists of block ``b``: its stored scores after
+        its last picks (``ts``, ``tc``), or empty lists once every row is
+        done. Only the groups holding a column a row sees: past them every
+        score is -inf, which no list takes."""
+        par = b % pair
+        ts = state_ref[b, 1, 0:1]
+        tc = pos_state_ref[b, 1, 2:3].astype(jnp.float32)
+
+        def rescan(g, lists):
+            base = pl.multiple_of(g * _SLOTS, _SLOTS)
+            s = s_ref[par, pl.ds(base, _SLOTS), :]
+            col2 = col2_iota + (2 * base).astype(jnp.float32)
+            later = (s < ts) | ((s == ts) & (col2 > tc))
+            return insert(lists, jnp.where(later, s, _NEG_INF), col2)
+
+        trips = jnp.where(flag_ref[b] == 0, spans(b, _SLOTS), 0)
+        return jax.lax.fori_loop(0, trips, rescan, empty)
+
+    def passes(blocks):
+        """The passes over `blocks` before `finish`: `sentinel` runs up to
+        `max_passes` passes while a row of one is unfinished, all with one
+        emit (a finished block's emit changes nothing); else the first pass
+        (`finish` runs a block's later ones)."""
+        if not sentinel:
+            emit([(first_pass(b), b) for b in blocks])
+            return
+        for b in blocks:
+            init_state(b)
+            flag_ref[b] = 0
+
+        def again(p, carry):
+            @pl.when(functools.reduce(jnp.logical_or, [flag_ref[b] == 0 for b in blocks]))
+            def _():
+                emit([
+                    (jax.lax.cond(p == 0, functools.partial(sentinel_first_lists, b),
+                                  functools.partial(sentinel_rescan_lists, b)), b)
+                    for b in blocks
+                ])
+
+            return carry
+
+        jax.lax.fori_loop(0, max_passes, again, 0)
+
+    def finish(b):
+        if not sentinel:
+            later_passes(b)
         rows = _SLOT_ROWS if loop_blocks else min(_SLOT_ROWS, num_rows - b * _SLOT_ROWS)
         picks = jnp.concatenate(
             [
@@ -735,10 +906,11 @@ def _slot_candidates_kernel(
         ).T
         out_ref[pl.ds(row0_of(b), rows), :] = picks[:rows, : 2 * topk]
 
-    start(0)
+    if not scores_in_vmem:
+        start(0)
     if loop_blocks:
         def block(b, carry):
-            emit([(first_pass(b), b)])
+            passes([b])
             finish(b)
             return carry
 
@@ -746,7 +918,7 @@ def _slot_candidates_kernel(
         return
     for b0 in range(0, num_blocks, pair):
         blocks = list(range(b0, min(b0 + pair, num_blocks)))
-        emit([(first_pass(b), b) for b in blocks])
+        passes(blocks)
         for b in blocks:
             finish(b)
 
@@ -842,12 +1014,15 @@ def decode_candidates_parts(
     depth: int,
     pair: int = 2,
     loop_blocks: bool = False,
+    sentinel: bool = False,
+    scores_in_vmem: bool = False,
 ) -> dict:
     """`decode_candidates_packed`'s body for a parent kernel (MKB stage.run): kern(rank_smem [1], pos VMEM
     [1, pos_lanes] i32 (lanes past num_rows = -block_size), scores HBM/ANY [num_rows, num_cols],
     out VMEM [num_rows, 2 * topk] f32, *scratch). The served call uses the same body and scratch.
     loop_blocks: the blocks in a loop, one at a time (`_slot_candidates_kernel`;
-    pair 1)."""
+    pair 1). sentinel / scores_in_vmem: `_slot_candidates_kernel`'s (the scores
+    operand VMEM: no chunk copies)."""
     num_blocks = -(-num_rows // _SLOT_ROWS)
     pair = 1 if loop_blocks else max(1, min(pair, num_blocks))
     kernel = functools.partial(
@@ -861,10 +1036,13 @@ def decode_candidates_parts(
         depth=depth,
         pair=pair,
         loop_blocks=loop_blocks,
+        sentinel=sentinel,
+        scores_in_vmem=scores_in_vmem,
     )
     max_chunks = num_cols // _SLOT_CHUNK
+    raw_chunks = 1 if scores_in_vmem else max_chunks
     scratch = (
-        pltpu.VMEM((max_chunks, _SLOT_ROWS, _SLOT_CHUNK), jnp.float32),
+        pltpu.VMEM((raw_chunks, _SLOT_ROWS, _SLOT_CHUNK), jnp.float32),
         pltpu.VMEM((pair, num_cols, _SLOT_ROWS), jnp.float32),
         pltpu.VMEM((num_blocks, 2, topk, _SLOT_ROWS), jnp.float32),
         pltpu.VMEM((num_blocks, 2, topk, _SLOT_ROWS), jnp.int32),
@@ -872,7 +1050,7 @@ def decode_candidates_parts(
         pltpu.SMEM((num_blocks,), jnp.int32),
         pltpu.SMEM((num_blocks,), jnp.int32),
     )
-    vmem = 4 * (max_chunks * _SLOT_ROWS * _SLOT_CHUNK + pair * num_cols * _SLOT_ROWS
+    vmem = 4 * (raw_chunks * _SLOT_ROWS * _SLOT_CHUNK + pair * num_cols * _SLOT_ROWS
                 + 4 * num_blocks * topk * _SLOT_ROWS + num_rows * 2 * topk)
     return dict(kern=kernel, scratch=scratch, pos_lanes=num_blocks * _SLOT_ROWS, vmem_bytes=vmem)
 
