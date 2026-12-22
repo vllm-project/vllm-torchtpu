@@ -13,6 +13,8 @@
 # limitations under the License.
 """Routing helpers for TPU local MoE kernels."""
 
+import functools
+
 import torch
 import vllm.envs as vllm_envs
 
@@ -448,9 +450,19 @@ def get_experts_start(layer) -> int | None:
     return layer.moe_config.ep_rank * base + min(layer.moe_config.ep_rank, remainder)
 
 
-def register_experts_start_buffer(layer, *, device: torch.device) -> None:
+@functools.cache
+def _shared_experts_start(experts_start: int, device: torch.device) -> torch.Tensor:
+    return torch.tensor(experts_start, dtype=torch.int32, device=device)
+
+
+def register_experts_start_buffer(
+    layer, *, device: torch.device, shared: bool = False
+) -> None:
     """Register ``layer._experts_start`` as a persistent 0-d int32 buffer
-    (``None`` for non-EP layers).
+    (``None`` for non-EP layers). With ``shared``, every layer of this rank
+    with the same value registers one tensor, so a compiled step reads it
+    once rather than once per layer (each read of a 0-d HBM buffer into a
+    kernel's SMEM is a synchronous copy).
 
     Call once per layer -- e.g. from ``process_weights_after_loading`` --
     before the first forward call. Registering this as a buffer, rather than
@@ -468,11 +480,11 @@ def register_experts_start_buffer(layer, *, device: torch.device) -> None:
     the compiled graph as runtime data, not compile-time constants.
     """
     experts_start = get_experts_start(layer)
-    buffer = (
-        torch.tensor(experts_start, dtype=torch.int32, device=device)
-        if experts_start is not None
-        else None
-    )
+    buffer = None
+    if experts_start is not None and shared:
+        buffer = _shared_experts_start(experts_start, device)
+    elif experts_start is not None:
+        buffer = torch.tensor(experts_start, dtype=torch.int32, device=device)
     layer.register_buffer("_experts_start", buffer, persistent=False)
 
 

@@ -468,7 +468,11 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
                 "Ring-replicated experts run on fused_moe_gmm, not on the "
                 "pipelined collective path."
             )
-        moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
+        # One tensor for every layer: the decode ring routing kernel takes its
+        # group from it in SMEM, a synchronous load per distinct buffer.
+        moe_routing.register_experts_start_buffer(
+            layer, device=layer.w13_weight.device, shared=True
+        )
         # The packed-rows variant serves sequence-parallel steps
         # (``Inkling2MoE.forward_token_shard``).
         for rows_packed in {False, self.takes_packed_rows(layer)}:
