@@ -16,31 +16,33 @@ attention KV of the prefix and the state block at the hit boundary, so both
 must stay usable together through prefill, decode and free."""
 
 import inspect
+from unittest.mock import MagicMock
 
 import pytest
 import torch
+import vllm.platforms
 from mamba_manager_test_utils import Geometry, make_kv_cache_manager, make_request
 from model_features_test_utils import turn_on
 from vllm.utils.hashing import sha256
+from vllm.v1 import kv_cache_spec_registry
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import init_none_hash
-from vllm.v1.core.single_type_kv_cache_manager import (
-    KVCacheSpecRegistry,
-    MambaManager,
-)
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     MambaSpec,
 )
+from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
 
 from vllm_torchtpu import model_features, patch_registry
 from vllm_torchtpu.core import mamba_checkpoint_retention as mcr
 from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 B = 16
 ATTN, STATE = 0, 1  # Group ids in make_kv_cache_manager.
@@ -307,6 +309,30 @@ def test_spec_swap_follows_the_feature(monkeypatch):
     assert swapped.page_size_bytes == align.page_size_bytes
     assert mcr.maybe_retained_checkpoint_mamba_spec(none) is none
     assert mcr.maybe_retained_checkpoint_mamba_spec(runner_slot) is runner_slot
+
+
+def test_platform_hook_registers_retained_checkpoint_spec(monkeypatch):
+    """First manager lookup invokes TpuPlatform.register_custom_kv_cache_specs
+    and maps RetainedCheckpointMambaSpec to RetainedCheckpointMambaManager."""
+    monkeypatch.setattr(kv_cache_spec_registry, "_REGISTRY_KVCACHESPEC_LIST", {})
+    monkeypatch.setattr(kv_cache_spec_registry, "_REGISTRY_ROLE_MANAGERS", {})
+    monkeypatch.setattr(vllm.platforms, "_current_platform", TpuPlatform)
+    hook = MagicMock(wraps=TpuPlatform.register_custom_kv_cache_specs)
+    monkeypatch.setattr(TpuPlatform, "register_custom_kv_cache_specs", hook)
+
+    align = MambaSpec(
+        block_size=B, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"
+    )
+    retained = mcr.RetainedCheckpointMambaSpec(
+        block_size=B, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"
+    )
+    assert (
+        KVCacheSpecRegistry.get_manager_class(retained)
+        is mcr.RetainedCheckpointMambaManager
+    )
+    hook.assert_called_once()
+    assert KVCacheSpecRegistry.get_uniform_type_base_spec(retained) is MambaSpec
+    assert KVCacheSpecRegistry.get_manager_class(align) is MambaManager
 
 
 def test_free_order_patch_is_inert_when_off(monkeypatch):
