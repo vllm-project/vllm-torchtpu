@@ -840,6 +840,7 @@ _EXPERIMENTAL_MODEL_PIPELINES = frozenset(
     {".buildkite/pipeline_cpu.yml", ".buildkite/pipeline_tests.yml"}
 )
 _MERGED_PR_RE = re.compile(r"\(#([0-9]+)\)$")
+_MERGE_COMMIT_PR_RE = re.compile(r"^Merge pull request #([0-9]+)\b")
 # Keep in sync with .buildkite/pipeline_verify.yml and
 # .buildkite/scripts/nightly_report.sh.
 _RELEASE_TAG_RE = re.compile(r"^v?[0-9]+(\.[a-zA-Z0-9]+)*([a-zA-Z]+[0-9]*)?$")
@@ -1197,6 +1198,81 @@ def _format_request_error(exc: BaseException) -> str:
         else str(exc)
     )
     return " ".join(msg.split()) or "HTTP request failed"
+
+
+def combine_merge_queue_extras(
+    per_pr_extras: Sequence[tuple[str, ...]],
+) -> tuple[str, ...]:
+    """Aggregate `/ci merge` extras across all PRs in a merge group.
+
+    Under GitHub's `HEADGREEN` strategy, a later PR's passing build merges all
+    earlier PRs in the batch. To guarantee a later build runs a superset of
+    every earlier PR's requested checks:
+    - additive extras (`perf-eval`, `nightly-suite`) are unioned across the batch;
+    - `precheck-only` applies only when every PR in the batch requested it and
+      no PR requested an additive extra.
+    """
+    additive = tuple(
+        sorted(
+            {
+                extra
+                for extras in per_pr_extras
+                for extra in extras
+                if extra != "precheck-only"
+            }
+        )
+    )
+    if additive:
+        return additive
+    if per_pr_extras and all("precheck-only" in extras for extras in per_pr_extras):
+        return ("precheck-only",)
+    return ()
+
+
+def _merge_queue_group_pr_numbers(
+    ctx: BuildContext, *, env: Mapping[str, str]
+) -> tuple[tuple[str, ...], bool]:
+    """Return `(pr_numbers, complete)` for all PRs in a merge group.
+
+    Uses the commit range `diff_base..ctx.commit` already fetched by
+    `_changed_files`. `complete` is `False` if git log fails or a multi-commit
+    merge group contains a commit whose PR number cannot be parsed (in which
+    case the caller must not honor `precheck-only`).
+    """
+    head_pr = ctx.merge_queue_pr_number
+    if not head_pr:
+        return (), False
+    diff_base = ctx.merge_queue_base_commit or f"origin/{ctx.merge_queue_base_branch}"
+    res = _git(
+        "log",
+        "--first-parent",
+        "--reverse",
+        "--format=%s",
+        f"{diff_base}..{ctx.commit}",
+        env=env,
+    )
+    if res.returncode != 0:
+        return (head_pr,), False
+
+    subjects = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if not subjects:
+        return (head_pr,), True
+
+    pr_numbers: list[str] = []
+    complete = True
+    for subject in subjects:
+        match = _MERGED_PR_RE.search(subject) or _MERGE_COMMIT_PR_RE.match(subject)
+        if match is None:
+            if len(subjects) > 1:
+                complete = False
+            continue
+        pr_num = match.group(1)
+        if pr_num not in pr_numbers:
+            pr_numbers.append(pr_num)
+
+    if head_pr not in pr_numbers:
+        pr_numbers.append(head_pr)
+    return tuple(pr_numbers), complete
 
 
 def _merge_queue_pr_extras(
@@ -1973,38 +2049,60 @@ def run_bootstrap(
         and not _RELEASE_BRANCH_RE.match(ctx.merge_queue_base_branch)
         and ctx.merge_queue_pr_number
     ):
-        mq_extras: tuple[str, ...] = ()
-        mq_actor = ""
-        mq_err: str | None = None
-        for attempt in range(1, _MQ_EXTRAS_ATTEMPTS + 1):
-            mq_extras, mq_actor, mq_err = _merge_queue_pr_extras(
-                ctx.merge_queue_pr_number, env=child_env
-            )
-            if mq_err is None:
-                break
-            print(f"Could not read /ci merge extras (attempt {attempt}): {mq_err}")
-            if attempt < _MQ_EXTRAS_ATTEMPTS:
-                time.sleep(_MQ_EXTRAS_RETRY_SECONDS * attempt)
-        if mq_err is not None:
-            msg = (
-                f"ERROR: could not read /ci merge extras for PR "
-                f"#{ctx.merge_queue_pr_number}: {mq_err}. Add the PR to the merge "
-                "queue again to retry."
-            )
-            _agent(
-                "annotate",
-                "--style",
-                "error",
-                "--context",
-                "ci-merge-extras",
-                msg,
-                env=child_env,
-            )
-            raise BootstrapError(msg)
-        if mq_extras:
+        group_prs, group_complete = _merge_queue_group_pr_numbers(ctx, env=child_env)
+        per_pr_extras: list[tuple[str, ...]] = []
+        for pr_num in group_prs:
+            pr_extras: tuple[str, ...] = ()
+            pr_actor = ""
+            mq_err: str | None = None
+            for attempt in range(1, _MQ_EXTRAS_ATTEMPTS + 1):
+                pr_extras, pr_actor, mq_err = _merge_queue_pr_extras(
+                    pr_num, env=child_env
+                )
+                if mq_err is None:
+                    break
+                print(
+                    f"Could not read /ci merge extras for PR #{pr_num} "
+                    f"(attempt {attempt}): {mq_err}"
+                )
+                if attempt < _MQ_EXTRAS_ATTEMPTS:
+                    time.sleep(_MQ_EXTRAS_RETRY_SECONDS * attempt)
+            if mq_err is not None:
+                msg = (
+                    f"ERROR: could not read /ci merge extras for PR "
+                    f"#{pr_num}: {mq_err}. Add the PR to the merge "
+                    "queue again to retry."
+                )
+                _agent(
+                    "annotate",
+                    "--style",
+                    "error",
+                    "--context",
+                    "ci-merge-extras",
+                    msg,
+                    env=child_env,
+                )
+                raise BootstrapError(msg)
+            if pr_extras:
+                print(
+                    f"Merge-queue extras for PR #{pr_num}: "
+                    f"{', '.join(pr_extras)} (by @{pr_actor})"
+                )
+            per_pr_extras.append(pr_extras)
+
+        mq_extras = combine_merge_queue_extras(per_pr_extras)
+        if not group_complete and "precheck-only" in mq_extras:
             print(
-                f"Merge-queue extras for PR #{ctx.merge_queue_pr_number}: "
-                f"{', '.join(mq_extras)} (by @{mq_actor})"
+                "Could not verify all PRs in merge group; "
+                "ignoring precheck-only to keep TPU checks enabled."
+            )
+            mq_extras = tuple(e for e in mq_extras if e != "precheck-only")
+        if len(group_prs) > 1:
+            joined_prs = ", ".join(f"#{n}" for n in group_prs)
+            joined_extras = ", ".join(mq_extras) if mq_extras else "none"
+            print(
+                f"Merge-queue batch PRs ({joined_prs}) -> combined extras: "
+                f"{joined_extras}"
             )
         ctx = replace(ctx, mq_extras=mq_extras)
 

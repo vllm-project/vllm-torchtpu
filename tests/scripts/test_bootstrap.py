@@ -179,14 +179,16 @@ class _RunRecorder:
         bp: Any,
         files: list[str] | None = None,
         labels: tuple[str, ...] = (),
-        mq_marker: _MqMarker | list[_MqMarker] = ((), "", None),
+        mq_marker: _MqMarker | list[_MqMarker] | dict[str, _MqMarker] = ((), "", None),
+        mq_log_subjects: tuple[str, ...] = (),
         fail_git_prefixes: tuple[tuple[str, ...], ...] = (),
     ) -> None:
         self.bp = bp
         self.files = ["src/vllm_torchtpu/envs.py"] if files is None else files
         self.labels = labels
-        # A list gives one result per attempt; the last one repeats.
+        # A list gives one result per attempt; a dict maps PR number -> marker.
         self.mq_marker = mq_marker
+        self.mq_log_subjects = mq_log_subjects
         self.fail_git_prefixes = fail_git_prefixes
         self.meta: list[tuple[str, str]] = []
         # Meta-data an earlier stage of the same build set.
@@ -274,6 +276,10 @@ class _RunRecorder:
             return subprocess.CompletedProcess(
                 args, 0, stdout="\n".join(self.files) + "\n"
             )
+        if args[:1] == ("log",):
+            out = "\n".join(self.mq_log_subjects)
+            stdout = f"{out}\n" if out else ""
+            return subprocess.CompletedProcess(args, 0, stdout=stdout)
         return subprocess.CompletedProcess(args, 0, stdout="")
 
     def github_labels(
@@ -286,6 +292,8 @@ class _RunRecorder:
         self, pr_number: str, *, env: Mapping[str, str] | None = None
     ) -> _MqMarker:
         self.mq_extras_calls.append(pr_number)
+        if isinstance(self.mq_marker, dict):
+            return self.mq_marker.get(pr_number, ((), "", None))
         if isinstance(self.mq_marker, list):
             return self.mq_marker[
                 min(len(self.mq_extras_calls), len(self.mq_marker)) - 1
@@ -341,7 +349,8 @@ class TestBootstrapUnits(unittest.TestCase):
         *,
         files: list[str] | None = None,
         labels: tuple[str, ...] = (),
-        mq_marker: _MqMarker | list[_MqMarker] = ((), "", None),
+        mq_marker: _MqMarker | list[_MqMarker] | dict[str, _MqMarker] = ((), "", None),
+        mq_log_subjects: tuple[str, ...] = (),
         fail_git_prefixes: tuple[tuple[str, ...], ...] = (),
         raises: type[Exception] | None = None,
     ) -> _RunRecorder:
@@ -351,6 +360,7 @@ class TestBootstrapUnits(unittest.TestCase):
             files=files,
             labels=labels,
             mq_marker=mq_marker,
+            mq_log_subjects=mq_log_subjects,
             fail_git_prefixes=fail_git_prefixes,
         )
         with (
@@ -4957,6 +4967,85 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(dev_calls), 1)
         self.assertFalse(dev_calls[0]["upload_test_results"])
+
+    def test_merge_queue_batch_extras_for_headgreen(self) -> None:
+        bp = self.bp
+        # Pure combination rules: union additive extras, intersect precheck-only.
+        self.assertEqual(bp.combine_merge_queue_extras([(), ("precheck-only",)]), ())
+        self.assertEqual(
+            bp.combine_merge_queue_extras([("precheck-only",), ("precheck-only",)]),
+            ("precheck-only",),
+        )
+        self.assertEqual(
+            bp.combine_merge_queue_extras([("perf-eval",), ()]),
+            ("perf-eval",),
+        )
+        self.assertEqual(
+            bp.combine_merge_queue_extras([("nightly-suite",), ("perf-eval",)]),
+            ("nightly-suite", "perf-eval"),
+        )
+        self.assertEqual(
+            bp.combine_merge_queue_extras([("perf-eval",), ("precheck-only",)]),
+            ("perf-eval",),
+        )
+
+        mq_env = {
+            "BUILDKITE_BRANCH": "gh-readonly-queue/main/pr-101-deadbeef",
+            "BUILDKITE_COMMIT": "deadbeef",
+            "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main",
+            "BUILDKITE_MERGE_QUEUE_BASE_COMMIT": "base0000",
+        }
+        batch_subjects = (
+            "[Core] Real code change (#100)",
+            "[Docs] Small comment tweak (#101)",
+        )
+
+        # PR #101 requested precheck-only behind code PR #100 -> must still run TPU.
+        rec_mixed = self._run_bootstrap(
+            mq_env,
+            mq_log_subjects=batch_subjects,
+            mq_marker={
+                "100": ((), "", None),
+                "101": (("precheck-only",), "alice", None),
+            },
+        )
+        self.assertEqual(rec_mixed.mq_extras_calls, ["100", "101"])
+        self.assertTrue(rec_mixed.annotations[0][2].startswith("CI suite: pr: "))
+
+        # PR #100 requested perf-eval, PR #101 requested none -> batch runs perf-eval.
+        rec_perf = self._run_bootstrap(
+            mq_env,
+            mq_log_subjects=batch_subjects,
+            mq_marker={
+                "100": (("perf-eval",), "bob", None),
+                "101": ((), "", None),
+            },
+        )
+        self.assertEqual(rec_perf.mq_extras_calls, ["100", "101"])
+        self.assertTrue(
+            rec_perf.annotations[0][2].startswith("CI suite: pr+perf-eval: ")
+        )
+
+        # Both PRs requested precheck-only -> batch stays CPU-only.
+        rec_both_pre = self._run_bootstrap(
+            mq_env,
+            mq_log_subjects=batch_subjects,
+            mq_marker={
+                "100": (("precheck-only",), "bob", None),
+                "101": (("precheck-only",), "alice", None),
+            },
+        )
+        self.assertTrue(
+            rec_both_pre.annotations[0][2].startswith("CI suite: pr+cpu-only: ")
+        )
+
+        # If git log fails, fail closed: ignore precheck-only so TPU is not skipped.
+        rec_fail_closed = self._run_bootstrap(
+            mq_env,
+            mq_marker=(("precheck-only",), "alice", None),
+            fail_git_prefixes=(("log",),),
+        )
+        self.assertTrue(rec_fail_closed.annotations[0][2].startswith("CI suite: pr: "))
 
 
 if __name__ == "__main__":
