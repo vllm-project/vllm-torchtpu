@@ -472,20 +472,24 @@ def test_cp_lse_ag_out_rs_default_uses_weight_by_lse(monkeypatch):
         assert called == ["weight_by_lse"]
         ref_results.append((ref_out, ref_lse))
 
-    # Opt-in with small shape (4, 64) -> falls back to weight_by_lse.
-    called.clear()
-    out_small = _FakeTpuTensor(torch.ones((tokens, 4, 64), dtype=torch.bfloat16))
-    lse_small = torch.zeros((tokens, 4), dtype=torch.float32)
+    # Opt-in with ineligible head count (4, 128) or dim (8, 64) -> falls back
+    # to weight_by_lse so shape[1] >= 8 and shape[2] % 128 == 0 are tested apart.
     small_grp = SimpleNamespace(
         world_size=2,
         rank_in_group=0,
         all_gather=lambda t, dim=0: torch.cat([t, t], dim=dim),
         reduce_scatter=lambda t, dim=1: t.chunk(2, dim=dim)[0],
     )
-    dcp_comm.cp_lse_ag_out_rs(
-        out_small, lse_small, small_grp, use_head_major_rescale=True
-    )
-    assert called == ["weight_by_lse"]
+    for bad_heads, bad_dim in ((4, 128), (8, 64)):
+        called.clear()
+        out_small = _FakeTpuTensor(
+            torch.ones((tokens, bad_heads, bad_dim), dtype=torch.bfloat16)
+        )
+        lse_small = torch.zeros((tokens, bad_heads), dtype=torch.float32)
+        dcp_comm.cp_lse_ag_out_rs(
+            out_small, lse_small, small_grp, use_head_major_rescale=True
+        )
+        assert called == ["weight_by_lse"]
 
     # Opt-in with (8, 128) on TPU -> dispatches Pallas head-major kernel and
     # matches weight_by_lse for both merged output and merged LSE on each rank.

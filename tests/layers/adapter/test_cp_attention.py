@@ -615,10 +615,29 @@ def test_qwen3_next_dcp_duplicate_o_proj_end_to_end(monkeypatch, caplog):
             attn=lambda q, k, v, output_shape=None, p=ps[r]: p.view(output_shape),
             o_proj=o_proj_fn,
         )
+
+        def fake_all_gather(
+            t: torch.Tensor, dim: int = 1, rank: int = r
+        ) -> torch.Tensor:
+            assert dim == 1
+            if t.shape[0] == 2 * tokens:
+                ref = qg_cat
+            else:
+                assert t.shape[0] == tokens
+                ref = q_cat
+            torch.testing.assert_close(t, ref[:, rank * heads : (rank + 1) * heads, :])
+            return torch.cat(
+                [
+                    t if i == rank else ref[:, i * heads : (i + 1) * heads, :]
+                    for i in range(dcp)
+                ],
+                dim=dim,
+            )
+
         grp = SimpleNamespace(
             world_size=dcp,
             rank_in_group=r,
-            all_gather=lambda t, dim=1: qg_cat if t.shape[0] == 2 * tokens else q_cat,
+            all_gather=fake_all_gather,
         )
         monkeypatch.setattr(qwen3_next_patch, "get_dcp_group", lambda g=grp: g)
         for gate_val in (None, gs[r]):

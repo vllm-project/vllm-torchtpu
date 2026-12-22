@@ -107,9 +107,10 @@ def test_lse_rescale_quantize_bounds_vmem_limit(monkeypatch):
     lse = jnp.zeros((512, 64), dtype=jnp.float32)
 
     # 64 MiB chip keeps block=128; 16 MiB chip shrinks block so VMEM fits.
-    row_bytes = 64 * 256 * (2 + 1)
-    overhead = 4 << 20
-    for vmem_mib, want_block in ((64, 128), (16, 32)):
+    for vmem_mib, want_block, want_limit in (
+        (64, 128, 28 << 20),
+        (16, 32, 10 << 20),
+    ):
         seen.clear()
         vmem_bytes = vmem_mib << 20
         monkeypatch.setattr(
@@ -120,7 +121,7 @@ def test_lse_rescale_quantize_bounds_vmem_limit(monkeypatch):
         lse_rescale_quantize(output, lse, lse, 0, "float8_e4m3fn")
         block, limit = seen[-1]
         assert block == want_block
-        assert limit == min(4 * want_block * row_bytes + overhead, vmem_bytes * 3 // 4)
+        assert limit == want_limit
         assert limit <= vmem_bytes * 3 // 4
 
     # Even block=8 exceeds a tiny VMEM cap -> ValueError.
