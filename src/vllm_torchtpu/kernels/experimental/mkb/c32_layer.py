@@ -171,7 +171,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     fp = msa_dcp_fused.fused_attend_and_merge(
         plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
         msa_fp4.with_row0(sc, row0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
-        interpret=interpret, parts=True, no_pair=t < FUSED_PAIR_MIN_TOKENS)
+        interpret=interpret, parts=True, no_pair=t < FUSED_PAIR_MIN_TOKENS, lean_select=True)
     assert fp.num_sp == 3 and len(fp.operands) == 12, (fp.num_sp, len(fp.operands))
     # From T64 (CANDIDATES_LOOP_MIN_ROWS folded rows) the 128-row blocks run in a loop: their unrolled pair bodies
     # were 4.2k of the call's 26.4k bundles at T96, code the program loads at every call.

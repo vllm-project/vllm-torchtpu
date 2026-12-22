@@ -602,6 +602,7 @@ def _body(
     exchange_late: bool = False,
     merge_rank: bool = False,
     key_rows_strided: bool = False,
+    lean_select: bool = False,
     merge_ref=None,  # VMEM [2, parts * topk, >= T] f32 (`_merge_parts`)
     stage=None,  # interpret "pes": VMEM [Hl, T, D], [1, tiles, 1, 2 Hl Bq] f32, SMEM [tiles]
     levers: frozenset = frozenset(),
@@ -612,7 +613,13 @@ def _body(
     as served; "return" also writes the merged selection to `sel_out_ref`
     (a Full layer); "given": `cand_ref` is the merged selection ``[T, topk]``
     int32, the same on both ranks, attended as it is (a Shared layer: no
-    candidate exchange, no merge)."""
+    candidate exchange, no merge).
+
+    `lean_select` (`fused_attend_and_merge`'s): step 2 by shorter dependent
+    chains, the same values: the tokens' table bases broadcast first (off
+    the merge's chain), `msa_dcp._merge_kernel_t` on f32 blocks, and
+    (without "kr" / "wu") the work list sorting the keys from slot-strided
+    loads, each transposed (`msa_attention_lse._work_list_kernel` keys_t)."""
     given = selection == "given"
     num_heads, num_tokens, head_dim = q_ref.shape
     tiles, groups_per_tile, offsets, _ = _layout(num_tokens, topk, pages_per_step)
@@ -741,6 +748,8 @@ def _body(
     _SC.enter("x_sel")
     # 2. The global selection, this rank's page keys of it (as
     # `msa_dcp._attend_selected`), and the work list.
+    if lean_select:  # the lane broadcast does not then queue behind the merge's transpose
+        base = jnp.broadcast_to(base_ref[...], (num_tokens, topk))
     if given:
         sel_ref[...] = cand_ref[...]
     elif "nomerge" in probes:
@@ -748,16 +757,20 @@ def _body(
     else:
         if merge_rank:
             merge = msa_dcp._merge_kernel_rank_t
+        elif merge_t and lean_select:
+            merge = functools.partial(msa_dcp._merge_kernel_t, f32_blocks=True)
         else:
             merge = msa_dcp._merge_kernel_t if merge_t else msa_dcp._merge_kernel
         merge(cand_all, sel_ref, topk=topk)
     sel = sel_ref[...]
     if sel_out_ref is not None:
         sel_out_ref[...] = sel
-    base = base_ref[...]
+    if not lean_select:
+        base = base_ref[...]
     mine = (sel >= 0) & ((sel & 1) == me) & (base >= 0)
     keys = jnp.where(mine, base + (sel >> 1), -1)
     keys_ref[...] = keys
+    keys_t = None
     if key_rows_strided:
         # "kr": each tile's keys on one row (slot-major): its slots' rows by
         # sublane-strided loads, side by side.
@@ -771,6 +784,23 @@ def _body(
         if _MUTATE_KR:
             key_rows = key_rows[::-1]
         rows_ref[...] = key_rows
+    elif lean_select and not union_sub:
+        # The work list's keys transposed: each slot's keys of every tile by a
+        # sublane-strided load, transposed on their own and stacked (no lane
+        # shifts of the keys into rows).
+        tiles_p = -(-tiles // 8) * 8
+
+        def slot_keys(slot):  # [tiles_p, topk], -1 past the tiles
+            k = keys_ref[pl.ds(slot, tiles, stride=_BLOCK_Q), :]
+            if tiles_p == tiles:
+                return k
+            return jnp.concatenate(
+                [k, jnp.full((tiles_p - tiles, topk), -1, jnp.int32)], axis=0
+            )
+
+        keys_t = jnp.concatenate(
+            [jnp.transpose(slot_keys(slot)) for slot in range(_BLOCK_Q)], axis=0
+        )
     else:
         for t in range(num_tokens):
             tile, slot = divmod(t, _BLOCK_Q)
@@ -787,6 +817,7 @@ def _body(
                 tiles_per_step=tiles,
                 offsets=offsets,
                 **({"union_sub": True} if union_sub else {}),
+                **({"keys_t": keys_t} if keys_t is not None else {}),
             )
         for _ in range(2 if "sm2" in probes else 1):
             to_smem = pltpu.make_async_copy(work_v, work_s, local_sem.at[0])
@@ -1201,10 +1232,14 @@ def fused_attend_and_merge(
     layer: jax.Array | int | None = None,
     scale_share: int | None = None,
     no_pair: bool = False,
+    lean_select: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """`no_pair`: the step runs without "pair" (its "pes" becomes "et"), the
     rest of `effective_opt` as is (same values: pair mode only schedules two
     tiles' bodies together).
+
+    `lean_select`: `_body`'s (the same values by shorter dependent chains;
+    the c32 split layer's, kernels/experimental/mkb/c32_layer.py).
 
     `layer` (`kernels.stacked`): `kv_cache` is an ``[L, ...]`` stack read
     at row `layer` in place, and `scale_cache` (or its `SharedScales` view,
@@ -1481,6 +1516,7 @@ def fused_attend_and_merge(
             **({"exchange_late": True} if "qx" in opt else {}),
             **({"merge_rank": True} if "rk" in opt else {}),
             **({"key_rows_strided": True} if "kr" in opt else {}),
+            **({"lean_select": True} if lean_select else {}),
             **({"early_send": True} if "es" in opt else {}),
             **({"tile_send": True} if tile_send else {}),
             **({"stage_build": True} if stage_build else {}),

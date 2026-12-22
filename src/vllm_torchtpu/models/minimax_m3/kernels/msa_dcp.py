@@ -1582,31 +1582,33 @@ def _merge_kernel(c_ref, o_ref, *, topk: int):
         o_ref[:, g * topk : (g + 1) * topk] = out
 
 
-def _merge_kernel_t(c_ref, o_ref, *, topk: int):
+def _merge_kernel_t(c_ref, o_ref, *, topk: int, f32_blocks: bool = False):
     """`_merge_kernel` with each rank's block transposed in VMEM: candidate
     slots on sublanes, tokens on lanes, so a head's ``dcp * topk``
     candidates are whole vreg rows of the ranks' blocks (no lane shuffles)
     and each pick reduces across vregs and sublanes on the VPU instead of
     across lanes on the XLU. ``c_ref [dcp, Bt, G * 2 * topk]``, ``o_ref
-    [Bt, G * topk]``."""
+    [Bt, G * topk]``. `f32_blocks`: the blocks stay f32 (exact integers
+    below 2**24), so the lowest-block reduction is a chain of f32 mins."""
     dcp, block_t, width = c_ref.shape
     ranks = [c_ref[r].T for r in range(dcp)]  # [width, Bt] each
-    no_block = jnp.iinfo(jnp.int32).max
+    no_block = jnp.float32(2**30) if f32_blocks else jnp.iinfo(jnp.int32).max
     out = []
     for g in range(width // (2 * topk)):
         base = g * 2 * topk
         s = jnp.concatenate([c[base : base + topk] for c in ranks], axis=0)
-        b = jnp.concatenate(
-            [c[base + topk : base + 2 * topk] for c in ranks], axis=0
-        ).astype(jnp.int32)
+        b = jnp.concatenate([c[base + topk : base + 2 * topk] for c in ranks], axis=0)
+        if not f32_blocks:
+            b = b.astype(jnp.int32)
         for _ in range(topk):
             best_score = jnp.max(s, axis=0, keepdims=True)  # [1, Bt]
             best = jnp.min(
                 jnp.where(s == best_score, b, no_block), axis=0, keepdims=True
             )
-            out.append(jnp.where(best_score > _NEG_INF, best, -1))
+            out.append(jnp.where(best_score > _NEG_INF, best, -1.0 if f32_blocks else -1))
             s = jnp.where(b == best, _NEG_INF, s)
-    o_ref[...] = jnp.concatenate(out, axis=0).T
+    out = jnp.concatenate(out, axis=0)
+    o_ref[...] = (out.astype(jnp.int32) if f32_blocks else out).T
 
 
 # Tests: `_merge_kernel_rank_t` drops pick 0 (place 0 counts as place 1).
