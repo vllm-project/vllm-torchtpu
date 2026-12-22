@@ -390,9 +390,12 @@ def test_cp_lse_ag_out_rs_default_uses_weight_by_lse(monkeypatch):
 
     called: list[str] = []
 
-    def fake_pallas(out, lse, merged, dtype):
-        called.append(f"pallas:{dtype}")
-        return out._t.transpose(0, 1).to(torch.float32)
+    def fake_pallas(out, lse, merged, out_dtype):
+        called.append(f"pallas:{out_dtype}")
+        weight = torch.exp(lse - merged).unsqueeze(-1)
+        weighted = out._t.to(torch.float32) * weight
+        weighted = torch.where(weight > 0, weighted, torch.zeros_like(weighted))
+        return weighted.to(getattr(torch, out_dtype)).transpose(0, 1).contiguous()
 
     orig_weight = dcp_comm.weight_by_lse
 
@@ -410,35 +413,103 @@ def test_cp_lse_ag_out_rs_default_uses_weight_by_lse(monkeypatch):
     monkeypatch.setattr(dcp_comm, "_lse_rescale_head_major", fake_pallas)
     monkeypatch.setattr(dcp_comm, "weight_by_lse", tracked_weight)
 
-    def make_group(t_out, t_lse):
+    # Use tokens=3 != local_heads=4 so wrong reduce_scatter dim or missing
+    # transpose fails shape/value checks.
+    tokens, local_heads, dim = 3, 4, 128
+    outputs, lses = _partials(
+        np.random.default_rng(20261224),
+        2,
+        tokens=tokens,
+        local_heads=local_heads,
+        vdim=dim,
+        empty=[(0, 1)],
+    )
+    outputs = outputs.to(torch.bfloat16)
+    outputs[0, 1] = float("nan")
+    expected_merged_lse = torch.logsumexp(lses, dim=0)
+
+    def peer_weighted(peer_rank: int, dtype: torch.dtype) -> torch.Tensor:
+        w = torch.exp(lses[peer_rank] - expected_merged_lse).unsqueeze(-1)
+        term = outputs[peer_rank].to(torch.float32) * w
+        return torch.where(w > 0, term, torch.zeros_like(term)).to(dtype)
+
+    def make_group(rank: int):
+        peer = 1 - rank
+
+        def all_gather(t: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            assert dim == 0 and t.shape == (1, tokens, local_heads * 2)
+            slices = [t[0] if i == rank else lses[i] for i in range(2)]
+            return torch.stack(slices, dim=0)
+
+        def reduce_scatter(t: torch.Tensor, dim: int = 1) -> torch.Tensor:
+            other = peer_weighted(peer, t.dtype)
+            if dim == 0:
+                other = other.transpose(0, 1).contiguous()
+            else:
+                assert dim == 1
+            assert t.shape == other.shape
+            return (t + other).chunk(2, dim=dim)[rank]
+
         return SimpleNamespace(
             world_size=2,
-            rank_in_group=0,
-            all_gather=lambda t, dim=0: torch.cat([t, t], dim=dim),
-            reduce_scatter=lambda t, dim=1: t.chunk(2, dim=dim)[0],
+            rank_in_group=rank,
+            all_gather=all_gather,
+            reduce_scatter=reduce_scatter,
         )
 
-    # Flag off -> weight_by_lse even for (8, 128) on TPU.
-    monkeypatch.setattr(dcp_comm.envs, "TPU_DCP_DUPLICATE_O_PROJ", False)
-    out_big = _FakeTpuTensor(torch.ones((4, 8, 128), dtype=torch.bfloat16))
-    lse_big = torch.zeros((4, 8), dtype=torch.float32)
-    dcp_comm.cp_lse_ag_out_rs(out_big, lse_big, make_group(out_big, lse_big))
-    assert called == ["weight_by_lse"]
+    # Raw env flag alone must not switch callers that keep the default.
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_DUPLICATE_O_PROJ", True)
+    ref_results = []
+    for rank in range(2):
+        called.clear()
+        ref_out, ref_lse = dcp_comm.cp_lse_ag_out_rs(
+            _FakeTpuTensor(outputs[rank]),
+            lses[rank],
+            make_group(rank),
+            return_lse=True,
+            rs_dtype=torch.bfloat16,
+        )
+        assert called == ["weight_by_lse"]
+        ref_results.append((ref_out, ref_lse))
 
-    # Flag on with small shape (4, 64) -> falls back to weight_by_lse.
+    # Opt-in with small shape (4, 64) -> falls back to weight_by_lse.
     called.clear()
-    monkeypatch.setattr(dcp_comm.envs, "TPU_DCP_DUPLICATE_O_PROJ", True)
-    out_small = _FakeTpuTensor(torch.ones((4, 4, 64), dtype=torch.bfloat16))
-    lse_small = torch.zeros((4, 4), dtype=torch.float32)
-    dcp_comm.cp_lse_ag_out_rs(out_small, lse_small, make_group(out_small, lse_small))
-    assert called == ["weight_by_lse"]
-
-    # Flag on with (8, 128) on TPU -> dispatches Pallas head-major kernel.
-    called.clear()
-    dcp_comm.cp_lse_ag_out_rs(
-        out_big, lse_big, make_group(out_big, lse_big), rs_dtype=torch.bfloat16
+    out_small = _FakeTpuTensor(torch.ones((tokens, 4, 64), dtype=torch.bfloat16))
+    lse_small = torch.zeros((tokens, 4), dtype=torch.float32)
+    small_grp = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        all_gather=lambda t, dim=0: torch.cat([t, t], dim=dim),
+        reduce_scatter=lambda t, dim=1: t.chunk(2, dim=dim)[0],
     )
-    assert called == ["pallas:bfloat16"]
+    dcp_comm.cp_lse_ag_out_rs(
+        out_small, lse_small, small_grp, use_head_major_rescale=True
+    )
+    assert called == ["weight_by_lse"]
+
+    # Opt-in with (8, 128) on TPU -> dispatches Pallas head-major kernel and
+    # matches weight_by_lse for both merged output and merged LSE on each rank.
+    for rank in range(2):
+        called.clear()
+        got_out, got_lse = dcp_comm.cp_lse_ag_out_rs(
+            _FakeTpuTensor(outputs[rank]),
+            lses[rank],
+            make_group(rank),
+            return_lse=True,
+            rs_dtype=torch.bfloat16,
+            use_head_major_rescale=True,
+        )
+        assert called == ["pallas:bfloat16"]
+        ref_out, ref_lse = ref_results[rank]
+        assert got_out.shape == (tokens, local_heads, dim)
+        assert got_out.dtype == torch.bfloat16
+        assert got_lse.shape == (tokens, local_heads)
+        torch.testing.assert_close(got_out, ref_out, rtol=0, atol=0)
+        torch.testing.assert_close(got_lse, ref_lse, rtol=0, atol=0)
+        torch.testing.assert_close(
+            got_lse,
+            expected_merged_lse[:, rank * local_heads : (rank + 1) * local_heads],
+        )
 
 
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
@@ -697,39 +768,50 @@ def test_positive_control_dropped_lse_shift_is_caught(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "enabled,tokens,is_backbone,expect_a2a",
+    "enabled,tokens,is_backbone,rs_bf16,wire_dtype,expect_a2a,want_send_dtype",
     [
-        (False, 8, True, False),
-        (True, 8, True, True),
-        (True, 256, True, True),
-        (True, 257, True, False),
+        (False, 8, True, True, torch.bfloat16, False, None),
+        (True, 8, True, True, None, True, None),
+        (True, 8, True, True, torch.bfloat16, True, torch.bfloat16),
+        (True, 8, True, False, torch.bfloat16, True, None),
+        (True, 256, True, True, torch.bfloat16, True, torch.bfloat16),
+        (True, 257, True, True, torch.bfloat16, False, None),
         # The MTP drafter, traced once for every bucket, keeps the
         # reduce-scatter at every size.
-        (True, 8, False, False),
-        (True, 257, False, False),
-        (False, 257, False, False),
+        (True, 8, False, True, torch.bfloat16, False, None),
+        (True, 257, False, True, torch.bfloat16, False, None),
+        (False, 257, False, True, torch.bfloat16, False, None),
     ],
 )
 def test_merge_picks_the_all_to_all(
-    enabled, tokens, is_backbone, expect_a2a, monkeypatch
+    enabled,
+    tokens,
+    is_backbone,
+    rs_bf16,
+    wire_dtype,
+    expect_a2a,
+    want_send_dtype,
+    monkeypatch,
 ):
     calls = []
     monkeypatch.setattr(cp_mla.envs, "TPU_DCP_LSE_MERGE_A2A", enabled, raising=False)
     monkeypatch.setattr(
         cp_mla.envs, "TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS", 256, raising=False
     )
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_RS_OUT_PRECISION", rs_bf16, raising=False)
     monkeypatch.setattr(
         cp_mla,
         "merge_lse_partials_all_to_all",
-        lambda o, lse, g, **kw: calls.append(o.shape[0]) or o[:, :2],
+        lambda o, lse, g, send_dtype=None: calls.append((o.shape[0], send_dtype))
+        or o[:, :2],
     )
     outputs, lses = _partials(np.random.default_rng(3), 2, tokens=tokens, vdim=4)
     group = _FakeGroup(outputs, lses, 0)
     monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: group)
     cp_mla.merge_lse_partials_scatter_heads(
-        outputs[0], lses[0], is_backbone=is_backbone
+        outputs[0], lses[0], is_backbone=is_backbone, wire_dtype=wire_dtype
     )
-    assert calls == ([tokens] if expect_a2a else [])
+    assert calls == ([(tokens, want_send_dtype)] if expect_a2a else [])
 
 
 @pytest.mark.parametrize("dcp_size", [2, 8])

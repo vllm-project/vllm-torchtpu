@@ -1934,6 +1934,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         local_q_dim = self.head_size * self.num_heads
         if (
             self.dcp_world_size > 1
+            and self.dcp_duplicate_o_proj
             and query.numel() == k_len * local_q_dim * self.dcp_world_size
         ):
             q_len = k_len
@@ -3205,15 +3206,23 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             w_uk_t_scale = getattr(layer, "W_UK_T_scale", None)
         attn_heads = layer.num_heads * (self.dcp_size if use_qrep else 1)
         is_backbone = vllm_compilation_backends.model_tag == "backbone"
-        w_uv_qrep = getattr(layer, "W_UV_dcp_qrep", None) if use_qrep else None
+        w_uv_qrep = (
+            getattr(layer, "W_UV_dcp_qrep", None)
+            if use_qrep and not self.pcp_kv_gather
+            else None
+        )
         w_uv_qrep_scale = (
             getattr(layer, "W_UV_dcp_qrep_scale", None)
             if w_uv_qrep is not None
             else None
         )
-        w_o_qrep = getattr(layer, "W_O_dcp_qrep", None) if use_qrep else None
-        # W_UV runs before the DCP merge, so the merge carries v_head_dim.
-        uv_first = w_uv_qrep is not None
+        w_o_qrep = (
+            getattr(layer, "W_O_dcp_qrep", None)
+            if use_qrep and not self.pcp_kv_gather
+            else None
+        )
+        # Set only on the DCP branch where W_UV runs before the merge.
+        uv_first = False
 
         # Evaluate projection matrices directly across input precision
         # (`bfloat16`/`float16`/`fp8`) without dynamic `.to(torch.float32)` casting
@@ -3308,6 +3317,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 # large buckets fail with ShapeSpecializationError. So the
                 # drafter keeps the reduce-scatter, as with the flag off.
                 wire_dtype = partial.dtype
+                uv_first = w_uv_qrep is not None
                 oproj_all_reduce = (
                     uv_first
                     and w_o_qrep is not None
@@ -3336,6 +3346,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     is_backbone=is_backbone,
                     spans_pcp=self.pcp_kv_gather,
                     wire_dtype=wire_dtype,
+                    use_head_major_rescale=uv_first,
                 )
             else:
                 if not hasattr(layer, "sparse_mla_op") or layer.sparse_mla_op is None:

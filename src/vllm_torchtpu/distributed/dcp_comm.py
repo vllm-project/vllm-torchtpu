@@ -20,7 +20,6 @@ from typing import Any, Literal, overload
 import torch
 from torch.tpu import pallas
 
-from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.lse_rescale import lse_rescale_head_major
 
 
@@ -72,6 +71,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: Literal[False] = False,
     rs_dtype: torch.dtype | None = None,
+    use_head_major_rescale: bool = False,
 ) -> torch.Tensor: ...
 
 
@@ -82,6 +82,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: Literal[True],
     rs_dtype: torch.dtype | None = None,
+    use_head_major_rescale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -91,6 +92,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: bool = False,
     rs_dtype: torch.dtype | None = None,
+    use_head_major_rescale: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Mirror vllm.v1.attention.ops.dcp.cp_lse_ag_out_rs.
 
@@ -100,6 +102,8 @@ def cp_lse_ag_out_rs(
       return_lse: also return the merged LSE.
       rs_dtype: dtype the weighted terms cross the reduce-scatter in; None
         keeps f32.
+      use_head_major_rescale: opt in to the TPU Pallas head-major rescale
+        kernel when `output` is on TPU with `H >= 8` and `D % 128 == 0`.
 
     Returns:
       merged_output [T, H, D] in output.dtype, plus merged_lse [T, H] in f32
@@ -113,7 +117,7 @@ def cp_lse_ag_out_rs(
         return (output, lse) if return_lse else output
 
     if (
-        envs.TPU_DCP_DUPLICATE_O_PROJ
+        use_head_major_rescale
         and output.device.type == "tpu"
         and output.shape[1] >= 8
         and output.shape[2] % 128 == 0

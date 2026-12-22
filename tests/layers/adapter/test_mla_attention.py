@@ -12,27 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 from vllm.model_executor.layers.linear import DCPGroupColumnParallelLinear
 from vllm.model_executor.layers.mla import MLAModules
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import shape_variants, tpu_compiler
 from vllm_torchtpu.layers.adapter import attention as attention_adapter
 from vllm_torchtpu.layers.adapter import cp_mla_attention as cp_mla
+from vllm_torchtpu.layers.adapter import linear_common
 from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackend,
     PallasMLAttentionBackendImpl,
 )
+from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     VllmMLAAttention,
     VllmMultiHeadLatentAttentionWrapper,
     _dcp_indexer_a2a_for_bucket,
 )
-from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import (
+    DCP_ROWS_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+)
+from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
@@ -1185,6 +1197,7 @@ def test_mla_forward_qrep_applies_w_uv_before_the_merge(
     assert seen_out.dtype == want_dtype and kw["is_backbone"] == (
         model_tag == "backbone"
     )
+    assert kw["use_head_major_rescale"] is True
     projected = torch.bmm(
         partial.to(want_dtype).transpose(0, 1), layer.W_UV_dcp_qrep.to(want_dtype)
     ).transpose(0, 1)
@@ -1243,9 +1256,6 @@ def test_mla_forward_oproj_all_reduce_returns_quantized_chunks(monkeypatch):
 
 
 def test_mla_uv_and_oproj_gates_preserve_bucket_graph_signature(monkeypatch):
-    from vllm_torchtpu.compilation import shape_variants
-    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
-
     for val, edge in ((0, 0), (1, 0), (64, 32), (256, 128), (100, 99)):
         assert attention_adapter._bucket_gate_edge(val) == edge
 
@@ -1415,16 +1425,6 @@ def test_mla_uv_and_oproj_gates_preserve_bucket_graph_signature(monkeypatch):
 
 
 def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
-    import logging
-
-    from vllm_torchtpu.compilation import tpu_compiler
-    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
-    from vllm_torchtpu.layers.adapter.linear_common import (
-        DCP_ROWS_ATTR,
-        WEIGHT_FLIPPED_ATTR,
-    )
-    from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
-
     assert "TPU_DCP_DUPLICATE_O_PROJ" in TpuPlatform.additional_env_vars
     assert (
         attention_adapter._MLA_DUPLICATE_O_PROJ_MIN_TOKENS,
@@ -1434,7 +1434,12 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
     assert tpu_compiler._tpu_compile_env_factors()["TPU_DCP_DUPLICATE_O_PROJ"] is True
     monkeypatch.setattr(envs, "TPU_DCP_DUPLICATE_O_PROJ", True)
 
-    for with_bias, reduce_results in ((False, True), (True, True), (False, False)):
+    for with_bias, reduce_results, pcp_size in (
+        (False, True, 1),
+        (True, True, 1),
+        (False, False, 1),
+        (False, True, 2),
+    ):
         modules = _gate_modules("none", 2)
         modules.is_sparse = True
         modules.q_b_proj.qrep_active, modules.q_b_proj.group_size = True, 2
@@ -1442,9 +1447,21 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
         modules.o_proj.reduce_results = reduce_results
         fake_attn = torch.nn.Module()
         fake_attn.dcp_q_replicate = True
-        with patch(
-            "vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op.VllmTPUMLAAttention",
-            return_value=fake_attn,
+        pcp_cfg = SimpleNamespace(
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size)
+        )
+        caplog.clear()
+        caplog.set_level(logging.WARNING)
+        with (
+            patch.object(
+                mla_attention_op,
+                "get_current_vllm_config_or_none",
+                return_value=pcp_cfg,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op.VllmTPUMLAAttention",
+                return_value=fake_attn,
+            ),
         ):
             w = VllmMultiHeadLatentAttentionWrapper(
                 hidden_size=4,
@@ -1457,9 +1474,13 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
                 kv_lora_rank=2,
                 mla_modules=modules,
             )
-        expect_enabled = (not with_bias) and reduce_results
+        expect_enabled = (not with_bias) and reduce_results and pcp_size == 1
         assert getattr(modules.o_proj, DCP_ROWS_ATTR, False) is expect_enabled
         assert (getattr(w.mla_attn, "o_proj", None) is modules.o_proj) is expect_enabled
+        if pcp_size > 1:
+            assert any(
+                "prefill_context_parallel_size > 1" in r.message for r in caplog.records
+            )
 
     fake_group = SimpleNamespace(
         world_size=2, all_gather=lambda t, dim=0: torch.cat([t, t * 2.0], dim=dim)
@@ -1600,14 +1621,35 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
         assert mla.W_O_dcp_qrep is None
         assert len([r for r in caplog.records if "FP8 o_proj" in r.message]) == 1
 
+        # PCP > 1 skips W_UV_dcp_qrep gathering even with TPU_DCP_DUPLICATE_O_PROJ=1.
+        mla.impl.pcp_kv_gather = True
+        mla._gather_dcp_qrep_weights()
+        assert mla.W_UV_dcp_qrep is None
+
+    # Under pcp_kv_gather=True, forward must not apply uv_first to
+    # _forward_pcp_kv_gather output (which has kv_lora_rank, not v_head_dim).
+    impl, layer, inputs = _setup_qrep_dcp_layer()
+    impl.pcp_kv_gather = True
+    layer.W_UV = torch.randn(16, 512, 128, dtype=torch.bfloat16) * 0.05
+    pcp_out = torch.randn(4, 16, 512, dtype=torch.bfloat16)
+    monkeypatch.setattr(attention_adapter, "is_pcp_kv_gather_metadata", lambda _m: True)
+    monkeypatch.setattr(impl, "_forward_pcp_kv_gather", lambda *_a, **_k: pcp_out)
+    got = impl.forward(
+        layer=layer,
+        **inputs,
+        topk_indices=torch.zeros((4, 8), dtype=torch.int32),
+        q_dcp_replicated=(torch.randn(4, 32, 128), torch.randn(4, 32, 64)),
+    )
+    want = (
+        torch.bmm(pcp_out.transpose(0, 1), layer.W_UV)
+        .transpose(0, 1)
+        .to(got.dtype)
+        .reshape(4, 16 * 128)
+    )
+    torch.testing.assert_close(got, want)
+
 
 def test_prequantized_matmul_jax_and_fake():
-    import jax.numpy as jnp
-    import numpy as np
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
-    from vllm_torchtpu.layers.adapter import linear_common
-
     rng = np.random.default_rng(20261222)
     m, k, n = 16, 32, 24
     x_q_np = rng.standard_normal((m, k)).astype(np.float32)
@@ -1641,10 +1683,6 @@ def test_prequantized_matmul_jax_and_fake():
 
 @pytest.mark.tpu_test
 def test_prequantized_matmul_op_on_tpu():
-    import jax
-
-    from vllm_torchtpu.layers.adapter import linear_common
-
     if jax.default_backend() != "tpu":
         pytest.skip("pallas::prequantized_matmul execution requires a TPU")
     torch.manual_seed(20261222)

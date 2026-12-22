@@ -371,19 +371,47 @@ def test_dcp_fp8_duplicate_o_proj_adapter_forward(
 
     rank_outs = []
     cfg = SimpleNamespace(
+        model_config=None,
         parallel_config=SimpleNamespace(
             tensor_parallel_size=_TP_SIZE,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=dcp_size,
-        )
+        ),
     )
     for r in range(dcp_size):
+        cache, q_full, k, v, sl, bt, qsl, rd = cache_cases[r][0]
+        num_seqs = q_full.shape[0]
+        expected_q_slice = q_full[:, r * own_q_heads : (r + 1) * own_q_heads]
+
+        def fake_all_gather(
+            t,
+            dim=0,
+            *,
+            rank=r,
+            n_seqs=num_seqs,
+            q_full_t=q_full,
+            q_slice=expected_q_slice,
+        ):
+            if dim == 1:
+                assert not pre_gathered_q
+                assert t.shape == q_slice.shape and t.dtype == q_slice.dtype
+                torch.testing.assert_close(t.cpu(), q_slice)
+                return q_full_t.to(t.device)
+            assert dim == 0
+            assert t.shape == (1, n_seqs, own_q_heads * dcp_size)
+            assert t.dtype == torch.float32
+            slices = [
+                t[0]
+                if i == rank
+                else ref_lses[i].to(device=t.device, dtype=torch.float32)
+                for i in range(dcp_size)
+            ]
+            return torch.stack(slices, dim=0)
+
         grp = SimpleNamespace(
             rank_in_group=r,
             world_size=dcp_size,
-            all_gather=lambda t, dim=0: (
-                cache_cases[0][0][1] if dim == 1 else ref_lses
-            ).to(t.device),
+            all_gather=fake_all_gather,
             reduce_scatter=lambda *_a, **_k: (_ for _ in ()).throw(
                 AssertionError("reduce_scatter called")
             ),
@@ -406,11 +434,10 @@ def test_dcp_fp8_duplicate_o_proj_adapter_forward(
         layer = SimpleNamespace(_k_scale_float=_K_SCALE, _v_scale_float=_V_SCALE)
         with set_vllm_model_wrapper_context(mesh=None, vllm_config=cfg):
             impl.initialize_kernel(layer)
-            cache, q_full, k, v, sl, bt, qsl, rd = cache_cases[r][0]
             q_arg = (
                 q_full.view(-1, own_q_heads, _HEAD_DIM).contiguous()
                 if pre_gathered_q
-                else q_full[:, r * own_q_heads : (r + 1) * own_q_heads].contiguous()
+                else expected_q_slice.contiguous()
             )
             meta = SimpleNamespace(
                 seq_lens=sl.to("tpu"),

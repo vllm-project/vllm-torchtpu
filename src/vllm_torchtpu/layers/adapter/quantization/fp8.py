@@ -375,11 +375,7 @@ def _process_fp8_linear_weights(
         logical_widths=layer.logical_widths,
         out_dtype=torch.float32,
     )
-    if (
-        getattr(layer, DCP_ROWS_ATTR, False)
-        and not getattr(layer.weight, WEIGHT_FLIPPED_ATTR, False)
-        and requant_dtype.is_floating_point
-    ):
+    if getattr(layer, DCP_ROWS_ATTR, False) and requant_dtype.is_floating_point:
         group = get_dcp_group()
         assert group is not None
         w, s = quantize_tensor(
