@@ -63,17 +63,29 @@ DOCS_RE = re.compile(
     r"|^LICENSE$|^\.git-blame-ignore-revs$|^\.pyrefly-baseline\.json$)"
 )
 
-# The PR unit-test steps that collect every test file under tests/ (their
+# The PR unit-test steps that collect test files under tests/ (their
 # `test-file-pattern` in pipeline_tests.yml) before `-m` filters the tests.
-# Collection imports the file, so its module-level code runs in both.
+# Collection imports the file, so its module-level code runs in every step
+# whose file pattern matches it.
 GENERAL_STEP = "unit_tests_general_pr"
+KERNELS_STEP = "unit_tests_kernels_pr"
+ENTRYPOINTS_STEP = "unit_tests_entrypoints_pr"
 MULTICHIP_STEP = "unit_tests_multichip_pr"
 UNIT_TEST_STEPS = frozenset({GENERAL_STEP, MULTICHIP_STEP})
-# Those two leave this file out; it has steps of its own.
+KERNEL_TEST_STEPS = frozenset({KERNELS_STEP, MULTICHIP_STEP})
+ENTRYPOINT_TEST_STEPS = frozenset({ENTRYPOINTS_STEP, MULTICHIP_STEP})
+# Speculative decoding has its own single-chip and multichip steps.
 SPEC_DECODE_E2E = "tests/entrypoints/llm/test_speculative_decoding.py"
 SPEC_DECODE_STEPS = frozenset(
     {"unit_tests_spec_decode_pr", "unit_tests_spec_decode_multichip_pr"}
 )
+ALL_UNIT_TEST_STEPS = (
+    UNIT_TEST_STEPS | KERNEL_TEST_STEPS | ENTRYPOINT_TEST_STEPS | SPEC_DECODE_STEPS
+)
+KERNEL_TEST_PREFIX = "tests/kernels/"
+ENTRYPOINT_TEST_PREFIX = "tests/entrypoints/"
+KERNEL_TEST_FILES = "tests/kernels/**/{test_*,*_test}.py"
+ENTRYPOINT_TEST_FILES = "tests/entrypoints/**/{test_*,*_test}.py"
 # They leave the experimental model-folder tests out too (the CPU PR step as
 # well): those run in soft_fail steps of their own, which are not selectable.
 # bootstrap.py uploads those steps for a change to experimental model-folder
@@ -81,7 +93,10 @@ SPEC_DECODE_STEPS = frozenset(
 # test file there needs no selectable step.
 EXPERIMENTAL_MODEL_TESTS = "tests/models/*/experimental/**"
 EXPERIMENTAL_MODEL_TEST_FILES = "tests/models/*/experimental/**/{test_*,*_test}.py"
-UNIT_TEST_EXCLUDE = f"{{{SPEC_DECODE_E2E},{EXPERIMENTAL_MODEL_TESTS}}}"
+GENERAL_EXCLUDE = (
+    f"{{tests/entrypoints/**,tests/kernels/**,{EXPERIMENTAL_MODEL_TESTS}}}"
+)
+MULTICHIP_EXCLUDE = f"{{{SPEC_DECODE_E2E},{EXPERIMENTAL_MODEL_TESTS}}}"
 # Experimental model-folder code, source and tests (conftest and helpers too):
 # src/vllm_torchtpu/models/<model>/experimental/ and
 # tests/models/<model>/experimental/, one segment for <model> as the exclude
@@ -392,6 +407,10 @@ def classify(
             return SPEC_DECODE_STEPS, "unit test file"
         if is_experimental_model_file(path):
             return frozenset(), "experimental model test file"
+        if path.startswith(KERNEL_TEST_PREFIX):
+            return KERNEL_TEST_STEPS, "unit test file"
+        if path.startswith(ENTRYPOINT_TEST_PREFIX):
+            return ENTRYPOINT_TEST_STEPS, "unit test file"
         return UNIT_TEST_STEPS, "unit test file"
     return None, "full build"
 

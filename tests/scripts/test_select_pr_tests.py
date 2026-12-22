@@ -120,6 +120,8 @@ _TEMP_CONFIG = """\
     selectable_steps:
       tests:
         - unit_tests_general_pr
+        - unit_tests_kernels_pr
+        - unit_tests_entrypoints_pr
         - unit_tests_multichip_pr
         - unit_tests_spec_decode_pr
         - unit_tests_spec_decode_multichip_pr
@@ -143,6 +145,12 @@ class SelectPrTestsTest(unittest.TestCase):
                 ".buildkite/ci_paths.yaml": _TEMP_CONFIG,
                 "tests/foo/test_cpu.py": "def test_x():\n    pass\n",
                 "tests/foo/test_tpu.py": "@pytest.mark.tpu_test\ndef test_x(): ...\n",
+                "tests/kernels/test_op.py": (
+                    "@pytest.mark.tpu_test\ndef test_x(): ...\n"
+                ),
+                "tests/entrypoints/llm/test_serve.py": (
+                    "@pytest.mark.tpu_test\ndef test_x(): ...\n"
+                ),
                 "tests/foo/helpers.py": "X = 1\n",
                 sp.SPEC_DECODE_E2E: "def test_spec(): ...\n",
                 "tests/models/m/experimental/test_exp.py": "def test_x(): ...\n",
@@ -222,6 +230,8 @@ class SelectPrTestsTest(unittest.TestCase):
             self.config.selectable,
             {
                 "unit_tests_general_pr",
+                "unit_tests_kernels_pr",
+                "unit_tests_entrypoints_pr",
                 "unit_tests_multichip_pr",
                 "unit_tests_spec_decode_pr",
                 "unit_tests_spec_decode_multichip_pr",
@@ -262,9 +272,13 @@ class SelectPrTestsTest(unittest.TestCase):
         # Docs: the same pattern bootstrap's docs-only check uses.
         for path in ("docs/x.md", "README.md", "CONTRIBUTING.md", "docs/img.png"):
             self.assertEqual(steps(path), frozenset(), path)
-        # Both PR unit-test steps collect every test file, markers or not.
+        # Both PR unit-test steps that match a test file collect it.
         for path in ("tests/foo/test_cpu.py", "tests/foo/test_tpu.py"):
             self.assertEqual(steps(path), sp.UNIT_TEST_STEPS, path)
+        self.assertEqual(steps("tests/kernels/test_op.py"), sp.KERNEL_TEST_STEPS)
+        self.assertEqual(
+            steps("tests/entrypoints/llm/test_serve.py"), sp.ENTRYPOINT_TEST_STEPS
+        )
         self.assertEqual(steps("tests/foo/test_deleted.py"), frozenset())
         self.assertEqual(steps(sp.SPEC_DECODE_E2E), sp.SPEC_DECODE_STEPS)
         # Experimental model-folder tests run only in their own steps, which
@@ -276,11 +290,12 @@ class SelectPrTestsTest(unittest.TestCase):
         ):
             self.assertEqual(steps(path), frozenset(), path)
         # Only tests/models/<model>/experimental/ is the Experimental tier.
-        # Other experimental/ directories hold shared tests, which the
-        # unit-test steps still collect (their exclude pattern's `*` is one
-        # path segment), so a change there selects those steps.
+        # Other experimental/ directories hold shared tests, which their
+        # corresponding blocking steps still collect.
+        self.assertEqual(
+            steps("tests/kernels/experimental/test_k.py"), sp.KERNEL_TEST_STEPS
+        )
         for path in (
-            "tests/kernels/experimental/test_k.py",
             "tests/experimental/test_e.py",
             "tests/models/m/sub/experimental/test_nested.py",
         ):
@@ -439,9 +454,9 @@ class SelectPrTestsTest(unittest.TestCase):
         self.assertEqual(record["skipped"], [])
         self.assertEqual(record["would_skip"], list(sel.would_skip))
         self.assertIn("shadow mode, nothing skipped", sel.summary())
-        self.assertIn("would skip 5 of 6", sel.summary())
+        self.assertIn("would skip 7 of 8", sel.summary())
         on = self._select(files, "on")
-        self.assertIn("skipped 5 of 6", on.summary())
+        self.assertIn("skipped 7 of 8", on.summary())
         full = self._select(["src/x.py"], "on")
         self.assertIn("`src/x.py` needs the full build", full.summary())
         off = self._select(files, "off")
@@ -537,8 +552,8 @@ class SelectPrTestsTest(unittest.TestCase):
             pr_keys = {s.get("key") for s in _pipeline_steps(lane) if _runs_on_prs(s)}
             for key in keys:
                 self.assertIn(key, pr_keys, f"{key} is not a PR step of {lane}")
-        # The built-in unit-test rule names steps that must be selectable.
-        for key in (*sp.UNIT_TEST_STEPS, *sp.SPEC_DECODE_STEPS):
+        # The built-in unit-test rules name steps that must be selectable.
+        for key in sp.ALL_UNIT_TEST_STEPS:
             self.assertIn(key, config.test_steps)
 
     def test_no_kept_step_depends_on_a_selectable_step(self) -> None:
@@ -640,25 +655,118 @@ class SelectPrTestsTest(unittest.TestCase):
                     self.assertNotIn(var, _commands(step), (lane, key))
 
     def test_unit_test_rule_matches_the_pipeline(self) -> None:
+        all_steps = {s.get("key"): _tests_plugin(s) for s in _pipeline_steps("tests")}
         steps = {
             s.get("key"): _tests_plugin(s)
             for s in _pipeline_steps("tests")
             if _runs_on_prs(s)
         }
-        # Both collect every test file under tests/ but the spec-decode file
-        # and the experimental model-folder tests.
-        for key in sp.UNIT_TEST_STEPS:
-            self.assertEqual(steps[key].get("test-file-pattern"), _UNIT_TEST_PATTERN)
-            self.assertEqual(
-                steps[key].get("test-file-exclude-pattern"), sp.UNIT_TEST_EXCLUDE
-            )
+        # Single-chip PR steps partition non-experimental tests/ across general,
+        # kernels, entrypoints, and spec-decode; multichip collects all
+        # non-experimental, non-spec-decode files.
+        self.assertEqual(
+            steps[sp.GENERAL_STEP].get("test-file-pattern"), _UNIT_TEST_PATTERN
+        )
+        self.assertEqual(
+            steps[sp.GENERAL_STEP].get("test-file-exclude-pattern"),
+            sp.GENERAL_EXCLUDE,
+        )
+        self.assertEqual(
+            steps[sp.MULTICHIP_STEP].get("test-file-pattern"), _UNIT_TEST_PATTERN
+        )
+        self.assertEqual(
+            steps[sp.MULTICHIP_STEP].get("test-file-exclude-pattern"),
+            sp.MULTICHIP_EXCLUDE,
+        )
+        self.assertEqual(
+            steps[sp.KERNELS_STEP].get("test-file-pattern"), sp.KERNEL_TEST_FILES
+        )
+        self.assertIsNone(steps[sp.KERNELS_STEP].get("test-file-exclude-pattern"))
+        self.assertEqual(
+            steps[sp.ENTRYPOINTS_STEP].get("test-file-pattern"),
+            sp.ENTRYPOINT_TEST_FILES,
+        )
+        self.assertEqual(
+            steps[sp.ENTRYPOINTS_STEP].get("test-file-exclude-pattern"),
+            sp.SPEC_DECODE_E2E,
+        )
         for key in sp.SPEC_DECODE_STEPS:
             self.assertEqual(steps[key].get("test-file-pattern"), sp.SPEC_DECODE_E2E)
+        # Every PR / Nightly pair in pipeline_tests.yml must collect the exact
+        # same file patterns so edits cannot silently drop or double-run files.
+        for pr_key in (
+            "unit_tests_general_pr",
+            "unit_tests_kernels_pr",
+            "unit_tests_entrypoints_pr",
+            "unit_tests_multichip_pr",
+            "unit_tests_spec_decode_pr",
+            "unit_tests_spec_decode_multichip_pr",
+            "unit_tests_experimental_models_pr",
+            "unit_tests_experimental_models_multichip_pr",
+        ):
+            nightly_key = pr_key.removesuffix("_pr") + "_nightly"
+            self.assertEqual(
+                (
+                    all_steps[pr_key].get("test-file-pattern"),
+                    all_steps[pr_key].get("test-file-exclude-pattern"),
+                ),
+                (
+                    all_steps[nightly_key].get("test-file-pattern"),
+                    all_steps[nightly_key].get("test-file-exclude-pattern"),
+                ),
+                pr_key,
+            )
         # Every other selectable tests-lane step collects files outside tests/.
         config = sp.load_config(_REPO_ROOT)
-        for key in set(config.test_steps) - sp.UNIT_TEST_STEPS - sp.SPEC_DECODE_STEPS:
+        for key in set(config.test_steps) - sp.ALL_UNIT_TEST_STEPS:
             pattern = steps[key].get("test-file-pattern", "")
             self.assertFalse(pattern.startswith("tests/"), key)
+
+        # Verify on the real tree that single-chip non-experimental buckets
+        # partition every test file under tests/ and that classify() routes
+        # non-imported files in kernels/ and entrypoints/ to their steps.
+        test_imports = sp.ImportIndex(_REPO_ROOT)
+        seen_buckets: set[frozenset[str]] = set()
+        for file_path in (_REPO_ROOT / "tests").rglob("*.py"):
+            rel = file_path.relative_to(_REPO_ROOT).as_posix()
+            if not sp._TEST_FILE_RE.match(file_path.name):
+                continue
+            if sp.is_experimental_model_file(rel):
+                continue
+            owners = [
+                name
+                for name, matches in (
+                    (sp.SPEC_DECODE_E2E, rel == sp.SPEC_DECODE_E2E),
+                    (
+                        sp.KERNELS_STEP,
+                        rel.startswith(sp.KERNEL_TEST_PREFIX),
+                    ),
+                    (
+                        sp.ENTRYPOINTS_STEP,
+                        rel.startswith(sp.ENTRYPOINT_TEST_PREFIX)
+                        and rel != sp.SPEC_DECODE_E2E,
+                    ),
+                    (
+                        sp.GENERAL_STEP,
+                        not rel.startswith(sp.KERNEL_TEST_PREFIX)
+                        and not rel.startswith(sp.ENTRYPOINT_TEST_PREFIX),
+                    ),
+                )
+                if matches
+            ]
+            self.assertEqual(len(owners), 1, (rel, owners))
+            classified, _ = sp.classify(rel, config, _REPO_ROOT, test_imports)
+            if classified is not None:
+                seen_buckets.add(classified)
+        self.assertLessEqual(
+            {
+                sp.UNIT_TEST_STEPS,
+                sp.KERNEL_TEST_STEPS,
+                sp.ENTRYPOINT_TEST_STEPS,
+                sp.SPEC_DECODE_STEPS,
+            },
+            seen_buckets,
+        )
 
     def test_experimental_model_tests_run_only_in_their_own_steps(self) -> None:
         # classify sends a changed experimental test to no selectable step, so
@@ -757,7 +865,7 @@ class SelectPrTestsTest(unittest.TestCase):
             for lane in ("tests", "integration", "verify")
             for s in _pipeline_steps(lane)
         }
-        other_tests = set(config.test_steps) - sp.UNIT_TEST_STEPS - sp.SPEC_DECODE_STEPS
+        other_tests = set(config.test_steps) - sp.ALL_UNIT_TEST_STEPS
         for key in [*config.integration_steps, *sorted(other_tests)]:
             sources = {
                 "command": code(_commands(steps[key])),

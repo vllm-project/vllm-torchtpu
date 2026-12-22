@@ -78,9 +78,12 @@ and `vllm-torchtpu-nightly` are not created in Buildkite yet.
 `pipeline_cpu.yml` runs the full `pyrefly` type check and unmarked unit tests in
 `tests/` in CPU pods (with `JAX_PLATFORMS=cpu` so JAX does not look for a TPU).
 `pipeline_tests.yml` runs tests marked `tpu_test` (or `multichip`) on TPU v7x
-slices (1x1x1 and 2x2x1). PR steps exclude `nightly` tests; nightly steps
-include them. The CPU and TPU unit-test steps use the CI image built by
-`pipeline_build.yml`.
+slices (1x1x1 and 2x2x1): single-chip tests split into General (models, layers,
+runner, core), Kernels (`tests/kernels/**`), Entrypoints (`tests/entrypoints/**`
+excluding `test_speculative_decoding.py`), and Speculative Decoding; multichip
+tests run in Multichip and Speculative Decoding Multichip. PR steps exclude
+`nightly` tests; nightly steps include them. The CPU and TPU unit-test steps
+use the CI image built by `pipeline_build.yml`.
 
 The tests under `tests/models/<model>/experimental/` (the Experimental tier,
 owned by its model-folder owners) are left out of the "Unit Tests - CPU",
@@ -238,7 +241,8 @@ file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
 The sharded steps of `pipeline_cpu.yml` and `pipeline_tests.yml` report to one
 Test Engine suite, `tpu-ci`. Each step sets a distinct `location-prefix`
 (`cpu-pr/`, `cpu-nightly/`, and `${TPU_GENERATION}/<lane>/` such as
-`v7x/general-pr/` and `v7x/multichip-pr/`), so the suite records each lane's
+`v7x/general-pr/`, `v7x/kernels-pr/`, `v7x/entrypoints-pr/`, and
+`v7x/multichip-pr/`), so the suite records each lane's
 and generation's test durations under its own paths (`v7x/general-pr/tests/...`,
 `cpu-pr/tests/...`) and bktec balances every step's shards on its own
 durations. A new generation gets its prefix from `TPU_GENERATION`. Only
@@ -476,8 +480,12 @@ choice from the PR's changed files, using the rules in `ci_paths.yaml`:
   `bootstrap.py` skip CI for a docs-only change) or a path under `cpu_only`
   needs no TPU step.
 - A test file under `tests/` needs the two PR unit-test steps that collect it
-  (`unit_tests_general_pr` and `unit_tests_multichip_pr`;
-  `test_speculative_decoding.py` maps to its own two steps). A test file under
+  (`unit_tests_kernels_pr` + `unit_tests_multichip_pr` for `tests/kernels/**`,
+  `unit_tests_entrypoints_pr` + `unit_tests_multichip_pr` for
+  `tests/entrypoints/**` excluding `test_speculative_decoding.py`,
+  `unit_tests_spec_decode_pr` + `unit_tests_spec_decode_multichip_pr` for
+  `test_speculative_decoding.py`, and `unit_tests_general_pr` +
+  `unit_tests_multichip_pr` for all other `tests/` files). A test file under
   `tests/models/<model>/experimental/` needs no selectable step: those steps
   leave it out, and the experimental model-folder steps that run it are not
   selectable. A test module that other tests import from needs the full build.

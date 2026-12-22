@@ -42,6 +42,8 @@ steps:
       - "typecheck_full"
       - "unit_tests_cpu_nightly"
       - "v7x_unit_tests_general_nightly"
+      - "v7x_unit_tests_kernels_nightly"
+      - "v7x_unit_tests_entrypoints_nightly"
       - "v7x_unit_tests_multichip_nightly"
       - "v7x_unit_tests_spec_decode_nightly"
       - "v7x_unit_tests_spec_decode_multichip_nightly"

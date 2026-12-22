@@ -69,9 +69,10 @@ x-pr-experimental-models: &pr_experimental_models 'build.env("NIGHTLY") != "1" &
 steps:
   - group: "Unit Tests on TPU"
     steps:
-      # test_speculative_decoding.py gets steps of its own so it runs on its
-      # own chips rather than serializing behind everything else; the general
-      # steps exclude the file so it is not run twice. They also exclude the
+      # Single-chip TPU tests split by workload into four non-experimental
+      # steps: General (models, layers, runner, core), Kernels (tests/kernels),
+      # Entrypoints (tests/entrypoints, excluding test_speculative_decoding.py),
+      # and Speculative Decoding. General and Multichip exclude the
       # experimental model-folder tests, which run in the soft_fail steps
       # further down.
       #
@@ -81,7 +82,7 @@ steps:
         key: "unit_tests_general_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
-        parallelism: 8
+        parallelism: 2
         env:
           SHAPE: *shape_single
         plugins:
@@ -89,7 +90,38 @@ steps:
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
               location-prefix: "${TPU_GENERATION:-v7x}/general-pr/"
-              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
+              test-file-exclude-pattern: "{tests/entrypoints/**,tests/kernels/**,tests/models/*/experimental/**}"
+              test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      - label: "Unit Tests - Kernels (PR)"
+        key: "unit_tests_kernels_pr"
+        <<: *tpu_step
+        if: 'build.env("NIGHTLY") != "1"'
+        parallelism: 4
+        env:
+          SHAPE: *shape_single
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/kernels-pr/"
+              test-file-pattern: "tests/kernels/**/{test_*,*_test}.py"
+              test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      - label: "Unit Tests - Entrypoints (PR)"
+        key: "unit_tests_entrypoints_pr"
+        <<: *tpu_step
+        if: 'build.env("NIGHTLY") != "1"'
+        parallelism: 3
+        env:
+          SHAPE: *shape_single
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/entrypoints-pr/"
+              test-file-pattern: "tests/entrypoints/**/{test_*,*_test}.py"
+              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - Multichip (PR)"
@@ -240,7 +272,7 @@ steps:
         key: "unit_tests_general_nightly"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") == "1"'
-        parallelism: 8
+        parallelism: 2
         env:
           SHAPE: *shape_single
         plugins:
@@ -248,7 +280,38 @@ steps:
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
               location-prefix: "${TPU_GENERATION:-v7x}/general-nightly/"
-              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
+              test-file-exclude-pattern: "{tests/entrypoints/**,tests/kernels/**,tests/models/*/experimental/**}"
+              test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      - label: "Unit Tests - Kernels (Nightly)"
+        key: "unit_tests_kernels_nightly"
+        <<: *tpu_step
+        if: 'build.env("NIGHTLY") == "1"'
+        parallelism: 4
+        env:
+          SHAPE: *shape_single
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/kernels-nightly/"
+              test-file-pattern: "tests/kernels/**/{test_*,*_test}.py"
+              test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      - label: "Unit Tests - Entrypoints (Nightly)"
+        key: "unit_tests_entrypoints_nightly"
+        <<: *tpu_step
+        if: 'build.env("NIGHTLY") == "1"'
+        parallelism: 3
+        env:
+          SHAPE: *shape_single
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/entrypoints-nightly/"
+              test-file-pattern: "tests/entrypoints/**/{test_*,*_test}.py"
+              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - Multichip (Nightly)"
