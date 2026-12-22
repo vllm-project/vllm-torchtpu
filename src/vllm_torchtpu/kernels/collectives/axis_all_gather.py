@@ -124,8 +124,11 @@ def _call(mesh_axis: str, n: int, parts: tuple, rows, interpret: bool):
         valid_rows.for_valid_rows(rows, meta_ref[1], gather)
 
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    # Outputs pinned to HBM, where the remote copies land: left to XLA, it
+    # places them in VMEM and evicts them before a consumer that takes all of
+    # VMEM (the RPA passes).
     out_shape = tuple(
-        jax.ShapeDtypeStruct(_out_shape(shape, n, axis, tiled), dtype)
+        pltpu.HBM(_out_shape(shape, n, axis, tiled), dtype)
         for shape, dtype, axis, tiled in parts
     )
     return pl.pallas_call(
