@@ -225,8 +225,10 @@ def ragged_gather_v2(
         end = end[None]
 
     dtype = x.dtype
-    if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.int4):
-        raise ValueError(f"dtype must be f32, bf16, int8, or int4, but got {dtype}")
+    if dtype not in (jnp.bfloat16, jnp.float32, jnp.int32, jnp.int8, jnp.int4):
+        raise ValueError(
+            f"dtype must be f32, int32, bf16, int8, or int4, but got {dtype}"
+        )
 
     sc_info = get_sparse_core_info()
     if sc_info is None:

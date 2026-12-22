@@ -37,8 +37,11 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     calculate_tiling,
     gmm_v2,
     interleave_lane,
+    pack_fp8_lhs,
+    quantize_pack_fp8_lhs,
     silu_and_mul_bf16,
     situ_and_mul,
+    unpack_fp8_lhs,
 )
 
 _GroupConfig = collections.namedtuple(
@@ -929,3 +932,137 @@ def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):
     scale tiles split (2880 rows) keeps one bucket."""
     tiles = _compact_tiling(monkeypatch, 5760, 2880, 256)
     assert tiles.tile_k < 2880 and tiles.tile_m == tiles.bucket_base, tiles
+
+
+def _fp8_bits(x: jax.Array) -> np.ndarray:
+    return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint8))
+
+
+def test_pack_fp8_lhs_round_trips_and_lays_out_blocks_by_byte():
+    """Byte j of word c in each 128-word block is value j * 128 + c."""
+    x = (jax.random.normal(jax.random.key(0), (24, 1024)) * 16).astype(
+        jnp.float8_e4m3fn
+    )
+    words = pack_fp8_lhs(x)
+    assert words.shape == (24, 256) and words.dtype == jnp.int32
+    np.testing.assert_array_equal(_fp8_bits(unpack_fp8_lhs(words)), _fp8_bits(x))
+    bits = _fp8_bits(x).astype(np.uint32).reshape(24, 2, 4, 128)
+    expected = bits[:, :, 0] | bits[:, :, 1] << 8 | bits[:, :, 2] << 16
+    expected |= bits[:, :, 3] << 24
+    np.testing.assert_array_equal(
+        np.asarray(words).view(np.uint32), expected.reshape(24, 256)
+    )
+
+
+def test_pack_fp8_lhs_rejects_k_off_the_block():
+    with pytest.raises(ValueError, match="divisible by 512"):
+        pack_fp8_lhs(jnp.zeros((8, 640), jnp.float8_e4m3fn))
+
+
+def _prequantized_tiling(monkeypatch, size_k, vmem_mib):
+    _validation_tpu_info(monkeypatch)
+    dims = Dimensions(
+        size_m=4096,
+        size_k=size_k,
+        size_n=4096,
+        size_group=16,
+        size_lhs_group=16,
+        size_lhs_sublane=8,
+    )
+    rhs_cfgs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn,
+        quant_block_size=size_k,
+        dtype=jnp.float8_e4m3fn,
+        has_scale=True,
+    )
+    lhs_cfgs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn,
+        quant_block_size=size_k,
+        dtype=jnp.int32,
+        has_scale=True,
+    )
+    return calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem_mib * 1024 * 1024, "silu")
+
+
+@pytest.mark.parametrize("vmem_mib", [48, 24, 12])
+def test_calculate_tiling_splits_k_evenly_for_a_packed_lhs(monkeypatch, vmem_mib):
+    """A packed lhs tile holds whole 512-value blocks and K has no tail tile."""
+    tiles = _prequantized_tiling(monkeypatch, 7168, vmem_mib)
+    assert tiles.tile_k % 512 == 0 and 7168 % tiles.tile_k == 0, tiles
+    assert tiles.bucket_base == 128, tiles
+
+
+def test_gmm_v2_rejects_prequantized_lhs_on_dequant_before_matmul(monkeypatch):
+    _validation_tpu_info(monkeypatch)
+    with pytest.raises(NotImplementedError, match="takes_prequantized_lhs"):
+        gmm_v2(
+            jnp.zeros((64, 512), jnp.float8_e4m3fn),
+            jnp.zeros((2, 512, 256), jnp.float8_e4m3fn),
+            jnp.full((2,), 32, dtype=jnp.int32),
+            rhs_scale=jnp.ones((2, 4, 1, 256), jnp.float32),
+            preferred_element_type=jnp.bfloat16,
+            lhs_scale=jnp.ones((64, 128), jnp.float32),
+        )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("fuse_act", [None, "silu"])
+def test_gmm_prequantized_lhs_matches_reference(packed, fuse_act):
+    """fp8 rows with one scale per row (as gathered) against the float32 math
+    on the same fp8 values; per-channel fp8 weights."""
+    _require_tpu()
+
+    batch_size, in_size, out_size, num_groups = 200, 1024, 512, 8
+    key_lhs, key_rhs = jax.random.split(jax.random.key(0))
+    lhs = jax.random.normal(key_lhs, (batch_size, in_size), jnp.float32)
+    lhs_q, lhs_scale = quantize_tensor(
+        lhs, jnp.float8_e4m3fn, axis=1, block_size=in_size
+    )
+    rhs = jax.random.uniform(key_rhs, (num_groups, in_size, out_size), minval=-1)
+    rhs_q, rhs_scale = quantize_tensor(
+        rhs, jnp.float8_e4m3fn, axis=1, block_size=in_size
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+    group_sizes = get_group_sizes(batch_size, num_groups)
+
+    lhs_dequant = lhs_q.astype(jnp.float32) * lhs_scale
+    raw = reference_gmm(lhs_dequant, rhs_q, group_sizes, rhs_scale=rhs_scale)
+    expected = raw
+    if fuse_act is not None:
+        gate, up = jnp.split(raw, 2, axis=-1)
+        expected = apply_act_fn(interleave_lane(gate, up), fuse_act)
+
+    actual = gmm_v2(
+        pack_fp8_lhs(lhs_q) if packed else lhs_q,
+        rhs_q,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        preferred_element_type=jnp.bfloat16,
+        fuse_act=fuse_act,
+        lhs_scale=jnp.broadcast_to(lhs_scale, (batch_size, 128)),
+    )
+    assert actual.dtype == jnp.bfloat16
+    scale = float(jnp.max(jnp.abs(expected)))
+    _assert_allclose(
+        actual.astype(jnp.float32) / scale, expected / scale, atol=2e-2, rtol=0
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_rows", [16, 40, 1024])
+def test_quantize_pack_fp8_lhs_matches_quantize_then_pack(num_rows):
+    """One scale per row (amax to the fp8 maximum), then `pack_fp8_lhs`'s
+    layout; a zero row stays zero, and a partial last row block is written."""
+    _require_tpu()
+    x = jax.random.normal(jax.random.key(1), (num_rows, 1024), jnp.float32) * 3
+    x = x.at[5].set(0).astype(jnp.bfloat16)
+    words, scale = quantize_pack_fp8_lhs(x, block_rows=32)
+
+    xf = x.astype(jnp.float32)
+    expected_scale = jnp.max(jnp.abs(xf), axis=1, keepdims=True) / 448.0
+    inverse = jnp.where(expected_scale == 0, 0.0, 1.0 / expected_scale)
+    expected = jnp.clip(xf * inverse, -448.0, 448.0).astype(jnp.float8_e4m3fn)
+    np.testing.assert_array_equal(np.asarray(scale), np.asarray(expected_scale))
+    np.testing.assert_array_equal(np.asarray(words), np.asarray(pack_fp8_lhs(expected)))
+    np.testing.assert_array_equal(_fp8_bits(unpack_fp8_lhs(words))[5], 0)
