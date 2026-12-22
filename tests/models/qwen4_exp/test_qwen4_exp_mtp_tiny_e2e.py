@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 import torch
 import torch.nn.functional as F
+from jax.experimental.pallas import tpu as pltpu
 from safetensors.torch import load_file, save_file
 from tests.models.qwen4_exp.test_qwen4_exp_tiny_e2e import (
     PROMPT_LENGTHS,
@@ -37,6 +38,8 @@ from tests.tpu_release import wait_for_tpu_release
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.inputs import TokensPrompt
+
+from vllm_torchtpu import tpu_info
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -148,8 +151,7 @@ def _serve(
         {"method": "mtp", "num_speculative_tokens": num_spec} if num_spec else None
     )
     # Save/restore TPU distributed bootstrap env vars mutated by TpuPlatform so
-    # TP=2 tests do not leak a 2-chip TORCH_TPU_TOPOLOGY into subsequent TP=8
-    # tests running in the same pytest process.
+    # subsequent engines in this process can use a different TP size.
     saved_env = {key: os.environ.get(key) for key in _TPU_LAUNCH_ENV_KEYS}
     llm: LLM | None = None
     try:
@@ -270,10 +272,12 @@ def test_mtp_leaves_greedy_output_unchanged(
 
 
 @pytest.mark.multichip
-def test_mtp_leaves_greedy_output_unchanged_at_tp2(
+def test_mtp_leaves_greedy_output_unchanged_with_tp(
     tiny_mtp: SimpleNamespace,
 ) -> None:
-    with _serve(tiny_mtp.path, num_spec=NUM_SPEC, tp=2) as llm:
+    # v6e has no two-chip topology; use the full multichip slice instead.
+    tp = 8 if tpu_info.get_chip_version() is pltpu.ChipVersion.TPU_V6E else 2
+    with _serve(tiny_mtp.path, num_spec=NUM_SPEC, tp=tp) as llm:
         with_mtp = _greedy(llm, tiny_mtp.prompts)
         drafted = _metric(llm, "vllm:spec_decode_num_draft_tokens")
         accepted = _metric(llm, "vllm:spec_decode_num_accepted_tokens")
