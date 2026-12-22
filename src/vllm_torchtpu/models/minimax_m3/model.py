@@ -405,14 +405,16 @@ class MiniMaxM3DecoderLayer(nn.Module):
             local = route(q, scale, residual=shard)
             if local is None:  # declined on the layer's weights: e4m3 rows
                 return shard, _gather_rows_e4m3(q, scale)
-            if local.residual is not None:
-                shard = local.residual
             payload, row_scale, (weights, ids) = _gather_rows_e4m3_with(
                 payload, row_scale, (local.weights, local.ids)
             )
             if fp4:
                 payload = self._fp4_words(payload)
-            gathered = local._replace(weights=weights, ids=ids)
+            gathered, payload = local._replace(
+                weights=weights, ids=ids
+            ).with_local_shared(payload)
+            if gathered.residual is not None:
+                shard = gathered.residual
             return shard, _RoutedRows((payload, row_scale), gathered)
         if update is not None and fp8 and fused:
             weight = norm_hoist.gemma_weight(norm)
@@ -436,12 +438,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
             route(q, scale, residual=shard) if route is not None and e4m3_out else None
         )
         if local is not None:
-            if local.residual is not None:
-                shard = local.residual
             q, scale, (weights, ids) = _gather_rows_e4m3_with(
                 q, scale, (local.weights, local.ids)
             )
-            gathered = local._replace(weights=weights, ids=ids)
+            gathered, q = local._replace(weights=weights, ids=ids).with_local_shared(q)
+            if gathered.residual is not None:
+                shard = gathered.residual
             return shard, _RoutedRows((q, scale), gathered)
         q, scale = _gather_rows_e4m3(q, scale)
         if e4m3_out:

@@ -164,11 +164,24 @@ def supported(shared_experts: nn.Module, num_rows: int) -> bool:
     )
 
 
+def weight_views(shared_experts: nn.Module) -> tuple[torch.Tensor, ...]:
+    """Views of the prepared gate_up's then down_proj's (weight, scale), read
+    in `shared_residual`'s order: a caller that runs it later than it must
+    read them (graph inputs follow first use) passes these as its
+    ``weights``."""
+    gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
+    return tuple(
+        t.view(t.shape)
+        for t in (gate_up.weight, gate_up.weight_scale, down.weight, down.weight_scale)
+    )
+
+
 def shared_residual(
     shared_experts: nn.Module,
     q: torch.Tensor,
     row_scale: torch.Tensor,
     residual: torch.Tensor,
+    weights: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """``residual`` plus the shared expert's output for this rank's own
     e4m3 rows ``q`` [R, hidden] (f32 row scales [R, 1]), from the prepared
@@ -176,9 +189,10 @@ def shared_residual(
     (`shared_gate_up`), then one down projection over the full
     intermediate width with the add in its f32 epilogue. Reads gate_up's
     then down_proj's (weight, scale), the order every other path reads them
-    in (graph inputs follow first use)."""
-    gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
-    act = shared_experts.words_activation(
-        (q, row_scale), (gate_up.weight, gate_up.weight_scale)
-    )
-    return _down_residual_op(act, down.weight, down.weight_scale, residual)
+    in (graph inputs follow first use); ``weights``: `weight_views`."""
+    if weights is None:
+        gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
+        weights = (gate_up.weight, gate_up.weight_scale, down.weight, down.weight_scale)
+    gate_up_w, gate_up_s, down_w, down_s = weights
+    act = shared_experts.words_activation((q, row_scale), (gate_up_w, gate_up_s))
+    return _down_residual_op(act, down_w, down_s, residual)
