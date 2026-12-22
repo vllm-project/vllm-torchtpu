@@ -812,8 +812,10 @@ def fp8_swiglu_down(h: jax.Array, w2: jax.Array, s2: jax.Array) -> jax.Array:
 # two TensorCores of a chip each multiply both cores' rows by half of w13's
 # columns, so each streams half of it. Rows per core: 16, or FP8 row-tile
 # multiples up to PAIR_MAX_ROWS (half h's rows land at row h * T of an FP8
-# scratch).
-PAIR_MAX_ROWS = 64
+# scratch). 128 rows (the CED decoder's prompt-tail window) still gain over
+# the unfused XLA gate_up; at 256 the exchanged rows cost more than the
+# halved weight stream saves.
+PAIR_MAX_ROWS = 128
 _PAIR_ROW_TILE = 16
 _FP8_ROW_TILE = 32
 # The weight stream: every window of a core's 2304 columns issued at entry,

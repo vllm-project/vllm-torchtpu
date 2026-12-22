@@ -35,7 +35,16 @@ def _abstract(tokens):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "tokens,expected",
-    [(16, True), (32, True), (64, True), (8, False), (48, False), (128, False)],
+    [
+        (16, True),
+        (32, True),
+        (64, True),
+        (128, True),
+        (8, False),
+        (48, False),
+        (144, False),
+        (256, False),
+    ],
 )
 def test_envelope(tokens, expected):
     # 48 rows would put half 1's rows mid-tile in the FP8 row scratch.
