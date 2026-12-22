@@ -918,9 +918,11 @@ def _random_rejection_sample_with_segment_impl(
     if total_tokens > 0:
         # Clamp padding segment sentinels for a safe gather.
         safe_segment_ids = segment_ids.clamp(min=0, max=batch_size - 1)
-        first_rejection_idx_broadcast = first_rejection_idx_per_segment[
-            safe_segment_ids
-        ]
+        first_rejection_idx_broadcast = (
+            small_take(first_rejection_idx_per_segment, safe_segment_ids)
+            if envs.TPU_SPEC_VERIFY_GLUE_TRIM
+            else first_rejection_idx_per_segment[safe_segment_ids]
+        )
         before_rejection = valid_slot_mask & (
             group_indices < first_rejection_idx_broadcast
         )
@@ -1028,6 +1030,49 @@ def _random_rejection_sample_with_segment_impl(
     selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
 
     return selected_tokens[:batch_size]
+
+
+def small_take(values: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """``values.index_select(0, idx)`` for a short ``values`` (``[n]`` or
+    ``[n, c]``, n = requests) and in-range ``idx`` (``[m]``, 0 <= idx < n),
+    without a gather (TPU_SPEC_VERIFY_GLUE_TRIM): on the values' bits (an
+    integer view of the same width), row i is the sum over j of ``bits[j]``
+    where ``idx[i] == j``, else 0. Exactly one j matches, so the sum is that
+    element's bits and every element is the gathered one, bit for bit (NaN
+    payloads and -0.0 included). On TPU, XLA lowers these small gathers to a
+    chain of selects over n scalar operands (one fusion per gather); this is
+    one compare-select-reduce over ``[m, n]``."""
+    flat = values.reshape(values.shape[0], -1)  # [n, c]
+    n = flat.shape[0]
+    if flat.dtype == torch.bool:
+        bits = flat.to(torch.int8)
+    elif flat.dtype.is_floating_point:
+        width = {2: torch.int16, 4: torch.int32, 8: torch.int64}
+        bits = flat.view(width[flat.element_size()])
+    else:
+        bits = flat
+    hit = idx.reshape(-1, 1, 1) == torch.arange(n, device=idx.device).view(1, n, 1)
+    zero = torch.zeros((), dtype=bits.dtype, device=bits.device)
+    picked = torch.where(hit, bits.unsqueeze(0), zero)
+    out = torch.sum(picked, dim=1, dtype=bits.dtype)  # [m, c]
+    if flat.dtype == torch.bool:
+        out = out.to(torch.bool)
+    elif flat.dtype.is_floating_point:
+        out = out.view(flat.dtype)
+    return out.view(-1, *values.shape[1:])
+
+
+def _segment_take(segment_ids: torch.Tensor, *params: torch.Tensor):
+    """Per-request params expanded to the verify rows, ``param[segment_ids]``;
+    with TPU_SPEC_VERIFY_GLUE_TRIM as `small_take` on the ids clamped to the
+    requests, as the TPU gather clamps (a padding row's id may equal the
+    request count)."""
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_SPEC_VERIFY_GLUE_TRIM:
+        return tuple(p[segment_ids] for p in params)
+    idx = segment_ids.to(torch.int64).clamp(min=0, max=params[0].shape[0] - 1)
+    return tuple(small_take(p, idx) for p in params)
 
 
 def _split_verify_rows(
@@ -2028,6 +2073,9 @@ def _random_rejection_sample_keyed_impl(
         ).view(-1)
     accept_u = keyed_row_uniform(stream_keys(rng_counter, num_rows, STREAM_ACCEPT))
     recover_keys = stream_keys(rng_counter, num_rows, STREAM_RECOVER)
+    row_temperatures, row_top_k, row_top_p = _segment_take(
+        segment_ids, req_temperatures, req_top_k, req_top_p
+    )
     out = _random_rejection_sample_with_segment_impl(
         draft_token_ids,
         target_logits,
@@ -2036,9 +2084,9 @@ def _random_rejection_sample_keyed_impl(
         segment_ids,
         group_indices,
         max_draft_tokens,
-        req_temperatures[segment_ids],
-        req_top_k[segment_ids],
-        req_top_p[segment_ids],
+        row_temperatures,
+        row_top_k,
+        row_top_p,
         accept_u,
         recover_keys,
         synthetic_conditional_rates,
