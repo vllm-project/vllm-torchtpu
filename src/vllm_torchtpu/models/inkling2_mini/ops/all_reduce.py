@@ -138,12 +138,17 @@ class PieceConvOps(NamedTuple):
     (``kernels/piece_conv.py:PieceConv``), as torch ops of ``(partial, taps,
     piece rows, state_indices, query_start_loc, request_distribution,
     seq_lens, *residual terms)`` returning ``(result, new piece rows)``:
-    ``attention`` with no residual term, ``mlp[n]`` with ``n`` of them. Each
-    device's piece of the ``hidden`` columns is ``width`` columns from
-    ``column`` and owns columns ``[column, owned_end)``."""
+    ``attention`` with no residual term, ``mlp[n]`` with ``n`` of them.
+    ``mlp_combine[(n, groups)]`` is ``mlp[n]`` of the ring one-hot MoE of
+    ``groups`` EP groups, combined inside the all-reduce: it takes the
+    combine's operands ``(combine, computed, rows)`` in place of the partial
+    (``kernels/moe_ring_placement.py:OnehotCombinePrologue``). Each device's
+    piece of the ``hidden`` columns is ``width`` columns from ``column`` and
+    owns columns ``[column, owned_end)``."""
 
     attention: Any
     mlp: dict[int, Any]
+    mlp_combine: dict[tuple[int, int], Any]
     hidden: int
     width: int
     column: int
@@ -177,10 +182,19 @@ class Inkling2AllReduce:
             return None
         self._op = _build_op(mesh, EP_AXIS_NAME)
         self._num_devices = int(mesh.devices.size)
-        self.piece_convs = _piece_convs(mesh, EP_AXIS_NAME, vllm_config)
         # model.py imports this module.
-        from vllm_torchtpu.models.inkling2_mini.model import Inkling2LoopModel
+        from vllm_torchtpu.models.inkling2_mini.model import (
+            Inkling2LoopModel,
+            Inkling2MoE,
+        )
 
+        groups = {
+            g
+            for module in model.modules()
+            if isinstance(module, Inkling2MoE)
+            and (g := module.ring_groups()) is not None
+        }
+        self.piece_convs = _piece_convs(mesh, EP_AXIS_NAME, vllm_config, groups)
         for module in model.modules():
             if isinstance(module, Inkling2LoopModel):
                 module.set_piece_layout(self.piece_convs)
@@ -225,6 +239,36 @@ def piece_convs_for(num_slots: int, kernel_size: int) -> PieceConvOps | None:
     return ops if widest.fits(MAX_ROWS, ops.width, ops.hidden, call) else None
 
 
+def mlp_combine_op(
+    ops: PieceConvOps,
+    residual: int,
+    groups: int | None,
+    top_k: int,
+    num_slots: int,
+    kernel_size: int,
+) -> Any:
+    """``ops.mlp_combine[(residual, groups)]`` if its VMEM at the widest
+    decode bucket, with the prologue's copy of its ``top_k`` routes per row,
+    fits the piece convs' budget (as ``piece_convs_for``), else None."""
+    from vllm_torchtpu.kernels.moe_ring_placement import OnehotCombinePrologue
+
+    from ..kernels import direct_all_reduce, piece_conv
+
+    if groups is None:
+        return None
+    op = ops.mlp_combine.get((residual, groups))
+    if op is None:
+        return None
+    prologue = OnehotCombinePrologue(
+        MAX_ROWS, MAX_ROWS * top_k, ops.hidden, groups, "bfloat16"
+    )
+    call = direct_all_reduce.vmem_bytes(
+        ops.num_devices, MAX_ROWS, ops.hidden, 2, prologue=prologue
+    )
+    conv = piece_conv.PieceConv(kernel_size, num_slots, residual)
+    return op if conv.fits(MAX_ROWS, ops.width, ops.hidden, call) else None
+
+
 def _installed() -> Inkling2AllReduce | None:
     from vllm_torchtpu.distributed.tpu_communicator import installed_model_all_reduce
 
@@ -232,7 +276,9 @@ def _installed() -> Inkling2AllReduce | None:
     return impl if isinstance(impl, Inkling2AllReduce) else None
 
 
-def _piece_convs(mesh: Any, axis_name: str, vllm_config: VllmConfig) -> PieceConvOps:
+def _piece_convs(
+    mesh: Any, axis_name: str, vllm_config: VllmConfig, groups: set[int]
+) -> PieceConvOps:
     from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
 
     from ..kernels import direct_all_reduce
@@ -245,6 +291,11 @@ def _piece_convs(mesh: Any, axis_name: str, vllm_config: VllmConfig) -> PieceCon
     return PieceConvOps(
         _build_piece_conv_op(mesh, axis_name, 0),
         {n: _build_piece_conv_op(mesh, axis_name, n) for n in (1, 2)},
+        {
+            (n, g): _build_piece_conv_op(mesh, axis_name, n, combine_groups=g)
+            for n in (1, 2)
+            for g in sorted(groups)
+        },
         hidden,
         direct_all_reduce.piece_width(num_devices, hidden),
         column,
@@ -254,34 +305,54 @@ def _piece_convs(mesh: Any, axis_name: str, vllm_config: VllmConfig) -> PieceCon
 
 
 @functools.cache
-def _build_piece_conv_op(mesh: Any, axis_name: str, residual: int) -> Any:
+def _build_piece_conv_op(
+    mesh: Any, axis_name: str, residual: int, combine_groups: int | None = None
+) -> Any:
     import jax
+    import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
     from torch.tpu import pallas
+
+    from vllm_torchtpu.kernels import moe_ring_placement
 
     from ..kernels import direct_all_reduce, piece_conv
 
     num_devices = int(mesh.devices.size)
     shard, same = P(axis_name), P()
-    # Per rank: its partial, piece rows and residual terms; the taps and the
-    # step's conv metadata are the same on every rank.
-    in_specs = (shard, same, shard, same, same, same, same) + (shard,) * residual
+    # Per rank: its partial (or the combine's operands), piece rows and
+    # residual terms; the taps and the step's conv metadata are the same on
+    # every rank.
+    leading = (shard,) if combine_groups is None else (shard,) * 3
+    in_specs = leading + (same, shard, same, same, same, same) + (shard,) * residual
     out_specs = (shard, shard)
 
-    def local(x, taps, rows, *args):
-        metadata, residuals = args[:4], args[4:]
+    def local(*args):
+        n = len(leading)
+        inputs, (taps, rows), metadata = args[:n], args[n : n + 2], args[n + 2 : n + 6]
+        residuals = args[n + 6 :]
         conv = piece_conv.PieceConv(
             kernel_size=taps.shape[0], num_slots=rows.shape[1], residual=residual
         )
-        return direct_all_reduce.direct_all_reduce_epilogue(
-            x,
+        operands = (taps, rows, *piece_conv.metadata_rows(*metadata), *residuals)
+        common = dict(axis_name=axis_name, num_devices=num_devices)
+        if combine_groups is None:
+            return direct_all_reduce.direct_all_reduce_epilogue(
+                *inputs, conv, *operands, **common
+            )
+        combine, computed, gmm_rows = inputs
+        prologue = moe_ring_placement.OnehotCombinePrologue(
+            tokens=combine.shape[0],
+            routes=combine.shape[1],
+            hidden=gmm_rows.shape[1],
+            num_groups=combine_groups,
+            dtype=jnp.dtype(gmm_rows.dtype),
+        )
+        return direct_all_reduce.direct_all_reduce_prologue_epilogue(
+            prologue,
+            prologue.operands(combine, computed, gmm_rows),
             conv,
-            taps,
-            rows,
-            *piece_conv.metadata_rows(*metadata),
-            *residuals,
-            axis_name=axis_name,
-            num_devices=num_devices,
+            *operands,
+            **common,
         )
 
     def run(*args: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -290,7 +361,45 @@ def _build_piece_conv_op(mesh: Any, axis_name: str, residual: int) -> Any:
         )(*args)
 
     # torch infers the op's schema from the signature: no varargs.
-    if residual == 0:
+    if combine_groups is not None and residual == 1:
+
+        def fn(
+            combine: jax.Array,
+            computed: jax.Array,
+            gmm_rows: jax.Array,
+            taps: jax.Array,
+            rows: jax.Array,
+            state_indices: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            seq_lens: jax.Array,
+            first: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+            return run(combine, computed, gmm_rows, taps, rows, *metadata, first)
+
+    elif combine_groups is not None:
+        assert residual == 2
+
+        def fn(
+            combine: jax.Array,
+            computed: jax.Array,
+            gmm_rows: jax.Array,
+            taps: jax.Array,
+            rows: jax.Array,
+            state_indices: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            seq_lens: jax.Array,
+            first: jax.Array,
+            second: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+            return run(
+                combine, computed, gmm_rows, taps, rows, *metadata, first, second
+            )
+
+    elif residual == 0:
 
         def fn(
             x: jax.Array,
@@ -336,18 +445,23 @@ def _build_piece_conv_op(mesh: Any, axis_name: str, residual: int) -> Any:
             metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
             return run(x, taps, rows, *metadata, first, second)
 
+    name = f"{PIECE_CONV_OP_NAME}_{residual}"
+    if combine_groups is not None:
+        name += f"_combine_{combine_groups}"
     op = pallas.jax_op(
-        f"{PIECE_CONV_OP_NAME}_{residual}",
+        name,
         fn,
         mesh=mesh,
         input_partition_specs=in_specs,
         output_partition_specs=out_specs,
     )
 
-    def fake(
-        x: torch.Tensor, taps: torch.Tensor, rows: torch.Tensor, *args: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        del taps, args
+    def fake(*args: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if combine_groups is None:
+            x, rows = args[0], args[2]
+        else:
+            combine, gmm_rows, rows = args[0], args[2], args[4]
+            x = gmm_rows.new_empty((combine.shape[0], gmm_rows.shape[1]))
         return torch.empty_like(x), torch.empty_like(rows)
 
     op.register_fake(fake)

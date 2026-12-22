@@ -1015,6 +1015,7 @@ class Inkling2MoE(nn.Module):
             raise NotImplementedError(
                 "Inkling2 on TPU needs positive mlp_gate_softcap and mlp_up_softcap."
             )
+        self.top_k = config.num_experts_per_tok
         self.gate = GateLinear(
             config.hidden_size,
             config.n_routed_experts,
@@ -1078,12 +1079,52 @@ class Inkling2MoE(nn.Module):
         ):
             # Given a gate, the runner computes the router logits from x itself.
             return self.experts(hidden_states=x, router_logits=x)
-        logits, _ = self.gate(x)
         if isinstance(method, Inkling2Mxfp8MoEMethod):
-            return method.apply_router_logits(routed, x, logits, valid_tokens)
+            return self._apply_router(x, valid_tokens, combined=True)
+        logits, _ = self.gate(x)
         topk_weights, topk_ids = method.route(routed, x, logits)
         return method.apply_routed(
             routed, x, topk_weights, topk_ids, row_info=valid_tokens
+        )
+
+    def ring_groups(self) -> int | None:
+        """The EP groups of the ring one-hot MoE that ``forward_uncombined``
+        can serve, else None."""
+        method = self.experts.routed_experts.quant_method
+        if not (
+            isinstance(method, Inkling2Mxfp8MoEMethod)
+            and method.ring_replicas is not None
+            and self._takes_routes()
+        ):
+            return None
+        return method.ring_replicas[0]
+
+    def forward_uncombined(
+        self, x: torch.Tensor, valid_tokens: torch.Tensor
+    ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
+        """``forward`` of a decode bucket that the ring routing kernel routes,
+        left uncombined: the combine's operands ``(combine, computed, rows)``
+        for a consumer that combines them (the MoE all-reduce's prologue,
+        ``ops/all_reduce.py:PieceConvOps.mlp_combine``), or ``forward``'s
+        combined output where the router's top-k stays its own call
+        (``moe_routing.select_gather_scores``); None where neither runs here.
+        Reads the parameters in ``forward``'s order."""
+        routed = self.experts.routed_experts
+        if self.ring_groups() is None or not routed.quant_method.routes_in_kernel(
+            routed, x
+        ):
+            return None
+        return self._apply_router(x, valid_tokens, combined=False)
+
+    def _apply_router(
+        self, x: torch.Tensor, valid_tokens: torch.Tensor, combined: bool
+    ) -> Any:
+        """The gate, then ``Inkling2Mxfp8MoEMethod.apply_router_logits``:
+        one parameter-read order for ``forward`` and ``forward_uncombined``."""
+        routed = self.experts.routed_experts
+        logits, _ = self.gate(x)
+        return routed.quant_method.apply_router_logits(
+            routed, x, logits, valid_tokens, combined=combined
         )
 
     def _takes_routes(self) -> bool:
@@ -1200,6 +1241,8 @@ class Inkling2DecoderLayer(nn.Module):
         # Held in fp32, the dtype the short-conv kernel uses; as bf16 they were
         # cast on every step (~0.9 us per decode layer for the attention-out taps).
         taps_shape = (config.sconv_kernel_size, hidden)
+        # Read where the taps may not be: a shape read lifts the parameter.
+        self.conv_kernel_size = config.sconv_kernel_size
         self.attn_taps = _parameter(taps_shape, torch.float32, _load_conv_taps)
         self.mlp_taps = _parameter(taps_shape, torch.float32, _load_conv_taps)
         self.mlp = Inkling2MoE(
@@ -1349,13 +1392,32 @@ class Inkling2DecoderLayer(nn.Module):
             # The MoE-output conv and the residual sum on this rank's piece.
             residual = last
             metadata = caches.conv_state.metadata()
-            out, mlp_rows = pieces.ops.mlp[len(residual)](
-                self.mlp(mlp_in, _valid_tokens(metadata)),
-                self.mlp_taps,
-                rows.mlp,
-                *metadata,
-                *residual,
+            valid = _valid_tokens(metadata)
+            combine_op = all_reduce.mlp_combine_op(
+                pieces.ops,
+                len(residual),
+                self.mlp.ring_groups(),
+                self.mlp.top_k,
+                rows.mlp.shape[1],
+                self.conv_kernel_size,
             )
+            moe = (
+                None
+                if combine_op is None
+                else self.mlp.forward_uncombined(mlp_in, valid)
+            )
+            if moe is None:
+                moe = self.mlp(mlp_in, valid)
+            if isinstance(moe, torch.Tensor):
+                out, mlp_rows = pieces.ops.mlp[len(residual)](
+                    moe, self.mlp_taps, rows.mlp, *metadata, *residual
+                )
+            else:
+                # Combined inside the all-reduce, which starts the rows' copy
+                # with the call and makes each half of its input as it reads it.
+                out, mlp_rows = combine_op(
+                    *moe, self.mlp_taps, rows.mlp, *metadata, *residual
+                )
             rows = PieceRows(attention_rows, mlp_rows, rows.kv)
             return out, PendingPieces(caches.conv_state, pieces.column, rows)
         if shard is None:

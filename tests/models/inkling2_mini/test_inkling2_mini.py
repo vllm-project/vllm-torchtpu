@@ -776,13 +776,33 @@ def test_moe_leaves_padded_rows_out_of_ring_replicated_experts():
     assert "apply" not in calls
 
 
+def test_uncombined_router_logits_fall_back_to_the_combined_output(monkeypatch):
+    """Asked for the combine's operands on a bucket the routing kernel would
+    route but whose router keeps its own top-k (``select_gather_scores``
+    declines), ``apply_router_logits`` returns the combined output of
+    ``route`` + ``apply_routed``, which the decoder layer all-reduces as
+    before."""
+    method = quant_mod.Inkling2Mxfp8MoEMethod.__new__(quant_mod.Inkling2Mxfp8MoEMethod)
+    method.routes_in_kernel = lambda layer, x: True
+    monkeypatch.setattr(
+        quant_mod.moe_routing, "select_gather_scores", lambda layer, logits: None
+    )
+    method.takes_routes = lambda: True
+    method.route = lambda layer, x, logits: (logits[:, :2], logits[:, 2:4].int())
+    method._apply_gmm = lambda layer, x, w, ids, rows_packed=False, row_info=None: x
+    x = torch.arange(12, dtype=FP32).reshape(3, 4)
+    valid = torch.tensor([2], dtype=torch.int32)
+    got = method.apply_router_logits(None, x, x, valid, combined=False)
+    assert isinstance(got, torch.Tensor) and torch.equal(got, x)
+
+
 def test_router_logits_fallback_hands_the_count_to_the_gmms_as_row_info():
     """A bucket the routing kernel does not take goes through ``route`` and
     the FP8 ``apply_routed``, which hands the count to the GMMs as
     ``row_info`` (not as packed rows)."""
     calls = {}
     method = quant_mod.Inkling2Mxfp8MoEMethod.__new__(quant_mod.Inkling2Mxfp8MoEMethod)
-    method._in_kernel_routing = lambda layer, x, logits: None
+    method.routes_in_kernel = lambda layer, x: False
     method.takes_routes = lambda: True
     method.route = lambda layer, x, logits: (logits[:, :2], logits[:, 2:4].int())
 

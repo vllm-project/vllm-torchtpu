@@ -491,12 +491,14 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
                 has_row_info=True,
                 ring_replicas=self.ring_replicas,
             )
-            get_fused_moe_from_scores_op(
-                topk=layer.moe_config.experts_per_token,
-                scale=layer.routed_scaling_factor,
-                activation=activation_str,
-                ring_replicas=self.ring_replicas,
-            )
+            for combined in (True, False):
+                get_fused_moe_from_scores_op(
+                    topk=layer.moe_config.experts_per_token,
+                    scale=layer.routed_scaling_factor,
+                    activation=activation_str,
+                    ring_replicas=self.ring_replicas,
+                    combined=combined,
+                )
         self._onehot_permute_threshold = resolve_onehot_permute_threshold()
 
     def apply_router_logits(
@@ -505,13 +507,18 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
         x: torch.Tensor,
         router_logits: torch.Tensor,
         row_info: torch.Tensor,
-    ) -> torch.Tensor:
+        combined: bool = True,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``apply_routed`` of ``route``'s routes of ``router_logits``, with
         ``row_info`` the count of valid leading rows. A decode bucket of
         ring-replicated experts selects those routes inside its routing
         kernel instead: one call fewer per layer, the same routes and
-        weights."""
-        scores = self._in_kernel_routing(layer, x, router_logits)
+        weights. Not ``combined``, a bucket the routing kernel routes returns
+        the combine's operands instead (``fused_moe_gmm_from_scores``); the
+        others, the combined output still."""
+        scores = None
+        if self.routes_in_kernel(layer, x):
+            scores = moe_routing.select_gather_scores(layer, router_logits)
         if scores is None:
             topk_weights, topk_ids = self.route(layer, x, router_logits)
             return self.apply_routed(
@@ -536,15 +543,15 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
             scale=layer.routed_scaling_factor,
             activation=self._checked_activation(),
             ring_replicas=self.ring_replicas,
+            combined=combined,
         )
 
-    def _in_kernel_routing(
-        self, layer: RoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """The router's ``(choice, scores)`` when ``route`` would take the
-        routes from ``rowmax_select_gather`` and ``apply_routed`` (given a
-        row count) would run the ring one-hot path, else None."""
-        if (
+    def routes_in_kernel(self, layer: RoutedExperts, x: torch.Tensor) -> bool:
+        """Whether ``apply_router_logits`` of ``x`` routes inside the ring
+        routing kernel: where ``route`` would take the routes from
+        ``rowmax_select_gather`` and ``apply_routed`` (given a row count)
+        would run the ring one-hot path. Decided from shapes and config."""
+        return not (
             self.ring_replicas is None
             or not self.takes_routes()
             or x.device.type != "tpu"
@@ -563,9 +570,7 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
                 skip_padded_tokens=True,
                 has_row_info=True,
             )
-        ):
-            return None
-        return moe_routing.select_gather_scores(layer, router_logits)
+        )
 
 
 def mxfp8_to_kernel_layout(

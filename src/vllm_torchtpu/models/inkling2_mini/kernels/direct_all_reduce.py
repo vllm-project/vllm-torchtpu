@@ -72,14 +72,16 @@ def _columns(start: jax.Array | int, size: int) -> pl.Slice:
 
 
 def _kernel(
-    x_hbm,
     *refs,
     axis_name: str,
     num_chips: int,
     piece_tiles: int,
     starts: list[int],
+    prologue: Any = None,
     epilogue: Any = None,
 ):
+    num_x = 1 if prologue is None else prologue.num_inputs
+    x_inputs, refs = refs[:num_x], refs[num_x:]
     num_inputs = 0 if epilogue is None else epilogue.num_inputs
     epilogue_inputs, refs = refs[:num_inputs], refs[num_inputs:]
     num_outputs = 0 if epilogue is None else len(epilogue.out_specs())
@@ -97,8 +99,17 @@ def _kernel(
         gather_send,
         gather_recv,
         return_sems,
-        *epilogue_scratch,
+        *extra_scratch,
     ) = refs[1 + num_outputs :]
+    # Without a prologue the input is x_inputs[0], in HBM; with one, the
+    # prologue makes it, the partner's half into x_send.
+    make, x_send = None, None
+    if prologue is not None:
+        num_scratch = len(prologue.scratch_shapes())
+        x_send, prologue_scratch = extra_scratch[0], extra_scratch[1 : 1 + num_scratch]
+        extra_scratch = extra_scratch[1 + num_scratch :]
+        make = prologue.bind(x_inputs, prologue_scratch)
+    epilogue_scratch = extra_scratch
     me = jax.lax.axis_index(axis_name)
     core = me % 2
     chip = me // 2
@@ -117,6 +128,8 @@ def _kernel(
             piece,
         )
         stage.start()
+    if make is not None:
+        make.start()
 
     # A core writes into a peer's buffers only once the peer has entered the
     # call, which the peer signals on the barrier semaphore. The partner
@@ -130,20 +143,29 @@ def _kernel(
     pl.semaphore_signal(barrier, partner_weight, device_id=(partner,))
     for peer in same_core[1:]:
         pl.semaphore_signal(barrier, 1, device_id=(peer,))
+    partner_start = pl.multiple_of((1 - core) * half, _LANES)
+    if make is not None:
+        # The half the partner adds first, while the partner comes in; this
+        # core's own half while the swap is in flight.
+        make.wait()
+        make.write(x_send, partner_start, half)
     pl.semaphore_wait(barrier, partner_weight)
 
     own_cols = _columns(core * half, half)
     swap = pltpu.make_async_remote_copy(
-        x_hbm.at[:, _columns((1 - core) * half, half)],
+        x_send if x_send is not None else x_inputs[0].at[:, pl.ds(partner_start, half)],
         partner_half,
         swap_sems.at[0],
         swap_sems.at[1],
         device_id=(partner,),
     )
     swap.start()
-    local = pltpu.make_async_copy(x_hbm.at[:, own_cols], own, local_sem)
-    local.start()
-    local.wait()
+    if make is not None:
+        make.write(own, pl.multiple_of(core * half, _LANES), half)
+    else:
+        local = pltpu.make_async_copy(x_inputs[0].at[:, own_cols], own, local_sem)
+        local.start()
+        local.wait()
     swap.wait_recv()
     chip_sum[...] = (
         own[...].astype(jnp.float32) + partner_half[...].astype(jnp.float32)
@@ -236,12 +258,19 @@ def piece_columns(index: int, num_devices: int, hidden: int) -> tuple[int, int]:
     return base + starts[chip] * _LANES, base + ends[chip] * _LANES
 
 
-def vmem_bytes(num_devices: int, rows: int, hidden: int, itemsize: int) -> int:
-    """VMEM of a call's output and scratch."""
+def vmem_bytes(
+    num_devices: int, rows: int, hidden: int, itemsize: int, prologue: Any = None
+) -> int:
+    """VMEM of a call's output and scratch, and of its ``prologue``'s."""
     num_chips = num_devices // 2
     half = hidden // 2
     piece = piece_width(num_devices, hidden)
-    return (rows * hidden + 3 * rows * half + (num_chips + 1) * rows * piece) * itemsize
+    total = (
+        rows * hidden + 3 * rows * half + (num_chips + 1) * rows * piece
+    ) * itemsize
+    if prologue is not None:
+        total += rows * half * itemsize + prologue.vmem_bytes()
+    return total
 
 
 def piece_width(num_devices: int, hidden: int) -> int:
@@ -291,16 +320,57 @@ def direct_all_reduce_epilogue(
     )
 
 
+def direct_all_reduce_prologue_epilogue(
+    prologue: Any,
+    prologue_operands: tuple[jax.Array, ...],
+    epilogue: Any,
+    *operands: jax.Array,
+    axis_name: str,
+    num_devices: int,
+    interpret: bool | pltpu.InterpretParams = False,
+) -> tuple[jax.Array, ...]:
+    """`direct_all_reduce_epilogue` of an input ``prologue`` makes inside the
+    call from ``prologue_operands`` (``prologue.operands(...)``), a
+    ``[prologue.tokens, prologue.hidden]`` array of ``prologue.dtype``
+    (``kernels/moe_ring_placement.py:OnehotCombinePrologue``). ``prologue``
+    binds its operands and scratch to an object whose ``start()`` runs first
+    (before the peers are signalled), ``wait()`` before the first input is
+    read and ``write(dst, column, width)`` writes the input's columns
+    ``[column, column + width)`` into the VMEM ref ``dst``: the partner's
+    half before the swap, this device's own while the swap is in flight."""
+    return _call(
+        None,
+        epilogue,
+        operands,
+        prologue=prologue,
+        prologue_operands=prologue_operands,
+        axis_name=axis_name,
+        num_devices=num_devices,
+        interpret=interpret,
+    )
+
+
 def _call(
-    x: jax.Array,
+    x: jax.Array | None,
     epilogue: Any,
     operands: tuple[jax.Array, ...],
     *,
+    prologue: Any = None,
+    prologue_operands: tuple[jax.Array, ...] = (),
     axis_name: str,
     num_devices: int,
     interpret: bool | pltpu.InterpretParams,
 ) -> tuple[jax.Array, ...]:
-    rows, hidden = x.shape
+    if prologue is None:
+        assert x is not None
+        rows, hidden = x.shape
+        dtype, inputs = x.dtype, (x,)
+        in_specs = [pl.BlockSpec(memory_space=pl.ANY)]
+    else:
+        assert x is None and len(prologue_operands) == prologue.num_inputs
+        rows, hidden = prologue.tokens, prologue.hidden
+        dtype, inputs = jnp.dtype(prologue.dtype), prologue_operands
+        in_specs = prologue.in_specs()
     if not supports(num_devices, rows, hidden):
         raise ValueError(
             f"direct_all_reduce: {num_devices} devices, hidden {hidden} unsupported"
@@ -309,32 +379,37 @@ def _call(
     half = hidden // 2
     piece_tiles, starts = pieces(half // _LANES, num_chips)
     piece = piece_tiles * _LANES
-    in_specs, out_specs = (
-        [pl.BlockSpec(memory_space=pl.ANY)],
-        [pl.BlockSpec(memory_space=pltpu.VMEM)],
-    )
-    out_shape = [jax.ShapeDtypeStruct((rows, hidden), x.dtype)]
+    out_specs = [pl.BlockSpec(memory_space=pltpu.VMEM)]
+    out_shape = [jax.ShapeDtypeStruct((rows, hidden), dtype)]
     extra_scratch = []
+    if prologue is not None:
+        # The partner's half, made before the swap sends it.
+        extra_scratch += [pltpu.VMEM((rows, half), dtype), *prologue.scratch_shapes()]
     if epilogue is not None:
         assert len(operands) == epilogue.num_inputs
         in_specs += epilogue.in_specs()
         out_specs += epilogue.out_specs()
-        out_shape += epilogue.out_shapes(piece, x.dtype)
-        extra_scratch = epilogue.scratch_shapes(rows, piece)
+        out_shape += epilogue.out_shapes(piece, dtype)
+        extra_scratch += epilogue.scratch_shapes(rows, piece)
     cost = None
-    if epilogue is None:
+    if epilogue is None and prologue is None:
         # A plain all-reduce keeps its single-array signature.
         (out_shape,), (out_specs,) = out_shape, out_specs
     else:
         # What the call moves, so XLA's scheduler does not take it for free:
         # the input and output, the swap and return halves, and the scatter
         # and gather pieces of the other chips.
-        itemsize = x.dtype.itemsize
+        itemsize = dtype.itemsize
         remote = 2 * rows * half + 2 * (num_chips - 1) * rows * piece
+        flops = 0 if epilogue is None else epilogue.flops(rows, piece)
+        accessed = 2 * rows * hidden * itemsize
+        if prologue is not None:
+            flops += prologue.flops()
+            accessed += prologue.bytes_accessed() - rows * hidden * itemsize
         cost = pl.CostEstimate(
-            flops=epilogue.flops(rows, piece),
+            flops=flops,
             transcendentals=0,
-            bytes_accessed=2 * rows * hidden * itemsize,
+            bytes_accessed=accessed,
             remote_bytes_transferred=remote * itemsize,
         )
     result = pl.pallas_call(
@@ -344,17 +419,18 @@ def _call(
             num_chips=num_chips,
             piece_tiles=piece_tiles,
             starts=starts,
+            prologue=prologue,
             epilogue=epilogue,
         ),
         out_shape=out_shape,
         in_specs=in_specs,
         out_specs=out_specs,
         scratch_shapes=[
-            pltpu.VMEM((rows, half), x.dtype),
-            pltpu.VMEM((rows, half), x.dtype),
-            pltpu.VMEM((rows, half), x.dtype),
-            pltpu.VMEM((num_chips, rows, piece), x.dtype),
-            pltpu.VMEM((rows, piece), x.dtype),
+            pltpu.VMEM((rows, half), dtype),
+            pltpu.VMEM((rows, half), dtype),
+            pltpu.VMEM((rows, half), dtype),
+            pltpu.VMEM((num_chips, rows, piece), dtype),
+            pltpu.VMEM((rows, piece), dtype),
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA((num_chips,)),
@@ -372,5 +448,5 @@ def _call(
         name="inkling2_direct_all_reduce",
         cost_estimate=cost,
         interpret=interpret,
-    )(x, *operands)
-    return (result,) if epilogue is None else tuple(result)
+    )(*inputs, *operands)
+    return (result,) if epilogue is None and prologue is None else tuple(result)

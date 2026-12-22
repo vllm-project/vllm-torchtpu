@@ -879,9 +879,12 @@ def _ring_onehot_moe(
     hidden_size: int,
     activation: str,
     rhs_quant_dtype,
-) -> jax.Array:
+    combined: bool = True,
+) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
     """The GMMs and combine of the decode one-hot ring path, from the routing
-    kernel's ``(group_sizes, sorted_rows, combine, computed)``."""
+    kernel's ``(group_sizes, sorted_rows, combine, computed)``; not
+    ``combined``, the GMMs only and the combine's operands
+    ``(combine, computed, rows)``, ``rows`` valid on the computed prefix."""
     group_sizes, x, combine, computed = routing
     gmm2_res = _routed_gmm(
         x,
@@ -895,17 +898,20 @@ def _ring_onehot_moe(
         activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
     )
+    if not combined:
+        if gmm2_res.shape[1] != hidden_size:
+            raise ValueError(
+                f"Uncombined rows are {gmm2_res.shape[1]} wide, the hidden size "
+                f"{hidden_size}: the combine's consumer reads them unsliced."
+            )
+        return combine, computed, gmm2_res
     # Reads only this rank's rows: the GMMs leave the rest unwritten.
     return ring_replica_onehot_combine(
         combine, computed, gmm2_res, num_groups=num_groups
     )[:, :hidden_size]
 
 
-@functools.partial(
-    jax.jit,
-    static_argnames=("topk", "scale", "activation", "rhs_quant_dtype", "ring_replicas"),
-)
-def fused_moe_from_scores_func(
+def _fused_moe_from_scores(
     hidden_states: jax.Array,
     w1: jax.Array,
     w2: jax.Array,
@@ -922,8 +928,9 @@ def fused_moe_from_scores_func(
     scale: float,
     activation: str,
     ring_replicas: tuple[int, int],
-    rhs_quant_dtype: jnp.dtype | None = None,
-) -> jax.Array:
+    rhs_quant_dtype: jnp.dtype | None,
+    combined: bool,
+) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
     """``fused_moe_func``'s decode one-hot ring path on the bias-corrected
     router's scores rather than its routes: the top ``topk`` of ``choice``
     with ``scores`` gathered as weights, renormalized and scaled by
@@ -931,7 +938,8 @@ def fused_moe_from_scores_func(
     inside the routing kernel. Bit-identical to routing first and calling
     ``fused_moe_func`` (with ``row_info``, the count of valid leading rows:
     as ``skip_padded_tokens``); the caller checks
-    ``ring_onehot_routing_applies``.
+    ``ring_onehot_routing_applies``. Not ``combined``, returns the combine's
+    operands for a consumer that combines (``_ring_onehot_moe``).
     """
     if w1_scale is not None and w1_scale.ndim == 3:
         w1_scale = jnp.expand_dims(w1_scale, 2)
@@ -967,6 +975,98 @@ def fused_moe_from_scores_func(
         hidden_size=hidden_size,
         activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        combined=combined,
+    )
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("topk", "scale", "activation", "rhs_quant_dtype", "ring_replicas"),
+)
+def fused_moe_from_scores_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    choice: jax.Array,
+    scores: jax.Array,
+    experts_start: jax.Array,
+    row_info: jax.Array | None = None,
+    *,
+    topk: int,
+    scale: float,
+    activation: str,
+    ring_replicas: tuple[int, int],
+    rhs_quant_dtype: jnp.dtype | None = None,
+) -> jax.Array:
+    """``_fused_moe_from_scores``, combined: this rank's partial MoE output."""
+    return _fused_moe_from_scores(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        choice,
+        scores,
+        experts_start,
+        row_info,
+        topk=topk,
+        scale=scale,
+        activation=activation,
+        ring_replicas=ring_replicas,
+        rhs_quant_dtype=rhs_quant_dtype,
+        combined=True,
+    )
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("topk", "scale", "activation", "rhs_quant_dtype", "ring_replicas"),
+)
+def fused_moe_from_scores_uncombined_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    choice: jax.Array,
+    scores: jax.Array,
+    experts_start: jax.Array,
+    row_info: jax.Array | None = None,
+    *,
+    topk: int,
+    scale: float,
+    activation: str,
+    ring_replicas: tuple[int, int],
+    rhs_quant_dtype: jnp.dtype | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``_fused_moe_from_scores`` left uncombined: the combine's operands
+    ``(combine, computed, rows)``."""
+    return _fused_moe_from_scores(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        choice,
+        scores,
+        experts_start,
+        row_info,
+        topk=topk,
+        scale=scale,
+        activation=activation,
+        ring_replicas=ring_replicas,
+        rhs_quant_dtype=rhs_quant_dtype,
+        combined=False,
     )
 
 

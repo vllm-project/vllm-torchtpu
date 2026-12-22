@@ -95,7 +95,107 @@ def _check(devices: int, rows: int, hidden: int, races: bool) -> None:
         parts = np.asarray((got.astype(jnp.bfloat16) * scale).astype(jnp.bfloat16))
 
 
-def _run(devices: int, rows: int, hidden: int, races: bool) -> None:
+_ROUTES = 256
+_SLOTS = 12
+
+
+def _check_combine(devices: int, rows: int, hidden: int, residual: int) -> None:
+    """The all-reduce whose prologue makes its input from the one-hot
+    combine's operands gives, bit for bit, ``ring_replica_onehot_combine``
+    followed by the all-reduce: with no epilogue (``residual`` -1) or the
+    piece conv with ``residual`` terms. Each device has its own prefix of
+    computed rows (none and all of them included), NaN past it; a prologue
+    that read past the prefix, or the wrong column half, would differ."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.kernels import moe_ring_placement
+    from vllm_torchtpu.models.inkling2_mini.kernels import (
+        direct_all_reduce,
+        piece_conv,
+    )
+
+    rng = np.random.default_rng(rows + hidden + residual)
+    routes, k = _ROUTES, 4
+    valid = rng.integers(1, routes, devices)
+    valid[0], valid[-1] = 0, routes
+    route = np.arange(routes)
+    computed = (route[None, :] < valid[:, None]).astype(np.int32)
+    combine = rng.standard_normal((devices, rows, routes)) * computed[:, None, :]
+    combine = np.asarray(jnp.asarray(combine.reshape(-1, routes), jnp.bfloat16))
+    gmm_rows = rng.standard_normal((devices, routes, hidden), np.float32)
+    gmm_rows[route[None, :] >= valid[:, None]] = np.nan
+    gmm_rows = np.asarray(jnp.asarray(gmm_rows.reshape(-1, hidden), jnp.bfloat16))
+    computed = computed.reshape(-1)
+    interpret = pltpu.InterpretParams()
+    epilogue = None if residual < 0 else piece_conv.PieceConv(k, _SLOTS, residual)
+    taps = np.asarray(rng.standard_normal((k, hidden)), np.float32)
+    width = direct_all_reduce.piece_width(devices, hidden)
+    carried = np.asarray(
+        jnp.asarray(
+            rng.standard_normal((devices * (k - 1), _SLOTS, width)), jnp.bfloat16
+        )
+    )
+    terms = [
+        np.asarray(
+            jnp.asarray(rng.standard_normal((devices * rows, hidden)), jnp.bfloat16)
+        )
+        for _ in range(max(residual, 0))
+    ]
+    slots = np.arange(rows, dtype=np.int32) % _SLOTS
+    metadata = piece_conv.metadata_rows(
+        jnp.asarray(slots),
+        jnp.arange(rows + 1, dtype=jnp.int32),
+        jnp.asarray([0, 0, rows], jnp.int32),
+        jnp.full((rows,), 9, jnp.int32),
+    )
+    prologue = moe_ring_placement.OnehotCombinePrologue(
+        rows, routes, hidden, devices // 2, jnp.bfloat16
+    )
+
+    def local(combine, computed, gmm_rows, carried, taps, *terms):
+        operands = () if epilogue is None else (taps, carried, *metadata, *terms)
+        x = moe_ring_placement.ring_replica_onehot_combine(
+            combine, computed, gmm_rows, num_groups=devices // 2, interpret=interpret
+        )
+        common = dict(axis_name="x", num_devices=devices, interpret=interpret)
+        if epilogue is None:
+            want = (direct_all_reduce.direct_all_reduce_local(x, **common),)
+        else:
+            want = direct_all_reduce.direct_all_reduce_epilogue(
+                x, epilogue, *operands, **common
+            )
+        got = direct_all_reduce.direct_all_reduce_prologue_epilogue(
+            prologue,
+            prologue.operands(combine, computed, gmm_rows),
+            epilogue,
+            *operands,
+            **common,
+        )
+        return tuple(want), tuple(got)
+
+    outs = 1 if epilogue is None else 2
+    fn = jax.jit(
+        jax.shard_map(
+            local,
+            mesh=Mesh(np.asarray(jax.devices("cpu")[:devices]), ("x",)),
+            in_specs=(P("x"),) * 4 + (P(),) + (P("x"),) * len(terms),
+            out_specs=((P("x"),) * outs,) * 2,
+            check_vma=False,
+        )
+    )
+    want, got = fn(combine, computed, gmm_rows, carried, taps, *terms)
+    for name, w, g in zip(["result", "carried rows"], want, got, strict=False):
+        assert np.all(np.isfinite(np.asarray(w, np.float32))), name
+        np.testing.assert_array_equal(
+            np.asarray(g).view(np.uint16), np.asarray(w).view(np.uint16), err_msg=name
+        )
+
+
+def _run(devices: int, rows: int, hidden: int, races: bool, *extra: str) -> None:
     flags = [
         f
         for f in os.environ.get("XLA_FLAGS", "").split()
@@ -108,7 +208,7 @@ def _run(devices: int, rows: int, hidden: int, races: bool) -> None:
     )
     # The CPU device count is fixed when JAX starts, so each case runs in a
     # fresh process.
-    args = [devices, rows, hidden, int(races)]
+    args = [devices, rows, hidden, int(races), *extra]
     proc = subprocess.run(
         [sys.executable, __file__, *map(str, args)],
         env=env,
@@ -134,6 +234,17 @@ def test_no_races_with_whole_pieces() -> None:
     """At a width the pieces tile exactly, the race detector sees every
     landing slot and output column written once per call."""
     _run(16, 16, 16 * 3 * 128, races=True)
+
+
+@pytest.mark.parametrize(
+    "devices,rows,residual", [(16, 32, 2), (16, 16, 1), (8, 32, -1), (8, 16, 0)]
+)
+def test_combine_prologue_matches_combine_then_all_reduce(
+    devices, rows, residual
+) -> None:
+    """At the served width (16 devices, 32 rows, two residual terms) and with
+    the other epilogues; overlapping pieces, so no race detector."""
+    _run(devices, rows, 4608, False, "combine", str(residual))
 
 
 @pytest.mark.parametrize(
@@ -190,5 +301,8 @@ def test_small_model_supplies_its_all_reduce() -> None:
 
 
 if __name__ == "__main__":
-    d, r, h, races = map(int, sys.argv[1:])
-    _check(d, r, h, bool(races))
+    d, r, h, races = map(int, sys.argv[1:5])
+    if sys.argv[5:6] == ["combine"]:
+        _check_combine(d, r, h, int(sys.argv[6]))
+    else:
+        _check(d, r, h, bool(races))

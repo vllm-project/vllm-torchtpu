@@ -25,6 +25,7 @@ from vllm.config import get_current_vllm_config_or_none
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_from_scores_func,
+    fused_moe_from_scores_uncombined_func,
     fused_moe_func,
     quantize_nmajor_to_packed_fp4_kmajor,
     quantize_to_native_fp4_kmajor,
@@ -51,7 +52,9 @@ _requant_kmajor_fp4_ops: dict[int, Callable] = {}
 _quantize_native_fp4_kmajor_ops: dict[tuple[int, bool], Callable] = {}
 _unpack_packed_fp4_kmajor_op = None
 _quantize_nmajor_packed_fp4_ops: dict[int, Callable] = {}
-_fused_moe_from_scores_ops: dict[tuple[int, float, str, tuple[int, int]], Callable] = {}
+_fused_moe_from_scores_ops: dict[
+    tuple[int, float, str, tuple[int, int], bool], Callable
+] = {}
 
 
 def resolve_activation_name(activation: Any) -> str:
@@ -389,17 +392,24 @@ def prebuild_fused_moe_kernel(
 
 
 def get_fused_moe_from_scores_op(
-    *, topk: int, scale: float, activation: str, ring_replicas: tuple[int, int]
+    *,
+    topk: int,
+    scale: float,
+    activation: str,
+    ring_replicas: tuple[int, int],
+    combined: bool = True,
 ) -> Callable:
     """The custom op of ``fused_moe_gmm_from_scores``; call it once outside
     compile-time tracing first, as ``prebuild_fused_moe_kernel``."""
-    key = (topk, scale, activation, ring_replicas)
+    key = (topk, scale, activation, ring_replicas, combined)
     op = _fused_moe_from_scores_ops.get(key)
     if op is None:
         op = pallas.jax_op(
             f"pallas::fused_moe_from_scores_{_allocate_kernel_instance_id()}",
             functools.partial(
-                fused_moe_from_scores_func,
+                fused_moe_from_scores_func
+                if combined
+                else fused_moe_from_scores_uncombined_func,
                 topk=topk,
                 scale=scale,
                 activation=activation,
@@ -409,7 +419,14 @@ def get_fused_moe_from_scores_op(
 
         # vLLM uses dynamic dimensions for hidden_states.
         def _fake(hidden_states, *args, **kwargs):
-            return torch.empty_like(hidden_states)
+            if combined:
+                return torch.empty_like(hidden_states)
+            routes = hidden_states.shape[0] * topk
+            return (
+                hidden_states.new_empty((hidden_states.shape[0], routes)),
+                hidden_states.new_empty((routes,), dtype=torch.int32),
+                hidden_states.new_empty((routes, hidden_states.shape[1])),
+            )
 
         op.register_fake(_fake)
         _fused_moe_from_scores_ops[key] = op
@@ -431,7 +448,8 @@ def fused_moe_gmm_from_scores(
     scale: float,
     activation: str,
     ring_replicas: tuple[int, int],
-) -> torch.Tensor:
+    combined: bool = True,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``fused_moe_gmm`` of a ring-replicated EP decode call routed inside its
     routing kernel: the routes are the top ``topk`` of ``choice`` with
     ``scores`` gathered, renormalized and scaled by ``scale``
@@ -439,9 +457,17 @@ def fused_moe_gmm_from_scores(
     so the router's top-k is not a call of its own. ``row_info`` (int32
     ``[1]``) counts the valid leading rows: the padded rows' routes run on no
     group (``fused_moe_gmm``'s ``skip_padded_tokens``). The caller checks
-    ``fused_moe_gmm.ring_onehot_routing_applies`` at this token count."""
+    ``fused_moe_gmm.ring_onehot_routing_applies`` at this token count. Not
+    ``combined``, the result is the combine's operands ``(combine [tokens,
+    routes], computed [routes], rows [routes, hidden])`` for a consumer that
+    combines them itself (``fused_moe_gmm.ring_replica_onehot_combine``'s
+    arithmetic)."""
     op = get_fused_moe_from_scores_op(
-        topk=topk, scale=scale, activation=activation, ring_replicas=ring_replicas
+        topk=topk,
+        scale=scale,
+        activation=activation,
+        ring_replicas=ring_replicas,
+        combined=combined,
     )
     return op(
         hidden_states,
