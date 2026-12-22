@@ -146,7 +146,8 @@ class Config:
         words_per_subcore = self.sc_info.vmem_capacity_bytes // 4
         num_simd_lanes = self.sc_info.num_lanes
         # Input-size-independent resident scratch (32-bit words): the two
-        # reduction carries and the zero row (3*col_size), the out_vmem and
+        # reduction carries and the zero row (3*col_size; the pair carry is a
+        # single vector on a float32 output, an overestimate there), the out_vmem and
         # column gather double-buffers (4*lanes*col_chunk), the num_rows,
         # next-window-first-row and empty-word vectors (3*lanes), and 6 row
         # index/dma buffers + the row gather pipeline double-buffers (10*row_chunk).
@@ -259,15 +260,16 @@ class Config:
     def col_chunk_size(self) -> int:
         """Picks the column chunk size the inner pipeline gathers at a time.
 
-        The chunk is the largest divisor of ``col_size`` whose gather double-buffer
-        still fits comfortably in SparseCore VMEM.
+        The chunk is the largest divisor of ``col_size`` whose gather and output
+        staging double-buffers still fit comfortably in SparseCore VMEM.
         """
         target_bytes = int(self.sc_info.vmem_capacity_bytes * 0.95)
 
-        # uint32 gather buffer, double-buffered by emit_pipeline.
+        # uint32 gather buffer, double-buffered by emit_pipeline, and the
+        # double-buffered uint32 output staging.
         num_simd_lanes = self.sc_info.num_lanes
         num_lanes = self.tpu_info.num_lanes
-        bytes_per_col = num_simd_lanes * 4 * 2
+        bytes_per_col = num_simd_lanes * 4 * 4
         max_safe_col = (target_bytes // bytes_per_col // num_lanes) * num_lanes
 
         # Larger chunk sizes cause larger pipeline bubbles, so cap it.

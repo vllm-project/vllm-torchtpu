@@ -41,10 +41,8 @@ def call_kernel_pipeline(
     # Sentinel for the cross-block reduction carry (no previous group). The carry
     # is kernel scratch, so it also persists across window boundaries.
     refs.scratch.prev_dst_row_smem[0] = -1
-    # [1]: output staging slot of the next column step; [2]: output copies of the
-    # previous step still in flight (waited after the next step's compute).
-    refs.scratch.prev_dst_row_smem[1] = 0
-    refs.scratch.prev_dst_row_smem[2] = 0
+    refs.scratch.out_copy_state_smem[0] = 0
+    refs.scratch.out_copy_state_smem[1] = 0
 
     num_empty = _start_zeroing_empty_words(row_partition_id, refs, col_start, cfg)
 
@@ -139,7 +137,7 @@ def _wait_output_copies(refs: memory_ref.KernelRefs, cfg: config.Config):
     # descriptor waits for one of them on the shared semaphore.
     out_32b = refs.data.out.bitcast(jnp.uint32)
 
-    @pl.loop(0, refs.scratch.prev_dst_row_smem[2])
+    @pl.loop(0, refs.scratch.out_copy_state_smem[1])
     def _(i):
         pltpu.make_async_copy(
             refs.scratch.out_vmem.at[0, 0, pl.ds(0, cfg.col_chunk_size)],
@@ -445,7 +443,7 @@ def _col_kernel(
     src_idx_slice = refs.scratch.src_indices_vmem[row_slice]
     prev_dst_vals_vec = refs.scratch.prev_dst_val_vmem[row_slice]
 
-    slot = refs.scratch.prev_dst_row_smem[1]
+    slot = refs.scratch.out_copy_state_smem[0]
     out_vmem = refs.scratch.out_vmem.at[slot]
 
     @plsc.parallel_loop(0, cfg.col_chunk_size, step=num_simd_lanes)
@@ -455,7 +453,8 @@ def _col_kernel(
         # Running sums, seeded by the carry from the previous sub-chunk: the
         # current output row's and, for a packed pair, the pair's even row's.
         previous_accumulated_data = refs.scratch.prev_iter_last_row_vmem[c, col_slice]
-        held = refs.scratch.prev_iter_held_vmem[c, col_slice]
+        if cfg.row_shift:
+            held = refs.scratch.prev_iter_held_vmem[c, col_slice]
         for row_src in range(num_simd_lanes):
             val_u32 = gather_ref[row_src, col_slice]
             if cfg.in_dtype == jnp.bfloat16:
@@ -506,7 +505,8 @@ def _col_kernel(
             out_vmem[row_src, col_slice] = word
             if row_src == num_simd_lanes - 1:
                 refs.scratch.prev_iter_last_row_vmem[c, col_slice] = accumulated_data
-                refs.scratch.prev_iter_held_vmem[c, col_slice] = held
+                if cfg.row_shift:
+                    refs.scratch.prev_iter_held_vmem[c, col_slice] = held
 
     # Scatter each output word row from its last source row; the other rows
     # scatter nothing.
@@ -527,5 +527,5 @@ def _col_kernel(
         )
         pl.when(dst_word >= 0)(copy.start)
         num_started += (dst_word >= 0).astype(jnp.int32)
-    refs.scratch.prev_dst_row_smem[1] = 1 - slot
-    refs.scratch.prev_dst_row_smem[2] = num_started
+    refs.scratch.out_copy_state_smem[0] = 1 - slot
+    refs.scratch.out_copy_state_smem[1] = num_started

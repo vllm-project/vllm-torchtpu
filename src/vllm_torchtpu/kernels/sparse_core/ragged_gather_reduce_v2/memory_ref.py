@@ -47,6 +47,7 @@ class ScratchRef:
     prev_iter_last_row_vmem: Any
     prev_iter_held_vmem: Any
     prev_dst_row_smem: Any
+    out_copy_state_smem: Any
     sorted_by_validity_vmem: Any
     src_indices_vmem: Any
     dst_indices_vmem: Any
@@ -70,11 +71,17 @@ class ScratchRef:
                 (cfg.col_size // cfg.col_chunk_size, cfg.col_chunk_size),
                 jnp.float32,
             ),
+            # Only a packed (bfloat16) output carries the pair's even row.
             prev_iter_held_vmem=pltpu.VMEM(
-                (cfg.col_size // cfg.col_chunk_size, cfg.col_chunk_size),
+                (cfg.col_size // cfg.col_chunk_size, cfg.col_chunk_size)
+                if cfg.row_shift
+                else (1, num_simd_lanes),
                 jnp.float32,
             ),
-            prev_dst_row_smem=pltpu.SMEM((3,), jnp.int32),
+            prev_dst_row_smem=pltpu.SMEM((1,), jnp.int32),
+            # [0]: output staging slot of the next column step; [1]: output
+            # copies of the previous step still in flight.
+            out_copy_state_smem=pltpu.SMEM((2,), jnp.int32),
             sorted_by_validity_vmem=pltpu.VMEM((cfg.window_size,), jnp.int32),
             src_indices_vmem=indices_vmem,
             dst_indices_vmem=indices_vmem,

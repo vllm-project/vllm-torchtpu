@@ -339,8 +339,9 @@ class ScatterTest(jtu.JaxTestCase):
             self.assertLessEqual(cfg.col_chunk_size, 1024)
 
         # This device makes the rounding observable: rounding the chunk's VMEM
-        # bound up instead of down picks 1024, over the budget it enforces.
-        self.assertEqual(tiling(32768, 4096, 256 * 1024, 32).col_chunk_size, 512)
+        # bound (486 columns: gather and output staging, both double-buffered)
+        # up instead of down picks 512, over the budget it enforces.
+        self.assertEqual(tiling(32768, 4096, 256 * 1024, 32).col_chunk_size, 256)
 
     # The first perf test case approximates the DeepSeekV3, 2k-batch-size, EP=16.
     # The second case approximates the Qwen3-Coder-480B, 2k-batch-size, EP=8.
