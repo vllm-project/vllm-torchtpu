@@ -382,9 +382,10 @@ def fp8_swiglu_down(h: jax.Array, w2: jax.Array, s2: jax.Array) -> jax.Array:
 # Chip-pair split of the gate_up projection (``fp8_swiglu_gate_up_pair``): the
 # two TensorCores of a chip each multiply both cores' rows by half of w13's
 # columns, so each streams half of it. Rows per core: multiples of 16 up to
-# PAIR_MAX_ROWS (the DEP16 decode server's 48- and 96-token buckets). Half h's
-# rows land at row h * S of an FP8 scratch, S = _pair_stride(rows).
-PAIR_MAX_ROWS = 96
+# PAIR_MAX_ROWS; at 256 the exchanged rows cost more than the halved weight
+# stream saves. Half h's rows land at row h * S of an FP8 scratch,
+# S = _pair_stride(rows).
+PAIR_MAX_ROWS = 128
 _PAIR_ROW_TILE = 16
 _FP8_ROW_TILE = 32
 # The weight stream: every window of a core's 2304 columns issued at entry,
