@@ -187,6 +187,8 @@ if TYPE_CHECKING:
     TPU_MOE_TC_COMBINE_PIECES: int = 1
     TPU_MOE_COMBINE_COL_BLOCKS: int = 4
     TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS: int = 2048
+    TPU_MOE_COMBINE_COL_BLOCKS_SMALL: int = 1
+    TPU_MOE_COMBINE_COL_BLOCKS_SMALL_MIN_TOKENS: int = 1024
     TPU_MOE_COMBINE_COL_BLOCKS_DOWN: bool = True
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     TPU_MOE_TC_COMBINE_MIN_TOKENS: int = 0
@@ -1809,6 +1811,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_COMBINE_COL_BLOCKS": env_nonnegative_int("TPU_MOE_COMBINE_COL_BLOCKS", 4),
     "TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS": env_nonnegative_int(
         "TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS", 2048
+    ),
+    # Column blocks for the steps of at least
+    # TPU_MOE_COMBINE_COL_BLOCKS_SMALL_MIN_TOKENS and fewer than
+    # TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS tokens, whose reduce-scatter of
+    # the whole output would otherwise run after the one combine call
+    # (1 = one call).
+    "TPU_MOE_COMBINE_COL_BLOCKS_SMALL": env_nonnegative_int(
+        "TPU_MOE_COMBINE_COL_BLOCKS_SMALL", 1
+    ),
+    "TPU_MOE_COMBINE_COL_BLOCKS_SMALL_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MOE_COMBINE_COL_BLOCKS_SMALL_MIN_TOKENS", 1024
     ),
     # With those column blocks, the routed experts' down projection (native
     # fp4 gmm_v2 on e4m3 rows) runs per column block too, so a block's

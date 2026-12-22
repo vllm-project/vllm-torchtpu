@@ -1379,20 +1379,22 @@ def _down_col_blocks(
 def combine_col_blocks(num_tokens: int, hidden: int) -> int:
     """Hidden-column blocks of the shared-in-combine TensorCore combine
     (TPU_MOE_COMBINE_COL_BLOCKS on steps of at least
-    TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS tokens), one kernel call each;
-    1 = one call. A combine split into row pieces (TPU_MOE_TC_COMBINE_PIECES)
-    stays in rows. The caller's reduce-scatter takes the same count from the
-    output's hidden size (`MiniMaxM3MoE.output_col_blocks`)."""
-    blocks = envs.TPU_MOE_COMBINE_COL_BLOCKS
+    TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS tokens, TPU_MOE_COMBINE_COL_BLOCKS_SMALL
+    on steps from TPU_MOE_COMBINE_COL_BLOCKS_SMALL_MIN_TOKENS up to that),
+    one kernel call each; 1 = one call. A combine split into row pieces
+    (TPU_MOE_TC_COMBINE_PIECES) stays in rows. The caller's reduce-scatter
+    takes the same count from the output's hidden size
+    (`MiniMaxM3MoE.output_col_blocks`)."""
+    if num_tokens >= envs.TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS:
+        blocks = envs.TPU_MOE_COMBINE_COL_BLOCKS
+    elif num_tokens >= envs.TPU_MOE_COMBINE_COL_BLOCKS_SMALL_MIN_TOKENS:
+        blocks = envs.TPU_MOE_COMBINE_COL_BLOCKS_SMALL
+    else:
+        return 1
     row_pieces = (
         envs.TPU_MOE_TC_COMBINE_PIECES > 1 and num_tokens >= _COMBINE_PIECES_MIN_TOKENS
     )
-    if (
-        blocks <= 1
-        or row_pieces
-        or num_tokens < envs.TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS
-        or hidden % (blocks * tc_combine_mod.SHARED_N_CHUNK)
-    ):
+    if blocks <= 1 or row_pieces or hidden % (blocks * tc_combine_mod.SHARED_N_CHUNK):
         return 1
     return blocks
 
