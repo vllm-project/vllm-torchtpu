@@ -94,7 +94,10 @@ from vllm_torchtpu.layers.adapter.linear_common import (
 from vllm_torchtpu.layers.adapter.moe_hierarchical import expert_tp_parallel_config
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
-from . import variants  # noqa: F401  (the supported variants)
+from . import (
+    expert_rebalance,
+    variants,  # noqa: F401  (the supported variants)
+)
 from .conv_state import (
     ConvChain,
     ConvStream,
@@ -1158,6 +1161,7 @@ class Inkling2MoE(nn.Module):
             return self(shard.gather(x)), None
         logits, _ = self.gate(x)
         topk_weights, topk_ids = method.route(routed, x, logits)
+        expert_rebalance.count(self, topk_ids)
         topk_weights, topk_ids = shard.gather_routes(topk_weights, topk_ids)
         rows_packed = x.dtype == torch.bfloat16 and method.takes_packed_rows(routed)
         rows = shard.gather_moe_packed(x) if rows_packed else shard.gather_moe(x)

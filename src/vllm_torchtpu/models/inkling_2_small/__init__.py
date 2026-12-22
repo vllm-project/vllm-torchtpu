@@ -24,6 +24,7 @@ def register() -> None:
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
     from vllm_torchtpu.models.inkling_2_small.config import TPUInkling2Config
+    from vllm_torchtpu.runner.model_adapters import register_model_adapter
 
     # The checkpoint declares the vision-language architecture; the text-only
     # model serves it and skips the vision tower's and MTP weights.
@@ -32,3 +33,14 @@ def register() -> None:
         "vllm_torchtpu.models.inkling_2_small.model:Inkling2ForConditionalGeneration",
     )
     MODELS_CONFIG_MAP["Inkling2ForConditionalGeneration"] = TPUInkling2Config
+    register_model_adapter(
+        ["Inkling2ForConditionalGeneration"], _replica_rebalance_hooks
+    )
+
+
+def _replica_rebalance_hooks(runner):
+    """Runner hooks that move each EP group's hottest experts into its
+    replicated slots (``inkling2_mini/expert_rebalance.py``)."""
+    from vllm_torchtpu.models.inkling2_mini.expert_rebalance import RebalanceHooks
+
+    return RebalanceHooks()
