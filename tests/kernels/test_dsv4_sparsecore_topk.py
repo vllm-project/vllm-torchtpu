@@ -388,6 +388,53 @@ def test_return_scores(b: int, n: int, k: int):
                 assert score_val == -np.inf
 
 
+def _two_stage_row_major(scores, k, row_lengths):
+    """Stage 1 with each subcore taking the same slice of every row and stage 2
+    merging all `p * k_p` candidates: the two-stage path before slice-major
+    waves and trimmed merges, built from the same `_sc_topk_direct`."""
+    b, n = scores.shape
+    p = _pick_partition(b, n, k)
+    n_p, k_p = n // p, min(k, n // p)
+    offsets = jnp.arange(p, dtype=jnp.int32) * n_p
+    lengths_p = jnp.clip(row_lengths[:, None] - offsets[None, :], 0, n_p)
+    local, cand = sc_module._sc_topk_direct(
+        scores.reshape(b * p, n_p), k_p, lengths_p.reshape(-1)
+    )
+    cand_lengths = jnp.where(row_lengths > 0, jnp.int32(p * k_p), jnp.int32(0))
+    slots, keys = sc_module._sc_topk_direct(cand.reshape(b, p * k_p), k, cand_lengths)
+    local = local.reshape(b, p, k_p)
+    glob = jnp.where(local < 0, -1, local + offsets[None, :, None]).reshape(b, p * k_p)
+    spread = jnp.arange(k, dtype=jnp.int32) % (p * k_p)
+    idx = jnp.take_along_axis(glob, jnp.where(slots >= 0, slots, spread[None]), axis=1)
+    return jnp.where(slots >= 0, idx, -1), keys
+
+
+@pytest.mark.parametrize(
+    "b,n,lengths",
+    [
+        # The CED decoder window's candidate publication: 128 rows of 131072
+        # 8-token blocks in 32768-block slices; 15000 and 25000 blocks live in
+        # slice 0, 54600 reach into slice 1.
+        (128, 131072, (15000, 25000, 54600)),
+        # Rows straddling every slice boundary of the 128K shape.
+        (64, N_128K, (1, 16639, 16640, 16641, 50000, 99999, 133120)),
+    ],
+)
+def test_slice_major_waves_and_trimmed_merge_change_no_bit(b, n, lengths):
+    """Which subcore takes which slice, and stopping the merge before slices past
+    a row's length, must leave every index and score bit as they were."""
+    k = 2048
+    rng = np.random.default_rng(SEED)
+    scores = jnp.asarray(_scores("heavy_ties", b, n, rng))
+    row_lengths = jnp.asarray(
+        [lengths[i % len(lengths)] - i // len(lengths) for i in range(b)], jnp.int32
+    )
+    want = jax.block_until_ready(_two_stage_row_major(scores, k, row_lengths))
+    got = sparsecore_topk(scores, k, row_lengths, return_scores=True)
+    for w, g in zip(want, got):
+        np.testing.assert_array_equal(np.asarray(g), np.asarray(w))
+
+
 # --------------------------------------------------------------------------- #
 # Scheduling groups.
 # --------------------------------------------------------------------------- #
@@ -417,7 +464,9 @@ def _stage_group_ids(monkeypatch, b, n, k, **kwargs) -> list[int | None]:
     """
     seen: list[int | None] = []
 
-    def _stub(scores, k_, row_lengths, *, write_empty=True, scheduling_group_id=None):
+    def _stub(
+        scores, k_, row_lengths, *, write_empty=True, scheduling_group_id=None, slices=1
+    ):
         seen.append(scheduling_group_id)
         out = jnp.zeros((scores.shape[0], k_), jnp.int32)
         return out, out
