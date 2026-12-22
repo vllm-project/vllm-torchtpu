@@ -4244,14 +4244,24 @@ class TPUModelRunner(GPUModelRunner):
                 drafter.run_dp_dummy_draft(num_chunks)
 
     def _dp_num_tokens_across_dp(self, num_tokens: int) -> torch.Tensor | None:
+        """Every DP rank's token count for a lockstep forward of `num_tokens`.
+
+        One host tensor per token bucket, shared by every forward of that
+        bucket: a consumer must not write into it. The forward context only
+        reads it (DPMetadata, set_additional_forward_context).
+        """
         if not self._dp_lockstep_enabled():
             return None
-        return torch.full(
-            (utils.get_dp_size(self.parallel_config),),
-            num_tokens,
-            dtype=torch.int32,
-            device="cpu",
-        )
+        cache = self.__dict__.setdefault("_num_tokens_across_dp", {})
+        counts = cache.get(num_tokens)
+        if counts is None:
+            counts = cache[num_tokens] = torch.full(
+                (utils.get_dp_size(self.parallel_config),),
+                num_tokens,
+                dtype=torch.int32,
+                device="cpu",
+            )
+        return counts
 
     @torch.no_grad()
     def execute_model(

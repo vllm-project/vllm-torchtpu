@@ -613,6 +613,22 @@ def test_dp_step_max_reduces_through_shared_memory_on_one_host(one_host):
     assert gloo.call_count == 2 * int(not one_host)
 
 
+def test_dp_token_counts_are_one_host_tensor_per_bucket(monkeypatch):
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+    runner = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=8, enable_expert_parallel=True
+        ),
+        _dp_lockstep_enabled=lambda: True,
+    )
+    counts = TPUModelRunner._dp_num_tokens_across_dp(runner, 16)
+    assert counts.dtype == torch.int32 and counts.tolist() == [16] * 8
+    assert TPUModelRunner._dp_num_tokens_across_dp(runner, 16) is counts
+    assert TPUModelRunner._dp_num_tokens_across_dp(runner, 32).tolist() == [32] * 8
+    runner._dp_lockstep_enabled = lambda: False
+    assert TPUModelRunner._dp_num_tokens_across_dp(runner, 16) is None
+
+
 def test_dp_logits_rows_cover_every_rank_with_a_supported_head_shape():
     """The vocab-parallel head runs one DP-wide row count: the step's max
     per-chunk requests x (1 + K) sampled rows, padded like a logits count."""
