@@ -262,13 +262,21 @@ def test_reap_worker_session_waits_for_group_after_bootstrap_exits(
     assert _wait_pid_gone(worker_pid)
 
 
+@pytest.mark.parametrize(
+    "sigkill_delay", [0.0, 1.0, None], ids=["immediate", "delayed", "never"]
+)
 def test_reap_worker_session_kills_separate_session_worker_on_release_timeout(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, sigkill_delay
 ):
-    """On a TPU release timeout, SIGKILL recorded separate-session workers and
-    include holder PIDs, exit code, and log tail in the error."""
+    """On a TPU release timeout, SIGKILL recorded separate-session workers, wait
+    up to a limit for them to exit, and include holder PIDs, exit code, and log
+    tail in the error. Delaying or dropping the SIGKILL stands in for a worker
+    still closing its device nodes after the signal is sent."""
+    import contextlib
+    import signal
     import subprocess
     import textwrap
+    import threading
     import time
 
     worker_ready = tmp_path / "worker_ready.txt"
@@ -320,8 +328,20 @@ def test_reap_worker_session_kills_separate_session_worker_on_release_timeout(
         raise RuntimeError("TPU still held by PIDs 99999")
 
     monkeypatch.setattr("tests.tpu_release.wait_for_tpu_release", fail_release)
+    if sigkill_delay is None:
+        monkeypatch.setattr(tpu_test_utils, "_SIGKILL_EXIT_TIMEOUT_S", 0.5)
 
+    real_kill = os.kill
+    timers: list[threading.Timer] = []
     worker_pid: int | None = None
+
+    def slow_kill(pid, sig):
+        if pid != worker_pid or sig != signal.SIGKILL:
+            real_kill(pid, sig)
+        elif sigkill_delay is not None:
+            timers.append(threading.Timer(sigkill_delay, real_kill, (pid, sig)))
+            timers[-1].start()
+
     try:
         with log_path.open("w", encoding="utf-8") as log:
             proc = subprocess.Popen(
@@ -335,19 +355,105 @@ def test_reap_worker_session_kills_separate_session_worker_on_release_timeout(
                 time.sleep(0.02)
             assert ready.exists()
             worker_pid = int(worker_pid_file.read_text().strip())
+            monkeypatch.setattr(os, "kill", slow_kill)
 
             with pytest.raises(RuntimeError) as exc_info:
                 tpu_test_utils.reap_worker_session(proc, log_path, grace=0.5)
+            worker_stat = tpu_test_utils._proc_stat(worker_pid)
 
         msg = str(exc_info.value)
         assert "TPU still held by PIDs 99999" in msg
         assert "bootstrap exit code" in msg
         assert "worker last line" in msg
-        assert _wait_pid_gone(worker_pid)
+        if sigkill_delay is None:
+            # The wait gave up at its limit instead of hanging.
+            assert worker_stat is not None and worker_stat[0] != "Z"
+        else:
+            assert worker_stat is None or worker_stat[0] == "Z", worker_stat
     finally:
+        for timer in timers:
+            timer.cancel()
         if worker_pid is not None:
-            import contextlib
-            import signal
-
             with contextlib.suppress(ProcessLookupError):
-                os.kill(worker_pid, signal.SIGKILL)
+                real_kill(worker_pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("reaped", ["before_entry", "during_release_wait"])
+def test_reap_worker_session_leaves_reused_pid_tree_alone(
+    monkeypatch, tmp_path, reaped
+):
+    """Once `process` is reaped the OS may give its PID to an unrelated
+    process, whose descendants must not be recorded or signalled."""
+    import contextlib
+    import signal
+    import subprocess
+    import textwrap
+    import time
+
+    child_pid_file = tmp_path / "decoy_child.pid"
+    log_path = tmp_path / "workers.log"
+    log_path.write_text("", encoding="utf-8")
+    decoy_script = tmp_path / "decoy.py"
+    decoy_script.write_text(
+        textwrap.dedent(
+            f"""
+            import os, subprocess, sys, time
+            from pathlib import Path
+
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                start_new_session=True,
+            )
+            tmp = Path({str(child_pid_file)!r} + ".tmp")
+            tmp.write_text(str(child.pid))
+            os.replace(tmp, {str(child_pid_file)!r})
+            time.sleep(60)
+            """
+        ),
+        encoding="utf-8",
+    )
+    # Stays in pytest's process group, so `killpg(decoy.pid)` finds no group
+    # and only the descendant walk could reach the decoy's child.
+    decoy = subprocess.Popen([sys.executable, str(decoy_script)])
+    decoy_child_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 10
+        while not child_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        decoy_child_pid = int(child_pid_file.read_text())
+        child_start = tpu_test_utils._proc_stat(decoy_child_pid)[2]
+
+        if reaped == "before_entry":
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "pass"], start_new_session=True
+            )
+            proc.wait(timeout=10)
+            # The OS gave the reaped PID to the decoy.
+            proc.pid = decoy.pid
+
+            def release():
+                pass
+
+        else:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                start_new_session=True,
+            )
+
+            def release():
+                assert proc.returncode is not None
+                proc.pid = decoy.pid
+
+        monkeypatch.setattr("tests.tpu_release.wait_for_tpu_release", release)
+
+        tpu_test_utils.reap_worker_session(proc, log_path, grace=5)
+
+        stat = tpu_test_utils._proc_stat(decoy_child_pid)
+        assert stat is not None and stat[0] != "Z" and stat[2] == child_start, stat
+        assert decoy.poll() is None
+    finally:
+        if decoy_child_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(decoy_child_pid, signal.SIGKILL)
+        decoy.kill()
+        decoy.wait()
