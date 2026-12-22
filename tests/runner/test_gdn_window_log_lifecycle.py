@@ -769,7 +769,8 @@ def test_window_log_lifecycle_matches_reference(block_copy):
     stats = run_engine(
         window_log=True, runner_log=True, copy=block_copy, seed=1, steps=260
     )
-    # Every case of gate 2 happened, several times.
+    # Every crossing, landing, preemption, copy-on-write, admission, and
+    # padding case below ran at least twice.
     for key in (
         "crossing_align_0",
         "crossing_align_1",

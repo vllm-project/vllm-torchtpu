@@ -1587,7 +1587,7 @@ class Eagle3Proposer:
                     target_hidden_states = chunk.aux_hidden_states[0]
                 else:
                     # MTP: does not use combine_hidden_states
-                    target_hidden_states = self._mtp_target_hidden_states(chunk)
+                    target_hidden_states = chunk.hidden_states
 
             (input_ids, positions, last_token_indices, num_rejected) = (
                 self._prepare_draft_inputs(
@@ -2558,25 +2558,6 @@ class Eagle3Proposer:
                 self.speculative_config.draft_model_config.hf_text_config.hidden_size
             )
         return hidden_size
-
-    def _mtp_target_hidden_states(self, chunk: DraftChunkInputs) -> torch.Tensor:
-        """The target hidden state draft step 0 consumes.
-
-        Ordinarily the target's sampled hidden state. A draft declaring
-        `uses_target_aux_hidden_states` (Qwen4Exp: the pre-final-mixer
-        multi-stream state) reads the target's second output instead, which
-        `forward_model` captured as the chunk's aux hidden state.
-        """
-        if not getattr(self.draft_model, "uses_target_aux_hidden_states", False):
-            assert chunk.hidden_states is not None
-            return chunk.hidden_states
-        aux = chunk.aux_hidden_states
-        if not isinstance(aux, torch.Tensor):
-            raise RuntimeError(
-                "The MTP draft consumes the target's second hidden output, but "
-                "the target forward returned none for this chunk."
-            )
-        return aux
 
     def _draft_target_hidden_size(self) -> int:
         """Width of draft step 0's target hidden input and of the loop carry."""
