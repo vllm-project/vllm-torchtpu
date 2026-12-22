@@ -36,15 +36,11 @@ selectable_steps:
     - unit_tests_spec_decode_pr
     - unit_tests_spec_decode_multichip_pr
   integration:
-    - integration_qwen35_pcp4_dp4_disagg_correctness
     - integration_qwen35_pcp4_2tp2dp_disagg_correctness
-    - integration_qwen35_pcp4tp1_tp4dcp2_disagg_correctness
     - integration_qwen35_apc_correctness
     - integration_qwen35_gpc_global_dram_pool
     - integration_compilation_cache_e2e
-    - integration_k3_pruned75_apc_offload_correctness
     - vllm_torchtpu_multihost_presubmit
-    - integration_qwen35_pcp8_2tp4dp_disagg_correctness
     - integration_qwen35_gpc_correctness
 
 # Files no selectable PR TPU step reads, so they need none of those steps; the
@@ -72,17 +68,12 @@ cpu_only:
 # call are not listed, so a change to those runs the full build.
 integration_scripts:
   scripts/vllm/integration/run_qwen35_p4d2_disagg_correctness.sh:
-    - integration_qwen35_pcp4_dp4_disagg_correctness
     - integration_qwen35_pcp4_2tp2dp_disagg_correctness
   scripts/vllm/integration/run_qwen35_pcp4_2tp2dp_disagg_correctness.sh:
     - integration_qwen35_pcp4_2tp2dp_disagg_correctness
-  scripts/vllm/integration/run_qwen35_pcp_tp_dcp_disagg_correctness.sh:
-    - integration_qwen35_pcp4tp1_tp4dcp2_disagg_correctness
   scripts/vllm/integration/run_qwen35_apc_correctness.sh:
     - integration_qwen35_apc_correctness
   scripts/vllm/integration/run_qwen35_gpc_global_dram_pool.sh:
     - integration_qwen35_gpc_global_dram_pool
   scripts/vllm/integration/run_compilation_cache_e2e.sh:
     - integration_compilation_cache_e2e
-  scripts/vllm/integration/run_k3_pruned75_apc_offload_correctness.sh:
-    - integration_k3_pruned75_apc_offload_correctness
