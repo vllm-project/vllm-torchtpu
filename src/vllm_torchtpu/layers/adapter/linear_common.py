@@ -48,11 +48,13 @@ KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
 #
 # It has to be a stored flag rather than a property of the weight: the flip
 # cannot be recovered from the shape (`o_proj` and friends are square in most
-# models), and encoding it in a Parameter subclass does not survive vLLM's
-# `replace_parameter`, which re-wraps by type. Meanwhile
-# `process_weights_after_loading` IS re-entered by vLLM's reload paths
-# (`dummy_loader`, `reload/layerwise`), where a second flip would transpose
-# back and silently corrupt the values.
+# models). `VllmFp8LinearMethodTPU` rebinds `layer.weight.data` in place
+# (rather than calling `replace_parameter` on `weight`), so stamping the marker
+# on `layer.weight` survives sleep/wake re-entry while clearing automatically
+# when `reload/layerwise` replaces `layer.weight` with fresh checkpoint
+# weights. The same marker is also stamped on `layer` for raw-weight readers
+# (e.g. `kv_b_proj`) and as a fallback if an external `replace_parameter`
+# re-wraps a block-quantized weight without restoring `weight_scale_inv`.
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
 
 # Set on a row-parallel FP8 linear whose rows are also gathered over the DCP
@@ -198,6 +200,7 @@ _prequantized_matmul_op: Callable | None = None
 def _prequantized_matmul_jax(
     x_q: jax.Array, x_scale: jax.Array, w_q: jax.Array, w_s: jax.Array
 ) -> jax.Array:
+    """Contract pre-quantized FP8 inputs into bf16 (MLA o_proj activation dtype)."""
     return xla_prequantized_matmul(x_q, x_scale, w_q, w_s, jnp.bfloat16)
 
 
@@ -225,7 +228,7 @@ def get_prequantized_matmul_op() -> Callable:
 def prequantized_matmul(
     x_q: torch.Tensor, x_scale: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor
 ) -> torch.Tensor:
-    """Per-channel FP8 linear on pre-quantized `(x_q, x_scale)` activations."""
+    """Per-channel FP8 linear on pre-quantized `(x_q, x_scale)` returning bf16."""
     op = _prequantized_matmul_op
     if op is None:
         raise RuntimeError(

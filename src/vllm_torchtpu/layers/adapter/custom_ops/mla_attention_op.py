@@ -93,7 +93,12 @@ logger = init_logger(__name__)
 
 
 def _after_jax(x: jax.Array, dep: jax.Array) -> jax.Array:
-    """Order `x` after `dep` via an inlined `stablehlo.optimization_barrier`."""
+    """Order `x` after `dep` via an inlined `stablehlo.optimization_barrier`.
+
+    Prevents XLA from combining chunk `i`'s `tensor_model_parallel_all_reduce`
+    with chunk `i - 1`'s while letting chunk `i`'s `prequantized_matmul` on
+    TensorCore overlap with chunk `i - 1`'s `all-reduce` on ICI.
+    """
     return jax.lax.optimization_barrier((x, dep))[0]
 
 
@@ -1486,15 +1491,25 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             topk_indices_buffer=self.topk_indices_buffer,
             non_causal_multi_token_decode=non_causal_multi_token_decode,
         )
-        if (
-            envs.TPU_DCP_DUPLICATE_O_PROJ
-            and self.mla_attn.dcp_q_replicate
-            and self.g_proj is None
-            and not self.gate_is_fused
-            and getattr(self.o_proj, "bias", None) is None
-        ):
-            setattr(self.o_proj, DCP_ROWS_ATTR, True)
-            self.mla_attn.o_proj = self.o_proj
+        if envs.TPU_DCP_DUPLICATE_O_PROJ and self.mla_attn.dcp_q_replicate:
+            skip_reasons = []
+            if self.g_proj is not None:
+                skip_reasons.append("g_proj is set")
+            if self.gate_is_fused:
+                skip_reasons.append("gate_is_fused is True")
+            if getattr(self.o_proj, "bias", None) is not None:
+                skip_reasons.append("o_proj has bias")
+            if not getattr(self.o_proj, "reduce_results", True):
+                skip_reasons.append("o_proj.reduce_results is False")
+            if skip_reasons:
+                logger.warning_once(
+                    "TPU_DCP_DUPLICATE_O_PROJ skipped on MLA layer (%s); "
+                    "keeping the reduce-scatter.",
+                    ", ".join(skip_reasons),
+                )
+            else:
+                setattr(self.o_proj, DCP_ROWS_ATTR, True)
+                self.mla_attn.o_proj = self.o_proj
 
         self.prefix = prefix
 
@@ -1670,6 +1685,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if isinstance(attn_out, torch.Tensor):
                 attn_out = _retain_buffers(attn_out, w_o, s_o)
             else:
+                assert prefill_group is None, (
+                    "TPU_DCP_DUPLICATE_O_PROJ chunked all-reduce does not "
+                    "support prefill_group."
+                )
                 # Order chunk i's all-reduce after chunk i-1's so chunk i's
                 # o_proj matmul overlaps with chunk i-1's all-reduce.
                 outs: list[torch.Tensor] = []

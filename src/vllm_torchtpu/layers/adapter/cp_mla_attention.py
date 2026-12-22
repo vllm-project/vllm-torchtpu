@@ -139,8 +139,9 @@ def merge_lse_partials_scatter_heads(
     `merge_lse_partials_all_to_all`, which gives the same result.
 
     Args:
-      output: `[num_tokens, tp_local_num_heads * dcp_size, kv_lora_rank]`,
-        this rank's partial.
+      output: `[num_tokens, tp_local_num_heads * dcp_size, kv_lora_rank]`
+        (or `v_head_dim` when already projected by `W_UV`), this rank's
+        partial.
       lse: `[num_tokens, tp_local_num_heads * dcp_size]`, the matching log-sum-exps.
         Entries are `-inf` for tokens this rank owns none of the top-k for;
         such a rank was still fed a dummy key (the kernel requires
@@ -156,8 +157,9 @@ def merge_lse_partials_scatter_heads(
       wire_dtype: dtype a projected partial crosses the wire in when narrowed.
 
     Returns:
-      `[num_tokens, tp_local_num_heads, kv_lora_rank]` in `output.dtype` --
-      this rank's head slice of the whole-context result.
+      `[num_tokens, tp_local_num_heads, kv_lora_rank]` (or `v_head_dim` when
+      projected by `W_UV`) in `output.dtype` -- this rank's head slice of the
+      whole-context result.
     """
     group = get_dcp_group()
     if group is None or int(group.world_size) == 1:

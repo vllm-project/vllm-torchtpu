@@ -18,6 +18,7 @@ the kernel `return_lse` flag the merge is built on."""
 import concurrent.futures
 import math
 import threading
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -299,6 +300,147 @@ def test_unscattered_terms_sum_to_the_merge(dcp_size, chunk, monkeypatch):
     )
 
 
+def test_weight_lse_partials_tpu_wrapper_args_and_fake(monkeypatch):
+    """Pin the TPU dispatch wrapper (`transpose(0, 1)`, `c * chunk`, dtype, fake)."""
+    tokens, heads, dim, chunk = 1152, 8, 128, 512
+    outputs, lses = _partials(
+        np.random.default_rng(20261222),
+        2,
+        tokens=tokens,
+        local_heads=heads // 2,
+        vdim=dim,
+    )
+    monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: _FakeGroup(outputs, lses, 0))
+
+    class _FakeTpuTensor:
+        def __init__(self, inner: torch.Tensor):
+            self._t = inner
+            self.device = SimpleNamespace(type="tpu")
+
+        def transpose(self, d0: int, d1: int):
+            return self._t.transpose(d0, d1)
+
+    calls: list[tuple[tuple[int, ...], tuple[int, ...], int, str]] = []
+
+    def fake_op(head_major, own, merged, start, dtype):
+        calls.append((tuple(head_major.shape), tuple(own.shape), start, dtype))
+        return cp_mla._fake_lse_rescale_quantize(head_major, own, merged, start, dtype)
+
+    monkeypatch.setattr(cp_mla, "_lse_rescale_quantize", fake_op)
+    pieces = cp_mla.weight_lse_partials(
+        _FakeTpuTensor(outputs[0]), lses[0], torch.float8_e4m3fn, chunk
+    )
+    assert calls == [
+        ((heads, tokens, dim), (512, heads), 0, "float8_e4m3fn"),
+        ((heads, tokens, dim), (512, heads), 512, "float8_e4m3fn"),
+        ((heads, tokens, dim), (128, heads), 1024, "float8_e4m3fn"),
+    ]
+    assert [(q.shape, q.dtype, s.shape, s.dtype) for q, s in pieces] == [
+        ((512, heads * dim), torch.float8_e4m3fn, (512, 1), torch.float32),
+        ((512, heads * dim), torch.float8_e4m3fn, (512, 1), torch.float32),
+        ((128, heads * dim), torch.float8_e4m3fn, (128, 1), torch.float32),
+    ]
+
+
+@pytest.mark.tpu_test
+def test_weight_lse_partials_tpu_matches_cpu_reference(monkeypatch):
+    """Run the TPU `weight_lse_partials` branch with T > chunk and `-inf` LSE rows."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("weight_lse_partials TPU branch requires a TPU")
+    tokens, heads, dim, chunk = 1024, 8, 128, 512
+    outputs, lses = _partials(
+        np.random.default_rng(20261223),
+        2,
+        tokens=tokens,
+        local_heads=heads // 2,
+        vdim=dim,
+        empty=[(0, 0), (0, 513)],
+    )
+    outputs = outputs.to(torch.bfloat16)
+    outputs[0, 0] = float("nan")
+    outputs[0, 513] = float("nan")
+
+    cpu_group = _FakeGroup(outputs, lses, 0)
+    monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: cpu_group)
+    cpu_pieces = cp_mla.weight_lse_partials(
+        outputs[0], lses[0], torch.float8_e4m3fn, chunk
+    )
+
+    tpu_group = SimpleNamespace(
+        world_size=2,
+        all_gather=lambda t, dim=0: lses.to(t.device),
+    )
+    monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: tpu_group)
+    tpu_pieces = cp_mla.weight_lse_partials(
+        outputs[0].to("tpu"), lses[0].to("tpu"), torch.float8_e4m3fn, chunk
+    )
+    assert len(tpu_pieces) == len(cpu_pieces) == 2
+    for (tq, ts), (cq, cs) in zip(tpu_pieces, cpu_pieces):
+        got = (tq.cpu().float() * ts.cpu()).numpy()
+        want = (cq.float() * cs).numpy()
+        assert not np.isnan(got).any()
+        np.testing.assert_allclose(ts.cpu().numpy(), cs.numpy(), rtol=1e-5, atol=1e-6)
+        np.testing.assert_array_less(
+            np.abs(got - want), np.abs(want) / 8 + cs.numpy() / 256 + 1e-6
+        )
+
+
+def test_cp_lse_ag_out_rs_default_uses_weight_by_lse(monkeypatch):
+    """Default TPU DCP merge keeps `weight_by_lse`; Pallas rescale is opt-in."""
+
+    called: list[str] = []
+
+    def fake_pallas(out, lse, merged, dtype):
+        called.append(f"pallas:{dtype}")
+        return out._t.transpose(0, 1).to(torch.float32)
+
+    orig_weight = dcp_comm.weight_by_lse
+
+    def tracked_weight(out, lse, group):
+        called.append("weight_by_lse")
+        return orig_weight(out._t, lse, group)
+
+    class _FakeTpuTensor:
+        def __init__(self, inner: torch.Tensor):
+            self._t = inner
+            self.shape = inner.shape
+            self.dtype = inner.dtype
+            self.device = SimpleNamespace(type="tpu")
+
+    monkeypatch.setattr(dcp_comm, "_lse_rescale_head_major", fake_pallas)
+    monkeypatch.setattr(dcp_comm, "weight_by_lse", tracked_weight)
+
+    def make_group(t_out, t_lse):
+        return SimpleNamespace(
+            world_size=2,
+            rank_in_group=0,
+            all_gather=lambda t, dim=0: torch.cat([t, t], dim=dim),
+            reduce_scatter=lambda t, dim=1: t.chunk(2, dim=dim)[0],
+        )
+
+    # Flag off -> weight_by_lse even for (8, 128) on TPU.
+    monkeypatch.setattr(dcp_comm.envs, "TPU_DCP_DUPLICATE_O_PROJ", False)
+    out_big = _FakeTpuTensor(torch.ones((4, 8, 128), dtype=torch.bfloat16))
+    lse_big = torch.zeros((4, 8), dtype=torch.float32)
+    dcp_comm.cp_lse_ag_out_rs(out_big, lse_big, make_group(out_big, lse_big))
+    assert called == ["weight_by_lse"]
+
+    # Flag on with small shape (4, 64) -> falls back to weight_by_lse.
+    called.clear()
+    monkeypatch.setattr(dcp_comm.envs, "TPU_DCP_DUPLICATE_O_PROJ", True)
+    out_small = _FakeTpuTensor(torch.ones((4, 4, 64), dtype=torch.bfloat16))
+    lse_small = torch.zeros((4, 4), dtype=torch.float32)
+    dcp_comm.cp_lse_ag_out_rs(out_small, lse_small, make_group(out_small, lse_small))
+    assert called == ["weight_by_lse"]
+
+    # Flag on with (8, 128) on TPU -> dispatches Pallas head-major kernel.
+    called.clear()
+    dcp_comm.cp_lse_ag_out_rs(
+        out_big, lse_big, make_group(out_big, lse_big), rs_dtype=torch.bfloat16
+    )
+    assert called == ["pallas:bfloat16"]
+
+
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
 def test_each_rank_gets_its_own_block_of_one_answer(rank, monkeypatch):
     """The rank index must only select which head block comes back -- never
@@ -456,6 +598,7 @@ def _a2a_merge_whole(
     outputs, lses, monkeypatch, wrong_destination=False, send_dtype=None, sent=None
 ):
     """Every rank's all-to-all merge, run in lockstep, reassembled over heads."""
+
     def exchange(x, group):
         if sent is not None:
             sent.append(x.dtype)

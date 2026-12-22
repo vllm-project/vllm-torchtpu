@@ -89,3 +89,43 @@ def test_quantized_matches_reference(tokens, heads, dim):
     np.testing.assert_array_less(
         np.abs(got - want), np.abs(want) / 8 + np.asarray(scale) / 256
     )
+
+
+def test_lse_rescale_quantize_bounds_vmem_limit(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.kernels import lse_rescale as mod
+
+    seen: list[tuple[int, int]] = []
+
+    def fake_pallas_call(_fn, *, grid, in_specs, out_specs, out_shape, compiler_params):
+        del grid, out_specs, out_shape
+        seen.append((in_specs[0].block_shape[0], compiler_params.vmem_limit_bytes))
+        return lambda *_a: (None, None)
+
+    monkeypatch.setattr(mod.pl, "pallas_call", fake_pallas_call)
+    output = jnp.zeros((64, 512, 256), dtype=jnp.bfloat16)
+    lse = jnp.zeros((512, 64), dtype=jnp.float32)
+
+    # 64 MiB chip keeps block=128; 16 MiB chip shrinks block so VMEM fits.
+    for vmem_mib, want_block in ((64, 128), (16, 32)):
+        seen.clear()
+        vmem_bytes = vmem_mib << 20
+        monkeypatch.setattr(
+            mod.pltpu,
+            "get_tpu_info",
+            lambda v=vmem_bytes: SimpleNamespace(vmem_capacity_bytes=v),
+        )
+        lse_rescale_quantize(output, lse, lse, 0, "float8_e4m3fn")
+        block, limit = seen[-1]
+        assert block == want_block
+        assert limit <= vmem_bytes * 3 // 4
+
+    # Even block=8 exceeds a tiny VMEM cap -> ValueError.
+    monkeypatch.setattr(
+        mod.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(vmem_capacity_bytes=6 << 20),
+    )
+    with pytest.raises(ValueError, match="exceeds TPU VMEM budget"):
+        lse_rescale_quantize(output, lse, lse, 0, "float8_e4m3fn")
