@@ -119,13 +119,13 @@ _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
         default_suite="performance", tests_whole_tree=True
     ),
 }
-# CI_SUITE values that test the branch as it stands and, on main, run at the
-# nightly class, as their pipelines (above) do.
-# Canary pipelines renamed in the workflow cleanup; a build on an old slug
-# fails, naming the new one, rather than running a plain suite unnoticed.
+# Renamed canary pipelines: a build on an old slug fails, naming the new one,
+# rather than running a plain suite unnoticed.
 _RENAMED_PIPELINES: dict[str, str] = {
     "vllm-torchtpu-integration": "vllm-torchtpu-canary-vllm",
 }
+# CI_SUITE values that test the branch as it stands and, on main, run at the
+# nightly class, as their pipelines (above) do.
 _WHOLE_TREE_SUITES = frozenset({"functional", "performance"})
 _PR_NUM_RE = re.compile(r"^[0-9]+$")
 _CANONICAL_CI_PIPELINE_SLUG = "vllm-torchtpu-ci"
