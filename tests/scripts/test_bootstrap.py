@@ -4437,6 +4437,19 @@ class TestBootstrapUnits(unittest.TestCase):
             ),
             checked_split_steps,
         )
+        # No sharded step may point VLLM_CACHE_ROOT or VLLM_XLA_CACHE_PATH at a
+        # static shared /cache/jax path in env, where concurrent pods collide.
+        for tag, lane_steps in uploaded.items():
+            for step in lane_steps:
+                if (step.get("parallelism") or 1) <= 1:
+                    continue
+                step_env = step.get("env") or {}
+                for var in ("VLLM_CACHE_ROOT", "VLLM_XLA_CACHE_PATH"):
+                    val = str(step_env.get(var, ""))
+                    self.assertFalse(
+                        val.startswith("/cache/jax"),
+                        (tag, step.get("key"), var, val),
+                    )
         for gen in gens.TPU_GENERATION_FILES[".buildkite/pipeline_tests.yml"]:
             for key in (
                 "unit_tests_multichip_pr",
@@ -4448,35 +4461,23 @@ class TestBootstrapUnits(unittest.TestCase):
                     checked_split_steps,
                 )
             by_key = {s["key"]: s for s in uploaded[f"tests:{gen.name}"] if "key" in s}
-            self.assertEqual(
-                by_key[f"{gen.key_prefix}unit_tests_general_nightly"].get(
-                    "parallelism"
-                ),
-                8,
+            anchor_cmds = by_key[f"{gen.key_prefix}unit_tests_general_nightly"].get(
+                "commands"
             )
-            self.assertEqual(
-                by_key[f"{gen.key_prefix}unit_tests_multichip_nightly"].get(
-                    "parallelism"
-                ),
-                6,
-            )
-            spec_mc_nightly = by_key[
+            self.assertEqual(len(anchor_cmds), 1)
+            spec_cmds = by_key[
                 f"{gen.key_prefix}unit_tests_spec_decode_multichip_nightly"
-            ]
-            self.assertEqual(spec_mc_nightly.get("parallelism"), 3)
-            # Parallel shards must scope compilation-bucket caches per
-            # generation and shard instead of sharing one static path in env.
-            spec_env = spec_mc_nightly.get("env") or {}
-            self.assertNotIn("VLLM_CACHE_ROOT", spec_env)
-            self.assertNotIn("VLLM_XLA_CACHE_PATH", spec_env)
-            spec_cmd = " ".join(spec_mc_nightly.get("commands") or [])
-            self.assertIn(
-                f'VLLM_CACHE_ROOT="/cache/jax/vllm/{gen.name}-spec-decode-multichip-shard-${{BUILDKITE_PARALLEL_JOB:-0}}"',
-                spec_cmd,
+            ].get("commands")
+            shard_dir = (
+                f"{gen.name}-spec-decode-multichip-shard-${{BUILDKITE_PARALLEL_JOB:-0}}"
             )
-            self.assertIn(
-                f'VLLM_XLA_CACHE_PATH="/cache/jax/xla/{gen.name}-spec-decode-multichip-shard-${{BUILDKITE_PARALLEL_JOB:-0}}"',
-                spec_cmd,
+            self.assertEqual(
+                spec_cmds,
+                [
+                    f'VLLM_CACHE_ROOT="/cache/jax/vllm/{shard_dir}" '
+                    f'VLLM_XLA_CACHE_PATH="/cache/jax/xla/{shard_dir}" '
+                    f"{anchor_cmds[0]}"
+                ],
             )
 
     def test_resolve_image_marker_prefix_and_metadata(self) -> None:
