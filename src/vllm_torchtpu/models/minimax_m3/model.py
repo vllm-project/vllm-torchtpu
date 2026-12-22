@@ -657,6 +657,22 @@ class MiniMaxM3Model(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def stacked_aux_hidden_states(self, num_tokens: int) -> int:
+        """How many trailing aux hidden states a decode step of
+        ``num_tokens`` tokens returns as views into one ``[A, T, H]`` output
+        (the MODE=ws whole-step program's, `mkb_ws.forward`), 0 when each is
+        its own tensor. Host side: warm-ups that take the aux states shape
+        their dummies alike, since a compiled call guards on their storage
+        offsets."""
+        plan = mkb_backbone.pick(self, num_tokens)
+        if (
+            plan is None
+            or not mkb_backbone.ws_step(plan, num_tokens)
+            or mkb_backbone.ws_pad_target(plan, num_tokens) is not None
+        ):
+            return 0
+        return len(plan.ws_cfg["aux"])
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -955,6 +971,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         quant finalize): TPU_MINIMAX_M3_NORM_WEIGHT_HOIST."""
         if envs.TPU_MINIMAX_M3_NORM_WEIGHT_HOIST:
             norm_hoist.hoist(self.model)
+
+    def stacked_aux_hidden_states(self, num_tokens: int) -> int:
+        return self.model.stacked_aux_hidden_states(num_tokens)
 
     def compute_logits_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's vocab shard of ``compute_logits`` (pad columns

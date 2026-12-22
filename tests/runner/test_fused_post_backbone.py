@@ -1649,3 +1649,28 @@ def test_split_logits_now_takes_todays_split_head(split_env):
     assert isinstance(state.logits_list[0], T._SplitVerifyLogits)
     assert state.logits_list[0].target_block.shape[0] == TOKENS // SPLIT_TP
     assert state.fused_post is None
+
+
+# --- (10) warm-up aux hidden states laid out as the target returns them -------
+
+
+def test_warm_aux_takes_the_targets_stacked_layout():
+    """A whole-step backbone returns its trailing aux states as views into one
+    [A, T, H] output; the warm-up's dummies must have their storage offsets
+    (the compiled program guards on them)."""
+    r = TPUModelRunner.__new__(TPUModelRunner)
+    tokens, hidden = 16, 8
+    aux = [torch.zeros((tokens, hidden)) for _ in range(5)]
+    r.model = SimpleNamespace(stacked_aux_hidden_states=lambda t: 4 if t == 16 else 0)
+    got = TPUModelRunner._fused_post_warm_aux(r, aux)
+    assert [a.shape for a in got] == [a.shape for a in aux]
+    assert got[0] is aux[0]
+    offsets = [a.storage_offset() for a in got[1:]]
+    assert offsets == [k * tokens * hidden for k in range(4)]
+    base = got[1].untyped_storage().data_ptr()
+    assert all(a.untyped_storage().data_ptr() == base for a in got[1:])
+    # Another token count, or a model without the hook: unchanged.
+    other = TPUModelRunner._fused_post_warm_aux(r, [a[:8] for a in aux])
+    assert other[1].storage_offset() == 0
+    r.model = SimpleNamespace()
+    assert TPUModelRunner._fused_post_warm_aux(r, aux) is aux

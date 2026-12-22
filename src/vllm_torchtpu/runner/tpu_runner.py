@@ -10144,6 +10144,7 @@ class TPUModelRunner(GPUModelRunner):
                     aux, kv_md = drafter._dummy_kv_update_inputs(
                         tokens, target_rows, num_blocks
                     )
+                    aux = self._fused_post_warm_aux(aux)
                     # A view, as a served step slices the step's positions:
                     # the metadata's own tensor would alias an argument the
                     # served call does not alias.
@@ -10206,6 +10207,23 @@ class TPUModelRunner(GPUModelRunner):
                     " (split head)" if split_consts else "",
                 )
         self._fused_post_logits_dtype = logits_dtype
+
+    def _fused_post_warm_aux(self, aux: list[torch.Tensor]) -> list[torch.Tensor]:
+        """The warm-up's aux hidden states laid out as the target hands them
+        at this token count: the trailing ones a model's step returns as
+        views into one stacked output (`stacked_aux_hidden_states`, e.g. a
+        whole-step backbone) become views into one zero tensor, since the
+        compiled program guards on their storage offsets."""
+        model = self.model
+        if hasattr(model, "get_language_model"):
+            model = model.get_language_model()
+        stacked = getattr(model, "stacked_aux_hidden_states", None)
+        n = stacked(aux[0].shape[0]) if stacked is not None else 0
+        if not n:
+            return aux
+        last = aux[-1]
+        tail = torch.zeros((n, *last.shape), dtype=last.dtype, device=last.device)
+        return [*aux[:-n], *tail.unbind(0)]
 
     def _precompile_top_token_verify(
         self,
