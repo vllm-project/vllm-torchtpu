@@ -400,7 +400,7 @@ def test_mla_attention_rope_wrappers_gather_positions():
         lambda o, cs, w, s: o_calls.append(cs) or o[:, 0, :4],
     )
 
-    attn.qnorm_rope(torch.zeros(num_tokens, 8, 128, dtype=torch.bfloat16), positions)
+    attn.qnorm_rope(torch.zeros(num_tokens, 8 * 128, dtype=torch.bfloat16), positions)
     attn.kv_rope(torch.zeros(num_tokens, 128, dtype=torch.bfloat16), positions)
     attn._o_proj(torch.zeros(num_tokens, 8, 128, dtype=torch.bfloat16), positions)
     assert torch.equal(q_calls[0], expected)

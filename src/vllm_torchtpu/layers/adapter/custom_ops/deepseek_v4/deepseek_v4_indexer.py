@@ -114,7 +114,6 @@ def _indexer_jax(
     compression_ratio: int,
     softmax_scale: float,
     n_head: int,
-    head_dim: int,
     verify_q_len: int | None = None,
     chunk_tokens: int | None = None,
     scheduling_group_slot: int | None = None,
@@ -144,9 +143,7 @@ def _indexer_jax(
         # Note: vLLM's implementation rounds the scale factors up to the next
         # power of 2, but the plain `abs_max / dtype_max` the kernel returns is
         # sufficient here.
-        q_quant, q_scales = rope_quant(
-            q, cos_sin, quant_dtype=jnp.float8_e4m3fn, head_dim=head_dim
-        )
+        q_quant, q_scales = rope_quant(q, cos_sin, quant_dtype=jnp.float8_e4m3fn)
 
         # Fold the query quantization scales into the weights.
         weights = indexer_weights * softmax_scale * (n_head**-0.5) * q_scales
@@ -248,7 +245,6 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
             compression_ratio=self.compress_ratio,
             softmax_scale=self.softmax_scale,
             n_head=self.n_head,
-            head_dim=self.head_dim,
             verify_q_len=verify_q_len,
             chunk_tokens=chunk_tokens,
             scheduling_group_slot=scheduling_group_slot,
@@ -261,7 +257,7 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
         )
         op_name = (
             f"pallas::deepseek_v4_indexer_k{self.topk_tokens}"
-            f"_c{self.compress_ratio}_h{self.n_head}_d{self.head_dim}_s{_scale}"
+            f"_c{self.compress_ratio}_h{self.n_head}_s{_scale}"
             f"{'' if verify_q_len is None else f'_vq{verify_q_len}'}"
             f"{'' if chunk_tokens is None else f'_ct{chunk_tokens}'}"
             f"{'' if scheduling_group_slot is None else f'_sg{scheduling_group_slot}'}"
@@ -278,7 +274,7 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
             wrapped_fn,
             mesh=mesh,
             input_partition_specs=(
-                P(attn_data_axis, attn_head_axis),  # q: [T, n_head * head_dim]
+                P(attn_data_axis, attn_head_axis, None),  # q
                 P(attn_data_axis, None),  # cos_sin
                 P(attn_data_axis, attn_head_axis),  # indexer_weights
                 P(),  # cache_kv
@@ -309,6 +305,7 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
         slot_mapping: torch.Tensor | None = None,
     ) -> torch.Tensor:
         q, _ = self.wq_b(query)
+        q = q.view(-1, self.n_head, self.head_dim)
 
         self.compressor(hidden_states, positions, rotary_emb)
 
