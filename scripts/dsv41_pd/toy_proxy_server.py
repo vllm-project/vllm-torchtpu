@@ -400,9 +400,16 @@ async def lifespan(app: FastAPI):
     # 4.0 buys a second of margin; raise VLLM_HTTP_TIMEOUT_KEEP_ALIVE on the
     # backends if you want longer-lived connections.
     keepalive_expiry = _env_float("PROXY_KEEPALIVE_EXPIRY_S", 4.0)
+    # PROXY_BACKEND_KEEPALIVE=0 opens a connection per request. A vLLM server's
+    # API server processes share one listening socket, and pooled connections
+    # pin requests to whichever processes accepted them first (s200i: 3 of 8
+    # API servers on a P host took nearly all the load, their event loops
+    # queueing ~6 s per request); a fresh connection goes to an idle one.
     limits = httpx.Limits(
         max_connections=None,
-        max_keepalive_connections=None,
+        max_keepalive_connections=(
+            None if os.environ.get("PROXY_BACKEND_KEEPALIVE", "1") != "0" else 0
+        ),
         keepalive_expiry=keepalive_expiry,
     )
 
