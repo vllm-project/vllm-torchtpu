@@ -513,11 +513,9 @@ class _PredictedPositions:
     positions: torch.Tensor
     seq_lens: torch.Tensor
 
-    def matches(
-        self, host_positions: torch.Tensor, host_seq_lens: torch.Tensor
-    ) -> bool:
-        return _same_array(self.host_positions, host_positions.numpy()) and (
-            _same_array(self.host_seq_lens, host_seq_lens.numpy())
+    def matches(self, host_positions: np.ndarray, host_seq_lens: np.ndarray) -> bool:
+        return _same_array(self.host_positions, host_positions) and (
+            _same_array(self.host_seq_lens, host_seq_lens)
         )
 
 
@@ -4017,12 +4015,14 @@ class TPUModelRunner(GPUModelRunner):
         self._chunk_positions = None
         seq_lens: torch.Tensor | None = None
         if not packed_rejected:
+            # Numpy views of the staging buffers: torch tensors over them are
+            # made only to upload.
             host_positions = (
-                self.mrope_positions.cpu[:, local_token_slice]
+                self.mrope_positions.np[:, local_token_slice]
                 if self.uses_mrope
-                else self.positions_cpu[local_token_slice]
+                else self.positions_np[local_token_slice]
             )
-            host_seq_lens = self.seq_lens_cpu[:target_num_reqs]
+            host_seq_lens = self.seq_lens_np[:target_num_reqs]
             if (
                 not subtract_rejected
                 and predicted_positions is not None
@@ -4033,14 +4033,18 @@ class TPUModelRunner(GPUModelRunner):
                 self.position_ids = predicted_positions.positions
                 seq_lens = predicted_positions.seq_lens
             else:
-                self.position_ids = host_positions.to(self.device, non_blocking=True)
-                seq_lens = host_seq_lens.to(self.device, non_blocking=True)
+                self.position_ids = torch.from_numpy(host_positions).to(
+                    self.device, non_blocking=True
+                )
+                seq_lens = torch.from_numpy(host_seq_lens).to(
+                    self.device, non_blocking=True
+                )
             if not subtract_rejected:
                 self._chunk_positions = (
                     self.position_ids,
                     seq_lens,
-                    host_positions.numpy().copy(),
-                    host_seq_lens.numpy().copy(),
+                    host_positions.copy(),
+                    host_seq_lens.copy(),
                     int(local_total_num_scheduled_tokens),
                     num_reqs,
                 )
