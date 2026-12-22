@@ -3245,7 +3245,8 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("unit_tests_general_pr", skipped["tests"])
         self.assertNotIn("integration_qwen35_apc_correctness", skipped["integration"])
         self.assertIn(
-            "integration_k3_pruned75_apc_offload_correctness", skipped["integration"]
+            "integration_qwen35_pcp4_2tp2dp_disagg_correctness",
+            skipped["integration"],
         )
         # Concurrency capping still applies, including to the steps that run
         # (the integration lane, where the script's step is not skipped).
