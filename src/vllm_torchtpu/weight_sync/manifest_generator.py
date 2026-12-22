@@ -27,6 +27,7 @@ supplied).
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -325,6 +326,24 @@ def has_quantized_experts(model: torch.nn.Module) -> bool:
     return any(_is_quantized_experts(m) for m in model.modules())
 
 
+def staged_fp4_expert_bytes(model: torch.nn.Module) -> int:
+    """Bytes of the FP4 routed-expert weights the Raiden weight sync stages
+    (one uint8 buffer of the same bytes per weight).
+
+    Returns 0 when direct ``float4_e2m1fn_x2`` binding is active
+    (``TPU_RAIDEN_STAGE_FP4 != "1"``).
+    """
+    if os.environ.get("TPU_RAIDEN_STAGE_FP4", "0") != "1":
+        return 0
+    return sum(
+        param.numel() * param.element_size()
+        for mod in model.modules()
+        if _is_quantized_experts(mod)
+        for leaf, param in mod.named_parameters(recurse=False)
+        if leaf in _QUANTIZED_EXPERT_WEIGHTS and param.dtype == FP4_PACKED_DTYPE
+    )
+
+
 def _quantized_expert_param_names(model: torch.nn.Module) -> set[str]:
     """Names of the weights and scales of requantized routed experts."""
     names: set[str] = set()
@@ -384,11 +403,26 @@ def _check_supported(
 
     if model_config is not None:
         quant = getattr(model_config, "quantization", None)
-        if quant is not None and str(quant).lower() not in _UNQUANTIZED_NAMES:
+        if (
+            quant is not None
+            and str(quant).lower() not in _UNQUANTIZED_NAMES
+            and not (str(quant).lower() == "fp8" and has_quantized_experts(model))
+        ):
             raise NotImplementedError(f"Quantization ({quant!r}) is not supported.")
         hf_cfg = getattr(model_config, "hf_config", None)
-        if hf_cfg is not None and getattr(hf_cfg, "quantization_config", None):
-            raise NotImplementedError("Quantization (hf_config) is not supported.")
+        hf_qcfg = (
+            getattr(hf_cfg, "quantization_config", None) if hf_cfg is not None else None
+        )
+        if hf_qcfg:
+            hf_qmethod = (
+                hf_qcfg.get("quant_method")
+                if isinstance(hf_qcfg, Mapping)
+                else getattr(hf_qcfg, "quant_method", None)
+            )
+            if not (
+                str(hf_qmethod or "").lower() == "fp8" and has_quantized_experts(model)
+            ):
+                raise NotImplementedError("Quantization (hf_config) is not supported.")
 
     if vllm_config is not None:
         if getattr(vllm_config, "lora_config", None) is not None:
@@ -411,6 +445,7 @@ def _check_supported(
         if (
             type(model_qc).__name__ != "VllmUnquantizedConfig"
             and qc_name not in _UNQUANTIZED_NAMES
+            and not (qc_name == "fp8" and has_quantized_experts(model))
         ):
             raise NotImplementedError(
                 f"Quantization (model.quant_config={type(model_qc).__name__!r}) "
