@@ -86,6 +86,20 @@ class GDNConfig:
     num_lanes: int = 128
     # Column width of the target TPU matrix unit (MXU).
     mxu_column_size: int = 256
+    # Raw inputs (GDN only): qkv, b and a arrive as one projection output
+    # [tokens, width] in its own dtype and HBM tiling, qkv in columns
+    # [0, dim_size) and b | a in the lane tile at column raw_ba_column (b in
+    # lanes [0, num_v_heads), a in [num_v_heads, 2 * num_v_heads)). Each tile
+    # DMAs raw_rows rows, starting at a multiple of raw_align (the HBM row
+    # tile), that cover its tokens, and casts and places them in the compact
+    # layout in VMEM. 0 = prepared [tokens, 1, width] float32 inputs.
+    raw_rows: int = 0
+    raw_align: int = 0
+    raw_ba_column: int = 0
+
+    @property
+    def raw(self) -> bool:
+        return self.raw_rows > 0
 
     @property
     def pair_v_heads(self) -> bool:
@@ -302,7 +316,23 @@ class GDNConfig:
             carry_conv_scratch = pltpu.VMEM(conv_shape, jnp.float32)
             carry_recurrent_scratch = pltpu.VMEM(recurrent_shape, jnp.float32)
 
+        raw_scratch = None
+        if self.raw:
+            # Rows [0, raw_rows) of a stage hold the cast row block; the extra
+            # chunk_size rows keep every per-sequence window read in bounds
+            # (rows past a sequence's tokens are masked).
+            act = (self.seq_tile_size, self.chunk_size, 1)
+            stage = (self.raw_rows + self.chunk_size, 1)
+            raw_scratch = dict(
+                qkv_stage=pltpu.VMEM(stage + (self.dim_size,), jnp.float32),
+                qkv_act=pltpu.VMEM(act + (self.dim_size,), jnp.float32),
+                ba_stage=pltpu.VMEM(stage + (self.num_lanes,), jnp.float32),
+                b_act=pltpu.VMEM(act + (self.num_lanes,), jnp.float32),
+                a_act=pltpu.VMEM(act + (self.num_lanes,), jnp.float32),
+            )
+
         return dict(
             carry_conv_scratch_ref=carry_conv_scratch,
             carry_recurrent_scratch_ref=carry_recurrent_scratch,
+            raw_scratch_ref=raw_scratch,
         )

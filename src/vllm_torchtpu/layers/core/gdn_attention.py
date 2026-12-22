@@ -36,6 +36,8 @@ from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
 from vllm_torchtpu.utils import get_mesh_shape_product
 
 _GDN_TP_AXIS_NAME = "tp"
+# TPU vector lanes; the fused projection's width is padded to a multiple.
+_LANE_TILE = 128
 
 
 def _gdn_tp_axis_name(mesh: jax.sharding.Mesh) -> str | None:
@@ -849,6 +851,7 @@ def run_jax_gdn_attention_pooled_local(
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
     conv_weight_transposed: bool = False,
+    raw_ba_column: int | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -888,6 +891,7 @@ def run_jax_gdn_attention_pooled_local(
         prefill_ckpt_offsets=prefill_ckpt_offsets,
         prefill_ckpt_indices=prefill_ckpt_indices,
         conv_weight_transposed=conv_weight_transposed,
+        raw_ba_column=raw_ba_column,
     )
     return pool.reshape(pool_shape), output
 
@@ -1130,10 +1134,22 @@ def run_jax_gdn_block_pooled_local(
     num_tokens = mixed_qkvzba.shape[0]
     qkv_size = 2 * n_kq * d_k + n_v * d_v
     z_end = qkv_size + n_v * d_v
-    qkv = mixed_qkvzba[:, :qkv_size]
     z = mixed_qkvzba[:, qkv_size:z_end]
-    b = mixed_qkvzba[:, z_end : z_end + n_v]
-    a = mixed_qkvzba[:, z_end + n_v : z_end + 2 * n_v]
+    # The kernels read q/k/v and the b|a lane tile straight from the
+    # projection output when its rows and columns fall on HBM tiles.
+    raw = (
+        num_tokens % (8 * (4 // mixed_qkvzba.dtype.itemsize)) == 0
+        and qkv_size % _LANE_TILE == 0
+        and z_end % _LANE_TILE == 0
+        and mixed_qkvzba.shape[1] >= z_end + _LANE_TILE
+        and 2 * n_v <= _LANE_TILE
+    )
+    if raw:
+        qkv = b = a = mixed_qkvzba
+    else:
+        qkv = mixed_qkvzba[:, :qkv_size]
+        b = mixed_qkvzba[:, z_end : z_end + n_v]
+        a = mixed_qkvzba[:, z_end + n_v : z_end + 2 * n_v]
     pool, core = run_jax_gdn_attention_pooled_local(
         qkv,
         b,
@@ -1160,6 +1176,7 @@ def run_jax_gdn_block_pooled_local(
         recurrent_state_dtype=recurrent_state_dtype,
         num_spec_tokens=num_spec_tokens,
         conv_weight_transposed=True,
+        raw_ba_column=z_end if raw else None,
     )
     normed = gated_rms_norm_silu(
         core.reshape(num_tokens, n_v, d_v),

@@ -122,6 +122,7 @@ def test_block_splits_the_projection_and_norms_the_kernel_output(monkeypatch):
         a, x[:, QKV + N_V * D + N_V : QKV + N_V * D + 2 * N_V]
     )
     assert seen["kwargs"]["conv_weight_transposed"]
+    assert seen["kwargs"]["raw_ba_column"] is None
     assert out.shape == (T, N_V * D) and out.dtype == jnp.bfloat16
 
     ref = RMSNormGated.forward_static(
@@ -160,3 +161,35 @@ def test_block_forwards_the_optional_sequence_operands(monkeypatch, with_ckpt):
     is_none = [arg is None for arg in seen["args"]]
     assert len(is_none) == 16
     assert is_none[12:] == [False, False] + [not with_ckpt] * 2
+
+
+def test_block_hands_a_tile_aligned_projection_output_over_raw(monkeypatch):
+    n_v, d, tokens = 2, 128, 16  # 16 rows: one bfloat16 HBM row tile
+    z_end = 2 * d + 2 * n_v * d  # q | k | v | z, a whole number of lane tiles
+    rng = np.random.default_rng(2)
+    x = jnp.asarray(rng.standard_normal((tokens, z_end + 128)), jnp.bfloat16)
+    seen = _stub_kernel_entry(monkeypatch, jnp.zeros((tokens, n_v * d), jnp.bfloat16))
+    ops = _operands()
+    gdn_attention.run_jax_gdn_block_pooled_local(
+        x,
+        ops["recurrent_state"],
+        jnp.zeros((4, 1, 2 * d + n_v * d), jnp.float32),
+        None,
+        ops["j_A_log"],
+        ops["j_dt_bias"],
+        jnp.ones((d,), jnp.bfloat16),
+        ops["query_start_loc"],
+        ops["state_indices"],
+        ops["distribution"],
+        ops["seq_lens"],
+        n_kq=1,
+        n_v=n_v,
+        d_k=d,
+        d_v=d,
+        kernel_size=4,
+        pool_block_tokens=4,
+        norm_eps=EPS,
+    )
+    qkv, b, a = seen["args"][:3]
+    assert qkv is x and b is x and a is x
+    assert seen["kwargs"]["raw_ba_column"] == z_end

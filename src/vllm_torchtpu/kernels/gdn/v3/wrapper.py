@@ -35,6 +35,34 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 
+def _load_raw_rows(
+    block_ref: jax.Ref,  # [rows, width] raw row block (RowBlockInBufferedRef)
+    stage_ref: jax.Ref,  # [rows + chunk, 1, width] float32 scratch
+    metadata_ref: memory_ref.MetadataRef,
+    p_id: jax.Array,
+    cfg: config.GDNConfig,
+) -> jax.Array:
+    """Casts a raw row block to float32 and gathers each sequence's rows.
+
+    Returns [seq_tile_size, chunk_size, 1, width] float32, what the prepared
+    [tokens, 1, width] input's slot would hold (the same exact cast). Rows past
+    a sequence's real size hold neighbouring rows; the kernel masks them.
+    """
+    rows, width = block_ref.shape
+    start = memory_ref.raw_block_start(
+        metadata_ref, p_id, rows, cfg.raw_align, cfg.batch_size
+    )
+    for col in range(0, width, cfg.num_lanes):
+        stage_ref[pl.ds(0, rows), 0, col : col + cfg.num_lanes] = block_ref[
+            :, col : col + cfg.num_lanes
+        ].astype(jnp.float32)
+    parts = []
+    for idx in range(cfg.seq_tile_size):
+        offset = jnp.clip(metadata_ref.p_id_to_r_base[p_id, idx] - start, 0, rows)
+        parts.append(stage_ref[pl.ds(offset, cfg.chunk_size)])
+    return jnp.stack(parts, axis=0)
+
+
 def inner_kernel(
     # Inputs.
     qkv_slot_ref: jax.Ref,  # [seq, chunk, 1, dim_size]
@@ -51,6 +79,7 @@ def inner_kernel(
     weights_ref: memory_ref.WeightRefs,
     carry_conv_scratch_ref: jax.Ref | None,
     carry_recurrent_scratch_ref: jax.Ref | None,
+    raw_scratch_ref: dict[str, jax.Ref] | None = None,
     *,
     cfg: config.GDNConfig,
     p_id: jax.Array | None = None,
@@ -77,6 +106,7 @@ def inner_kernel(
             convolution carry.
         carry_recurrent_scratch_ref: Optional VMEM scratch reference for inter-tile
             recurrent state carry.
+        raw_scratch_ref: VMEM scratches staging raw inputs (`cfg.raw`).
         cfg: GDN configuration object.
         p_id: Optional explicit tile index. Communication-fused outer kernels
             pass their global compute-tile index because their surrounding
@@ -103,7 +133,27 @@ def inner_kernel(
     # single register which necessitate costly shuffling for every sliding.
     # Therefore, it is extremely important to leverage compact layout that
     # ensures 1 register only stores data from 1 row.
-    qkv_in_compact = qkv_slot_ref[...].astype(jnp.float32)
+    if cfg.raw:
+        assert raw_scratch_ref is not None
+        qkv_in_compact = _load_raw_rows(
+            qkv_slot_ref, raw_scratch_ref["qkv_stage"], metadata_ref, p_id, cfg
+        )
+        # The activation loaders stage the conv output through a float32
+        # compact slot, which the raw block is not.
+        qkv_slot_ref = raw_scratch_ref["qkv_act"]
+        ba = _load_raw_rows(
+            b_slot_ref, raw_scratch_ref["ba_stage"], metadata_ref, p_id, cfg
+        )
+        raw_scratch_ref["b_act"][...] = ba
+        # a sits num_v_heads lanes up; lanes past num_v_heads of b and a are
+        # ignored by the compute.
+        raw_scratch_ref["a_act"][...] = pltpu.roll(
+            ba, cfg.num_lanes - cfg.num_v_heads, ba.ndim - 1
+        )
+        b_slot_ref = raw_scratch_ref["b_act"]
+        a_slot_ref = raw_scratch_ref["a_act"]
+    else:
+        qkv_in_compact = qkv_slot_ref[...].astype(jnp.float32)
     qkv_in_compact = jnp.concat([prev_conv, qkv_in_compact], axis=1)
 
     # Prepare conv1d weights.
@@ -223,6 +273,7 @@ def outer_kernel(
     # Scratches.
     carry_conv_scratch_ref: jax.Array | None,
     carry_recurrent_scratch_ref: jax.Array | None,
+    raw_scratch_ref: dict[str, jax.Array] | None = None,
     *,
     cfg: config.GDNConfig,
 ):
@@ -266,6 +317,7 @@ def outer_kernel(
         weights_ref,
         carry_conv_scratch_ref,
         carry_recurrent_scratch_ref,
+        raw_scratch_ref,
     )
     state_allocs = (conv_in_alloc, recurrent_in_alloc)
     out_allocs = (out_alloc, conv_out_alloc, recurrent_out_alloc)
@@ -329,6 +381,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "kernel_act_dtype",
     "kernel_conv_weight_dtype",
     "conv_weight_transposed",
+    "raw_ba_column",
 )
 
 
@@ -372,6 +425,7 @@ def fused_conv1d_gdn(
     kernel_act_dtype: jnp.dtype = jnp.float32.dtype,
     kernel_conv_weight_dtype: jnp.dtype = jnp.float32.dtype,
     conv_weight_transposed: bool = False,
+    raw_ba_column: int | None = None,
     # TODO: Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
@@ -453,6 +507,13 @@ def fused_conv1d_gdn(
         conv_weight_transposed: conv_weight is already the kernel's
             [kernel_size, 1, dim_size] operand in kernel_conv_weight_dtype
             (prepared once at load time), so no relayout runs per call.
+        raw_ba_column: GDN only. When set, `qkv` is the raw projection output
+            [batch_size, width] in its own dtype: q, k, v in columns
+            [0, dim_size), b and a in the lane tile at this column (b in its
+            first n_v lanes, a in the next n_v); `b` and `a` are ignored. The
+            kernels DMA row blocks of it and cast in VMEM, so no XLA slice,
+            convert or relayout runs. batch_size must be a whole number of
+            HBM row tiles.
         decode_tile_size: Tile size along sequence dimension for decode sequences.
             Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
@@ -493,9 +554,13 @@ def fused_conv1d_gdn(
             f"state; got conv={conv_dtype} recurrent={recurrent_dtype}."
         )
 
-    qkv = qkv.astype(kernel_act_dtype)
-    b = b.astype(kernel_act_dtype)
-    a = a.astype(kernel_act_dtype)
+    raw = raw_ba_column is not None
+    if raw:
+        b = a = qkv
+    else:
+        qkv = qkv.astype(kernel_act_dtype)
+        b = b.astype(kernel_act_dtype)
+        a = a.astype(kernel_act_dtype)
 
     # Step 1: Validate inputs.
     is_kda = attention_mode == config.AttentionMode.KDA
@@ -527,6 +592,8 @@ def fused_conv1d_gdn(
 
     num_seqs = state_indices.size
     batch_size, dim = qkv.shape
+    if raw:
+        dim = 2 * n_kq * d_k + n_v * d_v
     if conv_weight_transposed:
         assert conv_weight.shape == (kernel_size, 1, dim)
         assert conv_weight.dtype == jnp.dtype(kernel_conv_weight_dtype)
@@ -660,13 +727,21 @@ def fused_conv1d_gdn(
     # lane multiple of n_v * d_k rather than of n_v.
     gate_dim = n_v * d_k if is_kda else n_v
     gate_padding_size = (pl.cdiv(gate_dim, num_lanes) * num_lanes) - gate_dim
-    qkv = jnp.pad(qkv, ((0, batch_padding_size), (0, 0)))
-    b = jnp.pad(b, ((0, batch_padding_size), (0, num_v_padding_size)))
-    a = jnp.pad(a, ((0, batch_padding_size), (0, gate_padding_size)))
+    raw_align = 8 * (4 // act_in_dtype.itemsize)
+    if raw:
+        assert not is_kda, "raw inputs are GDN-only"
+        assert batch_size % raw_align == 0, (batch_size, raw_align)
+        assert dim % num_lanes == 0 and 2 * n_v <= num_lanes
+        assert raw_ba_column % num_lanes == 0
+        assert raw_ba_column + num_lanes <= qkv.shape[1]
+    else:
+        qkv = jnp.pad(qkv, ((0, batch_padding_size), (0, 0)))
+        b = jnp.pad(b, ((0, batch_padding_size), (0, num_v_padding_size)))
+        a = jnp.pad(a, ((0, batch_padding_size), (0, gate_padding_size)))
 
-    qkv = qkv.reshape(padded_batch_size, 1, -1)
-    b = b.reshape(padded_batch_size, 1, -1)
-    a = a.reshape(padded_batch_size, 1, -1)
+        qkv = qkv.reshape(padded_batch_size, 1, -1)
+        b = b.reshape(padded_batch_size, 1, -1)
+        a = a.reshape(padded_batch_size, 1, -1)
 
     # TODO: Ensure no reshape is needed and convert to assertion.
     conv_state_shape = None
@@ -709,6 +784,16 @@ def fused_conv1d_gdn(
         else:
             tile_size = decode_tile_size
             window_size = num_spec_tokens + 1
+        raw_rows = 0
+        if raw:
+            # A tile's tokens span tile_size * window_size rows (both modes); a
+            # block starting up to raw_align - 1 rows before them still
+            # covers them.
+            tile_rows = tile_size * window_size
+            raw_rows = min(
+                pl.cdiv(tile_rows, raw_align) * raw_align + raw_align,
+                padded_batch_size,
+            )
 
         cfg = config.GDNConfig(
             mode=mode,
@@ -734,6 +819,9 @@ def fused_conv1d_gdn(
             is_shared=is_shared,
             num_lanes=num_lanes,
             mxu_column_size=mxu_column_size,
+            raw_rows=raw_rows,
+            raw_align=raw_align if raw else 0,
+            raw_ba_column=raw_ba_column or 0,
         )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
