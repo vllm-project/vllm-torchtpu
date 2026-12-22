@@ -658,7 +658,8 @@ def _output_reduce_all_gather(
         # The output reduction's own setting (`_output_reduce`); it covers
         # the gather's stages too, whose blocks the layout table bounds.
         disable_bounds_checks=True,
-        name=f"routing_moe_output_reduce_all_gather-r_{shape[0]}-h_{shape[1]}",
+        # Named as the staged gather it is: trace readers end a MoE layer there.
+        name=f"staged_all_gather_output_reduce-r_{shape[0]}-h_{shape[1]}",
     )
 
 
