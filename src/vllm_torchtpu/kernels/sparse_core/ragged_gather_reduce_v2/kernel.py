@@ -121,7 +121,7 @@ def _start_zeroing_empty_words(
         for i in range(num_simd_lanes):
 
             @pl.when(b * num_simd_lanes + i < num_empty)
-            def _():
+            def _(i=i):
                 pltpu.make_async_copy(
                     refs.scratch.zero_row_vmem,
                     out_32b.at[words[i], pl.ds(col_start, cfg.col_size)],

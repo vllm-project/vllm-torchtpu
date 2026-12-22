@@ -380,7 +380,7 @@ def _ring_kernel(
     live_vmem_ref: Any = None,
     live_sem_ref: Any = None,
     stage_vmem_ref: Any = None,  # i32[stage layout], see `_StageLayout`
-    stage_sem: Any = None,  # DMA[2]
+    stage_sem: Any = None,  # DMA[3]
     stage_nope: Any = None,  # VMEM_SHARED u32[stage tokens, 128]
     stage_rope: Any = None,  # VMEM_SHARED u32[stage tokens, rope_words]
     *,
