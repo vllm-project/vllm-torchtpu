@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_AR_NORM_QKV_MAX_ROWS: int = 320
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
+    TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS: str = ""
     TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = "qkv_proj@97-448;o_proj@97-448"
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
@@ -1213,6 +1214,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # EXTRA_SERVER_ENV). "" (default) leaves only the QKV flag.
     "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS": env_str(
         "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS", ""
+    ),
+    # Linears that take, inside TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS' split
+    # buckets, the path they take above them (the bf16 ``x @ bf16(w) * scale``
+    # dot unless TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS or a widening plan covers
+    # the bucket): the same
+    # "name[@lo-hi],..." list as TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS (only
+    # the hull of a linear's ranges is compared with the row count). For a
+    # small weight the split's per-row scale and term fusions cost more than
+    # the dot they feed. "" (default) splits every linear.
+    "TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS": env_str(
+        "TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS", ""
     ),
     # MiniMax-M3 e4m3 linears on the bf16 path (token buckets outside
     # TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS' split and below the materialized

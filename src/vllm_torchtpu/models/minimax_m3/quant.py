@@ -237,6 +237,24 @@ def _widen_plan(layer: torch.nn.Module) -> tuple[str, int, int] | None:
     return plan, min(lo for lo, _ in spans), max(hi for _, hi in spans)
 
 
+# Module attribute: the (smallest lo, largest hi) rows in which
+# TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS keeps this linear off the split.
+_SPLIT_SKIP_ATTR = "_minimax_m3_split_skip"
+
+
+def _split_skip_hull(layer: torch.nn.Module) -> tuple[int, int] | None:
+    """The hull of ``layer``'s TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS ranges."""
+    prefix = layer.__dict__.get("prefix", "")
+    spans = [
+        (lo, hi)
+        for name, lo, hi in _linear_ranges(envs.TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS)
+        if prefix.endswith(name)
+    ]
+    if not spans:
+        return None
+    return min(lo for lo, _ in spans), max(hi for _, hi in spans)
+
+
 def plan_holds(plan: str, rows: int) -> bool:
     """Whether a row range (``lo-hi;...``) of a widening plan holds ``rows``."""
     spans = (span.partition("-") for span in plan.split(";"))
@@ -315,12 +333,16 @@ def _split_takes(layer: torch.nn.Module, rows: int) -> bool:
     the TPU_MINIMAX_M3_FP8_SPLIT_* buckets, except those inside the hull of
     the linear's TPU_MINIMAX_M3_FP8_WIDEN_LINEARS plan, which take the bf16
     path's math (the widening op, as above the split). Only the hull is
-    compared with the traced row count (`_widen_plan`)."""
+    compared with the traced row count (`_widen_plan`), and likewise the hull
+    of TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS, which keeps the bf16 path."""
     if not (
         max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS)
         <= rows
         <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
     ):
+        return False
+    skip = layer.__dict__.get(_SPLIT_SKIP_ATTR)
+    if skip is not None and skip[0] <= rows <= skip[1]:
         return False
     widen = layer.__dict__.get(_WIDEN_ATTR)
     return widen is None or not widen[1] <= rows <= widen[2]
@@ -665,6 +687,10 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
             _widen_norm_op(widen[0])
             layer.__dict__[_WIDEN_ATTR] = widen
             logger.info_once("MiniMax M3 e4m3 widening matmul plan %s", widen[0])
+        skip = _split_skip_hull(layer)
+        if skip:
+            layer.__dict__[_SPLIT_SKIP_ATTR] = skip
+            logger.info_once("MiniMax M3 split-e4m3 skipped at rows %d-%d", *skip)
         logger.info_once(
             "MXFP8 linears run on e4m3 weights with per-channel power-of-two scales."
         )

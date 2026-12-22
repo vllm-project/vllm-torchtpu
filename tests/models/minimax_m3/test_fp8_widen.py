@@ -188,6 +188,33 @@ def test_split_takes(monkeypatch, plan, rows, want):
     assert quant._split_takes(layer, rows) == want
 
 
+@pytest.mark.parametrize(
+    "skip,rows,want",
+    [
+        ("", 64, True),
+        ("shared_experts.down_proj@64-96", 64, False),
+        ("shared_experts.down_proj@64-96", 96, False),
+        ("shared_experts.down_proj@64-96", 48, True),
+        ("shared_experts.gate_up_proj@64-96", 64, True),  # another linear
+        # the hull of the ranges is compared, as with the widening plan
+        ("shared_experts.down_proj@64-64,shared_experts.down_proj@96-96", 80, False),
+    ],
+)
+def test_split_skip(monkeypatch, skip, rows, want):
+    """TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS keeps a listed linear's split
+    buckets on the bf16 path."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS", 96)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS", skip)
+    layer = _Linear("model.layers.3.block_sparse_moe.shared_experts.down_proj")
+    hull = quant._split_skip_hull(layer)
+    if hull is not None:
+        layer.__dict__[quant._SPLIT_SKIP_ATTR] = hull
+    assert quant._split_takes(layer, rows) == want
+
+
 def _tpu7x_topology():
     from jax.experimental import topologies
 
