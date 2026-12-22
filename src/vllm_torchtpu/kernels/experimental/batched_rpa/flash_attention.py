@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -45,6 +47,17 @@ def flash_attention_qk_softmax(
             q = jnp.clip(q, min=minval, max=maxval)
         q = q.astype(k.dtype)
 
+    # A power-of-two sm_scale is exact on either side of the dot when q keeps
+    # f32's exponent range: apply it to the [TQ, H] queries rather than to the
+    # [TQ, S] scores.
+    scale_on_q = (
+        cfgs.serve.scale_q is None
+        and jnp.dtype(q.dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
+        and math.frexp(cfgs.model.sm_scale)[0] == 0.5
+    )
+    if scale_on_q:
+        q = q * jnp.asarray(cfgs.model.sm_scale, q.dtype)
+
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         s = k.shape[-1]
         qk = lax.dot(
@@ -63,7 +76,8 @@ def flash_attention_qk_softmax(
         )
     qk = qk.reshape(b, k_heads, tq, s)
 
-    qk *= cfgs.model.sm_scale
+    if not scale_on_q:
+        qk *= cfgs.model.sm_scale
     if cfgs.serve.scale_q is not None:
         qk *= cfgs.serve.scale_q
     if k_scale is not None:
