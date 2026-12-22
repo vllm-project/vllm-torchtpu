@@ -3819,11 +3819,10 @@ class TPUModelRunner(GPUModelRunner):
             token_indices = (
                 positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
             )
-            torch.index_select(
-                self.input_batch.token_ids_cpu_tensor.flatten(),
-                0,
-                torch.from_numpy(token_indices),
-                out=self.input_ids_cpu[:num_reqs],
+            np.take(
+                self.input_batch.token_ids_cpu.reshape(-1),
+                token_indices,
+                out=self.input_ids_cpu.numpy()[:num_reqs],
             )
         else:
             # General path: mixed prefill + decode.
@@ -3852,11 +3851,10 @@ class TPUModelRunner(GPUModelRunner):
                 positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
             )
 
-            torch.index_select(
-                self.input_batch.token_ids_cpu_tensor.flatten(),
-                0,
-                torch.from_numpy(token_indices),
-                out=self.input_ids_cpu[:total_num_scheduled_tokens],
+            np.take(
+                self.input_batch.token_ids_cpu.reshape(-1),
+                token_indices,
+                out=self.input_ids_cpu.numpy()[:total_num_scheduled_tokens],
             )
 
         # Prepare the attention metadata.
