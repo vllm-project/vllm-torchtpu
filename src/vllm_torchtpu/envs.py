@@ -301,6 +301,7 @@ if TYPE_CHECKING:
     TPU_SPEC_FUSED_POST_BACKBONE: bool = False
     TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS: int = 0
     TPU_SPEC_KV_FENCE_SKIP_OFFLOAD: bool = False
+    TPU_SPEC_FUSED_POST_SPLIT_HEAD: bool = False
     TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
     # The DSpark draft layer stack + draft lm_head as one Pallas kernel per rank at these draft buckets (rows, comma
@@ -2570,6 +2571,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the first token, and its save fence already follows the drafter.
     "TPU_SPEC_KV_FENCE_SKIP_OFFLOAD": env_bool(
         "TPU_SPEC_KV_FENCE_SKIP_OFFLOAD", default=False
+    ),
+    # The fused post-backbone program (TPU_SPEC_FUSED_POST_BACKBONE) also
+    # takes the row-split verify steps: a full-bucket decode step whose verify rows
+    # divide over the TP ranks, which TPU_SPEC_VERIFY_ROW_SPLIT_HEAD gives
+    # this rank's block of the target rows. The program then runs the split
+    # head (`compute_verify_logits_split`) and the keyed verify with the row
+    # split (TPU_SAMPLER_KEYED_ROW_SPLIT) on that block, as today's split
+    # path does: same draws, same tokens, no gathered [rows, vocab] logits.
+    # Needs TPU_SPEC_VERIFY_ROW_SPLIT_HEAD=1 and TPU_SAMPLER_KEYED_ROW_SPLIT=1.
+    # 0: those steps keep today's split path (not fused).
+    "TPU_SPEC_FUSED_POST_SPLIT_HEAD": env_bool(
+        "TPU_SPEC_FUSED_POST_SPLIT_HEAD", default=False
     ),
     # Barrier-semaphore collective id of the draft pair LSE-merge kernels
     # (kernels/collectives/pair_lse_merge.py). 0 shares the id of the TP

@@ -1303,3 +1303,344 @@ def test_fused_post_tally_logs_reasons(caplog):
     assert r._fused_post_reasons == {"split_head": 3, "greedy": 1}
     assert any("fused 1 / 5" in m and "reasons {'split_head': 3, 'greedy': 1}" in m
                for m in caplog.messages)
+
+
+# --- (9) TPU_SPEC_FUSED_POST_SPLIT_HEAD: row-split verify steps ----------
+
+SPLIT_TP = 4  # TOKENS=16 verify rows -> 4 per rank; RP=4 bonus rows -> 1
+SPLIT_ENV = {
+    "TPU_SPEC_FUSED_POST_SPLIT_HEAD": "1",
+    "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD": "1",
+    "TPU_SAMPLER_KEYED_ROW_SPLIT": "1",
+    "TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS": "8",
+}
+_SPLIT_RUNNER_FNS = (
+    "_fused_post_split_rows",
+    "_fused_post_split_consts",
+    "_verify_rows_split",
+    "_verify_bonus_split",
+    "_sample_split_verify",
+    "_verify_split_logits",
+)
+
+
+@pytest.fixture
+def split_env(env):
+    for k, v in SPLIT_ENV.items():
+        env.setenv(k, v)
+    yield env
+
+
+def _split_sampler(rank):
+    sampler = SimpleNamespace(
+        synthetic_mode=False,
+        synthetic_conditional_rates=None,
+        verify_row_split=(torch.tensor([rank], dtype=torch.int32), SPLIT_TP),
+    )
+    sampler._row_split_args = rs.RejectionSampler._row_split_args.__get__(sampler)
+    return sampler
+
+
+def _split_head_standin(rank_of):
+    """`compute_verify_logits_split`'s stand-in (its all-to-all needs a TP
+    group): the gathered head's rows, then this rank's block of the target
+    rows (and of the bonus rows under ``split_bonus``)."""
+
+    def split_head(self, hidden, logits_indices, bonus_idx, target_idx, split_bonus):
+        rank = rank_of()
+        logits = _head(self, hidden, logits_indices)
+        bonus = torch.index_select(logits, 0, bonus_idx)
+        target = torch.index_select(logits, 0, target_idx)
+        per = target.shape[0] // SPLIT_TP
+        block = target[rank * per : (rank + 1) * per]
+        if split_bonus:
+            b = bonus.shape[0] // SPLIT_TP
+            bonus = bonus[rank * b : (rank + 1) * b]
+        return bonus, block
+
+    return split_head
+
+
+def _split_runner(rank, rank_of, seed=0):
+    r = _runner([], seed)
+    r.rejection_sampler = _split_sampler(rank)
+    r._spec_glue_logged = set()
+    for name in _SPLIT_RUNNER_FNS:
+        setattr(r, name, getattr(TPUModelRunner, name).__get__(r))
+    r._fused_post_split_head = _split_head_standin(rank_of)
+
+    def compute_verify_logits_split(hidden, li, bi, ti, split_bonus):
+        return r._fused_post_split_head(r, hidden, li, bi, ti, split_bonus)
+
+    r.compute_verify_logits_split = compute_verify_logits_split
+    return r
+
+
+def _tp_emulated(run_rank):
+    """Every rank's result of ``run_rank(rank, rank_of)`` with
+    `tp_all_gather` emulated in two passes (record each rank's words, then
+    hand every rank their rank-ordered concatenation), as tests/spec_decode
+    do."""
+    from vllm_torchtpu.distributed import pallas_all_reduce
+
+    words, current = {}, {}
+
+    def record(x, dim=0):
+        words.setdefault(current["rank"], []).append(x.clone())
+        current["n"] += 1
+        return torch.cat([x] * SPLIT_TP, dim=dim)
+
+    def gather(x, dim=0):
+        i = current["n"]
+        current["n"] += 1
+        return torch.cat([words[r][i] for r in range(SPLIT_TP)], dim=dim)
+
+    outs = []
+    for stub in (record, gather):
+        outs = []
+        with patch.object(pallas_all_reduce, "tp_all_gather", stub):
+            for rank in range(SPLIT_TP):
+                current["rank"], current["n"] = rank, 0
+                outs.append(run_rank(rank, lambda: current["rank"]))
+    return outs
+
+
+def test_split_flag_declared_and_off_by_default(monkeypatch):
+    monkeypatch.delenv("TPU_SPEC_FUSED_POST_SPLIT_HEAD", raising=False)
+    assert "TPU_SPEC_FUSED_POST_SPLIT_HEAD" in envs.environment_variables
+    assert envs.TPU_SPEC_FUSED_POST_SPLIT_HEAD is False
+
+
+def _split_eligible_runner():
+    r = _eligible_runner()
+    r.rejection_sampler = _split_sampler(0)
+    r.rejection_sampler.verify_row_split = (0, 8)
+    r._fused_post_split_rows = TPUModelRunner._fused_post_split_rows.__get__(r)
+    return r
+
+
+def _split_eligible(r, kw):
+    return TPUModelRunner._fused_post_eligible(
+        r,
+        kw["scheduler_output"],
+        kw["md"],
+        kw["num_chunks"],
+        NUM_REQS,
+        kw["attn_ctx"],
+        split_rows=True,
+    )
+
+
+def test_split_rows_step_is_eligible_with_the_flag(split_env):
+    _, _, md, chunk = _step_inputs()
+    kw = _base_kw(md, chunk)
+    r = _split_eligible_runner()
+    assert _split_eligible(r, kw)
+    # Without split_rows (a gathered head) the row-split verify is refused.
+    assert not _eligible(r, kw)
+
+
+@pytest.mark.parametrize(
+    "off", ["flag", "split_head_env", "keyed_row_split", "coarse_pad", "rows"]
+)
+def test_split_rows_step_is_refused_without_its_prerequisites(split_env, off):
+    _, _, md, chunk = _step_inputs()
+    kw = _base_kw(md, chunk)
+    r = _split_eligible_runner()
+    if off == "flag":
+        split_env.setenv("TPU_SPEC_FUSED_POST_SPLIT_HEAD", "0")
+    elif off == "split_head_env":
+        split_env.setenv("TPU_SPEC_VERIFY_ROW_SPLIT_HEAD", "0")
+    elif off == "keyed_row_split":
+        split_env.setenv("TPU_SAMPLER_KEYED_ROW_SPLIT", "0")
+    elif off == "coarse_pad":
+        split_env.setenv("TPU_SPEC_VERIFY_COARSE_PAD", "1")
+    else:
+        split_env.setenv("TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS", "32")
+    assert not _split_eligible(r, kw)
+
+
+def _split_warm_runner():
+    r = _runner([])
+    r.num_tokens_paddings = [16, 32, 64, 128]
+    r.num_reqs_paddings = [1, 2, 4, 8, 16]
+    r.max_num_reqs = 16
+    r._spec_verify_coarse_pad = False
+    r.rejection_sampler = _split_sampler(0)
+    r.rejection_sampler.verify_row_split = (0, 8)
+    r._verify_rows_split = TPUModelRunner._verify_rows_split.__get__(r)
+    r._fused_post_split_rows = TPUModelRunner._fused_post_split_rows.__get__(r)
+    r.drafter._max_chunk_reqs = lambda: 16
+    r.drafter._get_padded_len = lambda n: max(16, 1 << (n - 1).bit_length())
+    return r
+
+
+def test_split_warm_keys_include_row_split_shapes(split_env):
+    split_env.setenv("TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS", "32")
+    r = _split_warm_runner()
+    on = TPUModelRunner._fused_post_warm_keys(r)
+    assert {k[0] for k in on} == {16, 32, 64}
+    assert all(r._fused_post_split_rows(k[1]) == (k[1] >= 32) for k in on)
+    # Flag off: today's keys, the row-split buckets left out.
+    split_env.setenv("TPU_SPEC_FUSED_POST_SPLIT_HEAD", "0")
+    off = TPUModelRunner._fused_post_warm_keys(r)
+    assert {k[0] for k in off} == {16}
+    assert off == [k for k in on if k[1] < 32]
+
+
+def test_split_consts_are_todays_split_path(split_env):
+    _, _, md, _ = _step_inputs()
+    r = _split_runner(2, lambda: 2)
+    split_head, split_bonus, row_split = r._fused_post_split_consts(md)
+    assert split_head is True and split_bonus is False
+    rank, tp = row_split
+    assert int(rank) == 2 and tp == SPLIT_TP
+    assert rank is r.rejection_sampler.verify_row_split[0]
+    split_env.setenv("TPU_SPEC_VERIFY_ROW_SPLIT_BONUS", "1")
+    assert r._fused_post_split_consts(md)[1] is True
+
+
+def _todays_split_tokens(seed):
+    """Today's split path per rank: `_verify_split_logits` then
+    `_sample_split_verify` (the keyed program with the row split)."""
+    hidden, logits_indices, md, _ = _step_inputs(seed)
+
+    def run(rank, rank_of):
+        r = _split_runner(rank, rank_of, seed)
+        r._synthetic_rng_counter = torch.tensor(5, dtype=torch.int32)
+        with torch.compiler.set_stance("force_eager"):
+            logits = r._verify_split_logits(hidden, logits_indices, md)
+            out = r._sample_split_verify(logits, md, 0, NUM_REQS, None)
+        return out, r._synthetic_rng_counter
+
+    return _tp_emulated(run)
+
+
+def _fused_split_outputs(seed, fn=None):
+    hidden, logits_indices, md, chunk = _step_inputs(seed)
+
+    def run(rank, rank_of):
+        r = _split_runner(rank, rank_of, seed)
+        args = _fused_args(
+            r, hidden, logits_indices, md, chunk, torch.tensor(5, dtype=torch.int32)
+        )
+        body = fn or T._uncompiled(TPUModelRunner._fused_post_backbone)
+        got = body(r, *args, *r._fused_post_split_consts(md))
+        return got, r.drafter.cache.clone(), r.drafter._fold_seq_lens[RP].clone()
+
+    return _tp_emulated(run)
+
+
+@pytest.mark.parametrize(
+    "split_bonus", [False, True], ids=["bonus_gathered", "bonus_split"]
+)
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_fused_split_equals_todays_split_path(split_env, split_bonus, seed):
+    if split_bonus:
+        split_env.setenv("TPU_SPEC_VERIFY_ROW_SPLIT_BONUS", "1")
+    want = _todays_split_tokens(seed)
+    got = _fused_split_outputs(seed)
+    # And the unsplit fused program (the keyed row split is token-identical).
+    hidden, logits_indices, md, chunk = _step_inputs(seed)
+    ref = _runner([], seed)
+    unsplit = T._uncompiled(TPUModelRunner._fused_post_backbone)(
+        ref,
+        *_fused_args(
+            ref, hidden, logits_indices, md, chunk, torch.tensor(5, dtype=torch.int32)
+        ),
+    )
+    for rank in range(SPLIT_TP):
+        (out, counter, drafts, src, rej), cache, buf = got[rank]
+        w_out, w_counter = want[rank]
+        assert torch.equal(out, w_out), rank
+        assert int(counter) == int(w_counter) == 6
+        _compare(
+            (out, counter, drafts, src, rej), unsplit, buf,
+            ref.drafter._fold_seq_lens[RP], cache, ref.drafter.cache,
+        )
+
+
+def test_fused_split_is_one_graph(split_env):
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    counter = CompileCounterWithBackend("aot_eager")
+    torch._dynamo.reset()
+    fn = torch.compile(
+        T._uncompiled(TPUModelRunner._fused_post_backbone),
+        backend=counter,
+        fullgraph=True,
+    )
+    want = _todays_split_tokens(0)
+    got = _fused_split_outputs(0, fn)
+    for rank in range(SPLIT_TP):
+        assert torch.equal(got[rank][0][0], want[rank][0])
+    assert counter.frame_count >= 1 and counter.op_count > 0
+    torch._dynamo.reset()
+
+
+def test_fused_split_wrong_block_is_caught(split_env):
+    """Fault control: the split head handing each rank its neighbour's
+    block changes the tokens."""
+    want = _todays_split_tokens(1)
+    hidden, logits_indices, md, chunk = _step_inputs(1)
+
+    def run(rank, rank_of):
+        r = _split_runner(rank, lambda: (rank_of() + 1) % SPLIT_TP, 1)
+        args = _fused_args(
+            r, hidden, logits_indices, md, chunk, torch.tensor(5, dtype=torch.int32)
+        )
+        return T._uncompiled(TPUModelRunner._fused_post_backbone)(
+            r, *args, *r._fused_post_split_consts(md)
+        )
+
+    got = _tp_emulated(run)
+    assert any(
+        not torch.equal(got[rank][0], want[rank][0]) for rank in range(SPLIT_TP)
+    )
+
+
+def test_split_head_without_row_split_raises(split_env):
+    hidden, logits_indices, md, chunk = _step_inputs(0)
+    r = _split_runner(0, lambda: 0)
+    args = _fused_args(
+        r, hidden, logits_indices, md, chunk, torch.tensor(5, dtype=torch.int32)
+    )
+    with pytest.raises(ValueError, match="row split"):
+        T._uncompiled(TPUModelRunner._fused_post_backbone)(r, *args, True, False, ())
+
+
+def _repeat_gather(x, dim=0):
+    return torch.cat([x] * SPLIT_TP, dim=dim)
+
+
+def test_split_fused_launch_passes_the_split_consts(split_env):
+    """`_fused_post_launch` on a split-head state appends today's split
+    consts; a plain state passes none (the call is unchanged)."""
+    from vllm_torchtpu.distributed import pallas_all_reduce
+
+    r = _split_runner(1, lambda: 1)
+    plain = _launch_args(r, _state(r, fused=True))
+    r = _split_runner(1, lambda: 1)
+    state = _state(r, fused=True)
+    head = state.fused_post
+    state.fused_post = FusedPostHead(head.hidden_states, head.logits_indices, True)
+    with patch.object(pallas_all_reduce, "tp_all_gather", _repeat_gather):
+        split = _launch_args(r, state)
+    assert len(split) == len(plain) + 3
+    assert split[-3] is True and split[-2] is False
+    assert split[-1][0] is r.rejection_sampler.verify_row_split[0]
+    assert split[-1][1] == SPLIT_TP
+
+
+def test_split_logits_now_takes_todays_split_head(split_env):
+    """A split-head fused state sample_tokens cannot take runs today's split
+    head (`_verify_split_logits`), not the gathered one."""
+    r = _split_runner(0, lambda: 0)
+    state = _state(r, fused=True)
+    head = state.fused_post
+    state.fused_post = FusedPostHead(head.hidden_states, head.logits_indices, True)
+    r.compute_selected_logits = MagicMock(side_effect=AssertionError("gathered"))
+    TPUModelRunner._fused_post_logits_now(r, state)
+    assert isinstance(state.logits_list[0], T._SplitVerifyLogits)
+    assert state.logits_list[0].target_block.shape[0] == TOKENS // SPLIT_TP
+    assert state.fused_post is None
