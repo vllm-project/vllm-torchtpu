@@ -1076,10 +1076,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # Kernels that cannot run FP4 experts on this method refuse here,
             # before any requantization or weight install: the decision needs
             # only the settings, not the checkpoint tensors.
+            # TPU_USE_ROUTING_MOE serves FP4 experts as stored (W4A8 on v7+);
+            # prebuild_routing_moe below still refuses a layer it can't run.
             if self._use_adaptive_fused_moe:
                 fp4_moe_requant.refuse_adaptive_fused_moe(fp4[0])
-            if envs.TPU_USE_ROUTING_MOE:
-                fp4_moe_requant.refuse_routing_moe(fp4[0])
             if envs.USE_MOE_FUSED_EP_KERNEL:
                 fp4_moe_requant.refuse_fused_ep(fp4[0])
         activation_str = self._set_tpu_activation(layer)
@@ -1165,6 +1165,21 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
         )
         if is_fp4:
+            if envs.TPU_USE_ROUTING_MOE:
+                # FP4 experts keep the GMM layout ([E, K, N // 2] packed with
+                # [E, K // block, 1, N] fp32 scales), which routing_moe reads
+                # as is, so the parameters Raiden binds are untouched.
+                from vllm_torchtpu.layers.adapter.routing_moe import (
+                    ROUTING_MOE_OP_ATTR,
+                    prebuild_routing_moe,
+                )
+
+                setattr(
+                    self,
+                    ROUTING_MOE_OP_ATTR,
+                    prebuild_routing_moe(layer, activation=activation_str),
+                )
+                return
             fp4_moe_requant.log_fp4_gmm(requant_block_size)
             return
         # Resolve the EP mesh here, not on the first forward: it maps ranks to
