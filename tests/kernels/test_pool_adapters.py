@@ -89,6 +89,36 @@ def test_copy_blocks():
 
 
 @pytest.mark.tpu_test
+def test_copy_blocks_multi_skips_noop_pairs_and_chunks():
+    # Three pools, 150 live pairs (more than one chunk of staging slots),
+    # interleaved with (j, j) and (0, 0) no-op pads as the callers emit them.
+    rng = np.random.default_rng(3)
+    nb = 320
+    pools = [
+        jnp.asarray(rng.standard_normal((nb, BS, KH, PACK, LANES)), dtype=jnp.bfloat16)
+        for _ in range(3)
+    ]
+    before = [np.asarray(p) for p in pools]
+    live_src = rng.permutation(np.arange(10, 160))
+    live_dst = rng.permutation(np.arange(160, 310))
+    src, dst = [], []
+    for i, (s, d) in enumerate(zip(live_src, live_dst)):
+        src += [int(s), i % 5]
+        dst += [int(d), i % 5]
+    src += [0] * 12
+    dst += [0] * 12
+
+    out = pool_adapters.copy_blocks_multi(
+        pools, jnp.asarray(src, dtype=jnp.int32), jnp.asarray(dst, dtype=jnp.int32)
+    )
+
+    for got, want in zip(out, before):
+        want = want.copy()
+        want[live_dst] = want[live_src]
+        np.testing.assert_array_equal(np.asarray(got), want)
+
+
+@pytest.mark.tpu_test
 def test_unaligned_region_gcd_decomposition_roundtrip():
     # tok0=12, ntok=8: 12 % 8 != 0, so the region moves as two aligned
     # 4-token chunks; the bytes round-trip exactly.

@@ -32,42 +32,36 @@ from vllm_torchtpu.kernels import pool_adapters
 # counterpart of upstream vLLM's ``preprocess_mamba`` block copies.
 
 
-def _copy_fn(
-    pool: jax.Array, src: jax.Array, dst: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    new_pool = pool_adapters.copy_blocks(pool, src, dst)
-    return new_pool, src[0]
+def _copy_fn(pools: list[jax.Array], src: jax.Array, dst: jax.Array) -> list[jax.Array]:
+    return list(pool_adapters.copy_blocks_multi(pools, src, dst))
 
 
 _copy_op = pallas.jax_op(
     "pallas::mamba_state_block_copy", _copy_fn, donate_argnums=(0,)
 )
-
-
-def _fake_copy(pool: torch.Tensor, src: torch.Tensor, dst: torch.Tensor):
-    return torch.empty_like(pool), torch.empty((), dtype=src.dtype, device=src.device)
-
-
-_copy_op.register_fake(_fake_copy)
+_copy_op.register_fake(
+    lambda pools, src, dst: [torch.empty_like(pool) for pool in pools]
+)
 
 
 @tpu_compile
 def copy_mamba_state_blocks(
     pools: list[torch.Tensor], src: torch.Tensor, dst: torch.Tensor
-) -> torch.Tensor | None:
+) -> None:
     """``pool[dst[i]] = pool[src[i]]`` on every pool, as one program.
 
     A hybrid model's unified pool is split over several raw buffers, and a
     state-block advance must be mirrored on each of them with the same
-    pairs; seeding them all from one program costs one dispatch per step
-    instead of one per buffer.
+    pairs; one kernel per block geometry copies them all, overlapping one
+    buffer's copies with the next one's.
     """
-    marker = None
+    by_block: dict[tuple, list[torch.Tensor]] = {}
     for pool in pools:
-        # Plain donation + copy_ writeback (aliased in-place by XLA).
-        new_pool, marker = _copy_op(pool, src, dst)
-        pool.copy_(new_pool)
-    return marker
+        by_block.setdefault((tuple(pool.shape[1:]), pool.dtype), []).append(pool)
+    for same_block in by_block.values():
+        for pool, new_pool in zip(same_block, _copy_op(same_block, src, dst)):
+            # Plain donation + copy_ writeback (aliased in-place by XLA).
+            pool.copy_(new_pool)
 
 
 # The copy is layout-agnostic (any block-major pool); this name is for
