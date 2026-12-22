@@ -115,13 +115,42 @@ def served_threshold(probs: jax.Array, p: jax.Array) -> jax.Array:
 # --------------------------------------------------------------------------
 
 VOCAB_TILE = 128
-_WINDOW_TILES = {8: 782, 16: 521, 24: 313, 32: 521}
+_WINDOW_TILES = {2: 782, 8: 782, 16: 521, 24: 313, 32: 521}
 
 
 def window_tiles(rows: int, vocab: int) -> int | None:
     if vocab != 200064:
         return None
     return _WINDOW_TILES.get(rows)
+
+
+# --------------------------------------------------------------------------
+# One row: the served one-row block reaches the predicate fusion as a 1-D
+# bf16 [200064] row, which XLA reduces in 1024-value tiles, each one f32 vreg
+# [8, 128] holding values 1024 k + 128 s + l at sublane s, lane l (learned
+# on v7x against the served fusion; order mutants differ). Bf16 adds:
+#   * per (sublane, lane): tile 0 + tile 1, then tiles 2..195 in ascending
+#     order (the padded tail adds +0), then the accumulator's initial +0;
+#   * across sublanes: ((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7));
+#   * across lanes: one float32 cross-lane sum of sublane 0, rounded to bf16.
+#     It is not a plain sequential or tree order, so the kernel takes the
+#     same lane sum (`jnp.sum` over the lanes of an [8, 128] float32 value)
+#     instead of modelling it; the CPU tests model it with CPU XLA's sum.
+# --------------------------------------------------------------------------
+
+ROW_TILE = 8 * VOCAB_TILE
+_ONE_ROW_TILES = {200064: 196}
+
+
+def one_row_tiles(vocab: int) -> int | None:
+    return _ONE_ROW_TILES.get(vocab)
+
+
+def xla_order_known(rows: int, vocab: int) -> bool:
+    """Whether the kernel has XLA's reduce order for a bf16 [rows, vocab] search."""
+    if rows == 1:
+        return one_row_tiles(vocab) is not None
+    return window_tiles(rows, vocab) is not None
 
 
 def _rb(v):
@@ -221,6 +250,85 @@ def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8, native=Fals
         m = _lane_reduce(total)[:, :1]
         out.append(jnp.broadcast_to(m, (rb, VOCAB_TILE)))
     return out
+
+
+def _masses_1row(x_ref, thrs, *, ntiles, unroll, native=False):
+    """`_masses` for one row in XLA's one-row order (above): the bf16-rounded
+    mass (f32 [1, 1]) of the row's values ``>= thr`` per ``thr`` (f32
+    [1, 128]) in ``thrs``. ``x_ref``: bf16 [8 * ntiles, 128], the row as
+    128-value rows, zero padded; tiles 2n and 2n+1 are one [16, 128] load.
+    The thresholds' accumulation chains advance together. ``native``: bf16
+    accumulators and bf16 adds (one rounding of the exact sum, which equals
+    the float32 add's double rounding for two bf16 values)."""
+
+    def load(n):
+        start = pl.multiple_of(n * 16, 16)
+        return x_ref[pl.ds(start, 16), :].astype(jnp.float32)
+
+    if native:
+        def sel(v, t):
+            return jnp.where(v >= t, v, 0.0).astype(jnp.bfloat16)
+
+        def add(a, b):
+            return a + b
+    else:
+        def sel(v, t):
+            return jnp.where(v >= t, v, 0.0)
+
+        def add(a, b):
+            return _rb(a + b)
+
+    v = load(0)
+    accs = tuple(add(sel(v[:8], t), sel(v[8:], t)) for t in thrs)
+
+    def body(n, accs):
+        v = load(n)
+        lo, hi = v[:8], v[8:]
+        return tuple(add(add(a, sel(lo, t)), sel(hi, t)) for a, t in zip(accs, thrs))
+
+    accs = lax.fori_loop(1, ntiles // 2, body, accs, unroll=unroll)
+    out = []
+    for a in accs:
+        a = _rb(a.astype(jnp.float32) + 0.0)
+        for s in (4, 2, 1):
+            a = _rb(a + pltpu.roll(a, s, 0))
+        out.append(_rb(jnp.sum(a, axis=1, keepdims=True))[:1])
+    return out
+
+
+def _kernel_1row(p_ref, x_ref, o_ref, *, depth, ntiles, unroll, native):
+    """The 17-step search for one row: p_ref / o_ref f32 [1, 128] (top_p and
+    the threshold, lane-replicated), x_ref as in `_masses_1row`."""
+    p = p_ref[...]
+    kw = dict(ntiles=ntiles, unroll=unroll, native=native)
+    o_ref[...] = spec_search(
+        (1, VOCAB_TILE),
+        lambda thrs: [m < p for m in _masses_1row(x_ref, thrs, **kw)],
+        depth,
+    )
+
+
+def _mass_kernel_1row(t_ref, x_ref, o_ref, *, ntiles, unroll, native):
+    kw = dict(ntiles=ntiles, unroll=unroll, native=native)
+    mass = _masses_1row(x_ref, [t_ref[...]], **kw)[0]
+    o_ref[...] = jnp.broadcast_to(mass, (1, VOCAB_TILE))
+
+
+def _one_row_call(kernel, vec, probs, interpret, **kw):
+    """``kernel`` on the bf16 [1, vocab] row laid out as `_masses_1row`
+    takes it, with ``vec`` (f32 [1]) lane-replicated; f32 [1]."""
+    vocab = probs.shape[1]
+    ntiles = one_row_tiles(vocab)
+    if ntiles is None or probs.dtype != jnp.bfloat16:
+        raise ValueError(f"no XLA order for bf16 {probs.shape}")
+    rows128 = vocab // VOCAB_TILE
+    x = jnp.pad(probs.reshape(rows128, VOCAB_TILE), ((0, ntiles * 8 - rows128), (0, 0)))
+    v2 = jnp.broadcast_to(vec.astype(jnp.float32)[:, None], (1, VOCAB_TILE))
+    return pl.pallas_call(
+        functools.partial(kernel, ntiles=ntiles, **kw),
+        out_shape=jax.ShapeDtypeStruct((1, VOCAB_TILE), jnp.float32),
+        interpret=interpret,
+    )(v2, x)[:, 0]
 
 
 def _chunk_max(x_ref, cmax, *, ntiles, win, chunk):
@@ -374,8 +482,10 @@ def _params(probs, block_rows, win):
     return dict(ntiles=vocab // VOCAB_TILE, win=win)
 
 
-# Served defaults per row count (exos timing, vmemk/NOTES.md).
+# Served defaults per row count (exos timing, vmemk/NOTES.md; 2 rows: v7x,
+# depth 2 with bf16 adds 34.4 us vs XLA's 17 calls 54.7 us).
 _DEFAULTS = {
+    2: dict(block_rows=2, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
     8: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
     16: dict(block_rows=16, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
     24: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
@@ -383,11 +493,17 @@ _DEFAULTS = {
 }
 # Row counts the served op takes (faster than XLA's 17 calls on exos; 24
 # rows is slower and is not a request bucket).
-SERVE_ROWS = (8, 16, 32)
+SERVE_ROWS = (1, 2, 8, 16, 32)
+# One row (`_kernel_1row`): search depth, loop unroll, bf16 adds (v7x: 7.5 us
+# with the probs' materialization vs XLA's 17 calls 31.9 us; depth 3: 8.1).
+ONE_ROW_DEFAULTS = dict(depth=2, unroll=8, native=True)
 
 
 def vmem_mass(probs, thr, *, block_rows=8, unroll=8, win=None, native=False, interpret=False):
     """One mass per row (f32 holding the bf16 value): the probe/test hook."""
+    if probs.shape[0] == 1:
+        return _one_row_call(_mass_kernel_1row, thr, probs, interpret, unroll=unroll,
+                             native=native)
     kw = _params(probs, block_rows, win)
     return _call(_mass_kernel, thr, probs, block_rows, interpret, unroll=unroll, depth=1,
                  native=native, **kw)
@@ -481,6 +597,11 @@ def vmem_threshold(
     rows, vocab = probs.shape
     if probs.dtype != jnp.bfloat16:
         raise ValueError(f"no XLA order for bf16 {probs.shape}")
+    if rows == 1:
+        kw = dict(depth=depth, unroll=unroll, native=native)
+        kw = {k: v for k, v in kw.items() if v is not None}
+        kw = {**ONE_ROW_DEFAULTS, **kw}
+        return _one_row_call(_kernel_1row, p, probs, interpret, **kw)
     cfg = threshold_config(rows, vocab, block_rows=block_rows, unroll=unroll, depth=depth,
                            f32=f32, skip=skip, chunk=chunk, native=native, win=win)
     v2 = jnp.broadcast_to(p.astype(jnp.float32)[:, None], (rows, VOCAB_TILE))
@@ -527,3 +648,25 @@ def model_mass_np(w: np.ndarray, win: int) -> np.ndarray:
     for s in (4, 2, 1):
         ch = _rb_np(ch[:, :s] + ch[:, s : 2 * s])
     return ch[:, 0]
+
+
+def model_mass_1row_np(w: np.ndarray, lane_sum=None) -> np.ndarray:
+    """numpy model of the one-row order (bf16 mass as f32), ``w`` the
+    selected bf16 values ``[200064]``. ``lane_sum``: f32 [128] -> f32, the
+    cross-lane sum (default: exact, in float64)."""
+    ntiles = _ONE_ROW_TILES[w.shape[-1]]
+    t = np.zeros(ntiles * ROW_TILE, np.float32)
+    t[: w.shape[-1]] = _rb_np(w)
+    t = t.reshape(ntiles, 8, VOCAB_TILE)
+    acc = _rb_np(t[0] + t[1])
+    for k in range(2, ntiles):
+        acc = _rb_np(acc + t[k])
+    a = _rb_np(acc + np.float32(0))
+
+    def pair(i, j):
+        return _rb_np(a[i] + a[j])
+
+    lanes = _rb_np(_rb_np(pair(0, 4) + pair(2, 6)) + _rb_np(pair(1, 5) + pair(3, 7)))
+    if lane_sum is None:
+        return _rb_np(np.float32(lanes.astype(np.float64).sum()))
+    return _rb_np(np.float32(lane_sum(lanes)))
