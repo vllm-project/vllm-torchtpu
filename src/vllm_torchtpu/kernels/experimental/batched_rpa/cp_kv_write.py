@@ -87,7 +87,7 @@ def _page_writes(kv_lens, page_indices, cu_q_lens, *, cp_group_size, cp_rank, pa
 
 
 @functools.cache
-def _call(cache_shape, cache_dtype, max_pages, seq_along_lane, interpret):
+def _call(cache_shape, cache_dtype, max_pages, new_kv_shape, seq_along_lane, interpret):
     def kernel(
         writes_ref,
         distribution_ref,
@@ -96,8 +96,10 @@ def _call(cache_shape, cache_dtype, max_pages, seq_along_lane, interpret):
         cache_hbm,
         slot_seq_ref,
         pages_vmem,
+        new_vmem,
         read_sem,
         write_sem,
+        new_sem,
     ):
         del cache_in_hbm  # aliased to cache_hbm
         phys, offset, count, src = (writes_ref.at[k] for k in range(4))
@@ -140,10 +142,14 @@ def _call(cache_shape, cache_dtype, max_pages, seq_along_lane, interpret):
 
             return slot + (phys[i] >= 0).astype(jnp.int32)
 
+        # The new tokens come in beside the page reads.
+        new_copy = pltpu.make_async_copy(new_kv_ref, new_vmem, new_sem)
+        new_copy.start()
         num_slots = jax.lax.fori_loop(0, num_seqs, read, 0)
+        new_copy.wait()
 
         # Whole 32-bit words: a word packs a token's adjacent head-dim entries.
-        new_u32 = pltpu.bitcast(new_kv_ref[...], jnp.uint32)
+        new_u32 = pltpu.bitcast(new_vmem[...], jnp.uint32)
         lane = jax.lax.broadcasted_iota(jnp.int32, new_u32.shape, new_u32.ndim - 1)
 
         def stitch(slot):
@@ -166,10 +172,11 @@ def _call(cache_shape, cache_dtype, max_pages, seq_along_lane, interpret):
 
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     if seq_along_lane:
-        new_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
         pages_shape = (max_pages, *cache_shape[1:])
+        new_shape = new_kv_shape
     else:
-        new_spec, pages_shape = any_spec, (8, 128)
+        # Row copies: neither the page nor the new-token scratch is used.
+        pages_shape = new_shape = (8, 128)
     pages_bytes = cache_dtype.itemsize
     for d in pages_shape:
         pages_bytes *= d
@@ -177,14 +184,16 @@ def _call(cache_shape, cache_dtype, max_pages, seq_along_lane, interpret):
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=[new_spec, any_spec],
+            in_specs=[any_spec, any_spec],
             out_specs=any_spec,
             scratch_shapes=[
                 pltpu.SMEM((max_pages,), jnp.int32),
                 pltpu.VMEM(pages_shape, cache_dtype),
+                pltpu.VMEM(new_shape, cache_dtype),
                 # A read's wait must see that page land: a DMA semaphore
                 # counts bytes, not copies.
                 pltpu.SemaphoreType.DMA((max_pages,)),
+                pltpu.SemaphoreType.DMA(()),
                 pltpu.SemaphoreType.DMA(()),
             ],
         ),
@@ -248,10 +257,14 @@ def write_new_kv_cp(
     )
     # A rank owns at most one page per sequence, and each holds a new token.
     max_pages = min(num_tokens, kv_lens.shape[0])
+    # Its small operands stay in HBM: XLA would otherwise stage them in VMEM
+    # by copies it can only issue after the RPA passes, which take all of VMEM.
+    hbm = functools.partial(pltpu.with_memory_space_constraint, memory_space=pltpu.HBM)
     return _call(
         tuple(kv_cache.shape),
         jnp.dtype(kv_cache.dtype),
         max_pages,
+        tuple(new_kv.shape),
         seq_along_lane,
         interpret,
-    )(writes, distribution.astype(jnp.int32), new_kv, kv_cache)
+    )(hbm(writes), hbm(distribution.astype(jnp.int32)), hbm(new_kv), kv_cache)
