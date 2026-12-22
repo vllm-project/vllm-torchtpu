@@ -7301,8 +7301,8 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 if isinstance(self.drafter, DFlashProposer):
                     raise NotImplementedError(
-                        "tpu_moe_device_padding_mask does not support DFlash "
-                        "speculative decoding."
+                        "tpu_moe_device_padding_mask does not support "
+                        "DFlash/DSpark speculative decoding."
                     )
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):

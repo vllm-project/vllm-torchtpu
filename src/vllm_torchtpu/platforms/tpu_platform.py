@@ -1246,12 +1246,13 @@ class TpuPlatform(Platform):
                 )
             if (
                 vllm_config.speculative_config is not None
-                and vllm_config.speculative_config.method == "dflash"
+                and vllm_config.speculative_config.method in ("dflash", "dspark")
             ):
                 raise NotImplementedError(
-                    "tpu_moe_device_padding_mask does not support DFlash "
-                    "speculative decoding (DFlash draft steps pass block-sized "
-                    "valid token counts rather than query_start_loc[-1])."
+                    "tpu_moe_device_padding_mask does not support "
+                    f"{vllm_config.speculative_config.method!r} speculative "
+                    "decoding (draft steps pass block-sized valid token counts "
+                    "rather than query_start_loc[-1])."
                 )
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
         cpu_pinning.enabled(vllm_config)

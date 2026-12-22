@@ -105,7 +105,7 @@ def test_device_qsl_update_skips_h2d_and_retain_host() -> None:
         (1, 4, [0, 3, 6, 6], 16, SequenceLayoutKind.ALL.value),
         (2, 4, [0, 3, 6, 6], 16, SequenceLayoutKind.ALL.value),
         (3, 4, [0, 3, 6, 6], 16, SequenceLayoutKind.ALL.value),
-        # Dummy warmup shape: qsl[-1] < padded, no host update needed.
+        # Active step shorter than padded bucket (profiling / real step).
         (None, 1, [0, 1, 2, 3, 4], 16, SequenceLayoutKind.ALL.value),
         # Non-ALL layout leaves weights and router logits untouched.
         (None, 1, [0, 2, 2], 16, SequenceLayoutKind.PARTIAL.value),
@@ -276,20 +276,136 @@ def test_device_qsl_unavailable_context_never_reads_stale_zeros(monkeypatch) -> 
 
     state = _device_state(8)
     token_padding.set_padding_state(state)
-    monkeypatch.setattr(fc_mod, "is_forward_context_available", lambda: False)
     try:
-        assert (
-            token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True) is None
-        )
-        with pytest.raises(RuntimeError, match="SequenceLayoutKind.ALL"):
-            state.get_local_padding_mask(4)
+        # Missing ForwardContext fails loudly across all masking helpers.
+        monkeypatch.setattr(fc_mod, "is_forward_context_available", lambda: False)
+        for call in (
+            lambda: token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True),
+            lambda: token_padding.zero_routing_weights_for_padding(
+                torch.zeros((4, 2), dtype=torch.int32),
+                torch.ones((4, 2)),
+                is_local_tensor=True,
+            ),
+            lambda: token_padding.mask_router_logits_for_padding(torch.ones((4, 3))),
+            lambda: state.get_local_padding_mask(4),
+        ):
+            with pytest.raises(RuntimeError, match="ForwardContext"):
+                call()
         with token_padding.padding_of_rows(lambda m: m[torch.tensor([3, 0])]):
-            assert (
+            with pytest.raises(RuntimeError, match="ForwardContext"):
                 token_padding.get_padding_mask_for_tokens(2, is_local_tensor=True)
+            with pytest.raises(RuntimeError, match="ForwardContext"):
+                assert token_padding._padding_state is not None
+                token_padding._padding_state.get_local_padding_mask(2)
+
+        # Missing AttentionMetadata in dict also fails loudly.
+        with (
+            _forward_attn_metadata(monkeypatch, {"other": SimpleNamespace()}),
+            pytest.raises(RuntimeError, match="AttentionMetadata"),
+        ):
+            token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True)
+
+        # Non-ALL layout returns None quietly from masking helpers, while direct
+        # local mask access raises NotImplementedError instead of stale zeros.
+        with _forward_attn_metadata(
+            monkeypatch, _attn_meta([0, 2, 2], SequenceLayoutKind.PARTIAL.value)
+        ):
+            assert (
+                token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True)
                 is None
             )
-            with pytest.raises(RuntimeError, match="SequenceLayoutKind.ALL"):
-                token_padding._padding_state.get_local_padding_mask(2)
+            with pytest.raises(NotImplementedError, match="SequenceLayoutKind.ALL"):
+                state.get_local_padding_mask(4)
+            with token_padding.padding_of_rows(lambda m: m[torch.tensor([3, 0])]):
+                assert (
+                    token_padding.get_padding_mask_for_tokens(2, is_local_tensor=True)
+                    is None
+                )
+                with pytest.raises(NotImplementedError, match="SequenceLayoutKind.ALL"):
+                    assert token_padding._padding_state is not None
+                    token_padding._padding_state.get_local_padding_mask(2)
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_device_qsl_dummy_run_masks_every_row_without_recompile(monkeypatch) -> None:
+    """Non-profiling _dummy_run / idle DP-lockstep passes query_lens=[1]*...
+    so qsl[-1] > 0 while update(0, num_tokens) marks 0 valid rows. Every row
+    must be masked as padding without triggering recompilation."""
+    state = _device_state(16)
+    token_padding.set_padding_state(state)
+    graphs: list[str] = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm.code)
+        return gm.forward
+
+    def masked_weights(ids, weights):
+        return token_padding.zero_routing_weights_for_padding(
+            ids, weights, is_local_tensor=True
+        )[1]
+
+    ids = torch.zeros((8, 2), dtype=torch.int32)
+    ones = torch.ones((8, 2))
+    try:
+        # _dummy_run sets qsl = [0, 1, 2, 3, 4, 4, ...] (qsl[-1] = 4 > 0).
+        with _forward_attn_metadata(monkeypatch, _attn_meta([0, 1, 2, 3, 4, 4])):
+            torch._dynamo.reset()
+            compiled = torch.compile(masked_weights, backend=backend, fullgraph=True)
+
+            # Real step with 4 valid rows -> [4..7] masked.
+            state.update(4, 8)
+            real_out = compiled(ids, ones)
+            assert (real_out == 0).all(dim=1).tolist() == [False] * 4 + [True] * 4
+
+            # Non-profiling dummy / idle DP-lockstep step -> ALL 8 rows masked.
+            state.update(0, 8)
+            dummy_out = compiled(ids, ones)
+            assert (dummy_out == 0).all(dim=1).tolist() == [True] * 8
+
+            # Back to real step -> [4..7] masked again, still 1 compiled graph.
+            state.update(4, 8)
+            real_out2 = compiled(ids, ones)
+            assert (real_out2 == 0).all(dim=1).tolist() == [False] * 4 + [True] * 4
+            assert len(graphs) == 1
+    finally:
+        token_padding.set_padding_state(None)
+        torch._dynamo.reset()
+
+
+def test_qwen4_exp_on_load_preserves_device_qsl_mask(monkeypatch) -> None:
+    from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner import steps as q4_steps
+
+    set_features(monkeypatch, VLLM_TPU_TOKEN_PADDING_REUSE=True)
+    state = _device_state(16)
+    token_padding.set_padding_state(state)
+    runner = SimpleNamespace(
+        _pp_is_last=True,
+        is_pooling_model=True,
+        _token_padding_state=state,
+        _megakernel=None,
+    )
+    hooks = q4_steps.RunnerSteps()
+    hooks.runner = runner
+    hooks._init_runner_steps()
+    monkeypatch.setattr(
+        "vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.maybe_create",
+        lambda _runner: None,
+    )
+    try:
+        hooks.on_load(runner)
+        swapped = runner._token_padding_state
+        assert isinstance(swapped, q4_steps.SkipUnchangedTokenPaddingState)
+        assert swapped.use_device_qsl_mask is True
+        assert swapped._all_padded_flag is state._all_padded_flag
+        swapped.update(3, 16)
+        swapped.update_from_device(3, 16, lambda: torch.zeros(16, dtype=torch.bool))
+        swapped.update(0, 16)
+        with _forward_attn_metadata(monkeypatch, _attn_meta([0, 3, 3])):
+            mask = token_padding.get_padding_mask_for_tokens(8, is_local_tensor=True)
+            assert mask is not None
+            assert mask.tolist() == [True] * 8
     finally:
         token_padding.set_padding_state(None)
 
@@ -458,8 +574,9 @@ def test_runner_load_model_rejects_unsupported_device_qsl_mask(
         TPUModelRunner.load_model(runner)
 
 
-@pytest.mark.parametrize("mode", ["pcp", "dflash"])
-def test_platform_rejects_unsupported_device_qsl_mask(monkeypatch, mode: str) -> None:
+def _platform_vllm_config(
+    *, pcp_size: int = 1, spec_method: str | None = None
+) -> VllmConfig:
     config = MagicMock(spec=VllmConfig)
     config.additional_config = {MOE_DEVICE_PADDING_MASK_KEY: True}
     config.model_config.is_hybrid = False
@@ -472,16 +589,26 @@ def test_platform_rejects_unsupported_device_qsl_mask(monkeypatch, mode: str) ->
     config.parallel_config.nnodes = 1
     config.parallel_config.data_parallel_size = 1
     config.parallel_config.pipeline_parallel_size = 1
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    config.speculative_config = (
+        None if spec_method is None else SimpleNamespace(method=spec_method)
+    )
     config.kv_transfer_config = None
-    if mode == "pcp":
-        config.parallel_config.prefill_context_parallel_size = 2
-        config.speculative_config = None
-        expected = "SequenceLayoutKind.ALL"
-    else:
-        config.parallel_config.prefill_context_parallel_size = 1
-        config.speculative_config = SimpleNamespace(method="dflash")
-        expected = "DFlash"
+    return config
 
+
+@pytest.mark.parametrize(
+    "pcp_size, spec_method, expected",
+    [
+        (2, None, "SequenceLayoutKind.ALL"),
+        (1, "dflash", "dflash"),
+        (1, "dspark", "dspark"),
+    ],
+)
+def test_platform_rejects_unsupported_device_qsl_mask(
+    pcp_size: int, spec_method: str | None, expected: str
+) -> None:
+    config = _platform_vllm_config(pcp_size=pcp_size, spec_method=spec_method)
     with (
         patch("vllm_torchtpu.patch_registry.apply"),
         patch(
