@@ -33,3 +33,12 @@ class NemotronHForCausalLM(nemotron_h.NemotronHForCausalLM):
         # the model-level sizing must declare the dtype the layers allocate.
         _, *rest = super().get_mamba_state_dtype_from_config(vllm_config)
         return (torch.float32, *rest)
+
+    def get_model_all_reduce(self):
+        """tpu_communicator.SupportsModelAllReduce: decode steps all-reduce in
+        one Pallas call (`adapter/all_reduce.py`)."""
+        from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
+            all_reduce,
+        )
+
+        return all_reduce.DecodeAllReduce()

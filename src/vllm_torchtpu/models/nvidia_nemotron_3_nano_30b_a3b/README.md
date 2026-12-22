@@ -21,8 +21,13 @@ vLLM's own `NemotronHForCausalLM` builds on the TPU layers:
 - Attention: ragged paged attention (RPA v3), with the decode KV block capped
   at 6144 tokens (`adapter/attention.py`).
 
-`model.py` only declares the float32 conv state the TPU Mamba-2 layer
-allocates.
+`model.py` declares the float32 conv state the TPU Mamba-2 layer
+allocates, and supplies the model's TP all-reduce (`adapter/all_reduce.py`):
+on decode steps (at most `max_num_seqs` and 64 rows) each layer's all-reduce
+is one Pallas call of the two-shot kernel in
+`kernels/experimental/moe_tp_decode/all_reduce.py`, hidden padded to whole
+lane tiles per rank. It sums in f32 in mesh order, so it is not bit-identical
+to XLA's all-reduce. Larger steps keep vLLM's all-reduce.
 
 `patch.py` installs `adapter/moe.py` when this architecture loads
 (`platform_activation`, `model_load`): vLLM's `FusedMoEConfig` admits the
