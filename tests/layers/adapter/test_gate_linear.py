@@ -196,6 +196,19 @@ def test_tier_is_off_with_the_tpu_linear_method(bf16x3_calls, monkeypatch):
     assert not bf16x3_calls
 
 
+@torch.no_grad()
+def test_bf16_gate_stores_its_weight_k_major():
+    """A bf16 router gate runs on TPU's linear method: the weight is [H, E]
+    after loading, and the logits are upstream's x @ W.T."""
+    weight, x = _router_inputs(4)
+    gate = _loaded_gate(weight, params_dtype=BF16, out_dtype=None)
+    assert type(gate.quant_method) is VllmUnquantizedLinearMethod
+    assert gate.weight.shape == (ROUTER_HIDDEN, ROUTER_EXPERTS)
+    logits, _ = gate(x)
+    want = torch.nn.functional.linear(x, weight.to(BF16))
+    torch.testing.assert_close(logits, want, rtol=1e-2, atol=1e-2)
+
+
 def test_reload_rebuilds_the_split():
     """A reload is split again; non-finite weights turn the tier off and
     finite ones back on."""

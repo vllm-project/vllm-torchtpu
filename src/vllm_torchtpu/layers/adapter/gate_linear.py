@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""fp32-accurate MoE gate for fp32 router weights on TPU.
+"""TPU tiers of the MoE gate: fp32-accurate for fp32 router weights, K-major
+for bf16 ones.
 
 Upstream ``GateLinear`` has no TPU tier for an fp32 router weight and falls
 back to ``F.linear``, which TorchTPU runs as one bf16 pass, so the router
@@ -110,6 +111,23 @@ class TpuGateLinear(GateLinear):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.allow_tpu_bf16x3_router_gemm = False
+        if (
+            self.bias is None
+            and self.weight.dtype == torch.bfloat16
+            and type(self.quant_method) is UnquantizedLinearMethod
+        ):
+            # A bf16 router runs on TPU's linear method, which stores the
+            # weight [H, E] after loading: x @ W.T contracts W's minor dim,
+            # which XLA does more slowly than x @ W_t, for the same logits.
+            # Imported here: this module loads with the layers package, ahead
+            # of the quantization methods.
+            from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+                VllmUnquantizedLinearMethod,
+            )
+
+            # pyrefly: ignore[bad-assignment]
+            self.quant_method = VllmUnquantizedLinearMethod()
+            return
         # Exactly the plain method: a TPU or quantized one may change the
         # weight's layout or dtype. Unlike upstream's tiers, VLLM_BATCH_INVARIANT
         # does not turn this one off: it never picks a kernel by token count.
