@@ -233,7 +233,7 @@ class _Probe:
                 self.y[:, h * self.D:(h + 1) * self.D] = self.parts[i, h]
 
 
-@pytest.mark.parametrize("reqs,pool,rank", [(4, 20, 0), (8, 30, 5), (16, 40, 3)])
+@pytest.mark.parametrize("reqs,pool,rank", [(4, 20, 0), (8, 30, 5), (12, 30, 6), (16, 40, 3)])
 def test_fused_attention_heads(served, reqs, pool, rank):
     """Grid step i of the fused call attends KV head `_F_HEAD[i]` of the
     rank's order into slot i: the bits of the separate call's head (one

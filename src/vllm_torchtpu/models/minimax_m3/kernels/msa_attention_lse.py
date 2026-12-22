@@ -4404,8 +4404,8 @@ def fused_merge_applies(num_tokens: int, num_kv_heads: int, q_per_head: int, blo
     """Whether a 4-bit fp8-query decode call of these shapes takes the paired
     one-call path with one KV head a grid step and head-major lse rows, the
     call `_attention_call` `fused` needs, and its rows are in the
-    TPU_MINIMAX_M3_MSA_DECODE_FUSED_MERGE range. Steps whose KV heads would
-    run two a grid step (`_DECODE_HEAD_PAIRS`) keep the separate merge."""
+    TPU_MINIMAX_M3_MSA_DECODE_FUSED_MERGE range. Fused calls run one KV
+    head a grid step also where `_DECODE_HEAD_PAIRS` would run two."""
     least = fused_merge_min_tokens()
     if not (0 < least <= num_tokens <= _DECODE_MAX_TOKENS) or num_tokens % block_q:
         return False
@@ -4416,12 +4416,6 @@ def fused_merge_applies(num_tokens: int, num_kv_heads: int, q_per_head: int, blo
     tiles = num_tokens // block_q
     align = _merged_store_rows(block_q, q_per_head, jnp.bfloat16)
     if _tiles_per_step(tiles, block_q, align, DECODE_TILES_PER_STEP) != tiles:
-        return False
-    if (
-        _DECODE_HEAD_PAIRS
-        and num_tokens >= _LEAN_MIN_TOKENS
-        and tiles % _DECODE_TILES_PER_BODY == _DECODE_TILES_PER_BODY // 2
-    ):
         return False
     return _lse_heads_fit(q_per_head, block_q)
 
