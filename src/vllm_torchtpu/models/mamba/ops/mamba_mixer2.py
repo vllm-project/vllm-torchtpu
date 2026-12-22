@@ -19,7 +19,13 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.ssd_scan import (
+    mamba2_decode_fits_vmem,
+    mamba2_decode_step,
+    mamba2_decode_vmem_bytes,
+)
 from vllm_torchtpu.layers.core import causal_conv1d
 from vllm_torchtpu.models.mamba.ops.mamba_utils import (
     TPU_SSD_BLOCK_LEN,
@@ -34,6 +40,40 @@ from vllm_torchtpu.models.mamba.ops.mamba_utils import (
     unpack_ragged_ssm_chunks,
 )
 from vllm_torchtpu.models.mamba.ops.ssd_scan import ssd_minimal_discrete_hybrid
+
+
+def _use_decode_kernel(
+    *,
+    projected_states: jax.Array,
+    num_rows: int,
+    conv_state: jax.Array,
+    recurrent_state: jax.Array,
+    interpret: bool,
+) -> bool:
+    """Whether pure-decode steps run ``mamba2_decode_step`` (static shapes)."""
+    _, n_heads, head_dim, d_state = recurrent_state.shape
+    if not (
+        projected_states.shape[0] > 0
+        and conv_state.ndim == 3
+        and conv_state.dtype == jnp.float32
+        and recurrent_state.dtype == jnp.float32
+        and d_state % 128 == 0
+        and (n_heads * head_dim) % 128 == 0
+        and head_dim % 8 == 0
+    ):
+        return False
+    if interpret:  # CPU tests: no TPU VMEM to fit
+        return True
+    return mamba2_decode_fits_vmem(
+        mamba2_decode_vmem_bytes(
+            num_rows,
+            projected_states.shape[1],
+            projected_states.dtype,
+            conv_state.shape,
+            recurrent_state.shape,
+        ),
+        pltpu.get_tpu_info().vmem_capacity_bytes,
+    )
 
 
 def run_jax_mamba_mixer_local(
@@ -91,29 +131,31 @@ def run_jax_mamba_mixer_local(
         num_slots=num_slots,
     )
 
-    out_conv, new_conv_state = causal_conv1d.ragged_causal_conv1d(
-        hidden_states_B_C,
-        conv_state,
-        j_conv_weight,
-        j_conv_bias,
-        query_start_loc,
-        state_indices,
-        distribution,
-        meta.has_initial_state,
-        activation="silu" if has_silu_activation else None,
-        kernel_size=kernel_size,
-    )
+    def _conv_and_split() -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        out_conv, new_conv_state = causal_conv1d.ragged_causal_conv1d(
+            hidden_states_B_C,
+            conv_state,
+            j_conv_weight,
+            j_conv_bias,
+            query_start_loc,
+            state_indices,
+            distribution,
+            meta.has_initial_state,
+            activation="silu" if has_silu_activation else None,
+            kernel_size=kernel_size,
+        )
 
-    local_groups_ssm = n_groups * d_state
-    X_raw, B_raw, C_raw = jnp.split(
-        out_conv,
-        [tped_intermediate_size, tped_intermediate_size + local_groups_ssm],
-        axis=-1,
-    )
+        local_groups_ssm = n_groups * d_state
+        X_raw, B_raw, C_raw = jnp.split(
+            out_conv,
+            [tped_intermediate_size, tped_intermediate_size + local_groups_ssm],
+            axis=-1,
+        )
 
-    X = X_raw.reshape(num_tokens, num_heads, head_dim)
-    B_grouped = B_raw.reshape(num_tokens, n_groups, d_state)
-    C_grouped = C_raw.reshape(num_tokens, n_groups, d_state)
+        X = X_raw.reshape(num_tokens, num_heads, head_dim)
+        B_grouped = B_raw.reshape(num_tokens, n_groups, d_state)
+        C_grouped = C_raw.reshape(num_tokens, n_groups, d_state)
+        return new_conv_state, X, B_grouped, C_grouped
 
     dt = jax.nn.softplus(dt_raw.astype(jnp.float32) + j_dt_bias.astype(jnp.float32))
     decay = dt * j_A.astype(jnp.float32)
@@ -125,7 +167,9 @@ def run_jax_mamba_mixer_local(
     compact_valid_slot = meta.compact_valid & meta.valid_state_slot[compact_ids]
     compact_need_init = compact_valid_slot & meta.has_initial_state[compact_ids]
 
-    def _decode_ssm() -> tuple[jax.Array, jax.Array]:
+    def _decode_ssm(
+        X: jax.Array, B_grouped: jax.Array, C_grouped: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
         if num_tokens == 0:
             return (
                 jnp.zeros((k_cap, num_heads, head_dim, d_state), dtype=jnp.float32),
@@ -182,7 +226,9 @@ def run_jax_mamba_mixer_local(
         )
         return new_h, y_final
 
-    def _prefill_ssm() -> tuple[jax.Array, jax.Array]:
+    def _prefill_ssm(
+        X: jax.Array, B_grouped: jax.Array, C_grouped: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
         X_dt = (X.astype(jnp.float32) * dt[..., None]).astype(X.dtype)
         (
             X_c,
@@ -241,16 +287,77 @@ def run_jax_mamba_mixer_local(
         ).astype(j_projected_states.dtype)
         return new_recurrent_states, y_final
 
-    new_states_compact, Y_final = jax.lax.cond(
-        meta.is_pure_decode, _decode_ssm, _prefill_ssm
-    )
-    updated_recurrent_state = scatter_mamba_states(
-        recurrent_state,
-        compact_slots,
-        compact_valid_slot,
-        new_states_compact,
-        num_active=meta.num_nonempty_seqs,
-    )
+    def _xla_step(ssm_fn) -> tuple[jax.Array, jax.Array, jax.Array]:
+        new_conv_state, X, B_grouped, C_grouped = _conv_and_split()
+        new_states_compact, Y_final = ssm_fn(X, B_grouped, C_grouped)
+        updated_recurrent_state = scatter_mamba_states(
+            recurrent_state,
+            compact_slots,
+            compact_valid_slot,
+            new_states_compact,
+            num_active=meta.num_nonempty_seqs,
+        )
+        return new_conv_state, updated_recurrent_state, Y_final
+
+    def _kernel_decode_step() -> tuple[jax.Array, jax.Array, jax.Array]:
+        # In a pure-decode step request k owns token row k (k < k_cap). The
+        # kernel takes whole 8-row blocks; padded rows are past n, so idle.
+        rows = -(-k_cap // 8) * 8
+        valid_slot = meta.valid_state_slot[:k_cap]
+        row_meta = jnp.concatenate(
+            [
+                meta.num_valid_seqs.reshape(1),
+                jnp.pad(valid_slot & meta.has_initial_state[:k_cap], (0, rows - k_cap)),
+                jnp.pad(
+                    jnp.where(valid_slot, state_indices[:k_cap], -1),
+                    (0, rows - k_cap),
+                    constant_values=-1,
+                ),
+            ]
+        ).astype(jnp.int32)
+        conv_bias = (
+            jnp.zeros((tped_conv_size,), j_projected_states.dtype)
+            if j_conv_bias is None
+            else j_conv_bias
+        )
+        y, decode_conv_state, decode_recurrent_state = mamba2_decode_step(
+            jnp.pad(j_projected_states[:k_cap], ((0, rows - k_cap), (0, 0))),
+            conv_state,
+            recurrent_state,
+            jnp.swapaxes(j_conv_weight[:, 0, :], 0, 1),
+            conv_bias.reshape(1, tped_conv_size),
+            jnp.stack([j_A, j_D, j_dt_bias]).astype(jnp.float32),
+            row_meta,
+            x_offset=tped_intermediate_size,
+            dt_offset=tped_intermediate_size + tped_conv_size,
+            n_groups=n_groups,
+            silu=has_silu_activation,
+            interpret=interpret,
+        )
+        y = jnp.pad(
+            y[:k_cap].astype(j_projected_states.dtype),
+            ((0, num_tokens - k_cap), (0, 0)),
+        )
+        return decode_conv_state, decode_recurrent_state, y
+
+    if _use_decode_kernel(
+        projected_states=j_projected_states,
+        num_rows=k_cap,
+        conv_state=conv_state,
+        recurrent_state=recurrent_state,
+        interpret=interpret,
+    ):
+        new_conv_state, updated_recurrent_state, Y_final = jax.lax.cond(
+            meta.is_pure_decode,
+            _kernel_decode_step,
+            functools.partial(_xla_step, _prefill_ssm),
+        )
+    else:
+        new_conv_state, updated_recurrent_state, Y_final = _xla_step(
+            functools.partial(
+                jax.lax.cond, meta.is_pure_decode, _decode_ssm, _prefill_ssm
+            )
+        )
 
     if apply_rms_norm:
         Y_out = jax_gated_rms_norm(

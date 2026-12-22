@@ -1,0 +1,102 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Pure-decode Mamba-2 mixer steps: fused decode kernel vs the XLA path."""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from vllm_torchtpu.models.mamba.ops import mamba_mixer2
+
+N_HEADS, HEAD_DIM, D_STATE, KERNEL = 8, 64, 128, 4
+NUM_SLOTS, MAX_REQS = 33, 32
+
+
+def _decode_batch(num_tokens, n, n_groups, *, with_bias, seed):
+    rng = np.random.default_rng(seed)
+    hp = N_HEADS * HEAD_DIM
+    conv_dim = hp + 2 * n_groups * D_STATE
+    slots = rng.permutation(np.arange(1, NUM_SLOTS))[:MAX_REQS].astype(np.int32)
+    slots[min(2, n - 1)] = -1  # a request with no slot
+    slots[n:] = 0
+    seq_lens = np.where(np.arange(MAX_REQS) < n, 100, 0).astype(np.int32)
+    seq_lens[0] = 1  # a new request: no carried state
+    bf16 = jnp.bfloat16
+    return (
+        jnp.asarray(
+            rng.standard_normal((num_tokens, hp + conv_dim + N_HEADS)) * 0.5, bf16
+        ),
+        jnp.asarray(
+            rng.standard_normal((NUM_SLOTS, KERNEL - 1, conv_dim)), jnp.float32
+        ),
+        jnp.asarray(
+            rng.standard_normal((NUM_SLOTS, N_HEADS, HEAD_DIM, D_STATE)), jnp.float32
+        ),
+        jnp.asarray(rng.standard_normal((conv_dim, 1, KERNEL)) * 0.5, bf16),
+        jnp.asarray(rng.standard_normal(conv_dim) * 0.1, bf16) if with_bias else None,
+        jnp.asarray(-np.exp(rng.standard_normal(N_HEADS) * 0.5), bf16),
+        jnp.asarray(rng.standard_normal(N_HEADS), bf16),
+        jnp.asarray(rng.standard_normal(N_HEADS) * 0.5, bf16),
+        jnp.asarray(np.linspace(0.5, 1.5, hp), bf16),
+        jnp.asarray(slots),
+        jnp.asarray(
+            np.concatenate([np.arange(n + 1), np.full(MAX_REQS - n, n)]), jnp.int32
+        ),
+        jnp.asarray([n, n, n], jnp.int32),
+        jnp.asarray(seq_lens),
+    )
+
+
+def _run(args, n_groups):
+    hp = N_HEADS * HEAD_DIM
+    fn = jax.jit(
+        lambda *a: mamba_mixer2.run_jax_mamba_mixer_local(
+            *a,
+            tped_intermediate_size=hp,
+            tped_conv_size=hp + 2 * n_groups * D_STATE,
+            tped_dt_size=N_HEADS,
+            num_heads=N_HEADS,
+            head_dim=HEAD_DIM,
+            n_groups=n_groups,
+            d_state=D_STATE,
+            kernel_size=KERNEL,
+            chunk_size=64,
+            rms_norm_eps=1e-5,
+            interpret=True,
+        )
+    )
+    return [np.asarray(out, np.float32) for out in fn(*args)]
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "n", "n_groups", "with_bias"),
+    [(32, 32, 1, True), (32, 21, 1, True), (16, 5, 2, False)],
+)
+def test_pure_decode_kernel_matches_xla_path(
+    monkeypatch, num_tokens, n, n_groups, with_bias
+):
+    args = _decode_batch(num_tokens, n, n_groups, with_bias=with_bias, seed=n)
+    conv, ssm, y = _run(args, n_groups)
+    monkeypatch.setattr(mamba_mixer2, "_use_decode_kernel", lambda **_: False)
+    ref_conv, ref_ssm, ref_y = _run(args, n_groups)
+
+    np.testing.assert_array_equal(conv, ref_conv)
+    np.testing.assert_allclose(ssm, ref_ssm, rtol=1e-6, atol=1e-6)
+    # y is bf16 after the gated RMSNorm: allow one bf16 ulp from the readout's
+    # f32 reassociation.
+    np.testing.assert_allclose(y, ref_y, rtol=1e-2, atol=1e-2)
+    assert not np.any(y[n:])

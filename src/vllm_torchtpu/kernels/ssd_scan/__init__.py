@@ -13,6 +13,11 @@
 # limitations under the License.
 """Pallas TPU kernels for Mamba-2 and Mamba-3 Selective State Space (SSD) scan."""
 
+from vllm_torchtpu.kernels.ssd_scan.mamba2_decode import (
+    mamba2_decode_fits_vmem,
+    mamba2_decode_step,
+    mamba2_decode_vmem_bytes,
+)
 from vllm_torchtpu.kernels.ssd_scan.ssd_scan import (
     chunk_scan_pallas,
     chunk_state_pallas,
@@ -21,4 +26,7 @@ from vllm_torchtpu.kernels.ssd_scan.ssd_scan import (
 __all__ = [
     "chunk_scan_pallas",
     "chunk_state_pallas",
+    "mamba2_decode_fits_vmem",
+    "mamba2_decode_step",
+    "mamba2_decode_vmem_bytes",
 ]

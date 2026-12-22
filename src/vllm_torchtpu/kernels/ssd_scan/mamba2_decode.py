@@ -1,0 +1,365 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Fused Pallas TPU kernel for one Mamba-2 decode step over a batch of requests.
+
+One call runs, for every request row of a pure-decode step, the causal conv1d
+over the carried window and the new token, the selective state update
+``h = h * exp(dt * A) + (dt * x) B`` and the readout ``y = h C + D x``. Each
+request's conv window and float32 SSM state are read from their cache slots
+into VMEM once, updated there and written back to the same slots in place
+(the caches are aliased), so the state crosses HBM once each way. Rows are
+processed in blocks of ``_BLOCK_ROWS`` through a ring of ``_RING`` VMEM
+buffers, so the state's VMEM and the code size do not grow with the number of
+rows; callers check ``mamba2_decode_vmem_bytes`` against the core's VMEM.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+# Rows per block: one f32 sublane tile.
+_BLOCK_ROWS = 8
+# Blocks of state in VMEM: the one being computed, the one being written back
+# and the ones being read ahead.
+_RING = 4
+
+
+def _mamba2_decode_kernel(
+    meta_ref,  # SMEM i32[1 + 2R]: live rows n; per row a read flag; per row a slot
+    proj_ref,  # VMEM [R, F]: in_proj rows (z | xBC | dt)
+    conv_w_ref,  # VMEM [K, conv_dim]
+    conv_b_ref,  # VMEM [1, conv_dim]
+    head_ref,  # VMEM f32[3, H]: A, D, dt_bias
+    conv_in_ref,  # HBM f32[S, K - 1, conv_dim], aliased to conv_out_ref
+    ssm_in_ref,  # HBM f32[S, H, P, N], aliased to ssm_out_ref
+    y_ref,  # VMEM f32[R, H * P]
+    conv_out_ref,
+    ssm_out_ref,
+    proj_buf,  # VMEM f32[R, F]
+    conv_zero,  # VMEM f32[K - 1, conv_dim]
+    ssm_zero,  # VMEM f32[H, P, N]
+    conv_ring,  # VMEM f32[_RING, _BLOCK_ROWS, K - 1, conv_dim]
+    ssm_ring,  # VMEM f32[_RING, _BLOCK_ROWS, H, P, N]
+    read_sem,  # DMA [2, _RING, _BLOCK_ROWS]
+    write_sem,  # DMA [2, _RING, _BLOCK_ROWS]
+    *,
+    x_off: int,
+    dt_off: int,
+    n_groups: int,
+    silu: bool,
+):
+    num_rows = proj_ref.shape[0]
+    n_heads, head_dim, d_state = ssm_zero.shape
+    hist, conv_dim = conv_zero.shape
+    hp = n_heads * head_dim
+    heads_per_group = n_heads // n_groups
+    c_off = hp + n_groups * d_state
+    n = meta_ref[0]
+    num_blocks = pl.cdiv(n, _BLOCK_ROWS)
+
+    def reads(k):
+        return meta_ref[1 + k] != 0
+
+    def slot(k):
+        # A row that reads its state has a valid slot, so it also writes it.
+        return meta_ref[1 + num_rows + k]
+
+    def copies(b, r, *, write):
+        """The (conv, ssm) DMAs of row r of block b, from the caches or to them."""
+        k = b * _BLOCK_ROWS + r
+        ring = b % _RING
+        if write:
+            sem = write_sem
+            pairs = (
+                (conv_ring.at[ring, r], conv_out_ref.at[slot(k)]),
+                (ssm_ring.at[ring, r], ssm_out_ref.at[slot(k)]),
+            )
+        else:
+            sem = read_sem
+            pairs = (
+                (conv_in_ref.at[slot(k)], conv_ring.at[ring, r]),
+                (ssm_in_ref.at[slot(k)], ssm_ring.at[ring, r]),
+            )
+        return [
+            pltpu.make_async_copy(src, dst, sem.at[i, ring, r])
+            for i, (src, dst) in enumerate(pairs)
+        ]
+
+    def start_reads(b):
+        for r in range(_BLOCK_ROWS):
+            k = b * _BLOCK_ROWS + r
+
+            @pl.when((k < n) & reads(k))
+            def _():
+                for cp in copies(b, r, write=False):
+                    cp.start()
+
+            # A row with no carried state starts from zeros, copied into its
+            # ring buffer so every live row's block is filled the same way.
+            @pl.when((k < n) & jnp.logical_not(reads(k)))
+            def _():
+                for cp in zero_copies(b, r):
+                    cp.start()
+
+    def zero_copies(b, r):
+        ring = b % _RING
+        return [
+            pltpu.make_async_copy(
+                conv_zero, conv_ring.at[ring, r], read_sem.at[0, ring, r]
+            ),
+            pltpu.make_async_copy(
+                ssm_zero, ssm_ring.at[ring, r], read_sem.at[1, ring, r]
+            ),
+        ]
+
+    def wait_reads(b):
+        for r in range(_BLOCK_ROWS):
+            k = b * _BLOCK_ROWS + r
+
+            @pl.when((k < n) & reads(k))
+            def _():
+                for cp in copies(b, r, write=False):
+                    cp.wait()
+
+            @pl.when((k < n) & jnp.logical_not(reads(k)))
+            def _():
+                for cp in zero_copies(b, r):
+                    cp.wait()
+
+    def for_writes(b, action):
+        for r in range(_BLOCK_ROWS):
+            k = b * _BLOCK_ROWS + r
+
+            @pl.when((k < n) & (slot(k) >= 0))
+            def _():
+                for cp in copies(b, r, write=True):
+                    action(cp)
+
+    conv_zero[...] = jnp.zeros(conv_zero.shape, jnp.float32)
+    ssm_zero[...] = jnp.zeros(ssm_zero.shape, jnp.float32)
+    for b in range(_RING - 1):
+
+        @pl.when(b < num_blocks)
+        def _():
+            start_reads(b)
+
+    proj_buf[...] = proj_ref[...].astype(jnp.float32)
+    w = conv_w_ref[...].astype(jnp.float32)
+    bias = conv_b_ref[...].astype(jnp.float32)
+    a_h, d_h, dt_bias = head_ref[0:1], head_ref[1:2], head_ref[2:3]
+    lane_head = jax.lax.broadcasted_iota(jnp.int32, (1, hp), 1) // head_dim
+
+    def per_head_lanes(v):  # (r, H) -> (r, H * P): head h over its P lanes
+        out = jnp.zeros((v.shape[0], hp), jnp.float32)
+        for h in range(n_heads):
+            out = jnp.where(lane_head == h, v[:, h : h + 1], out)
+        return out
+
+    d_lanes = per_head_lanes(d_h)
+
+    def block(b, carry):
+        ring = b % _RING
+        row0 = pl.multiple_of(b * _BLOCK_ROWS, _BLOCK_ROWS)
+        proj = proj_buf[pl.ds(row0, _BLOCK_ROWS), :]
+        x_new = proj[:, x_off : x_off + conv_dim]
+        dt = jax.nn.softplus(proj[:, dt_off : dt_off + n_heads] + dt_bias)
+        dA = jnp.exp(dt * a_h)
+        wait_reads(b)
+
+        # Causal conv1d: taps in order over [window ; new input], as the XLA
+        # path. Rows >= n compute on stale buffers and are never written.
+        xc_rows = []
+        for r in range(_BLOCK_ROWS):
+            win = conv_ring[ring, r]
+            x_r = x_new[r : r + 1]
+            acc = win[0:1] * w[0:1]
+            for j in range(1, hist):
+                acc = acc + win[j : j + 1] * w[j : j + 1]
+            acc = acc + x_r * w[hist : hist + 1] + bias
+            if silu:
+                acc = jax.nn.silu(acc)
+            xc_rows.append(acc.astype(proj_ref.dtype).astype(jnp.float32))
+            conv_ring[ring, r] = jnp.concatenate([win[1:], x_r], axis=0)
+        xc = jnp.concatenate(xc_rows, axis=0)
+        xdt_t = (xc[:, :hp] * per_head_lanes(dt)).T  # (H * P, rows)
+
+        y_rows = []
+        for r in range(_BLOCK_ROWS):
+            xc_r = xc[r : r + 1]
+            xdt_r = xdt_t[:, r : r + 1]
+            products = []
+            for h in range(n_heads):
+                g = h // heads_per_group
+                b_row = xc_r[:, hp + g * d_state : hp + (g + 1) * d_state]
+                c_row = xc_r[:, c_off + g * d_state : c_off + (g + 1) * d_state]
+                h_new = (
+                    ssm_ring[ring, r, h] * dA[r : r + 1, h : h + 1]
+                    + xdt_r[h * head_dim : (h + 1) * head_dim] * b_row
+                )
+                ssm_ring[ring, r, h] = h_new
+                products.append(h_new * c_row)
+            # Sum over d_state on sublanes after a transpose: the row comes out
+            # lane-dense, with no cross-lane reduction.
+            prod = jnp.concatenate(products, axis=0)
+            y_rows.append(jnp.sum(prod.T, axis=0, keepdims=True))
+        y_ref[pl.ds(row0, _BLOCK_ROWS), :] = (
+            jnp.concatenate(y_rows, axis=0) + d_lanes * xc[:, :hp]
+        )
+        for_writes(b, lambda cp: cp.start())
+
+        # The ring buffer of block b - 1 is the one the next read-ahead fills.
+        @pl.when(b >= 1)
+        def _():
+            for_writes(b - 1, lambda cp: cp.wait())
+
+        @pl.when(b + _RING - 1 < num_blocks)
+        def _():
+            start_reads(b + _RING - 1)
+
+        return carry
+
+    jax.lax.fori_loop(0, num_blocks, block, 0)
+
+    @pl.when(num_blocks >= 1)
+    def _():
+        for_writes(num_blocks - 1, lambda cp: cp.wait())
+
+    row_id = jax.lax.broadcasted_iota(jnp.int32, (num_rows, 1), 0)
+    y_ref[...] = jnp.where(row_id < n, y_ref[...], 0.0)
+
+
+def mamba2_decode_vmem_bytes(
+    num_rows: int,
+    row_width: int,
+    proj_dtype: jax.typing.DTypeLike,
+    conv_state_shape: tuple[int, ...],
+    ssm_state_shape: tuple[int, ...],
+) -> int:
+    """VMEM held by one ``mamba2_decode_step`` call: its VMEM operands and scratch."""
+    _, hist, conv_dim = conv_state_shape
+    _, n_heads, head_dim, d_state = ssm_state_shape
+    rows = pl.cdiv(num_rows, _BLOCK_ROWS) * _BLOCK_ROWS
+    conv_row = hist * conv_dim * 4
+    ssm_row = n_heads * head_dim * d_state * 4
+    return (
+        rows * row_width * (jnp.dtype(proj_dtype).itemsize + 4)  # proj, proj_buf
+        + rows * n_heads * head_dim * 4  # y
+        + (_RING * _BLOCK_ROWS + 1) * (conv_row + ssm_row)  # rings, zero rows
+        + 4 * conv_dim * 4  # weight and bias, upper bound
+    )
+
+
+# Mosaic's own scratch beside the kernel's buffers.
+_VMEM_HEADROOM_BYTES = 4 * 1024 * 1024
+
+
+def mamba2_decode_fits_vmem(vmem_bytes: int, vmem_capacity_bytes: int) -> bool:
+    """Whether a call needing ``vmem_bytes`` fits a core with this VMEM."""
+    return vmem_bytes + _VMEM_HEADROOM_BYTES <= vmem_capacity_bytes
+
+
+def mamba2_decode_step(
+    proj: jax.Array,
+    conv_state: jax.Array,
+    ssm_state: jax.Array,
+    conv_weight: jax.Array,
+    conv_bias: jax.Array,
+    head_params: jax.Array,
+    row_meta: jax.Array,
+    *,
+    x_offset: int,
+    dt_offset: int,
+    n_groups: int,
+    silu: bool = True,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Runs one Mamba-2 decode step for the ``R`` request rows of ``proj``.
+
+    Args:
+      proj: ``(R, F)`` in_proj rows, one per request, ``R % 8 == 0``; the conv
+        input is ``proj[:, x_offset : x_offset + conv_dim]`` and the raw dt is
+        ``proj[:, dt_offset : dt_offset + H]``.
+      conv_state: ``(S, K - 1, conv_dim)`` float32 conv window cache.
+      ssm_state: ``(S, H, P, N)`` float32 SSM state cache.
+      conv_weight: ``(K, conv_dim)`` tap-major depthwise conv weight.
+      conv_bias: ``(1, conv_dim)``.
+      head_params: ``(3, H)`` float32 rows ``A``, ``D``, ``dt_bias``.
+      row_meta: ``(1 + 2R,)`` int32: the number of live rows ``n``; per row, 1
+        if it carries state from its slot; per row, its slot, or -1 when it
+        has none (its state is then neither read nor written).
+      x_offset, dt_offset: static column offsets into ``proj``.
+      n_groups: number of B/C groups (``H % n_groups == 0``).
+      silu: apply SiLU after the conv.
+      interpret: run in Pallas interpret mode (CPU tests).
+
+    Returns:
+      ``(y, conv_state, ssm_state)``: ``y`` ``(R, H * P)`` float32, zero on
+      rows ``>= n``; the caches with every live row's slot updated in place.
+    """
+    num_rows, row_width = proj.shape
+    if num_rows % _BLOCK_ROWS:
+        raise ValueError(f"Expected a multiple of {_BLOCK_ROWS} rows, got {num_rows}.")
+    _, hist, conv_dim = conv_state.shape
+    _, n_heads, head_dim, d_state = ssm_state.shape
+    kernel = functools.partial(
+        _mamba2_decode_kernel,
+        x_off=x_offset,
+        dt_off=dt_offset,
+        n_groups=n_groups,
+        silu=silu,
+    )
+    vmem = pltpu.VMEM
+    f32 = jnp.float32
+    scratch = [
+        pltpu.VMEM((num_rows, row_width), f32),
+        pltpu.VMEM((hist, conv_dim), f32),
+        pltpu.VMEM((n_heads, head_dim, d_state), f32),
+        pltpu.VMEM((_RING, _BLOCK_ROWS, hist, conv_dim), f32),
+        pltpu.VMEM((_RING, _BLOCK_ROWS, n_heads, head_dim, d_state), f32),
+        pltpu.SemaphoreType.DMA((2, _RING, _BLOCK_ROWS)),
+        pltpu.SemaphoreType.DMA((2, _RING, _BLOCK_ROWS)),
+    ]
+    vmem_bytes = mamba2_decode_vmem_bytes(
+        num_rows, row_width, proj.dtype, conv_state.shape, ssm_state.shape
+    )
+    return pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((num_rows, n_heads * head_dim), f32),
+            jax.ShapeDtypeStruct(conv_state.shape, conv_state.dtype),
+            jax.ShapeDtypeStruct(ssm_state.shape, ssm_state.dtype),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[pl.BlockSpec(memory_space=vmem)] * 4
+            + [pl.BlockSpec(memory_space=pl.ANY)] * 2,
+            out_specs=[
+                pl.BlockSpec(memory_space=vmem),
+                pl.BlockSpec(memory_space=pl.ANY),
+                pl.BlockSpec(memory_space=pl.ANY),
+            ],
+            scratch_shapes=scratch,
+        ),
+        # Operand indices count the scalar-prefetch operand.
+        input_output_aliases={5: 1, 6: 2},
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=vmem_bytes + _VMEM_HEADROOM_BYTES
+        ),
+        interpret=interpret,
+    )(row_meta, proj, conv_weight, conv_bias, head_params, conv_state, ssm_state)
