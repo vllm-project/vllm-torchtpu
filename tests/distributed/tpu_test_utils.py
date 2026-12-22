@@ -13,8 +13,10 @@
 # limitations under the License.
 """Helpers for tests that must not retain TPU runtime state in pytest."""
 
+import gc
 import multiprocessing
 import queue
+import sys
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -34,6 +36,18 @@ def _isolated_test_worker(target: Callable[[], None], result_queue: Any) -> None
         result_queue.put(("ERROR", traceback.format_exc()))
     else:
         result_queue.put(("OK", None))
+    finally:
+        # TODO: Remove once torch_tpu releases TpuPinnedAllocator buffers before
+        # destroying the PJRT client in `_shutdown_runtime()`. Otherwise
+        # `Py_FinalizeEx` GC can free pinned CPU tensors (for example from
+        # `.to("cpu", non_blocking=True)`) after PJRT teardown and segfault in
+        # `DeallocatePremapped`.
+        try:
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None and hasattr(torch_mod, "_dynamo"):
+                torch_mod._dynamo.reset()
+        finally:
+            gc.collect()
 
 
 def run_in_isolated_process(
