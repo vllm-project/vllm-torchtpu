@@ -83,6 +83,7 @@ def _vllm_config(
 
 def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
     attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
     attn.prefix = prefix
     attn.num_k_heads = 64
     attn.gqa_interleaved_layout = False
@@ -803,6 +804,7 @@ class TestVllmGatedDeltaNetAttention:
     )
     def test_forward_cuda_lora(self, mock_get_forward_context):
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -892,6 +894,7 @@ class TestVllmGatedDeltaNetAttention:
         self, mock_get_forward_context
     ):
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -990,6 +993,7 @@ class TestVllmGatedDeltaNetAttention:
         """Compact mamba: when attn_metadata.mamba_state_indices is set, the op
         passes it through verbatim and ignores block_tables[:, 0]."""
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1055,6 +1059,7 @@ class TestVllmGatedDeltaNetAttention:
         self, _mock_rank, mock_get_forward_context
     ):
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
         attn.num_spec = 1
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1142,6 +1147,7 @@ class TestVllmGatedDeltaNetAttention:
     @pytest.mark.parametrize("shape", [(), (1,), (192,), (6, 2), (1, 2, 1, 192)])
     def test_pcp_projection_accepts_fp8_scale_layouts(self, shape):
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
         attn.gqa_interleaved_layout = False
         weight = torch.ones((192, 256), dtype=torch.float8_e4m3fn)
         scale = torch.ones(shape, dtype=torch.float32)
@@ -1165,6 +1171,7 @@ class TestVllmGatedDeltaNetAttention:
         self, dtype, scale_size, bias, error
     ):
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
         attn.gqa_interleaved_layout = False
         attn.in_proj_qkvz = SimpleNamespace(
             weight=torch.ones((192, 64), dtype=dtype),
@@ -1181,6 +1188,7 @@ class TestVllmGatedDeltaNetAttention:
         self, mock_get_forward_context
     ):
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
         attn.num_spec = 1
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1229,6 +1237,7 @@ class TestVllmGatedDeltaNetAttention:
         self, mock_get_forward_context, projection_dtype, interleaved, projection_bias
     ):
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
         attn.num_spec = 1
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1333,6 +1342,7 @@ class TestVllmGatedDeltaNetAttention:
         self, mock_get_forward_context
     ):
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1395,6 +1405,7 @@ class TestVllmGatedDeltaNetAttention:
     )
     def test_forward_cuda_non_lora_no_gqa(self, mock_get_forward_context):
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1491,6 +1502,7 @@ class TestConvWeightReHome:
 
     def test_weight_is_copied_into_its_own_buffer(self):
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
         base = torch.arange(24, dtype=torch.float32).reshape(6, 4)
         weight = torch.nn.Parameter(base.unsqueeze(1), requires_grad=False)
         attn.conv1d = SimpleNamespace(weight=weight)
@@ -1697,6 +1709,7 @@ def test_spec_declares_no_prefill_checkpoint_block_when_gated_off(
 
 def _pooled_forward_attn(kv_cache):
     attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    attn.fused_out_norm_fp8_op = None  # TPU_GDN_FUSED_NORM_FP8 off
     attn.num_spec = 0
     attn.head_v_dim = 16
     attn.num_v_heads = 4

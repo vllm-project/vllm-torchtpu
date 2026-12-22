@@ -13,6 +13,7 @@
 # limitations under the License.
 """`fused_add_rmsnorm` against the XLA path and a float64 oracle."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -23,6 +24,15 @@ from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
 _EPS = 1e-6
 # bf16 keeps 8 significant bits: one step is 2**-7 of the leading power of two.
 _BF16_STEP = 2.0**-7
+
+
+@pytest.fixture(autouse=True)
+def _on_cpu():
+    """Interpret mode and the float64-oracle bounds hold on the CPU backend; in a
+    TPU process the interpreted kernel and XLA's reductions run on the TPU and
+    round differently."""
+    with jax.default_device(jax.devices("cpu")[0]):
+        yield
 
 
 def _inputs(seed: int, t: int, h: int):
