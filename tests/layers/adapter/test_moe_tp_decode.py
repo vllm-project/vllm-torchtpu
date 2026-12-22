@@ -408,3 +408,25 @@ def test_failed_selftest_raises_and_arms_nothing(harness):
         moe_tp_decode.arm(model)
     runner = model.layers[0]
     assert not _armed(runner) and runner.shared_experts is not None
+
+
+def test_moe_tp_decode_suspended_padding_treats_all_rows_valid(harness):
+    """Under suspend_padding_mask(), an armed draft layer does not read the
+    target's padding mask or fail the missing-state check; afterward the target
+    mask is restored."""
+    model = harness.model({})
+    draft = harness.model({}, prefix="draft.layers")
+    assert moe_tp_decode.arm(model, draft) == 2
+
+    x = _x()
+    with token_padding.suspend_padding_mask():
+        draft.layers[0](hidden_states=x, router_logits=x)
+    _, _, _, draft_pad_mask, *_ = harness.op_calls[-1]
+    assert draft_pad_mask.shape == (16,)
+    assert draft_pad_mask.dtype == torch.bool
+    assert not draft_pad_mask.any()
+
+    model.layers[0](hidden_states=x, router_logits=x)
+    _, _, _, target_pad_mask, *_ = harness.op_calls[-1]
+    assert target_pad_mask is token_padding._padding_state.local_padding_mask
+    assert 16 - int(target_pad_mask[:16].sum()) == 11

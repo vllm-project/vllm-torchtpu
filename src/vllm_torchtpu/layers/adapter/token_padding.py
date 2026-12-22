@@ -133,6 +133,19 @@ def padding_of_rows(select: Callable[[torch.Tensor], torch.Tensor]) -> Iterator[
         _padding_state = saved
 
 
+@contextlib.contextmanager
+def suspend_padding_mask() -> Iterator[None]:
+    """Hide the active padding state for a forward whose rows are not covered
+    by the target step's mask (e.g. Eagle3/MTP drafts)."""
+    global _padding_state
+    saved = _padding_state
+    _padding_state = None
+    try:
+        yield
+    finally:
+        _padding_state = saved
+
+
 def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
     """Describe the rows of the next forward: [num_valid_tokens,
     num_padded_tokens) are padding. A no-op when no padding state is set.
