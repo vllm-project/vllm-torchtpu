@@ -63,8 +63,13 @@ def head_parallel(dcp, nreq, ndec, scatter, rows, tokens=1024):
     nblk = 64 if nreq == 1 else 6 * dcp  # two rounds of an 8-block buffer
     rng = np.random.default_rng(0)
     mesh = Mesh(np.asarray(jax.devices()[:dcp]), ("d",))
-    put = lambda a: jax.device_put(jnp.asarray(a), NamedSharding(mesh, P("d")))  # noqa: E731
-    rep = lambda a: jax.device_put(jnp.asarray(a), NamedSharding(mesh, P()))  # noqa: E731
+
+    def put(a):  # sharded over the ranks
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, P("d")))
+
+    def rep(a):  # on every rank
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, P()))
+
     nib = rng.integers(0, 16, (dcp, POOL, S, heads * 2 * D))
     kv = np.stack([msa_fp4.pack_rows(jnp.asarray(n, jnp.uint8)) for n in nib])
     sc = rng.uniform(0.01, 0.05, (dcp, POOL, msa_fp4.SCALE_ROWS, S)).astype(np.float32)

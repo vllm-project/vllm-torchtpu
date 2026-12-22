@@ -115,11 +115,13 @@ _ROW_SHIFT = _HEAD_ALIGN.bit_length() - 1
 _NONE = jnp.iinfo(jnp.int32).max
 _LOG2_E = math.log2(math.e)
 _VMEM_LIMIT_BYTES = 52 * 1024 * 1024
+# Tiles after which `_kernel`'s finish waits a finished tile's output copies.
+_OUT_LAG = 2
 # Sent outputs as token rows (`_kernel`'s `rows`): tokens per run of the row
 # split (one bf16 sublane tile, so a run lands as whole tiles), and the
-# finish's staging slots (a tile's copies are waited two tiles later).
+# finish's staging slots (a slot is rewritten once its copies are waited).
 ROWS_RUN = 16
-_ROWS_SLOTS = 3
+_ROWS_SLOTS = _OUT_LAG + 1
 
 
 def threshold() -> float:
@@ -1691,8 +1693,7 @@ def _kernel(
             for a in (0, second):
                 ref[pl.ds(at + a, 16 * half_heads), :] = zeros
 
-    # Tiles a finished tile's output copy is waited after (direct).
-    lag = 2
+    lag = _OUT_LAG  # (direct)
 
     def next_piece(i, next_chunk):
         """Wait tile i's output copy; then the next chunk's query piece i."""
