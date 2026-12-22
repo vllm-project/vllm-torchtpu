@@ -32,13 +32,27 @@ projections ``mimo_x``/``mimo_o``/``mimo_z``) with TPU serving adaptations:
 from __future__ import annotations
 
 import functools
+import math
+from enum import StrEnum
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.layers.core.mamba_utils import token_sequence_ids
+from vllm_torchtpu.kernels.ssd_scan import (
+    PackedSSD3Prefill,
+    is_supported_by_ssd3_fused_pallas,
+    ssd3_decode_inplace_pallas,
+    ssd3_fused_ragged_prefill_pallas,
+)
+from vllm_torchtpu.layers.core.mamba_utils import (
+    clip_query_start_loc,
+    token_sequence_ids,
+)
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.mamba.ops.mamba_utils import (
     TPU_SSD_BLOCK_LEN,
+    MambaBatchMetadata,
     broadcast_groups_to_heads,
     gather_active_mamba_states,
     jax_gated_rms_norm,
@@ -49,6 +63,43 @@ from vllm_torchtpu.models.mamba.ops.mamba_utils import (
     scatter_mamba_states,
 )
 from vllm_torchtpu.models.mamba.ops.ssd_scan import ssd_minimal_discrete_hybrid
+
+logger = init_logger(__name__)
+
+_TWO_PI = float(2.0 * math.pi)
+_INV_TWO_PI = float(1.0 / (2.0 * math.pi))
+_PREFILL_TOK_ALIGN = 8
+
+
+class Mamba3SsdBackend(StrEnum):
+    """Execution backend for Mamba-3 SSD recurrence and prefill."""
+
+    HYBRID = "hybrid"
+    FUSED = "fused"
+
+
+def _wrap_2pi(x: jax.Array) -> jax.Array:
+    """Branchless float32 modulo ``2 * pi`` strictly in ``[0, 2*pi)``."""
+    w = x - _TWO_PI * jnp.floor(x * _INV_TWO_PI)
+    w = jnp.where(w < 0.0, w + _TWO_PI, w)
+    return jnp.where((w <= 0.0) | (w >= _TWO_PI), jnp.zeros_like(w), w)
+
+
+def _compute_trapezoidal_scale(
+    gamma: jax.Array,
+    beta: jax.Array,
+    effective_query_start_loc: jax.Array,
+    *,
+    max_reqs: int,
+) -> jax.Array:
+    """Compute per-token trapezoidal weight ``gamma + beta_next`` per sequence."""
+    num_tokens = gamma.shape[0]
+    token_indices = jnp.arange(num_tokens, dtype=jnp.int32)
+    seq_id = token_sequence_ids(effective_query_start_loc, num_tokens, max_reqs)
+    seq_end_for_token = effective_query_start_loc[seq_id + 1]
+    is_last_token_in_seq = token_indices == (seq_end_for_token - 1)
+    beta_shifted = jnp.pad(beta[1:], ((0, 1), (0, 0)))
+    return gamma + jnp.where(is_last_token_in_seq[:, None], 0.0, beta_shifted)
 
 
 def jax_heavy_tail_activation(x: jax.Array) -> jax.Array:
@@ -203,6 +254,7 @@ def _discretize_and_apply_rope(
     num_rope_angles: int,
     A_floor: float,
     is_mimo: bool,
+    skip_angle_scan: jax.Array | None = None,
 ) -> tuple[
     jax.Array,
     jax.Array,
@@ -226,7 +278,6 @@ def _discretize_and_apply_rope(
     token_indices = jnp.arange(num_tokens, dtype=jnp.int32)
     seq_id = token_sequence_ids(effective_query_start_loc, num_tokens, max_reqs)
     seq_start_for_token = effective_query_start_loc[seq_id]
-    seq_end_for_token = effective_query_start_loc[seq_id + 1]
 
     angle_delta = (
         jnp.tanh(angle_raw.astype(jnp.float32))[:, None, :] * jnp.pi * dt[:, :, None]
@@ -237,29 +288,36 @@ def _discretize_and_apply_rope(
         .at[seq_start_tokens]
         .add(seeded_prev_angles, mode="drop")
     )
-    step_angles = jnp.mod(angle_delta + angle_init_offsets, 2.0 * jnp.pi)
+    step_angles = _wrap_2pi(angle_delta + angle_init_offsets)
     is_seq_start = token_indices == seq_start_for_token
 
-    def _seg_angle_combine(
-        left: tuple[jax.Array, jax.Array],
-        right: tuple[jax.Array, jax.Array],
-    ) -> tuple[jax.Array, jax.Array]:
-        a_l, r_l = left
-        a_r, r_r = right
-        combined_angle = jnp.where(
-            r_r[:, None, None], a_r, jnp.mod(a_l + a_r, 2.0 * jnp.pi)
-        )
-        return combined_angle, r_l | r_r
+    def _run_seg_scan(_: None) -> jax.Array:
+        def _seg_angle_combine(
+            left: tuple[jax.Array, jax.Array],
+            right: tuple[jax.Array, jax.Array],
+        ) -> tuple[jax.Array, jax.Array]:
+            a_l, r_l = left
+            a_r, r_r = right
+            combined_angle = jnp.where(r_r[:, None, None], a_r, _wrap_2pi(a_l + a_r))
+            return combined_angle, r_l | r_r
 
-    angle_cumsum, _ = jax.lax.associative_scan(
-        _seg_angle_combine, (step_angles, is_seq_start), axis=0
-    )
+        angles, _ = jax.lax.associative_scan(
+            _seg_angle_combine, (step_angles, is_seq_start), axis=0
+        )
+        return angles
+
+    if skip_angle_scan is None:
+        angle_cumsum = _run_seg_scan(None)
+    else:
+        angle_cumsum = jax.lax.cond(
+            skip_angle_scan, lambda _: step_angles, _run_seg_scan, operand=None
+        )
     cos = jnp.cos(angle_cumsum)
     sin = jnp.sin(angle_cumsum)
 
-    is_last_token_in_seq = token_indices == (seq_end_for_token - 1)
-    beta_shifted = jnp.pad(beta[1:], ((0, 1), (0, 0)))
-    scale = gamma + jnp.where(is_last_token_in_seq[:, None], 0.0, beta_shifted)
+    scale = _compute_trapezoidal_scale(
+        gamma, beta, effective_query_start_loc, max_reqs=max_reqs
+    )
 
     if is_mimo:
         if j_mimo_x is None:
@@ -603,6 +661,506 @@ def _update_mamba3_states(
     return updated_aux_state, updated_recurrent_state
 
 
+class Mamba3PackedPrefill(NamedTuple):
+    """Caller-side prefill bundle pairing kernel inputs with unpack metadata."""
+
+    kernel_inputs: PackedSSD3Prefill
+    active_prefill_seq: jax.Array  # (num_seqs,) bool
+    valid_prefill_tok: jax.Array  # (num_tokens,) bool
+    tok_c: jax.Array  # (num_tokens,) int32
+    tok_l: jax.Array  # (num_tokens,) int32
+
+
+def pack_ragged_ssd3_prefill(
+    v: jax.Array,
+    k_rot: jax.Array,
+    q_rot: jax.Array,
+    adt: jax.Array,
+    w: jax.Array,
+    gamma: jax.Array,
+    z_raw: jax.Array | None,
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+    state_indices: jax.Array,
+    valid_state_slot: jax.Array,
+    has_initial_state: jax.Array,
+    chunk_size: int,
+    *,
+    is_mimo: bool,
+    mimo_rank: int,
+    compute_dtype: jax.typing.DTypeLike,
+    tok_align: int = _PREFILL_TOK_ALIGN,
+) -> Mamba3PackedPrefill:
+    """Pack ragged prefill sequences (``q_len > 1``) into aligned buffers."""
+    num_tokens, H, P = v.shape
+    if query_start_loc.ndim != 1 or query_start_loc.shape[0] < 2:
+        raise ValueError(
+            "Expected 1D query_start_loc with length >= 2, "
+            f"got {query_start_loc.shape}."
+        )
+    if state_indices.ndim != 1 or state_indices.shape[0] <= 0:
+        raise ValueError(
+            f"Expected positive 1D state_indices, got {state_indices.shape}."
+        )
+    # Match `prepare_mamba_batch_metadata`: bound sequences by the per-request
+    # metadata length so oversized `query_start_loc` buffers cannot index past
+    # `state_indices` / `valid_state_slot` / `has_initial_state`.
+    num_seqs = min(query_start_loc.shape[0] - 1, state_indices.shape[0])
+    qsl = query_start_loc[: num_seqs + 1]
+    seq_state_indices = state_indices[:num_seqs]
+    seq_valid_state_slot = valid_state_slot[:num_seqs]
+    seq_has_initial_state = has_initial_state[:num_seqs]
+    R = mimo_rank if is_mimo else 1
+    N = k_rot.shape[-1]
+    block_len = chunk_size * R
+
+    num_valid_seqs, effective_qsl, seq_lengths = clip_query_start_loc(qsl, distribution)
+    last_valid_loc = effective_qsl[-1]
+    prefill_lens = jnp.where(seq_lengths > 1, seq_lengths, 0)
+    active_prefill_seq = (jnp.arange(num_seqs, dtype=jnp.int32) < num_valid_seqs) & (
+        prefill_lens > 0
+    )
+
+    padded_lens = ((prefill_lens + tok_align - 1) // tok_align) * tok_align
+    seq_pack_start = jnp.cumsum(
+        jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), padded_lens])
+    )[:-1]
+    max_active_prefill = min(num_seqs, max(1, num_tokens // 2))
+    max_packed_aligned = (
+        (num_tokens + max_active_prefill * (tok_align - 1) + tok_align - 1) // tok_align
+    ) * tok_align
+    t_pad = max_packed_aligned + chunk_size
+
+    seq_num_chunks = (prefill_lens + chunk_size - 1) // chunk_size
+    chunk_start_loc = jnp.cumsum(
+        jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), seq_num_chunks])
+    )
+    num_active_chunks = chunk_start_loc[-1]
+    max_chunks = max(
+        1, (num_tokens + max_active_prefill * (chunk_size - 1)) // chunk_size
+    )
+
+    c_idx = jnp.arange(max_chunks, dtype=jnp.int32)
+    c_seq = jnp.minimum(
+        jnp.searchsorted(chunk_start_loc[1:], c_idx, side="right"),
+        num_seqs - 1,
+    )
+    local_chunk = c_idx - chunk_start_loc[c_seq]
+    is_active_c = c_idx < num_active_chunks
+
+    chunk_tok_start = jnp.where(
+        is_active_c, seq_pack_start[c_seq] + local_chunk * chunk_size, jnp.int32(0)
+    )
+    chunk_valid_len = jnp.where(
+        is_active_c,
+        jnp.clip(prefill_lens[c_seq] - local_chunk * chunk_size, 0, chunk_size),
+        jnp.int32(0),
+    )
+    chunk_is_start = (is_active_c & (local_chunk == 0)).astype(jnp.int32)
+    chunk_has_init = (
+        is_active_c
+        & (local_chunk == 0)
+        & seq_has_initial_state[c_seq]
+        & seq_valid_state_slot[c_seq]
+    ).astype(jnp.int32)
+    seq_ord = jnp.cumsum(active_prefill_seq.astype(jnp.int32)) - 1
+    chunk_init_idx = jnp.where(
+        is_active_c,
+        jnp.clip(seq_ord[c_seq], 0, max_active_prefill - 1),
+        jnp.int32(0),
+    )
+    is_last_chunk = is_active_c & (local_chunk == (seq_num_chunks[c_seq] - 1))
+    chunk_out_slot = jnp.where(
+        is_last_chunk & seq_valid_state_slot[c_seq],
+        seq_state_indices[c_seq],
+        jnp.int32(-1),
+    )
+
+    tok_idx = jnp.arange(num_tokens, dtype=jnp.int32)
+    tok_seq = token_sequence_ids(effective_qsl, num_tokens, num_seqs)
+    valid_prefill_tok = (tok_idx < last_valid_loc) & (prefill_lens[tok_seq] > 0)
+    tok_in_seq = tok_idx - effective_qsl[tok_seq]
+
+    pack_pos = jnp.where(
+        valid_prefill_tok, seq_pack_start[tok_seq] + tok_in_seq, jnp.int32(t_pad)
+    )
+    tok_c_raw = chunk_start_loc[tok_seq] + (tok_in_seq // chunk_size)
+    tok_c = jnp.where(valid_prefill_tok, tok_c_raw, jnp.int32(max_chunks))
+    tok_l = tok_in_seq % chunk_size
+
+    v_packed = (
+        jnp.zeros((H, t_pad, P), dtype=compute_dtype)
+        .at[:, pack_pos, :]
+        .set(jnp.swapaxes(v, 0, 1).astype(compute_dtype), mode="drop")
+    )
+
+    if is_mimo:
+        B_packed = (
+            jnp.zeros((H, t_pad, R, N), dtype=compute_dtype)
+            .at[:, pack_pos, :, :]
+            .set(jnp.swapaxes(k_rot, 0, 1).astype(compute_dtype), mode="drop")
+            .reshape(H, t_pad * R, N)
+        )
+        C_packed = (
+            jnp.zeros((H, t_pad, R, N), dtype=compute_dtype)
+            .at[:, pack_pos, :, :]
+            .set(jnp.swapaxes(q_rot, 0, 1).astype(compute_dtype), mode="drop")
+            .reshape(H, t_pad * R, N)
+        )
+        assert z_raw is not None
+        z_3d = z_raw.reshape(num_tokens, H, P)
+        z_packed: jax.Array | None = (
+            jnp.zeros((H, t_pad, P), dtype=compute_dtype)
+            .at[:, pack_pos, :]
+            .set(jnp.swapaxes(z_3d, 0, 1).astype(compute_dtype), mode="drop")
+        )
+    else:
+        B_packed = (
+            jnp.zeros((H, t_pad, N), dtype=compute_dtype)
+            .at[:, pack_pos, :]
+            .set(jnp.swapaxes(k_rot, 0, 1).astype(compute_dtype), mode="drop")
+        )
+        C_packed = (
+            jnp.zeros((H, t_pad, N), dtype=compute_dtype)
+            .at[:, pack_pos, :]
+            .set(jnp.swapaxes(q_rot, 0, 1).astype(compute_dtype), mode="drop")
+        )
+        z_packed = None
+
+    # Pack per-chunk scalars with 0.0 on padded tail positions; the kernel also
+    # zero-masks stream tensors beyond `chunk_valid_len` before contractions so
+    # adjacent sequences in the same DMA window cannot poison valid rows.
+    adt_q = (
+        jnp.zeros((max_chunks, H, chunk_size), dtype=jnp.float32)
+        .at[tok_c, :, tok_l]
+        .set(adt.astype(jnp.float32), mode="drop")
+    )
+    w_q = (
+        jnp.zeros((max_chunks, H, chunk_size), dtype=jnp.float32)
+        .at[tok_c, :, tok_l]
+        .set(w.astype(jnp.float32), mode="drop")
+    )
+    gamma_q = (
+        jnp.zeros((max_chunks, H, chunk_size), dtype=jnp.float32)
+        .at[tok_c, :, tok_l]
+        .set(gamma.astype(jnp.float32), mode="drop")
+    )
+
+    if is_mimo and R > 1:
+        adt_z = jnp.zeros((max_chunks, H, chunk_size, R - 1), dtype=jnp.float32)
+        adt_c = jnp.concatenate([adt_q[..., None], adt_z], axis=-1).reshape(
+            max_chunks, H, block_len
+        )
+        w_c = jnp.broadcast_to(w_q[..., None], (max_chunks, H, chunk_size, R)).reshape(
+            max_chunks, H, block_len
+        )
+        gamma_c = jnp.broadcast_to(
+            gamma_q[..., None], (max_chunks, H, chunk_size, R)
+        ).reshape(max_chunks, H, block_len)
+    else:
+        adt_c = adt_q
+        w_c = w_q
+        gamma_c = gamma_q
+
+    return Mamba3PackedPrefill(
+        kernel_inputs=PackedSSD3Prefill(
+            v_packed=v_packed,
+            B_packed=B_packed,
+            C_packed=C_packed,
+            adt_c=adt_c,
+            w_c=w_c,
+            gamma_c=gamma_c,
+            z_packed=z_packed,
+            chunk_tok_start=chunk_tok_start,
+            chunk_is_start=chunk_is_start,
+            chunk_has_init=chunk_has_init,
+            chunk_init_idx=chunk_init_idx,
+            chunk_out_slot=chunk_out_slot,
+            num_active_chunks=num_active_chunks,
+            chunk_valid_len=chunk_valid_len,
+        ),
+        active_prefill_seq=active_prefill_seq,
+        valid_prefill_tok=valid_prefill_tok,
+        tok_c=tok_c,
+        tok_l=tok_l,
+    )
+
+
+def _finalize_decode_output(
+    Y_1tok_with_diag: jax.Array,
+    X_0: jax.Array,
+    z_raw: jax.Array,
+    safe_start_tokens: jax.Array,
+    j_D: jax.Array,
+    j_mimo_o: jax.Array | None,
+    j_mimo_z: jax.Array | None,
+    *,
+    num_heads: int,
+    head_dim: int,
+    is_mimo: bool,
+    output_dtype: jax.typing.DTypeLike,
+) -> jax.Array:
+    """Add ``D`` skip and (for MIMO) apply ``silu(z * mimo_z) * mimo_o``."""
+    if is_mimo:
+        if j_mimo_o is None or j_mimo_z is None:
+            raise ValueError("j_mimo_o and j_mimo_z are required when is_mimo=True.")
+        k_cap = Y_1tok_with_diag.shape[0]
+        y_full = Y_1tok_with_diag + j_D.astype(jnp.float32)[
+            None, :, None, None
+        ] * X_0.astype(jnp.float32)
+        z_0 = (
+            z_raw[safe_start_tokens]
+            .reshape(k_cap, num_heads, 1, head_dim)
+            .astype(jnp.float32)
+        )
+        gated = y_full * jax.nn.silu(z_0 * j_mimo_z[None, ...].astype(jnp.float32))
+        y_comb = jnp.sum(gated * j_mimo_o[None, ...].astype(jnp.float32), axis=2)
+        return y_comb.astype(output_dtype)
+
+    y_full = Y_1tok_with_diag[:, :, 0, :] + j_D.astype(jnp.float32)[
+        None, :, None
+    ] * X_0[:, :, 0, :].astype(jnp.float32)
+    return y_full.astype(output_dtype)
+
+
+def _update_aux_state(
+    aux_state: jax.Array,
+    X_last: jax.Array,
+    k_rot_last: jax.Array,
+    angle_last: jax.Array,
+    compact_slots: jax.Array,
+    compact_valid_slot: jax.Array,
+    num_nonempty_seqs: jax.Array,
+    *,
+    num_heads: int,
+    dim_x_aux: int,
+    dim_k_aux: int,
+) -> jax.Array:
+    """Scatter updated boundary auxiliary states for active rows."""
+    k_cap = compact_slots.shape[0]
+    new_prev_x = X_last.reshape(k_cap, num_heads, dim_x_aux).astype(aux_state.dtype)
+    new_prev_k = k_rot_last.reshape(k_cap, num_heads, dim_k_aux).astype(aux_state.dtype)
+    new_prev_angle = angle_last.astype(aux_state.dtype)
+    new_aux_for_seqs = jnp.concatenate(
+        [new_prev_x, new_prev_k, new_prev_angle], axis=-1
+    )
+    return scatter_mamba_states(
+        aux_state,
+        compact_slots,
+        compact_valid_slot,
+        new_aux_for_seqs,
+        num_active=num_nonempty_seqs,
+    )
+
+
+def _run_fused_ssd3_mixer3(
+    v: jax.Array,
+    z_raw: jax.Array,
+    q_rot: jax.Array,
+    k_rot: jax.Array,
+    adt: jax.Array,
+    gamma: jax.Array,
+    beta: jax.Array,
+    prev_x_seqs: jax.Array,
+    prev_k_seqs: jax.Array,
+    recurrent_state: jax.Array,
+    j_D: jax.Array,
+    j_mimo_x: jax.Array | None,
+    j_mimo_o: jax.Array | None,
+    j_mimo_z: jax.Array | None,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+    meta: MambaBatchMetadata,
+    compact_ids: jax.Array,
+    compact_slots: jax.Array,
+    compact_safe_slots: jax.Array,
+    compact_valid_slot: jax.Array,
+    valid_init_compact: jax.Array,
+    compact_is_decode: jax.Array,
+    safe_start_tokens: jax.Array,
+    no_prefill_seqs: jax.Array,
+    *,
+    max_reqs: int,
+    num_heads: int,
+    head_dim: int,
+    d_state: int,
+    chunk_size: int,
+    r: int,
+    is_mimo: bool,
+    output_dtype: jax.typing.DTypeLike,
+    interpret: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Execute fused in-place decode and single-kernel ragged prefill."""
+    num_tokens = v.shape[0]
+    k_cap = compact_ids.shape[0]
+    local_intermediate = num_heads * head_dim
+    decode_tok_indices = jnp.where(compact_is_decode, safe_start_tokens, num_tokens)
+
+    def _run_decode_inplace(rec_in: jax.Array) -> tuple[jax.Array, jax.Array]:
+        if is_mimo:
+            if j_mimo_x is None:
+                raise ValueError("j_mimo_x is required when is_mimo=True.")
+            X_0 = (
+                v[safe_start_tokens][:, :, None, :].astype(jnp.float32)
+                * j_mimo_x[None, ...].astype(jnp.float32)
+            ).astype(v.dtype)
+            k_rot_0 = k_rot[safe_start_tokens]
+            q_rot_0 = q_rot[safe_start_tokens]
+        else:
+            X_0 = v[safe_start_tokens][:, :, None, :]
+            k_rot_0 = k_rot[safe_start_tokens][:, :, None, :]
+            q_rot_0 = q_rot[safe_start_tokens][:, :, None, :]
+
+        prev_x_0 = prev_x_seqs.reshape(k_cap, num_heads, r, head_dim)
+        prev_k_0 = prev_k_seqs.reshape(k_cap, num_heads, r, d_state)
+        exp_adt_0 = jnp.exp(adt[safe_start_tokens])
+        gamma_0 = gamma[safe_start_tokens]
+        beta_0 = beta[safe_start_tokens]
+
+        rec_out, Y_1tok_with_diag = ssd3_decode_inplace_pallas(
+            rec_in,
+            X_0,
+            k_rot_0,
+            q_rot_0,
+            prev_x_0,
+            prev_k_0,
+            exp_adt_0,
+            gamma_0,
+            beta_0,
+            compact_slots,
+            compact_valid_slot,
+            valid_init_compact,
+            compact_is_decode,
+            meta.num_nonempty_seqs,
+            interpret=interpret,
+        )
+        Y_1tok_final = _finalize_decode_output(
+            Y_1tok_with_diag,
+            X_0,
+            z_raw,
+            safe_start_tokens,
+            j_D,
+            j_mimo_o,
+            j_mimo_z,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            is_mimo=is_mimo,
+            output_dtype=output_dtype,
+        )
+        return rec_out, Y_1tok_final
+
+    def _pure_decode_branch(rec_in: jax.Array) -> tuple[jax.Array, jax.Array]:
+        rec_out, Y_1tok_final = _run_decode_inplace(rec_in)
+        y_zeros = jnp.zeros((num_tokens, num_heads, head_dim), dtype=output_dtype)
+        y_merged = y_zeros.at[decode_tok_indices].set(Y_1tok_final, mode="drop")
+        return y_merged.reshape(num_tokens, local_intermediate), rec_out
+
+    def _general_ragged_branch(rec_in: jax.Array) -> tuple[jax.Array, jax.Array]:
+        has_decodes = jnp.any(compact_is_decode)
+        rec_after_dec, Y_1tok_final = jax.lax.cond(
+            has_decodes,
+            _run_decode_inplace,
+            lambda r_st: (
+                r_st,
+                jnp.zeros((k_cap, num_heads, head_dim), dtype=output_dtype),
+            ),
+            operand=rec_in,
+        )
+
+        w = _compute_trapezoidal_scale(
+            gamma, beta, meta.effective_query_start_loc, max_reqs=max_reqs
+        )
+        packed = pack_ragged_ssd3_prefill(
+            v,
+            k_rot,
+            q_rot,
+            adt,
+            w,
+            gamma,
+            z_raw if is_mimo else None,
+            query_start_loc[: max_reqs + 1],
+            distribution,
+            state_indices,
+            meta.valid_state_slot,
+            meta.has_initial_state,
+            chunk_size,
+            is_mimo=is_mimo,
+            mimo_rank=r,
+            compute_dtype=v.dtype,
+        )
+
+        active_prefill_compact = (
+            meta.compact_valid & packed.active_prefill_seq[compact_ids]
+        )
+        valid_init_prefill = valid_init_compact & active_prefill_compact
+        has_init_prefill = jnp.any(valid_init_prefill)
+        init_states_prefill = gather_active_mamba_states(
+            rec_after_dec,
+            compact_safe_slots,
+            valid_init_prefill,
+            num_active=meta.num_nonempty_seqs,
+        )
+        init_states_aug = jax.lax.cond(
+            has_init_prefill,
+            lambda s_in: _augment_initial_states_trapezoidal(
+                s_in,
+                prev_x_seqs,
+                prev_k_seqs,
+                beta,
+                safe_start_tokens,
+                valid_init_prefill,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                d_state=d_state,
+                r=r,
+                is_mimo=is_mimo,
+            ),
+            lambda s_in: s_in,
+            operand=init_states_prefill,
+        )
+        init_h_per_seq = pack_active_chunk_initial_states(
+            init_states_aug,
+            active_prefill_compact,
+            has_init_prefill,
+            num_active=meta.num_nonempty_seqs,
+            max_chunk_seqs=min(max_reqs, max(1, num_tokens // 2)),
+        )
+
+        Y_out_chunks, rec_out = ssd3_fused_ragged_prefill_pallas(
+            packed.kernel_inputs,
+            j_D,
+            j_mimo_x if is_mimo else None,
+            j_mimo_o if is_mimo else None,
+            j_mimo_z if is_mimo else None,
+            init_h_per_seq,
+            rec_after_dec,
+            chunk_size=chunk_size,
+            mimo_rank=r,
+            is_mimo=is_mimo,
+            interpret=interpret,
+        )
+
+        safe_c = jnp.where(packed.valid_prefill_tok, packed.tok_c, jnp.int32(0))
+        safe_l = jnp.where(packed.valid_prefill_tok, packed.tok_l, jnp.int32(0))
+        Y_prefill = jnp.where(
+            packed.valid_prefill_tok[:, None, None],
+            Y_out_chunks[safe_c, :, safe_l, :].astype(output_dtype),
+            jnp.zeros((), dtype=output_dtype),
+        )
+        Y_merged = Y_prefill.at[decode_tok_indices].set(Y_1tok_final, mode="drop")
+        return Y_merged.reshape(num_tokens, local_intermediate), rec_out
+
+    if num_tokens <= 1:
+        return _pure_decode_branch(recurrent_state)
+    return jax.lax.cond(
+        no_prefill_seqs,
+        _pure_decode_branch,
+        _general_ragged_branch,
+        operand=recurrent_state,
+    )
+
+
 def run_jax_mamba_mixer3_local(
     j_projected_states: jax.Array,
     aux_state: jax.Array,
@@ -633,6 +1191,7 @@ def run_jax_mamba_mixer3_local(
     A_floor: float = 1e-4,
     rms_norm_eps: float = 1e-5,
     apply_rms_norm: bool = True,
+    ssd_backend: Mamba3SsdBackend | str = Mamba3SsdBackend.HYBRID,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run local per-rank Mamba-3 mixer over a ragged batch."""
@@ -640,6 +1199,40 @@ def run_jax_mamba_mixer3_local(
     num_tokens = j_projected_states.shape[0]
     max_reqs = seq_lens.shape[0]
     num_slots = recurrent_state.shape[0]
+    resolved_backend = Mamba3SsdBackend(ssd_backend)
+
+    use_fused = False
+    effective_chunk_size = chunk_size
+    if resolved_backend is Mamba3SsdBackend.FUSED:
+        if is_supported_by_ssd3_fused_pallas(
+            num_heads=num_heads,
+            head_dim=head_dim,
+            d_state=d_state,
+            chunk_size=chunk_size,
+            mimo_rank=r,
+            is_mimo=is_mimo,
+            input_dtype=j_projected_states.dtype,
+            rec_dtype=recurrent_state.dtype,
+            interpret=interpret,
+        ):
+            use_fused = True
+        else:
+            logger.warning_once(
+                "MambaMixer3: TPU_MAMBA3_SSD_BACKEND=fused is unsupported for "
+                "num_heads=%d head_dim=%d d_state=%d chunk_size=%d "
+                "is_mimo=%s mimo_rank=%d input_dtype=%s rec_dtype=%s; falling "
+                "back to hybrid SSD-3 backend.",
+                num_heads,
+                head_dim,
+                d_state,
+                chunk_size,
+                is_mimo,
+                r,
+                j_projected_states.dtype,
+                recurrent_state.dtype,
+            )
+            if TPU_SSD_BLOCK_LEN % r == 0:
+                effective_chunk_size = TPU_SSD_BLOCK_LEN // r
 
     meta = prepare_mamba_batch_metadata(
         query_start_loc,
@@ -714,112 +1307,182 @@ def run_jax_mamba_mixer3_local(
             num_rope_angles=num_rope_angles,
             A_floor=A_floor,
             is_mimo=is_mimo,
+            skip_angle_scan=no_prefill_seqs if use_fused else None,
         )
     )
 
-    init_states_compact = gather_active_mamba_states(
-        recurrent_state,
-        compact_safe_slots,
-        valid_init_compact,
-        num_active=meta.num_nonempty_seqs,
-    )
-    init_states_augmented = _augment_initial_states_trapezoidal(
-        init_states_compact,
-        prev_x_seqs,
-        prev_k_seqs,
-        beta,
-        safe_start_tokens,
-        valid_init_compact,
-        num_heads=num_heads,
-        head_dim=head_dim,
-        d_state=d_state,
-        r=r,
-        is_mimo=is_mimo,
-    )
+    if use_fused:
+        Y_final, updated_recurrent_state = _run_fused_ssd3_mixer3(
+            v,
+            z_raw,
+            q_rot,
+            k_rot,
+            adt,
+            gamma,
+            beta,
+            prev_x_seqs,
+            prev_k_seqs,
+            recurrent_state,
+            j_D,
+            j_mimo_x,
+            j_mimo_o,
+            j_mimo_z,
+            state_indices,
+            query_start_loc,
+            distribution,
+            meta,
+            compact_ids,
+            compact_slots,
+            compact_safe_slots,
+            compact_valid_slot,
+            valid_init_compact,
+            compact_is_decode,
+            safe_start_tokens,
+            no_prefill_seqs,
+            max_reqs=max_reqs,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            d_state=d_state,
+            chunk_size=effective_chunk_size,
+            r=r,
+            is_mimo=is_mimo,
+            output_dtype=j_projected_states.dtype,
+            interpret=interpret,
+        )
+        last_token_indices = jnp.clip(
+            meta.effective_query_start_loc[compact_ids + 1] - 1,
+            0,
+            jnp.maximum(num_tokens - 1, 0),
+        )
+        if is_mimo:
+            if j_mimo_x is None:
+                raise ValueError("j_mimo_x is required when is_mimo=True.")
+            X_last = (
+                v[last_token_indices][:, :, None, :].astype(jnp.float32)
+                * j_mimo_x[None, ...].astype(jnp.float32)
+            ).astype(v.dtype)
+        else:
+            X_last = v[last_token_indices]
+        updated_aux_state = _update_aux_state(
+            aux_state,
+            X_last,
+            k_rot[last_token_indices],
+            angle_cumsum[last_token_indices],
+            compact_slots,
+            compact_valid_slot,
+            meta.num_nonempty_seqs,
+            num_heads=num_heads,
+            dim_x_aux=dim_x_aux,
+            dim_k_aux=dim_k_aux,
+        )
+        gate_for_norm = None if is_mimo else z_raw
+    else:
+        init_states_compact = gather_active_mamba_states(
+            recurrent_state,
+            compact_safe_slots,
+            valid_init_compact,
+            num_active=meta.num_nonempty_seqs,
+        )
+        init_states_augmented = _augment_initial_states_trapezoidal(
+            init_states_compact,
+            prev_x_seqs,
+            prev_k_seqs,
+            beta,
+            safe_start_tokens,
+            valid_init_compact,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            d_state=d_state,
+            r=r,
+            is_mimo=is_mimo,
+        )
 
-    Y_scan_1tok, new_rec_1tok, decode_tok_indices = _eval_single_token_decode(
-        X_scan,
-        k_scaled,
-        q_rot,
-        adt,
-        init_states_augmented,
-        safe_start_tokens,
-        compact_is_decode,
-        is_mimo=is_mimo,
-    )
-
-    def _pure_decode_branch(_: None) -> tuple[jax.Array, jax.Array]:
-        y_zeros = jnp.zeros(X_scan.shape, dtype=jnp.float32)
-        y_scan_out = y_zeros.at[decode_tok_indices].set(Y_scan_1tok, mode="drop")
-        return y_scan_out, new_rec_1tok
-
-    def _general_ragged_branch(_: None) -> tuple[jax.Array, jax.Array]:
-        return _run_ragged_ssd3_scan(
+        Y_scan_1tok, new_rec_1tok, decode_tok_indices = _eval_single_token_decode(
             X_scan,
             k_scaled,
             q_rot,
             adt,
-            query_start_loc,
-            distribution,
             init_states_augmented,
-            valid_init_compact,
-            compact_ids,
-            meta.compact_valid,
+            safe_start_tokens,
             compact_is_decode,
-            meta.num_nonempty_seqs,
-            Y_scan_1tok,
-            new_rec_1tok,
-            decode_tok_indices,
+            is_mimo=is_mimo,
+        )
+
+        def _pure_decode_branch(_: None) -> tuple[jax.Array, jax.Array]:
+            y_zeros = jnp.zeros(X_scan.shape, dtype=jnp.float32)
+            y_scan_out = y_zeros.at[decode_tok_indices].set(Y_scan_1tok, mode="drop")
+            return y_scan_out, new_rec_1tok
+
+        def _general_ragged_branch(_: None) -> tuple[jax.Array, jax.Array]:
+            return _run_ragged_ssd3_scan(
+                X_scan,
+                k_scaled,
+                q_rot,
+                adt,
+                query_start_loc,
+                distribution,
+                init_states_augmented,
+                valid_init_compact,
+                compact_ids,
+                meta.compact_valid,
+                compact_is_decode,
+                meta.num_nonempty_seqs,
+                Y_scan_1tok,
+                new_rec_1tok,
+                decode_tok_indices,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                chunk_size=effective_chunk_size,
+                r=r,
+                is_mimo=is_mimo,
+                compute_dtype=v.dtype,
+                interpret=interpret,
+            )
+
+        if num_tokens <= 1:
+            Y_scan, new_recurrent_states = _pure_decode_branch(None)
+        else:
+            Y_scan, new_recurrent_states = jax.lax.cond(
+                no_prefill_seqs,
+                _pure_decode_branch,
+                _general_ragged_branch,
+                operand=None,
+            )
+
+        Y_final, gate_for_norm = _apply_mamba3_diag_skip_and_gate(
+            Y_scan,
+            v,
+            X_scan,
+            q_pre,
+            k_pre,
+            gamma,
+            z_raw,
+            j_D,
+            j_mimo_x,
+            j_mimo_o,
+            j_mimo_z,
             num_heads=num_heads,
             head_dim=head_dim,
-            chunk_size=chunk_size,
-            r=r,
             is_mimo=is_mimo,
-            compute_dtype=v.dtype,
-            interpret=interpret,
+            output_dtype=j_projected_states.dtype,
         )
 
-    if num_tokens <= 1:
-        Y_scan, new_recurrent_states = _pure_decode_branch(None)
-    else:
-        Y_scan, new_recurrent_states = jax.lax.cond(
-            no_prefill_seqs, _pure_decode_branch, _general_ragged_branch, operand=None
+        updated_aux_state, updated_recurrent_state = _update_mamba3_states(
+            aux_state,
+            recurrent_state,
+            new_recurrent_states,
+            X_scan,
+            k_rot,
+            angle_cumsum,
+            compact_slots,
+            compact_ids,
+            meta.effective_query_start_loc,
+            compact_valid_slot,
+            meta.num_nonempty_seqs,
+            num_heads=num_heads,
+            dim_x_aux=dim_x_aux,
+            dim_k_aux=dim_k_aux,
         )
-
-    Y_final, gate_for_norm = _apply_mamba3_diag_skip_and_gate(
-        Y_scan,
-        v,
-        X_scan,
-        q_pre,
-        k_pre,
-        gamma,
-        z_raw,
-        j_D,
-        j_mimo_x,
-        j_mimo_o,
-        j_mimo_z,
-        num_heads=num_heads,
-        head_dim=head_dim,
-        is_mimo=is_mimo,
-        output_dtype=j_projected_states.dtype,
-    )
-
-    updated_aux_state, updated_recurrent_state = _update_mamba3_states(
-        aux_state,
-        recurrent_state,
-        new_recurrent_states,
-        X_scan,
-        k_rot,
-        angle_cumsum,
-        compact_slots,
-        compact_ids,
-        meta.effective_query_start_loc,
-        compact_valid_slot,
-        meta.num_nonempty_seqs,
-        num_heads=num_heads,
-        dim_x_aux=dim_x_aux,
-        dim_k_aux=dim_k_aux,
-    )
 
     if apply_rms_norm:
         Y_out = jax_gated_rms_norm(
@@ -866,6 +1529,7 @@ def run_jax_mamba_mixer3(
     A_floor: float = 1e-4,
     rms_norm_eps: float = 1e-5,
     apply_rms_norm: bool = True,
+    ssd_backend: Mamba3SsdBackend | str = Mamba3SsdBackend.HYBRID,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run Mamba-3 mixer over the worker's single-device TPU mesh."""
@@ -882,6 +1546,7 @@ def run_jax_mamba_mixer3(
         A_floor=A_floor,
         rms_norm_eps=rms_norm_eps,
         apply_rms_norm=apply_rms_norm,
+        ssd_backend=ssd_backend,
         interpret=interpret,
     )
     return run_replicated_shard_map(

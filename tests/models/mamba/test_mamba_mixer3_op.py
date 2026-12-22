@@ -41,6 +41,8 @@ from tests.models.mamba.mamba_test_utils import (
     make_mock_mesh,
     passthrough_jax_op,
 )
+from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.ssd_scan import TPU_SSD3_BLOCK_LEN
 from vllm_torchtpu.models.mamba.adapter.mamba_mixer3_op import (
     VllmMambaMixer3,
 )
@@ -50,7 +52,10 @@ from vllm_torchtpu.models.mamba.layers.mamba_mixer3 import (
     mamba3_state_dtype,
 )
 from vllm_torchtpu.models.mamba.ops.mamba_mixer3 import (
+    Mamba3SsdBackend,
     _discretize_and_apply_rope,
+    _wrap_2pi,
+    run_jax_mamba_mixer3_local,
 )
 from vllm_torchtpu.models.mamba.ops.mamba_utils import TPU_SSD_BLOCK_LEN
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -1762,6 +1767,64 @@ class TestVllmMambaMixer3:
             atol=1e-5,
         )
 
+    def test_wrap_2pi_float32_boundary_inputs(self) -> None:
+        """_wrap_2pi keeps all finite float32 boundary inputs strictly in [0, 2*pi)."""
+        two_pi_f32 = np.float32(2.0 * np.pi)
+        ks = np.arange(-20000, 20001, dtype=np.int64)
+        exact_multiples = (ks.astype(np.float64) * (2.0 * np.pi)).astype(np.float32)
+        below_multiples = np.nextafter(exact_multiples, np.float32(-np.inf))
+        above_multiples = np.nextafter(exact_multiples, np.float32(np.inf))
+        f32_max = np.finfo(np.float32).max
+        specials = np.array(
+            [
+                0.0,
+                -0.0,
+                1e-38,
+                -1e-38,
+                1e-10,
+                -1e-10,
+                1e-7,
+                -1e-7,
+                219.91148376464844,
+                -56.54867172241211,
+                1e5,
+                -1e5,
+                1e7,
+                -1e7,
+                1e10,
+                -1e10,
+                1e20,
+                -1e20,
+                f32_max,
+                -f32_max,
+            ],
+            dtype=np.float32,
+        )
+        all_inputs = np.concatenate(
+            [exact_multiples, below_multiples, above_multiples, specials]
+        )
+        wrapped = np.asarray(jax.jit(_wrap_2pi)(jnp.asarray(all_inputs)))
+
+        assert wrapped.dtype == np.float32
+        assert bool(np.isfinite(wrapped).all())
+        assert bool(np.all(wrapped >= np.float32(0.0)))
+        assert bool(np.all(wrapped < two_pi_f32))
+        assert not bool(np.any(np.signbit(wrapped)))
+
+        # Verify reported regression points specifically map near 2*pi, not < 0.
+        reported = np.asarray(
+            jax.jit(_wrap_2pi)(
+                jnp.array([219.91148376464844, -56.54867172241211], dtype=jnp.float32)
+            )
+        )
+        assert bool(np.all((reported > 6.28) & (reported < two_pi_f32)))
+
+        # NaN must propagate rather than silently clamping to 0.
+        nan_out = np.asarray(
+            jax.jit(_wrap_2pi)(jnp.array([jnp.nan], dtype=jnp.float32))
+        )
+        assert bool(np.isnan(nan_out[0]))
+
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("is_mimo", [False, True])
@@ -1847,3 +1910,1199 @@ def test_vllm_mamba_mixer3_torch_compile_tpu(dist_ctx, monkeypatch, is_mimo: boo
     assert out_compiled.shape == (16, 64) and out_compiled.dtype == torch.bfloat16
     assert not torch.isnan(out_compiled).any()
     torch.testing.assert_close(out_compiled, out_eager, rtol=1e-2, atol=1e-2)
+
+
+class TestMamba3FusedBackendIntegration:
+    def test_ssd_backend_env_validation(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("TPU_MAMBA3_SSD_BACKEND", raising=False)
+        assert envs.environment_variables["TPU_MAMBA3_SSD_BACKEND"]() == "hybrid"
+
+        for raw, expected in (
+            ("fused", "fused"),
+            ("FUSED", "fused"),
+            ("Hybrid", "hybrid"),
+        ):
+            monkeypatch.setenv("TPU_MAMBA3_SSD_BACKEND", raw)
+            assert (
+                Mamba3SsdBackend(
+                    envs.environment_variables["TPU_MAMBA3_SSD_BACKEND"]().lower()
+                ).value
+                == expected
+            )
+
+        monkeypatch.setenv("TPU_MAMBA3_SSD_BACKEND", "invalid_backend")
+        with pytest.raises(ValueError, match="TPU_MAMBA3_SSD_BACKEND"):
+            envs.environment_variables["TPU_MAMBA3_SSD_BACKEND"]()
+
+    def test_build_mamba_op_routes_fused_and_hybrid_backends(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layer_siso = _mamba3_layer("model.layers.0.mixer")
+        layer_mimo = _mamba3_layer("model.layers.1.mixer", is_mimo=True)
+        shared_mesh = make_mock_mesh()
+
+        with (
+            set_vllm_model_wrapper_context(
+                mesh=shared_mesh, vllm_config=make_mamba_vllm_config()
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils.pallas.jax_op",
+                return_value=MagicMock(),
+            ) as mock_jax_op,
+        ):
+            monkeypatch.setenv("TPU_MAMBA3_SSD_BACKEND", "hybrid")
+            layer_siso._build_mamba_op()
+
+            monkeypatch.setenv("TPU_MAMBA3_SSD_BACKEND", "fused")
+            layer_siso._build_mamba_op()
+            layer_mimo._build_mamba_op()
+
+        assert mock_jax_op.call_count == 3
+        hyb_kw = mock_jax_op.call_args_list[0].args[1].keywords
+        fused_siso_kw = mock_jax_op.call_args_list[1].args[1].keywords
+        fused_mimo_kw = mock_jax_op.call_args_list[2].args[1].keywords
+
+        assert hyb_kw["ssd_backend"] is Mamba3SsdBackend.HYBRID
+        assert hyb_kw["chunk_size"] == TPU_SSD_BLOCK_LEN
+        assert fused_siso_kw["ssd_backend"] is Mamba3SsdBackend.FUSED
+        assert fused_siso_kw["chunk_size"] == TPU_SSD3_BLOCK_LEN
+        assert fused_mimo_kw["ssd_backend"] is Mamba3SsdBackend.FUSED
+        assert fused_mimo_kw["chunk_size"] == TPU_SSD3_BLOCK_LEN // 4
+
+    def test_build_mamba_op_invalid_mimo_rank_raises_directly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Non-divisible mimo_rank raises ValueError directly for both backends."""
+        layer_bad = _mamba3_layer("model.layers.2.mixer", is_mimo=True, mimo_rank=3)
+        shared_mesh = make_mock_mesh()
+        with (
+            set_vllm_model_wrapper_context(
+                mesh=shared_mesh, vllm_config=make_mamba_vllm_config()
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils.pallas.jax_op",
+                return_value=MagicMock(),
+            ),
+        ):
+            monkeypatch.setenv("TPU_MAMBA3_SSD_BACKEND", "fused")
+            with pytest.raises(ValueError, match="TPU_SSD3_BLOCK_LEN"):
+                layer_bad._build_mamba_op()
+
+            monkeypatch.setenv("TPU_MAMBA3_SSD_BACKEND", "hybrid")
+            with pytest.raises(ValueError, match="TPU_SSD_BLOCK_LEN"):
+                layer_bad._build_mamba_op()
+
+    @pytest.mark.parametrize(
+        ("is_mimo", "mimo_rank"), [(False, 1), (True, 1), (True, 4)]
+    )
+    def test_fused_backend_cross_request_isolation_on_overflow_and_nan(
+        self, is_mimo: bool, mimo_rank: int
+    ) -> None:
+        """Large finite overflow, Inf, or NaN in Seq 1 must not poison Seq 0."""
+        mesh = jax_cpu_mesh()
+        num_heads, head_dim, n_groups, d_state = 4, 8, 2, 8
+        r = mimo_rank if is_mimo else 1
+        num_rope_angles = d_state // 4 if is_mimo else d_state // 2
+        chunk_size = 16
+        d_inner = num_heads * head_dim
+        aux_dim = r * (head_dim + d_state) + num_rope_angles
+        total_proj_dim = (
+            2 * d_inner + 2 * r * n_groups * d_state + 3 * num_heads + num_rope_angles
+        )
+
+        proj_base = (
+            jax.random.normal(
+                jax.random.key(901 + int(is_mimo) + mimo_rank),
+                (8, total_proj_dim),
+                dtype=jnp.float32,
+            )
+            * 0.2
+        )
+        B_nw = jnp.ones((d_state,), dtype=jnp.float32)
+        C_nw = jnp.ones((d_state,), dtype=jnp.float32)
+        bc_shape = (num_heads, r, d_state) if is_mimo else (num_heads, d_state)
+        B_b = jnp.zeros(bc_shape, dtype=jnp.float32)
+        C_b = jnp.zeros(bc_shape, dtype=jnp.float32)
+        D = jnp.ones((num_heads,), dtype=jnp.float32) * 0.5
+        dt_b = jnp.zeros((num_heads,), dtype=jnp.float32)
+        norm_w = jnp.ones((d_inner,), dtype=jnp.float32)
+        mx = (
+            jnp.full((num_heads, r, head_dim), 10.0, dtype=jnp.float32)
+            if is_mimo
+            else None
+        )
+        mo = (
+            jnp.ones((num_heads, r, head_dim), dtype=jnp.float32) * 0.2
+            if is_mimo
+            else None
+        )
+        mz = (
+            jnp.ones((num_heads, r, head_dim), dtype=jnp.float32) * 0.2
+            if is_mimo
+            else None
+        )
+        aux0 = jnp.zeros((4, num_heads, aux_dim), dtype=jnp.float32)
+        rec0 = jnp.zeros((4, num_heads, head_dim, d_state), dtype=jnp.float32)
+        qsl = jnp.array([0, 2, 4], dtype=jnp.int32)
+        dist = jnp.array([0, 2, 2], dtype=jnp.int32)
+        slens = jnp.array([2, 2], dtype=jnp.int32)
+        slots = jnp.array([0, 1], dtype=jnp.int32)
+
+        for bad_val in (2.0e38, jnp.inf, jnp.nan):
+            proj_bad = proj_base.at[2:4, d_inner : 2 * d_inner].set(bad_val)
+            common = (
+                proj_bad,
+                aux0,
+                rec0,
+                B_nw,
+                C_nw,
+                B_b,
+                C_b,
+                D,
+                dt_b,
+                norm_w,
+                mx,
+                mo,
+                mz,
+                slots,
+                qsl,
+                dist,
+                slens,
+            )
+            kw = dict(
+                mesh=mesh,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                n_groups=n_groups,
+                d_state=d_state,
+                num_rope_angles=num_rope_angles,
+                chunk_size=chunk_size,
+                is_mimo=is_mimo,
+                mimo_rank=r,
+                interpret=True,
+            )
+            _, rec_h, y_h = jit_run_jax_mamba_mixer3(
+                *common, ssd_backend=Mamba3SsdBackend.HYBRID, **kw
+            )
+            _, rec_f, y_f = jit_run_jax_mamba_mixer3(
+                *common, ssd_backend=Mamba3SsdBackend.FUSED, **kw
+            )
+            assert bool(jnp.isfinite(y_h[:2]).all())
+            assert bool(jnp.isfinite(rec_h[0]).all())
+            assert bool(jnp.isfinite(y_f[:2]).all())
+            assert bool(jnp.isfinite(rec_f[0]).all())
+            np.testing.assert_allclose(
+                np.asarray(y_f[:2]), np.asarray(y_h[:2]), rtol=1e-4, atol=1e-4
+            )
+            np.testing.assert_allclose(
+                np.asarray(rec_f[0]), np.asarray(rec_h[0]), rtol=1e-4, atol=1e-4
+            )
+
+    def test_fused_backend_oversized_query_start_loc_matches_hybrid(self) -> None:
+        """Oversized query_start_loc (> seq_lens.shape[0] + 1) must match HYBRID."""
+        mesh = jax_cpu_mesh()
+        num_heads, head_dim, n_groups, d_state, chunk_size = 4, 8, 2, 8, 8
+        num_rope_angles = d_state // 2
+        d_inner = num_heads * head_dim
+        aux_dim = head_dim + d_state + num_rope_angles
+        total_proj_dim = (
+            2 * d_inner + 2 * n_groups * d_state + 3 * num_heads + num_rope_angles
+        )
+        proj = jax.random.normal(jax.random.key(505), (16, total_proj_dim)) * 0.2
+        B_nw = jnp.ones((d_state,))
+        C_nw = jnp.ones((d_state,))
+        B_b = jnp.zeros((num_heads, d_state))
+        C_b = jnp.zeros((num_heads, d_state))
+        D = jnp.ones((num_heads,)) * 0.5
+        dt_b = jnp.zeros((num_heads,))
+        norm_w = jnp.ones((d_inner,))
+        aux0 = jnp.zeros((6, num_heads, aux_dim))
+        rec0 = jnp.zeros((6, num_heads, head_dim, d_state))
+        # max_reqs = 2, while query_start_loc has 5 entries and distribution[2] = 4.
+        qsl = jnp.array([0, 3, 6, 9, 12], dtype=jnp.int32)
+        slens = jnp.array([3, 3], dtype=jnp.int32)
+        slots = jnp.array([0, 1], dtype=jnp.int32)
+        dist = jnp.array([0, 4, 4], dtype=jnp.int32)
+
+        common = (
+            proj,
+            aux0,
+            rec0,
+            B_nw,
+            C_nw,
+            B_b,
+            C_b,
+            D,
+            dt_b,
+            norm_w,
+            None,
+            None,
+            None,
+            slots,
+            qsl,
+            dist,
+            slens,
+        )
+        kw = dict(
+            mesh=mesh,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            n_groups=n_groups,
+            d_state=d_state,
+            num_rope_angles=num_rope_angles,
+            chunk_size=chunk_size,
+            is_mimo=False,
+            mimo_rank=1,
+            interpret=True,
+        )
+        aux_h, rec_h, y_h = jit_run_jax_mamba_mixer3(
+            *common, ssd_backend=Mamba3SsdBackend.HYBRID, **kw
+        )
+        aux_f, rec_f, y_f = jit_run_jax_mamba_mixer3(
+            *common, ssd_backend=Mamba3SsdBackend.FUSED, **kw
+        )
+        np.testing.assert_allclose(
+            np.asarray(y_f[:6]), np.asarray(y_h[:6]), rtol=1e-4, atol=1e-4
+        )
+        np.testing.assert_allclose(
+            np.asarray(rec_f), np.asarray(rec_h), rtol=1e-4, atol=1e-4
+        )
+        np.testing.assert_allclose(
+            np.asarray(aux_f), np.asarray(aux_h), rtol=1e-4, atol=1e-4
+        )
+
+    @pytest.mark.parametrize(
+        ("is_mimo", "mimo_rank"), [(False, 1), (True, 1), (True, 4)]
+    )
+    @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+    def test_fused_backend_matches_hybrid_and_oracle_on_mixed_batch(
+        self, is_mimo: bool, mimo_rank: int, dtype
+    ) -> None:
+        mesh = jax_cpu_mesh()
+        num_heads, head_dim, n_groups, d_state = 4, 8, 2, 8
+        r = mimo_rank if is_mimo else 1
+        num_rope_angles = d_state // 4 if is_mimo else d_state // 2
+        chunk_size = 8
+        d_inner = num_heads * head_dim
+        aux_dim = r * (head_dim + d_state) + num_rope_angles
+        total_proj_dim = (
+            2 * d_inner + 2 * r * n_groups * d_state + 3 * num_heads + num_rope_angles
+        )
+
+        # Mixed batch: fresh prefill (5), carried decode (1), continuation prefill (7),
+        # inactive (-1) slot, plus 3 trailing padded tokens.
+        query_start_loc = np.array([0, 5, 6, 13, 13], dtype=np.int32)
+        seq_lens = np.array([5, 9, 12, 0], dtype=np.int32)
+        state_indices = np.array([2, 0, 4, -1], dtype=np.int32)
+        distribution = np.array([1, 3, 3], dtype=np.int32)
+        num_tokens, num_slots = 16, 6
+
+        rng = jax.random.key(7331 + int(is_mimo) + mimo_rank)
+        ks = jax.random.split(rng, 13)
+        proj = (jax.random.normal(ks[0], (num_tokens, total_proj_dim)) * 0.5).astype(
+            dtype
+        )
+        B_norm_w = jax.random.uniform(ks[1], (d_state,), minval=0.6, maxval=1.4).astype(
+            dtype
+        )
+        C_norm_w = jax.random.uniform(ks[2], (d_state,), minval=0.6, maxval=1.4).astype(
+            dtype
+        )
+        bc_shape = (num_heads, r, d_state) if is_mimo else (num_heads, d_state)
+        B_bias = (jax.random.normal(ks[3], bc_shape) * 0.1).astype(dtype)
+        C_bias = (jax.random.normal(ks[4], bc_shape) * 0.1).astype(dtype)
+        D = jax.random.normal(ks[5], (num_heads,)) * 0.5
+        dt_bias = jax.random.normal(ks[6], (num_heads,)) * 0.1
+        norm_w = jax.random.uniform(ks[7], (d_inner,), minval=0.7, maxval=1.3).astype(
+            dtype
+        )
+        psi = (
+            (jax.random.normal(ks[8], (num_heads, r, head_dim)) * 0.3).astype(dtype)
+            if is_mimo
+            else None
+        )
+        phi = (
+            (jax.random.normal(ks[9], (num_heads, r, head_dim)) * 0.3).astype(dtype)
+            if is_mimo
+            else None
+        )
+        zeta = (
+            (jax.random.normal(ks[10], (num_heads, r, head_dim)) * 0.5).astype(dtype)
+            if is_mimo
+            else None
+        )
+        aux_init = jax.random.normal(ks[11], (num_slots, num_heads, aux_dim)) * 0.2
+        rec_init = (
+            jax.random.normal(ks[12], (num_slots, num_heads, head_dim, d_state)) * 0.2
+        )
+
+        common_args = (
+            proj,
+            aux_init,
+            rec_init,
+            B_norm_w,
+            C_norm_w,
+            B_bias,
+            C_bias,
+            D,
+            dt_bias,
+            norm_w,
+            psi,
+            phi,
+            zeta,
+            jnp.asarray(state_indices),
+            jnp.asarray(query_start_loc),
+            jnp.asarray(distribution),
+            jnp.asarray(seq_lens),
+        )
+        common_kw = dict(
+            mesh=mesh,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            n_groups=n_groups,
+            d_state=d_state,
+            num_rope_angles=num_rope_angles,
+            chunk_size=chunk_size,
+            is_mimo=is_mimo,
+            mimo_rank=r,
+            apply_rms_norm=True,
+            interpret=True,
+        )
+        aux_hyb, rec_hyb, y_hyb = jit_run_jax_mamba_mixer3(
+            *common_args, ssd_backend=Mamba3SsdBackend.HYBRID, **common_kw
+        )
+        aux_fus, rec_fus, y_fus = jit_run_jax_mamba_mixer3(
+            *common_args, ssd_backend=Mamba3SsdBackend.FUSED, **common_kw
+        )
+        assert y_fus.dtype == dtype
+        y_tol = 8e-2 if dtype == jnp.bfloat16 else 1e-4
+        state_tol = 2e-2 if dtype == jnp.bfloat16 else 1e-4
+        np.testing.assert_allclose(
+            np.asarray(y_fus[:13].astype(jnp.float32)),
+            np.asarray(y_hyb[:13].astype(jnp.float32)),
+            rtol=y_tol,
+            atol=y_tol,
+        )
+        np.testing.assert_allclose(
+            np.asarray(rec_fus), np.asarray(rec_hyb), rtol=state_tol, atol=state_tol
+        )
+        np.testing.assert_allclose(
+            np.asarray(aux_fus), np.asarray(aux_hyb), rtol=state_tol, atol=state_tol
+        )
+        if dtype == jnp.float32:
+            aux_ref, rec_ref, y_ref = eval_mamba3_mixer_step_reference(
+                np.asarray(proj),
+                np.asarray(aux_init),
+                np.asarray(rec_init),
+                np.asarray(B_norm_w),
+                np.asarray(C_norm_w),
+                np.asarray(B_bias),
+                np.asarray(C_bias),
+                np.asarray(D),
+                np.asarray(dt_bias),
+                np.asarray(norm_w),
+                None if psi is None else np.asarray(psi),
+                None if phi is None else np.asarray(phi),
+                None if zeta is None else np.asarray(zeta),
+                state_indices,
+                query_start_loc,
+                distribution,
+                seq_lens,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                n_groups=n_groups,
+                d_state=d_state,
+                num_rope_angles=num_rope_angles,
+                is_mimo=is_mimo,
+                mimo_rank=r,
+                apply_rms_norm=True,
+            )
+            np.testing.assert_allclose(
+                np.asarray(y_fus[:13]), y_ref[:13], rtol=1e-4, atol=1e-4
+            )
+            np.testing.assert_allclose(
+                np.asarray(rec_fus), rec_ref, rtol=1e-4, atol=1e-4
+            )
+            np.testing.assert_allclose(
+                np.asarray(aux_fus), aux_ref, rtol=1e-4, atol=1e-4
+            )
+
+    @pytest.mark.parametrize(
+        ("is_mimo", "mimo_rank"), [(False, 1), (True, 1), (True, 4)]
+    )
+    def test_fused_backend_pure_decode_and_prefill_continuity(
+        self, is_mimo: bool, mimo_rank: int
+    ) -> None:
+        mesh = jax_cpu_mesh()
+        total_len, prefill_len = 10, 6
+        num_heads, head_dim, n_groups, d_state = 4, 8, 1, 8
+        r = mimo_rank if is_mimo else 1
+        num_rope_angles = d_state // 4 if is_mimo else d_state // 2
+        chunk_size = 8
+        d_inner = num_heads * head_dim
+        aux_dim = r * (head_dim + d_state) + num_rope_angles
+        total_proj_dim = (
+            2 * d_inner + 2 * r * n_groups * d_state + 3 * num_heads + num_rope_angles
+        )
+
+        rng = jax.random.key(628 + int(is_mimo) + mimo_rank)
+        ks = jax.random.split(rng, 10)
+        proj_all = jax.random.normal(ks[0], (total_len, total_proj_dim)) * 0.4
+        B_norm_w = jax.random.uniform(ks[1], (d_state,), minval=0.5, maxval=1.5)
+        C_norm_w = jax.random.uniform(ks[2], (d_state,), minval=0.5, maxval=1.5)
+        bc_shape = (num_heads, r, d_state) if is_mimo else (num_heads, d_state)
+        B_bias = jax.random.normal(ks[3], bc_shape) * 0.1
+        C_bias = jax.random.normal(ks[4], bc_shape) * 0.1
+        D = jax.random.normal(ks[5], (num_heads,))
+        dt_bias = jax.random.normal(ks[6], (num_heads,)) * 0.1
+        psi = (
+            jax.random.normal(ks[7], (num_heads, r, head_dim)) * 0.25
+            if is_mimo
+            else None
+        )
+        phi = (
+            jax.random.normal(ks[8], (num_heads, r, head_dim)) * 0.25
+            if is_mimo
+            else None
+        )
+        zeta = jax.random.normal(ks[9], (num_heads, r, head_dim)) if is_mimo else None
+
+        kw = dict(
+            mesh=mesh,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            n_groups=n_groups,
+            d_state=d_state,
+            num_rope_angles=num_rope_angles,
+            chunk_size=chunk_size,
+            is_mimo=is_mimo,
+            mimo_rank=r,
+            apply_rms_norm=False,
+            ssd_backend=Mamba3SsdBackend.FUSED,
+            interpret=True,
+        )
+        aux_c, rec_c, y_contig = jit_run_jax_mamba_mixer3(
+            proj_all,
+            jnp.zeros((2, num_heads, aux_dim), dtype=jnp.float32),
+            jnp.zeros((2, num_heads, head_dim, d_state), dtype=jnp.float32),
+            B_norm_w,
+            C_norm_w,
+            B_bias,
+            C_bias,
+            D,
+            dt_bias,
+            None,
+            psi,
+            phi,
+            zeta,
+            jnp.array([0], dtype=jnp.int32),
+            jnp.array([0, total_len], dtype=jnp.int32),
+            jnp.array([0, 1, 1], dtype=jnp.int32),
+            jnp.array([total_len], dtype=jnp.int32),
+            **kw,
+        )
+        aux_s, rec_s, y_pre = jit_run_jax_mamba_mixer3(
+            proj_all[:prefill_len],
+            jnp.zeros((2, num_heads, aux_dim), dtype=jnp.float32),
+            jnp.zeros((2, num_heads, head_dim, d_state), dtype=jnp.float32),
+            B_norm_w,
+            C_norm_w,
+            B_bias,
+            C_bias,
+            D,
+            dt_bias,
+            None,
+            psi,
+            phi,
+            zeta,
+            jnp.array([0], dtype=jnp.int32),
+            jnp.array([0, prefill_len], dtype=jnp.int32),
+            jnp.array([0, 1, 1], dtype=jnp.int32),
+            jnp.array([prefill_len], dtype=jnp.int32),
+            **kw,
+        )
+        y_decs = []
+        for idx in range(prefill_len, total_len):
+            aux_s, rec_s, yd = jit_run_jax_mamba_mixer3(
+                proj_all[idx : idx + 1],
+                aux_s,
+                rec_s,
+                B_norm_w,
+                C_norm_w,
+                B_bias,
+                C_bias,
+                D,
+                dt_bias,
+                None,
+                psi,
+                phi,
+                zeta,
+                jnp.array([0], dtype=jnp.int32),
+                jnp.array([0, 1], dtype=jnp.int32),
+                jnp.array([1, 1, 1], dtype=jnp.int32),
+                jnp.array([idx + 1], dtype=jnp.int32),
+                **kw,
+            )
+            y_decs.append(yd)
+        y_split = jnp.concatenate([y_pre, *y_decs], axis=0)
+        np.testing.assert_allclose(y_split, y_contig, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(rec_s[0], rec_c[0], rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(aux_s[0], aux_c[0], rtol=1e-4, atol=1e-4)
+
+    def test_fused_backend_falls_back_to_hybrid_when_shape_unsupported(self) -> None:
+        """Unsupported TPU shapes log warning_once and lower to hybrid SSD scan."""
+        from jax import export
+
+        class _FakeTpuDevice:
+            def __init__(self, device_kind: str):
+                self.device_kind = device_kind
+                self.platform = "tpu"
+                self.num_cores = 1
+
+        mesh_v6e = jax.sharding.AbstractMesh(
+            (1,), ("x",), abstract_device=_FakeTpuDevice("TPU v6 lite")
+        )
+        num_heads, head_dim, n_groups, d_state = 8, 16, 1, 64  # d_state=64 % 128 != 0
+        num_rope_angles = d_state // 2
+        d_inner = num_heads * head_dim
+        aux_dim = head_dim + d_state + num_rope_angles
+        total_proj_dim = (
+            2 * d_inner + 2 * n_groups * d_state + 3 * num_heads + num_rope_angles
+        )
+
+        def _fn(*args):
+            return run_jax_mamba_mixer3_local(
+                *args,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                n_groups=n_groups,
+                d_state=d_state,
+                num_rope_angles=num_rope_angles,
+                chunk_size=TPU_SSD3_BLOCK_LEN,
+                is_mimo=False,
+                mimo_rank=1,
+                apply_rms_norm=False,
+                ssd_backend=Mamba3SsdBackend.FUSED,
+                interpret=False,
+            )
+
+        with (
+            jax.sharding.use_abstract_mesh(mesh_v6e),
+            patch(
+                "vllm_torchtpu.models.mamba.ops.mamba_mixer3.logger.warning_once"
+            ) as mock_warn,
+        ):
+            exported = export.export(jax.jit(_fn), platforms=("tpu",))(
+                jax.ShapeDtypeStruct((16, total_proj_dim), jnp.bfloat16),
+                jax.ShapeDtypeStruct((4, num_heads, aux_dim), jnp.float32),
+                jax.ShapeDtypeStruct((4, num_heads, head_dim, d_state), jnp.float32),
+                jax.ShapeDtypeStruct((d_state,), jnp.bfloat16),
+                jax.ShapeDtypeStruct((d_state,), jnp.bfloat16),
+                jax.ShapeDtypeStruct((num_heads, d_state), jnp.bfloat16),
+                jax.ShapeDtypeStruct((num_heads, d_state), jnp.bfloat16),
+                jax.ShapeDtypeStruct((num_heads,), jnp.float32),
+                jax.ShapeDtypeStruct((num_heads,), jnp.float32),
+                None,
+                None,
+                None,
+                None,
+                jax.ShapeDtypeStruct((4,), jnp.int32),
+                jax.ShapeDtypeStruct((5,), jnp.int32),
+                jax.ShapeDtypeStruct((3,), jnp.int32),
+                jax.ShapeDtypeStruct((4,), jnp.int32),
+            )
+        mock_warn.assert_called_once()
+        mlir = exported.mlir_module()
+        assert "ssd_chunk_state_pallas" in mlir
+        assert "ssd3_fused_ragged_prefill_pallas" not in mlir
+
+    def test_fused_backend_falls_back_to_hybrid_when_dtype_unsupported(self) -> None:
+        """Unsupported TPU dtypes (float16) log warning_once and lower to hybrid."""
+        from jax import export
+
+        class _FakeTpuDevice:
+            def __init__(self, device_kind: str):
+                self.device_kind = device_kind
+                self.platform = "tpu"
+                self.num_cores = 1
+
+        mesh_v6e = jax.sharding.AbstractMesh(
+            (1,), ("x",), abstract_device=_FakeTpuDevice("TPU v6 lite")
+        )
+        num_heads, head_dim, n_groups, d_state = 8, 16, 1, 128
+        num_rope_angles = d_state // 2
+        d_inner = num_heads * head_dim
+        aux_dim = head_dim + d_state + num_rope_angles
+        total_proj_dim = (
+            2 * d_inner + 2 * n_groups * d_state + 3 * num_heads + num_rope_angles
+        )
+
+        def _fn(*args):
+            return run_jax_mamba_mixer3_local(
+                *args,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                n_groups=n_groups,
+                d_state=d_state,
+                num_rope_angles=num_rope_angles,
+                chunk_size=TPU_SSD3_BLOCK_LEN,
+                is_mimo=False,
+                mimo_rank=1,
+                apply_rms_norm=False,
+                ssd_backend=Mamba3SsdBackend.FUSED,
+                interpret=False,
+            )
+
+        with (
+            jax.sharding.use_abstract_mesh(mesh_v6e),
+            patch(
+                "vllm_torchtpu.models.mamba.ops.mamba_mixer3.logger.warning_once"
+            ) as mock_warn,
+        ):
+            exported = export.export(jax.jit(_fn), platforms=("tpu",))(
+                jax.ShapeDtypeStruct((16, total_proj_dim), jnp.float16),
+                jax.ShapeDtypeStruct((4, num_heads, aux_dim), jnp.float32),
+                jax.ShapeDtypeStruct((4, num_heads, head_dim, d_state), jnp.float32),
+                jax.ShapeDtypeStruct((d_state,), jnp.float16),
+                jax.ShapeDtypeStruct((d_state,), jnp.float16),
+                jax.ShapeDtypeStruct((num_heads, d_state), jnp.float16),
+                jax.ShapeDtypeStruct((num_heads, d_state), jnp.float16),
+                jax.ShapeDtypeStruct((num_heads,), jnp.float32),
+                jax.ShapeDtypeStruct((num_heads,), jnp.float32),
+                None,
+                None,
+                None,
+                None,
+                jax.ShapeDtypeStruct((4,), jnp.int32),
+                jax.ShapeDtypeStruct((5,), jnp.int32),
+                jax.ShapeDtypeStruct((3,), jnp.int32),
+                jax.ShapeDtypeStruct((4,), jnp.int32),
+            )
+        mock_warn.assert_called_once()
+        mlir = exported.mlir_module()
+        assert "ssd3_fused_ragged_prefill_pallas" not in mlir
+        assert "ssd3_decode_inplace_pallas" not in mlir
+
+    def test_fused_backend_falls_back_to_hybrid_when_vmem_exceeded(self) -> None:
+        """VMEM-exceeding shapes log warning_once and fall back to hybrid."""
+        from jax import export
+
+        class _FakeTpuDevice:
+            def __init__(self, device_kind: str):
+                self.device_kind = device_kind
+                self.platform = "tpu"
+                self.num_cores = 1
+
+        mesh_v6e = jax.sharding.AbstractMesh(
+            (1,), ("x",), abstract_device=_FakeTpuDevice("TPU v6 lite")
+        )
+        num_heads, head_dim, n_groups, d_state = 1, 128, 1, 1024
+        chunk_size = 2048  # (L, L) = (2048, 2048) exceeds 128 MiB scoped VMEM
+        num_rope_angles = d_state // 2
+        d_inner = num_heads * head_dim
+        aux_dim = head_dim + d_state + num_rope_angles
+        total_proj_dim = (
+            2 * d_inner + 2 * n_groups * d_state + 3 * num_heads + num_rope_angles
+        )
+
+        def _fn(*args):
+            return run_jax_mamba_mixer3_local(
+                *args,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                n_groups=n_groups,
+                d_state=d_state,
+                num_rope_angles=num_rope_angles,
+                chunk_size=chunk_size,
+                is_mimo=False,
+                mimo_rank=1,
+                apply_rms_norm=False,
+                ssd_backend=Mamba3SsdBackend.FUSED,
+                interpret=False,
+            )
+
+        with (
+            jax.sharding.use_abstract_mesh(mesh_v6e),
+            patch(
+                "vllm_torchtpu.models.mamba.ops.mamba_mixer3.logger.warning_once"
+            ) as mock_warn,
+        ):
+            exported = export.export(jax.jit(_fn), platforms=("tpu",))(
+                jax.ShapeDtypeStruct((16, total_proj_dim), jnp.bfloat16),
+                jax.ShapeDtypeStruct((4, num_heads, aux_dim), jnp.float32),
+                jax.ShapeDtypeStruct((4, num_heads, head_dim, d_state), jnp.bfloat16),
+                jax.ShapeDtypeStruct((d_state,), jnp.bfloat16),
+                jax.ShapeDtypeStruct((d_state,), jnp.bfloat16),
+                jax.ShapeDtypeStruct((num_heads, d_state), jnp.bfloat16),
+                jax.ShapeDtypeStruct((num_heads, d_state), jnp.bfloat16),
+                jax.ShapeDtypeStruct((num_heads,), jnp.float32),
+                jax.ShapeDtypeStruct((num_heads,), jnp.float32),
+                None,
+                None,
+                None,
+                None,
+                jax.ShapeDtypeStruct((4,), jnp.int32),
+                jax.ShapeDtypeStruct((5,), jnp.int32),
+                jax.ShapeDtypeStruct((3,), jnp.int32),
+                jax.ShapeDtypeStruct((4,), jnp.int32),
+            )
+        mock_warn.assert_called_once()
+        mlir = exported.mlir_module()
+        assert "ssd3_fused_ragged_prefill_pallas" not in mlir
+        assert "ssd3_decode_inplace_pallas" not in mlir
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(("is_mimo", "mimo_rank"), [(False, 1), (True, 1), (True, 4)])
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+def test_mamba_mixer3_fused_vs_hybrid_parity_tpu(
+    is_mimo: bool, mimo_rank: int, dtype
+) -> None:
+    """Verify fused Pallas backend matches stock hybrid backend on TPU hardware."""
+    mesh = jax_cpu_mesh()
+    num_heads, head_dim, n_groups, d_state = 8, 16, 2, 128
+    r = mimo_rank if is_mimo else 1
+    num_rope_angles = d_state // 4 if is_mimo else d_state // 2
+    d_inner = num_heads * head_dim
+    aux_dim = r * (head_dim + d_state) + num_rope_angles
+    total_proj_dim = (
+        2 * d_inner + 2 * r * n_groups * d_state + 3 * num_heads + num_rope_angles
+    )
+
+    num_tokens, num_slots = 48, 8
+    query_start_loc = jnp.array([0, 1, 20, 21, 44, 44], dtype=jnp.int32)
+    seq_lens = jnp.array([12, 20, 5, 30, 0], dtype=jnp.int32)
+    state_indices = jnp.array([1, 2, 4, 5, -1], dtype=jnp.int32)
+    distribution = jnp.array([2, 4, 4], dtype=jnp.int32)
+
+    rng = jax.random.key(42424 + int(is_mimo) + mimo_rank)
+    ks = jax.random.split(rng, 13)
+    proj = (jax.random.normal(ks[0], (num_tokens, total_proj_dim)) * 0.3).astype(dtype)
+    B_norm_w = jax.random.uniform(ks[1], (d_state,), minval=0.6, maxval=1.4).astype(
+        dtype
+    )
+    C_norm_w = jax.random.uniform(ks[2], (d_state,), minval=0.6, maxval=1.4).astype(
+        dtype
+    )
+    bc_shape = (num_heads, r, d_state) if is_mimo else (num_heads, d_state)
+    B_bias = (jax.random.normal(ks[3], bc_shape) * 0.1).astype(dtype)
+    C_bias = (jax.random.normal(ks[4], bc_shape) * 0.1).astype(dtype)
+    D = jax.random.normal(ks[5], (num_heads,)) * 0.5
+    dt_bias = jax.random.normal(ks[6], (num_heads,)) * 0.1
+    norm_w = jax.random.uniform(ks[7], (d_inner,), minval=0.7, maxval=1.3).astype(dtype)
+    psi = (
+        (jax.random.normal(ks[8], (num_heads, r, head_dim)) * 0.3).astype(dtype)
+        if is_mimo
+        else None
+    )
+    phi = (
+        (jax.random.normal(ks[9], (num_heads, r, head_dim)) * 0.3).astype(dtype)
+        if is_mimo
+        else None
+    )
+    zeta = (
+        (jax.random.normal(ks[10], (num_heads, r, head_dim)) * 0.5).astype(dtype)
+        if is_mimo
+        else None
+    )
+    aux_init = jax.random.normal(ks[11], (num_slots, num_heads, aux_dim)) * 0.2
+    rec_init = (
+        jax.random.normal(ks[12], (num_slots, num_heads, head_dim, d_state)) * 0.2
+    )
+
+    args = (
+        proj,
+        aux_init,
+        rec_init,
+        B_norm_w,
+        C_norm_w,
+        B_bias,
+        C_bias,
+        D,
+        dt_bias,
+        norm_w,
+        psi,
+        phi,
+        zeta,
+        state_indices,
+        query_start_loc,
+        distribution,
+        seq_lens,
+    )
+    aux_h, rec_h, y_h = jit_run_jax_mamba_mixer3(
+        *args,
+        mesh=mesh,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        n_groups=n_groups,
+        d_state=d_state,
+        num_rope_angles=num_rope_angles,
+        chunk_size=TPU_SSD_BLOCK_LEN // r,
+        is_mimo=is_mimo,
+        mimo_rank=r,
+        apply_rms_norm=True,
+        ssd_backend=Mamba3SsdBackend.HYBRID,
+        interpret=False,
+    )
+    aux_f, rec_f, y_f = jit_run_jax_mamba_mixer3(
+        *args,
+        mesh=mesh,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        n_groups=n_groups,
+        d_state=d_state,
+        num_rope_angles=num_rope_angles,
+        chunk_size=TPU_SSD3_BLOCK_LEN // r,
+        is_mimo=is_mimo,
+        mimo_rank=r,
+        apply_rms_norm=True,
+        ssd_backend=Mamba3SsdBackend.FUSED,
+        interpret=False,
+    )
+    y_rtol = 5e-2 if dtype == jnp.bfloat16 else 1e-4
+    y_atol = 1e-1 if dtype == jnp.bfloat16 else 1e-4
+    state_tol = 2e-2 if dtype == jnp.bfloat16 else 1e-4
+    np.testing.assert_allclose(
+        np.asarray(y_f[:44].astype(jnp.float32)),
+        np.asarray(y_h[:44].astype(jnp.float32)),
+        rtol=y_rtol,
+        atol=y_atol,
+    )
+    np.testing.assert_allclose(
+        np.asarray(rec_f), np.asarray(rec_h), rtol=state_tol, atol=state_tol
+    )
+    np.testing.assert_allclose(
+        np.asarray(aux_f), np.asarray(aux_h), rtol=state_tol, atol=state_tol
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("is_mimo", [False, True])
+def test_mamba_mixer3_fused_cross_request_isolation_tpu(is_mimo: bool) -> None:
+    """Verify co-batched overflow/Inf/NaN in Seq 1 does not poison Seq 0 on TPU."""
+    mesh = jax_cpu_mesh()
+    num_heads, head_dim, n_groups, d_state = 8, 16, 1, 128
+    r = 4 if is_mimo else 1
+    num_rope_angles = d_state // 4 if is_mimo else d_state // 2
+    d_inner = num_heads * head_dim
+    aux_dim = r * (head_dim + d_state) + num_rope_angles
+    total_proj_dim = (
+        2 * d_inner + 2 * r * n_groups * d_state + 3 * num_heads + num_rope_angles
+    )
+
+    proj_base = (
+        jax.random.normal(
+            jax.random.key(777 + int(is_mimo)), (8, total_proj_dim), dtype=jnp.float32
+        )
+        * 0.2
+    )
+    B_nw = jnp.ones((d_state,), dtype=jnp.float32)
+    C_nw = jnp.ones((d_state,), dtype=jnp.float32)
+    bc_shape = (num_heads, r, d_state) if is_mimo else (num_heads, d_state)
+    B_b = jnp.zeros(bc_shape, dtype=jnp.float32)
+    C_b = jnp.zeros(bc_shape, dtype=jnp.float32)
+    D = jnp.ones((num_heads,), dtype=jnp.float32) * 0.5
+    dt_b = jnp.zeros((num_heads,), dtype=jnp.float32)
+    norm_w = jnp.ones((d_inner,), dtype=jnp.float32)
+    mx = (
+        jnp.full((num_heads, r, head_dim), 10.0, dtype=jnp.float32) if is_mimo else None
+    )
+    mo = (
+        jnp.ones((num_heads, r, head_dim), dtype=jnp.float32) * 0.2 if is_mimo else None
+    )
+    mz = (
+        jnp.ones((num_heads, r, head_dim), dtype=jnp.float32) * 0.2 if is_mimo else None
+    )
+    aux0 = jnp.zeros((4, num_heads, aux_dim), dtype=jnp.float32)
+    rec0 = jnp.zeros((4, num_heads, head_dim, d_state), dtype=jnp.float32)
+    qsl = jnp.array([0, 2, 4], dtype=jnp.int32)
+    dist = jnp.array([0, 2, 2], dtype=jnp.int32)
+    slens = jnp.array([2, 2], dtype=jnp.int32)
+    slots = jnp.array([0, 1], dtype=jnp.int32)
+
+    for bad_val in (2.0e38, jnp.inf, jnp.nan):
+        proj_bad = proj_base.at[2:4, d_inner : 2 * d_inner].set(bad_val)
+        args = (
+            proj_bad,
+            aux0,
+            rec0,
+            B_nw,
+            C_nw,
+            B_b,
+            C_b,
+            D,
+            dt_b,
+            norm_w,
+            mx,
+            mo,
+            mz,
+            slots,
+            qsl,
+            dist,
+            slens,
+        )
+        _, rec_h, y_h = jit_run_jax_mamba_mixer3(
+            *args,
+            mesh=mesh,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            n_groups=n_groups,
+            d_state=d_state,
+            num_rope_angles=num_rope_angles,
+            chunk_size=TPU_SSD_BLOCK_LEN // r,
+            is_mimo=is_mimo,
+            mimo_rank=r,
+            ssd_backend=Mamba3SsdBackend.HYBRID,
+            interpret=False,
+        )
+        _, rec_f, y_f = jit_run_jax_mamba_mixer3(
+            *args,
+            mesh=mesh,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            n_groups=n_groups,
+            d_state=d_state,
+            num_rope_angles=num_rope_angles,
+            chunk_size=TPU_SSD3_BLOCK_LEN // r,
+            is_mimo=is_mimo,
+            mimo_rank=r,
+            ssd_backend=Mamba3SsdBackend.FUSED,
+            interpret=False,
+        )
+        assert bool(jnp.isfinite(y_h[:2]).all()) and bool(jnp.isfinite(rec_h[0]).all())
+        assert bool(jnp.isfinite(y_f[:2]).all()) and bool(jnp.isfinite(rec_f[0]).all())
+        np.testing.assert_allclose(
+            np.asarray(y_f[:2]), np.asarray(y_h[:2]), rtol=1e-4, atol=1e-4
+        )
+        np.testing.assert_allclose(
+            np.asarray(rec_f[0]), np.asarray(rec_h[0]), rtol=1e-4, atol=1e-4
+        )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("is_mimo", [False, True])
+def test_vllm_mamba_mixer3_fused_torch_compile_tpu(
+    dist_ctx, monkeypatch, is_mimo: bool
+) -> None:
+    """Compiled TPU hardware test for ``VllmMambaMixer3`` with fused SSD-3 backend."""
+    del dist_ctx
+    from vllm.config import CacheConfig
+
+    monkeypatch.setenv("TPU_MAMBA3_SSD_BACKEND", "fused")
+    torch.manual_seed(0)
+    tpu_dev = torch.device("tpu")
+    tpu_mesh = Mesh(np.asarray(jax.devices()[:1]).reshape((1,)), axis_names=("model",))
+    vllm_cfg = VllmConfig(
+        device_config=DeviceConfig(device="tpu"),
+        cache_config=CacheConfig(enable_prefix_caching=False),
+    )
+    vllm_cfg.compilation_config.mode = CompilationMode.NONE
+    vllm_cfg.cache_config.mamba_cache_mode = "none"
+    vllm_cfg.cache_config.mamba_block_size = 128
+
+    with (
+        torch.device(tpu_dev),
+        set_current_vllm_config(vllm_cfg),
+        set_vllm_model_wrapper_context(mesh=tpu_mesh, vllm_config=vllm_cfg),
+    ):
+        mixer = MambaMixer3(
+            hidden_size=64,
+            ssm_state_size=128,
+            intermediate_size=128,
+            n_groups=1,
+            num_heads=8,
+            head_dim=16,
+            use_rms_norm=not is_mimo,
+            is_mimo=is_mimo,
+            mimo_rank=4,
+            rope_fraction=0.5,
+            prefix="backbone.layers.0.mixer",
+        ).to(device=tpu_dev, dtype=torch.bfloat16)
+        assert isinstance(mixer, VllmMambaMixer3)
+        with torch.no_grad():
+            for name, param in mixer.named_parameters():
+                if name.endswith(("in_proj.weight", "out_proj.weight")):
+                    torch.nn.init.normal_(param, mean=0.0, std=0.05)
+                elif "norm" in name or name in ("D", "mimo_z", "B_bias", "C_bias"):
+                    param.fill_(1.0)
+                elif name in ("mimo_x", "mimo_o"):
+                    param.fill_(1.0 / mixer.mimo_rank)
+                else:
+                    param.zero_()
+
+    aux_shape, ssm_shape = mixer.get_state_shape()
+    meta = make_mamba_attn_metadata(
+        mamba_state_indices=torch.tensor([0], device=tpu_dev, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 16], device=tpu_dev, dtype=torch.int32),
+        request_distribution=torch.tensor([0, 1, 1], device=tpu_dev, dtype=torch.int32),
+        seq_lens=torch.tensor([16], device=tpu_dev, dtype=torch.int32),
+    )
+    fc = make_forward_context([mixer.prefix], meta)
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils.get_forward_context",
+        lambda: fc,
+    )
+
+    x = torch.randn(16, 64, device=tpu_dev, dtype=torch.bfloat16)
+    mixer.eval()
+    mixer.requires_grad_(False)
+    mixer.kv_cache = (
+        torch.zeros((2, *aux_shape), device=tpu_dev, dtype=torch.float32),
+        torch.zeros((2, *ssm_shape), device=tpu_dev, dtype=torch.float32),
+    )
+    with torch.no_grad():
+        out_eager = mixer(x)
+
+    mixer.kv_cache = (
+        torch.zeros((2, *aux_shape), device=tpu_dev, dtype=torch.float32),
+        torch.zeros((2, *ssm_shape), device=tpu_dev, dtype=torch.float32),
+    )
+    torch._dynamo.reset()
+    compiled_mixer = torch.compile(mixer, backend="tpu", fullgraph=True)
+    with torch.no_grad():
+        out_compiled = compiled_mixer(x)
+
+    assert out_compiled.shape == (16, 64) and out_compiled.dtype == torch.bfloat16
+    assert not torch.isnan(out_compiled).any()
+    torch.testing.assert_close(out_compiled, out_eager, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.tpu_test
+def test_mamba_mixer3_fused_large_vmem_and_fallback_tpu() -> None:
+    """End-to-end TPU regression test for large VMEM shrinking and hybrid fallback."""
+    mesh = jax_cpu_mesh()
+
+    # Case 1: H=8, P=512, N=2048, Q=128, R=1, bf16/bf16 (previously OOMed at hg=8).
+    num_heads, head_dim, n_groups, d_state = 8, 512, 1, 2048
+    num_rope_angles = d_state // 2
+    d_inner = num_heads * head_dim
+    aux_dim = head_dim + d_state + num_rope_angles
+    total_proj_dim = (
+        2 * d_inner + 2 * n_groups * d_state + 3 * num_heads + num_rope_angles
+    )
+    rng = jax.random.key(6161)
+    ks = jax.random.split(rng, 10)
+    proj = (jax.random.normal(ks[0], (16, total_proj_dim)) * 0.2).astype(jnp.bfloat16)
+    B_nw = jnp.ones((d_state,), dtype=jnp.bfloat16)
+    C_nw = jnp.ones((d_state,), dtype=jnp.bfloat16)
+    B_b = jnp.zeros((num_heads, d_state), dtype=jnp.bfloat16)
+    C_b = jnp.zeros((num_heads, d_state), dtype=jnp.bfloat16)
+    D = jnp.ones((num_heads,), dtype=jnp.float32) * 0.5
+    dt_b = jnp.zeros((num_heads,), dtype=jnp.float32)
+    aux0 = jnp.zeros((2, num_heads, aux_dim), dtype=jnp.float32)
+    rec0 = jnp.zeros((2, num_heads, head_dim, d_state), dtype=jnp.bfloat16)
+    slots = jnp.array([0, 1], dtype=jnp.int32)
+    qsl = jnp.array([0, 1, 13], dtype=jnp.int32)
+    dist = jnp.array([1, 2, 2], dtype=jnp.int32)
+    slens = jnp.array([4, 12], dtype=jnp.int32)
+    args = (
+        proj,
+        aux0,
+        rec0,
+        B_nw,
+        C_nw,
+        B_b,
+        C_b,
+        D,
+        dt_b,
+        None,
+        None,
+        None,
+        None,
+        slots,
+        qsl,
+        dist,
+        slens,
+    )
+    aux_h, rec_h, y_h = jit_run_jax_mamba_mixer3(
+        *args,
+        mesh=mesh,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        n_groups=n_groups,
+        d_state=d_state,
+        num_rope_angles=num_rope_angles,
+        chunk_size=TPU_SSD_BLOCK_LEN,
+        is_mimo=False,
+        mimo_rank=1,
+        apply_rms_norm=False,
+        ssd_backend=Mamba3SsdBackend.HYBRID,
+        interpret=False,
+    )
+    aux_f, rec_f, y_f = jit_run_jax_mamba_mixer3(
+        *args,
+        mesh=mesh,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        n_groups=n_groups,
+        d_state=d_state,
+        num_rope_angles=num_rope_angles,
+        chunk_size=TPU_SSD3_BLOCK_LEN,
+        is_mimo=False,
+        mimo_rank=1,
+        apply_rms_norm=False,
+        ssd_backend=Mamba3SsdBackend.FUSED,
+        interpret=False,
+    )
+    assert bool(jnp.isfinite(y_f[:13]).all())
+    assert bool(jnp.isfinite(rec_f).all())
+    np.testing.assert_allclose(
+        np.asarray(y_f[:13].astype(jnp.float32)),
+        np.asarray(y_h[:13].astype(jnp.float32)),
+        rtol=5e-2,
+        atol=1e-1,
+    )
+    np.testing.assert_allclose(
+        np.asarray(rec_f.astype(jnp.float32)),
+        np.asarray(rec_h.astype(jnp.float32)),
+        rtol=5e-2,
+        atol=1e-1,
+    )
+    np.testing.assert_allclose(
+        np.asarray(aux_f), np.asarray(aux_h), rtol=2e-2, atol=2e-2
+    )
+
+    # Case 2: H=1, P=128, N=1024, Q=2048 (bf16/bf16) exceeds v6e VMEM and must
+    # fall back cleanly to hybrid without OOM.
+    h2, p2, n2 = 1, 128, 1024
+    ra2 = n2 // 2
+    di2 = h2 * p2
+    aux_d2 = p2 + n2 + ra2
+    tpd2 = 2 * di2 + 2 * n2 + 3 * h2 + ra2
+    proj2 = (jax.random.normal(ks[1], (16, tpd2)) * 0.2).astype(jnp.bfloat16)
+    args2 = (
+        proj2,
+        jnp.zeros((2, h2, aux_d2), dtype=jnp.float32),
+        jnp.zeros((2, h2, p2, n2), dtype=jnp.bfloat16),
+        jnp.ones((n2,), dtype=jnp.bfloat16),
+        jnp.ones((n2,), dtype=jnp.bfloat16),
+        jnp.zeros((h2, n2), dtype=jnp.bfloat16),
+        jnp.zeros((h2, n2), dtype=jnp.bfloat16),
+        jnp.ones((h2,), dtype=jnp.float32) * 0.5,
+        jnp.zeros((h2,), dtype=jnp.float32),
+        None,
+        None,
+        None,
+        None,
+        jnp.array([0], dtype=jnp.int32),
+        jnp.array([0, 12], dtype=jnp.int32),
+        jnp.array([0, 1, 1], dtype=jnp.int32),
+        jnp.array([12], dtype=jnp.int32),
+    )
+    _, rec2_f, y2_f = jit_run_jax_mamba_mixer3(
+        *args2,
+        mesh=mesh,
+        num_heads=h2,
+        head_dim=p2,
+        n_groups=1,
+        d_state=n2,
+        num_rope_angles=ra2,
+        chunk_size=2048,
+        is_mimo=False,
+        mimo_rank=1,
+        apply_rms_norm=False,
+        ssd_backend=Mamba3SsdBackend.FUSED,
+        interpret=False,
+    )
+    assert bool(jnp.isfinite(y2_f[:12]).all())
+    assert bool(jnp.isfinite(rec2_f).all())

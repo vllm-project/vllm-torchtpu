@@ -118,3 +118,44 @@ def test_active_bounded_state_gather_and_scatter() -> None:
     np.testing.assert_allclose(np.asarray(updated[4]), -9.0)
     np.testing.assert_allclose(np.asarray(updated[0]), np.asarray(pool[0]))
     np.testing.assert_allclose(np.asarray(updated[2]), np.asarray(pool[2]))
+
+
+@pytest.mark.parametrize("num_active", [0, 1, 2, 8, 16])
+def test_active_bounded_gather_and_scatter_loop_and_vectorized_parity(
+    num_active: int,
+) -> None:
+    """Exercise both loop (< k_cap // 8) and vectorized (>= k_cap // 8) branches."""
+    k_cap = 16
+    num_slots = 20
+    pool = jnp.arange(num_slots * 2 * 4, dtype=jnp.float32).reshape(num_slots, 2, 4)
+    # Assign distinct slots for active rows; include invalid -1 and masked False rows.
+    raw_slots = jnp.array(
+        [1, 3, -1, 5, 7, 9, 11, 13, 2, 4, 6, 8, 10, 12, 14, 15], dtype=jnp.int32
+    )
+    safe_slots = jnp.clip(raw_slots, 0, num_slots - 1)
+    should_read = jnp.array(
+        [i % 3 != 2 and int(raw_slots[i]) >= 0 for i in range(k_cap)], dtype=bool
+    )
+
+    gathered = gather_active_mamba_states(
+        pool, safe_slots, should_read, num_active=jnp.int32(num_active)
+    )
+    expected_gather = np.zeros((k_cap, 2, 4), dtype=np.float32)
+    pool_np = np.asarray(pool)
+    for i in range(num_active):
+        if bool(should_read[i]):
+            expected_gather[i] = pool_np[int(safe_slots[i])]
+    np.testing.assert_allclose(np.asarray(gathered), expected_gather)
+
+    updates = jnp.arange(k_cap * 2 * 4, dtype=jnp.float32).reshape(k_cap, 2, 4) - 50.0
+    valid = jnp.array([i % 4 != 1 for i in range(k_cap)], dtype=bool)
+    updated = scatter_mamba_states(
+        pool, raw_slots, valid, updates, num_active=jnp.int32(num_active)
+    )
+    expected_pool = pool_np.copy()
+    updates_np = np.asarray(updates)
+    for i in range(num_active):
+        slot = int(raw_slots[i])
+        if bool(valid[i]) and 0 <= slot < num_slots:
+            expected_pool[slot] = updates_np[i]
+    np.testing.assert_allclose(np.asarray(updated), expected_pool)

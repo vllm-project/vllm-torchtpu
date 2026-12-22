@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
     TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: bool | None = None
     TPU_SKIP_MAMBA_SCHEDULER_BLOCKS: bool = True
+    TPU_MAMBA3_SSD_BACKEND: str = "hybrid"
     TPU_USE_RAIDEN_KV_CACHE_MANAGER: bool = False
     TPU_RAIDEN_QWEN35_ADMISSION: bool = False
     TPU_RAIDEN_KIMIK3_ADMISSION: bool = False
@@ -666,6 +667,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # this flag to Ray workers via additional_env_vars.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS": env_bool(
         "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", default=True
+    ),
+    # SSD-3 execution backend for Mamba-3 layers: "hybrid" keeps the stock
+    # four-stage hybrid JAX/Pallas scan and JAX decode path; "fused" selects
+    # the fused in-place decode and single-kernel ragged prefill Pallas
+    # kernels (falling back to "hybrid" with a one-shot warning when the
+    # layer shape is outside the fused kernel's TPU alignment or VMEM
+    # envelope). Migration switch: once TPU CI and serving accuracy
+    # evaluations validate "fused", switch the default to "fused" and retire
+    # this flag.
+    "TPU_MAMBA3_SSD_BACKEND": env_with_choices(
+        "TPU_MAMBA3_SSD_BACKEND",
+        "hybrid",
+        ["hybrid", "fused"],
+        case_sensitive=False,
     ),
     # Destination (decode-side) page geometry in tokens, required on the
     # producer: the byte-span lowering splits declarations at destination

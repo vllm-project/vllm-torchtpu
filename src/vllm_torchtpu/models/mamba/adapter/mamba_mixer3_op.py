@@ -20,6 +20,8 @@ from typing import Any, cast
 
 import torch
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.ssd_scan import TPU_SSD3_BLOCK_LEN
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -31,7 +33,10 @@ from vllm_torchtpu.models.mamba.adapter.mamba_op_utils import (
     use_fused_jax_rms_norm,
 )
 from vllm_torchtpu.models.mamba.layers.mamba_mixer3 import MambaMixer3
-from vllm_torchtpu.models.mamba.ops.mamba_mixer3 import run_jax_mamba_mixer3
+from vllm_torchtpu.models.mamba.ops.mamba_mixer3 import (
+    Mamba3SsdBackend,
+    run_jax_mamba_mixer3,
+)
 from vllm_torchtpu.models.mamba.ops.mamba_utils import TPU_SSD_BLOCK_LEN
 
 
@@ -52,12 +57,17 @@ class VllmMambaMixer3(MambaMixer3):
             "MambaMixer3",
             cache_config=self.cache_config,
         )
-        if TPU_SSD_BLOCK_LEN % self.mimo_rank != 0:
+        ssd_backend = Mamba3SsdBackend(envs.TPU_MAMBA3_SSD_BACKEND.lower())
+        if ssd_backend is Mamba3SsdBackend.FUSED:
+            block_len_name, block_len = "TPU_SSD3_BLOCK_LEN", TPU_SSD3_BLOCK_LEN
+        else:
+            block_len_name, block_len = "TPU_SSD_BLOCK_LEN", TPU_SSD_BLOCK_LEN
+        if block_len % self.mimo_rank != 0:
             raise ValueError(
-                f"TPU_SSD_BLOCK_LEN ({TPU_SSD_BLOCK_LEN}) must be divisible by "
+                f"{block_len_name} ({block_len}) must be divisible by "
                 f"mimo_rank ({self.mimo_rank})."
             )
-        chunk_size = TPU_SSD_BLOCK_LEN // self.mimo_rank
+        chunk_size = block_len // self.mimo_rank
 
         apply_rms_norm = self._use_fused_jax_rms_norm()
         self._apply_py_norm = not apply_rms_norm
@@ -77,6 +87,7 @@ class VllmMambaMixer3(MambaMixer3):
             self.A_floor,
             rms_norm_eps,
             apply_rms_norm,
+            ssd_backend,
             interpret,
         )
         wrapped_fn = functools.partial(
@@ -93,6 +104,7 @@ class VllmMambaMixer3(MambaMixer3):
             A_floor=self.A_floor,
             rms_norm_eps=rms_norm_eps,
             apply_rms_norm=apply_rms_norm,
+            ssd_backend=ssd_backend,
             interpret=interpret,
         )
         return get_shared_mamba_jax_op(
