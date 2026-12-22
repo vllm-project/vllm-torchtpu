@@ -136,6 +136,13 @@ def validate(vllm_config) -> None:
             "TPU_MULTIHOST_BACKEND=ray: multi-port DP on TPU runs each DP rank "
             "as its own multiprocess server on one host."
         )
+    if parallel_config.data_parallel_backend == "ray":
+        # TODO: Assign local multiport ranks in Ray actors.
+        raise NotImplementedError(
+            f"additional_config[{SECTION!r}] does not support "
+            "--data-parallel-backend ray. "
+            "Use --data-parallel-backend mp to assign local engine ranks."
+        )
 
 
 def prepare_multiport_dp_env(vllm_config) -> bool:

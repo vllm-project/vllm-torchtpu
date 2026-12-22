@@ -127,6 +127,35 @@ Set `TPU_MULTIHOST_BACKEND=ray` to use the Ray distributed executor across multi
 
 ---
 
+### Ray data-parallel engine actors
+
+`--data-parallel-backend ray` launches each data-parallel (DP) engine as a
+Ray actor. `TPU_MULTIHOST_BACKEND=ray` selects the TPU distributed executor
+within an engine. These choices are independent. For example, leave
+`TPU_MULTIHOST_BACKEND` unset to run Ray DP actors with the default
+multiprocessing executor.
+
+Manual runs of `Qwen/Qwen3-0.6B` used DP=2 × TP=2 on one host and
+DP=2 × TP=4 across two hosts. With prefix caching enabled, both engines
+served requests from a batch of eight concurrent identical greedy prompts
+and shut down cleanly in each run. These observations cover only those runs.
+MoE and expert parallelism (EP) still need hardware validation.
+
+Known limitations:
+
+- Ray may omit the driver's bootstrap and topology variables. Forward them
+  with `VLLM_RAY_EXTRA_ENV_VARS_TO_COPY=TORCH_TPU_DP_SIZE,TORCH_TPU_DP_MASTER_ADDR,TORCH_TPU_DP_MASTER_PORT,TORCH_TPU_SLICEBUILDER_ADDRESSES,TORCH_TPU_TOPOLOGY`.
+- When only some DP ranks are local, ranks can choose different rendezvous
+  endpoints and hang. Elastic scale-up can inherit stale bootstrap values.
+- Dense actors reduce their DP width to one. The executor may need the
+  original `TORCH_TPU_DP_SIZE` to compute slice geometry. A stale value can
+  also give MoE engines the wrong geometry.
+- Ray DP does not support `tpu_multiport_dp`. It requires a dictionary for
+  `additional_config` to carry the driver's EP decision. Custom
+  `SupportsCompileFactors` objects cannot carry it. The boolean key
+  `_tpu_ep_device_control` is reserved for internal use. Leave it unset,
+  since reactivation preserves an existing value.
+
 ## Multi-Slice Ray Clusters
 
 When a Ray cluster contains more than one TPU slice, including multiple single-host TPU nodes, every slice must carry the `ray.io/tpu-slice-name` node label. Without `ray.io/tpu-slice-name`, `RayDistributedExecutorV2` treats all alive TPU nodes as one slice and rejects engines whose `world_size * data_parallel_size` does not match the cluster total. When slices are labeled, `RayDistributedExecutorV2` scopes host discovery, topology derivation, and standalone placement groups to one target slice:
