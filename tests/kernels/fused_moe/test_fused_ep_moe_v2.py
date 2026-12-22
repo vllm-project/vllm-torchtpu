@@ -1658,11 +1658,10 @@ def test_returned_expert_ids_are_the_routers_top_k(
     "mesh_order", [None, REORDERED_MESH], ids=["identity", "reordered"]
 )
 def test_compute_stage_returns_the_fused_stages_expert_ids(mesh_order):
-    """The compute stage reads the expert ids from the payload the route stage
-    sent, so running the layer as two stages returns the same ids as running
-    it as one. A row whose router logits are NaN gets expert 0. Only the
-    identity order checks this, because relabeling to EP-rank order also
-    turns the padded rows' id into 0."""
+    """Running the layer as two stages returns the same ids as running it as
+    one, and rows with NaN router logits get expert 0. Only the identity case
+    catches a missing NaN mask, because the reordered case's relabel already
+    maps the out-of-range id to 0."""
     mesh = _mesh()
     weights = _make_weights(
         mesh,
