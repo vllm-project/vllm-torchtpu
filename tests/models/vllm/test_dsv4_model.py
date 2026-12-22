@@ -20,6 +20,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn as nn
+from jax.sharding import PartitionSpec as P
+from transformers import DeepseekV4Config
 from vllm.config import (
     CacheConfig,
     CompilationMode,
@@ -29,8 +31,8 @@ from vllm.config import (
 )
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.transformers_utils.configs.deepseek_v4 import DeepseekV4Config
 
+import vllm_torchtpu.models.vllm.deepseek_v4.attention as dsv4_attention_mod
 import vllm_torchtpu.models.vllm.deepseek_v4.model as model_mod
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_attention_op import (  # noqa: E501
     VllmDeepseekSparseSWABackend,
@@ -159,24 +161,13 @@ def _tiny_hf_config():
         hc_eps=1e-5,
         rms_norm_eps=1e-6,
         num_hidden_layers=N_LAYERS,
-        num_hash_layers=1,
+        mlp_layer_types=["hash_moe"] + ["moe"] * (N_LAYERS - 1),
         index_topk=4,
         vocab_size=VOCAB,
     )
 
 
-@pytest.mark.parametrize("compress_ratio", [1, 4, 128])
-def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio):
-    """Exercise upstream construction, including its SWA backend argument."""
-    from vllm.platforms import current_platform
-
-    # CPU CI has no TPU device registered with PyTorch. Keep both the Gloo
-    # group and the compressor's parameter allocations on CPU.
-    monkeypatch.setattr(current_platform, "device_name", "cpu")
-    monkeypatch.setattr(current_platform, "device_type", "cpu")
-    request.getfixturevalue("dist_ctx")
-    # Only skip Pallas op registration, which needs the worker's TPU mesh.
-    monkeypatch.setattr(VllmDeepseekV4Indexer, "_build_indexer_op", lambda self: None)
+def _dsv4_attention_config(compress_ratio: int) -> tuple[VllmConfig, str]:
     hf_config = DeepseekV4Config(
         hidden_size=128,
         num_attention_heads=2,
@@ -211,7 +202,22 @@ def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio
         max_num_seqs=1,
         max_num_batched_tokens=128,
     )
-    prefix = "model.layers.0.self_attn"
+    return config, "model.layers.0.self_attn"
+
+
+@pytest.mark.parametrize("compress_ratio", [0, 4, 128])
+def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio):
+    """Exercise upstream construction, including its SWA backend argument."""
+    from vllm.platforms import current_platform
+
+    # CPU CI has no TPU device registered with PyTorch. Keep both the Gloo
+    # group and the compressor's parameter allocations on CPU.
+    monkeypatch.setattr(current_platform, "device_name", "cpu")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    request.getfixturevalue("dist_ctx")
+    # Only skip Pallas op registration, which needs the worker's TPU mesh.
+    monkeypatch.setattr(VllmDeepseekV4Indexer, "_build_indexer_op", lambda self: None)
+    config, prefix = _dsv4_attention_config(compress_ratio)
     with set_current_vllm_config(config):
         attention = VllmDeepseekV4MLAAttention(config, prefix=prefix)
     cache = attention.swa_cache_layer
@@ -226,9 +232,69 @@ def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio
     assert spec.dtype == torch.uint8
 
 
+def test_attention_converts_rope_caches_when_in_graph_enabled(monkeypatch, request):
+    """DSv4 rotary caches convert in-graph when enabled and stay tensors when off."""
+    from vllm.model_executor.layers import rotary_embedding as rope_lib
+    from vllm.platforms import current_platform
+
+    import vllm_torchtpu.layers.adapter.rotary_embedding  # noqa: F401
+    from vllm_torchtpu import rope_in_graph, rope_in_graph_flag, rope_patch
+
+    monkeypatch.setattr(current_platform, "device_name", "cpu")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    request.getfixturevalue("dist_ctx")
+    monkeypatch.setattr(VllmDeepseekV4Indexer, "_build_indexer_op", lambda self: None)
+
+    monkeypatch.setattr(rope_lib, "_ROPE_DICT", {})
+    ref_config, ref_prefix = _dsv4_attention_config(4)
+    ref_config.additional_config[rope_in_graph_flag.KEY] = False
+    with set_current_vllm_config(ref_config):
+        ref_attention = VllmDeepseekV4MLAAttention(ref_config, prefix=ref_prefix)
+
+    monkeypatch.setattr(rope_lib, "_ROPE_DICT", {})
+    config, prefix = _dsv4_attention_config(4)
+    config.additional_config[rope_in_graph_flag.KEY] = True
+    with set_current_vllm_config(config):
+        attention = VllmDeepseekV4MLAAttention(config, prefix=prefix)
+
+    assert isinstance(ref_attention.rotary_emb.cos_sin_cache, torch.Tensor)
+    assert isinstance(ref_attention.indexer_rotary_emb.cos_sin_cache, torch.Tensor)
+
+    # Tier 1 already converted DSv4 rotary modules at __init__, so Tier 2 is a no-op.
+    assert (
+        rope_patch.patch_in_graph_rotary_embedding(
+            attention, allow_table_recovery=False
+        )
+        == 0
+    )
+    assert isinstance(
+        attention.rotary_emb.cos_sin_cache, rope_in_graph.InGraphCosSinCache
+    )
+    assert "cos_sin_cache" not in attention.rotary_emb._buffers
+    assert isinstance(
+        attention.indexer_rotary_emb.cos_sin_cache, rope_in_graph.InGraphCosSinCache
+    )
+    assert "cos_sin_cache" not in attention.indexer_rotary_emb._buffers
+
+    positions = torch.tensor([0, 3, 17, 63], dtype=torch.int32)
+    for patched_rope, ref_rope in (
+        (attention.rotary_emb, ref_attention.rotary_emb),
+        (attention.indexer_rotary_emb, ref_attention.indexer_rotary_emb),
+    ):
+        assert patched_rope.cos_sin_cache.shape[-1] == ref_rope.cos_sin_cache.shape[-1]
+        assert torch.equal(
+            patched_rope.cos_sin_cache.index_select(0, positions),
+            ref_rope.cos_sin_cache.index_select(0, positions),
+        )
+
+
 @pytest.fixture()
 def tiny_fc(dist_ctx, monkeypatch):
     """A real DeepseekV4ForCausalLM at toy scale, kernels stubbed."""
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "device_name", "cpu")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
     monkeypatch.setattr(model_mod, "DeepseekV4DecoderLayer", _StubDecoderLayer)
     monkeypatch.setattr(model_mod, "mhc_collapse_head", _fake_collapse_head)
     vllm_config = VllmConfig()
@@ -295,3 +361,104 @@ def test_tagged_forward_captures_and_keeps_main_output(tiny_fc):
     # reuses its reconstruction: one post-op call per tag, none extra.
     torch.testing.assert_close(hidden, baseline)
     assert tiny_fc.model.mhc_post_op.calls == len(tags)
+
+
+def test_mla_attention_rope_wrappers_gather_positions():
+    """qnorm_rope, kv_rope, and _o_proj look up cos_sin rows at positions."""
+    num_tokens, rotary_dim = 4, 8
+    positions = torch.tensor([0, 3, 7, 12], dtype=torch.int32)
+    table = torch.randn(32, rotary_dim)
+    expected = table.index_select(0, positions)
+
+    attn = VllmDeepseekV4MLAAttention.__new__(VllmDeepseekV4MLAAttention)
+    nn.Module.__init__(attn)
+    attn.prefix = "model.layers.0.self_attn"
+    attn.n_local_heads = 8
+    attn.n_local_groups = 1
+    attn.head_dim = 128
+    object.__setattr__(attn, "mla_attn", attn)
+    attn.wo_a = SimpleNamespace(
+        weight=torch.zeros((1, 1), dtype=torch.float8_e4m3fn),
+        weight_scale=torch.ones(1),
+    )
+    attn.wo_b = lambda z: z
+    # Verify _assert_o_proj_supported reads rotary_dim, not cos_sin_cache.shape.
+    attn.rotary_emb = SimpleNamespace(rotary_dim=rotary_dim)
+    attn._assert_o_proj_supported()
+    attn.rotary_emb = SimpleNamespace(cos_sin_cache=table, rotary_dim=rotary_dim)
+
+    q_calls, kv_calls, o_calls = [], [], []
+    object.__setattr__(
+        attn, "_qnorm_rope_op_instance", lambda q, cs: q_calls.append(cs) or q
+    )
+    object.__setattr__(
+        attn, "_kv_rope_op_instance", lambda kv, cs: kv_calls.append(cs) or kv
+    )
+    object.__setattr__(
+        attn,
+        "_o_proj_op_instance",
+        lambda o, cs, w, s: o_calls.append(cs) or o[:, 0, :4],
+    )
+
+    attn.qnorm_rope(torch.zeros(num_tokens, 8, 128, dtype=torch.bfloat16), positions)
+    attn.kv_rope(torch.zeros(num_tokens, 128, dtype=torch.bfloat16), positions)
+    attn._o_proj(torch.zeros(num_tokens, 8, 128, dtype=torch.bfloat16), positions)
+    assert torch.equal(q_calls[0], expected)
+    assert torch.equal(kv_calls[0], expected)
+    assert torch.equal(o_calls[0], expected)
+
+
+def test_mla_attention_rope_and_o_proj_op_builders_and_fakes(monkeypatch):
+    """qnorm_rope_op, kv_rope_op, and o_proj_op register 2/2/4-arg specs and fakes."""
+
+    class _FakeJaxOp:
+        def __init__(self, name, fn, **kwargs):
+            self.name, self.fn, self.kwargs = name, fn, kwargs
+            self.fake = None
+
+        def register_fake(self, fake):
+            self.fake = fake
+
+    monkeypatch.setattr(dsv4_attention_mod, "_pallas_op_cache", {})
+    monkeypatch.setattr(dsv4_attention_mod.pallas, "jax_op", _FakeJaxOp)
+    monkeypatch.setattr(dsv4_attention_mod, "get_pallas_op_mesh", lambda: None)
+
+    attn = VllmDeepseekV4MLAAttention.__new__(VllmDeepseekV4MLAAttention)
+    nn.Module.__init__(attn)
+    attn.prefix = "model.layers.0.self_attn"
+    attn.eps = 1e-6
+    attn.n_local_heads = 8
+    attn.n_local_groups = 1
+    attn.head_dim = 128
+    object.__setattr__(attn, "mla_attn", attn)
+    attn.wo_a = SimpleNamespace(
+        weight=torch.zeros((1, 1), dtype=torch.float8_e4m3fn),
+        weight_scale=torch.ones(1),
+    )
+    attn.rotary_emb = SimpleNamespace(rotary_dim=64)
+
+    q_op = attn.qnorm_rope_op
+    kv_op = attn.kv_rope_op
+    o_op = attn.o_proj_op
+
+    assert q_op.kwargs["input_partition_specs"] == (P(None, "model", None), P())
+    assert kv_op.kwargs["input_partition_specs"] == (P(), P())
+    assert o_op.kwargs["input_partition_specs"] == (
+        P(None, "model", None),
+        P(),
+        P(),
+        P(),
+    )
+
+    q = torch.empty(4, 8, 128, dtype=torch.bfloat16)
+    kv = torch.empty(4, 128, dtype=torch.bfloat16)
+    cos_sin = torch.empty(4, 64, dtype=torch.float32)
+    wo_a = torch.empty(1024, 32, dtype=torch.float8_e4m3fn)
+    wo_a_scale = torch.empty(32, dtype=torch.float32)
+
+    q_out = q_op.fake(q, cos_sin)
+    assert q_out.shape == q.shape and q_out.dtype == q.dtype
+    kv_out = kv_op.fake(kv, cos_sin)
+    assert kv_out.shape == kv.shape and kv_out.dtype == kv.dtype
+    o_out = o_op.fake(q, cos_sin, wo_a, wo_a_scale)
+    assert o_out.shape == (4, 32) and o_out.dtype == q.dtype

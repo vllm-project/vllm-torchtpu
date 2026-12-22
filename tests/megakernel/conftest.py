@@ -19,29 +19,36 @@ repository (such as `tests/experimental/export/test_checkpoint.py`) assume a
 single host CPU device per process. To avoid polluting the global XLA host
 device count when collected alongside non-megakernel tests in a shared pytest
 session:
-- Direct invocations targeting only `tests/megakernel*` configure `XLA_FLAGS`
-  in `pytest_configure` before JAX initializes its CPU backend and run in-process.
+- Direct invocations targeting only `tests/megakernel` (its `core/` and
+  `adapter/` subtrees) and opted-in model megakernel folders configure
+  `XLA_FLAGS` in `pytest_configure` before JAX initializes its CPU backend and
+  run in-process.
 - Mixed invocations leave the parent process's `XLA_FLAGS` untouched and
-  transparently stream each `tests/megakernel*` module through an isolated
+  transparently stream each opted-in megakernel module through an isolated
   8-CPU-device subprocess whenever the parent process has fewer than 8 CPU
   devices.
 """
 
 from __future__ import annotations
 
+import ast
+import contextlib
+import ctypes
+import gc
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.megakernel.megakernel_fakes import TINY_TILES
-from vllm_torchtpu.megakernel.exec_spec import ExecSpec
+from tests.megakernel.core.megakernel_fakes import TINY_TILES
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 
 _PLUGIN_NAME = "vllm_megakernel_cpu_xla"
 _ENV_ACTIVE = "_VLLM_MK_SUBPROC_ACTIVE"
@@ -68,17 +75,98 @@ def _with_mk_xla_flags(raw_flags: str) -> str:
     return flags
 
 
-def _mk_roots() -> tuple[Path, ...]:
-    tests_dir = Path(__file__).resolve().parent.parent
-    return (
-        (tests_dir / "megakernel").resolve(),
-        (tests_dir / "megakernel_runtime").resolve(),
-    )
+_DEFAULT_MK_ROOT = Path(__file__).resolve().parent
+_ROOTS_ATTR = "_vllm_mk_opted_in_roots"
 
 
-def _is_mk_path(path: Path) -> bool:
+def _opted_in_roots(config: pytest.Config) -> set[Path]:
+    # Stored on `config` rather than module state because namespace-package
+    # conftest loading can import this file under both `conftest` and
+    # `tests.megakernel.conftest`.
+    roots: set[Path] | None = getattr(config, _ROOTS_ATTR, None)
+    if roots is None:
+        roots = set()
+        setattr(config, _ROOTS_ATTR, roots)
+    return roots
+
+
+def _mk_roots(config: pytest.Config | None = None) -> tuple[Path, ...]:
+    extra = sorted(_opted_in_roots(config)) if config is not None else []
+    return (_DEFAULT_MK_ROOT, *extra)
+
+
+def _is_mk_path(path: Path, config: pytest.Config | None = None) -> bool:
     resolved = path.resolve()
-    return any(resolved == root or root in resolved.parents for root in _mk_roots())
+    roots = _mk_roots(config)
+    if any(resolved == root or root in resolved.parents for root in roots):
+        return True
+    # A directory holding only megakernel tests (`tests/models/<model>`).
+    if resolved.is_dir() and any(resolved in root.parents for root in roots):
+        test_files = [
+            p
+            for p in resolved.rglob("*.py")
+            if p.name.startswith("test_") or p.name.endswith("_test.py")
+        ]
+        return bool(test_files) and all(
+            any(root in t.parents for root in roots) for t in test_files
+        )
+    return False
+
+
+def _current_rss_bytes() -> int:
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def _tune_cpu_malloc() -> None:
+    """Cap glibc malloc arena bloat and dynamic mmap-threshold growth on Linux.
+
+    XLA:CPU compiles Pallas-interpret kernels on worker threads; without this,
+    glibc spawns per-thread arenas and raises ``M_MMAP_THRESHOLD`` up to 32 MiB,
+    trapping >1 GiB of freed compilation buffers across serial CPU tests.
+    """
+    if sys.platform != "linux":
+        return
+    with contextlib.suppress(OSError, AttributeError):
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt(-3, 256 * 1024)  # M_MMAP_THRESHOLD = 256 KiB
+        libc.mallopt(-1, 256 * 1024)  # M_TRIM_THRESHOLD = 256 KiB
+        libc.mallopt(-8, 4)  # M_ARENA_MAX = 4
+
+
+def reclaim_cpu_memory(*, clear_caches: bool = False) -> None:
+    """Reclaim CPU test memory without importing or initializing JAX."""
+    if not _xla_cpu_initialized():
+        return
+    gc.collect()
+    rss = _current_rss_bytes()
+    if clear_caches or rss >= 2000 * 1024 * 1024:
+        jax_mod = sys.modules.get("jax")
+        if jax_mod is not None:
+            jax_mod.clear_caches()
+        gc.collect()
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+def _teardown_reclaim_cpu(item: pytest.Item, nextitem: pytest.Item | None) -> None:
+    if item.get_closest_marker("tpu_test") is not None:
+        return
+    mod_path = Path(item.path).resolve()
+    if not _is_mk_path(mod_path, item.config):
+        return
+    rss = _current_rss_bytes()
+    if rss < 1500 * 1024 * 1024:
+        return
+    next_mod = Path(nextitem.path).resolve() if nextitem is not None else None
+    switching_module = next_mod != mod_path
+    reclaim_cpu_memory(clear_caches=switching_module)
 
 
 def _xla_cpu_initialized() -> bool:
@@ -95,7 +183,7 @@ def _targets_only_megakernel(config: pytest.Config) -> bool:
     cwd = Path(str(config.invocation_params.dir)).resolve()
     for raw in config.args:
         path_part = raw.split("::", 1)[0]
-        if not path_part or not _is_mk_path(cwd / path_part):
+        if not path_part or not _is_mk_path(cwd / path_part, config):
             return False
     return True
 
@@ -183,6 +271,12 @@ class _ChildStreamPlugin:
         self._stream.write(json.dumps(payload) + "\n")
         self._stream.flush()
 
+    @pytest.hookimpl(trylast=True)
+    def pytest_runtest_teardown(
+        self, item: pytest.Item, nextitem: pytest.Item | None
+    ) -> None:
+        _teardown_reclaim_cpu(item, nextitem)
+
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         self._stream.close()
 
@@ -249,7 +343,10 @@ class _ParentIsolationPlugin:
         if self._has_8_cpu is None:
             import jax
 
-            self._has_8_cpu = len(jax.devices("cpu")) >= 8
+            try:
+                self._has_8_cpu = len(jax.devices("cpu")) >= 8
+            except RuntimeError:
+                self._has_8_cpu = False
         return self._has_8_cpu
 
     def _get_or_start_runner(self, item: pytest.Item, mod_path: Path) -> _ModuleRunner:
@@ -265,6 +362,7 @@ class _ParentIsolationPlugin:
             it.nodeid
             for it in session_items[start:]
             if Path(it.path).resolve() == mod_path
+            and it.get_closest_marker("tpu_test") is None
         ]
         fd_tmp, nodeids_str = tempfile.mkstemp(prefix="mk_nodeids_", suffix=".json")
         with os.fdopen(fd_tmp, "w", encoding="utf-8") as f:
@@ -314,8 +412,10 @@ class _ParentIsolationPlugin:
     def pytest_runtest_protocol(
         self, item: pytest.Item, nextitem: pytest.Item | None
     ) -> bool | None:
+        if item.get_closest_marker("tpu_test") is not None:
+            return None
         mod_path = Path(item.path).resolve()
-        if not _is_mk_path(mod_path):
+        if not _is_mk_path(mod_path, item.config):
             return None
         if self._check_inproc_8_cpu():
             return None
@@ -362,33 +462,220 @@ class _ParentIsolationPlugin:
         ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
         return True
 
+    @pytest.hookimpl(trylast=True)
+    def pytest_runtest_teardown(
+        self, item: pytest.Item, nextitem: pytest.Item | None
+    ) -> None:
+        if not self._runners:
+            _teardown_reclaim_cpu(item, nextitem)
+
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         for mod_path in list(self._runners):
             self._runners.pop(mod_path).close(terminate=True)
 
 
-def register_megakernel_cpu_plugin(config: pytest.Config) -> None:
+def register_megakernel_cpu_plugin(
+    config: pytest.Config, root: Path | str | None = None
+) -> None:
+    """Register the 8-CPU isolation plugin and optionally opt `root` into it.
+
+    Model megakernel test folders must opt in by passing `root=Path(__file__).parent`
+    from their own `conftest.py`, ensuring the same conftest registers
+    `_ChildStreamPlugin` inside the 8-CPU subprocess.
+    """
+    if root is not None:
+        resolved_root = Path(root).resolve()
+        if resolved_root != _DEFAULT_MK_ROOT:
+            _opted_in_roots(config).add(resolved_root)
     config.addinivalue_line(
         "markers", "slow: multi-rank or large-batch CPU interpret tests"
     )
     config.addinivalue_line("markers", "golden: bit-exact golden hash regression tests")
-    if config.pluginmanager.has_plugin(_PLUGIN_NAME):
-        return
     if os.environ.get(_ENV_ACTIVE) == "1":
-        config.pluginmanager.register(
-            _ChildStreamPlugin(
-                os.environ[_ENV_NODEIDS], int(os.environ[_ENV_STREAM_FD])
-            ),
-            _PLUGIN_NAME,
-        )
+        if not config.pluginmanager.has_plugin(_PLUGIN_NAME):
+            _tune_cpu_malloc()
+            config.pluginmanager.register(
+                _ChildStreamPlugin(
+                    os.environ[_ENV_NODEIDS], int(os.environ[_ENV_STREAM_FD])
+                ),
+                _PLUGIN_NAME,
+            )
         return
     if _targets_only_megakernel(config) and not _xla_cpu_initialized():
+        _tune_cpu_malloc()
         os.environ["XLA_FLAGS"] = _with_mk_xla_flags(os.environ.get("XLA_FLAGS", ""))
-    config.pluginmanager.register(_ParentIsolationPlugin(), _PLUGIN_NAME)
+    if not config.pluginmanager.has_plugin(_PLUGIN_NAME):
+        config.pluginmanager.register(_ParentIsolationPlugin(), _PLUGIN_NAME)
+
+
+_BUSY_TPU_SUBSTRINGS = (
+    "device or resource busy",
+    "resource busy",
+    "ebusy",
+    "libtpu_lockfile",
+    "already in use",
+    "chips in use",
+)
+_ABSENT_TPU_SUBSTRINGS = (
+    "unknown backend",
+    "no platforms that are instances of tpu",
+    "could not find any tpu",
+    "no tpu devices",
+    "failed to open libtpu",
+    "not_found: tpu initialization failed",
+)
+
+
+def _is_busy_tpu_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _BUSY_TPU_SUBSTRINGS)
+
+
+def _is_absent_tpu_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _ABSENT_TPU_SUBSTRINGS)
+
+
+# A busy TPU (another process holds it) is waited for, then fails the test:
+# a skip would let a green TPU lane hide that the test never ran.
+_TPU_BUSY_WAIT_S = 120.0
+_TPU_BUSY_FIRST_SLEEP_S = 2.0
+
+
+def _probe_tpu_once() -> list[Any]:
+    """Probe the TPU backend and device 0. Skips when JAX has no TPU backend;
+    raises the busy `RuntimeError` for the caller to retry."""
+    import jax
+    import jax.numpy as jnp
+
+    try:
+        devs = list(jax.devices("tpu"))
+    except RuntimeError as exc:
+        if _is_absent_tpu_error(exc) and not _is_busy_tpu_error(exc):
+            pytest.skip(f"JAX has no TPU backend: {exc}")
+        raise
+    if not devs:
+        pytest.skip("JAX has no TPU devices")
+    jax.device_put(jnp.zeros((1,), dtype=jnp.int32), devs[0]).block_until_ready()
+    return devs
+
+
+def _probe_tpu_devices() -> list[Any]:
+    """Probe the TPU; skip when JAX has no TPU backend. A busy TPU is retried
+    with backoff for up to `_TPU_BUSY_WAIT_S`, then fails with the reason."""
+    from jax.extend import backend as jax_backend
+
+    deadline = time.monotonic() + _TPU_BUSY_WAIT_S
+    delay = _TPU_BUSY_FIRST_SLEEP_S
+    while True:
+        try:
+            return _probe_tpu_once()
+        except RuntimeError as exc:
+            if not _is_busy_tpu_error(exc):
+                raise
+            left = deadline - time.monotonic()
+            if left <= 0:
+                pytest.fail(
+                    f"TPU still busy after {_TPU_BUSY_WAIT_S:.0f}s: {exc}",
+                    pytrace=False,
+                )
+            time.sleep(min(delay, left))
+            delay *= 2
+            # JAX caches a failed backend init: drop it so the retry
+            # initializes the TPU backend again.
+            jax_backend.clear_backends()
+
+
+_tpu_probed: bool = False
+_tpu_skip_reason: str | None = None
+_tpu_fail_reason: str | None = None
+_tpu_probe_error: Exception | None = None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_call(item: pytest.Item) -> None:
+    """Probe the TPU once per process on `tpu_test` items: skip without a TPU
+    backend, fail when it stays busy."""
+    global _tpu_probed, _tpu_skip_reason, _tpu_fail_reason, _tpu_probe_error
+    if (
+        item.get_closest_marker("tpu_test") is None
+        or item.get_closest_marker("spawns_tpu_workers") is not None
+    ):
+        return
+    if not _tpu_probed:
+        _tpu_probed = True
+        try:
+            _probe_tpu_devices()
+        except pytest.skip.Exception as exc:
+            _tpu_skip_reason = str(exc) or "JAX has no TPU backend"
+        except pytest.fail.Exception as exc:
+            _tpu_fail_reason = str(exc) or "TPU busy"
+        except Exception as exc:
+            _tpu_probe_error = exc
+    if _tpu_skip_reason is not None:
+        pytest.skip(_tpu_skip_reason)
+    if _tpu_fail_reason is not None:
+        pytest.fail(_tpu_fail_reason, pytrace=False)
+    if _tpu_probe_error is not None:
+        raise _tpu_probe_error
 
 
 def pytest_configure(config: pytest.Config) -> None:
     register_megakernel_cpu_plugin(config)
+
+
+def conftest_opts_in_root(conftest_path: Path) -> bool:
+    """Return True if `conftest_path` calls `register_megakernel_cpu_plugin` with a
+    non-`None` `root` argument."""
+    if not conftest_path.is_file():
+        return False
+    tree = ast.parse(
+        conftest_path.read_text(encoding="utf-8"), filename=str(conftest_path)
+    )
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_reg = (
+            isinstance(func, ast.Name) and func.id == "register_megakernel_cpu_plugin"
+        ) or (
+            isinstance(func, ast.Attribute)
+            and func.attr == "register_megakernel_cpu_plugin"
+        )
+        if not is_reg:
+            continue
+        root_arg: ast.expr | None = node.args[1] if len(node.args) >= 2 else None
+        for kw in node.keywords:
+            if kw.arg == "root":
+                root_arg = kw.value
+        if root_arg is not None and not (
+            isinstance(root_arg, ast.Constant) and root_arg.value is None
+        ):
+            return True
+    return False
+
+
+def tpu_mesh(R: int) -> Any:
+    """Return an `R`-device TPU `Mesh`; skips without a TPU backend, fails
+    when the TPU stays busy."""
+    import numpy as np
+    from jax.sharding import Mesh
+
+    devs = _probe_tpu_devices()
+    if len(devs) < R:
+        pytest.skip(f"Requires >= {R} TPU devices, found {len(devs)}")
+    return Mesh(np.asarray(devs[:R]), ("tp",))
+
+
+def host_device(fallback: Any) -> Any:
+    """Prefer CPU for reference input construction when available, else `fallback`."""
+    import jax
+
+    try:
+        cpu_devs = jax.devices("cpu")
+    except RuntimeError:
+        cpu_devs = []
+    return cpu_devs[0] if cpu_devs else fallback
 
 
 @pytest.fixture

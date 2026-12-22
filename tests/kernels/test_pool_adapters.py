@@ -118,6 +118,18 @@ def test_out_of_block_region_rejected():
         pool_adapters.gather_region(pool, idx, tok0=48, ntok=32, out_dtype=jnp.float32)
 
 
+def test_view_wider_than_pool_lanes_rejected():
+    pool = _pool()
+    idx = jnp.asarray([0], dtype=jnp.int32)
+    with pytest.raises(ValueError, match="wider than the pool"):
+        pool_adapters.gather_region(
+            pool, idx, tok0=0, ntok=8, out_dtype=jnp.float32, out_lanes=2 * LANES
+        )
+    vals = jnp.zeros((1, 4, 2 * LANES), jnp.float32)
+    with pytest.raises(ValueError, match="wider than the pool"):
+        pool_adapters.scatter_region(pool, vals, idx, tok0=0, ntok=8)
+
+
 @pytest.mark.tpu_test
 class TestSidePoolGeometry:
     """The envelope side pool: bf16 (nb, 1, rows, 128), same-dtype payload.
@@ -355,7 +367,7 @@ class TestLaneSplitGather:
         assert narrow.shape == ref.shape, (narrow.shape, ref.shape)
         assert (narrow.view(jnp.int32) == ref.view(jnp.int32)).all()
 
-    def test_f32_lane_merge_scatter_roundtrip(self):
+    def test_f32_lane_split_scatter_roundtrip(self):
         import jax.numpy as jnp
 
         from vllm_torchtpu.kernels import pool_adapters
@@ -373,6 +385,81 @@ class TestLaneSplitGather:
         pool2 = pool_adapters.scatter_region(pool, narrow, idx, tok0=0, ntok=self.BS)
         # writing back exactly what was read must leave bytes unchanged
         assert (pool2.view(jnp.int16) == pool.view(jnp.int16)).all()
+
+
+@pytest.mark.tpu_test
+class TestLaneSplitWindow:
+    """out_lanes narrower than pool lanes on the split > 1 window path
+    (``_gather_window`` / ``_scatter_window``)."""
+
+    NB, BS, KH, PACK, LANES = 6, 64, 1, 2, 256
+    OUT_LANES = 128
+
+    def _pool(self):
+        return _arange_pool(
+            (self.NB, self.BS, self.KH, self.PACK, self.LANES), jnp.bfloat16
+        )
+
+    def _vals(self, num_reqs, ntok):
+        # One f32 per pool token row and lane, split into OUT_LANES rows.
+        # BF16 values widened to f32, so each word's low half is zero: the
+        # pool is BF16, and TPU canonicalizes BF16 NaN payloads and flushes
+        # BF16 denormals when it moves the pool, which arbitrary f32 low
+        # halves could hit.
+        rows = ntok * self.LANES // self.OUT_LANES
+        rng = np.random.default_rng(2)
+        return jnp.asarray(
+            rng.standard_normal((num_reqs, rows, self.OUT_LANES)), dtype=jnp.bfloat16
+        ).astype(jnp.float32)
+
+    def test_split_lane_split_matches_per_block_and_roundtrips(self):
+        # Manager block = 3 kernel blocks: the window path.
+        pool = self._pool()
+        mgr = jnp.array([1, 0], dtype=jnp.int32)
+        multi = pool_adapters.gather_region(
+            pool,
+            mgr,
+            tok0=0,
+            ntok=2 * self.BS,
+            out_dtype=jnp.float32,
+            out_lanes=self.OUT_LANES,
+            split=3,
+        )
+        singles = jnp.concatenate(
+            [
+                pool_adapters.gather_region(
+                    pool,
+                    mgr * 3 + j,
+                    tok0=0,
+                    ntok=self.BS,
+                    out_dtype=jnp.float32,
+                    out_lanes=self.OUT_LANES,
+                )
+                for j in range(2)
+            ],
+            axis=1,
+        )
+        assert multi.shape == singles.shape
+        assert (multi.view(jnp.int32) == singles.view(jnp.int32)).all()
+
+        vals = self._vals(2, 2 * self.BS)
+        pool2 = pool_adapters.scatter_region(
+            pool, vals, mgr, tok0=0, ntok=2 * self.BS, split=3
+        )
+        got = pool_adapters.gather_region(
+            pool2,
+            mgr,
+            tok0=0,
+            ntok=2 * self.BS,
+            out_dtype=jnp.float32,
+            out_lanes=self.OUT_LANES,
+            split=3,
+        )
+        assert (got.view(jnp.int32) == vals.view(jnp.int32)).all()
+        # The third kernel block of each manager block is copied through.
+        before = np.asarray(pool.view(jnp.int16))
+        after = np.asarray(pool2.view(jnp.int16))
+        np.testing.assert_array_equal(after[[2, 5]], before[[2, 5]])
 
 
 @pytest.mark.tpu_test

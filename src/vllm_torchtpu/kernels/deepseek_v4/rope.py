@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import dataclasses
 import functools
 from typing import cast
 
@@ -28,67 +27,6 @@ from vllm_torchtpu.utils import largest_divisor
 LANE = 128
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class CosSinRef(pltpu.BufferedRef):
-    """Per-token gather of ``cos_sin_cache`` rows into a ``(tile_n, rotary_dim)``"""
-
-    tile_n: int = dataclasses.field(metadata=dict(static=True))
-
-    @classmethod
-    def create(
-        cls, *, spec: pl.BlockSpec, dtype: jnp.dtype, buffer_count: int, tile_n: int
-    ) -> "CosSinRef":
-        standard_ref = pltpu.BufferedRef.create(
-            spec=spec,
-            dtype_or_type=dtype,
-            buffer_type=pltpu.BufferType.INPUT,
-            buffer_count=buffer_count,
-            grid_rank=1,
-            use_lookahead=False,
-        )
-        return cls(
-            tile_n=tile_n,
-            **{
-                f.name: getattr(standard_ref, f.name)
-                for f in dataclasses.fields(pltpu.BufferedRef)
-            },
-        )
-
-    def copy_in(
-        self,
-        src_ref: tuple[jax.Ref, jax.Ref],
-        grid_indices: tuple[int | jax.Array, ...],
-    ) -> None:
-        assert self.sem_recvs is not None
-        assert self.window_ref is not None
-        cos_sin_cache_ref, positions_ref = src_ref
-        slot = self.current_copy_in_slot
-        sem = self.sem_recvs.at[slot]
-        pid = grid_indices[0]
-
-        dest_ref = cast(jax.Ref, self.window_ref.at[slot])  # (tile_n, rotary_dim)
-        width = self.window_ref.shape[-1]
-
-        @pl.loop(0, self.tile_n, unroll=True)
-        def _(i):
-            position = positions_ref[pid * self.tile_n + i]
-            src = cos_sin_cache_ref.at[position, pl.ds(0, width)]
-            pltpu.make_async_copy(src, dest_ref.at[i, :], sem).start()
-
-    def wait_in(
-        self,
-        src_ref: tuple[jax.Ref, jax.Ref],
-        grid_indices: tuple[int | jax.Array, ...],
-    ) -> None:
-        del src_ref, grid_indices
-        assert self.sem_recvs is not None
-        assert self.window_ref is not None
-        slot = self.current_wait_in_slot
-        vmem_ref = self.window_ref.at[slot]
-        pltpu.make_async_copy(vmem_ref, vmem_ref, self.sem_recvs.at[slot]).wait()
 
 
 def _lane_gather(operand: jax.Array, indices: jax.Array) -> jax.Array:
@@ -171,7 +109,7 @@ def _rope_body(
     rotary_dim: int,
     inverse: bool,
     out_dtype: jnp.dtype,
-    quant_dtype: jnp.dtype | None,
+    quant_dtype: jax.typing.DTypeLike | None,
 ) -> None:
     """Process one ``(tile_n, [num_heads,] LANE)`` chunk.
 
@@ -203,11 +141,9 @@ def _rope_body(
 
 
 def _kernel(
-    # scalar prefetch
-    positions_ref: jax.Ref,
     # HBM inputs
     x_hbm_ref: jax.Ref,
-    cos_sin_cache_hbm_ref: jax.Ref,
+    cos_sin_hbm_ref: jax.Ref,
     # HBM outputs: (out,) aliased onto x_hbm_ref, or (q, scales) when quantizing
     *out_hbm_refs: jax.Ref,
     num_tiles: int,
@@ -220,7 +156,7 @@ def _kernel(
     in_dtype: jnp.dtype,
     out_dtype: jnp.dtype,
     cos_sin_dtype: jnp.dtype,
-    quant_dtype: jnp.dtype | None,
+    quant_dtype: jax.typing.DTypeLike | None,
 ) -> None:
     def x_index_map(i):
         if len(x_block_shape) == 3:
@@ -236,9 +172,7 @@ def _kernel(
         memory_space=pltpu.VMEM,
         index_map=lambda i: (i, 0),
     )
-    cos_sin_alloc = CosSinRef.create(
-        spec=cos_sin_spec, dtype=cos_sin_dtype, buffer_count=2, tile_n=tile_n
-    )
+    cos_sin_alloc = pltpu.BufferedRef.input(cos_sin_spec, cos_sin_dtype, buffer_count=2)
 
     if quant_dtype is None:
         del x_hbm_ref  # aliased to the output; read/written through the latter.
@@ -288,7 +222,7 @@ def _kernel(
     def _run(allocations):
         pipeline(
             *x_ref_args,
-            (cos_sin_cache_hbm_ref, positions_ref),
+            cos_sin_hbm_ref,
             *out_ref_args,
             allocations=allocations,
         )
@@ -311,28 +245,57 @@ def _qnorm_rope_body(
     Per-head RMSNorm (no weight) over the whole ``head_dim``, then the same
     rotation ``_rope_body`` applies.
     """
-    x = x_ref[...].astype(jnp.float32)
+    out_ref[...] = _qnorm_rope_values(
+        x_ref[...], cos_sin_ref[...], rotary_dim=rotary_dim, eps=eps, inverse=inverse
+    ).astype(out_dtype)
+
+
+def _qnorm_rope_values(x, cos_sin, *, rotary_dim: int, eps: float, inverse: bool):
+    """Per-head RMSNorm, then RoPE on the last lane block; heads independent."""
+    x = x.astype(jnp.float32)
     rms = jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + eps)
     y = x * rms
 
     # Only the last lane block holds roped channels; the rest of the row passes
     # through with nothing but the norm applied.
     tail = y[..., -LANE:]
-    cos, sin = _cos_sin_lanes(cos_sin_ref[...], rotary_dim=rotary_dim, inverse=inverse)
+    cos, sin = _cos_sin_lanes(cos_sin, rotary_dim=rotary_dim, inverse=inverse)
     assert tail.ndim == 3
     cos = cos[:, None, :]
     sin = sin[:, None, :]
     roped = tail * cos + _rotate_gptj(tail) * sin
+    return jnp.concatenate([y[..., :-LANE], roped], axis=-1)
 
-    out_ref[...] = jnp.concatenate([y[..., :-LANE], roped], axis=-1).astype(out_dtype)
+
+def _qnorm_rope_pair_body(
+    current_heads_ref: jax.Ref,
+    neighbor_heads_ref: jax.Ref,
+    cos_sin_ref: jax.Ref,
+    out_ref: jax.Ref,
+    *,
+    current_head_start: jax.Array,
+    neighbor_head_start: jax.Array,
+    rotary_dim: int,
+    eps: float,
+    out_dtype: jnp.dtype,
+) -> None:
+    """One ``(tile_n, num_heads, head_dim)`` output chunk from the two half-head
+    inputs: the same per-head values ``_qnorm_rope_body`` computes."""
+    cos_sin = cos_sin_ref[...]
+    kw = dict(rotary_dim=rotary_dim, eps=eps, inverse=False)
+    half = current_heads_ref.shape[1]
+    out_ref[:, pl.ds(current_head_start, half), :] = _qnorm_rope_values(
+        current_heads_ref[...], cos_sin, **kw
+    ).astype(out_dtype)
+    out_ref[:, pl.ds(neighbor_head_start, half), :] = _qnorm_rope_values(
+        neighbor_heads_ref[...], cos_sin, **kw
+    ).astype(out_dtype)
 
 
 def _qnorm_rope_kernel(
-    # scalar prefetch
-    positions_ref: jax.Ref,
     # HBM inputs
     x_hbm_ref: jax.Ref,
-    cos_sin_cache_hbm_ref: jax.Ref,
+    cos_sin_hbm_ref: jax.Ref,
     # HBM output, aliased onto x_hbm_ref
     out_hbm_ref: jax.Ref,
     *,
@@ -355,9 +318,7 @@ def _qnorm_rope_kernel(
         memory_space=pltpu.VMEM,
         index_map=lambda i: (i, 0),
     )
-    cos_sin_alloc = CosSinRef.create(
-        spec=cos_sin_spec, dtype=cos_sin_dtype, buffer_count=2, tile_n=tile_n
-    )
+    cos_sin_alloc = pltpu.BufferedRef.input(cos_sin_spec, cos_sin_dtype, buffer_count=2)
 
     pipeline = pltpu.emit_pipeline(
         functools.partial(
@@ -381,7 +342,7 @@ def _qnorm_rope_kernel(
     def _run(allocations):
         pipeline(
             x_hbm_ref,
-            (cos_sin_cache_hbm_ref, positions_ref),
+            cos_sin_hbm_ref,
             out_hbm_ref,
             allocations=allocations,
         )
@@ -391,23 +352,21 @@ def _qnorm_rope_kernel(
 
 def _rope_call(
     x: jax.Array,
-    positions: jax.Array,
-    cos_sin_cache: jax.Array,
+    cos_sin: jax.Array,
     *,
     inverse: bool,
-    quant_dtype: jnp.dtype | None,
+    quant_dtype: jax.typing.DTypeLike | None,
     name: str,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Builds the ``pallas_call``; see the public wrappers for the contract."""
     if x.ndim not in (2, 3):
         raise ValueError(f"x must be rank 2 or 3, got {x.shape}")
-    assert positions.ndim == 1 and positions.shape[0] == x.shape[0]
-    assert cos_sin_cache.ndim == 2
+    assert cos_sin.ndim == 2 and cos_sin.shape[0] == x.shape[0]
 
     num_tokens = x.shape[0]
     head_dim = x.shape[-1]
     rows_per_token = x.shape[1] if x.ndim == 3 else 1
-    rotary_dim = cos_sin_cache.shape[1]
+    rotary_dim = cos_sin.shape[1]
 
     assert head_dim % LANE == 0
     assert rotary_dim % 2 == 0 and rotary_dim <= LANE
@@ -434,14 +393,14 @@ def _rope_call(
         inverse=inverse,
         in_dtype=x.dtype,
         out_dtype=x.dtype,
-        cos_sin_dtype=cos_sin_cache.dtype,
+        cos_sin_dtype=cos_sin.dtype,
         quant_dtype=quant_dtype,
     )
 
     if quant_dtype is None:
         out_shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
         out_specs = pl.BlockSpec(memory_space=pltpu.HBM)
-        input_output_aliases = {1: 0}  # x (after the scalar prefetch) -> out
+        input_output_aliases = {0: 0}  # x -> out
     else:
         out_shape = (
             jax.ShapeDtypeStruct(x.shape, quant_dtype),
@@ -453,11 +412,10 @@ def _rope_call(
         )
         input_output_aliases = {}
 
-    grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=1,
+    grid_spec = pl.GridSpec(
         in_specs=(
             pl.BlockSpec(memory_space=pltpu.HBM),  # x
-            pl.BlockSpec(memory_space=pltpu.HBM),  # cos_sin_cache
+            pl.BlockSpec(memory_space=pltpu.HBM),  # cos_sin
         ),
         out_specs=out_specs,
     )
@@ -472,7 +430,7 @@ def _rope_call(
             disable_bounds_checks=True,
         ),
         name=name,
-    )(positions, x, cos_sin_cache)
+    )(x, cos_sin)
 
 
 @functools.partial(
@@ -482,8 +440,7 @@ def _rope_call(
 )
 def rope(
     x: jax.Array,  # [num_tokens, head_dim] | [num_tokens, num_heads, head_dim]
-    positions: jax.Array,  # [num_tokens] int
-    cos_sin_cache: jax.Array,  # [max_position, rotary_dim] float32
+    cos_sin: jax.Array,  # [num_tokens, rotary_dim] float32
     *,
     inverse: bool = False,
     name: str = "rope",
@@ -492,10 +449,8 @@ def rope(
 
     Args:
       x: ``[num_tokens, head_dim]`` or ``[num_tokens, num_heads, head_dim]``.
-      positions: ``[num_tokens]``, the RoPE position of each token.
-      cos_sin_cache: ``[max_position, rotary_dim]``, ``[cos | sin]`` packed side
-        by side (``rotary_dim // 2`` columns each), as built by
-        ``DeepseekV4ScalingRotaryEmbedding``.
+      cos_sin: ``[num_tokens, rotary_dim]``, per-token ``[cos | sin]`` rows packed
+        side by side (``rotary_dim // 2`` columns each).
       inverse: negate ``sin``, i.e. apply the transposed rotation.
       name: kernel name.
 
@@ -507,8 +462,7 @@ def rope(
         jax.Array,
         _rope_call(
             x,
-            positions,
-            cos_sin_cache,
+            cos_sin,
             inverse=inverse,
             quant_dtype=None,
             name=name,
@@ -523,8 +477,7 @@ def rope(
 )
 def qnorm_rope(
     x: jax.Array,  # [num_tokens, num_heads, head_dim] | [num_tokens, head_dim]
-    positions: jax.Array,  # [num_tokens] int
-    cos_sin_cache: jax.Array,  # [max_position, rotary_dim] float32
+    cos_sin: jax.Array,  # [num_tokens, rotary_dim] float32
     *,
     eps: float = 1e-6,
     inverse: bool = False,
@@ -532,13 +485,12 @@ def qnorm_rope(
 ) -> jax.Array:
     """Per-head RMSNorm (no weight) fused with DeepSeek-V4 RoPE."""
     assert x.ndim == 3
-    assert positions.ndim == 1 and positions.shape[0] == x.shape[0]
-    assert cos_sin_cache.ndim == 2
+    assert cos_sin.ndim == 2 and cos_sin.shape[0] == x.shape[0]
 
     num_tokens = x.shape[0]
     head_dim = x.shape[-1]
     rows_per_token = x.shape[1]
-    rotary_dim = cos_sin_cache.shape[1]
+    rotary_dim = cos_sin.shape[1]
     assert head_dim % LANE == 0
     assert rotary_dim % 2 == 0 and rotary_dim <= LANE
     tile_n = largest_divisor(num_tokens, cap=64)
@@ -553,14 +505,13 @@ def qnorm_rope(
         eps=eps,
         inverse=inverse,
         in_dtype=x.dtype,
-        cos_sin_dtype=cos_sin_cache.dtype,
+        cos_sin_dtype=cos_sin.dtype,
     )
 
-    grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=1,
+    grid_spec = pl.GridSpec(
         in_specs=(
             pl.BlockSpec(memory_space=pltpu.HBM),  # x
-            pl.BlockSpec(memory_space=pltpu.HBM),  # cos_sin_cache
+            pl.BlockSpec(memory_space=pltpu.HBM),  # cos_sin
         ),
         out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
     )
@@ -569,23 +520,167 @@ def qnorm_rope(
         kernel,
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
         grid_spec=grid_spec,
-        input_output_aliases={1: 0},  # x (after the scalar prefetch) -> out
+        input_output_aliases={0: 0},  # x -> out
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=DEFAULT_VMEM_LIMIT_BYTES,
             disable_bounds_checks=True,
         ),
         name=name,
-    )(positions, x, cos_sin_cache)
+    )(x, cos_sin)
+
+
+def _qnorm_rope_pair_kernel(
+    chiplet_index_ref: jax.Ref,  # SMEM int32 [1]: the current chiplet's index (0 or 1)
+    current_heads_hbm_ref: jax.Ref,
+    neighbor_heads_hbm_ref: jax.Ref,
+    cos_sin_hbm_ref: jax.Ref,
+    out_hbm_ref: jax.Ref,
+    *,
+    num_tiles: int,
+    tile_n: int,
+    half: int,
+    head_dim: int,
+    rotary_dim: int,
+    eps: float,
+    in_dtype: jnp.dtype,
+    cos_sin_dtype: jnp.dtype,
+) -> None:
+    # Runtime data, so both chiplets of a pair compile the same program.
+    chiplet_index = chiplet_index_ref[0]
+    current_first_tile = chiplet_index * num_tiles  # the current chiplet's rows
+    current_head_start = pl.multiple_of(chiplet_index * half, half)
+    neighbor_head_start = pl.multiple_of((1 - chiplet_index) * half, half)
+    current_heads_spec = pl.BlockSpec(
+        block_shape=(tile_n, half, head_dim),
+        memory_space=pltpu.VMEM,
+        index_map=lambda i: (current_first_tile + i, 0, 0),
+    )
+    neighbor_heads_spec = pl.BlockSpec(
+        block_shape=(tile_n, half, head_dim),
+        memory_space=pltpu.VMEM,
+        index_map=lambda i: (i, 0, 0),
+    )
+    out_spec = pl.BlockSpec(
+        block_shape=(tile_n, 2 * half, head_dim),
+        memory_space=pltpu.VMEM,
+        index_map=lambda i: (i, 0, 0),
+    )
+    cos_sin_spec = pl.BlockSpec(
+        block_shape=(tile_n, rotary_dim),
+        memory_space=pltpu.VMEM,
+        index_map=lambda i: (i, 0),
+    )
+    pipeline = pltpu.emit_pipeline(
+        functools.partial(
+            _qnorm_rope_pair_body,
+            current_head_start=current_head_start,
+            neighbor_head_start=neighbor_head_start,
+            rotary_dim=rotary_dim,
+            eps=eps,
+            out_dtype=in_dtype,
+        ),
+        grid=(num_tiles,),
+        in_specs=[current_heads_spec, neighbor_heads_spec, cos_sin_spec],
+        out_specs=[out_spec],
+    )
+    allocations = (
+        pltpu.BufferedRef.input(current_heads_spec, in_dtype, buffer_count=2),
+        pltpu.BufferedRef.input(neighbor_heads_spec, in_dtype, buffer_count=2),
+        pltpu.BufferedRef.input(cos_sin_spec, cos_sin_dtype, buffer_count=2),
+        pltpu.BufferedRef.output(out_spec, in_dtype, buffer_count=2),
+    )
+
+    @pl.with_scoped(allocations=allocations)
+    def _run(allocations):
+        pipeline(
+            current_heads_hbm_ref,
+            neighbor_heads_hbm_ref,
+            cos_sin_hbm_ref,
+            out_hbm_ref,
+            allocations=allocations,
+        )
+
+    _run()
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "name"))
+def qnorm_rope_pair(
+    current_heads: jax.Array,  # [2T, half, head_dim]: both chiplets' tokens
+    neighbor_heads: jax.Array,  # [T, half, head_dim]: the current chiplet's tokens
+    cos_sin: jax.Array,  # [T, rotary_dim] float32: the current chiplet's tokens
+    chiplet_index: jax.Array,  # int32 [1]: the current chiplet's index (0 or 1)
+    *,
+    eps: float = 1e-6,
+    name: str = "qnorm_rope_pair",
+) -> jax.Array:
+    """``qnorm_rope`` of the current chiplet's tokens over all heads, read from
+    the two half-head blocks in place.
+
+    ``current_heads`` holds the current chiplet's half of the heads for both
+    chiplets' tokens (chiplet 0's rows, then chiplet 1's); ``neighbor_heads``
+    holds the neighboring chiplet's half for the current chiplet's tokens.
+    Returns ``[T, 2 * half, head_dim]``, bit-identical to ``qnorm_rope`` of the
+    concatenated q, without building it.
+    """
+    assert cos_sin.ndim == 2
+    num_tokens = cos_sin.shape[0]
+    _, half, head_dim = current_heads.shape
+    assert current_heads.shape == (2 * num_tokens, half, head_dim)
+    assert neighbor_heads.shape == (num_tokens, half, head_dim)
+    assert chiplet_index.shape == (1,)
+    assert head_dim % LANE == 0
+    rotary_dim = cos_sin.shape[1]
+    assert rotary_dim % 2 == 0 and rotary_dim <= LANE
+    tile_n = largest_divisor(num_tokens, cap=64)
+    num_tiles = num_tokens // tile_n
+    kernel = functools.partial(
+        _qnorm_rope_pair_kernel,
+        num_tiles=num_tiles,
+        tile_n=tile_n,
+        half=half,
+        head_dim=head_dim,
+        rotary_dim=rotary_dim,
+        eps=eps,
+        in_dtype=current_heads.dtype,
+        cos_sin_dtype=cos_sin.dtype,
+    )
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        # The kernel DMAs its tiles itself, so the inputs may stay wherever XLA
+        # placed them.
+        in_specs=(
+            pl.BlockSpec(memory_space=pl.ANY),  # current_heads
+            pl.BlockSpec(memory_space=pl.ANY),  # neighbor_heads
+            pl.BlockSpec(memory_space=pl.ANY),  # cos_sin
+        ),
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+    )
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(
+            (num_tokens, 2 * half, head_dim), current_heads.dtype
+        ),
+        grid_spec=grid_spec,
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=DEFAULT_VMEM_LIMIT_BYTES,
+            disable_bounds_checks=True,
+        ),
+        name=name,
+    )(
+        jnp.asarray(chiplet_index, jnp.int32),
+        current_heads,
+        neighbor_heads,
+        cos_sin,
+    )
 
 
 @functools.partial(jax.jit, static_argnames=("inverse", "quant_dtype", "name"))
 def rope_quant(
     x: jax.Array,  # [num_tokens, head_dim] | [num_tokens, num_heads, head_dim]
-    positions: jax.Array,  # [num_tokens] int
-    cos_sin_cache: jax.Array,  # [max_position, rotary_dim] float32
+    cos_sin: jax.Array,  # [num_tokens, rotary_dim] float32
     *,
     inverse: bool = False,
-    quant_dtype: jnp.dtype = jnp.float8_e4m3fn,
+    quant_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
     name: str = "rope_quant",
 ) -> tuple[jax.Array, jax.Array]:
     """RoPE fused with per-row dynamic quantization of the rotated values.
@@ -597,8 +692,7 @@ def rope_quant(
         tuple[jax.Array, jax.Array],
         _rope_call(
             x,
-            positions,
-            cos_sin_cache,
+            cos_sin,
             inverse=inverse,
             quant_dtype=quant_dtype,
             name=name,

@@ -18,9 +18,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
+from vllm.model_executor.layers.attention import Attention
+from vllm.v1.attention.backend import AttentionType
 
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
     _hybrid_mamba_state_layout,
+    _tpu_attention_kv_geometry,
+    _tpu_attention_slot_size_bytes,
     update_tpu_block_size_and_slot_config,
 )
 
@@ -192,6 +196,8 @@ def vllm_config():
     vllm_config.parallel_config = MagicMock()
     vllm_config.parallel_config.tensor_parallel_size = 1
     vllm_config.parallel_config.prefill_context_parallel_size = 1
+    # No layers registered: block sizing falls back to ModelConfig geometry.
+    vllm_config.compilation_config = SimpleNamespace(static_forward_context={})
     return vllm_config
 
 
@@ -302,6 +308,40 @@ def test_tp_sharding_changes_the_physical_gdn_fit(vllm_config):
     # SSM=512 rows, raw conv=12 rows, tiled conv=16 rows.
     assert vllm_config.cache_config.block_size == 768
     assert vllm_config.cache_config.mamba_page_size_padded == 768 * 1024
+
+
+def test_qwen3_5_27b_tp2_startup_fit(vllm_config):
+    """Pins the Qwen3.5/3.6-27B TP=2 hybrid cache layout: 16 K / 48 V linear
+    heads shard to 8 K + 24 V local heads per rank, requiring 1600 pool rows
+    (1792 tokens after 256-token kernel block alignment)."""
+    _configure_hybrid(vllm_config, tp_size=2)
+    vllm_config.model_config.architecture = "Qwen3_5ForConditionalGeneration"
+    vllm_config.model_config.hf_text_config = SimpleNamespace(
+        linear_num_key_heads=16,
+        linear_num_value_heads=48,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+    )
+
+    _update(
+        vllm_config,
+        backend_cls=FakePlainAttentionBackend,
+        model_cls=FakeConfiguredGdnModel,
+    )
+    # Local SSM: 24*128*128*4 = 1.5 MiB (1536 rows). Pooled GDN Conv uses
+    # fp32 (4 B): 3*(8+8+24)*128*4 = 61440 B = 60 rows, rounded to 64 physical
+    # rows -> 1600 total rows.
+    assert vllm_config.cache_config.block_size == 1600
+    assert vllm_config.cache_config.mamba_page_size_padded == 1600 * 1024
+
+    vllm_config.cache_config.block_size = 256
+    vllm_config.cache_config.mamba_block_size = 256
+    _update(vllm_config, model_cls=FakeConfiguredGdnModel)
+    # 1600 aligned to this backend's 256-token kernel block is 1792.
+    assert vllm_config.cache_config.block_size == 1792
+    assert vllm_config.cache_config.mamba_block_size == 1792
+    assert vllm_config.cache_config.mamba_page_size_padded == 1792 * 1024
 
 
 def test_fit_has_no_fixed_16_token_alignment(vllm_config):
@@ -501,3 +541,113 @@ def test_hybrid_gdn_pcp_rejects_non_sharding_shape_calculator(vllm_config):
         update_tpu_block_size_and_slot_config(
             vllm_config, FakeBatchedRPAAttentionBackend
         )
+
+
+def _pallas_backend_for_fit():
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+    class PallasBackendForFit(PallasAttentionBackend):
+        """Real Pallas page geometry with a fixed minimum page size."""
+
+        @staticmethod
+        def get_min_page_size(_vllm_config):
+            return 16
+
+    return PallasBackendForFit
+
+
+def _attention_layer(num_kv_heads, head_size, backend, attn_type=AttentionType.DECODER):
+    """A registered `Attention` with only the fields block sizing reads."""
+    layer = Attention.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    layer.num_kv_heads = num_kv_heads
+    layer.head_size = head_size
+    layer.attn_type = attn_type
+    layer.attn_backend = backend
+    return layer
+
+
+def _register(vllm_config, **layers):
+    vllm_config.compilation_config.static_forward_context = dict(layers)
+
+
+def test_kv_geometry_reads_the_first_matching_decoder_attention(vllm_config):
+    backend_cls = _pallas_backend_for_fit()
+    _register(
+        vllm_config,
+        **{
+            "vision.attn": _attention_layer(
+                16, 64, backend_cls, AttentionType.ENCODER_ONLY
+            ),
+            "draft.attn": _attention_layer(1, 256, FakeBatchedRPAAttentionBackend),
+            "layers.3.attn": _attention_layer(2, 128, backend_cls),
+            "layers.7.attn": _attention_layer(1, 256, backend_cls),
+        },
+    )
+    # Skips the encoder-only layer and the layer on another backend.
+    assert _tpu_attention_kv_geometry(vllm_config, backend_cls) == (2, 128)
+
+
+@pytest.mark.parametrize("unmatched_layers", [False, True])
+def test_kv_geometry_falls_back_to_model_config(vllm_config, unmatched_layers):
+    backend_cls = _pallas_backend_for_fit()
+    if unmatched_layers:
+        _register(
+            vllm_config,
+            not_attention=torch.nn.Linear(1, 1),
+            other_backend=_attention_layer(2, 128, FakeBatchedRPAAttentionBackend),
+        )
+    # No layer matches (or none is registered yet, as before load_model).
+    # get_num_kv_heads / get_head_size from the fixture: 1 x 256.
+    assert _tpu_attention_kv_geometry(vllm_config, backend_cls) == (1, 256)
+
+
+def _slot_bytes(vllm_config, backend_cls, block_size=1):
+    geometry = _tpu_attention_kv_geometry(vllm_config, backend_cls)
+    return _tpu_attention_slot_size_bytes(
+        vllm_config, backend_cls, block_size, geometry
+    )
+
+
+def test_folded_fp8_layer_halves_the_slot_and_matches_the_pallas_page(vllm_config):
+    _configure_hybrid(vllm_config)  # fp8 KV, 1 local KV head, head_dim 256.
+    backend_cls = _pallas_backend_for_fit()
+    assert _slot_bytes(vllm_config, backend_cls) == 1024
+
+    # The layer registers its 256-wide fp8 head folded into two 128-lane rows.
+    _register(vllm_config, **{"layers.3.attn": _attention_layer(2, 128, backend_cls)})
+    assert _slot_bytes(vllm_config, backend_cls) == 512
+    _update(vllm_config, backend_cls=backend_cls)
+
+    # 512 B per token: SSM=2048 rows + pooled fp32 conv 96 -> 128 rows.
+    block_size = vllm_config.cache_config.block_size
+    assert block_size == 2176
+    assert vllm_config.cache_config.mamba_block_size == block_size
+    fp8 = torch.float8_e4m3fn
+    # The pool slot equals one page of the layer the model registers.
+    assert backend_cls.get_kv_cache_shape(3, block_size, 2, 128, fp8) == (
+        3,
+        block_size,
+        1,
+        4,
+        128,
+    )
+    assert (
+        vllm_config.cache_config.mamba_page_size_padded
+        == backend_cls.get_kv_cache_page_size_bytes(block_size, 2, 128, fp8)
+        == block_size * 512
+    )
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8", "auto"])
+def test_unfolded_layer_keeps_the_1024_byte_page(vllm_config, cache_dtype):
+    _configure_hybrid(vllm_config)
+    vllm_config.cache_config.cache_dtype = cache_dtype  # auto: model dtype bf16.
+    backend_cls = _pallas_backend_for_fit()
+    _register(vllm_config, **{"layers.3.attn": _attention_layer(1, 256, backend_cls)})
+
+    assert _slot_bytes(vllm_config, backend_cls) == 1024
+    _update(vllm_config, backend_cls=backend_cls)
+    # 1024 B per token: SSM=1024 rows + pooled fp32 conv 48 -> 64 rows.
+    assert vllm_config.cache_config.block_size == 1088
+    assert vllm_config.cache_config.mamba_page_size_padded == 1088 * 1024

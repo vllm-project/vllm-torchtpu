@@ -33,11 +33,6 @@
     {
       "path": "src/vllm_torchtpu/__init__.py",
       "name": "missing-attribute",
-      "concise_description": "Object of class `ModuleType` has no attribute `_promote_local_kv_cache_specs`"
-    },
-    {
-      "path": "src/vllm_torchtpu/__init__.py",
-      "name": "missing-attribute",
       "concise_description": "Object of class `FunctionType` has no attribute `_tpu_dcp_fine_prefix_patch`"
     },
     {
@@ -71,39 +66,9 @@
       "concise_description": "Object of class `FunctionType` has no attribute `_tpu_same_step_prefix_hit_patch`"
     },
     {
-      "path": "src/vllm_torchtpu/distributed/kv_transfer/kv_scatter.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `NoneType` has no attribute `custom_jax_kernel`"
-    },
-    {
-      "path": "src/vllm_torchtpu/distributed/kv_transfer/tpu_connector.py",
-      "name": "unsupported-operation",
-      "concise_description": "Cannot set item in `dict[str, LoadMeta]`"
-    },
-    {
-      "path": "src/vllm_torchtpu/distributed/kv_transfer/tpu_connector.py",
-      "name": "unsupported-operation",
-      "concise_description": "Cannot set item in `dict[str, LoadMeta]`"
-    },
-    {
-      "path": "src/vllm_torchtpu/distributed/kv_transfer/tpu_connector.py",
-      "name": "unsupported-operation",
-      "concise_description": "Cannot set item in `dict[str, LoadMeta]`"
-    },
-    {
       "path": "src/vllm_torchtpu/distributed/kv_transfer/tpu_connector.py",
       "name": "unbound-name",
       "concise_description": "`payload` may be uninitialized"
-    },
-    {
-      "path": "src/vllm_torchtpu/distributed/kv_transfer/tpu_connector_stats.py",
-      "name": "bad-assignment",
-      "concise_description": "`list[float | int | tuple[str, str, float]]` is not assignable to dict value type `float | int`"
-    },
-    {
-      "path": "src/vllm_torchtpu/distributed/kv_transfer/tpu_connector_stats.py",
-      "name": "unbound-name",
-      "concise_description": "`descriptors` may be uninitialized"
     },
     {
       "path": "src/vllm_torchtpu/kernels/experimental/adaptive_fused_moe/host.py",
@@ -349,21 +314,6 @@
       "path": "src/vllm_torchtpu/models/vllm/qwen3_vl_patch.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `FunctionType` has no attribute `_tpu_qwen3_vl_vision_transformer_patch`"
-    },
-    {
-      "path": "src/vllm_torchtpu/omni/platform.py",
-      "name": "bad-override",
-      "concise_description": "Class member `OmniTpuPlatform.dist_backend` overrides parent class `TpuPlatform` in an inconsistent manner"
-    },
-    {
-      "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `ModuleType` has no attribute `build_app`"
-    },
-    {
-      "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `ModuleType` has no attribute `_tpu_kernel_reload_patch`"
     },
     {
       "path": "src/vllm_torchtpu/runner/tpu_runner.py",

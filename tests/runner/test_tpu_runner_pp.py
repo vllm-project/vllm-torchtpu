@@ -16,6 +16,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 from vllm.sequence import IntermediateTensors
@@ -23,10 +24,16 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 
 from vllm_torchtpu.core.pp_chunk_scheduler import SCHEDULER_CLS
 from vllm_torchtpu.core.pp_chunks import chunk_buckets, chunk_granularity
-from vllm_torchtpu.distributed.pp_ring import PPRing, hbm_reserve_bytes
-from vllm_torchtpu.distributed.pp_wave import PPWave
+from vllm_torchtpu.distributed.pp_buffered import PPBuffered, _flush, hbm_reserve_bytes
+from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+    _TOPK_ROWS_UPDATE_OP,
+)
 from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
 from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner.pcp import PcpManager
+from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+    InterleavedPcpShardingPlan,
+)
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
@@ -39,12 +46,15 @@ def _runner(**attrs):
     runner._pp_intermediate_template = None
     runner._pp_topk_buffer = None
     runner._pp_pending_kv_save_nan_check = None
+    runner._megakernel = None
+    runner._token_lookback = None
     for name in (
         "forward_model",
         "_pp_intermediate_tensors",
         "_pp_take_topk_indices",
         "_pp_outgoing_tensors",
         "_sample_tokens_pp_intermediate_stage",
+        "_build_kv_connector_output",
         "sample_tokens",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
@@ -137,6 +147,52 @@ class TestTopkHandoff:
         # rows this forward does not cover are untouched
         assert torch.equal(buffer[16:], torch.zeros(48, 4, dtype=torch.int32))
 
+    @pytest.mark.parametrize("rows", [64, 16])
+    def test_handed_on_indices_survive_the_next_forward_writing_the_table(
+        self, monkeypatch, aliasing_clone, rows
+    ):
+        # torch_tpu may satisfy a clone of a view by aliasing the source's
+        # buffer, which the TPU test below shows for a full-table view; CPU
+        # torch always copies, so mimic that for a view that covers its whole
+        # base, and replace fresh_buffer by its TPU branch (`+ 0`). The
+        # handed-on indices must still hold this step's rows after the next
+        # forward rewrites (on TPU: donates) the table.
+        runner, buffer = self._runner_with_buffer()
+        buffer.copy_(torch.arange(buffer.numel(), dtype=torch.int32).view_as(buffer))
+        want = buffer[:rows].clone()
+        aliasing_clone()
+        monkeypatch.setattr(tpu_runner, "fresh_buffer", lambda t: t + 0)
+
+        out = runner._pp_outgoing_tensors({"hidden_states": torch.zeros(rows, 8)}, rows)
+        buffer.fill_(-1)
+
+        handed = out["topk_indices"]
+        assert (
+            handed.untyped_storage().data_ptr() != buffer.untyped_storage().data_ptr()
+        )
+        assert torch.equal(handed, want)
+
+    @pytest.mark.tpu_test
+    def test_handed_on_indices_survive_the_table_being_donated_on_tpu(self):
+        # The hazard on real hardware: a full-table step hands on the whole
+        # table, and the next forward's row update donates the table's buffer
+        # before the queued send reads the handed-on indices.
+
+        rows, width = 256, 128
+        table = torch.full((rows, width), 3, dtype=torch.int32, device="tpu")
+        runner = _runner(_pp_topk_buffer=table)
+        hidden = torch.zeros(rows, 8, device="tpu")
+
+        out = runner._pp_outgoing_tensors({"hidden_states": hidden}, rows)
+        handed = out["topk_indices"]
+        _flush((handed,))  # as PPBuffered.end_forward does before queueing
+        update = torch.full((rows, width), 9, dtype=torch.int32, device="tpu")
+        table.copy_(_TOPK_ROWS_UPDATE_OP(table, update))
+
+        assert torch.equal(
+            handed.cpu(), torch.full((rows, width), 3, dtype=torch.int32)
+        )
+
     def test_a_stage_handed_no_indices_is_refused(self):
         runner, _ = self._runner_with_buffer()
         tensors = IntermediateTensors({"hidden_states": torch.zeros(16, 8)})
@@ -224,8 +280,9 @@ class TestHandOffConstruction:
     def _runner(self):
         runner = SimpleNamespace(
             _add_pipeline_chunk_buckets=lambda: None,
+            _megakernel=None,
             parallel_config=SimpleNamespace(pipeline_parallel_size=4),
-            _pp_wave=None,
+            _pp_handoff=None,
             _pp_intermediate_template=None,
             _pp_topk_buffer=None,
             max_num_tokens=64,
@@ -253,38 +310,26 @@ class TestHandOffConstruction:
             def warmup(self):
                 built.append("warmup")
 
-        monkeypatch.setattr(tpu_runner, "PPRing", type("PPRing", (Fake,), {}))
-        monkeypatch.setattr(tpu_runner, "PPWave", type("PPWave", (Fake,), {}))
+        monkeypatch.setattr(tpu_runner, "PPBuffered", type("PPBuffered", (Fake,), {}))
         return built
 
-    def test_the_ring_flag_builds_the_ring_with_its_depth(self, monkeypatch, built):
-        monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
-        monkeypatch.setenv("TPU_PP_RING_DEPTH", "3")
+    def test_the_handoff_is_built_with_its_depth(self, monkeypatch, built):
+        monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "3")
         runner = self._runner()
 
         TPUModelRunner.capture_model(runner)
 
         device = torch.device("cpu")
-        assert built == [("PPRing", (device, 64, TEMPLATE), {"depth": 3}), "warmup"]
-        assert type(runner._pp_wave).__name__ == "PPRing"
+        assert built == [("PPBuffered", (device, 64, TEMPLATE), {"depth": 3}), "warmup"]
+        assert type(runner._pp_handoff).__name__ == "PPBuffered"
 
-    def test_the_default_builds_the_wave(self, monkeypatch, built):
-        monkeypatch.delenv("TPU_PP_HANDOFF", raising=False)
-        runner = self._runner()
-
-        TPUModelRunner.capture_model(runner)
-
-        device = torch.device("cpu")
-        assert built == [("PPWave", (device, 64, TEMPLATE), {}), "warmup"]
-
-    def test_only_the_ring_reserves_memory_for_its_buffers(self, monkeypatch):
-        monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
-        monkeypatch.setenv("TPU_PP_RING_DEPTH", "3")
+    def test_a_pipeline_reserves_the_handoff_memory(self, monkeypatch):
+        monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "3")
         runner = self._runner()
 
         reserve = TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner)
 
-        # sized before capture_model builds the ring, from the same template;
+        # sized before capture_model builds the hand-off, from the same template;
         # the zero residuals count every token bucket
         assert runner._pp_intermediate_template is TEMPLATE
         assert reserve == hbm_reserve_bytes(64, TEMPLATE, 3, 8 + 16 + 32 + 64) > 0
@@ -299,30 +344,36 @@ class TestHandOffConstruction:
             hbm_reserve_bytes(64, TEMPLATE, 3, 8 + 16 + 32 + 64 + chunk_rows)
         )
         runner.vllm_config = None
-        monkeypatch.setenv("TPU_PP_HANDOFF", "wave")
-        assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner) == 0
-        monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
         runner.parallel_config.pipeline_parallel_size = 1
         assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner) == 0
 
 
-class TestRingForwardRows:
+class TestBufferedForwardRows:
     def _runner(self, scheduled, *, max_reqs=8, most_model_len=None, most_reqs=None):
         req_ids = [f"r{i}" for i in range(len(scheduled))]
         runner = SimpleNamespace(
-            input_batch=SimpleNamespace(num_reqs=len(scheduled), req_ids=req_ids),
+            input_batch=SimpleNamespace(
+                num_reqs=len(scheduled),
+                req_ids=req_ids,
+                req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
+                num_computed_tokens_cpu=np.zeros(len(scheduled), dtype=np.int32),
+                num_prompt_tokens=np.asarray(scheduled, dtype=np.int32),
+            ),
             most_model_len=most_model_len,
             num_reqs_max_model_len=max_reqs,
             num_reqs_most_model_len=most_reqs,
             num_tokens_paddings=[16, 32, 64, 128],
+            max_num_tokens=128,
             _dp_target_bucket=None,
             sequence_layout_planner=AllSequenceLayoutPlanner(),
+            pcp_manager=None,
         )
         for name in ("_pp_forward_rows", "_count_input_chunks"):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
         scheduler_output = SimpleNamespace(
             num_scheduled_tokens=dict(zip(req_ids, scheduled)),
             total_num_scheduled_tokens=sum(scheduled),
+            scheduled_encoder_inputs={},
         )
         return runner, scheduler_output
 
@@ -348,15 +399,46 @@ class TestRingForwardRows:
         runner._dp_target_bucket = 64
         assert runner._pp_forward_rows(scheduler_output) == [64]
 
+    def test_pcp_interleaved_plan_sizes_local_padded_rows(self):
+        runner, scheduler_output = self._runner([20, 5])
+        runner.pcp_manager = PcpManager(
+            InterleavedPcpShardingPlan(
+                pcp_size=2,
+                pcp_rank=0,
+                interleave_size=16,
+                max_num_batched_tokens=256,
+            )
+        )
+        runner.sequence_layout_planner = None
+        assert runner._pp_forward_rows(scheduler_output) == [16]
+        runner._dp_target_bucket = 64
+        assert runner._pp_forward_rows(scheduler_output) == [64]
+
+        # Multi-chunk case: chunk 1 (40 tokens) exceeds r0's prompt length (20),
+        # so passing start_index=0 for chunk 1 fails boundary validation.
+        multi_runner, multi_scheduler_output = self._runner([20, 40], max_reqs=1)
+        multi_runner.pcp_manager = PcpManager(
+            InterleavedPcpShardingPlan(
+                pcp_size=2,
+                pcp_rank=0,
+                interleave_size=16,
+                max_num_batched_tokens=256,
+            )
+        )
+        multi_runner.sequence_layout_planner = None
+        assert multi_runner._pp_forward_rows(multi_scheduler_output) == [16, 32]
+        multi_runner._dp_target_bucket = 64
+        assert multi_runner._pp_forward_rows(multi_scheduler_output) == [64, 64]
+
 
 class _Stop(Exception):
     pass
 
 
-class TestRingStepPosting:
+class TestBufferedStepPosting:
     """execute_model posts a step's receives before preparing any forward."""
 
-    def _run(self, wave, *, first=False, tokens=37):
+    def _run(self, handoff, *, first=False, tokens=37):
         def stop():
             raise _Stop
 
@@ -368,13 +450,20 @@ class TestRingStepPosting:
             _reorder_batch_for_rpa=lambda _so: (0, 0),
             _count_input_chunks=lambda _so: (2, 1),
             _any_decode=lambda _so: False,
+            _dp_local_prompt_logprob_rows=lambda _so: 0,
+            _dp_lockstep_enabled=lambda: False,
             _dp_coordinated_step=lambda *_a, **_kw: (None, 2),
-            _pp_wave=wave,
+            pcp_manager=None,
+            _adaptive_verification=None,
+            _routed_experts=None,
+            _readmit_trimmed_drafts=lambda *_a: None,
+            _pp_handoff=handoff,
             _pp_is_first=first,
             _pp_forward_rows=lambda _so: [32, 16],
             supports_mm_inputs=False,
             phase_based_profiler=None,
             _is_async_drafter=False,
+            model_adapter=None,
             # the first call after the posting point
             _greedy_top_tokens_this_step=stop,
         )
@@ -389,43 +478,16 @@ class TestRingStepPosting:
         return None
 
     def test_a_later_stage_posts_every_forward_of_the_step(self):
-        ring = MagicMock(spec=PPRing)
-        self._run(ring)
-        ring.begin_step.assert_called_once_with([32, 16])
+        handoff = MagicMock(spec=PPBuffered)
+        self._run(handoff)
+        handoff.begin_step.assert_called_once_with([32, 16])
 
     def test_the_first_stage_posts_nothing(self):
-        ring = MagicMock(spec=PPRing)
-        self._run(ring, first=True)
-        ring.begin_step.assert_not_called()
+        handoff = MagicMock(spec=PPBuffered)
+        self._run(handoff, first=True)
+        handoff.begin_step.assert_not_called()
 
     def test_a_step_without_tokens_posts_nothing(self):
-        ring = MagicMock(spec=PPRing)
-        assert self._run(ring, tokens=0) is EMPTY_MODEL_RUNNER_OUTPUT
-        ring.begin_step.assert_not_called()
-
-    def test_the_wave_has_no_step_to_begin(self):
-        # The wave has no begin_step: reaching for it would raise.
-        wave = MagicMock(spec=PPWave)
-        self._run(wave)
-        assert wave.step.call_count == 1
-
-
-class TestRingPushAndSettle:
-    def test_push_and_settle_hand_nothing_on(self, monkeypatch):
-        from vllm.distributed import parallel_state
-
-        def no_transfer(*args, **kwargs):
-            raise AssertionError("the ring transferred something")
-
-        monkeypatch.setattr(torch.distributed, "isend", no_transfer)
-        monkeypatch.setattr(torch.distributed, "irecv", no_transfer)
-        monkeypatch.setattr(
-            parallel_state,
-            "get_pp_group",
-            lambda: SimpleNamespace(rank_in_group=1, world_size=4, ranks=[0, 1, 2, 3]),
-        )
-        ring = PPRing(torch.device("cpu"), 64, TEMPLATE)
-        runner = _runner(_pp_wave=ring)
-        for name in ("pp_push", "pp_settle"):
-            getattr(TPUModelRunner, name)(runner)
-        assert ring.transfers == 0 and not ring._sends
+        handoff = MagicMock(spec=PPBuffered)
+        assert self._run(handoff, tokens=0) is EMPTY_MODEL_RUNNER_OUTPUT
+        handoff.begin_step.assert_not_called()

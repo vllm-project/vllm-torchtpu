@@ -11,29 +11,54 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
 import subprocess
 import sys
 
 
-def test_package_imports_before_vllm():
+def _run_python(code: str, timeout: int = 60) -> None:
     result = subprocess.run(
-        [sys.executable, "-c", "import vllm_torchtpu; import vllm"],
+        [sys.executable, "-c", code],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=timeout,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_package_imports_before_vllm():
+    _run_python("import vllm_torchtpu; import vllm")
 
 
 def test_submodule_imports_before_vllm_initialization_completes():
+    _run_python("import vllm_torchtpu.layers.adapter.quantization.fp8; import vllm")
+
+
+def test_sitecustomize_wraps_startup_cli_env_setup_subprocess():
+    _run_python(
+        "from vllm.entrypoints.common.startup import cli_env_setup; "
+        "assert getattr(cli_env_setup, '_experimental_rust_wrapped', False)"
+    )
+
+
+def test_sitecustomize_rust_cli_delegation_subprocess():
     result = subprocess.run(
         [
             sys.executable,
-            "-c",
-            "import vllm_torchtpu.layers.adapter.quantization.fp8; import vllm",
+            "-m",
+            "vllm.entrypoints.cli.main",
+            "serve",
+            "m",
+            "--invalid-option-for-rvllm",
         ],
         capture_output=True,
         text=True,
-        timeout=30,
+        env={
+            **dict(os.environ),
+            "VLLM_TPU_EXPERIMENTAL_USE_RUST": "1",
+            "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": "/bin/true",
+        },
+        timeout=60,
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 2, (result.stdout, result.stderr)
+    assert "rvllm: error:" in result.stderr

@@ -27,7 +27,6 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
-    KVCacheBlock,
     get_block_hash,
     get_group_id,
     get_request_block_hasher,
@@ -52,8 +51,8 @@ PREFILL_CHECKPOINT_ALIGNMENT = 1
 def pin_upstream_block_pool(monkeypatch) -> None:
     """Restores the unpatched BlockPool lookups for one test.
 
-    The same-step-hit patch hides blocks hashed since the last schedule(),
-    which these tests never call.
+    The same-step-hit patch hides blocks hashed since the last
+    `KVCacheManager.new_step_starts()`.
     """
     for name in ("_insert_block_hash", "get_cached_block"):
         monkeypatch.setattr(BlockPool, name, inspect.unwrap(getattr(BlockPool, name)))
@@ -69,6 +68,7 @@ class Geometry:
     eagle: bool
     budget: int
     retention: int | None
+    lookahead: int = 0
 
     def reserves_every_chunk(self) -> bool:
         """Whether the manager reserves a checkpoint on every chunk that has
@@ -109,16 +109,19 @@ def make_kv_cache_manager(geometry: Geometry, num_blocks: int = 4096) -> KVCache
         # The scheduler passes use_eagle_block_drop, True under MTP.
         use_eagle=geometry.eagle,
         enable_kv_cache_events=True,
+        num_hash_lookahead_tokens=geometry.lookahead,
     )
 
 
-def make_request(request_id: str, token_ids: list[int], hash_block: int) -> Request:
+def make_request(
+    request_id: str, token_ids: list[int], hash_block: int, lookahead: int = 0
+) -> Request:
     return Request(
         request_id,
         token_ids,
         SamplingParams(max_tokens=8),
         None,
-        block_hasher=get_request_block_hasher(hash_block, sha256),
+        block_hasher=get_request_block_hasher(hash_block, sha256, lookahead),
     )
 
 
@@ -146,6 +149,7 @@ class Lockstep:
             hash_block_size=geometry.hash_block,
             use_eagle=geometry.eagle,
             use_eagle_block_drop=geometry.eagle,
+            num_hash_lookahead_tokens=geometry.lookahead,
             max_num_scheduled_tokens=geometry.budget,
             scheduler_config=SimpleNamespace(
                 long_prefill_token_threshold=geometry.budget
@@ -164,6 +168,7 @@ class Lockstep:
             mamba_block_size=geometry.block,
             alignment=PREFILL_CHECKPOINT_ALIGNMENT,
             drop_eagle_block=geometry.eagle,
+            num_hash_lookahead_tokens=geometry.lookahead,
         )
         self.requests: dict[str, Request] = {}
         self.tables: dict[str, list[int]] = {}
@@ -355,17 +360,18 @@ class Lockstep:
                     "offload offer over the wrong state",
                     entry,
                 )
-        for key, blocks in self.pool.cached_block_hash_to_block._cache.items():
+        cached = self.pool.cached_block_hash_to_block
+        # vLLM stores one block id per key; _dup_ids holds every id (the
+        # primary included) for keys with more than one block.
+        for key, block_id in cached._cache.items():
             if get_group_id(key) != MAMBA_GROUP:
                 continue
-            for block in (
-                [blocks] if isinstance(blocks, KVCacheBlock) else blocks.values()
-            ):
+            for cached_id in cached._dup_ids.get(key, (block_id,)):
                 expected = get_block_hash(key)
-                if self.content.get(block.block_id) != expected:
-                    assert self._is_partial_hit_copy(block.block_id, expected), (
+                if self.content.get(cached_id) != expected:
+                    assert self._is_partial_hit_copy(cached_id, expected), (
                         "prefix-cache entry over the wrong state",
-                        block.block_id,
+                        cached_id,
                     )
 
     def _is_partial_hit_copy(self, block_id: int, expected: object) -> bool:
