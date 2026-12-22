@@ -69,6 +69,8 @@ steps:
     steps:
       # Nightly only: default-settings P/D disagg variant; the production
       # settings step below (`qwen35-pcp4-2tp2dp`) covers PR / merge queue.
+      # Existing `integration_*` keys are kept (without `nightly_`) on the
+      # moved steps to preserve Buildkite step history.
       # RUN_ROOT is relative: a pod has no writable /perf_eval_results, and only
       # what is under ARTIFACTS_DIR is uploaded before the pod is deleted.
       - label: "Integration: Nightly qwen35-pcp4-dp4-disagg-correctness"
@@ -119,10 +121,12 @@ steps:
             env DECODE_MULTI_PORT_DP=1
             bash ./scripts/vllm/integration/run_qwen35_pcp4_2tp2dp_disagg_correctness.sh
 
-      # Nightly only: PCP/TP/DCP disagg variant; `qwen35-pcp4-2tp2dp` covers
-      # PR / merge queue. The prefill and decode layout (ROLE, PREFILL_*,
-      # DECODE_*, TPU_RAIDEN_DST_SHARDS, VLLM_KV_CACHE_LAYOUT) is the script's
-      # own default; those names do not reach the pod.
+      # Nightly only: the only TP+DCP decode disagg handoff test (`DECODE_DCP=2`);
+      # no PR or merge-queue step covers DCP decode (`qwen35-pcp4-2tp2dp` runs
+      # `DECODE_TP=2`, `DECODE_DP=2` without DCP). Key kept without `nightly_`
+      # to preserve Buildkite step history. The prefill and decode layout (ROLE,
+      # PREFILL_*, DECODE_*, TPU_RAIDEN_DST_SHARDS, VLLM_KV_CACHE_LAYOUT) is
+      # the script's own default; those names do not reach the pod.
       - label: "Integration: Nightly qwen35-pcp4tp1-tp4dcp2-disagg-correctness"
         key: "integration_qwen35_pcp4tp1_tp4dcp2_disagg_correctness"
         if: *nightly_v7x_only
@@ -264,9 +268,10 @@ steps:
 
       # Nightly only: Kimi-K3 (hybrid MLA + KDA) prefix caching and host KV
       # offload in one boot; large (~443 GiB) checkpoint streaming makes it
-      # heavy for PR / merge queue. Not staged: the rig's default MODEL is the
-      # gs:// copy, streamed with runai_streamer, since ~443 GiB does not fit
-      # an agent's disk.
+      # heavy for PR / merge queue (no PR step runs Kimi-K3). Key kept without
+      # `nightly_` to preserve Buildkite step history. Not staged: the rig's
+      # default MODEL is the gs:// copy, streamed with runai_streamer, since
+      # ~443 GiB does not fit an agent's disk.
       - label: "Integration: Nightly k3-pruned75-apc-offload-correctness"
         key: "integration_k3_pruned75_apc_offload_correctness"
         if: *nightly_v7x_only
@@ -319,9 +324,10 @@ steps:
       # None uploads artifacts. The pod is deleted when the run ends and these
       # submit a manifest rather than going through run.sh's upload wrapper, so the
       # logs are the record - as for the multihost step above.
-      # Nightly only: two-host 8-chip disagg variant; `qwen35-pcp4-2tp2dp`
-      # covers single-host disagg and `qwen35-gpc-correctness` covers two-host
-      # role-per-host submission in PR / merge queue.
+      # Nightly only: two-host 8-chip PCP8 -> TP2xDP4 disagg test; PR / merge
+      # queue keeps single-host disagg (`qwen35-pcp4-2tp2dp`) and two-host
+      # role-per-host GPC (`qwen35-gpc-correctness`). Key kept without
+      # `nightly_` to preserve Buildkite step history.
       - label: "Integration: Nightly qwen35-pcp8-2tp4dp-disagg-correctness"
         key: "integration_qwen35_pcp8_2tp4dp_disagg_correctness"
         if: *nightly_v7x_only
