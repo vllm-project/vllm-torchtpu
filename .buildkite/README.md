@@ -241,7 +241,13 @@ Test Engine suite, `tpu-ci`. Each step sets a distinct `location-prefix`
 `v7x/general-pr/` and `v7x/multichip-pr/`), so the suite records each lane's
 and generation's test durations under its own paths (`v7x/general-pr/tests/...`,
 `cpu-pr/tests/...`) and bktec balances every step's shards on its own
-durations. A new generation gets its prefix from `TPU_GENERATION`.
+durations. A new generation gets its prefix from `TPU_GENERATION`. Only
+canonical `main` and `main` merge-queue builds (`vllm-torchtpu-ci` with no
+overrides/canaries, and `vllm-torchtpu-functional` on `main` with no
+canary/commit/version overrides) upload results to `tpu-ci`; all other builds
+(PRs, vLLM/TorchTPU canaries, dev, and override builds) receive
+`upload-results: false` in their `tests` plugin config so `bktec` still splits
+shards without polluting flakiness or duration stats.
 
 The `integration` and `perf` lanes go up the same way as `tests`, once per
 generation in `TPU_GENERATION_FILES`: their eight-core steps take a v6e 2x4
