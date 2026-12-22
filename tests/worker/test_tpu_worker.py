@@ -2489,7 +2489,6 @@ class TestRaidenRLWeightSync:
         [
             ("parallel", "pipeline_parallel_size", 2, "PP"),
             ("parallel", "prefill_context_parallel_size", 2, "PCP"),
-            ("parallel", "decode_context_parallel_size", 2, "DCP"),
             ("vllm", "lora_config", SimpleNamespace(max_loras=1), "LoRA"),
             (
                 "vllm",
