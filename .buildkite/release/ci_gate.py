@@ -104,20 +104,20 @@ def _newest(all_statuses, context):
 
 
 def _build_number(build):
-    """The Buildkite build number at the end of a build status's URL."""
+    """The Buildkite build number at the end of a build status's URL, or None
+    if it doesn't end in one."""
     tail = build["target_url"].rsplit("/", 1)[-1]
-    return int(tail) if tail.isdigit() else -1
+    return int(tail) if tail.isdigit() else None
 
 
 def _builds(all_statuses, context):
-    """The newest status of each `context` build of the commit, newest build
-    first: by build number, since a build that started earlier can post its
-    last status later."""
+    """The newest status of each `context` build of the commit, in posting
+    order (newest first)."""
     builds = {}
     for s in all_statuses:
         if s["context"] == context:
             builds.setdefault(s["target_url"], s)
-    return sorted(builds.values(), key=_build_number, reverse=True)
+    return list(builds.values())
 
 
 def _steps(all_statuses, context, build):
@@ -151,6 +151,14 @@ def _check_build(sha, all_statuses, context, *, required, skip_light_perf=False)
     the newest build."""
     if skip_light_perf:
         builds = _builds(all_statuses, context)
+        if unnumbered := [b for b in builds if _build_number(b) is None]:
+            return None, (
+                f"can't tell the build number of {context} build "
+                f"{unnumbered[0]['target_url']}."
+            )
+        # Newest build first: by build number, since a build that started
+        # earlier can post its last status later.
+        builds.sort(key=_build_number, reverse=True)
         build = None
         for b in builds:
             if not _is_light_perf_run(all_statuses, context, b):

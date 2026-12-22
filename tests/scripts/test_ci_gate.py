@@ -345,6 +345,24 @@ class TestCiGateNightlyWorkflows(unittest.TestCase):
         self.assertIsNone(url)
         self.assertIn(f"newest {PERFORMANCE} build of {SHA} is failure", reason)
 
+    def test_build_without_a_number_rejected(self) -> None:
+        # The order of the builds rests on their numbers, so a build URL
+        # without one fails the gate instead of sorting behind the others.
+        statuses = [
+            {
+                "context": PERFORMANCE,
+                "state": "failure",
+                "target_url": f"{_builds(PERFORMANCE)}12?tab=jobs",
+            },
+            build(9, "success", PERFORMANCE),
+            step(9, HEAVY, "success", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, UNIT, "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"can't tell the build number of {PERFORMANCE} build", reason)
+
     def test_newer_build_without_steps_not_skipped(self) -> None:
         # A build that hasn't posted step statuses yet may be a heavy one.
         statuses = [
