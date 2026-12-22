@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -439,6 +440,10 @@ def _stage_fp4(
         for v in previous or ()
         if v.staged_fp4 and v.tensor.data_ptr() != 0
     }
+    if os.environ.get("TPU_RAIDEN_STAGE_FP4", "0") != "1":
+        # Direct float4_e2m1fn_x2 binding via 4-bit tpu_sync_torch (cl/1050271333):
+        # zero extra HBM staging buffers.
+        return list(variables)
     out = []
     for v in variables:
         if v.tensor.dtype == FP4_PACKED_DTYPE:
@@ -459,17 +464,20 @@ def _stage_fp4(
 
 
 def _l1_sum(v: BoundVariable, param: torch.Tensor | None = None) -> torch.Tensor:
-    """L1 of what the model serves: for a staged fp4 variable, the installed
-    parameter (its bytes), not the staging buffer Raiden writes."""
+    """L1 of what the model serves: for an fp4 variable (staged or direct),
+    unpack its nibbles to match tunix's `compute_checksums(packed_4bit=...)`."""
     if v.staged_fp4:
         src = v.tensor if param is None else _fp4_to_bytes(param.detach())
         return _fp4_bytes_l1_sum(src.detach())
+    if v.tensor.dtype == FP4_PACKED_DTYPE:
+        return _fp4_bytes_l1_sum(_fp4_to_bytes(v.tensor.detach()))
     return v.tensor.detach().abs().sum(dtype=torch.float32)
 
 
 def _logical_numel(v: BoundVariable) -> int:
-    """Element count, with two fp4 values per staged byte."""
-    return v.tensor.numel() * (2 if v.staged_fp4 else 1)
+    """Element count, with two fp4 values per packed byte."""
+    is_fp4 = v.staged_fp4 or v.tensor.dtype == FP4_PACKED_DTYPE
+    return v.tensor.numel() * (2 if is_fp4 else 1)
 
 
 def _get_ws_lib() -> Any:
