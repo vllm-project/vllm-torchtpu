@@ -478,6 +478,27 @@ def test_init_device_keeps_the_chip_the_spawn_named_for_an_ep_dp_worker(monkeypa
     assert os.environ["TPU_VISIBLE_DEVICES"] == "5"
 
 
+def test_init_device_preserves_ray_subhost_tpu_visible_chips(monkeypatch):
+    """A sub-host Ray worker (dp_size=1, TP=2 on an 8-chip node) keeps the
+    executor-assigned TPU_VISIBLE_CHIPS even though LOCAL_RANK starts at 0."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_CHIP_0_ON_TRAY_1_ORDER
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "5")
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "5")
+    pc = ParallelConfig(tensor_parallel_size=2, numa_bind=False)
+
+    _init_device(pc, rank=1, local_rank=1)
+
+    assert os.environ["LOCAL_RANK"] == "1"
+    assert os.environ["LOCAL_WORLD_SIZE"] == "8"
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "5"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "5"
+
+
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
     monkeypatch.setenv("WORLD_SIZE", "8")
 
