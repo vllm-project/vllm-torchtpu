@@ -1099,7 +1099,7 @@ def test_sp_build_options_match_the_plain_build():
         renormalize=True,
         mesh=mesh,
         capacity=256,
-        height_rungs=2,
+        height_rungs=1,  # the SP op's (fused_moe_ep._SP_HEIGHT_RUNGS)
         commit_slab=True,
         weight_format=WeightFormat.FP4,
         rhs_qb=qb,
