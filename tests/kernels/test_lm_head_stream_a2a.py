@@ -11,9 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The streaming LM head with its row-block all-to-all fused in
-(`lm_head_logits_all_to_all`) in interpret mode over 8 CPU devices: the same
-bits as `lm_head_logits` on every rank then XLA's all-to-all."""
+"""The streaming LM head with its row-block all-to-all (or all-gather) fused
+in (`lm_head_logits_all_to_all`) in interpret mode over 8 CPU devices: the
+same bits as `lm_head_logits` on every rank then XLA's all-to-all (or
+all-gather)."""
 
 import numpy as np
 import pytest
@@ -56,10 +57,10 @@ def _inputs(rows, vocab, seed=0):
     return x, w
 
 
-def _fused(x, w):
+def _fused(x, w, **kw):
     ranks = np.arange(N, dtype=np.int32)
     f = jax.shard_map(
-        lambda x, w, r: kernel.lm_head_logits_all_to_all(x, w, r, N),
+        lambda x, w, r: kernel.lm_head_logits_all_to_all(x, w, r, N, **kw),
         mesh=_mesh(),
         in_specs=(P("x"),) * 3,
         out_specs=P("x"),
@@ -68,9 +69,11 @@ def _fused(x, w):
     return np.asarray(jax.jit(f)(x, w, ranks))
 
 
-def _unfused(x, w):
+def _unfused(x, w, gather=False):
     def body(x, w):
         shard = kernel.lm_head_logits(x, w)
+        if gather:
+            return jax.lax.all_gather(shard, "x")
         blocks = shard.reshape(N, -1, shard.shape[-1])
         return jax.lax.all_to_all(blocks, "x", 0, 0, tiled=True)
 
@@ -93,6 +96,16 @@ def test_fused_equals_head_then_all_to_all(interpret, rows, vocab):
     got, want = _fused(x, w), _unfused(x, w)
     assert got.shape == want.shape == (N * N, rows // N, vocab)
     assert np.array_equal(got.view(np.int16), want.view(np.int16))
+
+
+@pytest.mark.parametrize("rows,vocab", [(16, 3 * 512 + 432), (3, 512)])
+def test_fused_gather_equals_head_then_all_gather(interpret, rows, vocab):
+    x, w = _inputs(rows, vocab)
+    lanes = -(-vocab // 128) * 128
+    got = _fused(x, w, gather=True, out_cols=lanes)
+    want = _unfused(x, w, gather=True)
+    assert got.shape == (N * N, rows, lanes) and want.shape == (N * N, rows, vocab)
+    assert np.array_equal(got[..., :vocab].view(np.int16), want.view(np.int16))
 
 
 def test_rows_must_split(interpret):

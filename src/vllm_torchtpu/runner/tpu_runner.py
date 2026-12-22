@@ -11889,7 +11889,38 @@ class TPUModelRunner(GPUModelRunner):
         if self.is_pooling_model:
             return torch.empty((0,), device=hidden_states.device)
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
+        fused = self._selected_logits_fused(selected)
+        if fused is not None:
+            return fused
         return self.model.compute_logits(selected)
+
+    def _streamed_lm_head_a2a(self) -> torch.nn.Module | None:
+        """The target's LM head when its fused all-to-all / all-gather ops are
+        armed (TPU_LM_HEAD_STREAM_A2A), else None."""
+        model = self.model
+        if hasattr(model, "get_language_model"):
+            model = model.get_language_model()
+        head = getattr(model, "lm_head", None)
+        # Checked first: an armed head means the module is already imported
+        # (its import registers ops, which a traced program must not do).
+        if getattr(getattr(head, "quant_method", None), "a2a", None) is None:
+            return None
+        return head
+
+    def _selected_logits_fused(self, selected: torch.Tensor) -> torch.Tensor | None:
+        """`compute_logits(selected)` from the streamed LM head with its
+        all-gather fused in (TPU_LM_HEAD_STREAM_A2A), or None when it is not
+        armed or the call does not fit it."""
+        head = self._streamed_lm_head_a2a()
+        if head is None:
+            return None
+        from vllm_torchtpu.layers.adapter import lm_head_stream
+
+        recv = lm_head_stream.selected_logits_all_gather(head, selected)
+        if recv is None:
+            return None
+        vocab = self.model.logits_processor.org_vocab_size
+        return recv.permute(1, 0, 2).reshape(recv.shape[1], -1)[:, :vocab]
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_selected_logit_rows(
@@ -12034,13 +12065,8 @@ class TPUModelRunner(GPUModelRunner):
         before the head (each row's logits do not depend on the call's other
         rows: checked when it arms), so one kernel computes and sends them.
         None when it is not armed or the call does not fit it."""
-        model = self.model
-        if hasattr(model, "get_language_model"):
-            model = model.get_language_model()
-        head = getattr(model, "lm_head", None)
-        # Checked first: an armed head means the module is already imported
-        # (its import registers ops, which a traced program must not do).
-        if getattr(getattr(head, "quant_method", None), "a2a", None) is None:
+        head = self._streamed_lm_head_a2a()
+        if head is None:
             return None
         from vllm.distributed import get_tp_group
 

@@ -199,7 +199,13 @@ def lm_head_logits(x: jax.Array, w: jax.Array, interpret=False) -> jax.Array:
 
 
 def lm_head_logits_all_to_all(
-    x: jax.Array, w: jax.Array, rank: jax.Array, n: int, interpret=False
+    x: jax.Array,
+    w: jax.Array,
+    rank: jax.Array,
+    n: int,
+    gather: bool = False,
+    out_cols: int | None = None,
+    interpret=False,
 ) -> jax.Array:
     """`lm_head_logits` of ``x [n * rpr, hidden]`` on this rank's vocab shard
     ``w [vocab, hidden]`` with the all-to-all of its row blocks fused in: row
@@ -208,14 +214,21 @@ def lm_head_logits_all_to_all(
     ``shard_map`` over a 1-D mesh of ``n`` ranks; ``rank`` (int32 ``[1]``) is
     this device's mesh index.
 
-    Returns ``[n, rpr, vocab]``: ``[s]`` is rank ``s``'s logits of this
-    rank's row block, what `lm_head_logits` on every rank then an all-to-all
-    of its ``[n, rpr, vocab]`` output deliver (the same per-row dot, moved)."""
+    Returns ``[n, rpr, out_cols]``: ``[s, :, :vocab]`` is rank ``s``'s logits
+    of this rank's row block, what `lm_head_logits` on every rank then an
+    all-to-all of its ``[n, rpr, vocab]`` output deliver (the same per-row
+    dot, moved). ``gather``: every rank receives all of ``x``'s rows instead
+    (an all-gather, ``rpr`` = rows). ``out_cols`` (>= vocab, default vocab)
+    pads the columns; the pad columns are not written."""
     rows, hidden = x.shape
     vocab = w.shape[0]
-    rpr = rows // n
-    if rpr * n != rows:
+    blocks = 1 if gather else n
+    rpr = rows // blocks
+    if rpr * blocks != rows:
         raise ValueError(f"{rows} rows do not split over {n} ranks")
+    out_cols = out_cols or vocab
+    if out_cols < vocab:
+        raise ValueError(f"{out_cols} output columns for a {vocab}-row shard")
     ch = CHUNK_ROWS
     full, tail = vocab // ch, _tail(vocab)
     mesh = pl.DeviceIdType.MESH
@@ -236,18 +249,23 @@ def lm_head_logits_all_to_all(
     ):
         me = rank_ref[0]
 
+        def block(d):
+            return 0 if gather else d
+
         def sends(src, s, cols):
             """The chunk's copies from staging ``src`` (send semaphore ``s``):
             this rank's own block, then one per peer, the i-th to me + i (no
             two ranks' i-th sends share a target)."""
             out = [
-                pltpu.make_async_copy(src.at[me], o_hbm.at[me, :, cols], send_sem.at[s])
+                pltpu.make_async_copy(
+                    src.at[block(me)], o_hbm.at[me, :, cols], send_sem.at[s]
+                )
             ]
             for step in range(1, n):
                 d = lax.rem(me + step, n)
                 out.append(
                     pltpu.make_async_remote_copy(
-                        src.at[d],
+                        src.at[block(d)],
                         o_hbm.at[me, :, cols],
                         send_sem.at[s],
                         recv_sem.at[me],
@@ -268,7 +286,7 @@ def lm_head_logits_all_to_all(
         def emit(c, cols, logits):
             logits = logits.astype(stage.dtype)
             if isinstance(c, int):  # the tail chunk
-                for d in range(n):
+                for d in range(blocks):
                     tstage[d] = logits[d * rpr : (d + 1) * rpr]
                 for cp in sends(tstage, OUT_SLOTS, cols):
                     cp.start()
@@ -290,7 +308,7 @@ def lm_head_logits_all_to_all(
             def _():
                 wait_sends(sends(stage.at[s], s, chunk_cols(c - OUT_SLOTS)))
 
-            for d in range(n):
+            for d in range(blocks):
                 stage[s, d] = logits[d * rpr : (d + 1) * rpr]
             for cp in sends(stage.at[s], s, cols):
                 cp.start()
@@ -304,16 +322,16 @@ def lm_head_logits_all_to_all(
         # stand in for their byte counts).
         for step in range(1, n):
             src = lax.rem(me + n - step, n)
-            block = stage.at[0, 0]
+            blk = stage.at[0, 0]
 
-            def recv(i, carry, src=src, block=block):
-                pltpu.make_async_copy(block, block, recv_sem.at[src]).wait()
+            def recv(i, carry, src=src, blk=blk):
+                pltpu.make_async_copy(blk, blk, recv_sem.at[src]).wait()
                 return carry
 
             lax.fori_loop(0, full, recv, 0)
             if tail:
-                tblock = tstage.at[0]
-                pltpu.make_async_copy(tblock, tblock, recv_sem.at[src]).wait()
+                tblk = tstage.at[0]
+                pltpu.make_async_copy(tblk, tblk, recv_sem.at[src]).wait()
 
     return pl.pallas_call(
         kernel,
@@ -324,9 +342,9 @@ def lm_head_logits_all_to_all(
         ],
         # In HBM: peers write its column slices, the tail's not 128-aligned.
         out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-        out_shape=jax.ShapeDtypeStruct((n, rpr, vocab), x.dtype),
+        out_shape=jax.ShapeDtypeStruct((n, rpr, out_cols), x.dtype),
         scratch_shapes=[
-            *_scratch(rows, hidden, vocab, w.dtype, (n, rpr)),
+            *_scratch(rows, hidden, vocab, w.dtype, (blocks, rpr)),
             pltpu.SemaphoreType.DMA((OUT_SLOTS + 1,)),
             pltpu.SemaphoreType.DMA((n,)),
         ],
@@ -336,6 +354,6 @@ def lm_head_logits_all_to_all(
             collective_id=ar.COLLECTIVE_ID,
             vmem_limit_bytes=vmem_bytes(rows, hidden, vocab) + VMEM_HEADROOM,
         ),
-        name="lm_head_stream_a2a",
+        name="lm_head_stream_ag" if gather else "lm_head_stream_a2a",
         interpret=interpret,
     )(rank, x, w)
