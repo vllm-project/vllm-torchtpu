@@ -126,6 +126,10 @@ def test_all_reduce_interpret():
     _spawn("all_reduce")
 
 
+def test_produce_and_all_gather_interpret():
+    _spawn("produce")
+
+
 def test_all_reduce_fits_bf16_decode_partials():
     bf16 = np.dtype("bfloat16")
     assert staged_tp32.all_reduce_fits((64, 8192), bf16)
@@ -291,8 +295,71 @@ def _check_all_reduce_in_process() -> None:
     print("STAGED_OK")
 
 
+def _check_produce_in_process() -> None:
+    """A block the kernel produces from an HBM operand through VMEM scratch
+    (as the routing MoE output reduction does) gathers like the block itself,
+    in mesh order and through the staging copy of a scrambled slice."""
+    import jax
+    import jax.numpy as jnp
+    import ml_dtypes
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    def double(x_hbm, buf, sem, block):
+        copy = pltpu.make_async_copy(x_hbm, buf, sem.at[0])
+        copy.start()
+        copy.wait()
+        block[...] = buf[...] * 2
+
+    rng = np.random.default_rng(5)
+    mesh = Mesh(np.array(jax.devices()), ("x",))
+    for order in _orders().values():
+        devices = _slice_devices(order)
+        table, qs = staged_tp32.layout(staged_tp32.device_coords(devices))
+        x = jnp.asarray(rng.standard_normal((64, 512)), dtype=jnp.bfloat16)
+
+        def local(t, idx, v, qs=qs):
+            out = staged_tp32.produce_and_all_gather(
+                double,
+                (v,),
+                [pl.BlockSpec(memory_space=pl.ANY)],
+                v.shape,
+                v.dtype,
+                t[idx[0]],
+                qs,
+                scratch_shapes=[
+                    pltpu.VMEM(v.shape, v.dtype),
+                    pltpu.SemaphoreType.DMA((1,)),
+                ],
+            )
+            return out.reshape(-1, v.shape[1])
+
+        f = jax.jit(
+            jax.shard_map(
+                local,
+                mesh=mesh,
+                in_specs=(P(), P("x"), P("x")),
+                out_specs=P("x"),
+                check_vma=False,
+            )
+        )
+        with pltpu.force_tpu_interpret_mode():
+            out = f(jnp.asarray(table), jnp.arange(32, dtype=jnp.int32), x)
+        out = np.asarray(out).reshape(32, 64, -1)
+        want = np.asarray(x * 2)
+        for m in range(32):
+            np.testing.assert_array_equal(
+                out[m].view(ml_dtypes.bfloat16), want, err_msg=f"produce {m}"
+            )
+    print("STAGED_OK")
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["all_gather"]:
         _check_all_gather_in_process()
+    elif sys.argv[1:] == ["produce"]:
+        _check_produce_in_process()
     elif sys.argv[1:] == ["all_reduce"]:
         _check_all_reduce_in_process()

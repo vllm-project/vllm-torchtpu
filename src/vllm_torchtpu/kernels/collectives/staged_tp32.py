@@ -222,14 +222,28 @@ def _gather_stages(row, blocks, stages, send_sems, recv_sems):
 
 
 def _all_gather_kernel(
-    row, x_ref, o_ref, send_sems, recv_sems, *maybe_stg, stages, perm, lanes
+    produce,
+    n_operands,
+    row,
+    *refs,
+    stages,
+    perm,
+    lanes,
 ):
-    stg = maybe_stg[0] if maybe_stg else o_ref
+    """`produce` writes this rank's block (into a [r, h] ref) from the
+    kernel's operands and scratch while the entry barrier's signals fly; the
+    stages then gather every rank's block into o_ref ([32, r, h])."""
+    operands, (o_ref, send_sems, recv_sems), rest = (
+        refs[:n_operands],
+        refs[n_operands : n_operands + 3],
+        refs[n_operands + 3 :],
+    )
+    stg, scratch = (rest[0], rest[1:]) if perm is not None else (o_ref, rest)
     _, npeer = _stage_layout(stages)
     barrier = _signal_peers(row, npeer)
-    stg[row[0]] = x_ref[...]
+    produce(*operands, *scratch, stg.at[row[0]])
     pl.semaphore_wait(barrier, npeer)
-    w = x_ref.shape[1] // lanes
+    w = o_ref.shape[2] // lanes
 
     def lane_blocks(lane):
         return lambda lo, n: stg.at[pl.ds(lo, n), :, pl.ds(lane * w, w)]
@@ -281,31 +295,77 @@ def all_gather(
     The block must pass `all_gather_fits`. Its columns run in `lanes`
     interleaved pipelines (one when h does not split into lanes of whole
     128-lane tiles)."""
+
+    def copy_in(x_ref, block):
+        block[...] = x_ref[...]
+
+    return produce_and_all_gather(
+        copy_in,
+        (x,),
+        [pl.BlockSpec(memory_space=pltpu.VMEM)],
+        x.shape,
+        x.dtype,
+        row,
+        qs,
+        stages=stages,
+        lanes=lanes,
+        collective_id=collective_id,
+    )
+
+
+def produce_and_all_gather(
+    produce,
+    operands: Sequence[jax.Array],
+    in_specs: Sequence,
+    block_shape: Sequence[int],
+    dtype,
+    row: jax.Array,
+    qs: Sequence[int],
+    *,
+    scratch_shapes: Sequence = (),
+    stages=DEFAULT_STAGES,
+    lanes: int = ALL_GATHER_LANES,
+    collective_id: int = ALL_GATHER_COLLECTIVE_ID,
+    disable_bounds_checks: bool = False,
+    name: str | None = None,
+) -> jax.Array:
+    """`all_gather` of a block the kernel computes itself:
+    produce(*operand_refs, *scratch_refs, block) writes this rank's
+    `block_shape` block of `dtype` into the [r, h] ref `block`, from the
+    operands (laid out by `in_specs`) and `scratch_shapes`, while the entry
+    barrier's signals are in flight. Saves the producer's own launch and its
+    output's round trip. The block must pass `all_gather_fits`."""
     perm = None if tuple(qs) == tuple(range(NUM_DEVICES)) else tuple(int(q) for q in qs)
-    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    if x.shape[1] % (lanes * 128):
+    block_shape = tuple(block_shape)
+    if block_shape[1] % (lanes * 128):
         lanes = 1
     scratch = [_semaphores(stages, lanes), _semaphores(stages, lanes)]
     if perm is not None:
-        scratch.append(pltpu.VMEM((NUM_DEVICES, *x.shape), x.dtype))
+        scratch.append(pltpu.VMEM((NUM_DEVICES, *block_shape), dtype))
     return pl.pallas_call(
         functools.partial(
-            _all_gather_kernel, stages=tuple(stages), perm=perm, lanes=lanes
+            _all_gather_kernel,
+            produce,
+            len(operands),
+            stages=tuple(stages),
+            perm=perm,
+            lanes=lanes,
         ),
-        out_shape=jax.ShapeDtypeStruct((NUM_DEVICES, *x.shape), x.dtype),
+        out_shape=jax.ShapeDtypeStruct((NUM_DEVICES, *block_shape), dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[vmem],
-            out_specs=vmem,
-            scratch_shapes=scratch,
+            in_specs=list(in_specs),
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+            scratch_shapes=scratch + list(scratch_shapes),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=collective_id,
             skip_device_barrier=True,
             vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+            disable_bounds_checks=disable_bounds_checks,
         ),
-        name=f"staged_all_gather-r_{x.shape[0]}-h_{x.shape[1]}",
-    )(row, x)
+        name=name or f"staged_all_gather-r_{block_shape[0]}-h_{block_shape[1]}",
+    )(row, *operands)
 
 
 def _scatter_slots(stages, width):

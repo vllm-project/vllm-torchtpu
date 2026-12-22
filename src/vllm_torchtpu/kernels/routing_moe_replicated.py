@@ -575,38 +575,77 @@ def _output_reduce_kernel(
     out_ref[...] = out[:num_tokens].astype(out_ref.dtype)
 
 
+def _output_reduce_operands(records: jax.Array, rows: jax.Array, cfg):
+    """`_output_reduce_kernel`'s operands, their specs and its scratch."""
+    num_tokens, batch = cfg.spec.num_tokens, cfg.plan.tokens_per_batch
+    if num_tokens > batch or cfg.topk_weights_record_size != cfg.spec.topk + 2:
+        raise ValueError(f"unexpected output reduction layout {cfg}")
+    operands = (
+        pltpu.with_memory_space_constraint(records, pltpu.HBM),
+        pltpu.with_memory_space_constraint(rows, pltpu.HBM),
+    )
+    scratch = [
+        pltpu.VMEM(
+            (batch, cfg.spec.topk, cfg.spec.chunks, cfg.in_packing, cfg.lanes),
+            cfg.spec.in_dtype,
+        ),
+        pltpu.VMEM((batch, cfg.stride, cfg.acc_packing, cfg.lanes), cfg.plan.acc_dtype),
+        pltpu.SMEM((records.size,), jnp.int32),
+        pltpu.SemaphoreType.DMA((2,)),
+    ]
+    return operands, [pl.BlockSpec(memory_space=pl.ANY)] * 2, scratch
+
+
 def _output_reduce(
     records: jax.Array, rows: jax.Array, cfg: tk_combine_config.Config
 ) -> jax.Array:
     """[tokens, hidden]: each of this rank's tokens' top-k rows, weighted by
     `records` (`dispatch_metadata`) and summed, as tokamax's output
     reduction computes them."""
-    num_tokens, batch = cfg.spec.num_tokens, cfg.plan.tokens_per_batch
-    if num_tokens > batch or cfg.topk_weights_record_size != cfg.spec.topk + 2:
-        raise ValueError(f"unexpected output reduction layout {cfg}")
+    operands, in_specs, scratch = _output_reduce_operands(records, rows, cfg)
     return pl.pallas_call(
         functools.partial(_output_reduce_kernel, cfg=cfg),
         out_shape=jax.ShapeDtypeStruct(
-            (num_tokens, cfg.spec.hidden_size), cfg.spec.out_dtype
+            (cfg.spec.num_tokens, cfg.spec.hidden_size), cfg.spec.out_dtype
         ),
-        in_specs=[pl.BlockSpec(memory_space=pl.ANY)] * 2,
+        in_specs=in_specs,
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
-        scratch_shapes=[
-            pltpu.VMEM(
-                (batch, cfg.spec.topk, cfg.spec.chunks, cfg.in_packing, cfg.lanes),
-                cfg.spec.in_dtype,
-            ),
-            pltpu.VMEM(
-                (batch, cfg.stride, cfg.acc_packing, cfg.lanes), cfg.plan.acc_dtype
-            ),
-            pltpu.SMEM((records.size,), jnp.int32),
-            pltpu.SemaphoreType.DMA((2,)),
-        ],
+        scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
         name="routing_moe_output_reduce",
-    )(
-        pltpu.with_memory_space_constraint(records, pltpu.HBM),
-        pltpu.with_memory_space_constraint(rows, pltpu.HBM),
+    )(*operands)
+
+
+def _output_reduce_all_gather(
+    records: jax.Array,
+    rows: jax.Array,
+    cfg: tk_combine_config.Config,
+    row: jax.Array,
+    qs,
+) -> jax.Array:
+    """`_output_reduce` all-gathered over the 32 ranks by staged_tp32 in the
+    same kernel ([32, tokens, hidden]; row, qs: staged_tp32.all_gather's):
+    the reduction runs while the gather's entry barrier is in flight, and
+    its rows go straight to the gather's buffer."""
+    operands, in_specs, scratch = _output_reduce_operands(records, rows, cfg)
+
+    def produce(records_hbm, rows_hbm, rows_vmem, acc_vmem, weights_smem, sems, out):
+        _output_reduce_kernel(
+            records_hbm, rows_hbm, out, rows_vmem, acc_vmem, weights_smem, sems, cfg=cfg
+        )
+
+    shape = (cfg.spec.num_tokens, cfg.spec.hidden_size)
+    return staged_tp32.produce_and_all_gather(
+        produce,
+        operands,
+        in_specs,
+        shape,
+        cfg.spec.out_dtype,
+        row,
+        qs,
+        scratch_shapes=scratch,
+        disable_bounds_checks=True,
+        name=f"routing_moe_output_reduce_all_gather-r_{shape[0]}-h_{shape[1]}",
     )
 
 
@@ -698,11 +737,12 @@ def _replicated_moe_local(
     reduce_cfg = _output_reduce_config(
         rows, tokens_per_rank, topk * split, cfg.plan.combine_plan
     )
-    out = _output_reduce(records, rows.data, reduce_cfg)
     if gather_layout is not None:
         table, qs = gather_layout
         row = jnp.asarray(table)[ep_shard_idx[0]]
-        return staged_tp32.all_gather(out, row, qs).reshape(-1, out.shape[1])
+        out = _output_reduce_all_gather(records, rows.data, reduce_cfg, row, qs)
+        return out.reshape(-1, out.shape[2])
+    out = _output_reduce(records, rows.data, reduce_cfg)
     return jax.lax.all_gather(
         out,
         axis_name=cfg.spec.reduction_axis,
