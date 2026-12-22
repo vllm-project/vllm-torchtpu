@@ -52,3 +52,13 @@ def test_a_prefill_ahead_of_a_decode_moves_back():
     assert reorder_batch_to_split_decodes_and_prefills(batch, scheduled)
     assert batch.req_ids == ["r1", "r0"]
     assert len(swaps) == 1
+
+
+def test_a_one_token_chunk_still_prefilling_moves_behind_the_decodes():
+    """One scheduled token is not enough to be a decode: a request that has
+    not reached the end of its prompt goes behind the decodes."""
+    batch, swaps = _batch([3, 20], [8, 5])
+    scheduled = SimpleNamespace(num_scheduled_tokens=dict.fromkeys(batch.req_ids, 1))
+    assert reorder_batch_to_split_decodes_and_prefills(batch, scheduled)
+    assert batch.req_ids == ["r1", "r0"]
+    assert len(swaps) == 1
