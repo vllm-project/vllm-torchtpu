@@ -586,11 +586,13 @@ def pcp_streaming_hbm_reserve_bytes(
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
     )
+    from vllm.utils.math_utils import cdiv
 
     from vllm_torchtpu.gdn_pool_layout import (
         prefill_checkpoint_enabled,
         unified_kv_layout_enabled_for_architecture,
     )
+    from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import TPU_TILE_ROWS
     from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.kernel import (
         ONLINE_STATE_PADDED_LANES,
     )
@@ -598,12 +600,15 @@ def pcp_streaming_hbm_reserve_bytes(
         GdnHeadGeometry,
         derive_gdn_head_geometry,
     )
-    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasAttentionBackendImpl,
+        get_dtype_packing,
+    )
 
     dtype = model_config.dtype
-    act_bytes = (
-        dtype.itemsize if isinstance(dtype, torch.dtype) else torch.bfloat16.itemsize
-    )
+    act_dtype = dtype if isinstance(dtype, torch.dtype) else torch.bfloat16
+    act_bytes = act_dtype.itemsize
+    q_packing = get_dtype_packing(act_dtype)
     fp32 = torch.float32.itemsize
     peak_bytes = 0
 
@@ -615,17 +620,24 @@ def pcp_streaming_hbm_reserve_bytes(
         impl = getattr(layer, "impl", None)
         if not isinstance(impl, PallasAttentionBackendImpl):
             continue
-        q_dtype = impl.kv_cache_quantized_dtype
-        kv_bytes = q_dtype.itemsize if q_dtype is not None else act_bytes
+        kv_dtype = (
+            impl.kv_cache_quantized_dtype
+            if impl.kv_cache_quantized_dtype is not None
+            else act_dtype
+        )
         q_heads, kv_heads, head_dim = (
             int(impl.num_heads),
             int(impl.num_kv_heads),
             int(impl.head_size),
         )
+        q_per_kv = q_heads // kv_heads
+        q_heads_padded = kv_heads * cdiv(q_per_kv, q_packing) * q_packing
+        kv_packing = get_dtype_packing(kv_dtype)
+        kv_heads_x2_padded = cdiv(2 * kv_heads, kv_packing) * kv_packing
         # m/l online state (2 * padded_lanes) + fp32 accumulator + captured KV.
         layer_bytes = local_num_tokens * (
-            q_heads * (2 * ONLINE_STATE_PADDED_LANES + head_dim) * fp32
-            + pcp_size * 2 * kv_heads * head_dim * kv_bytes
+            q_heads_padded * (2 * ONLINE_STATE_PADDED_LANES + head_dim) * fp32
+            + pcp_size * kv_heads_x2_padded * head_dim * kv_dtype.itemsize
         )
         peak_bytes = max(peak_bytes, layer_bytes)
 
@@ -643,21 +655,18 @@ def pcp_streaming_hbm_reserve_bytes(
         )
         d_k, d_v = int(layer.head_k_dim), int(layer.head_v_dim)
         tp_v_dim = tp_geom.local_num_v_heads * d_v
-        # projected_qkv + packed_out + gdn_out (+ fused pooled Z output).
-        v_mult = 3 if unified else 2
-        layer_bytes = (
-            local_num_tokens * (tp_geom.local_conv_dim(d_k, d_v) + v_mult * tp_v_dim)
-        ) * act_bytes
+        pcp_conv_dim = pcp_geom.local_conv_dim(d_k, d_v)
+        # projected_qkv + packed_out + gdn_out (+ fused pooled Z tile output).
+        layer_width = pcp_size * pcp_conv_dim + 2 * tp_v_dim
+        if unified:
+            layer_width += pcp_size * TPU_TILE_ROWS * 128
+        layer_bytes = local_num_tokens * layer_width * act_bytes
         if unified and max_num_seqs > 0:
             rec_dtype = layer.get_state_dtype()[1]
             rec_bytes = (
                 rec_dtype.itemsize if isinstance(rec_dtype, torch.dtype) else fp32
             )
-            conv_bytes = (
-                max(0, int(layer.conv_kernel_size) - 1)
-                * pcp_geom.local_conv_dim(d_k, d_v)
-                * fp32
-            )
+            conv_bytes = max(0, int(layer.conv_kernel_size) - 1) * pcp_conv_dim * fp32
             state_per_seq = (
                 pcp_geom.local_num_v_heads * d_k * d_v * rec_bytes + conv_bytes
             )

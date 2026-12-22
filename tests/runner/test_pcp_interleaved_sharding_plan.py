@@ -1285,11 +1285,12 @@ def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
     assert pcp_streaming_hbm_reserve_bytes(cfg, 0, 8) == 0
     assert pcp_streaming_hbm_reserve_bytes(_vllm_config(pcp_size=1), 512, 8) == 0
 
+    # 3 Q heads pad to 4 for bf16 packing=2; 2*1 KV heads pad to 4 for fp8 packing=4.
     impl = object.__new__(PallasAttentionBackendImpl)
-    impl.num_heads, impl.num_kv_heads, impl.head_size = 4, 1, 256
+    impl.num_heads, impl.num_kv_heads, impl.head_size = 3, 1, 256
     impl.kv_cache_quantized_dtype = torch.float8_e4m3fn
     attn = SimpleNamespace(impl=impl)
-    expected_rpa = 512 * (4 * (2 * ONLINE_STATE_PADDED_LANES + 256) * 4 + 4 * 2 * 256)
+    expected_rpa = 512 * (4 * (2 * ONLINE_STATE_PADDED_LANES + 256) * 4 + 4 * 4 * 256)
     gdn_layers: dict = {}
     monkeypatch.setattr(
         "vllm.config.get_layers_from_vllm_config",
@@ -1302,16 +1303,20 @@ def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
         == expected_rpa
     )
 
+    # (2 KQ, 16 V) over PCP=4 replicates KQ (local 1 KQ, 4 V -> 768 * 4 = 3072 > 2560)
+    # and has a 512-wide V shard (< 8 * 128), so unified Z allocates 4 * 8 * 128 = 4096.
+    from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import TPU_TILE_ROWS
+
     gdn = SimpleNamespace(
-        tp_head_geometry=derive_gdn_head_geometry(16, 64, 2),
+        tp_head_geometry=derive_gdn_head_geometry(4, 32, 2),
         head_k_dim=128,
         head_v_dim=128,
         conv_kernel_size=4,
         get_state_dtype=lambda: (torch.float32, torch.bfloat16),
     )
     gdn_layers["gdn"] = gdn
-    tp_dim, tp_v_dim = 2 * 8 * 128 + 32 * 128, 32 * 128
-    state_per_seq = 8 * 128 * 128 * 2 + 3 * (tp_dim // 4) * 4
+    pcp_conv_dim, tp_v_dim = 2 * 1 * 128 + 4 * 128, 16 * 128
+    state_per_seq = 4 * 128 * 128 * 2 + 3 * pcp_conv_dim * 4
     for unified, ckpt, mult in ((False, False, 0), (True, False, 1), (True, True, 2)):
         monkeypatch.setattr(
             "vllm_torchtpu.gdn_pool_layout.unified_kv_layout_enabled_for_architecture",
@@ -1321,9 +1326,10 @@ def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
             "vllm_torchtpu.gdn_pool_layout.prefill_checkpoint_enabled",
             lambda _c, ckpt=ckpt: ckpt,
         )
-        v_mult = 3 if unified else 2
+        z_dim = 4 * TPU_TILE_ROWS * 128 if unified else 0
         expected_gdn = (
-            512 * (tp_dim + v_mult * tp_v_dim) * 2 + mult * 256 * state_per_seq
+            512 * (4 * pcp_conv_dim + 2 * tp_v_dim + z_dim) * 2
+            + mult * 256 * state_per_seq
         )
         assert expected_gdn > expected_rpa
         assert (
