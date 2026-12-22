@@ -432,7 +432,7 @@ def _stage_max_tokens() -> int:
     if limit and not _stage_logged:
         _stage_logged = True
         init_logger(__name__).warning(
-            "TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS=%d: MSA DCP-4 decode-only steps "
+            "TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS=%d: MSA DCP-4 DCP-attention steps "
             "of up to %d rows run the gathers, attention and merge as one Pallas "
             "call (`mkb.dcp4_stage`; bitwise equal to the all-to-all merge).",
             limit,
@@ -453,7 +453,7 @@ def _fused4_max_tokens() -> int:
     if limit and not _fused4_logged:
         _fused4_logged = True
         init_logger(__name__).warning(
-            "%s=%d: MSA DCP-4 decode-only steps of up to %d rows run the "
+            "%s=%d: MSA DCP-4 DCP-attention steps of up to %d rows run the "
             "attention as one fused Pallas call (`msa_dcp_fused4`; bitwise "
             "equal to the all-to-all merge).",
             msa_dcp_fused4.FUSED_ENV,
@@ -2161,7 +2161,9 @@ def attend_and_merge(
     fold = small and heads_fold_applies(
         num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
     )
-    stage_limit = _stage_max_tokens() if small and not fold and not q_gathered else 0
+    # The stage reads per-layer caches only (no `layer` row of a stack).
+    stage = small and not fold and not q_gathered and layer is None
+    stage_limit = _stage_max_tokens() if stage else 0
     if stage_limit:
         from vllm_torchtpu.kernels.experimental.mkb import dcp4_stage
 
@@ -2171,6 +2173,7 @@ def attend_and_merge(
             dcp=dcp,
             scale_cache=scale_cache,
             num_kv=candidates.shape[1] // (2 * topk),
+            num_heads=q.shape[1],
         ):
             msa_attention_lse._proof(
                 f"DCP4_STAGE_MAX_TOKENS@T{num_tokens}",

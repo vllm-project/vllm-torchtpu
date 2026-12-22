@@ -28,6 +28,7 @@ same bodies on the same tiles); `attend_partials` returns them as
 """
 
 import functools
+import math
 from typing import NamedTuple
 
 import jax
@@ -62,14 +63,30 @@ _Q, _CAND = range(2)
 STAGE_ENV = "TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS"
 
 
+def step_rows(num_tokens: int, num_kv: int, num_heads: int) -> int:
+    """The rows of one grid step of the served decode attention the stage
+    runs (`msa_attention_lse.decode_heads_parts`: its tiles per step), which
+    is also the row window of each partial `_exchange_steps` sends."""
+    lse = msa_attention_lse
+    block_q = msa_attention.SMALL_BATCH_BLOCK_Q
+    align = lse._merged_store_rows(block_q, DCP * num_heads // num_kv, jnp.bfloat16)
+    return lse._tiles_per_step(num_tokens // block_q, block_q, align) * block_q
+
+
 def eligible(
-    num_tokens: int, max_tokens: int, *, dcp: int, scale_cache, num_kv: int
+    num_tokens: int, max_tokens: int, *, dcp: int, scale_cache, num_kv: int,
+    num_heads: int,
 ) -> bool:
-    """Whether a decode-only DCP step of `num_tokens` rows takes the stage:
-    DCP 4, 4-bit caches, whole 8-row tiles, at most ``min(max_tokens,
-    MAX_TOKENS)`` rows, under the decode configuration it reuses (one call
-    over the KV heads with the work list kernel; ``pair`` only with
-    ``rows``: the stage streams the table rows, it holds no SMEM table)."""
+    """Whether a DCP-attention step of `num_tokens` rows (`num_heads` query
+    heads a rank) takes the stage: DCP 4, 4-bit caches, whole 8-row tiles, at
+    most ``min(max_tokens, MAX_TOKENS)`` rows, under the decode configuration
+    it reuses (one call over the KV heads with the work list kernel; ``pair``
+    only with ``rows``: the stage streams the table rows, it holds no SMEM
+    table), and an even number of tiles a grid step (16-row partial
+    windows): a workaround for an observed hang, not a proven cause. At T48
+    (3 tiles a step, 24-row windows) the call never returned on tpu7x
+    (cases_dcp4 mkb_idx), while T16-T384 at 2 or 4 tiles a step ran. Steps
+    with an odd tile count (T8, 24, 40, 56, ...) keep the unfused path too."""
     lse = msa_attention_lse
     tiles = num_tokens // msa_attention.SMALL_BATCH_BLOCK_Q
     return (
@@ -79,8 +96,11 @@ def eligible(
         and num_tokens % msa_attention.SMALL_BATCH_BLOCK_Q == 0
         and lse._env_flag(lse.ONE_CALL_ENV)
         and lse._env_flag(lse.WORK_LIST_KERNEL_ENV)
+        # The one-call body over several KV heads (`_one_call_heads`).
+        and num_kv > 1
         and num_kv * tiles <= lse._WORK_KERNEL_MAX_TILES
         and (not lse.decode_pair() or lse.decode_pair_rows())
+        and step_rows(num_tokens, num_kv, num_heads) % 16 == 0
     )
 
 
@@ -389,6 +409,30 @@ def attend_merged(
     )
 
 
+_MIB = 1 << 20
+# Mosaic's own scratch, and the (8, 128) tile padding of the narrow buffers
+# (the [T, 1] operands, LSEs, candidates), on top of their logical bytes.
+_VMEM_HEADROOM = 8 * _MIB
+
+
+def _vmem_limit(scratch_shapes, vmem_operands) -> int:
+    """The call's VMEM limit: 32 MiB, the limit of the unfused attention call
+    it replaces (`tight_vmem`'s smallest candidate) and of the fused DCP
+    calls, or 48 MiB when its VMEM scratch and operands with
+    `_VMEM_HEADROOM` need more. VMEM a call reserves and does not use is
+    taken from the program around it (`tight_vmem`)."""
+    need = sum(
+        math.prod(r.shape) * jnp.dtype(r.dtype).itemsize
+        for r in scratch_shapes
+        if getattr(r, "memory_space", None) == pltpu.VMEM
+    ) + sum(math.prod(a.shape) * jnp.dtype(a.dtype).itemsize for a in vmem_operands)
+    need += _VMEM_HEADROOM
+    for limit in (32 * _MIB, 48 * _MIB):
+        if need <= limit:
+            return limit
+    raise ValueError(f"the DCP-4 stage needs {need / _MIB:.1f} MiB of VMEM")
+
+
 def step_operands(
     rank, seq_lens, block_tables, cu_q_lens, *, num_tokens, kv_cache, dcp=DCP
 ):
@@ -598,13 +642,16 @@ def _call(
         scratch_shapes=list(sp.scratch),
     )
     hadamard = (jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16),) if merge else ()
+    vmem_operands = [
+        q, candidates, local_page, local_limit, base, *hadamard, *sp.out_shape
+    ]
     result = pl.pallas_call(
         sp.kern,
         grid_spec=grid_spec,
         out_shape=list(sp.out_shape),
         compiler_params=pltpu.CompilerParams(
             collective_id=_COLLECTIVE_ID,
-            vmem_limit_bytes=48 * 1024 * 1024,
+            vmem_limit_bytes=_vmem_limit(list(sp.scratch), vmem_operands),
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
         ),

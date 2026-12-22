@@ -60,3 +60,22 @@ def test_route_t32():
 def test_served_buckets(reqs, pad):
     """T96 / 128 / 192 / 256 / 288 (padding rows at 96, 192, 288)."""
     _run(_ctx(reqs), str(pad), "empty,control,mutate,merge", timeout=6000)
+
+
+def test_eligible_whole_sublane_steps(monkeypatch):
+    """c48's decode buckets (8 query heads a rank, 2 KV heads a DCP group):
+    every bucket takes the stage except T48, whose grid steps of 3 tiles
+    (24 rows) the stage cannot send (it hung on tpu7x)."""
+    for k, v in _ENV.items():
+        monkeypatch.setenv(k, v)
+    from vllm_torchtpu.kernels.experimental.mkb import dcp4_stage
+
+    def takes(t):
+        return dcp4_stage.eligible(
+            t, 512, dcp=4, scale_cache=object(), num_kv=2, num_heads=8
+        )
+
+    assert dcp4_stage.step_rows(48, 2, 8) == 24
+    assert not takes(48)
+    for t in (16, 32, 64, 96, 128, 192, 256, 288, 384, 448, 480, 512):
+        assert takes(t), t

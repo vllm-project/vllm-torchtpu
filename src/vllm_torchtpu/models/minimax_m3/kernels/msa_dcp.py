@@ -65,6 +65,8 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
 _NEG_INF = float("-inf")
+# Below every forced score (`msa_select._FORCED_LOCAL_SCORE`, `_FORCED_INIT_SCORE`).
+_UNFORCED_MAX = msa_select._FORCED_LOCAL_SCORE / 10
 # The fewest tokens for which `local_candidates` picks a width per row block.
 _MIN_CANDIDATE_TOKENS = 1024
 # K21 "cw" (TPU_MINIMAX_M3_INDEXER_DECODE_K21): smaller batches pick their
@@ -1578,7 +1580,7 @@ def _class_candidates(
 
     # TPU_MINIMAX_M3_INDEXER_CAUSAL_CLAMP: the large tiles' page bound
     # (ignored with the flag off).
-    large_kw = {"causal": causal}
+    large_kw = {"causal": causal, "fp8hl": True}
     if fused_picks is not None:
         # TPU_MINIMAX_M3_INDEXER_FUSED_PICKS: the large class's kernel runs
         # the slot lists' first pass and picks as it scores.
@@ -1611,6 +1613,7 @@ def _class_candidates(
                 live_rows=scored.num_tiles * block_q,
             )
         picks.append(pack_candidates(s, b))
+        large_scale = scored.row_scale
         # Each head's and token's column in this class (`_class_scores`).
         start = msa_indexer.lookup(scored.tile_start, seq_of_token)[None]
         off = rows - start
@@ -1638,6 +1641,19 @@ def _class_candidates(
         )
     else:
         packed = jnp.concatenate(picks, axis=0)[col.reshape(-1)]  # [G * T, 2 * topk]
+    if large_scale is not None:
+        # The large class scored scaled query rows (PrefillOpt fp8hl): its
+        # picked scores back in each row's own scale; forced and masked
+        # scores stay as they are.
+        factor = jnp.where(
+            msa_indexer.lookup(plan.is_large, seq_of_token)[None],
+            large_scale[rows],
+            1.0,
+        ).reshape(-1, 1)
+        topk = packed.shape[1] // 2
+        s = packed[:, :topk]
+        s = jnp.where(jnp.abs(s) < _UNFORCED_MAX, s * factor, s)
+        packed = jnp.concatenate([s, packed[:, topk:]], axis=1)
     return (
         packed.reshape(num_heads, num_tokens, -1)
         .transpose(1, 0, 2)

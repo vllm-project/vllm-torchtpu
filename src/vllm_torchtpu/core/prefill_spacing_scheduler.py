@@ -47,7 +47,9 @@ warmest-first admission, each step this scheduler:
   horizon gates only whether to hold, not the priced bins below). At most
   ``VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S`` of steps in a row are deferred this way,
   and none while a pending prefill arrived more than
-  ``VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S`` ago (when set). A request already
+  ``VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S`` ago (when set), nor while at most
+  ``VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS`` requests decode (a prefill step
+  then stalls few of them, so held prompts run there). A request already
   past its target is no longer protected, unless it is less than
   ``VLLM_TPU_PREFILL_TPOT_LATE_S`` past it: then it holds prefill, so a
   request decoding near the target rate is not abandoned to a train of long
@@ -344,6 +346,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.fit_horizon = envs.VLLM_TPU_PREFILL_TPOT_FIT_HORIZON
         self.hold_horizon = envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON
         self.max_wait_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S
+        self.hold_min_decoders = envs.VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS
         self.srpt_aging = envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S
         self.lof = envs.VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT
         self.lof_exempt = envs.VLLM_TPU_PREFILL_LOF_EXEMPT_MIN_OUTPUT
@@ -779,7 +782,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         now = time.monotonic()
         self._track_decoders(decoders, now)
         pending = bool(queue) or any(r.is_prefill_chunk for r in self.running)
-        hold = pending and self._short_of_slack(decoders, now)
+        hold = (
+            pending
+            and len(decoders) > self.hold_min_decoders
+            and self._short_of_slack(decoders, now)
+        )
         if hold and self.max_wait_s > 0 and self._waited_too_long(queue):
             hold = False
         if not hold:

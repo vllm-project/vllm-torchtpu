@@ -450,6 +450,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_DRAFT_LINEARS: bool = False
     VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON: float = 1.0
     VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S: float = 0.0
+    VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS: int = 0
     VLLM_TPU_PREFILL_TPOT_LATE_S: float = 0.0
     VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS: int = 0
     VLLM_TPU_PREFILL_SRPT: bool = False
@@ -3318,6 +3319,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S", 0.0
     ),
+    # PrefillSpacingScheduler: the TPOT target defers prefill only while more
+    # than this many requests decode, so held prefill runs when it stalls few
+    # of them. 0 (default): at any count.
+    "VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS", 0
+    ),
     # PrefillSpacingScheduler: a decoding request up to this many seconds past
     # its TPOT budget still holds prefill under VLLM_TPU_PREFILL_TPOT_TARGET_MS
     # (priced by VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS, not by its slack). 0:
@@ -3959,8 +3966,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS", 0
     ),
-    # MiniMax M3 DCP-4 decode-only steps of up to this many rows (at most
-    # 512, whole 8-row tiles): the query / candidate gathers, the attention
+    # MiniMax M3 DCP-4 steps that take the DCP attention for every row
+    # (decode-only, or a small mixed step; `uses_dcp_attention`) of up to this
+    # many rows (at most 512, whole 8-row tiles, an even tile count a grid
+    # step: `dcp4_stage.eligible`; per-layer caches): the query /
+    # candidate gathers, the attention
     # and the merge in one Pallas call per rank (`mkb.dcp4_stage`; bitwise
     # equal to the all-to-all merge, the bf16 reduce-scatter merge differs
     # in the last bits). Takes precedence over the fused4 call. 0 = off.
