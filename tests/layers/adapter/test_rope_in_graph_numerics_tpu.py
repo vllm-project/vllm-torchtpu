@@ -530,29 +530,30 @@ def test_eager_get_cos_sin_matches_cpu_table_and_compiled_on_tpu(
         "dtype": torch.bfloat16,
     }
 
-    with set_current_vllm_config(config):
-        # One thread: a multi-threaded CPU table can flip bf16 rounding ties.
-        previous_threads = torch.get_num_threads()
-        try:
-            torch.set_num_threads(1)
+    # One thread for host cos/sin eval: multi-threaded CPU kernels can flip
+    # bf16 rounding ties above 2,048 elements.
+    previous_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        with set_current_vllm_config(config):
             config.additional_config[rope_in_graph_flag.KEY] = False
             with torch.device("cpu"):
                 ref = rope_lib.RotaryEmbedding(**kwargs)
-        finally:
-            torch.set_num_threads(previous_threads)
-        config.additional_config[rope_in_graph_flag.KEY] = True
-        with dev:
-            uut = rope_lib.RotaryEmbedding(**kwargs)
+            config.additional_config[rope_in_graph_flag.KEY] = True
+            with dev:
+                uut = rope_lib.RotaryEmbedding(**kwargs)
 
-    assert isinstance(uut.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
-    for seqlen in (0, 8, 33, 256):
-        ref_cos, ref_sin = ref.get_cos_sin(seqlen)
-        cos, sin = uut.get_cos_sin(seqlen)
-        assert cos.device.type == "tpu" and sin.device.type == "tpu"
-        assert cos.dtype == torch.bfloat16 and sin.dtype == torch.bfloat16
-        assert cos.is_contiguous() and sin.is_contiguous()
-        assert torch.equal(cos.cpu(), ref_cos)
-        assert torch.equal(sin.cpu(), ref_sin)
+        assert isinstance(uut.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
+        for seqlen in (0, 8, 33, 256):
+            ref_cos, ref_sin = ref.get_cos_sin(seqlen)
+            cos, sin = uut.get_cos_sin(seqlen)
+            assert cos.device.type == "tpu" and sin.device.type == "tpu"
+            assert cos.dtype == torch.bfloat16 and sin.dtype == torch.bfloat16
+            assert cos.is_contiguous() and sin.is_contiguous()
+            assert torch.equal(cos.cpu(), ref_cos)
+            assert torch.equal(sin.cpu(), ref_sin)
+    finally:
+        torch.set_num_threads(previous_threads)
 
     compiled_cos, compiled_sin = torch.compile(
         lambda: uut.get_cos_sin(33),
