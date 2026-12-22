@@ -20,6 +20,9 @@ the weight read. The weight goes through a ring of `SLOTS` VMEM buffers of
 contracted transposed against every row at once (bf16 x bf16 on the MXU, f32
 accumulation, rounded to the output dtype once) and its output columns leave
 by DMA while the next chunks stream in.
+
+`lm_head_logits_all_to_all` is the same pass with an all-to-all of its row
+blocks fused in: each chunk's row block ``d`` goes to mesh index ``d``.
 """
 
 import jax
@@ -27,6 +30,8 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels.collectives import tp_all_reduce as ar
 
 # Vocab rows per weight chunk and ring depth: 512 x 4 streamed a 25008 x 6144
 # shard in 93-98 us at 16-96 rows on tpu7x (XLA's matmul: 117-137 us); deeper
@@ -47,7 +52,7 @@ def _tail(vocab: int) -> int:
 
 
 def vmem_bytes(rows: int, hidden: int, vocab: int) -> int:
-    """VMEM a call's buffers take."""
+    """VMEM a call's buffers take (also the all-to-all form's)."""
     tail = max(_tail(vocab), 16)
     return (
         rows * hidden * 2  # activation rows (bf16)
@@ -191,3 +196,146 @@ def lm_head_logits(x: jax.Array, w: jax.Array, interpret=False) -> jax.Array:
         name="lm_head_stream",
         interpret=interpret,
     )(x, w)
+
+
+def lm_head_logits_all_to_all(
+    x: jax.Array, w: jax.Array, rank: jax.Array, n: int, interpret=False
+) -> jax.Array:
+    """`lm_head_logits` of ``x [n * rpr, hidden]`` on this rank's vocab shard
+    ``w [vocab, hidden]`` with the all-to-all of its row blocks fused in: row
+    block ``d`` (rows ``[d * rpr, (d + 1) * rpr)``) goes to mesh index ``d``
+    chunk by chunk while the next chunks' weight streams in. Call inside a
+    ``shard_map`` over a 1-D mesh of ``n`` ranks; ``rank`` (int32 ``[1]``) is
+    this device's mesh index.
+
+    Returns ``[n, rpr, vocab]``: ``[s]`` is rank ``s``'s logits of this
+    rank's row block, what `lm_head_logits` on every rank then an all-to-all
+    of its ``[n, rpr, vocab]`` output deliver (the same per-row dot, moved)."""
+    rows, hidden = x.shape
+    vocab = w.shape[0]
+    rpr = rows // n
+    if rpr * n != rows:
+        raise ValueError(f"{rows} rows do not split over {n} ranks")
+    ch = CHUNK_ROWS
+    full, tail = vocab // ch, _tail(vocab)
+    mesh = pl.DeviceIdType.MESH
+
+    def kernel(
+        rank_ref,
+        x_ref,
+        w_hbm,
+        o_hbm,
+        buf,
+        tbuf,
+        stage,
+        tstage,
+        sem,
+        tsem,
+        send_sem,
+        recv_sem,
+    ):
+        me = rank_ref[0]
+
+        def sends(src, s, cols):
+            """The chunk's copies from staging ``src`` (send semaphore ``s``):
+            this rank's own block, then one per peer, the i-th to me + i (no
+            two ranks' i-th sends share a target)."""
+            out = [
+                pltpu.make_async_copy(src.at[me], o_hbm.at[me, :, cols], send_sem.at[s])
+            ]
+            for step in range(1, n):
+                d = lax.rem(me + step, n)
+                out.append(
+                    pltpu.make_async_remote_copy(
+                        src.at[d],
+                        o_hbm.at[me, :, cols],
+                        send_sem.at[s],
+                        recv_sem.at[me],
+                        device_id=(d,),
+                        device_id_type=mesh,
+                    )
+                )
+            return out
+
+        def wait_sends(copies):
+            copies[0].wait()
+            for c in copies[1:]:
+                c.wait_send()
+
+        def chunk_cols(c):
+            return pl.ds(pl.multiple_of(c * ch, ch), ch)
+
+        def emit(c, cols, logits):
+            logits = logits.astype(stage.dtype)
+            if isinstance(c, int):  # the tail chunk
+                for d in range(n):
+                    tstage[d] = logits[d * rpr : (d + 1) * rpr]
+                for cp in sends(tstage, OUT_SLOTS, cols):
+                    cp.start()
+                return
+            s = lax.rem(c, OUT_SLOTS)
+
+            @pl.when(c == 0)
+            def _():
+                # Every peer is in the call (its output may be written); the
+                # first weight chunks are already streaming.
+                barrier = pltpu.get_barrier_semaphore()
+                for d in range(n):
+                    pl.semaphore_signal(
+                        barrier, inc=1, device_id=(d,), device_id_type=mesh
+                    )
+                pl.semaphore_wait(barrier, n)
+
+            @pl.when(c >= OUT_SLOTS)
+            def _():
+                wait_sends(sends(stage.at[s], s, chunk_cols(c - OUT_SLOTS)))
+
+            for d in range(n):
+                stage[s, d] = logits[d * rpr : (d + 1) * rpr]
+            for cp in sends(stage.at[s], s, cols):
+                cp.start()
+
+        _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit)
+        for c in range(max(full - OUT_SLOTS, 0), full):
+            wait_sends(sends(stage.at[c % OUT_SLOTS], c % OUT_SLOTS, chunk_cols(c)))
+        if tail:
+            wait_sends(sends(tstage, OUT_SLOTS, pl.ds(full * ch, tail)))
+        # Each peer sends one [rpr, chunk] block per chunk (staging blocks
+        # stand in for their byte counts).
+        for step in range(1, n):
+            src = lax.rem(me + n - step, n)
+            block = stage.at[0, 0]
+
+            def recv(i, carry, src=src, block=block):
+                pltpu.make_async_copy(block, block, recv_sem.at[src]).wait()
+                return carry
+
+            lax.fori_loop(0, full, recv, 0)
+            if tail:
+                tblock = tstage.at[0]
+                pltpu.make_async_copy(tblock, tblock, recv_sem.at[src]).wait()
+
+    return pl.pallas_call(
+        kernel,
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pl.ANY),
+        ],
+        # In HBM: peers write its column slices, the tail's not 128-aligned.
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        out_shape=jax.ShapeDtypeStruct((n, rpr, vocab), x.dtype),
+        scratch_shapes=[
+            *_scratch(rows, hidden, vocab, w.dtype, (n, rpr)),
+            pltpu.SemaphoreType.DMA((OUT_SLOTS + 1,)),
+            pltpu.SemaphoreType.DMA((n,)),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            # Its barrier spans every rank of the 1-D TP mesh, as the Pallas
+            # TP all-reduce's does.
+            collective_id=ar.COLLECTIVE_ID,
+            vmem_limit_bytes=vmem_bytes(rows, hidden, vocab) + VMEM_HEADROOM,
+        ),
+        name="lm_head_stream_a2a",
+        interpret=interpret,
+    )(rank, x, w)

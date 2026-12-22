@@ -17,12 +17,20 @@ in with a true ``stream_lm_head`` class attribute.
 
 The weight and its values are unchanged: only the matmul that reads it is
 replaced, for calls whose rows fit the kernel (`kernel.fits`; rows are static
-per compiled bucket, so each bucket takes one path)."""
+per compiled bucket, so each bucket takes one path).
 
+`arm_all_to_all` (TPU_LM_HEAD_STREAM_A2A) adds the kernel with the split
+verify head's row-block all-to-all fused in (`verify_rows_all_to_all`)."""
+
+import dataclasses
+import faulthandler
 import math
 
 import jax
+import numpy as np
 import torch
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 from torch_tpu._internal import pallas
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -45,12 +53,59 @@ _LOGITS_OP.register_fake(
 )
 
 
+def _make_a2a_op(mesh):
+    """`kernel.lm_head_logits_all_to_all` as a torch op over ``mesh`` (the
+    rows, the weight shard and the mesh index sharded over it)."""
+    axis = mesh.axis_names[0]
+    n = int(mesh.size)
+    specs = (P(axis),) * 3
+    sharded = jax.shard_map(
+        lambda x, w, rank: kernel.lm_head_logits_all_to_all(x, w, rank.reshape(1), n),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=P(axis),
+        check_vma=False,
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(x: jax.Array, w: jax.Array, rank: jax.Array) -> jax.Array:
+        args = (x, w, rank)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, p)) for a, p in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        "pallas::lm_head_stream_a2a",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=P(axis),
+    )
+    op.register_fake(lambda x, w, rank: x.new_empty((n, x.shape[0] // n, w.shape[0])))
+    return op
+
+
+@dataclasses.dataclass(frozen=True)
+class _AllToAll:
+    """The fused LM head + all-to-all op over the Pallas all-reduce's mesh."""
+
+    op: object
+    rank: torch.Tensor  # this rank's mesh index (= its TP rank), int32 [1, 1]
+    n: int
+
+
+def _language_model(model: torch.nn.Module) -> torch.nn.Module:
+    return model.get_language_model() if hasattr(model, "get_language_model") else model
+
+
 class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
     """`UnquantizedEmbeddingMethod` whose few-row applies stream the weight."""
 
     def __init__(self, vmem_budget: int):
         super().__init__()
         self.vmem_budget = vmem_budget
+        self.a2a: _AllToAll | None = None
 
     def streams(self, rows: int, x: torch.Tensor, weight: torch.Tensor) -> bool:
         """Whether a ``rows``-row call takes the kernel (else the XLA matmul:
@@ -76,7 +131,7 @@ class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
 def arm(model: torch.nn.Module) -> bool:
     """Put the target's LM head (a draft that shares the module with it
     included) on the streaming method. Returns whether it was armed."""
-    lm = model.get_language_model() if hasattr(model, "get_language_model") else model
+    lm = _language_model(model)
     if not getattr(lm, "stream_lm_head", False):
         return False
     head = getattr(lm, "lm_head", None)
@@ -95,5 +150,129 @@ def arm(model: torch.nn.Module) -> bool:
         tuple(head.weight.shape),
         kernel.MAX_ROWS,
         budget >> 20,
+    )
+    return True
+
+
+def verify_rows_all_to_all(
+    head: torch.nn.Module, x: torch.Tensor
+) -> torch.Tensor | None:
+    """``[n, rows / n, shard]``: block ``s`` is TP rank ``s``'s LM head shard
+    logits of this rank's row block of ``x [rows, hidden]`` (block ``d``
+    goes to TP rank ``d``), from the fused kernel (`arm_all_to_all`): what
+    the head and an all-to-all of its ``[n, rows / n, shard]`` output give.
+    None when it is not armed or the call does not fit it (a static shape
+    test: the caller keeps the unfused head and all-to-all)."""
+    method = getattr(head, "quant_method", None)
+    a2a = getattr(method, "a2a", None)
+    rows = x.shape[0]
+    if a2a is None or rows % a2a.n or not method.streams(rows, x, head.weight):
+        return None
+    return a2a.op(x.contiguous(), head.weight, a2a.rank)
+
+
+def _a2a_refusal(model: torch.nn.Module, armed) -> str | None:
+    lm = _language_model(model)
+    head = getattr(lm, "lm_head", None)
+    proc = getattr(lm, "logits_processor", None)
+    if not isinstance(getattr(head, "quant_method", None), StreamLMHeadMethod):
+        return "the LM head is not streamed (TPU_LM_HEAD_STREAM)"
+    if armed is None:
+        return "the Pallas TP all-reduce is not armed for the TP group"
+    if not armed.rank_ordered:
+        return "the Pallas mesh order is not the TP rank order"
+    if not hasattr(model, "compute_logits_shard"):
+        return "the model has no compute_logits_shard"
+    if head.bias is not None:
+        return "the LM head has a bias"
+    if proc is None or proc.soft_cap is not None or proc.scale != 1.0:
+        return "the logits processor transforms the head's output"
+    if getattr(proc, "logits_as_input", False):
+        return "the logits processor takes logits as input"
+    # LogitsProcessor._apply_head calls quant_method.apply only when
+    # head_dtype is unset or equals the activation (= weight) dtype.
+    if getattr(proc, "head_dtype", None) not in (None, head.weight.dtype):
+        return f"the logits processor sets head_dtype {proc.head_dtype}"
+    return None
+
+
+# Rows a rank sends per peer in the self-test: the served split verify head's
+# blocks (target + bonus rows per rank at buckets 32 / 48 / 64 / 96).
+_A2A_SELFTEST_BLOCKS = (5, 7, 9, 14)
+# A wrong rank or mesh hangs the kernel's barrier: dump every stack and exit.
+_A2A_SELFTEST_TIMEOUT_S = 300
+
+
+def _a2a_selftest(model, head, tp, device) -> bool:
+    """The fused op against `compute_logits_shard` of the same rows inside a
+    larger call (so a row's logits must not depend on the call's other rows,
+    as the unfused head computes every verify row at once) and an all-to-all
+    of the row blocks, bit for bit, on random rows and the real weight."""
+    from torch.distributed import _functional_collectives as funcol
+
+    n, (vocab, hidden) = tp.world_size, head.weight.shape
+    rng = np.random.default_rng(1234 + tp.rank_in_group)
+    ok = True
+    faulthandler.dump_traceback_later(_A2A_SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        for rpr in _A2A_SELFTEST_BLOCKS:
+            rows = n * rpr
+            both = torch.from_numpy(rng.standard_normal((2 * rows, hidden), np.float32))
+            both = both.to(torch.bfloat16).to(device)
+            x = both[rows:]
+            got = verify_rows_all_to_all(head, x)
+            if got is None:  # this row count keeps the unfused path
+                continue
+            shard = model.compute_logits_shard(both)[rows:]
+            ref = funcol.all_to_all_single(
+                shard.reshape(n, rpr, vocab).contiguous(), None, None, tp.device_group
+            )
+            if isinstance(ref, funcol.AsyncCollectiveTensor):
+                ref = funcol.wait_tensor(ref)
+            ok = ok and bool(
+                np.array_equal(
+                    got.cpu().view(torch.int16).numpy(),
+                    ref.cpu().view(torch.int16).numpy(),
+                )
+            )
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    return ok
+
+
+def arm_all_to_all(model: torch.nn.Module, device: torch.device) -> bool:
+    """TPU_LM_HEAD_STREAM_A2A: give the streamed LM head the fused head +
+    all-to-all op over the Pallas all-reduce's mesh (run after
+    `pallas_all_reduce.arm`). Collective over the TP group: every rank arms
+    or none does (a refusal is logged); raises when the self-test fails."""
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+
+    tp = get_tp_group()
+    if tp.world_size == 1:
+        return False
+    armed = pallas_all_reduce.armed_for(tp.ranks)
+    refusals = [None] * tp.world_size
+    torch.distributed.all_gather_object(
+        refusals, _a2a_refusal(model, armed), group=tp.cpu_group
+    )
+    if any(refusals):
+        logger.info("TPU_LM_HEAD_STREAM_A2A: not armed: %s", refusals)
+        return False
+    head = _language_model(model).lm_head
+    head.quant_method.a2a = _AllToAll(
+        _make_a2a_op(armed.mesh), armed.rank, int(armed.mesh.size)
+    )
+    ok = [None] * tp.world_size
+    torch.distributed.all_gather_object(
+        ok, _a2a_selftest(model, head, tp, device), group=tp.cpu_group
+    )
+    if not all(ok):
+        raise RuntimeError(f"TPU_LM_HEAD_STREAM_A2A: self-test failed on ranks {ok}")
+    logger.info(
+        "TPU_LM_HEAD_STREAM_A2A=1: the split verify head's all-to-all runs "
+        "inside the streamed LM head over %d ranks",
+        int(armed.mesh.size),
     )
     return True

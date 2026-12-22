@@ -7872,6 +7872,15 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.distributed import pallas_all_reduce
 
             pallas_all_reduce.arm(self.model_config.get_hidden_size(), self.device)
+        if (
+            envs.TPU_LM_HEAD_STREAM_A2A
+            and envs.TPU_LM_HEAD_STREAM
+            and self._pp_is_last
+        ):
+            # After the Pallas all-reduce: the fused head runs over its mesh.
+            from vllm_torchtpu.layers.adapter import lm_head_stream
+
+            lm_head_stream.arm_all_to_all(self.model, self.device)
         if (envs.TPU_MINIMAX_M3_MK_BACKBONE and envs.TPU_MINIMAX_M3_MK_BACKBONE_MODE != "attn"
                 and envs.TPU_MINIMAX_M3_MK_BACKBONE_RESTACK):
             # Stacked [L, ...] weight groups (MKB layout; Tier A attn mode
@@ -11976,6 +11985,12 @@ class TPUModelRunner(GPUModelRunner):
 
         vocab = self.model.logits_processor.org_vocab_size
         selected = torch.index_select(hidden_states, 0, logits_indices)
+        if split_bonus:
+            fused = self._verify_split_logits_fused(
+                selected, bonus_logits_indices, target_logits_indices
+            )
+            if fused is not None:
+                return fused
         shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
         bonus_shard = torch.index_select(shard, 0, bonus_logits_indices)
         if not split_bonus:
@@ -12006,6 +12021,56 @@ class TPUModelRunner(GPUModelRunner):
             per_rank = num_rows // tp
             return block[per_rank:], block[:per_rank]
         return bonus, block
+
+    def _verify_split_logits_fused(
+        self,
+        selected: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """`compute_verify_logits_split`'s split-bonus outputs from the
+        streamed LM head with the all-to-all fused in
+        (TPU_LM_HEAD_STREAM_A2A): the rows each rank receives are picked
+        before the head (each row's logits do not depend on the call's other
+        rows: checked when it arms), so one kernel computes and sends them.
+        None when it is not armed or the call does not fit it."""
+        model = self.model
+        if hasattr(model, "get_language_model"):
+            model = model.get_language_model()
+        head = getattr(model, "lm_head", None)
+        # Checked first: an armed head means the module is already imported
+        # (its import registers ops, which a traced program must not do).
+        if getattr(getattr(head, "quant_method", None), "a2a", None) is None:
+            return None
+        from vllm.distributed import get_tp_group
+
+        from vllm_torchtpu.layers.adapter import lm_head_stream
+
+        tp = get_tp_group().world_size
+        hidden = selected.shape[1]
+        num_rows = target_logits_indices.shape[0]
+        num_bonus = bonus_logits_indices.shape[0]
+        # Rank r's block: its target rows, then its bonus rows.
+        send = torch.cat(
+            [
+                torch.index_select(selected, 0, target_logits_indices).reshape(
+                    tp, num_rows // tp, hidden
+                ),
+                torch.index_select(selected, 0, bonus_logits_indices).reshape(
+                    tp, num_bonus // tp, hidden
+                ),
+            ],
+            dim=1,
+        )
+        recv = lm_head_stream.verify_rows_all_to_all(head, send.reshape(-1, hidden))
+        if recv is None:
+            return None
+        per_rank = num_rows // tp
+        vocab = self.model.logits_processor.org_vocab_size
+        block = recv.permute(1, 0, 2).reshape(recv.shape[1], -1)[:, :vocab]
+        # Contiguous program outputs: views of `block` cost the next program
+        # a separate strided-input relayout program.
+        return block[per_rank:].contiguous(), block[:per_rank].contiguous()
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def synthetic_verify_head(
