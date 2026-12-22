@@ -179,18 +179,6 @@ class RankRecord:
     rank: int
     tpu_ready: bool
     reached_check: bool
-    # The rank wrote a result with an error (it was not just torn down).
-    failed: bool = False
-
-
-def _rank_failed(result_dir: Any, rank: int) -> bool:
-    import json
-
-    path = result_dir / f"rank_{rank}.json"
-    try:
-        return "error" in json.loads(path.read_text())
-    except (OSError, ValueError):
-        return False  # No result, or one cut off when the rank was killed.
 
 
 def read_rank_records(result_dir: Any, world_size: int) -> list[RankRecord]:
@@ -199,7 +187,6 @@ def read_rank_records(result_dir: Any, world_size: int) -> list[RankRecord]:
             rank=rank,
             tpu_ready=(result_dir / TPU_READY_MARKER.format(rank)).exists(),
             reached_check=(result_dir / IN_CHECK_MARKER.format(rank)).exists(),
-            failed=_rank_failed(result_dir, rank),
         )
         for rank in range(world_size)
     ]
@@ -209,15 +196,8 @@ def init_failed_ranks(records: list[RankRecord]) -> list[int]:
     """Ranks that never brought up their TPU, if the attempt failed during
     TPU bring-up; empty when a rank reached `check`, whose failures are the
     test's own result. That includes a rank still stuck in bring-up while
-    another rank is in `check`: the group did come up, so it is not retried.
-    Also empty when a rank failed after bringing up its TPU and no rank
-    failed during bring-up: the ranks without a TPU were only torn down
-    with the group, and relaunching would repeat the same failure."""
+    another rank is in `check`: the group did come up, so it is not retried."""
     if any(r.reached_check for r in records):
-        return []
-    failed_after_bring_up = any(r.tpu_ready and r.failed for r in records)
-    failed_in_bring_up = any(not r.tpu_ready and r.failed for r in records)
-    if failed_after_bring_up and not failed_in_bring_up:
         return []
     return [r.rank for r in records if not r.tpu_ready]
 

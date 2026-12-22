@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -61,14 +62,9 @@ def test_torchrun_worker_env_skips_without_torch_tpu(monkeypatch):
 
 def _records(*stages: str) -> list[RankRecord]:
     """One record per rank: "none" (never brought up its TPU), "ready" or
-    "check", with "!" if the rank wrote a result with an error."""
+    "check"."""
     return [
-        RankRecord(
-            rank,
-            tpu_ready=stage.rstrip("!") != "none",
-            reached_check=stage.rstrip("!") == "check",
-            failed=stage.endswith("!"),
-        )
+        RankRecord(rank, tpu_ready=stage != "none", reached_check=stage == "check")
         for rank, stage in enumerate(stages)
     ]
 
@@ -87,11 +83,6 @@ def _records(*stages: str) -> list[RankRecord]:
         (("ready", "none", "ready", "ready"), 2, False, [1]),
         # All ranks up but none reached check (vLLM init failed): not retried.
         (("ready",) * 4, 1, False, []),
-        # A rank failed in bring-up; the others failed with it: relaunch.
-        (("ready!", "none!", "ready!", "ready"), 1, True, [1]),
-        # A rank failed after bring-up and the group was torn down before the
-        # slower ranks brought up their TPU: not retried.
-        (("ready!", "ready", "none", "none"), 1, False, []),
     ],
 )
 def test_should_retry_launch(stages, attempt, retry, failed):
@@ -104,11 +95,9 @@ def test_read_rank_records_from_markers(tmp_path):
     (tmp_path / TPU_READY_MARKER.format(0)).touch()
     (tmp_path / IN_CHECK_MARKER.format(0)).touch()
     (tmp_path / TPU_READY_MARKER.format(1)).touch()
-    (tmp_path / "rank_1.json").write_text(json.dumps({"rank": 1, "error": "x"}))
-    (tmp_path / "rank_2.json").write_text('{"rank": 2, "err')  # cut off
     assert read_rank_records(tmp_path, 3) == [
         RankRecord(0, tpu_ready=True, reached_check=True),
-        RankRecord(1, tpu_ready=True, reached_check=False, failed=True),
+        RankRecord(1, tpu_ready=True, reached_check=False),
         RankRecord(2, tpu_ready=False, reached_check=False),
     ]
 
@@ -193,12 +182,20 @@ def test_launch_waits_for_the_chips_before_relaunching(monkeypatch, tmp_path):
     now = [0.0]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
     calls, _ = _fake_attempts(monkeypatch, tmp_path, [([0], False), ([0, 1], True)])
+    fake_run_once = tpu_test_utils._run_torchrun_once
+
+    def run_once_taking_100s(*args, **kwargs):
+        now[0] += 100
+        return fake_run_once(*args, **kwargs)
+
+    monkeypatch.setattr(tpu_test_utils, "_run_torchrun_once", run_once_taking_100s)
     waits = []
     monkeypatch.setattr(tpu_test_utils, "wait_for_tpu_release", waits.append)
     completed = _launch(tmp_path, timeout=600)
     assert completed.returncode == 0
     assert len(calls) == 2
-    assert waits == [600 - 60]
+    # The 100 s the first attempt took come off the wait too.
+    assert waits == [600 - 100 - 60]
 
 
 def test_launch_does_not_relaunch_while_a_chip_stays_held(monkeypatch, tmp_path):
@@ -218,15 +215,31 @@ def test_launch_does_not_relaunch_while_a_chip_stays_held(monkeypatch, tmp_path)
 
 @pytest.mark.skipif(not os.path.isdir("/proc"), reason="needs /proc")
 def test_tpu_device_holders_names_each_holder_once(monkeypatch):
-    """One line per holding process, pytest itself marked as such."""
-    me = os.getpid()
+    """One line per holding process, pytest itself included and marked as
+    such."""
+    me, other = os.getpid(), 4242
     monkeypatch.setattr(
         tpu_test_utils,
         "tpu_device_owners",
-        lambda *, include_self: {"/dev/vfio/0": me, "/dev/vfio/1": me},
+        lambda *, include_self: (
+            {"/dev/vfio/0": me, "/dev/vfio/1": me, "/dev/vfio/2": other}
+            if include_self
+            else {"/dev/vfio/2": other}
+        ),
     )
-    (holder,) = tpu_test_utils.tpu_device_holders()
-    assert holder.startswith(f"{me} (this process) ")
+    read_bytes = Path.read_bytes
+
+    def cmdline(path):
+        if str(path) == f"/proc/{other}/cmdline":
+            return b"python\0hold.py\0"
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", cmdline)
+    holders = tpu_test_utils.tpu_device_holders()
+    # Only pytest's own line is marked.
+    assert f"{other} python hold.py" in holders
+    (mine,) = [h for h in holders if h != f"{other} python hold.py"]
+    assert mine.startswith(f"{me} (this process) ")
 
 
 def test_launch_gives_the_relaunch_only_the_time_left(monkeypatch, tmp_path):

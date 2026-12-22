@@ -40,12 +40,13 @@ def _fd_links() -> list[str]:
 
 
 def tpu_device_owners(*, include_self: bool = False) -> dict[str, int]:
-    """Device nodes held by a process other than this one.
+    """Device nodes held by a process other than this one, or by any process
+    with `include_self=True`.
 
-    The caller is excluded because an in-process test that touched the TPU
-    runtime holds its chip for the lifetime of pytest, and no amount of
-    waiting will change that. `include_self=True` lists the caller too, for
-    reporting who holds the chips rather than waiting for them.
+    The caller is excluded by default because an in-process test that
+    touched the TPU runtime holds its chip for the lifetime of pytest, and no
+    amount of waiting will change that. `include_self=True` is for reporting
+    who holds the chips rather than waiting for them.
     """
     mine = str(os.getpid())
     owners: dict[str, int] = {}
