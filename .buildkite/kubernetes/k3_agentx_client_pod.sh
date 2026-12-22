@@ -253,14 +253,16 @@ export AIPERF_SERVER_METRICS_URLS="http://${PREFILL_HOST}:${PORT}/metrics,http:/
 log "starting the $CFG_PROXY proxy on port $PROXY_PORT"
 if [ "$CFG_PROXY" = router ]; then
     # The request timeout covers a full decode; retries off so a failed hop
-    # fails the request instead of prefilling it twice.
+    # fails the request instead of prefilling it twice. The backlog is the
+    # 1024 tokio's bind gave the router before --listen-backlog (default 128),
+    # for clients that open many connections at once.
     vllm-router --host 0.0.0.0 --port "$PROXY_PORT" \
         --vllm-pd-disaggregation \
         --prefill "http://${PREFILL_HOST}:${PORT}" \
         --decode "http://${DECODE_HOST}:${PORT}" \
         --policy consistent_hash \
         --request-timeout-secs 5000 --worker-startup-timeout-secs 300 \
-        --health-check-interval-secs 30 --disable-retries \
+        --health-check-interval-secs 30 --disable-retries --listen-backlog 1024 \
         --prometheus-host 0.0.0.0 --prometheus-port $((PROXY_PORT + 1)) \
         >"$RESULTS_DIR/proxy.log" 2>&1 &
     proxy_pid=$!

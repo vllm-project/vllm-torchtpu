@@ -51,6 +51,9 @@ COMPLETIONS_DECODE_CHUNKS = [
     {"choices": [{"index": 0, "text": "4"}]},
     {"choices": [{"index": 0, "text": "", "finish_reason": "stop"}]},
 ]
+CHAT_FIELDS = {"messages": [{"role": "user", "content": "2+2?"}]}
+# The streaming path disagg_benchmark.sh's cells drive.
+COMPLETIONS_FIELDS = {"prompt": "2+2=", "ignore_eos": True}
 
 
 def _router_binary() -> str | None:
@@ -74,6 +77,7 @@ class _StubEngine:
     def __init__(self, role: str):
         self.role = role
         self.requests: list[dict] = []
+        self.prefill_status = 200
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -113,6 +117,18 @@ class _StubEngine:
                     }
                 )
                 is_completions = self.path.startswith("/v1/completions")
+                if stub.role == "prefill" and stub.prefill_status != 200:
+                    self._json(
+                        stub.prefill_status,
+                        {
+                            "error": {
+                                "message": "prefill failed",
+                                "type": "InternalServerError",
+                                "code": stub.prefill_status,
+                            }
+                        },
+                    )
+                    return
                 if stub.role == "prefill":
                     if is_completions:
                         prefill_body = {
@@ -238,15 +254,11 @@ def pd_router():
     ("path", "payload_fields", "expected_chunks"),
     [
         pytest.param(
-            "/v1/chat/completions",
-            {"messages": [{"role": "user", "content": "2+2?"}]},
-            DECODE_CHUNKS,
-            id="chat",
+            "/v1/chat/completions", CHAT_FIELDS, DECODE_CHUNKS, id="chat"
         ),
-        # The streaming path disagg_benchmark.sh's cells drive.
         pytest.param(
             "/v1/completions",
-            {"prompt": "2+2=", "ignore_eos": True},
+            COMPLETIONS_FIELDS,
             COMPLETIONS_DECODE_CHUNKS,
             id="completions",
         ),
@@ -309,3 +321,39 @@ def test_router_pd_two_hops_match_the_toy_proxy(
     data = [line[len("data:") :].strip() for line in lines if line.startswith("data:")]
     assert data[-1] == "[DONE]", lines
     assert [json.loads(x) for x in data[:-1]] == expected_chunks
+
+
+@pytest.mark.parametrize(
+    ("path", "payload_fields"),
+    [
+        pytest.param("/v1/chat/completions", CHAT_FIELDS, id="chat"),
+        pytest.param("/v1/completions", COMPLETIONS_FIELDS, id="completions"),
+    ],
+)
+def test_router_pd_fails_the_request_when_prefill_fails(
+    pd_router, path, payload_fields
+):
+    # A router that sent decode on anyway would have decode prefill locally,
+    # so a broken prefill engine would still give a green sweep.
+    base, prefill, decode = pd_router
+    prefill.prefill_status = 500
+    request = {
+        "model": "m",
+        **payload_fields,
+        "max_tokens": 32,
+        "temperature": 0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=json.dumps(request).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as failed:
+        urllib.request.urlopen(req, timeout=30)
+    failed.value.close()
+
+    assert failed.value.code >= 500
+    assert len(prefill.requests) == 1, prefill.requests
+    assert decode.requests == []
