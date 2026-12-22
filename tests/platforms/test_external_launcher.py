@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 from vllm.config import (
     DeviceConfig,
+    LoadConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
@@ -54,6 +55,8 @@ def _make_vllm_config(
     data_parallel_size: int = 4,
     pipeline_parallel_size: int = 1,
     nnodes: int = 1,
+    additional_config: dict | None = None,
+    load_format: str = "auto",
 ) -> VllmConfig:
     return VllmConfig(
         model_config=ModelConfig(
@@ -63,6 +66,7 @@ def _make_vllm_config(
             max_model_len=128,
         ),
         device_config=DeviceConfig(device="cpu"),
+        load_config=LoadConfig(load_format=load_format),
         parallel_config=ParallelConfig(
             tensor_parallel_size=tensor_parallel_size,
             data_parallel_size=data_parallel_size,
@@ -78,6 +82,7 @@ def _make_vllm_config(
             enable_chunked_prefill=False,
             async_scheduling=False,
         ),
+        additional_config=additional_config or {},
     )
 
 
@@ -128,6 +133,7 @@ def test_actual_config_keeps_external_cohort(
     assert config.parallel_config.distributed_executor_backend == "external_launcher"
     assert config.parallel_config.world_size == 32
     assert config.parallel_config.data_parallel_rank == rank // 8
+    assert config.parallel_config.data_parallel_index == rank // 8
     assert (
         config.parallel_config.worker_cls == "vllm_torchtpu.worker.tpu_worker.TPUWorker"
     )
@@ -153,18 +159,12 @@ def test_external_launcher_rejects_pp_slices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """external_launcher fails fast when combined with pp_slices."""
-    from vllm_torchtpu.distributed.pp_slices import PipelineSlices
-
     model_dir = _write_tiny_model(tmp_path)
     monkeypatch.setenv("RANK", "0")
     monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
     monkeypatch.setenv(
         "VLLM_ENABLE_V1_MULTIPROCESSING",
         os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1"),
-    )
-    monkeypatch.setattr(
-        "vllm_torchtpu.distributed.pp_slices.pipeline_slices",
-        lambda _cfg: PipelineSlices(ranks=(2, 2), stages=4, nnodes=2),
     )
     with pytest.raises(NotImplementedError, match="pp_slices"):
         _make_vllm_config(
@@ -173,4 +173,27 @@ def test_external_launcher_rejects_pp_slices(
             data_parallel_size=1,
             pipeline_parallel_size=4,
             nnodes=2,
+            additional_config={"pp_slices": 2},
         )
+
+
+def test_external_launcher_skips_pre_worker_runai_memory_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """external_launcher keeps nnodes=1, so Run:AI cap is deferred to worker load."""
+    from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
+
+    model_dir = _write_tiny_model(tmp_path)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+    monkeypatch.setenv(
+        "VLLM_ENABLE_V1_MULTIPROCESSING",
+        os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1"),
+    )
+    config = _make_vllm_config(
+        model_dir,
+        tensor_parallel_size=8,
+        data_parallel_size=4,
+        load_format="runai_streamer",
+    )
+    assert TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY not in config.additional_config

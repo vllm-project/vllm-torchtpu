@@ -323,9 +323,18 @@ def get_tpu_worker_binding(
                     f"differs from worker rank ({rank})."
                 )
             return executor_binding
-        local_world = int(
-            env.get("LOCAL_WORLD_SIZE") or world_size // parallel_config.nnodes
-        )
+        raw_local_world = env.get("LOCAL_WORLD_SIZE")
+        if raw_local_world:
+            local_world = int(raw_local_world)
+        else:
+            local_world = world_size // parallel_config.nnodes
+            if world_size > 1 and parallel_config.nnodes == 1:
+                logger.warning_once(
+                    "LOCAL_WORLD_SIZE is unset under external_launcher; "
+                    "defaulting local_world to world_size=%d (multi-host "
+                    "launchers should export LOCAL_WORLD_SIZE).",
+                    local_world,
+                )
         if (
             not 0 <= rank < world_size
             or not 0 < local_world <= world_size

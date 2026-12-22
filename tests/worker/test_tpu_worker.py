@@ -2664,19 +2664,24 @@ def _run_spawn_probes():
             connection.close()
 
 
-if __name__ == "__main__":
-    _run_spawn_probes()
-
-
 @pytest.mark.parametrize(
     "mode",
-    ["external_launcher_dp", "external_launcher_single_dp", "ep_dp"],
+    [
+        "external_launcher_full_host_dp",
+        "external_launcher_partial_host",
+        "ep_dp",
+    ],
 )
-def test_init_device_external_launcher_and_dp_clear_devices_per_host(monkeypatch, mode):
-    """Verify external_launcher init_device branch and TORCH_TPU_DEVICES_PER_HOST
-    cleanup in both external_launcher and multi-DP paths."""
+def test_init_device_external_launcher_and_dp_devices_per_host(monkeypatch, mode):
+    """Verify external_launcher init_device branch: conditional
+    TORCH_TPU_DEVICES_PER_HOST cleanup, data_parallel_rank_local alignment,
+    single-path TPU_VISIBLE_DEVICE_PATHS preservation, and EP DP cleanup."""
     _unset_init_device_env(monkeypatch)
     monkeypatch.setenv("TORCH_TPU_DEVICES_PER_HOST", "8")
+    monkeypatch.setenv(
+        "VLLM_ENABLE_V1_MULTIPROCESSING",
+        os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1"),
+    )
 
     worker = TPUWorker.__new__(TPUWorker)
     worker.vllm_config = MagicMock()
@@ -2684,13 +2689,10 @@ def test_init_device_external_launcher_and_dp_clear_devices_per_host(monkeypatch
     worker.is_driver_worker = True
     worker.model_runner_cls = MagicMock()
 
-    monkeypatch.setenv(
-        "VLLM_ENABLE_V1_MULTIPROCESSING",
-        os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1"),
-    )
-    if mode == "external_launcher_dp":
+    if mode == "external_launcher_full_host_dp":
         monkeypatch.setenv("RANK", "4")
         monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+        monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", "/dev/vfio/4")
         pc = ParallelConfig(
             tensor_parallel_size=4,
             data_parallel_size=2,
@@ -2698,15 +2700,18 @@ def test_init_device_external_launcher_and_dp_clear_devices_per_host(monkeypatch
             distributed_executor_backend="external_launcher",
             numa_bind=False,
         )
-        pc.data_parallel_index = 1
         worker.rank = 4
         worker.local_rank = 4
         worker.distributed_init_method = "env://"
         expected_env_rank, expected_env_world = "4", "8"
         expected_init_rank, expected_init_world = 4, 8
         expected_init_method = "env://"
-    elif mode == "external_launcher_single_dp":
+        expect_dph_kept = True
+        expect_paths = "/dev/vfio/4"
+        expected_dp_rank_local = 1
+    elif mode == "external_launcher_partial_host":
         monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+        monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", _POD_DEVICE_PATHS)
         pc = ParallelConfig(
             tensor_parallel_size=4,
             data_parallel_size=1,
@@ -2719,7 +2724,11 @@ def test_init_device_external_launcher_and_dp_clear_devices_per_host(monkeypatch
         expected_env_rank, expected_env_world = "2", "4"
         expected_init_rank, expected_init_world = 2, 4
         expected_init_method = "env://"
+        expect_dph_kept = False
+        expect_paths = None
+        expected_dp_rank_local = None
     else:
+        monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", _POD_DEVICE_PATHS)
         pc = ParallelConfig(
             tensor_parallel_size=4,
             data_parallel_size=2,
@@ -2735,13 +2744,25 @@ def test_init_device_external_launcher_and_dp_clear_devices_per_host(monkeypatch
         expected_env_rank, expected_env_world = "4", "8"
         expected_init_rank, expected_init_world = 0, 4
         expected_init_method = "tcp://127.0.0.1:29500"
+        expect_dph_kept = False
+        expect_paths = None
+        expected_dp_rank_local = 1
 
     worker.parallel_config = pc
 
     with _init_device_patches() as init_dist:
         worker.init_device()
 
-    assert "TORCH_TPU_DEVICES_PER_HOST" not in os.environ
+    if expect_dph_kept:
+        assert os.environ.get("TORCH_TPU_DEVICES_PER_HOST") == "8"
+    else:
+        assert "TORCH_TPU_DEVICES_PER_HOST" not in os.environ
+    if expect_paths is not None:
+        assert os.environ.get("TPU_VISIBLE_DEVICE_PATHS") == expect_paths
+    else:
+        assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
+    if expected_dp_rank_local is not None:
+        assert pc.data_parallel_rank_local == expected_dp_rank_local
     assert os.environ["RANK"] == expected_env_rank
     assert os.environ["WORLD_SIZE"] == expected_env_world
     init_dist.assert_called_once()
@@ -2757,3 +2778,7 @@ def test_init_device_external_launcher_and_dp_clear_devices_per_host(monkeypatch
     assert actual_world == expected_init_world
     assert actual_rank == expected_init_rank
     assert actual_method == expected_init_method
+
+
+if __name__ == "__main__":
+    _run_spawn_probes()

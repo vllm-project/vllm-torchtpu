@@ -124,10 +124,14 @@ def apply_default_runai_streamer_memory_limit(vllm_config: "VllmConfig") -> None
     ):
         return
     parallel_config = vllm_config.parallel_config
-    if parallel_config.use_ray:
-        # Under Ray, ParallelConfig.nnodes stays 1 and does not reflect per-host
-        # worker count. RayDistributedExecutorV2 exports LOCAL_WORLD_SIZE into
-        # each worker, where the FileStreamer wrapper derives the cap at load time.
+    if (
+        parallel_config.use_ray
+        or parallel_config.distributed_executor_backend == "external_launcher"
+    ):
+        # Under Ray and external_launcher, ParallelConfig.nnodes stays 1 and
+        # does not reflect per-host worker count. Each worker receives
+        # LOCAL_WORLD_SIZE, where the FileStreamer wrapper derives the cap at
+        # load time.
         return
     # A multi-port DP rank is its own server, with data_parallel_size_local
     # still 1 here (engine_core_kwargs raises it in its engine core), but the

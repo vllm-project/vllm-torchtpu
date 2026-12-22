@@ -402,23 +402,44 @@ class TPUWorker(WorkerBase):
             self.profile_rank = self.rank
             self.profile_world_size = pc.world_size
         if pc.distributed_executor_backend == "external_launcher":
+            if dp_size > 1 and pc.data_parallel_rank_local is None:
+                per_dp_world = binding.world_size // dp_size
+                pc.data_parallel_rank_local = (
+                    binding.native_local_rank // per_dp_world if per_dp_world > 0 else 0
+                )
             init_rank = binding.init_rank
             init_world = binding.init_world_size
             local_rank_for_init = binding.init_local_rank
             dist_world_size = binding.world_size
             dist_init_method = self.distributed_init_method
-            tpu_device_local_world = binding.slice_local_world_size
+            # Physical chip pinning belongs to the external launcher (chip=None):
+            # keep a single-path TPU_VISIBLE_DEVICE_PATHS while still clearing
+            # pod-wide multi-path lists (len(paths) > 1).
+            tpu_device_local_world = 1
             os.environ.update(binding.as_env())
-            # TorchTPU's node-local store keys /dev/shm by ppid and waits for
-            # TORCH_TPU_DEVICES_PER_HOST siblings; drop inherited values so
-            # subgroup new_group() calls do not deadlock on partial-host ranks.
-            dropped_dph = os.environ.pop("TORCH_TPU_DEVICES_PER_HOST", None)
-            if dropped_dph is not None:
-                logger.info_once(
-                    "Cleared inherited TORCH_TPU_DEVICES_PER_HOST=%s for "
-                    "external_launcher worker.",
-                    dropped_dph,
-                )
+            # Preserve TorchTPU's ppid-keyed node-local store on full-host
+            # external_launcher cohorts (1 node gather instead of per-rank), and
+            # only drop TORCH_TPU_DEVICES_PER_HOST when it mismatches this
+            # cohort's local_world_size or local_rank_offset > 0.
+            raw_dph = os.environ.get("TORCH_TPU_DEVICES_PER_HOST")
+            if raw_dph is not None:
+                try:
+                    parsed_dph = int(raw_dph)
+                except ValueError:
+                    parsed_dph = -1
+                if (
+                    binding.local_rank_offset > 0
+                    or parsed_dph != binding.local_world_size
+                ):
+                    os.environ.pop("TORCH_TPU_DEVICES_PER_HOST", None)
+                    logger.info_once(
+                        "Cleared mismatched TORCH_TPU_DEVICES_PER_HOST=%s for "
+                        "external_launcher worker (local_world_size=%d, "
+                        "local_rank_offset=%d).",
+                        raw_dph,
+                        binding.local_world_size,
+                        binding.local_rank_offset,
+                    )
         elif dp_size > 1:
             per_engine_world = pc.world_size
             dp_rank = binding.dp_rank
