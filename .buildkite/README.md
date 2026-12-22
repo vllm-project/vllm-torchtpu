@@ -55,7 +55,9 @@ builds it) stays per-commit.
 
 **Migration:** a build on the pre-rename `vllm-torchtpu-integration` pipeline,
 or with `CI_SUITE=integration`, fails with an error naming
-`vllm-torchtpu-canary-vllm` / `vllm-canary`. `vllm-torchtpu-ci` is unchanged.
+`vllm-torchtpu-canary-vllm` / `vllm-canary`. `vllm-torchtpu-torchtpu-nightly`
+was replaced by `vllm-torchtpu-canary-torchtpu` and
+`vllm-torchtpu-canary-tpu-sync`. `vllm-torchtpu-ci` is unchanged.
 `.buildkite/release/ci_gate.py` gates releases on either a passing
 `vllm-torchtpu-functional` build with a v7x nightly unit-test step plus a
 passing `vllm-torchtpu-performance` build with a v7x heavy perf step (what the
