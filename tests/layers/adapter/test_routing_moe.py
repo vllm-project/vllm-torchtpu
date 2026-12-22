@@ -180,6 +180,14 @@ def test_plan_leaves_unset_choices_to_tokamax(remote_scatter, fraction, want):
     assert bridge._moe_plan(remote_scatter, fraction) == want
 
 
+def test_plan_combines_vmem_fraction_and_acc_dtype():
+    f32 = jnp.dtype(jnp.float32)
+    assert bridge._moe_plan(True, 0.6, f32) == tk_plan.RoutingMoEPlan(
+        remote_scatter=True,
+        gmm_plan=tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=0.6, acc_dtype=f32),
+    )
+
+
 @pytest.mark.parametrize("fraction", [None, 0.6], ids=["unset", "set"])
 def test_prebuild_hands_the_vmem_fraction_to_the_op(fraction):
     seen = []

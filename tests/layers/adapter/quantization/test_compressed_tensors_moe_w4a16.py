@@ -1115,3 +1115,24 @@ def test_tpu_use_routing_moe_rejects_nonlinear_ep_placement():
         pytest.raises(NotImplementedError, match="linear EP placement"),
     ):
         method.process_weights_after_loading(layer)
+
+
+def test_tpu_use_routing_moe_rejects_fp4_requant():
+    """TPU_USE_ROUTING_MOE=1 refuses MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 like FP8."""
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4a16 as w4a16_mod,
+    )
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2,
+        hidden_size=256,
+        inter_local=256,
+        group_size=128,
+        use_ep=True,
+    )
+    with (
+        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", True),
+        patch.object(w4a16_mod.envs, "MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4"),
+        pytest.raises(ValueError, match="MOE_REQUANTIZE_WEIGHT_DTYPE"),
+    ):
+        method.process_weights_after_loading(layer)

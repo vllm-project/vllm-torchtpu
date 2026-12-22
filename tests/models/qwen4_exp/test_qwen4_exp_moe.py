@@ -948,11 +948,22 @@ def test_build_moe_wires_effective_plan_bitcast_and_distinct_op_names(
             weight_quant_dtype="int4",
             acc_dtype="bfloat16",
         )
+        moe_adapter.build_moe(
+            mesh=mesh,
+            ep_axis="ep",
+            tp_axis=None,
+            activation="silu",
+            sequence_parallel=False,
+            scale_ndim=4,
+            moe_plan=None,
+            weight_quant_dtype=None,
+            acc_dtype="float32",
+        )
     finally:
         moe_adapter._build_moe_cached.cache_clear()
 
     names = [name for name, _ in registered]
-    assert len(set(names)) == 3
+    assert len(set(names)) == 4
 
     _, int4_f32_fn = registered[1]
     raw_w1 = jnp.array([[[0, 3], [-5, 7]]], dtype=jnp.int4)
