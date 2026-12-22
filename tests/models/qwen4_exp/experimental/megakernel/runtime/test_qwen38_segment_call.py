@@ -44,19 +44,6 @@ import pytest
 from jax.sharding import Mesh, NamedSharding  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
-# TODO: drop this guard once #2608, #4212 are on main. Until then the shared
-# code this module needs is missing there and the module is skipped.
-try:
-    from vllm_torchtpu.compilation.graph_fingerprint import (
-        mark_rank_dependent,  # noqa: F401
-    )
-    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #2608, #4212 (not on main yet)",
-        allow_module_level=True,
-    )
-
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel  # noqa: E402
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import (
     ExecSpec,
@@ -87,7 +74,6 @@ _spec = importlib.util.spec_from_file_location(
 _gst = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_gst)
 
-import pytest  # noqa: E402
 
 R, NS = 2, 2
 B = NS * T_VERIFY

@@ -232,6 +232,7 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert stages["plugin_load"] == [
         "_patch_vllm_gqa_dcp_limit",
         "register_mamba3_config",
+        "install_device_ids_patch",
     ]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
@@ -247,6 +248,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_same_step_prefix_hits",
         "patch_scheduler",
         "_patch_vllm_merge_multimodal_embeddings",
+        "patch_mm_host_copies",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
@@ -254,10 +256,13 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert stages["model_load"] == [
         "maybe_patch_qwen3_vl",
         "maybe_patch_qwen3_vl_video_prompt",
+        "maybe_patch_qwen3_vl_hf_text",
+        "maybe_patch_qwen3_vl_budget_inputs",
         "maybe_patch_qwen3_next",
         "maybe_patch_qwen2",
         "maybe_patch_qwen3_5_attn_moe_overlap",
         "maybe_patch_gemma4_dense_sequence_parallel",
+        "maybe_patch_gemma4_mm_dp_encoder",
         "maybe_patch_bailing_moe_v3",
     ]
     gemma4_patch_entry = next(
@@ -266,8 +271,16 @@ def test_manifest_preserves_lifecycle_dependencies():
         if p.target.endswith(":maybe_patch_gemma4_dense_sequence_parallel")
     )
     assert gemma4_patch_entry.vllm_config is True
+    gemma4_dp_encoder_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":maybe_patch_gemma4_mm_dp_encoder")
+    )
+    assert gemma4_dp_encoder_entry.target.startswith("vllm_torchtpu.models.gemma4.")
+    assert gemma4_dp_encoder_entry.model_config is True
+    assert gemma4_dp_encoder_entry.vllm_config is False
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
+    assert "patch_opencv_one_pass_decode" in stages["worker_init"]
+    assert "patch_mm_host_copies" in stages["worker_init"]
 
 
 def test_plugin_import_sets_environment_before_jax():
