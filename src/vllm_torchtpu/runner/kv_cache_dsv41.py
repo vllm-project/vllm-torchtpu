@@ -74,18 +74,36 @@ class _PendingLayerBinding:
     rope_pool: RawCachePool | None = None
 
 
+def _exact_rows(num_bytes: int, context: str) -> int:
+    if num_bytes <= 0 or num_bytes % ROW_BYTES != 0:
+        raise ValueError(
+            f"{context} must be a positive multiple of {ROW_BYTES} bytes, "
+            f"got {num_bytes}"
+        )
+    return num_bytes // ROW_BYTES
+
+
 def _mla_nope_rows(spec: MLAAttentionSpec, block_size: int | None = None) -> int:
     bs = spec.block_size if block_size is None else block_size
     num_states = bs // int(spec.tokens_per_state)
     # Use `head_size` (512B NoPE-only, uint8), not `state_content_size_bytes`
     # (640B = NoPE + 128B RoPE), since RoPE lives in a separate 1:4 pool.
-    return (num_states * spec.head_size) // ROW_BYTES
+    return _exact_rows(
+        num_states * spec.head_size,
+        f"MLA NoPE page size (block_size={bs}, "
+        f"tokens_per_state={spec.tokens_per_state}, head_size={spec.head_size})",
+    )
 
 
 def _indexer_rows(spec: MLAAttentionSpec, block_size: int | None = None) -> int:
     bs = spec.block_size if block_size is None else block_size
     num_states = bs // int(spec.tokens_per_state)
-    return (num_states * spec.state_content_size_bytes) // ROW_BYTES
+    return _exact_rows(
+        num_states * spec.state_content_size_bytes,
+        f"Indexer page size (block_size={bs}, "
+        f"tokens_per_state={spec.tokens_per_state}, "
+        f"state_bytes={spec.state_content_size_bytes})",
+    )
 
 
 def _pack_homogeneous_bins(
@@ -232,12 +250,20 @@ class DsV41KVCacheAllocator:
         mla_bs = math.lcm(max(1, default_block_size), min_mla_bs)
 
         swa_rows = (
-            max(spec.real_page_size_bytes // ROW_BYTES for _, spec in swa_specs)
+            max(
+                _exact_rows(spec.real_page_size_bytes, f"SWA layer {name!r} page size")
+                for name, spec in swa_specs
+            )
             if swa_specs
             else 0
         )
         state_rows = (
-            max(spec.real_page_size_bytes // ROW_BYTES for _, spec in state_specs)
+            max(
+                _exact_rows(
+                    spec.real_page_size_bytes, f"State layer {name!r} page size"
+                )
+                for name, spec in state_specs
+            )
             if state_specs
             else 0
         )
@@ -379,7 +405,7 @@ class DsV41KVCacheAllocator:
             MLA RoPE          int32 (N, rows_per_block // 4, 128)  128 B/state (bf16),
                                                                    1:4 companion pool
             Indexer k_cache   int32 (N, rows_per_block, 128)       256 B/state (bf16)
-            SWA cache         aliased into non-RoPE pools          bf16 overlay, 4D view
+            SWA cache         aliased into non-RoPE pools          bf16 overlay
             Compressor state  aliased into non-RoPE pools          f32 ring overlay
 
         Bin packing & limits:
@@ -437,17 +463,19 @@ class DsV41KVCacheAllocator:
 
         max_swa_rows = max(
             (
-                spec.real_page_size_bytes // ROW_BYTES
+                _exact_rows(spec.real_page_size_bytes, f"SWA layer {name!r} page size")
                 for group in swa_groups
-                for _, spec in group
+                for name, spec in group
             ),
             default=0,
         )
         max_state_rows = max(
             (
-                spec.real_page_size_bytes // ROW_BYTES
+                _exact_rows(
+                    spec.real_page_size_bytes, f"State layer {name!r} page size"
+                )
                 for group in state_groups
-                for _, spec in group
+                for name, spec in group
             ),
             default=0,
         )
@@ -527,13 +555,18 @@ class DsV41KVCacheAllocator:
         non_rope_raw_pools.sort(key=lambda t: t.shape[1], reverse=True)
 
         if swa_groups:
-            first_swa_spec = swa_groups[0][0][1]
-            swa_rows = first_swa_spec.real_page_size_bytes // ROW_BYTES
+            first_swa_name, first_swa_spec = swa_groups[0][0]
+            swa_rows = _exact_rows(
+                first_swa_spec.real_page_size_bytes,
+                f"SWA layer {first_swa_name!r} page size",
+            )
             swa_slots = _collect_overlay_slots(non_rope_raw_pools, swa_rows)
 
             for group_layers in swa_groups:
                 for pos, (name, spec) in enumerate(group_layers):
-                    page_rows = spec.real_page_size_bytes // ROW_BYTES
+                    page_rows = _exact_rows(
+                        spec.real_page_size_bytes, f"SWA layer {name!r} page size"
+                    )
                     if page_rows == swa_rows:
                         # Fallback when non-RoPE pools have 0 slots (oversized
                         # block_size or SWA-only tests); not hit on standard
@@ -550,20 +583,9 @@ class DsV41KVCacheAllocator:
                         non_rope_raw_pools.append(overflow)
                         raw_pool, rows_per_block, row_offset = overflow, page_rows, 0
 
-                    # Expose a 4D [num_blocks, *, block_size, *] view with
-                    # shape[0] == num_blocks (read by NgramHashState.ensure_cache
-                    # and block-coverage checks).
-                    view_rows = int(raw_pool.shape[1])
-                    swa_view = raw_pool.view(
-                        num_blocks,
-                        max(1, view_rows // spec.block_size),
-                        spec.block_size,
-                        (view_rows * ROW_WORDS)
-                        // (max(1, view_rows // spec.block_size) * spec.block_size),
-                    )
-                    kv_caches[name] = swa_view
+                    kv_caches[name] = raw_pool
                     self._pending_bindings[name] = _PendingLayerBinding(
-                        bound_cache=swa_view,
+                        bound_cache=raw_pool,
                         raw_pool=raw_pool,
                         layout=(
                             (num_blocks, spec.block_size, spec.head_size),
@@ -574,13 +596,18 @@ class DsV41KVCacheAllocator:
                     )
 
         if state_groups:
-            first_state_spec = state_groups[0][0][1]
-            state_rows = first_state_spec.real_page_size_bytes // ROW_BYTES
+            first_state_name, first_state_spec = state_groups[0][0]
+            state_rows = _exact_rows(
+                first_state_spec.real_page_size_bytes,
+                f"State layer {first_state_name!r} page size",
+            )
             state_slots = _collect_overlay_slots(non_rope_raw_pools, state_rows)
 
             for group_layers in state_groups:
                 for pos, (name, spec) in enumerate(group_layers):
-                    req_rows = spec.real_page_size_bytes // ROW_BYTES
+                    req_rows = _exact_rows(
+                        spec.real_page_size_bytes, f"State layer {name!r} page size"
+                    )
                     if req_rows == state_rows:
                         # Same 0-slot / heterogeneous fallbacks as SWA above
                         # (not hit on standard DSv4.1 configs).

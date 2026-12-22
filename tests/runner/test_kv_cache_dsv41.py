@@ -1453,6 +1453,76 @@ def test_should_prevent_unbudgeted_hbm_when_mla_cap_clamps_merging() -> None:
         ).initialize_kv_cache(extreme_over_cfg, lambda n: min_specs[n], {})
 
 
+def test_should_reject_unaligned_row_bytes_and_bind_swa_raw_pool_directly() -> None:
+    vcfg = _make_blhnc_vllm_config(block_size=16)
+
+    # Sub-512B (256B) and non-512B-multiple (768B) page sizes must fail fast
+    # instead of truncating to 0 rows or aliasing adjacent blocks.
+    for bad_bs in (1, 3):
+        bad_specs = _build_dsv41_specs(num_swa_layers=1)
+        bad_specs["model.layers.0.attn.swa_cache"] = SlidingWindowMLASpec(
+            block_size=bad_bs,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            sliding_window=128,
+        )
+        with pytest.raises(ValueError, match="positive multiple of 512 bytes"):
+            DsV41KVCacheAllocator.prepare_kv_cache_specs(bad_specs, 16)
+
+    # Unaligned MLA NoPE page size (num_states=1, head_size=256 -> 256B) fails fast.
+    bad_mla_specs: dict[str, KVCacheSpec] = {
+        "model.layers.0.attn": MLAAttentionSpec(
+            block_size=32,
+            num_kv_heads=1,
+            head_size=256,
+            dtype=torch.uint8,
+            tokens_per_state=32,
+        )
+    }
+    bad_mla_groups = kcu.get_kv_cache_groups(vcfg, bad_mla_specs.copy())
+    bad_mla_bpb = (
+        kcu.get_kv_cache_config_from_groups(vcfg, bad_mla_groups, GIB_BYTES)
+        .kv_cache_tensors[0]
+        .block_stride
+    )
+    bad_mla_cfg = kcu.get_kv_cache_config_from_groups(
+        vcfg, bad_mla_groups, bad_mla_bpb * 4
+    )
+    with pytest.raises(ValueError, match="positive multiple of 512 bytes"):
+        DsV41KVCacheAllocator(
+            cast(TPUModelRunner, _make_manager_runner(vcfg, {}))
+        ).initialize_kv_cache(bad_mla_cfg, lambda n: bad_mla_specs[n], {})
+
+    # SWA binds the 3D raw_pool directly (like Indexer and State), supporting
+    # 512B-aligned shapes like head_size=896, block_size=16 (56 rows/page).
+    swa_only_specs: dict[str, KVCacheSpec] = {
+        "model.layers.0.attn.swa_cache": SlidingWindowMLASpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=896,
+            dtype=torch.bfloat16,
+            sliding_window=128,
+        )
+    }
+    swa_groups = kcu.get_kv_cache_groups(vcfg, swa_only_specs.copy())
+    swa_bpb = (
+        kcu.get_kv_cache_config_from_groups(vcfg, swa_groups, GIB_BYTES)
+        .kv_cache_tensors[0]
+        .block_stride
+    )
+    swa_cfg = kcu.get_kv_cache_config_from_groups(vcfg, swa_groups, swa_bpb * 4)
+    swa_runner = _make_manager_runner(vcfg, {})
+    swa_allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, swa_runner))
+    swa_kv_caches: dict[str, Any] = {}
+    swa_allocator.initialize_kv_cache(
+        swa_cfg, lambda n: swa_only_specs[n], swa_kv_caches
+    )
+    bound_swa = swa_kv_caches["model.layers.0.attn.swa_cache"]
+    assert bound_swa.ndim == 3
+    assert bound_swa.shape[1:] == (56, 128)
+
+
 def test_should_align_shared_mla_and_rope_page_scales_for_csa_gather(
     cpu_cache_ops: None,
 ) -> None:

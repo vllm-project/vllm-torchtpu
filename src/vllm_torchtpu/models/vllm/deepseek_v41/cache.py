@@ -273,7 +273,6 @@ class PagedCacheRows:
         slots: Tensor,
         values: Tensor,
         *,
-        records: Tensor | None = None,
         valid: Tensor | None = None,
         after: Tensor | None = None,
     ) -> None:
@@ -286,11 +285,11 @@ class PagedCacheRows:
         dependency = (
             after if (after is not None and torch.compiler.is_compiling()) else None
         )
-        if records is None:
-            min_slot = self.shape[1] if self.null_block else 0
-            invalid = slots < min_slot if valid is None else (slots < min_slot) | ~valid
-            records = self.record_indices(slots.clamp(min=0)).masked_fill(invalid, -1)
-        record_ids = records.int()
+        min_slot = self.shape[1] if self.null_block else 0
+        invalid = slots < min_slot if valid is None else (slots < min_slot) | ~valid
+        record_ids = (
+            self.record_indices(slots.clamp(min=0)).masked_fill(invalid, -1).int()
+        )
         if self.dtype == torch.uint8:
             assert self.rope is not None
             kv_words, rope_words = cache_op.dsv41_pack_fp8_kv_rows(
@@ -375,7 +374,6 @@ def write_cache(
     values: Tensor,
     valid: Tensor,
     *,
-    records: Tensor | None = None,
     after: Tensor | None = None,
 ) -> None:
     """Write valid rows into a ``PagedCacheRows`` pool or dense fallback tensor.
@@ -387,15 +385,9 @@ def write_cache(
     num_records = values.shape[0]
     valid_mask = valid[:num_records]
     if isinstance(cache, PagedCacheRows):
-        masked_records = (
-            None
-            if records is None
-            else records[:num_records].masked_fill(~valid_mask, -1)
-        )
         cache.write(
             slots[:num_records],
             values,
-            records=masked_records,
             valid=valid_mask,
             after=after,
         )

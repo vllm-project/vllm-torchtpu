@@ -187,11 +187,7 @@ def test_should_update_raw_and_rope_banks_when_writing_fp8_paged_cache_rows(
         rope=rope,
     )
     lat = torch.randn(2, 512, dtype=torch.bfloat16)
-    pcr_fp8.write(
-        torch.tensor([0, 1], dtype=torch.int32),
-        lat,
-        records=torch.tensor([0, 8], dtype=torch.int64),
-    )
+    pcr_fp8.write(torch.tensor([0, 8], dtype=torch.int32), lat)
     assert pcr_fp8.raw is raw and pcr_fp8.rope is rope
     assert torch.all(raw[0] == 1) and torch.all(raw[8] == 1)
     assert torch.all(rope[0, :32] == 2) and torch.all(rope[2, :32] == 2)
@@ -214,9 +210,7 @@ def test_should_dispatch_paged_rows_and_dense_tensors_when_calling_write_cache(
     assert torch.allclose(got_slots[0], vals_slots[0])
     assert torch.all(got_slots[1] == 0)
 
-    cache_mod.write_cache(
-        pcr, torch.tensor([0, 1]), vals_records, valid, records=torch.tensor([2, 3])
-    )
+    cache_mod.write_cache(pcr, torch.tensor([2, 3]), vals_records, valid)
     got_records = pcr[torch.tensor([0, 0]), torch.tensor([2, 3])]
     assert torch.allclose(got_records[0], vals_records[0])
     assert torch.all(got_records[1] == 0)
