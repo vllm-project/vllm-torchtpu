@@ -81,8 +81,29 @@ steps:
               <<: *tests_plugin_defaults
               location-prefix: "cpu-pr/"
               split-by-example: true
-              # Experimental model-folder tests run in the step below.
-              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
+              # Experimental model-folder tests and slow megakernel/roofline
+              # suites run in their own steps below.
+              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**,tests/megakernel/**,tests/roofline/**}"
+              test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip and not nightly' --junit-xml={{resultPath}} {{testExamples}}"
+
+      # Megakernel and roofline account for nearly half of PR CPU pytest time;
+      # running them in dedicated shards keeps PR CPU wall-time bounded without
+      # dropping coverage. Key ends in `_pr` so nightly_report.sh excludes it.
+      - label: "Unit Tests - Megakernel & Roofline - CPU (PR)"
+        key: "unit_tests_cpu_megakernel_roofline_pr"
+        <<: *cpu_unit_test_defaults
+        if: 'build.env("NIGHTLY") != "1"'
+        parallelism: 4
+        env:
+          <<: *cpu_env
+          PYTEST_ADDOPTS: "-m 'not tpu_test and not multichip and not nightly'"
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "cpu-megakernel-roofline-pr/"
+              split-by-example: true
+              test-file-pattern: "tests/{megakernel,roofline}/**/{test_*,*_test}.py"
               test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip and not nightly' --junit-xml={{resultPath}} {{testExamples}}"
 
       # Experimental-tier tests, in pods of their own and soft_fail so a

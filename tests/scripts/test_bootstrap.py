@@ -3945,7 +3945,9 @@ class TestBootstrapUnits(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-        self.assertEqual(set(scanned.stdout.split()), report_deps)
+        scanned_keys = set(scanned.stdout.split())
+        self.assertEqual(scanned_keys, report_deps)
+        self.assertNotIn("unit_tests_cpu_megakernel_roofline_pr", scanned_keys)
 
     def test_tpu_generation_extras(self) -> None:
         bp = self.bp
@@ -4422,10 +4424,25 @@ class TestBootstrapUnits(unittest.TestCase):
                                 (tag, step.get("key")),
                             )
                             checked_split_steps.add(step["key"])
+        cpu_prefixes = [
+            config.get("location-prefix")
+            for step in uploaded["cpu"]
+            for plugin in step.get("plugins", [])
+            if isinstance(plugin, dict)
+            for name, config in plugin.items()
+            if name.partition("#")[0] in tests_plugin_names
+        ]
+        self.assertTrue(cpu_prefixes)
+        for prefix in cpu_prefixes:
+            self.assertIsInstance(prefix, str)
+            self.assertTrue(prefix.endswith("/"), prefix)
+        self.assertEqual(len(cpu_prefixes), len(set(cpu_prefixes)), cpu_prefixes)
         self.assertTrue(
-            {"unit_tests_cpu_pr", "unit_tests_cpu_nightly"}.issubset(
-                checked_split_steps
-            ),
+            {
+                "unit_tests_cpu_pr",
+                "unit_tests_cpu_megakernel_roofline_pr",
+                "unit_tests_cpu_nightly",
+            }.issubset(checked_split_steps),
             checked_split_steps,
         )
         for gen in gens.TPU_GENERATION_FILES[".buildkite/pipeline_tests.yml"]:
