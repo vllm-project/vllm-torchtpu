@@ -1009,7 +1009,9 @@ class TestTpuRayDistributedExecutorV2:
             executor.vllm_config = self.vllm_config
             executor.parallel_config = self.parallel_config
             try:
-                with pytest.raises(ValueError, match="data_parallel_size=2"):
+                with pytest.raises(
+                    ValueError, match="is not supported with data_parallel_size=2"
+                ):
                     executor._init_executor()
             finally:
                 executor.ray_worker_handles = []

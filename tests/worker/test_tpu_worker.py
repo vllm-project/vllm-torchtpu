@@ -482,7 +482,10 @@ def test_init_device_preserves_ray_subhost_tpu_visible_chips(monkeypatch):
     """A sub-host Ray worker (dp_size=1, TP=2 on an 8-chip node) keeps the
     executor-assigned TPU_VISIBLE_CHIPS even though LOCAL_RANK starts at 0."""
     _unset_init_device_env(monkeypatch)
-    monkeypatch.setattr(tpu_info, "get_ordered_chip_ids", lambda: None)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_CHIP_0_ON_TRAY_1_ORDER
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
     monkeypatch.setenv("TPU_VISIBLE_CHIPS", "5")
     monkeypatch.setenv("TPU_VISIBLE_DEVICES", "5")
