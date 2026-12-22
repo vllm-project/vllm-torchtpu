@@ -944,6 +944,46 @@ def test_host_chip_devices_excludes_sriov_pf_and_mgmt_vfs(monkeypatch, tmp_path)
     assert got == [(0, "0000:01:00.1"), (0, "0000:01:00.2")]
 
 
+def test_group_devices_excludes_sriov_pf_and_mgmt_vfs(monkeypatch, tmp_path):
+    iommu = tmp_path / "iommu_groups"
+    pf = iommu / "20" / "devices" / "0000:01:00.0"
+    vf0 = iommu / "21" / "devices" / "0000:01:00.1"
+    vf1 = iommu / "22" / "devices" / "0000:01:00.2"
+    vf2 = iommu / "23" / "devices" / "0000:01:00.3"
+    for d in (pf, vf0, vf1, vf2):
+        d.mkdir(parents=True)
+        (d / "vendor").write_text("0x1ae0\n")
+        (d / "device").write_text("0x0076\n")
+        (d / "numa_node").write_text("0\n")
+    (pf / "virtfn0").symlink_to(vf0)
+    (pf / "virtfn1").symlink_to(vf1)
+    (pf / "virtfn2").symlink_to(vf2)
+    for vf in (vf0, vf1, vf2):
+        (vf / "physfn").symlink_to(pf)
+
+    vfio = tmp_path / "vfio"
+    vfio.mkdir()
+    for group in ("20", "21", "22", "23"):
+        (vfio / group).write_text("")
+
+    orig_glob = cpu_pinning.glob.glob
+
+    def fake_glob(pattern: str):
+        if pattern.startswith("/sys/kernel/iommu_groups/"):
+            rel = pattern.removeprefix("/sys/kernel/iommu_groups/")
+            return orig_glob(str(iommu / rel))
+        if pattern == "/dev/vfio/[0-9]*":
+            return orig_glob(str(vfio / "[0-9]*"))
+        return orig_glob(pattern)
+
+    monkeypatch.setattr(cpu_pinning.glob, "glob", fake_glob)
+
+    assert cpu_pinning.all_chip_devices() == [
+        (0, "0000:01:00.1"),
+        (0, "0000:01:00.2"),
+    ]
+
+
 def test_migrate_to_node_branches(monkeypatch):
     import platform
 
