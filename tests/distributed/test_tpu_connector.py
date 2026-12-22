@@ -6436,7 +6436,7 @@ def test_glm_dcp_producer_registers_its_pages_whole_to_its_dcp_rank(dst_dcp):
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 16),
         patch(f"{_MOD}._raiden_dst_shards", return_value=16),
     ):
-        worker._register_stage3_request_row_spans(meta)
+        worker._register_stage3_request_blocks(meta)
 
     (call,) = facade.register_request_blocks_calls
     assert call["block_ids"] == [40, 7, 19]
@@ -7396,6 +7396,9 @@ class TestGlmPipelineParallelProducer:
         assert [reg.tag for reg in spans] == ["mla.nope.l1", "mla.rope.l1"]
         assert all(len(reg.spans) == 3 for reg in spans)
         assert call["block_ids"] == [10, 11, 12]
+        reg = worker._stage3_registered_sends["req"]
+        assert not reg.finish_pending
+        assert reg.expiration_time == 1e20
 
 
 # ---------------------------------------------------------------------------
@@ -9987,3 +9990,84 @@ def test_release_only_supersedes_parked_destination_wait():
     _, done_recving = worker.get_finished(set())
     assert done_recving == {"dst-1"}
     assert settled == [("dst-1", False)]
+
+
+@pytest.mark.parametrize("mode", ["glm", "dsv4"])
+def test_unified_stage3_registration_handles_release_for_row_spans_and_dsv4(mode):
+    """GLM row-span and DSv4 paths share _register_stage3_request_blocks's
+    release and stale-tracking cleanup."""
+    facade = _FakeRaidenControllerFacade()
+    with contextlib.ExitStack() as env:
+        if mode == "glm":
+            worker = _glm_dcp_worker()
+            worker._stage3_row_geometry = {
+                "mla.nope": (256 * 512, 512),
+                "mla.rope": (64 * 512, 512),
+                "dsa.idx": (64 * 1024, 1024),
+            }
+            send_meta = SendMeta(
+                uuid=701,
+                local_block_ids=[40, 7, 19],
+                num_tokens=9999,
+                expiration_time=1e20,
+            )
+            env.enter_context(
+                patch(f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True)
+            )
+            env.enter_context(
+                patch(f"{_MOD}._use_raiden_glm_admission", return_value=True)
+            )
+            env.enter_context(
+                patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 16)
+            )
+            env.enter_context(patch(f"{_MOD}._raiden_dst_shards", return_value=16))
+        else:
+            worker = _make_raiden_worker(
+                tp_rank=0, tp_size=1, is_producer=True, dp_size=8, block_size=1024
+            )
+            plan, _ = _dsv4_worker_plan(worker)
+            worker._stage3_dsv4_plan = plan
+            send_meta = SendMeta(
+                uuid=701,
+                local_block_ids=[10],
+                group_block_ids=[
+                    [10],
+                    [20],
+                    [30, 31, 32, 33],
+                    [0, 0, 0, 0, 0, 0, 0, 47],
+                    [50],
+                    [60],
+                    [70, 71, 72, 73],
+                ],
+                num_tokens=1024,
+                expiration_time=1e20,
+            )
+            env.enter_context(
+                patch(f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True)
+            )
+            env.enter_context(patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DSV4_ADMISSION", True))
+            env.enter_context(
+                patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1)
+            )
+
+        worker._raiden_transfer_engine = _FakeRaidenEngine()
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = "localhost:27000"
+        worker._raiden_work_unit = SimpleNamespace(job_name="prefill", rank=0)
+
+        register = TPUConnectorMetadata(reqs_to_send={"req-u": send_meta})
+        release = TPUConnectorMetadata(reqs_to_release={"req-u": 701})
+        worker.process_send_load(register)
+        assert "req-u" in worker._stage3_registered_sends
+        worker._stage3_status_probe_next["req-u"] = 123.0
+        worker._stage3_send_outcomes["req-u"] = "done"
+        worker._stage3_draining_sends["req-u"] = "cancelled"
+        worker._stage3_terminal_cleanup["req-u"] = True
+        worker.process_send_load(release)
+
+    assert "req-u" not in worker._stage3_registered_sends
+    assert "req-u" not in worker._stage3_status_probe_next
+    assert "req-u" not in worker._stage3_send_outcomes
+    assert "req-u" not in worker._stage3_draining_sends
+    assert "req-u" not in worker._stage3_terminal_cleanup
+    assert facade.release_request_blocks_calls == [{"req_id": "req-u", "uuid": 701}]

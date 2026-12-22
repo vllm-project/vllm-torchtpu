@@ -209,7 +209,7 @@ def _record_calls(worker: TPURaidenConnectorWorker, calls: list):
                 finish_pending=True,
             )
 
-    worker._register_stage3_producer_sends = register
+    worker._register_stage3_request_blocks = register
     return (
         patch.object(
             tpu_connector,
