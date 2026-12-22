@@ -97,6 +97,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.packed_staging import (
     packed_staging_hbm_reserve_bytes,
     packed_staging_hbm_reserve_from_leaves,
     parse_packed_staging_rows,
+    stage3_slice_plan,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
     RaidenSendOutcome,
@@ -429,6 +430,10 @@ class _Stage3LoadMeta:
     report_completion: bool = False
     # The scheduler rejected this load after allocation.
     fail_only: bool = False
+    # Producer-published packed Stage-3 slice width in logical pages (0: unsliced).
+    stage3_slice_pages: int = 0
+    # Whether this transfer (or slice) includes draft SWA KV alongside target KV.
+    has_draft: bool = True
 
 
 @dataclass
@@ -1962,6 +1967,15 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                     f"engine tp={tp_size}, dcp={dcp_size}, "
                     f"interleave={interleave_size}"
                 )
+        raw_slice_pages = params.get("stage3_slice_pages")
+        if raw_slice_pages is not None:
+            parsed_slice_pages = _as_int(raw_slice_pages)
+            if parsed_slice_pages is None or parsed_slice_pages < 0:
+                return (
+                    "Stage-3 stage3_slice_pages must be a non-negative integer, "
+                    f"got {raw_slice_pages!r}"
+                )
+            params["stage3_slice_pages"] = parsed_slice_pages
         bound_req_id = self._stage3_active_source_req_ids.get(source_req_id)
         if bound_req_id is not None and bound_req_id != request.request_id:
             return (
@@ -2277,6 +2291,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             mamba_state_block_ids=mamba_state_block_ids,
             group_block_ids=group_block_ids,
             skip_tokens=skip_tokens,
+            stage3_slice_pages=_as_int(params.get("stage3_slice_pages")) or 0,
         )
         if (
             self._stage3_draft_sliding_window is not None
@@ -2369,6 +2384,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 src_data_replica_idx=params["src_data_replica_idx"],
                 src_parallelism=params["src_parallelism"],
                 fail_only=True,
+                stage3_slice_pages=_as_int(params.get("stage3_slice_pages")) or 0,
             )
         else:
             self.reqs_to_load[request.request_id] = LoadMeta(
@@ -2419,6 +2435,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             src_parallelism=_as_int(params.get("src_parallelism")) or 0,
             release_only=True,
             report_completion=report_completion,
+            stage3_slice_pages=_as_int(params.get("stage3_slice_pages")) or 0,
         )
         logger.info(
             "TPURaidenConnectorScheduler release-only req_id=%s "
@@ -2864,6 +2881,9 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         }
         if self._send_completion_enabled:
             params["kv_transfer_pending"] = True
+        slice_pages = int(tpu_envs.TPU_RAIDEN_STAGE3_SLICE_PAGES)
+        if slice_pages > 0 and pd_staging_rows(self.vllm_config) > 0:
+            params["stage3_slice_pages"] = slice_pages
         if (_use_raiden_glm_admission() or _use_raiden_minimax_admission()) and params[
             "dst_dcp_size"
         ] > 1:
@@ -2986,6 +3006,14 @@ class TPURaidenConnectorWorker:
         # native terminal (or was cancelled unclaimed) and is drained into
         # the scheduler report exactly once.
         self._stage3_send_outcomes: dict[str, str] = {}
+        # Multi-slice packed Stage-3 producer aggregation (empty when N <= T).
+        self._stage3_send_slices: dict[str, set[str]] = {}
+        self._stage3_send_slice_to_base: dict[str, str] = {}
+        self._stage3_send_slice_outcomes: dict[str, dict[str, str]] = {}
+        # Multi-slice packed Stage-3 consumer aggregation (empty when N <= T).
+        self._stage3_recv_slices: dict[str, set[str]] = {}
+        self._stage3_recv_slice_to_base: dict[str, str] = {}
+        self._stage3_recv_slice_outcomes: dict[str, dict[str, str]] = {}
         # req_id -> next registry status probe time (Unix seconds).
         self._stage3_status_probe_next: dict[str, float] = {}
         # vLLM independently randomizes the internal request ID on the
@@ -3109,7 +3137,12 @@ class TPURaidenConnectorWorker:
                 self.transfer_stats.record_prefill_queue_length(prefill_queue_len)
             else:
                 decode_queue_len = (
-                    len(self._stage3_submitted_loads) - len(self._stage3_terminal_loads)
+                    sum(
+                        1
+                        for req_id in self._stage3_submitted_loads
+                        if req_id not in self._stage3_recv_slice_to_base
+                        and req_id not in self._stage3_terminal_loads
+                    )
                     if self._raiden_stage3_enabled()
                     else len(self._legacy_submitted_loads)
                 )
@@ -3721,10 +3754,16 @@ class TPURaidenConnectorWorker:
             )
 
             max_req_blocks = int(self._max_request_blocks())
-            if packed_rows < max_req_blocks:
+            slice_pages = int(tpu_envs.TPU_RAIDEN_STAGE3_SLICE_PAGES)
+            required_rows = (
+                min(max_req_blocks, slice_pages) if slice_pages > 0 else max_req_blocks
+            )
+            if packed_rows < required_rows:
                 raise ValueError(
                     f"packed_staging_rows ({packed_rows}) must be "
-                    f">= max_request_blocks ({max_req_blocks})"
+                    f">= required_rows ({required_rows}; "
+                    f"max_request_blocks={max_req_blocks}, "
+                    f"stage3_slice_pages={slice_pages})"
                 )
             num_blocks = int(raw_manifest.pools[0].num_blocks)
             wire_dma = stage3_wire_dma()
@@ -3752,6 +3791,11 @@ class TPURaidenConnectorWorker:
                     raise ValueError(
                         f"draft_packed_staging_rows ({draft_rows}) must be >= "
                         f"max SWA draft tail blocks ({min_draft_rows})"
+                    )
+                if slice_pages > 0 and slice_pages < min_draft_rows:
+                    raise ValueError(
+                        f"TPU_RAIDEN_STAGE3_SLICE_PAGES ({slice_pages}) must be "
+                        f">= max SWA draft tail blocks ({min_draft_rows})"
                     )
                 target_raw_pools = [
                     raw_manifest.storages[pool.storage_index]
@@ -3873,6 +3917,7 @@ class TPURaidenConnectorWorker:
                     tag=rpm.TAG_MM3_PACKED,
                     staging=target_staging,
                     rows=StagingRows(packed_rows),
+                    slice_pages=slice_pages,
                     draft_tag=rpm.TAG_MM3_DRAFT_PACKED,
                     draft_staging=draft_staging,
                     draft_rows=StagingRows(draft_rows),
@@ -3933,6 +3978,7 @@ class TPURaidenConnectorWorker:
                     tag=rpm.TAG_MM3_PACKED,
                     staging=staging,
                     rows=StagingRows(packed_rows),
+                    slice_pages=slice_pages,
                 )
         else:
             manifest = raw_manifest
@@ -5649,13 +5695,18 @@ class TPURaidenConnectorWorker:
         packed = self._stage3_packed
         if packed is None:
             return
-        packed.enqueue_sends(
+        multi_slices = packed.enqueue_sends(
             reqs_to_send=metadata.reqs_to_send,
             page_tokens=page_tokens,
             src_dcp_size=src_dcp_size,
             terminal_sends=self._stage3_terminal_sends,
             registered_sends=self._stage3_registered_sends,
         )
+        for base_req_id, slice_ids in multi_slices.items():
+            self._stage3_send_slices[base_req_id] = set(slice_ids)
+            self._stage3_send_slice_outcomes.setdefault(base_req_id, {})
+            for sid in slice_ids:
+                self._stage3_send_slice_to_base[sid] = base_req_id
         self._drain_stage3_packed_pending_sends()
 
     def _drain_stage3_packed_pending_sends(self) -> None:
@@ -5719,7 +5770,10 @@ class TPURaidenConnectorWorker:
                     num_tokens=num_tokens,
                     expiration_time=tombstone_deadline,
                 )
-                self._done_sending.add(req_id)
+                if req_id in self._stage3_send_slice_to_base:
+                    self._stage3_send_outcomes[req_id] = "cancelled"
+                else:
+                    self._done_sending.add(req_id)
                 logger.warning(
                     "TPURaidenConnectorWorker rank%d --> Stage-3 packed "
                     "registration was already cancelled req_id=%s uuid=%d",
@@ -5779,7 +5833,8 @@ class TPURaidenConnectorWorker:
         tp_group = self._stage3_tp_group() if self._stage3_sharded_consumer() else None
         reclaim_delay_s = self._stage3_packed_reclaim_delay_s()
         aborted_req_ids = (
-            set(finished_req_ids or ()) | self._stage3_finished_loads_pending_cleanup
+            self._expand_stage3_recv_req_ids(finished_req_ids)
+            | self._stage3_finished_loads_pending_cleanup
         )
 
         def _on_drop(
@@ -6104,13 +6159,109 @@ class TPURaidenConnectorWorker:
             for rank in ranks
         ]
 
+    def _expand_stage3_recv_req_ids(self, req_ids: set[str] | None) -> set[str]:
+        """Expand scheduler base request IDs to include any child recv slices."""
+        if not req_ids:
+            return set()
+        expanded = set(req_ids)
+        for req_id in req_ids:
+            children = self._stage3_recv_slices.get(req_id)
+            if children:
+                expanded.update(children)
+        return expanded
+
+    def _apply_stage3_recv_slice_outcome(
+        self, dst_slice_id: str, *, failed: bool
+    ) -> None:
+        """Aggregate one consumer slice terminal onto its base request ID.
+
+        All-or-nothing invariant: any slice failure fails the entire base
+        request (surfacing all base external blocks for recompute) and marks
+        every remaining sibling pending cleanup; base completion is reported
+        only once every needed slice finishes without error. Sliced loads only
+        run in packed mode, where remaining in-flight siblings land only in
+        staging rows and their unpack is skipped via ``pending_cleanup``.
+        """
+        base_id = self._stage3_recv_slice_to_base.get(dst_slice_id)
+        if base_id is None:
+            return
+        needed = self._stage3_recv_slices.get(base_id)
+        if not needed:
+            return
+        outcomes = self._stage3_recv_slice_outcomes.setdefault(base_id, {})
+
+        if failed:
+            outcomes[dst_slice_id] = "failed"
+            for sib_id in needed:
+                if sib_id != dst_slice_id and sib_id not in self._stage3_terminal_loads:
+                    self._stage3_finished_loads_pending_cleanup.add(sib_id)
+            full_blocks = self._load_block_ids.get(base_id, [])
+            if base_id not in self._failed_recving:
+                self._failed_recving.add(base_id)
+                self._failed_block_ids.update(full_blocks)
+                self._stage3_terminal_loads.add(base_id)
+            return
+        outcomes.setdefault(dst_slice_id, "done")
+        if base_id in self._failed_recving:
+            return
+        if len(outcomes) >= len(needed) and all(
+            outcomes.get(sid) == "done" for sid in needed
+        ):
+            self._done_recving.add(base_id)
+            self._stage3_terminal_loads.add(base_id)
+            uuid = self._stage3_submitted_loads.get(base_id)
+            num_tokens = self._stage3_submitted_load_tokens.get(base_id)
+            base_meta = self._stage3_submitted_load_metas.get(base_id)
+            source_req_id = (
+                base_meta.source_req_id if base_meta is not None else base_id
+            )
+            if (
+                base_id not in self._reported_recving
+                and uuid is not None
+                and num_tokens is not None
+            ):
+                start_time = self._stage3_load_start_times.get(base_id)
+                latency_ms = (
+                    (time.perf_counter() - start_time) * 1000
+                    if start_time is not None
+                    else None
+                )
+                with TraceAnnotation(
+                    "KV_Cache_Decode_Recv_Complete",
+                    uuid=uuid,
+                    request_id=str(base_id),
+                    source_req_id=str(source_req_id),
+                    num_tokens=num_tokens,
+                    reshard_e2e_latency_ms=(
+                        round(latency_ms, 3) if latency_ms is not None else 0.0
+                    ),
+                ):
+                    logger.info(
+                        "%s",
+                        json.dumps(
+                            {
+                                "event": "raiden_stage3_receiver_complete",
+                                "req_id": source_req_id,
+                                "destination_req_id": base_id,
+                                "uuid": uuid,
+                                "num_tokens": num_tokens,
+                                "reshard_e2e_latency_ms": latency_ms,
+                                "slices": len(needed),
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+
     def _record_stage3_load_failure(self, req_id: str, block_ids: list[int]) -> None:
         self._load_block_ids.setdefault(req_id, list(block_ids))
-        self._failed_recving.add(req_id)
-        self._failed_block_ids.update(block_ids)
         self._stage3_terminal_loads.add(req_id)
         if self._stage3_packed is not None:
             self._stage3_packed.mark_local_retired(req_id)
+        if req_id in self._stage3_recv_slice_to_base:
+            self._apply_stage3_recv_slice_outcome(req_id, failed=True)
+            return
+        self._failed_recving.add(req_id)
+        self._failed_block_ids.update(block_ids)
 
     def _stage3_minimax_draft_swa_window(self) -> int | None:
         if self._stage3_packed is not None and self._stage3_packed.has_draft_swa:
@@ -6124,6 +6275,7 @@ class TPURaidenConnectorWorker:
         num_tokens: int,
         skip_tokens: int,
         target_blocks: Sequence[int],
+        has_draft: bool = True,
     ) -> tuple[list[str], list[int], list[int], list[int] | None]:
         """Build per-tag destination block lists and optional skips for MiniMax."""
         from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
@@ -6144,6 +6296,25 @@ class TPURaidenConnectorWorker:
             1,
             int(self.vllm_config.parallel_config.decode_context_parallel_size or 1),
         )
+        if not has_draft:
+            target_only_tags = [
+                tag
+                for tag in transfer_tags
+                if tag not in (TAG_MM3_DRAFT, TAG_MM3_DRAFT_PACKED)
+            ]
+            prefix_pages = skip_tokens // (page_tokens * dcp_size)
+            dst_blocks = list(target_blocks) * len(target_only_tags)
+            dst_counts = [len(target_blocks)] * len(target_only_tags)
+            per_tag_skips = [
+                prefix_pages * self._stage3_row_geometry[tag][0]
+                for tag in target_only_tags
+            ]
+            return (
+                target_only_tags,
+                dst_blocks,
+                dst_counts,
+                per_tag_skips if skip_tokens > 0 else None,
+            )
         plan = draft_swa_stage3_transfer_plan(
             num_tokens=num_tokens,
             skip_tokens=skip_tokens,
@@ -6497,28 +6668,122 @@ class TPURaidenConnectorWorker:
                     "Ignoring unmapped Stage-3 producer terminal req_id=%s", req_id
                 )
 
+    def _record_pd_send_outcomes(self, outcomes: Mapping[str, str]) -> None:
+        if self._pd_send_results is None or not outcomes:
+            return
+        result_by_native_outcome = {
+            "done": RaidenSendOutcome.SUCCESS,
+            "failed": RaidenSendOutcome.SEND_FAILURE,
+            "cancelled": RaidenSendOutcome.UNCLAIMED_TIMEOUT,
+        }
+        self._pd_send_results.outcomes.update(
+            {
+                req_id: result_by_native_outcome[outcome]
+                for req_id, outcome in outcomes.items()
+                if req_id not in self._stage3_reported_sends
+            }
+        )
+
     def _stage3_ready_producer_send_terminals(
         self,
     ) -> tuple[set[str], set[str], set[str]]:
-        """Returns terminal base requests (T3.1: no sibling aggregation)."""
+        """Returns terminal wire registrations (per slice when sliced).
+
+        Unsliced outcomes are recorded directly into ``_pd_send_results``;
+        sliced outcomes wait for base collapse in
+        ``_stage3_aggregate_producer_base_terminals``.
+        """
         outcomes, self._stage3_send_outcomes = self._stage3_send_outcomes, {}
-        if self._pd_send_results is not None:
-            result_by_native_outcome = {
-                "done": RaidenSendOutcome.SUCCESS,
-                "failed": RaidenSendOutcome.SEND_FAILURE,
-                "cancelled": RaidenSendOutcome.UNCLAIMED_TIMEOUT,
-            }
-            self._pd_send_results.outcomes.update(
-                {
-                    req_id: result_by_native_outcome[outcome]
-                    for req_id, outcome in outcomes.items()
-                    if req_id not in self._stage3_reported_sends
-                }
-            )
+        unsliced = {
+            req_id: outcome
+            for req_id, outcome in outcomes.items()
+            if req_id not in self._stage3_send_slice_to_base
+        }
+        self._record_pd_send_outcomes(unsliced)
         done = {r for r, outcome in outcomes.items() if outcome == "done"}
         failed = {r for r, outcome in outcomes.items() if outcome == "failed"}
         cancelled = {r for r, outcome in outcomes.items() if outcome == "cancelled"}
         return done, failed, cancelled
+
+    def _stage3_aggregate_producer_base_terminals(
+        self,
+        done: set[str],
+        failed: set[str],
+        cancelled: set[str],
+    ) -> tuple[set[str], set[str], set[str]]:
+        """Collapse per-slice wire terminals onto scheduler base request IDs.
+
+        Producer KV blocks stay pinned until every slice of a sliced request
+        has reached a terminal state; unsliced requests pass straight through.
+        Slice-to-base mappings stay populated until the entire base finishes so
+        a duplicate slice terminal can never leak as an unsliced request ID.
+        """
+        base_outcomes: dict[str, str] = {}
+        sliced_base_outcomes: dict[str, str] = {}
+        for wire_id, outcome in (
+            [(r, "done") for r in done]
+            + [(r, "failed") for r in failed]
+            + [(r, "cancelled") for r in cancelled]
+        ):
+            base_id = self._stage3_send_slice_to_base.get(wire_id)
+            if base_id is None:
+                base_outcomes[wire_id] = outcome
+                continue
+            per_slice = self._stage3_send_slice_outcomes.setdefault(base_id, {})
+            per_slice[wire_id] = outcome
+            expected = self._stage3_send_slices.get(base_id)
+            if expected is None or len(per_slice) < len(expected):
+                continue
+            self._stage3_send_slices.pop(base_id, None)
+            self._stage3_send_slice_outcomes.pop(base_id, None)
+            for sid in expected:
+                self._stage3_send_slice_to_base.pop(sid, None)
+            vals = set(per_slice.values())
+            if "failed" in vals:
+                collapsed = "failed"
+            elif "done" in vals:
+                collapsed = "done"
+            else:
+                collapsed = "cancelled"
+            base_outcomes[base_id] = collapsed
+            sliced_base_outcomes[base_id] = collapsed
+        self._record_pd_send_outcomes(sliced_base_outcomes)
+        base_done = {r for r, o in base_outcomes.items() if o == "done"}
+        base_failed = {r for r, o in base_outcomes.items() if o == "failed"}
+        base_cancelled = {r for r, o in base_outcomes.items() if o == "cancelled"}
+        return base_done, base_failed, base_cancelled
+
+    def _cancel_pending_sibling_send_slices(
+        self, expired_wire_id: str, facade: Any
+    ) -> None:
+        """Drop and seal still-queued sibling slices after a TTL expiration.
+
+        Prevents an abandoned multi-slice request from pinning the producer for
+        ``ceil(N / R_p)`` sequential TTLs when ``R_p < N``.
+        """
+        if self._stage3_packed is None:
+            return
+        base_id = self._stage3_send_slice_to_base.get(expired_wire_id)
+        if base_id is None:
+            return
+        expected = self._stage3_send_slices.get(base_id)
+        if not expected:
+            return
+        dropped = self._stage3_packed.cancel_pending_send_slices(expected)
+        for entry in dropped:
+            try:
+                facade.cancel_request_blocks_if_unclaimed(
+                    req_id=entry.slice_req_id, uuid=entry.uuid
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning(
+                    "Best-effort seal failed for dropped sibling slice "
+                    "req_id=%s uuid=%d: %s",
+                    entry.slice_req_id,
+                    entry.uuid,
+                    exc,
+                )
+            self._stage3_send_outcomes[entry.slice_req_id] = "cancelled"
 
     def _probe_stage3_registrations(self, facade: Any, now: float) -> None:
         """Observes consumer-side cancellations of this rank's unclaimed
@@ -6710,40 +6975,67 @@ class TPURaidenConnectorWorker:
             self._stage3_source_facades[address] = facade
         source_req_id = req_meta.source_req_id
         uuid = int(req_meta.uuid)
-
-        def _release() -> None:
-            if self._stage3_source_unreachable(address):
-                return
-            cancelled = False
+        release_targets: list[tuple[str, int]] = [(source_req_id, uuid)]
+        slice_pages = int(req_meta.stage3_slice_pages or 0)
+        num_tokens = int(req_meta.num_tokens or 0)
+        if slice_pages > 0 and num_tokens > 0:
+            page_tokens = int(self.vllm_config.cache_config.block_size)
+            dcp_size = max(
+                1,
+                int(self.vllm_config.parallel_config.decode_context_parallel_size or 1),
+            )
             try:
-                cancelled = bool(
-                    facade.cancel_request_blocks_if_unclaimed(
-                        req_id=source_req_id, uuid=uuid
-                    )
+                plan = stage3_slice_plan(
+                    req_id=source_req_id,
+                    uuid=uuid,
+                    num_tokens=num_tokens,
+                    logical_block_tokens=page_tokens * dcp_size,
+                    slice_pages=slice_pages,
                 )
-            except Exception as exc:  # pylint: disable=broad-except
+                release_targets = [(s.slice_req_id, s.slice_uuid) for s in plan.slices]
+            except ValueError as exc:
                 logger.warning(
-                    "Release-only cancellation failed req_id=%s "
-                    "uuid=%d: %s (p2p_wait_pull_timeout remains the backstop)",
+                    "Release-only slice expansion failed req_id=%s uuid=%d: %s; "
+                    "cancelling base registration only",
                     source_req_id,
                     uuid,
                     exc,
                 )
-                if self._stage3_source_down(address, exc):
-                    self._mark_stage3_source_unreachable(address)
-            logger.info(
-                "%s",
-                json.dumps(
-                    {
-                        "event": "raiden_stage3_release_only",
-                        "req_id": source_req_id,
-                        "destination_req_id": destination_req_id,
-                        "uuid": uuid,
-                        "cancelled": cancelled,
-                    },
-                    sort_keys=True,
-                ),
-            )
+
+        def _release() -> None:
+            for target_req_id, target_uuid in release_targets:
+                if self._stage3_source_unreachable(address):
+                    return
+                cancelled = False
+                try:
+                    cancelled = bool(
+                        facade.cancel_request_blocks_if_unclaimed(
+                            req_id=target_req_id, uuid=target_uuid
+                        )
+                    )
+                except Exception as exc:  # pylint: disable=broad-except
+                    logger.warning(
+                        "Release-only cancellation failed req_id=%s "
+                        "uuid=%d: %s (p2p_wait_pull_timeout remains the backstop)",
+                        target_req_id,
+                        target_uuid,
+                        exc,
+                    )
+                    if self._stage3_source_down(address, exc):
+                        self._mark_stage3_source_unreachable(address)
+                logger.info(
+                    "%s",
+                    json.dumps(
+                        {
+                            "event": "raiden_stage3_release_only",
+                            "req_id": target_req_id,
+                            "destination_req_id": destination_req_id,
+                            "uuid": target_uuid,
+                            "cancelled": cancelled,
+                        },
+                        sort_keys=True,
+                    ),
+                )
 
         if req_meta.report_completion:
             self._done_recving.add(destination_req_id)
@@ -6802,6 +7094,95 @@ class TPURaidenConnectorWorker:
             uuid = int(req_meta.uuid)
             num_tokens = int(req_meta.num_tokens)
             source_req_id = req_meta.source_req_id
+            existing_uuid = self._stage3_submitted_loads.get(destination_req_id)
+            if existing_uuid is not None:
+                existing_meta = self._stage3_submitted_load_metas.get(
+                    destination_req_id
+                )
+                if (
+                    existing_uuid != uuid
+                    or self._stage3_submitted_load_tokens.get(destination_req_id)
+                    != num_tokens
+                    or (
+                        existing_meta is not None
+                        and existing_meta.source_req_id != source_req_id
+                    )
+                ):
+                    raise ValueError(
+                        "Conflicting duplicate Stage-3 load submission for "
+                        f"req_id={destination_req_id}"
+                    )
+                continue
+            local_blocks = list(req_meta.local_block_ids)
+            page_tokens = int(self.vllm_config.cache_config.block_size)
+            dcp_size = max(
+                1,
+                int(self.vllm_config.parallel_config.decode_context_parallel_size or 1),
+            )
+            logical_block_tokens = page_tokens * dcp_size
+            slice_pages = int(req_meta.stage3_slice_pages or 0)
+            slice_plan = None
+            if slice_pages > 0:
+                if self._stage3_packed is None:
+                    logger.error(
+                        "Stage-3 sliced load for destination_req_id=%s rejected: "
+                        "consumer packed staging is disabled",
+                        destination_req_id,
+                    )
+                    self._load_block_ids[destination_req_id] = local_blocks
+                    self._record_stage3_load_failure(destination_req_id, local_blocks)
+                    if tp_group is None or self.tp_rank == 0:
+                        self._stage3_release_producer_registration(
+                            destination_req_id, req_meta, synchronous=synchronous
+                        )
+                    continue
+                try:
+                    candidate_plan = stage3_slice_plan(
+                        req_id=source_req_id,
+                        uuid=uuid,
+                        num_tokens=num_tokens,
+                        logical_block_tokens=logical_block_tokens,
+                        slice_pages=slice_pages,
+                        skip_tokens=int(req_meta.skip_tokens or 0),
+                    )
+                    expected_local = (
+                        candidate_plan.num_pages - candidate_plan.prefix_pages
+                    )
+                    if len(local_blocks) != expected_local:
+                        raise ValueError(
+                            "Stage-3 sliced load block count mismatch: "
+                            f"got {len(local_blocks)}, expected {expected_local}"
+                        )
+                except ValueError as exc:
+                    logger.error(
+                        "Stage-3 sliced load for destination_req_id=%s rejected: %s",
+                        destination_req_id,
+                        exc,
+                    )
+                    self._load_block_ids[destination_req_id] = local_blocks
+                    self._record_stage3_load_failure(destination_req_id, local_blocks)
+                    if tp_group is None or self.tp_rank == 0:
+                        self._stage3_release_producer_registration(
+                            destination_req_id, req_meta, synchronous=synchronous
+                        )
+                    continue
+                if len(candidate_plan.slices) > 1:
+                    slice_plan = candidate_plan
+
+            if slice_plan is not None:
+                self._submit_stage3_sliced_load(
+                    destination_req_id=destination_req_id,
+                    req_meta=req_meta,
+                    uuid=uuid,
+                    num_tokens=num_tokens,
+                    local_blocks=local_blocks,
+                    logical_block_tokens=logical_block_tokens,
+                    slice_plan=slice_plan,
+                    tp_group=tp_group,
+                    synchronous=synchronous,
+                )
+                continue
+
             try:
                 self._bind_stage3_request_ids(destination_req_id, source_req_id)
             except ValueError as exc:
@@ -6810,49 +7191,27 @@ class TPURaidenConnectorWorker:
                     destination_req_id,
                     exc,
                 )
-                local_blocks = list(req_meta.local_block_ids)
                 self._load_block_ids[destination_req_id] = local_blocks
                 self._record_stage3_load_failure(destination_req_id, local_blocks)
-                continue
-            existing_uuid = self._stage3_submitted_loads.get(destination_req_id)
-            if existing_uuid is not None:
-                if (
-                    existing_uuid != uuid
-                    or self._stage3_submitted_load_tokens.get(destination_req_id)
-                    != num_tokens
-                ):
-                    raise ValueError(
-                        "Conflicting duplicate Stage-3 load submission for "
-                        f"req_id={destination_req_id}"
-                    )
                 continue
             self._stage3_submitted_loads[destination_req_id] = uuid
             self._stage3_submitted_load_tokens[destination_req_id] = num_tokens
             self._stage3_submitted_load_metas[destination_req_id] = req_meta
             self._stage3_load_start_times[destination_req_id] = time.perf_counter()
-            local_blocks = list(req_meta.local_block_ids)
             self._load_block_ids[destination_req_id] = local_blocks
             if self._stage3_packed is not None:
-                page_tokens = int(self.vllm_config.cache_config.block_size)
-                dcp_size = max(
-                    1,
-                    int(
-                        self.vllm_config.parallel_config.decode_context_parallel_size
-                        or 1
-                    ),
-                )
                 if not self._stage3_packed.enqueue_load(
                     req_id=destination_req_id,
                     req_meta=req_meta,
                     local_blocks=local_blocks,
                     synchronous=synchronous,
-                    logical_block_tokens=page_tokens * dcp_size,
+                    logical_block_tokens=logical_block_tokens,
                 ):
                     logger.error(
                         "Stage-3 packed load block count %d out of range [1, %d] "
                         "for req_id=%s destination_req_id=%s uuid=%d",
                         len(local_blocks),
-                        self._stage3_packed.num_rows,
+                        self._stage3_packed.max_transfer_rows,
                         source_req_id,
                         destination_req_id,
                         uuid,
@@ -6896,6 +7255,121 @@ class TPURaidenConnectorWorker:
 
         if tp_group is not None and synchronous:
             self._drain_stage3_submit_outcomes()
+
+    def _submit_stage3_sliced_load(
+        self,
+        *,
+        destination_req_id: str,
+        req_meta: _Stage3LoadMeta,
+        uuid: int,
+        num_tokens: int,
+        local_blocks: list[int],
+        logical_block_tokens: int,
+        slice_plan: Any,
+        tp_group: Any,
+        synchronous: bool,
+    ) -> None:
+        """Fan out a multi-slice packed consumer load into per-slice children."""
+        assert self._stage3_packed is not None
+        needed = slice_plan.needed_slices
+        child_specs: list[tuple[str, _Stage3LoadMeta, list[int]]] = []
+        reject_reason: str | None = None
+        for s in needed:
+            child_dst_id = f"{destination_req_id}#s{s.slice_index}"
+            existing_src = self._stage3_source_req_ids.get(child_dst_id)
+            if existing_src is not None and existing_src != s.slice_req_id:
+                reject_reason = f"conflicting source binding for {child_dst_id!r}"
+                break
+            existing_dst = self._stage3_destination_req_ids.get(s.slice_req_id)
+            if existing_dst is not None and existing_dst != child_dst_id:
+                reject_reason = (
+                    f"source {s.slice_req_id!r} already bound to {existing_dst!r}"
+                )
+                break
+            child_blocks = local_blocks[s.local_start : s.local_end]
+            child_meta = dataclasses.replace(
+                req_meta,
+                uuid=s.slice_uuid,
+                source_req_id=s.slice_req_id,
+                local_block_ids=child_blocks,
+                num_tokens=s.slice_num_tokens,
+                skip_tokens=s.skip_pages * logical_block_tokens,
+                stage3_slice_pages=0,
+                has_draft=s.has_draft,
+                report_completion=False,
+            )
+            if not self._stage3_packed.load_fits(
+                req_meta=child_meta,
+                local_blocks=child_blocks,
+                logical_block_tokens=logical_block_tokens,
+            ):
+                reject_reason = (
+                    f"slice {s.slice_req_id} does not fit packed staging "
+                    f"(blocks={len(child_blocks)}, "
+                    f"max_transfer_rows={self._stage3_packed.max_transfer_rows})"
+                )
+                break
+            child_specs.append((child_dst_id, child_meta, child_blocks))
+        if reject_reason is not None or not child_specs:
+            logger.error(
+                "Stage-3 sliced load for destination_req_id=%s rejected: %s",
+                destination_req_id,
+                reject_reason or "no needed slices",
+            )
+            self._load_block_ids[destination_req_id] = local_blocks
+            self._record_stage3_load_failure(destination_req_id, local_blocks)
+            if tp_group is None or self.tp_rank == 0:
+                self._stage3_release_producer_registration(
+                    destination_req_id, req_meta, synchronous=synchronous
+                )
+            return
+        now_perf = time.perf_counter()
+        self._stage3_submitted_loads[destination_req_id] = uuid
+        self._stage3_submitted_load_tokens[destination_req_id] = num_tokens
+        self._stage3_submitted_load_metas[destination_req_id] = req_meta
+        self._stage3_load_start_times[destination_req_id] = now_perf
+        self._load_block_ids[destination_req_id] = local_blocks
+        child_ids = {child_dst_id for child_dst_id, _, _ in child_specs}
+        self._stage3_recv_slices[destination_req_id] = child_ids
+        self._stage3_recv_slice_outcomes[destination_req_id] = {}
+        for child_dst_id in child_ids:
+            self._stage3_recv_slice_to_base[child_dst_id] = destination_req_id
+        if slice_plan.skipped_slices and (tp_group is None or self.tp_rank == 0):
+            for skipped in slice_plan.skipped_slices:
+                skip_meta = dataclasses.replace(
+                    req_meta,
+                    uuid=skipped.slice_uuid,
+                    source_req_id=skipped.slice_req_id,
+                    local_block_ids=[],
+                    num_tokens=skipped.slice_num_tokens,
+                    skip_tokens=0,
+                    stage3_slice_pages=0,
+                    has_draft=skipped.has_draft,
+                    release_only=True,
+                    report_completion=False,
+                )
+                self._stage3_release_producer_registration(
+                    f"{destination_req_id}#s{skipped.slice_index}",
+                    skip_meta,
+                    synchronous=synchronous,
+                )
+        for child_dst_id, child_meta, child_blocks in child_specs:
+            self._bind_stage3_request_ids(child_dst_id, child_meta.source_req_id)
+            self._stage3_submitted_loads[child_dst_id] = int(child_meta.uuid)
+            self._stage3_submitted_load_tokens[child_dst_id] = int(
+                child_meta.num_tokens
+            )
+            self._stage3_submitted_load_metas[child_dst_id] = child_meta
+            self._stage3_load_start_times[child_dst_id] = now_perf
+            self._load_block_ids[child_dst_id] = child_blocks
+            enqueued = self._stage3_packed.enqueue_load(
+                req_id=child_dst_id,
+                req_meta=child_meta,
+                local_blocks=child_blocks,
+                synchronous=synchronous,
+                logical_block_tokens=logical_block_tokens,
+            )
+            assert enqueued
 
     def _dispatch_one_stage3_load(
         self,
@@ -7138,6 +7612,7 @@ class TPURaidenConnectorWorker:
                         num_tokens=pending.num_tokens,
                         skip_tokens=req_meta.skip_tokens,
                         target_blocks=transfer_blocks,
+                        has_draft=req_meta.has_draft,
                     )
                 else:
                     if _use_raiden_glm_admission():
@@ -7471,7 +7946,13 @@ class TPURaidenConnectorWorker:
             deadline = time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
             self._stage3_pending_controller_failures[destination_req_id] = deadline
             if self._stage3_fail_uncertain_loads_early:
-                self._failed_block_ids.update(pending.local_blocks)
+                base_id = self._stage3_recv_slice_to_base.get(destination_req_id)
+                fail_blocks = (
+                    self._load_block_ids.get(base_id, pending.local_blocks)
+                    if base_id is not None
+                    else pending.local_blocks
+                )
+                self._failed_block_ids.update(fail_blocks)
             logger.error(
                 "Stage-3 controller transfer outcome uncertain; "
                 "waiting for native terminal state req_id=%s "
@@ -7576,7 +8057,8 @@ class TPURaidenConnectorWorker:
         if self._stage3_sharded_consumer() and self.tp_rank != 0:
             return
         aborted_req_ids = (
-            set(finished_req_ids or ()) | self._stage3_finished_loads_pending_cleanup
+            self._expand_stage3_recv_req_ids(finished_req_ids)
+            | self._stage3_finished_loads_pending_cleanup
         )
         if aborted_req_ids:
             for req_id in aborted_req_ids:
@@ -7702,6 +8184,7 @@ class TPURaidenConnectorWorker:
                     num_tokens=num_tokens,
                     skip_tokens=skip_tokens,
                     target_blocks=local_blocks,
+                    has_draft=req_meta.has_draft,
                 )
             else:
                 transfer_tags = (
@@ -7794,7 +8277,7 @@ class TPURaidenConnectorWorker:
         # abort in the same pass.
         cleanup_req_ids: set[str] = set()
         if finished_req_ids:
-            for req_id in finished_req_ids:
+            for req_id in self._expand_stage3_recv_req_ids(finished_req_ids):
                 if (
                     req_id in self._stage3_submitted_loads
                     and req_id not in self._stage3_terminal_loads
@@ -7863,25 +8346,38 @@ class TPURaidenConnectorWorker:
                 self._stage3_terminal_loads
             )
         )
+        cleanup_tp_group = (
+            self._stage3_tp_group()
+            if not self.is_producer and self._stage3_sharded_consumer()
+            else None
+        )
         for req_id in cleanup_req_ids:
+            is_recv_child = req_id in self._stage3_recv_slice_to_base
+            is_recv_sliced_base = req_id in self._stage3_recv_slices
             req_meta = self._stage3_submitted_load_metas.pop(req_id, None)
             if (
                 not self.is_producer
+                and not is_recv_child
                 and req_id in self._load_block_ids
                 and req_id not in self._reported_recving
             ):
                 done_recving.add(req_id)
-                if req_meta is not None:
+                if req_meta is not None and not is_recv_sliced_base:
                     self._stage3_release_producer_registration(req_id, req_meta)
             elif (
                 not self.is_producer
+                and not is_recv_sliced_base
                 and req_meta is not None
                 and (
                     req_id in self._failed_recving
                     or req_id not in self._stage3_controller_accepted
                 )
+                and (not is_recv_child or cleanup_tp_group is None or self.tp_rank == 0)
             ):
                 self._stage3_release_producer_registration(req_id, req_meta)
+            self._stage3_recv_slice_to_base.pop(req_id, None)
+            self._stage3_recv_slices.pop(req_id, None)
+            self._stage3_recv_slice_outcomes.pop(req_id, None)
             source_req_id = self._stage3_source_req_ids.pop(req_id, None)
             if (
                 source_req_id is not None
@@ -8043,6 +8539,31 @@ class TPURaidenConnectorWorker:
                     finished_loads_pending_cleanup=self._stage3_finished_loads_pending_cleanup,
                     load_block_ids=self._load_block_ids,
                 )
+            direct_done_recving: list[str] = []
+            for req_id in done_recving:
+                if req_id in self._stage3_recv_slice_to_base:
+                    self._apply_stage3_recv_slice_outcome(req_id, failed=False)
+                else:
+                    direct_done_recving.append(req_id)
+            direct_failed_recving: list[str] = []
+            for req_id in failed_recving:
+                if req_id in self._stage3_recv_slice_to_base:
+                    source_req_id = self._stage3_source_request_id(req_id)
+                    logger.error(
+                        "Stage-3 receiver slice native transfer failed req_id=%s "
+                        "destination_req_id=%s uuid=%s",
+                        source_req_id,
+                        req_id,
+                        self._stage3_submitted_loads.get(req_id, "unknown"),
+                    )
+                    self._apply_stage3_recv_slice_outcome(req_id, failed=True)
+                else:
+                    direct_failed_recving.append(req_id)
+            done_recving = direct_done_recving
+            failed_recving = direct_failed_recving
+        wire_done_sending: set[str] = set()
+        wire_sender_failures: set[str] = set()
+        wire_cancelled_sends: set[str] = set()
         if self.is_producer and self._raiden_stage3_enabled():
             facade, _ = self._require_stage3_controller()
             now = time.time()
@@ -8060,18 +8581,22 @@ class TPURaidenConnectorWorker:
                     if facade.cancel_request_blocks_if_unclaimed(
                         req_id=req_id, uuid=registration.uuid
                     ):
-                        # T3.1: one registration per request — the base
-                        # cancellation is the whole cancellation.
                         self._stage3_send_outcomes[req_id] = "cancelled"
-            done_sending, sender_failures, cancelled_sends = (
+                        self._cancel_pending_sibling_send_slices(req_id, facade)
+            wire_done_sending, wire_sender_failures, wire_cancelled_sends = (
                 self._stage3_ready_producer_send_terminals()
             )
-            if cancelled_sends:
+            done_sending, sender_failures, cancelled_sends = (
+                self._stage3_aggregate_producer_base_terminals(
+                    wire_done_sending, wire_sender_failures, wire_cancelled_sends
+                )
+            )
+            if wire_cancelled_sends:
                 logger.warning(
                     "TPURaidenConnectorWorker rank%d --> safely cancelled "
                     "unclaimed Stage-3 sends=%s",
                     self.tp_rank,
-                    sorted(cancelled_sends),
+                    sorted(wire_cancelled_sends),
                 )
         native_terminal_sends = set(done_sending) | sender_failures
         terminal_sends = native_terminal_sends | cancelled_sends
@@ -8091,15 +8616,15 @@ class TPURaidenConnectorWorker:
                 self.tp_rank,
                 failed_recving,
             )
-        if sender_failures:
+        if wire_sender_failures or sender_failures:
             logger.error(
                 "TPURaidenConnectorWorker rank%d --> failed_sending=%s",
                 self.tp_rank,
-                sender_failures,
+                wire_sender_failures or sender_failures,
             )
         if self.is_producer and self._raiden_stage3_enabled():
             transfer_rank = self._local_raiden_transfer_rank()
-            for req_id in done_sending:
+            for req_id in wire_done_sending:
                 registration = self._stage3_registered_sends.get(req_id)
                 if (
                     req_id not in self._stage3_reported_sends
@@ -8118,7 +8643,7 @@ class TPURaidenConnectorWorker:
                             sort_keys=True,
                         ),
                     )
-            for req_id in sender_failures:
+            for req_id in wire_sender_failures:
                 registration = self._stage3_registered_sends.get(req_id)
                 logger.error(
                     "Stage-3 producer native transfer failed req_id=%s "
@@ -8175,9 +8700,9 @@ class TPURaidenConnectorWorker:
                     self._stage3_submitted_loads.get(req_id, "unknown"),
                 )
         if self.is_producer and self._raiden_stage3_enabled():
-            for req_id in native_terminal_sends:
+            for req_id in wire_done_sending | wire_sender_failures:
                 self._stage3_terminal_cleanup[req_id] = True
-            for req_id in cancelled_sends:
+            for req_id in wire_cancelled_sends:
                 self._stage3_terminal_cleanup[req_id] = False
         if (
             self._stage3_terminal_cleanup
@@ -8245,11 +8770,15 @@ class TPURaidenConnectorWorker:
         engine = self._ensure_raiden_transfer_engine()
         deadline = time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
         while True:
-            finished = self._done_recving | self._failed_recving
+            finished = (
+                self._done_recving | self._failed_recving | self._stage3_terminal_loads
+            )
             if req_ids <= finished:
                 return
             self._poll_finished(engine)
-            finished = self._done_recving | self._failed_recving
+            finished = (
+                self._done_recving | self._failed_recving | self._stage3_terminal_loads
+            )
             if req_ids <= finished:
                 return
             if time.time() >= deadline:
@@ -8288,6 +8817,8 @@ class TPURaidenConnectorWorker:
         self, kv_caches: list[Any], *, num_slots: int | None = None
     ) -> "KVCacheManager":
         max_blocks = self._max_request_blocks()
+        if self._stage3_packed is not None:
+            max_blocks = min(max_blocks, self._stage3_packed.max_transfer_rows)
         if num_slots is None:
             num_slots = self._num_raiden_slots(max_blocks)
         stage3_enabled = self._raiden_stage3_enabled()
@@ -8449,7 +8980,15 @@ class TPURaidenConnectorWorker:
         for pool in manifest.pools:
             tag = str(pool.tag)
             storage = int(pool.storage_index)
-            if tag.startswith(rpm.TAG_FA) or tag.startswith(rpm.MM3_TAG_PREFIX):
+            if tag == rpm.TAG_MM3_PACKED and self._stage3_packed is not None:
+                blocks = min(fa_pages, self._stage3_packed.max_transfer_rows)
+            elif (
+                tag == rpm.TAG_MM3_DRAFT_PACKED
+                and self._stage3_packed is not None
+                and self._stage3_packed.draft_num_rows > 0
+            ):
+                blocks = min(fa_pages, self._stage3_packed.draft_num_rows)
+            elif tag.startswith(rpm.TAG_FA) or tag.startswith(rpm.MM3_TAG_PREFIX):
                 blocks = fa_pages
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
                 blocks = 1

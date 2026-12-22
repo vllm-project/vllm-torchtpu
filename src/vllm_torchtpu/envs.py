@@ -343,6 +343,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN: bool = False
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
+    TPU_RAIDEN_STAGE3_SLICE_PAGES: int = 0
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_KV_STAGE_WAIT_TIMEOUT_SECS: float = 30.0
     TPU_KV_SHM_POOL_GB: float = 128.0
@@ -2794,6 +2795,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Seconds, bounded by TPU_P2P_WAIT_PULL_TIMEOUT downstream.
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S": env_float(
         "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S", 30.0
+    ),
+    # Max logical pages per packed Stage-3 transfer slice (0: off, unsliced).
+    # Requests exceeding this page count are partitioned tail-first into slices
+    # so decode (and later prefill) packed_staging_rows can be smaller than
+    # max_request_blocks without decode recomputation.
+    "TPU_RAIDEN_STAGE3_SLICE_PAGES": env_nonnegative_int(
+        "TPU_RAIDEN_STAGE3_SLICE_PAGES", 0
     ),
     # TEST-ONLY fault injection, in seconds; 0 disables it.
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S": env_float(

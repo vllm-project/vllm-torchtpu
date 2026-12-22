@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -37,9 +38,11 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.packed_staging import (
     packed_staging_hbm_reserve_bytes,
     packed_staging_hbm_reserve_from_leaves,
     parse_packed_staging_rows,
+    stage3_slice_plan,
     unpack_blocks_chunked,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+    TAG_MM3_DRAFT_PACKED,
     TAG_MM3_PACKED,
     build_minimax_m3_pool_manifest,
 )
@@ -969,3 +972,965 @@ class TestPackedStage3WorkerLifecycle:
         assert worker1._failed_recving == {"reqAbort", "reqUnsched"}
         assert sorted(released_r0) == ["reqAbort", "reqUnsched"]
         assert released_r1 == []
+
+
+class TestStage3SlicePlan:
+    def test_unsliced_and_short_requests_stay_wire_identical(self):
+        for slice_pages in (0, 6, 10):
+            plan = stage3_slice_plan(
+                req_id="req1",
+                uuid=500,
+                num_tokens=6 * 1024 - 17,
+                logical_block_tokens=1024,
+                slice_pages=slice_pages,
+                skip_tokens=2 * 1024,
+            )
+            assert plan.num_pages == 6
+            assert plan.prefix_pages == 2
+            assert len(plan.slices) == 1
+            assert not plan.skipped_slices
+            s0 = plan.slices[0]
+            assert s0.slice_index == 0
+            assert s0.slice_req_id == "req1"
+            assert s0.slice_uuid == 500
+            assert (s0.start_page, s0.end_page) == (0, 6)
+            assert s0.slice_num_tokens == 6 * 1024 - 17
+            assert s0.has_draft is True
+            assert s0.skip_pages == 2
+            assert (s0.local_start, s0.local_end) == (0, 4)
+
+    def test_suffix_first_partition_skips_and_draft_swa_alignment(self):
+        from vllm_torchtpu.offload.draft_swa import draft_swa_first_block
+
+        # N=7 pages (7*1024 - 33 tokens), T=3 -> slices [4,7), [1,4), [0,1).
+        num_tokens = 7 * 1024 - 33
+        plan = stage3_slice_plan(
+            req_id="req7",
+            uuid=900,
+            num_tokens=num_tokens,
+            logical_block_tokens=1024,
+            slice_pages=3,
+            skip_tokens=2 * 1024,
+        )
+        assert plan.num_pages == 7
+        assert plan.prefix_pages == 2
+        assert [(s.start_page, s.end_page) for s in plan.slices] == [
+            (4, 7),
+            (1, 4),
+            (0, 1),
+        ]
+        assert [s.slice_req_id for s in plan.slices] == ["req7", "req7#s1", "req7#s2"]
+        assert [s.slice_uuid for s in plan.slices] == [900, 901, 902]
+        assert [s.has_draft for s in plan.slices] == [True, False, False]
+        assert [s.slice_num_tokens for s in plan.slices] == [
+            3 * 1024 - 33,
+            3 * 1024,
+            1 * 1024,
+        ]
+        assert [s.skip_pages for s in plan.slices] == [0, 1, 1]
+        assert [(s.local_start, s.local_end) for s in plan.slices] == [
+            (2, 5),
+            (0, 2),
+            (0, 0),
+        ]
+        assert [s.slice_req_id for s in plan.needed_slices] == ["req7", "req7#s1"]
+        assert [s.slice_req_id for s in plan.skipped_slices] == ["req7#s2"]
+
+        # Tail slice DraftSWA global first block matches full-request first block
+        # whenever T >= draft_swa_max_tail_blocks(W=4096, B=1024) == 5.
+        big_tokens = 14 * 1024 - 19
+        big_plan = stage3_slice_plan(
+            req_id="req14",
+            uuid=10,
+            num_tokens=big_tokens,
+            logical_block_tokens=1024,
+            slice_pages=6,
+            skip_tokens=11 * 1024,
+        )
+        tail = big_plan.slices[0]
+        assert tail.start_page == 8
+        assert draft_swa_first_block(
+            tail.slice_num_tokens, 4096, 1024
+        ) + tail.start_page == draft_swa_first_block(big_tokens, 4096, 1024)
+        # skip_tokens=11*1024 lands inside tail slice [8,14): skips 3 pages in tail.
+        assert tail.skip_pages == 3
+        assert (tail.local_start, tail.local_end) == (0, 3)
+        assert [s.slice_req_id for s in big_plan.needed_slices] == ["req14"]
+        assert [s.slice_req_id for s in big_plan.skipped_slices] == [
+            "req14#s1",
+            "req14#s2",
+        ]
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            dict(num_tokens=0, logical_block_tokens=1024, slice_pages=4, skip_tokens=0),
+            dict(num_tokens=1024, logical_block_tokens=0, slice_pages=4, skip_tokens=0),
+            dict(
+                num_tokens=1024,
+                logical_block_tokens=1024,
+                slice_pages=-1,
+                skip_tokens=0,
+            ),
+            dict(
+                num_tokens=2048,
+                logical_block_tokens=1024,
+                slice_pages=1,
+                skip_tokens=-1,
+            ),
+            dict(
+                num_tokens=2048,
+                logical_block_tokens=1024,
+                slice_pages=1,
+                skip_tokens=512,
+            ),
+            dict(
+                num_tokens=2048,
+                logical_block_tokens=1024,
+                slice_pages=1,
+                skip_tokens=2048,
+            ),
+        ],
+    )
+    def test_invalid_inputs_rejected(self, kwargs):
+        with pytest.raises(ValueError):
+            stage3_slice_plan(req_id="bad", uuid=1, **kwargs)
+
+
+class TestStage3SlicedProducerLifecycle:
+    @staticmethod
+    def _configure_env(monkeypatch, slice_pages: int = 2) -> None:
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_PREFIX_AWARE_LOAD", "1")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_SLICE_PAGES", str(slice_pages))
+
+    def test_multi_slice_send_tail_only_draft_pinning_and_mixed_cancel(
+        self, monkeypatch
+    ):
+        self._configure_env(monkeypatch, slice_pages=2)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_world_size", lambda: 8)
+        worker = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(is_producer=True, packed_staging_rows=4)
+        )
+        worker._pd_send_results = tc.RaidenSendResults()
+        worker.tp_rank = 0
+        worker.tp_size = 8
+        row_bytes = 4096 * 16
+        draft_row_bytes = 4096 * 4
+        worker._stage3_row_geometry = {
+            TAG_MM3_PACKED: (row_bytes, row_bytes),
+            TAG_MM3_DRAFT_PACKED: (draft_row_bytes, draft_row_bytes),
+        }
+        worker._raiden_work_unit = "unit-0"
+        worker._raiden_controller_address = "10.0.0.1:47700"
+        fake_facade = MagicMock()
+        worker._raiden_controller_facade = fake_facade
+        worker._raiden_transfer_engine = MagicMock()
+        worker._raiden_transfer_engine.poll_stats.return_value = ([], [], [])
+
+        packed_target_calls: list[tuple[list[int], list[int]]] = []
+        packed_draft_calls: list[tuple[list[int], list[int]]] = []
+        fake_staging = MagicMock()
+        fake_staging.pack.side_effect = lambda blocks, rows: packed_target_calls.append(
+            (list(blocks), list(rows))
+        )
+        fake_draft_staging = MagicMock()
+        fake_draft_staging.pack.side_effect = lambda blocks, rows: (
+            packed_draft_calls.append((list(blocks), list(rows)))
+        )
+        packed = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=fake_staging,
+            rows=StagingRows(4),
+            slice_pages=2,
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=fake_draft_staging,
+            draft_rows=StagingRows(4),
+            draft_sliding_window=512,
+        )
+        worker._stage3_packed = packed
+        monkeypatch.setattr(packed, "sync_staging", lambda: None)
+
+        registered: list[dict[str, Any]] = []
+
+        def _reg(**kwargs):
+            if kwargs["req_id"] == "req1#s2":
+                raise RuntimeError(
+                    "Request block registration was cancelled for req1#s2"
+                )
+            registered.append(dict(kwargs))
+
+        fake_facade.register_request_blocks.side_effect = _reg
+
+        # 6 pages (logical_block_tokens=128*4=512 -> 3072 tokens), T=2, R=4:
+        # slices: req1 ([4,6), draft), req1#s1 ([2,4)), req1#s2 ([0,2)).
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["req1"] = SendMeta(
+            uuid=100,
+            local_block_ids=[10, 11, 12, 13, 14, 15],
+            num_tokens=3072,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta)
+
+        # Wave 1 registers req1 + req1#s1 (4/4 target rows); req1#s2 waits.
+        assert [r["req_id"] for r in registered] == ["req1", "req1#s1"]
+        assert [r["uuid"] for r in registered] == [100, 101]
+        assert [s.tag for s in registered[0]["pool_spans"]] == [
+            TAG_MM3_PACKED,
+            TAG_MM3_DRAFT_PACKED,
+        ]
+        assert [s.tag for s in registered[1]["pool_spans"]] == [TAG_MM3_PACKED]
+        assert worker._stage3_registered_sends["req1"].local_block_ids == (14, 15)
+        assert worker._stage3_registered_sends["req1#s1"].local_block_ids == (12, 13)
+        assert [blocks for blocks, _ in packed_target_calls] == [[14, 15, 12, 13]]
+        assert [blocks for blocks, _ in packed_draft_calls] == [[15]]
+        assert packed.rows.num_free == 0
+        # For slice_num_tokens=1024, W=512, B=512, only the last block is live in SWA.
+        assert packed.draft_rows is not None and packed.draft_rows.num_free == 3
+        assert list(packed.pending_send_ids) == ["req1#s2"]
+
+        # Replaying identical SendMeta mid-flight is idempotent.
+        worker._register_stage3_request_row_spans(meta)
+        assert len(registered) == 2
+
+        # Tail slice req1 finishes -> its rows return immediately, req1#s2 drains
+        # and hits already-cancelled (records cancelled), but base req1 stays pinned
+        # and no slice ID leaks into _pd_send_results until req1#s1 also finishes.
+        worker._raiden_transfer_engine.poll_stats.return_value = (["req1"], [], [])
+        done_send, _ = worker.get_finished()
+        assert done_send == set()
+        assert worker._pd_send_results.outcomes == {}
+        assert "req1" not in packed.send_rows
+        assert "req1" not in packed.draft_send_rows
+        assert packed.rows.num_free == 2
+        assert packed.draft_rows.num_free == 4
+        assert not packed.pending_send_ids
+
+        # Next poll drains req1#s2's cancelled outcome, still waiting on req1#s1.
+        worker._raiden_transfer_engine.poll_stats.return_value = ([], [], [])
+        done_send, _ = worker.get_finished()
+        assert done_send == set()
+        assert worker._pd_send_results.outcomes == {}
+
+        # Final slice req1#s1 finishes -> base req1 is reported ONCE, outcome=SUCCESS,
+        # and all slice aggregation dicts are empty.
+        worker._raiden_transfer_engine.poll_stats.return_value = (["req1#s1"], [], [])
+        done_send, _ = worker.get_finished()
+        assert done_send == {"req1"}
+        assert packed.rows.num_free == 4
+        assert not worker._stage3_send_slices
+        assert not worker._stage3_send_slice_to_base
+        assert not worker._stage3_send_slice_outcomes
+        results = worker.take_pd_send_results()
+        assert results is not None
+        assert results.outcomes == {"req1": tc.RaidenSendOutcome.SUCCESS}
+
+        # Partial replay after single-slice tombstone expiry must not re-queue.
+        worker._stage3_terminal_sends.pop("req1#s1", None)
+        worker._register_stage3_request_row_spans(meta)
+        assert not packed.pending_send_ids
+        assert not worker._stage3_send_slices
+
+    def test_producer_ttl_expiration_cascades_to_queued_sibling_slices(
+        self, monkeypatch
+    ):
+        self._configure_env(monkeypatch, slice_pages=2)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_world_size", lambda: 8)
+        worker = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(is_producer=True, packed_staging_rows=2)
+        )
+        worker._pd_send_results = tc.RaidenSendResults()
+        worker.tp_rank = 0
+        worker.tp_size = 8
+        row_bytes = 4096 * 16
+        worker._stage3_row_geometry = {TAG_MM3_PACKED: (row_bytes, row_bytes)}
+        worker._raiden_work_unit = "unit-0"
+        worker._raiden_controller_address = "10.0.0.1:47700"
+        fake_facade = MagicMock()
+        cancelled: list[tuple[str, int]] = []
+        fake_facade.cancel_request_blocks_if_unclaimed.side_effect = (
+            lambda req_id, uuid: cancelled.append((req_id, uuid)) or True
+        )
+        worker._raiden_controller_facade = fake_facade
+        worker._raiden_transfer_engine = MagicMock()
+        worker._raiden_transfer_engine.poll_stats.return_value = ([], [], [])
+
+        packed = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(),
+            rows=StagingRows(2),
+            slice_pages=2,
+        )
+        worker._stage3_packed = packed
+        monkeypatch.setattr(packed, "sync_staging", lambda: None)
+
+        # R_p = T = 2, N = 6: req1 registered in wave 1; req1#s1 and req1#s2 wait.
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["req1"] = SendMeta(
+            uuid=100,
+            local_block_ids=[10, 11, 12, 13, 14, 15],
+            num_tokens=3072,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta)
+        assert set(packed.pending_send_ids) == {"req1#s1", "req1#s2"}
+        assert packed.rows.num_free == 0
+
+        # Expire req1's TTL -> single sweep cancels req1, drops & seals both
+        # queued siblings, frees rows, and reports base req1 in one TTL.
+        reg = worker._stage3_registered_sends["req1"]
+        worker._stage3_registered_sends["req1"] = tc.dataclasses.replace(
+            reg, expiration_time=1.0
+        )
+        done_send, _ = worker.get_finished()
+        assert done_send == {"req1"}
+        assert not packed.pending_send_ids
+        assert packed.rows.num_free == 2
+        assert cancelled == [("req1", 100), ("req1#s1", 101), ("req1#s2", 102)]
+        assert not worker._stage3_send_slices
+        assert not worker._stage3_send_slice_to_base
+        results = worker.take_pd_send_results()
+        assert results is not None
+        assert results.outcomes == {"req1": tc.RaidenSendOutcome.UNCLAIMED_TIMEOUT}
+
+
+class TestStage3SlicedConsumerLifecycle:
+    @staticmethod
+    def _configure_env(monkeypatch, slice_pages: int = 2) -> None:
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_PREFIX_AWARE_LOAD", "1")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_SLICE_PAGES", str(slice_pages))
+
+    def _make_consumer(
+        self,
+        monkeypatch,
+        *,
+        packed_rows: int = 4,
+        slice_pages: int = 2,
+        with_draft: bool = True,
+        with_packed: bool = True,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        tp_group: Any = None,
+    ):
+        self._configure_env(monkeypatch, slice_pages=slice_pages)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_rank", lambda: tp_rank)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_world_size", lambda: tp_size)
+        cfg = minimax_m3_vllm_config(
+            is_producer=False,
+            tp_size=tp_size,
+            dcp_size=4,
+            packed_staging_rows=packed_rows,
+        )
+        worker = TPURaidenConnectorWorker(cfg)
+        worker.tp_rank = tp_rank
+        worker.tp_size = tp_size
+        row_bytes = 4096 * 16
+        draft_row_bytes = 4096 * 4
+        geom = {TAG_MM3_PACKED: (row_bytes, row_bytes)}
+        if with_draft:
+            geom[TAG_MM3_DRAFT_PACKED] = (draft_row_bytes, draft_row_bytes)
+        worker._stage3_row_geometry = geom
+        worker._raiden_work_unit = f"dst-unit-{tp_rank}"
+        worker._raiden_controller_address = "10.0.0.2:47700"
+        worker._raiden_controller_facade = MagicMock()
+        engine = MagicMock()
+        engine.poll_stats.return_value = ([], [], [])
+        worker._raiden_transfer_engine = engine
+        source_facade = MagicMock()
+        source_facade.start_transfer.return_value = True
+        source_facade.cancel_request_blocks_if_unclaimed.return_value = True
+        worker._stage3_source_facades["10.0.0.1:47700"] = source_facade
+        monkeypatch.setattr(
+            worker, "_stage3_source_work_units", lambda _m: ["src-unit-0"]
+        )
+        monkeypatch.setattr(worker, "_raiden_hbm_memory_type", lambda: "HBM")
+        monkeypatch.setattr(worker, "_stage3_tp_group", lambda: tp_group)
+
+        unpacked_target: list[tuple[list[int], list[int]]] = []
+        unpacked_draft: list[tuple[list[int], list[int]]] = []
+        fake_staging = MagicMock(pools=["pool0"])
+        fake_staging.unpack.side_effect = lambda rows, blocks: unpacked_target.append(
+            (list(rows), list(blocks))
+        )
+        fake_draft_staging = MagicMock(pools=["dpool0"])
+        fake_draft_staging.unpack.side_effect = lambda rows, blocks: (
+            unpacked_draft.append((list(rows), list(blocks)))
+        )
+        packed: PackedStage3StagingController | None = None
+        if with_packed:
+            packed = PackedStage3StagingController(
+                tag=TAG_MM3_PACKED,
+                staging=fake_staging,
+                rows=StagingRows(packed_rows),
+                slice_pages=slice_pages,
+                draft_tag=TAG_MM3_DRAFT_PACKED if with_draft else None,
+                draft_staging=fake_draft_staging if with_draft else None,
+                draft_rows=StagingRows(4) if with_draft else None,
+                draft_sliding_window=512 if with_draft else None,
+            )
+        worker._stage3_packed = packed
+        monkeypatch.setattr(ps, "synchronize_tensors", lambda _pools, wait=True: None)
+        retired_flag = {"done": True}
+        monkeypatch.setattr(ps, "record_fence_event", lambda: "evt-1")
+        monkeypatch.setattr(ps, "event_is_retired", lambda _ev: retired_flag["done"])
+
+        submitted_kwargs: dict[str, dict[str, Any]] = {}
+
+        def _inline_dispatch(pending: _Stage3PendingSubmit, synchronous: bool = False):
+            task = worker._stage_stage3_submit_task(pending, synchronous=True)
+            assert task is not None
+            submitted_kwargs[pending.destination_req_id] = dict(task.call_kwargs)
+            worker._stage3_controller_accepted.add(pending.destination_req_id)
+
+        monkeypatch.setattr(worker, "_dispatch_stage3_load_submit", _inline_dispatch)
+        return (
+            worker,
+            engine,
+            source_facade,
+            packed,
+            submitted_kwargs,
+            unpacked_target,
+            unpacked_draft,
+            retired_flag,
+        )
+
+    @staticmethod
+    def _load_meta(
+        src_id: str,
+        uuid: int,
+        blocks: list[int],
+        *,
+        skip_tokens: int = 0,
+        slice_pages: int = 2,
+        release_only: bool = False,
+        fail_only: bool = False,
+        num_tokens: int | None = None,
+    ) -> _Stage3LoadMeta:
+        if num_tokens is None:
+            num_tokens = (len(blocks) + skip_tokens // 512) * 512
+        return _Stage3LoadMeta(
+            uuid=uuid,
+            source_req_id=src_id,
+            local_block_ids=blocks,
+            num_tokens=num_tokens,
+            src_controller_address="10.0.0.1:47700",
+            src_job_name="prefill",
+            src_engine_id="prefill-engine",
+            src_data_replica_idx=0,
+            src_parallelism=1,
+            skip_tokens=skip_tokens,
+            stage3_slice_pages=slice_pages,
+            release_only=release_only,
+            fail_only=fail_only,
+        )
+
+    def test_partial_skip_draft_tail_and_clean_zero_leak_completion(self, monkeypatch):
+        (
+            worker,
+            engine,
+            source_facade,
+            packed,
+            submitted_kwargs,
+            unpacked_target,
+            unpacked_draft,
+            _retired,
+        ) = self._make_consumer(monkeypatch, packed_rows=4, slice_pages=2)
+        cancelled: list[tuple[str, int]] = []
+        source_facade.cancel_request_blocks_if_unclaimed.side_effect = (
+            lambda req_id, uuid: cancelled.append((req_id, uuid)) or True
+        )
+
+        # N=6 pages, T=2, skip_tokens=2*512 -> s2=[0,2) skipped & cancelled,
+        # s0=[4,6) carries target+draft, s1=[2,4) carries target-only.
+        meta: Any = TPUConnectorMetadata()
+        meta.reqs_to_load["dst1"] = self._load_meta(
+            "src1", 200, [50, 51, 52, 53], skip_tokens=1024, slice_pages=2
+        )
+        worker._submit_stage3_loads(meta, engine, synchronous=False)
+        # Flush background submit worker for skipped-slice cancel.
+        worker._stage3_submit_queue.join()
+
+        assert cancelled == [("src1#s2", 202)]
+        assert set(submitted_kwargs) == {"dst1#s0", "dst1#s1"}
+        assert submitted_kwargs["dst1#s0"]["req_id"] == "src1"
+        assert submitted_kwargs["dst1#s0"]["uuid"] == 200
+        assert submitted_kwargs["dst1#s0"]["transfer_pool_tags"] == [
+            TAG_MM3_PACKED,
+            TAG_MM3_DRAFT_PACKED,
+        ]
+        assert submitted_kwargs["dst1#s1"]["req_id"] == "src1#s1"
+        assert submitted_kwargs["dst1#s1"]["uuid"] == 201
+        assert submitted_kwargs["dst1#s1"]["transfer_pool_tags"] == [TAG_MM3_PACKED]
+        assert packed.rows.num_free == 0
+
+        # Slice 0 lands first: unpacks local_blocks[2:4]=[52, 53], draft tail [53].
+        engine.poll_stats.return_value = ([], ["src1"], [])
+        _, done_recv = worker.get_finished()
+        assert done_recv == set()
+        assert len(unpacked_target) == 1 and unpacked_target[0][1] == [52, 53]
+        assert len(unpacked_draft) == 1 and unpacked_draft[0][1] == [53]
+
+        # Slice 1 lands: unpacks local_blocks[0:2]=[50, 51], base dst1 completes ONCE.
+        engine.poll_stats.return_value = ([], ["src1#s1"], [])
+        _, done_recv = worker.get_finished()
+        assert done_recv == {"dst1"}
+        assert len(unpacked_target) == 2 and unpacked_target[1][1] == [50, 51]
+        assert len(unpacked_draft) == 1  # s1 had no draft unpack
+
+        # Scheduler finishes dst1 -> zero spurious cancels and zero leaked entries.
+        cancelled.clear()
+        engine.poll_stats.return_value = ([], [], [])
+        _, done_recv = worker.get_finished(finished_req_ids={"dst1"})
+        worker._stage3_submit_queue.join()
+        assert done_recv == set()
+        assert cancelled == []
+        assert not worker._stage3_recv_slices
+        assert not worker._stage3_recv_slice_to_base
+        assert not worker._stage3_recv_slice_outcomes
+        assert not worker._stage3_submitted_loads
+        assert not worker._stage3_source_req_ids
+        assert not worker._stage3_destination_req_ids
+        assert packed.rows.num_free == 4
+
+    def test_inline_synchronous_multi_wave_drains_without_deadlock(self, monkeypatch):
+        (
+            worker,
+            engine,
+            _facade,
+            packed,
+            submitted_kwargs,
+            unpacked_target,
+            _unpacked_draft,
+            _retired,
+        ) = self._make_consumer(monkeypatch, packed_rows=2, slice_pages=2)
+        monkeypatch.setattr(tc.dist_utils, "get_p2p_wait_pull_timeout", lambda: 0.05)
+        # Every poll completes whichever slice is currently active.
+        delivered: set[str] = set()
+        poll_calls = {"n": 0}
+
+        def _auto_poll():
+            poll_calls["n"] += 1
+            newly_done = [
+                kw["req_id"]
+                for kw in submitted_kwargs.values()
+                if kw["req_id"] not in delivered
+            ]
+            delivered.update(newly_done)
+            return ([], newly_done, [])
+
+        engine.poll_stats.side_effect = _auto_poll
+
+        meta: Any = TPUConnectorMetadata()
+        meta.reqs_to_load["dstW"] = self._load_meta(
+            "srcW", 300, [10, 11, 12, 13, 14, 15], skip_tokens=0, slice_pages=2
+        )
+        worker.process_send_load(meta, wait_for_completion=True)
+        assert poll_calls["n"] <= 5
+        assert set(submitted_kwargs) == {"dstW#s0", "dstW#s1", "dstW#s2"}
+        assert "dstW" in worker._done_recving
+        assert [blocks for _, blocks in unpacked_target] == [
+            [14, 15],
+            [12, 13],
+            [10, 11],
+        ]
+        # Next drain returns final wave's rows.
+        worker._drain_stage3_packed_pending_loads()
+        assert packed.rows.num_free == 2
+
+    def test_slice_failure_is_all_or_nothing_skips_inflight_sibling_unpack(
+        self, monkeypatch
+    ):
+        (
+            worker,
+            engine,
+            source_facade,
+            packed,
+            submitted_kwargs,
+            unpacked_target,
+            _unpacked_draft,
+            _retired,
+        ) = self._make_consumer(monkeypatch, packed_rows=4, slice_pages=2)
+        cancelled: list[tuple[str, int]] = []
+        source_facade.cancel_request_blocks_if_unclaimed.side_effect = (
+            lambda req_id, uuid: cancelled.append((req_id, uuid)) or True
+        )
+
+        # N=6, T=2, R=4: s0 & s1 active in wave 1, s2 queued in pending_loads.
+        meta: Any = TPUConnectorMetadata()
+        meta.reqs_to_load["dstF"] = self._load_meta(
+            "srcF", 400, [20, 21, 22, 23, 24, 25], skip_tokens=0, slice_pages=2
+        )
+        worker._submit_stage3_loads(meta, engine, synchronous=False)
+        assert set(submitted_kwargs) == {"dstF#s0", "dstF#s1"}
+
+        # s0 fails natively -> base dstF fails immediately with ALL 6 blocks,
+        # queued s2 is dropped + cancelled on producer, s1 marked pending cleanup.
+        engine.poll_stats.return_value = ([], [], ["srcF"])
+        _, done_recv = worker.get_finished()
+        worker._stage3_submit_queue.join()
+        assert done_recv == {"dstF"}
+        assert worker._pending_failed_recving == {"dstF"}
+        assert worker.get_block_ids_with_load_errors() == {20, 21, 22, 23, 24, 25}
+        assert ("srcF#s2", 402) in cancelled
+        assert "dstF#s1" in worker._stage3_finished_loads_pending_cleanup
+
+        # Scheduler immediately finishes dstF while s1 is still in flight.
+        engine.poll_stats.return_value = ([], [], [])
+        _, done_recv = worker.get_finished(finished_req_ids={"dstF"})
+        assert done_recv == set()
+        assert "dstF" not in worker._stage3_recv_slices
+
+        # Later s1 lands natively -> MUST skip unpack, MUST NOT re-add dstF, and
+        # cleans up every remaining dict entry + staging rows.
+        engine.poll_stats.return_value = ([], ["srcF#s1"], [])
+        _, done_recv = worker.get_finished()
+        assert done_recv == set()
+        assert unpacked_target == []
+        assert "dstF" not in worker._failed_recving
+        assert not worker._stage3_recv_slice_outcomes
+        assert not worker._stage3_recv_slice_to_base
+        assert not worker._stage3_submitted_loads
+        worker._drain_stage3_packed_pending_loads()
+        assert packed.rows.num_free == 4
+
+    def test_release_only_abort_and_oversized_slice_mismatch(self, monkeypatch):
+        (
+            worker,
+            engine,
+            source_facade,
+            packed,
+            _submitted_kwargs,
+            unpacked_target,
+            _unpacked_draft,
+            _retired,
+        ) = self._make_consumer(monkeypatch, packed_rows=4, slice_pages=2)
+        cancelled: list[tuple[str, int]] = []
+        source_facade.cancel_request_blocks_if_unclaimed.side_effect = (
+            lambda req_id, uuid: cancelled.append((req_id, uuid)) or True
+        )
+
+        # Full local hit release_only cancels ALL 3 slices synchronously.
+        meta_rel: Any = TPUConnectorMetadata()
+        meta_rel.reqs_to_load["dstRel"] = self._load_meta(
+            "srcRel",
+            500,
+            [],
+            num_tokens=6 * 512,
+            slice_pages=2,
+            release_only=True,
+        )
+        worker._submit_stage3_loads(meta_rel, engine, synchronous=True)
+        assert cancelled == [("srcRel", 500), ("srcRel#s1", 501), ("srcRel#s2", 502)]
+
+        # Scheduler abort expands to active + queued slices.
+        cancelled.clear()
+        meta_ab: Any = TPUConnectorMetadata()
+        meta_ab.reqs_to_load["dstAb"] = self._load_meta(
+            "srcAb", 600, [30, 31, 32, 33, 34, 35], slice_pages=2
+        )
+        worker._submit_stage3_loads(meta_ab, engine, synchronous=False)
+        engine.poll_stats.return_value = ([], [], [])
+        _, done_recv = worker.get_finished(finished_req_ids={"dstAb"})
+        worker._stage3_submit_queue.join()
+        assert done_recv == {"dstAb"}
+        assert ("srcAb#s2", 602) in cancelled
+        engine.poll_stats.return_value = ([], ["srcAb", "srcAb#s1"], [])
+        _, done_recv = worker.get_finished()
+        assert done_recv == set()
+        assert unpacked_target == []
+        assert not worker._stage3_recv_slice_to_base
+
+        # Mismatched producer slice_pages=4 vs consumer slice_pages=2 fails closed
+        # before binding any child slice and cancels producer registrations.
+        cancelled.clear()
+        meta_bad: Any = TPUConnectorMetadata()
+        meta_bad.reqs_to_load["dstBad"] = self._load_meta(
+            "srcBad",
+            700,
+            [40, 41, 42, 43, 44, 45],
+            slice_pages=4,
+        )
+        worker._submit_stage3_loads(meta_bad, engine, synchronous=True)
+        assert "dstBad" in worker._failed_recving
+        assert worker._failed_block_ids >= {40, 41, 42, 43, 44, 45}
+        assert cancelled == [("srcBad", 700), ("srcBad#s1", 701)]
+        assert not worker._stage3_recv_slices
+        assert not worker._stage3_recv_slice_to_base
+
+        # Unsliced 3-block request against consumer slice_pages=2 (even with
+        # packed_rows=4) is rejected pre-arm by enqueue_load so C++ max_blocks
+        # / bounded host staging can never overflow.
+        cancelled.clear()
+        meta_unsliced_big: Any = TPUConnectorMetadata()
+        meta_unsliced_big.reqs_to_load["dstUnslicedBig"] = self._load_meta(
+            "srcUnslicedBig",
+            705,
+            [46, 47, 48],
+            slice_pages=0,
+        )
+        worker._submit_stage3_loads(meta_unsliced_big, engine, synchronous=True)
+        assert "dstUnslicedBig" in worker._failed_recving
+        assert cancelled == [("srcUnslicedBig", 705)]
+
+    def test_partial_skip_inside_slice_wires_skip_tokens_and_dst_skip_bytes(
+        self, monkeypatch
+    ):
+        (
+            worker,
+            engine,
+            source_facade,
+            _packed,
+            submitted_kwargs,
+            unpacked_target,
+            unpacked_draft,
+            _retired,
+        ) = self._make_consumer(monkeypatch, packed_rows=6, slice_pages=2)
+        row_bytes = 4096 * 16
+        cancelled: list[tuple[str, int]] = []
+        source_facade.cancel_request_blocks_if_unclaimed.side_effect = (
+            lambda req_id, uuid: cancelled.append((req_id, uuid)) or True
+        )
+
+        # Case A: partial skip (1 page = 512 tokens) inside non-tail slice s2=[0,2).
+        meta_a: Any = TPUConnectorMetadata()
+        meta_a.reqs_to_load["dstP"] = self._load_meta(
+            "srcP", 810, [61, 62, 63, 64, 65], skip_tokens=512, slice_pages=2
+        )
+        worker._submit_stage3_loads(meta_a, engine, synchronous=False)
+        assert worker._stage3_submitted_load_metas["dstP#s2"].skip_tokens == 512
+        assert submitted_kwargs["dstP#s2"]["transfer_pool_tags"] == [TAG_MM3_PACKED]
+        assert submitted_kwargs["dstP#s2"]["dst_skip_bytes"] == [row_bytes]
+        assert "dst_skip_bytes" not in submitted_kwargs["dstP#s1"]
+        assert "dst_skip_bytes" not in submitted_kwargs["dstP#s0"]
+
+        # Case B: partial skip (3 pages = 1536 tokens) inside tail slice s0=[2,4)
+        # with DraftSWA (W=512 -> 1 live draft block on the last page).
+        submitted_kwargs.clear()
+        meta_b: Any = TPUConnectorMetadata()
+        meta_b.reqs_to_load["dstT"] = self._load_meta(
+            "srcT",
+            820,
+            [99],
+            skip_tokens=1536,
+            num_tokens=2048,
+            slice_pages=2,
+        )
+        worker._submit_stage3_loads(meta_b, engine, synchronous=True)
+        assert cancelled == [("srcT#s1", 821)]
+        assert worker._stage3_submitted_load_metas["dstT#s0"].skip_tokens == 512
+        assert submitted_kwargs["dstT#s0"]["transfer_pool_tags"] == [
+            TAG_MM3_PACKED,
+            TAG_MM3_DRAFT_PACKED,
+        ]
+        assert submitted_kwargs["dstT#s0"]["dst_skip_bytes"] == [row_bytes, 0]
+        engine.poll_stats.return_value = ([], ["srcT"], [])
+        _, done_recv = worker.get_finished()
+        assert done_recv == {"dstT"}
+        assert [blocks for _, blocks in unpacked_target] == [[99]]
+        assert [blocks for _, blocks in unpacked_draft] == [[99]]
+
+    def test_tp_multi_rank_gating_for_skipped_slices_and_child_cleanup(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            torch.distributed,
+            "all_gather_object",
+            lambda out, obj, group=None: out.__setitem__(
+                slice(None), [obj for _ in out]
+            ),
+        )
+        captured_broadcast: dict[str, Any] = {}
+
+        def _bcast_rank0(obj, src=0):
+            assert src == 0
+            captured_broadcast["payload"] = obj
+            return obj
+
+        def _bcast_rank1(_obj, src=0):
+            assert src == 0
+            return captured_broadcast["payload"]
+
+        tp_group0 = SimpleNamespace(
+            world_size=2, cpu_group="cpu", broadcast_object=_bcast_rank0
+        )
+        tp_group1 = SimpleNamespace(
+            world_size=2, cpu_group="cpu", broadcast_object=_bcast_rank1
+        )
+        worker0, engine0, facade0, *_ = self._make_consumer(
+            monkeypatch,
+            packed_rows=2,
+            slice_pages=2,
+            tp_rank=0,
+            tp_size=2,
+            tp_group=tp_group0,
+        )
+        worker1, engine1, facade1, *_ = self._make_consumer(
+            monkeypatch,
+            packed_rows=2,
+            slice_pages=2,
+            tp_rank=1,
+            tp_size=2,
+            tp_group=tp_group1,
+        )
+        cancelled0: list[tuple[str, int]] = []
+        cancelled1: list[tuple[str, int]] = []
+        facade0.cancel_request_blocks_if_unclaimed.side_effect = (
+            lambda req_id, uuid: cancelled0.append((req_id, uuid)) or True
+        )
+        facade1.cancel_request_blocks_if_unclaimed.side_effect = (
+            lambda req_id, uuid: cancelled1.append((req_id, uuid)) or True
+        )
+
+        # Skip s2=[0,2), pull s0=[4,6) in wave 1, queue s1=[2,4) in pending_loads.
+        meta: Any = TPUConnectorMetadata()
+        meta.reqs_to_load["dstTP"] = self._load_meta(
+            "srcTP", 850, [70, 71, 72, 73], skip_tokens=1024, slice_pages=2
+        )
+        worker0._submit_stage3_loads(meta, engine0, synchronous=False)
+        worker1._submit_stage3_loads(meta, engine1, synchronous=False)
+        worker0._stage3_submit_queue.join()
+        worker1._stage3_submit_queue.join()
+        assert cancelled0 == [("srcTP#s2", 852)]
+        assert cancelled1 == []
+
+        # Fail s0 on both ranks -> queued s1 is dropped & cleaned up; only rank 0
+        # may call cancel_request_blocks_if_unclaimed on s1. Simulate the
+        # rank-0 submit-outcome broadcast that populates rank 1's accepted set.
+        worker1._stage3_controller_accepted.add("dstTP#s0")
+        cancelled0.clear()
+        cancelled1.clear()
+        engine0.poll_stats.return_value = ([], [], ["srcTP"])
+        engine1.poll_stats.return_value = ([], [], ["srcTP"])
+        worker0.get_finished()
+        worker1.get_finished()
+        assert "dstTP#s1" not in worker1._stage3_packed.pending_loads
+        engine0.poll_stats.return_value = ([], [], [])
+        engine1.poll_stats.return_value = ([], [], [])
+        worker0.get_finished(finished_req_ids={"dstTP"})
+        worker1.get_finished(finished_req_ids={"dstTP"})
+        worker0._stage3_submit_queue.join()
+        worker1._stage3_submit_queue.join()
+        assert ("srcTP#s1", 851) in cancelled0
+        assert cancelled1 == []
+        assert "dstTP#s1" not in worker1._stage3_submitted_load_metas
+
+        # Unaccepted terminal child cleaned up via get_finished(finished_req_ids):
+        # only rank 0 may issue the release-only cancel for the child slice.
+        cancelled0.clear()
+        cancelled1.clear()
+        meta2: Any = TPUConnectorMetadata()
+        meta2.reqs_to_load["dstTP2"] = self._load_meta(
+            "srcTP2", 860, [80, 81, 82, 83], skip_tokens=0, slice_pages=2
+        )
+        worker0._submit_stage3_loads(meta2, engine0, synchronous=False)
+        worker1._submit_stage3_loads(meta2, engine1, synchronous=False)
+        for w in (worker0, worker1):
+            w._stage3_controller_accepted.discard("dstTP2#s0")
+            w._stage3_terminal_loads.add("dstTP2#s0")
+        worker0.get_finished(finished_req_ids={"dstTP2"})
+        worker1.get_finished(finished_req_ids={"dstTP2"})
+        worker0._stage3_submit_queue.join()
+        worker1._stage3_submit_queue.join()
+        assert ("srcTP2", 860) in cancelled0
+        assert cancelled1 == []
+
+    def test_unpacked_consumer_rejects_sliced_and_duplicate_source_conflict(
+        self, monkeypatch
+    ):
+        (
+            worker_unp,
+            engine_unp,
+            facade_unp,
+            _packed_none,
+            _submitted,
+            _ut,
+            _ud,
+            _ret,
+        ) = self._make_consumer(monkeypatch, with_packed=False, slice_pages=2)
+        cancelled: list[tuple[str, int]] = []
+        facade_unp.cancel_request_blocks_if_unclaimed.side_effect = (
+            lambda req_id, uuid: cancelled.append((req_id, uuid)) or True
+        )
+        meta_unp: Any = TPUConnectorMetadata()
+        meta_unp.reqs_to_load["dstUnp"] = self._load_meta(
+            "srcUnp", 900, [1, 2, 3, 4], slice_pages=2
+        )
+        worker_unp._submit_stage3_loads(meta_unp, engine_unp, synchronous=True)
+        assert "dstUnp" in worker_unp._failed_recving
+        assert cancelled == [("srcUnp", 900), ("srcUnp#s1", 901)]
+        assert not worker_unp._stage3_recv_slices
+
+        # Conflicting duplicate submission with same uuid/num_tokens but different
+        # source_req_id must raise ValueError.
+        worker_p, engine_p, *_ = self._make_consumer(
+            monkeypatch, packed_rows=4, slice_pages=2
+        )
+        meta1: Any = TPUConnectorMetadata()
+        meta1.reqs_to_load["dstDup"] = self._load_meta(
+            "srcA", 910, [1, 2, 3, 4], slice_pages=2
+        )
+        worker_p._submit_stage3_loads(meta1, engine_p, synchronous=False)
+        meta2: Any = TPUConnectorMetadata()
+        meta2.reqs_to_load["dstDup"] = self._load_meta(
+            "srcB", 910, [1, 2, 3, 4], slice_pages=2
+        )
+        with pytest.raises(ValueError, match="Conflicting duplicate"):
+            worker_p._submit_stage3_loads(meta2, engine_p, synchronous=False)
+
+    def test_deferred_submit_child_aborted_while_parked(self, monkeypatch):
+        (
+            worker,
+            engine,
+            source_facade,
+            packed,
+            _submitted_kwargs,
+            _ut,
+            _ud,
+            _ret,
+        ) = self._make_consumer(monkeypatch, packed_rows=4, slice_pages=2)
+        cancelled: list[tuple[str, int]] = []
+        source_facade.cancel_request_blocks_if_unclaimed.side_effect = (
+            lambda req_id, uuid: cancelled.append((req_id, uuid)) or True
+        )
+        meta: Any = TPUConnectorMetadata()
+        meta.reqs_to_load["dstDef"] = self._load_meta(
+            "srcDef", 950, [10, 11, 12, 13], slice_pages=2
+        )
+        worker._submit_stage3_loads(meta, engine, synchronous=False)
+        # Park child dstDef#s1 in _stage3_pending_submits (as if producer had not
+        # registered yet) and abort the base request from the scheduler.
+        s1_meta = worker._stage3_submitted_load_metas["dstDef#s1"]
+        worker._stage3_controller_accepted.discard("dstDef#s1")
+        worker._stage3_pending_submits["dstDef#s1"] = _Stage3PendingSubmit(
+            req_meta=s1_meta,
+            source_req_id=s1_meta.source_req_id,
+            destination_req_id="dstDef#s1",
+            uuid=int(s1_meta.uuid),
+            num_tokens=int(s1_meta.num_tokens),
+            local_blocks=list(s1_meta.local_block_ids),
+            dst_controller_address="10.0.0.2:47700",
+            dst_units=["dst-unit-0"],
+            defer_deadline=time.time() + 30.0,
+            first_attempt_s=time.time(),
+        )
+        engine.poll_stats.return_value = ([], ["srcDef"], [])
+        _, done_recv = worker.get_finished(finished_req_ids={"dstDef"})
+        worker._stage3_submit_queue.join()
+        assert done_recv == {"dstDef"}
+        assert "dstDef#s1" not in worker._stage3_pending_submits
+        assert ("srcDef#s1", 951) in cancelled
+        assert not worker._stage3_recv_slices
+        assert not worker._stage3_recv_slice_to_base
+        assert packed is not None and packed.rows.num_free == 4

@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -54,6 +55,142 @@ PACKED_STAGING_ROWS_KEY = "packed_staging_rows"
 # Cap per-call pack/unpack pair counts so precompile builds only bounded
 # buckets ([8, 32, 128]) and transient HBM stays bounded regardless of depth.
 PACKED_STAGE3_CHUNK_MAX = 128
+
+
+@dataclass(frozen=True)
+class Stage3Slice:
+    """One suffix-first Stage-3 transfer slice covering logical pages
+    ``[start_page, end_page)``."""
+
+    slice_index: int
+    slice_req_id: str
+    slice_uuid: int
+    start_page: int
+    end_page: int
+    slice_num_tokens: int
+    has_draft: bool
+    skip_pages: int
+    local_start: int
+    local_end: int
+
+    @property
+    def page_count(self) -> int:
+        return self.end_page - self.start_page
+
+    @property
+    def transfer_page_count(self) -> int:
+        return self.local_end - self.local_start
+
+    @property
+    def is_skipped(self) -> bool:
+        return self.transfer_page_count <= 0
+
+
+@dataclass(frozen=True)
+class Stage3SlicePlan:
+    """Complete suffix-first slice plan shared by Stage-3 producer and consumer."""
+
+    num_pages: int
+    prefix_pages: int
+    slice_pages: int
+    slices: tuple[Stage3Slice, ...]
+
+    @property
+    def needed_slices(self) -> tuple[Stage3Slice, ...]:
+        return tuple(s for s in self.slices if not s.is_skipped)
+
+    @property
+    def skipped_slices(self) -> tuple[Stage3Slice, ...]:
+        return tuple(s for s in self.slices if s.is_skipped)
+
+
+def stage3_slice_plan(
+    *,
+    req_id: str,
+    uuid: int,
+    num_tokens: int,
+    logical_block_tokens: int,
+    slice_pages: int = 0,
+    skip_tokens: int = 0,
+) -> Stage3SlicePlan:
+    """Partition logical pages ``[0, N)`` from the tail backward into slices of
+    at most ``slice_pages`` pages.
+
+    When ``slice_pages == 0`` or ``N <= slice_pages``, returns a single slice
+    using ``(req_id, uuid)`` verbatim (byte-identical to unsliced Stage-3).
+    When ``N > slice_pages``, slice ``0`` is the tail ``[N - T, N)`` carrying
+    ``(req_id, uuid)`` and optional draft SWA KV; earlier slices ``k >= 1`` use
+    ``(f"{req_id}#s{k}", uuid + k)`` with target KV only.
+    """
+    if num_tokens <= 0:
+        raise ValueError(f"num_tokens must be positive, got {num_tokens}")
+    if logical_block_tokens <= 0:
+        raise ValueError(
+            f"logical_block_tokens must be positive, got {logical_block_tokens}"
+        )
+    if slice_pages < 0:
+        raise ValueError(f"slice_pages must be non-negative, got {slice_pages}")
+    if skip_tokens < 0:
+        raise ValueError(f"skip_tokens must be non-negative, got {skip_tokens}")
+    if skip_tokens % logical_block_tokens != 0:
+        raise ValueError(
+            f"skip_tokens={skip_tokens} must align to "
+            f"logical_block_tokens={logical_block_tokens}"
+        )
+    if skip_tokens >= num_tokens:
+        raise ValueError(
+            f"skip_tokens={skip_tokens} must be strictly less than "
+            f"num_tokens={num_tokens}"
+        )
+
+    num_pages = (num_tokens + logical_block_tokens - 1) // logical_block_tokens
+    prefix_pages = skip_tokens // logical_block_tokens
+    effective_slice = num_pages if slice_pages <= 0 else min(slice_pages, num_pages)
+
+    slices: list[Stage3Slice] = []
+    end_page = num_pages
+    slice_index = 0
+    while end_page > 0:
+        start_page = max(0, end_page - effective_slice)
+        is_tail = slice_index == 0
+        slice_req_id = req_id if is_tail else f"{req_id}#s{slice_index}"
+        slice_uuid = int(uuid) + slice_index
+        slice_num_tokens = (
+            num_tokens - start_page * logical_block_tokens
+            if is_tail
+            else (end_page - start_page) * logical_block_tokens
+        )
+        if end_page <= prefix_pages:
+            skip_pages = end_page - start_page
+            local_start = 0
+            local_end = 0
+        else:
+            skip_pages = max(0, prefix_pages - start_page)
+            local_start = (start_page + skip_pages) - prefix_pages
+            local_end = end_page - prefix_pages
+        slices.append(
+            Stage3Slice(
+                slice_index=slice_index,
+                slice_req_id=slice_req_id,
+                slice_uuid=slice_uuid,
+                start_page=start_page,
+                end_page=end_page,
+                slice_num_tokens=slice_num_tokens,
+                has_draft=is_tail,
+                skip_pages=skip_pages,
+                local_start=local_start,
+                local_end=local_end,
+            )
+        )
+        end_page = start_page
+        slice_index += 1
+
+    return Stage3SlicePlan(
+        num_pages=num_pages,
+        prefix_pages=prefix_pages,
+        slice_pages=slice_pages,
+        slices=tuple(slices),
+    )
 
 
 def parse_packed_staging_rows(extra_config: Mapping[str, Any]) -> int:
@@ -173,6 +310,19 @@ def unpack_blocks_chunked(
         )
 
 
+@dataclass(frozen=True)
+class _PackedSendSlice:
+    """Producer-side send metadata for one packed Stage-3 slice."""
+
+    base_req_id: str
+    slice_req_id: str
+    uuid: int
+    local_block_ids: tuple[int, ...]
+    num_tokens: int
+    expiration_time: float
+    has_draft: bool
+
+
 class PackedStage3StagingController:
     """Worker-side 1-storage packed Stage-3 staging lifecycle controller.
 
@@ -188,6 +338,7 @@ class PackedStage3StagingController:
         staging: StagingBuffer,
         rows: StagingRows,
         chunk_max: int = PACKED_STAGE3_CHUNK_MAX,
+        slice_pages: int = 0,
         draft_tag: str | None = None,
         draft_staging: StagingBuffer | None = None,
         draft_rows: StagingRows | None = None,
@@ -196,6 +347,8 @@ class PackedStage3StagingController:
     ) -> None:
         if chunk_max <= 0:
             raise ValueError(f"chunk_max must be positive, got {chunk_max}")
+        if slice_pages < 0:
+            raise ValueError(f"slice_pages must be non-negative, got {slice_pages}")
         draft_args = (draft_tag, draft_staging, draft_rows, draft_sliding_window)
         if any(arg is not None for arg in draft_args) and not all(
             arg is not None for arg in draft_args
@@ -212,6 +365,7 @@ class PackedStage3StagingController:
         self.staging = staging
         self.rows = rows
         self.chunk_max = chunk_max
+        self.slice_pages = int(slice_pages)
         self.draft_tag = draft_tag
         self.draft_staging = draft_staging
         self.draft_rows = draft_rows
@@ -283,6 +437,64 @@ class PackedStage3StagingController:
                     self.draft_rows.give(list(reg.block_ids))
                     break
 
+    @property
+    def max_transfer_rows(self) -> int:
+        """Maximum target rows a single staged transfer may touch."""
+        if self.slice_pages > 0:
+            return min(self.num_rows, self.slice_pages)
+        return self.num_rows
+
+    def load_fits(
+        self,
+        *,
+        req_meta: Any,
+        local_blocks: Sequence[int],
+        logical_block_tokens: int = 0,
+    ) -> bool:
+        """Return whether a single staged load fits target and draft capacity."""
+        if not local_blocks or len(local_blocks) > self.max_transfer_rows:
+            return False
+        wants_draft = (
+            self.draft_rows is not None
+            and self.draft_sliding_window is not None
+            and req_meta.has_draft
+        )
+        if wants_draft:
+            assert self.draft_sliding_window is not None
+            if logical_block_tokens <= 0:
+                raise ValueError(
+                    "logical_block_tokens must be positive when draft SWA staging is on"
+                )
+            from vllm_torchtpu.offload.draft_swa import draft_swa_stage3_transfer_plan
+
+            plan = draft_swa_stage3_transfer_plan(
+                num_tokens=int(req_meta.num_tokens),
+                skip_tokens=int(req_meta.skip_tokens or 0),
+                sliding_window=self.draft_sliding_window,
+                logical_block_tokens=logical_block_tokens,
+            )
+            if plan.draft_block_count > self.draft_num_rows:
+                return False
+        return True
+
+    def cancel_pending_send_slices(
+        self, slice_ids: Iterable[str]
+    ) -> list[_PackedSendSlice]:
+        """Drop queued producer slices matching ``slice_ids`` in FIFO order."""
+        targets = set(slice_ids) & self.pending_send_ids
+        if not targets:
+            return []
+        kept: deque[tuple[str, Any]] = deque()
+        dropped: list[_PackedSendSlice] = []
+        for req_id, req_meta in self.pending_sends:
+            if req_id in targets:
+                self.pending_send_ids.discard(req_id)
+                dropped.append(req_meta)
+            else:
+                kept.append((req_id, req_meta))
+        self.pending_sends = kept
+        return dropped
+
     def enqueue_sends(
         self,
         *,
@@ -291,9 +503,15 @@ class PackedStage3StagingController:
         src_dcp_size: int,
         terminal_sends: Mapping[str, Any],
         registered_sends: Mapping[str, Any],
-    ) -> None:
-        """Validate and queue producer send requests for packed staging."""
+    ) -> dict[str, tuple[str, ...]]:
+        """Validate and queue producer send requests for packed staging.
+
+        Returns ``base_req_id -> tuple(slice_req_ids)`` for newly enqueued
+        multi-slice requests (empty when unsliced or ``N <= slice_pages``).
+        """
         logical_block_tokens = page_tokens * src_dcp_size
+        staged_entries: list[_PackedSendSlice] = []
+        multi_slice_groups: dict[str, tuple[str, ...]] = {}
         for req_id, req_meta in reqs_to_send.items():
             uuid = int(req_meta.uuid)
             num_tokens = int(req_meta.num_tokens or 0)
@@ -317,69 +535,110 @@ class PackedStage3StagingController:
                     f"{num_tokens} tokens at page_tokens={page_tokens}, "
                     f"dcp_size={src_dcp_size}"
                 )
-            if len(scheduler_ids) > self.num_rows:
-                raise ValueError(
-                    f"Stage-3 packed send for req_id={req_id} needs "
-                    f"{len(scheduler_ids)} staging rows, exceeding capacity "
-                    f"{self.num_rows}"
-                )
-            if self.draft_rows is not None and self.draft_sliding_window is not None:
-                from vllm_torchtpu.offload.draft_swa import draft_swa_live_block_slice
+            plan = stage3_slice_plan(
+                req_id=req_id,
+                uuid=uuid,
+                num_tokens=num_tokens,
+                logical_block_tokens=logical_block_tokens,
+                slice_pages=self.slice_pages,
+            )
+            to_queue: list[_PackedSendSlice] = []
+            any_known = False
+            for s in plan.slices:
+                slice_ids = scheduler_ids[s.start_page : s.end_page]
+                if len(slice_ids) > self.max_transfer_rows:
+                    raise ValueError(
+                        f"Stage-3 packed send for req_id={s.slice_req_id} needs "
+                        f"{len(slice_ids)} staging rows, exceeding capacity "
+                        f"{self.max_transfer_rows}"
+                    )
+                if (
+                    s.has_draft
+                    and self.draft_rows is not None
+                    and self.draft_sliding_window is not None
+                ):
+                    from vllm_torchtpu.offload.draft_swa import (
+                        draft_swa_live_block_slice,
+                    )
 
-                first_swa, num_pages = draft_swa_live_block_slice(
-                    num_tokens, self.draft_sliding_window, logical_block_tokens
-                )
-                draft_need = num_pages - first_swa
-                if draft_need > self.draft_num_rows:
-                    raise ValueError(
-                        f"Stage-3 draft packed send for req_id={req_id} needs "
-                        f"{draft_need} draft staging rows, exceeding capacity "
-                        f"{self.draft_num_rows}"
+                    first_swa, num_pages = draft_swa_live_block_slice(
+                        s.slice_num_tokens,
+                        self.draft_sliding_window,
+                        logical_block_tokens,
                     )
-            terminal = terminal_sends.get(req_id)
-            if terminal is not None:
-                if (
-                    terminal.uuid != uuid
-                    or terminal.local_block_ids != scheduler_ids
-                    or terminal.num_tokens != num_tokens
-                ):
-                    raise ValueError(
-                        "Conflicting replay after terminal Stage-3 producer "
-                        f"registration for req_id={req_id}"
-                    )
-                continue
-            existing = registered_sends.get(req_id)
-            if existing is not None:
-                if (
-                    existing.uuid != uuid
-                    or existing.local_block_ids != scheduler_ids
-                    or existing.num_tokens != num_tokens
-                ):
-                    raise ValueError(
-                        "Conflicting duplicate Stage-3 producer registration "
-                        f"for req_id={req_id}"
-                    )
-                continue
-            if req_id in self.pending_send_ids:
-                for pending_id, pending_meta in self.pending_sends:
-                    if pending_id != req_id:
-                        continue
-                    pending_ids = tuple(
-                        int(block_id) for block_id in pending_meta.local_block_ids
-                    )
+                    draft_need = num_pages - first_swa
+                    if draft_need > self.draft_num_rows:
+                        raise ValueError(
+                            "Stage-3 draft packed send for "
+                            f"req_id={s.slice_req_id} needs {draft_need} draft "
+                            f"staging rows, exceeding capacity {self.draft_num_rows}"
+                        )
+                terminal = terminal_sends.get(s.slice_req_id)
+                if terminal is not None:
                     if (
-                        int(pending_meta.uuid) != uuid
-                        or pending_ids != scheduler_ids
-                        or int(pending_meta.num_tokens or 0) != num_tokens
+                        terminal.uuid != s.slice_uuid
+                        or terminal.local_block_ids != slice_ids
+                        or terminal.num_tokens != s.slice_num_tokens
                     ):
                         raise ValueError(
-                            "Conflicting duplicate queued Stage-3 producer "
-                            f"registration for req_id={req_id}"
+                            "Conflicting replay after terminal Stage-3 producer "
+                            f"registration for req_id={s.slice_req_id}"
                         )
-                    break
-                continue
-            self.pending_sends.append((req_id, req_meta))
-            self.pending_send_ids.add(req_id)
+                    any_known = True
+                    continue
+                existing = registered_sends.get(s.slice_req_id)
+                if existing is not None:
+                    if (
+                        existing.uuid != s.slice_uuid
+                        or existing.local_block_ids != slice_ids
+                        or existing.num_tokens != s.slice_num_tokens
+                    ):
+                        raise ValueError(
+                            "Conflicting duplicate Stage-3 producer registration "
+                            f"for req_id={s.slice_req_id}"
+                        )
+                    any_known = True
+                    continue
+                if s.slice_req_id in self.pending_send_ids:
+                    for pending_id, pending_meta in self.pending_sends:
+                        if pending_id != s.slice_req_id:
+                            continue
+                        pending_ids = tuple(
+                            int(block_id) for block_id in pending_meta.local_block_ids
+                        )
+                        if (
+                            int(pending_meta.uuid) != s.slice_uuid
+                            or pending_ids != slice_ids
+                            or int(pending_meta.num_tokens or 0) != s.slice_num_tokens
+                        ):
+                            raise ValueError(
+                                "Conflicting duplicate queued Stage-3 producer "
+                                f"registration for req_id={s.slice_req_id}"
+                            )
+                        break
+                    any_known = True
+                    continue
+                to_queue.append(
+                    _PackedSendSlice(
+                        base_req_id=req_id,
+                        slice_req_id=s.slice_req_id,
+                        uuid=s.slice_uuid,
+                        local_block_ids=slice_ids,
+                        num_tokens=s.slice_num_tokens,
+                        expiration_time=expiration_time,
+                        has_draft=s.has_draft,
+                    )
+                )
+            if not any_known and to_queue:
+                staged_entries.extend(to_queue)
+                if len(plan.slices) > 1:
+                    multi_slice_groups[req_id] = tuple(
+                        s.slice_req_id for s in plan.slices
+                    )
+        for entry in staged_entries:
+            self.pending_sends.append((entry.slice_req_id, entry))
+            self.pending_send_ids.add(entry.slice_req_id)
+        return multi_slice_groups
 
     def drain_pending_sends(
         self,
@@ -426,7 +685,14 @@ class PackedStage3StagingController:
                 break
             first_swa = 0
             draft_src_rows: list[int] | None = None
-            if self.draft_rows is not None and self.draft_sliding_window is not None:
+            wants_draft = (
+                self.draft_rows is not None
+                and self.draft_sliding_window is not None
+                and (not isinstance(req_meta, _PackedSendSlice) or req_meta.has_draft)
+            )
+            if wants_draft:
+                assert self.draft_rows is not None
+                assert self.draft_sliding_window is not None
                 from vllm_torchtpu.offload.draft_swa import draft_swa_live_block_slice
 
                 first_swa, num_pages = draft_swa_live_block_slice(
@@ -553,23 +819,12 @@ class PackedStage3StagingController:
         logical_block_tokens: int = 0,
     ) -> bool:
         """Queue a consumer load if ``local_blocks`` fits staging capacity."""
-        if not local_blocks or len(local_blocks) > self.num_rows:
+        if not self.load_fits(
+            req_meta=req_meta,
+            local_blocks=local_blocks,
+            logical_block_tokens=logical_block_tokens,
+        ):
             return False
-        if self.draft_rows is not None and self.draft_sliding_window is not None:
-            if logical_block_tokens <= 0:
-                raise ValueError(
-                    "logical_block_tokens must be positive when draft SWA staging is on"
-                )
-            from vllm_torchtpu.offload.draft_swa import draft_swa_stage3_transfer_plan
-
-            plan = draft_swa_stage3_transfer_plan(
-                num_tokens=int(req_meta.num_tokens),
-                skip_tokens=int(req_meta.skip_tokens or 0),
-                sliding_window=self.draft_sliding_window,
-                logical_block_tokens=logical_block_tokens,
-            )
-            if plan.draft_block_count > self.draft_num_rows:
-                return False
         self.pending_loads.append((req_id, req_meta, synchronous))
         return True
 
@@ -864,10 +1119,13 @@ class PackedStage3StagingController:
                 need = len(load_block_ids[req_id])
                 draft_need = 0
                 draft_offset = 0
-                if (
+                wants_draft = (
                     self.draft_rows is not None
                     and self.draft_sliding_window is not None
-                ):
+                    and req_meta.has_draft
+                )
+                if wants_draft:
+                    assert self.draft_sliding_window is not None
                     from vllm_torchtpu.offload.draft_swa import (
                         draft_swa_stage3_transfer_plan,
                     )
@@ -881,7 +1139,7 @@ class PackedStage3StagingController:
                     draft_need = plan.draft_block_count
                     draft_offset = plan.draft_local_offset
                 if need > usable_capacity or (
-                    self.draft_rows is not None and draft_need > usable_draft_capacity
+                    wants_draft and draft_need > usable_draft_capacity
                 ):
                     # Even after every active load retires, this request cannot
                     # fit while quarantined rows are held; fail pre-arm so the
@@ -892,7 +1150,8 @@ class PackedStage3StagingController:
                 if dst_rows is None:
                     break
                 draft_dst_rows: list[int] | None = None
-                if self.draft_rows is not None:
+                if wants_draft:
+                    assert self.draft_rows is not None
                     draft_dst_rows = self.draft_rows.take(draft_need)
                     if draft_dst_rows is None:
                         self.rows.give(dst_rows)

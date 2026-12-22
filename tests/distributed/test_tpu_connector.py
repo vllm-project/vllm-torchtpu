@@ -539,6 +539,40 @@ def test_stage3_publish_send_sets_kv_transfer_pending_only_when_opted_in(
         assert params["kv_transfer_pending"] is True
 
 
+def test_stage3_publish_and_validate_slice_pages(monkeypatch):
+    from vllm_torchtpu.compilation.tpu_compiler import _TPU_COMPILE_ENV_IGNORED
+
+    assert "TPU_RAIDEN_STAGE3_SLICE_PAGES" in _TPU_COMPILE_ENV_IGNORED
+    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+    monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "prefill-controller.test:27000")
+    monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+    monkeypatch.setenv("TPU_RAIDEN_STAGE3_SLICE_PAGES", "256")
+    producer = _make_raiden_scheduler(is_producer=True, block_size=4096, pcp_size=8)
+    producer.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+        "packed_staging_rows": 512
+    }
+    req = MagicMock()
+    req.request_id = "req-slice"
+    req.prompt_token_ids = [0] * 65_024
+    req.num_prompt_tokens = 65_024
+    req.num_computed_tokens = 65_024
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    delay, params = producer.request_finished(req, [100, 101])
+    assert delay is True
+    assert params["stage3_slice_pages"] == 256
+
+    consumer = _make_raiden_scheduler(is_producer=False, block_size=4096, pcp_size=1)
+    bad_req = MagicMock()
+    bad_req.request_id = "dst-bad"
+    bad_req.num_prompt_tokens = 65_024
+    bad_params = dict(params, stage3_slice_pages=-4)
+    err = consumer._validate_load_params(bad_req, bad_params)
+    assert err is not None and "stage3_slice_pages" in err
+    ok_params = dict(params, stage3_slice_pages="256")
+    assert consumer._validate_load_params(bad_req, ok_params) is None
+    assert ok_params["stage3_slice_pages"] == 256
+
+
 # ---------------------------------------------------------------------------
 # TestTPUConnector — role initialisation and method delegation
 # ---------------------------------------------------------------------------
@@ -8762,3 +8796,155 @@ class TestMiniMaxConnectorIntegration:
             worker_under._admit_raiden_minimax_kv_cache(
                 SimpleNamespace(kv_cache_raw_tensors=(), kv_cache_config=kv_cache_cfg)  # type: ignore[arg-type]
             )
+
+    def test_admit_and_staging_hints_with_stage3_slicing(self, monkeypatch):
+        from tests.distributed.raiden_test_utils import (
+            minimax_m3_named_kv_caches,
+            minimax_m3_vllm_config,
+        )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.packed_staging import (
+            PackedStage3StagingController,
+        )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+            build_packed_pool_manifest,
+        )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+            TAG_MM3_DRAFT_PACKED,
+            TAG_MM3_PACKED,
+        )
+        from vllm_torchtpu.offload.raiden_staging import StagingRows
+
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "10.0.0.1:47700")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
+        monkeypatch.setattr(f"{_MOD}.get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(f"{_MOD}.get_tensor_model_parallel_world_size", lambda: 8)
+        monkeypatch.setattr(
+            "vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest.materialize_storages",
+            lambda _m: None,
+        )
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=8, num_layers=2, num_draft_layers=1, int4=True, shared_scales=2
+        )
+
+        # With slice_pages=32, packed_rows=16 (<32) is rejected; packed_rows=64
+        # (< max_request_blocks=128) passes the row guard and hits kv_cache_config.
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_SLICE_PAGES", "32")
+        worker_too_small = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(
+                is_producer=False,
+                dcp_size=4,
+                tp_size=8,
+                max_model_len=65536,
+                packed_staging_rows=16,
+            )
+        )
+        worker_too_small.named_kv_caches = dict(caches)
+        with pytest.raises(ValueError, match="required_rows"):
+            worker_too_small._admit_raiden_minimax_kv_cache(
+                SimpleNamespace(kv_cache_raw_tensors=(), kv_cache_config=None)  # type: ignore[arg-type]
+            )
+
+        worker_ok_rows = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(
+                is_producer=False,
+                dcp_size=4,
+                tp_size=8,
+                max_model_len=65536,
+                packed_staging_rows=64,
+            )
+        )
+        worker_ok_rows.named_kv_caches = dict(caches)
+        with pytest.raises(RuntimeError, match="kv_cache_config"):
+            worker_ok_rows._admit_raiden_minimax_kv_cache(
+                SimpleNamespace(kv_cache_raw_tensors=(), kv_cache_config=None)  # type: ignore[arg-type]
+            )
+
+        # Draft SWA guard: slice_pages < min_draft_rows is rejected.
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_SLICE_PAGES", "2")
+        monkeypatch.setenv("TPU_RAIDEN_DRAFT_KV_SWA_CAP", "1")
+        worker_bad_draft = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(
+                is_producer=True,
+                dcp_size=4,
+                tp_size=8,
+                max_model_len=65536,
+                packed_staging_rows=64,
+            )
+        )
+        worker_bad_draft.named_kv_caches = dict(caches)
+        leaf_specs = {
+            name: SimpleNamespace(
+                page_size_bytes=(tensor.numel() * tensor.element_size()) // 8,
+                sliding_window=4096 if "draft" in name or "mtp" in name else None,
+            )
+            for name, tensor in caches.items()
+        }
+        draft_kv_cfg = SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(
+                    kv_cache_spec=SimpleNamespace(kv_cache_specs=leaf_specs),
+                    layer_names=list(leaf_specs),
+                )
+            ]
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.offload.draft_swa.resolve_draft_swa_window",
+            lambda *_a, **_kw: 4096,
+        )
+        with pytest.raises(ValueError, match="TPU_RAIDEN_STAGE3_SLICE_PAGES"):
+            worker_bad_draft._admit_raiden_minimax_kv_cache(
+                SimpleNamespace(kv_cache_raw_tensors=(), kv_cache_config=draft_kv_cfg)  # type: ignore[arg-type]
+            )
+
+        # Clamped max_blocks and host staging hints when _stage3_packed is active.
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_SLICE_PAGES", "32")
+        worker_hint = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(
+                is_producer=False,
+                dcp_size=4,
+                tp_size=8,
+                max_model_len=262144,
+                packed_staging_rows=64,
+            )
+        )
+        worker_hint._stage3_packed = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(),
+            rows=StagingRows(64),
+            slice_pages=32,
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=MagicMock(),
+            draft_rows=StagingRows(16),
+            draft_sliding_window=4096,
+        )
+        captured_mgr: dict[str, Any] = {}
+        monkeypatch.setattr(
+            worker_hint,
+            "_new_raiden_manager",
+            lambda **kw: captured_mgr.update(kw) or MagicMock(),
+        )
+        monkeypatch.setattr(worker_hint, "_raiden_endpoint_identity", lambda: (0, 0))
+        worker_hint._construct_raiden_transfer_engine([], num_slots=1)
+        assert captured_mgr["max_blocks"] == 32
+
+        row_bytes = 4096 * 4
+        target_m = build_packed_pool_manifest(
+            tag=TAG_MM3_PACKED,
+            layer_name="minimax_m3.packed_staging",
+            staging_tensor=torch.zeros((64, row_bytes // 128, 128), dtype=torch.int8),
+            staging_rows=64,
+            row_bytes=row_bytes,
+        )
+        draft_m = build_packed_pool_manifest(
+            tag=TAG_MM3_DRAFT_PACKED,
+            layer_name="minimax_m3.draft_packed_staging",
+            staging_tensor=torch.zeros((16, row_bytes // 128, 128), dtype=torch.int8),
+            staging_rows=16,
+            row_bytes=row_bytes,
+        )
+        assert worker_hint._raiden_staging_blocks_per_pool(target_m, []) == [32]
+        assert worker_hint._raiden_staging_blocks_per_pool(draft_m, []) == [16]
