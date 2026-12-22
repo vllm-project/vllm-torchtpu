@@ -10117,24 +10117,17 @@ class TPUModelRunner(GPUModelRunner):
         )
         with self._precompile_timed("fused_post_backbone"):
             for tokens, rows, padded_num_reqs, padded_len in keys:
-                hidden = torch.zeros((tokens, hsize), dtype=self._hidden_states_dtype)
-                row_idx = torch.zeros(rows, dtype=torch.int32).to(device)
-                segment_ids = torch.zeros(rows, dtype=torch.int64).to(device)
-                bonus_idx = torch.zeros(padded_num_reqs, dtype=torch.int32).to(device)
-                temps = torch.ones((padded_num_reqs, 1), dtype=logits_dtype).to(device)
-                top_k = torch.zeros((padded_num_reqs, 1), dtype=torch.int32).to(device)
-                top_p = torch.ones((padded_num_reqs, 1), dtype=torch.float32).to(
-                    device
+                verify = self._fused_post_warm_verify_args(
+                    tokens, rows, padded_num_reqs, hsize, logits_dtype
                 )
                 counter = torch.zeros((), dtype=torch.int32).to(device)
-                hidden = hidden.to(device)
                 # TPU_SPEC_FUSED_POST_SPLIT_HEAD: a row-split key warms
                 # the split head and the keyed row split, as served.
                 split_consts = (
                     self._fused_post_split_consts(
                         SimpleNamespace(
-                            target_logits_indices=row_idx,
-                            bonus_logits_indices=bonus_idx,
+                            target_logits_indices=verify.target_logits_indices,
+                            bonus_logits_indices=verify.bonus_logits_indices,
                         )
                     )
                     if self._fused_post_split_rows(rows)
@@ -10165,17 +10158,17 @@ class TPUModelRunner(GPUModelRunner):
                     for topk_candidates, apply_topk_topp, apply_top_k in variants:
                         with drafter.fold_contexts(draft_md, padded_len):
                             out = self._fused_post_backbone(
-                                hidden,
-                                row_idx,
-                                bonus_idx,
-                                row_idx,
-                                row_idx,
+                                verify.hidden_states,
+                                verify.logits_indices,
+                                verify.bonus_logits_indices,
+                                verify.target_logits_indices,
+                                verify.draft_token_ids,
                                 draft_lengths,
-                                segment_ids,
-                                row_idx,
-                                temps,
-                                top_k,
-                                top_p,
+                                verify.segment_ids,
+                                verify.group_indices,
+                                verify.req_temperatures,
+                                verify.req_top_k,
+                                verify.req_top_p,
                                 counter,
                                 sampler.synthetic_conditional_rates,
                                 aux,
@@ -10207,6 +10200,41 @@ class TPUModelRunner(GPUModelRunner):
                     " (split head)" if split_consts else "",
                 )
         self._fused_post_logits_dtype = logits_dtype
+
+    def _fused_post_warm_verify_args(
+        self,
+        tokens: int,
+        rows: int,
+        padded_num_reqs: int,
+        hsize: int,
+        logits_dtype: torch.dtype,
+    ) -> SimpleNamespace:
+        """The verify arguments of `_fused_post_backbone` at one warm key,
+        one tensor each, as `_fused_post_launch` passes the head's indices and
+        the step's SpecDecodeMetadata: the compiled program guards on which
+        arguments are the same tensor, so a dummy passed twice warms a
+        program no served step runs."""
+        device = self.device
+
+        def zeros(n: int, dtype: torch.dtype = torch.int32) -> torch.Tensor:
+            return torch.zeros(n, dtype=dtype).to(device)
+
+        return SimpleNamespace(
+            hidden_states=torch.zeros(
+                (tokens, hsize), dtype=self._hidden_states_dtype
+            ).to(device),
+            logits_indices=zeros(rows),
+            bonus_logits_indices=zeros(padded_num_reqs),
+            target_logits_indices=zeros(rows),
+            draft_token_ids=zeros(rows),
+            segment_ids=zeros(rows, torch.int64),
+            group_indices=zeros(rows),
+            req_temperatures=torch.ones((padded_num_reqs, 1), dtype=logits_dtype).to(
+                device
+            ),
+            req_top_k=torch.zeros((padded_num_reqs, 1), dtype=torch.int32).to(device),
+            req_top_p=torch.ones((padded_num_reqs, 1), dtype=torch.float32).to(device),
+        )
 
     def _fused_post_warm_aux(self, aux: list[torch.Tensor]) -> list[torch.Tensor]:
         """The warm-up's aux hidden states laid out as the target hands them

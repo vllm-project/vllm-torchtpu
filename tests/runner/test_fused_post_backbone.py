@@ -1098,6 +1098,68 @@ def test_aliased_extra_argument_recompiles():
     torch._dynamo.reset()
 
 
+def _warm_verify_call(r, served, verify):
+    """``served`` with the warm-up's verify arguments and draft metadata."""
+    md_pos = next(
+        i
+        for i, a in enumerate(served)
+        if isinstance(a, tuple) and a and isinstance(a[0], SimpleNamespace)
+    )
+    warm = list(served)
+    warm[md_pos] = _warm_style(served[md_pos])
+    warm[:5] = [
+        verify.hidden_states,
+        verify.logits_indices,
+        verify.bonus_logits_indices,
+        verify.target_logits_indices,
+        verify.draft_token_ids,
+    ]
+    warm[5] = torch.zeros_like(served[5])  # dummy_fold_inputs' draft_lengths
+    warm[6:11] = [
+        verify.segment_ids,
+        verify.group_indices,
+        verify.req_temperatures,
+        verify.req_top_k,
+        verify.req_top_p,
+    ]
+    return warm
+
+
+@pytest.mark.parametrize("aliased", [False, True])
+def test_warm_verify_args_share_the_served_graph(env, aliased):
+    """The warm-up's verify arguments (`_fused_post_warm_verify_args`) key
+    the program a served step runs. Fault control: the old warm-up, which
+    passed one index tensor as logits, target and group indices and draft
+    ids, compiles a second program on the served call."""
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    hidden, logits_indices, md, chunk = _step_inputs()
+    r = _runner([])
+    r._hidden_states_dtype = hidden.dtype
+    counter = CompileCounterWithBackend("aot_eager")
+    torch._dynamo.reset()
+    fn = torch.compile(
+        T._uncompiled(TPUModelRunner._fused_post_backbone),
+        backend=counter,
+        fullgraph=True,
+    )
+    served = _fused_args(
+        r, hidden, logits_indices, md, chunk, torch.tensor(5, dtype=torch.int32)
+    )
+    verify = TPUModelRunner._fused_post_warm_verify_args(
+        r, TOKENS, TOKENS, RP, HIDDEN, torch.float32
+    )
+    if aliased:
+        idx = verify.logits_indices
+        verify.target_logits_indices = verify.draft_token_ids = idx
+        verify.group_indices = idx
+    fn(r, *_warm_verify_call(r, served, verify))
+    r.drafter.calls.clear()  # the stand-ins' call log is guarded state
+    fn(r, *served)
+    assert counter.frame_count == (2 if aliased else 1)
+    torch._dynamo.reset()
+
+
 # --- (7) the warm-up's draft block-table geometry covers the served one -------
 
 
