@@ -164,6 +164,20 @@ def _combine_arrivals(
     return cast(jax.Array, sum(terms)).astype(out_dtype).reshape(t_local, hidden)
 
 
+def _scores_at(scores, idx):
+    """``jnp.take_along_axis(scores, idx, axis=-1)`` as a masked row sum on
+    the TensorCore: one term per pick is the score, the rest are exact zeros,
+    so each value is the gather's (a negative index wraps, one out of range
+    reads NaN). XLA offloads the gather to the SparseCore, whose queue then
+    holds it in front of the rows all-gather, so the all-gather could not be
+    issued before the routing that feeds the gather."""
+    n = scores.shape[-1]
+    idx = jnp.where(idx < 0, idx + n, idx)
+    hit = idx[:, :, None] == jnp.arange(n, dtype=idx.dtype)
+    picked = jnp.sum(jnp.where(hit, scores[:, None, :], 0.0), axis=-1)
+    return jnp.where((idx >= 0) & (idx < n), picked, jnp.nan)
+
+
 def _exchange_layout(t_local, topk, e_total, quantized):
     """(scale offset, count offset, width) of the flat routing payload.
 
@@ -623,7 +637,7 @@ def fused_ep_moe_v2(
             # selected ids, which is the only thing the selector would have
             # contributed here.
             topk_idx = hash_l.astype(jnp.int32)
-            topk_weights = jnp.take_along_axis(scores, topk_idx, axis=-1)
+            topk_weights = _scores_at(scores, topk_idx)
         elif score_bias_l is None:
             topk_weights, topk_idx = pallas_select(
                 scores, topk=topk, block_rows=select_rows
