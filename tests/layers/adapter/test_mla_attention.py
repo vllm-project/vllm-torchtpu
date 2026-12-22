@@ -21,7 +21,7 @@ from vllm.model_executor.layers.linear import DCPGroupColumnParallelLinear
 from vllm.model_executor.layers.mla import MLAModules
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.kernels.mla.v2.tuned_params import TuningKey
+from vllm_torchtpu.kernels.mla.v2.tuned_params import TunableParams, TuningKey
 from vllm_torchtpu.layers.adapter import attention as attention_adapter
 from vllm_torchtpu.layers.adapter import cp_mla_attention as cp_mla
 from vllm_torchtpu.layers.adapter.attention import (
@@ -90,7 +90,14 @@ def test_mla_attention_interface_mixed_q_split(monkeypatch):
     monkeypatch.setattr(envs, "MIXED_Q_SPLIT", None)
     monkeypatch.setattr(envs, "MIXED_NUM_QUERIES_PER_BLOCK", None)
     monkeypatch.setattr(envs, "MIXED_NUM_KV_PAGES_PER_BLOCK", None)
-    decode_tuned = MagicMock(wraps=attention_interface.get_decode_tuned_params)
+    decode_tuned = MagicMock(
+        return_value=TunableParams(
+            decode_batch_size=2,
+            num_kv_pages_per_block=7,
+            num_queries_per_block=3,
+            vmem_limit_bytes=50 * 1024 * 1024,
+        )
+    )
     monkeypatch.setattr(attention_interface, "get_decode_tuned_params", decode_tuned)
     new_cache, out = attention_interface.mla_attention(
         q_TNA=q,
@@ -128,8 +135,10 @@ def test_mla_attention_interface_mixed_q_split(monkeypatch):
     args, kwargs = mock_mla_kernel.call_args
     assert args[0].shape == (num_heads, num_tokens, lkv_dim)
     assert out.shape == (num_tokens, num_heads, lkv_dim)
-    assert kwargs["num_kv_pages_per_block"][1:] == (1, 1)
-    assert kwargs["num_queries_per_block"][1:] == (16, 16)
+    assert kwargs["num_kv_pages_per_block"] == (7, 1, 1)
+    assert kwargs["num_queries_per_block"] == (3, 16, 16)
+    assert kwargs["decode_batch_size"] == 2
+    assert kwargs["vmem_limit_bytes"] == 50 * 1024 * 1024
     assert kwargs["mixed_q_split"] == 1
     assert kwargs["sm_scale"] == 0.1
 

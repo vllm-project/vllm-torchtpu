@@ -159,7 +159,7 @@ def test_k3_tp32_fp8_8k_layout_tuned_params(
 
 @pytest.mark.parametrize(
     "page,pages_per_seq,kv_pages",
-    [(256, 9, 3), (4, 640, 192), (4, 40, 40), (85, 32, 10)],
+    [(256, 9, 3), (256, 2, 3), (4, 640, 192), (4, 40, 40), (85, 32, 10)],
 )
 def test_untuned_decode_block_spans_768_rows(
     monkeypatch: pytest.MonkeyPatch, page: int, pages_per_seq: int, kv_pages: int
@@ -180,6 +180,27 @@ def test_untuned_decode_block_spans_768_rows(
     assert decode.num_kv_pages_per_block == kv_pages
     assert decode.decode_batch_size == 4
     assert logger.warning.call_args.args[1] == live_key
+
+
+def test_decode_uses_config_key_when_live_key_misses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logger = MagicMock()
+    monkeypatch.setattr(tuned_params, "logger", logger)
+    config_key = TuningKey(
+        case="batched_decode",
+        max_num_tokens=4,
+        actual_num_q_heads=128,
+        actual_lkv_dim=512,
+        actual_r_dim=64,
+    )
+
+    decode = get_decode_tuned_params(
+        replace(config_key, page_size_per_kv_packing=128), config_key
+    )
+
+    assert decode.decode_batch_size == 8
+    logger.warning.assert_not_called()
 
 
 def test_k3_mixed_tuned_params_require_matching_geometry(
