@@ -2212,7 +2212,9 @@ def test_multimodal_stage_refreshes_direct_imports(isolated_registry, monkeypatc
 
     import vllm.model_executor.models.utils as utils
 
-    from vllm_torchtpu.models.vllm.multimodal_utils import merge_multimodal_embeddings
+    from vllm_torchtpu.layers.adapter.multimodal_utils import (
+        merge_multimodal_embeddings,
+    )
 
     reg = isolated_registry
     monkeypatch.setattr(
