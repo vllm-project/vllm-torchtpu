@@ -158,11 +158,24 @@ def test_k3_tp32_fp8_8k_layout_tuned_params(
 
 
 @pytest.mark.parametrize(
-    "page,pages_per_seq,kv_pages",
-    [(256, 9, 3), (256, 2, 3), (4, 640, 192), (4, 40, 40), (85, 32, 10)],
+    "kv_dtype,kv_packing,page,pages_per_seq,kv_pages",
+    [
+        ("float8_e4m3fn", 4, 256, 9, 3),
+        ("float8_e4m3fn", 4, 256, 2, 3),
+        ("float8_e4m3fn", 4, 4, 640, 192),
+        ("float8_e4m3fn", 4, 4, 40, 40),
+        ("float8_e4m3fn", 4, 85, 32, 10),
+        ("bfloat16", 2, 512, 9, 3),
+        ("bfloat16", 2, 32, 160, 48),
+    ],
 )
-def test_untuned_decode_block_spans_768_rows(
-    monkeypatch: pytest.MonkeyPatch, page: int, pages_per_seq: int, kv_pages: int
+def test_untuned_decode_block_spans_3072_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    kv_dtype: str,
+    kv_packing: int,
+    page: int,
+    pages_per_seq: int,
+    kv_pages: int,
 ) -> None:
     logger = MagicMock()
     monkeypatch.setattr(tuned_params, "logger", logger)
@@ -170,6 +183,8 @@ def test_untuned_decode_block_spans_768_rows(
         _k3_tp32_fp8_8k_mixed_key(),
         case="batched_decode",
         max_num_tokens=16,
+        kv_dtype=kv_dtype,
+        kv_packing=kv_packing,
         page_size_per_kv_packing=page,
         max_num_seqs=16,
         pages_per_seq=pages_per_seq,

@@ -1432,12 +1432,13 @@ def get_decode_tuned_params(
         "using default parameters",
         live_key,
     )
-    # Three pages, or on pages under 256 packed rows enough pages for 768 rows
-    # (the KV bytes of three 256-row pages), up to the pages of one sequence.
+    # Three pages, or on pages under 1024 tokens enough pages for 3072 tokens (three
+    # default pages), up to the pages of one sequence.
+    page_tokens = live_key.page_size_per_kv_packing * live_key.kv_packing
     return TunableParams(
         decode_batch_size=4,
         num_kv_pages_per_block=max(
-            3, min(-(-768 // live_key.page_size_per_kv_packing), live_key.pages_per_seq)
+            3, min(-(-3072 // page_tokens), live_key.pages_per_seq)
         ),
         num_queries_per_block=1,
         vmem_limit_bytes=62914560,
