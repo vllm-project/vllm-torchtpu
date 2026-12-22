@@ -79,8 +79,44 @@ and `vllm-torchtpu-nightly` are not created in Buildkite yet.
 `tests/` in CPU pods (with `JAX_PLATFORMS=cpu` so JAX does not look for a TPU).
 `pipeline_tests.yml` runs tests marked `tpu_test` (or `multichip`) on TPU v7x
 slices (1x1x1 and 2x2x1). PR steps exclude `nightly` tests; nightly steps
-include them. Both use the CI image built by `pipeline_build.yml`. On a PR push
-that runs TPU, `bootstrap.py` uploads stage 0 (`pipeline_build.yml`, `pipeline_cpu.yml` and
+include them. The CPU and TPU unit-test steps use the CI image built by
+`pipeline_build.yml`.
+
+The tests under `tests/models/<model>/experimental/` (the Experimental tier,
+owned by its model-folder owners) are left out of the "Unit Tests - CPU",
+"Unit Tests - General" and "Unit Tests - Multichip" steps, PR and nightly
+alike, and run in steps of their own: "Unit Tests - Experimental Models - CPU",
+"Unit Tests - Experimental Models" and "Unit Tests - Experimental
+Multichip", each in a (PR) and a (Nightly) version. These experimental
+model-folder steps are `soft_fail`: a failure shows in the build but does not
+fail it, so it does not block other PRs. `nightly_report.sh` leaves them out
+of the steps a verified commit pair needs passed. Tests in other
+`experimental/` directories, such as `tests/kernels/experimental/` or
+`tests/experimental/`, are shared tests and stay in the blocking steps.
+The experimental CPU (PR) step runs in three shards and the single-chip TPU
+step in one, since its ~170 cases take about 40 minutes of pytest in total.
+The experimental CPU (Nightly) step runs in six shards. On main's nightly build
+16599 (Dec 18) the experimental CPU cases took about 238 minutes of pytest
+outside `megakernel/test_wholestep.py`, so five shards keep each near 48
+minutes (40% of the 120-minute timeout). bktec splits by file, and that one
+file (72 `nightly` cases) ran 23 cases in 67 minutes before the timeout, so it
+takes a shard of its own. At about 2.9 minutes per case its 72 cases need about
+210 minutes, so this step sets `timeout_in_minutes: 300` in place of the 120 of
+`cpu_unit_test_defaults`.
+
+`bootstrap.py` sets `CI_EXPERIMENTAL_MODEL_TESTS` to `1` or `0` on every
+build, and the `if` of the experimental model-folder (PR) steps reads it at
+upload, so they go up only when it is `1`. It is `0` for a PR push, a `/ci
+run` or `/ci precheck` build (judged by its PR's changes), a merge-queue build
+or a post-merge commit build whose changes touch no file under
+`src/vllm_torchtpu/models/*/experimental/` or `tests/models/*/experimental/`
+(`select_pr_tests.is_experimental_model_file`) and neither
+`pipeline_cpu.yml` nor `pipeline_tests.yml`, which define the steps. A build
+whose changes `bootstrap.py` cannot read (a failed diff, a scheduled or canary
+build) and a nightly build get `1`. A value set on the build or pipeline is
+overwritten. The (Nightly) steps run on every nightly build.
+
+On a PR push that runs TPU, `bootstrap.py` uploads stage 0 (`pipeline_build.yml`, `pipeline_cpu.yml` and
 `pipeline_build_wheels.yml`) followed by a `wait` and an `upload-stages` step that
 uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
 `run-perf-eval` or `run-full-ci`) only after every stage-0 step (the image
@@ -423,8 +459,9 @@ On a plain PR build, `bootstrap.py` works out which of the PR TPU steps the
 change needs and can skip the rest. `scripts/select_pr_tests.py` makes the
 choice from the PR's changed files, using the rules in `ci_paths.yaml`:
 
-- `selectable_steps`: the PR TPU steps it may skip. Every other step always
-  runs.
+- `selectable_steps`: the PR TPU steps it may skip. Every other step runs,
+  except the experimental model-folder steps, which `bootstrap.py` leaves out
+  when `CI_EXPERIMENTAL_MODEL_TESTS=0` (no experimental model-folder change).
 - An integration script listed under `integration_scripts` needs only the
   steps that run it.
 - A docs file (`select_pr_tests.DOCS_RE`, the same pattern that makes
@@ -432,8 +469,10 @@ choice from the PR's changed files, using the rules in `ci_paths.yaml`:
   needs no TPU step.
 - A test file under `tests/` needs the two PR unit-test steps that collect it
   (`unit_tests_general_pr` and `unit_tests_multichip_pr`;
-  `test_speculative_decoding.py` maps to its own two steps). A test module
-  that other tests import from needs the full build.
+  `test_speculative_decoding.py` maps to its own two steps). A test file under
+  `tests/models/<model>/experimental/` needs no selectable step: those steps
+  leave it out, and the experimental model-folder steps that run it are not
+  selectable. A test module that other tests import from needs the full build.
 - Any other file, an empty diff, or a selector error runs every step.
 
 Skipped steps still show in the build, with a "Diff-aware selection" skip
@@ -459,7 +498,9 @@ The `CI_DIFF_AWARE_MODE` pipeline variable picks the mode:
 PR builds and `/ci run` builds of the plain PR suite select. Merge-queue,
 post-merge, nightly, release and `run-full-ci` builds, any build with
 `NIGHTLY=1`, and a build that tests another vLLM commit
-(`VLLM_COMMIT_HASH_OVERRIDE`) or a canary wheel always run every step.
+(`VLLM_COMMIT_HASH_OVERRIDE`) or a canary wheel skip no selectable step. The
+experimental model-folder (PR) steps follow `CI_EXPERIMENTAL_MODEL_TESTS` on
+every build (see "Lanes, labels, and scheduling").
 Post-merge and Nightly therefore catch a change whose needed step was
 skipped. The variable is temporary: once the split has run with no misses (no
 skipped step whose change then broke Nightly or post-merge), `on` becomes the
@@ -484,9 +525,18 @@ routed by the rules above instead. Recordings land under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/` and are uploaded as
 build artifacts after the step; a failed upload only warns. `ARTIFACTS_DIR`
 is left alone. A pod without `buildkite-agent` (the prod image), or one where
-the recorder cannot be installed, runs the step unrecorded. Steps that span
-several pods (`kubernetes/run_multihost.sh`) do not go through `run.sh` and
-are not recorded yet.
+the recorder cannot be installed, runs the step unrecorded. For multi-pod
+JobSet steps launched through `kubernetes/run_multihost.sh`, the two-replica
+GPC, P/D disagg, and Ray manifests record in `kubernetes/single_host_engine.sh`
+and `kubernetes/multihost_entry.sh`: each pod writes under
+`diff_aware_recordings/fnrec/<step key>/<parallel job>/<pod>/` (its role
+name, else its short hostname, or `host-<index>` on a Ray slice) so peers do
+not collide on artifact paths, and traps `SIGTERM` so peer pods torn down once
+the head succeeds still upload their recordings. The recorder writes each
+record as it happens, so a torn-down pod's recording keeps everything it ran;
+only its `#end` line, which marks a clean exit, is missing. The other
+multi-pod manifests (`--backend mp` / `mp_multihost_entry.sh`, `k3_1p1d.sh`,
+`disagg_engine.sh`) do not record.
 
 Bootstrap sets the variable on every step of the `tests` and `integration`
 lanes of a Nightly of main: the scheduled `NIGHTLY=1` build and a

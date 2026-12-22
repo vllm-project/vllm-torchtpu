@@ -17,7 +17,9 @@
 # .buildkite/scripts/select_pr_tests.py maps every file a change touches to
 # the steps below it needs, and takes the union over the files. A file no
 # rule matches needs every step, so anything unlisted runs the full build.
-# Steps not listed under `selectable_steps` always run. Docs files
+# Steps not listed under `selectable_steps` run on every build, except the
+# experimental model-folder (PR) steps, which bootstrap.py leaves out when a
+# change touches no experimental model-folder code. Docs files
 # (select_pr_tests.DOCS_RE, the same pattern bootstrap.py's docs-only check
 # uses) need no TPU step either. .buildkite/README.md describes the selector,
 # this file and the CI_DIFF_AWARE_MODE variable that picks the mode.
@@ -60,8 +62,9 @@ cpu_only:
   - .buildkite/pipeline_nightly_image.yml
   # Read only by the CPU typecheck step.
   - .pyrefly-baseline-full.json
-  # The diff-aware recorder: run.sh sources it only when CI_DIFF_AWARE_RECORD
-  # is 1, which no PR step sets.
+  # The diff-aware recorder: run.sh, single_host_engine.sh and
+  # multihost_entry.sh source it only when CI_DIFF_AWARE_RECORD is 1, which no
+  # PR step sets.
   - .buildkite/scripts/diff_aware/
 
 # Integration scripts run by exactly these steps, including through another

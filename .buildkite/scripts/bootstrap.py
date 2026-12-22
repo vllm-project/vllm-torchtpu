@@ -765,7 +765,8 @@ def build_kind(ctx: BuildContext) -> str:
 # The lanes whose steps record which code they run in a Nightly of main
 # (records_diff_aware). Never perf: recording would skew its numbers.
 DIFF_AWARE_RECORD_LANES = frozenset({"tests", "integration"})
-# Set on each of those steps; kubernetes/run.sh records when it is 1.
+# Set on each of those steps; kubernetes/run.sh, single_host_engine.sh and
+# multihost_entry.sh record when it is 1.
 _DIFF_AWARE_RECORD_ENV = "CI_DIFF_AWARE_RECORD"
 
 
@@ -788,6 +789,13 @@ def records_diff_aware(ctx: BuildContext) -> bool:
 # Commit-message, merged-PR, release, and vLLM-pin patterns. Which files count
 # as docs is select_pr_tests.DOCS_RE, which diff-aware selection also reads.
 _SKIP_CI_RE = re.compile(r"\[(skip\sci|ci\sskip)\]")
+# "1" or "0", read at upload by the `if` of the experimental model-folder PR
+# steps; .buildkite/README.md ("Lanes, labels, and scheduling") has the rules.
+EXPERIMENTAL_MODELS_ENV = "CI_EXPERIMENTAL_MODEL_TESTS"
+# The pipeline files that define those steps: a change to them runs the steps.
+_EXPERIMENTAL_MODEL_PIPELINES = frozenset(
+    {".buildkite/pipeline_cpu.yml", ".buildkite/pipeline_tests.yml"}
+)
 _MERGED_PR_RE = re.compile(r"\(#([0-9]+)\)$")
 # Keep in sync with .buildkite/pipeline_verify.yml and
 # .buildkite/scripts/nightly_report.sh.
@@ -813,6 +821,20 @@ def has_skip_ci_marker(message: str) -> bool:
 def only_docs_changed(files: Sequence[str]) -> bool:
     """Return True when `files` is non-empty and every path is non-code/docs."""
     return bool(files) and all(select_pr_tests.is_docs_file(path) for path in files)
+
+
+def touches_experimental_models(files: Sequence[str]) -> bool:
+    """Return True when the experimental model-folder steps should run.
+
+    That is when any of `files` is experimental model-folder code
+    (`select_pr_tests.is_experimental_model_file`) or a pipeline file that
+    defines those steps.
+    """
+    return any(
+        select_pr_tests.is_experimental_model_file(path)
+        or path in _EXPERIMENTAL_MODEL_PIPELINES
+        for path in files
+    )
 
 
 def parse_merged_pr_number(message: str) -> str | None:
@@ -1229,7 +1251,8 @@ def _add_record_env(steps: Sequence[Any]) -> int:
 
     `steps` is the `steps` of `pipeline upload --dry-run --format json`, edited
     in place. Step env, not the pipeline's: it reaches only these steps, and
-    kubernetes/run.sh forwards it into the pod. Returns how many steps.
+    kubernetes/run.sh and run_multihost.sh forward it into the pods. Returns
+    how many steps.
     """
     count = 0
     for step in tpu_generations.own_steps(steps):
@@ -1563,6 +1586,7 @@ def upload_stages(
             for k in (
                 "CI_EXTRAS",
                 "CI_FLEET",
+                EXPERIMENTAL_MODELS_ENV,
                 "JOB_PRIORITY",
                 "NIGHTLY",
                 "HEAVY_PERF",
@@ -1671,7 +1695,7 @@ def _diff_aware_selection(
     builds never do (the queue is the merge gate), and neither does a build
     that tests another vLLM commit or a canary wheel. A `/ci run` build gets no
     changed files from `_changed_files` (so it never takes the docs-only
-    skip); it diffs here, once it is known to select.
+    skip); `run_bootstrap` reads its PR's changes and passes them in.
     """
     if suite is not _PR_SUITES["pr"] or not _may_select(ctx):
         return None
@@ -1686,8 +1710,6 @@ def _diff_aware_selection(
     if mode == "off":
         return None
     split = mode == "split"
-    if ctx.ci_run_tpu:
-        changed_files = _pr_changed_files(ctx, env=env)
     if not changed_files:
         return None
     print("--- :mag: Diff-aware test selection")
@@ -1979,9 +2001,24 @@ def run_bootstrap(
     # 5. Diff-aware test selection (its record, read by every stage's upload,
     # is the build's `diff-aware` meta-data), then env exports (NIGHTLY,
     # HEAVY_PERF, RUN_WHEEL_SMOKE_TEST, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
+    # A /ci build's PR changes are read once, here: for selection and for the
+    # experimental model-folder steps (not for the docs-only skip above).
+    if ctx.is_ci_command and not nightly:
+        changed_files = _pr_changed_files(ctx, env=child_env)
     _diff_aware_selection(ctx, suite, changed_files, env=child_env, repo_root=repo_root)
     if nightly:
         child_env["NIGHTLY"] = "1"
+    # Set on every path, so a value set on the build never reaches the steps.
+    # Unknown changes (empty) run them; the README has the full rules.
+    run_experimental = (
+        nightly or not changed_files or touches_experimental_models(changed_files)
+    )
+    child_env[EXPERIMENTAL_MODELS_ENV] = "1" if run_experimental else "0"
+    if not run_experimental:
+        print(
+            "No experimental model-folder changes; the experimental "
+            "model-folder steps are not uploaded."
+        )
     child_env["HEAVY_PERF"] = "1" if heavy_perf else "0"
     # Read by the `if` of pipeline_build_wheels.yml's smoke test.
     child_env["RUN_WHEEL_SMOKE_TEST"] = (

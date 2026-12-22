@@ -95,8 +95,8 @@ Each rule has:
 
 `get_weight_mapping_manifest()` and `apply_converted_weights()` fail closed on configurations that are not supported for in-place post-PWAL weight sync:
 
-- **Parallelism:** Supports TP, DP, and EP (`ep_size`, `moe_tp_size`). Under EP, DP coordinates are read from `get_dp_group()` so permuted Ray DP labels are handled safely. Raises `NotImplementedError` for:
-  - Pipeline parallelism (`PP > 1`), prefill/decode context parallelism (`PCP > 1`, `DCP > 1`),
+- **Parallelism:** Supports TP, DP, EP (`ep_size`, `moe_tp_size`), and DCP (`DCP > 1`). Under EP, DP coordinates are read from `get_dp_group()` so permuted Ray DP labels are handled safely. Raises `NotImplementedError` for:
+  - Pipeline parallelism (`PP > 1`) and prefill context parallelism (`PCP > 1`),
   - Expert load balancing (`enable_eplb` or `num_redundant_experts > 0`),
   - `TPU_EXPERT_PLACEMENT` or `TPU_MOE_HIERARCHICAL_EP`,
   - DP vocab parallel.

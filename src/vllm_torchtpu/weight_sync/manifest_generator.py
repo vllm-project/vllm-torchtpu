@@ -17,7 +17,7 @@ Walks ``model.named_parameters(remove_duplicate=False)`` and dispatches each
 parameter by its exact owning vLLM/TorchTPU module class (plus 1D head-sharded
 ``A_log``/``dt_bias`` leaf names), resolving HF source keys via
 ``hf_to_vllm_mapper`` and ``packed_modules_mapping``. Fails closed with
-``NotImplementedError`` on unsupported layers, quantization, PP/PCP/DCP > 1,
+``NotImplementedError`` on unsupported layers, quantization, PP/PCP > 1,
 EPLB, LoRA, speculative decoding, DP vocab parallel, custom expert placement,
 active vision/MTP, or unclaimed parameters. No top-level JAX imports (``utils``
 is imported lazily in ``_resolve_parallel`` only when ``parallel_config`` is
@@ -263,10 +263,10 @@ def _check_supported(
     vllm_config: Any = None,
 ) -> None:
     if parallel_config is not None:
+        # DCP does not affect weight sharding for supported layers.
         for attr, label in (
             ("pipeline_parallel_size", "PP"),
             ("prefill_context_parallel_size", "PCP"),
-            ("decode_context_parallel_size", "DCP"),
         ):
             if int(getattr(parallel_config, attr, 1) or 1) > 1:
                 raise NotImplementedError(f"{label} > 1 is not supported.")

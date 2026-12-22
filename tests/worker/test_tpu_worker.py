@@ -26,6 +26,7 @@ from unittest.mock import MagicMock, call, create_autospec, patch
 import pytest
 import torch
 from functorch.compile import make_boxed_func
+from jax.experimental.pallas import tpu as pltpu
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.utils import counters as dynamo_counters
 from vllm.config import ParallelConfig
@@ -33,7 +34,7 @@ from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
-from vllm_torchtpu import patch_registry, utils
+from vllm_torchtpu import patch_registry, tpu_info, utils
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
@@ -136,6 +137,14 @@ def test_reconcile_tpu_visible_device_paths_clears_when_override_set(
     assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
 
 
+def _unset_init_device_env(monkeypatch):
+    """Unset what init_device reads and writes in os.environ, and have
+    monkeypatch restore each variable after the test."""
+    for key in _INIT_DEVICE_ENV_KEYS + ("VLLM_TPU_DEVICE_ORDER",):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+        monkeypatch.delenv(key)
+
+
 @contextmanager
 def _init_device_patches():
     """Lets TPUWorker.init_device run on the CPU; yields the mocked
@@ -171,6 +180,24 @@ def _init_device_patches():
         yield init_distributed_environment
 
 
+def _init_device(pc, *, rank=0, local_rank=0):
+    """Run TPUWorker.init_device for `pc` with the distributed setup and the
+    model runner stubbed out."""
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.vllm_config = MagicMock()
+    worker.parallel_config = pc
+    worker.rank = rank
+    worker.local_rank = local_rank
+    worker.distributed_init_method = "tcp://127.0.0.1:29500"
+    worker.devices = [torch.device("cpu")]
+    worker.is_driver_worker = True
+    # Newer vLLM-TorchTPU builds the runner via `model_runner_cls`; stub both.
+    worker.model_runner_cls = MagicMock()
+
+    with _init_device_patches():
+        worker.init_device()
+
+
 @pytest.mark.parametrize(
     "case,device_paths,expect_cleared",
     [
@@ -187,12 +214,7 @@ def test_init_device_reconciles_tpu_visible_device_paths_per_branch(
     monkeypatch, case, device_paths, expect_cleared
 ):
     """Verify init_device passes binding.slice_local_world_size to reconciliation."""
-    for key in _INIT_DEVICE_ENV_KEYS + (
-        "VLLM_TPU_DEVICE_ORDER",
-        "DEBUG_TPU_LOCAL_RANK_OFFSET",
-    ):
-        monkeypatch.setenv(key, os.environ.get(key, ""))
-        monkeypatch.delenv(key)
+    _unset_init_device_env(monkeypatch)
 
     monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", device_paths)
 
@@ -244,19 +266,7 @@ def test_init_device_reconciles_tpu_visible_device_paths_per_branch(
     else:
         raise AssertionError(f"Unhandled case {case}")
 
-    worker = TPUWorker.__new__(TPUWorker)
-    worker.vllm_config = MagicMock()
-    worker.parallel_config = pc
-    worker.rank = 0
-    worker.local_rank = 0
-    worker.distributed_init_method = "tcp://127.0.0.1:29500"
-    worker.devices = [torch.device("cpu")]
-    worker.is_driver_worker = True
-    # Newer vLLM-TorchTPU builds the runner via `model_runner_cls`; stub both.
-    worker.model_runner_cls = MagicMock()
-
-    with _init_device_patches():
-        worker.init_device()
+    _init_device(pc)
 
     if expect_cleared:
         assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
@@ -323,6 +333,149 @@ def test_init_device_brings_a_worker_of_a_later_slice_up_in_its_slices_world(
     init_distributed_environment.assert_not_called()
     # vLLM's groups span the slice's stages, not the whole pipeline's.
     assert ensure_initialized.call_args.kwargs["pipeline_model_parallel_size"] == 2
+
+
+@pytest.mark.parametrize(("local_rank", "chip"), [(0, 7), (1, 5), (2, 6), (3, 4)])
+def test_init_device_pins_a_dense_dp_replica_to_its_pci_ordered_chip(
+    monkeypatch, local_rank, chip
+):
+    """DP2 x TP4 without EP on the 8-chip v6e host: the second replica's ranks
+    take the second tray's chips in PCI address order, not chips 4..7."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 0, 7, 5, 6, 4)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    pc = ParallelConfig(
+        tensor_parallel_size=4,
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        enable_expert_parallel=False,
+        numa_bind=False,
+    )
+    pc.data_parallel_index = 1
+    monkeypatch.setenv("TORCH_TPU_DP_MASTER_PORT", "29600")
+    monkeypatch.setenv(
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        ",".join(f"localhost:{8070 + i}" for i in range(8)),
+    )
+
+    _init_device(pc, rank=local_rank, local_rank=local_rank)
+
+    assert os.environ["TPU_VISIBLE_CHIPS"] == str(chip)
+    assert os.environ["TPU_VISIBLE_DEVICES"] == str(chip)
+
+
+# A chip order seen on a ct6e-standard-8t (2x4) pod, with libtpu's chip 0 on
+# the second tray. TP4 at TPU_LOCAL_RANK_OFFSET=4 takes chips 4, 5, 0 and 7
+# there.
+_V6E_8T_CHIP_0_ON_TRAY_1_ORDER = (2, 1, 3, 6, 4, 5, 0, 7)
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "local_rank", "offset", "chip"),
+    [
+        (1, 0, None, 2),
+        (1, 0, 2, 3),
+        (1, 0, 6, 0),
+        # A worker past rank 0: positions 5 and 6 are chips 5 and 0.
+        (2, 1, 5, 0),
+    ],
+)
+def test_init_device_pins_an_engine_to_its_pci_ordered_chip(
+    monkeypatch, tp_size, local_rank, offset, chip
+):
+    """An engine on part of the 8-chip v6e host, at position 0 or at the one
+    DEBUG_TPU_LOCAL_RANK_OFFSET gives it: each worker takes the chip at its
+    position of the PCI address order, a one-chip engine as one of several
+    chips, so two servers at different positions share no chip."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_CHIP_0_ON_TRAY_1_ORDER
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    if offset is not None:
+        monkeypatch.setenv("DEBUG_TPU_LOCAL_RANK_OFFSET", str(offset))
+
+    _init_device(
+        ParallelConfig(tensor_parallel_size=tp_size, numa_bind=False),
+        rank=local_rank,
+        local_rank=local_rank,
+    )
+
+    assert os.environ["LOCAL_RANK"] == str(local_rank + (offset or 0))
+    assert os.environ["TPU_VISIBLE_CHIPS"] == str(chip)
+    assert os.environ["TPU_VISIBLE_DEVICES"] == str(chip)
+
+
+def test_init_device_leaves_the_chip_to_a_set_device_order(monkeypatch):
+    """VLLM_TPU_DEVICE_ORDER is used as given: init_device names no chip."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_CHIP_0_ON_TRAY_1_ORDER
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    monkeypatch.setenv("VLLM_TPU_DEVICE_ORDER", "0,1,2,3,4,5,6,7")
+    monkeypatch.setenv("DEBUG_TPU_LOCAL_RANK_OFFSET", "2")
+
+    _init_device(ParallelConfig(tensor_parallel_size=1, numa_bind=False))
+
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert "TPU_VISIBLE_DEVICES" not in os.environ
+
+
+@pytest.mark.parametrize("name", ["TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES"])
+@pytest.mark.parametrize("offset", [None, 2])
+def test_init_device_keeps_the_chip_a_one_rank_engine_was_started_with(
+    monkeypatch, name, offset
+):
+    """A TP1 server started with its chip named, as a user does to put several
+    one-chip servers on a host: init_device leaves that chip as it is, at any
+    DEBUG_TPU_LOCAL_RANK_OFFSET, rather than move the server to the chip at
+    its position of the PCI address order, where two such servers would
+    meet."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_CHIP_0_ON_TRAY_1_ORDER
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    monkeypatch.setenv(name, "5")
+    if offset is not None:
+        monkeypatch.setenv("DEBUG_TPU_LOCAL_RANK_OFFSET", str(offset))
+
+    _init_device(ParallelConfig(tensor_parallel_size=1, numa_bind=False))
+
+    chip_env = {
+        chip_name: os.environ.get(chip_name)
+        for chip_name in ("TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES")
+    }
+    assert chip_env == {
+        "TPU_VISIBLE_CHIPS": None,
+        "TPU_VISIBLE_DEVICES": None,
+        name: "5",
+    }
+
+
+def test_init_device_keeps_the_chip_the_spawn_named_for_an_ep_dp_worker(monkeypatch):
+    """Expert-parallel DP: the spawn wrapper names the worker's chip before
+    torch_tpu is imported, and init_device leaves it as it is."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "5")
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "5")
+    pc = ParallelConfig(
+        tensor_parallel_size=2,
+        data_parallel_size=4,
+        data_parallel_size_local=4,
+        enable_expert_parallel=True,
+        numa_bind=False,
+    )
+    pc.data_parallel_index = 1
+    monkeypatch.setenv("TORCH_TPU_DP_MASTER_PORT", "29600")
+
+    _init_device(pc)
+
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "5"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "5"
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
@@ -2336,7 +2489,6 @@ class TestRaidenRLWeightSync:
         [
             ("parallel", "pipeline_parallel_size", 2, "PP"),
             ("parallel", "prefill_context_parallel_size", 2, "PCP"),
-            ("parallel", "decode_context_parallel_size", 2, "DCP"),
             ("vllm", "lora_config", SimpleNamespace(max_loras=1), "LoRA"),
             (
                 "vllm",
