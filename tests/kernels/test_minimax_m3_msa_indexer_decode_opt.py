@@ -136,7 +136,20 @@ def test_decode_opt_parse(monkeypatch):
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "ds+spread+pages256+even")
     o = msa_indexer.decode_opt()
     assert (o.dyn_slot, o.spread, o.pages, o.even_counts) == (True, True, 256, True)
-    for bad in ("tail5", "pages192"):
+    monkeypatch.setenv(
+        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "pages128+pages256@64+pages256@16"
+    )
+    o = msa_indexer.decode_opt()
+    widths = (o.pages, o.pages_for(64), o.pages_for(16), o.pages_for(48))
+    assert widths == (128, 256, 256, 128)
+    for bad in (
+        "tail5",
+        "pages192",
+        "pages192@64",
+        "pages256@x",
+        "pages256@64@1",
+        "pages256@0",
+    ):
         monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", bad)
         with pytest.raises(ValueError):
             msa_indexer.decode_opt()

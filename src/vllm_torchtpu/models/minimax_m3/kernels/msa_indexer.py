@@ -340,6 +340,14 @@ class DecodeOpt(NamedTuple):
     # Pages per grid step of the decode tiles (0: the caller's), where it
     # divides the block-table row (the score width stays the same).
     pages: int = 0
+    # "pages<N>@<R>": `pages` for plans of exactly R query rows only, as
+    # ((R, N), ...); other plans keep `pages`. R is the row count `class_plan`
+    # sees: tokens x the index heads folded into the queries (the c32 split
+    # plan folds its 4 lanes' heads: a T64 step is R = 256).
+    pages_at: tuple = ()
+
+    def pages_for(self, num_tokens: int) -> int:
+        return dict(self.pages_at).get(num_tokens, self.pages)
 
 
 _DECODE_OPT_LOGGED = False
@@ -532,6 +540,14 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(spread=True)
         elif item.startswith("pages") and item[5:] in ("128", "256", "512"):
             opt = opt._replace(pages=int(item[5:]))
+        elif (
+            item.startswith("pages")
+            and item[5:].partition("@")[0] in ("128", "256", "512")
+            and item.partition("@")[2].isdigit()
+            and int(item.partition("@")[2]) > 0
+        ):
+            n, _, rows = item[5:].partition("@")
+            opt = opt._replace(pages_at=opt.pages_at + ((int(rows), int(n)),))
         elif item in ("tm", "tm8"):
             opt = opt._replace(token_scores=16 if item == "tm" else 8)
         elif item.startswith("tail") and item[4:] in ("4", "8", "16"):
@@ -547,7 +563,7 @@ def decode_opt() -> DecodeOpt:
         logger.info(
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
-            "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s.",
+            "defer=%s lanes=%s ds=%s spread=%s pages=%d (by query rows %s) even=%s.",
             spec,
             opt.issue,
             opt.slots,
@@ -562,6 +578,7 @@ def decode_opt() -> DecodeOpt:
             opt.dyn_slot,
             opt.spread,
             opt.pages,
+            dict(opt.pages_at),
             opt.even_counts,
         )
     return opt
@@ -2835,7 +2852,7 @@ def class_plan(
         and _scores_transposed(tile, index_cache.shape[1], index_cache.dtype)
     ):
         # The decode tiles' own group width (`DecodeOpt.pages`).
-        wide = decode_opt().pages
+        wide = decode_opt().pages_for(num_tokens)
         if wide and pages_per_seq % wide == 0:
             small_pages_per_step = wide
         elif wide:

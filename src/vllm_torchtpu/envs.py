@@ -1860,7 +1860,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pages per MXU row (contraction 4 x 128) instead of two. "issue" and
     # "slots" are bit-identical; "quad" rounds the queries to fp8 (scores keep
     # their order up to that rounding). Further bit-identical items are listed
-    # with `msa_indexer.DecodeOpt` (e.g. "ds", "spread", "pages<N>", "even").
+    # with `msa_indexer.DecodeOpt` (e.g. "ds", "spread", "pages<N>", "even";
+    # "pages<N>@<R>" for plans of R query rows only).
     # Empty = off.
     "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": env_str(
         "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", ""
