@@ -311,8 +311,8 @@ def test_dcp_pass_tiles(scope):
 def test_only_cache_only_scope_skips_new_kv(scope):
     """CACHE_ONLY calls get no new tokens (the wrapper passes zero per
     sequence), so their steps skip the new-token fetch and writeback, and the
-    stitch while the V mask zeroes the lanes past the cache; every other scope
-    keeps them."""
+    stitch and the KV window zero-init while the V mask zeroes the lanes past
+    the cache; every other scope keeps them."""
     serve_cfg = configs.ServingConfigs(
         num_seqs=16,
         page_size=128,
@@ -338,7 +338,9 @@ def test_only_cache_only_scope_skips_new_kv(scope):
     cache_only = scope == configs.AttentionScope.CACHE_ONLY
     assert cfgs.reads_new_kv == (not cache_only)
     assert cfgs.stitches_new_kv == (not cache_only)
+    assert cfgs.zeroes_kv_window == (not cache_only)
     unmasked = dataclasses.replace(
         cfgs, serve=dataclasses.replace(serve_cfg, mask_invalid_v=False)
     )
     assert unmasked.stitches_new_kv
+    assert unmasked.zeroes_kv_window

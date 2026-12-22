@@ -347,6 +347,15 @@ class RpaConfigs:
         return self.reads_new_kv or not self.serve.mask_invalid_v
 
     @property
+    def zeroes_kv_window(self) -> bool:
+        """Whether the kernel zeroes its KV window at entry, so window entries a
+        step did not fetch hold no NaN. A CACHE_ONLY call writes nothing back,
+        and with mask_invalid_v every such entry is selected out: its scores by
+        the QK mask (keys at or past the cache end), its V by the valid mask:
+        the same condition as the stitch's."""
+        return self.stitches_new_kv
+
+    @property
     def bkv_p_cache(self) -> int:
         if self.mode == RpaCase.PREFILL:
             return 0

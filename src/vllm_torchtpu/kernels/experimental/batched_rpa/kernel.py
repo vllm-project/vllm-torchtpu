@@ -983,19 +983,26 @@ def rpa_kernel(
                 # not hold if a row of rhs has NaNs. To avoid this, we initialize
                 # scratch memory with finite values. Even if the scratch memory
                 # is storing kv cache from previous step, as long as the data is
-                # not NaNs, there will be no numeric concerns.
+                # not NaNs, there will be no numeric concerns. Calls that
+                # select out every unfetched entry skip it
+                # (`RpaConfigs.zeroes_kv_window`).
                 scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
 
                 num_lanes = pltpu.get_tpu_info().num_lanes
-                q_ref_flat = q_alloc.window_ref.bitcast(jnp.uint32).reshape(
-                    -1, num_lanes
-                )
-                kv_ref_flat = kv_cache_alloc.window_ref.bitcast(jnp.uint32).reshape(
-                    -1, num_lanes
-                )
+                zeroed = [
+                    scratches[1],
+                    scratches[2],
+                    q_alloc.window_ref.bitcast(jnp.uint32).reshape(-1, num_lanes),
+                ]
+                if cfgs.zeroes_kv_window:
+                    zeroed.append(
+                        kv_cache_alloc.window_ref.bitcast(jnp.uint32).reshape(
+                            -1, num_lanes
+                        )
+                    )
 
                 # Explicitly zero out scratches and Q/KV buffers.
-                for ref in (scratches[1], scratches[2], q_ref_flat, kv_ref_flat):
+                for ref in zeroed:
                     ref[...] = jnp.zeros_like(ref)
 
             def execute_schedule_chunk(start_step, num_steps):
