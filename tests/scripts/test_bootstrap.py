@@ -3065,8 +3065,9 @@ class TestBootstrapUnits(unittest.TestCase):
                 "BUILDKITE_BRANCH": "main",
             }
         )
+        self.assertIn("perf:v7x", [u[0] for u in nightly.uploads])
+        self.assertNotIn("perf:v7x", [u[0] for u in functional.uploads])
         for fx in (nightly, functional):
-            self.assertIn("perf:v7x", [u[0] for u in fx.uploads])
             self.assertIn(
                 "Diff-aware recording on for lanes: integration, tests", fx.stdout
             )
@@ -3245,7 +3246,8 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("unit_tests_general_pr", skipped["tests"])
         self.assertNotIn("integration_qwen35_apc_correctness", skipped["integration"])
         self.assertIn(
-            "integration_k3_pruned75_apc_offload_correctness", skipped["integration"]
+            "integration_qwen35_pcp4_2tp2dp_disagg_correctness",
+            skipped["integration"],
         )
         # Concurrency capping still applies, including to the steps that run
         # (the integration lane, where the script's step is not skipped).
@@ -3740,17 +3742,22 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertTrue(
             functional.annotations[0][2].startswith(
-                "CI suite: functional [NIGHTLY=1] [no heavy perf]: "
+                "CI suite: functional [NIGHTLY=1]: "
             )
         )
         self.assertEqual(
             {tag.split(":")[0] for tag, _, _ in functional.uploads},
-            {"build", "cpu", "build_wheels", "tests", "integration", "perf", "verify"},
+            {"build", "cpu", "build_wheels", "tests", "integration", "verify"},
         )
         for _, content, _ in functional.uploads:
             self.assertNotIn('build.env("NIGHTLY")', content)
-        self.assertFalse(heavy(functional))
-        self.assertEqual(functional.uploads[-1][2]["HEAVY_PERF"], "0")
+        # Even with HEAVY_PERF=1 in the env, functional never uploads perf.
+        functional_env_heavy = self._run_bootstrap(
+            {"CI_SUITE": "functional", "HEAVY_PERF": "1"}
+        )
+        self.assertNotIn(
+            "perf", {tag.split(":")[0] for tag, _, _ in functional_env_heavy.uploads}
+        )
 
         performance = self._run_bootstrap({"CI_SUITE": "performance"})
         self.assertTrue(
@@ -3770,7 +3777,6 @@ class TestBootstrapUnits(unittest.TestCase):
             # decides.
             ({"CI_SUITE": "perf", "HEAVY_PERF": "1"}, False),
             ({"NIGHTLY": "1", "HEAVY_PERF": "0"}, True),
-            ({"CI_SUITE": "functional", "HEAVY_PERF": "1"}, False),
         ):
             with self.subTest(env=env):
                 self.assertEqual(heavy(self._run_bootstrap(env)), expected)
@@ -3825,13 +3831,13 @@ class TestBootstrapUnits(unittest.TestCase):
         for selector, lanes in (
             (
                 {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional"},
-                {"build", "tests", "perf", "verify"},
+                {"build", "tests", "integration", "verify"},
             ),
             (
                 {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance"},
                 {"build", "perf"},
             ),
-            ({"CI_SUITE": "functional"}, {"build", "tests", "perf", "verify"}),
+            ({"CI_SUITE": "functional"}, {"build", "tests", "integration", "verify"}),
             ({"CI_SUITE": "performance"}, {"build", "perf"}),
         ):
             for message in ("docs: tweak", "docs: tweak [skip ci]"):
@@ -3847,6 +3853,8 @@ class TestBootstrapUnits(unittest.TestCase):
                     )
                     uploaded = {tag.split(":")[0] for tag, _, _ in run.uploads}
                     self.assertLessEqual(lanes, uploaded)
+                    if "perf" not in lanes:
+                        self.assertNotIn("perf", uploaded)
 
     def test_pipeline_yaml_validation_and_nightly_report_keys(self) -> None:
         bp = self.bp
@@ -4422,6 +4430,38 @@ class TestBootstrapUnits(unittest.TestCase):
                                 (tag, step.get("key")),
                             )
                             checked_split_steps.add(step["key"])
+        cpu_prefixes = [
+            config.get("location-prefix")
+            for step in uploaded["cpu"]
+            for plugin in step.get("plugins", [])
+            if isinstance(plugin, dict)
+            for name, config in plugin.items()
+            if name.partition("#")[0] in tests_plugin_names
+        ]
+        self.assertTrue(cpu_prefixes)
+        for prefix in cpu_prefixes:
+            self.assertIsInstance(prefix, str)
+            self.assertTrue(prefix.endswith("/"), prefix)
+        self.assertEqual(len(cpu_prefixes), len(set(cpu_prefixes)), cpu_prefixes)
+        cpu_by_key = {s["key"]: s for s in uploaded["cpu"] if "key" in s}
+        self.assertEqual(cpu_by_key["unit_tests_cpu_pr"].get("parallelism"), 12)
+        # PR and nightly CPU steps must collect the exact same file set so an
+        # edit to one pattern cannot silently drop tests from PR builds.
+        cpu_patterns: dict[str, tuple[str | None, str | None]] = {}
+        for key in ("unit_tests_cpu_pr", "unit_tests_cpu_nightly"):
+            for plugin in cpu_by_key[key].get("plugins", []):
+                if not isinstance(plugin, dict):
+                    continue
+                for name, config in plugin.items():
+                    if name.partition("#")[0] in tests_plugin_names:
+                        cpu_patterns[key] = (
+                            config.get("test-file-pattern"),
+                            config.get("test-file-exclude-pattern"),
+                        )
+        self.assertEqual(
+            cpu_patterns["unit_tests_cpu_pr"],
+            cpu_patterns["unit_tests_cpu_nightly"],
+        )
         self.assertTrue(
             {"unit_tests_cpu_pr", "unit_tests_cpu_nightly"}.issubset(
                 checked_split_steps
@@ -4429,10 +4469,15 @@ class TestBootstrapUnits(unittest.TestCase):
             checked_split_steps,
         )
         for gen in gens.TPU_GENERATION_FILES[".buildkite/pipeline_tests.yml"]:
-            self.assertIn(
-                f"{gen.key_prefix}unit_tests_multichip_pr",
-                checked_split_steps,
-            )
+            for key in (
+                "unit_tests_multichip_pr",
+                "unit_tests_multichip_nightly",
+                "unit_tests_spec_decode_multichip_nightly",
+            ):
+                self.assertIn(
+                    f"{gen.key_prefix}{key}",
+                    checked_split_steps,
+                )
 
     def test_resolve_image_marker_prefix_and_metadata(self) -> None:
         bp = self.bp

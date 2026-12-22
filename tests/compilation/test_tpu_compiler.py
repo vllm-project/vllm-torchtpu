@@ -1418,22 +1418,27 @@ class TestTpuCompilerCache:
     ):
         import threading
 
+        import torch
+
         from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
         )
         result = {}
+        # Pre-trace on the main thread: torch.fx.symbolic_trace is not thread-safe.
+        graph_a = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+        graph_b = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
 
         def waiter():
             with wait_for_peer_artifact(30.0):
-                result["fn"], _ = compile(b)
+                result["fn"], _ = compile(b, graph_b)
 
         thread = threading.Thread(target=waiter)
         thread.start()
         thread.join(0.2)
         assert thread.is_alive()
-        compile(a)
+        compile(a, graph_a)
         thread.join(30.0)
 
         assert not thread.is_alive()
@@ -1679,12 +1684,18 @@ class TestTpuCompilerCache:
         compile(a, _trace_all_reduce_graph("1"))
         results = {}
 
-        def waiter(compiler):
+        # Pre-trace on the main thread: torch.fx.symbolic_trace mutates a
+        # process-global CURRENT_PATCHER and is not thread-safe.
+        waiter_graphs = [(r, _trace_all_reduce_graph("7")) for r in (b, c)]
+
+        def waiter(compiler, graph):
             with wait_for_peer_artifact(30.0, run_id="test_run"):
-                results[compiler.rank] = compile(compiler, _trace_all_reduce_graph("7"))
+                results[compiler.rank] = compile(compiler, graph)
 
         start = time.monotonic()
-        threads = [threading.Thread(target=waiter, args=(r,)) for r in (b, c)]
+        threads = [
+            threading.Thread(target=waiter, args=(r, g)) for r, g in waiter_graphs
+        ]
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -1746,12 +1757,17 @@ class TestTpuCompilerCache:
         compile(a, _trace_all_reduce_graph("1"))
         assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
 
-        def waiter(compiler):
+        # Pre-trace on the main thread: torch.fx.symbolic_trace is not thread-safe.
+        waiter_graphs = [(r, _trace_all_reduce_graph("7")) for r in (b, c)]
+
+        def waiter(compiler, graph):
             with wait_for_peer_artifact(30.0, run_id="test_run"):
-                compile(compiler, _trace_all_reduce_graph("7"))
+                compile(compiler, graph)
 
         start = time.monotonic()
-        threads = [threading.Thread(target=waiter, args=(r,)) for r in (b, c)]
+        threads = [
+            threading.Thread(target=waiter, args=(r, g)) for r, g in waiter_graphs
+        ]
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -1787,12 +1803,17 @@ class TestTpuCompilerCache:
 
         results = {}
 
-        def waiter(compiler):
+        # Pre-trace on the main thread: torch.fx.symbolic_trace is not thread-safe.
+        waiter_graphs = [(r, _trace_all_reduce_graph("7")) for r in (b, c)]
+
+        def waiter(compiler, graph):
             with wait_for_peer_artifact(30.0, run_id="new_run"):
-                results[compiler.rank] = compile(compiler, _trace_all_reduce_graph("7"))
+                results[compiler.rank] = compile(compiler, graph)
 
         start = time.monotonic()
-        threads = [threading.Thread(target=waiter, args=(r,)) for r in (b, c)]
+        threads = [
+            threading.Thread(target=waiter, args=(r, g)) for r, g in waiter_graphs
+        ]
         for thread in threads:
             thread.start()
         for thread in threads:

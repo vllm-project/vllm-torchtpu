@@ -201,8 +201,8 @@
 /tests/models/qwen4_exp/alibaba/ @HandsomeHow @zwzmzd @acczz @zhubin086 @enkidu-214
 
 # Models: Reflection Beam
-/src/vllm_torchtpu/models/beam/ @foxxyanya @HazyRaven
-/tests/models/beam/ @foxxyanya @HazyRaven
+/src/vllm_torchtpu/models/beam/ @foxxyanya @HazyRaven @Nanfang-Li
+/tests/models/beam/ @foxxyanya @HazyRaven @Nanfang-Li
 
 # Models: Muse Spark
 /src/vllm_torchtpu/models/muse_spark/ @majunze2001 @Nanfang-Li @yiw-wang

@@ -71,7 +71,7 @@ steps:
         # Dedicated location-prefix keeps CPU PR timings isolated in tpu-ci, and
         # split-by-example + PYTEST_ADDOPTS lets bktec split slow CPU files
         # cleanly across shards without including deselected TPU/nightly tests.
-        parallelism: 8
+        parallelism: 12
         env:
           <<: *cpu_env
           PYTEST_ADDOPTS: "-m 'not tpu_test and not multichip and not nightly'"

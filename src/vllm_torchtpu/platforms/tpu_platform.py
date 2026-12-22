@@ -1227,6 +1227,7 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
+        _validate_routing_moe_gmm_vmem_fraction(vllm_config)
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
         # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
@@ -1305,9 +1306,9 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if (
-            vllm_config.model_config is not None
-            and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
+        if vllm_config.model_config is not None and any(
+            arch in vllm_config.model_config.architectures
+            for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
         ):
             supported = ["BLHNC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
@@ -2210,6 +2211,30 @@ def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
             "(only Qwen4Exp and TPU_USE_ROUTING_MOE use it).",
             model_type,
         )
+
+
+def _validate_routing_moe_gmm_vmem_fraction(vllm_config: VllmConfig) -> None:
+    """Rejects a bad `tpu_routing_moe_gmm_vmem_fraction` before the weights
+    load, and warns when nothing will read it.
+
+    Only TPU_USE_ROUTING_MOE layers read it; Qwen4Exp builds its own plan.
+    """
+    if additional_config_flags.routing_moe_gmm_vmem_fraction(vllm_config) is None:
+        return
+    key = additional_config_sections.ROUTING_MOE_GMM_VMEM_FRACTION_KEY
+    model_config = vllm_config.model_config
+    model_type = (
+        None if model_config is None else model_config.hf_text_config.model_type
+    )
+    if model_type in _QWEN4_EXP_TEXT_MODEL_TYPES:
+        logger.warning_once(
+            "%s has no effect on model_type=%s: Qwen4Exp's routing MoE layers "
+            "don't read it.",
+            key,
+            model_type,
+        )
+    elif not envs.TPU_USE_ROUTING_MOE:
+        logger.warning_once("%s has no effect without TPU_USE_ROUTING_MOE=1.", key)
 
 
 def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:

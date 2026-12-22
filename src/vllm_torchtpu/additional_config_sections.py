@@ -83,6 +83,14 @@ RAIDEN_RL_BIND_IP_KEY = "tpu_raiden_rl_bind_ip"
 RAIDEN_RL_PARALLELISM_KEY = "tpu_raiden_rl_parallelism"
 # weight_sync/raiden_worker_sync.py: an RL Raiden weight-sync default
 RAIDEN_RL_VERIFY_WEIGHTS_KEY = "tpu_raiden_rl_verify_weights"
+# Fraction of the VMEM limit, in (0, 1], that the routing_gmm tile plan of
+# `TPU_USE_ROUTING_MOE=1` layers may use (tokamax
+# `RoutingGmmPlan.vmem_usage_fraction`). Unset keeps tokamax's default (0.9).
+# Lower it (0.8, say) when routing_gmm fails to compile with a VMEM
+# out-of-memory error. Qwen4Exp's routing MoE layers don't read it. Read with
+# additional_config_flags.routing_moe_gmm_vmem_fraction by
+# platforms/tpu_platform.py and layers/adapter/routing_moe.py.
+ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
 # moe_reference_parity.py
 SILU_BF16_KEY = "tpu_moe_silu_bf16"
 # layers/adapter/attention.py
@@ -123,6 +131,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        ROUTING_MOE_GMM_VMEM_FRACTION_KEY,
         SILU_BF16_KEY,
         SPARSE_MLA_SC_GATHER_RING_KEY,
         TOPK_WEIGHTS_FLOAT32_KEY,
