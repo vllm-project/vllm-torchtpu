@@ -848,6 +848,7 @@ def run_jax_gdn_attention_pooled_local(
     pool_block_tokens: int,
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
+    conv_weight_transposed: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -886,8 +887,55 @@ def run_jax_gdn_attention_pooled_local(
         num_spec_tokens=num_spec_tokens,
         prefill_ckpt_offsets=prefill_ckpt_offsets,
         prefill_ckpt_indices=prefill_ckpt_indices,
+        conv_weight_transposed=conv_weight_transposed,
     )
     return pool.reshape(pool_shape), output
+
+
+def _pooled_sequence_operands(
+    state_indices: jnp.ndarray,
+    slot_read_offsets: jnp.ndarray | None,
+    ckpt_indices: jnp.ndarray | None,
+    prefill_ckpt_offsets: jnp.ndarray | None,
+    prefill_ckpt_indices: jnp.ndarray | None,
+) -> tuple[tuple, tuple]:
+    """The optional per-sequence operands of the pooled GDN call and their
+    (replicated) specs; they follow seq_lens positionally."""
+    extra_args: tuple = ()
+    in_specs: tuple = ()
+    if slot_read_offsets is not None:
+        # `slot_read_offsets` is the per-slot offset buffer indexed by manager
+        # block id: `slot_read_offsets[block]` holds `num_accepted - 1` for
+        # the request whose state block is `block`. Index it by
+        # `state_indices` (each sequence's state block) to get the
+        # per-sequence read offsets the kernel expects (shape (num_seqs,));
+        # it then reads each request's initial state from checkpoint
+        # `read_offsets[s]` of block `state_indices[s]`. Both operands are
+        # replicated, so gather here, outside the shard_map (mirrors
+        # run_jax_gdn_attention).
+        extra_args = extra_args + (slot_read_offsets[state_indices],)
+        in_specs = in_specs + (P(None),)
+    if ckpt_indices is not None:
+        # `(num_seqs, num_spec_tokens + 1)` block id per checkpoint. Already
+        # per-sequence (row s names sequence s's checkpoint blocks), so it
+        # needs no gather by state_indices.
+        assert slot_read_offsets is not None, (
+            "ckpt_indices selects a checkpoint per sequence, which needs "
+            "slot_read_offsets to say which one"
+        )
+        extra_args = extra_args + (ckpt_indices,)
+        in_specs = in_specs + (P(None, None),)
+    if prefill_ckpt_offsets is not None:
+        assert prefill_ckpt_indices is not None
+        # Pad absent spec-decode operands with None to preserve positional order
+        # in run_jax_gdn_attention_pooled_local.
+        while len(extra_args) < 2:
+            extra_args = extra_args + (None,)
+            in_specs = in_specs + (None,)
+        extra_args = extra_args + (prefill_ckpt_offsets, prefill_ckpt_indices)
+        in_specs = in_specs + (P(None), P(None))
+
+    return extra_args, in_specs
 
 
 def run_jax_gdn_attention_pooled(
@@ -974,41 +1022,14 @@ def run_jax_gdn_attention_pooled(
         P(None),  # distribution
         P(None),  # seq_lens
     )
-    # Optional per-sequence operands follow seq_lens positionally, replicated
-    # like the other per-sequence inputs.
-    extra_args: tuple = ()
-    if slot_read_offsets is not None:
-        # `slot_read_offsets` is the per-slot offset buffer indexed by manager
-        # block id: `slot_read_offsets[block]` holds `num_accepted - 1` for
-        # the request whose state block is `block`. Index it by
-        # `state_indices` (each sequence's state block) to get the
-        # per-sequence read offsets the kernel expects (shape (num_seqs,));
-        # it then reads each request's initial state from checkpoint
-        # `read_offsets[s]` of block `state_indices[s]`. Both operands are
-        # replicated, so gather here, outside the shard_map (mirrors
-        # run_jax_gdn_attention).
-        extra_args = extra_args + (slot_read_offsets[state_indices],)
-        in_specs = in_specs + (P(None),)
-    if ckpt_indices is not None:
-        # `(num_seqs, num_spec_tokens + 1)` block id per checkpoint. Already
-        # per-sequence (row s names sequence s's checkpoint blocks), so it
-        # needs no gather by state_indices.
-        assert slot_read_offsets is not None, (
-            "ckpt_indices selects a checkpoint per sequence, which needs "
-            "slot_read_offsets to say which one"
-        )
-        extra_args = extra_args + (ckpt_indices,)
-        in_specs = in_specs + (P(None, None),)
-    if prefill_ckpt_offsets is not None:
-        assert prefill_ckpt_indices is not None
-        # Pad absent spec-decode operands with None to preserve positional order
-        # in run_jax_gdn_attention_pooled_local.
-        while len(extra_args) < 2:
-            extra_args = extra_args + (None,)
-            in_specs = in_specs + (None,)
-        extra_args = extra_args + (prefill_ckpt_offsets, prefill_ckpt_indices)
-        in_specs = in_specs + (P(None), P(None))
-
+    extra_args, extra_specs = _pooled_sequence_operands(
+        state_indices,
+        slot_read_offsets,
+        ckpt_indices,
+        prefill_ckpt_offsets,
+        prefill_ckpt_indices,
+    )
+    in_specs = in_specs + extra_specs
     out_specs = (
         pool_spec,  # new_recurrent_state (attention-shaped pool)
         P(None, "model"),  # output
@@ -1052,6 +1073,193 @@ def run_jax_gdn_attention_pooled(
     )
 
     return outputs
+
+
+def gated_rms_norm_silu(
+    x: jnp.ndarray, z: jnp.ndarray, weight: jnp.ndarray, eps: float
+) -> jnp.ndarray:
+    """vLLM's RMSNormGated (norm_before_gate, silu gate) over the last axis,
+    with the op sequence torch_tpu lowers its forward_static to, so the result
+    matches it bit for bit."""
+    out_dtype = x.dtype
+    x = x.astype(jnp.float32)
+    variance = jnp.sum(x * x, axis=-1, keepdims=True) * jnp.float32(1 / x.shape[-1])
+    out = x * jax.lax.rsqrt(variance + jnp.float32(eps))
+    out = out * weight.astype(jnp.float32)
+    z = z.astype(jnp.float32)
+    out = out * (z / (jnp.float32(1) + jnp.exp(-z)))
+    return out.astype(out_dtype)
+
+
+def run_jax_gdn_block_pooled_local(
+    mixed_qkvzba: jnp.ndarray,
+    recurrent_state: jnp.ndarray,
+    conv_weight_t: jnp.ndarray,
+    conv_bias: jnp.ndarray | None,
+    A_log: jnp.ndarray,
+    dt_bias: jnp.ndarray,
+    norm_weight: jnp.ndarray,
+    query_start_loc: jnp.ndarray,
+    state_indices: jnp.ndarray,
+    distribution: jnp.ndarray,
+    seq_lens: jnp.ndarray,
+    read_offsets: jnp.ndarray | None = None,
+    ckpt_indices: jnp.ndarray | None = None,
+    prefill_ckpt_offsets: jnp.ndarray | None = None,
+    prefill_ckpt_indices: jnp.ndarray | None = None,
+    *,
+    n_kq: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    kernel_size: int,
+    pool_block_tokens: int,
+    norm_eps: float,
+    recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
+    num_spec_tokens: int = 0,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """The GDN block from the fused input projection to the out_proj operand.
+
+    ``mixed_qkvzba`` is one rank's ``[q | k | v | z | b | a | pad]`` output
+    of the fused in_proj_qkvz + in_proj_ba matmul and ``conv_weight_t`` the
+    conv weight in the kernel's ``[kernel_size, 1, dim]`` layout. Splitting,
+    the kernel's operand prep and the gated norm all live in this one jax
+    region, so XLA reads every operand straight from the projection output
+    and writes the normed ``[num_tokens, n_v * d_v]`` operand out_proj takes.
+    """
+    num_tokens = mixed_qkvzba.shape[0]
+    qkv_size = 2 * n_kq * d_k + n_v * d_v
+    z_end = qkv_size + n_v * d_v
+    qkv = mixed_qkvzba[:, :qkv_size]
+    z = mixed_qkvzba[:, qkv_size:z_end]
+    b = mixed_qkvzba[:, z_end : z_end + n_v]
+    a = mixed_qkvzba[:, z_end + n_v : z_end + 2 * n_v]
+    pool, core = run_jax_gdn_attention_pooled_local(
+        qkv,
+        b,
+        a,
+        recurrent_state,
+        conv_weight_t,
+        conv_bias,
+        A_log,
+        dt_bias,
+        query_start_loc,
+        state_indices,
+        distribution,
+        seq_lens,
+        read_offsets,
+        ckpt_indices,
+        prefill_ckpt_offsets,
+        prefill_ckpt_indices,
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        pool_block_tokens=pool_block_tokens,
+        recurrent_state_dtype=recurrent_state_dtype,
+        num_spec_tokens=num_spec_tokens,
+        conv_weight_transposed=True,
+    )
+    normed = gated_rms_norm_silu(
+        core.reshape(num_tokens, n_v, d_v),
+        z.reshape(num_tokens, n_v, d_v),
+        norm_weight,
+        norm_eps,
+    )
+    return pool, normed.reshape(num_tokens, n_v * d_v)
+
+
+def run_jax_gdn_block_pooled(
+    j_mixed_qkvzba: jnp.ndarray,
+    recurrent_state: jnp.ndarray,
+    j_conv_weight_t: jnp.ndarray,
+    j_conv_bias: jnp.ndarray | None,
+    j_A_log: jnp.ndarray,
+    j_dt_bias: jnp.ndarray,
+    j_norm_weight: jnp.ndarray,
+    state_indices: jnp.ndarray,
+    query_start_loc: jnp.ndarray,
+    distribution: jnp.ndarray,
+    seq_lens: jnp.ndarray,
+    slot_read_offsets: jnp.ndarray | None = None,
+    ckpt_indices: jnp.ndarray | None = None,
+    *,
+    n_kq: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    kernel_size: int,
+    pool_block_tokens: int,
+    mesh: jax.sharding.Mesh,
+    norm_eps: float,
+    recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
+    num_spec_tokens: int = 0,
+    prefill_ckpt_offsets: jnp.ndarray | None = None,
+    prefill_ckpt_indices: jnp.ndarray | None = None,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """run_jax_gdn_block_pooled_local sharded on the mesh's "model" axis.
+
+    Operands are as for run_jax_gdn_attention_pooled, except that the
+    projection output arrives unsplit (`(num_tokens, tp * per-rank fused
+    width)`), the conv weight as `(kernel_size, 1, dim)` and the gated norm's
+    `(d_v,)` weight is replicated. Returns the updated pool and the normed
+    `(num_tokens, n_v * d_v)` out_proj operand.
+    """
+    pool_spec = P(*([None] * recurrent_state.ndim))  # attention-shaped pool
+    in_specs = (
+        P(None, "model"),  # j_mixed_qkvzba
+        pool_spec,  # recurrent_state (attention-shaped pool)
+        P(None, None, "model"),  # j_conv_weight_t
+        P("model") if j_conv_bias is not None else None,  # j_conv_bias
+        P("model"),  # j_A_log
+        P("model"),  # j_dt_bias
+        P(None),  # j_norm_weight
+        P(None),  # query_start_loc
+        P(None),  # state_indices
+        P(None),  # distribution
+        P(None),  # seq_lens
+    )
+    extra_args, extra_specs = _pooled_sequence_operands(
+        state_indices,
+        slot_read_offsets,
+        ckpt_indices,
+        prefill_ckpt_offsets,
+        prefill_ckpt_indices,
+    )
+    tp_size = get_mesh_shape_product(mesh, "model")
+    mapped_fn = jax.shard_map(
+        functools.partial(
+            run_jax_gdn_block_pooled_local,
+            n_kq=n_kq // tp_size,
+            n_v=n_v // tp_size,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            pool_block_tokens=pool_block_tokens,
+            norm_eps=norm_eps,
+            recurrent_state_dtype=recurrent_state_dtype,
+            num_spec_tokens=num_spec_tokens,
+        ),
+        mesh=mesh,
+        in_specs=in_specs + extra_specs,
+        out_specs=(pool_spec, P(None, "model")),
+        check_vma=False,
+    )
+    return mapped_fn(
+        j_mixed_qkvzba,
+        recurrent_state,
+        j_conv_weight_t,
+        j_conv_bias,
+        j_A_log,
+        j_dt_bias,
+        j_norm_weight,
+        query_start_loc,
+        state_indices,
+        distribution,
+        seq_lens,
+        *extra_args,
+    )
 
 
 def run_jax_gdn_attention_pooled_pcp_prefill_projection(

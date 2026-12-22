@@ -14,6 +14,7 @@
 
 import dataclasses
 import functools
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 
 import jax
@@ -66,6 +67,7 @@ from vllm_torchtpu.layers.core.gdn_attention import (
     run_jax_gdn_attention_pcp_tp_prefill,
     run_jax_gdn_attention_pooled,
     run_jax_gdn_attention_pooled_pcp_prefill_projection,
+    run_jax_gdn_block_pooled,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -380,6 +382,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     # None while the two projections run as separate matmuls.
     _fused_ba_cols: int | None = None
 
+    # conv1d.weight in the GDN kernel's [kernel_size, 1, dim] float32 layout
+    # and the op that reads it, set at load when the fused projection lets
+    # `_forward_fused_block` serve this layer.
+    _conv_weight_t: torch.Tensor | None = None
+    gdn_block_pooled_op: Callable[..., torch.Tensor] | None = None
+
     # Narrowed to the layer that _create_conv1d installs.
     # pyrefly: ignore[bad-override-mutable-attribute]
     conv1d: GdnColumnParallelLinear
@@ -570,6 +578,22 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         w = self.conv1d.weight
         self.conv1d.weight.data = fresh_buffer(w)
         self._fuse_ba_into_qkvz()
+        if self._fused_ba_cols is not None and self._norm_is_silu_gated():
+            self._conv_weight_t = fresh_buffer(
+                self.conv1d.weight.data.permute(2, 1, 0).to(torch.float32)
+            )
+            self.gdn_block_pooled_op = self._build_pooled_gdn_block_op(
+                block_major=self._bm_kernel
+            )
+
+    def _norm_is_silu_gated(self) -> bool:
+        """Whether self.norm is the per-head silu-gated RMSNorm that
+        `gated_rms_norm_silu` reproduces."""
+        return (
+            self.norm.activation in ("silu", "swish")
+            and self.norm.norm_before_gate
+            and self.norm.group_size is None
+        )
 
     def _fuse_ba_into_qkvz(self) -> None:
         """Append in_proj_ba's columns to in_proj_qkvz's block-scaled FP8
@@ -904,6 +928,91 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             donate_argnums=(3,),
         )
 
+    def _build_pooled_gdn_block_op(self, *, block_major: bool = False):
+        """The pooled GDN op from the fused projection output to out_proj's
+        operand (`run_jax_gdn_block_pooled`): split, kernel and gated norm."""
+        vllm_context = get_vllm_model_wrapper_context()
+        local_num_v_heads = self.num_v_heads // self.tp_size
+        vllm_config = cast(VllmConfig, vllm_context.vllm_config)
+        mesh = vllm_context.mesh
+        n_kq = self.tp_head_geometry.local_num_kq_heads
+        d_k = self.head_k_dim
+        d_v = self.head_v_dim
+        kernel_size = self.conv_kernel_size
+        recurrent_state_dtype = _to_jax_ssm_state_dtype(self.get_state_dtype()[1])
+        num_spec_tokens = self.num_spec
+        norm_eps = float(self.norm.eps)
+
+        # Spelled out for pallas.jax_op, like _build_pooled_gdn_op's.
+        def wrapped_fn(
+            mixed_qkvzba: jax.Array,
+            recurrent_state: jax.Array,
+            conv_weight_t: jax.Array,
+            conv_bias: jax.Array | None,
+            A_log: jax.Array,
+            dt_bias: jax.Array,
+            norm_weight: jax.Array,
+            state_indices: jax.Array,
+            query_start_loc: jax.Array,
+            distribution: jax.Array,
+            seq_lens: jax.Array,
+            slot_read_offsets: jax.Array | None = None,
+            ckpt_indices: jax.Array | None = None,
+            prefill_ckpt_offsets: jax.Array | None = None,
+            prefill_ckpt_indices: jax.Array | None = None,
+        ) -> tuple[jax.Array, jax.Array]:
+            pool = kernel_view(recurrent_state) if block_major else recurrent_state
+            new_pool, output = run_jax_gdn_block_pooled(
+                mixed_qkvzba,
+                pool,
+                conv_weight_t,
+                conv_bias,
+                A_log,
+                dt_bias,
+                norm_weight,
+                state_indices,
+                query_start_loc,
+                distribution,
+                seq_lens,
+                slot_read_offsets,
+                ckpt_indices,
+                mesh=mesh,
+                n_kq=n_kq,
+                n_v=local_num_v_heads,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                # Read per call, as in _build_pooled_gdn_op.
+                pool_block_tokens=vllm_config.cache_config.block_size,
+                norm_eps=norm_eps,
+                recurrent_state_dtype=recurrent_state_dtype,
+                num_spec_tokens=num_spec_tokens,
+                prefill_ckpt_offsets=prefill_ckpt_offsets,
+                prefill_ckpt_indices=prefill_ckpt_indices,
+            )
+            if block_major:
+                new_pool = new_pool.reshape(recurrent_state.shape)
+            return new_pool, output
+
+        return get_shared_mamba_jax_op(
+            "gdn_block_pooled_bm" if block_major else "gdn_block_pooled",
+            (
+                id(mesh),
+                id(vllm_config),
+                n_kq,
+                local_num_v_heads,
+                d_k,
+                d_v,
+                kernel_size,
+                recurrent_state_dtype,
+                num_spec_tokens,
+                norm_eps,
+            ),
+            wrapped_fn,
+            local_num_v_heads * d_v,
+            donate_argnums=(1,),
+        )
+
     def _build_pooled_pcp_gdn_op(self, *, block_major: bool = False):
         vllm_context = get_vllm_model_wrapper_context()
         local_num_v_heads = self.num_v_heads // self.tp_size
@@ -1204,8 +1313,63 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 attn_metadata,
             )
 
+        if (
+            self._conv_weight_t is not None
+            and kv_cache is not None
+            and len(kv_cache) == 1
+            and kv_cache[0].numel() > 0
+        ):
+            return self._forward_fused_block(hidden_states, kv_cache[0])
+
         mixed_qkv, z, b, a = self._project_inputs(hidden_states)
         return self.forward_projected(mixed_qkv, z, b, a)
+
+    def _forward_fused_block(
+        self, hidden_states: torch.Tensor, state_pool: torch.Tensor
+    ) -> torch.Tensor:
+        """Fused in_proj, then one op from its output to out_proj's operand
+        (`gdn_block_pooled_op`), then out_proj; the unified pool path only."""
+        attn_metadata = cast(
+            "dict[str, _GdnAttentionMetadata]", get_forward_context().attn_metadata
+        )[self.prefix]
+        assert attn_metadata.mamba_state_indices is not None
+        state_indices, query_start_loc, request_distribution, seq_lens = (
+            extract_mamba_step_metadata(self.prefix, attn_metadata)
+        )
+        state_indices = self._bm_state_ids(state_indices)
+        slot_read_offsets = getattr(attn_metadata, "mamba_slot_read_offsets", None)
+        if self.num_spec > 0:
+            assert slot_read_offsets is not None, (
+                "Speculative decoding with GDN layers requires "
+                "mamba_slot_read_offsets in the attention metadata."
+            )
+        ckpt_indices = getattr(attn_metadata, "mamba_ckpt_indices", None)
+        prefill_ckpt_offsets, prefill_ckpt_indices = self._prefill_ckpt_operands(
+            attn_metadata
+        )
+        mixed_qkvzba, _ = self.in_proj_qkvz(hidden_states)
+        assert self.gdn_block_pooled_op is not None
+        normed = self.gdn_block_pooled_op(
+            mixed_qkvzba,
+            state_pool,
+            self._conv_weight_t,
+            self.conv1d.bias,
+            self.A_log,
+            self.dt_bias,
+            self.norm.weight,
+            state_indices,
+            query_start_loc,
+            request_distribution,
+            seq_lens,
+            slot_read_offsets,
+            ckpt_indices,
+            prefill_ckpt_offsets,
+            prefill_ckpt_indices,
+        )
+        if normed.shape[0] != hidden_states.size(0):
+            raise RuntimeError("GDN block op returned an incompatible output shape.")
+        output, _ = self.out_proj(normed)
+        return output
 
     def _project_inputs(
         self, hidden_states: torch.Tensor

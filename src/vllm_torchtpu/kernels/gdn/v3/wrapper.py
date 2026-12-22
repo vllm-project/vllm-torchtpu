@@ -328,6 +328,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "beta_scale",
     "kernel_act_dtype",
     "kernel_conv_weight_dtype",
+    "conv_weight_transposed",
 )
 
 
@@ -370,6 +371,7 @@ def fused_conv1d_gdn(
     compute_precision: jnp.dtype = jnp.float32.dtype,
     kernel_act_dtype: jnp.dtype = jnp.float32.dtype,
     kernel_conv_weight_dtype: jnp.dtype = jnp.float32.dtype,
+    conv_weight_transposed: bool = False,
     # TODO: Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
@@ -379,8 +381,10 @@ def fused_conv1d_gdn(
     Args:
         qkv: Mixed query, key, value input tensor of shape [batch_size, dim_size],
             where `dim_size = n_kq * d_k * 2 + n_v * d_v`.
-        b: b tensor (for beta) of shape [batch_size, n_v].
-        a: a tensor (for g) of shape [batch_size, n_v].
+        b: b tensor (for beta) of shape [batch_size, n_v], or already
+            zero-padded to a lane multiple of n_v.
+        a: a tensor (for g) of shape [batch_size, n_v], or already
+            zero-padded to a lane multiple of n_v.
         conv_state: Convolution state cache tensor of shape [num_seqs + 1,
             kernel_size - 1, dim_size] containing the last (kernel_size - 1) tokens
             from the last sequence invocation. The first slot is a null block used for
@@ -448,6 +452,9 @@ def fused_conv1d_gdn(
         kernel_act_dtype: Dtype qkv, b and a are cast to before the kernel.
         kernel_conv_weight_dtype: Dtype conv_weight and conv_bias are cast to
             before the kernel.
+        conv_weight_transposed: conv_weight is already the kernel's
+            [kernel_size, 1, dim_size] operand in kernel_conv_weight_dtype
+            (prepared once at load time), so no relayout runs per call.
         decode_tile_size: Tile size along sequence dimension for decode sequences.
             Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
@@ -522,7 +529,11 @@ def fused_conv1d_gdn(
 
     num_seqs = state_indices.size
     batch_size, dim = qkv.shape
-    assert conv_weight.shape == (dim, 1, kernel_size)
+    if conv_weight_transposed:
+        assert conv_weight.shape == (kernel_size, 1, dim)
+        assert conv_weight.dtype == jnp.dtype(kernel_conv_weight_dtype)
+    else:
+        assert conv_weight.shape == (dim, 1, kernel_size)
     if conv_bias is not None:
         assert conv_bias.shape == (dim,)
     assert query_start_loc.shape == (num_seqs + 1,)
@@ -646,11 +657,14 @@ def fused_conv1d_gdn(
             decode_tile_size = 1
 
     batch_padding_size = padded_batch_size - batch_size
-    num_v_padding_size = aligned_num_v_heads - n_v
     # KDA's gate carries d_k channels per value head, so it pads out to a
     # lane multiple of n_v * d_k rather than of n_v.
     gate_dim = n_v * d_k if is_kda else n_v
-    gate_padding_size = (pl.cdiv(gate_dim, num_lanes) * num_lanes) - gate_dim
+    aligned_gate_dim = pl.cdiv(gate_dim, num_lanes) * num_lanes
+    assert b.shape[-1] in (n_v, aligned_num_v_heads), b.shape
+    assert a.shape[-1] in (gate_dim, aligned_gate_dim), a.shape
+    num_v_padding_size = aligned_num_v_heads - b.shape[-1]
+    gate_padding_size = aligned_gate_dim - a.shape[-1]
     qkv = jnp.pad(qkv, ((0, batch_padding_size), (0, 0)))
     b = jnp.pad(b, ((0, batch_padding_size), (0, num_v_padding_size)))
     a = jnp.pad(a, ((0, batch_padding_size), (0, gate_padding_size)))
@@ -670,10 +684,10 @@ def fused_conv1d_gdn(
             rec_state = rec_state.reshape(-1, n_v * (d_k // 2), 2, d_v)
         states = (states[0].reshape(-1, kernel_size - 1, 1, dim), rec_state)
 
-    # Step 3: Weights pre-processing.
-    # TODO: To eliminate runtime cost, move this logic into model
-    # loading stage.
-    conv_weight = conv_weight.swapaxes(0, 2).astype(kernel_conv_weight_dtype)
+    # Step 3: Weights pre-processing (a relayout per call unless the caller
+    # prepared the operand at load time).
+    if not conv_weight_transposed:
+        conv_weight = conv_weight.swapaxes(0, 2).astype(kernel_conv_weight_dtype)
     if conv_bias is not None:
         conv_bias = conv_bias.astype(kernel_conv_weight_dtype)
 
