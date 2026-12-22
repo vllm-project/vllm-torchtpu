@@ -917,3 +917,89 @@ def test_routed_op_matches_the_op_on_the_router_picks(two_devices, padded, split
         np.testing.assert_array_equal(got, want)
     np.testing.assert_allclose(got, want, rtol=2e-2, atol=2e-2)
     assert np.linalg.norm(got - want) <= 1e-2 * np.linalg.norm(want)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("split", [1, 2], ids=["whole", "split2"])
+@pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
+def test_sharded_tokens_op_matches_tokamax_bitwise(two_devices, padded, split):
+    """`_moe_fn` for token-sharded remote scatter (`_sp_routing_moe`, its
+    group sizes counted per rank and gathered with the picks) against
+    tokamax's routing_moe on the same picks (the slices' with split > 1),
+    on 2 devices: the same arrays reach the same kernels, so the outputs are
+    equal bitwise."""
+    from tokamax._src.ops.experimental.routing_moe.layer import modular
+
+    ep, local, hidden, inter, topk, rows = 2, 4, 256, 256, 2, 64
+    rng = np.random.default_rng(3)
+    w1, w1_scale = _quantize_fp8(
+        rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
+    )
+    w2, w2_scale = _quantize_fp8(
+        rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
+    )
+    tokens = ep * rows
+    x = np.asarray(rng.standard_normal((tokens, hidden)) * 0.5, jnp.bfloat16)
+    weights, ids = _topk(rng.standard_normal((tokens, ep * local)), topk)
+    if padded:
+        weights[rows // 2 : rows] = 0.0
+    table = np.asarray(bridge._slice_table(None, local, ep, split))
+    slice_ids = table[ids].reshape(tokens, -1)
+    slice_weights = np.repeat(weights, split, axis=1)
+
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", use_sp=True)
+
+    def put(a, spec):
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec))
+
+    weights_args = (
+        put(w1, spec.w1_pspec),
+        put(w2, spec.w2_pspec),
+        put(w1_scale, spec.w1_scale_pspec),
+        put(w2_scale, spec.w2_scale_pspec),
+    )
+    shard_idx = put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec)
+    if split > 1:
+        weights_args = jax.jit(bridge._split_experts_fn(mesh, split))(
+            *weights_args, shard_idx
+        )
+    ours = jax.jit(bridge._moe_fn(mesh, spec, True, None, split=split))(
+        put(x, spec.act_pspec),
+        put(weights, spec.act_pspec),
+        put(ids.astype(np.int32), spec.act_pspec),
+        *weights_args,
+        shard_idx,
+    )
+    plan = bridge._moe_plan(
+        True,
+        num_tokens=tokens,
+        topk=topk * split,
+        num_experts=ep * local * split,
+        intermediate_size=inter // split,
+        split=split,
+    )
+    theirs = jax.jit(
+        lambda *a: modular.routing_moe(
+            *a[:7],
+            None,
+            None,
+            mesh=mesh,
+            activation="silu",
+            tp_axis=None,
+            ep_axis=bridge.EP_AXIS_NAME,
+            use_sp=True,
+            reduce_output=True,
+            plan=plan,
+            ep_shard_idx=a[7],
+        )
+    )(
+        put(x, spec.act_pspec),
+        put(slice_weights, spec.act_pspec),
+        put(slice_ids.astype(np.int32), spec.act_pspec),
+        *weights_args,
+        shard_idx,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(ours, np.float32), np.asarray(theirs, np.float32)
+    )
