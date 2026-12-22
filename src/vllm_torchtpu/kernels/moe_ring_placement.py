@@ -1161,7 +1161,10 @@ class OnehotCombinePrologue:
             rows_hbm,
             rows_vmem,
             sem,
-            _eager_blocks(self.routes, self.num_groups),
+            # The step waits for the busiest group, whose prefix runs above the
+            # mean (to ~1.5x under the levelled placement); the other ranks
+            # copy the extra blocks while they wait for it.
+            _eager_blocks(3 * self.routes // 2, self.num_groups),
         )
 
 
