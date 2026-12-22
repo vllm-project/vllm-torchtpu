@@ -14,12 +14,13 @@
 # limitations under the License.
 """Pallas TPU kernels for Mamba-2 and Mamba-3 Selective State Space (SSD) scan.
 
-Implements the two head-batched Mosaic TPU kernels used by chunked SSD:
+Implements the Mosaic TPU kernels used by chunked SSD:
   - ``chunk_state_pallas``: Step 2 of 4 (intra-chunk state generation).
+  - ``chunk_recurrence_pallas``: Step 3 of 4 (inter-chunk recurrence).
   - ``chunk_scan_pallas``: Step 4 of 4 (state-to-output conversion).
 
-Both kernels support VMEM-derived ``head_block`` tiling, grouped ``B_c``/``C_c``
-projections (including ``blocks_per_group > 1``), sublane-aligned
+The step 2 and 4 kernels support VMEM-derived ``head_block`` tiling, grouped
+``B_c``/``C_c`` projections (including ``blocks_per_group > 1``), sublane-aligned
 ``decay_states``, and ``Precision.HIGHEST`` ``float32`` state accumulation so
 Mamba-2 and Mamba-3 (SISO and MIMO) share the same Pallas kernels.
 """
@@ -377,9 +378,10 @@ def chunk_scan_pallas(
     )
 
 
-# Per-grid-step state block budget: the step is DMA-bound, so a block this size
-# amortizes the fixed per-step cost while leaving VMEM for double buffering.
-_CHUNK_RECURRENCE_BLOCK_BYTES = 1024 * 1024
+# Per-grid-step budget for one state block (heads x chunks). The recurrence is
+# DMA-bound: on tpu7x at 159 x f32[8, 64, 128], 1 -> 4 -> 8 -> 16 chunks per
+# step ran 119 -> 61 -> 51 -> 48 us; 8 chunks is 2 MiB per block.
+_CHUNK_RECURRENCE_BLOCK_BYTES = 2 * 1024 * 1024
 
 
 def chunk_recurrence_pallas(
@@ -388,6 +390,7 @@ def chunk_recurrence_pallas(
     reset_mask: jax.Array,
     initial_states: jax.Array | None = None,
     *,
+    chunk_block: int | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Pallas kernel for Step 3 of 4 of SSD scan (inter-chunk recurrence).
@@ -404,6 +407,8 @@ def chunk_recurrence_pallas(
       decay_chunk: ``(n_chunks, n_heads)`` float32 per-chunk decay.
       reset_mask: ``(n_chunks,)`` boolean sequence-start mask.
       initial_states: Optional ``(num_seqs, n_heads, d_head, d_state)``.
+      chunk_block: Chunks per grid step; derived from the block budget when
+        omitted.
       interpret: Run Pallas in host interpret mode (for CPU unit tests only).
 
     Returns:
@@ -440,67 +445,106 @@ def chunk_recurrence_pallas(
     head_block = largest_divisor(
         n_heads, max(1, _CHUNK_RECURRENCE_BLOCK_BYTES // head_bytes)
     )
+    if chunk_block is None:
+        chunk_block = _CHUNK_RECURRENCE_BLOCK_BYTES // (head_block * head_bytes)
+    chunk_block = max(1, min(chunk_block, n_chunks))
+    num_chunk_blocks = pl.cdiv(n_chunks, chunk_block)
+    padded_chunks = num_chunk_blocks * chunk_block
     has_init = initial_states is not None
 
-    reset_i32 = reset_mask.astype(jnp.int32)
+    # Per-chunk scalars, padded to whole chunk blocks: the kernel skips the
+    # chunks past `n_chunks` in the last block.
+    pad = padded_chunks - n_chunks
+    reset_i32 = jnp.pad(reset_mask.astype(jnp.int32), (0, pad))
     if has_init:
         num_seqs = initial_states.shape[0]
-        # Initial state read at each chunk: the reset count before it, which
-        # stays constant between resets so the block is fetched once per
-        # sequence.
+        # The initial state a reset reads: the number of resets before it.
         init_idx = jnp.clip(jnp.cumsum(reset_i32) - 1, 0, num_seqs - 1).astype(
             jnp.int32
         )
     else:
-        init_idx = jnp.zeros((n_chunks,), dtype=jnp.int32)
-    decay_flat = decay_chunk.astype(jnp.float32).reshape(n_chunks * n_heads)
+        init_idx = jnp.zeros((padded_chunks,), dtype=jnp.int32)
+    # One SMEM row of decays per chunk block; the singleton middle axis keeps
+    # the block's last two dims equal to the array's.
+    decay_rows = jnp.pad(decay_chunk.astype(jnp.float32), ((0, pad), (0, 0)))
+    decay_rows = decay_rows.reshape(num_chunk_blocks, 1, chunk_block * n_heads)
 
     def kernel(reset_ref, init_idx_ref, decay_ref, states_ref, *rest):
         if has_init:
-            init_ref, incoming_ref, outgoing_ref, carry_ref = rest
+            init_hbm, incoming_ref, outgoing_ref, carry_ref, init_buf, sems = rest
         else:
-            init_ref = None
             incoming_ref, outgoing_ref, carry_ref = rest
         h_blk = pl.program_id(0)
-        c = pl.program_id(1)
+        c_blk = pl.program_id(1)
 
-        @pl.when(c == 0)
+        @pl.when(c_blk == 0)
         def _():
             carry_ref[...] = jnp.zeros_like(carry_ref)
 
-        @pl.when(reset_ref[c] != 0)
-        def _():
-            if has_init:
-                carry_ref[...] = init_ref[...].astype(jnp.float32)
-            else:
-                carry_ref[...] = jnp.zeros_like(carry_ref)
-
-        incoming_ref[...] = carry_ref[...]
-        for h in range(head_block):
-            decay = decay_ref[c * n_heads + h_blk * head_block + h]
-            next_h = carry_ref[h] * decay + states_ref[h]
-            outgoing_ref[h] = next_h
-            carry_ref[h] = next_h
-
-    state_block = (None, head_block, d_head, d_state)
-    state_spec = pl.BlockSpec(
-        state_block, lambda h_blk, c, reset_ref, init_idx_ref: (c, h_blk, 0, 0)
-    )
-    in_specs = [pl.BlockSpec(memory_space=pltpu.SMEM), state_spec]
-    operands = [decay_flat, states.astype(jnp.float32)]
-    if has_init:
-        in_specs.append(
-            pl.BlockSpec(
-                state_block,
-                lambda h_blk, c, reset_ref, init_idx_ref: (
-                    init_idx_ref[c],
-                    h_blk,
-                    0,
-                    0,
-                ),
+        def init_copy(t):
+            c = c_blk * chunk_block + t
+            return pltpu.make_async_copy(
+                init_hbm.at[init_idx_ref[c], pl.ds(h_blk * head_block, head_block)],
+                init_buf.at[t],
+                sems.at[t],
             )
-        )
+
+        if has_init:
+            # Fetch every initial state this block resets to up front, so the
+            # copies overlap each other and the chunks before them.
+            for t in range(chunk_block):
+                c = c_blk * chunk_block + t
+
+                @pl.when((c < n_chunks) & (reset_ref[c] != 0))
+                def _():
+                    init_copy(t).start()
+
+        for t in range(chunk_block):
+            c = c_blk * chunk_block + t
+
+            @pl.when(c < n_chunks)
+            def _():
+                @pl.when(reset_ref[c] != 0)
+                def _():
+                    if has_init:
+                        init_copy(t).wait()
+                        carry_ref[...] = init_buf[t].astype(jnp.float32)
+                    else:
+                        carry_ref[...] = jnp.zeros_like(carry_ref)
+
+                incoming_ref[t] = carry_ref[...]
+                for h in range(head_block):
+                    decay = decay_ref[0, t * n_heads + h_blk * head_block + h]
+                    next_h = carry_ref[h] * decay + states_ref[t, h]
+                    outgoing_ref[t, h] = next_h
+                    carry_ref[h] = next_h
+
+    state_block = (chunk_block, head_block, d_head, d_state)
+    state_spec = pl.BlockSpec(
+        state_block, lambda h_blk, c_blk, *_: (c_blk, h_blk, 0, 0)
+    )
+    decay_spec = pl.BlockSpec(
+        (None, 1, chunk_block * n_heads),
+        lambda h_blk, c_blk, *_: (c_blk, 0, 0),
+        memory_space=pltpu.SMEM,
+    )
+    in_specs = [decay_spec, state_spec]
+    operands = [decay_rows, states.astype(jnp.float32)]
+    scratch_shapes = [pltpu.VMEM((head_block, d_head, d_state), jnp.float32)]
+    if has_init:
+        in_specs.append(pl.BlockSpec(memory_space=pl.ANY))
         operands.append(initial_states)
+        scratch_shapes += [
+            pltpu.VMEM(
+                (chunk_block, head_block, d_head, d_state), initial_states.dtype
+            ),
+            pltpu.SemaphoreType.DMA((chunk_block,)),
+        ]
+
+    # Double-buffered states, incoming and outgoing blocks, the carry and the
+    # initial-state buffer, plus headroom for compiler scratch.
+    block_bytes = chunk_block * head_block * head_bytes
+    vmem_limit_bytes = 7 * block_bytes + head_block * head_bytes + (4 << 20)
 
     out_struct = jax.ShapeDtypeStruct(states.shape, jnp.float32)
     incoming, outgoing = pl.pallas_call(
@@ -508,13 +552,14 @@ def chunk_recurrence_pallas(
         out_shape=(out_struct, out_struct),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            grid=(n_heads // head_block, n_chunks),
+            grid=(n_heads // head_block, num_chunk_blocks),
             in_specs=in_specs,
             out_specs=(state_spec, state_spec),
-            scratch_shapes=[pltpu.VMEM((head_block, d_head, d_state), jnp.float32)],
+            scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "arbitrary"),
+            vmem_limit_bytes=vmem_limit_bytes,
         ),
         interpret=interpret,
         name="ssd_chunk_recurrence_pallas",

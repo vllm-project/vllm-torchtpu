@@ -389,14 +389,15 @@ def test_chunk_recurrence_matches_scan_interpret(
         n_chunks, n_heads, d_head, d_state, num_seqs
     )
     init = init if with_init else None
-    got_in, got_out = chunk_recurrence_pallas(
-        states, decay_chunk, reset, init, interpret=True
-    )
     want_in, want_out = _chunk_recurrence_scan_reference(
         states, decay_chunk, reset, init
     )
-    np.testing.assert_array_equal(np.asarray(got_in), np.asarray(want_in))
-    np.testing.assert_array_equal(np.asarray(got_out), np.asarray(want_out))
+    for chunk_block in (None, 1, 4):  # 4 leaves a partial last block
+        got_in, got_out = chunk_recurrence_pallas(
+            states, decay_chunk, reset, init, chunk_block=chunk_block, interpret=True
+        )
+        np.testing.assert_array_equal(np.asarray(got_in), np.asarray(want_in))
+        np.testing.assert_array_equal(np.asarray(got_out), np.asarray(want_out))
 
 
 def test_chunk_recurrence_clamps_extra_resets_to_last_initial_state() -> None:
@@ -412,16 +413,20 @@ def test_chunk_recurrence_clamps_extra_resets_to_last_initial_state() -> None:
 
 
 def test_chunk_recurrence_mosaic_lowering() -> None:
+    mesh = jax.sharding.AbstractMesh(
+        (1,), ("x",), abstract_device=_FakeTpuDevice("TPU7x")
+    )
     jitted = jax.jit(chunk_recurrence_pallas)
-    for n_chunks, n_heads, num_seqs in ((159, 8, 32), (2, 80, 1)):
-        state = jax.ShapeDtypeStruct((n_chunks, n_heads, 64, 128), jnp.float32)
-        exported = export.export(jitted, platforms=("tpu",))(
-            state,
-            jax.ShapeDtypeStruct((n_chunks, n_heads), jnp.float32),
-            jax.ShapeDtypeStruct((n_chunks,), jnp.bool_),
-            jax.ShapeDtypeStruct((num_seqs, n_heads, 64, 128), jnp.float32),
-        )
-        assert "ssd_chunk_recurrence_pallas" in exported.mlir_module()
+    with jax.sharding.use_abstract_mesh(mesh):
+        for n_chunks, n_heads, num_seqs in ((159, 8, 32), (2, 80, 1)):
+            state = jax.ShapeDtypeStruct((n_chunks, n_heads, 64, 128), jnp.float32)
+            exported = export.export(jitted, platforms=("tpu",))(
+                state,
+                jax.ShapeDtypeStruct((n_chunks, n_heads), jnp.float32),
+                jax.ShapeDtypeStruct((n_chunks,), jnp.bool_),
+                jax.ShapeDtypeStruct((num_seqs, n_heads, 64, 128), jnp.float32),
+            )
+            assert "ssd_chunk_recurrence_pallas" in exported.mlir_module()
 
 
 @pytest.mark.tpu_test
