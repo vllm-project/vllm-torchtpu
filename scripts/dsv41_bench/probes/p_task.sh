@@ -3,7 +3,9 @@
 #   D_ADDR_GLOB=<gs glob of D's pd/d_addr> bash scripts/dsv41_bench/probes/p_task.sh
 # PHASES (default "smoke 1a 1b 2"), gated as plan_agentx_pd.md v5.1 probe BC:
 #   smoke  DP16 receiver: pd_logprob_check at 3K/20K through D ranks 0 and last (<= 10 min)
-#   1a     P saturated: AgentX 800 users for AGENTX_SECONDS (default 3600), D output capped at 64: p, hit, h2d, MemAvailable
+#   1a     P saturated: AgentX P_USERS users (default 800) for AGENTX_SECONDS (default 3600), D output
+#          capped at 64: p, hit, h2d, MemAvailable. One P host of a k-host layout serves D's users / k
+#          (pd_score.py), which sets its cache working set: 171 at x 150, 128 at x 200.
 #   1b     DCN: D prefix cache salted, 147K-token bases + 1K new tokens, concurrency ramp: GB/s
 #   2      x 197 point: AgentX 570 users, n <= 11 per D rank (reported, not gated)
 # Every exit writes $OUT/done, which ends D's hold (d_ep8.sh). The proxy runs here, next to P.
@@ -12,6 +14,7 @@ W=/workspace/vllm-torchtpu
 P=$W/scripts/dsv41_pd B=$W/scripts/dsv41_bench H=$W/scripts/dsv41_bench/probes
 : "${D_ADDR_GLOB:?}" "${OUT:?}"
 PHASES=${PHASES:-smoke 1a 1b 2}
+P_USERS=${P_USERS:-800}
 log() { echo "$(date -u +%FT%TZ) [bc] $*" | tee -a "$OUT/verdict"; }
 put() { echo "$2" > "$OUT/$1"; }   # $OUT is the pod's live-synced outbox
 health() {  # health <port> <minutes>
@@ -126,8 +129,8 @@ for phase in $PHASES; do
       (( PIPESTATUS[0] == 0 )) || { log "STOP: DP16 receiver smoke failed"; exit 7; } ;;
     1a)
       proxy_up 1a "$D_SLOTS" 64 0
-      agentx 1a 800
-      python3 "$H/bc_report.py" 1a --level "$OUT/1a/agentx/c800" --p-log "$OUT/p_server.log" \
+      agentx 1a "$P_USERS"
+      python3 "$H/bc_report.py" 1a --level "$OUT/1a/agentx/c$P_USERS" --p-log "$OUT/p_server.log" \
         --mem "$OUT/mem.tsv" | tee -a "$OUT/verdict"
       (( PIPESTATUS[0] == 2 )) && { log "STOP at 1a"; exit 0; } ;;
     1b)

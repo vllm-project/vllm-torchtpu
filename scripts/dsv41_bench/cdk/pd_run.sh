@@ -10,6 +10,7 @@
 #   IMAGE           image, pinned by digest                           the baseline digest below
 #   CLUSTER         cdk cluster; empty = cdk's default                ""
 #   AGENTX_SECONDS  measured window                                   3600
+#   P_USERS         AgentX users on the one P host (see p_task.sh)    800
 #   P_JOB, D_JOB    reuse ready workbenches instead of creating two   ""
 #   CDK, TAGS       cdk command and job tags                          cdk, workbench
 # Only committed code runs (git archive HEAD): commit a change before measuring it.
@@ -17,7 +18,7 @@ set -euo pipefail
 name=${1:?usage: pd_run.sh <name>}
 RECIPE=${RECIPE:-shyhuang-dsv41-workbench}
 IMAGE=${IMAGE:-us-central1-docker.pkg.dev/cloud-tpu-inference-test/vllm-tpu-rdna/vllm-torchtpu-dsv41-int@sha256:75b1fa611ea23893ac52124d897152ca9bb523cd2e3772b6ad70b396104d26f0}
-CLUSTER=${CLUSTER:-} AGENTX_SECONDS=${AGENTX_SECONDS:-3600} CDK=${CDK:-cdk} TAGS=${TAGS:-workbench}
+CLUSTER=${CLUSTER:-} AGENTX_SECONDS=${AGENTX_SECONDS:-3600} P_USERS=${P_USERS:-800} CDK=${CDK:-cdk} TAGS=${TAGS:-workbench}
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel); head=$(git -C "$repo" rev-parse --short=10 HEAD)
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 git -C "$repo" archive HEAD | { mkdir -p "$work/tree"; tar -x -C "$work/tree"; }
@@ -50,7 +51,7 @@ created=()
 log "HEAD $head, P $P_JOB, D $D_JOB, image ${IMAGE##*@}, cluster ${CLUSTER:-default}"
 PP=$(ready "$P_JOB"); DP=$(ready "$D_JOB")
 submit "$DP" "$name-d" "P_DONE_GLOB='gs://cloud-devkit/jobs/$P_JOB/outputs/**/outbox/$name-p/done' bash scripts/dsv41_bench/probes/d_ep8.sh"
-submit "$PP" "$name-p" "AGENTX_SECONDS=$AGENTX_SECONDS PHASES='smoke 1a' D_ADDR_GLOB='gs://cloud-devkit/jobs/$D_JOB/outputs/**/outbox/$name-d/pd/d_addr' bash scripts/dsv41_bench/probes/p_task.sh"
+submit "$PP" "$name-p" "AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='smoke 1a' D_ADDR_GLOB='gs://cloud-devkit/jobs/$D_JOB/outputs/**/outbox/$name-d/pd/d_addr' bash scripts/dsv41_bench/probes/p_task.sh"
 log "queued; P startup ~6 min, D ~35 min, then smoke and the ${AGENTX_SECONDS} s window"
 for _ in $(seq 1440); do  # <= 4 h
   gcloud storage cat "$PP/outbox/$name-p/rc" > /dev/null 2>&1 && break
