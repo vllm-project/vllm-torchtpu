@@ -498,7 +498,9 @@ def test_skip_grammar_rows_metadata_shapes_and_cache_bypass():
     )
     assert skip_md.final_logits_indices.shape == (4,)
     assert skip_md.final_logits_indices[:3].tolist() == [2, 3, 5]
+    assert skip_md.bonus_logits_indices[:2].tolist() == [1, 2]
     assert skip_md.target_logits_indices.shape == (8,)
+    assert skip_md.target_logits_indices[:4].tolist() == [1, 1, 0, 2]
     assert skip_md.draft_token_ids.shape == (8,)
     assert skip_md.draft_token_ids[:4].tolist() == [101, 102, 103, 105]
 

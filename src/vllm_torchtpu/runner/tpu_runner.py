@@ -8274,6 +8274,11 @@ class TPUModelRunner(GPUModelRunner):
 
     def _precompile_compute_selected_logits(self) -> None:
         hsize = self.model_config.get_hidden_size()
+        max_logits_len = (
+            self._max_spec_verify_len()
+            if gaad.is_enabled(self.vllm_config) and self.speculative_config is not None
+            else None
+        )
         with self._precompile_timed("compute_selected_logits"):
             for num_tokens in self.num_tokens_paddings:
                 dummy_hidden = torch.zeros(
@@ -8289,18 +8294,7 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     if num_reqs >= min(num_tokens, self.max_num_reqs):
                         break
-                if (
-                    gaad.is_enabled(self.vllm_config)
-                    and self.speculative_config is not None
-                ):
-                    k = self.speculative_config.num_speculative_tokens
-                    max_logits_len = _get_padded_token_len(
-                        self.num_tokens_paddings,
-                        min(
-                            self.max_num_reqs * (k + 1),
-                            self.num_tokens_paddings[-1],
-                        ),
-                    )
+                if max_logits_len is not None:
                     # A verify step's logits rows are a token bucket; GaaD drops
                     # GRAMMAR rows, so any bucket up to min(num_tokens,
                     # max_logits_len) occurs.
