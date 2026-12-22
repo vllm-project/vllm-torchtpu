@@ -200,9 +200,6 @@ def build_dcp_kernels(
 ) -> tuple:
     """Build and cache the CACHE_ONLY and NEW_TOKENS_ONLY jax_ops.
 
-    The runtime ``int32[1]`` rank tensor is passed to the returned kernels so
-    every DCP rank shares the same compiled executable.
-
     Returns:
         (cache_kernel, new_kernel) where each is callable as
         ``kernel(kv_cache, query, key, value, seq_lens, block_tables,
