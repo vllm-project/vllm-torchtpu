@@ -25,7 +25,11 @@ import numpy as np
 import pytest
 from jax import lax
 
-from vllm_torchtpu.kernels.routing_moe_replicated import dispatch_metadata
+from vllm_torchtpu.kernels import router_topk
+from vllm_torchtpu.kernels.routing_moe_replicated import (
+    dispatch_metadata,
+    routed_dispatch_metadata,
+)
 
 EXPERTS = 512
 TOPK = 10
@@ -174,3 +178,112 @@ def test_refuses_shapes_without_whole_lane_tiles():
             num_experts=EXPERTS,
             tokens_per_rank=1,
         )
+
+
+def _select_experts(logits, padding):
+    """moe_routing.select_experts for a softmax router with renormalized
+    top-k weights in bf16, then zero_routing_weights_for_padding."""
+    scores = jax.nn.softmax(logits.astype(jnp.float32), axis=-1)
+    w, ids = router_topk.select(scores, TOPK, interpret=True)
+    w = w / jnp.maximum(w.sum(-1, keepdims=True), 1e-20)
+    w = jnp.where(padding[:, None], 0, w.astype(jnp.bfloat16))
+    return ids, w
+
+
+def _router_logits(tokens, case, rng):
+    logits = rng.standard_normal((tokens, EXPERTS)) * 2.0
+    if case == "ties":  # tied logits inside and across the top-k
+        logits[1, 100:112] = logits[1].max() + 1
+        logits[2, :] = 0.5
+        logits[3, 7] = logits[3, 9] = -0.0
+        logits[3, 8] = 0.0
+    elif case == "peaked":  # one dominant expert, the rest far below
+        logits[:, 3] += 30.0
+    elif case == "negative":  # every logit below zero
+        logits = -np.abs(logits) - 1.0
+    logits = jnp.asarray(logits, jnp.bfloat16)
+    padding = np.zeros(tokens, bool)
+    if case == "padded":
+        padding[tokens - 7 :] = True
+    return logits, jnp.asarray(padding)
+
+
+def _bf16_ulps(a, b):
+    a = np.asarray(jnp.asarray(a, jnp.bfloat16).view(jnp.int16)).astype(np.int32)
+    b = np.asarray(jnp.asarray(b, jnp.bfloat16).view(jnp.int16)).astype(np.int32)
+    return np.abs(a - b)
+
+
+@pytest.mark.parametrize("tokens", [64, 128])
+@pytest.mark.parametrize("case", ["normal", "ties", "peaked", "negative", "padded"])
+@pytest.mark.parametrize("split", [1, 2])
+def test_routed_matches_select_experts_then_dispatch(tokens, case, split):
+    """Routing in the kernel picks the experts select_experts picks (so the
+    sizes and row maps are equal) and weights them within a bf16 ulp."""
+    rng = np.random.default_rng(tokens + split)
+    logits, padding = _router_logits(tokens, case, rng)
+    ids, weights = _select_experts(logits, padding)
+    tokens_per_rank = tokens // EP
+    for shard in (0, 5, EP - 1):
+        shard_ = jnp.array([shard], jnp.int32)
+        got = routed_dispatch_metadata(
+            logits,
+            padding,
+            shard_,
+            topk=TOPK,
+            tokens_per_rank=tokens_per_rank,
+            split=split,
+            interpret=True,
+        )
+        want = dispatch_metadata(
+            ids,
+            weights,
+            shard_,
+            num_experts=EXPERTS,
+            tokens_per_rank=tokens_per_rank,
+            split=split,
+            interpret=True,
+        )
+        for name, g, w in zip(("sizes", "scatter", "gather"), got, want):
+            np.testing.assert_array_equal(np.asarray(g), np.asarray(w), err_msg=name)
+        # Records: [k_lo, span, packed weights...] per token; each weight's
+        # bf16 bits sit in both halves of its word.
+        g, w = np.asarray(got[3]), np.asarray(want[3])
+        record = TOPK * split + 2
+        heads = np.zeros(g.shape, bool)
+        for t in range(tokens_per_rank):
+            heads[t * record : t * record + 2] = True
+        np.testing.assert_array_equal(g[heads], w[heads])
+        ulps = _bf16_ulps(
+            (g[~heads] & 0xFFFF).astype(np.uint16).view(jnp.bfloat16),
+            (w[~heads] & 0xFFFF).astype(np.uint16).view(jnp.bfloat16),
+        )
+        assert ulps.max() <= 1, ulps.max()
+
+
+def test_routed_weights_match_the_unfused_ops_in_float32():
+    """The renormalized weights before rounding: the same within f32 ulps."""
+    from vllm_torchtpu.kernels.routing_moe_replicated import _route
+
+    rng = np.random.default_rng(0)
+    logits, padding = _router_logits(64, "normal", rng)
+    ids, w = _route(logits, np.zeros((64, 1), np.int32), TOPK, jnp.float32)
+    scores = jax.nn.softmax(logits.astype(jnp.float32), axis=-1)
+    rw, rids = router_topk.select(scores, TOPK, interpret=True)
+    rw = rw / jnp.maximum(rw.sum(-1, keepdims=True), 1e-20)
+    np.testing.assert_array_equal(np.asarray(ids), np.asarray(rids))
+    np.testing.assert_allclose(np.asarray(w), np.asarray(rw), rtol=2e-6, atol=0)
+
+
+def test_routed_nan_row_is_poisoned_like_the_unfused_ops():
+    from vllm_torchtpu.kernels.routing_moe_replicated import _route
+
+    logits = np.zeros((8, EXPERTS), np.float32)
+    logits[0, 17] = np.nan
+    logits[1] = np.arange(EXPERTS)
+    logits = jnp.asarray(logits, jnp.bfloat16)
+    ids, w = _route(logits, np.zeros((8, 1), np.int32), TOPK, jnp.float32)
+    rids, rw = _select_experts(logits, jnp.zeros(8, bool))
+    np.testing.assert_array_equal(np.asarray(ids), np.asarray(rids))
+    assert np.isnan(np.asarray(w)[0]).all() and np.isnan(np.asarray(rw)[0]).all()
+    assert sorted(np.asarray(ids)[0].tolist()) == list(range(TOPK))

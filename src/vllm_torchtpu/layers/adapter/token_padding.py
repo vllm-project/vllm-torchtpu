@@ -174,6 +174,14 @@ def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
         _padding_state.update(num_valid_tokens, num_padded_tokens)
 
 
+def local_padding_mask(num_tokens: int) -> torch.Tensor | None:
+    """The padding mask of this rank's `num_tokens` local rows, not token
+    sharded, or None without padding state."""
+    if _padding_state is None:
+        return None
+    return _local_padding_mask(_padding_state, num_tokens, False)
+
+
 def _local_padding_mask(
     state: "TokenPaddingState | _RowSubsetPadding",
     num_tokens: int,

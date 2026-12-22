@@ -36,8 +36,10 @@ elsewhere with XLA's. That op runs on kernels/routing_moe_replicated.py where
 its shapes allow, which computes tokamax's index glue in one kernel.
 
 The experts are picked before the op by the shared router
-(moe_routing.route). The whole layer is one op over the EP mesh that takes
-this rank's tokens and returns this rank's tokens, built at weight load.
+(moe_routing.route), except in the replicated-token op of a plain softmax
+router, which takes the router logits and picks the experts in the dispatch
+kernel. The whole layer is one op over the EP mesh that takes this rank's
+tokens and returns this rank's tokens, built at weight load.
 
 Expert slices (TPU_ROUTING_MOE_EXPERT_SPLIT=S): routing_gmm streams the
 weights of every expert a device holds rows for, and each call waits for the
@@ -91,9 +93,9 @@ from vllm_torchtpu.distributed.ep_mesh import (
     ep_rank_order,
     mesh_device_attributes,
 )
-from vllm_torchtpu.kernels import routing_moe_replicated
+from vllm_torchtpu.kernels import router_topk, routing_moe_replicated
 from vllm_torchtpu.kernels.collectives import staged_tp32
-from vllm_torchtpu.layers.adapter import token_padding
+from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -112,6 +114,10 @@ ROUTING_MOE_EP_SHARD_IDX_ATTR = "routing_moe_ep_shard_idx"
 # The layer attribute holding the op for replicated tokens under MoE SP, or
 # None when TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS is 0.
 ROUTING_MOE_REPLICATED_OP_ATTR = "_routing_moe_replicated_op"
+
+# The layer attribute holding the replicated-token op that takes the router
+# logits and routes them itself, or None (`_router_refusal`).
+ROUTING_MOE_ROUTED_OP_ATTR = "_routing_moe_routed_op"
 
 # Set while tracing a layer whose tokens are on every rank (see module doc).
 _replicated_tokens = False
@@ -319,6 +325,19 @@ def _replicated_routing_moe_staged(
     )(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx)
 
 
+def _route_in_op(
+    router_logits: jax.Array, padding: jax.Array, router
+) -> tuple[jax.Array, jax.Array]:
+    """moe_routing.select_experts for `router` (a softmax router that
+    renormalizes its top-k weights), then zero_routing_weights_for_padding:
+    for buckets the dispatch kernel does not route."""
+    scores = jax.nn.softmax(router_logits.astype(jnp.float32), axis=-1)
+    weights, ids = router_topk.select(scores, router.topk)
+    weights = weights / jnp.maximum(weights.sum(-1, keepdims=True), 1e-20)
+    weights = weights.astype(router.weights_dtype)
+    return jnp.where(padding[:, None], jnp.zeros_like(weights), weights), ids
+
+
 def _moe_fn(
     mesh,
     spec,
@@ -326,12 +345,17 @@ def _moe_fn(
     mesh_expert_order: tuple[int, ...] | None,
     gather_layout=None,
     split: int = 1,
+    router: routing_moe_replicated.Router | None = None,
 ):
     """The JAX function _build_op exports, on global operands laid out by
     spec's partition specs. gather_layout: staged_tp32.layout of the mesh,
     for a replicated-token op with remote scatter whose output all-gather
     runs on staged_tp32. With split > 1 the weights hold expert slices
-    (`_split_experts_fn`) and topk_ids are global expert ids."""
+    (`_split_experts_fn`) and topk_ids are global expert ids. With `router`
+    (replicated tokens, global expert ids in mesh order) the op takes the
+    router logits and the padding mask in place of the picks."""
+    if router is not None and (spec.use_sp or mesh_expert_order is not None):
+        raise ValueError("routing in the op needs replicated tokens in mesh order")
     ep = mesh.shape[EP_AXIS_NAME]
 
     # Every operand is annotated jax.Array: torch_tpu infers static argnums
@@ -346,6 +370,23 @@ def _moe_fn(
         w2_scale: jax.Array,
         ep_shard_idx: jax.Array,
     ) -> jax.Array:
+        topk = topk_ids.shape[1] if router is None else router.topk
+        # With a router the op takes the router logits and the padding mask in
+        # place of the picks: the dispatch kernel routes them where it runs.
+        kernel_router = None
+        if router is not None:
+            if (
+                remote_scatter
+                and routing_moe_replicated.routed_supported(
+                    topk_weights.dtype, topk_weights.shape[1]
+                )
+                and routing_moe_replicated.supported(
+                    x.shape[0], topk, w1.shape[0] // split, ep, split
+                )
+            ):
+                kernel_router = router
+            else:
+                topk_weights, topk_ids = _route_in_op(topk_weights, topk_ids, router)
         if mesh_expert_order is not None:
             relabel = _relabel_table(mesh_expert_order, w1.shape[0] // (ep * split))
             topk_ids = jnp.asarray(relabel, jnp.int32)[topk_ids]
@@ -361,7 +402,7 @@ def _moe_fn(
         moe_plan = _moe_plan(
             remote_scatter,
             num_tokens=x.shape[0],
-            topk=topk_ids.shape[1] * split,
+            topk=topk * split,
             num_experts=w1.shape[0],
             intermediate_size=w2.shape[1],
             split=split,
@@ -370,7 +411,7 @@ def _moe_fn(
             remote_scatter
             and not spec.use_sp
             and routing_moe_replicated.supported(
-                x.shape[0], topk_ids.shape[1], w1.shape[0] // split, ep, split
+                x.shape[0], topk, w1.shape[0] // split, ep, split
             )
         ):
             return routing_moe_replicated.routing_moe(
@@ -388,6 +429,7 @@ def _moe_fn(
                 plan=moe_plan,
                 gather_layout=staged_layout,
                 split=split,
+                router=kernel_router,
             )
         if split > 1:
             # [tokens, topk * split]: every slice of each picked expert (ids
@@ -634,6 +676,7 @@ def _build_op(
     use_sp: bool,
     staged_gather: bool = False,
     split: int = 1,
+    router: routing_moe_replicated.Router | None = None,
 ):
     spec = _moe_spec(mesh, activation, use_sp)
     gather_layout = (
@@ -648,14 +691,21 @@ def _build_op(
     tokens = "sp" if use_sp else "replicated"
     gather = "_staged" if staged_gather else ""
     slices = f"_split{split}" if split > 1 else ""
+    routed = (
+        ""
+        if router is None
+        else f"_routed_top{router.topk}_{jnp.dtype(router.weights_dtype).name}"
+    )
     op = pallas.jax_op(
-        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{gather}{slices}",
-        _moe_fn(mesh, spec, remote_scatter, mesh_expert_order, gather_layout, split),
+        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{gather}{slices}{routed}",
+        _moe_fn(
+            mesh, spec, remote_scatter, mesh_expert_order, gather_layout, split, router
+        ),
         mesh=mesh,
         input_partition_specs=(
             spec.act_pspec,  # x
-            spec.act_pspec,  # topk_weights
-            spec.act_pspec,  # topk_ids
+            spec.act_pspec,  # topk_weights (router: router logits)
+            spec.act_pspec,  # topk_ids (router: padding mask)
             spec.w1_pspec,
             spec.w2_pspec,
             spec.w1_scale_pspec,
@@ -714,6 +764,30 @@ def _split_refusal(layer, ep: int, split: int) -> str | None:
     return None
 
 
+def _router_refusal(layer) -> str | None:
+    """Why the replicated-token op can't pick the layer's experts itself
+    (`routing_moe_replicated.Router`), or None: its router must be the one
+    moe_routing.select_experts runs as a plain softmax top-k with
+    renormalized weights."""
+    if moe_routing._SIMULATION_STRATEGY is not None:
+        return "routing is simulated"
+    if moe_routing._ROUTER_TOPK != "rowmax":
+        return f"TPU_MOE_ROUTER_TOPK={moe_routing._ROUTER_TOPK}"
+    if layer.custom_routing_function is not None:
+        return "the layer has a custom routing function"
+    if getattr(layer, "hash_indices_table", None) is not None:
+        return "the layer routes by token hash"
+    if layer.use_grouped_topk and layer.num_expert_group > 1:
+        return "the layer uses grouped top-k"
+    if layer.scoring_func != "softmax" or not layer.renormalize:
+        return f"scoring {layer.scoring_func}, renormalize={layer.renormalize}"
+    if layer.e_score_correction_bias is not None:
+        return "the layer has a score correction bias"
+    if layer.routed_scaling_factor != 1.0:
+        return f"routed scaling factor {layer.routed_scaling_factor}"
+    return None
+
+
 def _refusal(reason: str) -> ValueError:
     return ValueError(
         f"routing_moe can't run this MoE layer: {reason}. "
@@ -721,10 +795,13 @@ def _refusal(reason: str) -> ValueError:
     )
 
 
-def prebuild_routing_moe(layer, activation: str) -> Any | None:
+def prebuild_routing_moe(
+    layer, activation: str, *, topk_weights_float32: bool = False
+) -> Any | None:
     """Build the routing MoE op for one layer, or None if TPU_USE_ROUTING_MOE is
     off. Raises for a layer it can't run rather than falling back to another
-    backend.
+    backend. topk_weights_float32: the dtype of the routing weights
+    (moe_routing.route's argument), for the op that routes itself.
 
     Called from process_weights_after_loading: resolving the mesh gathers from
     every rank, which a compiled forward can't do.
@@ -769,7 +846,7 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         raise _refusal(reason)
 
     order = None if tuple(order) == tuple(range(ep)) else tuple(order)
-    replicated_op = None
+    replicated_op = routed_op = None
     if moe_config.is_sequence_parallel and envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS:
         if moe_config.dp_size > 1:
             raise _refusal(
@@ -780,7 +857,29 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         replicated_op = _build_op(
             mesh, activation, order, remote_scatter, False, staged, split=split
         )
+        reason = _router_refusal(layer)
+        if reason is None and order is None:
+            router = routing_moe_replicated.Router(
+                topk=layer.moe_config.experts_per_token,
+                weights_dtype=jnp.float32 if topk_weights_float32 else jnp.bfloat16,
+            )
+            routed_op = _build_op(
+                mesh,
+                activation,
+                order,
+                remote_scatter,
+                False,
+                staged,
+                split=split,
+                router=router,
+            )
+        else:
+            logger.info_once(
+                "[MoE]: replicated-token routing_moe takes picked experts: %s.",
+                reason or "the EP ranks are not in mesh order",
+            )
     setattr(layer, ROUTING_MOE_REPLICATED_OP_ATTR, replicated_op)
+    setattr(layer, ROUTING_MOE_ROUTED_OP_ATTR, routed_op)
 
     layer.register_buffer(
         ROUTING_MOE_EP_SHARD_IDX_ATTR,
@@ -844,6 +943,48 @@ def routing_moe(
         hidden_states,
         topk_weights,
         topk_ids.to(torch.int32),
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale_inv,
+        layer.w2_weight_scale_inv,
+        getattr(layer, ROUTING_MOE_EP_SHARD_IDX_ATTR),
+    )
+
+
+def routes_in_op(layer) -> bool:
+    """Whether `routing_moe_from_logits` runs this layer now: replicated
+    tokens, an op that routes (`_router_refusal`), and no routed-experts
+    capture, which reads the picks."""
+    return (
+        _replicated_tokens
+        and getattr(layer, ROUTING_MOE_ROUTED_OP_ATTR, None) is not None
+        and layer.capture_fn is None
+    )
+
+
+def routing_moe_from_logits(
+    layer, hidden_states: torch.Tensor, router_logits: torch.Tensor
+) -> torch.Tensor:
+    """`routing_moe` for replicated tokens with the router's picks made in
+    the op (`routes_in_op`), from router_logits [tokens, experts]: the
+    experts moe_routing.route picks, weighted alike up to the last float32
+    bits before the weights' rounding (routing_moe_replicated._route)."""
+    if not routes_in_op(layer):
+        raise RuntimeError(
+            "routing_moe_from_logits: the layer does not route in the op"
+        )
+    num_tokens = hidden_states.shape[0]
+    padding = (
+        token_padding.local_padding_mask(num_tokens)
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS
+        else None
+    )
+    if padding is None:
+        padding = torch.zeros(num_tokens, dtype=torch.bool, device=hidden_states.device)
+    return getattr(layer, ROUTING_MOE_ROUTED_OP_ATTR)(
+        hidden_states,
+        router_logits,
+        padding,
         layer.w13_weight,
         layer.w2_weight,
         layer.w13_weight_scale_inv,

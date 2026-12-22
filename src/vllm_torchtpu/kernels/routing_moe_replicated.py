@@ -32,10 +32,13 @@ routing_gmm on the whole group sizes from its group's first expert: its rows
 are its group's whole rows, each scattered to the slot of its own slice.
 """
 
+import dataclasses
 import functools
+from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from tokamax._src.ops.experimental.routing_moe.combine import (
@@ -71,6 +74,11 @@ _MAX_TOKENS = 256
 
 # Bounds the lane rows of the output reduction's weight records under slices.
 _MAX_RECORD_ROWS = 8
+
+# `router_topk.NEG` rounded to bf16, so that its low 16 bits are zero.
+_NEG = float(np.asarray(-3.0e38, jnp.bfloat16))
+_HIGH16 = -(1 << 16)  # 0xFFFF0000 as int32
+_TINY = float(jnp.finfo(jnp.bfloat16).tiny)
 
 
 def supported(
@@ -138,10 +146,17 @@ def _exclusive_prefix(sizes: jax.Array) -> jax.Array:
     return jnp.concatenate(out, axis=1)
 
 
-def _kernel(
+def _kernel(shard_ref, ids_ref, w_ref, *out_refs, **params):
+    """`_dispatch` of picks given as top-k ids and weights."""
+    _dispatch(
+        shard_ref, ids_ref[...], w_ref[...].astype(jnp.float32), *out_refs, **params
+    )
+
+
+def _dispatch(
     shard_ref,
-    ids_ref,
-    w_ref,
+    ids,
+    w,
     group_sizes_ref,
     scatter_ref,
     gather_ref,
@@ -151,14 +166,15 @@ def _kernel(
     tokens_per_rank: int,
     split: int,
 ):
-    num_tokens, topk = ids_ref.shape
+    """The dispatch arrays (`dispatch_metadata`) of picks `ids` [T, K] with
+    f32 weights `w` [T, K]."""
+    num_tokens, topk = ids.shape
     picks = num_tokens * topk
     expert_lanes = pl.cdiv(num_experts + 1, LANES) * LANES
     f32, bf16 = jnp.float32, jnp.bfloat16
 
-    w = w_ref[...].astype(f32)
     # A zero weight routes the pick to the skip id `num_experts`.
-    key = jnp.where(w == 0, num_experts, ids_ref[...])
+    key = jnp.where(w == 0, num_experts, ids)
 
     # onehot(k)[t, e] = (token t's k-th pick is expert e).
     expert = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, expert_lanes), 1)
@@ -261,10 +277,76 @@ def _kernel(
             records_ref[r : r + 1, :] = row_words
 
 
-def _hbm_outputs_kernel(body, shard_ref, ids_ref, w_ref, *refs):
+def _route(logits, padding, topk: int, weights_dtype):
+    """Router picks of bf16 `logits` [T, N]: the top `topk` experts of
+    softmax(logits) by repeated max-and-mask (ties to the lowest id), their
+    probabilities renormalized to sum to 1, rounded to `weights_dtype`, and
+    zeroed where `padding` [T, 1] is nonzero. Returns (ids int32, weights f32),
+    [T, topk], weights descending.
+
+    The picks are those of softmax in float32, `router_topk.select`, then
+    renormalization (moe_routing.select_experts): exp is monotonic, and two
+    distinct bf16 logits stay distinct as f32 probabilities, so the logits
+    have the probabilities' order and ties. Each pass reduces one f32 key per
+    expert: the logit with its low 16 mantissa bits, which are zero in a bf16
+    value, set to an expert rank that orders ties by id, so that one max
+    yields the value and the lowest tied id at once. The weights are
+    exp(l_k - l_0) / sum_j exp(l_j - l_0), the renormalized softmax without
+    its full denominator, which cancels: they may differ from the unfused
+    ops' in the last float32 bits. A row holding a NaN routes like an all-NaN
+    row there: ids 0..topk-1, NaN weights.
+    """
+    rows, n = logits.shape
+    f32, i32 = jnp.float32, jnp.int32
+    x = logits.astype(f32)
+    nan_row = jnp.max(jnp.where(x != x, 1.0, 0.0), axis=1, keepdims=True) > 0
+    # Clamp as `router_topk._select_kernel` does (to a bf16 value). A zero
+    # logit becomes the least normal bf16, the next value up: its key must
+    # be a normal float, and exp cannot tell them apart.
+    x = jnp.where((x > _NEG) & jnp.logical_not(nan_row), x, _NEG)
+    x = jnp.where(x == 0, _TINY, x)
+    bits = jax.lax.bitcast_convert_type(x, i32)
+    expert = jax.lax.broadcasted_iota(i32, (rows, n), 1)
+    # A larger low part makes a positive key larger, a negative one smaller.
+    rank = jnp.where(bits < 0, expert, (n - 1) - expert)
+    key = jax.lax.bitcast_convert_type(bits | rank, f32)
+    lane = jax.lax.broadcasted_iota(i32, (rows, topk), 1)
+    ids = jnp.zeros((rows, topk), i32)
+    w = jnp.zeros((rows, topk), f32)
+    top = None
+    for j in range(topk):
+        m = jnp.max(key, axis=1, keepdims=True)
+        m_bits = jax.lax.bitcast_convert_type(m, i32)
+        value = jax.lax.bitcast_convert_type(m_bits & _HIGH16, f32)
+        top = value if top is None else top
+        low = m_bits & 0xFFFF
+        ids = jnp.where(lane == j, jnp.where(m_bits < 0, low, (n - 1) - low), ids)
+        w = jnp.where(lane == j, jnp.exp(value - top), w)
+        key = jnp.where(key == m, -jnp.inf, key)
+    w = w / jnp.sum(w, axis=1, keepdims=True)
+    # No logit above the clamp: keep the row poisonous, as the unfused ops do.
+    w = jnp.where(top <= _NEG, jnp.nan, w)
+    w = w.astype(weights_dtype).astype(f32)
+    return ids, jnp.where(padding != 0, 0.0, w)
+
+
+def _routed_kernel(
+    shard_ref, logits_ref, padding_ref, *out_refs, topk, weights_dtype, **params
+):
+    """`_dispatch` of the router picks (`_route`) of `logits_ref`."""
+    rows = logits_ref.shape[0]
+    # padding [1, T] onto the tokens' sublanes: a masked sum, exact.
+    row = jax.lax.broadcasted_iota(jnp.int32, (rows, rows), 0)
+    col = jax.lax.broadcasted_iota(jnp.int32, (rows, rows), 1)
+    padding = jnp.sum(jnp.where(row == col, padding_ref[...], 0), axis=1, keepdims=True)
+    ids, w = _route(logits_ref[...], padding, topk, weights_dtype)
+    _dispatch(shard_ref, ids, w, *out_refs, **params)
+
+
+def _hbm_outputs_kernel(body, shard_ref, a_ref, b_ref, *refs):
     """Runs `body` on VMEM copies of the outputs, then copies them out."""
     outputs, vmem, sems = refs[:4], refs[4:8], refs[8]
-    body(shard_ref, ids_ref, w_ref, *vmem)
+    body(shard_ref, a_ref, b_ref, *vmem)
     copies = [
         pltpu.make_async_copy(v, o, sems.at[i])
         for i, (v, o) in enumerate(zip(vmem, outputs, strict=True))
@@ -273,6 +355,67 @@ def _hbm_outputs_kernel(body, shard_ref, ids_ref, w_ref, *refs):
         c.start()
     for c in copies:
         c.wait()
+
+
+def _dispatch_call(
+    body,
+    shard: jax.Array,
+    a: jax.Array,
+    b: jax.Array,
+    *,
+    num_tokens: int,
+    topk: int,
+    num_experts: int,
+    tokens_per_rank: int,
+    split: int,
+    interpret: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """The dispatch kernel with `body`(shard_ref, a_ref, b_ref, outputs...)
+    and its outputs reshaped as `dispatch_metadata` returns them."""
+    ep_size = num_tokens // tokens_per_rank
+    if not supported(num_tokens, topk, num_experts, ep_size, split):
+        raise ValueError(
+            f"unsupported dispatch shape {(num_tokens, topk)} at {tokens_per_rank} "
+            f"tokens per rank, {num_experts} experts in {split} slice(s)"
+        )
+    rows = num_tokens * topk * split // LANES
+    record_rows = pl.cdiv(tokens_per_rank * (topk * split + 2), LANES)
+    out_shape = (
+        jax.ShapeDtypeStruct((pl.cdiv(num_experts, LANES), LANES), jnp.int32),
+        jax.ShapeDtypeStruct((rows, LANES), jnp.int32),
+        jax.ShapeDtypeStruct((rows, LANES), jnp.int32),
+        jax.ShapeDtypeStruct((record_rows, LANES), jnp.int32),
+    )
+    sizes, scatter, gather, records = pl.pallas_call(
+        functools.partial(
+            _hbm_outputs_kernel,
+            functools.partial(
+                body,
+                num_experts=num_experts,
+                tokens_per_rank=tokens_per_rank,
+                split=split,
+            ),
+        ),
+        out_shape=tuple(pltpu.HBM(o.shape, o.dtype) for o in out_shape),
+        # Inputs whole in VMEM; outputs written to HBM by the kernel, where
+        # routing_gmm and the output reduction read them.
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+        ],
+        out_specs=[pl.BlockSpec(memory_space=pl.ANY)] * len(out_shape),
+        scratch_shapes=[pltpu.VMEM(o.shape, o.dtype) for o in out_shape]
+        + [pltpu.SemaphoreType.DMA((len(out_shape),))],
+        name="routing_moe_dispatch",
+        interpret=interpret,
+    )(shard.astype(jnp.int32), a, b)
+    return (
+        sizes.reshape(-1)[:num_experts],
+        scatter.reshape(-1),
+        gather.reshape(-1),
+        records.reshape(-1),
+    )
 
 
 @functools.partial(
@@ -311,49 +454,73 @@ def dispatch_metadata(
     ``interpret`` runs the kernel on the host, for tests without a TPU.
     """
     num_tokens, topk = topk_ids.shape
-    ep_size = num_tokens // tokens_per_rank
-    if not supported(num_tokens, topk, num_experts, ep_size, split):
-        raise ValueError(
-            f"unsupported dispatch shape {topk_ids.shape} at {tokens_per_rank} "
-            f"tokens per rank, {num_experts} experts in {split} slice(s)"
-        )
-    rows = num_tokens * topk * split // LANES
-    record_rows = pl.cdiv(tokens_per_rank * (topk * split + 2), LANES)
-    out_shape = (
-        jax.ShapeDtypeStruct((pl.cdiv(num_experts, LANES), LANES), jnp.int32),
-        jax.ShapeDtypeStruct((rows, LANES), jnp.int32),
-        jax.ShapeDtypeStruct((rows, LANES), jnp.int32),
-        jax.ShapeDtypeStruct((record_rows, LANES), jnp.int32),
-    )
-    sizes, scatter, gather, records = pl.pallas_call(
-        functools.partial(
-            _hbm_outputs_kernel,
-            functools.partial(
-                _kernel,
-                num_experts=num_experts,
-                tokens_per_rank=tokens_per_rank,
-                split=split,
-            ),
-        ),
-        out_shape=tuple(pltpu.HBM(o.shape, o.dtype) for o in out_shape),
-        # Inputs whole in VMEM; outputs written to HBM by the kernel, where
-        # routing_gmm and the output reduction read them.
-        in_specs=[
-            pl.BlockSpec(memory_space=pltpu.SMEM),
-            pl.BlockSpec(memory_space=pltpu.VMEM),
-            pl.BlockSpec(memory_space=pltpu.VMEM),
-        ],
-        out_specs=[pl.BlockSpec(memory_space=pl.ANY)] * len(out_shape),
-        scratch_shapes=[pltpu.VMEM(o.shape, o.dtype) for o in out_shape]
-        + [pltpu.SemaphoreType.DMA((len(out_shape),))],
-        name="routing_moe_dispatch",
+    return _dispatch_call(
+        _kernel,
+        shard,
+        topk_ids.astype(jnp.int32),
+        topk_weights,
+        num_tokens=num_tokens,
+        topk=topk,
+        num_experts=num_experts,
+        tokens_per_rank=tokens_per_rank,
+        split=split,
         interpret=interpret,
-    )(shard.astype(jnp.int32), topk_ids.astype(jnp.int32), topk_weights)
-    return (
-        sizes.reshape(-1)[:num_experts],
-        scatter.reshape(-1),
-        gather.reshape(-1),
-        records.reshape(-1),
+    )
+
+
+def routed_supported(logits_dtype, num_experts: int) -> bool:
+    """Whether `routed_dispatch_metadata` takes router logits of this dtype
+    over `num_experts` experts (besides `supported`): `_route`'s keys hold a
+    bf16 value and an expert id."""
+    return jnp.dtype(logits_dtype) == jnp.bfloat16 and num_experts <= 1 << 16
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "topk",
+        "tokens_per_rank",
+        "split",
+        "weights_dtype",
+        "interpret",
+    ),
+)
+def routed_dispatch_metadata(
+    router_logits: jax.Array,
+    padding: jax.Array,
+    shard: jax.Array,
+    *,
+    topk: int,
+    tokens_per_rank: int,
+    split: int = 1,
+    weights_dtype=jnp.bfloat16,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """`dispatch_metadata` of the router's picks, routed in the same kernel.
+
+    router_logits [T, E] bf16 over the E whole experts, padding [T] (nonzero:
+    a padded token, whose weights are zeroed). The picks are
+    moe_routing.select_experts' for a softmax router that renormalizes its
+    top `topk` weights and rounds them to `weights_dtype` (`_route`).
+    """
+    num_tokens, num_experts = router_logits.shape
+    if not routed_supported(router_logits.dtype, num_experts):
+        raise ValueError(
+            f"unsupported router logits {router_logits.dtype}[{num_experts}]"
+        )
+    return _dispatch_call(
+        functools.partial(
+            _routed_kernel, topk=topk, weights_dtype=jnp.dtype(weights_dtype)
+        ),
+        shard,
+        router_logits,
+        padding.astype(jnp.int32).reshape(1, num_tokens),
+        num_tokens=num_tokens,
+        topk=topk,
+        num_experts=num_experts,
+        tokens_per_rank=tokens_per_rank,
+        split=split,
+        interpret=interpret,
     )
 
 
@@ -441,10 +608,20 @@ def _output_reduce(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class Router:
+    """A softmax router that picks `topk` experts, renormalizes their
+    weights and rounds them to `weights_dtype` (`_route`), run in the
+    dispatch kernel."""
+
+    topk: int
+    weights_dtype: Any
+
+
 def _replicated_moe_local(
     x: jax.Array,
-    topk_weights: jax.Array,
-    topk_ids: jax.Array,
+    a: jax.Array,
+    b: jax.Array,
     w1: jax.Array,
     w2: jax.Array,
     w1_scale: jax.Array,
@@ -454,6 +631,7 @@ def _replicated_moe_local(
     cfg: tk_config.RoutingMoEConfig,
     gather_layout=None,
     split: int = 1,
+    router: Router | None = None,
 ) -> jax.Array:
     """tokamax's per-device routing MoE (modular._routing_moe_local) for
     replicated tokens with remote scatter: the sort, group sizes, row maps
@@ -462,9 +640,13 @@ def _replicated_moe_local(
     sums only this rank's tokens (`_output_reduce`). With `gather_layout`
     (staged_tp32.layout of the mesh) the output all-gather runs on
     staged_tp32 instead of XLA's ring. With `split` > 1 the weights hold
-    expert slices and topk_ids are the whole experts' (module doc).
+    expert slices and the picks are the whole experts' (module doc).
+
+    `a`, `b` are the picks' weights and ids [T, K], or with `router` the
+    router logits [T, E] and padding mask [T] (`routed_dispatch_metadata`).
     """
-    num_tokens, topk = topk_ids.shape
+    num_tokens = x.shape[0]
+    topk = b.shape[1] if router is None else router.topk
     local_experts = w1.shape[0]
     ep = jax.lax.axis_size(cfg.spec.ep_axis)
     tokens_per_rank = num_tokens // ep
@@ -473,14 +655,25 @@ def _replicated_moe_local(
     w2_arg = tk_arg.SingleWeightWrapper.create(w2, w2_scale, None)
     x_compact = tk_pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
 
-    group_sizes, scatter, gather, records = dispatch_metadata(
-        topk_ids,
-        topk_weights,
-        shard,
-        num_experts=local_experts * ep // split,
-        tokens_per_rank=tokens_per_rank,
-        split=split,
-    )
+    if router is None:
+        group_sizes, scatter, gather, records = dispatch_metadata(
+            b,
+            a,
+            shard,
+            num_experts=local_experts * ep // split,
+            tokens_per_rank=tokens_per_rank,
+            split=split,
+        )
+    else:
+        group_sizes, scatter, gather, records = routed_dispatch_metadata(
+            a,
+            b,
+            shard,
+            topk=router.topk,
+            tokens_per_rank=tokens_per_rank,
+            split=split,
+            weights_dtype=router.weights_dtype,
+        )
     # The whole experts of this device's group start at the group's first
     # whole expert, in the order of the group's slices on each member.
     # (Unsigned: signed division's sign fix-up adds scalar XLA ops per call.)
@@ -532,16 +725,20 @@ def routing_moe(
     plan: tk_plan.RoutingMoEPlan,
     gather_layout=None,
     split: int = 1,
+    router: Router | None = None,
 ) -> jax.Array:
     """tk_modular.routing_moe for replicated tokens with remote scatter, on
     `_replicated_moe_local`: same spec, plan and sharding. gather_layout,
     split: see `_replicated_moe_local`; with split > 1 the spec is that of
-    the slices' picks, as tk_modular.routing_moe gets them."""
+    the slices' picks, as tk_modular.routing_moe gets them. With `router`,
+    topk_weights and topk_ids are the router logits [T, E] and the padding
+    mask [T], and the dispatch kernel picks the experts (`_route`)."""
+    topk = topk_ids.shape[1] if router is None else router.topk
     moe_spec = tk_moe_spec.RoutingMoESpec.create(
         x=tk_spec.ActivationSpec(
             row_size=x.shape[0], col_size=x.shape[1], dtype=x.dtype, quant=None
         ),
-        topk=topk_ids.shape[1] * split,
+        topk=topk * split,
         w1=tk_arg.SingleWeightWrapper.create(
             w1, w1_scale, None, fused_gate_up=True
         ).spec,
@@ -568,7 +765,11 @@ def routing_moe(
         raise ValueError("routing_moe_replicated does not support live_group_walk")
     return jax.shard_map(
         functools.partial(
-            _replicated_moe_local, cfg=cfg, gather_layout=gather_layout, split=split
+            _replicated_moe_local,
+            cfg=cfg,
+            gather_layout=gather_layout,
+            split=split,
+            router=router,
         ),
         mesh=mesh,
         in_specs=(

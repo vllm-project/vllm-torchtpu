@@ -49,6 +49,7 @@ def _moe_config(
         dp_size=dp_size,
         is_sequence_parallel=sequence_parallel,
         skip_final_all_reduce=skip_final_all_reduce,
+        experts_per_token=2,
     )
 
 
@@ -63,6 +64,15 @@ def _layer(experts=4, hidden=8, inter=16, **overrides):
     layer.w2_weight_scale_inv = torch.ones(experts, 1, 1, hidden)
     layer.global_num_experts = experts * _STUB_EP
     layer.moe_config = _moe_config()
+    # A plain softmax router that renormalizes (`_router_refusal`).
+    layer.scoring_func = "softmax"
+    layer.renormalize = True
+    layer.e_score_correction_bias = None
+    layer.routed_scaling_factor = 1.0
+    layer.custom_routing_function = None
+    layer.use_grouped_topk = False
+    layer.num_expert_group = None
+    layer.capture_fn = None
     for name, value in overrides.items():
         setattr(layer, name, value)
     return layer
@@ -76,6 +86,7 @@ def _prebuild(
     build_op=None,
     additional_config=None,
     mesh_devices=None,
+    topk_weights_float32=False,
 ):
     """Call prebuild with the distributed lookups and the op build stubbed."""
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP}) if has_mesh else None
@@ -93,7 +104,9 @@ def _prebuild(
             bridge, "mesh_device_attributes", return_value=list(mesh_devices or [])
         ),
     ):
-        return bridge.prebuild_routing_moe(layer, activation="silu")
+        return bridge.prebuild_routing_moe(
+            layer, activation="silu", topk_weights_float32=topk_weights_float32
+        )
 
 
 def _slice_2x2x4():
@@ -193,11 +206,102 @@ def test_sequence_parallel_builds_a_replicated_token_op(min_tokens):
             additional_config={"tpu_moe_remote_scatter": True},
         )
     replicated = getattr(layer, bridge.ROUTING_MOE_REPLICATED_OP_ATTR)
+    routed = getattr(layer, bridge.ROUTING_MOE_ROUTED_OP_ATTR)
     if not min_tokens:
-        assert replicated is None and len(seen) == 1
+        assert replicated is None and routed is None and len(seen) == 1
         return
-    assert replicated == "op1"
-    assert [(args[3], args[4]) for args in seen] == [(True, False), (True, True)]
+    assert (replicated, routed) == ("op1", "op2")
+    assert [(args[3], args[4]) for args in seen] == [
+        (True, False),
+        (True, False),
+        (True, True),
+    ]
+
+
+def _prebuild_routed(layer, *, ep_order=(0, 1), topk_weights_float32=False):
+    """Prebuild an SP layer with replicated tokens; returns each op build's
+    router (None for the ops that take picks)."""
+    routers = []
+    with patch.object(envs, "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", 256):
+        _prebuild(
+            layer,
+            ep_order=ep_order,
+            build_op=lambda *a, **kw: routers.append(kw.get("router")) or "op",
+            additional_config={"tpu_moe_remote_scatter": True},
+            topk_weights_float32=topk_weights_float32,
+        )
+    return routers
+
+
+@pytest.mark.parametrize("float32", [False, True], ids=["bf16", "f32"])
+def test_replicated_tokens_get_an_op_that_routes(float32):
+    """A plain softmax router's layer also gets a replicated-token op that
+    takes the router logits: top-k of the layer, weights in route's dtype."""
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True))
+    routers = _prebuild_routed(layer, topk_weights_float32=float32)
+    assert routers[:2] == [None, None]
+    assert routers[2].topk == 2
+    assert routers[2].weights_dtype == (jnp.float32 if float32 else jnp.bfloat16)
+    assert getattr(layer, bridge.ROUTING_MOE_ROUTED_OP_ATTR) == "op"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"scoring_func": "sigmoid"},
+        {"renormalize": False},
+        {"e_score_correction_bias": torch.zeros(8)},
+        {"routed_scaling_factor": 2.5},
+        {"custom_routing_function": lambda **kw: None},
+        {"use_grouped_topk": True, "num_expert_group": 4},
+        {"hash_indices_table": torch.zeros(3, 2)},
+    ],
+    ids=["sigmoid", "no_renorm", "bias", "scaling", "custom", "grouped", "hash"],
+)
+def test_other_routers_keep_the_shared_router(overrides):
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True), **overrides)
+    assert _prebuild_routed(layer) == [None, None]
+    assert getattr(layer, bridge.ROUTING_MOE_ROUTED_OP_ATTR) is None
+
+
+def test_routing_in_the_op_needs_the_mesh_order():
+    """A mesh holding the EP ranks out of order relabels the picks, which the
+    dispatch kernel's ids are not: that layer keeps the shared router."""
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True))
+    assert _prebuild_routed(layer, ep_order=(1, 0)) == [None, None]
+
+
+@pytest.mark.parametrize("skip_padded", [True, False], ids=["skip", "flag_off"])
+def test_routing_moe_from_logits_hands_the_op_logits_and_padding(skip_padded):
+    """Under replicated tokens, the routed op gets the router logits and the
+    step's padding mask (all False with TPU_MOE_SKIP_PADDED_TOKENS off)."""
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True))
+    layer.register_buffer(
+        bridge.ROUTING_MOE_EP_SHARD_IDX_ATTR, torch.tensor([0], dtype=torch.int32)
+    )
+    calls = []
+    setattr(layer, bridge.ROUTING_MOE_ROUTED_OP_ATTR, lambda *a: calls.append(a))
+    assert not bridge.routes_in_op(layer)  # tokens not replicated
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    state.update(2, 4)
+    token_padding.set_padding_state(state)
+    logits = torch.ones(4, 8, dtype=torch.bfloat16)
+    try:
+        with (
+            patch.object(envs, "TPU_MOE_SKIP_PADDED_TOKENS", skip_padded),
+            bridge.replicated_tokens(),
+        ):
+            assert bridge.routes_in_op(layer)
+            bridge.routing_moe_from_logits(layer, torch.ones(4, 8), logits)
+            layer.capture_fn = lambda ids: None
+            assert not bridge.routes_in_op(layer)  # the capture reads the picks
+    finally:
+        token_padding.set_padding_state(None)
+    (args,) = calls
+    assert args[1] is logits
+    want = [False, False, True, True] if skip_padded else [False] * 4
+    assert args[2].dtype == torch.bool and args[2].tolist() == want
+    assert args[7].tolist() == [0]
 
 
 @pytest.mark.parametrize(
@@ -744,3 +848,72 @@ def test_replicated_dispatch_matches_tokamax_bitwise(two_devices, padded, split)
     np.testing.assert_array_equal(
         np.asarray(ours, np.float32), np.asarray(theirs, np.float32)
     )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("split", [1, 2], ids=["whole", "split2"])
+@pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
+@pytest.mark.parametrize("rows", [16, 64])
+def test_routed_op_matches_the_op_on_the_router_picks(two_devices, padded, split, rows):
+    """The op that routes (`_moe_fn` with a router) against the op given the
+    picks of the same softmax top-k (`_route_in_op`), on a 2-device mesh: at
+    64 rows the dispatch kernel routes, whose weights may differ from the
+    unfused ops' by a bf16 ulp; at 16 rows (no dispatch kernel) the op
+    routes with the unfused ops, so the outputs are equal bitwise."""
+    from vllm_torchtpu.kernels import routing_moe_replicated
+
+    ep, local, hidden, inter, topk = 2, 4, 256, 256, 2
+    rng = np.random.default_rng(2)
+    w1, w1_scale = _quantize_fp8(
+        rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
+    )
+    w2, w2_scale = _quantize_fp8(
+        rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
+    )
+    x = np.asarray(rng.standard_normal((rows, hidden)) * 0.5, jnp.bfloat16)
+    logits = np.asarray(rng.standard_normal((rows, ep * local)) * 2, jnp.bfloat16)
+    padding = np.arange(rows) >= (rows // 2 if padded else rows)
+    router = routing_moe_replicated.Router(topk=topk, weights_dtype=jnp.bfloat16)
+
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", use_sp=False)
+
+    def put(a, spec):
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec))
+
+    shard_idx = put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec)
+    weights_args = (
+        put(w1, spec.w1_pspec),
+        put(w2, spec.w2_pspec),
+        put(w1_scale, spec.w1_scale_pspec),
+        put(w2_scale, spec.w2_scale_pspec),
+    )
+    if split > 1:
+        weights_args = jax.jit(bridge._split_experts_fn(mesh, split))(
+            *weights_args, shard_idx
+        )
+    weights, ids = jax.jit(bridge._route_in_op, static_argnums=2)(
+        jnp.asarray(logits), jnp.asarray(padding), router
+    )
+    routed = bridge._moe_fn(mesh, spec, True, None, split=split, router=router)
+    plain = bridge._moe_fn(mesh, spec, True, None, split=split)
+    got = jax.jit(routed)(
+        put(x, spec.act_pspec),
+        put(logits, spec.act_pspec),
+        put(padding, spec.act_pspec),
+        *weights_args,
+        shard_idx,
+    )
+    want = jax.jit(plain)(
+        put(x, spec.act_pspec),
+        put(weights, spec.act_pspec),
+        put(ids, spec.act_pspec),
+        *weights_args,
+        shard_idx,
+    )
+    got, want = np.asarray(got, np.float32), np.asarray(want, np.float32)
+    np.testing.assert_array_equal(got[padding], 0.0)
+    if not routing_moe_replicated.supported(rows, topk, ep * local, ep, split):
+        np.testing.assert_array_equal(got, want)
+    np.testing.assert_allclose(got, want, rtol=2e-2, atol=2e-2)
+    assert np.linalg.norm(got - want) <= 1e-2 * np.linalg.norm(want)

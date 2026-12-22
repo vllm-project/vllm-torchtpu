@@ -1205,7 +1205,11 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         setattr(
             self,
             ROUTING_MOE_OP_ATTR,
-            prebuild_routing_moe(layer, activation=activation_str),
+            prebuild_routing_moe(
+                layer,
+                activation=activation_str,
+                topk_weights_float32=self._tpu_topk_weights_float32,
+            ),
         )
 
     def apply_monolithic(
@@ -1270,11 +1274,16 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
         from vllm_torchtpu.layers.adapter.routing_moe import (
+            routes_in_op,
             routing_moe,
+            routing_moe_from_logits,
             routing_moe_supported,
         )
 
         if routing_moe_supported(self):
+            if routes_in_op(layer):
+                # The replicated-token op picks the experts from the logits.
+                return routing_moe_from_logits(layer, x, router_logits)
             # The shared router picks the experts; the op takes this rank's
             # tokens and returns this rank's tokens.
             topk_weights, topk_ids = moe_routing.route(
