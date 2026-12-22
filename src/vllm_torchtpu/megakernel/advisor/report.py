@@ -11,14 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Self-contained static HTML/SVG audit report and offline bucket-schedule export."""
+"""Self-contained static HTML/SVG audit report renderer."""
 
 from __future__ import annotations
 
-import json
 import math
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from .assets import load_report_css
@@ -26,6 +26,7 @@ from .constants import (
     BYTES_PER_GB,
     BYTES_PER_MIB,
     DECISION_TABLE_COLS,
+    E2E_DELTA_THRESHOLD_US,
     GAIN_BASIS_CALIBRATED_E2E,
     HBM_UTILIZATION_CAP,
     INFEASIBLE_DIMMED_COLOR,
@@ -33,11 +34,9 @@ from .constants import (
     INVALID_STATUS_TEXT_COLOR,
     MEGAKERNEL_LABELS,
     MIN_PROVENANCE_BAND_LEN,
-    MIN_VMEM_MIB,
     MOE_MODE_SHORT_HINTS,
     OVERFLOW_STATUS_COLOR,
     PERCENT_SCALE,
-    PHASE_SORT_ORDER,
     PROVENANCE_TAGS,
     SCOPE_HINTS,
     SCOPE_MARKS,
@@ -45,50 +44,61 @@ from .constants import (
     SVG_MIN_FONT_PX,
     SVG_TICKS,
     TFLOPS_DIVISOR,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
+    VMEM_TOKEN_TICKS,
+    canonical_kv_dtype,
 )
 from .models import has_dsa_profile
-from .roofline import evaluate_scopes
+from .regimes import write_bucket_schedule
 from .specs import (
-    BUCKET_CONSUMER_STATUS,
-    BUCKET_SCHEDULE_SCHEMA,
     AdvisorReport,
     AdvisorSweepReport,
-    BucketScheduleEntry,
-    BucketScheduleReport,
-    MoEMode,
-    ScopeUiStatus,
     WorkloadSpec,
     as_scalar_number,
+    find_reference_regime,
+    is_invalid_config_verdict,
+    recommended_scope_dict,
     scope_ui_status,
+    workload_spec_from_serialized,
 )
 from .text_format import (
     derated_gain_pct,
+    e2e_step_floor_info,
     escape_html,
-    find_reference_regime,
+    format_host_table_overrides,
     format_ring_slots,
     format_step_floor_suffix,
     gain_basis_label,
-    recommended_scope_dict,
     report_derated_gain_pct,
-    step_floor_e2e_label,
     step_floor_unit_label,
     vector_register_load_cap_line,
 )
-from .vmem import (
-    compute_per_token_vmem_bytes,
-    effective_moe_mode_for_scope,
-    resolve_effective_mesh,
-)
+from .verdict import find_scope_estimate
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from . import chips
     from .models import ModelProfile
-    from .specs import LayerGroupSearchReport, ProvenanceMetric, RegimeEntry
+    from .specs import (
+        LayerGroupSearchReport,
+        ProvenanceMetric,
+        RegimeEntry,
+        ScopeUiStatus,
+        VmemTickBar,
+    )
 
 __all__ = [
-    "build_bucket_schedule",
+    "DECISION_TABLE_COLS",
+    "DISPLAY_SCOPE_HINTS",
+    "MEGAKERNEL_LABELS",
+    "PROVENANCE_TAGS",
+    "SCOPE_LABELS_HTML",
+    "SCOPE_MARKS",
+    "SVG_GLYPH_EM",
+    "SVG_MIN_FONT_PX",
+    "SVG_TICKS",
+    "VMEM_TOKEN_TICKS",
     "render_advisor_html",
     "render_regime_dot_plot_svg",
     "render_step_band_svg",
@@ -99,40 +109,35 @@ __all__ = [
 
 US_PER_MS = 1000.0
 HEADROOM_EPS_MIB = 1e-6
-UNKNOWN_PHASE_SORT_ORDER = 99
 MIN_PLOT_TOKENS = 4096
-VMEM_TOKEN_TICKS: tuple[int, ...] = (4, 8, 16, 64, 128, 256, 512)
 DECADE_MULTS: tuple[float, ...] = (1.0, 2.0, 5.0)
 SVG_PAD_PX = 16.0
 SVG_GAP_PX = 16.0
 SVG_TITLE_FONT_PX = 15
 SVG_BADGE_FONT_PX = 11
-MOE_MODE_MAP: dict[object, MoEMode] = {
-    "masked_on_chip": "masked_on_chip",
-    "grouped_on_chip": "grouped_on_chip",
-    "grouped_in_hbm": "grouped_in_hbm",
-    "dense_mlp": "dense_mlp",
-}
 MEGA_ONLY_FLAGS: frozenset[str] = frozenset(
     {"multi_call_unmodeled", "microbatch_rerun", "above_default_buckets"}
 )
 HIDDEN_TABLE_FLAGS: frozenset[str] = frozenset({"core_limits_pinned"})
-SCOPE_LABELS_HTML: Mapping[str, str] = {
-    **MEGAKERNEL_LABELS,
-    "single_layer": "PER-LAYER FUSED KERNEL",
-    "per_op": "SEPARATE OPS",
-}
+SCOPE_LABELS_HTML: Mapping[str, str] = MappingProxyType(
+    {
+        **MEGAKERNEL_LABELS,
+        "single_layer": "PER-LAYER FUSED KERNEL",
+        "per_op": "SEPARATE OPS",
+    }
+)
 DOT_PLOT_MARKS: tuple[tuple[str, str], ...] = (
-    ("whole_step scratchpad ceiling", "#009E73"),
     ("single_layer scratchpad ceiling", "#E69F00"),
     ("compute-bound point", "#38BDF8"),
 )
-DISPLAY_SCOPE_HINTS: Mapping[str, str] = {
-    scope_name: hint.replace("in VMEM", "in scratchpad").replace(
-        "VMEM ceiling", "scratchpad ceiling"
-    )
-    for scope_name, hint in SCOPE_HINTS.items()
-}
+DISPLAY_SCOPE_HINTS: Mapping[str, str] = MappingProxyType(
+    {
+        scope_name: hint.replace("in VMEM", "in scratchpad").replace(
+            "VMEM ceiling", "scratchpad ceiling"
+        )
+        for scope_name, hint in SCOPE_HINTS.items()
+    }
+)
 ROLE_DISPLAY_ORDER: tuple[str, ...] = ("decode", "prefill", "saturation")
 CALIBRATED_PRIOR_KEYS: tuple[str, ...] = (
     "launch_gap_us",
@@ -149,7 +154,6 @@ CHART_BG = "var(--chart-bg, #181A2B)"
 MUTED = "var(--muted, #9D9EC4)"
 TEXT_COLOR = "var(--text, #E4E4F7)"
 CALIBRATE_CMD = "python -m vllm_torchtpu.megakernel.advisor calibrate"
-E2E_DELTA_THRESHOLD_US = 0.01
 
 
 def _regime_ui_status(regime_entry: RegimeEntry) -> ScopeUiStatus:
@@ -216,6 +220,20 @@ def _badge(suffix: str, label_html: str, *, title: str = "") -> str:
         f'<span class="badge badge-{escape_html(suffix)}"{title_attr}>'
         f"{label_html}</span>"
     )
+
+
+def _binding_unit_html(raw_unit: object) -> str:
+    """Render a binding hardware unit with distinct styling for PCIe H2D."""
+    unit = "" if raw_unit is None else str(raw_unit)
+    if unit == "pcie":
+        return _badge(
+            "bind-pcie",
+            "pcie (PCIe H2D)",
+            title="PCIe Host-to-Device (H2D) transfer",
+        )
+    if not unit:
+        return _code("")
+    return _code(unit)
 
 
 def _prov_tag(tag: object) -> str:
@@ -343,12 +361,13 @@ class _SvgCanvas:
     ) -> None:
         """Append a horizontal uncertainty whisker with floor/upper attributes."""
         x_lo, x_hi, y_mid = span
-        self._parts.append(
-            f'<line class="uncertainty-whisker" data-floor="{floor_us:.2f}" '
+        attrs = (
+            f'class="uncertainty-whisker" data-floor="{floor_us:.2f}" '
             f'data-upper="{hi_us:.2f}" x1="{x_lo:.2f}" y1="{y_mid:.2f}" '
             f'x2="{x_hi:.2f}" y2="{y_mid:.2f}" stroke="{escape_html(color)}" '
-            'stroke-width="3"/>'
+            'stroke-width="3"'
         )
+        self._elem("line", attrs)
 
     def circle(
         self, center: tuple[float, float], radius: float, attrs: str, title: str = ""
@@ -409,179 +428,9 @@ class _SvgCanvas:
         return "\n".join([*self._parts, "</svg>"])
 
 
-@dataclass(frozen=True, slots=True)
-class _VmemTickBar:
-    """Per-token-tick adaptive static VMEM and ring slot sizing for Chart 1."""
-
-    token_count: int
-    static_mib: float
-    dense_slots: int
-    expert_slots: int
-    raw_max_vmem_tokens: int
-
-
-def _resolve_tick_budget_and_headroom(
-    sweep: AdvisorSweepReport,
-    ref_workload: Mapping[str, object],
-    usable_mib: float,
-) -> tuple[float | None, bool]:
-    """Resolve `vmem_budget_mib` and `vmem_fit_headroom` safely for Chart 1 ticks."""
-    raw_budget = as_scalar_number(ref_workload.get("vmem_budget_mib"))
-    fit_headroom = (
-        bool(ref_workload["vmem_fit_headroom"])
-        if "vmem_fit_headroom" in ref_workload
-        else abs(usable_mib - sweep.vmem_budget_mib) > HEADROOM_EPS_MIB
-    )
-    if raw_budget is not None:
-        return raw_budget, fit_headroom
-    if not sweep.regimes and (
-        sweep.vmem_budget_mib >= MIN_VMEM_MIB
-        and abs(usable_mib - sweep.vmem_budget_mib) > HEADROOM_EPS_MIB
-    ):
-        return sweep.vmem_budget_mib, fit_headroom
-    return None, fit_headroom
-
-
-def _probe_grouped_or_masked_moe_mode(
-    sweep: AdvisorSweepReport,
-    profile: ModelProfile,
-    chip_spec: chips.ChipSpec,
-    base_tick_workload: WorkloadSpec,
-    ref_mrpc: int,
-) -> MoEMode | None:
-    """Recover the fused MoE mode evaluated for `vmem_reference_scope`."""
-    target_moe_scratch = sweep.vmem_breakdown_bytes.get("moe_scratch_bytes")
-    mesh = resolve_effective_mesh(base_tick_workload, chip_spec)
-    candidates: list[tuple[bool, bool, MoEMode]] = []
-    for cand_mode in ("grouped_on_chip", "masked_on_chip"):
-        cand_wl = replace(
-            base_tick_workload, moe_mode=cand_mode, moe_mode_explicit=True
-        )
-        estimates = evaluate_scopes(profile, cand_wl, chip_spec)
-        ref_est = next(
-            (est for est in estimates if est.scope == sweep.vmem_reference_scope),
-            estimates[-1],
-        )
-        capped = (
-            min(ref_est.max_vmem_tokens, ref_mrpc)
-            if ref_mrpc > 0
-            else ref_est.max_vmem_tokens
-        )
-        eff_cand = effective_moe_mode_for_scope(
-            sweep.vmem_reference_scope,
-            cand_wl,
-            mesh.eff_tp,
-            mesh.ep_dp,
-            mesh.max_ici_cores,
-        )
-        breakdown = compute_per_token_vmem_bytes(
-            profile, cand_wl, moe_mode_override=eff_cand
-        )
-        candidates.append(
-            (
-                capped == sweep.max_vmem_tokens,
-                breakdown["moe_scratch_bytes"] == target_moe_scratch,
-                MOE_MODE_MAP[cand_mode],
-            )
-        )
-    matched = [cand for cand in candidates if cand[0]]
-    if len(matched) == 1:
-        return matched[0][2]
-    for _, scratch_ok, cand_mode in matched or candidates:
-        if scratch_ok:
-            return cand_mode
-    return None
-
-
-def _resolve_tick_moe_mode(
-    sweep: AdvisorSweepReport,
-    profile: ModelProfile,
-    chip_spec: chips.ChipSpec,
-    ref_entry: RegimeEntry | None,
-    base_tick_workload: WorkloadSpec,
-) -> tuple[MoEMode, bool]:
-    """Return `(moe_mode, moe_mode_explicit)` matching `sweep`'s VMEM scope."""
-    ref_workload = ref_entry.workload if ref_entry is not None else {}
-    moe_mode_explicit = bool(ref_workload.get("moe_mode_explicit", False))
-    fallback = MOE_MODE_MAP.get(ref_workload.get("moe_mode"), "masked_on_chip")
-    if (
-        moe_mode_explicit
-        or ref_entry is None
-        or profile.num_moe_layers <= 0
-        or profile.num_experts <= 0
-    ):
-        return fallback, moe_mode_explicit
-    if ref_entry.recommended_moe_mode in ("grouped_on_chip", "masked_on_chip"):
-        return MOE_MODE_MAP[ref_entry.recommended_moe_mode], True
-    probed = _probe_grouped_or_masked_moe_mode(
-        sweep,
-        profile,
-        chip_spec,
-        base_tick_workload,
-        _scalar_int(ref_workload.get("max_rows_per_call"), 0),
-    )
-    if probed is not None:
-        return probed, True
-    return fallback, False
-
-
-def _vmem_tick_series(
-    sweep: AdvisorSweepReport,
-    profile: ModelProfile,
-    chip_spec: chips.ChipSpec,
-) -> list[_VmemTickBar]:
-    """Evaluate adaptive ring slots and static VMEM for each Chart 1 token tick."""
-    ref_entry = find_reference_regime(sweep.regimes)
-    ref_workload = ref_entry.workload if ref_entry is not None else {}
-    recommended_layout = sweep.parallelism
-    usable_mib = chip_spec.vmem_usable_bytes / BYTES_PER_MIB
-    vmem_budget, fit_headroom = _resolve_tick_budget_and_headroom(
-        sweep, ref_workload, usable_mib
-    )
-    kv_split = max(
-        1, _scalar_int(ref_workload.get("kv_split"), max(1, recommended_layout.dcp))
-    )
-    base_tick_workload = WorkloadSpec(
-        phase="decode",
-        batch=VMEM_TOKEN_TICKS[0] * recommended_layout.dp,
-        kv_split=kv_split,
-        vmem_alias=bool(ref_workload.get("vmem_alias", True)),
-        vmem_fit_headroom=fit_headroom,
-        vmem_budget_mib=vmem_budget,
-        dma_buffers=sweep.dma_buffers,
-        max_rows_per_call=0,
-        batch_explicit=True,
-    ).with_layout(recommended_layout, override_layer_groups=True)
-    moe_mode, moe_mode_explicit = _resolve_tick_moe_mode(
-        sweep, profile, chip_spec, ref_entry, base_tick_workload
-    )
-    bars: list[_VmemTickBar] = []
-    for token_count in VMEM_TOKEN_TICKS:
-        tick_workload = replace(
-            base_tick_workload,
-            batch=token_count * recommended_layout.dp,
-            moe_mode=moe_mode,
-            moe_mode_explicit=moe_mode_explicit,
-        )
-        estimates = evaluate_scopes(profile, tick_workload, chip_spec)
-        ref = next(
-            (
-                estimate
-                for estimate in estimates
-                if estimate.scope == sweep.vmem_reference_scope
-            ),
-            estimates[-1],
-        )
-        bars.append(
-            _VmemTickBar(
-                token_count,
-                ref.vmem_static_mib,
-                ref.selected_dense_slots,
-                ref.selected_expert_slots,
-                ref.max_vmem_tokens,
-            )
-        )
-    return bars
+def _vmem_tick_series(sweep: AdvisorSweepReport) -> list[VmemTickBar]:
+    """Return precomputed Chart 1 adaptive ring slots and static VMEM ticks."""
+    return list(sweep.vmem_tick_bars)
 
 
 def _vmem_cap_badge(
@@ -590,14 +439,9 @@ def _vmem_cap_badge(
     """Format the Chart 1 scratchpad ceiling badge text."""
     cap_suffix = f", row cap < {raw_max} scratchpad" if row_capped else ""
     fit_txt = f"{sweep.vmem_budget_mib:.1f} MiB"
-    if abs(usable_mib - sweep.vmem_budget_mib) > HEADROOM_EPS_MIB:
-        return (
-            f"Usable Scratchpad Ceiling: {usable_mib:.1f} MiB | "
-            f"Fit: {fit_txt} (T_max={sweep.max_vmem_tokens}{cap_suffix})"
-        )
     return (
-        f"Usable Scratchpad Ceiling: {fit_txt} "
-        f"(T_max={sweep.max_vmem_tokens} tokens{cap_suffix})"
+        f"Usable Scratchpad Ceiling: {usable_mib:.1f} MiB | "
+        f"Fit: {fit_txt} (T_max={sweep.max_vmem_tokens}{cap_suffix})"
     )
 
 
@@ -638,7 +482,7 @@ class _VmemChartGeom:
 def _render_vmem_bar(
     canvas: _SvgCanvas,
     bar_index: int,
-    bar: _VmemTickBar,
+    bar: VmemTickBar,
     sweep: AdvisorSweepReport,
     geom: _VmemChartGeom,
 ) -> None:
@@ -687,16 +531,18 @@ def _render_vmem_bar(
         tok, total_mib, sweep, row_capped=geom.row_capped
     )
     bar_label = f"{total_mib:.1f}M ({badge})"
+    badge_desc = (
+        badge.replace("p cap", " passes, row-capped") if "p cap" in badge else badge
+    )
+    bar_title = f"T={tok}: {total_mib:.1f} MiB ({badge_desc})"
     label_y = max(geom.pad_t + SVG_PAD_PX, op_y - 6.0)
-    if (
-        bar_index % 2 == 1
-        and svg_text_width(bar_label, SVG_BADGE_FONT_PX) > geom.slot_w - 8.0
-    ):
-        label_y = max(geom.pad_t + SVG_PAD_PX + 14.0, label_y + 14.0)
     pill_w = svg_text_width(bar_label, SVG_BADGE_FONT_PX) + 8.0
+    if bar_index % 2 == 1 and pill_w > geom.slot_w:
+        label_y = max(geom.pad_t + SVG_PAD_PX + 14.0, label_y + 14.0)
     canvas.rect(
         (center_x - pill_w / 2.0, label_y - 11.5, pill_w, 15.0),
         'fill="#131722" fill-opacity="0.88" rx="3"',
+        bar_title,
     )
     canvas.text(
         (center_x, label_y),
@@ -714,24 +560,26 @@ def _render_vmem_bar(
     )
 
 
-def _render_vmem_svg(
-    sweep: AdvisorSweepReport,
-    profile: ModelProfile,
-    chip_spec: chips.ChipSpec,
-) -> str:
+def _render_vmem_svg(sweep: AdvisorSweepReport) -> str:
     """Render Chart 1 stacked VMEM token capacity vs usable VMEM budget."""
     chart_w, chart_h, pad_l, pad_t = 960.0, 310.0, 64.0, 42.0
     plot_w, plot_h = chart_w - pad_l - 32.0, chart_h - pad_t - 50.0
-    slot_w = plot_w / len(VMEM_TOKEN_TICKS)
     res_bytes = sweep.vmem_breakdown_bytes["residual_buffer_bytes"]
     res_per_tok = res_bytes / BYTES_PER_MIB
     op_per_tok = (sweep.per_token_vmem_bytes - res_bytes) / BYTES_PER_MIB
-    bars = _vmem_tick_series(sweep, profile, chip_spec)
-    raw_max = bars[0].raw_max_vmem_tokens
+    bars = _vmem_tick_series(sweep)
+    slot_w = plot_w / max(len(bars), 1)
+    raw_max = bars[0].raw_max_vmem_tokens if bars else sweep.max_vmem_tokens
     row_capped = 0 < sweep.max_vmem_tokens < raw_max
-    usable_mib = chip_spec.vmem_usable_bytes / BYTES_PER_MIB
+    chip_spec = sweep.chip_spec
+    usable_mib = (
+        chip_spec.vmem_usable_bytes / BYTES_PER_MIB
+        if chip_spec is not None
+        else sweep.vmem_budget_mib
+    )
     max_total = max(
-        bar.static_mib + (res_per_tok + op_per_tok) * bar.token_count for bar in bars
+        (bar.static_mib + (res_per_tok + op_per_tok) * bar.token_count for bar in bars),
+        default=sweep.vmem_static_mib,
     )
     cap_mib = max(usable_mib * 1.15, sweep.vmem_budget_mib * 1.15, max_total * 1.08)
     geom = _VmemChartGeom(
@@ -793,18 +641,40 @@ def _render_vmem_svg(
     return canvas.render()
 
 
-def _row_limits(regime_entry: RegimeEntry) -> tuple[int, int, int]:
-    """Return `(whole_step_max_tokens, single_layer_max_tokens, ridge_tokens)`."""
+def _row_limits(regime_entry: RegimeEntry) -> tuple[str, int, int, int]:
+    """Return `(multi_scope, multi_max_tokens, single_max_tokens, ridge_tokens)`."""
     ceils = {
         str(scope_dict["scope"]): _scalar_int(scope_dict.get("max_vmem_tokens"))
         for scope_dict in regime_entry.scopes
         if scope_dict.get("feasible")
     }
+    if ceils.get("whole_step", 0) > 0:
+        multi_scope, multi_tokens = "whole_step", ceils["whole_step"]
+    elif ceils.get("layer_group", 0) > 0:
+        multi_scope, multi_tokens = "layer_group", ceils["layer_group"]
+    else:
+        multi_scope, multi_tokens = "", 0
     return (
-        ceils.get("whole_step", 0),
+        multi_scope,
+        multi_tokens,
         ceils.get("single_layer", 0),
         round(_require_metric_float(regime_entry.metrics, "compute_bound_at")),
     )
+
+
+def _dot_plot_legend_marks(
+    row_limits: Sequence[tuple[str, int, int, int]],
+) -> tuple[tuple[str, str], ...]:
+    """Build Chart 2 legend marks from multi-layer scopes plotted across rows."""
+    multi_marks = tuple(
+        (f"{scope} scratchpad ceiling", SCOPE_MARKS[scope][0])
+        for scope in ("whole_step", "layer_group")
+        if any(
+            row_scope == scope and multi_tokens > 0
+            for row_scope, multi_tokens, _, _ in row_limits
+        )
+    )
+    return (*multi_marks, *DOT_PLOT_MARKS)
 
 
 def _scope_floor_us(regime_entry: RegimeEntry, scope_name: str) -> float:
@@ -873,7 +743,7 @@ class _DotPlotGeom:
 
 def _compute_dot_plot_geom(
     regimes: Sequence[RegimeEntry],
-    row_limits: Sequence[tuple[int, int, int]],
+    row_limits: Sequence[tuple[str, int, int, int]],
     row_views: Sequence[tuple[str, str, str, str]],
     mark_labels: Sequence[str],
     title: str,
@@ -889,7 +759,7 @@ def _compute_dot_plot_geom(
         [
             MIN_PLOT_TOKENS,
             *(entry.active_tokens for entry in regimes),
-            *(tok for lims in row_limits for tok in lims if tok > 0),
+            *(tok for _, m, s, r in row_limits for tok in (m, s, r) if tok > 0),
         ]
     )
     ticks = tuple(tick for tick in SVG_TICKS if tick <= hi_tokens)
@@ -908,7 +778,7 @@ def _compute_dot_plot_geom(
             for scope_name in SCOPE_MARKS
         ),
     )
-    top_y = top_base + mark_step * len(DOT_PLOT_MARKS) + 8.0
+    top_y = top_base + mark_step * len(mark_labels) + 8.0
     bottom_y = top_y + row_h * len(regimes)
     return _DotPlotGeom(
         x_start=x_start,
@@ -929,7 +799,7 @@ class _DotPlotRowSpec:
     """Normalized per-row data for Chart 2 dot-plot rendering."""
 
     entry: RegimeEntry
-    limits: tuple[int, int, int]
+    limits: tuple[str, int, int, int]
     right_label: str
     color: str
     text_extra: str
@@ -945,9 +815,14 @@ def _render_dot_plot_row(
     """Render one regime row with limit markers, scope point, and tooltip."""
     entry = row.entry
     center_y = geom.top_y + geom.row_h * idx + geom.row_h / 2.0
-    for (mark_name, mark_color), limit_tokens in zip(
-        DOT_PLOT_MARKS, row.limits, strict=True
-    ):
+    multi_scope, multi_tok, single_tok, ridge_tok = row.limits
+    m_col = SCOPE_MARKS[multi_scope][0] if multi_scope in SCOPE_MARKS else "#009E73"
+    marks = (
+        (f"{multi_scope} scratchpad ceiling", m_col, multi_tok),
+        (*DOT_PLOT_MARKS[0], single_tok),
+        (*DOT_PLOT_MARKS[1], ridge_tok),
+    )
+    for mark_name, mark_color, limit_tokens in marks:
         if limit_tokens > 0:
             mark_x = _tokens_to_x(limit_tokens, geom.x_start, geom.plot_w, geom.log_hi)
             canvas.line(
@@ -969,7 +844,8 @@ def _render_dot_plot_row(
         core_note = f"{core_note}, blocked by {', '.join(entry.core_blockers)}"
     tip = (
         f"{entry.label}: {entry.active_tokens} tokens/core, "
-        f"AI {entry.step_arithmetic_intensity} FLOP/B, {entry.layout} -> "
+        f"AI (Arithmetic Intensity) {entry.step_arithmetic_intensity} FLOP/B, "
+        f"{entry.layout} -> "
         f"{entry.recommended_scope} ({entry.recommended_moe_mode}), "
         f"{entry.step_bound_us:.1f} us [{row.status_note}; {core_note}]"
     )
@@ -1016,7 +892,8 @@ def render_regime_dot_plot_svg(sweep: AdvisorSweepReport) -> str:
     top_base, mark_step = 34.0, 20.0
     row_limits = [_row_limits(entry) for entry in regimes]
     row_views = [_dot_plot_row_view(entry) for entry in regimes]
-    mark_labels = [f"{name} (this row's layout)" for name, _ in DOT_PLOT_MARKS]
+    dot_plot_marks = _dot_plot_legend_marks(row_limits)
+    mark_labels = [f"{name} (this row's layout)" for name, _ in dot_plot_marks]
     title = "Where each workload lands: tokens per core vs on-chip limits"
     geom = _compute_dot_plot_geom(regimes, row_limits, row_views, mark_labels, title)
     canvas = _SvgCanvas(geom.width_px, geom.legend_y + 22.0 * len(SCOPE_MARKS) + 12.0)
@@ -1027,7 +904,7 @@ def render_regime_dot_plot_svg(sweep: AdvisorSweepReport) -> str:
         extra='font-weight="700"',
     )
     for idx, ((_, mark_color), mark_label) in enumerate(
-        zip(DOT_PLOT_MARKS, mark_labels, strict=True)
+        zip(dot_plot_marks, mark_labels, strict=True)
     ):
         label_y = top_base + mark_step * (idx + 1)
         canvas.line(
@@ -1370,6 +1247,16 @@ def _hardware_fact_rows(
     )
     ici_egress_gb_s = chip_spec.ici_egress_bw_bytes_per_s / BYTES_PER_GB
     ici_link_gb_s = chip_spec.ici_link_bw_bytes_per_s / BYTES_PER_GB
+    default_fit_mib = (
+        max(0, chip_spec.vmem_usable_bytes - chip_spec.vmem_fit_headroom_bytes)
+        / BYTES_PER_MIB
+    )
+    fit_overridden = abs(sweep.vmem_budget_mib - default_fit_mib) > HEADROOM_EPS_MIB
+    fit_override_src = (
+        "CHOSEN: explicit vmem_budget_mib or tiles override (above safe core fit)"
+        if sweep.vmem_budget_mib > default_fit_mib + HEADROOM_EPS_MIB
+        else "CHOSEN: explicit vmem_budget_mib or tiles override"
+    )
     spec_rows = [
         (
             "Usable Scratchpad / Core",
@@ -1380,8 +1267,10 @@ def _hardware_fact_rows(
         (
             "Scratchpad Fit Budget / Core",
             f"<strong>{sweep.vmem_budget_mib:.1f} MiB</strong>",
-            "vmem_fit_headroom_bytes",
-            "DERIVED: usable scratchpad minus fit headroom",
+            "vmem_budget_mib_override" if fit_overridden else "vmem_fit_headroom_bytes",
+            fit_override_src
+            if fit_overridden
+            else "DERIVED: usable scratchpad minus fit headroom",
         ),
         (
             "HBM Capacity / Core",
@@ -1441,8 +1330,108 @@ def _hardware_fact_rows(
     return rows
 
 
+def _extension_model_fact_rows(
+    model_profile: ModelProfile,
+    *,
+    kv_page_size: int,
+    residency_by_name: Mapping[str, bool],
+    alt_residency_notes: Mapping[str, str] = MappingProxyType({}),
+) -> list[tuple[str, str, str, str]]:
+    """Build optional sparse-attention, CED, HC, host-table, and KV-page rows."""
+    extra_rows: list[tuple[str, str, str, str]] = []
+    if (sp := model_profile.sparse_attn) is not None:
+        sp_parts = [
+            f"kind={sp.kind}",
+            *(
+                f"{k}={v}"
+                for k, v in (
+                    ("window", sp.window_tokens),
+                    ("select", sp.select_tokens),
+                    ("index_heads", sp.index_heads),
+                    ("kv_owners", len(sp.kv_owners)),
+                    ("index_owners", len(sp.index_owners)),
+                )
+                if v > 0
+            ),
+        ]
+        extra_rows.append(
+            (
+                "Sparse Attention",
+                f"<strong>{escape_html(', '.join(sp_parts))}</strong>",
+                "sparse_attn",
+                "Model SparseAttnSpec",
+            )
+        )
+    if model_profile.ced_boundary > 0:
+        extra_rows.append(
+            (
+                "CED Boundary",
+                (
+                    f"<strong>{model_profile.ced_boundary} / "
+                    f"{model_profile.num_layers} layers</strong>"
+                ),
+                "ced_boundary",
+                "Model CED boundary",
+            )
+        )
+    if (hc := model_profile.hyper_connection) is not None:
+        hc_parts = [
+            f"kind={hc.kind}",
+            f"streams={hc.num_streams}",
+            *(
+                f"{k}={v}"
+                for k, v in (
+                    ("lowrank", hc.lowrank_dim),
+                    ("sinkhorn_iters", hc.sinkhorn_iters),
+                )
+                if v > 0
+            ),
+            *(("final_mixer=True",) if hc.has_final_mixer else ()),
+        ]
+        extra_rows.append(
+            (
+                "Hyper-Connections",
+                f"<strong>{escape_html(', '.join(hc_parts))}</strong>",
+                "hyper_connection",
+                "Model HyperConnectionSpec",
+            )
+        )
+    if model_profile.host_tables:
+        descs = [
+            f"{t.name} ({'hbm' if res else 'cpu'}"
+            f"{f', {alt_note}' if alt_note else ''}, "
+            f"layers={len(t.layers)}, {t.table_bytes_total / BYTES_PER_GB:.2f} GB)"
+            for t in model_profile.host_tables
+            for res in (residency_by_name.get(t.name, t.hbm_resident),)
+            for alt_note in (alt_residency_notes.get(t.name, ""),)
+        ]
+        extra_rows.append(
+            (
+                "Host Lookup Tables",
+                f"<strong>{escape_html(', '.join(descs))}</strong>",
+                "host_tables",
+                "Model HostTableBreakSpec",
+            )
+        )
+    if canonical_kv_dtype(model_profile.kv_dtype) == "turboquant_4bit_nc":
+        extra_rows.append(
+            (
+                "KV Cache Page Size",
+                f"<strong>{kv_page_size} tokens</strong>",
+                "kv_page_size",
+                "TurboQuant 4-bit",
+            )
+        )
+    return extra_rows
+
+
 def _model_fact_rows(
-    model_profile: ModelProfile, model_sources: Mapping[str, str]
+    model_profile: ModelProfile,
+    model_sources: Mapping[str, str],
+    *,
+    kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE,
+    residency_by_name: Mapping[str, bool] = MappingProxyType({}),
+    alt_residency_notes: Mapping[str, str] = MappingProxyType({}),
 ) -> list[tuple[str, str, str]]:
     """Build `(label, value_html, source)` model geometry and dtype rows."""
     attention_desc = (
@@ -1500,6 +1489,12 @@ def _model_fact_rows(
             "Dense MLP",
         ),
         ("Weight & KV Dtypes", dtype_html, "dtypes", "HF config.json"),
+        *_extension_model_fact_rows(
+            model_profile,
+            kv_page_size=kv_page_size,
+            residency_by_name=residency_by_name,
+            alt_residency_notes=alt_residency_notes,
+        ),
     )
     return [
         (label, value_html, model_sources.get(key, default_source))
@@ -1516,6 +1511,45 @@ def _select_prior_metric(regimes: Sequence[RegimeEntry], key: str) -> Provenance
             _require_metric_float(entry.metrics, key)
             return entry.metrics[key]
     return first_metrics[key]
+
+
+def _alt_residency_notes(
+    sweep: AdvisorSweepReport,
+    model_profile: ModelProfile,
+    base_residency: Mapping[str, bool],
+) -> dict[str, str]:
+    """Summarize per-phase host-table residencies differing from decode reference."""
+    if not model_profile.host_tables:
+        return {}
+    notes: dict[str, str] = {}
+    parsed_rows = [
+        (
+            e.phase,
+            dict(
+                workload_spec_from_serialized(
+                    e.workload
+                ).effective_host_table_hbm_overrides
+            ),
+        )
+        for e in sweep.regimes
+        if e.workload
+    ]
+    if not parsed_rows and sweep.prefill_parallelism is not None:
+        parsed_rows = [
+            ("prefill", dict(sweep.prefill_parallelism.host_table_hbm_overrides))
+        ]
+    for tbl in model_profile.host_tables:
+        base_res = base_residency.get(tbl.name, tbl.hbm_resident)
+        seen: dict[str, bool] = {}
+        for phase, ovr_map in parsed_rows:
+            row_res = ovr_map.get(tbl.name, tbl.hbm_resident)
+            if row_res != base_res and phase not in seen:
+                seen[phase] = row_res
+        if seen:
+            notes[tbl.name] = ", ".join(
+                f"{ph}={'hbm' if res else 'cpu'}" for ph, res in seen.items()
+            )
+    return notes
 
 
 def _render_facts_ledger_card(
@@ -1620,11 +1654,46 @@ def _render_facts_ledger_card(
         f"{_prov_tag(provenance_tag)}</div>"
         for label, value_html, provenance_tag in prior_items
     )
+    ref_entry = find_reference_regime(sweep.regimes)
+    kv_page_sz = _scalar_int(
+        None if ref_entry is None else ref_entry.workload.get("kv_page_size"),
+        TURBOQUANT_DEFAULT_PAGE_SIZE,
+    )
+    residency = dict(sweep.host_table_residency)
+    if ref_entry is not None:
+        residency.update(
+            workload_spec_from_serialized(
+                ref_entry.workload
+            ).effective_host_table_hbm_overrides
+        )
+    elif (
+        bool(sweep.parallelism.host_table_hbm_overrides)
+        or sweep.parallelism.execution != "full"
+        or sweep.base_host_table_hbm_overrides is not None
+        or sweep.base_execution is not None
+    ):
+        par_ex = sweep.parallelism.execution
+        par_ov = sweep.parallelism.host_table_hbm_overrides
+        residency.update(
+            WorkloadSpec(
+                execution=sweep.base_execution,
+                host_table_hbm_overrides=sweep.base_host_table_hbm_overrides,
+                layout_execution=par_ex,
+                layout_host_table_hbm_overrides=par_ov,
+            ).effective_host_table_hbm_overrides
+        )
+    alt_notes = _alt_residency_notes(sweep, model_profile, residency)
     hardware_table = _render_fact_table(
         _hardware_fact_rows(sweep, chip_spec, chip_sources)
     )
     model_table = _render_fact_table(
-        _model_fact_rows(model_profile, sweep.model_sources)
+        _model_fact_rows(
+            model_profile,
+            sweep.model_sources,
+            kv_page_size=kv_page_sz,
+            residency_by_name=residency,
+            alt_residency_notes=alt_notes,
+        )
     )
     ledger_sub = _sub(
         "Sourced specs below; values computed from them are tagged DERIVED "
@@ -1650,11 +1719,13 @@ def _render_facts_ledger_card(
 
 def _render_scope_verdict_tag(verdict_str: str, recommended_scope: str) -> str:
     """Render the primary verdict pill tag and optional tie/invalid subtitle."""
-    if verdict_str.startswith("invalid_config("):
+    if is_invalid_config_verdict(verdict_str):
         reasons = verdict_str.removeprefix("invalid_config(").removesuffix(")").strip()
         return '<span class="verdict-tag verdict-invalid">INVALID CONFIG</span>' + _sub(
             _code(reasons)
         )
+    if verdict_str == "hbm_oom":
+        return '<span class="verdict-tag verdict-invalid">HBM OOM</span>'
     if verdict_str.startswith("tie(measure:"):
         knob = verdict_str.removeprefix("tie(measure:").removesuffix(")").strip()
         return '<span class="verdict-tag verdict-tie">TIE</span>' + _sub(
@@ -1787,8 +1858,8 @@ def _scope_row_html(
         f'<td class="tabular">{latency_us:,.1f}</td>'
         for latency_us in (floor_us, upper_us, strict_us, achievable_us)
     )
+    bind = _binding_unit_html(scope_dict.get("binding_unit"))
     if single_mode:
-        bind = _code(str(scope_dict.get("binding_unit") or ""))
         return (
             f"<tr{row_cls}><td>{_badge(raw_scope, scope_name)}</td><td>{feasible}</td>"
             f"<td>{_badge(raw_support, support)}</td>{lat_cells}"
@@ -1803,7 +1874,8 @@ def _scope_row_html(
         f"<td>{_code(support, raw=True)}</td>"
         f'<td class="tabular">{ring_str}</td>'
         f'<td class="tabular">{launches}</td>'
-        f'<td class="tabular">{passes}</td></tr>'
+        f'<td class="tabular">{passes}</td>'
+        f"<td>{bind}</td></tr>"
     )
 
 
@@ -1850,6 +1922,7 @@ def _render_scopes_table(
             "Ring",
             "Launches#",
             "Passes#",
+            "Binding Unit",
         )
     )
     return _html_table(
@@ -1928,18 +2001,20 @@ def _render_decision_row(regime_entry: RegimeEntry) -> str:
     hi_us = max(regime_entry.step_bound_us, regime_entry.step_upper_us)
     metrics = regime_entry.metrics
     throughput = _require_metric_float(metrics, "throughput_tok_s_per_chip")
-    e2e_floor_us = _require_metric_float(metrics, "step_floor_us")
     e2e_band = metrics["step_floor_us"]["band"]
-    e2e_hi_us = (
-        _scalar_float(e2e_band[1], e2e_floor_us)
-        if len(e2e_band) >= MIN_PROVENANCE_BAND_LEN
-        else max(e2e_floor_us, hi_us)
+    has_e2e_scaling, e2e_floor_us, e2e_label, unit_suffix = e2e_step_floor_info(
+        regime_entry.step_bound_us, regime_entry.step_floor_kind, metrics
     )
-    has_e2e_scaling = e2e_floor_us > regime_entry.step_bound_us + E2E_DELTA_THRESHOLD_US
+    e2e_line = ""
+    if has_e2e_scaling and e2e_floor_us is not None:
+        e2e_hi_us = (
+            _scalar_float(e2e_band[1], e2e_floor_us)
+            if len(e2e_band) >= MIN_PROVENANCE_BAND_LEN
+            else max(e2e_floor_us, hi_us)
+        )
+        e2e_line = f"{e2e_label}: {e2e_floor_us:,.1f}..{e2e_hi_us:,.1f} us<br/>"
     unit_label = step_floor_unit_label(regime_entry.step_floor_kind)
-    unit_prefix = f"{unit_label} " if unit_label else ""
-    unit_suffix = format_step_floor_suffix(regime_entry.step_floor_kind)
-    e2e_label = step_floor_e2e_label(regime_entry.step_floor_kind)
+    unit_prefix = f"{unit_label} " if (unit_label and has_e2e_scaling) else ""
     rec_scope_dict = recommended_scope_dict(regime_entry)
     achievable_us = _scalar_float(
         rec_scope_dict.get("step_achievable_us"),
@@ -1954,6 +2029,18 @@ def _render_decision_row(regime_entry: RegimeEntry) -> str:
         _scalar_int(rec_scope_dict.get("selected_expert_slots")),
     )
     ring_sub = _sub(f"ring={_code(ring)}") if ring != "-" else ""
+    bind_sub = _sub(f"bind: {_binding_unit_html(regime_entry.binding_unit)}")
+    ovr_parts: list[str] = []
+    if regime_entry.workload:
+        row_wl = workload_spec_from_serialized(regime_entry.workload)
+        if row_wl.effective_execution != "full":
+            ovr_parts.append(f"execution={_code(row_wl.effective_execution)}")
+        if row_wl.effective_host_table_hbm_overrides:
+            ovr_parts.append(
+                "host_table_hbm="
+                f"{_code(format_host_table_overrides(row_wl.effective_host_table_hbm_overrides))}"
+            )
+    ovr_sub = _sub(" &middot; ".join(ovr_parts)) if ovr_parts else ""
     flags_html = _render_flags_pills(
         regime_entry.flags,
         regime_entry.recommended_scope,
@@ -1961,22 +2048,14 @@ def _render_decision_row(regime_entry: RegimeEntry) -> str:
     )
     scope_cell = (
         f"{_badge(regime_entry.recommended_scope, scope_esc)}"
-        f"{_sub(_code(regime_entry.recommended_moe_mode))}{ring_sub}"
+        f"{_sub(_code(regime_entry.recommended_moe_mode))}{ring_sub}{bind_sub}{ovr_sub}"
     )
     latency_cell_html = (
         f'<td class="tabular"><strong>{unit_prefix}'
         f"{regime_entry.step_bound_us:,.1f} .. {hi_us:,.1f}</strong>"
         f'<div class="kpi-sub tabular" style="text-align: right;">'
-        f"{e2e_label}: {e2e_floor_us:,.1f}..{e2e_hi_us:,.1f} us<br/>"
-        f"derated achievable{unit_suffix}: {achievable_us:,.1f}.."
-        f"{achievable_upper_us:,.1f} us</div></td>"
-        if has_e2e_scaling
-        else (
-            f'<td class="tabular"><strong>{regime_entry.step_bound_us:,.1f} .. '
-            f'{hi_us:,.1f}</strong><div class="kpi-sub tabular" '
-            f'style="text-align: right;">derated achievable: '
-            f"{achievable_us:,.1f}..{achievable_upper_us:,.1f} us</div></td>"
-        )
+        f"{e2e_line}derated achievable{unit_suffix if has_e2e_scaling else ''}: "
+        f"{achievable_us:,.1f}..{achievable_upper_us:,.1f} us</div></td>"
     )
     gain_cell_html = _decision_gain_cell_html(
         regime_entry, metrics, has_e2e_scaling=has_e2e_scaling
@@ -2083,6 +2162,15 @@ def _sweep_executive_kpi_card(sweep: AdvisorSweepReport) -> tuple[str, str, str]
             "No regime rows evaluated.",
         )
     ref_status = _regime_ui_status(ref_entry)
+    if ref_entry.verdict == "hbm_oom":
+        return (
+            "Executive Scope &amp; Core Readiness",
+            '<span class="verdict-tag verdict-invalid">HBM OOM</span>',
+            escape_html(
+                f"{ref_entry.label}: physical HBM OOM "
+                f"(recommended_scope={ref_entry.recommended_scope})"
+            ),
+        )
     if ref_status == "invalid_config":
         return (
             "Executive Scope &amp; Core Readiness",
@@ -2174,7 +2262,10 @@ def _render_sweep_kpi_grid(sweep: AdvisorSweepReport) -> str:
         if sweep.max_vmem_tokens <= 0
         else "Upper bound on rows per call, capped by max_rows_per_call; "
         "not a served limit on its own. "
-    ) + f"Static: {static}; decode layout {rec_lbl}"
+    ) + (
+        f"Scope: {_code(sweep.vmem_reference_scope)} &middot; "
+        f"Static: {static}; decode layout {rec_lbl}"
+    )
     derived_tag = _prov_tag("DERIVED")
     card_specs = (
         _sweep_executive_kpi_card(sweep),
@@ -2296,11 +2387,32 @@ def _render_sweep_html(sweep: AdvisorSweepReport) -> str:
         "<code>chip</code> = 1 physical TPU package (2 cores on tpu7x, 1 core on v6e); "
         "<code>host</code> = 1 CPU VM node attached to 4 chips (8 cores on tpu7x; "
         "single-host is <code>2x2x1</code>); <code>slice</code> = 1 ICI-connected "
-        "multi-chip torus; <code>instance</code> = 1 model replica (<code>1x</code> "
-        "counts instances).</p><p>Scope: where the kernel boundary falls.</p>"
-        f"{_hint_list(DISPLAY_SCOPE_HINTS)}"
-        "<p>MoE mode: where tokens are grouped by expert and "
-        f"where the data lives.</p>{_hint_list(MOE_MODE_SHORT_HINTS)}"
+        "(Inter-Chip Interconnect) multi-chip torus; <code>instance</code> = 1 model "
+        "replica (<code>1x</code> counts instances). "
+        "<strong>Mesh axes:</strong> <code>TP</code> = tensor parallelism; "
+        "<code>DP</code> = data parallelism; <code>EP</code> = expert parallelism; "
+        "<code>PP</code> = pipeline parallelism; "
+        "<code>DCP</code> = decode context parallelism; "
+        "<code>PCP</code> = prefill context parallelism.</p>"
+        "<p><strong>Metrics &amp; phase terms:</strong> "
+        "<code>T_max</code> = single-pass on-chip scratchpad token ceiling "
+        "(bar labels use <code>M</code> = MiB, <code>K</code> = KiB, "
+        "<code>N passes</code> = tiled across N passes, and "
+        "<code>Np cap</code> = N passes capped by <code>max_rows_per_call</code>, "
+        "such as <code>2p cap</code>); "
+        "<code>AI</code> = arithmetic intensity (FLOP/B); "
+        "<code>T_ridge</code> = active tokens per core at the compute-to-HBM ridge; "
+        "<code>TPOT</code> = time per output token (ms); "
+        "<code>H2D</code> = host-to-device transfer over PCIe; "
+        "<code>DCN</code> = data-center network between hosts; "
+        "<code>CED</code> = chunked encoder-decoder split execution mode; "
+        "<code>PLE</code> = per-layer embeddings lookup table; "
+        "<code>GQA</code>/<code>MLA</code>/<code>DSA</code>/<code>QSA</code>/"
+        "<code>CSA</code>/<code>MSA</code>/<code>GDN</code>/<code>KDA</code>/"
+        "<code>mHC</code> = attention, linear-recurrence, and hyper-connection "
+        "layer variants.</p><p>Scope: where the kernel boundary falls.</p>"
+        f"{_hint_list(DISPLAY_SCOPE_HINTS)}<p>MoE mode: where tokens are grouped by "
+        f"expert and where the data lives.</p>{_hint_list(MOE_MODE_SHORT_HINTS)}"
     )
     step_lead = (
         '<p class="kpi-sub">Step bounds are hardware floors, not predictions: across '
@@ -2313,8 +2425,8 @@ def _render_sweep_html(sweep: AdvisorSweepReport) -> str:
         (
             _section_card(
                 f"1. On-Chip Scratchpad Capacity &amp; Single-Pass Token Ceiling "
-                f"(decode layout {rec_lbl})",
-                _render_vmem_svg(sweep, profile, chip_spec),
+                f"({escape_html(sweep.vmem_reference_scope)}, decode layout {rec_lbl})",
+                _render_vmem_svg(sweep),
             ),
             _section_card(
                 "2. Where Each Workload Lands (Tokens per Core vs On-Chip Limits)",
@@ -2344,13 +2456,8 @@ def _render_sweep_html(sweep: AdvisorSweepReport) -> str:
 
 def _single_report_scope_kpi(advisor_report: AdvisorReport) -> tuple[str, str, str]:
     """Build the Recommended Scope KPI card with unit suffix and status badge."""
-    rec_scope = next(
-        (
-            scope_est
-            for scope_est in advisor_report.scopes
-            if scope_est.scope == advisor_report.recommended_scope
-        ),
-        None,
+    rec_scope = find_scope_estimate(
+        advisor_report.scopes, advisor_report.recommended_scope, default=None
     )
     rep_status = scope_ui_status(
         feasible=True if rec_scope is None else rec_scope.feasible,
@@ -2367,6 +2474,8 @@ def _single_report_scope_kpi(advisor_report: AdvisorReport) -> tuple[str, str, s
         scope_kpi_val = (
             '<span class="verdict-tag verdict-invalid">INVALID CONFIG</span>'
         )
+    elif advisor_report.verdict == "hbm_oom":
+        scope_kpi_val = '<span class="verdict-tag verdict-invalid">HBM OOM</span>'
     elif rep_status == "infeasible":
         scope_kpi_val = '<span class="verdict-tag verdict-invalid">INFEASIBLE</span>'
     else:
@@ -2378,17 +2487,12 @@ def _single_report_scope_kpi(advisor_report: AdvisorReport) -> tuple[str, str, s
     floor_sub = f" &middot; step unit{unit_suffix}" if unit_suffix else ""
     if rec_scope is not None and rep_status != "invalid_config":
         floor_sub = f" &middot; floor={rec_scope.step_bound_us:,.1f} us{unit_suffix}"
-        step_floor_metric = advisor_report.metrics.get("step_floor_us")
-        e2e_us = (
-            None
-            if step_floor_metric is None
-            else as_scalar_number(step_floor_metric.get("value"))
+        has_e2e, e2e_us, e2e_lbl, _ = e2e_step_floor_info(
+            rec_scope.step_bound_us,
+            advisor_report.step_floor_kind,
+            advisor_report.metrics,
         )
-        if (
-            e2e_us is not None
-            and e2e_us > rec_scope.step_bound_us + E2E_DELTA_THRESHOLD_US
-        ):
-            e2e_lbl = step_floor_e2e_label(advisor_report.step_floor_kind)
+        if has_e2e:
             floor_sub += f" ({e2e_lbl}: {e2e_us:,.1f} us)"
     return (
         "Recommended Scope",
@@ -2396,7 +2500,7 @@ def _single_report_scope_kpi(advisor_report: AdvisorReport) -> tuple[str, str, s
         f"MoE: {_code(advisor_report.recommended_moe_mode)} &middot; "
         f"build={advisor_report.build_megakernel} &middot; "
         f"rank={escape_html(advisor_report.ranking_metric)} "
-        f"(bind={escape_html(advisor_report.binding_unit)}){floor_sub}",
+        f"(bind={_binding_unit_html(advisor_report.binding_unit)}){floor_sub}",
     )
 
 
@@ -2479,10 +2583,9 @@ def _single_report_verdict_card(advisor_report: AdvisorReport) -> str:
         f"Coverage: {escape_html(advisor_report.coverage)} &middot; "
         f"Basis: {escape_html(gain_basis_label(advisor_report.gain_basis))}"
     )
-    is_invalid = advisor_report.verdict.startswith("invalid_config(")
     core_sub = (
         ""
-        if is_invalid
+        if is_invalid_config_verdict(advisor_report.verdict)
         else _render_core_readiness_sub(
             advisor_report.core_support,
             advisor_report.core_ready_scope,
@@ -2492,9 +2595,28 @@ def _single_report_verdict_card(advisor_report: AdvisorReport) -> str:
     verdict_body = (
         f"<div>{verdict_html}{oom_pill}</div>{core_sub}"
         f"<p>{escape_html(advisor_report.rationale)}</p>{gain_sub}{basis_sub}"
+        f"{_single_report_context_html(advisor_report)}"
         f'<div style="margin-top: 8px;">Flags: {flags_html}</div>'
     )
     return _section_card("Verdict &amp; Rationale", verdict_body)
+
+
+def _single_report_context_html(rep: AdvisorReport) -> str:
+    """Render execution, host-table, KV-page-size, and calibration context lines."""
+    items = [f"Execution: {_code(rep.execution)}"]
+    if rep.execution != "full" or rep.host_table_hbm_overrides:
+        ht_ovr = format_host_table_overrides(rep.host_table_hbm_overrides)
+        items.append(f"Host-Table Overrides: {_code(ht_ovr)}")
+    if rep.kv_page_size is not None:
+        items.append(f"KV Cache Page Size: <strong>{rep.kv_page_size} tokens</strong>")
+    if rep.measurements_source:
+        items.append(f"Measurements: {_code(rep.measurements_source)}")
+    parts = [_sub(" &middot; ".join(items))]
+    if rep.host_table_summary:
+        parts.append(
+            _sub(f"Host Tables: {escape_html('; '.join(rep.host_table_summary))}")
+        )
+    return "".join(parts)
 
 
 def _render_single_report_html(advisor_report: AdvisorReport) -> str:
@@ -2600,187 +2722,4 @@ def write_advisor_html(
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(render_advisor_html(report_data), encoding="utf-8")
-    return output_path
-
-
-def _bucket_sort_key(regime_entry: RegimeEntry) -> tuple[int, str, int, int]:
-    """Return deterministic sort key ordering regimes for bucket coalescing."""
-    return (
-        PHASE_SORT_ORDER.get(regime_entry.phase, UNKNOWN_PHASE_SORT_ORDER),
-        regime_entry.layout,
-        regime_entry.active_tokens,
-        regime_entry.effective_context,
-    )
-
-
-def _entry_is_bucket_eligible(entry: RegimeEntry) -> bool:
-    """Return True when a regime fits HBM/scratchpad and has a feasible scope."""
-    if (
-        not entry.hbm_fits
-        or entry.verdict.startswith("invalid_config(")
-        or entry.max_vmem_tokens <= 0
-    ):
-        return False
-    rec_scope = recommended_scope_dict(entry)
-    return bool(rec_scope.get("feasible", True))
-
-
-def _multi_context_token_boundaries(
-    entries: Sequence[RegimeEntry],
-) -> set[tuple[str, str, int]]:
-    """Return `(phase, layout, active_tokens)` pairs spanning multiple contexts."""
-    contexts_by_token: dict[tuple[str, str, int], set[int]] = {}
-    for entry in entries:
-        key = (entry.phase, entry.layout, entry.active_tokens)
-        contexts_by_token.setdefault(key, set()).add(entry.effective_context)
-    return {key for key, contexts in contexts_by_token.items() if len(contexts) > 1}
-
-
-def _can_coalesce_bucket(
-    prev: BucketScheduleEntry,
-    entry: RegimeEntry,
-    *,
-    split_from_earlier: bool,
-    entry_has_context_split: bool,
-) -> bool:
-    """Return True when `entry` merges into `prev` without overlapping intervals."""
-    prev_key = (
-        prev.phase,
-        prev.layout,
-        prev.step_floor_kind,
-        prev.recommended_scope,
-        prev.recommended_moe_mode,
-        prev.num_vmem_splits,
-        prev.hbm_pool_overflow,
-        prev.verdict,
-        prev.core_support,
-        prev.core_ready_scope,
-        prev.core_blockers,
-    )
-    entry_key = (
-        entry.phase,
-        entry.layout,
-        entry.step_floor_kind,
-        entry.recommended_scope,
-        entry.recommended_moe_mode,
-        entry.num_vmem_splits,
-        entry.hbm_pool_overflow,
-        entry.verdict,
-        entry.core_support,
-        entry.core_ready_scope,
-        entry.core_blockers,
-    )
-    if prev_key != entry_key:
-        return False
-    if entry.active_tokens > prev.max_active_tokens and entry_has_context_split:
-        return False
-    return not (
-        split_from_earlier
-        and entry.active_tokens > prev.max_active_tokens
-        and prev.effective_context != entry.effective_context
-    )
-
-
-def build_bucket_schedule(sweep: AdvisorSweepReport) -> BucketScheduleReport:
-    """Coalesce valid, HBM/scratchpad-fitting regimes into an offline bucket schedule.
-
-    Rows sharing `(phase, layout, active_tokens)` with distinct scopes,
-    verdicts, or core-readiness status across `effective_context` remain
-    separate intervals distinguished by their `effective_context`, and later
-    larger-token rows only merge onto an earlier split interval when their
-    `effective_context` matches and the larger token count does not cross a
-    multi-context boundary. Non-fitting or invalid rows break coalescing
-    without being emitted so buckets never span an OOM gap.
-    """
-    sorted_entries = sorted(sweep.regimes, key=_bucket_sort_key)
-    eligible_entries = [
-        entry for entry in sorted_entries if _entry_is_bucket_eligible(entry)
-    ]
-    multi_ctx_tokens = _multi_context_token_boundaries(eligible_entries)
-    entries: list[BucketScheduleEntry] = []
-    can_coalesce = False
-    split_from_earlier = False
-    for entry in sorted_entries:
-        if not _entry_is_bucket_eligible(entry):
-            can_coalesce = False
-            split_from_earlier = False
-            continue
-        prev = entries[-1] if entries else None
-        has_ctx_split = (
-            entry.phase,
-            entry.layout,
-            entry.active_tokens,
-        ) in multi_ctx_tokens
-        if (
-            can_coalesce
-            and prev is not None
-            and _can_coalesce_bucket(
-                prev,
-                entry,
-                split_from_earlier=split_from_earlier,
-                entry_has_context_split=has_ctx_split,
-            )
-        ):
-            entries[-1] = replace(
-                prev,
-                max_active_tokens=max(prev.max_active_tokens, entry.active_tokens),
-                effective_context=max(prev.effective_context, entry.effective_context),
-                max_vmem_tokens=min(prev.max_vmem_tokens, entry.max_vmem_tokens),
-                num_vmem_splits=max(prev.num_vmem_splits, entry.num_vmem_splits),
-                step_bound_us=max(prev.step_bound_us, entry.step_bound_us),
-            )
-        else:
-            same_group = (
-                prev is not None
-                and prev.phase == entry.phase
-                and prev.layout == entry.layout
-            )
-            split_from_earlier = (
-                same_group
-                and prev is not None
-                and entry.active_tokens <= prev.max_active_tokens
-            )
-            entries.append(
-                BucketScheduleEntry(
-                    phase=entry.phase,
-                    layout=entry.layout,
-                    min_active_tokens=entry.active_tokens,
-                    max_active_tokens=entry.active_tokens,
-                    effective_context=entry.effective_context,
-                    recommended_scope=entry.recommended_scope,
-                    recommended_moe_mode=entry.recommended_moe_mode,
-                    max_vmem_tokens=entry.max_vmem_tokens,
-                    num_vmem_splits=entry.num_vmem_splits,
-                    step_bound_us=entry.step_bound_us,
-                    verdict=entry.verdict,
-                    core_support=entry.core_support,
-                    core_ready_scope=entry.core_ready_scope,
-                    core_blockers=entry.core_blockers,
-                    step_floor_kind=entry.step_floor_kind,
-                    hbm_pool_overflow=entry.hbm_pool_overflow,
-                )
-            )
-            can_coalesce = True
-    return BucketScheduleReport(
-        schema=BUCKET_SCHEDULE_SCHEMA,
-        consumer_status=BUCKET_CONSUMER_STATUS,
-        model=sweep.model,
-        chip=sweep.chip,
-        default_layout=sweep.parallelism.label(),
-        vmem_budget_mib=sweep.vmem_budget_mib,
-        max_vmem_tokens=sweep.max_vmem_tokens,
-        ridge_tokens=sweep.ridge_tokens,
-        buckets=tuple(entries),
-    )
-
-
-def write_bucket_schedule(sweep: AdvisorSweepReport, path: str | Path) -> Path:
-    """Write an `advisor.bucket_schedule.v1` JSON schedule to disk."""
-    output_path = Path(path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    payload_json = (
-        json.dumps(build_bucket_schedule(sweep).to_dict(), indent=2, allow_nan=False)
-        + "\n"
-    )
-    output_path.write_text(payload_json, encoding="utf-8")
     return output_path
