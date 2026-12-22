@@ -55,6 +55,7 @@ from vllm_torchtpu.model_loader_patches import (
     apply_default_runai_streamer_memory_limit,
 )
 from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
+from vllm_torchtpu.platforms.build_app_patch import wrap_build_app
 from vllm_torchtpu.platforms.pcp_validation import (
     PcpStaticSupportValidator,
     effective_step_token_budget,
@@ -328,6 +329,9 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
         # V2: https://github.com/vllm-project/vllm-torchtpu/issues/3723
         if model_config.logits_processors:
             unsupported.append("custom logits processors")
+        # TraceReplayTracker forces plain chunks only, not verify chunks.
+        if model_config.enable_trace_replay and spec is not None:
+            unsupported.append("trace replay with speculative decoding")
     if vllm_config.parallel_config.enable_batch_sharded_sampling:
         unsupported.append("batch-sharded sampling")
     if unsupported:
@@ -390,24 +394,8 @@ def _unwrap_dynamic_compile_fns() -> None:
             )
 
 
-def _patch_api_server_kernel_reload_endpoint() -> None:
-    """Add ``POST /reload_kernel`` to the OpenAI API server.
-
-    Kernel-iteration mode only. Wraps ``api_server.build_app`` so the route
-    is present on the served app; the request body may carry an optional
-    ``{"modules": [...]}`` override of the reloadable module list. Only takes
-    effect in the API-server process (the module is already imported there
-    when the platform activates); worker processes never import it.
-    """
-    if not envs.TPU_KERNEL_ITER_MODE:
-        return
-    import sys
-
-    api_server = sys.modules.get("vllm.entrypoints.openai.api_server")
-    if api_server is None or getattr(api_server, "_tpu_kernel_reload_patch", False):
-        return
-
-    orig_build_app = api_server.build_app
+def _build_app_with_reload_endpoint(orig_build_app):
+    """Adds ``POST /reload_kernel``; its body may override the modules to reload."""
 
     def build_app_with_reload(*args, **kwargs):
         app = orig_build_app(*args, **kwargs)
@@ -436,11 +424,19 @@ def _patch_api_server_kernel_reload_endpoint() -> None:
 
         return app
 
-    api_server.build_app = build_app_with_reload
-    api_server._tpu_kernel_reload_patch = True
+    return build_app_with_reload
+
+
+def _patch_api_server_kernel_reload_endpoint() -> bool | None:
+    """Kernel-iteration mode only; ``False`` until a launcher module is loaded."""
+    if not envs.TPU_KERNEL_ITER_MODE:
+        return None
+    if not wrap_build_app("_tpu_kernel_reload_patch", _build_app_with_reload_endpoint):
+        return False
     logger.info(
         "Applied TPU patch: /reload_kernel dev endpoint (TPU_KERNEL_ITER_MODE)."
     )
+    return None
 
 
 def _validate_peer_replay_config(vllm_config: "VllmConfig | None" = None) -> None:
@@ -460,17 +456,13 @@ def _validate_peer_replay_config(vllm_config: "VllmConfig | None" = None) -> Non
         peer_replay_scheduler,
     )
 
-    scheduler = peer_replay_scheduler(vllm_config)
-    if (
-        scheduler == "claims"
-        and vllm_config is not None
-        and isinstance(vllm_config.additional_config, dict)
-    ):
+    peer_replay_scheduler(vllm_config)
+    if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
+        return
+    if vllm_config is not None and isinstance(vllm_config.additional_config, dict):
         vllm_config.additional_config.setdefault(
             PEER_REPLAY_RUN_ID_KEY, uuid.uuid4().hex[:12]
         )
-    if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
-        return
     # Parse it now, so a bad value fails the launch rather than the precompile
     # that reads it after the model has loaded.
     envs.TPU_PRECOMPILE_PEER_WAIT_S  # noqa: B018
@@ -1126,13 +1118,22 @@ class TpuPlatform(Platform):
         """Move DP metadata onto the TPU for DP+EP.
 
         vLLM builds ``num_tokens_across_dp_cpu`` on CPU, but TPU compiled
-        forwards require tensor arguments to be on device.
+        forwards require tensor arguments to be on device. The runner's counts
+        (``_dp_num_tokens_across_dp``) stay alive and unchanged, so they are
+        copied without blocking and the host does not wait for the device's
+        queued work before each forward.
         """
         dp_metadata = kwargs.get("dp_metadata")
         if dp_metadata is not None:
             t = dp_metadata.num_tokens_across_dp_cpu
             if t.device.type == "cpu":
-                tpu_t = t.to("tpu")
+                # Lazy: importing vllm_torchtpu.layers loads the model layers,
+                # which need vllm.platforms while it is still loading (a cycle).
+                from vllm_torchtpu.layers.core.attention_metadata import (
+                    is_persistent_h2d_source,
+                )
+
+                tpu_t = t.to("tpu", non_blocking=is_persistent_h2d_source(t))
                 try:
                     dp_metadata.num_tokens_across_dp_cpu = tpu_t
                 except Exception:
@@ -1222,6 +1223,7 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
+        _validate_routing_moe_gmm_vmem_fraction(vllm_config)
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
         # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
@@ -1230,6 +1232,7 @@ class TpuPlatform(Platform):
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
+            additional_config_flags.EMIT_PLACEMENT_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
@@ -1299,9 +1302,9 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if (
-            vllm_config.model_config is not None
-            and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
+        if vllm_config.model_config is not None and any(
+            arch in vllm_config.model_config.architectures
+            for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
         ):
             supported = ["BLHNC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
@@ -1557,7 +1560,16 @@ class TpuPlatform(Platform):
         parallel_config = vllm_config.parallel_config
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "vllm_torchtpu.worker.tpu_worker.TPUWorker"
+        # Each TPU worker sees only its own device, not `tpu:<local_rank>`, so
+        # keep DP batch sync on the CPU group even without async scheduling.
+        parallel_config.disable_nccl_for_dp_synchronization = True
         _validate_executable_reload_config(vllm_config)
+
+        # Before the branches below: the --nnodes and Ray branches would accept
+        # the single-host multi-port DP option without applying it.
+        from vllm_torchtpu.distributed import tpu_multiport_dp
+
+        tpu_multiport_dp.validate(vllm_config)
 
         multihost_backend = envs.TPU_MULTIHOST_BACKEND
         if multihost_backend != "ray" and parallel_config.nnodes > 1:
@@ -1604,6 +1616,11 @@ class TpuPlatform(Platform):
                 # binding no longer depends on torchrun-style
                 # RANK/LOCAL_RANK/WORLD_SIZE before vLLM distributed init.
                 os.environ["TORCH_TPU_DP_SIZE"] = str(dp_size)
+                # Single-host --data-parallel-multi-port-external-lb rank
+                # (opt-in, additional_config["tpu_multiport_dp"]): fixes the
+                # shared DP master port and slicebuilder list before the
+                # defaults below.
+                multiport_dp = tpu_multiport_dp.prepare_multiport_dp_env(vllm_config)
                 os.environ.setdefault(
                     "TORCH_TPU_DP_MASTER_ADDR",
                     parallel_config.data_parallel_master_ip or "localhost",
@@ -1627,7 +1644,7 @@ class TpuPlatform(Platform):
                     prepare_mp_multihost_dp_env,
                 )
 
-                if not prepare_mp_multihost_dp_env(
+                if multiport_dp or not prepare_mp_multihost_dp_env(
                     parallel_config, parallel_config.world_size_across_dp
                 ):
                     cls._prepare_singlehost_tpu_env(
@@ -2167,8 +2184,16 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         )
 
 
+# Text model types of Qwen4Exp, whose layers read `tpu_moe_remote_scatter` and
+# `tpu_attn_batched_rpa`.
+_QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
+
+
 def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
-    """Warns when `tpu_moe_remote_scatter` is set without `TPU_USE_ROUTING_MOE`."""
+    """Warns when `tpu_moe_remote_scatter` is set on a model that ignores it.
+
+    Routing MoE layers (TPU_USE_ROUTING_MOE) read it for any model.
+    """
     if not additional_config_flags.additional_config_bool(
         vllm_config, additional_config_flags.MOE_REMOTE_SCATTER_KEY
     ):
@@ -2176,15 +2201,36 @@ def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
     if vllm_config.model_config is None or envs.TPU_USE_ROUTING_MOE:
         return
     model_type = vllm_config.model_config.hf_text_config.model_type
-    logger.warning_once(
-        "tpu_moe_remote_scatter has no effect on model_type=%s "
-        "without TPU_USE_ROUTING_MOE=1.",
-        model_type,
+    if model_type not in _QWEN4_EXP_TEXT_MODEL_TYPES:
+        logger.warning_once(
+            "tpu_moe_remote_scatter has no effect on model_type=%s "
+            "(only Qwen4Exp and TPU_USE_ROUTING_MOE use it).",
+            model_type,
+        )
+
+
+def _validate_routing_moe_gmm_vmem_fraction(vllm_config: VllmConfig) -> None:
+    """Rejects a bad `tpu_routing_moe_gmm_vmem_fraction` before the weights
+    load, and warns when nothing will read it.
+
+    Only TPU_USE_ROUTING_MOE layers read it; Qwen4Exp builds its own plan.
+    """
+    if additional_config_flags.routing_moe_gmm_vmem_fraction(vllm_config) is None:
+        return
+    key = additional_config_flags.ROUTING_MOE_GMM_VMEM_FRACTION_KEY
+    model_config = vllm_config.model_config
+    model_type = (
+        None if model_config is None else model_config.hf_text_config.model_type
     )
-
-
-# Text model types whose Qwen4Exp attention layer reads `tpu_attn_batched_rpa`.
-_QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
+    if model_type in _QWEN4_EXP_TEXT_MODEL_TYPES:
+        logger.warning_once(
+            "%s has no effect on model_type=%s: Qwen4Exp's routing MoE layers "
+            "don't read it.",
+            key,
+            model_type,
+        )
+    elif not envs.TPU_USE_ROUTING_MOE:
+        logger.warning_once("%s has no effect without TPU_USE_ROUTING_MOE=1.", key)
 
 
 def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:

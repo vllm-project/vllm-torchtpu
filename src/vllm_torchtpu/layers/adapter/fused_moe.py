@@ -43,7 +43,7 @@ logger = init_logger(__name__)
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool], Callable
+    tuple[int, str, bool, Any, bool, bool, bool, bool, bool], Callable
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
@@ -274,9 +274,13 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    has_global_scale: bool = False,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
-    op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
+    if has_global_scale:
+        op_name = f"pallas::fused_moe_global_scale_{kernel_instance_id}"
+    else:
+        op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
 
     # TODO: once the pod's vLLM includes --moe-backend (added upstream in
     # vLLM PR #33807, 2026-03-01; absent in the 0.19.0 we run), register the
@@ -326,9 +330,10 @@ def _get_fused_moe_custom_op(
     has_row_info: bool,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    has_global_scale: bool = False,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
-    # takes ``row_info`` (the BF16 row-count filter) is a separate op.
+    # takes ``row_info`` (the BF16 row padding mask) is a separate op.
     cache_key = (
         topk,
         activation,
@@ -338,6 +343,7 @@ def _get_fused_moe_custom_op(
         topk_weights_float32,
         has_row_info,
         return_rows,
+        has_global_scale,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -349,6 +355,7 @@ def _get_fused_moe_custom_op(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             return_rows=return_rows,
+            has_global_scale=has_global_scale,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -364,6 +371,7 @@ def prebuild_fused_moe_kernel(
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
     return_rows: bool = False,
+    has_global_scale: bool = False,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
@@ -381,6 +389,7 @@ def prebuild_fused_moe_kernel(
         has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        has_global_scale=has_global_scale,
     )
 
 
@@ -402,12 +411,15 @@ def fused_moe_gmm(
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
+    w1_global_scale: torch.Tensor | None = None,
+    w2_global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
-    With ``skip_padded_tokens`` and a ``row_info`` tensor (1-element int32,
-    the valid prefix row count), the kernel excludes padded rows by row index;
-    without ``row_info`` it drops routes whose routing weight is zero.
+    With ``skip_padded_tokens`` and a ``row_info`` tensor (1-D bool padding
+    mask of length ``hidden_states.shape[0]``, ``True`` = padded), the kernel
+    excludes padded rows by mask; without ``row_info`` it drops routes whose
+    routing weight is zero.
 
     ``experts_start`` is the first global expert id owned by this shard under
     linear EP placement (or ``None`` for non-EP) -- see
@@ -424,7 +436,13 @@ def fused_moe_gmm(
     """
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
+    if (w1_global_scale is None) != (w2_global_scale is None):
+        raise ValueError(
+            "w1_global_scale and w2_global_scale must either both be provided "
+            "or both be None."
+        )
     use_ep = experts_start is not None
+    has_global_scale = w1_global_scale is not None
     fused_moe = _get_fused_moe_custom_op(
         topk=topk,
         activation=activation,
@@ -434,12 +452,29 @@ def fused_moe_gmm(
         has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        has_global_scale=has_global_scale,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
         # (see the `if use_ep:` guard in fused_moe_func), but the custom op
         # still needs a concrete tensor to call with a fixed arity.
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)
+    if has_global_scale:
+        return fused_moe(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            w1_bias,
+            w2_bias,
+            topk_weights,
+            topk_ids,
+            experts_start,
+            row_info,
+            w1_global_scale,
+            w2_global_scale,
+        )
     return fused_moe(
         hidden_states,
         w1,
