@@ -34,7 +34,6 @@ from vllm_torchtpu.megakernel.advisor import (
     constants,
     specs,
     verdict,
-    vmem,
 )
 from vllm_torchtpu.megakernel.core import errors
 from vllm_torchtpu.tools import xplane_pb2 as _xplane_pb2
@@ -4367,7 +4366,7 @@ def _assert_calibration_source_clearing_and_gcd_ep() -> None:
         host_head_n=4,
     )
     expected_k3_ep = 128
-    assert vmem.default_ep_degree(kimi_profile, 8, 32, 1) == expected_k3_ep
+    assert specs.default_ep_degree(kimi_profile, 8, 32, 1) == expected_k3_ep
     k3_match_wl = advisor.WorkloadSpec(
         phase="decode", batch=32, tp=8, dp=32, ep=expected_k3_ep
     )
