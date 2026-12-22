@@ -206,11 +206,16 @@ class _PrefixAwareWarmthMixin(_WarmthMixinBase):
         return queue
 
     def schedule(self, throttle_prefills: bool = False):
-        queue = getattr(self, "kv_holding_waiting", None) or getattr(
-            self, "waiting", None
-        )
-        if queue is not None:
-            self._promote_warmest(queue)
+        # vLLM drains kv_holding_waiting first and then admits from waiting in
+        # the same step. A request blocked on an async KV load stays in
+        # kv_holding_waiting and is skipped, so waiting is promoted on every
+        # step, not only when kv_holding_waiting is empty.
+        kv_holding = getattr(self, "kv_holding_waiting", None)
+        if kv_holding:
+            self._promote_warmest(kv_holding)
+        waiting = getattr(self, "waiting", None)
+        if waiting is not None:
+            self._promote_warmest(waiting)
         return super().schedule(throttle_prefills)
 
     def _promote_warmest(self, queue: RequestQueue) -> None:

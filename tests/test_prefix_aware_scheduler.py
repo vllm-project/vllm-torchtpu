@@ -19,11 +19,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.request import RequestStatus
 
+from tests.scheduler_test_utils import (
+    _build_real_scheduler,
+    _local_model_config,
+    _make_real_request,
+)
 from vllm_torchtpu.core.pp_chunk_scheduler import (
-    DYNAMIC_CHUNK_SCHEDULER_CLASSES,
-    PREFIX_AWARE_PP_SCHEDULER_CLS,
     TpuPipelineChunkScheduler,
+    is_chunk_scheduler,
 )
 from vllm_torchtpu.core.prefix_aware_scheduler import (
     PrefixAwarePipelineChunkScheduler,
@@ -111,11 +116,12 @@ def test_default_knobs():
     assert PrefixAwareScheduler.WINDOW == 64
 
 
-def test_pipeline_chunk_variant_is_a_dynamic_chunk_scheduler():
+def test_pipeline_chunk_variant_is_a_chunk_scheduler():
     cls = PrefixAwarePipelineChunkScheduler
     assert issubclass(cls, TpuPipelineChunkScheduler)
-    assert f"{cls.__module__}.{cls.__qualname__}" == PREFIX_AWARE_PP_SCHEDULER_CLS
-    assert PREFIX_AWARE_PP_SCHEDULER_CLS in DYNAMIC_CHUNK_SCHEDULER_CLASSES
+    assert is_chunk_scheduler(cls)
+    assert is_chunk_scheduler(f"{cls.__module__}.{cls.__qualname__}")
+    assert not is_chunk_scheduler(PrefixAwareScheduler)
 
 
 @pytest.mark.parametrize(
@@ -141,6 +147,35 @@ def test_promotes_warmest_within_window(cls, base):
     # The base class's schedule runs after the promotion.
     with patch.object(base, "schedule", side_effect=schedule):
         assert s.schedule(throttle_prefills=True) is expected
+
+
+@pytest.mark.parametrize(
+    "cls,base",
+    [
+        (PrefixAwareScheduler, AsyncScheduler),
+        (PrefixAwarePipelineChunkScheduler, TpuPipelineChunkScheduler),
+    ],
+)
+def test_promotes_in_waiting_while_kv_holding_waiting_holds_a_blocked_request(
+    cls, base
+):
+    """A request blocked on an async KV load stays in kv_holding_waiting and
+    vLLM skips it, then admits from waiting in the same step, so waiting is
+    promoted too."""
+    now = time.time()
+    r_cold = _make_request("cold", num_tokens=1000, arrival_time=now - 10)
+    r_warm = _make_request("warm", num_tokens=1000, arrival_time=now - 5)
+    s = _make_scheduler([r_cold, r_warm], {"cold": 0, "warm": 800}, cls=cls)
+    blocked = _make_request("loading", num_tokens=1000, arrival_time=now - 20)
+    s.kv_holding_waiting.add_request(blocked)
+
+    def schedule(throttle_prefills):
+        assert [r.request_id for r in s.kv_holding_waiting] == ["loading"]
+        assert [r.request_id for r in s.waiting] == ["warm", "cold"]
+
+    with patch.object(base, "schedule", side_effect=schedule) as base_schedule:
+        s.schedule()
+    base_schedule.assert_called_once()
 
 
 def test_ranks_by_uncached_tokens_not_hit_ratio():
@@ -424,3 +459,55 @@ def test_connector_probe_failure_disables_probe():
     s._paw_probe = _Broken()
     assert s._prefix_warmth(r1) == 100
     assert s._paw_probe is None
+
+
+@pytest.fixture(scope="module")
+def real_model_config(tmp_path_factory):
+    return _local_model_config(tmp_path_factory)
+
+
+def _seed_cached_prefix(scheduler, hasher, shared: list[int]) -> None:
+    """Run a request over `shared` and finish it, leaving its blocks in the
+    prefix cache."""
+    seed = _make_real_request("seed", len(shared), hasher, shared_prefix=shared)
+    scheduler.add_request(seed)
+    scheduler.schedule()
+    assert seed.num_computed_tokens == len(shared)
+    scheduler.finish_requests("seed", RequestStatus.FINISHED_ABORTED)
+
+
+@pytest.mark.parametrize(
+    ("scheduler_cls", "expected"),
+    [
+        # First come, first served: `cold` arrived first and takes the slot;
+        # with no cached prefix its first chunk is not clipped.
+        (TpuPipelineChunkScheduler, {"cold": 64}),
+        # Warmest first: `warm` has 48 of its 64 tokens cached and runs its
+        # 16 uncached tokens; `cold` waits.
+        (PrefixAwarePipelineChunkScheduler, {"warm": 16}),
+    ],
+)
+def test_real_pipeline_chunk_scheduler_admits_warmest_first(
+    real_model_config, scheduler_cls, expected
+):
+    """The real __init__ chain and TpuPipelineChunkScheduler.schedule after a
+    promotion, with chunk limits installed as the engine-core hook does."""
+    scheduler, hasher = _build_real_scheduler(
+        real_model_config,
+        scheduler_cls=scheduler_cls,
+        num_blocks=64,
+        max_num_seqs=1,
+        max_num_batched_tokens=64,
+    )
+    scheduler.install_chunk_limits(16, None)
+    shared = list(range(500, 548))
+    _seed_cached_prefix(scheduler, hasher, shared)
+
+    scheduler.add_request(_make_real_request("cold", 64, hasher, seed=1))
+    scheduler.add_request(_make_real_request("warm", 64, hasher, shared_prefix=shared))
+    out = scheduler.schedule()
+
+    assert out.num_scheduled_tokens == expected
+    # The step went through the chunk scheduler's accounting.
+    assert scheduler._step_tokens == sum(expected.values())
+    assert len(scheduler.waiting) == 1

@@ -20,9 +20,12 @@ import pytest
 
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.core.pp_chunk_scheduler import (
-    PREFIX_AWARE_PP_SCHEDULER_CLS,
     SCHEDULER_CLS,
+    TpuPipelineChunkScheduler,
     uses_dynamic_chunks,
+)
+from vllm_torchtpu.core.prefix_aware_scheduler import (
+    PrefixAwarePipelineChunkScheduler,
 )
 from vllm_torchtpu.platforms import tpu_platform
 
@@ -124,10 +127,73 @@ def test_pipeline_knobs_do_not_change_the_compile_cache_key():
     assert "TPU_PP_HANDOFF_DEPTH" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
 
 
-def test_pipeline_preserves_prefix_aware_pipeline_chunk_scheduler(monkeypatch):
+PREFIX_AWARE_PP_SCHEDULER_CLS = (
+    "vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwarePipelineChunkScheduler"
+)
+
+
+class _ChunkSchedulerSubclass(PrefixAwarePipelineChunkScheduler):
+    pass
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        PREFIX_AWARE_PP_SCHEDULER_CLS,
+        PrefixAwarePipelineChunkScheduler,
+        TpuPipelineChunkScheduler,
+        _ChunkSchedulerSubclass,
+        f"{__name__}._ChunkSchedulerSubclass",
+    ],
+)
+def test_a_configured_pipeline_chunk_scheduler_is_kept(monkeypatch, cls):
+    """A TpuPipelineChunkScheduler subclass, by class or by qualified name,
+    keeps its chunk sizing."""
     _env(monkeypatch)
-    config = _config(cls=PREFIX_AWARE_PP_SCHEDULER_CLS)
+    config = _config(cls=cls)
     hook = _configure(config)
-    assert config.scheduler_config.scheduler_cls == PREFIX_AWARE_PP_SCHEDULER_CLS
+    assert config.scheduler_config.scheduler_cls is cls
     assert uses_dynamic_chunks(config) is True
     hook.assert_called_once_with(config)
+
+
+@pytest.mark.parametrize(
+    "both,chunked,reason",
+    [
+        (False, True, "TPU_PP_EQUAL_COST_CHUNKS are both off"),
+        (True, False, "chunked prefill is disabled"),
+    ],
+)
+@pytest.mark.parametrize(
+    "cls", [PREFIX_AWARE_PP_SCHEDULER_CLS, SCHEDULER_CLS, _ChunkSchedulerSubclass]
+)
+def test_a_configured_pipeline_chunk_scheduler_fails_when_gated(
+    monkeypatch, cls, both, chunked, reason
+):
+    """Left installed past a gate, the scheduler would run without the engine
+    hook while the runner still compiles its chunk buckets."""
+    _env(monkeypatch, lone_prompt=both, equal_cost=both)
+    config = _config(cls=cls, chunked=chunked)
+    with pytest.raises(ValueError, match=reason):
+        _configure(config)
+
+
+def test_a_configured_pipeline_chunk_scheduler_is_kept_under_the_dp_scheduler(
+    monkeypatch,
+):
+    """check_and_update_config installs the DP scheduler only when no
+    scheduler is configured, so it does not gate a configured one."""
+    _env(monkeypatch, dp_sched=True)
+    config = _config(dp=2, cls=PREFIX_AWARE_PP_SCHEDULER_CLS)
+    hook = _configure(config)
+    assert config.scheduler_config.scheduler_cls == PREFIX_AWARE_PP_SCHEDULER_CLS
+    hook.assert_called_once_with(config)
+
+
+def test_a_scheduler_name_that_does_not_import_is_another_scheduler(monkeypatch):
+    _env(monkeypatch)
+    config = _config(cls="no_such_module.Scheduler")
+    hook = _configure(config)
+    assert config.scheduler_config.scheduler_cls == "no_such_module.Scheduler"
+    assert uses_dynamic_chunks(config) is False
+    hook.assert_not_called()

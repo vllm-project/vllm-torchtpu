@@ -39,6 +39,7 @@ until then chunks are cut by token count alone.
 import math
 from typing import Any, cast
 
+from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from vllm_torchtpu import envs
@@ -48,12 +49,24 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 SCHEDULER_CLS = "vllm_torchtpu.core.pp_chunk_scheduler.TpuPipelineChunkScheduler"
-PREFIX_AWARE_PP_SCHEDULER_CLS = (
-    "vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwarePipelineChunkScheduler"
-)
-# Schedulers that size prefill chunks for a pipeline: the platform keeps a
-# configured one and installs SCHEDULER_CLS when none is configured.
-DYNAMIC_CHUNK_SCHEDULER_CLASSES = (SCHEDULER_CLS, PREFIX_AWARE_PP_SCHEDULER_CLS)
+
+
+def is_chunk_scheduler(scheduler_cls: Any) -> bool:
+    """Whether ``scheduler_cls``, a class or its qualified name, is
+    TpuPipelineChunkScheduler or a subclass. A name that does not import is
+    not one."""
+    if scheduler_cls is None:
+        return False
+    if scheduler_cls == SCHEDULER_CLS:
+        return True
+    if isinstance(scheduler_cls, str):
+        try:
+            scheduler_cls = resolve_obj_by_qualname(scheduler_cls)
+        except (ImportError, AttributeError, ValueError):
+            return False
+    return isinstance(scheduler_cls, type) and issubclass(
+        scheduler_cls, TpuPipelineChunkScheduler
+    )
 
 
 def uses_dynamic_chunks(vllm_config: Any) -> bool:
@@ -62,8 +75,7 @@ def uses_dynamic_chunks(vllm_config: Any) -> bool:
     return (
         vllm_config is not None
         and vllm_config.parallel_config.pipeline_parallel_size > 1
-        and vllm_config.scheduler_config.scheduler_cls
-        in DYNAMIC_CHUNK_SCHEDULER_CLASSES
+        and is_chunk_scheduler(vllm_config.scheduler_config.scheduler_cls)
     )
 
 

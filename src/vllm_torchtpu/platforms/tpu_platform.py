@@ -2001,38 +2001,62 @@ def _get_linear_token_paddings(max_token_size: int, longest_pass: int) -> list[i
 
 def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     """Install the pipeline chunk scheduler and the engine-core hook that
-    collects its chunk limits from the stages. A configured pipeline chunk
-    scheduler (``DYNAMIC_CHUNK_SCHEDULER_CLASSES``, such as
+    collects its chunk limits from the stages. A configured
+    TpuPipelineChunkScheduler or subclass (such as
     PrefixAwarePipelineChunkScheduler) is kept. Off when both
     TPU_PP_LONE_PROMPT_CHUNKS and TPU_PP_EQUAL_COST_CHUNKS are off, when the
     DP scheduler or another scheduler is configured, or when chunked prefill
-    is disabled."""
+    is disabled. With a pipeline chunk scheduler configured, the flag and
+    chunked-prefill gates raise instead, since the scheduler would run
+    without its chunk limits, and the DP scheduler is not installed."""
     from vllm_torchtpu.core.pp_chunk_scheduler import (
-        DYNAMIC_CHUNK_SCHEDULER_CLASSES,
         SCHEDULER_CLS,
+        is_chunk_scheduler,
         patch_engine_core_for_pp_chunks,
     )
 
     scheduler_config = vllm_config.scheduler_config
+    configured = scheduler_config.scheduler_cls
+    chunk_scheduler_configured = is_chunk_scheduler(configured)
+
+    def chunk_sizing_off(reason: str) -> None:
+        if chunk_scheduler_configured:
+            raise ValueError(
+                f"--scheduler-cls {configured} sizes pipeline chunks, but "
+                f"pipeline chunk sizing is off: {reason}. Unset "
+                "--scheduler-cls or lift the gate."
+            )
+        logger.warning("Pipeline chunk sizing is off: %s.", reason)
+
     if not (envs.TPU_PP_LONE_PROMPT_CHUNKS or envs.TPU_PP_EQUAL_COST_CHUNKS):
+        if chunk_scheduler_configured:
+            chunk_sizing_off(
+                "TPU_PP_LONE_PROMPT_CHUNKS and TPU_PP_EQUAL_COST_CHUNKS are both off"
+            )
         return
-    if scheduler_config.scheduler_cls not in (None, *DYNAMIC_CHUNK_SCHEDULER_CLASSES):
+    if configured is not None and not chunk_scheduler_configured:
         logger.warning(
             "Pipeline chunk sizing is off: scheduler %s is configured.",
-            scheduler_config.scheduler_cls,
+            configured,
         )
         return
-    if envs.DP_SCHED_ENABLED and vllm_config.parallel_config.data_parallel_size > 1:
+    # The DP scheduler is installed later (check_and_update_config) only when
+    # no scheduler is configured, so it gates only the default.
+    if (
+        configured is None
+        and envs.DP_SCHED_ENABLED
+        and vllm_config.parallel_config.data_parallel_size > 1
+    ):
         logger.warning("Pipeline chunk sizing is off: the DP scheduler is enabled.")
         return
     if not scheduler_config.enable_chunked_prefill:
-        logger.warning("Pipeline chunk sizing is off: chunked prefill is disabled.")
+        chunk_sizing_off("chunked prefill is disabled")
         return
     if envs.TPU_PP_EQUAL_COST_CHUNKS and envs.TPU_PP_CHUNK_SLACK < 0:
         raise ValueError(
             f"TPU_PP_CHUNK_SLACK must not be negative: {envs.TPU_PP_CHUNK_SLACK}"
         )
-    if scheduler_config.scheduler_cls is None:
+    if configured is None:
         scheduler_config.scheduler_cls = SCHEDULER_CLS
     patch_engine_core_for_pp_chunks(vllm_config)
 
