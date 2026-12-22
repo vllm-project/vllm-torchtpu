@@ -294,6 +294,20 @@ class _DummyRotaryEmb(nn.Module):
         ).reshape(max_pos, rope_dim)
 
 
+def _cpu_trailing_rope(inputs: torch.Tensor, cos_sin: torch.Tensor) -> torch.Tensor:
+    rot_dim = cos_sin.shape[-1]
+    cs = cos_sin.float()
+    if inputs.ndim == 3:
+        cs = cs.unsqueeze(1)
+    cos, sin = cs.chunk(2, dim=-1)
+    x_rot = inputs[..., -rot_dim:].float()
+    x_even, x_odd = x_rot[..., 0::2], x_rot[..., 1::2]
+    y_even = x_even * cos - x_odd * sin
+    y_odd = x_even * sin + x_odd * cos
+    y_rot = torch.stack((y_even, y_odd), dim=-1).flatten(-2).to(inputs.dtype)
+    return torch.cat((inputs[..., :-rot_dim], y_rot), dim=-1)
+
+
 def _identity_rope_op(inputs: torch.Tensor, cos_sin: torch.Tensor) -> torch.Tensor:
     positions = (cos_sin[:, 0] // cos_sin.shape[-1]).to(inputs.dtype)
     out = inputs.clone()
@@ -698,6 +712,7 @@ def test_should_cache_and_trace_get_kv_rope_op_across_mesh_modes(
         recorded.append({"name": name, **kwargs})
         return real_jax_op(name, fn, **kwargs)
 
+    monkeypatch.setattr(meta_mod, "_kv_rope_op_cache", {})
     monkeypatch.setattr(tpu_pallas, "jax_op", _spy_jax_op)
 
     def _ref_rope_jax(x: jax.Array, cos_sin: jax.Array) -> jax.Array:
@@ -712,9 +727,9 @@ def test_should_cache_and_trace_get_kv_rope_op_across_mesh_modes(
     with set_vllm_model_wrapper_context(mesh=single_mesh):
         op_single = get_kv_rope_op()
         assert get_kv_rope_op() is op_single
-        if recorded:
-            assert recorded[-1]["mesh"] is None
-            assert recorded[-1]["input_partition_specs"] is None
+        assert len(recorded) == 1
+        assert recorded[-1]["mesh"] is None
+        assert recorded[-1]["input_partition_specs"] is None
 
         # Verify JAX bridge forwarding without compiling Pallas on CPU.
         x_np = np.arange(2 * 128, dtype=np.float32).reshape(2, 128)
@@ -791,22 +806,29 @@ def test_should_cache_and_trace_get_kv_rope_op_across_mesh_modes(
         assert comp.kv_rope_op is op_single
         assert idx.kv_rope_op is op_single
 
-    multi_mesh = AbstractMesh((2,), ("data",))
+    multi_mesh = AbstractMesh((2, 1), ("data", "model"))
+    swapped_mesh = AbstractMesh((1, 2), ("data", "model"))
     # Avoid world_size=1 mismatch from cpu_dist_ctx on a 2-device AbstractMesh.
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     with set_vllm_model_wrapper_context(mesh=cast(Any, multi_mesh)):
         op_multi = get_kv_rope_op()
         assert get_kv_rope_op() is op_multi
         assert op_multi is not op_single
-        if recorded:
-            assert recorded[-1]["mesh"] is multi_mesh
-            assert recorded[-1]["input_partition_specs"] == (P(), P())
+        assert len(recorded) == 2
+        assert recorded[-1]["mesh"] is multi_mesh
+        assert recorded[-1]["input_partition_specs"] == (P(), P())
         with FakeTensorMode():
             out_m = op_multi(
                 torch.empty((2, MAIN_HEAD_DIM), dtype=torch.bfloat16),
                 torch.empty((2, ROPE_HEAD_DIM), dtype=torch.float32),
             )
             assert out_m.shape == (2, MAIN_HEAD_DIM)
+
+    with set_vllm_model_wrapper_context(mesh=cast(Any, swapped_mesh)):
+        op_swapped = get_kv_rope_op()
+        assert op_swapped is not op_multi
+        assert len(recorded) == 3
+        assert recorded[-1]["mesh"] is swapped_mesh
 
 
 def _oracle_pair_compress(
@@ -1113,6 +1135,63 @@ def test_should_compress_cold_and_warm_cross_step_pairs_when_running_compressor(
     )
     assert torch.allclose(direct_out[1:2], oracle_01, atol=1e-2, rtol=1e-2)
     assert torch.allclose(direct_out[3:4], oracle_23, atol=1e-2, rtol=1e-2)
+
+    # Unsupported compress_ratio values must fail fast rather than silently drop rows.
+    for bad_ratio in (0, 4):
+        with pytest.raises(NotImplementedError, match="compress_ratio"):
+            save_compress_norm(
+                kv_score_all[:4],
+                torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+                dense_state,
+                torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+                cast(torch.Tensor, comp2.norm.weight),
+                comp2.rms_norm_eps,
+                bad_ratio,
+                query_start_loc=None,
+            )
+
+    # Chunk longer than ring_capacity: positions 0, 8, and 16 all hash to ring
+    # slot 0 (ring_cap=8). Publish window `token_rows >= req_ends - ring_cap`
+    # must prevent older even rows (0, 8) from overwriting position 16 before
+    # the next step's odd position 17 reads ring slot 0.
+    long_ring_cap = 8
+    long_head_dim = 16
+    long_state = torch.zeros((2, long_ring_cap, 2 * long_head_dim), dtype=torch.float32)
+    long_norm = torch.ones(long_head_dim, dtype=torch.bfloat16)
+    gen_long = torch.Generator().manual_seed(77)
+    kv_long = torch.randn(
+        (2 * long_ring_cap + 1, 2 * long_head_dim), generator=gen_long
+    )
+    # Amplify positions 0 and 8 so a wrong overwrite would diverge unmistakably.
+    kv_long[0] = 50.0
+    kv_long[8] = -50.0
+    pos_long = torch.arange(2 * long_ring_cap + 1, dtype=torch.int32)
+    slots_long = long_ring_cap + (pos_long % long_ring_cap)
+    qsl_long = torch.tensor([0, 2 * long_ring_cap + 1], dtype=torch.int32)
+    save_compress_norm(
+        kv_long,
+        pos_long,
+        long_state,
+        slots_long,
+        long_norm,
+        1e-6,
+        compress_ratio=2,
+        query_start_loc=qsl_long,
+    )
+    assert torch.equal(long_state[1, 0], kv_long[16])
+    kv_next = torch.randn((1, 2 * long_head_dim), generator=gen_long)
+    out_next = save_compress_norm(
+        kv_next,
+        torch.tensor([17], dtype=torch.int32),
+        long_state,
+        torch.tensor([long_ring_cap + 1], dtype=torch.int32),
+        long_norm,
+        1e-6,
+        compress_ratio=2,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+    )
+    expected_next = _oracle_pair_compress(kv_long[16:17], kv_next, long_norm, 1e-6)
+    assert torch.allclose(out_next, expected_next, atol=1e-2, rtol=1e-2)
 
 
 def test_should_propagate_cross_step_nan_without_contaminating_even_or_in_chunk_rows(
@@ -1599,6 +1678,35 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
     assert calls[-1]["block_tables"].tolist() == [[-1, 2 * 4 + 2]]
     assert calls[-1]["candidate_indices"] is not None
     assert calls[-1]["candidate_indices"].shape == (2, 24)
+    expected_expanded = [
+        bid * 4 + off for bid in (9, 7, 5, 3, 1, 0) for off in range(4)
+    ]
+    assert calls[-1]["candidate_indices"][0].tolist() == expected_expanded
+    assert calls[-1]["candidate_indices"][1].tolist() == expected_expanded
+
+    # Verify -1 sentinel block IDs expand to four -1 entries rather than
+    # negative key arithmetic (`-1 * 4 + offsets = [-4, -3, -2, -1]`).
+    cand_buf[0, 2] = -1
+    cand_buf[1, 5] = -1
+    with override_forward_context(
+        _forward_ctx({"model.layers.19.attn.indexer.k_cache": meta_idx})
+    ):
+        consumer_idx.select_topk(
+            cast(torch.Tensor, q_s),
+            cast(torch.Tensor, w_s),
+        )
+    exp_row0 = [
+        -1 if bid < 0 else bid * 4 + off
+        for bid in (9, 7, -1, 3, 1, 0)
+        for off in range(4)
+    ]
+    exp_row1 = [
+        -1 if bid < 0 else bid * 4 + off
+        for bid in (9, 7, 5, 3, 1, -1)
+        for off in range(4)
+    ]
+    assert calls[-1]["candidate_indices"][0].tolist() == exp_row0
+    assert calls[-1]["candidate_indices"][1].tolist() == exp_row1
 
     # Case C: Consumer skips candidate_indices when max_keys <= candidate window.
     dense_idx_pool = torch.zeros((3, 8, ROW_WORDS), dtype=torch.int32)
@@ -1790,10 +1898,17 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
     assert idx_l20.paged_cache_rows.raw.shape == (4, 32, ROW_WORDS)
 
     rotary = _DummyRotaryEmb(max_pos=128)
-    num_tokens = 8
+    num_tokens = 12
     positions = torch.arange(num_tokens, dtype=torch.int32)
-    hidden = torch.randn((num_tokens, HIDDEN_SIZE), dtype=torch.bfloat16) * 0.2
-    q_lora = torch.randn((num_tokens, Q_LORA_RANK), dtype=torch.bfloat16) * 0.2
+    gen_comp = torch.Generator().manual_seed(123)
+    hidden = (
+        torch.randn((num_tokens, HIDDEN_SIZE), generator=gen_comp, dtype=torch.bfloat16)
+        * 0.2
+    )
+    q_lora = (
+        torch.randn((num_tokens, Q_LORA_RANK), generator=gen_comp, dtype=torch.bfloat16)
+        * 0.2
+    )
     weights = torch.ones((num_tokens, 4), dtype=torch.bfloat16)
 
     shared_meta = _make_attn_meta(
@@ -1808,27 +1923,71 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
         "model.layers.20.attn": shared_meta,
         "model.layers.20.attn.indexer.k_cache": shared_meta,
     }
+
+    def _independent_row11_topk(
+        idx_layer: DeepseekV41Indexer,
+        lat_all: torch.Tensor,
+        q_out: torch.Tensor,
+        w_out: torch.Tensor,
+        ratio: int,
+        allowed_keys: list[int] | None = None,
+    ) -> list[int]:
+        valid_pos = torch.arange(ratio - 1, num_tokens, ratio, dtype=torch.int32)
+        rope_pos = (valid_pos // ratio) * ratio
+        k_pre, _ = idx_layer.wk(lat_all[valid_pos])
+        k_rot = _identity_rope_op(
+            idx_layer.k_norm(k_pre),
+            rotary.cos_sin_cache[rope_pos.long()],
+        ).float()
+        scores = (torch.relu(q_out[11].float() @ k_rot.T) * w_out[11].float()).sum(
+            dim=0
+        )
+        key_pool = (
+            range(scores.shape[0])
+            if allowed_keys is None
+            else [k for k in allowed_keys if 0 <= k < scores.shape[0]]
+        )
+        scored = sorted(
+            ((float(scores[i].item()), i) for i in key_pool),
+            key=lambda pair: (-pair[0], pair[1]),
+        )
+        return [idx for _, idx in scored[:4]]
+
     with override_forward_context(_forward_ctx(meta_dict)):
         lat2 = comp_l2(comp_l2.project(hidden), positions)
         comp_l2.insert_cache(lat2, positions, rotary)
         q2, _, w2 = indexer_l2(q_lora, lat2, weights, positions, rotary)
         assert q2 is not None and w2 is not None
         topk_l2 = indexer_l2.select_topk(q2, w2)
+        # Row 11 has 6 valid compressed keys (0..5) > topk=4; compare against an
+        # independent non-cached reference to verify ranking end to end.
         assert topk_l2.shape == (num_tokens, 4)
-        assert sorted(topk_l2[7].tolist()) == [0, 1, 2, 3]
+        assert topk_l2[11].tolist() == _independent_row11_topk(
+            indexer_l2, lat2, q2, w2, ratio=2
+        )
 
         q19, _, w19 = indexer_l19(q_lora, None, weights, positions, rotary)
         assert q19 is not None and w19 is not None
         indexer_l19.select_topk(q19, w19)
-        assert cand_buf[7, 0].item() == 0
+        assert sorted(cand_buf[11, :2].tolist()) == [0, 1]
 
         lat20 = comp_l20(comp_l20.project(hidden), positions)
         comp_l20.insert_cache(lat20, positions, rotary)
         q20, _, w20 = indexer_l20(q_lora, lat20, weights, positions, rotary)
         assert q20 is not None and w20 is not None
         topk_l20 = indexer_l20.select_topk(q20, w20)
+        # Consumer `indexer_l20` scores only candidate keys expanded from
+        # `cand_buf[11]` (blocks 0 and 1 -> keys 0..7, 8 > topk=4).
+        cand_keys_row11 = [
+            bid * 4 + off
+            for bid in cand_buf[11].tolist()
+            if bid >= 0
+            for off in range(4)
+        ]
         assert topk_l20.shape == (num_tokens, 4)
-        assert bool((topk_l20[7] >= 0).all())
+        assert topk_l20[11].tolist() == _independent_row11_topk(
+            indexer_l20, lat20, q20, w20, ratio=1, allowed_keys=cand_keys_row11
+        )
 
 
 def test_should_keep_null_block_zero_when_builder_clamps_ring_and_runner_zeroes(
@@ -2133,11 +2292,97 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
             max_position_embeddings=256,
             compress_ratio=1,
         )
-    rotary = rotary.to(dev)
     for seed_i, mod in enumerate(
         (comp_l2, comp_l20, indexer_l2, indexer_l19, indexer_l20), start=51
     ):
         _init_module_bf16(mod, seed_i)
+
+    # Snapshot CPU reference inputs & compute independent CPU references before
+    # moving modules to TPU so we verify actual compiled kernel numerics,
+    # ranking (> topk valid keys), and block-max candidates.
+    positions_cpu = torch.tensor(
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 0, 0], dtype=torch.int32
+    )
+    gen = torch.Generator().manual_seed(99)
+    hidden_cpu = (
+        torch.randn((16, HIDDEN_SIZE), generator=gen, dtype=torch.float32) * 0.25
+    ).bfloat16()
+    q_lora_cpu = (
+        torch.randn((16, Q_LORA_RANK), generator=gen, dtype=torch.float32) * 0.25
+    ).bfloat16()
+    weights_cpu = torch.ones((16, 4), dtype=torch.bfloat16)
+    cos_sin_cpu = cast(torch.Tensor, rotary.cos_sin_cache).detach().cpu()
+
+    with torch.no_grad():
+        kv_score_2_ref = comp_l2.project(hidden_cpu)
+        lat2_ref_odd_req0 = torch.cat(
+            [
+                _oracle_pair_compress(
+                    kv_score_2_ref[i : i + 1],
+                    kv_score_2_ref[i + 1 : i + 2],
+                    cast(torch.Tensor, comp_l2.norm.weight),
+                    comp_l2.rms_norm_eps,
+                )
+                for i in range(0, 12, 2)
+            ],
+            dim=0,
+        )
+        lat2_ref_odd_req1 = _oracle_pair_compress(
+            kv_score_2_ref[12:13],
+            kv_score_2_ref[13:14],
+            cast(torch.Tensor, comp_l2.norm.weight),
+            comp_l2.rms_norm_eps,
+        )
+        lat20_ref_req0 = rms_norm(
+            comp_l20.project(hidden_cpu[:12]).float(),
+            cast(torch.Tensor, comp_l20.norm.weight).float(),
+            comp_l20.rms_norm_eps,
+        ).to(torch.bfloat16)
+
+        def _ref_row_scores(
+            idx_mod_cpu: DeepseekV41Indexer,
+            lat_keys: torch.Tensor,
+            key_positions: torch.Tensor,
+            q_row_in: torch.Tensor,
+            q_pos: int,
+            w_row_in: torch.Tensor,
+        ) -> torch.Tensor:
+            q_pre, _ = idx_mod_cpu.wq_b(q_row_in)
+            q_rot = _cpu_trailing_rope(
+                q_pre.view(1, idx_mod_cpu.n_head, idx_mod_cpu.head_dim),
+                cos_sin_cpu[torch.tensor([q_pos], dtype=torch.long)],
+            )[0].float()
+            k_pre, _ = idx_mod_cpu.wk(lat_keys)
+            k_rot = _cpu_trailing_rope(
+                idx_mod_cpu.k_norm(k_pre),
+                cos_sin_cpu[key_positions.long()],
+            ).float()
+            w_scale = (
+                w_row_in.float()
+                * (idx_mod_cpu.head_dim**-0.5)
+                * idx_mod_cpu.softmax_scale
+            )
+            return (torch.relu(q_rot @ k_rot.T) * w_scale.unsqueeze(-1)).sum(dim=0)
+
+        scores_l2_row11 = _ref_row_scores(
+            indexer_l2,
+            lat2_ref_odd_req0,
+            torch.arange(0, 12, 2, dtype=torch.int32),
+            q_lora_cpu[11:12],
+            11,
+            weights_cpu[11],
+        )
+        scores_l20_row11 = _ref_row_scores(
+            indexer_l20,
+            lat20_ref_req0,
+            torch.arange(0, 12, dtype=torch.int32),
+            q_lora_cpu[11:12],
+            11,
+            weights_cpu[11],
+        )
+
+    rotary = rotary.to(dev)
+    for mod in (comp_l2, comp_l20, indexer_l2, indexer_l19, indexer_l20):
         mod.to(dev)
 
     runner = _RunnerTestHarness(vcfg, dev, max_num_reqs=4)
@@ -2171,12 +2416,10 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
         max_num_blocks_per_req=1,
         get_cpu_tensor=lambda: cpu_bt,
     )
-    positions_tpu = torch.tensor(
-        [0, 1, 2, 3, 0, 1, 0, 0], dtype=torch.int32, device=dev
-    )
+    positions_tpu = positions_cpu.to(dev)
     runner.position_ids = positions_tpu
-    seq_lens_tpu = torch.tensor([4, 2, 0, 0], dtype=torch.int32, device=dev)
-    cu_q_cpu = torch.tensor([0, 4, 6, 6, 6], dtype=torch.int32)
+    seq_lens_tpu = torch.tensor([12, 2, 0, 0], dtype=torch.int32, device=dev)
+    cu_q_cpu = torch.tensor([0, 12, 14, 14, 14], dtype=torch.int32)
     cu_q_tpu = cu_q_cpu.to(dev)
     builder = AttentionMetadataBuilder(
         kv_cache_spec=kv_cfg.kv_cache_groups[state_gid].kv_cache_spec,
@@ -2200,11 +2443,11 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
         query_start_loc_cpu=cu_q_cpu,
         seq_lens=seq_lens_tpu,
         num_reqs=4,
-        num_actual_tokens=6,
-        max_query_len=4,
-        max_seq_len=4,
+        num_actual_tokens=14,
+        max_query_len=12,
+        max_seq_len=12,
         block_table_tensor=cpu_bt,
-        slot_mapping=torch.zeros(8, dtype=torch.int64, device=dev),
+        slot_mapping=torch.zeros(16, dtype=torch.int64, device=dev),
     )
     state_meta_tpu = builder.build(0, common_meta)
 
@@ -2223,18 +2466,9 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
         "model.layers.20.attn.indexer.k_cache": paged_meta_tpu,
     }
 
-    gen = torch.Generator().manual_seed(99)
-    hidden_tpu = (
-        (torch.randn((8, HIDDEN_SIZE), generator=gen, dtype=torch.float32) * 0.25)
-        .bfloat16()
-        .to(dev)
-    )
-    q_lora_tpu = (
-        (torch.randn((8, Q_LORA_RANK), generator=gen, dtype=torch.float32) * 0.25)
-        .bfloat16()
-        .to(dev)
-    )
-    weights_tpu = torch.ones((8, 4), dtype=torch.bfloat16, device=dev)
+    hidden_tpu = hidden_cpu.to(dev)
+    q_lora_tpu = q_lora_cpu.to(dev)
+    weights_tpu = weights_cpu.to(dev)
 
     def _compiled_step(
         h_in: torch.Tensor,
@@ -2272,13 +2506,37 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
             hidden_tpu, q_lora_tpu, weights_tpu, positions_tpu
         )
 
-    assert torch.isfinite(lat2_out.cpu()).all()
-    assert tk2_out.shape == (8, 4) and tk20_out.shape == (8, 4)
-    assert sorted(tk2_out.cpu()[3, :2].tolist()) == [0, 1]
-    assert tk2_out.cpu()[5, 0].item() == 0
-    assert sorted(tk20_out.cpu()[3].tolist()) == [0, 1, 2, 3]
-    assert cand_buf.cpu()[3, 0].item() == 0
-    assert cand_buf.cpu()[5, 0].item() == 0
+    lat2_cpu = lat2_out.cpu()
+    assert torch.isfinite(lat2_cpu).all()
+    assert torch.allclose(lat2_cpu[1:12:2], lat2_ref_odd_req0, atol=5e-2, rtol=5e-2)
+    assert torch.allclose(lat2_cpu[13:14], lat2_ref_odd_req1, atol=5e-2, rtol=5e-2)
+
+    tk2_cpu = tk2_out.cpu()
+    tk20_cpu = tk20_out.cpu()
+    assert tk2_cpu.shape == (16, 4) and tk20_cpu.shape == (16, 4)
+    # Row 11 has 6 valid ratio-2 keys and 12 valid ratio-1 keys (both > topk=4);
+    # verify TPU top-K matches CPU reference scores within BF16 tolerance.
+    sel2 = tk2_cpu[11].tolist()
+    assert len(set(sel2)) == 4 and all(0 <= idx < 6 for idx in sel2)
+    ref_top2 = torch.topk(scores_l2_row11, k=4).values
+    assert torch.isclose(
+        scores_l2_row11[sel2].sum(), ref_top2.sum(), atol=5e-2, rtol=2e-2
+    )
+    assert tk2_cpu[13, 0].item() == 0
+
+    cand11 = cand_buf.cpu()[11].tolist()
+    assert sorted(b for b in cand11 if b >= 0) == [0, 1]
+    assert cand_buf.cpu()[13, 0].item() == 0
+
+    # Consumer `indexer_l20` scores only candidate keys expanded from `cand11`
+    # (blocks 0 and 1 -> keys 0..7, 8 > topk=4).
+    allowed20 = [bid * 4 + off for bid in cand11 if bid >= 0 for off in range(4)]
+    sel20 = tk20_cpu[11].tolist()
+    assert len(set(sel20)) == 4 and all(idx in allowed20 for idx in sel20)
+    ref_top20 = torch.topk(scores_l20_row11[allowed20], k=4).values
+    assert torch.isclose(
+        scores_l20_row11[sel20].sum(), ref_top20.sum(), atol=5e-2, rtol=2e-2
+    )
 
     for raw_root in runner.kv_cache_raw_tensors:
         assert int(raw_root[0].cpu().abs().max().item()) == 0

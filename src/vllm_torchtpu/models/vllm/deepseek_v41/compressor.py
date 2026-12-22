@@ -62,6 +62,11 @@ def save_compress_norm(
     query_start_loc: Tensor | None = None,
 ) -> Tensor:
     """Pair adjacent ``[kv, score]`` rows via ring cache and return ``bf16[T, D]``."""
+    if compress_ratio not in (1, _COMPRESS_PAIR_SIZE):
+        raise NotImplementedError(
+            f"DeepSeek-V4.1 save_compress_norm supports compress_ratio in "
+            f"(1, {_COMPRESS_PAIR_SIZE}), got {compress_ratio}."
+        )
     head_dim = norm_weight.shape[0]
     kv_f32 = kv_score[:, :head_dim].float()
     weight_f32 = norm_weight.float()
@@ -159,6 +164,15 @@ class DeepseekCompressor(compressor_upstream.DeepseekCompressor):
 
     def project(self, hidden_states: Tensor) -> Tensor:
         weight = cast(Tensor, self.fused_wkv_wgate.weight)
+        if (
+            hidden_states.device.type != "cpu"
+            and hidden_states.dtype == weight.dtype == torch.bfloat16
+        ):
+            # Match upstream DeepseekV4CompressorKVScoreLinear: accumulate in
+            # FP32 for CompressorStateCache without upcasting BF16 weights on
+            # every step (XLA fuses `.T` into dot_general).
+            return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
+        # PyTorch CPU has no aten::mm.dtype kernel (also handles mixed-dtype calls).
         return torch.mm(hidden_states.float(), weight.float().T)
 
     def forward(

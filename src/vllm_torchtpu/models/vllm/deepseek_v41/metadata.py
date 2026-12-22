@@ -120,7 +120,10 @@ def get_kv_rope_op() -> Callable[[Tensor, Tensor], Tensor]:
     op_name = (
         _KV_ROPE_OP_NAME
         if mesh is None
-        else f"{_KV_ROPE_OP_NAME}_mesh_{'_'.join(mesh.axis_names)}_{mesh.size}"
+        else (
+            f"{_KV_ROPE_OP_NAME}_mesh_"
+            f"{'_'.join(f'{axis}{size}' for axis, size in mesh.shape.items())}"
+        )
     )
     op = _kv_rope_op_cache.get(op_name)
     if op is None:
@@ -242,12 +245,12 @@ def replay_starts(
     # CED decoder start: max of (prompt length minus SWA window) and above.
     decoder_starts = _context_starts("deepseek_v41_replay_starts", num_seqs, device)
     if ced_decoder:
-        # Decoder SWA (e.g., L20..L39): in production both keys are set and
-        # `decoder_starts` >= `window_starts` due to CED tail narrowing;
-        # `torch.maximum` enforces the stricter bound if both are present.
+        # Decoder SWA (e.g., L20..L39): DeepSeek-V4.1 model forward (#3918) sets
+        # both keys with `decoder_starts` >= `window_starts` from CED tail
+        # narrowing; `torch.maximum` enforces the stricter bound if both exist.
         if window_starts is not None and decoder_starts is not None:
             return torch.maximum(window_starts, decoder_starts)
-        # Unit-test fallback when only one key is populated in ForwardContext.
+        # Fallback when only one key is populated in ForwardContext.
         return decoder_starts if decoder_starts is not None else window_starts
     # Encoder SWA (e.g., L0..L19), non-CED, and `non_replay_write_mask`: ignore
     # decoder tail narrowing so full-prompt encoder SWA is preserved
