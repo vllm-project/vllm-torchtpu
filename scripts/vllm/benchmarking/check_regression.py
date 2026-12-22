@@ -187,13 +187,13 @@ def evaluate_perf_rows(
         b = baseline[key]
         r = results[key]
 
-        baseline_completed = baseline_policy.finite_number(b.get("completed"))
-        raw_completed = r.get("completed")
-        completed = baseline_policy.finite_number(raw_completed)
-        if baseline_completed is not None and baseline_completed > 0:
-            if completed is None:
-                if raw_completed is not None:
-                    if fail_on_missing_metric:
+        if fail_on_missing_metric:
+            baseline_completed = baseline_policy.finite_number(b.get("completed"))
+            raw_completed = r.get("completed")
+            completed = baseline_policy.finite_number(raw_completed)
+            if baseline_completed is not None and baseline_completed > 0:
+                if completed is None:
+                    if raw_completed is not None:
                         raise ValueError(
                             f"non-finite or invalid completed count for {key}"
                         )
@@ -208,28 +208,37 @@ def evaluate_perf_rows(
                             "FAIL",
                         )
                     )
-                elif fail_on_missing_metric:
-                    rows.append(
-                        PerfRow(
-                            key,
-                            "completed",
-                            "higher_is_better",
-                            None,
-                            baseline_completed,
-                            None,
-                            "FAIL",
+                else:
+                    ratio = completed / baseline_completed
+                    if ratio < COMPLETION_FLOOR_RATIO:
+                        rows.append(
+                            PerfRow(
+                                key,
+                                "completed",
+                                "higher_is_better",
+                                completed,
+                                baseline_completed,
+                                ratio,
+                                "FAIL",
+                            )
                         )
-                    )
-            else:
-                ratio = completed / baseline_completed
+        else:
+            legacy_base_completed = b.get("completed")
+            legacy_completed = r.get("completed")
+            if (
+                legacy_base_completed is not None
+                and legacy_completed is not None
+                and legacy_base_completed > 0
+            ):
+                ratio = legacy_completed / legacy_base_completed
                 if ratio < COMPLETION_FLOOR_RATIO:
                     rows.append(
                         PerfRow(
                             key,
                             "completed",
                             "higher_is_better",
-                            completed,
-                            baseline_completed,
+                            float(legacy_completed),
+                            float(legacy_base_completed),
                             ratio,
                             "FAIL",
                         )
@@ -239,7 +248,11 @@ def evaluate_perf_rows(
             raw_actual = r.get(metric.result_field)
             base = get_baseline_metric(b, metric)
             if base is None or base == 0:
-                actual_val = baseline_policy.finite_number(raw_actual)
+                actual_val = (
+                    baseline_policy.finite_number(raw_actual)
+                    if fail_on_missing_metric
+                    else (float(raw_actual) if raw_actual is not None else None)
+                )
                 rows.append(
                     PerfRow(
                         key,
@@ -252,36 +265,18 @@ def evaluate_perf_rows(
                     )
                 )
                 continue
-            if not math.isfinite(base):
-                raise ValueError(
-                    f"non-finite baseline metric for {key}.{metric.baseline_field}"
-                )
-            actual_val = baseline_policy.finite_number(raw_actual)
-            if actual_val is None:
-                if raw_actual is not None:
-                    if fail_on_missing_metric:
+            if fail_on_missing_metric:
+                if not math.isfinite(base):
+                    raise ValueError(
+                        f"non-finite baseline metric for {key}.{metric.baseline_field}"
+                    )
+                actual_val = baseline_policy.finite_number(raw_actual)
+                if actual_val is None:
+                    if raw_actual is not None:
                         raise ValueError(
                             f"non-finite or invalid metric for "
                             f"{key}.{metric.baseline_field}"
                         )
-                    raw_float = (
-                        float(raw_actual)
-                        if isinstance(raw_actual, (int, float))
-                        and not isinstance(raw_actual, bool)
-                        else None
-                    )
-                    rows.append(
-                        PerfRow(
-                            key,
-                            metric.baseline_field,
-                            metric.direction,
-                            raw_float,
-                            base,
-                            None,
-                            "FAIL",
-                        )
-                    )
-                elif fail_on_missing_metric:
                     rows.append(
                         PerfRow(
                             key,
@@ -293,7 +288,9 @@ def evaluate_perf_rows(
                             "FAIL",
                         )
                     )
-                else:
+                    continue
+            else:
+                if raw_actual is None:
                     rows.append(
                         PerfRow(
                             key,
@@ -305,7 +302,8 @@ def evaluate_perf_rows(
                             "SKIP",
                         )
                     )
-                continue
+                    continue
+                actual_val = float(raw_actual)
             ratio = actual_val / base
             if metric.direction == "higher_is_better":
                 threshold = 1.0 - tolerance
@@ -1277,7 +1275,7 @@ def _write_error_gate_json(args: argparse.Namespace) -> int:
             schemas_dir=contract.schemas_dir,
         )
         _atomic_write_json(args.write_error_json, payload)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     return 0
@@ -1312,7 +1310,7 @@ def _run_eval_manifest(
             repo_root=args.repo_root,
             accelerator=effective_accelerator,
         )
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     if args.output_json is not None:

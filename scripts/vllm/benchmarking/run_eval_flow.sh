@@ -341,6 +341,7 @@ on_flow_exit() {
 
 if [ -n "$EVAL_MANIFEST_FILE" ]; then
     rm -f "$RESULTS_DIR/gate_result.json"
+    find "$RESULTS_DIR" -type f \( -name 'results_*.json' -o -name 'isl*_osl*_c*.json' \) -delete
     trap on_flow_exit EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -852,7 +853,7 @@ if [ -n "$EVAL_MANIFEST_FILE" ]; then
     if _chip_raw=$(python3 "$SCRIPT_DIR/validate_evals.py" detect-chip); then
         DETECTED_CHIP=$(printf '%s\n' "$_chip_raw" | sed -n 's/^TPU_CHIP=//p' | tail -n 1)
     else
-        EVAL_ERROR_MESSAGE="unrecognized TPU accelerator type"
+        EVAL_ERROR_MESSAGE="failed to detect or recognize TPU accelerator type"
         exit 2
     fi
     if [ "$EVAL_HAS_ACTIVE_PERF_CHECK" = "1" ] && [ -z "$DETECTED_CHIP" ]; then
@@ -1020,20 +1021,33 @@ if [ -n "$EVAL_MANIFEST_FILE" ]; then
     echo "=== Checking Unified Eval Manifest Gate ($EVAL_MANIFEST_FILE) ==="
     GATE_RESULT_JSON="$RESULTS_DIR/gate_result.json"
     GATE_LOG="$RESULTS_DIR/gate_check.md"
-    GATE_ARGS=(
-        --eval "$EVAL_MANIFEST_FILE"
-        --results-dir "$RESULTS_DIR"
-        --output-json "$GATE_RESULT_JSON"
-    )
-    if [ -n "$DETECTED_CHIP" ]; then
-        GATE_ARGS+=(--accelerator "$DETECTED_CHIP")
-    fi
-    set +e
-    python3 "$SCRIPT_DIR/check_regression.py" "${GATE_ARGS[@]}" 2>&1 | tee "$GATE_LOG"
-    gate_rc=${PIPESTATUS[0]}
-    set -e
-    if [ "$gate_rc" -ne 0 ]; then
-        if [ "$gate_rc" -eq 1 ] && [ "$EVAL_SOFT_FAIL" = "1" ] && [ -f "$GATE_RESULT_JSON" ] && python3 -c '
+    if [ "$fail" -ne 0 ]; then
+        EVAL_ERROR_MESSAGE="one or more evaluation suites failed before manifest gating (exit $fail)"
+        echo "::error::$EVAL_ERROR_MESSAGE"
+        ERR_GATE_ARGS=(
+            --eval "$EVAL_MANIFEST_FILE"
+            --write-error-json "$GATE_RESULT_JSON"
+            --error-message "$EVAL_ERROR_MESSAGE"
+        )
+        if [ -n "$DETECTED_CHIP" ]; then
+            ERR_GATE_ARGS+=(--accelerator "$DETECTED_CHIP")
+        fi
+        python3 "$SCRIPT_DIR/check_regression.py" "${ERR_GATE_ARGS[@]}" || true
+    else
+        GATE_ARGS=(
+            --eval "$EVAL_MANIFEST_FILE"
+            --results-dir "$RESULTS_DIR"
+            --output-json "$GATE_RESULT_JSON"
+        )
+        if [ -n "$DETECTED_CHIP" ]; then
+            GATE_ARGS+=(--accelerator "$DETECTED_CHIP")
+        fi
+        set +e
+        python3 "$SCRIPT_DIR/check_regression.py" "${GATE_ARGS[@]}" 2>&1 | tee "$GATE_LOG"
+        gate_rc=${PIPESTATUS[0]}
+        set -e
+        if [ "$gate_rc" -ne 0 ]; then
+            if [ "$gate_rc" -eq 1 ] && [ "$EVAL_SOFT_FAIL" = "1" ] && [ -f "$GATE_RESULT_JSON" ] && python3 -c '
 import json, sys
 payload = json.load(open(sys.argv[1], encoding="utf-8"))
 if payload.get("verdict") != "FAIL":
@@ -1048,14 +1062,15 @@ ok = bool(failing_req) and all(
 )
 sys.exit(0 if ok else 1)
 ' "$GATE_RESULT_JSON"; then
-            echo "::warning::Manifest accuracy gate failed for $EVAL_MANIFEST_FILE (EVAL_SOFT_FAIL=1, not failing the step). See $GATE_RESULT_JSON."
-        else
-            echo "::error::Manifest gate failed for $EVAL_MANIFEST_FILE (exit $gate_rc)! See $GATE_RESULT_JSON."
-            if [ "$gate_rc" -eq 2 ]; then
-                EVAL_ERROR_MESSAGE="manifest gate failed with configuration or hardware error (exit 2)"
-                fail=2
-            elif [ "$fail" -eq 0 ]; then
-                fail=1
+                echo "::warning::Manifest accuracy gate failed for $EVAL_MANIFEST_FILE (EVAL_SOFT_FAIL=1, not failing the step). See $GATE_RESULT_JSON."
+            else
+                echo "::error::Manifest gate failed for $EVAL_MANIFEST_FILE (exit $gate_rc)! See $GATE_RESULT_JSON."
+                if [ "$gate_rc" -eq 2 ]; then
+                    EVAL_ERROR_MESSAGE="manifest gate failed with configuration or hardware error (exit 2)"
+                    fail=2
+                elif [ "$fail" -eq 0 ]; then
+                    fail=1
+                fi
             fi
         fi
     fi

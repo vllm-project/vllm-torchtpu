@@ -2391,6 +2391,7 @@ def _seed_eval_manifest_fixture(
     mmlu_num_concurrent: int = 128,
     mmlu_seed: str = "0,1234,None,1234",
     seed_results: bool = True,
+    seed_perf_result: bool | None = None,
 ) -> str:
     """Create a matching config, loads, goldens, manifest, and optional results."""
     flow.write_config(
@@ -2491,9 +2492,16 @@ def _seed_eval_manifest_fixture(
     (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
         "\n".join(lines) + "\n"
     )
+    flow.results_dir.mkdir(parents=True, exist_ok=True)
+    fixture_dir = flow._tmp_path / "fixture_outputs"
+    fixture_dir.mkdir(exist_ok=True)
+    eval_fixture = fixture_dir / "results_mmlu_pro.json"
+    perf_fixture = fixture_dir / "perf_cell.json"
+    eval_fixture.unlink(missing_ok=True)
+    perf_fixture.unlink(missing_ok=True)
+
     if seed_results:
-        flow.results_dir.mkdir(parents=True, exist_ok=True)
-        (flow.results_dir / "results_mmlu_pro.json").write_text(
+        eval_fixture.write_text(
             json.dumps(
                 {
                     "results": {
@@ -2505,9 +2513,14 @@ def _seed_eval_manifest_fixture(
                 }
             )
         )
-        if include_perf and perf_gate != "off":
-            flow.write_perf_result(
-                "isl1024_osl1024_c64",
+    should_seed_perf = (
+        seed_perf_result
+        if seed_perf_result is not None
+        else (seed_results and include_perf and perf_gate != "off")
+    )
+    if should_seed_perf:
+        perf_fixture.write_text(
+            json.dumps(
                 {
                     "completed": 320,
                     "num_prompts": 320,
@@ -2515,9 +2528,70 @@ def _seed_eval_manifest_fixture(
                     "total_token_throughput": perf_throughput * 2.0,
                     "median_ttft_ms": 59.0,
                     "median_tpot_ms": 9.8,
-                },
+                }
             )
+        )
+
+    lm_eval_stub = flow._bin / "lm_eval"
+    lm_eval_stub.write_text(
+        _RECORD_ARGV
+        + f"""
+out_dir=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--output_path" ]; then out_dir="$2"; fi
+    shift
+done
+if [ -n "$out_dir" ] && [ -f "{eval_fixture}" ]; then
+    cp "{eval_fixture}" "$out_dir/results_mmlu_pro.json"
+fi
+"""
+    )
+    lm_eval_stub.chmod(lm_eval_stub.stat().st_mode | stat.S_IXUSR)
+
+    vllm_stub = flow._bin / "vllm"
+    vllm_stub.write_text(
+        _VLLM_STUB
+        + f"""
+if [ "${{1:-}}" = "bench" ]; then
+    res_file=""
+    while [ $# -gt 0 ]; do
+        if [ "$1" = "--result-filename" ]; then res_file="$2"; fi
+        shift
+    done
+    if [ -n "$res_file" ] && [ -f "{perf_fixture}" ]; then
+        cp "{perf_fixture}" "$res_file"
+    fi
+fi
+"""
+    )
+    vllm_stub.chmod(vllm_stub.stat().st_mode | stat.S_IXUSR)
     return config_name
+
+
+def _no_tpu_env(
+    flow: _Flow,
+    extra: dict[str, str] | None = None,
+    *,
+    broken_import: bool = False,
+) -> dict[str, str]:
+    """Build an env whose vllm_torchtpu.tpu_info stub stays hermetic on TPU hosts."""
+    stub_site = flow._tmp_path / ("site_broken_tpu" if broken_import else "site_no_tpu")
+    pkg_dir = stub_site / "vllm_torchtpu"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text("")
+    if broken_import:
+        (pkg_dir / "tpu_info.py").write_text(
+            "raise ImportError('simulated broken tpu_info install')\n"
+        )
+    else:
+        (pkg_dir / "tpu_info.py").write_text("def get_tpu_type():\n    return None\n")
+    env = {
+        "PYTHONPATH": (
+            f"{stub_site}{os.pathsep}{flow._site}{os.pathsep}{_REPO_ROOT / 'src'}"
+        ),
+        **(extra or {}),
+    }
+    return env
 
 
 def _run_eval_manifest(
@@ -2651,19 +2725,7 @@ def test_eval_manifest_soft_fail_only_softens_accuracy_regressions(flow):
 
     # 3. Missing accuracy result + EVAL_SOFT_FAIL=1 -> NOT softened (exit 1).
     eval_id = _seed_eval_manifest_fixture(
-        flow, config_name="soft-missing", seed_results=False
-    )
-    (flow.results_dir / "results_mmlu_pro.json").unlink(missing_ok=True)
-    flow.write_perf_result(
-        "isl1024_osl1024_c64",
-        {
-            "completed": 320,
-            "num_prompts": 320,
-            "output_throughput": 5100.0,
-            "total_token_throughput": 10200.0,
-            "median_ttft_ms": 59.0,
-            "median_tpot_ms": 9.8,
-        },
+        flow, config_name="soft-missing", seed_results=False, seed_perf_result=True
     )
     proc_missing = _run_eval_manifest(
         flow,
@@ -2748,7 +2810,9 @@ def test_eval_manifest_hardware_mismatch_and_unreadable_chip_fail_closed(flow):
     assert "mismatch" in wrong_payload["message"]
 
     # 2. Unreadable chip on active perf manifest -> exit 2, ERROR JSON with null.
-    proc_none = _run_eval_manifest(flow, eval_id, *flow.host_args, env={})
+    proc_none = _run_eval_manifest(
+        flow, eval_id, *flow.host_args, env=_no_tpu_env(flow)
+    )
     assert proc_none.returncode == 2
     assert "ERROR: could not read the TPU chip" in proc_none.stderr
     none_payload = json.loads((flow.results_dir / "gate_result.json").read_text())
@@ -2766,7 +2830,7 @@ def test_eval_manifest_accuracy_only_without_chip_skips_perf_and_records_null(fl
         include_perf=True,
         perf_gate="off",
     )
-    proc = _run_eval_manifest(flow, eval_id, *flow.host_args, env={})
+    proc = _run_eval_manifest(flow, eval_id, *flow.host_args, env=_no_tpu_env(flow))
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     # gate: off perf check must not invoke vllm bench serve.
     assert "bench" not in flow.argv("vllm")
@@ -2774,6 +2838,149 @@ def test_eval_manifest_accuracy_only_without_chip_skips_perf_and_records_null(fl
     assert payload["verdict"] == "PASS"
     assert payload["accelerator"] is None
     assert [c["status"] for c in payload["checks"]] == ["PASS", "SKIP"]
+
+    # Broken tpu_info import must fail closed with exit 2 and ERROR JSON even on
+    # an accuracy-only manifest (never silently treated as "no chip").
+    proc_broken = _run_eval_manifest(
+        flow,
+        eval_id,
+        *flow.host_args,
+        env=_no_tpu_env(flow, broken_import=True),
+    )
+    assert proc_broken.returncode == 2
+    broken_payload = json.loads((flow.results_dir / "gate_result.json").read_text())
+    assert broken_payload["verdict"] == "ERROR"
+    assert broken_payload["accelerator"] is None
+
+
+def test_eval_manifest_clears_stale_results_and_writes_error_on_suite_failure(flow):
+    """Stale suite JSONs are purged and suite failure emits ERROR instead of PASS."""
+    flow.stub_python_script("upload_results")
+    config_name = "stale-mm"
+    flow.write_config(config_name, _FIXTURE_CONFIG_BODY)
+    (flow._bench_dir / "loads" / "mmmu_pro.yaml").write_text(
+        "schema_version: 1\n"
+        "id: mmmu_pro\n"
+        "kind: accuracy\n"
+        "runner: evalscope\n"
+        "suite: mmmu_pro\n"
+        "params:\n"
+        "  limit: 4\n"
+        "  num_concurrent: 16\n"
+    )
+    mm_baseline = (
+        flow._bench_dir / "baselines" / "eval" / f"{config_name}.mmmu_pro.baseline.json"
+    )
+    mm_baseline.write_text(json.dumps({"mmmu_pro": {"acc,none": 0.5}}))
+    (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
+        "schema_version: 1\n"
+        f"id: {config_name}\n"
+        f"engine: {config_name}\n"
+        "checks:\n"
+        "  - load: mmmu_pro\n"
+        f"    golden: scripts/vllm/benchmarking/baselines/eval/"
+        f"{config_name}.mmmu_pro.baseline.json\n"
+        "    gate: required\n"
+    )
+    # Seed stale PASS files from an earlier run.
+    flow.results_dir.mkdir(parents=True, exist_ok=True)
+    stale_mm = flow.results_dir / "results_mmmu_pro.json"
+    stale_mm.write_text(json.dumps({"results": {"mmmu_pro": {"acc,none": 0.99}}}))
+    stale_perf = flow.results_dir / "isl1024_osl1024_c64.json"
+    stale_perf.write_text(json.dumps({"output_throughput": 9999.0}))
+    (flow.results_dir / "gate_result.json").write_text(json.dumps({"verdict": "PASS"}))
+
+    # evalscope creates work-dir but writes no report -> run_mm_eval sets fail=1
+    # and returns to step 4b, which must write ERROR instead of running the gate.
+    evalscope_stub = flow._bin / "evalscope"
+    evalscope_stub.write_text(
+        _RECORD_ARGV
+        + """
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--work-dir" ]; then mkdir -p "$2"; fi
+    shift
+done
+"""
+    )
+    evalscope_stub.chmod(evalscope_stub.stat().st_mode | stat.S_IXUSR)
+
+    proc = _run_eval_manifest(
+        flow, config_name, *flow.host_args, env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
+    )
+    assert proc.returncode == 1, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert not stale_mm.exists()
+    assert not stale_perf.exists()
+    payload = json.loads((flow.results_dir / "gate_result.json").read_text())
+    assert payload["verdict"] == "ERROR"
+    assert "failed before manifest gating" in payload["message"]
+
+
+def test_eval_manifest_passes_evalscope_and_json_schema_params(flow):
+    """Manifest params forward to evalscope and json_schema runners."""
+    flow.stub_python_script("upload_results")
+    config_name = "mm-and-js"
+    flow.write_config(config_name, _FIXTURE_CONFIG_BODY)
+    custom_task_cfg_rel = "scripts/vllm/benchmarking/task_configs/custom_js.yaml"
+    (flow._repo / custom_task_cfg_rel).write_text("tasks: []\n")
+
+    (flow._bench_dir / "loads" / "mmmu_pro.yaml").write_text(
+        "schema_version: 1\n"
+        "id: mmmu_pro\n"
+        "kind: accuracy\n"
+        "runner: evalscope\n"
+        "suite: mmmu_pro\n"
+        "params:\n"
+        "  limit: 7\n"
+        "  num_concurrent: 16\n"
+    )
+    (flow._bench_dir / "loads" / "json_schema.yaml").write_text(
+        "schema_version: 1\n"
+        "id: json_schema\n"
+        "kind: accuracy\n"
+        "runner: json_schema\n"
+        "suite: json_schema\n"
+        "params:\n"
+        f"  task_config: {custom_task_cfg_rel}\n"
+        "  num_concurrent: 6\n"
+    )
+    mm_baseline_rel = (
+        f"scripts/vllm/benchmarking/baselines/eval/{config_name}.mmmu_pro.baseline.json"
+    )
+    (flow._repo / mm_baseline_rel).write_text(
+        json.dumps({"mmmu_pro": {"acc,none": 0.5}})
+    )
+    (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
+        "schema_version: 1\n"
+        f"id: {config_name}\n"
+        f"engine: {config_name}\n"
+        "checks:\n"
+        "  - load: mmmu_pro\n"
+        f"    golden: {mm_baseline_rel}\n"
+        "    gate: required\n"
+        "  - load: json_schema\n"
+        f"    golden: scripts/vllm/benchmarking/{_JSON_SCHEMA_PASS_RULE}\n"
+        "    gate: required\n"
+    )
+    (flow._bench_dir / "eval_json_schema.py").write_text(
+        _PYTHON_RECORD_ARGV
+        + """
+    if "--output-json" in sys.argv:
+        out_path = pathlib.Path(sys.argv[sys.argv.index("--output-json") + 1])
+        out_path.write_text('{"results": {"json_schema": {"acc,none": 1.0}}}')
+"""
+    )
+
+    proc = _run_eval_manifest(
+        flow, config_name, *flow.host_args, env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert flow.option("evalscope", "--limit") == {"7"}
+    assert flow.option("evalscope", "--eval-batch-size") == {"16"}
+    assert flow.option("eval_json_schema", "--task-config") == {custom_task_cfg_rel}
+    assert flow.option("eval_json_schema", "--concurrency") == {"6"}
+    payload = json.loads((flow.results_dir / "gate_result.json").read_text())
+    assert payload["verdict"] == "PASS"
+    assert [c["status"] for c in payload["checks"]] == ["PASS", "PASS"]
 
 
 def test_eval_manifest_resolve_failure_clears_stale_pass(flow):

@@ -14,14 +14,13 @@
 # limitations under the License.
 """Validate and resolve repository evaluation manifests.
 
-Enforces the three-layer evaluation contract declared in `.eval-contract.yaml`:
+Enforces the evaluation contract declared in `.eval-contract.yaml`:
 - Loads YAML safely with a 64 KiB cap and rejects anchors and aliases.
-- Validates `loads/*.yaml`, `engines/*.yaml`, `evals/*.yaml`, and
-  `gate_result.json` against the JSON Schemas under `schema/`.
-- Enforces a single source of truth: every referenced engine exists in either
-  `engines/<id>.yaml` or legacy `configs/<id>.sh` (never both), every
-  referenced load and golden file exists, and referenced goldens' `_meta`
-  fields match the manifest.
+- Validates `loads/*.yaml`, `evals/*.yaml`, and `gate_result.json` against the
+  JSON Schemas under `schema/`.
+- Enforces a single source of truth: every referenced engine exists under
+  `configs/<id>.sh`, every referenced load and golden file exists, and
+  referenced goldens' `_meta` fields match the manifest.
 - Rejects cloud-storage and internal-only URI literals inside public manifests.
 
 Usage:
@@ -35,7 +34,6 @@ import argparse
 import dataclasses
 import hashlib
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -57,29 +55,70 @@ except ImportError:  # pragma: no cover - optional on minimal host Python
 MAX_YAML_BYTES = 64 * 1024
 SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 ACCELERATOR_RE = re.compile(r"^v[0-9]+[a-z0-9]*$")
-HF_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
-ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_DEFAULT_LOAD_SCHEMA_PATH = (
+    Path(__file__).resolve().parent / "schema" / "load.schema.json"
+)
 
-VALID_LOAD_KINDS = frozenset({"accuracy", "perf"})
-ACCURACY_RUNNERS = frozenset({"lm_eval", "evalscope", "json_schema"})
-PERF_RUNNERS = frozenset({"bench_serve", "agentx"})
-KIND_TO_RUNNERS: dict[str, frozenset[str]] = {
-    "accuracy": ACCURACY_RUNNERS,
-    "perf": PERF_RUNNERS,
-}
-VALID_RUNNERS = ACCURACY_RUNNERS | PERF_RUNNERS
+
+def _load_runner_rules_from_schema(
+    schema_path: Path,
+) -> tuple[
+    frozenset[str],
+    frozenset[str],
+    dict[str, frozenset[str]],
+    dict[str, frozenset[str]],
+    dict[str, str],
+]:
+    """Derive load kinds, runners, fixed suites, and allowed params from schema."""
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    props = schema["properties"]
+    valid_kinds = frozenset(props["kind"]["enum"])
+    valid_runners = frozenset(props["runner"]["enum"])
+    kind_to_runners_mut: dict[str, set[str]] = {kind: set() for kind in valid_kinds}
+    runner_allowed_params: dict[str, frozenset[str]] = {}
+    runner_fixed_suite: dict[str, str] = {}
+
+    for clause in schema.get("allOf", []):
+        runner = clause["if"]["properties"]["runner"]["const"]
+        then_props = clause["then"]["properties"]
+        kind = then_props["kind"]["const"]
+        kind_to_runners_mut.setdefault(kind, set()).add(runner)
+        runner_allowed_params[runner] = frozenset(
+            then_props["params"]["propertyNames"]["enum"]
+        )
+        suite_spec = then_props.get("suite")
+        if isinstance(suite_spec, dict) and "const" in suite_spec:
+            runner_fixed_suite[runner] = suite_spec["const"]
+
+    if set(runner_allowed_params) != set(valid_runners):
+        raise ValueError(
+            f"{schema_path}: allOf runner rules {sorted(runner_allowed_params)} "
+            f"do not match runner enum {sorted(valid_runners)}"
+        )
+    kind_to_runners = {
+        kind: frozenset(runners) for kind, runners in kind_to_runners_mut.items()
+    }
+    return (
+        valid_kinds,
+        valid_runners,
+        kind_to_runners,
+        runner_allowed_params,
+        runner_fixed_suite,
+    )
+
+
+(
+    VALID_LOAD_KINDS,
+    VALID_RUNNERS,
+    KIND_TO_RUNNERS,
+    RUNNER_ALLOWED_PARAMS,
+    RUNNER_FIXED_SUITE,
+) = _load_runner_rules_from_schema(_DEFAULT_LOAD_SCHEMA_PATH)
+ACCURACY_RUNNERS = KIND_TO_RUNNERS["accuracy"]
+PERF_RUNNERS = KIND_TO_RUNNERS["perf"]
 SUPPORTED_FLOW_RUNNERS = frozenset(
     {"lm_eval", "evalscope", "json_schema", "bench_serve"}
 )
-RUNNER_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
-    "lm_eval": frozenset({"task", "limit", "num_concurrent", "seed"}),
-    "evalscope": frozenset({"limit", "num_concurrent"}),
-    "json_schema": frozenset({"task_config", "num_concurrent"}),
-    "bench_serve": frozenset(
-        {"isl_osl", "concurrency", "num_prompts", "random_range_ratio", "temperature"}
-    ),
-    "agentx": frozenset({"concurrency", "num_prompts"}),
-}
 KNOWN_SUITE_RUNNERS: dict[str, str] = {
     "mmlu_llama": "lm_eval",
     "mmlu_pro": "lm_eval",
@@ -91,9 +130,6 @@ KNOWN_SUITE_RUNNERS: dict[str, str] = {
     "bench_serve": "bench_serve",
     "agentx": "agentx",
 }
-KNOWN_ACCELERATORS = frozenset(
-    {"v2", "v3", "v4i", "v4", "v5e", "v5p", "v6e", "v7", "v7x", "v8i", "v8t"}
-)
 VALID_GATES = frozenset({"required", "advisory", "off"})
 VALID_VERDICTS = frozenset({"PASS", "FAIL", "NEUTRAL", "ERROR"})
 VALID_CHECK_STATUSES = frozenset(
@@ -102,9 +138,9 @@ VALID_CHECK_STATUSES = frozenset(
 VALID_METRIC_STATUSES = frozenset({"PASS", "FAIL", "SKIP"})
 VALID_DIRECTIONS = frozenset({"higher_is_better", "lower_is_better"})
 
-# Substrings forbidden inside public eval, load, and engine manifests so
-# repository manifests stay free of bucket URIs, container registries, and
-# internal hostnames.
+# Substrings forbidden inside public eval and load manifests so repository
+# manifests stay free of bucket URIs, container registries, and internal
+# hostnames.
 FORBIDDEN_MANIFEST_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"gs://", re.IGNORECASE),
     re.compile(r"\.corp\.", re.IGNORECASE),
@@ -168,7 +204,6 @@ class ContractPaths:
     manifest_root: Path
     evals_dir: Path
     loads_dir: Path
-    engines_dir: Path
     legacy_configs_dir: Path
     baselines_dir: Path
     schemas_dir: Path
@@ -233,38 +268,36 @@ def git_blob_sha1(path: Path) -> str:
 
 def normalize_accelerator(accelerator_type: str) -> str:
     """Normalize a TPU accelerator string (e.g. 'tpu7x-8', 'v6e-8') to chip id."""
-    raw = accelerator_type.strip()
-    if not raw:
-        raise ValueError(f"Unrecognized TPU accelerator type {accelerator_type!r}")
-    token = raw.lower().split("-")[0].removeprefix("tpu")
-    token = {"v5litepod": "v5e"}.get(token, token)
-    if token and token[0].isdigit():
-        token = f"v{token}"
-    if token not in KNOWN_ACCELERATORS or not ACCELERATOR_RE.match(token):
-        raise ValueError(f"Unrecognized TPU accelerator type {accelerator_type!r}")
-    return token
+    try:
+        from vllm_torchtpu import tpu_info
+    except ImportError as exc:
+        raise RuntimeError(
+            f"failed to import vllm_torchtpu.tpu_info to parse accelerator "
+            f"{accelerator_type!r}: {exc}"
+        ) from exc
+    chip_val = tpu_info.parse_chip_version(accelerator_type).value
+    return f"v{chip_val.removeprefix('v')}"
 
 
 def detect_accelerator() -> str | None:
-    """Detect the host TPU chip from TPU_ACCELERATOR_TYPE or tpu_info.
+    """Detect the host TPU chip via `vllm_torchtpu.tpu_info`.
 
     Returns a normalized chip family (e.g. 'v7x', 'v6e'), or None when no TPU
-    chip metadata is present. Raises ValueError when an explicit or probed
-    accelerator type cannot be recognized.
+    chip metadata is present. Raises RuntimeError if `vllm_torchtpu.tpu_info`
+    cannot be imported, or ValueError when the detected accelerator type cannot
+    be recognized.
     """
-    raw_env = os.environ.get("TPU_ACCELERATOR_TYPE", "").strip()
-    if raw_env:
-        return normalize_accelerator(raw_env)
     try:
         from vllm_torchtpu import tpu_info
-
-        tpu_type = tpu_info.get_tpu_type()
-    except Exception:
-        return None
+    except ImportError as exc:
+        raise RuntimeError(
+            f"failed to import vllm_torchtpu.tpu_info to detect TPU chip: {exc}"
+        ) from exc
+    tpu_type = tpu_info.get_tpu_type()
     if not tpu_type:
         return None
     chip_val = tpu_info.parse_chip_version(tpu_type).value
-    return normalize_accelerator(chip_val)
+    return f"v{chip_val.removeprefix('v')}"
 
 
 def _check_forbidden_literals(text: str, path: Path) -> None:
@@ -324,7 +357,6 @@ def load_contract(repo_root: Path | None = None) -> ContractPaths:
         "manifest_root": "scripts/vllm/benchmarking",
         "evals_dir": "scripts/vllm/benchmarking/evals",
         "loads_dir": "scripts/vllm/benchmarking/loads",
-        "engines_dir": "scripts/vllm/benchmarking/engines",
         "legacy_configs_dir": "scripts/vllm/benchmarking/configs",
         "baselines_dir": "scripts/vllm/benchmarking/baselines",
         "schemas_dir": "scripts/vllm/benchmarking/schema",
@@ -360,9 +392,6 @@ def load_contract(repo_root: Path | None = None) -> ContractPaths:
         ),
         evals_dir=_safe_rel_path(root, str(merged["evals_dir"]), label="evals_dir"),
         loads_dir=_safe_rel_path(root, str(merged["loads_dir"]), label="loads_dir"),
-        engines_dir=_safe_rel_path(
-            root, str(merged["engines_dir"]), label="engines_dir"
-        ),
         legacy_configs_dir=_safe_rel_path(
             root, str(merged["legacy_configs_dir"]), label="legacy_configs_dir"
         ),
@@ -438,13 +467,10 @@ def _validate_load_builtin(data: dict[str, Any], path: Path) -> None:
     suite = data.get("suite")
     if not isinstance(suite, str) or not SAFE_ID_RE.match(suite):
         raise ValueError(f"{path}: invalid suite {suite!r}")
-    if runner == "json_schema" and suite != "json_schema":
+    fixed_suite = RUNNER_FIXED_SUITE.get(runner)
+    if fixed_suite is not None and suite != fixed_suite:
         raise ValueError(
-            f"{path}: runner 'json_schema' requires suite 'json_schema', got {suite!r}"
-        )
-    if runner == "bench_serve" and suite != "bench_serve":
-        raise ValueError(
-            f"{path}: runner 'bench_serve' requires suite 'bench_serve', got {suite!r}"
+            f"{path}: runner {runner!r} requires suite {fixed_suite!r}, got {suite!r}"
         )
     expected_runner = KNOWN_SUITE_RUNNERS.get(suite)
     if expected_runner is not None and expected_runner != runner:
@@ -481,45 +507,6 @@ def validate_check_tolerance(
             f"{label}: check {check.load!r} uses runner 'json_schema' and "
             f"requires tolerance 0.0, got {check.tolerance}"
         )
-
-
-def _validate_engine_builtin(data: dict[str, Any], path: Path) -> None:
-    allowed = {
-        "schema_version",
-        "id",
-        "hf_id",
-        "revision",
-        "extends",
-        "description",
-        "topology",
-        "serving",
-        "env",
-    }
-    unknown = sorted(set(data) - allowed)
-    if unknown:
-        raise ValueError(f"{path}: unknown engine field(s): {', '.join(unknown)}")
-    if data.get("schema_version") != 1:
-        raise ValueError(f"{path}: schema_version must be 1")
-    engine_id = data.get("id")
-    if not isinstance(engine_id, str) or not SAFE_ID_RE.match(engine_id):
-        raise ValueError(f"{path}: invalid id {engine_id!r}")
-    hf_id = data.get("hf_id")
-    if not isinstance(hf_id, str) or not HF_ID_RE.match(hf_id):
-        raise ValueError(f"{path}: invalid hf_id {hf_id!r}")
-    topology = data.get("topology")
-    if not isinstance(topology, dict):
-        raise ValueError(f"{path}: topology must be a mapping")
-    for req in ("tensor_parallel_size", "data_parallel_size"):
-        val = topology.get(req)
-        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
-            raise ValueError(f"{path}: topology.{req} must be a positive integer")
-    env = data.get("env")
-    if env is not None:
-        if not isinstance(env, dict):
-            raise ValueError(f"{path}: env must be a mapping")
-        for key in env:
-            if not isinstance(key, str) or not ENV_KEY_RE.match(key):
-                raise ValueError(f"{path}: invalid env var name {key!r}")
 
 
 def _validate_eval_builtin(data: dict[str, Any], path: Path) -> None:
@@ -729,23 +716,11 @@ def resolve_eval_manifest(
         schemas_dir=contract.schemas_dir,
         require_jsonschema=require_jsonschema,
     )
-    yaml_engine = contract.engines_dir / f"{manifest.engine}.yaml"
     legacy_engine = contract.legacy_configs_dir / f"{manifest.engine}.sh"
-    if yaml_engine.is_file() and legacy_engine.is_file():
-        raise ValueError(
-            f"{manifest_path}: engine {manifest.engine!r} exists in both "
-            f"{yaml_engine} and {legacy_engine}; remove the legacy .sh file"
-        )
-    if yaml_engine.is_file():
-        raise ValueError(
-            f"{manifest_path}: engine {manifest.engine!r} exists only as YAML "
-            f"({yaml_engine}); run_eval_flow.sh --eval currently executes legacy "
-            f"configs/{manifest.engine}.sh until Phase 2 engine YAML execution lands"
-        )
     if not legacy_engine.is_file():
         raise ValueError(
             f"{manifest_path}: engine {manifest.engine!r} not found in "
-            f"{contract.engines_dir} or {contract.legacy_configs_dir}"
+            f"{contract.legacy_configs_dir}"
         )
 
     eval_suites: list[str] = []
@@ -862,33 +837,6 @@ def validate_repo(
             except ValueError as exc:
                 errors.append(str(exc))
 
-    engines: set[str] = set()
-    if contract.engines_dir.is_dir():
-        for path in sorted(contract.engines_dir.glob("*.yaml")):
-            try:
-                data = load_yaml_mapping(path)
-                _validate_engine_builtin(data, path)
-                _validate_with_jsonschema(
-                    data,
-                    contract.schemas_dir / "engine.schema.json",
-                    label=str(path),
-                    require_jsonschema=require_jsonschema,
-                )
-                if data["id"] != path.stem:
-                    raise ValueError(
-                        f"{path}: engine id {data['id']!r} must match filename stem "
-                        f"{path.stem!r}"
-                    )
-                legacy_sh = contract.legacy_configs_dir / f"{data['id']}.sh"
-                if legacy_sh.is_file():
-                    raise ValueError(
-                        f"{path}: conflicts with legacy config {legacy_sh}; "
-                        "delete the .sh file in the same PR"
-                    )
-                engines.add(data["id"])
-            except ValueError as exc:
-                errors.append(str(exc))
-
     if contract.evals_dir.is_dir():
         for path in sorted(contract.evals_dir.glob("*.yaml")):
             try:
@@ -901,19 +849,10 @@ def validate_repo(
                 errors.append(str(exc))
                 continue
 
-            has_yaml_engine = manifest.engine in engines
-            has_legacy_engine = (
-                contract.legacy_configs_dir / f"{manifest.engine}.sh"
-            ).is_file()
-            if has_yaml_engine and has_legacy_engine:
-                errors.append(
-                    f"{path}: engine {manifest.engine!r} exists in both "
-                    f"{contract.engines_dir} and {contract.legacy_configs_dir}"
-                )
-            elif not has_yaml_engine and not has_legacy_engine:
+            if not (contract.legacy_configs_dir / f"{manifest.engine}.sh").is_file():
                 errors.append(
                     f"{path}: engine {manifest.engine!r} not found in "
-                    f"{contract.engines_dir} or {contract.legacy_configs_dir}"
+                    f"{contract.legacy_configs_dir}"
                 )
 
             active_suites: set[str] = set()
@@ -1009,7 +948,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "detect-chip":
         try:
             chip = detect_accelerator()
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
         if chip is not None:

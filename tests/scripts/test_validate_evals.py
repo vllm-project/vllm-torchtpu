@@ -60,7 +60,6 @@ def _make_mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
     for sub in (
         "evals",
         "loads",
-        "engines",
         "configs",
         "baselines/eval",
         "baselines/perf/v7x",
@@ -289,21 +288,71 @@ def test_validate_rejects_forbidden_internal_or_registry_literals(
     assert "forbidden" in errors[0]
 
 
-def test_validate_rejects_dual_yaml_and_legacy_sh_engine(tmp_path):
-    repo = _make_mini_repo(tmp_path)
-    engine_yaml = (
-        repo / "scripts" / "vllm" / "benchmarking" / "engines" / "demo-model.yaml"
+def test_validate_evals_runner_tables_match_load_schema():
+    """Runner/kind/param/suite tables are derived directly from load.schema.json."""
+    schema = json.loads(
+        (_BENCH_DIR / "schema" / "load.schema.json").read_text(encoding="utf-8")
     )
-    engine_yaml.write_text(
-        "schema_version: 1\n"
-        "id: demo-model\n"
-        "hf_id: DemoOrg/Demo-Model\n"
-        "topology:\n"
-        "  tensor_parallel_size: 4\n"
-        "  data_parallel_size: 1\n"
+    expected_kinds = frozenset(schema["properties"]["kind"]["enum"])
+    expected_runners = frozenset(schema["properties"]["runner"]["enum"])
+    assert expected_kinds == validate_evals.VALID_LOAD_KINDS
+    assert expected_runners == validate_evals.VALID_RUNNERS
+    expected_kind_to_runners: dict[str, set[str]] = {}
+    expected_allowed_params: dict[str, frozenset[str]] = {}
+    expected_fixed_suite: dict[str, str] = {}
+    for clause in schema["allOf"]:
+        runner = clause["if"]["properties"]["runner"]["const"]
+        then_props = clause["then"]["properties"]
+        kind = then_props["kind"]["const"]
+        expected_kind_to_runners.setdefault(kind, set()).add(runner)
+        expected_allowed_params[runner] = frozenset(
+            then_props["params"]["propertyNames"]["enum"]
+        )
+        if "suite" in then_props:
+            expected_fixed_suite[runner] = then_props["suite"]["const"]
+
+    expected_kind_map = {
+        kind: frozenset(runners) for kind, runners in expected_kind_to_runners.items()
+    }
+    assert expected_kind_map == validate_evals.KIND_TO_RUNNERS
+    assert expected_allowed_params == validate_evals.RUNNER_ALLOWED_PARAMS
+    assert expected_fixed_suite == validate_evals.RUNNER_FIXED_SUITE
+
+
+def test_detect_accelerator_delegates_to_tpu_info_and_fails_closed(monkeypatch, capsys):
+    """detect_accelerator delegates to tpu_info and never hides errors as no chip."""
+    import types
+
+    fake_pkg = types.ModuleType("vllm_torchtpu")
+    fake_tpu_info = types.ModuleType("vllm_torchtpu.tpu_info")
+    fake_tpu_info.get_tpu_type = lambda: "tpu7x-8"  # type: ignore[attr-defined]
+    fake_tpu_info.parse_chip_version = (  # type: ignore[attr-defined]
+        lambda raw: types.SimpleNamespace(value="7x")
     )
-    errors = validate_evals.validate_repo(repo)
-    assert any("conflicts with legacy config" in err for err in errors)
+    fake_pkg.tpu_info = fake_tpu_info  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu", fake_pkg)
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.tpu_info", fake_tpu_info)
+    assert validate_evals.detect_accelerator() == "v7x"
+
+    # Absent chip metadata returns None cleanly.
+    fake_tpu_info.get_tpu_type = lambda: None  # type: ignore[attr-defined]
+    assert validate_evals.detect_accelerator() is None
+
+    # Probe failures must propagate rather than silently returning None.
+    def _boom() -> str | None:
+        raise OSError("sysfs read error")
+
+    fake_tpu_info.get_tpu_type = _boom  # type: ignore[attr-defined]
+    with pytest.raises(OSError, match="sysfs read error"):
+        validate_evals.detect_accelerator()
+
+    # Broken/missing vllm_torchtpu.tpu_info raises RuntimeError and exits 2 in CLI.
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu", None)
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.tpu_info", None)
+    with pytest.raises(RuntimeError, match="failed to import vllm_torchtpu.tpu_info"):
+        validate_evals.detect_accelerator()
+    assert validate_evals.main(["detect-chip"]) == 2
+    assert "failed to import vllm_torchtpu.tpu_info" in capsys.readouterr().err
 
 
 def test_validate_rejects_golden_meta_mismatch_and_unknown_runner(tmp_path):
@@ -574,25 +623,17 @@ def test_validate_rejects_kind_runner_and_suite_mismatches(
     assert any(match in err for err in errors)
 
 
-def test_resolve_rejects_yaml_only_engine_and_agentx_runner(tmp_path):
+def test_resolve_rejects_missing_engine_and_agentx_runner(tmp_path):
     repo = _make_mini_repo(tmp_path)
     bench = repo / "scripts" / "vllm" / "benchmarking"
-    # Replace legacy .sh with YAML-only engine: valid schema, rejected by resolve.
+    # Removing legacy .sh engine fails both validate_repo and resolve.
     (bench / "configs" / "demo-model.sh").unlink()
-    (bench / "engines" / "demo-model.yaml").write_text(
-        "schema_version: 1\n"
-        "id: demo-model\n"
-        "hf_id: DemoOrg/Demo-Model\n"
-        "topology:\n"
-        "  tensor_parallel_size: 4\n"
-        "  data_parallel_size: 1\n"
-    )
-    assert validate_evals.validate_repo(repo, require_jsonschema=True) == []
-    with pytest.raises(ValueError, match="exists only as YAML"):
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any("engine 'demo-model' not found" in err for err in errors)
+    with pytest.raises(ValueError, match="engine 'demo-model' not found"):
         validate_evals.resolve_eval_manifest("demo-model", repo_root=repo)
 
-    # Restore legacy .sh and test active vs off agentx load.
-    (bench / "engines" / "demo-model.yaml").unlink()
+    # Restore legacy .sh and test active agentx load rejection.
     (bench / "configs" / "demo-model.sh").write_text('MODEL="DemoOrg/Demo-Model"\n')
     (bench / "loads" / "agentx.yaml").write_text(
         "schema_version: 1\n"
@@ -826,9 +867,22 @@ def test_check_regression_eval_hardware_mismatch_and_accuracy_only_accelerator(
 
 def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
     repo = _make_mini_repo(tmp_path)
+    bench = repo / "scripts" / "vllm" / "benchmarking"
+    (bench / "loads" / "mmlu_pro.yaml").write_text(
+        "schema_version: 1\n"
+        "id: mmlu_pro\n"
+        "kind: accuracy\n"
+        "runner: lm_eval\n"
+        "suite: mmlu_pro\n"
+        "params:\n"
+        "  task: mmlu_pro\n"
+        "  limit: 100\n"
+        "  num_concurrent: 128\n"
+        '  seed: "0,1234,None,1234"\n'
+    )
     results_dir = tmp_path / "results"
     _write_passing_results(results_dir)
-    # Matching config.json passes.
+    # Matching config.json and matching lm_eval string model_args + seeds pass.
     (results_dir / "config.json").write_text(
         json.dumps(
             {
@@ -836,6 +890,23 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
                 "concurrency_options": "64",
                 "random_range_ratio": 0.8,
                 "benchmark_temperature": 0,
+            }
+        )
+    )
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps(
+            {
+                "config": {
+                    "limit": 100.0,
+                    "model_args": (
+                        "model=DemoOrg/Demo-Model,num_concurrent=64,num_concurrent=128"
+                    ),
+                    "random_seed": 0,
+                    "numpy_seed": 1234,
+                    "torch_seed": None,
+                    "fewshot_seed": 1234,
+                },
+                "results": {"mmlu_pro": {"exact_match,custom-extract": 0.765}},
             }
         )
     )
@@ -879,6 +950,104 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
     )
     assert bad_eval["verdict"] == "ERROR"
     assert "limit" in bad_eval["message"]
+
+    # Mismatched string model_args num_concurrent returns ERROR.
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps(
+            {
+                "config": {
+                    "limit": 100.0,
+                    "model_args": "model=DemoOrg/Demo-Model,num_concurrent=32",
+                    "random_seed": 0,
+                    "numpy_seed": 1234,
+                    "torch_seed": None,
+                    "fewshot_seed": 1234,
+                },
+                "results": {"mmlu_pro": {"exact_match,custom-extract": 0.765}},
+            }
+        )
+    )
+    bad_nc = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert bad_nc["verdict"] == "ERROR"
+    assert "num_concurrent" in bad_nc["message"]
+
+    # Mismatched 4-tuple seed returns ERROR.
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps(
+            {
+                "config": {
+                    "limit": 100.0,
+                    "model_args": "model=DemoOrg/Demo-Model,num_concurrent=128",
+                    "random_seed": 0,
+                    "numpy_seed": 1234,
+                    "torch_seed": 999,
+                    "fewshot_seed": 1234,
+                },
+                "results": {"mmlu_pro": {"exact_match,custom-extract": 0.765}},
+            }
+        )
+    )
+    bad_seed = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert bad_seed["verdict"] == "ERROR"
+    assert "seed" in bad_seed["message"]
+
+    # Single-integer seed expands to all four lm_eval seed keys.
+    (bench / "loads" / "mmlu_pro.yaml").write_text(
+        "schema_version: 1\n"
+        "id: mmlu_pro\n"
+        "kind: accuracy\n"
+        "runner: lm_eval\n"
+        "suite: mmlu_pro\n"
+        "params:\n"
+        "  task: mmlu_pro\n"
+        "  limit: 100\n"
+        "  num_concurrent: 128\n"
+        '  seed: "42"\n'
+    )
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps(
+            {
+                "config": {
+                    "limit": 100.0,
+                    "model_args": "model=DemoOrg/Demo-Model,num_concurrent=128",
+                    "random_seed": 42,
+                    "numpy_seed": 42,
+                    "torch_seed": 42,
+                    "fewshot_seed": 42,
+                },
+                "results": {"mmlu_pro": {"exact_match,custom-extract": 0.765}},
+            }
+        )
+    )
+    ok_single_seed = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert ok_single_seed["verdict"] == "PASS"
+
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps(
+            {
+                "config": {
+                    "limit": 100.0,
+                    "model_args": "model=DemoOrg/Demo-Model,num_concurrent=128",
+                    "random_seed": 42,
+                    "numpy_seed": 42,
+                    "torch_seed": 42,
+                    "fewshot_seed": 43,
+                },
+                "results": {"mmlu_pro": {"exact_match,custom-extract": 0.765}},
+            }
+        )
+    )
+    bad_single_seed = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert bad_single_seed["verdict"] == "ERROR"
+    assert "seed" in bad_single_seed["message"]
 
 
 def test_json_schema_tolerance_defaults_to_zero_and_rejects_nonzero(tmp_path):
@@ -984,14 +1153,16 @@ def test_check_regression_update_mode_works_without_pyyaml(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("field", "bad_json_val"),
+    ("field", "bad_json_val", "expected_legacy_rc"),
     [
-        ("output_throughput", "NaN"),
-        ("median_ttft_ms", "Infinity"),
+        ("output_throughput", "NaN", 1),
+        ("median_ttft_ms", "Infinity", 1),
+        ("completed", "NaN", 0),
+        ("output_throughput", '"5100.0"', 0),
     ],
 )
 def test_legacy_mode_perf_and_eval_fail_closed_on_non_finite_metrics(
-    tmp_path, monkeypatch, field, bad_json_val
+    tmp_path, monkeypatch, field, bad_json_val, expected_legacy_rc
 ):
     repo = _make_mini_repo(tmp_path)
     results_dir = tmp_path / "results"
@@ -1003,11 +1174,15 @@ def test_legacy_mode_perf_and_eval_fail_closed_on_non_finite_metrics(
     )
     if field == "output_throughput":
         cell_text = cell_text.replace("5100.0", bad_json_val)
+    elif field == "completed":
+        cell_text = cell_text.replace(
+            '"completed": 320', f'"completed": {bad_json_val}'
+        )
     else:
         cell_text = cell_text.replace("59.0", bad_json_val)
     (results_dir / "isl1024_osl1024_c64.json").write_text(cell_text)
 
-    # Legacy --mode perf MUST fail closed (exit 1), never skip to exit 0.
+    # Legacy --mode perf preserves existing behavior on main.
     baseline = repo / _DEMO_PERF_GOLDEN
     monkeypatch.setattr(
         sys,
@@ -1022,9 +1197,9 @@ def test_legacy_mode_perf_and_eval_fail_closed_on_non_finite_metrics(
             str(baseline),
         ],
     )
-    assert check_regression.main() == 1
+    assert check_regression.main() == expected_legacy_rc
 
-    # Unified --eval mode rejects non-finite values with exit 2.
+    # Unified --eval mode rejects non-finite or non-numeric values with exit 2.
     out_json = tmp_path / f"eval_{field}.json"
     monkeypatch.setattr(
         sys,
