@@ -766,6 +766,7 @@ _HIT_DIAG = (
 
 _SESSION_AFFINITY_DP = int(os.environ.get("PROXY_SESSION_AFFINITY_DP", "0"))
 _PREFILL_INSTANCES = int(os.environ.get("PROXY_PREFILL_INSTANCES", "1"))
+_D_LATE = os.environ.get("PROXY_D_LATE", "0") == "1"  # see _ContextDecodeRouter
 _DECODE_INSTANCES = int(os.environ.get("PROXY_DECODE_INSTANCES", "1"))
 _DECODE_DP = int(os.environ.get("PROXY_DECODE_DP", str(_SESSION_AFFINITY_DP)))
 _SHORT_LOCAL_TOKENS = int(os.environ.get("PD_SHORT_PROMPT_LOCAL_TOKENS", "0"))
@@ -1070,6 +1071,12 @@ class _ContextDecodeRouter:
     saturates with the backlog of the busiest P ranks, and a P rank that
     drains waits for its next request behind theirs (P idle 7.0% of
     rank-steps, 44% of it with that request waiting here).
+
+    PROXY_D_LATE=1 (window mode) takes the D slot only once P has answered:
+    a slot held through P's queue and prefill decodes nothing (s200c: up to
+    12 requests per P rank, 192 of D's 256 slots). The P-rank slot is then
+    held until D takes the request, which bounds the finished KV pinned in
+    P's HBM by the window.
     """
 
     def __init__(self, dp: int, slots: int, rank_tokens: int, p_ranks: int = 0, p_window: int = 0):
@@ -1111,7 +1118,8 @@ class _ContextDecodeRouter:
 
     def _admit(self) -> None:
         """Window mode: admits waiters, fewest-in-flight P rank first, while
-        their P rank has room and a D rank fits."""
+        their P rank has room and a D rank fits (a P-only waiter, D ranks None,
+        needs no D rank)."""
         while True:
             best = None
             for w in self._waiters:
@@ -1119,33 +1127,40 @@ class _ContextDecodeRouter:
                 if fut.done() or (p_rank is not None and self.p_inflight[p_rank] >= self.p_window):
                     continue
                 key = (self.p_inflight[p_rank] if p_rank is not None else 0, seq)
-                if (best is None or key < best[0]) and any(self._fits(r, tokens) for r in ranks):
+                if (best is None or key < best[0]) and (ranks is None or any(self._fits(r, tokens) for r in ranks)):
                     best = (key, w)
             if best is None:
                 break
             seq, tokens, ranks, p_rank, fut = w = best[1]
             self._waiters.remove(w)
-            d = min((r for r in ranks if self._fits(r, tokens)), key=lambda r: (self.context[r], self.active[r], r))
-            self.active[d] += 1
-            self.context[d] += tokens
+            d = -1
+            if ranks is not None:
+                d = min((r for r in ranks if self._fits(r, tokens)), key=lambda r: (self.context[r], self.active[r], r))
+                self.active[d] += 1
+                self.context[d] += tokens
             if p_rank is not None:
                 self.p_inflight[p_rank] += 1
             fut.set_result(d)
         self._waiters = [w for w in self._waiters if not w[4].done()]
         self.waiting = len(self._waiters)
 
-    async def admit(self, tokens: int, p_rank: int | None, rank: int | None = None) -> int:
-        """Window mode reserve: waits for a D rank (`rank` pins one) and a slot
-        of P rank `p_rank`; release both with release() and release_p()."""
+    async def admit(
+        self, tokens: int, p_rank: int | None, rank: int | None = None, d: bool = True
+    ) -> int:
+        """Window mode reserve: waits for a slot of P rank `p_rank` and, with
+        `d`, a D rank (`rank` pins one); release them with release_p() and
+        release(). Without `d` it returns -1."""
         fut = asyncio.get_running_loop().create_future()
         self._seq += 1
-        self._waiters.append([self._seq, tokens, range(self.dp) if rank is None else [rank], p_rank, fut])
+        ranks = None if not d else range(self.dp) if rank is None else [rank]
+        self._waiters.append([self._seq, tokens, ranks, p_rank, fut])
         self._admit()
         try:
             return await fut
         except asyncio.CancelledError:
             if fut.done() and not fut.cancelled():  # admitted, then cancelled
-                await self.release(fut.result(), tokens)
+                if d:
+                    await self.release(fut.result(), tokens)
                 if p_rank is not None:
                     self.release_p(p_rank)
             self._waiters = [w for w in self._waiters if w[4] is not fut]
@@ -1242,14 +1257,18 @@ async def _handle_completions(api: str, request: Request):
                     stream_from_decode(get_next_client(request.app, "decode"), api, req_data, request_id, _fw),
                     media_type="text/event-stream" if req_data.get("stream") else "application/json",
                 )
-        async def reserve_decode(p_rank: int | None) -> None:
+        async def reserve_decode(p_rank: int | None, late_d: bool = False) -> None:
             nonlocal d_reserved, p_slot
             # X-decode-rank pins the D rank (checks that must reach given ranks).
             pin = request.headers.get("X-decode-rank")
             pin = None if pin is None else int(pin)
             tokens = _context_tokens(req_data)
             t_reserve = time.perf_counter()
-            if window:
+            if window and p_rank is not None and _D_LATE:
+                await _CONTEXT_ROUTER.admit(tokens, p_rank, d=False)
+                p_slot = p_rank
+                return
+            if window and not late_d:
                 rank = await _CONTEXT_ROUTER.admit(tokens, p_rank, pin)
                 p_slot = p_rank
             else:
@@ -1378,6 +1397,12 @@ async def _handle_completions(api: str, request: Request):
             if routed is not None:
                 router.release(*routed)
                 unreleased_route = None
+            if p_slot is not None and d_reserved is not None:
+                _CONTEXT_ROUTER.release_p(p_slot)
+                p_slot = None
+        if d_reserved is None and _CONTEXT_ROUTER is not None and window:
+            # PROXY_D_LATE: P answered; take the D slot, then free the P slot.
+            await reserve_decode(None, late_d=True)
             if p_slot is not None:
                 _CONTEXT_ROUTER.release_p(p_slot)
                 p_slot = None

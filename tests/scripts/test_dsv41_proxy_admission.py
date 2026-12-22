@@ -67,3 +67,22 @@ def test_p_rank_window_admission():
         assert gate.active == [1]
 
     asyncio.run(scenario())
+
+
+def test_d_late_takes_p_slot_only():
+    async def scenario():
+        # PROXY_D_LATE: P is admitted while D is full, and takes no D slot.
+        gate = _router_cls()(dp=1, slots=1, rank_tokens=10**9, p_ranks=1, p_window=2)
+        assert await gate.admit(10, p_rank=0) == 0
+        assert await gate.admit(10, p_rank=0, d=False) == -1
+        assert gate.active == [1] and gate.p_inflight == [2]
+        # P answered: its D slot comes once D frees one, then its P slot goes.
+        decode = asyncio.ensure_future(gate.reserve(10))
+        await asyncio.sleep(0)
+        assert not decode.done()
+        await gate.release(0, 10)
+        assert await decode == 0
+        gate.release_p(0)
+        assert gate.active == [1] and gate.p_inflight == [1]
+
+    asyncio.run(scenario())
