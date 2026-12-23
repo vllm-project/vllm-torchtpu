@@ -13,7 +13,8 @@
 # limitations under the License.
 """CPU tests for the fixes ported from main into the model-owned batched RPA copy.
 
-Covers main's #3000 (bkv_sz is a multiple of page_size in both KV layouts)
+Covers main's #3000 (bkv_sz is a multiple of page_size in both KV layouts),
+#3161 (v7x prefill bq_sz fallback when the page-aligned tile does not fit)
 and #2454 (mask_invalid_v defaults), plus the served Qwen3.8 QSA decode
 geometry (HEAD_ALONG_SUBLANE, 4-token virtual pages, bkv_sz 256 or 512),
 which must keep passing the alignment check.
@@ -139,3 +140,39 @@ def test_mask_invalid_v_defaults_by_layout():
         _serve(128, configs.KVLayout.HEAD_ALONG_SUBLANE), mask_invalid_v=True
     )
     assert explicit.mask_invalid_v is True
+
+
+def _wide_prefill_blocks(generation: int, chip_version: str, mxu_column_size: int):
+    # bf16, 32 Q / 32 KV heads, 512-token pages: bq_sz = bkv_sz = 512 does not fit
+    # VMEM at batch_size=1 on v7x.
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=32, num_kv_heads=32, head_dim=128, mask_value=-1e9
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=512,
+        total_q_tokens=512,
+        num_page_indices=8 * 17,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.bfloat16,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+    )
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_tpu_info(generation, chip_version, mxu_column_size),
+    ):
+        _, prefill = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, 64 * 1024 * 1024
+        )
+    return prefill
+
+
+def test_prefill_bq_falls_back_on_v7x_when_page_aligned_tile_does_not_fit():
+    prefill = _wide_prefill_blocks(7, "v7x", 256)
+    assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (128, 512, 1)
+
+
+def test_prefill_bq_fallback_is_gated_to_v7x():
+    prefill = _wide_prefill_blocks(6, "v6e", 128)
+    assert prefill.bq_sz == prefill.bkv_sz

@@ -413,9 +413,11 @@ def calculate_block_sizes(
         # tile then does not fit even at batch_size=1, scale bq_sz down to keep
         # the QK tile at MXU x MXU; bq has no page constraint. HEAD_ALONG_SUBLANE
         # only: the SEQ_ALONG_LANE mixed stitch takes its decode path once
-        # bq_sz <= num_lanes.
+        # bq_sz <= num_lanes. Gated to TPU v7x, the only generation this was
+        # measured on (bf16, 32 Q / 32 KV heads, 512-token pages).
         if (
             fixed_bq_sz is None
+            and tpu_info.generation == 7
             and serve_cfgs.kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE
             and calculate_vmem_usage(batch_size, bq_sz, bkv_sz)
             > capped_vmem_limit_bytes

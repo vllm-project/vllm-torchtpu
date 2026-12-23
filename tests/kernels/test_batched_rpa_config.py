@@ -312,7 +312,7 @@ def test_keys_or_values_alone_not_in_the_cache_dtype_are_refused(
     assert kernel_calls.call_count == 0
 
 
-def _v7x_block_sizes(kv_layout, num_q_heads, num_kv_heads, page_size=512):
+def _v7x_block_sizes(kv_layout, num_q_heads, num_kv_heads, page_size=512, generation=7):
     model_cfg = configs.ModelConfigs(
         num_q_heads=num_q_heads,
         num_kv_heads=num_kv_heads,
@@ -331,7 +331,9 @@ def _v7x_block_sizes(kv_layout, num_q_heads, num_kv_heads, page_size=512):
     )
     with patch(
         "jax.experimental.pallas.tpu.get_tpu_info",
-        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+        return_value=_create_mock_tpu_info(
+            generation, chip_version="v7x", mxu_column_size=256
+        ),
     ):
         return wrapper.calculate_block_sizes(model_cfg, serve_cfg, 64 * 1024 * 1024)
 
@@ -353,4 +355,12 @@ def test_prefill_bq_stays_equal_to_bkv_when_tile_fits():
 def test_prefill_bq_is_not_scaled_for_seq_along_lane():
     """SEQ_ALONG_LANE keeps bq_sz == bkv_sz: its mixed stitch needs bq > num_lanes."""
     _, prefill = _v7x_block_sizes(configs.KVLayout.SEQ_ALONG_LANE, 32, 32)
+    assert prefill.bq_sz == prefill.bkv_sz
+
+
+def test_prefill_bq_fallback_is_gated_to_v7x():
+    """The fallback was only measured on v7x; other generations keep bq == bkv."""
+    _, prefill = _v7x_block_sizes(
+        configs.KVLayout.HEAD_ALONG_SUBLANE, 32, 32, generation=6
+    )
     assert prefill.bq_sz == prefill.bkv_sz
