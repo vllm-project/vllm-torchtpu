@@ -3746,12 +3746,8 @@ def test_draft_inputs_reach_device_without_blocking(scenario, monkeypatch, h2d_c
 def test_chunk_loop_inputs_caches_device_constants():
     """`tpu_propose_device_constants=True` caches loop query_start_loc and
     request_distribution inside `_chunk_loop_inputs` across calls."""
-    from vllm_torchtpu.additional_config_flags import PROPOSE_DEVICE_CONSTANTS_KEY
-
     proposer = _loop_inputs_proposer()
-    proposer.vllm_config = SimpleNamespace(
-        additional_config={PROPOSE_DEVICE_CONSTANTS_KEY: True}
-    )
+    proposer._propose_device_constants = True
     chunk = SimpleNamespace(
         num_reqs=3, attn_ctx=SimpleNamespace(use_max_model_len=False)
     )
