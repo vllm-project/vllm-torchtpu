@@ -409,6 +409,19 @@ def calculate_block_sizes(
         if batch_size == 0:
             raise ValueError("Cannot find batch size that fits within VMEM limit.")
 
+        # Page alignment can raise bkv_default above the MXU width. If the smallest
+        # tile then does not fit even at batch_size=1, scale bq_sz down to keep
+        # the QK tile at MXU x MXU; bq has no page constraint. HEAD_ALONG_SUBLANE
+        # only: the SEQ_ALONG_LANE mixed stitch takes its decode path once
+        # bq_sz <= num_lanes.
+        if (
+            fixed_bq_sz is None
+            and serve_cfgs.kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE
+            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz)
+            > capped_vmem_limit_bytes
+        ):
+            bq_sz = bq_stride = max(1, mxu_column_size * mxu_column_size // bkv_default)
+
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
         while (
@@ -416,11 +429,12 @@ def calculate_block_sizes(
             and bkv_sz <= max_seq_len
             and bkv_sz <= 4096  # TEMP PATCH
         ):
-            # Unless bq is a fixed value, we want to ensure bq size is the same as bkv
-            # size. When using causal masking, if bq size is larger than bkv size,
-            # entire kv tile can be masked out for some query tokens. Similarly, if
-            # bkv size is larger than bq size, entire query tile can be masked out for
-            # some kv tokens.
+            # Unless bq is a fixed value, bq grows in step with bkv: equal by
+            # default, or in the ratio chosen above when the page-aligned tile did
+            # not fit. When using causal masking, if bq size is larger than bkv
+            # size, entire kv tile can be masked out for some query tokens.
+            # Similarly, if bkv size is larger than bq size, entire query tile can
+            # be masked out for some kv tokens.
             bkv_sz += bkv_stride
             bq_sz += bq_stride
 
