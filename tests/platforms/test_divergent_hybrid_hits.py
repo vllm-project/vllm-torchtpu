@@ -108,14 +108,17 @@ def _seed_group(manager: KVCacheManager, req: Request, gid: int, num_blocks: int
     return blocks
 
 
-def test_takes_shortest_token_group_hit_and_flags_divergent_state(patched):
+@pytest.mark.parametrize(("gid1_blocks", "gid2_blocks"), [(3, 2), (2, 3)])
+def test_takes_shortest_token_group_hit_and_flags_divergent_state(
+    patched, gid1_blocks, gid2_blocks
+):
     manager = _manager(num_attn_groups=2)
     req = _request("r1", list(range(4 * B + 1)))
-    # Group 1 (attn_0) cached 3 blocks (48 tokens), group 2 (attn_1) only 2 (32).
+    # One full-attention group cached 3 blocks (48 tokens), the other only 2 (32).
     # State group 0 cached only block 0 (16 tokens) -> does not match hit=32.
     _seed_group(manager, req, gid=0, num_blocks=1)
-    _seed_group(manager, req, gid=1, num_blocks=3)
-    _seed_group(manager, req, gid=2, num_blocks=2)
+    _seed_group(manager, req, gid=1, num_blocks=gid1_blocks)
+    _seed_group(manager, req, gid=2, num_blocks=gid2_blocks)
 
     blocks, hit, boundary, diverged = manager.get_computed_blocks_for_connector(req)
     assert hit == 2 * B
