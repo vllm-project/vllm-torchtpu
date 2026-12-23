@@ -190,7 +190,7 @@ def make_allocate_slots(orig: Any) -> Any:
     return allocate_slots
 
 
-def _install_scheduler_hooks(sched: Any = None) -> None:
+def _install_scheduler_hooks(sched: Any) -> None:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.sched.scheduler import Scheduler
 
@@ -209,8 +209,6 @@ def _install_scheduler_hooks(sched: Any = None) -> None:
 
     # Wrap instance-bound methods captured during Scheduler.__init__ (e.g. by
     # abort_on_preemption or raiden_pd) that would otherwise shadow class patches.
-    if sched is None:
-        return
     if "update_from_output" in sched.__dict__:
         bound_update = sched.__dict__["update_from_output"]
         if not getattr(bound_update, _PATCH_FLAG, False):
