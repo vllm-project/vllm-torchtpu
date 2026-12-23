@@ -725,7 +725,7 @@ def runs_wheel_smoke_test(ctx: BuildContext, suite: Suite) -> bool:
         return False  # no TPU lanes: the build holds no chip
     if "promote" in lanes:
         return True  # pipeline_promote.yml waits for it before the vLLM pin moves
-    # release/ci_gate.py takes a nightly-suite build of any branch. A release
+    # release/ci_gate.py takes a full nightly (`all`) build of any branch. A release
     # branch's merge queue is one (BuildContext.extras).
     if ctx.nightly_env or suite.nightly:
         return True
@@ -955,10 +955,24 @@ def read_pinned_vllm_commit(repo_root: pathlib.Path = _REPO_ROOT) -> str:
     return parse_pinned_vllm_commit(pyproject_text)
 
 
+def _validate_merge_extras(parts: Sequence[str]) -> None:
+    """Validate the resolved `/ci merge` extras tuple."""
+    if bad := [p for p in parts if p not in _VALID_MERGE_EXTRAS]:
+        raise ValueError(f"unknown extra {bad[0]!r}")
+    if "precheck-only" in parts and len(parts) > 1:
+        raise ValueError("precheck-only cannot be combined with other extras")
+
+
 def parse_merge_queue_comments_page(
-    items: object, *, head_sha: str = ""
+    items: object, *, head_sha: str = "", validate: bool = True
 ) -> tuple[bool, tuple[str, ...], str]:
-    """Extract the last valid `/ci merge` bot marker from a comments page."""
+    """Extract the last valid `/ci merge` bot marker from a comments page.
+
+    Stale markers (missing actor/SHA or bound to an older `head_sha`) and
+    earlier markers superseded by a later comment are ignored before
+    validating `_VALID_MERGE_EXTRAS`, so retired extra names in old PR
+    comments never permanently wedge the merge queue.
+    """
     if not isinstance(items, list):
         raise ValueError("unexpected GitHub comments payload")
     found, latest_extras, latest_actor = False, (), ""
@@ -978,10 +992,6 @@ def parse_merge_queue_comments_page(
         c_sha = sha_m.group(1) if sha_m else ""
         for match in _CI_MERGE_MARKER_RE.finditer(body):
             parts = tuple(p.strip() for p in match.group(1).split(",") if p.strip())
-            if bad := [p for p in parts if p not in _VALID_MERGE_EXTRAS]:
-                raise ValueError(f"unknown extra {bad[0]!r}")
-            if "precheck-only" in parts and len(parts) > 1:
-                raise ValueError("precheck-only cannot be combined with other extras")
             if parts and (not c_actor or not c_sha or (head_sha and c_sha != head_sha)):
                 continue
             found, latest_extras, latest_actor = (
@@ -989,6 +999,8 @@ def parse_merge_queue_comments_page(
                 parts,
                 (c_actor if parts else ""),
             )
+    if validate and found:
+        _validate_merge_extras(latest_extras)
     return found, latest_extras, latest_actor
 
 
@@ -1295,7 +1307,7 @@ def _merge_queue_pr_extras(
         try:
             items = json.loads(raw)
             found, p_extras, p_actor = parse_merge_queue_comments_page(
-                items, head_sha=head_sha or ""
+                items, head_sha=head_sha or "", validate=False
             )
         except ValueError as exc:
             return (), "", (" ".join(str(exc).split()) or "invalid JSON")
@@ -1305,6 +1317,10 @@ def _merge_queue_pr_extras(
             break
     else:
         return (), "", "comment history exceeds 5000 comments"
+    try:
+        _validate_merge_extras(latest_extras)
+    except ValueError as exc:
+        return (), "", (" ".join(str(exc).split()) or "invalid extras")
     return latest_extras, latest_actor, None
 
 

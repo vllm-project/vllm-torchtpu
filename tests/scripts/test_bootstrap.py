@@ -961,16 +961,89 @@ class TestBootstrapUnits(unittest.TestCase):
             ),
             (False, (), ""),
         )
+        # Stale or superseded markers carrying retired/unknown extras do not
+        # wedge the merge queue (only the active winning marker is validated).
+        self.assertEqual(
+            bp.parse_merge_queue_comments_page(
+                [
+                    {
+                        "user": gh_bot,
+                        "body": (
+                            "<!-- ci-merge-extras: nightly-suite -->\n"
+                            "<!-- ci-merge-actor: alice -->\n"
+                            "<!-- ci-merge-sha: oldsha0000 -->"
+                        ),
+                    }
+                ],
+                head_sha="newsha1111",
+            ),
+            (False, (), ""),
+        )
+        self.assertEqual(
+            bp.parse_merge_queue_comments_page(
+                [
+                    {
+                        "user": gh_bot,
+                        "body": (
+                            "<!-- ci-merge-extras: nightly-suite -->\n"
+                            "<!-- ci-merge-actor: alice -->\n"
+                            "<!-- ci-merge-sha: abcdef1234 -->"
+                        ),
+                    },
+                    {
+                        "user": gh_bot,
+                        "body": "<!-- ci-merge-extras: -->",
+                    },
+                ],
+                head_sha="abcdef1234",
+            ),
+            (True, (), ""),
+        )
+        self.assertEqual(
+            bp.parse_merge_queue_comments_page(
+                [
+                    {
+                        "user": gh_bot,
+                        "body": (
+                            "<!-- ci-merge-extras: nightly-suite -->\n"
+                            "<!-- ci-merge-actor: alice -->\n"
+                            "<!-- ci-merge-sha: abcdef1234 -->"
+                        ),
+                    },
+                    {
+                        "user": gh_bot,
+                        "body": (
+                            "<!-- ci-merge-extras: all -->\n"
+                            "<!-- ci-merge-actor: bob -->\n"
+                            "<!-- ci-merge-sha: abcdef1234 -->"
+                        ),
+                    },
+                ],
+                head_sha="abcdef1234",
+            ),
+            (True, ("all",), "bob"),
+        )
         for bad_marker in (
-            "<!-- ci-merge-extras: bogus -->\n<!-- ci-merge-actor: alice -->",
+            (
+                "<!-- ci-merge-extras: bogus -->\n"
+                "<!-- ci-merge-actor: alice -->\n"
+                "<!-- ci-merge-sha: abcdef1234 -->"
+            ),
+            (
+                "<!-- ci-merge-extras: nightly-suite -->\n"
+                "<!-- ci-merge-actor: alice -->\n"
+                "<!-- ci-merge-sha: abcdef1234 -->"
+            ),
             (
                 "<!-- ci-merge-extras: precheck-only, perf-eval -->\n"
-                "<!-- ci-merge-actor: alice -->"
+                "<!-- ci-merge-actor: alice -->\n"
+                "<!-- ci-merge-sha: abcdef1234 -->"
             ),
         ):
             with self.assertRaises(ValueError):
                 bp.parse_merge_queue_comments_page(
-                    [{"user": gh_bot, "body": bad_marker}]
+                    [{"user": gh_bot, "body": bad_marker}],
+                    head_sha="abcdef1234",
                 )
 
         rendered = bp.prepare_upload_yaml(
@@ -2186,7 +2259,7 @@ class TestBootstrapUnits(unittest.TestCase):
                 (),
                 True,
             ),
-            # release/ci_gate.py accepts a nightly-suite build of any branch,
+            # release/ci_gate.py accepts a full nightly (`all`) build of any branch,
             # and of a PR.
             ("another branch with NIGHTLY=1", nightly, (), True),
             (
