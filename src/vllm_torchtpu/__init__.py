@@ -719,10 +719,10 @@ def _patch_vllm_compile_all_ranges() -> None:
 def _patch_sequence_parallel_moe_admission() -> None:
     """Gate vLLM's sequence-parallel MoE on TPU.
 
-    Off by default. With TPU_MOE_SEQUENCE_PARALLEL=1, admit it at DP1
-    when EP is on and TP > 1. The GPU all2all-backend and DP > 1 conjuncts do
-    not apply on TPU. EP is required: without it the row-parallel expert sum
-    is never reduced.
+    Off by default. With TPU_MOE_SEQUENCE_PARALLEL=1, admit it when EP is on
+    and TP > 1 (for both DP=1 and DP > 1). The GPU all2all-backend conjunct
+    does not apply on TPU. EP is required: without it the row-parallel expert
+    sum is never reduced.
     """
     from vllm.config.parallel import ParallelConfig
 
@@ -731,9 +731,7 @@ def _patch_sequence_parallel_moe_admission() -> None:
 
     if envs.TPU_MOE_SEQUENCE_PARALLEL:
         ParallelConfig.use_sequence_parallel_moe = property(
-            lambda self: self.enable_expert_parallel
-            and self.tensor_parallel_size > 1
-            and self.data_parallel_size == 1
+            lambda self: self.enable_expert_parallel and self.tensor_parallel_size > 1
         )
     else:
         ParallelConfig.use_sequence_parallel_moe = property(lambda self: False)
@@ -837,11 +835,12 @@ def _patch_multiproc_worker_global_rank_env() -> None:
 
 
 def _run_engine_core_with_tpu_patches(*args, **kwargs):
-    from vllm_torchtpu import model_features, patch_registry
+    from vllm_torchtpu import model_features, patch_registry, tpu_info
 
     # Before the engine-core patches: some install only for the features the
     # served model directory turns on (model_features).
     model_features.configure(kwargs.get("vllm_config"))
+    tpu_info.configure_num_chips(kwargs.get("vllm_config"))
     patch_registry.apply("engine_core")
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered

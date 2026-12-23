@@ -30,7 +30,6 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedFusedMoEMethod,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.runner import tpu_runner as runner_module
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
@@ -40,15 +39,14 @@ def _runner():
     runner = object.__new__(TPUModelRunner)
     runner._token_padding_state = None
     runner._bf16_moe_skip_policy = msp.Bf16MoeSkipPolicy(enabled=False)
-    runner._last_sequence_layout_plan = None
+    runner.pcp_manager = None
+    runner._last_non_pcp_local_num_tokens = None
     runner._unfenced_h2d_sources = []
     return runner
 
 
 def _step(runner, valid: int, padded: int) -> None:
-    runner._last_sequence_layout_plan = SimpleNamespace(
-        kind=runner_module.SequenceLayoutKind.ALL, local_num_tokens=valid
-    )
+    runner._last_non_pcp_local_num_tokens = valid
     runner._token_padding_update(padded)
 
 
@@ -175,8 +173,8 @@ def test_load_model_wires_device_qsl_mask(monkeypatch):
 @pytest.mark.parametrize(
     "case, expected_match",
     [
-        ("pcp_static", "SequenceLayoutKind.ALL"),
-        ("pcp_manager", "SequenceLayoutKind.ALL"),
+        ("pcp_static", "prefill context parallelism"),
+        ("pcp_manager", "prefill context parallelism"),
         ("mxfp4", "MXFP4"),
         ("dflash", "DFlash"),
     ],
@@ -214,7 +212,6 @@ def test_build_device_is_padding():
         "layer0": AttentionMetadata(
             input_positions=None,
             query_start_loc=qsl,
-            sequence_layout_kind=runner_module.SequenceLayoutKind.ALL.value,
         )
     }
 

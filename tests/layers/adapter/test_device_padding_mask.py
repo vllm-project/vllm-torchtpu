@@ -24,7 +24,6 @@ import torch
 from vllm_torchtpu.additional_config_flags import MOE_DEVICE_PADDING_MASK_KEY
 from vllm_torchtpu.layers.adapter import moe_tp_decode, token_padding
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
 
@@ -40,12 +39,15 @@ def _forward_is_padding(monkeypatch, is_padding: torch.Tensor | None):
 
 def _attn_meta(
     qsl: list[int],
-    layout_kind: str = SequenceLayoutKind.ALL.value,
+    *,
+    use_pcp_streaming: bool = False,
+    pcp_metadata: object | None = None,
 ) -> AttentionMetadata:
     return AttentionMetadata(
         input_positions=None,
         query_start_loc=torch.tensor(qsl, dtype=torch.int32),
-        sequence_layout_kind=layout_kind,
+        use_pcp_streaming=use_pcp_streaming,
+        pcp_metadata=pcp_metadata,  # type: ignore[arg-type]
     )
 
 
@@ -302,12 +304,14 @@ def test_device_qsl_build_validation() -> None:
             {"other": SimpleNamespace()}, 8, state=state
         )
     with pytest.raises(RuntimeError, match="non-empty Tensor"):
+        token_padding.build_device_padding_mask(_attn_meta([]), 8, state=state)
+    with pytest.raises(NotImplementedError, match="prefill context parallelism"):
         token_padding.build_device_padding_mask(
-            _attn_meta([], SequenceLayoutKind.ALL.value), 8, state=state
+            _attn_meta([0, 2, 2], use_pcp_streaming=True), 8, state=state
         )
-    with pytest.raises(NotImplementedError, match="SequenceLayoutKind.ALL"):
+    with pytest.raises(NotImplementedError, match="prefill context parallelism"):
         token_padding.build_device_padding_mask(
-            _attn_meta([0, 2, 2], SequenceLayoutKind.PARTIAL.value), 8, state=state
+            _attn_meta([0, 2, 2], pcp_metadata=object()), 8, state=state
         )
     # Attention-free models have empty attn_metadata and provide fallback_qsl.
     mask = token_padding.build_device_padding_mask(

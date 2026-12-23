@@ -41,8 +41,8 @@ class TokenPaddingState:
     sequence_parallel_size: int = 1
     retain_host: Callable[[torch.Tensor], None] | None = None
     # Derive ForwardContext.is_padding on-device from
-    # attn_metadata.query_start_loc[-1] for SequenceLayoutKind.ALL instead of
-    # uploading local_padding_mask each step.
+    # attn_metadata.query_start_loc[-1] for non-PCP steps instead of uploading
+    # local_padding_mask each step.
     use_device_qsl_mask: bool = False
     # Cached leaf all-zero query_start_loc device tensors keyed by
     # (shape, dtype, device) so non-profiling _dummy_run / idle steps feed the
@@ -190,11 +190,10 @@ def _device_padding_mask_from_qsl_impl(
 _device_padding_mask_from_qsl_compiled = tpu_compile(_device_padding_mask_from_qsl_impl)
 
 
-def _extract_all_layout_qsl(
+def _extract_non_pcp_qsl(
     attn_metadata: Any, *, fallback_qsl: torch.Tensor | None = None
 ) -> torch.Tensor:
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-    from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 
     meta: AttentionMetadata | None = None
     if isinstance(attn_metadata, AttentionMetadata):
@@ -209,10 +208,10 @@ def _extract_all_layout_qsl(
                 break
 
     if meta is not None:
-        if meta.sequence_layout_kind != SequenceLayoutKind.ALL.value:
+        if meta.pcp_metadata is not None or meta.use_pcp_streaming:
             raise NotImplementedError(
-                "tpu_moe_device_padding_mask is only supported with "
-                "SequenceLayoutKind.ALL."
+                "tpu_moe_device_padding_mask is only supported on non-PCP "
+                "steps (not prefill context parallelism)."
             )
         qsl = meta.query_start_loc
     elif fallback_qsl is not None:
@@ -245,7 +244,7 @@ def build_device_padding_mask(
     base: Any = state
     while isinstance(base, _RowSubsetPadding):
         base = base._base
-    qsl = _extract_all_layout_qsl(attn_metadata, fallback_qsl=query_start_loc)
+    qsl = _extract_non_pcp_qsl(attn_metadata, fallback_qsl=query_start_loc)
     if all_padded:
         qsl = base.zero_qsl_like(qsl)
     fn = (
