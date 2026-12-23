@@ -671,10 +671,12 @@ def _output_reduce_all_gather(
     )
 
 
-# Chunks of the shared expert run one at a time between the gather's lane
-# exchanges, one per round of the lanes' stages while they wait on ICI; the
-# rest in one loop after the gather.
-_SHARED_INTERLEAVED_CHUNKS = len(staged_tp32.DEFAULT_STAGES)
+# The shared expert's chunks run between the gather's lane exchanges, this
+# many per round of the lanes' stages (a chunk's step refills its weight slot,
+# so the stream advances only as fast as steps run); the rest in one loop after
+# the gather.
+_SHARED_ROUNDS = len(staged_tp32.DEFAULT_STAGES)
+_SHARED_CHUNKS_PER_ROUND = 2
 
 
 # Output rows (one bf16 sublane tile) and columns the combine adds at a time.
@@ -702,7 +704,11 @@ def _shared_expert_side(x: jax.Array, shared: tuple, slots: int) -> staged_tp32.
     operands, in_specs = zip(
         *shared_expert_stream.operands(x, gate, w13, w13_scale, w2)
     )
-    interleaved = min(_SHARED_INTERLEAVED_CHUNKS, spec.chunks)
+    per_round = _SHARED_CHUNKS_PER_ROUND
+    rounds = [
+        (lo, min(lo + per_round, spec.chunks))
+        for lo in range(0, min(_SHARED_ROUNDS * per_round, spec.chunks), per_round)
+    ]
     num_tokens, hidden = x.shape
     if not shared_expert_combines(num_tokens, staged_tp32.NUM_DEVICES):
         raise ValueError(
@@ -720,10 +726,10 @@ def _shared_expert_side(x: jax.Array, shared: tuple, slots: int) -> staged_tp32.
         yield
         prog.prepare()
         yield
-        for j in range(interleaved):
-            prog.steps(j, j + 1)
+        for lo, hi in rounds:
+            prog.steps(lo, hi)
             yield []
-        prog.steps(interleaved, spec.chunks)
+        prog.steps(rounds[-1][1] if rounds else 0, spec.chunks)
         block = yield staged_tp32.GATHERED
         for t in range(num_tokens // _COMBINE_ROWS):
             rows = slice(t * _COMBINE_ROWS, (t + 1) * _COMBINE_ROWS)
@@ -750,7 +756,7 @@ def _shared_expert_bytes(x: jax.Array, shared: tuple, slots: int) -> int:
 
 
 # Weight chunks in flight, most first, for the shared expert beside the gather.
-_SHARED_SLOTS = (3, 2)
+_SHARED_SLOTS = (4, 3, 2)
 
 
 def shared_expert_fits(
