@@ -23,10 +23,14 @@ from typing import Any
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
+from vllm_torchtpu.core import fanin_late, spin_wait
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
 )
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.worker import cpu_pinning
+
+logger = init_logger(__name__)
 
 
 class TpuMultiprocExecutor(MultiprocExecutor):
@@ -36,6 +40,57 @@ class TpuMultiprocExecutor(MultiprocExecutor):
 
         _patch_multiproc_worker_global_rank_env()
         super()._init_executor()
+        self._fanin_late_active = False
+        if fanin_late.enabled(self.vllm_config):
+            why = fanin_late.engaged(self)
+            if why:
+                logger.warning(
+                    "tpu_fanin_late not engaged: %s; replies are read as before",
+                    why,
+                )
+            else:
+                self._fanin_late_active = True
+                spin_wait.register_wait_hooks(on_idle=fanin_late.drain_on_idle)
+                logger.info(
+                    "tpu_fanin_late engaged: non-output ranks' step replies read "
+                    "one call late (%d workers, output rank %s)",
+                    len(self.response_mqs),
+                    self.output_rank,
+                )
+
+    def collective_rpc(  # type: ignore[override]
+        self,
+        method: Any,
+        timeout: float | None = None,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+        non_block: bool = False,
+        unique_reply_rank: int | None = None,
+        kv_output_aggregator: Any = None,
+        ec_output_aggregator: Any = None,
+    ) -> Any:
+        if getattr(self, "_fanin_late_active", False):
+            return fanin_late.collective_rpc_late(
+                self,
+                method,
+                timeout=timeout,
+                args=args,
+                kwargs=kwargs,
+                non_block=non_block,
+                unique_reply_rank=unique_reply_rank,
+                kv_output_aggregator=kv_output_aggregator,
+                ec_output_aggregator=ec_output_aggregator,
+            )
+        return super().collective_rpc(
+            method,
+            timeout=timeout,
+            args=args,
+            kwargs=kwargs,
+            non_block=non_block,
+            unique_reply_rank=unique_reply_rank,
+            kv_output_aggregator=kv_output_aggregator,
+            ec_output_aggregator=ec_output_aggregator,
+        )
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         specs = super().get_kv_cache_specs()
