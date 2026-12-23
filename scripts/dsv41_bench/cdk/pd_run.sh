@@ -53,8 +53,9 @@ log() { echo "$(date -u +%FT%TZ) [pd_run $name] $*"; }
 t_start=$(date -u +%FT%TZ)
 
 create() {  # create <recipe>: a workbench job mapping this HEAD; prints its id
+  # The task limit covers P's whole life: <= 120 min for D to get a slice and start, then the window and 90 min.
   $CDK job create "$1" -t "$TAGS" ${CLUSTER:+--cluster "$CLUSTER"} \
-    --map-dir "$work/tree:slice:/workspace/vllm-torchtpu" IMAGE="$IMAGE" TASK_TIMEOUT_S=10800 ${MEM:+MEM="$MEM"} 2>&1 \
+    --map-dir "$work/tree:slice:/workspace/vllm-torchtpu" IMAGE="$IMAGE" TASK_TIMEOUT_S=$(( AGENTX_SECONDS + 12600 )) ${MEM:+MEM="$MEM"} 2>&1 \
     | awk '/successfully created/{print $2}'
 }
 prefix() {  # prefix <job>: output prefix of its newest ready pod (a reclaimed pod restarts under a new one)
