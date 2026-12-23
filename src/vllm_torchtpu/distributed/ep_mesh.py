@@ -374,8 +374,22 @@ def mesh_device_attributes(mesh: Any) -> list[Any]:
     """Each device of `mesh` (in mesh order) as its rank's PJRT client reports
     it: id, coords, core_on_chip. `get_pallas_mesh`'s devices carry only ids.
     Collective on the first call: call it on every rank, outside Dynamo."""
+    return device_attributes(int(d.id) for d in mesh.devices.flat)
+
+
+def device_attributes(device_ids: Any) -> list[Any]:
+    """Each of the global `device_ids`, in order, as `mesh_device_attributes`
+    reports it. Collective on the first call, as that is."""
     by_id = {int(d.id): d for d in _global_device_attributes()}
-    return [by_id[int(d.id)] for d in mesh.devices.flat]
+    return [by_id[int(i)] for i in device_ids]
+
+
+def record_device_placement(ranks: Any, device_ids: Any) -> None:
+    """Record a placement that programs compile in, other than a mesh's, for
+    `ep_device_placement_key`; call it at weight load, as `ep_device_ids`."""
+    _record_device_placement(
+        tuple(int(r) for r in ranks), tuple(int(i) for i in device_ids)
+    )
 
 
 @functools.cache

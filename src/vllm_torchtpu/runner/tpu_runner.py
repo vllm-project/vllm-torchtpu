@@ -7041,6 +7041,7 @@ class TPUModelRunner(GPUModelRunner):
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
         self._arm_staged_all_reduce()
+        self._arm_ring_reduce_scatter()
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
@@ -7074,6 +7075,15 @@ class TPUModelRunner(GPUModelRunner):
         )
 
         prebuild_staged_all_reduce(self.device, self.model_config.get_hidden_size())
+
+    def _arm_ring_reduce_scatter(self) -> None:
+        """Arms TPU_RING_ORDERED_REDUCE_SCATTER once, outside Dynamo: it builds
+        a process group and its self-test runs a collective."""
+        from vllm_torchtpu.distributed.ring_reduce_scatter import (
+            prebuild_ring_reduce_scatter,
+        )
+
+        prebuild_ring_reduce_scatter(self.device, self.model_config.get_hidden_size())
 
     def load_lora_model(
         self,

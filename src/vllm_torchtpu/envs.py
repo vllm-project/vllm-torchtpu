@@ -84,6 +84,7 @@ if TYPE_CHECKING:
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
     TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS: int = 0
     TPU_STAGED_TP32_COLLECTIVES: bool = True
+    TPU_RING_ORDERED_REDUCE_SCATTER: bool = True
     TPU_MOE_OWNER_OUTPUT_MODE: str = "off"
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
@@ -784,6 +785,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-reduces on the staged Pallas kernels
     # (kernels/collectives/staged_tp32.py); 0 keeps XLA's collectives.
     "TPU_STAGED_TP32_COLLECTIVES": env_bool("TPU_STAGED_TP32_COLLECTIVES", True),
+    # When the TP group spans the world and its rank order makes a ring over
+    # its chips cross a link twice, run its reduce-scatters of >= 4 MiB over
+    # the same ranks with whole hosts reordered so that none does
+    # (distributed/ring_reduce_scatter.py); 0 keeps the TP group's order.
+    "TPU_RING_ORDERED_REDUCE_SCATTER": env_bool(
+        "TPU_RING_ORDERED_REDUCE_SCATTER", True
+    ),
     # Select the blockwise owner-output kernel after the outer one-hot MoE
     # threshold has selected the TensorCore path. "off" keeps the dense
     # one-hot combine; "on" enables the kernel for every shape that passes

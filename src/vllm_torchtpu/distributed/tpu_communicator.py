@@ -31,6 +31,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 
+from vllm_torchtpu.distributed import ring_reduce_scatter as ring
 from vllm_torchtpu.distributed import staged_all_reduce as staged
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
     _agreed_reason,
@@ -161,11 +162,16 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             out = staged.staged_all_reduce(self.ranks, input_)
         return super().all_reduce(input_) if out is None else out
 
+    def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        out = ring.ring_reduce_scatter(self.ranks, input_, dim)
+        return super().reduce_scatter(input_, dim) if out is None else out
+
     def destroy(self) -> None:
         # The installed implementation holds the old engine's setup() state.
         global _model_all_reduce
         _model_all_reduce = None
         staged.reset()
+        ring.reset()
         super().destroy()
 
     def dispatch_router_logits(
