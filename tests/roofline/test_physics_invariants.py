@@ -40,6 +40,7 @@ from tests.roofline.conftest import (
 from vllm_torchtpu.roofline import (
     CHIPS,
     TOPOLOGIES,
+    DraftSpec,
     ExpertActivationModel,
     FloorOptions,
     Parallel,
@@ -1592,16 +1593,79 @@ def test_spec_zero_weights_draft_buckets_all_dtypes(fixture_name: str) -> None:
         shape,
         UnpaddedFloorOptions(dtypes=dtypes, spec_k=0, zero_weights=True),
     )
+    is_dspark = geometry.draft is not None and geometry.draft.kind == "dspark"
+    draft_scale = 1.0 if is_dspark else float(spec_k)
+    draft_rows_per_seq = spec_k if is_dspark else 1
     hbm_draft, _, vec_draft, _ = unpadded_strict_resource_buckets(
         _draft_geom_for_spec(geometry),
+        chip,
+        parallel,
+        StepShape(
+            batch=4,
+            rows_per_seq=draft_rows_per_seq,
+            context=1024,
+            state_writes=1,
+        ),
+        UnpaddedFloorOptions(dtypes=dtypes, spec_k=0, zero_weights=True),
+    )
+    assert hbm_spec < hbm_with_w
+    assert hbm_spec == pytest.approx(hbm_base + draft_scale * hbm_draft, rel=1e-12)
+    assert vec_spec == pytest.approx(vec_base + draft_scale * vec_draft, rel=1e-12)
+
+
+def test_spec_zero_weights_dspark_single_pass_vector() -> None:
+    """Verify DSpark uses single-pass spec_k-row draft scaling under zero_weights."""
+    config = load_locked_config("qwen3_5_397b_fp8.json")
+    base_geom = from_hf_config(config)
+    dspark_geom = replace(
+        base_geom,
+        draft=DraftSpec(
+            kind="dspark",
+            num_layers=2,
+            layer_kind="sliding_attention",
+            dense_inter=base_geom.dense_inter or 2048,
+            sliding_window=128,
+            block_size=3,
+            fc_in_mult=2,
+        ),
+    )
+    dtypes = dtypes_from_hf_config(config)
+    chip = CHIPS["tpu7x"]
+    parallel = Parallel(tp=8, ep=8, moe="ep")
+    spec_k = 3
+    shape = StepShape(batch=4, rows_per_seq=1, context=1024)
+    hbm_spec, _, vec_spec, _ = unpadded_strict_resource_buckets(
+        dspark_geom,
+        chip,
+        parallel,
+        shape,
+        UnpaddedFloorOptions(dtypes=dtypes, spec_k=spec_k, zero_weights=True),
+    )
+    hbm_base, _, vec_base, _ = unpadded_strict_resource_buckets(
+        dspark_geom,
+        chip,
+        parallel,
+        shape,
+        UnpaddedFloorOptions(dtypes=dtypes, spec_k=0, zero_weights=True),
+    )
+    hbm_draft, _, vec_draft, _ = unpadded_strict_resource_buckets(
+        _draft_geom_for_spec(dspark_geom),
+        chip,
+        parallel,
+        StepShape(batch=4, rows_per_seq=spec_k, context=1024, state_writes=1),
+        UnpaddedFloorOptions(dtypes=dtypes, spec_k=0, zero_weights=True),
+    )
+    hbm_1row, _, vec_1row, _ = unpadded_strict_resource_buckets(
+        _draft_geom_for_spec(dspark_geom),
         chip,
         parallel,
         StepShape(batch=4, rows_per_seq=1, context=1024, state_writes=1),
         UnpaddedFloorOptions(dtypes=dtypes, spec_k=0, zero_weights=True),
     )
-    assert hbm_spec < hbm_with_w
-    assert hbm_spec == pytest.approx(hbm_base + float(spec_k) * hbm_draft, rel=1e-12)
-    assert vec_spec == pytest.approx(vec_base + float(spec_k) * vec_draft, rel=1e-12)
+    assert hbm_spec == pytest.approx(hbm_base + hbm_draft, rel=1e-12)
+    assert vec_spec == pytest.approx(vec_base + vec_draft, rel=1e-12)
+    assert vec_draft < float(spec_k) * vec_1row
+    assert hbm_draft != pytest.approx(float(spec_k) * hbm_1row, rel=1e-6)
 
 
 def test_golden_scenario_grid_metadata() -> None:

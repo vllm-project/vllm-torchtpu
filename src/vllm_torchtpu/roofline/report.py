@@ -32,6 +32,7 @@ from .chips import (
 )
 from .constants import (
     FRONTIER_2D_TIE_TOLERANCE,
+    KV_DTYPE_BYTES,
     PERCENT_SCALE,
     PREFIX_RANGE_PAIR_LEN,
     SLO_VERDICT_ESTIMATE_MEETS,
@@ -1587,10 +1588,18 @@ def _format_header_dtypes_text(payload: Mapping[str, object]) -> str:
     state_source = dtypes_map.get("state_source", "default")
     state_bytes = _format_dtype_bytes(dtypes_map.get("state", 4.0))
     act_dtype = dtypes_map.get("act", "?")
+    draft_kv_part = ""
+    raw_draft_kv = dtypes_map.get("draft_kv_dtype")
+    if isinstance(raw_draft_kv, str) and raw_draft_kv:
+        draft_b = KV_DTYPE_BYTES.get(raw_draft_kv, 0.0)
+        draft_kv_bytes = _format_dtype_bytes(draft_b)
+        draft_kv_src = dtypes_map.get("draft_kv_source", "default")
+        draft_kv_part = f"draft_kv={raw_draft_kv} ({draft_kv_bytes}, {draft_kv_src}), "
     dtypes_text = (
         f"Dtypes: dense={dense_dtype} ({dense_bytes}, {dense_source}), "
         f"expert={expert_dtype} ({expert_bytes}, {expert_source}), "
         f"kv={kv_dtype} ({kv_bytes}, {kv_source}), "
+        f"{draft_kv_part}"
         f"state={state_dtype} ({state_bytes}, {state_source}), "
         f"act={act_dtype}"
     )

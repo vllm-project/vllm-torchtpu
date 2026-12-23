@@ -3170,7 +3170,7 @@ def test_spec_draft_dcp_clamp_unpadded_flags_and_valid_kv_splits() -> None:
     for kv_split in (4, 8):
         par = rf.Parallel(tp=8, ep=8, moe="ep", kv_split=kv_split)
         assert (
-            step._draft_parallel_for_spec(draft_msa, par).kv_split
+            modules.draft_parallel_for_geometry(draft_msa, par).kv_split
             == expected_draft_kv_split
         )
         assert step.build_spec_draft_modules(msa, chip, par, spec_k1, opts) == mods_ks2

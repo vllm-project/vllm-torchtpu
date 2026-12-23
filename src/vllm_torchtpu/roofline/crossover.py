@@ -316,10 +316,10 @@ def _kv_parts_for_pool(
     dtypes: Dtypes,
     chip: ChipSpec,
     pool: PoolMeshPlan,
-    ctx_opts: tuple[int, bool],
+    ctx_opts: tuple[int, bool, bool],
 ) -> tuple[float, float]:
     """Return (linear_kv_per_token_bytes, fixed_window_kv_bytes) on one core."""
-    ctx_len, include_mtp_kv = ctx_opts
+    ctx_len, include_mtp_kv, kv_offload_enabled = ctx_opts
     par_k = _pool_parallel(pool, None, default_ranks=chip.cores_per_chip)
     pp_part = _resolve_pp_partition(pool, geometry.num_layers)
     if pp_part is not None:
@@ -330,18 +330,26 @@ def _kv_parts_for_pool(
             (pp_part, ctx_len),
             include_mtp_kv=include_mtp_kv,
             chip=chip,
+            kv_offload_enabled=kv_offload_enabled,
         )
     return kv_bytes_per_core_parts(
-        geometry, dtypes, par_k, ctx_len, include_mtp_kv=include_mtp_kv, chip=chip
+        geometry,
+        dtypes,
+        par_k,
+        ctx_len,
+        include_mtp_kv=include_mtp_kv,
+        chip=chip,
+        kv_offload_enabled=kv_offload_enabled,
     )
 
 
 @dataclass(frozen=True, slots=True)
 class _KvLookupOptions:
-    """Optional flags governing speculative and host-table KV lookup."""
+    """Optional flags governing speculative and host-offloaded KV lookup."""
 
     include_mtp_kv: bool = False
     host_table_residency: HostTableResidency = "auto"
+    kv_offload_enabled: bool = False
 
 
 class _KvPartsLookup:
@@ -361,8 +369,13 @@ class _KvPartsLookup:
         self._chip = chip
         self._include_mtp_kv = resolved.include_mtp_kv
         self._host_table_residency = resolved.host_table_residency
+        self._kv_offload_enabled = resolved.kv_offload_enabled
         self.cores_per_chip = chip.cores_per_chip
         self._cache: dict[
+            tuple[int, int, int, int, str, tuple[int, ...] | None, int],
+            tuple[float, float],
+        ] = {}
+        self._offload_cache: dict[
             tuple[int, int, int, int, str, tuple[int, ...] | None, int],
             tuple[float, float],
         ] = {}
@@ -393,10 +406,43 @@ class _KvPartsLookup:
                 self._dtypes,
                 self._chip,
                 pool,
-                (ctx_len, self._include_mtp_kv),
+                (ctx_len, self._include_mtp_kv, False),
             )
             self._cache[kv_cache_key] = cached_value
         return cached_value
+
+    def offload_kv_parts(self, pool: PoolMeshPlan, ctx_len: int) -> tuple[float, float]:
+        """Return host-offload (linear_per_tok, fixed_per_seq) honoring draft skip."""
+        hbm_lin, hbm_fix = self(pool, ctx_len)
+        draft = self._geometry.draft
+        if not (
+            self._include_mtp_kv
+            and self._kv_offload_enabled
+            and draft is not None
+            and draft.skip_draft_kv_on_offload
+        ):
+            return (hbm_lin, hbm_fix)
+        kv_cache_key = (
+            pool.tp,
+            pool.pp,
+            pool.pcp,
+            pool.kv_split,
+            pool.residual,
+            pool.pp_layer_partition,
+            ctx_len,
+        )
+        cached = self._offload_cache.get(kv_cache_key)
+        if cached is not None:
+            return cached
+        result = _kv_parts_for_pool(
+            self._geometry,
+            self._dtypes,
+            self._chip,
+            pool,
+            (ctx_len, self._include_mtp_kv, True),
+        )
+        self._offload_cache[kv_cache_key] = result
+        return result
 
     def stage_static_bytes(
         self, pool: PoolMeshPlan, ctx_len: int
@@ -483,6 +529,7 @@ def _calc_sweep_kv_ratios(
         req.working_set_batch * ctx_len
     )
     b_kv_phys_core, fixed_kv_b = get_b_kv_parts(pool, ctx_len)
+    offload_lin_b, offload_fix_b = get_b_kv_parts.offload_kv_parts(pool, ctx_len)
     stage_static = get_b_kv_parts.stage_static_bytes(pool, ctx_len)
     if stage_static is not None:
         w_base, state_per_seq_b = stage_static
@@ -498,8 +545,13 @@ def _calc_sweep_kv_ratios(
         fixed_res_b = float(max(0, req.b_res_fixed)) * fixed_kv_b
         avail_hbm_b = max(0.0, hbm_limit_b - w_base - state_bytes - fixed_res_b)
         cap_hbm = avail_hbm_b / b_kv_phys_core
+        offload_tokens = (
+            (offload_core_b / offload_lin_b if offload_lin_b > 0.0 else math.inf)
+            if offload_core_b > 0.0
+            else 0.0
+        )
         if working_set_tokens > 0.0:
-            cap_total = (avail_hbm_b + offload_core_b) / b_kv_phys_core
+            cap_total = cap_hbm + offload_tokens
             cap_ratio = min(1.0, max(0.0, cap_total / max(1.0, working_set_tokens)))
         else:
             cap_ratio = 1.0
@@ -508,22 +560,27 @@ def _calc_sweep_kv_ratios(
             if working_set_tokens > 0.0
             else 1.0
         )
-        return (cap_ratio, hbm_ratio, b_kv_phys_core, fixed_kv_b)
+        return (cap_ratio, hbm_ratio, offload_lin_b, offload_fix_b)
 
     if fixed_kv_b > 0.0:
         working_set_seqs = max(0.0, scenario.kv_working_set_turns) * float(
             max(0, req.working_set_batch)
         )
         avail_hbm_b = max(0.0, hbm_limit_b - w_base - state_bytes)
-        cap_seqs_tot = (avail_hbm_b + offload_core_b) / fixed_kv_b
         cap_seqs_hbm = avail_hbm_b / fixed_kv_b
+        offload_seqs = (
+            (offload_core_b / offload_fix_b if offload_fix_b > 0.0 else math.inf)
+            if offload_core_b > 0.0
+            else 0.0
+        )
+        cap_seqs_tot = cap_seqs_hbm + offload_seqs
         if working_set_seqs > 0.0:
             cap_ratio = min(1.0, max(0.0, cap_seqs_tot / max(1.0, working_set_seqs)))
             hbm_ratio = min(1.0, max(0.0, cap_seqs_hbm / max(1.0, working_set_seqs)))
         else:
             cap_ratio = 1.0
             hbm_ratio = 1.0
-        return (cap_ratio, hbm_ratio, 0.0, fixed_kv_b)
+        return (cap_ratio, hbm_ratio, 0.0, offload_fix_b)
 
     return (1.0, 1.0, 0.0, 0.0)
 
@@ -872,6 +929,7 @@ def prune_sweep_candidates(
         _KvLookupOptions(
             include_mtp_kv=include_mtp_kv,
             host_table_residency=scenario.host_table_residency,
+            kv_offload_enabled=scenario.kv_offload_gb > 0.0,
         ),
     )
 
@@ -2027,6 +2085,8 @@ class _CrossoverPlanner:
             pp_stage_partition=profile.pp_stage_partition,
             pp_part_opt=profile.pp_part_opt,
             stage_memory_parts=profile.stage_memory_parts,
+            offload_kv_bytes_per_tok=profile.offload_kv_bytes_core,
+            offload_fixed_kv_per_seq_b=profile.offload_fixed_kv_per_seq_b,
         )
         self.mixed_bounds_cache[decode_pool_id] = bounds
         return bounds
@@ -2067,6 +2127,8 @@ class _CrossoverPlanner:
             pp_stage_partition=profile.pp_stage_partition,
             pp_part_opt=profile.pp_part_opt,
             stage_memory_parts=profile.stage_memory_parts,
+            offload_kv_bytes_per_tok=profile.offload_kv_bytes_core,
+            offload_fixed_kv_per_seq_b=profile.offload_fixed_kv_per_seq_b,
         )
         self.dec_states_cache[decode_pool_id] = dec_state
         return dec_state

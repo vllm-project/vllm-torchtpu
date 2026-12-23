@@ -23,7 +23,7 @@ import math
 import re
 import urllib.parse
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Literal
@@ -63,11 +63,15 @@ from .geometry import (
     ModelGeometry,
     ModelIdentity,
     UnsupportedArchitectureError,
+    _draft_kv_lookup_scopes,
     _first_non_none,
     _from_hf_config_dry_run,
+    _resolve_architectures,
     _validate_structural_support,
+    config_has_routed_experts,
     count_layer_types,
     from_hf_config,
+    resolve_draft_kv_dtype,
     resolve_model_identity,
 )
 from .memory import ParamBreakdown, param_counts
@@ -174,6 +178,10 @@ _KNOWN_MTP_KEYS: frozenset[str] = frozenset(
         "num_nextn_predict_layers",
         "intermediate_size",
         "use_dedicated_embeddings",
+        "hybrid",
+        "layer_types",
+        "mtp_use_hidden_state_from_layer",
+        "rope_theta",
     }
 )
 _KNOWN_SPARSE_ATTN_KEYS: frozenset[str] = frozenset(
@@ -197,6 +205,40 @@ _KNOWN_SPARSE_ATTN_KEYS: frozenset[str] = frozenset(
         "sparse_score_type",
         "sparse_init_block",
         "sparse_local_block",
+    }
+)
+_KNOWN_DSPARK_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "markov_rank",
+        "markov_head_type",
+        "mask_token_id",
+        "hybrid_context_fusion",
+        "aux_gemm_precision",
+        "use_dense_ffn",
+        "ffn_hidden_size",
+        "n_routed_experts",
+        "num_experts_per_tok",
+        "moe_intermediate_size",
+        "shared_expert_intermediate_size",
+        "shared_intermediate_size",
+        "n_shared_experts",
+        "num_shared_experts",
+        "draft_kv_dtype",
+        "skip_draft_kv_on_offload",
+        "single_row_lm_head_verify",
+    }
+)
+_KNOWN_DFLASH_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "num_hidden_layers",
+        "num_target_layers",
+        "context_source",
+        "block_size",
+        "mask_token_id",
+        "target_layer_ids",
+        "layer_types",
+        "sliding_window",
+        "draft_kv_dtype",
     }
 )
 _AUDIT_SUPPORTED_QUANT_METHODS: frozenset[str] = (
@@ -470,6 +512,17 @@ def load_hf_config(
         raise FileNotFoundError(msg)
 
     return _fetch_remote_hf_config(remote_url, _get_hf_hub_token())
+
+
+def load_draft_hf_config(
+    draft_config_path: str | Path | Mapping[str, object] | None,
+    *,
+    offline: bool = False,
+) -> dict[str, object] | None:
+    """Load an optional companion draft model config.json when provided."""
+    if draft_config_path is None:
+        return None
+    return load_hf_config(draft_config_path, offline=offline)
 
 
 def apply_hf_overrides(
@@ -859,6 +912,9 @@ def _extract_ignored_modules(
     )
     aux_tokens = (
         "mtp",
+        "dspark",
+        "markov_head",
+        "confidence_head",
         "gate",
         "ba",
         "router",
@@ -1698,12 +1754,176 @@ def _extract_qcfg_for_scopes(
     return qcfg
 
 
+_DSPARK_AUX_DTYPE_BYTES: dict[str, tuple[float, str]] = {
+    "bf16": (BF16_BYTES, "bf16"),
+    "bfloat16": (BF16_BYTES, "bfloat16"),
+    "fp16": (BF16_BYTES, "fp16"),
+    "float16": (BF16_BYTES, "fp16"),
+    "fp32": (FP32_BYTES, "float32"),
+    "float32": (FP32_BYTES, "float32"),
+    "fp8": (FP8_BYTES, "fp8"),
+    "float8_e4m3fn": (FP8_BYTES, "fp8"),
+    "float8_e5m2": (FP8_BYTES, "fp8"),
+    "mxfp8": (MXFP8_BYTES, "mxfp8"),
+    "int8": (INT8_BYTES, "int8"),
+}
+
+
+def _lookup_dspark_aux_precision(raw: object) -> tuple[float, str] | None:
+    """Validate one DSpark aux precision scalar into (byte_width, dtype_label)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        msg = f"Companion DSpark aux precision must be a string, got {raw!r}"
+        raise TypeError(msg)
+    norm = raw.strip().lower()
+    if not norm:
+        msg = f"Unsupported empty companion DSpark aux precision: {raw!r}"
+        raise ValueError(msg)
+    resolved = _DSPARK_AUX_DTYPE_BYTES.get(norm)
+    if resolved is None:
+        msg = f"Unsupported companion DSpark aux precision: {raw!r}"
+        raise ValueError(msg)
+    return resolved
+
+
+def _canon_dspark_aux_label(label: str) -> str:
+    """Normalize equivalent bfloat16 spellings for cross-alias comparisons."""
+    return "bf16" if label == "bfloat16" else label
+
+
+def _resolve_dspark_aux_precision(
+    draft_scopes: Sequence[Mapping[str, object]],
+) -> tuple[float, str] | None:
+    """Resolve optional companion DSpark aux GEMM precision declaration."""
+    top = _lookup_dspark_aux_precision(
+        _first_non_none(draft_scopes, "dspark_aux_gemm_precision")
+    )
+    raw_dspark_cfg = _first_non_none(draft_scopes, "dspark_config")
+    if raw_dspark_cfg is not None and not isinstance(raw_dspark_cfg, Mapping):
+        msg = f"Invalid dspark_config: expected mapping, got {raw_dspark_cfg!r}"
+        raise ValueError(msg)
+    dspark_cfg = raw_dspark_cfg if isinstance(raw_dspark_cfg, Mapping) else {}
+    nested = _lookup_dspark_aux_precision(dspark_cfg.get("aux_gemm_precision"))
+    if (
+        top is not None
+        and nested is not None
+        and _canon_dspark_aux_label(top[1]) != _canon_dspark_aux_label(nested[1])
+    ):
+        msg = (
+            "Conflicting companion DSpark aux precision: "
+            f"dspark_aux_gemm_precision={top[1]!r} vs "
+            f"dspark_config.aux_gemm_precision={nested[1]!r}"
+        )
+        raise ValueError(msg)
+    return top if top is not None else nested
+
+
+def _resolve_companion_draft_kv(
+    target_scopes: Sequence[Mapping[str, object]],
+    draft_config: Mapping[str, object] | None,
+) -> tuple[str | None, Literal["draft_config", "arch_default", "default"]]:
+    """Resolve config-level draft KV cache dtype and provenance."""
+    kv_scopes = _draft_kv_lookup_scopes(draft_config, target_scopes)
+    draft_archs: tuple[str, ...] = ()
+    if draft_config is not None:
+        draft_text = _as_mapping(draft_config.get("text_config")) or draft_config
+        draft_archs = _resolve_architectures(draft_config, draft_text)
+    return resolve_draft_kv_dtype(kv_scopes, draft_archs)
+
+
+def _apply_companion_draft_dtypes(
+    dtypes: Dtypes,
+    *,
+    draft_config: Mapping[str, object] | None,
+    target_scopes: Sequence[Mapping[str, object]] = (),
+) -> Dtypes:
+    """Apply companion draft quant config, aux precision, and draft KV dtype."""
+    draft_kv_dtype, draft_kv_source = _resolve_companion_draft_kv(
+        target_scopes, draft_config
+    )
+    if draft_config is None:
+        if draft_kv_dtype is None:
+            return dtypes
+        return replace(
+            dtypes,
+            draft_kv_dtype=draft_kv_dtype,
+            draft_kv_source=draft_kv_source,
+        )
+    draft_text = _as_mapping(draft_config.get("text_config")) or draft_config
+    draft_scopes = (
+        (draft_text, draft_config) if draft_text is not draft_config else (draft_text,)
+    )
+    draft_qcfg = _extract_qcfg_for_scopes(draft_scopes)
+    raw_dspark_aux = _resolve_dspark_aux_precision(draft_scopes)
+    has_explicit_base = (
+        _first_non_none(draft_scopes, "dtype", "torch_dtype") is not None
+    )
+    draft_base_b, _, draft_base_name = _extract_base_and_ssm_dtypes(
+        draft_text,
+        draft_config,
+        has_qcfg=bool(draft_qcfg) or not has_explicit_base,
+    )
+
+    eff_mtp_dense = dtypes.w_mtp_dense
+    eff_mtp_dense_dt = dtypes.w_mtp_dense_dtype
+    eff_mtp_expert = dtypes.w_mtp_expert
+    eff_mtp_expert_dt = dtypes.w_mtp_expert_dtype
+    eff_mtp_aux = dtypes.w_mtp_aux
+    eff_mtp_aux_dt = dtypes.w_mtp_aux_dtype
+    if draft_qcfg:
+        draft_num_layers = _to_int(
+            _first_non_none(draft_scopes, "num_hidden_layers", "num_layers")
+        )
+        draft_raw = _extract_raw_role_dtypes(
+            draft_qcfg, draft_base_b, draft_base_name, num_layers=draft_num_layers
+        )
+        eff_mtp_dense = draft_raw.w_dense
+        eff_mtp_dense_dt = draft_raw.w_dense_dt
+        if config_has_routed_experts(draft_config, is_draft=True):
+            eff_mtp_expert = draft_raw.w_expert
+            eff_mtp_expert_dt = draft_raw.w_expert_dt
+        else:
+            # Dense-only companion drafts must not inherit main expert widths
+            # into resolve_mtp_dtypes activation selection.
+            eff_mtp_expert = draft_raw.w_dense
+            eff_mtp_expert_dt = draft_raw.w_dense_dt
+        eff_mtp_aux = draft_raw.w_aux
+        eff_mtp_aux_dt = draft_raw.w_aux_dt
+    elif not draft_qcfg:
+        eff_mtp_dense = draft_base_b
+        eff_mtp_dense_dt = draft_base_name
+        eff_mtp_expert = draft_base_b
+        eff_mtp_expert_dt = draft_base_name
+        eff_mtp_aux = draft_base_b
+        eff_mtp_aux_dt = draft_base_name
+    if raw_dspark_aux is not None:
+        eff_mtp_aux, eff_mtp_aux_dt = raw_dspark_aux
+    return replace(
+        dtypes,
+        w_mtp=None,
+        w_mtp_dtype=None,
+        w_mtp_scope=None,
+        w_mtp_ffn_dense=None,
+        w_mtp_ffn_dense_dtype=None,
+        w_mtp_dense=eff_mtp_dense,
+        w_mtp_dense_dtype=eff_mtp_dense_dt,
+        w_mtp_expert=eff_mtp_expert,
+        w_mtp_expert_dtype=eff_mtp_expert_dt,
+        w_mtp_aux=eff_mtp_aux,
+        w_mtp_aux_dtype=eff_mtp_aux_dt,
+        draft_kv_dtype=draft_kv_dtype,
+        draft_kv_source=draft_kv_source,
+    )
+
+
 def dtypes_from_hf_config(
     config: Mapping[str, object],
     *,
     tracker: KeyTracker | None = None,
     chip: ChipSpec | None = None,
     serving_bound: bool = True,
+    draft_config: Mapping[str, object] | None = None,
 ) -> Dtypes:
     """Derive Dtypes from HF quantization config and TPU theoretical serving bounds."""
     tracked_cfg: Mapping[str, object] = tracker if tracker is not None else config
@@ -1735,7 +1955,7 @@ def dtypes_from_hf_config(
         state_b, state_dt, state_src = raw_state
         diffs = ()
 
-    return Dtypes(
+    resolved = Dtypes(
         w_dense=raw_roles.w_dense,
         w_expert=raw_roles.w_expert,
         w_aux=raw_roles.w_aux,
@@ -1759,6 +1979,9 @@ def dtypes_from_hf_config(
         w_mtp_dtype=raw_roles.w_mtp_dtype,
         w_mtp_scope=raw_roles.w_mtp_scope,
         tied_to_dense=raw_roles.tied_to_dense,
+    )
+    return _apply_companion_draft_dtypes(
+        resolved, draft_config=draft_config, target_scopes=scopes
     )
 
 
@@ -1891,13 +2114,62 @@ def _resolve_model_type_status(
     return "unlisted_blocked"
 
 
+@dataclass(frozen=True, slots=True)
+class _TrackedExtractionOptions:
+    """Optional configuration overrides for tracked HF config extraction."""
+
+    dry_run: bool = False
+    model_ref: str | None = None
+    chip: ChipSpec | None = None
+    serving_bound: bool = True
+    draft_config: Mapping[str, object] | None = None
+
+
+def _collect_one_draft_subconfig_unmapped(
+    sub_name: str,
+    known_keys: frozenset[str],
+    text_sub: Mapping[str, object],
+    root_sub: Mapping[str, object],
+) -> list[str]:
+    """Return unmapped or conflicting keys for one draft subconfig section."""
+    unmapped = [
+        f"{sub_name}.{key}"
+        for key in text_sub
+        if key not in known_keys and key not in BENIGN_HF_METADATA_KEYS
+    ]
+    for key, root_val in root_sub.items():
+        if key in text_sub:
+            if key not in BENIGN_HF_METADATA_KEYS and root_val != text_sub[key]:
+                unmapped.append(f"{sub_name}.{key}")
+            continue
+        if key not in known_keys and key not in BENIGN_HF_METADATA_KEYS:
+            unmapped.append(f"{sub_name}.{key}")
+    return unmapped
+
+
+def _collect_draft_subconfig_unmapped_keys(
+    raw_draft: Mapping[str, object],
+) -> tuple[str, ...]:
+    """Return unmapped or conflicting keys inside dspark_config / dflash_config."""
+    unmapped: list[str] = []
+    raw_sub = _as_mapping(raw_draft.get("text_config"))
+    for sub_name, known_keys in (
+        ("dspark_config", _KNOWN_DSPARK_CONFIG_KEYS),
+        ("dflash_config", _KNOWN_DFLASH_CONFIG_KEYS),
+    ):
+        text_sub = _as_mapping(raw_sub.get(sub_name)) if raw_sub else {}
+        root_sub = _as_mapping(raw_draft.get(sub_name))
+        unmapped.extend(
+            _collect_one_draft_subconfig_unmapped(
+                sub_name, known_keys, text_sub, root_sub
+            )
+        )
+    return tuple(sorted(set(unmapped)))
+
+
 def _run_tracked_extraction(
     raw_cfg: Mapping[str, object],
-    *,
-    dry_run: bool = False,
-    model_ref: str | None = None,
-    chip: ChipSpec | None = None,
-    serving_bound: bool = True,
+    options: _TrackedExtractionOptions | None = None,
 ) -> tuple[
     ModelGeometry,
     Dtypes,
@@ -1906,22 +2178,38 @@ def _run_tracked_extraction(
     tuple[str, ...],
 ]:
     """Extract geometry, dtypes, counts, params, and unmapped keys under KeyTracker."""
+    opts = options if options is not None else _TrackedExtractionOptions()
     tracker = KeyTracker(raw_cfg)
+    raw_draft: Mapping[str, object] | None = (
+        opts.draft_config.raw_data
+        if isinstance(opts.draft_config, KeyTracker)
+        else opts.draft_config
+    )
+    draft_tracker = KeyTracker(raw_draft) if raw_draft is not None else None
     geometry = (
-        _from_hf_config_dry_run(tracker)
-        if dry_run
-        else from_hf_config(tracker, model_ref=model_ref)
+        _from_hf_config_dry_run(tracker, draft_config=draft_tracker)
+        if opts.dry_run
+        else from_hf_config(
+            tracker, model_ref=opts.model_ref, draft_config=draft_tracker
+        )
     )
     dtypes = dtypes_from_hf_config(
         raw_cfg,
         tracker=tracker,
-        chip=chip,
-        serving_bound=serving_bound,
+        chip=opts.chip,
+        serving_bound=opts.serving_bound,
+        draft_config=draft_tracker,
     )
     counts = count_layer_types(geometry)
     params = param_counts(geometry)
-    unmapped = _collect_unmapped_structural_keys(raw_cfg, tracker.consumed_keys)
-    return geometry, dtypes, counts, params, unmapped
+    unmapped = list(_collect_unmapped_structural_keys(raw_cfg, tracker.consumed_keys))
+    if raw_draft is not None and draft_tracker is not None:
+        draft_unmapped = set(
+            _collect_unmapped_structural_keys(raw_draft, draft_tracker.consumed_keys)
+        )
+        draft_unmapped.update(_collect_draft_subconfig_unmapped_keys(raw_draft))
+        unmapped.extend(f"draft_config.{item}" for item in sorted(draft_unmapped))
+    return geometry, dtypes, counts, params, tuple(sorted(set(unmapped)))
 
 
 def _blocked_audit(
@@ -1967,6 +2255,7 @@ def _dry_run_blocked_audit(
     *,
     chip: ChipSpec | None = None,
     serving_bound: bool = True,
+    draft_config: Mapping[str, object] | None = None,
 ) -> ConfigAudit:
     """Run private dry-run key audit on a blocked config without unlocking tier0."""
     raw_cfg, model_type, ignored_non_text = audit_scope
@@ -1977,7 +2266,13 @@ def _dry_run_blocked_audit(
     )
     try:
         _, _, _, _, unmapped = _run_tracked_extraction(
-            raw_cfg, dry_run=True, chip=chip, serving_bound=serving_bound
+            raw_cfg,
+            _TrackedExtractionOptions(
+                dry_run=True,
+                chip=chip,
+                serving_bound=serving_bound,
+                draft_config=draft_config,
+            ),
         )
     except UnsupportedArchitectureError as dry_exc:
         reasons.append(str(dry_exc))
@@ -1996,6 +2291,7 @@ def _finalize_tracked_audit(
     *,
     chip: ChipSpec | None = None,
     serving_bound: bool = True,
+    draft_config: Mapping[str, object] | None = None,
 ) -> ConfigAudit:
     """Run tracked extraction and require zero unmapped keys for tier0_ready."""
     raw_cfg, model_type, ignored_non_text = audit_scope
@@ -2003,9 +2299,12 @@ def _finalize_tracked_audit(
     try:
         geometry, dtypes, counts, params, unmapped = _run_tracked_extraction(
             raw_cfg,
-            model_ref=model_ref,
-            chip=chip,
-            serving_bound=serving_bound,
+            _TrackedExtractionOptions(
+                model_ref=model_ref,
+                chip=chip,
+                serving_bound=serving_bound,
+                draft_config=draft_config,
+            ),
         )
     except UnsupportedArchitectureError as exc:
         return _blocked_audit(
@@ -2290,14 +2589,19 @@ def _validate_modules_to_convert(entries: tuple[str, ...]) -> None:
 
 def _validate_quant_scalar_fields(qcfg: Mapping[str, object]) -> None:
     """Validate structural types of quantization_config scalar and list fields."""
-    for list_key in ("modules_to_not_convert", "ignore", "ignored_layers"):
-        if qcfg.get(list_key) is not None:
-            _require_str_sequence(qcfg[list_key], f"quantization_config.{list_key}")
-    if qcfg.get("modules_to_convert") is not None:
+    for list_key in (
+        "modules_to_not_convert",
+        "modules_to_convert",
+        "ignore",
+        "ignored_layers",
+    ):
+        if qcfg.get(list_key) is None:
+            continue
         entries = _require_str_sequence(
-            qcfg["modules_to_convert"], "quantization_config.modules_to_convert"
+            qcfg[list_key], f"quantization_config.{list_key}"
         )
-        _validate_modules_to_convert(entries)
+        if list_key == "modules_to_convert":
+            _validate_modules_to_convert(entries)
     _validate_quant_block_and_bits(qcfg)
     for kv_key in ("kv_cache_scheme", "kv_cache_dtype", "kv_cache_quant_algo"):
         kv_val = qcfg.get(kv_key)
@@ -2447,6 +2751,8 @@ def _validate_mtp_mapping(mtp_cfg: Mapping[str, object]) -> None:
             f"got {type(dedicated).__name__}"
         )
         raise TypeError(msg)
+    if mtp_cfg.get("layer_types") is not None:
+        _require_str_sequence(mtp_cfg["layer_types"], "mtp.layer_types")
 
 
 def _validate_scope_structural_types(scope: Mapping[str, object]) -> None:
@@ -2515,6 +2821,7 @@ def audit_hf_config(
     model_ref: str | None = None,
     chip: ChipSpec | None = None,
     serving_bound: bool = True,
+    draft_config: Mapping[str, object] | None = None,
 ) -> ConfigAudit:
     """Audit HF config onboarding readiness, key coverage, and parameter counts."""
     audit_scope = _extract_audit_scope(config)
@@ -2557,6 +2864,7 @@ def audit_hf_config(
             str(gate_exc),
             chip=chip,
             serving_bound=serving_bound,
+            draft_config=draft_config,
         )
     quant_reason = _audit_validate_quant_config(raw_cfg)
     if quant_reason is not None:
@@ -2571,4 +2879,5 @@ def audit_hf_config(
         model_ref,
         chip=chip,
         serving_bound=serving_bound,
+        draft_config=draft_config,
     )
