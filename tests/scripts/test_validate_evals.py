@@ -1676,25 +1676,48 @@ def test_check_regression_eval_validates_golden_meta_at_runtime(
     assert payload["verdict"] == expected_verdict
     if expected_verdict == "ERROR":
         assert match in payload["message"]
+        assert str(tmp_path) not in payload["message"]
     else:
         perf_check = payload["checks"][1]
         assert perf_check["status"] == expected_status
         assert match in perf_check["message"]
+        assert str(tmp_path) not in perf_check["message"]
 
 
 @pytest.mark.parametrize(
-    "bad_golden",
+    ("bad_golden", "create_file", "expected_match"),
     [
-        "../../escape.baseline.json",
-        "/etc/passwd",
-        "scripts/vllm/benchmarking/evals/demo-model.yaml",
+        ("../../escape.baseline.json", False, "must not traverse"),
+        ("/etc/passwd", False, "POSIX relative path"),
+        ("scripts/vllm/benchmarking/evals/demo-model.yaml", False, "must live under"),
+        (
+            "scripts/vllm/benchmarking/evals/escape.baseline.json",
+            True,
+            "must live under",
+        ),
     ],
 )
 def test_check_regression_eval_rejects_golden_outside_baselines_dir(
-    tmp_path, bad_golden
+    tmp_path, bad_golden, create_file, expected_match
 ):
     repo = _make_mini_repo(tmp_path)
     bench = repo / "scripts" / "vllm" / "benchmarking"
+    if create_file:
+        escaped = repo / bad_golden
+        escaped.write_text(
+            json.dumps(
+                {
+                    "_meta": {
+                        "schema_version": 1,
+                        "engine": "demo-model",
+                        "load": "mmlu_pro",
+                        "accelerator": "v7x",
+                        "params": {"task": "mmlu_pro", "limit": 100},
+                    },
+                    "mmlu_pro": {"exact_match,custom-extract": 0.765},
+                }
+            )
+        )
     (bench / "evals" / "demo-model.yaml").write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
@@ -1710,6 +1733,8 @@ def test_check_regression_eval_rejects_golden_outside_baselines_dir(
         "demo-model", results_dir, repo_root=repo
     )
     assert payload["verdict"] == "ERROR"
+    assert expected_match in payload["message"]
+    assert str(tmp_path) not in payload["message"]
 
 
 def test_check_regression_eval_rejects_unsupported_active_runner(tmp_path, monkeypatch):
@@ -1781,28 +1806,97 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
     assert payload["checks"][0]["status"] == "MISSING_RESULT"
 
     # Boolean stderr is ignored while finite accuracy is kept.
+    bool_stderr_entry = {
+        "exact_match,custom-extract": 0.765,
+        "exact_match_stderr,custom-extract": True,
+    }
+    assert check_regression.primary_stderr(bool_stderr_entry) is None
     (results_dir / "results_mmlu_pro.json").write_text(
-        json.dumps(
-            {
-                "results": {
-                    "mmlu_pro": {
-                        "exact_match,custom-extract": 0.765,
-                        "exact_match_stderr,custom-extract": True,
-                    }
-                }
-            }
-        )
+        json.dumps({"results": {"mmlu_pro": bool_stderr_entry}})
     )
     assert check_regression.load_eval_results(results_dir) == {
         "mmlu_pro": {"exact_match,custom-extract": 0.765}
     }
 
-    # NaN accuracy value still raises ValueError and exits 2 in --eval mode.
+    # Ungated subtask with NaN accuracy/stderr does not break load_eval_results
+    # or --eval when gated baseline tasks are finite.
+    (results_dir / "results_mmlu_pro.json").write_text(
+        '{"results": {"mmlu_pro": {"exact_match,custom-extract": 0.765, '
+        '"exact_match_stderr,custom-extract": 0.005}, '
+        '"mmlu_pro_ungated_subtask": {"exact_match,custom-extract": NaN, '
+        '"exact_match_stderr,custom-extract": NaN}}}'
+    )
+    assert check_regression.load_eval_results(results_dir) == {
+        "mmlu_pro": {
+            "exact_match,custom-extract": 0.765,
+            "exact_match_stderr,custom-extract": 0.005,
+        }
+    }
+    ungated_payload = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert ungated_payload["verdict"] == "PASS"
+
+    # Legacy --mode eval handles NaN stderr on a gated task without crashing.
+    (results_dir / "results_mmlu_pro.json").write_text(
+        '{"results": {"mmlu_pro": {"exact_match,custom-extract": 0.765, '
+        '"exact_match_stderr,custom-extract": NaN}}}'
+    )
+    assert check_regression.load_eval_results(results_dir) == {
+        "mmlu_pro": {"exact_match,custom-extract": 0.765}
+    }
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_regression.py",
+            "--mode",
+            "eval",
+            "--results-dir",
+            str(results_dir),
+            "--baseline",
+            str(repo / _DEMO_EVAL_GOLDEN),
+        ],
+    )
+    assert check_regression.main() == 0
+
+    # Under --eval, non-finite stderr on a gated baseline task raises ValueError
+    # and exits 2 without writing invalid JSON.
+    with pytest.raises(ValueError, match="accuracy stderr"):
+        check_regression.evaluate_eval_manifest(
+            "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+        )
+    out_stderr_json = tmp_path / "nan_stderr_eval.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_regression.py",
+            "--eval",
+            "demo-model",
+            "--repo-root",
+            str(repo),
+            "--results-dir",
+            str(results_dir),
+            "--accelerator",
+            "v7x",
+            "--output-json",
+            str(out_stderr_json),
+        ],
+    )
+    assert check_regression.main() == 2
+    assert not out_stderr_json.exists()
+
+    # Under --eval, NaN accuracy value on a gated task raises ValueError and
+    # exits 2, while load_eval_results drops it without crashing legacy callers.
     (results_dir / "results_mmlu_pro.json").write_text(
         '{"results": {"mmlu_pro": {"exact_match,custom-extract": NaN}}}'
     )
-    with pytest.raises(ValueError, match="is not finite"):
-        check_regression.load_eval_results(results_dir)
+    assert check_regression.load_eval_results(results_dir) == {}
+    with pytest.raises(ValueError, match="accuracy metric"):
+        check_regression.evaluate_eval_manifest(
+            "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+        )
     out_json = tmp_path / "nan_eval.json"
     monkeypatch.setattr(
         sys,

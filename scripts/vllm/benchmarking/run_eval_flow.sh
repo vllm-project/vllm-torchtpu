@@ -327,8 +327,10 @@ print("EVAL_LOAD_PARAMS_JSON=" + shlex.quote(json.dumps(data.get("load_params") 
     PERF_SUITES_CLI="$EVAL_RESOLVED_PERF_SUITES"
     PERF_SUITES_CLI_SET=1
     # Prevent ambient caller environment variables from hijacking the declared
-    # benchmark protocol. Assignments inside legacy configs/<id>.sh still apply.
-    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE EXTRA_BENCH_ARGS BENCHMARK_EXTRA_BODY
+    # benchmark or eval protocol. Assignments inside legacy configs/<id>.sh still apply.
+    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE EXTRA_BENCH_ARGS \
+        BENCHMARK_EXTRA_BODY EXTRA_LM_EVAL_MODEL_ARGS LM_EVAL_GEN_KWARGS \
+        BENCHMARK_MODE MM_EVAL_LIMIT MM_EVAL_BATCH_SIZE
 fi
 
 if [ -z "$CONFIG_NAME" ]; then
