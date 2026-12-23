@@ -19,9 +19,9 @@ def _r3(x: np.ndarray) -> np.ndarray:
     return np.asarray(jnp.asarray(x).reshape(x.shape[0], 1, -1).astype(jnp.float32))
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("shape", [(57, 768), (60, 1536), (57, 6144)])
-def test_preshape_is_r3(dtype, shape):
+def test_preshape_is_r3(shape):
+    dtype = torch.bfloat16
     g = torch.Generator().manual_seed(0)
     t = (torch.randn(shape, generator=g) * 3).to(dtype)
     got = mkb_ws._preshape(t)

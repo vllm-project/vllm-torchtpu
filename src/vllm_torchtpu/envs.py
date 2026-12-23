@@ -4239,8 +4239,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MK_WS_AUX_COPY": env_bool(
         "TPU_MINIMAX_M3_MK_WS_AUX_COPY", default=False
     ),
-    # MODE=ws: build the f32 [R, 1, N] copies of the program's per-row scale /
-    # norm / bias stacks once at load (mkb_layout groups ws_f32_<operand>,
+    # MODE=ws: build the f32 [R, 1, N] copies of the program's bf16 per-row
+    # scale stacks once at load (mkb_layout groups ws_f32_<operand>,
     # mkb_ws.PRESHAPE_GROUP) instead of widening and relayouting them inside
     # every step's program.
     "TPU_MINIMAX_M3_MK_WS_PRESHAPE": env_bool(
