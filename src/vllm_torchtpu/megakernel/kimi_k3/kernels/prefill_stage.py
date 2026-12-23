@@ -178,6 +178,16 @@ def _kda_edge_schedule(step, sizes, *, ring, block_tiles):
     return current, unit_tiles, unit_base, gathering, gather_block, reducing, reduce_block
 
 
+def _kda_edge_table(sizes, steps, *, ring, block_tiles):
+    """``_kda_edge_schedule`` of each of ``steps`` grid steps, then the
+    ``reducing`` and ``reduce_block`` of the step after it: ``[9, steps]``
+    int32, which a grid step reads instead of computing its schedule."""
+    with jax.ensure_compile_time_eval():
+        values = _kda_edge_schedule(jnp.arange(steps + 1, dtype=jnp.int32), sizes, ring=ring, block_tiles=block_tiles)
+        rows = [value[:steps] for value in values] + [value[1:] for value in values[-2:]]
+        return jnp.stack([row.astype(jnp.int32) for row in rows])
+
+
 def _kda_tile_shares(sizes, lengths, *, ring, blocks, block_tiles, groups):
     """``(lo, hi)``: each grid step's share ``[lo, hi)`` of the ``groups *
     block_tiles * sizes[p - 1]`` tiles that phase ``p`` (``lengths[p]``
@@ -263,7 +273,7 @@ def _kda_layer_kernel(
     """One KDA layer of a stage rank's four head groups, pipelined like the
     slice layer (``k._kda_layer_body``) over units of ``unit`` SP blocks:
     grid step ``s`` runs ring step ``s % ring`` of block ``s // ring``'s
-    window all-gather, the share ``shares_ref[:, s]`` (``_kda_tile_shares``)
+    window all-gather, the share ``shares_ref[:2, s]`` (``_kda_tile_shares``)
     of unit ``s // (ring * unit) - 1``'s KDA tiles and the reduce-scatter of
     block ``s // ring - 2 * unit`` (whose
     first partial reads start a grid step early: ``k._half_reduce_step``'s
@@ -273,7 +283,8 @@ def _kda_layer_kernel(
     (``partial_ref`` ``[4, T, hidden]``), which the reduce-scatter sums.
     ``unit_sizes`` (``_kda_edge_units``): units of these many blocks
     instead, in the phases of ``_kda_phase_lengths``; each head group runs
-    the same tiles in the same order. Every rank's head groups' update-rate
+    the same tiles in the same order, and ``shares_ref[2:, s]`` holds step
+    ``s``'s schedule (``_kda_edge_table``). Every rank's head groups' update-rate
     columns sit in one ``[hidden, 128]`` weight (``rank_loader.kda_rate_weight``:
     rank r's group g at lanes ``3 (4 r + g)``): the rank computes every
     group's update rates of its rows as it normalizes them, and they travel
@@ -369,8 +380,9 @@ def _kda_layer_kernel(
         current = jnp.maximum(step // (ring * unit) - 1, 0)
     else:
         units = len(unit_sizes)
-        current, unit_tiles, unit_base, gathering, gather_block, reducing, reduce_block = _kda_edge_schedule(
-            step, unit_sizes, ring=ring, block_tiles=n * stripe // 128)
+        current, unit_tiles, unit_base, gathering, gather_block, reducing, reduce_block = (
+            shares_ref[2 + i, step] for i in range(7))
+        gathering, reducing = gathering > 0, reducing > 0
     lo, hi = shares_ref[0, step], shares_ref[1, step]
 
     def handing(u):  # whether unit u is one of ``continues``
@@ -444,8 +456,7 @@ def _kda_layer_kernel(
                 deferred=(reduce_block == 0, reduce_block == blocks - 1),
             )
 
-        *_, next_reducing, next_block = _kda_edge_schedule(
-            step + 1, unit_sizes, ring=ring, block_tiles=n * stripe // 128)
+        next_reducing, next_block = shares_ref[9, step] > 0, shares_ref[10, step]
         prefetch(((step + 1) % ring == 0) & next_reducing, next_block)
         return
 
@@ -513,6 +524,9 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
     continues = _kda_continued_units(sizes, lengths, shares, ring=k.half_steps(n), block_tiles=n * stripe // 128,
                                      groups=groups)
     shares = jnp.asarray(shares, jnp.int32)
+    if unit_sizes is not None:
+        shares = jnp.concatenate([shares, _kda_edge_table(unit_sizes, shares.shape[1], ring=k.half_steps(n),
+                                                          block_tiles=n * stripe // 128)])
     streams = len(k._half_ring_streams(width))
     pool_bytes = max(
         sum(k.pool_alias.storage_size(shape, jnp.dtype(dtype))
