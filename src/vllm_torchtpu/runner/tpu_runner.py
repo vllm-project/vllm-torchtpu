@@ -318,6 +318,19 @@ def _spec_logprob_row_tokens(
     return out[:num_rows, None]
 
 
+def _previous_step_rows(
+    req_ids: list[str | None], req_id_to_index_copy: dict[str, int]
+) -> np.ndarray:
+    """Each request's row in the previous step's async results, -1 for one the
+    previous step did not sample. int64 [len(req_ids)]."""
+    assert None not in req_ids
+    return np.fromiter(
+        (req_id_to_index_copy.get(req_id, -1) for req_id in req_ids),
+        dtype=np.int64,
+        count=len(req_ids),
+    )
+
+
 @tpu_compile
 def _substitute_placeholder_token(
     input_ids: torch.Tensor,
@@ -2269,15 +2282,27 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(pools)
 
     def _prepare_async_token_substitution_indices(
-        self, start_index: int, num_reqs: int, num_scheduled_tokens_per_req: np.ndarray
+        self,
+        start_index: int,
+        num_reqs: int,
+        num_scheduled_tokens_per_req: np.ndarray,
+        previous_positions: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        if self._pre_async_results is None:
-            return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
+        """Input slots the previous step's device tokens fill, and their sources.
 
-        token_in_tpu_cur_input_indices_list = []
-        token_in_tpu_pre_next_tokens_indices_list = []
-        acc_cur_len = 0
-        layout_plan = self._last_sequence_layout_plan
+        Every scheduled slot of a request the previous step sampled maps, in
+        order, to the source span `[position * stride, ...)` of the previous
+        step's `[bonus, draft_1..K]` rows (stride 1 + K for spec decode, else
+        1). Slots outside this rank's layout slice are dropped.
+        """
+        empty = np.array([], dtype=np.int32)
+        if self._pre_async_results is None or num_reqs == 0:
+            return empty, empty
+        if previous_positions is None:
+            previous_positions = _previous_step_rows(
+                self.input_batch.req_ids[start_index : start_index + num_reqs],
+                self._pre_async_results.req_id_to_index_copy,
+            )
 
         # 1+K for spec — `[bonus, draft_1..K]`), so a request's source span
         # starts at `position * stride`.
@@ -2288,38 +2313,36 @@ class TPUModelRunner(GPUModelRunner):
         ):
             stride = 1 + self.speculative_config.num_speculative_tokens
 
-        for i in range(num_reqs):
-            req_id = self.input_batch.req_ids[start_index + i]
-            n_sched = int(num_scheduled_tokens_per_req[i])
-            acc_cur_len += n_sched
-            assert req_id is not None
-            if req_id not in self._pre_async_results.req_id_to_index_copy:
-                continue
-
-            # Map this request's last `n_sched` input slots to its source span
-            # `[position*stride .. +n_sched-1]`. Non-spec (stride 1, n_sched 1)
-            # reduces to the original single-slot mapping.
-            src_start = self._pre_async_results.req_id_to_index_copy[req_id] * stride
-            for j in range(n_sched):
-                request_major_index = acc_cur_len - n_sched + j
-                if layout_plan is None:
-                    cur_input_index = request_major_index
-                else:
-                    cur_input_index = layout_plan.local_index_for_request_major_token(
-                        request_major_index
-                    )
-                    if cur_input_index is None:
-                        continue
-                token_in_tpu_cur_input_indices_list.append(cur_input_index)
-                token_in_tpu_pre_next_tokens_indices_list.append(src_start + j)
-
-        if len(token_in_tpu_cur_input_indices_list) > 0:
-            return (
-                np.array(token_in_tpu_cur_input_indices_list, dtype=np.int32),
-                np.array(token_in_tpu_pre_next_tokens_indices_list, dtype=np.int32),
-            )
+        n_sched = np.asarray(num_scheduled_tokens_per_req[:num_reqs], dtype=np.int64)
+        span = int(n_sched[0])
+        if previous_positions.min() >= 0 and (n_sched == span).all():
+            # Steady decode: every request was sampled and schedules 1 + K.
+            request_major = np.arange(num_reqs * span)
+            sources = (previous_positions[:, None] * stride + np.arange(span)).ravel()
         else:
-            return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
+            keep = previous_positions >= 0
+            kept_n = n_sched[keep]
+            num_kept = int(kept_n.sum())
+            if num_kept == 0:
+                return empty, empty
+            # Offset of each kept slot inside its request's span.
+            offsets = np.arange(num_kept) - np.repeat(
+                np.cumsum(kept_n) - kept_n, kept_n
+            )
+            request_starts = np.cumsum(n_sched) - n_sched
+            request_major = np.repeat(request_starts[keep], kept_n) + offsets
+            sources = np.repeat(previous_positions[keep] * stride, kept_n) + offsets
+
+        layout_plan = self._last_sequence_layout_plan
+        if layout_plan is not None:
+            cur = layout_plan.local_indices_for_request_major_tokens(request_major)
+            local = cur >= 0
+            cur, sources = cur[local], sources[local]
+        else:
+            cur = request_major
+        if cur.size == 0:
+            return empty, empty
+        return cur.astype(np.int32), sources.astype(np.int32)
 
     def _apply_async_token_substitution(
         self,
@@ -3192,6 +3215,7 @@ class TPUModelRunner(GPUModelRunner):
             )
             target_num_reqs = self.num_reqs_most_model_len
 
+        previous_positions = None
         # Async spec: seq_lens/positions were advanced optimistically (every
         # draft from the previous step assumed accepted). Subtract the real
         # per-request rejected count on-device, keyed by req position.
@@ -3212,17 +3236,16 @@ class TPUModelRunner(GPUModelRunner):
                 else subtract_num_rejected_tokens
             )
 
+            previous_positions = _previous_step_rows(
+                self.input_batch.req_ids[start_index : start_index + num_reqs],
+                self._pre_async_results.req_id_to_index_copy,
+            )
             seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
             pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
-            acc = 0
-            for i in range(num_reqs):
-                req_id = self.input_batch.req_ids[start_index + i]
-                n_sched = int(num_scheduled_tokens_per_req[i])
-                pos = self._pre_async_results.req_id_to_index_copy.get(req_id)
-                if pos is not None:
-                    seq_idx_np[i] = pos
-                    pos_idx_np[acc : acc + n_sched] = pos
-                acc += n_sched
+            seq_idx_np[:num_reqs] = previous_positions
+            pos_idx_np[:total_num_scheduled_tokens] = np.repeat(
+                previous_positions, num_scheduled_tokens_per_req
+            )
             seq_lens, self.position_ids = subtract(
                 seq_lens,
                 self.position_ids,
@@ -3458,7 +3481,7 @@ class TPUModelRunner(GPUModelRunner):
         # Prepare token substitution indices
         cur_input_indices, pre_next_tokens_indices = (
             self._prepare_async_token_substitution_indices(
-                start_index, num_reqs, num_scheduled_tokens_per_req
+                start_index, num_reqs, num_scheduled_tokens_per_req, previous_positions
             )
         )
 
