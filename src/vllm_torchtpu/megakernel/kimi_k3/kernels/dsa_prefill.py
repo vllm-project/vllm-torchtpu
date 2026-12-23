@@ -32,21 +32,29 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
 _ROPE = slice(512, 576)  # the latent row's rope lanes
 
 
-def index_keys(x, latent, wk_t, knorm, *, rope_probe: bool, eps: float):
+def index_keys(x, latent, wk_t, knorm, *, rope_probe: bool, eps: float, projection=None):
     """``(bytes uint8 [T, 128], exponents uint8 [T])``: the index keys of
     rows ``x`` (``[T, hidden]``, the MLA layer's normalized input) whose
     compressed KV is ``latent`` (``[T, 576]``), with the key projection
     ``wk_t`` (``[hidden, 128]``, ``x -> k``) and the key LayerNorm ``knorm``
-    (``[2, 128]``: weight, bias)."""
-    if rope_probe:
-        rope = latent[:, _ROPE]
-        projected = jnp.concatenate((rope, -rope), axis=-1)
+    (``[2, 128]``: weight, bias). ``projection``: ``(product, sums)``, the
+    key projection's F32 product and the rows' sums of its BF16 values, if
+    computed elsewhere (then ``x``, ``wk_t`` and ``rope_probe`` are unused)."""
+    if projection is not None:
+        product, sums = projection
+        key = product.astype(jnp.bfloat16).astype(jnp.float32)
+        mean = sums[:, None] / key.shape[-1]
     else:
-        projected = jax.lax.dot_general(
-            x, wk_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
-        ).astype(jnp.bfloat16)
-    key = projected.astype(jnp.float32)
-    centered = key - jnp.mean(key, axis=-1, keepdims=True)
+        if rope_probe:
+            rope = latent[:, _ROPE]
+            projected = jnp.concatenate((rope, -rope), axis=-1)
+        else:
+            projected = jax.lax.dot_general(
+                x, wk_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            ).astype(jnp.bfloat16)
+        key = projected.astype(jnp.float32)
+        mean = jnp.mean(key, axis=-1, keepdims=True)
+    centered = key - mean
     variance = jnp.mean(centered * centered, axis=-1, keepdims=True)
     normed = centered * jax.lax.rsqrt(variance + eps)
     weight, bias = (knorm[i].astype(jnp.float32) for i in range(2))

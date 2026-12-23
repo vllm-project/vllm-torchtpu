@@ -3029,6 +3029,11 @@ def mla_kv_latent(hidden, weights, *, epsilon=1e-5):
     compressed = _dot(hidden, weights.key_value_down_projection).astype(
         jnp.bfloat16
     )
+    return mla_compressed_kv_latent(compressed, weights, epsilon=epsilon)
+
+
+def mla_compressed_kv_latent(compressed, weights, *, epsilon=1e-5):
+    """``mla_kv_latent`` from the rows' KV down-projection ``compressed`` (BF16)."""
     kv_latent = compressed[:, :512].astype(jnp.float32)
     kv_latent = (
         kv_latent
