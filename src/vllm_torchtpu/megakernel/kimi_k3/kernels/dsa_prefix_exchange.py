@@ -437,7 +437,7 @@ PUSH_COLLECTIVE = 53
 # after the selection (forward_push): one inter-chip copy of such a page a chip instead of two, and none of the
 # 2-hop copies to the diagonal chip's second core.
 PUSH_CYCLE = 8
-PUSH_DIRECT = 4
+PUSH_DIRECT = 5
 # The route model (_relay_route), measured on an 8-core stage host (4 chips, ``rank ^ 1`` the chip partner): the push's
 # bytes a second on one inter-chip link, and a rank's selection and compaction time per (window row, key it scores),
 # the work the push runs under.
