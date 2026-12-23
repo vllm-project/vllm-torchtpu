@@ -234,16 +234,43 @@ def wire_row_and_scale(
     one, which a build on such a wire does not move or read (the kernel's
     `moves_mirror`).
     """
+    down_bf16 = wire_down(acc2, mid_scale, w2s=w2s, w2b=w2b).astype(jnp.bfloat16)
+    if wire_dtype is FP8:
+        return rowquant_fp8(down_bf16)
+    rows = tile_m if tile_m is not None else down_bf16.shape[0]
+    return down_bf16, jnp.ones((rows, 1), jnp.float32)
+
+
+def wire_down(acc2, mid_scale, *, w2s=None, w2b=None):
+    """The tile's f32 result rows before the wire's element type: the row
+    scale, the per-channel weight scale and the down bias of
+    `wire_row_and_scale`, in its order."""
     down = acc2 if mid_scale is None else acc2 * mid_scale
     if w2s is not None:
         down = down * w2s
     if w2b is not None:
         down = down + w2b
-    down_bf16 = down.astype(jnp.bfloat16)
-    if wire_dtype is FP8:
-        return rowquant_fp8(down_bf16)
-    rows = tile_m if tile_m is not None else down_bf16.shape[0]
-    return down_bf16, jnp.ones((rows, 1), jnp.float32)
+    return down
+
+
+def _store_wire_words(out_vm, slot, down, out_words):
+    """Stage f32 result rows ``down`` [height, out_words * 2 * 128] as bf16
+    wire rows in slot ``slot`` of the word-row staging (`host.out_word_rows`):
+    word row w of every row is lane blocks 2w (low half) and 2w + 1 (high
+    half), rounded as `astype` rounds, one strided store per pair."""
+    height = down.shape[0]
+    parities, tile_m = out_vm.shape[:2]
+    rows = out_vm.reshape(parities, tile_m * out_words, HIDDEN_LANE_BLOCK)
+    lane = HIDDEN_LANE_BLOCK
+    for w in range(out_words):
+        pair = pltpu.pack_elementwise(
+            [
+                down[:, 2 * w * lane : (2 * w + 1) * lane],
+                down[:, (2 * w + 1) * lane : (2 * w + 2) * lane],
+            ],
+            packed_dtype=jnp.bfloat16,
+        )
+        rows[slot, pl.ds(w, height, stride=out_words), :] = pair
 
 
 def _intermediate_rows(acc1, act_scale, inter, *, w1s, act_fn, w1b, requantize=True):
@@ -579,6 +606,38 @@ def _all_pairs_barrier(ep):
         pl.semaphore_wait(second, ep)
 
 
+def _ref_words(ref, what):
+    """``ref`` viewed as 32-bit words, for ``what``.
+
+    The ref-level view is a PRIVATE jax method -- Pallas exports
+    pltpu.bitcast for values but has no public equivalent for a ref. It
+    carries no deprecation entry, so if it moves it fails as a bare
+    AttributeError from inside a kernel body. Say what happened instead.
+    """
+    if not hasattr(ref, "bitcast"):
+        raise NotImplementedError(
+            f"{what} views a memory ref as 32-bit words through the private "
+            f"{type(ref).__name__}.bitcast, which the installed jax "
+            f"{jax.__version__} no longer carries; this kernel was built "
+            f"against jax {_REF_BITCAST_JAX_VERSION}. There is no public "
+            "Pallas equivalent for a ref-level bitcast, so this needs a port "
+            "rather than a rename."
+        )
+    return ref.bitcast(jnp.uint32)
+
+
+def _rows_from_words(lhs_vm, slot, height, words, stride, dtype):
+    """Token rows [height, words * 4 * 128] of eight-bit ``dtype`` from slot
+    ``slot`` of the word staging (`host.lhs_word_rows`): word row q of every
+    token in one strided load, byte b of it lane block 4 * q + b."""
+    cols = []
+    for q in range(words):
+        w = lhs_vm[slot, pl.ds(q, height, stride=stride), :]
+        for b in range(host.BYTES_PER_WORD):
+            cols.append((jnp.right_shift(w, 8 * b) if b else w).astype(jnp.uint8))
+    return lax.bitcast_convert_type(jnp.concatenate(cols, axis=1), dtype)
+
+
 def _slot_copy(src, vm, sems, slot):
     """A copy of `src` into buffer slot `slot`, on that slot's semaphore."""
     return pltpu.make_async_copy(src, vm.at[slot], sems.at[slot])
@@ -754,6 +813,10 @@ def _build_fused_ep_moe_kernel(
             "speak of is not a layer this kernel can serve"
         )
     lane_blocks = host.row_lane_blocks(hidden)
+    # Eight-bit rows are staged as 32-bit word rows (`host.lhs_word_rows`).
+    word_rows = host.lhs_word_rows(hidden, form.act_dtype)
+    # A bf16 wire is staged and moved as 32-bit word rows (`host.out_word_rows`).
+    out_words = host.out_word_rows(hidden, form.wire_dtype)
     has_scales = form.has_scales
     has_act_scale = form.quantized_activations
     # The prefetch schedule this build can afford: the deepest runway whose
@@ -949,6 +1012,9 @@ def _build_fused_ep_moe_kernel(
         # lhs_hbm is the ungathered token buffer [tokens, lane blocks, 128].
         # The wire never ships the topk weight, so it is not an operand.
         lhs_hbm = next(it)
+        if word_rows is not None:
+            # [tokens, lane blocks / 4, 128] words: the same bytes.
+            lhs_hbm = _ref_words(lhs_hbm, "the token-row word staging")
         # The activation row scale exists only where the rows were quantized.
         ls_hbm = next(it) if has_act_scale else None
         w1_hbm, w2_hbm = (next(it) for _ in range(2))
@@ -961,29 +1027,18 @@ def _build_fused_ep_moe_kernel(
         w2b_hbm = next(it) if has_w2_bias else None
         if rhs_packed4:
             # Packed-u32 weight stream: the four-bit [G, K, N] refs viewed as
-            # [G, K//8, N] uint32, so the DMA moves half the bytes. This is
-            # the ref-level view, and it is a PRIVATE jax method -- Pallas
-            # exports pltpu.bitcast for the value-level widening below but
-            # has no public equivalent for a ref. It carries no deprecation
-            # entry, so if it moves it fails as a bare AttributeError from
-            # inside a kernel body. Say what happened instead.
-            if not hasattr(w1_hbm, "bitcast"):
-                raise NotImplementedError(
-                    f"the four-bit weight stream views a memory ref as "
-                    f"packed 32-bit words through the private "
-                    f"{type(w1_hbm).__name__}.bitcast, which the installed "
-                    f"jax {jax.__version__} no longer carries; this kernel "
-                    f"was built against jax {_REF_BITCAST_JAX_VERSION}. "
-                    "There is no public Pallas equivalent for a ref-level "
-                    "bitcast, so this needs a port rather than a rename."
-                )
-            w1_hbm = w1_hbm.bitcast(jnp.uint32)
-            w2_hbm = w2_hbm.bitcast(jnp.uint32)
+            # [G, K//8, N] uint32, so the DMA moves half the bytes.
+            w1_hbm = _ref_words(w1_hbm, "the four-bit weight stream")
+            w2_hbm = _ref_words(w2_hbm, "the four-bit weight stream")
         recv_hbm = next(it)
         rscl_hbm = next(it)
         # A `push_from_vmem` build writes neither of these: they stay operands
         # for their row geometry, which the send waits count bytes against.
         contrib_hbm = next(it)
+        if out_words is not None:
+            # The word-row view of the wire rows `out_vm` stages: same bytes.
+            recv_hbm = _ref_words(recv_hbm, "the wire-row word staging")
+            contrib_hbm = _ref_words(contrib_hbm, "the wire-row word staging")
         cscl_hbm = next(it)
         # Two independent refs (rather than a leading slot dimension) let the
         # scalar core branch once per activation tile and then use static SMEM
@@ -1280,7 +1335,7 @@ def _build_fused_ep_moe_kernel(
                         token = gather_smem[gather_offset + i * ROWBLK + r]
                         pltpu.make_async_copy(
                             lhs_hbm.at[token],
-                            lhs_vm.at[slot, i * ROWBLK + r],
+                            lhs_row(slot, i * ROWBLK + r),
                             lhs_sems.at[slot],
                         ).start()
                     return _
@@ -1306,15 +1361,25 @@ def _build_fused_ep_moe_kernel(
                     lhs_sems.at[slot],
                 ).start()
 
+        def lhs_row(slot, row):
+            """Where staged token row `row` of slot `slot` lands."""
+            if word_rows is None:
+                return lhs_vm.at[slot, row]
+            words, stride = word_rows
+            return lhs_vm.at[slot, pl.ds(pl.multiple_of(row * stride, stride), words)]
+
         def lhs_ready_tile(live_rows, slot):
             """Wait the token rows and the scale window of one tile."""
             # Sems count bytes, so the split wait is exact under any landing
             # order.
-            pltpu.make_async_copy(
-                lhs_vm.at[slot, pl.ds(0, live_rows)],
-                lhs_vm.at[slot, pl.ds(0, live_rows)],
-                lhs_sems.at[slot],
-            ).wait()
+            if word_rows is None:
+                rows = lhs_vm.at[slot, pl.ds(0, live_rows)]
+            else:
+                # live_rows token rows' worth of words: a whole number of
+                # sublane tiles, as live_rows is of ROWBLK (`lhs_word_rows`).
+                n = pl.multiple_of(live_rows * word_rows[0], host.U32_SUBLANE_TILE)
+                rows = lhs_vm.at[slot, pl.ds(0, n)]
+            pltpu.make_async_copy(rows, rows, lhs_sems.at[slot]).wait()
             if has_act_scale:
                 assert ls_vm is not None
                 pltpu.make_async_copy(
@@ -1710,9 +1775,14 @@ def _build_fused_ep_moe_kernel(
                     rung that still covers them.
                     """
                     full = height == tile_m
-                    act_rows = (
-                        lhs_vm[parity] if full else lhs_vm[parity, pl.ds(0, height)]
-                    ).reshape(height, hidden)
+                    if word_rows is None:
+                        act_rows = (
+                            lhs_vm[parity] if full else lhs_vm[parity, pl.ds(0, height)]
+                        ).reshape(height, hidden)
+                    else:
+                        act_rows = _rows_from_words(
+                            lhs_vm, parity, height, *word_rows, form.act_dtype
+                        )
                     act_scales = (
                         _tile_row_scales(cast(jax.Ref, ls_vm)[parity], row_base, height)
                         if has_act_scale
@@ -1809,41 +1879,56 @@ def _build_fused_ep_moe_kernel(
                     # placement of each of these -- and the down bias's
                     # add-once property in particular -- has a host-side
                     # witness rather than only a device-marked one.
-                    wire_rows, wire_scales = wire_row_and_scale(
-                        acc2,
-                        mid_scale,
-                        w2s=(
-                            cast(jax.Ref, w2s_vm)[pl.ds(slot, 1), :]
-                            if (has_scales and not rhs_packed4)
-                            else None
-                        ),
-                        w2b=(
-                            cast(jax.Ref, w2b_vm)[pl.ds(e, 1), :]
-                            if has_w2_bias
-                            else None
-                        ),
-                        wire_dtype=form.wire_dtype,
-                        tile_m=height,
+                    w2s_row = (
+                        cast(jax.Ref, w2s_vm)[pl.ds(slot, 1), :]
+                        if (has_scales and not rhs_packed4)
+                        else None
                     )
-                    wire_rows_staged = wire_rows.reshape(
-                        height, lane_blocks, HIDDEN_LANE_BLOCK
+                    w2b_row = (
+                        cast(jax.Ref, w2b_vm)[pl.ds(e, 1), :] if has_w2_bias else None
                     )
+                    if out_words is None:
+                        wire_rows, wire_scales = wire_row_and_scale(
+                            acc2,
+                            mid_scale,
+                            w2s=w2s_row,
+                            w2b=w2b_row,
+                            wire_dtype=form.wire_dtype,
+                            tile_m=height,
+                        )
+                        wire_rows_staged = wire_rows.reshape(
+                            height, lane_blocks, HIDDEN_LANE_BLOCK
+                        )
+                    else:
+                        # A bf16 wire's scale is one (`wire_row_and_scale`).
+                        _store_wire_words(
+                            out_vm,
+                            parity,
+                            wire_down(acc2, mid_scale, w2s=w2s_row, w2b=w2b_row),
+                            out_words,
+                        )
+                        wire_scales = jnp.ones((height, 1), jnp.float32)
                     wire_scales_staged = wire_scales.reshape(1, height)
 
                     def store_parity(static_parity):
-                        """Stage the tile's rows and scales in one out_vm
-                        slot."""
+                        """Stage the tile's rows (unless already staged as
+                        words) and scales in one out_vm slot."""
                         if full:
-                            out_vm[static_parity] = wire_rows_staged
+                            if out_words is None:
+                                out_vm[static_parity] = wire_rows_staged
                             oscl_vm[static_parity] = wire_scales_staged
                         else:
-                            out_vm[static_parity, pl.ds(0, height)] = wire_rows_staged
+                            if out_words is None:
+                                out_vm[static_parity, pl.ds(0, height)] = (
+                                    wire_rows_staged
+                                )
                             oscl_vm[static_parity, :, pl.ds(0, height)] = (
                                 wire_scales_staged
                             )
 
-                    # Store slots must be static, so these branches stay
-                    # static.
+                    # These stores take a static slot, so these branches
+                    # stay static (the word path's strided stores above
+                    # take the traced one).
                     @pl.when(parity == 0)
                     def _():
                         store_parity(0)

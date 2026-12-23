@@ -225,6 +225,47 @@ def row_lane_blocks(hidden):
     return hidden // HIDDEN_LANE_BLOCK
 
 
+# A 32-bit word holds this many eight-bit elements.
+BYTES_PER_WORD = 4
+
+
+def lhs_word_rows(hidden, act_dtype):
+    """(word rows, word-row stride) of one staged token row where the rows
+    are eight-bit and staged as 32-bit words, else None.
+
+    An eight-bit token row [lane blocks, 128] packs four consecutive lane
+    blocks per word, so it is [lane blocks / 4, 128] words. Staged at a
+    stride of whole 32-bit sublane tiles, the same word row of consecutive
+    tokens is one strided vector load, and the matrix unit's operand is a
+    byte extraction of those words instead of a sublane relayout of the
+    rows.
+    """
+    blocks = row_lane_blocks(hidden)
+    if jnp.dtype(act_dtype).itemsize != 1 or blocks % BYTES_PER_WORD:
+        return None
+    words = blocks // BYTES_PER_WORD
+    # A tile's live rows are a whole number of ROWBLK, so its words are a
+    # whole number of sublane tiles only when ROWBLK rows of words are.
+    if ROWBLK * words % U32_SUBLANE_TILE:
+        return None
+    return words, align_up(words, U32_SUBLANE_TILE)
+
+
+def out_word_rows(hidden, wire_dtype):
+    """Word rows of one staged wire row where the wire is sixteen-bit and
+    the row is staged as 32-bit words, else None: [lane blocks, 128] packs
+    two consecutive lane blocks per word, so a tile's rows are written as
+    word pairs of its result columns, a strided store per pair, instead of
+    relayed out as rows."""
+    blocks = row_lane_blocks(hidden)
+    # The rows are addressed through a flat [rows * words, 128] view of the
+    # staging, which is contiguous only at a whole number of sublane tiles
+    # per row.
+    if jnp.dtype(wire_dtype).itemsize != 2 or blocks % (2 * U32_SUBLANE_TILE):
+        return None
+    return blocks // 2
+
+
 def act_scale_slab_rows(rows_alloc):
     """Sublanes the activation row-scale slab is handed to the kernel as.
 
@@ -1452,21 +1493,41 @@ def vmem_scratch_arrays(
         if form.quantized_activations
         else []
     )
-    return [
-        # The indirect form keeps each token row as one lane-block row.
-        # Parity-deep for the same reason ls_vm is.
+    word_rows = lhs_word_rows(hidden, form.act_dtype)
+    out_words = out_word_rows(hidden, form.wire_dtype)
+    # The indirect form keeps each token row as one lane-block row (or, for
+    # eight-bit rows, one word-row block: `lhs_word_rows`). Parity-deep for
+    # the same reason ls_vm is.
+    lhs = (
         (
             "lhs_vm",
             (OUT_PARITIES, capacity, lane_blocks, HIDDEN_LANE_BLOCK),
             form.act_dtype,
-        ),
+        )
+        if word_rows is None
+        else (
+            "lhs_vm",
+            (OUT_PARITIES, capacity * word_rows[1], HIDDEN_LANE_BLOCK),
+            jnp.uint32,
+        )
+    )
+    return [
+        lhs,
         *weights,
         *biases,
         *act_scale,
         (
-            "out_vm",
-            (OUT_PARITIES, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
-            form.wire_dtype,
+            (
+                "out_vm",
+                (OUT_PARITIES, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
+                form.wire_dtype,
+            )
+            if out_words is None
+            else (
+                "out_vm",
+                (OUT_PARITIES, tile_m, out_words, HIDDEN_LANE_BLOCK),
+                jnp.uint32,
+            )
         ),
         ("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32),
     ]
@@ -1497,8 +1558,9 @@ def vmem_tile_body_arrays(
     weights widen a scale block to fp8, integer weights a fixed contraction
     chunk to bf16.
 
-    The row staging a tile reads is a view of lhs_vm, not a second array,
-    so it is not counted again here.
+    The operand the first matmul reads -- lhs_vm reshaped, or on the word
+    path (`lhs_word_rows`) the bytes extracted from it -- is not counted:
+    both forms are a value the compiler stages, not a buffer here.
     """
     form = weight_form(weight_format, wire_dtype)
     tile_m = capacity
