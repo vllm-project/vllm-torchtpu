@@ -17,6 +17,7 @@ Output: this rank's reduced rows [tokens/ranks, 3584] f32 (owner order from the 
 With ``shared``: the shared expert's down projection (``fused._shared_down_overlapped``) runs in the last block's ring drain, one gmm tile per poll, and its chip-pair exchange crosses to the partner there, as in the fused ring;
 the kernel then also takes ``shared_mid`` ``[2 tokens/ranks, inner]`` and ``shared_down`` ``[L, inner, hidden]`` and returns the FP32 ``partial`` and the partner's ``partner`` (as fused.routed_experts_ring)."""
 import functools
+import itertools
 import jax, jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
@@ -213,7 +214,7 @@ def make_dn_ring(tokens, n, collective_id=45, shared_shapes=None):      # n: rou
                         @pl.when(((poll_round & 1) == group) | (not SPARSE_POLL))
                         def selected(*, group=group): sweep(group)
 
-        for b, (col0, npb) in enumerate(BLOCKS):
+        def build_block(b, col0, npb):      # block b's (scope, scratch but its sums): built after the block before it has run
             cols = npb * T; Ub = UB[npb]
             pscale = npb in PSCALE_PANELS
             saved = (bs.R, bs.RC, bs.GAP, bs.GRP, bs.NIDX, bs.DYNEXP, bs.CHAIN, bs.PROD, bs.GROUP, bs.CMODE, bs.NBANK)
@@ -222,7 +223,7 @@ def make_dn_ring(tokens, n, collective_id=45, shared_shapes=None):      # n: rou
                 _globals(c); parts.append(bs.make_dn(c["cap"], npb, Ub, 2, False, False, NTS, col0, False, parts=True))
             (bs.R, bs.RC, bs.GAP, bs.GRP, bs.NIDX, bs.DYNEXP, bs.CHAIN, bs.PROD, bs.GROUP, bs.CMODE, bs.NBANK) = saved
             NS = parts[0]["NS"]
-            scratch = [pltpu.VMEM((NTS, 2 * npb, 128), F32), pltpu.VMEM((NS, KDN // 8, cols), U32), pltpu.VMEM((NS, bs.dn_scale_rows(), cols), sdt()), pltpu.SemaphoreType.DMA((NS, 3)),
+            scratch = [pltpu.VMEM((NS, KDN // 8, cols), U32), pltpu.VMEM((NS, bs.dn_scale_rows(), cols), sdt()), pltpu.SemaphoreType.DMA((NS, 3)),
                        pltpu.VMEM((NS, Rm, KDN), BF16), pltpu.VMEM((Ub, Rm, npb * T), F32)]
             stg_shapes = [pltpu.VMEM(((2 if c["R"] in SHIFTED_CLASSES else 1) * Ub, c["R"] * 2 * npb, 128), F32) for c in classes] if pscale else [pltpu.VMEM((2 * Ub, Rm, 2 * npb, 128), BF16)]      # the classes run one after another: one buffer, with the two visit sets of split.DEFER (pre-scaled: per class, doubled for split.SHIFT)
             scratch += ([] if pscale else stg_shapes) + [pltpu.VMEM((2, Ub, Rm, 128), F32)]      # a pre-scaled class's buffer lives in its class's scope (run_class): one at a time
@@ -234,7 +235,12 @@ def make_dn_ring(tokens, n, collective_id=45, shared_shapes=None):      # n: rou
                 ng, free = shared_down.unit_rows(LOCAL) // 16, nacc - parts[0]["NA"] * (classes[0]["R"] // 16)
                 assert pscale and ng <= free, (pscale, ng, free)      # their buffers share the class's scope; their accumulators are the block's that the class leaves unused
 
-            def block_scope(sums, dwr, dsr, sem, midr_all, rbuf_all, *rest, b=b, parts=parts, npb=npb, cols=cols, col0=col0, nacc=nacc, pscale=pscale, nst=0 if pscale else len(stg_shapes), stg_shapes=stg_shapes, tailed=tailed):  # noqa: B008
+            # A block whose sums the next block takes clears each 128-row chunk of them in its emit, right after reading it: the next block zeroes only the junk rows.
+            emitted = 'noemit' not in ABL
+            clears = emitted and b + 1 < len(BLOCKS) and BLOCKS[b + 1][1] == npb
+            cleared = emitted and b >= 1 and BLOCKS[b - 1][1] == npb
+
+            def block_scope(sums, dwr, dsr, sem, midr_all, rbuf_all, *rest, b=b, parts=parts, npb=npb, cols=cols, col0=col0, nacc=nacc, pscale=pscale, nst=0 if pscale else len(stg_shapes), stg_shapes=stg_shapes, tailed=tailed, clears=clears, cleared=cleared):
                 stgs, pcol = rest[:nst], rest[nst]; accs_all = rest[nst + 1:nst + 1 + 2 * nacc]; acc_m = [list(accs_all[m * nacc:(m + 1) * nacc]) for m in range(2)]
                 dse = rest[nst + 1 + 2 * nacc] if bs.expands_dn_scales() else None
                 def start_next(ci):      # the first copies of the next class after ci that has visits, so they land under the zeroing / ci's last pops and combine
@@ -243,7 +249,8 @@ def make_dn_ring(tokens, n, collective_id=45, shared_shapes=None):      # n: rou
                         for ck in range(ci + 1, cj): nxt = nxt & (nv[ck] == 0)
                         pl.when(nxt)(lambda cj=cj: parts[cj]["first"](nv[cj], mid_hbm, dw_hbm, ds_hbm, midr_all.at[:, pl.ds(0, classes[cj]["R"])], dwr, dsr, sem, per[cj][2], per[cj][3]))
                 start_next(-1)
-                sums[...] = jnp.zeros(sums.shape, F32)
+                if cleared: sums[pl.ds(NTOK, JUNK)] = jnp.zeros((JUNK, *sums.shape[1:]), F32)
+                else: sums[...] = jnp.zeros(sums.shape, F32)
                 if b == 0: tok_copy.wait()
                 if b >= 1 and 'noring' not in ABL and 'nopoll' not in ABL:
                     def hook():
@@ -295,6 +302,7 @@ def make_dn_ring(tokens, n, collective_id=45, shared_shapes=None):      # n: rou
                     def _(): chunk_copy(slot, i - EMIT_SLOTS).wait()
                     vals = sums[pl.ds(i * 128, 128)].reshape(128, cols)
                     cast_slot(slot, pl.ds(0, 128))[...] = vals.astype(BF16)
+                    if clears: sums[pl.ds(i * 128, 128)] = jnp.zeros((128, *sums.shape[1:]), F32)
                     for q in range(EMIT_PIECES): chunk_copy(slot, i, pl.ds(q * (128 // EMIT_PIECES), 128 // EMIT_PIECES)).start()      # one wait of the whole chunk takes all its pieces
                     return c_
                 if 'noemit' not in ABL:
@@ -304,7 +312,15 @@ def make_dn_ring(tokens, n, collective_id=45, shared_shapes=None):      # n: rou
                 if 'noring' not in ABL:
                     first_reads(b)
                     ring_ready()
-            pl.run_scoped(block_scope, *scratch)
+            return block_scope, scratch
+
+        def run_blocks(sums, blocks):      # blocks of one panel count, in one scope of their sums
+            for b in blocks:
+                block_scope, scratch = build_block(b, *BLOCKS[b])
+                pl.run_scoped(functools.partial(block_scope, sums), *scratch)
+        for _, blocks in itertools.groupby(range(len(BLOCKS)), key=lambda b: BLOCKS[b][1]):
+            blocks = list(blocks)
+            pl.run_scoped(functools.partial(run_blocks, blocks=blocks), pltpu.VMEM((NTS, 2 * BLOCKS[blocks[0]][1], 128), F32))
         if 'noring' not in ABL:
             last = len(BLOCKS) - 1
             if shared_shapes is not None:
