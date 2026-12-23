@@ -84,6 +84,7 @@ def _topk_body(
     slice_len: int,
     num_waves: int,
     write_empty: bool,
+    slices: int = 1,
 ):
     # `keys_hbm` is i32[padded_b, k]: the fp32 score bits of each winner, paired
     # slot for slot with out_hbm, so the caller need not gather the scores back.
@@ -321,30 +322,25 @@ def _topk_body(
         plsc.parallel_loop(0, k // LANES, unroll=4)(copy_out)
 
     cores_per_chip = num_sc_cores * num_subcores
+
+    def block(w):
+        # Rows are `slices` consecutive slices of one row; walking them slice
+        # first deals each row's leading slices, which hold its live prefix,
+        # to different subcores. Padding rows keep their place.
+        row = w * cores_per_chip + flat
+        if slices == 1:
+            return (row,)
+        rows = b // slices
+        return (jnp.where(row < b, row % rows * slices + row // rows, row),)
+
     buf_count = 1 if num_waves == 1 else 2
     in_specs = (
-        pl.BlockSpec(
-            (slice_len,),
-            lambda w: (w * cores_per_chip + flat,),
-            pipeline_mode=pl.Buffered(buf_count),
-        ),
-        pl.BlockSpec(
-            (LANES,),
-            lambda w: (w * cores_per_chip + flat,),
-            pipeline_mode=pl.Buffered(buf_count),
-        ),
+        pl.BlockSpec((slice_len,), block, pipeline_mode=pl.Buffered(buf_count)),
+        pl.BlockSpec((LANES,), block, pipeline_mode=pl.Buffered(buf_count)),
     )
     out_specs = (
-        pl.BlockSpec(
-            (k,),
-            lambda w: (w * cores_per_chip + flat,),
-            pipeline_mode=pl.Buffered(buf_count),
-        ),
-        pl.BlockSpec(
-            (k,),
-            lambda w: (w * cores_per_chip + flat,),
-            pipeline_mode=pl.Buffered(buf_count),
-        ),
+        pl.BlockSpec((k,), block, pipeline_mode=pl.Buffered(buf_count)),
+        pl.BlockSpec((k,), block, pipeline_mode=pl.Buffered(buf_count)),
     )
     pltpu.emit_pipeline(
         pipeline_step,
@@ -369,6 +365,7 @@ def _topk_kernel(
     slice_len: int,
     num_waves: int,
     write_empty: bool,
+    slices: int = 1,
 ):
     """Indices plus each winner's score."""
     _topk_body(
@@ -385,6 +382,7 @@ def _topk_kernel(
         slice_len=slice_len,
         num_waves=num_waves,
         write_empty=write_empty,
+        slices=slices,
     )
 
 
@@ -396,7 +394,7 @@ def supports_topk_width(k: int) -> bool:
 def _sc_topk_direct(
     scores: jax.Array,  # f32[b, n]
     k: int,
-    row_lengths: jax.Array,  # i32[b]
+    row_lengths: jax.Array,  # i32[b], or i32[b // s, s] for slices (below)
     *,
     write_empty: bool = True,
     scheduling_group_id: int | None = None,
@@ -404,7 +402,9 @@ def _sc_topk_direct(
     """Single-stage lock-free SparseCore top-k on 32 subcores.
 
     ``scores`` may be f32 or the same values already bitcast to i32; the kernel
-    compares raw bits either way.
+    compares raw bits either way. ``row_lengths`` of shape [b // s, s] says
+    each run of s rows is the consecutive slices of one longer row (results
+    are unchanged; the subcores take the slices slice-major).
 
     Returns each winner's score as i32 bits, paired slot-for-slot with the
     returned indices, and the bits of ``-inf`` in the pad slots.
@@ -428,7 +428,8 @@ def _sc_topk_direct(
     if pad_b > 0 or pad_n > 0:
         words = jnp.pad(words, ((0, pad_b), (0, pad_n)))
 
-    lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b))
+    slices = row_lengths.shape[1] if row_lengths.ndim == 2 else 1
+    lengths = jnp.pad(row_lengths.reshape(-1).astype(jnp.int32), (0, padded_b - b))
     lengths_2d = jnp.pad(lengths[:, None], ((0, 0), (0, LANES - 1)))
 
     mesh = plsc.VectorSubcoreMesh(
@@ -455,6 +456,7 @@ def _sc_topk_direct(
             slice_len=slice_len,
             num_waves=num_waves,
             write_empty=write_empty,
+            slices=slices,
         ),
         out_type=out_type,
         compiler_params=pltpu.CompilerParams(
@@ -565,7 +567,8 @@ def sparsecore_topk(
     scores_p = scores.reshape(b * p, n_p)
 
     offsets = jnp.arange(p, dtype=jnp.int32) * n_p
-    lengths_p = jnp.clip(row_lengths[:, None] - offsets[None, :], 0, n_p).reshape(b * p)
+    # [b, p]: the rows are slices, which the subcores take slice-major.
+    lengths_p = jnp.clip(row_lengths[:, None] - offsets[None, :], 0, n_p)
 
     local_slots, cand_scores = _sc_topk_direct(
         scores_p,
