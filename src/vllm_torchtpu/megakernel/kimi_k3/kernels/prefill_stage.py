@@ -978,13 +978,13 @@ def _mla_gated_output(x, w_gate, attended_t, w_o, slot, prefix, mine):
 
 
 # Windows whose stage group ops take the MLA layer's query, KV and index-key down-projections (with their norms'
-# row sums), its index query and head weight projections, its query and KV up-projections, the MoE router and the
-# routed rows' norm sums in xla_forms' kernels at 1024 rows a rank (the masked flash's up-projections at the window's
+# row sums), its index query and head weight projections, its query up-projection, the MoE router and the routed
+# rows' norm sums in xla_forms' kernels at 1024 rows a rank (the masked flash's query up-projection at the window's
 # rows): the forms below are those of XLA's fusions of them on device (each fusion's compiled K windows and reduction
 # order, read from the device's own compile; libtpu 0.0.50, O1; recheck after a compiler upgrade).
 STAGE_DOT_FORM_WINDOWS = frozenset({8192})  # every path of these windows, the debug and flash ones too
 # The families taken in those kernels (the others stay XLA's): any subset of q_a, kv_a, index_key, router and
-# routed_sum (the default), index_query, head_weight, up (the query and KV up-projections), kv_sum and key_sum.
+# routed_sum (the default), index_query, head_weight, up (the query up-projection), kv_sum and key_sum.
 STAGE_DOT_FORMS = ("q_a", "kv_a", "index_key", "router", "routed_sum")
 Q_A_WINDOW = 1280  # K window of the query down-projection
 Q_A_SUM_WINDOW = 512  # its fused square sum's column window
@@ -996,7 +996,11 @@ ROUTER_SPLIT = 768  # K after which some of its tiles pop each window too (the 1
 ROUTER_SPLIT_ROW = 736  # the first 256 columns' rows from this one,
 ROUTER_SPLIT_COLUMN = 768  # and every row of the columns from this one
 ROUTED_SUM_WINDOW = 1280  # lane window of the routed rows' square sums (the MoE tail's norm)
-# The index query, head weight and up-projections take their whole K in one window.
+# The index query and head weight projections take their whole K in one window. The query up-projection does too,
+# the masked flash's in every MXU tile; the sparse rows' cuts its output into 640-column windows and splits the first
+# 256 columns of each between the two MXUs at K 768 (the KV up-projection, the masked flash's only, stays XLA's).
+Q_B_COLUMNS = 640  # output column window of the sparse rows' query up-projection
+Q_B_SPLIT = 768  # K after which each window's first 256 columns pop too
 KV_SUM_WINDOW = 512  # lane window of the KV latent's square sums (its norm)
 KEY_SUM_WINDOW = 128  # lane window of the index key's centred square sums (its norm's variance)
 
@@ -1051,9 +1055,12 @@ def _whole_k_dot(x, w):
 
 
 def _scaled_query(query_latent, w):
-    """``(k._dot(query_latent, w) * k.SCALE_LOG2).astype(bfloat16)`` (the sparse rows' queries) in the whole-K
+    """``(k._dot(query_latent, w) * k.SCALE_LOG2).astype(bfloat16)`` (the sparse rows' queries) in their fusion's
     dot form, scaled and rounded in the kernel so the F32 product never reaches HBM."""
-    form = xla_forms.Product(query_latent.shape[1], scale=k.SCALE_LOG2)
+    width = w.shape[1]
+    split = tuple((c, min(c + xla_forms.COLUMNS, width), 0) for c in range(0, width, Q_B_COLUMNS))
+    form = xla_forms.Product(query_latent.shape[1], split=Q_B_SPLIT, split_tiles=split, columns=Q_B_COLUMNS,
+                             scale=k.SCALE_LOG2)
     ((query, _),) = xla_forms.dots(query_latent, [w[None]], 0, [form])
     return query
 
@@ -1135,7 +1142,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
     value_kernel = n == 8 and seq_len in MLA_VALUE_KERNEL_WINDOWS
     gated_output_kernel = n == 8 and seq_len in MLA_GATED_OUTPUT_WINDOWS
     dot_forms = n == 8 and seq_len in STAGE_DOT_FORM_WINDOWS
-    up_dot = _whole_k_dot if dot_forms and "up" in STAGE_DOT_FORMS else k._dot  # the up-projections' products
+    up_dot = _whole_k_dot if dot_forms and "up" in STAGE_DOT_FORMS else k._dot  # the masked flash's q_b product
 
     def rows_attention(w, projections, x, query_latent, latent, real, window_keys, pool, group_ids,
                        group_desc, arena_desc, arena_count, length, index_cache, gathered_index, index_products):
@@ -1159,7 +1166,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
         def head_values():
             """The window rows' queries, keys and values at this rank's heads (the flash path only)."""
             query, new_key, new_value = k.mla_heads(
-                in_window(query_latent), latent, projections, query_scale=k.SCALE_LOG2, dot=up_dot)
+                in_window(query_latent), latent, projections, query_scale=k.SCALE_LOG2, query_dot=up_dot)
             new_key = jnp.where(real, new_key.transpose(1, 0, 2), 0)
             new_value = jnp.where(real, new_value.transpose(1, 0, 2), 0)
             query = jax.lax.dynamic_slice_in_dim(query, first, heads, axis=1)
@@ -1398,7 +1405,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             """The window rows' queries, keys and values at this rank's heads: only the flash paths read
             them, so each computes them inside its own branch (the sparse rows path never does)."""
             query, new_key, new_value = k.mla_heads(
-                window[:, :1536], latent, projections, query_scale=k.SCALE_LOG2, dot=up_dot)
+                window[:, :1536], latent, projections, query_scale=k.SCALE_LOG2, query_dot=up_dot)
             new_key = jnp.where(real, new_key.transpose(1, 0, 2), 0)
             new_value = jnp.where(real, new_value.transpose(1, 0, 2), 0)
             if mode == "rows":
@@ -1430,7 +1437,10 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             # The selection was exchanged for the checks: this rank's rows of it.
             words, transposed = _sparse_words(select, desc5, length, **sparse)
             words = words[:, positions] if transposed else words[positions]
-            own = (up_dot(query_latent, projections.query_up_projection) * k.SCALE_LOG2).astype(jnp.bfloat16)
+            if up_dot is _whole_k_dot:
+                own = _scaled_query(query_latent, projections.query_up_projection)
+            else:
+                own = (k._dot(query_latent, projections.query_up_projection) * k.SCALE_LOG2).astype(jnp.bfloat16)
             mine = token(own.reshape(rows, -1, 256), pages=pages, select=words,
                          transposed=transposed).reshape(rows, -1)
             # The checks read every window row at this rank's heads: the all-to-all below, reversed.

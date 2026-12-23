@@ -3049,15 +3049,15 @@ def mla_compressed_kv_latent(compressed, weights, *, epsilon=1e-5, row_sums=None
     return jnp.concatenate((kv_latent, compressed[:, 512:576]), axis=1)
 
 
-def mla_heads(query_latent, latent, weights, *, query_scale=1.0, dot=_dot):
+def mla_heads(query_latent, latent, weights, *, query_scale=1.0, query_dot=_dot):
     """The per-head half of ``mla_projections``: ``(query, new_key,
     new_value)`` of the weights' heads from ``mla_latents``' outputs.
-    ``dot``: the F32 product ``x @ w`` of the two up-projections."""
+    ``query_dot``: the F32 product ``x @ w`` of the query up-projection."""
     tokens = query_latent.shape[0]
     heads = weights.query_up_projection.shape[-1] // 256
-    query = (dot(query_latent, weights.query_up_projection) * query_scale).astype(jnp.bfloat16)
+    query = (query_dot(query_latent, weights.query_up_projection) * query_scale).astype(jnp.bfloat16)
     query = query.reshape(tokens, heads, 256)
-    expanded = dot(latent[:, :512], weights.key_value_up_projection).astype(jnp.bfloat16)
+    expanded = _dot(latent[:, :512], weights.key_value_up_projection).astype(jnp.bfloat16)
     expanded = expanded.reshape(tokens, heads, 256)
     new_key = jnp.concatenate(
         (
