@@ -129,11 +129,12 @@ shard stops at its first failing test (`pytest -x`). So they show the first
 failure, not all of them. These builds run every test instead:
 
 - a build not tied to a PR (post-merge, scheduled, release, canary);
-- a nightly-suite build, PR-tied or not (`run-full-ci`, `/ci run nightly-suite`,
-  `/ci merge nightly-suite`). It exists to show every nightly failure, and
-  `main`'s nightly often has failures of its own. The nightly model and feature
-  steps, which `upload_models_and_features.sh` uploads at run time, have no
-  fail-fast in any build;
+- a nightly functional or full-suite build, PR-tied or not (`run-full-ci`,
+  `/ci run functional`, `/ci merge functional`, `/ci run all`, `/ci merge all`).
+  It exists to show every nightly failure, and `main`'s nightly often has
+  failures of its own. The nightly model and feature steps, which
+  `upload_models_and_features.sh` uploads at run time, have no fail-fast in any
+  build;
 - a build that names `tpu-all` or `tpu-v6e`, since its v6e steps do not pass
   yet.
 
@@ -164,9 +165,10 @@ checked (`runs_wheel_smoke_test` in `bootstrap.py`):
 
 - on a build of `main` or of a release branch or tag, and in the merge queue
   of a release branch;
-- on a build that runs the nightly suite (`NIGHTLY=1`, or the `nightly-suite`
-  extra, which the `run-full-ci` label sets), whatever its branch:
-  `release/ci_gate.py` accepts such a build for a release;
+- on a build that runs the nightly functional suite (`NIGHTLY=1`, the
+  `functional` or `all` extras, or the `run-full-ci` label which maps to `all`),
+  whatever its branch: `release/ci_gate.py` accepts a full (`all`) build for a
+  release;
 - on a build that promotes the vLLM pin (the `vllm-canary` suite).
 
 No other PR, `/ci run` or merge-queue build runs it, and no build without TPU
@@ -316,19 +318,24 @@ unchanged and is advisory (a tagging failure logs a warning without failing the
 build).
 
 GitHub merge-queue builds (`BUILDKITE_MERGE_QUEUE_BASE_BRANCH`) and `/ci run`
-builds (`CI_RUN_TPU=1`, with optional `CI_EXTRAS=perf-eval,nightly-suite`) use
-the same PR suites. A merge-queue or `/ci run` build runs all of its suite's
-lanes in one stage, as a post-merge build does, so the TPU lanes start with the
-CPU checks instead of after them: someone asked for these TPU results, a push
-already ran the CPU checks, the queue's check timeout (360 minutes at most)
-covers the whole build, and a build that stops early (above) still ends at the
-first CPU failure. Only a PR push that runs TPU keeps the CPU gate, since
-pushes are frequent and often broken.
-Merge-queue builds run at `post-merge` priority
-(11, uncapped), read optional `perf-eval`, `nightly-suite`, or `precheck-only`
-extras from the PR's `/ci merge` bot marker bound to the PR head SHA (and
-fail if they can't read it), and always run the `pr+nightly-suite` gate on
-`releases/vX.Y.Z` branches. `/ci precheck` builds (`CI_PRECHECK=1`) and PR
+builds (`CI_RUN_TPU=1`, with optional `CI_EXTRAS` combining `functional`,
+`perf-eval`, `perf-full`, or `all`) use the same PR suites. Extras compose
+along two orthogonal axes: `functional` enables `NIGHTLY=1` functional tests
+without perf, `perf-eval` adds light perf/eval (`HEAVY_PERF=0`), `perf-full`
+adds light and heavy perf/eval (`HEAVY_PERF=1`), and `all` combines
+`functional` + `perf-full`. Any suite extra disables diff-aware selection
+(which applies only to the plain `pr` suite). A merge-queue or `/ci run` build
+runs all of its suite's lanes in one stage, as a post-merge build does, so the
+TPU lanes start with the CPU checks instead of after them: someone asked for
+these TPU results, a push already ran the CPU checks, the queue's check timeout
+(360 minutes at most) covers the whole build, and a build that stops early
+(above) still ends at the first CPU failure. Only a PR push that runs TPU keeps
+the CPU gate, since pushes are frequent and often broken.
+Merge-queue builds run at `post-merge` priority (11, uncapped), read optional
+`functional`, `perf-eval`, `perf-full`, `all`, or `precheck-only` extras from
+the PR's `/ci merge` bot marker bound to the PR head SHA (and fail if they
+can't read it), and always run the `pr+all` gate on `releases/vX.Y.Z` branches.
+`/ci precheck` builds (`CI_PRECHECK=1`) and PR
 pushes when `CI_PR_PUSH_CPU_ONLY=1` (except PRs targeting `releases/vX.Y.Z`,
 which keep running TPU on push while off the merge queue) select `pr+cpu-only`
 (stage 0 only, no TPU).

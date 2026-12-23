@@ -231,8 +231,13 @@ class TestCiCommand(unittest.TestCase):
             for expected in (
                 "**`/ci precheck`**: re-run all non-TPU checks "
                 "(pre-commit, type check, CPU tests, wheel builds).",
-                "**`/ci run`**: run the TPU tests now. Optionally add `perf-eval`",
-                "e.g. `/ci run perf-eval`",
+                "**`/ci run`**: run the TPU tests now. Optionally combine extras:",
+                "`functional`: full nightly functional TPU suite (no perf)",
+                "`perf-eval`: light perf/eval lane",
+                "`perf-full`: full perf/eval lane (light + heavy)",
+                "`all`: everything (`functional` + `perf-full`, ~3–4h of TPU)",
+                "e.g. `/ci run perf-eval`, `/ci run functional perf-eval`, "
+                "`/ci run all`.",
                 "**`/ci merge`**: queue for merge once approved and green",
                 "The merge queue runs the TPU suite on top of latest `main`",
                 "e.g. `/ci merge perf-eval`",
@@ -428,11 +433,26 @@ class TestCiCommand(unittest.TestCase):
         cases = (
             ("write", "LGTM\n/ci run", "", "extras: none"),
             ("maintain", "/ci run perf-eval", "perf-eval", "extras: perf-eval"),
+            ("maintain", "/ci run functional", "functional", "extras: functional"),
+            ("maintain", "/ci run perf-full", "perf-full", "extras: perf-full"),
+            ("maintain", "/ci run all", "all", "extras: all"),
             (
                 "admin",
-                "/ci run nightly-suite perf-eval",
-                "perf-eval,nightly-suite",
-                "extras: perf-eval, nightly-suite",
+                "/ci run perf-eval functional",
+                "functional,perf-eval",
+                "extras: functional, perf-eval",
+            ),
+            (
+                "admin",
+                "/ci run perf-full functional",
+                "functional,perf-full",
+                "extras: functional, perf-full",
+            ),
+            (
+                "admin",
+                "/ci run all perf-eval",
+                "perf-eval,all",
+                "extras: perf-eval, all",
             ),
         )
         for role, cmd, expected_extras, label in cases:
@@ -483,11 +503,11 @@ class TestCiCommand(unittest.TestCase):
         fake_api, calls = self._mock_api(role="write")
         with mock.patch.object(ci_command, "_api_json", side_effect=fake_api):
             r1 = ci_command.handle_comment(
-                REPO, 42, "alice", "/ci merge nightly-suite perf-eval", "gh-tok", ""
+                REPO, 42, "alice", "/ci merge all perf-eval", "gh-tok", ""
             )
             r2 = ci_command.handle_comment(REPO, 42, "alice", "/ci merge", "gh-tok", "")
         assert r1 is not None and r2 is not None
-        self.assertIn("<!-- ci-merge-extras: perf-eval,nightly-suite -->", r1)
+        self.assertIn("<!-- ci-merge-extras: perf-eval,all -->", r1)
         self.assertIn("<!-- ci-merge-actor: alice -->", r1)
         self.assertIn("<!-- ci-merge-sha: abcdef1234567890 -->", r1)
         self.assertIn("~3–4h of TPU; the queue waits for it", r1)
@@ -534,6 +554,32 @@ class TestCiCommand(unittest.TestCase):
         self.assertEqual(len(bodies), 2)
         self.assertIn("<!-- ci-merge-extras: perf-eval -->", bodies[0])
 
+        # Extended composable extras notes on `/ci merge`.
+        r_func, _ = self._run("/ci merge functional")
+        assert r_func is not None
+        self.assertIn("<!-- ci-merge-extras: functional -->", r_func)
+        self.assertIn("extended TPU run; the queue waits for it", r_func)
+
+        r_pfull, _ = self._run("/ci merge perf-full")
+        assert r_pfull is not None
+        self.assertIn("<!-- ci-merge-extras: perf-full -->", r_pfull)
+        self.assertIn("extended TPU run; the queue waits for it", r_pfull)
+
+        r_combo, _ = self._run("/ci merge functional perf-eval")
+        assert r_combo is not None
+        self.assertIn("<!-- ci-merge-extras: functional,perf-eval -->", r_combo)
+        self.assertIn("extended TPU run; the queue waits for it", r_combo)
+
+        r_all, _ = self._run("/ci merge all")
+        assert r_all is not None
+        self.assertIn("<!-- ci-merge-extras: all -->", r_all)
+        self.assertIn("~3–4h of TPU; the queue waits for it", r_all)
+
+        r_both, _ = self._run("/ci merge perf-full functional")
+        assert r_both is not None
+        self.assertIn("<!-- ci-merge-extras: functional,perf-full -->", r_both)
+        self.assertIn("~3–4h of TPU; the queue waits for it", r_both)
+
         # After a new push updates head.sha, a new `/ci merge` binds to the new SHA.
         new_head = {
             "sha": "9999888877776666",
@@ -563,8 +609,10 @@ class TestCiCommand(unittest.TestCase):
         for combo in (
             "/ci merge precheck-only perf-eval",
             "/ci merge perf-eval precheck-only",
-            "/ci merge nightly-suite precheck-only",
-            "/ci merge perf-eval nightly-suite precheck-only",
+            "/ci merge functional precheck-only",
+            "/ci merge perf-full precheck-only",
+            "/ci merge all precheck-only",
+            "/ci merge perf-eval all precheck-only",
         ):
             bad_reply, bad_calls = self._run(combo)
             self.assertEqual(
@@ -792,7 +840,9 @@ class TestCiCommand(unittest.TestCase):
             "click **Merge when ready** or comment `/ci merge`",
             "The merge queue runs the TPU suite on top of latest `main`",
             "`/ci merge perf-eval`",
-            "`/ci merge nightly-suite`",
+            "`/ci merge functional`",
+            "`/ci merge perf-full`",
+            "`/ci merge all`",
             "comment `/ci run`",
             "`/ci cancel`",
             "`/ci help`",

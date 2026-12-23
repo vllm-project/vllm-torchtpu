@@ -29,8 +29,8 @@ from typing import Any
 
 VALID_SUBCOMMANDS = ("precheck", "run", "merge", "cancel", "help")
 EXTRAS_SUBCOMMANDS = {"run", "merge"}
-RUN_EXTRAS = ("perf-eval", "nightly-suite")
-MERGE_EXTRAS = ("perf-eval", "nightly-suite", "precheck-only")
+RUN_EXTRAS = ("functional", "perf-eval", "perf-full", "all")
+MERGE_EXTRAS = ("functional", "perf-eval", "perf-full", "all", "precheck-only")
 WRITE_ROLES = {"write", "maintain", "admin"}
 INFO_MARKER = "<!-- torchtpu-ci-info -->"
 MQ_STATUS_MARKER = "<!-- torchtpu-mq-status -->"
@@ -54,13 +54,16 @@ EXPECTED_PR_WORKFLOWS = (
 HELP_TEXT = (
     "- **`/ci precheck`**: re-run all non-TPU checks "
     "(pre-commit, type check, CPU tests, wheel builds).\n"
-    "- **`/ci run`**: run the TPU tests now. Optionally add `perf-eval` "
-    "(perf and eval lanes) and/or `nightly-suite` (the full nightly suite, "
-    "~3–4h of TPU), e.g. `/ci run perf-eval`.\n"
+    "- **`/ci run`**: run the TPU tests now. Optionally combine extras:\n"
+    "  - `functional`: full nightly functional TPU suite (no perf)\n"
+    "  - `perf-eval`: light perf/eval lane\n"
+    "  - `perf-full`: full perf/eval lane (light + heavy)\n"
+    "  - `all`: everything (`functional` + `perf-full`, ~3–4h of TPU)\n"
+    "  e.g. `/ci run perf-eval`, `/ci run functional perf-eval`, `/ci run all`.\n"
     "- **`/ci merge`**: queue for merge once approved and green (same as the "
     "**Merge when ready** button on the PR page). The merge queue runs the TPU "
-    "suite on top of latest `main` before merging. Optionally add `perf-eval` "
-    "and/or `nightly-suite`, e.g. `/ci merge perf-eval`.\n"
+    "suite on top of latest `main` before merging. Optionally add `functional`, "
+    "`perf-eval`, `perf-full`, or `all`, e.g. `/ci merge perf-eval`.\n"
     "- **`/ci merge precheck-only`**: queue for merge with prechecks only "
     "(no TPU; not allowed on `releases/*`).\n"
     "- **`/ci cancel`**: stop this PR's running builds, take it out of the "
@@ -441,10 +444,11 @@ def handle_pr_info(
                 "- **To merge:** once approved and green, click **Merge when ready** "
                 "or comment `/ci merge`. The merge queue runs the TPU suite on top "
                 "of latest `main` and merges automatically.\n"
-                "  - Extra suites in the queue: `/ci merge perf-eval` or "
-                "`/ci merge nightly-suite` (~3–4h TPU).\n"
-                "- **TPU tests before merging:** comment `/ci run` (optionally add "
-                "`perf-eval` and/or `nightly-suite`).\n"
+                "  - Extra suites in the queue: `/ci merge perf-eval`, "
+                "`/ci merge functional`, `/ci merge perf-full`, or "
+                "`/ci merge all` (~3–4h TPU).\n"
+                "- **TPU tests before merging:** comment `/ci run` (optionally combine "
+                "`functional`, `perf-eval`, `perf-full`, or `all`).\n"
                 "- **Control & help:** `/ci cancel` stops running builds and leaves "
                 "the merge queue; `/ci help` lists all commands."
             )
@@ -455,12 +459,12 @@ def handle_pr_info(
                 "open to anyone):\n"
                 "  - **`/ci precheck`**: run non-TPU checks (pre-commit, type check, "
                 "CPU tests, wheel builds).\n"
-                "  - **`/ci run`**: run the TPU tests now (optionally add "
-                "`perf-eval` and/or `nightly-suite`).\n"
+                "  - **`/ci run`**: run the TPU tests now (optionally combine "
+                "`functional`, `perf-eval`, `perf-full`, or `all`).\n"
                 "  - **`/ci merge`**: queue for merge once approved and green (same "
                 "as **Merge when ready**; the merge queue runs the TPU suite on top "
-                "of latest `main` before merging). Optionally add `perf-eval` "
-                "and/or `nightly-suite`.\n"
+                "of latest `main` before merging). Optionally add `functional`, "
+                "`perf-eval`, `perf-full`, or `all`.\n"
                 "  - **`/ci cancel`**: stop running builds and leave the merge queue."
             )
     elif _RELEASE_BRANCH_RE.match(base_ref):
@@ -470,14 +474,16 @@ def handle_pr_info(
                 "- **On push:** release PRs still run TPU tests automatically (no "
                 "merge queue on `releases/vX.Y.Z`).\n"
                 "- **On-demand commands:** `/ci precheck` (non-TPU checks only), "
-                "`/ci run` (optionally add `perf-eval` and/or `nightly-suite`), "
+                "`/ci run` (optionally combine `functional`, `perf-eval`, "
+                "`perf-full`, or `all`), "
                 "`/ci cancel` (stop running builds), and `/ci help`."
             )
         else:
             guidance = (
                 "- **Fork PRs don't build on push:** you don't have write access, "
                 "so a reviewer can run `/ci precheck` (non-TPU checks) or `/ci run` "
-                "(TPU tests; optionally add `perf-eval` and/or `nightly-suite`) "
+                "(TPU tests; optionally combine `functional`, `perf-eval`, "
+                "`perf-full`, or `all`) "
                 "for you.\n"
                 "- **Control & help:** `/ci cancel` stops running builds; "
                 "`/ci help` is open to anyone."
@@ -491,7 +497,7 @@ def handle_pr_info(
                 "comments `/ci precheck` or `/ci run`.\n"
                 "- **On-demand commands:** comment `/ci precheck` (pre-commit, type "
                 "check, CPU tests, wheel builds) or `/ci run` (TPU tests; optionally "
-                "add `perf-eval` and/or `nightly-suite`).\n"
+                "combine `functional`, `perf-eval`, `perf-full`, or `all`).\n"
                 "- **Control & help:** `/ci cancel` stops running builds; `/ci help` "
                 "lists all commands."
             )
@@ -500,7 +506,8 @@ def handle_pr_info(
                 "- **On push:** Buildkite builds don't start automatically on "
                 "non-`main` branches, and you don't have write access—a reviewer "
                 "can run `/ci precheck` (non-TPU checks) or `/ci run` (TPU tests; "
-                "optionally add `perf-eval` and/or `nightly-suite`) for you.\n"
+                "optionally combine `functional`, `perf-eval`, `perf-full`, or "
+                "`all`) for you.\n"
                 "- **Control & help:** `/ci cancel` stops running builds; "
                 "`/ci help` is open to anyone."
             )
@@ -851,8 +858,11 @@ def handle_comment(
             )
         else:
             extras_note = ", ".join(extras) if extras else "none"
-            if "nightly-suite" in extras:
+            extras_set = set(extras)
+            if "all" in extras_set or {"functional", "perf-full"} <= extras_set:
                 extras_note += ", ~3–4h of TPU; the queue waits for it"
+            elif {"functional", "perf-full"} & extras_set:
+                extras_note += ", extended TPU run; the queue waits for it"
             text = (
                 f"Queued for merge once approved and green (extras: {extras_note}). "
                 "To cancel, click **Disable auto-merge** or **Remove from queue** "

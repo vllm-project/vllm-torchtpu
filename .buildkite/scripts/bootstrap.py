@@ -67,14 +67,20 @@ _PR_FETCH_DEPTHS = (20, 200, 1000)
 # Build meta-data key holding the diff-aware selection record (the skipped
 # steps among it), which `run_bootstrap` writes and every stage's upload reads.
 _DIFF_AWARE_META = "diff-aware"
-_LABEL_EXTRAS = {"run-perf-eval": "perf-eval", "run-full-ci": "nightly-suite"}
+_LABEL_EXTRAS = {"run-perf-eval": "perf-eval", "run-full-ci": "all"}
 _PR_SUITE_LABELS = ("skip-tpu-ci", *_LABEL_EXTRAS)
+# Composable PR/MQ suite extras:
+# - functional: NIGHTLY=1 functional tests (tests, integration, verify; no perf)
+# - perf-eval: light perf/eval lane (HEAVY_PERF=0)
+# - perf-full: full perf/eval lane (light + heavy, HEAVY_PERF=1)
+# - all: functional + perf-full
+_PR_SUITE_EXTRAS = ("functional", "perf-eval", "perf-full", "all")
 # The TPU generation extras are not merge extras: their v6e steps are expected
 # to fail, so a merge-queue build never runs them.
 _VALID_CI_EXTRAS = frozenset(
-    (*_LABEL_EXTRAS.values(), *tpu_generations.TPU_GENERATION_EXTRAS)
+    (*_PR_SUITE_EXTRAS, *tpu_generations.TPU_GENERATION_EXTRAS)
 )
-_VALID_MERGE_EXTRAS = frozenset((*_LABEL_EXTRAS.values(), "precheck-only"))
+_VALID_MERGE_EXTRAS = frozenset((*_PR_SUITE_EXTRAS, "precheck-only"))
 _CANARY_LEGS: dict[str, str] = {
     "torch-tpu": "torch-tpu",
     "torch_tpu": "torch-tpu",
@@ -367,8 +373,8 @@ class BuildContext:
     def extras(self) -> frozenset[str]:
         if self.is_merge_queue:
             if _RELEASE_BRANCH_RE.match(self.merge_queue_base_branch):
-                # releases always run the nightly suite
-                return frozenset({"nightly-suite"})
+                # releases always run the full nightly functional + perf gate
+                return frozenset({"all"})
             return frozenset(self.mq_extras)  # from the /ci merge marker
         from_labels = {
             _LABEL_EXTRAS[label] for label in self.labels if label in _LABEL_EXTRAS
@@ -615,8 +621,11 @@ _SUITE_ALIASES: dict[str, str] = {
     "integration": "vllm-canary",
 }
 
-# Two-stage PR suites (plus cpu-only). `run-perf-eval` and `run-full-ci` share
-# `_FULL_TPU`; `pr+full` also sets `NIGHTLY=1` via `Suite.nightly`.
+# Two-stage PR suites (plus cpu-only). Composable extras pick along two
+# orthogonal axes:
+# - Functional depth: default PR tests vs `functional` (`NIGHTLY=1`, diff-aware off).
+# - Perf/eval depth: none vs `perf-eval` (light) vs `perf-full` (light + heavy).
+# `all` enables both `functional` and `perf-full`.
 _PR_SUITES: dict[str, Suite] = {
     "cpu-only": Suite(
         "pr+cpu-only",
@@ -628,18 +637,62 @@ _PR_SUITES: dict[str, Suite] = {
         "PR: TPU waits for the CPU checks and the test wheels",
         stages=(_CPU_STAGE, _DEFAULT_TPU),
     ),
-    "pr+perf": Suite(
-        "pr+perf-eval",
-        "PR: TPU and perf/eval wait for the CPU checks and the test wheels",
-        stages=(_CPU_STAGE, _FULL_TPU),
-    ),
-    "pr+full": Suite(
-        "pr+nightly-suite",
-        "PR: full nightly suite waits for the CPU checks and the test wheels",
-        stages=(_CPU_STAGE, _FULL_TPU),
+    "pr+functional": Suite(
+        "pr+functional",
+        "PR: nightly functional TPU suite (no perf) waits for the CPU checks "
+        "and the test wheels",
+        stages=(_CPU_STAGE, _DEFAULT_TPU),
         nightly=True,
     ),
+    "pr+perf-eval": Suite(
+        "pr+perf-eval",
+        "PR: TPU and light perf/eval wait for the CPU checks and the test wheels",
+        stages=(_CPU_STAGE, _FULL_TPU),
+        heavy_perf=False,
+    ),
+    "pr+perf-full": Suite(
+        "pr+perf-full",
+        "PR: TPU and full perf/eval wait for the CPU checks and the test wheels",
+        stages=(_CPU_STAGE, _FULL_TPU),
+        heavy_perf=True,
+    ),
+    "pr+functional+perf-eval": Suite(
+        "pr+functional+perf-eval",
+        "PR: nightly functional TPU suite and light perf/eval wait for the "
+        "CPU checks and the test wheels",
+        stages=(_CPU_STAGE, _FULL_TPU),
+        nightly=True,
+        heavy_perf=False,
+    ),
+    "pr+all": Suite(
+        "pr+all",
+        "PR: full nightly functional and perf/eval suite waits for the CPU "
+        "checks and the test wheels",
+        stages=(_CPU_STAGE, _FULL_TPU),
+        nightly=True,
+        heavy_perf=True,
+    ),
 }
+
+
+def _pr_suite_for_extras(extras: Collection[str]) -> Suite:
+    """Resolve the PR-like `Suite` from the union of requested extras."""
+    want_all = "all" in extras
+    want_functional = want_all or "functional" in extras
+    want_heavy_perf = want_all or "perf-full" in extras
+    want_perf = want_heavy_perf or "perf-eval" in extras
+
+    if want_functional and want_heavy_perf:
+        return _PR_SUITES["pr+all"]
+    if want_functional and want_perf:
+        return _PR_SUITES["pr+functional+perf-eval"]
+    if want_functional:
+        return _PR_SUITES["pr+functional"]
+    if want_heavy_perf:
+        return _PR_SUITES["pr+perf-full"]
+    if want_perf:
+        return _PR_SUITES["pr+perf-eval"]
+    return _PR_SUITES["pr"]
 
 
 def choose_suite(ctx: BuildContext) -> Suite:
@@ -658,11 +711,7 @@ def choose_suite(ctx: BuildContext) -> Suite:
     if ctx.pipeline_profile and ctx.pipeline_profile.default_suite:
         return SUITES[ctx.pipeline_profile.default_suite]
     if ctx.is_pr_like:
-        if "nightly-suite" in ctx.extras:
-            return _PR_SUITES["pr+full"]
-        if "perf-eval" in ctx.extras:
-            return _PR_SUITES["pr+perf"]
-        return _PR_SUITES["pr"]
+        return _pr_suite_for_extras(ctx.extras)
     return SUITES["full"] if ctx.nightly_env or ctx.is_release else SUITES["default"]
 
 
@@ -676,7 +725,7 @@ def runs_wheel_smoke_test(ctx: BuildContext, suite: Suite) -> bool:
         return False  # no TPU lanes: the build holds no chip
     if "promote" in lanes:
         return True  # pipeline_promote.yml waits for it before the vLLM pin moves
-    # release/ci_gate.py takes a nightly-suite build of any branch. A release
+    # release/ci_gate.py takes a full nightly (`all`) build of any branch. A release
     # branch's merge queue is one (BuildContext.extras).
     if ctx.nightly_env or suite.nightly:
         return True
@@ -906,10 +955,24 @@ def read_pinned_vllm_commit(repo_root: pathlib.Path = _REPO_ROOT) -> str:
     return parse_pinned_vllm_commit(pyproject_text)
 
 
+def _validate_merge_extras(parts: Sequence[str]) -> None:
+    """Validate the resolved `/ci merge` extras tuple."""
+    if bad := [p for p in parts if p not in _VALID_MERGE_EXTRAS]:
+        raise ValueError(f"unknown extra {bad[0]!r}")
+    if "precheck-only" in parts and len(parts) > 1:
+        raise ValueError("precheck-only cannot be combined with other extras")
+
+
 def parse_merge_queue_comments_page(
-    items: object, *, head_sha: str = ""
+    items: object, *, head_sha: str = "", validate: bool = True
 ) -> tuple[bool, tuple[str, ...], str]:
-    """Extract the last valid `/ci merge` bot marker from a comments page."""
+    """Extract the last valid `/ci merge` bot marker from a comments page.
+
+    Stale markers (missing actor/SHA or bound to an older `head_sha`) and
+    earlier markers superseded by a later comment are ignored before
+    validating `_VALID_MERGE_EXTRAS`, so retired extra names in old PR
+    comments never permanently wedge the merge queue.
+    """
     if not isinstance(items, list):
         raise ValueError("unexpected GitHub comments payload")
     found, latest_extras, latest_actor = False, (), ""
@@ -929,10 +992,6 @@ def parse_merge_queue_comments_page(
         c_sha = sha_m.group(1) if sha_m else ""
         for match in _CI_MERGE_MARKER_RE.finditer(body):
             parts = tuple(p.strip() for p in match.group(1).split(",") if p.strip())
-            if bad := [p for p in parts if p not in _VALID_MERGE_EXTRAS]:
-                raise ValueError(f"unknown extra {bad[0]!r}")
-            if "precheck-only" in parts and len(parts) > 1:
-                raise ValueError("precheck-only cannot be combined with other extras")
             if parts and (not c_actor or not c_sha or (head_sha and c_sha != head_sha)):
                 continue
             found, latest_extras, latest_actor = (
@@ -940,6 +999,8 @@ def parse_merge_queue_comments_page(
                 parts,
                 (c_actor if parts else ""),
             )
+    if validate and found:
+        _validate_merge_extras(latest_extras)
     return found, latest_extras, latest_actor
 
 
@@ -1246,7 +1307,7 @@ def _merge_queue_pr_extras(
         try:
             items = json.loads(raw)
             found, p_extras, p_actor = parse_merge_queue_comments_page(
-                items, head_sha=head_sha or ""
+                items, head_sha=head_sha or "", validate=False
             )
         except ValueError as exc:
             return (), "", (" ".join(str(exc).split()) or "invalid JSON")
@@ -1256,6 +1317,10 @@ def _merge_queue_pr_extras(
             break
     else:
         return (), "", "comment history exceeds 5000 comments"
+    try:
+        _validate_merge_extras(latest_extras)
+    except ValueError as exc:
+        return (), "", (" ".join(str(exc).split()) or "invalid extras")
     return latest_extras, latest_actor, None
 
 
@@ -2011,17 +2076,19 @@ def run_bootstrap(
     suite = choose_suite(ctx)
     nightly = ctx.nightly_env or suite.nightly
     # The suite decides the heavy perf steps, else they follow NIGHTLY. There
-    # is no build-level input: CI_SUITE=performance is the way to ask for heavy
-    # perf without NIGHTLY=1.
+    # is no build-level input: CI_SUITE=performance (whole-tree) or the
+    # `perf-full` extra (`pr+perf-full`) asks for heavy perf without NIGHTLY=1,
+    # while `all` (`pr+all`) runs both NIGHTLY=1 and heavy perf.
     heavy_perf = nightly if suite.heavy_perf is None else suite.heavy_perf
     # A build tied to a PR (a push, `/ci run`, `/ci precheck` or a merge-queue
     # build) fails fast: its first failure already answers whether the change
     # is OK. Other builds report every failure:
     # - a build not tied to a PR (post-merge, scheduled, release, canary);
-    # - a nightly-suite build, PR-tied or not: it is asked for to see every
-    #   nightly failure, `main`'s nightly often fails on its own, and the
-    #   nightly model and feature steps (upload_models_and_features.sh) are
-    #   uploaded at run time without fail-fast anyway;
+    # - a NIGHTLY=1 build (`functional` / `all` / `run-full-ci`), PR-tied or
+    #   not: it is asked for to see every nightly failure, `main`'s nightly
+    #   often fails on its own, and the nightly model and feature steps
+    #   (upload_models_and_features.sh) are uploaded at run time without
+    #   fail-fast anyway;
     # - a build that names a TPU generation extra: v6e steps do not pass yet and
     #   are not soft_fail, so failing fast would cancel the v7x steps too.
     fail_fast = (
