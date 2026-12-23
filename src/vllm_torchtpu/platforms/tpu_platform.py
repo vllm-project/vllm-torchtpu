@@ -60,7 +60,8 @@ from vllm_torchtpu.platforms.pcp_validation import (
     PcpStaticSupportValidator,
     effective_step_token_budget,
     interleaved_max_local_tokens,
-    is_interleaved_pcp_manager_enabled,
+    is_interleaved_pcp_enabled,
+    pcp_max_local_tokens,
     pcp_rank0_token_count,
     pcp_streaming_local_token_multiple,
 )
@@ -783,6 +784,7 @@ class TpuPlatform(Platform):
     ray_device_key: str = "TPU"
     dist_backend: str = "tpu_dist"
     device_control_env_var: str = "TPU_VISIBLE_CHIPS"
+    ray_noset_device_env_vars: list[str] = ["RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"]
     simple_compile_backend: str = "tpu"
     _is_hybrid: bool = False
 
@@ -833,7 +835,6 @@ class TpuPlatform(Platform):
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
-        "USE_TPU_PCP_MANAGER",
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
         "TPU_RAIDEN_DATA_NICS",
@@ -1205,6 +1206,9 @@ class TpuPlatform(Platform):
         # A malformed tpu_compile section fails here, where the config is first
         # known, not in each worker that arms the options.
         compile_options.get(vllm_config)
+        from vllm_torchtpu.executors import ray_rendezvous
+
+        ray_rendezvous.validate(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "
@@ -1216,6 +1220,11 @@ class TpuPlatform(Platform):
                 "TPU_MOE_TOPK_WEIGHTS_FLOAT32 is no longer supported. Unset it "
                 "and pass --additional-config "
                 "'{\"tpu_moe_topk_weights_float32\": true}' instead."
+            )
+        if "USE_TPU_PCP_MANAGER" in os.environ:
+            raise ValueError(
+                "USE_TPU_PCP_MANAGER has been removed; PcpManager is now always "
+                "used when --prefill-context-parallel-size > 1. Unset it."
             )
         if envs.TPU_USE_ROUTING_MOE and envs.USE_MOE_FUSED_EP_KERNEL:
             raise ValueError(
@@ -1416,7 +1425,7 @@ class TpuPlatform(Platform):
                     + scheduler_config.max_num_seqs,
                 )
             max_token_size = budget
-            if is_interleaved_pcp_manager_enabled(vllm_config):
+            if is_interleaved_pcp_enabled(vllm_config):
                 max_token_size = max(
                     max_token_size, pcp_streaming_local_token_multiple()
                 )
@@ -2271,7 +2280,8 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
     The runner deals a step's tokens to ranks in chunks of
     cp_kv_cache_interleave_size, round-robin from rank 0
     (pcp_local_token_counts), so rank 0 holds the most rows and is the one
-    that must fit.
+    that must fit. Sparse MLA (HeadTail) PCP also replicates decodes and is
+    bounded by ``pcp_max_local_tokens``.
 
     Raises:
         ValueError: if a step of the full budget could put more rows on one
@@ -2285,9 +2295,9 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
     pc = vllm_config.parallel_config
     pcp = max(1, int(pc.prefill_context_parallel_size))
     interleave = max(1, int(pc.cp_kv_cache_interleave_size)) if pcp > 1 else 1
-    interleaved_manager = is_interleaved_pcp_manager_enabled(vllm_config)
+    interleaved_pcp = is_interleaved_pcp_enabled(vllm_config)
     budget_flag, budget = effective_step_token_budget(sc)
-    if interleaved_manager:
+    if interleaved_pcp:
         multiple = pcp_streaming_local_token_multiple()
         compile_sizes = [s for s in compile_sizes if s % multiple == 0]
         min_compile_size = interleaved_max_local_tokens(budget, pcp, interleave)
@@ -2298,6 +2308,25 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
                 f"add a {min_compile_size} bucket to "
                 "--compilation-config compile_sizes."
             )
+    elif (
+        pcp > 1
+        and vllm_config.model_config is not None
+        and vllm_config.model_config.use_mla
+    ):
+        max_num_seqs = int(sc.max_num_seqs)
+        min_compile_size = pcp_max_local_tokens(budget, max_num_seqs, pcp)
+        largest = max(compile_sizes)
+        limit = max(largest, (largest - 3 * max_num_seqs) * pcp)
+        if budget <= limit:
+            return
+        raise ValueError(
+            f"{budget_flag} ({budget}) exceeds the largest step that fits "
+            f"compile_sizes (largest entry {largest}, {pcp} prefill context "
+            f"parallel ranks, max_num_seqs {max_num_seqs}: {limit} tokens), so "
+            f"a step could have no compiled size to pad to. Set {budget_flag} "
+            f"to at most {limit}, or add a compile size of at least "
+            f"{min_compile_size}."
+        )
     else:
         min_compile_size = pcp_rank0_token_count(budget, pcp, interleave)
     cycle = pcp * interleave

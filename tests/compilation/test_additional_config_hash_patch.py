@@ -33,6 +33,7 @@ from vllm_torchtpu.additional_config_flags import (
 )
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.distributed import tpu_multiport_dp
+from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.runner.utils import (
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
     HELPER_COMPILE_CACHE_KEY,
@@ -237,6 +238,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
         tpu_multiport_dp.SECTION,
+        ray_rendezvous.SECTION,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
@@ -286,6 +288,23 @@ def test_paw_connector_warmth_setting_reuses_compile_cache(patched_compile_facto
 def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_factors):
     baseline = patched_compile_factors(_StubVllmConfig())
     assert patched_compile_factors(_StubVllmConfig({SAMPLING_KEY: "all"})) == baseline
+
+
+def test_ray_rendezvous_setting_reuses_compile_cache(patched_compile_factors):
+    baseline = patched_compile_factors(_StubVllmConfig())
+    assert (
+        patched_compile_factors(
+            _StubVllmConfig(
+                {
+                    ray_rendezvous.SECTION: {
+                        "master_addr": "10.0.0.9",
+                        "master_port": 12345,
+                    }
+                }
+            )
+        )
+        == baseline
+    )
 
 
 def test_tpu_num_chips_setting_reuses_compile_cache(patched_compile_factors):

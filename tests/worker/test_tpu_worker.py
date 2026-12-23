@@ -478,6 +478,27 @@ def test_init_device_keeps_the_chip_the_spawn_named_for_an_ep_dp_worker(monkeypa
     assert os.environ["TPU_VISIBLE_DEVICES"] == "5"
 
 
+def test_init_device_preserves_ray_subhost_tpu_visible_chips(monkeypatch):
+    """A sub-host Ray worker (dp_size=1, TP=2 on an 8-chip node) keeps the
+    executor-assigned TPU_VISIBLE_CHIPS even though LOCAL_RANK starts at 0."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_CHIP_0_ON_TRAY_1_ORDER
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "5")
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "5")
+    pc = ParallelConfig(tensor_parallel_size=2, numa_bind=False)
+
+    _init_device(pc, rank=1, local_rank=1)
+
+    assert os.environ["LOCAL_RANK"] == "1"
+    assert os.environ["LOCAL_WORLD_SIZE"] == "8"
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "5"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "5"
+
+
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
     monkeypatch.setenv("WORLD_SIZE", "8")
 
@@ -1279,6 +1300,33 @@ def test_out_of_memory_error_shows_the_draft_probs_reserve(monkeypatch):
     assert "by 1.0GiB" in message
     assert 'draft_sample_method="greedy"' in message
     assert "or lowering --max-num-seqs" in message
+
+
+def test_pcp_streaming_reserve_is_subtracted_logged_and_shown_on_oom(monkeypatch):
+    """The interleaved PCP streaming reserve reduces available HBM and is logged."""
+    from tests.utils.logging import captured_report
+
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+
+    def mk(gb, routed=0):
+        return utils.HbmReserves(0, 0, 0, routed, pcp_streaming=gb * utils.GBYTES)
+
+    worker.model_runner.post_profile_hbm_reserves.return_value = mk(1)
+    with captured_report() as logs:
+        assert worker.determine_available_memory() == 6 * utils.GBYTES
+    assert any("pcp_streaming_hbm_reserve_gb=1.0GiB" in msg for msg in logs)
+
+    worker.model_runner.post_profile_hbm_reserves.return_value = mk(8)
+    with pytest.raises(ValueError, match="pcp_streaming_hbm_reserve_gb=8.0GiB") as err:
+        worker.determine_available_memory()
+    assert "--max-num-batched-tokens" in str(err.value)
+
+    worker.model_runner.post_profile_hbm_reserves.return_value = mk(8, utils.GBYTES)
+    with pytest.raises(ValueError) as both_err:
+        worker.determine_available_memory()
+    assert str(both_err.value).count("--max-num-batched-tokens or --max-num-seqs") == 1
 
 
 def test_shutdown_stops_the_routed_experts_connector():
