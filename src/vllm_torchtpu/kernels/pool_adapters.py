@@ -527,9 +527,9 @@ def _copy_blocks_max_smem_pairs(num_arrays: int) -> int:
         if "Unsupported TPU device kind" not in str(exc):
             raise
         logger.warning_once(
-            "No TPU device present (%s); falling back to %d-byte SMEM "
+            "TPU info unavailable (%s); falling back to %d-byte SMEM "
             "capacity for copy_blocks chunking.",
-            exc,
+            str(exc),
             _DEFAULT_SMEM_CAPACITY_BYTES,
         )
         smem_bytes = _DEFAULT_SMEM_CAPACITY_BYTES

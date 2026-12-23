@@ -254,7 +254,7 @@ def test_large_copy_chunks_pairs_in_order(
         # Verify per-chunk and tail `in_pool` slicing offsets using a
         # non-uniform mask where chunk 0, chunk 1, and tail differ.
         mask = jnp.array(
-            [True, False, True, True, False, True, False, False, True, False][
+            [True, False, True, True, False, True, False, False, False, False][
                 :num_pairs
             ]
         )
@@ -314,6 +314,16 @@ def test_copy_blocks_max_smem_pairs_scales_with_chip_smem():
     ):
         assert pool_adapters._copy_blocks_max_smem_pairs(2) == 65_536
         assert pool_adapters._copy_blocks_max_smem_pairs(3) == 32_768
+
+    with (
+        patch.object(
+            pool_adapters.pltpu,
+            "get_tpu_info",
+            side_effect=ValueError("bad chip"),
+        ),
+        pytest.raises(ValueError, match="bad chip"),
+    ):
+        pool_adapters._copy_blocks_max_smem_pairs(2)
 
     with (
         patch.object(
