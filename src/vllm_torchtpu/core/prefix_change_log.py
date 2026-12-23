@@ -11,37 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Prefix-cache change log for PrefixAwareScheduler's cross-step memo.
+"""Prefix-cache epoch and change log for PrefixAwareScheduler's memo.
 
-Layered on top of the same-step prefix-hit patch in ``vllm_torchtpu/__init__``
-(which owns ``_tpu_unwritten_block_ids`` and clears it in
-``KVCacheManager.new_step_starts``) and kept out of that file on purpose:
-``vllm_torchtpu/__init__.py`` also defines a patched
-VocabParallelEmbedding.forward that Dynamo traces, so editing it would change
-vLLM's traced-file code hash and force a full recompile.
-
-The patch registry installs both wrapper layers, ``install_epoch`` and then
-``install``, right after the same-step patch. They leave a block pool alone
-until a scheduler that memoises lookups opts the pool in, so an engine that
-runs no such scheduler keeps the same-step patch's behaviour and its block
-pool gains none of these attributes.
-
-``enable_epoch(pool)`` starts ``pool._tpu_prefix_cache_epoch``, which then
-moves on every prefix-cache mutation.
-
-Once ``enable(pool)`` has run, every event that can change the answer of
-``BlockPool.get_cached_block(h, groups)`` appends ``(epoch, h)`` to
-``pool._tpu_prefix_change_log`` (``h`` = group-less block hash):
-
-* a key inserted (all keys of the block are logged: the block joining the
-  unwritten set flips the answer of every key whose first block it is);
-* a key removed (eviction / re-pointing);
-* the unwritten set cleared at ``KVCacheManager.new_step_starts`` (the epoch
-  moves by one and the plugin wrapper clears; we log the affected keys with
-  that epoch just before);
-* ``reset_prefix_cache`` drops the log and raises the log base epoch.
-
-``disable(pool)`` drops the log and stops it.
+Two patch-registry wrapper layers on top of the same-step prefix-hit patch
+(``install_epoch``, then ``install``). They act only on a block pool that
+``enable_epoch`` and ``enable`` opted in: its epoch then moves on every
+prefix-cache mutation, and every event that can change a
+``BlockPool.get_cached_block`` answer appends ``(epoch, block hash)`` to its
+log. Kept out of ``vllm_torchtpu/__init__.py``, whose code hash Dynamo
+traces.
 """
 
 import functools
@@ -91,16 +69,9 @@ def _bump_epoch(d) -> None:
 
 
 def install_epoch() -> Literal[False] | None:
-    """Count prefix-cache mutations in ``pool._tpu_prefix_cache_epoch``.
-
-    The epoch of a pool that ``enable_epoch`` opted in moves on every event
-    that can change a prefix-cache lookup: a hash inserted, hashes evicted, a
-    prefix-cache reset, and the unwritten set cleared at the start of a step.
-    A registry patch (engine core) after the plugin's same-step prefix-hit
-    patch; idempotent. Returns False, leaving the registry entry eligible for
-    a later stage, while that patch is missing: this ``new_step_starts`` must
-    wrap that patch's, so that the epoch moves before the unwritten set is
-    cleared.
+    """Wraps BlockPool/KVCacheManager to move the epoch of opted-in pools on
+    every prefix-cache mutation. Returns False until the same-step patch, which
+    it must wrap, is in place.
     """
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -173,11 +144,10 @@ def installed() -> bool:
 
 
 def install() -> Literal[False] | None:
-    """Wrap BlockPool/KVCacheManager to keep the change log of pools that
-    ``enable`` opted in. A registry patch (engine core) after the plugin's
-    same-step prefix-hit patch and ``install_epoch``; idempotent. Returns
-    False, leaving the registry entry eligible for a later stage, while either
-    is missing."""
+    """Wraps BlockPool/KVCacheManager to keep the change log of opted-in
+    pools. Returns False until the same-step patch and ``install_epoch`` are in
+    place.
+    """
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
@@ -252,11 +222,8 @@ def install() -> Literal[False] | None:
 
 
 def enable_epoch(pool) -> bool:
-    """Start counting prefix-cache mutations on ``pool``.
-
-    Returns False, leaving the pool alone, when ``install_epoch`` has not run
-    in this process: without the counters a memo would be reused after the
-    cache changed.
+    """Starts counting prefix-cache mutations on ``pool``; False, leaving it
+    alone, when ``install_epoch`` has not run.
     """
     if not epoch_installed():
         return False
@@ -265,10 +232,8 @@ def enable_epoch(pool) -> bool:
 
 
 def enable(pool) -> bool:
-    """Start the change log on ``pool``, whose epoch must be counting.
-
-    Returns False, leaving the pool alone, when ``enable_epoch`` has not run
-    on it or ``install`` has not run in this process.
+    """Starts the change log on ``pool``; False, leaving it alone, unless its
+    epoch counts and ``install`` has run.
     """
     d = pool.__dict__
     if EPOCH not in d or not installed():
@@ -308,11 +273,9 @@ def unchanged_since(pool, probes, epoch: int) -> bool:
 
 
 def record_probes(pool, fn, *args):
-    """Run ``fn(*args)`` while recording every hash passed to
-    ``pool.get_cached_block``; returns ``(result, frozenset(hashes))``.
-
-    Uses a temporary instance attribute, so the class-level lookup path pays
-    nothing when no memo computation is in flight."""
+    """Runs ``fn(*args)`` and returns ``(result, frozenset of the hashes passed
+    to pool.get_cached_block)``.
+    """
     inner = pool.get_cached_block
     rec = []
 

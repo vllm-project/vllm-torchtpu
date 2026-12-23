@@ -11,32 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Prefix-aware admission scheduler for prefix-caching workloads.
+"""Prefix-aware admission scheduler.
 
-Standard vLLM admits ready requests in FCFS order, which is oblivious to
-whether a request's prompt prefix is already cached in HBM. In multi-turn
-agentic workloads, admitting a long uncached prompt at queue[0] blocks ready
-follow-up requests whose prefixes are already cached, and under high HBM
-utilization can evict those cached prefixes before they are reused.
-
-PrefixAwareScheduler inspects the ready queue within a lookahead window and
-prioritizes requests with the fewest uncached prompt tokens. It modifies only
-the admission ordering; memory management, eviction, and preemption policies
-remain untouched.
-
-On a prefill/decode-disaggregated decode leg (``kv_role`` ``kv_consumer``)
-it also runs decoding requests ahead of partial prefills, promotes the
-warmest request of both waiting queues (``kv_holding_waiting`` and
-``waiting``), memoises ``find_longest_cache_hit`` across steps, ships long
-prompts to the workers as packed int32 and logs per-minute admission
-telemetry. Every other engine (no KV transfer, a KV
-producer, or ``kv_both``) keeps the warmest-first admission alone.
-
-Enable with:
-    --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
-
-Do not name it on a pipeline-parallel (PP > 1) leg: the platform then keeps
-the configured class and turns pipeline chunk sizing off.
+Promotes the waiting request with the fewest uncached prompt tokens within a
+lookahead window. On a decode leg (``kv_role`` ``kv_consumer``) it also runs
+decoders ahead of partial prefills, promotes in both waiting queues, memoises
+prefix-cache lookups across steps, packs long prompt ids and logs telemetry;
+see docs/user_guide/disaggregated_serving.md. Enable with ``--scheduler-cls
+vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``; not on a
+pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing off.
 """
 
 import time
@@ -112,9 +95,8 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._paw_prompt_tokens = 0
         self._paw_scoring_broken = False
         kv_transfer_config = self.vllm_config.kv_transfer_config
-        # The decode-leg levers were measured on the decode legs of
-        # prefill/decode disaggregation only. kv_both (an offloading connector
-        # on an aggregated engine) is also a producer and keeps the admission.
+        # The decode-leg levers run only on a KV consumer; kv_both is also a
+        # producer and keeps the admission alone.
         self._is_kv_consumer = (
             kv_transfer_config is not None
             and kv_transfer_config.is_kv_consumer
@@ -132,31 +114,16 @@ class PrefixAwareScheduler(AsyncScheduler):
             self._memo_xstep,
         )
 
-    # ------------------------------------------------------------------
-    # Cross-step memo of find_longest_cache_hit.
-    #
-    # Within one prefix-cache epoch a memoised result is reused as is. Any
-    # prefix-cache mutation (a hash insert, an eviction, a step start with
-    # unwritten blocks) moves the epoch, which happens on almost every step,
-    # so reuse across epochs needs the change log.
-    #
-    # find_longest_cache_hit(hashes, max_len) is a deterministic function of
-    # the answers BlockPool.get_cached_block(h, groups) gives for the hashes it
-    # probes. With the memo on, core/prefix_change_log.py records the probed
-    # hashes during the computation and logs every hash whose answer can
-    # change (insert, removal, unwritten-flag flip, reset) on top of the
-    # same-step patch. A memo is reused iff none of its probed hashes was
-    # logged after its epoch, so the reused result equals a fresh lookup
-    # exactly. The first _MEMO_VERIFY_REUSES cross-step reuses are re-checked
-    # against a fresh lookup; any mismatch disables the cross-step memo.
-    # ------------------------------------------------------------------
+    # Cross-step memo of find_longest_cache_hit: a result is reused only while
+    # none of the hashes it probed was logged after its epoch, so it equals a
+    # fresh lookup; the first _MEMO_VERIFY_REUSES reuses are re-checked.
     _MEMO_LOG_CAP = 65536
     _MEMO_VERIFY_REUSES = 64
 
     def _enable_memo_xstep(self) -> None:
-        """Memoises lookups on this scheduler's block pool: starts its
-        prefix-cache epoch (the same-step memo) and its change log (the
-        cross-step memo), which the patch registry's wrappers keep."""
+        """Opts this scheduler's block pool into the prefix-cache epoch and
+        change log, unless a KV cache manager reads another pool.
+        """
         self._memo_xstep = False
         self._memo_hits = 0
         self._memo_computes = 0
@@ -276,12 +243,8 @@ class PrefixAwareScheduler(AsyncScheduler):
             # Off a decode leg: the warmest-first admission alone.
             self._promote_warmest(self.kv_holding_waiting or self.waiting)
             return super().schedule(throttle_prefills)
-        # Decoders first: vLLM schedules ``running`` in list order and a
-        # partial prefill takes min(remaining, budget), so a prefill ahead of
-        # a decoder can leave it no tokens. Stably move every decoding request
-        # ahead of every prefilling one. vLLM's FCFS preemption takes
-        # running[-1], so under KV pressure a request still prefilling here
-        # is preempted before any decoder.
+        # Decoders first (stable): a prefill ahead of a decoder can take the
+        # step's token budget, and FCFS preemption then takes a prefill first.
         decoding = [r for r in self.running if _is_decoding(r)]
         prefilling = [r for r in self.running if not _is_decoding(r)]
         if prefilling and decoding:
@@ -292,8 +255,8 @@ class PrefixAwareScheduler(AsyncScheduler):
         if getattr(self, "_memo_xstep", False):
             self._memo_trim_log()
         try:
-            # vLLM's Scheduler walks the waiting queues without a selection
-            # hook, so the warmest-first promotion runs here, once per step.
+            # Warmest-first promotion, once per step, before vLLM's waiting
+            # scan (vLLM's own reorder runs only with cache_aware_window set).
             self._select_waiting_queue_for_scheduling()
             out = super().schedule(throttle_prefills)
             if out.scheduled_new_reqs:
@@ -329,13 +292,9 @@ class PrefixAwareScheduler(AsyncScheduler):
             self._step_wait_event = None
 
     def _waiting_loop_stop_reason(self, out, waiting_at_start: int) -> str:
-        """Names what ended vLLM's waiting loop on this step.
-
-        ``align0``: the Mamba block-aligned split of the request at the head
-        came out 0 tokens, which ends vLLM's scan. Otherwise ``idle`` (nothing
-        was waiting), ``preempted`` (the loop did not run), ``max_running``,
-        ``budget`` (no token budget left), ``drained`` (every waiting request
-        was admitted or skipped) or ``other``.
+        """Names what ended vLLM's waiting loop on this step: ``align0`` (a
+        zero Mamba-aligned chunk), ``idle``, ``preempted``, ``max_running``,
+        ``budget``, ``drained`` or ``other``.
         """
         event = getattr(self, "_step_wait_event", None)
         if event is not None:
@@ -355,11 +314,7 @@ class PrefixAwareScheduler(AsyncScheduler):
         return "other"
 
     def _has_undeferred_waiting(self) -> bool:
-        """Whether a waiting queue holds a request vLLM has not deferred.
-
-        The scan puts a skipped request back into its queue and keeps it in
-        ``deferred_waiting`` until it is scheduled.
-        """
+        """Whether a waiting queue holds a request vLLM has not deferred."""
         return any(
             r not in self.deferred_waiting
             for queue in (self.waiting, self.kv_holding_waiting, self.async_kv_waiting)
@@ -367,11 +322,8 @@ class PrefixAwareScheduler(AsyncScheduler):
         )
 
     def _record_step_telemetry(self, out, waiting_at_start: int, stop: str) -> None:
-        """Accumulates the per-minute step counters of the telemetry line.
-
-        A small step counts only when requests are still waiting after it, so
-        a step that admitted every waiting request with a short chunk is not
-        one.
+        """Accumulates the per-minute step counters; a small step counts only
+        when a request still waits after it.
         """
         tm: dict[str, Any] | None = getattr(self, "_tm", None)
         if tm is None:
@@ -475,17 +427,8 @@ class PrefixAwareScheduler(AsyncScheduler):
     def _get_local_prefix_cache_hit(
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple["KVCacheBlocks", int, int, bool]:
-        """Serves the admission lookup from a still-exact memo.
-
-        Without divergent hybrid hits, vLLM 0.34's
-        ``Scheduler._get_local_prefix_cache_hit`` returns
-        ``KVCacheManager.get_computed_blocks`` and ``False``. For a memoised
-        ``find_longest_cache_hit`` result the memo branch returns what that
-        method returns: the same blocks (fresh lists), hit length and
-        shared-prefix boundary. It only skips the lookup. That method records
-        no prefix-cache stats (the scheduler records them at admission), and
-        requests whose ``full`` KV-event report mode makes it emit events go
-        to it.
+        """Serves vLLM's admission lookup from a still-exact memo, returning what
+        ``KVCacheManager.get_computed_blocks`` would; otherwise asks vLLM.
         """
         connector = getattr(self, "connector", None)
         if connector is None or not connector.supports_divergent_local_hybrid_hits:
@@ -535,12 +478,8 @@ class PrefixAwareScheduler(AsyncScheduler):
         return (tier, cold_tokens, request.arrival_time), warmth
 
     def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
-        """Promotes the warmest request of each waiting queue to its head.
-
-        vLLM's scan drains ``kv_holding_waiting`` (requests holding KV blocks,
-        such as async loads) before ``waiting`` on every step, so ``waiting``
-        is promoted even while ``kv_holding_waiting`` is not empty. Returns
-        the queue the scan reads first.
+        """Promotes the warmest request of ``kv_holding_waiting`` and of
+        ``waiting``; returns the queue vLLM's scan reads first.
         """
         if self.kv_holding_waiting:
             self._promote_warmest(self.kv_holding_waiting)
