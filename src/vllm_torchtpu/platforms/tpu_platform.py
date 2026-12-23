@@ -1255,7 +1255,10 @@ class TpuPlatform(Platform):
         get_raiden_sync_config(vllm_config)
         # Before the activation patches: some install only for the features
         # the served model directory turns on.
+        from vllm_torchtpu import tpu_info
+
         model_features.configure(vllm_config)
+        tpu_info.configure_num_chips(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,
