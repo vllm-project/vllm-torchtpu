@@ -1043,6 +1043,26 @@ def mesh_ring_tables(mesh, token_ranks=None):
     return stage_ring_tables([attributes[d.id] for d in devices], token_ranks)
 
 
+def stage_core_index(devices):
+    """Each rank's core on one host's 2x2 chips (8 cores) as ``core + 2 * x +
+    4 * y`` in host coordinates. ``devices``: as in ``stage_ring_tables``."""
+    devices = list(devices)
+    xs = sorted({d.coords[0] for d in devices})
+    ys = sorted({d.coords[1] for d in devices})
+    index = tuple(d.core_on_chip + 2 * xs.index(d.coords[0]) + 4 * ys.index(d.coords[1]) for d in devices)
+    if sorted(index) != list(range(8)):
+        raise ValueError("a stage's core index needs one host's 2x2 chips with two cores each")
+    return index
+
+
+def mesh_core_index(mesh):
+    """``stage_core_index`` of a pipeline stage's mesh (see ``mesh_ring_tables``)."""
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    attributes = {a.id: a for a in tpu_distributed.global_device_attributes()}
+    return stage_core_index([attributes[d.id] for d in mesh.devices.flat])
+
+
 def check_mesh(mesh, what):
     """The ranks of a flat ``k3_sp`` mesh: the slice (32) or a stage (8)."""
     if mesh.size not in (8, 32) or tuple(mesh.axis_names) != ("k3_sp",):
@@ -8028,7 +8048,278 @@ def dense_down(middle, w, *, tile_rows=DENSE_DOWN_TILE_ROWS, block_cols=DENSE_DO
     )(middle, w)
 
 
-def make_dense_ffn_sp(mesh, *, seq_len, collective_id=55):
+# The dense down's F32 reduce-scatter. At the 8192 window, over a stage mesh
+# whose ranks number the host's cores by their bits in some order, XLA
+# reduce-scatters in three pairwise exchanges: a chip's two cores, then the two
+# chips along x, then along y for the first half of every rank's rows, and
+# along y before x for the second half (four colours, one row quarter each;
+# deviceless tpu7x SparseCore dumps, libtpu 0.0.50; recheck after a compiler
+# upgrade or a SparseCore offload threshold change). Every element is the sum
+# of that tree of two-term adds, which ``dense_down_scattered`` replays under
+# the products. Other mesh orders get a single ring, in another order.
+DENSE_SCATTER_WINDOWS = frozenset({8192})
+DENSE_SCATTER_TILES = 16  # each column block's units: the 8 ranks' two row halves
+DENSE_SCATTER_STEPS = 14  # each column block's adds: 8 chip, 4 first-axis, 2 last-axis
+
+
+def xla_scatter_tree(cores):
+    """Whether XLA's F32 reduce-scatter over a stage mesh at ``cores``
+    (``stage_core_index``) sums in the tree ``dense_down_scattered`` replays:
+    when rank ``r``'s core is ``r``'s bits in some order."""
+    bits = [cores[1], cores[2], cores[4]]
+    return sorted(bits) == [1, 2, 4] and all(
+        cores[r] == sum(b for i, b in enumerate(bits) if r >> i & 1) for r in range(8))
+
+
+def _dense_down_scatter_kernel(table, x, w, out, partials, landing, lhs, weights, staged, own, received, acc,
+                               lhs_sems, weight_sems, staged_sems, load_sems, acc_sems, recv_sems, done, *,
+                               axis_name, tile_rows, block_cols):
+    """``out`` = this rank's rows of the sum over ranks of ``x @ w`` (F32),
+    each element summed in XLA's tree (see DENSE_SCATTER_WINDOWS). ``table``:
+    each rank's core index (``c + 2x + 4y``), then each core's rank.
+
+    A unit is one rank's row half (``tile_rows`` rows) in one column block,
+    named by its owner's core and its half. Each column block computes its 16
+    units, the 8 owned on the chip partner's side first, each sent to the chip
+    partner (``landing``) as it lands, the rest kept in ``partials``. During
+    the next block's products (after the last one, alone) each rank runs the
+    block's 14 adds, one a product: 8 chip sums (those it forwards first),
+    4 first-axis sums, 2 last-axis sums into ``out``. Each sum overwrites its
+    unit in ``partials`` or goes on to the partner that adds it next. A unit's
+    adds wait only for adds of an earlier level, which every rank runs first,
+    and every landing slot is used once a call."""
+    blocks = w.shape[1] // block_cols
+    shard = 2 * tile_rows
+    rank = lax.axis_index(axis_name)
+    core = table[rank]
+    me_c, me_x, me_y = core & 1, (core >> 1) & 1, core >> 2
+
+    def rank_at(c):
+        return table[8 + c]
+
+    peers = [rank_at(core ^ bit) for bit in (1, 2, 4)]
+    barrier = pltpu.get_barrier_semaphore()
+    for peer in peers:
+        pl.semaphore_signal(barrier, 1, device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
+    pl.semaphore_wait(barrier, len(peers))
+
+    def when(cond, fn):
+        if isinstance(cond, bool):
+            if cond:
+                fn()
+        else:
+            pl.when(cond)(fn)
+
+    def early_unit(k, owner_c):
+        """Unit ``k`` < 8 of the side ``owner_c``: first halves across x, second
+        halves across y (forwarded first), then those staying on this chip."""
+        half, flip, bit = (k >> 1) & 1, jnp.int32(k < 4), k & 1
+        x = jnp.where(half == 0, me_x ^ flip, bit)
+        y = jnp.where(half == 0, bit, me_y ^ flip)
+        return owner_c + 2 * x + 4 * y, half
+
+    def tile_unit(t):
+        return early_unit(t & 7, jnp.where(t < 8, 1 - me_c, me_c))
+
+    def step_unit(k):
+        """Add ``k``'s unit: chip sums, then the units this rank takes first-axis
+        sums of (the one forwarded across the last axis first), then its own."""
+        c, half = early_unit(k & 7, me_c)
+        late = me_c + 2 * (me_x ^ jnp.int32(k == 9)) + 4 * (me_y ^ jnp.int32(k == 8))
+        return jnp.where(k < 8, c, late), jnp.where(k < 8, half, k & 1)
+
+    def slot(level, c, half):
+        """A unit's landing slot at its receiver for an add of ``level``."""
+        if level == 0:
+            return (c >> 1) * 2 + half
+        if level == 1:
+            return 8 + 2 * half + jnp.where(half == 0, c >> 2, (c >> 1) & 1)
+        return 12 + half
+
+    def step_slot(k, c, half):
+        return jnp.where(k < 8, slot(0, c, half), jnp.where(k < 12, slot(1, c, half), slot(2, c, half)))
+
+    def rows(c, half):
+        return pl.ds(rank_at(c) * shard + half * tile_rows, tile_rows)
+
+    def kept_rows(c, half):
+        """A unit's rows in ``partials``, which holds the units of this core's side."""
+        return pl.ds(slot(0, c, half) * tile_rows, tile_rows)
+
+    def cols(block):
+        return pl.ds(block * block_cols, block_cols)
+
+    def weight_copy(block, buf):
+        return pltpu.make_async_copy(w.at[:, cols(block)], weights.at[buf], weight_sems.at[buf])
+
+    def lhs_copy(index, buf):
+        c, half = tile_unit(index % DENSE_SCATTER_TILES)
+        return pltpu.make_async_copy(x.at[rows(c, half)], lhs.at[buf], lhs_sems.at[buf])
+
+    def staged_ops(index, buf):
+        """Product ``index``'s unit: to the chip partner (its first 8), or kept."""
+        block, t = index // DENSE_SCATTER_TILES, index % DENSE_SCATTER_TILES
+        c, half = tile_unit(t)
+        at = slot(0, c, half)
+        return (
+            (t < 8, lambda: pltpu.make_async_remote_copy(
+                staged.at[buf], landing.at[block, at], staged_sems.at[0, buf], recv_sems.at[block, at],
+                device_id=(peers[0],), device_id_type=pl.DeviceIdType.MESH)),
+            (t >= 8, lambda: pltpu.make_async_copy(
+                staged.at[buf], partials.at[kept_rows(c, half), cols(block)], staged_sems.at[1, buf])),
+        )
+
+    def wait_staged(index):
+        (sent, send), (kept, keep) = staged_ops(index, index % 2)
+        when(sent, lambda: send().wait_send())
+        when(kept, lambda: keep().wait())
+
+    def start_staged(index, buf):
+        for cond, op in staged_ops(index, buf):
+            when(cond, lambda op=op: op().start())
+
+    def step_copies(block, k):
+        """Add ``k``'s operands: its arrival, and this rank's unit (partial or sum)."""
+        c, half = step_unit(k)
+        at = step_slot(k, c, half)
+        return (pltpu.make_async_copy(landing.at[block, at], received, load_sems.at[0]),
+                pltpu.make_async_copy(partials.at[kept_rows(c, half), cols(block)], own, load_sems.at[1]))
+
+    def wait_arrival(block, k):
+        c, half = step_unit(k)
+        at = step_slot(k, c, half)
+        pltpu.make_async_remote_copy(landing.at[block, at], landing.at[block, at], acc_sems.at[0, 0],
+                                     recv_sems.at[block, at], device_id=(peers[0],),
+                                     device_id_type=pl.DeviceIdType.MESH).wait_recv()
+
+    def step_ops(block, k, buf):
+        """Add ``k``'s sum: forwarded (the chip sums the partners add first, then
+        the first-axis sums the owners add), kept in ``partials``, or the result."""
+        c, half = step_unit(k)
+        across_x = jnp.where(k < 4, half == 0, half == 1)
+        to = jnp.where(across_x, peers[1], peers[2])
+        at = jnp.where(k < 4, slot(1, c, half), slot(2, c, half))
+        forwarded = (k < 4) | (k == 8) | (k == 9)
+        kept = ((k >= 4) & (k < 8)) | (k == 10) | (k == 11)
+        return (
+            (forwarded, lambda: pltpu.make_async_remote_copy(
+                acc.at[buf], landing.at[block, at], acc_sems.at[1, buf], recv_sems.at[block, at],
+                device_id=(to,), device_id_type=pl.DeviceIdType.MESH)),
+            (kept, lambda: pltpu.make_async_copy(
+                acc.at[buf], partials.at[kept_rows(c, half), cols(block)], acc_sems.at[2, buf])),
+            (k >= 12, lambda: pltpu.make_async_copy(
+                acc.at[buf], out.at[pl.ds(half * tile_rows, tile_rows), cols(block)], acc_sems.at[3, buf])),
+        )
+
+    def wait_forward(block, k):
+        (forwarded, forward), _, _ = step_ops(block, k, k % 2)
+        when(forwarded, lambda: forward().wait_send())
+
+    def wait_kept(block, k):
+        _, (kept, keep), (last, result) = step_ops(block, k, k % 2)
+        when(kept, lambda: keep().wait())
+        when(last, lambda: result().wait())
+
+    def start_step(block, k):
+        # Every earlier sum is stored before this add reads its unit back.
+        when(k >= 1, lambda: wait_kept(block, k - 1))
+        when((k == 0) & (block >= 1), lambda: wait_kept(block - 1, k + DENSE_SCATTER_STEPS - 1))
+        wait_arrival(block, k)
+        for copy in step_copies(block, k):
+            copy.start()
+
+    def finish_step(block, k):
+        for copy in step_copies(block, k):
+            copy.wait()
+        when(k >= 2, lambda: wait_forward(block, k - 2))  # the sum buffer's previous user
+        buf = k % 2
+        acc[buf] = own[...] + received[...]
+        for cond, op in step_ops(block, k, buf):
+            when(cond, lambda op=op: op().start())
+
+    total = blocks * DENSE_SCATTER_TILES
+    weight_copy(0, 0).start()
+    lhs_copy(0, 0).start()
+
+    @pl.loop(0, total)
+    def _(index):
+        block, t = index // DENSE_SCATTER_TILES, index % DENSE_SCATTER_TILES
+        buf, wbuf = index % 2, block % 2
+
+        @pl.when(t == 0)
+        def _():
+            weight_copy(block, wbuf).wait()
+            pl.when(block + 1 < blocks)(lambda: weight_copy(block + 1, 1 - wbuf).start())
+
+        lhs_copy(index, buf).wait()
+        pl.when(index + 1 < total)(lambda: lhs_copy(index + 1, 1 - buf).start())
+        adding = (block >= 1) & (t < DENSE_SCATTER_STEPS)
+        pl.when(adding)(lambda: start_step(block - 1, t))
+        pl.when(index >= 2)(lambda: wait_staged(index - 2))
+        staged[buf] = jnp.dot(lhs[buf], weights[wbuf], preferred_element_type=jnp.float32)
+        start_staged(index, buf)
+        pl.when(adding)(lambda: finish_step(block - 1, t))
+
+    for index in (total - 2, total - 1):
+        wait_staged(index)
+    for k in range(DENSE_SCATTER_STEPS):
+        start_step(blocks - 1, jnp.int32(k))
+        finish_step(blocks - 1, jnp.int32(k))
+    wait_kept(blocks - 1, jnp.int32(DENSE_SCATTER_STEPS - 1))
+    # Exit handshake: no rank signals the next call's barrier before its partners have left this one.
+    for peer in peers:
+        pl.semaphore_signal(done, 1, device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
+    pl.semaphore_wait(done, len(peers))
+
+
+def dense_down_scattered(middle, w, cores, *, axis_name, collective_id, tile_rows=DENSE_DOWN_TILE_ROWS,
+                         block_cols=DENSE_DOWN_BLOCK_COLS):
+    """Inside ``shard_map``: ``psum_scatter(middle @ w, tiled=True)`` (F32,
+    rows in rank order) in XLA's sum order, the exchanges under the products
+    (``_dense_down_scatter_kernel``). ``cores``: each rank's
+    ``stage_core_index``, for which ``xla_scatter_tree`` holds."""
+    (rows, depth), width = middle.shape, w.shape[1]
+    if not xla_scatter_tree(cores):
+        raise ValueError("the scattered dense down replays only XLA's three-exchange tree")
+    if rows != 8 * 2 * tile_rows or width % block_cols or w.shape[0] != depth:
+        raise ValueError("the scattered dense down takes two row tiles a rank and whole column blocks")
+    blocks = width // block_cols
+    table = jnp.asarray(np.concatenate([cores, np.argsort(cores)]).astype(np.int32))
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    unit = pltpu.VMEM((tile_rows, block_cols), jnp.float32)
+    out, _, _ = pl.pallas_call(
+        functools.partial(_dense_down_scatter_kernel, axis_name=axis_name, tile_rows=tile_rows,
+                          block_cols=block_cols),
+        out_shape=(jax.ShapeDtypeStruct((rows // 8, width), jnp.float32),
+                   jax.ShapeDtypeStruct((rows // 2, width), jnp.float32),  # this side's partials and sums
+                   jax.ShapeDtypeStruct((blocks, DENSE_SCATTER_STEPS, tile_rows, block_cols), jnp.float32)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[hbm, hbm],
+            out_specs=[hbm, hbm, hbm],
+            scratch_shapes=(
+                pltpu.VMEM((2, tile_rows, depth), middle.dtype),
+                pltpu.VMEM((2, depth, block_cols), w.dtype),
+                pltpu.VMEM((2, tile_rows, block_cols), jnp.float32),
+                unit,
+                unit,
+                pltpu.VMEM((2, tile_rows, block_cols), jnp.float32),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2, 2)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((4, 2)),
+                pltpu.SemaphoreType.DMA((blocks, DENSE_SCATTER_STEPS)),
+                pltpu.SemaphoreType.REGULAR,
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(collective_id=collective_id, vmem_limit_bytes=64 * 1024**2),
+        name="kimi_prefill_dense_down_scatter",
+    )(table, middle, w)
+    return out
+
+
+def make_dense_ffn_sp(mesh, *, seq_len, collective_id=55, scatter_collective_id=57):
     """Layer-0 dense FFN over local rows with a TP output reduction."""
     n = check_mesh(mesh, "dense FFN SP")
     if seq_len % n:
@@ -8040,6 +8331,9 @@ def make_dense_ffn_sp(mesh, *, seq_len, collective_id=55):
     if n == 8 and seq_len in DENSE_GATHER_WINDOWS:
         ring = tuple(int(r) for r in mesh_ring_tables(mesh)[0, 1])
     pallas_down = n == 8 and seq_len in DENSE_DOWN_WINDOWS
+    cores = mesh_core_index(mesh) if pallas_down and seq_len in DENSE_SCATTER_WINDOWS else None
+    if cores is not None and not xla_scatter_tree(cores):
+        cores = None  # XLA rings over this mesh order: keep its reduce-scatter
 
     def local(hidden, prefix, gate_up, down, length):
         x = hidden[0]
@@ -8061,16 +8355,19 @@ def make_dense_ffn_sp(mesh, *, seq_len, collective_id=55):
         gate, value = jnp.split(gu, 2, axis=1)
         gate, value = gate.astype(jnp.float32), value.astype(jnp.float32)
         middle = precision.situ_and_mul(gate, value, lambda x: precision.situ_sigmoid(x, xla=True)).astype(jnp.bfloat16)
-        if pallas_down:
-            partial = dense_down(middle, down[0])
+        if cores is not None:
+            reduced = dense_down_scattered(middle, down[0], cores, axis_name=axis_name,
+                                           collective_id=scatter_collective_id)
         else:
-            partial = jax.lax.dot_general(
-                middle, down[0], (((1,), (0,)), ((), ())),
-                preferred_element_type=jnp.float32,
-            )
-        reduced = jax.lax.psum_scatter(
-            partial, axis_name, scatter_dimension=0, tiled=True,
-        ).astype(jnp.bfloat16)
+            if pallas_down:
+                partial = dense_down(middle, down[0])
+            else:
+                partial = jax.lax.dot_general(
+                    middle, down[0], (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+            reduced = jax.lax.psum_scatter(partial, axis_name, scatter_dimension=0, tiled=True)
+        reduced = reduced.astype(jnp.bfloat16)
         rank = jax.lax.axis_index(axis_name)
         valid = sp_token_index(rank, jnp.arange(local_tokens), window_stripe(local_tokens), n) < length[0]
         return (prefix[0] + jnp.where(valid[:, None], reduced, 0))[None]
