@@ -983,9 +983,9 @@ def _mla_gated_output(x, w_gate, attended_t, w_o, slot, prefix, mine):
 # rows): the forms below are those of XLA's fusions of them on device (each fusion's compiled K windows and reduction
 # order, read from the device's own compile; libtpu 0.0.50, O1; recheck after a compiler upgrade).
 STAGE_DOT_FORM_WINDOWS = frozenset({8192})  # every path of these windows, the debug and flash ones too
-# The families taken in those kernels (the others stay XLA's): any subset of q_a, kv_a, index_key, router and
-# routed_sum (the default), index_query, head_weight, up (the query up-projection), kv_sum and key_sum.
-STAGE_DOT_FORMS = ("q_a", "kv_a", "index_key", "router", "routed_sum")
+# The families taken in those kernels (the others stay XLA's): any subset of q_a, kv_a, index_key, router,
+# routed_sum and up (the query up-projection; the default), index_query, head_weight, kv_sum and key_sum.
+STAGE_DOT_FORMS = ("q_a", "kv_a", "index_key", "router", "routed_sum", "up")
 Q_A_WINDOW = 1280  # K window of the query down-projection
 Q_A_SUM_WINDOW = 512  # its fused square sum's column window
 KV_A_WINDOW = 1536  # K window of the KV down-projection
