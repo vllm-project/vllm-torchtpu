@@ -251,15 +251,18 @@ def test_index_query_matches_the_reference():
     np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(want[1]))
 
 
-def test_index_query_takes_the_given_products():
+@pytest.mark.parametrize("given", [(True, True), (True, False), (False, True)])
+def test_index_query_takes_the_given_products(given):
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_prefill
 
     q_c, x, wq_t, wv_t = _query_inputs()
     products = tuple(
-        jnp.dot(a, b, preferred_element_type=jnp.float32)
-        for a, b in ((q_c, wq_t), (x, wv_t))
+        jnp.dot(a, b, preferred_element_type=jnp.float32) if g else None
+        for a, b, g in ((q_c, wq_t, given[0]), (x, wv_t, given[1]))
     )
-    got = dsa_prefill.index_query(None, None, None, None, products=products)
+    operands = (None if given[0] else q_c, None if given[0] else wq_t,
+                None if given[1] else x, None if given[1] else wv_t)
+    got = dsa_prefill.index_query(*operands, products=products)
     want = dsa_prefill.index_query(q_c, wq_t, x, wv_t)
     np.testing.assert_array_equal(np.asarray(got[0]), np.asarray(want[0]))
     np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(want[1]))

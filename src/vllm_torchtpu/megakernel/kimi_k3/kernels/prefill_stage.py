@@ -1058,18 +1058,15 @@ def _scaled_query(query_latent, w):
     return query
 
 
-def _index_query_products(query_latent, x, w, families, slot, head_weights):
-    """``dsa_prefill.index_query``'s ``products``: the index query projection's in its dot form (XLA's
-    without ``"index_query"``) and the head weight projection's ``head_weights`` (XLA's if None); None if
-    XLA takes both."""
-    if "index_query" not in STAGE_DOT_FORMS and head_weights is None:
-        return None
+def _index_query_products(query_latent, families, slot, head_weights):
+    """``dsa_prefill.index_query``'s ``products``: the index query projection's in its dot form with
+    ``"index_query"`` and the head weight projection's ``head_weights``, each None where XLA takes it (in
+    ``index_query``, as without dot forms)."""
+    query = None
     if "index_query" in STAGE_DOT_FORMS:
         wq = families["dsa_wq"][0]
         ((query, _),) = xla_forms.dots(query_latent, [wq], slot[0], [xla_forms.Product(wq.shape[1])])
-    else:
-        query = k._dot(query_latent, w["dsa_wq"])
-    return query, k._dot(x, w["dsa_wv"]) if head_weights is None else head_weights
+    return query, head_weights
 
 
 def _stage_mla_output(attended, gate, w, prefix, length, rows, stripe, n, latent, keys, *extra, kernel=None):
@@ -1352,7 +1349,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 x, families, slot, projections, eps=eps, index_keys=dsa is not None and not rope_probe,
                 head_weights=dsa is not None)
             if dsa is not None:
-                index_products = _index_query_products(query_latent, x, w, families, slot, head_weights)
+                index_products = _index_query_products(query_latent, families, slot, head_weights)
             if "key_sum" in STAGE_DOT_FORMS:
                 key_sums = functools.partial(xla_forms.row_square_sums, window=KEY_SUM_WINDOW)
         else:
