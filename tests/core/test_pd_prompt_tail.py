@@ -210,15 +210,17 @@ class TestSchedulerTrimming:
         assert Scheduler.__init__ is wrapped_init
 
         model_config = _local_model_config(tmp_path_factory)
-        kv_cfg = KVTransferConfig(
-            kv_connector="ExampleConnector",
-            kv_role="kv_consumer",
-            kv_connector_extra_config={"shared_storage_path": model_config.model},
-            kv_load_failure_policy="fail",
-        )
         shared_prefix = list(range(100, 148))  # 3 full 16-token blocks
 
-        def _schedule_with_prefix_hit(window: int):
+        def _schedule_with_prefix_hit(
+            window: int, kv_load_failure_policy: str = "fail"
+        ):
+            kv_cfg = KVTransferConfig(
+                kv_connector="ExampleConnector",
+                kv_role="kv_consumer",
+                kv_connector_extra_config={"shared_storage_path": model_config.model},
+                kv_load_failure_policy=kv_load_failure_policy,
+            )
             sched, hasher = _build_real_scheduler(
                 model_config,
                 scheduler_cls=Scheduler,
@@ -250,6 +252,13 @@ class TestSchedulerTrimming:
         assert nrd_on.prefill_token_ids is nrd_on.prompt_token_ids
         assert nrd_on.prompt_token_ids.start == 32
         assert len(nrd_on.prompt_token_ids) == 64
+
+        # Refused engine (recompute policy) in the same process stays untrimmed.
+        nrd_refused = _schedule_with_prefix_hit(
+            window=16, kv_load_failure_policy="recompute"
+        )
+        assert nrd_refused.num_computed_tokens == 48
+        assert isinstance(nrd_refused.prompt_token_ids, list)
 
         nrd_off = _schedule_with_prefix_hit(window=0)
         assert nrd_off.num_computed_tokens == 48

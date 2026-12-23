@@ -245,7 +245,7 @@ Set `additional_config.pd_prompt_tail` to a positive integer window `W >= 16` (`
 * `pd_prompt_tail` is host-only and excluded from the TPU compile cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`).
 * Engine-level refusals (automatically keeps full prompts): non-`kv_consumer` engines, `kv_load_failure_policy="recompute"`, custom `logits_processors`, or `ngram` speculative decoding.
 * Per-request refusals (automatically keeps full prompts): requests with `prompt_embeds`, `prompt_is_token_ids`, multimodal features, resumed output tokens in `prefill_token_ids`, `replay_start`, sampling penalties (`frequency_penalty`, `presence_penalty`, `repetition_penalty`), `prompt_logprobs`, or `thinking_token_budget`.
-* On workers using token lookback (`runner._token_lookback`), the window must also be at least `depth + extra_spec_cols`; otherwise admission raises `PromptTailError`.
+* On workers using token lookback (`runner._token_lookback`), the window must also be at least `depth + extra_spec_cols`; otherwise the worker refuses to start with a `ValueError` in `TPUModelRunner._init_token_lookback` (with a per-request `PromptTailError` backstop in `prepare_prompt_tails`).
 * Accepted tail counts are reported through `TpuKVConnectorStats` (`Prompt tail requests`).
 
 ---
