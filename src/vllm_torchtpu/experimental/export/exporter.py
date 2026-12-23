@@ -243,10 +243,27 @@ def _replicated(rank: int) -> Sharding:
     return [None] * rank
 
 
-def _mesh_sharding(raw: Any, rank: int) -> Sharding:
+def _resolve_mesh_axis(
+    alias: str, axis_sizes: Mapping[str, int] | None = None
+) -> str | list[str]:
+    if alias == "ep" and axis_sizes is not None:
+        dp = axis_sizes.get("data", 1)
+        tp = axis_sizes.get("model", 1)
+        if dp > 1 and tp > 1:
+            return ["data", "model"]
+        if dp > 1:
+            return "data"
+        return "model"
+    return _MESH_AXIS_BY_ALIAS.get(alias, alias)
+
+
+def _mesh_sharding(
+    raw: Any, rank: int, *, axis_sizes: Mapping[str, int] | None = None
+) -> Sharding:
     """Converts `weight_mapper.infer_weight_sharding` output to a mesh sharding.
 
-    The result has one entry per dimension: `None` or a mesh axis name.
+    The result has one entry per dimension: `None`, a mesh axis name, or a list
+    of mesh axis names (for composite sharding such as EP across `[data, model]`).
     """
     if raw is None:
         return _replicated(rank)
@@ -259,9 +276,22 @@ def _mesh_sharding(raw: Any, rank: int) -> Sharding:
     entries = list(raw)
     if len(entries) != rank:
         raise ValueError(f"sharding {entries} has {len(entries)} entries, rank {rank}")
-    return [
-        None if e is None else _MESH_AXIS_BY_ALIAS.get(str(e), str(e)) for e in entries
-    ]
+    result: Sharding = []
+    for e in entries:
+        if e is None:
+            result.append(None)
+        elif isinstance(e, (list, tuple)):
+            axes: list[str] = []
+            for sub in e:
+                resolved = _resolve_mesh_axis(str(sub), axis_sizes)
+                if isinstance(resolved, list):
+                    axes.extend(resolved)
+                else:
+                    axes.append(resolved)
+            result.append(axes)
+        else:
+            result.append(_resolve_mesh_axis(str(e), axis_sizes))
+    return result
 
 
 def _axes_size(entry: str | list[str] | None, axis_sizes: Mapping[str, int]) -> int:
@@ -313,6 +343,7 @@ def _tensor_layouts(
     which `model.forward` reads back in its own shape. Gathering constant values
     is collective, so every rank runs this with the same `params_map`.
     """
+    dp_size = axis_sizes["data"]
     tp_size = axis_sizes["model"]
     layouts: dict[str, _TensorLayout] = {}
     for name, spec in params_map.items():
@@ -320,9 +351,31 @@ def _tensor_layouts(
         if name in constants:
             values = model.constant_axis_values(name)  # type: ignore[attr-defined]
             if any(v != values[0] for v in values):
+                if dp_size > 1 and len(values) == dp_size * tp_size:
+                    grid = [
+                        values[d * tp_size : (d + 1) * tp_size] for d in range(dp_size)
+                    ]
+                    varies_dp = any(grid[d] != grid[0] for d in range(1, dp_size))
+                    varies_tp = any(
+                        grid[d][t] != grid[d][0]
+                        for d in range(dp_size)
+                        for t in range(1, tp_size)
+                    )
+                    if varies_dp and varies_tp:
+                        axis_entry: str | list[str] = ["data", "model"]
+                        lead = dp_size * tp_size
+                    elif varies_dp:
+                        axis_entry = "data"
+                        lead = dp_size
+                    else:
+                        axis_entry = "model"
+                        lead = tp_size
+                else:
+                    axis_entry = "model"
+                    lead = len(values)
                 layouts[name] = _TensorLayout(
-                    shape=[len(values), *local],
-                    sharding=["model", *_replicated(len(local))],
+                    shape=[lead, *local],
+                    sharding=[axis_entry, *_replicated(len(local))],
                     lowered_shape=(1, *local),
                     reshape=local,
                 )
@@ -349,6 +402,7 @@ def _tensor_layouts(
                 tp_size_hint=tp_size,
             ),
             len(local),
+            axis_sizes=axis_sizes,
         )
         layouts[name] = _TensorLayout(
             shape=_global_shape(local, sharding, axis_sizes),

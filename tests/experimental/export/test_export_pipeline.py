@@ -1842,11 +1842,11 @@ def _parallel_vllm_cfg(tmp_path: Path, tp: int, dp: int, pp: int) -> Any:
     return vllm_config
 
 
-@pytest.mark.parametrize(("dp", "pp"), [(2, 1), (1, 2)])
-def test_build_export_config_rejects_data_and_pipeline_parallelism(
+@pytest.mark.parametrize(("dp", "pp"), [(1, 2), (2, 2)])
+def test_build_export_config_rejects_pipeline_parallelism(
     tmp_path: Path, dp: int, pp: int
 ) -> None:
-    with pytest.raises(NotImplementedError, match=f"dp={dp} pp={pp}"):
+    with pytest.raises(NotImplementedError, match=f"pp={pp}"):
         universal_adapter.build_export_config_from_vllm(
             _parallel_vllm_cfg(tmp_path, 1, dp, pp)
         )
@@ -2709,13 +2709,20 @@ class _FakeWorker:
         return self._code
 
 
-def test_main_rejects_data_parallelism_before_starting_workers(
+def test_main_rejects_pipeline_parallelism_before_starting_workers(
     tmp_path: Path,
 ) -> None:
-    argv = ["--model", "m", "--output-dir", str(tmp_path), "--data-parallel-size", "8"]
+    argv = [
+        "--model",
+        "m",
+        "--output-dir",
+        str(tmp_path),
+        "--pipeline-parallel-size",
+        "2",
+    ]
     with (
         mock.patch.object(cli, "_launch_workers") as launch,
-        pytest.raises(NotImplementedError, match="dp=8 pp=1"),
+        pytest.raises(NotImplementedError, match="pp=2"),
     ):
         cli.main(argv)
     launch.assert_not_called()
@@ -3718,3 +3725,33 @@ def test_emit_companion_files_reads_tokenizer_from_separate_dir(
     assert (out / "tokenizer.json").is_file()
     assert (out / "tokenizer_config.json").is_file()
     assert (out / "chat_template.jinja").read_text() == "{{ prompt }}"
+
+
+def test_dp_parallelism_and_ep_composite_sharding() -> None:
+    # check_supported_parallelism allows dp > 1 with pp == 1, still rejects pp > 1.
+    assert universal_adapter.check_supported_parallelism(
+        SimpleNamespace(data_parallel_size=8, pipeline_parallel_size=1)
+    ) == (8, 1)
+    with pytest.raises(NotImplementedError, match="pipeline parallel"):
+        universal_adapter.check_supported_parallelism(
+            SimpleNamespace(data_parallel_size=1, pipeline_parallel_size=2)
+        )
+
+    # _mesh_sharding maps 'ep' to ['data', 'model'] for DP>1 & TP>1,
+    # and 'data' for DP>1 & TP=1.
+    assert exporter._mesh_sharding(
+        ["ep", None, None], 3, axis_sizes={"data": 4, "model": 2}
+    ) == [["data", "model"], None, None]
+    assert exporter._mesh_sharding(
+        ["ep", None, None], 3, axis_sizes={"data": 8, "model": 1}
+    ) == ["data", None, None]
+    assert exporter._mesh_sharding(
+        ["ep", None, None], 3, axis_sizes={"data": 1, "model": 8}
+    ) == ["model", None, None]
+
+    # _launch_options parses both -tp and -dp.
+    opts = cli._launch_options(
+        ["--model", "m", "--output-dir", "/tmp/o", "-tp", "2", "-dp", "4"]
+    )
+    assert opts.tensor_parallel_size == 2
+    assert opts.data_parallel_size == 4
