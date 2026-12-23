@@ -35,10 +35,9 @@ merged while the next pages score), or over the compact columns for each
 it; ties at it go to the
 lower column (a lane prefix sum per group); each ``GROUP`` columns' bits pack
 into 128 words by one MXU product with a power-of-two matrix (16 bits per
-product column, exact in FP32). The step writes its rows' words for
-every arena column below the window's cached total (zero outside its own
-range) and for every window column; words above the cached total stay
-unwritten (no sequence's attention reads them).
+product column, exact in FP32). The step stages its rows' words of its
+sequence's arena range and of the window, and copies them to their places in
+the rows' words, every other arena word from a zero tile.
 """
 
 from __future__ import annotations
@@ -65,6 +64,7 @@ KEPT = GROUP // LANES  # the largest keys a row keeps per lane
 TILE = 512  # columns a bisection loop step reads
 RING = 32  # index pages in flight
 ZERO_WORDS = 2048  # a zero tile's words: the copies that write the arena words a step's stage leaves out
+STAGE_COPY_WORDS = 4096  # the most words one copy of a step's staged arena words takes
 PACK_ROWS = 256  # bit rows (a step's rows times its groups) a pack loop step multiplies at once
 BISECT_UNROLL = 1  # kept-key bisection passes a loop step takes (a power of two)
 FLAG_GROUPS = 8  # column groups a ranked pack's tie flag loop step reduces
@@ -203,6 +203,20 @@ def _float_keys(values):
     return jnp.where(keys == NEG_INF_KEY, INT32_MIN, keys)
 
 
+def _unit_runs(n, most):
+    """``[(repeat, units, done)]``: ``n`` 128-word units as copies of
+    ``most`` (a power of two) units repeated, then one copy of each smaller
+    power of two that ``n``'s remainder holds; ``done`` the units before a
+    run's first copy."""
+    runs, done, units = [], 0, most
+    while units >= 1:
+        repeat = n // most if units == most else (n % most & units) // units
+        runs.append((repeat, units, done))
+        done = done + repeat * units
+        units //= 2
+    return runs
+
+
 def _phase(name, on):
     """Open an XProf scope named ``name`` over the kernel code that follows
     (``KernelConfig.phase_scopes``); close it with ``__exit__``."""
@@ -214,9 +228,7 @@ def _phase(name, on):
 def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_ref, window_ref, window_scale_ref,
             pack_ref, pages_hbm, out_hbm, scores, maxima, pages, page_sems, stage, out_sems, flag_vmem, flag_smem,
             flag_sem, staged_even, staged_odd, scales_even, scales_odd, thresholds, zeros, recent_a, recent_b,
-            kept_ref, kept_keys, *, count, tokens, capacity, page_tokens, topk, block=ROWS, skip=(), scopes=False,
-            score_capacity=None):
-    score_capacity = capacity if score_capacity is None else score_capacity
+            kept_ref, kept_keys, *, count, tokens, capacity, page_tokens, topk, block=ROWS, skip=(), scopes=False):
     b = pl.program_id(0)
     length = length_ref[0]
 
@@ -237,8 +249,6 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
         return first, offset, end, jnp.where(cached > 0, base, 0), cached
 
     first, offset, end, base, cached = sequence(b)
-    total = segment_ref[4 * count - 1] + segment_ref[5 * count - 1]  # the last slot's base + cached
-    total_words = (total + GROUP - 1) // GROUP * (GROUP // 32)
     stop = jnp.minimum(end, length)  # rows from here on are padding
     block_live = first < stop
     a0 = jnp.where(cached > 0, base // GROUP * GROUP, 0)
@@ -246,6 +256,7 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
     arena = a1 - a0
     window_columns = -(-tokens // GROUP) * GROUP  # the window region, padded to whole groups
     columns = arena + window_columns
+    span = scores.shape[1] - window_columns  # the arena columns a step holds, as its stage their words
     rows = first + jax.lax.broadcasted_iota(jnp.int32, (block, 1), 0)
     live = rows < stop
     lane = jax.lax.broadcasted_iota(jnp.int32, (block, LANES), 1)
@@ -698,50 +709,53 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
     phase = _phase("select_pack", scopes)
 
     def out_copies(step):
-        """Step ``step``'s rows' words: the stage's in one copy, or with a
-        stage of score_capacity arena words, its arena and window words in
-        two and the arena words above score_capacity from the zero tile."""
+        """Step ``step``'s rows' words, as ``[(repeat, copy(i))]``: its
+        sequence's arena range from the stage, every other arena word from
+        the zero tile, then the window's words from the stage."""
         rows_out = pl.ds(pl.multiple_of(step * block, block), block)
-        if score_capacity == capacity:
-            return [pltpu.make_async_copy(stage, out_hbm.at[rows_out], out_sems.at[0])]
-        held, window_words = score_capacity // 32, stage.shape[1] - score_capacity // 32
-        outs = [
-            pltpu.make_async_copy(stage.at[:, pl.ds(0, held)], out_hbm.at[rows_out, pl.ds(0, held)], out_sems.at[0]),
-            pltpu.make_async_copy(stage.at[:, pl.ds(held, window_words)],
-                                  out_hbm.at[rows_out, pl.ds(capacity // 32, window_words)], out_sems.at[0]),
-        ]
-        for at in range(held, capacity // 32, zeros.shape[1]):
-            size = min(zeros.shape[1], capacity // 32 - at)
-            outs.append(pltpu.make_async_copy(zeros.at[:, pl.ds(0, size)], out_hbm.at[rows_out, pl.ds(at, size)],
-                                              out_sems.at[0]))
-        return outs
+        _, _, _, step_base, step_cached = sequence(step)
+        u0 = jnp.where(step_cached > 0, step_base // GROUP, 0)  # 128-word units
+        u1 = jnp.where(step_cached > 0, (step_base + step_cached + GROUP - 1) // GROUP, 0)
+
+        def runs(first, n, most, src):
+            """``n`` units to the rows' units from ``first``, each copy's
+            from ``src(units before it, its units)``."""
+            copies = []
+            for repeat, units, done in _unit_runs(n, most):
+                def one(i, units=units, done=done):
+                    at = done + i * units
+                    words = pl.ds(pl.multiple_of((first + at) * LANES, LANES), units * LANES)
+                    return pltpu.make_async_copy(src(at, units), out_hbm.at[rows_out, words], out_sems.at[0])
+                copies.append((repeat, one))
+            return copies
+
+        def staged(at, units):
+            return stage.at[:, pl.ds(pl.multiple_of(at * LANES, LANES), units * LANES)]
+
+        def zero(at, units):
+            return zeros.at[:, pl.ds(0, units * LANES)]
+
+        zero_units = zeros.shape[1] // LANES
+        held, window_words = span // 32, stage.shape[1] - span // 32
+        window = pltpu.make_async_copy(stage.at[:, pl.ds(held, window_words)],
+                                       out_hbm.at[rows_out, pl.ds(capacity // 32, window_words)], out_sems.at[0])
+        return (runs(u0, u1 - u0, STAGE_COPY_WORDS // LANES, staged) + runs(0, u0, zero_units, zero)
+                + runs(u1, capacity // GROUP - u1, zero_units, zero) + [(1, lambda i: window)])
+
+    def each_copy(copies, action):
+        for repeat, one in copies:
+            @pl.loop(0, repeat)
+            def _(i, one=one):
+                action(one(i))
 
     # The previous step's words leave the stage while this step scores.
     @pl.when(b > 0)
     def _():
-        for out in out_copies(b - 1):
-            out.wait()
+        each_copy(out_copies(b - 1), lambda copy: copy.wait())
 
-    # Zero this block's words of the window's arena outside its own range.
-    zero = jnp.zeros((block, LANES), jnp.int32)
-
-    @pl.loop(0, a0 // GROUP)
-    def _(g):
-        stage[:, pl.ds(pl.multiple_of(g * LANES, LANES), LANES)] = zero
-
-    @pl.loop(a1 // GROUP, total_words // LANES)
-    def _(g):
-        stage[:, pl.ds(pl.multiple_of(g * LANES, LANES), LANES)] = zero
-
-    # The stage's arena words above the window's cached total, which no block writes: once.
     @pl.when(b == 0)
     def _():
-        @pl.loop(total_words // LANES, score_capacity // GROUP)
-        def _(g):
-            stage[:, pl.ds(pl.multiple_of(g * LANES, LANES), LANES)] = zero
-
-        if score_capacity < capacity:
-            zeros[...] = jnp.zeros(zeros.shape, jnp.int32)
+        zeros[...] = jnp.zeros(zeros.shape, jnp.int32)
 
     # Bits, ties to the lower column, packed per group.
     group_lane = jax.lax.broadcasted_iota(jnp.int32, (block, GROUP), 1)
@@ -754,12 +768,11 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
                                      preferred_element_type=jnp.float32).astype(jnp.int32)
         for n, (g, _) in enumerate(items):
             low, high = packed[n * block:(n + 1) * block, :LANES], packed[n * block:(n + 1) * block, LANES:]
-            word = g * LANES + jnp.where(g * GROUP < arena, arena_word, window_word)
+            word = g * LANES + jnp.where(g * GROUP < arena, 0, window_word)
             stage[:, pl.ds(pl.multiple_of(word, LANES), LANES)] = low | (high << 16)
 
-    # Each group's first stage word, less g * LANES: its sequence's arena range (a0 / 32 on) or the window's.
-    arena_word = jax.lax.shift_right_logical(a0, 5)
-    window_word = jax.lax.shift_right_logical(score_capacity - arena, 5)
+    # Each group's first stage word, less g * LANES: its sequence's arena range (from 0) or the window's.
+    window_word = jax.lax.shift_right_logical(span - arena, 5)
     pack_groups = jnp.where("pack" in skip, 0, columns // GROUP)
     # Every valid score at or above tau (scores are finite; at least -FLT_MAX where tau is INT32_MIN).
     tau_value = _key_floats(tau)
@@ -858,13 +871,11 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
     phase = _phase("select_out", scopes)
 
     # Out: the block's rows' words, waited by the next step before it writes the stage, or here by the last.
-    for out in out_copies(b):
-        out.start()
+    each_copy(out_copies(b), lambda copy: copy.start())
 
     @pl.when(b == pl.num_programs(0) - 1)
     def _():
-        for out in out_copies(b):
-            out.wait()
+        each_copy(out_copies(b), lambda copy: copy.wait())
 
     phase.__exit__(None, None, None)
 
@@ -888,11 +899,11 @@ def vmem_bytes(block: int, columns: int, tokens: int, page_tokens: int, stage_wo
             + GROUP * 2 * LANES * 2 + own)
 
 
-def stage_columns(capacity: int, score_capacity: int, tokens: int) -> int:
-    """A step's word stage and zero tile, in words: ``score_capacity``'s
-    arena words and the window's, plus ``ZERO_WORDS`` where
-    ``score_capacity`` is short of ``capacity``."""
-    return word_columns(score_capacity, tokens) + (ZERO_WORDS if score_capacity < capacity else 0)
+def stage_columns(score_capacity: int, tokens: int) -> int:
+    """A step's word stage and zero tile, in words: the words of the arena
+    columns its scores hold for a ``score_capacity``-token cached prefix
+    and the window's, plus ``ZERO_WORDS``."""
+    return word_columns(score_capacity + 2 * GROUP, tokens) + ZERO_WORDS
 
 
 def word_columns(capacity: int, tokens: int) -> int:
@@ -976,12 +987,12 @@ def select_words(queries, weights, window_keys, index_pages, order, segments, le
     ``_scheduling_group_id`` (the call only: its operands' ops, equal between
     calls, would leave the group with gaps once XLA merges them).
 
-    The kernel's VMEM holds a ``[rows a step, columns]`` scores scratch, so
-    the rows a step trade against the context it scores: :func:`row_steps`
-    lists, from :data:`MOST_ROWS` down, each step size with
-    the most context it fits, and the call takes the first that holds the
-    window's real arena total (a switch on the descriptor). The words' layout
-    stays ``capacity``'s."""
+    The kernel's VMEM holds a ``[rows a step, columns]`` scores scratch over
+    a step's own sequence's arena range, so the rows a step trade against
+    the context it scores: :func:`row_steps` lists, from :data:`MOST_ROWS`
+    down, each step size with the most context it fits, and the call takes
+    the first that holds the window's longest cached prefix (a switch on the
+    descriptor). The words' layout stays ``capacity``'s."""
     rows, heads, dim = queries.shape
     tokens = window_keys.shape[0]
     page_tokens = index_pages.shape[1] - dsa_cache.SCALE_ROWS
@@ -997,18 +1008,19 @@ def select_words(queries, weights, window_keys, index_pages, order, segments, le
     if len(calls) == 1:
         words = calls[0](*operands)
     else:
-        total = segments[4 * count - 1] + segments[5 * count - 1]  # the arena tokens in use (last slot's base + cached)
-        index = sum((total > score_capacity).astype(jnp.int32) for _, score_capacity in variants[:-1])
+        longest = jnp.max(segments[4 * count:5 * count])  # the longest cached prefix a step's sequence holds
+        index = sum((longest > score_capacity).astype(jnp.int32) for _, score_capacity in variants[:-1])
         words = jax.lax.switch(index, calls, *operands)
     return words if words_int32 else jax.lax.bitcast_convert_type(words, jnp.uint32)
 
 
 def row_steps(rows: int, capacity: int, tokens: int, page_tokens: int, most: int) -> list[tuple[int, int]]:
     """``[(rows a step, score capacity)]``: from ``most`` rows a step down to
-    ``ROWS``, each size that divides ``rows`` with the most arena columns (a
-    ``GROUP`` multiple, at most ``capacity``) whose scores fit the kernel's
-    VMEM, kept where it holds more than the larger step before it; the last
-    holds ``capacity`` (``ROWS`` rows a step if no larger one does)."""
+    ``ROWS``, each size that divides ``rows`` with the longest cached prefix
+    (a ``GROUP`` multiple, at most ``capacity``) whose scores fit the
+    kernel's VMEM, kept where it holds more than the larger step before it;
+    the last holds ``capacity`` (``ROWS`` rows a step if no larger one
+    does)."""
     window_columns = -(-tokens // GROUP) * GROUP
     variants: list[tuple[int, int]] = []
     block = most
@@ -1016,7 +1028,7 @@ def row_steps(rows: int, capacity: int, tokens: int, page_tokens: int, most: int
         if rows % block == 0:
             fit = capacity
             while fit > 0 and vmem_bytes(block, fit + 2 * GROUP + window_columns, tokens, page_tokens,
-                                         stage_columns(capacity, fit, tokens)) > VMEM_BUDGET:
+                                         stage_columns(fit, tokens)) > VMEM_BUDGET:
                 fit -= GROUP
             if fit > (variants[-1][1] if variants else 0):
                 variants.append((block, fit))
@@ -1029,8 +1041,8 @@ def row_steps(rows: int, capacity: int, tokens: int, page_tokens: int, most: int
 def _select_call(queries, weights, window_keys, index_pages, order, segments, length, positions, *, count, capacity,
                  topk, skip, scheduling_group_id, block, score_capacity):
     """:func:`select_words`' kernel call at ``block`` rows a step, its scores
-    scratch holding ``score_capacity`` arena columns: ``[R, word_columns]``
-    int32."""
+    scratch holding the arena range of a sequence of up to ``score_capacity``
+    cached tokens: ``[R, word_columns]`` int32."""
     rows, heads, dim = queries.shape
     tokens = window_keys.shape[0]
     page_tokens = index_pages.shape[1] - dsa_cache.SCALE_ROWS
@@ -1038,8 +1050,7 @@ def _select_call(queries, weights, window_keys, index_pages, order, segments, le
     # as it is.
     jnp.broadcast_to(weights.astype(jnp.float32).reshape(rows * heads, 1), (rows * heads, LANES))
     columns = score_capacity + 2 * GROUP + -(-tokens // GROUP) * GROUP
-    stage_words = word_columns(score_capacity, tokens)
-    zero_words = ZERO_WORDS if score_capacity < capacity else LANES
+    stage_words = columns // 32
     head_matrix = (jnp.eye(block, dtype=jnp.float32)[None, :, :, None]
                    * weights.astype(jnp.float32).reshape(rows // block, block, 1, heads)).reshape(rows, block * heads)
     window_operand = window_keys.astype(jnp.bfloat16)
@@ -1054,8 +1065,7 @@ def _select_call(queries, weights, window_keys, index_pages, order, segments, le
     recent_shape = (block, pipeline_pages(block, page_tokens) * page_tokens)
     matrix = pack_matrix()
     kernel = functools.partial(_kernel, count=count, tokens=tokens, capacity=capacity, page_tokens=page_tokens,
-                               topk=topk, block=block, skip=tuple(skip), scopes=_config().phase_scopes,
-                               score_capacity=score_capacity)
+                               topk=topk, block=block, skip=tuple(skip), scopes=_config().phase_scopes)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     call = pl.pallas_call(
         kernel,
@@ -1088,7 +1098,7 @@ def _select_call(queries, weights, window_keys, index_pages, order, segments, le
                 pltpu.VMEM((1, 1, LANES), jnp.float32),
                 pltpu.VMEM((1, 1, LANES), jnp.float32),
                 pltpu.VMEM((3, block, LANES), jnp.int32),
-                pltpu.VMEM((block, zero_words), jnp.int32),
+                pltpu.VMEM((block, ZERO_WORDS), jnp.int32),
                 pltpu.VMEM(recent_shape, jnp.float32),
                 pltpu.VMEM(recent_shape, jnp.float32),
                 pltpu.VMEM((block, 2 * KEPT * LANES), jnp.float32),

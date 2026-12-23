@@ -861,9 +861,9 @@ def test_select_words_ranks_overflowing_ties_as_the_reference(interpret, rows):
 def test_select_words_capacity_buckets_select_as_sixteen_rows(interpret, monkeypatch):
     """With a small VMEM budget, select_words splits a 131072-column capacity
     into row-step buckets (32, 16 and 8 rows a step, each holding less
-    context, its word stage too) and switches on the window's arena total;
-    every bucket's words, the zeros above the cached total included, equal
-    the one 16-row-a-step call's."""
+    context, its word stage too) and switches on the window's longest cached
+    prefix; every bucket's words, the zeros above the cached total included,
+    equal the one 16-row-a-step call's."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import (
         dsa_cache,
         dsa_prefill,
@@ -877,7 +877,7 @@ def test_select_words_capacity_buckets_select_as_sixteen_rows(interpret, monkeyp
     for fit in range(
         capacity - sel.GROUP, 0, -sel.GROUP
     ):  # a budget giving three buckets
-        stage = sel.stage_columns(capacity, fit, tokens)
+        stage = sel.stage_columns(fit, tokens)
         budget = sel.vmem_bytes(16, fit + 2 * sel.GROUP + window, tokens, page, stage)
         monkeypatch.setattr(sel, "VMEM_BUDGET", budget)
         variants = sel.row_steps(64, capacity, tokens, page, 32)
@@ -924,6 +924,58 @@ def test_select_words_capacity_buckets_select_as_sixteen_rows(interpret, monkeyp
             )
         np.testing.assert_array_equal(words[32], words[16], err_msg=f"{rows} rows")
         assert not words[32][:, -(-cached // sel.GROUP) * 128 : capacity // 32].any()
+
+
+def test_select_words_steps_hold_their_own_sequences_context(interpret, monkeypatch):
+    """Four sequences whose cached prefixes total more arena columns than a
+    32-row step's scores hold, each prefix fewer (two of them sharing a
+    ``GROUP`` of columns): 32-row steps, each over its own sequence's
+    range, give the same words, every arena word included, as 16-row steps
+    holding the whole arena."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import (
+        dsa_cache,
+        dsa_prefill,
+    )
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import (
+        dsa_prefill_select as sel,
+    )
+
+    tokens, capacity, page, count, topk = 512, 16384, 512, 4, 256
+    offsets, lengths, cached = (0, 128, 256, 384), (128, 128, 128, 100), (3072, 3072, 3072, 2560)
+    bases = (0, 3072, 6144, 9216)
+    rng = np.random.default_rng(7)
+    positions = jnp.asarray(np.concatenate([np.arange(o + 96, o + 128) for o in offsets]), jnp.int32)
+    q_c, x, wq_t, wv_t = _query_inputs(len(positions))
+    q, w = dsa_prefill.index_query(q_c, wq_t, x, wv_t)
+    raw = jnp.asarray(rng.standard_normal((capacity, 128)).astype(BF16))
+    pages = dsa_prefill.index_pages(*dsa_cache.quantize_index_keys(raw), page)
+    order = jnp.asarray([capacity // page, *rng.permutation(capacity // page)], jnp.int32)
+    window_keys = dsa_cache.dequantize_index_keys(
+        *dsa_cache.quantize_index_keys(
+            jnp.asarray(rng.standard_normal((tokens, 128)).astype(BF16))
+        )
+    )
+    segments = jnp.asarray([*offsets, *lengths, 0, 0, 0, 0, *bases, *cached], jnp.int32)
+    length = jnp.asarray([offsets[-1] + lengths[-1]], jnp.int32)
+    window = -(-tokens // sel.GROUP) * sel.GROUP
+    fit = sel.GROUP  # each prefix, not their total
+    budgets = {
+        32: sel.vmem_bytes(32, fit + 2 * sel.GROUP + window, tokens, page, sel.stage_columns(fit, tokens)),
+        16: 2**40,
+    }
+    words = {}
+    for most, budget in budgets.items():
+        monkeypatch.setattr(sel, "MOST_ROWS", most)
+        monkeypatch.setattr(sel, "VMEM_BUDGET", budget)
+        assert sel.row_steps(len(positions), capacity, tokens, page, most)[0] == ((32, fit) if most == 32
+                                                                                   else (16, capacity))
+        words[most] = np.asarray(
+            sel.select_words(q, w, window_keys, pages, order, segments, length, positions, count=count,
+                             capacity=capacity, topk=topk)
+        )
+    np.testing.assert_array_equal(words[32], words[16])
+    live = np.asarray(positions) < np.repeat(np.add(offsets, lengths), 32)
+    assert (np.unpackbits(words[32].view(np.uint8), axis=1).sum(1) == np.where(live, topk, 0)).all()
 
 
 def test_selected_columns_list_each_rows_selection():
