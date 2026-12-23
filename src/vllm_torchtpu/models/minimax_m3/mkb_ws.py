@@ -199,6 +199,9 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
         for nm, src in (("o_s", S["oproj_s"]), ("norms", norm_hoist._STACKS[n_key]), ("bias", S["ep_bias"]),
                         ("s1", S["sh_gu_s"]), ("s2", S["sh_dn_s"]), ("sq", S["qkv_s"])):
             mkb_layout.add_derived(PRESHAPE_GROUP.format(nm), _preshape(src))
+        pre_bytes = sum(g["bytes"] for k, g in mkb_layout.stats()["groups"].items() if k.startswith("ws_f32_"))
+        logger.warning("[mkb] MODE=ws: f32 [R, 1, N] row stacks built once (TPU_MINIMAX_M3_MK_WS_PRESHAPE), %.1f MiB",
+                       pre_bytes / 2**20)
     plan.ws_pad_ops = build_pad_ops(plan.mesh, plan.axis, sorted(set(mb.ws_pad_map().values())))
     logger.warning("[mkb] MODE=ws: layers %d..%d in one program per T %s (aux after %s, AR %s, offs %s)", first,
                    first + nl - 1, sorted(plan.ws_ops), aux, ar_map, offs)
