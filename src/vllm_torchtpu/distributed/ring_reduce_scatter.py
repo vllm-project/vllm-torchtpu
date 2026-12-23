@@ -119,6 +119,21 @@ def _unsupported_world_reason(tp: Any) -> str | None:
     return None
 
 
+def unsupported_topology_reason(devices: Sequence[Any]) -> str | None:
+    """Why `ring_link_load` does not model the slice of `devices`, or None.
+
+    It was checked on 2x2x4 tpu7x, whose chips have no wraparound link; a
+    2x2 plane has no link that could wrap, and a line of up to 4 chips is
+    taken to have none either.
+    """
+    if any(getattr(d, "coords", None) is None for d in devices):
+        return "the devices have no torus coordinates"
+    extents = [len({int(d.coords[a]) for d in devices}) for a in range(3)]
+    if extents[0] > 2 or extents[1] > 2 or extents[2] > 4:
+        return f"chip extents {extents} are not 2x2xN with N <= 4"
+    return None
+
+
 def _block_runs(order: Sequence[int]) -> list[tuple[int, int]]:
     """`order` as (first block, block count) runs of consecutive blocks."""
     runs: list[tuple[int, int]] = []
@@ -190,9 +205,11 @@ def prebuild_ring_reduce_scatter(device: torch.device, hidden_size: int) -> bool
     # The ring order is compiled into the programs, so the compile cache keys
     # on the placement it was derived from.
     record_device_placement(layout.ranks, layout.device_ids)
-    chips = [
-        tuple(int(c) for c in d.coords) for d in device_attributes(layout.device_ids)
-    ]
+    devices = device_attributes(layout.device_ids)
+    if (reason := unsupported_topology_reason(devices)) is not None:
+        logger.info_once("TP reduce-scatters keep the TP group's order: %s.", reason)
+        return False
+    chips = [tuple(int(c) for c in d.coords) for d in devices]
     order = ring_friendly_order(chips)
     if order is None or order == tuple(range(len(chips))):
         logger.info(
@@ -228,15 +245,17 @@ def reset() -> None:
 
 def ring_reduce_scatter(ranks: Any, x: torch.Tensor, dim: int) -> torch.Tensor | None:
     """`x` reduce-scattered along `dim` over the group of `ranks` in its armed
-    ring order, or None when that group is not armed, `dim` is not the first,
-    or the call is smaller than MIN_BYTES or in a trace that cannot branch on
-    its size."""
+    ring order, or None when that group is not armed, `dim` is not the first
+    or does not split into the group's blocks, or the call is smaller than
+    MIN_BYTES or in a trace that cannot branch on its size."""
     from vllm_torchtpu.compilation import shape_variants
 
     armed = _ARMED
     if armed is None or tuple(int(r) for r in ranks) != armed.ranks:
         return None
     if dim % x.dim() != 0 or not shape_variants.can_branch_on_token_count():
+        return None
+    if x.shape[0] % len(armed.order):
         return None
     if x.numel() * x.element_size() < MIN_BYTES:
         return None

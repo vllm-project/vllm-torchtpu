@@ -131,6 +131,7 @@ def test_armed_serves_its_group(served):
         pytest.param(tuple(range(8)), _big(), 0, id="other_group"),
         pytest.param(RANKS, _big(), 1, id="not_dim0"),
         pytest.param(RANKS, _big(rows=128), 0, id="small"),
+        pytest.param(RANKS, _big(rows=2047), 0, id="not_split"),
     ],
 )
 def test_ineligible_calls_decline(served, ranks, x, dim):
@@ -148,11 +149,15 @@ def test_not_armed_declines(monkeypatch):
     assert rrs.ring_reduce_scatter(RANKS, _big(), 0) is None
 
 
-def _arm(*, planes=(3, 0, 2, 1), flag=True, world_reason=None, selftest=True):
+def _arm(
+    *, planes=(3, 0, 2, 1), flag=True, world_reason=None, selftest=True, coords=True
+):
     """prebuild_ring_reduce_scatter with the groups and devices stubbed;
     returns (armed, groups built)."""
     chips = _chips(planes)
-    devices = [SimpleNamespace(id=i, coords=c) for i, c in enumerate(chips)]
+    devices = [
+        SimpleNamespace(id=i, coords=c if coords else None) for i, c in enumerate(chips)
+    ]
     layout = SimpleNamespace(ranks=RANKS, device_ids=RANKS)
     tp = SimpleNamespace(ranks=list(RANKS), world_size=N, rank_in_group=5)
     built = []
@@ -189,6 +194,8 @@ def test_arms_when_the_tp_order_loads_a_link_twice():
         pytest.param(dict(planes=(0, 3, 2, 1)), id="already_friendly"),
         pytest.param(dict(flag=False), id="flag_off"),
         pytest.param(dict(world_reason="not the world"), id="world"),
+        pytest.param(dict(coords=False), id="no_coords"),
+        pytest.param(dict(planes=(0, 2, 1, 3, 4, 5)), id="longer_than_4"),
     ],
 )
 def test_declines(kwargs):
