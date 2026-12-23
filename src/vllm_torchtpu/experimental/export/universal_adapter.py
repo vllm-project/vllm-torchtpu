@@ -614,7 +614,7 @@ def _load_mtp_draft(vllm_config: Any, target: nn.Module) -> nn.Module | None:
     from vllm.model_executor.model_loader import get_model_loader
 
     spec = vllm_config.speculative_config
-    if spec is None or spec.method != "mtp":
+    if spec is None or spec.method not in ("mtp", "eagle3"):
         return None
     target_attn_layer_names = set(
         get_layers_from_vllm_config(vllm_config, AttentionLayerBase)  # type: ignore[type-abstract]
@@ -629,7 +629,14 @@ def _load_mtp_draft(vllm_config: Any, target: nn.Module) -> nn.Module | None:
         )
         draft = loader(vllm_config=draft_vllm_config, model_config=draft_model_config)
     _share_embedding_and_lm_head(draft, target)
-    _share_target_kv_cache(draft, target, target_attn_layer_names)
+    if spec.method == "eagle3":
+        from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+            set_eagle3_aux_hidden_state_layers,
+        )
+
+        set_eagle3_aux_hidden_state_layers(target, spec)
+    else:
+        _share_target_kv_cache(draft, target, target_attn_layer_names)
     return draft
 
 
@@ -1921,12 +1928,34 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             )
         return self._draft_model
 
+    def _is_eagle3_draft(self) -> bool:
+        if self._mtp_draft is None or self._vllm_config is None:
+            return False
+        spec = getattr(self._vllm_config, "speculative_config", None)
+        return spec is not None and getattr(spec, "method", None) == "eagle3"
+
+    def drafter_intermediates(self) -> Sequence[str] | None:
+        if self._is_eagle3_draft():
+            return (draft_model.AUX_HIDDEN_STATES,)
+        return None
+
     def forward_extra_outputs(self) -> list[tuple[str, int]]:
         """`(name, width)` of the `[B, width]` intermediates `forward` returns
-        after `hidden_states`: with a separate draft model,
-        `aux_hidden_states`, the residual stream entering each of the draft's
-        target layers (after layer `target_layer_ids[i]`), concatenated, as
-        wide as the draft's `fc` input."""
+        after `hidden_states`: with a separate draft model (DSpark/DFlash) or
+        EAGLE3 draft, `aux_hidden_states`, the residual stream entering each of
+        the draft's target layers, concatenated, as wide as the draft's `fc`
+        input."""
+        if self._is_eagle3_draft():
+            draft = self._require_mtp_draft()
+            fc = getattr(getattr(draft, "model", draft), "fc", None) or getattr(
+                draft, "fc", None
+            )
+            if fc is None:
+                raise NotImplementedError(
+                    "an EAGLE3 draft without an `fc` projection is not supported "
+                    "by export"
+                )
+            return [(draft_model.AUX_HIDDEN_STATES, int(fc.input_size))]
         if not self._drafts_with_draft_model():
             return []
         fc = getattr(self._require_draft_model().model, "fc", None)
@@ -2155,7 +2184,8 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         query_start_loc: Any,
         req_dist: Any,
         last_token_indices: Any,
-        hidden_states: Any,
+        hidden_states: Any | None = None,
+        aux_hidden_states: Any | None = None,
         draft_slots: int | None = None,
     ) -> tuple[Sequence[Any], Any]:
         """Drafts `K` tokens per request with the MTP draft.
@@ -2255,11 +2285,14 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         def greedy(hidden: Any) -> Any:
             return self.greedy_tokens(hidden, lm_head)
 
+        initial_hidden = (
+            aux_hidden_states if aux_hidden_states is not None else hidden_states
+        )
         last, hidden = Eagle3Proposer._unwrap_model_out(
             run(
                 input_ids,
                 positions,
-                hidden_states,
+                initial_hidden,
                 make_attention_metadata(
                     input_positions=positions,
                     block_tables=block_tables,

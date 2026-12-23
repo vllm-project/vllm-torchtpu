@@ -376,11 +376,15 @@ _SPECULATIVE_FIELDS = {
     "dflash": frozenset(
         {"method", "num_speculative_tokens", "model", "draft_tensor_parallel_size"}
     ),
+    "eagle3": frozenset(
+        {"method", "num_speculative_tokens", "model", "draft_tensor_parallel_size"}
+    ),
 }
 # The method an artifact declares for each: the runtime protocol, not the
 # draft's name. A DFlash draft is driven exactly like a DSpark one (its own paged
-# KV, the target's aux hidden states, one block per step).
-_ARTIFACT_METHOD = {"dflash": "dspark"}
+# KV, the target's aux hidden states, one block per step), and an EAGLE3 draft
+# runs the same autoregressive draft loop as MTP over `aux_hidden_states`.
+_ARTIFACT_METHOD = {"dflash": "dspark", "eagle3": "mtp"}
 SPECULATIVE_METHODS = tuple(_SPECULATIVE_FIELDS)
 
 
@@ -429,14 +433,14 @@ def export_speculative_config(
         cfg.setdefault("prompt_lookup_min", lookup_max)
         out["prompt_lookup_max"] = lookup_max
         out["prompt_lookup_min"] = positive("prompt_lookup_min")
-    if method in ("dspark", "dflash") and (
+    if method in ("dspark", "dflash", "eagle3") and (
         not isinstance(cfg.get("model"), str) or not cfg["model"]
     ):
         raise ValueError(
             f"--speculative-config method {method!r} needs the draft model's "
             "checkpoint as 'model'"
         )
-    if method in ("mtp", "dspark", "dflash"):
+    if method in ("mtp", "dspark", "dflash", "eagle3"):
         draft_tp = cfg.get("draft_tensor_parallel_size", tensor_parallel_size)
         if draft_tp != tensor_parallel_size:
             raise ValueError(
