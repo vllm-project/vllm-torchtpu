@@ -317,3 +317,29 @@ def test_gumbel_noise_from_uniform_stays_finite_at_endpoints():
     g = sampling.gumbel_noise_from_uniform(u)
     assert torch.isfinite(g).all()
     assert float(g[0]) < float(g[1]) < float(g[2])
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_candidate_blocks_with_masked_logits_compiled(dtype):
+    gen = torch.Generator().manual_seed(0)
+    vocab_size = 128 * 400
+    logits = (torch.randn(4, vocab_size, generator=gen) * 3).to(dtype)
+    logits[:, -200:] = float("-inf")
+    logits[:, 5000] = float("-inf")
+    logits[3] = float("-inf")
+    logits[3, 100:160] = torch.randn(60, generator=gen).to(dtype)
+    top_k = torch.full((4, 1), 20, dtype=torch.int32)
+    top_p_val = 1.0 if dtype == torch.bfloat16 else 0.95
+    top_p = torch.full((4, 1), top_p_val, dtype=torch.float32)
+
+    expected = sampling.apply_top_k_top_p(logits.float(), top_k, top_p).to(dtype)
+    compiled = torch.compile(
+        lambda x, k, p: sampling.apply_top_k_top_p_candidates(x, k, p, 64),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    result = compiled(logits.to("tpu"), top_k.to("tpu"), top_p.to("tpu")).cpu()
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)

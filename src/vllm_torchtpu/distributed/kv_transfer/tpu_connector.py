@@ -53,7 +53,13 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    MambaSpec,
+    get_kv_cache_spec_sliding_window,
+    get_mamba_prefill_checkpoint_position,
+    iter_layer_specs,
+)
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
@@ -80,6 +86,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     is_kimi_architecture,
+    raiden_dsv4_admission_topology,
     raiden_qwen35_admission_topology,
     validate_raiden_pd_config,
 )
@@ -286,17 +293,6 @@ def _stage3_recycled_transfer_pages(
     )
 
 
-def _stage3_group_window_tokens(group_spec: Any) -> int | None:
-    """The sliding window of a cache group, or None if it is full attention."""
-    # A UniformTypeKVCacheSpecs wrapper has no sliding_window of its own, and
-    # its layers are uniform, so any one of them answers for the group.
-    specs = getattr(group_spec, "kv_cache_specs", None)
-    if specs:
-        group_spec = next(iter(specs.values()))
-    window = getattr(group_spec, "sliding_window", None)
-    return int(window) if window else None
-
-
 def _stage3_transfer_groups(
     kv_cache_groups: Sequence[Any],
     *,
@@ -321,10 +317,13 @@ def _stage3_transfer_groups(
         _Stage3TransferGroup(
             cache_group_index=index,
             page_tokens=int(group.kv_cache_spec.block_size),
-            window_tokens=_stage3_group_window_tokens(group.kv_cache_spec),
+            window_tokens=get_kv_cache_spec_sliding_window(group.kv_cache_spec),
         )
         for index, group in enumerate(kv_cache_groups)
-        if not isinstance(group.kv_cache_spec, MambaSpec)
+        if not any(
+            isinstance(spec, MambaSpec)
+            for spec in iter_layer_specs(group.kv_cache_spec)
+        )
     )
     if not groups:
         raise ValueError(
@@ -732,10 +731,14 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         self._stage3_mamba_group_indices: list[int] = []
         speculative_depths: set[int] = set()
         for index, group in enumerate(kv_cache_config.kv_cache_groups):
-            spec = group.kv_cache_spec
-            if isinstance(spec, MambaSpec):
+            depths = {
+                spec.num_speculative_blocks
+                for spec in iter_layer_specs(group.kv_cache_spec)
+                if isinstance(spec, MambaSpec)
+            }
+            if depths:
                 self._stage3_mamba_group_indices.append(index)
-                speculative_depths.add(spec.num_speculative_blocks)
+                speculative_depths |= depths
         assert len(speculative_depths) <= 1, (
             "Stage-3 requires a uniform speculative depth across Mamba "
             f"KV cache groups: depths={speculative_depths}"
@@ -748,7 +751,9 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         logger.info("TPURaidenConnector --> using Raiden backend")
 
         if role == KVConnectorRole.SCHEDULER:
-            scheduler = TPURaidenConnectorScheduler(vllm_config)
+            scheduler = TPURaidenConnectorScheduler(
+                vllm_config, hash_block_size=kv_cache_config.hash_block_size
+            )
             scheduler._stage3_fa_group_index = self._stage3_fa_group_index
             scheduler._stage3_transfer_groups = self._stage3_transfer_groups
             scheduler._stage3_mamba_group_indices = self._stage3_mamba_group_indices
@@ -962,12 +967,33 @@ TPUConnector = TPURaidenConnector
 class TPURaidenConnectorScheduler:
     """Scheduler half for the Raiden Stage-3 transfer backend."""
 
-    def __init__(self, vllm_config: "VllmConfig"):
+    def __init__(
+        self, vllm_config: "VllmConfig", *, hash_block_size: int | None = None
+    ):
         self.vllm_config = vllm_config
         assert vllm_config.kv_transfer_config is not None
         self.config = vllm_config.kv_transfer_config
         self.is_producer = self.config.is_kv_producer
         self.block_size = vllm_config.cache_config.block_size
+
+        self._hash_block_size = hash_block_size
+        extra = _get_extra_config(vllm_config)
+
+        def nonnegative(key: str) -> int:
+            value = _as_int(extra.get(key, 0))
+            if value is None or value < 0:
+                raise ValueError(f"{key} must be a non-negative integer")
+            return value
+
+        self._destination_hash_block_size = nonnegative("destination_hash_block_size")
+        self._destination_lookahead = nonnegative(
+            "destination_num_hash_lookahead_tokens"
+        )
+        self._destination_drop_eagle_block = extra.get(
+            "destination_drop_eagle_block", False
+        )
+        if not isinstance(self._destination_drop_eagle_block, bool):
+            raise ValueError("destination_drop_eagle_block must be a boolean")
 
         # Populated by request_finished() / _stage3_register_ahead() on P.
         self.reqs_to_send: dict[ReqId, SendMeta] = {}
@@ -1012,22 +1038,29 @@ class TPURaidenConnectorScheduler:
         self._stage3_early_sends: dict[str, int] = {}
         self.reqs_to_release: dict[ReqId, int] = {}
 
+    def _stage3_handoff_prefix(self, request: "Request") -> int:
+        """Use a positive decode checkpoint that preserves all multimodal items."""
+        fallback = request.num_prompt_tokens - 1
+        if (
+            not self._stage3_mamba_group_indices
+            or not self._destination_hash_block_size
+        ):
+            return fallback
+        keep = get_mamba_prefill_checkpoint_position(
+            request.num_prompt_tokens,
+            self._destination_hash_block_size,
+            self._destination_drop_eagle_block,
+            num_hash_lookahead_tokens=self._destination_lookahead,
+        )
+        if not keep or any(
+            item.mm_position.offset + item.mm_position.length > keep
+            for item in request.mm_features
+        ):
+            return fallback
+        return keep
+
     def _maybe_truncate_prompt_for_handoff(self, request: "Request") -> None:
-        """P-side: drop the last prompt token so P stops where the handoff does.
-
-        The transfer always excludes the final prompt token, since D recomputes
-        it to get its first logits. If P computes it anyway, P sits one token
-        ahead of what it publishes, and anything derived from how far P ran
-        disagrees with the transfer extent.
-
-        Two things depend on that. Mamba state advances with every token, so
-        shipping h(N) would have D advance the recurrence over token N a second
-        time; stopping at N-1 ships h(N-1) and D's recompute gives h(N). A
-        sliding window frees pages against `num_computed_tokens` while the
-        connector skips those pages against the transfer extent, and the two
-        disagree whenever `N - W + 1` lands on a page boundary. Stopping at N-1
-        feeds both formulas the same input.
-        """
+        """Stop the producer at the published prefix, at least one token short."""
         if request.num_prompt_tokens <= 1:
             return
         params = request.kv_transfer_params
@@ -1035,9 +1068,15 @@ class TPURaidenConnectorScheduler:
             return
         if request.prompt_token_ids is None:
             return
-        next_prompt_token_id = request.prompt_token_ids.pop()
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
+        keep = self._stage3_handoff_prefix(request)
+        next_prompt_token_id = request.prompt_token_ids[keep]
+        assert self._hash_block_size is not None
+        del request.prompt_token_ids[keep:]
+        del request._all_token_ids[keep:]
+        request.num_prompt_tokens = keep
+        request.truncate_block_hashes(
+            self._hash_block_size, self.vllm_config.num_hash_lookahead_tokens
+        )
         if request.kv_transfer_params is None:
             request.kv_transfer_params = {}
         request.kv_transfer_params["_p_side_truncated"] = True
@@ -1046,7 +1085,7 @@ class TPURaidenConnectorScheduler:
         )
 
     def _stage3_truncates_prompt(self) -> bool:
-        """Whether P must stop one token short of the prompt.
+        """Whether P must stop at the handoff prefix instead of the full prompt.
 
         Mamba state and sliding-window page recycling both key off how far P
         actually ran. A model with neither can run to the end of the prompt,
@@ -1152,6 +1191,13 @@ class TPURaidenConnectorScheduler:
         src_parallelism = _as_int(params.get("src_parallelism"))
         if src_parallelism is None or src_parallelism <= 0:
             return "Stage-3 source transfer parallelism must be a positive integer"
+        if _use_raiden_dsv4_admission() and src_parallelism != 1:
+            # DSv4 moves whole requests between DP ranks, so a DSv4 producer
+            # is one source unit.
+            return (
+                "Stage-3 DSv4 admission requires src_parallelism=1, got "
+                f"{src_parallelism}"
+            )
         tp_size = int(self.vllm_config.parallel_config.tensor_parallel_size)
         dcp_size = int(self.vllm_config.parallel_config.decode_context_parallel_size)
         if not _uses_tp_stage3_source(self.vllm_config) and (
@@ -1704,7 +1750,7 @@ class TPURaidenConnectorScheduler:
         if isinstance(finish_params, dict) and bool(
             finish_params.get("_p_side_truncated")
         ):
-            # The producer already dropped one token; N-1 is already applied.
+            # The producer already stopped at the published handoff prefix.
             # It also makes num_tokens equal computed_tokens, which the
             # sliding-window skip needs: the allocator freed against
             # computed_tokens, and any other value picks a different page
@@ -1858,13 +1904,7 @@ class TPURaidenConnectorScheduler:
             raise ValueError("TPU_RAIDEN_ENGINE_ID must not be empty")
         if src_parallelism <= 0:
             raise ValueError("TPU_RAIDEN_TRANSFER_PARALLELISM must be positive")
-        if _use_raiden_dsv4_admission():
-            if src_parallelism != 1:
-                raise ValueError(
-                    "Stage-3 DSv4 producer transfer parallelism must be 1 "
-                    f"under DP attention; got {src_parallelism}"
-                )
-        elif _uses_tp_stage3_source(self.vllm_config):
+        if _uses_tp_stage3_source(self.vllm_config):
             tp_size = int(parallel_config.tensor_parallel_size or 1)
             if src_parallelism != tp_size:
                 raise ValueError(
@@ -2281,7 +2321,10 @@ class TPURaidenConnectorWorker:
         group_ordinals: dict[str, int] = {}
         ordinal = 0
         for group in kv_cache_groups:
-            if not isinstance(group.kv_cache_spec, MambaSpec):
+            if not any(
+                isinstance(spec, MambaSpec)
+                for spec in iter_layer_specs(group.kv_cache_spec)
+            ):
                 continue
             for layer_name in group.layer_names:
                 group_ordinals[layer_name] = ordinal
@@ -2671,7 +2714,9 @@ class TPURaidenConnectorWorker:
 
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
-        topology = self._raiden_dsv4_admission_topology()
+        topology = raiden_dsv4_admission_topology(
+            self.vllm_config, is_producer=self.is_producer
+        )
         role = "kv_producer" if self.is_producer else "kv_consumer"
         named_kv_caches = self.named_kv_caches
         if not named_kv_caches:
@@ -2791,21 +2836,6 @@ class TPURaidenConnectorWorker:
         self._stage3_dsv4_transfer_groups = transfer_groups
         return tuple(pools)
 
-    def _raiden_dsv4_admission_topology(self) -> str:
-        """Step 1: P and D run the same DP-attention sharding, so each rank
-        owns whole requests and there is nothing to stripe."""
-        parallel_config = self.vllm_config.parallel_config
-        pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
-        tp_size = int(self.tp_size)
-        dp_size = int(parallel_config.data_parallel_size or 1)
-        if pcp_size != 1 or tp_size != 1:
-            raise ValueError(
-                "Raiden DSv4 admission supports DP attention only "
-                f"(tp1/pcp1); got tensor_parallel_size={tp_size}, "
-                f"prefill_context_parallel_size={pcp_size}"
-            )
-        return f"dp{dp_size}_prefill" if self.is_producer else f"dp{dp_size}_decode"
-
     @staticmethod
     def _measure_raiden_dsv4_layout(
         manifest: Any, *, rope_in_graph: bool
@@ -2915,17 +2945,9 @@ class TPURaidenConnectorWorker:
 
     def _validate_stage3_transfer_parallelism(self, transfer_parallelism: int) -> None:
         """The producer must shard the transfer over exactly the rank set its
-        byte-span lowering assumes: TP ranks for GLM and Kimi, a single rank
-        for DSv4, PCP ranks otherwise."""
-        if _use_raiden_dsv4_admission():
-            # DP attention: every rank owns whole requests, so there is one
-            # transfer rank and no page striping.
-            if transfer_parallelism != 1:
-                raise ValueError(
-                    "DSv4 producer transfer parallelism must be 1 under DP "
-                    f"attention; got {transfer_parallelism}"
-                )
-            return
+        byte-span lowering assumes: TP ranks for GLM and Kimi, and PCP * TP
+        ranks otherwise (DSv4 passes the general check because startup
+        validation forces tp1/pcp1/pp1 and parallelism 1)."""
         if _uses_tp_stage3_source(self.vllm_config):
             if transfer_parallelism != self.tp_size:
                 raise ValueError(
