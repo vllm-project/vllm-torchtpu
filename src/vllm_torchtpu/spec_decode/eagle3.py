@@ -28,6 +28,12 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_flags import (
+    DRAFT_SEED_DEVICE_INDICES_KEY,
+    DRAFT_SEED_FUSED_KEY,
+    PROPOSE_DEVICE_CONSTANTS_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.core.kv_cache_compat import is_full_attention_entry
@@ -120,17 +126,6 @@ def _narrow_target_md(
     return result
 
 
-def _step0_gather_indices(
-    last_token_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(owner_mask, safe_gather_indices)` of step 0's per-request rows.
-
-    Clamped, not raw: a PCP-localized index is -1 for a row this rank does not
-    own, and -1 would wrap to the last row; the mask drops those rows later.
-    """
-    return last_token_indices.ge(0), last_token_indices.clamp_min(0)
-
-
 class _ChunkLoopInputs(NamedTuple):
     """A chunk's one-query-per-request attention inputs, shared by every loop
     step."""
@@ -138,6 +133,89 @@ class _ChunkLoopInputs(NamedTuple):
     rejected_dev: torch.Tensor | None
     query_start_loc: torch.Tensor
     request_distribution: torch.Tensor
+
+
+def _async_draft_seed_impl(
+    next_tokens: torch.Tensor,
+    num_draft: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    num_reqs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute `(last_token_indices int64, next_token_ids int32, num_rejected int32)`
+    of shape `[width]` from on-device rejection-sampler output; padding rows
+    repeat the last real request and report zero rejections."""
+    width = next_tokens.shape[0]
+    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
+    next_token_ids = (
+        next_tokens.gather(1, (num_valid - 1).unsqueeze(1)).squeeze(1).to(torch.int32)
+    )
+    num_draft = num_draft[:width].to(torch.int64)
+    accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft)
+    num_rejected = (num_draft - accepted_drafts).to(torch.int32)
+    qsl_end = query_start_loc[1 : width + 1].to(torch.int64)
+    if qsl_end.shape[0] < width:
+        qsl_end = torch.cat([qsl_end, qsl_end[-1:].expand(width - qsl_end.shape[0])])
+    last_token_indices = qsl_end - 1 - num_rejected.to(torch.int64)
+    valid = torch.arange(width, device=next_tokens.device) < num_reqs
+    last = (num_reqs - 1).view(1)
+    last_token_indices = torch.where(
+        valid, last_token_indices, last_token_indices.index_select(0, last)
+    )
+    next_token_ids = torch.where(
+        valid, next_token_ids, next_token_ids.index_select(0, last)
+    )
+    num_rejected = torch.where(valid, num_rejected, torch.zeros_like(num_rejected))
+    return last_token_indices, next_token_ids, num_rejected
+
+
+def _async_seed_inputs_impl(
+    next_tokens: torch.Tensor,
+    num_draft: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    num_reqs: torch.Tensor,
+    input_ids: torch.Tensor,
+    p: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused async draft seed + input shift/scatter + `[p]` gather-index pad."""
+    last_token_indices, next_token_ids, num_rejected = _async_draft_seed_impl(
+        next_tokens, num_draft, query_start_loc, num_reqs
+    )
+    shifted = input_ids
+    if input_ids.shape[0] > 1:
+        shifted = torch.cat((input_ids[1:], input_ids[-1:]), dim=0)
+    draft_input_ids = shifted.index_put(
+        (last_token_indices,), next_token_ids.to(input_ids.dtype)
+    )
+    gather_indices = _maybe_pad_dim0(last_token_indices[:p], p)
+    return draft_input_ids, gather_indices, num_rejected
+
+
+# The chunk's input_ids carry the draft forward's dynamic-dim marks; see
+# static_shape_args_owned.
+_async_seed_inputs_compiled = static_shape_args_owned(
+    tpu_compile(_async_seed_inputs_impl)
+)
+
+
+def _device_int64_indices_impl(indices_i32: torch.Tensor) -> torch.Tensor:
+    """Cast an int32 index vector to int64 on-device so every caller shares the
+    same XLA layout as compiled int64 index outputs."""
+    return indices_i32.to(torch.int64)
+
+
+_device_int64_indices_compiled = static_shape_args_owned(
+    tpu_compile(_device_int64_indices_impl)
+)
+
+
+def _device_int64_indices(indices_i32: torch.Tensor) -> torch.Tensor:
+    """`_device_int64_indices_compiled` on TPU, the eager impl on CPU (tests)."""
+    fn = (
+        _device_int64_indices_compiled
+        if indices_i32.device.type == "tpu"
+        else _device_int64_indices_impl
+    )
+    return fn(indices_i32)
 
 
 if TYPE_CHECKING:
@@ -737,10 +815,14 @@ class Eagle3Proposer:
             padded_nr = np.zeros(knr, dtype=np.int32)
             padded_nr[: chunk.num_reqs] = num_rejected.astype(np.int32, copy=False)
             rejected_dev = torch.from_numpy(padded_nr).to(runner.device)
-        qsl_np = np.minimum(np.arange(knr + 1, dtype=np.int32), chunk.num_reqs)
-        query_start_loc = stage_h2d_upload(runner, torch.from_numpy(qsl_np))
-        request_distribution = stage_h2d_upload(
-            runner, torch.tensor([chunk.num_reqs] * 3, dtype=torch.int32)
+        n = chunk.num_reqs
+        query_start_loc = self._device_constant(
+            ("loop_qsl", knr, n),
+            lambda: torch.from_numpy(np.minimum(np.arange(knr + 1, dtype=np.int32), n)),
+        )
+        request_distribution = self._device_constant(
+            ("loop_reqdist", n),
+            lambda: torch.tensor([n] * 3, dtype=torch.int32),
         )
         return _ChunkLoopInputs(rejected_dev, query_start_loc, request_distribution)
 
@@ -1228,6 +1310,20 @@ class Eagle3Proposer:
         ).argmax(dim=-1)
         return (draft_id + d2t[draft_id]).to(torch.int32)
 
+    def _device_constant(self, key, build) -> torch.Tensor:
+        """A small read-only device tensor that depends only on `key` (e.g.
+        the request count), uploaded once instead of every step."""
+        if not additional_config_bool(
+            getattr(self, "vllm_config", None), PROPOSE_DEVICE_CONSTANTS_KEY
+        ):
+            return stage_h2d_upload(self.runner, build())
+        cache = self.__dict__.setdefault("_device_constants", {})
+        t = cache.get(key)
+        if t is None:
+            t = stage_h2d_upload(self.runner, build())
+            cache[key] = t
+        return t
+
     @static_shape_args_owned
     @tpu_compile
     def _draft_gather_rows(
@@ -1243,6 +1339,7 @@ class Eagle3Proposer:
         # indexing), these three gathers are eager ops the DEFER_AND_FUSE path
         # fuses with the step's seq_lens/positions arithmetic into a per-context
         # program. index_select is value-identical to x[indices].
+        indices = indices.clamp_min(0)
         pos_rows = (
             torch.index_select(positions, 1, indices)
             if positions.ndim == 2
@@ -1427,18 +1524,21 @@ class Eagle3Proposer:
             # [p, h] / [p] carries + first-pass draft token, computed in compiled
             # regions (the three gathers, then lm-head+argmax) so torch-tpu's
             # eager DEFER_AND_FUSE path can't fuse them into per-context programs.
-            owner_mask, safe_gather_indices = _step0_gather_indices(last_token_indices)
+            # The gathers clamp their indices themselves: a PCP-localized
+            # index is -1 for a row this rank does not own, and -1 would wrap
+            # to the buffer's last row. (Kept inside the compiled gathers so
+            # the clamp is not its own eager program every step.)
             if self._share_mtp_indices:
                 saved_topk_per_chunk.append(
-                    self._mtp_compact_and_save(safe_gather_indices)
+                    self._mtp_compact_and_save(last_token_indices.clamp_min(0))
                 )
             hidden_carry, positions_carry, last_hidden_carry = self._draft_gather_rows(
-                hidden, positions, last_hidden, safe_gather_indices
+                hidden, positions, last_hidden, last_token_indices
             )
             if chunk.pcp_draft_layout is not None:
                 last_hidden_carry = (
                     chunk.pcp_draft_layout.aggregate_request_aligned_tensor(
-                        last_hidden_carry, owner_mask
+                        last_hidden_carry, last_token_indices.ge(0)
                     )
                 )
             hidden_carry_per_chunk.append(hidden_carry)
@@ -1692,24 +1792,63 @@ class Eagle3Proposer:
             # on num_reqs; the rows past num_reqs are masked below.
             width = next_tokens_device.shape[0]
             nt = next_tokens_device
-            num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
-            last_valid_col = num_valid - 1
-            next_token_ids = (
-                nt.gather(1, last_valid_col.unsqueeze(1)).squeeze(1).to(torch.int32)
-            )
-            # Anchor the seed position at qsl_end-1 (like the sync path) using
-            # the REAL per-request draft count.
-            # num_draft is read on-device from the chunk's draft_lengths snapshot
-            # draft_lengths is None for a chunk with no spec metadata.
+            # Partial-prefill (discard) requests have no sampled token; the
+            # eager path below seeds them from the host request state.
+            ov_i = [i for i in range(num_reqs) if start + i in discard_set]
+            # num_draft is read on-device from the chunk's draft_lengths
+            # snapshot; draft_lengths is None for a chunk with no spec metadata.
             if chunk.draft_lengths is not None:
-                num_draft_dev = chunk.draft_lengths[:width].to(torch.int64)
+                num_draft_full = chunk.draft_lengths
             else:
                 num_draft_np = np.zeros(width, dtype=np.int64)
                 num_draft_np[:num_reqs] = [
                     len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
                     for rid in req_ids
                 ]
-                num_draft_dev = stage_h2d_upload(runner, torch.from_numpy(num_draft_np))
+                num_draft_full = stage_h2d_upload(
+                    runner, torch.from_numpy(num_draft_np)
+                )
+            if (
+                not ov_i
+                and additional_config_bool(
+                    getattr(self, "vllm_config", None), DRAFT_SEED_FUSED_KEY
+                )
+                and nt.device.type == "tpu"
+            ):
+                # Seed, input shift/scatter and gather pad in one program.
+                draft_input_ids, gather_indices, num_rejected_out = (
+                    _async_seed_inputs_compiled(
+                        nt,
+                        num_draft_full,
+                        chunk.attn_ctx.query_start_loc,
+                        self._device_constant(
+                            ("num_reqs", num_reqs),
+                            lambda: torch.tensor(num_reqs, dtype=torch.int64),
+                        ),
+                        chunk.input_ids,
+                        p,
+                    )
+                )
+                if chunk.pcp_draft_layout is not None:
+                    draft_input_ids, gather_indices = (
+                        chunk.pcp_draft_layout.localize_token_tensor_and_gather_indices(
+                            draft_input_ids,
+                            gather_indices,
+                            num_valid_gathers=num_reqs,
+                        )
+                    )
+                return (
+                    draft_input_ids,
+                    chunk.position_ids,
+                    gather_indices,
+                    num_rejected_out,
+                )
+            num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
+            last_valid_col = num_valid - 1
+            next_token_ids = (
+                nt.gather(1, last_valid_col.unsqueeze(1)).squeeze(1).to(torch.int32)
+            )
+            num_draft_dev = num_draft_full[:width].to(torch.int64)
             accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft_dev)
             num_rejected_out = (num_draft_dev - accepted_drafts).to(torch.int32)
             # qsl_end already lives on-device in the chunk's attn context (the
@@ -1761,9 +1900,17 @@ class Eagle3Proposer:
             # Gathered from the whole device_seed, not the chunk's slice of
             # it, so no op has the chunk's request count as a shape.
             rows = np.minimum(np.arange(p), num_reqs - 1)
-            last_token_indices = stage_h2d_upload(
-                runner, torch.from_numpy(last_token_indices_np[rows])
+            use_dev_idx = additional_config_bool(
+                getattr(self, "vllm_config", None), DRAFT_SEED_DEVICE_INDICES_KEY
             )
+            lti_dtype = np.int32 if use_dev_idx else np.int64
+            lti_dev = stage_h2d_upload(
+                runner,
+                torch.from_numpy(
+                    last_token_indices_np[rows].astype(lti_dtype, copy=False)
+                ),
+            )
+            last_token_indices = _device_int64_indices(lti_dev) if use_dev_idx else lti_dev
             seed = device_seed.index_select(
                 0, stage_h2d_upload(runner, torch.from_numpy(start + rows))
             ).to(torch.int32)
@@ -1796,13 +1943,20 @@ class Eagle3Proposer:
         if next_tokens_device is None and device_seed is None:
             # Pure sync: build the padded index + values on the host (free H2D,
             # no recompile), then scatter at the constant [p] shape.
-            lti_p_np = np.full(p, last_token_indices_np[-1], dtype=np.int64)
+            use_dev_idx = additional_config_bool(
+                getattr(self, "vllm_config", None), DRAFT_SEED_DEVICE_INDICES_KEY
+            )
+            lti_dtype = np.int32 if use_dev_idx else np.int64
+            lti_p_np = np.full(p, last_token_indices_np[-1], dtype=lti_dtype)
             lti_p_np[:num_reqs] = last_token_indices_np
             ntids_p_np = np.full(
                 p, next_token_ids_np[-1], dtype=next_token_ids_np.dtype
             )
             ntids_p_np[:num_reqs] = next_token_ids_np
-            last_token_indices = torch.from_numpy(lti_p_np).to(runner.device)
+            lti_dev = torch.from_numpy(lti_p_np).to(runner.device)
+            last_token_indices = (
+                _device_int64_indices(lti_dev) if use_dev_idx else lti_dev
+            )
             next_token_ids = torch.from_numpy(ntids_p_np).to(runner.device)
             draft_input_ids = self._draft_seed_input_ids(
                 chunk.input_ids, last_token_indices, next_token_ids
@@ -2235,6 +2389,10 @@ class Eagle3Proposer:
             return
         self._precompile_combine_hidden_states()
         self._precompile_draft_seed()
+        if additional_config_bool(
+            getattr(self, "vllm_config", None), DRAFT_SEED_FUSED_KEY
+        ):
+            self._precompile_async_seed_inputs()
         self._precompile_compute_logits()
 
     def _draft_hidden_size(self) -> int:
@@ -2368,16 +2526,69 @@ class Eagle3Proposer:
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
         )
         seed_token_paddings = self._seed_token_paddings()
+        use_dev_idx = additional_config_bool(
+            getattr(self, "vllm_config", None), DRAFT_SEED_DEVICE_INDICES_KEY
+        )
         with runner._precompile_timed("drafter seed_input_ids"):
             for T in seed_token_paddings:
                 for p in idx_sizes:
                     if p > T:
                         continue
                     ids = torch.zeros(T, dtype=torch.int32).to(runner.device)
-                    lti = torch.zeros(p, dtype=torch.int64).to(runner.device)
+                    lti = (
+                        _device_int64_indices(
+                            torch.zeros(p, dtype=torch.int32).to(runner.device)
+                        )
+                        if use_dev_idx
+                        else torch.zeros(p, dtype=torch.int64).to(runner.device)
+                    )
                     nti = torch.zeros(p, dtype=torch.int32).to(runner.device)
                     out = self._draft_seed_input_ids(ids, lti, nti)
                     synchronize_tensors(out)
+
+    def _async_seed_warm_keys(self, T: int, width: int) -> list[tuple[int, int]]:
+        """(loop bucket p, query-start width) pairs `_async_seed_inputs_compiled`
+        reaches at token bucket `T` and request bucket `width`."""
+        import bisect
+
+        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
+
+        runner = self.runner
+        reqs = sorted(runner.num_reqs_paddings)
+        qsl_widths = {
+            w + 1
+            for w in (runner.num_reqs_max_model_len, runner.num_reqs_most_model_len)
+            if w
+        }
+        prev = reqs[bisect.bisect_left(reqs, width) - 1] if width != reqs[0] else 0
+        ps = {
+            _get_padded_token_len(runner.num_tokens_paddings, n)
+            for n in range(prev + 1, min(width, self._max_loop_bucket()) + 1)
+        }
+        return [
+            (p, q) for p in sorted(x for x in ps if x <= T) for q in sorted(qsl_widths)
+        ]
+
+    def _precompile_async_seed_inputs(self) -> None:
+        """Warm `_async_seed_inputs_compiled` at every reachable `(T, width, p, q)`."""
+        runner = self.runner
+        if runner.device.type != "tpu":
+            return
+        k = self.speculative_config.num_speculative_tokens
+        with runner._precompile_timed("drafter fused async seed"):
+            for T in self._seed_token_paddings():
+                ids = torch.zeros(T, dtype=torch.int32).to(runner.device)
+                n_dev = torch.tensor(1, dtype=torch.int64).to(runner.device)
+                for width in sorted(runner.num_reqs_paddings):
+                    nt = torch.zeros((width, k + 1), dtype=torch.int32).to(
+                        runner.device
+                    )
+                    nd = torch.zeros(width, dtype=torch.int32).to(runner.device)
+                    for p, q in self._async_seed_warm_keys(T, width):
+                        qsl = torch.zeros(q, dtype=torch.int32).to(runner.device)
+                        synchronize_tensors(
+                            _async_seed_inputs_compiled(nt, nd, qsl, n_dev, ids, p)
+                        )
 
     def _precompile_compute_logits(self) -> None:
         runner = self.runner
