@@ -6183,10 +6183,9 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
     assert parked_rejected.shape == (rows,)
 
 
-def test_submit_deferred_kv_loads_calls_connector_hook_and_ordering(monkeypatch):
+def test_submit_deferred_kv_loads_calls_connector_hook(monkeypatch):
     """`_submit_deferred_kv_loads` invokes `submit_deferred_loads` when the
-    active KV connector provides it, stays a no-op otherwise, and runs before
-    `_modify_prev_results` / `get_finished_kv_transfers` in `sample_tokens`."""
+    active KV connector provides it and stays a no-op otherwise."""
     runner = object.__new__(TPUModelRunner)
     calls: list[str] = []
 
@@ -6203,14 +6202,3 @@ def test_submit_deferred_kv_loads_calls_connector_hook_and_ordering(monkeypatch)
     monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: connector)
     runner._submit_deferred_kv_loads()
     assert calls == ["submitted"]
-
-    sample_src = inspect.getsource(TPUModelRunner.sample_tokens)
-    submit = sample_src.index("self._submit_deferred_kv_loads()")
-    wait = sample_src.index("self._modify_prev_results()", submit)
-    poll = sample_src.index("self._build_kv_connector_output(scheduler_output)", submit)
-    assert submit < wait < poll
-
-    finished_src = inspect.getsource(TPUModelRunner.get_finished_kv_transfers)
-    assert finished_src.index("self._submit_deferred_kv_loads()") < finished_src.index(
-        "kv_connector.clear_connector_metadata()"
-    )

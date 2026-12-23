@@ -110,6 +110,13 @@ class TPUMultiConnector(MultiConnector):
             if fn is not None:
                 fn(runner)
 
+    def submit_deferred_loads(self) -> None:
+        """Forward deferred KV-load submission to children that support it."""
+        for c in self._connectors:
+            fn = getattr(c, "submit_deferred_loads", None)
+            if fn is not None:
+                fn()
+
     def get_block_ids_with_load_errors_group_index(self) -> int | None:
         """Return the KV cache group shared by all children's load errors.
 

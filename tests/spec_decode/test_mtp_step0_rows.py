@@ -11,15 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""MTP draft step 0 at decode rows (VLLM_TPU_MTP_DRAFT_DECODE_ROWS): the row
-count, the compiled wrappers' dims and inputs, and which program a chunk runs."""
+"""MTP draft step 0 at decode rows: row counts, wrappers, and dispatch."""
 
+import contextlib
+import inspect
 import types
 
 import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu import model_features
+from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.spec_decode import eagle3, mtp_loop_model
 from vllm_torchtpu.spec_decode.mtp_loop_model import decode_rows_count
 
@@ -98,6 +101,15 @@ def test_step0_wrappers(monkeypatch):
     assert seen["dims"] == want
     assert out[:3, 0].tolist() == [3.0, 7.0, 11.0]
 
+    with pytest.raises(ValueError, match="tokens_per_request"):
+        mtp_loop_model.build_mtp_step0_rows_model(
+            vllm_config=None,
+            prefix="p",
+            mtp=FakeDraft(),
+            dynamic_arg_dims=DRAFT_DIMS,
+            tokens_per_request=0,
+        )
+
 
 def _proposer(capacity=128, decode=True):
     proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
@@ -123,7 +135,6 @@ def _proposer(capacity=128, decode=True):
             (
                 kw["step0_model"],
                 None if rows is None else rows.shape[0],
-                kw["serves"] is not None,
             )
         )
         return "last", "hidden"
@@ -150,10 +161,10 @@ def test_decode_step_runs_decode_rows_after_compiling_both():
     decode = proposer._decode_rows_model
     _step0(proposer, 256, 64)
     # First call: the capacity-row program once, the decode program twice.
-    assert calls == [(None, 128, False), (decode, 256, True), (decode, 256, True)]
+    assert calls == [(None, 128), (decode, 256), (decode, 256)]
     calls.clear()
     _step0(proposer, 128, 32)
-    assert calls == [(decode, 128, True)]
+    assert calls == [(decode, 128)]
 
 
 def test_steps_outside_the_decode_bound_keep_capacity_rows():
@@ -161,7 +172,7 @@ def test_steps_outside_the_decode_bound_keep_capacity_rows():
     _step0(proposer, 128, 33)  # more requests than 128 tokens' decode rows
     _step0(proposer, 512, 100)  # decode rows 128 = capacity: no bucket
     # The first call of the capacity-row program runs twice (compile).
-    assert calls == [(None, 128, False)] * 3
+    assert calls == [(None, 128)] * 3
     assert not proposer._decode_rows_serves(512)
     assert proposer._decode_rows_serves(448)
 
@@ -169,20 +180,22 @@ def test_steps_outside_the_decode_bound_keep_capacity_rows():
 def test_flag_off_keeps_capacity_rows():
     proposer, calls = _proposer(decode=False)
     _step0(proposer, 64, 16)
-    assert calls == [(None, 128, False)]
+    assert calls == [(None, 128)]
 
 
 def test_draft_padding_mask(monkeypatch):
-    """VLLM_TPU_MTP_DRAFT_PADDING_MASK: rows past the chunk's requests are
-    padding for the draft MoE (step 0 at its evaluated rows, the loop at p)."""
-    from vllm_torchtpu import envs
+    """Rows past the chunk's requests are padding for the draft MoE."""
     from vllm_torchtpu.layers.adapter import token_padding
 
     state = token_padding.TokenPaddingState.create(256, "cpu")
     state.update(96, 128)  # the target step: 96 real tokens of a 128 bucket
     monkeypatch.setattr(token_padding, "_padding_state", state)
-    monkeypatch.setattr(envs, "VLLM_TPU_MTP_DRAFT_PADDING_MASK", True)
-    proposer, calls = _proposer()
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(mtp_draft_padding_mask=True),
+    )
+    proposer, _ = _proposer()
     proposer.runner.device = "cpu"
     seen = []
 
@@ -198,7 +211,137 @@ def test_draft_padding_mask(monkeypatch):
         assert not mask[rows:].any()
     proposer._mark_draft_padding(24, 32)  # the loop at p = 32
     assert state.local_padding_mask.nonzero().flatten().tolist() == list(range(24, 32))
-    monkeypatch.setattr(envs, "VLLM_TPU_MTP_DRAFT_PADDING_MASK", False)
+    monkeypatch.setattr(model_features, "_current", model_features.SharedFeatures())
     state.update(96, 128)
     proposer._mark_draft_padding(24, 32)  # off: the target's mask stays
     assert state.local_padding_mask.nonzero().flatten().tolist() == list(range(96, 128))
+
+
+def test_resolve_draft_rows_requires_fused_loop_when_k_gt_1(monkeypatch):
+    proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
+    proposer.runner = types.SimpleNamespace(
+        _pcp_enabled=False, _dp_lockstep_enabled=lambda: False
+    )
+    proposer._share_mtp_indices = False
+    proposer.draft_model = types.SimpleNamespace(supports_draft_rows=True)
+    proposer.speculative_config = types.SimpleNamespace(
+        method="mtp", num_speculative_tokens=3
+    )
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(mtp_draft_rows=True),
+    )
+    proposer._mtp_fused_loop = None
+    assert not proposer._resolve_draft_rows()
+
+    proposer._mtp_fused_loop = object()
+    assert proposer._resolve_draft_rows()
+
+    proposer._mtp_fused_loop = None
+    proposer.speculative_config.num_speculative_tokens = 1
+    assert proposer._resolve_draft_rows()
+
+
+def test_build_step0_programs_and_run_draft_model_step0_branch(monkeypatch):
+    draft = FakeDraft()
+    draft.supports_draft_rows = True
+    draft._dynamic_arg_dims = dict(DRAFT_DIMS)
+    seen = {}
+    monkeypatch.setattr(mtp_loop_model, "support_torch_compile", _fake_compile(seen))
+    monkeypatch.setattr(
+        eagle3, "set_model_tag", lambda _tag: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        eagle3,
+        "set_vllm_model_wrapper_context",
+        lambda **_kw: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(
+        eagle3, "set_current_vllm_config", lambda _cfg: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        eagle3, "set_forward_context", lambda *_a, **_kw: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(
+            mtp_draft_rows=True, mtp_draft_decode_rows=True
+        ),
+    )
+
+    proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
+    proposer.runner = types.SimpleNamespace(
+        mesh=None,
+        num_reqs_max_model_len=128,
+        num_reqs_most_model_len=None,
+        _dp_num_tokens_across_dp=lambda n: None,
+    )
+    proposer.draft_vllm_config = None
+    proposer.speculative_config = types.SimpleNamespace(
+        method="mtp", num_speculative_tokens=3
+    )
+    proposer.draft_model = draft
+    proposer._draft_rows = True
+    proposer._decode_rows_model = None
+    proposer._mtp_loop_model = None
+    proposer._mtp_loop_model_warm = True
+    proposer._draft_moe_ctx = lambda: contextlib.nullcontext()
+
+    proposer._build_step0_programs()
+    step0_model = proposer._decode_rows_model
+    assert step0_model is not None
+    assert bucket_filter.is_assigned(step0_model)
+
+    serving_events = []
+    orig_serving = bucket_filter.serving
+
+    @contextlib.contextmanager
+    def record_serving(mod):
+        serving_events.append(mod)
+        with orig_serving(mod):
+            yield
+
+    monkeypatch.setattr(bucket_filter, "serving", record_serving)
+
+    tokens = 160
+    rows = torch.full((tokens,), -1, dtype=torch.int64)
+    rows[:2] = torch.tensor([2, 5])
+    hidden = torch.arange(tokens, dtype=torch.float32)[:, None]
+    out, used = proposer._run_draft_model(
+        input_ids=torch.zeros(tokens, dtype=torch.int32),
+        positions=torch.zeros(tokens, dtype=torch.int32),
+        target_hidden_states=hidden,
+        step_idx=0,
+        attn_metadata={},
+        draft_rows=rows,
+        step0_model=step0_model,
+    )
+    assert serving_events == [step0_model]
+    assert used.shape[0] == 48
+    assert out[:2, 0].tolist() == [2.0, 5.0]
+
+
+def test_draft_gather_positions_1d_and_2d():
+    proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
+    gather = inspect.unwrap(eagle3.Eagle3Proposer._draft_gather_positions)
+    indices = torch.tensor([3, 1, -1], dtype=torch.int64)
+    pos_1d = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
+    got_1d = gather(proposer, pos_1d, indices)
+    assert got_1d.tolist() == [40, 20, 10]
+
+    pos_2d = torch.tensor([[10, 20, 30, 40], [1, 2, 3, 4]], dtype=torch.int32)
+    got_2d = gather(proposer, pos_2d, indices)
+    assert got_2d.tolist() == [[40, 20, 10], [4, 2, 1]]
+
+
+def test_draft_target_hidden_size_uses_protocol():
+    proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
+    proposer.draft_model = types.SimpleNamespace(target_hidden_size=512)
+    assert proposer._draft_target_hidden_size() == 512
+
+    proposer.draft_model = types.SimpleNamespace(
+        config=types.SimpleNamespace(hidden_size=128)
+    )
+    assert proposer._draft_target_hidden_size() == 128

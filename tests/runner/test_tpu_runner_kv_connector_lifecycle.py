@@ -263,3 +263,39 @@ def test_spec_kv_fence_runs_after_drafter_before_connector_save(is_async):
     assert output.sampled_token_ids == [[7]]
     expected = ["draft", "fence", "rearm"] if is_async else ["draft", "rearm"]
     assert events == expected + ["save", "poll", "clear"]
+
+
+def test_submit_deferred_kv_loads_runs_before_modify_prev_and_poll():
+    """Real execution check: `sample_tokens` submits deferred KV loads before
+    `_modify_prev_results` and before `get_finished_kv_transfers` clears metadata."""
+    events: list[str] = []
+    runner = _fake_runner(None, True, False, lambda **_kw: None)
+    runner._submit_deferred_kv_loads = TPUModelRunner._submit_deferred_kv_loads.__get__(
+        runner
+    )
+    runner._modify_prev_results = lambda: events.append("modify_prev")
+    connector = _recording_connector(events)
+    connector.submit_deferred_loads.side_effect = lambda: events.append(
+        "submit_deferred"
+    )
+
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+        patch.object(
+            AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy_state
+        ),
+    ):
+        output = TPUModelRunner.sample_tokens(runner, None)
+
+    output.get_output()
+    first_submit = events.index("submit_deferred")
+    assert first_submit < events.index("modify_prev")
+    assert events.index("modify_prev") < events.index("poll")
+    assert events.index("poll") < events.index("clear")

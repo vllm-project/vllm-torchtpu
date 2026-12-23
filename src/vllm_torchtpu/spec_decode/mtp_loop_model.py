@@ -27,6 +27,8 @@ which ``support_torch_compile`` cannot read. The dims are spelled out below
 anyway, so nothing here depends on annotation style.
 """
 
+from typing import Any
+
 import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
@@ -85,22 +87,19 @@ class MtpLoopStepModel(nn.Module):
         )
 
 
+DECODE_ROWS_MULTIPLE = 16
+
+
 def decode_rows_count(tokens, tokens_per_request):
-    """Rows MTP draft step 0 evaluates for a ``tokens``-token bucket
-    (VLLM_TPU_MTP_DRAFT_DECODE_ROWS): the bucket's request bound in a pure
-    decode step, ``tokens / tokens_per_request`` (K + 1), rounded up to a
-    multiple of 16. Takes an int or the traced token count."""
-    step = 16 * tokens_per_request
-    return (tokens + step - 1) // step * 16
+    """Row count for a ``tokens``-token bucket: ``ceil(tokens / tokens_per_request)``
+    rounded up to a multiple of ``DECODE_ROWS_MULTIPLE``."""
+    step = DECODE_ROWS_MULTIPLE * tokens_per_request
+    return (tokens + step - 1) // step * DECODE_ROWS_MULTIPLE
 
 
 class MtpStep0RowsModel(nn.Module):
-    """An MTP draft's step 0 at selected rows as a separately compiled
-    program (VLLM_TPU_MTP_DRAFT_DECODE_ROWS).
-
-    Each kind has its own ``forward``: vLLM keys a module's AOT artifact by the
-    forward's qualified name and line, not by the instance.
-    """
+    """Separately compiled MTP step-0 program at selected rows.
+    Subclasses define distinct ``forward`` methods for AOT artifact keying."""
 
     def __init__(
         self,
@@ -130,9 +129,7 @@ class MtpStep0RowsModel(nn.Module):
 
 
 class MtpStep0DecodeRows(MtpStep0RowsModel):
-    """``draft_rows`` is token-length (dynamic, one entry per token of the
-    bucket, -1 past the requests); the layer evaluates its first
-    ``decode_rows_count(T, tokens_per_request)`` entries."""
+    """Slices token-length ``draft_rows`` to ``decode_rows_count`` entries."""
 
     def forward(
         self,
@@ -140,7 +137,7 @@ class MtpStep0DecodeRows(MtpStep0RowsModel):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         draft_rows: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> Any:
         rows = draft_rows[
             : decode_rows_count(draft_rows.shape[0], self.tokens_per_request)
         ]

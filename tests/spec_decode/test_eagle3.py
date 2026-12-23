@@ -3756,9 +3756,16 @@ def test_max_loop_bucket_clamps_to_largest_token_padding():
 
 
 def _draft_rows_proposer(monkeypatch, enabled=True, **runner):
-    monkeypatch.setenv("VLLM_TPU_MTP_DRAFT_ROWS", "1" if enabled else "0")
+    from vllm_torchtpu import model_features
+
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(mtp_draft_rows=enabled),
+    )
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.draft_model = SimpleNamespace(supports_draft_rows=True)
+    proposer._mtp_fused_loop = runner.get("fused_loop", object())
     proposer.runner = SimpleNamespace(
         _pcp_enabled=runner.get("pcp", False),
         _dp_lockstep_enabled=lambda: runner.get("lockstep", False),
@@ -3776,12 +3783,74 @@ def _draft_rows_proposer(monkeypatch, enabled=True, **runner):
         (True, True, {"share": True}, False),
         (True, True, {"pcp": True}, False),
         (True, True, {"lockstep": True}, False),
+        (True, True, {"fused_loop": None}, False),
     ],
 )
 def test_resolve_draft_rows(monkeypatch, enabled, supported, runner, expected):
     proposer = _draft_rows_proposer(monkeypatch, enabled, **runner)
     proposer.draft_model.supports_draft_rows = supported
     assert proposer._resolve_draft_rows() is expected
+
+
+def test_propose_with_draft_rows_raises_if_fused_loop_falls_back():
+    """With `_draft_rows` active and K > 1, falling back from the fused loop
+    must raise rather than calling `draft_model` without `draft_rows`."""
+    device = torch.device("cpu")
+    hidden_size, vocab = 8, 32
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 2
+    proposer._draft_rows = True
+    proposer._mtp_fused_loop = object()
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=2),
+        max_num_reqs=16,
+        num_reqs_max_model_len=16,
+        num_reqs_most_model_len=16,
+        num_tokens_paddings=[16],
+        device=device,
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    chunk = _make_chunk(
+        input_ids=torch.zeros(16, dtype=torch.int32, device=device),
+        position_ids=torch.zeros(16, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 3, 7], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        hidden=hidden_size,
+        device=device,
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+        hidden_states=torch.zeros(16, hidden_size, device=device),
+    )
+    proposer.draft_chunks = [chunk]
+    proposer.draft_model = SimpleNamespace(
+        compute_logits=lambda h: torch.nn.functional.one_hot(
+            h[:, 0].long() % vocab, vocab
+        ).float()
+    )
+    proposer._draft_gather_positions = lambda pos, idx: pos.index_select(0, idx)
+    proposer._draft_propose_token = lambda hidden: (
+        proposer.draft_model.compute_logits(hidden).argmax(-1).to(torch.int32)
+    )
+    proposer._prepare_draft_inputs = lambda *_a, **_kw: (
+        torch.zeros(16, dtype=torch.int32, device=device),
+        torch.arange(100, 116, dtype=torch.int32, device=device),
+        torch.tensor([2, 6, 6, 6], device=device),
+        np.zeros(2, dtype=np.int32),
+    )
+    proposer._forward_draft = lambda **kw: (
+        torch.zeros((16, hidden_size), device=device),
+        torch.zeros((16, hidden_size), device=device),
+    )
+    proposer._run_mtp_fused_loop = lambda **_kw: None
+
+    with pytest.raises(RuntimeError, match="fused MTP draft loop"):
+        proposer.propose(
+            sampled_token_ids=[[0], [0]],
+            discard_sampled_tokens_req_indices=[],
+            num_rejected_tokens_np=None,
+            scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+        )
 
 
 def test_propose_with_draft_rows_uses_row_outputs_as_carries():
@@ -3878,9 +3947,9 @@ def test_propose_with_draft_rows_uses_row_outputs_as_carries():
     "use_max_model_len, capacity, p", [(True, 16, 4), (False, 8, 16), (True, 4, 4)]
 )
 def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
-    """draft_rows always has the chunk's request capacity as its length
-    (whatever the padded request count p), so every token bucket's compiled
-    draft program sees one static draft_rows shape; outputs go back to p."""
+    """draft_rows uses the chunk's request capacity via fit_rows."""
+    from vllm_torchtpu.spec_decode.utils import fit_rows
+
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
         max_num_reqs=32,
@@ -3893,13 +3962,13 @@ def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
     num_rows = proposer._draft_rows_len(chunk)
     assert num_rows == capacity
     last = torch.arange(p, dtype=torch.int64) * 3
-    rows = proposer._padded_draft_rows(last, num_rows)
+    rows = fit_rows(last, num_rows, value=-1)
     assert rows.shape == (capacity,)
     n = min(p, capacity)
     assert torch.equal(rows[:n], last[:n])
     assert (rows[n:] == -1).all()
     out = torch.arange(capacity * 2, dtype=torch.float32).view(capacity, 2)
-    fitted = proposer._fit_draft_rows_output(out, p)
+    fitted = fit_rows(out, p)
     assert fitted.shape == (p, 2)
     assert torch.equal(fitted[:n], out[:n])
     assert (fitted[n:] == 0).all()

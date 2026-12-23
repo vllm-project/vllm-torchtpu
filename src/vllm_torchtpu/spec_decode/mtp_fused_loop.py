@@ -128,9 +128,8 @@ def build_mtp_fused_loop(
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
     MTP marks positions -1, DeepSeek's 0), so both programs specialise the
     token dimension the same way."""
-    # Keep only the draft dims the loop's forward takes: a draft-only
-    # argument (e.g. Qwen4ExpMTP's `draft_rows`) makes support_torch_compile
-    # reject the loop, which then silently falls back to per-step dispatch.
+    # Filter out draft-only dynamic dims absent from `_MtpFusedLoop.forward` so
+    # `support_torch_compile` does not reject the loop.
     loop_args = inspect.signature(_MtpFusedLoop.forward).parameters
     dims = {k: v for k, v in dict(dynamic_arg_dims).items() if k in loop_args}
     cls = support_torch_compile(dynamic_arg_dims=dims)(
