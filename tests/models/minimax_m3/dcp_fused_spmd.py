@@ -27,6 +27,9 @@ TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT=OPT (a new item against the same
 options without it, when ``close`` leaves the unfused check loose).
 ``mutpes``: `_pair_loop` calls its write hook before the store; the "pes"
 interpret check must change the output.
+``u8`` / ``smem``: the fused call under test passes ``issue_unroll=8`` /
+``table_in_smem=True`` (the whole-step program's knobs; with ``vs=`` the
+same options without them).
 
 8 verify rows per request over the given contexts, then the padding rows.
 """
@@ -48,6 +51,12 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
 )
 
 PAGE, D, HL, TOPK, DCP, ROWS = 128, 128, 8, 16, 2, 8
+# Keyword arguments of the fused call under test ("u8" / "smem" modes).
+_UNDER_TEST: dict = {}
+
+
+def _fused_under_test(*a, **k):
+    return msa_dcp_fused.fused_attend_and_merge(*a, **_UNDER_TEST, **k)
 SCALE = D**-0.5
 
 
@@ -214,6 +223,10 @@ def main():
         assert not np.array_equal(alt, got_g), "given: selection ignored"
         print("OK")
         return
+    if "u8" in modes:
+        _UNDER_TEST["issue_unroll"] = 8
+    if "smem" in modes:
+        _UNDER_TEST["table_in_smem"] = True
     if "unsafe" in modes:  # keep the items pair mode drops (fault repro)
         msa_dcp_fused._ALLOW_UNSAFE_PAIR = True
     want = run(msa_dcp.attend_and_merge, cand)
@@ -264,7 +277,8 @@ def main():
             return
         assert same
     else:
-        got = run(msa_dcp_fused.fused_attend_and_merge, cand)
+        got = run(_fused_under_test, cand)
+    _UNDER_TEST.clear()
     for m in modes:
         if m.startswith("vs="):
             opt = os.environ.get(msa_dcp_fused.FUSED_OPT_ENV, "")
@@ -272,7 +286,7 @@ def main():
             ref = run(msa_dcp_fused.fused_attend_and_merge, cand, row0=6 if shared else 0)
             os.environ[msa_dcp_fused.FUSED_OPT_ENV] = opt
             assert np.array_equal(ref, got), f"{m}: output differs"
-            assert m[3:] != opt, "vs: the same options"
+            assert m[3:] != opt or {"u8", "smem"} & modes, "vs: the same options"
     if "prechange" in modes:
         # The fused call in its earlier order (the first page copies in the
         # attention body, after the query wait): the same bits, with any OPT

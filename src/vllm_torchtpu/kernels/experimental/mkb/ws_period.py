@@ -217,7 +217,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     axis = attn_stage.dcp_partner("x")
     # TPU_MKB_WS_ATT_TABLE_SMEM ("1" / "+" list of T, default off): the fused attention reads page ids from the whole
     # page table in SMEM, copied once per call (waited before the first layer's attention), instead of streaming
-    # table-row windows into a ring per page group in every layer (OPT rows). Same pages: same bits.
+    # table-row windows into a ring per page group in every layer (OPT rows). Same pages: same bits. It holds the
+    # table's bytes of SMEM for the whole call (s32[max_num_seqs * pages_per_seq]: 512 KiB at 32 x 4096); a table
+    # that does not fit beside the program's other SMEM fails the compile.
     tsmem = _onebar_on(os.environ.get("TPU_MKB_WS_ATT_TABLE_SMEM", "0"), t)
     # TPU_MKB_WS_ATT_ISSUE8 (same form, default off): the attention's page-group issue loop starts 8 page copies per
     # iteration, not 4 (msa_dcp_fused issue_unroll). Same copies: same bits.
