@@ -111,8 +111,6 @@ def patch_reasoning_count_fast(
 ) -> bool | None:
     """Route ``ParserEngineReasoningAdapter.count_reasoning_tokens`` through
     ``count_reasoning_tokens_fast`` when ``tpu_reasoning_count_fast`` is set."""
-    if vllm_config is None:
-        return False
     if not enabled(vllm_config):
         return None
     from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
