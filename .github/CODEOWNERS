@@ -16,9 +16,9 @@
 /requirements/ @QiliangCui @theminghuang @yiw-wang @yunyao-gg
 
 # Evaluation CI: performance pipeline, golden baseline freeze, uBench trigger
-/.buildkite/pipeline_perf.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @joeywan-google
-/.github/workflows/baseline-freeze.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @joeywan-google
-/.github/workflows/ubench-eval.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @joeywan-google
+/.buildkite/pipeline_perf.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @Nanfang-Li @joeywan-google
+/.github/workflows/baseline-freeze.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @Nanfang-Li @joeywan-google
+/.github/workflows/ubench-eval.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @Nanfang-Li @joeywan-google
 
 # CODEOWNERS Governance
 /.github/CODEOWNERS @QiliangCui @qizzzh @Nanfang-Li @kyuyeunk @caojx-google
