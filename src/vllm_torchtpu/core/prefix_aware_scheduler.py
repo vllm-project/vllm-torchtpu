@@ -332,12 +332,11 @@ class PrefixAwareScheduler(AsyncScheduler):
     def _waiting_loop_stop_reason(self, out, waiting_at_start: int) -> str:
         """Names what ended vLLM's waiting loop on this step.
 
-        ``align0`` / ``lookahead0``: the chunk of the request at the head came
-        out 0 tokens (the Mamba block-aligned split, the MTP lookahead
-        reserve). Otherwise ``idle`` (nothing was waiting), ``preempted`` (the
-        loop did not run), ``max_running``, ``budget`` (no token budget left),
-        ``drained`` (every waiting request was admitted or skipped) or
-        ``other``.
+        ``align0``: the Mamba block-aligned split of the request at the head
+        came out 0 tokens, which ends vLLM's scan. Otherwise ``idle`` (nothing
+        was waiting), ``preempted`` (the loop did not run), ``max_running``,
+        ``budget`` (no token budget left), ``drained`` (every waiting request
+        was admitted or skipped) or ``other``.
         """
         event = getattr(self, "_step_wait_event", None)
         if event is not None:
@@ -426,19 +425,6 @@ class PrefixAwareScheduler(AsyncScheduler):
         if aligned <= 0:
             self._note_waiting_stop(request, "align0")
         return aligned
-
-    def _reserve_prefill_lookahead(
-        self,
-        request: Request,
-        num_computed_tokens: int,
-        num_new_tokens: int,
-    ) -> int:
-        reserved = super()._reserve_prefill_lookahead(
-            request, num_computed_tokens, num_new_tokens
-        )
-        if reserved <= 0:
-            self._note_waiting_stop(request, "lookahead0")
-        return reserved
 
     def _get_block_size(self) -> int:
         """The scheduler's KV cache block size in tokens."""
