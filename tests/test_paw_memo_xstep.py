@@ -491,3 +491,32 @@ def test_without_a_counting_epoch_there_is_no_memo(patched_pool, monkeypatch, ca
     s._prefix_warmth(req)
     assert s._memo_computes == 2  # nothing was reused
     assert getattr(req, "_paw_hit_cache", None) is None
+
+
+def test_no_memo_when_a_manager_has_its_own_pool(patched_pool):
+    """find_longest_cache_hit asks each group's manager's own block pool. A
+    pool other than the scheduler's (vLLM's HiSparse host pool) is neither
+    counted nor logged, so the scheduler opts no pool in and memoises
+    nothing; with every manager on the one pool it does."""
+    mgr = _manager(32)
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s.kv_cache_manager = mgr
+    s._paw_scoring_broken = False
+    s._enable_memo_xstep()
+    assert s._memo_xstep
+
+    mgr = _manager(32)
+    mgr.coordinator.single_type_managers[1].block_pool = BlockPool(
+        8, enable_caching=True, hash_block_size=HASH_BS
+    )
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s.kv_cache_manager = mgr
+    s._paw_scoring_broken = False
+    s._enable_memo_xstep()
+    assert not s._memo_xstep
+    assert prefix_change_log.EPOCH not in mgr.block_pool.__dict__
+    assert s._get_prefix_cache_epoch() is None
+    req = _req("p1", list(range(13)))
+    s._prefix_warmth(req)
+    s._prefix_warmth(req)
+    assert s._memo_computes == 2  # nothing was reused

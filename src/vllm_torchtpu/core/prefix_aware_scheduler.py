@@ -159,11 +159,18 @@ class PrefixAwareScheduler(AsyncScheduler):
         """Memoises lookups on this scheduler's block pool: starts its
         prefix-cache epoch (the same-step memo) and its change log (the
         cross-step memo), which the patch registry's wrappers keep."""
+        self._memo_xstep = False
         self._memo_hits = 0
         self._memo_computes = 0
         self._memo_verified = 0
         self._memo_verify_left = self._MEMO_VERIFY_REUSES
-        pool = self.kv_cache_manager.block_pool
+        kvm = self.kv_cache_manager
+        pool = kvm.block_pool
+        # find_longest_cache_hit asks each group's manager's own pool; a
+        # private pool (vLLM's HiSparse host pool) is neither counted nor
+        # logged, so the memo stays off.
+        if any(m.block_pool is not pool for m in kvm.coordinator.single_type_managers):
+            return
         self._memo_xstep = prefix_change_log.enable_epoch(
             pool
         ) and prefix_change_log.enable(pool)
