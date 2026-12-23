@@ -294,12 +294,176 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_LIBRARY_PATH",
 }
 
-_NATIVE_TPU_COMPILE_ENV_VARS = (
-    "LIBTPU_INIT_ARGS",
-    "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS",
-    "TORCH_TPU_INTERNAL_XLA_OPTIONS",
-    "XLA_FLAGS",
+# XLA_FLAGS whose C++ setters accumulate or merge across repeated occurrences
+# (xla/debug_options_flags.cc), so earlier tokens must not be shadowed.
+_CUMULATIVE_XLA_FLAGS = frozenset(
+    {
+        "--xla_backend_extra_options",
+        "--xla_disable_hlo_passes",
+        "--xla_enable_hlo_passes_only",
+        "--xla_gpu_analytical_latency_estimator_options",
+        "--xla_gpu_hlo_custom_call_allowlist",
+        "--xla_gpu_llvm_ir_file",
+        "--xla_gpu_ptx_file",
+        "--xla_gpu_use_symmetric_memory_for_collectives",
+    }
 )
+
+_ABSL_BOOL_TRUE = frozenset({"true", "t", "yes", "y", "1"})
+_ABSL_BOOL_FALSE = frozenset({"false", "f", "no", "n", "0"})
+
+
+def _tokenize_cli_flags(raw: str) -> list[tuple[str, str | None]]:
+    """Tokenize XLA_FLAGS / LIBTPU_INIT_ARGS matching xla::ParseArgvFromString.
+
+    Splits on ASCII whitespace (" \\t\\r\\n") while preserving single- and
+    double-quoted flag values (with backslash escapes inside double quotes).
+    Returns ``(flag_name, value)`` pairs where ``value`` is ``None`` for bare
+    flags without ``=``.
+    """
+    ws = " \t\r\n"
+    n = len(raw)
+    i = 0
+    tokens: list[tuple[str, str | None]] = []
+
+    while i < n:
+        while i < n and raw[i] in ws:
+            i += 1
+        if i >= n:
+            break
+
+        if raw[i] != "-":
+            # Non-flag token: attach to a preceding bare flag (Abseil
+            # `--flag value` form) or record verbatim so nothing is dropped.
+            end = i
+            while end < n and raw[end] not in ws:
+                end += 1
+            word = raw[i:end]
+            if tokens and tokens[-1][1] is None and tokens[-1][0].startswith("-"):
+                tokens[-1] = (tokens[-1][0], word)
+            else:
+                tokens.append((word, None))
+            i = end
+            continue
+
+        start = i
+        while i < n and raw[i].isascii() and (raw[i].isalnum() or raw[i] in "-_"):
+            i += 1
+        flag_name = raw[start:i]
+
+        if i < n and raw[i] == "=":
+            i += 1
+            if i < n and raw[i] in ("'", '"'):
+                quote = raw[i]
+                i += 1
+                chars: list[str] = []
+                while i < n and raw[i] != quote:
+                    if quote == '"' and raw[i] == "\\" and i + 1 < n:
+                        i += 1
+                    chars.append(raw[i])
+                    i += 1
+                if i < n:
+                    i += 1
+                tokens.append((flag_name, "".join(chars)))
+            else:
+                val_start = i
+                while i < n and raw[i] not in ws:
+                    i += 1
+                tokens.append((flag_name, raw[val_start:i]))
+        else:
+            # Consume any remaining non-whitespace characters attached to token.
+            while i < n and raw[i] not in ws:
+                i += 1
+            token = raw[start:i]
+            if "=" in token:
+                name, val = token.split("=", 1)
+                tokens.append((name, val))
+            else:
+                tokens.append((token, None))
+
+    return tokens
+
+
+def _has_enum_modifier(value: str | None) -> bool:
+    """Return True if value uses XLA's +/- enum modifier syntax (e.g. +FUSION)."""
+    if not value:
+        return False
+    return any(
+        len(part) > 1 and part[0] in "+-" and part[1].isalpha()
+        for part in value.split(",")
+    )
+
+
+def _normalize_cli_flags(
+    raw: str | None, *, allow_file_path: bool = False
+) -> dict[str, Any] | str:
+    """Canonicalize LIBTPU_INIT_ARGS or XLA_FLAGS for compile-cache hashing."""
+    if raw is None:
+        return {}
+    stripped = raw.strip(" \t\r\n")
+    if not stripped:
+        return {}
+    # XLA treats an XLA_FLAGS value not starting with '-' as a flag file path.
+    if allow_file_path and not stripped.startswith("-"):
+        return raw
+
+    tokens = _tokenize_cli_flags(raw)
+    occurrences: dict[str, list[str | None]] = {}
+    positional: list[str] = []
+
+    for raw_name, value in tokens:
+        if not raw_name.startswith("-"):
+            positional.append(raw_name)
+            continue
+        # Canonicalize single-dash `-flag` and double-dash `--flag` to `--flag`.
+        name = raw_name if raw_name.startswith("--") else f"--{raw_name[1:]}"
+        occurrences.setdefault(name, []).append(value)
+
+    normalized: dict[str, Any] = {}
+    for name, values in occurrences.items():
+        if name in _CUMULATIVE_XLA_FLAGS or any(
+            _has_enum_modifier(v) for v in values
+        ):
+            normalized[name] = values
+        else:
+            normalized[name] = values[-1]
+    if positional:
+        normalized[""] = positional
+    return normalized
+
+
+def _normalize_xla_options(raw: str | None) -> dict[str, str]:
+    """Canonicalize TORCH_TPU_INTERNAL_XLA_OPTIONS (last-write-wins map)."""
+    if raw is None:
+        return {}
+    overrides: dict[str, str] = {}
+    for token in raw.split(" "):
+        if not token:
+            continue
+        key, _, val = token.partition("=")
+        overrides[key] = val
+    return overrides
+
+
+def _normalize_absl_bool(raw: str | None) -> bool | str | None:
+    """Canonicalize absl::SimpleAtob boolean env spellings."""
+    if raw is None:
+        return None
+    lower = raw.lower()
+    if lower in _ABSL_BOOL_TRUE:
+        return True
+    if lower in _ABSL_BOOL_FALSE:
+        return False
+    return raw
+
+
+_NATIVE_TPU_COMPILE_ENV_NORMALIZERS: dict[str, Callable[[str | None], Any]] = {
+    "LIBTPU_INIT_ARGS": _normalize_cli_flags,
+    "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS": _normalize_absl_bool,
+    "TORCH_TPU_INTERNAL_XLA_OPTIONS": _normalize_xla_options,
+    "XLA_FLAGS": lambda raw: _normalize_cli_flags(raw, allow_file_path=True),
+}
+_NATIVE_TPU_COMPILE_ENV_VARS = tuple(_NATIVE_TPU_COMPILE_ENV_NORMALIZERS)
 
 _VLLM_TPU_COMPILE_ENV_VARS = ("VLLM_KV_CACHE_LAYOUT",)
 
@@ -585,7 +749,10 @@ def compute_tpu_compilation_hash(
         # routing_moe.py exports tokamax's routing MoE kernel into the program.
         "tokamax": importlib_metadata.version("tokamax"),
         "env": {**_tpu_compile_env_factors(), **_model_env_factors(vllm_config)},
-        "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
+        "native_env": {
+            name: normalize(os.getenv(name))
+            for name, normalize in _NATIVE_TPU_COMPILE_ENV_NORMALIZERS.items()
+        },
         # vLLM env vars that pick a different TPU program without changing
         # vLLM's config hash. The pooled GDN op compares the raw
         # VLLM_KV_CACHE_LAYOUT with "HND" (`_is_seq_along_lane_pool`), while

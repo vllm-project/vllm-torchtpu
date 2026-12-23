@@ -358,6 +358,126 @@ class TestTpuCompilerCache:
 
         assert first != second
 
+    def test_tpu_hash_normalizes_libtpu_init_args_and_xla_flags(self, monkeypatch):
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        def hash_with_env(**env_updates):
+            for key in (
+                "LIBTPU_INIT_ARGS",
+                "XLA_FLAGS",
+                "TORCH_TPU_INTERNAL_XLA_OPTIONS",
+                "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS",
+            ):
+                monkeypatch.delenv(key, raising=False)
+            for key, val in env_updates.items():
+                if val is not None:
+                    monkeypatch.setenv(key, val)
+            return compute_tpu_compilation_hash(self._config())
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            # Shadowed scalar default + flag reordering + multiline whitespace.
+            shadowed = hash_with_env(
+                LIBTPU_INIT_ARGS=(
+                    "--xla_tpu_use_dynamic_smem_negotiation=true "
+                    "--xla_tpu_scoped_vmem_limit_kib=65536 "
+                    "--xla_tpu_scoped_vmem_limit_kib=98304"
+                )
+            )
+            deduped = hash_with_env(
+                LIBTPU_INIT_ARGS=(
+                    "  --xla_tpu_scoped_vmem_limit_kib=98304\n"
+                    "\t--xla_tpu_use_dynamic_smem_negotiation=true  "
+                )
+            )
+            assert shadowed == deduped
+
+            # Single-dash vs double-dash and space-separated value.
+            single_dash = hash_with_env(
+                LIBTPU_INIT_ARGS="-xla_tpu_scoped_vmem_limit_kib 98304"
+            )
+            double_dash = hash_with_env(
+                LIBTPU_INIT_ARGS="--xla_tpu_scoped_vmem_limit_kib=98304"
+            )
+            assert single_dash == double_dash
+
+            # Negative integer values are scalar last-write-wins, not +/- enum modifiers.
+            neg_shadowed = hash_with_env(
+                LIBTPU_INIT_ARGS="--xla_tpu_foo=-1 --xla_tpu_foo=-2"
+            )
+            neg_final = hash_with_env(LIBTPU_INIT_ARGS="--xla_tpu_foo=-2")
+            assert neg_shadowed == neg_final
+
+            # Unset vs empty / whitespace-only flag strings.
+            assert hash_with_env() == hash_with_env(
+                LIBTPU_INIT_ARGS="", XLA_FLAGS="  \n\t ", TORCH_TPU_INTERNAL_XLA_OPTIONS=""
+            )
+
+            # Quoted XLA_FLAGS values with spaces.
+            quoted_a = hash_with_env(
+                XLA_FLAGS='--xla_dump_to="/tmp/my dir" --xla_foo=1'
+            )
+            quoted_b = hash_with_env(
+                XLA_FLAGS="--xla_foo=1 --xla_dump_to='/tmp/my dir'"
+            )
+            assert quoted_a == quoted_b
+
+            # Cumulative XLA_FLAGS must NOT shadow earlier occurrences.
+            cum_both = hash_with_env(
+                XLA_FLAGS="--xla_disable_hlo_passes=pass_a --xla_disable_hlo_passes=pass_b"
+            )
+            cum_second = hash_with_env(XLA_FLAGS="--xla_disable_hlo_passes=pass_b")
+            assert cum_both != cum_second
+
+            # +/- enum modifier flags must preserve all occurrences in order.
+            mod_both = hash_with_env(
+                XLA_FLAGS=(
+                    "--xla_gpu_enable_command_buffer=+FUSION "
+                    "--xla_gpu_enable_command_buffer=-CUBLAS"
+                )
+            )
+            mod_second = hash_with_env(
+                XLA_FLAGS="--xla_gpu_enable_command_buffer=-CUBLAS"
+            )
+            assert mod_both != mod_second
+
+            # XLA_FLAGS file path (does not start with '-') stays distinct from empty.
+            assert hash_with_env(XLA_FLAGS="/tmp/xla_flags.txt") != hash_with_env()
+
+            # TORCH_TPU_INTERNAL_XLA_OPTIONS: order-independent, last-write-wins.
+            opt_a = hash_with_env(
+                TORCH_TPU_INTERNAL_XLA_OPTIONS=(
+                    "xla_optimization_level=O1  xla_tpu_autofdo=true "
+                    "xla_optimization_level=O2"
+                )
+            )
+            opt_b = hash_with_env(
+                TORCH_TPU_INTERNAL_XLA_OPTIONS=(
+                    "xla_tpu_autofdo=true xla_optimization_level=O2"
+                )
+            )
+            assert opt_a == opt_b
+
+            # Equivalent absl boolean spellings for
+            # TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS.
+            false_hashes = {
+                hash_with_env(
+                    TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=val
+                )
+                for val in ("false", "FALSE", "0", "f", "no", "n")
+            }
+            true_hashes = {
+                hash_with_env(
+                    TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=val
+                )
+                for val in ("true", "TRUE", "1", "t", "yes", "y")
+            }
+            assert len(false_hashes) == 1
+            assert len(true_hashes) == 1
+            assert false_hashes != true_hashes
+
     def test_tpu_hash_covers_compiler_versions(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
