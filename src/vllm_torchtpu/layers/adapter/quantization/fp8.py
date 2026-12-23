@@ -1268,6 +1268,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 router_logits,
                 score_bias_operand(layer),
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+                capture_fn=layer.capture_fn,
             )
         from vllm_torchtpu.layers.adapter.routing_moe import (
             routing_moe,

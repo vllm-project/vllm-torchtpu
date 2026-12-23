@@ -42,13 +42,15 @@ even at decode. The 35B proxy predicts the opposite (TPOT +3.9%), which is the
 usual story for anything that scales with hidden size.
 """
 
-from typing import Any
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import torch
 from jax.sharding import PartitionSpec
 from torch.tpu.pallas import jax_op
+from vllm.config import get_current_vllm_config
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.ep_mesh import (
@@ -119,6 +121,39 @@ _RANK_BUFFER: Any = None
 FUSED_MOE_EP_OP_ATTR = "_fused_moe_ep_op"
 
 
+class _LayerOutputs(NamedTuple):
+    """How an op that returns the layer's output declares it to jax_op.
+
+    With `return_expert_ids` the op also returns each row's expert ids, so
+    the three fields below change together.
+    """
+
+    # The return annotation of the op's function. jax_op reads the number of
+    # outputs from it.
+    annotation: Any
+    partition_specs: Any
+    # The op's fake. It returns tensors with the outputs' shapes and dtypes.
+    fake: Callable[..., Any]
+
+
+def _layer_outputs(
+    return_expert_ids: bool, spec: PartitionSpec, topk: int
+) -> _LayerOutputs:
+    """Returns how the op declares its outputs. Each output is sharded with `spec`."""
+    if not return_expert_ids:
+
+        def fake(x, *_args, **_kwargs):
+            return torch.empty_like(x)
+
+        return _LayerOutputs(jax.Array, spec, fake)
+
+    def fake_with_ids(x, *_args, **_kwargs):
+        expert_ids = x.new_empty((x.shape[0], topk), dtype=torch.int32)
+        return torch.empty_like(x), expert_ids
+
+    return _LayerOutputs(tuple[jax.Array, jax.Array], (spec, spec), fake_with_ids)
+
+
 def _squeeze_channel_scale(
     scale: torch.Tensor, experts: int, channels: int
 ) -> torch.Tensor | None:
@@ -183,6 +218,7 @@ def _build_op(
     w1_scales_expert_second_minor=False,
     w2_scales_expert_second_minor=False,
     agq_min_local_tokens=1024,
+    return_expert_ids=False,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -208,6 +244,7 @@ def _build_op(
         w1_scales_expert_second_minor,
         w2_scales_expert_second_minor,
         agq_min_local_tokens,
+        return_expert_ids,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -253,12 +290,18 @@ def _build_op(
             token_replica_groups=token_replica_groups,
             w1_scales_expert_second_minor=w1_scales_expert_second_minor,
             w2_scales_expert_second_minor=w2_scales_expert_second_minor,
+            return_expert_ids=return_expert_ids,
             **bias_kw,
             **routing_kw,
         )
 
+    spec = PartitionSpec(EP_AXIS_NAME)
+    outputs = _layer_outputs(return_expert_ids, spec, topk)
     # Every operand is annotated jax.Array: torch_tpu infers static argnums
-    # from the signature and refuses an unannotated one.
+    # from the signature and refuses an unannotated one. It also reads the
+    # number of outputs from the return annotation.
+    Output = outputs.annotation
+
     def moe(
         x: jax.Array,
         w1: jax.Array,
@@ -267,7 +310,7 @@ def _build_op(
         w2_scale: jax.Array,
         gating: jax.Array,
         rank: jax.Array,
-    ) -> jax.Array:
+    ) -> Output:
         return call(x, w1, w2, w1_scale, w2_scale, gating, rank)
 
     def moe_with_score_bias(
@@ -279,7 +322,7 @@ def _build_op(
         gating: jax.Array,
         rank: jax.Array,
         score_bias: jax.Array,
-    ) -> jax.Array:
+    ) -> Output:
         return call(
             x,
             w1,
@@ -300,7 +343,7 @@ def _build_op(
         gating: jax.Array,
         rank: jax.Array,
         hash_ids: jax.Array,
-    ) -> jax.Array:
+    ) -> Output:
         return call(
             x,
             w1,
@@ -313,7 +356,6 @@ def _build_op(
         )
 
     assert not (has_score_bias and has_hash_ids)
-    spec = PartitionSpec(EP_AXIS_NAME)
     # The score-correction bias is indexed by GLOBAL expert id and read by
     # every shard for its own tokens, so it is replicated where the other
     # The score-correction bias is indexed by GLOBAL expert id and read by
@@ -344,18 +386,15 @@ def _build_op(
         fn,
         mesh=mesh,
         # x, w1, w2, w1_scale, w2_scale, gating, rank [, score_bias | hash_ids]
-        # -- and the single output is sharded on axis 0 like x.
+        # -- and each output is sharded on axis 0 like x.
         input_partition_specs=input_specs,
-        output_partition_specs=spec,
+        output_partition_specs=outputs.partition_specs,
     )
 
     # Replaces the fake jax_op installs, which resolves the output aval by
     # running a real `jax.export` every time Dynamo traces the op. This kernel
     # returns the rows it was given, so the answer is known without exporting.
-    def _fake(x, *_args, **_kwargs):
-        return torch.empty_like(x)
-
-    op.register_fake(_fake)
+    op.register_fake(outputs.fake)
     if sorted_gather is not None:
         op = _build_split_ops(
             name,
@@ -369,6 +408,7 @@ def _build_op(
             has_hash_ids,
             token_replica_groups,
             sorted_gather,
+            outputs,
         )
     _OPS[key] = op
     return op
@@ -409,8 +449,10 @@ def _build_split_ops(
     has_hash_ids,
     token_replica_groups,
     sorted_gather,
+    outputs,
 ):
-    """`_SortedGatherOp` for the closure `call` was built for."""
+    """`_SortedGatherOp` for the closure `call` was built for. The compute op
+    returns the layer's outputs, which `outputs` declares."""
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat
     from vllm_torchtpu.kernels.fused_moe.v2.host import weight_form
     from vllm_torchtpu.kernels.fused_moe.v2.layer import _exchange_layout
@@ -460,6 +502,8 @@ def _build_split_ops(
             **extra_kw(extra),
         )
 
+    Output = outputs.annotation
+
     def compute(
         x: jax.Array,
         w1: jax.Array,
@@ -471,7 +515,7 @@ def _build_split_ops(
         q_g: jax.Array,
         router_weights: jax.Array,
         payload: jax.Array,
-    ) -> jax.Array:
+    ) -> Output:
         return call(
             x,
             w1,
@@ -497,7 +541,7 @@ def _build_split_ops(
         q_g: jax.Array,
         router_weights: jax.Array,
         payload: jax.Array,
-    ) -> jax.Array:
+    ) -> Output:
         return call(
             x,
             w1,
@@ -527,7 +571,7 @@ def _build_split_ops(
         compute_extra if has_extra else compute,
         mesh=mesh,
         input_partition_specs=input_specs + (spec,) * 3,
-        output_partition_specs=spec,
+        output_partition_specs=outputs.partition_specs,
     )
 
     replica_width = len(token_replica_groups[0]) if token_replica_groups else 1
@@ -547,11 +591,8 @@ def _build_split_ops(
             x.new_empty((1, width), dtype=torch.int32),
         )
 
-    def _compute_fake(x, *_args, **_kwargs):
-        return torch.empty_like(x)
-
     route_op.register_fake(_route_fake)
-    compute_op.register_fake(_compute_fake)
+    compute_op.register_fake(outputs.fake)
     logger.info_once(
         "Fused EP MoE: activation all-gather runs over the device-id ordered "
         "group | gather_positions=%s",
@@ -572,6 +613,7 @@ def fused_moe_ep(
     hash_ids: torch.Tensor | None = None,
     *,
     is_sequence_parallel: bool = False,
+    capture_fn: Callable[[torch.Tensor], None] | None = None,
 ) -> torch.Tensor:
     """Run one MoE layer through the fused EP kernel.
 
@@ -587,6 +629,10 @@ def fused_moe_ep(
     thing on the layer -- prebuild built the op's signature around that.
     Getting it wrong is a torch arity error at the first call, not a wrong
     answer.
+
+    `capture_fn` is the layer's routed-experts capture hook. It is called with
+    the experts the kernel picked for each token, the same way `route()`
+    calls it on the other MoE paths.
     """
     op = getattr(owner, FUSED_MOE_EP_OP_ATTR)
     if w1.dtype == torch.float4_e2m1fn_x2:
@@ -608,7 +654,16 @@ def fused_moe_ep(
             router_logits, is_sequence_parallel
         )
     extra = tuple(t for t in (score_bias, hash_ids) if t is not None)
-    return op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
+    result = op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
+    # An op built under `--enable-return-routed-experts` also returns the
+    # expert ids. We check the result rather than `capture_fn`, because the
+    # memory-profiling forward runs the op before vLLM binds the hook.
+    if not isinstance(result, tuple):
+        return result
+    out, expert_ids = result
+    if capture_fn is not None:
+        capture_fn(expert_ids)
+    return out
 
 
 def _simulated_routing_operands(
@@ -1009,6 +1064,7 @@ def prebuild_fused_moe_ep(
     )
     scoring_fn, has_score_bias, routed_scale = _routing_config(layer)
     has_hash_ids = getattr(layer, "hash_indices_table", None) is not None
+    return_expert_ids = get_current_vllm_config().aux_output_config.enabled
     op = _build_op(
         mesh,
         topk,
@@ -1030,12 +1086,13 @@ def prebuild_fused_moe_ep(
         w2_scales_expert_second_minor=weight_format == "fp4"
         and _scales_expert_second_minor(w2_scale),
         agq_min_local_tokens=envs.MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS,
+        return_expert_ids=return_expert_ids,
     )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "
         "pcp=%d topk=%d capacity=%d prefill_capacity=%d sharded_plan=%s "
         "format=%s rhs_qb=%s act=%s scoring=%s score_bias=%s hash_routing=%s "
-        "routed_scale=%s token_replica_groups=%s",
+        "routed_scale=%s token_replica_groups=%s return_expert_ids=%s",
         hidden,
         inter,
         local_experts,
@@ -1053,6 +1110,7 @@ def prebuild_fused_moe_ep(
         has_hash_ids,
         routed_scale,
         token_replica_groups,
+        return_expert_ids,
     )
     # Chunked collection stops applying the moment this arms: the fused call
     # returns before `apply_monolithic` reaches the chunked path, and the
