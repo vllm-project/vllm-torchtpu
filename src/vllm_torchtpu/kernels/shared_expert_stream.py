@@ -44,6 +44,10 @@ _FP8 = jnp.float8_e4m3fn
 _FP8_MAX = float(jnp.finfo(_FP8).max)
 # Column strip of the down projection's f32 accumulator per dot.
 _DOWN_STRIP = 2048
+# DMA priority of the weight stream: its own queue, so the DMAs of a kernel it
+# runs beside (a gather's exchanges) do not wait behind megabytes of weights
+# (as kernels/fused_moe/v2's weight refills).
+WEIGHT_DMA_PRIORITY = 1
 
 
 def _aligned(x, k: int):
@@ -165,7 +169,7 @@ class Program:
         """Starts the DMAs of the first `slots` chunks."""
         for j in range(min(self.spec.slots, self.spec.chunks)):
             for copy in self._copies(j, j):
-                copy.start()
+                copy.start(priority=WEIGHT_DMA_PRIORITY)
 
     def prepare(self):
         """Quantizes x per block as gmm_v2 does and zeroes the accumulator."""
@@ -223,7 +227,7 @@ class Program:
 
         def prefetch():
             for copy in self._copies(j + spec.slots, slot):
-                copy.start()
+                copy.start(priority=WEIGHT_DMA_PRIORITY)
 
         if isinstance(j, int):
             if j + spec.slots < spec.chunks:
