@@ -30,10 +30,15 @@ os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
 os.environ.setdefault("VLLM_DO_NOT_TRACK", "1")
 
+from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+from tests.cpu_memory import (
+    _reclaim_cpu_jax_memory,
+)
 
 
 def pytest_collection_modifyitems(items):
@@ -95,6 +100,15 @@ def _reset_compile_cache_key_registry():
     tpu_compiler._MODEL_ENV_FACTORS.clear()
     tpu_compiler._MODEL_ENV_FACTORS.update(factors)
     tpu_compiler._COMPILE_HASH_COMPUTED = computed
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _reclaim_cpu_memory_per_module() -> Iterator[None]:
+    """Clear JAX's caches after every module when XLA:CPU is the only backend, so a
+    CPU shard does not run out of JIT space. Root conftest because pytest 9.1 drops a
+    subdirectory conftest's fixtures when the file arguments re-enter its directory."""
+    yield
+    _reclaim_cpu_jax_memory()
 
 
 @pytest.fixture(autouse=True)
