@@ -103,6 +103,48 @@ def test_calculate_tiling_grows_tile_m_with_vmem_headroom(
     assert tiles.bucket_base == 128
 
 
+@pytest.mark.parametrize(
+    "size_k, size_n, tile_k, tile_n",
+    [
+        # Attention qkv and out_proj halve N.
+        (8192, 1536, 8192, 768),
+        (512, 8192, 512, 4096),
+        # N=1408 does not halve into MXU-aligned tiles: one grid step.
+        (8192, 1408, 8192, 1408),
+        # A small weight stays one grid step.
+        (512, 1024, 512, 1024),
+    ],
+)
+def test_calculate_tiling_splits_a_one_step_problem_in_two(
+    monkeypatch, size_k, size_n, tile_k, tile_n
+):
+    """A decode-sized problem that fits in one grid step gets two N tiles, so
+    the second half of the weight streams in under the first half's matmul."""
+    import vllm_torchtpu.kernels.megablox.gmm_v2 as gmm_v2_mod
+
+    info = SimpleNamespace(mxu_column_size=256, num_lanes=128)
+    monkeypatch.setattr(gmm_v2_mod.pltpu, "get_tpu_info", lambda: info)
+    dims = Dimensions(
+        size_m=64,
+        size_k=size_k,
+        size_n=size_n,
+        size_group=1,
+        size_lhs_group=1,
+        size_lhs_sublane=16,
+    )
+    lhs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn, quant_block_size=512, dtype=jnp.bfloat16
+    )
+    rhs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn,
+        quant_block_size=512,
+        dtype=jnp.float8_e4m3fn,
+        has_scale=True,
+    )
+    tiles = calculate_tiling(dims, lhs, rhs, int(64 * 1024 * 1024 * 0.9))
+    assert (tiles.tile_m, tiles.tile_k, tiles.tile_n) == (64, tile_k, tile_n)
+
+
 @pytest.mark.parametrize("linear_beta", [None, 25.0])
 def test_situ_and_mul(linear_beta):
     gate = jnp.asarray([-3.0, 0.5, 7.0])

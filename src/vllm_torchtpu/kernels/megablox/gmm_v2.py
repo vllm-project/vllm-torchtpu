@@ -1000,6 +1000,14 @@ def kernel_main(
 # exceed the 0.9 VMEM limit at compile time by 1.0-1.4 MiB (m=512, m=2048).
 _TILE_M_GROWTH_HEADROOM_BYTES = 2 * 1024 * 1024
 
+# Weight bytes from which a one-grid-step problem gets two N tiles
+# (calculate_tiling): the half weight's DMA (~0.3 us at 2 MiB) must exceed
+# the cost of the extra grid step. Measured on tpu7x (Qwen3.8-2.4T decode,
+# 64 rows, FP8 [1, 512]-block weights, in the served program): k=8192
+# n=1536 7.67 -> 6.81 us, k=512 n=8192 4.08 -> 3.78 us. Splitting K instead
+# (k=8192 n=1408) was 0.5 us slower there.
+_SPLIT_ONE_STEP_MIN_WEIGHT_BYTES = 2 * 1024 * 1024
+
 
 def calculate_tiling(
     dims: Dimensions,
@@ -1029,7 +1037,8 @@ def calculate_tiling(
 
     # To avoid stalling MXU, we add some buffer room where tile_n cannot go
     # smaller than 2x of mxu_column_size.
-    tile_n_limit = pltpu.get_tpu_info().mxu_column_size * 2
+    mxu_size = pltpu.get_tpu_info().mxu_column_size
+    tile_n_limit = mxu_size * 2
     tile_n_limit = min(tile_n_limit, dims.size_n)
 
     size_n_per_rhs = dims.size_n
@@ -1141,6 +1150,21 @@ def calculate_tiling(
             f"Could not find valid tile sizes for {dims=} and"
             f" {final_estimate=} (limit: {vmem_limit_bytes})."
         )
+
+    # A problem that fits in one grid step streams its whole weight before the
+    # MXU starts on it. Two N tiles overlap the second half's DMA with the
+    # first half's matmul (each output column is computed as before).
+    if (
+        dims.size_group == 1
+        and fuse_act is None
+        and tile_m >= dims.size_m
+        and tile_k >= dims.size_k
+        and tile_n >= size_n_per_rhs
+        and tile_k * tile_n * rhs_bits // 8 >= _SPLIT_ONE_STEP_MIN_WEIGHT_BYTES
+        and size_n_per_rhs % (2 * mxu_size) == 0
+        and size_n_per_rhs // 2 >= tile_n_limit
+    ):
+        tile_n = size_n_per_rhs // 2
 
     # TODO: max number of bucket was chosen empirically.
     # Revisit the value to be based on number of instruction memory size.
