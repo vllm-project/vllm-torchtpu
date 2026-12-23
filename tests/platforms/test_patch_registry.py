@@ -212,6 +212,12 @@ def test_vllm_config_is_forwarded_when_requested(registry):
         model_config=True,
         vllm_config=False,
     )
+    # A callback that returns False stays eligible: the next engine config in
+    # the same stage reaches it again.
+    callbacks.opt_in = Mock(side_effect=[False, None])
+    opt_in = _patch(
+        reg, callbacks, "opt_in", ("platform_activation",), vllm_config=True
+    )
     model_cfg = object()
     vllm_cfg = object()
     reg.apply("platform_activation", model_config=model_cfg, vllm_config=vllm_cfg)
@@ -219,6 +225,14 @@ def test_vllm_config_is_forwarded_when_requested(registry):
         model_config=model_cfg, vllm_config=vllm_cfg
     )
     callbacks.without_cfg.assert_called_once_with(model_config=model_cfg)
+    callbacks.opt_in.assert_called_once_with(vllm_config=vllm_cfg)
+    assert opt_in.target not in reg._applied
+    later_cfg = object()
+    reg.apply("platform_activation", vllm_config=later_cfg)
+    callbacks.opt_in.assert_called_with(vllm_config=later_cfg)
+    assert opt_in.target in reg._applied
+    callbacks.with_cfg.assert_called_once()
+    callbacks.without_cfg.assert_called_once()
 
 
 def test_manifest_preserves_lifecycle_dependencies():
@@ -250,8 +264,13 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
     ]
+    # The API-server patches only install where the engine config is built.
+    api_server = [
+        "install_tokenize_prefix_cache",
+        "install_detok_prompt_tail",
+    ]
     assert stages["platform_activation"] == (
-        stages["worker_init"] + stages["model_load"]
+        stages["worker_init"] + api_server + stages["model_load"]
     )
     assert stages["model_load"] == [
         "maybe_patch_qwen3_vl",

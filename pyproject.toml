@@ -297,6 +297,7 @@ ignore-missing-imports = [
     "requests", "requests.*",
     "sympy", "sympy.*",
     "tokamax", "tokamax.*",
+    "tokenizers", "tokenizers.*",
     "torch", "torch.*",
     "torch_tpu", "torch_tpu.*",
     "torchvision", "torchvision.*",
