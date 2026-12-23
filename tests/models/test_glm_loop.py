@@ -1,0 +1,422 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit and numerical tests for GLM-5.4 Route A support in vLLM TorchTPU."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+from vllm_torchtpu.layers.adapter.cp_mla_attention import (
+    merge_attn_lse_pair,
+    merge_rank0_window_lse,
+)
+from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
+from vllm_torchtpu.models.vllm.glm_loop.layout import (
+    check_glm_loop_gate_weights,
+    compute_glm_loop_damp_beta,
+    expand_glm_loop_config,
+    remap_glm_loop_weight_name,
+    resolve_glm_loop_layout,
+)
+
+
+def _glm54_indexer_types() -> list[str]:
+    types = ["full", "full", "full"]
+    for i in range(3, 78):
+        types.append("full" if (i - 2) % 4 == 0 else "shared")
+    return types
+
+
+def test_glm54_layout_expansion_and_weight_remapping() -> None:
+    cfg = SimpleNamespace(
+        num_hidden_layers=78,
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+        loop_coda_layers=24,
+        index_topk=2048,
+        loop_swa_window=128,
+        indexer_types=_glm54_indexer_types(),
+        quantization_config={
+            "quant_method": "fp8",
+            "ignored_layers": [
+                "model.language_model.layers.26.mlp.gate",
+                "model.layers.54.self_attn.kv_a_proj_with_mqa",
+                "lm_head",
+            ],
+        },
+    )
+    layout = expand_glm_loop_config(cfg)
+    # Idempotency check
+    layout2 = expand_glm_loop_config(cfg)
+    assert layout == layout2
+    assert cfg.num_hidden_layers == 106
+    assert cfg.loop_physical_num_hidden_layers == 78
+    assert layout.region_boundaries == (26, 54, 82)
+    assert len(cfg.index_topk_pattern) == 106
+    # Cycle 1 slots (54..81) must all skip indexer
+    assert set(cfg.index_topk_pattern[54:82]) == {"S"}
+    # Coda slot 82 corresponds to physical layer 54 (index 54 -> (54-2)%4 == 0 -> F)
+    assert cfg.index_topk_pattern[82] == "F"
+    # Quantization exclusion expanded to Cycle 0 (26), Cycle 1 (54), and Coda (82)
+    ignored = set(cfg.quantization_config["ignored_layers"])
+    assert "model.layers.26.mlp.gate" in ignored
+    assert "model.layers.54.mlp.gate" in ignored
+    assert "model.layers.82.self_attn.kv_a_proj_with_mqa" in ignored
+
+    # Weight remapping boundary checks
+    assert (
+        remap_glm_loop_weight_name("model.layers.0.input_layernorm.weight", layout)
+        == "model.layers.0.input_layernorm.weight"
+    )
+    assert remap_glm_loop_weight_name("model.layers.53.mlp.gate.weight", layout) == (
+        "model.layers.53.mlp.gate.weight"
+    )
+    assert remap_glm_loop_weight_name("model.layers.54.mlp.gate.weight", layout) == (
+        "model.layers.82.mlp.gate.weight"
+    )
+    assert remap_glm_loop_weight_name("model.layers.77.mlp.gate.weight", layout) == (
+        "model.layers.105.mlp.gate.weight"
+    )
+    # MTP layer 78 MUST be dropped before coda shift
+    assert remap_glm_loop_weight_name("model.layers.78.eh_proj.weight", layout) is None
+    assert remap_glm_loop_weight_name("loop_region_gate_1_0.weight", layout) == (
+        "model.loop_damp_gates.0.weight"
+    )
+    assert remap_glm_loop_weight_name("loop_region_gate_1_1.bias", layout) == (
+        "model.loop_damp_gates.1.bias"
+    )
+
+    good_gates = [
+        "model.loop_damp_gates.0.weight",
+        "model.loop_damp_gates.0.bias",
+        "model.loop_damp_gates.1.weight",
+        "model.loop_damp_gates.1.bias",
+    ]
+    check_glm_loop_gate_weights(layout, good_gates)
+    with pytest.raises(RuntimeError, match="missing damp gates"):
+        check_glm_loop_gate_weights(layout, good_gates[:-1])
+
+
+def test_kv_cache_options_toggle() -> None:
+    cfg_default = SimpleNamespace(additional_config={})
+    assert GlmLoopKVCacheOptions.from_vllm_config(cfg_default).swa is True
+    cfg_false = SimpleNamespace(additional_config={"loop_kv_cache_swa": False})
+    assert GlmLoopKVCacheOptions.from_vllm_config(cfg_false).swa is False
+    cfg_bad = SimpleNamespace(additional_config={"loop_kv_cache_swa": "yes"})
+    with pytest.raises(ValueError, match="must be a boolean"):
+        GlmLoopKVCacheOptions.from_vllm_config(cfg_bad)
+
+
+def test_damp_beta_matches_fp32_reference() -> None:
+    rng = np.random.default_rng(17)
+    x_np = rng.standard_normal((16, 128)).astype(np.float32)
+    w_np = rng.standard_normal((1, 128)).astype(np.float32) * 0.1
+    b_np = rng.standard_normal((1,)).astype(np.float32) * 0.2
+
+    eps = float(torch.finfo(torch.float32).eps)
+    rms = np.sqrt(np.mean(x_np * x_np, axis=-1, keepdims=True) + eps)
+    ref = 1.0 / (1.0 + np.exp(-((x_np / rms) @ w_np.T + b_np)))
+
+    gate = nn.Linear(128, 1, bias=True)
+    with torch.no_grad():
+        gate.weight.copy_(torch.from_numpy(w_np))
+        gate.bias.copy_(torch.from_numpy(b_np))
+    got = compute_glm_loop_damp_beta(gate, torch.from_numpy(x_np)).detach().numpy()
+    np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+    # Also verify BF16 stays well under 1e-3
+    gate_bf16 = gate.to(torch.bfloat16)
+    got_bf16 = (
+        compute_glm_loop_damp_beta(gate_bf16, torch.from_numpy(x_np).to(torch.bfloat16))
+        .float()
+        .detach()
+        .numpy()
+    )
+    assert np.max(np.abs(got_bf16 - ref)) < 1e-3
+
+
+def test_dual_bank_lse_merge_and_dcp2_rank0_equivalence() -> None:
+    """Verify Dual-Bank LSE merge (with overlapping tokens) and DCP2 rank-0 merge."""
+    rng = np.random.default_rng(2026)
+    T, H, D, V = 6, 8, 32, 24
+    scale = D**-0.5
+    q = rng.standard_normal((T, H, D)).astype(np.float32)
+    # Prefix bank split across DCP rank 0 (6 keys) and rank 1 (6 keys)
+    k_p0 = rng.standard_normal((T, 6, D)).astype(np.float32)
+    v_p0 = rng.standard_normal((T, 6, V)).astype(np.float32)
+    k_p1 = rng.standard_normal((T, 6, D)).astype(np.float32)
+    v_p1 = rng.standard_normal((T, 6, V)).astype(np.float32)
+    # Window bank overlaps 2 keys with prefix bank (not deduplicated, per spec!)
+    k_win = np.concatenate(
+        [k_p0[:, :2, :], rng.standard_normal((T, 4, D)).astype(np.float32)], axis=1
+    )
+    v_win = np.concatenate(
+        [v_p0[:, :2, :], rng.standard_normal((T, 4, V)).astype(np.float32)], axis=1
+    )
+
+    def _bank_attn(q_, k_, v_):
+        scores = np.einsum("thd,tkd->thk", q_, k_) * scale
+        m = np.max(scores, axis=-1, keepdims=True)
+        ex = np.exp(scores - m)
+        denom = np.sum(ex, axis=-1, keepdims=True)
+        out = np.einsum("thk,tkv->thv", ex / denom, v_)
+        lse = (m + np.log(denom)).squeeze(-1)
+        return out, lse
+
+    # Exact unified softmax over [prefix_rank0, prefix_rank1, window]
+    k_all = np.concatenate([k_p0, k_p1, k_win], axis=1)
+    v_all = np.concatenate([v_p0, v_p1, v_win], axis=1)
+    exact_out, exact_lse = _bank_attn(q, k_all, v_all)
+
+    o_p0, l_p0 = _bank_attn(q, k_p0, v_p0)
+    o_p1, l_p1 = _bank_attn(q, k_p1, v_p1)
+    o_win, l_win = _bank_attn(q, k_win, v_win)
+
+    # Simulate DCP2 with BOTH Python int rank and 0-d bool tensor (graph-identical path)
+    for use_tensor_flag in (False, True):
+        flag0: int | torch.Tensor = (
+            torch.tensor(True, dtype=torch.bool) if use_tensor_flag else 0
+        )
+        flag1: int | torch.Tensor = (
+            torch.tensor(False, dtype=torch.bool) if use_tensor_flag else 1
+        )
+        r0_o, r0_l = merge_rank0_window_lse(
+            flag0,
+            torch.from_numpy(o_p0),
+            torch.from_numpy(l_p0),
+            torch.from_numpy(o_win),
+            torch.from_numpy(l_win),
+        )
+        r1_o, r1_l = merge_rank0_window_lse(
+            flag1,
+            torch.from_numpy(o_p1),
+            torch.from_numpy(l_p1),
+            torch.from_numpy(o_win),
+            torch.from_numpy(l_win),
+        )
+        # Cross-rank DCP combine
+        combined_o, combined_l = merge_attn_lse_pair(r0_o, r0_l, r1_o, r1_l)
+        np.testing.assert_allclose(combined_o.numpy(), exact_out, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(combined_l.numpy(), exact_lse, atol=1e-5, rtol=1e-5)
+
+    # Also test empty rank-0 prefix (-inf LSE) merges cleanly with window + rank 1
+    l_p0_empty = np.full_like(l_p0, -np.inf)
+    exact_no_p0, _ = _bank_attn(
+        q, np.concatenate([k_p1, k_win], axis=1), np.concatenate([v_p1, v_win], axis=1)
+    )
+    r0_o, r0_l = merge_rank0_window_lse(
+        torch.tensor(True),
+        torch.zeros_like(torch.from_numpy(o_p0)),
+        torch.from_numpy(l_p0_empty),
+        torch.from_numpy(o_win),
+        torch.from_numpy(l_win),
+    )
+    r1_o, r1_l = merge_rank0_window_lse(
+        torch.tensor(False),
+        torch.from_numpy(o_p1),
+        torch.from_numpy(l_p1),
+        torch.from_numpy(o_win),
+        torch.from_numpy(l_win),
+    )
+    combined_o, _ = merge_attn_lse_pair(r0_o, r0_l, r1_o, r1_l)
+    np.testing.assert_allclose(combined_o.numpy(), exact_no_p0, atol=1e-5, rtol=1e-5)
+
+
+def test_small_scale_glm_loop_forward_numerical_parity() -> None:
+    """Small-scale end-to-end GlmLoop forward (P=2, L=2, K=2, C=2 -> 8 slots)
+    with weight sharing, Cycle 1 Dual-Bank Attention (Bank A Top-K + Bank B SWA),
+    and region damp gates compared against an independent FP32 NumPy reference."""
+    rng = np.random.default_rng(54)
+    P, L, K, C = 2, 2, 2, 2
+    phys_layers = P + L + C
+    T, H, D, window, topk = 10, 32, 16, 4, 6
+    scale = D**-0.5
+
+    # Physical weights: Q/K/V/O + FFN per physical layer, plus 2 damp gates
+    Wq = [
+        rng.standard_normal((H, D)).astype(np.float32) * 0.1 for _ in range(phys_layers)
+    ]
+    Wk = [
+        rng.standard_normal((H, D)).astype(np.float32) * 0.1 for _ in range(phys_layers)
+    ]
+    Wv = [
+        rng.standard_normal((H, H)).astype(np.float32) * 0.1 for _ in range(phys_layers)
+    ]
+    Wff = [
+        rng.standard_normal((H, H)).astype(np.float32) * 0.05
+        for _ in range(phys_layers)
+    ]
+    gates_np = [
+        (
+            rng.standard_normal((1, H)).astype(np.float32) * 0.15,
+            rng.standard_normal((1,)).astype(np.float32) * 0.1,
+        )
+        for _ in range(K)
+    ]
+    x0 = rng.standard_normal((T, H)).astype(np.float32)
+    # Deterministic causal Top-K indices per Cycle 0 slot (prefix indices <= pos)
+    topk_per_slot = {}
+    for s in range(P + L):
+        idx = np.full((T, topk), -1, dtype=np.int32)
+        for t in range(T):
+            avail = np.arange(t + 1, dtype=np.int32)
+            chosen = avail if len(avail) <= topk else avail[-topk:]
+            idx[t, : len(chosen)] = chosen
+        topk_per_slot[s] = idx
+
+    cfg = SimpleNamespace(
+        loop_prelude_layers=P,
+        loop_layers=L,
+        loop_cycles=K,
+        loop_coda_layers=C,
+        index_topk=topk,
+        loop_swa_window=window,
+    )
+    layout = resolve_glm_loop_layout(cfg)
+
+    def _single_bank(q, k_cache, v_cache, indices):
+        out = np.zeros((T, H), dtype=np.float32)
+        lse = np.full((T,), -np.inf, dtype=np.float32)
+        for t in range(T):
+            valid = indices[t][indices[t] >= 0]
+            if len(valid) == 0:
+                continue
+            sc = (q[t] @ k_cache[valid].T) * scale
+            m = np.max(sc)
+            ex = np.exp(sc - m)
+            denom = np.sum(ex)
+            out[t] = (ex / denom) @ v_cache[valid]
+            lse[t] = m + np.log(denom)
+        return out, lse
+
+    # 1. Independent FP32 NumPy reference
+    h_ref = x0.copy()
+    kv_cache_ref: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    eps = float(torch.finfo(torch.float32).eps)
+    for s in range(P):
+        q, k, v = h_ref @ Wq[s], h_ref @ Wk[s], h_ref @ Wv[s]
+        kv_cache_ref[s] = (k, v)
+        attn, _ = _single_bank(q, k, v, topk_per_slot[s])
+        h_ref = h_ref + attn + (h_ref + attn) @ Wff[s]
+
+    for c in range(K):
+        cin = h_ref.copy()
+        w_g, b_g = gates_np[c]
+        rms = np.sqrt(np.mean(cin * cin, axis=-1, keepdims=True) + eps)
+        beta = 1.0 / (1.0 + np.exp(-((cin / rms) @ w_g.T + b_g)))
+        for offset in range(L):
+            slot = P + c * L + offset
+            p_idx = layout.effective_to_physical[slot]
+            q, k, v = h_ref @ Wq[p_idx], h_ref @ Wk[p_idx], h_ref @ Wv[p_idx]
+            kv_cache_ref[slot] = (k, v)
+            if c == 0:
+                attn, _ = _single_bank(q, k, v, topk_per_slot[slot])
+            else:
+                src_slot = P + offset
+                src_k, src_v = kv_cache_ref[src_slot]
+                # Exact concatenated [Bank A (Cycle 0 topk), Bank B (Cycle 1 SWA)]
+                attn = np.zeros((T, H), dtype=np.float32)
+                for t in range(T):
+                    a_idx = topk_per_slot[src_slot][t]
+                    a_idx = a_idx[a_idx >= 0]
+                    b_idx = np.array(
+                        [t - j for j in range(window) if t - j >= 0], dtype=np.int32
+                    )
+                    k_cat = np.concatenate([src_k[a_idx], k[b_idx]], axis=0)
+                    v_cat = np.concatenate([src_v[a_idx], v[b_idx]], axis=0)
+                    sc = (q[t] @ k_cat.T) * scale
+                    sc -= np.max(sc)
+                    pr = np.exp(sc) / np.sum(np.exp(sc))
+                    attn[t] = pr @ v_cat
+            h_ref = h_ref + attn + (h_ref + attn) @ Wff[p_idx]
+        h_ref = cin + beta * (h_ref - cin)
+
+    for offset in range(C):
+        slot = P + K * L + offset
+        p_idx = layout.effective_to_physical[slot]
+        q, k, v = h_ref @ Wq[p_idx], h_ref @ Wk[p_idx], h_ref @ Wv[p_idx]
+        attn, _ = _single_bank(q, k, v, topk_per_slot[P + L - 1])
+        h_ref = h_ref + attn + (h_ref + attn) @ Wff[p_idx]
+
+    # 2. Torch BF16 execution via compute_glm_loop_damp_beta + merge_attn_lse_pair
+    h_t = torch.from_numpy(x0).to(torch.bfloat16)
+    gates_t = []
+    for w_g, b_g in gates_np:
+        g = nn.Linear(H, 1, bias=True).to(torch.bfloat16)
+        with torch.no_grad():
+            g.weight.copy_(torch.from_numpy(w_g).to(torch.bfloat16))
+            g.bias.copy_(torch.from_numpy(b_g).to(torch.bfloat16))
+        gates_t.append(g)
+
+    kv_cache_t: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    win_idx = np.full((T, window), -1, dtype=np.int32)
+    for t in range(T):
+        for j in range(window):
+            if t - j >= 0:
+                win_idx[t, j] = t - j
+
+    def _torch_bank(q_t, k_t, v_t, indices):
+        out, lse = _single_bank(
+            q_t.float().numpy(), k_t.float().numpy(), v_t.float().numpy(), indices
+        )
+        return torch.from_numpy(out).to(torch.bfloat16), torch.from_numpy(lse)
+
+    state_cin: torch.Tensor | None = None
+    state_beta: torch.Tensor | None = None
+    for slot in range(layout.effective_layers):
+        if slot in layout.region_boundaries:
+            ends_cycle = slot >= layout.first_coda_slot or layout.cycle_index(slot) > 0
+            if ends_cycle and state_cin is not None:
+                assert state_beta is not None
+                h_t = state_cin + state_beta * (h_t - state_cin)
+                state_cin, state_beta = None, None
+            if slot < layout.first_coda_slot:
+                cycle = layout.cycle_index(slot)
+                state_beta = compute_glm_loop_damp_beta(gates_t[cycle], h_t)
+                state_cin = h_t
+                h_t = h_t.clone()
+
+        p_idx = layout.effective_to_physical[slot]
+        wq = torch.from_numpy(Wq[p_idx]).to(torch.bfloat16)
+        wk = torch.from_numpy(Wk[p_idx]).to(torch.bfloat16)
+        wv = torch.from_numpy(Wv[p_idx]).to(torch.bfloat16)
+        wff = torch.from_numpy(Wff[p_idx]).to(torch.bfloat16)
+        q_t, k_t, v_t = h_t @ wq, h_t @ wk, h_t @ wv
+        kv_cache_t[slot] = (k_t, v_t)
+
+        if slot in dict(layout.alias_pairs):
+            src_slot = dict(layout.alias_pairs)[slot]
+            src_k, src_v = kv_cache_t[src_slot]
+            p_out, p_lse = _torch_bank(q_t, src_k, src_v, topk_per_slot[src_slot])
+            w_out, w_lse = _torch_bank(q_t, k_t, v_t, win_idx)
+            merged, _ = merge_attn_lse_pair(
+                p_out.unsqueeze(1),
+                p_lse.unsqueeze(1),
+                w_out.unsqueeze(1),
+                w_lse.unsqueeze(1),
+            )
+            attn_t = merged.squeeze(1)
+        else:
+            idx_key = slot if slot < P + L else (P + L - 1)
+            attn_t, _ = _torch_bank(q_t, k_t, v_t, topk_per_slot[idx_key])
+        h_t = h_t + attn_t + (h_t + attn_t) @ wff
+
+    max_abs = float(np.max(np.abs(h_t.float().detach().numpy() - h_ref)))
+    assert max_abs < 1e-3, f"Small-scale GlmLoop forward max_abs={max_abs} >= 1e-3"

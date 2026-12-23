@@ -347,6 +347,25 @@ def _row_positions(
     return tok, seq_id, pos, valid
 
 
+def build_causal_window_indices(
+    num_tokens: int,
+    seq_lens: jax.Array,
+    query_start_loc: jax.Array,
+    window_size: int,
+) -> jax.Array:
+    """Build per-token causal sliding-window indices ``[pos, pos-1, ..., pos-(W-1)]``.
+
+    Uses the exact same ``_row_positions`` rule as the KV cache writers so
+    prefill, chunked prefill, and decode window lookups never drift from the
+    written cache slots. Out-of-bounds positions (< 0) and padded tokens are
+    masked with ``-1`` at the tail of each row (left-packed valid prefix).
+    """
+    _, _, pos, valid = _row_positions(num_tokens, seq_lens, query_start_loc)
+    offsets = jnp.arange(0, -window_size, -1, dtype=jnp.int32)
+    window = pos[:, None] + offsets[None, :]
+    return jnp.where(valid[:, None] & (window >= 0), window, jnp.int32(-1))
+
+
 def get_page_and_slot(
     num_tokens: int,
     seq_lens: jax.Array,

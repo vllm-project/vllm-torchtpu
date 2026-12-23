@@ -53,6 +53,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -247,7 +248,7 @@ def check_kv_caches_cover_block_ids(
         for layer_name in kv_cache_tensor.layers:
             spec = spec_for_layer(layer_name)
             if not isinstance(spec, AttentionSpec) or isinstance(
-                spec, MLAAttentionSpec
+                spec, (MLAAttentionSpec, SlidingWindowMLASpec)
             ):
                 continue
             kv_cache = kv_caches.get(layer_name)
@@ -641,6 +642,8 @@ class KVCacheManager:
             elif isinstance(attn_module, MLAAttention):
                 if layer_name in kv_cache_spec:
                     continue
+                mla_sliding_window = getattr(attn_module, "sliding_window", None)
+                mla_dcp_sharded = getattr(attn_module, "dcp_sharded", True)
                 sparse_page_size = (
                     None
                     if self.runner._hybrid_uniform_page_size_bytes is not None
@@ -651,16 +654,31 @@ class KVCacheManager:
                 if sparse_page_size is not None:
                     # Published as `customize_spec` would, but from the
                     # (nope, rope) arrays actually allocated.
-                    kv_cache_spec[layer_name] = MLAAttentionSpec(
-                        block_size=block_size,
-                        num_kv_heads=1,
-                        head_size=attn_module.head_size,
-                        dtype=self.runner.kv_cache_dtype,
-                        cache_dtype_str=cache_dtype_str,
-                        page_size_padded=sparse_page_size,
-                        num_head_slots=1,
-                        state_content_bytes=sparse_page_size // block_size,
-                    )
+                    if mla_sliding_window is not None:
+                        kv_cache_spec[layer_name] = SlidingWindowMLASpec(
+                            block_size=block_size,
+                            num_kv_heads=1,
+                            head_size=attn_module.head_size,
+                            dtype=self.runner.kv_cache_dtype,
+                            cache_dtype_str=cache_dtype_str,
+                            sliding_window=mla_sliding_window,
+                            dcp_sharded=mla_dcp_sharded,
+                            page_size_padded=sparse_page_size,
+                            num_head_slots=1,
+                            state_content_bytes=sparse_page_size // block_size,
+                        )
+                    else:
+                        kv_cache_spec[layer_name] = MLAAttentionSpec(
+                            block_size=block_size,
+                            num_kv_heads=1,
+                            head_size=attn_module.head_size,
+                            dtype=self.runner.kv_cache_dtype,
+                            cache_dtype_str=cache_dtype_str,
+                            dcp_sharded=mla_dcp_sharded,
+                            page_size_padded=sparse_page_size,
+                            num_head_slots=1,
+                            state_content_bytes=sparse_page_size // block_size,
+                        )
                     sparse_mla_layers.add(layer_name)
                     continue
                 page_size_padded = (
@@ -673,14 +691,27 @@ class KVCacheManager:
                         self.runner.kv_cache_dtype,
                     )
                 )
-                kv_cache_spec[layer_name] = MLAAttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=attn_module.head_size,
-                    dtype=self.runner.kv_cache_dtype,
-                    cache_dtype_str=cache_dtype_str,
-                    page_size_padded=page_size_padded,
-                )
+                if mla_sliding_window is not None:
+                    kv_cache_spec[layer_name] = SlidingWindowMLASpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=attn_module.head_size,
+                        dtype=self.runner.kv_cache_dtype,
+                        cache_dtype_str=cache_dtype_str,
+                        sliding_window=mla_sliding_window,
+                        dcp_sharded=mla_dcp_sharded,
+                        page_size_padded=page_size_padded,
+                    )
+                else:
+                    kv_cache_spec[layer_name] = MLAAttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=attn_module.head_size,
+                        dtype=self.runner.kv_cache_dtype,
+                        cache_dtype_str=cache_dtype_str,
+                        dcp_sharded=mla_dcp_sharded,
+                        page_size_padded=page_size_padded,
+                    )
             elif isinstance(attn_module, DeepseekV32IndexerCache):
                 # DSA indexer K cache: the module declares its own uint8 spec
                 # (head_dim fp8 bytes + 1 e8m0 scale byte per token).
@@ -2337,7 +2368,7 @@ class KVCacheManager:
                     (name, spec)
                     for name, spec in layer_specs
                     if isinstance(spec, AttentionSpec)
-                    and not isinstance(spec, MLAAttentionSpec)
+                    and not isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
                 ]
                 replicated = any(
                     dcp_replicated_page_tokens(
@@ -2411,7 +2442,9 @@ class KVCacheManager:
                         )
                     device_caches.extend(mamba_states)
                     kv_caches[layer_name] = tuple(mamba_states)
-                elif isinstance(kv_cache_spec, MLAAttentionSpec):
+                elif isinstance(
+                    kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+                ):
                     attn_module = self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
                         layer_name
                     )
