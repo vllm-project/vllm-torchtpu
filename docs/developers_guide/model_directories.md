@@ -34,7 +34,10 @@ imported.
   subclass with `verify_and_update_config(vllm_config)`);
 - register a `--kv-cache-dtype` name for its architectures with
   `vllm_torchtpu.kv_cache_dtypes.register_model_kv_cache_dtype(name,
-  storage_dtype, *architectures)` (see [KV cache dtypes](#kv-cache-dtypes)).
+  storage_dtype, *architectures)` (see [KV cache dtypes](#kv-cache-dtypes));
+- register a model-owned TPU KV connector for its architectures with
+  `vllm_torchtpu.distributed.kv_transfer.connector_names.register_supported_tpu_kv_connector(name,
+  *architectures, module_path=None)` (see [KV connectors](#kv-connectors)).
 
 ```python
 def register() -> None:
@@ -91,6 +94,35 @@ register_model_kv_cache_dtype("my_format", "float8_e4m3fn", "MyModelForCausalLM"
   with vLLM's `register_kv_cache_dtype()`, so that vLLM accepts it.
 - `TpuPlatform.check_and_update_config` rejects the name for every architecture
   it was not registered for.
+
+### KV connectors
+
+`vllm_torchtpu.distributed.kv_transfer.connector_names` is standard-library
+only, so `register()` can import and call it.
+
+```python
+from vllm_torchtpu.distributed.kv_transfer.connector_names import (
+    register_supported_tpu_kv_connector,
+)
+
+register_supported_tpu_kv_connector(
+    "MyModelConnector",
+    "MyModelForCausalLM",
+    module_path="vllm_torchtpu.models.my_model.pd_connector",
+)
+```
+
+- `name` is the connector class name; built-in TPU connector names cannot be
+  re-registered.
+- `module_path` (optional) is the dotted Python module defining a class named
+  `name`. When provided, `_register_tpu_kv_connectors()` registers
+  `(name, module_path, name)` lazily in vLLM's `KVConnectorFactory` without
+  importing the module at plugin load, so `TPUMultiConnector` stats
+  deserialization can resolve the class by name. When omitted, the connector is
+  only added to TPU platform config validation for `architectures`.
+- `TpuPlatform.check_and_update_config` rejects the connector name for every
+  architecture it was not registered for (including when listed as a child of
+  `TPUMultiConnector`).
 
 ## Imports
 
