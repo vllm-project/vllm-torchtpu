@@ -7269,7 +7269,8 @@ class TPUModelRunner(GPUModelRunner):
                             self.model,
                             self._dp_lockstep_enabled(),
                             uses_selected_logits_hidden_states=(
-                                self.get_pcp_planner().uses_selected_logits_hidden_states
+                                self.pcp_manager is not None
+                                and self.pcp_manager.uses_selected_logits_hidden_states
                             ),
                         )
                     )

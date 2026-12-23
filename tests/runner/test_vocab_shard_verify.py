@@ -463,18 +463,29 @@ def test_shard_candidates_masks_vocab_padding_and_applies_bias(monkeypatch):
     assert torch.equal(ids[:, :8], want_local_ids + 128)
 
 
-def test_verify_candidates_treats_sub_eps_temp_as_greedy(monkeypatch):
+def test_verify_candidates_treats_sub_eps_temp_as_greedy():
     num_reqs, padded_num_reqs, padded_len = 2, 4, 16
-    logits, packed = _logits_and_candidates(monkeypatch, rows=padded_len, seed=5)
+    # Craft candidates whose top-two gap is smaller than temp=1e-6 so softmax
+    # puts ~0.475 mass on runner-up id=11; only is_greedy <= SAMPLING_EPS
+    # rejects the runner-up draft and ignores bonus_u favoring the runner-up.
+    vals = torch.full((padded_len, WIDTH), -100.0, dtype=torch.float32)
+    vals[:, 0] = 1e-6
+    vals[:, 1] = 0.9e-6
+    ids = torch.arange(10, 10 + WIDTH, dtype=torch.int32).expand(padded_len, WIDTH)
+    packed = torch.cat([vals.view(torch.int32), ids], dim=-1)
+
+    # Req 0 has draft_length=2 (slot 0 rejects runner-up -> argmax id=10).
+    # Req 1 has draft_length=0 (emits bonus token -> argmax id=10 despite bonus_u).
     bonus_idx, target_idx, seg, grp, lengths = _spec_batch(
-        num_reqs, padded_num_reqs, padded_len, [2, 2]
+        num_reqs, padded_num_reqs, padded_len, [2, 0]
     )
-    temps, top_k, top_p = _params(padded_num_reqs, [(1e-6, 0, 1.0), (1.0, 16, 0.95)])
-    gen = torch.Generator().manual_seed(55)
-    draft = torch.randint(0, VOCAB, (padded_len,), generator=gen, dtype=torch.int32)
-    bonus_uc = torch.rand(padded_num_reqs, WIDTH, generator=gen)
-    accept_u = torch.rand(padded_len, generator=gen)
-    recover_uc = torch.rand(padded_len, WIDTH, generator=gen)
+    temps, top_k, top_p = _params(padded_num_reqs, [(1e-6, 0, 1.0), (1e-6, 0, 1.0)])
+    draft = torch.full((padded_len,), 11, dtype=torch.int32)
+    bonus_uc = torch.full((padded_num_reqs, WIDTH), 0.001)
+    bonus_uc[:, 1] = 0.999
+    accept_u = torch.zeros(padded_len)
+    recover_uc = torch.full((padded_len, WIDTH), 0.001)
+    recover_uc[:, 1] = 0.999
     got, _ = vocab_shard_verify.verify_candidates_impl(
         packed,
         bonus_idx,
@@ -495,9 +506,10 @@ def test_verify_candidates_treats_sub_eps_temp_as_greedy(monkeypatch):
         False,
         WIDTH,
     )
-    # Request 0 has temp=1e-6 <= SAMPLING_EPS and top_k=0; must take argmax.
-    argmax = torch.argmax(logits, dim=-1).to(torch.int32)
-    assert int(got[0, 0]) == int(argmax[int(target_idx[0])])
+    # Request 0 has temp=1e-6 <= SAMPLING_EPS; must reject runner-up draft and
+    # pick argmax (10). Request 1 emits its bonus token; must also pick 10.
+    assert int(got[0, 0]) == 10
+    assert int(got[1, 0]) == 10
 
 
 @pytest.mark.parametrize(
@@ -718,9 +730,7 @@ def test_load_model_disables_shard_verify_after_probabilistic_dspark_load(monkey
     runner._shard_topk = 0
     runner._shard_tie_counts = None
     runner.drafter = dspark
-    runner.get_pcp_planner = lambda: SimpleNamespace(
-        uses_selected_logits_hidden_states=False
-    )
+    runner.pcp_manager = None
     runner._dp_lockstep_enabled = lambda: False
     runner._get_sampling_generator = lambda: None
     runner._resolve_bf16_moe_skip_policy = lambda: None
@@ -881,10 +891,6 @@ def test_execute_model_to_sample_tokens_mixed_chunks_and_hook_bypass(monkeypatch
         chunks=[[("r0", 2)], [("r1", 1)]],
         bucket=4,
         forward_model=lambda **_kw: (torch.zeros((4, 8), dtype=torch.float32), None),
-        sequence_layout_planner=SimpleNamespace(
-            maybe_select_logits_hidden_states=lambda hs, _plan, idx: None
-        ),
-        _finalize_hidden_states=lambda hs, _plan: hs,
         _shard_head_owner=object(),
         _shard_topk=WIDTH,
         _shard_steps=[0, 0],
@@ -893,7 +899,7 @@ def test_execute_model_to_sample_tokens_mixed_chunks_and_hook_bypass(monkeypatch
         compute_selected_candidates=lambda h, idx: (
             events.append("compute_candidates") or torch.zeros((2, 8), dtype=torch.int32)
         ),
-        compute_selected_logits=lambda h, idx: (
+        _logits_at_dp_vocab_rows=lambda h, idx: (
             events.append("compute_logits") or torch.zeros((1, 16), dtype=torch.float32)
         ),
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
@@ -919,7 +925,8 @@ def test_execute_model_to_sample_tokens_mixed_chunks_and_hook_bypass(monkeypatch
         events.append("verify_candidates") or torch.tensor([[5, 6]], dtype=torch.int32)
     )
     runner._sample_plain_chunk = lambda logits, *args, **kwargs: (
-        events.append("sample_plain") or torch.tensor([7], dtype=torch.int32)
+        events.append("sample_plain")
+        or (torch.tensor([7], dtype=torch.int32), None)
     )
     runner._spec_chunk_processors = lambda *args, **kwargs: ()
     runner._post_sample_spec_decode = lambda *args, **kwargs: None

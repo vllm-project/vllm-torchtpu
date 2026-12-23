@@ -395,7 +395,7 @@ def test_rotated_sweep_holds_no_collective(
         tpu_runner,
         "_verify_candidates_compiled",
         _recording(
-            tpu_runner.vocab_shard_verify.verify_candidates_impl,
+            tpu_runner._verify_candidates_compiled,
             candidate_verify_graphs,
         ),
     )
