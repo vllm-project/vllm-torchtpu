@@ -169,6 +169,16 @@ SPARSE_ROWS_PER_GROUP = 24
 DEQUANT_BUCKET_ROWS = 32
 DEQUANT_MIN_BUCKET_ROWS = 128
 
+# Tiling of a dense grouped GMM of 8-bit weights scaled per output channel
+# against a bf16 lhs, on a chip with fp8 matmuls (calculate_tiling): the fp8
+# contraction with 64-row buckets up to 384 rows. Under MoE routing most of a
+# dense batch's groups hold a few rows: the fp8 weight push makes a 64-row step
+# cheap where a bf16 one is bound on it, and 384-row tiles push a hot group's
+# weights less often, at six buckets of code. Measured on tpu7x (Inkling-2-Small
+# mixed steps under served routing); other generations take it unmeasured.
+DENSE_FP8_BUCKET_ROWS = 64
+DENSE_FP8_TILE_ROWS = 384
+
 
 def align_to(x, a):
     return pl.cdiv(x, a) * a
@@ -1276,12 +1286,26 @@ def calculate_tiling(
             break
         tile_m = new_tile_m
 
-    # Dense groups contract 8-bit per-channel weights as bf16, as dequantized
-    # ones: at hundreds of rows per group the fp8 contraction gains nothing
-    # there, and a GMM bound on its weight stream exposes the HBM traffic of
-    # the steps that run beside it. Sparse groups, bound on the MXU's weight
-    # push, keep the fp8 one.
-    cast_rhs = fp8_scaled_after and not sparse
+    # Dense groups of 8-bit per-channel weights take the fp8 contraction and
+    # their own ladder (DENSE_FP8_TILE_ROWS) on a chip with fp8 matmuls; on
+    # others they contract as bf16, cast in VMEM, as dequantized ones. Sparse
+    # groups, bound on the MXU's weight push, keep the fp8 contraction.
+    dense_fp8 = fp8_scaled_after and not sparse
+    if (
+        dense_fp8
+        and pltpu.get_tpu_info().fp8_ops_per_second > 0
+        and dims.size_group > 1
+        and max_num_buckets > 1
+        and dims.size_m >= DENSE_FP8_TILE_ROWS
+        and _gmm_vmem_estimate(DENSE_FP8_TILE_ROWS, tile_n, tile_k) <= vmem_limit_bytes
+    ):
+        return TileSizes(
+            tile_m=DENSE_FP8_TILE_ROWS,
+            tile_k=tile_k,
+            tile_n=tile_n,
+            bucket_base=DENSE_FP8_BUCKET_ROWS,
+        )
+    cast_rhs = dense_fp8
     min_bucket_m = 0
     if (
         (rhs_cfgs.should_dequantize_before_matmul or cast_rhs)

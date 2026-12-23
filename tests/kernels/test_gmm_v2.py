@@ -908,14 +908,16 @@ def test_gmm_v2_nvfp4_global_scale_fused_silu_matches_reference():
     )
 
 
-def _validation_tpu_info(monkeypatch, mxu_column_size: int = 256) -> None:
+def _validation_tpu_info(
+    monkeypatch, mxu_column_size: int = 256, fp8_ops_per_second: float = 0
+) -> None:
     monkeypatch.setattr(
         "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info",
         lambda: SimpleNamespace(
             mxu_column_size=mxu_column_size,
             num_lanes=128,
             vmem_capacity_bytes=64 * 1024 * 1024,
-            fp8_ops_per_second=0,
+            fp8_ops_per_second=fp8_ops_per_second,
             int8_ops_per_second=0,
             get_sublane_tiling=lambda dtype: 8
             * (32 // jax.dtypes.itemsize_bits(dtype)),
@@ -1079,18 +1081,24 @@ def test_calculate_tiling_buckets_dequantized_groups(
 
 
 @pytest.mark.parametrize(
-    ("size_m", "bucket_base", "min_bucket_m", "tile_m", "cast_rhs"),
-    [(256, 16, 0, 64, False), (65536, 32, 128, 256, True)],
-    ids=["decode_sparse", "mixed"],
+    ("size_m", "fp8_ops", "bucket_base", "min_bucket_m", "tile_m", "cast_rhs"),
+    [
+        (256, 0, 16, 0, 64, False),
+        (256, 2.3e15, 16, 0, 64, False),
+        (65536, 0, 32, 128, 256, True),
+        (65536, 2.3e15, 64, 0, 384, False),
+    ],
+    ids=["decode_sparse", "decode_sparse_fp8_mxu", "mixed", "mixed_fp8_mxu"],
 )
 def test_calculate_tiling_buckets_per_channel_fp8_groups(
-    monkeypatch, size_m, bucket_base, min_bucket_m, tile_m, cast_rhs
+    monkeypatch, size_m, fp8_ops, bucket_base, min_bucket_m, tile_m, cast_rhs
 ):
     """e4m3 weights with one scale per output channel against a bf16 lhs
     (W8A16, scaled after the matmul) bucket sparse groups from 16 rows like
-    dequantized ones and contract them as fp8; dense batches cast them to
-    bf16 and take the dequantized weights' 32-row ladder."""
-    _validation_tpu_info(monkeypatch)
+    dequantized ones and contract them as fp8. Dense batches contract them as
+    fp8 in 64-row buckets up to 384 rows on a chip with fp8 matmuls; on others
+    they cast them to bf16 and take the dequantized weights' 32-row ladder."""
+    _validation_tpu_info(monkeypatch, fp8_ops_per_second=fp8_ops)
     dims = Dimensions(
         size_m=size_m,
         size_k=4608,
