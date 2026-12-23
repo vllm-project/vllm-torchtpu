@@ -34,6 +34,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     RoutingTables,
     ShardRoutingTables,
     WeightFormat,
+    absorb_list_entries,
     act_scale_slab_rows,
     align_up,
     build_routing_tables,
@@ -42,8 +43,11 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     local_slab_rows,
     pair_block_hist,
     pow2_shift,
+    presum_absorbed,
+    presum_supported,
     ragged_stride_bound,
     routing_block,
+    shard_absorb_list,
     shard_count_vector,
     shard_expert_slabs,
     shard_push_tables_in_rows,
@@ -180,8 +184,9 @@ def _scores_at(scores, idx):
     return jnp.where((idx >= 0) & (idx < n), picked, jnp.nan)
 
 
-def _exchange_layout(t_local, topk, e_total, quantized):
-    """(scale offset, count offset, width) of the flat routing payload.
+def _exchange_layout(t_local, topk, e_total, quantized, weights=False):
+    """(scale offset, weight offset, count offset, width) of the flat
+    routing payload.
 
     ONE all-gather carries everything the other shards need to know about
     this shard's tokens: the selections, the row scales the wire quantized
@@ -191,25 +196,35 @@ def _exchange_layout(t_local, topk, e_total, quantized):
     gathered payload rather than a [T, topk] array whose 10 live lanes sit in
     a 128-lane tile.
 
+    The router weights ride along only where the experts' shards need them
+    (pre-summed returns, `host.presum_absorbed`).
+
     Section starts are lane-block aligned so every unpack slice is a view.
     """
     idx = align_up(t_local * topk, HIDDEN_LANE_BLOCK)
     scale = align_up(t_local, HIDDEN_LANE_BLOCK) if quantized else 0
-    return idx, idx + scale, idx + scale + e_total
+    weight = idx if weights else 0
+    return idx, idx + scale, idx + scale + weight, idx + scale + weight + e_total
 
 
-def _pack_routing_exchange(pairs, scale_bits, counts, layout):
-    """The flat i32 payload: pairs [t*K], row-scale bits [t], counts [E].
+def _pack_routing_exchange(pairs, scale_bits, counts, layout, weight_bits=None):
+    """The flat i32 payload: pairs [t*K], row-scale bits [t], router weight
+    bits [t*K] (pre-summed returns only), counts [E].
 
-    The router weight stays local: the destination combine applies it in f32
-    from its own copy, so the wire never carries it.
+    Otherwise the router weight stays local: the destination combine applies
+    it in f32 from its own copy, so the wire never carries it.
     """
-    scale_at, count_at, _ = layout
+    scale_at, weight_at, count_at, _ = layout
     parts = [pairs, jnp.zeros((scale_at - pairs.size,), jnp.int32)]
     if scale_bits is not None:
         parts += [
             scale_bits,
-            jnp.zeros((count_at - scale_at - scale_bits.size,), jnp.int32),
+            jnp.zeros((weight_at - scale_at - scale_bits.size,), jnp.int32),
+        ]
+    if weight_bits is not None:
+        parts += [
+            weight_bits,
+            jnp.zeros((count_at - weight_at - weight_bits.size,), jnp.int32),
         ]
     parts.append(counts)
     return jnp.concatenate([p for p in parts if p.size])
@@ -219,19 +234,28 @@ def _unpack_routing_exchange(exchange, layout, t_local, topk, e_total):
     """Inverse of _pack_routing_exchange over the gathered [ep, width] rows.
 
     Returns the gathered pairs [ep, t*K], the row-scale BIT PATTERNS [T] (the
-    scale slab wants them as int32, so nothing is bitcast back) and the
-    [ep, e_total] count table. The bits are None where the payload has none.
+    scale slab wants them as int32, so nothing is bitcast back), the [ep,
+    e_total] count table and the router weights [ep, t*K] f32. The bits and
+    the weights are None where the payload has none.
     """
-    scale_at, count_at, _ = layout
+    scale_at, weight_at, count_at, _ = layout
     ep = exchange.shape[0]
     pairs = lax.slice(exchange, (0, 0), (ep, t_local * topk))
     scale_bits = (
         None
-        if scale_at == count_at
+        if scale_at == weight_at
         else lax.slice(exchange, (0, scale_at), (ep, scale_at + t_local)).reshape(-1)
     )
+    weights = (
+        None
+        if weight_at == count_at
+        else lax.bitcast_convert_type(
+            lax.slice(exchange, (0, weight_at), (ep, weight_at + t_local * topk)),
+            jnp.float32,
+        )
+    )
     counts = lax.slice(exchange, (0, count_at), (ep, count_at + e_total))
-    return pairs, scale_bits, counts
+    return pairs, scale_bits, counts, weights
 
 
 def _relabel_expert_ids_to_mesh_order(topk_idx, *, g_local, mesh_ep_ranks):
@@ -313,6 +337,7 @@ def fused_ep_moe_v2(
     packed_scales=False,
     x_scale=None,
     tail_barrier=True,
+    presum_rows=False,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -391,6 +416,11 @@ def fused_ep_moe_v2(
     quantized again. The output is then bf16.
     tail_barrier=False builds the kernel without its all-pairs barrier after
     the transport drain (kernel.py's builder says when that is safe).
+    presum_rows (stage "fused", sharded_plan, commit_slab, a bf16 wire)
+    returns one row per (token, expert shard) rather than per pick: a
+    token's picks on one remote shard are summed there, in f32 and scaled
+    by their router weights' ratio, into the row of the pick that shard
+    computes last (`host.presum_absorbed`), and only that row is pushed.
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -537,6 +567,19 @@ def fused_ep_moe_v2(
             f"scales and no token replicas; got {jnp.dtype(x.dtype).name} rows, "
             f"scales {tuple(x_scale.shape)}, stage {stage!r}"
         )
+    if presum_rows and (
+        stage != "fused"
+        or not sharded_plan
+        or not commit_slab
+        or jnp.dtype(form.wire_dtype) != jnp.dtype(jnp.bfloat16)
+        or not presum_supported(T, topk, e_total, capacity, hidden)
+    ):
+        raise ValueError(
+            "presum_rows takes stage 'fused', sharded_plan, commit_slab, a "
+            "bf16 wire and a step presum_supported accepts; got stage "
+            f"{stage!r}, sharded_plan={sharded_plan}, commit_slab={commit_slab}, "
+            f"wire {jnp.dtype(form.wire_dtype).name}, {T} tokens at top-{topk}"
+        )
     if scoring_fn not in SCORING_FNS:
         raise ValueError(f"scoring_fn must be one of {SCORING_FNS}; got {scoring_fn!r}")
     if has_score_bias and score_bias.shape != (e_total,):
@@ -572,11 +615,14 @@ def fused_ep_moe_v2(
         height_rungs=height_rungs,
         commit_slab=bool(commit_slab),
         packed_scales=bool(packed_scales),
-        # Passed only when off, so default builds keep their cache key.
+        # Passed only when not default, so default builds keep their cache key.
         **({} if tail_barrier else {"tail_barrier": False}),
+        **({"presum_rows": True} if presum_rows else {}),
     )
 
-    layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
+    layout = _exchange_layout(
+        t_local, topk, e_total, form.quantized_activations, weights=presum_rows
+    )
     wire_width = _exchange_layout(t_wire, topk, e_total, form.quantized_activations)[-1]
 
     def unpack_operands(scales_gating_biases):
@@ -704,7 +750,13 @@ def fused_ep_moe_v2(
             )
         )
         packed = _pack_routing_exchange(
-            local_blocks.reshape(-1), scale_bits_l, block_hist.sum(axis=0), layout
+            local_blocks.reshape(-1),
+            scale_bits_l,
+            block_hist.sum(axis=0),
+            layout,
+            lax.bitcast_convert_type(topk_weights, jnp.int32).reshape(-1)
+            if presum_rows
+            else None,
         )
         return topk_weights, packed, local_blocks, block_hist, row_routes
 
@@ -724,7 +776,7 @@ def fused_ep_moe_v2(
     ):
         """Plan, kernel and combine over the gathered rows and payload."""
         me = rank_l[0, 0]
-        pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
+        pairs_g, scale_bits_g, rows_by_dest, weights_g = _unpack_routing_exchange(
             exchange, layout, t_local, topk, e_total
         )
         gathered = GatheredPairs(
@@ -744,9 +796,21 @@ def fused_ep_moe_v2(
             tile_m=capacity,
             shard_stride=ragged_stride,
         )
+        absorbed = None
+        if presum_rows:
+            weights_g = cast(jax.Array, weights_g).reshape(gathered.expert_blocks.shape)
+            absorbed, absorber, ratio = presum_absorbed(
+                gathered.expert_blocks,
+                weights_g,
+                rows_by_dest,
+                e_total=e_total,
+                ep=ep,
+                t_local=t_local,
+                topk=topk,
+            )
         if sharded_plan:
             routing = build_routing_tables_sharded(
-                None, me, gathered=gathered, **plan_kw
+                None, me, gathered=gathered, absorbed=absorbed, **plan_kw
             )
         else:
             routing = build_routing_tables(pairs_g.reshape(T, topk), **plan_kw)
@@ -773,10 +837,36 @@ def fused_ep_moe_v2(
             if form.quantized_activations
             else None
         )
-        if t_local >= AGQ_MIN_LOCAL_TOKENS:
-            slab_row, scale_bits, q_g = lax.optimization_barrier(
-                (slab_row, scale_bits, q_g)
+        absorb = None
+        if presum_rows:
+            expert_rows, slab_base = shard_expert_slabs(
+                routing, me, e_total=e_total, ep=ep
             )
+            # TensorCore work under the activation all-gather; its scatter
+            # (below) rides the SparseCore behind the same fence as the slab
+            # scatters.
+            absorb = shard_absorb_list(
+                routing,
+                me,
+                gathered.expert_blocks,
+                absorber,
+                ratio,
+                slab_row,
+                expert_rows,
+                slab_base,
+                block_tables[2],
+                e_total=e_total,
+                ep=ep,
+                t_local=t_local,
+                topk=topk,
+                shard_stride=ragged_stride,
+            )
+        if t_local >= AGQ_MIN_LOCAL_TOKENS:
+            slab_row, scale_bits, q_g, absorb = lax.optimization_barrier(
+                (slab_row, scale_bits, q_g, absorb)
+            )
+        if absorb is not None:
+            absorb = (absorb[0], *absorb_list_entries(*absorb[1:], ragged_stride))
         token_gather = shard_token_gather(
             routing, me, shard_stride=ragged_stride, rows=slab_row
         )
@@ -862,6 +952,7 @@ def fused_ep_moe_v2(
             visit=visit,
             counts=counts,
             rank=rank_l,
+            **({} if absorb is None else {"absorb": absorb}),
         )
 
         # The destination's own table: one arrival row per selection slot.
@@ -883,6 +974,18 @@ def fused_ep_moe_v2(
                 (t_local, topk),
             )
         )
+        if presum_rows:
+            # An absorbed pick came back inside its absorber's row, scaled to
+            # that row's weight: it adds nothing of its own.
+            topk_weights = jnp.where(
+                lax.dynamic_slice(
+                    cast(jax.Array, absorbed).reshape(-1),
+                    (me * t_local * topk,),
+                    (t_local * topk,),
+                ).reshape(t_local, topk),
+                0.0,
+                topk_weights,
+            )
         # A row that routed nowhere combines to zero (`_combine_arrivals`).
         combined = _combine_arrivals(
             arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
@@ -1045,6 +1148,7 @@ def fused_ep_moe_v2(
         bool(commit_slab),
         bool(packed_scales),
         has_x_scale,
+        bool(presum_rows),
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),

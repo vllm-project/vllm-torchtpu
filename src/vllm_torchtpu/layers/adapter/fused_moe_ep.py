@@ -64,7 +64,11 @@ from vllm_torchtpu.distributed.ep_mesh import (
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
     PACK4,
+    PRESUM_MAX_STRIDE,
     U32_SUBLANE_TILE,
+    presum_smem_bytes,
+    presum_supported,
+    ragged_stride_bound,
     token_gather_smem_bytes,
 )
 from vllm_torchtpu.layers.adapter import token_padding
@@ -1044,15 +1048,25 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             "the Pallas TP all-reduce armed on a rank-ordered mesh"
         )
         return None
+    mesh = armed.mesh
+    hidden = layer.w13_weight.shape[1]
+    inter = layer.w2_weight.shape[1]
+    topk = layer.moe_config.experts_per_token
+    slots = layer.w13_weight.shape[0] * mesh.shape[EP_AXIS_NAME]
     needed_smem = _SMEM_OVERHEAD_BYTES + token_gather_smem_bytes(_SP_TILE_M)
+    # The largest step that pre-sums sizes its list: the scheduler's cap
+    # (unknown: 0), within the stride presum_supported accepts.
+    cap = _max_node_tokens(1)
+    if envs.MOE_FUSED_EP_V2_SHARDED_PLAN and (cap == 0 or cap >= _SP_PRESUM_MIN_TOKENS):
+        stride = PRESUM_MAX_STRIDE
+        if cap:
+            stride = min(stride, ragged_stride_bound(cap, topk, slots, _SP_TILE_M))
+        needed_smem += presum_smem_bytes(stride)
     if needed_smem > _smem_capacity_bytes():
         logger.warning_once(
             "Fused EP SP MoE not engaged: %d B of SMEM needed", needed_smem
         )
         return None
-    mesh = armed.mesh
-    hidden = layer.w13_weight.shape[1]
-    inter = layer.w2_weight.shape[1]
     rhs_qb = hidden // layer.w13_weight_scale.shape[1]
     # The kernel rescores the picks from the logits, which equals the
     # caller's weights only for a plain top-k router.
@@ -1067,7 +1081,6 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         logger.warning_once("Fused EP SP MoE not engaged: %s", reason)
         return None
     scoring_fn, _, routed_scale = _routing_config(layer)
-    topk = layer.moe_config.experts_per_token
     renormalize = layer.renormalize
     sharded_plan = envs.MOE_FUSED_EP_V2_SHARDED_PLAN
     spec, whole = PartitionSpec(EP_AXIS_NAME), PartitionSpec()
@@ -1133,6 +1146,9 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             # `tail_barrier`); under PCP the attention's streaming kernel can
             # follow this op with neither.
             tail_barrier=_pcp_size(layer) > 1,
+            presum_rows=sharded_plan
+            and x.shape[0] >= _SP_PRESUM_MIN_TOKENS
+            and presum_supported(x.shape[0], topk, slots, _SP_TILE_M, hidden),
         )
 
     key = (
@@ -1199,6 +1215,13 @@ def _mask_padded_rows(gating, is_padding, rank):
 # kernel 783 -> 686 us, same output bits.
 _SP_TILE_M = 256
 _SP_HEIGHT_RUNGS = 1
+# Steps from which the SP op pre-sums a token's rows per expert shard
+# (`fused_ep_moe_v2`'s ``presum_rows``). On MiniMax-M3.1 prefill shapes the
+# kernel is bound by its bf16 return push at 8192 tokens (a 16.7% cut in
+# pushed bytes: -41..-91 us per call on served routing samples) and by
+# compute at 4096 and 6144 (the same cut: -1..-2 us), where the pre-sum's own
+# work would be a net cost.
+_SP_PRESUM_MIN_TOKENS = 8192
 
 # `prebuild_fused_moe_ep_sp`'s ops, keyed by what they close over.
 _SP_OPS: dict[tuple, Any] = {}

@@ -696,6 +696,7 @@ def _build_fused_ep_moe_kernel(
     commit_slab=False,
     packed_scales=False,
     tail_barrier=True,
+    presum_rows=False,
 ):
     """Build the pallas_call and the function that invokes it. ``wire_dtype``:
     `host.weight_form`'s wire override (None: the format's own wire).
@@ -717,7 +718,12 @@ def _build_fused_ep_moe_kernel(
     writes here again only from the next call, whose entry barrier holds it
     until this shard has entered that call too, or from a kernel that opens
     with its own barrier or sits behind an XLA collective; only a caller
-    that knows no barrier-less remote-DMA kernel follows may drop it."""
+    that knows no barrier-less remote-DMA kernel follows may drop it.
+
+    ``presum_rows`` (a slab build on a bf16 word-row wire) adds each tile's
+    partner rows (`host.shard_absorb_list`) into their absorbers' staged
+    rows before the commit: each partner row is read back from the
+    contribution slab, where its expert's earlier visit committed it."""
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
             f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
@@ -817,6 +823,12 @@ def _build_fused_ep_moe_kernel(
     word_rows = host.lhs_word_rows(hidden, form.act_dtype)
     # A bf16 wire is staged and moved as 32-bit word rows (`host.out_word_rows`).
     out_words = host.out_word_rows(hidden, form.wire_dtype)
+    if presum_rows and out_words is None:
+        raise ValueError(
+            "presum_rows adds partner rows as bf16 word rows "
+            f"(`host.out_word_rows`), which hidden {hidden} on a "
+            f"{jnp.dtype(form.wire_dtype).name} wire does not take"
+        )
     has_scales = form.has_scales
     has_act_scale = form.quantized_activations
     # The prefetch schedule this build can afford: the deepest runway whose
@@ -835,6 +847,7 @@ def _build_fused_ep_moe_kernel(
         has_w2_bias=has_w2_bias,
         wire_dtype=wire_dtype,
         packed_scales=packed_scales,
+        presum_rows=presum_rows,
     )
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
@@ -949,6 +962,13 @@ def _build_fused_ep_moe_kernel(
     # pushing from `out_vm` then stalls every tile on the send that last
     # held its staging slot.
     push_from_vmem = ragged_rows_alloc <= ep * g_local * tile_m and not commit_slab
+    if presum_rows and push_from_vmem:
+        raise ValueError(
+            "presum_rows reads partner rows back from the contribution slab: "
+            "it takes commit_slab"
+        )
+    presum_chunk = host.PRESUM_ROWS_PER_CHUNK
+    presum_lmax = host.presum_list_rows(ragged_rows_alloc) if presum_rows else 0
     # An unquantized wire's scale mirror only carries ones (wire_row_and_scale),
     # so such a build moves no mirror and its combine applies no row scale.
     moves_mirror = jnp.dtype(form.wire_dtype) != jnp.dtype(host.BF16)
@@ -987,6 +1007,8 @@ def _build_fused_ep_moe_kernel(
         # This shard's expert-parallel index, as data rather than
         # `lax.axis_index` -- see N_RANK_TABLES.
         rank_sm = next(it)
+        # absorb_n_sm[0]: how many entries the pre-sum list holds.
+        absorb_n_sm = next(it) if presum_rows else None
 
         def count(row):
             """Close one count's reduction on the scalar core.
@@ -1025,6 +1047,8 @@ def _build_fused_ep_moe_kernel(
         # same [G, N] layout as the per-channel weight scales beside them.
         w1b_hbm = next(it) if has_w1_bias else None
         w2b_hbm = next(it) if has_w2_bias else None
+        absorb_words_hbm = next(it) if presum_rows else None
+        absorb_ratio_hbm = next(it) if presum_rows else None
         if rhs_packed4:
             # Packed-u32 weight stream: the four-bit [G, K, N] refs viewed as
             # [G, K//8, N] uint32, so the DMA moves half the bytes.
@@ -1056,6 +1080,7 @@ def _build_fused_ep_moe_kernel(
         ls_vm = next(it) if has_act_scale else None
         out_vm = next(it)
         oscl_vm = next(it)  # [parities, tile blocks, ROWBLK] f32
+        pbuf_vm = next(it) if presum_rows else None
         token_gather_sem0, token_gather_sem1 = (next(it) for _ in range(2))
         lhs_sems, w1_sems, w2_sems = (next(it) for _ in range(3))
         w1s_sems = next(it) if has_scales else None
@@ -1080,6 +1105,13 @@ def _build_fused_ep_moe_kernel(
             (commit_scl_sems, send_scl_sem, recv_scl_sem) = (next(it) for _ in range(3))
             # Never cp_sem: its start+wait users must not consume these.
             mehop_scl_sem = next(it)
+        if presum_rows:
+            absorb_words_sm, absorb_ratio_sm, cursor_sm, list_sem, part_sem = (
+                next(it) for _ in range(5)
+            )
+            n_absorb = absorb_n_sm[0]
+            # The list entry the next tile's run starts at.
+            cursor_sm[0] = jnp.int32(0)
 
         me = rank_sm[0, 0]
 
@@ -1472,6 +1504,73 @@ def _build_fused_ep_moe_kernel(
                     slab_base + gather_payload_rows, jnp.int32(1) - wslot
                 )
 
+        def absorb_list_copies():
+            """The pre-sum list's two HBM -> SMEM copies, whole length."""
+            return [
+                pltpu.make_async_copy(src, dst, list_sem)
+                for src, dst in (
+                    (absorb_words_hbm, absorb_words_sm),
+                    (absorb_ratio_hbm, absorb_ratio_sm),
+                )
+            ]
+
+        def issue_partners(start, count):
+            """Stage list entries [start, start + count) 's partner rows."""
+
+            def one(j, carry):
+                # The high half of the word, unsigned: a row past 2**15 sets
+                # its sign bit.
+                row = lax.shift_right_logical(absorb_words_sm[start + j], 16)
+                pltpu.make_async_copy(
+                    contrib_hbm.at[pl.ds(row, 1)], pbuf_vm.at[pl.ds(j, 1)], part_sem
+                ).start()
+                return carry
+
+            lax.fori_loop(0, count, one, jnp.int32(0))
+
+        def add_partners(parity, row_base, start, count):
+            """Add the staged partner rows of entries [start, start + count),
+            each times its weight ratio, into its absorber's bf16 word row in
+            the tile starting at slab row `row_base`. A word's low and high
+            halves widen exactly to f32; an absorber's entries are adjacent,
+            so its row is read at its first, summed in f32 and rounded back
+            (as `_store_wire_words` rounds) once, at its last -- per chunk,
+            where a group straddles one."""
+            hi_mask = jnp.uint32(0xFFFF0000)
+
+            def halves(x):
+                return (
+                    lax.bitcast_convert_type(jnp.left_shift(x, 16), jnp.float32),
+                    lax.bitcast_convert_type(x & hi_mask, jnp.float32),
+                )
+
+            def absorber_row(j):
+                return absorb_words_sm[start + j] & 0xFFFF
+
+            def one(j, acc):
+                row = absorber_row(j)
+                prev = absorber_row(jnp.maximum(j - 1, 0))
+                nxt = absorber_row(jnp.minimum(j + 1, count - 1))
+                first = jnp.logical_or(j == 0, prev != row)
+                last = jnp.logical_or(j == count - 1, nxt != row)
+                ratio = absorb_ratio_sm[start + j]
+                own_lo, own_hi = halves(out_vm[parity, row - row_base])
+                part_lo, part_hi = halves(pbuf_vm[j])
+                acc_lo = jnp.where(first, own_lo, acc[0]) + ratio * part_lo
+                acc_hi = jnp.where(first, own_hi, acc[1]) + ratio * part_hi
+
+                @pl.when(last)
+                def _():
+                    out_vm[parity, row - row_base] = pltpu.pack_elementwise(
+                        [acc_lo, acc_hi], packed_dtype=jnp.bfloat16
+                    )
+
+                return acc_lo, acc_hi
+
+            words = out_vm.shape[2:]
+            zero = jnp.zeros(words, jnp.float32)
+            lax.fori_loop(0, count, one, (zero, zero))
+
         def tiles_of(e):
             """How many tile_m-row tiles expert e's slab rows take."""
             return -(-expert_rows_sm[e] // tile_m)
@@ -1505,6 +1604,13 @@ def _build_fused_ep_moe_kernel(
                     weight_starts(e, slot)
 
             weight_waits(e, slot)
+            if presum_rows:
+                # The first visit holds no absorber (an absorber is visited
+                # after its partners), so the list has had a visit to land.
+                @pl.when(jnp.logical_and(visit_i == 1, n_absorb > 0))
+                def _():
+                    for copy in absorb_list_copies():
+                        copy.wait()
 
             # Refill the slot for the expert DISTANCE ahead: the previous
             # expert last read it, and DISTANCE < nbuf keeps it off both live
@@ -1767,6 +1873,39 @@ def _build_fused_ep_moe_kernel(
                         expert_base_sm[visit_sm[visit_i + 1]], next_wslot
                     )
 
+                if presum_rows:
+                    # This tile's entries: those whose absorber row is in it.
+                    # The list is in tile order, so they start at the cursor
+                    # (and the next visit's, whose slab may sit below this
+                    # one, fail the range); the first visit has none, and its
+                    # list may not have landed.
+                    absorb_lo = cursor_sm[0]
+                    listed = jnp.where(visit_i > 0, n_absorb, 0)
+                    row_end = row_base + live_rows
+
+                    def in_tile(j):
+                        # Read even at j == listed (the `and` evaluates
+                        # both): clamped into the list.
+                        row = absorb_words_sm[jnp.minimum(j, presum_lmax - 1)] & 0xFFFF
+                        return jnp.logical_and(row >= row_base, row < row_end)
+
+                    absorb_hi = lax.while_loop(
+                        lambda j: jnp.logical_and(j < listed, in_tile(j)),
+                        lambda j: j + 1,
+                        absorb_lo,
+                    )
+                    cursor_sm[0] = absorb_hi
+                    first_chunk = jnp.minimum(absorb_hi - absorb_lo, presum_chunk)
+
+                    # A partner's expert ran in an earlier visit, and every
+                    # visit drains its commits (`drain_commits`) before the
+                    # next one starts, so its row is in the slab. Issued
+                    # behind the next tile's token rows, and never before
+                    # this visit (`prime_expert` runs ahead of that drain).
+                    @pl.when(first_chunk > 0)
+                    def _():
+                        issue_partners(absorb_lo, first_chunk)
+
                 def compute_tile(height):
                     """Run the FFN on the tile's leading `height` rows.
 
@@ -1962,6 +2101,28 @@ def _build_fused_ep_moe_kernel(
                         wslot,
                     )
 
+                if presum_rows:
+
+                    @pl.when(first_chunk > 0)
+                    def _():
+                        _rows_wait(part_sem, pbuf_vm, first_chunk)
+                        add_partners(parity, row_base, absorb_lo, first_chunk)
+
+                        def chunk(c, carry):
+                            start = absorb_lo + c * presum_chunk
+                            count = jnp.minimum(absorb_hi - start, presum_chunk)
+                            issue_partners(start, count)
+                            _rows_wait(part_sem, pbuf_vm, count)
+                            add_partners(parity, row_base, start, count)
+                            return carry
+
+                        lax.fori_loop(
+                            1,
+                            -(-(absorb_hi - absorb_lo) // presum_chunk),
+                            chunk,
+                            jnp.int32(0),
+                        )
+
                 commit_tile(parity, t, tile_block_base, live_blocks)
 
                 return (
@@ -2031,6 +2192,13 @@ def _build_fused_ep_moe_kernel(
             """
             for p in range(host.OUT_PARITIES):
                 wait_shipped(p, carried[1 + p], carried[3 + p])
+
+        if presum_rows:
+
+            @pl.when(n_absorb > 0)
+            def _():
+                for copy in absorb_list_copies():
+                    copy.start()
 
         @pl.when(n_visit > 0)
         def _():
@@ -2180,6 +2348,7 @@ def _build_fused_ep_moe_kernel(
                 has_w1_bias=has_w1_bias,
                 has_w2_bias=has_w2_bias,
                 packed_scales=packed_scales,
+                presum_rows=presum_rows,
             )
         ]
         + [
@@ -2222,6 +2391,17 @@ def _build_fused_ep_moe_kernel(
                 pltpu.SemaphoreType.DMA,  # mehop_scl_sem
             ]
         )
+        + (
+            [
+                pltpu.SMEM((presum_lmax,), jnp.int32),  # absorb_words_sm
+                pltpu.SMEM((presum_lmax,), jnp.float32),  # absorb_ratio_sm
+                pltpu.SMEM((1,), jnp.int32),  # cursor_sm
+                pltpu.SemaphoreType.DMA,  # list_sem
+                pltpu.SemaphoreType.DMA,  # part_sem
+            ]
+            if presum_rows
+            else []
+        )
     )
     # The staging buffer and the two weight slabs are always operands; the
     # activation row scale, the two weight scale tables and the two bias
@@ -2233,6 +2413,7 @@ def _build_fused_ep_moe_kernel(
         + N_SCALE_TABLES * int(has_scales)
         + int(has_w1_bias)
         + int(has_w2_bias)
+        + 2 * int(presum_rows)
     )
 
     def make_call(recv_rows):
@@ -2289,12 +2470,13 @@ def _build_fused_ep_moe_kernel(
             f"{'_slab' if commit_slab else ''}"
             f"{f'_r{rung_count}' if rung_count else ''}"
             f"{'' if tail_barrier else '_notail'}"
+            f"{'_presum' if presum_rows else ''}"
             f"_g{g_local}_c{capacity}_nb{nbuf}"
         )
         return pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=N_PREFETCH,
+                num_scalar_prefetch=N_PREFETCH + int(presum_rows),
                 in_specs=[hbm] * n_inputs,
                 out_specs=[hbm] * len(out_shape),
                 scratch_shapes=tuple(scratch),
@@ -2328,8 +2510,12 @@ def _build_fused_ep_moe_kernel(
         visit,
         counts,
         rank,
+        absorb=None,
     ):
-        """The served ragged transport form; returns arrivals and scales."""
+        """The served ragged transport form; returns arrivals and scales.
+
+        absorb = (entries, words, ratios) is `host.shard_absorb_list`'s,
+        exactly where the build pre-sums."""
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
         # activation scale slab in the dense lane-block view
@@ -2382,6 +2568,16 @@ def _build_fused_ep_moe_kernel(
         else:
             scale_args = (w1s.astype(jnp.float32), w2s.astype(jnp.float32))
         biases = tuple(b.astype(jnp.float32) for b in (w1b, w2b) if b is not None)
+        if (absorb is not None) != presum_rows:
+            raise ValueError(
+                f"the kernel was built with presum_rows={presum_rows} and the "
+                f"pre-sum list is {'present' if absorb is not None else 'absent'}"
+            )
+        absorb_n, absorb_lists = (
+            ((absorb[0].astype(jnp.int32),), tuple(absorb[1:]))
+            if presum_rows
+            else ((), ())
+        )
         call = make_call(recv_rows)
         res = call(
             *tables,
@@ -2390,6 +2586,7 @@ def _build_fused_ep_moe_kernel(
             visit.astype(jnp.int32),
             counts.astype(jnp.int32),
             rank.astype(jnp.int32),
+            *absorb_n,
             token_gather.astype(jnp.int32),
             act_q_gathered.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
             *act_scale_arg,
@@ -2397,6 +2594,7 @@ def _build_fused_ep_moe_kernel(
             w2,
             *scale_args,
             *biases,
+            *absorb_lists,
         )
         recv, rscl, _contrib, _contrib_scl = res
         return recv, rscl

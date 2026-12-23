@@ -1199,3 +1199,102 @@ def test_sp_build_options_match_the_plain_build():
         )
     )
     assert _relative_l2(sp[live], wrong[live]) > ROTATED_CONTROL_FACTOR * error
+
+
+def _grouped_ids(seed, *, tokens, topk, e_total):
+    """Picks that group a token's rows on remote shards: each token takes two
+    experts of one remote shard, and every eighth token all four of one (a
+    four-row group), so the later-visited experts' tiles carry more absorbed
+    partners than one pre-sum chunk."""
+    rng = np.random.default_rng(seed)
+    g_local = e_total // EP
+    ids = np.empty((tokens, topk), np.int32)
+    for t in range(tokens):
+        owner = t // (tokens // EP)
+        shard = (owner + 1 + rng.integers(EP - 1)) % EP
+        if t % 8 == 0:
+            ids[t] = shard * g_local + rng.permutation(g_local)[:topk]
+            continue
+        pair = shard * g_local + rng.choice(g_local, 2, replace=False)
+        rest = rng.choice(
+            np.setdiff1d(np.arange(e_total), pair), topk - 2, replace=False
+        )
+        ids[t] = np.concatenate([pair, rest])
+    return ids
+
+
+def test_sp_build_presums_a_tokens_rows_per_expert_shard():
+    """`presum_rows` returns one row per (token, remote expert shard): the
+    shard adds the token's other picks' rows, scaled by their weight ratio,
+    into the row of the pick it computes last. A token with no two picks on
+    one remote shard comes back with the plain build's bits; a grouped token
+    differs only by the one bf16 rounding of its partial sum."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    # The smallest hidden the bf16 word-row wire takes (`host.out_word_rows`).
+    hidden, inter, e_total, topk, qb = 2048, 512, 32, 4, 128
+    tokens = EP * kernel.COMBINE_MIN_TOKENS
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 53, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    pairs = [
+        scale_pairs.pack(s.astype(jnp.bfloat16).astype(jnp.float32)[:, :, None, :])
+        for s in scales
+    ]
+    x, gating = _make_inputs(mesh, 54, tokens=tokens, hidden=hidden, e_total=e_total)
+    ids = _grouped_ids(55, tokens=tokens, topk=topk, e_total=e_total)
+    # Plain top-k picks on the last shard's tokens: mostly ungrouped rows.
+    _, top = lax.top_k(gating, topk)
+    last = slice(tokens - tokens // EP, tokens)
+    ids[last] = np.asarray(top)[last]
+    q, q_scale = kernel.rowquant_fp8(x)
+
+    def call(presum_rows):
+        return np.asarray(
+            fused_ep_moe_v2(
+                q,
+                *weights,
+                *pairs,
+                gating,
+                topk=topk,
+                renormalize=True,
+                mesh=mesh,
+                capacity=256,
+                height_rungs=1,
+                commit_slab=True,
+                weight_format=WeightFormat.FP4,
+                rhs_qb=qb,
+                hash_topk_ids=jax.device_put(ids, NamedSharding(mesh, P(AXIS))),
+                wire_dtype=jnp.bfloat16,
+                fp4_colscale=True,
+                packed_scales=True,
+                x_scale=q_scale,
+                sharded_plan=True,
+                tail_barrier=False,
+                presum_rows=presum_rows,
+            )
+        ).astype(np.float32)
+
+    plain, presum = call(False), call(True)
+    assert np.isfinite(presum).all()
+    g_local = e_total // EP
+    owner = np.arange(tokens)[:, None] // (tokens // EP)
+    shard = ids // g_local
+    remote = shard != owner
+    grouped = np.array(
+        [
+            any(
+                remote[t, i] and remote[t, j] and shard[t, i] == shard[t, j]
+                for i in range(topk)
+                for j in range(i)
+            )
+            for t in range(tokens)
+        ]
+    )
+    assert grouped.sum() > tokens // 2 and (~grouped).sum() > 0
+    np.testing.assert_array_equal(presum[~grouped], plain[~grouped])
+    assert _relative_l2(presum[grouped], plain[grouped]) < 4e-3
+    assert _worst_token_relative_l2(presum[grouped], plain[grouped]) < 1e-2
+    # The pre-sum ran: a grouped row is rounded once more than the plain one.
+    assert (presum[grouped] != plain[grouped]).any(axis=1).mean() > 0.5
