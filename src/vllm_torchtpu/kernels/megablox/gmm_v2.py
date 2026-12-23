@@ -1751,11 +1751,13 @@ def gmm_v2(
             f"but quant block size {cfgs.rhs_cfgs.quant_block_size} is not below "
             f"the MXU column size {pltpu.get_tpu_info().mxu_column_size}"
         )
-    if lhs_scale is not None and dims.size_k % tiles.tile_k:
+    # A packed lhs tile must start on a packed block (see `pack_fp8_lhs`).
+    k_step = cfgs.lhs_packing * FP8_LHS_BLOCK_WORDS if cfgs.lhs_packing > 1 else 1
+    if lhs_scale is not None and (dims.size_k % tiles.tile_k or tiles.tile_k % k_step):
         # The rhs tail mask would leave stale fp8 lhs columns, which may be NaN.
         raise NotImplementedError(
             f"a pre-quantized lhs needs tile_k ({tiles.tile_k}) to divide size_k "
-            f"({dims.size_k})"
+            f"({dims.size_k}) and to be a multiple of {k_step}"
         )
     if rhs_global_scale is not None:
         global_shape = (dims.size_group, 1, dims.size_n)
