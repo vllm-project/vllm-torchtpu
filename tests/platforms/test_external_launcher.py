@@ -172,7 +172,6 @@ def test_external_launcher_rejects_pp_slices(
             tensor_parallel_size=1,
             data_parallel_size=1,
             pipeline_parallel_size=4,
-            nnodes=2,
             additional_config={"pp_slices": 2},
         )
 

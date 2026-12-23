@@ -431,7 +431,7 @@ class TPUWorker(WorkerBase):
                     or parsed_dph != binding.local_world_size
                 ):
                     os.environ.pop("TORCH_TPU_DEVICES_PER_HOST", None)
-                    logger.info_once(
+                    logger.warning_once(
                         "Cleared mismatched TORCH_TPU_DEVICES_PER_HOST=%s for "
                         "external_launcher worker (local_world_size=%d, "
                         "local_rank_offset=%d).",
