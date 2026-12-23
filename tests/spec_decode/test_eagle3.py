@@ -3984,12 +3984,22 @@ def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
     assert (fitted[n:] == 0).all()
 
 
-@pytest.mark.parametrize("draft_rows_on", [False, True])
+@pytest.mark.parametrize(
+    "draft_rows_on, num_spec_tokens, expect_bound",
+    [
+        (False, 1, False),
+        (True, 1, True),
+        # mtp_draft_rows is on, but K > 1 without fused loop makes
+        # _resolve_draft_rows() return False.
+        (True, 2, False),
+    ],
+)
 def test_load_model_binds_shared_selection_only_when_draft_rows_on(
-    monkeypatch, draft_rows_on
+    monkeypatch, draft_rows_on, num_spec_tokens, expect_bound
 ):
     """Shared QSA selection needs step-0 `draft_rows` to populate
-    `_selection_rows`; `load_model` must not bind it when `mtp_draft_rows` is off."""
+    `_selection_rows`; `load_model` binds it only when `_resolve_draft_rows()`
+    returns True."""
     from vllm_torchtpu import model_features
 
     monkeypatch.setattr(
@@ -3998,7 +4008,7 @@ def test_load_model_binds_shared_selection_only_when_draft_rows_on(
         model_features.SharedFeatures(mtp_draft_rows=draft_rows_on),
     )
     proposer = make_proposer(draft_tp=1, target_tp=1, method="mtp")
-    proposer.speculative_config.num_speculative_tokens = 1
+    proposer.speculative_config.num_speculative_tokens = num_spec_tokens
     proposer.vllm_config.scheduler_config = SimpleNamespace(
         max_num_batched_tokens=512
     )
@@ -4023,7 +4033,7 @@ def test_load_model_binds_shared_selection_only_when_draft_rows_on(
     ):
         proposer.load_model(target)
 
-    if draft_rows_on:
+    if expect_bound:
         assert bound == [(target, 512)]
     else:
         assert bound == []

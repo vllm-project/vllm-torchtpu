@@ -583,15 +583,20 @@ class Eagle3Proposer(_SharedEagle3Proposer):
 
         self._validate_mtp_layer_count()
         self._init_mtp_index_sharing()
-        bind = getattr(self.draft_model, "bind_shared_selection", None)
-        if bind is not None and bind(
-            target_model, self.vllm_config.scheduler_config.max_num_batched_tokens
-        ):
-            logger.info("MTP draft attends the target's last QSA selection.")
         if self._share_mtp_indices:
             self._build_mtp_loop_model()
         self._build_mtp_fused_loop()
         self._draft_rows = self._resolve_draft_rows()
+        bind = getattr(self.draft_model, "bind_shared_selection", None)
+        if (
+            self._draft_rows
+            and bind is not None
+            and bind(
+                target_model,
+                self.vllm_config.scheduler_config.max_num_batched_tokens,
+            )
+        ):
+            logger.info("MTP draft attends the target's last QSA selection.")
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
