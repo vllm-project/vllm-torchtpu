@@ -393,6 +393,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # and compiled programs are unchanged).
     "VLLM_TPU_GDN_SEED_COPY_PACKED",
     "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK",
+    "VLLM_TPU_INBUILD",
+    "VLLM_TPU_INBUILD_CHECK",
     # Scheduler arrival prefix-cache LRU refresh and waiting prefix pinning (host-only).
     "VLLM_TPU_ARRIVAL_TOUCH",
     "VLLM_TPU_PIN_WAITING_PREFIX",
@@ -589,6 +591,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Async spec integer glue fold (runner/glue_fold.py): selects between the
     # four folded helper programs and stock ops; no model program changes.
     "VLLM_TPU_GLUE_FOLD",
+    "VLLM_TPU_GLUE_FOLD_CHECK",
     "VLLM_TPU_PEER_REPLAY_CLAIMS",
     "VLLM_TPU_PEER_REPLAY_GROUPS",
     "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK",

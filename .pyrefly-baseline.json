@@ -396,6 +396,16 @@
       "concise_description": "Could not import `envs` from `vllm_torchtpu.models.qwen4_exp.experimental`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/glue_fold.py",
+      "name": "unbound-name",
+      "concise_description": "`ref_offsets` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/glue_fold.py",
+      "name": "unbound-name",
+      "concise_description": "`ref_in` may be uninitialized"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `NoneType` has no attribute `_pending_repacks`"
