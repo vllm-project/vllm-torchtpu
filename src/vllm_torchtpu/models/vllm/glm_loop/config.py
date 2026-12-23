@@ -408,7 +408,26 @@ def _patch_speculative_hf_config_override() -> None:
                 delattr(text_config, "index_topk_pattern")
             quantization_config = getattr(hf_config, "quantization_config", None)
             if quantization_config is not None:
-                text_config.quantization_config = copy.deepcopy(quantization_config)
+                qcfg = copy.deepcopy(quantization_config)
+                ignored = (
+                    qcfg.get("ignored_layers")
+                    if isinstance(qcfg, dict)
+                    else getattr(qcfg, "ignored_layers", None)
+                )
+                if isinstance(ignored, list):
+                    extra: list[str] = []
+                    for entry in ignored:
+                        if not isinstance(entry, str):
+                            continue
+                        norm = entry
+                        if norm.startswith("model.language_model."):
+                            norm = "model." + norm[len("model.language_model.") :]
+                        if norm.startswith("model.layers."):
+                            prefixed = f"mtp.{norm}"
+                            if prefixed not in ignored and prefixed not in extra:
+                                extra.append(prefixed)
+                    ignored.extend(extra)
+                text_config.quantization_config = qcfg
             text_config.model_type = "glm_loop_mtp"
             _strip_text_only_mrope_section(text_config)
             text_config.update(

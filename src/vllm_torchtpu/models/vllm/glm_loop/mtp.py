@@ -48,11 +48,14 @@ class GlmLoopMTP(DeepSeekMTP):
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         draft_model_config = speculative_config.draft_model_config
-        # Target model_config has expanded 106 layers; pass draft_model_config
-        # (physical 78 layers) so DeepSeekMultiTokenPredictor builds layer 78.
+        # Target model_config has expanded 106 layers (logical slots 0..105);
+        # physical MTP layer 78 would collide with target logical slot 78 in
+        # vLLM's shared static_forward_context if prefix="" is used. Namespace
+        # the draft attention/indexer registrations under "mtp" (while keeping
+        # nn.Module weight names under model.layers.78.* for load_weights).
         super().__init__(
             vllm_config=replace(vllm_config, model_config=draft_model_config),
-            prefix=prefix,
+            prefix=prefix or "mtp",
         )
 
     def forward(  # type: ignore[override]
