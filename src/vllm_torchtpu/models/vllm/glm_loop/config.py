@@ -284,6 +284,22 @@ class GlmLoopConfig(PretrainedConfig):
         return self.text_config
 
 
+def _strip_text_only_mrope_section(text_config: Any) -> None:
+    """Degenerate MRoPE to standard 1D GPT-J interleaved RoPE for pure text.
+
+    For text-only tokens all 3 MRoPE position axes are identical, so
+    ``mrope_section=[8, 12, 12]`` is mathematically identical to standard 1D
+    interleaved RoPE (``TpuRotaryEmbedding``, supporting #4738 zero-copy
+    in-graph RoPE and dynamic-dim ``torch.compile`` without 3D scatter).
+    """
+    for attr in ("rope_parameters", "rope_scaling"):
+        val = getattr(text_config, attr, None)
+        if isinstance(val, dict) and "mrope_section" in val:
+            updated = dict(val)
+            updated.pop("mrope_section", None)
+            setattr(text_config, attr, updated)
+
+
 class TPUGlmLoopConfig(VerifyAndUpdateConfig):
     """Expands physical 78 layers -> 106 slots and checks TPU constraints."""
 
@@ -292,6 +308,7 @@ class TPUGlmLoopConfig(VerifyAndUpdateConfig):
         config = model_config.hf_text_config
         already_expanded = hasattr(config, "loop_physical_num_hidden_layers")
         layout = expand_glm_loop_config(config)
+        _strip_text_only_mrope_section(config)
         if model_config.hf_config is not config and not already_expanded:
             _expand_quantization_exclusions(model_config.hf_config, layout)
         model_config.model_arch_config = model_config.get_model_arch_config()
@@ -393,6 +410,7 @@ def _patch_speculative_hf_config_override() -> None:
             if quantization_config is not None:
                 text_config.quantization_config = copy.deepcopy(quantization_config)
             text_config.model_type = "glm_loop_mtp"
+            _strip_text_only_mrope_section(text_config)
             text_config.update(
                 {
                     "n_predict": n_predict,
