@@ -1172,6 +1172,16 @@ def attend_pages(
     return out, lse.reshape(num_reqs, q_block, num_heads)
 
 
+# `attend_merge_block`'s VMEM limit, set here rather than by tight_vmem. The
+# limit is VMEM that XLA cannot keep weight prefetches in across the call (the
+# draft o_proj and down weights). It compiles from 6 / 7 / 8 / 10 MiB at 16 /
+# 32 / 48 / 64 rows (deviceless tpu7x, served geometry: 18 window pages, pf3,
+# 16 heads of 128), but below 38 MiB the kernel runs 1.4 / 4.0 / 6.7 / 10.6 us
+# slower per call at those rows (8-core anvil, same output bits); 38-48 MiB
+# time the same. 38 MiB plus 2 MiB.
+_ATTEND_MERGE_VMEM_BYTES = 40 << 20
+
+
 def attend_merge_block(
     q: jax.Array,
     kv_cache: jax.Array,
@@ -1295,7 +1305,7 @@ def attend_merge_block(
     ]
     if not gather:
         operands.append(q_all)
-    return tight_vmem.pallas_call(
+    return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
@@ -1314,7 +1324,7 @@ def attend_merge_block(
         # As attend_pages: page ids and row ranges are trusted.
         compiler_params=pltpu.CompilerParams(
             collective_id=merge.collective_id,
-            vmem_limit_bytes=48 * 1024 * 1024,
+            vmem_limit_bytes=_ATTEND_MERGE_VMEM_BYTES,
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
         ),
