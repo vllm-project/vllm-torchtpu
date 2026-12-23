@@ -15,7 +15,7 @@
 on fake tensor-parallel shards whose all-gather is played back from every rank."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -538,7 +538,9 @@ def test_resolve_head_owner_rejections(monkeypatch, case, expected_reason):
     elif case == "dp_lockstep":
         dp_lockstep = True
     elif case == "lora":
-        owner.logits_processor = object.__new__(LogitsProcessorWithLoRA)
+        lora_proc = MagicMock(spec=LogitsProcessorWithLoRA)
+        lora_proc.scale = 1.0
+        owner.logits_processor = lora_proc
     elif case == "custom_proc":
         class _CustomProcessor(LogitsProcessor):
             pass
