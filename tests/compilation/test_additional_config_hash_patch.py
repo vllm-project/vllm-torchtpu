@@ -32,6 +32,7 @@ from vllm_torchtpu.additional_config_flags import (
     MOE_ROUTING_COUNTS_DIR_KEY,
     NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
+    PREFIX_DEMOTE_STALE_CHECKPOINT_KEY,
     STAGE3_PARK_SEND_REGISTRATION_KEY,
 )
 from vllm_torchtpu.compilation import compile_options
@@ -237,6 +238,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         NEWREQ_BLKARR_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
+        PREFIX_DEMOTE_STALE_CHECKPOINT_KEY,
         cpu_pinning.KEY,
         tpu_info.TPU_NUM_CHIPS_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
@@ -292,6 +294,15 @@ def test_paw_connector_warmth_setting_reuses_compile_cache(patched_compile_facto
     baseline = patched_compile_factors(_StubVllmConfig())
     warm = _StubVllmConfig({PAW_CONNECTOR_WARMTH_KEY: True})
     assert patched_compile_factors(warm) == baseline
+
+
+def test_prefix_demote_stale_checkpoint_setting_reuses_compile_cache(
+    patched_compile_factors,
+):
+    """The key only changes host-side Mamba checkpoint eviction order."""
+    baseline = patched_compile_factors(_StubVllmConfig())
+    demote = _StubVllmConfig({PREFIX_DEMOTE_STALE_CHECKPOINT_KEY: True})
+    assert patched_compile_factors(demote) == baseline
 
 
 def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_factors):
