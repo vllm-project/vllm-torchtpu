@@ -21,7 +21,10 @@ ragged paged attention backend.
 
 import torch
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models import nemotron_h
+
+from vllm_torchtpu.layers.adapter import ir_ops
 
 
 class NemotronHForCausalLM(nemotron_h.NemotronHForCausalLM):
@@ -33,6 +36,15 @@ class NemotronHForCausalLM(nemotron_h.NemotronHForCausalLM):
         # the model-level sizing must declare the dtype the layers allocate.
         _, *rest = super().get_mamba_state_dtype_from_config(vllm_config)
         return (torch.float32, *rest)
+
+    def process_weights_after_loading(self) -> None:
+        # The `tpu` RMSNorm providers convert the weight to float32 on every
+        # call; in bf16 that is one serial convert per norm (53) per step.
+        if not ir_ops.tpu_rms_norm_selected():
+            return
+        for module in self.modules():
+            if isinstance(module, RMSNorm) and module.has_weight:
+                module.weight.data = module.weight.data.to(torch.float32)
 
     def get_model_all_reduce(self):
         """tpu_communicator.SupportsModelAllReduce: decode steps all-reduce in

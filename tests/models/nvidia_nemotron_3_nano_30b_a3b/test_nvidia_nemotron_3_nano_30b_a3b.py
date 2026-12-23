@@ -154,3 +154,36 @@ def test_every_plan_equals_its_snapshot():
     assert set(snapshots) == set(plans.PLANS)
     for name, plan in plans.PLANS.items():
         assert snapshots[name] == {"plan": name, **plan}
+
+
+def test_model_stores_rms_norm_weights_in_float32_for_the_tpu_provider(monkeypatch):
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    from vllm_torchtpu.layers.adapter import ir_ops
+    from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.model import (
+        NemotronHForCausalLM,
+    )
+
+    def norm():  # an RMSNorm without the CustomOp dispatch setup
+        module = RMSNorm.__new__(RMSNorm)
+        torch.nn.Module.__init__(module)
+        module.has_weight = True
+        module.weight = torch.nn.Parameter(torch.ones(8, dtype=torch.bfloat16))
+        return module
+
+    def model_with_norms():
+        model = torch.nn.Module()
+        model.norm = norm()
+        model.norm_f = norm()
+        return model
+
+    model = model_with_norms()
+    monkeypatch.setattr(ir_ops, "tpu_rms_norm_selected", lambda: True)
+    NemotronHForCausalLM.process_weights_after_loading(model)
+    assert {m.weight.dtype for m in (model.norm, model.norm_f)} == {torch.float32}
+
+    # The native provider multiplies in the weight's dtype: leave it alone.
+    model = model_with_norms()
+    monkeypatch.setattr(ir_ops, "tpu_rms_norm_selected", lambda: False)
+    NemotronHForCausalLM.process_weights_after_loading(model)
+    assert {m.weight.dtype for m in (model.norm, model.norm_f)} == {torch.bfloat16}

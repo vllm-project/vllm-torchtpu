@@ -587,8 +587,12 @@ class TestVllmMambaMixer2:
         out = layer.forward(hidden_states)
 
         layer.mamba_op.assert_not_called()
-        layer.norm.assert_called_once()
+        layer.norm.assert_not_called()
         assert out.shape == (8, 512)
+
+        layer._apply_py_norm = True
+        layer.forward(hidden_states)
+        layer.norm.assert_called_once()
 
         layer.kv_cache = (torch.zeros((4, 16)),)
         with pytest.raises(NotImplementedError, match="Unified single-tensor"):
@@ -1259,6 +1263,10 @@ class TestVllmMambaMixer2:
             .transpose(0, 2)
             .transpose(0, 2)
         )
+        for param in (layer.D, layer.dt_bias):
+            param.data = param.data.to(torch.bfloat16)
+        layer.norm.weight = layer.norm.weight.to(torch.bfloat16)
+        expected_d = layer.D.detach().clone()
         layer.process_weights_after_loading()
         assert layer.conv1d.weight.shape == (
             layer.tped_conv_size,
@@ -1266,6 +1274,16 @@ class TestVllmMambaMixer2:
             layer.conv_kernel_size,
         )
         assert layer.conv1d.weight.is_contiguous()
+        assert layer.D.dtype == layer.dt_bias.dtype == torch.float32
+        assert layer.norm.weight.dtype == torch.float32
+        assert torch.equal(layer.D, expected_d.to(torch.float32))
+
+        # A norm that needs the PyTorch TP fallback keeps its weight dtype.
+        layer_py_norm = _granite_mamba_layer(tp_size=2, n_groups=1)
+        layer_py_norm.norm.weight = layer_py_norm.norm.weight.to(torch.bfloat16)
+        layer_py_norm.process_weights_after_loading()
+        assert layer_py_norm.norm.weight.dtype == torch.bfloat16
+        assert layer_py_norm.D.dtype == torch.float32
 
         with (
             patch(

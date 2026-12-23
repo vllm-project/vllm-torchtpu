@@ -77,6 +77,13 @@ class VllmMambaMixer2(MambaMixer2):
                 f"got shape {tuple(conv_weight.shape)}."
             )
         conv_weight.data = fresh_buffer(conv_weight)
+        # `run_jax_mamba_mixer` reads these in float32 only. Stored in bf16, each
+        # step would re-run their converts: two small serial ops per layer.
+        params = [self.D, self.dt_bias]
+        if self._use_fused_jax_rms_norm() and self.norm.weight is not None:
+            params.append(self.norm.weight)
+        for param in params:
+            param.data = param.data.to(torch.float32)
 
     def _use_fused_jax_rms_norm(self) -> bool:
         return use_fused_jax_rms_norm(self.norm, self.tp_size)
@@ -155,7 +162,9 @@ class VllmMambaMixer2(MambaMixer2):
                 dtype=projected_states.dtype,
                 device=projected_states.device,
             )
-            apply_py_norm = True
+            # The gated norm of zeros is zeros; skipping it also keeps the
+            # float32 norm weight out of this bf16 path.
+            apply_py_norm = self._apply_py_norm
         else:
             conv_state, recurrent_state = unpacked_cache
             state_indices, query_start_loc, request_distribution, seq_lens = (

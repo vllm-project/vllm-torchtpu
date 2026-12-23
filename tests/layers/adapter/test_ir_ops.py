@@ -132,3 +132,26 @@ def test_dispatch_selects_tpu_provider_under_platform_priority(bf16_inputs):
             rtol=0,
             atol=0,
         )
+
+
+def test_tpu_rms_norm_selected_follows_the_priority():
+    TpuPlatform.import_ir_kernels()
+    priority = TpuPlatform.get_default_ir_op_priority(vllm_config=None)
+    with priority.set_priority():
+        assert ir_ops.tpu_rms_norm_selected()
+        with ir.ops.fused_add_rms_norm.set_priority(["native"]):
+            assert not ir_ops.tpu_rms_norm_selected()
+
+
+def test_tpu_providers_are_exact_with_the_weight_stored_in_fp32(bf16_inputs):
+    x, residual, weight = bf16_inputs
+    weight_f32 = weight.to(torch.float32)
+    assert torch.equal(
+        ir_ops.rms_norm.impl_fn(x, weight_f32, EPS),
+        ir_ops.rms_norm.impl_fn(x, weight, EPS),
+    )
+    for got, want in zip(
+        ir_ops.fused_add_rms_norm.impl_fn(x, residual, weight_f32, EPS),
+        ir_ops.fused_add_rms_norm.impl_fn(x, residual, weight, EPS),
+    ):
+        assert torch.equal(got, want)

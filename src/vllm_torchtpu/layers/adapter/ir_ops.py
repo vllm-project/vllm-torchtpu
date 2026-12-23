@@ -86,3 +86,14 @@ def fused_add_rms_norm(
     x_residual = (x.to(torch.float32) + x_residual.to(torch.float32)).to(orig_dtype)
     out = _normalize_fp32(x_residual.to(torch.float32), weight, epsilon, variance_size)
     return out.to(orig_dtype), x_residual
+
+
+def tpu_rms_norm_selected() -> bool:
+    """Whether both RMSNorm IR ops dispatch to the ``tpu`` providers above.
+
+    Those read the weight in FP32 only, so a model may then store it in FP32.
+    """
+    return all(
+        op.get_priority()[:1] == [TPU_IR_PROVIDER]
+        for op in (ir.ops.rms_norm, ir.ops.fused_add_rms_norm)
+    )
