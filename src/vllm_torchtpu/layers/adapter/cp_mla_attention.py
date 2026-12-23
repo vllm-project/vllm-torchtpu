@@ -42,7 +42,7 @@ from typing import Any
 import torch
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.distributed.collectives import all_to_all
+from vllm_torchtpu.distributed.collectives import all_gather_pair, all_to_all
 from vllm_torchtpu.distributed.dcp import get_dcp_group, get_tp_group_or_none
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs, weight_by_lse
 from vllm_torchtpu.distributed.pcp import get_pcp_group
@@ -89,11 +89,8 @@ def all_gather_q_nope_pe_heads(
     group = _get_head_group(spans_pcp)
     if group is None or int(group.world_size) == 1:
         return ql_nope, q_pe
-    q_dcp = group.all_gather(torch.cat([ql_nope, q_pe], dim=-1), dim=1)
-    return (
-        q_dcp[..., :kv_lora_rank].contiguous(),
-        q_dcp[..., kv_lora_rank:].contiguous(),
-    )
+    assert ql_nope.shape[-1] == kv_lora_rank
+    return all_gather_pair(group, ql_nope, q_pe, dim=1)
 
 
 def merge_lse_partials_scatter_heads(

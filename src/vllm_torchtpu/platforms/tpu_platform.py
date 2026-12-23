@@ -1215,12 +1215,12 @@ class TpuPlatform(Platform):
                 "nothing. Unset it; the fused expert-parallel MoE kernel is "
                 "USE_MOE_FUSED_EP_KERNEL=1."
             )
-        if "TPU_MOE_TOPK_WEIGHTS_FLOAT32" in os.environ:
-            raise ValueError(
-                "TPU_MOE_TOPK_WEIGHTS_FLOAT32 is no longer supported. Unset it "
-                "and pass --additional-config "
-                "'{\"tpu_moe_topk_weights_float32\": true}' instead."
-            )
+        for name in ("TPU_MOE_TOPK_WEIGHTS_FLOAT32", "TPU_MOE_PACKED_DISPATCH"):
+            if name in os.environ:
+                raise ValueError(
+                    f"{name} is no longer supported. Unset it. To enable it, "
+                    f"pass --additional-config '{{\"{name.lower()}\": true}}'."
+                )
         if "USE_TPU_PCP_MANAGER" in os.environ:
             raise ValueError(
                 "USE_TPU_PCP_MANAGER has been removed; PcpManager is now always "
@@ -1238,6 +1238,7 @@ class TpuPlatform(Platform):
         rope_in_graph_flag.in_graph_enabled(vllm_config)
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
+            additional_config_flags.MOE_PACKED_DISPATCH_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,

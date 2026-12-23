@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 # dense per-channel or per-tensor FP8 Gemma 4). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 
+# TODO(#4769): Drop the switch if HLO and prefill/decode A/B justify packing by default.
+MOE_PACKED_DISPATCH_KEY = "tpu_moe_packed_dispatch"
+
 # Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
 # with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens. Off
 # by default.

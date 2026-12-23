@@ -38,6 +38,15 @@ def all_to_all(x: torch.Tensor, group: "GroupCoordinator") -> torch.Tensor:
     return out
 
 
+def all_gather_pair(
+    group: "GroupCoordinator", left: torch.Tensor, right: torch.Tensor, *, dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack same-dtype tensors along the last axis and gather along another."""
+    width = left.shape[-1]
+    packed = group.all_gather(torch.cat([left, right], dim=-1), dim=dim)
+    return packed[..., :width].contiguous(), packed[..., width:].contiguous()
+
+
 def quantized_all_gather(x: torch.Tensor, group: "GroupCoordinator") -> torch.Tensor:
     """All-gather `x` along its leading axis as per-row FP8 with float32 scales.
 
