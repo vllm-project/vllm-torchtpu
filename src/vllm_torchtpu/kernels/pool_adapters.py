@@ -42,6 +42,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import typed_ldst
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def _pool_geometry(pool):
@@ -510,6 +513,8 @@ def copy_blocks(pool, src_indices, dst_indices):
     )
 
 
+# Baseline 1 MiB SMEM capacity (TPU v5e/v5p/v6e/v7x), used only when tracing
+# without a TPU device present (for example, CPU-only AOT lowering tests).
 _DEFAULT_SMEM_CAPACITY_BYTES = 1024 * 1024
 
 
@@ -518,7 +523,15 @@ def _copy_blocks_max_smem_pairs(num_arrays: int) -> int:
     fit within half of the chip's SMEM (rounded down to a power of 2)."""
     try:
         smem_bytes = pltpu.get_tpu_info().smem_capacity_bytes
-    except Exception:
+    except ValueError as exc:
+        if "Unsupported TPU device kind" not in str(exc):
+            raise
+        logger.warning_once(
+            "No TPU device present (%s); falling back to %d-byte SMEM "
+            "capacity for copy_blocks chunking.",
+            exc,
+            _DEFAULT_SMEM_CAPACITY_BYTES,
+        )
         smem_bytes = _DEFAULT_SMEM_CAPACITY_BYTES
     raw = max(1, (smem_bytes // 2) // (num_arrays * 4))
     return 1 << (raw.bit_length() - 1)

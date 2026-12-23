@@ -22,6 +22,7 @@ bytes.
 
 import base64
 import re
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import jax
@@ -201,10 +202,14 @@ def test_on_tpu_the_debug_check_is_in_the_copy_kernel(program):
         assert (message in kernels[0][1]) == flag
 
 
+@pytest.mark.parametrize("debug_checks", [False, True])
 @pytest.mark.parametrize("num_pairs,expected_chunk_shapes", [(8, [4]), (10, [4, 2])])
-def test_large_copy_chunks_pairs_in_order(num_pairs, expected_chunk_shapes):
+def test_large_copy_chunks_pairs_in_order(
+    debug_checks, num_pairs, expected_chunk_shapes
+):
     """Copies exceeding `_copy_blocks_max_smem_pairs` chunk via `fori_loop`
-    (plus a tail call when indivisible) and preserve sequential overwrite order."""
+    (plus a tail call when indivisible), preserve sequential overwrite order,
+    and forward the matching `in_pool` slice to each chunk and tail."""
     # Chain overwrites across chunk boundaries: 2 -> 7 (chunk 0), 7 -> 3
     # (chunk 1), and 3 -> 1 (tail when num_pairs == 10).
     pairs = [
@@ -222,29 +227,70 @@ def test_large_copy_chunks_pairs_in_order(num_pairs, expected_chunk_shapes):
     pool = _rows_pool()
     src, dst = _indices(pairs)
     traced_chunk_lens = []
+    traced_ok_flags = []
 
     def jax_copy_chunk(p, s, d, in_pool=None):
-        del in_pool
         traced_chunk_lens.append(s.shape[0])
+        traced_ok_flags.append(in_pool is not None)
+        if in_pool is not None:
+            assert in_pool.shape == s.shape
         return jax.lax.fori_loop(
             0, s.shape[0], lambda i, arr: arr.at[d[i]].set(arr[s[i]]), p
         )
 
     with (
+        pl.enable_debug_checks(debug_checks),
         patch.object(pool_adapters, "_copy_blocks_max_smem_pairs", return_value=4),
         patch.object(pool_adapters, "_copy_blocks_chunk", jax_copy_chunk),
     ):
         got = pool_adapters.copy_blocks(pool, src, dst)
 
     assert traced_chunk_lens == expected_chunk_shapes
+    assert traced_ok_flags == [debug_checks] * len(expected_chunk_shapes)
     expected = numpy_copy_blocks(pool, src, dst)
     np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
+    if debug_checks:
+        # Verify per-chunk and tail `in_pool` slicing offsets using a
+        # non-uniform mask where chunk 0, chunk 1, and tail differ.
+        mask = jnp.array(
+            [True, False, True, True, False, True, False, False, True, False][
+                :num_pairs
+            ]
+        )
+
+        def masked_copy_chunk(p, s, d, in_pool=None):
+            assert in_pool is not None
+            return jax.lax.fori_loop(
+                0,
+                s.shape[0],
+                lambda i, arr: jax.lax.cond(
+                    in_pool[i],
+                    lambda a: a.at[d[i]].set(a[s[i]]),
+                    lambda a: a,
+                    arr,
+                ),
+                p,
+            )
+
+        with (
+            patch.object(pool_adapters, "_copy_blocks_max_smem_pairs", return_value=4),
+            patch.object(pool_adapters, "_copy_blocks_chunk", masked_copy_chunk),
+        ):
+            got_masked = pool_adapters._copy_blocks_unchecked(
+                pool, src, dst, in_pool=mask
+            )
+
+        expected_masked = np.array(pool)
+        for (s_i, d_i), ok_i in zip(pairs, mask.tolist()):
+            if ok_i:
+                expected_masked[d_i] = expected_masked[s_i]
+        np.testing.assert_array_equal(np.asarray(got_masked), expected_masked)
+
 
 def test_copy_blocks_max_smem_pairs_scales_with_chip_smem():
-    """Chunk size adapts to the chip's reported SMEM capacity."""
-    from types import SimpleNamespace
-
+    """Chunk size adapts to the chip's reported SMEM capacity and only falls
+    back on missing-TPU ValueError."""
     with patch.object(
         pool_adapters.pltpu,
         "get_tpu_info",
@@ -261,12 +307,29 @@ def test_copy_blocks_max_smem_pairs_scales_with_chip_smem():
         assert pool_adapters._copy_blocks_max_smem_pairs(2) == 131_072
         assert pool_adapters._copy_blocks_max_smem_pairs(3) == 65_536
 
+    with patch.object(
+        pool_adapters.pltpu,
+        "get_tpu_info",
+        side_effect=ValueError("Unsupported TPU device kind: cpu."),
+    ):
+        assert pool_adapters._copy_blocks_max_smem_pairs(2) == 65_536
+        assert pool_adapters._copy_blocks_max_smem_pairs(3) == 32_768
+
+    with (
+        patch.object(
+            pool_adapters.pltpu,
+            "get_tpu_info",
+            side_effect=RuntimeError("tpu init failed"),
+        ),
+        pytest.raises(RuntimeError, match="tpu init failed"),
+    ):
+        pool_adapters._copy_blocks_max_smem_pairs(2)
+
 
 @pytest.mark.parametrize("flag", [False, True])
 def test_on_tpu_large_copy_bounds_scalar_prefetch_smem(flag):
-    """A 131,072-pair copy (which previously overflowed 1 MiB SMEM) lowers to
-    one `_copy_kernel` per call with scalar-prefetch arrays capped at
-    `_copy_blocks_max_smem_pairs`."""
+    """A multi-chunk copy (2 * chunk pairs) lowers to one `_copy_kernel` with
+    scalar-prefetch arrays capped at `_copy_blocks_max_smem_pairs`."""
     pool = jax.ShapeDtypeStruct((POOL_ROWS, 16, 2, 2, 128), jnp.bfloat16)
     num_arrays = 3 if flag else 2
     chunk = pool_adapters._copy_blocks_max_smem_pairs(num_arrays)
@@ -293,8 +356,8 @@ def _copies_with_debug_checks_on_tpu():
     def host_pool(shape):
         return torch.randn(shape, generator=gen).to(torch.bfloat16)
 
-    def indices(pairs):
-        pairs = pairs + [(0, 0)] * (8 - len(pairs))
+    def indices(pairs, size=8):
+        pairs = pairs + [(0, 0)] * max(0, size - len(pairs))
         return (
             torch.tensor([s for s, _ in pairs], dtype=torch.int32).to("tpu"),
             torch.tensor([d for _, d in pairs], dtype=torch.int32).to("tpu"),
@@ -303,7 +366,7 @@ def _copies_with_debug_checks_on_tpu():
     def expected(host, pairs):
         out = host.clone()
         for s, d in pairs:
-            out[d] = host[s]
+            out[d] = out[s]
         return out
 
     block_pairs = [(5, 7), (9, 12), (63, 3), (20, 21)]
@@ -321,6 +384,39 @@ def _copies_with_debug_checks_on_tpu():
     for pool, host in zip(pools, hosts):
         assert torch.equal(pool.cpu(), expected(host, block_pairs))
     assert torch.equal(rows.cpu(), expected(host_rows, row_pairs))
+
+    # Exercise the real chunked `fori_loop` + tail Pallas kernel with sliced
+    # `in_pool` debug checks on TPU (10 pairs with chunk size 4 -> 2 chunks + 2 tail).
+    chunked_pairs = [
+        (5, 7),
+        (9, 12),
+        (63, 3),
+        (20, 21),
+        (7, 15),
+        (12, 18),
+        (3, 30),
+        (21, 31),
+        (15, 42),
+        (18, 43),
+    ]
+    chunked_hosts = [host_pool((64, 16, 2, 2, 128)) for _ in range(2)]
+    chunked_pools = [host.to("tpu") for host in chunked_hosts]
+    chunked_host_rows = host_pool((64, 6, 16, 2, 2, 128))
+    chunked_rows = chunked_host_rows.to("tpu")
+    with (
+        patch.object(pool_adapters, "_copy_blocks_max_smem_pairs", return_value=4),
+        torch.no_grad(),
+    ):
+        mamba_state_copy_op.copy_mamba_state_blocks(
+            chunked_pools, *indices(chunked_pairs, size=10)
+        )
+        mamba_state_copy_op.copy_mamba_state_rows(
+            chunked_rows, *indices(chunked_pairs, size=10), num_pools=3, split=2
+        )
+    torch.accelerator.synchronize()
+    for pool, host in zip(chunked_pools, chunked_hosts):
+        assert torch.equal(pool.cpu(), expected(host, chunked_pairs))
+    assert torch.equal(chunked_rows.cpu(), expected(chunked_host_rows, chunked_pairs))
 
 
 @pytest.mark.tpu_test
