@@ -1248,7 +1248,7 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         has_ep = any(".routed_experts." in name for name, _ in named_params)
 
         for name, param in named_params:
-            shape = tuple(int(d) for d in param.shape)
+            shape = tpu_lowering.logical_shape_for_dtype(param.shape, param.dtype)
             dt_name = tpu_lowering.dtype_name(param.dtype)
             sharding = weight_mapper.infer_weight_sharding(
                 name,
@@ -1267,7 +1267,7 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             params.setdefault(
                 name,
                 api.ShapeDtypeStruct(
-                    shape=tuple(int(d) for d in buf.shape),
+                    shape=tpu_lowering.logical_shape_for_dtype(buf.shape, buf.dtype),
                     dtype=tpu_lowering.dtype_name(buf.dtype),
                 ),
             )
@@ -1314,7 +1314,7 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         for name, param in draft.named_parameters():
             if not names[name].startswith(prefix):
                 continue
-            shape = tuple(int(d) for d in param.shape)
+            shape = tpu_lowering.logical_shape_for_dtype(param.shape, param.dtype)
             params[names[name]] = api.ShapeDtypeStruct(
                 shape=shape,
                 dtype=tpu_lowering.dtype_name(param.dtype),
