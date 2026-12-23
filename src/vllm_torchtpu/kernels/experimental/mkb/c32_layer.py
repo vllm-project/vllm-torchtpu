@@ -51,7 +51,7 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as tar
 from vllm_torchtpu.kernels.experimental.mkb import attn_stage, indexer_loop, oproj_stage, rotate_stage, stage
-from vllm_torchtpu.kernels.experimental.mkb.layer import barrier
+from vllm_torchtpu.kernels.experimental.mkb.layer import barrier, write_rows
 from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_dcp, msa_dcp_fused, msa_fp4, msa_write
 from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qnr
 from vllm_torchtpu.models.minimax_m3.kernels.msa_write import _hadamard
@@ -134,6 +134,25 @@ def hbm_caches(caches, alias):
     return [pltpu.with_memory_space_constraint(c, pltpu.HBM) for c in caches]
 
 
+def write_parts(kv, idx, sc, row0, tw, d, max_runs):
+    """msa_write.write_fp4_runs(parts) of a tw-row write (tw = layer.write_rows(T): T8 / T24 write 16 rows, the
+    padding rows have page -1 in the prologue's run tables, so no run selects them)."""
+    zt = jnp.zeros((tw,), I32)
+    k0 = jnp.zeros((tw, 1, d), BF16)
+    return msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], zt, zt, max_runs=max_runs, parts=True)
+
+
+def pad_write_rows(src, pad, t):
+    """The write stage's k / v / ik refs: `src` as is (T % 16 == 0, pad None), else the [tw, D] `pad` buffers with
+    rows [0, T) = src and zero padding rows (layer.layers_call's staging; padding rows are never selected)."""
+    if pad is None:
+        return list(src)
+    for s_, p_ in zip(src, pad):
+        p_[...] = jnp.zeros(p_.shape, p_.dtype)
+        p_[pl.ds(0, t), :] = s_[...]
+    return list(pad)
+
+
 def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, *, row0, geom,
                     interpret=False, alias_caches=None, debug=False, tail=None, kv_layer=None, sc_share=4):
     """One c32 attention layer + o_proj per rank: (plan: c32_prologue.C32Plan, meta: (seq_lens, block_tables,
@@ -164,9 +183,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     topk = g.topk
 
     # ---- stage parts (static bodies; their XLA operands are the prologue's) ----
-    zt = jnp.zeros((t,), I32)
-    k0 = jnp.zeros((t, 1, d), BF16)
-    wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], zt, zt, max_runs=plan.max_runs, parts=True)
+    tw = write_rows(t)  # the fp4 write's rows: T8 / T24 write a 16-row-padded batch (the prologue's padded runs)
+    wp = write_parts(kv, idx, sc, row0, tw, d, plan.max_runs)
     axis = attn_stage.dcp_partner("x")
     fp = msa_dcp_fused.fused_attend_and_merge(
         plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
@@ -258,6 +276,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         (qkv_v, cs_v, pa_v, fa_v, qt_v, src_v, cpos_v, lp_v, ll_v, base_v, had_v, ssem) = take(n_staged + 1)
         (q_v, k_v, v_v, iq_v, ik_v, gat_v, qrows_v, scores_v, cand_v, a2a_in, a2a_out, qrot_v, attn_v, xa_v,
          ow_v, os_v, tab_v, psem, gsend, grecv, asend, arecv, bar, osem) = take(24)
+        wpad = take(3) if tw != t else None
         fbufs = take(len(fused_bufs)) if interpret or entry else None
         tail_scr = take(len(t_scr))
         late_w = {}
@@ -325,8 +344,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         # 3. fp4 KV / index write (write-through: the indexer and the fused stage read these refs after it)
         sc.enter("mk_s03_write")
         need("runs")
-        stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
-                  lead=tuple(runs_s))
+        stage.run(wp["kern"], [*pad_write_rows((k_v, v_v, ik_v), wpad, t), kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r],
+                  wp["scratch"], lead=tuple(runs_s))
         idx_ops = (work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab)
 
         def gather_qrows(idx_bufs):
@@ -457,6 +476,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         *gpart.scratch, *apart.scratch,
         pltpu.SemaphoreType.REGULAR((3,)),                 # barrier rounds: gather, all-to-all, fused
         pltpu.SemaphoreType.DMA((1 + (len(DEBUG_OUTPUTS) if debug else 0),)),
+        *([pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []),  # the write's 16-row-padded k, v, ik
     ]
     scratch = staged_scratch + persist + list(fused_bufs) + t_scr + late_scratch
     persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(t_scr) + _bytes(fused_bufs)
@@ -529,10 +549,9 @@ def c32_write_call(plan, k, v, ik, iq, kv, idx, sc, *, row0, interpret=False, al
     token output nobody reads lets JAX / XLA drop the whole call), and keep those operands HBM-pinned (a VMEM
     prefetch of a cache parameter may be scheduled ahead of the write)."""
     t, d = k.shape
+    tw = write_rows(t)
     alias = interpret if alias_caches is None else alias_caches
-    zt = jnp.zeros((t,), I32)
-    k0 = jnp.zeros((t, 1, d), BF16)
-    wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], zt, zt, max_runs=plan.max_runs, parts=True)
+    wp = write_parts(kv, idx, sc, row0, tw, d, plan.max_runs)
     smem_ops = list(plan.runs)
     staged = [k, v, ik, iq]
     any_ops = [*staged, *hbm_caches((kv, idx, sc), alias)]
@@ -546,16 +565,18 @@ def c32_write_call(plan, k, v, ik, iq, kv, idx, sc, *, row0, interpret=False, al
         (iq_out,) = take(1)
         kv_r, idx_r, sc_r = take(3) if alias else (kv_in, idx_in, sc_in)
         k_v, v_v, ik_v, sem = take(4)
+        wpad = take(3) if tw != t else None
         cps = [pltpu.make_async_copy(s, dd, sem.at[i]) for i, (s, dd) in enumerate(((k_h, k_v), (v_h, v_v),
                                                                                       (ik_h, ik_v), (iq_h, iq_out)))]
         for c in cps:
             c.start()
         for c in cps:
             c.wait()
-        stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
-                  lead=tuple(runs_s))
+        stage.run(wp["kern"], [*pad_write_rows((k_v, v_v, ik_v), wpad, t), kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r],
+                  wp["scratch"], lead=tuple(runs_s))
 
-    scratch = [pltpu.VMEM((t, d), BF16)] * 3 + [pltpu.SemaphoreType.DMA((4,))]
+    scratch = ([pltpu.VMEM((t, d), BF16)] * 3 + [pltpu.SemaphoreType.DMA((4,))]
+               + ([pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []))
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     t_out = [jax.ShapeDtypeStruct((t, d), BF16)]
     o_specs = [anyspec]

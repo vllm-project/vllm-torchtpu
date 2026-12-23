@@ -1275,7 +1275,8 @@ def ws_split_lo(env: Mapping[str, str], lo: int, split_lo: int) -> int:
 
 def ws_split_pad_refusals(paddings, min_tokens: int, split_lo: int) -> list[str]:
     """Arm time (MODE=ws): every compile bucket in [MIN_TOKENS, split_lo) must be a TPU_MINIMAX_M3_MK_WS_PAD src padded
-    to >= split_lo (the c32 split path takes T % 16 == 0 and the split window only from split_lo); empty = OK."""
+    to >= split_lo (the c32 split path takes the split window only from split_lo; T8 / T24 run natively
+    with a split window from <= 8); empty = OK."""
     pad = ws_pad_map()
     return [f"MODE=ws: compile bucket {b} is below the index split ({split_lo}) and not padded to it "
             f"(TPU_MINIMAX_M3_MK_WS_PAD {b}:<dst >= {split_lo}>)"

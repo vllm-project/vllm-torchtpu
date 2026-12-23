@@ -249,3 +249,21 @@ def test_env_gate_ws_expert_layout():
     assert env_gate.check(_C32, base) == []
     assert env_gate.check(_C32, base + ("TPU_MOE_EXPERT_LAYOUT=dual",)) == []
     assert any("EXPERT_LAYOUT" in b for b in env_gate.check(_C32, base + ("TPU_MOE_EXPERT_LAYOUT=tp",)))
+
+
+_WS_NATIVE8 = tuple(x for x in _WS_MK if "MAX_TOKENS" not in x and "SKIP_TOKENS" not in x) + (
+    "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS=32", "TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS=8",
+    "TPU_MINIMAX_M3_MK_WS_BUCKETS=8+16+24+32")
+
+
+def test_env_gate_ws_native_t8_t24():
+    """Native T8 / T24 whole-step programs (c32_prologue's 16-row padded write): buckets 8+16+24+32 without
+    TPU_MINIMAX_M3_MK_WS_PAD pass the gate when the served split window starts at <= 8; a split from 16 refuses T8
+    (the c32 attention of layers 0-3 runs the split path at the step's own rows)."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    assert env_gate.check(_C32.replace("SPLIT_MIN_TOKENS=1", "SPLIT_MIN_TOKENS=8"), _WS_NATIVE8) == []
+    bad = env_gate.check(_C32.replace("SPLIT_MIN_TOKENS=1", "SPLIT_MIN_TOKENS=16"), _WS_NATIVE8)
+    assert any("split window" in b for b in bad), bad
+    assert mb.ws_split_pad_refusals((8, 16, 24, 32), 8, 8) == []
+    assert mb.ws_split_pad_refusals((8, 16, 24, 32), 8, 16)  # T8 below a T16 split, unpadded

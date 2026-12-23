@@ -85,7 +85,7 @@ def _cfg(row0=6):
     return mb.C32Cfg(axis="x", n=N, dcp=2, hq=8, d=128, topk=16, decode_rows=8, eps=1e-6, row0=row0)
 
 
-@pytest.mark.parametrize("t", [16, 32, 48, 64, 96, 128, 160, 192, 224])
+@pytest.mark.parametrize("t", [8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224])
 def test_c32_prologue_and_layer_body_trace(t):
     ins, p = _prologue(t)
     _, p_max = _prologue(mb.MAX_TOKENS)

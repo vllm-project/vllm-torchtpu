@@ -236,3 +236,31 @@ def test_plan_only_unused_keeps_served_jaxpr():
         got = str(jax.make_jaxpr(functools.partial(msa_indexer.block_scores, **kw))(*args))
         want = str(jax.make_jaxpr(functools.partial(base.block_scores, **kw))(*args))
         assert got == want, T
+
+
+@pytest.mark.parametrize("T", [8, 16, 24, 32])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_c32_prologue_runs_match_padded_write_plan(monkeypatch, T, rank):
+    """c32_prologue's write run tables (the ws program's fp4 write) equal MODE=full's: layer_adapter.write_plan of
+    the c16 prologue = layer.padded_write_plan at T8 / T24 (16-row padded write, padding pages -1), the served
+    write_fp4_runs tables at T16 / T32; and max_runs is that of write_rows(T) rows."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_prologue
+    from vllm_torchtpu.kernels.experimental.mkb import layer as ly
+    from vllm_torchtpu.kernels.experimental.mkb import layer_adapter as la
+    meta, caches = _step(T, REQS[T], seed=T), _caches()
+    kv, index, scale = caches
+    ref = la.write_plan(_prologue(T, meta, rank, caches), NB, S)
+    monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, "pair+rows+mt+rls+one+pv1+g32+ip+pes")
+    jax.clear_caches()
+    lane = jnp.asarray([1], jnp.int32)
+    plan = c32_prologue.c32_prologue(
+        meta["seq_lens"], meta["block_tables"], meta["query_start_loc"], meta["request_distribution"],
+        jnp.asarray(msa_fp4.hadamard(D), jnp.bfloat16), num_tokens=T, dcp_rank=jnp.asarray([rank], jnp.int32),
+        lane=lane, lanes=4, kv_cache=kv, index_cache=index, scale_cache=scale, dcp=2, topk=TOPK)
+    assert plan.max_runs == ref["max_runs"]
+    assert ly.write_rows(T) == -(-T // 16) * 16
+    for name, got, want in zip(("num_runs", "run_page", "run_lo", "run_hi", "run_tok0"), plan.runs, ref["tables"]):
+        got, want = np.asarray(got), np.asarray(want)
+        assert got.dtype == want.dtype, name
+        np.testing.assert_array_equal(got, want, err_msg=name)
+    assert int(np.asarray(plan.runs[0])[0]) > 0

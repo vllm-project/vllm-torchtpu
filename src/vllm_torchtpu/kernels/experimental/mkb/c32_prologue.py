@@ -4,7 +4,8 @@
 
 Per rank of the 8-rank TP mesh (DCP 2, g = 4 lanes; lane = TP rank // 2): the served layer recomputes, from the
 step metadata and the rank,
-  - the write's owner pages and run tables (msa_dcp.msa_write_dcp -> msa.write_fp4 -> msa_write.write_fp4_runs),
+  - the write's owner pages and run tables (msa_dcp.msa_write_dcp -> msa.write_fp4 -> msa_write.write_fp4_runs; at
+    T % 16 != 0 the tables of the 16-row-padded write, mkb.layer.padded_write_plan),
   - the split indexer's metadata (msa_dcp.split_candidates: local lengths of vrank = lane * 2 + dcp rank of vdcp 8,
     the lane's split block table, the folded rows, the small-class plan and its score rows),
   - the candidates' tiled positions (decode_candidates_packed's p),
@@ -22,7 +23,7 @@ import dataclasses
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_dcp, msa_dcp_fused, msa_fp4, msa_indexer, msa_write
+from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_dcp, msa_dcp_fused, msa_fp4, msa_indexer
 
 I32 = jnp.int32
 SMALL_ROWS = msa_indexer.DEFAULT_BLOCK_Q  # most folded rows of a request in the indexer's small class (class_plan)
@@ -57,7 +58,7 @@ class C32Plan:
     # statics
     num_tokens: int = dataclasses.field(metadata=dict(static=True), default=0)
     num_heads: int = dataclasses.field(metadata=dict(static=True), default=4)
-    max_runs: int = dataclasses.field(metadata=dict(static=True), default=0)
+    max_runs: int = dataclasses.field(metadata=dict(static=True), default=0)  # of the write_rows(T)-row write
     max_tiles: int = dataclasses.field(metadata=dict(static=True), default=0)
     block_q: int = dataclasses.field(metadata=dict(static=True), default=0)
     pages_per_step: int = dataclasses.field(metadata=dict(static=True), default=0)
@@ -75,11 +76,13 @@ def c32_prologue(seq_lens, block_tables, cu_q_lens, distribution, hadamard, *, n
     """The layer-invariant operands of a c32 split decode step of `num_tokens` rows, for this rank (`dcp_rank`,
     `lane`: i32[1]). kv_cache / index_cache / scale_cache: one layer's caches (only shapes are read).
     fused_axis: the fused call's axis (shapes only; the operands do not depend on it)."""
+    # lazy: mkb.layer imports Kernel A (mega_moe); this module stays light
+    from vllm_torchtpu.kernels.experimental.mkb.layer import padded_write_plan, write_rows
     t, h = num_tokens, lanes
     max_num_seqs = seq_lens.shape[0]
     block_size = msa.page_size(kv_cache)
-    if t % 16 or not msa._runs_in_kernel(t):
-        raise ValueError(f"c32_prologue: the fp4 write path of whole 16-row tiles, got T={t}")
+    if not msa._runs_in_kernel(write_rows(t)):
+        raise ValueError(f"c32_prologue: the fp4 write path's runs from XLA, got T={t}")
     if t > max_num_seqs * decode_rows or h * decode_rows > SMALL_ROWS:
         # The indexer's small class holds requests of <= 128 folded rows (q_len <= 32 at 4 heads): only then is
         # the static small-class path the served lax.cond's result.
@@ -95,9 +98,10 @@ def c32_prologue(seq_lens, block_tables, cu_q_lens, distribution, hadamard, *, n
     # write (msa_dcp.msa_write_dcp -> msa.write_fp4 -> write_fp4_runs)
     pages = msa_dcp.owner_pages(block_tables.reshape(max_num_seqs, -1), seq_id, pos, valid, block_size=block_size,
                                 rank=dr[0], dcp=dcp)
-    max_runs = msa_write.max_write_runs(t, max_num_seqs, block_size)
-    num_runs, *run_tables = msa_write.token_runs(pages, pos % block_size, kv_cache.shape[0], max_runs)
-    runs = (jnp.reshape(num_runs, (1,)).astype(I32), *run_tables)
+    # T % 16 != 0 (T8 / T24): the write is a 16-row-padded batch whose padding rows have page -1 (token_runs drops
+    # them; mkb.layer.padded_write_plan, as MODE=full's write): the same fp4 kernel at write_rows(T) rows, the same
+    # cache bytes. At T % 16 == 0 this is the served msa_write_dcp tables unchanged (no padding).
+    max_runs, runs, _, _ = padded_write_plan(pages, pos % block_size, kv_cache.shape[0], max_num_seqs, block_size)
 
     # split indexer (msa_dcp.split_candidates' chain, unscored)
     sp = msa_dcp.split_indexer_plan(t, h, index_cache, seq_lens, block_tables, cu_q_lens, distribution, rank=dr,

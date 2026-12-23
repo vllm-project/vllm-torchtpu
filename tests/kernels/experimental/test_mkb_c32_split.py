@@ -161,7 +161,8 @@ def _compare(want, got, keys=("cand", "attn", "xa", "kv_00", "idx_00", "sc"), xa
     return bad
 
 
-@pytest.mark.parametrize("t", [32, 48, 64, 128])
+# T8 / T24: the 16-row padded fp4 write (c32_prologue's padded run tables, layer.write_rows)
+@pytest.mark.parametrize("t", [32, 48, 64, 128, 8, 16, 24])
 def test_c32_split_layer_bitwise(served_interp, t):
     cfg, mesh, case, ops = _setup(t)
     want = _served(cfg, mesh, case, ops)
@@ -443,13 +444,14 @@ def test_c32_layer_op_mixed_step_falls_back_to_served(served_interp, monkeypatch
     assert np.any(_bits(mkb["cand"]) != _bits(want["cand"]))
 
 
-def test_c32_layer_op_decode_step_unchanged(served_interp):
+@pytest.mark.parametrize("t,max_tokens", [(64, 96), (8, 32), (24, 32)])
+def test_c32_layer_op_decode_step_unchanged(served_interp, t, max_tokens):
     """A pure decode step: small_ok is 1 on every rank and the layer op body equals the MKB layer call bit for bit
-    (xa and caches: the same c32_split_layer call)."""
-    t = 64
+    (xa and caches: the same c32_split_layer call). T8 / T24: the padded prologue (at MAX_TOKENS rows) cut to the
+    step's 16-row padded write tables."""
     cfg, mesh, case, ops = _setup(t)
     want = _mkb(cfg, mesh, case, ops)
-    got, ok = _op_body(cfg, mesh, case, ops, max_tokens=t + 32)
+    got, ok = _op_body(cfg, mesh, case, ops, max_tokens=max_tokens)
     assert (ok == 1).all(), ok
     for k in ("xa", "kv_00", "idx_00", "sc", "attn"):
         assert np.array_equal(_bits(want[k]), _bits(got[k])), k

@@ -202,13 +202,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     assert ep.hier is None or ar_tab is not None, "hier / RH AR needs ar_tab"
 
     # ---- stage parts: one set per static scale row ----
-    zt = jnp.zeros((t,), I32)
-    k0 = jnp.zeros((t, 1, d), BF16)
     axis = attn_stage.dcp_partner("x")
+    tw = c32_layer.write_rows(t)  # T8 / T24: a 16-row-padded write (the prologue's padded run tables)
     wps, fps = {}, {}
     for r0 in sorted(set(P.rows0)):
-        wps[r0] = msa_write.write_fp4_runs(kv1, idx1, sc1, r0, k0, k0, k0[:, 0], zt, zt, max_runs=plan.max_runs,
-                                           parts=True)
+        wps[r0] = c32_layer.write_parts(kv1, idx1, sc1, r0, tw, d, plan.max_runs)
         fps[r0] = msa_dcp_fused.fused_attend_and_merge(
             plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv1, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
             msa_fp4.with_row0(sc1, r0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
@@ -332,6 +330,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         res_b, qt_v = take(2)
         (q_v, k_v, v_v, iq_v, ik_v, gat_v, qrows_v, scores_v, cand_v, a2a_in, a2a_out, qrot_v, attn_v, xa_v,
          ow_v, os_v, stab_v, psem, gsend, grecv, asend, arecv, bar) = take(23)
+        wpad = take(3) if tw != t else None
         fbufs = take(len(fused_bufs)) if interpret else None
         (asem,) = take(1)
         if ka_pre:
@@ -448,8 +447,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                         gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
                 # 3. fp4 KV / index write (write-through)
                 sc.enter("mk_s03_write")
-                stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
-                          lead=tuple(runs_s))
+                stage.run(wp["kern"], [*c32_layer.pad_write_rows((k_v, v_v, ik_v), wpad, t), kv_r, idx_r, sc_r],
+                          [kv_r, idx_r, sc_r], wp["scratch"], lead=tuple(runs_s))
                 idx_ops = (work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab)
 
                 def gather_qrows():
@@ -672,6 +671,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         pltpu.SemaphoreType.DMA((3,)),
         *gpart.scratch, *apart.scratch,
         pltpu.SemaphoreType.REGULAR((4,)),                 # barrier rounds: gather, all-to-all, fused, Kernel A
+        *([pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []),  # the write's 16-row-padded k, v, ik
     ]
     skip = KA_BARRIER_SKIP if ka_barrier_skip is None else bool(ka_barrier_skip)
     # borrow: the routed stage's gathered-rows buffer (v5 x_all / the EP stream lhs, ep_layer x_buf) in the o_w buffer

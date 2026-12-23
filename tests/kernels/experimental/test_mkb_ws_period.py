@@ -36,6 +36,9 @@ class _InterpretPl:
 def served_interp(monkeypatch):
     if len(jax.devices()) < N:
         pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    # the TPU-semantic interpreter of this jax has no ref bitcast in load / store: test_mkb_ws_ka's patch
+    from tests.kernels.experimental.test_mkb_ws_ka import _bitcast_aware_interpreter
+    _bitcast_aware_interpreter(monkeypatch)
     monkeypatch.setattr(tar, "pl", _InterpretPl())
     tar._group_call.cache_clear()
     yield
@@ -52,7 +55,7 @@ def _run(case, mesh, pool):
     return dict(zip(outs, one(*pool.args(case))))
 
 
-@pytest.mark.parametrize("t,att_scoped", [(32, "0"), (32, "1")])
+@pytest.mark.parametrize("t,att_scoped", [(32, "0"), (32, "1"), (16, "0"), (8, "0"), (8, "1"), (24, "0")])
 def test_ws_period_matches_layer_chain(served_interp, monkeypatch, t, att_scoped):
     # reduced: H 1024, EP F 512 (the stream slots assume H == 2F), shared slice 128 (served H fills host RAM)
     # att_scoped: MKB_WS_ATT_SCOPED (the attention-only buffers in a per-layer scope): same bits as the layer chain
