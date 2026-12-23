@@ -648,9 +648,42 @@ def _ragged_paged_attention_kernel_loop(
             # Make sure the current bkv buffer is safe to overwrite.
             wait_update_kv_cache(bkv_sem_idx)
 
-            # Fetch effective kv from kv cache. To pipeline multiple DMA calls, we
-            # utilize static for loop instead of dynamic for loop.
-            for i in range(bkv_p):
+            if case == RpaCase.DECODE:
+                # Only the block's pages that hold keys, unrolled 8 at a time: full
+                # pages need no per-page size or index clamp; then the partial page
+                # (possibly empty).
+                n_full = bkv_sz_frm_cache // page_size
+
+                def fetch_page(i, sz):
+                    _async_copy(
+                        cache_hbm_ref.at[
+                            pl.ds(
+                                page_indices_ref[page_indices_offset + i] * page_size,
+                                sz,
+                            )
+                        ],
+                        vmem_ref.at[pl.ds(i * page_size, sz)],
+                        sem,
+                        wait=False,
+                    )
+
+                def full_page(i, carry):
+                    fetch_page(i, page_size)
+                    return carry
+
+                def full_pages(g, carry):
+                    for j in range(_DECODE_FETCH_UNROLL):
+                        fetch_page(g * _DECODE_FETCH_UNROLL + j, page_size)
+                    return carry
+
+                n_grp = n_full // _DECODE_FETCH_UNROLL
+                lax.fori_loop(0, n_grp, full_pages, 0)
+                lax.fori_loop(n_grp * _DECODE_FETCH_UNROLL, n_full, full_page, 0)
+                fetch_page(
+                    jnp.minimum(n_full, num_page_indices - 1 - page_indices_offset),
+                    bkv_sz_frm_cache - n_full * page_size,
+                )
+            for i in range(0 if case == RpaCase.DECODE else bkv_p):
                 # Ensure only effective kvs are copied.
                 sz = jnp.clip(kv_left_frm_cache - i * page_size, 0, page_size)
                 # If the page index is out of bound, we set page_idx to the last page.
@@ -1958,6 +1991,8 @@ _DECODE_NUM_BQ_BUFS = 3
 # With the ring, decode queries and outputs up to this size per call move as one
 # DMA each instead of one per row.
 _DECODE_MAX_BATCHED_QO_BYTES = 1024 * 1024
+# Decode page DMAs issued per trip of their fetch loop.
+_DECODE_FETCH_UNROLL = 8
 # Compute consecutive one-block decode rows two at a time (where the decode stage
 # allows it, see decode_row_pairs). The arithmetic is the same either way.
 _DECODE_ROW_PAIRS = True
