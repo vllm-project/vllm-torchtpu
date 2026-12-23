@@ -1193,10 +1193,13 @@ PRESUM_MAX_TOPK = 4
 
 def presum_supported(num_tokens, topk, e_total, capacity, hidden):
     """Whether pre-summed returns fit a step: the list's packing and length
-    bound (`PRESUM_MAX_STRIDE`, `PRESUM_MAX_TOPK`), and a bf16 wire staged
-    as word rows, which the kernel adds partner rows in."""
+    bound (`PRESUM_MAX_STRIDE`, `PRESUM_MAX_TOPK`), whole tokens in every
+    routing-block row (`_token_peers` shifts within a row; `routing_block` is
+    a power of two), and a bf16 wire staged as word rows, which the kernel
+    adds partner rows in."""
     return (
         topk <= PRESUM_MAX_TOPK
+        and MAX_ROUTING_BLOCK % topk == 0
         and out_word_rows(hidden, BF16) is not None
         and ragged_stride_bound(num_tokens, topk, e_total, capacity)
         <= PRESUM_MAX_STRIDE

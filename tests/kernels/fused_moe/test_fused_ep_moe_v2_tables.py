@@ -455,6 +455,15 @@ def _presum_oracle(ids, w, ep, g_local, t_local):
     return rows_by_dest.astype(np.int32), absorbed, absorber
 
 
+def test_presum_refuses_a_topk_that_splits_routing_rows():
+    """Pre-summing reads a token's picks along one routing-block row, so a
+    topk that does not divide the (power-of-two) block is refused."""
+    args = dict(num_tokens=8192, e_total=128 + 32, capacity=128, hidden=6144)
+    assert host.presum_supported(topk=4, **args)
+    assert host.presum_supported(topk=2, **args)
+    assert not host.presum_supported(topk=3, **args)
+
+
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
 def test_presum_plan_moves_absorbed_rows_behind_the_pushed_ones(skew):
     """Pre-summed returns: each (expert, dest) run holds its pushed rows in
