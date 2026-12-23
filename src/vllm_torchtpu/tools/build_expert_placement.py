@@ -13,9 +13,10 @@
 # limitations under the License.
 """Build a TPU_EXPERT_PLACEMENT table from routing counts.
 
-Its input is routing counts files ``DIR/routing-counts-*.npz``, each with
-``counts`` [layers, experts] (routes to each checkpoint expert) and ``layers``
-[layers] (each row's table layer index)::
+Its input is the files each DP engine and pipeline stage writes under
+``--additional-config '{"tpu_moe_routing_counts_dir": DIR}'``,
+``DIR/routing-counts-*.npz`` with ``counts`` [layers, experts] (routes to each
+checkpoint expert) and ``layers`` [layers] (each row's table layer index)::
 
     python -m vllm_torchtpu.tools.build_expert_placement DIR -o placement.json \\
         --ep-size 32
@@ -34,10 +35,16 @@ import numpy as np
 COUNTS_PREFIX = "routing-counts-"
 
 
+def save_counts(file, layers: np.ndarray, counts: np.ndarray) -> None:
+    """Write a routing counts file: each row's table layer index ``layers``
+    [layers] and its routes to each checkpoint expert ``counts`` [layers,
+    experts], nothing else."""
+    np.savez(file, counts=counts, layers=layers)
+
+
 def load_counts_file(file) -> tuple[np.ndarray, np.ndarray]:
-    """A routing counts file's ``layers`` [layers] (each row's table layer
-    index) and ``counts`` [layers, experts] (its routes to each checkpoint
-    expert)."""
+    """A routing counts file's ``layers`` [layers] and ``counts`` [layers,
+    experts] (see `save_counts`)."""
     with np.load(file) as data:
         return data["layers"], data["counts"]
 

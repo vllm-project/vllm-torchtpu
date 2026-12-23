@@ -425,8 +425,9 @@ def test_one_compiled_forward_reads_each_steps_padding_mask(monkeypatch):
         ),
         custom_routing_function=_top_logits,
         renormalize=False,
-        # Set by VllmMoERunner; moe_routing.route reads it.
+        # Set by VllmMoERunner; moe_routing.route reads them.
         capture_fn=None,
+        _tpu_routing_counts=None,
     )
     stock_method = _method(skip_padded_tokens=False)
     mask_method = _method(skip_padded_tokens=True)

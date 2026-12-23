@@ -1468,6 +1468,8 @@ class TestOnlineFp8Quantization:
         layer.moe_config.experts_per_token = 2
         layer.moe_config.moe_parallel_config.use_ep = False
         layer.renormalize = True
+        # Not counted (moe_routing_counts).
+        layer._tpu_routing_counts = None
 
         mock_routing = MagicMock(
             return_value=(torch.ones(4, 2), torch.zeros(4, 2, dtype=torch.int32))

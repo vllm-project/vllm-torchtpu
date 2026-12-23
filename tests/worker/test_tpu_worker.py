@@ -1344,6 +1344,31 @@ def test_shutdown_stops_the_routed_experts_connector():
     capture.close.assert_called_once_with()
 
 
+def test_shutdown_writes_the_routing_counts_even_when_that_fails(monkeypatch):
+    """Shutdown rewrites the routing counts file with the routes since its
+    last rewrite, after closing routed-experts capture; the base shutdown
+    still runs when that write raises."""
+    from vllm.v1.worker.worker_base import WorkerBase
+
+    events = []
+
+    def write(final=False):
+        events.append(("write", final))
+        raise RuntimeError("device lost")
+
+    monkeypatch.setattr(tpu_worker.moe_routing_counts, "write", write)
+    runner = SimpleNamespace(close_routed_experts=lambda: events.append("close"))
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, runner)
+    with (
+        patch.object(WorkerBase, "shutdown", side_effect=lambda: events.append("base")),
+        pytest.raises(RuntimeError, match="device lost"),
+    ):
+        worker.shutdown()
+
+    assert events == ["close", ("write", True), "base"]
+
+
 def test_determine_available_memory_profiles_an_unpinned_kv_cache(monkeypatch):
     worker = _ep_dp_worker(
         monkeypatch, dp_size=1, expert_parallel=False, local=utils.GBYTES, peer=0
@@ -1628,6 +1653,76 @@ def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
     ):
         TPUWorker.compile_or_warm_up_model(worker)
     assert events == (["capture", ("done", runner)] if with_megakernel else ["capture"])
+
+
+def test_warmup_starts_the_routing_counts_file_after_capture_model(monkeypatch):
+    """The routing counts file starts after warm-up, so it leaves out the
+    routes of the warm-up forwards."""
+    events = []
+    monkeypatch.setattr(
+        tpu_worker.moe_routing_counts,
+        "start_writing",
+        lambda: events.append("start counts"),
+    )
+    worker = _warmup_worker(capture_model=lambda: events.append("capture"))
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    assert events == ["capture", "start counts"]
+
+
+def test_pipeline_chunk_profile_is_left_out_of_the_routing_counts(monkeypatch):
+    """The engine core profiles pipeline chunks after warm-up, once the
+    routing counts file has started; the routes of the profile's forwards are
+    left out of it."""
+    events = []
+    monkeypatch.setattr(
+        tpu_worker.moe_routing_counts,
+        "leave_out_counted",
+        lambda: events.append("leave out"),
+    )
+    report = {"granularity": 256}
+
+    def profile():
+        events.append("profile")
+        return report
+
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, SimpleNamespace(profile_pipeline_chunks=profile))
+    assert worker.profile_pipeline_chunks() is report
+    assert events == ["profile", "leave out"]
+
+
+@pytest.mark.parametrize("read_fails", [False, True])
+def test_failed_pipeline_chunk_profile_is_left_out_of_the_routing_counts(
+    monkeypatch, read_fails
+):
+    """A pipeline chunk profile that raises after some forwards still leaves
+    their routes out of the routing counts file; the profile's error
+    propagates, also when reading the counts raises."""
+    events = []
+
+    def leave_out_counted():
+        events.append("leave out")
+        if read_fails:
+            raise RuntimeError("device lost")
+
+    monkeypatch.setattr(
+        tpu_worker.moe_routing_counts, "leave_out_counted", leave_out_counted
+    )
+
+    def profile():
+        events.append("profile")
+        raise ValueError("bucket does not fit")
+
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, SimpleNamespace(profile_pipeline_chunks=profile))
+    with pytest.raises(ValueError, match="bucket does not fit"):
+        worker.profile_pipeline_chunks()
+    assert events == ["profile", "leave out"]
 
 
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
