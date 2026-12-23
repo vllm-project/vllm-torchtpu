@@ -217,7 +217,8 @@ def test_launch_does_not_relaunch_while_a_chip_stays_held(monkeypatch, tmp_path)
 def test_tpu_device_holders_names_each_holder_once(monkeypatch):
     """One line per holding process, pytest itself included and marked as
     such."""
-    me, other = os.getpid(), 4242
+    me = os.getpid()
+    other = me + 1
     monkeypatch.setattr(
         tpu_test_utils,
         "tpu_device_owners",
