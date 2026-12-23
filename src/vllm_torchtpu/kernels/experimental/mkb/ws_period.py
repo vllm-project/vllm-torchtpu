@@ -143,6 +143,22 @@ def _onebar_on(spec, t):
     return int(t) in {int(x) for x in spec.split("+") if x}
 
 
+def idx_flat_chunks(spec, t, group) -> int:
+    """MKB_WS_IDX_FLAT ("" / "0": off; "1": every T; or a "+" list of T or T:K): chunks per loop step of the flat
+    indexer walk (indexer_loop.block_scores_flat_body) at bucket `t`, 0 when off. K defaults to the plan's group
+    width / 32 (`group` pages per work item): the page ring keeps the per-item loop's VMEM."""
+    spec = spec.strip()
+    if spec in ("", "0"):
+        return 0
+    if spec == "1":
+        return group // indexer_loop.FLAT_CHUNK
+    for item in filter(None, spec.split("+")):
+        bucket, _, k = item.partition(":")
+        if int(bucket) == int(t):
+            return int(k) if k else group // indexer_loop.FLAT_CHUNK
+    return 0
+
+
 def valid_mask_on() -> bool:
     """TPU_MKB_WS_VALID_MASK=1: Kernel A's row mask is the step's real rows (msa.token_positions' valid: row <
     cu_q_lens[-1]), so padding rows get zero router weights (and, with the EP tail's skip_padded, no expert slot);
@@ -211,9 +227,18 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                                          local_blocks=1, dcp=g.dcp * lanes,
                                          depth=c32_layer.envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS,
                                          sentinel=True, scores_in_vmem=nrows % msa_dcp._SLOT_ROWS == 0)
-    idx_scratch, idx_scr_bytes = indexer_loop.scratch_shapes(
-        idx1.shape, idx1.dtype, plan.itable.shape, plan.itable.dtype, block_q=plan.block_q,
-        pages_per_step=plan.pages_per_step, slots=plan.slots)
+    idx_flat = idx_flat_chunks(os.environ.get("MKB_WS_IDX_FLAT", ""), t, plan.pages_per_step)
+    if idx_flat:
+        opts = plan.v3_kwargs()
+        if not indexer_loop.flat_supported(opts, idx1.shape, idx1.dtype, plan.block_q, plan.pages_per_step):
+            raise NotImplementedError(f"MKB_WS_IDX_FLAT: the plan's decode tiles are not the flat walk's ({opts})")
+        idx_scratch, idx_scr_bytes = indexer_loop.flat_scratch_shapes(
+            idx1.shape, idx1.dtype, plan.itable.shape, plan.itable.dtype, block_q=plan.block_q, chunks=idx_flat,
+            slots=plan.slots)
+    else:
+        idx_scratch, idx_scr_bytes = indexer_loop.scratch_shapes(
+            idx1.shape, idx1.dtype, plan.itable.shape, plan.itable.dtype, block_q=plan.block_q,
+            pages_per_step=plan.pages_per_step, slots=plan.slots)
     idx_out = pltpu.VMEM((plan.max_tiles * plan.block_q, plan.width), F32)
     gpart = tar.group_parts(g.n, g.dcp, True, interpret)
     apart = tar.group_parts(g.n, g.dcp, False, interpret)
@@ -266,6 +291,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # WS_IDX_EARLY=1: the indexer prologue split around steps 4 / 5 (its table-run copies under the q gather finish,
     # its first page groups under the q rows), steps 4-7 in one scope (the indexer's: same peak). Same bits.
     idx_early = os.environ.get("WS_IDX_EARLY", "1") == "1"  # default on (62 A/B: -0.6..-1.0 us/layer, bitwise)
+    if idx_flat:
+        idx_prologue = functools.partial(indexer_loop.block_scores_flat_prologue, block_q=plan.block_q,
+                                         group=plan.pages_per_step)
+    else:
+        idx_prologue = functools.partial(indexer_loop.block_scores_prologue, block_q=plan.block_q, **v3)
     stk_of = {**ep_ops, **nxt_ops}
     assert not ka_pre or not any(hbm_kind[i] for i, _ in KA_PRE), "WS_KA_PRE: an operand Kernel A takes from HBM"
 
@@ -432,7 +462,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                     sc.enter("mk_s04_gather_finish")
                     gpart.finish(me_s, gat_v, grecv, gsends)
                     if idx_early:  # the indexer prologue's page groups (after the index write), under the q rows
-                        indexer_loop.block_scores_prologue("b", *idx_ops, *idx_bufs, block_q=plan.block_q, **v3)
+                        idx_prologue("b", *idx_ops, *idx_bufs)
                     # 5. indexer q rows
                     sc.enter("mk_s05_qrows")
                     rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
@@ -446,11 +476,15 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                     if idx_early:  # WS_IDX_EARLY: steps 4 / 5 inside the indexer's scope, its table runs under them
                         idx_bufs[:] = [out_v, *scr]
                         sc.enter("mk_s03b_idx_runs")
-                        indexer_loop.block_scores_prologue("a", *idx_ops, out_v, *scr, block_q=plan.block_q, **v3)
+                        idx_prologue("a", *idx_ops, out_v, *scr)
                         gather_qrows()
                         sc.enter("mk_s06_indexer")
-                    indexer_loop.block_scores_loop_body(*idx_ops, out_v, *scr, block_q=plan.block_q,
-                                                        prologue=not idx_early, **v3)
+                    if idx_flat:
+                        indexer_loop.block_scores_flat_body(*idx_ops, out_v, *scr, block_q=plan.block_q,
+                                                            group=plan.pages_per_step, prologue=not idx_early)
+                    else:
+                        indexer_loop.block_scores_loop_body(*idx_ops, out_v, *scr, block_q=plan.block_q,
+                                                            prologue=not idx_early, **v3)
 
                     def row(i, carry):
                         sc_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]

@@ -136,3 +136,37 @@ def test_split_plan_drives_loop(c32_env, T):
         np.testing.assert_array_equal(g, w)
         live += w.size
     assert live > 0
+
+
+# Flat walk (indexer_loop.block_scores_flat_*): per decode opt group width, chunks per loop step.
+FLAT_CASES = [("pages256", 8), ("pages256", 6), ("pages128", 4), ("pages128", 2)]
+
+
+@pytest.mark.parametrize("T", [32, 64])
+@pytest.mark.parametrize("pages,chunks", FLAT_CASES)
+def test_flat_walk_matches_loop_bitwise(c32_env, monkeypatch, T, pages, chunks):
+    """The flat walk writes the loop body's scores on every real token's live pages, bit for bit (contexts with
+    1- and 2-group requests, tail chunks of 1..32 live pages, and steps whose last slots run past the last chunk)."""
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", C32_INDEXER_ENV["TPU_MINIMAX_M3_INDEXER_DECODE_OPT"]
+                       .replace("pages256", pages))
+    iq, idx, sc, (sl, tb, cu, dist), _ = _step(T)
+    sp = msa_dcp.split_indexer_plan(T, HEADS, idx, sl, tb, cu, dist, scale_cache=sc, **SPLIT_KW)
+    ip = sp.plan
+    assert ip.pages_per_step == int(pages[5:])
+    folded, _ = msa.fold_index_heads(msa_fp4.rotate_queries(iq), sp.lens, cu)
+    q_rows = jnp.pad(folded.astype(jnp.float32), ((0, ip.q_pad), (0, 0)))
+    common = dict(max_tiles=ip.max_tiles, pages_per_seq=ip.pages_per_seq, block_q=ip.block_q,
+                  pages_per_step=ip.pages_per_step, slots=ip.slots, interpret=True)
+    ops = (ip.work, ip.tile_info, ip.seq_pages, ip.nwork, q_rows, idx, ip.table)
+    want = np.asarray(indexer_loop.block_scores_loop_call(*ops, **common, **ip.v3_kwargs()))
+    got = np.asarray(indexer_loop.block_scores_flat_call(*ops, **common, chunks=chunks))
+    cols = np.asarray(sp.col_rows).reshape(HEADS, T)
+    lens, cu_ = np.asarray(sp.lens), np.asarray(cu)
+    live = 0
+    for r in range(len(CASES[T][0])):
+        pages_r = -(-int(lens[r]) // PAGE)
+        rows = cols[:, cu_[r] : cu_[r + 1]].reshape(-1)
+        assert np.isfinite(want[rows, :pages_r]).all()
+        np.testing.assert_array_equal(got[rows, :pages_r], want[rows, :pages_r])
+        live += rows.size * pages_r
+    assert live > 0
