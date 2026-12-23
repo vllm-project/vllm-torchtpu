@@ -2005,6 +2005,13 @@ _DECODE_FETCH_UNROLL = 8
 # Compute consecutive one-block decode rows two at a time (where the decode stage
 # allows it, see decode_row_pairs). The arithmetic is the same either way.
 _DECODE_ROW_PAIRS = True
+# A call whose queries and new KV rows take at most this many bytes (every decode
+# bucket) reserves only its scratch plus _SMALL_CALL_VMEM_HEADROOM_BYTES (Mosaic's
+# temporaries and spills) instead of all of VMEM: XLA keeps a call's VMEM limit
+# reserved across it, so at the default nothing stays resident across an
+# attention layer. Larger calls keep the default.
+_SMALL_CALL_MAX_BYTES = 1024 * 1024
+_SMALL_CALL_VMEM_HEADROOM_BYTES = 16 * 1024 * 1024
 
 
 def get_default_block_sizes(
@@ -2234,6 +2241,12 @@ def ragged_paged_attention(
 
     actual_num_q_heads_per_kv_head = actual_num_q_heads // actual_num_kv_heads
     q, kv = prepare_inputs(q, k, v, fuse_non_tiling_axis_swap=False)
+    # Measured on v7 only (decode compute blocks of up to 8192 tokens there).
+    small_call = (
+        tpu_version >= 7
+        and q.size * q.dtype.itemsize + kv.size * kv.dtype.itemsize
+        <= _SMALL_CALL_MAX_BYTES
+    )
     (
         _,
         max_num_tokens,
@@ -2354,6 +2367,16 @@ def ragged_paged_attention(
         if decode_row_pairs:
             # (kt_scratch) A decode block's K transposed.
             scratch_shapes.append(pltpu.VMEM((head_dim, bkv_csz), kv_cache.dtype))
+        call_vmem_limit_bytes = vmem_limit_bytes
+        if small_call:
+            scratch_vmem_bytes = sum(
+                math.prod(buf.shape) * jnp.dtype(buf.dtype).itemsize
+                for buf in scratch_shapes
+                if getattr(buf, "memory_space", None) == pltpu.VMEM
+            )
+            call_vmem_limit_bytes = min(
+                vmem_limit_bytes, scratch_vmem_bytes + _SMALL_CALL_VMEM_HEADROOM_BYTES
+            )
 
         scalar_prefetches = (
             kv_lens,
@@ -2401,7 +2424,7 @@ def ragged_paged_attention(
                 # TODO: since each sequence depends on the previous
                 # one, we need some extra work to support Megacore mode.
                 dimension_semantics=("arbitrary",),
-                vmem_limit_bytes=vmem_limit_bytes,
+                vmem_limit_bytes=call_vmem_limit_bytes,
                 # Paged attention invokes multiple small DMAs for each pages
                 # instead of a single large DMA. Therefore, the overhead of bounds
                 # checking becomes too significant so we disable it.
