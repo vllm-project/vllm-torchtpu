@@ -68,6 +68,18 @@ warmest-first admission, each step this scheduler:
   fits when ``VLLM_TPU_PREFILL_TPOT_FIT_HORIZON`` times its extra time over a
   decode step is within the slack, so above 1 one step spends only that
   fraction of the smallest slack.
+* with ``VLLM_TPU_PREFILL_SHORT_MAX_WAIT_S`` = W > 0, a waiting prompt not
+  started yet whose uncached tokens fit the largest bin above and that
+  arrived more than W seconds ago is overdue. When the waiting window's first
+  admissible prompt (in the order above) is overdue, a step that the cadence,
+  coalescing, the spacing debt or the TPOT hold would make decode-only, or
+  that the hold prices below the largest bin, prefills instead the overdue
+  prompts at the head of the window, whole, up to the largest bin's tokens,
+  and nothing else (this takes precedence over the long-output and tail
+  exemptions below). An overdue prompt behind a fresh one waits for its turn,
+  so the hold yields only to the prompt the scheduler would admit next and
+  does not let short prompts jump the shortest-first order; long prompts'
+  chunks stay held.
 * with ``VLLM_TPU_PREFILL_SRPT`` set, ranks the waiting window, the running
   prefill chunks and the reserve above by one aged shortest-remaining key:
   uncached prompt tokens left minus ``VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S``
@@ -347,6 +359,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.hold_horizon = envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON
         self.max_wait_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S
         self.hold_min_decoders = envs.VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS
+        self.short_max_wait_s = envs.VLLM_TPU_PREFILL_SHORT_MAX_WAIT_S
+        # Overdue short prompts this step prefills through a hold (None: not
+        # such a step), and how many steps did.
+        self._overdue: set[str] | None = None
+        self._overdue_steps = 0
         self.srpt_aging = envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S
         self.lof = envs.VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT
         self.lof_exempt = envs.VLLM_TPU_PREFILL_LOF_EXEMPT_MIN_OUTPUT
@@ -625,7 +642,12 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         ready = super()._handle_blocked_waiting_request(request)
-        if not ready or self.tail_p <= 0 or not self._in_schedule:
+        if not ready or not self._in_schedule:
+            return ready
+        if self._overdue is not None:
+            # Overdue step: other waiting prompts are skipped, not a stop.
+            return request.request_id in self._overdue
+        if self.tail_p <= 0:
             return ready
         if self._tail_exempt is not None:
             # Hold step: only the exempt prompts prefill.
@@ -715,13 +737,29 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         ):
             spacing = True
         self._fit_cap = None
+        self._overdue = None
         defer_debt = spacing or throttle_prefills
-        if self.tpot_target_s > 0 and self._hold_for_tpot(decoders, queue):
+        # Prefill tokens a priced TPOT hold lets through (0: none or no hold).
+        fit = 0
+        held = self.tpot_target_s > 0 and self._hold_for_tpot(decoders, queue)
+        if held:
             fit = self._fit_tokens() if self.priced and not defer_debt else 0
-            if fit:
-                self._fit_cap, self._fit_used = fit, 0
-                self._fit_steps += 1
             spacing = not fit
+        if (
+            self.short_max_wait_s > 0
+            and (spacing or (held and fit < self.fit_bins[-1]))
+            and not throttle_prefills
+        ):
+            overdue = self._overdue_head(queue)
+            if overdue:
+                self._overdue = overdue
+                fit = self.fit_bins[-1]
+                self._overdue_steps += 1
+                spacing = False
+        if fit:
+            self._fit_cap, self._fit_used = fit, 0
+            if self._overdue is None:
+                self._fit_steps += 1
         prefilling = [r for r in self.running if r.is_prefill_chunk]
         self._exempt_only = (
             spacing
@@ -794,6 +832,29 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             self._held_since = None
             hold = False
         return hold
+
+    def _overdue_head(self, queue: RequestQueue | None) -> set[str]:
+        """Ids of the run of overdue prompts at the head of the window's
+        admissible prompts: not started yet, uncached tokens within the
+        largest priced bin, arrived more than ``short_max_wait_s`` ago."""
+        now = time.time()
+        overdue = set()
+        for r in islice(queue or (), self.WINDOW):
+            if (
+                self._is_blocked_waiting_status(r.status)
+                or (self._sib_hold and self._sib_max_s > 0 and self._sibling_held(r))
+                or (self.tail_p > 0 and self._tail_deferred(r))
+            ):
+                continue
+            if (
+                r.num_computed_tokens
+                or r.num_output_tokens
+                or now - r.arrival_time <= self.short_max_wait_s
+                or r.num_tokens - self._prefix_warmth(r) > self.fit_bins[-1]
+            ):
+                break
+            overdue.add(r.request_id)
+        return overdue
 
     def _waited_too_long(self, queue: RequestQueue | None) -> bool:
         """Whether a request still waiting for its first token, with a prefill
@@ -998,6 +1059,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         num_new_tokens = super()._reserve_prefill_lookahead(
             request, num_computed_tokens, num_new_tokens
         )
+        if running and self._overdue is not None and request.is_prefill_chunk:
+            # Overdue step: running chunks wait (waiting prompts other than
+            # the overdue ones are skipped in _handle_blocked_waiting_request).
+            num_new_tokens = 0
         if (
             self._in_schedule
             and self._exempt_only
@@ -1102,6 +1167,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 {k: round(v, 4) for k, v in self._step_s.items()},
                 {k: round(v, 4) for k, v in self._bin_s.items()},
             )
+            if self.short_max_wait_s > 0:
+                logger.info(
+                    "PrefillSpacingScheduler: short_overdue=%d", self._overdue_steps
+                )
             if self.tail_p > 0:
                 logger.info(
                     "PrefillSpacingScheduler tail: crit_steps=%d guard_skips=%d "

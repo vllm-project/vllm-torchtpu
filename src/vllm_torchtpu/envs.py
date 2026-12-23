@@ -446,6 +446,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS: int = 0
     VLLM_TPU_PREFILL_TPOT_LATE_S: float = 0.0
     VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS: int = 0
+    VLLM_TPU_PREFILL_SHORT_MAX_WAIT_S: float = 0.0
     VLLM_TPU_PREFILL_SRPT: bool = False
     VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S: float = 256.0
     VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT: float = 0.0
@@ -3281,6 +3282,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # remaining prefills of up to this many tokens in total. 0: decode-only.
     "VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS": env_nonnegative_int(
         "VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS", 0
+    ),
+    # PrefillSpacingScheduler: a waiting prompt not started yet whose uncached
+    # tokens fit the largest priced bin (VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS,
+    # which sets the threshold and the step's token cap even with the TPOT hold
+    # off) and that arrived more than this many seconds ago is overdue. When it
+    # heads the waiting window's admission order, a step the cadence,
+    # coalescing, spacing debt or TPOT hold would make decode-only (or price
+    # below the largest bin) prefills it, whole, with any overdue prompts right
+    # behind it, and nothing else. Bounds how long holds delay the next short
+    # prompt's first token. 0 (default): off.
+    "VLLM_TPU_PREFILL_SHORT_MAX_WAIT_S": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_SHORT_MAX_WAIT_S", 0.0
     ),
     # PrefillSpacingScheduler: order the waiting window and the running prefill
     # chunks by one aged shortest-remaining key, uncached prompt tokens left
