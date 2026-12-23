@@ -2379,6 +2379,28 @@ def test_register_tpu_kv_connectors_registers_extra_specs_idempotently(
     assert collision_name not in connector_names.extra_tpu_kv_connector_specs()
     _register_tpu_kv_connectors()
 
+    # Rolling back a collision on an existing module_path=None entry restores
+    # the previous entry instead of deleting it.
+    connector_names.register_supported_tpu_kv_connector(collision_name, "ArchA")
+    with pytest.raises(ValueError, match="already registered"):
+        connector_names.register_supported_tpu_kv_connector(
+            collision_name,
+            "ArchB",
+            module_path=__name__,
+        )
+    assert connector_names._EXTRA_TPU_KV_CONNECTORS[collision_name] == (
+        None,
+        frozenset({"ArchA"}),
+    )
+    assert connector_names.is_extra_tpu_kv_connector_supported(
+        collision_name, ["ArchA"]
+    )
+    assert not connector_names.is_extra_tpu_kv_connector_supported(
+        collision_name, ["ArchB"]
+    )
+    assert collision_name not in connector_names.extra_tpu_kv_connector_specs()
+    _register_tpu_kv_connectors()
+
 
 def _device_left_unset():
     """Stop ``DeviceConfig`` building ``torch.device("tpu")`` off a TPU."""
