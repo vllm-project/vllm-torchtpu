@@ -76,6 +76,28 @@ def test_to_numpy_keeps_the_bytes(dtype: torch.dtype) -> None:
     assert array.tobytes() == t.contiguous().view(torch.uint8).numpy().tobytes()
 
 
+def test_fp4_dtype_lowering_and_checkpoint_unpack() -> None:
+    fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+    if fp4_dtype is None:
+        pytest.skip("torch.float4_e2m1fn_x2 unavailable")
+    assert tpu_lowering.dtype_name(fp4_dtype) == "f4E2M1FN"
+    assert tpu_lowering.torch_dtype("f4E2M1FN") == fp4_dtype
+    assert tpu_lowering.logical_shape_for_dtype((2, 4), fp4_dtype) == (2, 8)
+    assert tpu_lowering.placeholder_shape_for_dtype((2, 8), "f4E2M1FN") == [2, 4]
+
+    # Low nibble 0x2 (1.0), high nibble 0x4 (2.0); low 0x0 (0.0), high 0x6 (4.0)
+    raw = torch.tensor([[0x42, 0x60]], dtype=torch.uint8).view(fp4_dtype)
+    array = checkpoint.to_numpy(raw)
+    assert array.shape == (1, 4)
+    assert array.dtype.name == "float4_e2m1fn"
+    assert array.astype(np.float32).tolist() == [[1.0, 2.0, 0.0, 4.0]]
+
+    # checkpoint_shards matches logical shard shape
+    inputs = [_spec("w", [2, 4], "f4E2M1FN", ["model", None])]
+    [shard] = checkpoint.checkpoint_shards(inputs, {"w": raw}, _TP2)
+    assert shard.shape == (1, 4)
+
+
 def test_checkpoint_shards_reshapes_per_device_constants() -> None:
     inputs = [
         _spec("w", [8, 6], "bf16", ["model", None]),

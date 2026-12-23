@@ -68,6 +68,11 @@ _DTYPE_SPECS: tuple[_DtypeSpec, ...] = (
         getattr(torch, "float8_e5m2fnuz", None),
         "float8_e5m2fnuz",
     ),
+    _DtypeSpec(
+        "f4E2M1FN",
+        getattr(torch, "float4_e2m1fn_x2", None),
+        "float4_e2m1fn_x2",
+    ),
 )
 
 _BY_NAME: dict[str, _DtypeSpec] = {}
@@ -77,6 +82,33 @@ for _spec in _DTYPE_SPECS:
     _BY_NAME[_spec.torch_name] = _spec
     _BY_NAME[f"torch.{_spec.torch_name}"] = _spec
 _BY_NAME["u8"] = _BY_NAME["ui8"]
+_BY_NAME["float4_e2m1fn"] = _BY_NAME["f4E2M1FN"]
+
+
+def logical_shape_for_dtype(shape: Sequence[int], dt: Any) -> tuple[int, ...]:
+    """StableHLO logical shape for a PyTorch tensor of `shape` and `dt`.
+
+    `torch.float4_e2m1fn_x2` packs two `f4E2M1FN` elements per byte along the
+    last dimension, while StableHLO MLIR (`tensor<...xf4E2M1FN>`) and Orbax
+    checkpoints use the unpacked logical shape.
+    """
+    dims = tuple(int(d) for d in shape)
+    fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+    if fp4_dtype is not None and dt == fp4_dtype and dims:
+        return (*dims[:-1], dims[-1] * 2)
+    return dims
+
+
+def placeholder_shape_for_dtype(shape: Sequence[int], dt: Any) -> list[int]:
+    """PyTorch placeholder shape corresponding to StableHLO logical `shape`."""
+    dims = [int(d) for d in shape]
+    if dtype_name(dt) == "f4E2M1FN" and dims:
+        if dims[-1] % 2 != 0:
+            raise ValueError(
+                f"f4E2M1FN tensor last dimension must be even, got shape {dims}"
+            )
+        return [*dims[:-1], dims[-1] // 2]
+    return dims
 
 
 def dtype_spec(dt: Any) -> _DtypeSpec:
@@ -274,7 +306,7 @@ def lower_torch_callable_to_mlir(
     ):
         arg_tensors = [
             tpu_torch_compile.placeholder(
-                [int(d) for d in s.shape],
+                placeholder_shape_for_dtype(s.shape, s.dtype),
                 torch_dtype(s.dtype),
                 False,
             )

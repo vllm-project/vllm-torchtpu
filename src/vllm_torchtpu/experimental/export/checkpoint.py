@@ -132,8 +132,9 @@ def host_tensors(model: Any) -> dict[str, Any]:
 
 
 def to_numpy(tensor: Any) -> Any:
-    """A CPU numpy view of `tensor`, with `ml_dtypes` types for bf16 and FP8."""
+    """A CPU numpy view of `tensor`, with `ml_dtypes` types for bf16, FP8 and FP4."""
     import ml_dtypes  # pyrefly: ignore[missing-import]
+    import numpy as np
     import torch
 
     views = {
@@ -142,6 +143,12 @@ def to_numpy(tensor: Any) -> Any:
         torch.float8_e5m2: (torch.uint8, ml_dtypes.float8_e5m2),
     }
     t = tensor.detach().cpu().contiguous()
+    fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+    if fp4_dtype is not None and t.dtype == fp4_dtype:
+        u8 = t.view(torch.uint8).numpy()
+        lo = (u8 & 0x0F).view(ml_dtypes.float4_e2m1fn)
+        hi = ((u8 >> 4) & 0x0F).view(ml_dtypes.float4_e2m1fn)
+        return np.stack([lo, hi], axis=-1).reshape(*u8.shape[:-1], u8.shape[-1] * 2)
     if t.dtype in views:
         int_dtype, np_dtype = views[t.dtype]
         return t.view(int_dtype).numpy().view(np_dtype)
