@@ -172,6 +172,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_WORKER_CPU_CORES",
     # How the host calls cached compiled regions (compilation/direct_call.py).
     "VLLM_TPU_DIRECT_COMPILED_CALLS",
+    # Selects the packed verify-step program over the separate ones; each
+    # program keeps its own graph (TPUModelRunner._upload_packed_spec_decode_step).
+    "VLLM_TPU_PACKED_STEP_INPUTS",
     # Host threads copying Engram rows out of the Host-DRAM tables.
     "TPU_DEEPSEEK_V41_ENGRAM_GATHER_THREADS",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup

@@ -125,6 +125,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
 from vllm_torchtpu.layers.core.sequence_layout import (
     AllSequenceLayoutPlanner,
     SequenceLayoutKind,
+    SequenceLayoutPlan,
     create_sequence_layout_planner,
 )
 from vllm_torchtpu.logger import init_logger
@@ -155,7 +156,10 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     SpecLogprobsChunk,
+    build_spec_decode_step_inputs,
+    spec_decode_step_layout,
     split_valid_token_ids,
+    substitute_placeholder_tokens_,
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
@@ -333,6 +337,25 @@ def _previous_step_rows(
     )
 
 
+def _padded_substitution_indices(
+    num_slots: int, cur_input_indices: np.ndarray, pre_next_tokens_indices: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """`_substitute_placeholder_token`'s index operands for `num_slots` slots:
+    the real destinations then every other slot ascending, and the real
+    sources then -1 for each of those other slots."""
+    missing_mask = np.ones(num_slots, dtype=bool)
+    missing_mask[cur_input_indices] = False
+    missing_values = np.flatnonzero(missing_mask).astype(np.int32)
+    padded_cur = np.concatenate((cur_input_indices, missing_values))
+    padded_pre = np.pad(
+        pre_next_tokens_indices,
+        (0, num_slots - len(cur_input_indices)),
+        mode="constant",
+        constant_values=-1,
+    )
+    return padded_cur, padded_pre
+
+
 @tpu_compile
 def _substitute_placeholder_token(
     input_ids: torch.Tensor,
@@ -360,20 +383,12 @@ def _substitute_placeholder_token(
     Return:
         input_ids with real placeholders replaced; padding slots untouched.
     """
-    assert (
-        input_ids.shape[0]
-        == token_in_tpu_cur_input_indices.shape[0]
-        == token_in_tpu_pre_next_tokens_indices.shape[0]
+    return substitute_placeholder_tokens_(
+        input_ids,
+        token_in_tpu_cur_input_indices,
+        token_in_tpu_pre_next_tokens_indices,
+        next_tokens,
     )
-    mask = token_in_tpu_pre_next_tokens_indices > -1
-    # clamp_min(0) gives a safe in-range gather index for the -1 sentinel
-    # slots; their gathered values are discarded by `mask` in `where`.
-    safe_idx = torch.clamp_min(token_in_tpu_pre_next_tokens_indices, 0)
-    new_token_values = next_tokens[safe_idx].to(input_ids.dtype)
-    original_values = input_ids[token_in_tpu_cur_input_indices]
-    update_values = torch.where(mask, new_token_values, original_values)
-    input_ids.scatter_(0, token_in_tpu_cur_input_indices, update_values)
-    return input_ids
 
 
 logger = init_logger(__name__)
@@ -855,6 +870,7 @@ class TPUModelRunner(GPUModelRunner):
         self._fast_token_substitution: bool = bool(
             envs.VLLM_TPU_FAST_TOKEN_SUBSTITUTION
         )
+        self._packed_step_inputs: bool = bool(envs.VLLM_TPU_PACKED_STEP_INPUTS)
         # Sync max_num_blocks_per_req with the underlying GPUInputBatch's
         # block_table capacity if already created during super().__init__().
         # This ensures that calculations derived from max_num_blocks_per_req
@@ -2421,21 +2437,14 @@ class TPUModelRunner(GPUModelRunner):
                 cur_input_indices = self._cached_cur_input_indices
                 pre_next_tokens_indices = self._cached_pre_next_tokens_indices
             else:
-                idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-                _missing_mask = np.ones(len(input_ids), dtype=bool)
-                _missing_mask[token_in_tpu_cur_input_indices] = False
-                missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-                padded_token_in_tpu_cur_input_indices = np.concatenate(
-                    (token_in_tpu_cur_input_indices, missing_values)
-                )
-
-                padded_token_in_tpu_pre_next_tokens_indices = np.pad(
+                (
+                    padded_token_in_tpu_cur_input_indices,
+                    padded_token_in_tpu_pre_next_tokens_indices,
+                ) = _padded_substitution_indices(
+                    len(input_ids),
+                    token_in_tpu_cur_input_indices,
                     token_in_tpu_pre_next_tokens_indices,
-                    (0, idx_pad_len),
-                    mode="constant",
-                    constant_values=-1,
                 )
-
                 cur_input_indices = torch.from_numpy(
                     padded_token_in_tpu_cur_input_indices
                 ).to(self.device, non_blocking=True)
@@ -2446,21 +2455,14 @@ class TPUModelRunner(GPUModelRunner):
                 self._cached_cur_input_indices = cur_input_indices
                 self._cached_pre_next_tokens_indices = pre_next_tokens_indices
         else:
-            idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-            _missing_mask = np.ones(len(input_ids), dtype=bool)
-            _missing_mask[token_in_tpu_cur_input_indices] = False
-            missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-            padded_token_in_tpu_cur_input_indices = np.concatenate(
-                (token_in_tpu_cur_input_indices, missing_values)
-            )
-
-            padded_token_in_tpu_pre_next_tokens_indices = np.pad(
+            (
+                padded_token_in_tpu_cur_input_indices,
+                padded_token_in_tpu_pre_next_tokens_indices,
+            ) = _padded_substitution_indices(
+                len(input_ids),
+                token_in_tpu_cur_input_indices,
                 token_in_tpu_pre_next_tokens_indices,
-                (0, idx_pad_len),
-                mode="constant",
-                constant_values=-1,
             )
-
             cur_input_indices = torch.from_numpy(
                 padded_token_in_tpu_cur_input_indices
             ).to(self.device, non_blocking=True)
@@ -2474,6 +2476,94 @@ class TPUModelRunner(GPUModelRunner):
             pre_next_tokens_indices,
             self._pre_async_results.next_tokens_tpu,
         )
+
+    def _upload_packed_spec_decode_step(
+        self,
+        layout_plan: SequenceLayoutPlan,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+        cur_input_indices: np.ndarray,
+        pre_next_tokens_indices: np.ndarray,
+        previous_positions: np.ndarray | None,
+        num_scheduled_tokens_per_req: np.ndarray,
+        target_num_reqs: int,
+        chunk_num_decode: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """An async verify step's inputs from one upload and one program.
+
+        The separate path uploads token ids, positions, sequence lengths, both
+        rejected-draft index arrays, query bounds and the request distribution
+        one by one, then runs the subtraction and the token substitution as
+        programs of their own and gathers the verified drafts eagerly. Here the
+        same int32 host arrays go up as one buffer, and
+        `build_spec_decode_step_inputs` derives the same device tensors.
+
+        Sets `self.input_ids`, `self.position_ids` and the metadata's
+        `draft_token_ids`; returns `(seq_lens, query_start_loc,
+        request_distribution)`. Returns None, touching nothing, for a step the
+        packed program does not cover.
+        """
+        pre = self._pre_async_results
+        if not (
+            self._packed_step_inputs
+            and spec_decode_metadata is not None
+            and len(cur_input_indices) > 0
+            and pre is not None
+            and pre.next_tokens_tpu is not None
+            and pre.spec_decode_num_rejected_tokens is not None
+            and previous_positions is not None
+            and self.scheduler_config.async_scheduling
+            and envs.TPU_FUSED_SPEC_NEXT_INPUTS
+            and layout_plan.kind is SequenceLayoutKind.ALL
+            and layout_plan.logits_indices_cpu is None
+            and not self.uses_mrope
+            and not (self._pcp_enabled and self._mtp_enabled)
+            and self.mamba_slot_read_offsets is None
+        ):
+            return None
+        num_tokens = layout_plan.global_padded_num_tokens
+        assert layout_plan.token_slice == slice(0, num_tokens)
+        num_reqs = len(num_scheduled_tokens_per_req)
+        total = int(num_scheduled_tokens_per_req.sum())
+        layout = spec_decode_step_layout(num_tokens, target_num_reqs)
+        host = zeros_h2d_source(self, layout["substitution_src"].stop)
+        field = {name: host.numpy()[where] for name, where in layout.items()}
+        field["input_ids"][:] = self.input_ids_cpu.numpy()[:num_tokens]
+        field["positions"][:] = self.positions_np[:num_tokens]
+        field["seq_lens"][:] = self.seq_lens_np[:target_num_reqs]
+        field["seq_lens_subtract_indices"].fill(-1)
+        field["seq_lens_subtract_indices"][:num_reqs] = previous_positions
+        field["positions_subtract_indices"].fill(-1)
+        field["positions_subtract_indices"][:total] = np.repeat(
+            previous_positions, num_scheduled_tokens_per_req
+        )
+        field["query_start_loc"][:] = self.query_start_loc_np[: target_num_reqs + 1]
+        field["request_distribution"][:] = (
+            chunk_num_decode,
+            chunk_num_decode,
+            num_reqs,
+        )
+        field["substitution_dst"][:], field["substitution_src"][:] = (
+            _padded_substitution_indices(
+                num_tokens, cur_input_indices, pre_next_tokens_indices
+            )
+        )
+        (
+            self.input_ids,
+            self.position_ids,
+            seq_lens,
+            query_start_loc,
+            request_distribution,
+            spec_decode_metadata.draft_token_ids,
+        ) = build_spec_decode_step_inputs(
+            stage_h2d_upload(self, host),
+            pre.next_tokens_tpu,
+            pre.spec_decode_num_rejected_tokens,
+            spec_decode_metadata.final_logits_indices,
+            spec_decode_metadata.target_logits_indices,
+            num_tokens,
+            target_num_reqs,
+        )
+        return seq_lens, query_start_loc, request_distribution
 
     def _flush_disjoint_async_results(self) -> None:
         if self._pre_async_results is None:
@@ -3221,83 +3311,15 @@ class TPUModelRunner(GPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
-        self.input_ids = self.input_ids_cpu[local_token_slice].to(
-            self.device, non_blocking=True
-        )
-        if self.uses_mrope:
-            if layout_plan.kind is SequenceLayoutKind.ALL:
-                self.mrope_positions.cpu[
-                    :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
-                ] = 0
-            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
-                self.device, non_blocking=True
-            )
-        else:
-            self.position_ids = self.positions_cpu[local_token_slice].to(
-                self.device, non_blocking=True
-            )
-        if use_max_model_len:
-            seq_lens = self.seq_lens_cpu[: self.num_reqs_max_model_len].to(
-                self.device, non_blocking=True
-            )
-            target_num_reqs = self.num_reqs_max_model_len
-        else:
-            assert self.num_reqs_most_model_len is not None
-            seq_lens = self.seq_lens_cpu[: self.num_reqs_most_model_len].to(
-                self.device, non_blocking=True
-            )
-            target_num_reqs = self.num_reqs_most_model_len
-
-        previous_positions = None
-        # Async spec: seq_lens/positions were advanced optimistically (every
-        # draft from the previous step assumed accepted). Subtract the real
-        # per-request rejected count on-device, keyed by req position.
-        if (
-            self.scheduler_config.async_scheduling
-            and self.speculative_config
-            and self._pre_async_results is not None
-            and self._pre_async_results.spec_decode_num_rejected_tokens is not None
-        ):
-            from vllm_torchtpu.runner.tpu_runner_async_output import (
-                subtract_num_rejected_tokens,
-                subtract_num_rejected_tokens_fused,
-            )
-
-            subtract = (
-                subtract_num_rejected_tokens_fused
-                if envs.TPU_FUSED_SPEC_NEXT_INPUTS
-                else subtract_num_rejected_tokens
-            )
-
-            previous_positions = _previous_step_rows(
+        # Hoisted ahead of the uploads: the packed verify step below needs them.
+        previous_positions = (
+            _previous_step_rows(
                 self.input_batch.req_ids[start_index : start_index + num_reqs],
                 self._pre_async_results.req_id_to_index_copy,
             )
-            seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
-            pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
-            seq_idx_np[:num_reqs] = previous_positions
-            pos_idx_np[:total_num_scheduled_tokens] = np.repeat(
-                previous_positions, num_scheduled_tokens_per_req
-            )
-            seq_lens, self.position_ids = subtract(
-                seq_lens,
-                self.position_ids,
-                self._pre_async_results.spec_decode_num_rejected_tokens,
-                torch.from_numpy(seq_idx_np).to(self.device, non_blocking=True),
-                torch.from_numpy(pos_idx_np).to(self.device, non_blocking=True),
-            )
-
-        # For decode-only case, cache constant device tensors to skip H2D.
-        # query_start_loc, logits_indices, and request_distribution don't
-        # change between decode steps for a given (num_reqs, padded_num_reqs).
-        is_decode_only = max_num_scheduled_tokens_all_reqs == 1
-        decode_cache_key = (
-            num_reqs,
-            padded_num_reqs,
-            use_max_model_len,
-            layout_plan.descriptor.cache_key,
+            if self._pre_async_results is not None
+            else None
         )
-
         # Speculative decoding metadata.
         spec_decode_metadata = None
         if self.speculative_config:
@@ -3319,71 +3341,169 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 )
 
-        # Default decode layouts keep logits_indices stable for a fixed
-        # (num_reqs, padded_num_reqs) bucket. PCP streaming layouts provide
-        # explicit rank-major logits indices that can change as q_start crosses
-        # an interleave/rank boundary, so they must not reuse a stale cached
-        # logits_indices tensor.
-        can_cache_decode_metadata = (
-            is_decode_only
-            and spec_decode_metadata is None
-            and layout_plan.logits_indices_cpu is None
+        cur_input_indices, pre_next_tokens_indices = (
+            self._prepare_async_token_substitution_indices(
+                start_index, num_reqs, num_scheduled_tokens_per_req, previous_positions
+            )
         )
-
-        if (
-            can_cache_decode_metadata
-            and decode_cache_key == self._decode_device_cache_key
-        ):
-            # Reuse cached device tensors — skip 3 H2D copies.
-            query_start_loc = self._cached_query_start_loc
-            logits_indices = self._cached_logits_indices
-            request_distribution = self._cached_request_distribution
-            assert query_start_loc is not None
-            assert logits_indices is not None
-            assert request_distribution is not None
+        packed_step = self._upload_packed_spec_decode_step(
+            layout_plan,
+            spec_decode_metadata,
+            cur_input_indices,
+            pre_next_tokens_indices,
+            previous_positions,
+            num_scheduled_tokens_per_req,
+            target_num_reqs,
+            max(0, min(rpa_num_decode_reqs - start_index, num_reqs)),
+        )
+        if packed_step is not None:
+            assert spec_decode_metadata is not None
+            seq_lens, query_start_loc, request_distribution = packed_step
+            logits_indices = spec_decode_metadata.final_logits_indices
+            # Substituted and extracted in the packed program already.
+            cur_input_indices = pre_next_tokens_indices = np.array([], np.int32)
         else:
-            # Compute and copy to device (first call or shape changed).
-            if use_max_model_len:
-                query_start_loc = self.query_start_loc_cpu[
-                    : self.num_reqs_max_model_len + 1
-                ].to(self.device, non_blocking=True)
-            else:
-                assert self.num_reqs_most_model_len is not None
-                query_start_loc = self.query_start_loc_cpu[
-                    : self.num_reqs_most_model_len + 1
-                ].to(self.device, non_blocking=True)
-
-            if spec_decode_metadata is not None:
-                logits_indices = spec_decode_metadata.final_logits_indices
-            elif layout_plan.logits_indices_cpu is not None:
-                logits_indices = layout_plan.logits_indices_cpu.to(
+            self.input_ids = self.input_ids_cpu[local_token_slice].to(
+                self.device, non_blocking=True
+            )
+            if self.uses_mrope:
+                if layout_plan.kind is SequenceLayoutKind.ALL:
+                    self.mrope_positions.cpu[
+                        :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
+                    ] = 0
+                self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
                     self.device, non_blocking=True
                 )
             else:
-                # Indices at which we sample (positions of last token in the
-                # sequence). Padded to avoid recompiling when `num_reqs` varies.
-                logits_indices = (
-                    self.query_start_loc_cpu[1 : padded_num_reqs + 1] - 1
-                ).to(self.device, non_blocking=True)
+                self.position_ids = self.positions_cpu[local_token_slice].to(
+                    self.device, non_blocking=True
+                )
+            if use_max_model_len:
+                seq_lens = self.seq_lens_cpu[: self.num_reqs_max_model_len].to(
+                    self.device, non_blocking=True
+                )
+                target_num_reqs = self.num_reqs_max_model_len
+            else:
+                assert self.num_reqs_most_model_len is not None
+                seq_lens = self.seq_lens_cpu[: self.num_reqs_most_model_len].to(
+                    self.device, non_blocking=True
+                )
+                target_num_reqs = self.num_reqs_most_model_len
 
-            # For the V3 kernel, request_distribution is
-            # [decode_end, prefill_end, mixed_end]. We put decode requests first,
-            # no dedicated prefill-only bucket, and all remaining requests in
-            # mixed mode.
-            chunk_num_decode = max(0, min(rpa_num_decode_reqs - start_index, num_reqs))
-            self._request_distribution_cpu[0] = chunk_num_decode
-            self._request_distribution_cpu[1] = chunk_num_decode
-            self._request_distribution_cpu[2] = num_reqs
-            request_distribution = self._request_distribution_cpu.to(
-                self.device, non_blocking=True
+            # Async spec: seq_lens/positions were advanced optimistically (every
+            # draft from the previous step assumed accepted). Subtract the real
+            # per-request rejected count on-device, keyed by req position.
+            if (
+                self.scheduler_config.async_scheduling
+                and self.speculative_config
+                and self._pre_async_results is not None
+                and self._pre_async_results.spec_decode_num_rejected_tokens is not None
+            ):
+                from vllm_torchtpu.runner.tpu_runner_async_output import (
+                    subtract_num_rejected_tokens,
+                    subtract_num_rejected_tokens_fused,
+                )
+
+                subtract = (
+                    subtract_num_rejected_tokens_fused
+                    if envs.TPU_FUSED_SPEC_NEXT_INPUTS
+                    else subtract_num_rejected_tokens
+                )
+
+                seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
+                pos_idx_np = np.full(
+                    padded_total_num_scheduled_tokens, -1, dtype=np.int32
+                )
+                seq_idx_np[:num_reqs] = previous_positions
+                pos_idx_np[:total_num_scheduled_tokens] = np.repeat(
+                    previous_positions, num_scheduled_tokens_per_req
+                )
+                seq_lens, self.position_ids = subtract(
+                    seq_lens,
+                    self.position_ids,
+                    self._pre_async_results.spec_decode_num_rejected_tokens,
+                    torch.from_numpy(seq_idx_np).to(self.device, non_blocking=True),
+                    torch.from_numpy(pos_idx_np).to(self.device, non_blocking=True),
+                )
+
+            # For decode-only case, cache constant device tensors to skip H2D.
+            # query_start_loc, logits_indices, and request_distribution don't
+            # change between decode steps for a given (num_reqs, padded_num_reqs).
+            is_decode_only = max_num_scheduled_tokens_all_reqs == 1
+            decode_cache_key = (
+                num_reqs,
+                padded_num_reqs,
+                use_max_model_len,
+                layout_plan.descriptor.cache_key,
             )
 
-            if can_cache_decode_metadata:
-                # Cache for future decode steps.
-                self._decode_device_cache_key = decode_cache_key
-                self._cached_query_start_loc = query_start_loc
-                self._cached_logits_indices = logits_indices
-                self._cached_request_distribution = request_distribution
+            # Default decode layouts keep logits_indices stable for a fixed
+            # (num_reqs, padded_num_reqs) bucket. PCP streaming layouts provide
+            # explicit rank-major logits indices that can change as q_start crosses
+            # an interleave/rank boundary, so they must not reuse a stale cached
+            # logits_indices tensor.
+            can_cache_decode_metadata = (
+                is_decode_only
+                and spec_decode_metadata is None
+                and layout_plan.logits_indices_cpu is None
+            )
+
+            if (
+                can_cache_decode_metadata
+                and decode_cache_key == self._decode_device_cache_key
+            ):
+                # Reuse cached device tensors — skip 3 H2D copies.
+                query_start_loc = self._cached_query_start_loc
+                logits_indices = self._cached_logits_indices
+                request_distribution = self._cached_request_distribution
+                assert query_start_loc is not None
+                assert logits_indices is not None
+                assert request_distribution is not None
+            else:
+                # Compute and copy to device (first call or shape changed).
+                if use_max_model_len:
+                    query_start_loc = self.query_start_loc_cpu[
+                        : self.num_reqs_max_model_len + 1
+                    ].to(self.device, non_blocking=True)
+                else:
+                    assert self.num_reqs_most_model_len is not None
+                    query_start_loc = self.query_start_loc_cpu[
+                        : self.num_reqs_most_model_len + 1
+                    ].to(self.device, non_blocking=True)
+
+                if spec_decode_metadata is not None:
+                    logits_indices = spec_decode_metadata.final_logits_indices
+                elif layout_plan.logits_indices_cpu is not None:
+                    logits_indices = layout_plan.logits_indices_cpu.to(
+                        self.device, non_blocking=True
+                    )
+                else:
+                    # Indices at which we sample (positions of last token in the
+                    # sequence). Padded to avoid recompiling when `num_reqs` varies.
+                    logits_indices = (
+                        self.query_start_loc_cpu[1 : padded_num_reqs + 1] - 1
+                    ).to(self.device, non_blocking=True)
+
+                # For the V3 kernel, request_distribution is
+                # [decode_end, prefill_end, mixed_end]. We put decode requests first,
+                # no dedicated prefill-only bucket, and all remaining requests in
+                # mixed mode.
+                chunk_num_decode = max(
+                    0, min(rpa_num_decode_reqs - start_index, num_reqs)
+                )
+                self._request_distribution_cpu[0] = chunk_num_decode
+                self._request_distribution_cpu[1] = chunk_num_decode
+                self._request_distribution_cpu[2] = num_reqs
+                request_distribution = self._request_distribution_cpu.to(
+                    self.device, non_blocking=True
+                )
+
+                if can_cache_decode_metadata:
+                    # Cache for future decode steps.
+                    self._decode_device_cache_key = decode_cache_key
+                    self._cached_query_start_loc = query_start_loc
+                    self._cached_logits_indices = logits_indices
+                    self._cached_request_distribution = request_distribution
 
         # Compact-mamba: per-request recurrent-slot ids for this chunk. Only
         # built for hybrid models (slot pool initialized in
@@ -3510,13 +3630,6 @@ class TPUModelRunner(GPUModelRunner):
             )
 
             self.set_active_loras(self.input_batch, padded_num_scheduled_tokens_per_req)
-
-        # Prepare token substitution indices
-        cur_input_indices, pre_next_tokens_indices = (
-            self._prepare_async_token_substitution_indices(
-                start_index, num_reqs, num_scheduled_tokens_per_req, previous_positions
-            )
-        )
 
         self._collect_mamba_state_seed_copies(scheduler_output, start_index, num_reqs)
 

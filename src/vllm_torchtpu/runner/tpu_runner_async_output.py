@@ -420,6 +420,132 @@ def extract_draft_token_ids(
     return input_ids[logits_indices[target_logits_indices + 1]]
 
 
+def substitute_placeholder_tokens_(
+    input_ids: torch.Tensor,
+    dst_indices: torch.Tensor,
+    src_indices: torch.Tensor,
+    next_tokens: torch.Tensor,
+) -> torch.Tensor:
+    """Write ``next_tokens[src_indices[i]]`` into slot ``dst_indices[i]`` of
+    ``input_ids`` in place, leaving the slots whose source is -1 unchanged.
+
+    ``dst_indices`` is a permutation of ``input_ids``' slots (see
+    ``TPUModelRunner._apply_async_token_substitution``), so the program is
+    shape-only and does not recompile when the active count changes.
+    """
+    assert input_ids.shape[0] == dst_indices.shape[0] == src_indices.shape[0]
+    mask = src_indices > -1
+    # clamp_min(0) gives a safe in-range gather index for the -1 sentinel
+    # slots; their gathered values are discarded by `mask` in `where`.
+    safe_idx = torch.clamp_min(src_indices, 0)
+    new_token_values = next_tokens[safe_idx].to(input_ids.dtype)
+    original_values = input_ids[dst_indices]
+    update_values = torch.where(mask, new_token_values, original_values)
+    input_ids.scatter_(0, dst_indices, update_values)
+    return input_ids
+
+
+def spec_decode_step_layout(num_tokens: int, num_reqs: int) -> dict[str, slice]:
+    """Where each field of a verify step's packed int32 upload sits.
+
+    ``num_tokens`` is the step's token bucket, ``num_reqs`` its request bucket.
+    """
+    sizes = (
+        ("input_ids", num_tokens),
+        ("positions", num_tokens),
+        ("seq_lens", num_reqs),
+        ("seq_lens_subtract_indices", num_reqs),
+        ("positions_subtract_indices", num_tokens),
+        ("query_start_loc", num_reqs + 1),
+        ("request_distribution", 3),
+        ("substitution_dst", num_tokens),
+        ("substitution_src", num_tokens),
+    )
+    layout, start = {}, 0
+    for name, size in sizes:
+        layout[name] = slice(start, start + size)
+        start += size
+    return layout
+
+
+def _build_spec_decode_step_inputs(
+    packed: torch.Tensor,
+    next_tokens: torch.Tensor,
+    num_rejected: torch.Tensor,
+    final_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    num_tokens: int,
+    num_reqs: int,
+) -> tuple[torch.Tensor, ...]:
+    field = {
+        name: packed[where]
+        for name, where in spec_decode_step_layout(num_tokens, num_reqs).items()
+    }
+    seq_lens, positions = _subtract_num_rejected_tokens_lookup(
+        field["seq_lens"],
+        field["positions"],
+        num_rejected,
+        field["seq_lens_subtract_indices"],
+        field["positions_subtract_indices"],
+    )
+    input_ids = substitute_placeholder_tokens_(
+        field["input_ids"].clone(),
+        field["substitution_dst"],
+        field["substitution_src"],
+        next_tokens,
+    )
+    draft_token_ids = extract_draft_token_ids(
+        input_ids, final_logits_indices, target_logits_indices
+    )
+    return (
+        input_ids,
+        positions,
+        seq_lens,
+        field["query_start_loc"].clone(),
+        field["request_distribution"].clone(),
+        draft_token_ids,
+    )
+
+
+_build_spec_decode_step_inputs_compiled = tpu_compile(_build_spec_decode_step_inputs)
+
+
+def build_spec_decode_step_inputs(
+    packed: torch.Tensor,
+    next_tokens: torch.Tensor,
+    num_rejected: torch.Tensor,
+    final_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    num_tokens: int,
+    num_reqs: int,
+) -> tuple[torch.Tensor, ...]:
+    """A verify step's device inputs from one packed upload, as one program.
+
+    ``packed`` holds the int32 fields of ``spec_decode_step_layout``. Returns
+    ``(input_ids, positions, seq_lens, query_start_loc, request_distribution,
+    draft_token_ids)``: the step's token ids with the previous step's tokens
+    substituted (``substitute_placeholder_tokens_``), positions and sequence
+    lengths less the previous step's rejected drafts
+    (``subtract_num_rejected_tokens_fused``), the attention bounds, and the
+    drafts the target verifies (``extract_draft_token_ids``). Each equals what
+    those calls give on separately uploaded fields.
+    """
+    fn = (
+        _build_spec_decode_step_inputs_compiled
+        if packed.device.type == "tpu"
+        else _build_spec_decode_step_inputs
+    )
+    return fn(
+        packed,
+        next_tokens,
+        num_rejected,
+        final_logits_indices,
+        target_logits_indices,
+        num_tokens,
+        num_reqs,
+    )
+
+
 def compute_num_rejected(
     next_tokens: torch.Tensor, num_draft: torch.Tensor
 ) -> torch.Tensor:

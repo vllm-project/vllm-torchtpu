@@ -235,6 +235,7 @@ if TYPE_CHECKING:
     TORCH_TPU_MP_RENDEZVOUS_PORT: int | None = None
     VLLM_TPU_FAST_TOKEN_SUBSTITUTION: bool = False
     VLLM_TPU_DIRECT_COMPILED_CALLS: bool = False
+    VLLM_TPU_PACKED_STEP_INPUTS: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
     VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS: int = 0
@@ -1611,6 +1612,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # dynamo's call wrapper; dynamo's guards still select the entry
     # (compilation/direct_call.py).
     "VLLM_TPU_DIRECT_COMPILED_CALLS": env_bool("VLLM_TPU_DIRECT_COMPILED_CALLS"),
+    # Upload an async spec-decode verify step's int32 inputs as one buffer and
+    # derive the step's device inputs in one program
+    # (TPUModelRunner._upload_packed_spec_decode_step).
+    "VLLM_TPU_PACKED_STEP_INPUTS": env_bool("VLLM_TPU_PACKED_STEP_INPUTS"),
     # API server: tokenize chat prompts piecewise between added tokens and
     # cache message-body pieces across turns (segment_tokenize.py). Exact;
     # falls back to full tokenization for ineligible tokenizers/requests.
