@@ -423,6 +423,14 @@ def _ragged_paged_attention_kernel_loop(
     kv_q_gap = kv_len - q_len
     cur_seq_start_bkv_idx = 0
     next_seq_start_bkv_idx = 0
+    # A sliding-window layer whose fetch block holds several compute chunks
+    # skips, inside the fetch block, the chunks before the window (compute)
+    # and their pages (fetch). With one chunk per fetch block the fetch-block
+    # skip below already covers that, so the extra work stays out of the
+    # kernel.
+    skip_chunks_before_window = (
+        sliding_window is not None and not kv_update_only and bkv_csz < bkv_sz
+    )
 
     if kv_update_only or sliding_window is not None:
         next_seq_idx = jnp.minimum(seq_idx + 1, end_seq_idx - 1)
@@ -616,7 +624,7 @@ def _ragged_paged_attention_kernel_loop(
         # pages are skipped. (The compute side uses each query block's own
         # position, which is never earlier, so it never reads a skipped page.)
         skip_sz = 0
-        if sliding_window is not None and not kv_update_only:
+        if skip_chunks_before_window:
             first_visible = jnp.maximum(
                 kv_len - q_len - sliding_window + 1 - kv_len_start, 0
             )
@@ -648,7 +656,7 @@ def _ragged_paged_attention_kernel_loop(
             for i in range(0 if kv_update_only else bkv_p):
                 # Ensure only effective kvs are copied.
                 sz = jnp.clip(kv_left_frm_cache - i * page_size, 0, page_size)
-                if sliding_window is not None:
+                if skip_chunks_before_window:
                     sz = jnp.where((i + 1) * page_size <= skip_sz, 0, sz)
                 # If the page index is out of bound, we set page_idx to the last page.
                 # And there will be no copy since sz will be 0.
@@ -1058,7 +1066,7 @@ def _ragged_paged_attention_kernel_loop(
                 # granularity above, but one fetch block can span the whole
                 # sequence when it is computed in small chunks.
                 start_loop = 0
-                if sliding_window is not None:
+                if skip_chunks_before_window:
                     first_visible_kv = jnp.maximum(
                         processed_q_len - sliding_window + 1 - processed_kv_len, 0
                     )
