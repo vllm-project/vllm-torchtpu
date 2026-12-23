@@ -705,3 +705,104 @@ def test_connector_records_hbm_via_bound_kv_cache_manager(monkeypatch):
     )
     connector.get_num_new_matched_tokens(r3, 0)
     assert getattr(r3, lookup_log._HBM_ATTR) == (None, None)
+
+
+@pytest.mark.parametrize("wrap_mamba", [False, True])
+def test_wrapped_mamba_spec_classified_as_state_in_record_hbm_and_log_lookup(
+    monkeypatch, wrap_mamba: bool
+):
+    import torch
+    from vllm import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MambaSpec,
+        UniformTypeKVCacheSpecs,
+    )
+    from vllm.v1.request import Request
+
+    init_none_hash(sha256)
+    attn_spec = FullAttentionSpec(
+        block_size=BS, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    mamba_leaf = MambaSpec(
+        block_size=BS,
+        shapes=((2, 8),),
+        dtypes=(torch.bfloat16,),
+        mamba_cache_mode="align",
+    )
+    state_spec = (
+        UniformTypeKVCacheSpecs(block_size=BS, kv_cache_specs={"gdn": mamba_leaf})
+        if wrap_mamba
+        else mamba_leaf
+    )
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["attn"], attn_spec),
+            KVCacheGroupSpec(["gdn"], state_spec),
+        ],
+    )
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=BS)
+    req = Request(
+        "r-wrap",
+        prompt_token_ids=list(range(3 * BS + 1)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(BS, sha256),
+    )
+    # Cache attention blocks 0-1 and state checkpoint only at block 1.
+    pool.cache_full_blocks(req, pool.get_new_blocks(2), 0, 2, BS, 0)
+    state_blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(req, state_blocks, 0, 2, BS, 1)
+    pool._maybe_evict_cached_block(state_blocks[0])
+
+    kv_mgr = NS(
+        kv_cache_config=kv_cache_config,
+        block_pool=pool,
+        coordinator=NS(
+            single_type_managers=[NS(block_size=BS), NS(block_size=BS)]
+        ),
+    )
+    lookup_log.record_hbm(kv_mgr, req)
+    attn, ckpt = getattr(req, lookup_log._HBM_ATTR)
+    assert attn == [True, True, False]
+    assert ckpt == [False, True, False]
+
+    lines: list[str] = []
+    monkeypatch.setattr(
+        lookup_log, "logger", NS(info=lambda fmt, *a: lines.append(fmt % a))
+    )
+    in_tier = {"a2", "s2"}
+    sched = NS(
+        config=NS(
+            kv_group_configs=[
+                NS(tokens_per_chunk=BS, kv_cache_spec=attn_spec),
+                NS(tokens_per_chunk=BS, kv_cache_spec=state_spec),
+            ]
+        ),
+        _raiden_manager=NS(is_key_resident=lambda k: k in in_tier),
+        _req_status={
+            "r-wrap": NS(
+                group_states=(
+                    NS(offload_keys=[f"a{i}" for i in range(3)]),
+                    NS(offload_keys=[f"s{i}" for i in range(3)]),
+                )
+            )
+        },
+    )
+    lookup_log.log_lookup(sched, req, local_tokens=2 * BS, tier_tokens=BS)
+    assert len(lines) == 1
+    data = json.loads(lines[0].split(" ", 1)[1])
+    assert data["hbm_attn"] == 2
+    assert data["hbm_ckpts"] == [2]
+    assert data["tier_attn"] == 3
+    assert data["tier_ckpts"] == [3]
+    assert data["union_attn"] == 3
+    assert data["union_ckpt"] == 3
