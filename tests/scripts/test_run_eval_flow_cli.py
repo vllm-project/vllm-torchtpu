@@ -2432,6 +2432,12 @@ def _seed_eval_manifest_fixture(
                     "engine": config_name,
                     "load": "mmlu_pro",
                     "accelerator": accelerator or "v7x",
+                    "params": {
+                        "task": "mmlu_pro",
+                        "limit": mmlu_limit,
+                        "num_concurrent": mmlu_num_concurrent,
+                        "seed": mmlu_seed,
+                    },
                 },
                 "mmlu_pro": {
                     "exact_match,custom-extract": 0.76,
@@ -2448,6 +2454,12 @@ def _seed_eval_manifest_fixture(
                 "engine": config_name,
                 "load": "bench_serve_1k1k_c64",
                 "accelerator": accelerator or "v7x",
+                "params": {
+                    "isl_osl": ["1024:1024"],
+                    "concurrency": [64],
+                    "random_range_ratio": 0.8,
+                    "temperature": 0,
+                },
             },
             "isl1024_osl1024_c64": {
                 "completed": 320,
@@ -2683,7 +2695,7 @@ def test_eval_manifest_crash_replaces_stale_pass_and_cleans_up_booted_server(flo
 
     # Omit flow.host_args so run_eval_flow.sh boots and owns the local server.
     proc = _run_eval_manifest(flow, eval_id, env={"TPU_ACCELERATOR_TYPE": "tpu7x"})
-    assert proc.returncode == 3, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert proc.returncode == 2, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     # Initial cleanup before boot + combined EXIT trap cleanup on crash.
     assert flow.argv("cleanup_server") == ["cleanup", "cleanup"]
     payload = json.loads(stale_gate.read_text())
@@ -2874,7 +2886,20 @@ def test_eval_manifest_clears_stale_results_and_writes_error_on_suite_failure(fl
     mm_baseline = (
         flow._bench_dir / "baselines" / "eval" / f"{config_name}.mmmu_pro.baseline.json"
     )
-    mm_baseline.write_text(json.dumps({"mmmu_pro": {"acc,none": 0.5}}))
+    mm_baseline.write_text(
+        json.dumps(
+            {
+                "_meta": {
+                    "schema_version": 1,
+                    "engine": config_name,
+                    "load": "mmmu_pro",
+                    "accelerator": "v7x",
+                    "params": {"limit": 4, "num_concurrent": 16},
+                },
+                "mmmu_pro": {"acc,none": 0.5},
+            }
+        )
+    )
     (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
         "schema_version: 1\n"
         f"id: {config_name}\n"
@@ -2910,7 +2935,7 @@ done
     proc = _run_eval_manifest(
         flow, config_name, *flow.host_args, env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
     )
-    assert proc.returncode == 1, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert proc.returncode == 2, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert not stale_mm.exists()
     assert not stale_perf.exists()
     payload = json.loads((flow.results_dir / "gate_result.json").read_text())
@@ -2950,7 +2975,18 @@ def test_eval_manifest_passes_evalscope_and_json_schema_params(flow):
         f"scripts/vllm/benchmarking/baselines/eval/{config_name}.mmmu_pro.baseline.json"
     )
     (flow._repo / mm_baseline_rel).write_text(
-        json.dumps({"mmmu_pro": {"acc,none": 0.5}})
+        json.dumps(
+            {
+                "_meta": {
+                    "schema_version": 1,
+                    "engine": config_name,
+                    "load": "mmmu_pro",
+                    "accelerator": "v7x",
+                    "params": {"limit": 7, "num_concurrent": 16},
+                },
+                "mmmu_pro": {"acc,none": 0.5},
+            }
+        )
     )
     (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
         "schema_version: 1\n"
@@ -3051,14 +3087,180 @@ def test_eval_manifest_rejects_suite_and_baseline_override_flags(
     assert payload["eval_id"] == eval_id
 
 
+def test_eval_manifest_trap_exits_2_on_error_and_preserves_term_signal(flow):
+    """Mid-flow failure exits 2 with ERROR gate; SIGTERM preserves exit 143."""
+    import signal
+    import time
+
+    flow.stub_python_script("upload_results")
+    eval_id = _seed_eval_manifest_fixture(flow, config_name="trap-exit")
+
+    # 1. Crash with exit 3 -> trap writes ERROR gate and exits 2.
+    lm_eval_stub = flow._bin / "lm_eval"
+    lm_eval_stub.write_text("#!/bin/bash\nexit 3\n")
+    lm_eval_stub.chmod(lm_eval_stub.stat().st_mode | stat.S_IXUSR)
+    proc = _run_eval_manifest(
+        flow, eval_id, *flow.host_args, env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
+    )
+    assert proc.returncode == 2, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    payload = json.loads((flow.results_dir / "gate_result.json").read_text())
+    assert payload["verdict"] == "ERROR"
+    assert "exit code 3" in payload["message"]
+
+    # 2. SIGTERM mid-flow -> trap writes ERROR gate and preserves exit 143.
+    marker = flow._tmp_path / "lm_eval_started"
+    lm_eval_stub.write_text(f'#!/bin/bash\ntouch "{marker}"\nsleep 30\n')
+    lm_eval_stub.chmod(lm_eval_stub.stat().st_mode | stat.S_IXUSR)
+    child = subprocess.Popen(
+        [
+            "bash",
+            str(flow._bench_dir / "run_eval_flow.sh"),
+            "--eval",
+            eval_id,
+            "--results-dir",
+            str(flow.results_dir),
+            "--skip-db-upload",
+            *flow.host_args,
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env({"TPU_ACCELERATOR_TYPE": "tpu7x"}),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 10.0
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert marker.exists(), "lm_eval stub did not start in time"
+    os.killpg(child.pid, signal.SIGTERM)
+    out, err = child.communicate(timeout=10)
+    assert child.returncode == 143, f"STDOUT:\n{out}\nSTDERR:\n{err}"
+    term_payload = json.loads((flow.results_dir / "gate_result.json").read_text())
+    assert term_payload["verdict"] == "ERROR"
+
+
+def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
+    """Under --eval only, stale gate_result.json is cleared immediately."""
+    eval_id = _seed_eval_manifest_fixture(flow, config_name="early-stale")
+
+    # 1. Explicit --results-dir with early --base-url "" error.
+    stale_explicit = flow.results_dir / "gate_result.json"
+    stale_explicit.write_text(json.dumps({"verdict": "PASS"}))
+    proc_url = _run_eval_manifest(
+        flow, eval_id, "--base-url", "", env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
+    )
+    assert proc_url.returncode == 1
+    assert not stale_explicit.exists() or (
+        json.loads(stale_explicit.read_text())["verdict"] == "ERROR"
+    )
+
+    # 2. Default results dir via ARTIFACTS_DIR (no --results-dir flag) + resolve fail.
+    artifacts_dir = flow._tmp_path / "artifacts"
+    default_dir = artifacts_dir / eval_id
+    default_dir.mkdir(parents=True)
+    stale_default = default_dir / "gate_result.json"
+    stale_default.write_text(json.dumps({"verdict": "PASS"}))
+    (flow._configs_dir / f"{eval_id}.sh").unlink()
+
+    proc_default = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_eval_flow.sh"),
+            "--eval",
+            eval_id,
+            "--skip-db-upload",
+            *flow.host_args,
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(
+            {"ARTIFACTS_DIR": str(artifacts_dir), "TPU_ACCELERATOR_TYPE": "tpu7x"}
+        ),
+        capture_output=True,
+        text=True,
+    )
+    assert proc_default.returncode == 1
+    assert not stale_default.exists() or (
+        json.loads(stale_default.read_text())["verdict"] == "ERROR"
+    )
+
+    # 3. Legacy --config run leaves any existing gate_result.json alone on error.
+    legacy_dir = flow._tmp_path / "legacy_results"
+    legacy_dir.mkdir()
+    legacy_gate = legacy_dir / "gate_result.json"
+    legacy_gate.write_text(json.dumps({"verdict": "PASS"}))
+    proc_legacy = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_eval_flow.sh"),
+            "--config",
+            _FIXTURE_CONFIG,
+            "--results-dir",
+            str(legacy_dir),
+            "--base-url",
+            "",
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc_legacy.returncode == 1
+    assert json.loads(legacy_gate.read_text())["verdict"] == "PASS"
+
+
+def test_eval_manifest_unsets_caller_bench_env_vars_and_keeps_warmup(flow):
+    """Under --eval, ambient bench env vars are unset while warmup stays allowed."""
+    flow.stub_python_script("upload_results")
+    eval_id = _seed_eval_manifest_fixture(flow, config_name="env-isolation")
+
+    proc = _run_eval_manifest(
+        flow,
+        eval_id,
+        *flow.host_args,
+        env={
+            "TPU_ACCELERATOR_TYPE": "tpu7x",
+            "DATASET_NAME": "sharegpt",
+            "DATASET_PATH": "/tmp/should-not-leak.json",
+            "BENCHMARK_TEMPERATURE": "0.9",
+            "EXTRA_BENCH_ARGS": "--num-prompts 3",
+            "BENCHMARK_EXTRA_BODY": '{"leaked": true}',
+            "BENCHMARK_WARMUP_RUNS": "1",
+        },
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    cfg = json.loads((flow.results_dir / "config.json").read_text())
+    assert cfg["dataset_name"] == "random"
+    assert cfg["benchmark_temperature"] == 0
+    assert cfg["benchmark_extra_body"] is None
+    assert cfg["benchmark_warmup_runs"] == 1
+    bench_argv = flow.argv("vllm")
+    assert "sharegpt" not in bench_argv
+    assert "/tmp/should-not-leak.json" not in bench_argv
+    assert '{"leaked": true}' not in bench_argv
+    assert "3" not in bench_argv
+
+
 _YAML_ENGINE = "qwen3.5-35b-fp8-tp4-ep"
+
+
+def _stub_passing_check_regression(flow: _Flow) -> None:
+    """Stub check_regression.py so --eval tests without seeded metrics write PASS."""
+    (flow._bench_dir / "check_regression.py").write_text(
+        _PYTHON_RECORD_ARGV
+        + """
+    if "--output-json" in sys.argv:
+        out_path = pathlib.Path(sys.argv[sys.argv.index("--output-json") + 1])
+        out_path.write_text('{"verdict": "PASS"}\\n')
+"""
+    )
 
 
 @pytest.mark.parametrize("use_eval_flag", [False, True])
 def test_yaml_engine_starts_server_with_engine_and_load_settings(flow, use_eval_flag):
     """--config and --eval both serve and benchmark what the YAML layers declare."""
     flow.stub_python_script("upload_results")
-    flow.stub_python_script("check_regression")
+    _stub_passing_check_regression(flow)
     selector = "--eval" if use_eval_flag else "--config"
     perf_args = [] if use_eval_flag else ["--skip-perf-check"]
     proc = subprocess.run(
@@ -3136,7 +3338,7 @@ def _split_eval(flow: _Flow, kind: str) -> str:
 @pytest.mark.parametrize("kind", ["accuracy", "speed"])
 def test_one_engine_runs_accuracy_and_speed_evals_separately(flow, kind):
     flow.stub_python_script("upload_results")
-    flow.stub_python_script("check_regression")
+    _stub_passing_check_regression(flow)
     proc = _run_eval_manifest(
         flow, _split_eval(flow, kind), env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
     )
@@ -3151,7 +3353,7 @@ def test_one_engine_runs_accuracy_and_speed_evals_separately(flow, kind):
 def test_evals_of_one_engine_keep_separate_default_results_dirs(flow):
     """--eval deletes earlier results, so the second eval must not reuse the dir."""
     flow.stub_python_script("upload_results")
-    flow.stub_python_script("check_regression")
+    _stub_passing_check_regression(flow)
     artifacts = flow._tmp_path / "artifacts"
     for kind in ("accuracy", "speed"):
         proc = subprocess.run(
@@ -3196,3 +3398,143 @@ def test_benchmark_run_of_an_accuracy_only_eval_is_an_error(flow):
     assert proc.returncode == 1
     assert "has no benchmark traffic to run" in proc.stdout
     assert flow.argv("vllm") == []
+
+
+def test_run_benchmarks_serve_only_boots_yaml_engine_without_default_eval(flow):
+    """--serve-only renders engine settings alone without reading evals/<id>.yaml."""
+    (flow._bench_dir / "evals" / f"{_YAML_ENGINE}.yaml").unlink()
+    proc = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            _YAML_ENGINE,
+            "--serve-only",
+            "--dry-run",
+            "--results-dir",
+            str(flow.results_dir),
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "vllm serve Qwen/Qwen3.5-35B-A3B-FP8" in proc.stdout
+    assert "SPEC_K_LIST" not in proc.stdout
+
+
+def test_run_benchmarks_eval_unsets_ambient_bench_env_vars(flow):
+    """Direct run_benchmarks.sh --eval ignores ambient caller bench overrides."""
+    load_path = flow._bench_dir / "loads" / "bench_serve_8k1k_c16.yaml"
+    load_path.write_text(
+        "schema_version: 1\n"
+        "id: bench_serve_8k1k_c16\n"
+        "kind: perf\n"
+        "runner: bench_serve\n"
+        "suite: bench_serve\n"
+        "params:\n"
+        "  isl_osl: ['8192:1024']\n"
+        "  concurrency: [16]\n"
+        "  random_range_ratio: 0.8\n"
+    )
+    eval_path = flow._bench_dir / "evals" / f"{_YAML_ENGINE}.8k1k.yaml"
+    eval_path.write_text(
+        "schema_version: 1\n"
+        f"id: {_YAML_ENGINE}.8k1k\n"
+        f"engine: {_YAML_ENGINE}\n"
+        "accelerator: v7x\n"
+        "checks:\n"
+        "  - load: bench_serve_8k1k_c16\n"
+        "    golden: null\n"
+        "    gate: required\n"
+    )
+    proc = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            _YAML_ENGINE,
+            "--eval",
+            f"{_YAML_ENGINE}.8k1k",
+            "--dry-run",
+            "--results-dir",
+            str(flow.results_dir),
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(
+            {
+                "NUM_PROMPTS": "7",
+                "BENCHMARK_TEMPERATURE": "0.9",
+                "EXTRA_BENCH_ARGS": "--num-prompts 3",
+                "DATASET_NAME": "sharegpt",
+                "DATASET_PATH": "/tmp/leaked.json",
+                "BENCHMARK_EXTRA_BODY": '{"leaked": true}',
+                "BENCHMARK_WARMUP_RUNS": "1",
+            }
+        ),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    cfg = json.loads((flow.results_dir / "config.json").read_text())
+    assert cfg["dataset_name"] == "random"
+    assert cfg["benchmark_temperature"] is None
+    assert cfg["num_prompts"] == 320
+    assert cfg["benchmark_extra_body"] is None
+    assert cfg["benchmark_warmup_runs"] == 1
+    assert "--num-prompts 3" not in proc.stdout
+
+
+def test_config_on_yaml_engine_keeps_legacy_suites_and_uses_default_eval_load_params(
+    flow,
+):
+    """--config keeps legacy suites (mmlu_llama) and uses default eval load params."""
+    flow.stub_python_script("upload_results")
+    flow.stub_python_script("check_regression")
+    mmlu_load = flow._bench_dir / "loads" / "mmlu_pro.yaml"
+    mmlu_load.write_text(
+        "schema_version: 1\n"
+        "id: mmlu_pro\n"
+        "kind: accuracy\n"
+        "runner: lm_eval\n"
+        "suite: mmlu_pro\n"
+        "params:\n"
+        "  task: mmlu_pro\n"
+        "  limit: 250\n"
+        "  num_concurrent: 32\n"
+        '  seed: "7,8,None,9"\n'
+    )
+    proc = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_eval_flow.sh"),
+            "--config",
+            _YAML_ENGINE,
+            "--run-lm-eval",
+            "--skip-perf-check",
+            "--skip-db-upload",
+            "--results-dir",
+            str(flow.results_dir),
+            "--served-model-name",
+            "FixtureOrg/Fixture-Model",
+            *flow.host_args,
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env({"TPU_ACCELERATOR_TYPE": "tpu7x"}),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    # Legacy --run-lm-eval suite selection still runs both mmlu_llama and mmlu_pro.
+    tasks = flow.values("lm_eval", "--tasks")
+    assert tasks == ["mmlu_llama", "mmlu_pro"]
+    limits = dict(zip(tasks, flow.values("lm_eval", "--limit"), strict=True))
+    seeds = dict(zip(tasks, flow.values("lm_eval", "--seed"), strict=True))
+    model_args = dict(zip(tasks, flow.values("lm_eval", "--model_args"), strict=True))
+    # mmlu_pro takes its params from the default eval's load; mmlu_llama keeps defaults.
+    assert limits == {"mmlu_llama": "100", "mmlu_pro": "250"}
+    assert seeds["mmlu_pro"] == "7,8,None,9"
+    assert seeds["mmlu_llama"] == "0,1234,None,1234"
+    assert "num_concurrent=32" in model_args["mmlu_pro"]
+    assert "num_concurrent=128" in model_args["mmlu_llama"]

@@ -188,3 +188,160 @@ def test_render_engine_cli_reports_an_unknown_engine(capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "engine 'no-such-engine' not found" in captured.err
+
+
+def _add_gsm8k_load_and_golden(repo: pathlib.Path) -> str:
+    bench = repo / _BENCH_REL
+    (bench / "loads" / "gsm8k.yaml").write_text(
+        "schema_version: 1\n"
+        "id: gsm8k\n"
+        "kind: accuracy\n"
+        "runner: lm_eval\n"
+        "suite: gsm8k\n"
+        "params:\n"
+        "  task: gsm8k\n"
+        "  limit: 100\n"
+    )
+    golden_rel = (
+        f"scripts/vllm/benchmarking/baselines/eval/{_PILOT}.gsm8k.baseline.json"
+    )
+    (repo / golden_rel).write_text(
+        '{"_meta": {"schema_version": 1, "engine": "'
+        + _PILOT
+        + '", "load": "gsm8k", "accelerator": "v7x", '
+        '"params": {"task": "gsm8k", "limit": 100}}, '
+        '"gsm8k": {"exact_match,strict_match": 0.9}}\n'
+    )
+    return golden_rel
+
+
+def test_gate_off_checks_ignored_by_workload_settings_and_accuracy_tolerance(repo):
+    bench = repo / _BENCH_REL
+    _add_gsm8k_load_and_golden(repo)
+    second_bench = bench / "loads" / "bench_off.yaml"
+    load = yaml.safe_load((bench / "loads" / "bench_serve_1k1k_c64.yaml").read_text())
+    second_bench.write_text(yaml.safe_dump({**load, "id": "bench_off"}))
+
+    eval_path = bench / "evals" / f"{_PILOT}.yaml"
+    _edit(
+        eval_path,
+        lambda d: d["checks"].extend(
+            [
+                {"load": "gsm8k", "gate": "off", "tolerance": 0.03},
+                {"load": "bench_off", "gate": "off", "tolerance": 0.1},
+            ]
+        ),
+    )
+
+    rendered_cfg = validate_evals.render_engine(_PILOT, repo_root=repo)
+    assert _shell_values(
+        rendered_cfg, ["EVAL_TOLERANCE", "CONCURRENCY_OPTIONS"], {}
+    ) == [
+        "0.02",
+        "64",
+    ]
+    rendered_eval = validate_evals.render_engine(
+        _PILOT, eval_ref=_PILOT, repo_root=repo
+    )
+    assert _shell_values(
+        rendered_eval, ["EVAL_TOLERANCE", "CONCURRENCY_OPTIONS"], {}
+    ) == [
+        "0.02",
+        "64",
+    ]
+    assert validate_evals.validate_repo(repo, require_jsonschema=True) == []
+
+
+def test_one_tolerance_rule_applies_only_to_config_not_eval_or_serve_only(repo):
+    bench = repo / _BENCH_REL
+    gsm8k_golden = _add_gsm8k_load_and_golden(repo)
+    eval_path = bench / "evals" / f"{_PILOT}.yaml"
+    _edit(
+        eval_path,
+        lambda d: d["checks"].append(
+            {
+                "load": "gsm8k",
+                "golden": gsm8k_golden,
+                "gate": "required",
+                "tolerance": 0.03,
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="different tolerances"):
+        validate_evals.render_engine(_PILOT, repo_root=repo)
+
+    rendered_eval = validate_evals.render_engine(
+        _PILOT, eval_ref=_PILOT, repo_root=repo
+    )
+    assert _shell_values(rendered_eval, ["MODEL", "CONCURRENCY_OPTIONS"], {}) == [
+        "Qwen/Qwen3.5-35B-A3B-FP8",
+        "64",
+    ]
+    rendered_serve = validate_evals.render_engine(
+        _PILOT, serve_only=True, repo_root=repo
+    )
+    assert _shell_values(rendered_serve, ["MODEL", "TENSOR_PARALLELISM"], {}) == [
+        "Qwen/Qwen3.5-35B-A3B-FP8",
+        "4",
+    ]
+
+
+def test_serve_only_renders_engine_without_default_eval(repo, capsys):
+    (repo / _BENCH_REL / "evals" / f"{_PILOT}.yaml").unlink()
+    rc = validate_evals.main(
+        [
+            "render-engine",
+            "--engine",
+            _PILOT,
+            "--serve-only",
+            "--repo-root",
+            str(repo),
+        ]
+    )
+    assert rc == 0
+    rendered = capsys.readouterr().out
+    assert _shell_values(
+        rendered,
+        ["MODEL", "TENSOR_PARALLELISM", "USE_MOE_SPARSE_CORE"],
+        {},
+    ) == ["Qwen/Qwen3.5-35B-A3B-FP8", "4", "1"]
+
+
+def test_validate_repo_renders_variant_evals_on_yaml_engine(repo):
+    bench = repo / _BENCH_REL
+    gsm8k_golden = _add_gsm8k_load_and_golden(repo)
+    # Variant eval with two active accuracy checks with different tolerances is valid.
+    default_manifest = yaml.safe_load((bench / "evals" / f"{_PILOT}.yaml").read_text())
+    variant_ok = {
+        **default_manifest,
+        "id": f"{_PILOT}.acc2",
+        "checks": [
+            default_manifest["checks"][0],
+            {
+                "load": "gsm8k",
+                "golden": gsm8k_golden,
+                "gate": "required",
+                "tolerance": 0.03,
+            },
+        ],
+    }
+    (bench / "evals" / f"{_PILOT}.acc2.yaml").write_text(yaml.safe_dump(variant_ok))
+    assert validate_evals.validate_repo(repo, require_jsonschema=True) == []
+
+    # Variant eval with two active bench_serve checks is caught by validate_repo.
+    second_bench = bench / "loads" / "bench_two.yaml"
+    load = yaml.safe_load((bench / "loads" / "bench_serve_1k1k_c64.yaml").read_text())
+    second_bench.write_text(yaml.safe_dump({**load, "id": "bench_two"}))
+    variant_bad = {
+        **default_manifest,
+        "id": f"{_PILOT}.bad_perf",
+        "checks": [
+            default_manifest["checks"][1],
+            {**default_manifest["checks"][1], "load": "bench_two"},
+        ],
+    }
+    (bench / "evals" / f"{_PILOT}.bad_perf.yaml").write_text(
+        yaml.safe_dump(variant_bad)
+    )
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any("run one bench_serve check, got 2" in err for err in errors), errors

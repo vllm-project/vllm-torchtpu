@@ -71,15 +71,17 @@ def _load_runner_rules_from_schema(
     frozenset[str],
     dict[str, frozenset[str]],
     dict[str, frozenset[str]],
+    dict[str, frozenset[str]],
     dict[str, str],
 ]:
-    """Derive load kinds, runners, fixed suites, and allowed params from schema."""
+    """Derive load kinds, runners, fixed suites, and param rules from schema."""
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     props = schema["properties"]
     valid_kinds = frozenset(props["kind"]["enum"])
     valid_runners = frozenset(props["runner"]["enum"])
     kind_to_runners_mut: dict[str, set[str]] = {kind: set() for kind in valid_kinds}
     runner_allowed_params: dict[str, frozenset[str]] = {}
+    runner_required_params: dict[str, frozenset[str]] = {}
     runner_fixed_suite: dict[str, str] = {}
 
     for clause in schema.get("allOf", []):
@@ -87,9 +89,11 @@ def _load_runner_rules_from_schema(
         then_props = clause["then"]["properties"]
         kind = then_props["kind"]["const"]
         kind_to_runners_mut.setdefault(kind, set()).add(runner)
+        params_schema = then_props["params"]
         runner_allowed_params[runner] = frozenset(
-            then_props["params"]["propertyNames"]["enum"]
+            params_schema["propertyNames"]["enum"]
         )
+        runner_required_params[runner] = frozenset(params_schema.get("required", ()))
         suite_spec = then_props.get("suite")
         if isinstance(suite_spec, dict) and "const" in suite_spec:
             runner_fixed_suite[runner] = suite_spec["const"]
@@ -107,6 +111,7 @@ def _load_runner_rules_from_schema(
         valid_runners,
         kind_to_runners,
         runner_allowed_params,
+        runner_required_params,
         runner_fixed_suite,
     )
 
@@ -116,14 +121,12 @@ def _load_runner_rules_from_schema(
     VALID_RUNNERS,
     KIND_TO_RUNNERS,
     RUNNER_ALLOWED_PARAMS,
+    RUNNER_REQUIRED_PARAMS,
     RUNNER_FIXED_SUITE,
 ) = _load_runner_rules_from_schema(_DEFAULT_LOAD_SCHEMA_PATH)
 ACCURACY_RUNNERS = KIND_TO_RUNNERS["accuracy"]
 PERF_RUNNERS = KIND_TO_RUNNERS["perf"]
-SUPPORTED_FLOW_RUNNERS = frozenset(
-    {"lm_eval", "evalscope", "json_schema", "bench_serve"}
-)
-KNOWN_SUITE_RUNNERS: dict[str, str] = {
+SUPPORTED_FLOW_SUITES: dict[str, str] = {
     "mmlu_llama": "lm_eval",
     "mmlu_pro": "lm_eval",
     "gsm8k": "lm_eval",
@@ -132,6 +135,10 @@ KNOWN_SUITE_RUNNERS: dict[str, str] = {
     "mmmu_pro": "evalscope",
     "json_schema": "json_schema",
     "bench_serve": "bench_serve",
+}
+SUPPORTED_FLOW_RUNNERS = frozenset(SUPPORTED_FLOW_SUITES.values())
+KNOWN_SUITE_RUNNERS: dict[str, str] = {
+    **SUPPORTED_FLOW_SUITES,
     "agentx": "agentx",
 }
 VALID_GATES = frozenset({"required", "advisory", "off"})
@@ -497,6 +504,11 @@ def _validate_load_builtin(data: dict[str, Any], path: Path) -> None:
             f"{path}: param(s) {', '.join(unsupported_params)} not supported for "
             f"runner {runner!r} (allowed: {', '.join(sorted(allowed_params))})"
         )
+    missing_params = sorted(RUNNER_REQUIRED_PARAMS[runner] - set(params))
+    if missing_params:
+        raise ValueError(
+            f"{path}: runner {runner!r} requires param(s) {', '.join(missing_params)}"
+        )
     if runner == "lm_eval" and "task" in params and params["task"] != suite:
         raise ValueError(
             f"{path}: params.task {params['task']!r} must match suite {suite!r}"
@@ -516,6 +528,48 @@ def validate_check_tolerance(
             f"{label}: check {check.load!r} uses runner 'json_schema' and "
             f"requires tolerance 0.0, got {check.tolerance}"
         )
+
+
+def validate_active_flow_check(
+    load_spec: LoadSpec, check: EvalCheckSpec, *, label: str
+) -> None:
+    """Reject active checks that `run_eval_flow.sh --eval` cannot execute."""
+    if check.gate == "off":
+        return
+    if load_spec.runner not in SUPPORTED_FLOW_RUNNERS:
+        raise ValueError(
+            f"{label}: check {check.load!r} uses runner "
+            f"{load_spec.runner!r}, which run_eval_flow.sh --eval does not "
+            "execute yet"
+        )
+    if SUPPORTED_FLOW_SUITES.get(load_spec.suite) != load_spec.runner:
+        raise ValueError(
+            f"{label}: check {check.load!r} uses suite {load_spec.suite!r}, "
+            "which run_eval_flow.sh --eval does not support "
+            f"(supported suites: {', '.join(sorted(SUPPORTED_FLOW_SUITES))})"
+        )
+
+
+def validate_load_files(load_spec: LoadSpec, contract: ContractPaths) -> None:
+    """Validate repo-relative file references inside load params."""
+    if load_spec.runner != "json_schema":
+        return
+    task_config = load_spec.params.get("task_config")
+    if task_config is None:
+        return
+    resolved = _safe_rel_path(
+        contract.repo_root,
+        str(task_config),
+        label=f"{load_spec.path}: params.task_config",
+    )
+    if not resolved.is_file():
+        raise ValueError(
+            f"{load_spec.path}: params.task_config not found: {task_config!r}"
+        )
+
+
+class StaleGoldenParamsError(ValueError):
+    """Raised when a golden's `_meta.params` no longer matches its load."""
 
 
 def _validate_eval_builtin(data: dict[str, Any], path: Path) -> None:
@@ -728,13 +782,21 @@ def _require_engine(contract: ContractPaths, engine: str, *, label: str) -> None
 
 
 def render_engine(
-    engine_id: str, *, eval_ref: str | None = None, repo_root: Path | None = None
+    engine_id: str,
+    *,
+    eval_ref: str | None = None,
+    serve_only: bool = False,
+    repo_root: Path | None = None,
 ) -> str:
     """Render a YAML engine as the assignments a `configs/<id>.sh` makes.
 
-    The workload comes from `eval_ref`, by default the evaluation named after
-    the engine.
+    When `serve_only` is True, renders only the engine's serving settings
+    without reading any evaluation manifest. Otherwise, the workload comes from
+    `eval_ref` (`for_eval=True`), or by default from the evaluation named after
+    the engine (`for_eval=False`, for `--config`).
     """
+    if serve_only and eval_ref is not None:
+        raise ValueError("render-engine: --serve-only cannot be combined with --eval")
     contract = load_contract(repo_root)
     engine_path = contract.engines_dir / f"{engine_id}.yaml"
     _require_engine(contract, engine_id, label="render-engine")
@@ -743,6 +805,8 @@ def render_engine(
         engine_path,
         contract.schemas_dir / "engine.schema.json",
     )
+    if serve_only:
+        return engine_config.render_shell(engine)
     manifest = load_eval_manifest(
         resolve_eval_path(eval_ref or engine_id, contract),
         schemas_dir=contract.schemas_dir,
@@ -756,8 +820,11 @@ def render_engine(
             ),
         )
         for check in manifest.checks
+        if check.gate != "off"
     ]
-    return engine_config.render_shell(engine, manifest, checks)
+    return engine_config.render_shell(
+        engine, manifest, checks, for_eval=eval_ref is not None
+    )
 
 
 def resolve_eval_manifest(
@@ -791,15 +858,11 @@ def resolve_eval_manifest(
             schemas_dir=contract.schemas_dir,
             require_jsonschema=require_jsonschema,
         )
+        validate_load_files(load_spec, contract)
         validate_check_tolerance(load_spec, check, label=str(manifest_path))
         if check.gate == "off":
             continue
-        if load_spec.runner not in SUPPORTED_FLOW_RUNNERS:
-            raise ValueError(
-                f"{manifest_path}: check {check.load!r} uses runner "
-                f"{load_spec.runner!r}, which run_eval_flow.sh --eval does not "
-                "execute yet"
-            )
+        validate_active_flow_check(load_spec, check, label=str(manifest_path))
         if load_spec.suite in load_params:
             raise ValueError(
                 f"{manifest_path}: multiple active checks target suite "
@@ -868,38 +931,34 @@ def resolve_golden_path(
     return golden_path
 
 
-def _validate_golden_meta(
-    golden_path: Path, manifest: EvalManifest, load_spec: LoadSpec
+def validate_golden_meta(
+    data: dict[str, Any],
+    *,
+    label: str,
+    manifest: EvalManifest,
+    load_spec: LoadSpec,
 ) -> None:
-    data = baseline_policy.load_json_object(golden_path, label="golden")
-    if not baseline_policy.gated_entries(data):
-        raise ValueError(f"{golden_path}: golden baseline has no gated entries")
+    """Validate a golden JSON object's `_meta` block against manifest and load."""
     meta = data.get("_meta")
     if meta is None and load_spec.runner == "json_schema":
         return  # One fixed pass rule, shared by every engine.
     if not isinstance(meta, dict):
-        raise ValueError(f"{golden_path}: _meta must be a JSON object")
+        raise ValueError(f"{label}: _meta must be a JSON object")
     if meta.get("schema_version") != 1:
-        raise ValueError(f"{golden_path}: _meta.schema_version must be 1")
+        raise ValueError(f"{label}: _meta.schema_version must be 1")
     if meta.get("engine") != manifest.engine:
         raise ValueError(
-            f"{golden_path}: _meta.engine={meta.get('engine')!r} does not match "
+            f"{label}: _meta.engine={meta.get('engine')!r} does not match "
             f"manifest engine {manifest.engine!r}"
         )
     if meta.get("load") != load_spec.load_id:
         raise ValueError(
-            f"{golden_path}: _meta.load={meta.get('load')!r} does not match "
+            f"{label}: _meta.load={meta.get('load')!r} does not match "
             f"manifest check load {load_spec.load_id!r}"
-        )
-    if meta.get("params") != load_spec.params:
-        raise ValueError(
-            f"{golden_path}: _meta.params={meta.get('params')!r} does not match "
-            f"params {load_spec.params!r} of {load_spec.path}; calibrate the golden "
-            "again after a load changes"
         )
     runs = meta.get("runs", 1)
     if type(runs) is not int or runs < 1:
-        raise ValueError(f"{golden_path}: _meta.runs must be a positive integer")
+        raise ValueError(f"{label}: _meta.runs must be a positive integer")
     # Accuracy does not depend on the chip, so evaluations on different chips
     # may share one accuracy golden.
     if (
@@ -908,9 +967,26 @@ def _validate_golden_meta(
         and meta.get("accelerator") != manifest.accelerator
     ):
         raise ValueError(
-            f"{golden_path}: _meta.accelerator={meta.get('accelerator')!r} "
+            f"{label}: _meta.accelerator={meta.get('accelerator')!r} "
             f"does not match manifest accelerator {manifest.accelerator!r}"
         )
+    if not baseline_policy._json_equal(meta.get("params"), load_spec.params):
+        raise StaleGoldenParamsError(
+            f"{label}: _meta.params={meta.get('params')!r} does not match "
+            f"params {load_spec.params!r} of {load_spec.path}; calibrate the golden "
+            "again after a load changes"
+        )
+
+
+def _validate_golden_meta(
+    golden_path: Path, manifest: EvalManifest, load_spec: LoadSpec
+) -> None:
+    data = baseline_policy.load_json_object(golden_path, label="golden")
+    if not baseline_policy.gated_entries(data):
+        raise ValueError(f"{golden_path}: golden baseline has no gated entries")
+    validate_golden_meta(
+        data, label=str(golden_path), manifest=manifest, load_spec=load_spec
+    )
 
 
 def validate_repo(
@@ -932,6 +1008,7 @@ def validate_repo(
                     schemas_dir=contract.schemas_dir,
                     require_jsonschema=require_jsonschema,
                 )
+                validate_load_files(spec, contract)
                 loads[spec.load_id] = spec
             except ValueError as exc:
                 errors.append(str(exc))
@@ -975,6 +1052,9 @@ def validate_repo(
                         validate_check_tolerance(
                             loads[check.load], check, label=str(path)
                         )
+                        validate_active_flow_check(
+                            loads[check.load], check, label=str(path)
+                        )
                     except ValueError as exc:
                         errors.append(str(exc))
                     if check.gate != "off":
@@ -1011,6 +1091,27 @@ def validate_repo(
                     "'accelerator'"
                 )
 
+            if (
+                manifest.eval_id != manifest.engine
+                and (contract.engines_dir / f"{manifest.engine}.yaml").is_file()
+                and not (
+                    contract.legacy_configs_dir / f"{manifest.engine}.sh"
+                ).is_file()
+                and all(
+                    check.load in loads
+                    for check in manifest.checks
+                    if check.gate != "off"
+                )
+            ):
+                try:
+                    render_engine(
+                        manifest.engine,
+                        eval_ref=manifest.eval_id,
+                        repo_root=contract.repo_root,
+                    )
+                except ValueError as exc:
+                    errors.append(str(exc))
+
     return errors
 
 
@@ -1034,6 +1135,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     render_p.add_argument("--engine", required=True)
     render_p.add_argument("--eval", dest="eval_ref", default=None)
+    render_p.add_argument(
+        "--serve-only",
+        action="store_true",
+        help="Render only engine serving settings without reading an eval manifest.",
+    )
     render_p.add_argument("--repo-root", type=Path, default=None)
 
     subparsers.add_parser(
@@ -1057,7 +1163,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "render-engine":
         try:
             rendered = render_engine(
-                args.engine, eval_ref=args.eval_ref, repo_root=args.repo_root
+                args.engine,
+                eval_ref=args.eval_ref,
+                serve_only=args.serve_only,
+                repo_root=args.repo_root,
             )
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
