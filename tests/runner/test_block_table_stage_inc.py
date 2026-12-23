@@ -130,6 +130,7 @@ def test_incremental_pack_is_byte_identical_across_mutations(
     bt1.move_row(start_index + 1, start_index)
     _assert_equal(num_reqs=3)
     bt0.clear_row(start_index + 2)
+    _assert_equal(num_reqs=3)
     _assert_equal(num_reqs=2)
     assert bts._STAGE_INC_STATS["full"] == stats0["full"] + 1
 
@@ -517,8 +518,8 @@ def test_block_table_stage_inc_fallbacks_and_padded_growth(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """PCP/dummy fallbacks return zeroed buffers without dropping dirty rows,
-    and growing `num_reqs_padded` allocates a new warm buffer until `_INC_MAX_BUFS`
-    or reallocates when full."""
+    and growing `num_reqs_padded` allocates a second warm buffer while below
+    `_INC_MAX_BUFS`."""
     _enable_stage_inc(monkeypatch, check_count=5)
     bt = _make_bt(max_num_reqs=8, max_num_blocks_per_req=4)
     bt.add_row([1, 2], 0)
@@ -583,6 +584,77 @@ def test_block_table_stage_inc_fallbacks_and_padded_growth(
     assert r_incr._bt_inc_pool["bufs"][1]["t"].numel() == 32
     _drain_fence(r_incr)
     _drain_fence(r_stock)
+
+
+def test_block_table_stage_inc_eviction_reallocation_and_last_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """When all `_INC_MAX_BUFS` slots are occupied, packing a new larger
+    geometry evicts an idle non-`last` buffer and reallocates its tensor, and
+    evicts `last` when every other buffer stays in flight."""
+    _enable_stage_inc(monkeypatch, check_count=20)
+    bt = _make_bt(max_num_reqs=10, max_num_blocks_per_req=4)
+    for r in range(8):
+        bt.add_row([10 + r, 20 + r], r)
+    entries = [(0, bt, 4)]
+
+    # 1. Fill all `_INC_MAX_BUFS` slots with 4 distinct smaller geometries
+    #    (num_reqs_padded=4 -> 16 elements), then pack a 5th larger geometry
+    #    (num_reqs_padded=8 -> 32 elements) while all buffers are idle.
+    r_incr = _make_runner()
+    r_stock = _make_runner()
+    for start_idx in range(bts._INC_MAX_BUFS):
+        ctx = _make_ctx(num_reqs=2, start_index=start_idx)
+        got = bts.pack_and_upload_inc(r_incr, ctx, entries, num_reqs_padded=4)
+        want = am._pack_and_upload(r_stock, ctx, entries, num_reqs_padded=4)
+        assert torch.equal(got, want)
+        _drain_fence(r_incr)
+        _drain_fence(r_stock)
+
+    bufs = r_incr._bt_inc_pool["bufs"]
+    assert len(bufs) == bts._INC_MAX_BUFS
+    old_t0 = bufs[0]["t"]
+    assert old_t0.numel() == 16
+    assert r_incr._bt_inc_pool["last"] is bufs[-1]
+
+    ctx_large = _make_ctx(num_reqs=6, start_index=0)
+    got_large = bts.pack_and_upload_inc(r_incr, ctx_large, entries, num_reqs_padded=8)
+    want_large = am._pack_and_upload(r_stock, ctx_large, entries, num_reqs_padded=8)
+    assert torch.equal(got_large, want_large)
+    assert len(bufs) == bts._INC_MAX_BUFS
+    assert bufs[0]["t"] is not old_t0
+    assert bufs[0]["t"].numel() == 32
+    assert r_incr._bt_inc_pool["last"] is bufs[0]
+    _drain_fence(r_incr)
+    _drain_fence(r_stock)
+
+    # 2. Keep buffers 0.._INC_MAX_BUFS-2 in flight and release only `last`:
+    #    packing a new geometry must evict `last` instead of falling back.
+    r2 = _make_runner()
+    r2_stock = _make_runner()
+    for start_idx in range(bts._INC_MAX_BUFS):
+        ctx = _make_ctx(num_reqs=2, start_index=start_idx)
+        got = bts.pack_and_upload_inc(r2, ctx, entries, num_reqs_padded=4)
+        want = am._pack_and_upload(r2_stock, ctx, entries, num_reqs_padded=4)
+        assert torch.equal(got, want)
+        _drain_fence(r2_stock)
+
+    bufs2 = r2._bt_inc_pool["bufs"]
+    last_buf = bufs2[-1]
+    assert r2._bt_inc_pool["last"] is last_buf
+    _, release_last = r2._unfenced_h2d_sources.pop(-1)
+    release_last()
+
+    pool_full_before = bts._STAGE_INC_STATS["pool_full"]
+    ctx_fifth = _make_ctx(num_reqs=2, start_index=4)
+    got_fifth = bts.pack_and_upload_inc(r2, ctx_fifth, entries, num_reqs_padded=4)
+    want_fifth = am._pack_and_upload(r2_stock, ctx_fifth, entries, num_reqs_padded=4)
+    assert torch.equal(got_fifth, want_fifth)
+    assert bts._STAGE_INC_STATS["pool_full"] == pool_full_before
+    assert len(bufs2) == bts._INC_MAX_BUFS
+    assert r2._bt_inc_pool["last"] is last_buf
+    _drain_fence(r2)
+    _drain_fence(r2_stock)
 
 
 def test_stage_inc_shared_features_default_off_and_graph_neutral(

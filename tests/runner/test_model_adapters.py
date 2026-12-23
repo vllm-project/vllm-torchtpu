@@ -207,6 +207,49 @@ def test_build_attention_metadata_without_owned_metadata_runs_the_group_walk(
     assert built["attn.0"].block_tables.numel() == 16
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_runner_stage_block_table_uploads_selects_incremental_packer(
+    monkeypatch, enabled
+):
+    from model_features_test_utils import turn_on
+
+    from vllm_torchtpu.runner import block_table_staging
+
+    if enabled:
+        turn_on(monkeypatch, block_table_stage_inc=True)
+    monkeypatch.setattr(block_table_staging, "PIN_MEMORY", False)
+
+    seen_packers = []
+
+    def spy(runner, ctx, num_reqs_padded, *args, **kwargs):
+        seen_packers.append(kwargs.get("packer"))
+        return stage_block_table_uploads(runner, ctx, num_reqs_padded, *args, **kwargs)
+
+    monkeypatch.setattr(tpu_runner, "stage_block_table_uploads", spy)
+
+    expected_packer = block_table_staging.pack_and_upload_inc if enabled else None
+
+    runner1 = _metadata_runner(None)
+    bt1 = runner1.input_batch.block_table[0]
+    bt1.get_numpy_array.return_value = bt1.get_cpu_tensor.return_value.numpy()
+    bt1.drain_dirty_rows.return_value = (None, True)
+    built1, spec1 = TPUModelRunner._build_attention_metadata(runner1, num_reqs=4)
+    assert set(built1) == {"attn.0"} and spec1 is None
+    assert built1["attn.0"].block_tables.numel() == 16
+
+    runner2 = _metadata_runner(None)
+    bt2 = runner2.input_batch.block_table[0]
+    bt2.get_numpy_array.return_value = bt2.get_cpu_tensor.return_value.numpy()
+    bt2.drain_dirty_rows.return_value = (None, True)
+    built2 = TPUModelRunner.build_attention_metadata_for_layers(
+        runner2, layer_names=["attn.0"], num_reqs_padded=4
+    )
+    assert set(built2) == {"attn.0"}
+    assert built2["attn.0"].block_tables.numel() == 16
+
+    assert seen_packers == [expected_packer, expected_packer]
+
+
 @pytest.mark.parametrize("model_kwargs", [None, {"extra": 7}])
 def test_forward_model_passes_adapter_kwargs(model_kwargs):
     seen = {}
