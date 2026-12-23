@@ -62,7 +62,7 @@ def _tiny_config() -> Qwen4ExpTextConfig:
         layer_types=["linear_attention"] * 3 + ["full_attention"],
         # Keep the target shardable at TP=8 and preserve the GDN 3:1 V/K ratio.
         num_attention_heads=8,
-        num_key_value_heads=2,
+        num_key_value_heads=4,
         head_dim=128,
         linear_num_key_heads=8,
         linear_num_value_heads=24,
