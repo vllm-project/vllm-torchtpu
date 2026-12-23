@@ -71,15 +71,17 @@ def _load_runner_rules_from_schema(
     frozenset[str],
     dict[str, frozenset[str]],
     dict[str, frozenset[str]],
+    dict[str, frozenset[str]],
     dict[str, str],
 ]:
-    """Derive load kinds, runners, fixed suites, and allowed params from schema."""
+    """Derive load kinds, runners, fixed suites, and param rules from schema."""
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     props = schema["properties"]
     valid_kinds = frozenset(props["kind"]["enum"])
     valid_runners = frozenset(props["runner"]["enum"])
     kind_to_runners_mut: dict[str, set[str]] = {kind: set() for kind in valid_kinds}
     runner_allowed_params: dict[str, frozenset[str]] = {}
+    runner_required_params: dict[str, frozenset[str]] = {}
     runner_fixed_suite: dict[str, str] = {}
 
     for clause in schema.get("allOf", []):
@@ -87,9 +89,11 @@ def _load_runner_rules_from_schema(
         then_props = clause["then"]["properties"]
         kind = then_props["kind"]["const"]
         kind_to_runners_mut.setdefault(kind, set()).add(runner)
+        params_schema = then_props["params"]
         runner_allowed_params[runner] = frozenset(
-            then_props["params"]["propertyNames"]["enum"]
+            params_schema["propertyNames"]["enum"]
         )
+        runner_required_params[runner] = frozenset(params_schema.get("required", ()))
         suite_spec = then_props.get("suite")
         if isinstance(suite_spec, dict) and "const" in suite_spec:
             runner_fixed_suite[runner] = suite_spec["const"]
@@ -107,6 +111,7 @@ def _load_runner_rules_from_schema(
         valid_runners,
         kind_to_runners,
         runner_allowed_params,
+        runner_required_params,
         runner_fixed_suite,
     )
 
@@ -116,6 +121,7 @@ def _load_runner_rules_from_schema(
     VALID_RUNNERS,
     KIND_TO_RUNNERS,
     RUNNER_ALLOWED_PARAMS,
+    RUNNER_REQUIRED_PARAMS,
     RUNNER_FIXED_SUITE,
 ) = _load_runner_rules_from_schema(_DEFAULT_LOAD_SCHEMA_PATH)
 ACCURACY_RUNNERS = KIND_TO_RUNNERS["accuracy"]
@@ -498,6 +504,11 @@ def _validate_load_builtin(data: dict[str, Any], path: Path) -> None:
             f"{path}: param(s) {', '.join(unsupported_params)} not supported for "
             f"runner {runner!r} (allowed: {', '.join(sorted(allowed_params))})"
         )
+    missing_params = sorted(RUNNER_REQUIRED_PARAMS[runner] - set(params))
+    if missing_params:
+        raise ValueError(
+            f"{path}: runner {runner!r} requires param(s) {', '.join(missing_params)}"
+        )
     if runner == "lm_eval" and "task" in params and params["task"] != suite:
         raise ValueError(
             f"{path}: params.task {params['task']!r} must match suite {suite!r}"
@@ -771,13 +782,21 @@ def _require_engine(contract: ContractPaths, engine: str, *, label: str) -> None
 
 
 def render_engine(
-    engine_id: str, *, eval_ref: str | None = None, repo_root: Path | None = None
+    engine_id: str,
+    *,
+    eval_ref: str | None = None,
+    serve_only: bool = False,
+    repo_root: Path | None = None,
 ) -> str:
     """Render a YAML engine as the assignments a `configs/<id>.sh` makes.
 
-    The workload comes from `eval_ref`, by default the evaluation named after
-    the engine.
+    When `serve_only` is True, renders only the engine's serving settings
+    without reading any evaluation manifest. Otherwise, the workload comes from
+    `eval_ref` (`for_eval=True`), or by default from the evaluation named after
+    the engine (`for_eval=False`, for `--config`).
     """
+    if serve_only and eval_ref is not None:
+        raise ValueError("render-engine: --serve-only cannot be combined with --eval")
     contract = load_contract(repo_root)
     engine_path = contract.engines_dir / f"{engine_id}.yaml"
     _require_engine(contract, engine_id, label="render-engine")
@@ -786,6 +805,8 @@ def render_engine(
         engine_path,
         contract.schemas_dir / "engine.schema.json",
     )
+    if serve_only:
+        return engine_config.render_shell(engine)
     manifest = load_eval_manifest(
         resolve_eval_path(eval_ref or engine_id, contract),
         schemas_dir=contract.schemas_dir,
@@ -799,8 +820,11 @@ def render_engine(
             ),
         )
         for check in manifest.checks
+        if check.gate != "off"
     ]
-    return engine_config.render_shell(engine, manifest, checks)
+    return engine_config.render_shell(
+        engine, manifest, checks, for_eval=eval_ref is not None
+    )
 
 
 def resolve_eval_manifest(
@@ -1067,6 +1091,27 @@ def validate_repo(
                     "'accelerator'"
                 )
 
+            if (
+                manifest.eval_id != manifest.engine
+                and (contract.engines_dir / f"{manifest.engine}.yaml").is_file()
+                and not (
+                    contract.legacy_configs_dir / f"{manifest.engine}.sh"
+                ).is_file()
+                and all(
+                    check.load in loads
+                    for check in manifest.checks
+                    if check.gate != "off"
+                )
+            ):
+                try:
+                    render_engine(
+                        manifest.engine,
+                        eval_ref=manifest.eval_id,
+                        repo_root=contract.repo_root,
+                    )
+                except ValueError as exc:
+                    errors.append(str(exc))
+
     return errors
 
 
@@ -1090,6 +1135,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     render_p.add_argument("--engine", required=True)
     render_p.add_argument("--eval", dest="eval_ref", default=None)
+    render_p.add_argument(
+        "--serve-only",
+        action="store_true",
+        help="Render only engine serving settings without reading an eval manifest.",
+    )
     render_p.add_argument("--repo-root", type=Path, default=None)
 
     subparsers.add_parser(
@@ -1113,7 +1163,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "render-engine":
         try:
             rendered = render_engine(
-                args.engine, eval_ref=args.eval_ref, repo_root=args.repo_root
+                args.engine,
+                eval_ref=args.eval_ref,
+                serve_only=args.serve_only,
+                repo_root=args.repo_root,
             )
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)

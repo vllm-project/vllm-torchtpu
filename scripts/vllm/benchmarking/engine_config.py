@@ -97,15 +97,24 @@ def parse_engine(data: dict[str, Any], path: Path, schema_path: Path) -> EngineS
 
 
 def _accuracy_tolerance(
-    manifest: EvalManifest, checks: Sequence[tuple[EvalCheckSpec, LoadSpec]]
+    manifest: EvalManifest,
+    checks: Sequence[tuple[EvalCheckSpec, LoadSpec]],
+    *,
+    for_eval: bool = False,
 ) -> float:
     """The one EVAL_TOLERANCE a `--config` run applies to every accuracy task."""
     tolerances = {
         _DEFAULT_ACCURACY_TOLERANCE if check.tolerance is None else check.tolerance
         for check, load in checks
-        if load.kind == "accuracy" and load.runner != "json_schema"
+        if check.gate != "off"
+        and load.kind == "accuracy"
+        and load.runner != "json_schema"
     }
     if len(tolerances) > 1:
+        if for_eval:
+            # Under --eval, check_regression.py applies each check's own
+            # tolerance from the manifest; EVAL_TOLERANCE is unused.
+            return _DEFAULT_ACCURACY_TOLERANCE
         raise ValueError(
             f"{manifest.path}: accuracy checks use different tolerances "
             f"{sorted(tolerances)}, but the shell scripts take one EVAL_TOLERANCE"
@@ -114,15 +123,21 @@ def _accuracy_tolerance(
 
 
 def _workload_settings(
-    manifest: EvalManifest, checks: Sequence[tuple[EvalCheckSpec, LoadSpec]]
+    manifest: EvalManifest,
+    checks: Sequence[tuple[EvalCheckSpec, LoadSpec]],
+    *,
+    for_eval: bool = False,
 ) -> dict[str, str]:
-    bench = [(check, load) for check, load in checks if load.runner == "bench_serve"]
+    active_checks = [(check, load) for check, load in checks if check.gate != "off"]
+    bench = [
+        (check, load) for check, load in active_checks if load.runner == "bench_serve"
+    ]
     if len(bench) > 1:
         raise ValueError(
             f"{manifest.path}: the shell scripts run one bench_serve check, "
             f"got {len(bench)}"
         )
-    tolerance = str(_accuracy_tolerance(manifest, checks))
+    tolerance = str(_accuracy_tolerance(manifest, active_checks, for_eval=for_eval))
     if not bench:
         # An accuracy-only evaluation sends no benchmark traffic. The scripts
         # still require a range ratio, which nothing then reads.
@@ -154,14 +169,16 @@ def _workload_settings(
 
 def render_shell(
     engine: EngineSpec,
-    manifest: EvalManifest,
-    checks: Sequence[tuple[EvalCheckSpec, LoadSpec]],
+    manifest: EvalManifest | None = None,
+    checks: Sequence[tuple[EvalCheckSpec, LoadSpec]] = (),
+    *,
+    for_eval: bool = False,
 ) -> str:
-    """Render the assignments a legacy `configs/<id>.sh` would make."""
-    if manifest.engine != engine.engine_id:
-        raise ValueError(
-            f"{manifest.path}: engine is {manifest.engine!r}, not {engine.engine_id!r}"
-        )
+    """Render the assignments a legacy `configs/<id>.sh` would make.
+
+    When `manifest` is None (`--serve-only`), emit only the engine's serving
+    settings so the server can boot without reading an evaluation manifest.
+    """
     settings = {
         "MODEL": engine.hf_id,
         "TENSOR_PARALLELISM": str(engine.tensor_parallel_size),
@@ -170,8 +187,14 @@ def render_shell(
         "MMLU_PRO_DISABLE_MULTITURN_ARGS": str(
             engine.mmlu_pro_disable_multiturn_args
         ).lower(),
-        **_workload_settings(manifest, checks),
     }
+    if manifest is not None:
+        if manifest.engine != engine.engine_id:
+            raise ValueError(
+                f"{manifest.path}: engine is {manifest.engine!r}, "
+                f"not {engine.engine_id!r}"
+            )
+        settings.update(_workload_settings(manifest, checks, for_eval=for_eval))
     for name, value in (
         ("QUANTIZATION", engine.quantization),
         ("MAX_NUM_SEQS", engine.max_num_seqs),

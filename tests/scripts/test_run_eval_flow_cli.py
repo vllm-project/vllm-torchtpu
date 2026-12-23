@@ -3244,11 +3244,23 @@ def test_eval_manifest_unsets_caller_bench_env_vars_and_keeps_warmup(flow):
 _YAML_ENGINE = "qwen3.5-35b-fp8-tp4-ep"
 
 
+def _stub_passing_check_regression(flow: _Flow) -> None:
+    """Stub check_regression.py so --eval tests without seeded metrics write PASS."""
+    (flow._bench_dir / "check_regression.py").write_text(
+        _PYTHON_RECORD_ARGV
+        + """
+    if "--output-json" in sys.argv:
+        out_path = pathlib.Path(sys.argv[sys.argv.index("--output-json") + 1])
+        out_path.write_text('{"verdict": "PASS"}\\n')
+"""
+    )
+
+
 @pytest.mark.parametrize("use_eval_flag", [False, True])
 def test_yaml_engine_starts_server_with_engine_and_load_settings(flow, use_eval_flag):
     """--config and --eval both serve and benchmark what the YAML layers declare."""
     flow.stub_python_script("upload_results")
-    flow.stub_python_script("check_regression")
+    _stub_passing_check_regression(flow)
     selector = "--eval" if use_eval_flag else "--config"
     perf_args = [] if use_eval_flag else ["--skip-perf-check"]
     proc = subprocess.run(
@@ -3326,7 +3338,7 @@ def _split_eval(flow: _Flow, kind: str) -> str:
 @pytest.mark.parametrize("kind", ["accuracy", "speed"])
 def test_one_engine_runs_accuracy_and_speed_evals_separately(flow, kind):
     flow.stub_python_script("upload_results")
-    flow.stub_python_script("check_regression")
+    _stub_passing_check_regression(flow)
     proc = _run_eval_manifest(
         flow, _split_eval(flow, kind), env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
     )
@@ -3341,7 +3353,7 @@ def test_one_engine_runs_accuracy_and_speed_evals_separately(flow, kind):
 def test_evals_of_one_engine_keep_separate_default_results_dirs(flow):
     """--eval deletes earlier results, so the second eval must not reuse the dir."""
     flow.stub_python_script("upload_results")
-    flow.stub_python_script("check_regression")
+    _stub_passing_check_regression(flow)
     artifacts = flow._tmp_path / "artifacts"
     for kind in ("accuracy", "speed"):
         proc = subprocess.run(
@@ -3386,3 +3398,143 @@ def test_benchmark_run_of_an_accuracy_only_eval_is_an_error(flow):
     assert proc.returncode == 1
     assert "has no benchmark traffic to run" in proc.stdout
     assert flow.argv("vllm") == []
+
+
+def test_run_benchmarks_serve_only_boots_yaml_engine_without_default_eval(flow):
+    """--serve-only renders engine settings alone without reading evals/<id>.yaml."""
+    (flow._bench_dir / "evals" / f"{_YAML_ENGINE}.yaml").unlink()
+    proc = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            _YAML_ENGINE,
+            "--serve-only",
+            "--dry-run",
+            "--results-dir",
+            str(flow.results_dir),
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "vllm serve Qwen/Qwen3.5-35B-A3B-FP8" in proc.stdout
+    assert "SPEC_K_LIST" not in proc.stdout
+
+
+def test_run_benchmarks_eval_unsets_ambient_bench_env_vars(flow):
+    """Direct run_benchmarks.sh --eval ignores ambient caller bench overrides."""
+    load_path = flow._bench_dir / "loads" / "bench_serve_8k1k_c16.yaml"
+    load_path.write_text(
+        "schema_version: 1\n"
+        "id: bench_serve_8k1k_c16\n"
+        "kind: perf\n"
+        "runner: bench_serve\n"
+        "suite: bench_serve\n"
+        "params:\n"
+        "  isl_osl: ['8192:1024']\n"
+        "  concurrency: [16]\n"
+        "  random_range_ratio: 0.8\n"
+    )
+    eval_path = flow._bench_dir / "evals" / f"{_YAML_ENGINE}.8k1k.yaml"
+    eval_path.write_text(
+        "schema_version: 1\n"
+        f"id: {_YAML_ENGINE}.8k1k\n"
+        f"engine: {_YAML_ENGINE}\n"
+        "accelerator: v7x\n"
+        "checks:\n"
+        "  - load: bench_serve_8k1k_c16\n"
+        "    golden: null\n"
+        "    gate: required\n"
+    )
+    proc = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            _YAML_ENGINE,
+            "--eval",
+            f"{_YAML_ENGINE}.8k1k",
+            "--dry-run",
+            "--results-dir",
+            str(flow.results_dir),
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(
+            {
+                "NUM_PROMPTS": "7",
+                "BENCHMARK_TEMPERATURE": "0.9",
+                "EXTRA_BENCH_ARGS": "--num-prompts 3",
+                "DATASET_NAME": "sharegpt",
+                "DATASET_PATH": "/tmp/leaked.json",
+                "BENCHMARK_EXTRA_BODY": '{"leaked": true}',
+                "BENCHMARK_WARMUP_RUNS": "1",
+            }
+        ),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    cfg = json.loads((flow.results_dir / "config.json").read_text())
+    assert cfg["dataset_name"] == "random"
+    assert cfg["benchmark_temperature"] is None
+    assert cfg["num_prompts"] == 320
+    assert cfg["benchmark_extra_body"] is None
+    assert cfg["benchmark_warmup_runs"] == 1
+    assert "--num-prompts 3" not in proc.stdout
+
+
+def test_config_on_yaml_engine_keeps_legacy_suites_and_uses_default_eval_load_params(
+    flow,
+):
+    """--config keeps legacy suites (mmlu_llama) and uses default eval load params."""
+    flow.stub_python_script("upload_results")
+    flow.stub_python_script("check_regression")
+    mmlu_load = flow._bench_dir / "loads" / "mmlu_pro.yaml"
+    mmlu_load.write_text(
+        "schema_version: 1\n"
+        "id: mmlu_pro\n"
+        "kind: accuracy\n"
+        "runner: lm_eval\n"
+        "suite: mmlu_pro\n"
+        "params:\n"
+        "  task: mmlu_pro\n"
+        "  limit: 250\n"
+        "  num_concurrent: 32\n"
+        '  seed: "7,8,None,9"\n'
+    )
+    proc = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_eval_flow.sh"),
+            "--config",
+            _YAML_ENGINE,
+            "--run-lm-eval",
+            "--skip-perf-check",
+            "--skip-db-upload",
+            "--results-dir",
+            str(flow.results_dir),
+            "--served-model-name",
+            "FixtureOrg/Fixture-Model",
+            *flow.host_args,
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env({"TPU_ACCELERATOR_TYPE": "tpu7x"}),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    # Legacy --run-lm-eval suite selection still runs both mmlu_llama and mmlu_pro.
+    tasks = flow.values("lm_eval", "--tasks")
+    assert tasks == ["mmlu_llama", "mmlu_pro"]
+    limits = dict(zip(tasks, flow.values("lm_eval", "--limit"), strict=True))
+    seeds = dict(zip(tasks, flow.values("lm_eval", "--seed"), strict=True))
+    model_args = dict(zip(tasks, flow.values("lm_eval", "--model_args"), strict=True))
+    # mmlu_pro takes its params from the default eval's load; mmlu_llama keeps defaults.
+    assert limits == {"mmlu_llama": "100", "mmlu_pro": "250"}
+    assert seeds["mmlu_pro"] == "7,8,None,9"
+    assert seeds["mmlu_llama"] == "0,1234,None,1234"
+    assert "num_concurrent=32" in model_args["mmlu_pro"]
+    assert "num_concurrent=128" in model_args["mmlu_llama"]

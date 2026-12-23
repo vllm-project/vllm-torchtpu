@@ -19,9 +19,12 @@ task_configs/ lm_eval_tasks/ structured_schemas/ datasets/   files a load points
 
 - A load ID names the suite, then what differs: `bench_serve_1k1k_c64` sends
   1024 input and 1024 output tokens at 64 concurrent requests.
-- The eval named `<engine>` is the default one, which `--config <engine>` runs.
-  Others add what differs: `<engine>.accuracy`, `<engine>.speed`,
-  `<engine>.agentx`, `<engine>.v6e`.
+- The eval named `<engine>` is the default one. `--config <engine>` takes its
+  benchmark traffic, tolerances, and matching suite parameters from this eval
+  while keeping its own suite selection (for example `--run-lm-eval` or
+  `--eval-suites`). Use `--eval <engine>` to run the full eval manifest and
+  write `gate_result.json`. Other evals add what differs: `<engine>.accuracy`,
+  `<engine>.speed`, `<engine>.agentx`, `<engine>.v6e`.
 - A golden belongs to an engine and a load, plus the chip for speed. It never
   belongs to an eval, so two evals can name the same one. The speed load of the
   default eval uses the short name, because `--config` finds goldens by name.
@@ -123,9 +126,10 @@ task_configs/ lm_eval_tasks/ structured_schemas/ datasets/   files a load points
 
 Most configs are shell files in `configs/`. Add your own by copying an existing one.
 
-`qwen3.5-35b-fp8-tp4-ep` is a YAML engine in `engines/`. `--config` and `--eval`
-take it by the same name as a shell config, and both run its default eval (see
-[What goes where](#what-goes-where)).
+`qwen3.5-35b-fp8-tp4-ep` is a YAML engine in `engines/`. `--eval` runs its
+default eval manifest; `--config` takes the engine settings, benchmark traffic,
+and matching suite parameters from that default eval while keeping its own suite
+selection (see [What goes where](#what-goes-where)).
 
 An engine is either `engines/<id>.yaml` or `configs/<id>.sh`, never both:
 `validate_evals.py` rejects a name that has both. To see the shell variables an

@@ -208,7 +208,9 @@ fi
 CONFIG_FILE="$SCRIPT_DIR/configs/${CONFIG_NAME}.sh"
 if [ -f "$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml" ]; then
     RENDER_ARGS=(--engine "$CONFIG_NAME")
-    if [ -n "$EVAL_REF" ]; then
+    if [ "$SERVE_ONLY" = "1" ]; then
+        RENDER_ARGS+=(--serve-only)
+    elif [ -n "$EVAL_REF" ]; then
         RENDER_ARGS+=(--eval "$EVAL_REF")
     fi
     CONFIG_SOURCE=$(python3 "$SCRIPT_DIR/validate_evals.py" render-engine "${RENDER_ARGS[@]}") || exit 1
@@ -223,6 +225,12 @@ else
     find "$SCRIPT_DIR/engines/" -name '*.yaml' -print0 2>/dev/null | xargs -0 -I{} basename {} .yaml
     find "$SCRIPT_DIR/configs/" -name '*.sh' -print0 2>/dev/null | xargs -0 -I{} basename {} .sh
     exit 1
+fi
+
+if [ -n "$EVAL_REF" ]; then
+    # Under --eval, ignore ambient caller benchmark overrides so the declared
+    # load owns the protocol; BENCHMARK_WARMUP_RUNS remains allowed.
+    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE EXTRA_BENCH_ARGS BENCHMARK_EXTRA_BODY
 fi
 
 # Defaults (config can override)
@@ -347,17 +355,19 @@ if [ "$BENCHMARK_MODE" = "serving" ] && [ -z "${ISL_OSL_CONFIGS// /}" ] && [ "$S
 fi
 
 if [ "$BENCHMARK_MODE" != "spec_bench" ]; then
-    if [ -z "$RANDOM_RANGE_RATIO" ]; then
-        echo "ERROR: Config must set RANDOM_RANGE_RATIO"
-        exit 1
-    fi
-    if [ -z "$EVAL_TOLERANCE" ]; then
-        echo "ERROR: Config must set EVAL_TOLERANCE"
-        exit 1
-    fi
-    if [ "$RANGE_RATIO_STYLE" != "symmetric" ] && [ "$RANGE_RATIO_STYLE" != "min" ]; then
-        echo "ERROR: RANGE_RATIO_STYLE must be 'symmetric' or 'min'"
-        exit 1
+    if [ "$SERVE_ONLY" != "1" ]; then
+        if [ -z "$RANDOM_RANGE_RATIO" ]; then
+            echo "ERROR: Config must set RANDOM_RANGE_RATIO"
+            exit 1
+        fi
+        if [ -z "$EVAL_TOLERANCE" ]; then
+            echo "ERROR: Config must set EVAL_TOLERANCE"
+            exit 1
+        fi
+        if [ "$RANGE_RATIO_STYLE" != "symmetric" ] && [ "$RANGE_RATIO_STYLE" != "min" ]; then
+            echo "ERROR: RANGE_RATIO_STYLE must be 'symmetric' or 'min'"
+            exit 1
+        fi
     fi
 else
     if [ "$START_SERVER" != "1" ]; then

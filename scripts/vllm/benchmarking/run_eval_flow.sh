@@ -424,7 +424,7 @@ run_lm_eval() {
     local load_num_concurrent="128"
     local load_seed="0,1234,None,1234"
     local load_limit=""
-    if [ -n "$EVAL_MANIFEST_FILE" ]; then
+    if [ "$EVAL_LOAD_PARAMS_JSON" != "{}" ]; then
         local _task_params
         _task_params=$(python3 -c '
 import json, shlex, sys
@@ -584,7 +584,7 @@ run_mm_eval() {
     local mm_workdir="${RESULTS_DIR}/${task}_evalscope"
     local mm_limit="${MM_EVAL_LIMIT:-4}"
     local mm_batch_size="${MM_EVAL_BATCH_SIZE:-128}"
-    if [ -n "$EVAL_MANIFEST_FILE" ]; then
+    if [ "$EVAL_LOAD_PARAMS_JSON" != "{}" ]; then
         local _mm_params
         _mm_params=$(python3 -c '
 import json, shlex, sys
@@ -730,6 +730,12 @@ if [ -f "$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml" ]; then
     CONFIG_FILE="$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml"
     if [ -n "$EVAL_MANIFEST_FILE" ]; then
         ENGINE_EVAL_ARGS=(--eval "$EVAL_MANIFEST_FILE")
+    else
+        # Under --config on a YAML engine, keep legacy suite selection while
+        # taking load parameters for suites named in the default evaluation so
+        # both entry points send the same parameters for shared goldens.
+        _default_eval_json=$(python3 "$SCRIPT_DIR/validate_evals.py" resolve --eval "$CONFIG_NAME") || exit 1
+        EVAL_LOAD_PARAMS_JSON=$(python3 -c 'import json, sys; print(json.dumps(json.loads(sys.argv[1]).get("load_params") or {}, sort_keys=True))' "$_default_eval_json") || exit 1
     fi
     CONFIG_SOURCE=$(python3 "$SCRIPT_DIR/validate_evals.py" render-engine --engine "$CONFIG_NAME" "${ENGINE_EVAL_ARGS[@]}") || exit 1
 elif [ -f "$CONFIG_FILE" ]; then
@@ -767,7 +773,7 @@ _config_vars=$(
 }
 eval "$_config_vars"
 
-if [ -n "$EVAL_MANIFEST_FILE" ]; then
+if [ "$EVAL_LOAD_PARAMS_JSON" != "{}" ]; then
     _js_task_cfg=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("json_schema", {}).get("task_config", ""))' "$EVAL_LOAD_PARAMS_JSON")
     if [ -n "$_js_task_cfg" ]; then
         if [ -f "$_js_task_cfg" ]; then
@@ -1036,7 +1042,7 @@ if isinstance(max_seqs, int) and not isinstance(max_seqs, bool) and max_seqs > 0
 else:
     print(16)
 ' "$RESULTS_DIR/config.json")
-if [ -n "$EVAL_MANIFEST_FILE" ]; then
+if [ "$EVAL_LOAD_PARAMS_JSON" != "{}" ]; then
     _js_conc=$(python3 -c 'import json, sys; v = json.loads(sys.argv[1]).get("json_schema", {}).get("num_concurrent"); print("" if v is None else v)' "$EVAL_LOAD_PARAMS_JSON")
     if [ -n "$_js_conc" ]; then
         JSON_SCHEMA_CONCURRENCY="$_js_conc"
