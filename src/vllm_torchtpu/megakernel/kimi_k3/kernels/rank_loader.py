@@ -51,6 +51,8 @@ PREFILL_EXPERTS = "prefill-experts"  # a pre-shard's prefill-layout expert files
 PREFILL_COMMON = ("attn_res", "attn_norm", "mlp_res", "ffn_norm", "dense_gu", "dense_down")
 PREFILL_IO = ("embedding", "lm_head", "output_res", "final_norm")
 PREFILL_KDA = ("k_gate", "k_fb", "k_projection", "k_conv", "k_a_log", "k_dt", "k_norm", "k_o")
+# The prefill stage's KDA families: also every head group's update-rate weight (:func:`kda_rate_weight`).
+PREFILL_STAGE_KDA = PREFILL_KDA + ("k_rates",)
 PREFILL_MLA = ("m_qa", "m_qb", "m_ka", "m_kb", "m_gate", "m_qnorm", "m_knorm", "m_o")
 PREFILL_MOE_DENSE = ("router", "router_bias", "latent_norm")
 # Prefill families that are the decoder's tensors as loaded (EP8 experts; k_o
@@ -345,6 +347,31 @@ def read_kda_gate(rank_dir, lo: int, hi: int) -> np.ndarray:
     """KDA layers ``[lo, hi)``'s ``k_gate`` (:func:`kda_gate_source`)."""
     source = kda_gate_source(rank_dir)
     return split_kda_projection({source: rank_dir.read_dense_layers(source, lo, hi)})["k_gate"]
+
+
+KDA_RATE_COLUMN = 4 * 384  # a head group's k_projection: q, k, v and output gate columns, then its update rates
+
+
+def read_kda_rate_columns(rank_dir, lo: int, hi: int) -> np.ndarray:
+    """KDA layers ``[lo, hi)``'s update-rate columns of ``rank_dir``'s
+    ``k_projection`` (``[L, hidden, 3]``), read a layer at a time."""
+    layers = []
+    for layer in range(lo, hi):
+        projection = split_kda_projection(
+            {"k_projection": rank_dir.read_dense_layers("k_projection", layer, layer + 1)})["k_projection"]
+        layers.append(projection[..., KDA_RATE_COLUMN:KDA_RATE_COLUMN + 3])
+    return np.concatenate(layers)
+
+
+def kda_rate_weight(columns) -> np.ndarray:
+    """Every head group's update-rate columns (``[L, groups, hidden, 3]``, the
+    TP32 ranks in order) as one ``[L, hidden, 128]`` weight: group ``j``'s at
+    lanes ``3 j``, the rest zero."""
+    layers, groups, hidden, heads = columns.shape
+    if groups * heads > 128:
+        raise ValueError(f"{groups} head groups' update rates do not fit 128 lanes")
+    merged = np.transpose(columns, (0, 2, 1, 3)).reshape(layers, hidden, groups * heads)
+    return np.ascontiguousarray(np.pad(merged, ((0, 0), (0, 0), (0, 128 - groups * heads))))
 
 
 # Host bytes one rank may hold in flight while loading. Eight ranks share a
@@ -746,7 +773,8 @@ def iter_prefill_stage_rank(presharded, projection_cache, core: int, first: int,
     families stacked as ``[L, 4, ...]`` head groups (KDA output projections
     ``[L, 1536, 7168]``, the groups' rows in order; the MLA output gate and
     projection of all 96 heads, ``[L, 7168, 12288]`` and ``[L, 12288, 7168]``
-    in TP32 rank order), EP4 x TP2 experts
+    in TP32 rank order), every head group's update-rate weight ``k_rates``
+    (:func:`kda_rate_weight`, ``[L, hidden, 128]``), EP4 x TP2 experts
     ``[L, 224, ...]`` (per expert file, as ``family@index/count`` parts),
     the vocabulary shards of the first (embedding) and the last (LM head)
     stage. Reads run on threads with at most ``KernelConfig.load_inflight_gb``
@@ -829,6 +857,10 @@ def iter_prefill_stage_rank(presharded, projection_cache, core: int, first: int,
                 jobs.append((("kda", name), layer_bytes(own.spec(name), kda_hi - kda_lo, 8),
                              functools.partial(head_groups, name, kda_lo, kda_hi,
                                                1 if name == "k_o" else None)))
+
+        def every_rate_weight():
+            return kda_rate_weight(np.stack([read_kda_rate_columns(d, kda_lo, kda_hi) for d in every], axis=1))
+        jobs.append((("kda", "k_rates"), layer_bytes(own.spec("k_projection"), 2), every_rate_weight))
     mla_lo, mla_hi = slots["mla"]
     if mla_hi > mla_lo:
         for name in PREFILL_MLA:

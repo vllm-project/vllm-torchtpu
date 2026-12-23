@@ -3972,12 +3972,13 @@ def kda_prefill_tiled_body(
     attended rows are in ``out_bufs[buf]`` (and their store started),
     ``released(t, buf)`` before that buffer is next written or the block's
     stores are drained, so ``sent`` may read the buffer until then.
-    ``rates``: ``(weight_vmem, rates_vmem, first, group, groups)``: the
-    update rates come from one ``[tile, 128]`` product of the tile's rows
+    ``rates``: ``(weight_vmem, rates_vmem, first, group, groups, lane)``:
+    the update rates come from one ``[tile, 128]`` product of the tile's rows
     with ``weight_vmem`` (``[hidden, 128]``, head group ``j``'s three
-    update-rate columns at lanes ``3 j``), which the ``first`` group of a
-    block runs into the tile's rows of ``rates_vmem`` (``[block tiles *
-    tile, 128]``), and every group reads its own at lanes ``3 group``; the
+    update-rate columns at lanes ``lane + 3 j``, ``lane`` traced), which the
+    ``first`` group of a block runs into the tile's rows of ``rates_vmem``
+    (``[block tiles * tile, 128]``) moved to lane 0, and every group reads
+    its own at lanes ``3 group``; the
     input projection takes ``proj_w_ref``'s first ``4 * 384`` columns, which
     ``proj_w_vmem`` holds. A 128-column product sums each
     rate as the 1664-column one sums its last 128 columns (the same FP32
@@ -4260,18 +4261,21 @@ def kda_prefill_tiled_body(
                 load_tile(t + 1, 1 - buf).start()
 
         if rates is not None:  # the block's first group: every group's update rates of the tile
-            rate_w_vmem, rates_vmem, rates_first, group, groups = rates
+            rate_w_vmem, rates_vmem, rates_first, group, groups, rate_lane = rates
+
+            def block_groups(value):  # the product's [rows, 128] FP32 with the block's groups from lane 0
+                return pltpu.roll(value, (128 - rate_lane) % 128, 1).astype(jnp.bfloat16)
 
             def tile_rates_of(source, first_row):
                 at = pl.ds(pl.multiple_of(first_row, tile), tile)
                 if mxu is not None:
                     def store_rates(_, value):
-                        rates_vmem[at, :] = value[:, : rates_vmem.shape[1]].astype(jnp.bfloat16)
+                        rates_vmem[at, :] = block_groups(value[:, : rates_vmem.shape[1]])
                     mxu.narrow(lambda kt: hidden_bufs[source, :, pl.ds(kt * 256, 256)], rate_w_vmem, store_rates,
                                rows=tile)
                 else:
                     rows = hidden_bufs.at[source][..., : hidden_bufs.shape[-1] - 128]
-                    rates_vmem[at, :] = _dot(rows, rate_w_vmem[...]).astype(jnp.bfloat16)
+                    rates_vmem[at, :] = block_groups(_dot(rows, rate_w_vmem[...]))
 
             if pair_bufs is None:
                 pl.when(rates_first)(lambda: tile_rates_of(buf, in_block * tile))
@@ -4287,8 +4291,8 @@ def kda_prefill_tiled_body(
                     def store_rates(_, value):  # both tiles' rows went through each latched weight tile
                         for source in range(2):
                             row = pair_row + jnp.where(source == ahead_tile % 2, 0, tile)
-                            rates_vmem[pl.ds(pl.multiple_of(row, tile), tile), :] = value[
-                                source * tile:(source + 1) * tile, : rates_vmem.shape[1]].astype(jnp.bfloat16)
+                            rates_vmem[pl.ds(pl.multiple_of(row, tile), tile), :] = block_groups(value[
+                                source * tile:(source + 1) * tile, : rates_vmem.shape[1]])
                     mxu.narrow(lambda kt: hidden_bufs[:, :, pl.ds(kt * 256, 256)].reshape(2 * tile, 256), rate_w_vmem,
                                store_rates, rows=2 * tile)
 

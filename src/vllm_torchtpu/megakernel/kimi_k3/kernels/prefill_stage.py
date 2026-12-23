@@ -254,7 +254,7 @@ def _kda_layer_kernel(
     slot_ref, segment_ref, active_ref, tables_ref, length_ref, replace_ref, shares_ref,
     prefix_ref, blocks_ref, folded_ref, norm_ref,
     gate_family_ref, fb_family_ref, proj_family_ref, conv_family_ref,
-    alog_family_ref, dt_family_ref, kda_norm_family_ref,
+    alog_family_ref, dt_family_ref, kda_norm_family_ref, rate_family_ref,
     rec_in_ref, hist_in_ref, output_family_ref,
     normalized_ref, gathered_ref, attended_ref, rec_out_ref, hist_out_ref,
     final_ref, rec_at_ref, hist_at_ref, partial_ref,
@@ -273,10 +273,11 @@ def _kda_layer_kernel(
     (``partial_ref`` ``[4, T, hidden]``), which the reduce-scatter sums.
     ``unit_sizes`` (``_kda_edge_units``): units of these many blocks
     instead, in the phases of ``_kda_phase_lengths``; each head group runs
-    the same tiles in the same order. The four groups' update-rate columns
-    sit at lanes ``3 g`` of one ``[hidden, 128]`` weight (built at step 0),
-    and the unit's first group computes every group's update rates of a tile
-    in one product (``kda_prefill_tiled_body``'s ``rates``). The next
+    the same tiles in the same order. Every rank's head groups' update-rate
+    columns sit in one ``[hidden, 128]`` weight (``rank_loader.kda_rate_weight``:
+    this rank's group g at lanes ``3 (4 rank + g)``), and the unit's first group
+    computes the update rates of a tile in one product
+    (``kda_prefill_tiled_body``'s ``rates``). The next
     group's weights load under each group's last tile of a unit and the
     first group's from step 0 (``kda_prefill_tiled_body``'s
     ``next_group``); the units ``continues`` (``_kda_continued_units``)
@@ -304,33 +305,6 @@ def _kda_layer_kernel(
                 pool.at[pl.ds(offset // 128, size // 128), :], shape, dtype))
             offset += size
         return result
-
-    def build_rate_weight():
-        """Head group g's update-rate columns (its projection's columns
-        ``4 * 384 ..``) at lanes ``3 g`` of ``rate_w_vmem``, the rest zero:
-        each group's 128 columns land in one copy in a column window of the
-        input projection's buffer (free before the first tile), then one
-        pass merges them."""
-        rows = 128
-        lane = jax.lax.broadcasted_iota(jnp.int32, (rows, 128), 1)
-        windows = [kda_scratch[3].at[:, pl.ds(128 * g, 128)] for g in range(groups)]
-        copies = [pltpu.make_async_copy(proj_family_ref.at[slot, g, :, pl.ds(4 * width, 128)], windows[g],
-                                        kda_scratch[-1].at[g]) for g in range(groups)]
-        for copy in copies:
-            copy.start()
-        for copy in copies:
-            copy.wait()
-
-        @pl.loop(0, rate_w_vmem.shape[0] // rows)
-        def chunk(c):
-            at = pl.ds(pl.multiple_of(c * rows, rows), rows)
-            merged = jnp.zeros((rows, 128), jnp.float32)
-            for g in range(groups):
-                columns = windows[g][at, :].astype(jnp.float32)
-                columns = pltpu.roll(columns, GROUP_HEADS * g, 1) if g else columns
-                own = (lane >= GROUP_HEADS * g) & (lane < GROUP_HEADS * (g + 1))
-                merged = jnp.where(own, columns, merged)
-            rate_w_vmem[at, :] = merged.astype(jnp.bfloat16)
 
     @pl.when(step < blocks)
     @_phase("kda_normalize")
@@ -369,12 +343,14 @@ def _kda_layer_kernel(
         k._half_gather_step(tables_ref, normalized_ref, gathered_ref, *gather_sems, step=step % ring, block=block)
 
     # The pipeline's fill waits for the first block's ring: its first sends leave before the rest of step 0's
-    # setup (the update-rate weight, then the first group's weight copies, which reuse its staging).
+    # setup (the update-rate weight, then the first group's weight copies).
     @pl.when(step == 0)
     def start_window():
         k._ring_enter(tables_ref, jax.lax.axis_index("k3_sp"))  # after the first stripe: before any remote copy
         gather(0)
-        build_rate_weight()
+        copy = pltpu.make_async_copy(rate_family_ref.at[slot], rate_w_vmem, kda_scratch[-1].at[0])
+        copy.start()
+        copy.wait()
 
     if unit_sizes is None:
         units = blocks // unit
@@ -430,7 +406,8 @@ def _kda_layer_kernel(
             block_tiles=unit_tiles if unit_sizes is None else (base, unit_tiles),
             projection=(output_family_ref.at[slot, heads], projection_scratch[0],
                         partial_ref.at[g], *projection_scratch[1:]),
-            rates=(rate_w_vmem, rates_vmem, order == 0, g, groups),
+            rates=(rate_w_vmem, rates_vmem, order == 0, g, groups,
+                   GROUP_HEADS * groups * jax.lax.axis_index("k3_sp")),
             next_group=next_group,
             pair_bufs=pair_vmem,
             pair_schedule=k.KdaPairSchedule(KDA_EARLY_COLUMNS, KDA_INPUT_BEHIND, KDA_OUTPUT_BEHIND, KDA_OUTPUT_LEAD,
@@ -509,6 +486,8 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
         raise ValueError("the stage KDA layer projects tile pairs: an SP block must hold whole pairs of 128-row tiles")
     if n * stripe // 128 < 4:
         raise ValueError("the stage KDA layer pipelines head groups across blocks of at least two tile pairs")
+    if n * groups * GROUP_HEADS > 128:
+        raise ValueError("the stage KDA layer's update-rate weight holds every rank's head groups in 128 lanes")
     unit = _kda_unit(blocks)
     unit_sizes = _kda_edge_units(blocks, k.half_steps(n))
     if unit_sizes is None and 2 * unit * k.half_steps(n) < blocks + 2:
@@ -584,7 +563,7 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=7,
             grid=(1, k.half_steps(n) * block_steps),
-            in_specs=(hbm,) * 14,
+            in_specs=(hbm,) * 15,
             out_specs=(hbm,) * len(output_shapes),
             scratch_shapes=scratch,
         ),
@@ -603,7 +582,7 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
             slot, segment_desc, active, tables, length, replace, shares,
             prefix[0], blocks[0], folded[0], norm[0],
             w["k_gate"], w["k_fb"], w["k_projection"], w["k_conv"],
-            w["k_a_log"], w["k_dt"], w["k_norm"], rec[0], hist[0], w["k_o"],
+            w["k_a_log"], w["k_dt"], w["k_norm"], w["k_rates"], rec[0], hist[0], w["k_o"],
         )
         _, _, _, new_rec, new_hist, final, rec_at, hist_at, _ = outputs
         return tuple(value[None] for value in (final, new_rec, new_hist, rec_at, hist_at))

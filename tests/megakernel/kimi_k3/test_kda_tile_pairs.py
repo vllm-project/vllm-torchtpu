@@ -132,7 +132,7 @@ def _kernel(
                 partial_bufs,
                 partial_sems,
             ),
-            rates=(rate_w_vmem, rates_vmem, order == 0, g, GROUPS),
+            rates=(rate_w_vmem, rates_vmem, order == 0, g, GROUPS, 0),
             next_group=(
                 next_refs + (outw_ref.at[pl.ds(following * WIDTH, WIDTH)],),
                 order < GROUPS - 1,

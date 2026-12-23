@@ -225,7 +225,7 @@ class StagePrefillProgram:
         self.names = {
             "io": io,
             "common": common,
-            "kda": loader.PREFILL_KDA,
+            "kda": loader.PREFILL_STAGE_KDA,
             "mla": loader.PREFILL_MLA,
             "moe": tuple(self._kernels.MOE_FAMILIES),
         }
