@@ -216,16 +216,30 @@ def test_apply_skips_when_the_node_is_outside_the_allowed_cpus(
     assert any("outside the allowed set" in r.getMessage() for r in capture_pin_logs)
 
 
-def test_apply_skips_when_the_node_cpus_cannot_be_read(monkeypatch, capture_pin_logs):
+@pytest.mark.parametrize("mode", ["numa", "core"])
+def test_apply_skips_when_the_node_cpus_cannot_be_read(
+    monkeypatch, capture_pin_logs, mode
+):
     pinned = _pin_on_node0(monkeypatch, allowed=set(range(16)))
+    monkeypatch.setattr(
+        cpu_pinning, "all_chip_devices", lambda: [(0, "0000:01:00.0")]
+    )
 
-    def unreadable(node):
+    def unreadable(_node):
         raise OSError(errno.ENOENT, "No such file")
 
     monkeypatch.setattr(cpu_pinning, "node_cpus", unreadable)
-    cpu_pinning.apply(rank=5, local_rank=3)
+    monkeypatch.setattr(cpu_pinning, "physical_cores", unreadable)
+    cpu_pinning.apply(
+        rank=5, local_rank=3, options=cpu_pinning.CpuPinningOptions(mode=mode)
+    )
     assert pinned == []
     assert any("cannot read node 0 CPUs" in r.getMessage() for r in capture_pin_logs)
+    if mode == "core":
+        assert (
+            cpu_pinning.engine_target(cpu_pinning.CpuPinningOptions(mode="core"))
+            is None
+        )
 
 
 @pytest.mark.parametrize(

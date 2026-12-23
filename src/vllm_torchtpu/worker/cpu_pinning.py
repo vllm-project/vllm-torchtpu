@@ -602,10 +602,19 @@ def apply(
     slot = 0
     slots = 1
     if mode == "core":
-        peers = node_peers(node)
-        slots = max(1, len(peers))
-        slot = peers.index(mine[0]) if mine[0] in peers else local_rank % slots
-        if not _apply_core(rank, local_rank, node, slot, slots):
+        try:
+            peers = node_peers(node)
+            slots = max(1, len(peers))
+            slot = peers.index(mine[0]) if mine[0] in peers else local_rank % slots
+            if not _apply_core(rank, local_rank, node, slot, slots):
+                return
+        except (OSError, ValueError) as err:
+            logger.warning(
+                "CPU pin skipped: rank %d: cannot read node %d CPUs: %s",
+                rank,
+                node,
+                err,
+            )
             return
     else:
         skipped = skip_cpus(opts.skip_cpus) if mode == "slice" else set()
@@ -744,7 +753,10 @@ def pin_exact(cpus: set[int], passes: int = 3) -> int:
 
 def _core_engine_target() -> set[int] | None:
     """Allowed host CPUs outside every active worker's step core."""
-    reserved = _all_step_cpus()
+    try:
+        reserved = _all_step_cpus()
+    except (OSError, ValueError):
+        return None
     if not reserved:
         return None
     allowed = allowed_cpus()
@@ -759,7 +771,7 @@ def _core_engine_target() -> set[int] | None:
         }
         if host_all:
             everything = host_all if allowed is None else (host_all & allowed)
-    except OSError:
+    except (OSError, ValueError):
         pass
     return (everything - reserved) or None
 
