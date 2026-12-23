@@ -553,10 +553,17 @@ class TPUMultiConnector(MultiConnector):
 
     @property
     def external_loads_are_async(self) -> bool:
-        return any(
-            isinstance(c, AsyncExternalPrefixProbe) and c.external_loads_are_async
-            for c in self._connectors
-        )
+        from vllm_torchtpu.distributed import utils as dist_utils
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnector
+
+        if dist_utils.get_raiden_inline_load() and any(
+            isinstance(c, TPUConnector) for c in self._connectors
+        ):
+            return False
+        probes = [
+            c for c in self._connectors if isinstance(c, AsyncExternalPrefixProbe)
+        ]
+        return bool(probes) and all(c.external_loads_are_async for c in probes)
 
     def peek_external_prefix_tokens_by_tier(
         self, request, num_local_tokens: int

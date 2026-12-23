@@ -98,6 +98,8 @@ def _make_real_raiden_connector() -> tuple[
 ]:
     sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
     sched._wb_window_stale = False
+    sched.config = SimpleNamespace(kv_group_configs=(), sync_load_budget_bytes=0)
+    sched._raiden_manager = None  # type: ignore[assignment]
     conn = TPURaidenOffloadingConnector.__new__(TPURaidenOffloadingConnector)
     conn.connector_scheduler = sched
     return conn, sched
@@ -353,3 +355,46 @@ def test_arrival_touch_real_vllm_kv_cache_manager_and_scheduler_patch(
 
 def test_arrival_touch_env_var_ignored_for_compile_cache_key() -> None:
     assert "VLLM_TPU_ARRIVAL_TOUCH" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+def test_arrival_touch_add_request_survives_touch_local_exception(
+    monkeypatch, caplog
+) -> None:
+    """An exception inside touch_local_on_arrival must be logged and never
+    crash Scheduler.add_request."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    added: list[str] = []
+
+    def _stub_add(self, request):
+        added.append(request.request_id)
+
+    class _FailingToucher:
+        def touch_local_on_arrival(
+            self, request, num_local_tokens: int
+        ) -> tuple[int, int]:
+            raise RuntimeError("injected arrival-touch failure")
+
+    monkeypatch.setattr(Scheduler, "add_request", _stub_add)
+    monkeypatch.setattr(arrival_touch, "enabled", lambda: True)
+    install_arrival_touch()
+
+    kvm = _FakeKvm(
+        enable_caching=True,
+        block_pool=SimpleNamespace(free_block_queue=FreeKVCacheBlockQueue([])),
+        coordinator=SimpleNamespace(find_longest_cache_hit=lambda _h, _n: ([], 0, 0)),
+    )
+    fake_sched = SimpleNamespace(kv_cache_manager=kvm, connector=_FailingToucher())
+    req = SimpleNamespace(
+        request_id="req-boom",
+        num_tokens=512,
+        num_prompt_tokens=512,
+        num_computed_tokens=0,
+        skip_reading_prefix_cache=False,
+        block_hashes=[b"h0", b"h1"],
+    )
+    with caplog.at_level("ERROR"):
+        Scheduler.add_request(fake_sched, req)
+
+    assert added == ["req-boom"]
+    assert "touch_local_on_arrival failed" in caplog.text

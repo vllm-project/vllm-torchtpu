@@ -711,11 +711,14 @@ class RaidenOffloadingManager(OffloadingManager):
     _spill_inflight_hashes: dict[bytes, OffloadKey] | None = None
     _spill_inflight_keys: dict[OffloadKey, set[bytes]] | None = None
     _spill_failed_keys: set[OffloadKey] | None = None
+    _spill_unreg_until: dict[OffloadKey, float] | None = None
+    _SPILL_UNREG_TTL_S: float = 30.0
     _spill_backoff_until: float = 0.0
     _spill_tokens: float = 0.0
     _spill_tokens_ts: float = 0.0
     _spill_save_supported: bool = True
-    # Positive-only short-TTL cache for global-registry REMOTE slices.
+    # Positive-only short-TTL cache for global-registry REMOTE slices used
+    # strictly for admission scoring (`count_resident_prefix_tiers`).
     _remote_lookup_ttl_s: float = 0.0
     _remote_ttl_cache: collections.OrderedDict[bytes, tuple[float, Any]] | None = None
     _REMOTE_TTL_CACHE_CAP: int = 65536
@@ -763,7 +766,8 @@ class RaidenOffloadingManager(OffloadingManager):
         spill_max_inflight: int = 128,
         spill_demoted_only: bool = True,
         spill_max_keys_per_s: float = 0.0,
-        # Positive-only TTL cache (ms) for global-registry REMOTE slices (0: off).
+        # Positive-only TTL cache (ms) for global-registry REMOTE slices used
+        # strictly for admission scoring (0: off).
         remote_lookup_ttl_ms: float = 0.0,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
@@ -895,15 +899,34 @@ class RaidenOffloadingManager(OffloadingManager):
             float(spill_max_keys_per_s)
         ):
             raise ValueError(
-                f"spill_max_keys_per_s must be finite >= 0, got {spill_max_keys_per_s!r}"
+                "spill_max_keys_per_s must be finite >= 0, "
+                f"got {spill_max_keys_per_s!r}"
             )
         if float(remote_lookup_ttl_ms) < 0.0 or not math.isfinite(
             float(remote_lookup_ttl_ms)
         ):
             raise ValueError(
-                f"remote_lookup_ttl_ms must be finite >= 0, got {remote_lookup_ttl_ms!r}"
+                "remote_lookup_ttl_ms must be finite >= 0, "
+                f"got {remote_lookup_ttl_ms!r}"
             )
-        self._spill_to_peer = bool(spill_to_peer) and self._enable_global
+        spill_enabled = bool(spill_to_peer)
+        if spill_enabled:
+            if not self._enable_global:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: spill_to_peer requires "
+                    "global_registry_address to be configured"
+                )
+            if slru_probation_frac is None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: spill_to_peer requires "
+                    "SLRU eviction (VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY=slru)"
+                )
+            if not isinstance(self._store, _EvictableStore):
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: spill_to_peer requires a "
+                    "Raiden build with KVCacheStore.evict()"
+                )
+        self._spill_to_peer = spill_enabled
         self._spill_high_watermark = float(spill_high_watermark)
         self._spill_batch_size = int(spill_batch_size)
         self._spill_max_inflight = int(spill_max_inflight)
@@ -913,6 +936,7 @@ class RaidenOffloadingManager(OffloadingManager):
         self._spill_inflight_hashes = {}
         self._spill_inflight_keys = {}
         self._spill_failed_keys = set()
+        self._spill_unreg_until = {}
         self._spill_backoff_until = 0.0
         self._spill_tokens = float(self._spill_batch_size)
         self._spill_tokens_ts = time.monotonic()
@@ -1147,7 +1171,7 @@ class RaidenOffloadingManager(OffloadingManager):
 
     @property
     def exclusive_mode(self) -> str:
-        """Active load-side exclusive mode: 'off', 'demote', 'evict', or 'lazy_evict'."""
+        """Active load-side exclusive mode ('off', 'demote', 'evict', 'lazy_evict')."""
         return self._exclusive_mode
 
     def enable_exclusive_restore(
@@ -1434,9 +1458,11 @@ class RaidenOffloadingManager(OffloadingManager):
                 if slru is not None and not slru.contains(key):
                     stale.append(key)
                     continue
-                if key in exclude:
-                    continue
                 if grace_s > 0.0 and (now - marked_at) < grace_s:
+                    # `_lazy_evict_pool` is ordered by mark time, so all later
+                    # entries are also within the grace window.
+                    break
+                if key in exclude:
                     continue
                 victims.append(key)
                 if len(victims) >= deficit:
@@ -1583,9 +1609,7 @@ class RaidenOffloadingManager(OffloadingManager):
             return 0
         return self._refresh_tail_first_keys(filtered)
 
-    def _maybe_spill_victims_to_peer(
-        self, *, exclude_keys: Iterable[OffloadKey] = ()
-    ) -> int:
+    def _maybe_spill_victims_to_peer(self) -> int:
         """Proactively spill oldest eligible probation/demoted victims from
         local host DRAM to peer DRAM via native C++ ``SaveRemote``."""
         if (
@@ -1618,16 +1642,22 @@ class RaidenOffloadingManager(OffloadingManager):
             if allowed <= 0:
                 return 0
             take = min(take, allowed)
+        unreg_until = self._spill_unreg_until
+        if unreg_until:
+            expired = [k for k, exp in unreg_until.items() if exp <= now]
+            for k in expired:
+                del unreg_until[k]
         slru = self._slru
         watermark_keys = int(self._capacity_keys * self._spill_high_watermark)
         with self._eviction_lock:
             if slru.tracked_count < watermark_keys:
                 return 0
-            exclude: set[OffloadKey] = set(exclude_keys)
-            exclude.update(inflight_keys)
+            exclude: set[OffloadKey] = set(inflight_keys)
             exclude.update(self._inflight_store_keys)
             if self._lazy_evict_pool:
                 exclude.update(self._lazy_evict_pool)
+            if unreg_until:
+                exclude.update(unreg_until)
             candidates = slru.tail_spill_candidates(
                 take,
                 exclude=exclude,
@@ -1714,16 +1744,18 @@ class RaidenOffloadingManager(OffloadingManager):
         if not evictable_subs and not bad_subs:
             return
         keys_to_evict: list[OffloadKey] = []
-        had_real_failure = False
+        unreg_keys: set[OffloadKey] = set()
+        had_failure = False
         for sub_hash in bad_subs:
             key = inflight_hashes.pop(sub_hash, None)
             if key is None:
                 continue
             failed_keys.add(key)
+            had_failure = True
             if sub_hash in unreg_set:
+                unreg_keys.add(key)
                 self._l3_count("spill_unregistered_sub", 1)
             else:
-                had_real_failure = True
                 self._l3_count("spill_failed_sub", 1)
             rem = inflight_keys.get(key)
             if rem is not None:
@@ -1748,8 +1780,16 @@ class RaidenOffloadingManager(OffloadingManager):
                         failed_keys.discard(key)
                     else:
                         keys_to_evict.append(key)
-        if had_real_failure:
-            self._spill_backoff_until = time.monotonic() + 1.0
+        now = time.monotonic()
+        if unreg_keys:
+            unreg_until = self._spill_unreg_until
+            if unreg_until is None:
+                unreg_until = self._spill_unreg_until = {}
+            expire = now + self._SPILL_UNREG_TTL_S
+            for key in unreg_keys:
+                unreg_until[key] = expire
+        if had_failure:
+            self._spill_backoff_until = now + 1.0
         if keys_to_evict:
             # Evict locally WITHOUT marking `_erased_keys`: the block remains
             # cluster-resident on the peer and discoverable via global lookup.
@@ -1760,6 +1800,9 @@ class RaidenOffloadingManager(OffloadingManager):
                     "TPURaidenOffloadingConnector: spill local evict failed"
                 )
                 return
+            if self._spill_unreg_until:
+                for key in keys_to_evict:
+                    self._spill_unreg_until.pop(key, None)
             self._l3_count("spill_evicted_keys", len(keys_to_evict))
             self._l3_count("spill_evicted_entries", evicted)
 
@@ -1892,29 +1935,8 @@ class RaidenOffloadingManager(OffloadingManager):
         for _ in range(_PREFETCH_MAX_ROUNDS):
             if pos >= len(sub_hashes):
                 break
-            if ttl_cache is not None:
-                # Check local DRAM first (0 RPCs) so local residency always
-                # takes precedence, then consume any positive TTL-cached peer
-                # slices before dialing the global registry.
-                local_first = self._probe(sub_hashes[pos:])
-                if local_first:
-                    cache.update(local_first)
-                    pos += len(local_first)
-                    if pos >= len(sub_hashes):
-                        break
-                ttl_hits = 0
-                while pos < len(sub_hashes):
-                    cached_block = self._remote_ttl_get(sub_hashes[pos], now)
-                    if cached_block is None:
-                        break
-                    cache[sub_hashes[pos]] = cached_block
-                    pos += 1
-                    ttl_hits += 1
-                if ttl_hits:
-                    total_global_hits += ttl_hits
-                    self._l3_count("remote_ttl_hit_sub", ttl_hits)
-                    if pos >= len(sub_hashes):
-                        break
+            # Never serve `_remote_ttl_cache` slices into `cache`: `prepare_load`
+            # / `read_remote` must only consume fresh registry-validated slices.
             matches = self._probe(sub_hashes[pos:], enable_global=True)
             cache.update(matches)
             for h, blk in matches:
@@ -1935,6 +1957,8 @@ class RaidenOffloadingManager(OffloadingManager):
             )
             if not saw_remote:
                 # `sub_hashes[pos]` missed both local and global.
+                if ttl_cache is not None:
+                    self._remote_ttl_invalidate((sub_hashes[pos],))
                 cache[sub_hashes[pos]] = None
                 break
             local_matches = self._probe(sub_hashes[pos:])
@@ -1944,6 +1968,8 @@ class RaidenOffloadingManager(OffloadingManager):
                     # `sub_hashes[pos]` missed both local and global.
                     # Storage-terminated prefixes skip Tier 0 for later keys, so
                     # leave those uncached for `lookup()` to check globally.
+                    if ttl_cache is not None:
+                        self._remote_ttl_invalidate((sub_hashes[pos],))
                     cache[sub_hashes[pos]] = None
                 break
             pos += len(local_matches)
@@ -2388,11 +2414,14 @@ class RaidenOffloadingManager(OffloadingManager):
             new_count = sum(1 for key in keys if not slru.contains(key))
             if new_count <= 0:
                 return
+            exclude: set[OffloadKey] = set(keys)
+            if self._spill_inflight_keys:
+                exclude.update(self._spill_inflight_keys)
             # Cap rescues per batch so a single insert cannot spin across the
             # whole protected segment when probation is temporarily empty.
             to_rescue = slru.rescue_candidates(
                 new_count,
-                exclude=set(keys),
+                exclude=exclude,
                 max_rescues=max(64, new_count * 16),
             )
         if not to_rescue:
@@ -2696,7 +2725,7 @@ class RaidenOffloadingManager(OffloadingManager):
         elif slru is not None and lazy_rescued:
             # Under lazy_evict, only keys rescued from `_lazy_evict_pool`
             # (loaded from DRAM and spilled back from HBM with 0 DMA) promote
-            # into SLRU protected, keeping write-through pools unsaturated.
+            # into SLRU protected, keeping HBM duplicates from saturating it.
             with self._eviction_lock:
                 for key in reversed(lazy_rescued):
                     slru.record_hit(key)
@@ -2997,8 +3026,6 @@ class RaidenOffloadingManager(OffloadingManager):
         ]
         if self._exclusive_mode == "lazy_evict":
             self._lazy_evict_before_insert(keys)
-        if self._spill_to_peer:
-            self._maybe_spill_victims_to_peer(exclude_keys=keys)
         if self._slru is not None:
             self._slru_rescue_before_insert(keys)
         if not self._store.insert(sub_hashes, slices, on_host=False):
@@ -5199,6 +5226,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             default=False,
             what="kv_connector_extra_config.spill_to_peer",
         )
+        if self.spill_to_peer and not self.global_registry_address:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: spill_to_peer requires "
+                "global_registry_address to be configured"
+            )
         self.spill_high_watermark = float(
             self.extra_config.get("spill_high_watermark", 0.90)
         )

@@ -7199,7 +7199,8 @@ class TPURaidenConnectorWorker:
         cancel_request_blocks_if_unclaimed is claim-safe — a concurrently
         claimed (in-flight) registration refuses cancellation — and the TTL
         remains the backstop, so this is best-effort fire-and-forget and
-        rides the submit workers instead of the model-runner thread."""
+        rides a dedicated cancel worker thread instead of the submit workers
+        or the model-runner thread."""
         address = str(req_meta.src_controller_address).strip()
         facade = self._stage3_source_facades.get(address)
         if facade is None:
@@ -8095,12 +8096,6 @@ class TPURaidenConnectorWorker:
         while True:
             task = self._stage3_submit_queue.get()
             try:
-                # Release-only cancellations ride the queue as bare
-                # callables; they have no scheduler-visible outcome to hand
-                # back.
-                if callable(task):
-                    task()
-                    continue
                 outcome = self._execute_stage3_submit(task)
                 with self._stage3_submit_lock:
                     self._stage3_submit_outcomes.append(outcome)

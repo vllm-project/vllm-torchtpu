@@ -11,23 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for Wave 4A offload optimizations:
-
-- Lazy-exclusive restore (`exclusive_restore="lazy_evict"`, `lazy_evict_grace_s`)
-- Native `SaveRemote` elastic peer victim spillover (`spill_to_peer`)
-- Tail-first post-store LRU ordering (`tail_first_store_order`)
-- Arrival-time zero-RPC local host DRAM & draft SWA sidecar touch
-- Tier-cost-aware Prefill HBM eviction seeding (`VLLM_TPU_EVICT_SEED_LOADED_HITS`)
-- Full-window prefetch cap & positive-only `remote_lookup_ttl_ms` memoization
-"""
+"""Unit tests for Raiden lazy-exclusive restore, SaveRemote peer spillover,
+tail-first LRU ordering, arrival-time local touch, HBM hit seeding, and
+scoring-only remote TTL memoization."""
 
 from __future__ import annotations
 
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -36,12 +32,11 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 
-from tests.offload.test_raiden_exclusive import (
-    _EvictableFakeStore,
-    _wb_scheduler,
-)
+from tests.offload.test_raiden_exclusive import _EvictableFakeStore
 from tests.offload.test_raiden_store_offload import (
+    FAKE_STORE_TYPES,
     FakeBlockStatus,
+    FakeKVCacheStore,
     FakeRaidenBlockId,
     _ctx,
     _group_key,
@@ -54,6 +49,7 @@ from vllm_torchtpu.core.reuse_aware_eviction import (
     SegmentedFreeBlockQueue,
     seed_loaded_block_hits,
 )
+from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnector
 from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
     TPUMultiConnector,
 )
@@ -69,7 +65,7 @@ from vllm_torchtpu.offload.raiden_store import (
 )
 
 
-class _Wave4aFakeStore(_EvictableFakeStore):
+class _ExtendedEvictableFakeStore(_EvictableFakeStore):
     """Evictable fake store with SaveRemote, SUBSET lookup, and RPC counting."""
 
     def __init__(self, cap: int = 16, *, support_remote_save: bool = True) -> None:
@@ -196,7 +192,7 @@ def _seed_pythonhashseed(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _store_keys(
     mgr: RaidenOffloadingManager,
-    store: _Wave4aFakeStore,
+    store: _ExtendedEvictableFakeStore,
     job_id: int,
     keys: list[OffloadKey],
     bids: list[int],
@@ -217,7 +213,7 @@ def _store_keys(
 
 def _load_and_schedule(
     mgr: RaidenOffloadingManager,
-    store: _Wave4aFakeStore,
+    store: _ExtendedEvictableFakeStore,
     job_id: int,
     req_id: str,
     keys: list[OffloadKey],
@@ -246,7 +242,7 @@ def test_lazy_evict_defers_eviction_rescues_zero_dma_and_evicts_tail_first() -> 
     promote only on rescue) and JIT-evicts tails before prefix head under
     capacity pressure while respecting grace_s."""
     cap = 4
-    store = _Wave4aFakeStore(cap=cap)
+    store = _ExtendedEvictableFakeStore(cap=cap)
     mgr = RaidenOffloadingManager(
         kernel_physical_blocks_capacity=cap,
         offload_logical_blocks_capacity=cap,
@@ -282,7 +278,7 @@ def test_lazy_evict_defers_eviction_rescues_zero_dma_and_evicts_tail_first() -> 
     assert list(mgr._lazy_evict_pool.keys()) == [k1]
 
     # Now fill DRAM beyond capacity (3 live + 2 new = 5 > 4 -> deficit = 1):
-    # JIT lazy_evict evicts k1 before insert() so k0 and k2 survive untouched!
+    # JIT lazy_evict evicts k1 before insert() so k0 and k2 survive untouched.
     k3, k4 = _group_key(4, 0), _group_key(5, 0)
     _store_keys(mgr, store, 3, [k3, k4], [4, 5])
     assert len(store.evict_calls) == 1
@@ -292,9 +288,9 @@ def test_lazy_evict_defers_eviction_rescues_zero_dma_and_evicts_tail_first() -> 
     assert mgr.lookup(k2, _ctx("chk")) == LookupResult.HIT
 
 
-def test_lazy_evict_respects_grace_period() -> None:
+def test_lazy_evict_respects_grace_period_and_evicts_after_expiry() -> None:
     cap = 2
-    store = _Wave4aFakeStore(cap=cap)
+    store = _ExtendedEvictableFakeStore(cap=cap)
     mgr = RaidenOffloadingManager(
         kernel_physical_blocks_capacity=cap,
         offload_logical_blocks_capacity=cap,
@@ -314,6 +310,14 @@ def test_lazy_evict_respects_grace_period() -> None:
     k2 = _group_key(12, 0)
     _store_keys(mgr, store, 3, [k2], [12])
     assert store.evict_calls == []
+
+    # Post-grace control: once k0 ages past grace_s, the next insert JIT-evicts k0.
+    _load_and_schedule(mgr, store, 4, "req-g2", [k0])
+    assert k0 in mgr._lazy_evict_pool
+    mgr._lazy_evict_pool[k0] -= 20.0
+    k3 = _group_key(13, 0)
+    _store_keys(mgr, store, 5, [k3], [13])
+    assert store.evict_calls == [sub_hashes(k0, 1)]
 
 
 def test_write_back_policy_accepts_lazy_evict_modes() -> None:
@@ -346,12 +350,95 @@ def test_write_back_policy_accepts_lazy_evict_modes() -> None:
     assert p2.exclusive_restore == "lazy_evict"
 
 
+@pytest.mark.parametrize(
+    "extra_config",
+    [
+        {"exclusive_restore": "lazy_evict"},
+        {"store_policy": "write_through", "exclusive_restore": "lazy_evict"},
+        {"store_policy": "write_through", "exclusive_restore": "evict"},
+        {"exclusive_restore": "lazy-evict"},
+        {"exclusive_restore": 123},
+        {
+            "store_policy": {"mode": "write_back", "granularity": "block"},
+            "exclusive_restore": "lazy_evict",
+        },
+        {
+            "store_policy": {
+                "mode": "write_back",
+                "granularity": "block",
+                "exclusive_restore": "bogus",
+            }
+        },
+    ],
+)
+def test_write_through_and_invalid_exclusive_restore_fail_fast(
+    extra_config: dict,
+) -> None:
+    """Write-through + exclusive_restore='lazy_evict' and any unknown/top-level
+    exclusive_restore values must fail fast with ValueError."""
+    with pytest.raises(ValueError):
+        WriteBackPolicy.from_extra_config(extra_config)
+
+
+def test_spill_to_peer_fails_fast_without_prerequisites() -> None:
+    """spill_to_peer=True must fail fast without global registry, SLRU, or
+    evict() support instead of silently no-opping."""
+    evict_store = _ExtendedEvictableFakeStore(cap=4)
+    # Missing global_registry_address.
+    with pytest.raises(ValueError, match="global_registry_address"):
+        RaidenOffloadingManager(
+            kernel_physical_blocks_capacity=4,
+            offload_logical_blocks_capacity=4,
+            device_block_size_factor=1,
+            world_size=1,
+            raiden_controller_port=27800,
+            raiden_job_name="spill-no-global",
+            slru_probation_frac=0.5,
+            spill_to_peer=True,
+            store=evict_store,
+            store_types=_SUBSET_STORE_TYPES,
+        )
+    # Missing SLRU.
+    with pytest.raises(ValueError, match="SLRU"):
+        RaidenOffloadingManager(
+            kernel_physical_blocks_capacity=4,
+            offload_logical_blocks_capacity=4,
+            device_block_size_factor=1,
+            world_size=1,
+            raiden_controller_port=27800,
+            raiden_job_name="spill-no-slru",
+            global_registry_address="10.0.0.1:28500",
+            store_server_ip="10.0.0.1",
+            slru_probation_frac=None,
+            spill_to_peer=True,
+            store=evict_store,
+            store_types=_SUBSET_STORE_TYPES,
+        )
+    # Non-evictable store (base FakeKVCacheStore without evict()).
+    plain_store = FakeKVCacheStore()
+    with pytest.raises(ValueError, match="evict"):
+        RaidenOffloadingManager(
+            kernel_physical_blocks_capacity=4,
+            offload_logical_blocks_capacity=4,
+            device_block_size_factor=1,
+            world_size=1,
+            raiden_controller_port=27800,
+            raiden_job_name="spill-no-evict",
+            global_registry_address="10.0.0.1:28500",
+            store_server_ip="10.0.0.1",
+            slru_probation_frac=0.5,
+            spill_to_peer=True,
+            store=plain_store,
+            store_types=FAKE_STORE_TYPES,
+        )
+
+
 def test_saveremote_spill_demoted_only_and_poll_eviction_semantics() -> None:
     """SaveRemote auto-discovers peer from REMOTE lookup, spills ONLY
     SLRU-demoted multi-turn keys above watermark, evicts on done/existing
     (without marking erased), and does NOT evict on unregistered/failed."""
     cap = 4
-    store = _Wave4aFakeStore(cap=cap)
+    store = _ExtendedEvictableFakeStore(cap=cap)
     peer_id = "decode-peer-0"
     mgr = RaidenOffloadingManager(
         kernel_physical_blocks_capacity=cap,
@@ -391,7 +478,7 @@ def test_saveremote_spill_demoted_only_and_poll_eviction_semantics() -> None:
     assert store.remote_save_calls == []
 
     # Promote k0, k1, then k2 -> k0 is demoted out of protected (cap=2) into
-    # probation with `_demoted = {k0}`!
+    # probation with `_demoted = {k0}`.
     mgr.prepare_store([k0], _ctx("p0"))
     mgr.prepare_store([k1], _ctx("p1"))
     mgr.prepare_store([k2], _ctx("p2"))
@@ -403,15 +490,19 @@ def test_saveremote_spill_demoted_only_and_poll_eviction_semantics() -> None:
     assert len(store.remote_save_calls) == 1
     assert store.remote_save_calls[0] == (sub_hashes(k0, 1), peer_id)
 
-    # Case A1: unregistered must NOT evict locally!
+    # Case A1: unregistered must NOT evict locally, and sets backoff + neg TTL.
     store.finish_remote_save(unregistered=sub_hashes(k0, 1))
     mgr.poll_finished_jobs()
     assert store.evict_calls == []
     assert sub_hashes(k0, 1)[0] in store.entries
+    assert mgr._spill_backoff_until > 0.0
+    assert k0 in mgr._spill_unreg_until
+    assert len(store.remote_save_calls) == 1
 
     # Case A2: existing AND unregistered together must NOT evict locally
     # (unregistered overrides existing because peers cannot discover the block).
     mgr._spill_backoff_until = 0.0
+    mgr._spill_unreg_until.clear()
     mgr.poll_finished_jobs()
     assert len(store.remote_save_calls) == 2
     store.finish_remote_save(existing=sub_hashes(k0, 1), unregistered=sub_hashes(k0, 1))
@@ -420,8 +511,9 @@ def test_saveremote_spill_demoted_only_and_poll_eviction_semantics() -> None:
     assert sub_hashes(k0, 1)[0] in store.entries
 
     # Re-trigger spill for k0 and resolve as `existing` (subset of failed in C++):
-    # MUST evict locally WITHOUT marking `_erased_keys`!
+    # MUST evict locally WITHOUT marking `_erased_keys`.
     mgr._spill_backoff_until = 0.0
+    mgr._spill_unreg_until.clear()
     mgr.poll_finished_jobs()
     assert len(store.remote_save_calls) == 3
     store.finish_remote_save(existing=sub_hashes(k0, 1))
@@ -433,10 +525,120 @@ def test_saveremote_spill_demoted_only_and_poll_eviction_semantics() -> None:
     assert not mgr._slru.contains(k0)
 
 
+def test_saveremote_unregistered_sets_backoff_and_negative_ttl() -> None:
+    """A persistent `unregistered` verdict must trigger spill backoff AND place
+    the key under per-key negative TTL so subsequent polls do not storm
+    SaveRemote every step."""
+    cap = 4
+    store = _ExtendedEvictableFakeStore(cap=cap)
+    peer_id = "decode-peer-0"
+    mgr = RaidenOffloadingManager(
+        kernel_physical_blocks_capacity=cap,
+        offload_logical_blocks_capacity=cap,
+        device_block_size_factor=1,
+        world_size=1,
+        raiden_controller_port=27800,
+        raiden_job_name="spill-unreg-storm",
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+        slru_probation_frac=0.50,
+        spill_to_peer=True,
+        spill_high_watermark=0.75,
+        spill_batch_size=4,
+        spill_max_inflight=8,
+        spill_demoted_only=True,
+        store=store,
+        store_types=_SUBSET_STORE_TYPES,
+    )
+    mgr._spill_peer_raiden_id = peer_id
+    k0, k1, k2 = _group_key(1, 0), _group_key(2, 0), _group_key(3, 0)
+    _store_keys(mgr, store, 1, [k0, k1, k2], [1, 2, 3])
+    mgr.prepare_store([k0], _ctx("p0"))
+    mgr.prepare_store([k1], _ctx("p1"))
+    mgr.prepare_store([k2], _ctx("p2"))
+
+    # Trigger initial SaveRemote for k0, then fail it as `unregistered`.
+    mgr.poll_finished_jobs()
+    assert len(store.remote_save_calls) == 1
+    store.finish_remote_save(unregistered=sub_hashes(k0, 1))
+    mgr.poll_finished_jobs()
+    assert mgr._spill_backoff_until > 0.0
+    assert k0 in mgr._spill_unreg_until
+    assert len(store.remote_save_calls) == 1
+
+    # Repeated polls during backoff issue zero additional SaveRemote calls.
+    for _ in range(3):
+        mgr.poll_finished_jobs()
+    assert len(store.remote_save_calls) == 1
+
+    # Even once global backoff expires, per-key negative TTL keeps k0 excluded.
+    mgr._spill_backoff_until = 0.0
+    for _ in range(3):
+        mgr.poll_finished_jobs()
+    assert len(store.remote_save_calls) == 1
+
+    # Once k0's negative TTL expires, it is lazily pruned and retried.
+    mgr._spill_unreg_until[k0] = 0.0
+    mgr.poll_finished_jobs()
+    assert k0 not in mgr._spill_unreg_until
+    assert len(store.remote_save_calls) == 2
+
+
+def test_saveremote_inflight_pin_excluded_from_slru_rescue() -> None:
+    """An in-flight SaveRemote tail key is pinned in C++ and un-evictable;
+    _slru_rescue_before_insert must exclude _spill_inflight_keys so protected
+    keys behind it are rescued and survive insertion."""
+    cap = 4
+    store = _ExtendedEvictableFakeStore(cap=cap)
+    mgr = RaidenOffloadingManager(
+        kernel_physical_blocks_capacity=cap,
+        offload_logical_blocks_capacity=cap,
+        device_block_size_factor=1,
+        world_size=1,
+        raiden_controller_port=27800,
+        raiden_job_name="spill-slru-pin",
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+        slru_probation_frac=0.50,  # protected_cap = 2
+        spill_to_peer=True,
+        spill_high_watermark=0.75,
+        spill_batch_size=1,
+        spill_max_inflight=4,
+        spill_demoted_only=True,
+        store=store,
+        store_types=_SUBSET_STORE_TYPES,
+    )
+    mgr._spill_peer_raiden_id = "decode-peer-0"
+    k0, k1, k2, k3, k4 = (_group_key(i, 0) for i in range(1, 6))
+    _store_keys(mgr, store, 1, [k0, k1, k2], [1, 2, 3])
+    # Promote k0, k1, k2 -> k0 demoted (oldest), k1 & k2 protected.
+    mgr.prepare_store([k0], _ctx("p0"))
+    mgr.prepare_store([k1], _ctx("p1"))
+    mgr.prepare_store([k2], _ctx("p2"))
+    # Fill capacity with probation key k3 -> LRU is [k0, k1, k2, k3].
+    _store_keys(mgr, store, 2, [k3], [4])
+    assert list(mgr._slru._lru.keys()) == [k0, k1, k2, k3]
+
+    # Trigger SaveRemote from poll_finished_jobs -> k0 is pinned in-flight!
+    mgr.poll_finished_jobs()
+    assert k0 in mgr._spill_inflight_keys
+    assert store.entries[sub_hashes(k0, 1)[0]].pin_count == 1
+
+    # Insert k4 while k0's SaveRemote is still in flight: SLRU rescue must
+    # ignore pinned k0, rescue protected k1 and k2, and evict probation k3.
+    _store_keys(mgr, store, 3, [k4], [5])
+    assert sub_hashes(k1, 1)[0] in store.entries
+    assert sub_hashes(k2, 1)[0] in store.entries
+    assert sub_hashes(k3, 1)[0] not in store.entries
+    assert sub_hashes(k4, 1)[0] in store.entries
+
+
 def test_tail_first_store_order_keeps_prefix_head_newest_mru() -> None:
     """tail_first_store_order keeps prefix head #0 newest in C++ LRU
     and SLRU _lru without falsely promoting to protected."""
-    store = _Wave4aFakeStore(cap=8)
+    store = _ExtendedEvictableFakeStore(cap=8)
     mgr = RaidenOffloadingManager(
         kernel_physical_blocks_capacity=8,
         offload_logical_blocks_capacity=8,
@@ -453,7 +655,7 @@ def test_tail_first_store_order_keeps_prefix_head_newest_mru() -> None:
     # Ascending device block IDs preserve contiguous DMA during save().
     _store_keys(mgr, store, 1, keys, [10, 11, 12, 13])
     # After store completes, tail keys[3] is oldest (first to evict) and
-    # prefix head keys[0] is newest MRU in BOTH C++ LRU and SLRU shadow!
+    # prefix head keys[0] is newest MRU in BOTH C++ LRU and SLRU shadow.
     expected_hashes = [sub_hashes(k, 1)[0] for k in reversed(keys)]
     assert list(store.lru.keys()) == expected_hashes
     assert list(mgr._slru._lru.keys()) == list(reversed(keys))
@@ -465,7 +667,7 @@ def test_arrival_touch_refreshes_local_dram_across_holes_and_draft_sidecar() -> 
     """Arrival touch calls ArrivalLocalToucher even on HBM miss
     (matched_tokens == 0), refreshes local DRAM tail-first across remote holes
     with 0 global RPCs (skipping lazy_evict duplicates), and touches sidecar."""
-    store = _Wave4aFakeStore(cap=10)
+    store = _ExtendedEvictableFakeStore(cap=10)
     mgr = RaidenOffloadingManager(
         kernel_physical_blocks_capacity=10,
         offload_logical_blocks_capacity=10,
@@ -481,13 +683,17 @@ def test_arrival_touch_refreshes_local_dram_across_holes_and_draft_sidecar() -> 
         store_types=_SUBSET_STORE_TYPES,
     )
     mgr.enable_exclusive_restore("lazy_evict")
-    # k0 is on peer (hole in local DRAM), k1 & k2 are in local DRAM, k3 is a
-    # lazy_evict duplicate already in HBM; k_cold is newer than k1/k2 initially.
+    # Store k1, k2, k3, mark k3 as a lazy_evict duplicate, THEN store k4
+    # (k_cold) so k3 is strictly OLDER than k4 before arrival touch.
     hashes = [b"arr_%04d" % i for i in range(5)]
     keys = [make_offload_key(h, 0) for h in hashes]
-    _store_keys(mgr, store, 1, [keys[1], keys[2], keys[3], keys[4]], [1, 2, 3, 4])
+    _store_keys(mgr, store, 1, [keys[1], keys[2], keys[3]], [1, 2, 3])
     _load_and_schedule(mgr, store, 2, "req-dup", [keys[3]])
     assert keys[3] in mgr._lazy_evict_pool
+    _store_keys(mgr, store, 3, [keys[4]], [4])
+
+    h1, h2, h3, h4 = (sub_hashes(keys[i], 1)[0] for i in (1, 2, 3, 4))
+    assert list(store.lru.keys()).index(h3) < list(store.lru.keys()).index(h4)
 
     # Build minimal scheduler + sidecar + connector implementing ArrivalLocalToucher.
     sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
@@ -500,7 +706,8 @@ def test_arrival_touch_refreshes_local_dram_across_holes_and_draft_sidecar() -> 
                 is_eagle_group=False,
                 sliding_window_size_in_chunks=None,
             ),
-        )
+        ),
+        sync_load_budget_bytes=0,
     )
     sched._raiden_manager = mgr
     sched._draft_prefix_guard = None
@@ -535,19 +742,13 @@ def test_arrival_touch_refreshes_local_dram_across_holes_and_draft_sidecar() -> 
     global_before = store.global_lookup_calls
     moved, draft_hbm = touch_hbm_prefix(kv_mgr, req, connector=multi)
     assert (moved, draft_hbm) == (0, 0)
-    # 0 global RPCs!
     assert store.global_lookup_calls == global_before
-    # k1 and k2 moved past k4 (tail-first so k1 is newest MRU); k3 skipped!
+    # k3 MUST stay strictly older than k4 (lazy duplicate was skipped), while
+    # k2 and k1 moved past k4 in tail-first order (k1 newest MRU).
     lru_order = list(store.lru.keys())
-    assert lru_order.index(sub_hashes(keys[1], 1)[0]) > lru_order.index(
-        sub_hashes(keys[2], 1)[0]
-    )
-    assert lru_order.index(sub_hashes(keys[2], 1)[0]) > lru_order.index(
-        sub_hashes(keys[4], 1)[0]
-    )
-    assert lru_order.index(sub_hashes(keys[3], 1)[0]) < lru_order.index(
-        sub_hashes(keys[2], 1)[0]
-    )
+    assert lru_order.index(h3) < lru_order.index(h4)
+    assert lru_order.index(h4) < lru_order.index(h2)
+    assert lru_order.index(h2) < lru_order.index(h1)
     # Sidecar tail key k2 was moved ahead of k4.
     assert list(sidecar._ready_slots.keys()) == [keys[4], keys[2]]
     assert all(e.pin_count == 0 for e in store.entries.values())
@@ -555,8 +756,7 @@ def test_arrival_touch_refreshes_local_dram_across_holes_and_draft_sidecar() -> 
 
 def test_seed_loaded_hbm_eviction_hits_promotes_remote_blocks() -> None:
     """VLLM_TPU_EVICT_SEED_LOADED_HITS seeds +1 for local DRAM loads and
-    max(protect_hits, 2) for remote peer loads so remote prefixes enter HBM's
-    protected segment on free; env var is compile-cache ignored."""
+    max(protect_hits, 2) for remote peer loads, and skips abandoned loads."""
     assert "VLLM_TPU_EVICT_SEED_LOADED_HITS" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     blocks = [KVCacheBlock(block_id=i) for i in range(6)]
     for b in blocks:
@@ -575,18 +775,22 @@ def test_seed_loaded_hbm_eviction_hits_promotes_remote_blocks() -> None:
     assert 1 not in q.protected_ids
     assert 2 in q.protected_ids
 
-    # Verify TPURaidenOffloadingScheduler._seed_loaded_hbm_eviction_hits wiring.
+    # Verify update_state_after_alloc seeds after _prepare_draft_sidecar_load
+    # succeeds, and does NOT seed when _prepare_draft_sidecar_load abandons it.
     k_loc, k_rem = _group_key(1, 0), _group_key(2, 0)
     sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
     sched._block_pool = SimpleNamespace(free_block_queue=q)
+    sched._draft_prefix_guard = None
+    sched._draft_sidecar_dir = None
     sched._req_status = {"r1": SimpleNamespace(transfer_jobs={42})}
+    src_spec = RaidenLoadStoreSpec(
+        [k_loc, k_rem],
+        pinned=True,
+        remote_slices={k_rem: {b"sub": object()}},
+    )
     sched._current_batch_load_jobs = {
         42: SimpleNamespace(
-            src_spec=RaidenLoadStoreSpec(
-                [k_loc, k_rem],
-                pinned=True,
-                remote_slices={k_rem: {b"sub": object()}},
-            ),
+            src_spec=src_spec,
             dst_spec=GPULoadStoreSpec(
                 block_ids=np.array([3, 4], dtype=np.int64),
                 group_sizes=[2],
@@ -595,17 +799,55 @@ def test_seed_loaded_hbm_eviction_hits_promotes_remote_blocks() -> None:
         )
     }
     req = SimpleNamespace(request_id="r1")
-    with patch("vllm_torchtpu.envs.VLLM_TPU_EVICT_SEED_LOADED_HITS", True):
-        sched._seed_loaded_hbm_eviction_hits(req)  # type: ignore[arg-type]
+
+    def _abandon_load(_req):
+        src_spec.pinned = False
+
+    with (
+        patch("vllm_torchtpu.envs.VLLM_TPU_EVICT_SEED_LOADED_HITS", True),
+        patch.object(
+            TPURaidenOffloadingScheduler.__mro__[1],
+            "update_state_after_alloc",
+            return_value=None,
+        ),
+        patch.object(sched, "_align_load_blocks_to_host_order"),
+        patch.object(sched, "_prepare_draft_sidecar_load", side_effect=_abandon_load),
+    ):
+        sched.update_state_after_alloc(
+            req,  # type: ignore[arg-type]
+            SimpleNamespace(blocks=[]),  # type: ignore[arg-type]
+            2048,
+        )
+    # Abandoned sidecar load must NOT seed hits.
+    assert q.hits[3] == 0
+    assert q.hits[4] == 0
+
+    src_spec.pinned = True
+    with (
+        patch("vllm_torchtpu.envs.VLLM_TPU_EVICT_SEED_LOADED_HITS", True),
+        patch.object(
+            TPURaidenOffloadingScheduler.__mro__[1],
+            "update_state_after_alloc",
+            return_value=None,
+        ),
+        patch.object(sched, "_align_load_blocks_to_host_order"),
+        patch.object(sched, "_prepare_draft_sidecar_load"),
+    ):
+        sched.update_state_after_alloc(
+            req,  # type: ignore[arg-type]
+            SimpleNamespace(blocks=[]),  # type: ignore[arg-type]
+            2048,
+        )
     assert q.hits[3] == 1
     assert q.hits[4] == 2
 
 
-def test_remote_ttl_cache_dedups_global_rpcs_and_invalidates_on_failure() -> None:
-    """Positive-only remote_lookup_ttl_ms avoids repeat global RPCs,
-    preserves local-DRAM precedence, never negative-caches misses, and
-    invalidates immediately on unloadable / read_remote failure."""
-    store = _Wave4aFakeStore(cap=8)
+def test_remote_ttl_cache_scoring_only_never_feeds_prefetch_or_prepare_load() -> None:
+    """Positive-only remote_lookup_ttl_ms dedups admission scoring RPCs
+    (count_resident_prefix_tiers) but NEVER injects TTL slices into
+    prefetch_lookup_prefix's cache, so prepare_load/read_remote always uses
+    fresh registry-validated slices."""
+    store = _ExtendedEvictableFakeStore(cap=8)
     mgr = RaidenOffloadingManager(
         kernel_physical_blocks_capacity=8,
         offload_logical_blocks_capacity=8,
@@ -628,22 +870,58 @@ def test_remote_ttl_cache_dedups_global_rpcs_and_invalidates_on_failure() -> Non
         device_block_id=-1,
         status=FakeBlockStatus.REMOTE,
     )
-    # First probe populates TTL cache for k0 (1 global RPC).
+    # First scoring probe populates TTL cache for k0 (1 global RPC).
     assert mgr.count_resident_prefix_tiers([k0]) == [True]
     assert store.global_lookup_calls == 1
-    # Second probe for [k0] hits TTL cache -> 0 additional global RPCs!
+    # Second scoring probe hits TTL cache -> 0 additional global RPCs.
     assert mgr.count_resident_prefix_tiers([k0]) == [True]
     assert store.global_lookup_calls == 1
-    # Prefetch for [k0] also hits TTL cache -> 0 additional global RPCs!
+
+    # Peer moves k0 to host_block_id=42 (simulating eviction + slot reuse):
+    # prefetch_lookup_prefix MUST NOT reuse stale host_block_id=0 from TTL.
+    store.global_entries[sh0] = FakeRaidenBlockId(
+        raiden_id="peer-d",
+        host_block_id=42,
+        device_block_id=-1,
+        status=FakeBlockStatus.REMOTE,
+    )
+    ctx_live = _ctx("req-live")
+    mgr.on_new_request(ctx_live)
     mgr.prefetch_lookup_prefix([k0])
-    assert store.global_lookup_calls == 1
+    assert store.global_lookup_calls == 2
+    assert mgr.lookup(k0, ctx_live) == LookupResult.HIT
+    spec = mgr.prepare_load([k0], ctx_live)
+    assert spec.pinned
+    assert spec.remote_slices is not None
+    assert spec.remote_slices[k0][sh0].host_block_id == 42
     mgr.clear_lookup_cache()
+    mgr.on_schedule_end(SimpleNamespace())  # type: ignore[arg-type]
+    mgr.on_request_finished(ctx_live)
+
+    # Peer evicts k0 completely while k0 is still warm in TTL cache:
+    # prefetch_lookup_prefix + lookup MUST report MISS (never stale HIT) and
+    # invalidate the stale TTL entry.
+    del store.global_entries[sh0]
+    ctx_miss = _ctx("req-miss")
+    mgr.on_new_request(ctx_miss)
+    mgr.prefetch_lookup_prefix([k0])
+    assert store.global_lookup_calls == 3
+    assert mgr.lookup(k0, ctx_miss) == LookupResult.MISS
+    assert sh0 not in mgr._remote_ttl_cache
+    mgr.clear_lookup_cache()
+    mgr.on_request_finished(ctx_miss)
 
     # Negative misses are NOT cached: newly published k1 is found immediately.
+    store.global_entries[sh0] = FakeRaidenBlockId(
+        raiden_id="peer-d",
+        host_block_id=10,
+        device_block_id=-1,
+        status=FakeBlockStatus.REMOTE,
+    )
     assert mgr.count_resident_prefix_tiers([k0, k1]) == [True]
     store.global_entries[sh1] = FakeRaidenBlockId(
         raiden_id="peer-d",
-        host_block_id=1,
+        host_block_id=11,
         device_block_id=-1,
         status=FakeBlockStatus.REMOTE,
     )
@@ -656,11 +934,12 @@ def test_remote_ttl_cache_dedups_global_rpcs_and_invalidates_on_failure() -> Non
     mgr.on_request_finished(_ctx("r-inv"))
 
 
-def test_wb_full_window_caps_prefetch_to_first_key_without_deferring_misses() -> None:
-    """When _wb_step_load_blocks >= window_blocks, prefetch probes only
-    keys[:1] (avoiding full global RPCs) while 0-hit requests still proceed."""
+def test_wb_full_window_full_prefetch_avoids_per_key_rpc_multiplication() -> None:
+    """When _wb_step_load_blocks >= window_blocks, full-prefix prefetch resolves
+    a 10-key remote-resident prefix in 1 global RPC (not 10 per-key RPCs) and
+    defers the hit, while a 0-hit cold request proceeds immediately."""
     policy = WriteBackPolicy(window_blocks=4, granularity="block", defer_loads=True)
-    store = _Wave4aFakeStore(cap=16)
+    store = _ExtendedEvictableFakeStore(cap=16)
     mgr = make_manager(
         store,
         num_blocks=16,
@@ -669,33 +948,132 @@ def test_wb_full_window_caps_prefetch_to_first_key_without_deferring_misses() ->
         store_server_ip="10.0.0.1",
         allow_remote_reads=True,
     )
-    sched, _ = _wb_scheduler(policy=policy, num_blocks=16, manager=mgr)
-    sched._wb_step_load_blocks = 4  # window already full!
-    assert sched._wb_load_window_full() is True
 
-    prefetch_args: list[list[OffloadKey]] = []
-    orig_prefetch = mgr.prefetch_lookup_prefix
+    # Build a real scheduler wired to upstream OffloadingConnectorScheduler's
+    # _maximal_prefix_lookup loop (no mocking of super().get_num_new_matched_tokens).
+    sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
+    sched.config = SimpleNamespace(
+        num_workers=1,
+        blocks_per_chunk=1,
+        tokens_per_hash=16,
+        offload_prompt_only=False,
+        supports_partial_tail=False,
+        alignment_tokens=None,
+        retention_interval=None,
+        dcp_world_size=1,
+        sync_load_budget_bytes=0,
+        kv_bytes_per_token=1,
+        kv_group_configs=(
+            SimpleNamespace(
+                group_idx=0,
+                tokens_per_block=16,
+                tokens_per_chunk=16,
+                hashes_per_chunk=1,
+                is_eagle_group=False,
+                requires_cow_source=False,
+                sliding_window_size_in_chunks=None,
+                load_window_size_in_chunks=lambda *_a, **_kw: None,
+                kv_cache_spec=SimpleNamespace(prefix_cacheable=True),
+                manager_cls=SimpleNamespace(reachable_block_mask=lambda **_kw: None),
+                kv_event_group_spec=None,
+            ),
+        ),
+    )
+    sched.manager = mgr
+    sched._raiden_manager = mgr
+    sched._connector_stats = MagicMock()
+    sched._full_attention_groups = (0,)
+    sched._sliding_window_groups = ()
+    sched._lookup_groups = (0,)
+    sched._mamba_align_size = None
+    sched._partial_tail_block_size = 0
+    sched._eagle_proof_margins = {}
+    sched._max_eagle_proof_margin = 0
+    sched._cow_source_groups = frozenset()
+    sched._req_status = {}
+    sched._current_batch_sync_loads = set()
+    sched._current_batch_sync_load_bytes = 0
+    sched._chunks_being_loaded = set()
+    sched._events_tracker = MagicMock()
+    sched._step_region = None
+    sched._write_back = policy
+    sched._wb_step_load_blocks = 4  # window already full
+    sched.wb_counters = Counter()
+    sched._offload_stats = False
+    sched._loss_trace = False
+    sched._exclusive_restore_active = False
+    sched._draft_sidecar_dir = None
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    sched.attach_block_pool(pool)
 
-    def spy_prefetch(keys):
-        prefetch_args.append(list(keys))
-        return orig_prefetch(keys)
+    # Seed 10 remote-resident prefix keys on peer.
+    remote_hashes = [b"rem_%04d" % i for i in range(10)]
+    for i, bh in enumerate(remote_hashes):
+        key = make_offload_key(bh, 0)
+        sh = sub_hashes(key, 1)[0]
+        store.global_entries[sh] = FakeRaidenBlockId(
+            raiden_id="peer-d",
+            host_block_id=i,
+            device_block_id=-1,
+            status=FakeBlockStatus.REMOTE,
+        )
 
-    mgr.prefetch_lookup_prefix = spy_prefetch  # type: ignore[method-assign]
-    req = SimpleNamespace(
-        request_id="r-cap",
-        block_hashes=[b"w_%04d" % i for i in range(10)],
-        num_tokens=10 * 16,
-        num_prompt_tokens=10 * 16,
+    req_remote = SimpleNamespace(
+        request_id="r-remote",
+        block_hashes=remote_hashes,
+        num_tokens=10 * 16 + 1,
+        num_prompt_tokens=10 * 16 + 1,
         skip_reading_prefix_cache=False,
         kv_transfer_params=None,
+        kv_hints=None,
     )
-    with patch.object(
-        TPURaidenOffloadingScheduler.__mro__[1],
-        "get_num_new_matched_tokens",
-        return_value=(0, False),
+    sched.on_new_request(req_remote)  # type: ignore[arg-type]
+    res = sched.get_num_new_matched_tokens(req_remote, 0)  # type: ignore[arg-type]
+    assert res == (None, False)
+    assert store.global_lookup_calls == 1
+
+    # Cold 0-hit prompt still proceeds immediately (1 global RPC).
+    req_cold = SimpleNamespace(
+        request_id="r-cold",
+        block_hashes=[b"cld_%04d" % i for i in range(10)],
+        num_tokens=10 * 16 + 1,
+        num_prompt_tokens=10 * 16 + 1,
+        skip_reading_prefix_cache=False,
+        kv_transfer_params=None,
+        kv_hints=None,
+    )
+    sched.on_new_request(req_cold)  # type: ignore[arg-type]
+    res_cold = sched.get_num_new_matched_tokens(req_cold, 0)  # type: ignore[arg-type]
+    assert res_cold == (0, False)
+    assert store.global_lookup_calls == 2
+
+
+def test_external_loads_are_async_respects_sync_budget_and_inline_load() -> None:
+    """external_loads_are_async must return False when sync_load_budget_bytes > 0
+    or when TPUMultiConnector wraps a TPUConnector under Raiden inline load."""
+    sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
+    sched.config = SimpleNamespace(sync_load_budget_bytes=0)
+    conn = TPURaidenOffloadingConnector.__new__(TPURaidenOffloadingConnector)
+    conn.connector_scheduler = sched
+    assert conn.external_loads_are_async is True
+
+    sched.config = SimpleNamespace(sync_load_budget_bytes=1024)
+    assert conn.external_loads_are_async is False
+
+    conn.connector_scheduler = None
+    assert conn.external_loads_are_async is False
+
+    # TPUMultiConnector with TPUConnector child under inline load.
+    sched.config = SimpleNamespace(sync_load_budget_bytes=0)
+    conn.connector_scheduler = sched
+    pd_conn = TPUConnector.__new__(TPUConnector)
+    multi = TPUMultiConnector.__new__(TPUMultiConnector)
+    multi._connectors = [pd_conn, conn]
+    with patch(
+        "vllm_torchtpu.distributed.utils.get_raiden_inline_load", return_value=True
     ):
-        res = sched.get_num_new_matched_tokens(req, 0)
-    # 0-hit cold request is NOT deferred, and prefetch probed only keys[:1]!
-    assert res == (0, False)
-    assert len(prefetch_args) == 1
-    assert len(prefetch_args[0]) == 1
+        assert multi.external_loads_are_async is False
+    with patch(
+        "vllm_torchtpu.distributed.utils.get_raiden_inline_load", return_value=False
+    ):
+        assert multi.external_loads_are_async is True

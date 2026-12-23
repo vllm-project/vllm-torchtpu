@@ -995,10 +995,134 @@ def test_async_external_load_skips_compute_reserve(model_config, monkeypatch, cl
     s.add_request(_req("ext_wait_2", 176, h, 3, T0))
     out = s.schedule()
     assert out.num_scheduled_tokens == {"running_big": 63}
-    assert s._window_cold == [1, 0]
+    assert s._window_cold == [0, 0]
+    assert s._window_is_async == [True, True]
     assert conn.alloc_reqs == ["ext_wait_1", "ext_wait_2"]
 
     # A compute-ready waiting request (0 external hit) still reserves full budget.
     s.add_request(_req("ready_short", 16, h, 4, T0))
     out2 = s.schedule()
     assert out2.num_scheduled_tokens == {"running_big": 48, "ready_short": 16}
+
+
+def test_async_external_load_reserve_across_priority_tiers(
+    model_config, monkeypatch, clock
+):
+    """When a PREEMPTED async-load request with a large reserve key sorts ahead
+    of a NORMAL async-load request with a smaller reserve key, a running chunk
+    whose key sits between them must still reserve 1 token so the waiting loop
+    launches both async loads (no priority inversion across tiers)."""
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=256,
+        sync=True,
+        additional_config={"paw_external_weight": 1.0, "paw_max_inflight_loads": 4},
+    )
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorBase_V1,
+    )
+
+    from vllm_torchtpu.core.external_prefix_probe import AsyncExternalPrefixProbe
+
+    class _AsyncOffloadConnector(KVConnectorBase_V1, AsyncExternalPrefixProbe):
+        external_loads_are_async: bool = True
+
+        def __init__(self, ext_tokens_by_req: dict[str, int]) -> None:
+            self._ext = ext_tokens_by_req
+            self.alloc_reqs: list[str] = []
+
+        def start_load_kv(self, forward_context, **kwargs) -> None:
+            return None
+
+        def wait_for_layer_load(self, layer_name: str) -> None:
+            return None
+
+        def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs) -> None:
+            return None
+
+        def wait_for_save(self) -> None:
+            return None
+
+        def peek_external_prefix_tokens(
+            self, request: Request, num_local_tokens: int
+        ) -> int:
+            return max(self._ext.get(request.request_id, 0) - num_local_tokens, 0)
+
+        def get_num_new_matched_tokens(
+            self, request: Request, num_computed_tokens: int
+        ) -> tuple[int, bool]:
+            n = self.peek_external_prefix_tokens(request, num_computed_tokens)
+            return (n, n > 0)
+
+        def update_state_after_alloc(self, request, blocks, num_external_tokens):
+            if num_external_tokens > 0:
+                self.alloc_reqs.append(request.request_id)
+
+        def get_loaded_kv_cache_group_ids(self, request):
+            return (0,)
+
+        def build_connector_meta(self, scheduler_output):
+            return None
+
+    # Running chunk R has 256 tokens -> after step 1 (64), remaining key = 192.
+    # PREEMPTED P has 512 total / 64 ext -> reserve key = 448 (> 192), sorts 1st.
+    # NORMAL B has 176 total / 160 ext -> reserve key = 16 (< 192), sorts 2nd.
+    conn = _AsyncOffloadConnector({"preempted_big": 64, "normal_short": 160})
+    s.connector = conn  # type: ignore[assignment]
+    s._paw_probe = conn
+
+    s.add_request(_req("running_mid", 256, h, 1, T0))
+    assert s.schedule().num_scheduled_tokens == {"running_mid": 64}
+
+    req_p = _req("preempted_big", 512, h, 2, T0)
+    req_p.num_preemptions = 1
+    req_p.status = RequestStatus.PREEMPTED
+    req_b = _req("normal_short", 176, h, 3, T0)
+    s.add_request(req_b)
+    s.add_request(req_p)
+    # Restore PREEMPTED status after add_request sets WAITING.
+    req_p.status = RequestStatus.PREEMPTED
+
+    out = s.schedule()
+    assert s._window_is_async == [True, True]
+    assert s._window_key[0] > 192.0 and s._window_key[1] < 192.0
+    # R reserves 1 token for async entry trigger -> runs 63/64 tokens and BOTH
+    # async loads launch in this step.
+    assert out.num_scheduled_tokens == {"running_mid": 63}
+    assert conn.alloc_reqs == ["preempted_big", "normal_short"]
+
+
+def test_sort_queue_window_skips_external_load_check_when_disabled(
+    model_config, monkeypatch, clock
+):
+    """_sort_queue_window must not invoke _would_start_external_load when
+    paw_max_inflight_loads == 0 and external_loads_are_async is False."""
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=128,
+        sync=True,
+        additional_config={"paw_max_inflight_loads": 0},
+    )
+    calls = 0
+
+    def _spy(request: Request) -> bool:
+        nonlocal calls
+        calls += 1
+        return False
+
+    monkeypatch.setattr(s, "_would_start_external_load", _spy)
+    s.add_request(_req("r1", 64, h, 1, T0))
+    s.add_request(_req("r2", 32, h, 2, T0))
+    s.schedule()
+    assert calls == 0

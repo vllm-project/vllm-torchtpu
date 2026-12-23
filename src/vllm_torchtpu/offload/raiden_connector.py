@@ -348,6 +348,33 @@ class WriteBackPolicy:
         """``None`` for the default write-through policy."""
         env_excl = (tpu_envs.TPU_RAIDEN_WB_EXCLUSIVE or "").strip().lower()
         policy = extra_config.get("store_policy")
+        if (
+            "exclusive_restore" in extra_config
+            and extra_config["exclusive_restore"] is not None
+        ):
+            raw_er = extra_config["exclusive_restore"]
+            if not isinstance(raw_er, str):
+                raise ValueError(
+                    "exclusive_restore must be a string ('off', 'auto', "
+                    f"'demote', 'evict', or 'lazy_evict'), got {raw_er!r}"
+                )
+            norm_er = raw_er.strip().lower()
+            if norm_er not in ("", "off", "auto", "demote", "evict", "lazy_evict"):
+                raise ValueError(
+                    "exclusive_restore must be 'off', 'auto', 'demote', "
+                    f"'evict', or 'lazy_evict', got {raw_er!r}"
+                )
+            if norm_er not in ("", "off"):
+                if policy is None or policy == "write_through":
+                    raise ValueError(
+                        f"exclusive_restore={raw_er!r} needs a write_back "
+                        "store_policy with granularity 'block'"
+                    )
+                raise ValueError(
+                    f"top-level exclusive_restore={raw_er!r} is not supported; "
+                    "configure store_policy.exclusive_restore or "
+                    "exclusive_host_tier instead"
+                )
         if policy is None or policy == "write_through":
             if extra_config.get("victim_store"):
                 raise ValueError("victim_store needs a write_back store_policy")
@@ -693,17 +720,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             active_mode = self._raiden_manager.enable_exclusive_restore(
                 self._write_back.exclusive_restore,
                 lazy_evict_grace_s=self._write_back.lazy_evict_grace_s,
-            )
-            self._exclusive_restore_active = active_mode != "off"
-        elif (
-            self._write_back is None
-            and isinstance(extra_config.get("exclusive_restore"), str)
-            and extra_config["exclusive_restore"].strip().lower() == "lazy_evict"
-        ):
-            raw_grace = extra_config.get("lazy_evict_grace_s", 0.0)
-            active_mode = self._raiden_manager.enable_exclusive_restore(
-                "lazy_evict",
-                lazy_evict_grace_s=float(raw_grace),
             )
             self._exclusive_restore_active = active_mode != "off"
         suppress_resident_refresh = self._exclusive_restore_active or (
@@ -1182,6 +1198,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 mgr_stats.get("store_keys_cancelled", 0),
                 mgr_stats.get("refreshed_entries", 0),
             )
+            miss8k_parts = [
+                f"{tag}={c[k]}/{c['miss8k_tok_' + tag]}"
+                for k in sorted(c)
+                if k.startswith("miss8k_") and not k.startswith("miss8k_tok_")
+                for tag in (k.removeprefix("miss8k_"),)
+            ]
             logger.info(
                 "Raiden offload flush stats: drains %d calls %d jobs %.1f ms | "
                 "hit-only flushes skipped: parked %d (%d keys) launched %d | "
@@ -1195,12 +1217,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 c["hitflush_skipped_launched"],
                 c["drop_covered"],
                 c["kept_partial_hit"],
-                " ".join(
-                    f"{k[len('miss8k_') :]}={c[k]}/{c['miss8k_tok_' + k[len('miss8k_') :]]}"
-                    for k in sorted(c)
-                    if k.startswith("miss8k_") and not k.startswith("miss8k_tok_")
-                )
-                or "-",
+                " ".join(miss8k_parts) or "-",
             )
             if self._exclusive_restore_active:
                 logger.info(
@@ -2162,7 +2179,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         if num_external_tokens:
             self._align_load_blocks_to_host_order(request, blocks)
-            self._seed_loaded_hbm_eviction_hits(request)
             guard = self._draft_prefix_guard
             if guard is not None and guard.hbm_slot_dir is not None and blocks.blocks:
                 from vllm_torchtpu.offload.draft_swa import draft_swa_first_block
@@ -2187,6 +2203,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     release_fresh_outside_window=True,
                 )
             self._prepare_draft_sidecar_load(request)
+            self._seed_loaded_hbm_eviction_hits(request)
 
     def _prepare_draft_sidecar_load(self, request: Request) -> None:
         if self._draft_sidecar_dir is None:
@@ -2281,8 +2298,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def _seed_loaded_hbm_eviction_hits(self, request: Request) -> None:
         """Seed HBM SLRU hit counts on blocks restored from external tiers.
 
-        Local DRAM loads receive ``+1`` hit (one further HBM hit promotes them
-        to protected); remote peer RDMA loads receive ``max(protect_hits, 2)``
+        Local DRAM loads receive ``+1`` hit toward HBM's ``protect_hits``
+        threshold; remote peer RDMA loads receive ``max(protect_hits, 2)``
         so high-cost remote prefixes enter HBM's protected segment on free.
         """
         if not tpu_envs.VLLM_TPU_EVICT_SEED_LOADED_HITS or self._block_pool is None:
@@ -2383,11 +2400,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     tokens_per_chunk, keys = found
                     if cap is not None:
                         keys = keys[: cap // tokens_per_chunk]
-                    if self._wb_load_window_full():
-                        # Window is full: only probe key 0 so any non-zero hit
-                        # defers cleanly without wasting a full global prefix RPC,
-                        # while 0-hit cold prompts still proceed immediately.
-                        keys = keys[:1]
                     if keys:
                         self._raiden_manager.prefetch_lookup_prefix(keys)
                         prefetched = True
@@ -2438,18 +2450,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         seen.add(req_id)
         self.wb_counters["miss_erased_2s"] += 1
         self.wb_counters["miss_erased_2s_tokens"] += missing
-
-    def _wb_load_window_full(self) -> bool:
-        """Whether this step's host loads already filled ``window_blocks``."""
-        policy = self._write_back
-        return (
-            policy is not None
-            and policy.per_block
-            and policy.defer_loads
-            and policy.window_blocks > 0
-            and self._block_pool is not None
-            and self._wb_step_load_blocks >= policy.window_blocks
-        )
 
     def _wb_defer_load(self, num_tokens: int) -> bool:
         """Per-block write-back: hold a host load back to a later step when
@@ -2601,8 +2601,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         from vllm_torchtpu import is_offload_lookup_aligned
 
         return is_offload_lookup_aligned(self.config.kv_group_configs, num_local_tokens)
-
-    external_loads_are_async: bool = True
 
     def touch_local_on_arrival(
         self, request: Request, num_local_tokens: int
@@ -3077,7 +3075,10 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         """Whether external prefix loads transition requests to
         ``WAITING_FOR_REMOTE_KVS`` asynchronously (0 compute tokens on the
         load-launching step)."""
-        return self.connector_scheduler is not None
+        sched = self.connector_scheduler
+        if sched is None:
+            return False
+        return sched.config.sync_load_budget_bytes <= 0
 
     def has_probeable_external_prefix(
         self, request: Request, num_local_tokens: int

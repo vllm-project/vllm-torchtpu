@@ -112,7 +112,8 @@ def _touch_hbm_prefix_with_matched(
     *,
     connector: Any = None,
 ) -> tuple[int, int, int]:
-    """Refresh cached HBM prefix blocks and return ``(moved, draft_slots, local_tokens)``."""
+    """Refresh cached HBM prefix blocks and return
+    ``(moved, draft_slots, local_tokens)``."""
     if (
         kv_cache_manager is None
         or not kv_cache_manager.enable_caching
@@ -271,9 +272,12 @@ def install_arrival_touch() -> None:
         host_dram_touched = 0
         sidecar_touched = 0
         if local_tokens >= 0 and isinstance(self.connector, ArrivalLocalToucher):
-            host_dram_touched, sidecar_touched = self.connector.touch_local_on_arrival(
-                request, local_tokens
-            )
+            try:
+                host_dram_touched, sidecar_touched = (
+                    self.connector.touch_local_on_arrival(request, local_tokens)
+                )
+            except Exception:
+                logger.exception("arrival-touch: touch_local_on_arrival failed")
         dt = time.perf_counter() - t0
         stats = self.__dict__.get(_STATE_ATTR)
         if stats is None:

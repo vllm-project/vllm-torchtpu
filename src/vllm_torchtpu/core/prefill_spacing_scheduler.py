@@ -378,6 +378,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self._starved: dict[str, int] = {}
         self._sorted_at_step = -1
         self._window_cold: list[int] = []
+        self._window_is_async: list[bool] = []
         self._steps = 0
         self._spacing_steps = 0
         self._long_steps = 0
@@ -513,6 +514,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             isinstance(self._paw_probe, AsyncExternalPrefixProbe)
             and self._paw_probe.external_loads_are_async
         )
+        check_ext_load = load_slots is not None or async_loads
         admissible: list[tuple[tuple[int, float, float], int, Request, bool]] = []
         for (rank, warmth), r in scored:
             if self._is_waiting_blocked(r) or (
@@ -520,7 +522,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             ):
                 continue
             is_async_ext = False
-            if self._would_start_external_load(r):
+            if check_ext_load and self._would_start_external_load(r):
                 if load_slots is not None:
                     if load_slots[0] <= 0:
                         continue
@@ -547,6 +549,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self._refresh_inflight_loads()
         self._window_cold = []
         self._window_key = []
+        self._window_is_async = []
         queues = self._waiting_queues()
         if self.policy != SchedulingPolicy.FCFS or not queues:
             return
@@ -563,22 +566,19 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         for q in queues:
             admissible.extend(self._sort_queue_window(q, live, load_slots))
         self._prune_external_cache(live)
-        # All async external loads launched in this step consume 0 compute
-        # tokens and share a single 1-token entry trigger into upstream's
-        # `while token_budget > 0` waiting loop.
-        async_trigger_reserved = False
+        # Async external loads consume 0 compute tokens on the load-launching
+        # step; `_plan_reserve` adds a single shared 1-token entry trigger for
+        # any running chunk whose key exceeds at least one async entry.
         window_cold: list[int] = []
         window_key: list[Any] = []
+        window_is_async: list[bool] = []
         for rank, warmth, r, is_async_ext in admissible:
-            if is_async_ext:
-                cold = 0 if async_trigger_reserved else 1
-                async_trigger_reserved = True
-            else:
-                cold = max(r.num_tokens - warmth, 1)
-            window_cold.append(cold)
+            window_cold.append(0 if is_async_ext else max(r.num_tokens - warmth, 1))
             window_key.append(self._reserve_key(rank, r))
+            window_is_async.append(is_async_ext)
         self._window_cold = window_cold
         self._window_key = window_key
+        self._window_is_async = window_is_async
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self.srpt:
@@ -790,13 +790,21 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             self.running
         )
         room = max(room, 0)
-        admissible = list(zip(window_rank[:room], self._window_cold[:room]))
+        admissible = list(
+            zip(
+                window_rank[:room],
+                self._window_cold[:room],
+                self._window_is_async[:room],
+            )
+        )
         reserve = {}
         for r in prefilling:
             if self._starved.get(r.request_id, 0) >= self.max_starved_steps:
                 continue
             key = rank(r)
-            tokens = sum(c for k, c in admissible if k < key)
+            tokens = sum(c for k, c, is_async in admissible if not is_async and k < key)
+            if any(is_async and k < key for k, _, is_async in admissible):
+                tokens += 1
             if tokens:
                 reserve[r.request_id] = tokens
         return reserve
