@@ -644,7 +644,7 @@ def _mla_sparse_rows_tiles(query, keys, counts, *, rows: int):
 
 
 TOKEN_BLOCK = 512  # table rows per copy of the token table's writer
-SHARED_TOKENS = 1024  # table rows per window the token gather stages in VMEM_SHARED (two in turn)
+SHARED_TOKENS = 2048  # table rows per window the token gather stages in VMEM_SHARED (two in turn)
 SHARED_KEYS = 32  # keys per gather from a staged window and per scatter to the outputs
 SHARED_SLOTS = 5  # the token gather's chunks between their gathers' start and their scatters' end
 SHARED_AHEAD = 3  # the token gather's chunks gathering at once (fewer than SHARED_SLOTS)
