@@ -1,0 +1,273 @@
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Pallas kernels that compute a dot or a row sum in the order XLA's TPU
+fusion of it sums on device, so the values do not depend on how a compiler
+setting would tile the fusion.
+
+A *dot form* is the fusion's K windows (``k_windows``): within a window the
+MXU chains 256-deep passes (a 128-deep remainder is one more pass, last, its
+other half zero) and is popped into one F32 sum, the windows in ascending K,
+the first added to zeros. A *row sum* of a ``[rows, width]`` block is XLA's
+reduction over its lanes: per row, the 128-lane tiles of each window added in
+order, then each window folded (``fold128``) and added to a zeroed sum in
+ascending window order.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+ROWS = 1024  # rows a call: MXUS x ACCUMULATORS accumulators of CHUNK rows
+MXUS = 2  # each MXU takes half the rows, its own copy of the step's weights
+ACCUMULATORS = 4  # per MXU
+CHUNK = 128  # rows per MXU accumulator
+COLUMNS = 256  # output columns a step: one MXU tile, the weight block it holds
+DEPTH = 256  # K of one MXU pass
+LANES = 128  # lanes of a vector tile
+DOTS_VMEM = 40 * 1024**2  # the rows (14 MiB), two weight blocks (7 MiB), two F32 step sums (2 MiB)
+SUM_ROWS = 128  # rows a grid step of the row sum kernel
+
+
+def k_windows(depth: int, window: int) -> list[int]:
+    """K windows of ``window`` over ``depth``, the remainder last."""
+    sizes = [window] * (depth // window)
+    return sizes + ([depth % window] if depth % window else [])
+
+
+def fold128(block):
+    """``[1, r]``: the sums of the rows of ``block`` (``[r, 128]`` F32) as
+    XLA's TPU reduction folds a lane tile: transposed, the 16 groups of 8
+    lanes added in order, then the 8 lane residues as a sublane tree (4, 2, 1
+    apart)."""
+    t = block.T
+    r = t[0:8]
+    for j in range(1, LANES // 8):
+        r = r + t[8 * j:8 * j + 8]
+    return ((r[0:1] + r[4:5]) + (r[2:3] + r[6:7])) + ((r[1:2] + r[5:6]) + (r[3:4] + r[7:8]))
+
+
+@dataclasses.dataclass(frozen=True)
+class Product:
+    """One product of ``dots``: ``x @ weights[layer]`` (``[ROWS, width]`` F32)
+    in K windows of ``window``. ``sums``: also the rows' sums of the
+    product's squares (``"squares"``) or of its values rounded to BF16
+    (``"rounded"``), in column windows of ``sum_window`` (a fused reduction's
+    output window)."""
+
+    window: int
+    sums: str | None = None
+    sum_window: int = 0
+
+
+def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
+    """Each product's ``x @ w[table[0]]`` in its dot form, one ``COLUMNS``
+    step after another (the next step's weights copied under this one), the
+    rows ``x`` copied once, window by window under the first step. A step
+    pushes each 256-deep weight block to both MXUs, each taking half the rows,
+    and pops the accumulators into the step's F32 sum after each K window."""
+    count = len(products)
+    weights, outs = refs[:count], refs[count:2 * count]
+    sum_refs = refs[2 * count:2 * count + sum(p.sums is not None for p in products)]
+    x_vmem, wbuf, total, partial, xsem, wsem, osem = refs[2 * count + len(sum_refs):]
+    layer = table[0]
+    x_windows = k_windows(depth, products[0].window)
+    x_starts = [sum(x_windows[:i]) for i in range(len(x_windows))]
+    steps = [(p, c) for p in range(count) for c in range(-(-widths[p] // COLUMNS))]
+    sum_of = {}
+    for p in range(count):
+        if products[p].sums is not None:
+            sum_of[p] = sum_refs[len(sum_of)]
+
+    def windows_of(p):
+        sizes = k_windows(depth, products[p].window)
+        return [(sum(sizes[:i]), sum(sizes[:i + 1])) for i in range(len(sizes))]
+
+    def cols(g):
+        p, c = steps[g]
+        return c * COLUMNS, min(COLUMNS, widths[p] - c * COLUMNS)
+
+    def x_copy(i):
+        part = pl.ds(x_starts[i], x_windows[i])
+        return pltpu.make_async_copy(x_hbm.at[:, part], x_vmem.at[:, part], xsem.at[i])
+
+    def w_copy(g, i):
+        p = steps[g][0]
+        start, end = windows_of(p)[i]
+        c0, width = cols(g)
+        return pltpu.make_async_copy(weights[p].at[layer, pl.ds(start, end - start), pl.ds(c0, width)],
+                                     wbuf.at[g % 2, pl.ds(start, end - start), pl.ds(0, width)], wsem.at[g % 2, i])
+
+    def out_copy(g):
+        p = steps[g][0]
+        c0, width = cols(g)
+        return pltpu.make_async_copy(total.at[g % 2, :, pl.ds(0, width)], outs[p].at[:, pl.ds(c0, width)],
+                                     osem.at[g % 2])
+
+    def chunk(m, a):
+        return pl.ds((m * ACCUMULATORS + a) * CHUNK, CHUNK)
+
+    for i in range(len(x_windows)):  # in K order, each window's rows then its first weights
+        x_copy(i).start()
+        w_copy(0, i).start()
+
+    def body(*flat):
+        accs = [flat[m * ACCUMULATORS:(m + 1) * ACCUMULATORS] for m in range(MXUS)]
+        for acc in flat:  # the accumulators are not cleared at a call's entry
+            pltpu.matmul_pop(acc)
+        rows_landed = [False] * len(x_windows)
+        for g, (p, c) in enumerate(steps):
+            slot = g % 2
+            if g + 1 < len(steps):
+                for i in range(len(windows_of(steps[g + 1][0]))):
+                    w_copy(g + 1, i).start()
+            if g >= 2:
+                out_copy(g - 2).wait()
+            total[slot] = jnp.zeros(total.shape[1:], total.dtype)  # XLA adds the first window to a zeroed sum
+            passes = 0
+            for i, (start, end) in enumerate(windows_of(p)):
+                for xi, xs in enumerate(x_starts):  # the rows this window reads
+                    if not rows_landed[xi] and xs < end:
+                        x_copy(xi).wait()
+                        rows_landed[xi] = True
+                w_copy(g, i).wait()
+                for k0 in range(start, end, DEPTH):
+                    deep = min(DEPTH, end - k0)
+                    rhs = wbuf[slot, k0:k0 + deep, :]  # columns past a narrow step's width: unread
+                    if deep < DEPTH:
+                        rhs = jnp.concatenate([rhs, jnp.zeros((DEPTH - deep, COLUMNS), rhs.dtype)], axis=0)
+                    j = passes % 2  # the MXU staging registers alternate pass by pass
+                    for m in range(MXUS):
+                        pltpu.matmul_push_rhs(rhs, j, m)
+                    for m in range(MXUS):
+                        for a in range(ACCUMULATORS):
+                            lhs = x_vmem[chunk(m, a), k0:k0 + deep]
+                            if deep < DEPTH:
+                                lhs = jnp.concatenate([lhs, jnp.zeros((CHUNK, DEPTH - deep), lhs.dtype)], axis=1)
+                            pltpu.matmul_acc_lhs(accs[m][a], lhs, j if a == 0 else None)
+                    passes += 1
+                for m in range(MXUS):
+                    for a in range(ACCUMULATORS):
+                        total[slot, chunk(m, a)] = total[slot, chunk(m, a)] + pltpu.matmul_pop(accs[m][a])
+            out_copy(g).start()
+            if p in sum_of:
+                _step_sums(products[p], total, slot, cols(g), partial, sum_of[p], widths[p])
+        for g in range(max(0, len(steps) - 2), len(steps)):
+            out_copy(g).wait()
+
+    pl.run_scoped(body, *[pltpu.ACC(m)((CHUNK, COLUMNS), jnp.float32)
+                          for m in range(MXUS) for _ in range(ACCUMULATORS)])
+
+
+def _step_sums(product, total, slot, cols, partial, sums, width):
+    """Adds a step's lane tiles to its sum window's partial; folds a finished window into ``sums``."""
+    c0, step_width = cols
+    tiles = product.sum_window // LANES
+    for h in range(step_width // LANES):
+        tile = c0 // LANES + h
+        value = total[slot, :, h * LANES:(h + 1) * LANES]
+        if product.sums == "squares":
+            value = value * value
+        else:
+            value = value.astype(jnp.bfloat16).astype(jnp.float32)
+        if tile == 0:
+            sums[...] = jnp.zeros(sums.shape, sums.dtype)
+        if tile % tiles:
+            value = partial[...] + value
+        if tile % tiles == tiles - 1 or tile == width // LANES - 1:
+            sums[...] = fold128(value) + sums[...]
+        else:
+            partial[...] = value
+
+
+def dots(x, weights, layer, products):
+    """``(x @ w[layer], sums)`` for each of ``weights`` in the dot form of its
+    ``products`` entry (F32, ``[ROWS, N]``) with the row sums (``[ROWS]`` F32)
+    its ``Product.sums`` names (else None), in one Pallas call (``_dots_kernel``).
+    ``x``: ``[ROWS, K]`` BF16; ``weights``: stacked ``[L, K, N]`` BF16 layers.
+    TPU only (explicit MXU ops)."""
+    rows, depth = x.shape
+    widths = [w.shape[2] for w in weights]
+    if x.dtype != jnp.bfloat16 or any(w.dtype != jnp.bfloat16 or w.shape[1] != depth for w in weights):
+        raise ValueError("the dot form kernel takes BF16 rows and [L, K, N] BF16 weights over the rows' K")
+    if rows != ROWS or len(weights) != len(products) or any(width % LANES for width in widths):
+        raise ValueError(f"the dot form kernel takes {ROWS} rows, one product per weight and whole lane tiles")
+    for product, width in zip(products, widths, strict=True):
+        if any(window % LANES for window in k_windows(depth, product.window)):
+            raise ValueError("the dot form kernel takes K windows of whole 128-deep halves")
+        if product.sums not in (None, "squares", "rounded") or (
+                product.sums and (product.sum_window % LANES or width % product.sum_window)):
+            raise ValueError("a dot form's row sums are of squares or rounded values over whole lane tiles")
+    summed = [p for p in products if p.sums is not None]
+    hbm, vmem = pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.VMEM)
+    windows = max(len(k_windows(depth, p.window)) for p in products)
+    out = pl.pallas_call(
+        lambda *refs: _dots_kernel(*refs, products=tuple(products), widths=tuple(widths), depth=depth),
+        out_shape=[jax.ShapeDtypeStruct((rows, width), jnp.float32) for width in widths]
+        + [jax.ShapeDtypeStruct((1, rows), jnp.float32) for _ in summed],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[hbm] * (1 + len(weights)),
+            out_specs=[hbm] * len(weights) + [vmem] * len(summed),
+            scratch_shapes=(
+                pltpu.VMEM((rows, depth), jnp.bfloat16),
+                pltpu.VMEM((2, depth, COLUMNS), jnp.bfloat16),
+                pltpu.VMEM((2, rows, COLUMNS), jnp.float32),
+                pltpu.VMEM((rows, LANES), jnp.float32),
+                pltpu.SemaphoreType.DMA((len(k_windows(depth, products[0].window)),)),
+                pltpu.SemaphoreType.DMA((2, windows)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=DOTS_VMEM),
+        name="kimi_prefill_stage_dot_forms",
+    )(jnp.asarray(layer, jnp.int32).reshape(1), x, *weights)
+    sums = iter(out[len(weights):])
+    return [(value, next(sums)[0] if p.sums is not None else None)
+            for value, p in zip(out[:len(weights)], products, strict=True)]
+
+
+def _row_sums_kernel(x, out, *, window):
+    width = x.shape[1]
+    total = jnp.zeros((1, SUM_ROWS), jnp.float32)
+    for start in range(0, width, window):
+        part = None
+        for tile in range(start // LANES, min(width, start + window) // LANES):
+            value = x[:, tile * LANES:(tile + 1) * LANES]
+            part = value * value if part is None else part + value * value
+        total = fold128(part) + total
+    out[...] = total
+
+
+def row_square_sums(x, window):
+    """``jnp.sum(x * x, axis=1)`` (``x``: ``[rows, width]`` F32) as XLA's TPU
+    reduction fusion of it sums with lane windows of ``window``: per row the
+    window's squared lane tiles in order, folded (``fold128``), the windows
+    added to a zeroed sum in order."""
+    rows, width = x.shape
+    if x.dtype != jnp.float32 or rows % SUM_ROWS or width % LANES or window % LANES:
+        raise ValueError("the row sum kernel takes F32 rows of whole tiles and whole-tile windows")
+    out = pl.pallas_call(
+        lambda x_ref, out_ref: _row_sums_kernel(x_ref, out_ref, window=window),
+        out_shape=jax.ShapeDtypeStruct((1, rows), jnp.float32),
+        grid=(rows // SUM_ROWS,),
+        in_specs=[pl.BlockSpec((SUM_ROWS, width), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((1, SUM_ROWS), lambda i: (0, i)),
+        name="kimi_prefill_stage_row_square_sums",
+    )(x)
+    return out[0]
