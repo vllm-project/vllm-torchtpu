@@ -28,9 +28,10 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.parametrize("slot", [0, 2])
-def test_latent_state_put_matches_the_update_slice(slot):
+@pytest.mark.parametrize("pieces", [3, 2 * prefill_stage.MLA_LATENT_STATE_DEPTH + 1])
+def test_latent_state_put_matches_the_update_slice(slot, pieces):
     mesh = Mesh(np.asarray(jax.devices()[:1]), ("k3_sp",))
-    window = 3 * prefill_stage.MLA_LATENT_STATE_ROWS
+    window = pieces * prefill_stage.MLA_LATENT_STATE_ROWS
     rng = np.random.default_rng(slot)
     family = jnp.asarray(rng.standard_normal((1, 3, window, 576)), jnp.bfloat16)
     latent = jnp.asarray(rng.standard_normal((1, window, 576)), jnp.bfloat16)

@@ -1295,35 +1295,40 @@ def _put_state(family, state, slot):
 
 
 MLA_LATENT_STATE_ROWS = 256  # window rows per transposed piece of the MLA latent state write
+MLA_LATENT_STATE_DEPTH = 6  # its pieces in flight, each way
 
 
 def _mla_latent_state_kernel(slot_ref, latent_hbm, state_in, state_hbm, rows_in, rows_out, sems):
     """Write ``latent_hbm`` (``[T, width]``) transposed into slot ``slot_ref[0]``
     of ``state_hbm`` (``[1, slots, width, T]``, ``state_in``'s buffer), one
-    ``MLA_LATENT_STATE_ROWS``-row piece at a time, loads and stores two deep."""
+    ``MLA_LATENT_STATE_ROWS``-row piece at a time, loads and stores
+    ``rows_in.shape[0]`` deep."""
     del state_in
     rows = MLA_LATENT_STATE_ROWS
+    depth = rows_in.shape[0]
     pieces = latent_hbm.shape[0] // rows
     slot = slot_ref[0]
 
     def load(i):
-        return pltpu.make_async_copy(latent_hbm.at[pl.ds(i * rows, rows)], rows_in.at[i % 2], sems.at[0, i % 2])
+        return pltpu.make_async_copy(latent_hbm.at[pl.ds(i * rows, rows)], rows_in.at[i % depth],
+                                     sems.at[0, i % depth])
 
     def store(i):
-        return pltpu.make_async_copy(rows_out.at[i % 2], state_hbm.at[0, slot, :, pl.ds(i * rows, rows)],
-                                     sems.at[1, i % 2])
+        return pltpu.make_async_copy(rows_out.at[i % depth], state_hbm.at[0, slot, :, pl.ds(i * rows, rows)],
+                                     sems.at[1, i % depth])
 
-    load(0).start()
+    for i in range(min(depth - 1, pieces)):
+        load(i).start()
 
     @pl.loop(0, pieces)
     def _(i):
         load(i).wait()
-        pl.when(i + 1 < pieces)(load(i + 1).start)
-        pl.when(i >= 2)(store(i - 2).wait)
-        rows_out[i % 2] = rows_in[i % 2].T
+        pl.when(i + depth - 1 < pieces)(load(i + depth - 1).start)  # into the buffer piece i - 1 freed
+        pl.when(i >= depth)(store(i - depth).wait)
+        rows_out[i % depth] = rows_in[i % depth].T
         store(i).start()
 
-    for i in range(max(pieces - 2, 0), pieces):
+    for i in range(max(pieces - depth, 0), pieces):
         store(i).wait()
 
 
@@ -1350,9 +1355,9 @@ def make_mla_latent_state_put(mesh, *, seq_len):
                 in_specs=(hbm, hbm),
                 out_specs=hbm,
                 scratch_shapes=(
-                    pltpu.VMEM((2, MLA_LATENT_STATE_ROWS, width), view.dtype),
-                    pltpu.VMEM((2, width, MLA_LATENT_STATE_ROWS), view.dtype),
-                    pltpu.SemaphoreType.DMA((2, 2)),
+                    pltpu.VMEM((MLA_LATENT_STATE_DEPTH, MLA_LATENT_STATE_ROWS, width), view.dtype),
+                    pltpu.VMEM((MLA_LATENT_STATE_DEPTH, width, MLA_LATENT_STATE_ROWS), view.dtype),
+                    pltpu.SemaphoreType.DMA((2, MLA_LATENT_STATE_DEPTH)),
                 ),
             ),
             input_output_aliases={2: 0},
