@@ -431,19 +431,11 @@ def calculate_block_sizes(
             > capped_vmem_limit_bytes
         ):
             bq_sz = max(1, mxu_column_size * mxu_column_size // bkv_default)
-            # Growing from here would trust the same estimate that just missed the
-            # spill; keep this tile. Measured on v7x: up to ~15% faster than the
-            # grown tile, at most ~3% slower.
-            grow_tiles = False
-        else:
-            grow_tiles = True
 
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
         while (
-            grow_tiles
-            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz)
-            < capped_vmem_limit_bytes
+            calculate_vmem_usage(batch_size, bq_sz, bkv_sz) < capped_vmem_limit_bytes
             and bkv_sz <= max_seq_len
             and bkv_sz <= 4096  # TEMP PATCH
         ):

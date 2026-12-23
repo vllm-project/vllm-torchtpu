@@ -198,7 +198,7 @@ def test_prefill_tile_grows_when_it_fits():
     assert prefill.bq_sz == prefill.bkv_sz
 
 
-def test_prefill_fallback_tile_does_not_grow():
-    # e4m3, 24 Q / 24 KV heads: the fallback tile fits, growing it does not.
+def test_prefill_bq_fallback_fires_for_8bit_kv():
+    # e4m3, 24 Q / 24 KV heads: the fallback also fires for 1-byte KV.
     prefill = _v7x_prefill_blocks(24, 24, dtype=jnp.float8_e4m3fn)
     assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (128, 512, 1)

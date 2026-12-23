@@ -382,10 +382,9 @@ def test_prefill_bq_fallback_is_gated_to_v7x():
     assert prefill.bq_sz == prefill.bkv_sz
 
 
-def test_prefill_fallback_tile_does_not_grow():
-    """e4m3, 24 Q / 24 KV heads, 512-token pages on v7x: the fallback tile fits
-    but growing it to 256x1024 does not (the estimate misses register spills),
-    so the search must stop at the fallback tile."""
+def test_prefill_bq_fallback_fires_for_8bit_kv():
+    """e4m3, 24 Q / 24 KV heads, 512-token pages on v7x: the fallback also fires
+    for 1-byte KV, and the search returns the fallback tile."""
     _, prefill = _v7x_block_sizes(
         configs.KVLayout.HEAD_ALONG_SUBLANE, 24, 24, dtype=jnp.float8_e4m3fn
     )
