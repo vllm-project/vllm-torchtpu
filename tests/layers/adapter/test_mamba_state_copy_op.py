@@ -203,7 +203,7 @@ def test_on_tpu_the_debug_check_is_in_the_copy_kernel(program):
 
 @pytest.mark.parametrize("num_pairs,expected_chunk_shapes", [(8, [4]), (10, [4, 2])])
 def test_large_copy_chunks_pairs_in_order(num_pairs, expected_chunk_shapes):
-    """Copies exceeding `_COPY_BLOCKS_MAX_SMEM_PAIRS` chunk via `fori_loop`
+    """Copies exceeding `_copy_blocks_max_smem_pairs` chunk via `fori_loop`
     (plus a tail call when indivisible) and preserve sequential overwrite order."""
     # Chain overwrites across chunk boundaries: 2 -> 7 (chunk 0), 7 -> 3
     # (chunk 1), and 3 -> 1 (tail when num_pairs == 10).
@@ -231,7 +231,7 @@ def test_large_copy_chunks_pairs_in_order(num_pairs, expected_chunk_shapes):
         )
 
     with (
-        patch.object(pool_adapters, "_COPY_BLOCKS_MAX_SMEM_PAIRS", 4),
+        patch.object(pool_adapters, "_copy_blocks_max_smem_pairs", return_value=4),
         patch.object(pool_adapters, "_copy_blocks_chunk", jax_copy_chunk),
     ):
         got = pool_adapters.copy_blocks(pool, src, dst)
@@ -241,16 +241,39 @@ def test_large_copy_chunks_pairs_in_order(num_pairs, expected_chunk_shapes):
     np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
+def test_copy_blocks_max_smem_pairs_scales_with_chip_smem():
+    """Chunk size adapts to the chip's reported SMEM capacity."""
+    from types import SimpleNamespace
+
+    with patch.object(
+        pool_adapters.pltpu,
+        "get_tpu_info",
+        return_value=SimpleNamespace(smem_capacity_bytes=1024 * 1024),
+    ):
+        assert pool_adapters._copy_blocks_max_smem_pairs(2) == 65_536
+        assert pool_adapters._copy_blocks_max_smem_pairs(3) == 32_768
+
+    with patch.object(
+        pool_adapters.pltpu,
+        "get_tpu_info",
+        return_value=SimpleNamespace(smem_capacity_bytes=2 * 1024 * 1024),
+    ):
+        assert pool_adapters._copy_blocks_max_smem_pairs(2) == 131_072
+        assert pool_adapters._copy_blocks_max_smem_pairs(3) == 65_536
+
+
 @pytest.mark.parametrize("flag", [False, True])
 def test_on_tpu_large_copy_bounds_scalar_prefetch_smem(flag):
     """A 131,072-pair copy (which previously overflowed 1 MiB SMEM) lowers to
     one `_copy_kernel` per call with scalar-prefetch arrays capped at
-    `_COPY_BLOCKS_MAX_SMEM_PAIRS`."""
+    `_copy_blocks_max_smem_pairs`."""
     pool = jax.ShapeDtypeStruct((POOL_ROWS, 16, 2, 2, 128), jnp.bfloat16)
-    chunk = pool_adapters._COPY_BLOCKS_MAX_SMEM_PAIRS
+    num_arrays = 3 if flag else 2
+    chunk = pool_adapters._copy_blocks_max_smem_pairs(num_arrays)
+    num_pairs = 2 * chunk
     with pl.enable_debug_checks(flag):
         text, kernels = _tpu_kernels(
-            mamba_state_copy_op._copy_fn, pool, num_pairs=4 * chunk
+            mamba_state_copy_op._copy_fn, pool, num_pairs=num_pairs
         )
     assert [name for name, _ in kernels] == ["_copy_kernel"]
     custom_call_lines = [
@@ -258,7 +281,7 @@ def test_on_tpu_large_copy_bounds_scalar_prefetch_smem(flag):
     ]
     assert len(custom_call_lines) == 1
     assert f"tensor<{chunk}xi32>" in custom_call_lines[0]
-    assert f"tensor<{4 * chunk}xi32>" not in custom_call_lines[0]
+    assert f"tensor<{num_pairs}xi32>" not in custom_call_lines[0]
 
 
 def _copies_with_debug_checks_on_tpu():

@@ -510,11 +510,18 @@ def copy_blocks(pool, src_indices, dst_indices):
     )
 
 
-# Cap scalar-prefetched index arrays per Pallas launch so src, dst (and the
-# optional debug-check mask) stay well within TPU's 1 MiB SMEM:
-# 32,768 * 4 B * 3 = 384 KiB (256 KiB without debug checks). Matches
-# TPUModelRunner._bucket_len's 8 * 4^k ladder so larger buckets divide evenly.
-_COPY_BLOCKS_MAX_SMEM_PAIRS = 32_768
+_DEFAULT_SMEM_CAPACITY_BYTES = 1024 * 1024
+
+
+def _copy_blocks_max_smem_pairs(num_arrays: int) -> int:
+    """Max index pairs per Pallas launch so scalar-prefetched int32 arrays
+    fit within half of the chip's SMEM (rounded down to a power of 2)."""
+    try:
+        smem_bytes = pltpu.get_tpu_info().smem_capacity_bytes
+    except Exception:
+        smem_bytes = _DEFAULT_SMEM_CAPACITY_BYTES
+    raw = max(1, (smem_bytes // 2) // (num_arrays * 4))
+    return 1 << (raw.bit_length() - 1)
 
 
 def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
@@ -522,7 +529,8 @@ def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
     must be inside the pool. With `in_pool`, each grid step also runs
     `pl.debug_check` on its pair's entry."""
     na = src_indices.shape[0]
-    chunk = _COPY_BLOCKS_MAX_SMEM_PAIRS
+    num_arrays = 2 if in_pool is None else 3
+    chunk = _copy_blocks_max_smem_pairs(num_arrays)
     if na <= chunk:
         return _copy_blocks_chunk(pool, src_indices, dst_indices, in_pool)
 
