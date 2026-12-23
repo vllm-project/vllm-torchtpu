@@ -26,6 +26,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
+
 # The layout constants this kernel is built against, and the host module
 # whose accounting decides what it may declare.
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import host
@@ -148,13 +150,14 @@ def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
     every tile is the tail: `rows_alloc` bounds the shard slab for the case
     of every routed row landing on one shard, so `ep` shards' worth of it is
     what a shard's `g_local` experts actually expect to hold.
+    MOE_ADAPTIVE_PREFILL_RUNGS=1 emits the rungs on prefill-sized builds too.
     """
     step = tile_m // HEIGHT_RUNGS
     if (
         HEIGHT_RUNGS < 2
         or step % ROWBLK
         or step * HEIGHT_RUNGS != tile_m
-        or rows_alloc > ep * g_local * tile_m
+        or (rows_alloc > ep * g_local * tile_m and not envs.MOE_ADAPTIVE_PREFILL_RUNGS)
     ):
         return (tile_m,)
     return tuple(range(step, tile_m + 1, step))

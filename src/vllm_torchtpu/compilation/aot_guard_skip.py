@@ -33,6 +33,10 @@ logger = init_logger(__name__)
 
 
 def patch_aot_guard_skip() -> None:
+    from vllm_torchtpu import envs
+
+    if envs.VLLM_TPU_L6_AOT_SKIP.lower() not in ("", "0", "false", "off"):
+        return
     from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 
     if getattr(TorchCompileWithNoGuardsWrapper.aot_compile, "_tpu_guard_skip", False):

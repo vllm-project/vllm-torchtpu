@@ -1548,7 +1548,10 @@ def test_static_dispatch_shape_variants_placeholder_parity(
         assert (
             any("modules_gate_parameters_weight" in n for n in dec_params) is has_gate
         )
-        assert ("torch.bool", (64,)) in sub_sig_dec
+        assert (
+            "torch.bool",
+            tuple(pad_state.local_padding_mask.shape),
+        ) in sub_sig_dec
         assert ("torch.int32", (1, 2)) in sub_sig_dec
         assert (("torch.int32", ()) in sub_sig_dec) is ep
     assert shape_variants.unsupported_reason(env_dec, 16) is None

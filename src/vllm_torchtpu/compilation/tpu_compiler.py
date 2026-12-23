@@ -393,6 +393,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     # and compiled programs are unchanged).
     "VLLM_TPU_GDN_SEED_COPY_PACKED",
     "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK",
+    # Array build of a crossing step's GDN seed-copy plan: host only, the same
+    # uploads and programs (models/qwen4_exp/experimental/runner/inbuild_seed.py).
+    # Host PLE rows gathered before dispatch and their id check
+    # (ple_prefetch.py): the PLE layer reads the same rows.
+    "VLLM_TPU_PLE_HOST_PREFETCH",
+    "VLLM_TPU_PLE_HOST_PREFETCH_CHECK",
     "VLLM_TPU_INBUILD",
     "VLLM_TPU_INBUILD_CHECK",
     # Scheduler arrival prefix-cache LRU refresh and waiting prefix pinning (host-only).
@@ -508,9 +514,23 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Scheduler block accounting for GDN/KDA groups only: block-table shapes and
     # num_gpu_blocks are the same either way, only the block ids differ.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
+    # Host thread scheduling only.
+    "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
+    # Logging only.
+    "VLLM_TPU_LOG_POST_WARMUP_COMPILES",
     # Post-load / post-warmup host memory release telemetry and cache file drop.
     "VLLM_TPU_WARMUP_HOST_RELEASE",
     "VLLM_TPU_WARMUP_DROP_FILES",
+    # Host-side call path into the same compiled graphs.
+    "VLLM_TPU_SPLIT_DIRECT_CALL",
+    # q38 SVGAP-3 LAND-PACE (which step names a held landed load; scheduler only)
+    # and VERIFY-ASYNC (when the landing verify's read-back is waited for and
+    # compared; the same read program): host only, every program is the same.
+    "VLLM_TPU_LAND_PACE",
+    "VLLM_TPU_VERIFY_ASYNC",
+    # Picks between two nearly equal KV budgets; the KV block count it yields
+    # is hashed on its own.
+    "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE",
     "TORCH_TPU_TIER2_COMPILATION_CACHE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Reloads newly compiled executables from their serialized artifact to drop
@@ -520,6 +540,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # conditionally in _tpu_compile_env_factors() only when set, so unset
     # leaves compile-cache keys unchanged.
     "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS",
+    "VLLM_TPU_MOE_DECODE_AR_REDUCE",
     # Keyed only when on, through _TPU_COMPILE_ENV_KEYED_WHEN_ON.
     "VLLM_TPU_PADDING_STATE_BEFORE_ARM",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
@@ -580,6 +601,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_FANIN_LATE",
     "VLLM_TPU_PREPROC_IN_WAIT",
     "VLLM_TPU_REASONING_COUNT_FAST",
+    "VLLM_TPU_PROMPT_TOKEN_ARRAY",
     "VLLM_TPU_NEWREQ_BLKARR",
     "VLLM_TPU_NEWREQ_REFRESH_SKIP",
     "VLLM_TPU_LOG_STEP_BUCKETS",
@@ -599,6 +621,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_PINNED_TOKEN_COPY",
     "VLLM_TPU_SAMPLING_PARAMS_REUSE",
     "VLLM_TPU_DEFER_PREV_RESULTS_WAIT",
+    "VLLM_TPU_PD_CONSUMER_DEFER",
     # Warm-up only: more request counts of the same draft seed program.
     "VLLM_TPU_DRAFT_SEED_WARM_ALL",
     "VLLM_TPU_STAGE_ENTRIES_CACHE",
@@ -610,17 +633,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DRAFT_ASM_AB",
     "VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB",
     "VLLM_TPU_DRAFT_ASM_ONE_AB",
-    "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
-    "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE",
-    "VLLM_TPU_LAND_PACE",
-    "VLLM_TPU_LOG_POST_WARMUP_COMPILES",
-    "VLLM_TPU_MOE_DECODE_AR_REDUCE",
-    "VLLM_TPU_PD_CONSUMER_DEFER",
-    "VLLM_TPU_PLE_HOST_PREFETCH",
-    "VLLM_TPU_PLE_HOST_PREFETCH_CHECK",
-    "VLLM_TPU_PROMPT_TOKEN_ARRAY",
-    "VLLM_TPU_SPLIT_DIRECT_CALL",
-    "VLLM_TPU_VERIFY_ASYNC",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

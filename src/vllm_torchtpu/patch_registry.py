@@ -134,7 +134,7 @@ PATCHES = (
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
-        "vllm_torchtpu.platforms.tpu_platform:_register_tpu_kv_connectors",
+        "vllm_torchtpu.distributed.kv_transfer.connector_names:_register_tpu_kv_connectors",
         _ENGINE,
     ),
     Patch(
