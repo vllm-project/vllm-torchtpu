@@ -58,6 +58,11 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # Call split GraphModules' forward directly when no hook could run. Off by default:
+    # replays torch_tpu 0.2.0's split call. TODO(DRZDONG): torch_tpu issue not filed.
+    # Graph-neutral: host call path only (compilation/split_direct_call.py).
+    split_direct_call: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
@@ -123,6 +128,13 @@ def configure(vllm_config: Any) -> None:
     _configured = True
     if values:
         logger.info("Model shared features: %s", values)
+
+
+def configured() -> bool:
+    """Whether `configure` has run with a model in this process. A patch that
+    reads `current()` returns ``False`` until then, so the patch registry runs
+    it again at the next lifecycle boundary."""
+    return _configured
 
 
 def current() -> SharedFeatures:
