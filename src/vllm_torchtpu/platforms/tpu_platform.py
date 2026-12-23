@@ -47,6 +47,8 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
     extra_supported_tpu_kv_connectors,
     extra_tpu_kv_connector_specs,
+    is_extra_tpu_kv_connector_registered,
+    is_extra_tpu_kv_connector_supported,
     kv_connector_names,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
@@ -750,21 +752,26 @@ def _validate_routing_counts_config(vllm_config: "VllmConfig") -> None:
         )
 
 
+def _validate_model_kv_connector(
+    connector_name: str, model_config: "ModelConfig | None"
+) -> None:
+    """A KV connector a model directory registered serves only the
+    architectures it was registered for."""
+    if not is_extra_tpu_kv_connector_registered(connector_name):
+        return
+    architectures = None if model_config is None else model_config.architectures
+    if not is_extra_tpu_kv_connector_supported(connector_name, architectures):
+        raise ValueError(
+            f"KV connector {connector_name!r} is not supported for "
+            f"architectures {architectures}"
+        )
+
+
 def _register_tpu_kv_connectors() -> None:
-    """Register TPU-specific KV connectors in vLLM's factory name registry.
+    """Register TPU-specific KV connectors lazily in vLLM's factory registry.
 
-    Ensures connectors loaded dynamically via module paths (e.g., TPURaidenConnector,
-    TPUMultiConnector, TPURaidenOffloadingConnector) are discoverable by name.
-
-    Required for the API server metrics pipeline: TPUMultiConnector aggregates child
-    connector statistics by looking up classes via get_connector_class_by_name().
-    Without registry registration, the first metrics collection triggers an unhandled
-    exception in the AsyncLLM output handler, causing HTTP 500 errors on
-    subsequent requests.
-
-    Called from check_and_update_config() and from register_layers(), which
-    vLLM runs in every process that loads general plugins, after the model
-    directories register theirs. Connector imports remain lazy.
+    Required because vLLM's multi-connector stats path resolves child
+    connector classes by name via ``get_connector_class_by_name()``.
     """
     global _tpu_kv_connectors_registered
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
@@ -790,9 +797,9 @@ def _register_tpu_kv_connectors() -> None:
             if name not in KVConnectorFactory._registry:
                 KVConnectorFactory.register_connector(name, module_path, name)
 
-    for name, (module_path, class_name) in extra_tpu_kv_connector_specs().items():
+    for name, module_path in extra_tpu_kv_connector_specs().items():
         if name not in _registered_extra_tpu_kv_connectors:
-            KVConnectorFactory.register_connector(name, module_path, class_name)
+            KVConnectorFactory.register_connector(name, module_path, name)
             _registered_extra_tpu_kv_connectors.add(name)
 
 
@@ -1788,20 +1795,29 @@ class TpuPlatform(Platform):
 
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
+            model_architectures = (
+                None if model_config is None else model_config.architectures
+            )
+            if kv_transfer_config.kv_connector is not None:
+                _validate_model_kv_connector(
+                    kv_transfer_config.kv_connector, model_config
+                )
             supported_kv_connectors = (
                 BUILTIN_SUPPORTED_TPU_KV_CONNECTORS
-                | extra_supported_tpu_kv_connectors()
+                | extra_supported_tpu_kv_connectors(model_architectures)
             )
             assert kv_transfer_config.kv_connector in supported_kv_connectors, (
                 f"TPU only supports the following KV connectors: "
                 f"{supported_kv_connectors}, but got "
                 f"'{kv_transfer_config.kv_connector}'."
             )
+            configured_connector_names = kv_connector_names(
+                kv_transfer_config, ("TPUMultiConnector",)
+            )
+            for child_name in configured_connector_names:
+                _validate_model_kv_connector(child_name, model_config)
             if any(
-                name in RAIDEN_PD_CONNECTOR_NAMES
-                for name in kv_connector_names(
-                    kv_transfer_config, ("TPUMultiConnector",)
-                )
+                name in RAIDEN_PD_CONNECTOR_NAMES for name in configured_connector_names
             ):
                 validate_raiden_pd_config(vllm_config)
             is_hybrid_offloading = (
