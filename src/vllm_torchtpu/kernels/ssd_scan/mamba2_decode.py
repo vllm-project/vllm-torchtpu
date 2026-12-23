@@ -56,6 +56,7 @@ def _mamba2_decode_kernel(
     ssm_zero,  # VMEM f32[H, P, N]
     conv_ring,  # VMEM f32[_RING, K - 1, _BLOCK_ROWS, conv_dim]
     ssm_ring,  # VMEM f32[_RING, _BLOCK_ROWS, H, P, N]
+    xdt_lanes,  # VMEM f32[H * P, _BLOCK_ROWS * N]
     read_sem,  # DMA [2, _RING, _BLOCK_ROWS]
     write_sem,  # DMA [2, _RING, _BLOCK_ROWS]
     *,
@@ -175,6 +176,32 @@ def _mamba2_decode_kernel(
         return out
 
     d_lanes = per_head_lanes(d_h)
+    # One-hot (3 * rows, rows * N): each bf16 part of row r selects lane block r.
+    pick_shape = (3 * _BLOCK_ROWS, _BLOCK_ROWS * d_state)
+    pick = (
+        jax.lax.broadcasted_iota(jnp.int32, pick_shape, 0) % _BLOCK_ROWS
+        == jax.lax.broadcasted_iota(jnp.int32, pick_shape, 1) // d_state
+    ).astype(jnp.bfloat16)
+
+    def lane_broadcast(v):
+        """(rows, M) f32 -> (M, rows * N), out[m, r * N + l] = v[r, m], exactly.
+
+        On the MXU instead of a cross-lane broadcast per row and head: v is
+        split into three bf16 parts that sum to it exactly (24 mantissa bits),
+        and the one-hot product adds them back in f32 with no rounding when
+        hi + mid is summed before lo (bit-exact on tpu7x). Exact for |v| in
+        bf16's range; below ~2^-102 the low part may flush to zero.
+        """
+        hi = v.astype(jnp.bfloat16)
+        rest = v - hi.astype(jnp.float32)
+        mid = rest.astype(jnp.bfloat16)
+        lo = (rest - mid.astype(jnp.float32)).astype(jnp.bfloat16)
+        return jax.lax.dot_general(
+            jnp.concatenate([hi, mid, lo], axis=0),
+            pick,
+            (((0,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
 
     def block(b, carry):
         ring = b % _RING
@@ -198,20 +225,31 @@ def _mamba2_decode_kernel(
         for j in range(hist - 1):
             conv_ring[ring, j] = conv_ring[ring, j + 1]
         conv_ring[ring, hist - 1] = x_new
-        xdt_t = (xc[:, :hp] * per_head_lanes(dt)).T  # (H * P, rows)
+        # The product mixes the block's rows, so a NaN in one row (stale rows
+        # >= n, or a live row whose dt * x left bf16's range) would reach every
+        # row: such rows go in as zeros, and a live one gets a NaN decay
+        # instead, which turns its whole state NaN rather than leaking.
+        xdt = xc[:, :hp] * per_head_lanes(dt)
+        in_range = jnp.all(
+            jnp.abs(xdt) <= jnp.finfo(jnp.bfloat16).max, axis=1, keepdims=True
+        )
+        live = row0 + jax.lax.broadcasted_iota(jnp.int32, (_BLOCK_ROWS, 1), 0) < n
+        xdt_lanes[...] = lane_broadcast(jnp.where(live & in_range, xdt, 0.0))
+        dA = jnp.where(in_range, dA, jnp.nan)
 
         y_rows = []
         for r in range(_BLOCK_ROWS):
             xc_r = xc[r : r + 1]
-            xdt_r = xdt_t[:, r : r + 1]
             products = []
             for h in range(n_heads):
                 g = h // heads_per_group
                 b_row = xc_r[:, hp + g * d_state : hp + (g + 1) * d_state]
                 c_row = xc_r[:, c_off + g * d_state : c_off + (g + 1) * d_state]
+                xdt_rh = xdt_lanes[
+                    h * head_dim : (h + 1) * head_dim, r * d_state : (r + 1) * d_state
+                ]
                 h_new = (
-                    ssm_ring[ring, r, h] * dA[r : r + 1, h : h + 1]
-                    + xdt_r[h * head_dim : (h + 1) * head_dim] * b_row
+                    ssm_ring[ring, r, h] * dA[r : r + 1, h : h + 1] + xdt_rh * b_row
                 )
                 ssm_ring[ring, r, h] = h_new
                 products.append(h_new * c_row)
@@ -267,6 +305,7 @@ def mamba2_decode_vmem_bytes(
         + (_RING * _BLOCK_ROWS + 1) * ssm_row  # state ring, zero state
         # Window ring; the (K - 1, 1, conv_dim) zero window pads to 8 sublanes.
         + (_RING * _BLOCK_ROWS + 8) * conv_row
+        + _BLOCK_ROWS * ssm_row  # dt x broadcast over N lanes
         + 4 * conv_dim * 4  # weight and bias, upper bound
     )
 
@@ -339,6 +378,7 @@ def mamba2_decode_step(
         pltpu.VMEM((n_heads, head_dim, d_state), f32),
         pltpu.VMEM((_RING, hist, _BLOCK_ROWS, conv_dim), f32),
         pltpu.VMEM((_RING, _BLOCK_ROWS, n_heads, head_dim, d_state), f32),
+        pltpu.VMEM((n_heads * head_dim, _BLOCK_ROWS * d_state), f32),
         pltpu.SemaphoreType.DMA((2, _RING, _BLOCK_ROWS)),
         pltpu.SemaphoreType.DMA((2, _RING, _BLOCK_ROWS)),
     ]

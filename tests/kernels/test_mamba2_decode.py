@@ -62,16 +62,12 @@ def _reference(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups):
     return y, conv, ssm
 
 
-@pytest.mark.parametrize(
-    ("num_rows", "n", "n_groups"), [(16, 16, 1), (16, 5, 1), (8, 8, 2)]
-)
-def test_decode_step_matches_reference(num_rows, n, n_groups):
+def _inputs(num_rows, n, n_groups):
     rng = np.random.default_rng(num_rows * 10 + n)
     hp = N_HEADS * HEAD_DIM
     conv_dim = hp + 2 * n_groups * D_STATE
-    proj = jnp.asarray(
-        rng.standard_normal((num_rows, hp + conv_dim + N_HEADS)) * 0.5, jnp.bfloat16
-    )
+    proj = rng.standard_normal((num_rows, hp + conv_dim + N_HEADS)) * 0.5
+    proj[n:] = np.nan  # rows past n must not leak into live rows
     conv = rng.standard_normal((NUM_SLOTS, KERNEL - 1, conv_dim)).astype(np.float32)
     ssm = rng.standard_normal((NUM_SLOTS, N_HEADS, HEAD_DIM, D_STATE)).astype(
         np.float32
@@ -91,26 +87,68 @@ def test_decode_step_matches_reference(num_rows, n, n_groups):
     reads = [int(k != 1 and slots[k] >= 0) for k in range(num_rows)]
     # Rows past n repeat live slots: they must not touch them.
     slots[n:] = slots[: num_rows - n]
-    row_meta = jnp.asarray([n, *reads, *slots], jnp.int32)
+    return proj, conv, ssm, w, b, heads, reads, slots
 
+
+def _step(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups):
+    hp = N_HEADS * HEAD_DIM
+    conv_dim = conv.shape[-1]
     y, new_conv, new_ssm = mamba2_decode_step(
-        proj,
+        jnp.asarray(proj, jnp.bfloat16),
         jnp.swapaxes(jnp.asarray(conv), 0, 1),
         jnp.asarray(ssm),
         w,
         b,
         jnp.asarray(heads),
-        row_meta,
+        jnp.asarray([n, *reads, *slots], jnp.int32),
         x_offset=hp,
         dt_offset=hp + conv_dim,
         n_groups=n_groups,
         interpret=True,
     )
+    return np.asarray(y), np.swapaxes(np.asarray(new_conv), 0, 1), np.asarray(new_ssm)
+
+
+@pytest.mark.parametrize(
+    ("num_rows", "n", "n_groups"),
+    [
+        (32, 32, 1),
+        (32, 5, 1),
+        (16, 16, 1),
+        (16, 8, 1),
+        (16, 5, 1),
+        (16, 1, 1),
+        (8, 8, 2),
+    ],
+)
+def test_decode_step_matches_reference(num_rows, n, n_groups):
+    proj, conv, ssm, w, b, heads, reads, slots = _inputs(num_rows, n, n_groups)
+    y, new_conv, new_ssm = _step(
+        proj, conv, ssm, w, b, heads, n, reads, slots, n_groups=n_groups
+    )
+    proj = jnp.asarray(proj, jnp.bfloat16)
     ref_y, ref_conv, ref_ssm = _reference(
         proj, conv, ssm, w, b, heads, n, reads, slots, n_groups=n_groups
     )
-    np.testing.assert_allclose(np.asarray(y), ref_y, rtol=1e-5, atol=1e-4)
-    np.testing.assert_allclose(
-        np.swapaxes(np.asarray(new_conv), 0, 1), ref_conv, rtol=0, atol=0
-    )
-    np.testing.assert_allclose(np.asarray(new_ssm), ref_ssm, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(y, ref_y, rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(new_conv, ref_conv, rtol=0, atol=0)
+    np.testing.assert_allclose(new_ssm, ref_ssm, rtol=1e-5, atol=1e-5)
+
+
+def test_diverged_row_stays_in_its_slot():
+    """A live row whose dt * x overflows corrupts its own state only."""
+    num_rows = n = 16
+    proj, conv, ssm, w, b, heads, reads, slots = _inputs(num_rows, n, 1)
+    hp = N_HEADS * HEAD_DIM
+    proj[0, hp : 2 * hp] = 4.0  # x of row 0
+    proj[0, -N_HEADS:] = 3e38  # its raw dt: dt * x overflows float32
+    y, _, new_ssm = _step(proj, conv, ssm, w, b, heads, n, reads, slots, n_groups=1)
+    proj = jnp.asarray(proj, jnp.bfloat16)
+    with np.errstate(over="ignore"):
+        ref_y, _, ref_ssm = _reference(
+            proj, conv, ssm, w, b, heads, n, reads, slots, n_groups=1
+        )
+    assert not np.isfinite(new_ssm[slots[0]]).all()
+    others = [s for s in slots[1:n] if s >= 0]
+    np.testing.assert_allclose(new_ssm[others], ref_ssm[others], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(y[1:], ref_y[1:], rtol=1e-5, atol=1e-4)
