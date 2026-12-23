@@ -29,11 +29,13 @@ from vllm_torchtpu.roofline import (
     TOPOLOGIES,
     ChipSpec,
     Dtypes,
+    HbmBreakdown,
     ModelGeometry,
     ModelIdentity,
     Parallel,
     ParetoPoint,
     PoolMeshPlan,
+    SeqKvLayout,
     ServingPlan,
     SliceTopology,
     SolveOptions,
@@ -44,6 +46,7 @@ from vllm_torchtpu.roofline import (
     cli,
     dtypes_from_hf_config,
     from_hf_config,
+    hbm_breakdown_per_core_bytes,
     load_chip_spec,
     pass_costs,
     resolve_model_identity,
@@ -57,6 +60,19 @@ if TYPE_CHECKING:
     from vllm_torchtpu.roofline.modules import ModuleCost, PassCostOptions
 
 FIXTURES_DIR: Path = Path(__file__).resolve().parent / "fixtures"
+UNIT_BYTE_TOL: float = 1e-6
+SWIGLU_MATS: int = 3
+UNIT_DTYPES: Dtypes = Dtypes(
+    w_dense=1.0,
+    w_expert=1.0,
+    w_aux=1.0,
+    kv=1.0,
+    state=1.0,
+    conv=1.0,
+    router=1.0,
+    lm_head=1.0,
+)
+UNIT_PARALLEL: Parallel = Parallel(tp=1, pp=1, ep=1, moe="tp_slice")
 LOCKED_FIXTURE_FILES: tuple[str, ...] = (
     "qwen3_5_397b_fp8.json",
     "qwen3_5_397b_nvfp4.json",
@@ -248,6 +264,63 @@ def locked_config_path(tmp_path: Path) -> Callable[[str], Path]:
         return target
 
     return _write
+
+
+class PpConservationOptions(TypedDict, total=False):
+    """Optional overrides for :func:`assert_pp_stage_weight_conservation`."""
+
+    chip: ChipSpec | None
+    check_kv: bool
+    check_state: bool
+
+
+def assert_pp_stage_weight_conservation(
+    geometry: ModelGeometry,
+    stages: Sequence[ModelGeometry],
+    dtypes: Dtypes,
+    parallel: Parallel,
+    layout: SeqKvLayout,
+    **options: Unpack[PpConservationOptions],
+) -> HbmBreakdown:
+    """Verify sliced PP stages conserve full-model weights, KV, and state."""
+    assert stages
+    chip = options.get("chip")
+    check_kv = options.get("check_kv", True)
+    check_state = options.get("check_state", True)
+    stage_parallel = replace(parallel, pp=1)
+    full_breakdown = hbm_breakdown_per_core_bytes(
+        geometry, dtypes, stage_parallel, layout, chip=chip
+    )
+    stage_breakdowns = [
+        hbm_breakdown_per_core_bytes(stage, dtypes, stage_parallel, layout, chip=chip)
+        for stage in stages
+    ]
+    head_copies = 1 if geometry.tie_word_embeddings else 2
+    head_bytes = (
+        float(head_copies * geometry.vocab * geometry.hidden)
+        * dtypes.lm_head
+        / float(max(1, stage_parallel.tp))
+    )
+    hc_mixer_bytes = (
+        float(2 * geometry.hidden * geometry.hc_lowrank * geometry.hc_mult)
+        * dtypes.w_dense
+        / float(max(1, stage_parallel.tp))
+        if (geometry.hc_mult > 1 and geometry.hc_lowrank > 0)
+        else 0.0
+    )
+    sum_weights = sum(stage_bd.weights for stage_bd in stage_breakdowns) - float(
+        len(stages) - 1
+    ) * (head_bytes + hc_mixer_bytes)
+    assert sum_weights == pytest.approx(full_breakdown.weights)
+    if check_kv:
+        assert sum(stage_bd.kv for stage_bd in stage_breakdowns) == pytest.approx(
+            full_breakdown.kv
+        )
+    if check_state:
+        assert sum(stage_bd.state for stage_bd in stage_breakdowns) == pytest.approx(
+            full_breakdown.state
+        )
+    return full_breakdown
 
 
 def hybrid_layer_config(

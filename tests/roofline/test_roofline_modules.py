@@ -50,9 +50,12 @@ from vllm_torchtpu.roofline import (
     solve_serving_plan,
     step_floor,
 )
+from vllm_torchtpu.roofline.collectives import CollectiveConfig, make
 from vllm_torchtpu.roofline.constants import (
+    ACTIVATION_BYTES_BF16,
     BF16_BYTES,
     DEFAULT_VECTOR_TO_BF16_RATIO,
+    FP4_BYTES,
     FP8_BYTES,
     MATMUL_FLOP_PER_MAC,
     VECTOR_MAX_ELEMENTS_PER_WORD,
@@ -2366,16 +2369,154 @@ def test_component_caches_match_direct_compute() -> None:
         ) == _compute_kda_cost(kda_geom, eff_parallel, qwen.dtypes, ctx, n_kda=n_kda)
 
     # 5. _tail_non_attn_cached (exercises PLE, HC low-rank, and LM head + PP)
-    direct_tail = tuple(
-        mod
-        for mod in (
+    for include_lm_head in (True, False):
+        tail_parts = [
             _compute_ple_cost(kda_geom, eff_parallel, qwen.dtypes, full_ctx),
-            _compute_hc_lowrank_cost(kda_geom, eff_parallel, qwen.dtypes, full_ctx),
-            _compute_lm_head_cost(kda_geom, eff_parallel, qwen.dtypes, full_ctx),
+            _compute_hc_lowrank_cost(
+                kda_geom,
+                eff_parallel,
+                qwen.dtypes,
+                full_ctx,
+                include_mixer=include_lm_head,
+            ),
+        ]
+        if include_lm_head:
+            tail_parts.append(
+                _compute_lm_head_cost(kda_geom, eff_parallel, qwen.dtypes, full_ctx)
+            )
+        else:
+            p2p_coll = make(
+                "pp_p2p",
+                "p2p",
+                float(rows * kda_geom.hidden * kda_geom.hc_mult)
+                * ACTIVATION_BYTES_BF16,
+                eff_parallel.pp,
+                CollectiveConfig(
+                    algo=eff_parallel.ar_algo,
+                    ranks_per_chip=eff_parallel.ranks_per_chip or chip.cores_per_chip,
+                ),
+            )
+            tail_parts.append(
+                ModuleCost(
+                    name="pp_p2p",
+                    hbm_bytes=0.0,
+                    fp8_flops=0.0,
+                    bf16_flops=0.0,
+                    collectives=(p2p_coll,),
+                    unique_collectives=((p2p_coll, 1),),
+                    vector_flops=0.0,
+                    strict_vector_flops=0.0,
+                )
+            )
+        direct_tail = tuple(mod for mod in tail_parts if mod is not None)
+        tail_key = (pp_scale, rows, decode_rows, batch, chip, include_lm_head)
+        cached_tail = _tail_non_attn_cached(
+            kda_geom, eff_parallel, qwen.dtypes, tail_key
         )
-        if mod is not None
+        expected_names = (
+            ["ple", "hc_proj", "lm_head"]
+            if include_lm_head
+            else ["ple", "hc_proj", "pp_p2p"]
+        )
+        assert [mod.name for mod in cached_tail] == expected_names
+        assert cached_tail == direct_tail
+
+
+def test_unpacked_sub_byte_weights_skip_subchannel_partial_sum_scaling() -> None:
+    """Verify unpacked FP4 skips block scaling while FP8 dense and native FP4 scale."""
+    base_geometry = from_hf_config(load_locked_config("qwen3_5_397b_nvfp4.json"))
+    geom_blk1 = dc_replace(base_geometry, weight_block_size=(1, 1))
+    geom_blk32 = dc_replace(base_geometry, weight_block_size=(1, 32))
+    parallel = Parallel(tp=8)
+    shape = StepShape(batch=1, rows_per_seq=1, context=1024)
+    tpu_chip = CHIPS["tpu7x"]
+    native_fp4_chip = dc_replace(tpu_chip, fp4_flops=tpu_chip.fp8_flops)
+
+    fp8_dtypes = Dtypes(
+        w_dense=FP8_BYTES,
+        w_dense_dtype="fp8",
+        w_expert=FP8_BYTES,
+        w_expert_dtype="fp8",
     )
-    tail_key = (pp_scale, rows, decode_rows, batch, chip)
-    cached_tail = _tail_non_attn_cached(kda_geom, eff_parallel, qwen.dtypes, tail_key)
-    assert [mod.name for mod in cached_tail] == ["ple", "hc_proj", "lm_head"]
-    assert cached_tail == direct_tail
+    gqa_fp8_blk1 = {
+        m.name: m
+        for m in pass_costs(geom_blk1, parallel, shape, fp8_dtypes, chip=tpu_chip)
+    }["gqa"]
+    gqa_fp8_blk32 = {
+        m.name: m
+        for m in pass_costs(geom_blk32, parallel, shape, fp8_dtypes, chip=tpu_chip)
+    }["gqa"]
+    assert gqa_fp8_blk32.vector_flops > gqa_fp8_blk1.vector_flops
+
+    nvfp4_dtypes = Dtypes(
+        w_dense=BF16_BYTES,
+        w_dense_dtype="bfloat16",
+        w_expert=FP4_BYTES,
+        w_expert_dtype="nvfp4",
+    )
+    moe_shape = StepShape(batch=1, rows_per_seq=1, context=0)
+    moe_tpu_blk1 = {
+        m.name: m
+        for m in pass_costs(geom_blk1, parallel, moe_shape, nvfp4_dtypes, chip=tpu_chip)
+    }["moe"]
+    moe_tpu_blk32 = {
+        m.name: m
+        for m in pass_costs(
+            geom_blk32, parallel, moe_shape, nvfp4_dtypes, chip=tpu_chip
+        )
+    }["moe"]
+    assert moe_tpu_blk32.vector_flops == pytest.approx(moe_tpu_blk1.vector_flops)
+    assert moe_tpu_blk32.strict_vector_flops == pytest.approx(
+        moe_tpu_blk1.strict_vector_flops
+    )
+
+    moe_native_blk1 = {
+        m.name: m
+        for m in pass_costs(
+            geom_blk1, parallel, moe_shape, nvfp4_dtypes, chip=native_fp4_chip
+        )
+    }["moe"]
+    moe_native_blk32 = {
+        m.name: m
+        for m in pass_costs(
+            geom_blk32, parallel, moe_shape, nvfp4_dtypes, chip=native_fp4_chip
+        )
+    }["moe"]
+    assert moe_native_blk32.vector_flops > moe_native_blk1.vector_flops
+
+
+def test_pass_costs_include_flags_preserve_pp_p2p_when_pp_gt_1() -> None:
+    """Verify include_lm_head=False keeps pp_p2p at pp>1 and omits lm_head/embed."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    shape = StepShape(batch=4, rows_per_seq=1, context=128)
+    par_pp2 = Parallel(tp=4, pp=2, ep=4, moe="ep")
+    with_lm = modules_by_name(bundle.geometry, par_pp2, shape, bundle.dtypes, chip=chip)
+    no_lm = modules_by_name(
+        bundle.geometry,
+        par_pp2,
+        shape,
+        bundle.dtypes,
+        chip=chip,
+        include_lm_head=False,
+    )
+    assert "lm_head" not in no_lm
+    assert "pp_p2p" in no_lm
+    assert no_lm["pp_p2p"].hbm_bytes == 0.0
+    assert no_lm["pp_p2p"].fp8_flops == 0.0
+    assert no_lm["pp_p2p"].bf16_flops == 0.0
+    lm_p2p = next(c for c in with_lm["lm_head"].collectives if c.name == "pp_p2p")
+    assert no_lm["pp_p2p"].collectives == (lm_p2p,)
+
+    no_lm_pp1 = modules_by_name(
+        bundle.geometry,
+        Parallel(tp=8, pp=1, ep=8, moe="ep"),
+        shape,
+        bundle.dtypes,
+        chip=chip,
+        include_lm_head=False,
+        include_embed=False,
+    )
+    assert "lm_head" not in no_lm_pp1
+    assert "pp_p2p" not in no_lm_pp1
+    assert "embed" not in no_lm_pp1

@@ -58,7 +58,10 @@ from vllm_torchtpu.roofline.cli import _parse_concurrencies
 from vllm_torchtpu.roofline.constants import (
     BF16_BYTES,
     CHIP_SPEC_SCHEMA,
+    FP4_BYTES,
     FP8_BYTES,
+    INT4_PER_TOKEN_HEAD_KV_DTYPE,
+    MXFP8_BYTES,
     UNIT_GIGA,
     UNIT_MICRO,
 )
@@ -2916,3 +2919,69 @@ def test_cli_solve_no_crossover_flag(
     full = run_cli_json(capsys, base)
     assert full["winner_prefix_hit_range"] is not None
     assert full["prefix_hit_crossover_rate"] is not None
+
+
+def test_cli_mxfp8_weight_dtype_alias_boundary(
+    locked_config_path: Callable[[str], Path],
+) -> None:
+    """Verify mxfp8 stays distinct from fp8 when resolving CLI --weight-dtype."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    base_cfg = load_locked_config("qwen3_5_397b_fp8.json")
+    text_cfg = base_cfg["text_config"]
+    assert isinstance(text_cfg, dict)
+    mxfp8_cfg = {
+        **base_cfg,
+        "text_config": {**text_cfg, "quantization_config": {"quant_method": "mxfp8"}},
+    }
+    parser = cli.build_parser()
+    ns_mxfp8 = parser.parse_args(
+        ["solve", "--config", str(cfg_path), "--weight-dtype", "mxfp8"]
+    )
+    dt_noop = cli.resolve_dtypes_from_args(ns_mxfp8, mxfp8_cfg)
+    assert dt_noop.w_dense_dtype == "mxfp8"
+    assert dt_noop.w_dense_source == "quantization_config"
+    assert not any(diff.field == "w_dense_dtype" for diff in dt_noop.hf_config_diffs)
+
+    ns_fp8 = parser.parse_args(
+        ["solve", "--config", str(cfg_path), "--weight-dtype", "fp8"]
+    )
+    dt_override = cli.resolve_dtypes_from_args(ns_fp8, mxfp8_cfg)
+    assert dt_override.w_dense_dtype == "fp8"
+    assert dt_override.w_dense == pytest.approx(FP8_BYTES)
+    assert dt_override.w_dense_source == "flag"
+    assert any(diff.field == "w_dense_dtype" for diff in dt_override.hf_config_diffs)
+    assert cli._normalize_dtype_label("mxfp8") != cli._normalize_dtype_label("fp8")
+    assert cli._flag_matches_role_dtype("fp8", FP8_BYTES, "mxfp8", FP8_BYTES) is False
+
+
+@pytest.mark.parametrize(
+    ("flag", "raw_value", "expected"),
+    [
+        (
+            "--expert-weight-dtype",
+            "mxfp8",
+            ("w_expert", MXFP8_BYTES, "w_expert_dtype", "mxfp8"),
+        ),
+        (
+            "--kv-dtype",
+            INT4_PER_TOKEN_HEAD_KV_DTYPE,
+            ("kv", FP4_BYTES, "kv_dtype", INT4_PER_TOKEN_HEAD_KV_DTYPE),
+        ),
+    ],
+)
+def test_cli_expert_mxfp8_and_kv_int4_per_token_head_bytes(
+    locked_config_path: Callable[[str], Path],
+    flag: str,
+    raw_value: str,
+    expected: tuple[str, float, str, str],
+) -> None:
+    """Verify --expert-weight-dtype mxfp8 and --kv-dtype int4_per_token_head bytes."""
+    bytes_attr, expected_bytes, label_attr, expected_lbl = expected
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    base_cfg = load_locked_config("qwen3_5_397b_fp8.json")
+    parsed = cli.build_parser().parse_args(
+        ["solve", "--config", str(cfg_path), flag, raw_value]
+    )
+    resolved = cli.resolve_dtypes_from_args(parsed, base_cfg)
+    assert getattr(resolved, bytes_attr) == pytest.approx(expected_bytes)
+    assert getattr(resolved, label_attr) == expected_lbl
