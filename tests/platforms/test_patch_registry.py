@@ -252,7 +252,6 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_newreq_blkarr",
         "patch_spin_until_readable",
         "patch_gc_at_waits",
-        "patch_engine_core_gc",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
     ]
@@ -298,6 +297,10 @@ def test_manifest_preserves_lifecycle_dependencies():
     for name in ("sequence_parallel_prefill", "sequence_parallel_vision"):
         sp_entry = next(p for p in reg.PATCHES if p.target.endswith(name))
         assert sp_entry.model_config is True and sp_entry.vllm_config is True
+    gc_patch_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":patch_gc_at_waits")
+    )
+    assert gc_patch_entry.vllm_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
     assert "patch_opencv_one_pass_decode" in stages["worker_init"]
