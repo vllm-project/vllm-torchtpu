@@ -60,6 +60,16 @@ Pallas all-reduce (`../inkling2_mini/kernels/direct_all_reduce.py`, installed
 by `../inkling2_mini/ops/all_reduce.py` through the runner's model all-reduce
 hook); prefill chunks keep XLA's.
 
+With ring-replicated experts, each EP group's replicated slots hold its
+hottest experts, chosen at runtime from the routes counted on each rank's
+token shard (`../inkling2_mini/expert_rebalance.py`): every 1024 forwards
+(more once the layout settles) up to 4 experts per group and layer swap in,
+their router rows, score bias and weights together. A step sums the same
+experts in another order, so outputs can differ in the low bits from the
+layout by expert id. It stays off with routed-experts capture, when the EP
+group is not the TP group, and on dummy weights (whose replica rows are no
+copies).
+
 The checkpoint's `config.json` declares an `fp8` stub; its real precisions are
 in `hf_quant_config.json` (`quant_method: inkling2`), which
 `TPUInkling2Config` loads and serves as `inkling2`. Do not pass

@@ -470,5 +470,16 @@ def test_count_adds_routes_per_expert():
     rb.count(torch.nn.Module(), torch.tensor([[0]]))  # no counts: a no-op
 
 
+def test_hooks_neither_check_nor_move_dummy_weights():
+    """Dummy weights hold no replica copies: after warm-up the hooks build no
+    rebalancer (its ring check would fail on them) and never refresh."""
+    hooks = rb.RebalanceHooks()
+    hooks.layers = [object()]
+    hooks.dummy_weights = True
+    hooks.after_warmup(runner=None)
+    assert hooks.rebalancer is None and not hooks.serving
+    assert hooks.try_forward(None, None) is None
+
+
 if __name__ == "__main__" and sys.argv[1:] == ["mesh"]:
     _check_mesh_move()

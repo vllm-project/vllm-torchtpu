@@ -556,6 +556,7 @@ class RebalanceHooks(ModelHooks):
     def __init__(self) -> None:
         self.rebalancer: ReplicaRebalancer | None = None
         self.layers: list = []
+        self.dummy_weights = False
         self.serving = False
 
     def on_load(self, runner) -> None:
@@ -580,9 +581,16 @@ class RebalanceHooks(ModelHooks):
         for block, _, e in layers:
             declare(block, e.global_num_experts, experts.w13_weight.device)
         self.layers = layers
+        # Dummy weights draw every rank's replica rows on their own: they are
+        # no copies of the previous group's slots, which a swap keeps. They
+        # still count (the served program) but never check or move.
+        self.dummy_weights = runner.vllm_config.load_config.load_format == "dummy"
 
     def after_warmup(self, runner) -> None:
         if not self.layers:
+            return
+        if self.dummy_weights:
+            logger.info("Ring replicas stay by expert id: dummy weights")
             return
         from vllm.distributed.parallel_state import get_ep_group, get_tp_group
 
