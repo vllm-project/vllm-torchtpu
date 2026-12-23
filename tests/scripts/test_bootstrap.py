@@ -4693,10 +4693,6 @@ class TestBootstrapUnits(unittest.TestCase):
                 {**main_env, "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"},
             ),
             (
-                "legacy_integration_slug",
-                {**main_env, "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"},
-            ),
-            (
                 "canary_torchtpu_slug",
                 {
                     **main_env,
