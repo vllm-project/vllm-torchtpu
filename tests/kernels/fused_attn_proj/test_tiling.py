@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the tile choice (tiling.TileConfig); runs on CPU via TpuInfo presets."""
+"""CPU tests for tiling, config checks, and test helpers (via TpuInfo presets)."""
 
 import contextlib
 import dataclasses
@@ -164,8 +164,10 @@ class TileConfigTest(parameterized.TestCase):
             bytes_per_row = out_proj_config.bytes_per_row(s, cfg.hidden_size)
         self.assert_fits(tpu_info, bytes_per_row, cfg.tile)
 
-    def test_rejects_rms_noscale_input_norm_with_fp8(self):
-        """fp8 fused_qkv and fused_gdn reject input_norm=rms_noscale."""
+
+class ConfigAndUtilTest(absltest.TestCase):
+    def test_rms_noscale_input_norm_rejected_for_fp8_and_allowed_for_bf16(self):
+        """fp8 fused_qkv/fused_gdn reject rms_noscale; bf16 fused_qkv allows it."""
         with _on_chip(pltpu.ChipVersion.TPU_7X)[1]:
             qkv_model = models.QWEN3_5_TP8
             qkv_cfg_model = dataclasses.replace(
@@ -189,6 +191,29 @@ class TileConfigTest(parameterized.TestCase):
                     kv_layout=rpa_configs.KVLayout.SEQ_ALONG_LANE,
                     page_size=128,
                 )
+
+            bf16_model = models.GPT_OSS_TP4
+            bf16_cfg_model = dataclasses.replace(
+                bf16_model.config,
+                input_norm=model_config.Norm.RMS_NOSCALE,
+            )
+            bf16_w = jax.ShapeDtypeStruct(
+                (bf16_model.hidden_size, bf16_cfg_model.num_cols), jnp.bfloat16
+            )
+            bf16_bias = jax.ShapeDtypeStruct((1, bf16_cfg_model.num_cols), jnp.bfloat16)
+            bf16_weights = model_config.GqaWeights(
+                bf16_w, None, bf16_bias, None, None, None
+            )
+            bf16_x = jax.ShapeDtypeStruct((128, bf16_model.hidden_size), jnp.bfloat16)
+            bf16_cfg = gqa_config.FusedQkvConfig.create(
+                bf16_cfg_model,
+                bf16_x,
+                bf16_x if bf16_cfg_model.residual else None,
+                bf16_weights,
+                kv_layout=rpa_configs.KVLayout.SEQ_ALONG_LANE,
+                page_size=128,
+            )
+            self.assertEqual(bf16_cfg.model.input_norm, model_config.Norm.RMS_NOSCALE)
 
             gdn_model = models.GDN_MODELS[0]
             gdn_cfg_model = dataclasses.replace(

@@ -197,13 +197,18 @@ class FusedQkvTest(parameterized.TestCase):
         )
 
     @parameterized.named_parameters(
-        *((f"_{layout.symbol}", layout) for layout in KV_LAYOUTS)
+        *(
+            (f"_{name}_{layout.symbol}", name, layout)
+            for name, layout in itertools.product(
+                ("qwen3_5_tp8", "gpt_oss_tp4"), KV_LAYOUTS
+            )
+        )
     )
     def test_kernel_matches_reference_kv_scales(
-        self, kv_layout: rpa_configs.KVLayout
+        self, name: str, kv_layout: rpa_configs.KVLayout
     ) -> None:
         """Distinct non-unit k_scale and v_scale match reference in both layouts."""
-        model = models.QWEN3_5_TP8
+        model = models.BY_NAME[name]
         model = dataclasses.replace(
             model,
             config=dataclasses.replace(model.config, k_scale=0.5, v_scale=2.0),
