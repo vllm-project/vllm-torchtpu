@@ -50,9 +50,11 @@ PRESHAPE_GROUP = "ws_f32_{}"
 
 
 def _preshape(t: torch.Tensor) -> torch.Tensor:
-    """`r3` of ws_body, run once outside the program: [R, N] (any float dtype) -> f32 [R, 1, N], same values. A new
-    buffer, also for an f32 stack: a [R, 1, N] view of it would be relaid out by a separate program every step."""
-    return t.reshape(t.shape[0], 1, -1).to(torch.float32, copy=True, memory_format=torch.contiguous_format)
+    """`r3` of ws_body, run once outside the program: [R, N] (any float dtype) -> f32 [R, 1, N], same values. The
+    result must be a device computation's output: a reshape / same-dtype copy of an f32 stack stays a view that
+    torch_tpu relays out in a separate program on every step (served xprof: execute_as_strided, 8.4 us), while a
+    multiply by 1 (exact, -0 and inf kept) writes a new [R, 1, N] buffer once."""
+    return t.reshape(t.shape[0], 1, -1).to(torch.float32) * 1.0
 
 
 @dataclasses.dataclass(frozen=True)

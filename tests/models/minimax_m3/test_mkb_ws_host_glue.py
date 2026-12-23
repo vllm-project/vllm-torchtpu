@@ -31,6 +31,9 @@ def test_preshape_is_r3(dtype, shape):
     src = t.float().numpy() if dtype == torch.bfloat16 else t.numpy()
     want = _r3(jnp.asarray(src, dtype=jnp.bfloat16 if dtype == torch.bfloat16 else jnp.float32))
     np.testing.assert_array_equal(got.numpy().view(np.uint32), want.view(np.uint32))
+    # -0.0 and inf survive the widening
+    z = mkb_ws._preshape(torch.tensor([[-0.0, float("inf"), float("-inf")]], dtype=dtype))
+    assert torch.signbit(z[0, 0, 0]) and z[0, 0, 1] == float("inf") and z[0, 0, 2] == float("-inf")
     # the check sees a one-ulp change
     bad = got.clone()
     bad.view(torch.int32)[3, 0, 5] += 1
