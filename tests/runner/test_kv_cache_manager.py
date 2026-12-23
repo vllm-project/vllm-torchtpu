@@ -2440,8 +2440,10 @@ class TestKVCacheManager:
             dtype=torch.bfloat16,
             page_size_padded=16384,
         )
-        composite_spec = MagicMock()
-        composite_spec.kv_cache_specs = {"attn.0": layer_spec}
+        composite_spec = UniformTypeKVCacheSpecs(
+            block_size=16,
+            kv_cache_specs={"attn.0": layer_spec},
+        )
 
         kv_cache_groups = [
             KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=composite_spec),
