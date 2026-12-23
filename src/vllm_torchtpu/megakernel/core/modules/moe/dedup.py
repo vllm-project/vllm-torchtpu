@@ -268,20 +268,25 @@ def dedup_local(m: MoEEmit, stamp: Any) -> Any:
     live = live_on(ctx)
     if live:
         log_moe_live(ex)
+    masked = m.dbg.row_mask or live
+    # When a row mask is active, keep the all-rows first-appearance order so
+    # live rows accumulate experts in the exact same f32 order as unmasked runs,
+    # and use the mask only to filter which experts enter the final `elist`.
+    # `seen` is zeroed before layer 0 and `stamp = l_idx + 1 >= 1`, so per-layer
+    # stamps `(2 * stamp, 2 * stamp + 1)` are strictly increasing and disjoint.
+    s_any = stamp * 2 if masked else stamp
+    s_live = s_any + 1
 
     def pick(b, k, n):
         e = scr["hits"][b, k]
         hi, lo = lax.shift_right_logical(e, 7), lax.bitwise_and(e, 127)
         seen = scr["seen"][hi, lo]
-        new = seen != stamp
+        new = (seen < s_any) if masked else (seen != stamp)
         if not mp.moe_tp:
             new = jnp.logical_and(new, lax.div(e, ER) == me)
-        if m.dbg.row_mask or live:
-            # A masked row adds no expert and leaves `seen` unchanged, so the
-            # expert still enters at its first unmasked pick.
+        if masked:
             on = row_live(ctx, b) if live else ctx.extra["moe_rows"][b] != 0
-            new = jnp.logical_and(new, on)
-            scr["seen"][hi, lo] = jnp.where(on, stamp, seen)
+            scr["seen"][hi, lo] = jnp.where(on, s_live, jnp.maximum(seen, s_any))
         else:
             scr["seen"][hi, lo] = stamp
         scr["elist"][n] = e
@@ -303,6 +308,16 @@ def dedup_local(m: MoEEmit, stamp: Any) -> Any:
                 n_hit = lax.fori_loop(
                     0, TOPK, functools.partial(pick, b), n_hit, unroll=True
                 )
+        if masked:
+
+            def compact(i, n):
+                e = scr["elist"][i]
+                hi, lo = lax.shift_right_logical(e, 7), lax.bitwise_and(e, 127)
+                keep = scr["seen"][hi, lo] == s_live
+                scr["elist"][n] = e
+                return n + jnp.where(keep, 1, 0).astype(I32)
+
+            n_hit = lax.fori_loop(0, n_hit, compact, jnp.int32(0))
     return n_hit
 
 

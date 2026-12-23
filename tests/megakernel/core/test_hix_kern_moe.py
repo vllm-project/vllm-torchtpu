@@ -44,21 +44,24 @@ def _ref_list(
     ids: np.ndarray, live: np.ndarray, me: int, ER: int, TOPK: int, B: int
 ) -> list[int]:
     seen: set[int] = set()
-    out: list[int] = []
+    order: list[int] = []
+    live_experts: set[int] = set()
     for b in range(B):
         for k in range(TOPK):
             e = int(ids[b, k])
-            if not live[b]:
-                continue
-            if e // ER == me and e not in seen:
-                out.append(e)
+            if e // ER == me:
+                if e not in seen:
+                    order.append(e)
+                if live[b]:
+                    live_experts.add(e)
             seen.add(e)
-    return out
+    return [e for e in order if e in live_experts]
 
 
 def test_vec_list_equals_scalar_walk() -> None:
     rng = np.random.default_rng(7)
     MR, TOPK, ER, B = 16, 10, 64, 16
+    valid_tile = np.ones((MR, 128), np.int32)
     for t in range(400):
         me = int(rng.integers(0, 8))
         hot = rng.integers(0, 512, 24)
@@ -69,7 +72,14 @@ def test_vec_list_equals_scalar_walk() -> None:
             )
         live = rng.random(MR) < (0.5 if t % 3 else 1.0)
         live_tile = np.broadcast_to(live[:, None], (MR, 128)).astype(np.int32)
-        el, n = kr.vec_list(jnp.asarray(ids), jnp.asarray(live_tile), me, ER, TOPK)
+        el, n = kr.vec_list(
+            jnp.asarray(ids),
+            jnp.asarray(live_tile),
+            me,
+            ER,
+            TOPK,
+            valid=jnp.asarray(valid_tile),
+        )
         el_arr, n_val = np.asarray(el)[0], int(np.asarray(n)[0, 0])
         ref = _ref_list(ids, live, me, ER, TOPK, B)
         assert n_val == len(ref) and el_arr[:n_val].tolist() == ref, (

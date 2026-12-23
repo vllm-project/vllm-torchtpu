@@ -2244,14 +2244,15 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
     wsh = planner.weight_shapes(ms, ex_live, p)
     nb_picks = scr_init["elist"].shape[0]
 
-    keys = jax.random.split(jax.random.PRNGKey(4745), 6)
+    keys = jax.random.split(jax.random.PRNGKey(4745), 9)
     hid = jax.random.normal(keys[0], (ex_live.M, H), dtype=F32) * 0.4
-    # Rows 0, 2, 3 (live) route to experts {0, 1}; row 1 (pad) routes to {2, 3}.
+    # Row 0 (pad) routes to {1, 2}, picking live expert 1 before any live row;
+    # rows 1, 3 (live) route to {0, 1}; row 2 (pad) routes to {3, 2}.
     hid = hid.at[:, :4].set(0.0)
-    hid = hid.at[jnp.array([0, 2, 3]), 0].set(8.0)
-    hid = hid.at[jnp.array([0, 2, 3]), 1].set(7.0)
-    hid = hid.at[1, 2].set(8.0)
-    hid = hid.at[1, 3].set(7.0)
+    hid = hid.at[0, 1].set(8.0).at[0, 2].set(7.0)
+    hid = hid.at[jnp.array([1, 3]), 0].set(8.0)
+    hid = hid.at[jnp.array([1, 3]), 1].set(7.0)
+    hid = hid.at[2, 3].set(8.0).at[2, 2].set(7.0)
     hid = hid.astype(BF16)
 
     router = jnp.zeros((1, H, E), dtype=BF16)
@@ -2264,14 +2265,28 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
         keys[3], (1, E, 2 * IR), dtype=F32, minval=0.1, maxval=0.3
     )
     e2_s = jax.random.uniform(keys[4], (1, E, H), dtype=F32, minval=0.1, maxval=0.3)
+    # Nonzero shared-expert output so `part_sh + y_e1 + y_e0` is sensitive to
+    # f32 summation order (1 ulp mismatch if expert order changes).
+    sh13 = (jax.random.normal(keys[5], wsh["sh13"][0], dtype=F32) * 0.3).astype(
+        wsh["sh13"][1]
+    )
+    sh2 = (jax.random.normal(keys[6], wsh["sh2"][0], dtype=F32) * 0.3).astype(
+        wsh["sh2"][1]
+    )
     sm = jnp.zeros((1, 1, p.smalls_width), dtype=F32)
     o_pn, w_pn = p.smalls_layout["post_norm"]
     sm = sm.at[:, 0, o_pn : o_pn + w_pn].set(0.1)
+    for name in ("sh13_s", "sh2_s"):
+        if name in p.smalls_layout:
+            o_s, w_s = p.smalls_layout[name]
+            sm = sm.at[:, 0, o_s : o_s + w_s].set(0.2)
 
     w_by_name = {k: jnp.zeros(wsh[k][0], dtype=wsh[k][1]) for k in p.w_names}
     w_by_name["router"] = router.reshape(wsh["router"][0])
     w_by_name["e13"] = e13.reshape(wsh["e13"][0])
     w_by_name["e2"] = e2.reshape(wsh["e2"][0])
+    w_by_name["sh13"] = sh13
+    w_by_name["sh2"] = sh2
     w_by_name["smalls"] = sm
     w_by_name["es"] = jnp.concatenate([e13_s, e2_s], axis=-1).reshape(wsh["es"][0])
 
@@ -2290,9 +2305,10 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
             extra = {"live_rows": rest[k_]} if use_live else {}
             k_ += int(use_live)
             out_refs = dict(zip(p_v.o_names, rest[k_ : k_ + n_o]))
-            elist_out = rest[k_ + n_o]
-            nhit_out = rest[k_ + n_o + 1]
-            scr = dict(zip(s_names_v, rest[k_ + n_o + 2 :]))
+            part_out = rest[k_ + n_o]
+            elist_out = rest[k_ + n_o + 1]
+            nhit_out = rest[k_ + n_o + 2]
+            scr = dict(zip(s_names_v, rest[k_ + n_o + 3 :]))
             ring = _FakeMoEStream(cp_v.stream, W, scr)
             ctx = MiniCtx(
                 g=g,
@@ -2322,6 +2338,7 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
             ctx.apply_input_norm(moe.input_norm, jnp.int32(0))
             part = moe.emit(ctx, jnp.int32(0), jnp.int32(0))
             out_refs["hidden"][: ex_v.MB] = part.astype(BF16)
+            part_out[...] = part
             nh = scr["st"][0] // mp_v.TE
             nhit_out[0] = nh
             lax.fori_loop(
@@ -2343,11 +2360,13 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
             body,
             out_shape=[
                 jax.ShapeDtypeStruct((ex_v.M, H), BF16),
+                jax.ShapeDtypeStruct((ex_v.MB, H), F32),
                 jax.ShapeDtypeStruct((nb_picks,), I32),
                 jax.ShapeDtypeStruct((1,), I32),
             ],
             in_specs=in_specs,
             out_specs=[
+                pl.BlockSpec(memory_space=pltpu.VMEM),
                 pl.BlockSpec(memory_space=pltpu.VMEM),
                 pl.BlockSpec(memory_space=pltpu.SMEM),
                 pl.BlockSpec(memory_space=pltpu.SMEM),
@@ -2356,18 +2375,19 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
             interpret=pltpu.InterpretParams(),
         )
         pos = jnp.zeros((B,), dtype=I32)
-        live_arg = [jnp.array([1, 0, 1, 1], dtype=I32)] if use_live else []
-        out_h, out_el, out_nh = jax.jit(call)(
+        live_arg = [jnp.array([0, 1, 0, 1], dtype=I32)] if use_live else []
+        _out_h, out_part, out_el, out_nh = jax.jit(call)(
             pos, hid, *[w_by_name[k] for k in p_v.w_names], *live_arg
         )
-        return out_h[:B].astype(F32), np.asarray(out_el), int(np.asarray(out_nh)[0])
+        return out_part[:B], np.asarray(out_el), int(np.asarray(out_nh)[0])
 
     ref_h, ref_el, ref_nh = _run(False)
     got_h, got_el, got_nh = _run(True)
-    assert ref_el[:ref_nh].tolist() == [0, 1, 2, 3]
-    # Pad row 1's experts (2, 3) are excluded from the hit list.
-    assert got_el[:got_nh].tolist() == [0, 1]
-    live_idx = jnp.array([0, 2, 3])
+    assert ref_el[:ref_nh].tolist() == [1, 2, 0, 3]
+    # Pad-only experts (2, 3) are excluded, while expert 1 stays ahead of 0
+    # (all-rows order) so live rows stay bit-identical in f32.
+    assert got_el[:got_nh].tolist() == [1, 0]
+    live_idx = jnp.array([1, 3])
     np.testing.assert_array_equal(got_h[live_idx], ref_h[live_idx])
 
 
