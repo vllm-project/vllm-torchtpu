@@ -669,26 +669,34 @@ def test_pin_exact_and_pin_engine_core(monkeypatch):
     assert "engine_core" in cpu_pinning._ENGINE_DONE
 
 
-def test_tpu_multiproc_executor_pins_engine_core_after_warmup(monkeypatch):
+def test_tpu_executors_pin_engine_core_after_warmup(monkeypatch):
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+    from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
 
+    from vllm_torchtpu.executors.ray_distributed_executor_v2 import (
+        RayDistributedExecutorV2,
+    )
     from vllm_torchtpu.executors.tpu_multiproc_executor import TpuMultiprocExecutor
 
-    events: list[object] = []
-    monkeypatch.setattr(
-        MultiprocExecutor,
-        "compile_or_warm_up_model",
-        lambda _self: (events.append("super_warmup"), "times")[1],
-    )
-    monkeypatch.setattr(
-        cpu_pinning,
-        "pin_engine_core",
-        lambda cfg: events.append(("pin", cfg.additional_config)),
-    )
-    executor = TpuMultiprocExecutor.__new__(TpuMultiprocExecutor)
-    executor.vllm_config = _config(**{cpu_pinning.KEY: {"mode": "core"}})
-    assert executor.compile_or_warm_up_model() == "times"
-    assert events == ["super_warmup", ("pin", {cpu_pinning.KEY: {"mode": "core"}})]
+    for base_cls, exec_cls in (
+        (MultiprocExecutor, TpuMultiprocExecutor),
+        (RayExecutorV2, RayDistributedExecutorV2),
+    ):
+        events: list[object] = []
+        monkeypatch.setattr(
+            base_cls,
+            "compile_or_warm_up_model",
+            lambda _self: (events.append("super_warmup"), "times")[1],
+        )
+        monkeypatch.setattr(
+            cpu_pinning,
+            "pin_engine_core",
+            lambda cfg: events.append(("pin", cfg.additional_config)),
+        )
+        executor = exec_cls.__new__(exec_cls)
+        executor.vllm_config = _config(**{cpu_pinning.KEY: {"mode": "core"}})
+        assert executor.compile_or_warm_up_model() == "times"
+        assert events == ["super_warmup", ("pin", {cpu_pinning.KEY: {"mode": "core"}})]
 
 
 def test_validate_config_rejects_uni_executor_and_bad_options(monkeypatch):
@@ -1168,9 +1176,16 @@ def test_migrate_to_node_branches(monkeypatch):
     assert freed == [1, 2]
 
 
-def test_patch_api_server_cpu_pin_lifespan(monkeypatch):
+@pytest.mark.parametrize(
+    "pin_cfg",
+    [
+        {"mode": "slice", "engine": "reserved"},
+        {"mode": "core"},
+    ],
+)
+def test_patch_api_server_cpu_pin_lifespan(monkeypatch, pin_cfg):
     pinned: list[tuple[str, set[int]]] = []
-    slice_cfg = _config(**{cpu_pinning.KEY: {"mode": "slice", "engine": "reserved"}})
+    cfg = _config(**{cpu_pinning.KEY: pin_cfg})
 
     # Disabled config is a no-op.
     assert cpu_pinning.patch_api_server_cpu_pin(_config()) is None
@@ -1188,7 +1203,7 @@ def test_patch_api_server_cpu_pin_lifespan(monkeypatch):
         "engine_target",
         lambda _opts: (_ for _ in ()).throw(AssertionError("should not be called")),
     )
-    assert cpu_pinning.patch_api_server_cpu_pin(slice_cfg) is False
+    assert cpu_pinning.patch_api_server_cpu_pin(cfg) is False
 
     # Against the real pinned launchers, lifespan startup pins the API server.
     monkeypatch.setattr(cpu_pinning, "engine_target", lambda _opts: {2, 3})
@@ -1200,9 +1215,7 @@ def test_patch_api_server_cpu_pin_lifespan(monkeypatch):
     )
 
     with pinned_launcher_modules():
-        engine = stub_engine(
-            **{cpu_pinning.KEY: {"mode": "slice", "engine": "reserved"}}
-        )
+        engine = stub_engine(**{cpu_pinning.KEY: pin_cfg})
         assert cpu_pinning.patch_api_server_cpu_pin(engine.vllm_config) is None
         entry = importlib.import_module("vllm.entrypoints.launchers.api_server.entry")
         run_launcher(
