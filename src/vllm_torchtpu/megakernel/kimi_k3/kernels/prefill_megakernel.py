@@ -7089,7 +7089,7 @@ def _moe_tail_up_kernel(table, routed, rstd, norm, up, partial, partner, prefix,
     (``table[1]``: the first row of this core's half of ``partial``): the rows normalized into
     ``lhs`` once, then per step of ``TAIL_UP_MXUS`` x 256 columns the weight block read once, each
     MXU holding its 256 columns' weights while both take the same row loads, one half of the rows
-    at a time, the K windows summed as ``TAIL_UP_PASSES`` describes, and golden's adds.
+    at a time, the K windows summed as ``TAIL_UP_PASSES`` describes, and XLA's adds.
 
     The steps are unrolled and every copy is issued or awaited between two of a step's passes,
     so one step's last window and adds share their basic block with the next step's products."""
@@ -7253,7 +7253,7 @@ def moe_tail_up(routed, partial, partner, prefix_local, length, latent_up, laten
     if into is not None:
         if into.shape != (rows, width) or into.dtype != jnp.bfloat16:
             raise ValueError(f"the latent-up kernel writes BF16 [{rows}, {width}] rows, not {into.dtype}{list(into.shape)}")
-        def kernel(*refs, inputs=len(operands)):  # drops `into`'s ref
+        def kernel(*refs, inputs=len(operands)):  # drops `into`'s ref  # noqa: B008
             _moe_tail_up_kernel(*refs[:inputs], *refs[inputs + 1:])
         operands, aliases = operands + (into,), {len(operands): 0}
     return pl.pallas_call(

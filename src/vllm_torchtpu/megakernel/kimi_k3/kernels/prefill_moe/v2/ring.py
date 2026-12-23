@@ -18,17 +18,21 @@ With ``shared``: the shared expert's down projection (``fused._shared_down_overl
 the kernel then also takes ``shared_mid`` ``[2 tokens/ranks, inner]`` and ``shared_down`` ``[L, inner, hidden]`` and returns the FP32 ``partial`` and the partner's ``partner`` (as fused.routed_experts_ring)."""
 import functools
 import itertools
-import jax, jax.numpy as jnp
+
+import jax
+import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
 from vllm_torchtpu.megakernel.kimi_k3.kernels import prefill_megakernel as K
 from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe import fused
-from . import shared as shared_down
+
 from . import loops as cl
+from . import shared as shared_down
 from . import split as bs
-from .loops import T, BF16, F32, U32, KDN, sdt
-from .lib import BLOCKS, RCS, DNGAP, UB, JUNK, caps_for, mid_rows, BOUND_CLASSES
+from .lib import BLOCKS, BOUND_CLASSES, DNGAP, JUNK, RCS, UB, caps_for, mid_rows
+from .loops import BF16, F32, KDN, U32, T, sdt
 
 RANKS, STREAMS = 8, 12
 PEERS = 6      # ring neighbours of a core: two directions of each of the three ring families
@@ -240,7 +244,7 @@ def make_dn_ring(tokens, n, collective_id=45, shared_shapes=None):      # n: rou
             clears = emitted and b + 1 < len(BLOCKS) and BLOCKS[b + 1][1] == npb
             cleared = emitted and b >= 1 and BLOCKS[b - 1][1] == npb
 
-            def block_scope(sums, dwr, dsr, sem, midr_all, rbuf_all, *rest, b=b, parts=parts, npb=npb, cols=cols, col0=col0, nacc=nacc, pscale=pscale, nst=0 if pscale else len(stg_shapes), stg_shapes=stg_shapes, tailed=tailed, clears=clears, cleared=cleared):
+            def block_scope(sums, dwr, dsr, sem, midr_all, rbuf_all, *rest, b=b, parts=parts, npb=npb, cols=cols, col0=col0, nacc=nacc, pscale=pscale, nst=0 if pscale else len(stg_shapes), stg_shapes=stg_shapes, tailed=tailed, clears=clears, cleared=cleared):  # noqa: B008
                 stgs, pcol = rest[:nst], rest[nst]; accs_all = rest[nst + 1:nst + 1 + 2 * nacc]; acc_m = [list(accs_all[m * nacc:(m + 1) * nacc]) for m in range(2)]
                 dse = rest[nst + 1 + 2 * nacc] if bs.expands_dn_scales() else None
                 def start_next(ci):      # the first copies of the next class after ci that has visits, so they land under the zeroing / ci's last pops and combine

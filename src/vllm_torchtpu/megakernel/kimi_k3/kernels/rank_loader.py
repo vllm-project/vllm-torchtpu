@@ -43,7 +43,10 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels import (
     expert_replicas,
     routed_expert_layout,
 )
-from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe.v2.layout import v2_bytes_factor, v2_expert_layout
+from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe.v2.layout import (
+    v2_bytes_factor,
+    v2_expert_layout,
+)
 
 CHUNK = 64 << 20
 EXPERT_FAMILIES = ("expert_gu", "expert_gus", "expert_down", "expert_ds")

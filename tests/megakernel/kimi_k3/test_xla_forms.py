@@ -161,7 +161,9 @@ def test_scaled_products_round_in_the_kernel(emulated_mxu):
     w = rng.standard_normal((1, depth, width)).astype(ml_dtypes.bfloat16)
     with pltpu.force_tpu_interpret_mode():
         ((plain, _), (scaled, _)) = xf.dots(
-            jnp.asarray(x), [jnp.asarray(w)] * 2, 0,
+            jnp.asarray(x),
+            [jnp.asarray(w)] * 2,
+            0,
             [xf.Product(depth), xf.Product(depth, scale=scale)],
         )
     assert scaled.dtype == jnp.bfloat16

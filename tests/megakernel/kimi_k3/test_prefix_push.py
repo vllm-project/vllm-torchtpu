@@ -273,8 +273,7 @@ def test_push_counts_every_copy_it_waits_for(monkeypatch, route):
             for r in range(n):
                 relayed = int(dx._relayed(pages[r], n, route))
                 relayed_in = sum(
-                    int(dx._relayed(pages[s], n, route))
-                    for s in dx._relay_peers(r, n)
+                    int(dx._relayed(pages[s], n, route)) for s in dx._relay_peers(r, n)
                 )
                 assert relay[r] == relayed_in
                 assert (
@@ -310,7 +309,12 @@ def test_relayed_push_lands_every_page_on_8_interpreted_ranks(direct, route):
 
 @pytest.mark.parametrize(
     "window, count, context, relays",
-    [(8192, 1, 139264, 0), (4096, 2, 122880, 0), (2048, 4, 122880, 1), (512, 4, 4608, 1)],
+    [
+        (8192, 1, 139264, 0),
+        (4096, 2, 122880, 0),
+        (2048, 4, 122880, 1),
+        (512, 4, 4608, 1),
+    ],
 )
 def test_push_relays_only_where_its_link_time_outlasts_the_selection(
     window, count, context, relays

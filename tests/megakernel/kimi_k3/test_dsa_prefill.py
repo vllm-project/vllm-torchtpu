@@ -260,8 +260,12 @@ def test_index_query_takes_the_given_products(given):
         jnp.dot(a, b, preferred_element_type=jnp.float32) if g else None
         for a, b, g in ((q_c, wq_t, given[0]), (x, wv_t, given[1]))
     )
-    operands = (None if given[0] else q_c, None if given[0] else wq_t,
-                None if given[1] else x, None if given[1] else wv_t)
+    operands = (
+        None if given[0] else q_c,
+        None if given[0] else wq_t,
+        None if given[1] else x,
+        None if given[1] else wv_t,
+    )
     got = dsa_prefill.index_query(*operands, products=products)
     want = dsa_prefill.index_query(q_c, wq_t, x, wv_t)
     np.testing.assert_array_equal(np.asarray(got[0]), np.asarray(want[0]))
@@ -854,8 +858,18 @@ def test_select_words_ranks_overflowing_ties_as_the_reference(interpret, rows):
     start = min(480, tokens - rows)
     positions = jnp.arange(start, start + rows, dtype=jnp.int32)
     words = sel.select_words(
-        q, w, window_keys, pages, order, segments, length, positions,
-        count=count, capacity=capacity, topk=topk, run=rows,
+        q,
+        w,
+        window_keys,
+        pages,
+        order,
+        segments,
+        length,
+        positions,
+        count=count,
+        capacity=capacity,
+        topk=topk,
+        run=rows,
     )
     held = np.asarray(order)[1:]
     arena = dsa_cache.dequantize_index_keys(
@@ -958,7 +972,9 @@ def test_select_words_capacity_buckets_select_as_sixteen_rows(interpret, monkeyp
 
 
 @pytest.mark.parametrize("rows", [32, 64])
-def test_select_words_steps_hold_their_own_sequences_context(interpret, monkeypatch, rows):
+def test_select_words_steps_hold_their_own_sequences_context(
+    interpret, monkeypatch, rows
+):
     """Four sequences whose cached prefixes total more arena columns than a
     ``rows``-row step's scores hold, each prefix fewer (two of them sharing a
     ``GROUP`` of columns): ``rows``-row steps, each over its own sequence's
@@ -973,15 +989,23 @@ def test_select_words_steps_hold_their_own_sequences_context(interpret, monkeypa
     )
 
     tokens, capacity, page, count, topk = 512, 16384, 512, 4, 256
-    offsets, lengths, cached = (0, 128, 256, 384), (128, 128, 128, 100), (3072, 3072, 3072, 2560)
+    offsets, lengths, cached = (
+        (0, 128, 256, 384),
+        (128, 128, 128, 100),
+        (3072, 3072, 3072, 2560),
+    )
     bases = (0, 3072, 6144, 9216)
     rng = np.random.default_rng(7)
-    positions = jnp.asarray(np.concatenate([np.arange(o + 128 - rows, o + 128) for o in offsets]), jnp.int32)
+    positions = jnp.asarray(
+        np.concatenate([np.arange(o + 128 - rows, o + 128) for o in offsets]), jnp.int32
+    )
     q_c, x, wq_t, wv_t = _query_inputs(len(positions))
     q, w = dsa_prefill.index_query(q_c, wq_t, x, wv_t)
     raw = jnp.asarray(rng.standard_normal((capacity, 128)).astype(BF16))
     pages = dsa_prefill.index_pages(*dsa_cache.quantize_index_keys(raw), page)
-    order = jnp.asarray([capacity // page, *rng.permutation(capacity // page)], jnp.int32)
+    order = jnp.asarray(
+        [capacity // page, *rng.permutation(capacity // page)], jnp.int32
+    )
     window_keys = dsa_cache.dequantize_index_keys(
         *dsa_cache.quantize_index_keys(
             jnp.asarray(rng.standard_normal((tokens, 128)).astype(BF16))
@@ -992,22 +1016,44 @@ def test_select_words_steps_hold_their_own_sequences_context(interpret, monkeypa
     window = -(-tokens // sel.GROUP) * sel.GROUP
     fit = sel.GROUP  # each prefix, not their total
     budgets = {
-        rows: sel.vmem_bytes(rows, fit + 2 * sel.GROUP + window, tokens, page, sel.stage_columns(fit, tokens)),
+        rows: sel.vmem_bytes(
+            rows,
+            fit + 2 * sel.GROUP + window,
+            tokens,
+            page,
+            sel.stage_columns(fit, tokens),
+        ),
         16: 2**40,
     }
     words = {}
     for most, budget in budgets.items():
         monkeypatch.setattr(sel, "MOST_ROWS", most)
         monkeypatch.setattr(sel, "VMEM_BUDGET", budget)
-        assert sel.row_steps(len(positions), capacity, tokens, page, most)[0] == ((rows, fit) if most == rows
-                                                                                   else (16, capacity))
+        assert sel.row_steps(len(positions), capacity, tokens, page, most)[0] == (
+            (rows, fit) if most == rows else (16, capacity)
+        )
         words[most] = np.asarray(
-            sel.select_words(q, w, window_keys, pages, order, segments, length, positions, count=count,
-                             capacity=capacity, topk=topk, run=rows)
+            sel.select_words(
+                q,
+                w,
+                window_keys,
+                pages,
+                order,
+                segments,
+                length,
+                positions,
+                count=count,
+                capacity=capacity,
+                topk=topk,
+                run=rows,
+            )
         )
     np.testing.assert_array_equal(words[rows], words[16])
     live = np.asarray(positions) < np.repeat(np.add(offsets, lengths), rows)
-    assert (np.unpackbits(words[rows].view(np.uint8), axis=1).sum(1) == np.where(live, topk, 0)).all()
+    assert (
+        np.unpackbits(words[rows].view(np.uint8), axis=1).sum(1)
+        == np.where(live, topk, 0)
+    ).all()
 
 
 def test_selected_columns_list_each_rows_selection():

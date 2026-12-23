@@ -1658,7 +1658,9 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
     k.check_window(seq_len, "stage MoE", n)
     v2 = k._config().prefill_moe_v2
     if v2:
-        from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe.v2 import entry as v2_entry
+        from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe.v2 import (
+            entry as v2_entry,
+        )
 
         if not v2_entry.supports_window(seq_len):
             raise ValueError(f"prefill_moe_v2 runs windows of {v2_entry.MIN_TOKENS}..{v2_entry.MAX_TOKENS} tokens, not {seq_len}")

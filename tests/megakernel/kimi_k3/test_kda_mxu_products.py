@@ -45,7 +45,12 @@ def _emulate_mxu(monkeypatch):
             for ref, mxu in zip(refs, mxus, strict=True):
                 if mxu is not None:
                     ref[...] = jnp.zeros(ref.shape, ref.dtype)
-            return body(*(r if m is None else Accumulator(r, m) for r, m in zip(refs, mxus, strict=True)))
+            return body(
+                *(
+                    r if m is None else Accumulator(r, m)
+                    for r, m in zip(refs, mxus, strict=True)
+                )
+            )
 
         return run_scoped(zeroed, *shapes)
 
@@ -54,8 +59,11 @@ def _emulate_mxu(monkeypatch):
 
     def product(acc, lhs, load_staged_rhs):
         latched[acc.mxu] = staged.pop((acc.mxu, load_staged_rhs))
-        acc.ref[...] += jnp.dot(lhs.astype(jnp.float32), latched[acc.mxu].astype(jnp.float32),
-                                precision=jax.lax.Precision.HIGHEST)
+        acc.ref[...] += jnp.dot(
+            lhs.astype(jnp.float32),
+            latched[acc.mxu].astype(jnp.float32),
+            precision=jax.lax.Precision.HIGHEST,
+        )
 
     def pop(acc):
         value = acc.ref[...]
@@ -63,33 +71,54 @@ def _emulate_mxu(monkeypatch):
         return value
 
     monkeypatch.setattr(pl, "run_scoped", scoped)
-    monkeypatch.setattr(pltpu, "ACC", lambda mxu: lambda shape, dtype: (mxu, shape, dtype))
+    monkeypatch.setattr(
+        pltpu, "ACC", lambda mxu: lambda shape, dtype: (mxu, shape, dtype)
+    )
     monkeypatch.setattr(pltpu, "matmul_push_rhs", push)
     monkeypatch.setattr(pltpu, "matmul_acc_lhs", product)
     monkeypatch.setattr(pltpu, "matmul_pop", pop)
 
 
-@pytest.mark.parametrize("shapes", [
-    [(32, 128, 128)] * 3,  # a shared latch, then a lone product folded
-    [(32, 128, 128), (32, 64, 96), (32, 128, 128)],  # no neighbour of its shape: each folded
-    [(24, 128, 128)],  # halves of partial sublane tiles: a half-empty latch
-])
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        [(32, 128, 128)] * 3,  # a shared latch, then a lone product folded
+        [
+            (32, 128, 128),
+            (32, 64, 96),
+            (32, 128, 128),
+        ],  # no neighbour of its shape: each folded
+        [(24, 128, 128)],  # halves of partial sublane tiles: a half-empty latch
+    ],
+)
 def test_products_match_bf16_right_operand(shapes, monkeypatch):
     _emulate_mxu(monkeypatch)
     rng = np.random.default_rng(len(shapes))
-    operands = [(jnp.asarray(rng.standard_normal((m, k)), jnp.float32),
-                 jnp.asarray(rng.standard_normal((k, n)), jnp.float32)) for m, k, n in shapes]
+    operands = [
+        (
+            jnp.asarray(rng.standard_normal((m, k)), jnp.float32),
+            jnp.asarray(rng.standard_normal((k, n)), jnp.float32),
+        )
+        for m, k, n in shapes
+    ]
 
     def kernel(*refs):
-        ins, outs = refs[:2 * len(shapes)], refs[2 * len(shapes):]
+        ins, outs = refs[: 2 * len(shapes)], refs[2 * len(shapes) :]
         pairs = [(ins[2 * i][...], ins[2 * i + 1][...]) for i in range(len(shapes))]
         for out, value in zip(outs, kda_mxu.Mxu().products(pairs), strict=True):
             out[...] = value
 
     with pltpu.force_tpu_interpret_mode():
         results = pl.pallas_call(
-            kernel, out_shape=[jax.ShapeDtypeStruct((m, n), jnp.float32) for m, _, n in shapes],
+            kernel,
+            out_shape=[jax.ShapeDtypeStruct((m, n), jnp.float32) for m, _, n in shapes],
         )(*[a for pair in operands for a in pair])
     for (x, y), result in zip(operands, results, strict=True):
-        expected = jnp.dot(x, y.astype(jnp.bfloat16).astype(jnp.float32), precision=jax.lax.Precision.HIGHEST)
-        np.testing.assert_allclose(np.asarray(result), np.asarray(expected), rtol=1e-5, atol=1e-5)
+        expected = jnp.dot(
+            x,
+            y.astype(jnp.bfloat16).astype(jnp.float32),
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        np.testing.assert_allclose(
+            np.asarray(result), np.asarray(expected), rtol=1e-5, atol=1e-5
+        )
