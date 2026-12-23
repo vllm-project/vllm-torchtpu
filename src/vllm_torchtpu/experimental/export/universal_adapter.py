@@ -449,16 +449,20 @@ def init_export_distributed_environment(vllm_config: Any) -> None:
     local_rank = int(os.environ["LOCAL_RANK"])
     if dp_size > 1:
         dp_rank = rank // tp_size
-        tp_rank = rank % tp_size
         pc.data_parallel_rank = dp_rank
         pc.data_parallel_rank_local = dp_rank
-        init_distributed_environment(
-            world_size=tp_size,
-            rank=tp_rank,
-            local_rank=local_rank,
-            distributed_init_method="env://",
-            backend=TpuPlatform.get_worker_distributed_backend(world_size),
-        )
+        prev_backend = pc.distributed_executor_backend
+        pc.distributed_executor_backend = "external_launcher"
+        try:
+            init_distributed_environment(
+                world_size=world_size,
+                rank=rank,
+                local_rank=local_rank,
+                distributed_init_method="env://",
+                backend=TpuPlatform.get_worker_distributed_backend(world_size),
+            )
+        finally:
+            pc.distributed_executor_backend = prev_backend
     else:
         init_distributed_environment(
             world_size=tp_size,
