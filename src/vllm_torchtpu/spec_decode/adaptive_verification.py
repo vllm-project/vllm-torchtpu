@@ -284,7 +284,7 @@ def trim_scheduled_drafts(
                 trimmed_flags[req_id] = trimmed_flags[req_id][:num_admitted]
             else:
                 del trimmed_flags[req_id]
-        replaced.scheduled_spec_decode_flags = trimmed_flags
+        setattr(replaced, "scheduled_spec_decode_flags", trimmed_flags)  # noqa: B010
     return replaced
 
 

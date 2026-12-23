@@ -341,8 +341,12 @@ class SpeculativeDecodingManager:
           A SpecDecodeMetadata object containing the necessary indices for
           speculative decoding.
         """
-        flat_flags = self._flat_draft_flags(
-            num_draft_tokens, scheduled_spec_decode_flags, start_index
+        flat_flags = (
+            self._flat_draft_flags(
+                num_draft_tokens, scheduled_spec_decode_flags, start_index
+            )
+            if gaad.is_enabled(self.runner.vllm_config)
+            else None
         )
         cache_key = (
             num_draft_tokens.tobytes(),
@@ -361,8 +365,10 @@ class SpeculativeDecodingManager:
             draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
             padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
             padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
-            draft_flags_tensor = self._build_draft_flags_tensor(
-                flat_flags, padded_logits_length
+            draft_flags_tensor = (
+                self._build_draft_flags_tensor(flat_flags, padded_logits_length)
+                if flat_flags is not None
+                else None
             )
             return SpecDecodeMetadata(
                 draft_token_ids=(
@@ -478,8 +484,10 @@ class SpeculativeDecodingManager:
         def upload(host: np.ndarray) -> torch.Tensor:
             return stage_h2d_upload(self.runner, torch.from_numpy(host))
 
-        draft_flags_tensor = self._build_draft_flags_tensor(
-            flat_flags, padded_logits_length
+        draft_flags_tensor = (
+            self._build_draft_flags_tensor(flat_flags, padded_logits_length)
+            if flat_flags is not None
+            else None
         )
         metadata = SpecDecodeMetadata(
             draft_token_ids=(
