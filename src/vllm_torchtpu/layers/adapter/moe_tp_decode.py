@@ -618,9 +618,9 @@ def moe_tp_decode_forward(
             x.shape[0], is_local_tensor=True
         )
         if pad_mask is None:
-            raise NotImplementedError(
-                "moe_tp_decode with tpu_moe_device_padding_mask requires an "
-                "active SequenceLayoutKind.ALL AttentionMetadata in ForwardContext."
+            raise RuntimeError(
+                "moe_tp_decode with tpu_moe_device_padding_mask requires "
+                "ForwardContext.is_padding."
             )
     else:
         pad_mask = padding.local_padding_mask

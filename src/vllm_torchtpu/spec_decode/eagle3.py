@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -663,6 +664,11 @@ class Eagle3Proposer:
         self._draft_md_cache.pop(id(chunk), None)
 
         num_tokens = input_ids.shape[0]
+        is_padding = token_padding.build_device_padding_mask(
+            attn_metadata,
+            num_tokens,
+            state=getattr(self.runner, "_token_padding_state", None),
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -670,6 +676,7 @@ class Eagle3Proposer:
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
@@ -2144,6 +2151,11 @@ class Eagle3Proposer:
             kwargs["spec_step_idx"] = step_idx
 
         model = self._draft_model_for_step(step_idx)
+        is_padding = token_padding.build_device_padding_mask(
+            attn_metadata,
+            num_tokens,
+            state=getattr(self.runner, "_token_padding_state", None),
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -2151,6 +2163,7 @@ class Eagle3Proposer:
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config

@@ -5230,6 +5230,13 @@ class TPUModelRunner(GPUModelRunner):
                     f"max={trace_kwargs['max_kv_len']}"
                 )
 
+            builder_ctx = getattr(self, "_attn_metadata_builder_ctx", None)
+            is_padding = TPUModelRunner._build_device_is_padding(
+                self,
+                attn_metadata,
+                num_tokens_padded,
+                query_start_loc=getattr(builder_ctx, "query_start_loc", None),
+            )
             with (
                 TraceAnnotation(
                     name=trace_name,
@@ -5243,6 +5250,7 @@ class TPUModelRunner(GPUModelRunner):
                     num_tokens_across_dp=self._dp_num_tokens_across_dp(
                         num_tokens_padded
                     ),
+                    is_padding=is_padding,
                 ),
                 set_vllm_model_wrapper_context(
                     mesh=self.mesh,
@@ -7333,7 +7341,7 @@ class TPUModelRunner(GPUModelRunner):
         elif device_qsl_mask:
             logger.warning_once(
                 "additional_config[%r]=True has no effect without "
-                "TPU_MOE_SKIP_PADDED_TOKENS=1 or MXFP4 MoE.",
+                "TPU_MOE_SKIP_PADDED_TOKENS=1.",
                 MOE_DEVICE_PADDING_MASK_KEY,
             )
 
@@ -7897,6 +7905,13 @@ class TPUModelRunner(GPUModelRunner):
         # so set_forward_context skips coordinate_batch_across_dp(0) and matches
         # serving's active DP forward context (unconditional num_tokens matches
         # execute_model for dp_size=1 sequence-parallel MoE as well).
+        is_padding = TPUModelRunner._build_device_is_padding(
+            self,
+            per_layer_attn_metadata,
+            num_tokens,
+            query_start_loc=query_start_loc,
+            all_padded=not profiling,
+        )
         with (
             self.maybe_select_dummy_loras(
                 self.lora_config, np.array([num_tokens], dtype=np.int32)
@@ -7906,6 +7921,7 @@ class TPUModelRunner(GPUModelRunner):
                 self.vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.mesh,
@@ -7920,7 +7936,9 @@ class TPUModelRunner(GPUModelRunner):
                 input_ids, inputs_embeds = self._get_model_inputs(input_ids, None)
             if profiling:
                 # The inputs reach the device before the clock starts.
-                inputs = [t for t in (input_ids, inputs_embeds) if t is not None]
+                inputs = [
+                    t for t in (input_ids, inputs_embeds, is_padding) if t is not None
+                ]
                 if (
                     self._token_lookback is not None
                     and self._token_lookback.current is not None
@@ -10769,6 +10787,23 @@ class TPUModelRunner(GPUModelRunner):
             # Padding-mask support is currently limited to the ALL layout.
             num_valid_tokens = num_tokens_padded
         padding_state.update(num_valid_tokens, num_tokens_padded)
+
+    def _build_device_is_padding(
+        self,
+        attn_metadata: Any,
+        num_tokens: int,
+        *,
+        query_start_loc: torch.Tensor | None = None,
+        all_padded: bool = False,
+    ) -> torch.Tensor | None:
+        """Build `ForwardContext.is_padding` on-device when enabled."""
+        return token_padding.build_device_padding_mask(
+            attn_metadata,
+            num_tokens,
+            state=getattr(self, "_token_padding_state", None),
+            query_start_loc=query_start_loc,
+            all_padded=all_padded,
+        )
 
     @property
     def megakernel_forward(self) -> bool:

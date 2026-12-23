@@ -18,15 +18,21 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_torchtpu.additional_config_flags import MOE_DEVICE_PADDING_MASK_KEY
 from vllm_torchtpu.layers.adapter import moe_skip_policy as msp
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.quantization import unquantized
+from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+    compressed_tensors_moe_w4an_mxfp4 as mxfp4_moe_mod,
+)
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
     VllmUnquantizedFusedMoEMethod,
 )
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.runner import tpu_runner as runner_module
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
 
@@ -88,8 +94,9 @@ def test_every_step_updates_padding_state_including_full_buckets():
     assert len(runner._unfenced_h2d_sources) == 5
 
 
-def test_load_model_wires_token_padding_host_retention(monkeypatch):
-    """load_model wires retain_h2d_source into TokenPaddingState for all callers."""
+def _load_model_runner(
+    monkeypatch, *, additional_config: dict | None = None
+) -> TPUModelRunner:
     from tests.runner.test_model_hooks import patch_load_model_deps
 
     events: list[str] = []
@@ -97,6 +104,8 @@ def test_load_model_wires_token_padding_host_retention(monkeypatch):
         monkeypatch, torch.nn.Linear(1, 1), events, skip_padded_tokens=True
     )
     runner = _runner()
+    runner._pcp_enabled = False
+    runner.pcp_manager = None
     runner.model_config = SimpleNamespace(
         architecture="ToyPaddingForCausalLM", quantization=None
     )
@@ -104,7 +113,7 @@ def test_load_model_wires_token_padding_host_retention(monkeypatch):
     runner.device_config = SimpleNamespace()
     runner.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
-        additional_config={},
+        additional_config={} if additional_config is None else additional_config,
     )
     runner.load_config = None
     runner.mesh = None
@@ -124,6 +133,12 @@ def test_load_model_wires_token_padding_host_retention(monkeypatch):
     runner._install_model_all_reduce = lambda: None
     runner._arm_hier_reduce_scatter = lambda: None
     runner._update_num_xla_graphs = lambda case: None
+    return runner
+
+
+def test_load_model_wires_token_padding_host_retention(monkeypatch):
+    """load_model wires retain_h2d_source into TokenPaddingState for all callers."""
+    runner = _load_model_runner(monkeypatch)
 
     try:
         TPUModelRunner.load_model(runner)
@@ -143,6 +158,85 @@ def test_load_model_wires_token_padding_host_retention(monkeypatch):
     for (host, release), want in zip(runner._unfenced_h2d_sources, expected):
         assert host.tolist() == want
         assert callable(release)
+
+
+def test_load_model_wires_device_qsl_mask(monkeypatch):
+    runner = _load_model_runner(
+        monkeypatch, additional_config={MOE_DEVICE_PADDING_MASK_KEY: True}
+    )
+    try:
+        TPUModelRunner.load_model(runner)
+        assert runner._token_padding_state is not None
+        assert runner._token_padding_state.use_device_qsl_mask is True
+    finally:
+        token_padding.set_padding_state(None)
+
+
+@pytest.mark.parametrize(
+    "case, expected_match",
+    [
+        ("pcp_static", "SequenceLayoutKind.ALL"),
+        ("pcp_manager", "SequenceLayoutKind.ALL"),
+        ("mxfp4", "MXFP4"),
+        ("dflash", "DFlash"),
+    ],
+)
+def test_load_model_rejects_unsupported_device_qsl_mask(
+    monkeypatch, case: str, expected_match: str
+):
+    runner = _load_model_runner(
+        monkeypatch, additional_config={MOE_DEVICE_PADDING_MASK_KEY: True}
+    )
+    if case == "pcp_static":
+        runner._pcp_enabled = True
+    elif case == "pcp_manager":
+        runner.pcp_manager = object()
+    elif case == "mxfp4":
+        mxfp4_layer = torch.nn.Linear(1, 1)
+        mxfp4_layer.quant_method = object.__new__(
+            mxfp4_moe_mod.VllmCompressedTensorsW4ANMxfp4MoEMethod
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.runner.tpu_runner.get_model_loader",
+            lambda cfg: SimpleNamespace(load_model=lambda **kw: mxfp4_layer),
+        )
+    elif case == "dflash":
+        runner.drafter = object.__new__(DFlashProposer)
+
+    with pytest.raises(NotImplementedError, match=expected_match):
+        TPUModelRunner.load_model(runner)
+
+
+def test_build_device_is_padding():
+    runner = _runner()
+    qsl = torch.tensor([0, 2, 5, 5], dtype=torch.int32)
+    meta = {
+        "layer0": AttentionMetadata(
+            input_positions=None,
+            query_start_loc=qsl,
+            sequence_layout_kind=runner_module.SequenceLayoutKind.ALL.value,
+        )
+    }
+
+    assert runner._build_device_is_padding(meta, 8) is None
+
+    state = token_padding.TokenPaddingState.create(
+        16, torch.device("cpu"), use_device_qsl_mask=True
+    )
+
+    def _fail_copy(*_args, **_kwargs):
+        raise AssertionError("unexpected H2D copy on local_padding_mask")
+
+    state.local_padding_mask.copy_ = _fail_copy  # type: ignore[method-assign]
+    runner._token_padding_state = state
+
+    real_mask = runner._build_device_is_padding(meta, 8)
+    assert real_mask is not None
+    assert real_mask.tolist() == [False] * 5 + [True] * 3
+
+    dummy_mask = runner._build_device_is_padding(meta, 8, all_padded=True)
+    assert dummy_mask is not None
+    assert dummy_mask.tolist() == [True] * 8
 
 
 def test_resolve_bf16_policy_supported_enables_skipping(monkeypatch):

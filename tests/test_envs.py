@@ -18,6 +18,7 @@ under the recipes that still set the old name and change results they have
 already recorded.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -25,6 +26,7 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.config.aux_output import AuxOutputConfig
 
 from vllm_torchtpu import patch_registry
+from vllm_torchtpu.additional_config_flags import MOE_DEVICE_PADDING_MASK_KEY
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 REMOVED = "USE_MOE_EP_KERNEL"
@@ -132,4 +134,33 @@ def test_startup_rejects_routing_moe_with_fused_ep(
     monkeypatch.setenv(*fused_ep_env)
 
     with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE is exclusive"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    "pcp_size, spec_method, expected",
+    [
+        (2, None, "SequenceLayoutKind.ALL"),
+        (1, "dflash", "dflash"),
+        (1, "dspark", "dspark"),
+    ],
+)
+def test_startup_rejects_unsupported_device_qsl_mask(
+    monkeypatch, vllm_config, pcp_size, spec_method, expected
+):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    vllm_config.additional_config = {MOE_DEVICE_PADDING_MASK_KEY: True}
+    vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+    vllm_config.speculative_config = (
+        None if spec_method is None else SimpleNamespace(method=spec_method)
+    )
+
+    with (
+        patch("vllm_torchtpu.patch_registry.apply"),
+        patch(
+            "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+        ),
+        pytest.raises(NotImplementedError, match=expected),
+    ):
         TpuPlatform.check_and_update_config(vllm_config)

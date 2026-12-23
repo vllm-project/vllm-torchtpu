@@ -987,6 +987,11 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         loop, warm_attr = self._mtp_fused_loop, "_mtp_fused_loop_warm"
         if self._mk_fused_loop_for(num_tokens) is not None:
             loop, warm_attr = self._mtp_fused_loop_mk, "_mtp_fused_loop_mk_warm"
+        is_padding = token_padding.build_device_padding_mask(
+            attn_metadata,
+            num_tokens,
+            state=getattr(self.runner, "_token_padding_state", None),
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -994,6 +999,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
@@ -1154,6 +1160,11 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             )
         )
         num_tokens = input_ids.shape[0]
+        is_padding = token_padding.build_device_padding_mask(
+            attn_metadata,
+            num_tokens,
+            state=getattr(self.runner, "_token_padding_state", None),
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -1161,6 +1172,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
@@ -1346,6 +1358,11 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         )
         # The loop's context, as _run_mtp_fused_loop sets it (the step-0 kernel
         # reads only its arguments and the block tables).
+        is_padding = token_padding.build_device_padding_mask(
+            loop_md,
+            width,
+            state=getattr(self.runner, "_token_padding_state", None),
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -1353,6 +1370,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 self.draft_vllm_config,
                 num_tokens=width,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(width),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
@@ -3174,6 +3192,11 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             kwargs["draft_rows"] = draft_rows
 
         model = self._draft_model_for_step(step_idx)
+        is_padding = token_padding.build_device_padding_mask(
+            attn_metadata,
+            num_tokens,
+            state=getattr(self.runner, "_token_padding_state", None),
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -3181,6 +3204,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
