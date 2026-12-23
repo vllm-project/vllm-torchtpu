@@ -77,6 +77,7 @@ def _make_scheduler(
         q.add_request(r)
     s.waiting = q
     s.kv_holding_waiting = FCFSRequestQueue()
+    s.async_kv_waiting = FCFSRequestQueue()
     s.running = []
     s.policy = SchedulingPolicy.FCFS
     s.WINDOW = window
@@ -370,6 +371,7 @@ def _make_step_scheduler(running, monkeypatch, budget=8192):
     s.running = list(running)
     s.waiting = FCFSRequestQueue()
     s.kv_holding_waiting = FCFSRequestQueue()
+    s.async_kv_waiting = FCFSRequestQueue()
     s.max_num_scheduled_tokens = budget
     s.kv_cache_manager = _kv_manager_with_free_blocks(4321)
     return s, seen
@@ -495,6 +497,25 @@ def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
     assert "min_steps=1 min_small_steps_waiting=0 min_stops=drained:1" in line
 
 
+def test_a_step_with_requests_only_in_async_kv_waiting_is_waiting(monkeypatch):
+    """vLLM 0.34 keeps requests that may load KV asynchronously in
+    ``async_kv_waiting`` (with --max-num-inflight-kv-loads). A step that
+    leaves one there undeferred counts as a step with requests waiting: its
+    stop is not ``idle`` or ``drained``, and a short step is a small step."""
+    s, _ = _make_step_scheduler([_running_request("d1", 500, 501)], monkeypatch)
+    s.max_num_active_reqs = 32
+    s.num_waiting_for_streaming_input = 0
+    s.deferred_waiting = set()
+    s.block_size = 640
+    s._last_sched_log_t = float("inf")  # no telemetry line resets the counters
+    # vLLM's requests are hashable, as the deferred set needs.
+    s.async_kv_waiting.add_request(object())
+    assert s.get_request_counts() == (1, 1)
+    s.schedule()
+    assert s._tm["stops"] == {"other": 1}
+    assert s._tm["small_steps_waiting"] == 1
+
+
 @pytest.mark.parametrize(
     "field", ["scheduled_new_reqs", "preempted_req_ids", "total_num_scheduled_tokens"]
 )
@@ -544,6 +565,7 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     s.running = []
     s.waiting = [object()]
     s.kv_holding_waiting = []
+    s.async_kv_waiting = []
     s.max_num_scheduled_tokens = 8192
     s.max_num_active_reqs = 32
     s.num_waiting_for_streaming_input = 0
@@ -577,9 +599,14 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     s.running = []
     s.waiting = []
     assert s._waiting_loop_stop_reason(out, 0) == "idle"
-    s.kv_holding_waiting = [object()]
-    assert s._waiting_loop_stop_reason(out, 0) == "drained"
-    s.kv_holding_waiting = []
+    # Undeferred requests in the other two queues are still waiting.
+    for queue in ("kv_holding_waiting", "async_kv_waiting"):
+        setattr(s, queue, [object()])
+        assert s._waiting_loop_stop_reason(out, 1) == "other"
+        s.deferred_waiting = set(getattr(s, queue))
+        assert s._waiting_loop_stop_reason(out, 1) == "drained"
+        s.deferred_waiting = set()
+        setattr(s, queue, [])
 
     s.waiting = [object()]
     s._record_step_telemetry(out, 3, "align0")

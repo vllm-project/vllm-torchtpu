@@ -287,7 +287,8 @@ class PrefixAwareScheduler(AsyncScheduler):
         if prefilling and decoding:
             self.running[:] = decoding + prefilling
         self._step_wait_event = None
-        waiting_at_start = len(self.waiting) + len(self.kv_holding_waiting)
+        # Every waiting queue, async_kv_waiting included.
+        waiting_at_start = self.get_request_counts()[1]
         if getattr(self, "_memo_xstep", False):
             self._memo_trim_log()
         try:
@@ -356,12 +357,16 @@ class PrefixAwareScheduler(AsyncScheduler):
         return "other"
 
     def _has_undeferred_waiting(self) -> bool:
-        """Whether ``waiting`` holds a request vLLM has not deferred.
+        """Whether a waiting queue holds a request vLLM has not deferred.
 
-        The scan puts a skipped request that holds no KV blocks back into
-        ``waiting`` and keeps it in ``deferred_waiting`` until it is scheduled.
+        The scan puts a skipped request back into its queue and keeps it in
+        ``deferred_waiting`` until it is scheduled.
         """
-        return any(r not in self.deferred_waiting for r in self.waiting)
+        return any(
+            r not in self.deferred_waiting
+            for queue in (self.waiting, self.kv_holding_waiting, self.async_kv_waiting)
+            for r in queue
+        )
 
     def _record_step_telemetry(self, out, waiting_at_start: int, stop: str) -> None:
         """Accumulates the per-minute step counters of the telemetry line.
