@@ -216,7 +216,6 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
-    VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT: bool = False
 
 
 def env_with_choices(
@@ -1402,11 +1401,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
-    ),
-    # Demote superseded hit-on align-mode Mamba checkpoints to the evict-first
-    # end of the cached free-block queue under memory pressure. Host-only.
-    "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT": env_bool(
-        "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT", default=False
     ),
 }
 

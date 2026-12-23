@@ -11,34 +11,59 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT."""
+"""CPU unit tests for prefix_demote_stale_checkpoint."""
 
 from __future__ import annotations
 
+import hashlib
+import inspect
+from types import SimpleNamespace
+
 import pytest
 import torch
-from vllm.sampling_params import SamplingParams
-from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
     FreeKVCacheBlockQueue,
     KVCacheBlock,
-    get_request_block_hasher,
-    init_none_hash,
 )
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    MambaSpec,
-)
-from vllm.v1.request import Request
+from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.mamba_manager_test_utils import (
+    Geometry,
+    make_kv_cache_manager,
+    make_request,
+)
+from vllm_torchtpu.additional_config_flags import PREFIX_DEMOTE_STALE_CHECKPOINT_KEY
 from vllm_torchtpu.core import prefix_cache_policy as policy
+from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+
+PINNED_SOURCE_HASHES = {
+    "_remove_blocks_in_range": (
+        "61e23635ecb503e5b36b5346de470b6aa80816e278480ae532042d5419ce6800"
+    ),
+    "remove_skipped_blocks": (
+        "915e3f478aba9de5f871229c84be4effdc83d48dcc34661afa3f59c3db2647ec"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("name", "fn"),
+    [
+        ("_remove_blocks_in_range", MambaManager._remove_blocks_in_range),
+        ("remove_skipped_blocks", MambaManager.remove_skipped_blocks),
+    ],
+)
+def test_upstream_sources_unchanged(name, fn):
+    """Fail when upstream vLLM changes the MambaManager methods mirrored here."""
+    digest = hashlib.sha256(inspect.getsource(fn).encode("utf-8")).hexdigest()
+    assert digest == PINNED_SOURCE_HASHES[name], (
+        f"Upstream MambaManager.{name} has drifted; re-sync "
+        "src/vllm_torchtpu/core/prefix_cache_policy.py."
+    )
 
 
 def _drain_ids(queue: FreeKVCacheBlockQueue) -> list[int]:
@@ -51,52 +76,6 @@ def _drain_ids(queue: FreeKVCacheBlockQueue) -> list[int]:
 
 
 class TestPrefixCachePolicyHelpers:
-    def test_queue_contract_ok(self):
-        assert policy.queue_contract_ok() is True
-
-    def test_free_evict_first_under_pressure_and_no_pressure(self):
-        free0, cached1, cached2, stale1, stale2, shared, hashless_freed = (
-            KVCacheBlock(block_id=i) for i in (1, 2, 3, 4, 5, 6, 7)
-        )
-        for b, h in (
-            (cached1, b"c1"),
-            (cached2, b"c2"),
-            (stale1, b"s1"),
-            (stale2, b"s2"),
-            (shared, b"sh"),
-        ):
-            b.set_block_hash(BlockHashWithGroupId(h), num_tokens=64)
-        stale1.ref_cnt = 1
-        stale2.ref_cnt = 1
-        shared.ref_cnt = 2
-        hashless_freed.ref_cnt = 1
-        q = FreeKVCacheBlockQueue([free0, cached1, cached2])
-        demoted = policy.free_evict_first(
-            q, [stale1, stale2, shared, hashless_freed], max_walk=10
-        )
-        assert demoted == [stale1, stale2]
-        assert shared.ref_cnt == 1
-        # Hashless freed block goes to the head, shared block stays out of queue,
-        # and stale blocks land between the hashless run and cached1.
-        assert _drain_ids(q) == [7, 1, 4, 5, 2, 3]
-        assert q.num_free_blocks == 6
-
-        # Removing a demoted block verifies prev_free_block reverse-link integrity.
-        q.remove(stale1)
-        assert _drain_ids(q) == [7, 1, 5, 2, 3]
-        assert q.num_free_blocks == 5
-
-        # When hashless head exceeds max_walk (no pressure), fall back to MRU.
-        free_a, free_b, cached_c, stale_d = (
-            KVCacheBlock(block_id=i) for i in (10, 11, 12, 13)
-        )
-        cached_c.set_block_hash(BlockHashWithGroupId(b"cc"), num_tokens=64)
-        stale_d.set_block_hash(BlockHashWithGroupId(b"sd"), num_tokens=64)
-        stale_d.ref_cnt = 1
-        q2 = FreeKVCacheBlockQueue([free_a, free_b, cached_c])
-        assert policy.free_evict_first(q2, [stale_d], max_walk=1) == []
-        assert _drain_ids(q2) == [10, 11, 12, 13]
-
     def test_live_boundary_and_split_stale(self):
         assert policy.live_boundary([], 64) is None
         assert policy.live_boundary([150, 200], 64) == 128
@@ -105,7 +84,7 @@ class TestPrefixCachePolicyHelpers:
         stale_blk = KVCacheBlock(block_id=2)
         live_blk = KVCacheBlock(block_id=3)
         hashless = KVCacheBlock(block_id=4)
-        own_blk.set_block_hash(BlockHashWithGroupId(b"o"), num_tokens=64)
+        own_blk.set_block_hash(BlockHashWithGroupId(b"o"), num_tokens=128)
         stale_blk.set_block_hash(BlockHashWithGroupId(b"s"), num_tokens=64)
         live_blk.set_block_hash(BlockHashWithGroupId(b"l"), num_tokens=128)
 
@@ -118,412 +97,507 @@ class TestPrefixCachePolicyHelpers:
         assert stale == [stale_blk]
         assert live == 1
 
+        # Empty _own skips demotion even when live_from is set.
+        keep_empty, stale_empty, live_empty = policy.split_stale(
+            own={},
+            blocks=[stale_blk, live_blk],
+            live_from=128,
+        )
+        assert keep_empty == [stale_blk, live_blk]
+        assert stale_empty == []
+        assert live_empty == 2
+
+        # Stale threshold is capped at highest block_hash_num_tokens in _own.
+        own_64 = KVCacheBlock(block_id=5)
+        own_64.set_block_hash(BlockHashWithGroupId(b"o64"), num_tokens=64)
+        older_32 = KVCacheBlock(block_id=6)
+        older_32.set_block_hash(BlockHashWithGroupId(b"old32"), num_tokens=32)
+        keep_cap, stale_cap, live_cap = policy.split_stale(
+            own={5: own_64},
+            blocks=[older_32, stale_blk],
+            live_from=128,
+        )
+        assert keep_cap == [stale_blk]
+        assert stale_cap == [older_32]
+        assert live_cap == 1
+
+        # Block at shared_prefix_boundary keeps stock placement.
+        keep_shared, stale_shared, live_shared = policy.split_stale(
+            own={1: own_blk},
+            blocks=[stale_blk],
+            live_from=128,
+            shared_boundary=64,
+        )
+        assert keep_shared == [stale_blk]
+        assert stale_shared == []
+        assert live_shared == 1
+
     def test_split_stale_unwraps_weakref_pool_and_skips_foreign(self):
         pool_a = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
         pool_b = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+        own_a = pool_a.get_new_blocks(1)[0]
         local_stale = pool_a.get_new_blocks(1)[0]
         foreign_stale = pool_b.get_new_blocks(1)[0]
+        own_a.set_block_hash(BlockHashWithGroupId(b"own"), num_tokens=32)
         local_stale.set_block_hash(BlockHashWithGroupId(b"loc"), num_tokens=16)
         foreign_stale.set_block_hash(BlockHashWithGroupId(b"for"), num_tokens=16)
         keep, stale, live = policy.split_stale(
-            own={}, blocks=[local_stale, foreign_stale], pool=pool_a, live_from=32
+            own={own_a.block_id: own_a},
+            blocks=[local_stale, foreign_stale],
+            pool=pool_a,
+            live_from=32,
         )
         assert stale == [local_stale]
         assert keep == [foreign_stale]
         assert live == 0
 
+    def test_maybe_spec_and_hash_ignored_key(self):
+        assert PREFIX_DEMOTE_STALE_CHECKPOINT_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
-class TestMambaManagerDemotionIntegration:
-    def test_patch_demotes_superseded_hit_and_keeps_live(self, monkeypatch):
-        monkeypatch.setenv("VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT", "1")
-        orig_cache = MambaManager.cache_blocks
-        orig_range = MambaManager._remove_blocks_in_range
-        orig_skip = MambaManager.remove_skipped_blocks
-        orig_pop = MambaManager.pop_blocks_for_free
-        try:
-            policy.patch_demote_stale_checkpoints()
+        align_spec = MambaSpec(
+            shapes=((2, 4),),
+            dtypes=(torch.float32,),
+            block_size=16,
+            mamba_cache_mode="align",
+        )
+        none_spec = MambaSpec(
+            shapes=((2, 4),),
+            dtypes=(torch.float32,),
+            block_size=16,
+            mamba_cache_mode="none",
+        )
+        cfg_off = SimpleNamespace(additional_config={})
+        cfg_false = SimpleNamespace(
+            additional_config={PREFIX_DEMOTE_STALE_CHECKPOINT_KEY: False}
+        )
+        cfg_on = SimpleNamespace(
+            additional_config={PREFIX_DEMOTE_STALE_CHECKPOINT_KEY: True}
+        )
+        cfg_bad = SimpleNamespace(
+            additional_config={PREFIX_DEMOTE_STALE_CHECKPOINT_KEY: "yes"}
+        )
 
-            block_size = 16
-            pool = BlockPool(
-                num_gpu_blocks=10,
-                enable_caching=True,
-                hash_block_size=block_size,
+        assert (
+            policy.maybe_demote_stale_checkpoint_mamba_spec(align_spec, cfg_off)
+            is align_spec
+        )
+        assert (
+            policy.maybe_demote_stale_checkpoint_mamba_spec(align_spec, cfg_false)
+            is align_spec
+        )
+        wrapped = policy.maybe_demote_stale_checkpoint_mamba_spec(align_spec, cfg_on)
+        assert isinstance(wrapped, policy.DemoteStaleCheckpointMambaSpec)
+        assert (
+            policy.maybe_demote_stale_checkpoint_mamba_spec(none_spec, cfg_on)
+            is none_spec
+        )
+        with pytest.raises(ValueError, match="must be a bool"):
+            policy.maybe_demote_stale_checkpoint_mamba_spec(align_spec, cfg_bad)
+
+
+class TestDemoteStaleCheckpointMambaManager:
+    def test_demotes_superseded_hit_and_keeps_live(self):
+        block_size = 16
+        pool = BlockPool(
+            num_gpu_blocks=10,
+            enable_caching=True,
+            hash_block_size=block_size,
+        )
+        spec = policy.DemoteStaleCheckpointMambaSpec(
+            shapes=((2, 4),),
+            dtypes=(torch.float32,),
+            block_size=block_size,
+            mamba_cache_mode="align",
+        )
+        mgr = policy.DemoteStaleCheckpointMambaManager(
+            kv_cache_spec=spec,
+            block_pool=pool,
+            enable_caching=True,
+            kv_cache_group_id=0,
+            scheduler_block_size=block_size,
+            dcp_world_size=1,
+            pcp_world_size=1,
+        )
+
+        held = pool.get_new_blocks(5)
+        cached_peer = pool.get_new_blocks(1)[0]
+        cached_peer.set_block_hash(BlockHashWithGroupId(b"peer"), num_tokens=16)
+        pool.free_blocks([cached_peer])
+
+        hit_stale = held[0]
+        hit_stale.set_block_hash(BlockHashWithGroupId(b"turn1"), num_tokens=16)
+        hit_live = held[1]
+        hit_live.set_block_hash(BlockHashWithGroupId(b"turn2"), num_tokens=32)
+        own_ckpt = held[2]
+        own_ckpt.set_block_hash(BlockHashWithGroupId(b"own2"), num_tokens=32)
+
+        req_id = "conv-1"
+        mgr.req_to_blocks[req_id] = [hit_stale, hit_live, own_ckpt]
+        mgr._live_from[req_id] = 32
+        mgr._own_checkpoints[req_id] = {own_ckpt.block_id: own_ckpt}
+
+        mgr._remove_blocks_in_range(req_id, 0, 2)
+        order = _drain_ids(pool.free_block_queue)
+        assert order[0] == hit_stale.block_id
+        assert order.index(hit_stale.block_id) < order.index(cached_peer.block_id)
+        assert order.index(hit_live.block_id) > order.index(cached_peer.block_id)
+
+        mgr.pop_blocks_for_free(req_id)
+        assert req_id not in mgr._live_from
+        assert req_id not in mgr._own_checkpoints
+        assert req_id not in mgr._shared_boundary
+
+    def test_cache_blocks_tracks_own_and_remove_skipped_demotes(self):
+        block_size = 16
+        pool = BlockPool(
+            num_gpu_blocks=12,
+            enable_caching=True,
+            hash_block_size=block_size,
+        )
+        spec = policy.DemoteStaleCheckpointMambaSpec(
+            shapes=((2, 4),),
+            dtypes=(torch.float32,),
+            block_size=block_size,
+            mamba_cache_mode="align",
+        )
+        mgr = policy.DemoteStaleCheckpointMambaManager(
+            kv_cache_spec=spec,
+            block_pool=pool,
+            enable_caching=True,
+            kv_cache_group_id=0,
+            scheduler_block_size=block_size,
+            dcp_world_size=1,
+            pcp_world_size=1,
+        )
+
+        cached_peer = pool.get_new_blocks(1)[0]
+        cached_peer.set_block_hash(BlockHashWithGroupId(b"peer2"), num_tokens=16)
+        pool.free_blocks([cached_peer])
+
+        # 1. Drive real cache_blocks so _own_checkpoints and _live_from are populated.
+        req_id = "own-req"
+        req_blocks = pool.get_new_blocks(3)
+        mgr.req_to_blocks[req_id] = list(req_blocks)
+        fake_req = SimpleNamespace(
+            request_id=req_id,
+            block_hashes=[
+                BlockHash(b"own0"),
+                BlockHash(b"own1"),
+                BlockHash(b"own2"),
+            ],
+            num_prompt_tokens=48,
+            num_computed_tokens=48,
+            shared_prefix_boundary=0,
+        )
+        mgr.cache_blocks(fake_req, 32, replay_boundaries=[32])
+        assert mgr._live_from[req_id] == 32
+        assert req_blocks[0].block_id in mgr._own_checkpoints[req_id]
+
+        # Retiring own block below live_from keeps MRU placement (not demoted).
+        mgr._remove_blocks_in_range(req_id, 0, 1)
+        order = _drain_ids(pool.free_block_queue)
+        assert order.index(req_blocks[0].block_id) > order.index(cached_peer.block_id)
+        mgr.pop_blocks_for_free(req_id)
+
+        # 2. Drive remove_skipped_blocks so the last_state_block_idx branch
+        #    (not _remove_blocks_in_range) frees and demotes skip_blocks[0].
+        skip_id = "skip-req"
+        skip_blocks = pool.get_new_blocks(3)
+        skip_blocks[0].set_block_hash(
+            BlockHashWithGroupId(b"skip-stale"), num_tokens=16
+        )
+        skip_blocks[1].set_block_hash(BlockHashWithGroupId(b"skip-own"), num_tokens=32)
+        mgr.req_to_blocks[skip_id] = list(skip_blocks)
+        mgr.last_state_block_idx[skip_id] = 0
+        mgr._num_retired_blocks[skip_id] = 1
+        mgr._live_from[skip_id] = 32
+        mgr._own_checkpoints[skip_id] = {skip_blocks[1].block_id: skip_blocks[1]}
+        mgr.remove_skipped_blocks(skip_id, processed_computed_tokens=48)
+        assert mgr.req_to_blocks[skip_id][0] is mgr._null_block
+        order2 = _drain_ids(pool.free_block_queue)
+        assert order2[0] == skip_blocks[0].block_id
+        assert order2.index(skip_blocks[0].block_id) < order2.index(
+            cached_peer.block_id
+        )
+        mgr.pop_blocks_for_free(skip_id)
+
+    def test_non_align_mode_passes_through(self):
+        block_size = 16
+        pool = BlockPool(
+            num_gpu_blocks=10,
+            enable_caching=False,
+            hash_block_size=block_size,
+        )
+        spec = policy.DemoteStaleCheckpointMambaSpec(
+            shapes=((2, 4),),
+            dtypes=(torch.float32,),
+            block_size=block_size,
+            mamba_cache_mode="none",
+        )
+        mgr = policy.DemoteStaleCheckpointMambaManager(
+            kv_cache_spec=spec,
+            block_pool=pool,
+            enable_caching=False,
+            kv_cache_group_id=0,
+            scheduler_block_size=block_size,
+            dcp_world_size=1,
+            pcp_world_size=1,
+        )
+
+        req_id = "none-req"
+        req_blocks = pool.get_new_blocks(3)
+        mgr.req_to_blocks[req_id] = list(req_blocks)
+        fake_req = SimpleNamespace(
+            request_id=req_id,
+            block_hashes=[
+                BlockHash(b"n0"),
+                BlockHash(b"n1"),
+                BlockHash(b"n2"),
+            ],
+            num_prompt_tokens=48,
+            num_computed_tokens=48,
+            shared_prefix_boundary=0,
+        )
+        mgr.cache_blocks(fake_req, 32, replay_boundaries=[32])
+        assert req_id not in mgr._live_from
+        assert req_id not in mgr._own_checkpoints
+        assert req_id not in mgr._shared_boundary
+
+        mgr._remove_blocks_in_range(req_id, 0, 1)
+        mgr.remove_skipped_blocks(req_id, processed_computed_tokens=32)
+        mgr.pop_blocks_for_free(req_id)
+
+    def test_kv_cache_manager_multiturn_demotes_stale_checkpoint(self):
+        policy.register_demote_stale_checkpoint_mamba_spec()
+        geom = Geometry(
+            block=16,
+            hash_block=16,
+            spec_blocks=0,
+            eagle=False,
+            budget=64,
+            retention=None,
+        )
+        kv_mgr = make_kv_cache_manager(
+            geom,
+            num_blocks=32,
+            mamba_spec_cls=policy.DemoteStaleCheckpointMambaSpec,
+        )
+        pool = kv_mgr.block_pool
+        mamba = kv_mgr.coordinator.single_type_managers[1]
+        assert isinstance(mamba, policy.DemoteStaleCheckpointMambaManager)
+
+        conv_tokens = list(range(100, 164))
+        peer_tokens = list(range(1000, 1032))
+
+        # Turn 1: prefill 32 tokens and free so its checkpoint at 32 is cached.
+        turn1 = make_request("turn1", conv_tokens[:32], geom.hash_block)
+        hit_blocks1, num_hit1, _ = kv_mgr.get_computed_blocks(turn1)
+        assert num_hit1 == 0
+        assert (
+            kv_mgr.allocate_slots(
+                turn1,
+                32,
+                num_new_computed_tokens=0,
+                new_computed_blocks=hit_blocks1,
             )
-            spec = MambaSpec(
-                shapes=((2, 4),),
-                dtypes=(torch.float32,),
-                block_size=block_size,
-                mamba_cache_mode="align",
+            is not None
+        )
+        turn1.num_computed_tokens = 32
+        turn1_ckpt = [b for b in mamba.req_to_blocks["turn1"] if not b.is_null][-1]
+        kv_mgr.new_step_starts()
+        kv_mgr.free(turn1)
+
+        # Turn 2 step 1: hit Turn 1's checkpoint and prefill 16 new tokens (to 48),
+        # publishing an own checkpoint at 48.
+        turn2 = make_request("turn2", conv_tokens[:64], geom.hash_block)
+        hit_blocks2, num_hit2, _ = kv_mgr.get_computed_blocks(turn2)
+        assert num_hit2 == 32
+        assert (
+            kv_mgr.allocate_slots(
+                turn2,
+                16,
+                num_new_computed_tokens=num_hit2,
+                new_computed_blocks=hit_blocks2,
             )
-            mgr = MambaManager(
-                kv_cache_spec=spec,
-                block_pool=pool,
-                enable_caching=True,
-                kv_cache_group_id=0,
-                scheduler_block_size=block_size,
-                dcp_world_size=1,
-                pcp_world_size=1,
+            is not None
+        )
+        turn2.num_computed_tokens = 48
+        kv_mgr.new_step_starts()
+
+        # Unrelated peer request caches and frees a checkpoint.
+        peer = make_request("peer", peer_tokens, geom.hash_block)
+        peer_hits, peer_num_hit, _ = kv_mgr.get_computed_blocks(peer)
+        assert peer_num_hit == 0
+        assert (
+            kv_mgr.allocate_slots(
+                peer,
+                32,
+                num_new_computed_tokens=0,
+                new_computed_blocks=peer_hits,
             )
+            is not None
+        )
+        peer.num_computed_tokens = 32
+        peer_mamba_ckpt = [b for b in mamba.req_to_blocks["peer"] if not b.is_null][-1]
+        kv_mgr.new_step_starts()
+        kv_mgr.free(peer)
 
-            # Empty out the hashless blocks except one so queue is under pressure.
-            held = pool.get_new_blocks(5)
-            # Mark one free block as an existing cached block in the queue.
-            cached_peer = pool.get_new_blocks(1)[0]
-            cached_peer.set_block_hash(BlockHashWithGroupId(b"peer"), num_tokens=16)
-            pool.free_blocks([cached_peer])
+        assert turn1_ckpt.block_id not in _drain_ids(pool.free_block_queue)
 
-            # Hit-on checkpoint at token 16 (published by a previous turn, NOT own).
-            hit_stale = held[0]
-            hit_stale.set_block_hash(BlockHashWithGroupId(b"turn1"), num_tokens=16)
-            # Hit-on checkpoint at token 32 (at live_from=32, still live!).
-            hit_live = held[1]
-            hit_live.set_block_hash(BlockHashWithGroupId(b"turn2"), num_tokens=32)
+        # Turn 2 step 2: remove_skipped_blocks frees turn1_ckpt with evict_first=True
+        # (queue head, ahead of hashless blocks), so allocate_new_blocks in the same
+        # allocate_slots call immediately reuses turn1_ckpt while peer_mamba_ckpt
+        # stays cached in the free queue.
+        assert kv_mgr.allocate_slots(turn2, 16) is not None
+        turn2.num_computed_tokens = 64
+        kv_mgr.new_step_starts()
 
-            req_id = "conv-1"
-            mgr.req_to_blocks[req_id] = [hit_stale, hit_live, held[2]]
-            policy._live_from(mgr)[req_id] = 32
-            policy._own(mgr)[req_id] = {}
+        free_ids = _drain_ids(pool.free_block_queue)
+        assert turn1_ckpt.block_id not in free_ids
+        assert turn1_ckpt.ref_cnt == 1
+        assert peer_mamba_ckpt.block_id in free_ids
 
-            # Retiring [0, 2) frees hit_stale (evict-first) and hit_live (MRU).
-            mgr._remove_blocks_in_range(req_id, 0, 2)
-            order = _drain_ids(pool.free_block_queue)
-            assert order.index(hit_stale.block_id) < order.index(cached_peer.block_id)
-            assert order.index(hit_live.block_id) > order.index(cached_peer.block_id)
+        kv_mgr.free(turn2)
 
-            mgr.pop_blocks_for_free(req_id)
-            assert req_id not in policy._live_from(mgr)
-            assert req_id not in policy._own(mgr)
-        finally:
-            MambaManager.cache_blocks = orig_cache
-            MambaManager._remove_blocks_in_range = orig_range
-            MambaManager.remove_skipped_blocks = orig_skip
-            MambaManager.pop_blocks_for_free = orig_pop
+    def test_sibling_requests_keep_shared_prefix_boundary_checkpoint(self):
+        policy.register_demote_stale_checkpoint_mamba_spec()
+        geom = Geometry(
+            block=16,
+            hash_block=16,
+            spec_blocks=0,
+            eagle=False,
+            budget=64,
+            retention=None,
+        )
+        kv_mgr = make_kv_cache_manager(
+            geom,
+            num_blocks=32,
+            mamba_spec_cls=policy.DemoteStaleCheckpointMambaSpec,
+        )
+        pool = kv_mgr.block_pool
+        mamba = kv_mgr.coordinator.single_type_managers[1]
 
-    def test_cache_blocks_tracks_own_and_remove_skipped_demotes(self, monkeypatch):
-        from types import SimpleNamespace
-
-        monkeypatch.setenv("VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT", "1")
-        orig_cache = MambaManager.cache_blocks
-        orig_range = MambaManager._remove_blocks_in_range
-        orig_skip = MambaManager.remove_skipped_blocks
-        orig_pop = MambaManager.pop_blocks_for_free
-        try:
-            policy.patch_demote_stale_checkpoints()
-
-            block_size = 16
-            pool = BlockPool(
-                num_gpu_blocks=12,
-                enable_caching=True,
-                hash_block_size=block_size,
+        sys_prefix = list(range(200, 232))
+        seed = make_request("seed", sys_prefix, geom.hash_block)
+        seed_hits, seed_num_hit, _ = kv_mgr.get_computed_blocks(seed)
+        assert seed_num_hit == 0
+        assert (
+            kv_mgr.allocate_slots(
+                seed,
+                32,
+                num_new_computed_tokens=0,
+                new_computed_blocks=seed_hits,
             )
-            spec = MambaSpec(
-                shapes=((2, 4),),
-                dtypes=(torch.float32,),
-                block_size=block_size,
-                mamba_cache_mode="align",
-            )
-            mgr = MambaManager(
-                kv_cache_spec=spec,
-                block_pool=pool,
-                enable_caching=True,
-                kv_cache_group_id=0,
-                scheduler_block_size=block_size,
-                dcp_world_size=1,
-                pcp_world_size=1,
-            )
+            is not None
+        )
+        seed.num_computed_tokens = 32
+        shared_ckpt = [b for b in mamba.req_to_blocks["seed"] if not b.is_null][-1]
+        kv_mgr.new_step_starts()
+        kv_mgr.free(seed)
 
-            # Peer block sitting in the free queue to check MRU vs LRU placement.
-            cached_peer = pool.get_new_blocks(1)[0]
-            cached_peer.set_block_hash(BlockHashWithGroupId(b"peer2"), num_tokens=16)
-            pool.free_blocks([cached_peer])
-
-            # 1. Drive real cache_blocks so _own and _live_from are populated
-            #    by the patched wrapper.
-            req_id = "own-req"
-            req_blocks = pool.get_new_blocks(3)
-            mgr.req_to_blocks[req_id] = list(req_blocks)
-            fake_req = SimpleNamespace(
-                request_id=req_id,
-                block_hashes=[
-                    BlockHash(b"own0"),
-                    BlockHash(b"own1"),
-                    BlockHash(b"own2"),
-                ],
-                num_prompt_tokens=48,
-                num_computed_tokens=48,
-                shared_prefix_boundary=0,
+        # Sibling 1 hits the shared prefix junction (32) and advances to 64.
+        sib1 = make_request("sib1", sys_prefix + list(range(300, 332)), geom.hash_block)
+        sib1.shared_prefix_boundary = 32
+        sib1_hits, sib1_num_hit, _ = kv_mgr.get_computed_blocks(sib1)
+        assert sib1_num_hit == 32
+        assert (
+            kv_mgr.allocate_slots(
+                sib1,
+                16,
+                num_new_computed_tokens=sib1_num_hit,
+                new_computed_blocks=sib1_hits,
             )
-            mgr.cache_blocks(fake_req, 32, replay_boundaries=[32])
-            assert policy._live_from(mgr)[req_id] == 32
-            assert req_blocks[0].block_id in policy._own(mgr)[req_id]
+            is not None
+        )
+        sib1.num_computed_tokens = 48
+        kv_mgr.new_step_starts()
 
-            # Retiring own block below live_from keeps MRU placement (not demoted).
-            mgr._remove_blocks_in_range(req_id, 0, 1)
-            order = _drain_ids(pool.free_block_queue)
-            assert order.index(req_blocks[0].block_id) > order.index(
-                cached_peer.block_id
+        assert kv_mgr.allocate_slots(sib1, 16) is not None
+        sib1.num_computed_tokens = 64
+        kv_mgr.new_step_starts()
+
+        # shared_ckpt kept stock MRU placement (not evict-first reused).
+        assert shared_ckpt.block_id in _drain_ids(pool.free_block_queue)
+
+        # Sibling 2 still hits the shared prefix checkpoint.
+        sib2 = make_request("sib2", sys_prefix + list(range(400, 432)), geom.hash_block)
+        sib2.shared_prefix_boundary = 32
+        sib2_hits, sib2_num_hit, _ = kv_mgr.get_computed_blocks(sib2)
+        assert sib2_num_hit == 32
+        assert sib2_hits.blocks[1][-1] is shared_ckpt
+
+        kv_mgr.free(sib1)
+
+    def test_chunked_prefill_retention_zero_skips_demotion_when_own_empty(self):
+        policy.register_demote_stale_checkpoint_mamba_spec()
+        geom = Geometry(
+            block=16,
+            hash_block=16,
+            spec_blocks=0,
+            eagle=False,
+            budget=64,
+            retention=0,
+        )
+        kv_mgr = make_kv_cache_manager(
+            geom,
+            num_blocks=32,
+            mamba_spec_cls=policy.DemoteStaleCheckpointMambaSpec,
+        )
+        pool = kv_mgr.block_pool
+        mamba = kv_mgr.coordinator.single_type_managers[1]
+
+        conv_tokens = list(range(500, 565))
+
+        # Turn 1: 33 tokens so replay boundary (32) caches a checkpoint at 32.
+        turn1 = make_request("r0-turn1", conv_tokens[:33], geom.hash_block)
+        hit1, num_hit1, _ = kv_mgr.get_computed_blocks(turn1)
+        assert num_hit1 == 0
+        assert (
+            kv_mgr.allocate_slots(
+                turn1,
+                33,
+                num_new_computed_tokens=0,
+                new_computed_blocks=hit1,
             )
-            mgr.pop_blocks_for_free(req_id)
+            is not None
+        )
+        turn1.num_computed_tokens = 33
+        turn1_ckpt = [
+            b
+            for b in mamba.req_to_blocks["r0-turn1"]
+            if not b.is_null and b.block_hash_num_tokens == 32
+        ][-1]
+        kv_mgr.new_step_starts()
+        kv_mgr.free(turn1)
 
-            # 2. Drive remove_skipped_blocks on a superseded hit-on block.
-            skip_id = "skip-req"
-            skip_blocks = pool.get_new_blocks(3)
-            skip_blocks[0].set_block_hash(
-                BlockHashWithGroupId(b"skip-stale"), num_tokens=16
+        # Turn 2 chunk 1: hits 32 tokens and prefills 16 tokens (to 48).
+        # With retention=0, no intermediate checkpoint is published so _own stays empty.
+        turn2 = make_request("r0-turn2", conv_tokens, geom.hash_block)
+        hit2, num_hit2, _ = kv_mgr.get_computed_blocks(turn2)
+        assert num_hit2 == 32
+        assert (
+            kv_mgr.allocate_slots(
+                turn2,
+                16,
+                num_new_computed_tokens=num_hit2,
+                new_computed_blocks=hit2,
             )
-            mgr.req_to_blocks[skip_id] = list(skip_blocks)
-            mgr.last_state_block_idx[skip_id] = 0
-            policy._live_from(mgr)[skip_id] = 32
-            policy._own(mgr)[skip_id] = {}
-            mgr.remove_skipped_blocks(skip_id, processed_computed_tokens=48)
-            order2 = _drain_ids(pool.free_block_queue)
-            assert order2.index(skip_blocks[0].block_id) < order2.index(
-                cached_peer.block_id
-            )
-            mgr.pop_blocks_for_free(skip_id)
-        finally:
-            MambaManager.cache_blocks = orig_cache
-            MambaManager._remove_blocks_in_range = orig_range
-            MambaManager.remove_skipped_blocks = orig_skip
-            MambaManager.pop_blocks_for_free = orig_pop
+            is not None
+        )
+        turn2.num_computed_tokens = 48
+        kv_mgr.new_step_starts()
+        assert not mamba._own_checkpoints.get("r0-turn2")
 
-    def test_flag_off_noop_and_contract_failure_raises(self, monkeypatch):
-        orig_cache = MambaManager.cache_blocks
-        orig_range = MambaManager._remove_blocks_in_range
-        orig_skip = MambaManager.remove_skipped_blocks
-        orig_pop = MambaManager.pop_blocks_for_free
-        try:
-            monkeypatch.setenv("VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT", "0")
-            policy.patch_demote_stale_checkpoints()
-            assert MambaManager.cache_blocks is orig_cache
-            assert MambaManager._remove_blocks_in_range is orig_range
+        # Turn 2 chunk 2: remove_skipped_blocks retires turn1_ckpt while _own is
+        # empty, so turn1_ckpt keeps stock MRU placement and is not reused/evicted.
+        assert kv_mgr.allocate_slots(turn2, 17) is not None
+        turn2.num_computed_tokens = 65
+        kv_mgr.new_step_starts()
 
-            monkeypatch.setenv("VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT", "1")
-            monkeypatch.setattr(policy, "queue_contract_ok", lambda: False)
-            with pytest.raises(RuntimeError, match="linked-list contract"):
-                policy.patch_demote_stale_checkpoints()
-            assert MambaManager.cache_blocks is orig_cache
-        finally:
-            MambaManager.cache_blocks = orig_cache
-            MambaManager._remove_blocks_in_range = orig_range
-            MambaManager.remove_skipped_blocks = orig_skip
-            MambaManager.pop_blocks_for_free = orig_pop
+        assert turn1_ckpt.block_id in _drain_ids(pool.free_block_queue)
+        rehit = make_request("r0-rehit", conv_tokens[:32] + [9999], geom.hash_block)
+        rehit_blocks, rehit_tokens, _ = kv_mgr.get_computed_blocks(rehit)
+        assert rehit_tokens == 32
+        assert rehit_blocks.blocks[1][-1] is turn1_ckpt
 
-    def test_non_align_mode_passes_through(self, monkeypatch):
-        from types import SimpleNamespace
-
-        monkeypatch.setenv("VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT", "1")
-        orig_cache = MambaManager.cache_blocks
-        orig_range = MambaManager._remove_blocks_in_range
-        orig_skip = MambaManager.remove_skipped_blocks
-        orig_pop = MambaManager.pop_blocks_for_free
-        try:
-            policy.patch_demote_stale_checkpoints()
-            block_size = 16
-            pool = BlockPool(
-                num_gpu_blocks=10,
-                enable_caching=True,
-                hash_block_size=block_size,
-            )
-            spec = MambaSpec(
-                shapes=((2, 4),),
-                dtypes=(torch.float32,),
-                block_size=block_size,
-                mamba_cache_mode="none",
-            )
-            mgr = MambaManager(
-                kv_cache_spec=spec,
-                block_pool=pool,
-                enable_caching=True,
-                kv_cache_group_id=0,
-                scheduler_block_size=block_size,
-                dcp_world_size=1,
-                pcp_world_size=1,
-            )
-            cached_peer = pool.get_new_blocks(1)[0]
-            cached_peer.set_block_hash(
-                BlockHashWithGroupId(b"peer-none"), num_tokens=16
-            )
-            pool.free_blocks([cached_peer])
-
-            req_id = "none-req"
-            req_blocks = pool.get_new_blocks(3)
-            mgr.req_to_blocks[req_id] = list(req_blocks)
-            fake_req = SimpleNamespace(
-                request_id=req_id,
-                block_hashes=[
-                    BlockHash(b"n0"),
-                    BlockHash(b"n1"),
-                    BlockHash(b"n2"),
-                ],
-                num_prompt_tokens=48,
-                num_computed_tokens=48,
-                shared_prefix_boundary=0,
-            )
-            mgr.cache_blocks(fake_req, 32, replay_boundaries=[32])
-            assert req_id not in policy._live_from(mgr)
-            assert req_id not in policy._own(mgr)
-
-            # _remove_blocks_in_range and remove_skipped_blocks pass through to
-            # stock MRU placement in non-"align" mode.
-            mgr._remove_blocks_in_range(req_id, 0, 1)
-            order = _drain_ids(pool.free_block_queue)
-            assert order.index(req_blocks[0].block_id) > order.index(
-                cached_peer.block_id
-            )
-            mgr.remove_skipped_blocks(req_id, processed_computed_tokens=32)
-            mgr.pop_blocks_for_free(req_id)
-        finally:
-            MambaManager.cache_blocks = orig_cache
-            MambaManager._remove_blocks_in_range = orig_range
-            MambaManager.remove_skipped_blocks = orig_skip
-            MambaManager.pop_blocks_for_free = orig_pop
-
-    def test_kv_cache_manager_multiturn_demotes_stale_checkpoint_and_stays_hittable(
-        self, monkeypatch
-    ):
-        monkeypatch.setenv("VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT", "1")
-        orig_cache = MambaManager.cache_blocks
-        orig_range = MambaManager._remove_blocks_in_range
-        orig_skip = MambaManager.remove_skipped_blocks
-        orig_pop = MambaManager.pop_blocks_for_free
-        try:
-            policy.patch_demote_stale_checkpoints()
-            init_none_hash(sha256)
-            block_size = 16
-            mamba_spec = MambaSpec(
-                block_size=block_size,
-                shapes=((1,), (1,)),
-                dtypes=(torch.float32, torch.float32),
-                mamba_cache_mode="align",
-                num_prefill_checkpoint_blocks=1,
-                prefill_checkpoint_alignment=1,
-            )
-            attn_spec = FullAttentionSpec(
-                block_size=block_size,
-                num_kv_heads=1,
-                head_size=1,
-                dtype=torch.float32,
-            )
-            kv_cfg = KVCacheConfig(
-                num_blocks=32,
-                kv_cache_tensors=[],
-                kv_cache_groups=[
-                    KVCacheGroupSpec(["attn"], attn_spec),
-                    KVCacheGroupSpec(["gdn"], mamba_spec),
-                ],
-            )
-            kv_mgr = KVCacheManager(
-                kv_cfg,
-                max_model_len=1024,
-                scheduler_block_size=block_size,
-                hash_block_size=block_size,
-                enable_caching=True,
-                use_eagle=False,
-            )
-            pool = kv_mgr.block_pool
-            mamba = kv_mgr.coordinator.single_type_managers[1]
-
-            def make_req(req_id: str, token_ids: list[int]) -> Request:
-                return Request(
-                    req_id,
-                    token_ids,
-                    SamplingParams(max_tokens=8),
-                    None,
-                    block_hasher=get_request_block_hasher(block_size, sha256),
-                )
-
-            conv_tokens = list(range(100, 164))
-            peer_tokens = list(range(1000, 1032))
-
-            # Turn 1: prefill 32 tokens (2 blocks) and free so its checkpoint at
-            # token 32 is cached in the free queue.
-            turn1 = make_req("turn1", conv_tokens[:32])
-            hit_blocks1, num_hit1, _ = kv_mgr.get_computed_blocks(turn1)
-            assert num_hit1 == 0
-            assert (
-                kv_mgr.allocate_slots(
-                    turn1,
-                    32,
-                    num_new_computed_tokens=0,
-                    new_computed_blocks=hit_blocks1,
-                )
-                is not None
-            )
-            turn1.num_computed_tokens = 32
-            turn1_mamba_blocks = [
-                b for b in mamba.req_to_blocks["turn1"] if not b.is_null
-            ]
-            assert len(turn1_mamba_blocks) >= 1
-            turn1_ckpt = turn1_mamba_blocks[-1]
-            kv_mgr.new_step_starts()
-            kv_mgr.free(turn1)
-
-            # Turn 2: 64-token prompt sharing Turn 1's 32-token prefix.
-            # Step 1 hits Turn 1's checkpoint (touching it out of free_block_queue)
-            # and prefills 16 new tokens (to 48).
-            turn2 = make_req("turn2", conv_tokens[:64])
-            hit_blocks2, num_hit2, _ = kv_mgr.get_computed_blocks(turn2)
-            assert num_hit2 == 32
-            assert (
-                kv_mgr.allocate_slots(
-                    turn2,
-                    16,
-                    num_new_computed_tokens=num_hit2,
-                    new_computed_blocks=hit_blocks2,
-                )
-                is not None
-            )
-            turn2.num_computed_tokens = 48
-            kv_mgr.new_step_starts()
-
-            # Meanwhile, an unrelated peer request caches and frees a block so it
-            # sits in the cached segment of free_block_queue.
-            peer = make_req("peer", peer_tokens)
-            peer_hits, peer_num_hit, _ = kv_mgr.get_computed_blocks(peer)
-            assert peer_num_hit == 0
-            assert (
-                kv_mgr.allocate_slots(
-                    peer,
-                    32,
-                    num_new_computed_tokens=0,
-                    new_computed_blocks=peer_hits,
-                )
-                is not None
-            )
-            peer.num_computed_tokens = 32
-            peer_mamba_ckpt = [b for b in mamba.req_to_blocks["peer"] if not b.is_null][
-                -1
-            ]
-            kv_mgr.new_step_starts()
-            kv_mgr.free(peer)
-
-            # Turn 2 step 2: advance past Turn 1's checkpoint to 64 tokens so
-            # MambaManager retires turn1_ckpt while publishing Turn 2's checkpoint.
-            assert kv_mgr.allocate_slots(turn2, 16) is not None
-            turn2.num_computed_tokens = 64
-            kv_mgr.new_step_starts()
-
-            # Under demotion, turn1_ckpt is placed evict-first (before peer's
-            # cached checkpoint), instead of MRU tail (after peer's checkpoint).
-            order = _drain_ids(pool.free_block_queue)
-            assert turn1_ckpt.block_id in order
-            assert peer_mamba_ckpt.block_id in order
-            assert order.index(turn1_ckpt.block_id) < order.index(
-                peer_mamba_ckpt.block_id
-            )
-
-            # Demoted checkpoint remains cached and hittable until evicted.
-            # Add a diverging token past the 32-token prefix so vLLM can match
-            # all 32 tokens (get_computed_blocks leaves at least 1 token unhit).
-            rehit = make_req("turn1-rehit", conv_tokens[:32] + [9999])
-            rehit_blocks, rehit_tokens, _ = kv_mgr.get_computed_blocks(rehit)
-            assert rehit_tokens == 32
-            assert rehit_blocks.blocks[1][-1] is turn1_ckpt
-
-            kv_mgr.free(turn2)
-        finally:
-            MambaManager.cache_blocks = orig_cache
-            MambaManager._remove_blocks_in_range = orig_range
-            MambaManager.remove_skipped_blocks = orig_skip
-            MambaManager.pop_blocks_for_free = orig_pop
+        kv_mgr.free(turn2)

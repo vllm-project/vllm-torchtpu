@@ -293,8 +293,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
-    # Host-only prefix-cache eviction knob.
-    "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
