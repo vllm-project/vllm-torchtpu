@@ -307,6 +307,13 @@ def bonus_sample(
             pltpu.VMEM((n, LANES), jnp.float32),
             pltpu.VMEM((n, LANES), jnp.float32),
         ],
+        # The slab, its packed copy and the bf16 scratch plus 2 MiB (3 MiB
+        # compiles at 2 rows). Without a limit the call takes the default
+        # scoped VMEM, which XLA then cannot use to keep the drafter's weight
+        # prefetches live across the call.
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=n * rows * LANES * (2 + 4 + 2) + (2 << 20)
+        ),
         interpret=interpret,
     )(fscal, iscal, slab)
     return out[:, 0, 0]
