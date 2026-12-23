@@ -11,18 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Due garbage collections run at waits, on the main thread only.
+"""Due young-generation collections run at waits, on the main thread only.
 
 See `vllm_torchtpu.runner.gc_at_waits`.
 """
 
 import gc
 import threading
+from collections import deque
+from types import SimpleNamespace
 
 import pytest
 from vllm.distributed.device_communicators.shm_broadcast import SpinCondition
+from vllm.v1.executor.multiproc_executor import FutureWrapper
 
+from vllm_torchtpu import additional_config_flags
 from vllm_torchtpu.runner import gc_at_waits
+from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
 
 @pytest.fixture
@@ -79,28 +84,95 @@ def test_disabled_gc_threshold_never_collects(monkeypatch):
     assert calls == []
 
 
-def test_spin_condition_wait_collects_first(monkeypatch):
+def test_disabled_gc_never_collects(thresholds, monkeypatch):
+    calls = []
+    monkeypatch.setattr(gc_at_waits.gc, "collect", lambda g: calls.append(g))
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (10_000, 9, 0))
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        gc_at_waits.collect_due()
+    finally:
+        if was_enabled:
+            gc.enable()
+    assert calls == []
+
+
+def test_spin_condition_and_future_wrapper_wait_collect_first(monkeypatch):
     seen = []
     monkeypatch.setattr(
         SpinCondition,
         "wait",
-        lambda self, timeout_ms=None: seen.append(("wait", timeout_ms)),
+        lambda self, timeout_ms=None: seen.append(("spin_wait", timeout_ms)),
     )
-    monkeypatch.setattr(gc_at_waits, "ENABLED", True)
+    monkeypatch.setattr(
+        FutureWrapper,
+        "wait_briefly",
+        FutureWrapper.wait_briefly,
+    )
+    monkeypatch.setattr(gc_at_waits, "ENABLED", False)
     monkeypatch.setattr(gc_at_waits, "collect_due", lambda: seen.append("collect"))
-    gc_at_waits.patch_gc_at_waits()
+
+    cfg = SimpleNamespace(
+        additional_config={additional_config_flags.GC_AT_WAITS_KEY: True}
+    )
+    gc_at_waits.patch_gc_at_waits(vllm_config=cfg)
+    assert gc_at_waits.ENABLED is True
+
     SpinCondition.wait(object(), 5)
-    assert seen == ["collect", ("wait", 5)]
-    patched = SpinCondition.wait
-    gc_at_waits.patch_gc_at_waits()
-    assert SpinCondition.wait is patched
+    assert seen == ["collect", ("spin_wait", 5)]
+
+    seen.clear()
+    future = FutureWrapper(
+        futures_queue=deque(),
+        get_response=lambda: None,
+        wait_for_response=lambda pending, deadline: seen.append(
+            ("future_wait", len(pending), deadline)
+        ),
+    )
+    future.wait_briefly([1, 2], 12.5)
+    assert seen == ["collect", ("future_wait", 2, 12.5)]
+
+    patched_spin = SpinCondition.wait
+    patched_future = FutureWrapper.wait_briefly
+    gc_at_waits.patch_gc_at_waits(vllm_config=cfg)
+    assert SpinCondition.wait is patched_spin
+    assert FutureWrapper.wait_briefly is patched_future
 
 
 def test_flag_off_installs_nothing(monkeypatch):
-    before = SpinCondition.wait
+    before_spin = SpinCondition.wait
+    before_future = FutureWrapper.wait_briefly
     monkeypatch.setattr(gc_at_waits, "ENABLED", False)
-    gc_at_waits.patch_gc_at_waits()
-    assert SpinCondition.wait is before
+    gc_at_waits.patch_gc_at_waits(vllm_config=SimpleNamespace(additional_config={}))
+    assert SpinCondition.wait is before_spin
+    assert FutureWrapper.wait_briefly is before_future
+    assert gc_at_waits.ENABLED is False
+
+
+def test_additional_config_flag_validation_and_hash_ignored():
+    assert additional_config_flags.GC_AT_WAITS_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert additional_config_flags.gc_at_waits_enabled(None) is False
+    assert (
+        additional_config_flags.gc_at_waits_enabled(
+            SimpleNamespace(additional_config={})
+        )
+        is False
+    )
+    assert (
+        additional_config_flags.gc_at_waits_enabled(
+            SimpleNamespace(
+                additional_config={additional_config_flags.GC_AT_WAITS_KEY: True}
+            )
+        )
+        is True
+    )
+    with pytest.raises(ValueError, match="must be a bool"):
+        additional_config_flags.gc_at_waits_enabled(
+            SimpleNamespace(
+                additional_config={additional_config_flags.GC_AT_WAITS_KEY: "yes"}
+            )
+        )
 
 
 class _Event:
@@ -142,3 +214,27 @@ def test_copy_wait_collects_only_while_pending(monkeypatch):
         )
         state.wait()
         assert seen == expect and state.completed
+
+
+def test_worker_init_forwards_vllm_config_to_patch_registry(monkeypatch):
+    from vllm_torchtpu import model_features, patch_registry, tpu_info
+    from vllm_torchtpu.worker.tpu_worker import TPUWorker
+
+    class _Stop(Exception):
+        pass
+
+    seen = []
+    monkeypatch.setattr(model_features, "configure", lambda cfg: None)
+    monkeypatch.setattr(tpu_info, "configure_num_chips", lambda cfg: None)
+
+    def _apply(stage, **kwargs):
+        seen.append((stage, kwargs))
+        raise _Stop
+
+    monkeypatch.setattr(patch_registry, "apply", _apply)
+    cfg = SimpleNamespace(
+        additional_config={additional_config_flags.GC_AT_WAITS_KEY: True}
+    )
+    with pytest.raises(_Stop):
+        TPUWorker(cfg, local_rank=0, rank=0, distributed_init_method="")
+    assert seen == [("worker_init", {"vllm_config": cfg})]

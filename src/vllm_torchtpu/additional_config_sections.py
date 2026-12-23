@@ -87,6 +87,12 @@ FUSED_GATED_MLP_FP8_KEY = "tpu_fused_gated_mlp_fp8"
 # Read with additional_config_flags.additional_config_bool by
 # platforms/tpu_platform.py, models/gemma4/patch.py and runner/tpu_runner.py.
 FUSED_RMSNORM_FP8_KEY = "tpu_fused_rmsnorm_fp8"
+# Run due young-generation (gen-0 / gen-1) host GC passes on the main thread
+# while waiting on inter-process queues or async D2H token copies. Off by
+# default. Host-only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS. Read
+# with additional_config_flags.gc_at_waits_enabled by platforms/tpu_platform.py
+# and runner/gc_at_waits.py.
+GC_AT_WAITS_KEY = "tpu_gc_at_waits"
 # Opt-in packed MoE dispatch: gather hidden states and router logits in one
 # all-gather when both are 2-D with the same dtype, off by default: read with
 # additional_config_flags.additional_config_bool by platforms/tpu_platform.py
@@ -206,6 +212,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         EMIT_PLACEMENT_KEY,
         FUSED_GATED_MLP_FP8_KEY,
         FUSED_RMSNORM_FP8_KEY,
+        GC_AT_WAITS_KEY,
         MOE_PACKED_DISPATCH_KEY,
         MOE_REMOTE_SCATTER_KEY,
         MOE_ROUTING_COUNTS_DIR_KEY,

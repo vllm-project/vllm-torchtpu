@@ -23,6 +23,7 @@ from vllm_torchtpu.additional_config_sections import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     DENSE_SEQUENCE_PARALLEL_KEY,
     DENSE_SP_HIER_RS_KEY,
+    GC_AT_WAITS_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     ROUTING_MOE_GMM_VMEM_FRACTION_KEY,
 )
@@ -53,7 +54,6 @@ SEQUENCE_PARALLEL_VISION_ARCHITECTURES = (
 # this key goes away) once an on/off A/B at high KV usage on a host-offload
 # config shows a p90 E2EL and TPS gain. See docs/reference/env_vars.md.
 PAW_CONNECTOR_WARMTH_KEY = "paw_connector_warmth"
-
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:
@@ -133,6 +133,11 @@ def defer_kv_connector_init_enabled(vllm_config: "VllmConfig | None") -> bool:
     return additional_config_bool(
         vllm_config, DEFER_KV_CONNECTOR_INIT_KEY, default=True
     )
+
+
+def gc_at_waits_enabled(vllm_config: "VllmConfig | None") -> bool:
+    """Returns whether young-generation GC at wait boundaries is enabled."""
+    return additional_config_bool(vllm_config, GC_AT_WAITS_KEY, default=False)
 
 
 def moe_routing_counts_dir(vllm_config: "VllmConfig | None") -> str:
