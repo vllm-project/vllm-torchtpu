@@ -125,12 +125,12 @@ class WordMajorConfig(config.Config):
         words_per_subcore = int(self.sc_info.vmem_capacity_bytes // 4 * 0.9)
         # Resident scratch in 32-bit words: the row gather double-buffer, the
         # tile-group stage slots and zero tile, the generic shape's sums, and
-        # the compaction's index and weight staging.
+        # the compaction's double-buffered index and weight chunks.
         fixed = (
             2 * num_simd_lanes * self.col_chunk_size
             + (NUM_STAGE_SLOTS + 1) * TILE_GROUP_WORDS * self.col_chunk_size
             + 2 * self.col_chunk_size
-            + 2 * self.compact_in_chunk
+            + 4 * self.compact_in_chunk
         )
         # Three entry arrays (slot, source row, weight), each with a vector
         # of slack for the compaction's padding stores.

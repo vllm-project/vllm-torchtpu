@@ -84,8 +84,9 @@ class ScratchRef:
             weights_vmem=pltpu.VMEM((window,), jnp.float32),
             stage_vmem=pltpu.VMEM((wm_config.NUM_STAGE_SLOTS, *tile), jnp.uint32),
             zero_tile_vmem=pltpu.VMEM(tile, jnp.uint32),
-            in_indices_vmem=pltpu.VMEM((cfg.compact_in_chunk,), jnp.int32),
-            in_weights_vmem=pltpu.VMEM((cfg.compact_in_chunk,), jnp.float32),
+            # The compaction's input chunks, double-buffered.
+            in_indices_vmem=pltpu.VMEM((2, cfg.compact_in_chunk), jnp.int32),
+            in_weights_vmem=pltpu.VMEM((2, cfg.compact_in_chunk), jnp.float32),
             word_lists_vmem=pltpu.VMEM((6, 2 * num_simd_lanes), jnp.int32),
             acc_vmem=pltpu.VMEM((2, cfg.col_chunk_size), jnp.float32),
             desc_smem=pltpu.SMEM((num_simd_lanes,), jnp.int32),
@@ -93,9 +94,9 @@ class ScratchRef:
                 (cfg.compact_in_chunk // num_simd_lanes,), jnp.int32
             ),
             state_smem=pltpu.SMEM((16,), jnp.int32),
-            # [0]: compaction and window copies, [1]: zero tiles, [2 + slot]:
-            # tile-group stage slots.
-            sem=pltpu.SemaphoreType.DMA((2 + wm_config.NUM_STAGE_SLOTS,)),
+            # [0]: row list copies, [1]: zero tiles, [2 + slot]: tile-group
+            # stage slots, then the two compaction input buffers.
+            sem=pltpu.SemaphoreType.DMA((4 + wm_config.NUM_STAGE_SLOTS,)),
         )
 
 

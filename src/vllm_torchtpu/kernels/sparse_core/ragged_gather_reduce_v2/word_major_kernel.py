@@ -63,7 +63,8 @@ class _State:
     REGION = 7  # this subcore's offset in the row list arrays
     COL = 8  # first output column of the current column chunk
     TILE_COPIES = 9  # output tile copies started (stage and zero)
-    PENDING = 10  # [10 + slot]: that slot's copy has not been waited on
+    RESIDENT = 10  # the whole row list stayed in VMEM (no HBM round trip)
+    PENDING = 11  # [11 + slot]: that slot's copy has not been waited on
 
 
 # Word-row shapes with a specialized loop, most frequent first: (rows of the
@@ -99,7 +100,7 @@ def call_kernel_pipeline(
     zero = jnp.zeros((num_simd_lanes,), jnp.uint32)
     for r in range(_TG):
 
-        @plsc.parallel_loop(0, cfg.col_chunk_size, step=num_simd_lanes)
+        @plsc.parallel_loop(0, cfg.col_chunk_size, step=num_simd_lanes, unroll=_UNROLL)
         def _(c, r=r):
             refs.scratch.zero_tile_vmem[r, pl.ds(c, num_simd_lanes)] = zero
 
@@ -206,32 +207,33 @@ def _compact_rows(
             for copy in copies:
                 copy.wait()
 
+    def input_copies(k, slot):
+        chunk = pl.ds(first_slot + k * in_chunk, in_chunk)
+        sem = scratch.sem.at[2 + _SLOTS + slot]
+        return (
+            pltpu.make_async_copy(
+                refs.index.indices.at[chunk], scratch.in_indices_vmem.at[slot], sem
+            ),
+            pltpu.make_async_copy(
+                refs.data.topk_weights.at[chunk], scratch.in_weights_vmem.at[slot], sem
+            ),
+        )
+
+    num_chunks = pl.cdiv(end_slot - first_slot, in_chunk)
+    # Flushing to the HBM row list starts only once a round could overflow
+    # the staging; a row list that fits stays resident for the gathers.
+    flush_above = cfg.window_size - 2 * (in_chunk + num_simd_lanes)
     state[_State.STAGED] = 0
     state[_State.WRITTEN] = 0
 
-    @pl.loop(0, pl.cdiv(end_slot - first_slot, in_chunk))
-    def _(k):
+    def compact_chunk(k, slot):
         chunk_start = first_slot + k * in_chunk
-        copies = (
-            pltpu.make_async_copy(
-                refs.index.indices.at[pl.ds(chunk_start, in_chunk)],
-                scratch.in_indices_vmem,
-                scratch.sem.at[0],
-            ),
-            pltpu.make_async_copy(
-                refs.data.topk_weights.at[pl.ds(chunk_start, in_chunk)],
-                scratch.in_weights_vmem,
-                scratch.sem.at[0],
-            ),
-        )
-        for copy in copies:
-            copy.start()
-        for copy in copies:
-            copy.wait()
+        in_indices = scratch.in_indices_vmem.at[slot]
+        in_weights = scratch.in_weights_vmem.at[slot]
 
         def valid_rows(v):
             ids = chunk_start + v * num_simd_lanes + lanes
-            sources = scratch.in_indices_vmem[pl.ds(v * num_simd_lanes, num_simd_lanes)]
+            sources = in_indices[pl.ds(v * num_simd_lanes, num_simd_lanes)]
             return ids, sources, (ids < end_slot) & (sources >= 0)
 
         # Where each vector's rows go: behind the rows before it, or at the
@@ -274,30 +276,61 @@ def _compact_rows(
             plsc.store_compressed(scratch.sources_vmem.at[to], sources, mask=valid)
             plsc.store_compressed(
                 scratch.weights_vmem.at[to],
-                scratch.in_weights_vmem[pl.ds(v * num_simd_lanes, num_simd_lanes)],
+                in_weights[pl.ds(v * num_simd_lanes, num_simd_lanes)],
                 mask=valid,
             )
 
-        full = n // out_chunk
+        full = jnp.where(n > flush_above, n // out_chunk, 0)
         flush(full)
         state[_State.WRITTEN] = state[_State.WRITTEN] + full * out_chunk
         left = n - full * out_chunk
 
         # The staged rows past the copied chunks, and the padding after them,
         # move to the front.
-        @pl.loop(0, pl.cdiv(left, num_simd_lanes) + 1)
-        def _(v):
-            src = pl.ds(full * out_chunk + v * num_simd_lanes, num_simd_lanes)
-            dst = pl.ds(v * num_simd_lanes, num_simd_lanes)
-            for vmem, _ in arrays:
-                vmem[dst] = vmem[src]
+        @pl.when(full > 0)
+        def _():
+            @pl.loop(0, pl.cdiv(left, num_simd_lanes) + 1)
+            def _(v):
+                src = pl.ds(full * out_chunk + v * num_simd_lanes, num_simd_lanes)
+                dst = pl.ds(v * num_simd_lanes, num_simd_lanes)
+                for vmem, _ in arrays:
+                    vmem[dst] = vmem[src]
 
         state[_State.STAGED] = left
+
+    @pl.when(num_chunks > 0)
+    def _():
+        for copy in input_copies(0, 0):
+            copy.start()
+
+    # Input chunks are double-buffered; the loop runs them in pairs so each
+    # buffer slot is static.
+    @pl.loop(0, pl.cdiv(num_chunks, 2))
+    def _(pair):
+        for slot in range(2):
+            k = 2 * pair + slot
+
+            @pl.when(k < num_chunks)
+            def _(k=k, slot=slot):
+                @pl.when(k + 1 < num_chunks)
+                def _():
+                    for copy in input_copies(k + 1, 1 - slot):
+                        copy.start()
+
+                for copy in input_copies(k, slot):
+                    copy.wait()
+                compact_chunk(k, slot)
 
     n = state[_State.STAGED]
     pad_at(n)
     n = config.align_to(n, num_simd_lanes)
-    flush(pl.cdiv(n, out_chunk))
+    resident = state[_State.WRITTEN] == 0
+    state[_State.RESIDENT] = resident.astype(jnp.int32)
+
+    @pl.when(jnp.logical_not(resident))
+    def _():
+        flush(pl.cdiv(n, out_chunk))
+
     return state[_State.WRITTEN] + n
 
 
@@ -431,10 +464,13 @@ def _run_window(
             (scratch.weights_vmem, refs.data.row_weights),
         )
     ]
-    for copy in copies:
-        copy.start()
-    for copy in copies:
-        copy.wait()
+
+    @pl.when(state[_State.RESIDENT] == 0)
+    def _():
+        for copy in copies:
+            copy.start()
+        for copy in copies:
+            copy.wait()
 
     entries = jnp.minimum(cfg.window_size, num_entries - w * cfg.window_size)
     col_block = state[_State.COL] // cfg.col_chunk_size
@@ -632,6 +668,8 @@ def _reduce_word(
             cols = pl.ds(c, num_simd_lanes)
             store(cols, acc[0, cols], acc[1, cols])
 
+    # One shape test per word row in the common case: nested conds, most
+    # frequent shape outermost, ran 1-3% faster than a chain of pl.when.
     dispatch = generic
     for ne, no in reversed(_SHAPES):
         dispatch = functools.partial(
