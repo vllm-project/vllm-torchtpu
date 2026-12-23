@@ -135,6 +135,7 @@
           "kind": { "const": "perf" },
           "suite": { "const": "bench_serve" },
           "params": {
+            "required": ["isl_osl", "concurrency", "random_range_ratio"],
             "propertyNames": {
               "enum": [
                 "isl_osl",

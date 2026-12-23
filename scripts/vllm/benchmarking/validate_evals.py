@@ -16,16 +16,18 @@
 
 Enforces the evaluation contract declared in `.eval-contract.yaml`:
 - Loads YAML safely with a 64 KiB cap and rejects anchors and aliases.
-- Validates `loads/*.yaml`, `evals/*.yaml`, and `gate_result.json` against the
-  JSON Schemas under `schema/`.
-- Enforces a single source of truth: every referenced engine exists under
-  `configs/<id>.sh`, every referenced load and golden file exists, and every
-  golden's `_meta` block matches the manifest and the load's parameters.
+- Validates `engines/*.yaml`, `loads/*.yaml`, `evals/*.yaml`, and
+  `gate_result.json` against the JSON Schemas under `schema/`.
+- Enforces a single source of truth: every referenced engine exists as either
+  `engines/<id>.yaml` or legacy `configs/<id>.sh` (never both), every
+  referenced load and golden file exists, and every golden's `_meta` block
+  matches the manifest and the load's parameters.
 - Rejects cloud-storage and internal-only URI literals inside public manifests.
 
 Usage:
     validate_evals.py [--repo-root <dir>] [--require-jsonschema]
     validate_evals.py resolve --eval <eval_id_or_path> [--repo-root <dir>]
+    validate_evals.py render-engine --engine <id> [--eval <eval_id_or_path>]
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import baseline_policy  # noqa: E402
+import engine_config  # noqa: E402
 from check_baseline_updates import BASELINE_SUFFIX  # noqa: E402
 
 try:
@@ -68,15 +71,17 @@ def _load_runner_rules_from_schema(
     frozenset[str],
     dict[str, frozenset[str]],
     dict[str, frozenset[str]],
+    dict[str, frozenset[str]],
     dict[str, str],
 ]:
-    """Derive load kinds, runners, fixed suites, and allowed params from schema."""
+    """Derive load kinds, runners, fixed suites, and param rules from schema."""
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     props = schema["properties"]
     valid_kinds = frozenset(props["kind"]["enum"])
     valid_runners = frozenset(props["runner"]["enum"])
     kind_to_runners_mut: dict[str, set[str]] = {kind: set() for kind in valid_kinds}
     runner_allowed_params: dict[str, frozenset[str]] = {}
+    runner_required_params: dict[str, frozenset[str]] = {}
     runner_fixed_suite: dict[str, str] = {}
 
     for clause in schema.get("allOf", []):
@@ -84,9 +89,11 @@ def _load_runner_rules_from_schema(
         then_props = clause["then"]["properties"]
         kind = then_props["kind"]["const"]
         kind_to_runners_mut.setdefault(kind, set()).add(runner)
+        params_schema = then_props["params"]
         runner_allowed_params[runner] = frozenset(
-            then_props["params"]["propertyNames"]["enum"]
+            params_schema["propertyNames"]["enum"]
         )
+        runner_required_params[runner] = frozenset(params_schema.get("required", ()))
         suite_spec = then_props.get("suite")
         if isinstance(suite_spec, dict) and "const" in suite_spec:
             runner_fixed_suite[runner] = suite_spec["const"]
@@ -104,6 +111,7 @@ def _load_runner_rules_from_schema(
         valid_runners,
         kind_to_runners,
         runner_allowed_params,
+        runner_required_params,
         runner_fixed_suite,
     )
 
@@ -113,6 +121,7 @@ def _load_runner_rules_from_schema(
     VALID_RUNNERS,
     KIND_TO_RUNNERS,
     RUNNER_ALLOWED_PARAMS,
+    RUNNER_REQUIRED_PARAMS,
     RUNNER_FIXED_SUITE,
 ) = _load_runner_rules_from_schema(_DEFAULT_LOAD_SCHEMA_PATH)
 ACCURACY_RUNNERS = KIND_TO_RUNNERS["accuracy"]
@@ -140,7 +149,7 @@ VALID_CHECK_STATUSES = frozenset(
 VALID_METRIC_STATUSES = frozenset({"PASS", "FAIL", "SKIP"})
 VALID_DIRECTIONS = frozenset({"higher_is_better", "lower_is_better"})
 
-# Substrings forbidden inside public eval and load manifests so repository
+# Substrings forbidden inside public engine, eval, and load manifests so repository
 # manifests stay free of bucket URIs, container registries, and internal
 # hostnames.
 FORBIDDEN_MANIFEST_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -206,6 +215,7 @@ class ContractPaths:
     manifest_root: Path
     evals_dir: Path
     loads_dir: Path
+    engines_dir: Path
     legacy_configs_dir: Path
     baselines_dir: Path
     schemas_dir: Path
@@ -359,6 +369,7 @@ def load_contract(repo_root: Path | None = None) -> ContractPaths:
         "manifest_root": "scripts/vllm/benchmarking",
         "evals_dir": "scripts/vllm/benchmarking/evals",
         "loads_dir": "scripts/vllm/benchmarking/loads",
+        "engines_dir": "scripts/vllm/benchmarking/engines",
         "legacy_configs_dir": "scripts/vllm/benchmarking/configs",
         "baselines_dir": "scripts/vllm/benchmarking/baselines",
         "schemas_dir": "scripts/vllm/benchmarking/schema",
@@ -394,6 +405,9 @@ def load_contract(repo_root: Path | None = None) -> ContractPaths:
         ),
         evals_dir=_safe_rel_path(root, str(merged["evals_dir"]), label="evals_dir"),
         loads_dir=_safe_rel_path(root, str(merged["loads_dir"]), label="loads_dir"),
+        engines_dir=_safe_rel_path(
+            root, str(merged["engines_dir"]), label="engines_dir"
+        ),
         legacy_configs_dir=_safe_rel_path(
             root, str(merged["legacy_configs_dir"]), label="legacy_configs_dir"
         ),
@@ -489,6 +503,11 @@ def _validate_load_builtin(data: dict[str, Any], path: Path) -> None:
         raise ValueError(
             f"{path}: param(s) {', '.join(unsupported_params)} not supported for "
             f"runner {runner!r} (allowed: {', '.join(sorted(allowed_params))})"
+        )
+    missing_params = sorted(RUNNER_REQUIRED_PARAMS[runner] - set(params))
+    if missing_params:
+        raise ValueError(
+            f"{path}: runner {runner!r} requires param(s) {', '.join(missing_params)}"
         )
     if runner == "lm_eval" and "task" in params and params["task"] != suite:
         raise ValueError(
@@ -746,6 +765,68 @@ def resolve_eval_path(eval_ref: str, contract: ContractPaths) -> Path:
     )
 
 
+def _require_engine(contract: ContractPaths, engine: str, *, label: str) -> None:
+    """Raise unless `engine` has exactly one definition, YAML or legacy shell."""
+    yaml_path = contract.engines_dir / f"{engine}.yaml"
+    legacy_path = contract.legacy_configs_dir / f"{engine}.sh"
+    if yaml_path.is_file() and legacy_path.is_file():
+        raise ValueError(
+            f"{label}: engine {engine!r} is defined by both {yaml_path} and "
+            f"{legacy_path}; delete the .sh file"
+        )
+    if not yaml_path.is_file() and not legacy_path.is_file():
+        raise ValueError(
+            f"{label}: engine {engine!r} not found in {contract.engines_dir} or "
+            f"{contract.legacy_configs_dir}"
+        )
+
+
+def render_engine(
+    engine_id: str,
+    *,
+    eval_ref: str | None = None,
+    serve_only: bool = False,
+    repo_root: Path | None = None,
+) -> str:
+    """Render a YAML engine as the assignments a `configs/<id>.sh` makes.
+
+    When `serve_only` is True, renders only the engine's serving settings
+    without reading any evaluation manifest. Otherwise, the workload comes from
+    `eval_ref` (`for_eval=True`), or by default from the evaluation named after
+    the engine (`for_eval=False`, for `--config`).
+    """
+    if serve_only and eval_ref is not None:
+        raise ValueError("render-engine: --serve-only cannot be combined with --eval")
+    contract = load_contract(repo_root)
+    engine_path = contract.engines_dir / f"{engine_id}.yaml"
+    _require_engine(contract, engine_id, label="render-engine")
+    engine = engine_config.parse_engine(
+        load_yaml_mapping(engine_path),
+        engine_path,
+        contract.schemas_dir / "engine.schema.json",
+    )
+    if serve_only:
+        return engine_config.render_shell(engine)
+    manifest = load_eval_manifest(
+        resolve_eval_path(eval_ref or engine_id, contract),
+        schemas_dir=contract.schemas_dir,
+    )
+    checks = [
+        (
+            check,
+            load_load_spec(
+                contract.loads_dir / f"{check.load}.yaml",
+                schemas_dir=contract.schemas_dir,
+            ),
+        )
+        for check in manifest.checks
+        if check.gate != "off"
+    ]
+    return engine_config.render_shell(
+        engine, manifest, checks, for_eval=eval_ref is not None
+    )
+
+
 def resolve_eval_manifest(
     eval_ref: str,
     *,
@@ -760,12 +841,7 @@ def resolve_eval_manifest(
         schemas_dir=contract.schemas_dir,
         require_jsonschema=require_jsonschema,
     )
-    legacy_engine = contract.legacy_configs_dir / f"{manifest.engine}.sh"
-    if not legacy_engine.is_file():
-        raise ValueError(
-            f"{manifest_path}: engine {manifest.engine!r} not found in "
-            f"{contract.legacy_configs_dir}"
-        )
+    _require_engine(contract, manifest.engine, label=str(manifest_path))
 
     eval_suites: list[str] = []
     perf_suites: list[str] = []
@@ -816,6 +892,17 @@ def resolve_eval_manifest(
     }
 
 
+def _golden_name_for_config(manifest: EvalManifest, load_spec: LoadSpec) -> str | None:
+    """The golden `--config` compares this load with, under `baselines_dir`."""
+    if load_spec.runner == "json_schema":
+        return "eval/json_schema.pass_rule.baseline.json"
+    if load_spec.kind == "accuracy":
+        return f"eval/{manifest.engine}.{load_spec.suite}{BASELINE_SUFFIX}"
+    if load_spec.runner == "bench_serve" and manifest.accelerator is not None:
+        return f"perf/{manifest.accelerator}/{manifest.engine}{BASELINE_SUFFIX}"
+    return None
+
+
 def _display_rel_path(path: Path, repo_root: Path) -> str:
     """Format `path` relative to `repo_root` so host paths never leak."""
     try:
@@ -825,7 +912,7 @@ def _display_rel_path(path: Path, repo_root: Path) -> str:
 
 
 def resolve_golden_path(
-    contract: ContractPaths, manifest: EvalManifest, golden: str
+    contract: ContractPaths, manifest: EvalManifest, load_spec: LoadSpec, golden: str
 ) -> Path:
     """Resolve a manifest's golden path, which the freeze check must also see."""
     manifest_label = _display_rel_path(manifest.path, contract.repo_root)
@@ -841,6 +928,15 @@ def resolve_golden_path(
         raise ValueError(
             f"{manifest_label}: golden {golden!r} must end in {BASELINE_SUFFIX}"
         )
+    # `--config <engine>` runs the default evaluation but finds its goldens by
+    # name, so another name would gate the two entry points differently.
+    if manifest.eval_id == manifest.engine:
+        expected = _golden_name_for_config(manifest, load_spec)
+        if expected and golden_path != contract.baselines_dir / expected:
+            raise ValueError(
+                f"{manifest_label}: the default evaluation must name golden "
+                f"{expected!r}, which --config uses, got {golden!r}"
+            )
     return golden_path
 
 
@@ -932,6 +1028,14 @@ def validate_repo(
             except ValueError as exc:
                 errors.append(str(exc))
 
+    # Rendering checks the engine, its default evaluation, and that no legacy
+    # configs/<id>.sh remains, which is what `--config <id>` needs at run time.
+    for path in sorted(contract.engines_dir.glob("*.yaml")):
+        try:
+            render_engine(path.stem, repo_root=contract.repo_root)
+        except ValueError as exc:
+            errors.append(str(exc))
+
     if contract.evals_dir.is_dir():
         for path in sorted(contract.evals_dir.glob("*.yaml")):
             try:
@@ -944,11 +1048,10 @@ def validate_repo(
                 errors.append(str(exc))
                 continue
 
-            if not (contract.legacy_configs_dir / f"{manifest.engine}.sh").is_file():
-                errors.append(
-                    f"{path}: engine {manifest.engine!r} not found in "
-                    f"{contract.legacy_configs_dir}"
-                )
+            try:
+                _require_engine(contract, manifest.engine, label=str(path))
+            except ValueError as exc:
+                errors.append(str(exc))
 
             active_suites: set[str] = set()
             has_active_perf = False
@@ -987,7 +1090,7 @@ def validate_repo(
                 if check.golden is not None:
                     try:
                         golden_path = resolve_golden_path(
-                            contract, manifest, check.golden
+                            contract, manifest, loads[check.load], check.golden
                         )
                         if not golden_path.is_file():
                             raise ValueError(
@@ -1002,6 +1105,27 @@ def validate_repo(
                     f"{path}: manifest with active perf check(s) must specify "
                     "'accelerator'"
                 )
+
+            if (
+                manifest.eval_id != manifest.engine
+                and (contract.engines_dir / f"{manifest.engine}.yaml").is_file()
+                and not (
+                    contract.legacy_configs_dir / f"{manifest.engine}.sh"
+                ).is_file()
+                and all(
+                    check.load in loads
+                    for check in manifest.checks
+                    if check.gate != "off"
+                )
+            ):
+                try:
+                    render_engine(
+                        manifest.engine,
+                        eval_ref=manifest.eval_id,
+                        repo_root=contract.repo_root,
+                    )
+                except ValueError as exc:
+                    errors.append(str(exc))
 
     return errors
 
@@ -1021,6 +1145,18 @@ def main(argv: list[str] | None = None) -> int:
     resolve_p.add_argument("--repo-root", type=Path, default=None)
     resolve_p.add_argument("--require-jsonschema", action="store_true")
 
+    render_p = subparsers.add_parser(
+        "render-engine", help="Print a YAML engine as shell assignments."
+    )
+    render_p.add_argument("--engine", required=True)
+    render_p.add_argument("--eval", dest="eval_ref", default=None)
+    render_p.add_argument(
+        "--serve-only",
+        action="store_true",
+        help="Render only engine serving settings without reading an eval manifest.",
+    )
+    render_p.add_argument("--repo-root", type=Path, default=None)
+
     subparsers.add_parser(
         "detect-chip",
         help="Detect normalized host TPU chip (prints TPU_CHIP=<chip> if found).",
@@ -1038,6 +1174,19 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if chip is not None:
             print(f"TPU_CHIP={chip}")
+        return 0
+    if args.command == "render-engine":
+        try:
+            rendered = render_engine(
+                args.engine,
+                eval_ref=args.eval_ref,
+                serve_only=args.serve_only,
+                repo_root=args.repo_root,
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(rendered, end="")
         return 0
     if args.command == "resolve":
         try:

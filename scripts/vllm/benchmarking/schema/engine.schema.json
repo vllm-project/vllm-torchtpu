@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vllm-project.github.io/vllm-torchtpu/schemas/engine.schema.json",
+  "title": "Evaluation Engine Specification",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "hf_id", "topology", "serving"],
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1, "maximum": 1 },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+    "hf_id": { "type": "string", "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" },
+    "description": { "type": "string" },
+    "topology": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tensor_parallel_size",
+        "data_parallel_size",
+        "enable_expert_parallel"
+      ],
+      "properties": {
+        "tensor_parallel_size": { "type": "integer", "minimum": 1 },
+        "data_parallel_size": { "type": "integer", "minimum": 1 },
+        "enable_expert_parallel": { "type": "boolean" }
+      }
+    },
+    "serving": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "quantization": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
+        "max_num_seqs": { "type": "integer", "minimum": 1 },
+        "gpu_memory_utilization": { "type": "number", "minimum": 0.01, "maximum": 1 },
+        "args": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[!-)+->@-Z^-~]+$" }
+        }
+      }
+    },
+    "env": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "value"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
+          "value": { "type": "string" }
+        }
+      }
+    },
+    "client": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mmlu_pro_disable_multiturn_args": { "type": "boolean" }
+      }
+    }
+  }
+}

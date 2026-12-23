@@ -988,7 +988,7 @@ def evaluate_eval_manifest(
         if check.golden is not None:
             try:
                 golden_file = validate_evals.resolve_golden_path(
-                    contract, manifest, check.golden
+                    contract, manifest, load_spec, check.golden
                 )
             except ValueError as exc:
                 return _build_error_gate_result(
