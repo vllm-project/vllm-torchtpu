@@ -626,6 +626,33 @@ def _random_rejection_sample_with_segment(
         recovered_token_ids,
     )
 
+    return assemble_rejection_output(
+        draft_token_ids=draft_token_ids,
+        accepted=accepted,
+        recovered_token_ids=recovered_token_ids,
+        num_draft_tokens=num_draft_tokens,
+        bonus_token_ids=bonus_token_ids,
+        segment_ids=segment_ids,
+        group_indices=group_indices,
+        max_draft_tokens=max_draft_tokens,
+    )
+
+
+def assemble_rejection_output(
+    draft_token_ids: torch.Tensor,
+    accepted: torch.Tensor,
+    recovered_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+) -> torch.Tensor:
+    """Reduces per-token accept/reject decisions into ``[batch_size, k + 1]``."""
+    total_tokens = draft_token_ids.shape[0]
+    batch_size = num_draft_tokens.shape[0]
+    device = draft_token_ids.device
+
     batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
     match_mask = segment_ids.unsqueeze(0) == batch_indices
     # Only declared draft slots may participate in rejection sampling.

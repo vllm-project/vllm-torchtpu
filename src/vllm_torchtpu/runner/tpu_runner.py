@@ -6062,7 +6062,6 @@ class TPUModelRunner(GPUModelRunner):
             assert (
                 not top_tokens
                 and grammar_output is None
-                and not is_spec_step
                 and not min_toks
                 and not rep_pen
                 and not processors
@@ -6392,14 +6391,17 @@ class TPUModelRunner(GPUModelRunner):
         )
         dist_modes = state.distributed_sampling_modes or [None] * len(state.logits_list)
         has_distributed_sampling = any(mode is not None for mode in dist_modes)
+        dist_logprobs_ok = not needs_logprobs or (
+            max_num_logprobs in (0, 1) and logprob_plan.width == 0
+        )
         assert not has_distributed_sampling or (
             grammar_output is None
-            and not needs_logprobs
+            and dist_logprobs_ok
             and not min_toks
             and not rep_pen
         ), (
-            "distributed_sampling chosen with grammar, logprobs, a request below "
-            "min_tokens, or repetition_penalty"
+            "distributed_sampling chosen with grammar, unsupported logprobs, "
+            "a request below min_tokens, or repetition_penalty"
         )
 
         # Per-chunk bucketed (padded) tensors plus their real (unpadded)
@@ -6476,9 +6478,6 @@ class TPUModelRunner(GPUModelRunner):
         if self.is_pooling_model:
             self._update_num_xla_graphs("pooling_step")
         elif is_spec_step:
-            assert not has_distributed_sampling, (
-                "distributed_sampling chosen on a speculative verify step"
-            )
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
             draft_chunks = (
@@ -6486,13 +6485,22 @@ class TPUModelRunner(GPUModelRunner):
                 if len(state.draft_chunks) == len(state.logits_list)
                 else [None] * len(state.logits_list)
             )
-            for logits, num_reqs, md, mamba_indices, boundary_plan, draft_chunk in zip(
+            for (
+                logits,
+                num_reqs,
+                md,
+                mamba_indices,
+                boundary_plan,
+                draft_chunk,
+                dist_mode,
+            ) in zip(
                 state.logits_list,
                 state.num_reqs_list,
                 state.spec_decode_metadata_list,
                 mamba_idx_list,
                 boundary_plans,
                 draft_chunks,
+                dist_modes,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
@@ -6502,20 +6510,38 @@ class TPUModelRunner(GPUModelRunner):
                         if tb_chunk is not None:
                             spec_processors.append(tb_chunk)
                     with self._stage_timing.stage("sample"):
-                        next_tokens = self._sample_spec_verify_chunk(
-                            logits,
-                            md,
-                            grammar_output,
-                            scheduler_output,
-                            cur_start_idx,
-                            cur_end_idx,
-                            all_greedy,
-                            sampling_generator,
-                            state.top_tokens,
-                            min_toks,
-                            spec_processors,
-                            (mamba_indices, num_reqs, draft_chunk),
-                        )
+                        if dist_mode is not None:
+                            assert (
+                                not state.top_tokens
+                                and grammar_output is None
+                                and dist_logprobs_ok
+                                and not min_toks
+                                and not rep_pen
+                                and not spec_processors
+                            )
+                            next_tokens = self._sample_spec_verify_distributed(
+                                logits,
+                                md,
+                                dist_mode,
+                                cur_start_idx,
+                                cur_end_idx,
+                                sampling_generator,
+                            )
+                        else:
+                            next_tokens = self._sample_spec_verify_chunk(
+                                logits,
+                                md,
+                                grammar_output,
+                                scheduler_output,
+                                cur_start_idx,
+                                cur_end_idx,
+                                all_greedy,
+                                sampling_generator,
+                                state.top_tokens,
+                                min_toks,
+                                spec_processors,
+                                (mamba_indices, num_reqs, draft_chunk),
+                            )
                     owned_offsets = None
                     if isinstance(next_tokens, tuple):
                         # The model's verify also wrote the read offsets.
@@ -6542,18 +6568,26 @@ class TPUModelRunner(GPUModelRunner):
                         verify_row_starts = np.concatenate(
                             ([0], np.cumsum(md.draft_lengths_cpu + 1)[:-1])
                         )
+                        if dist_mode is not None:
+                            lp_tensors = self.gather_distributed_logprobs(
+                                logits,
+                                row_tokens,
+                                include_top1=(max_num_logprobs == 1),
+                            )
+                        else:
+                            lp_tensors = token_id_logprobs.gather_chunk_logprobs(
+                                self,
+                                logits,
+                                row_tokens,
+                                cur_start_idx=cur_start_idx,
+                                num_reqs=num_reqs,
+                                plan=logprob_plan,
+                                row_starts=verify_row_starts,
+                                row_counts=md.draft_lengths_cpu + 1,
+                            )
                         logprobs_chunks.append(
                             LogprobsChunk(
-                                tensors=token_id_logprobs.gather_chunk_logprobs(
-                                    self,
-                                    logits,
-                                    row_tokens,
-                                    cur_start_idx=cur_start_idx,
-                                    num_reqs=num_reqs,
-                                    plan=logprob_plan,
-                                    row_starts=verify_row_starts,
-                                    row_counts=md.draft_lengths_cpu + 1,
-                                ),
+                                tensors=lp_tensors,
                                 row_starts=verify_row_starts,
                             )
                         )
@@ -6563,6 +6597,7 @@ class TPUModelRunner(GPUModelRunner):
                         cur_start_idx=cur_start_idx,
                         cur_end_idx=cur_end_idx,
                         top_tokens=state.top_tokens,
+                        distributed_mode=dist_mode,
                         all_greedy=all_greedy,
                         sampling_generator=sampling_generator,
                         grammar_output=grammar_output,
@@ -6593,16 +6628,24 @@ class TPUModelRunner(GPUModelRunner):
                     combined_selected_tokens_real_lens.append(num_reqs)
                     next_tokens_per_chunk.append(padded)
                     if needs_logprobs:
+                        if dist_mode is not None:
+                            lp_tensors = self.gather_distributed_logprobs(
+                                logprob_logits,
+                                selected,
+                                include_top1=(max_num_logprobs == 1),
+                            )
+                        else:
+                            lp_tensors = token_id_logprobs.gather_chunk_logprobs(
+                                self,
+                                logprob_logits,
+                                selected,
+                                cur_start_idx=cur_start_idx,
+                                num_reqs=num_reqs,
+                                plan=logprob_plan,
+                            )
                         logprobs_chunks.append(
                             LogprobsChunk(
-                                tensors=token_id_logprobs.gather_chunk_logprobs(
-                                    self,
-                                    logprob_logits,
-                                    selected,
-                                    cur_start_idx=cur_start_idx,
-                                    num_reqs=num_reqs,
-                                    plan=logprob_plan,
-                                ),
+                                tensors=lp_tensors,
                                 row_starts=np.arange(num_reqs),
                             )
                         )
@@ -6647,16 +6690,24 @@ class TPUModelRunner(GPUModelRunner):
                 # due to recompilations outside torch.compiled code, so just make
                 # sure `sample_from_logits` does not modify the logits in-place.
                 if needs_logprobs:
+                    if dist_mode is not None:
+                        lp_tensors = self.gather_distributed_logprobs(
+                            logprob_logits,
+                            selected_token_ids,
+                            include_top1=(max_num_logprobs == 1),
+                        )
+                    else:
+                        lp_tensors = token_id_logprobs.gather_chunk_logprobs(
+                            self,
+                            logprob_logits,
+                            selected_token_ids,
+                            cur_start_idx=cur_start_idx,
+                            num_reqs=num_reqs,
+                            plan=logprob_plan,
+                        )
                     logprobs_chunks.append(
                         LogprobsChunk(
-                            tensors=token_id_logprobs.gather_chunk_logprobs(
-                                self,
-                                logprob_logits,
-                                selected_token_ids,
-                                cur_start_idx=cur_start_idx,
-                                num_reqs=num_reqs,
-                                plan=logprob_plan,
-                            ),
+                            tensors=lp_tensors,
                             row_starts=np.arange(num_reqs),
                         )
                     )
@@ -6695,12 +6746,19 @@ class TPUModelRunner(GPUModelRunner):
         next_tokens_tpu = None
         copy_state = None
         if combined_selected_tokens:
+            logprobs_max_cols = logprob_plan.max_cols
+            if (
+                has_distributed_sampling
+                and max_num_logprobs in (0, 1)
+                and logprobs_max_cols is None
+            ):
+                logprobs_max_cols = 1 + max_num_logprobs
             with self._stage_timing.stage("sampled_token_d2h"):
                 copy_state = AsyncTPUCopyState.from_device_chunks(
                     combined_selected_tokens,
                     combined_selected_tokens_real_lens,
                     logprobs=logprobs_chunks,
-                    logprobs_max_cols=logprob_plan.max_cols,
+                    logprobs_max_cols=logprobs_max_cols,
                 )
         routed_experts_output = None
         if self._routed_experts is not None:
@@ -8304,6 +8362,11 @@ class TPUModelRunner(GPUModelRunner):
             self.pcp_manager is None
             or not self.pcp_manager.uses_selected_logits_hidden_states
         ):
+            verify_lens = (
+                self._verify_logits_paddings()
+                if getattr(self, "_is_async_drafter", False)
+                else []
+            )
             with self._precompile_timed("select_sample_hidden_states"):
                 for num_tokens in self.num_tokens_paddings:
                     dummy_hidden = torch.zeros(
@@ -8311,14 +8374,24 @@ class TPUModelRunner(GPUModelRunner):
                         dtype=self._hidden_states_dtype,
                         device=self.device,
                     )
+                    warmed_lens: set[int] = set()
                     for num_reqs in self.num_reqs_paddings:
                         indices = torch.zeros(
                             num_reqs, dtype=torch.int32, device=self.device
                         )
                         out = self.select_sample_hidden_states(dummy_hidden, indices)
                         synchronize_tensors(out)
+                        warmed_lens.add(num_reqs)
                         if num_reqs >= min(num_tokens, self.max_num_reqs):
                             break
+                    for vlen in verify_lens:
+                        if vlen > num_tokens or vlen in warmed_lens:
+                            continue
+                        indices = torch.zeros(
+                            vlen, dtype=torch.int32, device=self.device
+                        )
+                        out = self.select_sample_hidden_states(dummy_hidden, indices)
+                        synchronize_tensors(out)
         tp_size, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(
             self._distributed_sampling_owner
         )
@@ -8378,7 +8451,143 @@ class TPUModelRunner(GPUModelRunner):
                     dummy_top_k, out_topk, out_pure
                 )
                 synchronize_tensors(out_mix)
+                dummy_toks = torch.zeros(
+                    (num_reqs, 1), dtype=torch.int32, device=self.device
+                )
+                lp_s = self.gather_distributed_logprobs_sampled(
+                    dummy_hidden, dummy_toks
+                )
+                synchronize_tensors(lp_s.logprobs)
+                lp_t1 = self.gather_distributed_logprobs_top1(dummy_hidden, dummy_toks)
+                synchronize_tensors(lp_t1.logprobs)
                 logger.info("  -- num_seqs: %d", num_reqs)
+
+        if (
+            getattr(self, "_is_async_drafter", False)
+            and sampling_drafter(getattr(self, "drafter", None)) is None
+            and not model_hooks(self).skip_verify_precompile(self)
+        ):
+            assert self.speculative_config is not None
+            assert self.rejection_sampler is not None
+            k = self.speculative_config.num_speculative_tokens
+            # Iterate unrotated: verify graphs contain TP all-gathers, so every
+            # TP rank must warm buckets in identical order.
+            with self._precompile_timed("distributed_spec_verify"):
+                warmed_lp_lens: set[int] = set(self.num_reqs_paddings)
+                for num_tokens, num_reqs in self._spec_verify_warm_pairs():
+                    dummy_hidden = torch.zeros(
+                        (num_tokens, hsize),
+                        dtype=self._hidden_states_dtype,
+                        device=self.device,
+                    )
+                    if num_tokens not in warmed_lp_lens:
+                        dummy_toks = torch.zeros(
+                            (num_tokens,), dtype=torch.int32, device=self.device
+                        )
+                        lp_s = self.gather_distributed_logprobs_sampled(
+                            dummy_hidden, dummy_toks
+                        )
+                        synchronize_tensors(lp_s.logprobs)
+                        lp_t1 = self.gather_distributed_logprobs_top1(
+                            dummy_hidden, dummy_toks
+                        )
+                        synchronize_tensors(lp_t1.logprobs)
+                        warmed_lp_lens.add(num_tokens)
+                    draft_token_ids = torch.zeros(
+                        num_tokens, dtype=torch.int32, device=self.device
+                    )
+                    target_logits_indices = torch.zeros(
+                        num_tokens, dtype=torch.int32, device=self.device
+                    )
+                    segment_ids = torch.zeros(
+                        num_tokens, dtype=torch.int64, device=self.device
+                    )
+                    group_indices = torch.zeros(
+                        num_tokens, dtype=torch.int32, device=self.device
+                    )
+                    draft_lengths = torch.zeros(
+                        num_reqs, dtype=torch.int32, device=self.device
+                    )
+                    bonus_logits_indices = torch.zeros(
+                        num_reqs, dtype=torch.int32, device=self.device
+                    )
+                    bonus_temps = torch.ones(
+                        (num_reqs, 1), dtype=torch.float32, device=self.device
+                    )
+                    bonus_top_k = torch.full(
+                        (num_reqs, 1), 64, dtype=torch.int32, device=self.device
+                    )
+                    bonus_top_p = torch.full(
+                        (num_reqs, 1), 0.95, dtype=torch.float32, device=self.device
+                    )
+                    accept_u = torch.rand(
+                        (num_tokens,), dtype=torch.float32, device=self.device
+                    )
+                    bonus_u_pure = torch.rand(
+                        (num_reqs, pure_temp_width),
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                    rec_u_pure = torch.rand(
+                        (num_tokens, pure_temp_width),
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                    out_pure = self.verify_distributed_pure_temp(
+                        dummy_hidden,
+                        bonus_logits_indices,
+                        target_logits_indices,
+                        draft_token_ids,
+                        draft_lengths,
+                        segment_ids,
+                        group_indices,
+                        k,
+                        bonus_temps,
+                        accept_u,
+                        bonus_u_pure,
+                        rec_u_pure,
+                        self.rejection_sampler.synthetic_conditional_rates,
+                        self.rejection_sampler.synthetic_mode,
+                    )
+                    synchronize_tensors(out_pure)
+                    bonus_u_topk = torch.rand(
+                        (num_reqs, topk_topp_width),
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                    rec_u_topk = torch.rand(
+                        (num_tokens, topk_topp_width),
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                    out_topk = self.verify_distributed_topk_topp(
+                        dummy_hidden,
+                        bonus_logits_indices,
+                        target_logits_indices,
+                        draft_token_ids,
+                        draft_lengths,
+                        segment_ids,
+                        group_indices,
+                        k,
+                        bonus_temps,
+                        bonus_top_k,
+                        bonus_top_p,
+                        accept_u,
+                        bonus_u_topk,
+                        rec_u_topk,
+                        self.rejection_sampler.synthetic_conditional_rates,
+                        self.rejection_sampler.synthetic_mode,
+                    )
+                    synchronize_tensors(out_topk)
+                    out_mix = self.select_mixed_distributed_tokens(
+                        bonus_top_k, out_topk, out_pure
+                    )
+                    synchronize_tensors(out_mix)
+                    logger.info(
+                        "  -- spec verify padded_logits_length: %d, num_seqs: %d",
+                        num_tokens,
+                        num_reqs,
+                    )
 
     def _precompile_structured_decoding(self) -> None:
         with self._precompile_timed("structured_decoding"):
@@ -10997,6 +11206,11 @@ class TPUModelRunner(GPUModelRunner):
         return self.model.compute_logits(hidden_states)
 
     def _distributed_sampling_step_eligible(self) -> bool:
+        if getattr(self, "_is_async_drafter", False) and (
+            sampling_drafter(getattr(self, "drafter", None)) is not None
+            or model_hooks(self).skip_verify_precompile(self)
+        ):
+            return False
         return (
             self._distributed_sampling_owner is not None
             and distributed_sampling.step_eligible(self.input_batch, self.requests)
@@ -11121,6 +11335,260 @@ class TPUModelRunner(GPUModelRunner):
             sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
         )
         return self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
+
+    @tpu_compile
+    def gather_distributed_logprobs_sampled(
+        self, hidden_states: torch.Tensor, sampled_tokens: torch.Tensor
+    ) -> LogprobsTensors:
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.gather_logprobs_distributed(
+            self._distributed_sampling_owner,
+            hidden_states,
+            sampled_tokens,
+            include_top1=False,
+        )
+
+    @tpu_compile
+    def gather_distributed_logprobs_top1(
+        self, hidden_states: torch.Tensor, sampled_tokens: torch.Tensor
+    ) -> LogprobsTensors:
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.gather_logprobs_distributed(
+            self._distributed_sampling_owner,
+            hidden_states,
+            sampled_tokens,
+            include_top1=True,
+        )
+
+    def gather_distributed_logprobs(
+        self,
+        hidden_states: torch.Tensor,
+        sampled_tokens: torch.Tensor,
+        *,
+        include_top1: bool = False,
+    ) -> LogprobsTensors:
+        if include_top1:
+            return self.gather_distributed_logprobs_top1(hidden_states, sampled_tokens)
+        return self.gather_distributed_logprobs_sampled(hidden_states, sampled_tokens)
+
+    @tpu_compile
+    def verify_distributed_pure_temp(
+        self,
+        hidden_states: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        num_draft_tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        max_draft_tokens: int,
+        bonus_temperatures: torch.Tensor,
+        accept_u: torch.Tensor,
+        bonus_u: torch.Tensor,
+        recover_u: torch.Tensor,
+        synthetic_conditional_rates: torch.Tensor | None,
+        synthetic_mode: bool,
+    ) -> torch.Tensor:
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.verify_and_sample_pure_temp(
+            self._distributed_sampling_owner,
+            hidden_states,
+            bonus_logits_indices,
+            target_logits_indices,
+            draft_token_ids,
+            num_draft_tokens,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            bonus_temperatures,
+            accept_u,
+            bonus_u,
+            recover_u,
+            synthetic_conditional_rates=synthetic_conditional_rates,
+            synthetic_mode=synthetic_mode,
+        )
+
+    @tpu_compile
+    def verify_distributed_topk_topp(
+        self,
+        hidden_states: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        num_draft_tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        max_draft_tokens: int,
+        bonus_temperatures: torch.Tensor,
+        bonus_top_k: torch.Tensor,
+        bonus_top_p: torch.Tensor,
+        accept_u: torch.Tensor,
+        bonus_u: torch.Tensor,
+        recover_u: torch.Tensor,
+        synthetic_conditional_rates: torch.Tensor | None,
+        synthetic_mode: bool,
+    ) -> torch.Tensor:
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.verify_and_sample_topk_topp(
+            self._distributed_sampling_owner,
+            hidden_states,
+            bonus_logits_indices,
+            target_logits_indices,
+            draft_token_ids,
+            num_draft_tokens,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            bonus_temperatures,
+            bonus_top_k,
+            bonus_top_p,
+            accept_u,
+            bonus_u,
+            recover_u,
+            synthetic_conditional_rates=synthetic_conditional_rates,
+            synthetic_mode=synthetic_mode,
+        )
+
+    def _sample_spec_verify_distributed(
+        self,
+        sample_hidden_states: torch.Tensor,
+        md: SpecDecodeMetadata,
+        mode: distributed_sampling_ops.DistributedSamplingMode,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        sampling_generator: torch.Generator | None,
+    ) -> torch.Tensor:
+        assert self._distributed_sampling_owner is not None
+        assert self.speculative_config is not None
+        assert self.rejection_sampler is not None
+        assert md.draft_token_ids is not None, "deferred draft_token_ids never filled"
+        distributed_sampling.log_step_path(
+            mode, self.input_batch.req_ids, is_spec_step=True
+        )
+        max_draft_tokens = self.speculative_config.num_speculative_tokens
+        padded_num_reqs = md.draft_lengths.shape[0]
+        bonus_temperatures, bonus_top_k, bonus_top_p = (
+            self._build_padded_sampling_params(
+                cur_start_idx,
+                cur_end_idx,
+                sample_hidden_states,
+                temp_dtype=torch.float32,
+                padded_num_reqs=padded_num_reqs,
+            )
+        )
+        tp_size, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(
+            self._distributed_sampling_owner
+        )
+        num_tokens = md.draft_token_ids.shape[0]
+        device = sample_hidden_states.device
+        modes = distributed_sampling_ops.DistributedSamplingMode
+
+        accept_u = torch.rand(
+            md.draft_token_ids.shape,
+            dtype=torch.float32,
+            device=device,
+            generator=sampling_generator,
+        )
+
+        def _draw_u(
+            rows: int, draw_mode: distributed_sampling_ops.DistributedSamplingMode
+        ) -> torch.Tensor:
+            width = distributed_sampling_ops.rng_width(draw_mode, tp_size, shard_vocab)
+            return torch.rand(
+                (rows, width),
+                dtype=torch.float32,
+                device=device,
+                generator=sampling_generator,
+            )
+
+        rates = self.rejection_sampler.synthetic_conditional_rates
+        synth = self.rejection_sampler.synthetic_mode
+
+        if mode is modes.PURE_TEMP:
+            return self.verify_distributed_pure_temp(
+                sample_hidden_states,
+                md.bonus_logits_indices,
+                md.target_logits_indices,
+                md.draft_token_ids,
+                md.draft_lengths,
+                md.segment_ids,
+                md.group_indices,
+                max_draft_tokens,
+                bonus_temperatures,
+                accept_u,
+                _draw_u(padded_num_reqs, modes.PURE_TEMP),
+                _draw_u(num_tokens, modes.PURE_TEMP),
+                rates,
+                synth,
+            )
+        if mode is modes.TOPK_TOPP:
+            return self.verify_distributed_topk_topp(
+                sample_hidden_states,
+                md.bonus_logits_indices,
+                md.target_logits_indices,
+                md.draft_token_ids,
+                md.draft_lengths,
+                md.segment_ids,
+                md.group_indices,
+                max_draft_tokens,
+                bonus_temperatures,
+                bonus_top_k,
+                bonus_top_p,
+                accept_u,
+                _draw_u(padded_num_reqs, modes.TOPK_TOPP),
+                _draw_u(num_tokens, modes.TOPK_TOPP),
+                rates,
+                synth,
+            )
+        topk_tokens = self.verify_distributed_topk_topp(
+            sample_hidden_states,
+            md.bonus_logits_indices,
+            md.target_logits_indices,
+            md.draft_token_ids,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            max_draft_tokens,
+            bonus_temperatures,
+            bonus_top_k,
+            bonus_top_p,
+            accept_u,
+            _draw_u(padded_num_reqs, modes.TOPK_TOPP),
+            _draw_u(num_tokens, modes.TOPK_TOPP),
+            rates,
+            synth,
+        )
+        pure_tokens = self.verify_distributed_pure_temp(
+            sample_hidden_states,
+            md.bonus_logits_indices,
+            md.target_logits_indices,
+            md.draft_token_ids,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            max_draft_tokens,
+            bonus_temperatures,
+            accept_u,
+            _draw_u(padded_num_reqs, modes.PURE_TEMP),
+            _draw_u(num_tokens, modes.PURE_TEMP),
+            rates,
+            synth,
+        )
+        return self.select_mixed_distributed_tokens(
+            bonus_top_k, topk_tokens, pure_tokens
+        )
 
     def _greedy_top_tokens_this_step(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full

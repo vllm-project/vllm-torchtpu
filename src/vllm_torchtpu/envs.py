@@ -127,6 +127,7 @@ if TYPE_CHECKING:
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
     TPU_TOKEN_BUCKET_LINEAR: bool = False
+    TPU_TOKEN_BUCKET_MIDPOINTS: bool = False
     TPU_PP_LONE_PROMPT_CHUNKS: bool = True
     TPU_PP_EQUAL_COST_CHUNKS: bool = True
     TPU_PP_CHUNK_SLACK: float = 0.1
@@ -991,6 +992,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Add linear token buckets above a quarter of the token budget, for
     # prompt-sized steps (platforms/tpu_platform.py _get_linear_token_paddings).
     "TPU_TOKEN_BUCKET_LINEAR": env_bool("TPU_TOKEN_BUCKET_LINEAR"),
+    # Add 1.5x midpoint token buckets (768, 1536, 3072, ...) between powers of
+    # two starting at 512, cutting mixed prefill+decode padding waste from up
+    # to 50% down to at most 33% with only ~2 extra compiled programs at
+    # max_num_batched_tokens=2048.
+    "TPU_TOKEN_BUCKET_MIDPOINTS": env_bool("TPU_TOKEN_BUCKET_MIDPOINTS"),
     # Pipeline parallelism: while the pending prefill work cannot fill every
     # stage with a full step, spread it over the stages in smaller steps
     # (core/pp_chunks.py).
