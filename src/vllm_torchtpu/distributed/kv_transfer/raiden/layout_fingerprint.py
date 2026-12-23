@@ -412,10 +412,10 @@ def _measure_packed_row_layouts(
         rows, width = shape[1], shape[-1]
         packing = 1 if word_rows else shape[2]
         if page_tokens is not None:
-            if tag == TAG_MLA_NOPE:
-                page_rows_tokens = rows
-            elif word_rows and tag == TAG_MLA_ROPE:
+            if word_rows and tag in (TAG_MLA_NOPE, TAG_MLA_ROPE):
                 page_rows_tokens = rows * (page_tokens // rows) if rows else 0
+            elif tag == TAG_MLA_NOPE:
+                page_rows_tokens = rows
             else:
                 page_rows_tokens = rows * packing
             if page_rows_tokens != page_tokens:

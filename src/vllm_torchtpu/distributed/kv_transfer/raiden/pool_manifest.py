@@ -1367,8 +1367,17 @@ def build_glm_mla_pool_manifest(
             )
         live_stride = nbytes // num_blocks
         if class_tag(tag) == TAG_MLA_NOPE:
-            # One packed row per token in the nope layout.
-            if rows != block_size_tokens:
+            # One packed row per token in the nope layout, or 2 tokens per
+            # 128-word SparseCore row for 4-bit TurboQuant (`rows == block_size // 2`).
+            if not (
+                rows == block_size_tokens
+                or (
+                    len(shape) == 3
+                    and itemsize == 4
+                    and rows * tokens_per_row == block_size_tokens
+                    and tokens_per_row == 2
+                )
+            ):
                 raise ManifestError(
                     f"cache {layer_name} nope rows {rows} do not match the "
                     f"KV block size {block_size_tokens}"
