@@ -39,7 +39,25 @@ All configs target TPU v7x-8 (TP=8). KV cache is forced to fp8 in `run_benchmark
 | `qwen3-coder-480b-fp8-tp8-ep-full` | Qwen3-Coder-480B-A35B-Instruct-FP8 | yes | on | fp8 | manual only |
 | `cosmos3-super-tp8-multimodal` | Cosmos3-Super (reasoner), image requests | no | off | none | manual only |
 
-Configs are shell files in `configs/`. Add your own by copying an existing one.
+Most configs are shell files in `configs/`. Add your own by copying an existing one.
+
+`qwen3.5-35b-fp8-tp4-ep` is a YAML engine in `engines/`. `--config` and `--eval`
+take it by the same name as a shell config. The three layers of a run are:
+
+- `engines/<id>.yaml`: how the server is started (model, topology, serving
+  arguments, environment).
+- `loads/<id>.yaml`: what is sent to it (accuracy suite or benchmark traffic).
+- `evals/<id>.yaml`: which loads run on which engine, and the golden baseline and
+  tolerance of each.
+
+`--config <id>` on a YAML engine takes its workload from `evals/<id>.yaml`. An
+engine is either `engines/<id>.yaml` or `configs/<id>.sh`, never both:
+`validate_evals.py` rejects a name that has both. To see the shell variables an
+engine sets:
+
+```bash
+python3 scripts/vllm/benchmarking/validate_evals.py render-engine --engine qwen3.5-35b-fp8-tp4-ep
+```
 
 ## What It Does
 

@@ -18,7 +18,7 @@
 # combo, saves results locally.
 #
 # Usage:
-#   ./scripts/vllm/benchmarking/run_benchmarks.sh [--config CONFIG_NAME] [--mode MODE] [--results-dir DIR] [--dry-run] [--keep-alive] [--serve-only] [--skip-bench-cells] [--host HOST] [--port PORT] [--base-url URL] [--served-model-name NAME]
+#   ./scripts/vllm/benchmarking/run_benchmarks.sh [--config CONFIG_NAME] [--eval EVAL_ID] [--mode MODE] [--results-dir DIR] [--dry-run] [--keep-alive] [--serve-only] [--skip-bench-cells] [--host HOST] [--port PORT] [--base-url URL] [--served-model-name NAME]
 #
 #   --serve-only       start the config's server and wait on it, running no benchmark
 #   --skip-bench-cells start the server (if local) and write config.json without running bench cells
@@ -70,6 +70,7 @@ REPO_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 # Parse arguments
 # =============================================================================
 CONFIG_NAME="qwen3-coder-480b-fp8-tp8-ep"
+EVAL_REF=""
 DRY_RUN=0
 RESULTS_DIR_OVERRIDE="${RESULTS_DIR:-}"
 KEEP_ALIVE=0
@@ -98,6 +99,13 @@ while [[ $# -gt 0 ]]; do
         --config)
             require_arg "$@"
             CONFIG_NAME="$2"
+            shift 2
+            ;;
+        # The evaluation manifest a YAML engine takes its workload from. Defaults
+        # to the one named after the engine. A configs/*.sh sets its own workload.
+        --eval)
+            require_arg "$@"
+            EVAL_REF="$2"
             shift 2
             ;;
         --results-dir)
@@ -158,7 +166,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         *)
             echo "Unknown argument: $1"
-            echo "Usage: $0 [--config CONFIG_NAME] [--mode MODE] [--results-dir DIR] [--dry-run] [--keep-alive] [--serve-only] [--skip-bench-cells] [--host HOST] [--port PORT] [--base-url URL] [--served-model-name NAME]"
+            echo "Usage: $0 [--config CONFIG_NAME] [--eval EVAL_ID] [--mode MODE] [--results-dir DIR] [--dry-run] [--keep-alive] [--serve-only] [--skip-bench-cells] [--host HOST] [--port PORT] [--base-url URL] [--served-model-name NAME]"
             exit 1
             ;;
     esac
@@ -195,10 +203,24 @@ fi
 # =============================================================================
 # Load config
 # =============================================================================
+# CONFIG_SOURCE is the shell code that sets the config's variables: a source of
+# configs/<name>.sh, or the assignments rendered from engines/<name>.yaml.
 CONFIG_FILE="$SCRIPT_DIR/configs/${CONFIG_NAME}.sh"
-if [ ! -f "$CONFIG_FILE" ]; then
+if [ -f "$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml" ]; then
+    RENDER_ARGS=(--engine "$CONFIG_NAME")
+    if [ -n "$EVAL_REF" ]; then
+        RENDER_ARGS+=(--eval "$EVAL_REF")
+    fi
+    CONFIG_SOURCE=$(python3 "$SCRIPT_DIR/validate_evals.py" render-engine "${RENDER_ARGS[@]}") || exit 1
+elif [ -n "$EVAL_REF" ]; then
+    echo "ERROR: --eval needs a YAML engine, and there is no engines/${CONFIG_NAME}.yaml"
+    exit 1
+elif [ -f "$CONFIG_FILE" ]; then
+    CONFIG_SOURCE="source $(printf '%q' "$CONFIG_FILE")"
+else
     echo "ERROR: Config file not found: $CONFIG_FILE"
     echo "Available configs:"
+    find "$SCRIPT_DIR/engines/" -name '*.yaml' -print0 2>/dev/null | xargs -0 -I{} basename {} .yaml
     find "$SCRIPT_DIR/configs/" -name '*.sh' -print0 2>/dev/null | xargs -0 -I{} basename {} .sh
     exit 1
 fi
@@ -276,8 +298,7 @@ SPEC_WARMUP_PROMPTS="${SPEC_WARMUP_PROMPTS:-20}"
 SPEC_REPS="${SPEC_REPS:-2}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-}"
 
-# shellcheck source=/dev/null
-source "$CONFIG_FILE"
+eval "$CONFIG_SOURCE"
 
 # Where vllm bench serve sends requests.
 if [ -n "$BASE_URL" ]; then

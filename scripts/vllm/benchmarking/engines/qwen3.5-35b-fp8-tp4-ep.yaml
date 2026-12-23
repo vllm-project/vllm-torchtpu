@@ -1,0 +1,50 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+schema_version: 1
+id: qwen3.5-35b-fp8-tp4-ep
+hf_id: Qwen/Qwen3.5-35B-A3B-FP8
+description: Qwen3.5-35B-A3B-FP8 with TP=4 and expert parallelism.
+topology:
+  tensor_parallel_size: 4
+  data_parallel_size: 1
+  enable_expert_parallel: true
+serving:
+  quantization: fp8
+  # The most this engine ever runs at once is lm-eval's 128 concurrent requests
+  # (the benchmark runs 64), so the 256 and 512 sequence buckets the default of
+  # 512 adds are compiled at boot and never used: 30-50s per boot.
+  max_num_seqs: 128
+  gpu_memory_utilization: 0.9
+  args:
+    - --block-size
+    - "256"
+    - --limit-mm-per-prompt
+    - '{"image":0,"video":0}'
+    - --default-chat-template-kwargs
+    - '{"enable_thinking":false}'
+env:
+  # Route MoE token movement through the SparseCore ragged_gather / gather_reduce
+  # path. The plain-JAX (SC=0) path regressed ~1.7pp on mmlu_pro after PR #371
+  # added the ragged_gather_v2 defaults (two consecutive CI runs at 0.7564 and
+  # 0.7521 vs the pre-#371 8ed931c5 sample at 0.7771), despite the SC=0 fused_moe
+  # HLO being byte-identical between v1 and v2 selection in local repro across
+  # 33 shape buckets. Enabling SC=1 routes 35B through the same path already
+  # quality-validated on Qwen3.5-397B DP=8 (local mmlu_pro 0.8264 near baseline
+  # 0.8321). Also picks up the ~26-43% MoE-routing perf improvement from
+  # ragged_gather_v2 (PR #371 kernel benchmarks).
+  - name: USE_MOE_SPARSE_CORE
+    value: "1"
+client:
+  mmlu_pro_disable_multiturn_args: true

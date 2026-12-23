@@ -16,16 +16,18 @@
 
 Enforces the evaluation contract declared in `.eval-contract.yaml`:
 - Loads YAML safely with a 64 KiB cap and rejects anchors and aliases.
-- Validates `loads/*.yaml`, `evals/*.yaml`, and `gate_result.json` against the
-  JSON Schemas under `schema/`.
-- Enforces a single source of truth: every referenced engine exists under
-  `configs/<id>.sh`, every referenced load and golden file exists, and
-  referenced goldens' `_meta` fields match the manifest.
+- Validates `engines/*.yaml`, `loads/*.yaml`, `evals/*.yaml`, and
+  `gate_result.json` against the JSON Schemas under `schema/`.
+- Enforces a single source of truth: every referenced engine exists as either
+  `engines/<id>.yaml` or legacy `configs/<id>.sh` (never both), every
+  referenced load and golden file exists, and referenced goldens' `_meta`
+  fields match the manifest.
 - Rejects cloud-storage and internal-only URI literals inside public manifests.
 
 Usage:
     validate_evals.py [--repo-root <dir>] [--require-jsonschema]
     validate_evals.py resolve --eval <eval_id_or_path> [--repo-root <dir>]
+    validate_evals.py render-engine --engine <id> [--eval <eval_id_or_path>]
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import baseline_policy  # noqa: E402
+import engine_config  # noqa: E402
 
 try:
     import jsonschema  # type: ignore[import-untyped]
@@ -138,7 +141,7 @@ VALID_CHECK_STATUSES = frozenset(
 VALID_METRIC_STATUSES = frozenset({"PASS", "FAIL", "SKIP"})
 VALID_DIRECTIONS = frozenset({"higher_is_better", "lower_is_better"})
 
-# Substrings forbidden inside public eval and load manifests so repository
+# Substrings forbidden inside public engine, eval, and load manifests so repository
 # manifests stay free of bucket URIs, container registries, and internal
 # hostnames.
 FORBIDDEN_MANIFEST_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -204,6 +207,7 @@ class ContractPaths:
     manifest_root: Path
     evals_dir: Path
     loads_dir: Path
+    engines_dir: Path
     legacy_configs_dir: Path
     baselines_dir: Path
     schemas_dir: Path
@@ -357,6 +361,7 @@ def load_contract(repo_root: Path | None = None) -> ContractPaths:
         "manifest_root": "scripts/vllm/benchmarking",
         "evals_dir": "scripts/vllm/benchmarking/evals",
         "loads_dir": "scripts/vllm/benchmarking/loads",
+        "engines_dir": "scripts/vllm/benchmarking/engines",
         "legacy_configs_dir": "scripts/vllm/benchmarking/configs",
         "baselines_dir": "scripts/vllm/benchmarking/baselines",
         "schemas_dir": "scripts/vllm/benchmarking/schema",
@@ -392,6 +397,9 @@ def load_contract(repo_root: Path | None = None) -> ContractPaths:
         ),
         evals_dir=_safe_rel_path(root, str(merged["evals_dir"]), label="evals_dir"),
         loads_dir=_safe_rel_path(root, str(merged["loads_dir"]), label="loads_dir"),
+        engines_dir=_safe_rel_path(
+            root, str(merged["engines_dir"]), label="engines_dir"
+        ),
         legacy_configs_dir=_safe_rel_path(
             root, str(merged["legacy_configs_dir"]), label="legacy_configs_dir"
         ),
@@ -702,6 +710,55 @@ def resolve_eval_path(eval_ref: str, contract: ContractPaths) -> Path:
     )
 
 
+def _require_engine(contract: ContractPaths, engine: str, *, label: str) -> None:
+    """Raise unless `engine` has exactly one definition, YAML or legacy shell."""
+    yaml_path = contract.engines_dir / f"{engine}.yaml"
+    legacy_path = contract.legacy_configs_dir / f"{engine}.sh"
+    if yaml_path.is_file() and legacy_path.is_file():
+        raise ValueError(
+            f"{label}: engine {engine!r} is defined by both {yaml_path} and "
+            f"{legacy_path}; delete the .sh file"
+        )
+    if not yaml_path.is_file() and not legacy_path.is_file():
+        raise ValueError(
+            f"{label}: engine {engine!r} not found in {contract.engines_dir} or "
+            f"{contract.legacy_configs_dir}"
+        )
+
+
+def render_engine(
+    engine_id: str, *, eval_ref: str | None = None, repo_root: Path | None = None
+) -> str:
+    """Render a YAML engine as the assignments a `configs/<id>.sh` makes.
+
+    The workload comes from `eval_ref`, by default the evaluation named after
+    the engine.
+    """
+    contract = load_contract(repo_root)
+    engine_path = contract.engines_dir / f"{engine_id}.yaml"
+    _require_engine(contract, engine_id, label="render-engine")
+    engine = engine_config.parse_engine(
+        load_yaml_mapping(engine_path),
+        engine_path,
+        contract.schemas_dir / "engine.schema.json",
+    )
+    manifest = load_eval_manifest(
+        resolve_eval_path(eval_ref or engine_id, contract),
+        schemas_dir=contract.schemas_dir,
+    )
+    checks = [
+        (
+            check,
+            load_load_spec(
+                contract.loads_dir / f"{check.load}.yaml",
+                schemas_dir=contract.schemas_dir,
+            ),
+        )
+        for check in manifest.checks
+    ]
+    return engine_config.render_shell(engine, manifest, checks)
+
+
 def resolve_eval_manifest(
     eval_ref: str,
     *,
@@ -716,12 +773,7 @@ def resolve_eval_manifest(
         schemas_dir=contract.schemas_dir,
         require_jsonschema=require_jsonschema,
     )
-    legacy_engine = contract.legacy_configs_dir / f"{manifest.engine}.sh"
-    if not legacy_engine.is_file():
-        raise ValueError(
-            f"{manifest_path}: engine {manifest.engine!r} not found in "
-            f"{contract.legacy_configs_dir}"
-        )
+    _require_engine(contract, manifest.engine, label=str(manifest_path))
 
     eval_suites: list[str] = []
     perf_suites: list[str] = []
@@ -837,6 +889,14 @@ def validate_repo(
             except ValueError as exc:
                 errors.append(str(exc))
 
+    # Rendering checks the engine, its default evaluation, and that no legacy
+    # configs/<id>.sh remains, which is what `--config <id>` needs at run time.
+    for path in sorted(contract.engines_dir.glob("*.yaml")):
+        try:
+            render_engine(path.stem, repo_root=contract.repo_root)
+        except ValueError as exc:
+            errors.append(str(exc))
+
     if contract.evals_dir.is_dir():
         for path in sorted(contract.evals_dir.glob("*.yaml")):
             try:
@@ -849,11 +909,10 @@ def validate_repo(
                 errors.append(str(exc))
                 continue
 
-            if not (contract.legacy_configs_dir / f"{manifest.engine}.sh").is_file():
-                errors.append(
-                    f"{path}: engine {manifest.engine!r} not found in "
-                    f"{contract.legacy_configs_dir}"
-                )
+            try:
+                _require_engine(contract, manifest.engine, label=str(path))
+            except ValueError as exc:
+                errors.append(str(exc))
 
             active_suites: set[str] = set()
             has_active_perf = False
@@ -936,6 +995,13 @@ def main(argv: list[str] | None = None) -> int:
     resolve_p.add_argument("--repo-root", type=Path, default=None)
     resolve_p.add_argument("--require-jsonschema", action="store_true")
 
+    render_p = subparsers.add_parser(
+        "render-engine", help="Print a YAML engine as shell assignments."
+    )
+    render_p.add_argument("--engine", required=True)
+    render_p.add_argument("--eval", dest="eval_ref", default=None)
+    render_p.add_argument("--repo-root", type=Path, default=None)
+
     subparsers.add_parser(
         "detect-chip",
         help="Detect normalized host TPU chip (prints TPU_CHIP=<chip> if found).",
@@ -953,6 +1019,16 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if chip is not None:
             print(f"TPU_CHIP={chip}")
+        return 0
+    if args.command == "render-engine":
+        try:
+            rendered = render_engine(
+                args.engine, eval_ref=args.eval_ref, repo_root=args.repo_root
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(rendered, end="")
         return 0
     if args.command == "resolve":
         try:

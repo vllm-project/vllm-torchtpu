@@ -659,8 +659,18 @@ append_all_eval_suites() {
     done
 }
 
+# A YAML engine is rendered to the assignments a configs/<name>.sh makes.
 CONFIG_FILE="$SCRIPT_DIR/configs/${CONFIG_NAME}.sh"
-if [ ! -f "$CONFIG_FILE" ]; then
+ENGINE_EVAL_ARGS=()
+if [ -f "$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml" ]; then
+    CONFIG_FILE="$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml"
+    if [ -n "$EVAL_MANIFEST_FILE" ]; then
+        ENGINE_EVAL_ARGS=(--eval "$EVAL_MANIFEST_FILE")
+    fi
+    CONFIG_SOURCE=$(python3 "$SCRIPT_DIR/validate_evals.py" render-engine --engine "$CONFIG_NAME" "${ENGINE_EVAL_ARGS[@]}") || exit 1
+elif [ -f "$CONFIG_FILE" ]; then
+    CONFIG_SOURCE="source $(printf '%q' "$CONFIG_FILE")"
+else
     echo "ERROR: Config file not found: $CONFIG_FILE"
     exit 1
 fi
@@ -680,13 +690,13 @@ _config_vars=$(
         JSON_SCHEMA_TASK_CONFIG="$SCRIPT_DIR/task_configs/json_schema_default.yaml"
         MODEL=""
         BENCHMARK_MODE="${BENCHMARK_MODE:-serving}"
-        source "$1" >/dev/null
+        eval "$1" >/dev/null
         for var in LM_EVAL_TASKS EVAL_SUITES PERF_SUITES JSON_SCHEMA_TASK_CONFIG; do
             printf "%s=%q\n" "$var" "${!var}"
         done
         printf "CONFIG_MODEL=%q\n" "$MODEL"
         printf "CONFIG_BENCHMARK_MODE=%q\n" "$BENCHMARK_MODE"
-    ' _ "$CONFIG_FILE"
+    ' _ "$CONFIG_SOURCE"
 ) || {
     echo "ERROR: Failed to read config defaults from $CONFIG_FILE" >&2
     exit 1
@@ -906,6 +916,7 @@ echo "Running benchmarks for $CONFIG_NAME..."
 BENCH_ARGS=(
   --config "$CONFIG_NAME"
   --results-dir "$RESULTS_DIR"
+  "${ENGINE_EVAL_ARGS[@]}"
 )
 if [ "$BOOT_SERVER" = "1" ]; then
   BENCH_ARGS+=(--keep-alive --port "$PORT")

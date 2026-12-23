@@ -56,6 +56,7 @@ _COPIED_FILES = (
     "agentx_gate.py",
     "publish_perf_dashboard.py",
     "validate_evals.py",
+    "engine_config.py",
 )
 # Data the flow's suites read: lm_eval task definitions, and the json_schema
 # suite's task configs with the schemas and the dataset they point at.
@@ -67,6 +68,7 @@ _COPIED_DIRS = (
     "schema",
     "loads",
     "evals",
+    "engines",
 )
 _JSON_SCHEMA_PASS_RULE = "baselines/eval/json_schema.pass_rule.baseline.json"
 
@@ -3046,3 +3048,74 @@ def test_eval_manifest_rejects_suite_and_baseline_override_flags(
     payload = json.loads(stale_gate.read_text())
     assert payload["verdict"] == "ERROR"
     assert payload["eval_id"] == eval_id
+
+
+_YAML_ENGINE = "qwen3.5-35b-fp8-tp4-ep"
+
+
+@pytest.mark.parametrize("use_eval_flag", [False, True])
+def test_yaml_engine_starts_server_with_engine_and_load_settings(flow, use_eval_flag):
+    """--config and --eval both serve and benchmark what the YAML layers declare."""
+    flow.stub_python_script("upload_results")
+    flow.stub_python_script("check_regression")
+    selector = "--eval" if use_eval_flag else "--config"
+    perf_args = [] if use_eval_flag else ["--skip-perf-check"]
+    proc = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_eval_flow.sh"),
+            selector,
+            _YAML_ENGINE,
+            "--results-dir",
+            str(flow.results_dir),
+            "--skip-db-upload",
+            *perf_args,
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env({"TPU_ACCELERATOR_TYPE": "tpu7x"}),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    argv = flow.argv("vllm")
+    assert argv[:2] == ["serve", "Qwen/Qwen3.5-35B-A3B-FP8"]
+    assert "--tensor-parallel-size=4" in argv
+    assert "--max-num-seqs=128" in argv
+    assert flow.option("vllm", "--block-size") == {"256"}
+    assert flow.option("vllm", "--limit-mm-per-prompt") == {'{"image":0,"video":0}'}
+    assert flow.option("vllm", "--random-input-len") == {"1024"}
+    assert flow.option("vllm", "--max-concurrency") == {"64"}
+    assert flow.option("vllm", "--random-range-ratio") == {"0.8"}
+    assert flow.option("vllm", "--temperature") == {"0"}
+    config = json.loads((flow.results_dir / "config.json").read_text())
+    assert config["eval_tolerance"] == 0.02
+    assert config["mmlu_pro_disable_multiturn_args"] is True
+
+
+def test_yaml_engine_with_a_leftover_shell_config_is_rejected(flow):
+    flow.write_config(_YAML_ENGINE, _FIXTURE_CONFIG_BODY)
+    proc = flow.run_unchecked(config=_YAML_ENGINE)
+    assert proc.returncode == 1
+    assert "is defined by both" in proc.stderr
+    assert flow.argv("vllm") == []
+
+
+def test_run_benchmarks_eval_flag_needs_a_yaml_engine(flow):
+    proc = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            _FIXTURE_CONFIG,
+            "--eval",
+            _YAML_ENGINE,
+            "--dry-run",
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert "ERROR: --eval needs a YAML engine" in proc.stdout
