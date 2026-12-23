@@ -37,5 +37,6 @@ def test_draft_only_dynamic_dims_are_dropped(monkeypatch):
             "hidden_states": 0,
             "draft_rows": 0,
         },
+        greedy_owner=None,
     )
     assert seen == {"input_ids": 0, "positions": 0, "hidden_states": 0}

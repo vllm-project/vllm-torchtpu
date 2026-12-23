@@ -313,3 +313,16 @@ def test_worker_configures_before_its_patches(monkeypatch):
         TPUWorker(cfg, local_rank=0, rank=0, distributed_init_method="")
     assert calls == [("configure", cfg), ("apply", "worker_init")]
     assert tpu_info.get_num_chips() == 4
+
+
+def test_mtp_draft_padding_mask_is_graph_neutral(monkeypatch):
+    monkeypatch.undo()
+    model_features.reset()
+    _directories(
+        monkeypatch,
+        fake_dir=lambda _cfg: {"mtp_draft_padding_mask": True},
+    )
+    model_features.configure(_config())
+    assert "mtp_draft_padding_mask" in model_features.graph_neutral_fields()
+    assert model_features.non_default() == {"mtp_draft_padding_mask": True}
+    assert model_features.compile_key_features() == {}

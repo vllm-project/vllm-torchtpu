@@ -401,16 +401,19 @@ class Eagle3Proposer:
 
         self._validate_mtp_layer_count()
         self._init_mtp_index_sharing()
-        if isinstance(
-            self.draft_model, _SupportsSharedSelection
-        ) and self.draft_model.bind_shared_selection(
-            target_model, self.vllm_config.scheduler_config.max_num_batched_tokens
-        ):
-            logger.info("MTP draft attends the target's last QSA selection.")
         if self._share_mtp_indices:
             self._build_mtp_loop_model()
         self._build_mtp_fused_loop()
         self._draft_rows = self._resolve_draft_rows()
+        if (
+            self._draft_rows
+            and isinstance(self.draft_model, _SupportsSharedSelection)
+            and self.draft_model.bind_shared_selection(
+                target_model,
+                self.vllm_config.scheduler_config.max_num_batched_tokens,
+            )
+        ):
+            logger.info("MTP draft attends the target's last QSA selection.")
         self._build_step0_programs()
 
         # IndexShare assumes the draft owns its KV cache and advances
@@ -455,7 +458,7 @@ class Eagle3Proposer:
         runner = self.runner
         if (
             self._share_mtp_indices
-            or getattr(runner, "_pcp_enabled", False)
+            or runner._pcp_enabled
             or runner._dp_lockstep_enabled()
         ):
             logger.warning_once(

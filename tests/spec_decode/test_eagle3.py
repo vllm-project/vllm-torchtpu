@@ -3811,6 +3811,8 @@ def test_propose_with_draft_rows_raises_if_fused_loop_falls_back():
         device=device,
         uses_mrope=False,
         _dp_lockstep_enabled=lambda: False,
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
     )
     chunk = _make_chunk(
         input_ids=torch.zeros(16, dtype=torch.int32, device=device),
@@ -3874,6 +3876,8 @@ def test_propose_with_draft_rows_uses_row_outputs_as_carries():
         device=device,
         uses_mrope=False,
         _dp_lockstep_enabled=lambda: False,
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
     )
     chunk = _make_chunk(
         input_ids=torch.zeros(16, dtype=torch.int32, device=device),
@@ -3898,9 +3902,13 @@ def test_propose_with_draft_rows_uses_row_outputs_as_carries():
     proposer.draft_model = _Draft()
     # The compiled helpers need the TPU backend; run their bodies eagerly.
     proposer._draft_gather_positions = lambda pos, idx: pos.index_select(0, idx)
-    proposer._draft_propose_token = lambda hidden: (
-        proposer.draft_model.compute_logits(hidden).argmax(-1).to(torch.int32)
-    )
+    propose_rows: list[int] = []
+
+    def _propose_token(hidden):
+        propose_rows.append(hidden.shape[0])
+        return proposer.draft_model.compute_logits(hidden).argmax(-1).to(torch.int32)
+
+    proposer._draft_propose_token = _propose_token
     last = torch.tensor([2, 6, 6, 6], device=device)
     positions = torch.arange(100, 116, dtype=torch.int32, device=device)
 
@@ -3937,6 +3945,7 @@ def test_propose_with_draft_rows_uses_row_outputs_as_carries():
         scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
     )
     assert drafts == [[11, 6], [22, 6]]
+    assert propose_rows[0] == last.shape[0]
     assert calls[0][0] == 0 and torch.equal(calls[0][1][:4], last)
     assert (calls[0][1][4:] == -1).all()
     # The loop step starts from the gathered step-0 positions, plus one.
@@ -3973,3 +3982,48 @@ def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
     assert fitted.shape == (p, 2)
     assert torch.equal(fitted[:n], out[:n])
     assert (fitted[n:] == 0).all()
+
+
+@pytest.mark.parametrize("draft_rows_on", [False, True])
+def test_load_model_binds_shared_selection_only_when_draft_rows_on(
+    monkeypatch, draft_rows_on
+):
+    """Shared QSA selection needs step-0 `draft_rows` to populate
+    `_selection_rows`; `load_model` must not bind it when `mtp_draft_rows` is off."""
+    from vllm_torchtpu import model_features
+
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(mtp_draft_rows=draft_rows_on),
+    )
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 1
+    proposer.vllm_config.scheduler_config = SimpleNamespace(
+        max_num_batched_tokens=512
+    )
+    proposer.runner._dp_lockstep_enabled = lambda: False
+
+    target = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=None),
+        lm_head=_ShardHead(torch.zeros(37, 8), 0, 1),
+    )
+    draft = _PassthroughDraft(_ShardHead(torch.zeros(37, 8), 0, 1), 37)
+    draft.supports_draft_rows = True
+    bound: list[tuple[object, int]] = []
+
+    def bind_shared_selection(target_model, max_tokens):
+        bound.append((target_model, max_tokens))
+        return True
+
+    draft.bind_shared_selection = bind_shared_selection
+    proposer._load_draft_model = lambda _target: setattr(proposer, "draft_model", draft)
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.eagle3.get_layers_from_vllm_config", return_value={}
+    ):
+        proposer.load_model(target)
+
+    if draft_rows_on:
+        assert bound == [(target, 512)]
+    else:
+        assert bound == []

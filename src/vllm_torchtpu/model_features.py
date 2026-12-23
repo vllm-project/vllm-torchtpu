@@ -109,10 +109,16 @@ class SharedFeatures:
 
     # Spec decode (MTP, with `TPU_MOE_SKIP_PADDED_TOKENS`): update the MoE
     # token padding mask before row-evaluated draft forwards.
+    # Graph-neutral: read only eagerly in `Eagle3Proposer._mark_draft_padding`
+    # to update `TokenPaddingState.local_padding_mask` in place via H2D
+    # `copy_`; no traced program reads it (traced MoE graphs are governed by
+    # `TPU_MOE_SKIP_PADDED_TOKENS`).
     # Off by default: timed only on Qwen4Exp MoE drafts.
     # TODO(hhb): make it the default whenever `TPU_MOE_SKIP_PADDED_TOKENS`
     # is active once verified on a second MoE MTP model.
-    mtp_draft_padding_mask: bool = False
+    mtp_draft_padding_mask: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
