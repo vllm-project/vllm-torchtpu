@@ -76,8 +76,18 @@ task_configs/ lm_eval_tasks/ structured_schemas/ datasets/   files a load points
    done
    ```
 
-4. Write the golden with `check_regression.py --mode perf --calibrate`, one
-   `--results-dir` per run, and add its `_meta` block.
+4. Write the golden from the three runs. `0` leaves TTFT out of the gate (see
+   [Goldens of an eval](#goldens-of-an-eval---calibrate---eval)):
+
+   ```bash
+   python3 scripts/vllm/benchmarking/check_regression.py \
+     --calibrate --eval qwen3.5-35b-fp8-tp4-ep.speed-8k1k \
+     --gate-ttft-max-concurrency 0 \
+     --results-dir /tmp/speed-8k1k/1 \
+     --results-dir /tmp/speed-8k1k/2 \
+     --results-dir /tmp/speed-8k1k/3
+   ```
+
 5. Check the files:
 
    ```bash
@@ -377,6 +387,32 @@ needs the flag.
 selected task or lacks an accuracy metric that another run has. A run may lack
 a standard error. The baseline then takes the median of the standard errors
 that the other runs reported.
+
+### Goldens of an eval (`--calibrate --eval`)
+
+`check_regression.py --calibrate --eval <eval>` writes the golden file of each
+check in the eval, as the median of the runs. `--load <load>` selects one check.
+Pass one `--results-dir` per run of `run_eval_flow.sh --eval`. It exits `2` and
+writes no file when a rule is broken:
+
+- Every run has a `gate_result.json` for the same engine, chip and load without
+  an `ERROR` verdict, and its recorded parameters equal the load file. A run
+  without a golden (`MISSING_GOLDEN`) counts.
+- Every run has every cell or task, with finite values and the same
+  `num_prompts`, and passes the gate against the new golden.
+- A cell that the golden already has keeps its set of gated metrics. A new cell
+  needs `--gate-ttft-max-concurrency`, which says up to which concurrency TTFT
+  is gated. An accuracy golden keeps its rows.
+- No other eval names the golden for another engine or load, or for another chip
+  when it is a speed golden.
+- `agentx` and `evalscope` checks cannot be calibrated this way yet, because
+  their results do not record their parameters. `json_schema` checks and checks
+  with `gate: off` are skipped.
+
+The command writes `_meta`, keeps `_policy`, and drops `_source`. To calibrate a
+frozen golden, first put the owner's new approval into the file (see below). The
+command compares the file with the merge base of `origin/main` and `HEAD`, as the
+freeze check does.
 
 ### Baseline freeze policy (`--mode update`)
 
