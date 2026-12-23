@@ -1300,6 +1300,7 @@ class Eagle3Proposer:
             "eagle_head"
         )
         self.draft_vllm_config.compilation_config = draft_compilation_config
+
         with (
             set_model_tag("eagle_head"),
             set_vllm_model_wrapper_context(

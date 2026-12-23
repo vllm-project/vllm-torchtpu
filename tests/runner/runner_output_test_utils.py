@@ -46,6 +46,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
     and returns before the copy is waited on."""
     req_ids = [f"r{i}" for i in range(sum(num_reqs_list))]
     runner = SimpleNamespace(
+        _pad_substitute_source=lambda next_tokens: next_tokens,
         execute_model_state=SimpleNamespace(
             scheduler_output=SimpleNamespace(
                 num_scheduled_tokens={r: 1 for r in req_ids},

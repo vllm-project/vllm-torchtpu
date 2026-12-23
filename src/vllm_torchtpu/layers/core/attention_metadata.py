@@ -324,7 +324,9 @@ def _staged_walk_products(
     class_gather: bool = False,
 ) -> tuple:
     """Splits the staged flat block-table buffer into per-group tables and
-    derives unified-pool mamba state and checkpoint indices."""
+    derives unified-pool mamba state and checkpoint indices. Without
+    `include_tables` only the mamba indices are returned (the caller still
+    holds the tables of an identical earlier upload)."""
     outs = []
     if include_tables:
         for off, n, t in table_geom:
