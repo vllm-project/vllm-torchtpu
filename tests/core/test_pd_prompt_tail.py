@@ -161,12 +161,24 @@ class TestSchedulerTrimming:
         assert list(out.prefill_token_ids[out.prompt_len :]) == []
 
     def test_ineligible_requests_keep_full_prompt(self):
-        nrd_pen = _make_nrd(presence_penalty=0.5)
-        assert pd_prompt_tail.eligible(nrd_pen) is False
-        nrd_think = _make_nrd(thinking_token_budget=64)
-        assert pd_prompt_tail.eligible(nrd_think) is False
-        nrd_resumed = _make_nrd(extra_output=3)
-        assert pd_prompt_tail.eligible(nrd_resumed) is False
+        nrd_no_sp = _make_nrd()
+        nrd_no_sp.sampling_params = None
+        for nrd in (
+            _make_nrd(presence_penalty=0.5),
+            _make_nrd(thinking_token_budget=64),
+            _make_nrd(extra_output=3),
+            nrd_no_sp,
+        ):
+            assert pd_prompt_tail.eligible(nrd) is False
+            pd_prompt_tail.tail_new_request_data(nrd, window=64)
+            assert isinstance(nrd.prompt_token_ids, list)
+
+        nrd_no_prompt = _make_nrd()
+        nrd_no_prompt.prompt_token_ids = None
+        assert pd_prompt_tail.eligible(nrd_no_prompt) is False
+        pd_prompt_tail.tail_new_request_data(nrd_no_prompt, window=64)
+        assert nrd_no_prompt.prompt_token_ids is None
+
         nrd_short = _make_nrd(prompt_len=200, num_computed=40)
         pd_prompt_tail.tail_new_request_data(nrd_short, window=64)
         assert isinstance(nrd_short.prompt_token_ids, list)
