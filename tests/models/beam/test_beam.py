@@ -53,7 +53,9 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.models import register_model_directories
 from vllm_torchtpu.models.beam import ops
 from vllm_torchtpu.models.beam.config import TPUBeamConfig
+from vllm_torchtpu.models.beam.dflash2 import DFlash2BeamForCausalLM
 from vllm_torchtpu.models.beam.model import BeamForCausalLM, _depth_scaled_coeffs
+from vllm_torchtpu.spec_decode import dflash2_architectures
 
 BF16, FP32, FP8 = torch.bfloat16, torch.float32, torch.float8_e4m3fn
 
@@ -90,6 +92,33 @@ RELEASED_CONFIG = dict(
     final_logit_softcapping=30.0,
 )
 
+# The fields of the released Beam-1.0-501B-A23B-DFlash2 drafter config.json.
+RELEASED_DRAFTER_CONFIG = dict(
+    vocab_size=151936,
+    hidden_size=5120,
+    intermediate_size=17408,
+    num_hidden_layers=5,
+    num_attention_heads=40,
+    num_key_value_heads=8,
+    head_dim=128,
+    max_position_embeddings=1048576,
+    rms_norm_eps=1e-6,
+    rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    is_causal=False,
+    layer_types=["sliding_attention"] * 5,
+    sliding_window=4096,
+    dflash_config=dict(
+        block_size=16,
+        mask_token_id=151935,
+        final_logit_softcapping=30.0,
+        target_layer_ids=[4, 16, 28, 40, 46],
+        selector_rank=256,
+        selector_top_k=16,
+        conv_kernel_size=2,
+        conv_group_size=16,
+    ),
+)
+
 # Op-test heads: 6 Q heads and 1 K / V head of 128 channels.
 HEAD_DIM, Q_HEADS = 128, 6
 EPS, SOFTCAP = 1e-6, 30.0
@@ -106,10 +135,13 @@ SSMAX_POSITIONS = [0, 1, 15, 2047, 2048, 16384, 100000, 1048575]
 
 
 def test_beam_resolves_to_this_package():
-    """BeamForCausalLM resolves to this package (over upstream's registry entry)."""
+    """BeamForCausalLM and DFlash2BeamDraftModel resolve to this package."""
     register_model_directories()
-    model_cls = ModelRegistry.models["BeamForCausalLM"].load_model_cls()
-    assert model_cls is BeamForCausalLM
+    assert ModelRegistry.models["BeamForCausalLM"].load_model_cls() is BeamForCausalLM
+    assert (
+        ModelRegistry.models["DFlash2BeamDraftModel"].load_model_cls()
+        is DFlash2BeamForCausalLM
+    )
     assert MODELS_CONFIG_MAP["BeamForCausalLM"] is TPUBeamConfig
 
 
@@ -168,7 +200,6 @@ def test_config_accepts_released_model(clean_check_flags):
 _LINEAR_ROPE = {"rope_type": "linear", "rope_theta": 10000.0, "factor": 2.0}
 REJECTED_CONFIGS = {  # id: (overrides, error match)
     "dtype": ({"dtype": torch.float16}, "--dtype bfloat16"),
-    "spec": ({"speculative_config": object()}, "--speculative-config"),
     "lora": ({"lora_config": object()}, "--enable-lora"),
     "pp": ({"pipeline_parallel_size": 2}, "--pipeline-parallel-size 1"),
     "pcp": ({"prefill_context_parallel_size": 2}, "context parallelism"),
@@ -189,6 +220,287 @@ def test_config_rejects_unsupported(clean_check_flags, overrides, match):
     """Rejected when the config is built, before any worker starts."""
     with pytest.raises(NotImplementedError, match=match):
         TPUBeamConfig.verify_and_update_config(_config_for_checks(**overrides))
+
+
+def _dflash2_spec(*, hf_overrides=None, hf_remove=(), **overrides):
+    hf = {
+        **RELEASED_DRAFTER_CONFIG,
+        "dflash_config": dict(RELEASED_DRAFTER_CONFIG["dflash_config"]),
+    }
+    if hf_overrides:
+        hf.update(hf_overrides)
+    for key in hf_remove:
+        hf.pop(key, None)
+    spec = dict(
+        method="dflash",
+        num_speculative_tokens=7,
+        draft_tensor_parallel_size=None,
+        draft_model_config=SimpleNamespace(
+            architectures=["DFlash2BeamDraftModel"],
+            hf_config=SimpleNamespace(**hf),
+        ),
+    )
+    spec.update(overrides)
+    return SimpleNamespace(**spec)
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "draft_tp", "num_speculative_tokens"),
+    [(1, None, 7), (1, 1, 7), (8, None, 7), (2, 2, 7), (8, None, 15)],
+    ids=["tp1", "tp1-explicit-draft-tp", "tp8", "tp2", "n15"],
+)
+def test_config_admits_dflash2(
+    clean_check_flags, tp_size, draft_tp, num_speculative_tokens
+):
+    config = _config_for_checks(
+        tensor_parallel_size=tp_size,
+        speculative_config=_dflash2_spec(
+            draft_tensor_parallel_size=draft_tp,
+            num_speculative_tokens=num_speculative_tokens,
+        ),
+    )
+    TPUBeamConfig.verify_and_update_config(config)
+    assert config.cache_config.sliding_window is None
+
+
+@pytest.mark.parametrize(
+    ("spec", "overrides", "exc", "match"),
+    [
+        pytest.param(
+            _dflash2_spec(
+                draft_model_config=SimpleNamespace(architectures=["DFlash2DraftModel"])
+            ),
+            {},
+            NotImplementedError,
+            "supports only the DFlash2 drafter",
+            id="other-arch",
+        ),
+        pytest.param(
+            _dflash2_spec(
+                draft_model_config=SimpleNamespace(
+                    architectures=["DFlash2BeamDraftModel", "DFlash2DraftModel"]
+                )
+            ),
+            {},
+            NotImplementedError,
+            "supports only the DFlash2 drafter",
+            id="mixed-arch",
+        ),
+        pytest.param(
+            _dflash2_spec(method="eagle3"),
+            {},
+            NotImplementedError,
+            "supports only the DFlash2 drafter",
+            id="other-method",
+        ),
+        pytest.param(
+            _dflash2_spec(num_speculative_tokens=16),
+            {},
+            NotImplementedError,
+            "use 15 or fewer",
+            id="n16",
+        ),
+        pytest.param(
+            _dflash2_spec(draft_model_config=None),
+            {},
+            NotImplementedError,
+            "supports only the DFlash2 drafter",
+            id="no-draft-config",
+        ),
+        pytest.param(
+            _dflash2_spec(
+                hf_overrides={
+                    "dflash_config": {
+                        "block_size": 16,
+                        "target_layer_ids": [4, 52],
+                    }
+                }
+            ),
+            {},
+            ValueError,
+            r"target layers \[52\]",
+            id="target-layer",
+        ),
+        pytest.param(
+            _dflash2_spec(
+                hf_overrides={
+                    "dflash_config": {
+                        "block_size": 16,
+                        "target_layer_ids": [4, -1],
+                    }
+                }
+            ),
+            {},
+            ValueError,
+            r"target layers \[-1\]",
+            id="target-layer-negative",
+        ),
+        pytest.param(
+            _dflash2_spec(
+                hf_overrides={"dflash_config": {"target_layer_ids": [4, 16]}}
+            ),
+            {},
+            ValueError,
+            "block_size",
+            id="missing-block-size",
+        ),
+        pytest.param(
+            _dflash2_spec(
+                hf_overrides={
+                    "dflash_config": {"block_size": 1, "target_layer_ids": [4, 16]}
+                }
+            ),
+            {},
+            ValueError,
+            "block_size",
+            id="block-size-too-small",
+        ),
+        pytest.param(
+            _dflash2_spec(
+                hf_overrides={
+                    "dflash_config": {
+                        "block_size": True,
+                        "target_layer_ids": [4, 16],
+                    }
+                }
+            ),
+            {},
+            ValueError,
+            "block_size",
+            id="block-size-bool",
+        ),
+        pytest.param(
+            _dflash2_spec(hf_remove=("dflash_config",)),
+            {},
+            ValueError,
+            "target_layer_ids",
+            id="missing-dflash-config",
+        ),
+        pytest.param(
+            _dflash2_spec(hf_overrides={"dflash_config": {"target_layer_ids": []}}),
+            {},
+            ValueError,
+            "target_layer_ids",
+            id="empty-target-layers",
+        ),
+        pytest.param(
+            _dflash2_spec(draft_tensor_parallel_size=1),
+            {},
+            NotImplementedError,
+            "leave draft_tensor_parallel_size unset or set it to 8",
+            id="draft-tp1",
+        ),
+        pytest.param(
+            _dflash2_spec(draft_tensor_parallel_size=2),
+            {},
+            NotImplementedError,
+            "leave draft_tensor_parallel_size unset or set it to 8",
+            id="draft-tp2",
+        ),
+        pytest.param(
+            # TP=3 divides neither target (8 KV) nor draft (8 KV) heads:
+            # _check_parallelism fires before _check_speculative.
+            _dflash2_spec(),
+            {"tensor_parallel_size": 3},
+            NotImplementedError,
+            r"use one of \[1, 2, 4, 8\], got 3",
+            id="target-tp-before-draft",
+        ),
+        pytest.param(
+            # TP=4 divides the target's 8 KV heads, so the drafter check fires.
+            _dflash2_spec(
+                hf_overrides={"num_attention_heads": 10, "num_key_value_heads": 2}
+            ),
+            {"tensor_parallel_size": 4},
+            NotImplementedError,
+            r"tensor_parallel_size in \[1, 2\]",
+            id="draft-tp-divisibility",
+        ),
+        pytest.param(
+            # TP=4 divides the drafter's 4 KV heads, exercising the Q-head check.
+            _dflash2_spec(
+                hf_overrides={"num_attention_heads": 10, "num_key_value_heads": 4}
+            ),
+            {"tensor_parallel_size": 4},
+            NotImplementedError,
+            r"tensor_parallel_size in \[1, 2\]",
+            id="draft-q-head-tp-divisibility",
+        ),
+        pytest.param(
+            _dflash2_spec(hf_overrides={"is_causal": True}),
+            {},
+            ValueError,
+            "must be non-causal",
+            id="draft-causal",
+        ),
+        pytest.param(
+            _dflash2_spec(hf_remove=("is_causal",)),
+            {},
+            ValueError,
+            "must be non-causal",
+            id="draft-missing-is-causal",
+        ),
+        pytest.param(
+            _dflash2_spec(hf_overrides={"layer_types": []}),
+            {},
+            ValueError,
+            "non-empty layer_types",
+            id="draft-empty-layer-types",
+        ),
+        pytest.param(
+            _dflash2_spec(
+                hf_overrides={"layer_types": ["sliding_attention", "full_attention"]}
+            ),
+            {},
+            ValueError,
+            "sliding_attention",
+            id="draft-full-attn",
+        ),
+        pytest.param(
+            _dflash2_spec(hf_overrides={"sliding_window": None}),
+            {},
+            ValueError,
+            '"use_sliding_window": true',
+            id="draft-window-none",
+        ),
+        pytest.param(
+            _dflash2_spec(hf_overrides={"rope_parameters": _LINEAR_ROPE}),
+            {},
+            NotImplementedError,
+            "default RoPE",
+            id="draft-rope-type",
+        ),
+    ],
+)
+def test_config_rejects_unsupported_speculative(
+    clean_check_flags, spec, overrides, exc, match
+):
+    with pytest.raises(exc, match=match):
+        TPUBeamConfig.verify_and_update_config(
+            _config_for_checks(speculative_config=spec, **overrides)
+        )
+
+
+def test_config_rejects_other_models_served_drafter(clean_check_flags, monkeypatch):
+    """A DFlash2 drafter served for another model still fails Beam's gate."""
+    monkeypatch.setitem(
+        dflash2_architectures.SERVED_DFLASH2_DRAFT_TARGET_ARCHITECTURES,
+        "DFlash2OtherDraftModel",
+        "OtherForCausalLM",
+    )
+    monkeypatch.setattr(
+        dflash2_architectures,
+        "SERVED_DFLASH2_DRAFT_ARCHITECTURES",
+        dflash2_architectures.SERVED_DFLASH2_DRAFT_ARCHITECTURES
+        | {"DFlash2OtherDraftModel"},
+    )
+    spec = _dflash2_spec(
+        draft_model_config=SimpleNamespace(architectures=["DFlash2OtherDraftModel"])
+    )
+    with pytest.raises(NotImplementedError, match="supports only the DFlash2 drafter"):
+        TPUBeamConfig.verify_and_update_config(
+            _config_for_checks(speculative_config=spec)
+        )
 
 
 @pytest.mark.parametrize("flag", UNSUPPORTED_FLAGS)
@@ -407,6 +719,72 @@ def test_attention_and_mlp_weights_shard_across_tp_ranks(load_beam, fp8):
         model.model.layers[0].self_attn.gate_bias.numel()
         == config.num_attention_heads // size
     )
+
+
+@torch.no_grad()
+def test_aux_hidden_states_capture_the_residual_stream(monkeypatch):
+    """Aux index 0 is the embedding, index i the residual stream after layer i-1."""
+    for name in ("BeamAttention", "BeamMLP", "BeamSparseMoeBlock"):
+        monkeypatch.setattr(beam_model, name, _StubSublayer)
+    for name in ("VocabParallelEmbedding", "ParallelLMHead"):
+        monkeypatch.setattr(beam_model, name, _StubEmbedding)
+    config = BeamConfig(
+        **{
+            **TINY_CONFIG,
+            "num_hidden_layers": 3,
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention"],
+            "mlp_layer_types": ["dense", "sparse", "dense"],
+        }
+    )
+    vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    vllm_config.model_config = SimpleNamespace(hf_config=config, head_dtype=None)
+    vllm_config.compilation_config.mode = CompilationMode.NONE
+    with set_current_vllm_config(vllm_config), set_default_torch_dtype(BF16):
+        model = BeamForCausalLM(vllm_config=vllm_config)
+    generator = torch.Generator().manual_seed(0)
+    for param in model.parameters():
+        scale = 1.0 if param.dim() == 1 else param.shape[-1] ** -0.5
+        param.copy_(_randn(generator, *param.shape, scale=scale))
+    input_ids = torch.randint(config.vocab_size, (9,), generator=generator)
+    positions = torch.arange(9)
+
+    with set_current_vllm_config(vllm_config):
+        plain = model(input_ids, positions)
+        model.model._set_aux_hidden_state_layers((3, 0, 2, 2))
+        assert model.model.aux_hidden_state_layers == (0, 2, 3)
+        hidden, aux = model(input_ids, positions)
+        torch._dynamo.reset()
+        compiled = torch.compile(
+            model.model, backend="eager", fullgraph=True, dynamic=False
+        )
+        comp_hidden, comp_aux = compiled(input_ids, positions)
+
+    # The residual streams, by a manual pass over the layers.
+    inner = model.model
+    eps = config.rms_norm_eps
+    residual = inner.embed_input_ids(input_ids)
+    streams = [residual]
+    normalized = ops.beam_rms_norm(
+        residual, inner.layers[0].input_layernorm.weight, eps
+    )
+    next_weights = [layer.input_layernorm.weight for layer in inner.layers[1:]]
+    for layer, next_weight in zip(inner.layers, [*next_weights, inner.norm.weight]):
+        residual, normalized = layer(positions, residual, normalized, next_weight)
+        streams.append(residual)
+    assert isinstance(plain, torch.Tensor)
+    assert torch.equal(hidden, plain) and torch.equal(plain, normalized)
+    assert torch.equal(comp_hidden, hidden)
+    assert len(aux) == len(comp_aux) == 3
+    for value, comp_value, reference in zip(
+        aux, comp_aux, [streams[0], streams[2], streams[3]], strict=True
+    ):
+        assert torch.equal(value, reference) and torch.equal(comp_value, reference)
+
+    model.model._set_aux_hidden_state_layers(())
+    with set_current_vllm_config(vllm_config):
+        reset_plain = model(input_ids, positions)
+    assert isinstance(reset_plain, torch.Tensor)
+    assert torch.equal(reset_plain, plain)
 
 
 def _randn(generator, *shape, dtype=BF16, scale=1.0):

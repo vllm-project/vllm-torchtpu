@@ -18,9 +18,9 @@ vllm/models/beam/nvidia/model.py, which runs only on CUDA.
 Its Triton kernels are replaced by the PyTorch ops in ops.py; attention,
 linear layers, the fp32 router gate, MoE and the LM head are the stock vLLM
 layers. Left out: the fused K/V cache insert, the low-latency packed
-projection, the fused all-reduce boundary, pipeline parallelism, EAGLE-3 aux
-hidden states, and the separate QKV and gate projections that upstream uses
-when TP exceeds the KV head count.
+projection, the fused all-reduce boundary, pipeline parallelism, and the
+separate QKV and gate projections that upstream uses when TP exceeds the KV
+head count.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
-from vllm.model_executor.models.interfaces import SupportsQuant
+from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsQuant
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -311,8 +311,8 @@ class BeamDecoderLayer(nn.Module):
         "inputs_embeds": 0,
     }
 )
-class BeamModel(nn.Module):
-    """Beam decoder stack; returns the final-normed hidden states."""
+class BeamModel(nn.Module, EagleModelMixin):
+    """Beam decoder stack; returns final-normed states and optional aux states."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -342,29 +342,46 @@ class BeamModel(nn.Module):
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        """The final-normed hidden states, and the aux states if any are set.
+
+        Aux index 0 is the embedding output and index ``i`` the residual
+        stream after layer ``i - 1``, before the next layer's norm, as
+        upstream's ``EagleModelMixin`` captures it.
+        """
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
         hidden_states = inputs_embeds
+        aux_hidden_states: list[torch.Tensor] = []
+        self._maybe_add_hidden_state(aux_hidden_states, 0, hidden_states, None)
         layers = cast(Sequence[BeamDecoderLayer], self.layers)
         normalized_states = ops.beam_rms_norm(
             hidden_states, layers[0].input_layernorm.weight, self.rms_norm_eps
         )
         next_norm_weights = [layer.input_layernorm.weight for layer in layers[1:]]
         next_norm_weights.append(self.norm.weight)
-        for layer, next_norm_weight in zip(layers, next_norm_weights):
+        for layer_idx, (layer, next_norm_weight) in enumerate(
+            zip(layers, next_norm_weights)
+        ):
             hidden_states, normalized_states = layer(
                 positions, hidden_states, normalized_states, next_norm_weight
             )
+            self._maybe_add_hidden_state(
+                aux_hidden_states, layer_idx + 1, hidden_states, None
+            )
         # The last layer applied the final norm.
+        if aux_hidden_states:
+            return normalized_states, aux_hidden_states
         return normalized_states
 
 
 class BeamForCausalLM(nn.Module, SupportsQuant):
     """Beam causal LM on TPU.
 
-    Not MixtureOfExperts (EPLB is rejected), SupportsPP or SupportsEagle3.
+    Not MixtureOfExperts (EPLB is rejected), SupportsPP or SupportsEagle3. The
+    TPU DFlash proposer selects the aux hidden states for its drafter through
+    ``model._set_aux_hidden_state_layers`` (via ``EagleModelMixin``).
     """
 
     # Checkpoint shards of the merged layers (after the mapper), for matching
@@ -420,7 +437,7 @@ class BeamForCausalLM(nn.Module, SupportsQuant):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         assert intermediate_tensors is None, "TPUBeamConfig rejects PP"
         return self.model(input_ids, positions, inputs_embeds)
 

@@ -32,7 +32,13 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
 import vllm_torchtpu.models.beam.dflash2 as dflash2
-from tests.models.beam.test_beam import BF16, FP8_QUANTIZATION_CONFIG, FP32, _randn
+from tests.models.beam.test_beam import (
+    BF16,
+    FP8_QUANTIZATION_CONFIG,
+    FP32,
+    RELEASED_DRAFTER_CONFIG,
+    _randn,
+)
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     VllmCompressedTensorsConfig,
 )
@@ -78,16 +84,7 @@ def _cfg(**overrides):
 
 
 SMALL = _cfg()
-RELEASED = _cfg(
-    vocab_size=151936,
-    hidden_size=5120, intermediate_size=17408, num_hidden_layers=5,
-    num_attention_heads=40, num_key_value_heads=8, head_dim=128, sliding_window=4096,
-    dflash_config=dict(
-        block_size=16, mask_token_id=151935, final_logit_softcapping=30.0,
-        target_layer_ids=[4, 16, 28, 40, 46], selector_rank=256, selector_top_k=16,
-        conv_kernel_size=2, conv_group_size=16,
-    ),
-)  # fmt: skip
+RELEASED = _cfg(**RELEASED_DRAFTER_CONFIG)
 
 
 class _RecordingImpl:
@@ -301,35 +298,9 @@ def test_decoder_layer_keeps_requests_apart(small_layer):
         assert torch.equal(changed[2 * BLOCK_SIZE :], orig[2 * BLOCK_SIZE :])
 
 
-@pytest.mark.parametrize(
-    ("overrides", "tp_size", "exc", "match"),
-    [
-        ({"sliding_window": None}, 1, ValueError, '"use_sliding_window": true'),
-        ({"is_causal": True}, 1, ValueError, "non-causal sliding_attention"),
-        (
-            {"layer_types": ["full_attention", "sliding_attention"]},
-            1, ValueError, "sliding_attention",
-        ),
-        (
-            {"dflash_config": {"conv_kernel_size": 2, "conv_group_size": 7}},
-            1, ValueError, "divide",
-        ),
-        (
-            {"rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0}},
-            1, NotImplementedError, "default RoPE",
-        ),
-        ({}, 3, NotImplementedError, r"tensor_parallel_size in \[1, 2\]"),
-    ],
-    ids=["window-none", "causal", "full-attn", "group-size", "rope-type", "tp"],
-)  # fmt: skip
-def test_decoder_layer_rejects_invalid_configs(
-    build_layer, monkeypatch, overrides, tp_size, exc, match
-):
-    monkeypatch.setattr(
-        dflash2, "get_tensor_model_parallel_world_size", lambda: tp_size
-    )
-    with pytest.raises(exc, match=match):
-        build_layer(_cfg(**overrides))
+def test_decoder_layer_rejects_invalid_group_size(build_layer):
+    with pytest.raises(ValueError, match="divide"):
+        build_layer(_cfg(dflash_config={"conv_kernel_size": 2, "conv_group_size": 7}))
 
 
 def test_decoder_layer_shards_heads_at_tp2(build_layer, monkeypatch):
