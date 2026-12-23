@@ -258,6 +258,7 @@ class TestAdmitOff:
                 self.items.append(r)
 
         truncs: list[int] = []
+        alloc_local_tokens: list[int] = []
 
         class _KVM:
             def truncate_computed_blocks(self, blocks, aligned):
@@ -265,6 +266,7 @@ class TestAdmitOff:
                 return blocks[:1]
 
             def allocate_slots(self, *a, **kw):
+                alloc_local_tokens.append(kw["num_new_computed_tokens"])
                 return ["b"]
 
             def get_blocks(self, _rid):
@@ -309,6 +311,10 @@ class TestAdmitOff:
         sched.connector.ext_tokens = 44
         assert admit_off.admit_one(sched, req, sched.waiting) is True
         assert truncs == [16]
+        assert alloc_local_tokens == [16]
+        assert req.num_computed_tokens == 60
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert sched.connector.updated == [("pt", 44)]
 
         # Window cap and stalled_seq throttling in step_window().
         monkeypatch.setattr(admit_off, "PENDING", {})
