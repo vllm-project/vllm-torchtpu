@@ -289,7 +289,7 @@ def _kda_layer_kernel(
     ring = k.half_steps(n)
     step = pl.program_id(1)
     stripe = k.window_stripe(prefix_ref.shape[0])
-    (rate_w_vmem, rates_vmem, *pair_vmem), scratch = scratch[-12:], scratch[:-12]
+    (features_vmem, features_sem, rate_w_vmem, rates_vmem, *pair_vmem), scratch = scratch[-14:], scratch[:-14]
     mix_small, gather_sems = scratch[:6], scratch[6:9]
     reduce_sems, projection_scratch = scratch[9:14], scratch[14:17]
     gate_w_vmem, rec_vmem, hist_vmem, kda_scratch = scratch[17], scratch[18], scratch[19], scratch[20:]
@@ -306,10 +306,12 @@ def _kda_layer_kernel(
             offset += size
         return result
 
+    def features_copy(b):  # stripe b's gate compression and update rates -> its rows' last 256 columns
+        return pltpu.make_async_copy(features_vmem, normalized_ref.at[pl.ds(b * stripe, stripe), 7168:], features_sem)
+
     @pl.when(step < blocks)
     @_phase("kda_normalize")
     def normalize():
-        rows = pl.ds(step * stripe, stripe)
         mix = views(_kda_mix_shapes(stripe))
         # One pipeline over the steps: the pool is the reduce's only from step blocks + 1; stripe 0's
         # store is awaited in its own step, stripe b >= 1's by step b + 2 <= ring * b, where block b's
@@ -331,19 +333,24 @@ def _kda_layer_kernel(
         # The gate compression and every group's update rates of the rank's rows travel with them. A 128-column
         # product sums each rate as the 1664-column input projection sums its last 128 columns (the same FP32
         # partials in the same order), and each output row and column of it depends on that row and column only.
-        @functools.partial(pl.run_scoped, features=pltpu.VMEM((stripe, 256), jnp.bfloat16))
-        def exchange_features(features):
-            for half, weight in enumerate((gate_w_vmem, rate_w_vmem)):
-                columns = pl.ds(128 * half, 128)
-                if mxu is None:
-                    features[:, columns] = k._dot(mix[2][step % 2], weight[...]).astype(jnp.bfloat16)
-                else:
-                    def store(_, value, columns=columns):
-                        features[:, columns] = value[:, :128].astype(jnp.bfloat16)
-                    mxu.narrow(lambda kt: mix[2][step % 2, :, pl.ds(kt * 256, 256)], weight, store, rows=stripe)
-            copy = pltpu.make_async_copy(features, normalized_ref.at[rows, 7168:], gather_sems[2])
-            copy.start()
-            copy.wait()
+        # Stripe b's copy is awaited where stripe b + 1 reuses the buffer (the last stripe's at step ``blocks``),
+        # before block b's gather at step ring * b; stripe 0's at once, as block 0's gather starts in this step.
+        pl.when(step > 1)(lambda: features_copy(step - 1).wait())
+        for half, weight in enumerate((gate_w_vmem, rate_w_vmem)):
+            columns = pl.ds(128 * half, 128)
+            if mxu is None:
+                features_vmem[:, columns] = k._dot(mix[2][step % 2], weight[...]).astype(jnp.bfloat16)
+            else:
+                def store(_, value, columns=columns):
+                    features_vmem[:, columns] = value[:, :128].astype(jnp.bfloat16)
+                mxu.narrow(lambda kt: mix[2][step % 2, :, pl.ds(kt * 256, 256)], weight, store, rows=stripe)
+        features_copy(step).start()
+        pl.when(step == 0)(lambda: features_copy(0).wait())
+
+    if blocks > 1:
+        @pl.when(step == blocks)
+        def features_landed():
+            features_copy(blocks - 1).wait()
 
     @_phase("kda_gather")
     def gather(block):
@@ -539,6 +546,8 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
         pltpu.VMEM((groups, 3, 128, 128), jnp.float32),  # each group's recurrent state
         pltpu.VMEM((groups, 3, 3, 3, 128), jnp.bfloat16),  # and convolution history
         *kda_scratch[:8], *kda_scratch[10:],
+        pltpu.VMEM((stripe, 256), jnp.bfloat16),  # a stripe's gate compression and update rates
+        pltpu.SemaphoreType.DMA,  # and their copy into the normalized rows
         pltpu.VMEM((width, 128), jnp.bfloat16),  # the groups' update-rate weight
         pltpu.VMEM((unit_rows, 128), jnp.bfloat16),  # a unit's update rates
         pltpu.VMEM((2, 128, 4 * GROUP_HEADS * 128), jnp.bfloat16),  # a tile pair's input projection
