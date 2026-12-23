@@ -111,7 +111,11 @@ def _operands(t, cfg, nl, stacked, moe="ep"):
     per = [_layer_ops(t, cfg, base, l, _moe_of(moe, l, nl)) for l in range(nl)]
     shared = [o for o in base if o.name not in ("qkt_00", "wo_00", "so_00", "kv_00", "idx_00")]
     if not stacked:
-        return shared + [o for p in per for o in p], pages
+        ops = shared + [o for p in per for o in p]
+        # the KA layers' bf16 router copy, cast at load time (served: mkb_layout's bf16 gate copy)
+        ops += [_gate_bf16(f"gate_bf16_{l:02d}", (o,)) for l, p in enumerate(per) if _moe_of(moe, l, nl) == "ka"
+                for o in p if o.name == f"gate_w_{l:02d}"]
+        return ops, pages
     sn = C._scale_name(cfg, 0)
     ops = [o for o in shared if o.name != sn]
     (sco,) = [o for o in shared if o.name == sn]
@@ -130,7 +134,24 @@ def _operands(t, cfg, nl, stacked, moe="ep"):
         b = bs[0]
         ops.append(C.Operand(f"{fam}_stk", (len(bs), *b.shape), b.dtype, b.sharded, None, weight=b.weight,
                              stacked=True, stack=tuple(bs), donate=b.donate))
+    if gate_bf16_on(moe):
+        ops.append(_gate_bf16("gate_bf16_stk", tuple(fams["gate_w"])))
     return ops, pages
+
+
+def gate_bf16_on(moe):
+    """The router reads bf16(gate) (router_prec bf16): mixed programs always, EP ones under WS_GATE_BF16 (default)."""
+    return moe == "mix" or (moe == "ep" and os.environ.get("WS_GATE_BF16", "1") == "1")
+
+
+def _gate_bf16(name, srcs):
+    """bf16 copy of the f32 router weights (one layer, or the [L, E, H] stack of srcs), built by the pool at load
+    time like the served bf16 gate stack, so the timed program carries no per-call f32 -> bf16 convert."""
+    s0 = srcs[0]
+    if len(srcs) == 1 and not name.endswith("_stk"):
+        return C.Operand(name, s0.shape, BF16, s0.sharded, weight=True, derive=(lambda x: x.astype(BF16), srcs))
+    return C.Operand(name, (len(srcs), *s0.shape), BF16, s0.sharded, weight=True, stacked=True,
+                     derive=(lambda *xs: jnp.stack([x.astype(BF16) for x in xs]), srcs))
 
 
 def _form(t, cfg):
@@ -164,7 +185,7 @@ def ws_seq_fn(o, cfg, nl, moe="ep"):
         if _moe_of(moe, l, nl) == "ka":  # the MODE=full KA layer's MoE block (Kernel A, TP-dense, qkvn)
             from vllm_torchtpu.kernels.experimental.mkb import ws_ka
             qkv, res = ws_ka.ka_moe(
-                xa, res, w("norm_w"), w("gate_w").astype(BF16), w("bias"), w("sh_w1"), w("sh_s1"), w("sh_w2"),
+                xa, res, w("norm_w"), w("gate_bf16"), w("bias"), w("sh_w1"), w("sh_s1"), w("sh_w2"),
                 w("sh_s2"), w("tw")[None], w("ts")[None], jnp.zeros((), I32), n=cfg.n, rank_axis="x", qkv_next=nxt,
                 ar=ar, ar_tab=tab, interpret=cfg.interpret, valid=valid)
         elif moe == "tp":
@@ -197,10 +218,8 @@ def ws_period_fn(o, cfg, nl, moe="ep", bskip=None, pre=None):
     nq = o["qkv"].shape[1]
     ar, tab = _form(t, cfg)
     form = None if ar in (None, "flat") else (ar[5:] if ar.startswith("hier_") else ar)
-    gate = o["gate_w_stk"]
-    if moe == "mix" or (moe == "ep" and os.environ.get("WS_GATE_BF16", "1") == "1"):
-        # the router reads bf16(gate) (router_prec bf16): a bf16 stack is the same bits, half the Kernel A VMEM
-        gate = gate.astype(BF16)
+    # the router reads bf16(gate) (router_prec bf16): a bf16 stack is the same bits, half the Kernel A VMEM
+    gate = o["gate_bf16_stk"] if gate_bf16_on(moe) else o["gate_w_stk"]
     r = lambda nm, n: o[f"{nm}_stk"].reshape(nl, 1, n).astype(F32)  # noqa: E731
     small = dict(nw=r("norm_w", h), bias=r("bias", gate.shape[1]), s1=r("sh_s1", o["sh_s1_stk"].shape[1]),
                  s2=r("sh_s2", h), gate=gate, w1s=o["sh_w1_stk"], w2s=o["sh_w2_stk"])
