@@ -74,12 +74,14 @@ def _sparsecore_top_k(
     k: int,
     lengths: jax.Array,
     scheduling_group_id: int | None = None,
-) -> jax.Array:
+    return_scores: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """V4's SparseCore top-k (`kernels/deepseek_v4/sparsecore_topk.py`).
 
     Same set as ``jax.lax.top_k`` over the finite scores (ties at the k-th
     value by lowest index), unordered, ``-1`` suffix-padded; ``-inf`` and
-    columns ``>= lengths`` are never selected.
+    columns ``>= lengths`` are never selected. ``return_scores`` also returns
+    each winner's score bits (int32), slot for slot.
     """
     from jax.sharding import PartitionSpec as P
 
@@ -96,9 +98,15 @@ def _sparsecore_top_k(
             jnp.arange(scores.shape[1]) < lengths[:, None], scores, -jnp.inf
         )
         values, ids = jax.lax.top_k(masked, k)
-        return jnp.where(values > -jnp.inf, ids, -1)
+        ids = jnp.where(values > -jnp.inf, ids, -1)
+        if return_scores:
+            return ids, jax.lax.bitcast_convert_type(values, jnp.int32)
+        return ids
     select = functools.partial(
-        sparsecore_topk, k=k, scheduling_group_id=scheduling_group_id
+        sparsecore_topk,
+        k=k,
+        scheduling_group_id=scheduling_group_id,
+        return_scores=return_scores,
     )
     try:
         mesh = get_vllm_model_wrapper_context().mesh
@@ -109,7 +117,7 @@ def _sparsecore_top_k(
         lambda s, n: select(s, row_lengths=n),
         mesh=mesh,
         in_specs=(P(), P()),
-        out_specs=P(),
+        out_specs=(P(), P()) if return_scores else P(),
         check_vma=False,
     )(scores, lengths)
 
@@ -165,6 +173,31 @@ def _visible_top_k(
     )
 
 
+def _force_newest(published, bits, newest):
+    """The top-k set ``published`` (unordered, winners' score bits ``bits``)
+    as if block ``newest`` scored +inf.
+
+    Rows already holding it are unchanged. Otherwise it takes a free slot
+    (-1) or, in a full row, the last winner's (lowest score, highest ID
+    among equals): the block a forced one would have displaced.
+    """
+    held = jnp.any(published == newest[:, None], axis=1, keepdims=True)
+    free = published < 0
+    # The top-k's order: sparsecore_topk's monotone key of the bits (-0.0
+    # below +0.0).
+    keys = bits ^ ((bits >> 31) & jnp.int32(0x7FFFFFFF))
+    top = jnp.iinfo(jnp.int32).max
+    lowest = ~free & (
+        keys == jnp.min(jnp.where(free, top, keys), axis=1, keepdims=True)
+    )
+    last = jnp.argmax(jnp.where(lowest, published, -1), axis=1, keepdims=True)
+    first_free = jnp.argmax(free, axis=1, keepdims=True)
+    target = jnp.where(jnp.any(free, axis=1, keepdims=True), first_free, last)
+    slots = jnp.arange(published.shape[1])[None, :]
+    displaced = ~held & (slots == target) & (newest[:, None] >= 0)
+    return jnp.where(displaced, newest[:, None], published)
+
+
 def _publish_candidate_blocks(
     scores,
     lengths,
@@ -173,11 +206,32 @@ def _publish_candidate_blocks(
     unordered,
     *,
     block_scores=None,
+    maxima=None,
     scheduling_group_id=None,
 ):
-    """Match vLLM candidate_blocks.py: per-query block maxima and newest block."""
+    """Match vLLM candidate_blocks.py: per-query block maxima and newest block.
+
+    ``maxima``: the scores' block maxima as the scorer leaves them (anything
+    past each row's length); in place of ``block_scores``, it is ranked within
+    each row's visible blocks and the newest block forced in afterwards, which
+    saves materializing the visible block scores.
+    """
     rows, width = scores.shape
     lengths = jnp.clip(lengths, 0, width)
+    block_lengths = (lengths + block_size - 1) // block_size
+    if maxima is not None:
+        blocks = maxima.shape[1]
+        cand_k = min(count, blocks)
+        # Its caller, the decode path's folded selection, is unordered and
+        # 1M keys wide: it always meets these.
+        if not (unordered and blocks >= 2048 and blocks % 16 == 0 and cand_k % 16 == 0):
+            raise ValueError("Maxima publication runs the SparseCore top-k only")
+        visible = jnp.minimum(block_lengths, blocks)
+        published, bits = _sparsecore_top_k(
+            maxima, cand_k, visible, scheduling_group_id, return_scores=True
+        )
+        published = _force_newest(published.astype(jnp.int32), bits, visible - 1)
+        return jnp.pad(published, ((0, 0), (0, count - cand_k)), constant_values=-1)
     if block_scores is None:
         block_scores = publication.candidate_block_scores(
             scores, lengths, block_size=block_size
@@ -185,7 +239,6 @@ def _publish_candidate_blocks(
     blocks = block_scores.shape[1]
     cand_k = min(count, blocks)
     if unordered and blocks >= 2048 and blocks % 16 == 0 and cand_k % 16 == 0:
-        block_lengths = (lengths + block_size - 1) // block_size
         published = _sparsecore_top_k(
             block_scores,
             cand_k,

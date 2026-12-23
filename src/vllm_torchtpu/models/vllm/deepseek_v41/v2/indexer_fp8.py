@@ -15,7 +15,6 @@ from vllm_torchtpu.kernels.deepseek_v41 import (
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection import (
     block_topk,
-    publication,
     streaming_topk,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
@@ -914,9 +913,7 @@ def _select_fp8_indexer_jax(
                 candidates.shape[1],
                 block_size,
                 unordered,
-                block_scores=publication.visible_block_scores(
-                    maxima, row_lengths, block_size=block_size
-                ),
+                maxima=maxima,
                 scheduling_group_id=group,
             )
         if block_select:
