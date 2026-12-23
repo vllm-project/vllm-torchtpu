@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for GaaD (Grammar-as-a-Draft) draft-row planning."""
+"""CPU tests for GaaD (Grammar-as-a-Drafter) draft-row planning."""
 
 from __future__ import annotations
 
@@ -281,13 +281,7 @@ def test_check_config_rejects_bad_options(options, match):
         gaad.check_config(_vllm_config(_DRAFTER, gaad=options))
 
 
-def test_check_config_rejects_async_scheduling():
-    config = _vllm_config(_DRAFTER, async_scheduling=True, gaad={"draft_tokens": 3})
-    with pytest.raises(ValueError, match="async_scheduling=False"):
-        gaad.check_config(config)
-
-
-def test_check_config_accepts_sync_scheduling():
+def test_check_config_accepts_valid_options():
     config = _vllm_config(_DRAFTER, async_scheduling=False, gaad={"draft_tokens": 3})
     gaad.check_config(config)
 
@@ -307,6 +301,171 @@ def test_the_drafter_fills_only_its_share_of_the_row():
     assert request.spec_token_ids == [1, 2, 3]
 
 
+def test_a_skipped_request_keeps_the_drafters_share():
+    skipped = _request(request_id="s", spec_token_ids=[7, 8, 9], is_prefill_chunk=True)
+    scheduler = SimpleNamespace(
+        structured_output_manager=_manager(),
+        num_spec_tokens=7,
+        running=[skipped],
+        vllm_config=_vllm_config(_DRAFTER, gaad={"draft_tokens": 2}),
+    )
+    assert gaad.plan_running_requests(scheduler) == {}
+    assert skipped.spec_token_ids == [7, 8]
+
+
 def test_draft_limit_is_the_row_without_draft_tokens():
     assert gaad.draft_limit(_vllm_config(_DRAFTER)) == 7
     assert gaad.draft_limit(_vllm_config(_DRAFTER, gaad={})) == 7
+
+
+@pytest.mark.parametrize("gaad_enabled", [True, False])
+def test_patch_scheduler_plans_real_scheduler_with_xgrammar(
+    monkeypatch, tmp_path, gaad_enabled
+):
+    import torch
+    import xgrammar
+    from transformers import LlamaConfig
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        ModelConfig,
+        ParallelConfig,
+        SchedulerConfig,
+        SpeculativeConfig,
+        VllmConfig,
+    )
+    from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+    )
+    from vllm.v1.request import Request, RequestStatus
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    monkeypatch.setattr(Scheduler, "schedule", Scheduler.schedule)
+    monkeypatch.setattr(Scheduler, "_tpu_gaad_patched", False, raising=False)
+    monkeypatch.setattr(
+        SchedulerOutput,
+        "scheduled_spec_decode_flags",
+        getattr(SchedulerOutput, "scheduled_spec_decode_flags", None),
+        raising=False,
+    )
+    gaad.patch_scheduler()
+
+    model_dir = tmp_path / "tiny-llama"
+    LlamaConfig(
+        vocab_size=16,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        max_position_embeddings=128,
+    ).save_pretrained(model_dir)
+
+    block_size = 16
+    spec_config = SpeculativeConfig(
+        model="ngram",
+        num_speculative_tokens=7,
+        prompt_lookup_max=3,
+        prompt_lookup_min=1,
+    )
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(model_dir),
+            tokenizer=str(model_dir),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+        ),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=4,
+            max_num_batched_tokens=64,
+            max_model_len=128,
+            enable_chunked_prefill=True,
+            is_encoder_decoder=False,
+            async_scheduling=False,
+            disable_hybrid_kv_cache_manager=True,
+        ),
+        cache_config=CacheConfig(
+            block_size=block_size,
+            gpu_memory_utilization=0.9,
+            cache_dtype="auto",
+            enable_prefix_caching=False,
+        ),
+        parallel_config=ParallelConfig(),
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=spec_config,
+        additional_config={"gaad": {"draft_tokens": 2}} if gaad_enabled else {},
+    )
+    num_blocks = 16
+    vllm_config.cache_config.num_gpu_blocks = num_blocks
+    register_all_kvcache_specs(vllm_config)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layer0"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=16,
+                    dtype=torch.bfloat16,
+                ),
+            )
+        ],
+    )
+    manager = StructuredOutputManager(vllm_config)
+    manager.tokenizer = _Tokenizer()
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        structured_output_manager=manager,
+        block_size=block_size,
+    )
+
+    ebnf = r'root ::= "{\"a\":" ("x" | "y") "}"'
+    encoded_vocab = [VOCAB.get(i, f"<t{i}>") for i in range(16)]
+    tokenizer_info = xgrammar.TokenizerInfo(encoded_vocab, vocab_size=16)
+    compiler = xgrammar.GrammarCompiler(tokenizer_info)
+    compiled = compiler.compile_grammar(xgrammar.Grammar.from_ebnf(ebnf))
+    matcher = xgrammar.GrammarMatcher(compiled)
+
+    params = SamplingParams(
+        max_tokens=16,
+        ignore_eos=True,
+        structured_outputs=StructuredOutputsParams(grammar=ebnf),
+    )
+    request = Request(
+        request_id="gaad-req",
+        prompt_token_ids=[10, 4],
+        sampling_params=params,
+        pooling_params=None,
+    )
+    assert request.structured_output_request is not None
+    request.structured_output_request.grammar = SimpleNamespace(
+        matcher=matcher,
+        is_terminated=matcher.is_terminated,
+    )
+    scheduler.requests[request.request_id] = request
+    scheduler.kv_cache_manager.allocate_slots(request, request.num_tokens)
+    request.status = RequestStatus.RUNNING
+    request.num_computed_tokens = request.num_tokens
+    request.append_output_token_ids(10)
+    request.spec_token_ids = [1, 2, 3, 7]
+    scheduler.running.append(request)
+
+    output = scheduler.schedule()
+
+    if gaad_enabled:
+        assert output.scheduled_spec_decode_tokens == {"gaad-req": [1, 2, 3]}
+        assert output.scheduled_spec_decode_flags == {"gaad-req": [G, G, G]}
+        # Planning must roll the real xgrammar matcher back to its prior state.
+        assert matcher.find_jump_forward_string() == '{"a":'
+    else:
+        assert output.scheduled_spec_decode_tokens == {"gaad-req": [1, 2, 3, 7]}
+        assert output.scheduled_spec_decode_flags is None

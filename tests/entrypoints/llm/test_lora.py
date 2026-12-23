@@ -157,21 +157,23 @@ def _projection_shapes(config):
     }
 
 
-@pytest.fixture(scope="module")
-def merged_model(adapters, tmp_path_factory):
-    """The base checkpoint with adapter "a" folded into its weights,
+def _merge_adapter(adapter_path, out_dir):
+    """Writes the base checkpoint with an adapter folded into its weights,
     W += (alpha / r) B @ A, computed without vLLM's LoRA path."""
     base = Path(
         snapshot_download(
             MODEL_NAME, allow_patterns=["*.json", "*.safetensors", "*.txt"]
         )
     )
-    out = tmp_path_factory.mktemp("merged")
+    out = Path(out_dir)
     for path in base.iterdir():
         if path.name != "model.safetensors":
             # copyfile rather than copy: the cached files are read-only.
             shutil.copyfile(path, out / path.name)
-    adapter = Path(adapters["a"].lora_path)
+    config_path = out / "config.json"
+    config = json.loads(config_path.read_text())
+    tied = bool(config.get("tie_word_embeddings"))
+    adapter = Path(adapter_path)
     adapter_config = json.loads((adapter / "adapter_config.json").read_text())
     scaling = adapter_config["lora_alpha"] / adapter_config["r"]
     lora = load_file(adapter / "adapter_model.safetensors")
@@ -181,10 +183,24 @@ def merged_model(adapters, tmp_path_factory):
             continue
         lora_b = lora[key.replace("lora_A", "lora_B")]
         name = key.removeprefix("base_model.model.").replace(".lora_A", "")
-        merged = weights[name].float() + scaling * (lora_b @ lora_a)
-        weights[name] = merged.to(weights[name].dtype)
+        if name == "lm_head.weight" and tied:
+            # vLLM ties lm_head to embed_tokens when loading a tied checkpoint;
+            # untie it so the delta applies only to lm_head.
+            base_weight = weights["model.embed_tokens.weight"]
+            config["tie_word_embeddings"] = False
+            config_path.write_text(json.dumps(config, indent=2) + "\n")
+        else:
+            base_weight = weights[name]
+        merged = base_weight.float() + scaling * (lora_b @ lora_a)
+        weights[name] = merged.to(base_weight.dtype)
     save_file(weights, out / "model.safetensors", metadata={"format": "pt"})
     return str(out)
+
+
+@pytest.fixture(scope="module")
+def merged_model(adapters, tmp_path_factory):
+    """The base checkpoint with adapter "a" folded into its weights."""
+    return _merge_adapter(adapters["a"].lora_path, tmp_path_factory.mktemp("merged"))
 
 
 @contextlib.contextmanager
