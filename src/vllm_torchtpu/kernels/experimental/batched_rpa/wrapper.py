@@ -1293,14 +1293,9 @@ def schedule_capacity(
     tile_options: configs.TileOptions = configs.DEFAULT_TILE_OPTIONS,
     total_q_tokens: int = 0,
 ) -> tuple[int, int, int]:
-    """(pairs, bq, bkv): how many (query block, KV block) pairs one ``mode``
-    call over ``num_seqs`` sequences of ``pages_per_seq`` pages can
-    schedule without dropping a step, and the query and KV tiles it plans
-    with, as ragged_paged_attention picks them (no sliding window) for
-    DECODE queries of up to ``decode_query_size`` tokens, a speculative
-    verify window. The runner refuses a step that needs more pairs. A
-    non-causal call plans the same tiles and, wherever a step can overflow,
-    holds the same pairs; it only schedules more of them for a step.
+    """(pairs, bq, bkv): the (query block, KV block) pairs one ``mode`` call
+    of this shape schedules without dropping a step, and the query and KV tiles
+    it plans for DECODE queries of up to ``decode_query_size`` tokens.
 
     ``tile_options`` is ragged_paged_attention's argument of that name, and
     a caller passes the object the layer's kernel runs with: its decode
@@ -1320,15 +1315,6 @@ def schedule_capacity(
     0, the default, plans one MXU width, which divides the bq of every
     call while the page size is a power of two: it counts no fewer pairs
     than a call schedules, and more for a call with a larger bq.
-
-    The schedule kernel packs one pair per lane of every step, so the HBM
-    schedule holds max_schedule_size_multiplier * max_steps_ub * batch_size
-    pairs. The multiplier grows with the token bucket, but a step can
-    overflow only in a bucket whose worst case is past MAX_SCHEDULE_CHUNKS,
-    and there the multiplier is the cap (or the serving value, if larger).
-    In every other bucket the schedule holds the worst case, so no step
-    overflows it. The pairs at the cap are therefore exact wherever a step
-    can overflow, and no step that fits is refused.
     """
     if vmem_limit_bytes is None:
         vmem_limit_bytes = cast(int, pltpu.get_tpu_info().vmem_capacity_bytes)

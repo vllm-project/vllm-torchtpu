@@ -326,6 +326,11 @@ def test_only_the_batched_kernel_reports_a_schedule_bound(vllm_config_context):
         (PallasBatchedRPAAttentionBackendImpl, {}, True),
         (PallasBatchedRPAAttentionBackendImpl, {"_pcp_streaming": True}, False),
         (PallasBatchedRPAAttentionBackendImpl, {"dcp_world_size": 4}, False),
+        (
+            PallasBatchedRPAAttentionBackendImpl,
+            {"kv_replicated_over_dcp": True, "use_causal_mask": False},
+            False,
+        ),
         (PallasBatchedRPAAttentionBackendImpl, {"rpa_kernel_bundled": object()}, False),
         (PallasBatchedRPAAttentionBackendImpl, {"head_size": 64}, False),
         (PallasBatchedRPAAttentionBackendImpl, {"sliding_window": 4096}, False),
@@ -345,6 +350,7 @@ def test_only_the_batched_kernel_reports_a_schedule_bound(vllm_config_context):
         "batched",
         "pcp",
         "dcp",
+        "dcp-replicated-draft",
         "bundled",
         "head-dim-64",
         "sliding-window",
@@ -363,6 +369,7 @@ def test_only_a_one_pass_batched_layer_reports_its_schedule(impl_cls, state, run
     defaults = dict(
         _pcp_streaming=False,
         dcp_world_size=1,
+        kv_replicated_over_dcp=False,
         rpa_kernel_bundled=None,
         head_size=256,
         sliding_window=None,

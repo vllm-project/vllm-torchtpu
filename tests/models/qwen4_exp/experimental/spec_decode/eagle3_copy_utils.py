@@ -57,7 +57,7 @@ def make_chunk(
     attn_ctx=None,
     hidden_states=None,
     draft_lengths=None,
-    sequence_layout_plan=None,
+    pcp_draft_layout=None,
 ):
     """Build a DraftChunkInputs for tests. aux/attn_ctx are only needed by
     paths that consume them; _prepare_draft_inputs does not touch attn_ctx, so
@@ -80,6 +80,6 @@ def make_chunk(
         hidden_states=hidden_states,
         draft_lengths=draft_lengths,
     )
-    if sequence_layout_plan is not None:
-        chunk.sequence_layout_plan = sequence_layout_plan
+    if pcp_draft_layout is not None:
+        chunk.pcp_draft_layout = pcp_draft_layout
     return chunk
