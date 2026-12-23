@@ -903,21 +903,30 @@ def _golden_name_for_config(manifest: EvalManifest, load_spec: LoadSpec) -> str 
     return None
 
 
+def _display_rel_path(path: Path, repo_root: Path) -> str:
+    """Format `path` relative to `repo_root` so host paths never leak."""
+    try:
+        return str(path.resolve().relative_to(repo_root.resolve()))
+    except ValueError:
+        return path.name
+
+
 def resolve_golden_path(
     contract: ContractPaths, manifest: EvalManifest, load_spec: LoadSpec, golden: str
 ) -> Path:
     """Resolve a manifest's golden path, which the freeze check must also see."""
+    manifest_label = _display_rel_path(manifest.path, contract.repo_root)
     golden_path = _safe_rel_path(
-        contract.repo_root, golden, label=f"{manifest.path}: golden"
+        contract.repo_root, golden, label=f"{manifest_label}: golden"
     )
     if not golden_path.is_relative_to(contract.baselines_dir):
         raise ValueError(
-            f"{manifest.path}: golden {golden!r} must live under "
+            f"{manifest_label}: golden {golden!r} must live under "
             f"{contract.baselines_dir.relative_to(contract.repo_root)}"
         )
     if not golden_path.name.endswith(BASELINE_SUFFIX):
         raise ValueError(
-            f"{manifest.path}: golden {golden!r} must end in {BASELINE_SUFFIX}"
+            f"{manifest_label}: golden {golden!r} must end in {BASELINE_SUFFIX}"
         )
     # `--config <engine>` runs the default evaluation but finds its goldens by
     # name, so another name would gate the two entry points differently.
@@ -925,7 +934,7 @@ def resolve_golden_path(
         expected = _golden_name_for_config(manifest, load_spec)
         if expected and golden_path != contract.baselines_dir / expected:
             raise ValueError(
-                f"{manifest.path}: the default evaluation must name golden "
+                f"{manifest_label}: the default evaluation must name golden "
                 f"{expected!r}, which --config uses, got {golden!r}"
             )
     return golden_path
@@ -937,6 +946,7 @@ def validate_golden_meta(
     label: str,
     manifest: EvalManifest,
     load_spec: LoadSpec,
+    repo_root: Path | None = None,
 ) -> None:
     """Validate a golden JSON object's `_meta` block against manifest and load."""
     meta = data.get("_meta")
@@ -971,9 +981,14 @@ def validate_golden_meta(
             f"does not match manifest accelerator {manifest.accelerator!r}"
         )
     if not baseline_policy._json_equal(meta.get("params"), load_spec.params):
+        load_ref = (
+            _display_rel_path(load_spec.path, repo_root)
+            if repo_root is not None
+            else f"load {load_spec.load_id!r}"
+        )
         raise StaleGoldenParamsError(
             f"{label}: _meta.params={meta.get('params')!r} does not match "
-            f"params {load_spec.params!r} of {load_spec.path}; calibrate the golden "
+            f"params {load_spec.params!r} of {load_ref}; calibrate the golden "
             "again after a load changes"
         )
 

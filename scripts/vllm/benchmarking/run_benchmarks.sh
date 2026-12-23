@@ -228,9 +228,11 @@ else
 fi
 
 if [ -n "$EVAL_REF" ]; then
-    # Under --eval, ignore ambient caller benchmark overrides so the declared
-    # load owns the protocol; BENCHMARK_WARMUP_RUNS remains allowed.
-    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE EXTRA_BENCH_ARGS BENCHMARK_EXTRA_BODY
+    # Under --eval, ignore ambient caller benchmark/eval overrides so the
+    # declared load owns the protocol; BENCHMARK_WARMUP_RUNS remains allowed.
+    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE EXTRA_BENCH_ARGS \
+        BENCHMARK_EXTRA_BODY EXTRA_LM_EVAL_MODEL_ARGS LM_EVAL_GEN_KWARGS \
+        BENCHMARK_MODE MM_EVAL_LIMIT MM_EVAL_BATCH_SIZE
 fi
 
 # Defaults (config can override)

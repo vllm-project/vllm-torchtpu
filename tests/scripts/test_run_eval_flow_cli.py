@@ -22,6 +22,7 @@ gateway. Nothing writes to the repository tree or kills host processes.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -3129,12 +3130,18 @@ def test_eval_manifest_trap_exits_2_on_error_and_preserves_term_signal(flow):
         text=True,
         start_new_session=True,
     )
-    deadline = time.monotonic() + 10.0
-    while not marker.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert marker.exists(), "lm_eval stub did not start in time"
-    os.killpg(child.pid, signal.SIGTERM)
-    out, err = child.communicate(timeout=10)
+    try:
+        deadline = time.monotonic() + 10.0
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.exists(), "lm_eval stub did not start in time"
+        os.killpg(child.pid, signal.SIGTERM)
+        out, err = child.communicate(timeout=10)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        if child.poll() is None:
+            child.wait(timeout=5)
     assert child.returncode == 143, f"STDOUT:\n{out}\nSTDERR:\n{err}"
     term_payload = json.loads((flow.results_dir / "gate_result.json").read_text())
     assert term_payload["verdict"] == "ERROR"
@@ -3144,16 +3151,17 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
     """Under --eval only, stale gate_result.json is cleared immediately."""
     eval_id = _seed_eval_manifest_fixture(flow, config_name="early-stale")
 
-    # 1. Explicit --results-dir with early --base-url "" error.
+    # 1. Explicit --results-dir with early --base-url "" error writes ERROR gate.
     stale_explicit = flow.results_dir / "gate_result.json"
     stale_explicit.write_text(json.dumps({"verdict": "PASS"}))
     proc_url = _run_eval_manifest(
         flow, eval_id, "--base-url", "", env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
     )
     assert proc_url.returncode == 1
-    assert not stale_explicit.exists() or (
-        json.loads(stale_explicit.read_text())["verdict"] == "ERROR"
-    )
+    assert stale_explicit.exists()
+    explicit_payload = json.loads(stale_explicit.read_text())
+    assert explicit_payload["verdict"] == "ERROR"
+    assert "--base-url cannot be empty" in explicit_payload["message"]
 
     # 2. Default results dir via ARTIFACTS_DIR (no --results-dir flag) + resolve fail.
     artifacts_dir = flow._tmp_path / "artifacts"
@@ -3180,9 +3188,37 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
         text=True,
     )
     assert proc_default.returncode == 1
-    assert not stale_default.exists() or (
-        json.loads(stale_default.read_text())["verdict"] == "ERROR"
+    assert stale_default.exists()
+    default_payload = json.loads(stale_default.read_text())
+    assert default_payload["verdict"] == "ERROR"
+    assert "failed to resolve evaluation manifest" in default_payload["message"]
+
+    # 2b. Invalid YAML manifest in default results dir deletes stale gate without
+    # writing a new file (since the manifest cannot be parsed).
+    bad_eval_id = "early-stale-invalid"
+    (flow._bench_dir / "evals" / f"{bad_eval_id}.yaml").write_text(":\n  - [bad\n")
+    bad_default_dir = artifacts_dir / bad_eval_id
+    bad_default_dir.mkdir(parents=True)
+    stale_bad = bad_default_dir / "gate_result.json"
+    stale_bad.write_text(json.dumps({"verdict": "PASS"}))
+    proc_bad = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_eval_flow.sh"),
+            "--eval",
+            bad_eval_id,
+            "--skip-db-upload",
+            *flow.host_args,
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(
+            {"ARTIFACTS_DIR": str(artifacts_dir), "TPU_ACCELERATOR_TYPE": "tpu7x"}
+        ),
+        capture_output=True,
+        text=True,
     )
+    assert proc_bad.returncode == 1
+    assert not stale_bad.exists()
 
     # 3. Legacy --config run leaves any existing gate_result.json alone on error.
     legacy_dir = flow._tmp_path / "legacy_results"
@@ -3210,9 +3246,69 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
 
 
 def test_eval_manifest_unsets_caller_bench_env_vars_and_keeps_warmup(flow):
-    """Under --eval, ambient bench env vars are unset while warmup stays allowed."""
+    """Under --eval, ambient protocol env vars are unset while warmup stays allowed."""
     flow.stub_python_script("upload_results")
     eval_id = _seed_eval_manifest_fixture(flow, config_name="env-isolation")
+    # Use a fallback assignment for BENCHMARK_TEMPERATURE so an ambient value
+    # would leak if run_eval_flow.sh failed to unset it.
+    flow.write_config(
+        "env-isolation",
+        f'MODEL="{_CONFIG_MODEL}"\n'
+        "TENSOR_PARALLELISM=1\n"
+        "DATA_PARALLELISM=1\n"
+        'ISL_OSL_CONFIGS="1024:1024"\n'
+        'CONCURRENCY_OPTIONS="64"\n'
+        "NUM_PROMPTS=320\n"
+        "RANDOM_RANGE_RATIO=0.8\n"
+        'BENCHMARK_TEMPERATURE="${BENCHMARK_TEMPERATURE:-0}"\n'
+        "EVAL_TOLERANCE=0.02\n",
+    )
+    # Include an evalscope load with omitted limit/num_concurrent so ambient
+    # MM_EVAL_LIMIT / MM_EVAL_BATCH_SIZE would leak if not unset.
+    (flow._bench_dir / "loads" / "mmmu_pro_defaults.yaml").write_text(
+        "schema_version: 1\n"
+        "id: mmmu_pro_defaults\n"
+        "kind: accuracy\n"
+        "runner: evalscope\n"
+        "suite: mmmu_pro\n"
+        "params: {}\n"
+    )
+    mm_baseline = (
+        flow._bench_dir / "baselines" / "eval" / "env-isolation.mmmu_pro.baseline.json"
+    )
+    mm_baseline.write_text(
+        json.dumps(
+            {
+                "_meta": {
+                    "schema_version": 1,
+                    "engine": "env-isolation",
+                    "load": "mmmu_pro_defaults",
+                    "accelerator": "v7x",
+                    "params": {},
+                },
+                "mmmu_pro": {"acc,none": 0.5},
+            }
+        )
+    )
+    (flow._bench_dir / "evals" / f"{eval_id}.yaml").write_text(
+        "schema_version: 1\n"
+        f"id: {eval_id}\n"
+        "engine: env-isolation\n"
+        "accelerator: v7x\n"
+        "checks:\n"
+        "  - load: mmlu_pro\n"
+        "    golden: scripts/vllm/benchmarking/baselines/eval/"
+        "env-isolation.mmlu_pro.baseline.json\n"
+        "    gate: required\n"
+        "  - load: mmmu_pro_defaults\n"
+        "    golden: scripts/vllm/benchmarking/baselines/eval/"
+        "env-isolation.mmmu_pro.baseline.json\n"
+        "    gate: required\n"
+        "  - load: bench_serve_1k1k_c64\n"
+        "    golden: scripts/vllm/benchmarking/baselines/perf/v7x/"
+        "env-isolation.baseline.json\n"
+        "    gate: required\n"
+    )
 
     proc = _run_eval_manifest(
         flow,
@@ -3225,6 +3321,11 @@ def test_eval_manifest_unsets_caller_bench_env_vars_and_keeps_warmup(flow):
             "BENCHMARK_TEMPERATURE": "0.9",
             "EXTRA_BENCH_ARGS": "--num-prompts 3",
             "BENCHMARK_EXTRA_BODY": '{"leaked": true}',
+            "EXTRA_LM_EVAL_MODEL_ARGS": "num_concurrent=7",
+            "LM_EVAL_GEN_KWARGS": "max_gen_toks=5",
+            "BENCHMARK_MODE": "spec_bench",
+            "MM_EVAL_LIMIT": "99",
+            "MM_EVAL_BATCH_SIZE": "11",
             "BENCHMARK_WARMUP_RUNS": "1",
         },
     )
@@ -3235,10 +3336,16 @@ def test_eval_manifest_unsets_caller_bench_env_vars_and_keeps_warmup(flow):
     assert cfg["benchmark_extra_body"] is None
     assert cfg["benchmark_warmup_runs"] == 1
     bench_argv = flow.argv("vllm")
+    assert "bench" in bench_argv
     assert "sharegpt" not in bench_argv
     assert "/tmp/should-not-leak.json" not in bench_argv
     assert '{"leaked": true}' not in bench_argv
     assert "3" not in bench_argv
+    lm_argv = flow.argv("lm_eval")
+    assert all("num_concurrent=7" not in arg for arg in lm_argv)
+    assert all("max_gen_toks=5" not in arg for arg in lm_argv)
+    assert flow.values("evalscope", "--limit") == ["4"]
+    assert flow.values("evalscope", "--eval-batch-size") == ["128"]
 
 
 _YAML_ENGINE = "qwen3.5-35b-fp8-tp4-ep"
