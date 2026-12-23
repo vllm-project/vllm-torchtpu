@@ -7754,32 +7754,9 @@ class TPUModelRunner(GPUModelRunner):
         binding_only: bool = False,
         num_seqs: int | None = None,
     ) -> dict[str, tuple[int, int, int]] | None:
-        """(pairs, bq, bkv) the batched attention kernel can schedule in
-        one step, per kernel mode ("decode", "mixed"), for the sequence and
-        page counts the kernel is called with in the context bucket; None
-        when no attention layer runs that kernel. With ``binding_only``,
-        also None when no step of the bucket can need more pairs than that,
-        so there is nothing to check.
-
-        It is sized from those layers' own heads and head size. When a
-        model's layers differ in shape (Gemma 4 gives its full-attention
-        layers `global_head_dim`), its model-wide head size and KV heads are
-        the largest over all its layers, which need not be those layers'.
-        Layers of more than one shape are each sized, and the capacity takes
-        the fewest pairs and the smallest query and KV tiles: it counts at
-        least as many pairs as any of them schedules, so it refuses every
-        step one of them would overflow, and may refuse a step near the
-        capacity that all of them run.
-
-        A non-causal layer among them (a DFlash or DSpark draft layer, whose
-        context-KV pass runs on the target step's metadata) plans the same
-        tiles and holds the same pairs at the cap, but pairs every query block
-        of a step with every KV block of its sequence, so
-        _check_attention_schedule then counts every step that way. A
-        drafter's calls that build metadata of their own, such as the draft
-        forward of such a layer, are counted on their own
-        (_draft_attention_calls), which sizes them at other sequence counts
-        with ``num_seqs``."""
+        """Per mode ("decode", "mixed"): the (pairs, bq, bkv) one step of the bucket,
+        or of ``num_seqs`` sequences, can schedule, the fewest over the batched layers;
+        None without such layers, or with ``binding_only`` if no step can need more."""
         if self._attention_runs_batched_kernel is None:
             layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
             impls = [getattr(layer, "impl", None) for layer in layers.values()]
@@ -7925,36 +7902,9 @@ class TPUModelRunner(GPUModelRunner):
     def _draft_attention_calls(
         self, use_max_model_len: bool = True
     ) -> list[tuple[str, str, int, int, bool, bool, tuple[int, int, int]]]:
-        """The drafter's own batched attention calls in the context bucket
-        that can need more pairs than the kernel's schedule holds: (what,
-        kernel mode, queries per row, KV tokens past the row's tokens after
-        the step, whether the drafter caps the row's KV at max_model_len,
-        causal, (pairs, bq, bkv)) for each.
-
-        These calls build their own metadata rather than run on the target
-        step's, and put every request of the chunk in one kernel mode, so the
-        target step's count, which splits the rows between the two modes,
-        does not bound them:
-        - a DFlash or DSpark draft forward
-          (DFlashProposer._build_draft_attn_metadata): a row of block_size
-          queries at the block_size positions after the request's last
-          verified token, its KV capped at max_model_len (the drafter clamps
-          its seq_lens there), in DECODE when the draft layers' kernels have
-          that fixed-length stage for a block and in MIXED otherwise, padded
-          to as many sequences as its token bucket holds blocks, so it is
-          sized at each draft bucket's sequence count. Only the chunk's
-          requests are counted: the bucket's padding rows (block_size queries
-          over block_size KV tokens each) follow them in the kernel's
-          schedule, which drops steps from its end, so they cannot displace
-          a request's steps;
-        - the draft steps after the first of an Eagle or MTP draft
-          (Eagle3Proposer._loop_step_attn_inputs): a one-token DECODE row per
-          request, at most K - 1 positions past its tokens. The Eagle loop
-          does not clamp its seq_lens, and a step can end a request one token
-          short of max_model_len, so with K >= 3 a row can reach K - 2 tokens
-          past max_model_len; its KV is not capped.
-        Each is sized with the batched layers and, as for layers of several
-        shapes, takes the fewest pairs and the smallest tiles."""
+        """The drafter's own batched attention calls in the context bucket that can
+        overflow the schedule: (what, kernel mode, queries per row, KV tokens past
+        the row's, KV capped at max_model_len, causal, (pairs, bq, bkv)) for each."""
         drafter = self.drafter
         if not isinstance(drafter, (DFlashProposer, Eagle3Proposer)):
             return []
