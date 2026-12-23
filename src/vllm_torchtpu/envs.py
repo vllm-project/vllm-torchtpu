@@ -251,6 +251,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ADMIT_OFF: int = 0
     VLLM_TPU_CACHE_LOADED_BLOCKS_AFTER_SEND: bool = False
     VLLM_TPU_PACKED_PROMPT_WIRE: bool = False
+    VLLM_TPU_DP_STEP_ROWS: bool = False
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
@@ -1689,6 +1690,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # GIL (core/packed_prompt_wire.py). Set it for the whole server: API
     # servers and engine cores both read it. Off: vLLM's wire format.
     "VLLM_TPU_PACKED_PROMPT_WIRE": env_bool("VLLM_TPU_PACKED_PROMPT_WIRE"),
+    # DP lockstep: carry two more maxima in the step's shared-memory reduce
+    # (a rank's scheduled tokens, a request's prompt tokens still to compute)
+    # to the step's forward (platforms/tpu_platform.py DP_STEP_ROWS_KEY), so a
+    # CED model agrees on its decoder bucket without a second, Gloo all-reduce
+    # in the middle of the forward when the reduce already fixes it. The
+    # decoder bucket is unchanged. It sets the length of the step reduce's
+    # vector: every DP rank on every host must use the same value.
+    "VLLM_TPU_DP_STEP_ROWS": env_bool("VLLM_TPU_DP_STEP_ROWS"),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:

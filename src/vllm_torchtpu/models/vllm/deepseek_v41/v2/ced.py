@@ -38,7 +38,10 @@ def empty_decoder_plan(requests: int, rows: int) -> DecoderReplayPlan:
 
 
 def start_decoder_replay_coordination(
-    plan: DecoderReplayPlan | None, num_tokens: int, local_bucket_max: int = 0
+    plan: DecoderReplayPlan | None,
+    num_tokens: int,
+    local_bucket_max: int = 0,
+    agreed_bucket: int | None = None,
 ) -> Callable[[], DecoderReplayPlan | None]:
     """Start agreeing on one decoder row bucket across EP participants.
 
@@ -51,7 +54,15 @@ def start_decoder_replay_coordination(
     agree without the Gloo all-reduce. Example: with ``local_bucket_max=8``, a
     decode step in bucket 4 enters the decoder with 4 rows on every rank, even
     on a rank whose plan kept 3 rows.
+
+    ``agreed_bucket`` is the bucket every rank's all-reduce would return,
+    when the caller already knows it from the DP step's own reduce
+    (`step_reduce_decoder_bucket`): the ranks then agree without the Gloo
+    all-reduce and the decoder bucket is unchanged.
     """
+    if agreed_bucket is not None:
+        agreed = replace(plan, padded_num_tokens=agreed_bucket) if plan else None
+        return lambda: agreed
     if 0 < num_tokens <= local_bucket_max:
         local = replace(plan, padded_num_tokens=num_tokens) if plan else None
         return lambda: local
@@ -94,6 +105,39 @@ def decoder_buckets(num_tokens: int, compile_sizes) -> list[int]:
     return sorted({num_tokens, *sizes})
 
 
+def decoder_bucket(kept: int, num_tokens: int, compile_sizes) -> int:
+    """The smallest decoder row bucket holding ``kept`` rows (0 for none)."""
+    if not kept:
+        return 0
+    return next(n for n in decoder_buckets(num_tokens, compile_sizes) if n >= kept)
+
+
+def step_reduce_decoder_bucket(
+    max_tokens: int,
+    max_prompt_remainder: int,
+    num_tokens: int,
+    window: int,
+    compile_sizes,
+) -> int | None:
+    """The agreed decoder bucket, when the DP step's reduce already fixes it.
+
+    ``max_tokens`` and ``max_prompt_remainder`` are the step's DP-wide maxima
+    of a rank's scheduled tokens and of a scheduled request's prompt tokens
+    still to compute. A request at most ``window`` prompt tokens short keeps
+    all its rows (`plan_decoder_replay`: its replay start is at most its
+    computed tokens), so every rank's plan keeps all its rows, the widest
+    rank's plan picks ``decoder_bucket(max_tokens)`` and no plan picks more
+    than ``num_tokens``. When those two are equal, that is the all-reduce's
+    result on every rank, an idle rank's full-bucket vote included. None:
+    the all-reduce decides.
+    """
+    if max_prompt_remainder > window:
+        return None
+    if decoder_bucket(max_tokens, num_tokens, compile_sizes) != num_tokens:
+        return None
+    return num_tokens
+
+
 def plan_decoder_replay(metadata, window, num_tokens, compile_sizes):
     """Keep the same prompt-tail window across every chunk and later decode.
 
@@ -129,12 +173,7 @@ def plan_decoder_replay(metadata, window, num_tokens, compile_sizes):
         indices.extend(range(start + skip, end))
         replay_starts.append(replay_start)
         output_bounds.append(len(indices))
-    kept = len(indices)
-    padded = (
-        next(n for n in decoder_buckets(num_tokens, compile_sizes) if n >= kept)
-        if kept
-        else 0
-    )
+    padded = decoder_bucket(len(indices), num_tokens, compile_sizes)
     return DecoderReplayPlan(
         tuple(indices), tuple(output_bounds), tuple(replay_starts), padded
     )

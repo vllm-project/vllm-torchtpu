@@ -7,7 +7,7 @@ import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 import functools
 import os
 import time
-from typing import TYPE_CHECKING, Any, Protocol, Union, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, Union, cast
 
 import portpicker
 import torch
@@ -364,6 +364,19 @@ def _register_tpu_kv_connectors() -> None:
         ("TPURaidenOffloadingConnector", "vllm_torchtpu.offload.raiden_connector"),
     ):
         KVConnectorFactory.register_connector(name, module_path, name)
+
+
+# Forward-context key of a DP lockstep step's single target forward, set by
+# the runner when every rank publishes it (VLLM_TPU_DP_STEP_ROWS): the step
+# reduce's DP-wide maxima of a rank's scheduled tokens and of a scheduled
+# request's prompt tokens still to compute. A model that would otherwise agree
+# on a row count across DP in its forward can derive it from these.
+DP_STEP_ROWS_KEY = "tpu_dp_step_rows"
+
+
+class DPStepRows(NamedTuple):
+    max_tokens: int
+    max_prompt_remainder: int
 
 
 @functools.lru_cache(maxsize=64)

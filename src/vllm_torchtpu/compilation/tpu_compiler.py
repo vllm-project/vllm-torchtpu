@@ -163,6 +163,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_ADMIT_OFF",
     "VLLM_TPU_CACHE_LOADED_BLOCKS_AFTER_SEND",
     "VLLM_TPU_PACKED_PROMPT_WIRE",
+    # Where the DP ranks agree on the CED decoder bucket, not the bucket.
+    "VLLM_TPU_DP_STEP_ROWS",
     # Which API server process accepts a connection, and keep-alive.
     "VLLM_TPU_API_SERVER_BALANCE",
     # Host CPU placement of the serving processes (worker/cpu_partition.py).

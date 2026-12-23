@@ -43,7 +43,7 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorStats,
 )
-from vllm.forward_context import set_forward_context
+from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.rotary_embedding import (
@@ -133,6 +133,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
+from vllm_torchtpu.platforms.tpu_platform import DP_STEP_ROWS_KEY, DPStepRows
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
@@ -795,6 +796,13 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_warmup_floor: tuple[int, int] | None = None
         self._draft_proposals_needed: bool = True
         self._dp_step_has_encoder_inputs = False
+        # With VLLM_TPU_DP_STEP_ROWS: this rank's vote to hand the step reduce's
+        # row maxima to the step's forward, and the maxima of a step where
+        # every rank voted for it, until its forward takes them
+        # (DP_STEP_ROWS_KEY). The vote rides the reduce, so a rank may switch it
+        # at any step and the ranks still agree step by step.
+        self._publish_dp_step_rows: bool = envs.VLLM_TPU_DP_STEP_ROWS
+        self._dp_step_rows: DPStepRows | None = None
         # The coordinated step counter (one per _dp_coordinated_step call,
         # identical on every rank) and the dynamic expert re-layout
         # controller the worker arms after warm-up (expert_relayout.py).
@@ -3691,6 +3699,18 @@ class TPUModelRunner(GPUModelRunner):
             return True
         return False
 
+    def _max_prompt_remainder(self, scheduler_output: "SchedulerOutput") -> int:
+        """The most prompt tokens a scheduled request has left to compute
+        before this step (0 when every request is past its prompt)."""
+        batch = self.input_batch
+        index = [
+            batch.req_id_to_index[r] for r in scheduler_output.num_scheduled_tokens
+        ]
+        if not index:
+            return 0
+        left = batch.num_prompt_tokens[index] - batch.num_computed_tokens_cpu[index]
+        return max(0, int(left.max()))
+
     def _ends_with_first_token(self, req_id: str) -> bool:
         params = self.requests[req_id].sampling_params
         return params is not None and params.max_tokens == 1
@@ -3820,6 +3840,11 @@ class TPUModelRunner(GPUModelRunner):
             # Requests past the 1-token decodes and speculative verify
             # windows (`_reorder_batch_for_rpa`) carry prefill rows.
             local_prefill_reqs=self.input_batch.num_reqs - num_windowed_reqs,
+            **(
+                {"local_prompt_remainder": self._max_prompt_remainder(scheduler_output)}
+                if envs.VLLM_TPU_DP_STEP_ROWS
+                else {}
+            ),
         )
         self._dp_step_num_chunks = target_num_chunks
         return num_decode_reqs, num_windowed_reqs, target_num_chunks
@@ -3832,9 +3857,11 @@ class TPUModelRunner(GPUModelRunner):
         has_encoder_inputs: bool = False,
         needs_draft_proposals: bool = True,
         local_prefill_reqs: int = 0,
+        local_prompt_remainder: int = 0,
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count."""
         self._draft_proposals_needed = needs_draft_proposals
+        self._dp_step_rows = None
         # Every rank reaches this point once per step, dummy steps included,
         # which is what makes a step-cadenced collection land on all of them
         # at once instead of 32 independent pauses.
@@ -3852,7 +3879,11 @@ class TPUModelRunner(GPUModelRunner):
         # every rank solved the same plan), -staged generation (the max is
         # -the slowest rank's), -tokens and -requests (the min over ranks),
         # and prefill requests (the max over ranks), the last three for
-        # `step_phase`. The vector's length is the same on every rank.
+        # `step_phase`. With VLLM_TPU_DP_STEP_ROWS, then the most prompt tokens
+        # a scheduled request still computes, and -1 from a rank that publishes
+        # the row maxima (`_dp_step_rows`, the max: every rank must). The
+        # vector's length is the same on every rank.
+        step_rows = envs.VLLM_TPU_DP_STEP_ROWS
         controller = self._expert_relayout
         relayout = controller.fields() if controller is not None else (0, 0, 0)
         t = torch.tensor(
@@ -3866,6 +3897,11 @@ class TPUModelRunner(GPUModelRunner):
                 -int(local_num_tokens),
                 -int(local_num_reqs),
                 int(local_prefill_reqs),
+                *(
+                    (int(local_prompt_remainder), -int(self._publish_dp_step_rows))
+                    if step_rows
+                    else ()
+                ),
             ],
             dtype=torch.int64,
             device="cpu",
@@ -3900,6 +3936,8 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_max_reqs = int(t[2].item())
         self._dp_step_has_encoder_inputs = bool(t[3].item())
         self._draft_proposals_needed = bool(t[4].item())
+        if step_rows and int(t[12].item()) == -1 and int(t[1].item()) == 1:
+            self._dp_step_rows = DPStepRows(int(t[0].item()), int(t[11].item()))
         return bucket, int(t[1].item())
 
     def _execute_dp_mm_encoder(
@@ -7873,6 +7911,11 @@ class TPUModelRunner(GPUModelRunner):
         kwargs = {}
         if intermediate_tensors is not None:
             kwargs["intermediate_tensors"] = intermediate_tensors
+        # Only the step's first target forward, on every rank alike, gets the
+        # step reduce's row maxima; any other forward agrees on its own.
+        rows, self._dp_step_rows = self._dp_step_rows, None
+        if rows is not None:
+            get_forward_context().additional_kwargs[DP_STEP_ROWS_KEY] = rows
         if self._is_deepseek_v41 and self.lookback_token_ids is not None:
             # Request-sized history retains its fixed shape across token buckets.
             kwargs["lookback_token_ids"] = self._prepare_lookback_token_ids(

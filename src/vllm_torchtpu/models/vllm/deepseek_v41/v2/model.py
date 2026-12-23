@@ -30,6 +30,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op im
 from vllm_torchtpu.layers.adapter.fused_moe_ep import mark_split_exchange_moe
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41MoE
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.platforms.tpu_platform import DP_STEP_ROWS_KEY
 from vllm_torchtpu.utils import synchronize_tensors
 
 from ..common.mhc import (
@@ -61,6 +62,7 @@ from .ced import (
     plan_decoder_replay,
     prefix_replay_enabled,
     start_decoder_replay_coordination,
+    step_reduce_decoder_bucket,
 )
 from .dspark_sampling import initialize_logits_head
 from .engram import Engram, NgramHashState, engram_cache_slots, initialize_engram_gate
@@ -1028,11 +1030,24 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 plan = empty_decoder_plan(
                     first.seq_lens.shape[0], max_rows if compiled else 0
                 )
+            rows = context.additional_kwargs.get(DP_STEP_ROWS_KEY)
+            agreed = (
+                step_reduce_decoder_bucket(
+                    rows.max_tokens,
+                    rows.max_prompt_remainder,
+                    positions.shape[0],
+                    self._ced_window,
+                    self._ced_compile_sizes,
+                )
+                if rows is not None
+                else None
+            )
             finish_plan = (
                 start_decoder_replay_coordination(
                     plan,
                     positions.shape[0],
                     envs.TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX,
+                    agreed,
                 )
                 # pyrefly: ignore[unbound-name]
                 if context.dp_metadata is not None
