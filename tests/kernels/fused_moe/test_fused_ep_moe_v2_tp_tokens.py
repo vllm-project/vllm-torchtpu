@@ -29,6 +29,7 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.chip_test_utils import skip_without_native_fp4
 from vllm_torchtpu.kernels.fused_moe.v2 import AXIS, WeightFormat, fused_ep_moe_v2
 from vllm_torchtpu.kernels.fused_moe.v2.host import U32_SUBLANE_TILE
 from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import replica_wire_rows
@@ -214,6 +215,8 @@ def _assert_outputs_match(actual, reference, rows, groups):
 def test_single_host_replicas_match_original_layer(
     single_host_mesh, groups, rows, weight_format, sharded_plan
 ):
+    if weight_format == WeightFormat.FP4:
+        skip_without_native_fp4()
     mesh = single_host_mesh
     rank, inputs = _make_inputs(mesh, groups, rows, weight_format)
     reference = _run_layer(mesh, rank, inputs, None, weight_format, sharded_plan)
@@ -236,6 +239,8 @@ def test_single_host_replicas_match_original_layer(
 def test_single_host_replica_routing_options(
     single_host_mesh, weight_format, sharded_plan, scoring_fn, renormalize, scale
 ):
+    if weight_format == WeightFormat.FP4:
+        skip_without_native_fp4()
     mesh = single_host_mesh
     groups, rows = _TP2_PERMUTED, 17
     rank, inputs = _make_inputs(mesh, groups, rows, weight_format)

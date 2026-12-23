@@ -22,6 +22,7 @@ import torch
 from torch import nn
 from vllm.models.muse_spark.common.layers import MulTanhSoftCap
 
+from tests.chip_test_utils import skip_without_native_fp4
 from tests.models.muse_spark.muse_spark_test_utils import text_config, text_vllm_config
 from vllm_torchtpu.models.muse_spark.layers import (
     MuseRMSNormWithInputScale,
@@ -571,6 +572,8 @@ def _routed_tokens(tokens, hidden, num_experts, top_k, seed):
 def test_tpu_grouped_experts_match_reference_decoder(dist_ctx, packed, use_ep):
     """Serving path (fused_moe_func rows -> gmm_v2) against the reference
     decoder, for NVFP4 and BF16 checkpoint experts."""
+    if packed:
+        skip_without_native_fp4()
     from vllm_torchtpu.models.muse_spark import model
     from vllm_torchtpu.models.muse_spark.weights import (
         selected_packed_expert_outputs,
@@ -659,6 +662,7 @@ def test_tpu_experts_keep_block16_scales_under_fused_ep_settings(
 @torch.inference_mode()
 def test_tpu_one_hot_ep_permute_keeps_non_finite_row_local(dist_ctx, monkeypatch):
     """A NaN row must not reach other tokens through the one-hot EP permute."""
+    skip_without_native_fp4()
     from vllm_torchtpu.layers.adapter import fused_moe
     from vllm_torchtpu.models.muse_spark import model
     from vllm_torchtpu.models.muse_spark.weights import (

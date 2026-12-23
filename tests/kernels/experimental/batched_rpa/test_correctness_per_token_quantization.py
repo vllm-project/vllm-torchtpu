@@ -24,6 +24,7 @@ from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax.experimental.pallas import tpu as pltpu
 
+from tests.chip_test_utils import skip_without_native_fp4
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs
 from vllm_torchtpu.kernels.experimental.batched_rpa.utils import (
     align_to,
@@ -1346,6 +1347,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         )
 
     def test_ragged_paged_attention_fp4_packed_per_token_scale(self):
+        skip_without_native_fp4()
         q_dtype = jnp.bfloat16
         kv_dtype = jnp.float4_e2m1fn
         seq_lens = [(192, 328), (128, 180), (64, 255)]

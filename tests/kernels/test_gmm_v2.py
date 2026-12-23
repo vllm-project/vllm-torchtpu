@@ -29,6 +29,7 @@ import torch
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SwigluStepAndMul
 
+from tests.chip_test_utils import skip_without_native_fp4
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     Dimensions,
     InputConfigs,
@@ -692,6 +693,7 @@ def _assert_bitwise_equal(actual, expected) -> None:
 )
 def test_gmm_v2_nvfp4_global_scale_decodes_every_weight(tile_info):
     _require_tpu()
+    skip_without_native_fp4()
 
     num_groups, size_k, size_n = 4, 1024, 512
     packed, scale = make_nvfp4_rhs(jax.random.key(0), num_groups, size_k, size_n)
@@ -712,6 +714,7 @@ def test_gmm_v2_nvfp4_global_scale_decodes_every_weight(tile_info):
 @pytest.mark.tpu_test
 def test_gmm_v2_nvfp4_global_scale_matches_dequantized_reference():
     _require_tpu()
+    skip_without_native_fp4()
 
     batch_size, num_groups, size_k, size_n = 512, 8, 1024, 512
     rhs_key, lhs_key = jax.random.split(jax.random.key(2))
@@ -752,6 +755,7 @@ def test_gmm_v2_compact_scales_with_k_off_512(size_k, tile_info):
     """Compact scale tiles that hold all of K's blocks, or a K that auto tiling
     must split on a 512-row boundary, decode every weight exactly."""
     _require_tpu()
+    skip_without_native_fp4()
 
     num_groups, size_n = 2, 256
     packed, scale = make_nvfp4_rhs(jax.random.key(11), num_groups, size_k, size_n)
@@ -772,6 +776,7 @@ def test_gmm_v2_compact_scales_with_k_off_512(size_k, tile_info):
 def test_gmm_v2_nvfp4_global_scale_fused_silu_matches_reference():
     """The fused gate/up path slices a per-lane global scale for each half."""
     _require_tpu()
+    skip_without_native_fp4()
 
     batch_size, num_groups, size_k, size_n = 512, 8, 1024, 512
     rhs_key, lhs_key = jax.random.split(jax.random.key(13))
