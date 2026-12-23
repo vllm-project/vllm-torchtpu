@@ -261,7 +261,7 @@ def _kda_mix_shapes(stripe):
 
 
 def _kda_layer_kernel(
-    slot_ref, segment_ref, active_ref, tables_ref, length_ref, replace_ref, shares_ref,
+    slot_ref, segment_ref, active_ref, tables_ref, length_ref, replace_ref, shares_ref, gather_rows_ref,
     prefix_ref, blocks_ref, folded_ref, norm_ref,
     gate_family_ref, fb_family_ref, proj_family_ref, conv_family_ref,
     alog_family_ref, dt_family_ref, kda_norm_family_ref, rate_family_ref,
@@ -365,7 +365,8 @@ def _kda_layer_kernel(
 
     @_phase("kda_gather")
     def gather(block):
-        k._half_gather_step(tables_ref, normalized_ref, gathered_ref, *gather_sems, step=step % ring, block=block)
+        k._half_gather_step(tables_ref, normalized_ref, gathered_ref, *gather_sems, step=step % ring, block=block,
+                            owner_rows=gather_rows_ref)
 
     # The pipeline's fill waits for the first block's ring: its first sends leave before the rest of step 0's
     # setup (the first group's weight copies).
@@ -518,7 +519,9 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
     lengths = (unit,) * (len(sizes) + 2) if unit_sizes is None else _kda_phase_lengths(unit_sizes)
     block_steps = sum(lengths)
     unit_rows = (unit if unit_sizes is None else max(unit_sizes)) * n * stripe  # a unit's window rows
-    tables = jnp.asarray(k.mesh_ring_tables(mesh), jnp.int32)
+    tables = k.mesh_ring_tables(mesh)
+    gather_rows = jnp.asarray(k.half_gather_rows(tables, stripe))
+    tables = jnp.asarray(tables, jnp.int32)
     shares = _kda_tile_shares(sizes, lengths, ring=k.half_steps(n), blocks=blocks,
                               block_tiles=n * stripe // 128, groups=groups)
     continues = _kda_continued_units(sizes, lengths, shares, ring=k.half_steps(n), block_tiles=n * stripe // 128,
@@ -587,7 +590,7 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
                           unit_sizes=unit_sizes, continues=continues, explicit=explicit),
         out_shape=output_shapes,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=7,
+            num_scalar_prefetch=8,
             grid=(1, k.half_steps(n) * block_steps),
             in_specs=(hbm,) * 15,
             out_specs=(hbm,) * len(output_shapes),
@@ -598,14 +601,14 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
             flags={"XLA_TPU_ROOM_FOR_POTENTIAL_REGISTER_DEPENDENCY": KDA_REGISTER_DEPENDENCY_ROOM},
         ),
         name="kimi_prefill_stage_kda_layer",
-        input_output_aliases={7: 5} if in_place else {},  # prefix -> the output rows
+        input_output_aliases={8: 5} if in_place else {},  # prefix -> the output rows
     )
 
     def local(prefix, blocks, folded, norm, families, rec, hist, active, length, slot,
               segment_desc, replace):
         w = {name: value[0] for name, value in families.items()}
         outputs = call(
-            slot, segment_desc, active, tables, length, replace, shares,
+            slot, segment_desc, active, tables, length, replace, shares, gather_rows,
             prefix[0], blocks[0], folded[0], norm[0],
             w["k_gate"], w["k_fb"], w["k_projection"], w["k_conv"],
             w["k_a_log"], w["k_dt"], w["k_norm"], w["k_rates"], rec[0], hist[0], w["k_o"],

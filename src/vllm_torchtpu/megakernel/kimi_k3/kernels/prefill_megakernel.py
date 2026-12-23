@@ -5591,8 +5591,30 @@ def _half_ring_streams(width):
 DMA_SEMAPHORE_UNIT = 32
 
 
+def half_gather_rows(tables, stripe):
+    """``_half_gather_step``'s ``owner_rows`` for the host ring tables
+    ``tables`` (``[3, 3, n]``) and SP stripe ``stripe``: ``[n, 6 *
+    half_steps(n) + 6]`` int32, rank ``r``'s row holding at ``s * half_steps(n)
+    + i`` the window offset of the owner ``i`` hops back on stream ``s``'s
+    ring (that rank's stripe within an SP block), and at ``6 *
+    half_steps(n) + s`` stream ``s``'s send target."""
+    tables = np.asarray(tables)
+    n = tables.shape[-1]
+    width = half_steps(n)
+    rows = np.zeros((n, 6 * width + 6), np.int32)
+    for rank in range(n):
+        # Only the streams' (family, direction) order is read: it is the same at any width.
+        for stream, (family, direction, _, _) in enumerate(_half_ring_streams(3 * 128)):
+            position = tables[family, 0, rank]
+            for index in range(half_hops(n)[direction] + 1):
+                owner = tables[family, 2, tables[family, 1, (position - direction * index) % n]]
+                rows[rank, stream * width + index] = owner * stripe
+            rows[rank, 6 * width + stream] = tables[family, 1, (position + direction) % n]
+    return rows
+
+
 def _half_gather_step(tables_ref, local_ref, window_ref, send_sems, recv_sems, own_sem,
-                      *, step, block, polled=None, poll=False):
+                      *, step, block, polled=None, poll=False, owner_rows=None):
     """Step ``step`` (0..16) of SP block ``block``'s window all-gather on
     half rings: copies go HBM to the peer's HBM, each owner's rows straight
     to their window rows (forwarded from there), so no buffer is reused and
@@ -5604,34 +5626,44 @@ def _half_gather_step(tables_ref, local_ref, window_ref, send_sems, recv_sems, o
     (semaphore reads), and forward the streams that are, marking them in the
     SMEM ``polled`` ``[streams]``; the step proper then skips them and
     clears the marks. Forwarding mid-tile keeps the arrivals' stagger
-    instead of realigning every stream at the end of the tile."""
+    instead of realigning every stream at the end of the tile.
+
+    ``owner_rows``: the SMEM ``half_gather_rows`` of the ring tables, read
+    for the copies' rows and targets instead of the tables."""
     rank = jax.lax.axis_index("k3_sp")
     n = tables_ref.shape[-1]
     positions = [tables_ref[f, 0, rank] for f in range(3)]
     stripe = window_stripe(local_ref.shape[0])
     local_rows = pl.ds(block * stripe, stripe)
 
-    def window_rows(family, position):
+    def window_rows(family, position, stream, index):  # the owner ``index`` hops back on ``stream``: at ``position``
+        if owner_rows is not None:
+            return pl.ds(pl.multiple_of(block * n * stripe + owner_rows[rank, stream * half_steps(n) + index], stripe),
+                         stripe)
         owner = tables_ref[family, 2, tables_ref[family, 1, position % n]]
         return pl.ds(block * n * stripe + owner * stripe, stripe)
+
+    def own_window_rows():  # this rank's: stream 0's, no hop back
+        return window_rows(0, positions[0], 0, 0)
 
     if not poll:
         @pl.when(step == 0)
         def own_rows():
             copy = pltpu.make_async_copy(
-                local_ref.at[local_rows], window_ref.at[window_rows(0, positions[0])], own_sem)
+                local_ref.at[local_rows], window_ref.at[own_window_rows()], own_sem)
             copy.start()
             if local_ref.shape[0] not in (16, 32, 64, 128, 256, 512, 1024, 2048):
                 copy.wait()
 
     for stream, (family, direction, col, width) in enumerate(_half_ring_streams(local_ref.shape[1])):
         cols, hops, position = pl.ds(col, width), half_hops(n)[direction], positions[family]
-        target = (tables_ref[family, 1, (position + direction) % n],)
+        target = ((tables_ref[family, 1, (position + direction) % n] if owner_rows is None
+                   else owner_rows[rank, 6 * half_steps(n) + stream]),)
 
         def send(index, source, family=family, direction=direction, cols=cols,
                  position=position, target=target, stream=stream):
             # The rows of the owner ``index`` hops back (index 0: this rank).
-            rows = window_rows(family, position - direction * index)
+            rows = window_rows(family, position - direction * index, stream, index)
             return pltpu.make_async_remote_copy(
                 source if source is not None else window_ref.at[rows, cols],
                 window_ref.at[rows, cols], send_sems.at[stream], recv_sems.at[stream],
@@ -5679,7 +5711,7 @@ def _half_gather_step(tables_ref, local_ref, window_ref, send_sems, recv_sems, o
         @pl.when(step == half_steps(n) - 1)
         def finish_local():
             pltpu.make_async_copy(
-                local_ref.at[local_rows], window_ref.at[window_rows(0, positions[0])], own_sem
+                local_ref.at[local_rows], window_ref.at[own_window_rows()], own_sem
             ).wait()
 
 
