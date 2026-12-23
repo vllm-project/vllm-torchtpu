@@ -96,6 +96,10 @@ def _worker(
     worker._stage3_deferred_native_failures = {}
     worker._stage3_terminal_loads = set()
     worker._stage3_finished_loads_pending_cleanup = set()
+    worker._stage3_draining_cancelled_loads = {}
+    worker._stage3_draining_cancelled_load_since = {}
+    worker._stage3_draining_cancelled_load_logged = set()
+    worker._stage3_cancel_receive_error_logged = set()
     worker._stage3_destination_waits = {}
     worker._stage3_reported_sends = set()
     worker._done_sending = set()
