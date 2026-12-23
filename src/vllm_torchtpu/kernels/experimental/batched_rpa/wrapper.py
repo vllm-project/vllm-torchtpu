@@ -410,8 +410,8 @@ def calculate_block_sizes(
             raise ValueError("Cannot find batch size that fits within VMEM limit.")
 
         # Page alignment can raise bkv_default above the MXU width. If the smallest
-        # tile then does not fit even at batch_size=1, scale bq_sz down to keep
-        # the QK tile at MXU x MXU; bq has no page constraint. HEAD_ALONG_SUBLANE
+        # tile then does not fit even at batch_size=1, scale bq_sz down so that
+        # bq_sz * bkv_sz stays at mxu^2; bq has no page constraint. HEAD_ALONG_SUBLANE
         # only: the SEQ_ALONG_LANE mixed stitch takes its decode path once
         # bq_sz <= num_lanes. Gated to TPU v7x, the only generation this was
         # measured on (bf16, 32 Q / 32 KV heads, 512-token pages).
@@ -423,11 +423,18 @@ def calculate_block_sizes(
             > capped_vmem_limit_bytes
         ):
             bq_sz = bq_stride = max(1, mxu_column_size * mxu_column_size // bkv_default)
+            # Growing from here would trust the same estimate that just missed the
+            # spill; keep this tile. Measured on v7x: never slower, often faster.
+            grow_tiles = False
+        else:
+            grow_tiles = True
 
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
         while (
-            calculate_vmem_usage(batch_size, bq_sz, bkv_sz) < capped_vmem_limit_bytes
+            grow_tiles
+            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz)
+            < capped_vmem_limit_bytes
             and bkv_sz <= max_seq_len
             and bkv_sz <= 4096  # TEMP PATCH
         ):

@@ -312,7 +312,16 @@ def test_keys_or_values_alone_not_in_the_cache_dtype_are_refused(
     assert kernel_calls.call_count == 0
 
 
-def _v7x_block_sizes(kv_layout, num_q_heads, num_kv_heads, page_size=512, generation=7):
+def _v7x_block_sizes(
+    kv_layout,
+    num_q_heads,
+    num_kv_heads,
+    page_size=512,
+    dtype=jnp.bfloat16,
+    generation=7,
+    chip_version="v7x",
+    mxu_column_size=256,
+):
     model_cfg = configs.ModelConfigs(
         num_q_heads=num_q_heads,
         num_kv_heads=num_kv_heads,
@@ -325,14 +334,14 @@ def _v7x_block_sizes(kv_layout, num_q_heads, num_kv_heads, page_size=512, genera
         total_q_tokens=512,
         num_page_indices=8 * 17,
         dtype_q=jnp.bfloat16,
-        dtype_kv=jnp.bfloat16,
+        dtype_kv=dtype,
         dtype_out=jnp.bfloat16,
         kv_layout=kv_layout,
     )
     with patch(
         "jax.experimental.pallas.tpu.get_tpu_info",
         return_value=_create_mock_tpu_info(
-            generation, chip_version="v7x", mxu_column_size=256
+            generation, chip_version=chip_version, mxu_column_size=mxu_column_size
         ),
     ):
         return wrapper.calculate_block_sizes(model_cfg, serve_cfg, 64 * 1024 * 1024)
@@ -361,6 +370,21 @@ def test_prefill_bq_is_not_scaled_for_seq_along_lane():
 def test_prefill_bq_fallback_is_gated_to_v7x():
     """The fallback was only measured on v7x; other generations keep bq == bkv."""
     _, prefill = _v7x_block_sizes(
-        configs.KVLayout.HEAD_ALONG_SUBLANE, 32, 32, generation=6
+        configs.KVLayout.HEAD_ALONG_SUBLANE,
+        32,
+        32,
+        generation=6,
+        chip_version="v6e",
+        mxu_column_size=128,
     )
     assert prefill.bq_sz == prefill.bkv_sz
+
+
+def test_prefill_fallback_tile_does_not_grow():
+    """e4m3, 24 Q / 24 KV heads, 512-token pages on v7x: the fallback tile fits
+    but growing it to 256x1024 does not (the estimate misses register spills),
+    so the search must stop at the fallback tile."""
+    _, prefill = _v7x_block_sizes(
+        configs.KVLayout.HEAD_ALONG_SUBLANE, 24, 24, dtype=jnp.float8_e4m3fn
+    )
+    assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (128, 512, 1)

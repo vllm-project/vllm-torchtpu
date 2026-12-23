@@ -142,11 +142,17 @@ def test_mask_invalid_v_defaults_by_layout():
     assert explicit.mask_invalid_v is True
 
 
-def _wide_prefill_blocks(generation: int, chip_version: str, mxu_column_size: int):
-    # bf16, 32 Q / 32 KV heads, 512-token pages: bq_sz = bkv_sz = 512 does not fit
+def _wide_prefill_blocks(
+    generation: int,
+    chip_version: str,
+    mxu_column_size: int,
+    num_heads: int = 32,
+    kv_dtype=jnp.bfloat16,
+):
+    # 32 Q / 32 KV heads bf16, 512-token pages: bq_sz = bkv_sz = 512 does not fit
     # VMEM at batch_size=1 on v7x.
     model_cfg = configs.ModelConfigs(
-        num_q_heads=32, num_kv_heads=32, head_dim=128, mask_value=-1e9
+        num_q_heads=num_heads, num_kv_heads=num_heads, head_dim=128, mask_value=-1e9
     )
     serve_cfg = configs.ServingConfigs(
         num_seqs=8,
@@ -154,7 +160,7 @@ def _wide_prefill_blocks(generation: int, chip_version: str, mxu_column_size: in
         total_q_tokens=512,
         num_page_indices=8 * 17,
         dtype_q=jnp.bfloat16,
-        dtype_kv=jnp.bfloat16,
+        dtype_kv=kv_dtype,
         dtype_out=jnp.bfloat16,
         kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
     )
@@ -176,3 +182,11 @@ def test_prefill_bq_falls_back_on_v7x_when_page_aligned_tile_does_not_fit():
 def test_prefill_bq_fallback_is_gated_to_v7x():
     prefill = _wide_prefill_blocks(6, "v6e", 128)
     assert prefill.bq_sz == prefill.bkv_sz
+
+
+def test_prefill_fallback_tile_does_not_grow():
+    # e4m3, 24 Q / 24 KV heads: the fallback tile fits, growing it does not.
+    prefill = _wide_prefill_blocks(
+        7, "v7x", 256, num_heads=24, kv_dtype=jnp.float8_e4m3fn
+    )
+    assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (128, 512, 1)
