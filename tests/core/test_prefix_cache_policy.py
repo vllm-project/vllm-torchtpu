@@ -18,9 +18,15 @@ from __future__ import annotations
 import hashlib
 import inspect
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import vllm.platforms
+from vllm.config import CacheConfig
+from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.v1 import kv_cache_spec_registry
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -29,7 +35,8 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
 )
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
 from tests.mamba_manager_test_utils import (
     Geometry,
@@ -38,6 +45,9 @@ from tests.mamba_manager_test_utils import (
 )
 from vllm_torchtpu.additional_config_flags import PREFIX_DEMOTE_STALE_CHECKPOINT_KEY
 from vllm_torchtpu.core import prefix_cache_policy as policy
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager as RunnerKVCacheManager
+from vllm_torchtpu.runner.tpu_model_runner import TPUModelRunner
 from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
 PINNED_SOURCE_HASHES = {
@@ -73,6 +83,17 @@ def _drain_ids(queue: FreeKVCacheBlockQueue) -> list[int]:
         out.append(node.block_id)
         node = node.next_free_block
     return out
+
+
+@pytest.fixture
+def demote_stale_registered():
+    """Load vLLM's built-in specs before registering DemoteStaleCheckpointMambaSpec."""
+    KVCacheSpecRegistry.get_manager_class(
+        FullAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+    )
+    policy.register_demote_stale_checkpoint_mamba_spec()
 
 
 class TestPrefixCachePolicyHelpers:
@@ -187,12 +208,99 @@ class TestPrefixCachePolicyHelpers:
         )
         wrapped = policy.maybe_demote_stale_checkpoint_mamba_spec(align_spec, cfg_on)
         assert isinstance(wrapped, policy.DemoteStaleCheckpointMambaSpec)
-        assert (
-            policy.maybe_demote_stale_checkpoint_mamba_spec(none_spec, cfg_on)
-            is none_spec
-        )
+        with patch.object(policy.logger, "warning_once") as warn:
+            assert (
+                policy.maybe_demote_stale_checkpoint_mamba_spec(none_spec, cfg_on)
+                is none_spec
+            )
+        warn.assert_called_once()
+        assert "MambaSpec" in warn.call_args.args[1]
+        assert warn.call_args.args[2] == "none"
         with pytest.raises(ValueError, match="must be a bool"):
             policy.maybe_demote_stale_checkpoint_mamba_spec(align_spec, cfg_bad)
+
+    def test_tpu_platform_register_custom_kv_cache_specs_registers_demote_spec(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(kv_cache_spec_registry, "_REGISTRY_KVCACHESPEC_LIST", {})
+        monkeypatch.setattr(kv_cache_spec_registry, "_REGISTRY_ROLE_MANAGERS", {})
+        monkeypatch.setattr(vllm.platforms, "_current_platform", TpuPlatform)
+        hook = MagicMock(wraps=TpuPlatform.register_custom_kv_cache_specs)
+        monkeypatch.setattr(TpuPlatform, "register_custom_kv_cache_specs", hook)
+
+        demote_spec = policy.DemoteStaleCheckpointMambaSpec(
+            shapes=((2, 4),),
+            dtypes=(torch.float32,),
+            block_size=16,
+            mamba_cache_mode="align",
+        )
+        stock_spec = MambaSpec(
+            shapes=((2, 4),),
+            dtypes=(torch.float32,),
+            block_size=16,
+            mamba_cache_mode="align",
+        )
+        assert (
+            KVCacheSpecRegistry.get_manager_class(demote_spec)
+            is policy.DemoteStaleCheckpointMambaManager
+        )
+        hook.assert_called_once()
+        assert KVCacheSpecRegistry.get_uniform_type_base_spec(demote_spec) is MambaSpec
+        assert KVCacheSpecRegistry.get_manager_class(stock_spec) is MambaManager
+
+    def test_runner_get_kv_cache_spec_wires_demote_spec_through_normalizer_and_groups(
+        self, demote_stale_registered
+    ):
+        runner = MagicMock(spec=TPUModelRunner)
+        runner.block_size = 16
+        runner.kv_cache_dtype = torch.bfloat16
+        runner.vllm_config = MagicMock()
+        runner.vllm_config.additional_config = {
+            PREFIX_DEMOTE_STALE_CHECKPOINT_KEY: True
+        }
+        runner.vllm_config.speculative_config = None
+        runner.vllm_config.kv_transfer_config = None
+        runner.vllm_config.attention_config = None
+        runner.vllm_config.model_config.is_attention_free = True
+        runner.cache_config = runner.vllm_config.cache_config = CacheConfig(
+            block_size=16,
+            gpu_memory_utilization=0.9,
+            cache_dtype="auto",
+            mamba_cache_mode="align",
+        )
+        runner.scheduler_config = runner.vllm_config.scheduler_config = SimpleNamespace(
+            disable_hybrid_kv_cache_manager=False
+        )
+        runner.use_spmd = False
+        runner._hybrid_uniform_page_size_bytes = None
+        runner._subpage_kernel_block_size = None
+        runner._unified_kv_layout = True
+        runner._mamba_num_blocks = None
+        runner._uniform_mamba_layout = False
+        runner.shared_kv_cache_layers = {}
+        runner.runner_only_attn_layers = set()
+        runner.speculative_config = None
+        runner.drafter = None
+        runner.pcp_manager = None
+        runner.kv_cache_manager = RunnerKVCacheManager(runner)
+
+        mamba_layer = MagicMock(spec=MambaBase)
+        mamba_layer.get_kv_cache_spec.return_value = MambaSpec(
+            shapes=((2, 4), (4, 8)),
+            dtypes=(torch.float32, torch.float32),
+            block_size=16,
+            mamba_cache_mode="align",
+        )
+        with patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+            return_value={"gdn_0": mamba_layer},
+        ):
+            specs = runner.kv_cache_manager.get_kv_cache_spec()
+
+        assert type(specs["gdn_0"]) is policy.DemoteStaleCheckpointMambaSpec
+        groups = kv_cache_planning.get_kv_cache_groups(runner.vllm_config, specs)
+        assert len(groups) == 1
+        assert type(groups[0].kv_cache_spec) is policy.DemoteStaleCheckpointMambaSpec
 
 
 class TestDemoteStaleCheckpointMambaManager:
@@ -367,8 +475,9 @@ class TestDemoteStaleCheckpointMambaManager:
         mgr.remove_skipped_blocks(req_id, processed_computed_tokens=32)
         mgr.pop_blocks_for_free(req_id)
 
-    def test_kv_cache_manager_multiturn_demotes_stale_checkpoint(self):
-        policy.register_demote_stale_checkpoint_mamba_spec()
+    def test_kv_cache_manager_multiturn_demotes_stale_checkpoint(
+        self, demote_stale_registered
+    ):
         geom = Geometry(
             block=16,
             hash_block=16,
@@ -459,8 +568,9 @@ class TestDemoteStaleCheckpointMambaManager:
 
         kv_mgr.free(turn2)
 
-    def test_sibling_requests_keep_shared_prefix_boundary_checkpoint(self):
-        policy.register_demote_stale_checkpoint_mamba_spec()
+    def test_sibling_requests_keep_shared_prefix_boundary_checkpoint(
+        self, demote_stale_registered
+    ):
         geom = Geometry(
             block=16,
             hash_block=16,
@@ -528,8 +638,9 @@ class TestDemoteStaleCheckpointMambaManager:
 
         kv_mgr.free(sib1)
 
-    def test_chunked_prefill_retention_zero_skips_demotion_when_own_empty(self):
-        policy.register_demote_stale_checkpoint_mamba_spec()
+    def test_chunked_prefill_retention_zero_skips_demotion_when_own_empty(
+        self, demote_stale_registered
+    ):
         geom = Geometry(
             block=16,
             hash_block=16,

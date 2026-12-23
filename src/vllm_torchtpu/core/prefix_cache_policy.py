@@ -273,6 +273,13 @@ def maybe_demote_stale_checkpoint_mamba_spec(
     if not additional_config_bool(vllm_config, PREFIX_DEMOTE_STALE_CHECKPOINT_KEY):
         return spec
     if type(spec) is not MambaSpec or spec.mamba_cache_mode != "align":
+        if isinstance(spec, MambaSpec):
+            logger.warning_once(
+                "prefix_demote_stale_checkpoint has no effect: needs align-mode "
+                "MambaSpec, got %s/%r",
+                type(spec).__name__,
+                spec.mamba_cache_mode,
+            )
         return spec
     return DemoteStaleCheckpointMambaSpec(
         **{f.name: getattr(spec, f.name) for f in dataclasses.fields(spec) if f.init}
