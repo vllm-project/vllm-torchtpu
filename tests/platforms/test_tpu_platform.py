@@ -3524,6 +3524,8 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
 def test_get_device_name_returns_empty_string_when_torchtpu_returns_none(
     monkeypatch: pytest.MonkeyPatch,
 ):

@@ -77,9 +77,7 @@ def register_supported_tpu_kv_connector(
     _EXTRA_TPU_KV_CONNECTORS[name] = (effective_module_path, archs)
 
     tpu_platform = sys.modules.get(_TPU_PLATFORM)
-    if tpu_platform is None or not getattr(
-        tpu_platform, "_tpu_kv_connectors_registered", False
-    ):
+    if tpu_platform is None or not tpu_platform._tpu_kv_connectors_registered:
         return
     try:
         tpu_platform._register_tpu_kv_connectors()
