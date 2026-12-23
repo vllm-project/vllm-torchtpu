@@ -3743,6 +3743,41 @@ def test_draft_inputs_reach_device_without_blocking(scenario, monkeypatch, h2d_c
     assert copies.staged
 
 
+@pytest.mark.parametrize(
+    ("flag_key", "attr_name"),
+    [
+        ("tpu_draft_seed_fused", "_draft_seed_fused"),
+        ("tpu_draft_seed_device_indices", "_draft_seed_device_indices"),
+        ("tpu_propose_device_constants", "_propose_device_constants"),
+    ],
+)
+def test_eagle3_proposer_init_reads_seed_and_constant_flags(flag_key, attr_name):
+    """`Eagle3Proposer.__init__` maps each additional_config flag to its attribute."""
+    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_tensor_parallel_size=1, method="mtp", draft_model_config=None
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1
+        ),
+        additional_config={flag_key: True},
+    )
+    proposer = Eagle3Proposer(
+        runner=mock.MagicMock(
+            _pcp_enabled=False, _mtp_enabled=True, _mtp_prefill_only=False
+        ),
+        vllm_config=vllm_config,
+    )
+    for name in (
+        "_draft_seed_fused",
+        "_draft_seed_device_indices",
+        "_propose_device_constants",
+    ):
+        assert getattr(proposer, name) is (name == attr_name)
+
+
 def test_chunk_loop_inputs_caches_device_constants():
     """`tpu_propose_device_constants=True` caches loop query_start_loc and
     request_distribution inside `_chunk_loop_inputs` across calls."""
