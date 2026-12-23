@@ -138,6 +138,10 @@ Under the Qwen3.8-2.4T decode profile only, `--additional-config '{"tpu_moe_exch
 
 A capacity is written as a float (`2.0`, not `2`), and must be finite. An unknown key, a value of another type, an owner output mode other than `"off"` and `"on"` or a negative dense expert threshold fails startup. Every engine and worker gets the section in its `VllmConfig`, Ray DP engine actors included, so every rank builds the same exchange. The section is part of the compile cache key.
 
+### Fast reasoning token count (`additional_config`)
+
+`--additional-config '{"tpu_reasoning_count_fast": true}'` (default `false`) counts reasoning tokens in `ParserEngineReasoningAdapter.count_reasoning_tokens` via reset/feed/finish only (short-circuiting to `0` when no `REASONING_CHUNK` state is reachable) without building unused streaming deltas or tool calls. A non-bool value fails at startup. Host-only API-server optimization, so it is excluded from the compile cache key. Off by default until an end-to-end tool-calling / reasoning serving A/B shows an API-server CPU reduction with identical reasoning token counts (or until upstream [vllm-project/vllm#77244](https://github.com/vllm-project/vllm/pull/77244) lands in the pinned vLLM). See [Fast Reasoning Token Count](../developers_guide/reasoning_count_fast.md).
+
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
 | Variable | Default | Description |
