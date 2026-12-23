@@ -17,7 +17,6 @@ import json
 import pathlib
 import re
 import statistics
-import subprocess
 import sys
 
 STOP, MISS, GO = 2, 1, 0
@@ -150,8 +149,7 @@ def histogram_median(metrics: pathlib.Path, name: str, lo: float, hi: float) -> 
 
 
 def phase_2(args: argparse.Namespace) -> int:
-    subprocess.run([sys.executable, str(TREE / "scripts/dsv41_bench/agentx/agentx_summary.py"),
-                    str(args.level.parent), "--chips", "12"], check=False)
+    print((args.level.parent / "summary.tsv").read_text(), end="")
     waits = [float(m.group(1)) for line in open(args.proxy_log, errors="replace")
              if (m := re.search(r"decode_reserve .*?wait_ms=([\d.]+)", line))]
     if waits:
