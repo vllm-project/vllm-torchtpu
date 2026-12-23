@@ -239,9 +239,13 @@ def compute_glm_loop_damp_beta(
 ) -> torch.Tensor:
     """Per-token ``beta = sigmoid(gate(rms_norm(x)))``.
 
-    The RMSNorm is parameter-free and, matching the Megatron training
-    reference and vLLM PR #77220, passes no explicit eps (PyTorch's dtype
-    default applies).
+    Matches PyTorch's parameter-free ``F.rms_norm(x, (H,), eps=None)``
+    (Megatron training reference & vLLM PR #77220) using explicit FP32
+    ``rsqrt(mean(x^2) + finfo(dtype).eps)`` so TorchDynamo + torch_tpu do not
+    hit ``AtenRmsNormAutograd`` symbolic-shape ``numel()`` errors.
     """
-    gate_input = torch.nn.functional.rms_norm(cycle_input, (cycle_input.size(-1),))
+    eps = torch.finfo(cycle_input.dtype).eps
+    x_fp32 = cycle_input.float()
+    inv_rms = torch.rsqrt(x_fp32.square().mean(dim=-1, keepdim=True) + eps)
+    gate_input = (x_fp32 * inv_rms).to(cycle_input.dtype)
     return torch.sigmoid(gate(gate_input))
