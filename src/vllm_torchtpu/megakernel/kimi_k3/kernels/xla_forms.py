@@ -18,7 +18,9 @@ setting would tile the fusion.
 A *dot form* is the fusion's K windows (``k_windows``): within a window the
 MXU chains 256-deep passes (a 128-deep remainder is one more pass, last, its
 other half zero) and is popped into one F32 sum, the windows in ascending K,
-the first added to zeros. A *row sum* of a ``[rows, width]`` block is XLA's
+the first added to zeros. Some fusions also pop a window part way, in some
+of their output tiles (``Product.split``), each part added to the sum in
+turn. A *row sum* of a ``[rows, width]`` block is XLA's
 reduction over its lanes: per row, the 128-lane tiles of each window added in
 order, then each window folded (``fold128``) and added to a zeroed sum in
 ascending window order.
@@ -42,6 +44,7 @@ DEPTH = 256  # K of one MXU pass
 LANES = 128  # lanes of a vector tile
 DOTS_VMEM = 40 * 1024**2  # the rows (14 MiB), two weight blocks (7 MiB), two F32 step sums (2 MiB)
 SUM_ROWS = 128  # rows a grid step of the row sum kernel
+SPLIT_ROWS = 16  # row granularity of an accumulator: the BF16 LHS tile's rows
 
 
 def k_windows(depth: int, window: int) -> list[int]:
@@ -68,11 +71,19 @@ class Product:
     in K windows of ``window``. ``sums``: also the rows' sums of the
     product's squares (``"squares"``) or of its values rounded to BF16
     (``"rounded"``), in column windows of ``sum_window`` (a fused reduction's
-    output window)."""
+    output window). ``split``: in the output tiles ``split_tiles`` names, each
+    ``(first column, end column, first row)`` (to the last row), a window is
+    also popped after its first ``split`` K."""
 
     window: int
     sums: str | None = None
     sum_window: int = 0
+    split: int = 0
+    split_tiles: tuple[tuple[int, int, int], ...] = ()
+
+    def splits(self, column, rows):
+        """Whether the tile at ``column`` of rows ``rows`` (``(start, end)``) pops its windows at ``split``."""
+        return any(c0 <= column < c1 and rows[0] >= r0 for c0, c1, r0 in self.split_tiles)
 
 
 def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
@@ -80,7 +91,9 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
     step after another (the next step's weights copied under this one), the
     rows ``x`` copied once, window by window under the first step. A step
     pushes each 256-deep weight block to both MXUs, each taking half the rows,
-    and pops the accumulators into the step's F32 sum after each K window."""
+    and pops the accumulators into the step's F32 sum after each K window (and
+    each split). An MXU's rows are split into accumulators at every split's
+    first row too, so each accumulator's rows pop together."""
     count = len(products)
     weights, outs = refs[:count], refs[count:2 * count]
     sum_refs = refs[2 * count:2 * count + sum(p.sums is not None for p in products)]
@@ -119,15 +132,19 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
         return pltpu.make_async_copy(total.at[g % 2, :, pl.ds(0, width)], outs[p].at[:, pl.ds(c0, width)],
                                      osem.at[g % 2])
 
-    def chunk(m, a):
-        return pl.ds((m * ACCUMULATORS + a) * CHUNK, CHUNK)
+    pieces = _accumulator_rows(products)
 
     for i in range(len(x_windows)):  # in K order, each window's rows then its first weights
         x_copy(i).start()
         w_copy(0, i).start()
 
     def body(*flat):
-        accs = [flat[m * ACCUMULATORS:(m + 1) * ACCUMULATORS] for m in range(MXUS)]
+        accs = [flat[sum(map(len, pieces[:m])):sum(map(len, pieces[:m + 1]))] for m in range(MXUS)]
+
+        def pop(slot, m, a):
+            rows = pl.ds(pieces[m][a][0], pieces[m][a][1] - pieces[m][a][0])
+            total[slot, rows] = total[slot, rows] + pltpu.matmul_pop(accs[m][a])
+
         for acc in flat:  # the accumulators are not cleared at a call's entry
             pltpu.matmul_pop(acc)
         rows_landed = [False] * len(x_windows)
@@ -140,6 +157,7 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
                 out_copy(g - 2).wait()
             total[slot] = jnp.zeros(total.shape[1:], total.dtype)  # XLA adds the first window to a zeroed sum
             passes = 0
+            split = [[products[p].splits(c * COLUMNS, rows) for rows in pieces[m]] for m in range(MXUS)]
             for i, (start, end) in enumerate(windows_of(p)):
                 for xi, xs in enumerate(x_starts):  # the rows this window reads
                     if not rows_landed[xi] and xs < end:
@@ -155,23 +173,39 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
                     for m in range(MXUS):
                         pltpu.matmul_push_rhs(rhs, j, m)
                     for m in range(MXUS):
-                        for a in range(ACCUMULATORS):
-                            lhs = x_vmem[chunk(m, a), k0:k0 + deep]
+                        for a, (r0, r1) in enumerate(pieces[m]):
+                            lhs = x_vmem[r0:r1, k0:k0 + deep]
                             if deep < DEPTH:
-                                lhs = jnp.concatenate([lhs, jnp.zeros((CHUNK, DEPTH - deep), lhs.dtype)], axis=1)
+                                lhs = jnp.concatenate([lhs, jnp.zeros((r1 - r0, DEPTH - deep), lhs.dtype)], axis=1)
                             pltpu.matmul_acc_lhs(accs[m][a], lhs, j if a == 0 else None)
                     passes += 1
+                    if k0 + deep == start + products[p].split < end:
+                        for m in range(MXUS):
+                            for a in range(len(pieces[m])):
+                                if split[m][a]:
+                                    pop(slot, m, a)
                 for m in range(MXUS):
-                    for a in range(ACCUMULATORS):
-                        total[slot, chunk(m, a)] = total[slot, chunk(m, a)] + pltpu.matmul_pop(accs[m][a])
+                    for a in range(len(pieces[m])):
+                        pop(slot, m, a)
             out_copy(g).start()
             if p in sum_of:
                 _step_sums(products[p], total, slot, cols(g), partial, sum_of[p], widths[p])
         for g in range(max(0, len(steps) - 2), len(steps)):
             out_copy(g).wait()
 
-    pl.run_scoped(body, *[pltpu.ACC(m)((CHUNK, COLUMNS), jnp.float32)
-                          for m in range(MXUS) for _ in range(ACCUMULATORS)])
+    pl.run_scoped(body, *[pltpu.ACC(m)((r1 - r0, COLUMNS), jnp.float32)
+                          for m in range(MXUS) for r0, r1 in pieces[m]])
+
+
+def _accumulator_rows(products):
+    """Per MXU, the ``(start, end)`` rows of each accumulator: ``CHUNK`` rows, split at the products' split rows."""
+    cuts = {r0 for p in products for _, _, r0 in p.split_tiles}
+    pieces = []
+    for m in range(MXUS):
+        first, end = m * ROWS // MXUS, (m + 1) * ROWS // MXUS
+        starts = sorted({first + a * CHUNK for a in range(ACCUMULATORS)} | {r for r in cuts if first < r < end})
+        pieces.append(list(zip(starts, starts[1:] + [end], strict=True)))
+    return pieces
 
 
 def _step_sums(product, total, slot, cols, partial, sums, width):
@@ -213,6 +247,10 @@ def dots(x, weights, layer, products):
         if product.sums not in (None, "squares", "rounded") or (
                 product.sums and (product.sum_window % LANES or width % product.sum_window)):
             raise ValueError("a dot form's row sums are of squares or rounded values over whole lane tiles")
+        if product.split_tiles and (not 0 < product.split < product.window or product.split % DEPTH or any(
+                c0 % COLUMNS or (c1 % COLUMNS and c1 != width) or r0 % SPLIT_ROWS
+                for c0, c1, r0 in product.split_tiles)):
+            raise ValueError("a dot form splits windows at whole passes, in whole column steps from whole row groups")
     summed = [p for p in products if p.sums is not None]
     hbm, vmem = pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.VMEM)
     windows = max(len(k_windows(depth, p.window)) for p in products)

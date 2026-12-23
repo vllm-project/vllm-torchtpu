@@ -97,3 +97,47 @@ def test_row_square_sums_sum_in_xla_order():
     want = _window_sums(x * x, 1280)
     assert not np.array_equal(want, np.sum(x * x, axis=1, dtype=np.float32))
     np.testing.assert_array_equal(np.asarray(got), want)
+
+
+def test_split_windows_add_each_part_in_turn(emulated_mxu):
+    rng = np.random.default_rng(7)
+    depth, width, split_row = 1792, 384, 736  # two 896-deep windows
+    passes = [
+        (w0 + k0, d)
+        for w0 in (0, 896)
+        for k0, d in ((0, 256), (256, 256), (512, 256), (768, 128))
+    ]
+    # One value per row in each MXU pass, of spread magnitudes: each pass's
+    # product is exact, so only the order the passes are added in sets the bits.
+    x = np.zeros((xf.ROWS, depth), np.float32)
+    rows = np.arange(xf.ROWS)
+    for k0, d in passes:
+        x[rows, k0 + rng.integers(0, d, xf.ROWS)] = rng.standard_normal(
+            xf.ROWS
+        ) * 2.0 ** rng.integers(-12, 12, xf.ROWS)
+    x = x.astype(ml_dtypes.bfloat16)
+    w = rng.standard_normal((1, depth, width)).astype(ml_dtypes.bfloat16)
+
+    def form(split):
+        total = np.zeros((xf.ROWS, width), np.float32)
+        part = None
+        for k0, d in passes:
+            p = (
+                x[:, k0 : k0 + d].astype(np.float64)
+                @ w[0, k0 : k0 + d].astype(np.float64)
+            ).astype(np.float32)
+            part = p if part is None else part + p
+            if (k0 + d) % 896 == 0 or (split and (k0 + d) % 896 == 768):
+                total, part = total + part, None
+        return total
+
+    whole, parts = form(False), form(True)
+    want = parts.copy()
+    want[:split_row, :256] = whole[:split_row, :256]
+    assert not np.array_equal(whole, parts)
+    product = xf.Product(
+        896, split=768, split_tiles=((0, 256, split_row), (256, width, 0))
+    )
+    with pltpu.force_tpu_interpret_mode():
+        ((got, _),) = xf.dots(jnp.asarray(x), [jnp.asarray(w)], 0, [product])
+    np.testing.assert_array_equal(np.asarray(got), want)
