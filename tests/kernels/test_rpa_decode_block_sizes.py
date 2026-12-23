@@ -27,7 +27,6 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as K
-from vllm_torchtpu.layers.core.attention_interface import _cap_kv_block
 
 KV_DTYPES = [jnp.bfloat16, jnp.float8_e4m3fn]
 
@@ -118,7 +117,7 @@ def test_cap_kv_block_keeps_fetch_block_a_multiple_of_chunk(
     bkv_sz, bkv_csz, cap_tokens, expected
 ):
     bs = {"bq_sz": 1, "bkv_sz": bkv_sz, "bq_csz": 1, "bkv_csz": bkv_csz}
-    _, bkv, _, csz = _cap_kv_block(bs, cap_tokens)
+    _, bkv, _, csz = K._cap_kv_block(bs, cap_tokens)
     assert (bkv, csz) == expected
     assert bkv % csz == 0
 
@@ -388,9 +387,11 @@ def test_sliding_window_skips_only_unread_kv(case, bkv_sz, kv_dtype):
     ref = run(None)
     one_chunk = run(one_chunk_sizes)
     chunked = run(chunked_sizes)
-    chunked_nan = run(chunked_sizes, nan_before_window=True)
-    assert np.isfinite(chunked_nan).all()
-    np.testing.assert_array_equal(chunked_nan, chunked)
+    if case == "decode":
+        # Only decode skips the KV before the window; MIXED reads it.
+        chunked_nan = run(chunked_sizes, nan_before_window=True)
+        assert np.isfinite(chunked_nan).all()
+        np.testing.assert_array_equal(chunked_nan, chunked)
     np.testing.assert_allclose(chunked, one_chunk, atol=1e-2)
     # The reference casts q and the softmax weights to the KV dtype; over the
     # ~870k MIXED outputs a few fp8 elements land just past 6e-2.
