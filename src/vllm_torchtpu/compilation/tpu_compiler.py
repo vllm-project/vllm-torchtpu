@@ -509,6 +509,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Recorded by the W0 program loader in its own stored-module key; it
+    # changes no torch-compiled program of this package.
+    "CMP_TARGET_HARDWARE",
     # Host-only GC scheduling knobs: never affect compiled model graphs.
     "VLLM_TPU_GC_AT_WAITS",
     "VLLM_TPU_GC_FREEZE",
@@ -586,6 +589,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_W0_PROGRAM",
     "VLLM_TPU_W0_SERVE_UNWALKED",
     "VLLM_TPU_W0_PROGRAM_32",
+    "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS",
+    "VLLM_TPU_W0_MIN_LIVE_32",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

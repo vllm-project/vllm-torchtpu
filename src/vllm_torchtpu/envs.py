@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     TPU_ACCELERATOR_TYPE: str | None = None
     TPU_NAME: str | None = None
     TPU_LIBRARY_PATH: str | None = None
+    CMP_TARGET_HARDWARE: str | None = None
     TPU_WORKER_ID: str | None = None
     TPU_VISIBLE_DEVICE_PATHS: str = ""
     LWS_WORKER_INDEX: int | None = None
@@ -86,6 +87,7 @@ if TYPE_CHECKING:
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
+    VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS: int = 0
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     USE_MOE_TP_DECODE_KERNEL: bool = False
@@ -408,6 +410,7 @@ if TYPE_CHECKING:
     VLLM_TPU_W0_MIN_LIVE: int = 33
     VLLM_TPU_W0_SERVE_UNWALKED: bool = False
     VLLM_TPU_W0_PROGRAM_32: str = ""
+    VLLM_TPU_W0_MIN_LIVE_32: int = 8
 
 
 def env_with_choices(
@@ -769,6 +772,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # other than the pip package's own libtpu.so takes precedence over an
     # installed libtpu package, so it is used to identify the loaded library.
     "TPU_LIBRARY_PATH": lambda: os.getenv("TPU_LIBRARY_PATH", None),
+    # Process setting the W0 program loader records raw (None when unset) in
+    # a stored program's key and compares at load (runner/w0_program.py
+    # process_fields). Not set by this package.
+    "CMP_TARGET_HARDWARE": lambda: os.getenv("CMP_TARGET_HARDWARE"),
     # Worker ID for multi-host TPU setups
     "TPU_WORKER_ID": lambda: os.getenv("TPU_WORKER_ID", None),
     # Comma-separated /dev/vfio/* paths injected by bare-metal K8s device plugins
@@ -999,6 +1006,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_DECODE_KERNEL": env_bool("FUSED_MOE_DECODE_KERNEL"),
     "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": env_int(
         "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 256
+    ),
+    # MFC-AR: fused MoE decode buckets with at least this many rows (a multiple
+    # of 16 in [16, 256]; 0 / unset disables) emit the kernel's bf16 partial
+    # and reduce it outside the kernel via H8 or XLA psum (controlled by
+    # VLLM_TPU_MOE_DECODE_AR_REDUCE).
+    "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS": env_nonnegative_int(
+        "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS", 0
     ),
     # Build the MoE permutation, its inverse, and the sorted token ids from
     # one packed sort instead of three (up to 2,048 routed rows on non-ragged
@@ -2445,6 +2459,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of 33 to 64 the 64-slot program (runner/w0_step.py DualW0,
     # core/w0_core.py programs_of). Unset or empty: one program.
     "VLLM_TPU_W0_PROGRAM_32": lambda: os.getenv("VLLM_TPU_W0_PROGRAM_32", "").strip(),
+    # q38 W0: the fewest live requests of a 32-slot program step, 1 to 32;
+    # unset: 8.
+    "VLLM_TPU_W0_MIN_LIVE_32": env_int("VLLM_TPU_W0_MIN_LIVE_32", 8),
 }
 
 
