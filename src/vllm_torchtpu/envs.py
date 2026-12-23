@@ -202,6 +202,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
     VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
     VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
+    VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE: bool = False
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -1358,6 +1359,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) off. Scheduler-only; device programs unchanged.
     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC": env_nonnegative_int(
         "VLLM_TPU_OFFLOAD_VICTIM_ASYNC", 0
+    ),
+    # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: exclusive restore. Once a load
+    # from the host tier lands, its local host copy is evicted via
+    # KVCacheStore.evict (which erases only unpinned host entries), so the tier
+    # does not hold a duplicate of a block HBM now holds; HBM's later eviction
+    # stores it again. Needs a Raiden build with KVCacheStore.evict. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE", default=False
     ),
     # Keep the trailing prefix-cache block that EAGLE/MTP normally drops
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.

@@ -262,6 +262,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_DIVERGENT_HITS",
     "VLLM_TPU_OFFLOAD_TIER_POLICY",
     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC",
+    "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE",
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
     # offsets.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",

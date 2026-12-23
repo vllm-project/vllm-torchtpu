@@ -941,6 +941,16 @@
       "concise_description": "Class `AttentionBackend` has no class attribute `get_kv_cache_shape`"
     },
     {
+      "path": "src/vllm_torchtpu/offload/tier_classes.py",
+      "name": "bad-override-param-name",
+      "concise_description": "Class member `TieredStoreOffloadingWorker.submit_store` overrides parent class `OffloadingWorker` in an inconsistent manner"
+    },
+    {
+      "path": "src/vllm_torchtpu/offload/tier_classes.py",
+      "name": "bad-override",
+      "concise_description": "Class member `TieredStoreOffloadingWorker.submit_load` overrides parent class `OffloadingWorker` in an inconsistent manner"
+    },
+    {
       "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `ModuleType` has no attribute `build_app`"
