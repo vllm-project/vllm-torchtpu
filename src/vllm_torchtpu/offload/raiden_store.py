@@ -174,6 +174,7 @@ def _store_server_ip(store_server_ip: str) -> str:
 
 
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
+_IP_LOCAL_RESERVED_PORTS_PATH = "/proc/sys/net/ipv4/ip_local_reserved_ports"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
 
@@ -192,17 +193,59 @@ def _get_ephemeral_port_range(
     return _DEFAULT_EPHEMERAL_PORT_RANGE
 
 
+def _get_reserved_port_ranges(
+    path: str = _IP_LOCAL_RESERVED_PORTS_PATH,
+) -> tuple[tuple[int, int], ...]:
+    """Read kernel-reserved local ports from ``ip_local_reserved_ports``.
+
+    The procfs file contains a comma-separated list of single ports and
+    inclusive ``low-high`` ranges (or is empty when none are reserved).
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        return ()
+    if not raw:
+        return ()
+    ranges: list[tuple[int, int]] = []
+    for token in raw.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            if "-" in token:
+                lo_str, hi_str = token.split("-", 1)
+                lo, hi = int(lo_str), int(hi_str)
+            else:
+                lo = hi = int(token)
+        except ValueError:
+            continue
+        if 0 < lo <= hi <= 65535:
+            ranges.append((lo, hi))
+    return tuple(ranges)
+
+
 def refuse_ephemeral_ports(ports: Sequence[int]) -> None:
-    """Fail startup when a controller port lies in the ephemeral range, where a
-    listener bound to port 0 can hold it and take its workers' registrations."""
+    """Fail startup when a controller port lies in the ephemeral range and is
+    not excluded via ``ip_local_reserved_ports``, where a listener bound to
+    port 0 can hold it and take its workers' registrations."""
     lo, hi = _get_ephemeral_port_range()
-    inside = [port for port in ports if lo <= port <= hi]
+    reserved = _get_reserved_port_ranges()
+    inside = [
+        port
+        for port in ports
+        if lo <= port <= hi
+        and not any(r_lo <= port <= r_hi for r_lo, r_hi in reserved)
+    ]
     if inside:
         raise ValueError(
             f"TPURaidenOffloadingConnector: controller ports {inside} fall in the "
-            f"ephemeral range {lo}-{hi}, where a listener bound to port 0 can hold "
-            "one and take its workers' registrations; set raiden_controller_port "
-            f"below {lo}"
+            f"ephemeral range {lo}-{hi} and are not listed in "
+            f"{_IP_LOCAL_RESERVED_PORTS_PATH}, where a listener bound to port 0 "
+            "can hold one and take its workers' registrations; reserve them via "
+            "net.ipv4.ip_local_reserved_ports or set raiden_controller_port "
+            f"outside {lo}-{hi}"
         )
 
 
@@ -2856,10 +2899,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # Verify CP scaling invariant: scheduler chunks at the logical all-CP-rank
         # block span, whereas KV cache specs are rank-local. Ensure tokens_per_block
         # scales by pcp_size * dcp_size so OffloadKey spans match scheduler blocks.
-        # `config.groups` lists only the offloaded (prefix-cacheable) groups, so
-        # each is matched to its KV cache group by id, not by position: a
-        # non-cacheable group (e.g. a per-request circular buffer) ahead of an
-        # offloaded one would otherwise pair specs of different groups.
+        # config.groups holds only the offloaded groups (vLLM leaves out groups
+        # that are not prefix-cacheable), so pair them by group id.
         for group_config in config.groups:
             group = kv_cache_config.kv_cache_groups[group_config.group_id]
             if isinstance(group.kv_cache_spec, AttentionSpec):

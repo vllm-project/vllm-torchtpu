@@ -3781,18 +3781,68 @@ class TestRaidenStoreWorkerStub(unittest.TestCase):
                 _get_ephemeral_port_range(missing_file), _DEFAULT_EPHEMERAL_PORT_RANGE
             )
 
+    def test_get_reserved_port_ranges_parses_procfs_and_handles_missing(self):
+        from vllm_torchtpu.offload.raiden_store import _get_reserved_port_ranges
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc_file = os.path.join(tmpdir, "ip_local_reserved_ports")
+            with open(proc_file, "w", encoding="utf-8") as fh:
+                fh.write("27800,30000-30010, 48800-48800\n")
+            self.assertEqual(
+                _get_reserved_port_ranges(proc_file),
+                ((27800, 27800), (30000, 30010), (48800, 48800)),
+            )
+
+            with open(proc_file, "w", encoding="utf-8") as fh:
+                fh.write("\n")
+            self.assertEqual(_get_reserved_port_ranges(proc_file), ())
+
+            with open(proc_file, "w", encoding="utf-8") as fh:
+                fh.write("bad,65000-40000,27800\n")
+            self.assertEqual(_get_reserved_port_ranges(proc_file), ((27800, 27800),))
+
+            missing_file = os.path.join(tmpdir, "nonexistent")
+            self.assertEqual(_get_reserved_port_ranges(missing_file), ())
+
     def test_spec_refuses_controller_port_in_ephemeral_range(self):
         from vllm_torchtpu.offload import raiden_store as rs
 
-        with patch.object(rs, "_get_ephemeral_port_range", return_value=(32768, 60999)):
+        with (
+            patch.object(rs, "_get_ephemeral_port_range", return_value=(32768, 60999)),
+            patch.object(rs, "_get_reserved_port_ranges", return_value=()),
+        ):
             default_spec = _build_spec({})
             self.assertEqual(default_spec.raiden_controller_port, 27800)
 
-            with self.assertRaisesRegex(ValueError, "48800.*32768-60999"):
+            with self.assertRaisesRegex(
+                ValueError, "48800.*32768-60999.*ip_local_reserved_ports"
+            ):
                 _build_spec({"raiden_controller_port": 48800})
 
-            with self.assertRaisesRegex(ValueError, "32768.*32768-60999"):
+            with self.assertRaisesRegex(
+                ValueError, "32768.*32768-60999.*ip_local_reserved_ports"
+            ):
                 _build_spec({"raiden_controller_port": 32766}, dp_rank_local=2)
+
+        # Wide ephemeral range (1024-65535) rejects default port 27800 unless
+        # it is listed in ip_local_reserved_ports.
+        with (
+            patch.object(rs, "_get_ephemeral_port_range", return_value=(1024, 65535)),
+            patch.object(rs, "_get_reserved_port_ranges", return_value=()),
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "27800.*1024-65535.*ip_local_reserved_ports"
+            ):
+                _build_spec({})
+
+        with (
+            patch.object(rs, "_get_ephemeral_port_range", return_value=(1024, 65535)),
+            patch.object(
+                rs, "_get_reserved_port_ranges", return_value=((27800, 27805),)
+            ),
+        ):
+            reserved_spec = _build_spec({})
+            self.assertEqual(reserved_spec.raiden_controller_port, 27800)
 
 
 # -- storage tier: settings, backend configs, and plumbing ---------------------
