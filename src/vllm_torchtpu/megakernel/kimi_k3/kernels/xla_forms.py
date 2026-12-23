@@ -20,10 +20,11 @@ MXU chains 256-deep passes (a 128-deep remainder is one more pass, last, its
 other half zero) and is popped into one F32 sum, the windows in ascending K,
 the first added to zeros. Some fusions also pop a window part way, in some
 of their output tiles (``Product.split``), each part added to the sum in
-turn. A *row sum* of a ``[rows, width]`` block is XLA's
-reduction over its lanes: per row, the 128-lane tiles of each window added in
-order, then each window folded (``fold128``) and added to a zeroed sum in
-ascending window order.
+turn. A fusion's output column window (``Product.columns``) is cut into MXU
+tiles from its own first column, its remainder a narrower tile. A *row sum*
+of a ``[rows, width]`` block is XLA's reduction over its lanes: per row, the
+128-lane tiles of each window added in order, then each window folded
+(``fold128``) and added to a zeroed sum in ascending window order.
 """
 
 from __future__ import annotations
@@ -73,19 +74,28 @@ class Product:
     (``"rounded"``), in column windows of ``sum_window`` (a fused reduction's
     output window). ``split``: in the output tiles ``split_tiles`` names, each
     ``(first column, end column, first row)`` (to the last row), a window is
-    also popped after its first ``split`` K. ``scale``: the product is
-    written times ``scale``, rounded to BF16, instead."""
+    also popped after its first ``split`` K. ``columns``: the output column
+    window whose MXU tiles start at its own first column (0: the whole width).
+    ``scale``: the product is written times ``scale``, rounded to BF16,
+    instead."""
 
     window: int
     sums: str | None = None
     sum_window: int = 0
     split: int = 0
     split_tiles: tuple[tuple[int, int, int], ...] = ()
+    columns: int = 0
     scale: float | None = None
 
     def splits(self, column, rows):
         """Whether the tile at ``column`` of rows ``rows`` (``(start, end)``) pops its windows at ``split``."""
         return any(c0 <= column < c1 and rows[0] >= r0 for c0, c1, r0 in self.split_tiles)
+
+    def column_steps(self, width):
+        """``(first column, width)`` of each ``COLUMNS``-wide MXU tile, in order."""
+        window = self.columns or width
+        return [(c, min(COLUMNS, w0 + window - c, width - c))
+                for w0 in range(0, width, window) for c in range(w0, min(w0 + window, width), COLUMNS)]
 
 
 def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
@@ -105,7 +115,7 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
     first_row = pl.program_id(0) * ROWS
     x_windows = k_windows(depth, products[0].window)
     x_starts = [sum(x_windows[:i]) for i in range(len(x_windows))]
-    steps = [(p, c) for p in range(count) for c in range(-(-widths[p] // COLUMNS))]
+    steps = [(p, c) for p in range(count) for c in products[p].column_steps(widths[p])]
     sum_of = {}
     for p in range(count):
         if products[p].sums is not None:
@@ -116,8 +126,7 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
         return [(sum(sizes[:i]), sum(sizes[:i + 1])) for i in range(len(sizes))]
 
     def cols(g):
-        p, c = steps[g]
-        return c * COLUMNS, min(COLUMNS, widths[p] - c * COLUMNS)
+        return steps[g][1]
 
     def x_copy(i):
         part = pl.ds(x_starts[i], x_windows[i])
@@ -162,7 +171,7 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
                 out_copy(g - 2).wait()
             total[slot] = jnp.zeros(total.shape[1:], total.dtype)  # XLA adds the first window to a zeroed sum
             passes = 0
-            split = [[products[p].splits(c * COLUMNS, rows) for rows in pieces[m]] for m in range(MXUS)]
+            split = [[products[p].splits(c[0], rows) for rows in pieces[m]] for m in range(MXUS)]
             for i, (start, end) in enumerate(windows_of(p)):
                 for xi, xs in enumerate(x_starts):  # the rows this window reads
                     if not rows_landed[xi] and xs < end:
@@ -255,9 +264,11 @@ def dots(x, weights, layer, products):
         if product.sums not in (None, "squares", "rounded") or (
                 product.sums and (product.sum_window % LANES or width % product.sum_window)):
             raise ValueError("a dot form's row sums are of squares or rounded values over whole lane tiles")
+        if product.columns % LANES:
+            raise ValueError("a dot form's output column window is whole lane tiles")
+        edges = {e for c0, w in product.column_steps(width) for e in (c0, c0 + w)}
         if product.split_tiles and (not 0 < product.split < product.window or product.split % DEPTH or any(
-                c0 % COLUMNS or (c1 % COLUMNS and c1 != width) or r0 % SPLIT_ROWS
-                for c0, c1, r0 in product.split_tiles)):
+                c0 not in edges or c1 not in edges or r0 % SPLIT_ROWS for c0, c1, r0 in product.split_tiles)):
             raise ValueError("a dot form splits windows at whole passes, in whole column steps from whole row groups")
     summed = [p for p in products if p.sums is not None]
     if summed and rows != ROWS:

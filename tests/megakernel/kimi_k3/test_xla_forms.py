@@ -167,3 +167,42 @@ def test_scaled_products_round_in_the_kernel(emulated_mxu):
     assert scaled.dtype == jnp.bfloat16
     want = (plain * np.float32(scale)).astype(jnp.bfloat16)
     np.testing.assert_array_equal(np.asarray(scaled), np.asarray(want))
+
+
+def test_column_windows_cut_their_own_tiles(emulated_mxu):
+    rng = np.random.default_rng(10)
+    # Two column windows, each cut into tiles of 256, 256 and 128 columns.
+    depth, width, columns = 768, 1280, 640
+    # One value per row in each 256-deep pass, of spread magnitudes: each pass's
+    # product is exact, so only the order the passes are added in sets the bits.
+    x = np.zeros((xf.ROWS, depth), np.float32)
+    rows = np.arange(xf.ROWS)
+    for k0 in range(0, depth, 256):
+        x[rows, k0 + rng.integers(0, 256, xf.ROWS)] = rng.standard_normal(
+            xf.ROWS
+        ) * 2.0 ** rng.integers(-12, 12, xf.ROWS)
+    x = x.astype(ml_dtypes.bfloat16)
+    w = rng.standard_normal((1, depth, width)).astype(ml_dtypes.bfloat16)
+    p0, p1, p2 = (
+        (
+            x[:, k0 : k0 + 256].astype(np.float64)
+            @ w[0, k0 : k0 + 256].astype(np.float64)
+        ).astype(np.float32)
+        for k0 in range(0, depth, 256)
+    )
+    want = (p0 + p1) + p2
+    for c0 in (0, columns):  # each window's first tile pops after the first pass
+        tile = slice(c0, c0 + 256)
+        want[:, tile] = p0[:, tile] + (p1[:, tile] + p2[:, tile])
+    assert not np.array_equal(want, (p0 + p1) + p2)
+    product = xf.Product(
+        depth,
+        split=256,
+        split_tiles=((0, 256, 0), (columns, columns + 256, 0)),
+        columns=columns,
+    )
+    steps = [(0, 256), (256, 256), (512, 128), (640, 256), (896, 256), (1152, 128)]
+    assert product.column_steps(width) == steps
+    with pltpu.force_tpu_interpret_mode():
+        ((got, _),) = xf.dots(jnp.asarray(x), [jnp.asarray(w)], 0, [product])
+    np.testing.assert_array_equal(np.asarray(got), want)
