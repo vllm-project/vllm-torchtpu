@@ -221,6 +221,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     via RaidenOffloadingManager.
     """
 
+    prefix_lookup_log_enabled: bool = False
+    _restore_log: lookup_log.RestoreLog | None = None
+
     def __init__(
         self,
         spec: TPURaidenStoreOffloadingSpec,
@@ -236,20 +239,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
-        lookup_log.install_restore_log(
-            self._raiden_manager,
-            getattr(
-                self.manager,
-                "bytes_of_keys",
-                spec.bytes_per_block_all_ranks,
-            ),
+        self.prefix_lookup_log_enabled = bool(getattr(spec, "prefix_lookup_log", False))
+        self._restore_log = (
+            lookup_log.RestoreLog(spec.bytes_per_block_all_ranks)
+            if self.prefix_lookup_log_enabled
+            else None
         )
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens, *args, **kwargs):
         out = super().get_num_new_matched_tokens(
             request, num_computed_tokens, *args, **kwargs
         )
-        if lookup_log.enabled():
+        if self.prefix_lookup_log_enabled:
             try:
                 lookup_log.log_lookup(self, request, num_computed_tokens, out[0])
             except Exception:  # a diagnostic must never fail a schedule pass
@@ -257,6 +258,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     "prefix-lookup: line failed for %s", request.request_id
                 )
         return out
+
+    def update_state_after_alloc(
+        self, request, blocks, num_external_tokens, *args, **kwargs
+    ):
+        if self._restore_log is not None and num_external_tokens > 0:
+            self._restore_log.record_submit(request.request_id)
+        return super().update_state_after_alloc(
+            request, blocks, num_external_tokens, *args, **kwargs
+        )
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""
@@ -339,6 +349,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 len(device_block_ids),
                 len(src_spec.keys),
             )
+            if self._restore_log is not None:
+                self._restore_log.record_start(job_id, src_spec.keys, job.req_id)
             manager.submit_load_job(
                 job_id,
                 src_spec.keys,
@@ -371,9 +383,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             elif manager.is_job_launched(job_id):
                 launched_flush_ids.add(job_id)
         drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
+        if self._restore_log is not None and drained:
+            self._restore_log.record_ended(drained, poll=False)
+        polled = manager.poll_finished_jobs()
+        if self._restore_log is not None:
+            self._restore_log.record_ended(polled, poll=True)
 
         # Collect completed/drained jobs for the worker echo channel.
-        for finished_job in list(drained) + manager.poll_finished_jobs():
+        for finished_job in list(drained) + polled:
             if finished_job.op == AdmissionOp.STORE:
                 finished_store_ids.append(finished_job.job_id)
             else:
@@ -566,6 +583,22 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             self._pending_fences: list[tuple[set[int], torch.Event]] = []
 
     # -- scheduler-side hooks ----------------------------------------------
+    def get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int | None, bool]:
+        if (
+            self.connector_scheduler is not None
+            and self.connector_scheduler.prefix_lookup_log_enabled
+            and self._kv_cache_manager is not None
+        ):
+            try:
+                lookup_log.record_hbm(self._kv_cache_manager, request)
+            except Exception:  # a diagnostic must never fail a schedule pass
+                logger.exception(
+                    "prefix-lookup: HBM presence failed for %s", request.request_id
+                )
+        return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
     def reset_cache(self) -> bool | None:
         # External cache reset is unsupported by the Raiden store. Report
         # failure through the endpoint's documented channel instead of raising an
