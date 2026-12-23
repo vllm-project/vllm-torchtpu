@@ -25,8 +25,9 @@ Numerics: as the unquantized gmm_v2 path with relu2_no_mul, the up product
 rounds to bf16 before relu^2 and the activation rounds to bf16; unlike it, the
 routing weight scales the activation (rounded to bf16) instead of the down
 product, and the sum over a token's experts accumulates in f32 and rounds once.
-The streamed weights are pushed through the MXU once per expert, which at
-decode row counts sets the per-expert time a little above the copy time.
+Experts are software-pipelined (up product of the next expert beside the down
+product of this one) so both MXUs push weights at once; the kernel then runs at
+the copy rate.
 """
 
 import functools
@@ -38,8 +39,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 ROW_BUCKETS = (16, 32, 64)
-# Weight ring depth: num_buffers - 1 experts' copies run ahead of compute.
-# 3 and 6 measured within noise of 4 at T=32 with Nemotron-3-Nano shapes.
+# Weight ring depth: two slots are being read (one expert's up product, the
+# previous one's down product), so num_buffers - 2 experts' copies run ahead.
+# 5 and 6 measured no faster than 4 at T=16/32/64 with Nemotron-3-Nano shapes.
 NUM_BUFFERS = 4
 # Output columns per down-projection chunk; bounds the live f32 product
 # ([64, 384] f32 at the largest row bucket). Hidden must be a multiple of it.
@@ -105,11 +107,8 @@ def _kernel(
     ids = ids_ref[...]
     weights = w_ref[...].astype(jnp.float32)
 
-    def expert(step, carry):
-        slot = step % nb
-        for c in copies(step):
-            c.wait()
-        e = active_ref[step]
+    def activation(step):
+        e, slot = active_ref[step], step % nb
         # Each row's routing weight for e; 0 for rows that did not pick it.
         coef = jnp.sum(jnp.where(ids == e, weights, 0.0), axis=1, keepdims=True)
         up = jnp.dot(x_ref[...], up_buf[slot], preferred_element_type=jnp.float32)
@@ -119,7 +118,10 @@ def _kernel(
         # straight into acc. Mask, not multiply: a row that did not pick e
         # adds exactly 0 even if its activation is not finite.
         act = jnp.where(coef != 0, act.astype(jnp.float32) * coef, 0.0)
-        act = act.astype(jnp.bfloat16)
+        return act.astype(jnp.bfloat16)
+
+    def down(step, act):
+        slot = step % nb
         for n in range(0, h, _N_CHUNK):
             acc_ref[:, n : n + _N_CHUNK] += jnp.dot(
                 act,
@@ -127,15 +129,34 @@ def _kernel(
                 preferred_element_type=jnp.float32,
             )
 
-        # The slot is free once this expert's products have read it.
+        # The slot is free once both of this expert's products have read it.
         @pl.when(step + nb < count)
         def _refill():
             for c in copies(step + nb):
                 c.start()
 
-        return carry
+    def expert(step, act):
+        # Software pipeline: the up product of expert step + 1 and the down
+        # product of expert step are independent, so they run on the two MXUs
+        # at once. Both waits come first (a DMA wait ends a scheduling block),
+        # and the activation is carried in registers, not in VMEM, so no store
+        # orders the two products.
+        up_copy, _ = copies(step + 1)
+        _, down_copy = copies(step)
+        up_copy.wait()
+        down_copy.wait()
+        nxt = activation(step + 1)
+        down(step, act)
+        return nxt
 
-    lax.fori_loop(0, count, expert, 0)
+    # count >= 1 because every id is in [0, E) and K >= 1; an out-of-range id
+    # would leave the first wait without a copy.
+    first_up, _ = copies(jnp.int32(0))
+    first_up.wait()
+    act = lax.fori_loop(0, count - 1, expert, activation(0))
+    _, last_down = copies(count - 1)
+    last_down.wait()
+    down(count - 1, act)
     out_ref[...] = acc_ref[...].astype(out_ref.dtype)
 
 
@@ -181,6 +202,10 @@ def tp_decode_moe(x, up, down, topk_weights, topk_ids, *, num_buffers=NUM_BUFFER
     Returns:
       sum over (t, k) of w[t, k] * relu(x[t] @ up[e])^2 @ down[e], e = ids[t, k].
     """
+    if num_buffers < 2:
+        raise ValueError(
+            f"num_buffers must be >= 2 (two slots are read at once), got {num_buffers}"
+        )
     m, h = x.shape
     experts, _, w = up.shape
     info = pltpu.get_tpu_info()
