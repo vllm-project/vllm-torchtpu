@@ -28,6 +28,7 @@ CHUNK_REQS = 4
 LONG_TOKENS = 16  # A chunk holding a longer request takes CHUNK_REQS // 2.
 WINDOW = 32  # Draft context window.
 MAX_REQS = 64
+BUCKETS = [12, 24, 48, 96, 192, BUDGET]  # Token paddings.
 
 
 class _Request:
@@ -35,10 +36,11 @@ class _Request:
 
     def __init__(self, request_id: str, prompt: int, computed: int, image: bool):
         self.request_id = request_id
-        self.prompt = self.num_prompt_tokens = prompt
+        self.prompt = self.num_prompt_tokens = self.num_tokens = prompt
         self.num_computed_tokens = computed
         self.num_output_placeholders = 0
-        self.image = image
+        self.image = self.has_encoder_inputs = image
+        self.kv_transfer_params = None
         self.status = RequestStatus.WAITING
         self.drafts = DRAFTS  # The drafter's proposals for its next step.
 
@@ -54,6 +56,13 @@ class _Scheduler:
         self._pause_state = PauseState.UNPAUSED
         self.num_spec_tokens = DRAFTS
         self.max_num_active_reqs = MAX_REQS
+        self.max_num_scheduled_tokens = BUDGET
+        self.prefix_replay_tokens = 0
+        self.failed_recving_kv_req_ids: set[str] = set()
+        self.vllm_config = SimpleNamespace(
+            compilation_config=SimpleNamespace(compile_sizes=BUCKETS),
+            kv_transfer_config=None,
+        )
         self.num_waiting_for_streaming_input = 0
         self.finished_recving_kv_req_ids: set[str] = set()
         self.kv_holding_waiting: list[_Request] = []
@@ -70,7 +79,7 @@ def _schedule(scheduler: _Scheduler) -> SimpleNamespace:
     scheduler.finished = set()
     if scheduler._pause_state == PauseState.PAUSED_ALL:
         return output
-    budget = BUDGET
+    budget = scheduler.max_num_scheduled_tokens
 
     def run(request: _Request) -> None:
         nonlocal budget
@@ -82,7 +91,12 @@ def _schedule(scheduler: _Scheduler) -> SimpleNamespace:
 
     for request in scheduler.running:
         run(request)
-    while scheduler._pause_state == PauseState.UNPAUSED and scheduler.waiting:
+    while (
+        scheduler._pause_state == PauseState.UNPAUSED
+        and scheduler.waiting
+        and budget > 0
+        and len(scheduler.running) < scheduler.max_num_active_reqs
+    ):
         request = scheduler.waiting.pop(0)
         request.status = RequestStatus.RUNNING
         scheduler.running.append(request)
@@ -162,19 +176,21 @@ def _run(rank: int) -> None:
     rng = random.Random(rank)
     scheduler, runner = _Scheduler(), _Runner()
     agreement = dp_step.StepAgreement(dist.group.WORLD)
-    log, published, arrivals, admitted = [], [], {}, {}
+    log, published, arrivals, loads, admitted = [], [], {}, {}, {}
     for step in range(STEPS):
         # Events land in bursts, so quiet stretches must settle to steady.
         burst = step % 10 < 3
         if burst and rng.random() < 0.3:
             prompt = rng.randrange(8, 200)
-            loaded = rng.random() < 0.5  # Its KV arrived from a prefill server.
-            request = _Request(
-                f"{rank}-{step}", prompt, prompt if loaded else 0, rng.random() < 0.3
-            )
+            request = _Request(f"{rank}-{step}", prompt, 0, rng.random() < 0.3)
             scheduler.waiting.append(request)
-            bounded = getattr(scheduler, "_tpu_dp_bounded", (False, False))
-            arrivals[request.request_id] = (step, bounded)
+            arrivals[request.request_id] = step
+        elif not burst and rng.random() < 0.3:
+            # Its KV arrived from a prefill server: it enters in a slot.
+            prompt = rng.randrange(8, 200)
+            request = _Request(f"{rank}-{step}", prompt, prompt - 1, False)
+            scheduler.waiting.append(request)
+            loads[request.request_id] = step
         decoding = [r for r in scheduler.running if r.num_computed_tokens >= r.prompt]
         if burst and decoding and rng.random() < 0.1:
             # A failed KV load rolls a running request back to a prefill.
@@ -222,16 +238,19 @@ def _run(rank: int) -> None:
             )
         )
         assert relayout == expected, step
-    # (c) A request enters on the first step that neither of the two schedules
-    # before it bounded: its arrival step, one later if only the older one
-    # bounded, two later if the newer one did (its arrival schedule publishes
-    # no bound); and that step agrees its shape before launch.
-    assert len(admitted) == len(arrivals)
+    # (c) A prompt enters at most two steps after its arrival, on a step that
+    # agrees its shape before launch.
     assert sum(count for _, _, count in every) > 5 * RANKS
-    for request_id, (step, (older, newer)) in arrivals.items():
-        delay = 2 if newer else 1 if older else 0
-        assert admitted[request_id] == step + delay, request_id
+    for request_id, step in arrivals.items():
+        assert admitted[request_id] <= step + 2, request_id
         assert log[admitted[request_id]][0], request_id
+    # A loaded request waits two steps for its rank's bucket to grow and two
+    # more behind a prompt, else none, and enters on steps agreed ahead.
+    due = {request_id: step for request_id, step in loads.items() if step < STEPS - 4}
+    assert all(admitted[request_id] <= step + 4 for request_id, step in due.items())
+    waits = [admitted[request_id] - step for request_id, step in due.items()]
+    assert waits.count(0) > len(waits) / 2
+    assert any(not log[admitted[request_id]][0] for request_id in due)
 
 
 def test_sixteen_ranks_agree_each_step_two_steps_ahead(tmp_path):
@@ -258,3 +277,34 @@ def test_blocking_reduce_agrees_every_step_before_its_launch():
         agreement.end(None, (step + 1, 0, -step - 1))
     assert [values[: len(local.encode())] for values in seen][-1] == local.encode()
     assert not agreement._in_flight
+
+
+def test_a_waiting_request_takes_a_slot_only_when_its_kv_is_exact():
+    """A decode server's request enters on any step unless it computes more
+    than a slot: a failed load, a replayed window, a local prompt, an image."""
+    scheduler = _Scheduler()
+    scheduler.prefix_replay_tokens = 256
+    scheduler.vllm_config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+    exact = {"loaded", "failed", "partial"}
+    scheduler.connector = SimpleNamespace(
+        skips_prefix_replay=lambda request: request.request_id in exact
+    )
+    scheduler.failed_recving_kv_req_ids = {"failed"}
+    remote = {"remote_host": "p"}
+    cases = [
+        # (id, computed, loading, kv_transfer_params, image, enters)
+        ("loaded", 499, True, remote, False, True),
+        ("failed", 499, True, remote, False, False),
+        ("replayed", 499, True, remote, False, False),
+        ("partial", 400, True, remote, False, False),
+        ("to-load", 0, False, remote, False, True),
+        ("rejected", 0, False, remote | {"_remote_kv_processed": True}, False, False),
+        ("local", 0, False, None, False, False),
+        ("image", 0, False, remote, True, False),
+    ]
+    for request_id, computed, loading, params, image, enters in cases:
+        request = _Request(request_id, 500, computed, image)
+        request.kv_transfer_params = params
+        if loading:
+            request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert dp_step._enters_in_slot(scheduler, request) == enters, request_id

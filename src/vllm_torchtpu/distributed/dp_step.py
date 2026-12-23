@@ -21,18 +21,26 @@ The bound comes from the rank's scheduler, which alone knows its next steps
 (`gated_schedule`). Once every running request has finished its prompt, vLLM
 schedules each at most 1 + its draft count, at most 1 + num_spec_tokens,
 whatever the drafts' acceptance. A finished request only shrinks a later
-step, and its rows become padding. New work is what breaks the bound, so the
-scheduler announces it two schedules ahead: it admits waiting requests only on
-a step that neither of the two previous schedules bounded, and holds a running
+step, and its rows become padding.
+
+A request whose KV a prefill server computed runs no more rows than a running
+one, so on a decode server it needs no agreement of its own: the bound counts
+request slots, the running requests plus the waiting ones of this kind, filled
+up to the token bucket they pad to anyway. The schedules it covers admit such
+requests into the free slots. Without that, at 40 arrivals/s nearly every step
+of 16 ranks had one somewhere and paid the blocking all-reduce.
+
+Any other new work (a prompt to compute, an encoder input) breaks the bound, so
+the scheduler announces it two schedules ahead: it admits that work only on a
+step that neither of the two previous schedules bounded, and holds a running
 request rolled back to a prefill between schedules (a failed KV load) on a
-bounded step as well. A new request therefore enters at most two steps after
-it becomes admissible, on a step whose shape is agreed before its launch.
+bounded step as well. It therefore enters at most two steps after it becomes
+admissible, on a step whose shape is agreed before its launch.
 
 Two premises of vLLM's DP engine loop carry the bound. Each step's bound is
 the rank's latest schedule's (`_dp_next_bound`): a step that schedules
 nothing, or an idle engine iteration that runs no schedule, publishes the
-bound of the schedule before it, whose admissions the gate history still
-holds. And an engine that empties its last request schedules once more with
+bound of the schedule before it, whose slots the gate history still holds. And an engine that empties its last request schedules once more with
 nothing running, so the bound an idle rank publishes is the empty one.
 
 With VLLM_TPU_SHM_DP_ALLREDUCE the ranks instead agree every step's shape
@@ -52,9 +60,9 @@ import torch
 # Steps between a step's closing all-reduce and the step whose shape it agrees.
 AHEAD = 2
 
-# Set by `gated_schedule` on every SchedulerOutput: per running request, the
-# most tokens either of the next AHEAD schedules gives it; None when one of
-# those steps may carry new work (an admission, a prompt chunk).
+# Set by `gated_schedule` on every SchedulerOutput: per request slot of the step
+# AHEAD schedules on, the most tokens it runs; None when that step may carry
+# work no slot bounds (a prompt chunk, an encoder input).
 NEXT_STEP_TOKENS = "tpu_dp_next_step_tokens"
 
 # Forward-context key (`additional_kwargs`): the token rows every DP rank runs
@@ -259,7 +267,7 @@ def next_step_bound(
     """A rank's bound on its next step from its scheduler's `NEXT_STEP_TOKENS`.
 
     Args:
-        tokens: the scheduler's per-request token bounds, or None.
+        tokens: the scheduler's per-slot token bounds, or None.
         max_tokens: the largest token bucket; the scheduler's token budget
             never exceeds it.
         count_chunks: (forward chunks, largest chunk's request count) for a
@@ -284,73 +292,143 @@ def lockstep_enabled(parallel_config: Any) -> bool:
     )
 
 
-def _next_step_tokens(scheduler: Any) -> list[int] | None:
-    """Per running request, the most tokens a later schedule gives it.
+def _slot_tokens(scheduler: Any) -> int:
+    """The most tokens one decode step gives a request past its prompt."""
+    return 1 + scheduler.num_spec_tokens
+
+
+def _running_fits_slots(scheduler: Any) -> bool:
+    """Whether every running request stays within one slot from here on.
 
     vLLM schedules a running request num_tokens_with_spec +
     num_output_placeholders - num_computed_tokens tokens (before budget
     clamps); a decoding request keeps that at 1 + its draft count, at most
-    1 + num_spec_tokens. None when a request is in its prompt or was rolled
-    back further: its next chunk may carry any token count and encoder inputs.
+    1 + num_spec_tokens. A request in its prompt, or rolled back further, does
+    not fit: its next chunk may carry any token count and encoder inputs.
     """
-    limit = 1 + scheduler.num_spec_tokens
-    for request in scheduler.running:
-        count = (
-            request.num_tokens_with_spec
-            + request.num_output_placeholders
-            - request.num_computed_tokens
-        )
-        if request.num_computed_tokens < request.num_prompt_tokens or count > limit:
-            return None
-    return [limit] * len(scheduler.running)
+    return all(
+        request.num_computed_tokens >= request.num_prompt_tokens
+        and request.num_tokens_with_spec
+        + request.num_output_placeholders
+        - request.num_computed_tokens
+        <= _slot_tokens(scheduler)
+        for request in scheduler.running
+    )
 
 
-def _admissible(scheduler: Any) -> bool:
-    """Whether the next schedule could take a request out of waiting."""
+def _enters_in_slot(scheduler: Any, request: Any) -> bool:
+    """Whether admitting this waiting request runs at most one slot of tokens:
+    its KV has arrived from a prefill server, or its load is yet to start."""
+    from vllm.v1.request import RequestStatus
+
+    if request.has_encoder_inputs:
+        return False
+    if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+        # A failed load recomputes its prompt; an inexact one replays a window.
+        skips_replay = getattr(scheduler.connector, "skips_prefix_replay", None)
+        if request.request_id in scheduler.failed_recving_kv_req_ids or (
+            scheduler.prefix_replay_tokens
+            and not (skips_replay and skips_replay(request))
+        ):
+            return False
+    if request.num_computed_tokens > 0:
+        left = request.num_tokens - request.num_computed_tokens
+        return left <= _slot_tokens(scheduler)
+    config = scheduler.vllm_config.kv_transfer_config
+    params = request.kv_transfer_params
+    return bool(
+        config is not None
+        and config.is_kv_consumer
+        and params
+        and not params.get("_remote_kv_processed")
+    )
+
+
+def _admissible(scheduler: Any) -> list[Any]:
+    """The requests the next schedule could take out of waiting."""
     from vllm.v1.request import RequestStatus
 
     active = len(scheduler.running) + scheduler.num_waiting_for_streaming_input
     if active >= scheduler.max_num_active_reqs:
-        return False
-    for queue in (scheduler.kv_holding_waiting, scheduler.waiting):
-        for request in queue:
-            if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
-                continue
-            if (
-                request.status != RequestStatus.WAITING_FOR_REMOTE_KVS
-                or request.request_id in scheduler.finished_recving_kv_req_ids
-            ):
-                return True
-    return False
+        return []
+    return [
+        request
+        for queue in (scheduler.kv_holding_waiting, scheduler.waiting)
+        for request in queue
+        if request.status != RequestStatus.WAITING_FOR_STREAMING_REQ
+        and (
+            request.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+            or request.request_id in scheduler.finished_recving_kv_req_ids
+        )
+    ]
+
+
+def _promised_slots(scheduler: Any) -> int | None:
+    """Request slots covering this rank's step AHEAD schedules on, or None."""
+    entering = _admissible(scheduler)
+    if not _running_fits_slots(scheduler) or not all(
+        _enters_in_slot(scheduler, request) for request in entering
+    ):
+        return None
+    running = len(scheduler.running)
+    most = max(running, scheduler.max_num_active_reqs)
+    slots = min(running + len(entering), most)
+    if slots == 0:
+        return 0  # An idle rank must not hold its peers' drafts on.
+    # The step pads to a token bucket: its unused rows are free slots.
+    size = _slot_tokens(scheduler)
+    for bucket in scheduler.vllm_config.compilation_config.compile_sizes:
+        if bucket >= slots * size:
+            return min(bucket // size, most)
+    return slots
 
 
 def gated_schedule(
     scheduler: Any, schedule: Callable[..., Any], *args: Any, **kwargs: Any
 ) -> Any:
-    """Run `schedule`, admitting new work only on an announced step.
+    """Run `schedule` within the slots its rank promised for this step.
 
-    A step is announced when none of the AHEAD schedules before it published
-    a bound (`NEXT_STEP_TOKENS`); the first steps are announced. An
-    unannounced step schedules running decodes only; if a running request was
-    rolled back to a prefill it schedules nothing, and announces a later one.
+    A step is announced when none of the AHEAD schedules before it promised
+    slots (`NEXT_STEP_TOKENS`); the first steps are announced, and admit
+    anything. Any other step admits only requests that enter in a slot, while
+    this step's promise and the next step's have one free. If a running request
+    was rolled back to a prefill it schedules nothing, and announces a later
+    step.
     """
     from vllm.v1.core.sched.interface import PauseState
 
-    # Whether each of the last AHEAD schedules published a bound, oldest first.
-    bounded = getattr(scheduler, "_tpu_dp_bounded", (False,) * AHEAD)
-    announced = not any(bounded)
-    held = not announced and _next_step_tokens(scheduler) is None
-    previous = scheduler._pause_state
+    # The slots each of the last AHEAD schedules promised, oldest first.
+    promised = getattr(scheduler, "_tpu_dp_slots", (None,) * AHEAD)
+    slots = min((n for n in promised if n is not None), default=None)
+    held = slots is not None and not _running_fits_slots(scheduler)
+    saved = (
+        scheduler._pause_state,
+        scheduler.max_num_active_reqs,
+        scheduler.max_num_scheduled_tokens,
+    )
     if held:
         scheduler._pause_state = PauseState.PAUSED_ALL
-    elif not announced and previous == PauseState.UNPAUSED:
-        scheduler._pause_state = PauseState.PAUSED_NEW
+    elif slots is not None:
+        if saved[0] == PauseState.UNPAUSED and not all(
+            _enters_in_slot(scheduler, request) for request in _admissible(scheduler)
+        ):
+            scheduler._pause_state = PauseState.PAUSED_NEW
+        scheduler.max_num_active_reqs = min(saved[1], slots)
+        # Also bounds a load that falls back to computing its prompt.
+        scheduler.max_num_scheduled_tokens = min(
+            saved[2], max(slots, 1) * _slot_tokens(scheduler)
+        )
     try:
         output = schedule(scheduler, *args, **kwargs)
     finally:
-        scheduler._pause_state = previous
-    tokens = None if held or _admissible(scheduler) else _next_step_tokens(scheduler)
-    scheduler._tpu_dp_bounded = (*bounded[1:], tokens is not None)
+        (
+            scheduler._pause_state,
+            scheduler.max_num_active_reqs,
+            scheduler.max_num_scheduled_tokens,
+        ) = saved
+    promise = None if held else _promised_slots(scheduler)
+    scheduler._tpu_dp_slots = (*promised[1:], promise)
+    tokens = None if promise is None else [_slot_tokens(scheduler)] * promise
     setattr(output, NEXT_STEP_TOKENS, tokens)
     return output
 
