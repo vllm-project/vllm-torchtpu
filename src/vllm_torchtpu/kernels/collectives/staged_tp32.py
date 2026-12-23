@@ -49,8 +49,9 @@ a gather) that run the stages independently, round-robin: while one lane
 waits for a stage's receives and sums them, the others' copies are in flight.
 """
 
+import dataclasses
 import functools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -80,6 +81,8 @@ _ROW_WIDTH = 64
 # Of tpu7x's 64 MiB of VMEM per TensorCore (the only chip admitted: 2x2x4
 # slices of two-core chips).
 _VMEM_LIMIT_BYTES = 48 << 20
+# The limit of a gather that streams a `Side`'s weights beside it.
+SIDE_VMEM_LIMIT_BYTES = 60 << 20
 # Headroom under the limit for Mosaic's own scratch.
 _VMEM_SLACK_BYTES = 8 << 20
 
@@ -229,31 +232,51 @@ def _all_gather_kernel(
     stages,
     perm,
     lanes,
+    side=None,
 ):
     """`produce` writes this rank's block (into a [r, h] ref) from the
     kernel's operands and scratch while the entry barrier's signals fly; the
-    stages then gather every rank's block into o_ref ([32, r, h])."""
-    operands, (o_ref, send_sems, recv_sems), rest = (
-        refs[:n_operands],
-        refs[n_operands : n_operands + 3],
-        refs[n_operands + 3 :],
+    stages then gather every rank's block into o_ref ([32, r, h]). With a
+    `Side`, its program runs beside them (see `Side`)."""
+    n_side_in = len(side.operands) if side is not None else 0
+    n_out = 2 if side is not None else 1
+    operands, refs = refs[:n_operands], refs[n_operands:]
+    side_in, refs = refs[:n_side_in], refs[n_side_in:]
+    outs, (send_sems, recv_sems), rest = (
+        refs[:n_out],
+        refs[n_out : n_out + 2],
+        refs[n_out + 2 :],
     )
+    o_ref = outs[0]
+    if side is not None:
+        n_side_scratch = len(side.scratch_shapes)
+        side_scratch, rest = (
+            rest[len(rest) - n_side_scratch :],
+            rest[: len(rest) - n_side_scratch],
+        )
     stg, scratch = (rest[0], rest[1:]) if perm is not None else (o_ref, rest)
     _, npeer = _stage_layout(stages)
     barrier = _signal_peers(row, npeer)
+    side_prog = None
+    if side is not None:
+        side_prog = side.program(*side_in, *side_scratch, outs[1])
+        next(side_prog)  # starts the side's DMAs
     produce(*operands, *scratch, stg.at[row[0]])
+    if side_prog is not None:
+        next(side_prog)  # the side's work before its first step
     pl.semaphore_wait(barrier, npeer)
     w = o_ref.shape[2] // lanes
 
     def lane_blocks(lane):
         return lambda lo, n: stg.at[pl.ds(lo, n), :, pl.ds(lane * w, w)]
 
-    sends = _interleave(
+    programs = [
         _gather_stages(
             row, lane_blocks(lane), stages, send_sems.at[lane], recv_sems.at[lane]
         )
         for lane in range(lanes)
-    )
+    ]
+    sends = _interleave(programs + ([side_prog] if side_prog is not None else []))
     if perm is not None:
         for m in range(NUM_DEVICES):
             o_ref[m] = stg[perm[m]]
@@ -272,15 +295,19 @@ def _padded_block_bytes(shape: Sequence[int], dtype) -> int:
 
 
 def all_gather_fits(
-    shape: Sequence[int], dtype, qs: Sequence[int], extra_bytes: int = 0
+    shape: Sequence[int],
+    dtype,
+    qs: Sequence[int],
+    extra_bytes: int = 0,
+    vmem_limit_bytes: int = _VMEM_LIMIT_BYTES,
 ) -> bool:
-    """Whether `all_gather` of a block of `shape` fits its VMEM limit: the
-    block, the gathered output and, when q order is not mesh order, the
+    """Whether `all_gather` of a block of `shape` fits `vmem_limit_bytes`:
+    the block, the gathered output and, when q order is not mesh order, the
     staging copy all live in VMEM, beside `extra_bytes` of a
-    `produce_and_all_gather` producer's VMEM scratch."""
+    `produce_and_all_gather` producer's (and `Side`'s) VMEM."""
     copies = 1 + NUM_DEVICES * (1 if tuple(qs) == tuple(range(NUM_DEVICES)) else 2)
     need = copies * _padded_block_bytes(shape, dtype) + extra_bytes
-    return need <= _VMEM_LIMIT_BYTES - _VMEM_SLACK_BYTES
+    return need <= vmem_limit_bytes - _VMEM_SLACK_BYTES
 
 
 def all_gather(
@@ -316,6 +343,26 @@ def all_gather(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class Side:
+    """Work a `produce_and_all_gather` kernel runs beside its gather, for its
+    own second output: `operands` (laid out by `in_specs`) and VMEM/semaphore
+    `scratch_shapes` are its own; `out_shape` is its output's.
+
+    program(*operand_refs, *scratch_refs, out_ref) is a generator: the code
+    before its first yield runs at kernel entry (start DMAs there), before the
+    second right after `produce`, while the entry barrier's signals fly; each
+    later step runs between the gather lanes' exchanges (yield after each
+    step), and it writes out_ref before it returns. The gather's VMEM bytes
+    are checked by `all_gather_fits` with the side's as `extra_bytes`."""
+
+    operands: tuple
+    in_specs: tuple
+    scratch_shapes: tuple
+    out_shape: jax.ShapeDtypeStruct
+    program: Callable
+
+
 def produce_and_all_gather(
     produce,
     operands: Sequence[jax.Array],
@@ -331,14 +378,18 @@ def produce_and_all_gather(
     collective_id: int = ALL_GATHER_COLLECTIVE_ID,
     disable_bounds_checks: bool = False,
     name: str | None = None,
-) -> jax.Array:
+    side: Side | None = None,
+):
     """`all_gather` of a block the kernel computes itself:
     produce(*operand_refs, *scratch_refs, block) writes this rank's
     `block_shape` block of `dtype` into the [r, h] ref `block`, from the
     operands (laid out by `in_specs`) and `scratch_shapes`, while the entry
     barrier's signals are in flight. Saves the producer's own launch and its
     output's round trip. The block, with the VMEM bytes of
-    `scratch_shapes` as `extra_bytes`, must pass `all_gather_fits`."""
+    `scratch_shapes` as `extra_bytes`, must pass `all_gather_fits`. With a
+    `side`, returns (the gathered blocks, the side's output), and the block,
+    with the producer's and the side's VMEM bytes, must pass it at
+    `SIDE_VMEM_LIMIT_BYTES`."""
     perm = None if tuple(qs) == tuple(range(NUM_DEVICES)) else tuple(int(q) for q in qs)
     block_shape = tuple(block_shape)
     if block_shape[1] % (lanes * 128):
@@ -346,6 +397,13 @@ def produce_and_all_gather(
     scratch = [_semaphores(stages, lanes), _semaphores(stages, lanes)]
     if perm is not None:
         scratch.append(pltpu.VMEM((NUM_DEVICES, *block_shape), dtype))
+    out_shape = jax.ShapeDtypeStruct((NUM_DEVICES, *block_shape), dtype)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    side_operands, side_specs, out_specs = (), (), vmem
+    if side is not None:
+        side_operands, side_specs = tuple(side.operands), tuple(side.in_specs)
+        out_shape, out_specs = (out_shape, side.out_shape), (vmem, vmem)
+        scratch_shapes = (*scratch_shapes, *side.scratch_shapes)
     return pl.pallas_call(
         functools.partial(
             _all_gather_kernel,
@@ -354,22 +412,25 @@ def produce_and_all_gather(
             stages=tuple(stages),
             perm=perm,
             lanes=lanes,
+            side=side,
         ),
-        out_shape=jax.ShapeDtypeStruct((NUM_DEVICES, *block_shape), dtype),
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=list(in_specs),
-            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+            in_specs=[*in_specs, *side_specs],
+            out_specs=out_specs,
             scratch_shapes=scratch + list(scratch_shapes),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=collective_id,
             skip_device_barrier=True,
-            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+            vmem_limit_bytes=(
+                SIDE_VMEM_LIMIT_BYTES if side is not None else _VMEM_LIMIT_BYTES
+            ),
             disable_bounds_checks=disable_bounds_checks,
         ),
         name=name or f"staged_all_gather-r_{block_shape[0]}-h_{block_shape[1]}",
-    )(row, *operands)
+    )(row, *operands, *side_operands)
 
 
 def _scatter_slots(stages, width):
