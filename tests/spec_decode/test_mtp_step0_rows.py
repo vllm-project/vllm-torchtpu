@@ -249,9 +249,8 @@ def test_build_step0_programs_and_run_draft_model_step0_branch(monkeypatch):
     draft._dynamic_arg_dims = dict(DRAFT_DIMS)
     seen = {}
     monkeypatch.setattr(mtp_loop_model, "support_torch_compile", _fake_compile(seen))
-    monkeypatch.setattr(
-        eagle3, "set_model_tag", lambda _tag: contextlib.nullcontext()
-    )
+    monkeypatch.setattr(bucket_filter, "TorchCompileWithNoGuardsWrapper", torch.nn.Module)
+    monkeypatch.setattr(eagle3, "set_model_tag", lambda _tag: contextlib.nullcontext())
     monkeypatch.setattr(
         eagle3,
         "set_vllm_model_wrapper_context",
@@ -266,9 +265,7 @@ def test_build_step0_programs_and_run_draft_model_step0_branch(monkeypatch):
     monkeypatch.setattr(
         model_features,
         "_current",
-        model_features.SharedFeatures(
-            mtp_draft_rows=True, mtp_draft_decode_rows=True
-        ),
+        model_features.SharedFeatures(mtp_draft_rows=True, mtp_draft_decode_rows=True),
     )
 
     proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)

@@ -3764,6 +3764,7 @@ def _draft_rows_proposer(monkeypatch, enabled=True, **runner):
         model_features.SharedFeatures(mtp_draft_rows=enabled),
     )
     proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = runner.get("k", 2)
     proposer.draft_model = SimpleNamespace(supports_draft_rows=True)
     proposer._mtp_fused_loop = runner.get("fused_loop", object())
     proposer.runner = SimpleNamespace(

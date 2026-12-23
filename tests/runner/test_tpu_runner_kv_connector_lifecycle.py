@@ -295,7 +295,25 @@ def test_submit_deferred_kv_loads_runs_before_modify_prev_and_poll():
         output = TPUModelRunner.sample_tokens(runner, None)
 
     output.get_output()
-    first_submit = events.index("submit_deferred")
-    assert first_submit < events.index("modify_prev")
-    assert events.index("modify_prev") < events.index("poll")
-    assert events.index("poll") < events.index("clear")
+    modify_idx = events.index("modify_prev")
+    poll_idx = events.index("poll")
+    assert "submit_deferred" in events[:modify_idx]
+    assert "submit_deferred" in events[modify_idx:poll_idx]
+    assert poll_idx < events.index("clear")
+
+    # No-forward steps call get_finished_kv_transfers without sample_tokens;
+    # deferred loads must still be submitted before polling results.
+    events.clear()
+    connector.metadata_bound = True
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+    ):
+        runner.get_finished_kv_transfers(runner.execute_model_state.scheduler_output)
+    assert events == ["submit_deferred", "poll", "clear"]

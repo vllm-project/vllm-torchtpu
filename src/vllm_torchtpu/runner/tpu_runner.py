@@ -6721,7 +6721,8 @@ class TPUModelRunner(GPUModelRunner):
                 self.input_batch.num_computed_tokens_cpu[: len(req_ids)],
             )
 
-        self._submit_deferred_kv_loads()
+        if has_kv_transfer_group():
+            self._submit_deferred_kv_loads()
         if self.scheduler_config.async_scheduling:
             self._modify_prev_results()
 

@@ -24,6 +24,7 @@ from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_chunk,
     make_proposer,
 )
+from vllm_torchtpu.spec_decode.utils import fit_rows
 
 
 def _draft_rows_proposer(monkeypatch, **runner):
@@ -172,13 +173,13 @@ def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
     num_rows = proposer._draft_rows_len(chunk)
     assert num_rows == capacity
     last = torch.arange(p, dtype=torch.int64) * 3
-    rows = proposer._padded_draft_rows(last, num_rows)
+    rows = fit_rows(last, num_rows, value=-1)
     assert rows.shape == (capacity,)
     n = min(p, capacity)
     assert torch.equal(rows[:n], last[:n])
     assert (rows[n:] == -1).all()
     out = torch.arange(capacity * 2, dtype=torch.float32).view(capacity, 2)
-    fitted = proposer._fit_draft_rows_output(out, p)
+    fitted = fit_rows(out, p)
     assert fitted.shape == (p, 2)
     assert torch.equal(fitted[:n], out[:n])
     assert (fitted[n:] == 0).all()
