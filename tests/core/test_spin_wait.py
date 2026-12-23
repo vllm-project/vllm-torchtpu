@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import queue
+import threading
 import time
 from types import SimpleNamespace
 
@@ -70,6 +71,48 @@ class TestSpinWait:
         self._spin()(reader, [], time.monotonic() + 10)
         assert waits == [spin_wait.IDLE_WAIT_MS] * 3
 
+    def test_spin_checks_rank_read_flag_memory_fence_and_already_readable(self):
+        # Non-zero local_reader_rank=2 checks metadata[3]: must keep waiting
+        # while metadata[0]==1 and metadata[3]==1, calling memory_fence before
+        # every check.
+        metadata = [1, 0, 0, 1]
+        events: list[str] = []
+
+        class _Cond:
+            def wait(self, timeout_ms=None):
+                events.append(f"wait:{timeout_ms}")
+                if events.count(f"wait:{spin_wait.IDLE_WAIT_MS}") == 2:
+                    metadata[3] = 0
+
+        @contextlib.contextmanager
+        def get_metadata(idx):
+            assert idx == 5
+            yield metadata
+
+        reader = SimpleNamespace(
+            _is_remote_reader=False,
+            _spin_condition=_Cond(),
+            local_reader_rank=2,
+            current_idx=5,
+            buffer=SimpleNamespace(get_metadata=get_metadata),
+        )
+        spin = spin_wait.make_spin_until_readable(
+            None, memory_fence=lambda: events.append("fence")
+        )
+        spin(reader, [], time.monotonic() + 10)
+        assert events == [
+            "fence",
+            f"wait:{spin_wait.IDLE_WAIT_MS}",
+            "fence",
+            f"wait:{spin_wait.IDLE_WAIT_MS}",
+            "fence",
+        ]
+
+        # Already-readable slot returns immediately with one fence and 0 waits.
+        events.clear()
+        spin(reader, [], time.monotonic() + 10)
+        assert events == ["fence"]
+
     def test_spin_returns_without_waiting_on_input_or_deadline(self):
         reader, waits = self._reader(written_after_waits=1)
         self._spin()(reader, ["input"], time.monotonic() + 10)
@@ -109,6 +152,19 @@ class TestSpinWait:
         on_read = lambda _c: events.append("read")
         spin_wait.register_wait_hooks(on_wait=on_wait, on_read=on_read)
         try:
+            # SHA mismatch still wraps SpinCondition and returns True, while
+            # leaving MessageQueue.spin_until_readable unwrapped.
+            def modified_spin(self, pending, deadline):
+                return None
+
+            monkeypatch.setattr(queue_cls, "spin_until_readable", modified_spin)
+            assert spin_wait.ensure_spin_wait_installed() is True
+            assert queue_cls.spin_until_readable is modified_spin
+            assert getattr(cond_cls.wait, spin_wait._PATCH_FLAG, False)
+            assert getattr(cond_cls.record_read, spin_wait._PATCH_FLAG, False)
+
+            # Restoring stock spin installs the spin wrapper too.
+            monkeypatch.setattr(queue_cls, "spin_until_readable", stock_spin)
             assert spin_wait.ensure_spin_wait_installed() is True
             wrapped_wait = cond_cls.wait
             wrapped_read = cond_cls.record_read
@@ -198,6 +254,33 @@ class TestSpinWait:
                 is False
             )
             spin_wait.wrap_input_queue(eng)
+            wrapped_get = q.get
+            # Second wrap is idempotent (no stacked wrapper).
+            spin_wait.wrap_input_queue(eng)
+            assert q.get is wrapped_get
+
+            # Non-blocking get on empty queue does not trigger idle hooks.
+            with pytest.raises(queue.Empty):
+                q.get(block=False)
+            assert idle_calls == []
+
+            # Non-empty queue does not trigger idle hooks.
+            q.put("item")
+            assert q.get(block=True, timeout=0.001) == "item"
+            assert idle_calls == []
+
+            # Background thread blocking on empty queue does not trigger hooks.
+            def _bg():
+                with pytest.raises(queue.Empty):
+                    q.get(block=True, timeout=0.001)
+
+            t = threading.Thread(target=_bg, daemon=True)
+            t.start()
+            t.join(timeout=2.0)
+            assert not t.is_alive()
+            assert idle_calls == []
+
+            # Main thread blocking on empty queue triggers idle hook.
             with pytest.raises(queue.Empty):
                 q.get(block=True, timeout=0.001)
             assert idle_calls == [eng]
