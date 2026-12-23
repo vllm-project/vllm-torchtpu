@@ -23,6 +23,7 @@ export DP_ADDRESS="$DSV41_HEAD_ADDRESS" HOST_INDEX="$DSV41_HOST_RANK" DP_SIZE=16
   TPU_RECLAIM_COMPILE_MEMORY=1 ENGRAM_CONFIG='{"cpu_offload":true,"dp_shared_memory":false}'
 # d16.env's BF16 head (its FP8 LM head needs it); start_1p1d_epic.sh's speculative config is d16.env's.
 # Buckets: 6 rows per request (1 + K5) up to the proxy's 47 per rank; 2048 for D-local prefill.
+# 128, not 120: the mHC kernel works in multiples of 16 rows, so 120 pads and slices in every layer.
 # No 144: warmup halts every chip's sparse cores in the push MoE at 144 rows (s200q).
 # vLLM asks all 16 engine cores "any work left?" in a blocking all-reduce, by default every 16 steps;
 # every 512 takes 0.21 ms off the mean step (s201d).
@@ -31,7 +32,7 @@ if [[ -n ${D_TRACE_AT:-} ]]; then  # p_task.sh arms 20 coordinated live steps (s
   export PYTHONPATH="$W/scripts/dsv41_bench/server_steps"
   extra+=" --worker-extension-cls server_step_worker.ServerStepWorker --profiler-config {\"profiler\":\"torch\",\"torch_profiler_dir\":\"$OUT/profile\"}"
 fi
-VLLM_HTTP_TIMEOUT_KEEP_ALIVE=330 ASYNC_SCHED=1 MAX_NUM_SEQS=48 DECODE_COMPILE_SIZES='[72,96,120,192,288,2048]' \
+VLLM_HTTP_TIMEOUT_KEEP_ALIVE=330 ASYNC_SCHED=1 MAX_NUM_SEQS=48 DECODE_COMPILE_SIZES='[72,96,128,192,288,2048]' \
   EXTRA_ARGS="$extra" \
   setsid bash "$P/start_1p1d_epic.sh" decode > "$OUT/d_server.log" 2>&1 &
 SERVER=$!

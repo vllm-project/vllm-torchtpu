@@ -20,14 +20,16 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smo
 ```
 
 It takes ~2 h 15 min, ~50 min of it D's cold start. Expected (3600 s each, 1,280 users, 16 scored
-chips, measured on 5e8098a4b6):
+chips, 20 slots measured on
+badf128542, 24 slots on 5e8098a4b6):
 
 | `SYS_SLOTS` | M tok/$ | x | TPOT p90 | errors |
 |---|---|---|---|---|
-| 20 | 1,163 | 148.0 | 6.76 ms | 0.09% |
+| 20 | 1,175 | 149.9 | 6.67 ms | 0.09% |
 | 24 | 1,240 | 133.6 | 7.48 ms | 0.14% |
 
-An earlier 20-slot run, before the prefill admission change, gave 1,158 at 147.5.
+Earlier 20-slot runs gave 1,158 at 147.5 and 1,163 at 148.0. The 128-row decode step landed after
+these runs; alone it took the mean step from 21.73 to 21.60 ms (1,172 at 149.3).
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
 `CLIENT_POD=1` gives the proxy and client a host of their own (at 1,024 users they needed ~75 GiB,
