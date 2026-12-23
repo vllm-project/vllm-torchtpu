@@ -76,15 +76,20 @@ def test_gated_output_kernel_matches_the_output_side(emulated_mxu):
         ml_dtypes.bfloat16
     )
     with pltpu.force_tpu_interpret_mode():
+        got_gate = ps._mla_gate(
+            jnp.asarray(x), jnp.asarray(w_gate), jnp.asarray([1], jnp.int32)
+        )
         got = ps._mla_gated_output(
-            jnp.asarray(x),
-            jnp.asarray(w_gate),
+            got_gate,
             jnp.asarray(attended.T),
             jnp.asarray(w_o),
             jnp.asarray([1], jnp.int32),
             jnp.asarray(prefix),
             jnp.asarray(mine),
         )
+    np.testing.assert_array_equal(
+        np.asarray(got_gate).astype(np.float32), np.asarray(sigmoid, np.float32)
+    )
     np.testing.assert_array_equal(
         np.asarray(got).astype(np.float32), want.astype(np.float32)
     )
