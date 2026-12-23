@@ -1536,37 +1536,57 @@ def streamindex_topk(
         assert scores is not None
         return scores
 
+    # The schedule and row lengths depend only on the step's batch layout, so
+    # every indexer layer of a forward builds the same ones. Built outside the
+    # early-exit cond, they are one computation XLA can share across layers;
+    # inside a conditional, each layer rebuilds them.
+    max_num_tokens = q.shape[0]
+    # TODO: we shall sort the sequences by length, so that multiple decode
+    # sequences in one batch have similar lengths to reduce waste of compute.
+    # With the same batch size, the longest sequence will determine number of
+    # blocks to run computation for.
+    # The batched pass's last tile may be partial, so that pass takes every
+    # decode row: a one-row pass would cost a whole KV sweep per leftover row.
+    decode_batch_end = (
+        jnp.array(0) if max_num_seqs < decode_req_batch_size else distribution[0]
+    )
+
+    num_positions = max(num_sublanes_total * 128, k)
+    eff_row_lengths = _effective_row_lengths(
+        seq_lens=seq_lens,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution,
+        num_tokens=max_num_tokens,
+        num_positions=num_positions,
+        compression_ratio=compression_ratio,
+        cp_rank=cp_rank,
+        cp_size=cp_size,
+        interleave_c=interleave_c,
+    )
+
+    num_chunks = config.num_chunks(max_num_tokens, chunk_tokens)
+    chunk_len = max_num_tokens // num_chunks
+
+    chunk_starts = (
+        (None,) if num_chunks == 1 else tuple(m * chunk_len for m in range(num_chunks))
+    )
+    passes = tuple(
+        (spec, _pass_metadata(spec, chunk_starts, chunk_len))
+        for spec in _pass_specs(decode_batch_end)
+    )
+    # Pinned here: otherwise XLA sinks the work back into the branch that
+    # reads it, where the layers can no longer share it.
+    pass_metas, eff_row_lengths = jax.lax.optimization_barrier(
+        (tuple(meta for _, meta in passes), eff_row_lengths)
+    )
+    passes = tuple(
+        (spec, meta) for (spec, _), meta in zip(passes, pass_metas, strict=True)
+    )
+
     def _common_path(_):
         # Raw f32 bits, not f32. The SparseCore top-k compares bits, and this is
         # the dtype it wants to read, so nothing has to reformat HBM scores.
         out_dtype = jnp.int32
-        max_num_tokens = q.shape[0]
-
-        # TODO: we shall sort the sequences by length, so that multiple decode
-        # sequences in one batch have similar lengths to reduce waste of compute.
-        # With the same batch size, the longest sequence will determine number of
-        # blocks to run computation for.
-        # The batched pass's last tile may be partial, so that pass takes every
-        # decode row: a one-row pass would cost a whole KV sweep per leftover row.
-        decode_batch_end = (
-            jnp.array(0) if max_num_seqs < decode_req_batch_size else distribution[0]
-        )
-
-        num_positions = max(num_sublanes_total * 128, k)
-        eff_row_lengths = _effective_row_lengths(
-            seq_lens=seq_lens,
-            cu_q_lens=cu_q_lens,
-            distribution=distribution,
-            num_tokens=max_num_tokens,
-            num_positions=num_positions,
-            compression_ratio=compression_ratio,
-            cp_rank=cp_rank,
-            cp_size=cp_size,
-            interleave_c=interleave_c,
-        )
-
-        num_chunks = config.num_chunks(max_num_tokens, chunk_tokens)
-        chunk_len = max_num_tokens // num_chunks
 
         # Ids count from 1, so the 0 is never a real group: a single chunk has no
         # pair to annotate and takes the `None` branch below both times.
@@ -1578,15 +1598,6 @@ def streamindex_topk(
         elif num_chunks > 1:
             group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
-        chunk_starts = (
-            (None,)
-            if num_chunks == 1
-            else tuple(m * chunk_len for m in range(num_chunks))
-        )
-        passes = tuple(
-            (spec, _pass_metadata(spec, chunk_starts, chunk_len))
-            for spec in _pass_specs(decode_batch_end)
-        )
         topk_idxs = []
         topk_scores_list = []
         for m in range(num_chunks):
@@ -1657,17 +1668,10 @@ def streamindex_topk(
 
     def _fast_path(_):
         # Every visible position wins, so a row is just its first row-length
-        # positions. Shares the scoring path's row lengths so the two agree.
-        row_lengths = _effective_row_lengths(
-            seq_lens=seq_lens,
-            cu_q_lens=cu_q_lens,
-            distribution=distribution,
-            num_tokens=q.shape[0],
-            num_positions=k,
-            compression_ratio=compression_ratio,
-        )
+        # positions. The scoring path's row lengths are capped at
+        # `num_positions` >= k, which no row reaches when this branch runs.
         s_idx = jnp.arange(k, dtype=jnp.int32)[None, :]
-        return jnp.where(s_idx < row_lengths[:, None], s_idx, -1)
+        return jnp.where(s_idx < eff_row_lengths[:, None], s_idx, -1)
 
     if not enable_early_exit:
         return _common_path(None)
