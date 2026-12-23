@@ -52,6 +52,7 @@ from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
 from vllm_torchtpu.core.pp_chunks import StepCostModel, chunk_pairs, step_limit
 from vllm_torchtpu.core.prefix_aware_scheduler import local_prefix_warmth
 from vllm_torchtpu.logger import init_logger
@@ -82,14 +83,14 @@ def _prefill_end(request: Any) -> int:
     return max(request.num_prompt_tokens, request.num_tokens - 1)
 
 
-def _host_tier(connector: Any) -> Any | None:
+def _host_tier(connector: Any) -> ExternalPrefixProbe | None:
     """The scheduler-side connector that reports host-tier hits: the
     connector itself or a member of a multi-connector; None without one."""
     if connector is None:
         return None
     members = getattr(connector, "sub_connectors", None)
     for member in [connector] if members is None else members:
-        if callable(getattr(member, "host_tier_hit_tokens", None)):
+        if isinstance(member, ExternalPrefixProbe):
             return member
     return None
 
@@ -228,7 +229,7 @@ class TpuPipelineChunkScheduler(Scheduler):
         tier = self._tier
         assert tier is not None
         try:
-            return int(tier.host_tier_hit_tokens(request, local))
+            return int(tier.peek_external_prefix_tokens(request, local))
         except Exception:
             logger.exception(
                 "Pipeline chunk scheduler: host-tier lookup failed; only the "
@@ -245,8 +246,9 @@ class TpuPipelineChunkScheduler(Scheduler):
         if cached is not None and now - cached[1] < _WARM_FIRST_LOOKUP_TTL_S:
             return cached[0]
         warmth = self._prefix_warmth(request)
-        if self._tier is not None:
+        if self._tier is not None and not request.skip_reading_external_kv:
             tier = self._tier_tokens(request, warmth)
+            tier = max(0, min(tier, request.get_max_cache_hit_length() - warmth))
             if tier > 0:
                 self._wf_tier_hits += 1
                 warmth += tier

@@ -48,6 +48,8 @@ def _request(
     computed: int = 0,
     preemptions: int = 0,
     skip_cache: bool = False,
+    skip_external: bool = False,
+    hit_limit: int | None = None,
 ):
     request = SimpleNamespace(
         request_id=req_id,
@@ -57,7 +59,8 @@ def _request(
         num_preemptions=preemptions,
         arrival_time=arrival,
         skip_reading_prefix_cache=skip_cache,
-        prefix_cache_hit_limit=0 if skip_cache else None,
+        skip_reading_external_kv=skip_external or skip_cache,
+        prefix_cache_hit_limit=0 if skip_cache else hit_limit,
         # The cache stub looks hits up by request id.
         block_hashes=req_id,
     )
@@ -392,7 +395,7 @@ def test_hbm_warm_tier_held_and_cold_prompts_arriving_together():
     probed: list[tuple[str, int]] = []
 
     class _TierConnector:
-        def host_tier_hit_tokens(self, request, local_tokens):
+        def peek_external_prefix_tokens(self, request, local_tokens):
             probed.append((request.request_id, local_tokens))
             return tier_hits.get(request.request_id, 0)
 
@@ -436,7 +439,7 @@ def test_hbm_warm_tier_held_and_cold_prompts_arriving_together():
 
 def test_tier_lookup_failure_latches_off_gracefully():
     class _BrokenTier:
-        def host_tier_hit_tokens(self, request, local_tokens):
+        def peek_external_prefix_tokens(self, request, local_tokens):
             raise RuntimeError("tier unavailable")
 
     reqs = [_request("cold", 100_000, 0.0), _request("warm", 100_000, 0.1)]
@@ -446,6 +449,27 @@ def test_tier_lookup_failure_latches_off_gracefully():
     scheduler._order_waiting(now=1.0)
     assert scheduler._tier is None
     assert _ids(scheduler.waiting) == ["warm", "cold"]
+
+
+def test_tier_respects_skip_external_kv_and_clamps_to_max_hit_length():
+    probed: list[str] = []
+
+    class _TierConnector:
+        def peek_external_prefix_tokens(self, request, local_tokens):
+            probed.append(request.request_id)
+            return 200_000
+
+    reqs = [
+        _request("skip_ext", 100_000, 0.0, skip_external=True),
+        _request("capped", 100_000, 0.1, hit_limit=70_000),
+    ]
+    scheduler, _ = _scheduler(
+        reqs, {"capped": 20_000}, connector=_TierConnector(), tier=True
+    )
+    scheduler._order_waiting(now=1.0)
+    assert probed == ["capped"]
+    assert scheduler._uncached["skip_ext"][0] == 100_000
+    assert scheduler._uncached["capped"][0] == 30_000
 
 
 def test_tier_flag_without_capable_connector_falls_back_to_local_cache():

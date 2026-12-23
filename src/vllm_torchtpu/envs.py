@@ -1023,10 +1023,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PP_WARM_FIRST_AGING": env_nonnegative_float(
         "TPU_PP_WARM_FIRST_AGING", 10000.0
     ),
-    # With TPU_PP_WARM_FIRST: a prompt's tokens that the raiden offload
+    # With TPU_PP_WARM_FIRST: a prompt's tokens that an ExternalPrefixProbe KV
     # connector's host pool holds count as cached too, as a tier load computes
-    # nothing (offload/raiden_connector.py host_tier_hit_tokens). Off: only the
-    # local prefix cache counts. Host-only.
+    # nothing (core/external_prefix_probe.py peek_external_prefix_tokens). Off:
+    # only the local prefix cache counts. Host-only.
     "TPU_PP_WARM_FIRST_TIER": env_bool("TPU_PP_WARM_FIRST_TIER", default=False),
     # Maximum number of waiting requests ordered by TPU_PP_WARM_FIRST each
     # step. Positive values scan up to that many waiting requests (default 128);
