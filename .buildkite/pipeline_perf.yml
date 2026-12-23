@@ -355,3 +355,17 @@ steps:
           - *kube_plugin
         commands:
           - .buildkite/kubernetes/run_multihost.sh --manifest qwen3.5-397b-1p1d.yaml
+
+      # Nightly experimental/export gate across representative single-host TPU7x
+      # model architectures (dense, FP8/FP4/NVFP4 MoE, Dense MLA, Hybrid GDN
+      # TP/DP+EP, Sliding Window, and Gemma-4 DP+TP).
+      - label: "Export: Nightly experimental/export gate"
+        <<: *perf_step
+        if: *heavy_v7x_only
+        env:
+          SHAPE: *shape_multi
+          TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
+        plugins:
+          - *kube_plugin
+        commands:
+          - .buildkite/kubernetes/run.sh bash ./scripts/vllm/export/verify_nightly_export.sh
