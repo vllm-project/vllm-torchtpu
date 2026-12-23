@@ -35,7 +35,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-ROWS = 1024  # rows a call: MXUS x ACCUMULATORS accumulators of CHUNK rows
+ROWS = 1024  # rows a grid step: MXUS x ACCUMULATORS accumulators of CHUNK rows
 MXUS = 2  # each MXU takes half the rows, its own copy of the step's weights
 ACCUMULATORS = 4  # per MXU
 CHUNK = 128  # rows per MXU accumulator
@@ -67,7 +67,7 @@ def fold128(block):
 
 @dataclasses.dataclass(frozen=True)
 class Product:
-    """One product of ``dots``: ``x @ weights[layer]`` (``[ROWS, width]`` F32)
+    """One product of ``dots``: ``x @ weights[layer]`` (``[rows, width]`` F32)
     in K windows of ``window``. ``sums``: also the rows' sums of the
     product's squares (``"squares"``) or of its values rounded to BF16
     (``"rounded"``), in column windows of ``sum_window`` (a fused reduction's
@@ -87,9 +87,10 @@ class Product:
 
 
 def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
-    """Each product's ``x @ w[table[0]]`` in its dot form, one ``COLUMNS``
-    step after another (the next step's weights copied under this one), the
-    rows ``x`` copied once, window by window under the first step. A step
+    """Each product's ``x @ w[table[0]]`` in its dot form for the grid step's
+    ``ROWS`` rows, one ``COLUMNS`` step after another (the next step's weights
+    copied under this one), the rows copied once, window by window under the
+    first step. A step
     pushes each 256-deep weight block to both MXUs, each taking half the rows,
     and pops the accumulators into the step's F32 sum after each K window (and
     each split). An MXU's rows are split into accumulators at every split's
@@ -99,6 +100,7 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
     sum_refs = refs[2 * count:2 * count + sum(p.sums is not None for p in products)]
     x_vmem, wbuf, total, partial, xsem, wsem, osem = refs[2 * count + len(sum_refs):]
     layer = table[0]
+    first_row = pl.program_id(0) * ROWS
     x_windows = k_windows(depth, products[0].window)
     x_starts = [sum(x_windows[:i]) for i in range(len(x_windows))]
     steps = [(p, c) for p in range(count) for c in range(-(-widths[p] // COLUMNS))]
@@ -117,7 +119,7 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
 
     def x_copy(i):
         part = pl.ds(x_starts[i], x_windows[i])
-        return pltpu.make_async_copy(x_hbm.at[:, part], x_vmem.at[:, part], xsem.at[i])
+        return pltpu.make_async_copy(x_hbm.at[pl.ds(first_row, ROWS), part], x_vmem.at[:, part], xsem.at[i])
 
     def w_copy(g, i):
         p = steps[g][0]
@@ -129,8 +131,8 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
     def out_copy(g):
         p = steps[g][0]
         c0, width = cols(g)
-        return pltpu.make_async_copy(total.at[g % 2, :, pl.ds(0, width)], outs[p].at[:, pl.ds(c0, width)],
-                                     osem.at[g % 2])
+        return pltpu.make_async_copy(total.at[g % 2, :, pl.ds(0, width)],
+                                     outs[p].at[pl.ds(first_row, ROWS), pl.ds(c0, width)], osem.at[g % 2])
 
     pieces = _accumulator_rows(products)
 
@@ -231,16 +233,17 @@ def _step_sums(product, total, slot, cols, partial, sums, width):
 
 def dots(x, weights, layer, products):
     """``(x @ w[layer], sums)`` for each of ``weights`` in the dot form of its
-    ``products`` entry (F32, ``[ROWS, N]``) with the row sums (``[ROWS]`` F32)
-    its ``Product.sums`` names (else None), in one Pallas call (``_dots_kernel``).
-    ``x``: ``[ROWS, K]`` BF16; ``weights``: stacked ``[L, K, N]`` BF16 layers.
-    TPU only (explicit MXU ops)."""
+    ``products`` entry (F32, ``[rows, N]``) with the row sums (``[rows]`` F32)
+    its ``Product.sums`` names (else None), in one Pallas call (``_dots_kernel``,
+    a grid step per ``ROWS`` rows). ``x``: ``[rows, K]`` BF16, ``rows`` a
+    multiple of ``ROWS`` (just ``ROWS`` with row sums); ``weights``: stacked
+    ``[L, K, N]`` BF16 layers. TPU only (explicit MXU ops)."""
     rows, depth = x.shape
     widths = [w.shape[2] for w in weights]
     if x.dtype != jnp.bfloat16 or any(w.dtype != jnp.bfloat16 or w.shape[1] != depth for w in weights):
         raise ValueError("the dot form kernel takes BF16 rows and [L, K, N] BF16 weights over the rows' K")
-    if rows != ROWS or len(weights) != len(products) or any(width % LANES for width in widths):
-        raise ValueError(f"the dot form kernel takes {ROWS} rows, one product per weight and whole lane tiles")
+    if rows % ROWS or len(weights) != len(products) or any(width % LANES for width in widths):
+        raise ValueError(f"the dot form kernel takes {ROWS}-row blocks, one product per weight and whole lane tiles")
     for product, width in zip(products, widths, strict=True):
         if any(window % LANES for window in k_windows(depth, product.window)):
             raise ValueError("the dot form kernel takes K windows of whole 128-deep halves")
@@ -252,6 +255,8 @@ def dots(x, weights, layer, products):
                 for c0, c1, r0 in product.split_tiles)):
             raise ValueError("a dot form splits windows at whole passes, in whole column steps from whole row groups")
     summed = [p for p in products if p.sums is not None]
+    if summed and rows != ROWS:
+        raise ValueError(f"the dot form kernel sums the rows of one {ROWS}-row block")
     hbm, vmem = pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.VMEM)
     windows = max(len(k_windows(depth, p.window)) for p in products)
     out = pl.pallas_call(
@@ -260,13 +265,14 @@ def dots(x, weights, layer, products):
         + [jax.ShapeDtypeStruct((1, rows), jnp.float32) for _ in summed],
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
+            grid=(rows // ROWS,),
             in_specs=[hbm] * (1 + len(weights)),
             out_specs=[hbm] * len(weights) + [vmem] * len(summed),
             scratch_shapes=(
-                pltpu.VMEM((rows, depth), jnp.bfloat16),
+                pltpu.VMEM((ROWS, depth), jnp.bfloat16),
                 pltpu.VMEM((2, depth, COLUMNS), jnp.bfloat16),
-                pltpu.VMEM((2, rows, COLUMNS), jnp.float32),
-                pltpu.VMEM((rows, LANES), jnp.float32),
+                pltpu.VMEM((2, ROWS, COLUMNS), jnp.float32),
+                pltpu.VMEM((ROWS, LANES), jnp.float32),
                 pltpu.SemaphoreType.DMA((len(k_windows(depth, products[0].window)),)),
                 pltpu.SemaphoreType.DMA((2, windows)),
                 pltpu.SemaphoreType.DMA((2,)),

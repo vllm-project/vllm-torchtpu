@@ -141,3 +141,14 @@ def test_split_windows_add_each_part_in_turn(emulated_mxu):
     with pltpu.force_tpu_interpret_mode():
         ((got, _),) = xf.dots(jnp.asarray(x), [jnp.asarray(w)], 0, [product])
     np.testing.assert_array_equal(np.asarray(got), want)
+
+
+def test_dots_take_rows_in_blocks(emulated_mxu):
+    rng = np.random.default_rng(8)
+    depth, width = 512, 384
+    x = rng.integers(-4, 5, (2 * xf.ROWS, depth)).astype(ml_dtypes.bfloat16)
+    w = rng.integers(-1, 2, (1, depth, width)).astype(ml_dtypes.bfloat16)
+    with pltpu.force_tpu_interpret_mode():
+        ((got, _),) = xf.dots(jnp.asarray(x), [jnp.asarray(w)], 0, [xf.Product(depth)])
+    want = x.astype(np.float32) @ w[0].astype(np.float32)
+    np.testing.assert_array_equal(np.asarray(got), want)
