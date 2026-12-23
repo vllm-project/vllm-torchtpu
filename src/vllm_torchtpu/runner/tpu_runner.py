@@ -335,8 +335,7 @@ class ExecuteModelState:
     prompt_logprobs_chunks: list[prompt_logprobs.PromptLogprobsChunk] = field(
         default_factory=list
     )
-    # Per chunk: logits_list holds the vocabulary-shard candidates
-    # (VLLM_TPU_VERIFY_SHARD_TOPK), not logits.
+    # Per chunk: logits_list holds vocabulary-shard candidates, not logits.
     candidate_chunks: list[bool] = field(default_factory=list)
 
 
@@ -396,8 +395,6 @@ _spec_seed_rows_compiled = tpu_compile(spec_seed_rows.spec_seed_rows_impl)
 _verify_candidates_compiled = static_shape_args_owned(
     tpu_compile(vocab_shard_verify.verify_candidates_impl)
 )
-# Spec steps between VERIFY_SHARD counter lines.
-_VERIFY_SHARD_LOG_STEPS = 200
 
 
 def _reset_read_offsets(
@@ -593,29 +590,6 @@ def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
         len(items),
     )
     return items[start:] + items[:start]
-
-
-def _warmup_sampling_kwargs(candidate_path: bool) -> list[dict[str, bool]]:
-    """Keyword arguments per synthetic spec warmup run: greedy, sampled over
-    the full logits, and with `candidate_path` (VLLM_TPU_VERIFY_SHARD_TOPK)
-    also sampled on the candidate path, whose live dispatch (per-candidate
-    uniforms, the candidate verify) is a distinct set of programs."""
-    variants = [{"greedy": True}, {"greedy": False}]
-    if candidate_path:
-        variants.append({"greedy": False, "candidates": True})
-    return variants
-
-
-def _warmup_sampling_params(greedy: bool, top_k: int) -> Any:
-    """SamplingParams of a synthetic warmup request; a positive `top_k` (one
-    the vocabulary-shard candidates serve) applies to a sampled request."""
-    from vllm.sampling_params import SamplingParams
-
-    if greedy:
-        return SamplingParams(temperature=0.0)
-    if top_k > 0:
-        return SamplingParams(temperature=1.0, top_k=top_k)
-    return SamplingParams(temperature=1.0)
 
 
 def _spec_warmup_num_output_tokens(requests: Any, req_ids: list[str]) -> list[int]:
@@ -1465,9 +1439,7 @@ class TPUModelRunner(GPUModelRunner):
         self._greedy_head_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
-        # Set at load when VLLM_TPU_VERIFY_SHARD_TOPK is on: the LM-head owner,
-        # the candidates per row, spec steps on the candidate path and on the
-        # full logits, and the device tie counts (flagged rows, masked rows).
+        # Set at load when tpu_vocab_parallel_sampling == "all" with spec decode.
         self._shard_head_owner: torch.nn.Module | None = None
         self._shard_topk = 0
         self._shard_steps = [0, 0]
@@ -6417,21 +6389,20 @@ class TPUModelRunner(GPUModelRunner):
         cur_end_idx: int,
         sampling_generator: torch.Generator | None,
     ) -> torch.Tensor:
-        """Non-greedy spec verify on vocabulary-shard candidates
-        (VLLM_TPU_VERIFY_SHARD_TOPK): the bonus and recovery uniforms are drawn
-        per candidate, in bonus -> accept -> recover order."""
+        """Non-greedy spec verify on vocabulary-shard candidates: the bonus and
+        recovery uniforms are drawn per candidate, in bonus -> accept -> recover order."""
         assert md.draft_token_ids is not None
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         assert self._shard_tie_counts is not None
         padded_num_reqs = md.bonus_logits_indices.shape[0]
         width = self._shard_topk
-        temps, top_k, top_p = self._padded_sampling_params(
+        temps, top_k, top_p = self._build_padded_sampling_params(
             cur_start_idx,
             cur_end_idx,
-            padded_num_reqs,
-            self._hidden_states_dtype,
-            candidates.device,
+            candidates,
+            temp_dtype=self._hidden_states_dtype,
+            padded_num_reqs=padded_num_reqs,
         )
         bonus_u = torch.rand(
             (padded_num_reqs, width),
@@ -7292,15 +7263,28 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 )
             if vp_sampling is distributed_sampling.VocabParallelSamplingConfig.ALL:
-                self._distributed_sampling_owner = (
-                    distributed_sampling.resolve_head_owner(
-                        self.model,
-                        self._dp_lockstep_enabled(),
-                        speculative=self.speculative_config is not None,
+                if self.speculative_config is not None:
+                    self._shard_head_owner, self._shard_topk = (
+                        vocab_shard_verify.resolve_head_owner(
+                            self.model,
+                            self._dp_lockstep_enabled(),
+                            uses_selected_logits_hidden_states=(
+                                self.get_pcp_planner().uses_selected_logits_hidden_states
+                            ),
+                        )
                     )
-                )
-            if envs.VLLM_TPU_VERIFY_SHARD_TOPK:
-                self._shard_head_owner = self._resolve_shard_head_owner()
+                    if self._shard_head_owner is not None:
+                        self._shard_tie_counts = torch.zeros(2, dtype=torch.int32).to(
+                            self.device
+                        )
+                else:
+                    self._distributed_sampling_owner = (
+                        distributed_sampling.resolve_head_owner(
+                            self.model,
+                            self._dp_lockstep_enabled(),
+                            speculative=False,
+                        )
+                    )
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -7338,11 +7322,7 @@ class TPUModelRunner(GPUModelRunner):
                         device=self.device,
                     )
 
-        if (
-            envs.VLLM_TPU_VERIFY_SHARD_TOPK
-            and self._pp_is_last
-            and not self.is_pooling_model
-        ):
+        if self._shard_head_owner is not None:
             self._disable_shard_verify_if_sampling_drafter()
 
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
@@ -8424,9 +8404,9 @@ class TPUModelRunner(GPUModelRunner):
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_compute_selected_candidates(self) -> None:
-        """The candidate logits program (VLLM_TPU_VERIFY_SHARD_TOPK) at every
-        (hidden rows, logits rows) pair a spec verify chunk can bring: logits
-        rows padded with num_tokens_paddings up to max_num_reqs * (K + 1)."""
+        """The candidate logits program at every (hidden rows, logits rows) pair
+        a spec verify chunk can bring: logits rows padded with num_tokens_paddings
+        up to max_num_reqs * (K + 1)."""
         if self._shard_head_owner is None:
             return
         assert self.speculative_config is not None
@@ -8477,7 +8457,7 @@ class TPUModelRunner(GPUModelRunner):
         width = self._shard_topk
         ranks = cast(Any, self._shard_head_owner).lm_head.tp_size
         candidates = torch.zeros(
-            (num_tokens, ranks * 2 * width), dtype=torch.float32
+            (num_tokens, ranks * 2 * width), dtype=torch.int32
         ).to(self.device)
         temps = torch.ones((num_reqs, 1), dtype=self._hidden_states_dtype).to(
             self.device
@@ -9222,17 +9202,6 @@ class TPUModelRunner(GPUModelRunner):
                         draft_probs=draft_probs,
                     )
                     synchronize_tensors(out)
-                if self._shard_head_owner is not None:
-                    self._precompile_verify_candidates(
-                        num_tokens,
-                        bonus_logits_indices,
-                        target_logits_indices,
-                        draft_token_ids,
-                        draft_lengths,
-                        segment_ids,
-                        group_indices,
-                        warm_accept_u,
-                    )
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,
@@ -9264,6 +9233,36 @@ class TPUModelRunner(GPUModelRunner):
             self._precompile_rejection_sampler()
         if self._greedy_head_owner is not None:
             self._precompile_top_token_verify_sweep()
+        if self._shard_head_owner is not None:
+            self._precompile_verify_candidates_sweep()
+
+    def _precompile_verify_candidates_sweep(self) -> None:
+        """Sweeps `_verify_candidates_compiled` across all reachable spec-verify
+        shapes independently of `ModelHooks.skip_verify_precompile`."""
+        pairs = _rotate_precompile_sweep(
+            self._spec_verify_warm_pairs(), "verify_candidates"
+        )
+
+        def zeros(n: int, dtype: torch.dtype) -> torch.Tensor:
+            return torch.zeros(n, dtype=dtype).to(self.device)
+
+        with self._precompile_timed("verify_candidates"):
+            for num_tokens, num_reqs in pairs:
+                self._precompile_verify_candidates(
+                    num_tokens,
+                    bonus_logits_indices=zeros(num_reqs, torch.int32),
+                    target_logits_indices=zeros(num_tokens, torch.int32),
+                    draft_token_ids=zeros(num_tokens, torch.int32),
+                    draft_lengths=zeros(num_reqs, torch.int32),
+                    segment_ids=zeros(num_tokens, torch.int64),
+                    group_indices=zeros(num_tokens, torch.int32),
+                    warm_accept_u=zeros(num_tokens, torch.float32),
+                )
+                logger.info(
+                    "  -- padded_logits_length: %d, num_seqs: %d",
+                    num_tokens,
+                    num_reqs,
+                )
 
     def _precompile_top_token_verify_sweep(self) -> None:
         """The greedy verify path on greedy tokens (TPU_GREEDY_TOP_TOKENS) at
@@ -10035,7 +10034,9 @@ class TPUModelRunner(GPUModelRunner):
                     continue
                 # Greedy and non-greedy (do_sampling=True) verify+sample are
                 # DISTINCT fused programs, so sweep both at every prompt bucket.
-                for kw in _warmup_sampling_kwargs(self._shard_head_owner is not None):
+                for kw in vocab_shard_verify.warmup_sampling_kwargs(
+                    self._shard_head_owner is not None
+                ):
                     if not self._warmup_one_spec_request(
                         int(P), idx=i, quiet=True, **kw
                     ):
@@ -10062,7 +10063,7 @@ class TPUModelRunner(GPUModelRunner):
                     sweep,
                 )
                 for R in sweep:
-                    for kw in _warmup_sampling_kwargs(
+                    for kw in vocab_shard_verify.warmup_sampling_kwargs(
                         self._shard_head_owner is not None
                     ):
                         self._warmup_spec_batch(
@@ -10083,7 +10084,9 @@ class TPUModelRunner(GPUModelRunner):
                     if self.scheduler_config.async_scheduling
                     else paddings
                 )
-                variants = _warmup_sampling_kwargs(self._shard_head_owner is not None)
+                variants = vocab_shard_verify.warmup_sampling_kwargs(
+                    self._shard_head_owner is not None
+                )
                 for R in counts:
                     for kw in variants:
                         self._warmup_spec_batch(R, prompt_buckets[0], **kw)
@@ -10329,7 +10332,7 @@ class TPUModelRunner(GPUModelRunner):
             for R, budget in plan:
                 manager.forced_budget = budget
                 try:
-                    for kw in _warmup_sampling_kwargs(
+                    for kw in vocab_shard_verify.warmup_sampling_kwargs(
                         self._shard_head_owner is not None
                     ):
                         self._warmup_spec_batch(R, P, short=True, **kw)
@@ -10385,7 +10388,12 @@ class TPUModelRunner(GPUModelRunner):
         rids = [f"__spec_warmup_b{R}_{j}__" for j in range(R)]
         mix_rid = f"__spec_warmup_b{R}_mix"
         mix_ids: list[str] = []
-        sp = _warmup_sampling_params(greedy, self._shard_topk - 1 if candidates else 0)
+        sp = vocab_shard_verify.warmup_sampling_params(
+            greedy,
+            vocab_shard_verify.max_eligible_top_k(self._shard_topk)
+            if candidates
+            else 0,
+        )
         logger.info(
             "spec-decode warmup batch: R=%d P=%d greedy=%s candidates=%s",
             R,
@@ -10577,7 +10585,12 @@ class TPUModelRunner(GPUModelRunner):
             logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
             return False
         block_ids = _spec_warmup_block_ids(group_nblks, 1)
-        sp = _warmup_sampling_params(greedy, self._shard_topk - 1 if candidates else 0)
+        sp = vocab_shard_verify.warmup_sampling_params(
+            greedy,
+            vocab_shard_verify.max_eligible_top_k(self._shard_topk)
+            if candidates
+            else 0,
+        )
         try:
             # ---- prefill ----
             new_req = NewRequestData(
@@ -11163,26 +11176,15 @@ class TPUModelRunner(GPUModelRunner):
         temp_dtype: torch.dtype | None = None,
         padded_num_reqs: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self._padded_sampling_params(
-            cur_start_idx,
-            cur_end_idx,
-            logits.shape[0] if padded_num_reqs is None else padded_num_reqs,
-            temp_dtype or logits.dtype,
-            logits.device,
-        )
-
-    def _padded_sampling_params(
-        self,
-        cur_start_idx: int,
-        cur_end_idx: int,
-        padded_num_reqs: int,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
+        # `logits` gives the dtype and device, and the row count unless
+        # `padded_num_reqs` is given (spec_verify_inputs.verify_inputs passes
+        # a chunk's full logits).
+        if padded_num_reqs is None:
+            padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
-        temps_cpu = torch.ones(padded_num_reqs, dtype=dtype)
+        temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype or logits.dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
 
@@ -11434,88 +11436,14 @@ class TPUModelRunner(GPUModelRunner):
             and not _step_has_min_tokens_or_rep_pen(self)
         )
 
-    def _resolve_shard_head_owner(self) -> torch.nn.Module:
-        """The LM-head owner for VLLM_TPU_VERIFY_SHARD_TOPK; raises when the
-        model or layout cannot take the candidate verify."""
-        from vllm.lora.layers import LogitsProcessorWithLoRA
-
-        width = envs.VLLM_TPU_VERIFY_SHARD_TOPK
-        if width < 2:
-            raise ValueError(
-                f"VLLM_TPU_VERIFY_SHARD_TOPK must be >= 2 (got {width}); "
-                "candidate verify requires 1 <= top_k < width."
-            )
-        if self.speculative_config is None:
-            raise NotImplementedError(
-                "VLLM_TPU_VERIFY_SHARD_TOPK applies to the speculative verify; "
-                "unset it without a speculative config."
-            )
-        if self.get_pcp_planner().uses_selected_logits_hidden_states:
-            raise NotImplementedError(
-                "VLLM_TPU_VERIFY_SHARD_TOPK: this sequence layout samples from "
-                "selected hidden states; unset VLLM_TPU_VERIFY_SHARD_TOPK."
-            )
-        try:
-            owner = greedy_top_tokens.resolve_head_owner(
-                self.model, self._dp_lockstep_enabled()
-            )
-        except NotImplementedError as exc:
-            raise NotImplementedError(
-                str(exc).replace("TPU_GREEDY_TOP_TOKENS", "VLLM_TPU_VERIFY_SHARD_TOPK")
-            ) from exc
-        processor = cast(Any, owner).logits_processor
-        if isinstance(processor, LogitsProcessorWithLoRA):
-            raise NotImplementedError(
-                "VLLM_TPU_VERIFY_SHARD_TOPK is not supported with an lm_head "
-                "LoRA (LogitsProcessorWithLoRA cannot skip the TP gather); "
-                "unset VLLM_TPU_VERIFY_SHARD_TOPK."
-            )
-        if getattr(processor, "logits_as_input", False):
-            raise NotImplementedError(
-                "VLLM_TPU_VERIFY_SHARD_TOPK is not supported when "
-                "logits_as_input=True; unset VLLM_TPU_VERIFY_SHARD_TOPK."
-            )
-        head = cast(Any, owner).lm_head
-        if head.shard_indices.num_added_elements > 0:
-            raise NotImplementedError(
-                "VLLM_TPU_VERIFY_SHARD_TOPK is not supported with added "
-                "vocabulary elements; unset VLLM_TPU_VERIFY_SHARD_TOPK."
-            )
-        if not isinstance(
-            getattr(head, "org_vocab_start_index", None), torch.Tensor
-        ) or not isinstance(getattr(head, "num_org_vocab_padding", None), torch.Tensor):
-            raise NotImplementedError(
-                "VLLM_TPU_VERIFY_SHARD_TOPK requires lm_head shard bounds to "
-                "be registered as torch.Tensor buffers; unset "
-                "VLLM_TPU_VERIFY_SHARD_TOPK."
-            )
-        shard_width = (
-            head.num_embeddings_per_partition - head.shard_indices.num_org_vocab_padding
-        )
-        if width > shard_width:
-            raise ValueError(
-                f"VLLM_TPU_VERIFY_SHARD_TOPK={width} exceeds the LM-head shard "
-                f"of {shard_width} ids."
-            )
-        self._shard_topk = width
-        self._shard_tie_counts = torch.zeros(2, dtype=torch.int32).to(self.device)
-        logger.info(
-            "Spec verify reads %d vocabulary-shard candidates per row on steps "
-            "where every request samples greedily or with top_k < %d "
-            "(VLLM_TPU_VERIFY_SHARD_TOPK); other steps gather the full logits.",
-            width,
-            width,
-        )
-        return owner
-
     def _disable_shard_verify_if_sampling_drafter(self) -> None:
         if (
             self._shard_head_owner is not None
             and sampling_drafter(self.drafter) is not None
         ):
             logger.warning(
-                "Disabling VLLM_TPU_VERIFY_SHARD_TOPK: probabilistic DSpark "
-                "drafter requires full logits to gather draft probabilities."
+                "Disabling vocabulary-shard speculative verify: probabilistic "
+                "DSpark drafter requires full logits to gather draft probabilities."
             )
             self._shard_head_owner = None
 
@@ -11537,35 +11465,11 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     def _count_shard_step(self, candidate: bool) -> None:
-        """Counts a spec step by verify path and logs the counters every
-        _VERIFY_SHARD_LOG_STEPS spec steps."""
         self._shard_steps[0 if candidate else 1] += 1
-        if sum(self._shard_steps) % _VERIFY_SHARD_LOG_STEPS == 0:
-            self._log_shard_counters()
-
-    def _log_shard_counters(self) -> None:
-        import logging
-
-        # Avoid a blocking device-to-host sync on the hot execute_model path
-        # unless DEBUG logging is explicitly enabled.
-        if logger.isEnabledFor(logging.DEBUG) and self._shard_tie_counts is not None:
-            flagged, masked = self._shard_tie_counts.tolist()
-            logger.debug(
-                "VERIFY_SHARD spec_steps candidate=%d full_logits=%d "
-                "tie_flagged_rows=%d masked_rows=%d width=%d",
-                self._shard_steps[0],
-                self._shard_steps[1],
-                flagged,
-                masked,
-                self._shard_topk,
+        if sum(self._shard_steps) % vocab_shard_verify.VERIFY_SHARD_LOG_STEPS == 0:
+            vocab_shard_verify.log_shard_counters(
+                self._shard_steps, self._shard_topk, self._shard_tie_counts
             )
-            return
-        logger.info(
-            "VERIFY_SHARD spec_steps candidate=%d full_logits=%d width=%d",
-            self._shard_steps[0],
-            self._shard_steps[1],
-            self._shard_topk,
-        )
 
     @helper_compile("compute_selected_candidates")
     def compute_selected_candidates(
@@ -11573,9 +11477,7 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         assert self._shard_head_owner is not None
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
-        return vocab_shard_verify.shard_candidates(
-            self._shard_head_owner, selected, self._shard_topk
-        )
+        return vocab_shard_verify.shard_candidates(self._shard_head_owner, selected)
 
     @helper_compile("compute_selected_top_tokens")
     def compute_selected_top_tokens(

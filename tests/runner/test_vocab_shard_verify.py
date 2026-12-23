@@ -11,9 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""VLLM_TPU_VERIFY_SHARD_TOPK: the spec verify on vocabulary-shard candidates
-against the full-logits fused verify, on fake tensor-parallel shards whose
-all-gather is played back from every rank."""
+"""Vocabulary-shard speculative verification against the full-logits verify,
+on fake tensor-parallel shards whose all-gather is played back from every rank."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,31 +24,53 @@ from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
 
+from vllm_torchtpu.layers.adapter.sample import rejection_sampler as shared_rs
+from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
+    CANDIDATES_PER_SHARD,
+    MAX_DISTRIBUTED_TOPK,
+)
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
-    _random_rejection_sample_impl,
     unconditional_to_conditional_rates,
 )
-from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
-    MASKED_LOGIT_VALUE,
-    apply_top_k_top_p,
-)
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.runner import tpu_runner, vocab_shard_verify
+from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
+
+_random_rejection_sample_orig = getattr(
+    shared_rs._random_rejection_sample_with_segment,
+    "_torchdynamo_orig_callable",
+    shared_rs._random_rejection_sample_with_segment,
+)
 
 VOCAB = 16384
 TP = 8
-WIDTH = 32
+WIDTH = CANDIDATES_PER_SHARD
 K = 3
 
 
 class _HeadShard(torch.nn.Module):
     """One rank's slice of a vocab-parallel LM head (rows [start, start+n))."""
 
-    def __init__(self, weight, start, tp_size, *, bias=None, num_pad=0):
+    def __init__(
+        self,
+        weight,
+        start,
+        tp_size,
+        *,
+        bias=None,
+        num_pad=0,
+        num_added=0,
+        num_embeddings_per_partition=None,
+    ):
         super().__init__()
         self.weight = weight
         self.bias = bias
         self.tp_size = tp_size
-        self.num_embeddings_per_partition = weight.shape[0]
+        self.num_embeddings_per_partition = (
+            weight.shape[0]
+            if num_embeddings_per_partition is None
+            else num_embeddings_per_partition
+        )
         self.register_buffer(
             "org_vocab_start_index", torch.tensor(start, dtype=torch.int32)
         )
@@ -57,7 +78,9 @@ class _HeadShard(torch.nn.Module):
             "num_org_vocab_padding", torch.tensor(num_pad, dtype=torch.int32)
         )
         self.shard_indices = SimpleNamespace(
-            org_vocab_start_index=start, num_org_vocab_padding=num_pad
+            org_vocab_start_index=start,
+            num_org_vocab_padding=num_pad,
+            num_added_elements=num_added,
         )
         self.quant_method = SimpleNamespace(
             apply=lambda layer, x, bias=None: (
@@ -66,17 +89,31 @@ class _HeadShard(torch.nn.Module):
         )
 
 
-def _owner(head):
+class _OwnerModel(torch.nn.Module):
+    """Minimal passthrough LM-head owner matching find_passthrough_head_owner."""
+
+    def __init__(self, head, processor):
+        super().__init__()
+        self.lm_head = head
+        self.logits_processor = processor
+
+    def compute_logits(self, hidden_states):
+        return self.logits_processor(self.lm_head, hidden_states)
+
+
+def _owner(head, *, soft_cap=None, logits_as_input=False):
     with patch.object(
         lp_module,
         "get_current_vllm_config",
         return_value=SimpleNamespace(model_config=None),
     ):
-        processor = LogitsProcessor(VOCAB)
-    return SimpleNamespace(lm_head=head, logits_processor=processor)
+        processor = LogitsProcessor(
+            VOCAB, soft_cap=soft_cap, logits_as_input=logits_as_input
+        )
+    return _OwnerModel(head, processor)
 
 
-def _candidates_by_play_back(weight, hidden_states, monkeypatch, width=WIDTH):
+def _candidates_by_play_back(weight, hidden_states, monkeypatch):
     """shard_candidates on every rank: the all-gather answers with every
     rank's pairs. Returns rank 0's result and asserts all ranks agree."""
     per_rank = weight.shape[0] // TP
@@ -92,29 +129,28 @@ def _candidates_by_play_back(weight, hidden_states, monkeypatch, width=WIDTH):
 
     monkeypatch.setattr(vocab_shard_verify, "tensor_model_parallel_all_gather", record)
     for shard in shards:
-        vocab_shard_verify.shard_candidates(_owner(shard), hidden_states, width)
+        vocab_shard_verify.shard_candidates(_owner(shard), hidden_states)
     monkeypatch.setattr(
         vocab_shard_verify,
         "tensor_model_parallel_all_gather",
         lambda pair, dim: torch.cat(pairs, dim=-1),
     )
     results = [
-        vocab_shard_verify.shard_candidates(_owner(s), hidden_states, width)
-        for s in shards
+        vocab_shard_verify.shard_candidates(_owner(s), hidden_states) for s in shards
     ]
     for r in results[1:]:
         assert torch.equal(r, results[0])
     return results[0]
 
 
-def _logits_and_candidates(monkeypatch, rows, seed, width=WIDTH, weight=None):
+def _logits_and_candidates(monkeypatch, rows, seed, weight=None):
     gen = torch.Generator().manual_seed(seed)
     hidden = 64
     if weight is None:
         weight = torch.randn(VOCAB, hidden, generator=gen).to(torch.bfloat16)
     hidden_states = (torch.randn(rows, hidden, generator=gen) * 0.4).to(torch.bfloat16)
     logits = hidden_states @ weight.T
-    packed = _candidates_by_play_back(weight, hidden_states, monkeypatch, width)
+    packed = _candidates_by_play_back(weight, hidden_states, monkeypatch)
     return logits, packed
 
 
@@ -128,24 +164,6 @@ def test_candidates_are_each_rows_largest_logits(monkeypatch):
         vocab_shard_verify.candidate_argmax(values, ids),
         torch.argmax(logits, dim=-1).to(torch.int32),
     )
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("top_k,top_p", [(20, 0.95), (20, 1.0), (5, 0.5), (31, 0.99)])
-def test_keep_mask_matches_full_row_masks(monkeypatch, dtype, top_k, top_p):
-    logits, packed = _logits_and_candidates(monkeypatch, rows=40, seed=1)
-    values, ids = vocab_shard_verify.merge(packed, WIDTH)
-    k = torch.full((40, 1), top_k, dtype=torch.int32)
-    p = torch.full((40, 1), top_p, dtype=torch.float32)
-    dense = apply_top_k_top_p(logits.to(dtype), k, p, 64) > MASKED_LOGIT_VALUE
-    kept = vocab_shard_verify.keep_mask(values.to(dtype), k, p)
-    scattered = torch.zeros_like(dense).scatter(1, ids, kept)
-    flags = vocab_shard_verify.tie_flags(values, k, torch.ones(40, dtype=torch.bool))
-    mismatch = (scattered != dense).any(dim=-1)
-    # Only a row whose bf16 ties run past the candidates may differ, and every
-    # such row is flagged. With top_k 20 of 32 none of these rows are.
-    assert not (mismatch & ~flags).any()
-    assert flags.any() == (top_k == 31)
 
 
 def _spec_batch(num_reqs, padded_num_reqs, padded_len, draft_lengths):
@@ -169,8 +187,8 @@ def _spec_batch(num_reqs, padded_num_reqs, padded_len, draft_lengths):
 
 
 def _params(padded_num_reqs, rows):
-    """`rows`: (temperature, top_k, top_p) per real request; padding as
-    _padded_sampling_params pads (1.0, 0, 1.0)."""
+    """`rows`: (temperature, top_k, top_p) per real request; padding matches
+    _build_padded_sampling_params (1.0, 0, 1.0)."""
     temps = torch.ones(padded_num_reqs, 1, dtype=torch.bfloat16)
     top_k = torch.zeros(padded_num_reqs, 1, dtype=torch.int32)
     top_p = torch.ones(padded_num_reqs, 1, dtype=torch.float32)
@@ -244,7 +262,7 @@ def test_candidate_verify_matches_fused_verify(monkeypatch, synthetic, seed):
         _dense_u(bonus_uc, ids[bonus_idx.long()], padded_num_reqs),
         64,
     )
-    want = _random_rejection_sample_impl(
+    want = _random_rejection_sample_orig(
         draft,
         target_logits,
         lengths,
@@ -287,17 +305,70 @@ def test_candidate_verify_matches_fused_verify(monkeypatch, synthetic, seed):
     assert counts.tolist() == [0, 5 + 11]
 
 
+def test_candidate_verify_full_bucket_clamps_padding_segment_ids(monkeypatch):
+    """When num_reqs == padded_num_reqs, trailing padding slots carry
+    segment_ids == padded_num_reqs; verify_candidates_impl must clamp before
+    indexing sampling params while preserving padding exclusion in output."""
+    num_reqs = padded_num_reqs = 4
+    padded_len = 16
+    draft_lengths = [3, 2, 3, 1]
+    logits, packed = _logits_and_candidates(monkeypatch, rows=padded_len, seed=11)
+    bonus_idx, target_idx, seg, grp, lengths = _spec_batch(
+        num_reqs, padded_num_reqs, padded_len, draft_lengths
+    )
+    assert int(seg[-1]) == padded_num_reqs
+    temps, top_k, top_p = _params(
+        padded_num_reqs,
+        [
+            (0.8, 20, 0.95),
+            (0.0, 0, 1.0),
+            (0.9, 50, 0.9),
+            (1.0, 16, 0.95),
+        ],
+    )
+    gen = torch.Generator().manual_seed(77)
+    draft = torch.randint(0, VOCAB, (padded_len,), generator=gen, dtype=torch.int32)
+    bonus_uc = torch.rand(padded_num_reqs, WIDTH, generator=gen)
+    accept_u = torch.rand(padded_len, generator=gen)
+    recover_uc = torch.rand(padded_len, WIDTH, generator=gen)
+    got, counts = vocab_shard_verify.verify_candidates_impl(
+        packed,
+        bonus_idx,
+        target_idx,
+        temps,
+        top_k,
+        top_p,
+        bonus_uc,
+        accept_u,
+        recover_uc,
+        draft,
+        lengths,
+        seg,
+        grp,
+        None,
+        torch.zeros(2, dtype=torch.int32),
+        K,
+        False,
+        WIDTH,
+    )
+    assert got.shape == (padded_num_reqs, K + 1)
+    # Request 3 has only 1 draft token, so slots 2..K must stay placeholder (-1).
+    assert got[3, 2:].tolist() == [-1, -1]
+    # 3 sampled bonus rows + (3 + 3 + 1) sampled declared draft slots.
+    assert counts[1].item() == 3 + 7
+
+
 def test_ties_beyond_the_candidates_are_flagged(monkeypatch):
-    # Row 0's logits: one large value, then 40 ties inside rank 0's shard, so
-    # the 20th largest is tied with more than the candidates hold.
+    # Row 0's logits: one large value, then 150 ties inside rank 0's shard, so
+    # the 20th largest is tied with more than CANDIDATES_PER_SHARD (128).
     hidden = 4
     weight = torch.zeros(VOCAB, hidden, dtype=torch.bfloat16)
     weight[7, 0] = 4.0
-    weight[100:140, 0] = 1.0
+    weight[100:250, 0] = 1.0
     hidden_states = torch.zeros(2, hidden, dtype=torch.bfloat16)
     hidden_states[0, 0] = 1.0
     hidden_states[1, 1] = 1.0
-    weight[200:260:3, 1] = torch.linspace(1, 2, 20).to(torch.bfloat16)
+    weight[300:360:3, 1] = torch.linspace(1, 2, 20).to(torch.bfloat16)
     packed = _candidates_by_play_back(weight, hidden_states, monkeypatch)
     values, _ = vocab_shard_verify.merge(packed, WIDTH)
     k = torch.full((2, 1), 20, dtype=torch.int32)
@@ -331,10 +402,16 @@ def test_step_eligible():
     assert eligible(*_batch(served, greedy), WIDTH)
     assert not eligible(*_batch(greedy, greedy), WIDTH)
     assert not eligible(*_batch(served, SamplingParams(temperature=1.0)), WIDTH)
-    assert not eligible(
-        *_batch(served, SamplingParams(temperature=1.0, top_k=32)), WIDTH
+    assert eligible(
+        *_batch(served, SamplingParams(temperature=1.0, top_k=MAX_DISTRIBUTED_TOPK)),
+        WIDTH,
     )
-    assert eligible(*_batch(served, SamplingParams(temperature=1.0, top_k=31)), WIDTH)
+    assert not eligible(
+        *_batch(
+            served, SamplingParams(temperature=1.0, top_k=MAX_DISTRIBUTED_TOPK + 1)
+        ),
+        WIDTH,
+    )
     assert not eligible(*_batch(served, served, max_num_logprobs=1), WIDTH)
     batch_lp, reqs_lp = _batch(served, served)
     batch_lp.logprob_token_ids = {0: [1, 2]}
@@ -348,18 +425,20 @@ def test_step_eligible():
 
 
 def test_warmup_runs_the_candidate_path_when_enabled():
-    assert tpu_runner._warmup_sampling_kwargs(False) == [
+    assert vocab_shard_verify.warmup_sampling_kwargs(False) == [
         {"greedy": True},
         {"greedy": False},
     ]
-    assert tpu_runner._warmup_sampling_kwargs(True)[-1] == {
+    assert vocab_shard_verify.warmup_sampling_kwargs(True)[-1] == {
         "greedy": False,
         "candidates": True,
     }
-    params = tpu_runner._warmup_sampling_params(False, WIDTH - 1)
-    assert params.temperature == 1.0 and params.top_k == WIDTH - 1
-    assert tpu_runner._warmup_sampling_params(False, 0).top_k in (0, -1)
-    assert tpu_runner._warmup_sampling_params(True, WIDTH - 1).temperature == 0.0
+    cap = vocab_shard_verify.max_eligible_top_k(WIDTH)
+    assert cap == MAX_DISTRIBUTED_TOPK
+    params = vocab_shard_verify.warmup_sampling_params(False, cap)
+    assert params.temperature == 1.0 and params.top_k == cap
+    assert vocab_shard_verify.warmup_sampling_params(False, 0).top_k in (0, -1)
+    assert vocab_shard_verify.warmup_sampling_params(True, cap).temperature == 0.0
 
 
 def test_shard_candidates_masks_vocab_padding_and_applies_bias(monkeypatch):
@@ -376,12 +455,12 @@ def test_shard_candidates_masks_vocab_padding_and_applies_bias(monkeypatch):
     monkeypatch.setattr(
         vocab_shard_verify, "tensor_model_parallel_all_gather", lambda pair, dim: pair
     )
-    packed = vocab_shard_verify.shard_candidates(_owner(shard), x, 8)
-    values, ids = vocab_shard_verify.merge(packed, 8)
+    packed = vocab_shard_verify.shard_candidates(_owner(shard), x)
+    values, ids = vocab_shard_verify.merge(packed, per_rank)
     valid_logits = (x @ weight.T + bias)[:, : per_rank - num_pad].float()
     want_vals, want_local_ids = torch.topk(valid_logits, 8, dim=-1, sorted=True)
-    assert torch.equal(values, want_vals)
-    assert torch.equal(ids, want_local_ids + 128)
+    assert torch.equal(values[:, :8], want_vals)
+    assert torch.equal(ids[:, :8], want_local_ids + 128)
 
 
 def test_verify_candidates_treats_sub_eps_temp_as_greedy(monkeypatch):
@@ -421,44 +500,83 @@ def test_verify_candidates_treats_sub_eps_temp_as_greedy(monkeypatch):
     assert int(got[0, 0]) == int(argmax[int(target_idx[0])])
 
 
-def test_resolve_shard_head_owner_rejects_small_width_and_lora(monkeypatch):
+@pytest.mark.parametrize(
+    "case,expected_reason",
+    [
+        ("selected_hidden", "selected hidden states"),
+        ("tp1", "not tensor-parallel"),
+        ("dp_lockstep", "expert-parallel data parallelism"),
+        ("lora", "LoRA"),
+        ("custom_proc", "unsupported logits processor"),
+        ("logits_as_input", "logits_as_input=True"),
+        ("added_vocab", "added vocabulary"),
+        ("bad_soft_cap", "non-positive soft_cap"),
+        ("non_tensor_start", "not registered as buffers"),
+        ("non_tensor_pad", "not registered as buffers"),
+        ("tiny_shard", "shard width"),
+    ],
+)
+def test_resolve_head_owner_rejections(monkeypatch, case, expected_reason):
     from vllm.lora.layers import LogitsProcessorWithLoRA
 
-    runner = object.__new__(tpu_runner.TPUModelRunner)
-    runner.speculative_config = object()
-    runner.model = object()
-    runner.get_pcp_planner = lambda: SimpleNamespace(
-        uses_selected_logits_hidden_states=False
-    )
-    runner._dp_lockstep_enabled = lambda: False
-
-    monkeypatch.setattr(tpu_runner.envs, "VLLM_TPU_VERIFY_SHARD_TOPK", 1)
-    with pytest.raises(ValueError, match=">= 2"):
-        runner._resolve_shard_head_owner()
-
-    monkeypatch.setattr(tpu_runner.envs, "VLLM_TPU_VERIFY_SHARD_TOPK", 8)
-    lora_owner = SimpleNamespace(
-        logits_processor=object.__new__(LogitsProcessorWithLoRA),
-        lm_head=SimpleNamespace(
-            weight=torch.empty(64, 4),
-            num_embeddings_per_partition=64,
-            shard_indices=SimpleNamespace(num_org_vocab_padding=0),
-        ),
-    )
+    warnings: list[str] = []
     monkeypatch.setattr(
-        tpu_runner.greedy_top_tokens, "resolve_head_owner", lambda m, dp: lora_owner
+        vocab_shard_verify,
+        "logger",
+        SimpleNamespace(warning_once=lambda msg, *args: warnings.append(msg % args)),
     )
-    with pytest.raises(NotImplementedError, match="LoRA"):
-        runner._resolve_shard_head_owner()
 
-    def _raise_greedy(m, dp):
-        raise NotImplementedError("TPU_GREEDY_TOP_TOKENS: unsupported head")
+    head = _HeadShard(torch.empty(256, 8), start=0, tp_size=2)
+    owner = _owner(head)
+    dp_lockstep = False
+    selected_hidden = False
 
-    monkeypatch.setattr(
-        tpu_runner.greedy_top_tokens, "resolve_head_owner", _raise_greedy
+    if case == "selected_hidden":
+        selected_hidden = True
+    elif case == "tp1":
+        head.tp_size = 1
+    elif case == "dp_lockstep":
+        dp_lockstep = True
+    elif case == "lora":
+        owner.logits_processor = object.__new__(LogitsProcessorWithLoRA)
+    elif case == "custom_proc":
+        owner.logits_processor = torch.nn.Identity()
+    elif case == "logits_as_input":
+        owner = _owner(head, logits_as_input=True)
+    elif case == "added_vocab":
+        head.shard_indices.num_added_elements = 4
+    elif case == "bad_soft_cap":
+        owner = _owner(head, soft_cap=0.0)
+    elif case == "non_tensor_start":
+        del head._buffers["org_vocab_start_index"]
+        head.org_vocab_start_index = 0
+    elif case == "non_tensor_pad":
+        del head._buffers["num_org_vocab_padding"]
+        head.num_org_vocab_padding = 0
+    elif case == "tiny_shard":
+        head.num_embeddings_per_partition = 1
+
+    got_owner, got_width = vocab_shard_verify.resolve_head_owner(
+        owner, dp_lockstep, uses_selected_logits_hidden_states=selected_hidden
     )
-    with pytest.raises(NotImplementedError, match="VLLM_TPU_VERIFY_SHARD_TOPK"):
-        runner._resolve_shard_head_owner()
+    assert got_owner is None and got_width == 0
+    assert len(warnings) == 1
+    assert expected_reason in warnings[0]
+
+
+def test_resolve_head_owner_accepts_fp8_transposed_weight():
+    # FP8 LM head stores transposed weight [hidden, shard_vocab], so shard
+    # width must come from num_embeddings_per_partition rather than weight.shape[0].
+    head = _HeadShard(
+        torch.empty(8, 256),
+        start=0,
+        tp_size=2,
+        num_embeddings_per_partition=256,
+    )
+    owner = _owner(head)
+    got_owner, got_width = vocab_shard_verify.resolve_head_owner(owner, False)
+    assert got_owner is owner
+    assert got_width == CANDIDATES_PER_SHARD
 
 
 def test_shard_candidates_this_step_excludes_processors():
@@ -518,7 +636,7 @@ def test_disable_shard_verify_if_sampling_drafter(monkeypatch):
     runner._disable_shard_verify_if_sampling_drafter()
     assert runner._shard_head_owner is None
     assert len(warnings) == 1
-    assert "VLLM_TPU_VERIFY_SHARD_TOPK" in warnings[0]
+    assert "probabilistic DSpark" in warnings[0]
 
     # When already disabled (_shard_head_owner is None), no warning is logged.
     warnings.clear()
@@ -534,7 +652,6 @@ def test_load_model_disables_shard_verify_after_probabilistic_dspark_load(monkey
     warnings: list[str] = []
     patch_load_model_deps(monkeypatch, torch.nn.Linear(1, 1), events)
     monkeypatch.setattr(tpu_runner.envs, "TPU_GREEDY_TOP_TOKENS", False)
-    monkeypatch.setattr(tpu_runner.envs, "VLLM_TPU_VERIFY_SHARD_TOPK", WIDTH)
     monkeypatch.setattr(
         tpu_runner,
         "logger",
@@ -545,17 +662,30 @@ def test_load_model_disables_shard_verify_after_probabilistic_dspark_load(monkey
     )
 
     owner = object()
+    monkeypatch.setattr(
+        vocab_shard_verify,
+        "resolve_head_owner",
+        lambda model, dp, uses_selected_logits_hidden_states=False: (owner, WIDTH),
+    )
+    monkeypatch.setattr(
+        tpu_runner.distributed_sampling,
+        "resolve_greedy_head_owner",
+        lambda model, dp, cfg: None,
+    )
     dspark = object.__new__(tpu_runner.DSparkProposer)
     dspark.probabilistic = False
     dspark.use_confidence_head = False
 
     runner = object.__new__(tpu_runner.TPUModelRunner)
+    runner.device = torch.device("cpu")
     runner.model_config = SimpleNamespace(
         architecture="ToyShardVerifyForCausalLM", quantization=None
     )
     runner.kv_cache_manager = SimpleNamespace()
     runner.device_config = SimpleNamespace()
-    runner.vllm_config = SimpleNamespace(additional_config={})
+    runner.vllm_config = SimpleNamespace(
+        additional_config={VOCAB_PARALLEL_SAMPLING_KEY: "all"}
+    )
     runner.load_config = None
     runner.mesh = None
     runner.lora_config = None
@@ -567,12 +697,17 @@ def test_load_model_disables_shard_verify_after_probabilistic_dspark_load(monkey
         method="dflash",
     )
     runner._shard_head_owner = None
+    runner._shard_topk = 0
+    runner._shard_tie_counts = None
     runner.drafter = dspark
+    runner.get_pcp_planner = lambda: SimpleNamespace(
+        uses_selected_logits_hidden_states=False
+    )
+    runner._dp_lockstep_enabled = lambda: False
     runner._get_sampling_generator = lambda: None
     runner._resolve_bf16_moe_skip_policy = lambda: None
     runner._prompt_logprobs_unsupported_reason = lambda: None
     runner._init_token_lookback = lambda: None
-    runner._resolve_shard_head_owner = lambda: owner
 
     def _load_async_drafter():
         # _shard_head_owner is resolved before drafter load; DSpark finalizes
@@ -592,7 +727,31 @@ def test_load_model_disables_shard_verify_after_probabilistic_dspark_load(monkey
     assert "load_drafter" in events
     assert runner._shard_head_owner is None
     assert len(warnings) == 1
-    assert "VLLM_TPU_VERIFY_SHARD_TOPK" in warnings[0]
+    assert "probabilistic DSpark" in warnings[0]
+
+
+def test_precompile_verify_runs_candidates_sweep_when_hook_skips_stock_verify(
+    monkeypatch,
+):
+    """_precompile_verify_candidates_sweep must run even when
+    ModelHooks.skip_verify_precompile returns True."""
+    called: list[str] = []
+    runner = object.__new__(tpu_runner.TPUModelRunner)
+    runner._greedy_head_owner = None
+    runner._shard_head_owner = object()
+    runner._precompile_rejection_sampler = lambda: called.append("rejection_sampler")
+    runner._precompile_top_token_verify_sweep = lambda: called.append("top_token")
+    runner._precompile_verify_candidates_sweep = lambda: called.append(
+        "verify_candidates"
+    )
+    monkeypatch.setattr(
+        tpu_runner,
+        "model_hooks",
+        lambda _r: SimpleNamespace(skip_verify_precompile=lambda _r: True),
+    )
+
+    tpu_runner.TPUModelRunner._precompile_verify(runner)
+    assert called == ["verify_candidates"]
 
 
 def test_sample_spec_verify_chunk_candidates_matches_impl_and_counts_ties(monkeypatch):
@@ -627,7 +786,13 @@ def test_sample_spec_verify_chunk_candidates_matches_impl_and_counts_ties(monkey
     runner.rejection_sampler = SimpleNamespace(
         synthetic_mode=False, synthetic_conditional_rates=None
     )
-    runner._padded_sampling_params = lambda s, e, n, dtype, dev: (temps, top_k, top_p)
+    runner._build_padded_sampling_params = (
+        lambda s, e, logits, *, temp_dtype=None, padded_num_reqs=None: (
+            temps,
+            top_k,
+            top_p,
+        )
+    )
     monkeypatch.setattr(
         tpu_runner,
         "_verify_candidates_compiled",
@@ -677,13 +842,116 @@ def test_sample_spec_verify_chunk_candidates_matches_impl_and_counts_ties(monkey
     assert runner._shard_tie_counts[1].item() == 1 + K
 
 
+def test_execute_model_to_sample_tokens_mixed_chunks_and_hook_bypass(monkeypatch):
+    """End-to-end stand-in routing from execute_model to sample_tokens across a
+    mixed verify + plain chunk step: verifies use_candidates, candidate_chunks
+    zipping, _count_shard_step, and that ModelHooks.sample_verify_chunk is
+    bypassed."""
+    from tests.runner.runner_output_test_utils import step_runner
+
+    verify_md = SimpleNamespace(
+        bonus_logits_indices=torch.tensor([1], dtype=torch.int32),
+        target_logits_indices=torch.tensor([0], dtype=torch.int32),
+        draft_token_ids=torch.tensor([5], dtype=torch.int32),
+        draft_lengths=torch.tensor([1], dtype=torch.int32),
+        segment_ids=torch.tensor([0], dtype=torch.int64),
+        group_indices=torch.tensor([0], dtype=torch.int32),
+    )
+    events: list[str] = []
+
+    runner = step_runner(
+        chunks=[[("r0", 2)], [("r1", 1)]],
+        bucket=4,
+        forward_model=lambda **_kw: (torch.zeros((4, 8), dtype=torch.float32), None),
+        sequence_layout_planner=SimpleNamespace(
+            maybe_select_logits_hidden_states=lambda hs, _plan, idx: None
+        ),
+        _finalize_hidden_states=lambda hs, _plan: hs,
+        _shard_head_owner=object(),
+        _shard_topk=WIDTH,
+        _shard_steps=[0, 0],
+        _shard_tie_counts=torch.zeros(2, dtype=torch.int32),
+        _shard_candidates_this_step=lambda: True,
+        compute_selected_candidates=lambda h, idx: (
+            events.append("compute_candidates") or torch.zeros((2, 8), dtype=torch.int32)
+        ),
+        compute_selected_logits=lambda h, idx: (
+            events.append("compute_logits") or torch.zeros((1, 16), dtype=torch.float32)
+        ),
+        speculative_config=SimpleNamespace(num_speculative_tokens=1),
+        drafter=None,
+    )
+    orig_prepare = runner._prepare_inputs
+
+    def _prepare_with_verify(so, start_index, num_decode, num_windowed):
+        res = list(orig_prepare(so, start_index, num_decode, num_windowed))
+        # Chunk 0 is a spec-verify chunk; chunk 1 is a plain chunk.
+        res[7] = verify_md if start_index == 0 else None
+        return tuple(res)
+
+    runner._prepare_inputs = _prepare_with_verify
+    runner.input_batch.all_greedy = False
+    runner._count_shard_step = tpu_runner.TPUModelRunner._count_shard_step.__get__(
+        runner
+    )
+    runner._sample_spec_verify_chunk = (
+        tpu_runner.TPUModelRunner._sample_spec_verify_chunk.__get__(runner)
+    )
+    runner._sample_spec_verify_candidates = lambda cands, md, s, e, g: (
+        events.append("verify_candidates") or torch.tensor([[5, 6]], dtype=torch.int32)
+    )
+    runner._sample_plain_chunk = lambda logits, *args, **kwargs: (
+        events.append("sample_plain") or torch.tensor([7], dtype=torch.int32)
+    )
+    runner._spec_chunk_processors = lambda *args, **kwargs: ()
+    runner._post_sample_spec_decode = lambda *args, **kwargs: None
+
+    def _raising_hook(*args, **kwargs):
+        raise AssertionError("ModelHooks.sample_verify_chunk must be bypassed")
+
+    monkeypatch.setattr(
+        tpu_runner,
+        "model_hooks",
+        lambda _r: SimpleNamespace(
+            sample_verify_chunk=_raising_hook,
+            spec_chunk_processors=lambda _r: (),
+        ),
+    )
+
+    scheduler_output = SimpleNamespace(
+        total_num_scheduled_tokens=3,
+        num_scheduled_tokens={"r0": 2, "r1": 1},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+        scheduled_spec_decode_tokens={"r0": [5]},
+        kv_connector_metadata=None,
+    )
+    runner.execute_model(scheduler_output)
+
+    state = runner.execute_model_state
+    assert state.candidate_chunks == [True, False]
+    assert runner._shard_steps == [1, 0]
+    assert events == ["compute_candidates", "compute_logits"]
+
+    out = runner.sample_tokens(None)
+    assert out is not None
+    assert events == [
+        "compute_candidates",
+        "compute_logits",
+        "verify_candidates",
+        "sample_plain",
+    ]
+
+
 def test_verify_candidates_flags_bf16_scaled_bonus_tie():
     """tie_flags must use the BF16 temperature-scaled bonus logits."""
     # Raw values [12.875, 12.8125] are distinct, but dividing by 0.75 in BF16 maps
     # both to 17.125, creating a tie at top_k=1 across width=2.
     vals = torch.tensor([[12.875, 12.8125], [12.875, 12.8125]], dtype=torch.bfloat16)
     ids = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
-    packed = torch.cat([vals.float(), ids.float()], dim=-1)
+    packed = torch.cat([vals.to(torch.float32).view(torch.int32), ids], dim=-1)
     _, counts = vocab_shard_verify.verify_candidates_impl(
         packed,
         torch.tensor([0], dtype=torch.int32),

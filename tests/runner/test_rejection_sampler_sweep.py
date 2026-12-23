@@ -350,7 +350,13 @@ def test_rotated_sweep_holds_no_collective(
         vocab_size=vocab_size,
         _greedy_head_owner=object() if optional_paths else None,
         drafter=_drafter(probabilistic, vocab_size),
-        _shard_head_owner=None,
+        _shard_head_owner=(
+            SimpleNamespace(lm_head=SimpleNamespace(tp_size=2))
+            if optional_paths
+            else None
+        ),
+        _shard_topk=16,
+        _shard_tie_counts=torch.zeros(2, dtype=torch.int32),
         _hidden_states_dtype=torch.float32,
         device="cpu",
         _precompile_timed=lambda name: contextlib.nullcontext(),
@@ -384,6 +390,18 @@ def test_rotated_sweep_holds_no_collective(
     runner._precompile_top_token_verify = functools.partial(
         TPUModelRunner._precompile_top_token_verify, runner
     )
+    candidate_verify_graphs: list[torch.fx.GraphModule] = []
+    monkeypatch.setattr(
+        tpu_runner,
+        "_verify_candidates_compiled",
+        _recording(
+            tpu_runner.vocab_shard_verify.verify_candidates_impl,
+            candidate_verify_graphs,
+        ),
+    )
+    runner._precompile_verify_candidates = functools.partial(
+        TPUModelRunner._precompile_verify_candidates, runner
+    )
     torch._dynamo.reset()
     try:
         # Every shape and variant is its own dynamic=False graph; the runner
@@ -395,10 +413,12 @@ def test_rotated_sweep_holds_no_collective(
             cache_size_limit=1024, accumulated_recompile_limit=1024
         ):
             TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
-            # _precompile_verify runs this sweep after the stock one when
-            # TPU_GREEDY_TOP_TOKENS resolved a greedy head owner.
+            # _precompile_verify runs these sweeps after the stock one when
+            # their head owners are resolved.
             if runner._greedy_head_owner is not None:
                 TPUModelRunner._precompile_top_token_verify_sweep(runner)  # type: ignore[arg-type]
+            if runner._shard_head_owner is not None:
+                TPUModelRunner._precompile_verify_candidates_sweep(runner)  # type: ignore[arg-type]
     finally:
         # Drop the recording backend's entries so later tests compile afresh.
         torch._dynamo.reset()
@@ -415,8 +435,13 @@ def test_rotated_sweep_holds_no_collective(
     )
     # The optional paths ran only when enabled.
     assert bool(token_graphs) == optional_paths
+    assert len(candidate_verify_graphs) == (shapes if optional_paths else 0)
     assert candidate_calls
-    assert [op for gm in graphs + token_graphs for op in _ops_outside_aten(gm)] == []
+    assert [
+        op
+        for gm in graphs + token_graphs + candidate_verify_graphs
+        for op in _ops_outside_aten(gm)
+    ] == []
 
 
 @torch.library.custom_op("rotation_sweep_test::exchange", mutates_args=())

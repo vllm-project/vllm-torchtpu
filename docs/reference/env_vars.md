@@ -270,13 +270,22 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     scaling and probabilities are `float32` on this path, so on a `bfloat16`
     head the kept set can differ from full-logits sampling, which scales and
     normalizes in `bfloat16`.
+  - Speculative decoding verification (`runner/vocab_shard_verify.py`): on
+    non-all-greedy steps where every request samples greedily or with
+    `1 <= top_k <= 100`, has no logprobs, no structured outputs, and no
+    `min_tokens`, `repetition_penalty`, `thinking_token_budget`, or
+    probabilistic drafter, each TP rank all-gathers its top 128 candidates and
+    runs bonus sampling + rejection verification on the merged candidates.
+    Rows whose 128th candidate ties with the `top_k`-th cutoff are counted
+    (logged at `DEBUG`) and not corrected; uniforms are drawn per candidate
+    (matching the full-logits distribution, not per-seed token identity).
 
 Steps with logprobs, structured outputs, `min_tokens`, `repetition_penalty`, or
 `thinking_token_budget` fall back to full logits. Ineligible model/parallelism
-configs (`TP == 1`, speculative decoding, LoRA LM heads,
-`TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, an LM head vocabulary
-other than the logits', or custom `compute_logits`) log one warning at load and
-fall back to full logits.
+configs (`TP == 1`, LoRA LM heads, `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added
+vocab, an LM head vocabulary other than the logits', selected-hidden-states
+layouts, or custom `compute_logits`) log one warning at load and fall back to
+full logits.
 
 ---
 

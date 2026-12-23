@@ -496,7 +496,8 @@ def _greedy_rejection_sample(
     return selected_tokens[:batch_size]
 
 
-def _random_rejection_sample_impl(
+@helper_compile("random_rejection_sample_with_segment")
+def _random_rejection_sample_with_segment(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
     num_draft_tokens: torch.Tensor,
@@ -749,10 +750,3 @@ def assemble_rejection_output(
     selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
 
     return selected_tokens[:batch_size], valid_slot_mask
-
-
-# Callers such as vocab_shard_verify trace the undecorated body inside their
-# own graph.
-_random_rejection_sample_with_segment = helper_compile(
-    "random_rejection_sample_with_segment"
-)(_random_rejection_sample_impl)

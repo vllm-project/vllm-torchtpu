@@ -1,0 +1,105 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""End-to-end TPU multichip test for vocabulary-shard speculative verification.
+
+Run with: pytest tests/entrypoints/llm/test_vocab_shard_verify_tp.py -v
+"""
+
+import os
+
+import pytest
+from vllm import LLM, SamplingParams
+from vllm.distributed import cleanup_dist_env_and_memory
+
+from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
+
+pytestmark = pytest.mark.multichip
+
+MODEL_NAME = "Qwen/Qwen3-0.6B"
+
+_TPU_LAUNCH_ENV_KEYS = (
+    "TORCH_TPU_TOPOLOGY",
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+    "TORCH_TPU_XPROF_SESSION_ID",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "WORLD_SIZE",
+)
+
+
+def _get_local_tpu_chip_count() -> int:
+    try:
+        from tpu_info import device as tpu_device
+
+        _, num_chips = tpu_device.get_local_chips()
+        return num_chips
+    except Exception as e:
+        pytest.skip(f"Unable to detect local TPU chip count: {e}")
+
+
+def test_vocab_shard_verify_tp_runs_candidate_steps(monkeypatch):
+    num_chips = _get_local_tpu_chip_count()
+    if num_chips < 2:
+        pytest.skip(f"Vocab-shard verify TP test needs >= 2 chips, found {num_chips}")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    saved_env = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
+    llm = None
+    try:
+        for k in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+            os.environ.pop(k, None)
+        llm = LLM(
+            model=MODEL_NAME,
+            max_num_batched_tokens=64,
+            max_num_seqs=8,
+            max_model_len=128,
+            tensor_parallel_size=2,
+            async_scheduling=True,
+            gpu_memory_utilization=0.6,
+            enforce_eager=False,
+            speculative_config={
+                "method": "ngram",
+                "num_speculative_tokens": 3,
+                "prompt_lookup_max": 4,
+            },
+            additional_config={VOCAB_PARALLEL_SAMPLING_KEY: "all"},
+        )
+        outs = llm.generate(
+            [
+                "Repeat the phrase tensor parallelism twice: tensor parallelism, "
+                "tensor parallelism, "
+            ],
+            sampling_params=SamplingParams(
+                temperature=0.8, top_k=64, top_p=0.95, max_tokens=16
+            ),
+        )
+        shard_steps = llm.collective_rpc(
+            lambda worker: list(worker.model_runner._shard_steps)
+        )
+        has_owner = llm.collective_rpc(
+            lambda worker: worker.model_runner._shard_head_owner is not None
+        )
+    finally:
+        if llm is not None:
+            del llm
+        cleanup_dist_env_and_memory()
+        for k, val in saved_env.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+
+    assert all(len(o.outputs[0].token_ids) > 0 for o in outs)
+    assert all(has_owner)
+    assert shard_steps[0][0] > 0

@@ -216,7 +216,6 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
-    VLLM_TPU_VERIFY_SHARD_TOPK: int = 0
 
 
 def env_with_choices(
@@ -1403,11 +1402,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
-    # Spec verify on vocabulary-shard candidates (runner/vocab_shard_verify.py).
-    # Unit: candidates per TP shard per row. 0 = off; valid active values are
-    # >= 2 (up to the per-rank vocab shard size), and steps qualify when every
-    # request samples greedily or with 1 <= top_k < width.
-    "VLLM_TPU_VERIFY_SHARD_TOPK": env_nonnegative_int("VLLM_TPU_VERIFY_SHARD_TOPK", 0),
 }
 
 
