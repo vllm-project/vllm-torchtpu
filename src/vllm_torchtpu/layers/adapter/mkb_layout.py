@@ -218,6 +218,14 @@ def restack(
     return out
 
 
+def add_derived(group: str, t: torch.Tensor) -> None:
+    """Registers ``t``, a tensor derived from other stacks (an MKB-only copy built after the restack), as ``group``
+    so every trace lifts it like the stacks (the MKB anchor walks this registry) and the load summary counts it."""
+    _STACKS[group] = t
+    _STATS["groups"][group] = {"rows": int(t.shape[0]), "shape": list(t.shape), "dtype": str(t.dtype),
+                               "bytes": t.numel() * t.element_size(), "seconds": 0.0, "copy": True}
+
+
 def reset() -> None:
     """Tests: forget every stack."""
     _STACKS.clear()
