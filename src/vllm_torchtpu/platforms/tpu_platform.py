@@ -457,17 +457,13 @@ def _validate_peer_replay_config(vllm_config: "VllmConfig | None" = None) -> Non
         peer_replay_scheduler,
     )
 
-    scheduler = peer_replay_scheduler(vllm_config)
-    if (
-        scheduler == "claims"
-        and vllm_config is not None
-        and isinstance(vllm_config.additional_config, dict)
-    ):
+    peer_replay_scheduler(vllm_config)
+    if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
+        return
+    if vllm_config is not None and isinstance(vllm_config.additional_config, dict):
         vllm_config.additional_config.setdefault(
             PEER_REPLAY_RUN_ID_KEY, uuid.uuid4().hex[:12]
         )
-    if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
-        return
     # Parse it now, so a bad value fails the launch rather than the precompile
     # that reads it after the model has loaded.
     envs.TPU_PRECOMPILE_PEER_WAIT_S  # noqa: B018
@@ -788,6 +784,7 @@ class TpuPlatform(Platform):
     ray_device_key: str = "TPU"
     dist_backend: str = "tpu_dist"
     device_control_env_var: str = "TPU_VISIBLE_CHIPS"
+    ray_noset_device_env_vars: list[str] = ["RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"]
     simple_compile_backend: str = "tpu"
     _is_hybrid: bool = False
 
@@ -1122,13 +1119,22 @@ class TpuPlatform(Platform):
         """Move DP metadata onto the TPU for DP+EP.
 
         vLLM builds ``num_tokens_across_dp_cpu`` on CPU, but TPU compiled
-        forwards require tensor arguments to be on device.
+        forwards require tensor arguments to be on device. The runner's counts
+        (``_dp_num_tokens_across_dp``) stay alive and unchanged, so they are
+        copied without blocking and the host does not wait for the device's
+        queued work before each forward.
         """
         dp_metadata = kwargs.get("dp_metadata")
         if dp_metadata is not None:
             t = dp_metadata.num_tokens_across_dp_cpu
             if t.device.type == "cpu":
-                tpu_t = t.to("tpu")
+                # Lazy: importing vllm_torchtpu.layers loads the model layers,
+                # which need vllm.platforms while it is still loading (a cycle).
+                from vllm_torchtpu.layers.core.attention_metadata import (
+                    is_persistent_h2d_source,
+                )
+
+                tpu_t = t.to("tpu", non_blocking=is_persistent_h2d_source(t))
                 try:
                     dp_metadata.num_tokens_across_dp_cpu = tpu_t
                 except Exception:
@@ -1201,6 +1207,9 @@ class TpuPlatform(Platform):
         # A malformed tpu_compile section fails here, where the config is first
         # known, not in each worker that arms the options.
         compile_options.get(vllm_config)
+        from vllm_torchtpu.executors import ray_rendezvous
+
+        ray_rendezvous.validate(vllm_config)
         # Reject a bad tpu_frontend section here, where the config is first
         # known, rather than at a patch's install. Its patches install from
         # patch_registry below.
@@ -1222,6 +1231,7 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
+        _validate_routing_moe_gmm_vmem_fraction(vllm_config)
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
         # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
@@ -1300,9 +1310,9 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if (
-            vllm_config.model_config is not None
-            and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
+        if vllm_config.model_config is not None and any(
+            arch in vllm_config.model_config.architectures
+            for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
         ):
             supported = ["BLHNC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
@@ -1558,6 +1568,9 @@ class TpuPlatform(Platform):
         parallel_config = vllm_config.parallel_config
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "vllm_torchtpu.worker.tpu_worker.TPUWorker"
+        # Each TPU worker sees only its own device, not `tpu:<local_rank>`, so
+        # keep DP batch sync on the CPU group even without async scheduling.
+        parallel_config.disable_nccl_for_dp_synchronization = True
         _validate_executable_reload_config(vllm_config)
 
         # Before the branches below: the --nnodes and Ray branches would accept
@@ -2202,6 +2215,30 @@ def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
             "(only Qwen4Exp and TPU_USE_ROUTING_MOE use it).",
             model_type,
         )
+
+
+def _validate_routing_moe_gmm_vmem_fraction(vllm_config: VllmConfig) -> None:
+    """Rejects a bad `tpu_routing_moe_gmm_vmem_fraction` before the weights
+    load, and warns when nothing will read it.
+
+    Only TPU_USE_ROUTING_MOE layers read it; Qwen4Exp builds its own plan.
+    """
+    if additional_config_flags.routing_moe_gmm_vmem_fraction(vllm_config) is None:
+        return
+    key = additional_config_flags.ROUTING_MOE_GMM_VMEM_FRACTION_KEY
+    model_config = vllm_config.model_config
+    model_type = (
+        None if model_config is None else model_config.hf_text_config.model_type
+    )
+    if model_type in _QWEN4_EXP_TEXT_MODEL_TYPES:
+        logger.warning_once(
+            "%s has no effect on model_type=%s: Qwen4Exp's routing MoE layers "
+            "don't read it.",
+            key,
+            model_type,
+        )
+    elif not envs.TPU_USE_ROUTING_MOE:
+        logger.warning_once("%s has no effect without TPU_USE_ROUTING_MOE=1.", key)
 
 
 def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:

@@ -47,6 +47,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_pallas_op_mesh,
 )
+from vllm_torchtpu.spec_decode.utils import verify_window_len
 
 if TYPE_CHECKING:
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
@@ -69,11 +70,14 @@ def static_verify_q_len(vllm_config: VllmConfig | Any | None) -> int | None:
     windows and score them in one static query-length pass. Every other
     attention backend reads the same segment as the prefill-only bucket,
     which the ragged-paged-attention kernels skip when no chunk prefill size
-    is set, so the length exists only for models whose ops implement the
-    pass. The runner and both ops call this one function so the gate and the
-    ``+ 1`` cannot drift apart. ``TPU_SPEC_STATIC_VERIFY=0`` turns the pass
-    off (every window stays on the mixed pass); it cannot turn it on for a
-    model whose ops do not implement it.
+    is set, so this length exists only for models whose ops implement the
+    pass. (The runner gives head_dim 64 models the same segment when every
+    attention kernel has a PREFILL stage of 1 + K queries; see
+    ``runner/verify_prefill_stage.py``.) The runner and both ops call this
+    one function so the gate and the ``+ 1`` cannot drift apart.
+    ``TPU_SPEC_STATIC_VERIFY=0`` turns the pass off (every window stays on
+    the mixed pass); it cannot turn it on for a model whose ops do not
+    implement it.
 
     Draft layers are built under a copy of the target's config
     (``DFlashProposer._load_draft_model``) and need the same length: their
@@ -89,7 +93,7 @@ def static_verify_q_len(vllm_config: VllmConfig | Any | None) -> int | None:
     hf_config = getattr(model_config, "hf_config", None)
     if getattr(hf_config, "model_type", None) not in STATIC_VERIFY_MODEL_TYPES:
         return None
-    return spec.num_speculative_tokens + 1
+    return verify_window_len(spec)
 
 
 BATCH_AXIS = None

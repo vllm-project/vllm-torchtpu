@@ -578,7 +578,10 @@ def _patch_vllm_compile_all_ranges() -> None:
             return
 
         from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
-        from vllm_torchtpu.runner.utils import peer_replay_scheduler
+        from vllm_torchtpu.runner.utils import (
+            get_peer_replay_run_id,
+            peer_replay_scheduler,
+        )
 
         scheduler = peer_replay_scheduler(pairs[0][0].vllm_config if pairs else None)
         if scheduler == "claims":
@@ -632,7 +635,8 @@ def _patch_vllm_compile_all_ranges() -> None:
 
         for backend, range_entry in mine:
             compile_entry(backend, range_entry)
-        with wait_for_peer_artifact(envs.TPU_PRECOMPILE_PEER_WAIT_S):
+        run_id = get_peer_replay_run_id(pairs[0][0].vllm_config if pairs else None)
+        with wait_for_peer_artifact(envs.TPU_PRECOMPILE_PEER_WAIT_S, run_id=run_id):
             for _, _, backend, range_entry in sorted(others, key=lambda o: o[:2]):
                 compile_entry(backend, range_entry)
 
@@ -718,10 +722,10 @@ def _patch_vllm_compile_all_ranges() -> None:
 def _patch_sequence_parallel_moe_admission() -> None:
     """Gate vLLM's sequence-parallel MoE on TPU.
 
-    Off by default. With TPU_MOE_SEQUENCE_PARALLEL=1, admit it at DP1
-    when EP is on and TP > 1. The GPU all2all-backend and DP > 1 conjuncts do
-    not apply on TPU. EP is required: without it the row-parallel expert sum
-    is never reduced.
+    Off by default. With TPU_MOE_SEQUENCE_PARALLEL=1, admit it when EP is on
+    and TP > 1 (for both DP=1 and DP > 1). The GPU all2all-backend conjunct
+    does not apply on TPU. EP is required: without it the row-parallel expert
+    sum is never reduced.
     """
     from vllm.config.parallel import ParallelConfig
 
@@ -730,9 +734,7 @@ def _patch_sequence_parallel_moe_admission() -> None:
 
     if envs.TPU_MOE_SEQUENCE_PARALLEL:
         ParallelConfig.use_sequence_parallel_moe = property(
-            lambda self: self.enable_expert_parallel
-            and self.tensor_parallel_size > 1
-            and self.data_parallel_size == 1
+            lambda self: self.enable_expert_parallel and self.tensor_parallel_size > 1
         )
     else:
         ParallelConfig.use_sequence_parallel_moe = property(lambda self: False)
@@ -788,20 +790,29 @@ def _patch_multiproc_worker_global_rank_env() -> None:
             order = envs.VLLM_TPU_DEVICE_ORDER
             if order:
                 device = [int(x) for x in order.split(",")][binding.local_rank]
+                source = f"VLLM_TPU_DEVICE_ORDER={order}"
+            else:
+                # Unset: the chip the binding resolved, if any (None leaves
+                # chip r). A dense DP replica's worker sets its own chip from
+                # the same field (TPUWorker.init_device).
+                dense_dp = binding.dp_size > 1 and not pc.enable_expert_parallel
+                device = None if dense_dp else binding.chip
+                source = "PCI address order"
+            if device is not None:
                 env["TPU_VISIBLE_CHIPS"] = str(device)
                 env["TPU_VISIBLE_DEVICES"] = str(device)
                 logger.info(
                     "Applied TPU patch: worker spawn env local rank %d -> device %d "
-                    "(VLLM_TPU_DEVICE_ORDER=%s)",
+                    "(%s)",
                     binding.local_rank,
                     device,
-                    order,
+                    source,
                 )
             logger.info(
                 "Applied TPU patch: worker spawn env RANK=%d LOCAL_RANK=%d "
                 "WORLD_SIZE=%d LOCAL_WORLD_SIZE=%d "
                 "(rank=%d local_rank=%d dp_rank=%d dp_size=%d offset=%d "
-                "init_local_rank=%d)",
+                "init_local_rank=%d chip=%s)",
                 binding.rank,
                 binding.local_rank,
                 binding.world_size,
@@ -812,6 +823,7 @@ def _patch_multiproc_worker_global_rank_env() -> None:
                 binding.dp_size,
                 binding.local_rank_offset,
                 binding.init_local_rank,
+                binding.chip,
             )
             # The child copies os.environ when it starts; restore the parent's
             # afterwards so this binding does not leak into the next spawn.

@@ -30,6 +30,10 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
     apply_top_k_top_p,
 )
+from vllm_torchtpu.structured_decoding.gaad import (
+    DRAFT_FLAG_GRAMMAR,
+    DRAFT_FLAG_MODEL,
+)
 
 pytestmark = pytest.mark.tpu_test
 
@@ -146,6 +150,101 @@ def test_rejection_sampler_greedy_with_mismatches(device):
     )
 
     assert torch.equal(output, expected)
+
+
+def _grammar_case(device):
+    # Request 0 drafts [G 10, M 20, G 30]; request 1 drafts [G 100, G 200].
+    # The target's argmax disagrees with every GRAMMAR draft and with 20.
+    draft_token_ids = torch.tensor(
+        [10, 20, 30, 100, 200], dtype=torch.int32, device=device
+    )
+    draft_flags = torch.tensor([2, 1, 2, 2, 2], dtype=torch.int32, device=device)
+    target_logits = torch.zeros((5, 1000), dtype=torch.float32, device=device)
+    for row, token in enumerate([11, 99, 31, 101, 201]):
+        target_logits[row, token] = 10.0
+    return dict(
+        draft_token_ids=draft_token_ids,
+        num_draft_tokens=torch.tensor([3, 2], dtype=torch.int32, device=device),
+        target_logits=target_logits,
+        bonus_token_ids=torch.tensor([40, 300], dtype=torch.int32, device=device),
+        segment_ids=torch.tensor([0, 0, 0, 1, 1], dtype=torch.int64, device=device),
+        group_indices=torch.tensor([0, 1, 2, 0, 1], dtype=torch.int64, device=device),
+        max_draft_tokens=3,
+        draft_flags=draft_flags,
+    )
+
+
+def test_rejection_sampler_greedy_accepts_grammar_drafts(device):
+    output = RejectionSampler()(**_grammar_case(device))
+    # Request 0: G 10 accepted, M 20 rejected for the target's 99, and the G 30
+    # after it rejected with it. Request 1: both G accepted, then the bonus.
+    expected = torch.tensor(
+        [[10, 99, -1, -1], [100, 200, 300, -1]], dtype=torch.int32, device=device
+    )
+    assert torch.equal(output, expected)
+
+
+def test_rejection_sampler_random_accepts_grammar_drafts(device):
+    case = _grammar_case(device)
+    num_tokens = case["draft_token_ids"].shape[0]
+    output = RejectionSampler()(
+        **case,
+        temperatures=torch.ones((num_tokens, 1), device=device),
+        top_k=torch.zeros((num_tokens, 1), dtype=torch.int32, device=device),
+        top_p=torch.ones((num_tokens, 1), device=device),
+        # u = 1 rejects every MODEL draft the target does not pick.
+        accept_u=torch.ones(num_tokens, device=device),
+        recover_u=torch.full((num_tokens, 1000), 0.5, device=device),
+        do_sampling=True,
+    )
+    assert output[0, 0].item() == 10
+    assert output[0, 2:].tolist() == [-1, -1]
+    assert output[1].tolist() == [100, 200, 300, -1]
+
+
+def _model_and_grammar_case(device):
+    # One request drafts [M 10, G 20, M 30]. The target picks both MODEL drafts
+    # and disagrees with the GRAMMAR draft between them.
+    target_logits = torch.zeros((3, 1000), dtype=torch.float32, device=device)
+    for row, token in enumerate([10, 21, 30]):
+        target_logits[row, token] = 10.0
+    return dict(
+        draft_token_ids=torch.tensor([10, 20, 30], dtype=torch.int32, device=device),
+        num_draft_tokens=torch.tensor([3], dtype=torch.int32, device=device),
+        target_logits=target_logits,
+        bonus_token_ids=torch.tensor([40], dtype=torch.int32, device=device),
+        segment_ids=torch.tensor([0, 0, 0], dtype=torch.int64, device=device),
+        group_indices=torch.tensor([0, 1, 2], dtype=torch.int64, device=device),
+        max_draft_tokens=3,
+        draft_flags=torch.tensor(
+            [DRAFT_FLAG_MODEL, DRAFT_FLAG_GRAMMAR, DRAFT_FLAG_MODEL],
+            dtype=torch.int32,
+            device=device,
+        ),
+    )
+
+
+def test_rejection_sampler_greedy_accepts_model_drafts_beside_grammar(device):
+    output = RejectionSampler()(**_model_and_grammar_case(device))
+    assert output.tolist() == [[10, 20, 30, 40]]
+
+
+def test_rejection_sampler_random_accepts_model_drafts_beside_grammar(device):
+    case = _model_and_grammar_case(device)
+    num_tokens = case["draft_token_ids"].shape[0]
+    output = RejectionSampler()(
+        **case,
+        temperatures=torch.ones((num_tokens, 1), device=device),
+        top_k=torch.zeros((num_tokens, 1), dtype=torch.int32, device=device),
+        top_p=torch.ones((num_tokens, 1), device=device),
+        # The target gives each MODEL draft about 0.96 and the GRAMMAR draft
+        # about 0.00004, so u = 0.5 accepts the MODEL drafts on probability
+        # and the GRAMMAR draft only through its flag.
+        accept_u=torch.full((num_tokens,), 0.5, device=device),
+        recover_u=torch.full((num_tokens, 1000), 0.5, device=device),
+        do_sampling=True,
+    )
+    assert output.tolist() == [[10, 20, 30, 40]]
 
 
 def test_rejection_sampler_greedy_zero_draft_tokens(device):
@@ -1188,6 +1287,44 @@ def test_rejection_sampler_random_draft_probs_shape_mismatch_raises(device, q_sh
             do_sampling=True,
             draft_probs=torch.full(q_shape, 1 / 3, device=device),
         )
+
+
+def test_rejection_sampler_synthetic_random_draft_probs(device):
+    """As upstream: with q, the synthetic schedule still decides acceptance,
+    q only shapes the max(0, p - q) recovery, and the caller is warned once."""
+    sampler = _synthetic_sampler([1.0, 0.0], device)
+    # Both rows: p = [.1, .6, .3], q = [.3, .6, .1], draft token 0.
+    # Row 0: rate 1.0 accepts, though the ratio test would reject
+    # (u * q(0) = .297 > p(0) = .1).
+    # Row 1: rate 0.0 rejects; p - q = [0, 0, .2] recovers token 2, where the
+    # one-hot recovery (p without 0) would give token 1.
+    target_logits = torch.log(torch.tensor([[0.1, 0.6, 0.3]] * 2, device=device))
+    draft_probs = torch.tensor(
+        [[0.3, 0.6, 0.1]] * 2, dtype=torch.float32, device=device
+    )
+    segment_ids, group_indices = _segment_info([2], device)
+    with mock.patch(
+        "vllm_torchtpu.layers.adapter.sample.rejection_sampler.logger"
+    ) as log:
+        output = sampler(
+            draft_token_ids=torch.tensor([0, 0], dtype=torch.int32, device=device),
+            num_draft_tokens=torch.tensor([2], dtype=torch.int32, device=device),
+            target_logits=target_logits,
+            bonus_token_ids=torch.tensor([9], dtype=torch.int32, device=device),
+            segment_ids=segment_ids,
+            group_indices=group_indices,
+            max_draft_tokens=2,
+            temperatures=torch.ones((2, 1), dtype=torch.float32, device=device),
+            top_k=torch.zeros((2, 1), dtype=torch.int32, device=device),
+            top_p=torch.ones((2, 1), dtype=torch.float32, device=device),
+            accept_u=torch.tensor([0.99, 0.0], dtype=torch.float32, device=device),
+            recover_u=torch.full_like(target_logits, 0.5),
+            do_sampling=True,
+            draft_probs=draft_probs,
+        )
+    assert output.tolist() == [[0, 2, -1]]
+    log.warning_once.assert_called_once()
+    assert "Synthetic" in log.warning_once.call_args.args[0]
 
 
 def test_rejection_sampler_greedy_path_ignores_draft_probs(device):

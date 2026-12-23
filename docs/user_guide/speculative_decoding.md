@@ -7,7 +7,7 @@ Speculative decoding accelerates token generation (reducing median TPOT and end-
 | Method | `--speculative-config` `"method"` | Requires Draft Checkpoint? | Best For |
 | :--- | :--- | :--- | :--- |
 | **EAGLE-3** | `"eagle3"` | Yes (`yuhuili/EAGLE3-*`) | High acceptance rates across general chat, coding, and reasoning tasks. |
-| **Multi-Token Prediction (MTP)** | `"mtp"` (or `"qwen3_next_mtp"`) | Built into checkpoint (`Qwen3.5`, `DeepSeek-V3/R1`, `GLM-5`) | Models trained with native MTP heads; zero external draft model management. |
+| **Multi-Token Prediction (MTP)** | `"mtp"` (or `"qwen3_next_mtp"`) | Built into checkpoint (`Qwen3.5`, `Qwen4Exp`, `DeepSeek-V3/R1`, `GLM-5`) | Models trained with native MTP heads; zero external draft model management. |
 | **DFlash** | `"dflash"` | Yes (`z-lab/*-DFlash-*`) | Block-diffusion draft heads proposing up to 16 tokens in a single forward pass (`Qwen3`, `Qwen3.5`). |
 | **DSpark** | `"dspark"` | Yes (`deepseek-ai/dspark_*`, `Inferact/Kimi-K3-DSpark`), or built into the checkpoint (`DeepSeek-V4`) | Semi-autoregressive parallel block drafting (DFlash-style non-causal block forward conditioned on target auxiliary hidden states, followed by a sequential Markov head) (`Qwen3`, `DeepSeek-V4`, `Kimi-K3`); optional adaptive verification. |
 | **N-Gram** | `"ngram"` | No | Prompts with repetitive structure, code edits, citations, or RAG extraction. |
@@ -34,7 +34,7 @@ vllm serve Qwen/Qwen3-32B \
 
 ## 2. Multi-Token Prediction (MTP)
 
-Checkpoints with built-in Multi-Token Prediction heads (such as `Qwen/Qwen3.5-397B-A17B`, `Qwen/Qwen3.5-35B-A3B-FP8`, and `deepseek-ai/DeepSeek-R1`) require only `"method": "mtp"` and `"num_speculative_tokens"`:
+Checkpoints with built-in Multi-Token Prediction heads (such as `Qwen/Qwen3.5-397B-A17B`, `Qwen/Qwen3.5-35B-A3B-FP8`, `Qwen/Qwen3.8-Flash-Next-FP8` (`Qwen4Exp`), and `deepseek-ai/DeepSeek-R1`) require only `"method": "mtp"` and `"num_speculative_tokens"`:
 
 ```bash
 vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
@@ -46,6 +46,12 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
     "num_speculative_tokens": 1
   }'
 ```
+
+For `Qwen4Exp` (`Qwen/Qwen3.8-Flash-Next-FP8`), MTP is opt-in with these current limits:
+
+- Adding the MTP QSA attention caches triggers vLLM's hybrid KV group-size padding at `K=3`, reducing usable KV cache capacity by ~35% compared to `K=0` until cost-based hybrid KV grouping lands.
+- Multi-request QSA verify selects blocks per token and scales roughly linearly with `1 + K` at long context until grouped QSA verify lands.
+- Only single-layer `Qwen4ExpMTP` heads from the target checkpoint are admitted; `Qwen4-MoE` drafts, `--enable-hc-sp` at `TP > 1`, data parallelism, KV transfer, and mismatched draft TP or quantization are rejected at startup.
 
 ---
 
@@ -104,6 +110,64 @@ The startup profile times decode-shaped verify steps at several request counts, 
 - The startup profile runs one context length, `VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN` (default 8192, capped by `--max-model-len`). Without tensor parallelism, the server corrects the profile online by timing back-to-back decode steps; with it, the profile stands as measured.
 - Not supported with LoRA, pipeline parallelism, prefill context parallelism, or `--enforce-eager`.
 - vLLM's acceptance-rate metric counts unverified drafts as rejected; the mean acceptance length stays comparable.
+
+#### Probabilistic drafting
+
+DSpark drafts greedily by default. With `"draft_sample_method": "probabilistic"`, each Markov step of a sampled request draws its draft token at the request's temperature, and the drafter keeps the distribution q it drew from. Verification then accepts a draft with probability min(1, p / q) and resamples a rejected one from max(0, p - q), where p is the target distribution. Requests at temperature 0 still draft and verify greedily. Top-k and top-p apply to the target, not to the draft, so q is the exact proposal.
+
+This command was run on one TPU v7x 2x2x1 host, where it reserved 12.46 GiB per rank (see [HBM reserve](#hbm-reserve)):
+
+```bash
+vllm serve Qwen/Qwen3-4B \
+  --tensor-parallel-size 2 \
+  --max-model-len 10240 \
+  --max-num-seqs 512 \
+  --max-num-batched-tokens 8192 \
+  --gpu-memory-utilization 0.85 \
+  --async-scheduling \
+  --speculative-config '{
+    "method": "dspark",
+    "model": "deepseek-ai/dspark_qwen3_4b_block7",
+    "num_speculative_tokens": 7,
+    "draft_tensor_parallel_size": 2,
+    "draft_sample_method": "probabilistic"
+  }'
+```
+
+Limits:
+
+- It needs a full-vocab drafter. A drafter whose `draft_vocab_size` differs from the target's vocabulary drafts greedily, and the server logs a warning.
+- Under tensor parallelism, the drafter must be sharded like the target (`draft_tensor_parallel_size` equal to `--tensor-parallel-size`). A replicated drafter (`"draft_tensor_parallel_size": 1`) drafts greedily, and the server logs a warning.
+- Adaptive verification turns off, with a warning: the confidence head scores only greedy drafts.
+- A draft chunk with more rows than the HBM reserve counted drafts greedily, and the server warns once. This happens when the KV-cache setup raises the per-step request caps after the reserve was sized. Those drafts still verify exactly, with lower acceptance.
+
+##### HBM reserve
+
+The startup memory profile never drafts, so the server sets HBM aside for probabilistic drafting before it sizes the KV cache, and logs it as `draft_probs_hbm_reserve_gb` in the `Memory statistics` line. With vocabulary V, K = `num_speculative_tokens`, R = `--max-num-seqs` (raised to 8 if lower), B the query block (K tokens for a dense checkpoint, K + 1 for a speculators-format one), `rows` the largest draft bucket's tokens divided by B, and L the longest verify chunk's padded logits length, the reserve holds:
+
+| Term | Shape | dtype |
+|---|---|---|
+| q buffer, kept from precompile on | `[R + rows, K, V]` | float32 |
+| one draft chunk's q, before it is written to the buffer | `[rows, K, V]` | float32 |
+| one draft chunk's uniform noise | `[K, rows, V]` | float32 |
+| the q one verify chunk gathers | `[L, V]` | float32 |
+| one draft chunk's draft logits, held until sampling ends | `[rows * B, V]` | model dtype |
+
+For the command above (`Qwen/Qwen3-4B` with `deepseek-ai/dspark_qwen3_4b_block7`, a dense checkpoint: V = 151,936, K = B = 7, R = 512, bfloat16), assuming the default token buckets (powers of two from 16 up to `--max-num-batched-tokens`) and that every chunk holds up to 512 requests at `--max-model-len 10240`:
+
+- A full chunk drafts 512 × 7 = 3,584 tokens, which pads to the 4,096-token bucket, so rows = 4,096 // 7 = 585.
+- The longest verify chunk samples 512 × (K + 1) = 4,096 positions, so L = 4,096.
+
+| Term | Rows × V × bytes | GiB |
+|---|---|---|
+| q buffer | 7 × (512 + 585) = 7,679 × 151,936 × 4 | 4.35 |
+| one chunk's q | 7 × 585 = 4,095 × 151,936 × 4 | 2.32 |
+| noise | 4,095 × 151,936 × 4 | 2.32 |
+| gathered q | 4,096 × 151,936 × 4 | 2.32 |
+| draft logits | 585 × 7 = 4,095 × 151,936 × 2 | 1.16 |
+| **Total** | | **12.46** |
+
+Every term grows with `--max-num-seqs`. If the reserve does not fit, lower `--max-num-seqs` or draft greedily.
 
 ### DFlash and DSpark with decode context parallelism
 
