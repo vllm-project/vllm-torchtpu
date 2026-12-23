@@ -26,31 +26,62 @@ if TYPE_CHECKING:
 
 
 class TPUQwen3VLConfig(VerifyAndUpdateConfig):
-    """Rejects the configs sequence-parallel prefill does not support.
+    """Rejects the configs the sequence-parallel features do not support.
 
     The platform checks the architecture and the compile sizes.
     """
 
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
-        key = additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY
-        if not additional_config_flags.additional_config_bool(vllm_config, key):
-            return
-        from vllm_torchtpu.platforms.tpu_platform import (
-            validate_tensor_sequence_parallel,
+        flags = additional_config_flags
+        prefill = flags.additional_config_bool(
+            vllm_config, flags.SEQUENCE_PARALLEL_PREFILL_KEY
         )
-
-        validate_tensor_sequence_parallel(vllm_config, key)
-        quantization = vllm_config.model_config.quantization
-        if quantization is not None:
-            # `SequenceParallelLinear` raises too, but after the weights loaded.
-            raise NotImplementedError(
-                f"{key} supports unquantized checkpoints, got "
-                f"quantization={quantization!r}."
+        vision = flags.additional_config_bool(
+            vllm_config, flags.SEQUENCE_PARALLEL_VISION_KEY
+        )
+        if prefill:
+            from vllm_torchtpu.platforms.tpu_platform import (
+                validate_tensor_sequence_parallel,
             )
-        if vllm_config.weight_transfer_config is not None:
+
+            validate_tensor_sequence_parallel(
+                vllm_config, flags.SEQUENCE_PARALLEL_PREFILL_KEY
+            )
+            quantization = vllm_config.model_config.quantization
+            if quantization is not None:
+                # `SequenceParallelLinear` raises too, but after the weights loaded.
+                raise NotImplementedError(
+                    f"{flags.SEQUENCE_PARALLEL_PREFILL_KEY} supports unquantized "
+                    f"checkpoints, got quantization={quantization!r}."
+                )
+        if vision:
+            parallel_config = vllm_config.parallel_config
+            mm_config = vllm_config.model_config.multimodal_config
+            if (
+                parallel_config.tensor_parallel_size <= 1
+                or parallel_config.pipeline_parallel_size > 1
+                or vllm_config.lora_config is not None
+                or (mm_config is not None and mm_config.mm_encoder_tp_mode == "data")
+            ):
+                raise NotImplementedError(
+                    f"{flags.SEQUENCE_PARALLEL_VISION_KEY} needs a TP-sharded "
+                    "vision tower: tensor_parallel_size > 1, no pipeline "
+                    "parallelism, no LoRA and --mm-encoder-tp-mode weights."
+                )
+            # With no image or video allowed, upstream does not build the
+            # tower, and `install` would fail only after the weights loaded.
+            if mm_config is not None and all(
+                mm_config.get_limit_per_prompt(m) == 0 for m in ("image", "video")
+            ):
+                raise ValueError(
+                    f"{flags.SEQUENCE_PARALLEL_VISION_KEY} needs the vision tower, "
+                    "which --language-model-only or --limit-mm-per-prompt 0 for "
+                    "both image and video leaves unbuilt."
+                )
+        if (prefill or vision) and vllm_config.weight_transfer_config is not None:
             # Like the megakernel's packed weights (guard_weight_update).
             raise NotImplementedError(
-                f"{key} replicates weights at load, which a weight update "
-                "would leave stale."
+                "Sequence-parallel prefill and vision replicate weights at "
+                "load, which a weight update would leave stale."
             )

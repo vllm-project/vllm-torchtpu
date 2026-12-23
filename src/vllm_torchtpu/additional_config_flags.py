@@ -36,6 +36,15 @@ SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES = (
     "Cosmos3ForConditionalGeneration",
 )
 
+# The Qwen3-VL vision tower run on each TP rank's rows with every rank's
+# linear shards (models/qwen3_vl/sequence_parallel_vision.py). Off by default:
+# it costs (TP - 1) times each rank's shard of the tower's linears.
+SEQUENCE_PARALLEL_VISION_KEY = "tpu_sequence_parallel_vision"
+SEQUENCE_PARALLEL_VISION_ARCHITECTURES = (
+    *SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES,
+    "Qwen3VLMoeForConditionalGeneration",
+)
+
 # Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
 # with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens. Off
 # by default.
