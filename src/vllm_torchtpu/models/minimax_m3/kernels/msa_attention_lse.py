@@ -725,6 +725,7 @@ def _kernel(
     rows_prefetched=None,
     first_copies: str = "",
     grid_step=None,
+    issue_unroll: int = _START_UNROLL,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -793,7 +794,9 @@ def _kernel(
 
     `grid_step` ``(b, num_steps)``: the grid step and step count, for a
     parent kernel that runs this body once per step of the served call's grid
-    in a loop (`mkb.dcp4_stage`); None reads them from the grid."""
+    in a loop (`mkb.dcp4_stage`); None reads them from the grid.
+
+    `issue_unroll` (with `pair`): `_pair_loop`'s."""
     step_id, num_steps_ = (
         (pl.program_id(0), pl.num_programs(0)) if grid_step is None else grid_step
     )
@@ -2003,6 +2006,13 @@ def _kernel(
         raise ValueError(f"first_copies {first_copies!r}: not '', 'start', 'started'")
     if first_copies and (cached or pair or k16_nopd or k16_nos):
         raise ValueError("first_copies needs streamed pages without a page cache")
+    if issue_unroll != _START_UNROLL and (
+        not pair or cached or issue_unroll != 2 * _START_UNROLL
+    ):
+        raise ValueError(
+            f"issue_unroll {issue_unroll}: pair mode, {_START_UNROLL} or "
+            f"{2 * _START_UNROLL}"
+        )
     if first_copies == "start":
         group(0, mode="start")
         return
@@ -2065,6 +2075,7 @@ def _kernel(
             else (copy_rows, wait_rows, row_page, table_rows[2], row_slots)
         ),
         **({"on_write": on_write} if on_write is not None else {}),
+        **({"issue_unroll": issue_unroll} if issue_unroll != _START_UNROLL else {}),
     )
 
 
@@ -2072,7 +2083,7 @@ def _pair_loop(
     group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
-    group_head, o_ref, rows=None, on_write=None,
+    group_head, o_ref, rows=None, on_write=None, issue_unroll=_START_UNROLL,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them two at a time, both
@@ -2095,7 +2106,10 @@ def _pair_loop(
     same: the same pages into the same slots.
 
     `on_write` (`_kernel`'s): a pair's two tiles' after their one store;
-    the groups run one by one call it from their own `write`."""
+    the groups run one by one call it from their own `write`.
+
+    `issue_unroll` (`_START_UNROLL` or twice it): page copies a group's start
+    loop issues per iteration (the same copies in the same order)."""
     ring = sem_ref.shape[0]
     row_width = buf_ref.shape[-1]
     fp4 = scale_hbm_ref is not None
@@ -2142,12 +2156,19 @@ def _pair_loop(
 
         count = work_count_ref[group_id]
 
-        def start4(i, carry):
-            for j in range(_START_UNROLL):
-                one(_START_UNROLL * i + j, j % 2)
+        def start_n(i, carry):
+            for j in range(issue_unroll):
+                one(issue_unroll * i + j, j % 2)
             return carry
 
-        jax.lax.fori_loop(0, count // _START_UNROLL, start4, 0)
+        jax.lax.fori_loop(0, count // issue_unroll, start_n, 0)
+        if issue_unroll > _START_UNROLL:  # then at most one 4-page block
+            done = count - count % issue_unroll
+
+            @pl.when(count % issue_unroll >= _START_UNROLL)
+            def _block():
+                for j in range(_START_UNROLL):
+                    one(done + j, j % 2)
 
         def start1(g, carry):
             one(g)

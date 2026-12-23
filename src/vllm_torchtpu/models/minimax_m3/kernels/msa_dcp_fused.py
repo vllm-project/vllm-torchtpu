@@ -608,6 +608,7 @@ def _body(
     levers: frozenset = frozenset(),
     pages_per_step: int = msa_dcp._SMALL_BATCH_PAGES_PER_STEP,
     step_widths: tuple[int, ...] = msa_dcp.DECODE_STEP_WIDTHS,
+    issue_unroll: int = 0,  # `msa_attention_lse._pair_loop`'s (0: its default)
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -959,6 +960,7 @@ def _body(
             precision=msa_attention_lse.max_free_levers() | attn_probe | levers,
             table_rows=table_rows,
             pair=pair,
+            **({"issue_unroll": issue_unroll} if issue_unroll else {}),
             **({"row_split": 2, "on_write": attn_write} if early_send else {}),
             **({"on_write": attn_write} if tile_send else {}),
             **({"static_head": True} if static_head else {}),
@@ -1233,6 +1235,8 @@ def fused_attend_and_merge(
     scale_share: int | None = None,
     no_pair: bool = False,
     lean_select: bool = False,
+    table_in_smem: bool = False,
+    issue_unroll: int = 0,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """`no_pair`: the step runs without "pair" (its "pes" becomes "et"), the
     rest of `effective_opt` as is (same values: pair mode only schedules two
@@ -1241,6 +1245,15 @@ def fused_attend_and_merge(
     `lean_select`: `_body`'s (the same values by shorter dependent chains;
     the c32 split layer's and the whole-step program's,
     kernels/experimental/mkb/c32_layer.py and ws_period.py).
+
+    `table_in_smem`: the page table is a scalar (SMEM) operand even with
+    OPT "rows" (no table rows streamed per page group), for a parent that
+    keeps the table in SMEM across many calls (ws_period.py). The same
+    pages: bitwise.
+
+    `issue_unroll` (with OPT "pair"; 0: the default 4, or 8): page copies a
+    page group's issue loop starts per iteration
+    (`msa_attention_lse._pair_loop`). The same copies: bitwise.
 
     `layer` (`kernels.stacked`): `kv_cache` is an ``[L, ...]`` stack read
     at row `layer` in place, and `scale_cache` (or its `SharedScales` view,
@@ -1319,7 +1332,10 @@ def fused_attend_and_merge(
         ring = 4
     table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
     rows_short = table.shape[0] % msa_attention_lse._TABLE_ROW
-    stream_rows = "rows" in opt and not (rows_short and page_table_lib.is_packed(table))
+    stream_rows = (
+        "rows" in opt and not table_in_smem
+        and not (rows_short and page_table_lib.is_packed(table))
+    )
     if stream_rows and rows_short:
         table = jnp.pad(table, (0, msa_attention_lse._TABLE_ROW - rows_short))
     rows_scratch = (
@@ -1513,6 +1529,7 @@ def fused_attend_and_merge(
             **({"parts_build": True} if parts_build else {}),
             rows=stream_rows,
             pair=pair,
+            **({"issue_unroll": issue_unroll} if issue_unroll else {}),
             merge_t="mt" in opt,
             **({"exchange_late": True} if "qx" in opt else {}),
             **({"merge_rank": True} if "rk" in opt else {}),

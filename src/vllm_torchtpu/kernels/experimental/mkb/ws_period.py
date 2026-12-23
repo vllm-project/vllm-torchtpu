@@ -215,6 +215,13 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     zt = jnp.zeros((t,), I32)
     k0 = jnp.zeros((t, 1, d), BF16)
     axis = attn_stage.dcp_partner("x")
+    # TPU_MKB_WS_ATT_TABLE_SMEM ("1" / "+" list of T, default off): the fused attention reads page ids from the whole
+    # page table in SMEM, copied once per call (waited before the first layer's attention), instead of streaming
+    # table-row windows into a ring per page group in every layer (OPT rows). Same pages: same bits.
+    tsmem = _onebar_on(os.environ.get("TPU_MKB_WS_ATT_TABLE_SMEM", "0"), t)
+    # TPU_MKB_WS_ATT_ISSUE8 (same form, default off): the attention's page-group issue loop starts 8 page copies per
+    # iteration, not 4 (msa_dcp_fused issue_unroll). Same copies: same bits.
+    issue8 = _onebar_on(os.environ.get("TPU_MKB_WS_ATT_ISSUE8", "0"), t)
     wps, fps = {}, {}
     for r0 in sorted(set(P.rows0)):
         wps[r0] = msa_write.write_fp4_runs(kv1, idx1, sc1, r0, k0, k0, k0[:, 0], zt, zt, max_runs=plan.max_runs,
@@ -222,8 +229,10 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         fps[r0] = msa_dcp_fused.fused_attend_and_merge(
             plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv1, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
             msa_fp4.with_row0(sc1, r0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
-            interpret=interpret, parts=True, lean_select=True)
+            interpret=interpret, parts=True, lean_select=True, table_in_smem=tsmem, issue_unroll=8 if issue8 else 0)
     fp0 = fps[P.rows0[0]]
+    # scalar operands (rank, zeros, zeros) = plan.fsp, with the table second when it is in SMEM
+    assert fp0.num_sp == 3 + tsmem, (fp0.num_sp, tsmem)
     # The c32 split layer's candidates body (sentinel picks; the scores read in place from VMEM on whole blocks).
     cp = msa_dcp.decode_candidates_parts(nrows, plan.width, block_size=page, topk=topk, init_blocks=0,
                                          local_blocks=1, dcp=g.dcp * lanes,
@@ -354,6 +363,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         ka_scr = [stage.Given(ka_p[i]) if i in ka_p else s_ for i, s_ in enumerate(parts.scratch)]
         jit_s = take(1)[0] if jit_max else None
         snap_v = take(1)[0] if negctl else None
+        tbl_s, tbl_sem = take(2) if tsmem else (None, None)
         hk = WsHookRefs(hk_in, hk_out, take(len(hook.scratch)) if hook is not None else [], me_s) \
             if hook is not None else None
 
@@ -379,6 +389,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             jit_s[0] = jit_s[0] + n
 
         # ---- once per call: step tables (SMEM), staged operands, AR layout table ----
+        tbl_copy = pltpu.make_async_copy(atab, tbl_s, tbl_sem.at[0]) if tsmem else None
+        if tsmem:  # waited before the first layer's attention
+            tbl_copy.start()
         cps = [pltpu.make_async_copy(h, v, ssem.at[i]) for i, (h, v) in
                enumerate(zip([*tabs_h, *staged_h, *tab_h, st_h], [*tabs_v, qkv_v, cs_v, pa_v, fa_v, src_v, cpos_v,
                                                                 lp_v, ll_v, base_v, had_v, res_a, mask_v, *tab_v,
@@ -531,13 +544,16 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 apart.finish(me_s, a2a_out, arecv, asends)
                 # 12. fused DCP attention
                 sc.enter("mk_s12_fused")
+                if tsmem and j == 0:
+                    pl.when(lay == P.base)(tbl_copy.wait)
                 jitter(lay, 2)
                 msa_dcp_fused.BARRIER_SKIP[0] = onebar
                 try:
                     with barrier(msa_dcp_fused, bar.at[2]):
                         fscr = [stage.Given(fkeep[i]) if i in fkeep else s_ for i, s_ in enumerate(fp.scratch)]
-                        stage.run(fp.kern, [qrot_v, a2a_out, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v], [attn_v],
-                                  fscr, lead=tuple(fsp), bufs=fbufs)
+                        fins = [qrot_v, a2a_out, lp_v, ll_v, base_v, *([] if tsmem else [atab]), kv_r, sc_r, had_v]
+                        flead = (fsp[0], tbl_s, *fsp[1:]) if tsmem else tuple(fsp)
+                        stage.run(fp.kern, fins, [attn_v], fscr, lead=flead, bufs=fbufs)
                 finally:
                     msa_dcp_fused.BARRIER_SKIP[0] = False
                 if negctl:  # fingerprint (wrapping int32 sum of the bits) instead of a copy: VMEM at T64
@@ -671,6 +687,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     pre_scr = ([pltpu.VMEM(tuple(stk_of[k].shape[1:]), stk_of[k].dtype) for _, k in KA_PRE]
                + [pltpu.SemaphoreType.DMA((len(KA_PRE),))]) if ka_pre else []
     scratch = staged_scratch + persist + list(fused_bufs) + [pltpu.SemaphoreType.DMA((1,))] + pre_scr + fused_pers + ka_pers + dbg_scr
+    scratch += [pltpu.SMEM(tuple(plan.atable.shape), plan.atable.dtype), pltpu.SemaphoreType.DMA((1,))] if tsmem else []
     scratch += list(hook.scratch) if hook is not None else []
     persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers) + _bytes(fused_pers)
                      + sum(_bytes([stk_of[k][0]]) for _, k in KA_PRE) * bool(ka_pre))
