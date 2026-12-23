@@ -104,7 +104,7 @@ def hbm_presence(
 
 def _group_kinds(kv_cache_config, block_pool, managers):
     """Prefix-cacheable attention/state group ids, or None on block-size mismatch."""
-    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm_torchtpu.core.kv_cache_compat import is_mamba_entry
 
     attn, state = [], []
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
@@ -113,7 +113,7 @@ def _group_kinds(kv_cache_config, block_pool, managers):
             continue
         if managers[gid].block_size != block_pool.hash_block_size:
             return None
-        (state if isinstance(spec, MambaSpec) else attn).append(gid)
+        (state if is_mamba_entry(spec) else attn).append(gid)
     return attn, state
 
 
@@ -144,7 +144,7 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
     req_status = sched._req_status.get(request.request_id)
     if req_status is None:
         return
-    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm_torchtpu.core.kv_cache_compat import is_mamba_entry
 
     configs = sched.config.kv_group_configs
     block = configs[0].tokens_per_chunk
@@ -154,9 +154,7 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
     attn_keys, state_keys = [], []
     for g, gs in zip(configs, req_status.group_states):
         keys = list(gs.offload_keys[:cap])
-        (state_keys if isinstance(g.kv_cache_spec, MambaSpec) else attn_keys).append(
-            keys
-        )
+        (state_keys if is_mamba_entry(g.kv_cache_spec) else attn_keys).append(keys)
     manager = sched._raiden_manager
     cache: dict[object, bool] = {}
 

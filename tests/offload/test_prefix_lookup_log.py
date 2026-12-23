@@ -418,7 +418,7 @@ def test_manager_is_key_resident_matches_lookup_status_rules():
     from tests.offload.test_raiden_store_offload import (
         FakeBlockStatus,
         FakeKVCacheStore,
-        FakeRaidenBlockId,
+        _Entry,
         _key,
         make_global_manager,
         make_manager,
@@ -438,9 +438,7 @@ def test_manager_is_key_resident_matches_lookup_status_rules():
 
     # HOST_AND_HBM -> resident
     for sh in sub_hashes(_key(1), device_block_size_factor=2):
-        store.entries[sh] = FakeRaidenBlockId(
-            raiden_id=object(), host_block_id=1, status=FakeBlockStatus.HOST_AND_HBM
-        )
+        store.entries[sh] = _Entry(status=FakeBlockStatus.HOST_AND_HBM)
     assert local_mgr.is_key_resident(_key(1))
 
     # SHARED_STORAGE -> resident
@@ -455,16 +453,12 @@ def test_manager_is_key_resident_matches_lookup_status_rules():
 
     # HBM-only -> not resident
     for sh in sub_hashes(_key(4), device_block_size_factor=2):
-        store.entries[sh] = FakeRaidenBlockId(
-            raiden_id=object(), device_block_id=5, status=FakeBlockStatus.HBM
-        )
+        store.entries[sh] = _Entry(status=FakeBlockStatus.HBM, device_block_id=5)
     assert not local_mgr.is_key_resident(_key(4))
 
     # Factor-2 partial sub-hash miss -> not resident
     sh0, _sh1 = sub_hashes(_key(5), device_block_size_factor=2)
-    store.entries[sh0] = FakeRaidenBlockId(
-        raiden_id=object(), host_block_id=2, status=FakeBlockStatus.HOST
-    )
+    store.entries[sh0] = _Entry(status=FakeBlockStatus.HOST)
     assert not local_mgr.is_key_resident(_key(5))
 
 
@@ -519,9 +513,10 @@ def test_per_key_probe_survives_gaps_and_zero_pins(monkeypatch):
     assert data["tier_ckpts"] == [6]
     assert data["union_attn"] == 6
     assert data["union_ckpt"] == 6
-    assert all(
-        c.kwargs.get("pin_found") is False for c in store.calls if c.name == "lookup"
-    )
+    lookups = store.calls_named("lookup")
+    assert lookups
+    assert all(c.args[2] is False for c in lookups)
+    assert not store.pinned_hashes()
 
 
 def test_real_scheduler_get_num_new_matched_tokens_logs_prefix_lookup(monkeypatch):
