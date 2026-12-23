@@ -1496,10 +1496,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         llama_4_scaling: torch.Tensor | None = None,
         prefill_group=None,
     ) -> torch.Tensor:
+        kv_lora = None
         if self.kimi_preprocess is not None:
             assert self.fused_qkv_a_proj is not None
             assert self.q_a_layernorm is not None
-            assert self.q_b_proj is not None
             q_c, kv_c_normed, k_pe, output_gate = self.kimi_preprocess(
                 hidden_states,
                 self.fused_qkv_a_proj.weight,
@@ -1508,23 +1508,40 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 self.kv_a_layernorm.weight,
                 prefill_group is not None,
             )
-            q = self.q_b_proj(q_c)[0]
         else:
             q_c, kv_lora, output_gate = self._project_qkv_a(hidden_states)
             if q_c is not None:
                 assert self.q_a_layernorm is not None, (
                     "q_a_layernorm is required when q_lora_rank is not None"
                 )
-                assert self.q_b_proj is not None, (
-                    "q_b_proj is required when q_lora_rank is not None"
-                )
                 q_c = self.q_a_layernorm(q_c)
-                q = self.q_b_proj(q_c)[0]
-            else:
-                assert self.q_proj is not None, (
-                    "q_proj is required when q_lora_rank is None"
+
+        # The indexer goes first: its top-k runs on the SparseCore, and the q
+        # projection and rope below, which it does not wait for, can run on the
+        # TensorCore meanwhile.
+        topk_indices = None
+        if self.is_sparse:
+            if self.indexer is not None and not self.skip_topk:
+                topk_index = self.indexer(
+                    hidden_states, q_c, positions, self.indexer_rope_emb
                 )
-                q = self.q_proj(hidden_states)[0]
+            else:
+                # reuse the indices an earlier layer wrote into the shared buffer.
+                topk_index = self.topk_indices_buffer
+            assert topk_index is not None
+            topk_indices = topk_index[: hidden_states.shape[0]]
+
+        if q_c is not None:
+            assert self.q_b_proj is not None, (
+                "q_b_proj is required when q_lora_rank is not None"
+            )
+            q = self.q_b_proj(q_c)[0]
+        else:
+            assert self.q_proj is not None, (
+                "q_proj is required when q_lora_rank is None"
+            )
+            q = self.q_proj(hidden_states)[0]
+        if kv_lora is not None:
             kv_c_normed, k_pe = self._split_kv_lora(kv_lora)
 
         # `dcp_group_size` is 1 unless query replication is on, in which case
@@ -1544,20 +1561,6 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             # cache dtype, and queries should remain in the activation dtype.
             q_pe = q_pe.to(dtype=q_pe_dtype)
             k_pe = k_pe.to(dtype=k_pe_dtype)
-
-        topk_indices = None
-        if self.is_sparse:
-            if self.indexer is not None and not self.skip_topk:
-                topk_index = self.indexer(
-                    hidden_states, q_c, positions, self.indexer_rope_emb
-                )
-            else:
-                # reuse the indices an earlier layer wrote into the shared buffer.
-                topk_index = self.topk_indices_buffer
-            assert topk_index is not None
-            topk_indices = topk_index[: hidden_states.shape[0]]
-
-            # print(f"top_k_indices.shape: {topk_indices.shape}, topk_indices: {topk_indices[0]}")  # noqa: E501
 
         if llama_4_scaling is not None:
             q_nope *= llama_4_scaling
