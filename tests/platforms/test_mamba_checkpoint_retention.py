@@ -290,6 +290,30 @@ def test_groups_with_different_block_sizes_free_by_block_end(own):
     assert all(queue.index(b) > last_attn_pos for b in pinned_ids)
 
 
+def test_unpinned_hashed_state_blocks_leave_after_attention(own):
+    """A hashed state block still in the table (not yet pinned) frees after
+    every attention block, not ahead of or interleaved with them."""
+    manager = _manager()
+    request = _request("r", PROMPT)
+    _run(manager, request, num_decode=0)
+    state = _state(manager)
+    assert not state._pinned_checkpoints.get("r")
+    hashed_state_ids = {
+        b.block_id
+        for b in state.req_to_blocks["r"]
+        if not b.is_null and b.block_hash is not None
+    }
+    assert hashed_state_ids
+    kv = _attention_ids(manager, "r")
+    assert len(kv) >= 2
+
+    manager.free(request)
+
+    queue = _free_queue_ids(manager)
+    last_attn_pos = max(queue.index(b) for b in kv)
+    assert all(queue.index(b) > last_attn_pos for b in hashed_state_ids)
+
+
 def test_spec_swap_follows_the_feature(monkeypatch):
     align = MambaSpec(
         block_size=B, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"
@@ -338,12 +362,18 @@ def test_free_order_patch_is_inert_when_off(monkeypatch):
     before = [getattr(owner, name) for owner, name in _PATCHED]
     assert mcr.patch_mamba_checkpoint_free_order() is None
     assert [getattr(owner, name) for owner, name in _PATCHED] != before
-    # Without RetainedCheckpointMambaManager, the wrappers delegate to upstream.
+    # Without RetainedCheckpointMambaManager, both wrappers delegate to upstream.
+    monkeypatch.setattr(mcr, "_eviction_order", MagicMock(side_effect=AssertionError))
     manager = make_kv_cache_manager(PLAIN, num_blocks=96)
     assert not mcr._retains(manager.coordinator)
-    request = _request("r", PROMPT)
-    _run(manager, request, num_decode=1)
-    manager.free(request)
+    r1 = _request("r1", PROMPT)
+    _run(manager, r1, num_decode=1)
+    manager.free(r1)
+    r2 = _request("r2", PROMPT + [99])
+    _run(manager, r2, num_decode=1)
+    blocks = manager.coordinator.pop_blocks_for_free("r2")
+    assert blocks
+    manager.block_pool.free_blocks(reversed(blocks))
 
 
 def test_patch_registry_applies_free_order_patch_when_off(monkeypatch):
