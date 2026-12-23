@@ -44,6 +44,7 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.o_projection import (
     fused_reverse_rope_wo_a_projection,
 )
 from vllm_torchtpu.layers.adapter.custom_ops import deepseek_v41 as ops
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_pallas_op_mesh,
@@ -244,7 +245,7 @@ class DeepseekV41Attention(DsV41CacheMixin, upstream.DeepseekV4Attention):
             if mesh is None
             else (
                 f"{_WO_A_PROJ_OP_PREFIX}_d{head_dim}"
-                f"_mesh_{'_'.join(mesh.axis_names)}_{mesh.size}"
+                f"_mesh_{'_'.join(f'{k}{v}' for k, v in mesh.shape.items())}"
             )
         )
         op = _o_proj_op_cache.get(op_name)
@@ -275,7 +276,12 @@ class DeepseekV41Attention(DsV41CacheMixin, upstream.DeepseekV4Attention):
             self.n_local_heads * self.head_dim // self.n_local_groups,
             self.n_local_groups * self.o_lora_rank,
         )
-        if tuple(weight.shape) == transposed:
+        if self.wo_a.__dict__.get(WEIGHT_FLIPPED_ATTR, False):
+            if tuple(weight.shape) != transposed:
+                raise ValueError(
+                    f"{self.prefix}.wo_a: expected weight shape "
+                    f"{list(transposed)}, got {list(weight.shape)}."
+                )
             return
         if tuple(weight.shape) != transposed[::-1]:
             raise ValueError(
@@ -284,6 +290,7 @@ class DeepseekV41Attention(DsV41CacheMixin, upstream.DeepseekV4Attention):
             )
         out = fresh_buffer(weight.data.t())
         self.wo_a.weight = nn.Parameter(out, requires_grad=False)
+        setattr(self.wo_a, WEIGHT_FLIPPED_ATTR, True)
 
     def _assert_o_proj_supported(self) -> None:
         weight = cast(Tensor, self.wo_a.weight)
@@ -432,6 +439,11 @@ class DeepseekV41Attention(DsV41CacheMixin, upstream.DeepseekV4Attention):
                     f"{self.index_source_layers}."
                 )
             self.index_source_layer_id = max(prior_idx_sources)
+            if topk_indices_buffer is None:
+                raise ValueError(
+                    f"{prefix}: compress_ratio={compress_ratio} requires "
+                    "topk_indices_buffer."
+                )
         else:
             self.kv_source_layer_id = None
             self.index_source_layer_id = None
@@ -981,15 +993,28 @@ class DeepseekV41Attention(DsV41CacheMixin, upstream.DeepseekV4Attention):
         comp_cache = active_cache(comp_layer) if comp_layer is not None else None
         comp_meta = layer_meta(comp_prefix) if comp_prefix is not None else None
         comp_block_tables = None if comp_meta is None else block_table(comp_meta).int()
-        if (
-            self.compress_ratio > 0
-            and _cache_has_elements(comp_cache)
-            and isinstance(comp_cache, PagedCacheRows)
-            and comp_meta is not None
-            and comp_block_tables is not None
-            and comp_block_tables.numel() > 0
-            and self.topk_indices_buffer is not None
-        ):
+        use_sparse = False
+        if self.compress_ratio > 0 and _cache_has_elements(comp_cache):
+            if not isinstance(comp_cache, PagedCacheRows):
+                raise TypeError(
+                    f"{self.prefix}: compressed cache must be PagedCacheRows, "
+                    f"got {type(comp_cache).__name__}."
+                )
+            if self.topk_indices_buffer is None:
+                raise ValueError(
+                    f"{self.prefix}: compress_ratio={self.compress_ratio} "
+                    "requires topk_indices_buffer."
+                )
+            use_sparse = (
+                comp_meta is not None
+                and comp_block_tables is not None
+                and comp_block_tables.numel() > 0
+            )
+        if use_sparse:
+            assert isinstance(comp_cache, PagedCacheRows)
+            assert comp_meta is not None
+            assert comp_block_tables is not None
+            assert self.topk_indices_buffer is not None
             # Global MLA layers (e.g., L2..L39): gather top-K compressed NoPE
             # and RoPE keys from the shared source pool via SparseCore.
             topk_indices = self.topk_indices_buffer[:num_tokens]
@@ -1001,8 +1026,9 @@ class DeepseekV41Attention(DsV41CacheMixin, upstream.DeepseekV4Attention):
             )
             kv_ratio = self.compress_ratio
         else:
-            # Pure SWA layers (e.g., L0..L1, DSpark L40..L42): pass -1 top-K
-            # placeholders so the fused kernel skips sparse MLA and runs SWA.
+            # Pure SWA layers (e.g., L0..L1, DSpark L40..L42) or dummy/profile
+            # forwards with an uninitialized empty compressed cache: pass -1
+            # top-K placeholders so the fused kernel skips sparse MLA.
             topk_indices = seq_lens.new_full((num_tokens, _EMPTY_SPARSE_TOPK), -1)
             gathered_nope = topk_indices.new_zeros(
                 (num_tokens, _EMPTY_SPARSE_TOPK, ROW_WORDS)
@@ -1011,6 +1037,10 @@ class DeepseekV41Attention(DsV41CacheMixin, upstream.DeepseekV4Attention):
                 (num_tokens, _EMPTY_SPARSE_ROPE_ROWS, ROW_WORDS)
             )
             kv_ratio = max(1, self.compress_ratio)
+
+        if swa_kv is None:
+            eff_window = 0
+            swa_min_pos = None
 
         attn_res = ops.attention_op.dsv41_sparse_mla_swa_attention(
             q.bfloat16(),

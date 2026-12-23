@@ -56,6 +56,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_torchtpu.layers.adapter.custom_ops import deepseek_v41 as dsv41_ops
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.vllm.deepseek_v41 import (
     ROPE_WORDS,
@@ -857,6 +858,17 @@ def stub_dsv41_ops(
         kv_compress_ratio: int = 1,
         swa_min_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if swa_kv is None:
+            if swa_window != 0 or swa_min_pos is not None:
+                raise ValueError(
+                    "Expected swa_window == 0 and swa_min_pos is None when "
+                    f"swa_kv is None, got swa_window={swa_window}, "
+                    f"swa_min_pos_set={swa_min_pos is not None}."
+                )
+        elif swa_window < 1:
+            raise ValueError(
+                f"Expected swa_window >= 1 when swa_kv is provided, got {swa_window}."
+            )
         trace["sparse_mla_swa_attention"].append(
             {
                 "q": q.clone(),
@@ -969,30 +981,25 @@ def test_should_keep_attention_module_decoupled_from_v4_private_apis_and_two_ban
     source = inspect.getsource(attn_mod)
     tree = ast.parse(source)
     modules: set[str] = set()
-    gather_arg_counts: list[int] = []
     banned_calls: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             modules.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             modules.add(node.module)
-        elif isinstance(node, ast.Call):
-            if (
-                isinstance(node.func, ast.Attribute)
-                and node.func.attr == "dsv41_gather_sparse_fp8_kv"
-            ):
-                gather_arg_counts.append(len(node.args) + len(node.keywords))
-            elif (
+        elif isinstance(node, ast.Call) and (
+            (
                 isinstance(node.func, ast.Name)
                 and node.func.id in ("getattr", "hasattr", "vars")
-            ) or (isinstance(node.func, ast.Attribute) and node.func.attr == "gcd"):
-                banned_calls.append(ast.unparse(node.func))
+            )
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "gcd")
+        ):
+            banned_calls.append(ast.unparse(node.func))
     assert not any(
         "deepseek_v4." in mod or mod.endswith("deepseek_v4") for mod in modules
     )
     assert not any("torch_tpu._internal" in mod for mod in modules)
     assert "SLF001" not in source
-    assert gather_arg_counts == [6]
     assert banned_calls == []
 
 
@@ -1023,6 +1030,51 @@ def test_should_build_self_contained_o_proj_op_and_enforce_weight_guards(
     with pytest.raises(ValueError, match="expected weight shape"):
         layer.process_weights_after_loading(torch.bfloat16)
     layer.wo_a.weight = saved_w
+
+    # Square per-rank wo_a (n_local_groups * o_lora_rank == 8 * head_dim) must
+    # still transpose once on the first call and remain idempotent on the second.
+    vcfg_sq = _make_dsv41_vllm_config(
+        block_size=16,
+        max_model_len=64,
+        num_attention_heads=8,
+        o_groups=1,
+        o_lora_rank=8 * MAIN_HEAD_DIM,
+    )
+    with set_current_vllm_config(vcfg_sq):
+        sq_layer = DeepseekV41Attention(vcfg_sq, "model.layers.0.attn")
+    sq_dim = 8 * MAIN_HEAD_DIM
+    sq_raw = torch.zeros((sq_dim, sq_dim), dtype=torch.float32)
+    sq_raw[0, 1] = 1.0
+    sq_raw[1, 0] = -2.0
+    sq_w = sq_raw.to(torch.float8_e4m3fn)
+    sq_layer.wo_a.weight = nn.Parameter(sq_w.clone(), requires_grad=False)
+    sq_layer.process_weights_after_loading()
+    sq_after_1 = cast(torch.Tensor, sq_layer.wo_a.weight).detach().clone()
+    assert torch.equal(sq_after_1, sq_w.t())
+    assert not torch.equal(sq_after_1, sq_w)
+    sq_layer.process_weights_after_loading(torch.bfloat16)
+    assert torch.equal(cast(torch.Tensor, sq_layer.wo_a.weight), sq_after_1)
+
+    # When wo_a.quant_method (e.g. TPUFp8LinearMethod) has already transposed
+    # wo_a.weight to (k, n) and marked WEIGHT_FLIPPED_ATTR during
+    # finalize_model_weights, DeepseekV41Attention.process_weights_after_loading
+    # must recognize the flag and avoid re-transposing (both rectangular and
+    # square shapes).
+    with set_current_vllm_config(vcfg):
+        pre_flipped = DeepseekV41Attention(vcfg, "model.layers.1.attn")
+    _init_attention_weights(pre_flipped, seed=6, fp8_wo_a=True)
+    pre_w_t = cast(torch.Tensor, pre_flipped.wo_a.weight).detach().t().contiguous()
+    pre_flipped.wo_a.weight = nn.Parameter(pre_w_t.clone(), requires_grad=False)
+    setattr(pre_flipped.wo_a, WEIGHT_FLIPPED_ATTR, True)
+    pre_flipped.process_weights_after_loading(torch.bfloat16)
+    assert torch.equal(cast(torch.Tensor, pre_flipped.wo_a.weight), pre_w_t)
+
+    with set_current_vllm_config(vcfg_sq):
+        sq_pre_flipped = DeepseekV41Attention(vcfg_sq, "model.layers.1.attn")
+    sq_pre_flipped.wo_a.weight = nn.Parameter(sq_w.t().clone(), requires_grad=False)
+    setattr(sq_pre_flipped.wo_a, WEIGHT_FLIPPED_ATTR, True)
+    sq_pre_flipped.process_weights_after_loading(torch.bfloat16)
+    assert torch.equal(cast(torch.Tensor, sq_pre_flipped.wo_a.weight), sq_w.t())
 
     # _assert_o_proj_supported fail-fast guards via public o_proj_op property.
     layer.wo_a.weight = nn.Parameter(saved_w.to(torch.bfloat16), requires_grad=False)
@@ -1303,6 +1355,8 @@ def test_should_reject_invalid_init_and_report_specs_when_configuring_swa_and_at
     ):
         DeepseekV41Attention(vcfg_bad_ratio, "model.layers.0.attn")
 
+    topk_init = torch.full((16, 4), -1, dtype=torch.int32)
+
     vcfg_missing_k = _make_dsv41_vllm_config(
         compress_ratios=[0, 0, 2, 2],
         kv_source_layer_ids=[2],
@@ -1312,7 +1366,7 @@ def test_should_reject_invalid_init_and_report_specs_when_configuring_swa_and_at
         set_current_vllm_config(vcfg_missing_k),
         pytest.raises(NotImplementedError, match="indexer.k_cache"),
     ):
-        DeepseekV41Attention(vcfg_missing_k, "model.layers.3.attn")
+        DeepseekV41Attention(vcfg_missing_k, "model.layers.3.attn", topk_init)
 
     vcfg_empty_kv_src = _make_dsv41_vllm_config(
         compress_ratios=[0, 2],
@@ -1367,7 +1421,7 @@ def test_should_reject_invalid_init_and_report_specs_when_configuring_swa_and_at
         set_current_vllm_config(vcfg_orphan_follower),
         pytest.raises(NotImplementedError, match="Compressed-KV source"),
     ):
-        DeepseekV41Attention(vcfg_orphan_follower, "model.layers.3.attn")
+        DeepseekV41Attention(vcfg_orphan_follower, "model.layers.3.attn", topk_init)
 
     vcfg_dup = _make_dsv41_vllm_config(block_size=16)
     with set_current_vllm_config(vcfg_dup):
@@ -1405,8 +1459,10 @@ def test_should_reject_invalid_init_and_report_specs_when_configuring_swa_and_at
         assert DeepseekV41Attention.get_padded_num_q_heads(NUM_HEADS) == NUM_HEADS
 
     with set_current_vllm_config(vcfg_exact):
-        l2_src = DeepseekV41Attention(vcfg_exact, "model.layers.2.attn")
-        l3_fol = DeepseekV41Attention(vcfg_exact, "model.layers.3.attn")
+        with pytest.raises(ValueError, match="topk_indices_buffer"):
+            DeepseekV41Attention(vcfg_exact, "model.layers.2.attn")
+        l2_src = DeepseekV41Attention(vcfg_exact, "model.layers.2.attn", topk_init)
+        l3_fol = DeepseekV41Attention(vcfg_exact, "model.layers.3.attn", topk_init)
         assert l2_src.rotary_emb.cos_sin_cache.shape[0] == 128
         spec_l2 = l2_src.get_kv_cache_spec(vcfg_exact)
         assert isinstance(spec_l2, MLAAttentionSpec)
@@ -1653,24 +1709,31 @@ def test_should_dispatch_paged_swa_windows_and_mask_nans_across_swa_layouts(
     )
     assert torch.equal(out_paged.view(torch.uint16), out_unbound.view(torch.uint16))
 
-    # Zero-column block table and window_size=0 yield swa_kv=None safely.
+    # Zero-column block table and window_size=0 yield swa_kv=None with
+    # swa_window=0 and swa_min_pos=None (matching sparse_mla kernel admission).
     zero_col_meta = _make_attn_meta(
         block_tables=torch.empty((2, 0), dtype=torch.int32),
         seq_lens=torch.tensor([2, 2], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
     )
     with override_forward_context(
-        _forward_ctx({layer.swa_cache_layer.prefix: zero_col_meta})
+        _forward_ctx({layer.swa_cache_layer.prefix: zero_col_meta}, ctx_kwargs)
     ):
         layer.forward_mqa(q, kv, pos, torch.empty_like(q))
-    assert stub_dsv41_ops["sparse_mla_swa_attention"][-1]["swa_kv"] is None
+    zero_col_call = stub_dsv41_ops["sparse_mla_swa_attention"][-1]
+    assert zero_col_call["swa_kv"] is None
+    assert zero_col_call["swa_window"] == 0
+    assert zero_col_call["swa_min_pos"] is None
 
     layer.window_size = 0
     with override_forward_context(
-        _forward_ctx({layer.swa_cache_layer.prefix: swa_meta})
+        _forward_ctx({layer.swa_cache_layer.prefix: swa_meta}, ctx_kwargs)
     ):
         layer.forward_mqa(q, kv, pos, torch.empty_like(q))
-    assert stub_dsv41_ops["sparse_mla_swa_attention"][-1]["swa_kv"] is None
+    zero_win_call = stub_dsv41_ops["sparse_mla_swa_attention"][-1]
+    assert zero_win_call["swa_kv"] is None
+    assert zero_win_call["swa_window"] == 0
+    assert zero_win_call["swa_min_pos"] is None
 
 
 def test_should_skip_evicted_swa_blocks_and_pad_leading_causal_row(
@@ -1986,7 +2049,19 @@ def test_should_pass_3d_pools_and_preserve_unaligned_sparse_gather_parity(
         ):
             layer2.forward_mqa(q, kv, pos, torch.empty_like(q))
 
-    # Case 4: Unbound kv_cache=None fallback skips sparse gather cleanly.
+    # Case 4: Non-empty non-PagedCacheRows compressed cache must fail fast,
+    # whereas an empty/None cache (dummy/profile run) skips sparse gather.
+    layer20.kv_cache = torch.ones((2, 8, ROW_WORDS), dtype=torch.int32)
+    with (
+        override_forward_context(
+            _forward_ctx(
+                {layer20.swa_cache_layer.prefix: swa_meta, layer20.prefix: meta_unit}
+            )
+        ),
+        pytest.raises(TypeError, match="PagedCacheRows"),
+    ):
+        layer20.forward_mqa(q, kv, pos, torch.empty_like(q))
+
     layer20.kv_cache = cast(Any, None)
     calls_before_none = len(stub_dsv41_ops["gather_sparse_fp8_kv"])
     with override_forward_context(
@@ -1996,10 +2071,12 @@ def test_should_pass_3d_pools_and_preserve_unaligned_sparse_gather_parity(
     ):
         layer20.forward_mqa(q, kv, pos, torch.empty_like(q))
     assert len(stub_dsv41_ops["gather_sparse_fp8_kv"]) == calls_before_none
+    writes_before_none = len(stub_dsv41_ops["write_sub_rows"])
     with override_forward_context(_forward_ctx(None)):
         layer20.write_encoder_global_kv(
             torch.zeros((4, HIDDEN_SIZE), dtype=torch.bfloat16), pos
         )
+    assert len(stub_dsv41_ops["write_sub_rows"]) == writes_before_none
 
 
 def test_should_match_fp32_reference_across_prefill_decode_and_regimes(
@@ -2416,11 +2493,15 @@ def test_should_handle_dspark_non_causal_splicing_and_multi_rank_tp_sp_sharding(
         max_model_len=64,
     )
     with set_current_vllm_config(vcfg_comp_only):
-        comp_only = DeepseekV41Attention(vcfg_comp_only, "model.layers.2.attn")
+        comp_only = DeepseekV41Attention(
+            vcfg_comp_only, "model.layers.2.attn", topk_buf
+        )
     _init_attention_weights(comp_only, seed=64)
     assert comp_only.compressor is not None and comp_only.indexer is None
+    writes_before_comp_only = len(stub_dsv41_ops["write_sub_rows"])
     with override_forward_context(_forward_ctx({})):
         comp_only.write_encoder_global_kv(h_draft, pos_draft)
+    assert len(stub_dsv41_ops["write_sub_rows"]) == writes_before_comp_only
 
     monkeypatch.setattr(attn_mod, "get_tensor_model_parallel_world_size", lambda: 2)
     vcfg_tp2 = _make_dsv41_vllm_config(
@@ -2796,14 +2877,16 @@ def test_tpu_should_match_cpu_reference_on_physical_tpu7x(
 
     def _run_layers(
         positions: torch.Tensor, hidden: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         y0 = l0(positions, hidden)
         y2 = l2(positions, hidden)
+        topk_l2 = topk_tpu.clone()
         _ = l3(positions, hidden)
         _ = l14(positions, hidden)
         _ = l19(positions, hidden)
         y20 = l20(positions, hidden)
-        return y0, y2, y20
+        topk_l20 = topk_tpu.clone()
+        return y0, y2, y20, topk_l2, topk_l20
 
     torch.compiler.reset()
     compiled = torch.compile(_run_layers, backend="tpu", fullgraph=True, dynamic=False)
@@ -2818,7 +2901,7 @@ def test_tpu_should_match_cpu_reference_on_physical_tpu7x(
                 _ = lyr.compressor.kv_rope_op
             if lyr.indexer is not None:
                 _ = lyr.indexer.kv_rope_op
-        y0_tpu, y2_tpu, y20_tpu = compiled(pos_p, h_p)
+        y0_tpu, y2_tpu, y20_tpu, topk_l2_tpu, topk_l20_tpu = compiled(pos_p, h_p)
 
     assert torch.isfinite(y0_tpu.cpu()).all()
     assert torch.isfinite(y2_tpu.cpu()).all()
@@ -2827,48 +2910,83 @@ def test_tpu_should_match_cpu_reference_on_physical_tpu7x(
 
     h_p_cpu = h_p.cpu()
     pos_p_cpu = pos_p.cpu()
-    l0_w = {k: v.cpu() for k, v in l0.state_dict().items()}
-    cos_sin_cpu = l0.rotary_emb.cos_sin_cache.cpu()
-    qr_kv_ref = h_p_cpu.float() @ l0_w["fused_wqa_wkv.weight"].float().T
-    qr_ref = rms_norm(qr_kv_ref[:, :Q_LORA_RANK], l0_w["q_norm.weight"].float(), l0.eps)
-    kv_ref = rms_norm(
-        qr_kv_ref[:, Q_LORA_RANK:], l0_w["kv_norm.weight"].float(), l0.eps
-    )
-    cos_sin_p = cos_sin_cpu[pos_p_cpu.long()]
-    q_rot_ref = _cpu_rope(
-        (qr_ref @ l0_w["wq_b.weight"].float().T)
-        .bfloat16()
-        .view(-1, NUM_HEADS, MAIN_HEAD_DIM),
-        cos_sin_p,
-    )
-    kv_rot_ref = _cpu_rope(kv_ref.bfloat16(), cos_sin_p)
-    mqa_ref = _reference_attention_fp32(
-        q_rot_ref,
-        [kv_rot_ref[:8], kv_rot_ref[8:16]],
-        None,
-        None,
-        l0_w["attn_sink"],
-        [8, 8],
-        [0, 8, 16],
-        sm_scale=l0.scale,
-        window_size=l0.window_size,
-    )
-    z_ref = _cpu_inverse_rope_wo_a(
-        mqa_ref.bfloat16(),
-        cos_sin_p,
-        l0_w["wo_a.weight"],
-        l0_w["wo_a.weight_scale"],
-    )
-    y0_ref = z_ref.float() @ l0_w["wo_b.weight"].float().T
-    y0_got = y0_tpu.cpu().float()
-    y0_cos = torch.nn.functional.cosine_similarity(
-        y0_got.reshape(-1), y0_ref.reshape(-1), dim=0
-    ).item()
-    y0_max_diff = (y0_got - y0_ref).abs().max().item()
-    assert y0_cos > 0.998, f"cos={y0_cos:.6f} max_diff={y0_max_diff:.4f}"
-    assert torch.allclose(y0_got, y0_ref, atol=1.2e-1, rtol=1e-1), (
-        f"max_diff={y0_max_diff:.4f} cos={y0_cos:.6f}"
-    )
+
+    def _assert_tpu_layer_parity(
+        lyr: DeepseekV41Attention,
+        y_tpu: torch.Tensor,
+        topk_cpu: torch.Tensor | None,
+    ) -> None:
+        lyr_w = {k: v.cpu() for k, v in lyr.state_dict().items()}
+        cos_sin_p = lyr.rotary_emb.cos_sin_cache.cpu()[pos_p_cpu.long()]
+        qr_kv_ref = h_p_cpu.float() @ lyr_w["fused_wqa_wkv.weight"].float().T
+        qr_ref = rms_norm(
+            qr_kv_ref[:, :Q_LORA_RANK], lyr_w["q_norm.weight"].float(), lyr.eps
+        )
+        kv_ref = rms_norm(
+            qr_kv_ref[:, Q_LORA_RANK:], lyr_w["kv_norm.weight"].float(), lyr.eps
+        )
+        q_rot_ref = _cpu_rope(
+            (qr_ref @ lyr_w["wq_b.weight"].float().T)
+            .bfloat16()
+            .view(-1, NUM_HEADS, MAIN_HEAD_DIM),
+            cos_sin_p,
+        )
+        kv_rot_ref = _cpu_rope(kv_ref.bfloat16(), cos_sin_p)
+
+        comp_by_seq: list[torch.Tensor] | None = None
+        if lyr.compress_ratio > 0:
+            assert topk_cpu is not None
+            assert int((topk_cpu >= 0).sum().item()) > 0
+            pcr = lyr.paged_cache_rows
+            assert pcr is not None and pcr.rope is not None
+            raw_cpu = pcr.raw.cpu().reshape(-1, ROW_WORDS)
+            rope_cpu = pcr.rope.cpu().reshape(-1, ROPE_WORDS)
+            bt_seq = meta_map_p[lyr.prefix].block_tables.cpu().reshape(2, -1).tolist()
+            comp_by_seq = []
+            for s_idx, s_len in enumerate([8, 8]):
+                n_comp = s_len // lyr.compress_ratio
+                rows_f32: list[torch.Tensor] = []
+                for j in range(n_comp):
+                    bid = bt_seq[s_idx][j // pcr.shape[1]]
+                    slot = bid * pcr.shape[1] + (j % pcr.shape[1])
+                    phys = int(pcr.record_indices(torch.tensor([slot])).item())
+                    rows_f32.append(
+                        _dequantize_packed_fp8_row(raw_cpu[phys], rope_cpu[phys])
+                    )
+                comp_by_seq.append(torch.stack(rows_f32, dim=0))
+
+        mqa_ref = _reference_attention_fp32(
+            q_rot_ref,
+            [kv_rot_ref[:8], kv_rot_ref[8:16]],
+            comp_by_seq,
+            topk_cpu,
+            lyr_w["attn_sink"],
+            [8, 8],
+            [0, 8, 16],
+            sm_scale=lyr.scale,
+            window_size=lyr.window_size,
+            compress_ratio=max(1, lyr.compress_ratio),
+        )
+        z_ref = _cpu_inverse_rope_wo_a(
+            mqa_ref.bfloat16(),
+            cos_sin_p,
+            lyr_w["wo_a.weight"],
+            lyr_w["wo_a.weight_scale"],
+        )
+        y_ref = z_ref.float() @ lyr_w["wo_b.weight"].float().T
+        y_got = y_tpu.cpu().float()
+        y_cos = torch.nn.functional.cosine_similarity(
+            y_got.reshape(-1), y_ref.reshape(-1), dim=0
+        ).item()
+        y_max_diff = (y_got - y_ref).abs().max().item()
+        assert y_cos > 0.998, f"{lyr.prefix}: cos={y_cos:.6f} max_diff={y_max_diff:.4f}"
+        assert torch.allclose(y_got, y_ref, atol=1.2e-1, rtol=1e-1), (
+            f"{lyr.prefix}: max_diff={y_max_diff:.4f} cos={y_cos:.6f}"
+        )
+
+    _assert_tpu_layer_parity(l0, y0_tpu, None)
+    _assert_tpu_layer_parity(l2, y2_tpu, topk_l2_tpu.cpu())
+    _assert_tpu_layer_parity(l20, y20_tpu, topk_l20_tpu.cpu())
 
     for raw_root in runner.kv_cache_raw_tensors:
         assert int(raw_root[0].cpu().abs().max().item()) == 0
