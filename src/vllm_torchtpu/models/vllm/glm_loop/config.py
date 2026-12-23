@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 from transformers import PretrainedConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.glm_loop.layout import (
@@ -330,9 +331,13 @@ class TPUGlmLoopConfig(VerifyAndUpdateConfig):
             raise NotImplementedError(
                 "GLM-5.4 Day-0 Route A on TPU requires pipeline_parallel_size=1."
             )
-        if getattr(parallel_config, "use_sequence_parallel_moe", False):
+        # Upstream vLLM's GPU ParallelConfig.use_sequence_parallel_moe property
+        # transiently returns True for DP>1 + TP>1 + EP before TPU's
+        # _patch_sequence_parallel_moe_admission() disables it. Gate on the TPU
+        # env knob directly.
+        if envs.TPU_MOE_SEQUENCE_PARALLEL:
             raise ValueError(
-                "GLM-5.4 does not support --use-sequence-parallel-moe because "
+                "GLM-5.4 does not support TPU_MOE_SEQUENCE_PARALLEL=1 because "
                 "region boundaries materialize the full residual stream."
             )
         spec = vllm_config.speculative_config
@@ -409,24 +414,28 @@ def _patch_speculative_hf_config_override() -> None:
             quantization_config = getattr(hf_config, "quantization_config", None)
             if quantization_config is not None:
                 qcfg = copy.deepcopy(quantization_config)
-                ignored = (
-                    qcfg.get("ignored_layers")
-                    if isinstance(qcfg, dict)
-                    else getattr(qcfg, "ignored_layers", None)
-                )
-                if isinstance(ignored, list):
+                for excl_key in ("ignored_layers", "modules_to_not_convert"):
+                    entries = (
+                        qcfg.get(excl_key)
+                        if isinstance(qcfg, dict)
+                        else getattr(qcfg, excl_key, None)
+                    )
+                    if not isinstance(entries, list):
+                        continue
                     extra: list[str] = []
-                    for entry in ignored:
+                    for entry in entries:
                         if not isinstance(entry, str):
                             continue
                         norm = entry
                         if norm.startswith("model.language_model."):
                             norm = "model." + norm[len("model.language_model.") :]
+                            if norm not in entries and norm not in extra:
+                                extra.append(norm)
                         if norm.startswith("model.layers."):
                             prefixed = f"mtp.{norm}"
-                            if prefixed not in ignored and prefixed not in extra:
+                            if prefixed not in entries and prefixed not in extra:
                                 extra.append(prefixed)
-                    ignored.extend(extra)
+                    entries.extend(extra)
                 text_config.quantization_config = qcfg
             text_config.model_type = "glm_loop_mtp"
             _strip_text_only_mrope_section(text_config)
