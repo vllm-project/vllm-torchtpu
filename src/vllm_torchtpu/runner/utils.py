@@ -27,7 +27,7 @@ from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
-from vllm_torchtpu import envs, profiler_trace, tpu_info
+from vllm_torchtpu import envs, profiler_trace, rope_in_graph_flag, tpu_info
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
@@ -111,6 +111,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        rope_in_graph_flag.KEY,  # Hashed as a resolved bool in tpu_compiler.
         tpu_multiport_dp.SECTION,
         ray_rendezvous.SECTION,
     }

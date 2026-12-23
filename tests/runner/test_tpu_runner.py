@@ -5547,15 +5547,17 @@ def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(
         is_multimodal_model=False, multimodal_config=None, max_model_len=32
     )
 
-    runner.vllm_config = SimpleNamespace(additional_config={"tpu_rope_in_graph": True})
-    with caplog.at_level(
-        logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
-    ):
-        runner._truncate_rope_caches(model)
-    assert "no position-indexed rope cache" not in caplog.text
+    for additional_config in ({}, {"tpu_rope_in_graph": True}):
+        caplog.clear()
+        runner.vllm_config = SimpleNamespace(additional_config=additional_config)
+        with caplog.at_level(
+            logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
+        ):
+            runner._truncate_rope_caches(model)
+        assert "no position-indexed rope cache" not in caplog.text
 
     caplog.clear()
-    runner.vllm_config = SimpleNamespace(additional_config={})
+    runner.vllm_config = SimpleNamespace(additional_config={"tpu_rope_in_graph": False})
     with caplog.at_level(
         logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
     ):
