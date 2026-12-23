@@ -3757,13 +3757,9 @@ class TPURaidenConnectorWorker:
                 f"interleave_tokens={interleave_tokens}, "
                 f"parallelism={parallelism}"
             )
-        # This rank's declared source map, lowered from the kernel's own
-        # layout package to the byte-span IR: owned interleave slices packed
-        # dense rank-major over this rank's blocks (a prefix of the shared
-        # scheduler BlockTable ids), split at destination page boundaries,
-        # scaled to bytes. The producer-side semantic checks live in this
-        # construction and Raiden's byte-level registration/planning
-        # validation.
+        # Lower this rank's owned interleave slices (packed dense rank-major
+        # over a prefix of the shared scheduler BlockTable ids) to source-page
+        # byte spans; the controller splits at destination page boundaries.
         from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
             lower_fa_spans,
             owned_token_ranges,
