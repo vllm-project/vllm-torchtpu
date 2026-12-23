@@ -125,40 +125,30 @@ def main_kernel_v2(
     # reimplement this using primitive operations to eliminate the bubble entirely.
 
     def col_loop(col_base, gather_ref, out_ref, idx_rem, unpack_col_chunk):
+        # Manual bitwise extraction and packing for packing >= 2 (bfloat16,
+        # int8, int4); 32-bit rows take `dma_out` instead.
+        # bf16: 0xFFFF, int8: 0xFF, int4: 0xF
         col_slice = pl.ds(col_base, unpack_col_chunk)
-        if packing == 1:
-            gather_dt = gather_ref.bitcast(dtype)
-            out_dt = out_ref.bitcast(dtype)
-            out_dt[:, col_slice] = gather_dt[:, col_slice]
-        else:
-            # Manual bitwise extraction and packing for
-            # packing >= 2 (bfloat16, int8, int4)
-            # bf16: 0xFFFF, int8: 0xFF, int4: 0xF
-            mask = (1 << dtype_bits) - 1
-            shift_multiplier = dtype_bits.bit_length() - 1
-            for i in range(num_simd_lanes // packing):
-                packed_row = jnp.zeros((1, unpack_col_chunk), dtype=jnp.int32)
-                for j in range(packing):
-                    k = i * packing + j
-                    dynamic_shift = jnp.left_shift(idx_rem[k], shift_multiplier)
-                    val = jnp.bitwise_right_shift(
-                        gather_ref[pl.ds(k, 1), col_slice], dynamic_shift
-                    )
-                    val = jnp.bitwise_and(val, mask)
-                    pack_shift = j * dtype_bits
-                    packed_row = jnp.bitwise_or(
-                        packed_row, jnp.left_shift(val, pack_shift)
-                    )
-                out_ref[pl.ds(i, 1), col_slice] = packed_row
+        mask = (1 << dtype_bits) - 1
+        shift_multiplier = dtype_bits.bit_length() - 1
+        for i in range(num_simd_lanes // packing):
+            packed_row = jnp.zeros((1, unpack_col_chunk), dtype=jnp.int32)
+            for j in range(packing):
+                k = i * packing + j
+                dynamic_shift = jnp.left_shift(idx_rem[k], shift_multiplier)
+                val = jnp.bitwise_right_shift(
+                    gather_ref[pl.ds(k, 1), col_slice], dynamic_shift
+                )
+                val = jnp.bitwise_and(val, mask)
+                pack_shift = j * dtype_bits
+                packed_row = jnp.bitwise_or(packed_row, jnp.left_shift(val, pack_shift))
+            out_ref[pl.ds(i, 1), col_slice] = packed_row
 
     def inner_pipeline(gather_ref, out_ref, idx_ref, unpack_col_chunk):
         row_slice = pl.ds(pl.program_id(0) * row_subchunk_size, row_subchunk_size)
         subchunk_idxs = idx_ref[row_slice]
-        if packing > 1:
-            # Equivalent to `subchunk_idxs % packing`
-            idx_rem = jnp.bitwise_and(subchunk_idxs, packing - 1)
-        else:
-            idx_rem = jnp.zeros_like(subchunk_idxs)
+        # Equivalent to `subchunk_idxs % packing`
+        idx_rem = jnp.bitwise_and(subchunk_idxs, packing - 1)
 
         col_loop_fn = functools.partial(
             col_loop,
@@ -169,6 +159,21 @@ def main_kernel_v2(
         )
         plsc.parallel_loop(0, num_phys_cols, step=unpack_col_chunk)(col_loop_fn)
 
+    def dma_out(gather_ref, *, b_global):
+        # 32-bit rows need no unpacking: the gathered block goes back to HBM
+        # as it landed, by DMA rather than through vector loads and stores.
+        r = pl.program_id(0)
+        out_row = ((b_global * num_cores + core_index) * num_row_subchunks + r) * (
+            row_subchunk_size
+        )
+        pltpu.sync_copy(
+            gather_ref,
+            out_hbm_i32.at[
+                pl.ds(out_row, row_subchunk_size),
+                pl.ds(pl.program_id(1) * num_phys_cols, num_phys_cols),
+            ],
+        )
+
     def outer_pipeline(idx_ref):
         b = pl.program_id(0)
         b_global = b + block_start
@@ -176,21 +181,29 @@ def main_kernel_v2(
         unpack_col_chunk = 128
         assert num_phys_cols % unpack_col_chunk == 0
         shift_amount = packing.bit_length() - 1
+        gather_spec = pl.BlockSpec(
+            (pl.Indirect(row_subchunk_size), num_phys_cols),
+            lambda r, col_id: (
+                jnp.bitwise_right_shift(
+                    idx_ref[pl.ds(r * row_subchunk_size, row_subchunk_size)],
+                    shift_amount,
+                ),
+                col_id,
+            ),
+        )
+        if packing == 1:
+            pltpu.emit_pipeline(
+                functools.partial(dma_out, b_global=b_global),
+                grid=(num_row_subchunks, num_cols),
+                in_specs=gather_spec,
+            )(in_hbm_i32)
+            return
         pltpu.emit_pipeline(
             functools.partial(
                 inner_pipeline, idx_ref=idx_ref, unpack_col_chunk=unpack_col_chunk
             ),
             grid=(num_row_subchunks, num_cols),
-            in_specs=pl.BlockSpec(
-                (pl.Indirect(row_subchunk_size), num_phys_cols),
-                lambda r, col_id: (
-                    jnp.bitwise_right_shift(
-                        idx_ref[pl.ds(r * row_subchunk_size, row_subchunk_size)],
-                        shift_amount,
-                    ),
-                    col_id,
-                ),
-            ),
+            in_specs=gather_spec,
             out_specs=pl.BlockSpec(
                 (row_subchunk_size // packing, num_phys_cols),
                 lambda r, col_id: (
