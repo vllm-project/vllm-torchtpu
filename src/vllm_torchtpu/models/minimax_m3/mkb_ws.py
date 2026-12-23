@@ -42,6 +42,17 @@ def ws_args(moe: str) -> tuple:
     return WS_ARGS_EP if moe == "ep" else WS_ARGS
 
 
+# TPU_MINIMAX_M3_MK_WS_PRESHAPE: the per-row vector stacks ws_body widens to f32 [R, 1, N] (`r3`), built once at arm
+# time. Each is a relayout ([R, N] T(8,128) -> [R, 1, N] T(1,128)) the program otherwise runs on every step, and
+# [R, 1, N] f32 is the device's default layout for that shape, so the program takes these as they are.
+PRESHAPED: dict[str, torch.Tensor] = {}
+
+
+def _preshape(t: torch.Tensor) -> torch.Tensor:
+    """`r3` of ws_body on the host: [R, N] (any float dtype) -> f32 [R, 1, N], same values."""
+    return t.reshape(t.shape[0], 1, -1).to(torch.float32).contiguous()
+
+
 @dataclasses.dataclass(frozen=True)
 class WsCfg:
     t: int
@@ -181,6 +192,13 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
                   ep=ep_geo + ((EP_SLOTS.get(t, 3),) if ep_geo else ()))
         plan.ws_ops[t] = build_ws_op(plan.mesh, c, f"pallas::minimax_m3_mkb_ws_t{t}")
     plan.ws_cfg = {"first": first, "layers": nl, "aux": aux, "moe": moe_kind}
+    PRESHAPED.clear()
+    if envs.TPU_MINIMAX_M3_MK_WS_PRESHAPE:
+        S = mkb_layout._STACKS
+        (n_key,) = nkeys
+        PRESHAPED.update(o_s=_preshape(S["oproj_s"]), norms=_preshape(norm_hoist._STACKS[n_key]),
+                         bias=_preshape(S["ep_bias"]), s1=_preshape(S["sh_gu_s"]), s2=_preshape(S["sh_dn_s"]),
+                         sq=_preshape(S["qkv_s"]))
     plan.ws_pad_ops = build_pad_ops(plan.mesh, plan.axis, sorted(set(mb.ws_pad_map().values())))
     logger.warning("[mkb] MODE=ws: layers %d..%d in one program per T %s (aux after %s, AR %s, offs %s)", first,
                    first + nl - 1, sorted(plan.ws_ops), aux, ar_map, offs)
@@ -360,10 +378,12 @@ def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.
     else:
         experts = list(mkb_layout.tp_operands(routed0))
     p = step["p"]
+    pre = PRESHAPED.get
     return [*[p[nm] for nm in mb.C32_PLAN_OUT], qkv0, res0, md.seq_lens, md.block_tables, md.query_start_loc,
             attn.kv_cache.kv_cache, attn.index_cache.kv_cache, attn.scale_cache.kv_cache, norm_hoist._STACKS[qk_key],
-            S["oproj_w"], S["oproj_s"], norm_hoist._STACKS[n_key], S["ep_bias"], S["sh_gu_s"], S["sh_dn_s"],
-            S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], *experts, S["qkv_w"], S["qkv_s"]]
+            S["oproj_w"], pre("o_s", S["oproj_s"]), pre("norms", norm_hoist._STACKS[n_key]),
+            pre("bias", S["ep_bias"]), pre("s1", S["sh_gu_s"]), pre("s2", S["sh_dn_s"]), S["ep_gate"], S["sh_gu_w"],
+            S["sh_dn_w"], *experts, S["qkv_w"], pre("sq", S["qkv_s"])]
 
 
 def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, residual: torch.Tensor,

@@ -497,6 +497,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_WS_BUCKETS: str = "32,64,96"
     TPU_MINIMAX_M3_MK_WS_PAD: str = ""
     TPU_MINIMAX_M3_MK_WS_AUX_COPY: bool = False
+    TPU_MINIMAX_M3_MK_WS_PRESHAPE: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
     TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
@@ -4213,6 +4214,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fused post-backbone one) would first materialize in a separate program.
     "TPU_MINIMAX_M3_MK_WS_AUX_COPY": env_bool(
         "TPU_MINIMAX_M3_MK_WS_AUX_COPY", default=False
+    ),
+    # MODE=ws: build the f32 [R, 1, N] copies of the program's per-row scale /
+    # norm / bias stacks once at load (mkb_ws.PRESHAPED) instead of widening
+    # and relayouting them inside every step's program.
+    "TPU_MINIMAX_M3_MK_WS_PRESHAPE": env_bool(
+        "TPU_MINIMAX_M3_MK_WS_PRESHAPE", default=False
     ),
 }
 
