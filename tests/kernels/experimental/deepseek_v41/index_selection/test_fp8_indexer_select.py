@@ -96,16 +96,6 @@ def _select(rng, counts, padding, short):
     return selected, (q, pool, weights, lengths, jnp.asarray(table), offsets, layout)
 
 
-# TODO: Remove xfail once fused_score_topk.py fixes the SparseCore VMEM->HBM
-# push-stream wait race (_ScKernel.wait_prev_out/fill_iota) for width=16384,
-# publish=0, skip_short_rows=True (corrupts cols 96:112).
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "fused_score_topk.py SparseCore VMEM->HBM push-stream wait race at "
-        "width=16384, publish=0, skip_short_rows=True"
-    ),
-)
 @pytest.mark.parametrize("short", [False, True], ids=["long", "short_batch"])
 def test_ragged_requests_select_top_scores(short):
     """Requests that are not whole six-query groups, then padding rows."""
