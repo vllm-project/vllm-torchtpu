@@ -455,7 +455,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                     def row(i, carry):
                         sc_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
                         return carry
-                    lax.fori_loop(0, nrows, row, 0)
+                    lax.fori_loop(0, nrows, row, 0, unroll=c32_layer.ROW_GATHER_UNROLL)
                     if SCORES_SCOPED:  # 8. candidates inside the region: the gathered scores live only here
                         sc.enter("mk_s08_candidates")
                         stage.run(cp["kern"], [cpos_v, sc_v], [cand_v], cp["scratch"], lead=(vrank_s,))
