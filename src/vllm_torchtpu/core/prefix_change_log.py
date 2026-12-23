@@ -49,6 +49,8 @@ from bisect import bisect_right
 from operator import itemgetter
 from typing import Literal
 
+from vllm.v1.core.kv_cache_utils import get_block_hash
+
 LOG = "_tpu_prefix_change_log"
 BASE = "_tpu_prefix_change_log_base"
 EPOCH = "_tpu_prefix_cache_epoch"
@@ -57,17 +59,15 @@ _MARK = "_tpu_prefix_change_log_patch"
 _EPOCH_MARK = "_tpu_prefix_cache_epoch_patch"
 
 
-def _log_block_keys(d, log, epoch, block, extra_key=None) -> None:
+def _log_block_keys(pool, log, epoch, block, extra_key=None) -> None:
     if extra_key is not None:
-        log.append((epoch, extra_key[:-4]))
+        log.append((epoch, get_block_hash(extra_key)))
     key = block.block_hash
     if key is not None and key is not extra_key:
-        log.append((epoch, key[:-4]))
-    by_block = d.get("cached_block_hashes_by_block")
-    if by_block:
-        for key in by_block.get(block.block_id, ()):
-            if key is not extra_key:
-                log.append((epoch, key[:-4]))
+        log.append((epoch, get_block_hash(key)))
+    for key in pool.cached_block_hashes_by_block.get(block.block_id, ()):
+        if key is not extra_key:
+            log.append((epoch, get_block_hash(key)))
 
 
 def log_unwritten_clear(pool) -> None:
@@ -81,7 +81,7 @@ def log_unwritten_clear(pool) -> None:
     epoch = d.get(EPOCH, 0) + 1
     blocks = pool.blocks
     for block_id in unwritten:
-        _log_block_keys(d, log, epoch, blocks[block_id])
+        _log_block_keys(pool, log, epoch, blocks[block_id])
 
 
 def _bump_epoch(d) -> None:
@@ -207,7 +207,7 @@ def install() -> Literal[False] | None:
         d = self.__dict__
         log = d.get(LOG)
         if log is not None:
-            _log_block_keys(d, log, d.get(EPOCH, 0), block, block_hash_with_group_id)
+            _log_block_keys(self, log, d.get(EPOCH, 0), block, block_hash_with_group_id)
 
     @functools.wraps(inner_remove)
     def _remove_cached_block_hashes(self, *args, **kwargs):
@@ -218,7 +218,7 @@ def install() -> Literal[False] | None:
             if log is not None:
                 epoch = d.get(EPOCH, 0)
                 for key in evicted:
-                    log.append((epoch, key[:-4]))
+                    log.append((epoch, get_block_hash(key)))
         return evicted
 
     @functools.wraps(inner_reset)
