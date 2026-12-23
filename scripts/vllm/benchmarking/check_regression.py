@@ -410,15 +410,28 @@ def load_eval_results(results_dir: Path) -> dict[str, dict]:
             continue
         slot = {}
         for k in ACC_KEYS:
-            if not isinstance(metrics.get(k), (int, float)):
+            raw_val = metrics.get(k)
+            val = baseline_policy.finite_number(raw_val)
+            if val is None:
+                if isinstance(raw_val, float) and not math.isfinite(raw_val):
+                    raise ValueError(
+                        f"non-finite accuracy metric: {task} {k} is not finite"
+                    )
                 continue
-            slot[k] = float(metrics[k])
+            slot[k] = val
             # Only pair a stderr with an accuracy value we actually recorded;
             # an orphan stderr would otherwise make the task look present but
             # metric-less, turning a missing-result FAIL into a silent SKIP.
             err_k = stderr_key(k)
-            if isinstance(metrics.get(err_k), (int, float)):
-                slot[err_k] = float(metrics[err_k])
+            raw_err = metrics.get(err_k)
+            err_val = baseline_policy.finite_number(raw_err)
+            if err_val is None:
+                if isinstance(raw_err, float) and not math.isfinite(raw_err):
+                    raise ValueError(
+                        f"non-finite accuracy stderr: {task} {err_k} is not finite"
+                    )
+            else:
+                slot[err_k] = err_val
         if slot:
             out[task] = slot
     return out
@@ -443,10 +456,7 @@ def primary_stderr(entry: dict, metric_name: str | None = None) -> float | None:
             return None
         metric_name = m.name
     key = stderr_key(metric_name)
-    val = entry.get(key)
-    if isinstance(val, (int, float)):
-        return float(val)
-    return None
+    return baseline_policy.finite_number(entry.get(key))
 
 
 def delta_stderr(
@@ -950,7 +960,18 @@ def evaluate_eval_manifest(
         golden_file: Path | None = None
         golden_sha: str | None = None
         if check.golden is not None:
-            golden_file = (contract.repo_root / check.golden).resolve()
+            try:
+                golden_file = validate_evals.resolve_golden_path(
+                    contract, manifest, check.golden
+                )
+            except ValueError as exc:
+                return _build_error_gate_result(
+                    eval_id=manifest.eval_id,
+                    engine=manifest.engine,
+                    accelerator=detected_accelerator,
+                    message=str(exc),
+                    schemas_dir=contract.schemas_dir,
+                )
             if golden_file.is_file():
                 golden_sha = validate_evals.git_blob_sha1(golden_file)
 
@@ -971,23 +992,43 @@ def evaluate_eval_manifest(
             )
             continue
 
-        if (
-            load_spec.runner == "bench_serve"
-            and config_data is not None
-            and load_spec.params
-        ):
-            mismatches = _validate_bench_serve_params(load_spec.params, config_data)
-            if mismatches:
+        if load_spec.runner not in validate_evals.SUPPORTED_FLOW_RUNNERS:
+            return _build_error_gate_result(
+                eval_id=manifest.eval_id,
+                engine=manifest.engine,
+                accelerator=detected_accelerator,
+                message=(
+                    f"unsupported active runner {load_spec.runner!r} for check "
+                    f"{check.load!r}"
+                ),
+                schemas_dir=contract.schemas_dir,
+            )
+
+        if load_spec.runner == "bench_serve":
+            if config_data is None:
                 return _build_error_gate_result(
                     eval_id=manifest.eval_id,
                     engine=manifest.engine,
                     accelerator=detected_accelerator,
                     message=(
-                        f"load params mismatch config.json for {check.load!r}: "
-                        + "; ".join(mismatches)
+                        f"config.json not found in results directory for active "
+                        f"bench_serve check {check.load!r}"
                     ),
                     schemas_dir=contract.schemas_dir,
                 )
+            if load_spec.params:
+                mismatches = _validate_bench_serve_params(load_spec.params, config_data)
+                if mismatches:
+                    return _build_error_gate_result(
+                        eval_id=manifest.eval_id,
+                        engine=manifest.engine,
+                        accelerator=detected_accelerator,
+                        message=(
+                            f"load params mismatch config.json for {check.load!r}: "
+                            + "; ".join(mismatches)
+                        ),
+                        schemas_dir=contract.schemas_dir,
+                    )
 
         if load_spec.runner == "lm_eval" and load_spec.params:
             lm_mismatches = _validate_lm_eval_params(
@@ -1022,9 +1063,40 @@ def evaluate_eval_manifest(
             )
             continue
 
-        baseline = baseline_policy.gated_entries(
-            baseline_policy.load_json_object(golden_file, label="golden")
-        )
+        golden_data = baseline_policy.load_json_object(golden_file, label="golden")
+        try:
+            validate_evals.validate_golden_meta(
+                golden_data,
+                label=check.golden or golden_file.name,
+                manifest=manifest,
+                load_spec=load_spec,
+            )
+        except validate_evals.StaleGoldenParamsError as exc:
+            check_entries.append(
+                {
+                    "load": check.load,
+                    "kind": load_spec.kind,
+                    "runner": load_spec.runner,
+                    "gate": check.gate,
+                    "status": "MISSING_GOLDEN",
+                    "golden_path": check.golden,
+                    "golden_blob_sha": golden_sha,
+                    "tolerance": tolerance,
+                    "message": str(exc),
+                    "metrics": [],
+                }
+            )
+            continue
+        except ValueError as exc:
+            return _build_error_gate_result(
+                eval_id=manifest.eval_id,
+                engine=manifest.engine,
+                accelerator=detected_accelerator,
+                message=str(exc),
+                schemas_dir=contract.schemas_dir,
+            )
+
+        baseline = baseline_policy.gated_entries(golden_data)
 
         if load_spec.kind == "accuracy":
             if eval_results_cache is None:

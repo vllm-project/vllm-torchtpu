@@ -17,6 +17,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 PORT="${PORT:-8000}"
 HOST=""
@@ -162,6 +163,71 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Under --eval only, determine any known results directory (explicit
+# --results-dir or the validated default results directory) and clear stale
+# gate_result.json immediately so early validation errors never leave an
+# earlier PASS behind. Legacy --config runs are untouched.
+EARLY_EVAL_RESULTS_DIR=""
+if [ -n "$EVAL_MANIFEST_CLI" ]; then
+    if [ -n "$RESULTS_DIR" ]; then
+        EARLY_EVAL_RESULTS_DIR="$RESULTS_DIR"
+    else
+        _early_engine=$(python3 - "$SCRIPT_DIR" "$EVAL_MANIFEST_CLI" <<'EOF' 2>/dev/null || true
+import pathlib, re, sys
+sys.path.insert(0, sys.argv[1])
+import validate_evals
+
+ref = sys.argv[2]
+contract = validate_evals.load_contract()
+name = None
+try:
+    path = validate_evals.resolve_eval_path(ref, contract)
+    data = validate_evals.load_yaml_mapping(path)
+    eng = data.get("engine")
+    if isinstance(eng, str) and validate_evals.SAFE_ID_RE.match(eng):
+        name = eng
+except Exception:
+    pass
+if name is None:
+    stem = pathlib.Path(ref).name
+    if stem.endswith(".yaml"):
+        stem = stem[:-5]
+    if validate_evals.SAFE_ID_RE.match(stem) and "/" not in ref and ".." not in pathlib.Path(ref).parts:
+        name = stem
+if name:
+    print(name)
+EOF
+        )
+        if [ -n "$_early_engine" ]; then
+            if [ -n "${ARTIFACTS_DIR:-}" ]; then
+                EARLY_EVAL_RESULTS_DIR="$ARTIFACTS_DIR/$_early_engine"
+            else
+                EARLY_EVAL_RESULTS_DIR="/tmp/perf_eval_$_early_engine"
+            fi
+        fi
+    fi
+    if [ -n "$EARLY_EVAL_RESULTS_DIR" ]; then
+        rm -f "$EARLY_EVAL_RESULTS_DIR/gate_result.json"
+    fi
+fi
+
+write_early_eval_error() {
+    local msg="$1"
+    local target_dir=""
+    if [ -n "$RESULTS_DIR" ]; then
+        target_dir="$RESULTS_DIR"
+    elif [ -n "$EARLY_EVAL_RESULTS_DIR" ] && [ -d "$EARLY_EVAL_RESULTS_DIR" ]; then
+        target_dir="$EARLY_EVAL_RESULTS_DIR"
+    fi
+    if [ -n "$EVAL_MANIFEST_CLI" ] && [ -n "$target_dir" ]; then
+        rm -f "$target_dir/gate_result.json"
+        python3 "$SCRIPT_DIR/check_regression.py" \
+            --eval "$EVAL_MANIFEST_CLI" \
+            --write-error-json "$target_dir/gate_result.json" \
+            --error-message "$msg" 2>/dev/null || true
+    fi
+}
+
 # BASE_URL is the one API root every client below is given. --base-url keeps
 # its scheme and any path prefix, since a gateway may serve the API over https
 # or under a path; only a trailing slash or /v1 on the path is dropped, because
@@ -169,10 +235,12 @@ done
 if [ "$BASE_URL_CLI_SET" = "1" ]; then
     if [ -z "$BASE_URL_CLI" ]; then
         echo "ERROR: --base-url cannot be empty"
+        write_early_eval_error "--base-url cannot be empty"
         exit 1
     fi
     if [ "$HOST_PORT_CLI" = "1" ]; then
         echo "ERROR: --base-url cannot be combined with --host or --port"
+        write_early_eval_error "--base-url cannot be combined with --host or --port"
         exit 1
     fi
     BASE_URL=$(python3 "$SCRIPT_DIR/endpoint_url.py" normalize "$BASE_URL_CLI")
@@ -186,37 +254,23 @@ fi
 
 if [ "$SERVED_MODEL_NAME_CLI_SET" = "1" ] && [ -z "$SERVED_MODEL_NAME_CLI" ]; then
     echo "ERROR: --served-model-name cannot be empty"
+    write_early_eval_error "--served-model-name cannot be empty"
     exit 1
 fi
 
 if [ "$EVAL_SUITES_CLI_SET" = "1" ] && [ -z "${EVAL_SUITES_CLI// /}" ]; then
     echo "ERROR: --eval-suites cannot be empty (use 'none' to run no accuracy suites)"
+    write_early_eval_error "--eval-suites cannot be empty"
     exit 1
 fi
 
 if [ "$PERF_SUITES_CLI_SET" = "1" ] && [ -z "${PERF_SUITES_CLI// /}" ]; then
     echo "ERROR: --perf-suites cannot be empty (use 'none' to run no performance suites)"
+    write_early_eval_error "--perf-suites cannot be empty"
     exit 1
 fi
 
-write_early_eval_error() {
-    local msg="$1"
-    if [ -n "$RESULTS_DIR" ]; then
-        rm -f "$RESULTS_DIR/gate_result.json"
-        python3 "$SCRIPT_DIR/check_regression.py" \
-            --eval "$EVAL_MANIFEST_CLI" \
-            --write-error-json "$RESULTS_DIR/gate_result.json" \
-            --error-message "$msg" 2>/dev/null || true
-    fi
-}
-
 if [ -n "$EVAL_MANIFEST_CLI" ]; then
-    # Delete any stale gate_result.json immediately when --results-dir is given
-    # so invalid flags, broken manifests, or missing engines never leave an
-    # earlier PASS behind.
-    if [ -n "$RESULTS_DIR" ]; then
-        rm -f "$RESULTS_DIR/gate_result.json"
-    fi
     if [ -n "$CONFIG_NAME" ]; then
         echo "ERROR: --eval cannot be combined with --config"
         write_early_eval_error "--eval cannot be combined with --config"
@@ -272,6 +326,9 @@ print("EVAL_LOAD_PARAMS_JSON=" + shlex.quote(json.dumps(data.get("load_params") 
     EVAL_SUITES_CLI_SET=1
     PERF_SUITES_CLI="$EVAL_RESOLVED_PERF_SUITES"
     PERF_SUITES_CLI_SET=1
+    # Prevent ambient caller environment variables from hijacking the declared
+    # benchmark protocol. Assignments inside legacy configs/<id>.sh still apply.
+    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE EXTRA_BENCH_ARGS BENCHMARK_EXTRA_BODY
 fi
 
 if [ -z "$CONFIG_NAME" ]; then
@@ -336,6 +393,9 @@ on_flow_exit() {
             err_args+=(--accelerator "$DETECTED_CHIP")
         fi
         python3 "$SCRIPT_DIR/check_regression.py" "${err_args[@]}" || true
+        if [ "$exit_status" -ne 130 ] && [ "$exit_status" -ne 143 ]; then
+            exit 2
+        fi
     fi
 }
 
@@ -696,7 +756,11 @@ eval "$_config_vars"
 if [ -n "$EVAL_MANIFEST_FILE" ]; then
     _js_task_cfg=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("json_schema", {}).get("task_config", ""))' "$EVAL_LOAD_PARAMS_JSON")
     if [ -n "$_js_task_cfg" ]; then
-        JSON_SCHEMA_TASK_CONFIG="$_js_task_cfg"
+        if [ -f "$_js_task_cfg" ]; then
+            JSON_SCHEMA_TASK_CONFIG="$_js_task_cfg"
+        else
+            JSON_SCHEMA_TASK_CONFIG="$REPO_DIR/$_js_task_cfg"
+        fi
     fi
 fi
 
@@ -1033,6 +1097,7 @@ if [ -n "$EVAL_MANIFEST_FILE" ]; then
             ERR_GATE_ARGS+=(--accelerator "$DETECTED_CHIP")
         fi
         python3 "$SCRIPT_DIR/check_regression.py" "${ERR_GATE_ARGS[@]}" || true
+        fail=2
     else
         GATE_ARGS=(
             --eval "$EVAL_MANIFEST_FILE"

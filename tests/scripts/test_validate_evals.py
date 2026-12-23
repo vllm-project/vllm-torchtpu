@@ -149,6 +149,9 @@ def _make_mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
 
 def _write_passing_results(results_dir: pathlib.Path) -> None:
     results_dir.mkdir(parents=True, exist_ok=True)
+    (results_dir / "config.json").write_text(
+        json.dumps({"isl_osl_configs": "1024:1024", "concurrency_options": "64"})
+    )
     (results_dir / "results_mmlu_pro.json").write_text(
         json.dumps(
             {
@@ -597,6 +600,9 @@ def test_check_regression_eval_manifest_missing_result_and_missing_golden(tmp_pa
     bench = repo / "scripts" / "vllm" / "benchmarking"
     empty_results = tmp_path / "empty_results"
     empty_results.mkdir()
+    (empty_results / "config.json").write_text(
+        json.dumps({"isl_osl_configs": "1024:1024", "concurrency_options": "64"})
+    )
 
     # Delete the perf golden file to test MISSING_GOLDEN alongside MISSING_RESULT.
     (bench / "baselines" / "perf" / "v7x" / "demo-model.baseline.json").unlink()
@@ -791,9 +797,16 @@ def test_check_regression_eval_fails_on_zero_compared_metrics_and_missing_perf_m
     results_dir = tmp_path / "results"
     _write_passing_results(results_dir)
 
-    # 1. Empty accuracy golden (only _meta) -> FAIL, never PASS.
+    # 1. Empty accuracy golden (only valid _meta) -> FAIL, never PASS.
+    valid_meta = {
+        "schema_version": 1,
+        "engine": "demo-model",
+        "load": "mmlu_pro",
+        "accelerator": "v7x",
+        "params": {"task": "mmlu_pro", "limit": 100},
+    }
     eval_golden = bench / "baselines" / "eval" / "demo-model.mmlu_pro.baseline.json"
-    eval_golden.write_text(json.dumps({"_meta": {"schema_version": 1}}))
+    eval_golden.write_text(json.dumps({"_meta": valid_meta}))
     payload = check_regression.evaluate_eval_manifest(
         "demo-model", results_dir, repo_root=repo, accelerator="v7x"
     )
@@ -802,7 +815,9 @@ def test_check_regression_eval_fails_on_zero_compared_metrics_and_missing_perf_m
     assert payload["checks"][0]["message"] == "no gated metrics were compared"
 
     # 2. Unknown accuracy metric key -> FAIL, never PASS.
-    eval_golden.write_text(json.dumps({"mmlu_pro": {"unknown_metric,none": 0.76}}))
+    eval_golden.write_text(
+        json.dumps({"_meta": valid_meta, "mmlu_pro": {"unknown_metric,none": 0.76}})
+    )
     payload = check_regression.evaluate_eval_manifest(
         "demo-model", results_dir, repo_root=repo, accelerator="v7x"
     )
@@ -812,7 +827,12 @@ def test_check_regression_eval_fails_on_zero_compared_metrics_and_missing_perf_m
 
     # Restore valid accuracy golden.
     eval_golden.write_text(
-        json.dumps({"mmlu_pro": {"exact_match,custom-extract": 0.76}})
+        json.dumps(
+            {
+                "_meta": valid_meta,
+                "mmlu_pro": {"exact_match,custom-extract": 0.76},
+            }
+        )
     )
 
     # 3. Perf result with only median_ttft_ms against 4-metric golden -> FAIL.
@@ -964,6 +984,15 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
         "  num_concurrent: 128\n"
         '  seed: "0,1234,None,1234"\n'
     )
+    eval_golden = bench / "baselines" / "eval" / "demo-model.mmlu_pro.baseline.json"
+    eval_golden_data = json.loads(eval_golden.read_text())
+    eval_golden_data["_meta"]["params"] = {
+        "task": "mmlu_pro",
+        "limit": 100,
+        "num_concurrent": 128,
+        "seed": "0,1234,None,1234",
+    }
+    eval_golden.write_text(json.dumps(eval_golden_data))
     results_dir = tmp_path / "results"
     _write_passing_results(results_dir)
     # Matching config.json and matching lm_eval string model_args + seeds pass.
@@ -1092,6 +1121,8 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
         "  num_concurrent: 128\n"
         '  seed: "42"\n'
     )
+    eval_golden_data["_meta"]["params"]["seed"] = "42"
+    eval_golden.write_text(json.dumps(eval_golden_data))
     (results_dir / "results_mmlu_pro.json").write_text(
         json.dumps(
             {
@@ -1390,3 +1421,405 @@ def test_validate_rejects_unsupported_runner_params(
             label=str(bad_load),
             require_jsonschema=True,
         )
+
+
+def test_supported_flow_suites_matches_shell_table():
+    """Python and shell flow suite tables stay in lockstep."""
+    shell_text = (_BENCH_DIR / "run_eval_flow.sh").read_text(encoding="utf-8")
+    in_table = False
+    shell_accuracy_suites: set[str] = set()
+    for line in shell_text.splitlines():
+        stripped = line.strip()
+        if stripped == "EVAL_SUITE_TABLE=(":
+            in_table = True
+            continue
+        if in_table:
+            if stripped == ")":
+                break
+            entry = stripped.strip('"')
+            shell_accuracy_suites.add(entry.split(":", 1)[0])
+    assert shell_accuracy_suites
+    expected = shell_accuracy_suites | {"bench_serve"}
+    assert set(validate_evals.SUPPORTED_FLOW_SUITES) == expected
+    assert "none" not in validate_evals.SUPPORTED_FLOW_SUITES
+    assert "all" not in validate_evals.SUPPORTED_FLOW_SUITES
+    assert "agentx" not in validate_evals.SUPPORTED_FLOW_SUITES
+
+
+@pytest.mark.parametrize(
+    ("kind", "runner", "suite", "params_yaml"),
+    [
+        ("accuracy", "lm_eval", "arc_easy", "{task: arc_easy, limit: 50}"),
+        ("accuracy", "lm_eval", "none", "{task: none}"),
+        ("accuracy", "lm_eval", "all", "{task: all}"),
+        ("perf", "agentx", "agentx", "{concurrency: [4]}"),
+    ],
+)
+def test_validate_and_resolve_reject_unsupported_active_suites_and_runners(
+    tmp_path, kind, runner, suite, params_yaml
+):
+    repo = _make_mini_repo(tmp_path)
+    bench = repo / "scripts" / "vllm" / "benchmarking"
+    (bench / "loads" / "unsupported.yaml").write_text(
+        "schema_version: 1\n"
+        "id: unsupported\n"
+        f"kind: {kind}\n"
+        f"runner: {runner}\n"
+        f"suite: {suite}\n"
+        f"params: {params_yaml}\n"
+    )
+    golden_rel = (
+        _DEMO_PERF_GOLDEN
+        if kind == "perf"
+        else "scripts/vllm/benchmarking/baselines/eval/"
+        "demo-model.unsupported.baseline.json"
+    )
+    if kind == "accuracy":
+        acc_params: dict[str, object] = {"task": suite}
+        if suite == "arc_easy":
+            acc_params["limit"] = 50
+        (repo / golden_rel).write_text(
+            json.dumps(
+                {
+                    "_meta": {
+                        "schema_version": 1,
+                        "engine": "demo-model",
+                        "load": "unsupported",
+                        "accelerator": "v7x",
+                        "params": acc_params,
+                    },
+                    suite: {"acc,none": 0.5},
+                }
+            )
+        )
+    else:
+        (repo / golden_rel).write_text(
+            json.dumps(
+                {
+                    "_meta": {
+                        "schema_version": 1,
+                        "engine": "demo-model",
+                        "load": "unsupported",
+                        "accelerator": "v7x",
+                        "params": {"concurrency": [4]},
+                    },
+                    "isl1024_osl1024_c64": {"completed": 320, "num_prompts": 320},
+                }
+            )
+        )
+
+    (bench / "evals" / "demo-model.yaml").write_text(
+        "schema_version: 1\n"
+        "id: demo-model\n"
+        "engine: demo-model\n"
+        "accelerator: v7x\n"
+        "checks:\n"
+        "  - load: unsupported\n"
+        f"    golden: {golden_rel}\n"
+        "    gate: required\n"
+    )
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any("does not" in err for err in errors), errors
+    with pytest.raises(ValueError, match="does not"):
+        validate_evals.resolve_eval_manifest("demo-model", repo_root=repo)
+
+    # Inactive (gate: off) checks are skipped by the flow and remain allowed.
+    (bench / "evals" / "demo-model.yaml").write_text(
+        "schema_version: 1\n"
+        "id: demo-model\n"
+        "engine: demo-model\n"
+        "accelerator: v7x\n"
+        "checks:\n"
+        "  - load: mmlu_pro\n"
+        f"    golden: {_DEMO_EVAL_GOLDEN}\n"
+        "    gate: required\n"
+        "  - load: unsupported\n"
+        "    golden: null\n"
+        "    gate: off\n"
+    )
+    assert validate_evals.validate_repo(repo, require_jsonschema=True) == []
+    resolved = validate_evals.resolve_eval_manifest("demo-model", repo_root=repo)
+    assert resolved["eval_suites"] == "mmlu_pro"
+    assert resolved["perf_suites"] == "none"
+
+
+@pytest.mark.parametrize(
+    ("task_config", "expected_error"),
+    [
+        ("../outside.yaml", "traverse parents"),
+        ("/etc/passwd", "POSIX relative path"),
+        ("scripts/vllm/benchmarking/task_configs/missing.yaml", "not found"),
+    ],
+)
+def test_validate_and_resolve_check_json_schema_task_config_path(
+    tmp_path, task_config, expected_error
+):
+    repo = _make_mini_repo(tmp_path)
+    bench = repo / "scripts" / "vllm" / "benchmarking"
+    js_golden = (
+        "scripts/vllm/benchmarking/baselines/eval/json_schema.pass_rule.baseline.json"
+    )
+    (repo / js_golden).write_text(json.dumps({"json_schema": {"acc,none": 1.0}}))
+    (bench / "loads" / "json_schema.yaml").write_text(
+        "schema_version: 1\n"
+        "id: json_schema\n"
+        "kind: accuracy\n"
+        "runner: json_schema\n"
+        "suite: json_schema\n"
+        "params:\n"
+        f"  task_config: {task_config}\n"
+    )
+    (bench / "evals" / "demo-model.yaml").write_text(
+        "schema_version: 1\n"
+        "id: demo-model\n"
+        "engine: demo-model\n"
+        "checks:\n"
+        "  - load: json_schema\n"
+        f"    golden: {js_golden}\n"
+        "    gate: required\n"
+    )
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any(expected_error in err for err in errors), errors
+    with pytest.raises(ValueError, match=expected_error):
+        validate_evals.resolve_eval_manifest("demo-model", repo_root=repo)
+
+
+def test_check_regression_eval_rejects_missing_config_json_for_active_bench_serve(
+    tmp_path, monkeypatch
+):
+    repo = _make_mini_repo(tmp_path)
+    results_dir = tmp_path / "results_no_cfg"
+    _write_passing_results(results_dir)
+    (results_dir / "config.json").unlink(missing_ok=True)
+    out_json = tmp_path / "missing_cfg.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_regression.py",
+            "--eval",
+            "demo-model",
+            "--repo-root",
+            str(repo),
+            "--results-dir",
+            str(results_dir),
+            "--accelerator",
+            "v7x",
+            "--output-json",
+            str(out_json),
+        ],
+    )
+    assert check_regression.main() == 2
+    payload = json.loads(out_json.read_text())
+    assert payload["verdict"] == "ERROR"
+    assert "config.json" in payload["message"]
+    assert str(tmp_path) not in payload["message"]
+
+
+@pytest.mark.parametrize(
+    ("golden_rel", "change", "expected_verdict", "expected_status", "match"),
+    [
+        (
+            _DEMO_EVAL_GOLDEN,
+            lambda d: d.pop("_meta"),
+            "ERROR",
+            None,
+            "_meta must be a JSON object",
+        ),
+        (
+            _DEMO_EVAL_GOLDEN,
+            lambda d: d["_meta"].update(engine="other-model"),
+            "ERROR",
+            None,
+            "_meta.engine",
+        ),
+        (
+            _DEMO_EVAL_GOLDEN,
+            lambda d: d["_meta"].update(load="other_load"),
+            "ERROR",
+            None,
+            "_meta.load",
+        ),
+        (
+            _DEMO_PERF_GOLDEN,
+            lambda d: d["_meta"].update(accelerator="v6e"),
+            "ERROR",
+            None,
+            "_meta.accelerator",
+        ),
+        (
+            _DEMO_PERF_GOLDEN,
+            lambda d: d["_meta"]["params"].update(concurrency=[32]),
+            "FAIL",
+            "MISSING_GOLDEN",
+            "_meta.params",
+        ),
+    ],
+)
+def test_check_regression_eval_validates_golden_meta_at_runtime(
+    tmp_path, golden_rel, change, expected_verdict, expected_status, match
+):
+    repo = _make_mini_repo(tmp_path)
+    results_dir = tmp_path / "results"
+    _write_passing_results(results_dir)
+    (results_dir / "config.json").write_text(
+        json.dumps({"isl_osl_configs": "1024:1024", "concurrency_options": "64"})
+    )
+    golden_path = repo / golden_rel
+    data = json.loads(golden_path.read_text())
+    change(data)
+    golden_path.write_text(json.dumps(data))
+
+    payload = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert payload["verdict"] == expected_verdict
+    if expected_verdict == "ERROR":
+        assert match in payload["message"]
+    else:
+        perf_check = payload["checks"][1]
+        assert perf_check["status"] == expected_status
+        assert match in perf_check["message"]
+
+
+@pytest.mark.parametrize(
+    "bad_golden",
+    [
+        "../../escape.baseline.json",
+        "/etc/passwd",
+        "scripts/vllm/benchmarking/evals/demo-model.yaml",
+    ],
+)
+def test_check_regression_eval_rejects_golden_outside_baselines_dir(
+    tmp_path, bad_golden
+):
+    repo = _make_mini_repo(tmp_path)
+    bench = repo / "scripts" / "vllm" / "benchmarking"
+    (bench / "evals" / "demo-model.yaml").write_text(
+        "schema_version: 1\n"
+        "id: demo-model\n"
+        "engine: demo-model\n"
+        "checks:\n"
+        "  - load: mmlu_pro\n"
+        f"    golden: {bad_golden}\n"
+        "    gate: required\n"
+    )
+    results_dir = tmp_path / "results"
+    _write_passing_results(results_dir)
+    payload = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo
+    )
+    assert payload["verdict"] == "ERROR"
+
+
+def test_check_regression_eval_rejects_unsupported_active_runner(tmp_path, monkeypatch):
+    repo = _make_mini_repo(tmp_path)
+    bench = repo / "scripts" / "vllm" / "benchmarking"
+    (bench / "loads" / "agentx_c4.yaml").write_text(
+        "schema_version: 1\n"
+        "id: agentx_c4\n"
+        "kind: perf\n"
+        "runner: agentx\n"
+        "suite: agentx\n"
+        "params:\n"
+        "  concurrency: [4]\n"
+    )
+    (bench / "evals" / "demo-model.yaml").write_text(
+        "schema_version: 1\n"
+        "id: demo-model\n"
+        "engine: demo-model\n"
+        "accelerator: v7x\n"
+        "checks:\n"
+        "  - load: agentx_c4\n"
+        f"    golden: {_DEMO_PERF_GOLDEN}\n"
+        "    gate: required\n"
+    )
+    results_dir = tmp_path / "results"
+    _write_passing_results(results_dir)
+    out_json = tmp_path / "agentx.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_regression.py",
+            "--eval",
+            "demo-model",
+            "--repo-root",
+            str(repo),
+            "--results-dir",
+            str(results_dir),
+            "--accelerator",
+            "v7x",
+            "--output-json",
+            str(out_json),
+        ],
+    )
+    assert check_regression.main() == 2
+    payload = json.loads(out_json.read_text())
+    assert payload["verdict"] == "ERROR"
+    assert "agentx" in payload["message"]
+
+
+def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
+    tmp_path, monkeypatch
+):
+    repo = _make_mini_repo(tmp_path)
+    results_dir = tmp_path / "bool_results"
+    _write_passing_results(results_dir)
+    (results_dir / "config.json").write_text(
+        json.dumps({"isl_osl_configs": "1024:1024", "concurrency_options": "64"})
+    )
+    # Boolean accuracy value must never be coerced to 1.0.
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps({"results": {"mmlu_pro": {"exact_match,custom-extract": True}}})
+    )
+    assert check_regression.load_eval_results(results_dir) == {}
+    payload = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert payload["verdict"] == "FAIL"
+    assert payload["checks"][0]["status"] == "MISSING_RESULT"
+
+    # Boolean stderr is ignored while finite accuracy is kept.
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps(
+            {
+                "results": {
+                    "mmlu_pro": {
+                        "exact_match,custom-extract": 0.765,
+                        "exact_match_stderr,custom-extract": True,
+                    }
+                }
+            }
+        )
+    )
+    assert check_regression.load_eval_results(results_dir) == {
+        "mmlu_pro": {"exact_match,custom-extract": 0.765}
+    }
+
+    # NaN accuracy value still raises ValueError and exits 2 in --eval mode.
+    (results_dir / "results_mmlu_pro.json").write_text(
+        '{"results": {"mmlu_pro": {"exact_match,custom-extract": NaN}}}'
+    )
+    with pytest.raises(ValueError, match="is not finite"):
+        check_regression.load_eval_results(results_dir)
+    out_json = tmp_path / "nan_eval.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_regression.py",
+            "--eval",
+            "demo-model",
+            "--repo-root",
+            str(repo),
+            "--results-dir",
+            str(results_dir),
+            "--accelerator",
+            "v7x",
+            "--output-json",
+            str(out_json),
+        ],
+    )
+    assert check_regression.main() == 2
+    assert not out_json.exists()

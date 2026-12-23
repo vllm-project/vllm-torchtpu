@@ -2430,6 +2430,12 @@ def _seed_eval_manifest_fixture(
                     "engine": config_name,
                     "load": "mmlu_pro",
                     "accelerator": accelerator or "v7x",
+                    "params": {
+                        "task": "mmlu_pro",
+                        "limit": mmlu_limit,
+                        "num_concurrent": mmlu_num_concurrent,
+                        "seed": mmlu_seed,
+                    },
                 },
                 "mmlu_pro": {
                     "exact_match,custom-extract": 0.76,
@@ -2446,6 +2452,12 @@ def _seed_eval_manifest_fixture(
                 "engine": config_name,
                 "load": "bench_serve_1k1k_c64",
                 "accelerator": accelerator or "v7x",
+                "params": {
+                    "isl_osl": ["1024:1024"],
+                    "concurrency": [64],
+                    "random_range_ratio": 0.8,
+                    "temperature": 0,
+                },
             },
             "isl1024_osl1024_c64": {
                 "completed": 320,
@@ -2681,7 +2693,7 @@ def test_eval_manifest_crash_replaces_stale_pass_and_cleans_up_booted_server(flo
 
     # Omit flow.host_args so run_eval_flow.sh boots and owns the local server.
     proc = _run_eval_manifest(flow, eval_id, env={"TPU_ACCELERATOR_TYPE": "tpu7x"})
-    assert proc.returncode == 3, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert proc.returncode == 2, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     # Initial cleanup before boot + combined EXIT trap cleanup on crash.
     assert flow.argv("cleanup_server") == ["cleanup", "cleanup"]
     payload = json.loads(stale_gate.read_text())
@@ -2872,7 +2884,20 @@ def test_eval_manifest_clears_stale_results_and_writes_error_on_suite_failure(fl
     mm_baseline = (
         flow._bench_dir / "baselines" / "eval" / f"{config_name}.mmmu_pro.baseline.json"
     )
-    mm_baseline.write_text(json.dumps({"mmmu_pro": {"acc,none": 0.5}}))
+    mm_baseline.write_text(
+        json.dumps(
+            {
+                "_meta": {
+                    "schema_version": 1,
+                    "engine": config_name,
+                    "load": "mmmu_pro",
+                    "accelerator": "v7x",
+                    "params": {"limit": 4, "num_concurrent": 16},
+                },
+                "mmmu_pro": {"acc,none": 0.5},
+            }
+        )
+    )
     (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
         "schema_version: 1\n"
         f"id: {config_name}\n"
@@ -2908,7 +2933,7 @@ done
     proc = _run_eval_manifest(
         flow, config_name, *flow.host_args, env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
     )
-    assert proc.returncode == 1, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert proc.returncode == 2, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert not stale_mm.exists()
     assert not stale_perf.exists()
     payload = json.loads((flow.results_dir / "gate_result.json").read_text())
@@ -2948,7 +2973,18 @@ def test_eval_manifest_passes_evalscope_and_json_schema_params(flow):
         f"scripts/vllm/benchmarking/baselines/eval/{config_name}.mmmu_pro.baseline.json"
     )
     (flow._repo / mm_baseline_rel).write_text(
-        json.dumps({"mmmu_pro": {"acc,none": 0.5}})
+        json.dumps(
+            {
+                "_meta": {
+                    "schema_version": 1,
+                    "engine": config_name,
+                    "load": "mmmu_pro",
+                    "accelerator": "v7x",
+                    "params": {"limit": 7, "num_concurrent": 16},
+                },
+                "mmmu_pro": {"acc,none": 0.5},
+            }
+        )
     )
     (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
         "schema_version: 1\n"
@@ -3047,3 +3083,157 @@ def test_eval_manifest_rejects_suite_and_baseline_override_flags(
     payload = json.loads(stale_gate.read_text())
     assert payload["verdict"] == "ERROR"
     assert payload["eval_id"] == eval_id
+
+
+def test_eval_manifest_trap_exits_2_on_error_and_preserves_term_signal(flow):
+    """Mid-flow failure exits 2 with ERROR gate; SIGTERM preserves exit 143."""
+    import signal
+    import time
+
+    flow.stub_python_script("upload_results")
+    eval_id = _seed_eval_manifest_fixture(flow, config_name="trap-exit")
+
+    # 1. Crash with exit 3 -> trap writes ERROR gate and exits 2.
+    lm_eval_stub = flow._bin / "lm_eval"
+    lm_eval_stub.write_text("#!/bin/bash\nexit 3\n")
+    lm_eval_stub.chmod(lm_eval_stub.stat().st_mode | stat.S_IXUSR)
+    proc = _run_eval_manifest(
+        flow, eval_id, *flow.host_args, env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
+    )
+    assert proc.returncode == 2, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    payload = json.loads((flow.results_dir / "gate_result.json").read_text())
+    assert payload["verdict"] == "ERROR"
+    assert "exit code 3" in payload["message"]
+
+    # 2. SIGTERM mid-flow -> trap writes ERROR gate and preserves exit 143.
+    marker = flow._tmp_path / "lm_eval_started"
+    lm_eval_stub.write_text(f'#!/bin/bash\ntouch "{marker}"\nsleep 30\n')
+    lm_eval_stub.chmod(lm_eval_stub.stat().st_mode | stat.S_IXUSR)
+    child = subprocess.Popen(
+        [
+            "bash",
+            str(flow._bench_dir / "run_eval_flow.sh"),
+            "--eval",
+            eval_id,
+            "--results-dir",
+            str(flow.results_dir),
+            "--skip-db-upload",
+            *flow.host_args,
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env({"TPU_ACCELERATOR_TYPE": "tpu7x"}),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 10.0
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert marker.exists(), "lm_eval stub did not start in time"
+    os.killpg(child.pid, signal.SIGTERM)
+    out, err = child.communicate(timeout=10)
+    assert child.returncode == 143, f"STDOUT:\n{out}\nSTDERR:\n{err}"
+    term_payload = json.loads((flow.results_dir / "gate_result.json").read_text())
+    assert term_payload["verdict"] == "ERROR"
+
+
+def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
+    """Under --eval only, stale gate_result.json is cleared immediately."""
+    eval_id = _seed_eval_manifest_fixture(flow, config_name="early-stale")
+
+    # 1. Explicit --results-dir with early --base-url "" error.
+    stale_explicit = flow.results_dir / "gate_result.json"
+    stale_explicit.write_text(json.dumps({"verdict": "PASS"}))
+    proc_url = _run_eval_manifest(
+        flow, eval_id, "--base-url", "", env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
+    )
+    assert proc_url.returncode == 1
+    assert not stale_explicit.exists() or (
+        json.loads(stale_explicit.read_text())["verdict"] == "ERROR"
+    )
+
+    # 2. Default results dir via ARTIFACTS_DIR (no --results-dir flag) + resolve fail.
+    artifacts_dir = flow._tmp_path / "artifacts"
+    default_dir = artifacts_dir / eval_id
+    default_dir.mkdir(parents=True)
+    stale_default = default_dir / "gate_result.json"
+    stale_default.write_text(json.dumps({"verdict": "PASS"}))
+    (flow._configs_dir / f"{eval_id}.sh").unlink()
+
+    proc_default = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_eval_flow.sh"),
+            "--eval",
+            eval_id,
+            "--skip-db-upload",
+            *flow.host_args,
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(
+            {"ARTIFACTS_DIR": str(artifacts_dir), "TPU_ACCELERATOR_TYPE": "tpu7x"}
+        ),
+        capture_output=True,
+        text=True,
+    )
+    assert proc_default.returncode == 1
+    assert not stale_default.exists() or (
+        json.loads(stale_default.read_text())["verdict"] == "ERROR"
+    )
+
+    # 3. Legacy --config run leaves any existing gate_result.json alone on error.
+    legacy_dir = flow._tmp_path / "legacy_results"
+    legacy_dir.mkdir()
+    legacy_gate = legacy_dir / "gate_result.json"
+    legacy_gate.write_text(json.dumps({"verdict": "PASS"}))
+    proc_legacy = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_eval_flow.sh"),
+            "--config",
+            _FIXTURE_CONFIG,
+            "--results-dir",
+            str(legacy_dir),
+            "--base-url",
+            "",
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc_legacy.returncode == 1
+    assert json.loads(legacy_gate.read_text())["verdict"] == "PASS"
+
+
+def test_eval_manifest_unsets_caller_bench_env_vars_and_keeps_warmup(flow):
+    """Under --eval, ambient bench env vars are unset while warmup stays allowed."""
+    flow.stub_python_script("upload_results")
+    eval_id = _seed_eval_manifest_fixture(flow, config_name="env-isolation")
+
+    proc = _run_eval_manifest(
+        flow,
+        eval_id,
+        *flow.host_args,
+        env={
+            "TPU_ACCELERATOR_TYPE": "tpu7x",
+            "DATASET_NAME": "sharegpt",
+            "DATASET_PATH": "/tmp/should-not-leak.json",
+            "BENCHMARK_TEMPERATURE": "0.9",
+            "EXTRA_BENCH_ARGS": "--num-prompts 3",
+            "BENCHMARK_EXTRA_BODY": '{"leaked": true}',
+            "BENCHMARK_WARMUP_RUNS": "1",
+        },
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    cfg = json.loads((flow.results_dir / "config.json").read_text())
+    assert cfg["dataset_name"] == "random"
+    assert cfg["benchmark_temperature"] == 0
+    assert cfg["benchmark_extra_body"] is None
+    assert cfg["benchmark_warmup_runs"] == 1
+    bench_argv = flow.argv("vllm")
+    assert "sharegpt" not in bench_argv
+    assert "/tmp/should-not-leak.json" not in bench_argv
+    assert '{"leaked": true}' not in bench_argv
+    assert "3" not in bench_argv
