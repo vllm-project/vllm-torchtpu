@@ -1557,7 +1557,23 @@ def make_gmm_configs(
     )
 
 
-def _with_down(
+def fused_down_vmem_bytes(
+    size_m: int,
+    down_rhs: jax.Array,
+    down_rhs_scale: jax.Array | None,
+    down_out_dtype: jnp.dtype,
+) -> int:
+    """VMEM a fused second GMM takes off what the first GMM's tiling may use:
+    its weight buffers and wider output tiles (at the largest tile_m)."""
+    down_scale_bytes = 0 if down_rhs_scale is None else down_rhs.shape[-1] * 4
+    return FUSED_RHS_BUFFER_COUNT * (
+        down_rhs.size // down_rhs.shape[0] * down_rhs.dtype.itemsize + down_scale_bytes
+    ) + 2 * min(size_m, FUSED_MAX_TILE_M) * down_rhs.shape[-1] * (
+        jnp.dtype(down_out_dtype).itemsize
+    )
+
+
+def with_down(
     cfgs: GmmConfigs,
     down_rhs: jax.Array,
     down_rhs_scale: jax.Array | None,
@@ -1723,17 +1739,8 @@ def gmm_v2(
 
     tiling_vmem_bytes = vmem_limit_bytes
     if down_rhs is not None:
-        # The fused second GMM's weight buffers and wider output tiles (at the
-        # largest tile_m) come off what the first GMM's tiling may use.
-        down_out = jnp.dtype(down_preferred_element_type or lhs.dtype)
-        down_scale_bytes = 0 if down_rhs_scale is None else down_rhs.shape[-1] * 4
-        tiling_vmem_bytes -= (
-            FUSED_RHS_BUFFER_COUNT
-            * (
-                down_rhs.size // down_rhs.shape[0] * down_rhs.dtype.itemsize
-                + down_scale_bytes
-            )
-            + 2 * min(size_m, FUSED_MAX_TILE_M) * down_rhs.shape[-1] * down_out.itemsize
+        tiling_vmem_bytes -= fused_down_vmem_bytes(
+            size_m, down_rhs, down_rhs_scale, down_preferred_element_type or lhs.dtype
         )
 
     cfgs = make_gmm_configs(
@@ -1754,7 +1761,7 @@ def gmm_v2(
         rhs_global_scale=rhs_global_scale,
     )
     if down_rhs is not None:
-        cfgs = _with_down(cfgs, down_rhs, down_rhs_scale, down_preferred_element_type)
+        cfgs = with_down(cfgs, down_rhs, down_rhs_scale, down_preferred_element_type)
     dims = cfgs.dims
     tiles = cfgs.tiles
 

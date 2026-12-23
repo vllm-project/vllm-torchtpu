@@ -579,6 +579,32 @@ def prepare_routed_gmm_inputs(
     )
 
 
+def _fuses_down_gmm(
+    rows: int,
+    w1_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w2_bias: jax.Array | None,
+    local_experts: int,
+    *,
+    rhs_quant_dtype: jnp.dtype | None,
+    quantize_activations: bool,
+) -> bool:
+    """Whether ``_routed_gmm`` runs both GEMMs of ``rows`` routed rows in one
+    gmm_v2 call: decode groups of W8A16 per-channel weights."""
+    return (
+        not quantize_activations
+        and rhs_quant_dtype is None
+        and w1_bias is None
+        and w2_bias is None
+        and w1_scale is not None
+        and w1_scale.shape[1] == 1
+        and w2_scale is not None
+        and w2_scale.shape[1] == 1
+        and rows < SPARSE_ROWS_PER_GROUP * local_experts
+    )
+
+
 def _routed_gmm(
     x: jax.Array,
     w1: jax.Array,
@@ -596,16 +622,15 @@ def _routed_gmm(
     """Both grouped GEMMs over the expert-sorted rows ``x``; rows past the
     groups are left unwritten."""
     group_offset = jnp.array([0], dtype=jnp.int32)
-    if (
-        not quantize_activations
-        and rhs_quant_dtype is None
-        and w1_bias is None
-        and w2_bias is None
-        and w1_scale is not None
-        and w1_scale.shape[1] == 1
-        and w2_scale is not None
-        and w2_scale.shape[1] == 1
-        and x.shape[0] < SPARSE_ROWS_PER_GROUP * group_sizes.shape[0]
+    if _fuses_down_gmm(
+        x.shape[0],
+        w1_scale,
+        w1_bias,
+        w2_scale,
+        w2_bias,
+        group_sizes.shape[0],
+        rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
     ):
         # Decode groups of W8A16 per-channel weights: both GEMMs in one call
         # (gmm_v2's down_rhs), so each group's down weights stream with its
@@ -942,17 +967,32 @@ def _ring_onehot_moe(
         rhs_quant_dtype=rhs_quant_dtype,
         quantize_activations=quantize_activations,
     )
+    return _onehot_output(
+        combine,
+        computed,
+        gmm2_res,
+        num_groups=num_groups,
+        hidden_size=hidden_size,
+        combined=combined,
+    )
+
+
+def _onehot_output(
+    combine, computed, rows, *, num_groups: int, hidden_size: int, combined: bool
+) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
+    """The decode one-hot path's output from its GMMs' ``rows``: combined, or
+    the combine's operands ``(combine, computed, rows)``."""
     if not combined:
-        if gmm2_res.shape[1] != hidden_size:
+        if rows.shape[1] != hidden_size:
             raise ValueError(
-                f"Uncombined rows are {gmm2_res.shape[1]} wide, the hidden size "
+                f"Uncombined rows are {rows.shape[1]} wide, the hidden size "
                 f"{hidden_size}: the combine's consumer reads them unsliced."
             )
-        return combine, computed, gmm2_res
+        return combine, computed, rows
     # Reads only this rank's rows: the GMMs leave the rest unwritten.
-    return ring_replica_onehot_combine(
-        combine, computed, gmm2_res, num_groups=num_groups
-    )[:, :hidden_size]
+    return ring_replica_onehot_combine(combine, computed, rows, num_groups=num_groups)[
+        :, :hidden_size
+    ]
 
 
 def _fused_moe_from_scores(
@@ -995,10 +1035,11 @@ def _fused_moe_from_scores(
     # As fused_moe_func's one-hot path: a non-finite row stays with its token.
     hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
     num_groups, replicas = ring_replicas
+    rows = jnp.pad(hidden_states, ((0, 0), (0, padded_hidden_size - hidden_size)))
     routing = ring_replica_onehot_routing_from_scores(
         choice,
         scores,
-        jnp.pad(hidden_states, ((0, 0), (0, padded_hidden_size - hidden_size))),
+        rows,
         experts_start,
         topk=topk,
         scale=scale,

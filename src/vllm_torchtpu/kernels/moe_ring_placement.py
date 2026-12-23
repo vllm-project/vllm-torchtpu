@@ -477,46 +477,60 @@ def _rows_exclusive_cumsum(x: jax.Array) -> jax.Array:
     return jnp.concatenate(tiles, axis=0)
 
 
-def _onehot_routing_kernel(
+def _iota(shape, dim):
+    return lax.broadcasted_iota(jnp.int32, shape, dim)
+
+
+def _dot(a, b):
+    return jnp.dot(a, b, preferred_element_type=jnp.float32)
+
+
+def _dot_nt(a, b):
+    return lax.dot_general(
+        a, b, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+    )
+
+
+def _row(x, g):
+    return jnp.broadcast_to(x[g : g + 1], x.shape)
+
+
+@dataclasses.dataclass(frozen=True)
+class OnehotRoutes:
+    """A decode call's routes in the one-hot routing kernels' layout: the
+    top-k slot on sublanes and the tokens on lanes. ``static_local`` is each
+    route's local expert on this rank before the placement (its own group's
+    experts, then the previous group's replicated ones; -1 elsewhere):
+    ``static_local < experts_per_group - replicas`` are experts no placement
+    moves, so a route to one of them runs here whatever the placement."""
+
+    ids: jax.Array  # int32 [topk, tokens]
+    weights: jax.Array  # f32 [topk, tokens]
+    home: jax.Array  # int32 [topk, tokens]: the route's group
+    offset: jax.Array  # int32 [topk, tokens]: its expert within the group
+    group: jax.Array  # int32 scalar: this rank's group
+    previous: jax.Array  # int32 scalar: the group before it on the ring
+    static_local: jax.Array  # int32 [topk, tokens]
+
+
+def onehot_routes(
     group_ref,
     routes_a_ref,
     routes_b_ref,
-    x_ref,
-    *refs,
+    valid_ref,
+    *,
+    combine_dtype: jnp.dtype,
     groups: int,
     per_group: int,
     replicas: int,
-    rows_per_expert_load: int,
-    masks_padding: bool,
     select: tuple[int, float] | None,
-):
-    """``_whole_expert_placer``'s placement and the counting sort, laid out so
-    that the chain from the ids to the sorted rows crosses lanes as rarely as
-    possible (each cross-lane reduction, broadcast or matmul is a round trip
-    of ~100-200 cycles, a sublane rotation a few): the routes with the top-k
-    slot on sublanes and the tokens on lanes, the experts as [group, offset],
-    and the sums over experts, levels and tokens on the MXU or on sublanes.
-
-    The routes are ``routes_a_ref`` / ``routes_b_ref``: the ``[tokens, topk]``
-    ids and weights, or with ``select = (topk, scale)`` the router's
-    ``[tokens, experts]`` choice and scores, whose top-k the kernel selects
-    itself (``select_gather_lanes``, renormalized and scaled), already in this
-    layout. With ``masks_padding``, the first of ``refs`` is the count of
-    valid leading tokens on every lane of an int32 VMEM row: the others'
-    routes count for no group and run on none.
-    """
-    if masks_padding:
-        valid_ref, *refs = refs
-    (
-        sizes_ref,
-        sorted_ref,
-        combine_ref,
-        computed_ref,
-        sizes_vmem,
-        sorted_vmem,
-        sems,
-    ) = refs
-    f32, i32, bf16 = jnp.float32, jnp.int32, jnp.bfloat16
+) -> OnehotRoutes:
+    """The routes of ``_onehot_routing_kernel``'s operands (see there):
+    ``routes_a_ref`` / ``routes_b_ref`` are the ``[tokens, topk]`` ids and
+    weights, or with ``select = (topk, scale)`` the router's choice and
+    scores, whose top-k this selects; ``valid_ref`` None or the valid-token
+    count on every lane of an int32 VMEM row."""
+    f32 = jnp.float32
     if select is None:
         rows, topk = routes_a_ref.shape
         # [top-k slot, token]
@@ -535,44 +549,18 @@ def _onehot_routing_kernel(
         ids = ids[:topk, :rows]
         # The weights as fused_moe_gmm takes them: rounded to the combine's
         # dtype, non-finite ones zeroed (tested in f32, which holds them).
-        weights = weights[:topk, :rows].astype(combine_ref.dtype).astype(f32)
+        weights = weights[:topk, :rows].astype(combine_dtype).astype(f32)
         weights = jnp.where(jnp.isfinite(weights), weights, 0)
-    routes = rows * topk
-    local_experts = per_group + replicas
     first_replica = per_group - replicas
-
-    def iota(shape, dim):
-        return lax.broadcasted_iota(i32, shape, dim)
-
-    def dot(a, b):
-        return jnp.dot(a, b, preferred_element_type=f32)
-
-    def dot_nt(a, b):
-        return lax.dot_general(
-            a, b, (((1,), (1,)), ((), ())), preferred_element_type=f32
-        )
-
-    def row(x, g):
-        return jnp.broadcast_to(x[g : g + 1], x.shape)
 
     home = _group_of(ids, groups, per_group)
     offset = ids - home * per_group
-    if masks_padding:
+    if valid_ref is not None:
         # A group past every [group, offset] row: counted nowhere, placed on
         # no group.
-        padding = iota(ids.shape, 1) >= valid_ref[:, :rows]
+        padding = _iota(ids.shape, 1) >= valid_ref[:, :rows]
         home = jnp.where(padding, _round_up(groups, 8), home)
 
-    # A stable counting sort of this rank's routes, in flat (token, k) order,
-    # by local expert: route (t, k) goes to its expert's base plus that
-    # expert's routes of the tokens before t (a token routes to a local expert
-    # at most once). Its sums over tokens need no placement: a rank's local
-    # experts are fixed (its group's experts, then the previous group's
-    # replicated ones) and the placement moves whole experts, so they are
-    # taken over the routes to each local expert wherever they run, while the
-    # placement is searched. Local experts on sublanes, tokens on lanes; the
-    # sums (the tokens before, and all: the last lanes) on the MXU (0/1
-    # terms, exact).
     group = group_ref[0]
     previous = jnp.where(group == 0, groups - 1, group - 1)
     static_local = jnp.where(
@@ -584,6 +572,50 @@ def _onehot_routing_kernel(
             -1,
         ),
     )
+    return OnehotRoutes(ids, weights, home, offset, group, previous, static_local)
+
+
+@dataclasses.dataclass(frozen=True)
+class OnehotSort:
+    """``onehot_sort``'s result for a call of ``tokens`` tokens."""
+
+    position: jax.Array  # int32 [topk, tokens]: the route's sorted row
+    local: jax.Array  # int32 [topk, tokens]: its local expert here, or -1
+    sizes: jax.Array  # int32 [local experts padded to 8, 128 * k]: routes run
+    # here per local expert (on sublanes; every lane alike)
+    valid_routes: jax.Array  # int32 scalar: the routes run here
+
+
+def onehot_sort(
+    r: OnehotRoutes,
+    *,
+    groups: int,
+    per_group: int,
+    replicas: int,
+    rows_per_expert_load: int,
+) -> OnehotSort:
+    """``_whole_expert_placer``'s placement of ``r`` and the stable counting
+    sort of this rank's routes by local expert, laid out so that the chain
+    from the ids to the sorted positions crosses lanes as rarely as possible
+    (see ``_onehot_routing_kernel``)."""
+    f32, i32, bf16 = jnp.float32, jnp.int32, jnp.bfloat16
+    topk, rows = r.ids.shape
+    routes = rows * topk
+    local_experts = per_group + replicas
+    first_replica = per_group - replicas
+    home, offset, group, previous = r.home, r.offset, r.group, r.previous
+    iota, dot, dot_nt, row = _iota, _dot, _dot_nt, _row
+
+    # A stable counting sort of this rank's routes, in flat (token, k) order,
+    # by local expert: route (t, k) goes to its expert's base plus that
+    # expert's routes of the tokens before t (a token routes to a local expert
+    # at most once). Its sums over tokens need no placement: a rank's local
+    # experts are fixed (its group's experts, then the previous group's
+    # replicated ones) and the placement moves whole experts, so they are
+    # taken over the routes to each local expert wherever they run, while the
+    # placement is searched. Local experts on sublanes, tokens on lanes; the
+    # sums (the tokens before, and all: the last lanes) on the MXU (0/1
+    # terms, exact).
     lp = _round_up(local_experts, 8)
     expert = iota((lp, rows), 0)
     lanes = _round_up(rows, 128)
@@ -591,7 +623,7 @@ def _onehot_routing_kernel(
     prefix = dot(
         functools.reduce(
             jnp.add,
-            [(static_local[k : k + 1] == expert).astype(i32) for k in range(topk)],
+            [(r.static_local[k : k + 1] == expert).astype(i32) for k in range(topk)],
         ).astype(bf16),
         jnp.concatenate([token < column, token >= 0], axis=1).astype(bf16),
     ).astype(i32)
@@ -658,8 +690,8 @@ def _onehot_routing_kernel(
     total = running[-1]
     lowest_round = jnp.minimum(0, lowest[-1])
     flows = [
-        total + r - jnp.minimum(lowest_round, total + low)
-        for r, low in zip(running, lowest)
+        total + run - jnp.minimum(lowest_round, total + low)
+        for run, low in zip(running, lowest)
     ]
     feasible = functools.reduce(
         jnp.logical_and,
@@ -709,7 +741,68 @@ def _onehot_routing_kernel(
         )
         position = jnp.where((slot == k) & (local >= 0), here, position)
     valid_routes = _rows_reduce(sizes, jnp.add)[0, 0]
-    computed_ref[...] = (iota((1, routes), 1) < valid_routes).astype(i32)
+    return OnehotSort(position, local, sizes, valid_routes)
+
+
+def _onehot_routing_kernel(
+    group_ref,
+    routes_a_ref,
+    routes_b_ref,
+    x_ref,
+    *refs,
+    groups: int,
+    per_group: int,
+    replicas: int,
+    rows_per_expert_load: int,
+    masks_padding: bool,
+    select: tuple[int, float] | None,
+):
+    """``_whole_expert_placer``'s placement and the counting sort, laid out so
+    that the chain from the ids to the sorted rows crosses lanes as rarely as
+    possible (each cross-lane reduction, broadcast or matmul is a round trip
+    of ~100-200 cycles, a sublane rotation a few): the routes with the top-k
+    slot on sublanes and the tokens on lanes, the experts as [group, offset],
+    and the sums over experts, levels and tokens on the MXU or on sublanes.
+
+    The routes are ``routes_a_ref`` / ``routes_b_ref``: the ``[tokens, topk]``
+    ids and weights, or with ``select = (topk, scale)`` the router's
+    ``[tokens, experts]`` choice and scores, whose top-k the kernel selects
+    itself (``select_gather_lanes``, renormalized and scaled), already in this
+    layout. With ``masks_padding``, the first of ``refs`` is the count of
+    valid leading tokens on every lane of an int32 VMEM row: the others'
+    routes count for no group and run on none.
+    """
+    valid_ref = None
+    if masks_padding:
+        valid_ref, *refs = refs
+    (
+        sizes_ref,
+        sorted_ref,
+        combine_ref,
+        computed_ref,
+        sizes_vmem,
+        sorted_vmem,
+        sems,
+    ) = refs
+    f32, i32, bf16 = jnp.float32, jnp.int32, jnp.bfloat16
+    placement = dict(groups=groups, per_group=per_group, replicas=replicas)
+    r = onehot_routes(
+        group_ref,
+        routes_a_ref,
+        routes_b_ref,
+        valid_ref,
+        combine_dtype=combine_ref.dtype,
+        select=select,
+        **placement,
+    )
+    sort = onehot_sort(r, rows_per_expert_load=rows_per_expert_load, **placement)
+    topk, rows = r.ids.shape
+    routes = rows * topk
+    local_experts = per_group + replicas
+    weights, position, local = r.weights, sort.position, sort.local
+    valid_routes = sort.valid_routes
+    expert = _iota((_round_up(local_experts, 8), rows), 0)
+    computed_ref[...] = (_iota((1, routes), 1) < valid_routes).astype(i32)
     combine_ref[...] = jnp.zeros_like(combine_ref)
 
     # The sorted rows this rank computes (the grouped matmuls read no other
@@ -730,7 +823,7 @@ def _onehot_routing_kernel(
 
         @pl.when(first < valid_routes)
         def _(i=i, first=first, size=size, out_slot=out_slot):
-            sorted_row = first + iota((size, rows), 0)
+            sorted_row = first + _iota((size, rows), 0)
             hits = [position[k : k + 1] == sorted_row for k in range(topk)]
             dispatch = functools.reduce(jnp.add, [h.astype(f32) for h in hits])
             combine = functools.reduce(
@@ -752,7 +845,7 @@ def _onehot_routing_kernel(
     routed = functools.reduce(
         jnp.add, [(local[k : k + 1] == expert).astype(i32) for k in range(topk)]
     ).astype(bf16)
-    sizes_vmem[...] = dot_nt(jnp.ones((8, rows), bf16), routed)[
+    sizes_vmem[...] = _dot_nt(jnp.ones((8, rows), bf16), routed)[
         :1, :local_experts
     ].astype(i32)
     sizes_copy = pltpu.make_async_copy(sizes_vmem, sizes_ref, sems.at[0])
@@ -865,20 +958,14 @@ def ring_replica_onehot_routing_from_scores(
     Returns:
         As ``ring_replica_onehot_routing``.
     """
-    tokens, experts = choice.shape
-    if scores.shape != choice.shape:
-        raise ValueError(f"scores {scores.shape} and choice {choice.shape} differ")
-    if experts != num_groups * experts_per_group:
-        raise ValueError(
-            f"{experts} experts' scores, but {num_groups} groups of "
-            f"{experts_per_group} experts"
-        )
-    if tokens > GATHER_LANE_ROWS or topk != 8 or experts % 128:
-        raise ValueError(
-            f"The routing kernel selects the top 8 of a multiple of 128 experts "
-            f"for at most {GATHER_LANE_ROWS} tokens, got {tokens} x {experts}, "
-            f"top-{topk}."
-        )
+    check_onehot_routing_from_scores(
+        choice,
+        scores,
+        topk=topk,
+        num_groups=num_groups,
+        experts_per_group=experts_per_group,
+        replicas=replicas,
+    )
     return _onehot_routing(
         choice.astype(jnp.float32),
         scores.astype(jnp.float32),
@@ -894,6 +981,52 @@ def ring_replica_onehot_routing_from_scores(
         valid_tokens=valid_tokens,
         interpret=interpret,
     )
+
+
+def check_onehot_routing_from_scores(
+    choice: jax.Array,
+    scores: jax.Array,
+    *,
+    topk: int,
+    num_groups: int,
+    experts_per_group: int,
+    replicas: int,
+) -> None:
+    """Refuses a call ``ring_replica_onehot_routing_from_scores`` cannot
+    route."""
+    tokens, experts = choice.shape
+    if scores.shape != choice.shape:
+        raise ValueError(f"scores {scores.shape} and choice {choice.shape} differ")
+    if experts != num_groups * experts_per_group:
+        raise ValueError(
+            f"{experts} experts' scores, but {num_groups} groups of "
+            f"{experts_per_group} experts"
+        )
+    if tokens > GATHER_LANE_ROWS or topk != 8 or experts % 128:
+        raise ValueError(
+            f"The routing kernel selects the top 8 of a multiple of 128 experts "
+            f"for at most {GATHER_LANE_ROWS} tokens, got {tokens} x {experts}, "
+            f"top-{topk}."
+        )
+    _check_onehot_routing(tokens, topk, experts_per_group, replicas)
+
+
+def _check_onehot_routing(
+    tokens: int, topk: int, experts_per_group: int, replicas: int
+) -> None:
+    if not 0 < replicas <= experts_per_group:
+        raise ValueError(f"replicas={replicas} outside (0, {experts_per_group}]")
+    if tokens >= SPLIT_MIN_TOKENS:
+        raise ValueError(
+            f"One-hot ring routing takes decode calls (< {SPLIT_MIN_TOKENS} "
+            f"tokens), got {tokens}."
+        )
+    routes = tokens * topk
+    if routes > ONEHOT_ROUTING_MAX_ROUTES or topk > 256:
+        raise ValueError(
+            f"One-hot ring routing sorts at most {ONEHOT_ROUTING_MAX_ROUTES} "
+            f"routes with top-k at most 256, got {tokens} x {topk}."
+        )
 
 
 def _onehot_routing(
@@ -912,20 +1045,9 @@ def _onehot_routing(
     valid_tokens: jax.Array | None,
     interpret: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    if not 0 < replicas <= experts_per_group:
-        raise ValueError(f"replicas={replicas} outside (0, {experts_per_group}]")
     tokens = routes_a.shape[0]
-    if tokens >= SPLIT_MIN_TOKENS:
-        raise ValueError(
-            f"One-hot ring routing takes decode calls (< {SPLIT_MIN_TOKENS} "
-            f"tokens), got {tokens}."
-        )
+    _check_onehot_routing(tokens, topk, experts_per_group, replicas)
     routes = tokens * topk
-    if routes > ONEHOT_ROUTING_MAX_ROUTES or topk > 256:
-        raise ValueError(
-            f"One-hot ring routing sorts at most {ONEHOT_ROUTING_MAX_ROUTES} "
-            f"routes with top-k at most 256, got {tokens} x {topk}."
-        )
     hidden = hidden_states.shape[1]
     local_experts = experts_per_group + replicas
     kernel = functools.partial(
