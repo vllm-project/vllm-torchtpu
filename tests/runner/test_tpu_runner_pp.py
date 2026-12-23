@@ -699,3 +699,42 @@ class TestWarmupBarrier:
             ),
         ):
             utils.world_barrier("pipeline hand-off warmup")
+
+    @pytest.mark.parametrize(
+        ("dist_available", "dist_initialized", "mp_initialized", "world_size"),
+        [
+            pytest.param(False, True, True, 4, id="dist-unavailable"),
+            pytest.param(True, False, True, 4, id="dist-uninitialized"),
+            pytest.param(True, True, False, 4, id="mp-uninitialized"),
+            pytest.param(True, True, True, 1, id="single-rank"),
+        ],
+    )
+    def test_world_barrier_returns_without_barrier_when_not_multi_rank(
+        self,
+        monkeypatch,
+        dist_available,
+        dist_initialized,
+        mp_initialized,
+        world_size,
+    ):
+        monkeypatch.setattr(parallel_state, "_INNER_DP_WORLD", None)
+        monkeypatch.setattr(torch.distributed, "is_available", lambda: dist_available)
+        monkeypatch.setattr(
+            torch.distributed, "is_initialized", lambda: dist_initialized
+        )
+        monkeypatch.setattr(
+            parallel_state, "model_parallel_is_initialized", lambda: mp_initialized
+        )
+        barrier_calls: list[str] = []
+        monkeypatch.setattr(
+            parallel_state,
+            "get_world_group",
+            lambda: SimpleNamespace(
+                world_size=world_size,
+                cpu_timeout=timedelta(seconds=300),
+                barrier=lambda: barrier_calls.append("barrier"),
+            ),
+        )
+
+        utils.world_barrier("pipeline hand-off warmup")
+        assert barrier_calls == []

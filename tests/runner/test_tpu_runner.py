@@ -615,6 +615,7 @@ def test_mtp_prefill_warmup_retries_once(outcomes, raises_after_retry):
         max_model_len=262144,
         num_xla_graphs=7,
         _precompile_timed=lambda _label: contextlib.nullcontext(),
+        _pp_warmup_barrier=lambda _what="hand-off warmup": None,
         _warmup_one_mtp_prefill=attempts,
     )
 
@@ -658,6 +659,7 @@ def test_mtp_prefill_warmup_on_a_pipeline_runs_once_on_every_stage(succeeds):
         max_model_len=262144,
         num_xla_graphs=7,
         _precompile_timed=lambda _label: contextlib.nullcontext(),
+        _pp_warmup_barrier=lambda _what="hand-off warmup": None,
         _warmup_one_mtp_prefill=attempts,
     )
     expectation = (
@@ -694,6 +696,7 @@ def test_mtp_prefill_warmup_fills_every_bucket():
         max_model_len=262144,
         num_xla_graphs=7,
         _precompile_timed=lambda _label: contextlib.nullcontext(),
+        _pp_warmup_barrier=lambda _what="hand-off warmup": None,
         _warmup_one_mtp_prefill=attempts,
     )
     with patch.object(
@@ -972,6 +975,7 @@ def test_mtp_prefill_warmup_retries_each_bucket_without_a_pipeline():
         max_model_len=139264,
         num_xla_graphs=7,
         _precompile_timed=lambda _label: contextlib.nullcontext(),
+        _pp_warmup_barrier=lambda _what="hand-off warmup": None,
         _warmup_one_mtp_prefill=attempts,
     )
     with patch.object(

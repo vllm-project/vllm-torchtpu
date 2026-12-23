@@ -83,7 +83,7 @@ def world_barrier(what: str = "world barrier") -> None:
 
     from vllm_torchtpu.distributed.pp_slices import EngineQueues
 
-    inner_dp_world = getattr(parallel_state, "_INNER_DP_WORLD", None)
+    inner_dp_world = parallel_state._INNER_DP_WORLD
     if isinstance(inner_dp_world, EngineQueues):
         if inner_dp_world.world_size <= 1:
             return

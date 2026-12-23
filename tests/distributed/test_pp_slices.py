@@ -671,14 +671,48 @@ def test_engines_in_other_namespaces_share_a_store_without_meeting(queues):
 def test_every_worker_meets_at_the_engines_barrier():
     store = _store()
     world = 4
+    lock = threading.Lock()
+    events: list[tuple[int, str, int]] = []
+    entered: dict[int, set[int]] = {0: set(), 1: set()}
+    first_ready = threading.Event()
+    second_ready = threading.Event()
+
+    def record(step: int, phase: str, rank: int) -> None:
+        with lock:
+            events.append((step, phase, rank))
+            if phase == "enter":
+                entered[step].add(rank)
+                if step == 0 and len(entered[0]) == world - 1:
+                    first_ready.set()
+                elif step == 1 and len(entered[1]) == world - 1:
+                    second_ready.set()
 
     def meet(rank):
         engine = _engine(store, rank, world, 2)
+        if rank == 0:
+            assert first_ready.wait(TIMEOUT)
+        record(0, "enter", rank)
         engine.barrier()
+        record(0, "exit", rank)
+
+        if rank == 1:
+            assert second_ready.wait(TIMEOUT)
+        record(1, "enter", rank)
         engine.barrier()
+        record(1, "exit", rank)
         return rank
 
     assert _on_every_rank(world, meet) == list(range(world))
+    for step in (0, 1):
+        enter_indices = [
+            i for i, (s, phase, _) in enumerate(events) if s == step and phase == "enter"
+        ]
+        exit_indices = [
+            i for i, (s, phase, _) in enumerate(events) if s == step and phase == "exit"
+        ]
+        assert len(enter_indices) == world
+        assert len(exit_indices) == world
+        assert max(enter_indices) < min(exit_indices)
 
 
 def test_engine_barrier_times_out_when_a_rank_is_missing():
