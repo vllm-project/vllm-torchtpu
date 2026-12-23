@@ -67,6 +67,7 @@ from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.tpu_info import pci_ordered_device
 from vllm_torchtpu.worker import cpu_pinning
+from vllm_torchtpu.worker.kv_budget_pin import pin_kv_budget
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
@@ -830,6 +831,11 @@ class TPUWorker(WorkerBase):
                 local_available / utils.GBYTES,
             )
             local_available = sized
+        # Same budget as an earlier start with the same config, per rank and
+        # before the cross-rank minimum. Not with profile_run skipped: the
+        # block count then comes from num_gpu_blocks_override, not this budget.
+        if not profile_skipped:
+            local_available = pin_kv_budget(self.vllm_config, local_available)
         available = utils.min_across_ep_dp(self.parallel_config, local_available)
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
