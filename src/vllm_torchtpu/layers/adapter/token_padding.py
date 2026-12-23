@@ -44,7 +44,7 @@ class TokenPaddingState:
     # (e.g. non-profiling dummy runs whose query_start_loc[-1] > 0). Updated
     # only on 0 <-> non-zero transitions so steady-state steps do no H2D copy.
     _all_padded_flag: torch.Tensor | None = None
-    _last_all_padded: bool | None = field(default=None, init=False, repr=False)
+    _last_all_padded: bool | None = field(default=None, repr=False)
     _host_all_padded: tuple[torch.Tensor, torch.Tensor] | None = field(
         default=None, init=False, repr=False
     )

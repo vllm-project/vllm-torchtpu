@@ -272,6 +272,7 @@ class RunnerSteps(ModelHooks):
                 sequence_parallel_size=state.sequence_parallel_size,
                 use_device_qsl_mask=state.use_device_qsl_mask,
                 _all_padded_flag=state._all_padded_flag,
+                _last_all_padded=state._last_all_padded,
             )
             token_padding.set_padding_state(runner._token_padding_state)
 

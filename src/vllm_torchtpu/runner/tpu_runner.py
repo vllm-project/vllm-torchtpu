@@ -7288,7 +7288,8 @@ class TPUModelRunner(GPUModelRunner):
         if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
             if device_qsl_mask:
                 # TODO: extend device QSL padding mask to non-ALL layouts,
-                # MXFP4 MoE, and DFlashProposer (block-sized draft steps).
+                # MXFP4 MoE, and DFlashProposer / DSparkProposer (block-sized
+                # draft steps).
                 if self._pcp_enabled or self.pcp_manager is not None:
                     raise NotImplementedError(
                         "tpu_moe_device_padding_mask is only supported with "
