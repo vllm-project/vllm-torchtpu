@@ -290,6 +290,8 @@ def test_build_step0_programs_and_run_draft_model_step0_branch(monkeypatch):
     step0_model = proposer._decode_rows_model
     assert step0_model is not None
     assert bucket_filter.is_assigned(step0_model)
+    assert bucket_filter.module_serves(step0_model, 448)
+    assert not bucket_filter.module_serves(step0_model, 512)
 
     serving_events = []
     orig_serving = bucket_filter.serving
