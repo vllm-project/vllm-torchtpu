@@ -28,7 +28,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
@@ -55,6 +55,15 @@ PACKED_STAGING_ROWS_KEY = "packed_staging_rows"
 # Cap per-call pack/unpack pair counts so precompile builds only bounded
 # buckets ([8, 32, 128]) and transient HBM stays bounded regardless of depth.
 PACKED_STAGE3_CHUNK_MAX = 128
+
+
+class _PreparedPackedSend(NamedTuple):
+    req_id: str
+    req_meta: Any
+    scheduler_ids: tuple[int, ...]
+    src_rows: list[int]
+    draft_src_rows: list[int] | None
+    pool_spans: list[PoolSpanRegistration]
 
 
 @dataclass(frozen=True)
@@ -375,6 +384,14 @@ class PackedStage3StagingController:
         self.draft_send_rows: dict[str, list[int]] = {}
         self.pending_sends: deque[tuple[str, Any]] = deque()
         self.pending_send_ids: set[str] = set()
+        # Async producer packs enqueued on the TPU stream awaiting fence
+        # retirement before controller registration:
+        # deque of (prepared_items, fence_event).
+        self.packing_sends: deque[tuple[list[_PreparedPackedSend], Any]] = deque()
+        self.packing_send_ids: dict[str, tuple[int, tuple[int, ...], int]] = {}
+        # Packing slices cancelled while their TPU pack DMA is still in flight;
+        # skipped at registration and freed only once the pack fence retires.
+        self.cancelled_packing_send_ids: set[str] = set()
         self.recv_rows: dict[str, list[int]] = {}
         self.draft_recv_rows: dict[str, list[int]] = {}
         self.draft_local_offsets: dict[str, int] = {}
@@ -413,6 +430,10 @@ class PackedStage3StagingController:
         return bool(self.pending_sends)
 
     @property
+    def has_packing_sends(self) -> bool:
+        return bool(self.packing_sends)
+
+    @property
     def has_pending_loads(self) -> bool:
         return bool(self.pending_loads)
 
@@ -421,6 +442,14 @@ class PackedStage3StagingController:
         if self.draft_staging is not None:
             tensors.append(self.draft_staging.tensor)
         synchronize_tensors(tensors, wait=True)
+
+    def enqueue_staging_pack_fence(self) -> Any:
+        """Enqueue staging pack writes without blocking and record a stream fence."""
+        tensors = [self.staging.tensor]
+        if self.draft_staging is not None:
+            tensors.append(self.draft_staging.tensor)
+        synchronize_tensors(tensors, wait=False)
+        return record_fence_event()
 
     def release_send_rows(self, req_id: str) -> None:
         rows = self.send_rows.pop(req_id, None)
@@ -603,6 +632,21 @@ class PackedStage3StagingController:
                         )
                     any_known = True
                     continue
+                if s.slice_req_id in self.packing_send_ids:
+                    pack_uuid, pack_ids, pack_tokens = self.packing_send_ids[
+                        s.slice_req_id
+                    ]
+                    if (
+                        pack_uuid != s.slice_uuid
+                        or pack_ids != slice_ids
+                        or pack_tokens != s.slice_num_tokens
+                    ):
+                        raise ValueError(
+                            "Conflicting duplicate packing Stage-3 producer "
+                            f"registration for req_id={s.slice_req_id}"
+                        )
+                    any_known = True
+                    continue
                 if s.slice_req_id in self.pending_send_ids:
                     for pending_id, pending_meta in self.pending_sends:
                         if pending_id != s.slice_req_id:
@@ -644,6 +688,122 @@ class PackedStage3StagingController:
             self.pending_send_ids.add(entry.slice_req_id)
         return multi_slice_groups
 
+    def cancel_packing_send_slices(
+        self, slice_req_ids: set[str]
+    ) -> list[tuple[str, int]]:
+        """Mark still-packing sibling slices cancelled without freeing rows early.
+
+        Staging rows remain held until ``drain_packing_sends()`` observes the
+        in-flight pack fence retire, avoiding DMA use-after-free while skipping
+        controller registration for the cancelled slices.
+        """
+        if not slice_req_ids or not self.packing_send_ids:
+            return []
+        cancelled: list[tuple[str, int]] = []
+        for req_id, (uuid, _, _) in self.packing_send_ids.items():
+            if (
+                req_id in slice_req_ids
+                and req_id not in self.cancelled_packing_send_ids
+            ):
+                self.cancelled_packing_send_ids.add(req_id)
+                cancelled.append((req_id, uuid))
+        return cancelled
+
+    def _clear_packing_send_batch(
+        self,
+        prepared: Sequence[_PreparedPackedSend],
+        *,
+        return_rows: bool,
+    ) -> None:
+        for item in prepared:
+            self.packing_send_ids.pop(item.req_id, None)
+            if return_rows:
+                self.cancelled_packing_send_ids.discard(item.req_id)
+                self.rows.give(item.src_rows)
+                if item.draft_src_rows is not None and self.draft_rows is not None:
+                    self.draft_rows.give(item.draft_src_rows)
+
+    def _register_packed_send_batch(
+        self,
+        prepared: Sequence[_PreparedPackedSend],
+        register_one: Callable[
+            [str, Any, tuple[int, ...], list[int], list[PoolSpanRegistration]], bool
+        ],
+    ) -> None:
+        for idx, item in enumerate(prepared):
+            if item.req_id in self.cancelled_packing_send_ids:
+                self.cancelled_packing_send_ids.discard(item.req_id)
+                self.rows.give(item.src_rows)
+                if item.draft_src_rows is not None and self.draft_rows is not None:
+                    self.draft_rows.give(item.draft_src_rows)
+                continue
+            try:
+                registered = register_one(
+                    item.req_id,
+                    item.req_meta,
+                    item.scheduler_ids,
+                    item.src_rows,
+                    item.pool_spans,
+                )
+            except Exception:
+                # Only return rows for later unattempted requests; the current
+                # request's rows may already be referenced by a live controller
+                # registration if register_one failed after registering.
+                for rem in prepared[idx + 1 :]:
+                    self.cancelled_packing_send_ids.discard(rem.req_id)
+                    self.rows.give(rem.src_rows)
+                    if rem.draft_src_rows is not None and self.draft_rows is not None:
+                        self.draft_rows.give(rem.draft_src_rows)
+                raise
+            if registered:
+                self.send_rows[item.req_id] = item.src_rows
+                if item.draft_src_rows is not None:
+                    self.draft_send_rows[item.req_id] = item.draft_src_rows
+            else:
+                self.rows.give(item.src_rows)
+                if item.draft_src_rows is not None and self.draft_rows is not None:
+                    self.draft_rows.give(item.draft_src_rows)
+
+    def drain_packing_sends(
+        self,
+        *,
+        register_one: Callable[
+            [str, Any, tuple[int, ...], list[int], list[PoolSpanRegistration]], bool
+        ],
+        wait: bool = False,
+    ) -> int:
+        """Register async-packed sends once their TPU pack fence retires.
+
+        When ``wait=False``, polls non-blockingly in FIFO order and stops at
+        the first still-running pack. When ``wait=True``, synchronizes every
+        currently queued pack fence before registering.
+        """
+        drained = 0
+        while self.packing_sends:
+            prepared, event = self.packing_sends[0]
+            if not wait:
+                try:
+                    retired = event_is_retired(event)
+                except Exception:
+                    self.packing_sends.popleft()
+                    self._clear_packing_send_batch(prepared, return_rows=True)
+                    raise
+                if not retired:
+                    break
+                self.packing_sends.popleft()
+                self._clear_packing_send_batch(prepared, return_rows=False)
+            else:
+                self.packing_sends.popleft()
+                try:
+                    event.synchronize()
+                except Exception:
+                    self._clear_packing_send_batch(prepared, return_rows=True)
+                    raise
+                self._clear_packing_send_batch(prepared, return_rows=False)
+            self._register_packed_send_batch(prepared, register_one)
+            drained += len(prepared)
+        return drained
+
     def drain_pending_sends(
         self,
         *,
@@ -656,8 +816,13 @@ class PackedStage3StagingController:
             [str, Any, tuple[int, ...], list[int], list[PoolSpanRegistration]], bool
         ],
         draft_row_bytes: int = 0,
+        asynchronous: bool = False,
     ) -> None:
         """Pack as many queued sends as fit in HBM staging and register them.
+
+        When ``asynchronous=True``, enqueues the pack DMA and records a stream
+        fence event into ``self.packing_sends`` without blocking the host;
+        callers complete registration via :meth:`drain_packing_sends`.
 
         ``register_one`` returns ``True`` when the registration succeeded and
         now owns ``src_rows``, or ``False`` when the registration was already
@@ -715,50 +880,18 @@ class PackedStage3StagingController:
         if not batch:
             return
 
+        prepared: list[_PreparedPackedSend] = []
+        event: Any = None
         try:
-            all_blocks: list[int] = []
-            all_rows: list[int] = []
-            all_draft_blocks: list[int] = []
-            all_draft_rows: list[int] = []
-            for req_id, _, scheduler_ids, src_rows, first_swa, draft_src_rows in batch:
-                all_blocks.extend(scheduler_ids)
-                all_rows.extend(src_rows)
-                if draft_src_rows is not None:
-                    draft_ids: Sequence[int] = scheduler_ids[first_swa:]
-                    if self.draft_block_translator is not None:
-                        draft_ids = self.draft_block_translator(
-                            draft_ids, f"stage3_pack req_id={req_id}"
-                        )
-                    all_draft_blocks.extend(draft_ids)
-                    all_draft_rows.extend(draft_src_rows)
-            pack_blocks_chunked(
-                self.staging, all_blocks, all_rows, chunk_max=self.chunk_max
-            )
-            if self.draft_staging is not None and all_draft_blocks:
-                pack_blocks_chunked(
-                    self.draft_staging,
-                    all_draft_blocks,
-                    all_draft_rows,
-                    chunk_max=self.chunk_max,
-                )
-            self.sync_staging()
-        except Exception:
-            for _, _, _, src_rows, _, draft_src_rows in batch:
-                self.rows.give(src_rows)
-                if draft_src_rows is not None and self.draft_rows is not None:
-                    self.draft_rows.give(draft_src_rows)
-            raise
-
-        for idx, (
-            req_id,
-            req_meta,
-            scheduler_ids,
-            src_rows,
-            first_swa,
-            draft_src_rows,
-        ) in enumerate(batch):
-            num_tokens = int(req_meta.num_tokens or 0)
-            try:
+            for (
+                req_id,
+                req_meta,
+                scheduler_ids,
+                src_rows,
+                first_swa,
+                draft_src_rows,
+            ) in batch:
+                num_tokens = int(req_meta.num_tokens or 0)
                 pool_spans = [
                     lower_symmetric_identity_spans(
                         tag=self.tag,
@@ -785,33 +918,63 @@ class PackedStage3StagingController:
                             block_ids=draft_src_rows,
                         )
                     )
-            except Exception:
-                for _, _, _, rem_rows, _, rem_draft in batch[idx:]:
-                    self.rows.give(rem_rows)
-                    if rem_draft is not None and self.draft_rows is not None:
-                        self.draft_rows.give(rem_draft)
-                raise
-            try:
-                registered = register_one(
-                    req_id, req_meta, scheduler_ids, src_rows, pool_spans
+                prepared.append(
+                    _PreparedPackedSend(
+                        req_id=req_id,
+                        req_meta=req_meta,
+                        scheduler_ids=scheduler_ids,
+                        src_rows=src_rows,
+                        draft_src_rows=draft_src_rows,
+                        pool_spans=pool_spans,
+                    )
                 )
-            except Exception:
-                # Only return rows for later unattempted requests; the current
-                # request's rows may already be referenced by a live controller
-                # registration if register_one failed after registering.
-                for _, _, _, rem_rows, _, rem_draft in batch[idx + 1 :]:
-                    self.rows.give(rem_rows)
-                    if rem_draft is not None and self.draft_rows is not None:
-                        self.draft_rows.give(rem_draft)
-                raise
-            if registered:
-                self.send_rows[req_id] = src_rows
+            all_blocks: list[int] = []
+            all_rows: list[int] = []
+            all_draft_blocks: list[int] = []
+            all_draft_rows: list[int] = []
+            for req_id, _, scheduler_ids, src_rows, first_swa, draft_src_rows in batch:
+                all_blocks.extend(scheduler_ids)
+                all_rows.extend(src_rows)
                 if draft_src_rows is not None:
-                    self.draft_send_rows[req_id] = draft_src_rows
+                    draft_ids: Sequence[int] = scheduler_ids[first_swa:]
+                    if self.draft_block_translator is not None:
+                        draft_ids = self.draft_block_translator(
+                            draft_ids, f"stage3_pack req_id={req_id}"
+                        )
+                    all_draft_blocks.extend(draft_ids)
+                    all_draft_rows.extend(draft_src_rows)
+            pack_blocks_chunked(
+                self.staging, all_blocks, all_rows, chunk_max=self.chunk_max
+            )
+            if self.draft_staging is not None and all_draft_blocks:
+                pack_blocks_chunked(
+                    self.draft_staging,
+                    all_draft_blocks,
+                    all_draft_rows,
+                    chunk_max=self.chunk_max,
+                )
+            if asynchronous:
+                event = self.enqueue_staging_pack_fence()
             else:
+                self.sync_staging()
+        except Exception:
+            for _, _, _, src_rows, _, draft_src_rows in batch:
                 self.rows.give(src_rows)
                 if draft_src_rows is not None and self.draft_rows is not None:
                     self.draft_rows.give(draft_src_rows)
+            raise
+
+        if asynchronous:
+            for item in prepared:
+                self.packing_send_ids[item.req_id] = (
+                    int(item.req_meta.uuid),
+                    item.scheduler_ids,
+                    int(item.req_meta.num_tokens or 0),
+                )
+            self.packing_sends.append((prepared, event))
+            return
+
+        self._register_packed_send_batch(prepared, register_one)
 
     def enqueue_load(
         self,

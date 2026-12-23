@@ -33,6 +33,7 @@ def make_manager(
     num_tokens_paddings: list[int] | None = None,
     pcp_enabled: bool = False,
     mtp_enabled: bool = False,
+    is_dspark_pd_producer: bool = False,
     device: torch.device | str = "cpu",
 ):
     speculative_config = (
@@ -50,6 +51,7 @@ def make_manager(
         _pcp_enabled=pcp_enabled,
         _mtp_enabled=mtp_enabled,
         _mtp_prefill_only=pcp_enabled and mtp_enabled,
+        _is_dspark_pd_producer=is_dspark_pd_producer,
     )
     return StructuredDecodingManager(runner)
 

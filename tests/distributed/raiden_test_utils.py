@@ -412,4 +412,5 @@ def minimax_m3_vllm_config(
         ),
         additional_config=None,
         speculative_config=None,
+        scheduler_config=SimpleNamespace(async_scheduling=False),
     )

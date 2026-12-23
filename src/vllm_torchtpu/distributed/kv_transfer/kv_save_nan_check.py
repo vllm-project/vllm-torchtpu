@@ -136,12 +136,26 @@ class SupportsKVSaveNanCheck(Protocol):
     def wait_for_save(self, nan_check: KVSaveNanCheck | None = None) -> None: ...
 
 
+@runtime_checkable
+class SupportsWaitForPackedSends(Protocol):
+    """Connector that retires async Stage-3 packed sends without a forward."""
+
+    def wait_for_packed_sends(self) -> None: ...
+
+
 def _leaf_connectors(connector: KVConnectorBase_V1) -> Iterator[KVConnectorBase_V1]:
     if isinstance(connector, MultiConnector):
         for child in connector._connectors:
             yield from _leaf_connectors(child)
     else:
         yield connector
+
+
+def wait_for_packed_sends(connector: KVConnectorBase_V1) -> None:
+    """Retire async Stage-3 packed sends on every leaf connector that supports it."""
+    for child in _leaf_connectors(connector):
+        if isinstance(child, SupportsWaitForPackedSends):
+            child.wait_for_packed_sends()
 
 
 def begin_kv_save_nan_check(connector: KVConnectorBase_V1) -> KVSaveNanCheck | None:

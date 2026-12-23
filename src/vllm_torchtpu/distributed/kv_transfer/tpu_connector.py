@@ -860,6 +860,19 @@ def pd_staging_hbm_reserve_bytes(
     return packed_staging_hbm_reserve_bytes(rows, kv_cache_spec)
 
 
+def is_dspark_pd_producer(vllm_config: VllmConfig) -> bool:
+    """True when this engine is a Raiden KV producer running DSpark prefill."""
+    transfer_config = vllm_config.kv_transfer_config
+    speculative_config = vllm_config.speculative_config
+    return bool(
+        transfer_config is not None
+        and transfer_config.is_kv_producer
+        and raiden_connector_extra_config(vllm_config) is not None
+        and speculative_config is not None
+        and speculative_config.method == "dspark"
+    )
+
+
 def supports_dspark_pd_producer_without_unified_pool(
     vllm_config: VllmConfig,
 ) -> bool:
@@ -1246,12 +1259,23 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         pass
 
     def wait_for_save(self):
-        """No-op. See comment in vllm_torchtpu's TPUConnector: reqs_to_send is
-        only populated after the request finishes prefill, at which point
-        total_num_scheduled_tokens may be 0 and wait_for_save is not called
-        by the KVConnectorModelRunnerMixin. We run the send from
-        start_load_kv -> process_send_load instead."""
-        pass
+        """Retire async-packed Stage-3 sends enqueued before this step's forward.
+
+        For non-packed sends this remains a no-op: reqs_to_send is populated
+        after prefill finishes, so sends run from start_load_kv ->
+        process_send_load instead. Under async scheduling with packed Stage-3
+        staging, start_load_kv enqueues the pack DMA behind the previous step's
+        forward without blocking; wait_for_save runs after sample_tokens has
+        retired that previous forward, so synchronizing the pre-forward pack
+        fence completes in sub-millisecond time while the current forward runs.
+        """
+        self.wait_for_packed_sends()
+
+    def wait_for_packed_sends(self) -> None:
+        """Synchronize pre-forward async Stage-3 pack fences on the worker."""
+        worker = self.connector_worker
+        if isinstance(worker, TPURaidenConnectorWorker):
+            worker.wait_for_packed_sends()
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         assert self.connector_worker is not None
@@ -4999,7 +5023,13 @@ class TPURaidenConnectorWorker:
                 # its own forward: the runner instead fences every KV write
                 # of that step under the sampled-token copy (sample_tokens),
                 # which the consumer's pull is gated on.
-                synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
+                # Packed Stage-3 sends pack on the TPU stream (FIFO after prior
+                # KV writes) and fence staging before registering; only enqueue
+                # deferred KV writes here without stalling on an in-flight step.
+                synchronize_tensors(
+                    self._flattened_kv_cache_tensors(),
+                    wait=not self._async_packed_sends_enabled(),
+                )
             if self._raiden_stage3_enabled():
                 if _use_raiden_dsv4_admission():
                     self._register_stage3_request_blocks_dsv4(metadata)
@@ -5701,49 +5731,23 @@ class TPURaidenConnectorWorker:
             }
             logger.info("%s", json.dumps(event, sort_keys=True))
 
-    def _enqueue_and_drain_stage3_packed_sends(
-        self,
-        *,
-        metadata: TPUConnectorMetadata,
-        page_tokens: int,
-        src_dcp_size: int,
-    ) -> None:
-        packed = self._stage3_packed
-        if packed is None:
-            return
-        multi_slices = packed.enqueue_sends(
-            reqs_to_send=metadata.reqs_to_send,
-            page_tokens=page_tokens,
-            src_dcp_size=src_dcp_size,
-            terminal_sends=self._stage3_terminal_sends,
-            registered_sends=self._stage3_registered_sends,
+    def _async_packed_sends_enabled(self) -> bool:
+        return bool(
+            self.is_producer
+            and self._stage3_packed is not None
+            and self.vllm_config.scheduler_config.async_scheduling
+            and self._stage3_packed.staging.tensor.device.type != "cpu"
         )
-        for base_req_id, slice_ids in multi_slices.items():
-            self._stage3_send_slices[base_req_id] = set(slice_ids)
-            self._stage3_send_slice_outcomes.setdefault(base_req_id, {})
-            for sid in slice_ids:
-                self._stage3_send_slice_to_base[sid] = base_req_id
-        self._drain_stage3_packed_pending_sends()
 
-    def _drain_stage3_packed_pending_sends(self) -> None:
+    def _make_stage3_packed_register_one(self):
         packed = self._stage3_packed
-        if packed is None or not packed.has_pending_sends:
-            return
+        assert packed is not None
         facade, _ = self._require_stage3_controller()
         if self._raiden_work_unit is None:
             raise RuntimeError("Stage-3 producer work unit is not registered")
         parallelism = self._raiden_transfer_parallelism()
         transfer_rank = self._local_raiden_transfer_rank()
         page_tokens = int(self.vllm_config.cache_config.block_size)
-        src_dcp_size = max(
-            1, int(self.vllm_config.parallel_config.decode_context_parallel_size or 1)
-        )
-        row_bytes = self._stage3_row_geometry[packed.tag][0]
-        draft_row_bytes = (
-            self._stage3_row_geometry[packed.draft_tag][0]
-            if packed.draft_tag is not None
-            else 0
-        )
 
         def _register_one(
             req_id: str,
@@ -5823,6 +5827,65 @@ class TPURaidenConnectorWorker:
             logger.info("%s", json.dumps(event, sort_keys=True))
             return True
 
+        return _register_one
+
+    def _drain_stage3_packed_packing_sends(self, *, wait: bool = False) -> int:
+        packed = self._stage3_packed
+        if packed is None or not packed.has_packing_sends:
+            return 0
+        return packed.drain_packing_sends(
+            register_one=self._make_stage3_packed_register_one(),
+            wait=wait,
+        )
+
+    def wait_for_packed_sends(self) -> None:
+        """Synchronize pre-forward async Stage-3 pack fences and register them."""
+        if not self.is_producer or self._stage3_packed is None:
+            return
+        self._drain_stage3_packed_packing_sends(wait=True)
+
+    def _enqueue_and_drain_stage3_packed_sends(
+        self,
+        *,
+        metadata: TPUConnectorMetadata,
+        page_tokens: int,
+        src_dcp_size: int,
+    ) -> None:
+        packed = self._stage3_packed
+        if packed is None:
+            return
+        if packed.has_packing_sends:
+            self._drain_stage3_packed_packing_sends(wait=False)
+        multi_slices = packed.enqueue_sends(
+            reqs_to_send=metadata.reqs_to_send,
+            page_tokens=page_tokens,
+            src_dcp_size=src_dcp_size,
+            terminal_sends=self._stage3_terminal_sends,
+            registered_sends=self._stage3_registered_sends,
+        )
+        for base_req_id, slice_ids in multi_slices.items():
+            self._stage3_send_slices[base_req_id] = set(slice_ids)
+            self._stage3_send_slice_outcomes.setdefault(base_req_id, {})
+            for sid in slice_ids:
+                self._stage3_send_slice_to_base[sid] = base_req_id
+        self._drain_stage3_packed_pending_sends()
+
+    def _drain_stage3_packed_pending_sends(self) -> None:
+        packed = self._stage3_packed
+        if packed is None or not packed.has_pending_sends:
+            return
+        parallelism = self._raiden_transfer_parallelism()
+        transfer_rank = self._local_raiden_transfer_rank()
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        src_dcp_size = max(
+            1, int(self.vllm_config.parallel_config.decode_context_parallel_size or 1)
+        )
+        row_bytes = self._stage3_row_geometry[packed.tag][0]
+        draft_row_bytes = (
+            self._stage3_row_geometry[packed.draft_tag][0]
+            if packed.draft_tag is not None
+            else 0
+        )
         packed.drain_pending_sends(
             page_tokens=page_tokens,
             src_dcp_size=src_dcp_size,
@@ -5830,7 +5893,8 @@ class TPURaidenConnectorWorker:
             transfer_parallelism=parallelism,
             row_bytes=row_bytes,
             draft_row_bytes=draft_row_bytes,
-            register_one=_register_one,
+            register_one=self._make_stage3_packed_register_one(),
+            asynchronous=self._async_packed_sends_enabled(),
         )
 
     def _stage3_packed_reclaim_delay_s(self) -> float:
@@ -6824,6 +6888,21 @@ class TPURaidenConnectorWorker:
                     exc,
                 )
             self._stage3_send_outcomes[entry.slice_req_id] = "cancelled"
+        packing_cancelled = self._stage3_packed.cancel_packing_send_slices(expected)
+        for slice_req_id, slice_uuid in packing_cancelled:
+            try:
+                facade.cancel_request_blocks_if_unclaimed(
+                    req_id=slice_req_id, uuid=slice_uuid
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning(
+                    "Best-effort seal failed for cancelled packing sibling slice "
+                    "req_id=%s uuid=%d: %s",
+                    slice_req_id,
+                    slice_uuid,
+                    exc,
+                )
+            self._stage3_send_outcomes[slice_req_id] = "cancelled"
 
     def _stage3_bases_with_terminal_sibling(self) -> set[str]:
         bases = {
@@ -8666,6 +8745,11 @@ class TPURaidenConnectorWorker:
             for req_id in failed_recving:
                 self._legacy_submitted_loads.discard(str(req_id))
         if self.is_producer and self._raiden_stage3_enabled():
+            if (
+                self._stage3_packed is not None
+                and self._stage3_packed.has_packing_sends
+            ):
+                self._drain_stage3_packed_packing_sends(wait=False)
             # The native manager's third tuple is named failed_recving for
             # historical pull semantics, but ReshardPush sender failures are
             # reported there too. Native completion is per transfer plan, so

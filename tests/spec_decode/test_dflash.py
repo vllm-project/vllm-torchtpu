@@ -1332,6 +1332,7 @@ def _make_prefill_skip_proposer(
     block_size: int = 128,
     dcp_size: int = 8,
     async_scheduling: bool = False,
+    is_dspark_pd_producer: bool = False,
     dp_lockstep: bool = False,
 ):
     proposer = _make_proposer(draft_tp=8, target_tp=8)
@@ -1345,6 +1346,7 @@ def _make_prefill_skip_proposer(
     )
     proposer.runner = SimpleNamespace(
         _draft_hbm_slot_lut=lut,
+        _is_dspark_pd_producer=is_dspark_pd_producer,
         input_batch=SimpleNamespace(
             block_table=[bt],
             num_computed_tokens_cpu=num_computed,
@@ -1380,7 +1382,7 @@ def test_prepare_prefill_handoff_skips_zero_draft_slot_chunks():
         position_ids=torch.zeros(8192, dtype=torch.int32),
     )
     proposer.draft_chunks = [chunk_early]
-    proposer.prepare_prefill_handoff()
+    assert proposer.prepare_prefill_handoff() is False
     proposer._update_context_kv.assert_not_called()
     assert proposer._prefill_draft_kv_chunks_skipped == 1
     assert proposer._prefill_draft_kv_chunks_total == 1
@@ -1397,7 +1399,7 @@ def test_prepare_prefill_handoff_skips_zero_draft_slot_chunks():
         position_ids=torch.zeros(4096, dtype=torch.int32),
     )
     proposer.draft_chunks = [chunk_tail]
-    proposer.prepare_prefill_handoff()
+    assert proposer.prepare_prefill_handoff() is True
     proposer._update_context_kv.assert_called_once_with([chunk_tail])
     assert proposer._prefill_draft_kv_chunks_skipped == 1
     assert proposer._prefill_draft_kv_chunks_total == 2
@@ -1543,5 +1545,45 @@ def test_prepare_prefill_handoff_fails_closed_on_unsafe_conditions(case):
     if case == "non_all_layout":
         chunk.sequence_layout_plan = SimpleNamespace(kind=SequenceLayoutKind.PARTIAL)
     proposer.draft_chunks = [chunk]
-    proposer.prepare_prefill_handoff()
+    assert proposer.prepare_prefill_handoff() is True
     proposer._update_context_kv.assert_called_once_with([chunk])
+
+
+def test_prepare_prefill_handoff_async_producer_skips_zero_slot_chunks():
+    """An async DSpark PD producer only runs deterministic prompt prefill, so
+    compact draft zero-slot skipping stays enabled and returns False."""
+    lut = np.zeros(10, dtype=np.int32)
+    lut[8] = 2
+    bt = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.int32)
+    proposer = _make_prefill_skip_proposer(
+        lut=lut,
+        block_table_tensor=bt,
+        num_computed=np.array([0], dtype=np.int32),
+        async_scheduling=True,
+        is_dspark_pd_producer=True,
+    )
+    chunk = _make_chunk(
+        num_reqs=1,
+        start_index=0,
+        device=torch.device("cpu"),
+        query_start_loc_np=np.array([0, 4096], dtype=np.int32),
+        position_ids=torch.zeros(4096, dtype=torch.int32),
+    )
+    proposer.draft_chunks = [chunk]
+    assert proposer.prepare_prefill_handoff() is False
+    proposer._update_context_kv.assert_not_called()
+
+    # Tail chunk touching bid 8 (lut=2) still executes and returns True.
+    proposer.runner.input_batch.num_computed_tokens_cpu = np.array(
+        [7 * 1024], dtype=np.int32
+    )
+    chunk_tail = _make_chunk(
+        num_reqs=1,
+        start_index=0,
+        device=torch.device("cpu"),
+        query_start_loc_np=np.array([0, 1024], dtype=np.int32),
+        position_ids=torch.zeros(1024, dtype=torch.int32),
+    )
+    proposer.draft_chunks = [chunk_tail]
+    assert proposer.prepare_prefill_handoff() is True
+    proposer._update_context_kv.assert_called_once_with([chunk_tail])

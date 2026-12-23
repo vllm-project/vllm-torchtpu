@@ -64,9 +64,11 @@ class StructuredDecodingManager:
         # Only needed with speculative decoding:
         # one row per draft position of the chunk's target_logits, which is
         # padded to a num-tokens bucket (up to max_num_reqs * (1 + K) rows).
-        # Prefill-only MTP skips _precompile_rejection_sampler(), so we
-        # skip it here as well.
-        if runner.speculative_config is not None and not runner._mtp_prefill_only:
+        # Prefill-only MTP and DSpark PD producers skip
+        # _precompile_rejection_sampler(), so skip it here as well.
+        if runner.speculative_config is not None and not (
+            runner._mtp_prefill_only or runner._is_dspark_pd_producer
+        ):
             from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
             num_spec_tokens = runner.speculative_config.num_speculative_tokens

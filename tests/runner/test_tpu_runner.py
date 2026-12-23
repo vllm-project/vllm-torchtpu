@@ -964,6 +964,7 @@ def test_get_finished_kv_transfers_drains_invalid_block_ids(
 def test_no_forward_output_preserves_invalid_block_ids():
     runner = SimpleNamespace(
         maybe_setup_kv_connector=MagicMock(),
+        maybe_wait_for_packed_kv_sends=MagicMock(),
         get_finished_kv_transfers=MagicMock(
             return_value=(
                 set(),

@@ -184,6 +184,19 @@ def patch_scheduler_init() -> None:
                 f"got {type(self).__name__}"
             )
         original_init(self, vllm_config, *args, **kwargs)
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            is_dspark_pd_producer,
+        )
+
+        if is_dspark_pd_producer(vllm_config):
+            # A DSpark PD producer only runs prompt prefill (max_tokens=1) and
+            # never verifies drafts. Zeroing num_spec_tokens suppresses
+            # upstream pad_spec_decode on 1-token prefix-cache / offload hits
+            # and avoids reserving speculative lookahead blocks.
+            self.num_spec_tokens = 0
+            self.num_lookahead_tokens = 0
+            self._spec_decode_step_blocks = 0
+            self.dynamic_sd_lookup = None
         if send_completion:
             if self.finished_req_ids_dict is not None:
                 raise ValueError(

@@ -865,8 +865,9 @@ class DFlashProposer:
         scatter is bit-exact identical to executing it.
 
         Fails closed (returns ``True``) whenever the compact LUT is absent,
-        positions are overridden, PCP/async-scheduling/DP-lockstep is active,
-        or block-table bounds cannot be verified.
+        positions are overridden, PCP/DP-lockstep is active, non-producer
+        async scheduling is active (whose optimistic spec positions can roll
+        back on device), or block-table bounds cannot be verified.
         """
         lut = self.runner._draft_hbm_slot_lut
         if lut is None or self._dp_lockstep_sharded():
@@ -877,7 +878,10 @@ class DFlashProposer:
             return True
         if chunk.sequence_layout_plan.kind is not SequenceLayoutKind.ALL:
             return True
-        if self.vllm_config.scheduler_config.async_scheduling:
+        if (
+            self.vllm_config.scheduler_config.async_scheduling
+            and not self.runner._is_dspark_pd_producer
+        ):
             return True
         input_batch = self.runner.input_batch
         if input_batch is None or input_batch.block_table is None:
@@ -939,12 +943,15 @@ class DFlashProposer:
         return extra_chunks
 
     @torch.no_grad()
-    def prepare_prefill_handoff(self) -> None:
+    def prepare_prefill_handoff(self) -> bool:
         """Build draft context without proposing tokens on a PD producer.
 
-        The caller must materialize cache writes before publishing the handoff.
-        Missing aux states are an error here: transferring target KV alone is
-        insufficient to resume DFlash/DSpark on the consumer.
+        Returns ``True`` when at least one draft context KV update was emitted,
+        or ``False`` when every chunk had zero active compact draft slots and
+        was skipped. The caller must materialize cache writes before publishing
+        the handoff whenever ``True`` is returned. Missing aux states are an
+        error here: transferring target KV alone is insufficient to resume
+        DFlash/DSpark on the consumer.
         """
         chunks = self.draft_chunks
         if not chunks:
@@ -957,7 +964,7 @@ class DFlashProposer:
                 )
         if self._dp_lockstep_sharded():
             self._update_context_kv(chunks)
-            return
+            return True
         active_chunks = [
             chunk for chunk in chunks if self._chunk_has_active_draft_slots(chunk)
         ]
@@ -980,6 +987,8 @@ class DFlashProposer:
             self._prefill_draft_kv_chunks_total += len(chunks)
         if active_chunks:
             self._update_context_kv(active_chunks)
+            return True
+        return False
 
     @torch.no_grad()
     def propose(

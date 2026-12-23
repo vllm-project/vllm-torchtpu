@@ -365,6 +365,7 @@ class TestRingStepPosting:
             _update_states=lambda _so: None,
             scheduler_config=SimpleNamespace(async_scheduling=False),
             _mtp_prefill_only=False,
+            _is_dspark_pd_producer=False,
             _reorder_batch_for_rpa=lambda _so: (0, 0),
             _count_input_chunks=lambda _so: (2, 1),
             _any_decode=lambda _so: False,

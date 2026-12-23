@@ -45,6 +45,9 @@ from vllm_torchtpu.core.external_prefix_probe import (
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     TPUConnectorMetadata,
 )
+from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
+    SupportsWaitForPackedSends,
+)
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -502,6 +505,12 @@ class TPUMultiConnector(MultiConnector):
             fn = getattr(c, "register_runner", None)
             if fn is not None:
                 fn(runner)
+
+    def wait_for_packed_sends(self) -> None:
+        """Retire pre-forward async Stage-3 packed sends on child connectors."""
+        for c in self._connectors:
+            if isinstance(c, SupportsWaitForPackedSends):
+                c.wait_for_packed_sends()
 
     def attach_block_pool(self, block_pool) -> None:
         # Forward EvictionAwareConnector binding to children that implement it

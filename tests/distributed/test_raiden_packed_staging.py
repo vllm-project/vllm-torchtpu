@@ -2705,3 +2705,418 @@ class TestStage3SlicedConsumerLifecycle:
         assert packed.rows.num_free == 4
         assert not worker._stage3_recv_slices
         assert not worker._stage3_packed_retry_state
+
+
+class _FakePackEvent:
+    def __init__(self, *, retired: bool = False, fail_on_sync: bool = False) -> None:
+        self.retired = retired
+        self.fail_on_sync = fail_on_sync
+        self.sync_calls = 0
+
+    def query(self) -> bool:
+        return self.retired
+
+    def synchronize(self) -> None:
+        self.sync_calls += 1
+        if self.fail_on_sync:
+            raise RuntimeError("tpu pack fault")
+        self.retired = True
+
+
+class TestStage3AsyncPackedSends:
+    def test_async_pack_fence_fifo_drain_and_duplicate_checks(self):
+        """asynchronous=True packs without sync_staging, tracks packing_send_ids
+        against replays, and registers in FIFO order once fence events retire."""
+        staging = MagicMock(
+            pools=["pool0"],
+            tensor=SimpleNamespace(device=SimpleNamespace(type="tpu")),
+        )
+        ctrl = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED, staging=staging, rows=StagingRows(4)
+        )
+        sync_calls: list[str] = []
+        fence_events: list[_FakePackEvent] = []
+        ctrl.sync_staging = (  # type: ignore[method-assign]
+            lambda: sync_calls.append("sync")
+        )
+
+        def _fake_fence() -> _FakePackEvent:
+            ev = _FakePackEvent(retired=False)
+            fence_events.append(ev)
+            return ev
+
+        ctrl.enqueue_staging_pack_fence = _fake_fence  # type: ignore[method-assign]
+
+        ctrl.enqueue_sends(
+            reqs_to_send={
+                "r1": SendMeta(
+                    uuid=10,
+                    local_block_ids=[1, 2],
+                    num_tokens=1024,
+                    expiration_time=9e9,
+                ),
+                "r2": SendMeta(
+                    uuid=20,
+                    local_block_ids=[3, 4],
+                    num_tokens=1024,
+                    expiration_time=9e9,
+                ),
+            },
+            page_tokens=128,
+            src_dcp_size=4,
+            terminal_sends={},
+            registered_sends={},
+        )
+        registered: list[tuple[str, list[int]]] = []
+
+        def _register_one(req_id, _meta, _ids, src_rows, _spans) -> bool:
+            registered.append((req_id, list(src_rows)))
+            return True
+
+        ctrl.drain_pending_sends(
+            page_tokens=128,
+            src_dcp_size=4,
+            transfer_rank=0,
+            transfer_parallelism=1,
+            row_bytes=128,
+            register_one=_register_one,
+            asynchronous=True,
+        )
+        assert not sync_calls
+        assert len(fence_events) == 1
+        assert ctrl.has_packing_sends
+        assert set(ctrl.packing_send_ids) == {"r1", "r2"}
+        assert registered == []
+        assert ctrl.rows.num_free == 0
+
+        # Identical replay while packing is ignored; conflicting replay raises.
+        ctrl.enqueue_sends(
+            reqs_to_send={
+                "r1": SendMeta(
+                    uuid=10,
+                    local_block_ids=[1, 2],
+                    num_tokens=1024,
+                    expiration_time=9e9,
+                )
+            },
+            page_tokens=128,
+            src_dcp_size=4,
+            terminal_sends={},
+            registered_sends={},
+        )
+        assert not ctrl.has_pending_sends
+        with pytest.raises(ValueError, match="Conflicting duplicate packing"):
+            ctrl.enqueue_sends(
+                reqs_to_send={
+                    "r1": SendMeta(
+                        uuid=99,
+                        local_block_ids=[1, 2],
+                        num_tokens=1024,
+                        expiration_time=9e9,
+                    )
+                },
+                page_tokens=128,
+                src_dcp_size=4,
+                terminal_sends={},
+                registered_sends={},
+            )
+
+        # Non-blocking drain does nothing while event is unretired.
+        assert ctrl.drain_packing_sends(register_one=_register_one, wait=False) == 0
+        assert registered == []
+
+        # Once retired, non-blocking drain registers both sends and clears state.
+        fence_events[0].retired = True
+        assert ctrl.drain_packing_sends(register_one=_register_one, wait=False) == 2
+        assert [r for r, _ in registered] == ["r1", "r2"]
+        assert not ctrl.has_packing_sends
+        assert not ctrl.packing_send_ids
+        assert set(ctrl.send_rows) == {"r1", "r2"}
+        assert fence_events[0].sync_calls == 1
+
+    def test_async_pack_drain_wait_true_handles_cancel_and_errors(self):
+        """wait=True synchronizes unretired events, returns cancelled rows, and
+        reclaims rows cleanly when event.synchronize() or register_one fails."""
+        staging = MagicMock(
+            pools=["pool0"],
+            tensor=SimpleNamespace(device=SimpleNamespace(type="tpu")),
+        )
+        ctrl = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED, staging=staging, rows=StagingRows(4)
+        )
+        events: list[_FakePackEvent] = []
+        ctrl.enqueue_staging_pack_fence = (  # type: ignore[method-assign]
+            lambda: events[-1]
+        )
+
+        # Batch 1: r_ok registers, r_cancel returns False -> frees its 2 rows.
+        events.append(_FakePackEvent(retired=False))
+        ctrl.enqueue_sends(
+            reqs_to_send={
+                "r_ok": SendMeta(
+                    uuid=1, local_block_ids=[1, 2], num_tokens=1024, expiration_time=9e9
+                ),
+                "r_cancel": SendMeta(
+                    uuid=2, local_block_ids=[3, 4], num_tokens=1024, expiration_time=9e9
+                ),
+            },
+            page_tokens=128,
+            src_dcp_size=4,
+            terminal_sends={},
+            registered_sends={},
+        )
+        ctrl.drain_pending_sends(
+            page_tokens=128,
+            src_dcp_size=4,
+            transfer_rank=0,
+            transfer_parallelism=1,
+            row_bytes=128,
+            register_one=lambda *_a: True,
+            asynchronous=True,
+        )
+        drained = ctrl.drain_packing_sends(
+            register_one=lambda rid, *_a: rid == "r_ok", wait=True
+        )
+        assert drained == 2
+        assert events[0].sync_calls == 1
+        assert "r_ok" in ctrl.send_rows
+        assert "r_cancel" not in ctrl.send_rows
+        assert ctrl.rows.num_free == 2
+
+        # Batch 2: event.synchronize() fails -> rows returned, packing_send_ids cleared.
+        events.append(_FakePackEvent(retired=False, fail_on_sync=True))
+        ctrl.enqueue_sends(
+            reqs_to_send={
+                "r_fault": SendMeta(
+                    uuid=3, local_block_ids=[5, 6], num_tokens=1024, expiration_time=9e9
+                )
+            },
+            page_tokens=128,
+            src_dcp_size=4,
+            terminal_sends={},
+            registered_sends={},
+        )
+        ctrl.drain_pending_sends(
+            page_tokens=128,
+            src_dcp_size=4,
+            transfer_rank=0,
+            transfer_parallelism=1,
+            row_bytes=128,
+            register_one=lambda *_a: True,
+            asynchronous=True,
+        )
+        assert ctrl.rows.num_free == 0
+        with pytest.raises(RuntimeError, match="tpu pack fault"):
+            ctrl.drain_packing_sends(register_one=lambda *_a: True, wait=True)
+        assert ctrl.rows.num_free == 2
+        assert not ctrl.has_packing_sends
+        assert not ctrl.packing_send_ids
+
+        # Batch 3: register_one raises on first item -> second item's rows returned.
+        ctrl.release_send_rows("r_ok")
+        assert ctrl.rows.num_free == 4
+        events.append(_FakePackEvent(retired=True))
+        ctrl.enqueue_sends(
+            reqs_to_send={
+                "r_boom": SendMeta(
+                    uuid=4, local_block_ids=[7, 8], num_tokens=1024, expiration_time=9e9
+                ),
+                "r_after": SendMeta(
+                    uuid=5,
+                    local_block_ids=[9, 10],
+                    num_tokens=1024,
+                    expiration_time=9e9,
+                ),
+            },
+            page_tokens=128,
+            src_dcp_size=4,
+            terminal_sends={},
+            registered_sends={},
+        )
+        ctrl.drain_pending_sends(
+            page_tokens=128,
+            src_dcp_size=4,
+            transfer_rank=0,
+            transfer_parallelism=1,
+            row_bytes=128,
+            register_one=lambda *_a: True,
+            asynchronous=True,
+        )
+
+        def _boom_first(rid, *_a) -> bool:
+            if rid == "r_boom":
+                raise RuntimeError("rpc fail")
+            return True
+
+        with pytest.raises(RuntimeError, match="rpc fail"):
+            ctrl.drain_packing_sends(register_one=_boom_first, wait=False)
+        # r_after's 2 rows returned; r_boom's 2 rows owned by register_one caller.
+        assert ctrl.rows.num_free == 2
+        assert not ctrl.has_packing_sends
+
+    def test_worker_async_packed_send_wait_for_save_and_nonblocking_kv_sync(
+        self, monkeypatch
+    ):
+        """TPURaidenConnectorWorker uses wait=False kv sync when packed, enqueues
+        async packs under async_scheduling, retires them in wait_for_save(), and
+        keeps wait=True kv sync when unpacked."""
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "1")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "1")
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_world_size", lambda: 1)
+
+        cfg = minimax_m3_vllm_config(
+            is_producer=True, tp_size=1, dcp_size=4, packed_staging_rows=4
+        )
+        cfg.scheduler_config.async_scheduling = True
+        cfg.speculative_config = SimpleNamespace(
+            method="dspark", num_speculative_tokens=7
+        )
+        worker = TPURaidenConnectorWorker(cfg)
+        worker.tp_rank = 0
+        worker.tp_size = 1
+        worker._stage3_row_geometry = {TAG_MM3_PACKED: (128, 128)}
+        worker._raiden_work_unit = "prod-unit-0"
+        worker._raiden_controller_address = "10.0.0.1:47700"
+        facade = MagicMock()
+        worker._raiden_controller_facade = facade
+        engine = MagicMock()
+        engine.poll_stats.return_value = ([], [], [])
+        worker._raiden_transfer_engine = engine
+        worker._flattened_kv_cache_tensors = (  # type: ignore[method-assign]
+            lambda: [torch.zeros(4)]
+        )
+
+        staging = MagicMock(
+            pools=["pool0"],
+            tensor=SimpleNamespace(device=SimpleNamespace(type="tpu")),
+        )
+        packed = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED, staging=staging, rows=StagingRows(4)
+        )
+        fake_ev = _FakePackEvent(retired=False)
+        packed.enqueue_staging_pack_fence = (  # type: ignore[method-assign]
+            lambda: fake_ev
+        )
+        worker._stage3_packed = packed
+        assert worker._async_packed_sends_enabled() is True
+
+        sync_waits: list[bool] = []
+        monkeypatch.setattr(
+            tc,
+            "synchronize_tensors",
+            lambda _tensors, wait=True: sync_waits.append(bool(wait)),
+        )
+
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["r_async"] = SendMeta(
+            uuid=77,
+            local_block_ids=[1, 2],
+            num_tokens=1024,
+            expiration_time=9e9,
+        )
+        worker.process_send_load(meta)
+        # Packed sends enqueue deferred KV writes (wait=False) and defer register.
+        assert sync_waits == [False]
+        assert packed.has_packing_sends
+        assert facade.register_request_blocks.call_count == 0
+
+        # Non-blocking poll in get_finished leaves unretired pack queued.
+        assert worker.get_finished() == (set(), set())
+        assert packed.has_packing_sends
+        assert facade.register_request_blocks.call_count == 0
+
+        # TPUConnector.wait_for_save() retires the pre-forward pack fence.
+        connector = tc.TPUConnector.__new__(tc.TPUConnector)
+        connector.connector_worker = worker
+        connector.wait_for_save()
+        assert fake_ev.sync_calls == 1
+        assert not packed.has_packing_sends
+        assert facade.register_request_blocks.call_count == 1
+        assert "r_async" in worker._stage3_registered_sends
+
+        # Sync scheduling with packed staging keeps blocking wait=True unchanged.
+        cfg.scheduler_config.async_scheduling = False
+        sync_waits.clear()
+        monkeypatch.setattr(
+            worker, "_register_stage3_request_row_spans", lambda _m: None
+        )
+        worker.process_send_load(meta)
+        assert sync_waits == [True]
+
+        # Unpacked sends under async scheduling also keep blocking wait=True.
+        cfg.scheduler_config.async_scheduling = True
+        worker._stage3_packed = None
+        sync_waits.clear()
+        worker.process_send_load(meta)
+        assert sync_waits == [True]
+
+    def test_cancel_packing_sibling_slice_defers_row_free_until_fence(
+        self, monkeypatch
+    ):
+        """Cancelling a still-packing sibling slice seals it, skips registration,
+        and holds its staging rows until the in-flight pack fence retires."""
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "1")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "1")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_SLICE_PAGES", "2")
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_world_size", lambda: 1)
+
+        cfg = minimax_m3_vllm_config(
+            is_producer=True, tp_size=1, dcp_size=4, packed_staging_rows=4
+        )
+        cfg.scheduler_config.async_scheduling = True
+        worker = TPURaidenConnectorWorker(cfg)
+        worker.tp_rank = 0
+        worker.tp_size = 1
+        worker._stage3_row_geometry = {TAG_MM3_PACKED: (128, 128)}
+        worker._raiden_work_unit = "prod-unit-0"
+        worker._raiden_controller_address = "10.0.0.1:47700"
+        facade = MagicMock()
+        worker._raiden_controller_facade = facade
+        engine = MagicMock()
+        engine.poll_stats.return_value = ([], [], [])
+        worker._raiden_transfer_engine = engine
+
+        staging = MagicMock(
+            pools=["pool0"],
+            tensor=SimpleNamespace(device=SimpleNamespace(type="tpu")),
+        )
+        packed = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED, staging=staging, rows=StagingRows(4), slice_pages=2
+        )
+        fake_ev = _FakePackEvent(retired=False)
+        packed.enqueue_staging_pack_fence = (  # type: ignore[method-assign]
+            lambda: fake_ev
+        )
+        worker._stage3_packed = packed
+
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["req_multi"] = SendMeta(
+            uuid=900,
+            local_block_ids=[1, 2, 3, 4],
+            num_tokens=2048,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta)
+        assert packed.rows.num_free == 0
+        assert set(packed.packing_send_ids) == {"req_multi", "req_multi#s1"}
+
+        # Cancel siblings while the pack fence is still unretired.
+        worker._cancel_pending_sibling_send_slices("req_multi", facade)
+        assert packed.rows.num_free == 0
+        assert worker._stage3_send_outcomes["req_multi#s1"] == "cancelled"
+        assert facade.cancel_request_blocks_if_unclaimed.call_count == 2
+
+        # Once the pack fence retires, rows return and registration is skipped.
+        fake_ev.retired = True
+        worker.wait_for_packed_sends()
+        assert packed.rows.num_free == 4
+        assert not packed.cancelled_packing_send_ids
+        assert facade.register_request_blocks.call_count == 0

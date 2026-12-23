@@ -102,6 +102,7 @@ from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
     KVSaveNanCheck,
     begin_kv_save_nan_check,
+    wait_for_packed_sends,
     wait_for_save_with_nan_check,
 )
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
@@ -1320,20 +1321,13 @@ class TPUModelRunner(GPUModelRunner):
         self._h2d_reuse: dict[str, tuple[tuple, torch.Tensor, torch.Tensor]] = {}
 
         self.speculative_config = self.vllm_config.speculative_config
-        speculative_config = self.speculative_config
         # The producer populates draft context KV without generating proposals.
         from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
-            raiden_connector_extra_config,
+            is_dspark_pd_producer,
             supports_dspark_pd_producer_without_unified_pool,
         )
 
-        self._is_dspark_pd_producer = bool(
-            transfer_config is not None
-            and transfer_config.is_kv_producer
-            and raiden_connector_extra_config(self.vllm_config) is not None
-            and speculative_config is not None
-            and speculative_config.method == "dspark"
-        )
+        self._is_dspark_pd_producer = is_dspark_pd_producer(self.vllm_config)
         if self._is_dspark_pd_producer:
             if not self._unified_kv_layout and not (
                 supports_dspark_pd_producer_without_unified_pool(self.vllm_config)
@@ -1341,10 +1335,6 @@ class TPUModelRunner(GPUModelRunner):
                 raise ValueError(
                     "DSpark PD requires the unified block pool or an admitted "
                     "Stage-3 connector with --disable-hybrid-kv-cache-manager."
-                )
-            if self.scheduler_config.async_scheduling:
-                raise ValueError(
-                    "DSpark PD producer currently requires sync scheduling."
                 )
             if self.parallel_config.pipeline_parallel_size != 1:
                 raise ValueError("DSpark PD producer currently requires PP=1.")
@@ -1625,6 +1615,11 @@ class TPUModelRunner(GPUModelRunner):
             kv_connector_stats,
         )
 
+    def maybe_wait_for_packed_kv_sends(self) -> None:
+        """Retire any async Stage-3 packed sends on steps without a forward."""
+        if has_kv_transfer_group():
+            wait_for_packed_sends(get_kv_transfer_group())
+
     def kv_connector_no_forward(
         self, scheduler_output, vllm_config
     ) -> ModelRunnerOutput:
@@ -1634,6 +1629,7 @@ class TPUModelRunner(GPUModelRunner):
         self.maybe_setup_kv_connector(
             scheduler_output, wait_for_completion=dist_utils.get_raiden_inline_load()
         )
+        self.maybe_wait_for_packed_kv_sends()
         (
             finished_sending,
             finished_recving,
@@ -3156,8 +3152,15 @@ class TPUModelRunner(GPUModelRunner):
             self._pre_async_results.next_tokens_tpu,
         )
 
-    def _flush_disjoint_async_results(self) -> None:
+    def _flush_disjoint_async_results(self, *, has_forward: bool = False) -> None:
         if self._pre_async_results is None:
+            return
+        if has_forward and self._is_dspark_pd_producer:
+            # A DSpark PD producer only runs prompt prefill (max_tokens=1), so
+            # prompt-completing requests from step T are never scheduled in
+            # step T+1 and never need device token substitution or rollback.
+            # Keep _pre_async_results until sample_tokens() retires it in
+            # _modify_prev_results() while step T+1's forward executes on TPU.
             return
         current_req_ids = set(self.input_batch.req_ids[: self.input_batch.num_reqs])
         previous_req_ids = self._pre_async_results.req_id_to_index_copy
@@ -4593,7 +4596,9 @@ class TPUModelRunner(GPUModelRunner):
         # Update cached state
         self._update_states(scheduler_output)
         if self.scheduler_config.async_scheduling:
-            self._flush_disjoint_async_results()
+            self._flush_disjoint_async_results(
+                has_forward=scheduler_output.total_num_scheduled_tokens > 0
+            )
         if scheduler_output.total_num_scheduled_tokens == 0:
             if self._token_copy_handoff is not None:
                 self._token_copy_handoff.finish_step()
@@ -4605,18 +4610,28 @@ class TPUModelRunner(GPUModelRunner):
             # safe to do for a zero-token step since no collectives are
             # triggered.
             return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
-        if self._mtp_prefill_only:
+        if self._mtp_prefill_only or self._is_dspark_pd_producer:
             # Validate the actual scheduled span before any forward/collective.
             # Ending exactly at the prompt boundary produces the first output;
             # consuming any generated token would enter unsupported decode or
             # target verification. Let the engine's fatal-error path handle it.
+            role_label = (
+                "Prefill-only MTP" if self._mtp_prefill_only else "DSpark PD producer"
+            )
+            if scheduler_output.scheduled_spec_decode_tokens:
+                raise RuntimeError(
+                    f"{role_label} supports prefill and the first output token; "
+                    "refusing speculative verification for requests "
+                    f"{sorted(scheduler_output.scheduled_spec_decode_tokens)}. "
+                    "Set SamplingParams(max_tokens=1) at the service entry."
+                )
             for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
                 req_index = self.input_batch.req_id_to_index[req_id]
                 num_computed = int(self.input_batch.num_computed_tokens_cpu[req_index])
                 num_prompt = int(self.input_batch.num_prompt_tokens[req_index])
                 if num_computed + num_tokens > num_prompt:
                     raise RuntimeError(
-                        "Prefill-only MTP supports prefill and the first output "
+                        f"{role_label} supports prefill and the first output "
                         "token; refusing decode/verify for "
                         f"request {req_id!r}: num_computed_tokens={num_computed}, "
                         f"num_scheduled_tokens={num_tokens}, "
@@ -6728,12 +6743,21 @@ class TPUModelRunner(GPUModelRunner):
 
         if self._is_dspark_pd_producer:
             assert isinstance(self.drafter, DFlashProposer)
-            self.drafter.prepare_prefill_handoff()
-            # Context projections are deferred TPU graphs. A hardware-only
-            # barrier does not materialize their writes before Raiden reads.
-            synchronize_tensors()
+            updated_draft_kv = self.drafter.prepare_prefill_handoff()
+            if updated_draft_kv:
+                # Context projections are deferred TPU graphs. A hardware-only
+                # barrier does not materialize their writes before Raiden reads.
+                if self.scheduler_config.async_scheduling and copy_state is not None:
+                    synchronize_tensors(wait=False)
+                    copy_state.fence_pending_device_work()
+                else:
+                    synchronize_tensors()
 
-        if copy_state is not None and self._fence_spec_kv_under_token_copy:
+        if (
+            copy_state is not None
+            and self._fence_spec_kv_under_token_copy
+            and not self._is_dspark_pd_producer
+        ):
             # A Raiden producer registers a request's KV blocks ahead of its
             # finish, so a consumer may pull as soon as the first token is
             # out, while the drafter's KV writes above are still deferred.
@@ -6826,7 +6850,11 @@ class TPUModelRunner(GPUModelRunner):
                 ) = self._assemble_async_spec_substitution(
                     eagle3_drafts, next_tokens_per_chunk, state
                 )
-            elif self._is_async_drafter and next_tokens_tpu_chunks:
+            elif (
+                self._is_async_drafter
+                and not self._is_dspark_pd_producer
+                and next_tokens_tpu_chunks
+            ):
                 # Prefill / pure-non-spec eagle3 bootstrap: the non-spec sampling
                 # branch parked a stride-1 source (sampled token only). Rebuild
                 # it as a stride-(1+K) [bonus, draft_1..K] source carrying real
@@ -8324,7 +8352,7 @@ class TPUModelRunner(GPUModelRunner):
         # async eagle3 parks (max_num_reqs*(1+K); see sample_tokens) so the spec
         # substitute doesn't recompile per real num_reqs.
         next_lens = list(self.num_reqs_paddings)
-        if self._is_async_drafter:
+        if self._is_async_drafter and not self._is_dspark_pd_producer:
             assert self.speculative_config is not None
             next_lens.append(
                 self.max_num_reqs * (1 + self.speculative_config.num_speculative_tokens)
