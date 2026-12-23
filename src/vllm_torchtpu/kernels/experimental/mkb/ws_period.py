@@ -294,7 +294,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     jit_max, jit_seed = (int(x) for x in jit_spec.split(":")) if jit_spec else (0, 0)
     negctl = os.environ.get("TPU_MKB_WS_ATT_NEGCTL", "0") == "1" and not interpret
     dbg_scr = ([pltpu.SMEM((1,), I32)] if jit_max else []) + ([pltpu.SMEM((1,), I32)] if negctl else [])
-    v3 = plan.v3_kwargs()
+    v3 = dict(plan.v3_kwargs(), loop_prologue=True)  # the first groups' copies in loops, as c32_layer
     oform = oproj_stage.served_oproj_form(t, hl * d, g.h)
     oscale = oproj_stage.kernel_scale(oform)
     assert oscale is not None, f"ws: T{t} has no in-kernel o_proj form ({oform})"
@@ -482,9 +482,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 def gather_qrows():
                     # 4.
                     sc.enter("mk_s04_gather_finish")
-                    gpart.finish(me_s, gat_v, grecv, gsends)
-                    if idx_early:  # the indexer prologue's page groups (after the index write), under the q rows
+                    if idx_early:  # the indexer prologue's page copies (after the index write), under the q gather
                         idx_prologue("b", *idx_ops, *idx_bufs)
+                    gpart.finish(me_s, gat_v, grecv, gsends)
                     # 5. indexer q rows
                     sc.enter("mk_s05_qrows")
                     rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
