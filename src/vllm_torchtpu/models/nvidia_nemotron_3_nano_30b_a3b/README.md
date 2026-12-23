@@ -42,6 +42,18 @@ It also caps RPA v3's default decode KV block (`adapter/attention.py`) at
 6144 tokens: the block is a static tile every decode request computes over in
 full. Requests of up to 6144 tokens still run one block; longer ones loop over
 blocks.
+
+Under EP with the EP group equal to the TP group (`tp8_ep8`), each rank also
+keeps 1/8 of every routed expert, split on the intermediate dim in slices of
+whole lane tiles (1856 padded to 8 x 256; `adapter/decode_experts.py`): steps
+of 16, 32 or 64 tokens read that copy in one weight-streaming kernel
+(`kernels/tp_decode_moe.py`), so every rank reads the same experts and returns
+a partial sum the layer's TP all-reduce adds. Under EP alone a decode
+step's MoE time on a rank is the number of its experts the step hits, which
+differs per rank and per step, and the all-reduce waits for the busiest rank.
+The copy is one more set of routed weights per rank;
+`NEMOTRON_H_DECODE_TP_EXPERTS=0` turns it off.
+
 `adapter/` and `kernels/` are hashed into the TPU compile-cache key, so an edit
 to the traced code there recompiles.
 

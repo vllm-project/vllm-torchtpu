@@ -29,6 +29,7 @@ from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.fused_moe import prebuild_fused_moe_kernel
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import decode_experts
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -170,9 +171,36 @@ def patch_unquantized_non_gated_w13() -> None:
     )
 
 
+def patch_decode_tp_experts_forward() -> None:
+    """Serve a layer that holds a decode copy (`decode_experts.attach`) with
+    `decode_experts.fused_moe`; other layers keep the stock forward."""
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedFusedMoEMethod,
+    )
+
+    original = VllmUnquantizedFusedMoEMethod._forward_monolithic_tpu
+    if original in _WRAPPERS:
+        return
+
+    @functools.wraps(original)
+    def _forward_monolithic_tpu(self, layer, x, router_logits, input_ids=None):
+        if getattr(layer, decode_experts.OP_ATTR, None) is None:
+            return original(self, layer, x, router_logits, input_ids)
+        topk_weights, topk_ids = moe_routing.route(
+            layer,
+            x,
+            router_logits,
+            topk_weights_float32=self._tpu_topk_weights_float32,
+        )
+        return decode_experts.fused_moe(layer, x, topk_weights, topk_ids)
+
+    _WRAPPERS.add(_forward_monolithic_tpu)
+    VllmUnquantizedFusedMoEMethod._forward_monolithic_tpu = _forward_monolithic_tpu
+
+
 # Copied from VllmUnquantizedFusedMoEMethod.process_weights_after_loading
 # (layers/adapter/quantization/unquantized.py at 498a0df735); changes: a
-# non-gated w13 is padded as one half.
+# non-gated w13 is padded as one half, and the layer gets its decode copy.
 def _process_weights_after_loading(self, layer: torch.nn.Module) -> None:
     assert isinstance(layer, RoutedExperts)
     layer = cast("TpuRoutedExperts", layer)
@@ -265,6 +293,13 @@ def _process_weights_after_loading(self, layer: torch.nn.Module) -> None:
     if layer.moe_config.moe_parallel_config.use_ep:
         moe_routing.validate_linear_ep_placement(layer)
     moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
+    decode_experts.attach(
+        layer,
+        half,
+        activation=activation_str,
+        skip_padded_tokens=self._skip_padded_tokens,
+        topk_weights_float32=self._tpu_topk_weights_float32,
+    )
     prebuild_fused_moe_kernel(
         topk_weights_float32=self._tpu_topk_weights_float32,
         topk=layer.moe_config.experts_per_token,
