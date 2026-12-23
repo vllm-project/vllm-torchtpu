@@ -290,7 +290,7 @@ def dequantize_packed_rows(
     rows: jax.Array, scale: jax.Array, dtype: jnp.dtype
 ) -> jax.Array:
     """Inverse of `quantize_pack_fp8_lhs`, in `dtype`."""
-    return (unpack_fp8_lhs(rows).astype(jnp.float32) * scale).astype(dtype)
+    return (unpack_fp8_lhs(rows).astype(jnp.float32) * scale[:, None]).astype(dtype)
 
 
 def _permute_row_scales(
@@ -300,10 +300,10 @@ def _permute_row_scales(
     *,
     ragged_permute: bool,
 ) -> jax.Array:
-    """Row scales [num_tokens, 1] in the routed rows' order, as gmm_v2's
+    """Row scales [num_tokens] in the routed rows' order, as gmm_v2's
     lane-broadcast `lhs_scale`; gathered the way the rows were."""
     lanes = pltpu.get_tpu_info().num_lanes
-    scale = jnp.broadcast_to(scale, (scale.shape[0], lanes))
+    scale = jnp.broadcast_to(scale[:, None], (scale.shape[0], lanes))
     if ragged_permute:
         return ragged_gather_v2(
             scale,
@@ -886,7 +886,7 @@ def fused_moe_func(
     weighted sum.
 
     With ``lhs_scale``, ``hidden_states`` are the rows of
-    ``quantize_pack_fp8_lhs`` and ``lhs_scale`` their [num_tokens, 1] scales; the
+    ``quantize_pack_fp8_lhs`` and ``lhs_scale`` their [num_tokens] scales; the
     result is in ``act_dtype``. The routed grouped GEMM takes those fp8 rows as
     they are; the paths that need the activations dequantize them first.
     """

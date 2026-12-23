@@ -259,7 +259,7 @@ def _fake_quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     num_tokens, hidden_size = x.shape
     return (
         x.new_empty((num_tokens, hidden_size // FP8_LHS_PACKING), dtype=torch.int32),
-        x.new_empty((num_tokens, 1), dtype=torch.float32),
+        x.new_empty((num_tokens,), dtype=torch.float32),
     )
 
 
@@ -269,7 +269,7 @@ _quantize_rows_op.register_fake(_fake_quantize_rows)
 def quantize_rows_for_moe(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-row fp8 rows of `x` for `fused_moe_gmm`'s `lhs_scale` path.
 
-    Returns int32 [num_tokens, hidden // 4] rows and float32 [num_tokens, 1]
+    Returns int32 [num_tokens, hidden // 4] rows and float32 [num_tokens]
     scales; both gather along the token axis.
     """
     return _quantize_rows_op(x)
@@ -463,7 +463,7 @@ def fused_moe_gmm(
     [num_tokens, topk, hidden].
 
     With ``lhs_scale``, ``hidden_states`` are the int32 rows of
-    ``quantize_rows_for_moe`` and ``lhs_scale`` their [num_tokens, 1] float32
+    ``quantize_rows_for_moe`` and ``lhs_scale`` their [num_tokens] float32
     scales; the result is in ``act_dtype``, the dtype they were quantized from.
     """
     if skip_padded_tokens is None:

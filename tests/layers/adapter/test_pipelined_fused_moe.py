@@ -540,7 +540,7 @@ def test_fp8_all_gather_keeps_bf16_for_fp4_weights(chunk_size):
 @pytest.mark.parametrize("chunk_size", [0, 128])
 def test_fp8_all_gather_hands_fp8_rows_to_the_kernel(chunk_size):
     """FP8 weights over a hidden size that packs: each rank's rows are
-    quantized once, gathered as int32 rows with float32 scales, and handed to
+    quantized once, gathered as int32 rows with 1-D float32 scales, and handed to
     the kernel that way, in the single-chunk and the pipelined path."""
     seq_len, hidden_dim, topk = 64, 512, 2
     hidden_states = torch.randn(seq_len, hidden_dim, dtype=torch.bfloat16)
@@ -550,7 +550,7 @@ def test_fp8_all_gather_hands_fp8_rows_to_the_kernel(chunk_size):
     def mock_quantize(hs):
         return (
             torch.zeros(hs.shape[0], hs.shape[1] // 4, dtype=torch.int32),
-            torch.ones(hs.shape[0], 1, dtype=torch.float32),
+            torch.ones(hs.shape[0], dtype=torch.float32),
         )
 
     def mock_kernel_fn(**kwargs):
@@ -605,7 +605,7 @@ def test_fp8_all_gather_hands_fp8_rows_to_the_kernel(chunk_size):
     assert calls
     for call in calls:
         assert call["hidden_states"].dtype is torch.int32
-        assert call["lhs_scale"].shape == (call["hidden_states"].shape[0], 1)
+        assert call["lhs_scale"].shape == (call["hidden_states"].shape[0],)
         assert call["act_dtype"] is torch.bfloat16
 
 

@@ -234,7 +234,7 @@ def _quantize_pack_kernel(x_ref, words_ref, scale_ref):
     # row holding inf or NaN comes back NaN.
     inverse = 1.0 / scale
     inverse = jnp.where(jnp.isinf(inverse), 0.0, inverse)
-    scale_ref[...] = scale
+    scale_ref[...] = scale[:, 0]
     for b in range(num_blocks):
         words = None
         for j in range(FP8_LHS_PACKING):
@@ -254,8 +254,9 @@ def quantize_pack_fp8_lhs(
     """Quantizes each row of `x` [m, k] to fp8 (its amax maps to the fp8
     maximum) and packs it as `pack_fp8_lhs` does, in one pass over `x`.
 
-    Returns the int32 rows [m, k // 4] and their float32 scales [m, 1]: gmm_v2's
-    pre-quantized lhs and, broadcast across lanes, its `lhs_scale`.
+    Returns the int32 rows [m, k // 4] and their float32 scales [m]: gmm_v2's
+    pre-quantized lhs and, broadcast across lanes, its `lhs_scale`. The scales
+    are 1-D so that they move as a dense array rather than a lane-padded column.
     """
     m, k = x.shape
     block = FP8_LHS_PACKING * FP8_LHS_BLOCK_WORDS
@@ -269,13 +270,13 @@ def quantize_pack_fp8_lhs(
         _quantize_pack_kernel,
         out_shape=(
             jax.ShapeDtypeStruct((m, k // FP8_LHS_PACKING), jnp.int32),
-            jax.ShapeDtypeStruct((m, 1), jnp.float32),
+            jax.ShapeDtypeStruct((m,), jnp.float32),
         ),
         grid=(pl.cdiv(m, rows),),
         in_specs=[pl.BlockSpec((rows, k), lambda i: (i, 0))],
         out_specs=(
             pl.BlockSpec((rows, k // FP8_LHS_PACKING), lambda i: (i, 0)),
-            pl.BlockSpec((rows, 1), lambda i: (i, 0)),
+            pl.BlockSpec((rows,), lambda i: (i,)),
         ),
         name="quantize_pack_fp8_lhs",
     )(x)

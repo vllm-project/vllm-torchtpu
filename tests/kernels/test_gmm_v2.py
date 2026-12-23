@@ -1063,6 +1063,6 @@ def test_quantize_pack_fp8_lhs_matches_quantize_then_pack(num_rows):
     expected_scale = jnp.max(jnp.abs(xf), axis=1, keepdims=True) / 448.0
     inverse = jnp.where(expected_scale == 0, 0.0, 1.0 / expected_scale)
     expected = jnp.clip(xf * inverse, -448.0, 448.0).astype(jnp.float8_e4m3fn)
-    np.testing.assert_array_equal(np.asarray(scale), np.asarray(expected_scale))
+    np.testing.assert_array_equal(np.asarray(scale), np.asarray(expected_scale[:, 0]))
     np.testing.assert_array_equal(np.asarray(words), np.asarray(pack_fp8_lhs(expected)))
     np.testing.assert_array_equal(_fp8_bits(unpack_fp8_lhs(words))[5], 0)
