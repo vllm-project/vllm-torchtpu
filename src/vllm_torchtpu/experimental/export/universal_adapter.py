@@ -178,22 +178,59 @@ def check_supported_parallelism(parallel_cfg: Any) -> tuple[int, int]:
     return dp_size, pp_size
 
 
-def resolve_hf_checkpoint_dir(model: str | None) -> str | None:
-    """Returns the local checkpoint directory for a path or a Hub repo id.
+def _is_object_storage_uri(path: str | None) -> bool:
+    """Whether `path` is a Run:AI object-storage URI (`gs://`, `s3://`, `az://`)."""
+    if not path or "://" not in path:
+        return False
+    from vllm.transformers_utils.runai_utils import is_runai_obj_uri
+
+    return bool(is_runai_obj_uri(path))
+
+
+def resolve_hf_checkpoint_dir(
+    model: str | None, *, require_config: bool = True
+) -> str | None:
+    """Returns the local checkpoint directory for a path, object-storage URI, or Hub id.
 
     The companion files (`exporter.HF_COMPANION_FILES`: `config.json`,
     `tokenizer.json`, `generation_config.json`, `tokenizer_config.json`) and the
     safetensors metadata are read from this directory. For a repo id the
     companion files are fetched into the Hub cache first: loading dummy weights
-    caches `config.json` alone, so the tokenizer would otherwise be missing. A
-    repo without `config.json` is an error rather than a silently thinner
+    caches `config.json` alone, so the tokenizer would otherwise be missing. For
+    an object-storage URI (`gs://`, `s3://`, `az://`), the non-weight files are
+    pulled via vLLM's `ObjectStorageModel`. A checkpoint without `config.json`
+    is an error (when `require_config=True`) rather than a silently thinner
     artifact.
     """
     if not model or os.path.isdir(model):
         return model
+    if _is_object_storage_uri(model):
+        from vllm.transformers_utils.runai_utils import ObjectStorageModel
+
+        obj_model = ObjectStorageModel(url=model)
+        obj_model.pull_files(
+            model,
+            ignore_pattern=["*.pt", "*.safetensors", "*.bin", "*.tensors", "*.pth"],
+        )
+        local_dir = obj_model.dir
+        if require_config and not os.path.isfile(
+            os.path.join(local_dir, "config.json")
+        ):
+            raise FileNotFoundError(
+                f"--model {model!r} pulled to {local_dir!r} contains no config.json"
+            )
+        return local_dir
     from transformers.utils import cached_file
 
     from vllm_torchtpu.experimental.export import exporter
+
+    if not require_config:
+        found: str | None = None
+        for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+            path = cached_file(model, name, _raise_exceptions_for_missing_entries=False)
+            if path is not None and found is None:
+                found = os.path.dirname(path)
+        return found
 
     hint = (
         f"--model {model!r} is neither a local directory nor a HuggingFace Hub "
@@ -260,7 +297,24 @@ def build_export_config_from_vllm(
     parallel_cfg = vllm_config.parallel_config
 
     resolved_model_name = model_name or model_cfg.model
-    resolved_hf_dir = resolve_hf_checkpoint_dir(hf_checkpoint_dir or model_cfg.model)
+    raw_hf_dir = hf_checkpoint_dir or model_cfg.model
+    if (
+        _is_object_storage_uri(raw_hf_dir)
+        and isinstance(model_cfg.model, str)
+        and os.path.isdir(model_cfg.model)
+    ):
+        raw_hf_dir = model_cfg.model
+    resolved_hf_dir = resolve_hf_checkpoint_dir(raw_hf_dir)
+    raw_tok = getattr(model_cfg, "tokenizer", None)
+    resolved_tok_dir: str | None = None
+    if (
+        isinstance(raw_tok, str)
+        and raw_tok
+        and raw_tok != raw_hf_dir
+        and raw_tok != resolved_hf_dir
+        and raw_tok != model_cfg.model
+    ):
+        resolved_tok_dir = resolve_hf_checkpoint_dir(raw_tok, require_config=False)
 
     tp_size = parallel_cfg.tensor_parallel_size
     dp_size, pp_size = check_supported_parallelism(parallel_cfg)
@@ -352,6 +406,7 @@ def build_export_config_from_vllm(
         req_buckets=req_buckets,
         emit_byte_tokenizer=False,
         hf_checkpoint_dir=str(resolved_hf_dir) if resolved_hf_dir else None,
+        hf_tokenizer_dir=str(resolved_tok_dir) if resolved_tok_dir else None,
         uses_mrope=model_cfg.uses_mrope,
         max_verify_tokens=max_verify_tokens,
         additional_config=additional_config,
@@ -435,6 +490,8 @@ def create_export_vllm_config(args: Any) -> Any:
     from vllm.engine.arg_utils import EngineArgs
 
     engine_args = EngineArgs.from_cli_args(args)
+    if _is_object_storage_uri(engine_args.model):
+        engine_args.load_format = "runai_streamer"
     if engine_args.create_model_config().is_hybrid:
         engine_args.enable_prefix_caching = False
     return engine_args.create_engine_config()
