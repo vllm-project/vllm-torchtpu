@@ -601,6 +601,7 @@ def _batched_layer(
     for i, (window, is_causal) in enumerate(zip(sliding_windows, causal, strict=True)):
         impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
         impl._pcp_streaming, impl.dcp_world_size = False, 1
+        impl.kv_replicated_over_dcp = False
         impl.rpa_kernel_bundled = None
         impl.num_heads, impl.num_kv_heads, impl.head_size = shape
         impl.decode_query_size = decode_query_size

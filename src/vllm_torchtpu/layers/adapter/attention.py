@@ -1646,7 +1646,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
         schedule capacity the runner sizes with the kernel's
         `schedule_capacity` to refuse a step that would overflow it. The PCP
         streaming kernel, the two DCP passes, the bundled block-major kernel,
-        the head-dim-64 kernel and a local draft kernel schedule otherwise.
+        the head-dim-64 kernel and a local draft kernel schedule otherwise. A
+        draft layer kept whole over DCP (kv_replicated_over_dcp) is not
+        checked: its pages hold block_size * dcp tokens, not the page size the
+        runner sizes the capacity with.
 
         A layer with a sliding window is not checked either, causal or not.
         The runner's count takes no window, but the window bounds the KV
@@ -1666,6 +1669,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         other_kernel = (
             self._pcp_streaming
             or self.dcp_world_size > 1
+            or self.kv_replicated_over_dcp
             or self.rpa_kernel_bundled is not None
             or self.head_size == 64
         )
