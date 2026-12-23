@@ -2333,7 +2333,8 @@ def _attend_merge_op(mesh: Any, block_key: tuple, attend_key: tuple):
         )
 
     name = (
-        f"pallas::dcp_draft_attend_merge_q{max_query_len}_s{sm_scale:.8f}_c{int(causal)}"
+        f"pallas::dcp_draft_attend_merge_q{max_query_len}_s{sm_scale:.8f}"
+        f"_c{int(causal)}"
         f"_k{k_scale}_v{v_scale}_{cache_dtype}_h{head_ranks}_w{sliding_window}_d{dcp}"
         f"{''.join('_' + o for o in sorted(opt))}"
     ).replace(".", "p")

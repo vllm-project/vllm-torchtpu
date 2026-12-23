@@ -11,10 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""cp_draft_attention.attend_merge_block (TPU_DRAFT_ATTEND_MERGE) against the ops it fuses, bitwise, on 8 TPU
-TensorCores: the head pair's all-gather (made on the host), attend_cached(raw=True) and
-pair_lse_merge.exchange_block, with and without the kernel's own gather. The
-attention body reads its cache through a bitcast the CPU interpreter does not model, so this runs compiled."""
+"""cp_draft_attention.attend_merge_block (TPU_DRAFT_ATTEND_MERGE) against the ops
+it fuses, bitwise, on 8 TPU TensorCores: the head pair's all-gather (made on the
+host), attend_cached(raw=True) and pair_lse_merge.exchange_block, with and
+without the kernel's own gather. The attention body reads its cache through a
+bitcast the CPU interpreter does not model, so this runs compiled."""
 
 import numpy as np
 import pytest
@@ -40,8 +41,9 @@ def _mesh():
 
 
 def _case(ctx, rows, seed):
-    """Per device: a random fp8 cache (no NaN codes), block tables, uniform 7-token blocks, this rank's query
-    heads, the block's K/V and the pair metadata (peer, head-group rank) of pairs (0, 1), (2, 3), ..."""
+    """Per device: a random fp8 cache (no NaN codes), block tables, uniform
+    7-token blocks, this rank's query heads, the block's K/V and the pair
+    metadata (peer, head-group rank) of pairs (0, 1), (2, 3), ..."""
     reqs = len(ctx)
     rng = np.random.default_rng(seed)
     seq_lens = np.asarray(ctx, np.int32) + Q_BLOCK
@@ -59,7 +61,8 @@ def _case(ctx, rows, seed):
         return jnp.asarray(rng.standard_normal((8, *shape)) * scale, jnp.bfloat16)
 
     q = bf(rows, HEADS // 2, D, scale=0.5)
-    # The head pair's all-gather (forward_with_dcp): heads of head-group rank r at [r * H, (r + 1) * H).
+    # The head pair's all-gather (forward_with_dcp): heads of head-group rank r
+    # at [r * H, (r + 1) * H).
     q_all = jnp.stack(
         [jnp.concatenate([q[a & ~1], q[a | 1]], axis=1) for a in range(8)]
     )

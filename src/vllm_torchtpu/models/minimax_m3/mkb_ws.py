@@ -52,7 +52,7 @@ PRESHAPE_GROUP = "ws_f32_{}"
 def _preshape(t: torch.Tensor) -> torch.Tensor:
     """`r3` of ws_body, run once outside the program: [R, N] (any float dtype) -> f32 [R, 1, N], same values. A new
     buffer, also for an f32 stack: a [R, 1, N] view of it would be relaid out by a separate program every step."""
-    return t.reshape(t.shape[0], 1, -1).to(torch.float32, copy=True)
+    return t.reshape(t.shape[0], 1, -1).to(torch.float32, copy=True, memory_format=torch.contiguous_format)
 
 
 @dataclasses.dataclass(frozen=True)
