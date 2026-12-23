@@ -154,6 +154,7 @@ def test_stage_group_options(monkeypatch):
     for name in ("OPTIMIZATION_LEVEL", "MEMORY_FITTING_LEVEL"):
         monkeypatch.setattr(prefill_stage, f"STAGE_GROUP_{name}", "")
     monkeypatch.setattr(prefill_stage, "STAGE_GROUP_SCOPED_VMEM_KIB", 0)
+    monkeypatch.setattr(prefill_stage, "STAGE_GROUP_DISABLED_PASSES", "")
     assert stage_group_options() == {}
     monkeypatch.setattr(prefill_stage, "STAGE_GROUP_OPTIMIZATION_LEVEL", "O2")
     monkeypatch.setattr(prefill_stage, "STAGE_GROUP_SCOPED_VMEM_KIB", 32768)
@@ -161,3 +162,6 @@ def test_stage_group_options(monkeypatch):
         "xla_optimization_level": "O2",
         "xla_tpu_scoped_vmem_limit_kib": "32768",
     }
+    passes = "bfloat16-propagation"
+    monkeypatch.setattr(prefill_stage, "STAGE_GROUP_DISABLED_PASSES", passes)
+    assert stage_group_options()["xla_disable_hlo_passes"] == passes

@@ -1534,6 +1534,7 @@ MOE_CAPACITY = 65536  # routes per chip's experts per window: twice the 8K mean
 STAGE_GROUP_OPTIMIZATION_LEVEL = ""  # "O0".."O3"
 STAGE_GROUP_MEMORY_FITTING_LEVEL = ""  # "O0".."O3"
 STAGE_GROUP_SCOPED_VMEM_KIB = 0  # XLA's scoped VMEM limit, KiB
+STAGE_GROUP_DISABLED_PASSES = ""  # comma-separated HLO pass names, e.g. "bfloat16-propagation"
 
 
 def stage_group_options():
@@ -1545,6 +1546,8 @@ def stage_group_options():
         options["xla_memory_fitting_level"] = STAGE_GROUP_MEMORY_FITTING_LEVEL
     if STAGE_GROUP_SCOPED_VMEM_KIB:
         options["xla_tpu_scoped_vmem_limit_kib"] = str(STAGE_GROUP_SCOPED_VMEM_KIB)
+    if STAGE_GROUP_DISABLED_PASSES:
+        options["xla_disable_hlo_passes"] = STAGE_GROUP_DISABLED_PASSES
     return options
 
 
