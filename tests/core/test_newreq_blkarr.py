@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import array
+import copy
 import pickle
 from types import SimpleNamespace
 
@@ -97,8 +98,34 @@ class TestNewreqBlkarr:
         assert type(rt) is tuple and type(rt[0]) is list
         assert rt == ([1 << 40],)
 
+        # Non-int element and emptied lists fall back cleanly to plain tuple of lists.
+        non_int = newreq_blkarr.PackedBlockIds((["bad"],))
+        rt_non_int = pickle.loads(pickle.dumps(non_int))
+        assert type(rt_non_int) is tuple and rt_non_int == (["bad"],)
+
+        live = ([1, 2],)
+        emptied = newreq_blkarr.PackedBlockIds(live)
+        live[0].clear()
+        rt_empty = pickle.loads(pickle.dumps(emptied))
+        assert type(rt_empty) is tuple and rt_empty == ([],)
+
+        # Shallow copy returns self; deepcopy duplicates inner lists.
+        orig_packed = newreq_blkarr.PackedBlockIds(([5, 6], [7]))
+        assert copy.copy(orig_packed) is orig_packed
+        deep = copy.deepcopy(orig_packed)
+        assert isinstance(deep, newreq_blkarr.PackedBlockIds)
+        assert deep == orig_packed and deep[0] is not orig_packed[0]
+
+    def test_patch_newreq_blkarr_refuses_sha256_mismatch(self, monkeypatch):
+        orig_from_request = NewRequestData.__dict__["from_request"]
+        monkeypatch.setattr(NewRequestData, "from_request", orig_from_request)
+        monkeypatch.setattr(newreq_blkarr, "FROM_REQUEST_SHA256", "0" * 64)
+        with pytest.raises(RuntimeError, match="tpu_newreq_blkarr refused"):
+            newreq_blkarr.patch_newreq_blkarr(_make_vllm_config(True))
+        assert NewRequestData.__dict__["from_request"] is orig_from_request
+
     def test_patch_newreq_blkarr_from_request_and_fallbacks(self, monkeypatch):
-        assert newreq_blkarr.patch_newreq_blkarr(None) is False
+        assert newreq_blkarr.patch_newreq_blkarr(None) is None
         assert newreq_blkarr.patch_newreq_blkarr(_make_vllm_config(False)) is None
 
         orig_from_request = NewRequestData.__dict__["from_request"]

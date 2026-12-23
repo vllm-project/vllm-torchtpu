@@ -82,7 +82,13 @@ def _pack(
     try:
         for ids in groups:
             buf.fromlist(ids)
-    except (OverflowError, TypeError):
+    except (OverflowError, TypeError) as exc:
+        logger.warning_once(
+            "%s: falling back to plain tuple of lists (%s: %s)",
+            NEWREQ_BLKARR_KEY,
+            type(exc).__name__,
+            exc,
+        )
         return None, None
     if not buf:
         return None, None
@@ -123,8 +129,6 @@ def new_request_data(data: Any) -> Any:
 
 def patch_newreq_blkarr(vllm_config: VllmConfig | None = None) -> bool | None:
     """Wrap ``NewRequestData.from_request`` when ``tpu_newreq_blkarr`` is set."""
-    if vllm_config is None:
-        return False
     if not enabled(vllm_config):
         return None
     from vllm.v1.core.sched.output import NewRequestData

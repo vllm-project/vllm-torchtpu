@@ -23,7 +23,17 @@ When `--additional-config '{"tpu_newreq_blkarr": true}'` is set:
    `GPUModelRunner._update_states`.
 3. **Safe fallbacks**: Empty block tables, non-tuple-of-lists containers, non-int
    values, or values outside int32 range fall back transparently to a plain tuple
-   of lists.
+   of lists (logging once on `OverflowError`/`TypeError`).
+
+## Wire-Size Trade-off
+
+Python pickle encodes small integers (`< 65536`) as 3-byte `BININT2` opcodes,
+whereas the packed int32 buffer always writes 4 bytes per block ID. For requests
+whose block IDs all fit below 65,536, the serialized `NewRequestData` payload is
+~36% larger (e.g., 12,398 B vs 16,800 B for 4,096 block IDs), which consumes
+more bytes in the `shm_broadcast` ring per step. In exchange, eliminating
+per-element Python `int` object pickling/unpickling and `BlockTable` conversion
+cuts host CPU time by ~58% on the same workload.
 
 ## Upstream Tracking
 

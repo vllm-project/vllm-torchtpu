@@ -272,6 +272,10 @@ def test_manifest_preserves_lifecycle_dependencies():
         if p.target.endswith(":maybe_patch_gemma4_dense_sequence_parallel")
     )
     assert gemma4_patch_entry.vllm_config is True
+    newreq_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":patch_newreq_blkarr")
+    )
+    assert newreq_entry.vllm_config is True
     gemma4_dp_encoder_entry = next(
         p for p in reg.PATCHES if p.target.endswith(":maybe_patch_gemma4_mm_dp_encoder")
     )
