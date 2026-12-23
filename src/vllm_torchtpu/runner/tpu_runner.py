@@ -2122,6 +2122,13 @@ class TPUModelRunner(GPUModelRunner):
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         with set_current_vllm_config(self.vllm_config):
             self.kv_cache_manager.initialize_kv_cache(kv_cache_config)
+        if envs.TPU_DRAFT_ATTEND_MERGE and self._is_async_drafter:
+            # Its self-test runs on the bound draft caches' page shape.
+            from vllm_torchtpu.layers.adapter.cp_draft_attention import (
+                arm_attend_merge,
+            )
+
+            arm_attend_merge(self._async_drafter.draft_model)
 
     def get_kv_prewarm_shapes(self) -> list[int]:
         return self.kv_cache_manager.get_kv_prewarm_shapes()

@@ -77,12 +77,12 @@ def _merge(out_me, lse_me, out_peer, lse_peer, block, heads):
 
 
 def supported(out_shape, dtype) -> bool:
-    t, two_h, d = out_shape
-    return (
-        two_h % 16 == 0
-        and d % 128 == 0
-        and t * two_h * d * jnp.dtype(dtype).itemsize <= MAX_BYTES
-    )
+    return fits(*out_shape, jnp.dtype(dtype).itemsize)
+
+
+def fits(t: int, two_h: int, d: int, itemsize: int) -> bool:
+    """`supported` for partials ``[t, two_h, d]`` of ``itemsize`` bytes."""
+    return two_h % 16 == 0 and d % 128 == 0 and t * two_h * d * itemsize <= MAX_BYTES
 
 
 @functools.cache

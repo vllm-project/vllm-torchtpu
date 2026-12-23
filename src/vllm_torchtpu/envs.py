@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
+    TPU_DRAFT_ATTEND_MERGE: bool = False
     TPU_DRAFT_ATTEND_OPT: str = ""
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS: int = 0
@@ -1129,6 +1130,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK": env_bool(
         "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK", default=False
     ),
+    # With TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: the head pair's query all-gather,
+    # the draft attention kernel and the folded pair merge as one Pallas call
+    # per draft layer (`cp_draft_attention.attend_merge_block`), bit-identical
+    # to the three ops. Armed once the KV cache is bound, after a bitwise
+    # self-test that raises if the outputs differ (a bug, not a fallback).
+    # Default off.
+    "TPU_DRAFT_ATTEND_MERGE": env_bool("TPU_DRAFT_ATTEND_MERGE", default=False),
     # Sharded DCP draft attention kernel options (`cp_draft_attention.
     # attend_pages`), "+"-separated, bit-identical outputs; "" = today's
     # kernel. "pagemask": key positions and the value mask built per page
