@@ -36,6 +36,10 @@ from vllm_torchtpu.kernels.megablox.moe_range_unpermute import (
     can_use_range_onehot_unpermute,
     range_onehot_unpermute,
 )
+from vllm_torchtpu.kernels.moe_ring_onehot_mlp import (
+    onehot_mlp_applies,
+    ring_replica_onehot_mlp_from_scores,
+)
 from vllm_torchtpu.kernels.moe_ring_placement import (
     ONEHOT_ROUTING_MAX_ROUTES,
     ring_replica_local_ids,
@@ -1036,6 +1040,45 @@ def _fused_moe_from_scores(
     hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
     num_groups, replicas = ring_replicas
     rows = jnp.pad(hidden_states, ((0, 0), (0, padded_hidden_size - hidden_size)))
+    tokens = hidden_states.shape[0]
+    if _fuses_down_gmm(
+        tokens * topk,
+        w1_scale,
+        w1_bias,
+        w2_scale,
+        w2_bias,
+        w1.shape[0],
+        rhs_quant_dtype=rhs_quant_dtype,
+        quantize_activations=quantize_activations,
+    ) and onehot_mlp_applies(
+        tokens, topk, rows.dtype, w1, w1_scale, w2, w2_scale, activation
+    ):
+        # The routing and both GEMMs in one call: the experts' weights start
+        # streaming before the placement is known.
+        combine, computed, gmm2_res = ring_replica_onehot_mlp_from_scores(
+            choice,
+            scores,
+            rows,
+            experts_start,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            topk=topk,
+            scale=scale,
+            activation=activation,
+            num_groups=num_groups,
+            replicas=replicas,
+            valid_tokens=row_info,
+        )
+        return _onehot_output(
+            combine,
+            computed,
+            gmm2_res,
+            num_groups=num_groups,
+            hidden_size=hidden_size,
+            combined=combined,
+        )
     routing = ring_replica_onehot_routing_from_scores(
         choice,
         scores,
