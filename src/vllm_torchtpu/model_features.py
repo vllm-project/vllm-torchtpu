@@ -58,6 +58,21 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # Sampler: run float32 `topp_mask` (softmax, threshold search, and masking)
+    # in equal blocks of this many rows, serialized on TPU by a pair
+    # optimization barrier so only one block's probabilities stay live in VMEM
+    # instead of spilling to HBM on every search round (e.g. 64 rows x 200k
+    # vocab = 51 MB). Only 2D float32 inputs whose row count exceeds and is
+    # divisible by the chunk size take blocks; 0 processes all rows at once.
+    # Off by default: chunking adds barrier fences and splits batches that
+    # already fit in VMEM, and the best block size depends on vocab size and
+    # chip VMEM capacity; it has only been measured on MiniMax M3.
+    # TODO(Annie215): derive the chunk size from vocab size and chip VMEM
+    # capacity and make it the default once a same-rig TPU run on a second
+    # large-vocab model shows no regression in decode step time or accuracy;
+    # then remove this field.
+    sampler_top_p_row_chunk: int = 0
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
@@ -73,6 +88,11 @@ class SharedFeatures:
                     f"shared feature {field.name!r} must be {expected.__name__}, "
                     f"got {value!r}"
                 )
+        if self.sampler_top_p_row_chunk < 0:
+            raise ValueError(
+                "shared feature 'sampler_top_p_row_chunk' must be >= 0, "
+                f"got {self.sampler_top_p_row_chunk!r}"
+            )
 
 
 _current = SharedFeatures()

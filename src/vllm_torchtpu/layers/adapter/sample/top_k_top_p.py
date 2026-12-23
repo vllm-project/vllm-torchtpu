@@ -22,6 +22,11 @@ from collections.abc import Callable
 
 import torch
 
+from vllm_torchtpu import model_features
+from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+    optimization_barrier_pair,
+)
+
 MASKED_LOGIT_VALUE = -1e12
 SAMPLING_EPS = 1e-5
 # 128 matches the native TPU (8, 128) vector tile / 128-element lane width
@@ -181,6 +186,65 @@ def topk_mask(
     return torch.where(valid & (keys >= theta), logits, replace_tensor)
 
 
+def _chunk_fence(
+    prev: torch.Tensor, src: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """TPU pair barrier between row chunks; identity on non-TPU devices."""
+    if src.device.type != "tpu":
+        return prev, src
+    return optimization_barrier_pair(prev, src)
+
+
+def _use_row_chunks(logits: torch.Tensor, p_1d: torch.Tensor, chunk: int) -> bool:
+    """Whether ``topp_mask`` should process ``logits`` in ``chunk``-row blocks.
+
+    Equal blocks only: avoids compiling an extra ragged tail block. Float32
+    only: bfloat16 probabilities are half the size and stay in VMEM at 64
+    rows, where chunking only adds barrier overhead.
+    """
+    return (
+        chunk > 0
+        and logits.dim() == 2
+        and logits.dtype == torch.float32
+        and logits.shape[0] > chunk
+        and logits.shape[0] % chunk == 0
+        and p_1d.shape == (logits.shape[0],)
+    )
+
+
+def _topp_mask_chunked(
+    logits: torch.Tensor,
+    p_1d: torch.Tensor,
+    replace_tensor: torch.Tensor,
+    chunk: int,
+) -> torch.Tensor:
+    """Mask ``logits`` in equal ``chunk``-row blocks, one softmax live at a time.
+
+    Each block masks against its own softmax so threshold and comparison see
+    the exact same probabilities, and a pair barrier on TPU serializes blocks
+    so the prior block's probabilities die before the next block allocates its
+    own.
+    """
+    rows = logits.shape[0]
+    masked: list[torch.Tensor] = []
+    src = logits
+    for lo in range(0, rows, chunk):
+        if masked:
+            # Replacing masked[-1] keeps the barrier live through torch.cat
+            # and forces the previous block's mask (and softmax lifetime) to
+            # finish before the next block starts.
+            masked[-1], src = _chunk_fence(masked[-1], src)
+        block_logits = src[lo : lo + chunk]
+        block_probs = torch.softmax(block_logits, dim=-1)
+        theta = _nucleus_threshold(block_probs, p_1d[lo : lo + chunk])
+        masked.append(
+            torch.where(
+                block_probs >= theta.unsqueeze(-1), block_logits, replace_tensor
+            )
+        )
+    return torch.cat(masked)
+
+
 def topp_mask(
     logits: torch.Tensor, p: torch.Tensor, replace_val: float = MASKED_LOGIT_VALUE
 ) -> torch.Tensor:
@@ -201,11 +265,15 @@ def topp_mask(
     Returns:
       masked version of logits. [batch..., vocab_size]
     """
-    probs = torch.softmax(logits, dim=-1)
-    threshold = _nucleus_threshold(probs, p.squeeze(-1)).unsqueeze(-1)
+    p_1d = p.squeeze(-1)
     replace_tensor = torch.full(
         (), replace_val, dtype=logits.dtype, device=logits.device
     )
+    chunk = model_features.current().sampler_top_p_row_chunk
+    if _use_row_chunks(logits, p_1d, chunk):
+        return _topp_mask_chunked(logits, p_1d, replace_tensor, chunk)
+    probs = torch.softmax(logits, dim=-1)
+    threshold = _nucleus_threshold(probs, p_1d).unsqueeze(-1)
     return torch.where(probs >= threshold, logits, replace_tensor)
 
 

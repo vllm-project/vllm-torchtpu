@@ -16,8 +16,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.layers.adapter.sample import top_k_top_p as sampling
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -342,4 +344,185 @@ def test_candidate_blocks_with_masked_logits_compiled(dtype):
         dynamic=False,
     )
     result = compiled(logits.to("tpu"), top_k.to("tpu"), top_p.to("tpu")).cpu()
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def test_topp_row_chunk_matches_unchunked_masks(monkeypatch):
+    """Chunked ``topp_mask`` runs per-block and matches unchunked bit for bit."""
+    gen = torch.Generator().manual_seed(5)
+    logits = torch.randn(8, 4096, generator=gen) * 3
+    # Include peaked top-1 boundary rows (p <= max_prob) where a threshold/mask
+    # softmax mismatch would mask the entire row.
+    logits[6] = -10.0
+    logits[6, 17] = 12.0
+    logits[7] = -10.0
+    logits[7, 42] = 12.0
+    probs = torch.softmax(logits, dim=-1)
+    top2 = probs.topk(2, dim=-1).values
+    p = torch.tensor(
+        [
+            float(top2[0, 0] + top2[0, 1]),  # exact two-token boundary
+            0.9,
+            1.0,
+            0.8,
+            0.5,
+            0.99,
+            0.5,  # peaked row with p < max_prob
+            float(top2[7, 0]),  # peaked row at exact top-1 boundary
+        ],
+        dtype=torch.float32,
+    ).view(8, 1)
+    want = sampling.topp_mask(logits, p)
+    assert not torch.equal(want, logits)
+
+    chunked_calls: list[int] = []
+    real_chunked = sampling._topp_mask_chunked
+
+    def spy_chunked(logits_in, p_1d, replace_tensor, chunk):
+        chunked_calls.append(chunk)
+        return real_chunked(logits_in, p_1d, replace_tensor, chunk)
+
+    monkeypatch.setattr(sampling, "_topp_mask_chunked", spy_chunked)
+
+    for chunk in (2, 4):
+        turn_on(monkeypatch, sampler_top_p_row_chunk=chunk)
+        got = sampling.topp_mask(logits, p)
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+        assert bool((got > sampling.MASKED_LOGIT_VALUE).any(dim=-1).all())
+    assert chunked_calls == [2, 4]
+
+
+def test_topp_row_chunk_gating(monkeypatch):
+    """Only 2D float32 inputs with divisible rows > chunk and per-row p chunk."""
+    calls: list[int] = []
+    real = sampling._nucleus_threshold
+
+    def spy(probs, p_1d):
+        calls.append(probs.shape[0])
+        return real(probs, p_1d)
+
+    monkeypatch.setattr(sampling, "_nucleus_threshold", spy)
+    turn_on(monkeypatch, sampler_top_p_row_chunk=4)
+
+    gen = torch.Generator().manual_seed(2)
+    logits = torch.randn(8, 1024, generator=gen)
+    p = torch.full((8, 1), 0.9)
+
+    sampling.topp_mask(logits, p)  # 2D f32 divisible -> two 4-row chunks
+    sampling.topp_mask(logits.to(torch.bfloat16), p)  # bf16 -> unchunked
+    sampling.topp_mask(logits[:6], p[:6])  # non-divisible -> unchunked
+    sampling.topp_mask(logits[:4], p[:4])  # rows == chunk -> unchunked
+    sampling.topp_mask(logits[:2], p[:2])  # rows < chunk -> unchunked
+    sampling.topp_mask(logits.view(2, 4, 1024), p.view(2, 4, 1))  # 3D -> unchunked
+    sampling.topp_mask(logits, torch.tensor([[0.9]]))  # broadcast p -> unchunked
+    assert calls == [4, 4, 8, 6, 4, 2, 2, 8]
+
+
+def test_topp_row_chunk_fenced_loop_traces(monkeypatch):
+    """The pair barrier runs between blocks and traces with fullgraph."""
+    fenced: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def fence(prev, src):
+        fenced.append((tuple(prev.shape), tuple(src.shape)))
+        return prev, src
+
+    monkeypatch.setattr(sampling, "_chunk_fence", fence)
+    logits = torch.randn(8, 1024, generator=torch.Generator().manual_seed(4)) * 3
+    p = torch.full((8, 1), 0.9)
+    want = sampling.topp_mask(logits, p)
+
+    turn_on(monkeypatch, sampler_top_p_row_chunk=2)
+    torch._dynamo.reset()
+    fn = torch.compile(sampling.topp_mask, backend="eager", fullgraph=True)
+    got = fn(logits, p)
+    torch._dynamo.reset()
+    assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+    assert fenced == [((2, 1024), (8, 1024))] * 3
+
+
+def test_chunk_fence_dispatches_on_tpu_only(monkeypatch):
+    """`_chunk_fence` calls `optimization_barrier_pair` only on TPU tensors."""
+    dispatched: list[tuple[object, object]] = []
+
+    def fake_pair(prev, src):
+        dispatched.append((prev, src))
+        return prev, src
+
+    monkeypatch.setattr(sampling, "optimization_barrier_pair", fake_pair)
+
+    cpu_prev = torch.zeros(2, 4)
+    cpu_src = torch.ones(4, 4)
+    out_prev, out_src = sampling._chunk_fence(cpu_prev, cpu_src)
+    assert out_prev is cpu_prev and out_src is cpu_src
+    assert dispatched == []
+
+    tpu_prev = SimpleNamespace(device=SimpleNamespace(type="tpu"))
+    tpu_src = SimpleNamespace(device=SimpleNamespace(type="tpu"))
+    out_prev, out_src = sampling._chunk_fence(
+        tpu_prev,  # type: ignore[arg-type]
+        tpu_src,  # type: ignore[arg-type]
+    )
+    assert out_prev is tpu_prev and out_src is tpu_src
+    assert dispatched == [(tpu_prev, tpu_src)]
+
+
+def test_topp_row_chunk_negative_value_and_cache_key(monkeypatch):
+    """Negative chunk sizes fail fast; positive values enter the compile key."""
+    assert model_features.compile_key_features() == {}
+    with pytest.raises(ValueError, match="sampler_top_p_row_chunk"):
+        turn_on(monkeypatch, sampler_top_p_row_chunk=-1)
+
+    turn_on(monkeypatch, sampler_top_p_row_chunk=32)
+    assert model_features.compile_key_features() == {"sampler_top_p_row_chunk": 32}
+
+
+@pytest.mark.tpu_test
+@torch.inference_mode()
+def test_topp_row_chunk_compiled_tpu_parity(monkeypatch):
+    """Compiled TPU chunked ``topp_mask`` matches compiled unchunked on TPU."""
+    gen = torch.Generator().manual_seed(7)
+    vocab_size = 200064
+    rows = 64
+    logits = torch.randn(rows, vocab_size, generator=gen) * 3
+    # Peaked rows where nucleus is the top-1 token (p <= max_prob).
+    logits[0] = -12.0
+    logits[0, 1234] = 15.0
+    logits[32] = -12.0
+    logits[32, 98765] = 15.0
+    p = torch.full((rows, 1), 0.95, dtype=torch.float32)
+    p[0, 0] = 0.5
+    p[32, 0] = 0.99
+
+    logits_tpu = logits.to("tpu")
+    p_tpu = p.to("tpu")
+
+    compiled_unchunked = torch.compile(
+        sampling.topp_mask,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    expected = compiled_unchunked(logits_tpu, p_tpu).cpu()
+
+    turn_on(monkeypatch, sampler_top_p_row_chunk=32)
+    barrier_calls: list[int] = []
+    real_barrier = sampling.optimization_barrier_pair
+
+    def counting_barrier(prev, src):
+        barrier_calls.append(1)
+        return real_barrier(prev, src)
+
+    monkeypatch.setattr(sampling, "optimization_barrier_pair", counting_barrier)
+    torch._dynamo.reset()
+    compiled_chunked = torch.compile(
+        sampling.topp_mask,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    result = compiled_chunked(logits_tpu, p_tpu).cpu()
+    torch._dynamo.reset()
+
+    assert len(barrier_calls) == rows // 32 - 1
+    assert bool((result > sampling.MASKED_LOGIT_VALUE).any(dim=-1).all())
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
