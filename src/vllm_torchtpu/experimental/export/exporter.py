@@ -1477,12 +1477,25 @@ def _emit_model_companion_files(
     """
     serving_config: dict[str, Any] = {}
 
+    search_dirs = [
+        d
+        for d in (cfg.hf_checkpoint_dir, cfg.hf_tokenizer_dir)
+        if d and os.path.isdir(d)
+    ]
+
+    def _find_companion(name: str, *, allow_tokenizer_dir: bool = True) -> str | None:
+        dirs = search_dirs if allow_tokenizer_dir else search_dirs[:1]
+        for d in dirs:
+            candidate = os.path.join(d, name)
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+
     tokenizer_written = False
-    if cfg.hf_checkpoint_dir and os.path.isdir(cfg.hf_checkpoint_dir):
-        src_tok = os.path.join(cfg.hf_checkpoint_dir, "tokenizer.json")
-        if os.path.isfile(src_tok):
-            shutil.copyfile(src_tok, os.path.join(output_dir, "tokenizer.json"))
-            tokenizer_written = True
+    src_tok = _find_companion("tokenizer.json")
+    if src_tok is not None:
+        shutil.copyfile(src_tok, os.path.join(output_dir, "tokenizer.json"))
+        tokenizer_written = True
 
     if not tokenizer_written and cfg.emit_byte_tokenizer:
         vocab = {
@@ -1519,10 +1532,12 @@ def _emit_model_companion_files(
             f"{cfg.hf_checkpoint_dir!r}; the serving artifact requires one"
         )
 
-    if cfg.hf_checkpoint_dir and os.path.isdir(cfg.hf_checkpoint_dir):
+    if search_dirs:
         for key, name, required in _COPIED_HF_FILES:
-            src = os.path.join(cfg.hf_checkpoint_dir, name)
-            if os.path.isfile(src):
+            src = _find_companion(
+                name, allow_tokenizer_dir=(name == "tokenizer_config.json")
+            )
+            if src is not None:
                 shutil.copyfile(src, os.path.join(output_dir, name))
                 serving_config[key] = {"path": name}
             elif required:
@@ -1531,7 +1546,11 @@ def _emit_model_companion_files(
                     f"{cfg.hf_checkpoint_dir!r}; the serving artifact requires one"
                 )
 
-        chat_template = _hf_chat_template(cfg.hf_checkpoint_dir)
+        chat_template = None
+        for d in search_dirs:
+            chat_template = _hf_chat_template(d)
+            if chat_template is not None:
+                break
         if chat_template is not None:
             with open(os.path.join(output_dir, "chat_template.jinja"), "w") as f:
                 f.write(chat_template)

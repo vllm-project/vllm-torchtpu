@@ -132,6 +132,7 @@ class TextOnlyLLMExportConfig(ModelExportConfig):
     req_buckets: tuple[int, ...] = (8, 16, 32, 64)
     emit_byte_tokenizer: bool = False
     hf_checkpoint_dir: str | None = None
+    hf_tokenizer_dir: str | None = None
     uses_mrope: bool = False
     speculative_config: dict[str, Any] | None = None
     max_verify_tokens: int = 0

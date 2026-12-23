@@ -458,7 +458,16 @@ def run_cpu_load_worker(args: argparse.Namespace) -> None:
                 distributed_init_method="env://",
                 backend="gloo",
             )
-        model = universal_adapter.load_vllm_model(vllm_config, load_format="auto")
+        real_load_format = (
+            "runai_streamer"
+            if universal_adapter._is_object_storage_uri(
+                getattr(vllm_config.model_config, "model_weights", None) or args.model
+            )
+            else "auto"
+        )
+        model = universal_adapter.load_vllm_model(
+            vllm_config, load_format=real_load_format
+        )
 
     save_model_checkpoint(
         local_tensors(model),

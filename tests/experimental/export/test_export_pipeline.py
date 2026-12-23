@@ -3636,3 +3636,58 @@ def test_export_draft_case_variants_composes_branches(tmp_path) -> None:
     assert (
         tmp_path / "draft_bucket4.mlir"
     ).read_text() == "composed(['mlir_1', 'mlir_2'])"
+
+
+def test_resolve_hf_checkpoint_dir_pulls_gcs_uri(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pulled = tmp_path / "pulled"
+    pulled.mkdir()
+    (pulled / "config.json").write_text("{}")
+    calls: list[tuple[str, Any]] = []
+
+    class FakeObjectStorageModel:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.dir = str(pulled)
+
+        def pull_files(self, url: str, **kwargs: Any) -> None:
+            calls.append((url, kwargs))
+
+    import vllm.transformers_utils.runai_utils as runai_utils
+
+    monkeypatch.setattr(runai_utils, "ObjectStorageModel", FakeObjectStorageModel)
+    got = universal_adapter.resolve_hf_checkpoint_dir("gs://bucket/my-model/")
+    assert got == str(pulled)
+    assert calls and calls[0][0] == "gs://bucket/my-model/"
+
+
+def test_emit_companion_files_reads_tokenizer_from_separate_dir(
+    tmp_path: Path,
+) -> None:
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text('{"model_type": "qwen3"}')
+
+    tok_dir = tmp_path / "tok"
+    tok_dir.mkdir()
+    (tok_dir / "tokenizer.json").write_text('{"version": "1.0"}')
+    (tok_dir / "tokenizer_config.json").write_text('{"chat_template": "{{ prompt }}"}')
+
+    out = tmp_path / "out"
+    out.mkdir()
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="org/model",
+        hf_checkpoint_dir=str(ckpt),
+        hf_tokenizer_dir=str(tok_dir),
+    )
+    sc = exporter._emit_model_companion_files(cfg, str(out))
+    assert sc["tokenizer_config"] == {
+        "source": {"TokenizerPath": {"path": "tokenizer.json"}}
+    }
+    assert sc["hf_config"] == {"path": "config.json"}
+    assert sc["hf_tokenizer_config"] == {"path": "tokenizer_config.json"}
+    assert sc["chat_template"] == {"path": "chat_template.jinja"}
+    assert (out / "tokenizer.json").is_file()
+    assert (out / "tokenizer_config.json").is_file()
+    assert (out / "chat_template.jinja").read_text() == "{{ prompt }}"
