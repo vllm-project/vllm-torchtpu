@@ -53,20 +53,28 @@ def write_ple_state(
     *,
     pool: torch.Tensor,
     block_ids: torch.Tensor,
-    conv_window: torch.Tensor,
-    ngram_context: torch.Tensor,
+    ends: torch.Tensor,
+    conv_input: torch.Tensor,
+    prev_windows: torch.Tensor,
+    token_ids: torch.Tensor,
+    prev_context: torch.Tensor,
+    query_start_loc: torch.Tensor,
     block_size: int,
     is_lbhnc: bool,
 ) -> None:
-    """Writes each request's (conv_window, ngram_context) into ``pool`` in place."""
+    """Writes valid PLE checkpoint entries into ``pool`` in place."""
     ppb = ple_state_kernel.pages_per_block(
         pool_shape=pool.shape, block_size=block_size, is_lbhnc=is_lbhnc
     )
     new_pool = _write_ple_state_op(
         pool,
         block_ids.to(torch.int32),
-        conv_window,
-        ngram_context.to(torch.int32),
+        ends.to(torch.int32),
+        conv_input,
+        prev_windows,
+        token_ids.to(torch.int32),
+        prev_context.to(torch.int32),
+        query_start_loc.to(torch.int32),
         ppb,
     )
     # Donation plus copy_ is aliased in place by XLA, as for pooled GDN.
@@ -118,15 +126,23 @@ def _(
 def _write_ple_state_op(
     pool: jax.Array,
     block_ids: jax.Array,
-    window: jax.Array,
-    context: jax.Array,
+    ends: jax.Array,
+    conv_input: jax.Array,
+    prev_windows: jax.Array,
+    token_ids: jax.Array,
+    prev_context: jax.Array,
+    query_start_loc: jax.Array,
     pages_per_block: int,
 ) -> jax.Array:
     return ple_state_kernel.write_states(
         pool=pool,
         block_ids=block_ids,
-        window=window,
-        context=context,
+        ends=ends,
+        conv_input=conv_input,
+        prev_windows=prev_windows,
+        token_ids=token_ids,
+        prev_context=prev_context,
+        query_start_loc=query_start_loc,
         pages_per_block=pages_per_block,
     )
 
@@ -135,9 +151,14 @@ def _write_ple_state_op(
 def _(
     pool: torch.Tensor,
     block_ids: torch.Tensor,
-    window: torch.Tensor,
-    context: torch.Tensor,
+    ends: torch.Tensor,
+    conv_input: torch.Tensor,
+    prev_windows: torch.Tensor,
+    token_ids: torch.Tensor,
+    prev_context: torch.Tensor,
+    query_start_loc: torch.Tensor,
     pages_per_block: int,
 ) -> torch.Tensor:
-    del block_ids, window, context, pages_per_block
+    del block_ids, ends, conv_input, prev_windows
+    del token_ids, prev_context, query_start_loc, pages_per_block
     return torch.empty_like(pool)

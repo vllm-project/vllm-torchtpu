@@ -370,8 +370,19 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
     """The bound plan and its feature values, for the compile-cache key.
 
     The features change graphs, and an edit of a variant's values in
-    `variants` is not one of the hashed source paths. `vllm_config` is the
-    argument `register_compile_cache_key` passes its `env_factors`; the plan
-    is already bound to it.
+    `variants` is not one of the hashed source paths. A feature that only
+    turns on a graph-neutral shared feature (`SHARED_FEATURES`,
+    `model_features.graph_neutral_fields`) stays out, as it does in the
+    shared `model_features` factor. `vllm_config` is the argument
+    `register_compile_cache_key` passes its `env_factors`; the plan is
+    already bound to it.
     """
-    return {"model_plan": bound_plan(), "model_plan_features": dict(_features)}
+    from vllm_torchtpu import model_features
+
+    neutral = {
+        SHARED_FEATURES[shared]
+        for shared in model_features.graph_neutral_fields()
+        if shared in SHARED_FEATURES
+    }
+    features = {name: v for name, v in _features.items() if name not in neutral}
+    return {"model_plan": bound_plan(), "model_plan_features": features}
