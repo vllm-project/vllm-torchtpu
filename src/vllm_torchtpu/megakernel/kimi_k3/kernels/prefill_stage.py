@@ -1531,15 +1531,19 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
 
 MOE_CAPACITY = 65536  # routes per chip's experts per window: twice the 8K mean
 # XLA compiler options the stage's group ops compile under; "" or 0 keeps XLA's default.
-STAGE_GROUP_OPTIMIZATION_LEVEL = ""  # "O0".."O3"
+STAGE_GROUP_OPTIMIZATION_LEVEL = "O2"  # "O0".."O3"
 STAGE_GROUP_MEMORY_FITTING_LEVEL = ""  # "O0".."O3"
 STAGE_GROUP_SCOPED_VMEM_KIB = 0  # XLA's scoped VMEM limit, KiB
-STAGE_GROUP_DISABLED_PASSES = ""  # comma-separated HLO pass names, e.g. "bfloat16-propagation"
+STAGE_GROUP_DISABLED_PASSES = "bfloat16-propagation"  # comma-separated HLO pass names
 
 
-def stage_group_options():
-    """The ``torch_tpu`` compiler options the STAGE_GROUP_* settings name ({} when none does)."""
+def stage_group_options(window):
+    """The ``torch_tpu`` compiler options the STAGE_GROUP_* settings name for the group ops of ``window``
+    ({} when none does): only windows whose dot and reduce families an optimization level re-tiles run
+    in fixed forms (``STAGE_DOT_FORM_WINDOWS``; a stage runs on 8 cores) take them."""
     options = {}
+    if window not in STAGE_DOT_FORM_WINDOWS:
+        return options
     if STAGE_GROUP_OPTIMIZATION_LEVEL:
         options["xla_optimization_level"] = STAGE_GROUP_OPTIMIZATION_LEVEL
     if STAGE_GROUP_MEMORY_FITTING_LEVEL:

@@ -155,13 +155,14 @@ def test_stage_group_options(monkeypatch):
         monkeypatch.setattr(prefill_stage, f"STAGE_GROUP_{name}", "")
     monkeypatch.setattr(prefill_stage, "STAGE_GROUP_SCOPED_VMEM_KIB", 0)
     monkeypatch.setattr(prefill_stage, "STAGE_GROUP_DISABLED_PASSES", "")
-    assert stage_group_options() == {}
+    assert stage_group_options(8192) == {}
     monkeypatch.setattr(prefill_stage, "STAGE_GROUP_OPTIMIZATION_LEVEL", "O2")
     monkeypatch.setattr(prefill_stage, "STAGE_GROUP_SCOPED_VMEM_KIB", 32768)
-    assert stage_group_options() == {
+    assert stage_group_options(8192) == {
         "xla_optimization_level": "O2",
         "xla_tpu_scoped_vmem_limit_kib": "32768",
     }
+    assert stage_group_options(4096) == {}
     passes = "bfloat16-propagation"
     monkeypatch.setattr(prefill_stage, "STAGE_GROUP_DISABLED_PASSES", passes)
-    assert stage_group_options()["xla_disable_hlo_passes"] == passes
+    assert stage_group_options(8192)["xla_disable_hlo_passes"] == passes

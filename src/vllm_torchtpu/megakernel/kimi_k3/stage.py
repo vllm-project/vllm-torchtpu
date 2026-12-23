@@ -647,10 +647,10 @@ class StagePrefillProgram:
             )
         return self._zero_ops[window]
 
-    def _call_group(self, op: Any, *operands: Any) -> Any:
-        """``op(*operands)`` (a group op), materialized under
-        ``prefill_stage.stage_group_options()`` when it names any."""
-        options = self._stage_kernels.stage_group_options()
+    def _call_group(self, window: int, op: Any, *operands: Any) -> Any:
+        """``op(*operands)`` (a group op of ``window``), materialized under
+        ``prefill_stage.stage_group_options(window)`` when it names any."""
+        options = self._stage_kernels.stage_group_options(window)
         if not options:
             return op(*operands)
         from torch_tpu._internal.compiler_options import custom_compiler_options
@@ -745,6 +745,7 @@ class StagePrefillProgram:
             if group not in self._groups:
                 self._groups[group] = torch.tensor([group], dtype=torch.int32).to("tpu")
             outputs = self._call_group(
+                window,
                 op,
                 prefix,
                 blocks,
@@ -1225,7 +1226,7 @@ class KimiPrefillStage:
                             *index,
                             *group_weights,
                         ),
-                        program._stage_kernels.stage_group_options(),
+                        program._stage_kernels.stage_group_options(window),
                         priority=8 * count + 2,
                     )
                 )
