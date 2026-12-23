@@ -16,9 +16,11 @@ bound (and with it the shared QSA ops), so it must bind the buffers then."""
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from torch import nn
 
+from model_features_test_utils import turn_on
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import pin_plan
 from vllm_torchtpu.models.qwen4_exp.experimental import mtp as mtp_module
 
@@ -60,16 +62,19 @@ def _models():
     return target, draft
 
 
-def test_binds_before_the_shared_ops_exist(monkeypatch):
+@pytest.mark.parametrize("decode_rows", [False, True])
+def test_binds_before_the_shared_ops_exist(monkeypatch, decode_rows):
     _shared_selection(monkeypatch, True)
+    turn_on(monkeypatch, mtp_draft_decode_rows=decode_rows)
     target, draft = _models()
     assert draft.bind_shared_selection(target, TOKENS)
+    expected_rows = TOKENS + 1 if decode_rows else TOKENS
     sink = target.model.layers[2].self_attn._selection_sink  # the last QSA layer
-    assert sink.shape == (TOKENS, WIDTH) and sink.dtype == torch.int32
+    assert sink.shape == (expected_rows, WIDTH) and sink.dtype == torch.int32
     assert not hasattr(target.model.layers[0].self_attn, "_selection_sink")
     attention = draft.model.layers[0].self_attn
     assert attention._selection_source is sink
-    assert attention._selection_rows.shape == sink.shape
+    assert attention._selection_rows.shape == (expected_rows, WIDTH)
     assert attention._selection_rows.data_ptr() != sink.data_ptr()
 
 
