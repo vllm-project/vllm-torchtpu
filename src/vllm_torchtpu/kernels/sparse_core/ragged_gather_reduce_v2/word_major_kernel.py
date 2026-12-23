@@ -157,8 +157,10 @@ def _compact_rows(
     """Writes the run's valid rows, in order, to this subcore's row list.
 
     Each 16-slot vector's rows go to one sub-chunk (a vector holds whole
-    word rows), padded before it with entries of slot -1, source row 0 and
-    weight 0. Returns the row list's length, a sub-chunk multiple.
+    word rows), padded before it with entries of slot -1, distinct source rows
+    and weight 0. The list stays in the VMEM window when it fits it
+    (state RESIDENT, read by _run_window), else it goes to the HBM row list.
+    Returns the row list's length, a sub-chunk multiple.
     """
     num_simd_lanes = cfg.sc_info.num_lanes
     in_chunk = cfg.compact_in_chunk
@@ -178,7 +180,8 @@ def _compact_rows(
     def pad_at(n):
         at = pl.ds(n, num_simd_lanes)
         scratch.slots_vmem[at] = jnp.full((num_simd_lanes,), -1, jnp.int32)
-        scratch.sources_vmem[at] = jnp.zeros((num_simd_lanes,), jnp.int32)
+        # Distinct source rows: a gather that reads one row many times is slow.
+        scratch.sources_vmem[at] = (2 * (n + lanes)) % cfg.source_rows
         scratch.weights_vmem[at] = jnp.zeros((num_simd_lanes,), jnp.float32)
 
     def flush(count):
