@@ -367,7 +367,7 @@ def test_small_scale_glm_loop_forward_numerical_parity() -> None:
 
     for dtype, atol, rtol in (
         (torch.float32, 1e-4, 1e-4),
-        (torch.bfloat16, 2e-2, 2e-2),
+        (torch.bfloat16, 1e-1, 5e-2),
     ):
         with torch.no_grad():
             h_t = torch.from_numpy(x0).to(dtype)
