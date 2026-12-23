@@ -654,8 +654,13 @@ def test_sparse_mqa_indexer_caches_prepared_candidates_and_invalidates(monkeypat
 
 
 def test_can_gather_candidate_keys_guards(monkeypatch):
-    # On CPU, always False.
+    # On CPU, always False when alignment is resolved from backend.
     assert not index_candidates.can_gather_candidate_keys(8, 128, 32768, 128)
+    # Explicit alignment bypasses backend lookup.
+    assert index_candidates.can_gather_candidate_keys(8, 128, 32768, 128, alignment=128)
+    assert not index_candidates.can_gather_candidate_keys(
+        8, 4, 32768, 128, alignment=128
+    )
 
     # On TPU without SparseCore (e.g. v6e), always False.
     v6e_info = types.SimpleNamespace(sparse_core=None, num_lanes=128)
@@ -1074,7 +1079,8 @@ def test_tpu_packed_fp8_cache_write_read_after_barrier_and_quantize_query():
     np.testing.assert_allclose(got_w.cpu().numpy(), ref_w, rtol=1e-5, atol=1e-6)
 
     # Verify SparseMQAIndexer traces under torch.compile(backend="tpu", fullgraph=True)
-    # without graph breaks (hardware SparseCore alignment resolved in __init__).
+    # without graph breaks (hardware SparseCore alignment resolved in __init__) and
+    # dispatches consumers to prepare_candidates + select_prepared with cache reuse.
     if pltpu.get_tpu_info().generation == 7:
         rows, count, block, width, topk = 12, 128, 8, 4096, 512
         idx_layout = PackedFP8Layout(pages=16, page_size=256)
@@ -1103,6 +1109,22 @@ def test_tpu_packed_fp8_cache_write_read_after_barrier_and_quantize_query():
             candidate_block_size=block,
             candidate_source_layer=0,
             candidate_write=False,
+        )
+        consumer_mod_2 = packed_fp8_indexer_op.SparseMQAIndexer(
+            k_cache,
+            topk_tokens=topk,
+            candidate_blocks=cands,
+            candidate_block_size=block,
+            candidate_source_layer=0,
+            candidate_write=False,
+        )
+        assert consumer_mod._gather_alignment == pltpu.get_tpu_info().num_lanes
+        assert index_candidates.can_gather_candidate_keys(
+            block,
+            count,
+            width,
+            idx_layout.page_size,
+            alignment=consumer_mod._gather_alignment,
         )
 
         def _compiled_step(q_in, w_in, pt, lens, reqs, cands_in, bmax):
@@ -1133,20 +1155,55 @@ def test_tpu_packed_fp8_cache_write_read_after_barrier_and_quantize_query():
                 score_width=width,
                 stage_cache=stage_cache,
             )
-            return s_src, pub, s_cons
+            s_cons_2, _ = consumer_mod_2(
+                q_in,
+                w_in,
+                idx_cache,
+                pt,
+                lens,
+                reqs,
+                candidates=pub,
+                batch_max=bmax,
+                unordered=True,
+                score_width=width,
+                stage_cache=stage_cache,
+            )
+            return s_src, pub, s_cons, s_cons_2
+
+        compiled_graphs = []
+
+        def _recording_tpu_backend(gm, example_inputs):
+            compiled_graphs.append(gm)
+            return torch._dynamo.lookup_backend("tpu")(gm, example_inputs)
 
         torch.compiler.reset()
-        compiled_idx = torch.compile(_compiled_step, backend="tpu", fullgraph=True)
+        compiled_idx = torch.compile(
+            _compiled_step, backend=_recording_tpu_backend, fullgraph=True
+        )
         q_idx = torch.ones((rows, 32, 128), dtype=torch.float8_e4m3fn, device=device)
         w_idx = torch.ones((rows, 32), dtype=torch.float32, device=device)
         pt_idx = torch.zeros((2, width // 256), dtype=torch.int32, device=device)
         lens_idx = torch.full((rows,), 2048, dtype=torch.int32, device=device)
         reqs_idx = torch.tensor([0] * 6 + [1] * 6, dtype=torch.int32, device=device)
         bmax_idx = torch.tensor([2048], dtype=torch.int32, device=device)
-        s_src, pub, s_cons = compiled_idx(
+        s_src, pub, s_cons, s_cons_2 = compiled_idx(
             q_idx, w_idx, pt_idx, lens_idx, reqs_idx, cands, bmax_idx
         )
         torch.accelerator.synchronize()
+        assert len(compiled_graphs) == 1
+        op_names = [
+            getattr(node.target, "_name", str(node.target))
+            for node in compiled_graphs[0].graph.nodes
+            if node.op == "call_function"
+        ]
+        assert op_names.count("pallas::dsv41_packed_fp8_select") == 1
+        assert op_names.count("pallas::dsv41_packed_fp8_prepare_candidates") == 1
+        assert op_names.count("pallas::dsv41_packed_fp8_select_prepared") == 2
         assert s_src.shape == (rows, topk)
         assert pub.shape == (rows, count)
         assert s_cons.shape == (rows, topk)
+        assert s_cons_2.shape == (rows, topk)
+        s_cons_np = s_cons.cpu().numpy()
+        s_cons_2_np = s_cons_2.cpu().numpy()
+        assert np.all((s_cons_np >= 0) & (s_cons_np < 2048))
+        np.testing.assert_array_equal(s_cons_np, s_cons_2_np)

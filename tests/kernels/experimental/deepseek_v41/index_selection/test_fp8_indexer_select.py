@@ -96,14 +96,14 @@ def _select(rng, counts, padding, short):
     return selected, (q, pool, weights, lengths, jnp.asarray(table), offsets, layout)
 
 
-# TODO: Remove xfail once PR #4468 fixes the SparseCore VMEM->HBM push-stream
-# wait race in fused_score_topk.py (_ScKernel.wait_prev_out/fill_iota) for
-# width=16384, publish=0, skip_short_rows=True (corrupts cols 96:112).
+# TODO: Remove xfail once fused_score_topk.py fixes the SparseCore VMEM->HBM
+# push-stream wait race (_ScKernel.wait_prev_out/fill_iota) for width=16384,
+# publish=0, skip_short_rows=True (corrupts cols 96:112).
 @pytest.mark.xfail(
     strict=True,
     reason=(
-        "Base PR #4468 fused_score_topk.py push-stream race at width=16384, "
-        "publish=0, skip_short_rows=True"
+        "fused_score_topk.py SparseCore VMEM->HBM push-stream wait race at "
+        "width=16384, publish=0, skip_short_rows=True"
     ),
 )
 @pytest.mark.parametrize("short", [False, True], ids=["long", "short_batch"])
@@ -530,6 +530,32 @@ def test_gathered_candidate_scoring_and_selection(rows, topk, unordered):
         )
     )()
 
+    # Baseline dense-only lowering to isolate the candidate branch inside direct_fn's
+    # jax.lax.cond (dense() itself lowers streaming_topk when unordered and topk=512).
+    dense_only_fn = jax.jit(
+        lambda: select_indices_and_blocks(
+            q,
+            (pool,),
+            table,
+            weights,
+            lengths,
+            published,
+            requests,
+            batch_max,
+            offsets,
+            layout_args,
+            topk,
+            block,
+            False,
+            False,
+            unordered,
+            width,
+        )
+    )
+    dense_streaming_calls = (
+        dense_only_fn.lower().as_text().count('kernel_name = "streaming_topk"')
+    )
+
     # Consumer path 1: select_indices_and_blocks with sparse_logits=True.
     direct_fn = jax.jit(
         lambda: select_indices_and_blocks(
@@ -553,7 +579,18 @@ def test_gathered_candidate_scoring_and_selection(rows, topk, unordered):
     )
     direct_lowered = direct_fn.lower().as_text()
     expect_streaming = unordered and topk == 512
-    assert ('kernel_name = "streaming_topk"' in direct_lowered) == expect_streaming
+    expected_scorer_calls = 2 if (unordered and rows == 96) else 1
+    # streaming_topk keeps its @jax.jit wrapper so equal-sized chunks share one
+    # lowered StableHLO callee (unlike unwrapped fp8_gathered_mqa_logits).
+    expected_candidate_streaming = int(expect_streaming)
+    assert (
+        direct_lowered.count('kernel_name = "fp8_gathered_mqa_logits"')
+        == expected_scorer_calls
+    )
+    assert (
+        direct_lowered.count('kernel_name = "streaming_topk"')
+        == dense_streaming_calls + expected_candidate_streaming
+    )
     selected_direct, passthrough = map(np.asarray, direct_fn())
     np.testing.assert_array_equal(passthrough, np.asarray(published))
 
@@ -569,8 +606,10 @@ def test_gathered_candidate_scoring_and_selection(rows, topk, unordered):
         )
     )
     prepared_lowered = prepared_fn.lower().as_text()
-    assert ('kernel_name = "streaming_topk"' in prepared_lowered) == expect_streaming
-    expected_scorer_calls = 2 if (unordered and rows == 96) else 1
+    assert (
+        prepared_lowered.count('kernel_name = "streaming_topk"')
+        == expected_candidate_streaming
+    )
     assert (
         prepared_lowered.count('kernel_name = "fp8_gathered_mqa_logits"')
         == expected_scorer_calls
