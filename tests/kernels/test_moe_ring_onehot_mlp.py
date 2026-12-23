@@ -133,14 +133,16 @@ def _bits(combine, computed, rows):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize(("tokens", "valid"), [(2, 1), (8, 5), (16, 16), (32, 25)])
+@pytest.mark.parametrize(
+    ("tokens", "valid"), [(2, 1), (8, 5), (16, 16), (16, None), (32, 25)]
+)
 def test_one_call_is_the_routing_and_gmm_chain_bit_for_bit(tokens, valid):
     _require_tpu()
     x = _inputs(tokens, seed=tokens)
     assert onehot_mlp_applies(
         tokens, 8, jnp.bfloat16, x["w1"], x["w1_scale"], x["w2"], x["w2_scale"], ACT
     )
-    count = jnp.array([valid], jnp.int32)
+    count = None if valid is None else jnp.array([valid], jnp.int32)
     for group in range(GROUPS):
         want = _bits(*_two_calls(x, group, count))
         got = _bits(*_one_call(x, group, count))

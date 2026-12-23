@@ -152,8 +152,6 @@ def _onehot_mlp_kernel(
     h_buf,
     out_buf,
     partial_out_ref,
-    first_vmem,
-    first_smem,
     meta_vmem,
     meta_smem,
     chunk_sems,
@@ -229,23 +227,16 @@ def _onehot_mlp_kernel(
     topk, rows = r.ids.shape
     routes = rows * topk
     # The GMM's first tile is the lowest touched local expert: one no
-    # placement moves (below first_replica) whenever any is touched.
-    expert = _iota((_round_up(per_group + replicas, 8), rows), 0)
-    hit = functools.reduce(
-        jnp.logical_or, [r.static_local[k : k + 1] == expert for k in range(topk)]
-    )
-    first = jnp.where(hit & (expert < first_replica), expert, per_group)
-    first = jnp.min(jnp.min(first, axis=0, keepdims=True), axis=1, keepdims=True)
-    first_vmem[...] = jnp.broadcast_to(first, first_vmem.shape)
-    copy = pltpu.make_async_copy(first_vmem, first_smem, smem_sems.at[0])
-    copy.start()
-    copy.wait()
-    streaming = first_smem[0, 0] < per_group
-    pl.when(streaming)(lambda: start_expert(first_smem[0, 0]))
+    # placement moves (below first_replica) whenever any is touched. Its
+    # index goes to the scalar unit straight from the reduction.
+    immovable = (r.static_local >= 0) & (r.static_local < first_replica)
+    first = jnp.min(jnp.where(immovable, r.static_local, per_group))
+    streaming = first < per_group
+    pl.when(streaming)(lambda: start_expert(first))
 
     sort = onehot_sort(r, rows_per_expert_load=ROWS_PER_EXPERT_LOAD, **placement)
     meta_vmem[...] = _tile_metadata(sort.sizes)
-    meta_copy = pltpu.make_async_copy(meta_vmem, meta_smem, smem_sems.at[1])
+    meta_copy = pltpu.make_async_copy(meta_vmem, meta_smem, smem_sems.at[0])
     meta_copy.start()
     valid_routes = sort.valid_routes
     computed_ref[...] = (_iota((1, routes), 1) < valid_routes).astype(i32)
@@ -474,14 +465,12 @@ def ring_replica_onehot_mlp_from_scores(
             pltpu.VMEM((tiles.tile_m, cfgs.out_size_n), cfgs.out_dtype),
             pltpu.VMEM((2, tiles.tile_m // sub, sub, n_out), cfgs.down_out_dtype),
             pltpu.VMEM((sub, n_out), cfgs.down_out_dtype),
-            pltpu.VMEM((1, 128), jnp.int32),
-            pltpu.SMEM((1, 128), jnp.int32),
             pltpu.VMEM((8, _round_up(tokens, 128)), jnp.int32),
             pltpu.SMEM((8, _round_up(tokens, 128)), jnp.int32),
             pltpu.SemaphoreType.DMA((2, W13_CHUNKS + W2_CHUNKS)),
             pltpu.SemaphoreType.DMA((2, 2)),
             pltpu.SemaphoreType.DMA((2,)),
-            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((1,)),
         ],
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem_limit, disable_bounds_checks=True
