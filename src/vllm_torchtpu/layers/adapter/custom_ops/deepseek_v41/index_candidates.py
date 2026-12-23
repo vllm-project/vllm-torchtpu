@@ -54,8 +54,23 @@ candidate_windows = _fp8_sparse_logits.candidate_windows
 fp8_gathered_mqa_logits = _fp8_sparse_logits.fp8_gathered_mqa_logits
 
 
+def sparsecore_gather_alignment() -> int | None:
+    """Return TPU lane alignment for SparseCore gather, or None if unavailable."""
+    if jax.default_backend() != "tpu":
+        return None
+    info = pltpu.get_tpu_info()
+    if info.sparse_core is None:
+        return None
+    return info.num_lanes
+
+
 def can_gather_candidate_keys(
-    block_size: int, count: int, width: int, page_size: int
+    block_size: int,
+    count: int,
+    width: int,
+    page_size: int,
+    *,
+    alignment: int | None = None,
 ) -> bool:
     """Return True when candidate keys satisfy SparseCore metadata/gather guards."""
     if (
@@ -69,12 +84,11 @@ def can_gather_candidate_keys(
     per_page = page_size // block_size
     if per_page & (per_page - 1):
         return False
-    if jax.default_backend() != "tpu":
+    if alignment is None:
+        alignment = sparsecore_gather_alignment()
+    if alignment is None:
         return False
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        return False
-    return count % info.num_lanes == 0
+    return count % alignment == 0
 
 
 def should_skip_candidates(

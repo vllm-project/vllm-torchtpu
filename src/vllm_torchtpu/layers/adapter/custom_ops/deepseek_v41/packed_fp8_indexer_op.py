@@ -35,6 +35,7 @@ from .index_candidates import (
     select_from_prepared_candidates,
     select_indices_and_blocks,
     should_skip_candidates,
+    sparsecore_gather_alignment,
 )
 
 _ops: dict[str, Any] = {}
@@ -105,6 +106,9 @@ class SparseMQAIndexer(torch.nn.Module):
         self.candidate_block_size = candidate_block_size
         self.candidate_source_layer = candidate_source_layer
         self.candidate_write = candidate_write
+        # Resolve hardware SparseCore availability once at module init so
+        # forward() stays free of JAX backend probes under fullgraph compile.
+        self._gather_alignment = sparsecore_gather_alignment()
 
     def forward(
         self,
@@ -131,8 +135,13 @@ class SparseMQAIndexer(torch.nn.Module):
             and stage_cache is not None
             and q.shape[0] > 0
             and candidates.shape[1] > 0
+            and self._gather_alignment is not None
             and can_gather_candidate_keys(
-                block_size, candidates.shape[1], score_width, cache.layout.page_size
+                block_size,
+                candidates.shape[1],
+                score_width,
+                cache.layout.page_size,
+                alignment=self._gather_alignment,
             )
         ):
             assert self.candidate_source_layer is not None
@@ -327,11 +336,9 @@ def _write_index_k(
     after: jax.Array,
     layout: tuple[int, ...],
 ) -> tuple[jax.Array, ...]:
-    # Tie the donated cache banks to `after` so XLA cannot drop the unused
-    # `after` edge and schedule this in-place `write_fp8_records` ahead of a
-    # prior reader of `banks` (which would otherwise force a full-bank copy on
-    # donation or read overwritten slots). Verified via lowered-HLO barrier
-    # checks and TPU read-then-overwrite tests in test_packed_fp8_indexer_op.py.
+    # Order the donated in-place write strictly after the producer of `after`
+    # finishes reading `banks`, preventing XLA from dropping the unused `after`
+    # dependency and either copying the bank or overwriting live slots early.
     banks, _ = jax.lax.optimization_barrier((banks, after))
     return write_fp8_records(banks, records, keys, PackedFP8Layout(*layout))
 

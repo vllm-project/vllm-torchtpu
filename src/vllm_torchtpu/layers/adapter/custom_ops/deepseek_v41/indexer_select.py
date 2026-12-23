@@ -208,7 +208,6 @@ def publish_candidate_blocks(
 
     blocks = block_scores.shape[1]
     cand_k = min(count, blocks)
-    # Wider k falls back to `lax.top_k` inside `_sparsecore_top_k`.
     if (
         unordered
         and blocks >= 2048

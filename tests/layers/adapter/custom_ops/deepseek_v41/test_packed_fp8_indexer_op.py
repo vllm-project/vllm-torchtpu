@@ -353,8 +353,8 @@ def test_select_from_prepared_candidates_unifies_skip_and_candidate_token_branch
     """Prepared path uses the shared batch_max skip predicate and tie-breaks by ID."""
 
     # Stub the TPU Pallas scorer so jax.lax.cond can trace both branches on CPU.
-    # Candidate blocks point to block 99 (tokens 792..799) so the scoring branch
-    # produces distinct IDs from the 0..length-1 bypass branch.
+    # Candidate blocks point to blocks 92..99 (tokens 736..799) so the scoring
+    # branch produces distinct IDs from the 0..length-1 bypass branch.
     def _stub_gathered_scorer(
         q,
         keys,
@@ -382,7 +382,7 @@ def test_select_from_prepared_candidates_unifies_skip_and_candidate_token_branch
     lengths = jnp.array([20, 8, 0, 50], dtype=jnp.int32)
     batch_max = jnp.array(
         [50], dtype=jnp.int32
-    )  # min(50, 12) == 12 <= topk=16 -> bypass!
+    )  # min(50, 12) == 12 <= topk=16 -> bypass
     prepared = (
         jnp.zeros((tokens * PAGE_ROWS, 128), jnp.int32),
         jnp.broadcast_to(
@@ -441,7 +441,7 @@ def test_select_from_prepared_candidates_unifies_skip_and_candidate_token_branch
     )
     # Finite tokens: (2.0: 5, 21), (1.0: 4, 20, 22) -> 5 sorted + trailing -1.
     np.testing.assert_array_equal(ordered, np.array([[4, 5, 20, 21, 22, -1]], np.int32))
-    # With k=3, tie at score 1.0 picks logical ID 4 (in second run) over 20 and 22!
+    # With k=3, tie at score 1.0 picks logical ID 4 (in second run) over 20 and 22.
     ordered_tie = np.asarray(
         index_candidates._select_candidate_tokens(
             scores,
@@ -842,6 +842,24 @@ def test_register_indexer_ops_fake_tensor_and_eager_compile(monkeypatch):
     layout = PackedFP8Layout(pages=8, page_size=128)
     k_cache = types.SimpleNamespace(prefix="layer_group_fake")
     tokens, count, block, width, topk = 6, 128, 8, 2048, 512
+    # Construct modules outside torch.compile so hardware SparseCore probing
+    # runs once in __init__, matching model construction before tracing.
+    source = packed_fp8_indexer_op.SparseMQAIndexer(
+        k_cache,
+        topk_tokens=topk,
+        candidate_blocks=torch.empty((tokens, count), dtype=torch.int32),
+        candidate_block_size=block,
+        candidate_source_layer=None,
+        candidate_write=True,
+    )
+    consumer = packed_fp8_indexer_op.SparseMQAIndexer(
+        k_cache,
+        topk_tokens=topk,
+        candidate_blocks=torch.empty((tokens, count), dtype=torch.int32),
+        candidate_block_size=block,
+        candidate_source_layer=0,
+        candidate_write=False,
+    )
 
     def _trace_all(
         q_bf16: torch.Tensor,
@@ -868,14 +886,6 @@ def test_register_indexer_ops_fake_tensor_and_eager_compile(monkeypatch):
         r2 = cache.read(read_2d)
 
         stage_cache: dict = {}
-        source = packed_fp8_indexer_op.SparseMQAIndexer(
-            k_cache,
-            topk_tokens=topk,
-            candidate_blocks=candidates,
-            candidate_block_size=block,
-            candidate_source_layer=None,
-            candidate_write=True,
-        )
         sel_src, pub = source(
             q_fp8,
             q_w,
@@ -888,14 +898,6 @@ def test_register_indexer_ops_fake_tensor_and_eager_compile(monkeypatch):
             unordered=True,
             score_width=width,
             stage_cache=stage_cache,
-        )
-        consumer = packed_fp8_indexer_op.SparseMQAIndexer(
-            k_cache,
-            topk_tokens=topk,
-            candidate_blocks=candidates,
-            candidate_block_size=block,
-            candidate_source_layer=0,
-            candidate_write=False,
         )
         sel_cons, _ = consumer(
             q_fp8,
@@ -1070,3 +1072,81 @@ def test_tpu_packed_fp8_cache_write_read_after_barrier_and_quantize_query():
         np.asarray(jax.lax.bitcast_convert_type(ref_q_fp8, jnp.uint8)),
     )
     np.testing.assert_allclose(got_w.cpu().numpy(), ref_w, rtol=1e-5, atol=1e-6)
+
+    # Verify SparseMQAIndexer traces under torch.compile(backend="tpu", fullgraph=True)
+    # without graph breaks (hardware SparseCore alignment resolved in __init__).
+    if pltpu.get_tpu_info().generation == 7:
+        rows, count, block, width, topk = 12, 128, 8, 4096, 512
+        idx_layout = PackedFP8Layout(pages=16, page_size=256)
+        idx_bank = torch.zeros(
+            (idx_layout.pages * idx_layout.page_stride, PAGE_RECORDS),
+            dtype=torch.int32,
+            device=device,
+        )
+        idx_cache = packed_fp8_indexer_op.PackedFP8IndexCacheRows(
+            (idx_bank,), idx_layout
+        )
+        k_cache = types.SimpleNamespace(prefix="tpu_fullgraph")
+        cands = torch.full((rows, count), -1, dtype=torch.int32, device=device)
+        source_mod = packed_fp8_indexer_op.SparseMQAIndexer(
+            k_cache,
+            topk_tokens=topk,
+            candidate_blocks=cands,
+            candidate_block_size=block,
+            candidate_source_layer=None,
+            candidate_write=True,
+        )
+        consumer_mod = packed_fp8_indexer_op.SparseMQAIndexer(
+            k_cache,
+            topk_tokens=topk,
+            candidate_blocks=cands,
+            candidate_block_size=block,
+            candidate_source_layer=0,
+            candidate_write=False,
+        )
+
+        def _compiled_step(q_in, w_in, pt, lens, reqs, cands_in, bmax):
+            stage_cache: dict = {}
+            s_src, pub = source_mod(
+                q_in,
+                w_in,
+                idx_cache,
+                pt,
+                lens,
+                reqs,
+                candidates=cands_in,
+                batch_max=bmax,
+                unordered=True,
+                score_width=width,
+                stage_cache=stage_cache,
+            )
+            s_cons, _ = consumer_mod(
+                q_in,
+                w_in,
+                idx_cache,
+                pt,
+                lens,
+                reqs,
+                candidates=pub,
+                batch_max=bmax,
+                unordered=True,
+                score_width=width,
+                stage_cache=stage_cache,
+            )
+            return s_src, pub, s_cons
+
+        torch.compiler.reset()
+        compiled_idx = torch.compile(_compiled_step, backend="tpu", fullgraph=True)
+        q_idx = torch.ones((rows, 32, 128), dtype=torch.float8_e4m3fn, device=device)
+        w_idx = torch.ones((rows, 32), dtype=torch.float32, device=device)
+        pt_idx = torch.zeros((2, width // 256), dtype=torch.int32, device=device)
+        lens_idx = torch.full((rows,), 2048, dtype=torch.int32, device=device)
+        reqs_idx = torch.tensor([0] * 6 + [1] * 6, dtype=torch.int32, device=device)
+        bmax_idx = torch.tensor([2048], dtype=torch.int32, device=device)
+        s_src, pub, s_cons = compiled_idx(
+            q_idx, w_idx, pt_idx, lens_idx, reqs_idx, cands, bmax_idx
+        )
+        torch.accelerator.synchronize()
+        assert s_src.shape == (rows, topk)
+        assert pub.shape == (rows, count)
+        assert s_cons.shape == (rows, topk)

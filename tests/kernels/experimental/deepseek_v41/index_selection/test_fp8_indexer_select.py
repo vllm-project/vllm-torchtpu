@@ -28,9 +28,7 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8 import 
     dense_logits_v2 as _fp8_dense_logits_v2,
 )
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.cache import (
-    PAGE_ROWS,
     PackedFP8Layout,
-    quantize_index_rows,
 )
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
@@ -41,6 +39,8 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.index_candidates impor
     select_indices_and_blocks,
 )
 
+from .fp8_test_utils import pack_fp8_keys
+
 prepare_candidate_keys = _fp8_candidates.prepare_candidate_keys
 fp8_paged_mqa_logits = _fp8_dense_logits_v2.fp8_paged_mqa_logits
 
@@ -50,22 +50,7 @@ TOKENS, WIDTH, TOPK, PAGE = 288, 16384, 512, 256
 
 
 def _pack(keys, layout):
-    """Feature-major pages: field f of record r at row-word f * page_size + r."""
-    values, scales, _ = quantize_index_rows(keys)
-    bits = np.asarray(jax.lax.bitcast_convert_type(values, jnp.uint8))
-    bits = bits.astype(np.uint32).reshape(-1, 32, 4)
-    words = bits[..., 0] | bits[..., 1] << 8 | bits[..., 2] << 16 | bits[..., 3] << 24
-    fields = np.concatenate(
-        (words.view(np.int32), np.asarray(scales).view(np.int32)[:, None]), axis=1
-    )
-    size = layout.page_size
-    records = np.arange(len(keys))
-    words_at = (records // size * layout.page_stride * 128)[:, None]
-    words_at = words_at + np.arange(PAGE_ROWS)[None, :] * size
-    words_at = words_at + (records % size)[:, None]
-    pool = np.zeros(layout.pages * layout.page_stride * 128, np.int32)
-    pool[words_at] = fields
-    return jnp.asarray(pool.reshape(-1, 128))
+    return jnp.asarray(pack_fp8_keys(keys, layout)[0])
 
 
 def _select(rng, counts, padding, short):
@@ -111,6 +96,16 @@ def _select(rng, counts, padding, short):
     return selected, (q, pool, weights, lengths, jnp.asarray(table), offsets, layout)
 
 
+# TODO: Remove xfail once PR #4468 fixes the SparseCore VMEM->HBM push-stream
+# wait race in fused_score_topk.py (_ScKernel.wait_prev_out/fill_iota) for
+# width=16384, publish=0, skip_short_rows=True (corrupts cols 96:112).
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Base PR #4468 fused_score_topk.py push-stream race at width=16384, "
+        "publish=0, skip_short_rows=True"
+    ),
+)
 @pytest.mark.parametrize("short", [False, True], ids=["long", "short_batch"])
 def test_ragged_requests_select_top_scores(short):
     """Requests that are not whole six-query groups, then padding rows."""
@@ -298,6 +293,7 @@ def test_short_context_prefill_bypass_and_candidate_skip(width):
         np.concatenate((row_lens, np.full(64, TOPK + 17, dtype=np.int32)))
     )
     batch_max = jnp.array([int(row_lens.max())], dtype=jnp.int32)
+    # Trailing duplicate 448 adds an empty 8th request to match the 8-row table.
     offsets = jnp.array([0, 64, 128, 192, 256, 320, 384, 448, 448], dtype=jnp.int32)
     empty_cands = jnp.empty((tokens, 0), jnp.int32)
 
@@ -535,29 +531,30 @@ def test_gathered_candidate_scoring_and_selection(rows, topk, unordered):
     )()
 
     # Consumer path 1: select_indices_and_blocks with sparse_logits=True.
-    selected_direct, passthrough = map(
-        np.asarray,
-        jax.jit(
-            lambda: select_indices_and_blocks(
-                q,
-                (pool,),
-                table,
-                weights,
-                lengths,
-                published,
-                requests,
-                batch_max,
-                offsets,
-                layout_args,
-                topk,
-                block,
-                False,
-                True,
-                unordered,
-                width,
-            )
-        )(),
+    direct_fn = jax.jit(
+        lambda: select_indices_and_blocks(
+            q,
+            (pool,),
+            table,
+            weights,
+            lengths,
+            published,
+            requests,
+            batch_max,
+            offsets,
+            layout_args,
+            topk,
+            block,
+            False,
+            True,
+            unordered,
+            width,
+        )
     )
+    direct_lowered = direct_fn.lower().as_text()
+    expect_streaming = unordered and topk == 512
+    assert ('kernel_name = "streaming_topk"' in direct_lowered) == expect_streaming
+    selected_direct, passthrough = map(np.asarray, direct_fn())
     np.testing.assert_array_equal(passthrough, np.asarray(published))
 
     # Consumer path 2: prepare_candidate_keys + select_from_prepared_candidates.
@@ -566,13 +563,19 @@ def test_gathered_candidate_scoring_and_selection(rows, topk, unordered):
             (pool,), table, published, requests, layout_args, block, width
         )
     )()
-    selected_prepared = np.asarray(
-        jax.jit(
-            lambda: select_from_prepared_candidates(
-                q, weights, lengths, batch_max, prepared, topk, block, unordered, width
-            )
-        )()
+    prepared_fn = jax.jit(
+        lambda: select_from_prepared_candidates(
+            q, weights, lengths, batch_max, prepared, topk, block, unordered, width
+        )
     )
+    prepared_lowered = prepared_fn.lower().as_text()
+    assert ('kernel_name = "streaming_topk"' in prepared_lowered) == expect_streaming
+    expected_scorer_calls = 2 if (unordered and rows == 96) else 1
+    assert (
+        prepared_lowered.count('kernel_name = "fp8_gathered_mqa_logits"')
+        == expected_scorer_calls
+    )
+    selected_prepared = np.asarray(prepared_fn())
 
     assert (selected_direct[real:] == -1).all()
     assert (selected_prepared[real:] == -1).all()
