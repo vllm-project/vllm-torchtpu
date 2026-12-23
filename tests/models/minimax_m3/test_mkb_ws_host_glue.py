@@ -19,8 +19,8 @@ def _r3(x: np.ndarray) -> np.ndarray:
     return np.asarray(jnp.asarray(x).reshape(x.shape[0], 1, -1).astype(jnp.float32))
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("shape", [(57, 128), (60, 1536), (121, 6144)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("shape", [(57, 768), (60, 1536), (57, 6144)])
 def test_preshape_is_r3(dtype, shape):
     g = torch.Generator().manual_seed(0)
     t = (torch.randn(shape, generator=g) * 3).to(dtype)
@@ -28,8 +28,7 @@ def test_preshape_is_r3(dtype, shape):
     assert got.dtype == torch.float32 and tuple(got.shape) == (shape[0], 1, shape[1])
     assert got.is_contiguous()
     assert got.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()  # never a view of the stack
-    src = t.float().numpy() if dtype == torch.bfloat16 else t.numpy()
-    want = _r3(jnp.asarray(src, dtype=jnp.bfloat16 if dtype == torch.bfloat16 else jnp.float32))
+    want = _r3(jnp.asarray(t.float().numpy(), dtype=jnp.bfloat16))
     np.testing.assert_array_equal(got.numpy().view(np.uint32), want.view(np.uint32))
     # -0.0 and inf survive the widening
     z = mkb_ws._preshape(torch.tensor([[-0.0, float("inf"), float("-inf")]], dtype=dtype))
@@ -38,6 +37,12 @@ def test_preshape_is_r3(dtype, shape):
     bad = got.clone()
     bad.view(torch.int32)[3, 0, 5] += 1
     assert not np.array_equal(bad.numpy().view(np.uint32), want.view(np.uint32))
+
+
+def test_preshape_refuses_f32():
+    # an f32 stack's [R, 1, N] copy would stay a view on torch_tpu
+    with pytest.raises(ValueError, match="f32 stack"):
+        mkb_ws._preshape(torch.zeros(4, 128))
 
 
 def test_aux_copy_reports_no_stacked_views(monkeypatch):

@@ -42,19 +42,20 @@ def ws_args(moe: str) -> tuple:
     return WS_ARGS_EP if moe == "ep" else WS_ARGS
 
 
-# TPU_MINIMAX_M3_MK_WS_PRESHAPE: the per-row vector stacks ws_body widens to f32 [R, 1, N] (`r3`), built once at arm
-# time as mkb_layout groups "ws_f32_<operand>". Each is a relayout ([R, N] T(8,128) -> [R, 1, N] T(1,128)) the
+# TPU_MINIMAX_M3_MK_WS_PRESHAPE: the bf16 per-row scale stacks ws_body widens to f32 [R, 1, N] (`r3`), built once
+# at arm time as mkb_layout groups "ws_f32_<operand>". Each is a relayout ([R, N] T(8,128) -> [R, 1, N] T(1,128)) the
 # program otherwise runs on every step, and [R, 1, N] f32 is the device's default layout for that shape, so the
 # program takes these as they are.
 PRESHAPE_GROUP = "ws_f32_{}"
 
 
 def _preshape(t: torch.Tensor) -> torch.Tensor:
-    """`r3` of ws_body, run once outside the program: [R, N] (any float dtype) -> f32 [R, 1, N], same values. The
-    result must be a device computation's output: a reshape / same-dtype copy of an f32 stack stays a view that
-    torch_tpu relays out in a separate program on every step (served xprof: execute_as_strided, 8.4 us), while a
-    multiply by 1 (exact, -0 and inf kept) writes a new [R, 1, N] buffer once."""
-    return t.reshape(t.shape[0], 1, -1).to(torch.float32) * 1.0
+    """`r3` of ws_body, run once outside the program: a bf16 [R, N] stack -> f32 [R, 1, N], same values. Only for
+    narrower stacks: the widening writes a new buffer, while a reshape or same-dtype copy of an f32 stack stays a
+    view on torch_tpu that a separate program relays out on every step (served xprof: execute_as_strided)."""
+    if t.dtype == torch.float32:
+        raise ValueError("an f32 stack keeps its in-program reshape (a preshaped copy would be a view)")
+    return t.reshape(t.shape[0], 1, -1).to(torch.float32)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -198,9 +199,8 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
     plan.ws_cfg = {"first": first, "layers": nl, "aux": aux, "moe": moe_kind}
     if envs.TPU_MINIMAX_M3_MK_WS_PRESHAPE:
         S = mkb_layout._STACKS
-        (n_key,) = nkeys
-        for nm, src in (("o_s", S["oproj_s"]), ("norms", norm_hoist._STACKS[n_key]), ("bias", S["ep_bias"]),
-                        ("s1", S["sh_gu_s"]), ("s2", S["sh_dn_s"]), ("sq", S["qkv_s"])):
+        # the bf16 scale stacks; the f32 routing bias and norm stacks keep the in-program reshape (`_preshape`)
+        for nm, src in (("o_s", S["oproj_s"]), ("s1", S["sh_gu_s"]), ("s2", S["sh_dn_s"]), ("sq", S["qkv_s"])):
             mkb_layout.add_derived(PRESHAPE_GROUP.format(nm), _preshape(src))
         prefix = PRESHAPE_GROUP.format("")
         pre_bytes = sum(g["bytes"] for k, g in mkb_layout.stats()["groups"].items() if k.startswith(prefix))
