@@ -39,14 +39,3 @@ queue_rules:
     merge_conditions:
       - check-success = buildkite/vllm-torchtpu-ci-mq-canary
     merge_method: squash
-
-pull_request_rules:
-  - name: Enqueue canary PRs on mq-canary
-    conditions:
-      - base = mq-canary
-      - or:
-          - label = mergify-precheck
-          - label = mergify-queue
-      - "-draft"
-    actions:
-      queue: {}
