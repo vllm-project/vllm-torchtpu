@@ -49,6 +49,7 @@ def test_schedule_promotes_only_when_on(monkeypatch, on):
     s.running = []
     s.waiting = FCFSRequestQueue()
     s.kv_holding_waiting = FCFSRequestQueue()
+    s.async_kv_waiting = FCFSRequestQueue()
     s._inflight_prefills = set()
     s._parked_reservations = {}
     s._parked_reserved_blocks = 0

@@ -400,6 +400,30 @@ def test_a_trim_inside_one_epoch_keeps_memos_exact(monkeypatch):
     assert not s._memo_still_exact(memo(3, {"d1"}), 4)
 
 
+def test_the_trim_and_the_check_read_the_change_log_names(monkeypatch):
+    """The scheduler trims and checks the change log through
+    prefix_change_log, under its LOG and BASE names, so renaming them there
+    cannot leave the log untrimmed or the check reading nothing."""
+    monkeypatch.setattr(prefix_change_log, "LOG", "_renamed_log")
+    monkeypatch.setattr(prefix_change_log, "BASE", "_renamed_base")
+    monkeypatch.setattr(PrefixAwareScheduler, "_MEMO_LOG_CAP", 4)
+    pool = SimpleNamespace()
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s.kv_cache_manager = SimpleNamespace(block_pool=pool)
+    log = [(epoch, f"h{epoch}") for epoch in range(1, 6)]
+    pool.__dict__["_renamed_log"] = log
+    s._memo_trim_log()
+    assert log == [(3, "h3"), (4, "h4"), (5, "h5")]
+    assert pool.__dict__["_renamed_base"] == 2
+
+    def memo(epoch, probes):
+        return (epoch, 0, None, 0, frozenset(probes), 0)
+
+    assert not s._memo_still_exact(memo(1, {"x"}), 5)
+    assert s._memo_still_exact(memo(2, {"x"}), 5)
+    assert not s._memo_still_exact(memo(2, {"h3"}), 5)
+
+
 def test_change_log_install_is_idempotent_over_the_same_step_patch(patched_pool):
     assert prefix_change_log.install() is None
     wrapped = BlockPool._insert_block_hash
@@ -491,3 +515,32 @@ def test_without_a_counting_epoch_there_is_no_memo(patched_pool, monkeypatch, ca
     s._prefix_warmth(req)
     assert s._memo_computes == 2  # nothing was reused
     assert getattr(req, "_paw_hit_cache", None) is None
+
+
+def test_no_memo_when_a_manager_has_its_own_pool(patched_pool):
+    """find_longest_cache_hit asks each group's manager's own block pool. A
+    pool other than the scheduler's (vLLM's HiSparse host pool) is neither
+    counted nor logged, so the scheduler opts no pool in and memoises
+    nothing; with every manager on the one pool it does."""
+    mgr = _manager(32)
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s.kv_cache_manager = mgr
+    s._paw_scoring_broken = False
+    s._enable_memo_xstep()
+    assert s._memo_xstep
+
+    mgr = _manager(32)
+    mgr.coordinator.single_type_managers[1].block_pool = BlockPool(
+        8, enable_caching=True, hash_block_size=HASH_BS
+    )
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s.kv_cache_manager = mgr
+    s._paw_scoring_broken = False
+    s._enable_memo_xstep()
+    assert not s._memo_xstep
+    assert prefix_change_log.EPOCH not in mgr.block_pool.__dict__
+    assert s._get_prefix_cache_epoch() is None
+    req = _req("p1", list(range(13)))
+    s._prefix_warmth(req)
+    s._prefix_warmth(req)
+    assert s._memo_computes == 2  # nothing was reused
