@@ -24,7 +24,7 @@ from __future__ import annotations
 import functools
 import threading
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -161,6 +161,60 @@ def _bilinear_tables(
     return merge_order(indices), merge_order(weights)
 
 
+def _budget_rotary_cos_sin(
+    rotary: Any,
+    pos_ids: torch.Tensor,
+    active_rows: int,
+    max_grid_size: int,
+    upload: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build padded `(rotary_pos_emb_cos, rotary_pos_emb_sin)` for a budget.
+
+    With in-graph RoPE enabled, evaluates only `max_grid_size` rows on CPU,
+    gathers `pos_ids[:active_rows]` into zero-padded host buffers, and transfers
+    both via the staged `upload` callback (avoiding an 8,192-row table build
+    and blocking `.to(device)` copies). With a precomputed device table, keeps
+    a constant table length (`cos_sin_cache.shape[0]` when it is a `Tensor`,
+    else `max_grid_size`) so device gather ops compile once per budget rather
+    than per image layout.
+    """
+    rows = pos_ids.shape[0]
+    spec = getattr(rotary, "_in_graph_spec", None)
+    if spec is not None:
+        from vllm_torchtpu.rope_in_graph import (
+            InGraphCosSinCache,
+            eval_spec_cos_sin,
+        )
+
+        cache = getattr(rotary, "cos_sin_cache", None)
+        target_dtype = (
+            cache.dtype if isinstance(cache, InGraphCosSinCache) else spec.cache_dtype
+        )
+        rot_cos = torch.zeros(rows, spec.rotary_dim, dtype=target_dtype)
+        rot_sin = torch.zeros(rows, spec.rotary_dim, dtype=target_dtype)
+        if active_rows > 0:
+            positions = torch.arange(max_grid_size, dtype=torch.int32)
+            cos_table, sin_table = eval_spec_cos_sin(
+                spec, positions, target_dtype
+            ).chunk(2, dim=-1)
+            active_pos = pos_ids[:active_rows]
+            rot_cos[:active_rows] = cos_table[active_pos].flatten(1)
+            rot_sin[:active_rows] = sin_table[active_pos].flatten(1)
+        return upload(rot_cos), upload(rot_sin)
+
+    cache = getattr(rotary, "cos_sin_cache", None)
+    table_len = cache.shape[0] if isinstance(cache, torch.Tensor) else max_grid_size
+    cos, sin = rotary.get_cos_sin(table_len)
+    padded_pos_ids = pos_ids.clone()
+    # Padding rows read the zero row appended to the rotary tables below.
+    padded_pos_ids[active_rows:] = cos.shape[0]
+    dev_pos_ids = upload(padded_pos_ids)
+    return (
+        torch.nn.functional.pad(cos, (0, 0, 0, 1))[dev_pos_ids].flatten(1),
+        torch.nn.functional.pad(sin, (0, 0, 0, 1))[dev_pos_ids].flatten(1),
+    )
+
+
 def _prepare_encoder_budget_inputs(
     self,
     mm_kwargs: dict | None,
@@ -205,13 +259,10 @@ def _prepare_encoder_budget_inputs(
         ]
         pixels = self._get_pixel_values_by_modality(mm_kwargs)
 
-    cos, sin = visual.rotary_pos_emb.get_cos_sin(
-        visual.rotary_pos_emb.cos_sin_cache.shape[0]
-    )
+    max_grid_size = max((max(h, w) for _, h, w in grid), default=0)
     corners = torch.zeros(4, rows, dtype=torch.long)
     weights = torch.zeros(4, rows, dtype=visual.dtype)
-    # Padding rows read the zero row appended to the rotary tables below.
-    pos_ids = torch.full((rows, 2), cos.shape[0], dtype=torch.long)
+    pos_ids = torch.zeros((rows, 2), dtype=torch.long)
     start = 0
     for t, h, w in grid:
         item_corners, item_weights = _bilinear_tables(
@@ -227,16 +278,14 @@ def _prepare_encoder_budget_inputs(
 
     embeds = visual.pos_embed.weight[upload(corners)]
     embeds *= upload(weights).unsqueeze(-1)
-    pos_ids = upload(pos_ids)
+    rotary_cos, rotary_sin = _budget_rotary_cos_sin(
+        visual.rotary_pos_emb, pos_ids, start, max_grid_size, upload
+    )
     values: dict[str, torch.Tensor | HostRowSlices | None] = {
         "pixel_values": pixels,
         "pos_embeds": embeds.sum(dim=0).to(template_embeds.dtype),
-        "rotary_pos_emb_cos": torch.nn.functional.pad(cos, (0, 0, 0, 1))[
-            pos_ids
-        ].flatten(1),
-        "rotary_pos_emb_sin": torch.nn.functional.pad(sin, (0, 0, 0, 1))[
-            pos_ids
-        ].flatten(1),
+        "rotary_pos_emb_cos": rotary_cos,
+        "rotary_pos_emb_sin": rotary_sin,
     }
 
     grid_np = np.array(grid, dtype=np.int32)

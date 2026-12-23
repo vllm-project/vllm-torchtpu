@@ -347,6 +347,186 @@ def test_budget_inputs_match_upstream_metadata_padded(modality, pixel_dtype):
     assert want["sequence_lengths"] is None
 
 
+def test_budget_inputs_in_graph_rope_uses_staged_upload_and_avoids_full_table(
+    monkeypatch,
+):
+    """With in-graph RoPE, `_prepare_encoder_budget_inputs` evaluates only
+    `max_grid_size` rows on CPU, uploads padded rotary tensors via `upload`
+    (never calling `get_cos_sin` or reading `cos_sin_cache.shape`), and matches
+    upstream metadata on active rows with zeros on padding rows."""
+    from vllm_torchtpu import rope_in_graph
+
+    tower_cls = qwen3_vl.Qwen3_VisionTransformer
+    grid_side, merge, hidden, rope_dim = 8, 2, 32, 16
+    torch.manual_seed(0)
+    inv_freq = tuple(
+        float(1.0 / (10000.0 ** (2 * i / rope_dim))) for i in range(rope_dim // 2)
+    )
+    spec = rope_in_graph.RopeInGraphSpec(
+        segments=(rope_in_graph.CosSinSegment(0, 8192, inv_freq),),
+        num_rows=8192,
+        rotary_dim=rope_dim,
+        cache_dtype=torch.float32,
+    )
+    in_graph_cache = rope_in_graph.InGraphCosSinCache(
+        spec.segments,
+        torch.bfloat16,
+        spec.num_rows,
+        spec.rotary_dim,
+        device=torch.device("cpu"),
+        cache_dtype=spec.cache_dtype,
+    )
+
+    class _NoFullTableRotary:
+        _in_graph_spec = spec
+        cos_sin_cache = in_graph_cache
+
+        def get_cos_sin(self, seqlen: int):
+            raise AssertionError(
+                f"in-graph path must not call get_cos_sin({seqlen})"
+            )
+
+    # Reference rotary for upstream `prepare_encoder_metadata`.
+    ref_rotary = SimpleNamespace(
+        get_cos_sin=lambda n: rope_in_graph.eval_spec_cos_sin(
+            spec, torch.arange(n, dtype=torch.int32), torch.bfloat16
+        ).chunk(2, dim=-1)
+    )
+
+    def _make_visual(rotary):
+        v = SimpleNamespace(
+            spatial_merge_size=merge,
+            num_grid_per_side=grid_side,
+            dtype=torch.bfloat16,
+            device=torch.device("cpu"),
+            pos_embed=torch.nn.Embedding(grid_side**2, hidden).to(torch.bfloat16),
+            rotary_pos_emb=rotary,
+            _rot_pos_ids_cache={},
+            attn_backend=AttentionBackendEnum.TORCH_SDPA,
+            hidden_size=hidden,
+            tp_size=1,
+            fp8_padded_hidden_size=None,
+        )
+        v.fast_pos_embed_interpolate = lambda g: torch.cat(
+            [
+                qwen3_vl.pos_embed_interpolate_native(
+                    v.pos_embed.weight, t, h, w, grid_side, merge, v.dtype
+                )
+                for t, h, w in g
+            ]
+        )
+        for name in ("rot_pos_ids", "rot_pos_emb", "prepare_encoder_metadata"):
+            setattr(v, name, MethodType(getattr(tower_cls, name), v))
+        return v
+
+    visual = _make_visual(_NoFullTableRotary())
+    ref_visual = _make_visual(ref_rotary)
+    ref_visual.pos_embed.weight = visual.pos_embed.weight
+
+    model_cls = qwen3_vl.Qwen3VLForConditionalGeneration
+    model = SimpleNamespace(visual=visual)
+    for name in (
+        "get_input_modality",
+        "_get_grid_thw_by_modality",
+        "_get_pixel_values_by_modality",
+    ):
+        setattr(model, name, MethodType(getattr(model_cls, name), model))
+
+    rows = 64
+    grid = [[1, 4, 6], [2, 6, 2]]
+    n = sum(t * h * w for t, h, w in grid)
+    max_grid_size = max(max(h, w) for _, h, w in grid)
+    pixels = torch.randint(0, 256, (n, 12), dtype=torch.uint8)
+    max_frames_per_batch = 8
+    template = {
+        "pixel_values": torch.zeros(rows, 12, dtype=torch.uint8),
+        "pos_embeds": torch.zeros(rows, hidden, dtype=torch.bfloat16),
+        "cu_seqlens": torch.zeros(max_frames_per_batch + 1, dtype=torch.int32),
+    }
+    mm_kwargs = {
+        "pixel_values": pixels,
+        "image_grid_thw": torch.tensor(grid),
+    }
+
+    eval_lengths: list[int] = []
+    real_eval = rope_in_graph.eval_spec_cos_sin
+
+    def recording_eval(s, positions, dtype, **kwargs):
+        eval_lengths.append(int(positions.numel()))
+        return real_eval(s, positions, dtype, **kwargs)
+
+    monkeypatch.setattr(rope_in_graph, "eval_spec_cos_sin", recording_eval)
+
+    uploaded: list[torch.Tensor] = []
+
+    def recording_upload(t: torch.Tensor) -> torch.Tensor:
+        out = t.clone()
+        uploaded.append(out)
+        return out
+
+    got = patch._prepare_encoder_budget_inputs(
+        model, mm_kwargs, template, upload=recording_upload
+    )
+    want = ref_visual.prepare_encoder_metadata(
+        grid, max_frames_per_batch=max_frames_per_batch
+    )
+
+    # Only max_grid_size rows evaluated (6, not 8192).
+    assert eval_lengths == [max_grid_size]
+    # Rotary cos/sin were staged through `upload` and pos_ids was not uploaded.
+    assert any(got["rotary_pos_emb_cos"] is u for u in uploaded)
+    assert any(got["rotary_pos_emb_sin"] is u for u in uploaded)
+    assert not any(u.shape == (rows, 2) and u.dtype == torch.long for u in uploaded)
+    for key in ("rotary_pos_emb_cos", "rotary_pos_emb_sin"):
+        assert got[key].shape == (rows, rope_dim)
+        assert got[key].dtype == torch.bfloat16
+        assert torch.equal(got[key][:n], want[key].to(got[key].dtype)), key
+        assert not got[key][n:].any(), key
+
+
+def test_budget_inputs_precomputed_rope_preserves_constant_table_len():
+    """Without in-graph RoPE, `_budget_rotary_cos_sin` keeps a constant table
+    length (`cos_sin_cache.shape[0]`) when a precomputed `Tensor` cache exists
+    to avoid per-layout recompilation, and falls back to `max_grid_size` when
+    no `Tensor` cache is present."""
+    full_table = torch.arange(64 * 8, dtype=torch.float32).reshape(64, 8)
+    pos_ids = torch.tensor([[0, 1], [2, 3], [0, 0], [0, 0]], dtype=torch.long)
+
+    # 1. Precomputed Tensor cache: requests constant cache.shape[0] (64).
+    seen_with_cache: list[int] = []
+
+    class _TensorCacheRotary:
+        cos_sin_cache = full_table
+
+        def get_cos_sin(self, seqlen: int):
+            seen_with_cache.append(seqlen)
+            return full_table[:seqlen].chunk(2, dim=-1)
+
+    cos, sin = patch._budget_rotary_cos_sin(
+        _TensorCacheRotary(), pos_ids, active_rows=2, max_grid_size=5, upload=torch.clone
+    )
+    assert seen_with_cache == [64]
+    assert cos.shape == (4, 8)
+    assert sin.shape == (4, 8)
+    assert not cos[2:].any()
+    assert not sin[2:].any()
+
+    # 2. No Tensor cache: falls back to max_grid_size (5).
+    seen_no_cache: list[int] = []
+
+    class _NoCacheRotary:
+        def get_cos_sin(self, seqlen: int):
+            seen_no_cache.append(seqlen)
+            return full_table[:seqlen].chunk(2, dim=-1)
+
+    cos2, sin2 = patch._budget_rotary_cos_sin(
+        _NoCacheRotary(), pos_ids, active_rows=2, max_grid_size=5, upload=torch.clone
+    )
+    assert seen_no_cache == [5]
+    assert torch.equal(cos2, cos)
+    assert torch.equal(sin2, sin)
+
+
 @pytest.mark.parametrize("modality", ["image", "video"])
 @pytest.mark.parametrize(
     ("device", "indices", "selected_again"),
