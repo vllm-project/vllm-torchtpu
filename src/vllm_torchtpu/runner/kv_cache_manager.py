@@ -807,6 +807,26 @@ class KVCacheManager:
             pin_page_size=not subpage_packing,
         )
         # After normalization: vLLM groups layers by their normalized specs.
+        # When MLA + SlidingWindowMLA (e.g. GLM-5.4 Cycle 1 SWA-128) coexist
+        # with smaller-page DSA indexer K-caches, unify page_size_padded across
+        # MLA-family specs up front so vLLM's `unify_kv_cache_spec_page_size`
+        # keeps two true hybrid groups (Full+Indexer vs SWA) instead of falling
+        # back to full attention (DCP=1) or raising NotImplementedError (DCP>1).
+        if any(
+            isinstance(spec, SlidingWindowMLASpec) for spec in kv_cache_spec.values()
+        ):
+            max_page_bytes = max(
+                spec.page_size_bytes for spec in kv_cache_spec.values()
+            )
+            kv_cache_spec = {
+                name: (
+                    dataclasses.replace(spec, page_size_padded=max_page_bytes)
+                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                    and spec.page_size_bytes < max_page_bytes
+                    else spec
+                )
+                for name, spec in kv_cache_spec.items()
+            }
         self._check_owned_groups(kv_cache_spec, owned_block_shapes)
         if (
             hma_enabled
@@ -902,11 +922,15 @@ class KVCacheManager:
                 "Pure-attention HMA groups must have one attention spec",
                 spec,
             )
-            backend = (
-                PallasMLAttentionBackend
-                if isinstance(spec, MLAAttentionSpec)
-                else backend_cls
-            )
+            backend: type[_TpuKVCacheBackend]
+            if _is_deepseek_v32_indexer_spec(spec):
+                backend = cast(
+                    "type[_TpuKVCacheBackend]", VllmTPUDeepseekV32IndexerBackend
+                )
+            elif isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
+                backend = PallasMLAttentionBackend
+            else:
+                backend = backend_cls
             owned = {
                 owned_block_shapes[n]
                 for n in group.layer_names
