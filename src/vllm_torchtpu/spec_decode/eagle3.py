@@ -331,6 +331,16 @@ class Eagle3Proposer:
         self._draft_tp_matches_target = draft_tp == target_tp
         # Lazily resolved by _draft_has_moe once the draft model exists.
         self._draft_has_moe_cache: bool | None = None
+        self._draft_seed_fused = additional_config_bool(
+            vllm_config, DRAFT_SEED_FUSED_KEY
+        )
+        self._draft_seed_device_indices = additional_config_bool(
+            vllm_config, DRAFT_SEED_DEVICE_INDICES_KEY
+        )
+        self._propose_device_constants = additional_config_bool(
+            vllm_config, PROPOSE_DEVICE_CONSTANTS_KEY
+        )
+        self._device_constants: dict[object, torch.Tensor] = {}
         logger.info(
             "%s draft parallelism: %s (draft_tp=%s).",
             self.speculative_config.method,
@@ -1313,15 +1323,12 @@ class Eagle3Proposer:
     def _device_constant(self, key, build) -> torch.Tensor:
         """A small read-only device tensor that depends only on `key` (e.g.
         the request count), uploaded once instead of every step."""
-        if not additional_config_bool(
-            getattr(self, "vllm_config", None), PROPOSE_DEVICE_CONSTANTS_KEY
-        ):
+        if not self._propose_device_constants:
             return stage_h2d_upload(self.runner, build())
-        cache = self.__dict__.setdefault("_device_constants", {})
-        t = cache.get(key)
+        t = self._device_constants.get(key)
         if t is None:
             t = stage_h2d_upload(self.runner, build())
-            cache[key] = t
+            self._device_constants[key] = t
         return t
 
     @static_shape_args_owned
@@ -1800,7 +1807,7 @@ class Eagle3Proposer:
             if chunk.draft_lengths is not None:
                 num_draft_full = chunk.draft_lengths
             else:
-                num_draft_np = np.zeros(width, dtype=np.int64)
+                num_draft_np = np.zeros(width, dtype=np.int32)
                 num_draft_np[:num_reqs] = [
                     len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
                     for rid in req_ids
@@ -1808,13 +1815,7 @@ class Eagle3Proposer:
                 num_draft_full = stage_h2d_upload(
                     runner, torch.from_numpy(num_draft_np)
                 )
-            if (
-                not ov_i
-                and additional_config_bool(
-                    getattr(self, "vllm_config", None), DRAFT_SEED_FUSED_KEY
-                )
-                and nt.device.type == "tpu"
-            ):
+            if not ov_i and self._draft_seed_fused and nt.device.type == "tpu":
                 # Seed, input shift/scatter and gather pad in one program.
                 draft_input_ids, gather_indices, num_rejected_out = (
                     _async_seed_inputs_compiled(
@@ -1900,9 +1901,7 @@ class Eagle3Proposer:
             # Gathered from the whole device_seed, not the chunk's slice of
             # it, so no op has the chunk's request count as a shape.
             rows = np.minimum(np.arange(p), num_reqs - 1)
-            use_dev_idx = additional_config_bool(
-                getattr(self, "vllm_config", None), DRAFT_SEED_DEVICE_INDICES_KEY
-            )
+            use_dev_idx = self._draft_seed_device_indices
             lti_dtype = np.int32 if use_dev_idx else np.int64
             lti_dev = stage_h2d_upload(
                 runner,
@@ -1943,9 +1942,7 @@ class Eagle3Proposer:
         if next_tokens_device is None and device_seed is None:
             # Pure sync: build the padded index + values on the host (free H2D,
             # no recompile), then scatter at the constant [p] shape.
-            use_dev_idx = additional_config_bool(
-                getattr(self, "vllm_config", None), DRAFT_SEED_DEVICE_INDICES_KEY
-            )
+            use_dev_idx = self._draft_seed_device_indices
             lti_dtype = np.int32 if use_dev_idx else np.int64
             lti_p_np = np.full(p, last_token_indices_np[-1], dtype=lti_dtype)
             lti_p_np[:num_reqs] = last_token_indices_np
@@ -2389,9 +2386,7 @@ class Eagle3Proposer:
             return
         self._precompile_combine_hidden_states()
         self._precompile_draft_seed()
-        if additional_config_bool(
-            getattr(self, "vllm_config", None), DRAFT_SEED_FUSED_KEY
-        ):
+        if self._draft_seed_fused:
             self._precompile_async_seed_inputs()
         self._precompile_compute_logits()
 
@@ -2526,9 +2521,7 @@ class Eagle3Proposer:
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
         )
         seed_token_paddings = self._seed_token_paddings()
-        use_dev_idx = additional_config_bool(
-            getattr(self, "vllm_config", None), DRAFT_SEED_DEVICE_INDICES_KEY
-        )
+        use_dev_idx = self._draft_seed_device_indices
         with runner._precompile_timed("drafter seed_input_ids"):
             for T in seed_token_paddings:
                 for p in idx_sizes:
@@ -2561,9 +2554,14 @@ class Eagle3Proposer:
             if w
         }
         prev = reqs[bisect.bisect_left(reqs, width) - 1] if width != reqs[0] else 0
+        max_n = (
+            self._max_loop_bucket()
+            if self._dp_lockstep_sharded()
+            else min(width, self._max_loop_bucket())
+        )
         ps = {
             _get_padded_token_len(runner.num_tokens_paddings, n)
-            for n in range(prev + 1, min(width, self._max_loop_bucket()) + 1)
+            for n in range(prev + 1, max_n + 1)
         }
         return [
             (p, q) for p in sorted(x for x in ps if x <= T) for q in sorted(qsl_widths)
