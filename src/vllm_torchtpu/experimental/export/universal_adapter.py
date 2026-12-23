@@ -490,6 +490,8 @@ def create_export_vllm_config(args: Any) -> Any:
     from vllm.engine.arg_utils import EngineArgs
 
     engine_args = EngineArgs.from_cli_args(args)
+    if _is_object_storage_uri(engine_args.model):
+        engine_args.load_format = "runai_streamer"
     if engine_args.create_model_config().is_hybrid:
         engine_args.enable_prefix_caching = False
     return engine_args.create_engine_config()
