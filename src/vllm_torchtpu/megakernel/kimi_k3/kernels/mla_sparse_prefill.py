@@ -649,7 +649,7 @@ SHARED_KEYS = 32  # keys per gather from a staged window and per scatter to the 
 SHARED_SLOTS = 5  # the token gather's chunks between their gathers' start and their scatters' end
 SHARED_AHEAD = 3  # the token gather's chunks gathering at once (fewer than SHARED_SLOTS)
 STAGE_KEYS = 256  # the SparseCore's keys in a window from which the token gather stages it
-SORT_STREAMS = 8  # waves a step of the token gather's window sort, each with its own window counters
+SORT_STREAMS = 4  # waves a step of the token gather's window sort, each with its own window counters
 SORT_ROWS = 6  # query rows of index buffers the token gather's sort passes keep in flight or in use
 SC_SYNC_FLAGS = 32  # a vector subcore's DMA sync flags (flag 0 and the sync copies' are the compiler's)
 
