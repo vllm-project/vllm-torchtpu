@@ -1449,6 +1449,97 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(monkeypatch, uses_m
     assert first["chunk"].attn_ctx.position_ids_override.shape == (64,)
 
 
+def _mtp_precompile_proposer(method: str):
+    proposer = make_proposer(draft_tp=1, target_tp=1, method=method)
+    proposer.runner = SimpleNamespace(
+        enforce_eager=False,
+        _dp_target_bucket=None,
+        _dp_step_max_reqs=32,
+        num_reqs_max_model_len=32,
+        max_num_reqs=32,
+        num_tokens_paddings=[16, 32, 64],
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.float32,
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: False,
+        _mtp_prefill_only=False,
+        _pcp_enabled=False,
+        _precompile_timed=lambda what: contextlib.nullcontext(),
+    )
+    proposer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=8),
+        model=SimpleNamespace(use_aux_hidden_state=False),
+    )
+    proposer.draft_vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(compile_sizes=[64, 16, 32])
+    )
+    return proposer
+
+
+def test_precompile_mtp_forward_runs_every_bucket_in_one_warmup_pass(monkeypatch):
+    """An MTP draft compiles in a shape-variants warmup over its own compile
+    sizes, ascending, so a bucket its first trace refuses gets a trace of its
+    own (as the backbone's); each bucket runs one first-pass forward at that
+    bucket on padding-chunk inputs."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
+    proposer = _mtp_precompile_proposer("mtp")
+    passes, fwd = [], []
+
+    def fake_warmup_pass(model, vllm_config, token_paddings, run_bucket):
+        passes.append((model, vllm_config, list(token_paddings)))
+        for num_tokens in token_paddings:
+            run_bucket(num_tokens)
+
+    def fake_forward(**kw):
+        fwd.append(kw)
+        return (torch.zeros((kw["num_tokens_padded"], 8)), None)
+
+    monkeypatch.setattr(e3.shape_variants, "warmup_pass", fake_warmup_pass)
+    proposer._forward_draft = fake_forward
+
+    proposer._precompile_mtp_forward()
+
+    assert passes == [(proposer.draft_model, proposer.draft_vllm_config, [16, 32, 64])]
+    assert [f["num_tokens_padded"] for f in fwd] == [16, 32, 64]
+    assert [f["input_ids"].shape[0] for f in fwd] == [16, 32, 64]
+    assert [f["target_hidden_states"].shape for f in fwd] == [
+        (16, 8),
+        (32, 8),
+        (64, 8),
+    ]
+    assert all(f["step_idx"] == 0 for f in fwd)
+    # One token per request, never more tokens than the bucket holds.
+    assert [int(f["chunk"].attn_ctx.query_start_loc[-1]) for f in fwd] == [16, 32, 32]
+
+
+@pytest.mark.parametrize("case", ["eagle3", "index_share", "prefill_only", "pcp"])
+def test_precompile_mtp_forward_leaves_other_drafts_to_their_first_call(
+    monkeypatch, case
+):
+    """Eagle3 heads, IndexShare MTP drafts (a second compiled program over the
+    same layer), prefill-only producers and PCP drafts (whose real chunks carry
+    a layout the padding-chunk inputs do not) keep compiling at their first
+    call."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    proposer = _mtp_precompile_proposer("eagle3" if case == "eagle3" else "mtp")
+    if case == "index_share":
+        proposer._mtp_loop_model = object()
+    elif case == "prefill_only":
+        proposer.runner._mtp_prefill_only = True
+    elif case == "pcp":
+        proposer.runner._pcp_enabled = True
+    monkeypatch.setattr(
+        e3.shape_variants,
+        "warmup_pass",
+        lambda *a, **k: pytest.fail("no warmup pass expected"),
+    )
+
+    proposer._precompile_mtp_forward()
+
+
 @pytest.mark.tpu_test
 def test_build_draft_attn_metadata_loop_cache(device):
     """Loop iterations >= 2 must reuse the step-1 metadata objects with only

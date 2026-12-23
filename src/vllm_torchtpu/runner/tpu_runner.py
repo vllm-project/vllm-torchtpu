@@ -10029,8 +10029,9 @@ class TPUModelRunner(GPUModelRunner):
         """Run one synthetic spec-decode request (prefill P + decodes).
 
         Returns True on success, False if the warmup raised (and was caught).
-        The caller retries a failed bucket once: the first attempt cold-compiles
-        the draft forward, and a SymInt from that cold compile can leak into the
+        The caller retries a failed bucket once: a draft not compiled by
+        `drafter.precompile` (e.g. an eagle3 head) cold-compiles its forward on
+        the first attempt, and a SymInt from that cold compile can leak into the
         dynamic=False gather wrapper on the very first bucket; the retry runs with
         the forward already compiled (returning concrete-shaped tensors).
         """

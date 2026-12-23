@@ -42,8 +42,8 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 # Below this many input bytes per rank a reduce-scatter keeps the TP group's
-# order: the 2x slowdown was measured at 32 MiB, and the MTP drafter's
-# decode-sized calls, traced once for every bucket, cannot branch on size.
+# order: the 2x slowdown was measured at 32 MiB, and a module traced once for
+# every bucket (outside shape_variants.warmup) cannot branch on size.
 MIN_BYTES = 4 << 20
 # Host orders searched: (runs - 1)! permutations.
 _MAX_RUNS = 8

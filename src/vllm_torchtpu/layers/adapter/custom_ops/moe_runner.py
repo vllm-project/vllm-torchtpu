@@ -224,8 +224,9 @@ class VllmMoERunner(MoERunner):
         if shared_experts_input is not None:
             return super().forward(*args, **kwargs)
         max_tokens = getattr(self, RUNNER_MAX_TOKENS_ATTR)
-        # Only backbone warmup traces each side of the token-count branch;
-        # modules compiled outside warmup (e.g. MTP drafters) skip the guard.
+        # Only a warmup (the backbone's, an MTP draft's) traces each side of
+        # the token-count branch; modules compiled outside warmup (e.g.
+        # IndexShare MTP drafts) skip the guard.
         # `in_warmup()` is a Python-value branch invisible to ShapeEnv whose
         # guard vLLM drops (see `shape_variants` module docstring). That is
         # safe because every Dynamo trace executes entirely inside or entirely

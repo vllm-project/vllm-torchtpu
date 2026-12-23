@@ -29,6 +29,7 @@ from vllm.model_executor.model_loader import get_model_loader
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -2231,16 +2232,70 @@ class Eagle3Proposer:
         Warms the wrappers across their bucket shapes so they don't recompile on
         the first real propose(): combine_hidden_states (token-count buckets),
         seed_input_ids ((token, index) buckets), and the lm-head/argmax
-        compute_logits (num_reqs buckets). The draft forward and the per-step
-        fused propose/verify programs are warmed by a real-path lifecycle
-        warmup, not here (a zeros-precompile of those emits programs that never
-        match the runtime eager fusion).
+        compute_logits (num_reqs buckets). An MTP draft's forward is compiled
+        here too (`_precompile_mtp_forward`). The per-step fused
+        propose/verify programs are warmed by a real-path lifecycle warmup,
+        not here (a zeros-precompile of those emits programs that never match
+        the runtime eager fusion).
         """
         if self.runner.enforce_eager:
             return
         self._precompile_combine_hidden_states()
         self._precompile_draft_seed()
         self._precompile_compute_logits()
+        self._precompile_mtp_forward()
+
+    def _precompile_mtp_forward(self) -> None:
+        """Compile an MTP draft's forward for every token bucket, one trace per
+        bucket group, as `TPUModelRunner._precompile_backbone` compiles the
+        target (`shape_variants.warmup_pass`).
+
+        The draft forward is the target's decoder layer, whose token-count
+        gates (`shape_variants.can_branch_on_token_count`) take the path that
+        serves every bucket in a trace outside a warmup: sequence-parallel MoE
+        and the XLA DCP merge even at decode buckets. Traced per bucket group,
+        the small buckets take the replicated-token path the target does.
+        Each bucket runs one first-pass forward on EP-DP padding-chunk inputs,
+        whose attention metadata has the unsharded layout, so a PCP draft and
+        a prefill-only producer (traced through the real path by
+        `_warmup_mtp_prefill`) keep their single trace. So do IndexShare
+        drafts: their loop-step program is a second compiled module over the
+        same layer.
+        """
+        runner = self.runner
+        if (
+            self.speculative_config.method != "mtp"
+            or self._mtp_loop_model is not None
+            or runner._mtp_prefill_only
+            or runner._pcp_enabled
+        ):
+            return
+        assert self.draft_model is not None
+
+        def run_bucket(num_tokens: int) -> None:
+            dummy = self._build_dp_dummy_draft(num_tokens)
+            out = self._forward_draft(
+                chunk=dummy.chunk,
+                input_ids=dummy.input_ids,
+                positions=dummy.positions,
+                target_hidden_states=dummy.target_hidden_states,
+                step_idx=0,
+                seq_lens_delta=0,
+                num_rejected_np=None,
+                num_tokens_padded=num_tokens,
+            )
+            synchronize_tensors(out)
+
+        compile_sizes = self.draft_vllm_config.compilation_config.compile_sizes
+        assert compile_sizes, "TPUPlatform sets compile_sizes"
+        with runner._precompile_timed("drafter forward"):
+            shape_variants.warmup_pass(
+                self.draft_model,
+                self.draft_vllm_config,
+                sorted(int(size) for size in compile_sizes),
+                run_bucket,
+            )
+        self._draft_md_cache.clear()
 
     def _draft_hidden_size(self) -> int:
         """Width of the hidden state the draft's lm_head consumes.
@@ -2432,12 +2487,14 @@ class Eagle3Proposer:
         # collectives have fired before it moves on.
         synchronize_tensors(toks)
 
-    def _build_dp_dummy_draft(self) -> _DpDummyDraft:
+    def _build_dp_dummy_draft(self, bucket: int | None = None) -> _DpDummyDraft:
         """Inputs for EP-DP padding chunks at the step's coordinated shapes,
-        shared by every padding chunk and draft step."""
+        shared by every padding chunk and draft step. `bucket` defaults to the
+        step's coordinated target bucket."""
         runner = self.runner
-        bucket = runner._dp_target_bucket
-        assert bucket is not None, "_dp_target_bucket unset in lockstep step"
+        if bucket is None:
+            bucket = runner._dp_target_bucket
+            assert bucket is not None, "_dp_target_bucket unset in lockstep step"
         num_reqs = runner.num_reqs_max_model_len
         input_ids = torch.zeros(bucket, dtype=torch.int32, device=runner.device)
         # Two consumers, two ranks. The draft forward takes mrope-shaped
@@ -2460,7 +2517,11 @@ class Eagle3Proposer:
         )
 
         actual_num_reqs = min(bucket, num_reqs)
-        qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
+        # One token per live request: the rows past the bucket hold none, so
+        # the step's token count (qsl[-1]) stays within the bucket.
+        qsl_np = np.minimum(
+            np.arange(num_reqs + 1, dtype=np.int32), actual_num_reqs
+        ).astype(np.int32)
         attn_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
             start_index=0,

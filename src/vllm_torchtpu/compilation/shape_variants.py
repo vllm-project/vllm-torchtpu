@@ -301,9 +301,10 @@ def runnable_for(
             f"Token bucket {size} cannot be served by the FX graph vLLM traced "
             f"for this model: it assumes {reason}. The model branches on the "
             "token count while tracing, so every compile_size would share the "
-            "structure of the one that was traced. Only the backbone is "
-            "re-traced per bucket group today (see _precompile_backbone); make "
-            "this module's structure independent of the token count."
+            "structure of the one that was traced. Only the backbone and an "
+            "MTP draft are re-traced per bucket group today (see "
+            "_precompile_backbone, Eagle3Proposer._precompile_mtp_forward); "
+            "make this module's structure independent of the token count."
         )
 
     logger.info("[shape-variants] %s left to a later trace: %s", key, reason)
@@ -341,9 +342,10 @@ def aot_cache_tag() -> str | None:
 def can_branch_on_token_count() -> bool:
     """Whether a forward pass may branch on the dynamic token count.
 
-    True eagerly or inside backbone `warmup()`, where each side of a token-count
-    branch gets its own trace; False for auxiliary compiles outside warmup (such
-    as an MTP drafter), which must trace a single path.
+    True eagerly or inside a `warmup()` (the backbone's, an MTP draft's), where
+    each side of a token-count branch gets its own trace; False for auxiliary
+    compiles outside warmup (such as an IndexShare MTP draft), which must trace
+    a single path.
     """
     return not torch.compiler.is_compiling() or aot_cache_tag() is not None
 

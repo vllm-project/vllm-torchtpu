@@ -29,11 +29,11 @@ K-major with no scales (a bf16 checkpoint with
 admitted. Arming keeps ``_shared_experts`` and ``routed_scaling_factor`` intact
 so ``VllmMoERunner.forward`` dispatches ``m <= max_tokens`` to the fused op
 (``fused_moe_decode_runner_forward``) and ``m > max_tokens`` to unmodified stock
-``MoERunner`` / ``fused_moe_gmm`` at trace time during backbone warmup,
+``MoERunner`` / ``fused_moe_gmm`` at trace time during a shape-variants warmup,
 anchoring ``_RANK_BUFFER`` into the fallback graph so both traces match under
-``compilation.shape_variants``. Modules compiled outside warmup (such as the
-MTP drafter) skip the trace-time branch and use the op's in-op ``_gmm_layer``
-fallback above the cap.
+``compilation.shape_variants``. Modules compiled outside warmup (such as an
+IndexShare MTP draft) skip the trace-time branch and use the op's in-op
+``_gmm_layer`` fallback above the cap.
 
 Two shared-expert conventions are served, each as vLLM's MoERunner computes it
 with the kernel off: a shared expert gated by sigmoid(x . w_g) (Qwen3.5,
@@ -129,7 +129,7 @@ def _gmm_layer(
     routed_scale,
 ):
     """In-op fallback above `max_tokens` for modules compiled outside backbone
-    warmup (such as MTP drafters and `profile_run`'s throwaway HBM-profiling
+    warmup (such as IndexShare MTP drafts and `profile_run`'s throwaway HBM-profiling
     compile, where `shape_variants` does not branch on token count): shared
     expert + routed GMM MoE (scaled by `routed_scale`), all-reduced per rank
     inside `shard_map`. Serving target-model steps above the cap take stock
@@ -206,13 +206,13 @@ def _layer(
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, and the in-op
     GMM fallback above `max_tokens` for modules compiled outside backbone
-    warmup (e.g. MTP drafters). Ungated layers (`shared_gated=False`) pass
+    warmup (e.g. IndexShare MTP drafts). Ungated layers (`shared_gated=False`) pass
     `shared_gate_weight=None`, and a bf16 shared expert passes None for both
     shared scales (their operands are left out of the op, see _op_operands)."""
     start = rank[0, 1] if expert_parallel else None
     # Target-model steps above max_tokens dispatch to stock MoERunner at trace
     # time (VllmMoERunner.forward). This in-op fallback only serves modules
-    # compiled outside shape_variants.warmup() (such as MTP drafters), where
+    # compiled outside shape_variants.warmup() (such as IndexShare MTP drafts), where
     # slight numerical drift affects speculative acceptance, not target
     # logprobs.
     if x.shape[0] > max_tokens:
