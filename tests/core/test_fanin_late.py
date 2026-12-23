@@ -202,6 +202,34 @@ class TestFaninLate:
         assert fanin_late._st(ex_to)["carry"] == ["a1", "a2"]
         assert m1.reads == 1 and m2.reads == 2
 
+        # 3. With FT enabled, a failure on rank 1 before rank 2 times out is
+        # preserved on the pending entry and surfaces on retry with KV salvage.
+        kv_ft_to = KVConnectorOutput()
+        agg_ft = _FakeAgg()
+        ex_ft_to, _ = _make_ex(
+            [
+                [(ok, "a0")],
+                [(fail_kv, kv_ft_to)],
+                [TimeoutError("slow"), (ok, "a2")],
+            ],
+            ft=True,
+            kv_agg=agg_ft,
+        )
+        fanin_late.collective_rpc_late(
+            ex_ft_to,
+            "execute_model",
+            args=(SimpleNamespace(has_sync_kv_loads=False),),
+            unique_reply_rank=0,
+            kv_output_aggregator=agg_ft,
+        )
+        with pytest.raises(TimeoutError, match="timed out"):
+            fanin_late.drain_pending(ex_ft_to, method="next")
+        with pytest.raises(RuntimeError, match="One or more workers failed"):
+            fanin_late.drain_pending(ex_ft_to, method="retry")
+        assert agg_ft.ft_deferred[-1] == [kv_ft_to]
+        assert not fanin_late._st(ex_ft_to)["pending"]
+        assert fanin_late._st(ex_ft_to)["carry"] == []
+
     def test_late_carry_merges_into_next_call_and_falsy_preserves_carry(
         self, monkeypatch
     ):
