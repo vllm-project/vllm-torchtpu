@@ -1157,7 +1157,7 @@ class TpuPlatform(Platform):
         queued work before each forward.
         """
         dp_metadata = kwargs.get("dp_metadata")
-        if dp_metadata is not None:
+        if dp_metadata is not None and not torch.compiler.is_compiling():
             t = dp_metadata.num_tokens_across_dp_cpu
             if t.device.type == "cpu":
                 # Lazy: importing vllm_torchtpu.layers loads the model layers,

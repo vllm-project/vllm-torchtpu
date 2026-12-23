@@ -164,16 +164,17 @@ def _kernel_block_size(vllm_config: Any, block_size: int) -> int:
 
 
 def check_supported_parallelism(parallel_cfg: Any) -> tuple[int, int]:
-    """Returns `(dp, pp)` after rejecting data or pipeline parallel sizes above 1.
+    """Returns `(dp, pp)` after rejecting pipeline parallel sizes above 1.
 
     Takes a `ParallelConfig` or the parsed CLI arguments.
     """
     dp_size = parallel_cfg.data_parallel_size
     pp_size = parallel_cfg.pipeline_parallel_size
-    if (dp_size, pp_size) != (1, 1):
+    if dp_size < 1:
+        raise ValueError(f"data_parallel_size must be >= 1, got {dp_size}")
+    if pp_size != 1:
         raise NotImplementedError(
-            f"export supports only data/pipeline parallel size 1, got "
-            f"dp={dp_size} pp={pp_size}"
+            f"export supports only pipeline parallel size 1, got pp={pp_size}"
         )
     return dp_size, pp_size
 
@@ -432,7 +433,7 @@ def _create_single_device_tpu_mesh() -> Any:
 def init_export_distributed_environment(vllm_config: Any) -> None:
     """Joins the process group the export launcher set up for this rank.
 
-    The launcher (`cli.main`) starts one worker per tensor-parallel rank and sets
+    The launcher (`cli.main`) starts one worker per device (`dp * tp`) and sets
     `RANK`, `LOCAL_RANK`, `MASTER_ADDR` and `MASTER_PORT`; a single-device export
     is the one-worker case.
     """
@@ -440,14 +441,36 @@ def init_export_distributed_environment(vllm_config: Any) -> None:
 
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
-    world_size = vllm_config.parallel_config.tensor_parallel_size
-    init_distributed_environment(
-        world_size=world_size,
-        rank=int(os.environ["RANK"]),
-        local_rank=int(os.environ["LOCAL_RANK"]),
-        distributed_init_method="env://",
-        backend=TpuPlatform.get_worker_distributed_backend(world_size),
-    )
+    pc = vllm_config.parallel_config
+    tp_size = pc.tensor_parallel_size
+    dp_size = pc.data_parallel_size
+    world_size = tp_size * dp_size
+    rank = int(os.environ["RANK"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    if dp_size > 1:
+        dp_rank = rank // tp_size
+        pc.data_parallel_rank = dp_rank
+        pc.data_parallel_rank_local = dp_rank
+        prev_backend = pc.distributed_executor_backend
+        pc.distributed_executor_backend = "external_launcher"
+        try:
+            init_distributed_environment(
+                world_size=world_size,
+                rank=rank,
+                local_rank=local_rank,
+                distributed_init_method="env://",
+                backend=TpuPlatform.get_worker_distributed_backend(world_size),
+            )
+        finally:
+            pc.distributed_executor_backend = prev_backend
+    else:
+        init_distributed_environment(
+            world_size=tp_size,
+            rank=rank,
+            local_rank=local_rank,
+            distributed_init_method="env://",
+            backend=TpuPlatform.get_worker_distributed_backend(tp_size),
+        )
 
 
 def run_model_loader(vllm_config: Any) -> nn.Module:
@@ -1369,11 +1392,11 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         }
 
     def constant_axis_values(self, name: str) -> list[Any]:
-        """Values of buffer `name` on every tensor-parallel rank, in rank order.
+        """Values of buffer `name` on every rank, in row-major `[dp, tp]` order.
 
         Collective: every rank must call it for the same names in the same order.
         """
-        from vllm.distributed import get_tp_group
+        from vllm.distributed import get_tp_group, get_world_group
 
         buf = self._buffers()[name]
         if buf.numel() > _MAX_CONSTANT_ELEMENTS:
@@ -1383,7 +1406,11 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             )
         local = buf.detach().cpu().flatten().tolist()
         value = local[0] if buf.dim() == 0 else local
-        group = get_tp_group()
+        group = (
+            get_world_group()
+            if self._export_config.data_parallel_size > 1
+            else get_tp_group()
+        )
         values: list[Any] = [None] * group.world_size
         torch.distributed.all_gather_object(values, value, group=group.cpu_group)
         return values
@@ -2580,9 +2607,17 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
                                 mesh=mesh, vllm_config=self._vllm_config
                             )
                         )
+                dp_tokens = (
+                    torch.full((cfg.data_parallel_size,), num_tokens, dtype=torch.int32)
+                    if cfg.data_parallel_size > 1
+                    else None
+                )
                 stack.enter_context(
                     set_forward_context(
-                        forward_metadata, self._vllm_config, num_tokens=num_tokens
+                        forward_metadata,
+                        self._vllm_config,
+                        num_tokens=num_tokens,
+                        num_tokens_across_dp=dp_tokens,
                     )
                 )
                 return _invoke_backbone()
