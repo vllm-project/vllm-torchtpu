@@ -14,6 +14,7 @@
 
 import dataclasses
 import functools
+from collections.abc import Callable
 from typing import Any, cast
 
 import jax
@@ -82,6 +83,54 @@ class SmemWrapper:
 
     def __getitem__(self, indices):
         return self.data[self._get_pos(indices)]
+
+
+@dataclasses.dataclass(frozen=True)
+class PackedSmemView:
+    """One metadata array inside a packed 1-D SMEM ref (pack_metadata)."""
+
+    data: Any
+    offset: int
+    shape: tuple[int, ...]
+    is_bool: bool
+
+    def __getitem__(self, indices):
+        if indices is Ellipsis:
+            indices = ()
+        elif not isinstance(indices, tuple):
+            indices = (indices,)
+        assert len(indices) == len(self.shape)
+        pos = self.offset
+        for stride, idx in zip(pl.strides_from_shape(self.shape), indices):
+            pos += stride * idx
+        value = self.data[pos]
+        return value != 0 if self.is_bool else value
+
+
+def pack_metadata(metas: Any) -> tuple[jax.Array, Callable[[jax.Ref], Any]]:
+    """Packs every array of a pytree of MetadataRefs into one int32 array.
+
+    A kernel copies each SMEM operand in with its own DMA at launch; one
+    operand makes that one DMA. Returns the array and the function that
+    rebuilds the pytree as views of the packed ref inside the kernel.
+    """
+    leaves, treedef = jax.tree.flatten(metas)
+    layout, offset = [], 0
+    for leaf in leaves:
+        layout.append((offset, leaf.shape, leaf.dtype == jnp.bool_))
+        offset += leaf.size
+    packed = jnp.concatenate([jnp.ravel(leaf).astype(jnp.int32) for leaf in leaves])
+
+    def unpack(ref: jax.Ref) -> Any:
+        return jax.tree.unflatten(
+            treedef,
+            [
+                PackedSmemView(ref, offset, shape, is_bool)
+                for offset, shape, is_bool in layout
+            ],
+        )
+
+    return packed, unpack
 
 
 @jax.tree_util.register_dataclass

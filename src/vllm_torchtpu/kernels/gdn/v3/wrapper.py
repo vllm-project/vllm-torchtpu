@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import functools
+from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -307,7 +309,7 @@ def inner_kernel(
 
 def outer_kernel(
     # Inputs.
-    metadata_ref: memory_ref.MetadataRef,
+    metadata_ref: memory_ref.MetadataRef | jax.Ref,
     qkv_ref: jax.Array,
     b_ref: jax.Array,
     a_ref: jax.Array,
@@ -323,8 +325,15 @@ def outer_kernel(
     raw_scratch_ref: dict[str, jax.Array] | None = None,
     *,
     cfg: config.GDNConfig,
+    unpack_metadata: Callable[[jax.Ref], Any] | None = None,
 ):
-    """Setup memory allocations and emit pipeline for running inner_kernel."""
+    """Setup memory allocations and emit pipeline for running inner_kernel.
+
+    With `unpack_metadata`, `metadata_ref` is the packed SMEM operand
+    (memory_ref.pack_metadata) and this rebuilds the MetadataRef from it.
+    """
+    if unpack_metadata is not None:
+        metadata_ref = unpack_metadata(metadata_ref)
     if cfg.is_shared:
         # One pool row holds both regions; they are told apart by their
         # granule offset, which `create_allocs` derives from this ref.
@@ -408,7 +417,7 @@ def outer_kernel(
 
 
 def _both_segments_kernel(
-    metadata_refs: tuple[memory_ref.MetadataRef, memory_ref.MetadataRef],
+    packed_metadata_ref: jax.Ref,
     act_refs: tuple[jax.Array, jax.Array, jax.Array],
     states_ref: jax.Array | tuple[jax.Array, jax.Array],
     in_act_ref: jax.Array | None,
@@ -417,10 +426,12 @@ def _both_segments_kernel(
     states_out_ref: jax.Array | tuple[jax.Array, jax.Array],
     *,
     cfgs: tuple[config.GDNConfig, config.GDNConfig],
+    unpack_metadata: Callable[[jax.Ref], Any],
 ):
     """outer_kernel of the BATCHED segment, then of the PER_SEQ one, on the
     same activations, output and states, each with its own config, metadata
     and scratch."""
+    metadata_refs = unpack_metadata(packed_metadata_ref)
     for metadata_ref, cfg in zip(metadata_refs, cfgs, strict=True):
 
         def segment(metadata_ref=metadata_ref, cfg=cfg, **scratch_refs):
@@ -956,9 +967,11 @@ def fused_conv1d_gdn(
         # through the aliased `in_act`.
         cfgs = (make_cfg(config.GDNMode.BATCHED), make_cfg(config.GDNMode.PER_SEQ))
         metas = tuple(make_metadata(cfg) for cfg in cfgs)
+        # One SMEM operand: the launch copies each one in with its own DMA.
+        packed_meta, unpack = memory_ref.pack_metadata(metas)
         acts = (qkv, b, a)
         state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
-        state_pos = sum(len(meta) for meta in metas) + len(acts)
+        state_pos = 1 + len(acts)
         num_states = len(jax.tree.leaves(in_states))
         aliases = {state_pos + i: 1 + i for i in range(num_states)}
         out_shape = cfgs[0].get_out_shape()
@@ -968,10 +981,10 @@ def fused_conv1d_gdn(
             in_out_spec = hbm_spec
             aliases[state_pos + num_states] = 0
         return pl.pallas_call(
-            functools.partial(_both_segments_kernel, cfgs=cfgs),
+            functools.partial(_both_segments_kernel, cfgs=cfgs, unpack_metadata=unpack),
             out_shape=(out_shape, in_states),
             in_specs=(
-                jax.tree.map(lambda _: smem_spec, metas),
+                smem_spec,
                 jax.tree.map(lambda _: hbm_spec, acts),
                 state_spec,
                 in_out_spec,
@@ -988,7 +1001,7 @@ def fused_conv1d_gdn(
             ),
             name=f"{cfgs[0].get_kernel_name()}_and_per_seq",
             metadata=cfgs[0].get_metadata(),
-        )(metas, acts, in_states, in_act, weights)
+        )(packed_meta, acts, in_states, in_act, weights)
 
     def call_kernel(
         in_states: jax.Array | tuple[jax.Array, jax.Array],
@@ -996,14 +1009,13 @@ def fused_conv1d_gdn(
         mode: config.GDNMode,
     ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
         cfg = make_cfg(mode)
-        metadata_obj = make_metadata(cfg)
-        metadata_spec = jax.tree.map(lambda _: smem_spec, metadata_obj)
+        packed_meta, unpack = memory_ref.pack_metadata(make_metadata(cfg))
         state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
         scratch_shapes = cfg.get_scratch_shape_dict()
 
         # Step 7: Handle case where write needs to be done in existing out.
         input_output_aliases = {}
-        state_pos = len(metadata_obj) + 3
+        state_pos = 1 + 3  # the packed metadata, then qkv, b and a
         # This ensures the logic can support both unified and non-unified pool.
         num_states = len(jax.tree.leaves(in_states))
         for i in range(num_states):
@@ -1022,10 +1034,10 @@ def fused_conv1d_gdn(
         vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(cfg.window_size)
 
         return pl.pallas_call(
-            functools.partial(outer_kernel, cfg=cfg),
+            functools.partial(outer_kernel, cfg=cfg, unpack_metadata=unpack),
             out_shape=(out_shape, in_states),
             in_specs=(
-                metadata_spec,
+                smem_spec,
                 hbm_spec,
                 hbm_spec,
                 hbm_spec,
@@ -1043,7 +1055,7 @@ def fused_conv1d_gdn(
             name=cfg.get_kernel_name(),
             metadata=cfg.get_metadata(),
         )(
-            metadata_obj,
+            packed_meta,
             qkv,
             b,
             a,
