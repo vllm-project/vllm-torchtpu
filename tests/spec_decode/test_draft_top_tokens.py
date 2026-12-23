@@ -206,8 +206,15 @@ def test_resolve_draft_head_owner():
     assert DRAFT_TOP_TOKENS_KEY in str(exc_info.value)
     assert "TPU_GREEDY_TOP_TOKENS" not in str(exc_info.value)
 
-    # DP lockstep with sharded (tp_size > 1) draft head is rejected.
+    # DP lockstep with sharded (tp_size > 1) draft head is rejected, while
+    # non-lockstep tensor-parallel draft head is accepted.
     sharded_mtp = _FakeMtp(_HeadShard(torch.zeros(4, 2), 0, 2, 0), 8, torch.eye(2))
+    assert (
+        _proposer(
+            sharded_mtp, enabled=True, dp_lockstep=False
+        )._resolve_draft_head_owner()
+        is sharded_mtp
+    )
     with pytest.raises(NotImplementedError) as dp_exc:
         _proposer(
             sharded_mtp, enabled=True, dp_lockstep=True
@@ -290,3 +297,11 @@ def test_build_mtp_fused_loop_head_owner_branches(monkeypatch):
     assert len(built) == 1
     assert built[0]["top_tokens"] is True
     assert built[0]["prefix"] == "mtp_fused_loop_k3_top_tokens"
+
+    # Flag off (owner=None): fused loop uses top_tokens=False and default prefix.
+    p_off = _make_proposer(draft, None)
+    p_off._build_mtp_fused_loop()
+    assert p_off._mtp_fused_loop is not None
+    assert len(built) == 2
+    assert built[-1]["top_tokens"] is False
+    assert built[-1]["prefix"] == "mtp_fused_loop_k3"
