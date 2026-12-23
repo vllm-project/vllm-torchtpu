@@ -3127,7 +3127,12 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         sched = self.connector_scheduler
         if sched is None:
             return False
-        return sched.config.sync_load_budget_bytes <= 0
+        try:
+            return sched.config.sync_load_budget_bytes <= 0
+        except AttributeError:
+            # Older vLLM SchedulerOffloadConfig predates sync_load_budget_bytes
+            # and always loads offloaded prefixes asynchronously.
+            return True
 
     def has_probeable_external_prefix(
         self, request: Request, num_local_tokens: int

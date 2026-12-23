@@ -1107,6 +1107,10 @@ def test_external_loads_are_async_respects_sync_budget_and_inline_load() -> None
     sched.config = SimpleNamespace(sync_load_budget_bytes=1024)
     assert conn.external_loads_are_async is False
 
+    # Older vLLM SchedulerOffloadConfig predates sync_load_budget_bytes.
+    sched.config = SimpleNamespace()
+    assert conn.external_loads_are_async is True
+
     conn.connector_scheduler = None
     assert conn.external_loads_are_async is False
 
