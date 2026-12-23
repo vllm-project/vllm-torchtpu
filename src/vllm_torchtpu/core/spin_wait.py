@@ -192,9 +192,10 @@ def ensure_spin_wait_installed() -> bool:
                 "blocking reads"
             )
         else:
-            queue_cls.spin_until_readable = make_spin_until_readable(  # type: ignore[method-assign]
+            wrapped_spin = make_spin_until_readable(
                 orig_spin, shm_broadcast.memory_fence
             )
+            queue_cls.spin_until_readable = wrapped_spin  # type: ignore[method-assign]
             logger.info(
                 "In-wait hooks run while the engine core spins for a step's "
                 "output (SpinCondition.wait in MessageQueue.spin_until_readable)"

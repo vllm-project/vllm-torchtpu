@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 from vllm.distributed.device_communicators import shm_broadcast
+from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
 from vllm_torchtpu.core import spin_wait
@@ -86,11 +87,17 @@ class TestSpinWait:
     def test_ensure_spin_wait_installed_and_hook_dispatch(self, monkeypatch):
         queue_cls, cond_cls = shm_broadcast.MessageQueue, shm_broadcast.SpinCondition
         stock_spin = inspect.unwrap(queue_cls.spin_until_readable)
-        stock_wait = inspect.unwrap(cond_cls.wait)
-        stock_read = inspect.unwrap(cond_cls.record_read)
+        orig_calls: list[str] = []
+
+        def fake_wait(self, timeout_ms=None):
+            orig_calls.append(f"orig_wait:{timeout_ms}")
+
+        def fake_read(self):
+            orig_calls.append("orig_read")
+
         monkeypatch.setattr(queue_cls, "spin_until_readable", stock_spin)
-        monkeypatch.setattr(cond_cls, "wait", stock_wait)
-        monkeypatch.setattr(cond_cls, "record_read", stock_read)
+        monkeypatch.setattr(cond_cls, "wait", fake_wait)
+        monkeypatch.setattr(cond_cls, "record_read", fake_read)
         monkeypatch.setattr(shm_broadcast, "SPINLOOP_EXT_ENABLED", True, raising=False)
 
         assert spin_wait.ensure_spin_wait_installed() is False
@@ -103,11 +110,77 @@ class TestSpinWait:
         spin_wait.register_wait_hooks(on_wait=on_wait, on_read=on_read)
         try:
             assert spin_wait.ensure_spin_wait_installed() is True
-            assert getattr(queue_cls.spin_until_readable, spin_wait._PATCH_FLAG, False)
-            assert getattr(cond_cls.wait, spin_wait._PATCH_FLAG, False)
-            assert getattr(cond_cls.record_read, spin_wait._PATCH_FLAG, False)
+            wrapped_wait = cond_cls.wait
+            wrapped_read = cond_cls.record_read
+            wrapped_spin = queue_cls.spin_until_readable
+            assert getattr(wrapped_spin, spin_wait._PATCH_FLAG, False)
+            assert getattr(wrapped_wait, spin_wait._PATCH_FLAG, False)
+            assert getattr(wrapped_read, spin_wait._PATCH_FLAG, False)
+
+            # Second install is idempotent and does not stack wrappers.
+            assert spin_wait.ensure_spin_wait_installed() is True
+            assert cond_cls.wait is wrapped_wait
+            assert cond_cls.record_read is wrapped_read
+            assert queue_cls.spin_until_readable is wrapped_spin
+
+            fake_cond = SimpleNamespace()
+            cond_cls.wait(fake_cond, 0)
+            cond_cls.record_read(fake_cond)
+            assert events == ["wait", "read"]
+            assert orig_calls == ["orig_wait:0", "orig_read"]
         finally:
             spin_wait.unregister_wait_hooks(on_wait=on_wait, on_read=on_read)
+
+    def test_patch_spin_until_readable_init_idle_and_idempotence(self, monkeypatch):
+        install_calls: list[bool] = []
+        monkeypatch.setattr(
+            spin_wait,
+            "ensure_spin_wait_installed",
+            lambda: install_calls.append(True) or True,
+        )
+        monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_READ_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_INIT_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_IDLE_HOOKS", [])
+
+        def fake_init(self):
+            self.input_queue = queue.Queue()
+
+        monkeypatch.setattr(EngineCoreProc, "__init__", fake_init)
+        init_hits: list[object] = []
+        spin_wait.register_wait_hooks(on_engine_init=init_hits.append)
+
+        # Calling twice does not stack EngineCoreProc.__init__, and without
+        # wait/read hooks ensure_spin_wait_installed is not called.
+        spin_wait.patch_spin_until_readable()
+        first_wrapped = EngineCoreProc.__init__
+        spin_wait.patch_spin_until_readable()
+        assert EngineCoreProc.__init__ is first_wrapped
+        assert install_calls == []
+
+        # Without _IDLE_HOOKS, input_queue.get stays unwrapped.
+        proc1 = object.__new__(EngineCoreProc)
+        EngineCoreProc.__init__(proc1)
+        assert init_hits == [proc1]
+        assert not getattr(proc1.input_queue.get, spin_wait._PATCH_FLAG, False)
+
+        # With _IDLE_HOOKS, input_queue.get is wrapped and invokes the hook.
+        idle_hits: list[object] = []
+        spin_wait.register_wait_hooks(on_idle=idle_hits.append)
+        proc2 = object.__new__(EngineCoreProc)
+        EngineCoreProc.__init__(proc2)
+        assert init_hits == [proc1, proc2]
+        assert getattr(proc2.input_queue.get, spin_wait._PATCH_FLAG, False)
+        with pytest.raises(queue.Empty):
+            proc2.input_queue.get(block=True, timeout=0.001)
+        assert idle_hits == [proc2]
+
+        # When a wait hook is already registered, patch_spin_until_readable
+        # calls ensure_spin_wait_installed().
+        monkeypatch.setattr(EngineCoreProc, "__init__", fake_init)
+        spin_wait.register_wait_hooks(on_wait=lambda _c: None)
+        spin_wait.patch_spin_until_readable()
+        assert install_calls == [True]
 
     def test_wrap_input_queue_runs_idle_hooks_and_multiproc_check(self):
         idle_calls: list[object] = []
