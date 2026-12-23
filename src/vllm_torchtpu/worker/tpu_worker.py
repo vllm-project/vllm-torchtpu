@@ -266,11 +266,12 @@ class TPUWorker(WorkerBase):
         # off by default) before any compiled function can run.
         compile_options.apply(vllm_config)
 
-        from vllm_torchtpu import model_features, patch_registry
+        from vllm_torchtpu import model_features, patch_registry, tpu_info
 
         # Before the worker patches: some install only for the features the
         # served model directory turns on.
         model_features.configure(vllm_config)
+        tpu_info.configure_num_chips(vllm_config)
         patch_registry.apply("worker_init")
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
@@ -809,10 +810,10 @@ class TPUWorker(WorkerBase):
         # an offload spec with a host<->device transfer staging buffer, or a
         # P/D disagg connector with NCCL receive buffers. An adapter swap
         # holds HBM only while it runs, and the buffered pipeline hand-off,
-        # the megakernel, DFlash2 draft-step transients and encoder outputs
-        # held as row handles allocate HBM after profile_run too. vLLM's
-        # normal accounting misses those bytes, so subtract them from the
-        # KV-cache budget.
+        # the megakernel, DFlash2 draft-step transients, encoder outputs held
+        # as row handles, and interleaved PCP streaming scratch allocate HBM
+        # after profile_run too. vLLM's normal accounting misses those bytes,
+        # so subtract them from the KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
         local_available = budget.available - sum(reserves)
         # A model adapter that owns its cache can report the bytes that cache
@@ -841,6 +842,7 @@ class TPUWorker(WorkerBase):
         draft_step_hbm_reserve_gb = round(reserves.draft_step / utils.GBYTES, 2)
         draft_probs_hbm_reserve_gb = round(reserves.draft_probs / utils.GBYTES, 2)
         encoder_rows_hbm_reserve_gb = round(reserves.encoder_rows / utils.GBYTES, 2)
+        pcp_streaming_hbm_reserve_gb = round(reserves.pcp_streaming / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -855,6 +857,7 @@ class TPUWorker(WorkerBase):
             "draft_step_hbm_reserve_gb=%rGiB | "
             "draft_probs_hbm_reserve_gb=%rGiB | "
             "encoder_rows_hbm_reserve_gb=%rGiB | "
+            "pcp_streaming_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
             total_hbm_limit_gb,
@@ -868,6 +871,7 @@ class TPUWorker(WorkerBase):
             draft_step_hbm_reserve_gb,
             draft_probs_hbm_reserve_gb,
             encoder_rows_hbm_reserve_gb,
+            pcp_streaming_hbm_reserve_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
         )
@@ -898,6 +902,8 @@ class TPUWorker(WorkerBase):
                     ", or lowering --max-num-batched-tokens (the encoder "
                     "cache size), or turning cudagraph_mm_encoder off"
                 )
+            if reserves.pcp_streaming > 0 and reserves.routed_experts == 0:
+                fix += ", or lowering --max-num-batched-tokens or --max-num-seqs"
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
@@ -907,7 +913,8 @@ class TPUWorker(WorkerBase):
                 f"{megakernel_hbm_reserve_gb=}GiB, "
                 f"{draft_step_hbm_reserve_gb=}GiB, "
                 f"{draft_probs_hbm_reserve_gb=}GiB, "
-                f"{encoder_rows_hbm_reserve_gb=}GiB) exceeds "
+                f"{encoder_rows_hbm_reserve_gb=}GiB, "
+                f"{pcp_streaming_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )
