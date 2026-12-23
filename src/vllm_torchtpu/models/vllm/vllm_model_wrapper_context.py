@@ -36,6 +36,11 @@ class VllmModelWrapperContext:
 _vllm_model_wrapper_context: VllmModelWrapperContext | None = None
 
 
+def has_vllm_model_wrapper_context() -> bool:
+    """Return True when a VllmModelWrapperContext is currently active."""
+    return _vllm_model_wrapper_context is not None
+
+
 def get_vllm_model_wrapper_context() -> VllmModelWrapperContext:
     assert _vllm_model_wrapper_context is not None, (
         "VllmModelWrapperContext is not set. "

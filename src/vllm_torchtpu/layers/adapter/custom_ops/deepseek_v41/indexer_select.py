@@ -17,6 +17,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import (
     publication,
@@ -25,6 +26,13 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import (
 
 _SPARSECORE_LANES = 16
 _SPARSECORE_MAX_TOPK = 4096
+
+
+def _has_sparsecore() -> bool:
+    """Return True when running on a TPU backend with SparseCore support."""
+    return (
+        jax.default_backend() == "tpu" and pltpu.get_tpu_info().sparse_core is not None
+    )
 
 
 def supports_topk_width(k: int) -> bool:
@@ -100,6 +108,7 @@ def _sparsecore_top_k(
     from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import sparsecore_topk
     from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
         get_vllm_model_wrapper_context,
+        has_vllm_model_wrapper_context,
     )
 
     if not supports_topk_width(k):
@@ -111,9 +120,12 @@ def _sparsecore_top_k(
     select = functools.partial(
         sparsecore_topk, k=k, scheduling_group_id=scheduling_group_id
     )
-    try:
-        mesh = get_vllm_model_wrapper_context().mesh
-    except Exception:  # Standalone (tests): one device, no mesh.
+    mesh = (
+        get_vllm_model_wrapper_context().mesh
+        if has_vllm_model_wrapper_context()
+        else None
+    )
+    if mesh is None or mesh.size == 1:
         selected = select(scores, row_lengths=lengths)
     else:
         # Mosaic calls need manual partitioning; every device selects locally.
@@ -136,8 +148,8 @@ def _visible_top_k(
 ) -> jax.Array:
     """Select within the smallest bucket covering bound, or stream unordered rows.
 
-    Ordered IDs ascend by column. Masked scores become -1; unordered rows put
-    that padding at the end. Input columns beyond each visible length are -inf.
+    Ordered IDs ascend by column with -1 padding at the tail. Masked scores
+    become -1. Input columns beyond each visible length are -inf.
     """
     width = scores.shape[1]
     if (
@@ -146,6 +158,7 @@ def _visible_top_k(
         and width >= 2048
         and width % 16 == 0
         and k % 16 == 0
+        and _has_sparsecore()
     ):
         return _sparsecore_top_k(scores, k, jnp.minimum(lengths, width))
 
@@ -170,7 +183,7 @@ def _visible_top_k(
         )
     values = jnp.take_along_axis(scores, ids, axis=1)
     ids = jnp.where(values > -jnp.inf, ids, -1)
-    return _compact_selected(ids) if unordered else ids
+    return _compact_selected(ids)
 
 
 def publish_candidate_blocks(
@@ -201,6 +214,7 @@ def publish_candidate_blocks(
         and blocks >= 2048
         and blocks % 16 == 0
         and supports_topk_width(cand_k)
+        and _has_sparsecore()
     ):
         block_lengths = (lengths + block_size - 1) // block_size
         published = _sparsecore_top_k(

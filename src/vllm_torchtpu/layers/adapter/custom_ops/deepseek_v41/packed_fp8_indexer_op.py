@@ -34,9 +34,16 @@ from .index_candidates import (
     prepare_candidate_keys,
     select_from_prepared_candidates,
     select_indices_and_blocks,
+    should_skip_candidates,
 )
 
 _ops: dict[str, Any] = {}
+
+
+class IndexerKeyCache(Protocol):
+    """K-cache handle identifying the layer group for stage-cache scoping."""
+
+    prefix: str
 
 
 class PackedFP8IndexCacheView(Protocol):
@@ -81,7 +88,7 @@ class SparseMQAIndexer(torch.nn.Module):
 
     def __init__(
         self,
-        k_cache: Any,
+        k_cache: IndexerKeyCache,
         topk_tokens: int,
         candidate_blocks: torch.Tensor | None,
         candidate_block_size: int,
@@ -90,6 +97,8 @@ class SparseMQAIndexer(torch.nn.Module):
         candidate_write: bool = False,
     ) -> None:
         super().__init__()
+        if not isinstance(k_cache.prefix, str) or not k_cache.prefix:
+            raise ValueError("k_cache.prefix must be a non-empty string")
         self.k_cache = k_cache
         self.topk_tokens = topk_tokens
         self.candidate_blocks = candidate_blocks
@@ -122,10 +131,12 @@ class SparseMQAIndexer(torch.nn.Module):
             and stage_cache is not None
             and q.shape[0] > 0
             and candidates.shape[1] > 0
-            and can_gather_candidate_keys(block_size, candidates.shape[1], score_width)
+            and can_gather_candidate_keys(
+                block_size, candidates.shape[1], score_width, cache.layout.page_size
+            )
         ):
             assert self.candidate_source_layer is not None
-            prefix = getattr(self.k_cache, "prefix", "")
+            prefix = self.k_cache.prefix
             key = (
                 "packed_fp8_candidate_keys",
                 prefix,
@@ -160,6 +171,7 @@ class SparseMQAIndexer(torch.nn.Module):
                 q,
                 weights,
                 lengths.flatten().int(),
+                batch_max.reshape(1).int(),
                 gathered_candidates,
                 topk,
                 block_size,
@@ -217,7 +229,7 @@ def register_indexer_ops() -> None:
         return tuple(torch.empty_like(bank) for bank in banks)
 
     def fake_read(banks, records, layout):
-        return banks[0].new_empty((records.numel(), 128), dtype=torch.bfloat16)
+        return banks[0].new_empty((*records.shape, PAGE_RECORDS), dtype=torch.bfloat16)
 
     def fake_select(
         q,
@@ -258,6 +270,7 @@ def register_indexer_ops() -> None:
         q,
         weights,
         lengths,
+        batch_max,
         gathered_candidates,
         topk,
         candidate_block_size,
@@ -268,7 +281,10 @@ def register_indexer_ops() -> None:
 
     from torch_tpu._internal import pallas
 
-    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import get_pallas_op_mesh
+    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+        get_pallas_op_mesh,
+        has_vllm_model_wrapper_context,
+    )
 
     definitions = (
         ("quantize_query", _quantize_query, fake_query, ()),
@@ -278,7 +294,7 @@ def register_indexer_ops() -> None:
         ("prepare_candidates", _prepare_candidates, fake_prepare, ()),
         ("select_prepared", select_from_prepared_candidates, fake_prepared, ()),
     )
-    mesh = get_pallas_op_mesh()
+    mesh = get_pallas_op_mesh() if has_vllm_model_wrapper_context() else None
     registered = {}
     for name, function, fake, donate in definitions:
         op = pallas.jax_op(
@@ -311,6 +327,11 @@ def _write_index_k(
     after: jax.Array,
     layout: tuple[int, ...],
 ) -> tuple[jax.Array, ...]:
+    # Tie the donated cache banks to `after` so XLA cannot drop the unused
+    # `after` edge and schedule this in-place `write_fp8_records` ahead of a
+    # prior reader of `banks` (which would otherwise force a full-bank copy on
+    # donation or read overwritten slots). Verified via lowered-HLO barrier
+    # checks and TPU read-then-overwrite tests in test_packed_fp8_indexer_op.py.
     banks, _ = jax.lax.optimization_barrier((banks, after))
     return write_fp8_records(banks, records, keys, PackedFP8Layout(*layout))
 
@@ -326,7 +347,7 @@ def _prepare_candidates(
     width: int,
     topk: int,
 ) -> tuple[jax.Array, ...]:
-    skip = jnp.minimum(batch_max.max(), width) <= topk
+    skip = should_skip_candidates(batch_max, width, topk)
     return prepare_candidate_keys(
         banks, page_table, candidates, requests, layout, block, width, skip=skip
     )

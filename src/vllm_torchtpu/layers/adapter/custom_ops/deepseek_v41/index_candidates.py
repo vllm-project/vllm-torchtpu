@@ -18,6 +18,7 @@ import inspect
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import (
     streaming_topk,
@@ -53,8 +54,34 @@ candidate_windows = _fp8_sparse_logits.candidate_windows
 fp8_gathered_mqa_logits = _fp8_sparse_logits.fp8_gathered_mqa_logits
 
 
-def can_gather_candidate_keys(block_size: int, count: int, width: int) -> bool:
-    return block_size in (8, 16, 32, 64, 128) and count * block_size < width
+def can_gather_candidate_keys(
+    block_size: int, count: int, width: int, page_size: int
+) -> bool:
+    """Return True when candidate keys satisfy SparseCore metadata/gather guards."""
+    if (
+        block_size not in (8, 16, 32, 64, 128)
+        or count < 0
+        or count * block_size >= width
+        or page_size < block_size
+        or page_size % block_size != 0
+    ):
+        return False
+    per_page = page_size // block_size
+    if per_page & (per_page - 1):
+        return False
+    if jax.default_backend() != "tpu":
+        return False
+    info = pltpu.get_tpu_info()
+    if info.sparse_core is None:
+        return False
+    return count % info.num_lanes == 0
+
+
+def should_skip_candidates(
+    batch_max: jax.Array, context_width: int, topk: int
+) -> jax.Array:
+    """Shared batch-wide short-context bypass predicate for candidate paths."""
+    return jnp.minimum(batch_max.max(), context_width) <= topk
 
 
 def _select_candidate_tokens(
@@ -163,6 +190,7 @@ def select_from_prepared_candidates(
     q: jax.Array,
     weights: jax.Array,
     lengths: jax.Array,
+    batch_max: jax.Array,
     gathered_candidates: tuple[jax.Array, ...],
     topk: int,
     candidate_block_size: int,
@@ -170,11 +198,13 @@ def select_from_prepared_candidates(
     context_width: int,
 ) -> jax.Array:
     gathered_candidates = PreparedCandidates(*gathered_candidates)
-    lengths = jnp.where(gathered_candidates.valid_queries, lengths, 0)
+    lengths = jnp.where(
+        gathered_candidates.valid_queries, jnp.clip(lengths, 0, context_width), 0
+    )
 
     ids = jnp.arange(min(topk, context_width), dtype=jnp.int32)
     return jax.lax.cond(
-        jnp.max(lengths) <= topk,
+        should_skip_candidates(batch_max, context_width, topk),
         lambda: jnp.where(ids < lengths[:, None], ids, -1),
         lambda: _score_and_select_candidates(
             q,
@@ -210,11 +240,12 @@ def select_indices_and_blocks(
     """Select this layer's tokens and optionally publish blocks for later layers."""
     if candidate_write and sparse_logits:
         raise ValueError("Candidate sources must not use sparse logits")
+    layout = PackedFP8Layout(*layout_args)
     count = candidates.shape[1]
     gather = (
         sparse_logits
         and q.shape[0] > 0
-        and can_gather_candidate_keys(block_size, count, score_width)
+        and can_gather_candidate_keys(block_size, count, score_width, layout.page_size)
     )
     filter_candidates = sparse_logits and not gather
     blocks = None
@@ -242,7 +273,7 @@ def select_indices_and_blocks(
             requests,
             batch_max,
             query_start_loc,
-            PackedFP8Layout(*layout_args),
+            layout,
             topk,
             unordered and not filter_candidates,
             score_width,
@@ -275,5 +306,5 @@ def select_indices_and_blocks(
 
     # TP shards share the batch-wide short-context bypass.
     return jax.lax.cond(
-        jnp.minimum(batch_max.max(), score_width) <= topk, dense, from_candidates
+        should_skip_candidates(batch_max, score_width, topk), dense, from_candidates
     )
