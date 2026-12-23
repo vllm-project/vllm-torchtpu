@@ -469,11 +469,44 @@ def _scatter_slots(stages, width):
     return offsets, widths, total
 
 
-def _all_reduce_kernel(
-    row, x_ref, o_ref, rcv, rs_send, rs_recv, ag_send, ag_recv, *, width, stages, lanes
-):
+@dataclasses.dataclass(frozen=True)
+class Epilogue:
+    """Work an `all_reduce` kernel runs on the summed rows, in VMEM, after
+    its exchange; its outputs are the kernel's. `operands` (laid out by
+    `in_specs`) and VMEM/semaphore `scratch_shapes` are its own; `out_shapes`
+    and `out_specs` the kernel's outputs; the exchange sums into output
+    `sum_into` ([r, h] of the partial's dtype), which the epilogue may then
+    overwrite.
+
+    program(*operand_refs, *scratch_refs, *out_refs) is a generator: the code
+    before its first yield runs at kernel entry, beside the exchange (start
+    DMAs there: the exchange moves VMEM blocks only, so HBM is idle); the rest
+    runs once every lane has its sum, and returns."""
+
+    operands: tuple
+    in_specs: tuple
+    scratch_shapes: tuple
+    out_shapes: tuple
+    out_specs: tuple
+    sum_into: int
+    program: Callable
+    vmem_limit_bytes: int
+
+
+def _all_reduce_kernel(row, x_ref, *refs, width, stages, lanes, epilogue=None):
+    prog = None
+    if epilogue is None:
+        o_ref, rcv, rs_send, rs_recv, ag_send, ag_recv = refs
+    else:
+        n_in, n_out = len(epilogue.operands), len(epilogue.out_shapes)
+        ep_in, ep_out = refs[:n_in], refs[n_in : n_in + n_out]
+        rcv, rs_send, rs_recv, ag_send, ag_recv, *ep_scratch = refs[n_in + n_out :]
+        o_ref = ep_out[epilogue.sum_into]
+        prog = epilogue.program(*ep_in, *ep_scratch, *ep_out)
     _, npeer = _stage_layout(stages)
     barrier = _signal_peers(row, npeer)
+    if prog is not None:
+        next(prog)  # the epilogue's DMAs, under the exchange
     o_ref[...] = x_ref[...]
     pl.semaphore_wait(barrier, npeer)
     r = o_ref.shape[0] // lanes
@@ -491,6 +524,13 @@ def _all_reduce_kernel(
 
     for copy in _interleave(lane(i) for i in range(lanes)):
         copy.wait_send()
+    if prog is not None:
+        try:
+            next(prog)
+        except StopIteration:
+            pass
+        else:
+            raise RuntimeError("an Epilogue program yields once")
 
 
 def _all_reduce_lane(row, out, rcv, sems, *, width, stages):
@@ -562,6 +602,12 @@ def all_reduce_fits(shape: Sequence[int], dtype) -> bool:
     return need <= _VMEM_LIMIT_BYTES - _VMEM_SLACK_BYTES
 
 
+def all_reduce_slot_bytes(shape: Sequence[int], dtype) -> int:
+    """VMEM bytes of `all_reduce`'s receive slots for an [r, h] partial."""
+    _, _, slots = _scatter_slots(DEFAULT_STAGES, shape[1] // NUM_DEVICES)
+    return _padded_block_bytes((shape[0], slots), dtype)
+
+
 def all_reduce(
     x: jax.Array,
     row: jax.Array,
@@ -569,34 +615,54 @@ def all_reduce(
     stages=DEFAULT_STAGES,
     lane_rows: int = ALL_REDUCE_LANE_ROWS,
     collective_id: int = ALL_REDUCE_COLLECTIVE_ID,
-) -> jax.Array:
+    epilogue: Epilogue | None = None,
+    name: str | None = None,
+):
     """The sum of this rank's x ([r, h]) over the 32 ranks of the mesh axis,
     on every rank. Call inside shard_map over that axis; row: this rank's
     int32 row of `layout(coords, stages)`. x must pass `all_reduce_fits`.
     The rows run in interleaved pipelines of `lane_rows` rows, a multiple of
-    16 (bf16 row tiles); one when r does not split into them."""
+    16 (bf16 row tiles); one when r does not split into them. With an
+    `epilogue`, returns its outputs (`Epilogue`)."""
     width = x.shape[1] // NUM_DEVICES
     _, _, slots = _scatter_slots(stages, width)
     r = x.shape[0]
     ok = lane_rows > 0 and lane_rows % 16 == 0 and r % lane_rows == 0
     lanes = r // lane_rows if ok else 1
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    in_specs, operands = [vmem], (x,)
+    out_shape, out_specs = jax.ShapeDtypeStruct(x.shape, x.dtype), vmem
+    scratch = [pltpu.VMEM((x.shape[0], slots), x.dtype)] + [
+        _semaphores(stages, lanes)
+    ] * 4
+    vmem_limit = _VMEM_LIMIT_BYTES
+    if epilogue is not None:
+        if epilogue.out_shapes[epilogue.sum_into] != out_shape:
+            raise ValueError("an Epilogue sums into an output of the partial's shape")
+        in_specs += list(epilogue.in_specs)
+        operands += tuple(epilogue.operands)
+        out_shape, out_specs = tuple(epilogue.out_shapes), tuple(epilogue.out_specs)
+        scratch += list(epilogue.scratch_shapes)
+        vmem_limit = epilogue.vmem_limit_bytes
     return pl.pallas_call(
         functools.partial(
-            _all_reduce_kernel, width=width, stages=tuple(stages), lanes=lanes
+            _all_reduce_kernel,
+            width=width,
+            stages=tuple(stages),
+            lanes=lanes,
+            epilogue=epilogue,
         ),
-        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[vmem],
-            out_specs=vmem,
-            scratch_shapes=[pltpu.VMEM((x.shape[0], slots), x.dtype)]
-            + [_semaphores(stages, lanes)] * 4,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=collective_id,
             skip_device_barrier=True,
-            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+            vmem_limit_bytes=vmem_limit,
         ),
-        name=f"staged_all_reduce-r_{x.shape[0]}-h_{x.shape[1]}",
-    )(row, x)
+        name=name or f"staged_all_reduce-r_{x.shape[0]}-h_{x.shape[1]}",
+    )(row, *operands)
