@@ -267,7 +267,7 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
 
 ### Standalone (`"method": "gaad"`)
 
-When no neural or lookup drafter is configured, set `"method": "gaad"` in `--speculative-config` together with `--additional-config '{"gaad": {}}'` so the scheduler fills up to `num_speculative_tokens` slots from the grammar alone:
+When no neural or lookup drafter is configured, set `"method": "gaad"` in `--speculative-config` together with `--additional-config '{"gaad": {}}'` so the scheduler fills up to `num_speculative_tokens` slots from the grammar alone. For example:
 
 ```bash
 vllm serve Qwen/Qwen3-8B \

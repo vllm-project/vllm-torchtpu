@@ -305,14 +305,12 @@ class SpeculativeDecodingManager:
 
     def _build_draft_flags_tensor(
         self, flat_flags: np.ndarray, padded_logits_length: int
-    ) -> torch.Tensor | None:
-        """Lays out each draft's flag like the drafts; None without GaaD.
+    ) -> torch.Tensor:
+        """Lays out each draft's flag like the drafts and stages H2D upload.
 
         With GaaD every verify step passes flags, a request without them
         having only MODEL drafts, so the rejection samplers keep one graph.
         """
-        if not gaad.is_enabled(self.runner.vllm_config):
-            return None
         padded_draft_flags = np.zeros(padded_logits_length, dtype=np.int32)
         padded_draft_flags[: flat_flags.shape[0]] = flat_flags
         return stage_h2d_upload(self.runner, torch.from_numpy(padded_draft_flags))
