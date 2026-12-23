@@ -276,3 +276,123 @@ def test_chunked_sliding_window_decode_matches_reference(kv_dtype):
     chunked = run(K.ragged_paged_attention, d_block_sizes=(1, bkv_sz, 1, bkv_csz))
     np.testing.assert_allclose(chunked, one_chunk, atol=1e-2)
     np.testing.assert_allclose(chunked, ref, atol=ref_atol)
+
+
+_WINDOW, _PAGE_SIZE, _PAGES_PER_SEQ, _CSZ = 1024, 16, 512, 512
+# (q_len, kv_len) per request. The KV before the window of a request's first
+# query starts at kv_len - q_len - window + 1: 3072 and 3111 put that exactly
+# on the 2048-token fetch block boundary (the whole first fetch block is
+# skipped), 900 and 37 are inside the window, and the rest skip part of a
+# fetch block.
+_SW_DECODE = ((1, 3072), (1, 5000), (1, 8000), (1, 900), (1, 2049), (1, 37))
+# Several 64-token query blocks per request, each starting at a later chunk.
+# For 4900 and 6700 the window of the last query starts a chunk later than
+# that of the first query, so skipping pages by the last query would drop KV
+# the first query block reads.
+_SW_MIXED = (
+    (300, 4900),
+    (40, 3111),
+    (64, 1500),
+    (17, 900),
+    (128, 8000),
+    (200, 6700),
+    (100, 2200),
+)
+
+
+def _sliding_window_run(seqs, case, block_sizes, kv_dtype, *, nan_before_window):
+    rng = np.random.default_rng(2)
+    num_kv_heads, num_q_heads, head_dim = 2, 8, 128
+    num_seqs = len(seqs)
+    max_num_seqs = num_seqs + 2  # with padding rows
+    num_tokens = sum(q for q, _ in seqs) + 5  # with padding tokens
+    num_pages = max_num_seqs * _PAGES_PER_SEQ + 3
+    pages = rng.permutation(num_pages)[: max_num_seqs * _PAGES_PER_SEQ]
+
+    def r(*shape):
+        return (rng.standard_normal(shape) * 0.5).astype(np.float32)
+
+    cache_shape = K.get_kv_cache_shape(
+        num_pages, _PAGE_SIZE, num_kv_heads, head_dim, kv_dtype
+    )
+    cache = np.array(
+        K.merge_kv(
+            jnp.asarray(r(num_pages * _PAGE_SIZE, num_kv_heads, head_dim), kv_dtype),
+            jnp.asarray(r(num_pages * _PAGE_SIZE, num_kv_heads, head_dim), kv_dtype),
+        ).astype(jnp.float32)
+    ).reshape(cache_shape)
+    if nan_before_window:
+        # The kernel never reads the compute chunks before the window of a
+        # request's first query: fill them with NaN, so reading one shows up.
+        for i, (q_len, kv_len) in enumerate(seqs):
+            unread = max(kv_len - q_len - _WINDOW + 1, 0) // _CSZ * _CSZ
+            for p in range(unread // _PAGE_SIZE):
+                cache[pages[i * _PAGES_PER_SEQ + p]] = np.nan
+    query = r(num_tokens, num_q_heads, head_dim)
+    keys = r(num_tokens, num_kv_heads, head_dim)
+    values = r(num_tokens, num_kv_heads, head_dim)
+    kv_lens = [kv for _, kv in seqs] + [0] * (max_num_seqs - num_seqs)
+    cu_q_lens = np.cumsum([0] + [q for q, _ in seqs]).tolist()
+    cu_q_lens += [cu_q_lens[-1]] * (max_num_seqs + 1 - len(cu_q_lens))
+    distribution = [num_seqs] * 3 if case == "decode" else [0, 0, num_seqs]
+
+    kwargs = {}
+    if block_sizes is None:
+        fn = K.ref_ragged_paged_attention
+    else:
+        fn = K.ragged_paged_attention
+        _, bkv_sz, _, bkv_csz = block_sizes
+        kwargs = dict(
+            d_block_sizes=(1, bkv_sz, 1, bkv_csz),
+            m_block_sizes=block_sizes,
+        )
+    out, _ = fn(
+        jnp.asarray(query, jnp.bfloat16),
+        jnp.asarray(keys, kv_dtype),
+        jnp.asarray(values, kv_dtype),
+        jnp.asarray(cache, kv_dtype),
+        jnp.asarray(kv_lens, jnp.int32),
+        jnp.asarray(pages, jnp.int32),
+        jnp.asarray(cu_q_lens, jnp.int32),
+        jnp.asarray(distribution, jnp.int32),
+        sm_scale=head_dim**-0.5,
+        sliding_window=_WINDOW,
+        **kwargs,
+    )
+    return np.asarray(out.astype(jnp.float32))[: sum(q for q, _ in seqs)]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("kv_dtype", KV_DTYPES)
+@pytest.mark.parametrize("bkv_sz", [2048, 8192])
+@pytest.mark.parametrize("case", ["decode", "mixed"])
+def test_sliding_window_skips_only_unread_kv(case, bkv_sz, kv_dtype):
+    """Sliding-window attention with several compute chunks per fetch block,
+    for decode and for multi-token rows in several query blocks, with one or
+    several fetch blocks per request. The KV before the window of each
+    request's first query is NaN: chunked output must equal the output on a
+    clean cache bit for bit (no skipped page is read), and match the
+    one-chunk kernel and the reference."""
+    _require_tpu()
+    seqs = _SW_DECODE if case == "decode" else _SW_MIXED
+    bq_sz = 1 if case == "decode" else 64
+    bq_csz = 1 if case == "decode" else 32
+    chunked_sizes = (bq_sz, bkv_sz, bq_csz, _CSZ)
+    one_chunk_sizes = (bq_sz, bkv_sz, bq_csz, bkv_sz)
+
+    def run(block_sizes, nan_before_window=False):
+        return _sliding_window_run(
+            seqs, case, block_sizes, kv_dtype, nan_before_window=nan_before_window
+        )
+
+    ref = run(None)
+    one_chunk = run(one_chunk_sizes)
+    chunked = run(chunked_sizes)
+    chunked_nan = run(chunked_sizes, nan_before_window=True)
+    assert np.isfinite(chunked_nan).all()
+    np.testing.assert_array_equal(chunked_nan, chunked)
+    np.testing.assert_allclose(chunked, one_chunk, atol=1e-2)
+    # The reference casts q and the softmax weights to the KV dtype; over the
+    # ~870k MIXED outputs a few fp8 elements land just past 6e-2.
+    ref_atol = 1e-1 if kv_dtype == jnp.float8_e4m3fn else 2e-2
+    np.testing.assert_allclose(chunked, ref, atol=ref_atol)
