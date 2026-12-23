@@ -1326,8 +1326,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL": env_bool(
         "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL", default=True
     ),
-    # MOE_FUSED_EP_KERNEL_IMPL=push: a step of at most 64 tokens a shard combines
-    # its arrivals with the one-pass decode kernel instead of XLA's epilogue.
+    # MOE_FUSED_EP_KERNEL_IMPL=push: a step of at most 128 tokens a shard (a
+    # multiple of 16) combines its arrivals, and adds the folded shared
+    # expert, in the one-pass decode kernel instead of XLA's epilogue.
     "MOE_FUSED_EP_PUSH_DECODE_COMBINE": env_bool(
         "MOE_FUSED_EP_PUSH_DECODE_COMBINE", default=True
     ),

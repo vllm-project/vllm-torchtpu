@@ -181,7 +181,9 @@ def _combine_arrivals_fs(
 
     `fold` = (keep [t_local] bool, addend [t_local, hidden], scale) returns
     kernel.fold_scaled_add(combined zeroed where not keep, addend, scale)
-    instead, inside the fs kernel where it applies."""
+    instead, inside the fs and decode kernels where they apply (the decode
+    kernel rounds it once in f32, as XLA's fusion of `_fold` does; the fs
+    kernel rounds each op)."""
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
     mirror_sublanes, tile_m = arrival_scales.shape
@@ -189,17 +191,20 @@ def _combine_arrivals_fs(
     # Neither position is ever negative.
     rows = jnp.minimum(pos, recv_rows - 1)
     scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
-    if decode and decode_combine_applies(t_local):
+    if decode and decode_combine_applies(t_local, tile_m):
         combine = build_combine_decode_kernel(
             t_local=t_local,
             topk=topk,
+            mirror_sublanes=mirror_sublanes,
             mirror_lanes=tile_m,
+            arrival_rows=recv_rows,
             lane_blocks=lane_blocks,
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
+            out_scale=None if fold is None else fold[2],
         )
-        combined = combine(arrivals, arrival_scales, scl, topk_weights, rows)
-        return combined if fold is None else _fold(combined, *fold)
+        operands = (arrivals, arrival_scales, scl, topk_weights, rows)
+        return combine(*operands, *(() if fold is None else fold[:2]))
     # v2's step rule keeps its COMBINE_MIN_TOKENS floor; the fs kernel tiles
     # by its own chunk.
     if combine_step_tokens(t_local) and fs_combine_chunk(t_local, topk):
@@ -382,8 +387,8 @@ def fused_ep_moe_push(
     larger step's per-pair tables (plan_kernel.build_pair_rows) and its local
     sort (plan_kernel.build_local_ranks, the exchange kernel copying rows by
     its row map) in two kernels instead of ~60 XLA ops and an argsort, and
-    `decode_combine` combines a step of at most kernel.COMBINE_TOKENS tokens a
-    shard with the one-pass decode kernel instead of v2's XLA epilogue (on by
+    `decode_combine` combines a step of at most kernel.DECODE_COMBINE_MAX_TOKENS
+    tokens a shard with the one-pass decode kernel instead of v2's XLA epilogue (on by
     default here, unlike the others: it was the only combine at those
     sizes before the knob existed). The caller
     (layers/adapter/fused_moe_ep.py) reads all of them from envs.
