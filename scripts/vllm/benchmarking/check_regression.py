@@ -640,7 +640,25 @@ def calibrate_eval(
     """
     collected: dict[str, dict[str, list[float]]] = {}
     for d in results_dirs:
-        run = load_eval_results(d)
+        raw_run = _load_raw_eval_results(d)
+        for task, metrics in raw_run.items():
+            if task_filter is not None and task not in task_filter:
+                continue
+            if not isinstance(metrics, dict):
+                continue
+            for k in ACC_KEYS:
+                raw_val = metrics.get(k)
+                if isinstance(raw_val, float) and not math.isfinite(raw_val):
+                    raise ValueError(
+                        f"non-finite accuracy metric: {task} {k} is not finite"
+                    )
+                err_k = stderr_key(k)
+                raw_err = metrics.get(err_k)
+                if isinstance(raw_err, float) and not math.isfinite(raw_err):
+                    raise ValueError(
+                        f"non-finite accuracy stderr: {task} {err_k} is not finite"
+                    )
+        run = _filter_eval_results(raw_run)
         selected = False
         for task, metrics in run.items():
             if task_filter is not None and task not in task_filter:
