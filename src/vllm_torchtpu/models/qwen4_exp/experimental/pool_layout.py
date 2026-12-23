@@ -35,6 +35,9 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from vllm_torchtpu.core.prefix_cache_policy import (
+    maybe_demote_stale_checkpoint_mamba_spec,
+)
 from vllm_torchtpu.gdn_pool_layout import derive_pooled_gdn_state_layout
 
 from . import plan
@@ -344,6 +347,9 @@ def pooled_cache_specs(cfg):
                 # prompt's last block boundary from inside the step, so the
                 # scheduler need not split the tail off (mamba_tail_fold.py).
                 pooled[name] = with_prefill_checkpoint(pooled[name])
+            pooled[name] = maybe_demote_stale_checkpoint_mamba_spec(
+                pooled[name], cfg
+            )
         else:
             assert isinstance(spec, AttentionSpec)
             if name.endswith(".compressed_k"):
