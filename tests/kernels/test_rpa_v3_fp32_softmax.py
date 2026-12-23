@@ -331,7 +331,9 @@ def test_rpa_kernel_plumbing_fp32_scratch_dtypes(
     ],
 )
 @pytest.mark.parametrize("out_dtype", [None, jnp.float32])
-@pytest.mark.parametrize("soft_cap", [None, 30.0])
+# Raw logits have std ~0.25 (max ~1.0); soft_cap=0.25 saturates tanh so both
+# dropped soft_cap and mis-folded _LOG2E before tanh fail the accuracy bounds.
+@pytest.mark.parametrize("soft_cap", [None, 0.25])
 def test_tpu_rpa_v3_multi_tile_fp32_softmax_accuracy(
     case_name: str,
     q_len: int,
