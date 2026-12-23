@@ -196,6 +196,25 @@ class FusedQkvTest(parameterized.TestCase):
             strict_reference(model.config, *args, kv_layout=kv_layout),
         )
 
+    @parameterized.named_parameters(
+        *((f"_{layout.symbol}", layout) for layout in KV_LAYOUTS)
+    )
+    def test_kernel_matches_reference_kv_scales(
+        self, kv_layout: rpa_configs.KVLayout
+    ) -> None:
+        """Distinct non-unit k_scale and v_scale match reference in both layouts."""
+        model = models.QWEN3_5_TP8
+        model = dataclasses.replace(
+            model,
+            config=dataclasses.replace(model.config, k_scale=0.5, v_scale=2.0),
+        )
+        args = models.make_exact_inputs(model, 128)
+        self.assert_exact(
+            f"{model.name} k_scale=0.5 v_scale=2.0 {kv_layout}",
+            run_kernel(model, *args, kv_layout=kv_layout),
+            strict_reference(model.config, *args, kv_layout=kv_layout),
+        )
+
     @parameterized.named_parameters(*((f"_{m.name}", m.name) for m in models.MODELS))
     def test_kernel_matches_reference_bf16_rope(self, name: str) -> None:
         """With rope_precision=bf16, the kernel still computes Numerics.KERNEL."""

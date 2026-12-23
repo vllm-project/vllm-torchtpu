@@ -119,7 +119,7 @@ def fused_qkv(
       gate: q_proj also outputs a per-head output gate (Qwen3.5).
       v_from_k: no v_proj; v is the raw k projection (Gemma 4 full attention).
       input_norm: the decoder input norm, a model_config.Norm value ("none",
-        "rms", "rms_one_plus_w" or "rms_noscale").
+        "rms", "rms_one_plus_w", or "rms_noscale" for bf16 weights only).
       q_norm: per-head q norm, as input_norm.
       k_norm: per-head k norm, as input_norm.
       v_norm: per-head v norm, as input_norm.

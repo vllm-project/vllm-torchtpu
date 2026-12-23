@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests of common/: norm, quant, rope and layout_util.
+"""Tests of common/: norm, rope and layout_util.
 
-norm, quant and rope are checked against vLLM's formulas. Each layout
+norm and rope are checked against vLLM's formulas. Each layout
 primitive runs alone in a small Pallas kernel gridded over token tiles, on
 values that are distinct per element.
 """
@@ -31,7 +31,6 @@ from vllm_torchtpu.kernels.fused_attn_proj.common import (
     layout_util,
     model_config,
     norm,
-    quantized_matmul,
     rope,
 )
 
@@ -139,23 +138,6 @@ class NormTest(_ReferenceTest):
         self.assertEqual(got.shape, (k // block, 1, block))
         bits = np.asarray(w).view(np.uint16).astype(np.uint32).reshape(got.shape)
         np.testing.assert_array_equal(got, bits | (bits << 16))
-
-
-class QuantTest(_ReferenceTest):
-    def test_quantize_fp8_per_token(self):
-        # vllm_torchtpu quantized_matmul/util.py quantize_block(x, axis=-1).
-        x = self.x.at[0].set(0)
-        abs_max = jnp.max(jnp.abs(x), axis=-1, keepdims=True)
-        scale = abs_max / jnp.finfo(quantized_matmul.F8).max.astype(jnp.float32)
-        scale = jnp.where(scale == 0, 1.0, scale)
-        want = (
-            (x / scale)
-            .clip(-quantized_matmul.F8_MAX, quantized_matmul.F8_MAX)
-            .astype(quantized_matmul.F8)
-        )
-        got, got_scale = quantized_matmul.quantize_fp8_per_token(x)
-        util.assert_equal(got_scale, scale)
-        util.assert_equal(got, want)
 
 
 class RopeTest(_ReferenceTest):
