@@ -239,7 +239,9 @@ class _Flat:
     chunks (FLAT_CHUNK per chunk, `ahead` steps ahead). Each chunk is the per-item body's dot and lane maxima, so
     the live pages' scores are its bits; a page slot past a chunk's live pages copies a distinct filler page (its
     maxima land in columns past the request's pages, never read), and the last step's slots past the last chunk
-    repeat that chunk (the same values to the same place)."""
+    repeat that chunk (the same values to the same place). Columns of chunks past a request's last live chunk keep
+    whatever the output held (the per-item body writes zeros there): a reader must mask past-the-end columns NaN-safely,
+    as the candidates' `where(visible, s, -inf)` does."""
 
     def __init__(self, work_s, tile_info_s, seq_pages_s, nwork_s, q_v, index_cache_hbm, table_hbm, out_ref,
                  buf, sems, table_ref, table_sem, pend_ref, walk_ref, *, block_q, group):

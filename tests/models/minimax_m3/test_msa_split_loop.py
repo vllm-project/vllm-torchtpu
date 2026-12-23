@@ -170,3 +170,15 @@ def test_flat_walk_matches_loop_bitwise(c32_env, monkeypatch, T, pages, chunks):
         np.testing.assert_array_equal(got[rows, :pages_r], want[rows, :pages_r])
         live += rows.size * pages_r
     assert live > 0
+
+
+def test_ws_idx_flat_spec():
+    """MKB_WS_IDX_FLAT parsing (ws_period.idx_flat_chunks): off, every bucket, per-bucket lists with K overrides."""
+    from vllm_torchtpu.kernels.experimental.mkb import ws_period
+
+    f = ws_period.idx_flat_chunks
+    assert f("", 64, 256) == 0 and f("0", 64, 256) == 0
+    assert f("1", 64, 256) == 8 and f("1", 32, 128) == 4
+    assert f("32+48:6", 48, 128) == 6 and f("32+48:6", 32, 128) == 4 and f("32+48:6", 64, 256) == 0
+    with pytest.raises(ValueError):
+        f("64:1", 64, 256)

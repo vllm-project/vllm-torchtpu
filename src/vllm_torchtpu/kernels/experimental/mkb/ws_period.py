@@ -155,6 +155,8 @@ def idx_flat_chunks(spec, t, group) -> int:
     for item in filter(None, spec.split("+")):
         bucket, _, k = item.partition(":")
         if int(bucket) == int(t):
+            if k and int(k) < 2:
+                raise ValueError(f"MKB_WS_IDX_FLAT={spec!r}: K (chunks per loop step) must be >= 2, got {item!r}")
             return int(k) if k else group // indexer_loop.FLAT_CHUNK
     return 0
 
