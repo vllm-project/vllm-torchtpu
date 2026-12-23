@@ -381,6 +381,7 @@ class TestPackedStage3WorkerLifecycle:
         worker._raiden_work_unit = "unit-0"
         worker._raiden_controller_address = "10.0.0.1:47700"
         fake_facade = MagicMock()
+        fake_facade.get_request_block_status = None
         worker._raiden_controller_facade = fake_facade
         worker._raiden_transfer_engine = MagicMock()
         worker._raiden_transfer_engine.poll_stats.return_value = ([], [], [])
@@ -1129,6 +1130,7 @@ class TestStage3SlicedProducerLifecycle:
         worker._raiden_work_unit = "unit-0"
         worker._raiden_controller_address = "10.0.0.1:47700"
         fake_facade = MagicMock()
+        fake_facade.get_request_block_status = None
         worker._raiden_controller_facade = fake_facade
         worker._raiden_transfer_engine = MagicMock()
         worker._raiden_transfer_engine.poll_stats.return_value = ([], [], [])
@@ -1254,6 +1256,7 @@ class TestStage3SlicedProducerLifecycle:
         worker._raiden_work_unit = "unit-0"
         worker._raiden_controller_address = "10.0.0.1:47700"
         fake_facade = MagicMock()
+        fake_facade.get_request_block_status = None
         cancelled: list[tuple[str, int]] = []
         fake_facade.cancel_request_blocks_if_unclaimed.side_effect = (
             lambda req_id, uuid: cancelled.append((req_id, uuid)) or True
@@ -1299,6 +1302,401 @@ class TestStage3SlicedProducerLifecycle:
         results = worker.take_pd_send_results()
         assert results is not None
         assert results.outcomes == {"req1": tc.RaidenSendOutcome.UNCLAIMED_TIMEOUT}
+
+    @staticmethod
+    def _make_producer_with_status_probe(
+        monkeypatch, *, packed_rows: int, slice_pages: int
+    ):
+        TestPackedStage3WorkerLifecycle._configure_packed_env(monkeypatch)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_world_size", lambda: 8)
+        worker = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(is_producer=True, packed_staging_rows=packed_rows)
+        )
+        worker._pd_send_results = tc.RaidenSendResults()
+        worker.tp_rank = 0
+        worker.tp_size = 8
+        row_bytes = 4096 * 16
+        worker._stage3_row_geometry = {TAG_MM3_PACKED: (row_bytes, row_bytes)}
+        worker._raiden_work_unit = "unit-0"
+        worker._raiden_controller_address = "10.0.0.1:47700"
+        statuses: dict[tuple[str, int], int] = {}
+        probe_calls: list[list[tuple[str, int]]] = []
+        registered_ids: list[str] = []
+
+        class _Facade:
+            def register_request_blocks(self, **kwargs):
+                registered_ids.append(kwargs["req_id"])
+
+            def complete_request_blocks(self, **kwargs):
+                return None
+
+            def cancel_request_blocks_if_unclaimed(self, **kwargs):
+                return True
+
+            def get_request_block_status(self, keys):
+                key_list = list(keys)
+                probe_calls.append(key_list)
+                return [statuses.get(k, 2) for k in key_list]
+
+        facade = _Facade()
+        worker._raiden_controller_facade = facade
+        engine = MagicMock()
+        engine.poll_stats.return_value = ([], [], [])
+        worker._raiden_transfer_engine = engine
+        packed_blocks: list[list[int]] = []
+        fake_staging = MagicMock()
+        fake_staging.pack.side_effect = lambda blocks, rows: packed_blocks.append(
+            list(blocks)
+        )
+        packed = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=fake_staging,
+            rows=StagingRows(packed_rows),
+            slice_pages=slice_pages,
+        )
+        monkeypatch.setattr(packed, "sync_staging", lambda: None)
+        worker._stage3_packed = packed
+        return (
+            worker,
+            engine,
+            facade,
+            packed,
+            statuses,
+            probe_calls,
+            packed_blocks,
+            registered_ids,
+        )
+
+    def test_sibling_terminal_triggers_immediate_cancel_probe_and_row_reclaim(
+        self, monkeypatch
+    ):
+        (
+            worker,
+            engine,
+            _facade,
+            packed,
+            statuses,
+            probe_calls,
+            _packed_blocks,
+            registered_ids,
+        ) = self._make_producer_with_status_probe(
+            monkeypatch, packed_rows=6, slice_pages=2
+        )
+        fake_clock = {"t": 1000.0}
+        monkeypatch.setattr(tc.time, "time", lambda: fake_clock["t"])
+        monkeypatch.setattr(tc.dist_utils, "get_stage3_status_probe_s", lambda: 3600.0)
+
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["reqA"] = SendMeta(
+            uuid=100,
+            local_block_ids=[10, 11, 12, 13, 14, 15],
+            num_tokens=3072,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta)
+        assert registered_ids == ["reqA", "reqA#s1", "reqA#s2"]
+        assert packed.rows.num_free == 0
+
+        # Poll 1: no slice done -> long 3600s grace suppresses probing.
+        assert worker.get_finished() == (set(), set())
+        assert probe_calls == []
+
+        # Poll 2 (+1ms): tail reqA completes natively; reqA#s1 cancelled (4),
+        # reqA#s2 still active (2). Both siblings probed in one batch RPC.
+        fake_clock["t"] += 0.001
+        statuses[("reqA#s1", 101)] = 4
+        statuses[("reqA#s2", 102)] = 2
+        engine.poll_stats.return_value = (["reqA"], [], [])
+        assert worker.get_finished() == (set(), set())
+        assert probe_calls == [[("reqA#s1", 101), ("reqA#s2", 102)]]
+        assert "reqA" not in packed.send_rows
+        assert "reqA#s1" not in packed.send_rows
+        assert "reqA#s2" in packed.send_rows
+        assert packed.rows.num_free == 4
+
+        # Poll 3 (+10ms < 50ms fast interval): reqA#s2 is NOT re-probed.
+        fake_clock["t"] += 0.01
+        engine.poll_stats.return_value = ([], [], [])
+        assert worker.get_finished() == (set(), set())
+        assert len(probe_calls) == 1
+
+        # Poll 4 (+60ms >= 50ms): reqA#s2 re-probed and cancelled -> base finishes.
+        fake_clock["t"] += 0.06
+        statuses[("reqA#s2", 102)] = 4
+        done_sending, done_recving = worker.get_finished()
+        assert done_sending == {"reqA"}
+        assert done_recving == set()
+        assert len(probe_calls) == 2
+        assert probe_calls[1] == [("reqA#s2", 102)]
+        assert packed.rows.num_free == 6
+        assert not worker._stage3_send_slices
+        assert not worker._stage3_sibling_fast_probed
+        assert not worker._stage3_status_probe_at
+        results = worker.take_pd_send_results()
+        assert results is not None
+        assert results.outcomes == {"reqA": tc.RaidenSendOutcome.SUCCESS}
+
+    def test_backpressure_caps_status_probe_interval_even_after_long_grace_armed(
+        self, monkeypatch
+    ):
+        (
+            worker,
+            _engine,
+            _facade,
+            packed,
+            statuses,
+            probe_calls,
+            _packed_blocks,
+            registered_ids,
+        ) = self._make_producer_with_status_probe(
+            monkeypatch, packed_rows=4, slice_pages=0
+        )
+        fake_clock = {"t": 2000.0}
+        monkeypatch.setattr(tc.time, "time", lambda: fake_clock["t"])
+        monkeypatch.setattr(tc.dist_utils, "get_stage3_status_probe_s", lambda: 3600.0)
+
+        meta1 = TPUConnectorMetadata()
+        meta1.reqs_to_send["req1"] = SendMeta(
+            uuid=201,
+            local_block_ids=[1, 2, 3, 4],
+            num_tokens=2048,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta1)
+        assert packed.rows.num_free == 0
+
+        # Poll 1 arms grace; Poll 2 at +0.10s without pending sends obeys 3600s.
+        assert worker.get_finished() == (set(), set())
+        fake_clock["t"] += 0.10
+        assert worker.get_finished() == (set(), set())
+        assert probe_calls == []
+
+        # Queue req2 -> backpressure activates; req1 aged 0.10s >= 0.05s,
+        # so Poll 3 probes req1, reclaims rows, and drains req2 on same poll.
+        statuses[("req1", 201)] = 4
+        meta2 = TPUConnectorMetadata()
+        meta2.reqs_to_send["req2"] = SendMeta(
+            uuid=202,
+            local_block_ids=[5, 6],
+            num_tokens=1024,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta2)
+        assert [r for r, _ in packed.pending_sends] == ["req2"]
+
+        done_sending, _ = worker.get_finished()
+        assert done_sending == {"req1"}
+        assert probe_calls == [[("req1", 201)]]
+        assert "req1" not in packed.send_rows
+        assert "req2" in packed.send_rows
+        assert registered_ids == ["req1", "req2"]
+        assert packed.rows.num_free == 2
+        results = worker.take_pd_send_results()
+        assert results is not None
+        assert results.outcomes == {"req1": tc.RaidenSendOutcome.UNCLAIMED_TIMEOUT}
+
+    def test_pending_send_prepack_cancel_elision_skips_pack_and_preserves_unknown(
+        self, monkeypatch
+    ):
+        (
+            worker,
+            engine,
+            _facade,
+            packed,
+            statuses,
+            probe_calls,
+            packed_blocks,
+            registered_ids,
+        ) = self._make_producer_with_status_probe(
+            monkeypatch, packed_rows=2, slice_pages=2
+        )
+        fake_clock = {"t": 3000.0}
+        monkeypatch.setattr(tc.time, "time", lambda: fake_clock["t"])
+        monkeypatch.setattr(tc.dist_utils, "get_stage3_status_probe_s", lambda: 3600.0)
+
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["reqS"] = SendMeta(
+            uuid=300,
+            local_block_ids=[10, 11, 12, 13, 14, 15],
+            num_tokens=3072,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta)
+        assert registered_ids == ["reqS"]
+        assert [r for r, _ in packed.pending_sends] == ["reqS#s1", "reqS#s2"]
+        assert packed_blocks == [[14, 15]]
+
+        # Consumer cancelled #s1 (4), while #s2 is unregistered UNKNOWN (1).
+        statuses[("reqS#s1", 301)] = 4
+        statuses[("reqS#s2", 302)] = 1
+        engine.poll_stats.return_value = (["reqS"], [], [])
+        done_sending, _ = worker.get_finished()
+        assert done_sending == set()
+        assert probe_calls == [[("reqS#s1", 301), ("reqS#s2", 302)]]
+        assert "reqS#s1" in worker._stage3_terminal_sends
+        assert registered_ids == ["reqS", "reqS#s2"]
+        assert packed_blocks == [[14, 15], [10, 11]]
+        assert not packed.pending_send_ids
+
+        # Complete #s2 natively -> base reqS finishes cleanly.
+        engine.poll_stats.return_value = (["reqS#s2"], [], [])
+        done_sending, _ = worker.get_finished()
+        assert done_sending == {"reqS"}
+        assert packed.rows.num_free == 2
+        assert not worker._stage3_send_slices
+        assert not worker._stage3_pending_probe_at
+        assert not worker._stage3_pending_sibling_fast_probed
+
+    def test_pending_send_single_batch_cancel_unblock_and_error_guards(
+        self, monkeypatch
+    ):
+        (
+            worker,
+            _engine,
+            facade,
+            packed,
+            statuses,
+            probe_calls,
+            packed_blocks,
+            registered_ids,
+        ) = self._make_producer_with_status_probe(
+            monkeypatch, packed_rows=4, slice_pages=2
+        )
+        fake_clock = {"t": 4000.0}
+        monkeypatch.setattr(tc.time, "time", lambda: fake_clock["t"])
+        monkeypatch.setattr(tc.dist_utils, "get_stage3_status_probe_s", lambda: 3600.0)
+
+        # blocker takes 2/4 rows; reqFull (4 pages -> 2 slices) + reqTail (2 pages)
+        # wait behind blocker. First test: sliced reqFull cancelled -> collapses
+        # in one combined batch RPC with blocker, zero extra packs, unblocks reqTail!
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["blocker"] = SendMeta(
+            uuid=400,
+            local_block_ids=[1, 2],
+            num_tokens=1024,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta)
+        meta2 = TPUConnectorMetadata()
+        meta2.reqs_to_send["blocker2"] = SendMeta(
+            uuid=401,
+            local_block_ids=[3, 4],
+            num_tokens=1024,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta2)
+        assert packed.rows.num_free == 0
+
+        meta_q = TPUConnectorMetadata()
+        meta_q.reqs_to_send["reqFull"] = SendMeta(
+            uuid=410,
+            local_block_ids=[20, 21, 22, 23],
+            num_tokens=2048,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta_q)
+        assert [r for r, _ in packed.pending_sends] == ["reqFull", "reqFull#s1"]
+        assert packed_blocks == [[1, 2], [3, 4]]
+
+        # Poll 1 arms grace for registered + pending sends.
+        statuses[("blocker", 400)] = 2
+        statuses[("blocker2", 401)] = 2
+        statuses[("reqFull", 410)] = 4
+        statuses[("reqFull#s1", 411)] = 4
+        assert worker.get_finished() == (set(), set())
+        assert probe_calls == []
+
+        # Poll 2 at +60ms probes BOTH registered + pending in ONE single batch RPC!
+        fake_clock["t"] += 0.06
+        done_sending, _ = worker.get_finished()
+        assert done_sending == {"reqFull"}
+        assert probe_calls == [
+            [
+                ("blocker", 400),
+                ("blocker2", 401),
+                ("reqFull", 410),
+                ("reqFull#s1", 411),
+            ]
+        ]
+        assert packed_blocks == [[1, 2], [3, 4]]
+        assert not packed.pending_send_ids
+        assert not worker._stage3_send_slices
+        assert {"reqFull", "reqFull#s1"} <= set(worker._stage3_terminal_sends)
+        results = worker.take_pd_send_results()
+        assert results is not None
+        assert results.outcomes == {"reqFull": tc.RaidenSendOutcome.UNCLAIMED_TIMEOUT}
+
+        # Replay of reqFull is idempotently ignored via tombstones.
+        replay = TPUConnectorMetadata()
+        replay.reqs_to_send["reqFull"] = meta_q.reqs_to_send["reqFull"]
+        worker._register_stage3_request_row_spans(replay)
+        assert not packed.pending_send_ids
+
+        # Unsliced head-of-line unblock: free 2 rows (leave 2 free), enqueue a
+        # 3-row unsliced send blocked behind 2 free rows + a 2-row send behind it.
+        worker._raiden_transfer_engine.poll_stats.return_value = (["blocker2"], [], [])
+        assert worker.get_finished() == ({"blocker2"}, set())
+        worker._raiden_transfer_engine.poll_stats.return_value = ([], [], [])
+        assert packed.rows.num_free == 2
+        packed.slice_pages = 0
+        meta_hol = TPUConnectorMetadata()
+        meta_hol.reqs_to_send["reqBig"] = SendMeta(
+            uuid=420,
+            local_block_ids=[30, 31, 32],
+            num_tokens=1536,
+            expiration_time=9e9,
+        )
+        meta_hol.reqs_to_send["reqSmall"] = SendMeta(
+            uuid=421,
+            local_block_ids=[40, 41],
+            num_tokens=1024,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta_hol)
+        assert [r for r, _ in packed.pending_sends] == ["reqBig", "reqSmall"]
+        # probe_s == 0 disables probing for both registered and pending sends.
+        monkeypatch.setattr(tc.dist_utils, "get_stage3_status_probe_s", lambda: 0.0)
+        fake_clock["t"] += 1.0
+        assert worker.get_finished() == (set(), set())
+        assert len(probe_calls) == 1
+
+        # Re-enable probe_s: cancel reqBig -> unblocks & packs reqSmall on same poll!
+        monkeypatch.setattr(tc.dist_utils, "get_stage3_status_probe_s", lambda: 3600.0)
+        statuses[("reqBig", 420)] = 4
+        statuses[("reqSmall", 421)] = 1
+        assert worker.get_finished() == (set(), set())
+        fake_clock["t"] += 0.06
+        done_sending, _ = worker.get_finished()
+        assert done_sending == {"reqBig"}
+        assert "reqSmall" in packed.send_rows
+        assert "reqBig" not in registered_ids
+        assert not packed.pending_send_ids
+        results = worker.take_pd_send_results()
+        assert results is not None
+        assert results.outcomes["reqBig"] == tc.RaidenSendOutcome.UNCLAIMED_TIMEOUT
+
+        # Single-RPC failure guard & wrong-length status response guard.
+        meta_err = TPUConnectorMetadata()
+        meta_err.reqs_to_send["reqErr"] = SendMeta(
+            uuid=430,
+            local_block_ids=[50, 51],
+            num_tokens=1024,
+            expiration_time=9e9,
+        )
+        worker._register_stage3_request_row_spans(meta_err)
+        assert worker.get_finished() == (set(), set())
+        failing_probe = MagicMock(side_effect=RuntimeError("rpc blip"))
+        monkeypatch.setattr(facade, "get_request_block_status", failing_probe)
+        fake_clock["t"] += 0.06
+        assert worker.get_finished() == (set(), set())
+        assert failing_probe.call_count == 1
+        assert [r for r, _ in packed.pending_sends] == ["reqErr"]
+
+        monkeypatch.setattr(facade, "get_request_block_status", lambda _keys: [])
+        fake_clock["t"] += 0.06
+        with pytest.raises(RuntimeError, match="statuses for"):
+            worker.get_finished()
 
 
 class TestStage3SlicedConsumerLifecycle:

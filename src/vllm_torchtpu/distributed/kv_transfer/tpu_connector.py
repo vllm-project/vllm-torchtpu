@@ -156,6 +156,9 @@ _STAGE3_REGISTRY_STATUS_CANCELLED = 4
 # Deferred-submit re-attempts ride cheap no-forward steps, which can cycle at
 # kHz while a load waits; rate-limit the controller RPCs per parked request.
 _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S = 0.05
+# Fast status probe cap when packed staging has queued sends waiting for rows
+# or a sibling slice of a multi-slice request already reached a terminal state.
+_STAGE3_FAST_STATUS_PROBE_S = 0.05
 _STAGE3_REGISTRATION_CANCELLED_ERROR = "Request block registration was cancelled"
 # Pool selection is vLLM policy expressed as request data: the connector names
 # the manifest tags to move and raiden resolves them against both peers'
@@ -3014,8 +3017,13 @@ class TPURaidenConnectorWorker:
         self._stage3_recv_slices: dict[str, set[str]] = {}
         self._stage3_recv_slice_to_base: dict[str, str] = {}
         self._stage3_recv_slice_outcomes: dict[str, dict[str, str]] = {}
-        # req_id -> next registry status probe time (Unix seconds).
-        self._stage3_status_probe_next: dict[str, float] = {}
+        # req_id -> timestamp (Unix seconds) when armed or last status-probed.
+        self._stage3_status_probe_at: dict[str, float] = {}
+        # Registered sibling slices already given an immediate post-sibling probe.
+        self._stage3_sibling_fast_probed: set[str] = set()
+        # Queued packed pending sends -> armed/last status-probed timestamp.
+        self._stage3_pending_probe_at: dict[str, float] = {}
+        self._stage3_pending_sibling_fast_probed: set[str] = set()
         # vLLM independently randomizes the internal request ID on the
         # prefill and decode engines. D5 and the controller/native transfer
         # use the producer ID, while every scheduler-facing lifecycle table
@@ -5164,7 +5172,8 @@ class TPURaidenConnectorWorker:
             if registration is None or registration.uuid != int(uuid):
                 continue
             del self._stage3_registered_sends[req_id]
-            self._stage3_status_probe_next.pop(req_id, None)
+            self._stage3_status_probe_at.pop(req_id, None)
+            self._stage3_sibling_fast_probed.discard(req_id)
             facade.release_request_blocks(req_id=req_id, uuid=int(uuid))
             logger.info(
                 "%s",
@@ -6816,9 +6825,21 @@ class TPURaidenConnectorWorker:
                 )
             self._stage3_send_outcomes[entry.slice_req_id] = "cancelled"
 
+    def _stage3_bases_with_terminal_sibling(self) -> set[str]:
+        bases = {
+            base_id
+            for base_id, outcomes in self._stage3_send_slice_outcomes.items()
+            if outcomes
+        }
+        for sid in self._stage3_send_outcomes:
+            base_id = self._stage3_send_slice_to_base.get(sid)
+            if base_id is not None:
+                bases.add(base_id)
+        return bases
+
     def _probe_stage3_registrations(self, facade: Any, now: float) -> None:
         """Observes consumer-side cancellations of this rank's unclaimed
-        request-block registrations.
+        request-block registrations and queued packed sends in one batch RPC.
 
         cancel_request_blocks_if_unclaimed retires only the source store's
         registry row and no native transfer terminal follows, so without this
@@ -6827,15 +6848,48 @@ class TPURaidenConnectorWorker:
         Registrations older than the probe interval and still without a
         terminal are batch-queried at most once per interval; a cancelled
         (or vanished) row is recorded as a cancelled terminal, exactly what
-        the TTL sweep records for its own cancellation."""
+        the TTL sweep records for its own cancellation.
+
+        When a sibling slice of a multi-slice request has already reached a
+        terminal state, remaining unclaimed sibling slices (registered or
+        queued in packed pending_sends) are probed on the same step because
+        the consumer cancels skipped prefix slices before pulling the tail
+        slice. Under packed staging backpressure, the probe interval is capped
+        to ``_STAGE3_FAST_STATUS_PROBE_S`` so cancelled sends do not pin
+        staging rows or waste HBM packs while newer sends wait. Queued pending
+        sends drop only on ``_STAGE3_REGISTRY_STATUS_CANCELLED`` because an
+        unregistered send legitimately reports ``UNKNOWN``."""
         probe_s = dist_utils.get_stage3_status_probe_s()
         probe = getattr(facade, "get_request_block_status", None)
         if probe_s <= 0 or probe is None:
             return
-        for req_id in list(self._stage3_status_probe_next):
+        for req_id in list(self._stage3_status_probe_at):
             if req_id not in self._stage3_registered_sends:
-                del self._stage3_status_probe_next[req_id]
-        due: list[str] = []
+                del self._stage3_status_probe_at[req_id]
+        if self._stage3_sibling_fast_probed:
+            self._stage3_sibling_fast_probed.intersection_update(
+                self._stage3_registered_sends
+            )
+        packed = self._stage3_packed
+        has_backpressure = packed is not None and packed.has_pending_sends
+        if has_backpressure:
+            assert packed is not None
+            pending_ids = packed.pending_send_ids
+            for req_id in list(self._stage3_pending_probe_at):
+                if req_id not in pending_ids:
+                    del self._stage3_pending_probe_at[req_id]
+            if self._stage3_pending_sibling_fast_probed:
+                self._stage3_pending_sibling_fast_probed.intersection_update(
+                    pending_ids
+                )
+        else:
+            self._stage3_pending_probe_at.clear()
+            self._stage3_pending_sibling_fast_probed.clear()
+
+        bases_with_terminal_sibling = self._stage3_bases_with_terminal_sibling()
+        fast_probe_s = min(probe_s, _STAGE3_FAST_STATUS_PROBE_S)
+
+        reg_due: list[str] = []
         for req_id in self._stage3_registered_sends:
             if (
                 req_id in self._stage3_terminal_cleanup
@@ -6843,20 +6897,57 @@ class TPURaidenConnectorWorker:
                 or self._stage3_registered_sends[req_id].finish_pending
             ):
                 continue
-            next_probe = self._stage3_status_probe_next.get(req_id)
-            if next_probe is None:
+            base_id = self._stage3_send_slice_to_base.get(req_id)
+            sibling_terminal = (
+                base_id is not None and base_id in bases_with_terminal_sibling
+            )
+            if sibling_terminal and req_id not in self._stage3_sibling_fast_probed:
+                self._stage3_sibling_fast_probed.add(req_id)
+                reg_due.append(req_id)
+                continue
+            effective_probe_s = (
+                fast_probe_s if (sibling_terminal or has_backpressure) else probe_s
+            )
+            last_at = self._stage3_status_probe_at.get(req_id)
+            if last_at is None:
                 # Grace period: a healthy registration is claimed and
                 # completes natively well within one interval.
-                self._stage3_status_probe_next[req_id] = now + probe_s
-            elif next_probe <= now:
-                due.append(req_id)
-        if not due:
+                self._stage3_status_probe_at[req_id] = now
+            elif now - last_at >= effective_probe_s:
+                reg_due.append(req_id)
+
+        pending_due: list[tuple[str, Any]] = []
+        if has_backpressure:
+            assert packed is not None
+            for req_id, req_meta in packed.pending_sends:
+                base_id = self._stage3_send_slice_to_base.get(req_id)
+                sibling_terminal = (
+                    base_id is not None and base_id in bases_with_terminal_sibling
+                )
+                if (
+                    sibling_terminal
+                    and req_id not in self._stage3_pending_sibling_fast_probed
+                ):
+                    self._stage3_pending_sibling_fast_probed.add(req_id)
+                    pending_due.append((req_id, req_meta))
+                    continue
+                last_at = self._stage3_pending_probe_at.get(req_id)
+                if last_at is None:
+                    self._stage3_pending_probe_at[req_id] = now
+                elif now - last_at >= fast_probe_s:
+                    pending_due.append((req_id, req_meta))
+
+        if not reg_due and not pending_due:
             return
-        for req_id in due:
-            self._stage3_status_probe_next[req_id] = now + probe_s
+        for req_id in reg_due:
+            self._stage3_status_probe_at[req_id] = now
+        for req_id, _ in pending_due:
+            self._stage3_pending_probe_at[req_id] = now
+
         keys = [
-            (req_id, int(self._stage3_registered_sends[req_id].uuid)) for req_id in due
-        ]
+            (req_id, int(self._stage3_registered_sends[req_id].uuid))
+            for req_id in reg_due
+        ] + [(req_id, int(req_meta.uuid)) for req_id, req_meta in pending_due]
         try:
             statuses = [int(status) for status in probe(keys)]
         except Exception as exc:  # pylint: disable=broad-except
@@ -6872,7 +6963,9 @@ class TPURaidenConnectorWorker:
                 "Stage-3 registry status probe returned "
                 f"{len(statuses)} statuses for {len(keys)} keys"
             )
-        for req_id, status in zip(due, statuses):
+        reg_count = len(reg_due)
+        transfer_rank = self._local_raiden_transfer_rank()
+        for req_id, status in zip(reg_due, statuses[:reg_count]):
             if status not in (
                 _STAGE3_REGISTRY_STATUS_CANCELLED,
                 _STAGE3_REGISTRY_STATUS_UNKNOWN,
@@ -6887,7 +6980,44 @@ class TPURaidenConnectorWorker:
                         "req_id": req_id,
                         "uuid": int(self._stage3_registered_sends[req_id].uuid),
                         "registry_status": status,
-                        "transfer_rank": self._local_raiden_transfer_rank(),
+                        "transfer_rank": transfer_rank,
+                    },
+                    sort_keys=True,
+                ),
+            )
+        if not pending_due:
+            return
+        assert packed is not None
+        cancelled = [
+            (req_id, req_meta)
+            for (req_id, req_meta), status in zip(pending_due, statuses[reg_count:])
+            if status == _STAGE3_REGISTRY_STATUS_CANCELLED
+        ]
+        if not cancelled:
+            return
+        packed.cancel_pending_send_slices([req_id for req_id, _ in cancelled])
+        tombstone_deadline = now + float(dist_utils.get_p2p_wait_pull_timeout())
+        for req_id, req_meta in cancelled:
+            self._stage3_pending_probe_at.pop(req_id, None)
+            self._stage3_pending_sibling_fast_probed.discard(req_id)
+            scheduler_ids = tuple(
+                int(block_id) for block_id in req_meta.local_block_ids
+            )
+            self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
+                uuid=int(req_meta.uuid),
+                local_block_ids=scheduler_ids,
+                num_tokens=int(req_meta.num_tokens or 0),
+                expiration_time=tombstone_deadline,
+            )
+            self._stage3_send_outcomes[req_id] = "cancelled"
+            logger.info(
+                "%s",
+                json.dumps(
+                    {
+                        "event": "raiden_stage3_pending_send_cancelled",
+                        "req_id": req_id,
+                        "uuid": int(req_meta.uuid),
+                        "transfer_rank": transfer_rank,
                     },
                     sort_keys=True,
                 ),
@@ -8840,6 +8970,8 @@ class TPURaidenConnectorWorker:
                     expiration_time=tombstone_deadline,
                 )
                 del self._stage3_registered_sends[req_id]
+                self._stage3_status_probe_at.pop(req_id, None)
+                self._stage3_sibling_fast_probed.discard(req_id)
                 del self._stage3_terminal_cleanup[req_id]
                 if self._stage3_packed is not None:
                     self._stage3_packed.release_send_rows(req_id)

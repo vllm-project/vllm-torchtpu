@@ -122,6 +122,11 @@ def test_native_registry_accepts_pcp_tp_dcp_spans_and_cancellation(pcp, heads):
     assert client.get_request_block_status([("short-prefix", 123)]) == [
         client_api.REQUEST_BLOCK_STATUS_UNKNOWN
     ]
+    # Cancel before any producer rank registers must still report CANCELLED.
+    assert client.cancel_request_blocks_if_unclaimed("pre-cancelled", 124)
+    assert client.get_request_block_status([("pre-cancelled", 124)]) == [
+        client_api.REQUEST_BLOCK_STATUS_CANCELLED
+    ]
     for registration in registrations:
         client.register_request_blocks(**registration)
     assert client.get_request_block_status([("short-prefix", 123)]) == [
