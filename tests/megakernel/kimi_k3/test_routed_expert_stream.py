@@ -77,16 +77,26 @@ def _run(
     started_loads=0,
     few_row_passes=False,
     planned_sends=False,
+    early_gate_up_loads=False,
+    copy_pieces=1,
+    slots=None,
+    narrow_rows=0,
+    lead_loads=None,
+    lead_after_tables=False,
     **constants,
 ):
     """The stream's output bits; with ``final_groups`` also each 4-token group's
     rows as ``final_groups`` handed them over. ``route_picks``: the stream's, as
-    arrays (passed as VMEM refs)."""
+    arrays (passed as VMEM refs). ``copy_pieces``: the decoder's expert loads
+    (``make_expert_copies``) of that many DMAs a family. ``slots``: the ring's
+    slot count (default ``SLOTS``). ``narrow_rows``, ``lead_loads`` (default
+    ``LEAD_LOADS``), ``lead_after_tables``: the stream's."""
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as decode
     from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_layout as layout
     from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_stream as stream
 
@@ -104,7 +114,7 @@ def _run(
             return pl.ds(start, size) if stride is None else pl.ds(start, size, stride)
 
     monkeypatch.setattr(stream, "pl", StrideZeroAsOneRow())
-    m, slots = inputs[0].shape[0], stream.SLOTS
+    m, slots = inputs[0].shape[0], slots or stream.SLOTS
     n_picks = 0 if route_picks is None else len(route_picks)
 
     def kernel(
@@ -119,16 +129,38 @@ def _run(
     ):
         picks, (out, *refs) = refs[:n_picks], refs[n_picks:]
         sent = refs[0] if final_groups else None
-        gate_up, down, semaphores = refs[-3:]
+        gate_up_ring, down_ring, semaphores = refs[-3:]
+        weights = SimpleNamespace(
+            expert_gate_up_projection=gate_up_hbm,
+            expert_gate_up_projection_vmem=gate_up_ring,
+            expert_down_projection=down_hbm,
+            expert_down_projection_vmem=down_ring,
+            expert_copy_semaphores=semaphores,
+        )
 
-        def copy_expert(expert, slot):
+        def copy_expert(expert, slot, gate_up=True, down=True):
+            if copy_pieces > 1:
+                return decode.MixtureOfExpertsWeights.make_expert_copies(
+                    weights,
+                    expert,
+                    slot,
+                    gate_up=gate_up,
+                    down=down,
+                    pieces=copy_pieces,
+                )
             return SimpleNamespace(
                 gate_up=pltpu.make_async_copy(
-                    gate_up_hbm.at[expert], gate_up.at[slot], semaphores.at[0, slot]
-                ),
+                    gate_up_hbm.at[expert],
+                    gate_up_ring.at[slot],
+                    semaphores.at[slot, 0],
+                )
+                if gate_up
+                else None,
                 down=pltpu.make_async_copy(
-                    down_hbm.at[expert], down.at[slot], semaphores.at[1, slot]
-                ),
+                    down_hbm.at[expert], down_ring.at[slot], semaphores.at[slot, 2]
+                )
+                if down
+                else None,
             )
 
         def hand_over(g, rows):
@@ -141,7 +173,8 @@ def _run(
             )
         stream.run_routed_expert_stream(
             latent, selections[...], probabilities[...], counts[...][:, 0],
-            totals[...][:, 0], gate_up, None, down, None, out, *unused, copy_expert,
+            totals[...][:, 0], gate_up_ring, None, down_ring, None, out, *unused,
+            copy_expert,
             expert_input_size=layout.K, expert_width=layout.NSL * layout.WS,
             expert_output_size=layout.K, sixteen_row_passes=sixteen_row_passes,
             early_setup=early_setup,
@@ -152,6 +185,11 @@ def _run(
             started_loads=started_loads,
             few_row_passes=few_row_passes,
             planned_sends=planned_sends,
+            early_gate_up_loads=early_gate_up_loads,
+            slots=slots,
+            narrow_rows=narrow_rows,
+            lead_loads=stream.LEAD_LOADS if lead_loads is None else lead_loads,
+            lead_after_tables=lead_after_tables,
             final_groups=(4, hand_over) if final_groups else None,
         )  # fmt: skip
 
@@ -164,7 +202,7 @@ def _run(
         scratch_shapes=[
             pltpu.VMEM((slots, layout.NSL, layout.GU_ROWS, 2 * layout.WS), jnp.uint32),
             pltpu.VMEM((slots, layout.DN_ROWS, layout.K), jnp.uint32),
-            pltpu.SemaphoreType.DMA((2, slots)),
+            pltpu.SemaphoreType.DMA((slots, 4)),  # [slot, 0] gate/up, [slot, 2] down
         ],
         interpret=pltpu.InterpretParams(),
     )
@@ -686,3 +724,97 @@ def test_planned_sends_hand_over_the_final_rows(monkeypatch, few_row_passes):
     planned = _run(monkeypatch, inputs, planned_sends=True, **options)
     for got, want in zip(planned, base):
         np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_early_gate_up_loads_keep_the_bits(monkeypatch, precopy_max):
+    """Refilling a slot's gate/up family before the visit's down dots (single-pass
+    visits) gives the few-row passes' bits on both row paths, with experts of 1,
+    2 and more rows."""
+    inputs = _inputs(40, 30, seed=7)
+    options = dict(
+        early_setup=True, tables_under_latent=True, few_row_passes=True,
+        PRECOPY_MAX=precopy_max,
+    )  # fmt: skip
+    base = _run(monkeypatch, inputs, **options)
+    early = _run(monkeypatch, inputs, early_gate_up_loads=True, **options)
+    np.testing.assert_array_equal(early, base)
+
+
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_copy_pieces_keep_the_bits(monkeypatch, precopy_max):
+    """Expert loads as four DMAs a family (the decoder's make_expert_copies)
+    land the same bytes: the one-DMA loads' bits on both row paths, with the
+    first ring loads started from the routes."""
+    inputs = _inputs(40, 30, seed=11)
+    options = dict(
+        early_setup=True, tables_under_latent=True, few_row_passes=True,
+        started_loads=1, PRECOPY_MAX=precopy_max,
+    )  # fmt: skip
+    base = _run(monkeypatch, inputs, **options)
+    pieces = _run(monkeypatch, inputs, copy_pieces=4, **options)
+    np.testing.assert_array_equal(pieces, base)
+
+
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_a_deeper_ring_keeps_the_bits(monkeypatch, precopy_max):
+    """A ring of four slots (the decoder's STREAM_RING_SLOTS) gives the default
+    ring's bits on both row paths, with the gate/up families refilled before the
+    down dots and the first ring load started from the routes."""
+    inputs = _inputs(40, 30, seed=13)
+    options = dict(
+        early_setup=True, tables_under_latent=True, few_row_passes=True,
+        started_loads=1, early_gate_up_loads=True, PRECOPY_MAX=precopy_max,
+    )  # fmt: skip
+    base = _run(monkeypatch, inputs, **options)
+    deeper = _run(monkeypatch, inputs, slots=4, **options)
+    np.testing.assert_array_equal(deeper, base)
+
+
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_lead_loads_from_the_count_row_keep_the_bits(monkeypatch, precopy_max):
+    """Every slot of a four-slot ring loaded from the count row, before the
+    tables (the decoder's STREAM_LEAD_LOADS), after the first ring load started
+    from the routes, gives the bits of the later loads on both row paths."""
+    inputs = _inputs(40, 30, seed=19)
+    options = dict(
+        early_setup=True, tables_under_latent=True, few_row_passes=True,
+        started_loads=1, early_gate_up_loads=True, slots=4, PRECOPY_MAX=precopy_max,
+    )  # fmt: skip
+    base = _run(monkeypatch, inputs, **options)
+    lead = _run(monkeypatch, inputs, lead_loads=4, **options)
+    np.testing.assert_array_equal(lead, base)
+
+
+def test_lead_loads_after_the_compact_tables_keep_the_bits(monkeypatch):
+    """The same lead loads started once the compact tables have read the route
+    masks (the decoder's STREAM_LEAD_AFTER_TABLES_SHAPES) give the same bits."""
+    inputs = _inputs(40, 30, seed=19)
+    options = dict(
+        early_setup=True, tables_under_latent=True, few_row_passes=True,
+        started_loads=1, early_gate_up_loads=True, slots=4, PRECOPY_MAX=128,
+    )  # fmt: skip
+    base = _run(monkeypatch, inputs, **options)
+    lead = _run(monkeypatch, inputs, lead_loads=4, lead_after_tables=True, **options)
+    np.testing.assert_array_equal(lead, base)
+
+
+@pytest.mark.parametrize("narrow_rows", [0, 2])
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_paired_passes_keep_the_bits_with_early_gate_up_loads_and_four_slots(
+    monkeypatch, precopy_max, narrow_rows
+):
+    """The paired visit body (the B16x4-B32x4 verifies' stream) with its gate/up
+    families refilled before the down dots, then also with a ring of four slots,
+    gives the default ring's bits on both row paths, with and without narrow
+    passes, with experts of 1, 2 and more rows."""
+    inputs = _inputs(40, 30, seed=17)
+    options = dict(
+        early_setup=True, tables_under_latent=True, sixteen_row_passes=True,
+        triple_passes=True, narrow_rows=narrow_rows, PRECOPY_MAX=precopy_max,
+    )  # fmt: skip
+    base = _run(monkeypatch, inputs, **options)
+    early = _run(monkeypatch, inputs, early_gate_up_loads=True, **options)
+    np.testing.assert_array_equal(early, base)
+    deeper = _run(monkeypatch, inputs, early_gate_up_loads=True, slots=4, **options)
+    np.testing.assert_array_equal(deeper, base)

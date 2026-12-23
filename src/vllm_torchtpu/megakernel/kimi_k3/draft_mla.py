@@ -275,6 +275,10 @@ class MlaDsparkDraft:
         """Tokens in the draft's rows (``DsparkDraft.takes_rows``)."""
         return False
 
+    def decides_verify(self, requests: int, rows_per: int) -> bool:
+        """The verify projects its rows and decides (``DsparkDraft.decides_verify``)."""
+        return False
+
     aux_reads = None  # every aux row (DsparkDraft.aux_reads)
 
     def follows_verify(self, requests: int, rows_per: int) -> bool:

@@ -112,6 +112,7 @@ def _select_on_ranks(
     words=False,
     seeds=None,
     passes=1,
+    bounds_table=False,
 ):
     """select_rows on ``group`` interpreted ranks (a shard_map over the host
     devices; rank ``d`` the page owner ``owners[d]``, default ``d``; ``form``
@@ -123,7 +124,8 @@ def _select_on_ranks(
     ``seeds`` (a seeded form): the rows' seed keys from their threshold keys
     (:func:`_threshold_keys`); a row then leaves a key at or at most a window
     block below its threshold's, and a short row its seed. ``passes``: the rows
-    selected in that many passes (dsa_select.select_rows)."""
+    selected in that many passes (dsa_select.select_rows). ``bounds_table``: the
+    bounds from a table the call builds (dsa_select.bounds_table)."""
     import jax
     import jax.numpy as jnp
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call
@@ -178,6 +180,7 @@ def _select_on_ranks(
                 interpret=interpret,
                 stats=True,
                 passes=passes,
+                bounds_table=bounds_table,
                 **({"seeds": seed[0]} if seed is not None else {}),
             )
 
@@ -347,6 +350,26 @@ def test_dcp16_b48x4_and_b64x4_verifies_select_in_tile_parts(monkeypatch):
     assert not dsa_select.select_form(64, 9216, 1, 4, seeded=True).tile_parts  # B32x4
     assert not dsa_select.select_form(64, 9216, 2, 4, seeded=True).tile_parts
     assert not dsa_select.select_form(96, 9216, 1, 1, seeded=True).tile_parts
+
+
+def test_dcp16_b48x4_and_b64x4_verifies_take_one_gathered_prefix_dot(monkeypatch):
+    """Attention DP2's B48x4 and B64x4 verifies (dsa_select_gather_prefix_shapes) take
+    their gathered keys' lane prefixes in one dot a trip; B32x4 does not."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select, mla_dcp
+
+    monkeypatch.setattr(mla_dcp, "GROUP", 16)
+    monkeypatch.setattr(dsa_select, "STOP", True)
+    monkeypatch.setattr(dsa_select, "PACK16", True)
+    monkeypatch.setattr(dsa_select, "PACKED_UNROLL", 4)
+    config = dsa_select._config().replace(
+        attention_dp=2, dcp_group=16, dsa_select_window_gather=30, dsa_select_seeds=True
+    )
+    monkeypatch.setattr(dsa_select, "_config", lambda: config)
+    for rows, prefix in ((64, False), (96, True), (128, True)):
+        assert (
+            dsa_select.select_form(rows, 9216, 1, 4, seeded=True).gather_prefix
+            == prefix
+        )
 
 
 def test_dcp16_eight_row_verifies_take_the_listed_window_form(monkeypatch):
@@ -1222,6 +1245,46 @@ def test_seeded_window_select_in_tile_parts_counts_every_plane_past_its_slots():
             form=_tile_parts_form(mark_bound, slots=2),
             seeds=SEED_MODES["near"],
         )
+
+
+def test_seeded_window_select_with_one_gathered_prefix_dot_is_the_reference():
+    """The tile-parts form with every candidate plane's lane prefix of a trip's
+    blocks in one dot (SelectForm.gather_prefix): exact, ties included."""
+    import dataclasses
+
+    for point, mark_bound in TILE_PART_POINTS:
+        form = dataclasses.replace(_tile_parts_form(mark_bound), gather_prefix=True)
+        _select_on_ranks(8, [point], form=form, seeds=SEED_MODES["mixed"])
+
+
+def test_seeded_window_select_with_a_bounds_table_is_the_reference():
+    """The B48x4/B64x4 verifies' form with each row's bounds, early flags and the
+    blocks' plane bounds from the bounds table the MLA layer 0 select builds: exact,
+    ties included."""
+    import dataclasses
+
+    for point, mark_bound in TILE_PART_POINTS:
+        form = dataclasses.replace(_tile_parts_form(mark_bound), gather_prefix=True)
+        _select_on_ranks(
+            8, [point], form=form, seeds=SEED_MODES["mixed"], bounds_table=True
+        )
+
+
+def test_bounds_table_takes_the_b48x4_and_b64x4_verifies_one_pass(monkeypatch):
+    """dsa_select_bounds_table_shapes: a table at B48x4/B64x4's one pass, none at
+    B32x4 or in passes."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode, dsa_select
+
+    config = dsa_select._config().replace(attention_dp=2, dcp_group=16)
+    monkeypatch.setattr(dsa_select, "_config", lambda: config)
+    monkeypatch.setattr(dsa_decode, "_config", lambda: config)
+    assert (
+        len(dsa_select.bounds_table(96, 9216, 4, 1))
+        == len(dsa_select.bounds_table(128, 9216, 4, 1))
+        == 1
+    )
+    assert dsa_select.bounds_table(64, 9216, 4, 1) == ()
+    assert dsa_select.bounds_table(64, 65536, 4, 2) == ()
 
 
 def test_seeded_window_select_in_tile_parts_has_no_races():

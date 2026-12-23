@@ -90,6 +90,15 @@ def _lookup_rows(batch, heads=HEADS_PER_RANK):
             or batch in (96, 128) and heads == 6)
 
 
+def locate_after(batch, heads=HEADS_PER_RANK, sequence_rows=1) -> bool:
+    """Whether a call of ``batch`` (group) rows finds its prefetched steps' rows by its sequences' next sequences
+    with steps (``KernelConfig.dcp_locate_after_shapes``, :meth:`DcpAttention._locate_after`), held in
+    ``lookup_bounds`` past the rows' bounds."""
+    dp = _config().attention_dp
+    return (dp == 2 and sequence_rows > 1 and _lookup_rows(batch, heads)
+            and (batch * dp // sequence_rows, sequence_rows) in _config().dcp_locate_after_shapes)
+
+
 def chunk_layout(batch: int, heads: int = HEADS_PER_RANK, *, chunk_rows: int | None = None) -> tuple[int, int]:
     """``(chunk rows, ring slots)`` of a chunked call (``batch > MAX_ROWS``):
     8-row chunks at B16/B32/B48/B64, attention DP2's 24 and 40 group rows and
@@ -332,7 +341,7 @@ class DcpWorkspace:
     own_rows: Any  # [slots B, 640] f32 (chunked calls: chunk_rows_shape)
     new_rows: Any  # [slots B, 640] f32 (chunked calls: chunk_rows_shape)
     merged: Any  # chunked calls: chunk_rows_shape(512) or column_blocks_shape merged outputs (else a placeholder)
-    lookup_bounds: Any
+    lookup_bounds: Any  # each row's first step; at locate_after calls then each sequence row's next one with steps
     lookup_counts: Any
     query_scale: Any  # [held, heads, 1] FP32 dequantization scale for FP8 Q
     query_wires: Any = None  # HBM query_wire_shape: every chunk's query packets (KernelConfig.dcp_query_wire_shapes)
@@ -611,7 +620,8 @@ def scoped_scratch(batch, span=SPAN, buffers=BUFFERS, heads=HEADS_PER_RANK, grou
           (tpu.VMEM((rows, LANES), jnp.float32),
            tpu.VMEM((rows, LANES), jnp.float32),
            tpu.VMEM((8, 128), jnp.float32))),
-        tpu.SMEM((batch if _lookup_rows(batch, heads) else 1,), jnp.int32),
+        tpu.SMEM(((2 if locate_after(batch, heads, sequence_rows) else 1) * batch if _lookup_rows(batch, heads)
+                  else 1,), jnp.int32),
         tpu.SMEM((batch if _lookup_rows(batch, heads) else 1,), jnp.int32),
         tpu.VMEM((held, tile, 1), jnp.float32),
     )
@@ -785,10 +795,25 @@ class DcpAttention:
             self.counts.append(count if not self.shared or b % sequence_rows == 0 else 0)
             starts.append(starts[-1] + (self.counts[-1] + self.span - 1) // self.span)
         self.starts, self.total = starts, starts[-1]
-        if _lookup_rows(batch, heads):
-            for b in range(batch):
-                workspace.lookup_bounds[b] = starts[b]
-                workspace.lookup_counts[b] = self.counts[b]
+        self.locate_after = locate_after(batch, heads, sequence_rows) and self.shared
+        self.unsigned_steps = self._dp2_shape() in _config().dcp_unsigned_step_shapes
+        self._write_lookup()
+
+    def _write_lookup(self):
+        """``lookup_bounds`` and ``lookup_counts`` of ``starts`` and ``counts``; at :attr:`locate_after` calls
+        then each sequence row's next one with steps (the last sequence's row past the last), for
+        :meth:`_locate_after`."""
+        if not _lookup_rows(self.batch, self.heads):
+            return
+        for b in range(self.batch):
+            self.ws.lookup_bounds[b] = self.starts[b]
+            self.ws.lookup_counts[b] = self.counts[b]
+        if self.locate_after:
+            S = self.sequence_rows
+            following = jnp.int32(self.batch - S)
+            for q in reversed(range(0, self.batch, S)):
+                self.ws.lookup_bounds[self.batch + q] = following
+                following = jnp.where(self.starts[q + 1] > self.starts[q], q, following)
 
     def _limit(self, row):
         """Pool tokens ``row`` may see: those below its position, or below
@@ -819,6 +844,30 @@ class DcpAttention:
             count = jnp.where(later, self.counts[b], count)
         return row, step - first, count
 
+    def _slot(self, step):
+        """Step ``step``'s page buffer, ``step % buffers`` (:attr:`unsigned_steps`: of a never negative step, an
+        unsigned remainder)."""
+        if not self.unsigned_steps:
+            return step % self.buffers
+        return jax.lax.rem(jnp.asarray(step).astype(jnp.uint32), jnp.uint32(self.buffers)).astype(jnp.int32)
+
+    def _div(self, x, d: int):
+        """``x // d`` (:attr:`unsigned_steps`: :func:`div_mod`'s, a shift for a power of two ``d``)."""
+        return div_mod(x, d)[0] if self.unsigned_steps else x // d
+
+    def _locate_after(self, step, row):
+        """``_locate(step)`` (:attr:`locate_after`) for a step from the first of shared sequence row ``row``'s
+        steps to ``buffers - 2`` past its last: ``row``'s own, else that of one of the next ``buffers - 1``
+        sequences with steps, each holding at least one (their rows from ``lookup_bounds`` past the rows', their
+        ends the bounds of their second rows)."""
+        bounds, candidates = self.ws.lookup_bounds, [row]
+        for _ in range(self.buffers - 1):
+            candidates.append(bounds[self.batch + candidates[-1]])
+        found = candidates[-1]
+        for candidate in reversed(candidates[:-1]):
+            found = jnp.where(step < bounds[candidate + 1], candidate, found)
+        return found, step - bounds[found], self.ws.lookup_counts[found]
+
     def _rows_split(self) -> bool:
         """One sequence of eight with column packets (attention DP2: ``KernelConfig.dcp_verify_rows_split_shapes``):
         rows 0-3 attend every step and their partials leave while rows 4-7 attend the steps again; the page ring then
@@ -845,13 +894,13 @@ class DcpAttention:
         listed step's buffer part (:meth:`_attend_short_ring`)."""
         if located is not None:
             row, local_step, count = located
-            slot = step % self.buffers
+            slot = self._slot(step)
         elif self._rows_split():
             slot = step % self.buffers
             row, local_step, count = self._locate(jnp.where(step >= self.total, step - self.total, step))
         else:
             row, local_step, count = self._locate(step)
-            slot = step % self.buffers
+            slot = self._slot(step)
         if self.gather:
             listed = self._listed(row)
             pl.when(listed)(lambda: self._start_gather_step(row, local_step, count, slot, ring_part))
@@ -878,7 +927,7 @@ class DcpAttention:
     def _wait_step(self, step, located=None, ring_part=None, listed=None):
         """``located``: the step's row and its local step, when the caller knows them. ``ring_part``: the buffer
         part a short ring step was issued to (:meth:`_attend_short_ring`)."""
-        slot = step % self.buffers
+        slot = self._slot(step)
         semaphore = self.ws.page_semaphores.at[slot if ring_part is None else slot + self.buffers * ring_part]
 
         def whole():
@@ -963,7 +1012,7 @@ class DcpAttention:
         if not self._padded_issue():
             return rows
         unroll = self._issue_unroll()
-        return (rows + unroll - 1) // unroll * unroll
+        return self._div(rows + unroll - 1, unroll) * unroll
 
     def _attend_step(self, step, base=0, located=None, listed=None):
         """One step of the local attention: wait for its pages, prefetch
@@ -976,7 +1025,12 @@ class DcpAttention:
         # Verify: the prefetched step's row search (a chain of SMEM reads) ahead of the wait, which can hide it.
         # Plain decode keeps it in the prefetch branch (hoisted, plain B128 measured +0.3%).
         hoist = self.sequence_rows > 1 and not self._rows_split()
-        ahead_located = self._locate(jnp.minimum(ahead, self.total - 1)) if hoist else None
+        if not hoist:
+            ahead_located = None
+        elif self.locate_after:
+            ahead_located = self._locate_after(jnp.minimum(ahead, self.total - 1), located[0])
+        else:
+            ahead_located = self._locate(jnp.minimum(ahead, self.total - 1))
 
         def prefetch():
             # Into step - 1's slot, whose fold is done.
@@ -1084,17 +1138,17 @@ class DcpAttention:
         def cache_dense():
             @pl.loop(0, self.sequence_rows - 1)
             def cache(r):
-                self._cache_verify_row(step % self.buffers, local_step, row + r)
+                self._cache_verify_row(self._slot(step), local_step, row + r)
 
         if self.gather:
-            self._by_listed(listed, lambda: self._cache_gathered_rows(step % self.buffers, local_step, row),
+            self._by_listed(listed, lambda: self._cache_gathered_rows(self._slot(step), local_step, row),
                             cache_dense)
         elif self.index is not None and verify_shape(self.batch, self.sequence_rows) in ((2, 4), (8, 4), (16, 4)):
             self._cache_rows_it_holds(step, row, local_step)
         else:
             cache_dense()
         if self._masked_operands():
-            load = self._masked_verify_pages(step % self.buffers, row, local_step, listed)
+            load = self._masked_verify_pages(self._slot(step), row, local_step, listed)
 
         offset = jax.lax.broadcasted_iota(jnp.int32, (1, self.span * self.page_tokens), 1)
         page = (local_step * self.span + offset // self.page_tokens) * self.group + self.owner
@@ -1312,7 +1366,7 @@ class DcpAttention:
                                    lambda: dense().astype(jnp.int32)) != 0
         else:
             visible = dense()
-        slot = step % self.buffers
+        slot = self._slot(step)
         self._clean_step(slot, row, local_step, count=count, listed=listed)
         return row, visible, self._pages(slot)
 
@@ -1352,10 +1406,7 @@ class DcpAttention:
                                        self.counts[b])
             starts.append(starts[-1] + (self.counts[b] + self.span - 1) // self.span)
         self.starts, self.total = starts, starts[-1]
-        if _lookup_rows(self.batch, self.heads):
-            for b in range(self.batch):
-                self.ws.lookup_bounds[b] = starts[b]
-                self.ws.lookup_counts[b] = self.counts[b]
+        self._write_lookup()
         if not self.index.defer_lists:  # else the chunk loop starts them once their lists are built
             self.start_first_steps()
 
@@ -1476,7 +1527,7 @@ class DcpAttention:
                     return
                 rows_per = self.packing if self.native else 1  # buffer rows a listed row
                 padded = self._padded_issue()
-                groups = (end - first + (unroll - 1 if padded else 0)) // unroll
+                groups = self._div(end - first + (unroll - 1 if padded else 0), unroll)
 
                 def group(at, live=None):
                     # The group's words and slot rows as windows, one dynamic offset each: its rows sit at
@@ -1566,13 +1617,13 @@ class DcpAttention:
         listed = self._step_rows(row, local_step)
         tiles = rows // 8 if end is None else end // self.packing // 8
 
-        @pl.when(listed // 8 < tiles)
+        @pl.when(self._div(listed, 8) < tiles)
         def boundary():  # the tile holding the first unlisted row: zero from it
-            tile = pl.ds(pl.multiple_of(listed // 8 * 8, 8), 8)
-            sub = listed // 8 * 8 + jax.lax.broadcasted_iota(jnp.int32, (8, LANES), 0)
+            tile = pl.ds(pl.multiple_of(self._div(listed, 8) * 8, 8), 8)
+            sub = self._div(listed, 8) * 8 + jax.lax.broadcasted_iota(jnp.int32, (8, LANES), 0)
             words[tile, :] = jnp.where(sub < listed, words[tile, :], jnp.zeros((), jnp.uint32))
 
-        @pl.loop(listed // 8 + 1, tiles)
+        @pl.loop(self._div(listed, 8) + 1, tiles)
         def unlisted(t):  # rows no DMA wrote this step: zero
             words[pl.ds(pl.multiple_of(t * 8, 8), 8), :] = jnp.zeros((8, LANES), jnp.uint32)
 

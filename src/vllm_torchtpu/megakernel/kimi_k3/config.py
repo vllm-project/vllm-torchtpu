@@ -392,6 +392,22 @@ class KernelConfig:
         (96, 1),
         (128, 1),
     )
+    # Of cache_commit_sequence_shapes: a sequence piece's index-key tiles and scale
+    # tiles move in one copy each over the MLA layers (the index cache holds a block's
+    # layers together), not one copy a layer: 2 copies a direction, not 48. The same
+    # bytes.
+    cache_commit_layer_run_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
+    # Of cache_commit_sequence_shapes: the sequence passes merge a sequence's latent,
+    # key and exponent bytes into their tiles as 32-bit words (four token rows of the
+    # 8-bit tiles), a shift and a byte mask a word, not a select a row over each tile.
+    # The same bytes.
+    cache_commit_word_merge_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
+    # Attention DP2 verifies with Kimi-K3.1's fused index commit at these shapes: the
+    # stack hands the MLA layers' new rows out layer-major, only the DP group's rows and
+    # the latents as whole 640-lane rows (decode_megakernel.layer_major_handoff), the
+    # layout the word merges read, so only their FP8 convert runs between the stack and
+    # the commit, not a transpose, slices and a concat of them.
+    cache_handoff_layer_major_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
     # Attention DP2 verifies at these shapes (requests, rows per sequence): the
     # embedding rows' TP sum runs in BF16, not FP32 (half the bytes). Every row is
     # nonzero on its owner rank only, so the sum is exact and the bits are the same.
@@ -447,9 +463,22 @@ class KernelConfig:
         (48, 4),
         (64, 4),
     )
+    # Of those, with the DP2 draft's aux reads: the stack's aux copies land the rows in
+    # request order (decode_megakernel's aux_group_rows), so the verify returns them as
+    # they are, with no transpose. The same values.
+    verify_aux_group_rows_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
     # The same for the verify's logits rows (this rank's vocabulary shard of each
     # row, FP32), which XLA otherwise gathers as above. The same values.
     verify_logits_transpose_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
+    # Greedy attention DP2 verifies at these shapes (carried commits), with the DP2
+    # draft: the verify returns its final rows, not their logits, and the draft kernel
+    # projects them through the target's LM head shard itself, summed as the verify's
+    # XLA dot sums them, and takes the greedy decisions from its own 32-rank argmax
+    # (decode_ops.PendingCarry): no LM head, argmax gather or logits transpose after
+    # the verify stack. A step with sampled rows still projects them in the verify for
+    # its decisions. The same logits and decisions while the kernel keeps the XLA dot's
+    # summation (dspark_dp2.VERIFY_LM_PART: re-read that dot's LLO on a new compiler).
+    verify_lm_head_draft_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
     # Attention DP2 verifies at these shapes: the step's tokens go to the runner's row
     # order in one op on a device index kept while the rows repeat, not a concatenate
     # and an index_select (two eager programs) on a -1 row and an index uploaded every
@@ -492,6 +521,11 @@ class KernelConfig:
     # the entries that moved first). The same bytes. Holds a recurrent buffer of the
     # largest shape's rows (256: 3.5 GB a rank) while these verifies run.
     kda_carried_commit_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
+    # Of kda_carried_commit_shapes: the convolution commit is carried too, not a commit
+    # kernel after acceptance. The stack writes the convolution post-states into a held
+    # buffer and the next verify reads a continuing request's history there (the
+    # recurrent states' rows). The same bytes. Holds 256 rows (155 MiB a rank).
+    kda_carried_conv_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
     weight_streams: tuple[tuple[str, tuple], ...] = ()  # (weight, (axis, streams))
     # VMEM and compiler settings.
     vmem_limit_mb: int = 64
@@ -712,6 +746,13 @@ class KernelConfig:
         (4, 4),
         (8, 4),
     )
+    # The same draft at these shapes (lent projection, early LM head chunk and LM q
+    # buffer shapes only): each MLP weight streams its quarters through two slots, the
+    # second lent by the q weight's buffer or the logits buffer, so a layer's first two
+    # quarters land while its attention runs and each later quarter's copy starts two
+    # products ahead, not one quarter copied after the previous quarter's product. The
+    # same values.
+    draft_lent_mlp_quarter_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
     # The same draft at these shapes: the group rank owning a request's anchor embedding
     # row waits for the row's 15 sends at the end of the kernel, not before it fetches
     # its next owned row (and before its fc and layer weights start streaming): one rank
@@ -1173,6 +1214,18 @@ class KernelConfig:
     # (dsa_select.SelectForm.tile_parts), so a later run counts and decides while an
     # earlier run's packets cross the group. The same selection.
     dsa_select_tile_parts_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
+    # Kimi-K3.1's window-form select with gathered keys at these attention DP2 shapes
+    # (requests, rows per sequence): the gathered keys' packet build takes every
+    # candidate plane's lane prefix of a loop trip's blocks in one dot, not one dot a
+    # plane (dsa_select.SelectForm.gather_prefix). 0/1 counts, exact: the same
+    # selection.
+    dsa_select_gather_prefix_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
+    # Kimi-K3.1's select at these attention DP2 shapes (requests, rows per sequence), in
+    # one pass of one virtual row a row: each row's bound, early flags and the blocks'
+    # plane bounds come from a persistent SMEM table the step's first MLA layer builds
+    # from the positions (dsa_select.bounds_table), not from a vector pass and
+    # plane-bound reductions in every layer. The same integers: the same selection.
+    dsa_select_bounds_table_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
     # Kimi-K3.1's gathered sparse fold (kernels/dsa_gather.py): a sparse row of at
     # least dsa_gather_min_pages local pages whose selection lists at most
     # dsa_gather_capacity sublane rows folds only those rows; other rows fold
@@ -1542,7 +1595,11 @@ class KernelConfig:
     # packets from the wire into the query slot as soon as chunk c's queries are built
     # from it, so the copy crosses under chunk c's attention, not only under the next
     # merge. The same values.
-    dcp_query_wire_early_stage_shapes: tuple[tuple[int, int], ...] = ((32, 4), (48, 4))
+    dcp_query_wire_early_stage_shapes: tuple[tuple[int, int], ...] = (
+        (32, 4),
+        (48, 4),
+        (64, 4),
+    )
     # Plain attention DP2 at these shapes (requests, 1): the chunked combine's last
     # chunk sends its partials in two blocks, the first (the whole BF16 tiles of packet
     # rows that leave some rows behind) as soon as the rows that fill it have attended,
@@ -1615,15 +1672,16 @@ class KernelConfig:
     dcp_finish_under_tail_shapes: tuple[tuple[int, int], ...] = (
         (32, 4),
         (48, 4),
+        (64, 4),
         (2, 8),
         (4, 4),
         (8, 4),
     )
     # Kimi-K3.1 attention DP2 verifies at these shapes (requests, rows per sequence): a
-    # chunked call keeps its merged rows in four 128-lane column blocks of every
-    # chunk's rows ([4, chunks x rows, 128] f32, the same bytes), so the value
-    # up-projection reads a head's rows with one strided load a block instead of
-    # regathering each chunk's six-row head slots. The same values.
+    # chunked call keeps its merged rows in four 128-lane column blocks of every chunk's
+    # rows ([4, chunks x rows, 128] f32, the same bytes), so the value up-projection
+    # reads a head's rows with one strided load a block instead of regathering each
+    # chunk's six-row head slots. The same values.
     dcp_merged_column_blocks_shapes: tuple[tuple[int, int], ...] = ((64, 4),)
     # Kimi-K3.1 at attention DP2 at these shapes (requests, rows per sequence): a chunked
     # call's first chunk takes its steps before the attention (the next query's send, the
@@ -1722,6 +1780,17 @@ class KernelConfig:
         (48, 4),
         (64, 4),
     )
+    # Attention DP2 verifies at these shapes (requests, rows per sequence): a page step
+    # finds its prefetched step's row by following each sequence's next sequence with
+    # steps (mla_dcp.DcpAttention._locate_after), not by the binary search over every
+    # row, a chain of seven dependent SMEM reads a step. The same row.
+    dcp_locate_after_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
+    # Attention DP2 verifies at these shapes (requests, rows per sequence): a page
+    # step's buffer slot is an unsigned remainder (steps are never negative) and its
+    # gathered rows' trip and tile counts shifts (mla_dcp.div_mod), not int32 floor
+    # divisions, whose sign corrections chain a dozen scalar ops each at the head of
+    # every step. The same values.
+    dcp_unsigned_step_shapes: tuple[tuple[int, int], ...] = ((48, 4), (64, 4))
     # Kimi-K3.1's indexer at calls of eight rows, at these compile sizes (requests:
     # rows / rows per sequence; B1x8, B2x4 at DCP32, B4x4 at attention DP2): the index fields on
     # their own all-gather (as chunked calls), not on the query packets, so the score
@@ -1803,9 +1872,24 @@ class KernelConfig:
     # (dsa_decode.item_table), not from a walk and length reads in every layer's loop.
     # The same DMAs into the same slots and the same masks: the same bits.
     dsa_score_item_table_shapes: tuple[tuple[int, int], ...] = (
+        (16, 4),
+        (24, 4),
+        (32, 4),
         (48, 4),
         (64, 4),
     )
+    # At these attention DP2 verify shapes (requests, rows per sequence), the gathered
+    # fold's lists take each row's pool blocks from a persistent VMEM tile (table
+    # entries on lanes) that the step's first MLA layer fills from the block table:
+    # one lane gather a page and block, not eight block-table reads
+    # (dsa_gather.fill_block_tile). The same blocks in the same words: the same bits.
+    dsa_gather_block_tile_shapes: tuple[tuple[int, int], ...] = ((64, 4),)
+    # At these attention DP2 verify shapes (requests, rows per sequence), the grouped
+    # new-token scores store each new token's scores for its own and its sequence's
+    # later rows as one masked store into the group's tile of virtual rows (one store
+    # a token, not one a row; dsa_decode.IndexScorer.new_token_tiles). The same values
+    # on the same lanes in the same order: the same bits.
+    dsa_new_token_tile_shapes: tuple[tuple[int, int], ...] = ((64, 4),)
     # Kimi-K3.1's prefill attention: "off" expands the arena per head and
     # masks the flash kernel by the selection; "rows" attends a rank's own rows
     # at all 96 heads over their selected tokens (stages and the TP32 slice,
@@ -1896,7 +1980,8 @@ class KernelConfig:
     # (prefill_expert_parallel 8) shares the decoder's native experts with its
     # prefill and always keeps Kimi's loop.
     # routed_expert_slots: experts in the new stream's VMEM ring (3 fits every
-    # batch; 4 is 0.1-0.3% faster at B32 and below).
+    # batch; 4 is 0.1-0.3% faster at B32 and below), except at the shapes of
+    # decode_megakernel.STREAM_RING_SLOTS, which set their own.
     routed_expert_fp8_activations: bool = True
     routed_expert_slots: int = 3
     # latent_gather_staged: the MoE's latent all-gather (one 128-lane shard a rank into every rank's copy of the batch's latent rows) is
@@ -2049,6 +2134,18 @@ class KernelConfig:
             raise ValueError("mla_output_sp_rows is never, always or balanced")
         if self.draft_attention_operands not in ("fp8", "bf16"):
             raise ValueError("draft_attention_operands is fp8 or bf16")
+        projected = set(self.verify_lm_head_draft_shapes)
+        if not projected <= (
+            set(self.kda_carried_conv_shapes)
+            & set(self.kda_carried_commit_shapes)
+            & set(self.draft_row_logits_shapes)
+            & set(self.draft_lent_projection_shapes)
+            & set(self.draft_control_kernel_shapes)
+        ):
+            raise ValueError(
+                "verify_lm_head_draft_shapes are carried-commit verifies whose draft "
+                "takes row logits, lends its projections and runs the control kernel"
+            )
         if self.mla_decode_ktile not in (1024, 2048):
             raise ValueError("mla_decode_ktile supports 1024 or experimental 2048")
         if self.mla_decode_ktile == 2048 and (

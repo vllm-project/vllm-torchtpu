@@ -752,6 +752,61 @@ def block_verify(
     return jnp.stack((count, bonus), axis=1)
 
 
+def _forced_counts(rows, positions, modes, seed, synthetic_rates):
+    """Each request's forced accepted count: 0 for placeholder drafts (mode 0), the
+    synthetic draw under ``synthetic_rates``, else -1 (decided by the matches)."""
+    forced = jnp.where(modes == 0, 0, -1).astype(jnp.int32)
+    if synthetic_rates is not None:
+        (dspark,) = kernel_modules("dspark")
+        drawn = jax.vmap(
+            lambda seed, pos: dspark.synthetic_count(
+                synthetic_rates[: rows - 1], seed, pos
+            )
+        )(seed, positions)
+        forced = jnp.where(modes == 0, 0, drawn).astype(jnp.int32)
+    return forced
+
+
+def draft_decided_acceptance(
+    project,
+    tokens,
+    positions,
+    modes,
+    parameters,
+    *,
+    synthetic_rates=None,
+    flat_gather=False,
+    one_reduce=False,
+):
+    """:func:`verify_acceptance`'s ``[requests, 2]`` with the greedy decisions left
+    to the DP2 draft, which takes the verify argmax itself
+    (``KernelConfig.verify_lm_head_draft_shapes``): a greedy request's count is its
+    forced count or -1 and its bonus -1, the draft's own matches and argmax deciding
+    them as :func:`verify_acceptance` would. A step with sampled rows decides as
+    :func:`verify_acceptance` on ``project()``'s logits (the verify's own
+    projection), so the draft takes those decisions as forced."""
+    requests, rows = tokens.shape
+    temperature, _, _, seed = parameters
+    forced = _forced_counts(rows, positions, modes, seed, synthetic_rates)
+    greedy = jnp.stack((forced, jnp.full_like(forced, -1)), axis=1)
+    if synthetic_rates is not None:  # greedy at any temperature (verify_acceptance)
+        return greedy
+    return jax.lax.cond(
+        jnp.any(temperature > 0),
+        lambda _: verify_acceptance(
+            project(),
+            tokens,
+            positions,
+            modes,
+            parameters,
+            flat_gather=flat_gather,
+            one_reduce=one_reduce,
+        ),
+        lambda _: greedy,
+        None,
+    )
+
+
 def verify_acceptance(
     local_logits,
     tokens,
@@ -773,15 +828,7 @@ def verify_acceptance(
     """
     requests, rows = tokens.shape
     temperature, top_p, top_k, seed = parameters
-    forced = jnp.where(modes == 0, 0, -1).astype(jnp.int32)
-    if synthetic_rates is not None:
-        (dspark,) = kernel_modules("dspark")
-        drawn = jax.vmap(
-            lambda seed, pos: dspark.synthetic_count(
-                synthetic_rates[: rows - 1], seed, pos
-            )
-        )(seed, positions)
-        forced = jnp.where(modes == 0, 0, drawn).astype(jnp.int32)
+    forced = _forced_counts(rows, positions, modes, seed, synthetic_rates)
 
     def greedy_decision(_):
         targets = greedy(local_logits, flat_gather, one_reduce).reshape(requests, rows)

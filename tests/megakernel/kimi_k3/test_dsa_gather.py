@@ -208,12 +208,21 @@ def test_compact_lists_each_rows_selected_sublane_rows(
 
 
 @pytest.mark.parametrize("trip_pages", [16, 32])  # PAGE_LISTS: B16x4-B64x4, B8x4
-@pytest.mark.parametrize("resolved,wait", [(False, True), (True, True), (True, False)])
-def test_count_lists_and_compact_groups_match_compact(resolved, wait, trip_pages):
+@pytest.mark.parametrize(
+    "resolved,wait,tile",
+    [
+        (False, True, False),
+        (True, True, False),
+        (True, False, False),
+        (True, True, True),
+    ],
+)
+def test_count_lists_and_compact_groups_match_compact(resolved, wait, tile, trip_pages):
     """The deferred lists (dsa_gather.deferred): count_lists' counts from the mask
     words and compact_groups' lists, group by group, are compact's by pages, with
     stale bytes in the words past each block's plane bound; with ``wait`` False,
-    once wait_groups has waited for the groups' SMEM copies."""
+    once wait_groups has waited for the groups' SMEM copies; with ``tile``, the pool
+    blocks read from fill_block_tile's tile instead of the table."""
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
@@ -264,16 +273,20 @@ def test_count_lists_and_compact_groups_match_compact(resolved, wait, trip_pages
     def kernel(
         bounds_ref, table_ref, mask_ref, words_out, counts_out, smem_out, *scratch
     ):
-        lists = dsa_gather.GatherScratch.of(scratch)
+        block_tile = scratch[-1] if tile else None
+        lists = dsa_gather.GatherScratch.of(scratch[:-1] if tile else scratch)
         blocks = (
             dsa_gather.PoolBlocks(
                 table_ref,
                 lambda row: row * pages,
                 lambda page: jnp.minimum(page, pages - 1),
+                block_tile,
             )
             if resolved
             else None
         )
+        if tile:
+            dsa_gather.fill_block_tile(blocks, vrows, pages)
         selection = Selection(mask_ref, bounds_ref)
         dsa_gather.count_lists(selection, lists, 0, sequence_rows)
         groups = vrows // dsa_gather.list_group_rows(selection)
@@ -303,6 +316,8 @@ def test_count_lists_and_compact_groups_match_compact(resolved, wait, trip_pages
         pl.BlockSpec(memory_space=pltpu.SMEM),
     )
     scratch = list(dsa_gather.scoped_scratch(vrows, sequence_rows))
+    if tile:
+        scratch.append(pltpu.VMEM((vrows, 128), jnp.int32))
     words, counts, check = pl.pallas_call(
         kernel,
         out_shape=(
