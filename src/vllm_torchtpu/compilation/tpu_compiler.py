@@ -918,8 +918,10 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
+        started = time.monotonic()
         with torch._guards.tracing(tracing_ctx):
             compiled_fn = _tpu_backend(graph, example_inputs)
+        backend_finished = time.monotonic()
 
         # Read `serialize` off the object TpuBackend returned, before any
         # wrapping: the unwrap below replaces it with a plain closure that does
@@ -935,6 +937,13 @@ class TpuCompilerAdaptor(CompilerInterface):
                     "not be cached: %s",
                     e,
                 )
+        logger.info(
+            "[TpuCompilerAdaptor] Backend call finished: backend=%.3fs "
+            "bundle=%.3fs serializable=%s",
+            backend_finished - started,
+            time.monotonic() - backend_finished,
+            entry is not None,
+        )
         return compiled_fn, entry
 
     def _reload_compiled(
@@ -1151,10 +1160,15 @@ class TpuCompilerAdaptor(CompilerInterface):
             # The temp name is unique per attempt, like _link_artifact's: two
             # writers of the same path (e.g. pods sharing a cache root, which
             # can share a PID) must not interleave into one temp file.
+            started = time.monotonic()
             with open(tmp_path, "wb") as f:
                 pickle.dump(payload, f)
             os.replace(tmp_path, path)
-            logger.info("[TpuCompilerAdaptor] Saved compiled artifact to %s", path)
+            logger.info(
+                "[TpuCompilerAdaptor] Saved compiled artifact to %s in %.3fs",
+                path,
+                time.monotonic() - started,
+            )
             return True
         except Exception as e:
             # Non-fatal by design: a failed save costs a recompile next run,
@@ -1179,12 +1193,14 @@ class TpuCompilerAdaptor(CompilerInterface):
         With `fingerprint` (another rank's artifact), it must also have been
         built from exactly this graph.
         """
+        started = time.monotonic()
         try:
             with open(path, "rb") as f:
                 payload = pickle.load(f)
         except Exception as e:
             logger.warning("[TpuCompilerAdaptor] Unreadable artifact %s: %s", path, e)
             return None
+        read_finished = time.monotonic()
 
         reason = None
         if not isinstance(payload, TpuCompilationHandle):
@@ -1218,8 +1234,9 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
             return None
 
+        rebuild_started = time.monotonic()
         try:
-            return _deserialize_entry(payload.entry)
+            compiled_fn = _deserialize_entry(payload.entry)
         except Exception as e:
             logger.warning(
                 "[TpuCompilerAdaptor] Could not replay artifact %s, recompiling: %s",
@@ -1227,6 +1244,14 @@ class TpuCompilerAdaptor(CompilerInterface):
                 e,
             )
             return None
+        logger.info(
+            "[TpuCompilerAdaptor] Loaded compiled artifact %s: "
+            "read_and_unpickle=%.3fs rebuild=%.3fs",
+            path,
+            read_finished - started,
+            time.monotonic() - rebuild_started,
+        )
+        return compiled_fn
 
     @staticmethod
     def parse_cache_dir(cache_dir: str | None) -> tuple[str, str, str] | None:
@@ -1428,7 +1453,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         subgroup compiles and the others replay it.
         """
         timeout_s = getattr(_peer_wait, "timeout_s", 0.0)
-        deadline = time.monotonic() + timeout_s
+        started = time.monotonic()
+        deadline = started + timeout_s
         allowed = getattr(_peer_wait, "allowed_dirs", None)
         seen_inodes: set[tuple[int, int]] = set()
         peer_failed_other = False
@@ -1438,9 +1464,10 @@ class TpuCompilerAdaptor(CompilerInterface):
             failed = self._peer_failed(key, fingerprint, allowed_dirs=allowed)
             if failed is not None:
                 logger.info(
-                    "[TpuCompilerAdaptor] %s: its owner could not save it; "
-                    "compiling it here instead of waiting",
+                    "[TpuCompilerAdaptor] %s: its owner could not save it "
+                    "after waiting %.3fs; compiling it here",
                     failed,
+                    time.monotonic() - started,
                 )
                 return None
             if allowed is None and self._peer_failed(key, None) is not None:
@@ -1448,6 +1475,14 @@ class TpuCompilerAdaptor(CompilerInterface):
                 break
             time.sleep(_PEER_POLL_S)
             paths = self._peer_paths(key, allowed_dirs=allowed)
+        if timeout_s > 0:
+            logger.info(
+                "[TpuCompilerAdaptor] Peer artifact lookup for %s: "
+                "elapsed=%.3fs found=%s",
+                key,
+                time.monotonic() - started,
+                bool(paths),
+            )
         replayed = self._try_replay_paths(
             paths, graph, was_wrapped, fingerprint, seen_inodes
         )
@@ -1465,17 +1500,29 @@ class TpuCompilerAdaptor(CompilerInterface):
         owner = self._claim(key, fingerprint, run_id)
         if owner == mine:
             return None
+        owner_started = time.monotonic()
         while not os.path.exists(owner):
             if self._owner_failed(owner, fingerprint):
                 logger.info(
-                    "[TpuCompilerAdaptor] %s: its owner could not save it; "
-                    "compiling it here instead of waiting",
+                    "[TpuCompilerAdaptor] %s: its owner could not save it "
+                    "after waiting %.3fs; compiling it here",
                     owner,
+                    time.monotonic() - owner_started,
                 )
                 return None
             if time.monotonic() >= deadline:
+                logger.info(
+                    "[TpuCompilerAdaptor] Timed out waiting for %s after %.3fs",
+                    owner,
+                    time.monotonic() - owner_started,
+                )
                 return None
             time.sleep(_PEER_POLL_S)
+        logger.info(
+            "[TpuCompilerAdaptor] Found subgroup artifact %s after %.3fs",
+            owner,
+            time.monotonic() - owner_started,
+        )
         return self._try_replay_paths(
             [owner], graph, was_wrapped, fingerprint, seen_inodes
         )
