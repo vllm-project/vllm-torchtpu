@@ -328,3 +328,67 @@ def test_patch_is_idempotent():
     _patch_vllm_dcp_fine_prefix_hits()
     assert kv_cache_utils.resolve_kv_cache_block_sizes is resolve
     assert kv_cache_coordinator.UnitaryKVCacheCoordinator.__init__ is init
+
+
+def _raiden_pd_config(role="kv_producer", connector="TPUMultiConnector"):
+    """The prefill's top-level connector: a Raiden P/D child next to a Raiden
+    CPU offload tier, as the engine sees it."""
+    children = [
+        {"kv_connector": "TPURaidenConnector", "kv_role": role},
+        {"kv_connector": "TPURaidenOffloadingConnector", "kv_role": "kv_both"},
+    ]
+    config = _stub_config()
+    config.kv_transfer_config = SimpleNamespace(
+        kv_connector=connector,
+        kv_connector_extra_config={"connectors": children},
+        is_kv_producer=role == "kv_producer",
+        is_kv_consumer=role == "kv_consumer",
+    )
+    return config
+
+
+@pytest.mark.parametrize("identity", ["0", "1"])
+def test_raiden_glm_producer_and_its_offload_tier_agree_on_the_hash_unit(
+    monkeypatch, identity
+):
+    """The engine resolves against the TPUMultiConnector, the offload tier
+    against its own child config, which always takes the fine unit. A Raiden
+    GLM producer reads no block hashes, so the engine takes it too, with or
+    without the DCP identity transfer (a PP x DCP producer has none)."""
+    monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+    monkeypatch.setenv("TPU_RAIDEN_GLM_ADMISSION", "1")
+    monkeypatch.setenv("TPU_RAIDEN_GLM_DCP_IDENTITY", identity)
+    mla = _kv_cache_config(_mla_spec())
+    engine = _resolve(mla, _raiden_pd_config())
+    offload_tier = _resolve(mla, _stub_config(connector="TPURaidenOffloadingConnector"))
+    assert engine == offload_tier == (LOGICAL_BLOCK, UNIT)
+
+
+@pytest.mark.parametrize("identity", ["0", "1"])
+def test_a_standalone_raiden_glm_producer_takes_the_fine_hash_unit(
+    monkeypatch, identity
+):
+    """A plain TPURaidenConnector producer, without a TPUMultiConnector around
+    it, reads no block hashes either."""
+    monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+    monkeypatch.setenv("TPU_RAIDEN_GLM_ADMISSION", "1")
+    monkeypatch.setenv("TPU_RAIDEN_GLM_DCP_IDENTITY", identity)
+    mla = _kv_cache_config(_mla_spec())
+    assert _resolve(mla, _raiden_pd_config(connector="TPURaidenConnector")) == (
+        LOGICAL_BLOCK,
+        UNIT,
+    )
+
+
+def test_raiden_hash_unit_stays_coarse_off_glm_admission_or_on_a_consumer(
+    monkeypatch,
+):
+    mla = _kv_cache_config(_mla_spec())
+    monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+    monkeypatch.setenv("TPU_RAIDEN_GLM_ADMISSION", "0")
+    assert _resolve(mla, _raiden_pd_config()) == (LOGICAL_BLOCK, LOGICAL_BLOCK)
+    monkeypatch.setenv("TPU_RAIDEN_GLM_ADMISSION", "1")
+    assert _resolve(mla, _raiden_pd_config(role="kv_consumer")) == (
+        LOGICAL_BLOCK,
+        LOGICAL_BLOCK,
+    )

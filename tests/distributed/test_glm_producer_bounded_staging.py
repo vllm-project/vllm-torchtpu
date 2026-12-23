@@ -15,9 +15,12 @@
 (TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING).
 
 Without the flag every GLM pool hints 0 and tpu-sync keeps each storage on
-the full host mirror. With it, a GLM producer that is a TP1 / PCP1 / DCP1
-pipeline stage hints every GLM pool ceil(max_model_len / block_size) pages
-(4,096 at 1,048,576 / 256), any other engine refuses to start, and a stage
+the full host mirror, except on a PP x DCP producer stage, which bounds its
+GLM pools at one page per scheduler block either way. With it, a GLM
+producer that is a TP1 / PCP1 / DCP1 pipeline stage hints every GLM pool
+ceil(max_model_len / block_size) pages (4,096 at 1,048,576 / 256), a
+TP == DCP stage ceil(max_model_len / (block_size * dcp)) (2,048 at DCP2),
+any other engine refuses to start, and a stage
 refuses to boot unless tpu-sync reports every storage bounded at
 leases x 4,096 pages of its own stride. The manifests are the GLM-5.2 PP8
 stage manifests of test_glm_pool_tags_per_stage.py (22 and 23 pools, one
@@ -78,7 +81,7 @@ PAGE_BYTES = {0: 1_462_272, 1: 1_575_936, 2: 1_542_144}
 ARENA_BYTES = {0: 11_978_932_224, 1: 12_910_067_712, 2: 12_633_243_648}
 SCOPE = (
     "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING=1 covers Raiden GLM producers "
-    "that are TP1 / PCP1 / DCP1 pipeline stages only"
+    "that are pipeline stages with PCP1 and TP1 / DCP1 or TP == DCP only"
 )
 
 # The run's log check for a flagged PP8 producer at leases=2. Counted
@@ -432,16 +435,20 @@ OUT_OF_SCOPE = {
         "not a pipeline stage",
     ),
     "glm_admission_off": ({}, {"glm": False}, "Raiden GLM admission is off"),
-    "tp2_stage": ({"tp_size": 2}, {}, "tensor_parallel_size=2 within the stage"),
+    "tp2_stage": (
+        {"tp_size": 2},
+        {},
+        "tensor_parallel_size=2 and decode_context_parallel_size=1 within the stage",
+    ),
+    "tp4_dcp2_stage": (
+        {"tp_size": 4, "dcp_size": 2},
+        {},
+        "tensor_parallel_size=4 and decode_context_parallel_size=2 within the stage",
+    ),
     "pcp2_stage": (
         {"pcp_size": 2},
         {},
         "prefill_context_parallel_size=2 within the stage",
-    ),
-    "dcp2_stage": (
-        {"tp_size": 2, "dcp_size": 2},
-        {},
-        "decode_context_parallel_size=2 within the stage",
     ),
     "qwen": ({}, {"glm": False, "qwen": True}, "Raiden GLM admission is off"),
     "kimi": (
@@ -480,6 +487,28 @@ def test_a_tp1_glm_pipeline_producer_starts_with_the_flag():
         assert worker._glm_producer_bounded_staging_scope_errors() == []
         assert worker._max_request_blocks() == HINT
         assert worker._glm_producer_staging_pages() == HINT
+
+
+@pytest.mark.parametrize("dcp", [2, 4])
+def test_a_tp_eq_dcp_glm_pipeline_producer_starts_with_the_flag(dcp):
+    # Each TP rank is one DCP shard of the stage and holds one page per
+    # scheduler block of PAGE * dcp tokens, so a max-length request touches
+    # HINT / dcp pages of each GLM pool on it.
+    with _env():
+        worker = _worker(pp_size=4, tp_size=dcp, dcp_size=dcp)
+        assert worker._glm_producer_bounded_staging_scope_errors() == []
+        assert worker._glm_producer_staging_pages() == HINT // dcp
+
+
+@pytest.mark.parametrize(("dcp", "pages"), [(2, 10), (4, 5)])
+def test_a_tp_eq_dcp_stage_rounds_its_hint_up(dcp, pages):
+    # 4700 tokens are 19 pages of 256 (an odd count), so rounding the page
+    # count down by dcp would give 9 at DCP2 and 4 at DCP4, one page short of
+    # ceil(4700 / 512) = 10 and ceil(4700 / 1024) = 5.
+    with _env():
+        worker = _worker(pp_size=4, tp_size=dcp, dcp_size=dcp, max_model_len=4700)
+        assert worker._max_request_blocks() == 19
+        assert worker._glm_producer_staging_pages() == pages
 
 
 def test_off_its_scope_the_hint_is_zero_and_says_so_once():
@@ -534,6 +563,26 @@ def test_without_the_flag_glm_pools_hint_zero():
     with _env(flag=False):
         worker = _worker()
         assert worker._raiden_staging_blocks_per_pool(manifest, None) == [0] * 23
+
+
+@pytest.mark.parametrize("dcp_size", [2, 4])
+def test_without_the_flag_a_pp_dcp_producer_hints_one_page_per_scheduler_block(
+    dcp_size,
+):
+    """A PP x TP/DCP producer stage ships one whole page per block_size * dcp
+    scheduler block, so its GLM pools are bounded with the flag off; the same
+    shape as a consumer keeps the full host mirror."""
+    manifest = _stage_manifest(1)
+    with _env(flag=False):
+        producer = _worker(pp_size=2, tp_size=dcp_size, dcp_size=dcp_size)
+        assert (
+            producer._raiden_staging_blocks_per_pool(manifest, None)
+            == [MAX_MODEL_LEN // (PAGE * dcp_size)] * 23
+        )
+        consumer = _worker(
+            is_producer=False, pp_size=2, tp_size=dcp_size, dcp_size=dcp_size
+        )
+        assert consumer._raiden_staging_blocks_per_pool(manifest, None) == [0] * 23
 
 
 def test_fa_and_gdn_hints_are_unchanged_without_the_flag():

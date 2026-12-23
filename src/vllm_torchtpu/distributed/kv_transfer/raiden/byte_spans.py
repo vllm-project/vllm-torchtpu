@@ -860,3 +860,75 @@ def lower_dsv4_row_spans(
         declared_bytes=sum(span.size_bytes for span in spans),
         dst_space_version=1,
     )
+
+
+def lower_glm_dcp_page_scatter_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    page_tokens: int,
+    src_dcp_size: int,
+    src_dcp_rank: int,
+    dst_dcp_size: int,
+    live_bytes_per_block: int,
+    block_ids: Sequence[int],
+) -> PoolSpanRegistration:
+    """Lower one DCP rank of a pipeline stage to a larger DCP destination.
+
+    Both legs page at their DCP interleave, so a page holds one interleave
+    chunk of the request: global page ``g`` sits on source rank
+    ``g % src_dcp_size`` at local page ``g // src_dcp_size``, and on
+    destination rank ``g % dst_dcp_size`` at local page ``g // dst_dcp_size``.
+    Every page ships whole. This rank feeds the destination ranks congruent
+    to it modulo ``src_dcp_size``, each with the same number of pages; pages
+    past the request repeat this rank's last page, and decode never reads
+    them before overwriting them.
+    """
+    if not tag:
+        raise ValueError("pool tag must not be empty")
+    if num_tokens <= 0:
+        raise ValueError("num_tokens must be positive")
+    if page_tokens <= 0 or live_bytes_per_block <= 0:
+        raise ValueError("page_tokens and live_bytes_per_block must be positive")
+    if src_dcp_size <= 0 or not 0 <= src_dcp_rank < src_dcp_size:
+        raise ValueError(
+            f"src_dcp_rank {src_dcp_rank} is outside src_dcp_size {src_dcp_size}"
+        )
+    if dst_dcp_size <= 0 or dst_dcp_size % src_dcp_size:
+        raise ValueError(
+            "the destination DCP size must be a multiple of the source's: "
+            f"dst_dcp_size={dst_dcp_size}, src_dcp_size={src_dcp_size}"
+        )
+    scheduler_block_tokens = page_tokens * src_dcp_size
+    num_blocks = (num_tokens + scheduler_block_tokens - 1) // scheduler_block_tokens
+    if len(block_ids) != num_blocks:
+        raise ValueError(
+            "block_ids must cover the complete request scheduler block set: "
+            f"got {len(block_ids)}, expected {num_blocks} for {num_tokens} "
+            f"tokens at {page_tokens} per page and DCP {src_dcp_size}"
+        )
+    last_page = (num_tokens - 1) // page_tokens
+    pages_per_dst = last_page // dst_dcp_size + 1
+    dst_per_src = dst_dcp_size // src_dcp_size
+    spans = []
+    for j in range(dst_per_src):
+        dst_unit = src_dcp_rank + src_dcp_size * j
+        for m in range(pages_per_dst):
+            local_page = j + dst_per_src * m
+            spans.append(
+                PoolByteSpan(
+                    src_block_ordinal=min(local_page, num_blocks - 1),
+                    src_offset_bytes=0,
+                    dst_block_index=0,
+                    dst_offset_bytes=m * live_bytes_per_block,
+                    size_bytes=live_bytes_per_block,
+                    dst_unit_ordinal=dst_unit if dst_dcp_size > 1 else None,
+                )
+            )
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(int(block_id) for block_id in block_ids),
+        spans=tuple(spans),
+        declared_bytes=len(spans) * live_bytes_per_block,
+        dst_space_version=1,
+    )

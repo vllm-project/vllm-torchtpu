@@ -1357,10 +1357,10 @@ def _raiden_children(kv_transfer_config) -> list[dict] | None:
     return list(children)
 
 
-def _is_raiden_glm_dcp_identity_producer(kv_transfer_config) -> bool:
-    """A TPURaidenConnector producer under TPU_RAIDEN_GLM_DCP_IDENTITY, alone or
-    as the single P/D child of a TPUMultiConnector next to Raiden offload tiers."""
-    if not (envs.use_raiden_glm_admission() and envs.TPU_RAIDEN_GLM_DCP_IDENTITY):
+def _is_raiden_glm_producer(kv_transfer_config) -> bool:
+    """A TPURaidenConnector producer under Raiden GLM admission, alone or as the
+    single P/D child of a TPUMultiConnector next to Raiden offload tiers."""
+    if not envs.use_raiden_glm_admission():
         return False
     children = _raiden_children(kv_transfer_config)
     if children is None:
@@ -1376,12 +1376,15 @@ def _is_raiden_glm_dcp_identity_producer(kv_transfer_config) -> bool:
 def _fine_prefix_hashes_safe(kv_transfer_config) -> bool:
     """Whether this connector config tolerates sub-block (fine) block hashes.
 
-    The Raiden GLM DCP identity producer reads none, and under the identity
-    transfer a Raiden CPU offload tier takes its tokens_per_hash from this same
-    resolve (_patch_vllm_offloading_config_build). A TPUMultiConnector child is
-    resolved against its own config (the child's), so the offload child must
-    reach the same answer as the engine, which sees the parent."""
-    if _is_raiden_glm_dcp_identity_producer(kv_transfer_config):
+    A Raiden GLM producer reads none: it ships whole pages by block id (under
+    the DCP identity transfer, from a PP x DCP stage, and from a TP1 pipeline
+    stage). A TPUMultiConnector
+    child is resolved against its own config, and a Raiden CPU offload tier
+    always takes the fine unit there (`_patch_vllm_offloading_config_build`),
+    so the engine, which sees the parent, must take it too. Otherwise the
+    engine hashes every logical block while the tier keys a chunk per fine
+    hash, and its lookup asserts on the first prompt longer than a chunk."""
+    if _is_raiden_glm_producer(kv_transfer_config):
         return True
     return bool(
         envs.use_raiden_glm_admission()
@@ -1452,15 +1455,15 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
 
     Opt-in: only a single full-attention (incl. MLA) group under DCP with
     prefix caching, no PCP, no KV connector other than a CPU offloading one
-    or a Raiden GLM DCP identity producer, and an explicit
+    or a Raiden GLM producer, and an explicit
     ``--prefix-match-unit`` smaller than the logical block (block_size * dcp).
     Everything else keeps upstream behavior (hash == scheduler block).
 
     Offloading connectors chunk at the logical block and key each chunk by its
     last fine hash, so they work with a finer hash unit; see
     ``_patch_vllm_offload_fine_prefix_alignment`` for the one load case that
-    needs care. A Raiden GLM DCP identity producer reads no block hashes: it
-    ships whole pages.
+    needs care. A Raiden GLM producer reads no block hashes: it ships pages
+    by block id, with or without the DCP identity transfer.
     """
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
@@ -1477,8 +1480,8 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
         or dcp <= 1
         or parallel_config.prefill_context_parallel_size != 1
         # P/D connectors consume block hashes at block granularity. CPU
-        # offloading connectors do not, nor does a Raiden GLM DCP identity
-        # producer (it ships whole pages) with a Raiden offload tier next to it
+        # offloading connectors do not, nor does a Raiden GLM producer (it
+        # ships pages by block id) with a Raiden offload tier next to it
         # (keyed by the runtime hash size).
         or (
             vllm_config.kv_transfer_config is not None
