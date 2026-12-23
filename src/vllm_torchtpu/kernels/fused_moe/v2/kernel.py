@@ -1504,6 +1504,20 @@ def _build_fused_ep_moe_kernel(
                     slab_base + gather_payload_rows, jnp.int32(1) - wslot
                 )
 
+        def unrolled_loop(count, body, carry, unroll=4):
+            """`lax.fori_loop(0, count, body, carry)` over a traced count, its
+            body emitted `unroll` times a step so one entry's loads overlap
+            the previous one's arithmetic; the remainder runs singly."""
+
+            def step(i, c):
+                for u in range(unroll):
+                    c = body(i * unroll + u, c)
+                return c
+
+            main = count // unroll
+            carry = lax.fori_loop(0, main, step, carry)
+            return lax.fori_loop(main * unroll, count, body, carry)
+
         def absorb_list_copies():
             """The pre-sum list's two HBM -> SMEM copies, whole length."""
             return [
@@ -1526,16 +1540,17 @@ def _build_fused_ep_moe_kernel(
                 ).start()
                 return carry
 
-            lax.fori_loop(0, count, one, jnp.int32(0))
+            unrolled_loop(count, one, jnp.int32(0))
 
         def add_partners(parity, row_base, start, count):
             """Add the staged partner rows of entries [start, start + count),
             each times its weight ratio, into its absorber's bf16 word row in
             the tile starting at slab row `row_base`. A word's low and high
             halves widen exactly to f32; an absorber's entries are adjacent,
-            so its row is read at its first, summed in f32 and rounded back
-            (as `_store_wire_words` rounds) once, at its last -- per chunk,
-            where a group straddles one."""
+            so its row is read at its first and summed in f32, and the store
+            its last entry makes holds the sum rounded back once (as
+            `_store_wire_words` rounds) -- per chunk, where a group
+            straddles one."""
             hi_mask = jnp.uint32(0xFFFF0000)
 
             def halves(x):
@@ -1550,26 +1565,22 @@ def _build_fused_ep_moe_kernel(
             def one(j, acc):
                 row = absorber_row(j)
                 prev = absorber_row(jnp.maximum(j - 1, 0))
-                nxt = absorber_row(jnp.minimum(j + 1, count - 1))
                 first = jnp.logical_or(j == 0, prev != row)
-                last = jnp.logical_or(j == count - 1, nxt != row)
                 ratio = absorb_ratio_sm[start + j]
                 own_lo, own_hi = halves(out_vm[parity, row - row_base])
                 part_lo, part_hi = halves(pbuf_vm[j])
                 acc_lo = jnp.where(first, own_lo, acc[0]) + ratio * part_lo
                 acc_hi = jnp.where(first, own_hi, acc[1]) + ratio * part_hi
-
-                @pl.when(last)
-                def _():
-                    out_vm[parity, row - row_base] = pltpu.pack_elementwise(
-                        [acc_lo, acc_hi], packed_dtype=jnp.bfloat16
-                    )
-
+                # Stored at every entry, so no branch; the group's last store
+                # is the one that stays.
+                out_vm[parity, row - row_base] = pltpu.pack_elementwise(
+                    [acc_lo, acc_hi], packed_dtype=jnp.bfloat16
+                )
                 return acc_lo, acc_hi
 
             words = out_vm.shape[2:]
             zero = jnp.zeros(words, jnp.float32)
-            lax.fori_loop(0, count, one, (zero, zero))
+            unrolled_loop(count, one, (zero, zero))
 
         def tiles_of(e):
             """How many tile_m-row tiles expert e's slab rows take."""
