@@ -201,14 +201,14 @@ def block_scores_loop_call(work, tile_info, seq_pages, nwork, q_rows, index_cach
 
 # ---- flat walk: the work items' chunks as one stream, a fixed number per loop step ----
 FLAT_CHUNK = mi._PAGES_PER_CHUNK  # pages per paired transposed dot (the decode tiles' chunk)
-_W, _K, _NW, _NK, _NCHUNKS, _PROW, _PCOL = range(7)  # flat walk state (SMEM i32[8])
+_W, _K, _NW, _NK, _NCHUNKS, _PROW, _PCOL, _CNT = range(8)  # flat walk state (SMEM); _CNT + slot: pages in flight
 
 
 def flat_scratch_shapes(index_cache_shape, index_cache_dtype, table_shape, table_dtype, *, block_q=BLOCK_Q,
                         chunks=4, slots=SLOTS):
     """(scratch list, VMEM bytes) of the flat walk: page ring u32[slots, chunks * FLAT_CHUNK, rows, D] (VMEM),
     DMA[slots], table copy (SMEM), DMA[1] (table runs), the deferred chunk's scores f32[2 Bq, FLAT_CHUNK / 2 * S]
-    (VMEM), walk state SMEM i32[8]."""
+    (VMEM), walk state SMEM i32[_CNT + slots]."""
     _, rows, _, head_dim = index_cache_shape
     page_size = mi._page_tokens(rows, index_cache_dtype)
     pend = (2 * block_q, FLAT_CHUNK // 2 * page_size)
@@ -218,7 +218,7 @@ def flat_scratch_shapes(index_cache_shape, index_cache_dtype, table_shape, table
         pltpu.SMEM(tuple(table_shape), table_dtype),
         pltpu.SemaphoreType.DMA((1,)),
         pltpu.VMEM(pend, jnp.float32),
-        pltpu.SMEM((8,), jnp.int32),
+        pltpu.SMEM((_CNT + slots,), jnp.int32),
     ]
     return shapes, slots * chunks * FLAT_CHUNK * rows * head_dim * 4 + pend[0] * pend[1] * 4
 
@@ -236,10 +236,11 @@ class _Flat:
     (one request's `group`-page group each), split into ceil(live / FLAT_CHUNK) chunks and scored as one stream,
     `chunks` per loop step, each chunk against its own tile's query rows. Every step runs one straight-line body,
     so a request boundary costs no MXU fill / drain and the next pages' descriptors are spread evenly over the
-    chunks (FLAT_CHUNK per chunk, `ahead` steps ahead). Each chunk is the per-item body's dot and lane maxima, so
-    the live pages' scores are its bits; a page slot past a chunk's live pages copies a distinct filler page (its
-    maxima land in columns past the request's pages, never read), and the last step's slots past the last chunk
-    repeat that chunk (the same values to the same place). Columns of chunks past a request's last live chunk keep
+    chunks (a chunk's live pages, `ahead` steps ahead; a step waits for the count its slot was issued). Each chunk
+    is the per-item body's dot and lane maxima, so the live pages' scores are its bits; a page slot past a chunk's
+    live pages is not copied (stale finite int4 keys, non-finite slot scales zeroed, as the per-item body's pages past
+    the request's end: its maxima land in columns past the request's pages, never read), and the last step's slots
+    past the last chunk repeat that chunk (the same values to the same place). Columns of chunks past a request's last live chunk keep
     whatever the output held (the per-item body writes zeros there): a reader must mask past-the-end columns NaN-safely,
     as the candidates' `where(visible, s, -inf)` does."""
 
@@ -287,22 +288,34 @@ class _Flat:
         return jnp.where(last | more, w, w + 1), jnp.where(last, k, jnp.where(more, k + 1, 0))
 
     def chunk_copy(self, it, k, slot, pos):
-        """g -> the copy of page g of chunk `k` of the item `it` (`item()`) into ring `slot` at chunk position
-        `pos`."""
+        """(g -> the copy of page g of chunk `k` of the item `it` (`item()`) into ring `slot` at chunk position
+        `pos`, the chunk's live pages): only pages below the live count are read from the table and copied."""
         _, base, _, live, _ = it
-        chunk_live, chunk_base = live - k * FLAT_CHUNK, base + k * FLAT_CHUNK
+        chunk_live, chunk_base = jnp.minimum(live - k * FLAT_CHUNK, FLAT_CHUNK), base + k * FLAT_CHUNK
         run = page_table_lib.run_start(self.table_ref, chunk_base) if self.run_safe else None
 
         def copy(g):
             entry = (page_table_lib.load_run(self.table_ref, run, g) if self.run_safe
                      else page_table_lib.load(self.table_ref, chunk_base + g))
-            filler = (min(pos * FLAT_CHUNK + g, self.num_pages - 1) if isinstance(pos, int)
-                      else jnp.minimum(pos * FLAT_CHUNK + g, self.num_pages - 1))
-            page = jnp.where(g < chunk_live, entry, filler)
-            return pltpu.make_async_copy(self.words.at[page], self.buf.at[slot, pos * FLAT_CHUNK + g],
+            return pltpu.make_async_copy(self.words.at[entry], self.buf.at[slot, pos * FLAT_CHUNK + g],
                                          self.sems.at[slot])
 
-        return copy
+        return copy, chunk_live
+
+    def start_chunk(self, copy, live, g=None):
+        """Start page `g` (default all) of a chunk (`chunk_copy`) when it is below `live`."""
+        for p in range(FLAT_CHUNK) if g is None else (g,):
+            pl.when(p < live)(functools.partial(copy(p).start, priority=p % 2))
+
+    def wait_slot(self, slot):
+        """Wait for the pages started into ring `slot` (their count in the walk state): one wait per set bit."""
+        cnt = self.walk[_CNT + slot]
+        n = 1
+        while n <= self.chunks * FLAT_CHUNK:
+            fake = pltpu.make_async_copy(self.words.at[pl.ds(0, n)], self.buf.at[slot, pl.ds(0, n)],
+                                         self.sems.at[slot])
+            pl.when((cnt & n) != 0)(fake.wait)
+            n *= 2
 
     def num_steps(self):
         return jnp.maximum(jax.lax.div(self.walk[_NCHUNKS] + (self.chunks - 1), jnp.int32(self.chunks)), 1)
@@ -320,17 +333,19 @@ class _Flat:
         self.walk[_NCHUNKS] = jax.lax.fori_loop(0, self.nwork, count, 0)
         nsteps = self.num_steps()
 
+        for s in range(self.ahead):
+            self.walk[_CNT + s] = 0
+
         def chunk(i, wk):
             w, k = wk
             s, pos = i // self.chunks, i % self.chunks
-
             it = self.item(w)
 
             @pl.when(s < nsteps)
             def _():
-                copy = self.chunk_copy(it, k, s, pos)
-                for g in range(FLAT_CHUNK):
-                    copy(g).start(priority=g % 2)
+                copy, live = self.chunk_copy(it, k, s, pos)
+                self.start_chunk(copy, live)
+                self.walk[_CNT + s] = self.walk[_CNT + s] + live
 
             return self.advance(w, k, i, it[3])
 
@@ -366,19 +381,21 @@ class _Flat:
         slot = jax.lax.rem(step, jnp.int32(self.slots))  # step >= 0: no sign fix-ups
         next_slot = jax.lax.rem(step + self.ahead, jnp.int32(self.slots))
         issue_on = step + self.ahead < self.num_steps()
-        n = self.chunks * FLAT_CHUNK
-        pltpu.make_async_copy(self.words.at[pl.ds(0, n)], self.buf.at[slot], self.sems.at[slot]).wait()
+        self.wait_slot(slot)
         self.flush()
         w, k, nw, nk = (self.walk[i] for i in (_W, _K, _NW, _NK))
         num_chunks = self.walk[_NCHUNKS]
+        issued = jnp.int32(0)
         for pos in range(count):
             it, nit = self.item(w), self.item(nw)
             tile, _, first, _, row0 = it
-            copy = self.chunk_copy(nit, nk, next_slot, pos)
+            copy, live = self.chunk_copy(nit, nk, next_slot, pos)
+            live = jnp.where(issue_on, live, 0)
+            issued = issued + live
 
-            def issue(j, copy=copy):
+            def issue(j, copy=copy, live=live):
                 for g in (2 * j, 2 * j + 1):
-                    pl.when(issue_on)(functools.partial(copy(g).start, priority=g % 2))
+                    self.start_chunk(copy, live, g)
 
             q = self.q_v[pl.ds(pl.multiple_of(row0, mi._ROW_ALIGN), self.block_q), :]
             s = mi._chunk_maxima_t(mi._paired_query(q.astype(jnp.bfloat16)), self.buf.at[slot], pos * FLAT_CHUNK,
@@ -395,6 +412,7 @@ class _Flat:
             w, k = self.advance(w, k, idx, it[3], num_chunks)
             nw, nk = self.advance(nw, nk, idx + self.ahead * self.chunks, nit[3], num_chunks)
         self.walk[_W], self.walk[_K], self.walk[_NW], self.walk[_NK] = w, k, nw, nk
+        self.walk[_CNT + next_slot] = issued
 
 
 def block_scores_flat_prologue(part, *refs, block_q=BLOCK_Q, group=PAGES_PER_STEP):
