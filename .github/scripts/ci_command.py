@@ -864,10 +864,10 @@ def handle_comment(
         else:
             extras_note = ", ".join(extras) if extras else "none"
             extras_set = set(extras)
-            if (
-                {"all", "nightly-suite"} & extras_set
-                or {"functional", "perf-full"} <= extras_set
-            ):
+            if {"all", "nightly-suite"} & extras_set or {
+                "functional",
+                "perf-full",
+            } <= extras_set:
                 extras_note += ", ~3–4h of TPU; the queue waits for it"
             elif {"functional", "perf-full"} & extras_set:
                 extras_note += ", extended TPU run; the queue waits for it"
