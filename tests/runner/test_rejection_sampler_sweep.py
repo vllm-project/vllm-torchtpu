@@ -94,6 +94,7 @@ def _logits(dummy_logits, bonus_logits_indices, target_logits_indices):
 
 def _runner():
     runner = SimpleNamespace(
+        vllm_config=None,
         _is_async_drafter=True,
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         rejection_sampler=_Sampler(),
@@ -340,6 +341,7 @@ def test_rotated_sweep_holds_no_collective(
     # The top-k candidate path needs whole CANDIDATE_BLOCKs of vocab.
     vocab_size = 2 * CANDIDATE_BLOCK if optional_paths else 16
     runner = SimpleNamespace(
+        vllm_config=None,
         _is_async_drafter=True,
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         rejection_sampler=rs.RejectionSampler(spec_config, torch.device("cpu")),

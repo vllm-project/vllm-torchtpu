@@ -48,6 +48,7 @@ def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleName
         )
     )
     runner = SimpleNamespace(
+        vllm_config=None,
         input_batch=SimpleNamespace(
             req_ids=["r0"], all_greedy=all_greedy, no_top_k=True, no_top_p=True
         ),
@@ -381,11 +382,22 @@ def test_all_greedy_spec_verify_chunk_gathers_no_draft_probs() -> None:
     assert out[:2].tolist() == [[30, 50], [31, 51]]
 
 
-def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter() -> None:
+def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """With ``tpu_verify_fused=True``, a probabilistic DSpark drafter skips
     ``_sample_spec_verify_fused`` and uses the separate path that gathers
     ``draft_probs``; a non-probabilistic drafter still takes the fused path."""
     from vllm_torchtpu.additional_config_flags import VERIFY_FUSED_KEY
+
+    real_rand = torch.rand
+
+    def _cpu_rand(*args, **kwargs):
+        if kwargs.get("device") == torch.device("tpu"):
+            kwargs = {**kwargs, "device": torch.device("cpu")}
+        return real_rand(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "rand", _cpu_rand)
 
     class _FakeTpuLogits(torch.Tensor):
         @property
