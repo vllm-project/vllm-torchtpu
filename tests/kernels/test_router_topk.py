@@ -24,7 +24,13 @@ import pytest
 import torch
 from jax import lax
 
-from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, select
+from vllm_torchtpu.kernels.router_topk import (
+    BIASED_BLOCK_ROWS,
+    MAX_BLOCK_ROWS,
+    select,
+    select_biased,
+    supports_biased,
+)
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 EXPERTS = 512
@@ -164,3 +170,106 @@ def test_kernel_ties_and_nan_match_the_reference():
 def test_grid_rounds_up_over_the_tuned_block(rows, grid):
     block = min(MAX_BLOCK_ROWS, rows)
     assert -(-rows // block) == grid
+
+
+BIASED_EXPERTS = 128
+BIASED_TOPK = 6
+
+
+def _biased_reference(scores_np, bias_np, topk=BIASED_TOPK):
+    """The routing the kernel replaces: rowmax ids on scores + bias, then a
+    gather of the unbiased scores."""
+    scores = torch.from_numpy(scores_np)
+    _, ids = rowmax_topk(scores + torch.from_numpy(bias_np), topk)
+    return scores.gather(-1, ids.long()).numpy(), ids.numpy()
+
+
+def _sigmoid_inputs(rows, experts=BIASED_EXPERTS, seed=0):
+    rng = np.random.default_rng(seed + rows)
+    logits = rng.standard_normal((rows, experts), dtype=np.float32) * 2.0
+    scores = torch.from_numpy(logits).sigmoid().numpy()
+    bias = (rng.standard_normal(experts, dtype=np.float32) * 0.5).astype(np.float32)
+    return scores, bias
+
+
+@pytest.mark.parametrize(
+    "rows", [1, 16, 32, 100, BIASED_BLOCK_ROWS, BIASED_BLOCK_ROWS + 24, 3000, 8192]
+)
+def test_biased_kernel_matches_select_then_gather(rows):
+    """Bit for bit, including row counts that leave a partial last block."""
+    scores, bias = _sigmoid_inputs(rows)
+    kw, ki = select_biased(
+        jnp.asarray(scores), jnp.asarray(bias), BIASED_TOPK, interpret=True
+    )
+    rw, ri = _biased_reference(scores, bias)
+    assert np.asarray(ki).shape == (rows, BIASED_TOPK)
+    np.testing.assert_array_equal(np.asarray(ki), ri)
+    np.testing.assert_array_equal(np.asarray(kw), rw)
+
+
+@pytest.mark.parametrize("experts", [8, 24, 96, 128])
+def test_biased_kernel_odd_group_counts(experts):
+    """Expert counts whose 8-expert groups do not halve evenly keep every group."""
+    scores, bias = _sigmoid_inputs(64, experts=experts, seed=experts)
+    topk = min(BIASED_TOPK, experts)
+    kw, ki = select_biased(jnp.asarray(scores), jnp.asarray(bias), topk, interpret=True)
+    rw, ri = _biased_reference(scores, bias, topk)
+    np.testing.assert_array_equal(np.asarray(ki), ri)
+    np.testing.assert_array_equal(np.asarray(kw), rw)
+
+
+def test_biased_kernel_ties_keep_the_lowest_expert():
+    # Binary fractions, so every biased sum below is exact.
+    scores = np.full((4, BIASED_EXPERTS), 0.5, dtype=np.float32)
+    bias = np.zeros(BIASED_EXPERTS, dtype=np.float32)
+    bias[120] = 0.125
+    scores[0, 120] = 0.375  # biased tie with the rest of the row
+    scores[1, 70:80] = 0.875  # tie across an 8-expert group boundary
+    scores[2, 3] = 0.75
+    scores[2, 120] = 0.625  # biased tie with expert 3; the weights differ
+    scores[3, ::17] = 0.875
+    kw, ki = select_biased(
+        jnp.asarray(scores), jnp.asarray(bias), BIASED_TOPK, interpret=True
+    )
+    rw, ri = _biased_reference(scores, bias)
+    ki, kw = np.asarray(ki), np.asarray(kw)
+    np.testing.assert_array_equal(ki, ri)
+    np.testing.assert_array_equal(kw, rw)
+    assert ki[0].tolist() == list(range(BIASED_TOPK))
+    assert ki[1].tolist() == list(range(70, 70 + BIASED_TOPK))
+    assert ki[2, :2].tolist() == [3, 120]
+    assert kw[2, :2].tolist() == [0.75, 0.625]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param(np.nan, id="nan"),
+        pytest.param(-np.inf, id="neg_inf"),
+        pytest.param(np.finfo(np.float32).min, id="neg_flt_max"),
+    ],
+)
+def test_biased_kernel_rows_at_the_sentinel_select_distinct_experts(bad):
+    scores, bias = _sigmoid_inputs(3)
+    scores[0] = bad  # whole row
+    scores[1, :20] = bad  # part of a row
+    kw, ki = select_biased(
+        jnp.asarray(scores), jnp.asarray(bias), BIASED_TOPK, interpret=True
+    )
+    rw, ri = _biased_reference(scores, bias)
+    ki, kw = np.asarray(ki), np.asarray(kw)
+    np.testing.assert_array_equal(ki, ri)
+    np.testing.assert_array_equal(kw, rw)  # NaN positions compare equal too
+    for row in ki:
+        assert len(set(row.tolist())) == BIASED_TOPK
+    assert ki[1].min() >= 20
+
+
+def test_supports_biased_router_shapes():
+    assert supports_biased(128, 6)
+    assert supports_biased(96, 8)
+    assert not supports_biased(100, 6)  # not whole 8-expert groups
+    assert not supports_biased(256, 8)  # not measured past 128 experts
+    assert not supports_biased(8, 10)
+    with pytest.raises(ValueError, match="does not serve"):
+        select_biased(jnp.zeros((4, 256)), jnp.zeros(256), 8, interpret=True)

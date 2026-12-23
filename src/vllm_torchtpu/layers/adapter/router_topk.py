@@ -21,7 +21,11 @@ elsewhere as the identical plain-torch algorithm in
 import torch
 from torch.tpu import pallas
 
-from vllm_torchtpu.kernels.router_topk import router_topk
+from vllm_torchtpu.kernels.router_topk import (
+    router_topk,
+    router_topk_biased,
+    supports_biased,
+)
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 
@@ -33,10 +37,16 @@ def _fake_router_topk(scores: torch.Tensor, topk: int):
     )
 
 
+def _fake_router_topk_biased(scores: torch.Tensor, bias: torch.Tensor, topk: int):
+    return _fake_router_topk(scores, topk)
+
+
 # Registered at import, not lazily: this op is called from inside the MoE
 # forward, and Dynamo cannot trace a lock-guarded registration there.
 _op = pallas.jax_op("pallas::moe_router_topk", router_topk)
 _op.register_fake(_fake_router_topk)
+_biased_op = pallas.jax_op("pallas::moe_router_topk_biased", router_topk_biased)
+_biased_op.register_fake(_fake_router_topk_biased)
 
 
 def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -48,3 +58,22 @@ def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.
             f"router top-k kernel expects [rows, experts], got {scores.shape}"
         )
     return _op(scores.float(), topk)
+
+
+def rowmax_select_biased(
+    scores: torch.Tensor, bias: torch.Tensor, topk: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``rowmax_select(scores + bias, topk)`` ids, weighted by ``scores`` at them.
+
+    On TPU one kernel does the bias add, the selection and the weight read for
+    router shapes ``supports_biased`` admits; otherwise the selection runs on
+    ``scores + bias`` and a gather reads the weights.
+    """
+    if scores.device.type == "tpu" and supports_biased(scores.shape[-1], topk):
+        if scores.dim() != 2:
+            raise ValueError(
+                f"router top-k kernel expects [rows, experts], got {scores.shape}"
+            )
+        return _biased_op(scores.float(), bias.float(), topk)
+    _, ids = rowmax_select(scores + bias, topk)
+    return scores.gather(-1, ids.long()), ids
