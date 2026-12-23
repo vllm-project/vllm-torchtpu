@@ -177,7 +177,13 @@ class _StubModelAdapter(ModelAdapter):
         return {"chunk": snapshot.row_start}
 
     def dummy_run(
-        self, num_tokens, num_reqs, profile_prefix=None, *, dp_lockstep=False
+        self,
+        num_tokens,
+        num_reqs,
+        profile_prefix=None,
+        *,
+        dp_lockstep=False,
+        through_handoff=False,
     ):
         raise AssertionError("not called by execute_model")
 

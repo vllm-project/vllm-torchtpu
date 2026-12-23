@@ -291,9 +291,9 @@ class ModelAdapter(ModelHooks, abc.ABC):
         """HBM bytes the KV cache takes, if the adapter sizes it itself.
 
         When not None, the worker uses this number as the KV budget in place
-        of the measured one, capped to the measured budget minus post-profile
-        reserves when the pipeline hand-off reserve is nonzero; the adapter is
-        responsible for leaving room for anything else its configuration needs.
+        of the measured one; the adapter is responsible for leaving room for
+        anything its configuration needs (including
+        `runner.pp_handoff_hbm_reserve_bytes()` under pipeline parallelism).
         """
         return None
 

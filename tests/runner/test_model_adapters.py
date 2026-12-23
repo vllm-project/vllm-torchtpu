@@ -73,8 +73,25 @@ class _Adapter(ModelAdapter):
         self.runner.kv_caches = list(caches.values())
         return caches
 
-    def dummy_run(self, num_tokens, num_reqs, profile_prefix=None, *, dp_lockstep):
-        self.calls.append(("dummy", num_tokens, num_reqs, profile_prefix, dp_lockstep))
+    def dummy_run(
+        self,
+        num_tokens,
+        num_reqs,
+        profile_prefix=None,
+        *,
+        dp_lockstep=False,
+        through_handoff=False,
+    ):
+        self.calls.append(
+            (
+                "dummy",
+                num_tokens,
+                num_reqs,
+                profile_prefix,
+                dp_lockstep,
+                through_handoff,
+            )
+        )
         return 1.5
 
 
@@ -266,7 +283,7 @@ def test_dummy_run_delegates_to_the_adapter():
         runner, 64, 4, 8, dp_lockstep=True, profile_prefix=128
     )
     assert ms == 1.5 and fenced == [1]
-    assert adapter.calls == [("dummy", 64, 4, 128, True)]
+    assert adapter.calls == [("dummy", 64, 4, 128, True, False)]
 
 
 @pytest.mark.parametrize(
@@ -458,7 +475,7 @@ def test_adapter_supports_one_stage_no_lora_and_the_async_drafter():
     TPUModelRunner._check_model_adapter_support(_support_runner())
     TPUModelRunner._check_model_adapter_support(
         _support_runner(
-            spec=NS(method="mtp", enable_adaptive_verification=False),
+            spec=_spec("mtp", eagle=True),
             async_drafter=True,
         )
     )
@@ -478,7 +495,7 @@ def test_adapter_supports_one_stage_no_lora_and_the_async_drafter():
         {
             "pp": 2,
             "pp_is_last": False,
-            "spec": _spec("dflash", eagle=False),
+            "spec": _spec("dflash", eagle=True),
             "async_drafter": False,
         },
         {
@@ -544,12 +561,12 @@ def test_pp_adapter_still_rejects_unsupported_configurations(kwargs, what):
         ({"lora": object()}, "LoRA"),
         ({"mm": True}, "multimodal inputs"),
         (
-            {"spec": NS(method="ngram", enable_adaptive_verification=False)},
+            {"spec": _spec("ngram", eagle=False)},
             "'ngram'",
         ),
         (
             {
-                "spec": NS(method="dspark", enable_adaptive_verification=True),
+                "spec": _spec("dspark", eagle=True, adaptive=True),
                 "async_drafter": True,
             },
             "adaptive verification",
