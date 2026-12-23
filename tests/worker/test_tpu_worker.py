@@ -1783,13 +1783,19 @@ _original_engine_run = EngineCoreProc.run_engine_core
 _PARENT_MARKER = "parent_process_only"
 
 
-def _check_engine_patches():
+def _check_engine_patches(stage: patch_registry.Stage):
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.engine import core
 
     assert _PARENT_MARKER not in patch_registry._applied
-    expected = {p.target for p in patch_registry.PATCHES if "engine_core" in p.stages}
+    # Engine-core-only patches (e.g. opt-in wait-overlap hooks) do not run at
+    # worker_init; require only engine_core patches registered for this stage.
+    expected = {
+        p.target
+        for p in patch_registry.PATCHES
+        if "engine_core" in p.stages and stage in p.stages
+    }
     assert expected <= patch_registry._applied
     assert (
         core.resolve_kv_cache_block_sizes is kv_cache_utils.resolve_kv_cache_block_sizes
@@ -1803,7 +1809,7 @@ def _check_engine_patches():
 
 
 def _engine_init(self, connection, *, engine_index, vllm_config):
-    _check_engine_patches()
+    _check_engine_patches("engine_core")
     assert engine_index == 0
     connection.send(("engine_core", os.getpid()))
     connection.close()
@@ -1822,7 +1828,7 @@ def _worker_entry(connection):
     )
 
     def before_worker_base(self, **kwargs):
-        _check_engine_patches()
+        _check_engine_patches("worker_init")
         assert (
             "vllm_torchtpu:_patch_vllm_disable_compile_ranges"
             in patch_registry._applied

@@ -139,6 +139,12 @@ PATCHES = (
         _ENGINE,
         vllm_config=True,
     ),
+    # TODO(https://github.com/vllm-project/vllm/pull/77240): Remove once vLLM
+    # provides SpinCondition wait hooks in shm_broadcast.py.
+    Patch(
+        "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
+        ("engine_core",),
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
