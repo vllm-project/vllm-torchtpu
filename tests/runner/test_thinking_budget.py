@@ -228,6 +228,7 @@ def _make_lifecycle_runner(
 ) -> TPUModelRunner:
     runner = object.__new__(TPUModelRunner)
     runner.device = torch.device("cpu")
+    runner.vllm_config = None
     runner.speculative_config = None
     runner.scheduler_config = SimpleNamespace(async_scheduling=True)
     runner.parallel_config = SimpleNamespace(

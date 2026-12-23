@@ -1402,8 +1402,9 @@ def test_spec_verify_bucket_reachable_prunes_impossible_pairs():
 )
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("has_samples", [False, True])
+@pytest.mark.parametrize("prompt_tail_accepted", [0, 3])
 def test_get_finished_kv_transfers_drains_invalid_block_ids(
-    stats_type, nested, has_samples
+    stats_type, nested, has_samples, prompt_tail_accepted
 ):
     leaf_stats = stats_type() if stats_type is not None else None
     if isinstance(leaf_stats, OffloadingConnectorStats):
@@ -1434,7 +1435,10 @@ def test_get_finished_kv_transfers_drains_invalid_block_ids(
     connector.get_block_ids_with_load_errors_group_index.return_value = 2
     connector.build_connector_worker_meta.return_value = {"jobs": []}
     connector.get_kv_connector_stats.return_value = stats
-    runner = SimpleNamespace(_stage_timing=MagicMock())
+    runner = SimpleNamespace(
+        _stage_timing=MagicMock(),
+        _pd_prompt_tail_accepted=prompt_tail_accepted,
+    )
     runner._stage_timing.take_samples.return_value = (cpu_samples, device_samples)
     scheduler_output = SimpleNamespace(finished_req_ids={"finished"})
 
@@ -1459,9 +1463,11 @@ def test_get_finished_kv_transfers_drains_invalid_block_ids(
         stats,
     )
     assert result[-1] is stats
+    assert runner._pd_prompt_tail_accepted == 0
     if isinstance(leaf_stats, TpuKVConnectorStats):
         assert leaf_stats.data["runner_cpu_issue_seconds"] == cpu_samples
         assert leaf_stats.data["runner_device_elapsed_seconds"] == device_samples
+        assert leaf_stats.reduce()["Prompt tail requests"] == prompt_tail_accepted
     else:
         assert stats == original_stats
     assert unrelated_stats.data == original_unrelated_data

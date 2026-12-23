@@ -371,6 +371,7 @@ def _make_update_states_runner() -> TPUModelRunner:
     runner._mamba_offset_seeded = set()
     runner._pre_async_results = None
     runner.requests = {}
+    runner.vllm_config = None
     runner.speculative_config = None
     runner._install_spec_token_room_guard = lambda: None
     return runner
@@ -521,6 +522,7 @@ def _make_sample_runner(
         # One chunk per step: the async-spec source holds max_num_reqs rows.
         _async_spec_source_rows=lambda: max_num_reqs,
         _stage_timing=MagicMock(),
+        _pd_prompt_tail_accepted=0,
     )
     runner._stage_timing.take_samples.return_value = ([], [])
     for fn in (

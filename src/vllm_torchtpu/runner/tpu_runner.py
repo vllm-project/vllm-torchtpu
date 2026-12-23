@@ -7046,6 +7046,20 @@ class TPUModelRunner(GPUModelRunner):
             async_scheduling=bool(self.scheduler_config.async_scheduling),
             speculative_config=self.speculative_config,
         )
+        if self._token_lookback is not None:
+            from vllm_torchtpu.additional_config_flags import pd_prompt_tail_window
+
+            tail_window = pd_prompt_tail_window(self.vllm_config)
+            lookback_span = (
+                self._token_lookback.depth + self._token_lookback.extra_spec_cols
+            )
+            if 0 < tail_window < lookback_span:
+                raise ValueError(
+                    f"additional_config.pd_prompt_tail ({tail_window}) must be at "
+                    f"least the token lookback span ({lookback_span} = depth "
+                    f"{self._token_lookback.depth} + extra_spec_cols "
+                    f"{self._token_lookback.extra_spec_cols})."
+                )
 
     def load_model(self) -> None:
         # The registered hooks (no-ops without a registration) and, when they

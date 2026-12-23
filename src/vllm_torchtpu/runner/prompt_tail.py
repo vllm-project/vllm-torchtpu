@@ -206,7 +206,7 @@ def _install_prompt_tail_add_request(batch: Any) -> None:
 
 
 def _required_margin(runner: Any) -> int:
-    lookback = getattr(runner, "_token_lookback", None)
+    lookback = runner._token_lookback
     lookback_span = (
         int(lookback.depth) + int(lookback.extra_spec_cols)
         if lookback is not None
@@ -220,7 +220,7 @@ def prepare_prompt_tails(
 ) -> None:
     """Accept prompts shipped as ``PromptTail`` (``additional_config.pd_prompt_tail``)
     and validate no admitted or cached request reads below its tail."""
-    tail_on = pd_prompt_tail_window(getattr(runner, "vllm_config", None)) > 0
+    tail_on = pd_prompt_tail_window(runner.vllm_config) > 0
     min_margin = _required_margin(runner)
     for new_req in scheduler_output.scheduled_new_reqs:
         if isinstance(new_req.prompt_token_ids, PromptTail):
@@ -239,9 +239,7 @@ def prepare_prompt_tails(
                 spec_method,
                 min_margin=min_margin,
             )
-            runner._pd_prompt_tail_accepted = (
-                getattr(runner, "_pd_prompt_tail_accepted", 0) + 1
-            )
+            runner._pd_prompt_tail_accepted += 1
     if not tail_on:
         return
     cached = scheduler_output.scheduled_cached_reqs

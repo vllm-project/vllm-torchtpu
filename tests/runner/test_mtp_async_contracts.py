@@ -69,6 +69,7 @@ def make_runner(device, monkeypatch, k):
     runner = object.__new__(TPUModelRunner)
     runner._min_tokens = MinTokensTracker()
     runner.device = device
+    runner.vllm_config = None
     runner.speculative_config = (
         SimpleNamespace(num_speculative_tokens=k, use_ngram_gpu=lambda: False)
         if k

@@ -448,6 +448,7 @@ def test_update_states_tracks_new_requests_and_forgets_finished_ones():
     runner._free_mamba_slots, runner._mamba_offset_seeded = [], set()
     runner._pre_async_results = None
     runner.requests = {}
+    runner.vllm_config = None
     runner.speculative_config = None
     runner._install_spec_token_room_guard = lambda: None
     new_req = SimpleNamespace(
@@ -483,6 +484,7 @@ def test_update_states_tracks_preempted_requests_again_on_resume(monkeypatch):
     )
     runner = object.__new__(TPUModelRunner)
     runner.device = torch.device("cpu")
+    runner.vllm_config = None
     runner.speculative_config = None
     runner.scheduler_config = SimpleNamespace(async_scheduling=True)
     runner.parallel_config = SimpleNamespace(

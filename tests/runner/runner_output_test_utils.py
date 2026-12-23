@@ -113,6 +113,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _modify_prev_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,
         _stage_timing=MagicMock(),
+        _pd_prompt_tail_accepted=0,
     )
     runner._stage_timing.take_samples.return_value = ([], [])
     for name in (
@@ -317,6 +318,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         mesh=None,
         _kv_cache_bundle=None,
         _stage_timing=MagicMock(),
+        _pd_prompt_tail_accepted=0,
         is_pooling_model=False,
         pcp_manager=None,
         _logits_at_dp_vocab_rows=lambda hs, idx: torch.zeros(idx.shape[0], 8),

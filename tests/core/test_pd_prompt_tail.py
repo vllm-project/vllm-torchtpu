@@ -191,45 +191,69 @@ class TestSchedulerTrimming:
         )
         assert pd_prompt_tail._refusal(_make_cfg()) is None
 
-    def test_patch_scheduler_init_wraps_schedule_per_instance_and_is_idempotent(
-        self, monkeypatch
+    def test_patch_scheduler_init_wraps_real_scheduler_and_is_idempotent(
+        self, tmp_path_factory
     ):
-        class _FakeScheduler:
-            def __init__(self, vllm_config):
-                self.vllm_config = vllm_config
-                self._nrd = _make_nrd(prompt_len=200, num_computed=180)
+        from vllm.config import KVTransferConfig
+        from vllm.v1.core.sched.scheduler import Scheduler
+        from vllm.v1.request import RequestStatus
 
-            def schedule(self):
-                out = SchedulerOutput.make_empty()
-                out.scheduled_new_reqs = [self._nrd]
-                return out
+        from tests.scheduler_test_utils import (
+            _build_real_scheduler,
+            _local_model_config,
+            _make_real_request,
+        )
 
-        monkeypatch.setattr(pd_prompt_tail, "Scheduler", _FakeScheduler)
         pd_prompt_tail.patch_scheduler_init()
-        wrapped_init = _FakeScheduler.__init__
+        wrapped_init = Scheduler.__init__
         pd_prompt_tail.patch_scheduler_init()
-        assert _FakeScheduler.__init__ is wrapped_init
+        assert Scheduler.__init__ is wrapped_init
 
-        # Eligible kv_consumer with pd_prompt_tail=64 trims scheduled_new_reqs.
-        sched_on = _FakeScheduler(_make_cfg(window=64))
-        out_on = sched_on.schedule()
-        nrd_on = out_on.scheduled_new_reqs[0]
+        model_config = _local_model_config(tmp_path_factory)
+        kv_cfg = KVTransferConfig(
+            kv_connector="ExampleConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"shared_storage_path": model_config.model},
+            kv_load_failure_policy="fail",
+        )
+        shared_prefix = list(range(100, 148))  # 3 full 16-token blocks
+
+        def _schedule_with_prefix_hit(window: int):
+            sched, hasher = _build_real_scheduler(
+                model_config,
+                scheduler_cls=Scheduler,
+                num_blocks=32,
+                max_num_batched_tokens=64,
+                kv_transfer_config=kv_cfg,
+                additional_config={PD_PROMPT_TAIL_KEY: window},
+            )
+            sched.connector = None
+            sched.requires_kv_delivery = False
+            seed_req = _make_real_request(
+                "seed", 64, hasher, seed=1, shared_prefix=shared_prefix
+            )
+            sched.add_request(seed_req)
+            sched.schedule()
+            sched.finish_requests(["seed"], RequestStatus.FINISHED_STOPPED)
+
+            req = _make_real_request(
+                "target", 64, hasher, seed=2, shared_prefix=shared_prefix
+            )
+            sched.add_request(req)
+            out = sched.schedule()
+            assert len(out.scheduled_new_reqs) == 1
+            return out.scheduled_new_reqs[0]
+
+        nrd_on = _schedule_with_prefix_hit(window=16)
+        assert nrd_on.num_computed_tokens == 48
         assert isinstance(nrd_on.prompt_token_ids, PromptTail)
         assert nrd_on.prefill_token_ids is nrd_on.prompt_token_ids
-        assert nrd_on.prompt_token_ids.start == 116
-        assert nrd_on.prompt_token_ids[116:200] == list(range(1116, 1200))
+        assert nrd_on.prompt_token_ids.start == 32
+        assert len(nrd_on.prompt_token_ids) == 64
 
-        # Refused engine (recompute policy) in the same process stays untrimmed.
-        sched_refused = _FakeScheduler(
-            _make_cfg(window=64, kv_load_failure_policy="recompute")
-        )
-        out_refused = sched_refused.schedule()
-        assert isinstance(out_refused.scheduled_new_reqs[0].prompt_token_ids, list)
-
-        # Disabled engine (window=0) stays untrimmed.
-        sched_off = _FakeScheduler(_make_cfg(window=0))
-        out_off = sched_off.schedule()
-        assert isinstance(out_off.scheduled_new_reqs[0].prompt_token_ids, list)
+        nrd_off = _schedule_with_prefix_hit(window=0)
+        assert nrd_off.num_computed_tokens == 48
+        assert isinstance(nrd_off.prompt_token_ids, list)
 
 
 class TestWorkerPreparationAndStaging:
@@ -290,6 +314,7 @@ class TestWorkerPreparationAndStaging:
             input_batch=batch,
             requests={},
             _token_lookback=SimpleNamespace(depth=24, extra_spec_cols=4),
+            _pd_prompt_tail_accepted=0,
         )
         sched_out = SimpleNamespace(
             scheduled_new_reqs=[nrd],
@@ -308,6 +333,29 @@ class TestWorkerPreparationAndStaging:
         )
         prepare_prompt_tails(runner, sched_out_ok)
         assert runner._pd_prompt_tail_accepted == 1
+
+    def test_init_token_lookback_rejects_narrow_pd_prompt_tail(self):
+        from vllm_torchtpu import utils
+
+        class _LookbackModel(utils.TokenLookbackModel):
+            token_lookback_depth = 24
+
+        runner = object.__new__(TPUModelRunner)
+        runner.model = _LookbackModel()
+        runner.max_num_reqs = 4
+        runner.device = torch.device("cpu")
+        runner.scheduler_config = SimpleNamespace(async_scheduling=True)
+        runner.speculative_config = SimpleNamespace(num_speculative_tokens=4)
+        runner._pcp_enabled = False
+        runner.pcp_manager = None
+
+        runner.vllm_config = _make_cfg(window=20)
+        with pytest.raises(ValueError, match="20.*28"):
+            TPUModelRunner._init_token_lookback(runner)
+
+        runner.vllm_config = _make_cfg(window=28)
+        TPUModelRunner._init_token_lookback(runner)
+        assert runner._token_lookback is not None
 
     def test_update_states_with_real_input_batch(self, monkeypatch):
         """Drive a tailed NewRequestData through TPUModelRunner._update_states
@@ -334,6 +382,18 @@ class TestWorkerPreparationAndStaging:
         runner._free_mamba_slots, runner._mamba_offset_seeded = [], set()
         runner._install_spec_token_room_guard = lambda: None
         runner._min_tokens = min_tokens.MinTokensTracker()
+        class _RecordingLogitsProc:
+            def __init__(self):
+                self.added = []
+
+            def is_argmax_invariant(self) -> bool:
+                return True
+
+            def update_state(self, batch_update) -> None:
+                if batch_update is not None:
+                    self.added.extend(batch_update.added)
+
+        recorder = _RecordingLogitsProc()
         runner.input_batch = InputBatch(
             max_num_reqs=4,
             max_model_len=256,
@@ -342,9 +402,10 @@ class TestWorkerPreparationAndStaging:
             vocab_size=160000,
             block_sizes=[16],
             max_num_blocks_per_req=[16],
-            logitsprocs=LogitsProcessors(),
+            logitsprocs=LogitsProcessors([recorder]),
             logitsprocs_need_output_token_ids=False,
         )
+        runner.input_batch.token_ids_cpu.fill(-1)
         runner.late_interaction_runner = SimpleNamespace(
             on_requests_finished=lambda _ids: None,
             register_request=lambda _rid, _params: None,
@@ -378,6 +439,7 @@ class TestWorkerPreparationAndStaging:
         assert runner.input_batch.token_ids_cpu[idx, 116:200].tolist() == list(
             range(1116, 1200)
         )
+        assert recorder.added and recorder.added[-1][2] is nrd.prompt_token_ids
         assert runner._pd_prompt_tail_accepted == 1
 
     @pytest.mark.parametrize("in_batch", [True, False])
@@ -394,6 +456,8 @@ class TestWorkerPreparationAndStaging:
             speculative_config=None,
             input_batch=batch,
             requests={"req-cached": state},
+            _token_lookback=None,
+            _pd_prompt_tail_accepted=0,
         )
         # Pinned vLLM v0.34.0 CachedRequestData has exactly 5 fields.
         cached_bad = CachedRequestData(
