@@ -17,8 +17,9 @@ per-stage mix, and the hand-offs each depth needs."""
 import pytest
 import torch
 
-from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark
+from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark, prefill_stage
 from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_stage import (
+    stage_group_options,
     stage_layers,
     stage_plan,
 )
@@ -147,3 +148,16 @@ def test_stacked_states_equal_the_cat_of_slot_views():
         rows = [x[:, :, s : s + 1] if s is not None else 0 * x[:, :, :1] for s in picks]
         want = torch.cat([*rows, 0 * x[:, :, :1]], dim=2)
         assert g.dtype == want.dtype and torch.equal(g, want)
+
+
+def test_stage_group_options(monkeypatch):
+    for name in ("OPTIMIZATION_LEVEL", "MEMORY_FITTING_LEVEL"):
+        monkeypatch.setattr(prefill_stage, f"STAGE_GROUP_{name}", "")
+    monkeypatch.setattr(prefill_stage, "STAGE_GROUP_SCOPED_VMEM_KIB", 0)
+    assert stage_group_options() == {}
+    monkeypatch.setattr(prefill_stage, "STAGE_GROUP_OPTIMIZATION_LEVEL", "O2")
+    monkeypatch.setattr(prefill_stage, "STAGE_GROUP_SCOPED_VMEM_KIB", 32768)
+    assert stage_group_options() == {
+        "xla_optimization_level": "O2",
+        "xla_tpu_scoped_vmem_limit_kib": "32768",
+    }

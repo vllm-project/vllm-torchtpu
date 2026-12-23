@@ -647,6 +647,20 @@ class StagePrefillProgram:
             )
         return self._zero_ops[window]
 
+    def _call_group(self, op: Any, *operands: Any) -> Any:
+        """``op(*operands)`` (a group op), materialized under
+        ``prefill_stage.stage_group_options()`` when it names any."""
+        options = self._stage_kernels.stage_group_options()
+        if not options:
+            return op(*operands)
+        from torch_tpu._internal.compiler_options import custom_compiler_options
+        from torch_tpu._internal.sync import synchronize
+
+        with custom_compiler_options(options):
+            outputs = op(*operands)
+            synchronize(list(outputs), wait=False)
+        return outputs
+
     def _zero_shapes(self, window: int) -> list[tuple[tuple[int, ...], Any]]:
         """:meth:`state_shapes` with JAX dtypes."""
         from torch_tpu._internal.pallas.pallas import TORCH_TO_JAX_DTYPE_MAP
@@ -730,7 +744,8 @@ class StagePrefillProgram:
             op = ops["group_first"] if group == 0 else ops["group"]
             if group not in self._groups:
                 self._groups[group] = torch.tensor([group], dtype=torch.int32).to("tpu")
-            outputs = op(
+            outputs = self._call_group(
+                op,
                 prefix,
                 blocks,
                 *kda_state,
@@ -1210,7 +1225,7 @@ class KimiPrefillStage:
                             *index,
                             *group_weights,
                         ),
-                        {},
+                        program._stage_kernels.stage_group_options(),
                         priority=8 * count + 2,
                     )
                 )

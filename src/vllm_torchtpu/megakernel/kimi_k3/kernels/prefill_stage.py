@@ -1530,6 +1530,22 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
 
 
 MOE_CAPACITY = 65536  # routes per chip's experts per window: twice the 8K mean
+# XLA compiler options the stage's group ops compile under; "" or 0 keeps XLA's default.
+STAGE_GROUP_OPTIMIZATION_LEVEL = ""  # "O0".."O3"
+STAGE_GROUP_MEMORY_FITTING_LEVEL = ""  # "O0".."O3"
+STAGE_GROUP_SCOPED_VMEM_KIB = 0  # XLA's scoped VMEM limit, KiB
+
+
+def stage_group_options():
+    """The ``torch_tpu`` compiler options the STAGE_GROUP_* settings name ({} when none does)."""
+    options = {}
+    if STAGE_GROUP_OPTIMIZATION_LEVEL:
+        options["xla_optimization_level"] = STAGE_GROUP_OPTIMIZATION_LEVEL
+    if STAGE_GROUP_MEMORY_FITTING_LEVEL:
+        options["xla_memory_fitting_level"] = STAGE_GROUP_MEMORY_FITTING_LEVEL
+    if STAGE_GROUP_SCOPED_VMEM_KIB:
+        options["xla_tpu_scoped_vmem_limit_kib"] = str(STAGE_GROUP_SCOPED_VMEM_KIB)
+    return options
 
 
 def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, collective_id=45, page_ring=None):
