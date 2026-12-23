@@ -248,14 +248,12 @@ def register_retained_checkpoint_mamba_spec() -> None:
     )
 
 
-def patch_mamba_checkpoint_free_order() -> bool | None:
+def patch_mamba_checkpoint_free_order() -> None:
     """Frees a request's blocks position by position across groups, tail
     first, with state blocks after attention and pinned checkpoints last."""
     # TODO(vllm-project/vllm#61281): Remove this patch and the manager above
     # once the pinned vLLM keeps the prompt-boundary state until the request
     # ends and frees it after its attention blocks (vllm-project/vllm#61282).
-    if mode() == OFF:
-        return False
     from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
 
     original_free = KVCacheCoordinator.free
@@ -280,8 +278,4 @@ def patch_mamba_checkpoint_free_order() -> bool | None:
         setattr(fn, _PATCH_FLAG, True)
     KVCacheCoordinator.free = free
     KVCacheCoordinator.pop_blocks_for_free = pop_blocks_for_free
-    logger.info(
-        "Applied TPU patch: Mamba align checkpoints freed after their KV "
-        "(mamba_checkpoint_retention=%s).",
-        mode(),
-    )
+    logger.info("Applied TPU patch: Mamba align checkpoints freed after their KV.")

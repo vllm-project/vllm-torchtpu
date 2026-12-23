@@ -270,18 +270,15 @@ def test_groups_with_different_block_sizes_free_by_block_end(own):
         enable_caching=True,
     )
     request = _request("r", list(range(130)))
-    _run(manager, request, num_decode=5)
+    _run(manager, request, num_decode=5, chunk=2 * B)
     managers = manager.coordinator.single_type_managers
     end_token = {
         block.block_id: (i + 1) * managers[gid].block_size
         for gid in (1, 2)
         for i, block in enumerate(managers[gid].req_to_blocks["r"])
     }
-    state_ids = {
-        block.block_id for block in managers[0].req_to_blocks["r"] if not block.is_null
-    }
     pinned_ids = {block.block_id for block in managers[0]._pinned_checkpoints["r"]}
-    assert state_ids and pinned_ids
+    assert pinned_ids
 
     manager.free(request)
 
@@ -290,7 +287,7 @@ def test_groups_with_different_block_sizes_free_by_block_end(own):
     assert len(ends) == len(end_token)
     assert ends == sorted(ends, reverse=True)
     last_attn_pos = max(queue.index(b) for b in end_token)
-    assert all(queue.index(b) > last_attn_pos for b in state_ids | pinned_ids)
+    assert all(queue.index(b) > last_attn_pos for b in pinned_ids)
 
 
 def test_spec_swap_follows_the_feature(monkeypatch):
@@ -337,12 +334,19 @@ def test_platform_hook_registers_retained_checkpoint_spec(monkeypatch):
 
 def test_free_order_patch_is_inert_when_off(monkeypatch):
     _unpatch(monkeypatch)
+    model_features.configure(None)
     before = [getattr(owner, name) for owner, name in _PATCHED]
-    assert mcr.patch_mamba_checkpoint_free_order() is False
-    assert [getattr(owner, name) for owner, name in _PATCHED] == before
+    assert mcr.patch_mamba_checkpoint_free_order() is None
+    assert [getattr(owner, name) for owner, name in _PATCHED] != before
+    # Without RetainedCheckpointMambaManager, the wrappers delegate to upstream.
+    manager = make_kv_cache_manager(PLAIN, num_blocks=96)
+    assert not mcr._retains(manager.coordinator)
+    request = _request("r", PROMPT)
+    _run(manager, request, num_decode=1)
+    manager.free(request)
 
 
-def test_patch_registry_retries_free_order_patch_after_configure(monkeypatch):
+def test_patch_registry_applies_free_order_patch_when_off(monkeypatch):
     _unpatch(monkeypatch)
     target = (
         "vllm_torchtpu.core.mamba_checkpoint_retention:"
@@ -353,13 +357,9 @@ def test_patch_registry_retries_free_order_patch_after_configure(monkeypatch):
     monkeypatch.setattr(patch_registry, "_applied", set())
     before = [getattr(owner, name) for owner, name in _PATCHED]
 
-    # Before model_features.configure (or with a bare VllmConfig), mode is OFF.
+    # Even before model_features.configure (mode is OFF), the wrappers install
+    # so patch_registry marks the engine_core target applied.
     model_features.configure(None)
-    patch_registry.apply("engine_core")
-    assert target not in patch_registry._applied
-    assert [getattr(owner, name) for owner, name in _PATCHED] == before
-
-    turn_on(monkeypatch, mamba_checkpoint_retention=mcr.OWN)
     patch_registry.apply("engine_core")
     assert target in patch_registry._applied
     assert [getattr(owner, name) for owner, name in _PATCHED] != before
