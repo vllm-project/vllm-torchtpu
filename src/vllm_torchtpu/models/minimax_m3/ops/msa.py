@@ -634,6 +634,48 @@ def gather_group_kv_head_major(
     return parts.view(dcp // reps, num_tokens, 3 * head_dim)
 
 
+def gather_tp_kv_head_major(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    index_q: torch.Tensor,
+    kv_head_replicas: int,
+    dcp_rank: torch.Tensor,
+) -> torch.Tensor | None:
+    """``[k | v | index_q]`` of every KV head over the TP group, head-major
+    ``[tp // kv_head_replicas, T, 3 * D]``, by one armed Pallas all-gather
+    (`pallas_all_reduce.all_gather_small`), or None when the tokens do not
+    split over the replicas or the rows do not fit it. TP rank
+    ``h * kv_head_replicas + j`` holds KV head ``h`` and sends part ``j`` of
+    its tokens, as in `gather_group_kv_head_major` (DCP rank ``i`` is TP rank
+    ``i`` mod dcp, a multiple of the replicas). The index split reads every
+    head's index queries and its DCP group's K/V (`lane_group_kv`): the same
+    bits as the TP gather of the index queries plus `gather_group_kv`."""
+    num_tokens, _, head_dim = k.shape
+    reps = kv_head_replicas
+    if num_tokens % reps:
+        return None
+    rows = torch.cat((k, v, index_q), dim=-1)  # [T, 1, 3D]
+    part = num_tokens // reps
+    mine = torch.index_select(rows.view(reps, part, 3 * head_dim), 0, dcp_rank % reps)
+    gathered = pallas_all_reduce.all_gather_small(get_tp_group().ranks, mine)
+    if gathered is None:
+        return None
+    return gathered.view(-1, num_tokens, 3 * head_dim)
+
+
+def lane_group_kv(
+    kvq_all: torch.Tensor, dcp_lane: torch.Tensor, kv_heads: int, head_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``k``, ``v [T, kv_heads, D]`` of this rank's DCP group (TP ranks
+    ``lane * dcp ..``, KV heads ``lane * kv_heads ..``) from
+    `gather_tp_kv_head_major`'s ``[heads, T, 3 * D]``."""
+    first = dcp_lane.reshape(1).to(torch.int32) * kv_heads
+    idx = first + torch.arange(kv_heads, dtype=torch.int32, device=kvq_all.device)
+    mine = torch.index_select(kvq_all, 0, idx).transpose(0, 1)  # [T, G, 3D]
+    k = mine[..., :head_dim].contiguous()
+    return k, mine[..., head_dim : 2 * head_dim].contiguous()
+
+
 def split_head_major_kv(kvq: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
     """`gather_group_kv_head_major`'s ``[G, T, 3 * D]`` -> ``k``, ``v``,
     ``index_q [T, G, D]`` (inside the scoring op, where XLA fuses the split
@@ -2005,7 +2047,9 @@ def _get_msa_dcp_fp4_op(
             # lanes when armed (`tp_group_exchange`; each lane's members hold
             # the same index head), else the small all-gather (`tp_all_gather`).
             # Both fit their 256 KiB cap at every bucket of the split window
-            # (<= 512 tokens), so the window's traces all take the same path.
+            # (<= 512 tokens), so the window's traces all take the same path;
+            # the combined gather below (several KV heads per DCP group) is
+            # taken where its 3x larger part fits, else the two gathers.
             # Under the exchange's gate (one head per rank, replicated over the
             # DCP group) the index heads are the lanes.
             tp_size = get_tp_group().world_size
@@ -2020,7 +2064,19 @@ def _get_msa_dcp_fp4_op(
                 heads = pallas_all_reduce.tp_group_exchange(
                     index_q.contiguous(), stride, gather=True
                 )
-            if index_q_lanes is not None:
+            # Several KV heads per DCP group: one TP gather of the replica-split
+            # [k | v | index_q] rows in place of the index queries' TP gather and
+            # the group K/V gather (two latency-bound exchanges back to back).
+            kvq_all = None
+            if heads is None and kv_heads > 1:
+                kvq_all = gather_tp_kv_head_major(
+                    k, v, index_q, kv_head_replicas, dcp_rank
+                )
+            if kvq_all is not None:
+                d = k.shape[-1]
+                index_q = kvq_all[:, :, 2 * d :].transpose(0, 1).contiguous()
+                k, v = lane_group_kv(kvq_all, dcp_lane, kv_heads, d)
+            elif index_q_lanes is not None:
                 index_q = index_q_lanes.contiguous()
             elif heads is not None:
                 index_q = heads.squeeze(2).transpose(0, 1).contiguous()
@@ -2028,7 +2084,7 @@ def _get_msa_dcp_fp4_op(
                 index_q = pallas_all_reduce.tp_all_gather(index_q.contiguous(), dim=1)[
                     :, ::kv_head_replicas
                 ].contiguous()
-            if kv_heads > 1:
+            if kv_heads > 1 and kvq_all is None:
                 k, v = _gather_group_rows(
                     (k, v), group, dcp, kv_head_replicas, dcp_rank
                 )
