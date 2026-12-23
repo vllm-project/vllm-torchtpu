@@ -28,7 +28,6 @@ from vllm.model_executor.layers.linear import (
     register_weight_loader_v2_supported_method,
 )
 
-from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8LinearMethodTPU,
     VllmFp8MoEMethodTPU,
@@ -52,14 +51,6 @@ class VllmInt8LinearMethodTPU(VllmFp8LinearMethodTPU):
     def create_weights(self, layer, *args, **kwargs):
         super().create_weights(layer, *args, **kwargs)
         _alloc_int8(layer.weight)
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        # Reload paths re-enter this hook. Once the weight is in the runtime
-        # layout its scale is 1-D and no longer the checkpoint's [out, 1], so
-        # return before the INT8 path checks that shape.
-        if getattr(layer, WEIGHT_FLIPPED_ATTR, False):
-            return
-        super().process_weights_after_loading(layer)
 
 
 class VllmInt8MoEMethodTPU(VllmFp8MoEMethodTPU):

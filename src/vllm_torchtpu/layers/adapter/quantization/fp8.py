@@ -1788,6 +1788,13 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Convert dense linear checkpoint weights to runtime FP8."""
         layer = cast("TpuLinear", layer)
+        # Reload paths re-enter this hook once the weights are in the runtime
+        # format, where a per-channel INT8 scale is already 1-D. Checking only
+        # WEIGHT_FLIPPED_ATTR misses layers that keep vLLM's [n_out, n_in]
+        # layout, so use vLLM's one-shot guard, which both layouts set and
+        # vLLM clears before it reprocesses freshly loaded weights.
+        if not _first_processing_call(layer):
+            return
         if self.online_fp8:
             if layer._tpu_online_fp8_processed:
                 return
