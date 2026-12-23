@@ -5021,6 +5021,57 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
     assert int(out[5].item()) == 202
 
 
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int32])
+def test_precompile_substitute_placeholder_token_matches_parked_spec_source(
+    monkeypatch, dtype
+):
+    """An async drafter parks its stride-(1+K) source as int64 drafts on a
+    prefill step and as the rejection sampler's int32 tokens on a verify
+    step; the precompile warms both, so neither recompiles at runtime."""
+    from torch._dynamo.testing import CompileCounter
+
+    from vllm_torchtpu.runner import tpu_runner as tpu_runner_mod
+
+    counter = CompileCounter()
+    orig_fn = tpu_runner_mod._substitute_placeholder_token._torchdynamo_orig_callable
+    compiled_sub = torch.compile(
+        orig_fn, backend=counter, fullgraph=True, dynamic=False
+    )
+    monkeypatch.setattr(tpu_runner_mod, "_substitute_placeholder_token", compiled_sub)
+    monkeypatch.setattr(tpu_runner_mod, "synchronize_tensors", lambda _out: None)
+
+    runner = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        num_reqs_paddings=[8],
+        num_tokens_paddings=[16],
+        _is_async_drafter=True,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        _async_spec_source_rows=lambda: 8,
+        device=torch.device("cpu"),
+        _fast_token_substitution=False,
+        _update_num_xla_graphs=lambda _name: None,
+    )
+    runner._precompile_timed = TPUModelRunner._precompile_timed.__get__(runner)
+    TPUModelRunner._precompile_substitute_placeholder_token(runner)
+    warmed = counter.frame_count
+
+    source = torch.zeros(8 * 4, dtype=dtype)
+    source[4] = 303
+    runner._pre_async_results = SimpleNamespace(next_tokens_tpu=source)
+    input_ids = torch.zeros(16, dtype=torch.int32)
+    input_ids[3] = -1
+    with torch.no_grad():
+        out = TPUModelRunner._apply_async_token_substitution(
+            runner,
+            input_ids,
+            np.array([3], dtype=np.int32),
+            np.array([4], dtype=np.int32),
+        )
+
+    assert counter.frame_count == warmed
+    assert int(out[3].item()) == 303
+
+
 def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     monkeypatch,
 ):

@@ -8562,17 +8562,17 @@ class TPUModelRunner(GPUModelRunner):
         # the bounded 1D stride-(1+K) span an async drafter parks
         # (`_async_spec_source_rows()` * (1+K); see `_park_async_spec_source`)
         # so spec substitute doesn't recompile per real num_reqs.
-        next_shapes: list[tuple[int, ...]] = [
-            (nlen, 1) for nlen in self.num_reqs_paddings
+        next_inputs: list[tuple[tuple[int, ...], torch.dtype]] = [
+            ((nlen, 1), torch.int64) for nlen in self.num_reqs_paddings
         ]
         if self._is_async_drafter:
             assert self.speculative_config is not None
-            next_shapes.append(
-                (
-                    self._async_spec_source_rows()
-                    * (1 + self.speculative_config.num_speculative_tokens),
-                )
+            span = self._async_spec_source_rows() * (
+                1 + self.speculative_config.num_speculative_tokens
             )
+            # A prefill step parks its int64 draft tokens, a verify step the
+            # rejection sampler's int32 output.
+            next_inputs += [((span,), torch.int64), ((span,), torch.int32)]
         with self._precompile_timed("substitute_placeholder_token"):
             for num_tokens in self.num_tokens_paddings:
                 input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
@@ -8584,8 +8584,8 @@ class TPUModelRunner(GPUModelRunner):
                 pre_next_tokens_indices = torch.full(
                     (num_tokens,), -1, dtype=torch.int32
                 ).to(self.device)
-                for shape in next_shapes:
-                    next_tokens = torch.zeros(shape, dtype=torch.int64).to(self.device)
+                for shape, dtype in next_inputs:
+                    next_tokens = torch.zeros(shape, dtype=dtype).to(self.device)
                     out = _substitute_placeholder_token(
                         input_ids,
                         cur_input_indices,
@@ -8594,7 +8594,10 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     synchronize_tensors(out)
                     logger.info(
-                        "  -- num_tokens: %d, next_len: %d", num_tokens, shape[0]
+                        "  -- num_tokens: %d, next_len: %d, next_dtype: %s",
+                        num_tokens,
+                        shape[0],
+                        dtype,
                     )
 
     def _precompile_rejection_sampler(self) -> None:
