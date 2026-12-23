@@ -1160,6 +1160,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             attn_metadata,
             num_tokens,
             state=getattr(self.runner, "_token_padding_state", None),
+            draft_rows=draft_rows,
         )
         with (
             set_model_tag("eagle_head"),
@@ -3163,6 +3164,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         loop_query_start_loc: torch.Tensor | None = None,
         loop_request_distribution: torch.Tensor | None = None,
         draft_rows: torch.Tensor | None = None,
+        all_padded: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         attn_metadata = self._build_draft_attn_metadata(
             chunk=chunk,
@@ -3192,6 +3194,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             attn_metadata,
             num_tokens,
             state=getattr(self.runner, "_token_padding_state", None),
+            all_padded=all_padded,
+            draft_rows=draft_rows,
         )
         with (
             set_model_tag("eagle_head"),
@@ -3638,6 +3642,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 seq_lens_delta=0,
                 num_rejected_np=None,
                 num_tokens_padded=dummy.bucket,
+                all_padded=True,
             )
             lm_head_input = dummy.first_pass_carry
         else:
@@ -3660,6 +3665,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 num_tokens_padded=dummy.loop_bucket,
                 loop_query_start_loc=dummy.loop_query_start_loc,
                 loop_request_distribution=dummy.loop_request_distribution,
+                all_padded=True,
             )
         with set_model_tag("eagle_head"):
             tok = self._draft_propose_token(lm_head_input)

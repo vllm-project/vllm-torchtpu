@@ -327,45 +327,72 @@ def test_device_qsl_unavailable_context_never_reads_stale_zeros(monkeypatch) -> 
     state = _device_state(8)
     token_padding.set_padding_state(state)
     try:
-        for setup in (
-            lambda: monkeypatch.setattr(
-                fc_mod, "is_forward_context_available", lambda: False
-            ),
-            lambda: None,
-        ):
-            setup()
-            ctx = (
-                contextlib.nullcontext()
-                if not fc_mod.is_forward_context_available()
-                else _forward_is_padding(monkeypatch, None)
-            )
-            with ctx:
-                for call in (
-                    lambda: token_padding.get_padding_mask_for_tokens(
-                        4, is_local_tensor=True
-                    ),
-                    lambda: token_padding.zero_routing_weights_for_padding(
-                        torch.zeros((4, 2), dtype=torch.int32),
-                        torch.ones((4, 2)),
-                        is_local_tensor=True,
-                    ),
-                    lambda: token_padding.mask_router_logits_for_padding(
-                        torch.ones((4, 3))
-                    ),
-                    lambda: state.get_local_padding_mask(4),
-                ):
-                    with pytest.raises(RuntimeError, match="ForwardContext"):
-                        call()
-                with token_padding.padding_of_rows(lambda m: m[torch.tensor([3, 0])]):
-                    with pytest.raises(RuntimeError, match="ForwardContext"):
-                        token_padding.get_padding_mask_for_tokens(
-                            2, is_local_tensor=True
-                        )
-                    with pytest.raises(RuntimeError, match="ForwardContext"):
-                        assert token_padding._padding_state is not None
-                        token_padding._padding_state.get_local_padding_mask(2)
+        for mode in ("no_context", "none_is_padding"):
+            with monkeypatch.context() as mp:
+                if mode == "no_context":
+                    mp.setattr(fc_mod, "is_forward_context_available", lambda: False)
+                    ctx = contextlib.nullcontext()
+                else:
+                    ctx = _forward_is_padding(mp, None)
+                with ctx:
+                    if mode == "none_is_padding":
+                        assert fc_mod.is_forward_context_available()
+                    for call in (
+                        lambda: token_padding.get_padding_mask_for_tokens(
+                            4, is_local_tensor=True
+                        ),
+                        lambda: token_padding.zero_routing_weights_for_padding(
+                            torch.zeros((4, 2), dtype=torch.int32),
+                            torch.ones((4, 2)),
+                            is_local_tensor=True,
+                        ),
+                        lambda: token_padding.mask_router_logits_for_padding(
+                            torch.ones((4, 3))
+                        ),
+                        lambda: state.get_local_padding_mask(4),
+                    ):
+                        with pytest.raises(RuntimeError, match="ForwardContext"):
+                            call()
+                    with token_padding.padding_of_rows(
+                        lambda m: m[torch.tensor([3, 0])]
+                    ):
+                        with pytest.raises(RuntimeError, match="ForwardContext"):
+                            token_padding.get_padding_mask_for_tokens(
+                                2, is_local_tensor=True
+                            )
+                        with pytest.raises(RuntimeError, match="ForwardContext"):
+                            assert token_padding._padding_state is not None
+                            token_padding._padding_state.get_local_padding_mask(2)
     finally:
         token_padding.set_padding_state(None)
+
+
+def test_device_qsl_draft_rows_and_all_padded_never_upload() -> None:
+    state = token_padding.TokenPaddingState.create(
+        16, torch.device("cpu"), use_device_qsl_mask=True
+    )
+
+    def _fail_copy(*_args, **_kwargs):
+        raise AssertionError("unexpected H2D copy on local_padding_mask")
+
+    state.local_padding_mask.copy_ = _fail_copy  # type: ignore[method-assign]
+    meta = _attn_meta([0, 2, 5, 5])
+    assert token_padding.build_device_padding_mask(meta, 8, state=None) is None
+
+    draft_rows = torch.full((16,), -1, dtype=torch.int32)
+    draft_rows[:3] = torch.tensor([1, 3, 4], dtype=torch.int32)
+    mask = token_padding.build_device_padding_mask(
+        meta, 8, state=state, draft_rows=draft_rows
+    )
+    assert mask is not None
+    assert mask.shape == (16,) and mask.dtype == torch.bool
+    assert mask.tolist() == [False] * 3 + [True] * 13
+
+    dummy_rows_mask = token_padding.build_device_padding_mask(
+        meta, 8, state=state, draft_rows=draft_rows, all_padded=True
+    )
+    assert dummy_rows_mask is not None
+    assert dummy_rows_mask.shape == (16,) and dummy_rows_mask.all()
 
 
 def test_device_qsl_dummy_run_masks_every_row_without_recompile(monkeypatch) -> None:

@@ -2124,6 +2124,7 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None = None,
         loop_query_start_loc: torch.Tensor | None = None,
         loop_request_distribution: torch.Tensor | None = None,
+        all_padded: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         attn_metadata = self._build_draft_attn_metadata(
             chunk=chunk,
@@ -2141,6 +2142,7 @@ class Eagle3Proposer:
             target_hidden_states=target_hidden_states,
             step_idx=step_idx,
             attn_metadata=attn_metadata,
+            all_padded=all_padded,
         )
 
     def _run_draft_model(
@@ -2150,6 +2152,7 @@ class Eagle3Proposer:
         target_hidden_states: torch.Tensor,
         step_idx: int,
         attn_metadata: dict,
+        all_padded: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run draft step `step_idx`'s program under `attn_metadata`; returns
         `(last_hidden, hidden)`."""
@@ -2167,7 +2170,8 @@ class Eagle3Proposer:
         is_padding = token_padding.build_device_padding_mask(
             attn_metadata,
             num_tokens,
-            state=getattr(self.runner, "_token_padding_state", None),
+            state=self.runner._token_padding_state,
+            all_padded=all_padded,
         )
         with (
             set_model_tag("eagle_head"),
@@ -2552,6 +2556,7 @@ class Eagle3Proposer:
                 seq_lens_delta=0,
                 num_rejected_np=None,
                 num_tokens_padded=dummy.bucket,
+                all_padded=True,
             )
             lm_head_input = dummy.first_pass_carry
         else:
@@ -2574,6 +2579,7 @@ class Eagle3Proposer:
                 num_tokens_padded=dummy.loop_bucket,
                 loop_query_start_loc=dummy.loop_query_start_loc,
                 loop_request_distribution=dummy.loop_request_distribution,
+                all_padded=True,
             )
         with set_model_tag("eagle_head"):
             tok = self._draft_propose_token(lm_head_input)

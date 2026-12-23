@@ -29,7 +29,6 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
     VllmUnquantizedFusedMoEMethod,
 )
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
@@ -203,37 +202,6 @@ def test_load_model_rejects_unsupported_device_qsl_mask(
 
     with pytest.raises(NotImplementedError, match=expected_match):
         TPUModelRunner.load_model(runner)
-
-
-def test_build_device_is_padding():
-    runner = _runner()
-    qsl = torch.tensor([0, 2, 5, 5], dtype=torch.int32)
-    meta = {
-        "layer0": AttentionMetadata(
-            input_positions=None,
-            query_start_loc=qsl,
-        )
-    }
-
-    assert runner._build_device_is_padding(meta, 8) is None
-
-    state = token_padding.TokenPaddingState.create(
-        16, torch.device("cpu"), use_device_qsl_mask=True
-    )
-
-    def _fail_copy(*_args, **_kwargs):
-        raise AssertionError("unexpected H2D copy on local_padding_mask")
-
-    state.local_padding_mask.copy_ = _fail_copy  # type: ignore[method-assign]
-    runner._token_padding_state = state
-
-    real_mask = runner._build_device_is_padding(meta, 8)
-    assert real_mask is not None
-    assert real_mask.tolist() == [False] * 5 + [True] * 3
-
-    dummy_mask = runner._build_device_is_padding(meta, 8, all_padded=True)
-    assert dummy_mask is not None
-    assert dummy_mask.tolist() == [True] * 8
 
 
 def test_resolve_bf16_policy_supported_enables_skipping(monkeypatch):

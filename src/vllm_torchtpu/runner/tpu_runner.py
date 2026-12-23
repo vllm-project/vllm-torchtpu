@@ -5208,12 +5208,11 @@ class TPUModelRunner(GPUModelRunner):
                     f"max={trace_kwargs['max_kv_len']}"
                 )
 
-            builder_ctx = getattr(self, "_attn_metadata_builder_ctx", None)
-            is_padding = TPUModelRunner._build_device_is_padding(
-                self,
+            is_padding = token_padding.build_device_padding_mask(
                 attn_metadata,
                 num_tokens_padded,
-                query_start_loc=getattr(builder_ctx, "query_start_loc", None),
+                state=self._token_padding_state,
+                query_start_loc=self._attn_metadata_builder_ctx.query_start_loc,
             )
             with (
                 TraceAnnotation(
@@ -7864,10 +7863,10 @@ class TPUModelRunner(GPUModelRunner):
         # so set_forward_context skips coordinate_batch_across_dp(0) and matches
         # serving's active DP forward context (unconditional num_tokens matches
         # execute_model for dp_size=1 sequence-parallel MoE as well).
-        is_padding = TPUModelRunner._build_device_is_padding(
-            self,
+        is_padding = token_padding.build_device_padding_mask(
             per_layer_attn_metadata,
             num_tokens,
+            state=padding_state,
             query_start_loc=query_start_loc,
             all_padded=not profiling,
         )
@@ -10741,23 +10740,6 @@ class TPUModelRunner(GPUModelRunner):
             # Padding-mask support is currently limited to non-PCP steps.
             num_valid_tokens = num_tokens_padded
         padding_state.update(num_valid_tokens, num_tokens_padded)
-
-    def _build_device_is_padding(
-        self,
-        attn_metadata: Any,
-        num_tokens: int,
-        *,
-        query_start_loc: torch.Tensor | None = None,
-        all_padded: bool = False,
-    ) -> torch.Tensor | None:
-        """Build `ForwardContext.is_padding` on-device when enabled."""
-        return token_padding.build_device_padding_mask(
-            attn_metadata,
-            num_tokens,
-            state=getattr(self, "_token_padding_state", None),
-            query_start_loc=query_start_loc,
-            all_padded=all_padded,
-        )
 
     @property
     def megakernel_forward(self) -> bool:

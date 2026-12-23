@@ -1274,7 +1274,6 @@ class TpuPlatform(Platform):
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
-            additional_config_flags.MOE_DEVICE_PADDING_MASK_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         if additional_config_flags.additional_config_bool(

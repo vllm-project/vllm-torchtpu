@@ -173,13 +173,7 @@ def test_startup_rejects_unsupported_device_qsl_mask(
         None if spec_method is None else SimpleNamespace(method=spec_method)
     )
 
-    with (
-        patch("vllm_torchtpu.patch_registry.apply"),
-        patch(
-            "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
-        ),
-        pytest.raises(NotImplementedError, match=expected),
-    ):
+    with pytest.raises(NotImplementedError, match=expected):
         TpuPlatform.check_and_update_config(vllm_config)
 
 
