@@ -1319,6 +1319,22 @@ def _capped_window_live_fused_kernel(
             wait_chunk(c - 1, 1 - slot)
 
 
+def _live_fused_vmem_limit(
+    chunk_size: int,
+    padded_pps: int,
+    row_stride: int,
+    chunk_rows: int,
+    topk_cap: int,
+    num_tokens: int,
+) -> int:
+    """Scoped VMEM for `prepare_capped_window_live_fused`: 32 MiB unless its blocks need more."""
+    blocks = 2 * 4 * (chunk_size * padded_pps + chunk_size * row_stride * 128 + num_tokens)
+    scratch = 4 * 128 * (2 * chunk_rows + topk_cap // 128 * chunk_size)
+    # 1.5x covers Mosaic's own temporaries (34.1 MiB compiled on a 26.4 MiB estimate).
+    need = (blocks + scratch) * 3 // 2
+    return min(max(32 * 1024 * 1024, need), DEFAULT_VMEM_LIMIT_BYTES)
+
+
 def prepare_capped_window_live_fused(
     topk_indices: jax.Array,  # i32[num_tokens, topk], -1 = empty slot
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
@@ -1439,7 +1455,9 @@ def prepare_capped_window_live_fused(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             disable_bounds_checks=True,
-            vmem_limit_bytes=32 * 1024 * 1024,
+            vmem_limit_bytes=_live_fused_vmem_limit(
+                chunk_size, padded_pps, row_stride, chunk_rows, topk_cap, num_tokens
+            ),
         ),
         name="capped_window_indices_live_fused",
     )(
@@ -1989,6 +2007,11 @@ MIXED_BODY_MAX_SKIP_TOKENS = 64
 # per-row zeroing on the NOPE words, the byte-transpose unpack, a NOPE-only
 # PV, no forced MXU/VPU dependency and the fix-up only on overflowing steps.
 MIXED_BODY_SMALL_DEFAULT = ("tr", "zu", "pv512", "noinf", "fxskip")
+# Body levers of the uncapped DCP body (`dcp_body_levers`,
+# TPU_DCP_MLA_UNCAPPED_BODY): the bitwise-identical `MIXED_BODY_LEVERS` that
+# need neither the capped fix-up nor the in-kernel q rope, on every kv rung.
+DCP_UNCAPPED_BODY_LEVERS = ("tr", "zu", "pv512", "noinf", "pair")
+DCP_UNCAPPED_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf")
 
 # TPU_DCP_MLA_SEND_LAYOUT: the decode kernel writes the DCP merge's packed
 # real-rows all-to-all send buffer itself. Each of the `world` destination
@@ -2328,8 +2351,9 @@ def _attention_kernel(
     # result is the same. Steps wider than every width run the full body.
     assert not live_widths or group_tab_ref is not None
     assert not row_widths or group_tab_ref is None
-    # Body levers (`body_levers`, live-group mode, the row-widths body and the
-    # uncapped non-DCP body; `MIXED_BODY_LEVERS`):
+    # Body levers (`body_levers`; live-group mode, the row-widths body, the
+    # uncapped non-DCP body, or the uncapped DCP body's kv rungs;
+    # `MIXED_BODY_LEVERS`):
     #   "tr"     unpack the NOPE words with four stride-4 row loads and a 4x4
     #            byte transpose on 32-bit words, then a native bitcast to fp8,
     #            instead of the u8 reshape relayout (same bytes, same layout).
@@ -2360,6 +2384,7 @@ def _attention_kernel(
         or group_tab_ref is not None
         or row_widths
         or (sparsecore_layout and capped_windows is None and not is_dcp_mode)
+        or (is_dcp_mode and capped_windows is None)
     )
     assert set(body_levers) <= set(MIXED_BODY_LEVERS) | {
         "nofill",
@@ -4136,7 +4161,7 @@ def _attention_kernel(
                 for i, rung in enumerate(kv_rungs):
                     hi_ok = True if i == len(kv_rungs) - 1 else batch_max_kv_len <= rung
                     pl.when((batch_max_kv_len > lo) & hi_ok)(
-                        functools.partial(run_steps, rung)
+                        functools.partial(run_steps, rung, tuple(body_levers))
                     )
                     lo = rung
         elif row_widths:
@@ -4408,6 +4433,7 @@ def prepare_outputs(
         "decode_row_widths",
         "decode_body_levers",
         "plain_body_levers",
+        "dcp_body_levers",
         "send_world",
         "send_exchange",
         "out_pieces",
@@ -4476,6 +4502,7 @@ def sparse_ragged_paged_attention(
     out_pieces: int = 0,
     decode_body_levers: tuple[str, ...] = (),
     plain_body_levers: tuple[str, ...] = (),
+    dcp_body_levers: tuple[str, ...] = (),
     out_pieces_fault: str | None = None,
     out_pieces_gather_first: bool = False,
     send_exchange: tuple | None = None,
@@ -4643,6 +4670,13 @@ def sparse_ragged_paged_attention(
         live-group window rows in one call that reads the top-k as 128-lane
         rows and writes one window array per chunk
         (`prepare_capped_window_live_fused`). Same rows, kv_lens and table.
+      dcp_body_levers: TPU_DCP_MLA_UNCAPPED_BODY. On uncapped DCP chunks of
+        more than `small_chunk_tokens` tokens (SparseCore layout, split q),
+        the attention body's levers on every kv rung (`DCP_UNCAPPED_BODY_LEVERS`,
+        see `MIXED_BODY_LEVERS`): the NOPE words zeroed past kv_len in place of
+        the fp8 tile mask, their byte-transpose unpack, a NOPE-only PV, no
+        forced MXU/VPU dependency, two tokens per softmax. Bit for bit the
+        plain body's output.
       send_world: TPU_DCP_MLA_SEND_LAYOUT. With `lse_in_kernel` taking effect
         (lane-dense lse, one chunk) and split q, on `send_layout_supported`
         geometry: the kernel writes the DCP merge's packed real-rows send
@@ -4939,6 +4973,12 @@ def sparse_ragged_paged_attention(
         # "zu" leaves ROPE rows past kv_len as gathered; only a NOPE-only PV
         # keeps them out of the output.
         raise ValueError("decode_body_levers: 'zu' needs 'pv512'")
+    if not set(dcp_body_levers) <= set(DCP_UNCAPPED_BODY_LEVERS):
+        raise ValueError(
+            f"dcp_body_levers {dcp_body_levers} not in {DCP_UNCAPPED_BODY_LEVERS}"
+        )
+    if "zu" in dcp_body_levers and "pv512" not in dcp_body_levers:
+        raise ValueError("dcp_body_levers: 'zu' needs 'pv512'")
     if q_rope_table is None:
         # "q128" narrows the in-kernel q rope's raw-head DMA; without it
         # there is nothing to narrow.
@@ -5332,6 +5372,12 @@ def sparse_ragged_paged_attention(
                 if group_tab is None and fused_prep and decode_row_widths
                 else plain_body_levers
                 if plain_body and q.shape[0] > small_chunk_tokens
+                else dcp_body_levers
+                if is_dcp_mode
+                and topk_cap is None
+                and sparsecore_layout
+                and q_pe is not None
+                and uniform_chunk > small_chunk_tokens
                 else ()
             ),
             q_rope_table=q_rope_table,
@@ -6079,8 +6125,13 @@ def sparse_attention_chunk(
             send_exchange=send_exchange,
             recv_in=send_recv_in is not None,
         )
-        if live_views is None and row_levers and row_widths and capped_windows:
-            # Decode body levers on the row-widths body.
+        if (
+            live_views is None
+            and row_levers
+            and (row_widths if capped_windows else is_dcp_mode)
+        ):
+            # Decode body levers on the row-widths body, or the uncapped DCP
+            # body's levers on its kv rungs.
             kernel_body = functools.partial(kernel_body, body_levers=tuple(row_levers))
         elif (
             live_views is None

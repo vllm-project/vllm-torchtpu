@@ -427,6 +427,67 @@ def _reference_fused_moe(
     return out[:, :hidden_size].astype(hidden_states.dtype)
 
 
+def _stable_positions(keys: np.ndarray) -> np.ndarray:
+    positions = np.empty(keys.size, dtype=np.int64)
+    positions[np.argsort(keys, kind="stable")] = np.arange(keys.size)
+    return positions
+
+
+@pytest.mark.parametrize(("num_rows", "num_buckets"), [(6, 3), (16384, 257)])
+def test_counting_sort_positions_match_stable_argsort(num_rows, num_buckets):
+    keys = np.random.default_rng(num_rows).integers(0, num_buckets, num_rows)
+    keys = keys.astype(np.int32)
+    positions, counts = jax.jit(
+        fused_moe_gmm._counting_sort_positions, static_argnums=1
+    )(jnp.asarray(keys), num_buckets)
+    np.testing.assert_array_equal(positions, _stable_positions(keys))
+    np.testing.assert_array_equal(counts, np.bincount(keys, minlength=num_buckets))
+
+
+@pytest.mark.parametrize("num_rows", [16392, 32768, 65536])
+def test_counting_sort_declines_rows_past_the_exact_matmul(num_rows):
+    keys = jnp.zeros((num_rows,), dtype=jnp.int32)
+    assert fused_moe_gmm._counting_sort_positions(keys, 257) == (None, None)
+
+
+# 4096 tokens x top-8 = 32768 routed rows: garbage GLM-5.2 prefill under PP.
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("num_tokens", "num_experts"), [(2048, 256), (4096, 256), (4096, 128)]
+)
+def test_prepare_routed_gmm_inputs_positions_at_prefill_steps(
+    num_tokens, num_experts
+):
+    _require_tpu()
+    rng = np.random.default_rng(num_tokens)
+    topk = 8
+    ids = np.stack([rng.choice(256, topk, replace=False) for _ in range(num_tokens)])
+    ids = np.where(ids < num_experts, ids, -1).astype(np.int32)
+    weights = np.where(ids >= 0, 0.125, 0.0).astype(np.float32)
+    hidden = jnp.zeros((num_tokens, 128), dtype=jnp.bfloat16)
+    _, group_sizes, revert, _, _, token_indices_sorted = jax.jit(
+        lambda h, i, w: prepare_routed_gmm_inputs(
+            h,
+            i,
+            w,
+            local_num_experts=num_experts,
+            topk=topk,
+            use_ep=True,
+            use_sparse_core=True,
+            onehot_moe_permute_threshold=2048,
+            skip_padded_tokens=True,
+        )
+    )(hidden, jnp.asarray(ids), jnp.asarray(weights, dtype=jnp.bfloat16))
+    keys = np.where(ids.reshape(-1) >= 0, ids.reshape(-1), num_experts)
+    expected = _stable_positions(keys)
+    np.testing.assert_array_equal(revert, expected)
+    order = np.argsort(keys, kind="stable")
+    np.testing.assert_array_equal(token_indices_sorted, order // topk)
+    np.testing.assert_array_equal(
+        group_sizes, np.bincount(keys, minlength=num_experts + 1)[:num_experts]
+    )
+
+
 def test_prepare_routed_gmm_inputs_keeps_original_combine_metadata():
     hidden_states = jnp.arange(6, dtype=jnp.bfloat16).reshape(3, 2)
     topk_indices = jnp.array([[1, 0], [0, -1], [1, 0]], dtype=jnp.int32)
