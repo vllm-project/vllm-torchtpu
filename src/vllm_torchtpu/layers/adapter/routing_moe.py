@@ -34,15 +34,11 @@ this rank's tokens and returns this rank's tokens, built at weight load.
 """
 
 import functools
-from typing import Any
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
 import torch
-from tokamax._src.ops.experimental.routing_moe.common import spec as tk_spec
-from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
-from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
-from tokamax._src.ops.experimental.routing_moe.layer import spec as tk_moe_spec
 from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
 
@@ -59,6 +55,17 @@ from vllm_torchtpu.distributed.ep_mesh import (
 )
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
+
+try:
+    from tokamax._src.ops.experimental.routing_moe.common import spec as tk_spec
+    from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
+    from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
+    from tokamax._src.ops.experimental.routing_moe.layer import spec as tk_moe_spec
+except ImportError:
+    tk_spec = cast(Any, None)
+    tk_modular = cast(Any, None)
+    tk_plan = cast(Any, None)
+    tk_moe_spec = cast(Any, None)
 
 logger = init_logger(__name__)
 
@@ -85,6 +92,8 @@ def unsupported_reason(layer) -> str | None:
     Only what the integration itself doesn't handle; routing is the shared
     router's, and the kernel raises for what it doesn't support.
     """
+    if tk_moe_spec is None:
+        return "tokamax experimental routing_moe is unavailable in this image"
     if not layer.moe_config.moe_parallel_config.use_ep:
         return "the experts are not expert-parallel"
     if layer.moe_config.pcp_size > 1:
