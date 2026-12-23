@@ -876,6 +876,16 @@ def _chunk_mm_inputs(
 #      compiled before the first real request.
 
 
+# Per-process count of the prefill-only padding strip
+# (TPUModelRunner._strip_prefill_only_padding); host Python only.
+_PREFILL_ONLY_STRIP = {"requests": 0, "rows": 0}
+
+
+def _prefill_only_strip_log_due(requests: int) -> bool:
+    """Log the running strip count at powers of two up to 1024, then every 1024."""
+    return requests > 0 and (requests & (requests - 1) == 0 or requests % 1024 == 0)
+
+
 class TPUModelRunner(GPUModelRunner):
     drafter: NgramProposer | DFlashProposer | Eagle3Proposer | None
     rejection_sampler: RejectionSampler | None
@@ -890,6 +900,7 @@ class TPUModelRunner(GPUModelRunner):
     _needs_host_schedule: bool = False
     _token_lookback: token_lookback.TokenLookbackBuffer | None = None
     _adaptive_verification: AdaptiveVerificationManager | None = None
+    _mtp_prefill_only: bool = False
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _trace_replay: trace_replay.TraceReplayTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
@@ -4833,6 +4844,79 @@ class TPUModelRunner(GPUModelRunner):
             self._dp_token_counts[num_tokens] = counts
         return counts
 
+    def _strip_prefill_only_padding(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> "SchedulerOutput":
+        """Drop all-`-1` draft-placeholder rows crossing a prompt boundary,
+        returning a shallow copy so the caller's SchedulerOutput is not mutated."""
+        spec = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
+        if not spec:
+            return scheduler_output
+        info: dict[str, tuple[int, int | None]] = {}
+        for nrd in getattr(scheduler_output, "scheduled_new_reqs", None) or ():
+            prompt_ids = getattr(nrd, "prompt_token_ids", None)
+            info[nrd.req_id] = (
+                int(nrd.num_computed_tokens),
+                len(prompt_ids) if prompt_ids is not None else None,
+            )
+        cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached is not None:
+            for req_id, computed in zip(
+                getattr(cached, "req_ids", ()) or (),
+                getattr(cached, "num_computed_tokens", ()) or (),
+            ):
+                idx = self.input_batch.req_id_to_index.get(req_id)
+                if idx is not None:
+                    prompt: int | None = int(self.input_batch.num_prompt_tokens[idx])
+                else:
+                    req_state = self.requests.get(req_id)
+                    prompt = (
+                        int(req_state.num_prompt_tokens)
+                        if req_state is not None
+                        else None
+                    )
+                info[req_id] = (int(computed), prompt)
+        num_scheduled: dict[str, int] | None = None
+        new_spec: dict[str, list[int]] | None = None
+        total = scheduler_output.total_num_scheduled_tokens
+        for req_id, drafts in spec.items():
+            if not drafts or any(int(t) != -1 for t in drafts):
+                continue
+            n = scheduler_output.num_scheduled_tokens.get(req_id)
+            computed, prompt = info.get(req_id, (None, None))
+            if n is None or computed is None or prompt is None or n <= len(drafts):
+                continue
+            if computed + n > prompt and computed + n - len(drafts) <= prompt:
+                if num_scheduled is None:
+                    num_scheduled = dict(scheduler_output.num_scheduled_tokens)
+                    new_spec = dict(spec)
+                assert new_spec is not None
+                num_scheduled[req_id] = n - len(drafts)
+                total -= len(drafts)
+                del new_spec[req_id]
+                logger.warning_once(
+                    "Prefill-only MTP: dropped draft-placeholder rows padded "
+                    "onto a final prompt token."
+                )
+                _PREFILL_ONLY_STRIP["requests"] += 1
+                _PREFILL_ONLY_STRIP["rows"] += len(drafts)
+                if _prefill_only_strip_log_due(_PREFILL_ONLY_STRIP["requests"]):
+                    logger.info(
+                        "Prefill-only MTP padding strip: %d request(s), %d "
+                        "draft-placeholder row(s) trimmed in this process so far",
+                        _PREFILL_ONLY_STRIP["requests"],
+                        _PREFILL_ONLY_STRIP["rows"],
+                    )
+        if num_scheduled is None:
+            return scheduler_output
+        assert new_spec is not None
+        return dataclasses.replace(
+            scheduler_output,
+            num_scheduled_tokens=num_scheduled,
+            total_num_scheduled_tokens=total,
+            scheduled_spec_decode_tokens=new_spec,
+        )
+
     @torch.no_grad()
     def execute_model(
         self,
@@ -4848,6 +4932,10 @@ class TPUModelRunner(GPUModelRunner):
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
+        if self._mtp_prefill_only:
+            scheduler_output = TPUModelRunner._strip_prefill_only_padding(
+                self, scheduler_output
+            )
         # Update cached state
         self._update_states(scheduler_output)
         if self._routed_experts is not None:

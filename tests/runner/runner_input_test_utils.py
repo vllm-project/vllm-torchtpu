@@ -300,6 +300,7 @@ def _make_runner(
         block_table=[_BlockTable(block_tables)],
     )
     runner.input_batch = input_batch
+    runner.requests = {}
 
     spec = FullAttentionSpec(
         block_size=block_size,
