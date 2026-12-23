@@ -382,6 +382,8 @@ def _scheduler_output(scheduled_tokens):
         num_scheduled_tokens={
             f"req{i}": int(n) for i, n in enumerate(scheduled_tokens)
         },
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
         scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
     )
