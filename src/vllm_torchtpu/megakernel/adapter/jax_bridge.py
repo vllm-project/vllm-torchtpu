@@ -27,12 +27,11 @@
   tensors, with donated outputs copied back into their input tensors in
   place.
 
-These ops are for megakernel steps. The driver compiles each step with
-`torch.compile(..., options={"serializable": False})`, so no compile cache
-persists them, and it runs them from `warmup` and `try_forward`, outside the
-stock model's cached executables. That is why this module is not in the TPU
-compile cache key (`tpu_compiler._RUNTIME_CACHE_KEY_PATHS`). A custom op used
-inside the stock model belongs in that list instead.
+This module is listed in `tpu_compiler._RUNTIME_CACHE_KEY_PATHS` because it
+registers custom ops through `pallas.jax_op` (enforced by
+`test_runtime_hash_covers_custom_op_boundaries`). The megakernel driver itself
+compiles each step with `torch.compile(..., options={"serializable": False})`,
+outside the stock model's compile cache.
 """
 
 from __future__ import annotations
@@ -118,18 +117,23 @@ def sharded_jax_callable(
     )
     # torch_tpu annotates the partition specs as tuples of axis-name tuples, but
     # jax_op takes PartitionSpecs at runtime, as other jax_op call sites pass them.
-    in_specs: Any = tuple(spec for spec, _ in group_keys)
+    group_in_specs: Any = tuple(spec for spec, _ in group_keys)
     out_specs: Any = tuple(_leaf_output_specs(output_partition_specs))
     op: Any = pallas.jax_op(
         name,
         jax_step,
         mesh=mesh,
-        input_partition_specs=in_specs,
+        input_partition_specs=group_in_specs,
         output_partition_specs=out_specs,
         donate_argnums=tuple(g for g, (_, d) in enumerate(group_keys) if d) or None,
     )
 
     def call(*operands: torch.Tensor) -> list[torch.Tensor]:
+        if len(operands) != len(in_specs):
+            raise ValueError(
+                f"{name}: {len(operands)} operands, "
+                f"input_partition_specs has {len(in_specs)}"
+            )
         return list(op(*([operands[i] for i in m] for m in members)))
 
     return call
@@ -140,8 +144,9 @@ def torch_cpu_to_jax(
 ) -> jax.Array:
     """Convert a CPU `torch.Tensor` to a `jax.Array` without precision loss.
 
-    Raises `ValueError` for an int64 / uint64 / float64 tensor while
-    `jax_enable_x64` is off: JAX would narrow it to 32 bits silently.
+    Raises `ValueError` for an int64 / uint64 / float64 / complex128 tensor
+    while `jax_enable_x64` is off: JAX would narrow its 64-bit elements to
+    32 bits silently.
     (complex64 is two 32-bit floats, which JAX keeps without x64.)
     """
     t_c = t.detach().cpu().contiguous()
@@ -202,8 +207,9 @@ _TORCH_TO_JAX_DTYPE: dict[torch.dtype, Any] = {
     torch.bool: jnp.bool_,
 }
 _JAX_TO_TORCH_DTYPE = {jnp.dtype(j): t for t, j in _TORCH_TO_JAX_DTYPE.items()}
-# The dtypes JAX narrows to 32 bits unless `jax_enable_x64` is on.
-_X64_DTYPES = frozenset({torch.int64, torch.uint64, torch.float64})
+# The dtypes whose 64-bit elements JAX narrows to 32 bits unless
+# `jax_enable_x64` is on.
+_X64_DTYPES = frozenset({torch.int64, torch.uint64, torch.float64, torch.complex128})
 
 
 def _jax_to_torch(a: jax.Array) -> torch.Tensor:
@@ -231,9 +237,13 @@ def _out_structs(
     structs = []
     for i, t in enumerate(operands):
         shape = tuple(t.shape)
+        sharding = None
         if mesh is not None:
             shape = get_global_shape(shape, mesh, in_specs[i])
-        structs.append(jax.ShapeDtypeStruct(shape, _TORCH_TO_JAX_DTYPE[t.dtype]))
+            sharding = NamedSharding(mesh, in_specs[i])
+        structs.append(
+            jax.ShapeDtypeStruct(shape, _TORCH_TO_JAX_DTYPE[t.dtype], sharding=sharding)
+        )
     outs = jax.tree.leaves(jax.eval_shape(fn, *structs))
     if len(outs) != n_out:
         raise ValueError(f"step returned {len(outs)} outputs, out_specs has {n_out}")

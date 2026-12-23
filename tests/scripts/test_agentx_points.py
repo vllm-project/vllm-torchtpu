@@ -286,3 +286,55 @@ def test_exports_outside_conc_dir_are_skipped(tmp_path, capsys, stray_rel):
     assert capsys.readouterr().err == (
         f"Skipping {stray}: not under a conc_<N>/ directory, so not an AgentX point.\n"
     )
+
+
+def test_discover_agentx_points_include_conc_dirs(tmp_path):
+    (tmp_path / "conc_16").mkdir()
+    (tmp_path / "conc_16" / "replay.log").write_text("stopped early\n")
+    (tmp_path / "conc_0").mkdir()
+    (tmp_path / "conc_016").mkdir()
+    (tmp_path / "conc_abc").mkdir()
+    (tmp_path / "conc_8").write_text("not a dir")
+
+    assert agentx_points.discover_agentx_points(tmp_path) == []
+    assert agentx_points.discover_agentx_points(tmp_path, include_conc_dirs=True) == [
+        agentx_points.DiscoveredAgentxPoint(
+            key="c16",
+            concurrency=16,
+            parent_dir=tmp_path.resolve(),
+        )
+    ]
+
+    # Ancestor HARD_TIMEOUT applies to a resultless conc_<N>/ directory too.
+    (tmp_path / "HARD_TIMEOUT").write_text("")
+    assert agentx_points.discover_agentx_points(tmp_path, include_conc_dirs=True) == [
+        agentx_points.DiscoveredAgentxPoint(
+            key="c16",
+            concurrency=16,
+            parent_dir=tmp_path.resolve(),
+            hard_timeout=True,
+        )
+    ]
+
+
+def test_dotted_get_and_aggregate_paths():
+    payload = {
+        "request_metrics": {
+            "throughput": {"output": {"tokens_per_second": 352}},
+            "latency": {"intvty": {"p90": 40.5}},
+        },
+        "bad": {"bool": True, "nan": float("nan"), "inf": float("inf")},
+    }
+    assert (
+        agentx_points.dotted_get(payload, agentx_points.AGGREGATE_OUTPUT_TPUT_PATH)
+        == 352.0
+    )
+    assert (
+        agentx_points.dotted_get(payload, agentx_points.AGGREGATE_P90_INTVTY_PATH)
+        == 40.5
+    )
+    assert agentx_points.dotted_get(payload, "bad.bool") is None
+    assert agentx_points.dotted_get(payload, "bad.nan") is None
+    assert agentx_points.dotted_get(payload, "bad.inf") is None
+    assert agentx_points.dotted_get(payload, "bad.missing") is None
+    assert agentx_points.dotted_get({"a": 1}, "a.b") is None
