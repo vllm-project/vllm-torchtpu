@@ -105,7 +105,14 @@ def wrapped(monkeypatch):
             "VLLM_TPU_HOST_AB_PERIOD_MS",
         ):
             monkeypatch.delenv(k, raising=False)
-    monkeypatch.setattr(W, "aot_compile", W.aot_compile)
+    # Start from vLLM's own aot_compile: a module collected in the same process may have
+    # run the platform activation patches, whose guard-skip wrapper stays installed.
+    aot_compile = W.aot_compile
+    while getattr(aot_compile, "_tpu_guard_skip", False) or getattr(
+        aot_compile, "_l6_aotskip", False
+    ):
+        aot_compile = aot_compile.__wrapped__
+    monkeypatch.setattr(W, "aot_compile", aot_compile)
     monkeypatch.setattr(
         decorators, "_try_load_aot_compiled_fn", decorators._try_load_aot_compiled_fn
     )
