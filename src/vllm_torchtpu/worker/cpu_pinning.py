@@ -755,7 +755,11 @@ def _core_engine_target() -> set[int] | None:
     """Allowed host CPUs outside every active worker's step core."""
     try:
         reserved = _all_step_cpus()
-    except (OSError, ValueError):
+    except (OSError, ValueError) as err:
+        logger.warning_once(
+            "CPU pin engine skipped: cannot read step core topology: %s",
+            err,
+        )
         return None
     if not reserved:
         return None

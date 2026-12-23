@@ -217,16 +217,20 @@ def test_apply_skips_when_the_node_is_outside_the_allowed_cpus(
 
 
 @pytest.mark.parametrize("mode", ["numa", "core"])
+@pytest.mark.parametrize(
+    "exc",
+    [OSError(errno.ENOENT, "No such file"), ValueError("bad cpulist")],
+)
 def test_apply_skips_when_the_node_cpus_cannot_be_read(
-    monkeypatch, capture_pin_logs, mode
+    monkeypatch, capture_pin_logs, mode, exc
 ):
     pinned = _pin_on_node0(monkeypatch, allowed=set(range(16)))
     monkeypatch.setattr(
         cpu_pinning, "all_chip_devices", lambda: [(0, "0000:01:00.0")]
     )
 
-    def unreadable(_node):
-        raise OSError(errno.ENOENT, "No such file")
+    def unreadable(_arg):
+        raise exc
 
     monkeypatch.setattr(cpu_pinning, "node_cpus", unreadable)
     monkeypatch.setattr(cpu_pinning, "physical_cores", unreadable)
@@ -240,6 +244,20 @@ def test_apply_skips_when_the_node_cpus_cannot_be_read(
             cpu_pinning.engine_target(cpu_pinning.CpuPinningOptions(mode="core"))
             is None
         )
+        assert any(
+            "CPU pin engine skipped" in r.getMessage() for r in capture_pin_logs
+        )
+        # Fallback when _all_step_cpus succeeds but node cpulist read/parse fails.
+        monkeypatch.setattr(cpu_pinning, "_all_step_cpus", lambda: {1, 2})
+        monkeypatch.setattr(
+            cpu_pinning.glob,
+            "glob",
+            lambda _p: ["/sys/devices/system/node/node0"],
+        )
+        monkeypatch.setattr(cpu_pinning, "_read", unreadable)
+        assert cpu_pinning.engine_target(
+            cpu_pinning.CpuPinningOptions(mode="core")
+        ) == set(range(16)) - {1, 2}
 
 
 @pytest.mark.parametrize(
