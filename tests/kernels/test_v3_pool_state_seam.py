@@ -25,7 +25,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from kernels.gdn.v3.gdn_pool_state_utils import (
+
+from tests.kernels.gdn.v3.gdn_pool_state_utils import (
     GRANULE,
     WORDS_PER_GRANULE,
     on_cpu,
@@ -37,7 +38,7 @@ from kernels.gdn.v3.gdn_pool_state_utils import (
     words_to_pool,
     write_states,
 )
-from kernels.gdn.v3.kernel_package import V3
+from tests.kernels.gdn.v3.kernel_package import V3
 
 # 35B-like slice: manager block = 3 kernel blocks; ssm = 2 whole kernel
 # blocks (one contiguous 512 KB DMA per slot); the fp32 conv state starts

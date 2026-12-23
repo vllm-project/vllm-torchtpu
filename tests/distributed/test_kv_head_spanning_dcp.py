@@ -46,6 +46,7 @@ def _model(arch: str, heads: int = 32, kv_heads: int = 4) -> SimpleNamespace:
             total_num_attention_heads=heads, total_num_kv_heads=kv_heads
         ),
         get_total_num_kv_heads=lambda: kv_heads,
+        verify_eplb_config=lambda parallel_config: None,
         multimodal_config=None,
     )
 

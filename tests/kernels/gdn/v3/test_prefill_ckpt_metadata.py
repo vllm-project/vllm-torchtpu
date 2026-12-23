@@ -21,8 +21,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
-from kernels.gdn.v3.kernel_package import V3, GdnKernel
 
+from tests.kernels.gdn.v3.kernel_package import V3, GdnKernel
 from vllm_torchtpu.kernels.gdn.v3 import config as v3_config
 
 TILE = 64

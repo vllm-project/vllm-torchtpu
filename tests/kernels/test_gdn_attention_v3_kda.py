@@ -41,12 +41,12 @@ import pytest
 from absl.testing import parameterized
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
-from kernels.gdn.v3.kernel_package import V3
-from kernels.gdn.v3.vmem_test_utils import (
+
+from tests.kernels.gdn.v3.kernel_package import V3
+from tests.kernels.gdn.v3.vmem_test_utils import (
     get_vmem_declared_bytes,
     weight_refs_vmem_bytes,
 )
-
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.gdn.v3 import (
     compute_kda,

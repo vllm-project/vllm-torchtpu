@@ -44,7 +44,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import nullcontext
 from math import gcd
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 from jax.experimental.pallas import tpu as pltpu
@@ -1469,6 +1469,33 @@ def _wrap_block_scale_weight_loader(weight_loader: Callable) -> Callable:
     return _wrapped
 
 
+class _NullInputQuantKernel:
+    """Placeholder kernel so upstream create_weights' expose_input_quant_key
+    is a no-op; TPU FP8/NVFP4 quantize or handle activations on their own
+    kernels rather than advertising an upstream input_quant_key."""
+
+    @staticmethod
+    def input_quant_key() -> str | None:
+        return None
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        return True, None
+
+    @classmethod
+    def can_implement(cls, *args: Any, **kwargs: Any) -> bool:
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        return None
+
+
+def _null_input_quant_kernel(*args: Any, **kwargs: Any) -> Any:
+    return _NullInputQuantKernel()
+
+
 @register_weight_loader_v2_supported_method
 class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     """
@@ -1514,7 +1541,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         self.weight_quant_key = None
         self.input_dtype = torch.get_default_dtype()
         self.out_dtype = torch.get_default_dtype()
-        vllm_fp8.init_fp8_linear_kernel = lambda *args, **kwargs: None
+
         self.linear_config = linear_config
         self.w8a16_max_rows = (
             linear_config.w8a16_max_rows
@@ -1578,7 +1605,12 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 refine_n = block_n // eff_block_n
                 refine_k = block_k // eff_block_k
                 self.weight_block_size = [eff_block_n, eff_block_k]
+            # TODO(https://github.com/vllm-project/vllm/issues/76456): Register
+            # an OOT FP8 linear kernel via register_linear_kernel and remove
+            # this temporary stub around Fp8LinearMethod.create_weights.
+            orig_init_fp8_linear_kernel = vllm_fp8.init_fp8_linear_kernel
             try:
+                cast(Any, vllm_fp8).init_fp8_linear_kernel = _null_input_quant_kernel
                 Fp8LinearMethod.create_weights(
                     self,
                     layer,
@@ -1590,6 +1622,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                     **extra_weight_attrs,
                 )
             finally:
+                cast(Any, vllm_fp8).init_fp8_linear_kernel = orig_init_fp8_linear_kernel
                 self.weight_block_size = orig_weight_block_size
             if getattr(self.quant_config, "is_channel_quant", False) or getattr(
                 self, "is_channel_quant", False

@@ -507,6 +507,8 @@ def defer(backend: Any) -> None:
     assert _deferred is not None and _session is not None
     shape_env = trace_shape_env(backend.graph)
     placeholder = _placeholder_runnable(backend.graph, backend.sym_shape_indices)
+    # RangeEntry uses slots=True in vLLM v0.35+, so store per-range modes on backend.
+    deferred_modes: dict[Any, str] = {}
     for entry in backend.range_entries.values():
         if entry.compiled:
             continue
@@ -518,16 +520,17 @@ def defer(backend: Any) -> None:
         )
         if subgraph_bucket is not None and subgraph_bucket in _deferred.accepted:
             # An earlier trace builds it; hand it over, as runnable_for does.
-            entry._tpu_deferred = "hand_over"
+            deferred_modes[entry.compile_range] = "hand_over"
         elif size is None or unsupported_reason(shape_env, size) is None:
-            entry._tpu_deferred = "compile"
+            deferred_modes[entry.compile_range] = "compile"
             if subgraph_bucket is not None:
                 _deferred.accepted.add(subgraph_bucket)
         else:
-            entry._tpu_deferred = "hand_over"
+            deferred_modes[entry.compile_range] = "hand_over"
             _session.refused.add(size)
         entry.runnable = placeholder(size)
         entry.compiled = True
+    backend._tpu_deferred = deferred_modes
     backend._tpu_trace = _session.traces
     # Which compiled module this trace belongs to, when the model routes
     # buckets to several (compilation/bucket_filter); None otherwise.
