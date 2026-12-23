@@ -134,25 +134,13 @@ def unsupported_topology_reason(devices: Sequence[Any]) -> str | None:
     return None
 
 
-def _block_runs(order: Sequence[int]) -> list[tuple[int, int]]:
-    """`order` as (first block, block count) runs of consecutive blocks."""
-    runs: list[tuple[int, int]] = []
-    for b in order:
-        if runs and runs[-1][0] + runs[-1][1] == b:
-            runs[-1] = (runs[-1][0], runs[-1][1] + 1)
-        else:
-            runs.append((b, 1))
-    return runs
-
-
 def _ring_reduce_scatter(armed: _Armed, x: torch.Tensor) -> torch.Tensor:
-    rows = x.shape[0] // len(armed.order)
+    n = len(armed.order)
+    rows = x.shape[0] // n
     # Ring position k receives row block k; it is TP rank order[k], whose rows
-    # are block order[k]. Whole hosts move, so the permutation is a
-    # concatenation of a few slices, fixed in the trace as the group is.
-    permuted = torch.cat(
-        [x.narrow(0, b * rows, n * rows) for b, n in _block_runs(armed.order)]
-    )
+    # are block order[k]. One gather of the blocks; the indices are fixed in
+    # the trace, as the group is.
+    permuted = x.unflatten(0, (n, rows))[list(armed.order)].flatten(0, 1)
     out = torch.empty((rows, *x.shape[1:]), dtype=x.dtype, device=x.device)
     torch.distributed.reduce_scatter_tensor(out, permuted, group=armed.group)
     return out
