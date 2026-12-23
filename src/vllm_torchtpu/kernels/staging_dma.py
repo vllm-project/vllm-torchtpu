@@ -11,15 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Pure JAX/Pallas DMA pack and unpack kernels for Raiden KV staging rows.
+"""Pure JAX/Pallas DMA pack, unpack, and block-copy kernels for KV pools.
 
 A DMA staging row is `[units, 4, 512]` int8: one unit (4 x 512 bytes) holds
 one sublane-tile row of 1-byte KV pages (`[A, 4, 512]` -> A units,
 `[A, 4, 128]` -> A units over a quarter of the lanes) or one 512-lane row of
 the row's f32 view (`[S, 128]` 32-bit pages -> S units over a quarter of the
-lanes). Each page moves by async DMAs between equal-shaped windows of the KV
-array and a VMEM row image, and the row image moves by one DMA to/from the
-staging row — zero gather, scatter, or byte relayout.
+lanes). Pack/unpack kernels move each page by async DMAs between equal-shaped
+windows of the KV array and a double-buffered VMEM row image, and move the row
+image to/from the staging row — zero gather, scatter, or byte relayout.
+`make_copy_dma_program` reuses the same page plan to copy blocks in-place
+across all KV pools inside a single fused Pallas call.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ DMA_LANES = 512
 DMA_UNIT_BYTES = 4 * DMA_LANES
 DMA_QUARTER = 128
 DMA_HALF = 256
+DMA_VMEM_OVERHEAD_BYTES = 16 << 20
 
 
 class _PoolGeometryLike(Protocol):
@@ -279,7 +282,7 @@ def make_dma_programs(
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     params = pltpu.CompilerParams(
         dimension_semantics=("arbitrary",),
-        vmem_limit_bytes=2 * layout.row_bytes + (16 << 20),
+        vmem_limit_bytes=2 * layout.row_bytes + DMA_VMEM_OVERHEAD_BYTES,
     )
     scratch = [
         pltpu.VMEM((2, units, 4, DMA_LANES), jnp.int8),
@@ -334,3 +337,134 @@ def make_dma_programs(
         )
 
     return pack, unpack
+
+
+def make_copy_dma_program(
+    layout: _StagingLayoutLike, interpret: bool = False
+) -> Callable:
+    """Fused multi-pool Pallas DMA block copy: ``pools[k][dst[i]] = pools[k][src[i]]``.
+
+    Copies all arrays in ``layout`` inside a single ``pallas_call`` through a
+    double-buffered VMEM row image (``[2, units, 4, 512]``), overlapping the
+    HBM->VMEM read of pair ``i`` with the VMEM->HBM write of pair ``i - 1``.
+    When ``src[i] == dst[i - 1]`` (chained copy), pair ``i - 1`` is drained to
+    HBM before reading ``src[i]`` so execution stays sequentially consistent
+    with ``for i in range(num_valid): pool[dst[i]] = pool[src[i]]``.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    plan = layout.dma_plan
+    assert plan is not None, "no DMA placement for this copy layout"
+    num_pools = len(layout.pools)
+    units = layout.row_bytes // DMA_UNIT_BYTES
+
+    def kernel(src_ref, dst_ref, num_valid_ref, *refs):
+        # Aliased output refs hold the live in-place buffers for both reads
+        # and writes (matching Mosaic aliasing and CPU interpret=True semantics).
+        pools = refs[num_pools : 2 * num_pools]
+        image, sem_a, sem_b = refs[-3], refs[-2], refs[-1]
+        i = pl.program_id(0)
+        n = pl.num_programs(0)
+        m = jnp.minimum(jnp.maximum(num_valid_ref[0], jnp.int32(0)), jnp.int32(n))
+        prev = jnp.maximum(i - 1, jnp.int32(0))
+        prev2 = jnp.maximum(i - 2, jnp.int32(0))
+
+        def read_pages(j):
+            slot = j % 2
+            pairs = _dma_windows(plan, pools, image.at[slot], src_ref[j], None)
+            sem = sem_a.at[slot]
+            return [pltpu.make_async_copy(s, d, sem) for s, d in pairs]
+
+        def write_pages(j):
+            slot = j % 2
+            pairs = _dma_windows(plan, pools, image.at[slot], dst_ref[j], None)
+            sem = sem_b.at[slot]
+            return [pltpu.make_async_copy(d, s, sem) for s, d in pairs]
+
+        @pl.when(i < m)
+        def _active():
+            prev_chained = (i >= 2) & (src_ref[prev] == dst_ref[prev2])
+            chain = (i >= 1) & (src_ref[i] == dst_ref[prev])
+
+            @pl.when((i >= 2) & (~prev_chained))
+            def _retire_prev2():
+                for c in write_pages(prev2):
+                    c.wait()
+
+            @pl.when(chain)
+            def _chain_step():
+                for c in read_pages(prev):
+                    c.wait()
+                for c in write_pages(prev):
+                    c.start()
+                for c in write_pages(prev):
+                    c.wait()
+                for c in read_pages(i):
+                    c.start()
+
+            @pl.when(~chain)
+            def _pipelined_step():
+                for c in read_pages(i):
+                    c.start()
+
+                @pl.when(i >= 1)
+                def _():
+                    for c in read_pages(prev):
+                        c.wait()
+                    for c in write_pages(prev):
+                        c.start()
+
+            @pl.when(i == m - 1)
+            def _epilogue():
+                for c in read_pages(i):
+                    c.wait()
+
+                @pl.when((i >= 1) & (~chain))
+                def _():
+                    for c in write_pages(prev):
+                        c.wait()
+
+                for c in write_pages(i):
+                    c.start()
+                for c in write_pages(i):
+                    c.wait()
+
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    params = pltpu.CompilerParams(
+        dimension_semantics=("arbitrary",),
+        vmem_limit_bytes=2 * layout.row_bytes + DMA_VMEM_OVERHEAD_BYTES,
+    )
+    scratch = [
+        pltpu.VMEM((2, units, 4, DMA_LANES), jnp.int8),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+    ]
+
+    def copy_blocks_dma(pools, src, dst, num_valid=None):
+        n = src.shape[0]
+        valid = (
+            jnp.array([n], dtype=jnp.int32)
+            if num_valid is None
+            else jnp.asarray(num_valid, dtype=jnp.int32).reshape((1,))
+        )
+        return list(
+            pl.pallas_call(
+                kernel,
+                out_shape=[jax.ShapeDtypeStruct(p.shape, p.dtype) for p in pools],
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=3,
+                    grid=(n,),
+                    in_specs=[any_spec] * num_pools,
+                    out_specs=[any_spec] * num_pools,
+                    scratch_shapes=scratch,
+                ),
+                input_output_aliases={3 + k: k for k in range(num_pools)},
+                compiler_params=params,
+                interpret=interpret,
+            )(src, dst, valid, *pools)
+        )
+
+    return copy_blocks_dma
