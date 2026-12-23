@@ -719,6 +719,20 @@ def _select_fp8_indexer_jax(
         max(tokens, query_tile),
         max(query_tile, _INDEX_UNTILED_SCORE_ELEMENTS // capacity),
     )
+    chunk_rows = prefill_chunk_rows or indexer_query_rows(tokens, query_tile)
+    publish_rows = candidate_write and candidates.shape[1] * block_size < width
+    two_tiles = tokens == 2 * chunk_rows
+    if (
+        prefill_chunk_rows is None
+        and publish_rows
+        and two_tiles
+        and chunk_rows <= rows < tokens
+    ):
+        # A decode bucket of two score/top-k tiles past the score bound (192
+        # rows of 1M-key scores) pipelines them as smaller buckets do its one,
+        # instead of scoring padded chunks serially. Both tiles' scores stay
+        # live (2 x 384 MiB at 1M keys), past the untiled bound.
+        rows = chunk_rows
     padded = (tokens + rows - 1) // rows * rows
     # Callers group each request's queries contiguously in ascending request
     # order; padding requests (-1) trail them. Clamping padding to the last
@@ -757,7 +771,6 @@ def _select_fp8_indexer_jax(
             reconstruct_threshold=topk_reconstruction_threshold(topk),
         )
     )
-    publish_rows = candidate_write and candidates.shape[1] * block_size < width
     select_topk = functools.partial(
         streaming_topk.streaming_topk,
         k=topk,
@@ -766,7 +779,6 @@ def _select_fp8_indexer_jax(
         # Attention re-sorts the records; skip ID tie-breaks and output sorting.
         unordered=unordered,
     )
-    chunk_rows = prefill_chunk_rows or indexer_query_rows(tokens, query_tile)
     # Decode top-k scans only the blocks that can hold a winner. Publishing
     # layers rank the same SparseCore block maxima for their candidates.
     select_block = block_size if publish_rows else _BLOCK_TOPK_BLOCK
