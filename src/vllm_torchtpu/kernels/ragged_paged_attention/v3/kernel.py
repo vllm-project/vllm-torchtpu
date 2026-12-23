@@ -1578,6 +1578,37 @@ def static_validate_inputs(
     del v_scale
 
 
+# On TPU v6, the VPU operates on 8x128 vector-register tiles with 32 VREGs
+# (32 * 128 = 4096 float32 logits per 8-sublane group). In decode (bq_csz = 1),
+# bounding the KV compute chunk (bkv_csz) to 4096 tokens while keeping the HBM
+# fetch block (bkv_sz) large lets the inner compute loop stop at the next
+# 4096-token chunk for short/medium contexts without splitting DMA fetch blocks
+# or incurring the online-softmax loop overhead of smaller chunks at long
+# contexts.
+_V6_DECODE_MAX_BKV_CSZ = 4096
+
+
+def _v6_decode_bkv_block_sizes(
+    min_bkv_sz_to_peak: int,
+    max_kv: int,
+    page_size: int,
+) -> tuple[int, int]:
+    """Return page-aligned (bkv_sz, bkv_csz) for TPU v6 decode.
+
+    Keeps the HBM fetch block (`bkv_sz`) large while bounding the compute chunk
+    (`bkv_csz`) to `_V6_DECODE_MAX_BKV_CSZ` tokens (at least one page) and
+    rounding `bkv_sz` down to a multiple of `bkv_csz` so `bkv_sz % bkv_csz == 0`
+    and `bkv_csz % page_size == 0` always hold.
+    """
+    raw_bkv_sz = max(page_size, align_to(min(min_bkv_sz_to_peak, max_kv), page_size))
+    if raw_bkv_sz <= _V6_DECODE_MAX_BKV_CSZ:
+        return raw_bkv_sz, raw_bkv_sz
+    bkv_csz = max(page_size, (_V6_DECODE_MAX_BKV_CSZ // page_size) * page_size)
+    bkv_csz = min(bkv_csz, raw_bkv_sz)
+    bkv_sz = max(bkv_csz, (raw_bkv_sz // bkv_csz) * bkv_csz)
+    return bkv_sz, bkv_csz
+
+
 def get_default_block_sizes(
     q_dtype,
     kv_dtype,
@@ -1613,9 +1644,14 @@ def get_default_block_sizes(
         case 5 | 6:
             if case == RpaCase.DECODE:
                 bq_sz = 1
-                bkv_sz = min(min_bkv_sz_to_peak, max_kv)
                 bq_csz = 1
-                bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+                if tpu_version == 6:
+                    bkv_sz, bkv_csz = _v6_decode_bkv_block_sizes(
+                        min_bkv_sz_to_peak, max_kv, page_size
+                    )
+                else:
+                    bkv_sz = min(min_bkv_sz_to_peak, max_kv)
+                    bkv_csz = min(min_bkv_sz_to_peak, max_kv)
             else:
                 bq_sz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(1024, max_kv)

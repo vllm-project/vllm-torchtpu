@@ -396,6 +396,42 @@ class ShardedRaggedPagedAttentionPrefillStageTest(parameterized.TestCase):
         self.assertEqual(seen["p_block_sizes"], (32, 1024, 32, 1024))
         self.assertEqual(seen["d_block_sizes"], (32, 1024, 32, 1024))
 
+    def test_kv_block_cap_preserves_bkv_divisibility_by_bkv_csz(self):
+        q = jnp.zeros((16, 4, 128))
+        k = jnp.zeros((16, 2, 128))
+        kv_cache = jnp.zeros((8, 128, 2, 2, 128))
+        seen = {}
+
+        def fake_rpa(*args, **kwargs):
+            seen.update(kwargs)
+            return args[0], args[3]
+
+        default_blocks = {"bq_sz": 1, "bkv_sz": 16384, "bq_csz": 1, "bkv_csz": 4096}
+        with mock.patch.object(
+            attention_interface.rpa_default,
+            "get_default_block_sizes",
+            return_value=default_blocks,
+        ):
+            attention_interface.sharded_ragged_paged_attention(
+                None,
+                q,
+                k,
+                k,
+                kv_cache,
+                jnp.zeros((8,), jnp.int32),
+                jnp.zeros((8,), jnp.int32),
+                jnp.zeros((9,), jnp.int32),
+                jnp.zeros((3,), jnp.int32),
+                None,
+                sm_scale=1.0,
+                rpa_func=fake_rpa,
+                shard=False,
+                kv_block_cap=6144,
+            )
+        _, bkv_sz, _, bkv_csz = seen["d_block_sizes"]
+        self.assertEqual((bkv_sz, bkv_csz), (4096, 4096))
+        self.assertEqual(bkv_sz % bkv_csz, 0)
+
     def test_without_size_the_prefill_stage_stays_out(self):
         seen = self._call(chunk_prefill_size=None)
         self.assertNotIn("chunk_prefill_size", seen)
