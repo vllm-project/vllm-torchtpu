@@ -381,6 +381,65 @@ def test_all_greedy_spec_verify_chunk_gathers_no_draft_probs() -> None:
     assert out[:2].tolist() == [[30, 50], [31, 51]]
 
 
+def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter() -> None:
+    """With ``tpu_verify_fused=True``, a probabilistic DSpark drafter skips
+    ``_sample_spec_verify_fused`` and uses the separate path that gathers
+    ``draft_probs``; a non-probabilistic drafter still takes the fused path."""
+    from vllm_torchtpu.additional_config_flags import VERIFY_FUSED_KEY
+
+    class _FakeTpuLogits(torch.Tensor):
+        @property
+        def device(self) -> torch.device:  # type: ignore[override]
+            return torch.device("tpu")
+
+    def _make_runner(probabilistic: bool):
+        runner = _runner(all_greedy=False, spec_k=1)
+        runner.vllm_config = SimpleNamespace(additional_config={VERIFY_FUSED_KEY: True})
+        runner.input_batch.req_ids = ["r0", "r1"]
+        sampler = runner.rejection_sampler
+        runner.rejection_sampler = MagicMock(side_effect=lambda **kw: sampler(**kw))
+        runner.rejection_sampler.synthetic_mode = False
+        runner._sample_spec_verify_fused = MagicMock(
+            return_value=torch.tensor([[99, 98], [97, 96]], dtype=torch.int32)
+        )
+        drafter = object.__new__(DSparkProposer)
+        drafter.probabilistic = probabilistic
+        drafter.gather_draft_probs = MagicMock(return_value=torch.full((4, 128), 0.25))
+        runner.drafter = drafter
+        return runner
+
+    # Probabilistic drafter: must NOT take fused verify; must gather draft_probs.
+    prob_runner = _make_runner(probabilistic=True)
+    logits_prob = torch.full((4, 128), -20.0)
+    logits_prob[0, 30] = logits_prob[1, 50] = 10.0
+    logits_prob[2, 31] = logits_prob[3, 51] = 10.0
+    _verify(
+        prob_runner,
+        logits_prob.as_subclass(_FakeTpuLogits),
+        _two_request_verify_md((30, 31)),
+        0,
+        2,
+        all_greedy=False,
+    )
+    prob_runner._sample_spec_verify_fused.assert_not_called()
+    prob_runner.drafter.gather_draft_probs.assert_called_once()
+    assert prob_runner.rejection_sampler.call_args.kwargs["draft_probs"] is not None
+
+    # Non-probabilistic drafter: still takes the fused verify path on TPU.
+    det_runner = _make_runner(probabilistic=False)
+    out = _verify(
+        det_runner,
+        logits_prob.as_subclass(_FakeTpuLogits),
+        _two_request_verify_md((30, 31)),
+        0,
+        2,
+        all_greedy=False,
+    )
+    det_runner._sample_spec_verify_fused.assert_called_once()
+    det_runner.drafter.gather_draft_probs.assert_not_called()
+    assert out.tolist() == [[99, 98], [97, 96]]
+
+
 # Per-chunk processor hooks (``chunk_processors``).
 
 
