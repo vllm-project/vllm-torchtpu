@@ -24,7 +24,8 @@ vLLM's own `NemotronHForCausalLM` builds on the TPU layers:
 - Routed experts: the unquantized GMM MoE path; gmm_v2 fuses the non-gated
   activation into the up projection (`NON_GATED_ACTS`).
 - Attention: ragged paged attention (RPA v3), with the decode KV block capped
-  at 6144 tokens (`adapter/attention.py`).
+  at 6144 tokens and the mixed-stage query compute block at 128 tokens
+  (`adapter/attention.py`).
 
 `model.py` declares the float32 conv state the TPU Mamba-2 layer
 allocates, and supplies the model's TP all-reduce (`adapter/all_reduce.py`):
@@ -46,7 +47,8 @@ Gated MoE layers, the only kind other models build, keep the shared path.
 It also caps RPA v3's default decode KV block (`adapter/attention.py`) at
 6144 tokens: the block is a static tile every decode request computes over in
 full. Requests of up to 6144 tokens still run one block; longer ones loop over
-blocks.
+blocks. The mixed stage computes queries 128 tokens at a time (the default is
+256); a query row's arithmetic is the same either way.
 
 Under EP with the EP group equal to the TP group (`tp8_ep8`), each rank also
 keeps 1/8 of every routed expert, split on the intermediate dim in slices of

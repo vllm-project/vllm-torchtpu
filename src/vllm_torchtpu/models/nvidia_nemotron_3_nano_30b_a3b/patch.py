@@ -40,5 +40,5 @@ def maybe_patch_nemotron_h(model_config: "ModelConfig | None" = None) -> bool | 
     moe.patch_ragged_gather_reduce_v2()
     moe.patch_decode_tp_experts_forward()
     # Read when the attention layers' RPA v3 kernel is traced.
-    attention.patch_rpa_decode_block_sizes()
+    attention.patch_rpa_block_sizes()
     return None

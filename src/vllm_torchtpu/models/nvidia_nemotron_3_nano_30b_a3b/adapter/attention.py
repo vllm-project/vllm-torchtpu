@@ -28,12 +28,17 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3.util import align_to
 # blocks up to their own length.
 DECODE_BKV_TOKENS = (6144, 6144)
 
+# Mixed-stage query compute block, in tokens (RPA v3's tpu7x default is 256). A
+# query row's arithmetic does not depend on how rows are blocked: speed only.
+MIXED_BQ_COMPUTE_TOKENS = 128
+
 # Wrappers installed below; finding one in place makes a repeat call a no-op.
 _WRAPPERS: set[object] = set()
 
 
-def patch_rpa_decode_block_sizes() -> None:
-    """Cap RPA v3's default decode KV block at `DECODE_BKV_TOKENS`."""
+def patch_rpa_block_sizes() -> None:
+    """Cap RPA v3's default decode KV block at `DECODE_BKV_TOKENS` and its mixed
+    query compute block at `MIXED_BQ_COMPUTE_TOKENS`."""
     from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as rpa
 
     original = rpa.get_default_block_sizes
@@ -68,6 +73,8 @@ def patch_rpa_decode_block_sizes() -> None:
             case=case,
             **kwargs,
         )
+        if case == rpa.RpaCase.MIXED:
+            return {**sizes, "bq_csz": min(sizes["bq_csz"], MIXED_BQ_COMPUTE_TOKENS)}
         if case != rpa.RpaCase.DECODE:
             return sizes
         fetch, compute = (align_to(t, page_size) for t in DECODE_BKV_TOKENS)
