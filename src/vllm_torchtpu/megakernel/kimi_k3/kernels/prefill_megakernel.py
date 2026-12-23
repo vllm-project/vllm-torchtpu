@@ -3898,7 +3898,7 @@ def _row_chunk_copies(source, destination, semaphore, chunks):
 
 
 def kda_prefill_tiled_body(
-    hidden_ref,  # [T, hidden + 128] BF16 HBM: the rows, then their gate compression
+    hidden_ref,  # [T, hidden + 128] BF16 HBM: the rows, then their gate compression (+ 256: then ``rates``)
     fb_w_ref,  # [128, 384] BF16
     proj_w_ref,  # [hidden, 1664] BF16
     conv_w_ref,  # [4, 3, 3, 128]
@@ -3972,17 +3972,13 @@ def kda_prefill_tiled_body(
     attended rows are in ``out_bufs[buf]`` (and their store started),
     ``released(t, buf)`` before that buffer is next written or the block's
     stores are drained, so ``sent`` may read the buffer until then.
-    ``rates``: ``(weight_vmem, rates_vmem, first, group, groups, lane)``:
-    the update rates come from one ``[tile, 128]`` product of the tile's rows
-    with ``weight_vmem`` (``[hidden, 128]``, head group ``j``'s three
-    update-rate columns at lanes ``lane + 3 j``, ``lane`` traced), which the
-    ``first`` group of a block runs into the tile's rows of ``rates_vmem``
+    ``rates``: ``(rates_vmem, first, group, groups, lane)``: the rows carry
+    their update rates in 128 more lanes after the gate compression (head
+    group ``j``'s three at lanes ``lane + 3 j``, ``lane`` traced), which the
+    ``first`` group of a block copies into the tile's rows of ``rates_vmem``
     (``[block tiles * tile, 128]``) moved to lane 0, and every group reads
-    its own at lanes ``3 group``; the
-    input projection takes ``proj_w_ref``'s first ``4 * 384`` columns, which
-    ``proj_w_vmem`` holds. A 128-column product sums each
-    rate as the 1664-column one sums its last 128 columns (the same FP32
-    partials in the same order): the same values.
+    its own at lanes ``3 group``; the input projection takes ``proj_w_ref``'s
+    first ``4 * 384`` columns, which ``proj_w_vmem`` holds.
     ``next_group``: ``(refs, passing, follows, preceding, continuing,
     continued)`` (with ``tiles`` of six
     entries and ``projection``): at the block's last tile, when
@@ -4055,6 +4051,7 @@ def kda_prefill_tiled_body(
             raise ValueError(f"a pair's early columns cover q and k and stop at the output gate, not {early_columns}")
     head_count, channels = _HEADS, _CHANNELS
     width = head_count * channels  # 384
+    hidden_width = hidden_bufs.shape[-1] - (256 if rates is not None else 128)
     segment_ref, count = segments
     block_first = None
     if isinstance(block_tiles, tuple):
@@ -4261,21 +4258,12 @@ def kda_prefill_tiled_body(
                 load_tile(t + 1, 1 - buf).start()
 
         if rates is not None:  # the block's first group: every group's update rates of the tile
-            rate_w_vmem, rates_vmem, rates_first, group, groups, rate_lane = rates
+            rates_vmem, rates_first, group, groups, rate_lane = rates
 
-            def block_groups(value):  # the product's [rows, 128] FP32 with the block's groups from lane 0
-                return pltpu.roll(value, (128 - rate_lane) % 128, 1).astype(jnp.bfloat16)
-
-            def tile_rates_of(source, first_row):
-                at = pl.ds(pl.multiple_of(first_row, tile), tile)
-                if mxu is not None:
-                    def store_rates(_, value):
-                        rates_vmem[at, :] = block_groups(value[:, : rates_vmem.shape[1]])
-                    mxu.narrow(lambda kt: hidden_bufs[source, :, pl.ds(kt * 256, 256)], rate_w_vmem, store_rates,
-                               rows=tile)
-                else:
-                    rows = hidden_bufs.at[source][..., : hidden_bufs.shape[-1] - 128]
-                    rates_vmem[at, :] = block_groups(_dot(rows, rate_w_vmem[...]))
+            def tile_rates_of(source, first_row):  # the block's groups' from lane 0
+                carried = hidden_bufs[source, :, pl.ds(hidden_width + 128, 128)]
+                rates_vmem[pl.ds(pl.multiple_of(first_row, tile), tile), :] = pltpu.roll(
+                    carried, (128 - rate_lane) % 128, 1)
 
             if pair_bufs is None:
                 pl.when(rates_first)(lambda: tile_rates_of(buf, in_block * tile))
@@ -4283,18 +4271,8 @@ def kda_prefill_tiled_body(
                 @pl.when((rates_first & ahead & jnp.logical_not(carrying)) | continuing_last)
                 def every_groups_rates():  # when ``continuing_last``, the next block's first rows
                     pair_row = jnp.where(continuing_last, 0, (ahead_tile - t + in_block) * tile)
-                    if mxu is None:
-                        tile_rates_of(ahead_tile % 2, pair_row)
-                        tile_rates_of(1 - ahead_tile % 2, pair_row + tile)
-                        return
-
-                    def store_rates(_, value):  # both tiles' rows went through each latched weight tile
-                        for source in range(2):
-                            row = pair_row + jnp.where(source == ahead_tile % 2, 0, tile)
-                            rates_vmem[pl.ds(pl.multiple_of(row, tile), tile), :] = block_groups(value[
-                                source * tile:(source + 1) * tile, : rates_vmem.shape[1]])
-                    mxu.narrow(lambda kt: hidden_bufs[:, :, pl.ds(kt * 256, 256)].reshape(2 * tile, 256), rate_w_vmem,
-                               store_rates, rows=2 * tile)
+                    tile_rates_of(ahead_tile % 2, pair_row)
+                    tile_rates_of(1 - ahead_tile % 2, pair_row + tile)
 
         # The weights are read here: a value live across the loop would be a
         # VMEM copy (22.75 MiB for the projection).
@@ -4394,10 +4372,9 @@ def kda_prefill_tiled_body(
                     load_tile(t - in_block, (t - in_block) % 2).start()
         # ---- projections ----
         # The gate compression arrives with the rows (see _kda_layer_body).
-        hidden_width = hidden_bufs.shape[-1] - 128
         if pair_bufs is None:
             hidden_tile = hidden_bufs.at[buf][..., :hidden_width]  # [tile, hidden]
-            gate_features = hidden_bufs.at[buf][..., hidden_width:]  # [tile, 128]
+            gate_features = hidden_bufs.at[buf][..., hidden_width:hidden_width + 128]  # [tile, 128]
             raw_gate = _dot(gate_features, fb_w_vmem[...]).astype(jnp.bfloat16)  # [tile, 384]
             projected = _dot(hidden_tile, proj_w_vmem[...]).astype(jnp.bfloat16)  # [tile, 1536]
             qkv = projected[:, : 3 * width]  # [tile, 1152]: q, k, v, each three heads of 128 lanes
@@ -4542,7 +4519,7 @@ def kda_prefill_tiled_body(
 
             @pl.when(pairing)
             def project_pair():
-                features = hidden_bufs[:, :, hidden_width:].reshape(2 * tile, 128)
+                features = hidden_bufs[:, :, hidden_width:hidden_width + 128].reshape(2 * tile, 128)
                 if mxu is None:
                     gate_vmem[...] = _dot(features, fb_w_vmem[...]).astype(jnp.bfloat16).reshape(gate_vmem.shape)
                 else:

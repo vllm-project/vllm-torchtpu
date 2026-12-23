@@ -275,9 +275,9 @@ def _kda_layer_kernel(
     instead, in the phases of ``_kda_phase_lengths``; each head group runs
     the same tiles in the same order. Every rank's head groups' update-rate
     columns sit in one ``[hidden, 128]`` weight (``rank_loader.kda_rate_weight``:
-    this rank's group g at lanes ``3 (4 rank + g)``), and the unit's first group
-    computes the update rates of a tile in one product
-    (``kda_prefill_tiled_body``'s ``rates``). The next
+    rank r's group g at lanes ``3 (4 r + g)``): the rank computes every
+    group's update rates of its rows as it normalizes them, and they travel
+    with the rows (``kda_prefill_tiled_body``'s ``rates``). The next
     group's weights load under each group's last tile of a unit and the
     first group's from step 0 (``kda_prefill_tiled_body``'s
     ``next_group``); the units ``continues`` (``_kda_continued_units``)
@@ -320,20 +320,27 @@ def _kda_layer_kernel(
         )
 
         @pl.when(step == 0)
-        def load_gate():
-            copy = pltpu.make_async_copy(gate_family_ref.at[slot], gate_w_vmem, kda_scratch[-1].at[0])
-            copy.start()
-            copy.wait()
+        def load_weights():
+            copies = [pltpu.make_async_copy(family.at[slot], vmem, kda_scratch[-1].at[i]) for i, (family, vmem)
+                      in enumerate(((gate_family_ref, gate_w_vmem), (rate_family_ref, rate_w_vmem)))]
+            for copy in copies:
+                copy.start()
+            for copy in copies:
+                copy.wait()
 
-        # The gate compression of the rank's rows travels with them.
-        @functools.partial(pl.run_scoped, features=pltpu.VMEM((stripe, 128), jnp.bfloat16))
+        # The gate compression and every group's update rates of the rank's rows travel with them. A 128-column
+        # product sums each rate as the 1664-column input projection sums its last 128 columns (the same FP32
+        # partials in the same order), and each output row and column of it depends on that row and column only.
+        @functools.partial(pl.run_scoped, features=pltpu.VMEM((stripe, 256), jnp.bfloat16))
         def exchange_features(features):
-            if mxu is None:
-                features[...] = k._dot(mix[2][step % 2], gate_w_vmem[...]).astype(jnp.bfloat16)
-            else:
-                def store(_, value):
-                    features[...] = value[:, :128].astype(jnp.bfloat16)
-                mxu.narrow(lambda kt: mix[2][step % 2, :, pl.ds(kt * 256, 256)], gate_w_vmem, store, rows=stripe)
+            for half, weight in enumerate((gate_w_vmem, rate_w_vmem)):
+                columns = pl.ds(128 * half, 128)
+                if mxu is None:
+                    features[:, columns] = k._dot(mix[2][step % 2], weight[...]).astype(jnp.bfloat16)
+                else:
+                    def store(_, value, columns=columns):
+                        features[:, columns] = value[:, :128].astype(jnp.bfloat16)
+                    mxu.narrow(lambda kt: mix[2][step % 2, :, pl.ds(kt * 256, 256)], weight, store, rows=stripe)
             copy = pltpu.make_async_copy(features, normalized_ref.at[rows, 7168:], gather_sems[2])
             copy.start()
             copy.wait()
@@ -343,14 +350,11 @@ def _kda_layer_kernel(
         k._half_gather_step(tables_ref, normalized_ref, gathered_ref, *gather_sems, step=step % ring, block=block)
 
     # The pipeline's fill waits for the first block's ring: its first sends leave before the rest of step 0's
-    # setup (the update-rate weight, then the first group's weight copies).
+    # setup (the first group's weight copies).
     @pl.when(step == 0)
     def start_window():
         k._ring_enter(tables_ref, jax.lax.axis_index("k3_sp"))  # after the first stripe: before any remote copy
         gather(0)
-        copy = pltpu.make_async_copy(rate_family_ref.at[slot], rate_w_vmem, kda_scratch[-1].at[0])
-        copy.start()
-        copy.wait()
 
     if unit_sizes is None:
         units = blocks // unit
@@ -406,8 +410,7 @@ def _kda_layer_kernel(
             block_tiles=unit_tiles if unit_sizes is None else (base, unit_tiles),
             projection=(output_family_ref.at[slot, heads], projection_scratch[0],
                         partial_ref.at[g], *projection_scratch[1:]),
-            rates=(rate_w_vmem, rates_vmem, order == 0, g, groups,
-                   GROUP_HEADS * groups * jax.lax.axis_index("k3_sp")),
+            rates=(rates_vmem, order == 0, g, groups, GROUP_HEADS * groups * jax.lax.axis_index("k3_sp")),
             next_group=next_group,
             pair_bufs=pair_vmem,
             pair_schedule=k.KdaPairSchedule(KDA_EARLY_COLUMNS, KDA_INPUT_BEHIND, KDA_OUTPUT_BEHIND, KDA_OUTPUT_LEAD,
@@ -517,7 +520,7 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
         jax.ShapeDtypeStruct((3, 128), jnp.float32),
         jax.ShapeDtypeStruct((8, 128), jnp.float32),
     )
-    kda_scratch = k.kda_prefill_tiled_scratch_shapes(width + 128, 128, *shapes)
+    kda_scratch = k.kda_prefill_tiled_scratch_shapes(width + 256, 128, *shapes)
     scratch = (
         pltpu.VMEM((pool_bytes // 128, 128), jnp.uint8),
         *k.mixture_norm_resident_scratch_shapes(width, stripe)[4:],
@@ -546,8 +549,8 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     state = (segments, groups)
     output_shapes = (
-        jax.ShapeDtypeStruct((rows, width + 128), jnp.bfloat16),
-        jax.ShapeDtypeStruct((seq_len, width + 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, width + 256), jnp.bfloat16),  # the rows, gate compression, update rates
+        jax.ShapeDtypeStruct((seq_len, width + 256), jnp.bfloat16),
         jax.ShapeDtypeStruct((seq_len, groups * GROUP_HEADS * 128), jnp.bfloat16),
         jax.ShapeDtypeStruct((*state, 3, 128, 128), jnp.float32),
         jax.ShapeDtypeStruct((*state, 3, 3, 3, 128), jnp.bfloat16),
