@@ -309,6 +309,7 @@ if TYPE_CHECKING:
     TPU_SPEC_FUSED_POST_SPLIT_HEAD: bool = False
     TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
+    TPU_DSPARK_DRAFT_MLP_BLOCK_PARAMS: bool = False
     # The DSpark draft layer stack + draft lm_head as one Pallas kernel per rank at these draft buckets (rows, comma
     # list, e.g. "8,16,24,32"); "" off (spec_decode/draft_stage_op.py).
     TPU_DSPARK_DRAFT_STAGE: str = ""
@@ -2647,6 +2648,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DSPARK_DRAFT_STAGE_CHECK": env_str("TPU_DSPARK_DRAFT_STAGE_CHECK", ""),
     "TPU_DSPARK_DRAFT_MLP_COL_CHUNKS": env_nonnegative_int(
         "TPU_DSPARK_DRAFT_MLP_COL_CHUNKS", 0
+    ),
+    # With TPU_DSPARK_DRAFT_MLP_COL_CHUNKS > 1: each column block of the draft
+    # MLP weights is its own parameter, so XLA's memory-space assignment can
+    # prefetch the gate/up blocks into VMEM under the attention all-reduce.
+    # Changes the draft MLP's rounding (XLA tiles a dot on a VMEM-resident
+    # weight differently): a tolerance-tier change. Default off.
+    "TPU_DSPARK_DRAFT_MLP_BLOCK_PARAMS": env_bool(
+        "TPU_DSPARK_DRAFT_MLP_BLOCK_PARAMS", default=False
     ),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.

@@ -65,6 +65,30 @@ def test_column_blocks_match_plain_matmul(chunks, rows):
     assert lin.quant_method.marker() == "inner"
 
 
+@pytest.mark.parametrize("chunks", [2, 4])
+def test_separate_column_blocks_match_plain_matmul(chunks):
+    """TPU_DSPARK_DRAFT_MLP_BLOCK_PARAMS: one parameter per block, the plain
+    weight gone; on CPU the apply is the plain matmul's exact columns."""
+    lin = _linear(256, 1024)
+    x = torch.randn(24, 256, generator=torch.Generator().manual_seed(1)).to(
+        torch.bfloat16
+    )
+    ref = torch.matmul(x, lin.weight)
+    plain = lin.weight.detach().clone()
+    assert dspark._split_columns(lin, chunks, separate=True)
+    assert "weight" not in dict(lin.named_parameters())
+    names = [n for n, _ in lin.named_parameters()]
+    assert names == [f"weight_blocks.{i}" for i in range(chunks)]
+    cols = 1024 // chunks
+    for i, block in enumerate(lin.weight_blocks):
+        assert block.is_contiguous() and not block.requires_grad
+        assert torch.equal(block, plain[:, i * cols : (i + 1) * cols])
+    out = lin.quant_method.apply(lin, x)
+    assert torch.equal(out, ref)
+    # No plain weight left for the readers of one (e.g. the draft stage's arm).
+    assert dspark._flipped_weight(lin, torch.bfloat16) is None
+
+
 def test_refuses_unsplittable_weights():
     odd = _linear(256, 640)  # 640 / 2 = 320, not a 128-lane block
     assert not dspark._split_columns(odd, 2)
@@ -107,5 +131,14 @@ def test_column_blocks_keep_placeholders():
     def make_args(t):
         return (torch.ones(t, 256, dtype=torch.bfloat16),)
 
+    lin_sep = _linear(256, 1024)
+    assert dspark._split_columns(lin_sep, 2, separate=True)
+
+    def separate_fn(x):
+        return lin_sep.quant_method.apply(lin_sep, x)
+
     assert_same_placeholders({"split": split_fn}, make_args, num_tokens=(8, 24, 40))
+    assert_same_placeholders(
+        {"separate": separate_fn}, make_args, num_tokens=(8, 24, 40)
+    )
     assert_same_placeholders({"plain": plain_fn}, make_args, num_tokens=(8, 24, 40))
