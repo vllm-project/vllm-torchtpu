@@ -14,7 +14,8 @@
 
 """vllm-router's prefill/decode mode speaks the toy proxy's two-hop protocol.
 
-The image ships vllm-router (docker/Dockerfile, stage `router-build`) and
+The image ships vllm-router (docker/Dockerfile, stage `router-build`).
+disagg_benchmark.sh starts it in front of the Qwen3.5 1P1D pair, and
 k3_agentx_client_pod.sh starts it in place of examples/disagg/toy_proxy_server.py
 when a config sets AGENTX_PROXY=router. The engines see the same two hops
 either way: the prefill request with max_tokens=1 and no streaming, then the
@@ -46,6 +47,13 @@ DECODE_CHUNKS = [
     {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "4"}}]},
     {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
 ]
+COMPLETIONS_DECODE_CHUNKS = [
+    {"choices": [{"index": 0, "text": "4"}]},
+    {"choices": [{"index": 0, "text": "", "finish_reason": "stop"}]},
+]
+CHAT_FIELDS = {"messages": [{"role": "user", "content": "2+2?"}]}
+# The streaming path disagg_benchmark.sh's cells drive.
+COMPLETIONS_FIELDS = {"prompt": "2+2=", "ignore_eos": True}
 
 
 def _router_binary() -> str | None:
@@ -69,6 +77,7 @@ class _StubEngine:
     def __init__(self, role: str):
         self.role = role
         self.requests: list[dict] = []
+        self.prefill_status = 200
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -107,10 +116,41 @@ class _StubEngine:
                         "headers": {k.lower(): v for k, v in self.headers.items()},
                     }
                 )
-                if stub.role == "prefill":
+                is_completions = self.path.startswith("/v1/completions")
+                if stub.role == "prefill" and stub.prefill_status != 200:
                     self._json(
-                        200,
+                        stub.prefill_status,
                         {
+                            "error": {
+                                "message": "prefill failed",
+                                "type": "InternalServerError",
+                                "code": stub.prefill_status,
+                            }
+                        },
+                    )
+                    return
+                if stub.role == "prefill":
+                    if is_completions:
+                        prefill_body = {
+                            "id": "cmpl-prefill",
+                            "object": "text_completion",
+                            "model": "m",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "text": "",
+                                    "finish_reason": "length",
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": 12,
+                                "completion_tokens": 1,
+                                "total_tokens": 13,
+                            },
+                            "kv_transfer_params": PREFILL_KV_PARAMS,
+                        }
+                    else:
+                        prefill_body = {
                             "id": "chatcmpl-prefill",
                             "object": "chat.completion",
                             "model": "m",
@@ -127,14 +167,15 @@ class _StubEngine:
                                 "total_tokens": 13,
                             },
                             "kv_transfer_params": PREFILL_KV_PARAMS,
-                        },
-                    )
+                        }
+                    self._json(200, prefill_body)
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
-                for chunk in DECODE_CHUNKS:
+                chunks = COMPLETIONS_DECODE_CHUNKS if is_completions else DECODE_CHUNKS
+                for chunk in chunks:
                     self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -209,18 +250,32 @@ def pd_router():
         decode.close()
 
 
-def test_router_pd_two_hops_match_the_toy_proxy(pd_router):
+@pytest.mark.parametrize(
+    ("path", "payload_fields", "expected_chunks"),
+    [
+        pytest.param("/v1/chat/completions", CHAT_FIELDS, DECODE_CHUNKS, id="chat"),
+        pytest.param(
+            "/v1/completions",
+            COMPLETIONS_FIELDS,
+            COMPLETIONS_DECODE_CHUNKS,
+            id="completions",
+        ),
+    ],
+)
+def test_router_pd_two_hops_match_the_toy_proxy(
+    pd_router, path, payload_fields, expected_chunks
+):
     base, prefill, decode = pd_router
     request = {
         "model": "m",
-        "messages": [{"role": "user", "content": "2+2?"}],
+        **payload_fields,
         "max_tokens": 32,
         "temperature": 0,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
     req = urllib.request.Request(
-        f"{base}/v1/chat/completions",
+        f"{base}{path}",
         data=json.dumps(request).encode(),
         headers={"Content-Type": "application/json"},
     )
@@ -236,22 +291,24 @@ def test_router_pd_two_hops_match_the_toy_proxy(pd_router):
     # Hop 1: prefill, one token, not streamed, told that decode happens elsewhere.
     assert len(prefill.requests) == 1, prefill.requests
     p = prefill.requests[0]
-    assert p["path"] == "/v1/chat/completions"
+    assert p["path"] == path
     assert p["body"]["max_tokens"] == 1
     assert p["body"]["stream"] is False
     assert "stream_options" not in p["body"]
-    assert p["body"]["messages"] == request["messages"]
+    for field, value in payload_fields.items():
+        assert p["body"][field] == value, field
     assert p["body"]["kv_transfer_params"]["do_remote_decode"] is True
     assert p["body"]["kv_transfer_params"]["do_remote_prefill"] is False
 
     # Hop 2: decode, the original request plus what prefill answered with.
     assert len(decode.requests) == 1, decode.requests
     d = decode.requests[0]
-    assert d["path"] == "/v1/chat/completions"
+    assert d["path"] == path
     assert d["body"]["max_tokens"] == 32
     assert d["body"]["stream"] is True
     assert d["body"]["stream_options"] == {"include_usage": True}
-    assert d["body"]["messages"] == request["messages"]
+    for field, value in payload_fields.items():
+        assert d["body"][field] == value, field
     assert d["body"]["kv_transfer_params"] == PREFILL_KV_PARAMS
 
     # Both hops carry the same request id, as the toy proxy's do.
@@ -261,4 +318,40 @@ def test_router_pd_two_hops_match_the_toy_proxy(pd_router):
     # The client sees decode's stream, unchanged, through to [DONE].
     data = [line[len("data:") :].strip() for line in lines if line.startswith("data:")]
     assert data[-1] == "[DONE]", lines
-    assert [json.loads(x) for x in data[:-1]] == DECODE_CHUNKS
+    assert [json.loads(x) for x in data[:-1]] == expected_chunks
+
+
+@pytest.mark.parametrize(
+    ("path", "payload_fields"),
+    [
+        pytest.param("/v1/chat/completions", CHAT_FIELDS, id="chat"),
+        pytest.param("/v1/completions", COMPLETIONS_FIELDS, id="completions"),
+    ],
+)
+def test_router_pd_fails_the_request_when_prefill_fails(
+    pd_router, path, payload_fields
+):
+    # A router that sent decode on anyway would have decode prefill locally,
+    # so a broken prefill engine would still give a green sweep.
+    base, prefill, decode = pd_router
+    prefill.prefill_status = 500
+    request = {
+        "model": "m",
+        **payload_fields,
+        "max_tokens": 32,
+        "temperature": 0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=json.dumps(request).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as failed:
+        urllib.request.urlopen(req, timeout=30)
+    failed.value.close()
+
+    assert failed.value.code >= 500
+    assert len(prefill.requests) == 1, prefill.requests
+    assert decode.requests == []

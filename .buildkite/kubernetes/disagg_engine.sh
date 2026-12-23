@@ -60,6 +60,9 @@ export TPU_WORKER_HOSTNAMES=''
 export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 export VLLM_CACHE_ROOT=/cache/jax/vllm
 export VLLM_ENGINE_READY_TIMEOUT_S=7200
+# vLLM closes an idle connection after 5 s by default. Keep it open longer
+# than vllm-router pools one, so a hop never reuses a socket being closed.
+export VLLM_HTTP_TIMEOUT_KEEP_ALIVE=120
 export VLLM_LOGGING_LEVEL=INFO
 export VLLM_XLA_CACHE_PATH=/cache/jax/xla
 export VLLM_XLA_CHECK_RECOMPILATION=0

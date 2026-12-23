@@ -14,8 +14,8 @@
 """Tests for `.buildkite/kubernetes/disagg_benchmark.sh`.
 
 Covers argument validation (`--check-args`), manifest flag compatibility,
-default pod host/port wiring, proxy startup and health monitoring, and cell
-publishing order.
+default pod host/port wiring, vllm-router startup and health monitoring, and
+cell publishing order.
 """
 
 import pathlib
@@ -62,6 +62,7 @@ def _publish_output(*chip_args) -> str:
         "RESULT_FILE",
         "RECORD_ID",
         *chip_args,
+        "--proxy-kind=router",
     ]
     return "Arguments are valid; each cell is published with:\n" + "".join(
         f"{arg}\n" for arg in argv
@@ -161,18 +162,43 @@ _CELLS = [
 # Stays up until the script that started it exits. With start_new_session=True
 # on the bash process, os.getpgrp() equals bash's PID, so reparenting breaks the
 # loop even if bash exits before this interpreter starts.
-_TOY_PROXY_UP = """\
+_ROUTER_IDLE = """\
 import time
 while os.getppid() == os.getpgrp():
     time.sleep(0.1)
 """
-_TOY_PROXY_DIES = """\
+# Records its pid, answers /health on --port, and stays up as _ROUTER_IDLE does.
+_ROUTER_UP = (
+    """\
+import http.server, threading
+pid_file = pathlib.Path(os.environ["TEST_CALL_LOG"]).with_name("vllm-router.pid")
+pid_file.write_text(str(os.getpid()))
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == "/health" else 404)
+        self.end_headers()
+    def log_message(self, *_):
+        pass
+port = int(args[args.index("--port") + 1])
+server = http.server.HTTPServer(("127.0.0.1", port), Health)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+"""
+    + _ROUTER_IDLE
+)
+_ROUTER_DIES = """\
 sys.exit(1)
 """
 # Writes a cell whose requests all completed.
 _WRITE_RESULT = """\
 out = next(a for a in args if a.startswith("--result-file="))
 pathlib.Path(out.split("=", 1)[1]).write_text('{"completed": 8, "failed": 0}\\n')
+"""
+# Kills the router during the first cell.
+_KILL_ROUTER = """\
+import signal
+pid_file = pathlib.Path(os.environ["TEST_CALL_LOG"]).with_name("vllm-router.pid")
+os.kill(int(pid_file.read_text()), signal.SIGKILL)
+pid_file.unlink()
 """
 
 
@@ -182,13 +208,27 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
+def _stub_path(bin_dir: pathlib.Path) -> str:
+    """PATH for a run: the stubs first, then the real curl's directory."""
+    path_entries = [str(bin_dir)]
+    if _CURL is not None:
+        curl_dir = str(pathlib.Path(_CURL).parent)
+        if curl_dir not in path_entries:
+            path_entries.append(curl_dir)
+    for sys_dir in ("/usr/bin", "/bin"):
+        if sys_dir not in path_entries:
+            path_entries.append(sys_dir)
+    return ":".join(path_entries)
+
+
 def _cmd_args(calls: list[dict[str, object]], cmd: str) -> list[list[str]]:
     return [c["args"] for c in calls if c["cmd"] == cmd and isinstance(c["args"], list)]
 
 
 def _run_pod(
     tmp_path: pathlib.Path,
-    toy_proxy: str,
+    router: str,
+    vllm: str = _WRITE_RESULT,
     *,
     engine_port: int | None = None,
     fail_first_health: bool = False,
@@ -200,10 +240,6 @@ def _run_pod(
         pytest.skip("curl not found on PATH")
 
     repo = tmp_path / "repo"
-    disagg_dir = repo / "examples" / "disagg"
-    disagg_dir.mkdir(parents=True, exist_ok=True)
-    write_stub(disagg_dir, "toy_proxy_server.py", toy_proxy)
-
     scripts_dir = repo / ".buildkite" / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
     write_stub(scripts_dir, "parse_gke_results.py", "")
@@ -211,13 +247,16 @@ def _run_pod(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     (bin_dir / "python3").symlink_to(sys.executable)
-    write_stub(bin_dir, "vllm", _WRITE_RESULT)
+    write_stub(bin_dir, "vllm-router", router)
+    write_stub(bin_dir, "vllm", vllm)
     write_stub(bin_dir, "buildkite-agent", "")
     for noop in ("pip", "sleep"):
         write_stub(bin_dir, noop, "")
     if stub_curl:
         write_stub(bin_dir, "curl", "")
     elif fail_first_health:
+        # Logged, so its calls are ordered against the router's start. The
+        # first probe fails once, so the engine wait loop runs its retry body.
         assert _CURL is not None
         write_stub(
             bin_dir,
@@ -230,15 +269,6 @@ if not marker.exists():
 os.execv({_CURL!r}, [{_CURL!r}, *args])
 """,
         )
-
-    path_entries = [str(bin_dir)]
-    if _CURL is not None:
-        curl_dir = str(pathlib.Path(_CURL).parent)
-        if curl_dir not in path_entries:
-            path_entries.append(curl_dir)
-    for sys_dir in ("/usr/bin", "/bin"):
-        if sys_dir not in path_entries:
-            path_entries.append(sys_dir)
 
     call_log = tmp_path / "calls.jsonl"
     cmd = [
@@ -262,7 +292,7 @@ os.execv({_CURL!r}, [{_CURL!r}, *args])
         )
 
     env = {
-        "PATH": ":".join(path_entries),
+        "PATH": _stub_path(bin_dir),
         "TEST_CALL_LOG": str(call_log),
         "BQ_UPLOAD": "1",
     }
@@ -280,34 +310,55 @@ os.execv({_CURL!r}, [{_CURL!r}, *args])
     return proc, proxy_port, read_calls(call_log)
 
 
-def test_every_cell_runs_through_the_toy_proxy_and_is_published(tmp_path, make_gateway):
+def test_every_cell_runs_through_vllm_router_and_is_published(tmp_path, make_gateway):
     engine = make_gateway()
     proc, proxy_port, calls = _run_pod(
         tmp_path,
-        _TOY_PROXY_UP,
+        _ROUTER_UP,
         engine_port=engine.port,
         fail_first_health=True,
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Waiting for prefill and decode health checks..." in proc.stdout
-    assert _cmd_args(calls, "toy_proxy_server.py") == [
+    assert _cmd_args(calls, "vllm-router") == [
         [
             "--host",
             "0.0.0.0",
             "--port",
             str(proxy_port),
-            "--prefiller-host",
-            "127.0.0.1",
-            "--prefiller-port",
-            str(engine.port),
-            "--decoder-host",
-            "localhost",
-            "--decoder-port",
-            str(engine.port),
+            "--vllm-pd-disaggregation",
+            "--prefill",
+            f"http://127.0.0.1:{engine.port}",
+            "--decode",
+            f"http://localhost:{engine.port}",
+            "--policy",
+            "consistent_hash",
+            "--request-timeout-secs",
+            "5000",
+            "--worker-startup-timeout-secs",
+            "300",
+            "--health-check-interval-secs",
+            "30",
+            "--disable-retries",
+            "--listen-backlog",
+            "1024",
+            "--prometheus-host",
+            "0.0.0.0",
+            "--prometheus-port",
+            str(proxy_port + 1),
         ]
     ]
     assert engine.requests == [("GET", "/health"), ("GET", "/health")]
+    # vllm-router gives up on engines that are not healthy within
+    # --worker-startup-timeout-secs, so it starts once both answer.
+    engine_checks = [
+        i
+        for i, c in enumerate(calls)
+        if c["cmd"] == "curl" and c["args"][-1].endswith(f":{engine.port}/health")
+    ]
+    assert len(engine_checks) == 3, calls
+    assert max(engine_checks) < [c["cmd"] for c in calls].index("vllm-router"), calls
 
     results = tmp_path / "results"
     cells = _cmd_args(calls, "vllm")
@@ -331,7 +382,11 @@ def test_every_cell_runs_through_the_toy_proxy_and_is_published(tmp_path, make_g
     ]
     for argv, (label, *_) in zip(published, _CELLS, strict=True):
         assert argv[1].endswith(f"-{label}"), argv
-        assert argv[2:] == ["--prefill-chips=4", "--decode-chips=4"]
+        assert argv[2:] == [
+            "--prefill-chips=4",
+            "--decode-chips=4",
+            "--proxy-kind=router",
+        ]
     assert [argv[-1] for argv in _cmd_args(calls, "buildkite-agent")] == [
         f"{label}.json" for label, *_ in _CELLS
     ]
@@ -354,26 +409,38 @@ def test_defaults_derive_engine_hosts_from_workload_name_and_use_default_ports(
 ):
     proc, _, calls = _run_pod(
         tmp_path,
-        _TOY_PROXY_UP,
+        _ROUTER_IDLE,
         stub_curl=True,
         workload_name="qwen35-1p1d",
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _cmd_args(calls, "toy_proxy_server.py") == [
+    assert _cmd_args(calls, "vllm-router") == [
         [
             "--host",
             "0.0.0.0",
             "--port",
             "10000",
-            "--prefiller-host",
-            "qwen35-1p1d-prefill-0-0.qwen35-1p1d",
-            "--prefiller-port",
-            "8000",
-            "--decoder-host",
-            "qwen35-1p1d-decode-0-0.qwen35-1p1d",
-            "--decoder-port",
-            "8000",
+            "--vllm-pd-disaggregation",
+            "--prefill",
+            "http://qwen35-1p1d-prefill-0-0.qwen35-1p1d:8000",
+            "--decode",
+            "http://qwen35-1p1d-decode-0-0.qwen35-1p1d:8000",
+            "--policy",
+            "consistent_hash",
+            "--request-timeout-secs",
+            "5000",
+            "--worker-startup-timeout-secs",
+            "300",
+            "--health-check-interval-secs",
+            "30",
+            "--disable-retries",
+            "--listen-backlog",
+            "1024",
+            "--prometheus-host",
+            "0.0.0.0",
+            "--prometheus-port",
+            "10001",
         ]
     ]
     assert _cmd_args(calls, "curl") == [
@@ -389,21 +456,76 @@ def test_defaults_derive_engine_hosts_from_workload_name_and_use_default_ports(
             "10",
             "http://qwen35-1p1d-decode-0-0.qwen35-1p1d:8000/health",
         ],
+        ["-fsS", "-m", "5", "http://127.0.0.1:10000/health"],
     ]
     cells = _cmd_args(calls, "vllm")
     assert len(cells) == len(_CELLS)
     assert all("--port=10000" in argv for argv in cells)
 
 
-def test_a_proxy_that_exits_fails_the_run_before_any_cell(tmp_path):
-    # Nothing listens on the engine port, so the script waits on the engines
-    # and finds the proxy gone.
-    proc, _, calls = _run_pod(tmp_path, _TOY_PROXY_DIES, engine_port=_free_port())
+def test_a_router_that_exits_at_startup_fails_the_run_before_any_cell(
+    tmp_path, make_gateway
+):
+    proc, _, calls = _run_pod(tmp_path, _ROUTER_DIES, engine_port=make_gateway().port)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert re.search(
+        r"ERROR: vllm-router \(pid [1-9][0-9]*\) exited before answering /health\.",
+        proc.stdout,
+    ), proc.stdout
+    assert len(_cmd_args(calls, "vllm-router")) == 1
+    assert _cmd_args(calls, "vllm") == []
+
+
+def test_a_router_that_exits_mid_sweep_stops_it_at_the_next_cell(
+    tmp_path, make_gateway
+):
+    proc, _, calls = _run_pod(
+        tmp_path,
+        _ROUTER_UP,
+        _WRITE_RESULT + _KILL_ROUTER,
+        engine_port=make_gateway().port,
+    )
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert re.search(
         r"ERROR: the proxy \(pid [1-9][0-9]*\) exited; nothing can reach the engines\.",
         proc.stdout,
     ), proc.stdout
-    assert len(_cmd_args(calls, "toy_proxy_server.py")) == 1
-    assert _cmd_args(calls, "vllm") == []
+    assert len(_cmd_args(calls, "vllm")) == 1
+
+
+def test_a_router_that_never_answers_health_times_out(tmp_path):
+    # Without curl every probe fails, and the timeout passes without one.
+    if _CURL is None:
+        pytest.skip("curl not found on PATH")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Up, but never listening. It outlives the run's timeout, so if
+    # start_disagg_proxy left it running it would hold the pipes open and time
+    # the run out.
+    write_stub(bin_dir, "vllm-router", "import time\ntime.sleep(60)\n")
+    # A no-op sleep, so the wait ends on its SECONDS deadline.
+    write_stub(bin_dir, "sleep", "")
+    proxy_port = _free_port()
+    proc = subprocess.run(
+        [
+            _BASH,
+            "-c",
+            f'source "{_SCRIPT.parent / "disagg_proxy_lib.sh"}" && '
+            f"start_disagg_proxy 127.0.0.1 127.0.0.1 8000 {proxy_port} 1",
+        ],
+        env={
+            "PATH": _stub_path(bin_dir),
+            "TEST_CALL_LOG": str(tmp_path / "calls.jsonl"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert (
+        f"ERROR: vllm-router did not answer /health on port {proxy_port} within 1s."
+        in proc.stdout
+    )
