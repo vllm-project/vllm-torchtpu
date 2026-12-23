@@ -373,6 +373,56 @@ def test_draft_flags_are_laid_out_like_the_drafts(enabled):
     ]
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_get_spec_decode_metadata_skips_draft_flags_when_gaad_disabled(
+    monkeypatch, enabled
+):
+    manager = _manager_for(["a", "b"], enabled)
+    manager._meta_cache_key = None
+    manager._meta_cache = None
+    manager._meta_cache_np = None
+    manager.runner.input_ids_cpu = torch.arange(16, dtype=torch.int32)
+    manager.runner.arange_np = np.arange(16, dtype=np.int32)
+    manager.runner.num_tokens_paddings = [8, 16]
+
+    calls = {"flat": 0, "build": 0}
+    orig_flat = manager._flat_draft_flags
+    orig_build = manager._build_draft_flags_tensor
+
+    def spy_flat(*args, **kwargs):
+        calls["flat"] += 1
+        return orig_flat(*args, **kwargs)
+
+    def spy_build(*args, **kwargs):
+        calls["build"] += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_flat_draft_flags", spy_flat)
+    monkeypatch.setattr(manager, "_build_draft_flags_tensor", spy_build)
+
+    num_drafts = np.array([2, 1], dtype=np.int32)
+    cu_tokens = np.array([3, 5], dtype=np.int32)
+    flags_map = {"a": [G, M], "b": [M]}
+
+    miss_meta = manager.get_spec_decode_metadata(
+        num_drafts, cu_tokens, padded_num_reqs=2, scheduled_spec_decode_flags=flags_map
+    )
+    hit_meta = manager.get_spec_decode_metadata(
+        num_drafts, cu_tokens, padded_num_reqs=2, scheduled_spec_decode_flags=flags_map
+    )
+
+    if enabled:
+        assert calls == {"flat": 2, "build": 2}
+        assert miss_meta.draft_flags is not None
+        assert hit_meta.draft_flags is not None
+        assert miss_meta.draft_flags.tolist()[:3] == [G, M, M]
+        assert hit_meta.draft_flags.tolist()[:3] == [G, M, M]
+    else:
+        assert calls == {"flat": 0, "build": 0}
+        assert miss_meta.draft_flags is None
+        assert hit_meta.draft_flags is None
+
+
 def test_the_drafter_fills_only_its_share_of_the_row():
     assert gaad.draft_limit(_vllm_config(_DRAFTER, gaad={"draft_tokens": 1})) == 1
     # The drafter's x after the forced run is past its share; the grammar
