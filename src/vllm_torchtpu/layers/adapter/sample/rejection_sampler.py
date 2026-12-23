@@ -484,101 +484,55 @@ def _random_rejection_sample_with_segment(
     draft_logits: torch.Tensor | None = None,
     draft_valid: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Vectorized non-greedy speculative decoding validation in Torch."""
+    """Vectorized non-greedy speculative decoding validation in Torch.
+
+    Each request keeps at most one recovered token, the one at its first
+    rejected draft, so the recovery (residual distribution, Gumbel argmax)
+    runs on that row of each request only. Its inputs are gathered rows of
+    the per-row inputs, so the tokens equal those of a recovery on every row.
+    """
     total_tokens = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
     device = draft_token_ids.device
-    vocab_size = target_logits.shape[-1]
 
     draft_token_ids = draft_token_ids.to(torch.int64)
     valid_draft_token_ids = draft_token_ids >= 0
     safe_draft_token_ids = draft_token_ids.clamp(min=0)
 
-    # Shape the target distribution with temperature + top-k/top-p, then
-    # softmax. Greedy rows carry temperature == 0.0, so dividing by
-    # (temperatures + TEMPERATURE_EPS) collapses them to a one-hot at argmax.
-    scaled_logits = target_logits.to(torch.float32) / (
-        temperatures.to(torch.float32) + TEMPERATURE_EPS
-    )
-    masked_logits = apply_top_k_top_p(scaled_logits, top_k, top_p)
-    target_probs = torch.softmax(masked_logits, dim=-1)
-
-    # Accept test is the Leviathan ratio min(1, p(x) / q(x))
-    # Our draft is greedy for now, so for q: drafted token
-    # x (q(x) == 1, 0 elsewhere) and the ratio collapses to p(x).
-    target_token_probs = target_probs.gather(
-        -1, safe_draft_token_ids.unsqueeze(-1)
-    ).squeeze(-1)
-    draft_probs = None
+    target_probs = draft_probs = None
     if synthetic_mode:
+        # The acceptance schedule does not read the target distribution.
         assert synthetic_conditional_rates is not None
         conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
         accepted = accept_u < conditional_rates
-    elif draft_logits is not None:
-        # Sampled drafts (x ~ q = softmax(draft_logits / T)): Leviathan test
-        # u < p(x) / q(x), written as u * q(x) <= p(x). Rows whose cached
-        # draft logits do not belong to this draft keep q = delta(x).
-        assert draft_valid is not None
-        draft_probs = torch.softmax(
-            draft_logits.to(torch.float32)
-            / (temperatures.to(torch.float32) + TEMPERATURE_EPS),
-            dim=-1,
-        )
-        draft_token_q = draft_probs.gather(
+    else:
+        target_probs = _target_probs(target_logits, temperatures, top_k, top_p)
+        # Accept test is the Leviathan ratio min(1, p(x) / q(x))
+        # Our draft is greedy for now, so for q: drafted token
+        # x (q(x) == 1, 0 elsewhere) and the ratio collapses to p(x).
+        target_token_probs = target_probs.gather(
             -1, safe_draft_token_ids.unsqueeze(-1)
         ).squeeze(-1)
-        draft_token_q = torch.where(
-            draft_valid, draft_token_q, torch.ones_like(draft_token_q)
-        )
-        accepted = target_token_probs >= accept_u * draft_token_q
-    else:
-        accepted = target_token_probs >= accept_u
+        if draft_logits is not None:
+            # Sampled drafts (x ~ q = softmax(draft_logits / T)): Leviathan test
+            # u < p(x) / q(x), written as u * q(x) <= p(x). Rows whose cached
+            # draft logits do not belong to this draft keep q = delta(x).
+            assert draft_valid is not None
+            draft_probs = torch.softmax(
+                draft_logits.to(torch.float32)
+                / (temperatures.to(torch.float32) + TEMPERATURE_EPS),
+                dim=-1,
+            )
+            draft_token_q = draft_probs.gather(
+                -1, safe_draft_token_ids.unsqueeze(-1)
+            ).squeeze(-1)
+            draft_token_q = torch.where(
+                draft_valid, draft_token_q, torch.ones_like(draft_token_q)
+            )
+            accepted = target_token_probs >= accept_u * draft_token_q
+        else:
+            accepted = target_token_probs >= accept_u
     accepted = accepted & valid_draft_token_ids
-
-    # On rejection, resample from the residual max(0, p - q). With q a delta at
-    # x, subtracting q only touches entry x, so the residual is just p with the
-    # drafted token zeroed out.
-    draft_token_mask = torch.nn.functional.one_hot(
-        safe_draft_token_ids, num_classes=vocab_size
-    ).to(torch.bool)
-    # Placeholder drafts have no q mass to subtract, so their recovery
-    # distribution remains the full target distribution. In particular, do
-    # not let the safe clamp above accidentally mask vocabulary token 0.
-    draft_token_mask = draft_token_mask & valid_draft_token_ids.unsqueeze(-1)
-    recovered_dist = torch.where(
-        draft_token_mask,
-        torch.tensor(0.0, dtype=target_probs.dtype, device=device),
-        target_probs,
-    )
-    if draft_probs is not None:
-        # Residual max(0, p - q) for sampled drafts (q = delta(x) rows keep
-        # the masked p above).
-        assert draft_valid is not None
-        recovered_dist = torch.where(
-            (draft_valid & valid_draft_token_ids).unsqueeze(-1),
-            torch.clamp(target_probs - draft_probs, min=0.0),
-            recovered_dist,
-        )
-    recover_u = torch.clamp(
-        recover_u,
-        min=torch.finfo(target_probs.dtype).tiny,
-        max=1.0 - torch.finfo(target_probs.dtype).eps,
-    )
-    exp_noise = -torch.log(recover_u)
-    recovered_token_ids = torch.argmax(
-        recovered_dist / (exp_noise + torch.finfo(target_probs.dtype).tiny),
-        dim=-1,
-    ).to(torch.int32)
-    # A synthetic rejection can reject a greedy draft that matches the target
-    # argmax. In that case p and q are the same one-hot distribution, leaving
-    # no residual mass. Match upstream's greedy path by recovering the target
-    # argmax instead of letting argmax(all-zero) fall through to token 0.
-    has_recovery_mass = torch.any(recovered_dist > 0, dim=-1)
-    recovered_token_ids = torch.where(
-        has_recovery_mass,
-        recovered_token_ids,
-        torch.argmax(target_probs, dim=-1).to(torch.int32),
-    )
 
     batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
     match_mask = segment_ids.unsqueeze(0) == batch_indices
@@ -623,12 +577,34 @@ def _random_rejection_sample_with_segment(
         at_rejection = valid_slot_mask & (
             group_indices == first_rejection_idx_broadcast
         )
+        # Each request's row at its first rejection (any row when it has none:
+        # that recovery is never selected).
+        rows = torch.argmax(
+            (match_mask & at_rejection.unsqueeze(0)).to(torch.int32), dim=1
+        )
+        if target_probs is None:
+            rows_probs = _target_probs(
+                target_logits[rows],
+                temperatures[rows],
+                None if top_k is None else top_k[rows],
+                None if top_p is None else top_p[rows],
+            )
+        else:
+            rows_probs = target_probs[rows]
+        recovered_token_ids = _recover_tokens(
+            rows_probs,
+            recover_u[rows],
+            safe_draft_token_ids[rows],
+            valid_draft_token_ids[rows],
+            None if draft_probs is None else draft_probs[rows],
+            None if draft_valid is None else draft_valid[rows],
+        )
         main_tokens = torch.where(
             before_rejection,
             draft_token_ids.to(torch.int32),
             torch.where(
                 at_rejection,
-                recovered_token_ids,
+                recovered_token_ids[safe_segment_ids],
                 torch.tensor(PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device),
             ),
         )
@@ -674,3 +650,74 @@ def _random_rejection_sample_with_segment(
     selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
 
     return selected_tokens[:batch_size]
+
+
+def _target_probs(
+    target_logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor | None,
+    top_p: torch.Tensor | None,
+) -> torch.Tensor:
+    """Per-row target distribution: temperature, top-k/top-p, softmax.
+
+    Greedy rows carry temperature == 0.0, so dividing by (temperatures +
+    TEMPERATURE_EPS) collapses them to a one-hot at argmax."""
+    scaled_logits = target_logits.to(torch.float32) / (
+        temperatures.to(torch.float32) + TEMPERATURE_EPS
+    )
+    return torch.softmax(apply_top_k_top_p(scaled_logits, top_k, top_p), dim=-1)
+
+
+def _recover_tokens(
+    target_probs: torch.Tensor,
+    recover_u: torch.Tensor,
+    safe_draft_token_ids: torch.Tensor,
+    valid_draft_token_ids: torch.Tensor,
+    draft_probs: torch.Tensor | None,
+    draft_valid: torch.Tensor | None,
+) -> torch.Tensor:
+    """Per-row token resampled from the residual max(0, p - q) by Gumbel argmax."""
+    vocab_size = target_probs.shape[-1]
+    # With q a delta at x, subtracting q only touches entry x, so the residual
+    # is just p with the drafted token zeroed out.
+    draft_token_mask = torch.nn.functional.one_hot(
+        safe_draft_token_ids, num_classes=vocab_size
+    ).to(torch.bool)
+    # Placeholder drafts have no q mass to subtract, so their recovery
+    # distribution remains the full target distribution. In particular, do
+    # not let the safe clamp above accidentally mask vocabulary token 0.
+    draft_token_mask = draft_token_mask & valid_draft_token_ids.unsqueeze(-1)
+    recovered_dist = torch.where(
+        draft_token_mask,
+        torch.tensor(0.0, dtype=target_probs.dtype, device=target_probs.device),
+        target_probs,
+    )
+    if draft_probs is not None:
+        # Residual max(0, p - q) for sampled drafts (q = delta(x) rows keep
+        # the masked p above).
+        assert draft_valid is not None
+        recovered_dist = torch.where(
+            (draft_valid & valid_draft_token_ids).unsqueeze(-1),
+            torch.clamp(target_probs - draft_probs, min=0.0),
+            recovered_dist,
+        )
+    recover_u = torch.clamp(
+        recover_u,
+        min=torch.finfo(target_probs.dtype).tiny,
+        max=1.0 - torch.finfo(target_probs.dtype).eps,
+    )
+    exp_noise = -torch.log(recover_u)
+    recovered_token_ids = torch.argmax(
+        recovered_dist / (exp_noise + torch.finfo(target_probs.dtype).tiny),
+        dim=-1,
+    ).to(torch.int32)
+    # A synthetic rejection can reject a greedy draft that matches the target
+    # argmax. In that case p and q are the same one-hot distribution, leaving
+    # no residual mass. Match upstream's greedy path by recovering the target
+    # argmax instead of letting argmax(all-zero) fall through to token 0.
+    has_recovery_mass = torch.any(recovered_dist > 0, dim=-1)
+    return torch.where(
+        has_recovery_mass,
+        recovered_token_ids,
+        torch.argmax(target_probs, dim=-1).to(torch.int32),
+    )
