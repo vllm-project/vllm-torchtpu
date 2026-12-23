@@ -65,6 +65,14 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
+# Opt-in load-time de-interleave of gated Qwen3NextAttention qkv_proj weights
+# from [num_heads, 2, head_dim] to [2, num_heads, head_dim]. Off by default.
+# TODO(https://github.com/vllm-project/vllm/issues/74757): Enable by default
+# (or remove this key) once prefill, decode, mixed, and multi-TP A/B runs
+# confirm parity/gains, or once upstream vLLM supports a contiguous [q, gate]
+# layout.
+QWEN3_NEXT_DEINTERLEAVE_QGATE_KEY = "tpu_qwen3_next_deinterleave_qgate"
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",

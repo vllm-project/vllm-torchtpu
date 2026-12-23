@@ -40,10 +40,11 @@ from vllm_torchtpu.weight_sync.weight_conversion import (
     validate_manifest,
 )
 
-# Mirrored from layers/adapter/linear_common.py and dp_vocab_parallel.py to avoid
-# importing torch_tpu / JAX on CPU-only hosts.
+# Mirrored from layers/adapter/linear_common.py, dp_vocab_parallel.py, and
+# models/qwen3_5/patch.py to avoid importing torch_tpu / JAX on CPU-only hosts.
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
 DP_VOCAB_ATTR = "_tpu_dp_vocab"
+DEINTERLEAVE_QGATE_APPLIED_ATTR = "_tpu_deinterleave_qgate_applied"
 
 ALLOWED_SYNC_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
 _ALLOWED_QUANT_METHODS = frozenset(
@@ -701,6 +702,12 @@ def _qkv_or_merged_col_rule(
         seg_sizes = [int(x) for x in mod_any.output_sizes]
         reps = [1] * len(seg_sizes)
 
+    if getattr(mod, DEINTERLEAVE_QGATE_APPLIED_ATTR, False):
+        raise NotImplementedError(
+            f"{name!r}: load-time de-interleaved [q, gate] qkv_proj is not "
+            "supported by Raiden RL weight sync; disable "
+            "tpu_qwen3_next_deinterleave_qgate."
+        )
     flipped = leaf == "weight" and bool(getattr(mod, WEIGHT_FLIPPED_ATTR, False))
     tail = (
         [int(param.shape[0] if flipped else param.shape[1])] if leaf == "weight" else []
