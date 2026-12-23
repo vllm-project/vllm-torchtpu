@@ -226,8 +226,9 @@ class TpuPipelineChunkScheduler(Scheduler):
         # remove this cut once the vLLM pin exposes
         # SchedulerConfig.spec_decode_padding: the platform's config check then
         # turns it off for prefill-only MTP engines, whatever the scheduler
-        # class. Remove it as well once #3583 is in main, whose runner strip
-        # drops these padded rows whichever scheduler built the step.
+        # class. Kept alongside `runner/prefill_only_padding.py`
+        # (`strip_prefill_only_padding`) because PPChunkScheduler accounts step
+        # token budgets and cost estimates before `execute_model` runs.
         num_new_tokens = min(num_new_tokens, request.num_tokens - start)
         granularity = self._granularity
         if granularity is not None and num_new_tokens > 0:
