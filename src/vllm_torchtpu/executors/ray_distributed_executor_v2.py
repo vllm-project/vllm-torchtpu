@@ -39,7 +39,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.utils import set_node_kv_ip_port
-from vllm_torchtpu.executors import finished_request_release
+from vllm_torchtpu.executors import finished_request_release, loaded_block_caching
 from vllm_torchtpu.executors.kv_block_override import reconcile_num_gpu_blocks_override
 from vllm_torchtpu.executors.prompt_packing import (
     enable_prompt_packing,
@@ -627,24 +627,46 @@ class RayDistributedExecutorV2(RayExecutorV2):
                     "VLLM_TPU_RELEASE_FINISHED_AFTER_SEND needs a sampling engine"
                 )
             finished_request_release.enable()
+        self._cache_loaded_after_send = tpu_envs.VLLM_TPU_CACHE_LOADED_BLOCKS_AFTER_SEND
+        if self._cache_loaded_after_send:
+            if (
+                self.vllm_config.model_config.runner_type == "pooling"
+                or self.vllm_config.is_mm_encoder_only
+            ):
+                # Their steps never call sample_tokens, where the blocks are cached.
+                raise ValueError(
+                    "VLLM_TPU_CACHE_LOADED_BLOCKS_AFTER_SEND needs a sampling engine"
+                )
+            loaded_block_caching.enable()
 
     def execute_model(self, scheduler_output: SchedulerOutput, non_block: bool = False):
         if self._pack_prompts:
             pack_new_request_prompts(scheduler_output)
         pack_new_request_block_ids(scheduler_output)
         output = super().execute_model(scheduler_output, non_block)
-        if self._release_finished and not scheduler_output.total_num_scheduled_tokens:
+        if not scheduler_output.total_num_scheduled_tokens:
             # No sample_tokens follows a step that schedules no tokens.
-            finished_request_release.release()
+            self._after_send()
+        elif self._cache_loaded_after_send and (
+            scheduler_output.pending_structured_output_tokens
+        ):
+            # The engine core sends sample_tokens only after it has processed
+            # aborts and the previous step's output, which may free a request.
+            loaded_block_caching.flush()
         return output
 
     def sample_tokens(self, grammar_output, non_block: bool = False):
         output = super().sample_tokens(grammar_output, non_block)
-        if self._release_finished:
-            # The step is sent: with async scheduling the engine core now waits
-            # for the workers' output.
-            finished_request_release.release()
+        # The step is sent: with async scheduling the engine core now waits
+        # for the workers' output.
+        self._after_send()
         return output
+
+    def _after_send(self) -> None:
+        if self._release_finished:
+            finished_request_release.release()
+        if self._cache_loaded_after_send:
+            loaded_block_caching.flush()
 
     def _initialize_ray_cluster(self) -> None:
         """Initialize Ray and select this engine's placement group."""

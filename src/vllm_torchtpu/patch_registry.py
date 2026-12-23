@@ -136,6 +136,12 @@ PATCHES = (
         "vllm_torchtpu.executors.finished_request_release:install",
         ("engine_core",),
     ),
+    # Inert until an executor that flushes it enables it
+    # (VLLM_TPU_CACHE_LOADED_BLOCKS_AFTER_SEND).
+    Patch(
+        "vllm_torchtpu.executors.loaded_block_caching:install",
+        ("engine_core",),
+    ),
     # Inert unless VLLM_TPU_ADMIT_OFF > 0.
     Patch("vllm_torchtpu.core.admit_off:install", ("engine_core",)),
     # Inert unless VLLM_TPU_PACKED_PROMPT_WIRE: the engine core decodes the
