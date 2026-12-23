@@ -2241,6 +2241,17 @@ def test_check_and_update_config_rejects_invalid_raiden_sync_config():
         TpuPlatform.check_and_update_config(vllm_config)
 
 
+def test_check_and_update_config_rejects_non_bool_verify_fused():
+    """Non-bool `tpu_verify_fused` values fail fast at startup."""
+    from vllm_torchtpu.additional_config_flags import VERIFY_FUSED_KEY
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    vllm_config = MagicMock()
+    vllm_config.additional_config = {VERIFY_FUSED_KEY: "true"}
+    with pytest.raises(ValueError, match=VERIFY_FUSED_KEY):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
 def _device_left_unset():
     """Stop ``DeviceConfig`` building ``torch.device("tpu")`` off a TPU."""
     return patch.object(TpuPlatform, "uses_host_device_handling", return_value=True)
