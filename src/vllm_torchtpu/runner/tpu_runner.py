@@ -3121,18 +3121,6 @@ class TPUModelRunner(GPUModelRunner):
             return None
         if self.pcp_manager is not None and self.pcp_manager.sharding_plan is not None:
             return None
-        layout_plan = self._last_sequence_layout_plan
-        lo = hi = 0
-        remap = None
-        if layout_plan is not None:
-            if type(layout_plan) is not SequenceLayoutPlan:
-                return None
-            token_slice = layout_plan.token_slice
-            if token_slice.step not in (None, 1) or token_slice.stop is None:
-                return None
-            lo = int(token_slice.start or 0)
-            hi = int(token_slice.stop)
-            remap = layout_plan._request_major_to_packed_token_indices
         ids = self.input_batch.req_ids[start_index : start_index + num_reqs]
         if len(ids) != num_reqs or None in ids:
             return None
@@ -3157,28 +3145,14 @@ class TPUModelRunner(GPUModelRunner):
         starts = np.cumsum(n) - n
         rep_n = n[keep]
         total = int(rep_n.sum())
-        empty = (np.array([], dtype=np.int32), np.array([], dtype=np.int32))
         if total == 0:
-            return empty
+            return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
         offs = np.arange(total, dtype=np.int64) - np.repeat(
             np.cumsum(rep_n) - rep_n, rep_n
         )
         request_major = np.repeat(starts[keep], rep_n) + offs
         src = np.repeat(src_pos[keep] * stride, rep_n) + offs
-        if layout_plan is None:
-            cur = request_major
-        else:
-            packed = (
-                request_major
-                if remap is None
-                else np.asarray(remap)[request_major].astype(np.int64)
-            )
-            inside = (packed >= lo) & (packed < hi)
-            cur = packed[inside] - lo
-            src = src[inside]
-            if cur.shape[0] == 0:
-                return empty
-        return cur.astype(np.int32), src.astype(np.int32)
+        return request_major.astype(np.int32), src.astype(np.int32)
 
     def _prepare_async_token_substitution_indices(
         self, start_index: int, num_reqs: int, num_scheduled_tokens_per_req: np.ndarray

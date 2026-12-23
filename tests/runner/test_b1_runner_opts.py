@@ -23,11 +23,6 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 
-from vllm_torchtpu.layers.core.sequence_layout import (
-    SequenceLayoutDescriptor,
-    SequenceLayoutKind,
-    SequenceLayoutPlan,
-)
 from vllm_torchtpu.runner import (
     gc_worker,
     hostdiet,
@@ -162,9 +157,9 @@ class TestHostdiet:
         assert hostdiet._S.counts.get("stage_cpu") == 1
         hostdiet._reset_for_tests()
 
-    @pytest.mark.parametrize("packed_sliced", [False, True])
+    @pytest.mark.parametrize("pcp_sharding_plan", [False, True])
     def test_reqvec_substitution_and_rejected_index_parity(
-        self, monkeypatch, packed_sliced
+        self, monkeypatch, pcp_sharding_plan
     ):
         hostdiet._reset_for_tests()
         num_reqs = 56
@@ -173,30 +168,19 @@ class TestHostdiet:
         n_sched = np.array([(i % 4) + 1 for i in range(num_reqs)], dtype=np.int32)
         total_toks = int(n_sched.sum())
 
-        if packed_sliced:
-            perm = np.roll(np.arange(total_toks, dtype=np.int32)[::-1], 7)
-            tok_slice = slice(13, total_toks - 17)
-            local_toks = tok_slice.stop - tok_slice.start
-        else:
-            perm = None
-            tok_slice = slice(0, total_toks)
-            local_toks = total_toks
+        pcp_manager = None
+        if pcp_sharding_plan:
+            sharding_plan = SimpleNamespace(
+                local_index_for_request_major_token=lambda idx: (
+                    idx // 2 if idx % 2 == 0 else None
+                )
+            )
+            pcp_manager = SimpleNamespace(sharding_plan=sharding_plan)
 
-        plan = SequenceLayoutPlan(
-            descriptor=SequenceLayoutDescriptor(kind=SequenceLayoutKind.ALL),
-            global_num_tokens=total_toks,
-            global_padded_num_tokens=total_toks + 8,
-            local_num_tokens=local_toks,
-            local_padded_num_tokens=local_toks + 8,
-            token_slice=tok_slice,
-            logits_indices_cpu=torch.zeros(num_reqs, dtype=torch.int32),
-            _request_major_to_packed_token_indices=perm,
-        )
         runner = object.__new__(TPUModelRunner)
         runner.input_batch = SimpleNamespace(req_ids=req_ids)
         runner.speculative_config = SimpleNamespace(num_speculative_tokens=3)
-        runner.pcp_manager = None
-        runner._last_sequence_layout_plan = plan
+        runner.pcp_manager = pcp_manager
         runner._pre_async_results = SimpleNamespace(
             req_id_to_index_copy=copy_map,
             spec_decode_num_rejected_tokens=torch.zeros(1),
@@ -213,7 +197,8 @@ class TestHostdiet:
         )
         assert np.array_equal(fast_cur, stock_cur)
         assert np.array_equal(fast_src, stock_src)
-        assert hostdiet._S.counts.get("reqvec_subst") == 1
+        expected_subst = None if pcp_sharding_plan else 1
+        assert hostdiet._S.counts.get("reqvec_subst") == expected_subst
 
         # Compare stock vs REQVEC for _hd_rejected_index.
         stock_seq = np.full(64, -1, dtype=np.int32)

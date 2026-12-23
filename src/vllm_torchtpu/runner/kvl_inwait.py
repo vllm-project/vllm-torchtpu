@@ -171,12 +171,9 @@ def engage(worker) -> str | None:
 
 
 def _global_rank() -> int:
-    try:
-        import torch.distributed as dist
+    import torch.distributed as dist
 
-        return int(dist.get_rank()) if dist.is_initialized() else -1
-    except Exception:
-        return -1
+    return int(dist.get_rank()) if dist.is_initialized() else -1
 
 
 # --- the queue and the plans -------------------------------------------------
