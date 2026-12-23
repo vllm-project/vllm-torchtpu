@@ -424,12 +424,12 @@ def test_glm_fingerprint_rejects_shape_divergence_within_tag():
         )
 
 
-def _glm_sparsecore_manifest():
+def _glm_sparsecore_manifest(nope_rows: int = 1024):
     # TPU_SPARSE_MLA_{NOPE,ROPE}_LAYOUT=sparsecore: uint32 word rows.
     named = glm_named_kv_caches()
     for idx in range(2):
         named[f"model.layers.{idx}.self_attn.mla_attn"] = (
-            FakeTensor((16, 1024, 128), 4, dtype="torch.uint32"),
+            FakeTensor((16, nope_rows, 128), 4, dtype="torch.uint32"),
             FakeTensor((16, 256, 128), 4, dtype="torch.uint32"),
         )
     return rpm.build_glm_mla_pool_manifest(
@@ -463,6 +463,16 @@ def test_measured_glm_layout_fingerprint_accepts_sparsecore_rows():
         package_version=_glm_versions,
     )
     assert fingerprint != tensorcore
+    # 4-bit TurboQuant packs 2 NoPE tokens/row (512 rows) with a distinct fingerprint.
+    tq_fp, tq_payload = rlf.measured_glm_layout_fingerprint(
+        _glm_sparsecore_manifest(nope_rows=512),
+        page_tokens=1024,
+        rope_in_graph=True,
+        layout_getter=_glm_layout_getter,
+        package_version=_glm_versions,
+    )
+    assert tq_payload["layouts"]["mla.nope"]["page_shape"] == [512, 1, 128]
+    assert tq_fp != fingerprint
 
 
 @pytest.mark.parametrize(
