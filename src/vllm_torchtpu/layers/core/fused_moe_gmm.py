@@ -46,7 +46,10 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
     token_block_alignment,
 )
-from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
+    gathers_extra,
+    ragged_gather_v2,
+)
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.logger import init_logger
 
@@ -293,25 +296,10 @@ def dequantize_packed_rows(
     return (unpack_fp8_lhs(rows).astype(jnp.float32) * scale[:, None]).astype(dtype)
 
 
-def _permute_row_scales(
-    scale: jax.Array,
-    token_indices_sorted: jax.Array,
-    group_sizes: jax.Array,
-    *,
-    ragged_permute: bool,
-) -> jax.Array:
-    """Row scales [num_tokens] in the routed rows' order, as gmm_v2's
-    lane-broadcast `lhs_scale`; gathered the way the rows were."""
+def _lane_broadcast(scale: jax.Array) -> jax.Array:
+    """Row scales [rows] as gmm_v2's lane-broadcast `lhs_scale` [rows, lanes]."""
     lanes = pltpu.get_tpu_info().num_lanes
-    scale = jnp.broadcast_to(scale[:, None], (scale.shape[0], lanes))
-    if ragged_permute:
-        return ragged_gather_v2(
-            scale,
-            token_indices_sorted,
-            jnp.array([0], dtype=jnp.int32),
-            group_sizes.sum(dtype=jnp.int32)[None],
-        )
-    return scale[token_indices_sorted]
+    return jnp.broadcast_to(scale[:, None], (scale.shape[0], lanes))
 
 
 def _counting_sort_positions(
@@ -421,8 +409,20 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     row_info: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    row_scale: jax.Array | None = None,
+) -> tuple[
+    jax.Array | tuple[jax.Array, jax.Array],
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
     """Prepare the local-only routing layout using already-local expert ids.
+
+    With ``row_scale`` (one float32 scale per row of ``hidden_states_local``),
+    the routed rows come back as the pair of the rows and their scales,
+    lane-broadcast as gmm_v2's ``lhs_scale``, gathered together.
 
     With ``skip_padded_tokens=True`` the valid mask also drops the padded rows'
     routes. With ``row_info`` (BF16 MoE: a 1-D boolean padding mask of length
@@ -563,6 +563,7 @@ def prepare_routed_gmm_inputs(
                     num_tokens_local,
                     dtype=hidden_states_local.dtype,
                 )
+            assert row_scale is None, "row scales take the gathered path"
             x = onehot @ hidden_states_local
         else:
             # Match uLLM/reference EP routing: materialize the valid local
@@ -574,9 +575,12 @@ def prepare_routed_gmm_inputs(
                 token_indices_sorted,
                 jnp.array([0], dtype=jnp.int32),
                 valid_count[None],
+                extra=None if row_scale is None else _lane_broadcast(row_scale),
             )
     else:
         x = hidden_states_local[token_indices_sorted]
+        if row_scale is not None:
+            x = (x, _lane_broadcast(row_scale)[token_indices_sorted])
     return (
         x,
         group_sizes_local,
@@ -920,6 +924,11 @@ def fused_moe_func(
             and not (row_info is None and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD)
             and padded_hidden_size == hidden_size
             and takes_prequantized_lhs(w1, w1_scale, rhs_quant_dtype)
+            # The scales ride along the rows' SparseCore gather.
+            and (
+                not (use_ep and use_sparse_core)
+                or gathers_extra(hidden_states.shape[1], hidden_states.dtype)
+            )
         )
         if not routes_fp8_rows:
             hidden_states = dequantize_packed_rows(hidden_states, lhs_scale, act_dtype)
@@ -997,15 +1006,11 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         row_info=row_info,
+        row_scale=lhs_scale,
     )
     x_scale = None
     if lhs_scale is not None:
-        x_scale = _permute_row_scales(
-            lhs_scale,
-            token_indices_sorted,
-            group_sizes,
-            ragged_permute=use_ep and use_sparse_core,
-        )
+        x, x_scale = x
     else:
         x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     if return_rows:

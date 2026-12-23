@@ -22,7 +22,10 @@ from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
 from vllm_torchtpu.kernels.sparse_core.ragged_gather import ragged_gather
-from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
+    gathers_extra,
+    ragged_gather_v2,
+)
 
 pytestmark = pytest.mark.tpu_test
 
@@ -63,6 +66,50 @@ class GatherTest(jtu.JaxTestCase):
         desired = x[indices][start:end]
 
         self.assertArraysEqual(actual, desired)
+
+    @parameterized.product(
+        in_out_size=[(512, 400), (512, 1024)],
+        start_end=[(3, 338), (10, 422)],
+        hidden_size=[128, 1536],
+        extra_dtype=[jnp.float32, jnp.int32],
+    )
+    def test_sc_gather_extra(self, in_out_size, start_end, hidden_size, extra_dtype):
+        """A second array of 32-bit rows gathered by the same indices."""
+        in_size, out_size = in_out_size
+        start, end = (min(v, out_size) for v in start_end)
+        key_x, key_e, key_i = jax.random.split(jax.random.key(0), 3)
+        x = jax.random.randint(key_x, (in_size, hidden_size), -(2**20), 2**20)
+        extra = jax.random.normal(key_e, (in_size, 128), jnp.float32)
+        extra = extra.astype(extra_dtype)
+        indices = jax.random.randint(key_i, (out_size,), 0, in_size, jnp.int32)
+
+        rows, extra_rows = ragged_gather_v2(
+            x,
+            indices,
+            jnp.array([start], jnp.int32),
+            jnp.array([end], jnp.int32),
+            extra=extra,
+        )
+
+        self.assertArraysEqual(rows[start:end], x[indices][start:end])
+        self.assertArraysEqual(extra_rows[start:end], extra[indices][start:end])
+
+    def test_gathers_extra_needs_one_column_chunk(self):
+        self.assertTrue(gathers_extra(1536, jnp.int32))
+        self.assertFalse(gathers_extra(1536, jnp.bfloat16))
+        self.assertTrue(gathers_extra(1792, jnp.int32))
+        # 4096 words exceed the SparseCore's one-chunk budget for 32-bit rows.
+        self.assertFalse(gathers_extra(4096, jnp.int32))
+
+    def test_sc_gather_extra_rejects_packed_rows(self):
+        with self.assertRaisesRegex(ValueError, "extra needs 32-bit rows"):
+            ragged_gather_v2(
+                jnp.zeros((64, 256), jnp.bfloat16),
+                jnp.zeros((64,), jnp.int32),
+                jnp.array([0], jnp.int32),
+                jnp.array([64], jnp.int32),
+                extra=jnp.zeros((64, 128), jnp.float32),
+            )
 
     @pytest.mark.nightly
     def test_benchmark(self):

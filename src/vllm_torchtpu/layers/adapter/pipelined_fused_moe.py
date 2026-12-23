@@ -38,6 +38,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     FP8_LHS_PACKING,
     takes_prequantized_lhs,
 )
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import gathers_extra
 from vllm_torchtpu.layers.adapter.fused_moe import (
     fused_moe_gmm,
     quantize_rows_for_moe,
@@ -210,11 +211,19 @@ def _gmm_takes_fp8_rows(w1_shape: tuple[int, ...], scale_blocks: int) -> bool:
     return takes_prequantized_lhs(rhs, rhs_scale)
 
 
+@torch.compiler.assume_constant_result
+def _sc_gathers_fp8_rows(hidden_size: int) -> bool:
+    """Whether the SparseCore permute moves packed rows of `hidden_size` values
+    and their scales in one gather (`ragged_gather_v2`'s `extra`)."""
+    return gathers_extra(hidden_size // FP8_LHS_PACKING, jnp.int32)
+
+
 def gathers_fp8_rows(w1: torch.Tensor, w1_scale: torch.Tensor | None) -> bool:
     """Whether TPU_MOE_FP8_ALL_GATHER hands this layer's gathered rows to the
     MoE kernel still quantized (`fused_moe_gmm`'s `lhs_scale`) rather than
     dequantized: FP8 weights gmm_v2 pairs with an fp8 lhs, over a hidden size
-    that packs (`pack_fp8_lhs`)."""
+    that packs (`pack_fp8_lhs`) and that the SparseCore permute moves with the
+    rows' scales."""
     return (
         envs.TPU_MOE_FP8_ALL_GATHER
         and w1.dtype == torch.float8_e4m3fn
@@ -222,6 +231,7 @@ def gathers_fp8_rows(w1: torch.Tensor, w1_scale: torch.Tensor | None) -> bool:
         and _gmm_takes_fp8_rows(
             tuple(w1.shape), 0 if w1_scale is None else int(w1_scale.shape[1])
         )
+        and (not envs.USE_MOE_SPARSE_CORE or _sc_gathers_fp8_rows(int(w1.shape[1])))
     )
 
 

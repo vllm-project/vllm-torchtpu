@@ -25,19 +25,23 @@ from vllm_torchtpu.kernels.sparse_core import core_map_helper
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
 
-def calculate_col_size(hidden_size: int, packing: int) -> int:
+def calculate_col_size(hidden_size: int, packing: int, extra_cols: int = 0) -> int:
     """Calculates the max column size bounded by VMEM limits and
-    hidden_size divisibility."""
+    hidden_size divisibility, beside the gather buffer of `extra_cols`
+    columns of an `extra` array."""
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core
     assert sc_info is not None, "SparseCore info is missing."
     lanes = sc_info.num_lanes
 
-    target_bytes = sc_info.vmem_capacity_bytes * 0.8
-
     # Calculate max safe column size based on VMEM budget and aligne to 128.
+    # Packed rows also hold an unpacked output block; 32-bit rows leave the
+    # gather buffer by DMA (`dma_out`).
     num_buffers = 2
-    bytes_per_col = (lanes + lanes // packing) * 4 * num_buffers
+    target_bytes = sc_info.vmem_capacity_bytes * 0.8
+    target_bytes -= lanes * extra_cols * 4 * num_buffers
+    out_rows = lanes // packing if packing > 1 else 0
+    bytes_per_col = (lanes + out_rows) * 4 * num_buffers
     max_safe_col = int((target_bytes // bytes_per_col) // 128) * 128
 
     # Search for the largest divisor of hidden_size bounded by max_safe_col.
@@ -49,20 +53,36 @@ def calculate_col_size(hidden_size: int, packing: int) -> int:
     return max_safe_col
 
 
+def gathers_extra(hidden_size: int, dtype: jnp.dtype, extra_cols: int = 128) -> bool:
+    """Whether `ragged_gather_v2` takes an `extra` array of `extra_cols`
+    columns beside `x` rows of this width and dtype: 32-bit rows that move in
+    one column chunk."""
+    if get_sparse_core_info() is None:
+        return True
+    if jax.dtypes.itemsize_bits(dtype) != 32:
+        return False
+    return calculate_col_size(hidden_size, 1, extra_cols) >= hidden_size
+
+
 def main_kernel_v2(
     start_ref: jax.Ref,
     end_ref: jax.Ref,
     in_hbm_ref: jax.Ref,
     indices_hbm_ref: jax.Ref,
-    out_hbm_ref: jax.Ref,
-    start_vmem_ref: jax.Ref,
-    end_vmem_ref: jax.Ref,
-    sem_ref: jax.Ref,
-    *,
+    *refs: jax.Ref,
     core_axis_name: str,
     subcore_axis_name: str,
     num_row_subchunks: int,
+    has_extra: bool = False,
 ):
+    # With `has_extra`, a second array of 32-bit rows is gathered by the same
+    # indices: refs are its input, then both outputs, then the scratch.
+    extra_in_ref = extra_out_ref = None
+    if has_extra:
+        extra_in_ref, out_hbm_ref, extra_out_ref, *refs = refs
+    else:
+        out_hbm_ref, *refs = refs
+    start_vmem_ref, end_vmem_ref, sem_ref = refs
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core
     assert sc_info is not None
@@ -70,7 +90,8 @@ def main_kernel_v2(
     hidden_size = in_hbm_ref.shape[-1]
     dtype_bits = jax.dtypes.itemsize_bits(out_hbm_ref.dtype)
     packing = 32 // dtype_bits
-    col_size = calculate_col_size(hidden_size, packing)
+    extra_cols = 0 if extra_in_ref is None else extra_in_ref.shape[-1]
+    col_size = calculate_col_size(hidden_size, packing, extra_cols)
 
     assert isinstance(hidden_size, int), (
         f"hidden_size must be int, got {type(hidden_size)}"
@@ -159,7 +180,7 @@ def main_kernel_v2(
         )
         plsc.parallel_loop(0, num_phys_cols, step=unpack_col_chunk)(col_loop_fn)
 
-    def dma_out(gather_ref, *, b_global):
+    def dma_out(gather_ref, extra_gather_ref=None, *, b_global):
         # 32-bit rows need no unpacking: the gathered block goes back to HBM
         # as it landed, by DMA rather than through vector loads and stores.
         r = pl.program_id(0)
@@ -173,6 +194,11 @@ def main_kernel_v2(
                 pl.ds(pl.program_id(1) * num_phys_cols, num_phys_cols),
             ],
         )
+        if extra_gather_ref is not None:
+            pltpu.sync_copy(
+                extra_gather_ref,
+                extra_out_ref.bitcast(jnp.int32).at[pl.ds(out_row, row_subchunk_size)],
+            )
 
     def outer_pipeline(idx_ref):
         b = pl.program_id(0)
@@ -192,11 +218,24 @@ def main_kernel_v2(
             ),
         )
         if packing == 1:
+            in_specs, ins = [gather_spec], [in_hbm_i32]
+            if has_extra:
+                # Whole extra rows ride along the rows' single column chunk.
+                in_specs.append(
+                    pl.BlockSpec(
+                        (pl.Indirect(row_subchunk_size), extra_in_ref.shape[-1]),
+                        lambda r, col_id: (
+                            idx_ref[pl.ds(r * row_subchunk_size, row_subchunk_size)],
+                            0,
+                        ),
+                    )
+                )
+                ins.append(extra_in_ref.bitcast(jnp.int32))
             pltpu.emit_pipeline(
                 functools.partial(dma_out, b_global=b_global),
                 grid=(num_row_subchunks, num_cols),
-                in_specs=gather_spec,
-            )(in_hbm_i32)
+                in_specs=in_specs,
+            )(*ins)
             return
         pltpu.emit_pipeline(
             functools.partial(
@@ -225,9 +264,18 @@ def main_kernel_v2(
 
 @jax.jit
 def ragged_gather_v2(
-    x: jax.Array, indices: jax.Array, start: jax.Array, end: jax.Array
-) -> jax.Array:
-    """Perform gather on indices within dynamic array start and end using BlockSpec."""
+    x: jax.Array,
+    indices: jax.Array,
+    start: jax.Array,
+    end: jax.Array,
+    extra: jax.Array | None = None,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """Perform gather on indices within dynamic array start and end using BlockSpec.
+
+    With `extra`, a second 2-D array with the same rows, its rows are gathered
+    by the same indices in the same kernel and the pair is returned. Both must
+    be 32-bit, and `x`'s rows must move as one column chunk.
+    """
 
     assert x.ndim == 2, "Ragged gather only supports 2d inputs."
     assert indices.ndim == 1, "Ragged gather only supports 1d indices."
@@ -245,16 +293,30 @@ def ragged_gather_v2(
 
     sc_info = get_sparse_core_info()
     if sc_info is None:
-        return x[indices]
+        return x[indices] if extra is None else (x[indices], extra[indices])
 
     hidden_size = x.shape[-1]
     out_size = indices.size
 
     dtype_bits = jax.dtypes.itemsize_bits(dtype)
     packing = 32 // dtype_bits
-    col_size = calculate_col_size(hidden_size, packing)
+    extra_cols = 0 if extra is None else extra.shape[-1]
+    col_size = calculate_col_size(hidden_size, packing, extra_cols)
 
     aligned_hidden_size = ((hidden_size + col_size - 1) // col_size) * col_size
+    if extra is not None and (
+        packing != 1
+        or aligned_hidden_size != col_size
+        or extra.ndim != 2
+        or extra.shape[0] != x.shape[0]
+        or jax.dtypes.itemsize_bits(extra.dtype) != 32
+        or extra.shape[1] % 128
+    ):
+        raise ValueError(
+            "extra needs 32-bit rows of a multiple of 128 beside 32-bit x rows "
+            f"that move in one column chunk; got x {x.dtype}{x.shape} "
+            f"(column chunk {col_size}), extra {extra.dtype}{extra.shape}"
+        )
 
     num_simd_lanes = sc_info.num_lanes
     num_cores = sc_info.num_cores * sc_info.num_subcores
@@ -278,16 +340,27 @@ def ragged_gather_v2(
         core_axis_name="core",
         subcore_axis_name="subcore",
     )
-    return core_map_helper.kernel(
+    out_type = jax.ShapeDtypeStruct(
+        (out_size + out_pad_size, aligned_hidden_size), dtype
+    )
+    operands = (start, end, x, indices)
+    if extra is not None:
+        out_type = (
+            out_type,
+            jax.ShapeDtypeStruct(
+                (out_size + out_pad_size, extra.shape[1]), extra.dtype
+            ),
+        )
+        operands += (extra,)
+    out = core_map_helper.kernel(
         functools.partial(
             main_kernel_v2,
             core_axis_name=vector_mesh.core_axis_name,
             subcore_axis_name=vector_mesh.subcore_axis_name,
             num_row_subchunks=num_row_subchunks,
+            has_extra=extra is not None,
         ),
-        out_type=jax.ShapeDtypeStruct(
-            (out_size + out_pad_size, aligned_hidden_size), dtype
-        ),
+        out_type=out_type,
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,
             needs_layout_passes=True,
@@ -300,4 +373,7 @@ def ragged_gather_v2(
         ],
         mesh=vector_mesh,
         name="sc_ragged_gather_v2",
-    )(start, end, x, indices)[:out_size, :hidden_size]
+    )(*operands)
+    if extra is None:
+        return out[:out_size, :hidden_size]
+    return out[0][:out_size, :hidden_size], out[1][:out_size]

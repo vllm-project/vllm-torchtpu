@@ -28,6 +28,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     interleave_lane,
     quantize_pack_fp8_lhs,
 )
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import gathers_extra
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     dequantize_packed_rows,
@@ -1914,14 +1915,18 @@ def _fp8_moe_inputs(num_tokens, num_experts=16, hidden=1024, inter=512, topk=8):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("num_tokens", [8, 256])
-def test_fused_moe_fp8_rows_match_dequantized_rows(num_tokens):
+@pytest.mark.parametrize(
+    ("num_tokens", "hidden"), [(8, 1024), (256, 1024), (64, 16384)]
+)
+def test_fused_moe_fp8_rows_match_dequantized_rows(num_tokens, hidden):
     """Rows handed over still quantized: within the fp8 noise of the same rows
     dequantized on the routed path, and bit-identical on the one-hot path
-    (8 tokens x top-8), which dequantizes them first."""
+    (8 tokens x top-8), which dequantizes them first. Rows wider than the
+    SparseCore moves in one chunk with their scales (16384 values) are
+    dequantized first too."""
     _require_tpu()
     hidden_states, w1, w2, s1, s2, topk_weights, topk_ids, topk = _fp8_moe_inputs(
-        num_tokens
+        num_tokens, hidden=hidden
     )
     rows, scale = quantize_pack_fp8_lhs(hidden_states)
     kwargs = dict(
@@ -1963,7 +1968,10 @@ def test_fused_moe_fp8_rows_match_dequantized_rows(num_tokens):
     )
     assert actual.shape == expected.shape and actual.dtype == jnp.bfloat16
     actual, expected = np.asarray(actual, np.float32), np.asarray(expected, np.float32)
-    if num_tokens * topk <= kwargs["onehot_moe_permute_threshold"]:
+    dequantized_first = num_tokens * topk <= kwargs[
+        "onehot_moe_permute_threshold"
+    ] or not gathers_extra(hidden // 4, jnp.int32)
+    if dequantized_first:
         np.testing.assert_array_equal(actual, expected)
     else:
         scale_out = np.abs(expected).max()

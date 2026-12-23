@@ -573,9 +573,14 @@ def test_fp8_all_gather_hands_fp8_rows_to_the_kernel(chunk_size):
             "vllm_torchtpu.layers.adapter.pipelined_fused_moe.quantize_rows_for_moe",
             side_effect=mock_quantize,
         ),
-        # The weights' check reads the TPU's MXU and fp8 support.
+        # The weights' and the permute's checks read the TPU's MXU, fp8 and
+        # SparseCore support.
         patch(
             "vllm_torchtpu.layers.adapter.pipelined_fused_moe._gmm_takes_fp8_rows",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.layers.adapter.pipelined_fused_moe._sc_gathers_fp8_rows",
             return_value=True,
         ),
         patch(
