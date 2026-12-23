@@ -73,7 +73,9 @@ def _st(executor: Any) -> dict[str, Any]:
     return st
 
 
-def _is_sync_kv_load_step(method: Any, args: tuple[Any, ...], st: dict[str, Any]) -> bool:
+def _is_sync_kv_load_step(
+    method: Any, args: tuple[Any, ...], st: dict[str, Any]
+) -> bool:
     if method == "execute_model" and args:
         is_sync = bool(args[0].has_sync_kv_loads)
         st["sync_kv_step"] = is_sync
@@ -155,6 +157,7 @@ def drain_pending(
     while st["pending"]:
         ranks, keep = st["pending"][0]
         drained_resps: list[Any] = []
+        entry_carry: list[Any] = []
         has_failure = False
         while ranks:
             r = ranks[0]
@@ -170,13 +173,15 @@ def drain_pending(
                 continue
             drained_resps.append(result)
             if keep and result:
-                st["carry"].append(result)
-                stats["carried"] += 1
+                entry_carry.append(result)
             elif result:
                 stats["dropped"] += 1
         st["pending"].popleft()
         if has_failure:
             _raise_on_failures(executor, drained_resps, KVConnectorOutput)
+        if entry_carry:
+            st["carry"].extend(entry_carry)
+            stats["carried"] += len(entry_carry)
     stats["drain_ns"] += time.perf_counter_ns() - t0
     stats["drains"] += 1
 
@@ -239,7 +244,12 @@ def collective_rpc_late(
             drain_pending(executor, method=method, deadline=deadline)
         if output_rank is not None:
             failed, result, has_payload = _read_rank(
-                executor, mqs[output_rank], method, deadline, WorkerProc, KVConnectorOutput
+                executor,
+                mqs[output_rank],
+                method,
+                deadline,
+                WorkerProc,
+                KVConnectorOutput,
             )
             if failed:
                 _raise_on_failures(
@@ -251,9 +261,23 @@ def collective_rpc_late(
                 executor, mqs[rank], method, deadline, WorkerProc, KVConnectorOutput
             )
             if failed:
-                _raise_on_failures(
-                    executor, [result] if has_payload else [], KVConnectorOutput
-                )
+                # Output rank failed with FT active; drain non-output ranks so
+                # their replies are not orphaned and KV outputs are salvaged.
+                fail_resps = [result] if has_payload else []
+                for r in range(len(mqs)):
+                    if r == rank:
+                        continue
+                    _, other_res, other_has = _read_rank(
+                        executor,
+                        mqs[r],
+                        method,
+                        deadline,
+                        WorkerProc,
+                        KVConnectorOutput,
+                    )
+                    if other_has:
+                        fail_resps.append(other_res)
+                _raise_on_failures(executor, fail_resps, KVConnectorOutput)
             st["pending"].append(
                 (
                     collections.deque(r for r in range(len(mqs)) if r != rank),
@@ -343,7 +367,10 @@ def engaged(executor: Any) -> str:
         return "tpu_fanin_late is disabled"
     sha = spin_wait.source_sha256(MultiprocExecutor.collective_rpc)
     if sha != SOURCE_SHA256:
-        return f"MultiprocExecutor.collective_rpc source {sha[:12]} differs from {SOURCE_SHA256[:12]}"
+        return (
+            f"MultiprocExecutor.collective_rpc source {sha[:12]} "
+            f"differs from {SOURCE_SHA256[:12]}"
+        )
     if len(executor.response_mqs) <= 1:
         return "single worker (len(response_mqs) <= 1)"
     if executor.kv_output_aggregator is None:

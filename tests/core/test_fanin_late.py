@@ -200,21 +200,181 @@ class TestFaninLate:
         assert not fanin_late._st(ex_to)["pending"]
         assert m1.reads == 2 and m2.reads == 1
 
-    def test_tpu_multiproc_executor_overrides_collective_rpc(self, monkeypatch):
-        calls = []
-        monkeypatch.setattr(
-            MultiprocExecutor,
-            "collective_rpc",
-            lambda self, method, **kw: calls.append(("super", method)),
+    def test_late_carry_merges_into_next_call_and_falsy_preserves_carry(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(fanin_late, "stats", dict.fromkeys(fanin_late.stats, 0))
+        ok = WorkerProc.ResponseStatus.SUCCESS
+        agg = _FakeAgg()
+        ex, (mq0, mq1) = _make_ex(
+            [
+                [(ok, "r0-1"), (ok, None), (ok, "r0-3")],
+                [(ok, "r1-1"), (ok, None), (ok, "r1-3")],
+            ],
+            kv_agg=agg,
         )
-        monkeypatch.setattr(
-            fanin_late,
-            "collective_rpc_late",
-            lambda self, method, **kw: calls.append(("late", method)),
+        sched_out = SimpleNamespace(has_sync_kv_loads=False)
+        out1 = fanin_late.collective_rpc_late(
+            ex,
+            "execute_model",
+            args=(sched_out,),
+            unique_reply_rank=0,
+            kv_output_aggregator=agg,
         )
-        ex = object.__new__(TpuMultiprocExecutor)
-        ex._fanin_late_active = False
-        ex.collective_rpc("execute_model")
-        ex._fanin_late_active = True
-        ex.collective_rpc("execute_model")
-        assert calls == [("super", "execute_model"), ("late", "execute_model")]
+        assert out1 == "r0-1"
+        assert mq0.reads == 1 and mq1.reads == 0
+        assert agg.calls[-1] == (["r0-1"], 0)
+
+        # Falsy step 2 drains r1-1 into carry and preserves it until truthy step 3.
+        out2 = fanin_late.collective_rpc_late(
+            ex, "sample_tokens", unique_reply_rank=0, kv_output_aggregator=agg
+        )
+        assert out2 is None
+        assert fanin_late._st(ex)["carry"] == ["r1-1"]
+
+        out3 = fanin_late.collective_rpc_late(
+            ex,
+            "execute_model",
+            args=(sched_out,),
+            unique_reply_rank=0,
+            kv_output_aggregator=agg,
+        )
+        assert out3 == "r0-3"
+        assert agg.calls[-1] == (["r0-3", "r1-1"], 0)
+        assert fanin_late._st(ex)["carry"] == []
+
+    def test_ft_no_double_carry_and_output_rank_failure_drains_peers(self, monkeypatch):
+        monkeypatch.setattr(fanin_late, "stats", dict.fromkeys(fanin_late.stats, 0))
+        ok = WorkerProc.ResponseStatus.SUCCESS
+        fail_kv = WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT
+        kv1 = KVConnectorOutput()
+        kv2 = KVConnectorOutput()
+        agg = _FakeAgg()
+
+        # 3 ranks: rank 1 succeeds with kv_connector_output, rank 2 fails.
+        # Rank 1's output goes to ft_defer_kv_connector_outputs and NOT st["carry"].
+        ex, _ = _make_ex(
+            [
+                [(ok, "r0-1"), (ok, "draft")],
+                [(ok, SimpleNamespace(kv_connector_output=kv1))],
+                [(fail_kv, kv2)],
+            ],
+            ft=True,
+            kv_agg=agg,
+        )
+        fanin_late.collective_rpc_late(
+            ex,
+            "execute_model",
+            args=(SimpleNamespace(has_sync_kv_loads=False),),
+            unique_reply_rank=0,
+            kv_output_aggregator=agg,
+        )
+        with pytest.raises(RuntimeError, match="One or more workers failed"):
+            fanin_late.collective_rpc_late(
+                ex, "take_draft_token_ids", unique_reply_rank=0
+            )
+        assert agg.ft_deferred == [[kv1, kv2]]
+        assert fanin_late._st(ex)["carry"] == []
+
+        # Output rank fails on late_ok with FT: peer rank is drained and salvaged.
+        agg2 = _FakeAgg()
+        kv0 = KVConnectorOutput()
+        kv_peer = KVConnectorOutput()
+        ex2, (p0, p1) = _make_ex(
+            [[(fail_kv, kv0)], [(ok, SimpleNamespace(kv_connector_output=kv_peer))]],
+            ft=True,
+            kv_agg=agg2,
+        )
+        with pytest.raises(RuntimeError, match="One or more workers failed"):
+            fanin_late.collective_rpc_late(
+                ex2,
+                "execute_model",
+                args=(SimpleNamespace(has_sync_kv_loads=False),),
+                unique_reply_rank=0,
+                kv_output_aggregator=agg2,
+            )
+        assert p0.reads == 1 and p1.reads == 1
+        assert agg2.ft_deferred == [[kv0, kv_peer]]
+
+    def test_tpu_multiproc_executor_init_and_collective_rpc_forwarding(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(spin_wait, "_IDLE_HOOKS", [])
+        monkeypatch.setattr(MultiprocExecutor, "_init_executor", lambda self: None)
+        monkeypatch.setattr(
+            "vllm_torchtpu._patch_multiproc_worker_global_rank_env", lambda: None
+        )
+        agg = _FakeAgg()
+
+        # Engaged path registers drain_on_idle and sets _fanin_late_active=True.
+        ex_on = object.__new__(TpuMultiprocExecutor)
+        ex_on.vllm_config = SimpleNamespace(
+            additional_config={FANIN_LATE_KEY: True},
+            parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        )
+        ex_on.response_mqs = [object(), object()]
+        ex_on.kv_output_aggregator = agg
+        ex_on.ec_output_aggregator = None
+        ex_on.output_rank = 0
+        ex_on._init_executor()
+        assert ex_on._fanin_late_active is True
+        assert fanin_late.drain_on_idle in spin_wait._IDLE_HOOKS
+
+        # Refused path (TP=1) leaves _fanin_late_active=False.
+        ex_refused = object.__new__(TpuMultiprocExecutor)
+        ex_refused.vllm_config = ex_on.vllm_config
+        ex_refused.response_mqs = [object()]
+        ex_refused.kv_output_aggregator = agg
+        ex_refused.ec_output_aggregator = None
+        ex_refused.output_rank = 0
+        ex_refused._init_executor()
+        assert ex_refused._fanin_late_active is False
+
+        # Verify all collective_rpc parameters forward to super() / late path.
+        calls: list[tuple[str, dict]] = []
+
+        def _rec(tag):
+            def fn(
+                self,
+                method,
+                timeout=None,
+                args=(),
+                kwargs=None,
+                non_block=False,
+                unique_reply_rank=None,
+                kv_output_aggregator=None,
+                ec_output_aggregator=None,
+            ):
+                calls.append(
+                    (
+                        tag,
+                        {
+                            "method": method,
+                            "timeout": timeout,
+                            "args": args,
+                            "kwargs": kwargs,
+                            "non_block": non_block,
+                            "unique_reply_rank": unique_reply_rank,
+                            "kv_output_aggregator": kv_output_aggregator,
+                            "ec_output_aggregator": ec_output_aggregator,
+                        },
+                    )
+                )
+
+            return fn
+
+        monkeypatch.setattr(MultiprocExecutor, "collective_rpc", _rec("super"))
+        monkeypatch.setattr(fanin_late, "collective_rpc_late", _rec("late"))
+        kw = {
+            "timeout": 12.5,
+            "args": ("a",),
+            "kwargs": {"k": 1},
+            "non_block": True,
+            "unique_reply_rank": 0,
+            "kv_output_aggregator": agg,
+            "ec_output_aggregator": None,
+        }
+        ex_refused.collective_rpc("execute_model", **kw)
+        ex_on.collective_rpc("execute_model", **kw)
+        expected = {"method": "execute_model", **kw}
+        assert calls == [("super", expected), ("late", expected)]
