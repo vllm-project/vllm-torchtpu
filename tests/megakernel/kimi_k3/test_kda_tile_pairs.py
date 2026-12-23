@@ -140,8 +140,6 @@ def _kernel(
                 prefill_stage.KDA_INPUT_BEHIND,
                 prefill_stage.KDA_OUTPUT_BEHIND,
                 prefill_stage.KDA_OUTPUT_LEAD,
-                prefill_stage.KDA_EARLY_POPS_FIRST,
-                prefill_stage.KDA_EARLY_POPS_AFTER,
             )
             if paired
             else None,

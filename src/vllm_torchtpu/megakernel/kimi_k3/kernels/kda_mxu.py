@@ -123,36 +123,6 @@ class Mxu:
                 self._behind = None
                 return
 
-    def holding(self, body, *, rows):
-        """``body()``, with the accumulators of every `behind` product of
-        ``rows`` rows in it allocated around it, so the pops it leaves
-        (``pop_first``) may follow in a later iteration of a loop in ``body``.
-        Products outside `behind` take the result buffers' other entries."""
-        per_mxu = BEHIND_ENTRIES // (rows * TILE // ACC_ENTRY_VALUES)
-
-        def scoped(*accs):
-            self._held = {"rows": rows, 0: accs[:per_mxu], 1: accs[per_mxu:]}
-            try:
-                return body()
-            finally:
-                self._held = None
-
-        return pl.run_scoped(scoped, *[pltpu.ACC(m)((rows, TILE), jnp.float32) for m in (0, 1)
-                                       for _ in range(per_mxu)])
-
-    def _scoped(self, body, shapes):
-        """``pl.run_scoped(body, *shapes)`` of accumulators."""
-        if self._held is not None:
-            # jax 0.11.2 restores the accumulator offsets by rebinding the lowering
-            # context's list, so in a branch body, which shares its parent's list,
-            # the scope's offsets leak to the parent: an empty scope first gives
-            # the body its own list.
-            pl.run_scoped(lambda: None)
-        return pl.run_scoped(body, *shapes)
-
-    def _entries(self):  # result-buffer entries a product outside `behind` takes
-        return ACC_ENTRIES if self._held is None else min(ACC_ENTRIES, MRB_ENTRIES - BEHIND_ENTRIES)
-
     def _toggle(self, mxu):  # the MXU's other staging register
         self._staging[mxu] ^= 1
         return self._staging[mxu]
@@ -228,7 +198,7 @@ class Mxu:
 
             shapes = [pltpu.ACC(mxu)((x.shape[0], TILE), jnp.float32)
                       for (x, _), (mxu, _) in zip(wave, plan, strict=True)]
-            results += list(self._scoped(scoped, shapes))
+            results += list(pl.run_scoped(scoped, *shapes))
         return results
 
     def _rhs_pieces(self, y):
@@ -284,33 +254,25 @@ class Mxu:
                     results.append(popped[:m, HALF:HALF + n])
             return tuple(results)
 
-        return list(self._scoped(scoped, shapes))
+        return list(pl.run_scoped(scoped, *shapes))
 
-    def stream(self, lhs, weight, store, *, rows, interject=None):
+    def stream(self, lhs, weight, store, *, rows):
         """The BF16 product of ``lhs(k)`` (the ``[rows, 256]`` left operand
         of K tile ``k`` of ``k_tile`` rows, zero padded past them) with ``weight`` (a ``[K, N]``
         BF16 ref): ``store(column, value)`` with each 256-column tile's FP32
         result (zero columns past N). Column tiles alternate MXUs, in groups
         whose accumulators fit both MXUs' result buffers at once, so each
-        group reads every left tile once. ``interject``: ``(latches, work)``,
-        call ``work()`` after the product's first ``latches`` latches and
-        return its result."""
+        group reads every left tile once."""
         k_tile = self._k_tile
         k_tiles = -(-weight.shape[0] // k_tile)
         n_tiles = -(-weight.shape[1] // TILE)
         group = 2 * max(1, self._entries // (rows * TILE // ACC_ENTRY_VALUES))
 
-        def latched():  # after each latch: whether ``work`` is due
-            return next(issued) + 1 == after
-
-        if after == 0:
-            result = work()
         for first in range(0, n_tiles, group):
             columns = range(first, min(first + group, n_tiles))
             plan = [self._next() for _ in columns]
 
             def scoped(*accs, columns=columns, plan=plan):
-                due = None
                 for kt in range(k_tiles):
                     left = lhs(kt)
                     for acc, (mxu, staging), nt in zip(accs, plan, columns, strict=True):
@@ -318,16 +280,10 @@ class Mxu:
                             staging = self._toggle(mxu)
                         pltpu.matmul_push_rhs(_weight_tile(weight, kt, nt, k_tile), staging, mxu)
                         pltpu.matmul_acc_lhs(acc, left, staging)
-                        if latched():
-                            due = (work(),)
                 for acc, nt in zip(accs, columns, strict=True):
                     store(nt, pltpu.matmul_pop(acc))
-                return due
 
-            due = self._scoped(scoped, [pltpu.ACC(mxu)((rows, TILE), jnp.float32) for mxu, _ in plan])
-            if due is not None:
-                result, = due
-        return result
+            pl.run_scoped(scoped, *[pltpu.ACC(mxu)((rows, TILE), jnp.float32) for mxu, _ in plan])
 
     def narrow(self, lhs, weight, store, *, rows):
         """`stream` for a ``weight`` of at most 128 columns, summed as Mosaic
@@ -353,7 +309,7 @@ class Mxu:
                     pltpu.matmul_acc_lhs(acc, lhs(kt), staging)
                 return tuple(pltpu.matmul_pop(acc) for acc in accs)
 
-            for popped in self._scoped(scoped, [pltpu.ACC(mxu)((rows, TILE), jnp.float32) for mxu, _ in plan]):
+            for popped in pl.run_scoped(scoped, *[pltpu.ACC(mxu)((rows, TILE), jnp.float32) for mxu, _ in plan]):
                 window = popped[:, :HALF] + popped[:, HALF:]
                 total = window if total is None else window + total
         store(0, total)
@@ -376,9 +332,6 @@ class Mxu:
         n_tiles = -(-weight.shape[1] // TILE)
         group = min(n_tiles, 2 * max(1, BEHIND_ENTRIES // (rows * TILE // ACC_ENTRY_VALUES)))
         plan = [self._next()[0] for _ in range(group)]
-        if pop_first is not None and self._held is None:
-            raise ValueError("pops left for later take `holding`'s accumulators")
-        rest = []  # the last column group's pops left for later
 
         def latches(accs):  # one latch per step; each column group's pops after its last
             for first in range(0, n_tiles, group):
@@ -389,15 +342,8 @@ class Mxu:
                         pltpu.matmul_push_rhs(_weight_tile(weight, kt, nt), staging, mxu)
                         pltpu.matmul_acc_lhs(acc, lhs(kt), staging)  # loaded in the scope of the wave it follows
                         yield
-                tiles = list(zip(accs, columns, strict=False))
-                if pop_first is not None and first + group >= n_tiles:
-                    tiles, rest[:] = tiles[:pop_first], tiles[pop_first:]
-                for acc, nt in tiles:
+                for acc, nt in zip(accs, columns, strict=False):
                     store(nt, pltpu.matmul_pop(acc))
-
-        def pop_rest():
-            for acc, nt in rest:
-                store(nt, pltpu.matmul_pop(acc))
 
         def scoped(*accs):
             if self._behind is not None:
@@ -418,10 +364,4 @@ class Mxu:
             self._issue_behind(every=True)
             return result
 
-        if self._held is None:
-            return pl.run_scoped(scoped, *[pltpu.ACC(mxu)((rows, TILE), jnp.float32) for mxu in plan])
-        if rows != self._held["rows"]:
-            raise ValueError(f"`holding` holds accumulators of {self._held['rows']} rows, not {rows}")
-        free = {m: iter(self._held[m]) for m in (0, 1)}
-        result = scoped(*[next(free[mxu]) for mxu in plan])
-        return result if pop_first is None else (result, pop_rest)
+        return pl.run_scoped(scoped, *[pltpu.ACC(mxu)((rows, TILE), jnp.float32) for mxu in plan])

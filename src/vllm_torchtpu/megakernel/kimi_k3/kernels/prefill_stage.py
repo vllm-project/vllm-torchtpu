@@ -84,8 +84,6 @@ KDA_EARLY_COLUMNS = 1024  # q, k and v's first 256
 KDA_INPUT_BEHIND = 6
 KDA_OUTPUT_BEHIND = 4
 KDA_OUTPUT_LEAD = 8
-KDA_EARLY_POPS_FIRST = 1
-KDA_EARLY_POPS_AFTER = 6
 # The LLO scheduler's room for potential register dependencies in the KDA layer
 # kernel (Mosaic flag): 3 packs it into fewer bundles than libtpu's default.
 KDA_REGISTER_DEPENDENCY_ROOM = 3
@@ -434,8 +432,7 @@ def _kda_layer_kernel(
             rates=(rates_vmem, order == 0, g, groups, GROUP_HEADS * groups * jax.lax.axis_index("k3_sp")),
             next_group=next_group,
             pair_bufs=pair_vmem,
-            pair_schedule=k.KdaPairSchedule(KDA_EARLY_COLUMNS, KDA_INPUT_BEHIND, KDA_OUTPUT_BEHIND, KDA_OUTPUT_LEAD,
-                                            KDA_EARLY_POPS_FIRST, KDA_EARLY_POPS_AFTER),
+            pair_schedule=k.KdaPairSchedule(KDA_EARLY_COLUMNS, KDA_INPUT_BEHIND, KDA_OUTPUT_BEHIND, KDA_OUTPUT_LEAD),
             mxu=mxu,
         )
 

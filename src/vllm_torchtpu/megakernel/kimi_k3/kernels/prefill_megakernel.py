@@ -3881,11 +3881,6 @@ class KdaPairSchedule(NamedTuple):
     # Its latches before the even tile's chunk work, under that work's first
     # stretch without products.
     output_lead: int
-    # The early columns' tiles popped at the end of the odd tile that projects
-    # them; the rest pop in the even tile after this many of the other
-    # columns' latches (`kda_mxu.Mxu.holding`), before the q/k work that reads them.
-    early_pops_first: int
-    early_pops_after: int
 
 
 def _kda_short_convolution(history, rows, taps):
@@ -4518,19 +4513,8 @@ def kda_prefill_tiled_body(
                 def pass_projection():
                     for copy in next_inputs[:2]:
                         copy.start()
-            early_rest = []  # the early columns' pops left for the even tile (``mxu``)
-
-            @pl.when(ahead)
-            def project_early_columns():
-                product, chain = input_product(0, early_columns), lambda: attend(jnp.logical_not(pairing))
-                if mxu is None:
-                    under(product, chain, pair_schedule.input_behind)
-                    return
-                _, pop_rest = under(product, chain, pair_schedule.input_behind,
-                                    pop_first=pair_schedule.early_pops_first)
-                early_rest.append(pop_rest)
-            if early_rest:  # at once when the even tile is not in this call's loop
-                pl.when(ahead & jnp.logical_not(pairing) & (t + 1 == end_tile))(early_rest[0])
+            pl.when(ahead)(lambda: under(input_product(0, early_columns),
+                                         lambda: attend(jnp.logical_not(pairing)), pair_schedule.input_behind))
             pl.when(jnp.logical_not(pairing | ahead))(attend)
             if next_group is not None:  # the early columns' copy after the block's last read of them
                 pl.when(passing & ahead & jnp.logical_not(last_tile) & (in_block + 3 >= block_tiles))(next_early.start)
@@ -4700,10 +4684,7 @@ def kda_prefill_tiled_body(
                 on_tile[1](t, buf)
                 if block_first is not None or block_tiles > 1:
                     on_tile[1](t - 1, 1 - buf)
-    if mxu is None:
-        pl.loop(first_tile, end_tile)(tile_body)
-    else:  # a `behind` product's pops may follow in the next tile
-        mxu.holding(lambda: pl.loop(first_tile, end_tile)(tile_body), rows=2 * tile)
+    pl.loop(first_tile, end_tile)(tile_body)
     # Each sequence's state was stored after its last tile; wait for the
     # unused slots' copies.
     pl.when(last)(lambda: each_unused(lambda copy: copy.wait()))
@@ -7108,7 +7089,7 @@ def _moe_tail_up_kernel(table, routed, rstd, norm, up, partial, partner, prefix,
     (``table[1]``: the first row of this core's half of ``partial``): the rows normalized into
     ``lhs`` once, then per step of ``TAIL_UP_MXUS`` x 256 columns the weight block read once, each
     MXU holding its 256 columns' weights while both take the same row loads, one half of the rows
-    at a time, the K windows summed as ``TAIL_UP_PASSES`` describes, and XLA's adds.
+    at a time, the K windows summed as ``TAIL_UP_PASSES`` describes, and golden's adds.
 
     The steps are unrolled and every copy is issued or awaited between two of a step's passes,
     so one step's last window and adds share their basic block with the next step's products."""
@@ -7272,7 +7253,7 @@ def moe_tail_up(routed, partial, partner, prefix_local, length, latent_up, laten
     if into is not None:
         if into.shape != (rows, width) or into.dtype != jnp.bfloat16:
             raise ValueError(f"the latent-up kernel writes BF16 [{rows}, {width}] rows, not {into.dtype}{list(into.shape)}")
-        def kernel(*refs, inputs=len(operands)):  # drops `into`'s ref  # noqa: B008
+        def kernel(*refs, inputs=len(operands)):  # drops `into`'s ref
             _moe_tail_up_kernel(*refs[:inputs], *refs[inputs + 1:])
         operands, aliases = operands + (into,), {len(operands): 0}
     return pl.pallas_call(
