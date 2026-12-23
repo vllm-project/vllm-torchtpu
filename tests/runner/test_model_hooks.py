@@ -429,10 +429,7 @@ def _verify_step(
         4,
         MagicMock(side_effect=[(torch.ones(4, 2) * i, None) for i in (1, 2)]),
         model_hooks=hooks,
-        sequence_layout_planner=NS(
-            maybe_select_logits_hidden_states=lambda *_args: None
-        ),
-        _finalize_hidden_states=lambda hs, _plan: hs,
+        _finalize_hidden_states=lambda hs: hs,
         _logits_at_dp_vocab_rows=lambda hs, idx: ("stock", hs[idx]),
         **overrides,
     )
