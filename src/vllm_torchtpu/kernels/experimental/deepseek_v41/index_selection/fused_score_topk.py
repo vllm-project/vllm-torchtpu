@@ -20,6 +20,7 @@ HBM ring (``<= 512 MiB``), preserving bit-exact selection and publication parity
 
 from __future__ import annotations
 
+import inspect
 import math
 from collections.abc import Callable
 from dataclasses import replace
@@ -56,6 +57,23 @@ _POLL_MAX_REPS = 16
 _VMEM, _SMEM, _DMA = pltpu.VMEM, pltpu.SMEM, pltpu.SemaphoreType.DMA
 _ds, _dma, _acopy = pl.ds, pltpu.make_async_copy, pltpu.async_copy
 _i32, _f32 = jnp.int32, jnp.float32
+_HAS_SRC_SEM = "src_sem" in inspect.signature(pltpu.make_async_copy).parameters
+
+
+def _sc_push_dma(src, dst, sem):
+    """Create a SparseCore VMEM->HBM push-stream DMA tracked via source semaphore."""
+    # SparseCore push streams ignore destination semaphores; tracking completion
+    # via `src_sem` ensures `wait()` blocks until VMEM reads finish before reuse.
+    if _HAS_SRC_SEM:
+        return cast(Any, _dma)(src, dst, None, src_sem=sem)
+    return _dma(src, dst, sem)
+
+
+def _sc_push_acopy(src, dst, sem):
+    """Start a SparseCore VMEM->HBM push-stream DMA tracked via source semaphore."""
+    cp = _sc_push_dma(src, dst, sem)
+    cp.start()
+    return cp
 
 
 class _ScPlan(NamedTuple):
@@ -752,7 +770,7 @@ class _ScKernel:
             and self.ack_ref is not None
             and self.ack_sem is not None
         )
-        cp = _dma(self.ack_v, self.ack_ref.at[self.first], self.ack_sem)
+        cp = _sc_push_dma(self.ack_v, self.ack_ref.at[self.first], self.ack_sem)
         pl.when(inflight)(cp.wait)
         for s in range(0, self.align, self.lanes):
             self.ack_v[_ds(s, self.lanes)] = jnp.full((self.lanes,), val, _i32)
@@ -917,7 +935,7 @@ class _ScKernel:
             self.radix.select(
                 self.fetch, c_chunks, pbuf, child_ids, saved_histogram=self.saved
             )
-            pcp = _acopy(pbuf, self.pub_ref.at[row_id], self.p_sem)
+            pcp = _sc_push_acopy(pbuf, self.pub_ref.at[row_id], self.p_sem)
             count = self.radix.select(self.fetch, c_chunks, self.bids, child_ids)
             pcp.wait()
         else:
@@ -925,7 +943,7 @@ class _ScKernel:
             count = self.radix.select(
                 self.fetch, c_chunks, self.bids, child_ids, saved_histogram=sh
             )
-            _acopy(self.bids, self.pub_ref.at[row_id], self.p_sem).wait()
+            _sc_push_acopy(self.bids, self.pub_ref.at[row_id], self.p_sem).wait()
             if flim < pub:
 
                 @pl.when(count > flim)
@@ -939,7 +957,7 @@ class _ScKernel:
         assert self.pub_ref is not None
         pbuf = self.keys.at[_ds(0, self.pub)]
         self.radix.select(values, chunks, pbuf, saved_histogram=self.saved)
-        return _acopy(pbuf, self.pub_ref.at[row_id], self.p_sem)
+        return _sc_push_acopy(pbuf, self.pub_ref.at[row_id], self.p_sem)
 
     def fill_iota(self, dst, count, limit, dst_hbm, sem):
         ln = self.lanes
@@ -949,11 +967,11 @@ class _ScKernel:
             ids = self.radix.positions(i)
             dst[_ds(i * ln, ln)] = jnp.where(ids < limit, ids, -1)
 
-        return _acopy(dst, dst_hbm, sem)
+        return _sc_push_acopy(dst, dst_hbm, sem)
 
     def wait_prev_out(self, row_id):
         pl.when(row_id > self.first)(
-            lambda: _dma(
+            lambda: _sc_push_dma(
                 self.out, self.out_ref.at[row_id - self.stride], self.o_sem
             ).wait()
         )
@@ -1156,7 +1174,7 @@ class _ScKernel:
         self.wait_prev_out(row_id)
         emit_ids = lambda i: self.expand_ids(self.bids, self.fblk, i)[1]  # noqa: E731
         rdx.emit(self.keys, kc, self.k, sel, self.out, emit_ids)
-        _acopy(self.out, self.out_ref.at[row_id], self.o_sem)
+        _sc_push_acopy(self.out, self.out_ref.at[row_id], self.o_sem)
         return cur, npf, next_ack
 
     def step_row(self, state):
@@ -1183,7 +1201,7 @@ class _ScKernel:
         )
         last = self.first + ((self.rows - 1 - self.first) // self.stride) * self.stride
         pl.when(self.first < self.rows)(
-            lambda: _dma(self.out, self.out_ref.at[last], self.o_sem).wait()
+            lambda: _sc_push_dma(self.out, self.out_ref.at[last], self.o_sem).wait()
         )
         if self.wrap:
             self.send_ack(_i32(_ACK_DONE_SENTINEL), ack_in, wait=True)

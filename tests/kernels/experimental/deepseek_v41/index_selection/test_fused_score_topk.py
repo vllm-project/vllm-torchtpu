@@ -86,6 +86,23 @@ def test_default_blocks_reserves_extra_block():
     assert fused_score_topk._default_blocks(2048, 16) == 2064
 
 
+def test_sc_push_dma_uses_src_sem_when_supported(monkeypatch):
+    calls: list[tuple[tuple, dict]] = []
+
+    def fake_dma(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "desc"
+
+    monkeypatch.setattr(fused_score_topk, "_dma", fake_dma)
+    monkeypatch.setattr(fused_score_topk, "_HAS_SRC_SEM", True)
+    assert fused_score_topk._sc_push_dma("src", "dst", "sem") == "desc"
+    assert calls[-1] == (("src", "dst", None), {"src_sem": "sem"})
+
+    monkeypatch.setattr(fused_score_topk, "_HAS_SRC_SEM", False)
+    assert fused_score_topk._sc_push_dma("src", "dst", "sem") == "desc"
+    assert calls[-1] == (("src", "dst", "sem"), {})
+
+
 @pytest.mark.parametrize(
     "rows,width,k,bsz,mblk,pub_fine,publish,wrap",
     [
@@ -877,3 +894,84 @@ def test_fused_spmd_export_purity_and_dummy_tie():
     # ready_h zero broadcasts so XLA never CSE-shares handshake buffers.
     assert len(re.findall(r"\bwhile\(", compiled_hlo)) == 2
     assert len(re.findall(r"s32\[128\]\{[^}]+\} broadcast\(", compiled_hlo)) == 2
+
+
+@pytest.mark.parametrize("short_batch", [True, False], ids=["short_batch", "long"])
+@pytest.mark.tpu_test
+def test_fused_multi_wave_no_publish_skip_short_push_stream(short_batch):
+    """Multi-wave publish=0 skip_short_rows=True must wait on VMEM->HBM push streams.
+
+    Covers both short->short waves (short_batch=True) and long->padding-short waves
+    (short_batch=False) across all 288 rows (9 waves of 32 subcores) at width=16384.
+    """
+    _require_tpu_v7()
+    rng = np.random.default_rng(11)
+    rows, padding, width, topk, page_size = 288, 6, 16384, 512, 256
+    counts = rng.integers(1, 10, 64)
+    counts = counts[np.cumsum(counts) <= rows - padding]
+    counts[-1] += rows - padding - counts.sum()
+    real = int(counts.sum())
+    requests = np.concatenate(
+        (np.repeat(np.arange(len(counts)), counts), [-1] * padding)
+    )
+    low, high = (0, topk) if short_batch else (topk + 1, width)
+    lengths = np.where(requests >= 0, rng.integers(low, high + 1, rows), 0).astype(
+        np.int32
+    )
+    layout = PackedFP8Layout(512, page_size=page_size)
+    keys = jax.random.normal(
+        jax.random.key(3), (layout.pages * page_size, 128), jnp.bfloat16
+    )
+    pool = _pack(keys, layout)
+    table = rng.integers(
+        0, layout.pages, size=(len(counts), width // page_size), dtype=np.int32
+    )
+    q = jnp.asarray(rng.normal(size=(rows, 32, 128)), jnp.float8_e4m3fn)
+    weights = jnp.asarray(rng.uniform(0.01, 0.1, (rows, 32)), jnp.float32)
+    offsets = jnp.asarray(np.concatenate(([0], np.cumsum(counts))), jnp.int32)
+
+    selected = np.asarray(
+        jax.jit(
+            lambda: fused_score_topk.fused_score_and_block_topk(
+                q,
+                (pool,),
+                jnp.asarray(table),
+                weights,
+                jnp.asarray(lengths),
+                offsets,
+                layout=layout,
+                topk=topk,
+                width=width,
+                query_size=6,
+                maxima_block=8,
+                publish=0,
+                skip_short_rows=True,
+            )
+        )()
+    )
+
+    assert (selected[real:] == -1).all()
+    if short_batch:
+        for r in range(real):
+            exp = np.full(topk, -1, np.int32)
+            exp[: lengths[r]] = np.arange(lengths[r], dtype=np.int32)
+            np.testing.assert_array_equal(selected[r], exp)
+        return
+
+    ref_scores = np.asarray(
+        fp8_paged_mqa_logits(
+            q[:real],
+            pool,
+            weights[:real],
+            jnp.asarray(lengths[:real]),
+            jnp.asarray(table),
+            query_start_loc=offsets,
+            max_model_len=width,
+            query_size=6,
+            cache_layout=layout,
+            visible_only=False,
+        )
+    )
+    _assert_rows_match_reference(
+        selected, None, ref_scores, lengths, range(real), topk, 0
+    )
