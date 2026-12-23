@@ -426,6 +426,17 @@ def test_validate_rejects_stale_golden_after_a_load_edit(tmp_path):
     assert "calibrate the golden again" in errors[0]
 
 
+def test_validate_reports_a_check_whose_load_does_not_exist(tmp_path):
+    repo = _make_mini_repo(tmp_path)
+    manifest = repo / "scripts/vllm/benchmarking/evals/demo-model.yaml"
+    manifest.write_text(
+        manifest.read_text().replace("load: bench_serve", "load: no_such_load")
+    )
+    errors = validate_evals.validate_repo(repo)
+    assert len(errors) == 1
+    assert "load 'no_such_load' not found under" in errors[0]
+
+
 def test_validate_requires_the_suffix_the_freeze_check_looks_for(tmp_path):
     repo = _make_mini_repo(tmp_path)
     renamed = _DEMO_PERF_GOLDEN.replace(".baseline.json", ".json")
