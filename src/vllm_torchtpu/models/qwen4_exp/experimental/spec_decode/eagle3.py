@@ -46,9 +46,6 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
 )
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -633,8 +630,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         if (
             self._draft_rows
             and plan.value("VLLM_TPU_DRAFT_SEED_EXTRAS")
-            and chunk.sequence_layout_plan.descriptor
-            == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+            and chunk.pcp_draft_layout is None
         ):
             return self._draft_rows_len(chunk)
         return 0
@@ -1100,10 +1096,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         qsl = np.asarray(chunk.query_start_loc_np)[: chunk.num_reqs + 1]
         if chunk.num_reqs < 1 or not np.all(np.diff(qsl) == 4):
             return False
-        return (
-            getattr(chunk.sequence_layout_plan, "descriptor", None)
-            == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-        )
+        return chunk.pcp_draft_layout is None
 
     def _run_mk_draft_step0(
         self,
@@ -2198,15 +2191,12 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 saved_topk_per_chunk.append(
                     self._mtp_compact_and_save(last_token_indices.clamp_min(0))
                 )
-            has_non_default_layout = (
-                chunk.sequence_layout_plan.descriptor
-                != DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-            )
+            has_pcp_draft_layout = chunk.pcp_draft_layout is not None
             fused_token0 = None
             if (
                 self._draft_rows
                 and plan.value("VLLM_TPU_DRAFT_CARRY_FUSED")
-                and not has_non_default_layout
+                and not has_pcp_draft_layout
             ):
                 # Position carry + first draft token in one program.
                 hidden_carry, last_hidden_carry = hidden, last_hidden
@@ -2226,12 +2216,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                         hidden, positions, last_hidden, last_token_indices
                     )
                 )
-            if (
-                chunk.sequence_layout_plan.descriptor
-                != DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-            ):
+            if chunk.pcp_draft_layout is not None:
                 last_hidden_carry = (
-                    chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
+                    chunk.pcp_draft_layout.aggregate_request_aligned_tensor(
                         last_hidden_carry, last_token_indices.ge(0)
                     )
                 )
@@ -2527,13 +2514,14 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 draft_input_ids, gather_indices, num_rejected_out = seed_out[:3]
                 if num_rows:
                     self._seed_extras[id(chunk)] = (seed_out[3], seed_out[4])
-                draft_input_ids, gather_indices = (
-                    chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
-                        draft_input_ids,
-                        gather_indices,
-                        num_valid_gathers=num_reqs,
+                if chunk.pcp_draft_layout is not None:
+                    draft_input_ids, gather_indices = (
+                        chunk.pcp_draft_layout.localize_token_tensor_and_gather_indices(
+                            draft_input_ids,
+                            gather_indices,
+                            num_valid_gathers=num_reqs,
+                        )
                     )
-                )
                 return (
                     draft_input_ids,
                     chunk.position_ids,
@@ -2670,13 +2658,14 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 padded_lti_np[:num_reqs] = last_token_indices_np
                 gather_indices = torch.from_numpy(padded_lti_np).to(runner.device)
 
-        draft_input_ids, gather_indices = (
-            chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
-                draft_input_ids,
-                gather_indices,
-                num_valid_gathers=num_reqs,
+        if chunk.pcp_draft_layout is not None:
+            draft_input_ids, gather_indices = (
+                chunk.pcp_draft_layout.localize_token_tensor_and_gather_indices(
+                    draft_input_ids,
+                    gather_indices,
+                    num_valid_gathers=num_reqs,
+                )
             )
-        )
 
         return (draft_input_ids, chunk.position_ids, gather_indices, num_rejected_out)
 
@@ -3373,10 +3362,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
         runner = self.runner
-        # input_ids length = first-pass token bucket; index length = p =
-        # pad(num_reqs), bounded by the loop bucket pad(max_num_reqs). Mirror the
-        # bucket selection in _precompile_compute_logits so every sync first-pass
-        # (T, p) shape-key is a startup cache hit.
+        # T is the global bucket (local bucket * pcp_size under PcpManager);
+        # index length p stays bounded by the loop bucket pad(max_num_reqs).
         max_loop_bucket = _get_padded_token_len(
             runner.num_tokens_paddings, runner.max_num_reqs
         )
@@ -3385,7 +3372,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
         )
         with runner._precompile_timed("drafter seed_input_ids"):
-            for T in runner.num_tokens_paddings:
+            for T in self._seed_token_paddings():
                 for p in idx_sizes:
                     if p > T:
                         continue
@@ -3404,7 +3391,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             return
         k = self.speculative_config.num_speculative_tokens
         with runner._precompile_timed("drafter fused async seed"):
-            for T in runner.num_tokens_paddings:
+            for T in self._seed_token_paddings():
                 for width in sorted(runner.num_reqs_paddings):
                     # Mixed chunks carry prefill tokens too, so T is not
                     # bounded by the verify width: warm every token bucket.
@@ -3533,6 +3520,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
 
         actual_num_reqs = min(bucket, num_reqs)
         qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
+        sequence_layout_descriptor = self._dp_dummy_sequence_layout_descriptor(
+            bucket=bucket, num_reqs=num_reqs
+        )
         attn_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
             start_index=0,
@@ -3549,6 +3539,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # slicing the real block table, which on an idle rank is shorter
             # than num_reqs and would fail to broadcast.
             position_ids_override=token_positions,
+            sequence_layout_descriptor=sequence_layout_descriptor,
         )
         chunk = DraftChunkInputs(
             input_ids=input_ids,
