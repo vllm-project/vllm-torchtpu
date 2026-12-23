@@ -63,7 +63,8 @@ def enabled(vllm_config: Any) -> bool:
 def _st(executor: Any) -> dict[str, Any]:
     st = executor.__dict__.get("_tpu_fanin_late")
     if st is None:
-        # pending: deque of (deque[int] remaining ranks, keep replies)
+        # pending: deque of (deque[int] remaining ranks, keep replies,
+        # partial {resps, carry, failed} preserved across drain timeouts)
         st = {
             "pending": collections.deque(),
             "carry": [],
