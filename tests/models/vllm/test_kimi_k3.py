@@ -1575,6 +1575,10 @@ def test_vllm_post_load_pass_folds_nested_attention_residual() -> None:
         residual.folded_weight,
         residual.norm.weight.float() * residual.proj.weight[0].float(),
     )
+    buffers = dict(residual.named_buffers())
+    assert "folded_weight" in buffers
+    assert buffers["folded_weight"] is residual.folded_weight
+    assert "folded_weight" not in residual.state_dict()
 
 
 def test_attention_residual_single_token_matches_batched_rows() -> None:

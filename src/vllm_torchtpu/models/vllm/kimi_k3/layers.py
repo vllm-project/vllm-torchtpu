@@ -104,6 +104,7 @@ class AttentionResidual(nn.Module):
             quant_config=None,
             prefix=prefix,
         )
+        self.register_buffer("folded_weight", None, persistent=False)
 
     def process_weights_after_loading(self) -> None:
         """Fold the norm and projection weights into one [hidden] vector."""
@@ -111,7 +112,7 @@ class AttentionResidual(nn.Module):
             self.norm.weight.float() * cast(torch.Tensor, self.proj.weight)[0].float()
         )
         out = fresh_buffer(folded)
-        self.folded_weight = out
+        self.register_buffer("folded_weight", out, persistent=False)
         self._prefill_op = (
             _build_attention_residual_op(self.eps) if out.device.type == "tpu" else None
         )
@@ -123,9 +124,12 @@ class AttentionResidual(nn.Module):
     ) -> torch.Tensor:
         if block_residuals.shape[1] == 0:
             return prefix_sum
-        if self._prefill_op is not None and prefix_sum.shape[0] % 16 == 0:
-            return self._prefill_op(prefix_sum, block_residuals, self.folded_weight)
         w = self.folded_weight
+        assert isinstance(w, torch.Tensor), (
+            "AttentionResidual.process_weights_after_loading() must run before forward"
+        )
+        if self._prefill_op is not None and prefix_sum.shape[0] % 16 == 0:
+            return self._prefill_op(prefix_sum, block_residuals, w)
         if prefix_sum.shape[0] == 1:
             # With one token the per-slot statistics below are scalars that
             # XLA leaves unfused; reducing over the concatenated slots keeps
