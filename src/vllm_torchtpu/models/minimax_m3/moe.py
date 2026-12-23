@@ -184,12 +184,27 @@ class MiniMaxM3MoE(nn.Module):
             e_score_correction_bias=self.e_score_correction_bias,
         )
 
-    def forward(self, hidden_states: Rows | list[Rows]) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: Rows | list[Rows],
+        routing: tuple[torch.Tensor, torch.Tensor, bool] | None = None,
+    ) -> torch.Tensor:
         """``hidden_states`` may come as e4m3 rows with per-row f32 scales (an
         SP step's e4m3 all-gather): the router and the experts (shared expert
         included) take them dequantized to bf16. An SP step with row pieces
         (TPU_MINIMAX_M3_SP_FFN_PIECES) hands the gathered pieces as a list
-        (`_join_pieces`)."""
+        (`_join_pieces`). ``routing``: these rows' `route_rows` decision,
+        made on the rows' shards (TPU_MINIMAX_M3_SP_LOCAL_ROUTE, e4m3 rows
+        on a step where `local_route_applies`); the router does not run."""
+        if routing is not None:
+            q8, row_scale = hidden_states
+            return self._forward_shared_in_combine(
+                _dequant(hidden_states),
+                None,
+                (q8, row_scale) if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED else None,
+                (q8, row_scale) if envs.TPU_MOE_SP_E4M3_LHS else None,
+                routing,
+            )
         rows = None
         # The e4m3 rows the routed experts take (TPU_MOE_SP_E4M3_LHS).
         routed_rows = None
@@ -222,6 +237,28 @@ class MiniMaxM3MoE(nn.Module):
             return self.experts(hidden_states=hidden_states, router_logits=router_logits)
         finally:
             self.shared_experts.__dict__.pop("_e4m3_rows", None)
+
+    def local_route_applies(self, num_tokens: int) -> bool:
+        """Whether a step of ``num_tokens`` gathered rows may take its routing
+        from `route_rows` on the rows' shards (TPU_MINIMAX_M3_SP_LOCAL_ROUTE):
+        the TensorCore-combine path, whose routed experts split the routing
+        decision from its physical slot ids (route_select / route_physical:
+        the NVFP4 method today; others keep routing the gathered rows)."""
+        qm = self.experts.routed_experts.quant_method
+        return (
+            envs.TPU_MINIMAX_M3_SP_LOCAL_ROUTE
+            and self._shared_in_combine(num_tokens)
+            and hasattr(qm, "route_select")
+        )
+
+    def route_rows(self, rows: Rows) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """The routing decision of ``rows`` (weights, logical expert ids,
+        padded rows' weights already zero), as `forward` makes it on the same
+        rows: row-local, so routing each rank's shard and all-gathering the
+        result gives the gathered rows' routing bit for bit."""
+        x = _dequant(rows)
+        routed = self.experts.routed_experts
+        return routed.quant_method.route_select(routed, x, self._router_logits(x))
 
     def _router_logits(self, x: torch.Tensor) -> torch.Tensor:
         """f32 router logits. With the bf16 router copy (ROUTER_BF16) the f32
@@ -293,6 +330,7 @@ class MiniMaxM3MoE(nn.Module):
         router_logits: torch.Tensor,
         rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         routed_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
+        routing: tuple[torch.Tensor, torch.Tensor, bool] | None = None,
     ) -> torch.Tensor:
         """The runner's unreduced shared + routed sum, with the shared
         down_proj run inside the TensorCore combine (same roundings).
@@ -300,7 +338,8 @@ class MiniMaxM3MoE(nn.Module):
         shared gate_up contracts as the runner's shared expert would.
         ``routed_rows``: the same e4m3 rows for the routed experts
         (TPU_MOE_SP_E4M3_LHS); activations only, so the subgraph's
-        parameter order is unchanged."""
+        parameter order is unchanged. ``routing``: `route_rows`' decision
+        in place of ``router_logits`` (None)."""
         from vllm_torchtpu.layers.adapter import mkb_layout
 
         down = self.shared_experts.down_proj
@@ -326,4 +365,5 @@ class MiniMaxM3MoE(nn.Module):
             shared_w,
             shared_scale,
             **({} if routed_rows is None else {"rows": routed_rows}),
+            **({} if routing is None else {"routing": routing}),
         )

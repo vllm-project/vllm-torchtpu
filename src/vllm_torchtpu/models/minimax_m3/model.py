@@ -309,21 +309,51 @@ class MiniMaxM3DecoderLayer(nn.Module):
         """(shard + update, all-gathered norm(shard + update)): one fused pass
         over the shard when it feeds an e4m3 gather and an update is pending.
         ``e4m3_out`` returns the gathered e4m3 rows and their scales."""
-        fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
-        if update is not None and fp8 and fused:
-            weight = norm_hoist.gemma_weight(norm)
-            shard, q, scale = self._add_norm_quant(shard, update, weight)
-        else:
+        if not fp8:
             if update is not None:
                 shard = shard + update
-            normed = norm(shard)
-            if not fp8:
-                return shard, tensor_model_parallel_all_gather(normed, 0)
-            q, scale = _quantize_rows(normed)
+            return shard, tensor_model_parallel_all_gather(norm(shard), 0)
+        shard, q, scale = self._norm_quant(norm, shard, update)
         q, scale = _gather_rows_e4m3(q, scale)
         if e4m3_out:
             return shard, (q, scale)
         return shard, (q.float() * scale).to(shard.dtype)
+
+    def _norm_quant(
+        self, norm: GemmaRMSNorm, shard: torch.Tensor, update: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(shard + update, e4m3 rows of norm(shard + update), their per-row
+        f32 scales): one fused pass over the shard when an update is pending."""
+        fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
+        if update is not None and fused:
+            return self._add_norm_quant(shard, update, norm_hoist.gemma_weight(norm))
+        if update is not None:
+            shard = shard + update
+        q, scale = _quantize_rows(norm(shard))
+        return shard, q, scale
+
+    def _norm_gather_route(
+        self, shard: torch.Tensor, update: torch.Tensor | None
+    ) -> tuple[
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor, bool],
+    ]:
+        """`_norm_gather` of the FFN input as e4m3 rows, plus the MoE's routing
+        of the gathered rows (TPU_MINIMAX_M3_SP_LOCAL_ROUTE): this rank routes
+        its own rows before they leave and the routing is all-gathered beside
+        them, so the router runs while the rows' gather is in flight."""
+        moe = self.block_sparse_moe
+        shard, q, scale = self._norm_quant(self.post_attention_layernorm, shard, update)
+        gathered = _gather_rows_e4m3(q, scale)
+        tokens = shard.shape[0] * self.tp_size
+        with token_padding.padding_of_rows(
+            lambda mask: sp_o_proj.local_rows(mask[:tokens])
+        ):
+            weights, ids, padding_done = moe.route_rows((q, scale))
+        weights = pallas_all_reduce.tp_all_gather(weights, 0)
+        ids = pallas_all_reduce.tp_all_gather(ids, 0)
+        return shard, gathered, (weights, ids, padding_done)
 
     def _forward_sp(
         self,
@@ -384,6 +414,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES or _ag_pieces_on()
             else 1
         )
+        if (
+            n == 1
+            and self.is_moe_layer
+            and envs.TPU_MINIMAX_M3_SP_FP8_GATHER
+            and envs.TPU_MINIMAX_M3_SP_E4M3_QKV
+            and ffn.local_route_applies(shard.shape[0] * tp)
+        ):
+            shard, gathered, routing = self._norm_gather_route(shard, update)
+            return shard, _reduce_scatter_rows(ffn(gathered, routing=routing))
         gather = self._norm_gather_pieces if n > 1 else self._norm_gather
         shard, gathered = gather(
             self.post_attention_layernorm,

@@ -129,6 +129,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_ATTN_PIECES: bool = False
     TPU_MINIMAX_M3_FFN_AG_PIECES: int = 1
     TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
+    TPU_MINIMAX_M3_SP_LOCAL_ROUTE: bool = False
     TPU_MOE_DENSE_FP4_MAX_TOKENS: int = 16
     TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
@@ -1384,6 +1385,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS", 8192
+    ),
+    # "full" SP steps: each rank routes its own token shard (router logits,
+    # top-k and weights on its e4m3 rows before they are all-gathered) and
+    # the routing is all-gathered beside the rows, so the router no longer
+    # waits for the FFN input gather and runs while it is in flight. Every
+    # routing op is row-local: same bits as routing the gathered rows. MoE
+    # layers on the TensorCore-combine path (TPU_MINIMAX_M3_SHARED_IN_COMBINE)
+    # with the e4m3 FFN gather (TPU_MINIMAX_M3_SP_FP8_GATHER and
+    # TPU_MINIMAX_M3_SP_E4M3_QKV) and no row pieces; others are unchanged.
+    "TPU_MINIMAX_M3_SP_LOCAL_ROUTE": env_bool(
+        "TPU_MINIMAX_M3_SP_LOCAL_ROUTE", default=False
     ),
     # "full" SP: instead of reduce-scattering o_proj's per-rank partial sums
     # (bf16 [T, hidden]), all-to-all the attention output (bf16 [T, heads/TP x

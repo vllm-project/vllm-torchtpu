@@ -721,6 +721,15 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(weights, physical slot ids, logical expert ids); the logical ids
         feed the TP-dense decode experts (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS)."""
+        return self.route_physical(layer, *self.route_select(layer, x, router_logits))
+
+    def route_select(
+        self, layer: TpuRoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """The routing decision of x's rows: (weights, logical expert ids,
+        whether the padded rows' weights are already zero). Row-local, so a
+        caller may route a row shard and join the shards' results before
+        `route_physical`."""
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
         # methods so the routing-simulation hook lives in exactly one place.
@@ -745,9 +754,20 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         topk_weights, topk_ids = moe_routing.route(
             layer, x, router_logits, padding_mask=padding_mask
         )
+        return topk_weights, topk_ids, padding_done or not skip_padded
+
+    def route_physical(
+        self,
+        layer: TpuRoutedExperts,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        padding_done: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`route_select`'s decision over the step's rows as (weights,
+        physical slot ids, logical expert ids)."""
         if moe_route_trace.ENABLED:
             moe_route_trace.record(layer, topk_ids)
-        if skip_padded and not padding_done:
+        if not padding_done:
             # Padded rows get zero weights, so the grouped matmul skips them
             # (skip_padded_tokens) instead of reading their experts' weights.
             topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
@@ -778,11 +798,12 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         self,
         layer: RoutedExperts,
         x: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | None,
         shared_act: torch.Tensor,
         shared_w: torch.Tensor,
         shared_scale: torch.Tensor,
         rows: tuple[torch.Tensor, torch.Tensor] | None = None,
+        routing: tuple[torch.Tensor, torch.Tensor, bool] | None = None,
     ) -> torch.Tensor:
         """apply_monolithic's GMM path plus the shared expert's down
         projection, added inside the TensorCore combine where it runs
@@ -790,11 +811,17 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
         ``rows``: ``x``'s e4m3 rows and per-row f32 scales (an SP step's e4m3
         all-gather, TPU_MOE_SP_E4M3_LHS); the routed experts then take them
-        instead of ``x`` (routing still reads ``x``)."""
+        instead of ``x`` (routing still reads ``x``).
+
+        ``routing``: `route_select`'s decision for x's rows, made elsewhere
+        (TPU_MINIMAX_M3_SP_LOCAL_ROUTE); ``router_logits`` is then None."""
         layer = cast("TpuRoutedExperts", layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None
-        topk_weights, topk_ids = self._gmm_route(layer, x, router_logits)
+        if routing is None:
+            topk_weights, topk_ids = self._gmm_route(layer, x, router_logits)
+        else:
+            topk_weights, topk_ids, _ = self.route_physical(layer, *routing)
         tp_dense = moe_tp_dense.active(layer)
         native = moe_redundant.native_experts(layer)
         mkb_row = mkb_layout.ep_row(layer)
