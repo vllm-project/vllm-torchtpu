@@ -15,6 +15,7 @@
 
 import contextlib
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -26,7 +27,7 @@ from tests.runner.runner_output_test_utils import (
     _sample_tokens_runner,
     run_sample_tokens,
 )
-from vllm_torchtpu.runner import token_id_logprobs, tpu_runner
+from vllm_torchtpu.runner import chunk_sampling, token_id_logprobs, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _get_padded_token_len
 
 
@@ -368,7 +369,6 @@ def test_sample_tokens_two_chunks_spec_verify_and_plain_with_distinct_lengths():
         [verify_logits, plain_logits],
         [2, 2],
         speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=2),
-        _sample_spec_verify_chunk=lambda *_args, **_kwargs: verify_next_tokens,
         spec_logprob_row_tokens=TPUModelRunner.spec_logprob_row_tokens.__get__(
             SimpleNamespace()
         ),
@@ -396,7 +396,12 @@ def test_sample_tokens_two_chunks_spec_verify_and_plain_with_distinct_lengths():
         "r3": [1, 2, 3, 4, 5],
     }
 
-    out = run_sample_tokens(runner)
+    with patch.object(
+        chunk_sampling,
+        "sample_spec_verify_chunk",
+        return_value=verify_next_tokens,
+    ):
+        out = run_sample_tokens(runner)
     assert out.logprobs is not None
     # r0: 2 tokens, r1: 1 token, r2: 1 token, r3: 1 token -> 5 rows total.
     assert out.logprobs.cu_num_generated_tokens == [0, 2, 3, 4, 5]

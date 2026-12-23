@@ -83,7 +83,7 @@ class ForwardInputs:
 
 @dataclass(frozen=True, kw_only=True)
 class VerifyChunk:
-    """`TPUModelRunner._sample_spec_verify_chunk`'s arguments, for
+    """`chunk_sampling.sample_spec_verify_chunk`'s arguments, for
     `sample_verify_chunk`."""
 
     logits: Any
@@ -131,7 +131,7 @@ class ModelHooks:
         units and before the cache is allocated."""
 
     def sample_verify_chunk(self, runner: Any, chunk: VerifyChunk) -> Any | None:
-        """Top of `_sample_spec_verify_chunk`: the chunk's
+        """Top of `chunk_sampling.sample_spec_verify_chunk`: the chunk's
         [num_reqs, 1 + K] selected tokens when the model samples it, else
         None (the stock rejection sampler). When `chunk.mamba_indices` is set
         (sample_tokens' verify loop) the model may return (tokens,

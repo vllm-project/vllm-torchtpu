@@ -20,8 +20,9 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import torch
+from sampling_test_utils import _sampling_step
 
-from vllm_torchtpu.runner import trace_replay
+from vllm_torchtpu.runner import chunk_sampling, trace_replay
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.trace_replay import NO_FORCED_TOKEN
 
@@ -198,8 +199,6 @@ def _sampling_runner(all_greedy: bool) -> SimpleNamespace:
         ),
     )
     for fn in (
-        TPUModelRunner._sample_chunk_logits,
-        TPUModelRunner._sample_plain_chunk,
         TPUModelRunner._plain_chunk_processors,
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
@@ -226,17 +225,18 @@ def test_runner_samples_the_trace_token_and_keeps_raw_logprob_logits(mode: str):
     assert processors[0] is earlier
     assert isinstance(processors[1], trace_replay.TraceReplayPlainChunk)
 
-    selected, logprob_logits = runner._sample_plain_chunk(
-        raw.argmax(dim=-1, keepdim=True) if top_tokens else raw.clone(),
-        cur_start_idx=2,
-        cur_end_idx=4,
+    step = _sampling_step(
         top_tokens=top_tokens,
         all_greedy=runner.input_batch.all_greedy,
         sampling_generator=torch.Generator().manual_seed(0),
-        grammar_output=None,
         scheduler_output=scheduler_output,
-        is_spec_step=False,
-        min_toks={},
+    )
+    selected, logprob_logits = chunk_sampling.sample_plain_chunk(
+        runner,
+        step,
+        raw.argmax(dim=-1, keepdim=True) if top_tokens else raw.clone(),
+        cur_start_idx=2,
+        cur_end_idx=4,
         processors=processors,
     )
 

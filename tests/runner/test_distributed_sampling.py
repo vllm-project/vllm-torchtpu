@@ -36,7 +36,12 @@ from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
-from vllm_torchtpu.runner import distributed_sampling, tpu_runner, trace_replay
+from vllm_torchtpu.runner import (
+    chunk_sampling,
+    distributed_sampling,
+    tpu_runner,
+    trace_replay,
+)
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
@@ -1146,10 +1151,6 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
             dist_sample_calls.append((mode, s, e))
             or torch.full((h.shape[0], 1), 7, dtype=torch.int64)
         ),
-        _sample_chunk_logits=lambda logits, cur_start_idx, cur_end_idx, **_kw: (
-            full_sample_calls.append((cur_start_idx, cur_end_idx))
-            or (torch.full((logits.shape[0], 1), 11, dtype=torch.int64), None)
-        ),
         _attn_metadata_builder_ctx=SimpleNamespace(
             mamba_state_indices=None, unified_mamba_state_indices=None, seq_lens=None
         ),
@@ -1175,7 +1176,6 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_distributed_sampling_step_eligible",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
-        "_sample_plain_chunk",
         "_plain_chunk_processors",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
@@ -1209,6 +1209,14 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         ),
         patch.object(
             AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy_state
+        ),
+        patch.object(
+            chunk_sampling,
+            "_sample_chunk_logits",
+            side_effect=lambda _r, _s, logits, *, cur_start_idx, cur_end_idx: (
+                full_sample_calls.append((cur_start_idx, cur_end_idx))
+                or (torch.full((logits.shape[0], 1), 11, dtype=torch.int64), None)
+            ),
         ),
     ):
         runner.execute_model(scheduler_output)

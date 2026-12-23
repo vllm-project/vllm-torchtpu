@@ -17,7 +17,7 @@
 A model that samples the non-greedy verify of a chunk itself (for example as
 one fused program) must use the runner's per-request sampling parameters and
 its random draws, in the order the runner's own branch of
-`TPUModelRunner._sample_spec_verify_chunk` takes them, or its tokens differ
+`chunk_sampling.sample_spec_verify_chunk` takes them, or its tokens differ
 from the runner's for the same seed. `verify_inputs` builds them from the
 hook's `VerifyChunk`; `warm_verify_inputs` builds zero inputs of the same
 shapes and dtypes for the model's `ModelHooks.precompile`.
@@ -116,7 +116,8 @@ def verify_inputs(
     if min_toks and any(start <= i < end for i in min_toks):
         # Without a grammar the runner masks the full logits.
         draft_lengths = md.draft_lengths_cpu[: end - start]
-        logits = runner._mask_min_tokens(
+        logits = min_tokens_mask.mask_min_tokens(
+            runner,
             logits,
             min_tokens_mask.verify_logits_rows(min_toks, start, draft_lengths.tolist()),
             min_toks,
