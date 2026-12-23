@@ -123,6 +123,9 @@ def overlap_knobs(spec=None, t=None):
       d   no row-mask pass before the combine: the stream out buffer is zeroed in the stream prologue (under the
           weight DMAs, needs a; else ahead of the stream) so rows past the prefix are 0 as the mask would make them;
           the combine adds into the shared part directly (bf16(shared + bf16(comb @ out)), no routed buffer pass).
+      h   the shared expert (the parent's pre) and d's zeroing run right after the hit counts, ahead of the replica
+          moves and the route prep, which use neither: their vector / MXU work and the moves' scalar chain share one
+          basic block, so the scheduler can put them in the same bundles instead of one after the other.
     Per bucket: "<T>=<knobs>;<T>=<knobs>;*=<knobs>" (knobs "+"-joined; "*" = the other buckets; t = this call's T),
     e.g. "8=a+d;*=a+b2+d".
     """
@@ -135,8 +138,9 @@ def overlap_knobs(spec=None, t=None):
         assert not bad_t, f"MKB_EP_OVERLAP={raw!r}"
         raw = table.get(str(t), table.get("*", "")) if t is not None else table.get("*", "")
     knobs = frozenset(k.strip() for k in raw.replace("+", ",").split(",") if k.strip())
-    bad = knobs - {"a", "b", "b2", "d"}
-    assert not bad and not {"b", "b2"} <= knobs, f"MKB_EP_OVERLAP={raw!r}"
+    bad = knobs - {"a", "b", "b2", "d", "h"}
+    shared_at = knobs & {"b", "b2", "h"}  # where the shared expert runs (else a's prologue / Kernel A)
+    assert not bad and len(shared_at) <= 1, f"MKB_EP_OVERLAP={raw!r}"
     return knobs
 
 
@@ -146,8 +150,8 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     h_v VMEM [T, H] bf16; mv_s SMEM [2 * num_moves] i32; start_s SMEM [1] i32 (rank * groups); w1 / s1 / w2 / s2
     this layer's expert weights (HBM refs, e.g. stack.at[l]); out_v VMEM [T, H] bf16 <- routed rows.
     scr = scratch_shapes(...) refs, sscr = the stream body's scratch refs.
-    ovl: overlap_knobs(); pre: a parent callable run under the stream's first weight DMAs (knob a; else ahead of
-    the stream); under: parent callables for the stream's steps (gmm_decode_stream._stream); add_to (knob d): a
+    ovl: overlap_knobs(); pre: a parent callable run under the stream's first weight DMAs (knob a; with h right after
+    the hit counts; else ahead of the stream); under: parent callables for the stream's steps (gmm_decode_stream._stream); add_to (knob d): a
     VMEM [T, H] bf16 ref that gets bf16(add_to + routed) instead of out_v <- routed."""
     (hit_v, hit_s, load_v, load_s, ld_s, phys_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc, x_v, o_v, mask_v,
      sem), refine_scr = scr[:17], tuple(scr[17:])
@@ -167,6 +171,17 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     c0 = pltpu.make_async_copy(hit_v, hit_s, sem.at[0])
     c1 = pltpu.make_async_copy(load_v, load_s, sem.at[1])
     c0.start(); c1.start(); c0.wait(); c1.wait()
+    def zero_out():  # knob d: rows past the stream's prefix read as 0 (what the row mask gives)
+        o_v[...] = jnp.zeros(o_v.shape, o_v.dtype)
+
+    zero_d = "d" in ovl  # o_v still to zero (knob d)
+    if "h" in ovl:  # the shared expert and d's zeroing ahead of the moves / route prep (no dependence on them)
+        if pre is not None:
+            pre()
+            pre = None
+        if zero_d:
+            zero_out()
+            zero_d = False
     # 2. replica moves (served body).
     rxa._moves_kernel(hit_s.at[0], load_s.at[0], mv_s, ids_v, phys_v, ld_s, *refine_scr, num_experts=e, ep=g.ep,
                       local=g.local, slots=g.groups, k=g.num_moves, refine=g.refine)
@@ -186,21 +201,18 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
         x = lax.dot_general(perm_v[...], hv, (((0,), (0,)), ((), ())), preferred_element_type=F32).astype(BF16)
         x_v[pl.ds(0, rows), :] = x
 
-    def zero_out():  # knob d: rows past the stream's prefix read as 0 (what the row mask gives)
-        o_v[...] = jnp.zeros(o_v.shape, o_v.dtype)
-
     def prologue():  # knob a: under the stream's first weight DMAs
         if pre is not None:
             pre()
         gather()
-        if "d" in ovl:
+        if zero_d:
             zero_out()
 
     probe_ns = os.environ.get("MKB_EP_PROBE") == "no_stream"
     if "a" in ovl and not probe_ns:
         c2.wait()
         # With no local route the stream skips its prologue: o_v stays unwritten (masked / zeroed below).
-        if "d" in ovl:
+        if zero_d:
             ns = jnp.sum(sz_v[...])
             pl.when(ns == 0)(zero_out)
         if pre is not None:
@@ -210,7 +222,7 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
         if pre is not None:
             pre()
         gather()
-        if "d" in ovl:
+        if zero_d:
             zero_out()
         c2.wait()
         stream_pre = None

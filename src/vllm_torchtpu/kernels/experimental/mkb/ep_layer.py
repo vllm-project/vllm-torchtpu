@@ -124,7 +124,7 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
                 under = (shared,)
             elif "b2" in ovl:
                 under = (functools.partial(shared, "gu"), functools.partial(shared, "down"))
-            else:  # a: under the stream's first weight DMAs
+            else:  # a: under the stream's first weight DMAs; h: right after the hit counts
                 pre = shared
 
         def region(ids_v, w_v, start_s, mv_s, msem, rout_v, *scr):
@@ -149,7 +149,7 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
             pl.run_scoped(lambda *r: region(*r[:_X_AT], x_buf, *r[_X_AT:]), *shapes)
         else:
             pl.run_scoped(region, *hook_scratch_shapes(ep))
-    hook.takes_shared = bool(ovl & {"a", "b", "b2"})
+    hook.takes_shared = bool(ovl & {"a", "b", "b2", "h"})
     return hook
 
 
