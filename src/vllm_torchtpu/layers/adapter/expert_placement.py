@@ -38,9 +38,11 @@ A placed layer is renumbered at load: expert `ranks[r][j]` becomes expert
 Both run for every model, drafters included, with no code in the model: the
 TPU MoE runner calls `apply` for each layer it builds, and the model-loader
 patch calls `permute_routers` between a loader writing the checkpoint and
-post-processing it. A layer qualifies when its MoE runner computes the router
-logits from a gate it holds and selects among single experts rather than
-groups of them (DeepSeek-V4, GLM-5 and Qwen3-MoE, for example).
+post-processing it. A layer qualifies when its router logits come from a gate
+its MoE runner holds (DeepSeek-V4, GLM-5 and Qwen3-MoE, for example) or from
+the `gate` beside the runner in its block, which computes them and hands them
+in (vLLM's NemotronH), and it selects among single experts rather than groups
+of them.
 
 Every MoE kernel then sees an ordinary layer whose experts sit in contiguous
 blocks, so no kernel and no compiled program changes. The router computes the
@@ -276,11 +278,9 @@ def fetch_filter_ids(name: str) -> frozenset[int] | None:
 
 def _unsupported_routing(runner) -> str | None:
     """Why renumbering this layer's experts would change its routing, if it
-    would: the router must take its logits from a gate the runner holds and
-    choose among single experts, not contiguous groups of them."""
+    would: the router must choose among single experts, not contiguous groups
+    of them. Its gate is found once the model is built (`_router_gate`)."""
     layer = runner.routed_experts
-    if runner.gate is None:
-        return "computes its router logits outside the MoE layer"
     if layer.use_grouped_topk and (layer.num_expert_group or 1) > 1:
         return "selects its experts in groups of contiguous expert ids"
     if layer.custom_routing_function is not None:
@@ -380,11 +380,26 @@ def expert_order(layer) -> tuple[int, ...] | None:
     return getattr(layer, EXPERT_ORDER_ATTR, None)
 
 
-def _router_tensors(runner) -> list[tuple[str, torch.Tensor]]:
+def _router_gate(name: str, runner, modules: dict[str, torch.nn.Module]):
+    """The gate whose logits route the runner's layer: the runner's own, else
+    the `gate` beside it in its block, for a model that computes the logits
+    there and hands them to the MoE layer."""
+    if runner.gate is not None:
+        return runner.gate
+    block, _, _ = name.rpartition(".")
+    gate = modules.get(f"{block}.gate" if block else "gate")
+    if gate is None:
+        raise ValueError(
+            f"expert placement: {runner.routed_experts.layer_name} computes its "
+            "router logits outside the MoE layer, from no `gate` beside it"
+        )
+    return gate
+
+
+def _router_tensors(runner, gate) -> list[tuple[str, torch.Tensor]]:
     """The tensors that number a layer's experts, as (kind, tensor): "rows"
     for one indexed by expert along dim 0, "ids" for one holding expert ids."""
     layer = runner.routed_experts
-    gate = runner.gate
     tensors = [("rows", gate.weight)]
     if getattr(gate, "bias", None) is not None:
         tensors.append(("rows", gate.bias))
@@ -397,7 +412,13 @@ def _router_tensors(runner) -> list[tuple[str, torch.Tensor]]:
     # gate's own bias as the score bias (vLLM's K2 Horizon does).
     tensors = list({id(t): (kind, t) for kind, t in tensors}.values())
     known = {id(t) for _, t in tensors}
-    other = [n for n, p in gate.named_parameters() if id(p) not in known]
+    # Any other parameter, and any buffer indexed by expert (a score bias kept
+    # as a buffer, for example).
+    other = [n for n, p in gate.named_parameters() if id(p) not in known] + [
+        n
+        for n, b in gate.named_buffers()
+        if id(b) not in known and b.dim() > 0 and b.shape[0] == layer.global_num_experts
+    ]
     if other:
         raise ValueError(
             f"expert placement: {layer.layer_name}'s gate also holds {other}, "
@@ -425,14 +446,15 @@ def permute_routers(model: torch.nn.Module) -> None:
     if not _APPLIED_LAYERS:
         return
     renumbered = 0
-    for module in model.modules():
+    modules = dict(model.named_modules())
+    for name, module in modules.items():
         layer = getattr(module, "routed_experts", None)
         order = None if layer is None else expert_order(layer)
         if layer is None or order is None:
             continue
         if getattr(layer, ROUTER_RENUMBERED_ATTR, False):
             continue
-        tensors = _router_tensors(module)
+        tensors = _router_tensors(module, _router_gate(name, module, modules))
         rows = torch.tensor(order, dtype=torch.long)
         slots = torch.empty_like(rows)
         slots[rows] = torch.arange(len(order))
@@ -463,9 +485,10 @@ def check_routers_permuted() -> None:
         raise RuntimeError(
             f"TPU_EXPERT_PLACEMENT={envs.TPU_EXPERT_PLACEMENT} placed the "
             f"experts of MoE layers {missing}, but their routers were never "
-            "renumbered: the model was loaded without passing through "
-            "vLLM's process_weights_after_loading, where the model-loader "
-            "patch calls expert_placement.permute_routers"
+            "renumbered: either their MoE runner is not in the model's module "
+            "tree, or the model was loaded without passing through vLLM's "
+            "process_weights_after_loading, where the model-loader patch calls "
+            "expert_placement.permute_routers"
         )
     placement = current()
     unused = sorted(set(placement.layers) - set(_APPLIED_LAYERS)) if placement else []

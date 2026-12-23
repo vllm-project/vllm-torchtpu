@@ -328,7 +328,6 @@ def test_a_table_for_another_mesh_is_refused(placement_file):
 @pytest.mark.parametrize(
     "change, reason",
     [
-        (lambda r: setattr(r, "gate", None), "outside the MoE layer"),
         (
             lambda r: setattr(r.routed_experts, "use_grouped_topk", True)
             or setattr(r.routed_experts, "num_expert_group", 4),
@@ -402,6 +401,42 @@ def test_permute_routers_renumbers_gate_rows_and_score_bias(placement_file, bias
     if bias:
         torch.testing.assert_close(runner.gate.bias.detach(), gate_bias[rows])
     expert_placement.check_routers_permuted()
+
+
+class _Block(torch.nn.Module):
+    """A MoE block that computes the router logits from its own gate and
+    hands them to the MoE layer, as vLLM's NemotronH does."""
+
+    def __init__(self, runner):
+        super().__init__()
+        self.gate = runner.gate
+        runner.gate = None
+        self.experts = runner
+
+
+def test_a_gate_beside_the_moe_layer_is_renumbered(placement_file):
+    runner = _Runner("model.layers.3.mixer.experts")
+    block = _Block(runner)
+    weight = block.gate.weight.detach().clone()
+    score_bias = runner.routed_experts.e_score_correction_bias.detach().clone()
+    assert expert_placement.apply(runner)
+    expert_placement.permute_routers(_model(block))
+    rows = list(ORDER)
+    torch.testing.assert_close(block.gate.weight.detach(), weight[rows])
+    torch.testing.assert_close(
+        runner.routed_experts.e_score_correction_bias.detach(), score_bias[rows]
+    )
+    expert_placement.check_routers_permuted()
+
+
+def test_a_layer_routed_from_no_gate_it_or_its_block_holds_is_refused(
+    placement_file,
+):
+    runner = _Runner("model.layers.3.ffn.experts")
+    runner.gate = None
+    assert expert_placement.apply(runner)
+    with pytest.raises(ValueError, match="from no `gate` beside it"):
+        expert_placement.permute_routers(_model(runner))
 
 
 def test_a_score_bias_that_is_the_gate_bias_is_permuted_once(placement_file):
@@ -571,6 +606,14 @@ def test_a_gate_with_tensors_the_renumbering_misses_is_refused(placement_file):
     expert_placement.apply(runner)
     with pytest.raises(ValueError, match="weight_scale"):
         expert_placement.permute_routers(model)
+
+
+def test_a_gate_buffer_indexed_by_expert_is_refused(placement_file):
+    runner = _Runner("model.layers.3.ffn.experts")
+    runner.gate.register_buffer("expert_bias", torch.zeros(8))
+    expert_placement.apply(runner)
+    with pytest.raises(ValueError, match="expert_bias"):
+        expert_placement.permute_routers(_model(runner))
 
 
 def test_a_table_is_read_once_per_process(placement_file):
