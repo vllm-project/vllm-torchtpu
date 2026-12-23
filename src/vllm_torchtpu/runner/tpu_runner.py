@@ -790,6 +790,9 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_target_bucket: int | None = None
         self._dp_step_num_chunks: int = 0
         self._dp_step_max_reqs: int = 0
+        # Warm-up only (`_dp_warmup_floor_set`): (tokens, requests) the step's
+        # DP-wide maxima are raised to, as if another rank ran a larger batch.
+        self._dp_warmup_floor: tuple[int, int] | None = None
         self._draft_proposals_needed: bool = True
         self._dp_step_has_encoder_inputs = False
         # The coordinated step counter (one per _dp_coordinated_step call,
@@ -3868,6 +3871,10 @@ class TPUModelRunner(GPUModelRunner):
             device="cpu",
         )
         t = self._dp_step_max(t, get_dp_group().cpu_group)
+        floor = getattr(self, "_dp_warmup_floor", None)
+        if floor is not None:
+            t[0] = max(int(t[0].item()), floor[0])
+            t[2] = max(int(t[2].item()), floor[1])
         self._dp_step_index += 1
         bucket = _get_padded_token_len(self.num_tokens_paddings, int(t[0].item()))
         if controller is not None:
@@ -7181,6 +7188,20 @@ class TPUModelRunner(GPUModelRunner):
                             short=True,
                             mixed=True,
                         )
+                if self._dp_lockstep_enabled():
+                    floors = self._spec_warmup_lockstep_floors()
+                    logger.info(
+                        "spec-decode warmup: %d lockstep floors "
+                        "(requests, DP tokens, DP requests) %s",
+                        len(floors),
+                        floors,
+                    )
+                    for R, dp_tokens, dp_reqs in floors:
+                        with self._dp_warmup_floor_set(dp_tokens, dp_reqs):
+                            for greedy, top_p in _SPEC_WARMUP_SAMPLING:
+                                self._warmup_spec_batch(
+                                    R, P_small, greedy=greedy, top_p=top_p, short=True
+                                )
             elif self.scheduler_config.max_num_seqs > 1:
                 P_small = int(self.num_tokens_paddings[0])
                 for R in self.num_reqs_paddings:
@@ -7235,6 +7256,44 @@ class TPUModelRunner(GPUModelRunner):
                 seen.update(new)
                 grid.append(R)
         return grid
+
+    def _spec_warmup_lockstep_floors(self) -> list[tuple[int, int, int]]:
+        """Lockstep steps the bucket grid never runs: a rank whose request
+        bucket is below the step's DP-wide one.
+
+        Under EP-DP lockstep a rank pads its requests to its own bucket but
+        its tokens and its draft rows to the step's DP-wide maxima, so its
+        programs are keyed on (own request bucket, DP token bucket, DP
+        request bucket). The grid runs the same batch on every rank, only
+        the keys where the two request buckets agree. Returns (requests,
+        DP tokens, DP requests) per key to add: the rank decodes as many
+        requests as its bucket holds, under every DP request bucket above
+        it and every token bucket such a step reaches, from one token per
+        request (first steps) up to the step budget. A bucket too small for
+        the rank's own verify windows is left out: the rank could only land
+        there with first steps of its own.
+        """
+        assert self.speculative_config is not None
+        verify = 1 + self.speculative_config.num_speculative_tokens
+        pads = [int(b) for b in self.num_tokens_paddings]
+        req_pads = [int(r) for r in self.num_reqs_paddings if r <= self.max_num_reqs]
+        floors = []
+        for below, dp_reqs in zip(req_pads, req_pads[1:]):
+            first = _get_padded_token_len(pads, min(below + 1, pads[-1]))
+            for own in req_pads[: req_pads.index(dp_reqs)]:
+                lowest = max(first, own * verify)
+                floors += [(own, b, dp_reqs) for b in pads if b >= lowest]
+        return floors
+
+    @contextlib.contextmanager
+    def _dp_warmup_floor_set(self, num_tokens: int, num_reqs: int):
+        """Run warm-up steps as if another rank ran a larger batch: the
+        step's DP-wide token and request maxima are at least these."""
+        self._dp_warmup_floor = (num_tokens, num_reqs)
+        try:
+            yield
+        finally:
+            self._dp_warmup_floor = None
 
     def _warmup_spec_batch(
         self,
