@@ -14,7 +14,7 @@ Generated from `tests/roofline/fixtures/manifest.json` and `tests/roofline/golde
 | `qwen3_5_397b_nvfp4.json` | `nvidia/Qwen3.5-397B-A17B-NVFP4` | 60 | 4096 | 32/2 | 512/10 | 248320 |
 | `qwen3_8_flash_next_fp8.json` | `Qwen/Qwen3.8-Flash-Next-FP8` | 48 | 2560 | 24/2 | 512/10 | 248320 |
 
-## Representative Scenario Summary (`chat-8k1k`, mixed)
+## Representative Scenario Summary (`chat-8k1k`, mixed, `--concurrency 1,16,64`)
 
 TPU serving cache policy: `--kv-dtype fp8` for all checkpoints and `--state-dtype bf16` for hybrid linear-attention models.
 
