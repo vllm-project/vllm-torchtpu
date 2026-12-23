@@ -3725,7 +3725,10 @@ class TPURaidenConnectorWorker:
         parallelism: int,
         pipeline: bool,
     ) -> _Stage3LoweredSend:
-        """Lowers this PCP/TP/pipeline rank's FA and optional GDN state spans."""
+        """Lowers this PCP/TP/pipeline rank's FA spans.
+
+        GDN state spans are deferred via ``state_lowering``.
+        """
         # A pipeline stage holds every token of its own layers: its byte
         # spans are lowered over the stage's PCP ranks alone (one contiguous
         # owner without PCP), and the layer subset is expressed through
