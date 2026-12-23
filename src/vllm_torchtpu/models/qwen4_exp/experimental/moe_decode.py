@@ -70,6 +70,9 @@ the kernel reads rows from that count on as zero hidden states with zero route
 weights, and above the token cap the GMM path masks them in XLA first. In the
 ALL sequence layout (DP 1, PCP 1) the count equals the decoder layer's
 ``query_start_loc[-1]``, so the output is bitwise the masked layer's.
+The mask needs the padding state at arming time; `Qwen4ExpAdapter.bind_model`
+arms the target model before `TPUModelRunner.load_model` creates it, so the
+mask is declined there, as in the served reference.
 
 Every rank must arm the same layers: the kernel's collectives start at entry,
 and a rank serving a layer with the GMM path leaves its peers waiting. Arming
