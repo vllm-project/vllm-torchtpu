@@ -396,50 +396,75 @@ def find_eval_results_jsons(results_dir: Path) -> list[Path]:
     return list(results_dir.rglob("results_*.json"))
 
 
-def load_eval_results(results_dir: Path) -> dict[str, dict]:
+def _load_raw_eval_results(results_dir: Path) -> dict[str, dict]:
+    """Read and merge raw `results` mappings from `results_*.json` oldest-first."""
     jsons = find_eval_results_jsons(results_dir)
     if not jsons:
         return {}
     # One results file per lm-eval task; oldest first so a re-run wins.
-    data: dict = {"results": {}}
+    raw_results: dict[str, dict] = {}
     for path in sorted(jsons, key=lambda p: p.stat().st_mtime):
         try:
             with path.open() as fh:
-                data["results"].update(json.load(fh).get("results") or {})
+                loaded = json.load(fh).get("results") or {}
+                if isinstance(loaded, dict):
+                    raw_results.update(loaded)
         except (OSError, json.JSONDecodeError) as e:
             print(f"Warning: failed to parse {path}: {e}", file=sys.stderr)
+    return raw_results
 
+
+def _filter_eval_results(raw_results: dict[str, dict]) -> dict[str, dict]:
+    """Extract finite numeric accuracy and stderr values, skipping booleans."""
     out: dict[str, dict] = {}
-    for task, metrics in (data.get("results") or {}).items():
+    for task, metrics in raw_results.items():
         if not isinstance(metrics, dict):
             continue
         slot = {}
         for k in ACC_KEYS:
-            raw_val = metrics.get(k)
-            val = baseline_policy.finite_number(raw_val)
+            val = baseline_policy.finite_number(metrics.get(k))
             if val is None:
-                if isinstance(raw_val, float) and not math.isfinite(raw_val):
-                    raise ValueError(
-                        f"non-finite accuracy metric: {task} {k} is not finite"
-                    )
                 continue
             slot[k] = val
             # Only pair a stderr with an accuracy value we actually recorded;
             # an orphan stderr would otherwise make the task look present but
             # metric-less, turning a missing-result FAIL into a silent SKIP.
             err_k = stderr_key(k)
-            raw_err = metrics.get(err_k)
-            err_val = baseline_policy.finite_number(raw_err)
-            if err_val is None:
-                if isinstance(raw_err, float) and not math.isfinite(raw_err):
-                    raise ValueError(
-                        f"non-finite accuracy stderr: {task} {err_k} is not finite"
-                    )
-            else:
+            err_val = baseline_policy.finite_number(metrics.get(err_k))
+            if err_val is not None:
                 slot[err_k] = err_val
         if slot:
             out[task] = slot
     return out
+
+
+def load_eval_results(results_dir: Path) -> dict[str, dict]:
+    """Read lm-eval results_*.json and map each task to its accuracy/stderr."""
+    return _filter_eval_results(_load_raw_eval_results(results_dir))
+
+
+def _validate_gated_eval_results_finite(
+    raw_results: dict[str, dict], baseline: dict[str, dict]
+) -> None:
+    """Reject non-finite raw accuracy or stderr floats on gated baseline tasks."""
+    for task in sorted(baseline):
+        b = primary_metric(baseline[task])
+        if b is None:
+            continue
+        metrics = raw_results.get(task)
+        if not isinstance(metrics, dict):
+            continue
+        raw_val = metrics.get(b.name)
+        if isinstance(raw_val, float) and not math.isfinite(raw_val):
+            raise ValueError(
+                f"non-finite accuracy metric: {task} {b.name} is not finite"
+            )
+        err_k = stderr_key(b.name)
+        raw_err = metrics.get(err_k)
+        if isinstance(raw_err, float) and not math.isfinite(raw_err):
+            raise ValueError(
+                f"non-finite accuracy stderr: {task} {err_k} is not finite"
+            )
 
 
 class PrimaryMetric(NamedTuple):
@@ -984,6 +1009,7 @@ def evaluate_eval_manifest(
             config_json_path, label="config.json"
         )
 
+    raw_eval_results_cache: dict[str, dict] | None = None
     eval_results_cache: dict[str, dict] | None = None
     perf_results_cache: dict[str, dict] | None = None
     check_entries: list[dict[str, Any]] = []
@@ -1102,6 +1128,7 @@ def evaluate_eval_manifest(
                 label=check.golden or golden_file.name,
                 manifest=manifest,
                 load_spec=load_spec,
+                repo_root=contract.repo_root,
             )
         except validate_evals.StaleGoldenParamsError as exc:
             check_entries.append(
@@ -1131,8 +1158,10 @@ def evaluate_eval_manifest(
         baseline = baseline_policy.gated_entries(golden_data)
 
         if load_spec.kind == "accuracy":
-            if eval_results_cache is None:
-                eval_results_cache = load_eval_results(results_dir)
+            if raw_eval_results_cache is None:
+                raw_eval_results_cache = _load_raw_eval_results(results_dir)
+                eval_results_cache = _filter_eval_results(raw_eval_results_cache)
+            _validate_gated_eval_results_finite(raw_eval_results_cache, baseline)
             if not eval_results_cache:
                 check_entries.append(
                     {
