@@ -583,3 +583,53 @@ def test_midpoint_token_buckets():
         extra_bucket_sizes=[2, 4, 8] + tpu_platform._get_midpoint_token_paddings(2048),
     )
     assert paddings == [2, 4, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 1536, 2048]
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8, 32])
+@pytest.mark.parametrize("include_top1", [False, True])
+def test_gather_logprobs_distributed_parity(monkeypatch, tp_size, include_top1):
+    """Exact FP32 sampled-token (and optional top-1) logprob & rank parity."""
+    from vllm_torchtpu.runner import token_id_logprobs
+
+    gen = torch.Generator().manual_seed(99 + tp_size)
+    vocab = 500 if tp_size <= 8 else 4001  # non-multiple to exercise vocab padding
+    hidden = 16
+    num_rows = 12
+    weight = (torch.randn(vocab, hidden, generator=gen) * 0.5).to(torch.bfloat16)
+    h = torch.randn(num_rows, hidden, generator=gen).to(torch.bfloat16)
+    owners = _make_owners(
+        weight,
+        tp_size,
+        min_shard_rows=64 if tp_size == 32 else 128,
+        scale=0.9,
+        soft_cap=30.0,
+    )
+    full_logits = _full_logits(h, weight, scale=0.9, soft_cap=30.0)
+    sampled = torch.randint(0, vocab, (num_rows,), generator=gen, dtype=torch.int32)
+
+    ref = token_id_logprobs.gather_logprobs(
+        full_logits,
+        sampled,
+        max_logprobs=1 if include_top1 else 0,
+        include_topk=include_top1,
+    )
+    outs = _run_across_ranks(
+        lambda r: distributed_sampling_ops.gather_logprobs_distributed(
+            owners[r], h, sampled, include_top1=include_top1
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    for r in range(1, tp_size):
+        assert torch.equal(outs[0].logprob_token_ids, outs[r].logprob_token_ids)
+        assert torch.equal(outs[0].logprobs, outs[r].logprobs)
+        assert torch.equal(outs[0].selected_token_ranks, outs[r].selected_token_ranks)
+
+    out = outs[0]
+    expected_cols = 2 if include_top1 else 1
+    assert out.logprob_token_ids.shape == (num_rows, expected_cols)
+    assert out.logprobs.shape == (num_rows, expected_cols)
+    assert torch.equal(out.logprob_token_ids, ref.logprob_token_ids)
+    assert torch.allclose(out.logprobs, ref.logprobs, atol=1e-4, rtol=1e-4)
+    assert torch.equal(out.selected_token_ranks, ref.selected_token_ranks)
+

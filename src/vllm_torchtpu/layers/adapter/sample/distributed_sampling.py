@@ -40,6 +40,7 @@ import torch
 import torch.nn.functional as F
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.utils.math_utils import cdiv
+from vllm.v1.outputs import LogprobsTensors
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     assemble_rejection_output,
@@ -633,4 +634,81 @@ def verify_and_sample_topk_topp(
         segment_ids=segment_ids,
         group_indices=group_indices,
         max_draft_tokens=max_draft_tokens,
+    )
+
+
+def gather_logprobs_distributed(
+    owner: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    sampled_tokens: torch.Tensor,
+    *,
+    include_top1: bool = False,
+) -> LogprobsTensors:
+    """Gather exact FP32 sampled-token (and optional top-1) logprobs and ranks
+    directly from TP-sharded LM head logits without gathering full ``[N, V]``.
+
+    Matches ``token_id_logprobs.gather_logprobs`` for ``max_num_logprobs == 0``
+    (``include_top1=False``, 1 column) and ``max_num_logprobs == 1``
+    (``include_top1=True``, 2 columns).
+    """
+    num_rows = hidden_states.shape[0]
+    shard_logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
+        owner, hidden_states
+    )
+    shard_logits_f32 = shard_logits.to(torch.float32)
+    shard_vocab = shard_logits_f32.shape[-1]
+
+    token_ids = sampled_tokens.reshape(num_rows, 1).to(torch.int64)
+    vocab_start_i64 = vocab_start.to(torch.int64)
+    owns_tok = (token_ids >= vocab_start_i64) & (
+        token_ids < vocab_start_i64 + shard_vocab
+    )
+    local_idx = (token_ids - vocab_start_i64).clamp(0, shard_vocab - 1)
+    gathered_tok_logit = shard_logits_f32.gather(-1, local_idx)
+    local_tok_logit = torch.where(
+        owns_tok,
+        gathered_tok_logit,
+        torch.full_like(gathered_tok_logit, float("-inf")),
+    )
+    shard_lse = _safe_logsumexp(shard_logits_f32, dim=-1, keepdim=True)
+
+    payload = torch.cat(
+        [local_tok_logit.view(torch.int32), shard_lse.view(torch.int32)], dim=-1
+    )
+    packed = torch.cat([payload, greedy_pair], dim=-1)
+    width = packed.shape[-1]
+    gathered = tensor_model_parallel_all_gather(packed, dim=-1).reshape(
+        num_rows, tp_size, width
+    )
+    all_tok_logits = gathered[:, :, 0].view(torch.float32)
+    all_shard_lse = gathered[:, :, 1].view(torch.float32)
+    all_greedy_max = gathered[:, :, 2].view(torch.float32)
+    all_greedy_argmax = gathered[:, :, 3]
+
+    sampled_logit = all_tok_logits.amax(dim=-1, keepdim=True)
+    log_normalizers = _safe_logsumexp(all_shard_lse, dim=-1, keepdim=True)
+    token_logprobs = sampled_logit - log_normalizers
+
+    local_ranks = (shard_logits_f32 >= sampled_logit).sum(
+        dim=-1, keepdim=True, dtype=torch.int32
+    )
+    token_ranks = tensor_model_parallel_all_gather(local_ranks, dim=-1).sum(
+        dim=-1, dtype=torch.int32
+    )
+
+    if include_top1:
+        top1_shard = torch.argmax(all_greedy_max, dim=-1, keepdim=True)
+        top1_id = _select_column(all_greedy_argmax, top1_shard)
+        top1_logit = all_greedy_max.amax(dim=-1, keepdim=True)
+        top1_logprobs = top1_logit - log_normalizers
+        all_ids = torch.cat((token_ids, top1_id), dim=1)
+        all_logprobs = torch.cat((token_logprobs, top1_logprobs), dim=1)
+    else:
+        all_ids = token_ids
+        all_logprobs = token_logprobs
+
+    return LogprobsTensors(
+        logprob_token_ids=all_ids.to(torch.int32),
+        logprobs=all_logprobs,
+        selected_token_ranks=token_ranks,
     )
