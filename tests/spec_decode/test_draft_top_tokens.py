@@ -11,10 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""`tpu_draft_top_tokens`: the greedy draft's tokens from the
-vocabulary-parallel argmax match compute_logits(...).argmax(-1), on fake
-tensor-parallel shards whose all-gather is played back from every rank."""
+"""`tpu_draft_top_tokens`: fused-loop, fullgraph compile, and proposer tests."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -23,43 +22,12 @@ import torch
 from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
+from tests.runner.test_greedy_top_tokens import _HeadShard, _Owner, _shards
+from vllm_torchtpu.additional_config_flags import DRAFT_TOP_TOKENS_KEY
 from vllm_torchtpu.runner import greedy_top_tokens
+from vllm_torchtpu.spec_decode import eagle3 as e3
 from vllm_torchtpu.spec_decode import mtp_fused_loop
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
-
-
-class _HeadShard(torch.nn.Module):
-    """One rank's slice of a vocab-parallel LM head (rows [start, start+n))."""
-
-    def __init__(self, weight, start, tp_size):
-        super().__init__()
-        self.weight = weight
-        self.tp_size = tp_size
-        self.shard_indices = SimpleNamespace(
-            org_vocab_start_index=start, num_org_vocab_padding=0
-        )
-        self.quant_method = SimpleNamespace(
-            apply=lambda layer, x, bias=None: x @ layer.weight.T
-        )
-
-
-def _processor(vocab):
-    with patch.object(
-        lp_module,
-        "get_current_vllm_config",
-        return_value=SimpleNamespace(model_config=None),
-    ):
-        return LogitsProcessor(vocab)
-
-
-def _shards(weight, tp_size):
-    vocab = weight.shape[0]
-    assert vocab % tp_size == 0
-    per_rank = vocab // tp_size
-    return [
-        _HeadShard(weight[r * per_rank : (r + 1) * per_rank], r * per_rank, tp_size)
-        for r in range(tp_size)
-    ]
 
 
 class _FakeMtp(torch.nn.Module):
@@ -69,7 +37,12 @@ class _FakeMtp(torch.nn.Module):
     def __init__(self, head, vocab, mix):
         super().__init__()
         self.lm_head = head
-        self.logits_processor = _processor(vocab)
+        with patch.object(
+            lp_module,
+            "get_current_vllm_config",
+            return_value=SimpleNamespace(model_config=None),
+        ):
+            self.logits_processor = LogitsProcessor(vocab)
         self.mix = mix
 
     def forward(
@@ -126,10 +99,9 @@ def test_draft_top_token_ids_match_logits_argmax(monkeypatch, dtype, tp_size):
     shards = _shards(weight, tp_size)
 
     def run_rank(rank):
-        owner = SimpleNamespace(
-            lm_head=shards[rank], logits_processor=_processor(vocab)
+        return greedy_top_tokens.top_token_ids(
+            _Owner(shards[rank], vocab_size=vocab), hidden_states
         )
-        return greedy_top_tokens.top_token_ids(owner, hidden_states)
 
     got = _play_back(run_rank, tp_size, monkeypatch)
     want = torch.argmax(hidden_states @ weight.T, dim=-1).to(torch.int32)
@@ -137,22 +109,41 @@ def test_draft_top_token_ids_match_logits_argmax(monkeypatch, dtype, tp_size):
     assert torch.equal(got, want)
 
 
-def test_draft_top_token_ids_break_ties_on_the_lowest_id(monkeypatch):
-    # 16 ids, 2 per rank on 8 ranks. Row 0 ties ids 3 and 12 (ranks 1 and 6);
-    # row 1 ties ids 4 and 5 (rank 2); row 2 ties every id.
-    weight = torch.zeros(16, 3)
-    weight[[3, 12], 0] = 2.0
-    weight[[4, 5], 1] = 2.0
-    hidden_states = torch.tensor([[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])
-    shards = _shards(weight, 8)
+def test_top_token_ids_and_fused_loop_compile_fullgraph():
+    """`top_token_ids` and `build_mtp_fused_loop(..., top_tokens=True)` trace
+    under `torch.compile(backend='eager', fullgraph=True)` without graph breaks."""
+    gen = torch.Generator().manual_seed(11)
+    vocab, hidden, rows = 64, 16, 8
+    weight = torch.randn(vocab, hidden, generator=gen)
+    mix = torch.randn(hidden, hidden, generator=gen) / 4
+    start_hidden = torch.randn(rows, hidden, generator=gen)
+    input_ids = torch.zeros(rows, dtype=torch.int32)
+    positions = torch.arange(rows)
+    mtp = _FakeMtp(_HeadShard(weight, 0, 1, 0), vocab, mix)
 
-    def run_rank(rank):
-        owner = SimpleNamespace(lm_head=shards[rank], logits_processor=_processor(16))
-        return greedy_top_tokens.top_token_ids(owner, hidden_states)
+    compiled_top = torch.compile(
+        lambda h: greedy_top_tokens.top_token_ids(mtp, h),
+        backend="eager",
+        fullgraph=True,
+    )
+    want_ids = torch.argmax(start_hidden @ weight.T, dim=-1).to(torch.int32)
+    assert torch.equal(compiled_top(start_hidden), want_ids)
 
-    got = _play_back(run_rank, 8, monkeypatch)
-    assert got.tolist() == [3, 4, 0]
-    assert torch.equal(got, torch.argmax(hidden_states @ weight.T, -1).to(torch.int32))
+    loop = mtp_fused_loop.build_mtp_fused_loop(
+        vllm_config=None, prefix="p", mtp=mtp, num_steps=2, top_tokens=True
+    )
+    assert loop.top_tokens is True
+    compiled_loop = torch.compile(loop, backend="eager", fullgraph=True)
+    got = compiled_loop(
+        input_ids, positions, start_hidden, torch.zeros(rows, dtype=torch.int32)
+    )
+    want = mtp_fused_loop._MtpFusedLoop(
+        vllm_config=None, prefix="p", mtp=mtp, num_steps=2, top_tokens=False
+    )(input_ids, positions, start_hidden, torch.zeros(rows, dtype=torch.int32))
+    assert len(got) == len(want) == 2
+    for g, w in zip(got, want):
+        assert g.dtype == torch.int32
+        assert torch.equal(g, w)
 
 
 def test_fused_loop_top_tokens_match_compute_logits_argmax(monkeypatch):
@@ -166,7 +157,7 @@ def test_fused_loop_top_tokens_match_compute_logits_argmax(monkeypatch):
     shards = _shards(weight, tp_size)
 
     def loop(mtp, top_tokens):
-        return mtp_fused_loop._MtpFusedLoop(
+        return mtp_fused_loop.build_mtp_fused_loop(
             vllm_config=None, prefix="p", mtp=mtp, num_steps=2, top_tokens=top_tokens
         )(input_ids, positions, start_hidden, torch.zeros(rows, dtype=torch.int32))
 
@@ -174,30 +165,26 @@ def test_fused_loop_top_tokens_match_compute_logits_argmax(monkeypatch):
         return loop(_FakeMtp(shards[rank], vocab, mix), top_tokens=True)
 
     got = _play_back(run_rank, tp_size, monkeypatch)
-    want = loop(_FakeMtp(_HeadShard(weight, 0, 1), vocab, mix), top_tokens=False)
+    want = loop(_FakeMtp(_HeadShard(weight, 0, 1, 0), vocab, mix), top_tokens=False)
     assert len(got) == len(want) == 2
     for g, w in zip(got, want):
         assert g.dtype == torch.int32
         assert torch.equal(g, w)
 
 
-def _proposer(draft_model, *, enabled: bool = False):
-    from vllm_torchtpu.additional_config_flags import DRAFT_TOP_TOKENS_KEY
-
+def _proposer(draft_model, *, enabled: bool = False, dp_lockstep: bool = False):
     proposer = object.__new__(Eagle3Proposer)
     proposer.vllm_config = SimpleNamespace(
         additional_config={DRAFT_TOP_TOKENS_KEY: enabled}
     )
     proposer.draft_model = draft_model
-    proposer.runner = SimpleNamespace(_dp_lockstep_enabled=lambda: False)
+    proposer.runner = SimpleNamespace(_dp_lockstep_enabled=lambda: dp_lockstep)
     proposer._draft_head_owner = None
     return proposer
 
 
 def test_resolve_draft_head_owner():
-    from vllm_torchtpu.additional_config_flags import DRAFT_TOP_TOKENS_KEY
-
-    mtp = _FakeMtp(_HeadShard(torch.zeros(8, 2), 0, 1), 8, torch.eye(2))
+    mtp = _FakeMtp(_HeadShard(torch.zeros(8, 2), 0, 1, 0), 8, torch.eye(2))
     assert _proposer(mtp, enabled=False)._resolve_draft_head_owner() is None
     assert _proposer(mtp, enabled=True)._resolve_draft_head_owner() is mtp
 
@@ -208,6 +195,15 @@ def test_resolve_draft_head_owner():
     assert DRAFT_TOP_TOKENS_KEY in str(exc_info.value)
     assert "TPU_GREEDY_TOP_TOKENS" not in str(exc_info.value)
 
+    # DP lockstep with sharded (tp_size > 1) draft head is rejected.
+    sharded_mtp = _FakeMtp(_HeadShard(torch.zeros(4, 2), 0, 2, 0), 8, torch.eye(2))
+    with pytest.raises(NotImplementedError) as dp_exc:
+        _proposer(
+            sharded_mtp, enabled=True, dp_lockstep=True
+        )._resolve_draft_head_owner()
+    assert DRAFT_TOP_TOKENS_KEY in str(dp_exc.value)
+    assert "TPU_GREEDY_TOP_TOKENS" not in str(dp_exc.value)
+
     mtp.draft_id_to_target_id = torch.zeros(8, dtype=torch.int64)
     with pytest.raises(NotImplementedError, match="draft_id_to_target_id"):
         _proposer(mtp, enabled=True)._resolve_draft_head_owner()
@@ -216,7 +212,7 @@ def test_resolve_draft_head_owner():
 def test_draft_propose_token_uses_head_owner(monkeypatch):
     """Unwrapped `_draft_propose_token` dispatches to `top_token_ids` when
     `_draft_head_owner` is set instead of calling `draft_model.compute_logits`."""
-    mtp = _FakeMtp(_HeadShard(torch.zeros(8, 2), 0, 1), 8, torch.eye(2))
+    mtp = _FakeMtp(_HeadShard(torch.zeros(8, 2), 0, 1, 0), 8, torch.eye(2))
     proposer = _proposer(mtp, enabled=True)
     proposer._draft_head_owner = mtp
     called: list[tuple[object, torch.Tensor]] = []
@@ -238,10 +234,6 @@ def test_build_mtp_fused_loop_head_owner_branches(monkeypatch):
     """`_build_mtp_fused_loop` passes `top_tokens=True` when the head sits on
     `draft_model`, and skips building the fused loop when it sits on a
     submodule."""
-    from contextlib import nullcontext
-
-    from vllm_torchtpu.spec_decode import eagle3 as e3
-
     monkeypatch.setenv("VLLM_TPU_FUSED_DRAFT_LOOP", "1")
     monkeypatch.setattr(e3, "set_model_tag", lambda _tag: nullcontext())
     monkeypatch.setattr(
@@ -267,10 +259,10 @@ def test_build_mtp_fused_loop_head_owner_branches(monkeypatch):
         proposer._mtp_fused_loop = None
         proposer._mtp_fused_loop_warm = True
         proposer._draft_head_owner = owner
-        proposer.cross_model_kv_sharing = False
+        proposer._draft_kv_shared = False
         return proposer
 
-    draft = _FakeMtp(_HeadShard(torch.zeros(8, 2), 0, 1), 8, torch.eye(2))
+    draft = _FakeMtp(_HeadShard(torch.zeros(8, 2), 0, 1, 0), 8, torch.eye(2))
     draft._dynamic_arg_dims = {"input_ids": 0}
 
     # Submodule owner: fused loop is skipped.
