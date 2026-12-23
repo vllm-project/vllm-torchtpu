@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
     VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS: int = 0
+    VLLM_TPU_MOE_DECODE_AR_REDUCE: str = ""
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     USE_MOE_TP_DECODE_KERNEL: bool = False
@@ -120,6 +121,8 @@ if TYPE_CHECKING:
     TPU_USE_ROUTING_MOE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
+    MOE_ADAPTIVE_COMBINE_LANDED: bool = False
+    MOE_ADAPTIVE_PREFILL_RUNGS: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
     MOE_FUSED_EP_SORTED_GATHER: bool = False
@@ -259,10 +262,20 @@ if TYPE_CHECKING:
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
     VLLM_TPU_REASONING_COUNT_SKIP_TOOLS: bool = False
     VLLM_TPU_REASONING_COUNT_FAST: bool = False
+    VLLM_TPU_SEGMENT_TOKENIZE: bool = False
+    VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
+    VLLM_TPU_SEGMENT_TOKENIZE_VERIFY: bool = False
     VLLM_TPU_ENVS_FREEZE: bool = False
+    VLLM_TPU_GIL_SWITCH_INTERVAL_US: int = 0
+    VLLM_TPU_LOG_POST_WARMUP_COMPILES: bool = False
+    VLLM_TPU_KV_BUDGET_PIN_TOLERANCE: float = 0.0
     VLLM_TPU_QSA_DCP_FINE_PREFIX: bool = False
     VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL: bool = False
     VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR: bool = False
+    VLLM_TPU_KV_COORD_TAIL_SCAN: bool = False
+    VLLM_TPU_KV_COORD_GROUP_REPLAY: bool = False
+    VLLM_TPU_PAW_SKIP_FULL: bool = False
+    VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
     VLLM_TPU_GDN_WINDOW_LOG: bool = False
     VLLM_TPU_GDN_SEED_COPY_PACKED: bool = False
     VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK: int = 0
@@ -328,6 +341,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DEFER_FIN: bool = False
     VLLM_TPU_FANIN_LATE: bool = False
     VLLM_TPU_PREPROC_IN_WAIT: int = 0
+    VLLM_TPU_PROMPT_TOKEN_ARRAY: bool = False
     VLLM_TPU_NEWREQ_BLKARR: bool = False
     VLLM_TPU_NEWREQ_REFRESH_SKIP: bool = False
     VLLM_TPU_LOG_STEP_BUCKETS: int = 0
@@ -348,7 +362,10 @@ if TYPE_CHECKING:
     # Seeded sampling: seeded requests sample from their per-request generators.
     VLLM_TPU_SEEDED_SAMPLING: bool = False
     VLLM_TPU_STAGE_ENTRIES_CACHE: bool = False
+    VLLM_TPU_LAND_PACE: str = ""
+    VLLM_TPU_VERIFY_ASYNC: bool = False
     VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
+    VLLM_TPU_PD_CONSUMER_DEFER: bool = False
     VLLM_TPU_DRAFT_SEED_WARM_ALL: bool = False
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = False
     VLLM_TPU_GLUE_FOLD: bool = False
@@ -372,6 +389,21 @@ if TYPE_CHECKING:
     VLLM_TPU_AFFINITY_POOL_WIDTH: str = ""
     VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
     VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
+    VLLM_TPU_QSA_BF16_REDUCE_PRECISION: bool = False
+    VLLM_TPU_QSA_MAIN_PAD_TILE: bool = False
+    VLLM_TPU_QSA_INDEXER_BALANCED_SHARD: bool = False
+    VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX: bool = False
+    VLLM_TPU_QSA_DECODE_REQUEST_SHARD: bool = False
+    VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS: int = 0
+    VLLM_TPU_QSA_DECODE_RPA_UNION_O1S: int = 0
+    VLLM_TPU_RPA_SCHEDULE_HBM_O1S: bool = False
+    VLLM_TPU_QSA_DECODE_RPA_FETCH: str = ""
+    TPU_QWEN4_HC_DECODE_UP_T: bool = False
+    TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS: int = 0
+    VLLM_TPU_QWEN4_PP_NO_RESIDUAL: bool = False
+    VLLM_TPU_PLE_UNIFORM_COND: bool = False
+    VLLM_TPU_PLE_HOST_PREFETCH: bool = False
+    VLLM_TPU_PLE_HOST_PREFETCH_CHECK: int = 0
     VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
     VLLM_TPU_KVL_INWAIT: bool = False
     VLLM_TPU_KVL_OFFTHREAD: bool = False
@@ -1023,6 +1055,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS": env_nonnegative_int(
         "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS", 0
     ),
+    "VLLM_TPU_MOE_DECODE_AR_REDUCE": env_with_choices(
+        "VLLM_TPU_MOE_DECODE_AR_REDUCE", "", ["", "h8", "xla"]
+    ),
     # Build the MoE permutation, its inverse, and the sorted token ids from
     # one packed sort instead of three (up to 2,048 routed rows on non-ragged
     # paths). Within that cap the counting sort takes precedence unless it
@@ -1166,6 +1201,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt in to NVFP4 W4A8 in fused EP MoE v2. Requires the fused EP switch
     # above; defaults off so enabling fused EP alone preserves NVFP4 W4A16.
     "MOE_FUSED_EP_ENABLE_W4A8": env_bool("MOE_FUSED_EP_ENABLE_W4A8"),
+    # Fused EP MoE arrival combine (kernels/fused_moe/v2 combine kernel): land
+    # the whole arrival buffer in VMEM with a few contiguous DMAs and reduce
+    # from there, where it fits, instead of one DMA per arrival row.
+    # Bit-identical output. Default off.
+    "MOE_ADAPTIVE_COMBINE_LANDED": env_bool("MOE_ADAPTIVE_COMBINE_LANDED"),
+    # Adaptive fused EP MoE: emit the tail-tile height rungs on prefill-sized
+    # builds too (a routed expert spans several tiles there, but its last tile
+    # still rounds up to a full height). Default off.
+    "MOE_ADAPTIVE_PREFILL_RUNGS": env_bool("MOE_ADAPTIVE_PREFILL_RUNGS"),
     # Largest node-wide token count, out of the scheduler's cap, at or above
     # which the fused kernel is armed for the whole deployment. Decided once at
     # weight load, not per step: a per-step choice would need the token count
@@ -1908,10 +1952,40 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # engine's feed and finish only, without building its deltas
     # (core/reasoning_count_patch.py). Same count.
     "VLLM_TPU_REASONING_COUNT_FAST": env_bool("VLLM_TPU_REASONING_COUNT_FAST"),
+    # API server: tokenize a prompt by its chat-template segments with a cache
+    # of segment tokenizations (segment_tokenize.py); multi-turn prompts then
+    # re-tokenize only their new segments.
+    "VLLM_TPU_SEGMENT_TOKENIZE": env_bool("VLLM_TPU_SEGMENT_TOKENIZE"),
+    # Token budget of that cache (~12 B/token: id pointers plus piece text).
+    "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS": env_int(
+        "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS", 33554432
+    ),
+    # Shadow-check segment tokenization against the full path on every
+    # request (logs mismatches, serves the full result).
+    "VLLM_TPU_SEGMENT_TOKENIZE_VERIFY": env_bool("VLLM_TPU_SEGMENT_TOKENIZE_VERIFY"),
     # After warmup, the first read of each variable in a worker stores its value
     # as a module attribute, so later reads skip the lazy parse
     # (freeze_reads). Default off.
     "VLLM_TPU_ENVS_FREEZE": env_bool("VLLM_TPU_ENVS_FREEZE"),
+    # sys.setswitchinterval in every vLLM process, in microseconds (0: keep
+    # Python's 5000). A shorter interval lets a thread waiting for the GIL
+    # (the step thread behind a host-side helper) take it sooner.
+    "VLLM_TPU_GIL_SWITCH_INTERVAL_US": env_nonnegative_int(
+        "VLLM_TPU_GIL_SWITCH_INTERVAL_US", 0
+    ),
+    # Log one WARNING per torch.compile compile after warmup (runner/compile_watch.py).
+    "VLLM_TPU_LOG_POST_WARMUP_COMPILES": env_bool(
+        "VLLM_TPU_LOG_POST_WARMUP_COMPILES", default=False
+    ),
+    # Reuse the KV byte budget an earlier start with the same compile hash
+    # recorded (under VLLM_CACHE_ROOT) when it fits and is within this
+    # fraction of the measured budget, so the KV block count, and with it the
+    # backbone compile hash, is stable across restarts and a restored compile
+    # cache is actually read. 0 disables. Unset: the additional_config
+    # tpu_kv_budget_pin_tolerance value, default 0 (worker/kv_budget_pin.py).
+    "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE": env_float(
+        "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", 0.0
+    ),
     # With blocks split over ranks inside the model (Qwen3.8's main-KV DCP):
     # prefix-cache hits at the hash unit (B) instead of the D*B scheduler block,
     # with copy-on-write of a partially hit block
@@ -1928,6 +2002,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR": env_bool(
         "VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR"
     ),
+    # Scheduler: count a Mamba prefix hit's evictable blocks from its tail
+    # (the hit is [null] * k + [state]) instead of scanning every entry
+    # (core/kv_coord_replay.py). Exact. Host-only.
+    "VLLM_TPU_KV_COORD_TAIL_SCAN": env_bool(
+        "VLLM_TPU_KV_COORD_TAIL_SCAN", default=False
+    ),
+    # Scheduler: in the hybrid KV cache coordinator, run one Mamba "align"
+    # group of each same-spec set first and skip the others for a request
+    # when that call changed nothing and their per-request state is verified
+    # identical (core/kv_coord_replay.py). Exact. Host-only.
+    "VLLM_TPU_KV_COORD_GROUP_REPLAY": env_bool(
+        "VLLM_TPU_KV_COORD_GROUP_REPLAY", default=False
+    ),
+    # PrefixAwareScheduler: skip the warmth scoring (one prefix-cache lookup
+    # per waiting request, every step) when no seat is free and the whole
+    # queue fits the window; the admission order is unchanged.
+    "VLLM_TPU_PAW_SKIP_FULL": env_bool("VLLM_TPU_PAW_SKIP_FULL"),
+    # Every TorchTPU-compiled graph calls its split GraphModule and compiled
+    # pieces' forward directly when no nn.Module hook could run
+    # (compilation/split_direct_call.py).
+    "VLLM_TPU_SPLIT_DIRECT_CALL": env_bool("VLLM_TPU_SPLIT_DIRECT_CALL"),
     # Pooled GDN with MTP: keep the state after verify window position 0 in
     # checkpoint block 0 and log draft positions 1..K in that block's spare
     # rows; the runner copies checkpoint 0 and migrates the read offset on
@@ -2197,6 +2292,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Max defer budget (ms) to gate EngineCore.preprocess_add_request block
     # hashing into the engine core's token waits (0 disables).
     "VLLM_TPU_PREPROC_IN_WAIT": env_nonnegative_int("VLLM_TPU_PREPROC_IN_WAIT", 0),
+    # Engine core: a new request's prompt reaches the workers as an int32
+    # array instead of a list (core/prompt_token_array.py). Host-only.
+    "VLLM_TPU_PROMPT_TOKEN_ARRAY": env_bool(
+        "VLLM_TPU_PROMPT_TOKEN_ARRAY", default=False
+    ),
     # Ship NewRequestData.block_ids across pickle as a single int32 buffer.
     "VLLM_TPU_NEWREQ_BLKARR": env_bool("VLLM_TPU_NEWREQ_BLKARR", default=False),
     # Skip the unread sampling-metadata rebuild in the TPU runner's
@@ -2278,11 +2378,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_STAGE_ENTRIES_CACHE": env_bool(
         "VLLM_TPU_STAGE_ENTRIES_CACHE", default=False
     ),
+    # q38 SVGAP-3 LAND-PACE (models/qwen4_exp/experimental/land_pace.py), engine
+    # core of a staged PD consumer with QWEN4_EXP_PD_LANDX_DEFER_REPACK:
+    # "<budget_tokens>[:<max_hold_steps>]". Empty / unset / "0" is off.
+    "VLLM_TPU_LAND_PACE": env_str("VLLM_TPU_LAND_PACE", ""),
+    # q38 SVGAP-3 VERIFY-ASYNC (models/qwen4_exp/experimental/verify_async.py):
+    # staged decode landing verify (QWEN4_EXP_PD_VERIFY_SPLIT_KEYS) copies its
+    # read-back outputs to host non-blocking and compares/logs on a verify thread.
+    "VLLM_TPU_VERIFY_ASYNC": env_bool("VLLM_TPU_VERIFY_ASYNC", default=False),
     # Async scheduling: wait for the previous step's sampled-token copy after
     # launching this step's draft rather than before it (sample_tokens).
     "VLLM_TPU_DEFER_PREV_RESULTS_WAIT": env_bool(
         "VLLM_TPU_DEFER_PREV_RESULTS_WAIT", default=False
     ),
+    # Qwen38Runner on a pure KV consumer whose Raiden PD connector has no save
+    # path (kv_role kv_consumer; TPURaidenConnector's no-op wait_for_save and
+    # save_kv_layer): wait for the previous step's sampled tokens after the
+    # draft launch, as without a KV connector, instead of before it. A
+    # producer, kv_both or a connector with a save path keeps the early wait
+    # (logged once). Host order only: the same programs with the same inputs.
+    "VLLM_TPU_PD_CONSUMER_DEFER": env_bool("VLLM_TPU_PD_CONSUMER_DEFER", default=False),
     # Qwen3.8 MTP warm-up (experimental spec_decode/eagle3.py
     # _precompile_draft_seed): a prefill-only drafter also warms the draft seed
     # program at every request count 1..max_num_reqs, the index lengths its
@@ -2363,6 +2478,70 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Async substitution: pad next_tokens to a precompiled source length.
     "VLLM_TPU_WARMED_SUBSTITUTE_SOURCE": env_bool(
         "VLLM_TPU_WARMED_SUBSTITUTE_SOURCE", default=False
+    ),
+    # Request-sharded decode indexer selection under main-KV DCP (O1s).
+    # Qwen4-exp QSA: round to BF16 with lax.reduce_precision instead of the
+    # integer bit trick so XLA fuses the rounding into neighbouring ops.
+    "VLLM_TPU_QSA_BF16_REDUCE_PRECISION": env_bool(
+        "VLLM_TPU_QSA_BF16_REDUCE_PRECISION", default=False
+    ),
+    # Pad whole-row main KV writes to 128-row tiles (padded rows invalid, page
+    # len(pool)) so non-multiple-of-128 writes (e.g., MTP draft 32/96 rows)
+    # take the tiled writer kernels instead of the XLA scatter fallback.
+    "VLLM_TPU_QSA_MAIN_PAD_TILE": env_bool("VLLM_TPU_QSA_MAIN_PAD_TILE", default=False),
+    # With VLLM_TPU_QSA_INDEXER_TOKEN_SHARD (main-KV layouts, shards wider than
+    # request slots): balance shards across TP ranks by round-robining short
+    # verify requests from longest context (bitwise exact, default off).
+    "VLLM_TPU_QSA_INDEXER_BALANCED_SHARD": env_bool(
+        "VLLM_TPU_QSA_INDEXER_BALANCED_SHARD", default=False
+    ),
+    # QSA prefill: inside run_aligned, dispatch active prefix tiers
+    # (0, T//4, T//2, T) guarded by starts[-1] without changing the cache
+    # (bit-identical, default off).
+    "VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX": env_bool(
+        "VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_REQUEST_SHARD": env_bool(
+        "VLLM_TPU_QSA_DECODE_REQUEST_SHARD", default=False
+    ),
+    # Minimum token rows for O1s request-sharded decode selection (0 = no gate).
+    "VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS", 0
+    ),
+    # Union KV tile in tokens for O1s target decode RPA (0 = off).
+    "VLLM_TPU_QSA_DECODE_RPA_UNION_O1S": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_UNION_O1S", 0
+    ),
+    # Type RPA schedule arrays as HBM on the O1s target attend path.
+    "VLLM_TPU_RPA_SCHEDULE_HBM_O1S": env_bool(
+        "VLLM_TPU_RPA_SCHEDULE_HBM_O1S", default=False
+    ),
+    # Batched RPA KV fetch mode with compact schedule ("" default, "fast").
+    "VLLM_TPU_QSA_DECODE_RPA_FETCH": env_str("VLLM_TPU_QSA_DECODE_RPA_FETCH", ""),
+    # Transposed up-weight operand in fused HC decode kernel.
+    "TPU_QWEN4_HC_DECODE_UP_T": env_bool("TPU_QWEN4_HC_DECODE_UP_T", default=False),
+    # Minimum token rows to engage HC wide decode kernel (0 = default MIN_TOKENS).
+    "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS": env_nonnegative_int(
+        "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS", 0
+    ),
+    # qwen4_exp pipeline stages before the last return their hidden states
+    # without a residual: the forward writes no [T, hc * hidden] zero residual
+    # (zeros_like), and the hand-off (pp_ring / pp_wave end_forward) sends the
+    # hidden states as they are instead of adding that zero residual. Default off.
+    "VLLM_TPU_QWEN4_PP_NO_RESIDUAL": env_bool(
+        "VLLM_TPU_QWEN4_PP_NO_RESIDUAL", default=False
+    ),
+    # Device-side jax.lax.cond branch to uniform_window_conv in pooled PLE.
+    "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND", default=False),
+    # Host PLE on the first pipeline stage: a step whose inputs are host tokens
+    # hashes its n-gram ids on the host, gathers and uploads the rows before
+    # the forward is dispatched, and the PLE layer takes them without the ids
+    # copy (models/qwen4_exp/experimental/runner/ple_prefetch.py). Host-only.
+    "VLLM_TPU_PLE_HOST_PREFETCH": env_bool("VLLM_TPU_PLE_HOST_PREFETCH", default=False),
+    # Compare the first N prefetched id tensors with the device's ids; a
+    # mismatch turns the prefetch off.
+    "VLLM_TPU_PLE_HOST_PREFETCH_CHECK": env_nonnegative_int(
+        "VLLM_TPU_PLE_HOST_PREFETCH_CHECK", 0
     ),
     # Let only one thread synchronize a sampled-token copy at a time (the
     # async-output thread and the deferred previous-results wait share one).

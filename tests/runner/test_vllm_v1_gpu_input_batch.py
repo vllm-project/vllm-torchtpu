@@ -65,7 +65,12 @@ def make_tensor_with_pad(
     return tensor
 
 
-def _compare_objs(obj1, obj2, skip: Sequence = ("logitsprocs", "batch_update_builder")):
+def _compare_objs(
+    obj1,
+    obj2,
+    # BlockTable.version counts writes; it is not state.
+    skip: Sequence = ("logitsprocs", "batch_update_builder", "version"),
+):
     attrs = inspect.getmembers(obj1, lambda a: not (inspect.isroutine(a)))
     attr_names = set(
         [a[0] for a in attrs if not (a[0].startswith("__") and a[0].endswith("__"))]

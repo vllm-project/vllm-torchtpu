@@ -122,6 +122,12 @@ class SrptPrefillScheduler(AsyncScheduler):
         )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        # Run waiting-prefix pinning before hold selection so _kv_fits_hold
+        # sees the post-pin free block count.
+        from vllm_torchtpu.core import pin_waiting_prefix
+
+        pin_waiting_prefix.maybe_run_before_schedule(self)
+
         # The cap only protects decodes: it applies while this rank decodes in
         # this step or another rank decoded in the last reported step.
         self._attn_cap_on = bool(self.attn_work_cap) and (
