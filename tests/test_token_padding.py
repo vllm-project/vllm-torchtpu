@@ -642,6 +642,9 @@ def test_suspend_padding_mask_restores_nested_and_on_exception():
             ):
                 assert token_padding.is_padding_mask_suspended()
                 assert token_padding._padding_state is None
+                with token_padding.suspend_padding_mask():
+                    assert token_padding.is_padding_mask_suspended()
+                assert token_padding.is_padding_mask_suspended()
                 raise RuntimeError("boom")
             assert not token_padding.is_padding_mask_suspended()
             assert token_padding._padding_state is nested
@@ -673,6 +676,7 @@ def test_suspend_padding_mask_under_torch_compile_fullgraph():
         )
         assert draft_w.sum(dim=1).tolist() == [2.0, 2.0, 2.0, 2.0]
         assert target_w.sum(dim=1).tolist() == [2.0, 2.0, 0.0, 0.0]
+        assert not token_padding.is_padding_mask_suspended()
         assert token_padding._padding_state is state
     finally:
         torch._dynamo.reset()
