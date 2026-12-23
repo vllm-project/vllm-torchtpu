@@ -5683,19 +5683,15 @@ class TPUModelRunner(GPUModelRunner):
     def _get_sampling_generator(self) -> torch.Generator:
         """Return the dedicated non-greedy sampling generator, seeded once.
 
-        Initialized eagerly in ``load_model`` (with a lazy fallback for unit
-        tests) from ``model_config.seed`` -- the same value on every worker --
-        then advanced naturally by the draws (never reseeded per step). A
-        replica's TP ranks run in lockstep (same ``SchedulerOutput`` -> same
-        bucketed draw shapes each step), so with the same seed they stay at the
-        same offset in the stream and sample identical tokens -- the property
-        spec decode needs to keep the TP ranks from diverging. (DP replicas
-        share the same base sequence but draw at their own pace on independent
-        request streams, so they decorrelate, which is fine.)
-        """
+        TP ranks in one replica share a seed; distinct DP replicas do not."""
         if self._sampling_generator is None:
+            seed = int(self.model_config.seed or 0)
+            data_parallel_index = self.parallel_config.data_parallel_index
+            if data_parallel_index:
+                seed_sequence = np.random.SeedSequence((seed, data_parallel_index))
+                seed = int(seed_sequence.generate_state(1)[0])
             gen = torch.Generator(device=self.device)
-            gen.manual_seed(int(self.model_config.seed or 0))
+            gen.manual_seed(seed)
             self._sampling_generator = gen
         return self._sampling_generator
 
