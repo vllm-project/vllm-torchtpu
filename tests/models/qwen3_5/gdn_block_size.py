@@ -43,11 +43,13 @@ def platform_block_size(
     kv_cache_dtype: str = "fp8",
     num_speculative_tokens: int = 1,
     kv_cache_layout: str = "LBNHC",
+    kernel_page_tokens: int | None = None,
 ) -> int:
     """The block size of a leg without PCP; ``ssm_dtype`` is the SSM cache
     dtype after vLLM's Qwen3.5 config step ("float32", the checkpoint's, unless
     --mamba-ssm-cache-dtype sets another). ``kv_cache_layout`` is the resolved
-    KV cache layout: "LBNHC" by default, "LBHNC" under VLLM_KV_CACHE_LAYOUT=HND."""
+    KV cache layout: "LBNHC" by default, "LBHNC" under VLLM_KV_CACHE_LAYOUT=HND.
+    ``kernel_page_tokens`` is the leg's tpu_kv_transfer page (None: unset)."""
     import torch
     from vllm.config import CacheConfig, ModelConfig, VllmConfig
     from vllm.model_executor.models import ModelRegistry
@@ -83,6 +85,13 @@ def platform_block_size(
     parallel.decode_context_parallel_size = 1
     parallel.pipeline_parallel_size = max(1, 8 // tp)
     cfg.scheduler_config = SimpleNamespace(max_num_seqs=32)
+    # The leg's tpu_kv_transfer section, which attention.kv_transfer_kernel_page
+    # reads; the leg has a KV transfer config (a mock attribute).
+    cfg.additional_config = (
+        {}
+        if kernel_page_tokens is None
+        else {"tpu_kv_transfer": {"kernel_page_tokens": kernel_page_tokens}}
+    )
     cfg.speculative_config = SimpleNamespace(
         num_speculative_tokens=num_speculative_tokens
     )
