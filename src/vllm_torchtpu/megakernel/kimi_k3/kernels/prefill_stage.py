@@ -1050,6 +1050,14 @@ def _whole_k_dot(x, w):
     return product
 
 
+def _scaled_query(query_latent, w):
+    """``(k._dot(query_latent, w) * k.SCALE_LOG2).astype(bfloat16)`` (the sparse rows' queries) in the whole-K
+    dot form, scaled and rounded in the kernel so the F32 product never reaches HBM."""
+    form = xla_forms.Product(query_latent.shape[1], scale=k.SCALE_LOG2)
+    ((query, _),) = xla_forms.dots(query_latent, [w[None]], 0, [form])
+    return query
+
+
 def _index_query_products(query_latent, x, w, families, slot, head_weights):
     """``dsa_prefill.index_query``'s ``products``: the index query projection's in its dot form (XLA's
     without ``"index_query"``) and the head weight projection's ``head_weights`` (XLA's if None); None if
@@ -1234,7 +1242,10 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 return table, (plan["need"], plan["prefix"]), jnp.sum(plan["recv_plan"])
 
             def sparse_rows(_, exchange=False):
-                own = (up_dot(query_latent, projections.query_up_projection) * k.SCALE_LOG2).astype(jnp.bfloat16)
+                if up_dot is _whole_k_dot:
+                    own = _scaled_query(query_latent, projections.query_up_projection)
+                else:
+                    own = (k._dot(query_latent, projections.query_up_projection) * k.SCALE_LOG2).astype(jnp.bfloat16)
                 spans = mla_sparse_prefill.row_spans(desc5, length, positions, count=segments)
                 prefix = used = ready = None
                 if exchange:

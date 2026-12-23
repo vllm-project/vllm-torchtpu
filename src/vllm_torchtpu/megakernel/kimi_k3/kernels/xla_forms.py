@@ -73,13 +73,15 @@ class Product:
     (``"rounded"``), in column windows of ``sum_window`` (a fused reduction's
     output window). ``split``: in the output tiles ``split_tiles`` names, each
     ``(first column, end column, first row)`` (to the last row), a window is
-    also popped after its first ``split`` K."""
+    also popped after its first ``split`` K. ``scale``: the product is
+    written times ``scale``, rounded to BF16, instead."""
 
     window: int
     sums: str | None = None
     sum_window: int = 0
     split: int = 0
     split_tiles: tuple[tuple[int, int, int], ...] = ()
+    scale: float | None = None
 
     def splits(self, column, rows):
         """Whether the tile at ``column`` of rows ``rows`` (``(start, end)``) pops its windows at ``split``."""
@@ -98,7 +100,7 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
     count = len(products)
     weights, outs = refs[:count], refs[count:2 * count]
     sum_refs = refs[2 * count:2 * count + sum(p.sums is not None for p in products)]
-    x_vmem, wbuf, total, partial, xsem, wsem, osem = refs[2 * count + len(sum_refs):]
+    x_vmem, wbuf, total, rounded, partial, xsem, wsem, osem = refs[2 * count + len(sum_refs):]
     layer = table[0]
     first_row = pl.program_id(0) * ROWS
     x_windows = k_windows(depth, products[0].window)
@@ -131,7 +133,8 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
     def out_copy(g):
         p = steps[g][0]
         c0, width = cols(g)
-        return pltpu.make_async_copy(total.at[g % 2, :, pl.ds(0, width)],
+        source = total if products[p].scale is None else rounded
+        return pltpu.make_async_copy(source.at[g % 2, :, pl.ds(0, width)],
                                      outs[p].at[pl.ds(first_row, ROWS), pl.ds(c0, width)], osem.at[g % 2])
 
     pieces = _accumulator_rows(products)
@@ -189,6 +192,8 @@ def _dots_kernel(table, x_hbm, *refs, products, widths, depth):
                 for m in range(MXUS):
                     for a in range(len(pieces[m])):
                         pop(slot, m, a)
+            if products[p].scale is not None:
+                rounded[slot] = (total[slot] * products[p].scale).astype(rounded.dtype)
             out_copy(g).start()
             if p in sum_of:
                 _step_sums(products[p], total, slot, cols(g), partial, sum_of[p], widths[p])
@@ -261,7 +266,8 @@ def dots(x, weights, layer, products):
     windows = max(len(k_windows(depth, p.window)) for p in products)
     out = pl.pallas_call(
         lambda *refs: _dots_kernel(*refs, products=tuple(products), widths=tuple(widths), depth=depth),
-        out_shape=[jax.ShapeDtypeStruct((rows, width), jnp.float32) for width in widths]
+        out_shape=[jax.ShapeDtypeStruct((rows, width), jnp.float32 if p.scale is None else jnp.bfloat16)
+                   for p, width in zip(products, widths, strict=True)]
         + [jax.ShapeDtypeStruct((1, rows), jnp.float32) for _ in summed],
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
@@ -272,6 +278,7 @@ def dots(x, weights, layer, products):
                 pltpu.VMEM((ROWS, depth), jnp.bfloat16),
                 pltpu.VMEM((2, depth, COLUMNS), jnp.bfloat16),
                 pltpu.VMEM((2, ROWS, COLUMNS), jnp.float32),
+                pltpu.VMEM((2, ROWS, COLUMNS), jnp.bfloat16),
                 pltpu.VMEM((ROWS, LANES), jnp.float32),
                 pltpu.SemaphoreType.DMA((len(k_windows(depth, products[0].window)),)),
                 pltpu.SemaphoreType.DMA((2, windows)),

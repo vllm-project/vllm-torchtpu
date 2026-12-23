@@ -152,3 +152,18 @@ def test_dots_take_rows_in_blocks(emulated_mxu):
         ((got, _),) = xf.dots(jnp.asarray(x), [jnp.asarray(w)], 0, [xf.Product(depth)])
     want = x.astype(np.float32) @ w[0].astype(np.float32)
     np.testing.assert_array_equal(np.asarray(got), want)
+
+
+def test_scaled_products_round_in_the_kernel(emulated_mxu):
+    rng = np.random.default_rng(9)
+    depth, width, scale = 512, 256, 0.18033688
+    x = rng.standard_normal((xf.ROWS, depth)).astype(ml_dtypes.bfloat16)
+    w = rng.standard_normal((1, depth, width)).astype(ml_dtypes.bfloat16)
+    with pltpu.force_tpu_interpret_mode():
+        ((plain, _), (scaled, _)) = xf.dots(
+            jnp.asarray(x), [jnp.asarray(w)] * 2, 0,
+            [xf.Product(depth), xf.Product(depth, scale=scale)],
+        )
+    assert scaled.dtype == jnp.bfloat16
+    want = (plain * np.float32(scale)).astype(jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(scaled), np.asarray(want))
