@@ -681,7 +681,7 @@ def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, seg
     def selected(_):
         words = dsa_prefill_select.select_words(
             q, weights, window_keys, index_pages, order, desc, length, positions, count=segments,
-            capacity=capacity, topk=topk, words_int32=own_rows)
+            capacity=capacity, topk=topk, run=stripe, words_int32=own_rows)
         if own_rows:
             return words
         return dsa_prefill_select.gather_words(words, desc, count=segments, capacity=capacity, tokens=seq_len,

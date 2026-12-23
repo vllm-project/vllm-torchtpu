@@ -6382,7 +6382,8 @@ def make_mla_attention_layer_sp_ring(mesh, *, seq_len, segments, prefix_capacity
         def selected(_):
             words = dsa_prefill_select.select_words(
                 q, weights, window_keys, index_pages.reshape(-1, rows_per_page, 128), order, desc, length,
-                positions, count=segments, capacity=prefix_capacity, topk=topk, words_int32=own_rows)
+                positions, count=segments, capacity=prefix_capacity, topk=topk, run=min(layouts),
+                words_int32=own_rows)
             if own_rows:
                 return words
             return dsa_prefill_select.gather_words(words, desc, count=segments, capacity=prefix_capacity,

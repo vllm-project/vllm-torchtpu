@@ -57,7 +57,7 @@ from vllm_torchtpu.megakernel.kimi_k3.dsa import INDEX_DIM, INDEX_HEADS
 from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
 
 ROWS = 8  # the fewest window rows a grid step selects for: one sublane tile
-MOST_ROWS = 32  # the most window rows a grid step selects for (:func:`row_steps`)
+MOST_ROWS = 64  # the most window rows a grid step selects for (:func:`row_steps`)
 LANES = 128
 GROUP = 4096  # columns one packing product covers: 128 words
 KEPT = GROUP // LANES  # the largest keys a row keeps per lane
@@ -116,9 +116,10 @@ PIPELINE_POPS = 4096  # MXU result pops a pipelined score loop step takes, at le
 def pipeline_pages(block: int, page_tokens: int) -> int:
     """Index pages a pipelined score loop step takes at ``block`` rows a
     step (a power of two): about :data:`PIPELINE_POPS` MXU result pops, so
-    the MXU latency at each step's start is a small part of the step."""
+    the MXU latency at each step's start is a small part of the step, and
+    at least a ``GROUP`` of columns (two whole merge units)."""
     pops = block * INDEX_HEADS * page_tokens // 1024
-    return 1 << max(0, (PIPELINE_POPS // pops).bit_length() - 1)
+    return max(1 << max(0, (PIPELINE_POPS // pops).bit_length() - 1), GROUP // page_tokens)
 
 
 def pipeline_ring(block: int, page_tokens: int) -> int:
@@ -966,7 +967,7 @@ def candidate_columns(segments, length, positions, *, count: int, capacity: int,
 
 
 def select_words(queries, weights, window_keys, index_pages, order, segments, length, positions, *, count: int,
-                 capacity: int, topk: int, skip: tuple[str, ...] = (), scheduling_group_id: int | None = None,
+                 capacity: int, topk: int, run: int, skip: tuple[str, ...] = (), scheduling_group_id: int | None = None,
                  words_int32: bool = False):
     """Each of this core's window rows' top ``topk`` candidates as
     ``dsa_prefill.pack_bits`` words over ``[arena | window]`` (``[R,
@@ -982,8 +983,9 @@ def select_words(queries, weights, window_keys, index_pages, order, segments, le
     128]`` uint8 the gathered index pages and ``order`` their arena order
     (``prefill_megakernel.prefix_page_order``: arena page ``i`` is slot
     ``order[1 + i]``); ``segments`` the ``[5 * count]`` descriptor; ``length``
-    ``[1]``; ``positions`` ``[R]`` the rows' window positions (consecutive in
-    blocks of ``ROWS``). ``scheduling_group_id``: the kernel call's
+    ``[1]``; ``positions`` ``[R]`` the rows' window positions, consecutive
+    and of one sequence in each block of ``run`` (a multiple of ``ROWS``): a
+    step takes rows of one such block, their sequence from its first row. ``scheduling_group_id``: the kernel call's
     ``_scheduling_group_id`` (the call only: its operands' ops, equal between
     calls, would leave the group with gaps once XLA merges them).
 
@@ -1000,8 +1002,13 @@ def select_words(queries, weights, window_keys, index_pages, order, segments, le
         raise ValueError(f"select_words takes [R, {INDEX_HEADS}, {INDEX_DIM}] queries, R a multiple of {ROWS}")
     if capacity % GROUP or tokens % TILE or page_tokens % LANES or GROUP % page_tokens:
         raise ValueError("select_words needs a GROUP-multiple capacity, TILE-multiple windows and whole pages")
+    if run % ROWS:
+        raise ValueError(f"select_words takes positions in runs of a multiple of {ROWS}")
     operands = (queries, weights, window_keys, index_pages, order, segments, length, positions)
-    variants = row_steps(rows, capacity, tokens, page_tokens, MOST_ROWS)
+    most = MOST_ROWS
+    while run % most:
+        most //= 2
+    variants = row_steps(rows, capacity, tokens, page_tokens, most)
     calls = [functools.partial(_select_call, count=count, capacity=capacity, topk=topk, skip=tuple(skip),
                                scheduling_group_id=scheduling_group_id, block=block, score_capacity=score_capacity)
              for block, score_capacity in variants]
