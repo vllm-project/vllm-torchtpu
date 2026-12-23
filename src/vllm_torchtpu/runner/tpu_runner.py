@@ -7038,6 +7038,10 @@ class TPUModelRunner(GPUModelRunner):
             )
 
             arm_shared_experts(self.model)
+            # An MTP draft's layer takes the target's replicated-token op too.
+            draft = self._async_drafter.draft_model if self._is_async_drafter else None
+            if draft is not None and draft is not self.model:
+                arm_shared_experts(draft)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
         self._arm_staged_all_reduce()
