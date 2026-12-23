@@ -150,6 +150,14 @@ def test_flag_off_installs_nothing(monkeypatch):
     assert gc_at_waits.ENABLED is False
 
 
+def test_wrap_method_raises_on_missing_attr():
+    class _Target:
+        pass
+
+    with pytest.raises(AttributeError):
+        gc_at_waits._wrap_method(_Target, "missing", lambda orig: orig)
+
+
 def test_additional_config_flag_validation_and_hash_ignored():
     assert additional_config_flags.GC_AT_WAITS_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert additional_config_flags.gc_at_waits_enabled(None) is False
