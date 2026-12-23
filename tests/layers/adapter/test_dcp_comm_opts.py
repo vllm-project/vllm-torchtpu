@@ -469,7 +469,7 @@ def _make_forward_with_dcp_harness(
 
     if forbid_reduce_scatter:
 
-        def _reduce_scatter(_tensor, _dim):
+        def _reduce_scatter(*_args, **_kwargs):
             raise AssertionError("backbone small decode should not call reduce_scatter")
     else:
 
