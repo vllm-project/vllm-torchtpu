@@ -109,9 +109,10 @@ def test_draft_top_token_ids_match_logits_argmax(monkeypatch, dtype, tp_size):
     assert torch.equal(got, want)
 
 
-def test_top_token_ids_and_fused_loop_compile_fullgraph():
-    """`top_token_ids` and `build_mtp_fused_loop(..., top_tokens=True)` trace
-    under `torch.compile(backend='eager', fullgraph=True)` without graph breaks."""
+def test_top_token_ids_and_fused_loop_compile_fullgraph(monkeypatch):
+    """`top_token_ids` and `_MtpFusedLoop(..., top_tokens=True)` trace under
+    `torch.compile(backend='eager', fullgraph=True)` without graph breaks, and
+    `build_mtp_fused_loop(..., top_tokens=True)` forwards `top_tokens=True`."""
     gen = torch.Generator().manual_seed(11)
     vocab, hidden, rows = 64, 16, 8
     weight = torch.randn(vocab, hidden, generator=gen)
@@ -129,8 +130,18 @@ def test_top_token_ids_and_fused_loop_compile_fullgraph():
     want_ids = torch.argmax(start_hidden @ weight.T, dim=-1).to(torch.int32)
     assert torch.equal(compiled_top(start_hidden), want_ids)
 
+    monkeypatch.setattr(
+        mtp_fused_loop,
+        "support_torch_compile",
+        lambda **_kw: (lambda cls: cls),
+    )
     loop = mtp_fused_loop.build_mtp_fused_loop(
-        vllm_config=None, prefix="p", mtp=mtp, num_steps=2, top_tokens=True
+        vllm_config=None,
+        prefix="p",
+        mtp=mtp,
+        num_steps=2,
+        dynamic_arg_dims={"input_ids": 0},
+        top_tokens=True,
     )
     assert loop.top_tokens is True
     compiled_loop = torch.compile(loop, backend="eager", fullgraph=True)
@@ -157,7 +168,7 @@ def test_fused_loop_top_tokens_match_compute_logits_argmax(monkeypatch):
     shards = _shards(weight, tp_size)
 
     def loop(mtp, top_tokens):
-        return mtp_fused_loop.build_mtp_fused_loop(
+        return mtp_fused_loop._MtpFusedLoop(
             vllm_config=None, prefix="p", mtp=mtp, num_steps=2, top_tokens=top_tokens
         )(input_ids, positions, start_hidden, torch.zeros(rows, dtype=torch.int32))
 
