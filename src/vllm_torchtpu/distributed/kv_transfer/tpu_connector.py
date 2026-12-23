@@ -1837,6 +1837,8 @@ class TPURaidenConnectorScheduler:
             table = tables.get(req_id)
             if not table:
                 continue
+            if tpu_envs.VLLM_TPU_S3_REGISTER_AHEAD_CLIP:
+                table = self._stage3_computed_tables(table, computed_tokens)
             fa_block_ids = table[self._stage3_fa_group_index]
             mamba_block_ids = [
                 table[group_index] for group_index in self._stage3_mamba_group_indices
@@ -6755,6 +6757,11 @@ class TPURaidenConnectorWorker:
             # IDs exist.)
             native_done_recving = list(done_recving)
             native_failed_recving = list(failed_recving)
+            # Terminals held by an earlier poll whose source ID this rank
+            # has bound since join this poll's.
+            self._stage3_replay_early_terminals(
+                native_done_recving, native_failed_recving
+            )
             done_recving = [
                 destination_req_id
                 for req_id in native_done_recving
@@ -6771,9 +6778,8 @@ class TPURaidenConnectorWorker:
                 set(native_done_recving) | set(native_failed_recving)
             ) - self._stage3_destination_req_ids.keys()
             if unmapped_terminal_ids:
-                logger.warning(
-                    "Ignoring unmapped Stage-3 native terminal request IDs: %s",
-                    sorted(unmapped_terminal_ids),
+                self._stage3_hold_early_terminals(
+                    unmapped_terminal_ids, set(native_failed_recving)
                 )
             # An armed receiver can complete while its coordination RPC is
             # still in flight on a submit worker. Park such terminals and

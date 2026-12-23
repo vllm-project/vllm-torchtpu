@@ -261,6 +261,8 @@ class TPUWorker(WorkerBase):
         devices=None,
         ip: str = "localhost",
     ):
+        if cpu_pinning.affinity_requested():
+            cpu_pinning.affinity_at_start(rank, local_rank)
         # Arm this process's tpu_compile functions (tpu_compile options, all
         # off by default) before any compiled function can run.
         compile_options.apply(vllm_config)
@@ -682,7 +684,6 @@ class TPUWorker(WorkerBase):
         is_first_rank = pp_group.is_first_rank
         is_last_rank = pp_group.is_last_rank
 
-        # TODO: Fix device assignment
         # WorkerBase declares `nn.Module | None`; this worker always holds a
         # TPUModelRunner from here on.
         # pyrefly: ignore[bad-override-mutable-attribute]
