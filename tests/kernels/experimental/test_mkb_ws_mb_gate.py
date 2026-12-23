@@ -55,3 +55,19 @@ def test_seq_ka_gate_bf16_only_on_ka_layers(monkeypatch):
     assert g.derive[1][0].name == "gate_w_02"
     got, xs = _derived(g)
     assert np.array_equal(got.view(np.uint16), np.asarray(jnp.asarray(xs[0]).astype(jnp.bfloat16)).view(np.uint16))
+
+
+def test_r3_pre_operands(monkeypatch):
+    # WS_R3_PRE: the [L, 1, N] f32 small stacks are load-time derived operands (the mb side of
+    # TPU_MINIMAX_M3_MK_WS_R3_STACKS), same values as the in-program reshape + cast
+    monkeypatch.setattr(ws_mb, "R3_PRE", True)
+    monkeypatch.setattr(ws_mb, "KA_N", "4")
+    case = ws_mb.ws_period(8, C.served(layers=1, ctx=CTX, h=1024, is_=128), nl=8, moe="mix")
+    ops = _ops(case)
+    for fam in ws_mb.R3_FAMS:
+        g, src = ops[f"{fam}_r3"], ops[f"{fam}_stk"]
+        n = int(np.prod(src.shape[1:]))
+        assert g.shape == (8, 1, n) and g.dtype == jnp.float32 and g.stacked, fam
+    got, xs = _derived(ops["norm_w_r3"])
+    want = np.stack([np.asarray(jnp.asarray(x).reshape(1, -1).astype(jnp.float32)) for x in xs])
+    assert np.array_equal(got, want)

@@ -46,6 +46,43 @@ def ws_args(moe: str, ka: bool = False) -> tuple:
     return (WS_ARGS_EP if moe == "ep" else WS_ARGS) + (WS_ARGS_KA if ka else ())
 
 
+# TPU_MINIMAX_M3_MK_WS_R3_STACKS=1: the small stacks the program reads as [R, 1, N] f32 rows (norms, o_s, bias, s1, s2,
+# sq) are passed in that form, built once in arm_ws, instead of a per-step [R, N] {T(8,128)} -> f32 [R, 1, N]
+# {T(1,128)} relayout of each inside the op (~19 us/step at T8, 56 program layers; t8mb2 j-fe45254c).
+R3_ARGS = ("o_s", "norms", "bias", "s1", "s2", "sq")
+_R3: dict = {}  # id(served stack) -> its [R, 1, N] f32 copy
+
+
+def r3_on() -> bool:
+    return os.environ.get("TPU_MINIMAX_M3_MK_WS_R3_STACKS", "0") == "1"
+
+
+def r3_build(stacks) -> None:
+    """The [R, 1, N] f32 copies of the served small stacks (load time, in arm_ws)."""
+    for x in stacks:
+        if id(x) not in _R3:
+            _R3[id(x)] = x.reshape(x.shape[0], 1, -1).to(torch.float32).contiguous()
+
+
+def r3_sub(x):
+    """The op operand for a served small stack: its prebuilt [R, 1, N] f32 copy under R3_STACKS, else the stack."""
+    if not r3_on():
+        return x
+    y = _R3.get(id(x))
+    if y is None:
+        raise RuntimeError("MODE=ws TPU_MINIMAX_M3_MK_WS_R3_STACKS: a small stack has no [R, 1, N] copy (arm_ws)")
+    return y
+
+
+def r3_arg(x):
+    """In the op: a small stack as [R, 1, N] f32 (identity on the prebuilt copies)."""
+    if x.ndim == 3:
+        if x.dtype != F32 or x.shape[1] != 1:
+            raise ValueError(f"MODE=ws: a [R, 1, N] small stack must be f32, got {x.dtype} {x.shape}")
+        return x
+    return x.reshape(x.shape[0], 1, -1).astype(F32)
+
+
 @dataclasses.dataclass(frozen=True)
 class WsCfg:
     t: int
@@ -207,6 +244,10 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
         bad = [b for b in ka_buckets if b not in mb.ws_program_buckets()]
         if bad:
             raise RuntimeError(f"MODE=ws TPU_MINIMAX_M3_MK_WS_KA_BUCKETS {bad}: not WS programs {mb.ws_program_buckets()}")
+    if r3_on():
+        S = mkb_layout._STACKS
+        r3_build([S["oproj_s"], norm_hoist._STACKS[next(iter(nkeys))], S["ep_bias"], S["sh_gu_s"], S["sh_dn_s"],
+                  S["qkv_s"]])
     # ---- per-bucket ops
     aux = tuple(a - 1 for a in plan.aux if first <= a - 1 < first + nl)
     ar_map = _ar_forms()
@@ -288,7 +329,7 @@ def ws_body(c: WsCfg):
         tab = _ar_tab(c.ar)
         gate = o["gate"]
         w1s = o["w1s"]
-        r3 = lambda x: x.reshape(x.shape[0], 1, -1).astype(F32)  # noqa: E731  [R, N] -> [R, 1, N] f32
+        r3 = r3_arg  # [R, N] -> [R, 1, N] f32 (prebuilt under TPU_MINIMAX_M3_MK_WS_R3_STACKS)
         small = dict(nw=r3(o["norms"]), bias=r3(o["bias"]), s1=r3(o["s1"]), s2=r3(o["s2"]), gate=gate, w1s=w1s,
                      w2s=o["w2s"])
         if c.moe == "ep":
@@ -418,8 +459,9 @@ def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.
     ka = [S["ka_tw"], S["ka_ts"]] if ka else []
     return [*[p[nm] for nm in mb.C32_PLAN_OUT], qkv0, res0, md.seq_lens, md.block_tables, md.query_start_loc,
             attn.kv_cache.kv_cache, attn.index_cache.kv_cache, attn.scale_cache.kv_cache, norm_hoist._STACKS[qk_key],
-            S["oproj_w"], S["oproj_s"], norm_hoist._STACKS[n_key], S["ep_bias"], S["sh_gu_s"], S["sh_dn_s"],
-            S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], *experts, S["qkv_w"], S["qkv_s"], *ka]
+            S["oproj_w"], r3_sub(S["oproj_s"]), r3_sub(norm_hoist._STACKS[n_key]), r3_sub(S["ep_bias"]),
+            r3_sub(S["sh_gu_s"]), r3_sub(S["sh_dn_s"]), S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], *experts, S["qkv_w"],
+            r3_sub(S["qkv_s"]), *ka]
 
 
 def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, residual: torch.Tensor,

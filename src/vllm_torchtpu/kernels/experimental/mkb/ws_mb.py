@@ -23,6 +23,7 @@ import functools
 import os
 
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 
 from vllm_torchtpu.kernels.experimental.mkb import c32_attn as M  # noqa: I001  (applies the c32 env first)
@@ -136,7 +137,19 @@ def _operands(t, cfg, nl, stacked, moe="ep"):
                              stacked=True, stack=tuple(bs), donate=b.donate))
     if gate_bf16_on(moe):
         ops.append(_gate_bf16("gate_bf16_stk", tuple(fams["gate_w"])))
+    if R3_PRE:  # the program's [L, 1, N] f32 small stacks, built at load time (served TPU_MINIMAX_M3_MK_WS_R3_STACKS)
+        for fam in R3_FAMS:
+            bs = tuple(fams[fam])
+            ops.append(C.Operand(f"{fam}_r3", (len(bs), 1, int(np.prod(bs[0].shape))), F32, bs[0].sharded,
+                                 weight=True, stacked=True,
+                                 derive=(lambda *xs: jnp.stack([x.reshape(1, -1).astype(F32) for x in xs]), bs)))
     return ops, pages
+
+
+# WS_R3_PRE=1: the small per-layer stacks the program reads as [L, 1, N] f32 rows come in that form (load-time cast +
+# reshape) instead of a per-call bf16 [L, N] {T(8,128)} -> f32 [L, 1, N] {T(1,128)} relayout (~19 us/step at NL 56)
+R3_PRE = os.environ.get("WS_R3_PRE", "0") == "1"
+R3_FAMS = ("norm_w", "bias", "sh_s1", "sh_s2", "so", "nxt_nw2", "nxt_sq")
 
 
 def gate_bf16_on(moe):
@@ -220,7 +233,7 @@ def ws_period_fn(o, cfg, nl, moe="ep", bskip=None, pre=None):
     form = None if ar in (None, "flat") else (ar[5:] if ar.startswith("hier_") else ar)
     # the router reads bf16(gate) (router_prec bf16): a bf16 stack is the same bits, half the Kernel A VMEM
     gate = o["gate_bf16_stk"] if gate_bf16_on(moe) else o["gate_w_stk"]
-    r = lambda nm, n: o[f"{nm}_stk"].reshape(nl, 1, n).astype(F32)  # noqa: E731
+    r = lambda nm, n: o[f"{nm}_r3"] if f"{nm}_r3" in o else o[f"{nm}_stk"].reshape(nl, 1, n).astype(F32)  # noqa: E731
     small = dict(nw=r("norm_w", h), bias=r("bias", gate.shape[1]), s1=r("sh_s1", o["sh_s1_stk"].shape[1]),
                  s2=r("sh_s2", h), gate=gate, w1s=o["sh_w1_stk"], w2s=o["sh_w2_stk"])
     if moe == "tp":
