@@ -44,6 +44,7 @@ from vllm_torchtpu.additional_config_sections import (
     VOCAB_PARALLEL_SAMPLING_KEY,
 )
 from vllm_torchtpu.distributed import tpu_multiport_dp
+from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -72,11 +73,11 @@ PEER_REPLAY_RUN_ID_KEY = "_peer_replay_run_id"
 RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
 
 # Keys that steer profiling, caching, scheduling, telemetry, host CPU pinning,
-# standalone sampling subgraphs, startup host-side loading, or RL weight-sync
-# runtime options and do not directly change the compiled backbone graph (any
-# downstream KV block-count shift is hashed through cache_config.num_gpu_blocks),
-# so `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
-# compile cache key.
+# standalone sampling subgraphs, startup host-side loading, Ray rendezvous
+# endpoints, or RL weight-sync runtime options and do not directly change the
+# compiled backbone graph (any downstream KV block-count shift is hashed through
+# cache_config.num_gpu_blocks), so `_patch_vllm_config_hash_ignore_diagnostics`
+# keeps them out of the TPU compile cache key.
 # The single-host multi-port DP section only sets the launch topology, under
 # which each engine compiles the same programs as under internal-LB DP.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
@@ -104,6 +105,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
         tpu_multiport_dp.SECTION,
+        ray_rendezvous.SECTION,
     }
 )
 

@@ -53,7 +53,11 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    MambaSpec,
+    get_mamba_prefill_checkpoint_position,
+)
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
@@ -748,7 +752,9 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         logger.info("TPURaidenConnector --> using Raiden backend")
 
         if role == KVConnectorRole.SCHEDULER:
-            scheduler = TPURaidenConnectorScheduler(vllm_config)
+            scheduler = TPURaidenConnectorScheduler(
+                vllm_config, hash_block_size=kv_cache_config.hash_block_size
+            )
             scheduler._stage3_fa_group_index = self._stage3_fa_group_index
             scheduler._stage3_transfer_groups = self._stage3_transfer_groups
             scheduler._stage3_mamba_group_indices = self._stage3_mamba_group_indices
@@ -962,12 +968,33 @@ TPUConnector = TPURaidenConnector
 class TPURaidenConnectorScheduler:
     """Scheduler half for the Raiden Stage-3 transfer backend."""
 
-    def __init__(self, vllm_config: "VllmConfig"):
+    def __init__(
+        self, vllm_config: "VllmConfig", *, hash_block_size: int | None = None
+    ):
         self.vllm_config = vllm_config
         assert vllm_config.kv_transfer_config is not None
         self.config = vllm_config.kv_transfer_config
         self.is_producer = self.config.is_kv_producer
         self.block_size = vllm_config.cache_config.block_size
+
+        self._hash_block_size = hash_block_size
+        extra = _get_extra_config(vllm_config)
+
+        def nonnegative(key: str) -> int:
+            value = _as_int(extra.get(key, 0))
+            if value is None or value < 0:
+                raise ValueError(f"{key} must be a non-negative integer")
+            return value
+
+        self._destination_hash_block_size = nonnegative("destination_hash_block_size")
+        self._destination_lookahead = nonnegative(
+            "destination_num_hash_lookahead_tokens"
+        )
+        self._destination_drop_eagle_block = extra.get(
+            "destination_drop_eagle_block", False
+        )
+        if not isinstance(self._destination_drop_eagle_block, bool):
+            raise ValueError("destination_drop_eagle_block must be a boolean")
 
         # Populated by request_finished() / _stage3_register_ahead() on P.
         self.reqs_to_send: dict[ReqId, SendMeta] = {}
@@ -1012,22 +1039,29 @@ class TPURaidenConnectorScheduler:
         self._stage3_early_sends: dict[str, int] = {}
         self.reqs_to_release: dict[ReqId, int] = {}
 
+    def _stage3_handoff_prefix(self, request: "Request") -> int:
+        """Use a positive decode checkpoint that preserves all multimodal items."""
+        fallback = request.num_prompt_tokens - 1
+        if (
+            not self._stage3_mamba_group_indices
+            or not self._destination_hash_block_size
+        ):
+            return fallback
+        keep = get_mamba_prefill_checkpoint_position(
+            request.num_prompt_tokens,
+            self._destination_hash_block_size,
+            self._destination_drop_eagle_block,
+            num_hash_lookahead_tokens=self._destination_lookahead,
+        )
+        if not keep or any(
+            item.mm_position.offset + item.mm_position.length > keep
+            for item in request.mm_features
+        ):
+            return fallback
+        return keep
+
     def _maybe_truncate_prompt_for_handoff(self, request: "Request") -> None:
-        """P-side: drop the last prompt token so P stops where the handoff does.
-
-        The transfer always excludes the final prompt token, since D recomputes
-        it to get its first logits. If P computes it anyway, P sits one token
-        ahead of what it publishes, and anything derived from how far P ran
-        disagrees with the transfer extent.
-
-        Two things depend on that. Mamba state advances with every token, so
-        shipping h(N) would have D advance the recurrence over token N a second
-        time; stopping at N-1 ships h(N-1) and D's recompute gives h(N). A
-        sliding window frees pages against `num_computed_tokens` while the
-        connector skips those pages against the transfer extent, and the two
-        disagree whenever `N - W + 1` lands on a page boundary. Stopping at N-1
-        feeds both formulas the same input.
-        """
+        """Stop the producer at the published prefix, at least one token short."""
         if request.num_prompt_tokens <= 1:
             return
         params = request.kv_transfer_params
@@ -1035,9 +1069,15 @@ class TPURaidenConnectorScheduler:
             return
         if request.prompt_token_ids is None:
             return
-        next_prompt_token_id = request.prompt_token_ids.pop()
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
+        keep = self._stage3_handoff_prefix(request)
+        next_prompt_token_id = request.prompt_token_ids[keep]
+        assert self._hash_block_size is not None
+        del request.prompt_token_ids[keep:]
+        del request._all_token_ids[keep:]
+        request.num_prompt_tokens = keep
+        request.truncate_block_hashes(
+            self._hash_block_size, self.vllm_config.num_hash_lookahead_tokens
+        )
         if request.kv_transfer_params is None:
             request.kv_transfer_params = {}
         request.kv_transfer_params["_p_side_truncated"] = True
@@ -1046,7 +1086,7 @@ class TPURaidenConnectorScheduler:
         )
 
     def _stage3_truncates_prompt(self) -> bool:
-        """Whether P must stop one token short of the prompt.
+        """Whether P must stop at the handoff prefix instead of the full prompt.
 
         Mamba state and sliding-window page recycling both key off how far P
         actually ran. A model with neither can run to the end of the prompt,
@@ -1704,7 +1744,7 @@ class TPURaidenConnectorScheduler:
         if isinstance(finish_params, dict) and bool(
             finish_params.get("_p_side_truncated")
         ):
-            # The producer already dropped one token; N-1 is already applied.
+            # The producer already stopped at the published handoff prefix.
             # It also makes num_tokens equal computed_tokens, which the
             # sliding-window skip needs: the allocator freed against
             # computed_tokens, and any other value picks a different page

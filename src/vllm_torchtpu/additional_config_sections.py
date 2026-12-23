@@ -112,6 +112,9 @@ TPU_CPU_PINNING_KEY = "tpu_cpu_pinning"
 TPU_MULTIPORT_DP_KEY = "tpu_multiport_dp"
 # layers/adapter/quantization/online_fp8.py
 TPU_ONLINE_FP8_KEY = "tpu_online_fp8"
+# executors/ray_rendezvous.py: the Ray TorchTPU rendezvous endpoint overrides.
+# Launch-time endpoints only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+TPU_RAY_RENDEZVOUS_KEY = "tpu_ray_rendezvous"
 # rope_in_graph_flag.py
 TPU_ROPE_IN_GRAPH_KEY = "tpu_rope_in_graph"
 # runner/distributed_sampling.py
@@ -141,6 +144,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         TPU_CPU_PINNING_KEY,
         TPU_MULTIPORT_DP_KEY,
         TPU_ONLINE_FP8_KEY,
+        TPU_RAY_RENDEZVOUS_KEY,
         TPU_ROPE_IN_GRAPH_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,
         # keep-sorted end
