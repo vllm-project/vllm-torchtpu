@@ -987,8 +987,12 @@ STAGE_DOT_FORMS = ("q_a", "kv_a", "index_key", "router", "routed_sum")
 Q_A_WINDOW = 1280  # K window of the query down-projection
 Q_A_SUM_WINDOW = 512  # its fused square sum's column window
 KV_A_WINDOW = 1536  # K window of the KV down-projection
+KV_A_SPLIT = 768  # K after which its first 256 columns pop each window too, the 1024-deep last one as well
 INDEX_KEY_WINDOW = 768  # K window of the index key projection (its BF16 row sum in one lane tile)
 ROUTER_WINDOW = 896  # K window of the router
+ROUTER_SPLIT = 768  # K after which some of its tiles pop each window too (the 128-deep remainder popped alone):
+ROUTER_SPLIT_ROW = 736  # the first 256 columns' rows from this one,
+ROUTER_SPLIT_COLUMN = 768  # and every row of the columns from this one
 ROUTED_SUM_WINDOW = 1280  # lane window of the routed rows' square sums (the MoE tail's norm)
 
 
@@ -999,7 +1003,8 @@ def _dot_form_latents(x, families, slot, projections, *, eps, index_keys):
     from the stacked families and the layer's ``slot``."""
     forms = {
         "q_a": ("m_qa", xla_forms.Product(Q_A_WINDOW, "squares", Q_A_SUM_WINDOW)),
-        "kv_a": ("m_ka", xla_forms.Product(KV_A_WINDOW)),
+        "kv_a": ("m_ka", xla_forms.Product(KV_A_WINDOW, split=KV_A_SPLIT,
+                                           split_tiles=((0, xla_forms.COLUMNS, 0),))),
         "index_key": ("dsa_wk", xla_forms.Product(INDEX_KEY_WINDOW, "rounded", xla_forms.LANES)),
     }
     pinned = [f for f in forms if f in STAGE_DOT_FORMS and (f != "index_key" or index_keys)]
@@ -1510,7 +1515,10 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
         rank = jax.lax.axis_index("k3_sp")
         x = hidden[0]
         if dot_forms and "router" in STAGE_DOT_FORMS:
-            ((logits, _),) = xla_forms.dots(x, [families["router"][0]], slot[0], [xla_forms.Product(ROUTER_WINDOW)])
+            router = families["router"][0]
+            form = xla_forms.Product(ROUTER_WINDOW, split=ROUTER_SPLIT, split_tiles=(
+                (0, xla_forms.COLUMNS, ROUTER_SPLIT_ROW), (ROUTER_SPLIT_COLUMN, router.shape[2], 0)))
+            ((logits, _),) = xla_forms.dots(x, [router], slot[0], [form])
         else:
             logits = jax.lax.dot_general(
                 x, w["router"], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
