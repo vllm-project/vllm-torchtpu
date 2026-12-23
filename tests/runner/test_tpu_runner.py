@@ -5434,6 +5434,7 @@ def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
 
     manager_runner = MagicMock()
     manager_runner.device = torch.device("cpu")
+    manager_runner._w0_e_step = False
     manager_runner.arange_np = np.arange(pads[-1] + 1, dtype=np.int32)
     manager_runner.num_tokens_paddings = pads
     manager_runner.input_ids_cpu = torch.zeros(pads[-1], dtype=torch.int32)

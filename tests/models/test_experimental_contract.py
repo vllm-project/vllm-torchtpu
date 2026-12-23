@@ -270,6 +270,12 @@ SHARED_EXPERIMENTAL_IMPORTS = frozenset(
         "runner/l6_mk.py:194",
         "runner/w0_interface.py:604",
         "runner/w0_operands.py:188",
+        "runner/w0_step.py:566",
+        "runner/w0_step.py:596",
+        "runner/w0_step.py:597",
+        "runner/w0_step.py:694",
+        "runner/w0_step.py:1057",
+        "runner/w0_step.py:1102",
     }
 )
 

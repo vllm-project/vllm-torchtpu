@@ -118,3 +118,27 @@ def test_event_pending():
     assert not gc_at_waits.event_pending(_Event(done=True))
     with pytest.raises(RuntimeError, match="no query"):
         gc_at_waits.event_pending(_Event(raises=True))
+
+
+def test_copy_wait_collects_only_while_pending(monkeypatch):
+    from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
+
+    seen = []
+
+    class _SyncEvent(_Event):
+        def synchronize(self):
+            seen.append("sync")
+
+    monkeypatch.setattr(gc_at_waits, "collect_due", lambda: seen.append("collect"))
+    for enabled, done, expect in (
+        (True, False, ["collect", "sync"]),
+        (True, True, ["sync"]),
+        (False, False, ["sync"]),
+    ):
+        seen.clear()
+        monkeypatch.setattr(gc_at_waits, "ENABLED", enabled)
+        state = AsyncTPUCopyState(
+            chunks_cpu=[], chunk_real_lens=[], copy_ready_event=_SyncEvent(done=done)
+        )
+        state.wait()
+        assert seen == expect and state.completed

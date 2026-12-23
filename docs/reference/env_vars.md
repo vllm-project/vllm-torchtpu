@@ -455,3 +455,4 @@ Host or kernel options of the prefill/decode configuration validated for Qwen3.8
 | `VLLM_TPU_W0_PLANT_FAULT` | `""` | q38 W0 serve-mode test switch: "<rank>:<class>:<served step>". |
 | `VLLM_TPU_W0_PROGRAM` | `""` | q38 W0: JSON manifest describing the external StepServe artifact to bind; unset binds TestDoubleProgram. |
 | `VLLM_TPU_W0_SERVE_UNWALKED` | `False` | q38 W0: allow serving a program whose snapshot has not passed the walk. |
+| `VLLM_TPU_W0_PROGRAM_32` | `""` | q38 W0: a second program file, a 32-slot key (128 rows) served beside VLLM_TPU_W0_PROGRAM's 64-slot one: a step of VLLM_TPU_W0_MIN_LIVE_32 to 32 live requests runs the 32-slot program in the 128-row bucket, a step of 33 to 64 the 64-slot program (runner/w0_step.py DualW0, core/w0_core.py programs_of). Unset or empty: one program. |

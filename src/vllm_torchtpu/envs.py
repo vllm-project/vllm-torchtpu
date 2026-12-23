@@ -407,6 +407,7 @@ if TYPE_CHECKING:
     VLLM_TPU_W0_PLANT_FAULT: str = ""
     VLLM_TPU_W0_MIN_LIVE: int = 33
     VLLM_TPU_W0_SERVE_UNWALKED: bool = False
+    VLLM_TPU_W0_PROGRAM_32: str = ""
 
 
 def env_with_choices(
@@ -2438,6 +2439,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_W0_SERVE_UNWALKED": lambda: (
         os.getenv("VLLM_TPU_W0_SERVE_UNWALKED", "") not in ("", "0")
     ),
+    # q38 W0: a second program file, a 32-slot key (128 rows) served beside
+    # VLLM_TPU_W0_PROGRAM's 64-slot one: a step of VLLM_TPU_W0_MIN_LIVE_32 to
+    # 32 live requests runs the 32-slot program in the 128-row bucket, a step
+    # of 33 to 64 the 64-slot program (runner/w0_step.py DualW0,
+    # core/w0_core.py programs_of). Unset or empty: one program.
+    "VLLM_TPU_W0_PROGRAM_32": lambda: os.getenv("VLLM_TPU_W0_PROGRAM_32", "").strip(),
 }
 
 
