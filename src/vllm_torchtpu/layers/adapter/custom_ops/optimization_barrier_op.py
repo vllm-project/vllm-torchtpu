@@ -40,3 +40,26 @@ def optimization_barrier_op() -> Any:
 def optimization_barrier(x: torch.Tensor) -> torch.Tensor:
     """Block XLA fusion passes from fusing across ``x``."""
     return optimization_barrier_op()(x)
+
+
+def _optimization_barrier_pair(
+    x: jax.Array, y: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    return jax.lax.optimization_barrier((x, y))
+
+
+# Registered at import, not lazily: called from compiled sampler graphs and the
+# exporter, where Dynamo cannot trace a lock-guarded registration.
+_optimization_barrier_pair_op = pallas.jax_op(
+    "pallas::optimization_barrier_pair", _optimization_barrier_pair
+)
+_optimization_barrier_pair_op.register_fake(
+    lambda x, y: (torch.empty_like(x), torch.empty_like(y))
+)
+
+
+def optimization_barrier_pair(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Order producers of ``x`` and ``y`` ahead of every consumer of either."""
+    return _optimization_barrier_pair_op(x, y)
