@@ -457,7 +457,6 @@ def _support_runner(
     async_drafter=False,
     mm=False,
     adapter=None,
-    pp_is_last=True,
 ):
     return _RunnerNS(
         parallel_config=NS(pipeline_parallel_size=pp),
@@ -465,7 +464,6 @@ def _support_runner(
         supports_mm_inputs=mm,
         speculative_config=spec,
         _is_async_drafter=async_drafter,
-        _pp_is_last=pp_is_last,
         model_adapter=adapter,
         model_config=NS(architecture=ARCH),
     )
@@ -484,29 +482,12 @@ def test_adapter_supports_one_stage_no_lora_and_the_async_drafter():
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"pp": 2, "pp_is_last": False},
-        {"pp": 2, "pp_is_last": True},
-        {
-            "pp": 2,
-            "pp_is_last": False,
-            "spec": _spec("mtp", eagle=True),
-            "async_drafter": False,
-        },
-        {
-            "pp": 2,
-            "pp_is_last": False,
-            "spec": _spec("dflash", eagle=True),
-            "async_drafter": False,
-        },
-        {
-            "pp": 2,
-            "pp_is_last": True,
-            "spec": _spec("mtp", eagle=True),
-            "async_drafter": True,
-        },
+        {"pp": 2},
+        {"pp": 2, "spec": _spec("mtp", eagle=True)},
+        {"pp": 2, "spec": _spec("dflash", eagle=True)},
     ],
 )
-def test_pp_adapter_supports_pipeline_and_async_spec_across_stages(kwargs):
+def test_pp_adapter_supports_pipeline_and_eagle_spec(kwargs):
     TPUModelRunner._check_model_adapter_support(
         _support_runner(adapter=_PPAdapter(None), **kwargs)
     )
@@ -515,35 +496,13 @@ def test_pp_adapter_supports_pipeline_and_async_spec_across_stages(kwargs):
 @pytest.mark.parametrize(
     "kwargs, what",
     [
+        ({"pp": 2, "spec": _spec("ngram", eagle=False)}, "'ngram'"),
         (
-            {
-                "pp": 2,
-                "pp_is_last": True,
-                "spec": _spec("ngram", eagle=False),
-                "async_drafter": False,
-            },
-            "'ngram'",
-        ),
-        (
-            {
-                "pp": 2,
-                "pp_is_last": False,
-                "spec": _spec("ngram", eagle=False),
-                "async_drafter": False,
-            },
-            "'ngram'",
-        ),
-        (
-            {
-                "pp": 2,
-                "pp_is_last": False,
-                "spec": _spec("dspark", eagle=True, adaptive=True),
-                "async_drafter": False,
-            },
+            {"pp": 2, "spec": _spec("dspark", eagle=True, adaptive=True)},
             "adaptive verification",
         ),
-        ({"pp": 2, "pp_is_last": False, "lora": object()}, "LoRA"),
-        ({"pp": 2, "pp_is_last": False, "mm": True}, "multimodal inputs"),
+        ({"pp": 2, "lora": object()}, "LoRA"),
+        ({"pp": 2, "mm": True}, "multimodal inputs"),
     ],
 )
 def test_pp_adapter_still_rejects_unsupported_configurations(kwargs, what):
