@@ -20,7 +20,6 @@ HBM ring (``<= 512 MiB``), preserving bit-exact selection and publication parity
 
 from __future__ import annotations
 
-import inspect
 import math
 from collections.abc import Callable
 from dataclasses import replace
@@ -57,16 +56,14 @@ _POLL_MAX_REPS = 16
 _VMEM, _SMEM, _DMA = pltpu.VMEM, pltpu.SMEM, pltpu.SemaphoreType.DMA
 _ds, _dma, _acopy = pl.ds, pltpu.make_async_copy, pltpu.async_copy
 _i32, _f32 = jnp.int32, jnp.float32
-_HAS_SRC_SEM = "src_sem" in inspect.signature(pltpu.make_async_copy).parameters
 
 
 def _sc_push_dma(src, dst, sem):
     """Create a SparseCore VMEM->HBM push-stream DMA tracked via source semaphore."""
     # SparseCore push streams ignore destination semaphores; tracking completion
-    # via `src_sem` ensures `wait()` blocks until VMEM reads finish before reuse.
-    if _HAS_SRC_SEM:
-        return cast(Any, _dma)(src, dst, None, src_sem=sem)
-    return _dma(src, dst, sem)
+    # via `src_sem` ensures `wait()` blocks until VMEM reads finish (wait_read)
+    # and HBM writes land (wait_write) before VMEM reuse or kernel exit.
+    return _dma(src, dst, None, src_sem=sem)
 
 
 def _sc_push_acopy(src, dst, sem):

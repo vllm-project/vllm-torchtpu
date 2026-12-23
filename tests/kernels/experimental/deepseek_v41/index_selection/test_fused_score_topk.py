@@ -86,23 +86,6 @@ def test_default_blocks_reserves_extra_block():
     assert fused_score_topk._default_blocks(2048, 16) == 2064
 
 
-def test_sc_push_dma_uses_src_sem_when_supported(monkeypatch):
-    calls: list[tuple[tuple, dict]] = []
-
-    def fake_dma(*args, **kwargs):
-        calls.append((args, kwargs))
-        return "desc"
-
-    monkeypatch.setattr(fused_score_topk, "_dma", fake_dma)
-    monkeypatch.setattr(fused_score_topk, "_HAS_SRC_SEM", True)
-    assert fused_score_topk._sc_push_dma("src", "dst", "sem") == "desc"
-    assert calls[-1] == (("src", "dst", None), {"src_sem": "sem"})
-
-    monkeypatch.setattr(fused_score_topk, "_HAS_SRC_SEM", False)
-    assert fused_score_topk._sc_push_dma("src", "dst", "sem") == "desc"
-    assert calls[-1] == (("src", "dst", "sem"), {})
-
-
 @pytest.mark.parametrize(
     "rows,width,k,bsz,mblk,pub_fine,publish,wrap",
     [
@@ -901,8 +884,10 @@ def test_fused_spmd_export_purity_and_dummy_tie():
 def test_fused_multi_wave_no_publish_skip_short_push_stream(short_batch):
     """Multi-wave publish=0 skip_short_rows=True must wait on VMEM->HBM push streams.
 
-    Covers both short->short waves (short_batch=True) and long->padding-short waves
-    (short_batch=False) across all 288 rows (9 waves of 32 subcores) at width=16384.
+    At 288 rows (9 waves of 32 subcores, width=16384), `short_batch=True` runs
+    consecutive short waves across all 9 waves, while `short_batch=False` runs
+    long rows in waves 0..7 followed by 26 long rows and 6 trailing `length=0`
+    padding rows in wave 8 (where subcores 26..31 transition from long to short).
     """
     _require_tpu_v7()
     rng = np.random.default_rng(11)
