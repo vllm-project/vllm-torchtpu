@@ -615,8 +615,7 @@ def _subtract_draft_probs(
     return residual
 
 
-@helper_compile("random_rejection_sample_with_segment")
-def _random_rejection_sample_with_segment(
+def _random_rejection_sample_impl(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
     num_draft_tokens: torch.Tensor,
@@ -851,3 +850,8 @@ def candidate_rejection_output(
         max_draft_tokens,
     )
     return selected, fallbacks + 1 - exact.to(fallbacks.dtype)
+
+
+_random_rejection_sample_with_segment = helper_compile(
+    "random_rejection_sample_with_segment"
+)(_random_rejection_sample_impl)

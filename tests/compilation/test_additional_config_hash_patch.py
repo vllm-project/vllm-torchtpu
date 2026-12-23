@@ -38,6 +38,7 @@ from vllm_torchtpu.additional_config_flags import (
     NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
     STAGE3_PARK_SEND_REGISTRATION_KEY,
+    VERIFY_FUSED_KEY,
 )
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.distributed import tpu_multiport_dp
@@ -241,6 +242,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RAIDEN_TELEMETRY_KEY,
         RUNAI_MEM_KEY,
         SAMPLING_KEY,
+        VERIFY_FUSED_KEY,
         STORE_KEY,
         MOE_ROUTING_COUNTS_DIR_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
