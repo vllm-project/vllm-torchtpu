@@ -404,9 +404,11 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
         def device(self) -> torch.device:  # type: ignore[override]
             return torch.device("tpu")
 
-    def _make_runner(probabilistic: bool):
+    def _make_runner(probabilistic: bool, *, fused: bool = True):
         runner = _runner(all_greedy=False, spec_k=1)
-        runner.vllm_config = SimpleNamespace(additional_config={VERIFY_FUSED_KEY: True})
+        runner.vllm_config = SimpleNamespace(
+            additional_config={VERIFY_FUSED_KEY: fused}
+        )
         runner.input_batch.req_ids = ["r0", "r1"]
         sampler = runner.rejection_sampler
         runner.rejection_sampler = MagicMock(side_effect=lambda **kw: sampler(**kw))
@@ -437,7 +439,19 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
     prob_runner.drafter.gather_draft_probs.assert_called_once()
     assert prob_runner.rejection_sampler.call_args.kwargs["draft_probs"] is not None
 
-    # Non-probabilistic drafter: still takes the fused verify path on TPU.
+    # Flag off on TPU with a non-probabilistic drafter: must NOT take fused verify.
+    off_runner = _make_runner(probabilistic=False, fused=False)
+    _verify(
+        off_runner,
+        logits_prob.as_subclass(_FakeTpuLogits),
+        _two_request_verify_md((30, 31)),
+        0,
+        2,
+        all_greedy=False,
+    )
+    off_runner._sample_spec_verify_fused.assert_not_called()
+
+    # Non-probabilistic drafter with flag on: takes the fused verify path on TPU.
     det_runner = _make_runner(probabilistic=False)
     out = _verify(
         det_runner,
