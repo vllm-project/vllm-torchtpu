@@ -13,11 +13,11 @@
 # limitations under the License.
 
 schema_version: 1
-id: bench_serve
+id: bench_serve_1k1k_c64
 kind: perf
 runner: bench_serve
 suite: bench_serve
-description: Throughput and latency serving benchmark via vllm bench serve.
+description: 1024 input and 1024 output tokens at 64 concurrent requests, via vllm bench serve.
 params:
   isl_osl:
     - "1024:1024"

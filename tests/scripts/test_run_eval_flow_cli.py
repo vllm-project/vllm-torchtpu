@@ -50,6 +50,7 @@ _COPIED_FILES = (
     "agentx_points.py",
     "bench_metrics.py",
     "bq_utils.py",
+    "check_baseline_updates.py",
     "check_regression.py",
     "baseline_policy.py",
     "roofline_gate.py",
@@ -3125,7 +3126,7 @@ def _split_eval(flow: _Flow, kind: str) -> str:
     """Write an evaluation holding only one of the pilot's two checks."""
     evals = flow._bench_dir / "evals"
     manifest = yaml.safe_load((evals / f"{_YAML_ENGINE}.yaml").read_text())
-    load = {"accuracy": "mmlu_pro", "speed": "bench_serve"}[kind]
+    load = {"accuracy": "mmlu_pro", "speed": "bench_serve_1k1k_c64"}[kind]
     manifest["id"] = f"pilot-{kind}"
     manifest["checks"] = [c for c in manifest["checks"] if c["load"] == load]
     (evals / f"pilot-{kind}.yaml").write_text(yaml.safe_dump(manifest))

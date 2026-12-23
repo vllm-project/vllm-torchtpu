@@ -97,6 +97,7 @@ def _make_mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
                     "engine": "demo-model",
                     "load": "mmlu_pro",
                     "accelerator": "v7x",
+                    "params": {"task": "mmlu_pro", "limit": 100},
                 },
                 "mmlu_pro": {
                     "exact_match,custom-extract": 0.76,
@@ -114,6 +115,7 @@ def _make_mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
                     "engine": "demo-model",
                     "load": "bench_serve",
                     "accelerator": "v7x",
+                    "params": {"isl_osl": ["1024:1024"], "concurrency": [64]},
                 },
                 "isl1024_osl1024_c64": {
                     "completed": 320,
@@ -375,6 +377,77 @@ def test_validate_rejects_golden_meta_mismatch_and_unknown_runner(tmp_path):
     errors = validate_evals.validate_repo(repo)
     assert any("_meta.engine" in err for err in errors)
     assert any("runner" in err for err in errors)
+
+
+@pytest.mark.parametrize(
+    ("golden_rel", "change", "expected_error"),
+    [
+        (_DEMO_EVAL_GOLDEN, lambda d: d.pop("_meta"), "_meta must be a JSON object"),
+        (
+            _DEMO_EVAL_GOLDEN,
+            lambda d: d["_meta"].pop("params"),
+            "_meta.params=None does not match",
+        ),
+        (
+            _DEMO_PERF_GOLDEN,
+            lambda d: d["_meta"]["params"].update(concurrency=[32]),
+            "_meta.params=",
+        ),
+        (
+            _DEMO_EVAL_GOLDEN,
+            lambda d: d["_meta"].update(runs=0),
+            "_meta.runs must be a positive integer",
+        ),
+        (
+            _DEMO_PERF_GOLDEN,
+            lambda d: d["_meta"].pop("accelerator"),
+            "_meta.accelerator=None does not match",
+        ),
+    ],
+)
+def test_validate_rejects_golden_without_matching_meta(
+    tmp_path, golden_rel, change, expected_error
+):
+    repo = _make_mini_repo(tmp_path)
+    data = json.loads((repo / golden_rel).read_text())
+    change(data)
+    (repo / golden_rel).write_text(json.dumps(data))
+    errors = validate_evals.validate_repo(repo)
+    assert len(errors) == 1
+    assert expected_error in errors[0]
+
+
+def test_validate_rejects_stale_golden_after_a_load_edit(tmp_path):
+    repo = _make_mini_repo(tmp_path)
+    load = repo / "scripts/vllm/benchmarking/loads/bench_serve.yaml"
+    load.write_text(load.read_text().replace("[64]", "[128]"))
+    errors = validate_evals.validate_repo(repo)
+    assert len(errors) == 1
+    assert "calibrate the golden again" in errors[0]
+
+
+def test_validate_requires_the_suffix_the_freeze_check_looks_for(tmp_path):
+    repo = _make_mini_repo(tmp_path)
+    renamed = _DEMO_PERF_GOLDEN.replace(".baseline.json", ".json")
+    (repo / _DEMO_PERF_GOLDEN).rename(repo / renamed)
+    manifest = repo / "scripts/vllm/benchmarking/evals/demo-model.yaml"
+    manifest.write_text(manifest.read_text().replace(_DEMO_PERF_GOLDEN, renamed))
+    errors = validate_evals.validate_repo(repo)
+    assert len(errors) == 1
+    assert "must end in .baseline.json" in errors[0]
+
+
+def test_evals_on_two_chips_share_an_accuracy_golden_but_not_a_speed_golden(tmp_path):
+    repo = _make_mini_repo(tmp_path)
+    evals = repo / "scripts/vllm/benchmarking/evals"
+    text = (evals / "demo-model.yaml").read_text().replace("v7x\n", "v6e\n", 1)
+    (evals / "demo-model.v6e.yaml").write_text(
+        text.replace("id: demo-model\n", "id: demo-model.v6e\n")
+    )
+    errors = validate_evals.validate_repo(repo)
+    assert len(errors) == 1
+    assert "perf/v7x/demo-model.baseline.json" in errors[0]
+    assert "manifest accelerator 'v6e'" in errors[0]
 
 
 def test_check_regression_eval_manifest_pass_and_json_schema(tmp_path, monkeypatch):

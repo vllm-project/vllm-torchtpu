@@ -144,7 +144,7 @@ def test_engine_defined_twice_or_not_at_all_is_rejected(repo):
 def test_eval_selects_the_workload(repo):
     """A second evaluation of the engine brings its own load and tolerances."""
     bench = repo / _BENCH_REL
-    load = yaml.safe_load((bench / "loads" / "bench_serve.yaml").read_text())
+    load = yaml.safe_load((bench / "loads" / "bench_serve_1k1k_c64.yaml").read_text())
     load["id"] = "bench_long"
     load["params"].update(isl_osl=["8192:1024", "1024:8192"], concurrency=[8, 16])
     load["params"]["num_prompts"] = 40
@@ -171,7 +171,7 @@ def test_manifest_that_the_shell_scripts_cannot_express_is_rejected(repo):
     original = path.read_text()
 
     second = repo / _BENCH_REL / "loads" / "bench_two.yaml"
-    load = yaml.safe_load((second.parent / "bench_serve.yaml").read_text())
+    load = yaml.safe_load((second.parent / "bench_serve_1k1k_c64.yaml").read_text())
     second.write_text(yaml.safe_dump({**load, "id": "bench_two"}))
     _edit(path, lambda d: d["checks"].append({**d["checks"][1], "load": "bench_two"}))
     with pytest.raises(ValueError, match="run one bench_serve check, got 2"):
