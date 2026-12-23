@@ -576,6 +576,31 @@ class TestTpuPlatform:
             TpuPlatform.check_and_update_config(vllm_config)
         mock_apply_patches.assert_not_called()
 
+    @pytest.mark.parametrize("bad_value", ["four", True, 0, -1])
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_tpu_num_chips_is_refused_at_startup(
+        self, mock_apply_patches, vllm_config, bad_value
+    ):
+        vllm_config.additional_config = {"tpu_num_chips": bad_value}
+        with pytest.raises(ValueError, match="tpu_num_chips"):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_valid_tpu_num_chips_configures_device_count(
+        self, _mock_prepare_env, _mock_apply_patches, monkeypatch, vllm_config
+    ):
+        from vllm_torchtpu import tpu_info
+
+        monkeypatch.setattr(tpu_info, "_accel_device_files", lambda: [])
+        monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 1)
+        vllm_config.additional_config = {"tpu_num_chips": 4}
+        TpuPlatform.check_and_update_config(vllm_config)
+        assert TpuPlatform.device_count() == 4
+
     @pytest.mark.parametrize(
         "backend,section,dp_size,match",
         [
