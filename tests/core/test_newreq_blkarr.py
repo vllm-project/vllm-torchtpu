@@ -48,7 +48,9 @@ class TestNewreqBlkarr:
             newreq_blkarr.source_sha256(from_req) == newreq_blkarr.FROM_REQUEST_SHA256
         )
 
-    def test_packed_block_ids_roundtrip_fallback_and_block_table_compat(self):
+    def test_packed_block_ids_roundtrip_fallback_and_block_table_compat(
+        self, monkeypatch
+    ):
         groups = ([1, 2, 3], [], [10, 20])
         packed = newreq_blkarr.PackedBlockIds(groups)
         # Engine-side sees the original lists live.
@@ -92,7 +94,14 @@ class TestNewreqBlkarr:
         unpacked[0].extend([99])
         assert list(unpacked[0]) == [1, 2, 3, 4, 99]
 
-        # Overflow falls back cleanly to plain tuple of lists.
+        # Overflow falls back cleanly to plain tuple of lists and logs once
+        # with string-only arguments (never pinning raw exception instances).
+        warnings: list[tuple[str, tuple[object, ...]]] = []
+        monkeypatch.setattr(
+            newreq_blkarr.logger,
+            "warning_once",
+            lambda msg, *args: warnings.append((msg, args)),
+        )
         overflow = newreq_blkarr.PackedBlockIds(([1 << 40],))
         rt = pickle.loads(pickle.dumps(overflow))
         assert type(rt) is tuple and type(rt[0]) is list
@@ -102,6 +111,13 @@ class TestNewreqBlkarr:
         non_int = newreq_blkarr.PackedBlockIds((["bad"],))
         rt_non_int = pickle.loads(pickle.dumps(non_int))
         assert type(rt_non_int) is tuple and rt_non_int == (["bad"],)
+
+        assert len(warnings) == 2
+        for (msg, args), exc_name in zip(warnings, ("OverflowError", "TypeError")):
+            assert "%s" in msg
+            assert args[0] == NEWREQ_BLKARR_KEY
+            assert args[1] == exc_name
+            assert all(type(a) is str for a in args)
 
         live = ([1, 2],)
         emptied = newreq_blkarr.PackedBlockIds(live)

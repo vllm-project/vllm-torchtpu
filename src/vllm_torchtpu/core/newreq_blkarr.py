@@ -87,7 +87,7 @@ def _pack(
             "%s: falling back to plain tuple of lists (%s: %s)",
             NEWREQ_BLKARR_KEY,
             type(exc).__name__,
-            exc,
+            str(exc),
         )
         return None, None
     if not buf:
