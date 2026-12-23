@@ -1452,7 +1452,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
             logits_soft_cap=self.logits_soft_cap,
             kv_cache_quantized_dtype=self.kv_cache_quantized_dtype,
             dcp_world_size=self.dcp_world_size,
-            dcp_rank=self.dcp_rank,
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
         )
@@ -1696,6 +1695,15 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
+                cast(torch.nn.Module, layer).register_buffer(
+                    "dcp_rank_tensor",
+                    torch.tensor(
+                        [self.dcp_rank],
+                        dtype=torch.int32,
+                        device=layer._k_scale.device,
+                    ),
+                    persistent=False,
+                )
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,
@@ -1704,7 +1712,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     k_scale=k_scale,
                     v_scale=v_scale,
                     cp_group_size=self.dcp_world_size,
-                    cp_rank=self.dcp_rank,
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
                 )

@@ -18,6 +18,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+import torch
 from vllm.config import (
     DeviceConfig,
     ParallelConfig,
@@ -156,8 +157,10 @@ def _initialize_stock_dcp_kernel(monkeypatch, arch: str, dcp_size: int) -> list:
     config = SimpleNamespace(
         model_config=_model(arch), parallel_config=_parallel(8, dcp_size)
     )
+    layer = torch.nn.Module()
+    layer.register_buffer("_k_scale", torch.tensor(1.0), persistent=False)
     with set_vllm_model_wrapper_context(mesh=None, vllm_config=config):
-        impl.initialize_kernel(SimpleNamespace())
+        impl.initialize_kernel(layer)
     return built
 
 

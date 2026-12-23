@@ -214,7 +214,17 @@ def _run_adapter(args, rank, scope, monkeypatch, *, dcp_size, own_q_heads):
             decode_context_parallel_size=dcp_size,
         ),
     )
-    layer = SimpleNamespace(_k_scale_float=_K_SCALE, _v_scale_float=_V_SCALE)
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._k_scale_float = _K_SCALE
+            self._v_scale_float = _V_SCALE
+            self.register_buffer(
+                "_k_scale", torch.tensor(_K_SCALE, device="tpu"), persistent=False
+            )
+
+    layer = _FakeLayer()
     with set_vllm_model_wrapper_context(mesh=None, vllm_config=config):
         impl.initialize_kernel(layer)
     kernel = (
@@ -223,7 +233,7 @@ def _run_adapter(args, rank, scope, monkeypatch, *, dcp_size, own_q_heads):
         else impl.rpa_dcp_new_kernel
     )
     device_args = tuple(tensor.to("tpu") for tensor in args)
-    output, lse = kernel(*device_args, None, _K_SCALE, _V_SCALE)
+    output, lse = kernel(*device_args, layer.dcp_rank_tensor, None, _K_SCALE, _V_SCALE)
     return (
         output.cpu().float().numpy(),
         lse.cpu().float().numpy(),
