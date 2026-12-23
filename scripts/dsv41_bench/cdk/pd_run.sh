@@ -120,6 +120,11 @@ log "queued; P startup ~6 min, D ~35 min (v7x-16 cold: ~50), then $PHASES"
 for _ in $(seq 1440); do  # <= 4 h
   gcloud storage cat "$PP/outbox/$name-p/rc" > /dev/null 2>&1 && break
   [[ $(prefix "$P_JOB") == "$PP" ]] || { log "P pod restarted (reclaimed); rerun"; exit 1; }
+  # D ended before P did (rc != 0): P would wait 2 h for its address. The workbenches stay up for reuse.
+  if gcloud storage cat "$(outbox "$D_JOB" "$name-d")/rc" 2>/dev/null | grep -qv '^0$'; then
+    for t in "$PP/inbox/$name-p" "$d_inbox/$name-d"; do echo | gcloud storage cp -q - "$t.cancel"; done
+    log "D failed (its outbox has d_server.log); reuse with P_JOB=$P_JOB PEER_JOBS='${peers[*]}' D_JOB=$D_JOB"; exit 1
+  fi
   # A reclaimed v7x-8 pod restarts with an empty inbox (a v7x-16's is the job's): hand it its
   # task again; the driving P waits for peers and D long enough for one restart.
   for i in "${!peers[@]}"; do

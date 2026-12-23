@@ -176,3 +176,33 @@ def test_noop_for_mock_model_config():
     cfg = MagicMock()
     ensure_runai_aux_files(cfg)
     cfg.maybe_pull_model_tokenizer_for_runai.assert_not_called()
+
+
+def test_pull_publishes_only_whole_files(tmp_path, monkeypatch):
+    """API servers share the pulled dir: no reader may see a half-written file."""
+    from vllm.transformers_utils import runai_utils
+
+    from vllm_torchtpu.runai_atomic_pull import install
+
+    install()
+    monkeypatch.setattr(runai_utils, "get_cache_dir", lambda: str(tmp_path))
+    model = runai_utils.ObjectStorageModel(MODEL_URI)
+    shared = os.path.join(model.dir, "config.json")
+    seen = []
+
+    def pull(uri, target_dir, allow, ignore):
+        os.makedirs(os.path.join(target_dir, "sub"))
+        for name in ("config.json", "sub/vocab.json"):
+            with open(os.path.join(target_dir, name), "w") as f:
+                f.write("{")
+                f.flush()
+                seen.append(os.path.exists(shared) and open(shared).read())
+                f.write("}")
+
+    monkeypatch.setattr(runai_utils, "runai_pull_files", pull)
+    for _ in range(2):  # a second process pulls over the first one's files
+        model.pull_files(MODEL_URI)
+        assert open(shared).read() == "{}"
+        assert open(os.path.join(model.dir, "sub/vocab.json")).read() == "{}"
+    assert seen == [False, False, "{}", "{}"]
+    assert os.listdir(os.path.dirname(model.dir)) == [os.path.basename(model.dir)]

@@ -23,18 +23,22 @@ export DP_ADDRESS="$DSV41_HEAD_ADDRESS" HOST_INDEX="$DSV41_HOST_RANK" DP_SIZE=16
   TPU_RECLAIM_COMPILE_MEMORY=1 ENGRAM_CONFIG='{"cpu_offload":true,"dp_shared_memory":false}'
 # d16.env's BF16 head (its FP8 LM head needs it); start_1p1d_epic.sh's speculative config is d16.env's.
 # Buckets: 6 rows per request (1 + K5) up to the proxy's 47 per rank; 2048 for D-local prefill.
+# No 144: warmup halts every chip's sparse cores in the push MoE at 144 rows (s200q).
 extra='--hf-overrides {"head_dtype":"bfloat16"}'
 if [[ -n ${D_TRACE_AT:-} ]]; then  # p_task.sh arms 20 coordinated live steps (server_step_worker.py)
   export PYTHONPATH="$W/scripts/dsv41_bench/server_steps"
   extra+=" --worker-extension-cls server_step_worker.ServerStepWorker --profiler-config {\"profiler\":\"torch\",\"torch_profiler_dir\":\"$OUT/profile\"}"
 fi
-VLLM_HTTP_TIMEOUT_KEEP_ALIVE=330 ASYNC_SCHED=1 MAX_NUM_SEQS=48 DECODE_COMPILE_SIZES='[72,96,120,144,192,288,2048]' \
+VLLM_HTTP_TIMEOUT_KEEP_ALIVE=330 ASYNC_SCHED=1 MAX_NUM_SEQS=48 DECODE_COMPILE_SIZES='[72,96,120,192,288,2048]' \
   EXTRA_ARGS="$extra" \
   setsid bash "$P/start_1p1d_epic.sh" decode > "$OUT/d_server.log" 2>&1 &
 SERVER=$!
 trap 'kill -- -$SERVER 2>/dev/null; sleep 20; kill -9 -- -$SERVER 2>/dev/null' EXIT
 if (( DSV41_HOST_RANK == 0 )); then
-  for _ in $(seq 360); do curl -sf localhost:8200/health > /dev/null && break; sleep 10; done
+  for _ in $(seq 360); do
+    curl -sf localhost:8200/health > /dev/null && break
+    kill -0 "$SERVER" 2>/dev/null || break; sleep 10
+  done
   curl -sf localhost:8200/health > /dev/null || { echo "D failed to start"; exit 4; }
   echo "$POD_IP 8200 16" > "$OUT/pd/d_addr"
 fi
