@@ -120,9 +120,13 @@ def test_arms_on_a_supported_layer():
         (dict(moe_config=_moe_config(use_ep=False)), True, "expert-parallel"),
         (dict(moe_config=_moe_config(pcp_size=2)), True, "context parallelism"),
         (
-            dict(moe_config=_moe_config(skip_final_all_reduce=True)),
+            dict(
+                moe_config=_moe_config(
+                    skip_final_all_reduce=True, sequence_parallel=True
+                )
+            ),
             True,
-            "reduces the MoE output itself",
+            "skip_final_all_reduce requires replicated tokens",
         ),
         ({}, False, "no EP group"),
         (dict(global_num_experts=9), True, "split evenly"),
@@ -133,6 +137,14 @@ def test_refuses_an_unsupported_layer(overrides, has_mesh, want):
     another backend."""
     with pytest.raises(ValueError, match=want):
         _prebuild(_layer(**overrides), has_mesh=has_mesh)
+
+
+def test_skip_final_all_reduce_passes_reduce_output_false():
+    """skip_final_all_reduce=True arms with reduce_output=False for replicated tokens."""
+    seen = []
+    layer = _layer(moe_config=_moe_config(skip_final_all_reduce=True))
+    _prebuild(layer, build_op=lambda *args, **kw: seen.append((args, kw)) or "op")
+    assert seen[0][1]["reduce_output"] is False
 
 
 @pytest.mark.parametrize(

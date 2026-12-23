@@ -88,18 +88,138 @@ def test_maybe_patch_rejects_fused_ep(
         qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(cfg_moe)
 
 
-def test_maybe_patch_rejects_routing_moe(
+def test_maybe_patch_accepts_routing_moe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ValueError when TPU_USE_ROUTING_MOE=True."""
+    """TPU_USE_ROUTING_MOE=True is supported via reduce_output=False."""
     monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP", True)
     monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
     monkeypatch.setattr(envs, "TPU_USE_ROUTING_MOE", True)
+    monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", False)
     cfg_moe = SimpleNamespace(
         hf_text_config=SimpleNamespace(model_type="qwen3_5_moe_text")
     )
-    with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE=False"):
-        qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(cfg_moe)
+    orig_init = Qwen3_5DecoderLayer.__init__
+    had_fwd = "forward" in Qwen3_5DecoderLayer.__dict__
+    orig_fwd = Qwen3_5DecoderLayer.forward
+    try:
+        assert qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(cfg_moe) is None
+        assert Qwen3_5DecoderLayer.forward is qwen3_5_patch._overlap_forward
+    finally:
+        Qwen3_5DecoderLayer.__init__ = orig_init
+        if had_fwd:
+            Qwen3_5DecoderLayer.forward = orig_fwd
+        else:
+            del Qwen3_5DecoderLayer.forward
+
+
+def test_resolve_overlap_min_tokens_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TPU_ATTN_MOE_OVERLAP_MIN_TOKENS overrides the 8 MiB per-chip default."""
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP_MIN_TOKENS", 0)
+    assert qwen3_5_patch._resolve_overlap_min_tokens(8192, 32, 2) == 16384
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP_MIN_TOKENS", 256)
+    assert qwen3_5_patch._resolve_overlap_min_tokens(8192, 32, 2) == 256
+
+
+@pytest.mark.parametrize("fp8_overlap", [True, False])
+def test_pipelined_moe_reduce_matches_unchunked(
+    monkeypatch: pytest.MonkeyPatch,
+    fp8_overlap: bool,
+) -> None:
+    """2-chunk pipelined MoE+RS/AR matches unchunked output bit-for-bit,
+    including routed-expert capture and token-padding masks."""
+    torch.manual_seed(0)
+    tp_size = 4
+    num_tokens = 32
+    hidden = 16
+    num_experts = 8
+    num_chunks = 2
+
+    h = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
+    logits = torch.randn(num_tokens, num_experts, dtype=torch.bfloat16)
+    attn_per_rank = [
+        torch.randn(num_tokens, hidden, dtype=torch.bfloat16) for _ in range(tp_size)
+    ]
+    w_per_rank = [
+        torch.randn(hidden, hidden, dtype=torch.bfloat16) * 0.1
+        for _ in range(tp_size)
+    ]
+
+    mock = TPCollectiveMock(tp_size=tp_size)
+
+    def run_variant(chunked: bool):
+        results: list[torch.Tensor | None] = [None] * tp_size
+        captures: list[torch.Tensor | None] = [None] * tp_size
+        errors: list[BaseException] = []
+
+        def worker(rank: int) -> None:
+            try:
+                mock.rank.value = rank
+                captured: list[torch.Tensor] = []
+
+                class _ExpertsCallable:
+                    def __init__(self):
+                        self.capture_fn = captured.append
+
+                    def __call__(self, hidden_states, router_logits):
+                        topk_ids = router_logits.topk(2, dim=-1).indices
+                        if self.capture_fn is not None:
+                            self.capture_fn(topk_ids)
+                        return hidden_states @ w_per_rank[rank]
+
+                mlp = SimpleNamespace(experts=_ExpertsCallable())
+                if chunked:
+                    out = qwen3_5_patch._pipelined_moe_reduce(
+                        mlp,
+                        h,
+                        logits,
+                        num_tokens=num_tokens,
+                        tp_size=tp_size,
+                        fp8_overlap=fp8_overlap,
+                        overlap=True,
+                        attn_partial=attn_per_rank[rank],
+                        layer_scale=False,
+                        ffn_layer_scale=None,
+                        num_chunks=num_chunks,
+                    )
+                else:
+                    out = mlp.experts(hidden_states=h, router_logits=logits)
+                    if fp8_overlap:
+                        out = mock.reduce_scatter(out, dim=0)
+                    else:
+                        out = mock.all_reduce(out + attn_per_rank[rank])
+                results[rank] = out
+                captures[rank] = captured[0]
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        monkeypatch.setattr(qwen3_5_patch, "get_tp_group", lambda: SimpleNamespace())
+        monkeypatch.setattr(
+            qwen3_5_patch,
+            "tensor_model_parallel_reduce_scatter",
+            lambda t, dim=0: mock.reduce_scatter(t, dim=dim),
+        )
+        monkeypatch.setattr(
+            qwen3_5_patch,
+            "tensor_model_parallel_all_reduce",
+            lambda t: mock.all_reduce(t),
+        )
+
+        threads = [threading.Thread(target=worker, args=(r,)) for r in range(tp_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, errors
+        return results, captures
+
+    ref_res, ref_cap = run_variant(chunked=False)
+    got_res, got_cap = run_variant(chunked=True)
+    for r in range(tp_size):
+        assert torch.equal(got_res[r], ref_res[r])
+        assert torch.equal(got_cap[r], ref_cap[r])
 
 
 def test_maybe_patch_rejects_sequence_parallel(

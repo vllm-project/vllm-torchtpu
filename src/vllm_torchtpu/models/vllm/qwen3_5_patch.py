@@ -47,7 +47,7 @@ from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5Model
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.collectives import quantized_all_gather
-from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+from vllm_torchtpu.layers.adapter import dense_sequence_parallel, token_padding
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.qwen3_next_patch import all_gather_sharded_stream
 
@@ -68,6 +68,146 @@ def _overlap_min_tokens(hidden_size: int, tp_size: int, element_size: int) -> in
     return (_MIN_PER_CHIP_SIZE_MB * 1024 * 1024 * tp_size) // (
         hidden_size * element_size
     )
+
+
+def _resolve_overlap_min_tokens(
+    hidden_size: int, tp_size: int, element_size: int
+) -> int:
+    override = envs.TPU_ATTN_MOE_OVERLAP_MIN_TOKENS
+    if override > 0:
+        return override
+    return _overlap_min_tokens(hidden_size, tp_size, element_size)
+
+
+def _async_reduce_scatter(tensor: torch.Tensor) -> torch.Tensor:
+    """Launch an async TP reduce-scatter along dim 0 when functional collectives
+    are available, falling back to synchronous reduce-scatter in mock tests."""
+    tp_group = get_tp_group()
+    device_group = getattr(tp_group, "device_group", None)
+    if device_group is not None:
+        from torch.distributed import _functional_collectives as funcol
+
+        return funcol.reduce_scatter_tensor(tensor, "sum", 0, device_group)
+    return tensor_model_parallel_reduce_scatter(tensor, 0)
+
+
+def _async_all_reduce(tensor: torch.Tensor) -> torch.Tensor:
+    """Launch an async TP all-reduce when functional collectives are available."""
+    tp_group = get_tp_group()
+    device_group = getattr(tp_group, "device_group", None)
+    if device_group is not None:
+        from torch.distributed import _functional_collectives as funcol
+
+        return funcol.all_reduce(tensor, "sum", device_group)
+    return tensor_model_parallel_all_reduce(tensor)
+
+
+def _wait_if_async(tensor: torch.Tensor) -> torch.Tensor:
+    from torch.distributed import _functional_collectives as funcol
+
+    if isinstance(tensor, funcol.AsyncCollectiveTensor):
+        return funcol.wait_tensor(tensor)
+    return tensor
+
+
+def _pipelined_moe_reduce(
+    mlp: Any,
+    h: torch.Tensor,
+    logits: torch.Tensor,
+    *,
+    num_tokens: int,
+    tp_size: int,
+    fp8_overlap: bool,
+    overlap: bool,
+    attn_partial: torch.Tensor,
+    layer_scale: bool,
+    ffn_layer_scale: torch.Tensor | None,
+    num_chunks: int,
+) -> torch.Tensor:
+    """Run MoE in ``num_chunks`` token chunks and overlap chunk ``c``'s async
+    collective (reduce-scatter or all-reduce) with chunk ``c + 1``'s MoE compute.
+
+    For ``fp8_overlap`` (sharded residual via ``reduce_scatter(dim=0)``), rows
+    are grouped as ``[tp_size, num_chunks, rows_per_rank_chunk, ...]`` so
+    ``cat([RS(chunk_0), ..., RS(chunk_{C-1})], dim=0)`` yields each rank's
+    exact contiguous slice ``[r * local_rows : (r + 1) * local_rows]``.
+    """
+    hidden_size = h.shape[-1]
+    num_experts = logits.shape[-1]
+    chunk_tokens = num_tokens // num_chunks
+    rows_per_rank_chunk = chunk_tokens // tp_size
+
+    if fp8_overlap:
+        h_4d = h.reshape(tp_size, num_chunks, rows_per_rank_chunk, hidden_size)
+        logits_4d = logits.reshape(
+            tp_size, num_chunks, rows_per_rank_chunk, num_experts
+        )
+    else:
+        h_chunks = h.split(chunk_tokens, dim=0)
+        logits_chunks = logits.split(chunk_tokens, dim=0)
+        attn_chunks = attn_partial.split(chunk_tokens, dim=0) if overlap else None
+
+    orig_capture = getattr(mlp.experts, "capture_fn", None)
+    captured_chunks: list[torch.Tensor] = []
+    if orig_capture is not None:
+        mlp.experts.capture_fn = captured_chunks.append
+
+    pending: list[torch.Tensor] = []
+    try:
+        for c in range(num_chunks):
+            if fp8_overlap:
+                h_c = h_4d[:, c].reshape(chunk_tokens, hidden_size)
+                logits_c = logits_4d[:, c].reshape(chunk_tokens, num_experts)
+
+                def _select_mask(
+                    mask: torch.Tensor, _c: int = c
+                ) -> torch.Tensor:
+                    return (
+                        mask[:num_tokens]
+                        .reshape(tp_size, num_chunks, rows_per_rank_chunk)[:, _c]
+                        .reshape(chunk_tokens)
+                    )
+            else:
+                h_c = h_chunks[c]
+                logits_c = logits_chunks[c]
+                start = c * chunk_tokens
+
+                def _select_mask(
+                    mask: torch.Tensor, _s: int = start
+                ) -> torch.Tensor:
+                    return mask[_s : _s + chunk_tokens]
+
+            with token_padding.padding_of_rows(_select_mask):
+                out_c = mlp.experts(hidden_states=h_c, router_logits=logits_c)
+            if layer_scale and ffn_layer_scale is not None:
+                out_c = out_c * (ffn_layer_scale.to(out_c.dtype)[0] + 1)
+            if fp8_overlap:
+                pending.append(_async_reduce_scatter(out_c))
+            else:
+                if overlap and attn_chunks is not None:
+                    out_c = out_c + attn_chunks[c]
+                pending.append(_async_all_reduce(out_c))
+    finally:
+        if orig_capture is not None:
+            mlp.experts.capture_fn = orig_capture
+
+    if orig_capture is not None and captured_chunks:
+        if fp8_overlap:
+            topk = captured_chunks[0].shape[-1]
+            # Inverse of [tp_size, num_chunks, rows_per_rank_chunk, topk]
+            stacked = torch.stack(
+                [
+                    ch.reshape(tp_size, rows_per_rank_chunk, topk)
+                    for ch in captured_chunks
+                ],
+                dim=1,
+            ).reshape(num_tokens, topk)
+            orig_capture(stacked)
+        else:
+            orig_capture(torch.cat(captured_chunks, dim=0))
+
+    reduced = [_wait_if_async(t) for t in pending]
+    return torch.cat(reduced, dim=0)
 
 
 def _is_sharded_residual_active(
@@ -143,14 +283,15 @@ def _patched_model_init(
             raise TypeError(msg)
         tp_size: int = layers[0].mlp.tp_size
         hidden_size: int = self.config.hidden_size
-        min_tokens = _overlap_min_tokens(hidden_size, tp_size, model_dtype.itemsize)
+        min_tokens = _resolve_overlap_min_tokens(
+            hidden_size, tp_size, model_dtype.itemsize
+        )
         for layer in layers:
             layer.uses_sharded_residual = True
             layer.fp8_overlap_min_tokens = min_tokens
         logger.info(
             "Qwen3.5 FP8 overlap all-gather is on for token buckets of at least "
-            "%d MiB per TP rank (%d tokens at %s, TP%d).",
-            _MIN_PER_CHIP_SIZE_MB,
+            "%d tokens at %s, TP%d.",
             min_tokens,
             str(model_dtype).removeprefix("torch."),
             tp_size,
@@ -204,7 +345,9 @@ def _overlap_forward(
     if layer_any.uses_sharded_residual:
         overlap = fp8_overlap
     else:
-        min_tokens = _overlap_min_tokens(attn.shape[-1], tp_size, attn.element_size())
+        min_tokens = _resolve_overlap_min_tokens(
+            attn.shape[-1], tp_size, attn.element_size()
+        )
         overlap = (
             shape_variants.can_branch_on_token_count() and num_tokens >= min_tokens
         )
@@ -228,6 +371,31 @@ def _overlap_forward(
             tensor_model_parallel_all_reduce(attn), residual
         )
         logits, _ = mlp.gate(h)
+    pipeline_chunks = envs.TPU_MOE_PIPELINE_CHUNKS
+    use_pipeline = (
+        pipeline_chunks > 1
+        and shape_variants.can_branch_on_token_count()
+        and num_tokens >= envs.TPU_MOE_PIPELINE_MIN_TOKENS
+        and num_tokens % (tp_size * pipeline_chunks if fp8_overlap else pipeline_chunks)
+        == 0
+    )
+    if use_pipeline:
+        return (
+            _pipelined_moe_reduce(
+                mlp,
+                h,
+                logits,
+                num_tokens=num_tokens,
+                tp_size=tp_size,
+                fp8_overlap=fp8_overlap,
+                overlap=overlap,
+                attn_partial=attn,
+                layer_scale=bool(self.layer_scale),
+                ffn_layer_scale=self.ffn_layer_scale if self.layer_scale else None,
+                num_chunks=pipeline_chunks,
+            ),
+            residual,
+        )
     out = mlp.experts(hidden_states=h, router_logits=logits)
     if self.layer_scale:
         out = out * (self.ffn_layer_scale.to(out.dtype)[0] + 1)
@@ -288,8 +456,6 @@ def maybe_patch_qwen3_5_attn_moe_overlap(
         return False
     if envs.USE_MOE_FUSED_EP_KERNEL:
         raise ValueError("TPU_ATTN_MOE_OVERLAP requires USE_MOE_FUSED_EP_KERNEL=False")
-    if envs.TPU_USE_ROUTING_MOE:
-        raise ValueError("TPU_ATTN_MOE_OVERLAP requires TPU_USE_ROUTING_MOE=False")
     if envs.TPU_MOE_SEQUENCE_PARALLEL:
         raise ValueError(
             "TPU_ATTN_MOE_OVERLAP requires TPU_MOE_SEQUENCE_PARALLEL=False"
