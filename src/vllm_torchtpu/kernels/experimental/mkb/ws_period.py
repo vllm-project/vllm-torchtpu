@@ -241,9 +241,13 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # scalar operands (rank, zeros, zeros) = plan.fsp, with the table second when it is in SMEM
     assert fp0.num_sp == 3 + tsmem, (fp0.num_sp, tsmem)
     # The c32 split layer's candidates body (sentinel picks; the scores read in place from VMEM on whole blocks).
+    # MKB_WS_CAND_DEPTH / MKB_WS_CAND_PAIR (probe knobs; default the served depth and pair 2): the slot lists' depth
+    # and the 128-row blocks picked together. Any value gives the same picks (a slot that runs out ends the row's
+    # pass and the next pass resumes after its last pick); they trade list work and vector spills for passes.
+    cand_depth = int(os.environ.get("MKB_WS_CAND_DEPTH", c32_layer.envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS))
     cp = msa_dcp.decode_candidates_parts(nrows, plan.width, block_size=page, topk=topk, init_blocks=0,
-                                         local_blocks=1, dcp=g.dcp * lanes,
-                                         depth=c32_layer.envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS,
+                                         local_blocks=1, dcp=g.dcp * lanes, depth=cand_depth,
+                                         pair=int(os.environ.get("MKB_WS_CAND_PAIR", "2")),
                                          sentinel=True, scores_in_vmem=nrows % msa_dcp._SLOT_ROWS == 0)
     idx_flat = idx_flat_chunks(os.environ.get("MKB_WS_IDX_FLAT", ""), t, plan.pages_per_step)
     if idx_flat:
