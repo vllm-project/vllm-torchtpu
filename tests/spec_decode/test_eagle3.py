@@ -1797,12 +1797,24 @@ def test_dp_dummy_draft_step_masks_all_rows_with_device_mask(monkeypatch):
     dummy = proposer._build_dp_dummy_draft()
     proposer._dp_dummy_draft_step(dummy, 0)
     proposer._dp_dummy_draft_step(dummy, 1)
+    proposer._forward_draft(
+        chunk=dummy.chunk,
+        input_ids=dummy.input_ids,
+        positions=dummy.positions,
+        target_hidden_states=dummy.target_hidden_states,
+        step_idx=0,
+        seq_lens_delta=0,
+        num_rejected_np=None,
+        num_tokens_padded=dummy.bucket,
+    )
 
-    assert len(seen_masks) == 2
+    assert len(seen_masks) == 3
     assert seen_masks[0][0] == 0 and seen_masks[0][1].shape == (32,)
     assert seen_masks[0][1].all()
     assert seen_masks[1][0] == 1 and seen_masks[1][1].shape == (dummy.loop_bucket,)
     assert seen_masks[1][1].all()
+    assert seen_masks[2][0] == 0 and seen_masks[2][1].shape == (32,)
+    assert seen_masks[2][1].tolist() == [False] * 8 + [True] * 24
 
 
 @pytest.mark.tpu_test

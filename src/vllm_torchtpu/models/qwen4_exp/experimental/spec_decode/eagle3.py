@@ -671,8 +671,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         later draft steps read. A draft declaring `supports_draft_rows`
         writes those caches for all tokens and evaluates the layer at the
         given rows. Excluded: IndexShare (its saved top-k rows are per
-        token), context parallelism (rows are rank-local) and EP-DP lockstep
-        (padding chunks replay full-width step-0 collectives).
+        token), context parallelism (rows are rank-local), EP-DP lockstep
+        (padding chunks replay full-width step-0 collectives), and
+        `tpu_moe_device_padding_mask` (vLLM marks `ForwardContext.is_padding`
+        dynamic along the token bucket dim).
         """
         if self.speculative_config.method != "mtp" or not getattr(
             self.draft_model, "supports_draft_rows", False
@@ -687,10 +689,12 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             self._share_mtp_indices
             or getattr(runner, "_pcp_enabled", False)
             or runner._dp_lockstep_enabled()
+            or token_padding.uses_device_qsl_mask(runner._token_padding_state)
         ):
             logger.warning_once(
                 "Row-selected draft step 0 is unsupported with IndexShare, "
-                "context parallelism or EP-DP lockstep; it runs at every token."
+                "context parallelism, EP-DP lockstep, or "
+                "tpu_moe_device_padding_mask; it runs at every token."
             )
             return False
         logger.info("MTP draft step 0 runs at each request's last token only.")
@@ -986,7 +990,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         is_padding = token_padding.build_device_padding_mask(
             attn_metadata,
             num_tokens,
-            state=getattr(self.runner, "_token_padding_state", None),
+            state=self.runner._token_padding_state,
         )
         with (
             set_model_tag("eagle_head"),
@@ -1156,11 +1160,16 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             )
         )
         num_tokens = input_ids.shape[0]
+        padding_state = self.runner._token_padding_state
+        if token_padding.uses_device_qsl_mask(padding_state):
+            raise NotImplementedError(
+                "tpu_moe_device_padding_mask does not support row-selected "
+                "draft step 0 (draft_rows)."
+            )
         is_padding = token_padding.build_device_padding_mask(
             attn_metadata,
             num_tokens,
-            state=getattr(self.runner, "_token_padding_state", None),
-            draft_rows=draft_rows,
+            state=padding_state,
         )
         with (
             set_model_tag("eagle_head"),
@@ -1358,7 +1367,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         is_padding = token_padding.build_device_padding_mask(
             loop_md,
             width,
-            state=getattr(self.runner, "_token_padding_state", None),
+            state=self.runner._token_padding_state,
         )
         with (
             set_model_tag("eagle_head"),
@@ -3190,12 +3199,17 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             kwargs["draft_rows"] = draft_rows
 
         model = self._draft_model_for_step(step_idx)
+        padding_state = self.runner._token_padding_state
+        if draft_rows is not None and token_padding.uses_device_qsl_mask(padding_state):
+            raise NotImplementedError(
+                "tpu_moe_device_padding_mask does not support row-selected "
+                "draft step 0 (draft_rows)."
+            )
         is_padding = token_padding.build_device_padding_mask(
             attn_metadata,
             num_tokens,
-            state=getattr(self.runner, "_token_padding_state", None),
+            state=padding_state,
             all_padded=all_padded,
-            draft_rows=draft_rows,
         )
         with (
             set_model_tag("eagle_head"),

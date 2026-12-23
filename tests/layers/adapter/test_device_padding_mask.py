@@ -367,32 +367,19 @@ def test_device_qsl_unavailable_context_never_reads_stale_zeros(monkeypatch) -> 
         token_padding.set_padding_state(None)
 
 
-def test_device_qsl_draft_rows_and_all_padded_never_upload() -> None:
-    state = token_padding.TokenPaddingState.create(
-        16, torch.device("cpu"), use_device_qsl_mask=True
-    )
-
-    def _fail_copy(*_args, **_kwargs):
-        raise AssertionError("unexpected H2D copy on local_padding_mask")
-
-    state.local_padding_mask.copy_ = _fail_copy  # type: ignore[method-assign]
+def test_device_qsl_all_padded_and_none_state_never_upload() -> None:
+    state = _device_state(16)
     meta = _attn_meta([0, 2, 5, 5])
     assert token_padding.build_device_padding_mask(meta, 8, state=None) is None
+    assert token_padding.uses_device_qsl_mask(None) is False
+    assert token_padding.uses_device_qsl_mask(state) is True
 
-    draft_rows = torch.full((16,), -1, dtype=torch.int32)
-    draft_rows[:3] = torch.tensor([1, 3, 4], dtype=torch.int32)
-    mask = token_padding.build_device_padding_mask(
-        meta, 8, state=state, draft_rows=draft_rows
+    dummy_mask = token_padding.build_device_padding_mask(
+        meta, 8, state=state, all_padded=True
     )
-    assert mask is not None
-    assert mask.shape == (16,) and mask.dtype == torch.bool
-    assert mask.tolist() == [False] * 3 + [True] * 13
-
-    dummy_rows_mask = token_padding.build_device_padding_mask(
-        meta, 8, state=state, draft_rows=draft_rows, all_padded=True
-    )
-    assert dummy_rows_mask is not None
-    assert dummy_rows_mask.shape == (16,) and dummy_rows_mask.all()
+    assert dummy_mask is not None
+    assert dummy_mask.shape == (8,) and dummy_mask.dtype == torch.bool
+    assert dummy_mask.all()
 
 
 def test_device_qsl_dummy_run_masks_every_row_without_recompile(monkeypatch) -> None:

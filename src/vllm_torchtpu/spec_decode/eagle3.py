@@ -664,7 +664,7 @@ class Eagle3Proposer:
         is_padding = token_padding.build_device_padding_mask(
             attn_metadata,
             num_tokens,
-            state=getattr(self.runner, "_token_padding_state", None),
+            state=self.runner._token_padding_state,
         )
         with (
             set_model_tag("eagle_head"),

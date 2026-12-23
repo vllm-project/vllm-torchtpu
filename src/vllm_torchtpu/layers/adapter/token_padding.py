@@ -190,13 +190,12 @@ def _device_padding_mask_from_qsl_impl(
 _device_padding_mask_from_qsl_compiled = tpu_compile(_device_padding_mask_from_qsl_impl)
 
 
-def _device_padding_mask_from_rows_impl(rows: torch.Tensor) -> torch.Tensor:
-    return rows < 0
-
-
-_device_padding_mask_from_rows_compiled = tpu_compile(
-    _device_padding_mask_from_rows_impl
-)
+def uses_device_qsl_mask(state: Any) -> bool:
+    """Whether `state` derives `ForwardContext.is_padding` on-device."""
+    return (
+        isinstance(state, (TokenPaddingState, _RowSubsetPadding))
+        and state.use_device_qsl_mask
+    )
 
 
 def _extract_non_pcp_qsl(
@@ -245,40 +244,20 @@ def build_device_padding_mask(
     state: "TokenPaddingState | _RowSubsetPadding | None" = None,
     query_start_loc: torch.Tensor | None = None,
     all_padded: bool = False,
-    draft_rows: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Build bool `ForwardContext.is_padding` on-device from
-    `query_start_loc[-1]` (or `draft_rows < 0` for row-selected draft steps)
-    when `state.use_device_qsl_mask` is enabled."""
-    if (
-        not isinstance(state, (TokenPaddingState, _RowSubsetPadding))
-        or not state.use_device_qsl_mask
-    ):
+    """Build bool `ForwardContext.is_padding` [num_tokens] on-device from
+    `query_start_loc[-1]` when `state.use_device_qsl_mask` is enabled."""
+    if not uses_device_qsl_mask(state):
         return None
     base: Any = state
     while isinstance(base, _RowSubsetPadding):
         base = base._base
     qsl = _extract_non_pcp_qsl(attn_metadata, fallback_qsl=query_start_loc)
-    on_tpu_eager = qsl.device.type == "tpu" and not torch.compiler.is_compiling()
     if all_padded:
         qsl = base.zero_qsl_like(qsl)
-        mask_len = num_tokens if draft_rows is None else draft_rows.shape[0]
-        fn = (
-            _device_padding_mask_from_qsl_compiled
-            if on_tpu_eager
-            else _device_padding_mask_from_qsl_impl
-        )
-        return fn(qsl, mask_len)
-    if draft_rows is not None:
-        rows_fn = (
-            _device_padding_mask_from_rows_compiled
-            if on_tpu_eager
-            else _device_padding_mask_from_rows_impl
-        )
-        return rows_fn(draft_rows)
     fn = (
         _device_padding_mask_from_qsl_compiled
-        if on_tpu_eager
+        if qsl.device.type == "tpu" and not torch.compiler.is_compiling()
         else _device_padding_mask_from_qsl_impl
     )
     return fn(qsl, num_tokens)
