@@ -142,19 +142,19 @@ def test_mask_invalid_v_defaults_by_layout():
     assert explicit.mask_invalid_v is True
 
 
-def _wide_prefill_blocks(
-    generation: int,
-    chip_version: str,
-    mxu_column_size: int,
-    num_heads: int = 32,
-    kv_dtype=jnp.bfloat16,
-    num_kv_heads: int | None = None,
+def _v7x_prefill_blocks(
+    num_q_heads: int,
+    num_kv_heads: int,
+    dtype=jnp.bfloat16,
+    generation: int = 7,
+    chip_version: str = "v7x",
+    mxu_column_size: int = 256,
 ):
-    # 32 Q / 32 KV heads bf16, 512-token pages: bq_sz = bkv_sz = 512 does not fit
-    # VMEM at batch_size=1 on v7x.
+    """Prefill block sizes for head_dim 128, 512-token pages, HEAD_ALONG_SUBLANE,
+    64 MiB VMEM, on the mocked TPU generation."""
     model_cfg = configs.ModelConfigs(
-        num_q_heads=num_heads,
-        num_kv_heads=num_heads if num_kv_heads is None else num_kv_heads,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
         head_dim=128,
         mask_value=-1e9,
     )
@@ -164,7 +164,7 @@ def _wide_prefill_blocks(
         total_q_tokens=512,
         num_page_indices=8 * 17,
         dtype_q=jnp.bfloat16,
-        dtype_kv=kv_dtype,
+        dtype_kv=dtype,
         dtype_out=jnp.bfloat16,
         kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
     )
@@ -179,25 +179,26 @@ def _wide_prefill_blocks(
 
 
 def test_prefill_bq_falls_back_on_v7x_when_page_aligned_tile_does_not_fit():
-    prefill = _wide_prefill_blocks(7, "v7x", 256)
+    # bf16, 32 Q / 32 KV heads: bq_sz = bkv_sz = 512 does not fit at batch_size=1.
+    prefill = _v7x_prefill_blocks(32, 32)
     assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (128, 512, 1)
 
 
 def test_prefill_bq_fallback_is_gated_to_v7x():
-    prefill = _wide_prefill_blocks(6, "v6e", 128)
+    prefill = _v7x_prefill_blocks(
+        32, 32, generation=6, chip_version="v6e", mxu_column_size=128
+    )
     assert prefill.bq_sz == prefill.bkv_sz
 
 
 def test_prefill_tile_grows_when_it_fits():
     # 6 Q / 1 KV heads bf16: the 512 tile fits, so step 2 still grows it.
-    prefill = _wide_prefill_blocks(7, "v7x", 256, num_heads=6, num_kv_heads=1)
+    prefill = _v7x_prefill_blocks(6, 1)
     assert prefill.bkv_sz > 512
     assert prefill.bq_sz == prefill.bkv_sz
 
 
 def test_prefill_fallback_tile_does_not_grow():
     # e4m3, 24 Q / 24 KV heads: the fallback tile fits, growing it does not.
-    prefill = _wide_prefill_blocks(
-        7, "v7x", 256, num_heads=24, kv_dtype=jnp.float8_e4m3fn
-    )
+    prefill = _v7x_prefill_blocks(24, 24, dtype=jnp.float8_e4m3fn)
     assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (128, 512, 1)
