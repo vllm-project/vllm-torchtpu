@@ -71,6 +71,7 @@ class KernelBlockTable(BlockTable):
             table.device,
             table.cp_kv_cache_interleave_size,
             slot_mapping_mode=table.slot_mapping_mode,
+            dcp_sharded=table.dcp_sharded,
         )
         kernel_table.kv_cache_block_size = table.block_size
         kernel_table.blocks_per_kv_block = split

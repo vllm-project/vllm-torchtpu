@@ -481,20 +481,25 @@ def calculate_block_sizes(
     prefill_batch_size = 2
 
     # Decode visits about bkv_sz + W - 1 KV rows per sequence, so growing decode
-    # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to the measured
-    # case: TPU v7x with W=1024 (Gemma 4).
+    # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to measured TPU v7x
+    # window sizes; W=512 also caps prefill tiles to the window size.
     decode_max_bkv_sz: int | None = None
-    if tpu_info.generation == 7 and model_cfgs.sliding_window == 1024:
-        decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+    prefill_max_bkv_sz: int | None = None
+    if tpu_info.generation == 7 and model_cfgs.sliding_window in (512, 1024):
+        bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
         decode_max_bkv_sz = utils.align_to(
-            max(decode_bkv_stride, model_cfgs.sliding_window // 2),
-            decode_bkv_stride,
+            max(bkv_stride, model_cfgs.sliding_window // 2),
+            bkv_stride,
         )
+        if model_cfgs.sliding_window == 512:
+            prefill_max_bkv_sz = utils.align_to(model_cfgs.sliding_window, bkv_stride)
 
     decode_block_sizes = find_best_block_sizes(
         decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
     )
-    prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
+    prefill_block_sizes = find_best_block_sizes(
+        prefill_batch_size, max_bkv_sz=prefill_max_bkv_sz
+    )
 
     return decode_block_sizes, prefill_block_sizes
 

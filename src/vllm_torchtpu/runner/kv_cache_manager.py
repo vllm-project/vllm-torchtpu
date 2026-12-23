@@ -663,6 +663,10 @@ class KVCacheManager:
                             dtype=self.runner.kv_cache_dtype,
                             page_size_padded=page_size_padded,
                             sliding_window=attn_module.sliding_window,
+                            dcp_sharded=(
+                                self.runner.parallel_config.decode_context_parallel_size
+                                == 1
+                            ),
                         )
                     else:
                         kv_cache_spec[layer_name] = FullAttentionSpec(
