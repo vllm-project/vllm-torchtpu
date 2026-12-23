@@ -152,7 +152,7 @@ def test_ep_moe_bitwise(t, layer):
         assert np.array_equal(resout[r].view(np.uint16), ka_res[r].view(np.uint16)), r
 
 
-@pytest.mark.parametrize("overlap", ["a", "b", "b2,d", "a,b,d", "a,b2,d", "h", "a,d,h"])
+@pytest.mark.parametrize("overlap", ["a", "b", "b2,d", "a,b,d", "a,b2,d", "h", "a,d,h", "a,d,e,h"])
 def test_ep_moe_overlap_bitwise(overlap):
     """MKB_EP_OVERLAP schedules (shared expert under the routed weight stream, early weight DMAs, no mask pass):
     the same bits."""

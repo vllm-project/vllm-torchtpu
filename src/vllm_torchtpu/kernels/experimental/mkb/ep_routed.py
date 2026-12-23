@@ -123,6 +123,9 @@ def overlap_knobs(spec=None, t=None):
       d   no row-mask pass before the combine: the stream out buffer is zeroed in the stream prologue (under the
           weight DMAs, needs a; else ahead of the stream) so rows past the prefix are 0 as the mask would make them;
           the combine adds into the shared part directly (bf16(shared + bf16(comb @ out)), no routed buffer pass).
+      e   the stream's first `slots` weight-chunk DMAs (one per ring slot) start right after the hit counts, ahead
+          of the replica moves / route prep / entry scan, when the routes alone fix the stream's first entry
+          (first_native); with h the shared expert runs under them too.
       h   the shared expert (the parent's pre) and d's zeroing run right after the hit counts, ahead of the replica
           moves and the route prep, which use neither: their vector / MXU work and the moves' scalar chain share one
           basic block, so the scheduler can put them in the same bundles instead of one after the other.
@@ -138,10 +141,38 @@ def overlap_knobs(spec=None, t=None):
         assert not bad_t, f"MKB_EP_OVERLAP={raw!r}"
         raw = table.get(str(t), table.get("*", "")) if t is not None else table.get("*", "")
     knobs = frozenset(k.strip() for k in raw.replace("+", ",").split(",") if k.strip())
-    bad = knobs - {"a", "b", "b2", "d", "h"}
+    bad = knobs - {"a", "b", "b2", "d", "e", "h"}
     shared_at = knobs & {"b", "b2", "h"}  # where the shared expert runs (else a's prologue / Kernel A)
     assert not bad and len(shared_at) <= 1, f"MKB_EP_OVERLAP={raw!r}"
     return knobs
+
+
+def first_native(hit_s, mv_s, start_s, g: EpGeom):
+    """(known, group): known when this rank's stream's first entry is fixed before the replica moves run: the lowest
+    native group whose logical expert is hit has no copy in the moves table (only copied experts move, and then
+    whole: moe_replica_assign._moves_kernel), so it keeps its routes, every lower native group has none, and the
+    redundant groups come after the natives. hit_s SMEM [1, E] (hit counts), mv_s SMEM [2 * num_moves], start_s
+    SMEM [1] (rank * groups)."""
+    e0 = start_s[0] // g.groups * g.local
+    grp = jnp.int32(g.local)
+    for j in reversed(range(g.local)):
+        grp = jnp.where(hit_s[0, e0 + j] > 0, j, grp)
+    copied = jnp.bool_(False)
+    for i in range(g.num_moves):
+        copied = jnp.logical_or(copied, mv_s[2 * i] == e0 + grp)
+    return jnp.logical_and(grp < g.local, jnp.logical_not(copied)), grp
+
+
+def first_copies(g: EpGeom, w1, s1, ring, grp):
+    """The stream's DMAs of group grp's first `slots` gate_up chunks, one per ring slot (its prologue and step 0
+    start them; gmm_decode_stream issued=); ring = gmm_decode_stream.ring_refs of the stream's scratch."""
+    if g.slots * g.chunk > g.h:
+        raise ValueError(f"MKB_EP_OVERLAP knob e starts one gate_up chunk per ring slot: {g.slots} slots of "
+                         f"{g.chunk} rows exceed the {g.h} gate_up rows")
+    w_ref, s_ref, wsem = ring
+    kbc = g.chunk // (w1.shape[1] // s1.shape[1])
+    return [cp for i in range(g.slots)
+            for cp in gds.weight_chunk_copies(w1, s1, w_ref, s_ref, wsem, grp, i, i, g.chunk, kbc)]
 
 
 def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, g: EpGeom, skern,
@@ -171,6 +202,14 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     c0 = pltpu.make_async_copy(hit_v, hit_s, sem.at[0])
     c1 = pltpu.make_async_copy(load_v, load_s, sem.at[1])
     c0.start(); c1.start(); c0.wait(); c1.wait()
+    issued = None
+    if "e" in ovl:  # the first entry's first chunks, as the stream's prologue and step 0 would start them
+        issued, grp = first_native(hit_s, mv_s, start_s, g)
+
+        @pl.when(issued)
+        def _():
+            for cp in first_copies(g, w1, s1, gds.ring_refs(sscr), grp):
+                cp.start()
     def zero_out():  # knob d: rows past the stream's prefix read as 0 (what the row mask gives)
         o_v[...] = jnp.zeros(o_v.shape, o_v.dtype)
 
@@ -209,6 +248,7 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
             zero_out()
 
     probe_ns = os.environ.get("MKB_EP_PROBE") == "no_stream"
+    assert not (probe_ns and issued is not None), "MKB_EP_PROBE=no_stream: no knob e"
     if "a" in ovl and not probe_ns:
         c2.wait()
         # With no local route the stream skips its prologue: o_v stays unwritten (masked / zeroed below).
@@ -238,6 +278,8 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
             hooks["pre"] = stream_pre
         if under:
             hooks["under"] = tuple(under)
+        if issued is not None:
+            hooks["issued"] = issued
         skern(sz_s.at[0], go_s, x_v, w1, s1, w2, s2, o_v, mask_v, *sscr, **hooks)
     # 6. row mask + combine (served: where(row_mask != 0, out, 0); bf16(comb @ out)).
     o = o_v[pl.ds(0, rows), :]

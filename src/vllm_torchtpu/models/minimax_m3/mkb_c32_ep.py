@@ -24,7 +24,7 @@ Per-bucket form (TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM): "<T>=<ar>[:s<slots>][:
 "48=hier_full:ovl=a+b;64=rh_i8@4:s3:ovl=a+b2+d;96=rh_bf16@4:s3:ovl=a+b2+d". <ar> is Kernel A's in-kernel AR form
 (ep_layer.ep_moe ar=): flat | hier_full | hier_ag | rh_bf16 | rh_i8 | rh_i8rs (rh: "@parts"); s<slots>: the routed
 weight stream's slots (a DMA depth: same bits); v<MiB>: the op's vmem limit (16..63; a tighter limit keeps XLA's
-prefetches across the op in flight; same bits; absent = ep_moe default / MKB_EP_VMEM_MIB); ovl: ep_routed.overlap_knobs (a, b, b2, d, h; "+" or "," joined; same
+prefetches across the op in flight; same bits; absent = ep_moe default / MKB_EP_VMEM_MIB); ovl: ep_routed.overlap_knobs (a, b, b2, d, e, h; "+" or "," joined; same
 bits). "T:<ar>" entries and "," between entries (62's MKB_C32B_FORM, e.g. "48:hier_ag,64:rh_i8@4") parse too.
 Every listed bucket needs a form entry. The bucket selection is static (a shape guard, as SKIP_TOKENS), never an
 in-graph cond.

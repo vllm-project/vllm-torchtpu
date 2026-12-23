@@ -154,6 +154,31 @@ def eligible(
     return None
 
 
+def weight_chunk_copies(w_hbm, s_hbm, w_ref, s_ref, wsem, e, r, slot, chunk, kbc):
+    """The stream's DMAs of k-slice r (chunk rows) of group e's weights and
+    block scales into ring slot `slot`."""
+    return (
+        pltpu.make_async_copy(
+            w_hbm.at[e, pl.ds(pl.multiple_of(r * chunk, chunk), chunk)],
+            w_ref.at[slot],
+            wsem.at[slot, 0],
+        ),
+        pltpu.make_async_copy(
+            s_hbm.at[e, pl.ds(r * kbc, kbc), 0], s_ref.at[slot], wsem.at[slot, 1]
+        ),
+    )
+
+
+# The weight ring (weight slots, scale slots, their DMA semaphores): their
+# indices in gmm_decode_stream_mlp's parts= scratch.
+RING_AT = (4, 5, 8)
+
+
+def ring_refs(scratch):
+    """The stream's weight ring among its parts= scratch (refs or shapes)."""
+    return tuple(scratch[i] for i in RING_AT)
+
+
 def _kernel(*refs, rcap: int = 0, overlap: str = "", combine_cols: int = 0, **kw):
     """Plain: lhs rows in, routed out rows out. With rcap > 0 (fold): hidden
     states in, combined token rows out (see gmm_decode_stream_fold)."""
@@ -232,11 +257,17 @@ def _stream(
     fold: "_Fold | None" = None,
     pre=None,
     under=(),
+    issued=None,
 ):
-    """pre / under: parent hooks (mkb ep_routed overlap knobs; default none = the served body). pre() runs once the
+    """pre / under / issued: parent hooks (mkb ep_routed overlap knobs; default none = the served body). pre() runs once the
     first slots - 1 weight-chunk DMAs are in flight and before entry 0's lhs copy starts (so it may still write the
     lhs rows); it is skipped when no chunk streams. under[i]() runs in step i, after that step's weight DMA issue
-    and before its waits (all slots chunks in flight), or after the stream when it has at most i steps."""
+    and before its waits (all slots chunks in flight), or after the stream when it has at most i steps.
+    issued (a traced bool): when true, the parent has already started the
+    first `slots` weight chunks, one per ring slot (entry 0's first gate_up
+    k-slices, weight_chunk_copies(w1, s1, ..., e=entry 0's group, r=i,
+    slot=i)), so neither the prologue nor step 0 does; entry 0 must exist and
+    be that group (the parent knows it from the routes alone)."""
     k1 = w1_hbm.shape[1]
     n = w1_hbm.shape[2]
     f = w2_hbm.shape[1]
@@ -248,6 +279,9 @@ def _stream(
     kbc = chunk // qb
     act_cols = math.gcd(chunk, _ACT_COLS)
     h_slot = 2 if fold is None else 0
+    assert issued is None or (fold is None and slots <= c1), (
+        "issued: plain stream, first chunks all gate_up"
+    )
 
     # Entries in row order: each hit group split as gmm_v2's fill_metadata
     # splits it into tiles of at most mcap rows from the slab start.
@@ -328,22 +362,14 @@ def _stream(
 
     def chunk_copies(t, w1_side: bool):
         """The weight and scale copies of chunk t from rhs1 or rhs2."""
-        slot = t % slots
         c = t % ce
         e = ent_ref[0, t // ce]
         if w1_side:
             w_hbm, s_hbm, r = w1_hbm, s1_hbm, jnp.where(c < c1, c, 0)
         else:
             w_hbm, s_hbm, r = w2_hbm, s2_hbm, jnp.where(c < c1, 0, c - c1)
-        return (
-            pltpu.make_async_copy(
-                w_hbm.at[e, pl.ds(pl.multiple_of(r * chunk, chunk), chunk)],
-                w_ref.at[slot],
-                wsem.at[slot, 0],
-            ),
-            pltpu.make_async_copy(
-                s_hbm.at[e, pl.ds(r * kbc, kbc), 0], s_ref.at[slot], wsem.at[slot, 1]
-            ),
+        return weight_chunk_copies(
+            w_hbm, s_hbm, w_ref, s_ref, wsem, e, r, t % slots, chunk, kbc
         )
 
     def start_chunk(t):
@@ -498,8 +524,11 @@ def _stream(
             for cp in _fold_hidden_copies(fold, x_ref.at[h_slot], xsem.at[0], chunk, 0):
                 cp.start()
         for i in range(slots - 1):
+            todo = i < num_chunks
+            if issued is not None:
+                todo = jnp.logical_and(todo, jnp.logical_not(issued))
 
-            @pl.when(i < num_chunks)
+            @pl.when(todo)
             def _():
                 start_chunk(i)
 
@@ -515,8 +544,12 @@ def _stream(
 
         def body(t, carry):
             nxt = t + slots - 1
+            todo = nxt < num_chunks
+            if issued is not None:  # chunk slots - 1 too (step 0's)
+                later = jnp.logical_or(t > 0, jnp.logical_not(issued))
+                todo = jnp.logical_and(todo, later)
 
-            @pl.when(nxt < num_chunks)
+            @pl.when(todo)
             def _():
                 start_chunk(nxt)
 
