@@ -46,10 +46,16 @@ from .constants import (
     VECTOR_SUB_BYTE_ELEMENTS_PER_WORD,
 )
 from .geometry import (
+    HostTableResidency,
+    HostTableSpec,
     LayerCounts,
     ModelGeometry,
     SparseAttnSpec,
+    _slice_host_tables,
+    balanced_pp_stage_ranges,
     count_layer_types,
+    host_table_hbm_fraction,
+    host_table_resident_scale,
     layer_ffn_kinds,
 )
 from .occupancy import (
@@ -322,6 +328,15 @@ def resolve_mtp_dtypes(dtypes: Dtypes) -> Dtypes:
     )
 
 
+def role_dtype_bytes(
+    dtypes: Dtypes, role: Literal["w_expert", "w_dense", "w_aux"]
+) -> float:
+    """Return byte width for a named weight dtype role."""
+    return {"w_expert": dtypes.w_expert, "w_aux": dtypes.w_aux}.get(
+        role, dtypes.w_dense
+    )
+
+
 def _is_unit_dtypes(dtypes: Dtypes) -> bool:
     """Return True when every tensor role byte width equals 1.0 (element mode)."""
     return (
@@ -334,6 +349,22 @@ def _is_unit_dtypes(dtypes: Dtypes) -> bool:
         and dtypes.router == 1.0
         and dtypes.lm_head == 1.0
     )
+
+
+def host_table_elem_bytes(spec: HostTableSpec, dtypes: Dtypes) -> float:
+    """Return bytes per host-table element, yielding 1.0 under unit dtypes."""
+    if _is_unit_dtypes(dtypes):
+        return 1.0
+    if spec.fixed_elem_bytes > 0.0:
+        return spec.fixed_elem_bytes
+    return role_dtype_bytes(dtypes, spec.table_dtype_role) + max(0.0, spec.scale_ratio)
+
+
+def _host_table_h2d_bytes_per_tok(spec: HostTableSpec, dtypes: Dtypes) -> float:
+    """Return per-token H2D/lookup transfer bytes for one host table."""
+    if spec.h2d_elems_per_tok > 0.0:
+        return spec.h2d_elems_per_tok * host_table_elem_bytes(spec, dtypes)
+    return max(0.0, spec.h2d_bytes_per_tok)
 
 
 def _is_tp_dcp_span(geometry: ModelGeometry) -> bool:
@@ -516,6 +547,7 @@ class StepShape:
     prefill_tokens: int = 0
     prefix_hit_rate: float = 0.0
     shared_prefix_tokens: int = 0
+    host_table_residency: HostTableResidency = "auto"
     _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -532,6 +564,7 @@ class StepShape:
                     self.prefill_tokens,
                     self.prefix_hit_rate,
                     self.shared_prefix_tokens,
+                    self.host_table_residency,
                 )
             ),
         )
@@ -569,6 +602,7 @@ class ModuleCost:
     int8_flops_envelope: float | None = None
     int4_flops_envelope: float | None = None
     strict_collectives: tuple[tuple[Collective, int], ...] | None = None
+    pcie_h2d_s: float = 0.0
 
     @property
     def ici_bytes(self) -> float:
@@ -903,6 +937,7 @@ class _StepContext:
     )
     unpadded_linear: bool = False
     chip: ChipSpec = field(default_factory=lambda: CHIPS["tpu7x"])
+    host_table_residency: HostTableResidency = "auto"
 
 
 @dataclass(frozen=True, slots=True)
@@ -4134,6 +4169,8 @@ def _compute_ple_cost(
     eval_context: _StepContext,
 ) -> ModuleCost | None:
     """Compute ModuleCost for Per-Layer Embedding (PLE)."""
+    if any(spec.name == "ple" for spec in geometry.host_tables):
+        return None
     if "ple" not in geometry.layer_types and geometry.ple_dim <= 0:
         return None
     if geometry.ple_dim <= 0:
@@ -4237,6 +4274,152 @@ def _pp_p2p_collective(
         parallel.pp,
         parallel,
     )
+
+
+def _host_table_module_cost(
+    table_slice: tuple[HostTableSpec, int, float],
+    parallel: Parallel,
+    dtypes: Dtypes,
+    eval_context: _StepContext,
+    *,
+    num_layers: int = 1,
+) -> ModuleCost:
+    """Build one host-table ModuleCost using an explicit per-stage scale."""
+    spec, spec_index, stage_scale = table_slice
+    tp = max(1, parallel.tp)
+    pcie_bw = eval_context.chip.pcie_bw
+    has_pcie = pcie_bw > 0.0 and math.isfinite(pcie_bw)
+    cores_per_chip = max(1, eval_context.chip.cores_per_chip)
+    hbm_fraction = host_table_hbm_fraction(
+        spec,
+        spec_index,
+        eval_context.host_table_residency,
+        num_layers=num_layers,
+    )
+    offload_fraction = 1.0 - hbm_fraction
+    proj_elems = float(spec.dense_proj_params) * stage_scale / float(tp)
+    proj_bytes = role_dtype_bytes(dtypes, spec.dense_proj_dtype_role)
+    proj_dtype = {
+        "w_expert": dtypes.w_expert_dtype,
+        "w_aux": dtypes.w_aux_dtype,
+    }.get(spec.dense_proj_dtype_role, dtypes.w_dense_dtype)
+    proj_flops = _route_matmul_flops(
+        eval_context.rows,
+        proj_elems,
+        proj_bytes,
+        dtypes.act,
+        chip=eval_context.chip,
+        weight_dtype=proj_dtype,
+    )
+    tp_divisor = float(tp) if spec.shard_axis == "tp" else 1.0
+    ranks_per_chip = (
+        parallel.ranks_per_chip
+        if parallel.ranks_per_chip is not None
+        else eval_context.chip.cores_per_chip
+    )
+    eff_chip_tp = max(1, min(tp, max(1, ranks_per_chip)))
+    if spec.shard_axis == "tp":
+        pcie_tp_divisor = float(tp)
+    elif spec.shard_axis == "dp_local":
+        pcie_tp_divisor = float(eff_chip_tp)
+    else:
+        pcie_tp_divisor = 1.0
+    lookup_scale = host_table_resident_scale(
+        spec, spec_index, eval_context.host_table_residency, stage_scale
+    )
+    h2d_bytes_per_tok = _host_table_h2d_bytes_per_tok(spec, dtypes)
+    hbm_bytes = (
+        proj_elems * proj_bytes
+        + hbm_fraction
+        * float(eval_context.rows)
+        * (h2d_bytes_per_tok / tp_divisor)
+        * lookup_scale
+    )
+    active_ranks_per_chip = float(max(1, min(cores_per_chip, max(1, ranks_per_chip))))
+    pcie_h2d_s = (
+        offload_fraction
+        * float(eval_context.rows)
+        * active_ranks_per_chip
+        * (h2d_bytes_per_tok / pcie_tp_divisor)
+        * stage_scale
+        / pcie_bw
+        if (offload_fraction > 0.0 and h2d_bytes_per_tok > 0.0 and has_pcie)
+        else 0.0
+    )
+    return ModuleCost(
+        name=f"host_table_{spec.name}",
+        hbm_bytes=hbm_bytes,
+        hbm_bytes_min=hbm_bytes,
+        fp8_flops=proj_flops.fp8,
+        bf16_flops=proj_flops.bf16,
+        fp4_flops=proj_flops.fp4,
+        int8_flops=proj_flops.int8,
+        int4_flops=proj_flops.int4,
+        pcie_h2d_s=pcie_h2d_s,
+    )
+
+
+def _host_table_mod_matmul_time_s(mod: ModuleCost, chip: ChipSpec) -> float:
+    """Estimate routed matrix-unit time for one host-table module."""
+    return (
+        (mod.fp8_flops / chip.fp8_flops if chip.fp8_flops > 0.0 else 0.0)
+        + (mod.bf16_flops / chip.bf16_flops if chip.bf16_flops > 0.0 else 0.0)
+        + (mod.fp4_flops / chip.fp4_flops if chip.fp4_flops > 0.0 else 0.0)
+        + (mod.int8_flops / chip.int8_flops if chip.int8_flops > 0.0 else 0.0)
+        + (mod.int4_flops / chip.int4_flops if chip.int4_flops > 0.0 else 0.0)
+    )
+
+
+def _compute_host_table_costs(
+    geometry: ModelGeometry,
+    parallel: Parallel,
+    dtypes: Dtypes,
+    eval_context: _StepContext,
+) -> list[ModuleCost]:
+    """Compute dense projection, HBM lookup, and chip-scoped PCIe H2D costs."""
+    if not geometry.host_tables:
+        return []
+    pp = max(1, parallel.pp)
+    if pp == 1 or geometry.num_layers <= 0:
+        return [
+            _host_table_module_cost(
+                (spec, idx, eval_context.pp_scale),
+                parallel,
+                dtypes,
+                eval_context,
+                num_layers=geometry.num_layers,
+            )
+            for idx, spec in enumerate(geometry.host_tables)
+        ]
+    hbm_bw = eval_context.chip.hbm_bw
+    best_rank: tuple[float, float] = (-1.0, -1.0)
+    best_mods: list[ModuleCost] = []
+    for start_layer, end_layer in balanced_pp_stage_ranges(geometry.num_layers, pp):
+        stage_tables = _slice_host_tables(
+            geometry.host_tables, start_layer, end_layer, geometry.num_layers
+        )
+        stage_mods = [
+            _host_table_module_cost(
+                (spec, idx, 1.0),
+                parallel,
+                dtypes,
+                eval_context,
+                num_layers=end_layer - start_layer,
+            )
+            for idx, spec in enumerate(stage_tables)
+        ]
+        hbm_t = (
+            sum(mod.hbm_bytes for mod in stage_mods) / hbm_bw if hbm_bw > 0.0 else 0.0
+        )
+        mm_t = sum(
+            _host_table_mod_matmul_time_s(mod, eval_context.chip) for mod in stage_mods
+        )
+        pcie_t = sum(mod.pcie_h2d_s for mod in stage_mods)
+        stage_rank = (max(hbm_t, mm_t, pcie_t), hbm_t + mm_t + pcie_t)
+        if stage_rank > best_rank:
+            best_rank = stage_rank
+            best_mods = stage_mods
+    return best_mods
 
 
 def _compute_lm_head_cost(
@@ -4598,6 +4781,7 @@ def _pass_costs_cached(
         activation_model=activation_model,
         unpadded_linear=unpadded_linear,
         chip=eff_chip,
+        host_table_residency=shape.host_table_residency,
     )
 
     counts = count_layer_types(geometry)
@@ -4687,6 +4871,10 @@ def _pass_costs_cached(
             (pp_scale, rows, decode_rows, shape.batch, eff_chip, include_lm_head),
         )
     )
+    if geometry.host_tables:
+        out.extend(
+            _compute_host_table_costs(geometry, eff_parallel, dtypes, eval_context)
+        )
     return tuple(out)
 
 

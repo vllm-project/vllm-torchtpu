@@ -3206,7 +3206,9 @@ def test_spec_draft_dcp_clamp_unpadded_flags_and_valid_kv_splits() -> None:
         include_lm_head=False,
         zero_weights=True,
     )
-    mods_off, zero_off = step._eval_unpadded_modules(msa, chip, par_tp4, sh, unpad_off)
+    mods_off, zero_off, _, _ = step._eval_unpadded_modules(
+        msa, chip, par_tp4, sh, unpad_off
+    )
     mod_names = {m.name for m in mods_off}
     assert "embed" not in mod_names
     assert "lm_head" not in mod_names

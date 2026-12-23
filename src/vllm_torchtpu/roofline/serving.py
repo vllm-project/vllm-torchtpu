@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from .chips import ChipSpec, SliceTopology
-    from .geometry import ModelGeometry
+    from .geometry import HostTableResidency, ModelGeometry
     from .modules import Dtypes
 
 _MIN_ACCEPTANCE_LENGTH = 1.0
@@ -43,6 +43,7 @@ class ServingRequest:
     spec_window: int = 0
     acceptance_length: float | None = None
     collective_latency_us: float | None = None
+    host_table_residency: HostTableResidency = "auto"
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +156,7 @@ def plan(
                     batch=concurrency,
                     context=request.context,
                     spec_k=request.spec_window,
+                    host_table_residency=request.host_table_residency,
                 ),
                 opts,
             )
@@ -163,7 +165,12 @@ def plan(
                 geometry,
                 chip,
                 parallel,
-                StepShape(batch=concurrency, rows_per_seq=1, context=request.context),
+                StepShape(
+                    batch=concurrency,
+                    rows_per_seq=1,
+                    context=request.context,
+                    host_table_residency=request.host_table_residency,
+                ),
                 opts,
             )
         hard_ms = floor_result.hard_floor_s * UNIT_MILLIS_PER_SECOND
