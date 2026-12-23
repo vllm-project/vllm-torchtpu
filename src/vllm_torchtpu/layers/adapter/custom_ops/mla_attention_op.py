@@ -71,6 +71,7 @@ from vllm_torchtpu.layers.adapter.attention import (
 )
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization.configs import should_quantize_on_load
+from vllm_torchtpu.layers.core import turboquant
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.dcp_indexer_cache import scatter_indexer_k_rows
 from vllm_torchtpu.layers.core.pcp_workspace import (
@@ -1107,8 +1108,8 @@ class VllmTPUMLAAttention(MLAAttention):
         )
 
         if original_mla_get_backend is not None:
-            mla_attention.get_mla_prefill_backend = (
-                lambda config: TPUDummyMLAPrefillBackend
+            mla_attention.get_mla_prefill_backend = lambda config: (
+                TPUDummyMLAPrefillBackend
             )
         if original_selector_get_backend is not None:
             selector.get_mla_prefill_backend = lambda config: TPUDummyMLAPrefillBackend
@@ -1185,6 +1186,21 @@ class VllmTPUMLAAttention(MLAAttention):
                 requires_grad=False,
             )
 
+    def _fold_tq_hadamard(self) -> None:
+        """Fold symmetric orthonormal H_512 into W_UK_T and W_UV once on load."""
+        h = torch.from_numpy(turboquant.make_mla_latent_tables().hadamard).to(
+            device=self.W_UK_T.device, dtype=torch.float32
+        )
+        self.W_UK_T = Parameter(
+            torch.matmul(self.W_UK_T.to(torch.float32), h).to(self.W_UK_T.dtype),
+            requires_grad=False,
+        )
+        self.W_UV = Parameter(
+            torch.matmul(h, self.W_UV.to(torch.float32)).to(self.W_UV.dtype),
+            requires_grad=False,
+        )
+        self._tq_weights_rotated = True
+
     def process_weights_after_loading(self) -> None:
         # Upstream `MLAAttention.process_weights_after_loading` reads this
         # weight raw -- `get_and_maybe_dequant_weights(kv_b_proj).T` -- and
@@ -1210,6 +1226,14 @@ class VllmTPUMLAAttention(MLAAttention):
             if flipped:
                 assert kv_b_weight is not None
                 self.kv_b_proj.weight = kv_b_weight
+
+        self._tq_weights_rotated = False
+        if (
+            self.use_sparse
+            or self.indexer is not None
+            or self.topk_indices_buffer is not None
+        ) and PallasMLAttentionBackendImpl._is_turboquant(self):
+            self._fold_tq_hadamard()
 
         device = torch.device("tpu")
 

@@ -15,7 +15,22 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
+
+TURBOQUANT_KV_CACHE_DTYPES: tuple[Literal["turboquant_4bit_nc"], ...] = (
+    "turboquant_4bit_nc",
+)
+
+
+def is_turboquant_kv_cache_dtype(cache_dtype: object) -> bool:
+    """Return whether `cache_dtype` is a supported TurboQuant KV-cache preset."""
+    return (
+        isinstance(cache_dtype, str)
+        and cache_dtype.lower().strip() in TURBOQUANT_KV_CACHE_DTYPES
+    )
+
 
 # TPU supports fp8 as a storage dtype, but it does not support converting from
 # uint8 to fp32 directly. Because of this, TPU uses a different dtype mapping
@@ -30,6 +45,7 @@ TPU_STR_DTYPE_TO_TORCH_DTYPE: dict[str, torch.dtype] = {
     "fp8_ds_mla": torch.uint8,
     "int8": torch.int8,
     "uint8": torch.uint8,
+    **dict.fromkeys(TURBOQUANT_KV_CACHE_DTYPES, torch.uint8),
 }
 _BUILTIN_KV_CACHE_DTYPES = frozenset(TPU_STR_DTYPE_TO_TORCH_DTYPE) | {"auto"}
 

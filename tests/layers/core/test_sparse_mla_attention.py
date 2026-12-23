@@ -1225,6 +1225,7 @@ class SparseMlaLayerBranchTest(parameterized.TestCase):
                     sparsecore_gather_ring_slots=(
                         sparse_mla_kernel.DEFAULT_SPARSECORE_GATHER_RING_SLOTS
                     ),
+                    turboquant=False,
                 ),
             )
             # The rope tail is cropped from the sparse output.
