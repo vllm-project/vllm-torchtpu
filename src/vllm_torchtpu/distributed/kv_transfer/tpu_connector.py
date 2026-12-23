@@ -1287,6 +1287,11 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         if isinstance(worker, TPURaidenConnectorWorker):
             worker.overlap_stage3_load_drain(finished_req_ids)
 
+    def is_kv_producer(self) -> bool:
+        """Whether this connector's worker runs in KV-producer mode."""
+        worker = self.connector_worker
+        return worker is not None and worker.is_producer
+
     def has_hbm_loads(self) -> bool:
         """See TPUConnectorWorker / TPURaidenConnectorWorker.has_hbm_loads."""
         meta = self._connector_metadata
@@ -1651,14 +1656,14 @@ class TPUConnectorScheduler:
 class TPUConnectorWorker(ZmqShmKvConnectorBase):
     """TPU-specific transport hooks for the generic ZmqShmKvConnectorBase."""
 
+    is_producer: bool = False
+
     def has_hbm_loads(self, metadata: TPUConnectorMetadata) -> bool:
-        """Whether this step may scatter or load KV into HBM via the ZMQ/SHM
-        connector."""
+        """Whether this step writes KV into HBM via the ZMQ/SHM connector."""
         return bool(metadata.reqs_to_load)
 
     def has_direct_hbm_loads(self, metadata: TPUConnectorMetadata) -> bool:
-        """Whether this step may scatter or load KV into HBM via the ZMQ/SHM
-        connector.
+        """Whether this step performs unbuffered direct-to-HBM scatters.
 
         In ZmqShmKvConnectorBase, entries with `local_block_ids` initiate the
         pull into host SHM while follow-up entries with `local_block_ids=None`
@@ -2977,6 +2982,8 @@ class TPURaidenConnectorWorker:
     Python owns vLLM request metadata only. Raiden C++ owns host slots, D2H,
     H2H, H2D, readiness, and completion state.
     """
+
+    is_producer: bool = False
 
     def __init__(self, vllm_config: VllmConfig):
         self.vllm_config = vllm_config

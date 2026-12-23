@@ -1136,7 +1136,7 @@ def test_dynamic_paw_probe_swap_refreshes_cached_capabilities():
     assert tiered_calls == ["r_swap"]
 
 
-def test_local_hit_draft_swa_guard_lookup_is_cached_within_step(monkeypatch):
+def test_local_hit_draft_swa_guard_lookup_is_cached_per_kvm(monkeypatch):
     from vllm_torchtpu.core import prefix_aware_scheduler as paw_mod
     from vllm_torchtpu.offload.draft_swa import (
         attach_draft_swa_prefix_guard,
@@ -1180,7 +1180,7 @@ def test_local_hit_draft_swa_guard_lookup_is_cached_within_step(monkeypatch):
     assert s._local_hit(req) == 10_240
     assert lookup_calls == 1
 
-    # Dynamically attaching a guard is observed immediately and cached per step.
+    # Dynamically attaching a guard is observed immediately and cached across steps.
     guard = attach_draft_swa_prefix_guard(
         kvm, sliding_window=4096, logical_block_tokens=1024
     )
@@ -1188,10 +1188,15 @@ def test_local_hit_draft_swa_guard_lookup_is_cached_within_step(monkeypatch):
     assert s._local_hit(req) == 8_192
     assert lookup_calls == 2
     assert s._local_hit(req) == 8_192
+    assert lookup_calls == 2
+
+    # Next step (_refresh_inflight_loads) retains the cached guard for the same kvm.
+    s._refresh_inflight_loads()
     assert s._local_hit(req) == 8_192
     assert lookup_calls == 2
 
-    # Next step (_refresh_inflight_loads) invalidates the cached guard ref.
-    s._refresh_inflight_loads()
-    assert s._local_hit(req) == 8_192
+    # Swapping kv_cache_manager invalidates the cache and re-queries the registry.
+    other_kvm = _DummyKvm(coord)
+    s.kv_cache_manager = other_kvm
+    assert s._local_hit(req) == 10_240
     assert lookup_calls == 3

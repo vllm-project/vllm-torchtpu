@@ -1011,6 +1011,7 @@ def test_start_load_kv_ordering_by_sibling_hbm_load_kind():
     )
     from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
         TPUConnector,
+        TPUConnectorWorker,
         TPURaidenConnectorWorker,
         _Stage3LoadMeta,
     )
@@ -1075,6 +1076,30 @@ def test_start_load_kv_ordering_by_sibling_hbm_load_kind():
         src_data_replica_idx=0,
         src_parallelism=1,
     )
+    s3_group_only = _Stage3LoadMeta(
+        uuid=6,
+        source_req_id="src-group",
+        local_block_ids=[],
+        group_block_ids=[[], [20, 21]],
+        num_tokens=2048,
+        src_controller_address="127.0.0.1:9000",
+        src_job_name="p",
+        src_engine_id="e",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+    )
+    s3_empty_groups = _Stage3LoadMeta(
+        uuid=7,
+        source_req_id="src-empty-group",
+        local_block_ids=[],
+        group_block_ids=[[], []],
+        num_tokens=2048,
+        src_controller_address="127.0.0.1:9000",
+        src_job_name="p",
+        src_engine_id="e",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+    )
     s3_release = _Stage3LoadMeta(
         uuid=4,
         source_req_id="src-rel",
@@ -1107,6 +1132,7 @@ def test_start_load_kv_ordering_by_sibling_hbm_load_kind():
     prod = _make_raiden(
         is_producer=True, packed=False, reqs_to_send={"p1": s3_send}, reqs_to_load={}
     )
+    assert prod.is_kv_producer() is True
     assert prod.has_hbm_loads() is False
     assert prod.has_direct_hbm_loads() is False
     for pair in ([_FakeOffload(), prod], [prod, _FakeOffload()]):
@@ -1115,11 +1141,32 @@ def test_start_load_kv_ordering_by_sibling_hbm_load_kind():
         multi.start_load_kv(object())
         assert events == ["raiden_start", "offload_start"]
 
+    # ZMQ producer with empty reqs_to_load also runs BEFORE offload.
+    zmq_prod_worker = TPUConnectorWorker.__new__(TPUConnectorWorker)
+    zmq_prod_worker.is_producer = True
+    zmq_prod_worker._stop_event = MagicMock()
+    zmq_prod_worker._coord_teardown = lambda: None  # type: ignore[method-assign]
+    zmq_prod_worker.process_send_load = (  # type: ignore[method-assign]
+        lambda *_a, **_kw: events.append("zmq_start")
+    )
+    zmq_prod = TPUConnector.__new__(TPUConnector)
+    zmq_prod.connector_worker = zmq_prod_worker
+    zmq_prod._connector_metadata = TPUConnectorMetadata(
+        reqs_to_send={"p1": s3_send}, reqs_to_load={}
+    )
+    assert zmq_prod.is_kv_producer() is True
+    assert zmq_prod.has_hbm_loads() is False
+    events.clear()
+    multi._connectors = [_FakeOffload(), zmq_prod]
+    multi.start_load_kv(object())
+    assert events == ["zmq_start", "offload_start"]
+
     # 2. Consumer with packed Stage-3 load runs offload BEFORE Raiden without
     # sync_urgent_packs.
     cons_packed = _make_raiden(
         is_producer=False, packed=True, reqs_to_load={"d1": s3_load}
     )
+    assert cons_packed.is_kv_producer() is False
     assert cons_packed.has_hbm_loads() is True
     assert cons_packed.has_direct_hbm_loads() is False
     events.clear()
@@ -1138,31 +1185,119 @@ def test_start_load_kv_ordering_by_sibling_hbm_load_kind():
     multi.start_load_kv(object())
     assert events == ["offload_start", "offload_sync_urgent", "raiden_start"]
 
-    # 4. Consumer with only release_only / fail_only loads runs Raiden BEFORE
-    # offload (even when release_only carries non-empty local_block_ids).
+    # 4. Consumer no-op steps (empty / release_only / fail_only) keep offload
+    # FIRST (even when consumer is listed first) so offload DMAs overlap with
+    # Decode release RPCs and packed-drain collectives, with no urgent sync.
     for packed in (False, True):
-        cons_noop = _make_raiden(
-            is_producer=False,
-            packed=packed,
-            reqs_to_load={"r_rel": s3_release, "r_fail": s3_fail},
-        )
-        assert cons_noop.has_hbm_loads() is False
-        assert cons_noop.has_direct_hbm_loads() is False
-        events.clear()
-        multi._connectors = [_FakeOffload(), cons_noop]
-        multi.start_load_kv(object())
-        assert events == ["raiden_start", "offload_start"]
+        for reqs in ({}, {"r_rel": s3_release, "r_fail": s3_fail}):
+            cons_noop = _make_raiden(
+                is_producer=False, packed=packed, reqs_to_load=reqs
+            )
+            assert cons_noop.is_kv_producer() is False
+            assert cons_noop.has_hbm_loads() is False
+            assert cons_noop.has_direct_hbm_loads() is False
+            for pair in ([cons_noop, _FakeOffload()], [_FakeOffload(), cons_noop]):
+                events.clear()
+                multi._connectors = pair
+                multi.start_load_kv(object())
+                assert events == ["offload_start", "raiden_start"]
 
-    # 5. Consumer with Mamba-state-only load still counts as an HBM load.
-    cons_mamba = _make_raiden(
+    # 5. Consumer with Mamba-state-only load counts as an HBM load (both packed
+    # and direct).
+    cons_mamba_packed = _make_raiden(
         is_producer=False, packed=True, reqs_to_load={"d_mamba": s3_mamba_only}
     )
-    assert cons_mamba.has_hbm_loads() is True
-    assert cons_mamba.has_direct_hbm_loads() is False
+    assert cons_mamba_packed.has_hbm_loads() is True
+    assert cons_mamba_packed.has_direct_hbm_loads() is False
     events.clear()
-    multi._connectors = [cons_mamba, _FakeOffload()]
+    multi._connectors = [cons_mamba_packed, _FakeOffload()]
     multi.start_load_kv(object())
     assert events == ["offload_start", "raiden_start"]
+
+    cons_mamba_direct = _make_raiden(
+        is_producer=False, packed=False, reqs_to_load={"d_mamba": s3_mamba_only}
+    )
+    assert cons_mamba_direct.has_hbm_loads() is True
+    assert cons_mamba_direct.has_direct_hbm_loads() is True
+    events.clear()
+    multi._connectors = [cons_mamba_direct, _FakeOffload()]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "offload_sync_urgent", "raiden_start"]
+
+    # 6. Consumer with group_block_ids-only load triggers BOTH has_hbm_loads()
+    # and has_direct_hbm_loads() (direct mode syncs urgent packs; packed mode
+    # runs offload first without sync; all-empty group lists report False).
+    cons_group_direct = _make_raiden(
+        is_producer=False, packed=False, reqs_to_load={"d_grp": s3_group_only}
+    )
+    assert cons_group_direct.has_hbm_loads() is True
+    assert cons_group_direct.has_direct_hbm_loads() is True
+    events.clear()
+    multi._connectors = [cons_group_direct, _FakeOffload()]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "offload_sync_urgent", "raiden_start"]
+
+    cons_group_packed = _make_raiden(
+        is_producer=False, packed=True, reqs_to_load={"d_grp": s3_group_only}
+    )
+    assert cons_group_packed.has_hbm_loads() is True
+    assert cons_group_packed.has_direct_hbm_loads() is False
+    events.clear()
+    multi._connectors = [cons_group_packed, _FakeOffload()]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "raiden_start"]
+
+    cons_group_empty = _make_raiden(
+        is_producer=False, packed=False, reqs_to_load={"d_empty": s3_empty_groups}
+    )
+    assert cons_group_empty.has_hbm_loads() is False
+    assert cons_group_empty.has_direct_hbm_loads() is False
+
+    # 7. Unrecognized sibling (neither HbmLoadConnector nor
+    # DirectHbmLoadConnector, and non-TPUConnectorMetadata) fails closed and
+    # runs AFTER offload_children.
+    class _UnrecognizedSibling:
+        def __init__(self):
+            self._connector_metadata = KVConnectorMetadata()
+
+        def start_load_kv(self, forward_context, **kwargs) -> None:
+            events.append("unknown_start")
+
+    events.clear()
+    multi._connectors = [_UnrecognizedSibling(), _FakeOffload()]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "unknown_start"]
+
+    # 8. DirectHbmLoadConnector-only sibling (no HbmLoadConnector) runs AFTER
+    # offload_children even when has_direct_hbm_loads() is False, and syncs
+    # urgent packs when has_direct_hbm_loads() is True.
+    class _DirectOnlySibling:
+        def __init__(self, direct: bool):
+            self._direct = direct
+            self._connector_metadata = KVConnectorMetadata()
+
+        def has_direct_hbm_loads(self) -> bool:
+            return self._direct
+
+        def start_load_kv(self, forward_context, **kwargs) -> None:
+            events.append("direct_only_start")
+
+    events.clear()
+    multi._connectors = [_DirectOnlySibling(direct=False), _FakeOffload()]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "direct_only_start"]
+
+    events.clear()
+    multi._connectors = [_DirectOnlySibling(direct=True), _FakeOffload()]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "offload_sync_urgent", "direct_only_start"]
+
+    # 9. Mixed siblings (producer + unrecognized) stay offload-first because
+    # not every sibling confirms zero-load producer mode.
+    events.clear()
+    multi._connectors = [prod, _UnrecognizedSibling(), _FakeOffload()]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "raiden_start", "unknown_start"]
 
 
 def test_child_connector_cache_reuses_and_refreshes_on_mutation():

@@ -71,7 +71,7 @@ from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.logger import init_logger
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData
@@ -202,7 +202,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     _paw_eligibility_probe: ExternalPrefixEligibility | None = None
     _paw_tiered_probe: TieredExternalPrefixProbe | None = None
     _paw_erasure_tracker: ExternalErasureTracker | None = None
-    _paw_draft_guard_kvm: Any = None
+    _paw_draft_guard_kvm: KVCacheManager | None = None
     _paw_draft_guard: DraftSwaPrefixGuard | None = None
     _paw_step: int = 0
     _paw_external_cache: dict[str, tuple[int, int, int, int]] | None = None
@@ -512,8 +512,6 @@ class _PrefixAwareMixin(_PrefixAwareBase):
 
     def _refresh_inflight_loads(self) -> None:
         self._paw_step_probes = 0
-        self._paw_draft_guard_kvm = None
-        self._paw_draft_guard = None
         self._drop_erased_external_warmth()
         if self._paw_step_has_ext is not None:
             self._paw_step_has_ext.clear()

@@ -351,6 +351,53 @@ def test_write_back_policy_accepts_lazy_evict_modes() -> None:
 
 
 @pytest.mark.parametrize(
+    ("env_mode", "expected_victim", "expected_restore"),
+    [
+        ("lazy_evict", True, "lazy_evict"),
+        ("load_lazy_evict", False, "lazy_evict"),
+        ("LOAD_LAZY_EVICT", False, "lazy_evict"),
+    ],
+)
+def test_tpu_raiden_wb_exclusive_env_accepts_lazy_evict_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    env_mode: str,
+    expected_victim: bool,
+    expected_restore: str,
+) -> None:
+    """TPU_RAIDEN_WB_EXCLUSIVE allowlist in envs.py must accept lazy_evict and
+    load_lazy_evict end-to-end into WriteBackPolicy.from_extra_config."""
+    from vllm_torchtpu import envs as tpu_envs
+
+    monkeypatch.setenv("TPU_RAIDEN_WB_EXCLUSIVE", env_mode)
+    assert tpu_envs.TPU_RAIDEN_WB_EXCLUSIVE.lower() == env_mode.lower()
+    policy = WriteBackPolicy.from_extra_config(
+        {
+            "store_policy": {
+                "mode": "write_back",
+                "granularity": "block",
+                "window_blocks": 16,
+            }
+        }
+    )
+    assert policy is not None
+    assert policy.victim is expected_victim
+    assert policy.exclusive_restore == expected_restore
+    assert policy.late_store is True
+    assert policy.late_store_all_fresh is True
+    assert policy.hold_all_chunks is True
+
+
+def test_tpu_raiden_wb_exclusive_env_rejects_unknown_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_torchtpu import envs as tpu_envs
+
+    monkeypatch.setenv("TPU_RAIDEN_WB_EXCLUSIVE", "unknown_lazy_mode")
+    with pytest.raises(ValueError, match="TPU_RAIDEN_WB_EXCLUSIVE"):
+        _ = tpu_envs.TPU_RAIDEN_WB_EXCLUSIVE
+
+
+@pytest.mark.parametrize(
     "extra_config",
     [
         {"exclusive_restore": "lazy_evict"},

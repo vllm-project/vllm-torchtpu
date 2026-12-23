@@ -73,8 +73,11 @@ class UrgentPackSyncConnector(Protocol):
 
 @runtime_checkable
 class HbmLoadConnector(Protocol):
-    """Protocol for sibling connectors that report whether the current step
-    writes KV into HBM (directly via RDMA or via packed-staging unpack)."""
+    """Protocol for sibling connectors that report their KV-producer role and
+    whether the current step writes KV into HBM (directly via RDMA or via
+    packed-staging unpack)."""
+
+    def is_kv_producer(self) -> bool: ...
 
     def has_hbm_loads(self) -> bool: ...
 
@@ -187,6 +190,8 @@ class _ChildConnectorCache:
 
     @classmethod
     def build(cls, connectors: list[KVConnectorBase_V1]) -> "_ChildConnectorCache":
+        # Lazy import keeps tpu_multi_connector lightweight at module load time
+        # (avoids eager torch_tpu import and circular kv_transfer dependencies).
         from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnector
 
         offload_children: list[OffloadingConnector] = []
@@ -559,32 +564,24 @@ class TPUMultiConnector(MultiConnector):
             for c in cache.other_children:
                 c.start_load_kv(forward_context, **kwargs)
             return
-        has_sibling_hbm_loads = False
-        has_sibling_direct_loads = False
-        for c, hbm_proto, direct_proto in cache.other_hbm_load_children:
-            if direct_proto is not None:
-                if direct_proto.has_direct_hbm_loads():
-                    has_sibling_direct_loads = True
-                    has_sibling_hbm_loads = True
-                    break
-                if hbm_proto is not None and hbm_proto.has_hbm_loads():
-                    has_sibling_hbm_loads = True
-            elif hbm_proto is not None:
-                if hbm_proto.has_hbm_loads():
-                    has_sibling_hbm_loads = True
-            elif isinstance(c._connector_metadata, TPUConnectorMetadata) and bool(
-                c._connector_metadata.reqs_to_load
-            ):
-                has_sibling_direct_loads = True
-                has_sibling_hbm_loads = True
-                break
 
-        if not has_sibling_hbm_loads:
-            # No sibling writes KV into HBM this step (e.g. a P/D producer
-            # registering sends, or a consumer with only release/fail/empty
-            # entries). Run siblings first so producer KV-cache fencing
-            # retires prior-step forward writes without stalling on offload's
-            # newly enqueued urgent-pack / early-unpack TPU DMA kernels.
+        # Reorder siblings ahead of offload ONLY when every sibling explicitly
+        # confirms via HbmLoadConnector that it is a KV producer writing zero
+        # HBM this step. Producers execute a blocking
+        # synchronize_tensors(kv_cache, wait=True) fence in start_load_kv, so
+        # running them first avoids waiting on newly enqueued offload
+        # urgent-pack / early-unpack TPU DMA kernels. Consumer steps (including
+        # empty / release_only / fail_only steps) and any unrecognized or
+        # DirectHbmLoadConnector-only sibling stay offload-first so offload
+        # packs remain safe and overlap with Decode release RPCs and drains.
+        run_other_first = bool(cache.other_hbm_load_children) and all(
+            hbm_proto is not None
+            and hbm_proto.is_kv_producer()
+            and not hbm_proto.has_hbm_loads()
+            and (direct_proto is None or not direct_proto.has_direct_hbm_loads())
+            for _, hbm_proto, direct_proto in cache.other_hbm_load_children
+        )
+        if run_other_first:
             for c in cache.other_children:
                 c.start_load_kv(forward_context, **kwargs)
             for c in cache.offload_children:
@@ -593,6 +590,18 @@ class TPUMultiConnector(MultiConnector):
 
         for c in cache.offload_children:
             c.start_load_kv(forward_context, **kwargs)
+
+        has_sibling_direct_loads = False
+        for c, _, direct_proto in cache.other_hbm_load_children:
+            if direct_proto is not None:
+                if direct_proto.has_direct_hbm_loads():
+                    has_sibling_direct_loads = True
+                    break
+            elif isinstance(c._connector_metadata, TPUConnectorMetadata) and bool(
+                c._connector_metadata.reqs_to_load
+            ):
+                has_sibling_direct_loads = True
+                break
         if has_sibling_direct_loads:
             # Wait for staged late-store packs to finish reading evicted HBM
             # blocks before a sibling P/D connector submits out-of-band RDMA

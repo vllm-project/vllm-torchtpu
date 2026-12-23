@@ -3035,10 +3035,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #     promotes still-resident entries back to MRU on HBM eviction with 0 DMA).
     #   "evict": victim store + hard-exclusive load evict via KVCacheStore.evict
     #     (erases loaded host entries once scheduled; re-stores on HBM eviction).
+    #   "lazy_evict": victim store + deferred load eviction (keeps loaded host
+    #     entries readable under DRAM headroom with 0-DMA rescue on HBM eviction;
+    #     JIT-evicts tail-first only under DRAM capacity pressure).
     #   "auto": victim store + demote if the Raiden wheel exposes it, else evict,
     #     else victim-only.
-    #   "load_demote" / "load_evict": keep configured window_blocks, add
-    #     late_store_all_fresh and load-side demote / evict.
+    #   "load_demote" / "load_evict" / "load_lazy_evict": keep configured
+    #     window_blocks, add late_store_all_fresh and load-side demote / evict /
+    #     lazy_evict.
     "TPU_RAIDEN_WB_EXCLUSIVE": env_with_choices(
         "TPU_RAIDEN_WB_EXCLUSIVE",
         "",
@@ -3049,8 +3053,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "auto",
             "demote",
             "evict",
+            "lazy_evict",
             "load_demote",
             "load_evict",
+            "load_lazy_evict",
         ],
         case_sensitive=False,
     ),
