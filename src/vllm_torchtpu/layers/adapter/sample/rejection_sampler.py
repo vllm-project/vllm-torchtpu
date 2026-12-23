@@ -1964,6 +1964,117 @@ def sample_bonus(
     return torch.argmax(final_logits, dim=-1, keepdim=True)
 
 
+_bonus_vmem_op = None
+_bonus_vmem_vocab = 0
+
+
+def arm_bonus_vmem_kernel(vocab: int) -> bool:
+    """Register the TPU_SAMPLER_BONUS_VMEM_KERNEL op for ``vocab`` eagerly,
+    before any sampler graph traces. Returns whether it is armed."""
+    global _bonus_vmem_op, _bonus_vmem_vocab
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.sample.top_k_top_p import arm_topp_vmem_kernel
+
+    if not (envs.TPU_SAMPLER_BONUS_VMEM_KERNEL and arm_topp_vmem_kernel()):
+        return False
+    if _bonus_vmem_op is not None:
+        return _bonus_vmem_vocab == vocab
+    import functools
+
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.layers.adapter.sample import bonus_vmem
+    from vllm_torchtpu.logger import init_logger
+
+    bonus_vmem.slab_rows(vocab)  # raises for a vocab without the one-row order
+    op = pallas.jax_op(
+        "pallas::bonus_vmem_sample",
+        functools.partial(bonus_vmem.bonus_sample, vocab=vocab),
+    )
+    op.register_fake(
+        lambda slab, fscal, iscal: slab.new_empty(slab.shape[:1], dtype=torch.int32)
+    )
+    _bonus_vmem_op, _bonus_vmem_vocab = op, vocab
+    init_logger(__name__).info(
+        "TPU_SAMPLER_BONUS_VMEM_KERNEL: keyed bonus sample in one Pallas call "
+        "(vocab %d).",
+        vocab,
+    )
+    return True
+
+
+def _bonus_vmem_applies(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    topk_candidates: int,
+    apply_top_k: bool,
+) -> bool:
+    """The armed op on bf16 TPU rows with bf16 temperatures, no top-k, and a
+    row count whose top-p search `bonus_vmem` keeps in the served order."""
+    if _bonus_vmem_op is None:
+        return False
+    from vllm_torchtpu.layers.adapter.sample import bonus_vmem
+
+    return (
+        logits.device.type == "tpu"
+        and logits.dim() == 2
+        and logits.dtype == torch.bfloat16
+        and temperatures.dtype == torch.bfloat16
+        and logits.shape[-1] == _bonus_vmem_vocab
+        and topk_candidates == 0
+        and not apply_top_k
+        and bonus_vmem.order_known(logits.shape[0], logits.shape[-1])
+    )
+
+
+def sample_bonus_vmem(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    keys: torch.Tensor,
+    top_p: torch.Tensor,
+    apply_topk_topp: bool,
+) -> torch.Tensor:
+    """`sample_bonus` with ``keyed_uniform(keys, vocab)`` (no top-k) through
+    `bonus_vmem.bonus_sample`: the token per row ``[rows, 1]``. The ops up to
+    the softmax's reductions are `sample_bonus`'s and torch.softmax's."""
+    from vllm_torchtpu.layers.adapter.sample import bonus_vmem
+
+    sampling_eps = 1e-5  # tpu_runner.SAMPLING_EPS
+    is_greedy = temperatures <= sampling_eps
+    safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
+    scaled_logits = logits / safe_temperatures
+    row_max = scaled_logits.amax(dim=-1, keepdim=True).to(torch.float32)
+    exp_sum = torch.exp(scaled_logits.to(torch.float32) - row_max).sum(
+        dim=-1, keepdim=True
+    )
+    inv_sum = torch.ones_like(exp_sum) / exp_sum
+    rows, vocab = logits.shape
+    tiles = vocab // bonus_vmem.LANES
+    slab = torch.nn.functional.pad(
+        logits.reshape(rows, tiles, bonus_vmem.LANES),
+        (0, 0, 0, bonus_vmem.slab_rows(vocab) - tiles),
+    )
+    fscal = torch.cat(
+        [
+            safe_temperatures.to(torch.float32),
+            top_p.to(torch.float32),
+            row_max,
+            inv_sum,
+        ],
+        dim=1,
+    )
+    if apply_topk_topp:
+        apply_top_p = top_p < 1.0
+    else:
+        apply_top_p = torch.zeros_like(top_p, dtype=torch.bool)
+    iscal = torch.cat(
+        [keys.view(rows, 1), is_greedy.to(torch.int32), apply_top_p.to(torch.int32)],
+        dim=1,
+    )
+    assert _bonus_vmem_op is not None
+    return _bonus_vmem_op(slab, fscal, iscal).view(rows, 1).to(torch.int64)
+
+
 def _sample_bonus_block(
     bonus_block: torch.Tensor,
     req_temperatures: torch.Tensor,
@@ -1991,16 +2102,23 @@ def _sample_bonus_block(
             f"{num_reqs} bonus rows over {tp} ranks"
         )
     keys = stream_keys(rng_counter, per_rank, STREAM_BONUS, rank * per_rank)
-    tokens = sample_bonus(
-        bonus_block,
-        _rank_rows(req_temperatures, rank, per_rank),
-        keyed_uniform(keys, bonus_block.shape[-1]),
-        _rank_rows(req_top_k, rank, per_rank),
-        _rank_rows(req_top_p, rank, per_rank),
-        topk_candidates,
-        apply_topk_topp,
-        apply_top_k,
-    )  # [per_rank, 1] int64
+    temperatures = _rank_rows(req_temperatures, rank, per_rank)
+    top_p = _rank_rows(req_top_p, rank, per_rank)
+    if _bonus_vmem_applies(bonus_block, temperatures, topk_candidates, apply_top_k):
+        tokens = sample_bonus_vmem(
+            bonus_block, temperatures, keys, top_p, apply_topk_topp
+        )
+    else:
+        tokens = sample_bonus(
+            bonus_block,
+            temperatures,
+            keyed_uniform(keys, bonus_block.shape[-1]),
+            _rank_rows(req_top_k, rank, per_rank),
+            top_p,
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        )  # [per_rank, 1] int64
     gathered = tp_all_gather(tokens.to(torch.int32), dim=0)  # [reqs, 1]
     return gathered.view(-1).to(tokens.dtype)
 

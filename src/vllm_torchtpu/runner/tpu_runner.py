@@ -7947,6 +7947,13 @@ class TPUModelRunner(GPUModelRunner):
 
             arm_topp_vmem_kernel()
 
+        if envs.TPU_SAMPLER_BONUS_VMEM_KERNEL:
+            from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+                arm_bonus_vmem_kernel,
+            )
+
+            arm_bonus_vmem_kernel(self.model.logits_processor.org_vocab_size)
+
         if envs.TPU_SAMPLER_TOP_P_KERNEL:
             from vllm_torchtpu.layers.adapter.sample import top_p_sample
 

@@ -417,6 +417,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_TOPP_CANDIDATES: str = ""
     TPU_SAMPLER_TOPP_BF16_COARSE: bool = False
     TPU_SAMPLER_TOPP_VMEM_KERNEL: bool = False
+    TPU_SAMPLER_BONUS_VMEM_KERNEL: bool = False
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
@@ -3110,6 +3111,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # same threshold bit for bit (layers/adapter/sample/topp_vmem.py). Row
     # counts without a checked XLA order keep the XLA search.
     "TPU_SAMPLER_TOPP_VMEM_KERNEL": env_bool("TPU_SAMPLER_TOPP_VMEM_KERNEL", default=False),
+    # With TPU_SAMPLER_TOPP_VMEM_KERNEL and the split keyed bonus rows
+    # (TPU_SPEC_VERIFY_ROW_SPLIT_BONUS): each rank's bonus sample (top-p, no
+    # top-k) runs as one Pallas call on a dense [vocab / 128, 128] slab
+    # (layers/adapter/sample/bonus_vmem.py) instead of XLA fusions over
+    # [rows, vocab] rows. XLA keeps the softmax's max and sum. Same tokens.
+    "TPU_SAMPLER_BONUS_VMEM_KERNEL": env_bool(
+        "TPU_SAMPLER_BONUS_VMEM_KERNEL", default=False
+    ),
     # Store the LM head (shared with the draft) as e4m3 with a per-row scale,
     # halving the bytes every logits call reads (`layers.adapter.lm_head_e4m3`).
     # Not exact: logits carry the e4m3 rounding of the weight.
