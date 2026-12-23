@@ -23,12 +23,12 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from vllm import SamplingParams
-
-from tests.runner.runner_output_test_utils import (
+from runner_output_test_utils import (
     plain_step_runner,
     run_sample_tokens,
 )
+from vllm import SamplingParams
+
 from vllm_torchtpu.additional_config_flags import (
     MIN_TOKENS_SHARED_STOP_WHERE_KEY,
     additional_config_bool,
@@ -265,10 +265,26 @@ def test_shared_stop_where_matches_scatter_and_stages_h2d(
     assert torch.equal(logits, snapshot)
 
 
-def test_shared_stop_where_all_neginf_matches_scatter() -> None:
-    # Unmasked argmax is 7 on every row; masking all 8 slots [0..7] shifts the
-    # entire row to -inf so argmax collapses to 0 and all 8 slots are exercised.
-    logits = torch.arange(8, dtype=torch.float32).repeat(4, 1)
+@pytest.mark.parametrize(
+    ("vocab_size", "descending", "expected_tokens"),
+    [
+        # all 8 slots masked -> all -inf -> argmax 0 matches drafts [0, 0, 0]
+        (8, False, [0, 0, 0, 0]),
+        # descending logits -> argmax 8 rejects draft 0 -> [8, -1, -1, -1]
+        (9, True, [8, -1, -1, -1]),
+    ],
+    ids=["all_neginf_vocab8", "descending_vocab9"],
+)
+def test_shared_stop_where_masks_every_stop_slot(
+    vocab_size: int,
+    descending: bool,
+    expected_tokens: list[int],
+) -> None:
+    logits = (
+        torch.arange(vocab_size - 1, -1, -1, dtype=torch.float32)
+        if descending
+        else torch.arange(vocab_size, dtype=torch.float32)
+    ).repeat(4, 1)
     md = _make_md([3], [0, 0, 0])
     min_toks = _tracker_state([("r0", 10, 0, [0, 1, 2, 3, 4, 5, 6, 7], False)])
 
@@ -297,8 +313,8 @@ def test_shared_stop_where_all_neginf_matches_scatter() -> None:
 
     assert ref_count == 0
     assert opt_count == 1
-    assert opt_out[0].tolist() == [0, 0, 0, 0]
     assert torch.equal(opt_out, ref_out)
+    assert opt_out[0].tolist() == expected_tokens
 
 
 @pytest.mark.parametrize(
@@ -514,22 +530,35 @@ def test_masked_helper_fx_graph_has_no_scatter_or_reshape() -> None:
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize("rejection_sample_method", ["strict", "synthetic"])
 def test_precompile_warms_shared_stop_masked_helper(
     monkeypatch: pytest.MonkeyPatch,
     enabled: bool,
+    rejection_sample_method: str,
 ) -> None:
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
 
+    is_synthetic = rejection_sample_method == "synthetic"
     spec_config = SimpleNamespace(
         num_speculative_tokens=3,
-        rejection_sample_method="strict",
-        synthetic_acceptance_rates=None,
+        rejection_sample_method=rejection_sample_method,
+        synthetic_acceptance_rates=[0.5, 0.5, 0.5] if is_synthetic else None,
     )
+    real_sampler = rs.RejectionSampler(spec_config, torch.device("cpu"))
+    rs_calls: list[dict[str, object]] = []
+
+    class _SamplerSpy:
+        synthetic_mode = real_sampler.synthetic_mode
+
+        def __call__(self, *args, **kwargs):
+            rs_calls.append(kwargs)
+            return real_sampler(*args, **kwargs)
+
     runner = SimpleNamespace(
         _is_async_drafter=True,
         _min_tokens_shared_stop_where=enabled,
         speculative_config=spec_config,
-        rejection_sampler=rs.RejectionSampler(spec_config, torch.device("cpu")),
+        rejection_sampler=_SamplerSpy(),
         num_tokens_paddings=[8],
         num_reqs_paddings=[2],
         max_num_reqs=2,
@@ -551,6 +580,7 @@ def test_precompile_warms_shared_stop_masked_helper(
         TPUModelRunner._spec_verify_warm_pairs, runner
     )
     calls: list[str] = []
+    masked_calls: list[tuple[torch.Tensor, torch.Tensor]] = []
 
     def spy_method(name: str):
         orig = getattr(TPUModelRunner, name)
@@ -565,6 +595,7 @@ def test_precompile_warms_shared_stop_masked_helper(
 
     def spy_masked(*args, **kwargs):
         calls.append("spec_bonus_and_target_argmax_masked")
+        masked_calls.append((args[3], args[4]))
         return orig_masked(*args, **kwargs)
 
     monkeypatch.setattr(min_tokens, "spec_bonus_and_target_argmax_masked", spy_masked)
@@ -576,4 +607,17 @@ def test_precompile_warms_shared_stop_masked_helper(
     with torch.compiler.set_stance("force_eager"):
         TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
 
-    assert ("spec_bonus_and_target_argmax_masked" in calls) is enabled
+    argmax_calls = [kw for kw in rs_calls if kw.get("target_argmax") is not None]
+    assert len(argmax_calls) == len(masked_calls)
+    if enabled:
+        assert len(masked_calls) >= 1
+        for active_rows, shared_stop_ids in masked_calls:
+            assert active_rows.dtype == torch.bool and active_rows.shape == (8,)
+            assert shared_stop_ids.dtype == torch.int32
+            assert shared_stop_ids.shape == (8,)
+        for kw in argmax_calls:
+            assert kw["target_logits"] is None
+            assert kw["target_argmax"] is not None
+            assert (kw["accept_u"] is not None) is is_synthetic
+    else:
+        assert len(masked_calls) == 0

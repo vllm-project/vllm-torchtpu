@@ -613,6 +613,7 @@ class TestTpuPlatform:
         with pytest.raises(ValueError, match=MIN_TOKENS_SHARED_STOP_WHERE_KEY):
             TpuPlatform.check_and_update_config(vllm_config)
         mock_apply_patches.assert_not_called()
+
     @pytest.mark.parametrize(
         "backend,section,dp_size,match",
         [

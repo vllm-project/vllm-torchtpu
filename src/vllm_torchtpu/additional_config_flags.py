@@ -73,9 +73,10 @@ EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 # during _precompile_rejection_sampler; falls back to apply_stop_table for
 # heterogeneous, wide (> 8), or structured-output restore stop tables. Listed in
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS because spec_bonus_and_target_argmax_masked
-# is an isolated @helper_compile subgraph (its helper cache dir is already keyed
-# by helper name, graph fingerprint, and input metadata) and changes no backbone,
-# drafter, or existing helper graph.
+# is an isolated @helper_compile subgraph (its helper cache dir is keyed by
+# helper name, with graph fingerprint and input metadata keying each entry
+# inside that directory) and changes no backbone, drafter, or existing helper
+# graph.
 MIN_TOKENS_SHARED_STOP_WHERE_KEY = "tpu_min_tokens_shared_stop_where"
 
 
