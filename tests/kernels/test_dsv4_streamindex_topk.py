@@ -1396,13 +1396,19 @@ class TestChunkedPipelining:
                 _fragmented_pages(2), 16, _HAS,
                 id="partial_query_block",
             ),
-            # 14. Ten decodes, so `decode_batch_end` is 10 // 4 * 4 = 8 and
-            # the ragged remainder pass (seq_batch_size=1) covers sequences
-            # [8, 10).
+            # 14. Ten decodes, so the batched decode pass (4 rows a tile) ends
+            # on a tile holding only sequences [8, 10).
             pytest.param(
                 11, (1,) * 10 + (118,), (512,) * 11, 128, 4, 128, 128, 1, 8, 2,
                 _fragmented_pages(11), 32, _HAS,
-                id="ragged_decode_remainder",
+                id="partial_decode_tile",
+            ),
+            # 15. The same partial tile under SEQ_ALONG_LANE, whose KV copy
+            # skips the tile's rows past the pass's end.
+            pytest.param(
+                11, (1,) * 10 + (118,), (512,) * 11, 128, 4, 128, 128, 1, 8, 2,
+                _fragmented_pages(11), 32, _SAL,
+                id="partial_decode_tile_sal",
             ),
         ],
     )

@@ -14,6 +14,7 @@
 """Custom BufferedRef overrides for StreamIndex Top-K kernel."""
 
 import dataclasses
+import functools
 from typing import Any
 
 import jax
@@ -44,12 +45,44 @@ def _token_window(
     lo = jnp.maximum(cu_q_lens_ref[seq_idx], chunk_start)
 
     if seq_batch_size > 1:
-        return lo, seq_batch_size
+        # One token per decode row; the pass's last tile may hold fewer rows.
+        hi = jnp.minimum(
+            cu_q_lens_ref[start_end_seq_idx_ref[1]], chunk_start + chunk_tokens
+        )
+        return lo, jnp.clip(hi - lo, 1, seq_batch_size)
     token_start = lo + meta_ref.bq_idx[p_id] * bq_sz
     if bq_sz == 1:
         return token_start, 1
     hi = jnp.minimum(cu_q_lens_ref[seq_idx + 1], chunk_start + chunk_tokens)
     return token_start, jnp.maximum(0, jnp.minimum(bq_sz, hi - token_start))
+
+
+def _tile_rows(start_end_seq_idx_ref: Any, tile_start_seq, seq_batch_size: int):
+    """Rows of the sequence tile starting at `tile_start_seq` inside the pass."""
+    if seq_batch_size == 1:
+        return 1
+    return jnp.clip(start_end_seq_idx_ref[1] - tile_start_seq, 1, seq_batch_size)
+
+
+def _for_tile_rows(num_rows, seq_batch_size: int, body):
+    """Runs `body(row)` for the tile's first `num_rows` rows.
+
+    A full tile, the common case, runs every row without a branch.
+    """
+    if seq_batch_size == 1:
+        body(0)
+        return
+
+    @pl.when(num_rows == seq_batch_size)
+    def _full():
+        for batch_idx in range(seq_batch_size):
+            body(batch_idx)
+
+    @pl.when(num_rows < seq_batch_size)
+    def _partial():
+        body(0)
+        for batch_idx in range(1, seq_batch_size):
+            pl.when(batch_idx < num_rows)(functools.partial(body, batch_idx))
 
 
 @jax.tree_util.register_dataclass
@@ -140,7 +173,9 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         src_ref: tuple[jax.Ref, jax.Ref, Any],
         grid_indices: tuple[int | jax.Array, ...],
     ):
-        cache_kv_hbm, page_indices_ref, meta_ref = src_ref
+        # A partial last tile also fetches pages for its rows past the pass's
+        # end; nothing reads their scores, and their page ids are clamped.
+        cache_kv_hbm, page_indices_ref, meta_ref, _ = src_ref
         p_id = grid_indices[0] + _step_offset(meta_ref, self.chunk_idx)
         batch_tile_idx = meta_ref.batch_tile_idx[p_id]
         bkv_idx = meta_ref.bkv_idx[p_id]
@@ -292,7 +327,7 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
         src_ref: tuple[jax.Ref, jax.Ref, Any],
         grid_indices: tuple[int | jax.Array, ...],
     ):
-        cache_kv_hbm, page_indices_ref, meta_ref = src_ref
+        cache_kv_hbm, page_indices_ref, meta_ref, start_end_seq_idx_ref = src_ref
         p_id = grid_indices[0] + _step_offset(meta_ref, self.chunk_idx)
         batch_tile_idx = meta_ref.batch_tile_idx[p_id]
         bkv_idx = meta_ref.bkv_idx[p_id]
@@ -306,13 +341,11 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
 
         max_hbm_pages = cache_kv_hbm.shape[0]
         num_page_indices = page_indices_ref.shape[0]
-        effective_seq_idx = batch_tile_idx
 
-        for batch_idx in range(self.seq_batch_size):
-            kv_p_start = bkv_idx * self.bkv_p
+        def copy_row(batch_idx):
             page_indices_offset = (
-                effective_seq_idx + batch_idx
-            ) * self.pages_per_seq + kv_p_start
+                batch_tile_idx + batch_idx
+            ) * self.pages_per_seq + bkv_idx * self.bkv_p
             for i in range(self.bkv_p):
                 page_idx = jnp.minimum(page_indices_offset + i, num_page_indices - 1)
                 safe_page = jnp.minimum(page_indices_ref[page_idx], max_hbm_pages - 1)
@@ -323,6 +356,11 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
                     vmem_dst.at[batch_idx, i],  # pytype: disable=attribute-error
                     sem,
                 ).start()
+
+        num_rows = _tile_rows(
+            start_end_seq_idx_ref, batch_tile_idx, self.seq_batch_size
+        )
+        _for_tile_rows(num_rows, self.seq_batch_size, copy_row)
 
     def wait_in(
         self,
@@ -337,11 +375,25 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
         slot = self.current_wait_in_slot
         sem = self.sem_recvs.at[slot]
         vmem_dst: Any = self.window_ref.at[slot]  # pytype: disable=attribute-error
-        pltpu.make_async_copy(
-            vmem_dst,
-            vmem_dst,
-            sem,
-        ).wait()
+        _, _, meta_ref, start_end_seq_idx_ref = src_ref
+        p_id = grid_indices[0] + _step_offset(meta_ref, self.chunk_idx)
+        num_rows = _tile_rows(
+            start_end_seq_idx_ref, meta_ref.batch_tile_idx[p_id], self.seq_batch_size
+        )
+
+        # Must wait for exactly the rows copy_in copied, or the semaphore never
+        # clears; a full tile waits for its whole block at once.
+        @pl.when(num_rows == self.seq_batch_size)
+        def _wait_all():
+            pltpu.make_async_copy(vmem_dst, vmem_dst, sem).wait()
+
+        def wait_row(batch_idx):
+            row = vmem_dst.at[batch_idx]  # pytype: disable=attribute-error
+            pltpu.make_async_copy(row, row, sem).wait()
+
+        @pl.when(num_rows < self.seq_batch_size)
+        def _wait_rows():
+            _for_tile_rows(num_rows, self.seq_batch_size, wait_row)
 
 
 @jax.tree_util.register_dataclass

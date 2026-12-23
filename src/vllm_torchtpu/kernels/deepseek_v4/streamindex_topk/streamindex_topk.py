@@ -748,7 +748,12 @@ def kernel(
             pipeline_fn(
                 (q_hbm_ref, *window_refs),
                 (indexer_weights_hbm_ref, *window_refs),
-                (cache_kv_hbm_ref, page_indices_ref, metadata_ref),
+                (
+                    cache_kv_hbm_ref,
+                    page_indices_ref,
+                    metadata_ref,
+                    start_end_seq_idx_ref,
+                ),
                 (scores_hbm_ref, *window_refs),
                 allocations=(q_buf, weights_buf, kv_buf, o_buf),
             )
@@ -1451,7 +1456,8 @@ def streamindex_topk(
         )
         return (
             *batched_decode,
-            # Handle num_decode_seqs % decode_req_batch_size != 0 case.
+            # Rows [distribution[0], distribution[1]) outside a uniform segment, and
+            # every decode row when the batch is smaller than one tile.
             dict(
                 start_seq_idx=decode_batch_end,
                 end_seq_idx=distribution[0 if uniform else 1],
@@ -1540,10 +1546,10 @@ def streamindex_topk(
         # sequences in one batch have similar lengths to reduce waste of compute.
         # With the same batch size, the longest sequence will determine number of
         # blocks to run computation for.
+        # The batched pass's last tile may be partial, so that pass takes every
+        # decode row: a one-row pass would cost a whole KV sweep per leftover row.
         decode_batch_end = (
-            jnp.array(0)
-            if max_num_seqs < decode_req_batch_size
-            else distribution[0] // decode_req_batch_size * decode_req_batch_size
+            jnp.array(0) if max_num_seqs < decode_req_batch_size else distribution[0]
         )
 
         num_positions = max(num_sublanes_total * 128, k)

@@ -260,8 +260,10 @@ def compute_batched_seq_metadata(
         if chunked:
             bq_span = seq_batch_size * bq_sz
             tile_first_seq = jnp.minimum(starting_seq_tile_idx, max_num_seqs)
+            # A pass's last tile may be partial: its tokens end at the pass's end.
             tile_last_seq = jnp.minimum(
-                starting_seq_tile_idx + seq_batch_size, max_num_seqs
+                starting_seq_tile_idx + seq_batch_size,
+                jnp.minimum(end_seq_idx, max_num_seqs),
             )
             tile_tok_start = cu_q_lens[tile_first_seq][None, :]
             tile_tok_end = cu_q_lens[tile_last_seq][None, :]
