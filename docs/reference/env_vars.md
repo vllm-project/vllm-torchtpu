@@ -115,6 +115,10 @@ Removed context-parallel variables. Startup fails while any of them is set:
 
 `--additional-config '{"tpu_newreq_blkarr": true}'` (default `false`) packs `NewRequestData.block_ids` into a single int32 buffer during pickling and unpacks per-group `array.array('i')` on workers. A non-bool value fails at startup. Host-only serialization optimization, so it is excluded from the compile cache key. Off by default as a temporary fallback until the pinned vLLM includes upstream [vllm-project/vllm#75084](https://github.com/vllm-project/vllm/pull/75084) (at which point this key is removed; before then, it becomes default-on once an end-to-end long-context high-concurrency A/B shows a net host-CPU / TTFT win with zero regressions). See [Packed NewRequestData.block_ids](../developers_guide/newreq_blkarr.md).
 
+### Fast reasoning token count (`additional_config`)
+
+`--additional-config '{"tpu_reasoning_count_fast": true}'` (default `false`) counts reasoning tokens in `ParserEngineReasoningAdapter.count_reasoning_tokens` via reset/feed/finish only (short-circuiting to `0` when no `REASONING_CHUNK` state is reachable) without building unused streaming deltas or tool calls. A non-bool value fails at startup. Host-only API-server optimization, so it is excluded from the compile cache key. Off by default until an end-to-end tool-calling / reasoning serving A/B shows an API-server CPU reduction with identical reasoning token counts (or until upstream [vllm-project/vllm#77244](https://github.com/vllm-project/vllm/pull/77244) lands in the pinned vLLM). See [Fast Reasoning Token Count](../developers_guide/reasoning_count_fast.md).
+
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
 | Variable | Default | Description |
