@@ -3838,11 +3838,19 @@ class TestRaidenStoreWorkerStub(unittest.TestCase):
         with (
             patch.object(rs, "_get_ephemeral_port_range", return_value=(1024, 65535)),
             patch.object(
-                rs, "_get_reserved_port_ranges", return_value=((27800, 27805),)
+                rs,
+                "_get_reserved_port_ranges",
+                return_value=((27000, 27005), (27800, 27805)),
             ),
         ):
             reserved_spec = _build_spec({})
             self.assertEqual(reserved_spec.raiden_controller_port, 27800)
+            upper_reserved_spec = _build_spec({"raiden_controller_port": 27805})
+            self.assertEqual(upper_reserved_spec.raiden_controller_port, 27805)
+            with self.assertRaisesRegex(
+                ValueError, "27806.*1024-65535.*ip_local_reserved_ports"
+            ):
+                _build_spec({"raiden_controller_port": 27806})
 
 
 # -- storage tier: settings, backend configs, and plumbing ---------------------
