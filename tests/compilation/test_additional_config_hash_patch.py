@@ -29,9 +29,11 @@ from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    PAW_CONNECTOR_WARMTH_KEY,
 )
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.distributed import tpu_multiport_dp
+from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.runner.utils import (
     FRONTEND_OPTIONS_SECTION,
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
@@ -230,12 +232,14 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         STORE_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
+        PAW_CONNECTOR_WARMTH_KEY,
         cpu_pinning.KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
         tpu_multiport_dp.SECTION,
+        ray_rendezvous.SECTION,
         FRONTEND_OPTIONS_SECTION,
         WORKER_OPTIONS_SECTION,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
@@ -277,9 +281,33 @@ def test_defer_kv_connector_init_setting_reuses_compile_cache(
     )
 
 
+def test_paw_connector_warmth_setting_reuses_compile_cache(patched_compile_factors):
+    """The key only changes host-side admission order in PrefixAwareScheduler."""
+    baseline = patched_compile_factors(_StubVllmConfig())
+    warm = _StubVllmConfig({PAW_CONNECTOR_WARMTH_KEY: True})
+    assert patched_compile_factors(warm) == baseline
+
+
 def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_factors):
     baseline = patched_compile_factors(_StubVllmConfig())
     assert patched_compile_factors(_StubVllmConfig({SAMPLING_KEY: "all"})) == baseline
+
+
+def test_ray_rendezvous_setting_reuses_compile_cache(patched_compile_factors):
+    baseline = patched_compile_factors(_StubVllmConfig())
+    assert (
+        patched_compile_factors(
+            _StubVllmConfig(
+                {
+                    ray_rendezvous.SECTION: {
+                        "master_addr": "10.0.0.9",
+                        "master_port": 12345,
+                    }
+                }
+            )
+        )
+        == baseline
+    )
 
 
 @pytest.mark.parametrize("section", [FRONTEND_OPTIONS_SECTION, WORKER_OPTIONS_SECTION])

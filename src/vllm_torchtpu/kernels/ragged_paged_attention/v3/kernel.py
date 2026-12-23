@@ -85,6 +85,7 @@ def ref_ragged_paged_attention(
     use_causal_mask: bool = True,
     skip_kv_mask: bool = False,
     skip_kv_update: bool = False,
+    kv_update_only: bool = False,
     sm_scale: float = 1.0,
     sliding_window: int | None = None,
     soft_cap: float | None = None,
@@ -94,6 +95,7 @@ def ref_ragged_paged_attention(
     k_scale: float | None = None,
     v_scale: float | None = None,
 ):
+    _validate_kv_update_flags(skip_kv_update, kv_update_only)
     if out_dtype is None:
         out_dtype = jnp.float32 if queries.dtype == jnp.float32 else jnp.bfloat16
 
@@ -164,6 +166,11 @@ def ref_ragged_paged_attention(
                 merged_kv[q_start:q_end]
             )
             kv_cache = kv_cache.at[indices].set(gathered_kv.reshape(gathered_shape))
+        if kv_update_only:
+            outputs.append(
+                jnp.zeros((q_len, actual_num_q_heads, actual_head_dim), out_dtype)
+            )
+            continue
 
         kv = gathered_kv.reshape(-1, num_kv_heads_x2, head_dim)[
             :, : actual_num_kv_heads * 2, :
@@ -350,6 +357,7 @@ def _ragged_paged_attention_kernel_loop(
     use_causal_mask: bool = True,
     skip_kv_mask: bool = False,
     skip_kv_update: bool = False,
+    kv_update_only: bool = False,
     sm_scale: float,
     sliding_window: int | None = None,
     soft_cap: float | None = None,
@@ -416,18 +424,23 @@ def _ragged_paged_attention_kernel_loop(
     cur_seq_start_bkv_idx = 0
     next_seq_start_bkv_idx = 0
 
-    if sliding_window is not None:
-        # TODO: can skip by page_size instead of bkv_sz.
-        cur_seq_start_bkv_idx = jnp.maximum(kv_q_gap - sliding_window, 0) // bkv_sz
+    if kv_update_only or sliding_window is not None:
         next_seq_idx = jnp.minimum(seq_idx + 1, end_seq_idx - 1)
-        next_q_start = cu_q_lens_ref[next_seq_idx]
-        next_q_end = cu_q_lens_ref[next_seq_idx + 1]
-        next_q_len = next_q_end - next_q_start
-        next_kv_len = kv_lens_ref[next_seq_idx]
-        next_kv_q_gap = next_kv_len - next_q_len
-        next_seq_start_bkv_idx = (
-            jnp.maximum(next_kv_q_gap - sliding_window, 0) // bkv_sz
-        )
+        next_q_len = cu_q_lens_ref[next_seq_idx + 1] - cu_q_lens_ref[next_seq_idx]
+        next_kv_q_gap = kv_lens_ref[next_seq_idx] - next_q_len
+        if kv_update_only:
+            # Start at the KV block holding the first new token: the blocks
+            # before it hold only cached tokens, which this mode neither reads
+            # nor writes. Every new token is written, even with a sliding
+            # window.
+            cur_seq_start_bkv_idx = kv_q_gap // bkv_sz
+            next_seq_start_bkv_idx = next_kv_q_gap // bkv_sz
+        else:
+            # TODO: can skip by page_size instead of bkv_sz.
+            cur_seq_start_bkv_idx = jnp.maximum(kv_q_gap - sliding_window, 0) // bkv_sz
+            next_seq_start_bkv_idx = (
+                jnp.maximum(next_kv_q_gap - sliding_window, 0) // bkv_sz
+            )
 
     def debug_print(msg, *args):
         if debug_mode:
@@ -616,8 +629,10 @@ def _ragged_paged_attention_kernel_loop(
             wait_update_kv_cache(bkv_sem_idx)
 
             # Fetch effective kv from kv cache. To pipeline multiple DMA calls, we
-            # utilize static for loop instead of dynamic for loop.
-            for i in range(bkv_p):
+            # utilize static for loop instead of dynamic for loop. kv_update_only
+            # skips it: the cached tokens in this block are neither attended nor
+            # written back (the write starts at the first new token).
+            for i in range(0 if kv_update_only else bkv_p):
                 # Ensure only effective kvs are copied.
                 sz = jnp.clip(kv_left_frm_cache - i * page_size, 0, page_size)
                 # If the page index is out of bound, we set page_idx to the last page.
@@ -640,7 +655,10 @@ def _ragged_paged_attention_kernel_loop(
                 wait,
             )
         else:
-            dst = vmem_ref.at[pl.ds(0, bkv_sz_frm_cache + bkv_sz_frm_new)]
+            fetched_sz = bkv_sz_frm_new
+            if not kv_update_only:
+                fetched_sz += bkv_sz_frm_cache
+            dst = vmem_ref.at[pl.ds(0, fetched_sz)]
             _async_copy(
                 src=dst,
                 dst=dst,
@@ -900,6 +918,9 @@ def _ragged_paged_attention_kernel_loop(
         else:
             actual_bq_sz = min(bq_sz, static_q_len)
             num_bq = cdiv(static_q_len, actual_bq_sz)
+        if kv_update_only:
+            # No queries are read, so one pass over the KV blocks writes them all.
+            num_bq = 1
 
         actual_bq_csz = min(bq_csz, actual_bq_sz)
 
@@ -934,10 +955,11 @@ def _ragged_paged_attention_kernel_loop(
 
         @pl.loop(0, num_bq, unroll=False)
         def compute_with_bq(bq_idx):
-            # Re-initialize l, m, acc to 0 before bkv loop.
-            l_ref[...] = jnp.full_like(l_ref, 0.0)
-            m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
-            acc_ref[...] = jnp.full_like(acc_ref, 0.0)
+            if not kv_update_only:
+                # Re-initialize l, m, acc to 0 before bkv loop.
+                l_ref[...] = jnp.full_like(l_ref, 0.0)
+                m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
+                acc_ref[...] = jnp.full_like(acc_ref, 0.0)
 
             bq_sem_idx = sem_ids_ref[0]
             next_seq_idx, next_bq_idx, next_bq_sem_idx = get_next_bq_ids(
@@ -946,22 +968,25 @@ def _ragged_paged_attention_kernel_loop(
 
             processed_q_len = kv_q_gap + bq_idx * actual_bq_sz
             start_bkv_idx = 0
-            if sliding_window is not None:
+            if kv_update_only:
+                start_bkv_idx = cur_seq_start_bkv_idx
+            elif sliding_window is not None:
                 # Recalculate the start_bkv_idx based on the processed_q_len.
                 start_bkv_idx = (
                     jnp.maximum(processed_q_len - sliding_window, 0) // bkv_sz
                 )
-            if use_causal_mask:
+            if use_causal_mask and not kv_update_only:
                 effective_kv_len = jnp.minimum(kv_len, processed_q_len + actual_bq_sz)
             else:
                 effective_kv_len = kv_len
             end_bkv_idx = cdiv(effective_kv_len, bkv_sz)
 
-            # Prefetch next bq
-            @pl.when(next_seq_idx < end_seq_idx)
-            def prefetch_next_bq():
-                sem_ids_ref[0] = next_bq_sem_idx
-                start_fetch_bq(next_seq_idx, next_bq_idx, next_bq_sem_idx)
+            if not kv_update_only:
+                # Prefetch next bq
+                @pl.when(next_seq_idx < end_seq_idx)
+                def prefetch_next_bq():
+                    sem_ids_ref[0] = next_bq_sem_idx
+                    start_fetch_bq(next_seq_idx, next_bq_idx, next_bq_sem_idx)
 
             @pl.loop(start_bkv_idx, end_bkv_idx, unroll=False)
             def compute_with_bkv(bkv_idx):
@@ -980,10 +1005,11 @@ def _ragged_paged_attention_kernel_loop(
                     sem_ids_ref[1] = next_bkv_sem_idx
                     start_fetch_bkv(next_seq_idx, next_bkv_idx, next_bkv_sem_idx)
 
-                # Wait for cur bq if not ready yet
-                @pl.when(bkv_idx == start_bkv_idx)
-                def wait_cur_bq():
-                    wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx)
+                if not kv_update_only:
+                    # Wait for cur bq if not ready yet
+                    @pl.when(bkv_idx == start_bkv_idx)
+                    def wait_cur_bq():
+                        wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx)
 
                 # Wait for cur bkv
                 offset, update_sz = wait_fetch_bkv(seq_idx, bkv_idx, bkv_sem_idx)
@@ -998,8 +1024,8 @@ def _ragged_paged_attention_kernel_loop(
                 debug_print("[RPA debug] seq_idx={}", seq_idx)
                 debug_print("[RPA debug] bq_idx={}", bq_idx)
                 debug_print("[RPA debug] bkv_idx={}", bkv_idx)
-                if debug_mode:
-                    # Skip flash attention if debug mode is enabled.
+                if debug_mode or kv_update_only:
+                    # Skip flash attention in debug mode and kv_update_only mode.
                     return
 
                 # Flash attention with cur bkv and bq
@@ -1076,6 +1102,10 @@ def _ragged_paged_attention_kernel_loop(
                         acc_ref.at[*prev_lm_slice],
                     )
 
+            if kv_update_only:
+                # Leave the output unwritten.
+                return
+
             # Load acc and calculate final output.
             acc = acc_ref[...]
             l = broadcast_minor(l_ref[...], acc.shape)  # noqa
@@ -1109,7 +1139,8 @@ def _ragged_paged_attention_kernel_loop(
 
     @pl.when(seq_idx == start_seq_idx)
     def prologue():
-        start_fetch_bq(seq_idx=start_seq_idx, bq_idx=0, bq_sem_idx=0)
+        if not kv_update_only:
+            start_fetch_bq(seq_idx=start_seq_idx, bq_idx=0, bq_sem_idx=0)
         start_fetch_bkv(
             seq_idx=start_seq_idx, bkv_idx=cur_seq_start_bkv_idx, bkv_sem_idx=0
         )
@@ -1121,7 +1152,8 @@ def _ragged_paged_attention_kernel_loop(
     @pl.when(seq_idx == end_seq_idx - 1)
     def epilogue():
         for i in range(2):
-            wait_send_bo(bo_sem_idx=i)
+            if not kv_update_only:
+                wait_send_bo(bo_sem_idx=i)
             wait_update_kv_cache(bkv_sem_idx=i)
 
     ### ------- Kernel end ------- ###
@@ -1360,6 +1392,14 @@ def dynamic_validate_inputs(
                     f"Require 0 <= {page_idx=} < {total_num_pages=} at sequence"
                     f" {i} where {kv_len=} and {page_size=}."
                 )
+
+
+def _validate_kv_update_flags(skip_kv_update: bool, kv_update_only: bool) -> None:
+    if skip_kv_update and kv_update_only:
+        raise ValueError(
+            "skip_kv_update (attend without writing K/V) and kv_update_only "
+            "(write K/V without attending) are mutually exclusive; set one."
+        )
 
 
 # Expect to run this validation during compile time.
@@ -1611,6 +1651,7 @@ def get_default_block_sizes(
         "use_causal_mask",
         "skip_kv_mask",
         "skip_kv_update",
+        "kv_update_only",
         "sm_scale",
         "sliding_window",
         "soft_cap",
@@ -1644,6 +1685,7 @@ def ragged_paged_attention(
     use_causal_mask: bool = True,
     skip_kv_mask: bool = False,
     skip_kv_update: bool = False,
+    kv_update_only: bool = False,
     sm_scale: float = 1.0,
     sliding_window: int | None = None,
     soft_cap: float | None = None,
@@ -1686,6 +1728,12 @@ def ragged_paged_attention(
       use_causal_mask: if true, use causal mask.
       skip_kv_mask: only set to true if use_causal_mask=False and each dynamic
         kv_len % bkv_csz == 0. Set to true can improve performance.
+      kv_update_only: if true, only write keys/values into kv_cache and skip
+        the attention. The cache matches a normal call's, except that every new
+        token is written: with a sliding window a normal call may skip new
+        tokens that no later query can see. Cached tokens are not read and
+        queries are ignored; the returned output is unspecified. Mutually
+        exclusive with skip_kv_update.
       sm_scale: the softmax scale which will be applied to the Q@K^T.
       sliding_window: the sliding window size for the attention.
       soft_cap: the logit soft cap for the attention.
@@ -1709,6 +1757,7 @@ def ragged_paged_attention(
     Returns:
       The output of the attention.
     """
+    _validate_kv_update_flags(skip_kv_update, kv_update_only)
     q, k, v = queries, keys, values
     tpu_version = get_tpu_version()
 
@@ -1856,12 +1905,15 @@ def ragged_paged_attention(
         )
         if sliding_window is not None:
             scope_name += f"-sw_{sliding_window}"
+        if kv_update_only:
+            scope_name += "-kv_update_only"
         kernel = pl.pallas_call(
             functools.partial(
                 _ragged_paged_attention_kernel,
                 use_causal_mask=use_causal_mask,
                 skip_kv_mask=skip_kv_mask,
                 skip_kv_update=skip_kv_update,
+                kv_update_only=kv_update_only,
                 sm_scale=sm_scale,
                 sliding_window=sliding_window,
                 soft_cap=soft_cap,
@@ -2005,6 +2057,7 @@ def ragged_paged_attention(
         "debug_mode",
         "disable_bounds_checks",
         "disable_semaphore_checks",
+        "kv_update_only",
     ),
     donate_argnames=("queries", "keys", "values", "kv_cache_bundle"),
 )
@@ -2038,6 +2091,11 @@ def ragged_paged_attention_bundled(
     buffer, ensuring in-place updates without emitting `dynamic_update_slice` or
     incurring intermediate HBM memory traffic.
     """
+    if kwargs.get("kv_update_only", False):
+        raise ValueError(
+            "kv_update_only is not supported by the bundled block-major entry; "
+            "call ragged_paged_attention on a per-layer cache instead"
+        )
     num_blocks = kv_cache_bundle.shape[0]
     num_layers = kv_cache_bundle.shape[1]
     flat_bundle = kv_cache_bundle.reshape(

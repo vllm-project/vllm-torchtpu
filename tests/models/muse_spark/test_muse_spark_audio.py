@@ -14,6 +14,7 @@
 """Bucketed waveform encoding and its warmup for the Muse Spark audio tower."""
 
 import random
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -32,6 +33,7 @@ from vllm_torchtpu.models.muse_spark.layers import MuseRMSNorm
 from vllm_torchtpu.models.muse_spark.multimodal import (
     MuseSparkForConditionalGeneration,
 )
+from vllm_torchtpu.utils import synchronize_tensors
 
 PATCH_SIZES = (2, 3)
 PATCH_SIZE = 6
@@ -396,6 +398,33 @@ def test_audio_warmup_stops_at_the_audio_decode_limit(encoder, monkeypatch):
     assert max(buckets) == 32
 
 
+def test_audio_warmup_synchronizes_tpu_outputs(encoder, monkeypatch):
+    """Warmup waits for each TPU bucket output so wait=False compiles finish."""
+    from vllm_torchtpu.models.muse_spark import multimodal
+
+    model = omni_with_audio(encoder, max_model_len=32, max_audio_items=1)
+    synced = []
+    monkeypatch.setattr(
+        multimodal,
+        "synchronize_tensors",
+        lambda tensors, wait=True: synced.append((tensors, wait)),
+    )
+    model.precompile_audio_encoder(max_step_tokens=32)
+    assert synced == []
+
+    returned = []
+
+    def fake_encode(wavs):
+        out = [SimpleNamespace(device=SimpleNamespace(type="tpu"))] * len(wavs)
+        returned.append(out)
+        return out
+
+    monkeypatch.setattr(model, "_encode_audio", fake_encode)
+    model.precompile_audio_encoder(max_step_tokens=32)
+    assert len(returned) == len(reachable_audio_shapes(32, 1, 32))
+    assert synced == [(out, True) for out in returned]
+
+
 def _tpu_encoder(reference: AutoEncoder) -> AutoEncoder:
     """The reference's weights in a BF16 TPU encoder built from the production
     modules (vLLM's RMSNorm), processed as the loader processes them."""
@@ -461,6 +490,8 @@ def test_tpu_audio_warmup_covers_the_bucket_encoder(encoder, compiled):
         entries = len(torch.tpu._get_cache_stats().per_entry_stats)
         for seed, counts in enumerate(_requests(64, 4, 128, seed=2, count=20)):
             wavs = [w.to("tpu") for w in waveforms_of_tokens(counts, seed)]
-            model._encode_audio(wavs)
+            # Drain wait=False compilations on the base bucket buffers without
+            # materializing the per-waveform views.
+            synchronize_tensors(model._encode_audio(wavs))
 
     assert len(torch.tpu._get_cache_stats().per_entry_stats) == entries

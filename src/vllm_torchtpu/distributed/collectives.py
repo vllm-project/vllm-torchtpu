@@ -11,11 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Collectives over a vLLM group that its GroupCoordinator does not provide."""
+"""Collectives over vLLM groups that their GroupCoordinator does not provide.
 
+Also the eager collective helpers for callers whose ranks do different work
+before them (`isolated_collective`, `isolated_all_gather`, `isolated_all_reduce`).
+"""
+
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
+import vllm.distributed as vllm_distributed
 
 if TYPE_CHECKING:
     from vllm.distributed.parallel_state import GroupCoordinator
@@ -58,4 +64,41 @@ def quantized_all_gather(x: torch.Tensor, group: "GroupCoordinator") -> torch.Te
     scales = group.all_gather(scale, dim=0)
     return dequantize_tensor(
         rows.view(torch.float8_e4m3fn), scales, axis=-1, out_dtype=x.dtype
+    )
+
+
+def isolated_collective(
+    input_: torch.Tensor,
+    collective: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    copy_input: bool = True,
+) -> torch.Tensor:
+    """Materialize an eager collective's input and output in their own program.
+
+    Skips sync while compiling. See `docs/developers_guide/eager_collectives.md`.
+    """
+    if torch.compiler.is_compiling():
+        return collective(input_)
+    from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+
+    materialized = fresh_buffer(input_) if copy_input else input_
+    synchronize_tensors(materialized, wait=True)
+    output = collective(materialized)
+    synchronize_tensors(output, wait=True)
+    return output
+
+
+def isolated_all_gather(input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """`tensor_model_parallel_all_gather` in a device program of its own."""
+    return isolated_collective(
+        input_,
+        lambda x: vllm_distributed.tensor_model_parallel_all_gather(x, dim=dim),
+    )
+
+
+def isolated_all_reduce(input_: torch.Tensor) -> torch.Tensor:
+    """`tensor_model_parallel_all_reduce` in a device program of its own."""
+    return isolated_collective(
+        input_,
+        vllm_distributed.tensor_model_parallel_all_reduce,
     )

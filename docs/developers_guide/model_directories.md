@@ -111,10 +111,38 @@ an unrelated model, still blocked, and checks that it returns `{}`.
 
 ## Adding a model directory
 
+Before opening a PR that checks in a **new** model directory or scaffold under
+`src/vllm_torchtpu/models/` or `tests/models/` (new models belong in their own
+directory rather than legacy `models/vllm/`, and this rule also covers anything
+added there):
+
+- Open a GitHub issue, or track the work in a private tracking issue or bug. Do
+  not post internal links, shortlinks, or bug IDs in the PR (R-7.12 in
+  [coding_guidance.md](coding_guidance.md)); when using a private tracker, note
+  in the PR description that a private tracking issue exists and covers the
+  items below so a reviewer can verify it privately.
+- Include all three items in the tracking issue or PR description (and link a
+  public issue in the PR description):
+    - **Executable plan**: concrete implementation, testing, and rollout steps.
+    - **Target date**: the planned date for executing the plan.
+    - **DRI**: the directly responsible individual who owns the work.
+- In the PR description, ask a `models/` code owner (`@kyuyeunk`, `@qizzzh`, or
+  `@Nanfang-Li`) to add the model to the model tracker.
+- Obtain approval from a `/src/vllm_torchtpu/models/` code owner (`@kyuyeunk`,
+  `@qizzzh`, or `@Nanfang-Li` in `.github/CODEOWNERS`).
+
+PRs that add a new model without an executable plan, target date, DRI, and
+PR-description request to update the model tracker will not be merged. Moving an
+existing model already under `models/vllm/` into its own model directory does
+not require a new onboarding issue.
+
+Once the plan is tracked and shared:
+
 1. Write `register()` in `models/<model>/__init__.py`. A model that is still
    registered in `models/vllm.register_models()` moves its entries here.
 2. Add the package name to `MODEL_DIRECTORIES` in `models/__init__.py`. This is
-   the one line outside the model directory, and the shared owners review it.
+   the one line outside the model directory, and the `models/` code owners
+   (`@kyuyeunk`, `@qizzzh`, or `@Nanfang-Li`) review it.
 
 A folder under `models/` that is not listed is never imported at plugin load,
 so a model directory can hold code before it registers anything.
