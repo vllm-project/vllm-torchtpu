@@ -1111,6 +1111,36 @@
       "concise_description": "No attribute `schedule_capacity` in module `vllm_torchtpu.kernels.experimental.batched_rpa.wrapper`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `int` is not assignable to parameter `kinds` with type `tuple[str, ...]` in function `Schedule.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 3 positional arguments, got 4 in function `row_max_rel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 3 positional arguments, got 4 in function `row_max_rel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 3 positional arguments, got 4 in function `top1_agree`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-assignment",
+      "concise_description": "`float` is not assignable to dict key `median` with type `int`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-assignment",
+      "concise_description": "`float` is not assignable to dict key `max` with type `int`"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/w0_step.py",
       "name": "missing-module-attribute",
       "concise_description": "Could not import `envs` from `vllm_torchtpu.models.qwen4_exp.experimental`"
