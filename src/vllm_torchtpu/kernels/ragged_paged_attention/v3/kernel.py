@@ -314,13 +314,6 @@ def _ragged_paged_attention_kernel_loop(
     cu_q_lens_ref,  # [max_num_seqs + 1]
     # TODO: merge these into one so we can save SMEM.
     distribution_ref,  # [3] (decode_end, prefill_end, mixed_end)
-    sem_ids_ref,  # [3] (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
-    # [2 * num_bq_bufs] (seq_idx of each bo buffer, then bo_idx of each)
-    bo_ids_ref,
-    # [5 * num_bkv_bufs] (seq_idx, offset, size and first page of the block of each
-    #     bkv buffer's pending KV cache update, then the tokens its last decode
-    #     block holds, one field after the other)
-    bkv_update_ids_ref,
     # Input
     # [actual_num_kv_heads, max_num_tokens, num_q_heads_per_kv_head // q_packing,
     #     q_packing, head_dim]
@@ -348,8 +341,16 @@ def _ragged_paged_attention_kernel_loop(
     l_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
     m_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
     acc_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim],
-    kt_ref,  # [head_dim, bkv_csz] with decode_row_pairs: a block's K transposed
-    *,
+    # SMEM, set in the prologue:
+    sem_ids_ref,  # [3] (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
+    # [2 * num_bq_bufs] (seq_idx of each bo buffer, then bo_idx of each)
+    bo_ids_ref,
+    # [5 * num_bkv_bufs] (seq_idx, offset, size and first page of the block of each
+    #     bkv buffer's pending KV cache update, then the tokens its last decode
+    #     block holds, one field after the other)
+    bkv_update_ids_ref,
+    # With decode_row_pairs: [head_dim, bkv_csz], a block's K transposed.
+    *kt_scratch,
     use_causal_mask: bool = True,
     skip_kv_mask: bool = False,
     skip_kv_update: bool = False,
@@ -370,6 +371,8 @@ def _ragged_paged_attention_kernel_loop(
     debug_mode: bool = False,
 ):
     assert q_hbm_ref.shape == o_hbm_ref.shape
+    assert len(kt_scratch) == int(decode_row_pairs)
+    kt_ref = kt_scratch[0] if decode_row_pairs else None
     assert q_hbm_ref.shape[-1] == kv_cache_hbm_ref.shape[-1]
 
     if case == RpaCase.DECODE:
@@ -1525,6 +1528,12 @@ def _ragged_paged_attention_kernel_loop(
 
     @pl.when(seq_idx == start_seq_idx)
     def prologue():
+        for i in range(sem_ids_ref.shape[0]):
+            sem_ids_ref[i] = 0
+        for i in range(bo_ids_ref.shape[0]):
+            bo_ids_ref[i] = -1
+        for i in range(bkv_update_ids_ref.shape[0]):
+            bkv_update_ids_ref[i] = -1
         if case == RpaCase.DECODE:
             decode_prologue()
             return
@@ -2240,9 +2249,6 @@ def ragged_paged_attention(
     pages_per_seq = num_page_indices // max_num_seqs
     num_q_heads_per_kv_head = num_q_heads_per_kv_head_per_q_packing * q_packing
 
-    # (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
-    init_sem_ids = jnp.zeros((3,), jnp.int32)
-
     def run_rpa_kernel(
         q,
         kv_cache,
@@ -2336,26 +2342,25 @@ def ragged_paged_attention(
             l_scratch,
             m_scratch,
             acc_scratch,
-            # (kt_ref) A decode block's K transposed, with decode_row_pairs.
-            pltpu.VMEM(
-                (head_dim, bkv_csz) if decode_row_pairs else (16, 128), kv_cache.dtype
-            ),
+            # (sem_ids_ref) The bq, bkv and bo buffer each stream uses next.
+            pltpu.SMEM((3,), jnp.int32),
+            # (bo_ids_ref) The seq and bo index each bo buffer was last sent for.
+            pltpu.SMEM((2 * num_bq_bufs,), jnp.int32),
+            # (bkv_update_ids_ref) The seq, offset, size and block start page of each
+            # bkv buffer's pending KV cache update, and the tokens its last decode
+            # block holds.
+            pltpu.SMEM((5 * num_bkv_bufs,), jnp.int32),
         ]
+        if decode_row_pairs:
+            # (kt_scratch) A decode block's K transposed.
+            scratch_shapes.append(pltpu.VMEM((head_dim, bkv_csz), kv_cache.dtype))
 
-        # The seq and bo index each bo buffer was last sent for.
-        init_bo_ids = jnp.full((2 * num_bq_bufs,), -1, jnp.int32)
-        # The seq, offset, size and block start page of each bkv buffer's pending
-        # KV cache update, and the tokens its last decode block holds.
-        init_bkv_update_ids = jnp.full((5 * num_bkv_bufs,), -1, jnp.int32)
         scalar_prefetches = (
             kv_lens,
             # TODO: can we use ragged page_indices to save some smem?
             page_indices,
             cu_q_lens,
             distribution,
-            init_sem_ids,
-            init_bo_ids,
-            init_bkv_update_ids,
         )
 
         scope_name = (
@@ -2413,7 +2418,7 @@ def ragged_paged_attention(
                 jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype),
                 jax.ShapeDtypeStruct(shape=kv_cache.shape, dtype=kv_cache.dtype),
             ],
-            input_output_aliases={7: 0, 9: 1},
+            input_output_aliases={4: 0, 6: 1},
             name=scope_name,
         )
 
