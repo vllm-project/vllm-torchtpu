@@ -89,3 +89,48 @@ def test_value_up_kernel_matches_the_einsum(emulated_mxu):
         got = sp.value_up_kernel(jnp.asarray(out), jnp.asarray(up).T)
     got = np.asarray(got).T.reshape(rows, heads, 128)
     np.testing.assert_array_equal(got.astype(np.float32), want.astype(np.float32))
+
+
+def test_gated_output_kernel_matches_the_output_side(emulated_mxu):
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import prefill_stage as ps
+
+    rng = np.random.default_rng(3)
+    rows, width = 1024, 2 * ps.MLA_OUTPUT_COLUMNS
+    hidden = ps.MLA_GATE_WINDOW + 768  # a whole gate window and the remainder after it
+    depth = ps.MLA_GATE_COLUMNS * 2 * ps.MLA_OUTPUT_WINDOW
+    # Gate products of 0 or <= -256 (sigmoids exactly 1/2 or 0): a 0/1 row column
+    # and a 0/-256 weight row in every gate window, the rest zero, so a window the
+    # sum skips turns a closed gate open.
+    x = np.zeros((rows, hidden), np.float32)
+    w_gate = np.zeros((2, hidden, depth), np.float32)
+    for start in np.cumsum([0] + ps._gate_windows(hidden)[:-1]):
+        column = start + rng.integers(0, 256)
+        x[:, column] = rng.random(rows) < 0.5
+        w_gate[1, column] = np.where(rng.random(depth) < 0.5, -256.0, 0.0)
+    x, w_gate = x.astype(ml_dtypes.bfloat16), w_gate.astype(ml_dtypes.bfloat16)
+    attended = rng.integers(-3, 4, (rows, depth)).astype(ml_dtypes.bfloat16)
+    w_o = rng.integers(-2, 3, (2, depth, width)).astype(ml_dtypes.bfloat16)
+    prefix = rng.integers(-5, 6, (rows, width)).astype(ml_dtypes.bfloat16)
+    mine = np.arange(rows) < rows - 100
+    gate = jnp.asarray(x.astype(np.float32) @ w_gate[1].astype(np.float32))
+    gate = gate.astype(jnp.bfloat16)
+    sigmoid = jax.nn.sigmoid(gate.astype(jnp.float32)).astype(jnp.bfloat16)
+    assert 0 < np.mean(np.asarray(sigmoid, np.float32) == 0) < 1
+    gated = np.asarray((jnp.asarray(attended) * sigmoid).astype(jnp.float32))
+    projected = gated @ w_o[1].astype(np.float32)
+    want = (prefix.astype(np.float32) + np.where(mine[:, None], projected, 0)).astype(
+        ml_dtypes.bfloat16
+    )
+    with pltpu.force_tpu_interpret_mode():
+        got = ps._mla_gated_output(
+            jnp.asarray(x),
+            jnp.asarray(w_gate),
+            jnp.asarray(attended.T),
+            jnp.asarray(w_o),
+            jnp.asarray([1], jnp.int32),
+            jnp.asarray(prefix),
+            jnp.asarray(mine),
+        )
+    np.testing.assert_array_equal(
+        np.asarray(got).astype(np.float32), want.astype(np.float32)
+    )
