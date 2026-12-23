@@ -239,7 +239,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
-        self.prefix_lookup_log_enabled = bool(getattr(spec, "prefix_lookup_log", False))
+        self.prefix_lookup_log_enabled = bool(spec.prefix_lookup_log)
         self._restore_log = (
             lookup_log.RestoreLog(spec.bytes_per_block_all_ranks)
             if self.prefix_lookup_log_enabled

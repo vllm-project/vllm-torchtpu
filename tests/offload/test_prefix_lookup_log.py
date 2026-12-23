@@ -171,22 +171,14 @@ def test_log_lookup_writes_one_line_per_request(monkeypatch):
 
 
 def test_prefix_lookup_log_extra_config_flag():
-    from vllm_torchtpu.offload.raiden_store import _parse_storage_flag
+    from tests.offload.test_raiden_store_offload import _build_spec
 
-    assert (
-        _parse_storage_flag(None, default=False, what="prefix_lookup_log") is False
-    )
-    assert (
-        _parse_storage_flag(True, default=False, what="prefix_lookup_log") is True
-    )
-    assert (
-        _parse_storage_flag("true", default=False, what="prefix_lookup_log") is True
-    )
-    assert (
-        _parse_storage_flag("false", default=False, what="prefix_lookup_log") is False
-    )
+    assert _build_spec({}).prefix_lookup_log is False
+    assert _build_spec({"prefix_lookup_log": True}).prefix_lookup_log is True
+    assert _build_spec({"prefix_lookup_log": "true"}).prefix_lookup_log is True
+    assert _build_spec({"prefix_lookup_log": "false"}).prefix_lookup_log is False
     with pytest.raises(ValueError, match="prefix_lookup_log"):
-        _parse_storage_flag("maybe", default=False, what="prefix_lookup_log")
+        _build_spec({"prefix_lookup_log": "maybe"})
 
 
 def _restore_run(monkeypatch, flag: bool):
@@ -318,6 +310,106 @@ def test_tier_restore_line_per_load_job_and_same_store_calls(monkeypatch):
             "end_lo": 6.0,
             "end": 7.0,
             "ok": False,
+        },
+    ]
+
+
+def test_tier_restore_drained_job_emits_and_does_not_advance_last_poll(monkeypatch):
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    from tests.offload.test_raiden_store_offload import (
+        FakeKVCacheStore,
+        TestSchedulerFenceFlow,
+        _make_hashed_request,
+        _make_real_scheduler,
+        make_manager,
+        make_offload_key,
+        seed_host_entries,
+        sub_hashes,
+    )
+
+    ticks = iter(range(1, 100))
+    monkeypatch.setattr(lookup_log, "_clock", lambda: float(next(ticks)))
+    lines: list[str] = []
+    monkeypatch.setattr(
+        lookup_log, "logger", NS(info=lambda fmt, *a: lines.append(fmt % a))
+    )
+    store = FakeKVCacheStore()
+    manager = make_manager(store)
+    sched = _make_real_scheduler(
+        manager,
+        block_size=BS,
+        bytes_per_block_all_ranks=1000,
+        prefix_lookup_log=True,
+    )
+
+    r1 = _make_hashed_request("r1", 2 * BS + 1, block_size=BS, first_token=0)
+    r2 = _make_hashed_request("r2", 2 * BS + 1, block_size=BS, first_token=1000)
+    sched.on_new_request(r1)
+    sched.on_new_request(r2)
+    k1 = make_offload_key(r1.block_hashes[0], 0)
+    k2 = make_offload_key(r2.block_hashes[0], 0)
+    seed_host_entries(store, k1)
+    seed_host_entries(store, k2)
+
+    matched1, _ = sched.get_num_new_matched_tokens(r1, 0)
+    matched2, _ = sched.get_num_new_matched_tokens(r2, 0)
+    assert matched1 == BS and matched2 == BS
+
+    # Clock: submit r1 = 1, submit r2 = 2.
+    sched.update_state_after_alloc(
+        r1,
+        KVCacheBlocks(blocks=([KVCacheBlock(10), KVCacheBlock(11)],)),
+        matched1,
+    )
+    sched.update_state_after_alloc(
+        r2,
+        KVCacheBlocks(blocks=([KVCacheBlock(20), KVCacheBlock(21)],)),
+        matched2,
+    )
+    jobs = dict(sched._current_batch_load_jobs)
+    job_by_req = {job.req_id: jid for jid, job in jobs.items()}
+    jid1, jid2 = job_by_req["r1"], job_by_req["r2"]
+
+    h = TestSchedulerFenceFlow()
+    # Step 1: launch both loads (start r1 = 3, start r2 = 4) and poll empty (5).
+    meta1 = h._build_meta(sched, h._stock_meta(load_jobs=jobs))
+    assert meta1.finished_load_jobs == {}
+
+    # Step 2: both loads complete before flushing jid1. drain_jobs({jid1})
+    # finalizes both, returns jid1 (logged at 6, poll=False -> last_poll stays 5),
+    # and poll_finished_jobs() returns jid2 (logged at 7 with end_lo=5, not 6).
+    store.complete_load(sub_hashes(k1), success=True)
+    store.complete_load(sub_hashes(k2), success=True)
+    meta2 = h._build_meta(sched, h._stock_meta(jobs_to_flush={jid1}))
+    assert meta2.finished_load_jobs == {jid1: "r1", jid2: "r2"}
+
+    restore_lines = [
+        json.loads(x.split(" ", 1)[1]) for x in lines if x.startswith("tier-restore ")
+    ]
+    assert restore_lines == [
+        {
+            "req_id": "r1",
+            "job": jid1,
+            "keys": 1,
+            "bytes": 1000,
+            "submit": 1.0,
+            "start": 3.0,
+            "end_lo": 5.0,
+            "end": 6.0,
+            "ok": True,
+        },
+        {
+            "req_id": "r2",
+            "job": jid2,
+            "keys": 1,
+            "bytes": 1000,
+            "submit": 2.0,
+            "start": 4.0,
+            "end_lo": 5.0,
+            "end": 7.0,
+            "ok": True,
         },
     ]
 
