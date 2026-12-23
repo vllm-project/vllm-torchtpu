@@ -7031,6 +7031,13 @@ class TPUModelRunner(GPUModelRunner):
 
             draft = self._async_drafter.draft_model if self._is_async_drafter else None
             arm(self.model, draft)
+        # After fused_moe_decode's arming, whose layers keep their own path.
+        if envs.TPU_USE_ROUTING_MOE and envs.TPU_ROUTING_MOE_SHARED_EXPERT:
+            from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+                arm_shared_experts,
+            )
+
+            arm_shared_experts(self.model)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
         self._arm_staged_all_reduce()

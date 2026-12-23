@@ -34,11 +34,15 @@ from vllm_torchtpu.layers.adapter.fused_moe_decode import (
     RUNNER_ARMED_ATTR,
     RUNNER_MAX_TOKENS_ATTR,
     anchor_rank_buffer_for_trace,
+    anchor_tensors_for_trace,
     fused_moe_decode_runner_forward,
 )
 from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
 from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 # Taken once at import, outside any trace: the MoE forward is traced by
 # torch.compile, and reading the upstream property from inside the trace does
@@ -195,6 +199,8 @@ class VllmMoERunner(MoERunner):
         )
 
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if self._shared_expert_armed and self._runs_shared_expert_in_op(args, kwargs):
+            return self._forward_shared_expert_in_op(*args, **kwargs)
         if not getattr(self, RUNNER_ARMED_ATTR, False):
             return super().forward(*args, **kwargs)
         hidden_states = args[0] if args else kwargs["hidden_states"]
@@ -218,6 +224,151 @@ class VllmMoERunner(MoERunner):
             return fused_moe_decode_runner_forward(self, hidden_states, router_logits)
         out = super().forward(*args, **kwargs)
         return anchor_rank_buffer_for_trace(out)
+
+    # Set by `arm_shared_experts` on runners whose routing MoE op runs the
+    # shared expert in replicated-token buckets.
+    _shared_expert_armed = False
+
+    def _shared_expert_fits_op(self) -> str | None:
+        """Why the routed shared op (routing_moe.SharedExpert) can't run this
+        layer's shared expert, or None: a replicated Qwen2MoeMLP with an FP8
+        gmm_v2-blocked gate_up, SiLU, an unquantized bf16 down and an optional
+        sigmoid gate, and nothing the runner applies around the experts."""
+        from vllm.model_executor.layers.activation import SiluAndMul
+
+        from vllm_torchtpu.kernels import shared_expert_stream
+        from vllm_torchtpu.layers.adapter import routing_moe
+        from vllm_torchtpu.layers.adapter.linear_common import (
+            KEEP_VLLM_LAYOUT_ATTR,
+            WEIGHT_FLIPPED_ATTR,
+        )
+
+        layer = self.routed_experts
+        if getattr(layer, routing_moe.ROUTING_MOE_ROUTED_SHARED_OP_ATTR, None) is None:
+            return "no routed shared op"
+        if self._shared_experts is None:
+            return "no shared expert on the runner"
+        if getattr(self, RUNNER_ARMED_ATTR, False):
+            return "the layer is armed for fused_moe_decode"
+        # The routed op takes the router gate's logits, which must be bf16.
+        if self.gate is None or self.gate.weight.dtype != torch.bfloat16:
+            return "no bf16 router gate on the runner"
+        mlp = self._shared_experts._layer
+        if type(mlp).__name__ != "Qwen2MoeMLP" or not isinstance(
+            getattr(mlp, "act_fn", None), SiluAndMul
+        ):
+            return f"shared expert {type(mlp).__name__}"
+        gate_up, down = mlp.gate_up_proj, mlp.down_proj
+        scale = getattr(gate_up, "weight_scale", None)
+        hidden = self.moe_config.hidden_dim
+        if (
+            gate_up.weight.dtype != torch.float8_e4m3fn
+            or scale is None
+            or tuple(scale.shape)
+            != (
+                1,
+                hidden // shared_expert_stream.QUANT_BLOCK,
+                1,
+                gate_up.weight.shape[1],
+            )
+            or down.weight.dtype != torch.bfloat16
+            or getattr(down, "weight_scale", None) is not None
+        ):
+            return (
+                "shared expert weights are not FP8 [1, 512]-blocked gate_up + bf16 down"
+            )
+        if not all(
+            getattr(lin, WEIGHT_FLIPPED_ATTR, False)
+            and not getattr(lin, KEEP_VLLM_LAYOUT_ATTR, False)
+            and getattr(lin, "bias", None) is None
+            for lin in (gate_up, down)
+        ):
+            return "shared expert linears are not K-major without bias"
+        intermediate = down.weight.shape[0]
+        if (
+            getattr(gate_up, "tp_size", 1) != 1
+            or getattr(down, "tp_size", 1) != 1
+            or tuple(gate_up.weight.shape) != (hidden, 2 * intermediate)
+            or tuple(down.weight.shape) != (intermediate, hidden)
+        ):
+            return "shared expert is not replicated"
+        try:
+            shared_expert_stream.Spec(64, hidden, intermediate)
+        except ValueError as e:
+            return str(e)
+        if (
+            getattr(down, "reduce_results", False)
+            or self.do_naive_dispatch_combine
+            or self.moe_config.pcp_size > 1
+            or self.routed_scaling_factor != 1.0
+            or getattr(self, "_fse_fuse_gate", False)
+            or self.routed_input_transform is not None
+            or self.routed_output_transform is not None
+        ):
+            return "the runner applies more around the experts"
+        return None
+
+    def _runs_shared_expert_in_op(self, args, kwargs) -> bool:
+        """Whether this call, a replicated-token bucket, runs the shared
+        expert in the routing MoE op (routing_moe.shared_expert_in_op)."""
+        from vllm_torchtpu.layers.adapter import routing_moe
+
+        hidden_states = args[0] if args else kwargs["hidden_states"]
+        shared_experts_input = (
+            args[3] if len(args) > 3 else kwargs.get("shared_experts_input")
+        )
+        return (
+            routing_moe.replicated_tokens_active()
+            and shared_experts_input is None
+            and routing_moe.shared_expert_in_op(self.routed_experts, hidden_states)
+        )
+
+    def _forward_shared_expert_in_op(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """MoERunner.forward for a replicated-token bucket whose routing MoE
+        op also runs the shared expert. Parameters and step state are read in
+        the order upstream's forward reads them (router gate, the
+        sequence-parallel context's token counts, shared gate_up, shared down,
+        shared gate, routed experts), so this trace lifts the same
+        placeholders as the other buckets' traces and shape_variants can hand
+        buckets between them."""
+        from vllm_torchtpu.layers.adapter import routing_moe
+
+        del shared_experts_input  # None: _runs_shared_expert_in_op
+        layer = self.routed_experts
+        layer._ensure_moe_quant_config_init()
+        router_logits, _ = self.gate(hidden_states)
+        mlp = self._shared_experts._layer
+        gate_up, down = mlp.gate_up_proj, mlp.down_proj
+        with self._sequence_parallel_context():
+            hidden_states, router_logits, _ = self._maybe_dispatch(
+                hidden_states, router_logits
+            )
+            hidden_states = anchor_tensors_for_trace(
+                hidden_states, gate_up.weight, gate_up.weight_scale, down.weight
+            )
+            expert_gate = getattr(mlp, "expert_gate", None)
+            if expert_gate is None:
+                gate = hidden_states.new_ones(hidden_states.shape[0], 1)
+            else:
+                gate = torch.sigmoid(expert_gate(hidden_states)[0])
+            out = routing_moe.routing_moe_from_logits(
+                layer,
+                hidden_states,
+                self.router.prepare_monolithic_logits(router_logits),
+                routing_moe.SharedExpert(
+                    gate=gate,
+                    w13=gate_up.weight,
+                    w13_scale=gate_up.weight_scale,
+                    w2=down.weight,
+                ),
+            )
+        return self._maybe_add_zero_expert_output(out)
 
     def _fused_ep_owns_pcp_collectives(self) -> bool:
         # The fused EP kernel is armed per layer after checking that layer's
@@ -249,3 +400,37 @@ class VllmMoERunner(MoERunner):
                 return shared_output, hidden_states
             return hidden_states
         return super()._maybe_combine(shared_output, hidden_states)
+
+
+def arm_shared_experts(model: torch.nn.Module) -> int:
+    """After the weights load: give each MoE layer's routing MoE op the
+    layer's shared expert where it can run it (`_shared_expert_fits_op`), and
+    keep the others on the runner. Returns the layers armed."""
+    from vllm_torchtpu.layers.adapter import routing_moe
+
+    runners = [m for m in model.modules() if isinstance(m, VllmMoERunner)]
+    armed, why = 0, set()
+    for runner in runners:
+        layer = runner.routed_experts
+        reason = runner._shared_expert_fits_op()
+        if reason is None and not routing_moe.arm_shared_expert(
+            layer,
+            runner.moe_config.hidden_dim,
+            runner._shared_experts._layer.down_proj.weight.shape[0],
+        ):
+            reason = "no replicated-token bucket fits the expert beside the gather"
+        if reason is None:
+            object.__setattr__(runner, "_shared_expert_armed", True)
+            armed += 1
+            continue
+        why.add(reason)
+        routing_moe.drop_shared_expert_op(layer)
+    if runners:
+        logger.info(
+            "Replicated-token routing MoE runs the shared expert of %d of %d MoE "
+            "layers beside its staged gather%s.",
+            armed,
+            len(runners),
+            f" (others: {'; '.join(sorted(why))})" if why else "",
+        )
+    return armed

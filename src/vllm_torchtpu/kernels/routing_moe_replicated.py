@@ -59,6 +59,7 @@ from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 from tokamax._src.ops.experimental.routing_moe.layer import spec as tk_moe_spec
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as tk_pack
 
+from vllm_torchtpu.kernels import shared_expert_stream
 from vllm_torchtpu.kernels.collectives import staged_tp32
 
 LANES = 128
@@ -94,16 +95,18 @@ def supported(
     rank's weight records fit one lane row (`_MAX_RECORD_ROWS` with slices,
     whose records list every slice's pick).
     """
+    # Plain // and %: the MoE runner asks this under torch.compile, which
+    # cannot trace divmod (or pl.cdiv).
     record_rows = 1 if split == 1 else _MAX_RECORD_ROWS
     picks = num_tokens * topk
-    tokens_per_rank, rest = divmod(num_tokens, ep_size)
+    tokens_per_rank = num_tokens // ep_size
     return (
-        rest == 0
+        num_tokens % ep_size == 0
         and ep_size % split == 0
         and picks % LANES == 0
         and num_experts <= picks <= 2560
         and num_tokens <= _MAX_TOKENS
-        and pl.cdiv(num_experts + 1, LANES) <= _MAX_EXPERT_TILES
+        and (num_experts + LANES) // LANES <= _MAX_EXPERT_TILES
         and tokens_per_rank * (topk * split + 2) <= record_rows * LANES
     )
 
@@ -633,11 +636,13 @@ def _output_reduce_all_gather(
     cfg: tk_combine_config.Config,
     row: jax.Array,
     qs,
-) -> jax.Array:
+    side: staged_tp32.Side | None = None,
+):
     """`_output_reduce` all-gathered over the 32 ranks by staged_tp32 in the
     same kernel ([32, tokens, hidden]; row, qs: staged_tp32.all_gather's):
     the reduction runs while the gather's entry barrier is in flight, and
-    its rows go straight to the gather's buffer."""
+    its rows go straight to the gather's buffer. With `side` (the shared
+    expert, `_shared_expert_side`), returns (that, the side's output)."""
     operands, in_specs, scratch = _output_reduce_operands(records, rows, cfg)
 
     def produce(records_hbm, rows_hbm, rows_vmem, acc_vmem, weights_smem, sems, out):
@@ -659,8 +664,113 @@ def _output_reduce_all_gather(
         # the gather's stages too, whose blocks the layout table bounds.
         disable_bounds_checks=True,
         # Named as the staged gather it is: trace readers end a MoE layer there.
-        name=f"staged_all_gather_output_reduce-r_{shape[0]}-h_{shape[1]}",
+        name=f"staged_all_gather_output_reduce-r_{shape[0]}-h_{shape[1]}"
+        + ("-shared_expert" if side is not None else ""),
+        side=side,
     )
+
+
+# Chunks of the shared expert run one at a time between the gather's lane
+# exchanges, one per round of the lanes' stages while they wait on ICI; the
+# rest in one loop after the gather.
+_SHARED_INTERLEAVED_CHUNKS = len(staged_tp32.DEFAULT_STAGES)
+
+
+def _shared_expert_side(x: jax.Array, shared: tuple, slots: int) -> staged_tp32.Side:
+    """The shared expert (`shared_expert_stream`) as a staged gather's `Side`:
+    shared = (gate [T, 1], w13, w13_scale, w2) as `shared_expert_stream.
+    shared_expert` takes them; its output is the gated expert [T, hidden]."""
+    gate, w13, w13_scale, w2 = shared
+    spec = shared_expert_stream.spec_for(x, w2, slots=slots)
+    operands, in_specs = zip(
+        *shared_expert_stream.operands(x, gate, w13, w13_scale, w2)
+    )
+    interleaved = min(_SHARED_INTERLEAVED_CHUNKS, spec.chunks)
+
+    def program(x_ref, w13_hbm, scale_hbm, w2_hbm, gate_ref, *rest):
+        *scratch, out_ref = rest
+        prog = shared_expert_stream.Program(
+            spec, x_ref, w13_hbm, scale_hbm, w2_hbm, *scratch
+        )
+        prog.start()
+        yield
+        prog.prepare()
+        yield
+        for j in range(interleaved):
+            prog.steps(j, j + 1)
+            yield []
+        prog.steps(interleaved, spec.chunks)
+        out_ref[...] = prog.output(gate_ref[...])
+
+    return staged_tp32.Side(
+        operands=tuple(operands),
+        in_specs=tuple(in_specs),
+        scratch_shapes=tuple(shared_expert_stream.scratch_shapes(spec)),
+        out_shape=jax.ShapeDtypeStruct(x.shape, jnp.bfloat16),
+        program=program,
+    )
+
+
+def _shared_expert_bytes(x: jax.Array, shared: tuple, slots: int) -> int:
+    """VMEM bytes of `_shared_expert_side`: its scratch, x and its output."""
+    spec = shared_expert_stream.spec_for(x, shared[3], slots=slots)
+    return shared_expert_stream.vmem_bytes(spec) + 2 * x.size * x.dtype.itemsize
+
+
+# Weight chunks in flight, most first, for the shared expert beside the gather.
+_SHARED_SLOTS = (3, 2)
+
+
+def shared_expert_fits(
+    num_tokens: int, hidden: int, intermediate: int, ep: int, picks: int
+) -> bool:
+    """Whether `_routed_and_shared` fits a bucket of `num_tokens` tokens with
+    a shared expert of `intermediate` beside the staged gather, at its fewest
+    slots, with the output reduction's scratch bounded by its 16-token batch
+    of `picks` bf16 rows per token and their f32 sums."""
+    spec = shared_expert_stream.Spec(
+        num_tokens, hidden, intermediate, slots=_SHARED_SLOTS[-1]
+    )
+    reduce_bound = 16 * picks * hidden * 2 + 16 * hidden * 4
+    side = shared_expert_stream.vmem_bytes(spec) + 2 * num_tokens * hidden * 2
+    return staged_tp32.all_gather_fits(
+        (num_tokens // ep, hidden),
+        jnp.bfloat16,
+        (),
+        reduce_bound + side,
+        staged_tp32.SIDE_VMEM_LIMIT_BYTES,
+    )
+
+
+def _routed_and_shared(
+    x, records, rows, reduce_cfg, shape, ep_shard_idx, gather_layout, shared
+) -> jax.Array:
+    """The routed output all-gathered with the shared expert beside the
+    gather (`_replicated_moe_local`'s `shared`), summed as upstream's shared
+    + routed add rounds them."""
+    if gather_layout is None:
+        raise ValueError("routing_moe: the shared expert needs the staged gather")
+    table, qs = gather_layout
+    reduce_bytes = _output_reduce_vmem_bytes(reduce_cfg)
+    for slots in _SHARED_SLOTS:
+        if staged_tp32.all_gather_fits(
+            shape,
+            x.dtype,
+            qs,
+            reduce_bytes + _shared_expert_bytes(x, shared, slots),
+            staged_tp32.SIDE_VMEM_LIMIT_BYTES,
+        ):
+            break
+    else:
+        raise ValueError(
+            f"routing_moe: the shared expert of {x.shape[0]} tokens does not fit "
+            "beside the staged gather"
+        )
+    row = jnp.asarray(table)[ep_shard_idx[0]]
+    routed, gated = _output_reduce_all_gather(
+        records, rows, reduce_cfg, row, qs, side=_shared_expert_side(x, shared, slots)
+    )
+    return routed.reshape(-1, routed.shape[2]) + gated
 
 
 @dataclasses.dataclass(frozen=True)
@@ -687,6 +797,7 @@ def _replicated_moe_local(
     gather_layout=None,
     split: int = 1,
     router: Router | None = None,
+    shared: tuple = (),
 ) -> jax.Array:
     """tokamax's per-device routing MoE (modular._routing_moe_local) for
     replicated tokens with remote scatter: the sort, group sizes, row maps
@@ -699,6 +810,9 @@ def _replicated_moe_local(
 
     `a`, `b` are the picks' weights and ids [T, K], or with `router` the
     router logits [T, E] and padding mask [T] (`routed_dispatch_metadata`).
+    With `shared` (gate [T, 1], w13, w13_scale, w2: `shared_expert_stream`)
+    the replicated shared expert's weights stream beside the staged gather,
+    and the result is routed + gated shared expert.
     """
     num_tokens = x.shape[0]
     topk = b.shape[1] if router is None else router.topk
@@ -752,6 +866,17 @@ def _replicated_moe_local(
         rows, tokens_per_rank, topk * split, cfg.plan.combine_plan
     )
     shape = (tokens_per_rank, x.shape[1])
+    if shared:
+        return _routed_and_shared(
+            x,
+            records,
+            rows.data,
+            reduce_cfg,
+            shape,
+            ep_shard_idx,
+            gather_layout,
+            shared,
+        )
     if gather_layout is not None and staged_tp32.all_gather_fits(
         shape, x.dtype, gather_layout[1], _output_reduce_vmem_bytes(reduce_cfg)
     ):
@@ -789,13 +914,16 @@ def routing_moe(
     gather_layout=None,
     split: int = 1,
     router: Router | None = None,
+    shared: tuple = (),
 ) -> jax.Array:
     """tk_modular.routing_moe for replicated tokens with remote scatter, on
     `_replicated_moe_local`: same spec, plan and sharding. gather_layout,
     split: see `_replicated_moe_local`; with split > 1 the spec is that of
     the slices' picks, as tk_modular.routing_moe gets them. With `router`,
     topk_weights and topk_ids are the router logits [T, E] and the padding
-    mask [T], and the dispatch kernel picks the experts (`_route`)."""
+    mask [T], and the dispatch kernel picks the experts (`_route`). shared:
+    the replicated shared expert's (gate, w13, w13_scale, w2), the same on
+    every rank (`_replicated_moe_local`)."""
     topk = topk_ids.shape[1] if router is None else router.topk
     moe_spec = tk_moe_spec.RoutingMoESpec.create(
         x=tk_spec.ActivationSpec(
@@ -826,14 +954,26 @@ def routing_moe(
     # The kernel produces no row_group, which only the live-group walk reads.
     if plan.gmm_plan is not None and plan.gmm_plan.live_group_walk:
         raise ValueError("routing_moe_replicated does not support live_group_walk")
-    return jax.shard_map(
-        functools.partial(
-            _replicated_moe_local,
+
+    def local(x, a, b, w1, w2, w1_scale, w2_scale, ep_shard_idx, *shared):
+        return _replicated_moe_local(
+            x,
+            a,
+            b,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            ep_shard_idx,
             cfg=cfg,
             gather_layout=gather_layout,
             split=split,
             router=router,
-        ),
+            shared=shared,
+        )
+
+    return jax.shard_map(
+        local,
         mesh=mesh,
         in_specs=(
             moe_spec.act_pspec,
@@ -844,7 +984,8 @@ def routing_moe(
             moe_spec.w1_scale_pspec,
             moe_spec.w2_scale_pspec,
             moe_spec.ep_shard_idx_pspec,
+            *(jax.sharding.PartitionSpec(),) * len(shared),
         ),
         out_specs=moe_spec.out_pspec,
         check_vma=False,
-    )(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx)
+    )(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx, *shared)

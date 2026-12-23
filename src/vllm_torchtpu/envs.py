@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     TPU_USE_ROUTING_MOE: bool = False
     RMOE_GMM_VMEM_USAGE_FRACTION: float | None = None
     TPU_ROUTING_MOE_EXPERT_SPLIT: int = 1
+    TPU_ROUTING_MOE_SHARED_EXPERT: bool = True
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -946,6 +947,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # intermediate width, spread over as many devices (layers/adapter/
     # routing_moe.py, "Expert slices"). 1 keeps whole experts.
     "TPU_ROUTING_MOE_EXPERT_SPLIT": env_int("TPU_ROUTING_MOE_EXPERT_SPLIT", 1),
+    # Replicated-token routing MoE buckets whose op picks the experts and
+    # all-gathers on staged_tp32 also run the layer's replicated shared expert,
+    # its weights streamed beside the gather (kernels/shared_expert_stream.py);
+    # 0 keeps the shared expert on the MoE runner.
+    "TPU_ROUTING_MOE_SHARED_EXPERT": env_bool("TPU_ROUTING_MOE_SHARED_EXPERT", True),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.

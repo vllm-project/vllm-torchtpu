@@ -788,7 +788,7 @@ def _invoke_op(
     return op(*args, topk_weights, topk_ids, _RANK_BUFFER)
 
 
-def _anchor_tensors_for_trace(
+def anchor_tensors_for_trace(
     out: torch.Tensor, *anchors: torch.Tensor | None
 ) -> torch.Tensor:
     """Force ``anchors`` into the traced FX graph as bitwise-identity no-ops.
@@ -819,7 +819,7 @@ def _anchor_tensors_for_trace(
 def anchor_rank_buffer_for_trace(out: torch.Tensor) -> torch.Tensor:
     """Anchor ``_RANK_BUFFER`` into ``m > max_tokens`` FX inputs for
     ``shape_variants`` parity (XLA folds ``select(p, out, out) -> out``)."""
-    return _anchor_tensors_for_trace(out, _RANK_BUFFER)
+    return anchor_tensors_for_trace(out, _RANK_BUFFER)
 
 
 def fused_moe_decode_runner_forward(
@@ -862,7 +862,7 @@ def fused_moe_decode_runner_forward(
     shared_w2_scale = mlp.down_proj.weight_scale if shared_quantized else None
     gate = getattr(mlp, "expert_gate", None)
     shared_gate_weight = None if gate is None else gate.weight
-    hidden_states = _anchor_tensors_for_trace(
+    hidden_states = anchor_tensors_for_trace(
         hidden_states,
         shared_w1,
         shared_w1_scale,
@@ -892,7 +892,7 @@ def fused_moe_decode_runner_forward(
     )
     experts_start = getattr(layer, "_experts_start", None)
     if experts_start is not None:
-        topk_ids = _anchor_tensors_for_trace(topk_ids, *routed_args, experts_start)
+        topk_ids = anchor_tensors_for_trace(topk_ids, *routed_args, experts_start)
     base_args = (
         hidden_states,
         *routed_args,
