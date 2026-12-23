@@ -1702,3 +1702,106 @@ def test_unaligned_fine_prefix_skips_probe_and_prefetch(monkeypatch):
     ):
         assert s.get_num_new_matched_tokens(req, 1024) == (0, False)
     assert len(store.calls_named("lookup")) == 1
+
+
+def test_peek_external_prefix_lazy_generator_local_vs_remote_and_swa_cap(monkeypatch):
+    """When allow_remote_reads=False, peek_external_prefix_tokens_by_tier passes
+    a lazy generator to count_resident_prefix so block-0 misses stop after the
+    first probe batch, still caps via DraftSwaSidecarDirectory on hits, and
+    keeps allow_remote_reads=True tiered scoring identical."""
+    from tests.offload.test_raiden_lru_refresh import _bare_scheduler, _group
+    from vllm_torchtpu.offload import raiden_connector as rc_mod
+    from vllm_torchtpu.offload.draft_swa import DraftSwaSidecarDirectory
+    from vllm_torchtpu.offload.raiden_store import _RESIDENT_PROBE_FIRST_BATCH
+
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    n_blocks = 64
+    hashes = [f"lazy-{i}".encode() for i in range(n_blocks)]
+    req = SimpleNamespace(
+        num_tokens=n_blocks * 1024,
+        block_hashes=hashes,
+        skip_reading_prefix_cache=False,
+    )
+    grp = _group(0, tokens_per_block=1024, tokens_per_chunk=1024)
+    grp.hashes_per_chunk = 1
+
+    store_local = _StopAtBoundaryStore()
+    mgr_local = make_manager(
+        store_local,
+        device_block_size_factor=1,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=False,
+    )
+    sched = _bare_scheduler([grp])
+    sched._raiden_manager = mgr_local
+
+    orig_make_key = rc_mod.make_offload_key
+    key_calls: list[bytes] = []
+
+    def _spy_make_key(block_hash, group_idx):
+        key_calls.append(block_hash)
+        return orig_make_key(block_hash, group_idx)
+
+    monkeypatch.setattr(rc_mod, "make_offload_key", _spy_make_key)
+
+    # 1. Block-0 miss on 64-block prompt: stops after first probe batch (4 keys),
+    # never materializing all 64 offload keys.
+    assert sched.peek_external_prefix_tokens_by_tier(req, 0) == (0, 0)
+    assert len(key_calls) == _RESIDENT_PROBE_FIRST_BATCH
+    assert len(key_calls) < n_blocks
+
+    # 2. Local hit (6 chunks) with DraftSwaSidecarDirectory capping: caps using
+    # ONLY the 6 hit keys (never all 64).
+    req_7 = SimpleNamespace(
+        num_tokens=7 * 1024,
+        block_hashes=hashes[:7],
+        skip_reading_prefix_cache=False,
+    )
+    for i in range(6):
+        seed_host_entries(store_local, orig_make_key(hashes[i], 0), 1)
+    sidecar = DraftSwaSidecarDirectory(
+        capacity=8, sliding_window=2048, logical_block_tokens=1024, root_blocks=0
+    )
+    sched._draft_sidecar_dir = sidecar
+    seen_cap_keys: list[int] = []
+    orig_cap = sidecar.cap_host_hit_chunks
+
+    def _spy_cap(*args, **kwargs):
+        seen_cap_keys.append(len(kwargs["keys"]))
+        return orig_cap(*args, **kwargs)
+
+    monkeypatch.setattr(sidecar, "cap_host_hit_chunks", _spy_cap)
+    key_calls.clear()
+    # prompt=7168, swa=2048 -> first_swa=5; chunk 5 missing from sidecar -> 5*1024.
+    assert sched.peek_external_prefix_tokens_by_tier(req_7, 0) == (5 * 1024, 0)
+    assert seen_cap_keys == [6]
+
+    # On a 64-block prompt where chunks 0..5 are local and chunk 6 misses:
+    # count_resident_prefix pulls 4 + 8 = 12 keys, and cap_host_hit_chunks
+    # materializes only the 6 hit keys (total 18 << 64).
+    seen_cap_keys.clear()
+    key_calls.clear()
+    assert sched.peek_external_prefix_tokens_by_tier(req, 0) == (6 * 1024, 0)
+    assert seen_cap_keys == [6]
+    assert len(key_calls) < n_blocks
+
+    # 3. With allow_remote_reads=True, tiered scoring and SWA cap stay exact.
+    store_remote = _StopAtBoundaryStore()
+    mgr_remote = make_manager(
+        store_remote,
+        device_block_size_factor=1,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+    )
+    seed_host_entries(store_remote, orig_make_key(hashes[0], 0), 1)
+    seed_global_entries(store_remote, orig_make_key(hashes[1], 0), 1)
+    seed_global_entries(store_remote, orig_make_key(hashes[2], 0), 1)
+    seed_host_entries(store_remote, orig_make_key(hashes[3], 0), 1)
+    seed_host_entries(store_remote, orig_make_key(hashes[4], 0), 1)
+    seed_global_entries(store_remote, orig_make_key(hashes[5], 0), 1)
+    sched._raiden_manager = mgr_remote
+    # Chunk 5 (remote) is inside SWA window [5..6] and missing from sidecar ->
+    # capped to 5 chunks: chunks 0,3,4 local (3072) + chunks 1,2 remote (2048).
+    assert sched.peek_external_prefix_tokens_by_tier(req_7, 0) == (3 * 1024, 2 * 1024)

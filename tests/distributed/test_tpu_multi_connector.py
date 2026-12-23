@@ -1002,3 +1002,199 @@ def test_multi_connector_forwards_tiered_probe_and_eligibility():
     assert conn.has_probeable_external_prefix(object(), 0) is True
     c1.probeable = False
     assert conn.has_probeable_external_prefix(object(), 0) is False
+
+
+def test_start_load_kv_ordering_by_sibling_hbm_load_kind():
+    from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
+        SendMeta,
+        TPUConnectorMetadata,
+    )
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        TPUConnector,
+        TPURaidenConnectorWorker,
+        _Stage3LoadMeta,
+    )
+
+    events: list[str] = []
+
+    class _FakeOffload(OffloadingConnector):
+        def __init__(self, urgent: bool = True):
+            self._urgent = urgent
+
+        def start_load_kv(self, forward_context, **kwargs) -> None:
+            events.append("offload_start")
+
+        def has_urgent_packs(self) -> bool:
+            return self._urgent
+
+        def sync_urgent_packs(self) -> None:
+            events.append("offload_sync_urgent")
+
+    def _make_raiden(
+        *,
+        is_producer: bool,
+        packed: bool,
+        reqs_to_send: dict | None = None,
+        reqs_to_load: dict | None = None,
+    ) -> TPUConnector:
+        worker = TPURaidenConnectorWorker.__new__(TPURaidenConnectorWorker)
+        worker.is_producer = is_producer
+        worker._stage3_packed = object() if packed else None
+        worker.process_send_load = (  # type: ignore[method-assign]
+            lambda *_a, **_kw: events.append("raiden_start")
+        )
+        conn = TPUConnector.__new__(TPUConnector)
+        conn.connector_worker = worker
+        conn._connector_metadata = TPUConnectorMetadata(
+            reqs_to_send=reqs_to_send or {},
+            reqs_to_load=reqs_to_load or {},
+        )
+        return conn
+
+    s3_send = SendMeta(uuid=1, local_block_ids=[1, 2], expiration_time=9999.0)
+    s3_load = _Stage3LoadMeta(
+        uuid=2,
+        source_req_id="src-load",
+        local_block_ids=[10, 11],
+        num_tokens=2048,
+        src_controller_address="127.0.0.1:9000",
+        src_job_name="p",
+        src_engine_id="e",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+    )
+    s3_mamba_only = _Stage3LoadMeta(
+        uuid=3,
+        source_req_id="src-mamba",
+        local_block_ids=[],
+        mamba_state_block_ids=[5],
+        num_tokens=2048,
+        src_controller_address="127.0.0.1:9000",
+        src_job_name="p",
+        src_engine_id="e",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+    )
+    s3_release = _Stage3LoadMeta(
+        uuid=4,
+        source_req_id="src-rel",
+        local_block_ids=[12],
+        num_tokens=1024,
+        src_controller_address="127.0.0.1:9000",
+        src_job_name="p",
+        src_engine_id="e",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+        release_only=True,
+    )
+    s3_fail = _Stage3LoadMeta(
+        uuid=5,
+        source_req_id="src-fail",
+        local_block_ids=[13],
+        num_tokens=1024,
+        src_controller_address="127.0.0.1:9000",
+        src_job_name="p",
+        src_engine_id="e",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+        fail_only=True,
+    )
+
+    multi = TPUMultiConnector.__new__(TPUMultiConnector)
+
+    # 1. Producer with only reqs_to_send runs Raiden BEFORE offload in either
+    # child order, with no sync_urgent_packs.
+    prod = _make_raiden(
+        is_producer=True, packed=False, reqs_to_send={"p1": s3_send}, reqs_to_load={}
+    )
+    assert prod.has_hbm_loads() is False
+    assert prod.has_direct_hbm_loads() is False
+    for pair in ([_FakeOffload(), prod], [prod, _FakeOffload()]):
+        events.clear()
+        multi._connectors = pair
+        multi.start_load_kv(object())
+        assert events == ["raiden_start", "offload_start"]
+
+    # 2. Consumer with packed Stage-3 load runs offload BEFORE Raiden without
+    # sync_urgent_packs.
+    cons_packed = _make_raiden(
+        is_producer=False, packed=True, reqs_to_load={"d1": s3_load}
+    )
+    assert cons_packed.has_hbm_loads() is True
+    assert cons_packed.has_direct_hbm_loads() is False
+    events.clear()
+    multi._connectors = [cons_packed, _FakeOffload()]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "raiden_start"]
+
+    # 3. Consumer with direct HBM load runs offload -> sync_urgent -> Raiden.
+    cons_direct = _make_raiden(
+        is_producer=False, packed=False, reqs_to_load={"d1": s3_load}
+    )
+    assert cons_direct.has_hbm_loads() is True
+    assert cons_direct.has_direct_hbm_loads() is True
+    events.clear()
+    multi._connectors = [cons_direct, _FakeOffload()]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "offload_sync_urgent", "raiden_start"]
+
+    # 4. Consumer with only release_only / fail_only loads runs Raiden BEFORE
+    # offload (even when release_only carries non-empty local_block_ids).
+    for packed in (False, True):
+        cons_noop = _make_raiden(
+            is_producer=False,
+            packed=packed,
+            reqs_to_load={"r_rel": s3_release, "r_fail": s3_fail},
+        )
+        assert cons_noop.has_hbm_loads() is False
+        assert cons_noop.has_direct_hbm_loads() is False
+        events.clear()
+        multi._connectors = [_FakeOffload(), cons_noop]
+        multi.start_load_kv(object())
+        assert events == ["raiden_start", "offload_start"]
+
+    # 5. Consumer with Mamba-state-only load still counts as an HBM load.
+    cons_mamba = _make_raiden(
+        is_producer=False, packed=True, reqs_to_load={"d_mamba": s3_mamba_only}
+    )
+    assert cons_mamba.has_hbm_loads() is True
+    assert cons_mamba.has_direct_hbm_loads() is False
+    events.clear()
+    multi._connectors = [cons_mamba, _FakeOffload()]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "raiden_start"]
+
+
+def test_child_connector_cache_reuses_and_refreshes_on_mutation():
+    cfg = _make_vllm_config(
+        kv_role="kv_producer", children=("_FakeRaidenChild", "_TieredChild")
+    )
+    conn = TPUMultiConnector(cfg, KVConnectorRole.SCHEDULER, MagicMock())
+    initial_cache = conn._child_cache
+    assert initial_cache is not None
+
+    # Repeated hot-path queries reuse the exact same cached partition object.
+    assert conn.has_probeable_external_prefix(object(), 0) is True
+    assert conn.peek_external_prefix_tokens_by_tier(object(), 0) == (2048, 4096)
+    assert conn._child_cache is initial_cache
+
+    # In-place mutation (append) invalidates and rebuilds the cache.
+    extra = SimpleNamespace(
+        peek_external_prefix_tokens=lambda _req, _loc: 8192,
+        touch_local_on_arrival=lambda _req, _loc: (3, 1),
+    )
+    conn._connectors.append(extra)
+    assert conn.peek_external_prefix_tokens_by_tier(object(), 0) == (8192, 0)
+    assert conn.touch_local_on_arrival(object(), 0) == (3, 1)
+    assert conn._child_cache is not initial_cache
+
+    # In-place index replacement also refreshes the cache.
+    after_append = conn._child_cache
+    conn._connectors[2] = SimpleNamespace(
+        has_probeable_external_prefix=lambda _req, _loc: False,
+        peek_external_prefix_tokens_by_tier=lambda _req, _loc: (0, 0),
+        peek_external_prefix_tokens=lambda _req, _loc: 0,
+    )
+    conn._connectors[1].probeable = False
+    assert conn.has_probeable_external_prefix(object(), 0) is False
+    assert conn._child_cache is not after_append

@@ -104,6 +104,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu import is_offload_lookup_aligned
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload import contiguous_alloc
 from vllm_torchtpu.offload.draft_swa import (
@@ -2598,8 +2599,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def _is_offload_lookup_aligned(self, num_local_tokens: int) -> bool:
         """Whether ``num_local_tokens`` lands on chunk boundaries for every
         fine-hashed group (matching `_patch_vllm_offload_fine_prefix_alignment`)."""
-        from vllm_torchtpu import is_offload_lookup_aligned
-
         return is_offload_lookup_aligned(self.config.kv_group_configs, num_local_tokens)
 
     def touch_local_on_arrival(
@@ -2680,8 +2679,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         block_hashes = request.block_hashes
         limit = max(request.num_tokens - 1, 0)
         hit_end: int | None = None
+        mgr = self._raiden_manager
+        raiden_mgr = mgr if isinstance(mgr, RaidenOffloadingManager) else None
+        remote_mgr = (
+            raiden_mgr
+            if raiden_mgr is not None and raiden_mgr.remote_reads_enabled
+            else None
+        )
         group_tiers: list[tuple[int, int, list[bool]]] = []
-        is_raiden_mgr = isinstance(self._raiden_manager, RaidenOffloadingManager)
         for group_config in self.config.kv_group_configs:
             if group_config.is_eagle_group:
                 continue
@@ -2690,37 +2695,81 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             tokens_per_chunk = group_config.tokens_per_chunk
             hashes_per_chunk = group_config.hashes_per_chunk
             start_chunk = num_local_tokens // tokens_per_chunk
-            keys = [
-                make_offload_key(block_hashes[idx], group_config.group_idx)
-                for idx in range(
-                    (start_chunk + 1) * hashes_per_chunk - 1,
-                    len(block_hashes),
-                    hashes_per_chunk,
-                )
-            ]
-            if is_raiden_mgr:
-                is_remote = self._raiden_manager.count_resident_prefix_tiers(keys)
+            key_indices = range(
+                (start_chunk + 1) * hashes_per_chunk - 1,
+                len(block_hashes),
+                hashes_per_chunk,
+            )
+            group_idx = group_config.group_idx
+            if remote_mgr is not None:
+                keys = [
+                    make_offload_key(block_hashes[idx], group_idx)
+                    for idx in key_indices
+                ]
+                is_remote = remote_mgr.count_resident_prefix_tiers(keys)
                 num_chunks = len(is_remote)
-            else:
-                num_chunks = self._raiden_manager.count_resident_prefix(keys)
-                is_remote = [False] * num_chunks
-            if self._draft_sidecar_dir is not None and num_chunks > 0:
-                num_chunks = self._draft_sidecar_dir.cap_host_hit_chunks(
-                    prompt_tokens=self._draft_swa_effective_tokens(request),
-                    local_chunks=start_chunk,
-                    candidate_host_chunks=num_chunks,
-                    keys=keys[:num_chunks],
+                if self._draft_sidecar_dir is not None and num_chunks > 0:
+                    num_chunks = self._draft_sidecar_dir.cap_host_hit_chunks(
+                        prompt_tokens=self._draft_swa_effective_tokens(request),
+                        local_chunks=start_chunk,
+                        candidate_host_chunks=num_chunks,
+                        keys=keys[:num_chunks],
+                    )
+                    is_remote = is_remote[:num_chunks]
+                if num_chunks == 0:
+                    return 0, 0
+                group_tiers.append((start_chunk, tokens_per_chunk, is_remote))
+            elif raiden_mgr is not None:
+                # Local-only Raiden manager: pass a lazy generator so a
+                # block-0 miss stops after the first probe batch instead of
+                # materializing offload keys for the entire prompt.
+                keys_gen = (
+                    make_offload_key(block_hashes[idx], group_idx)
+                    for idx in key_indices
                 )
-                is_remote = is_remote[:num_chunks]
+                num_chunks = raiden_mgr.count_resident_prefix(keys_gen)
+                if num_chunks == 0:
+                    return 0, 0
+                if self._draft_sidecar_dir is not None:
+                    hit_keys = [
+                        make_offload_key(block_hashes[idx], group_idx)
+                        for idx in key_indices[:num_chunks]
+                    ]
+                    num_chunks = self._draft_sidecar_dir.cap_host_hit_chunks(
+                        prompt_tokens=self._draft_swa_effective_tokens(request),
+                        local_chunks=start_chunk,
+                        candidate_host_chunks=num_chunks,
+                        keys=hit_keys,
+                    )
+                    if num_chunks == 0:
+                        return 0, 0
+            else:
+                keys = [
+                    make_offload_key(block_hashes[idx], group_idx)
+                    for idx in key_indices
+                ]
+                num_chunks = mgr.count_resident_prefix(keys)
+                if num_chunks == 0:
+                    return 0, 0
+                if self._draft_sidecar_dir is not None:
+                    num_chunks = self._draft_sidecar_dir.cap_host_hit_chunks(
+                        prompt_tokens=self._draft_swa_effective_tokens(request),
+                        local_chunks=start_chunk,
+                        candidate_host_chunks=num_chunks,
+                        keys=keys[:num_chunks],
+                    )
+                    if num_chunks == 0:
+                        return 0, 0
             group_end = (start_chunk + num_chunks) * tokens_per_chunk
             hit_end = group_end if hit_end is None else min(hit_end, group_end)
-            group_tiers.append((start_chunk, tokens_per_chunk, is_remote))
         if hit_end is None:
             return 0, 0
         total_end = min(hit_end, limit)
         total_ext = max(0, total_end - num_local_tokens)
         if total_ext == 0:
             return 0, 0
+        if remote_mgr is None:
+            return total_ext, 0
         if len(group_tiers) == 1:
             start_chunk, tokens_per_chunk, is_remote = group_tiers[0]
             remote_tokens = 0

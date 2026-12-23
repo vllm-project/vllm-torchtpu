@@ -92,7 +92,10 @@ from vllm_torchtpu.core.external_prefix_probe import (
     ExternalPrefixProbe,
     TieredExternalPrefixProbe,
 )
-from vllm_torchtpu.offload.draft_swa import get_draft_swa_prefix_guard
+from vllm_torchtpu.offload.draft_swa import (
+    DraftSwaPrefixGuard,
+    get_draft_swa_prefix_guard,
+)
 from vllm_torchtpu.runner.utils import (
     PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY,
     PAW_EXTERNAL_WEIGHT_KEY,
@@ -195,6 +198,12 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     _paw_gated_load_ids: set[str] | None = None
     _paw_step_has_ext: dict[str, bool] | None = None
     _paw_probe: ExternalPrefixProbe | None = None
+    _paw_probe_cached: ExternalPrefixProbe | None = None
+    _paw_eligibility_probe: ExternalPrefixEligibility | None = None
+    _paw_tiered_probe: TieredExternalPrefixProbe | None = None
+    _paw_erasure_tracker: ExternalErasureTracker | None = None
+    _paw_draft_guard_kvm: Any = None
+    _paw_draft_guard: DraftSwaPrefixGuard | None = None
     _paw_step: int = 0
     _paw_external_cache: dict[str, tuple[int, int, int, int]] | None = None
     _paw_external_remote_cache: dict[str, int] | None = None
@@ -237,6 +246,14 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         self._paw_probe = (
             connector if isinstance(connector, ExternalPrefixProbe) else None
         )
+        self._paw_probe_cached = None
+        self._paw_eligibility_probe = None
+        self._paw_tiered_probe = None
+        self._paw_erasure_tracker = None
+        self._paw_draft_guard_kvm = None
+        self._paw_draft_guard = None
+        if self._paw_probe is not None:
+            self._sync_paw_probe_caps(self._paw_probe)
         if isinstance(connector, EvictionAwareConnector):
             connector.attach_block_pool(self.kv_cache_manager.block_pool)
         self._paw_external_cache = {}
@@ -290,16 +307,36 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         partial_tail = local % self.block_size if self.block_size > 0 else 0
         return local - partial_tail, partial_tail
 
+    def _sync_paw_probe_caps(self, probe: ExternalPrefixProbe) -> None:
+        self._paw_eligibility_probe = (
+            probe if isinstance(probe, ExternalPrefixEligibility) else None
+        )
+        self._paw_tiered_probe = (
+            probe if isinstance(probe, TieredExternalPrefixProbe) else None
+        )
+        self._paw_erasure_tracker = (
+            probe if isinstance(probe, ExternalErasureTracker) else None
+        )
+        self._paw_probe_cached = probe
+
+    def _clear_paw_probe(self) -> None:
+        self._paw_probe = None
+        self._paw_probe_cached = None
+        self._paw_eligibility_probe = None
+        self._paw_tiered_probe = None
+        self._paw_erasure_tracker = None
+
     def _can_have_external_prefix(self, request: Request, local: int) -> bool:
         """O(1) zero-RPC check: whether ``request`` could have an external hit
         past ``local`` tokens."""
         probe = self._paw_probe
-        if probe is None:
+        if probe is None or local >= max(request.num_tokens - 1, 0):
             return False
-        if local >= max(request.num_tokens - 1, 0):
-            return False
-        if isinstance(probe, ExternalPrefixEligibility):
-            return bool(probe.has_probeable_external_prefix(request, local))
+        if self._paw_probe_cached is not probe:
+            self._sync_paw_probe_caps(probe)
+        eligibility = self._paw_eligibility_probe
+        if eligibility is not None:
+            return bool(eligibility.has_probeable_external_prefix(request, local))
         return True
 
     def _prefix_warmth_tiers(
@@ -375,7 +412,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     ) -> tuple[int, int, bool]:
         """Return ``(local_ext_tokens, remote_ext_tokens, deferred)``."""
         probe = self._paw_probe
-        if probe is None or not self._can_have_external_prefix(request, local):
+        if probe is None or local >= max(request.num_tokens - 1, 0):
             return 0, 0, False
         cache = self._paw_external_cache
         if cache is None:
@@ -392,8 +429,12 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             and self._paw_step - cached[3] < self._paw_external_probe_refresh_steps
         ):
             ext = cached[2]
+            if not ext or not remote_cache:
+                return ext, 0, False
             rem = min(remote_cache.get(request.request_id, 0), ext)
             return ext - rem, rem, False
+        if not self._can_have_external_prefix(request, local):
+            return 0, 0, False
         if (
             allow_defer
             and self._paw_max_probes_per_step > 0
@@ -410,9 +451,12 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 return est_ext - est_rem, est_rem, True
             return 0, 0, True
         self._paw_step_probes += 1
+        if self._paw_probe_cached is not probe:
+            self._sync_paw_probe_caps(probe)
+        tiered = self._paw_tiered_probe
         try:
-            if isinstance(probe, TieredExternalPrefixProbe):
-                raw_local, raw_remote = probe.peek_external_prefix_tokens_by_tier(
+            if tiered is not None:
+                raw_local, raw_remote = tiered.peek_external_prefix_tokens_by_tier(
                     request, local
                 )
                 loc_ext = int(raw_local)
@@ -425,7 +469,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 "PrefixAwareScheduler: connector warmth probe failed; "
                 "ranking by local warmth only."
             )
-            self._paw_probe = None
+            self._clear_paw_probe()
             return 0, 0, False
         max_ext = max(0, request.num_tokens - local)
         rem_ext = max(0, min(rem_ext, max_ext))
@@ -468,6 +512,8 @@ class _PrefixAwareMixin(_PrefixAwareBase):
 
     def _refresh_inflight_loads(self) -> None:
         self._paw_step_probes = 0
+        self._paw_draft_guard_kvm = None
+        self._paw_draft_guard = None
         self._drop_erased_external_warmth()
         if self._paw_step_has_ext is not None:
             self._paw_step_has_ext.clear()
@@ -591,12 +637,19 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 del state[req_id]
 
     def _local_hit(self, request: Request) -> int:
-        result = self.kv_cache_manager.coordinator.find_longest_cache_hit(
+        kvm = self.kv_cache_manager
+        result = kvm.coordinator.find_longest_cache_hit(
             request.block_hashes, max(request.num_tokens - 1, 0)
         )
         local = int(result[1])
         if local > 0:
-            guard = get_draft_swa_prefix_guard(self.kv_cache_manager)
+            if self._paw_draft_guard_kvm is kvm:
+                guard = self._paw_draft_guard
+            else:
+                guard = get_draft_swa_prefix_guard(kvm)
+                if guard is not None:
+                    self._paw_draft_guard_kvm = kvm
+                    self._paw_draft_guard = guard
             if guard is not None and guard.has_potential_missing():
                 hit_blocks = result[0]
                 group_blocks = hit_blocks[0] if hit_blocks else ()
@@ -735,9 +788,14 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         connector has since erased (exclusive host tier), so admission and
         sibling hold do not rely on a stale host-hit estimate."""
         probe = self._paw_probe
-        if not isinstance(probe, ExternalErasureTracker):
+        if probe is None:
             return
-        erased = probe.take_erased_block_hashes()
+        if self._paw_probe_cached is not probe:
+            self._sync_paw_probe_caps(probe)
+        tracker = self._paw_erasure_tracker
+        if tracker is None:
+            return
+        erased = tracker.take_erased_block_hashes()
         cache = self._paw_external_cache
         remote_cache = self._paw_external_remote_cache
         if not cache:

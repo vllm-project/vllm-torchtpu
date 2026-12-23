@@ -1287,6 +1287,14 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         if isinstance(worker, TPURaidenConnectorWorker):
             worker.overlap_stage3_load_drain(finished_req_ids)
 
+    def has_hbm_loads(self) -> bool:
+        """See TPUConnectorWorker / TPURaidenConnectorWorker.has_hbm_loads."""
+        meta = self._connector_metadata
+        worker = self.connector_worker
+        if not isinstance(meta, TPUConnectorMetadata) or worker is None:
+            return False
+        return worker.has_hbm_loads(meta)
+
     def has_direct_hbm_loads(self) -> bool:
         """See TPUConnectorWorker / TPURaidenConnectorWorker.has_direct_hbm_loads."""
         meta = self._connector_metadata
@@ -1643,6 +1651,11 @@ class TPUConnectorScheduler:
 class TPUConnectorWorker(ZmqShmKvConnectorBase):
     """TPU-specific transport hooks for the generic ZmqShmKvConnectorBase."""
 
+    def has_hbm_loads(self, metadata: TPUConnectorMetadata) -> bool:
+        """Whether this step may scatter or load KV into HBM via the ZMQ/SHM
+        connector."""
+        return bool(metadata.reqs_to_load)
+
     def has_direct_hbm_loads(self, metadata: TPUConnectorMetadata) -> bool:
         """Whether this step may scatter or load KV into HBM via the ZMQ/SHM
         connector.
@@ -1652,7 +1665,7 @@ class TPUConnectorWorker(ZmqShmKvConnectorBase):
         drain and scatter into KV HBM, so keep the conservative barrier
         whenever `reqs_to_load` is non-empty.
         """
-        return bool(metadata.reqs_to_load)
+        return self.has_hbm_loads(metadata)
 
     def process_send_load(
         self,
@@ -6002,6 +6015,32 @@ class TPURaidenConnectorWorker:
             )
         return dispatched
 
+    def has_hbm_loads(self, metadata: TPUConnectorMetadata) -> bool:
+        """Whether this step writes KV into HBM (directly via RDMA or via
+        packed Stage-3 unpack).
+
+        Producer steps only read pinned finished blocks to register sends, and
+        consumer entries that are ``fail_only``, ``release_only``, or have no
+        target blocks write nothing into HBM.
+        """
+        if self.is_producer:
+            return False
+        for req_meta in metadata.reqs_to_load.values():
+            if req_meta.fail_only:
+                continue
+            if isinstance(req_meta, _Stage3LoadMeta):
+                if req_meta.release_only:
+                    continue
+                if (
+                    req_meta.local_block_ids
+                    or req_meta.mamba_state_block_ids
+                    or (req_meta.group_block_ids and any(req_meta.group_block_ids))
+                ):
+                    return True
+            elif req_meta.local_block_ids:
+                return True
+        return False
+
     def has_direct_hbm_loads(self, metadata: TPUConnectorMetadata) -> bool:
         """Whether this step submits out-of-band RDMA writes directly into KV HBM.
 
@@ -6011,10 +6050,7 @@ class TPURaidenConnectorWorker:
         """
         if self.is_producer or self._stage3_packed is not None:
             return False
-        return any(
-            not req_meta.fail_only and bool(req_meta.local_block_ids)
-            for req_meta in metadata.reqs_to_load.values()
-        )
+        return self.has_hbm_loads(metadata)
 
     def overlap_stage3_load_drain(self, finished_req_ids: set[str] | None) -> None:
         """Drains the packed Stage-3 load queue while the device runs.

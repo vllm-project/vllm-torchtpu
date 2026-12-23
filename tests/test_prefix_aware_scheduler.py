@@ -1011,3 +1011,187 @@ def test_partial_tail_local_hit_aligns_external_warmth_and_load_gate():
     assert s._would_start_external_load(r_sup) is True
     assert s._would_start_external_load(r_miss) is False
     assert s._would_start_external_load(r_tail) is False
+
+
+def test_external_warmth_cache_skips_eligibility_until_refresh_and_respects_limit():
+    elig_calls: list[tuple[str, int]] = []
+    probe_calls: list[tuple[str, int]] = []
+    allow_elig = True
+    tiers = (2_048, 1_024)
+
+    class _CountingProbe:
+        def has_probeable_external_prefix(self, request, local):
+            elig_calls.append((request.request_id, local))
+            return allow_elig
+
+        def peek_external_prefix_tokens_by_tier(self, request, local):
+            probe_calls.append((request.request_id, local))
+            return tiers
+
+        def peek_external_prefix_tokens(self, request, local):
+            return sum(tiers)
+
+    req = _make_request("r_cached", num_tokens=10_000)
+    s = _make_scheduler([req], {"r_cached": 0})
+    s._paw_probe = _CountingProbe()
+    s._paw_external_cache = {}
+    s._paw_external_remote_cache = {}
+    s._paw_external_probe_refresh_steps = 4
+    s._paw_step = 1
+
+    # Step 1 (cache miss): checks eligibility and probes once.
+    assert s._external_warmth_tiers_with_status(req, 0) == (2_048, 1_024, False)
+    assert elig_calls == [("r_cached", 0)]
+    assert probe_calls == [("r_cached", 0)]
+
+    # Steps 2..4 (cache fresh): skips BOTH eligibility and connector probe.
+    for step in (2, 3, 4):
+        s._paw_step = step
+        assert s._external_warmth_tiers_with_status(req, 0) == (2_048, 1_024, False)
+    assert len(elig_calls) == 1
+    assert len(probe_calls) == 1
+
+    # Token-limit edge case: local >= num_tokens - 1 still returns (0, 0, False)
+    # immediately even when a fresh cache entry exists at that local count.
+    req.num_tokens = 1
+    assert s._external_warmth_tiers_with_status(req, 0) == (0, 0, False)
+    assert len(elig_calls) == 1
+    assert len(probe_calls) == 1
+    req.num_tokens = 10_000
+
+    # Step 5 (cache expired): re-checks eligibility and refreshes probe.
+    s._paw_step = 5
+    tiers = (4_096, 0)
+    assert s._external_warmth_tiers_with_status(req, 0) == (4_096, 0, False)
+    assert len(elig_calls) == 2
+    assert len(probe_calls) == 2
+
+    # Step 9 (expired + ineligible): checks eligibility, skips probe.
+    s._paw_step = 9
+    allow_elig = False
+    assert s._external_warmth_tiers_with_status(req, 0) == (0, 0, False)
+    assert len(elig_calls) == 3
+    assert len(probe_calls) == 2
+
+
+def test_dynamic_paw_probe_swap_refreshes_cached_capabilities():
+    req = _make_request("r_swap", num_tokens=10_000)
+    req.block_hashes = [b"h0", b"h1"]
+    s = _make_scheduler([req], {"r_swap": 0})
+    s.requests = {"r_swap": req}
+    s.block_size = 1024
+    s.hash_block_size = 1024
+    s._paw_external_cache = {}
+    s._paw_external_remote_cache = {}
+    s._paw_step = 1
+
+    # 1. Plain ExternalPrefixProbe (no eligibility, no tiers, no erasure tracker).
+    plain_calls: list[str] = []
+
+    class _PlainProbe:
+        def peek_external_prefix_tokens(self, request, local):
+            plain_calls.append(request.request_id)
+            return 3_072
+
+    s._paw_probe = _PlainProbe()
+    assert s._can_have_external_prefix(req, 0) is True
+    assert s._external_warmth_tiers_with_status(req, 0) == (3_072, 0, False)
+    assert plain_calls == ["r_swap"]
+    s._drop_erased_external_warmth()
+    assert "r_swap" in s._paw_external_cache
+
+    # 2. Swap to full capability probe (eligibility + tiered + erasure tracker).
+    elig_result = True
+    tiered_calls: list[str] = []
+    erased_batch: list[set[bytes]] = [{b"h0"}]
+
+    class _FullProbe:
+        def has_probeable_external_prefix(self, request, local):
+            return elig_result
+
+        def peek_external_prefix_tokens_by_tier(self, request, local):
+            tiered_calls.append(request.request_id)
+            return (1_024, 2_048)
+
+        def peek_external_prefix_tokens(self, request, local):
+            return 3_072
+
+        def take_erased_block_hashes(self):
+            return erased_batch[0]
+
+    s._paw_probe = _FullProbe()
+    s._drop_erased_external_warmth()
+    assert "r_swap" not in s._paw_external_cache
+    assert s._external_warmth_tiers_with_status(req, 0) == (1_024, 2_048, False)
+    assert tiered_calls == ["r_swap"]
+    elig_result = False
+    assert s._can_have_external_prefix(req, 0) is False
+
+    # 3. Swap back to plain probe: stale capabilities must not linger.
+    s._paw_probe = _PlainProbe()
+    s._paw_external_cache.clear()
+    assert s._can_have_external_prefix(req, 0) is True
+    assert s._external_warmth_tiers_with_status(req, 0) == (3_072, 0, False)
+    assert plain_calls == ["r_swap", "r_swap"]
+    assert tiered_calls == ["r_swap"]
+
+
+def test_local_hit_draft_swa_guard_lookup_is_cached_within_step(monkeypatch):
+    from vllm_torchtpu.core import prefix_aware_scheduler as paw_mod
+    from vllm_torchtpu.offload.draft_swa import (
+        attach_draft_swa_prefix_guard,
+        get_draft_swa_prefix_guard,
+    )
+
+    class _DummyKvm:
+        enable_caching = True
+
+        def __init__(self, coordinator):
+            self.coordinator = coordinator
+
+        def get_computed_blocks(self, request, max_cache_hit_length=None):
+            return SimpleNamespace(blocks=()), 0, 0
+
+        def get_computed_blocks_for_connector(self, request, max_cache_hit_length=None):
+            return SimpleNamespace(blocks=()), 0, 0, False
+
+        def allocate_slots(self, *args, **kwargs):
+            return None
+
+    blocks = [SimpleNamespace(block_id=i + 1) for i in range(10)]
+    coord = MagicMock()
+    coord.find_longest_cache_hit.return_value = ((blocks,), 10_240, 0)
+    kvm = _DummyKvm(coord)
+    req = _make_request("r_guard_cache", num_tokens=10_241)
+    req.kv_transfer_params = None
+    s = _make_scheduler([req], {})
+    s.kv_cache_manager = kvm
+
+    lookup_calls = 0
+
+    def _counting_lookup(m):
+        nonlocal lookup_calls
+        lookup_calls += 1
+        return get_draft_swa_prefix_guard(m)
+
+    monkeypatch.setattr(paw_mod, "get_draft_swa_prefix_guard", _counting_lookup)
+
+    # Before guard attachment: returns full hit and does not cache stale None.
+    assert s._local_hit(req) == 10_240
+    assert lookup_calls == 1
+
+    # Dynamically attaching a guard is observed immediately and cached per step.
+    guard = attach_draft_swa_prefix_guard(
+        kvm, sliding_window=4096, logical_block_tokens=1024
+    )
+    guard.mark_draft_missing([9])
+    assert s._local_hit(req) == 8_192
+    assert lookup_calls == 2
+    assert s._local_hit(req) == 8_192
+    assert s._local_hit(req) == 8_192
+    assert lookup_calls == 2
+
+    # Next step (_refresh_inflight_loads) invalidates the cached guard ref.
+    s._refresh_inflight_loads()
+    assert s._local_hit(req) == 8_192
+    assert lookup_calls == 3

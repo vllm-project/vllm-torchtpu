@@ -1240,11 +1240,13 @@ def test_multi_connector_start_load_kv_syncs_urgent_packs_before_sibling_rdma():
     multi.start_load_kv(object())
     assert events == ["offload_start", "offload_sync_urgent", "sibling_start"]
 
-    # Without sibling direct loads (e.g. Prefill leg), zero extra sync runs!
+    # Without sibling HBM loads (e.g. Prefill leg), sibling runs before offload
+    # so producer KV fencing does not wait on newly enqueued offload DMAs, and
+    # zero urgent-pack sync runs.
     events.clear()
     multi._connectors = [_FakeSibling(has_loads=False), _FakeOffload(urgent=True)]
     multi.start_load_kv(object())
-    assert events == ["offload_start", "sibling_start"]
+    assert events == ["sibling_start", "offload_start"]
 
 
 def test_multi_connector_skips_urgent_pack_sync_for_packed_stage3_and_non_hbm_loads():
@@ -1360,9 +1362,10 @@ def test_multi_connector_skips_urgent_pack_sync_for_packed_stage3_and_non_hbm_lo
 
     multi = TPUMultiConnector.__new__(TPUMultiConnector)
 
-    # 1. Packed Stage-3 consumer load -> NO host sync_urgent_packs stall.
+    # 1. Packed Stage-3 consumer load -> offload first, NO sync_urgent_packs stall.
     events.clear()
     sib_packed = _make_sibling(packed=True, reqs_to_load={"r1": s3_load})
+    assert sib_packed.has_hbm_loads() is True
     assert sib_packed.has_direct_hbm_loads() is False
     multi._connectors = [_FakeOffload(), sib_packed]
     multi.start_load_kv(object())
@@ -1371,31 +1374,40 @@ def test_multi_connector_skips_urgent_pack_sync_for_packed_stage3_and_non_hbm_lo
     # 2. Direct-to-HBM Stage-3 consumer load (packed=False) -> MUST sync.
     events.clear()
     sib_direct_s3 = _make_sibling(packed=False, reqs_to_load={"r1": s3_load})
+    assert sib_direct_s3.has_hbm_loads() is True
     assert sib_direct_s3.has_direct_hbm_loads() is True
     multi._connectors = [_FakeOffload(), sib_direct_s3]
     multi.start_load_kv(object())
     assert events == ["offload_start", "offload_sync_urgent", "sibling_start"]
 
-    # 3. Direct Stage-3 with only release_only / fail_only -> NO sync.
+    # 3. Direct Stage-3 with only release_only / fail_only -> sibling first, NO sync.
     events.clear()
     sib_non_write = _make_sibling(
         packed=False, reqs_to_load={"r2": s3_release, "r3": s3_fail}
     )
+    assert sib_non_write.has_hbm_loads() is False
     assert sib_non_write.has_direct_hbm_loads() is False
     multi._connectors = [_FakeOffload(), sib_non_write]
     multi.start_load_kv(object())
-    assert events == ["offload_start", "sibling_start"]
+    assert events == ["sibling_start", "offload_start"]
 
-    # 4. Producer leg -> NO sync even if reqs_to_load were populated.
+    # 4. Producer leg -> sibling first, NO sync even if reqs_to_load were populated.
+    events.clear()
     sib_prod = _make_sibling(
         is_producer=True, packed=False, reqs_to_load={"r1": s3_load}
     )
+    assert sib_prod.has_hbm_loads() is False
     assert sib_prod.has_direct_hbm_loads() is False
+    multi._connectors = [_FakeOffload(), sib_prod]
+    multi.start_load_kv(object())
+    assert events == ["sibling_start", "offload_start"]
 
     # 5. Legacy Raiden empty release vs direct HBM read.
     sib_leg_rel = _make_sibling(packed=False, reqs_to_load={"r4": legacy_release})
+    assert sib_leg_rel.has_hbm_loads() is False
     assert sib_leg_rel.has_direct_hbm_loads() is False
     sib_leg_dir = _make_sibling(packed=False, reqs_to_load={"r5": legacy_direct})
+    assert sib_leg_dir.has_hbm_loads() is True
     assert sib_leg_dir.has_direct_hbm_loads() is True
     events.clear()
     multi._connectors = [_FakeOffload(), sib_leg_dir]
@@ -1414,13 +1426,15 @@ def test_multi_connector_skips_urgent_pack_sync_for_packed_stage3_and_non_hbm_lo
     zmq_conn = TPUConnector.__new__(TPUConnector)
     zmq_conn.connector_worker = zmq_worker
     zmq_conn._connector_metadata = TPUConnectorMetadata(reqs_to_load={})
+    assert zmq_conn.has_hbm_loads() is False
     assert zmq_conn.has_direct_hbm_loads() is False
     events.clear()
     multi._connectors = [_FakeOffload(), zmq_conn]
     multi.start_load_kv(object())
-    assert events == ["offload_start", "sibling_start"]
+    assert events == ["sibling_start", "offload_start"]
     for reqs in ({"r4": legacy_release}, {"r5": legacy_direct}):
         zmq_conn._connector_metadata = TPUConnectorMetadata(reqs_to_load=reqs)
+        assert zmq_conn.has_hbm_loads() is True
         assert zmq_conn.has_direct_hbm_loads() is True
         events.clear()
         multi._connectors = [_FakeOffload(), zmq_conn]

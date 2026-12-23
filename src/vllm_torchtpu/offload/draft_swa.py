@@ -1106,6 +1106,8 @@ _ATTACHED_PREFIX_GUARDS: WeakKeyDictionary[Any, DraftSwaPrefixGuard] = (
 
 def get_draft_swa_prefix_guard(kv_cache_manager: Any) -> DraftSwaPrefixGuard | None:
     """Return the ``DraftSwaPrefixGuard`` attached to ``kv_cache_manager``, if any."""
+    if not _ATTACHED_PREFIX_GUARDS:
+        return None
     try:
         return _ATTACHED_PREFIX_GUARDS.get(kv_cache_manager)
     except TypeError:

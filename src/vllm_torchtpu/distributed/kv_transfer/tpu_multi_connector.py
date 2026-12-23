@@ -72,6 +72,14 @@ class UrgentPackSyncConnector(Protocol):
 
 
 @runtime_checkable
+class HbmLoadConnector(Protocol):
+    """Protocol for sibling connectors that report whether the current step
+    writes KV into HBM (directly via RDMA or via packed-staging unpack)."""
+
+    def has_hbm_loads(self) -> bool: ...
+
+
+@runtime_checkable
 class DirectHbmLoadConnector(Protocol):
     """Protocol for sibling connectors that report whether the current step
     submits out-of-band transfers directly into KV HBM blocks."""
@@ -138,6 +146,124 @@ def _validate_draft_kv_swa_cap_agreement(vllm_config: Any) -> None:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _ChildConnectorCache:
+    """Cached child connector partitions and protocol views.
+
+    Avoids per-request and per-step ``@runtime_checkable Protocol``
+    ``isinstance`` checks and list comprehensions in hot scheduler/worker
+    loops while automatically refreshing if ``self._connectors`` changes.
+    """
+
+    items: tuple[KVConnectorBase_V1, ...]
+    offload_children: tuple[OffloadingConnector, ...]
+    urgent_sync_offload_children: tuple[UrgentPackSyncConnector, ...]
+    other_children: tuple[KVConnectorBase_V1, ...]
+    other_hbm_load_children: tuple[
+        tuple[
+            KVConnectorBase_V1,
+            HbmLoadConnector | None,
+            DirectHbmLoadConnector | None,
+        ],
+        ...,
+    ]
+    packed_send_waiters: tuple[SupportsWaitForPackedSends, ...]
+    free_queue_notifiers: tuple[FreeQueueReorderNotifier, ...]
+    arrival_touchers: tuple[ArrivalLocalToucher, ...]
+    probe_eligibility_entries: tuple[ExternalPrefixEligibility | None, ...]
+    tiered_probes: tuple[
+        tuple[ExternalPrefixProbe, TieredExternalPrefixProbe | None], ...
+    ]
+    prefix_probes: tuple[ExternalPrefixProbe, ...]
+    erasure_trackers: tuple[ExternalErasureTracker, ...]
+    async_probes: tuple[AsyncExternalPrefixProbe, ...]
+    has_tpu_connector: bool
+
+    def matches(self, connectors: list[KVConnectorBase_V1]) -> bool:
+        items = self.items
+        return len(connectors) == len(items) and all(
+            a is b for a, b in zip(connectors, items)
+        )
+
+    @classmethod
+    def build(cls, connectors: list[KVConnectorBase_V1]) -> "_ChildConnectorCache":
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnector
+
+        offload_children: list[OffloadingConnector] = []
+        urgent_sync_offload_children: list[UrgentPackSyncConnector] = []
+        other_children: list[KVConnectorBase_V1] = []
+        other_hbm_load_children: list[
+            tuple[
+                KVConnectorBase_V1,
+                HbmLoadConnector | None,
+                DirectHbmLoadConnector | None,
+            ]
+        ] = []
+        packed_send_waiters: list[SupportsWaitForPackedSends] = []
+        free_queue_notifiers: list[FreeQueueReorderNotifier] = []
+        arrival_touchers: list[ArrivalLocalToucher] = []
+        probe_eligibility_entries: list[ExternalPrefixEligibility | None] = []
+        tiered_probes: list[
+            tuple[ExternalPrefixProbe, TieredExternalPrefixProbe | None]
+        ] = []
+        prefix_probes: list[ExternalPrefixProbe] = []
+        erasure_trackers: list[ExternalErasureTracker] = []
+        async_probes: list[AsyncExternalPrefixProbe] = []
+        has_tpu_connector = False
+
+        for c in connectors:
+            if isinstance(c, OffloadingConnector):
+                offload_children.append(c)
+                if isinstance(c, UrgentPackSyncConnector):
+                    urgent_sync_offload_children.append(c)
+            else:
+                other_children.append(c)
+                other_hbm_load_children.append(
+                    (
+                        c,
+                        c if isinstance(c, HbmLoadConnector) else None,
+                        c if isinstance(c, DirectHbmLoadConnector) else None,
+                    )
+                )
+            if isinstance(c, SupportsWaitForPackedSends):
+                packed_send_waiters.append(c)
+            if isinstance(c, FreeQueueReorderNotifier):
+                free_queue_notifiers.append(c)
+            if isinstance(c, ArrivalLocalToucher):
+                arrival_touchers.append(c)
+            if isinstance(c, ExternalPrefixProbe):
+                prefix_probes.append(c)
+                probe_eligibility_entries.append(
+                    c if isinstance(c, ExternalPrefixEligibility) else None
+                )
+                tiered_probes.append(
+                    (c, c if isinstance(c, TieredExternalPrefixProbe) else None)
+                )
+            if isinstance(c, ExternalErasureTracker):
+                erasure_trackers.append(c)
+            if isinstance(c, AsyncExternalPrefixProbe):
+                async_probes.append(c)
+            if isinstance(c, TPUConnector):
+                has_tpu_connector = True
+
+        return cls(
+            items=tuple(connectors),
+            offload_children=tuple(offload_children),
+            urgent_sync_offload_children=tuple(urgent_sync_offload_children),
+            other_children=tuple(other_children),
+            other_hbm_load_children=tuple(other_hbm_load_children),
+            packed_send_waiters=tuple(packed_send_waiters),
+            free_queue_notifiers=tuple(free_queue_notifiers),
+            arrival_touchers=tuple(arrival_touchers),
+            probe_eligibility_entries=tuple(probe_eligibility_entries),
+            tiered_probes=tuple(tiered_probes),
+            prefix_probes=tuple(prefix_probes),
+            erasure_trackers=tuple(erasure_trackers),
+            async_probes=tuple(async_probes),
+            has_tpu_connector=has_tpu_connector,
+        )
+
+
 @dataclass
 class TPUMultiKVConnectorMetadata(MultiKVConnectorMetadata):
     """Extends MultiKVConnectorMetadata with extra async-recv barrier counts."""
@@ -163,6 +289,8 @@ class TPUMultiConnector(MultiConnector):
     suffix from prefill, and worker completions barrier-join both children
     before releasing the request from ``WAITING_FOR_REMOTE_KVS``.
     """
+
+    _child_cache: _ChildConnectorCache | None = None
 
     def __init__(self, vllm_config, role, kv_cache_config):
         _validate_draft_kv_swa_cap_agreement(vllm_config)
@@ -197,6 +325,7 @@ class TPUMultiConnector(MultiConnector):
         self._extra_async_recvs: dict[str, int] = {}
         self._deferred_finished_recving: set[str] = set()
         self._deferred_failed_recving: set[str] = set()
+        self._child_cache = _ChildConnectorCache.build(self._connectors)
 
         # Only a consumer starts from a decode-local hit; on a producer the
         # transfer child always reports False, whatever the other children say.
@@ -415,32 +544,63 @@ class TPUMultiConnector(MultiConnector):
             self._extra_async_recvs.update(connector_metadata.extra_async_recvs)
         super().bind_connector_metadata(connector_metadata)
 
+    def _ensure_child_cache(self) -> _ChildConnectorCache:
+        connectors = self._connectors
+        cache = self._child_cache
+        if cache is not None and cache.matches(connectors):
+            return cache
+        cache = _ChildConnectorCache.build(connectors)
+        self._child_cache = cache
+        return cache
+
     def start_load_kv(self, forward_context, **kwargs) -> None:
-        offload_children = [
-            c for c in self._connectors if isinstance(c, OffloadingConnector)
-        ]
-        other_children = [
-            c for c in self._connectors if not isinstance(c, OffloadingConnector)
-        ]
-        for c in offload_children:
+        cache = self._ensure_child_cache()
+        if not cache.offload_children:
+            for c in cache.other_children:
+                c.start_load_kv(forward_context, **kwargs)
+            return
+        has_sibling_hbm_loads = False
+        has_sibling_direct_loads = False
+        for c, hbm_proto, direct_proto in cache.other_hbm_load_children:
+            if direct_proto is not None:
+                if direct_proto.has_direct_hbm_loads():
+                    has_sibling_direct_loads = True
+                    has_sibling_hbm_loads = True
+                    break
+                if hbm_proto is not None and hbm_proto.has_hbm_loads():
+                    has_sibling_hbm_loads = True
+            elif hbm_proto is not None:
+                if hbm_proto.has_hbm_loads():
+                    has_sibling_hbm_loads = True
+            elif isinstance(c._connector_metadata, TPUConnectorMetadata) and bool(
+                c._connector_metadata.reqs_to_load
+            ):
+                has_sibling_direct_loads = True
+                has_sibling_hbm_loads = True
+                break
+
+        if not has_sibling_hbm_loads:
+            # No sibling writes KV into HBM this step (e.g. a P/D producer
+            # registering sends, or a consumer with only release/fail/empty
+            # entries). Run siblings first so producer KV-cache fencing
+            # retires prior-step forward writes without stalling on offload's
+            # newly enqueued urgent-pack / early-unpack TPU DMA kernels.
+            for c in cache.other_children:
+                c.start_load_kv(forward_context, **kwargs)
+            for c in cache.offload_children:
+                c.start_load_kv(forward_context, **kwargs)
+            return
+
+        for c in cache.offload_children:
             c.start_load_kv(forward_context, **kwargs)
-        has_sibling_direct_loads = any(
-            c.has_direct_hbm_loads()
-            if isinstance(c, DirectHbmLoadConnector)
-            else (
-                isinstance(c._connector_metadata, TPUConnectorMetadata)
-                and bool(c._connector_metadata.reqs_to_load)
-            )
-            for c in other_children
-        )
         if has_sibling_direct_loads:
             # Wait for staged late-store packs to finish reading evicted HBM
             # blocks before a sibling P/D connector submits out-of-band RDMA
             # writes directly into those blocks.
-            for c in offload_children:
-                if isinstance(c, UrgentPackSyncConnector) and c.has_urgent_packs():
+            for c in cache.urgent_sync_offload_children:
+                if c.has_urgent_packs():
                     c.sync_urgent_packs()
-        for c in other_children:
+        for c in cache.other_children:
             c.start_load_kv(forward_context, **kwargs)
 
     def get_transfer_results(
@@ -510,9 +670,8 @@ class TPUMultiConnector(MultiConnector):
 
     def wait_for_packed_sends(self) -> None:
         """Retire pre-forward async Stage-3 packed sends on child connectors."""
-        for c in self._connectors:
-            if isinstance(c, SupportsWaitForPackedSends):
-                c.wait_for_packed_sends()
+        for c in self._ensure_child_cache().packed_send_waiters:
+            c.wait_for_packed_sends()
 
     def attach_block_pool(self, block_pool) -> None:
         # Forward EvictionAwareConnector binding to children that implement it
@@ -524,45 +683,37 @@ class TPUMultiConnector(MultiConnector):
     def mark_free_queue_reordered(self) -> None:
         # Forward external free-queue LRU rotation notifications to offloading
         # children so write-back rescans its eviction window.
-        for c in self._connectors:
-            if isinstance(c, FreeQueueReorderNotifier):
-                c.mark_free_queue_reordered()
+        for c in self._ensure_child_cache().free_queue_notifiers:
+            c.mark_free_queue_reordered()
 
     def touch_local_on_arrival(self, request, num_local_tokens: int) -> tuple[int, int]:
         # Forward zero-RPC arrival-time local DRAM & draft sidecar touch.
         dram_total = 0
         sidecar_total = 0
-        for c in self._connectors:
-            if isinstance(c, ArrivalLocalToucher):
-                dram, sidecar = c.touch_local_on_arrival(request, num_local_tokens)
-                dram_total += dram
-                sidecar_total += sidecar
+        for c in self._ensure_child_cache().arrival_touchers:
+            dram, sidecar = c.touch_local_on_arrival(request, num_local_tokens)
+            dram_total += dram
+            sidecar_total += sidecar
         return dram_total, sidecar_total
 
     def has_probeable_external_prefix(self, request, num_local_tokens: int) -> bool:
         # Forward O(1) eligibility checks to offloading children; children that
         # do not implement ExternalPrefixEligibility stay probeable.
-        for c in self._connectors:
-            if not isinstance(c, ExternalPrefixProbe):
-                continue
-            if not isinstance(c, ExternalPrefixEligibility):
-                return True
-            if c.has_probeable_external_prefix(request, num_local_tokens):
+        for elig in self._ensure_child_cache().probe_eligibility_entries:
+            if elig is None or elig.has_probeable_external_prefix(
+                request, num_local_tokens
+            ):
                 return True
         return False
 
     @property
     def external_loads_are_async(self) -> bool:
         from vllm_torchtpu.distributed import utils as dist_utils
-        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnector
 
-        if dist_utils.get_raiden_inline_load() and any(
-            isinstance(c, TPUConnector) for c in self._connectors
-        ):
+        cache = self._ensure_child_cache()
+        if cache.has_tpu_connector and dist_utils.get_raiden_inline_load():
             return False
-        probes = [
-            c for c in self._connectors if isinstance(c, AsyncExternalPrefixProbe)
-        ]
+        probes = cache.async_probes
         return bool(probes) and all(c.external_loads_are_async for c in probes)
 
     def peek_external_prefix_tokens_by_tier(
@@ -572,16 +723,14 @@ class TPUMultiConnector(MultiConnector):
         # total ties in favor of fewer remote tokens.
         best_local = 0
         best_remote = 0
-        for c in self._connectors:
-            if isinstance(c, TieredExternalPrefixProbe):
-                loc, rem = c.peek_external_prefix_tokens_by_tier(
+        for probe, tiered in self._ensure_child_cache().tiered_probes:
+            if tiered is not None:
+                loc, rem = tiered.peek_external_prefix_tokens_by_tier(
                     request, num_local_tokens
                 )
-            elif isinstance(c, ExternalPrefixProbe):
-                loc = int(c.peek_external_prefix_tokens(request, num_local_tokens))
-                rem = 0
             else:
-                continue
+                loc = int(probe.peek_external_prefix_tokens(request, num_local_tokens))
+                rem = 0
             total = loc + rem
             best_total = best_local + best_remote
             if total > best_total or (total == best_total and rem < best_remote):
@@ -592,12 +741,11 @@ class TPUMultiConnector(MultiConnector):
         # Forward ExternalPrefixProbe queries to offloading children so
         # PrefixAwareScheduler can see host-resident prefix tokens.
         best = 0
-        for c in self._connectors:
-            if isinstance(c, ExternalPrefixProbe):
-                best = max(
-                    best,
-                    int(c.peek_external_prefix_tokens(request, num_local_tokens)),
-                )
+        for c in self._ensure_child_cache().prefix_probes:
+            best = max(
+                best,
+                int(c.peek_external_prefix_tokens(request, num_local_tokens)),
+            )
         return best
 
     def take_erased_block_hashes(self) -> set[bytes] | None:
@@ -605,13 +753,12 @@ class TPUMultiConnector(MultiConnector):
         # PrefixAwareScheduler drops stale external warmth under P/D.
         erased: set[bytes] = set()
         overflow = False
-        for c in self._connectors:
-            if isinstance(c, ExternalErasureTracker):
-                child = c.take_erased_block_hashes()
-                if child is None:
-                    overflow = True
-                elif not overflow:
-                    erased.update(child)
+        for c in self._ensure_child_cache().erasure_trackers:
+            child = c.take_erased_block_hashes()
+            if child is None:
+                overflow = True
+            elif not overflow:
+                erased.update(child)
         return None if overflow else erased
 
     def get_block_ids_with_load_errors_group_index(self) -> int | None:
