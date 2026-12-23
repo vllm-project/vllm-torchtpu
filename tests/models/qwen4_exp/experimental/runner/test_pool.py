@@ -876,9 +876,7 @@ def test_pooled_cache_specs_wraps_align_mamba_with_demote_flag():
     )
     from vllm_torchtpu.core.prefix_cache_policy import DemoteStaleCheckpointMambaSpec
 
-    cfg = pool_config(tp=1, kv=2, ssm=2)
-    cfg.cache_config.enable_prefix_caching = True
-    cfg.cache_config.mamba_cache_mode = "align"
+    cfg = pool_config()
     cfg.additional_config = {PREFIX_DEMOTE_STALE_CHECKPOINT_KEY: True}
     _, specs = pooled_cache_specs(cfg)
     mamba_specs = [s for s in specs.values() if isinstance(s, MambaSpec)]
