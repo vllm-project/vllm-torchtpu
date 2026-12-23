@@ -62,14 +62,19 @@ F_TEMP, F_TOP_P, F_MAX, F_INV_SUM = range(4)
 I_KEY, I_GREEDY, I_TOP_P = range(3)
 
 
-# Steps per pass of the multi-row order's search: 15 thresholds, one vreg.
-WINDOW_DEPTH = 4
+# Rows per call: the window search keeps every row's thresholds in one vreg.
+MAX_ROWS = 2
 
 
 def order_known(rows: int, vocab: int) -> bool:
-    """Whether the served search for ``rows`` bf16 rows runs `topp_vmem`'s
-    kernel, whose order this kernel keeps (`top_k_top_p._topp_vmem_applies`)."""
-    return rows in topp_vmem.SERVE_ROWS and topp_vmem.xla_order_known(rows, vocab)
+    """Whether ``rows`` fit one call and the served search for them runs
+    `topp_vmem`'s kernel, whose order this kernel keeps
+    (`top_k_top_p._topp_vmem_applies`)."""
+    return (
+        rows <= MAX_ROWS
+        and rows in topp_vmem.SERVE_ROWS
+        and topp_vmem.xla_order_known(rows, vocab)
+    )
 
 
 def slab_rows(vocab: int) -> int:
@@ -105,27 +110,9 @@ def _order_key(v):
 
 
 def _kernel(
-    f_ref,
-    i_ref,
-    x_ref,
-    o_ref,
-    scaled_ref,
-    packed_ref,
-    p_ref,
-    thr_ref,
-    *,
-    vocab,
-    rows,
-    win,
-    unroll,
+    f_ref, i_ref, x_ref, o_ref, scaled_ref, packed_ref, p_ref, thr_ref, *, vocab, unroll
 ):
-    r = pl.program_id(0)
-    t = f_ref[r, F_TEMP]
-    m = f_ref[r, F_MAX]
-    inv = f_ref[r, F_INV_SUM]
-    key = i_ref[r, I_KEY]
-    greedy = i_ref[r, I_GREEDY] != 0
-    apply_top_p = i_ref[r, I_TOP_P] != 0
+    n, rows, _ = x_ref.shape
     nchunks = rows // CHUNK
 
     def ids_of(c):
@@ -135,86 +122,119 @@ def _kernel(
     def rows_of(c):
         return pl.ds(pl.multiple_of(c * CHUNK, CHUNK), CHUNK)
 
-    def probs_pass(c, carry):
-        rs = rows_of(c)
-        scaled = (x_ref[rs, :].astype(jnp.float32) / t).astype(jnp.bfloat16)
-        scaled_ref[rs, :] = scaled
-        probs = (jnp.exp(scaled.astype(jnp.float32) - m) * inv).astype(jnp.bfloat16)
-        pf = jnp.where(ids_of(c) < vocab, probs.astype(jnp.float32), 0.0)
-        hi = lax.bitcast_convert_type(pf, jnp.uint32) >> 16
-        packed_ref[rs, :] = hi * jnp.uint32(0x10001)  # topp_vmem.pack_rows
-        return carry
+    for r in range(n):
+        t = f_ref[r, F_TEMP]
+        m = f_ref[r, F_MAX]
+        inv = f_ref[r, F_INV_SUM]
 
-    lax.fori_loop(0, nchunks, probs_pass, 0, unroll=unroll)
+        def probs_pass(c, carry, r=r, t=t, m=m, inv=inv):
+            rs = rows_of(c)
+            scaled = (x_ref[r, rs, :].astype(jnp.float32) / t).astype(jnp.bfloat16)
+            scaled_ref[r, rs, :] = scaled
+            e = jnp.exp(scaled.astype(jnp.float32) - m)
+            probs = (e * inv).astype(jnp.bfloat16)
+            pf = jnp.where(ids_of(c) < vocab, probs.astype(jnp.float32), 0.0)
+            hi = lax.bitcast_convert_type(pf, jnp.uint32) >> 16
+            packed_ref[r, rs, :] = hi * jnp.uint32(0x10001)  # topp_vmem.pack_rows
+            return carry
 
-    p_ref[...] = jnp.full((1, LANES), f_ref[r, F_TOP_P], jnp.float32)
-    if win is None:
+        lax.fori_loop(0, nchunks, probs_pass, 0, unroll=unroll)
+        p_ref[r : r + 1, :] = jnp.full((1, LANES), f_ref[r, F_TOP_P], jnp.float32)
+
+    if n == 1:
         topp_vmem._kernel_1row(
-            p_ref, packed_ref, thr_ref, ntiles=rows // 8, **topp_vmem.ONE_ROW_DEFAULTS
+            p_ref,
+            packed_ref.at[0],
+            thr_ref,
+            ntiles=rows // 8,
+            **topp_vmem.ONE_ROW_DEFAULTS,
         )
     else:
         p = p_ref[...]
+        win = topp_vmem.window_tiles(n, vocab)
         thr_ref[...] = topp_vmem.spec_search(
-            (1, LANES),
+            (n, LANES),
             lambda thrs: [
-                m < p for m in _masses_window(packed_ref, thrs, vocab // LANES, win)
+                mass < p
+                for mass in _masses_window(packed_ref, thrs, vocab // LANES, win)
             ],
-            WINDOW_DEPTH,
+            _window_depth(n),
         )
-    thr = thr_ref[0:1, :]
     masked_logit = jnp.float32(jnp.bfloat16(MASKED_LOGIT))
 
-    def sample_pass(c, carry):
-        best, best_id = carry
-        rs = rows_of(c)
-        ids = ids_of(c)
-        scaled = scaled_ref[rs, :].astype(jnp.float32)
-        probs = lax.bitcast_convert_type(packed_ref[rs, :] << 16, jnp.float32)
-        topp = jnp.where(probs >= thr, scaled, masked_logit)
-        masked = jnp.where(apply_top_p, topp, scaled)
-        u = jnp.clip(keyed_uniform(ids, key), _TINY, 1.0 - _EPS)
-        noisy = masked + (-jnp.log(-jnp.log(u)))
-        final = jnp.where(greedy, x_ref[rs, :].astype(jnp.float32), noisy)
-        k = jnp.where(ids < vocab, _order_key(final), jnp.int32(-_INT_MAX - 1))
-        take = k > best  # ascending ids per position: ties keep the first
-        return jnp.where(take, k, best), jnp.where(take, ids, best_id)
+    for r in range(n):
+        key = i_ref[r, I_KEY]
+        greedy = i_ref[r, I_GREEDY] != 0
+        apply_top_p = i_ref[r, I_TOP_P] != 0
+        thr = thr_ref[r : r + 1, :]
 
-    init = (
-        jnp.full((CHUNK, LANES), -_INT_MAX - 1, jnp.int32),
-        jnp.zeros((CHUNK, LANES), jnp.int32),
-    )
-    best, best_id = lax.fori_loop(0, nchunks, sample_pass, init, unroll=unroll)
-    top = jnp.max(best)
-    token = jnp.min(jnp.where(best == top, best_id, jnp.int32(_INT_MAX)))
-    o_ref[...] = jnp.full((8, LANES), token, jnp.int32)
+        def sample_pass(
+            c, carry, r=r, key=key, greedy=greedy, apply_top_p=apply_top_p, thr=thr
+        ):
+            best, best_id = carry
+            rs = rows_of(c)
+            ids = ids_of(c)
+            scaled = scaled_ref[r, rs, :].astype(jnp.float32)
+            probs = lax.bitcast_convert_type(packed_ref[r, rs, :] << 16, jnp.float32)
+            topp = jnp.where(probs >= thr, scaled, masked_logit)
+            masked = jnp.where(apply_top_p, topp, scaled)
+            u = jnp.clip(keyed_uniform(ids, key), _TINY, 1.0 - _EPS)
+            noisy = masked + (-jnp.log(-jnp.log(u)))
+            final = jnp.where(greedy, x_ref[r, rs, :].astype(jnp.float32), noisy)
+            k = jnp.where(ids < vocab, _order_key(final), jnp.int32(-_INT_MAX - 1))
+            take = k > best  # ascending ids per position: ties keep the first
+            return jnp.where(take, k, best), jnp.where(take, ids, best_id)
+
+        init = (
+            jnp.full((CHUNK, LANES), -_INT_MAX - 1, jnp.int32),
+            jnp.zeros((CHUNK, LANES), jnp.int32),
+        )
+        best, best_id = lax.fori_loop(0, nchunks, sample_pass, init, unroll=unroll)
+        top = jnp.max(best)
+        token = jnp.min(jnp.where(best == top, best_id, jnp.int32(_INT_MAX)))
+        o_ref[r, :, :] = jnp.full((8, LANES), token, jnp.int32)
+
+
+def _window_depth(n: int) -> int:
+    """Search steps per pass when ``n`` rows share one vreg of 16
+    threshold slots: ``2**depth - 1`` thresholds per row."""
+    return (16 // n + 1).bit_length() - 1
 
 
 def _masses_window(x_ref, thrs, ntiles: int, win: int):
-    """`topp_vmem._masses`' multi-row order (packed bf16 adds) for one row
-    held as a slab (`pack_rows` words, tile ``k`` = slab row ``k``): each
-    threshold's chain runs in its own sublane half, on the tile broadcast
-    over the sublanes, so up to 16 thresholds share one vreg. Per threshold
-    the same adds in the same order: windows of ``win`` tiles each summed in
-    ascending order from its first tile, the windows' partials folded in
-    order, then `topp_vmem._lane_reduce`. Masses as f32 ``[1, 128]``."""
+    """`topp_vmem._masses`' multi-row order (packed bf16 adds) for rows held
+    as slabs (``x_ref`` [n, rows, 128] `pack_rows` words, tile ``k`` = slab
+    row ``k``). Every (row, threshold) chain runs in its own half of a
+    sublane, on its row's tile broadcast there, so all of them share one
+    vreg. Per chain the same adds in the same order: windows of ``win``
+    tiles each summed in ascending order from its first tile, the windows'
+    partials folded in order, then `topp_vmem._lane_reduce`. ``thrs``: f32
+    ``[n, 128]`` per threshold (row ``r`` in sublane ``r``); masses alike."""
+    n = x_ref.shape[0]
     nt = len(thrs)
-    if nt > 16:
-        raise ValueError(f"{nt} thresholds: at most 16 per vreg")
-    full = [jnp.broadcast_to(t, (8, LANES)) for t in thrs]
-    full += [full[-1]] * (16 - nt)
+    per = 16 // n
+    if nt > per:
+        raise ValueError(f"{nt} thresholds for {n} rows: at most {per} per row")
     sub = lax.broadcasted_iota(jnp.int32, (8, LANES), 0)
-    hi = full[0]
-    lo = full[1]
+    slots = [None] * 16
+    for r in range(n):
+        for i in range(per):
+            t = thrs[min(i, nt - 1)][r : r + 1, :]
+            slots[r * per + i] = jnp.broadcast_to(t, (8, LANES))
+    hi, lo = slots[0], slots[1]
     for s_ in range(1, 8):
-        hi = jnp.where(sub == s_, full[2 * s_], hi)
-        lo = jnp.where(sub == s_, full[2 * s_ + 1], lo)
+        hi = jnp.where(sub == s_, slots[2 * s_], hi)
+        lo = jnp.where(sub == s_, slots[2 * s_ + 1], lo)
     words = topp_vmem._bf16_ceil_bits(hi) | (topp_vmem._bf16_ceil_bits(lo) >> 16)
     ts = pltpu.bitcast(words, jnp.bfloat16)
+    row_of_sub = sub // (8 // n)  # sublane s holds slots 2s, 2s+1: row (2s) // per
 
     def load(k):
-        return pltpu.bitcast(
-            jnp.broadcast_to(x_ref[pl.ds(k, 1), :], (8, LANES)), jnp.bfloat16
-        )
+        x = jnp.broadcast_to(x_ref[0, pl.ds(k, 1), :], (8, LANES))
+        for r in range(1, n):
+            xr = jnp.broadcast_to(x_ref[r, pl.ds(k, 1), :], (8, LANES))
+            x = jnp.where(row_of_sub == r, xr, x)
+        return pltpu.bitcast(x, jnp.bfloat16)
 
     def sel(x):
         return jnp.where(x >= ts, x, jnp.zeros_like(x))
@@ -243,8 +263,12 @@ def _masses_window(x_ref, thrs, ntiles: int, win: int):
     halves = [topp_vmem._lane_reduce(h)[:, :1] for h in topp_vmem._unpack_halves(total)]
     out = []
     for i in range(nt):
-        m = halves[i % 2][i // 2 : i // 2 + 1]
-        out.append(jnp.broadcast_to(m, (1, LANES)))
+        cols = []
+        for r in range(n):
+            slot = r * per + i
+            cols.append(halves[slot % 2][slot // 2 : slot // 2 + 1])
+        m = cols[0] if n == 1 else jnp.concatenate(cols, axis=0)
+        out.append(jnp.broadcast_to(m, (n, LANES)))
     return out
 
 
@@ -270,21 +294,19 @@ def bonus_sample(
         raise ValueError(f"bonus slab {slab.shape} {slab.dtype} for vocab {vocab}")
     if not order_known(n, vocab):
         raise ValueError(f"no served top-p order for {n} bf16 rows of {vocab}")
-    win = None if n == 1 else topp_vmem.window_tiles(n, vocab)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     out = pl.pallas_call(
-        functools.partial(_kernel, vocab=vocab, rows=rows, win=win, unroll=unroll),
-        grid=(n,),
-        in_specs=[smem, smem, pl.BlockSpec((None, rows, LANES), lambda i: (i, 0, 0))],
-        out_specs=pl.BlockSpec((None, 8, LANES), lambda i: (i, 0, 0)),
+        functools.partial(_kernel, vocab=vocab, unroll=unroll),
+        in_specs=[smem, smem, vmem],
+        out_specs=vmem,
         out_shape=jax.ShapeDtypeStruct((n, 8, LANES), jnp.int32),
         scratch_shapes=[
-            pltpu.VMEM((rows, LANES), jnp.bfloat16),
-            pltpu.VMEM((rows, LANES), jnp.uint32),
-            pltpu.VMEM((1, LANES), jnp.float32),
-            pltpu.VMEM((1, LANES), jnp.float32),
+            pltpu.VMEM((n, rows, LANES), jnp.bfloat16),
+            pltpu.VMEM((n, rows, LANES), jnp.uint32),
+            pltpu.VMEM((n, LANES), jnp.float32),
+            pltpu.VMEM((n, LANES), jnp.float32),
         ],
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
         interpret=interpret,
     )(fscal, iscal, slab)
     return out[:, 0, 0]
