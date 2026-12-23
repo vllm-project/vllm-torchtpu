@@ -331,6 +331,17 @@ SUPPORTED_MODELS: Mapping[str, ModelSpec] = MappingProxyType(
             allowed_layer_kinds=frozenset({"mla"}),
             allowed_primitives=frozenset({"csa2", "engram", "inline_dspark"}),
         ),
+        "minimax_m3_vl": ModelSpec(
+            canonical_id="minimax_m3_vl",
+            hf_repos=("MiniMaxAI/MiniMax-M3.1-Flash",),
+            model_types=("minimax_m3_vl",),
+            architectures=(
+                "MiniMaxM3SparseForConditionalGeneration",
+                "MiniMaxM3SparseForCausalLM",
+            ),
+            allowed_layer_kinds=frozenset({"gqa"}),
+            allowed_primitives=frozenset({"msa"}),
+        ),
     }
 )
 
