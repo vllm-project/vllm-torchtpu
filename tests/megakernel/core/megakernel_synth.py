@@ -100,6 +100,9 @@ EXACT_FLIPS: list[tuple[str, str, Any, tuple[int, int], dict[str, Any]]] = [
     ("vmem_mib", "vmem_mib", 48, (2, 4), {}),
     ("smem_mib", "smem_mib", 2, (2, 4), {}),
     ("moe_group_rows", "moe.moe_group_rows", 0, (2, 4), {"moe.moe_unroll": True}),
+    ("moe_dedup_vec", "moe.dedup_vec", True, (2, 4), {}),
+    ("moe_rb_hoist", "moe.rb_hoist", True, (2, 4), {}),
+    ("moe_kern_route_vec", "moe.kern_route_vec", True, (2, 4), {}),
     (
         "moe_group_rows-pipe_ep",
         "moe.moe_group_rows",
