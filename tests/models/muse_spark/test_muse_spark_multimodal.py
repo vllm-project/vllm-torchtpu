@@ -588,20 +588,28 @@ def test_dp_sharded_navit_gathers_every_rank_in_input_order(build_omni, monkeypa
     model = _image_model(build_omni)
     images = [torch.randn(3, h, w) for h, w in ((8, 8), (12, 20), (4, 4), (8, 12))]
     expected = model.model.vision_tower(images)
-    monkeypatch.setattr(multimodal, "synchronize_tensors", lambda *args: None)
     monkeypatch.setattr(multimodal, "get_tensor_model_parallel_world_size", lambda: 2)
     local = {}
 
     def run(rank, gather):
         monkeypatch.setattr(multimodal, "get_tensor_model_parallel_rank", lambda: rank)
-        monkeypatch.setattr(multimodal, "tensor_model_parallel_all_gather", gather)
+        monkeypatch.setattr(multimodal, "isolated_all_gather", gather)
         return model._run_dp_sharded_navit(images)
 
+    def gather_local(x, dim, rank):
+        assert dim == 0
+        return local.setdefault(rank, x).repeat(2, 1)
+
     for rank in (0, 1):
-        run(rank, lambda x, dim, rank=rank: local.setdefault(rank, x).repeat(2, 1))
+        run(rank, lambda x, dim, rank=rank: gather_local(x, dim, rank))
     gathered = torch.cat((local[0], local[1]))
+
+    def gather_all(x, dim):
+        assert dim == 0
+        return gathered
+
     for rank in (0, 1):
-        actual = run(rank, lambda x, dim: gathered)
+        actual = run(rank, gather_all)
         torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
 
 

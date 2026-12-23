@@ -504,8 +504,8 @@ class TestWheelLaneScripts(unittest.TestCase):
         self.assertLess(
             int(env["TPU_MAX_RUNTIME_SECONDS"]), step["timeout_in_minutes"] * 60
         )
-        # Only on a build that runs TPU lanes (test_bootstrap.py has the builds).
-        self.assertEqual(step["if"], '"${BUILD_RUNS_TPU:-1}" == "1"')
+        # Only where a release is checked (test_bootstrap.py has the builds).
+        self.assertEqual(step["if"], '"${RUN_WHEEL_SMOKE_TEST:-1}" == "1"')
         # The config the script names.
         script = (_BUILDKITE / "release/smoke_test_wheels.sh").read_text(
             encoding="utf-8"
