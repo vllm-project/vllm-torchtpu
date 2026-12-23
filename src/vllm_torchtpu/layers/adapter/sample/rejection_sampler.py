@@ -496,8 +496,7 @@ def _greedy_rejection_sample(
     return selected_tokens[:batch_size]
 
 
-@helper_compile("random_rejection_sample_with_segment")
-def _random_rejection_sample_with_segment(
+def _random_rejection_sample_impl(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
     num_draft_tokens: torch.Tensor,
@@ -720,3 +719,8 @@ def _random_rejection_sample_with_segment(
     selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
 
     return selected_tokens[:batch_size]
+
+
+_random_rejection_sample_with_segment = helper_compile(
+    "random_rejection_sample_with_segment"
+)(_random_rejection_sample_impl)

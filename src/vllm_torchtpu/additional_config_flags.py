@@ -75,6 +75,14 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Opt-in fused non-greedy speculative verify program
+# (`tpu_runner._verify_fused_impl`), fusing bonus/target logit gathers, bonus
+# sampling, per-position parameter gathers, and rejection sampling into one
+# helper program. Off by default; changes only standalone verify helper
+# subgraphs (listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS). Goes away once
+# TPU A/B benchmarks confirm latency win and parity and it becomes the default.
+VERIFY_FUSED_KEY = "tpu_verify_fused"
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",
