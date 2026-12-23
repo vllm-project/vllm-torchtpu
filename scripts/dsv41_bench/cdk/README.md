@@ -14,8 +14,12 @@ copies P's outbox to `./pd-base/`, releases both pods and prints the verdict and
 The submission layout is several P hosts and one v7x-16 D. It is measured directly, on all its chips:
 
 ```bash
-K_P=3 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=512 SYS_SLOTS=32 bash scripts/dsv41_bench/cdk/pd_run.sh x150
+CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1024 SYS_SLOTS=16 \
+  bash scripts/dsv41_bench/cdk/pd_run.sh sys
 ```
+
+Expected (12-22, cd6c512f33 with the settings that are now the defaults): 862 M tok/$ at x 136.4,
+16 scored chips, 0.11% errors.
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
 `CLIENT_POD=1` gives the proxy and client a host of their own (at 1,024 users they need ~75 GiB,
