@@ -510,10 +510,45 @@ def copy_blocks(pool, src_indices, dst_indices):
     )
 
 
+# Cap scalar-prefetched index arrays per Pallas launch so src, dst (and the
+# optional debug-check mask) stay well within TPU's 1 MiB SMEM:
+# 32,768 * 4 B * 3 = 384 KiB (256 KiB without debug checks). Matches
+# TPUModelRunner._bucket_len's 8 * 4^k ladder so larger buckets divide evenly.
+_COPY_BLOCKS_MAX_SMEM_PAIRS = 32_768
+
+
 def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
     """The copy kernel of `copy_blocks`. It does no bounds checks: every index
     must be inside the pool. With `in_pool`, each grid step also runs
     `pl.debug_check` on its pair's entry."""
+    na = src_indices.shape[0]
+    chunk = _COPY_BLOCKS_MAX_SMEM_PAIRS
+    if na <= chunk:
+        return _copy_blocks_chunk(pool, src_indices, dst_indices, in_pool)
+
+    num_chunks, remainder = divmod(na, chunk)
+
+    def _body(i, p):
+        start = i * chunk
+        src_c = lax.dynamic_slice_in_dim(src_indices, start, chunk)
+        dst_c = lax.dynamic_slice_in_dim(dst_indices, start, chunk)
+        ok_c = (
+            None
+            if in_pool is None
+            else lax.dynamic_slice_in_dim(in_pool, start, chunk)
+        )
+        return _copy_blocks_chunk(p, src_c, dst_c, ok_c)
+
+    pool = lax.fori_loop(0, num_chunks, _body, pool)
+    if remainder:
+        tail = num_chunks * chunk
+        ok_tail = None if in_pool is None else in_pool[tail:]
+        pool = _copy_blocks_chunk(pool, src_indices[tail:], dst_indices[tail:], ok_tail)
+    return pool
+
+
+def _copy_blocks_chunk(pool, src_indices, dst_indices, in_pool=None):
+    """Single Pallas launch of `_copy_blocks_unchecked` with bounded SMEM."""
     na = src_indices.shape[0]
     block_shape = (1,) + pool.shape[1:]
     pad = (0,) * (pool.ndim - 1)

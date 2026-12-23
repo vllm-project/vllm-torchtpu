@@ -165,10 +165,10 @@ def test_the_debug_check_reports_a_replaced_pair(program):
                 jax.effects_barrier()
 
 
-def _tpu_kernels(program, pool):
+def _tpu_kernels(program, pool, num_pairs: int = 8):
     """Lower `program` for TPU from this host; return the text and each
     Pallas kernel's name and serialized body."""
-    idx = jax.ShapeDtypeStruct((8,), jnp.int32)
+    idx = jax.ShapeDtypeStruct((num_pairs,), jnp.int32)
     lowered = jax.jit(program).trace(pool, idx, idx).lower(lowering_platforms=("tpu",))
     text = lowered.as_text()
     kernels = []
@@ -199,6 +199,66 @@ def test_on_tpu_the_debug_check_is_in_the_copy_kernel(program):
         assert "callback" not in text
         assert [name for name, _ in kernels] == ["_copy_kernel"]
         assert (message in kernels[0][1]) == flag
+
+
+@pytest.mark.parametrize("num_pairs,expected_chunk_shapes", [(8, [4]), (10, [4, 2])])
+def test_large_copy_chunks_pairs_in_order(num_pairs, expected_chunk_shapes):
+    """Copies exceeding `_COPY_BLOCKS_MAX_SMEM_PAIRS` chunk via `fori_loop`
+    (plus a tail call when indivisible) and preserve sequential overwrite order."""
+    # Chain overwrites across chunk boundaries: 2 -> 7 (chunk 0), 7 -> 3
+    # (chunk 1), and 3 -> 1 (tail when num_pairs == 10).
+    pairs = [
+        (2, 7),
+        (0, 0),
+        (9, 5),
+        (0, 0),
+        (7, 3),
+        (0, 0),
+        (5, 8),
+        (0, 0),
+        (3, 1),
+        (0, 0),
+    ][:num_pairs]
+    pool = _rows_pool()
+    src, dst = _indices(pairs)
+    traced_chunk_lens = []
+
+    def jax_copy_chunk(p, s, d, in_pool=None):
+        del in_pool
+        traced_chunk_lens.append(s.shape[0])
+        return jax.lax.fori_loop(
+            0, s.shape[0], lambda i, arr: arr.at[d[i]].set(arr[s[i]]), p
+        )
+
+    with (
+        patch.object(pool_adapters, "_COPY_BLOCKS_MAX_SMEM_PAIRS", 4),
+        patch.object(pool_adapters, "_copy_blocks_chunk", jax_copy_chunk),
+    ):
+        got = pool_adapters.copy_blocks(pool, src, dst)
+
+    assert traced_chunk_lens == expected_chunk_shapes
+    expected = numpy_copy_blocks(pool, src, dst)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_on_tpu_large_copy_bounds_scalar_prefetch_smem(flag):
+    """A 131,072-pair copy (which previously overflowed 1 MiB SMEM) lowers to
+    one `_copy_kernel` per call with scalar-prefetch arrays capped at
+    `_COPY_BLOCKS_MAX_SMEM_PAIRS`."""
+    pool = jax.ShapeDtypeStruct((POOL_ROWS, 16, 2, 2, 128), jnp.bfloat16)
+    chunk = pool_adapters._COPY_BLOCKS_MAX_SMEM_PAIRS
+    with pl.enable_debug_checks(flag):
+        text, kernels = _tpu_kernels(
+            mamba_state_copy_op._copy_fn, pool, num_pairs=4 * chunk
+        )
+    assert [name for name, _ in kernels] == ["_copy_kernel"]
+    custom_call_lines = [
+        line for line in text.splitlines() if 'kernel_name = "_copy_kernel"' in line
+    ]
+    assert len(custom_call_lines) == 1
+    assert f"tensor<{chunk}xi32>" in custom_call_lines[0]
+    assert f"tensor<{4 * chunk}xi32>" not in custom_call_lines[0]
 
 
 def _copies_with_debug_checks_on_tpu():
