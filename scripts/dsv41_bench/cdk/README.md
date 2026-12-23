@@ -19,13 +19,15 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smo
   bash scripts/dsv41_bench/cdk/pd_run.sh sys
 ```
 
-It takes ~2 h 15 min, ~50 min of it D's cold start. Expected (3600 s each, measured on 8dbab95747,
-16 scored chips):
+It takes ~2 h 15 min, ~50 min of it D's cold start. Expected (3600 s each, 1,280 users, 16 scored
+chips, measured on 5e8098a4b6):
 
-| `SYS_USERS` | M tok/$ | x | TPOT p90 | errors |
+| `SYS_SLOTS` | M tok/$ | x | TPOT p90 | errors |
 |---|---|---|---|---|
-| 1280 | 1,109 | 143.4 | 6.98 ms | 0.16% |
-| 1024 | 1,073 | 146.9 | 6.81 ms | 0.31% |
+| 20 | 1,163 | 148.0 | 6.76 ms | 0.09% |
+| 24 | 1,240 | 133.6 | 7.48 ms | 0.14% |
+
+An earlier 20-slot run, before the prefill admission change, gave 1,158 at 147.5.
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
 `CLIENT_POD=1` gives the proxy and client a host of their own (at 1,024 users they needed ~75 GiB,
