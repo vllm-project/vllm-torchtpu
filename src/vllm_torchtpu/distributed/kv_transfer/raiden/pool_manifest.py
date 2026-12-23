@@ -37,7 +37,8 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm_torchtpu import envs as tpu_envs
@@ -1383,6 +1384,8 @@ TAG_DSV41_SWA_PAIRS = "dsv4.swa.pair"
 DSV41_SWA_PAIR_BYTES = 4 * 512
 # One DSv4.1 pool per (cache group, storage) (see `_dsv41_slab_pools`).
 TAG_DSV41_SLAB = "dsv4.slab"
+# Pools one full-attention slab is registered as (see `slice_dsv41_slabs`).
+DSV41_SLAB_SLICES = 8
 DSV4_CSA_COMPRESS_RATIO = 4
 # Halfplane Index-K: records per int32[128] owner row (see
 # vllm_torchtpu.kernels.deepseek_v41.index_key_layout.SLOTS).
@@ -1730,6 +1733,46 @@ def _build_dsv41_pool_manifest(
     _check_dsv4_group_block_counts(manifest)
     manifest.geometry_by_tag()
     return manifest
+
+
+def slice_dsv41_slabs(manifest: PoolManifest, groups: Collection[int]) -> PoolManifest:
+    """Registers each slab of `groups` as `DSV41_SLAB_SLICES` identical pools.
+
+    Raiden uploads a pool in one burst once all of it has arrived, and a TPU
+    core runs copies and program launches through one in-order queue. The
+    full-attention slab of a 140K-token prompt is 220 MB, a ~10 ms burst that
+    holds back the receiving rank's next launch and, in lockstep, every other
+    rank. Each slice carries an equal run of the request's pages
+    (`dsv41_slab_slice`), so launches run between the slices.
+
+    Args:
+        manifest: The DSv4.1 slab manifest.
+        groups: KV cache group indices whose page count grows with the prompt.
+
+    Returns:
+        The manifest with slices tagged `dsv4.slab.s<storage>.p<slice>.g<group>`.
+    """
+    pools: list[PoolEntry] = []
+    for pool in manifest.pools:
+        base, group = pool.tag.rsplit(".g", 1)
+        if not base.startswith(TAG_DSV41_SLAB) or int(group) not in groups:
+            pools.append(pool)
+            continue
+        pools.extend(
+            dataclasses.replace(pool, tag=dsv4_group_tag(f"{base}.p{index}", int(group)))
+            for index in range(DSV41_SLAB_SLICES)
+        )
+    return dataclasses.replace(manifest, pools=pools)
+
+
+def dsv41_slab_slice(tag: str, num_pages: int) -> slice:
+    """The run of a request's `num_pages` pages that pool `tag` carries."""
+    match = re.search(r"\.p(\d+)\.g\d+$", tag)
+    if match is None:
+        return slice(0, num_pages)
+    size = -(-num_pages // DSV41_SLAB_SLICES)
+    start = min(int(match[1]) * size, num_pages)
+    return slice(start, min(start + size, num_pages))
 
 
 def _dsv41_slab_pools(layer_pools: Sequence[PoolEntry]) -> list[PoolEntry]:

@@ -423,6 +423,8 @@ class _Stage3Dsv4GroupPages:
 
     pages: list[int]
     num_tokens: int
+    # Index of `pages[0]` in the group's page list, for a sliced slab.
+    first_page: int = 0
 
 
 @dataclass
@@ -3341,6 +3343,14 @@ class TPURaidenConnectorWorker:
             raw_tensors=raw_tensors,
             dsv41_materialized_kv=dsv41_materialized_kv,
         )
+        manifest = rpm.slice_dsv41_slabs(
+            manifest,
+            {
+                group.cache_group_index
+                for group in _stage3_transfer_groups(kv_cache_groups, multi_group=True)
+                if group.window_tokens is None and not group.slot
+            },
+        )
         rpm.verify_storage_binding(
             manifest=manifest,
             named_kv_caches=named_kv_caches,
@@ -4696,7 +4706,6 @@ class TPURaidenConnectorWorker:
         paths (inline load and controller submit) build the plan here so
         they cannot drift apart.
         """
-        group_blocks = self._stage3_dsv4_group_blocks(req_meta, num_tokens)
         if self._stage3_dsv4_debug_enabled():
             if not hasattr(self, "_stage3_dsv4_debug_loads"):
                 self._stage3_dsv4_debug_loads = {}
@@ -4707,15 +4716,51 @@ class TPURaidenConnectorWorker:
         transfer_tags: list[str] = []
         dst_blocks: list[int] = []
         dst_counts: list[int] = []
-        for pool in self._stage3_dsv4_plan:
-            pages = group_blocks[pool.plan_position].pages
-            pages = pages[self._stage3_dsv4_skipped_pages(req_meta, pool) :]
+        for pool, group in self._stage3_dsv4_pool_pages(req_meta, num_tokens):
+            pages = group.pages[self._stage3_dsv4_skipped_pages(req_meta, pool, group) :]
+            if not pages:
+                continue
             transfer_tags.append(pool.tag)
             dst_blocks.extend(pages)
             dst_counts.append(len(pages))
         return transfer_tags, dst_blocks, dst_counts
 
-    def _stage3_dsv4_skipped_pages(self, req_meta: Any, pool: Any) -> int:
+    def _stage3_dsv4_pool_pages(
+        self, req_meta: Any, num_tokens: int
+    ) -> list[tuple[_Stage3Dsv4Pool, _Stage3Dsv4GroupPages]]:
+        """Each transfer pool with the pages it carries, in plan order.
+
+        A pool carries its group's live pages, or one run of them when the
+        group's slab is sliced. A short prompt fills only the first slices.
+        """
+        from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+            dsv41_slab_slice,
+        )
+
+        group_blocks = self._stage3_dsv4_group_blocks(req_meta, num_tokens)
+        carried = []
+        for pool in self._stage3_dsv4_plan:
+            group = group_blocks[pool.plan_position]
+            run = dsv41_slab_slice(pool.tag, len(group.pages))
+            pages = group.pages[run]
+            if not pages:
+                continue
+            tokens = group.num_tokens - run.start * pool.page_tokens
+            carried.append(
+                (
+                    pool,
+                    _Stage3Dsv4GroupPages(
+                        pages=pages,
+                        num_tokens=min(tokens, len(pages) * pool.page_tokens),
+                        first_page=run.start,
+                    ),
+                )
+            )
+        return carried
+
+    def _stage3_dsv4_skipped_pages(
+        self, req_meta: Any, pool: _Stage3Dsv4Pool, carried: _Stage3Dsv4GroupPages
+    ) -> int:
         """Leading pages of `pool` the decode-local prefix hit already holds.
 
         Only prefix-cacheable groups keep hit pages; the sliding-window and
@@ -4727,15 +4772,17 @@ class TPURaidenConnectorWorker:
         group = self._stage3_dsv4_transfer_groups[pool.plan_position]
         if not skip_tokens or not group.prefix_cacheable:
             return 0
-        return skip_tokens // int(pool.page_tokens)
+        skipped = skip_tokens // int(pool.page_tokens) - carried.first_page
+        return min(max(skipped, 0), len(carried.pages))
 
-    def _stage3_dsv4_skip_bytes(self, req_meta: Any) -> list[int]:
+    def _stage3_dsv4_skip_bytes(self, req_meta: Any, num_tokens: int) -> list[int]:
         """Per-tag dst_skip_bytes of a DSv4 load, in receive-plan order."""
-        return [
-            self._stage3_dsv4_skipped_pages(req_meta, pool)
-            * int(pool.live_bytes_per_block)
-            for pool in self._stage3_dsv4_plan
-        ]
+        skip_bytes = []
+        for pool, group in self._stage3_dsv4_pool_pages(req_meta, num_tokens):
+            skipped = self._stage3_dsv4_skipped_pages(req_meta, pool, group)
+            if skipped < len(group.pages):
+                skip_bytes.append(skipped * int(pool.live_bytes_per_block))
+        return skip_bytes
 
     def _stage3_dsv4_group_blocks(
         self, req_meta: Any, num_tokens: int
@@ -4868,13 +4915,9 @@ class TPURaidenConnectorWorker:
         def md5(chunk: bytes) -> str:
             return hashlib.md5(chunk).hexdigest()[:12]
 
-        group_blocks = self._stage3_dsv4_group_blocks(req_meta, num_tokens)
         by_pool: dict[str, Any] = {}
         pools_by_tag = {str(pool.tag): pool for pool in self._raiden_manifest.pools}
-        for plan_pool in self._stage3_dsv4_plan:
-            group = group_blocks[plan_pool.plan_position]
-            if not group.pages:
-                continue
+        for plan_pool, group in self._stage3_dsv4_pool_pages(req_meta, num_tokens):
             registration = lower_dsv4_row_spans(
                 tag=plan_pool.tag,
                 num_tokens=group.num_tokens,
@@ -4980,8 +5023,7 @@ class TPURaidenConnectorWorker:
                     ),
                 )
             pool_spans = []
-            for pool in self._stage3_dsv4_plan:
-                group = group_blocks[pool.plan_position]
+            for pool, group in self._stage3_dsv4_pool_pages(req_meta, num_tokens):
                 pool_spans.append(
                     lower_dsv4_row_spans(
                         tag=pool.tag,
@@ -5923,7 +5965,9 @@ class TPURaidenConnectorWorker:
             fa_skip_bytes = 0
             clip_kwargs: dict[str, Any] = {}
             if skip_tokens > 0 and _use_raiden_dsv4_admission():
-                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(req_meta)
+                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(
+                    req_meta, pending.num_tokens
+                )
             elif skip_tokens > 0:
                 token_bytes = self._stage3_fa_token_bytes(
                     int(self.vllm_config.cache_config.block_size)
@@ -6451,7 +6495,9 @@ class TPURaidenConnectorWorker:
             fa_skip_bytes = 0
             clip_kwargs: dict[str, Any] = {}
             if skip_tokens > 0 and _use_raiden_dsv4_admission():
-                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(req_meta)
+                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(
+                    req_meta, num_tokens
+                )
             elif skip_tokens > 0:
                 if _raiden_seq_on_lane_layout():
                     from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (  # noqa: E501

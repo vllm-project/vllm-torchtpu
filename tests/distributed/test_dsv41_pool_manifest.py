@@ -318,8 +318,8 @@ def test_dsv4_receive_plan_follows_the_pool_plan_order():
                                            slot=True),
     )
     worker._stage3_dsv4_plan = (
-        types.SimpleNamespace(tag="dsv4.swa.pair.g0", plan_position=0),
-        types.SimpleNamespace(tag="dsv4.state.csa.g1", plan_position=1),
+        types.SimpleNamespace(tag="dsv4.swa.pair.g0", plan_position=0, page_tokens=32),
+        types.SimpleNamespace(tag="dsv4.state.csa.g1", plan_position=1, page_tokens=8),
     )
     # 160 tokens, window 128: the first page (tokens 0..31) is behind the
     # window and already the null block.
@@ -385,7 +385,7 @@ def test_dsv4_prefix_hit_skips_only_the_cacheable_groups_hit_pages():
     assert counts == [4, 4, 4, 8, 1]
     assert blocks == ([41, 42, 43, 44] + [105, 106, 107, 108] * 2
                       + list(range(209, 217)) + [7])
-    assert worker._stage3_dsv4_skip_bytes(req_meta) == [0, 4000, 40, 4000, 0]
+    assert worker._stage3_dsv4_skip_bytes(req_meta, 1023) == [0, 4000, 40, 4000, 0]
 
 
 def test_dsv4_load_without_hit_is_unchanged():
@@ -397,7 +397,41 @@ def test_dsv4_load_without_hit_is_unchanged():
     )
     _, blocks, counts = worker._stage3_dsv4_receive_plan(req_meta, 1023, "r1")
     assert counts == [4, 8, 8, 16, 1]
-    assert worker._stage3_dsv4_skip_bytes(req_meta) == [0, 0, 0, 0, 0]
+    assert worker._stage3_dsv4_skip_bytes(req_meta, 1023) == [0, 0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("num_pages", [1, 3, 8, 9, 545])
+@pytest.mark.parametrize("hit_pages", [0, 1, 2])
+def test_sliced_slab_moves_each_page_once(num_pages, hit_pages):
+    """Producer runs and consumer runs of a sliced slab name the same pages:
+    the slices partition the prompt, and a local hit clips only its pages."""
+    if hit_pages >= num_pages:
+        pytest.skip("a hit never covers the whole prompt")
+    worker = _skip_worker()
+    base = worker._stage3_dsv4_plan[1]
+    worker._stage3_dsv4_plan = tuple(
+        types.SimpleNamespace(**{**vars(base), "tag": f"dsv4.slab.s0.p{i}.g1"})
+        for i in range(rpm.DSV41_SLAB_SLICES)
+    )
+    num_tokens = num_pages * 128 - 1
+    table = list(range(1000, 1000 + num_pages))
+    req_meta = types.SimpleNamespace(
+        skip_tokens=hit_pages * 128, group_block_ids=[[], table, [], []]
+    )
+    worker._stage3_dsv4_group_blocks = lambda *_: [
+        None, tpu_connector._Stage3Dsv4GroupPages(table, num_tokens)
+    ]
+    carried = worker._stage3_dsv4_pool_pages(req_meta, num_tokens)
+    assert [p for _, group in carried for p in group.pages] == table
+    assert sum(group.num_tokens for _, group in carried) == num_tokens
+
+    tags, blocks, counts = worker._stage3_dsv4_receive_plan(req_meta, num_tokens, "r")
+    skips = worker._stage3_dsv4_skip_bytes(req_meta, num_tokens)
+    assert blocks == table[hit_pages:]
+    sent = {pool.tag: len(group.pages) for pool, group in carried}
+    assert [sent[tag] for tag in tags] == [
+        count + skip // 1000 for count, skip in zip(counts, skips, strict=True)
+    ]
 
 
 def _skip_scheduler(replay=True, prefix_aware=True):
