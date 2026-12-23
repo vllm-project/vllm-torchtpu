@@ -123,6 +123,11 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
     TPU_EXPERT_PLACEMENT: str = ""
+    TPU_EPLB: bool = False
+    TPU_EPLB_EXTRA_SLOTS: int = 0
+    TPU_EPLB_FIRST_STEP: int = 200
+    TPU_EPLB_INTERVAL: int = 2000
+    TPU_EPLB_MIN_GAIN: float = 0.05
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -951,6 +956,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # experts and the router alike, so every MoE kernel serves it unchanged. A
     # local path or a gs:// URI. Empty: the checkpoint's contiguous blocks.
     "TPU_EXPERT_PLACEMENT": env_str("TPU_EXPERT_PLACEMENT", ""),
+    # Online expert load balancing for expert-parallel FP8 MoE layers
+    # (distributed/eplb.py): the server counts each expert's routed tokens and
+    # periodically moves experts between EP ranks to unload the busiest one.
+    "TPU_EPLB": env_bool("TPU_EPLB"),
+    # Physical expert slots per EP rank and MoE layer beyond experts / ranks,
+    # holding copies of busy experts. Each costs one expert's weights per
+    # layer, taken from the KV cache.
+    "TPU_EPLB_EXTRA_SLOTS": env_int("TPU_EPLB_EXTRA_SLOTS", 0),
+    # Engine steps of served traffic counted before the first rebalance, and
+    # between rebalances after it.
+    "TPU_EPLB_FIRST_STEP": env_int("TPU_EPLB_FIRST_STEP", 200),
+    "TPU_EPLB_INTERVAL": env_int("TPU_EPLB_INTERVAL", 2000),
+    # A layer moves only if its busiest rank's load falls by this fraction.
+    "TPU_EPLB_MIN_GAIN": env_float("TPU_EPLB_MIN_GAIN", 0.05),
     # How many copies of the FFN body fused EP MoE v2 emits, standing in for
     # kernel.HEIGHT_RUNGS. A tile runs the shortest of them that covers its
     # live rows, so one is the ladder off. Zero leaves the choice to the

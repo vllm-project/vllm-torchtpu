@@ -93,6 +93,7 @@ from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
+from vllm_torchtpu.distributed import eplb
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -1390,6 +1391,7 @@ class TPUModelRunner(GPUModelRunner):
         self.mesh = self._create_mesh_for_parallelism()
         self.batch_counter = 0
         self._megakernel: Any = None
+        self._eplb: eplb.Rebalancer | None = None
 
         # Hand-off between stages (pp_buffered); built in capture_model,
         # where every stage reaches the same point.
@@ -4717,6 +4719,8 @@ class TPUModelRunner(GPUModelRunner):
                 int(local_any_decode) * (dp_rank + 1),
                 int(local_any_decode) * (dp_size - dp_rank),
                 int(local_prompt_logprob_rows),
+                # The least busy rank's tokens, negated for the MAX reduction.
+                -int(local_num_tokens),
             ],
             dtype=torch.int64,
             device="cpu",
@@ -4724,6 +4728,8 @@ class TPUModelRunner(GPUModelRunner):
         torch.distributed.all_reduce(
             t, op=torch.distributed.ReduceOp.MAX, group=dp_group.cpu_group
         )
+        if self._eplb is not None:
+            self._eplb.on_step(min_tokens_across_dp=-int(t[7].item()))
         bucket = _get_padded_token_len(self.num_tokens_paddings, int(t[0].item()))
         # Spec-decode draft forwards size themselves off the step's DP-wide
         # max per-chunk request count (see DFlashProposer), riding this same
@@ -7251,6 +7257,7 @@ class TPUModelRunner(GPUModelRunner):
         # After the drafter: every placed MoE layer, the drafter's too, must
         # have had its router renumbered with its experts.
         expert_placement.check_routers_permuted()
+        self._eplb = eplb.create(self.model, self._dp_lockstep_enabled())
 
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:

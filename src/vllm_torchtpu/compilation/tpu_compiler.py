@@ -285,6 +285,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # load (layers/adapter/expert_placement.py); every program is the unplaced
     # model's, so a placed server reuses its compile cache.
     "TPU_EXPERT_PLACEMENT",
+    # When online expert balancing rebalances: host-side only (TPU_EPLB and
+    # TPU_EPLB_EXTRA_SLOTS change the programs and stay in the key).
+    "TPU_EPLB_FIRST_STEP",
+    "TPU_EPLB_INTERVAL",
+    "TPU_EPLB_MIN_GAIN",
     # Pooling: the static pooler is a separate backend="tpu" helper outside the
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
     "VLLM_TPU_STATIC_POOLER",

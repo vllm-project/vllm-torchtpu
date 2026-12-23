@@ -84,6 +84,7 @@ from vllm.model_executor.parameter import (
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed import eplb
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
@@ -1149,6 +1150,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
+        if eplb.enabled() and layer.moe_config.moe_parallel_config.use_ep:
+            # Replaces `_experts_start` when it adds slots.
+            eplb.prepare_layer(layer)
         is_fp4 = fp4_moe_requant.is_fp4(layer.w13_weight.dtype)
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = adaptive_moe.prebuild_adaptive_fused_moe(
@@ -1317,6 +1321,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 is_local_tensor=owns_collectives,
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
+
+        # Logical experts to the physical slots that hold them (TPU_EPLB).
+        topk_ids = eplb.route_to_slots(layer, topk_ids, topk_weights)
 
         # Step 2: EP global->local remap happens inside fused_moe_gmm via an
         # elementwise subtract from `experts_start` (scalar).
