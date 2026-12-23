@@ -206,7 +206,25 @@ class TestDeferFin:
         assert len(defer_fin.PENDING) == 2
 
         cond = SimpleNamespace()
+        # Before OPEN_AFTER_NS elapses, note_wait does not drain.
         defer_fin.note_wait(cond)
+        defer_fin.note_wait(cond)
+        assert freed == ["abort-1"]
+        assert len(defer_fin.PENDING) == 2
+
+        # note_read resets _WAIT_START so a subsequent note_wait starts fresh.
+        setattr(
+            cond,
+            defer_fin._WAIT_START,
+            time.monotonic_ns() - defer_fin.OPEN_AFTER_NS - 10_000,
+        )
+        defer_fin.note_read(cond)
+        assert getattr(cond, defer_fin._WAIT_START) == 0
+        defer_fin.note_wait(cond)
+        assert freed == ["abort-1"]
+        assert len(defer_fin.PENDING) == 2
+
+        # Once _WAIT_START exceeds OPEN_AFTER_NS, note_wait drains one entry.
         setattr(
             cond,
             defer_fin._WAIT_START,
