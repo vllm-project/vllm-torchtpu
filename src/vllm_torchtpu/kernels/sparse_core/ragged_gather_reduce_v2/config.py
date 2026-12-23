@@ -23,7 +23,7 @@ from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
 
 # ceil up to the nearest multiple of b.
-def _align_to(a, b):
+def align_to(a, b):
     return pl.cdiv(a, b) * b
 
 
@@ -115,7 +115,7 @@ class Config:
     @property
     def padded_input_size(self) -> int:
         align_val = self.num_row_partitions * self.out_word_group_size
-        return _align_to(self.input_size, align_val)
+        return align_to(self.input_size, align_val)
 
     @property
     def should_fallback(self) -> bool:
@@ -149,7 +149,7 @@ class Config:
     @property
     def row_partition_size_padded(self) -> int:
         # Pad each partition to a whole number of windows (fixed per-window DMA size).
-        return _align_to(self.row_partition_capacity, self.window_size)
+        return align_to(self.row_partition_capacity, self.window_size)
 
     @property
     def row_list_region_size(self) -> int:
@@ -314,12 +314,16 @@ class Config:
     def aligned_hidden_size(self) -> int:
         """Calculates the aligned hidden size."""
         num_lanes = self.tpu_info.num_lanes
-        return _align_to(self.hidden_size, num_lanes * self.num_column_partitions)
+        return align_to(self.hidden_size, num_lanes * self.num_column_partitions)
 
     @property
     def col_size(self) -> int:
         """Calculates the column size."""
         return self.aligned_hidden_size // self.num_column_partitions
+
+    @property
+    def max_col_chunk_size(self) -> int:
+        return _CostModelConstants.MAX_COL_CHUNK_SIZE
 
     @property
     def col_chunk_size(self) -> int:
@@ -338,7 +342,7 @@ class Config:
         max_safe_col = (target_bytes // bytes_per_col // num_lanes) * num_lanes
 
         # Larger chunk sizes cause larger pipeline bubbles, so cap it.
-        max_safe_col = min(max_safe_col, _CostModelConstants.MAX_COL_CHUNK_SIZE)
+        max_safe_col = min(max_safe_col, self.max_col_chunk_size)
 
         start_col = (min(self.col_size, max_safe_col) // num_lanes) * num_lanes
         for chunk in range(start_col, num_lanes - 1, -num_lanes):

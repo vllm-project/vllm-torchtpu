@@ -40,6 +40,45 @@ def _fallback_implementation(
     return out
 
 
+def _split_runs(unit_cost: jax.Array, cfg: config.Config) -> jax.Array:
+    """Splits units (word rows or tile groups) into one run per row partition.
+
+    The kernel's time is its most loaded partition's, so the runs have
+    near-equal SparseCore cost instead of equal lengths, whose cost follows the
+    routing.
+
+    Returns:
+      Per row partition, [first | end] unit of its run, each half padded to the
+      SIMD lanes.
+    """
+    num_parts = cfg.num_row_partitions
+    cost_through = jnp.cumsum(unit_cost)
+    targets = (
+        jnp.arange(1, num_parts, dtype=jnp.int32) * cost_through[-1]
+    ) // num_parts
+    # A run ends after the units whose cost so far is within its target.
+    run_ends = jnp.sum(cost_through[None, :] <= targets[:, None], axis=-1)
+    pad = (0, cfg.sc_info.num_lanes - num_parts)
+    num_units = jnp.full((1,), unit_cost.size)
+    return jnp.concatenate(
+        [
+            jnp.pad(jnp.concatenate([jnp.zeros((1,), jnp.int32), run_ends]), pad),
+            jnp.pad(jnp.concatenate([run_ends, num_units]), pad),
+        ]
+    ).astype(jnp.int32)
+
+
+def _masked_indices(
+    indices: jax.Array, valid_rows_mask: jax.Array, cfg: config.Config
+) -> jax.Array:
+    """The gather indices padded to the padded input size, -1 for invalid rows."""
+    indices = jnp.pad(
+        indices.astype(jnp.int32),
+        (0, cfg.padded_input_size - indices.size),
+    )
+    return jnp.where(valid_rows_mask, indices, -1)
+
+
 def _preprocess_scalar_data(
     indices: jax.Array,
     valid_rows_mask: jax.Array,
@@ -47,10 +86,9 @@ def _preprocess_scalar_data(
 ) -> memory_ref.IndexRef:
     """Splits the output word rows into one run per row partition.
 
-    The kernel's time is its most loaded partition's, so the runs have
-    near-equal SparseCore cost (``config.WordCost``: valid rows to reduce,
-    empty word rows to zero) instead of equal lengths, whose cost follows the
-    routing. Each partition compacts its run's valid rows itself.
+    The runs have near-equal SparseCore cost (``config.WordCost``: valid rows
+    to reduce, empty word rows to zero). Each partition compacts its run's
+    valid rows itself.
 
     Args:
       indices: Indices for gather.
@@ -61,36 +99,18 @@ def _preprocess_scalar_data(
       The kernel's index refs: the runs' word-row bounds, the gather indices
       with invalid rows marked -1, and the empty word rows' indices (others -1).
     """
-    num_simd_lanes = cfg.sc_info.num_lanes
-    num_parts = cfg.num_row_partitions
-
     word_rows = jnp.sum(
         valid_rows_mask.reshape(cfg.num_words, cfg.out_word_group_size),
         axis=-1,
         dtype=jnp.int32,
     )
-    word_cost = jnp.where(
-        word_rows > 0, word_rows * config.WordCost.ROW, config.WordCost.EMPTY
+    word_partitions = _split_runs(
+        jnp.where(
+            word_rows > 0, word_rows * config.WordCost.ROW, config.WordCost.EMPTY
+        ),
+        cfg,
     )
-    cost_through = jnp.cumsum(word_cost)
-    targets = (
-        jnp.arange(1, num_parts, dtype=jnp.int32) * cost_through[-1]
-    ) // num_parts
-    # A run ends after the word rows whose cost so far is within its target.
-    run_ends = jnp.sum(cost_through[None, :] <= targets[:, None], axis=-1)
-    pad = (0, num_simd_lanes - num_parts)
-    word_partitions = jnp.concatenate(
-        [
-            jnp.pad(jnp.concatenate([jnp.zeros((1,), jnp.int32), run_ends]), pad),
-            jnp.pad(jnp.concatenate([run_ends, jnp.full((1,), cfg.num_words)]), pad),
-        ]
-    ).astype(jnp.int32)
-
-    indices = jnp.pad(
-        indices.astype(jnp.int32),
-        (0, cfg.padded_input_size - indices.size),
-    )
-    masked_indices = jnp.where(valid_rows_mask, indices, -1)
+    masked_indices = _masked_indices(indices, valid_rows_mask, cfg)
     empty_words = jnp.where(
         word_rows == 0, jnp.arange(cfg.num_words, dtype=jnp.int32), -1
     )
