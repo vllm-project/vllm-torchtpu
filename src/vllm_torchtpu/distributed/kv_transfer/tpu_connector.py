@@ -55,10 +55,7 @@ from vllm.distributed.parallel_state import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    MambaSpec,
-    get_kv_cache_spec_sliding_window,
     get_mamba_prefill_checkpoint_position,
-    iter_layer_specs,
 )
 from vllm.v1.request import RequestStatus
 
@@ -73,6 +70,14 @@ if TYPE_CHECKING:
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu import rope_in_graph_flag
+from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheGroupEntry,
+    get_mamba_num_speculative_blocks,
+    get_sliding_window,
+    group_block_size,
+    group_leaf_entries,
+    is_mamba_entry,
+)
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     ReqId,
@@ -293,6 +298,15 @@ def _stage3_recycled_transfer_pages(
     )
 
 
+def _stage3_group_window_tokens(group: KVCacheGroupEntry) -> int | None:
+    """The sliding window of a cache group, or None if it is full attention."""
+    windows = {get_sliding_window(entry) for entry in group_leaf_entries(group)}
+    if len(windows) != 1:
+        return None
+    window = next(iter(windows))
+    return int(window) if window else None
+
+
 def _stage3_transfer_groups(
     kv_cache_groups: Sequence[Any],
     *,
@@ -316,14 +330,11 @@ def _stage3_transfer_groups(
     groups = tuple(
         _Stage3TransferGroup(
             cache_group_index=index,
-            page_tokens=int(group.kv_cache_spec.block_size),
-            window_tokens=get_kv_cache_spec_sliding_window(group.kv_cache_spec),
+            page_tokens=group_block_size(group),
+            window_tokens=_stage3_group_window_tokens(group),
         )
         for index, group in enumerate(kv_cache_groups)
-        if not any(
-            isinstance(spec, MambaSpec)
-            for spec in iter_layer_specs(group.kv_cache_spec)
-        )
+        if not any(is_mamba_entry(entry) for entry in group_leaf_entries(group))
     )
     if not groups:
         raise ValueError(
@@ -732,9 +743,9 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         speculative_depths: set[int] = set()
         for index, group in enumerate(kv_cache_config.kv_cache_groups):
             depths = {
-                spec.num_speculative_blocks
-                for spec in iter_layer_specs(group.kv_cache_spec)
-                if isinstance(spec, MambaSpec)
+                get_mamba_num_speculative_blocks(entry)
+                for entry in group_leaf_entries(group)
+                if is_mamba_entry(entry)
             }
             if depths:
                 self._stage3_mamba_group_indices.append(index)
@@ -2321,10 +2332,7 @@ class TPURaidenConnectorWorker:
         group_ordinals: dict[str, int] = {}
         ordinal = 0
         for group in kv_cache_groups:
-            if not any(
-                isinstance(spec, MambaSpec)
-                for spec in iter_layer_specs(group.kv_cache_spec)
-            ):
+            if not any(is_mamba_entry(entry) for entry in group_leaf_entries(group)):
                 continue
             for layer_name in group.layer_names:
                 group_ordinals[layer_name] = ordinal
@@ -2824,9 +2832,7 @@ class TPURaidenConnectorWorker:
                 _Stage3Dsv4Pool(
                     tag=tag,
                     plan_position=position,
-                    page_tokens=int(
-                        kv_cache_groups[group_index].kv_cache_spec.block_size
-                    ),
+                    page_tokens=group_block_size(kv_cache_groups[group_index]),
                     live_bytes_per_block=int(geometry[tag]["live_bytes_per_block"]),
                     row_bytes=int(region.unit_bytes),
                 )

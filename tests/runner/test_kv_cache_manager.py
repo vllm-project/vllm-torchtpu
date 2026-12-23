@@ -2440,8 +2440,10 @@ class TestKVCacheManager:
             dtype=torch.bfloat16,
             page_size_padded=16384,
         )
-        composite_spec = MagicMock()
-        composite_spec.kv_cache_specs = {"attn.0": layer_spec}
+        composite_spec = UniformTypeKVCacheSpecs(
+            block_size=16,
+            kv_cache_specs={"attn.0": layer_spec},
+        )
 
         kv_cache_groups = [
             KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=composite_spec),
@@ -3865,6 +3867,66 @@ def test_owned_cache_shape_rejects_the_unified_pool():
     )
     with pytest.raises(ValueError, match="unified KV block pool"):
         manager._checked_owned_shape("layer.0.index_cache", spec, (1, 16, 128))
+
+
+def test_pad_native_attention_regions_budgets_every_leaf_in_mixed_group():
+    """When one group holds two attention geometries, `_pad_native_attention_regions`
+    must budget every leaf's native page rather than only the first leaf."""
+    mla = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    draft_fa = FullAttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
+    swa = SlidingWindowSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+    )
+    specs = {
+        "layer.0.mla": mla,
+        "layer.1.draft": draft_fa,
+        "layer.2.swa": swa,
+    }
+    kv_groups = [
+        KVCacheGroupSpec(
+            layer_names=["layer.0.mla", "layer.1.draft"],
+            kv_cache_spec=UniformTypeKVCacheSpecs(
+                block_size=16,
+                kv_cache_specs={"layer.0.mla": mla, "layer.1.draft": draft_fa},
+            ),
+        ),
+        KVCacheGroupSpec(layer_names=["layer.2.swa"], kv_cache_spec=swa),
+    ]
+    manager = object.__new__(KVCacheManager)
+    manager.runner = SimpleNamespace(vllm_config=None)
+    with (
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.can_share_attention_cache",
+            return_value=False,
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_kv_cache_groups",
+            return_value=kv_groups,
+        ),
+    ):
+        out = manager._pad_native_attention_regions(specs, PallasAttentionBackend, {})
+
+    def _page_bytes(spec):
+        backend = (
+            PallasMLAttentionBackend
+            if isinstance(spec, MLAAttentionSpec)
+            else PallasAttentionBackend
+        )
+        shape = backend.get_kv_cache_shape(
+            1, spec.block_size, spec.num_kv_heads, spec.head_size, spec.dtype
+        )
+        return math.prod(shape) * spec.dtype.itemsize
+
+    expected = _page_bytes(mla) + _page_bytes(draft_fa) + _page_bytes(swa)
+    assert {spec.page_size_padded for spec in out.values()} == {expected}
 
 
 @pytest.mark.parametrize(
