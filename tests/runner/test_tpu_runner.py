@@ -5011,6 +5011,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         return torch.zeros((2, 2), dtype=torch.int32)
 
     spec_runner = SimpleNamespace(
+        vllm_config=None,
         spec_gather_bonus_and_target_logits=lambda logits, b_idx, t_idx: (
             bf16_logits,
             bf16_logits,

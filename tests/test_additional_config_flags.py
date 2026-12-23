@@ -27,6 +27,7 @@ from vllm_torchtpu.additional_config_flags import (
     MOE_REMOTE_SCATTER_KEY,
     NEWREQ_BLKARR_KEY,
     ROUTING_MOE_GMM_VMEM_FRACTION_KEY,
+    VERIFY_FUSED_KEY,
     additional_config_bool,
     routing_moe_gmm_vmem_fraction,
 )
@@ -40,6 +41,7 @@ BOOL_KEYS = [
     ATTN_BATCHED_RPA_KEY,
     EMIT_PLACEMENT_KEY,
     NEWREQ_BLKARR_KEY,
+    VERIFY_FUSED_KEY,
 ]
 
 

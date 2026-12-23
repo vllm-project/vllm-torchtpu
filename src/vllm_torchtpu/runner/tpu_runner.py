@@ -6304,12 +6304,12 @@ class TPUModelRunner(GPUModelRunner):
                     max_draft_tokens,
                 )
         elif (
-            additional_config_bool(self.vllm_config, VERIFY_FUSED_KEY)
+            logits.device.type == "tpu"
             and not all_greedy
             and grammar_output is None
             and not processors
             and sampling_drafter(self.drafter) is None
-            and logits.device.type == "tpu"
+            and additional_config_bool(self.vllm_config, VERIFY_FUSED_KEY)
         ):
             return self._sample_spec_verify_fused(verify_chunk)
         else:
@@ -9014,6 +9014,9 @@ class TPUModelRunner(GPUModelRunner):
             token_inputs: tuple[torch.Tensor, ...] = ()
             warm_q: torch.Tensor | None = None
             drafter = sampling_drafter(self.drafter)
+            warm_verify_fused = drafter is None and additional_config_bool(
+                self.vllm_config, VERIFY_FUSED_KEY
+            )
             for num_tokens, num_reqs in pairs:
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
                     warm_q = None
@@ -9112,10 +9115,7 @@ class TPUModelRunner(GPUModelRunner):
                         draft_probs=draft_probs,
                     )
                     synchronize_tensors(out)
-                if (
-                    additional_config_bool(self.vllm_config, VERIFY_FUSED_KEY)
-                    and drafter is None
-                ):
+                if warm_verify_fused:
                     self._precompile_verify_fused(num_tokens, num_reqs)
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
