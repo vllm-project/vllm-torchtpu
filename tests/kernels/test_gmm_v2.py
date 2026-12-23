@@ -19,7 +19,6 @@ test runner.
 """
 
 import collections
-import dataclasses
 from types import SimpleNamespace
 
 import jax
@@ -455,11 +454,16 @@ def test_gmm_v2_fused_down_matches_two_calls(with_scale):
 
 
 @pytest.mark.tpu_test
-def test_gmm_v2_cast_rhs_matches_the_fp8_contraction():
+@pytest.mark.parametrize(
+    ("tile_m", "bucket_base", "min_bucket_m"),
+    [(256, 32, 128), (384, 64, 0)],
+    ids=["cast_ladder", "dense_fp8_ladder"],
+)
+def test_gmm_v2_cast_rhs_matches_the_fp8_contraction(tile_m, bucket_base, min_bucket_m):
     """A dense batch of fp8 weights with one scale per output channel, its
-    tile cast to bf16 in VMEM (cast_rhs, as calculate_tiling picks for it),
-    gives the bits of the same tiling contracting the fp8 weights: groups that
-    end inside a bucket and rows past the groups."""
+    tile cast to bf16 in VMEM (cast_rhs) in the dequantized weights' ladder,
+    gives the bits of the fp8 contraction in either ladder calculate_tiling
+    picks for it: groups that end inside a bucket and rows past the groups."""
     _require_tpu()
     num_groups, size_k, size_n = 4, 512, 512
     sizes = jnp.array([300, 77, 0, 500], dtype=jnp.int32)
@@ -469,18 +473,24 @@ def test_gmm_v2_cast_rhs_matches_the_fp8_contraction():
     rhs = jax.random.normal(k2, (num_groups, size_k, size_n)).astype(jnp.float8_e4m3fn)
     scale = jnp.exp2(jax.random.randint(k3, (num_groups, 1, 1, size_n), -8, -5))
     scale = scale.astype(jnp.float32)
-    tiles = TileSizes(
-        tile_m=256, tile_k=size_k, tile_n=size_n, bucket_base=32, min_bucket_m=128
+    cast_tiles = TileSizes(
+        tile_m=256,
+        tile_k=size_k,
+        tile_n=size_n,
+        bucket_base=32,
+        min_bucket_m=128,
+        cast_rhs=True,
+    )
+    fp8_tiles = TileSizes(
+        tile_m=tile_m,
+        tile_k=size_k,
+        tile_n=size_n,
+        bucket_base=bucket_base,
+        min_bucket_m=min_bucket_m,
     )
     common = dict(rhs_scale=scale, maybe_quantize_lhs=False, zero_initialize=False)
-    cast = gmm_v2(
-        lhs,
-        rhs,
-        sizes,
-        tile_info=dataclasses.replace(tiles, cast_rhs=True),
-        **common,
-    )
-    fp8 = gmm_v2(lhs, rhs, sizes, tile_info=tiles, **common)
+    cast = gmm_v2(lhs, rhs, sizes, tile_info=cast_tiles, **common)
+    fp8 = gmm_v2(lhs, rhs, sizes, tile_info=fp8_tiles, **common)
     rows = int(sizes.sum())
     np.testing.assert_array_equal(
         np.asarray(cast[:rows].astype(jnp.float32)),

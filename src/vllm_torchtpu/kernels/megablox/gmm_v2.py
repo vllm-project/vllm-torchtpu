@@ -153,6 +153,9 @@ RHS_BUFFER_COUNT = 3
 # double-buffered: a step's fetch is twice as long as its matmuls (the GMMs are
 # bound on the weight stream), so a third buffer only takes VMEM.
 FUSED_RHS_BUFFER_COUNT = 2
+# Largest tile_m of a GMM with a fused down GMM: gmm_v2 reserves the down
+# output tiles' VMEM for it before tiling.
+FUSED_MAX_TILE_M = 256
 
 
 # Rows per lhs group below which a GMM of weights dequantized before the matmul,
@@ -1272,7 +1275,8 @@ def calculate_tiling(
         )
 
     # TODO: max number of bucket was chosen empirically (the dequantizing
-    # ladder below compiles 5 buckets of 32 rows over the same tile_m).
+    # ladder below compiles 5 buckets of 32 rows over the same tile_m; the
+    # dense fp8 tiling, DENSE_FP8_TILE_ROWS, its own 6).
     # Revisit the value to be based on number of instruction memory size.
     # Partial-M buckets are only correct with a single K step (see
     # run_matmul_step), so a split K keeps one bucket.
@@ -1581,12 +1585,14 @@ def _with_down(
     if (
         tiles.tile_k != dims.size_k
         or tiles.tile_n != cfgs.out_size_n
+        or tiles.tile_m > FUSED_MAX_TILE_M
         or cfgs.lhs_cfgs.should_quantize
         or cfgs.rhs_cfgs.has_bias
     ):
         raise NotImplementedError(
-            f"A fused down GMM needs the first GMM in one K and one N tile with "
-            f"a bf16 lhs and no bias; got {tiles}, lhs quantized: "
+            f"A fused down GMM needs the first GMM in one K and one N tile of at "
+            f"most {FUSED_MAX_TILE_M} rows with a bf16 lhs and no bias; got "
+            f"{tiles}, lhs quantized: "
             f"{cfgs.lhs_cfgs.should_quantize}, bias: {cfgs.rhs_cfgs.has_bias}"
         )
     down_cfgs = InputConfigs(
@@ -1727,7 +1733,7 @@ def gmm_v2(
                 down_rhs.size // down_rhs.shape[0] * down_rhs.dtype.itemsize
                 + down_scale_bytes
             )
-            + 2 * min(size_m, 256) * down_rhs.shape[-1] * down_out.itemsize
+            + 2 * min(size_m, FUSED_MAX_TILE_M) * down_rhs.shape[-1] * down_out.itemsize
         )
 
     cfgs = make_gmm_configs(
