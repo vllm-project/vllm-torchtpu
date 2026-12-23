@@ -120,10 +120,7 @@ def _load_runner_rules_from_schema(
 ) = _load_runner_rules_from_schema(_DEFAULT_LOAD_SCHEMA_PATH)
 ACCURACY_RUNNERS = KIND_TO_RUNNERS["accuracy"]
 PERF_RUNNERS = KIND_TO_RUNNERS["perf"]
-SUPPORTED_FLOW_RUNNERS = frozenset(
-    {"lm_eval", "evalscope", "json_schema", "bench_serve"}
-)
-KNOWN_SUITE_RUNNERS: dict[str, str] = {
+SUPPORTED_FLOW_SUITES: dict[str, str] = {
     "mmlu_llama": "lm_eval",
     "mmlu_pro": "lm_eval",
     "gsm8k": "lm_eval",
@@ -132,6 +129,10 @@ KNOWN_SUITE_RUNNERS: dict[str, str] = {
     "mmmu_pro": "evalscope",
     "json_schema": "json_schema",
     "bench_serve": "bench_serve",
+}
+SUPPORTED_FLOW_RUNNERS = frozenset(SUPPORTED_FLOW_SUITES.values())
+KNOWN_SUITE_RUNNERS: dict[str, str] = {
+    **SUPPORTED_FLOW_SUITES,
     "agentx": "agentx",
 }
 VALID_GATES = frozenset({"required", "advisory", "off"})
@@ -518,6 +519,48 @@ def validate_check_tolerance(
         )
 
 
+def validate_active_flow_check(
+    load_spec: LoadSpec, check: EvalCheckSpec, *, label: str
+) -> None:
+    """Reject active checks that `run_eval_flow.sh --eval` cannot execute."""
+    if check.gate == "off":
+        return
+    if load_spec.runner not in SUPPORTED_FLOW_RUNNERS:
+        raise ValueError(
+            f"{label}: check {check.load!r} uses runner "
+            f"{load_spec.runner!r}, which run_eval_flow.sh --eval does not "
+            "execute yet"
+        )
+    if SUPPORTED_FLOW_SUITES.get(load_spec.suite) != load_spec.runner:
+        raise ValueError(
+            f"{label}: check {check.load!r} uses suite {load_spec.suite!r}, "
+            "which run_eval_flow.sh --eval does not support "
+            f"(supported suites: {', '.join(sorted(SUPPORTED_FLOW_SUITES))})"
+        )
+
+
+def validate_load_files(load_spec: LoadSpec, contract: ContractPaths) -> None:
+    """Validate repo-relative file references inside load params."""
+    if load_spec.runner != "json_schema":
+        return
+    task_config = load_spec.params.get("task_config")
+    if task_config is None:
+        return
+    resolved = _safe_rel_path(
+        contract.repo_root,
+        str(task_config),
+        label=f"{load_spec.path}: params.task_config",
+    )
+    if not resolved.is_file():
+        raise ValueError(
+            f"{load_spec.path}: params.task_config not found: {task_config!r}"
+        )
+
+
+class StaleGoldenParamsError(ValueError):
+    """Raised when a golden's `_meta.params` no longer matches its load."""
+
+
 def _validate_eval_builtin(data: dict[str, Any], path: Path) -> None:
     allowed = {"schema_version", "id", "engine", "accelerator", "description", "checks"}
     unknown = sorted(set(data) - allowed)
@@ -791,15 +834,11 @@ def resolve_eval_manifest(
             schemas_dir=contract.schemas_dir,
             require_jsonschema=require_jsonschema,
         )
+        validate_load_files(load_spec, contract)
         validate_check_tolerance(load_spec, check, label=str(manifest_path))
         if check.gate == "off":
             continue
-        if load_spec.runner not in SUPPORTED_FLOW_RUNNERS:
-            raise ValueError(
-                f"{manifest_path}: check {check.load!r} uses runner "
-                f"{load_spec.runner!r}, which run_eval_flow.sh --eval does not "
-                "execute yet"
-            )
+        validate_active_flow_check(load_spec, check, label=str(manifest_path))
         if load_spec.suite in load_params:
             raise ValueError(
                 f"{manifest_path}: multiple active checks target suite "
@@ -868,38 +907,34 @@ def resolve_golden_path(
     return golden_path
 
 
-def _validate_golden_meta(
-    golden_path: Path, manifest: EvalManifest, load_spec: LoadSpec
+def validate_golden_meta(
+    data: dict[str, Any],
+    *,
+    label: str,
+    manifest: EvalManifest,
+    load_spec: LoadSpec,
 ) -> None:
-    data = baseline_policy.load_json_object(golden_path, label="golden")
-    if not baseline_policy.gated_entries(data):
-        raise ValueError(f"{golden_path}: golden baseline has no gated entries")
+    """Validate a golden JSON object's `_meta` block against manifest and load."""
     meta = data.get("_meta")
     if meta is None and load_spec.runner == "json_schema":
         return  # One fixed pass rule, shared by every engine.
     if not isinstance(meta, dict):
-        raise ValueError(f"{golden_path}: _meta must be a JSON object")
+        raise ValueError(f"{label}: _meta must be a JSON object")
     if meta.get("schema_version") != 1:
-        raise ValueError(f"{golden_path}: _meta.schema_version must be 1")
+        raise ValueError(f"{label}: _meta.schema_version must be 1")
     if meta.get("engine") != manifest.engine:
         raise ValueError(
-            f"{golden_path}: _meta.engine={meta.get('engine')!r} does not match "
+            f"{label}: _meta.engine={meta.get('engine')!r} does not match "
             f"manifest engine {manifest.engine!r}"
         )
     if meta.get("load") != load_spec.load_id:
         raise ValueError(
-            f"{golden_path}: _meta.load={meta.get('load')!r} does not match "
+            f"{label}: _meta.load={meta.get('load')!r} does not match "
             f"manifest check load {load_spec.load_id!r}"
-        )
-    if meta.get("params") != load_spec.params:
-        raise ValueError(
-            f"{golden_path}: _meta.params={meta.get('params')!r} does not match "
-            f"params {load_spec.params!r} of {load_spec.path}; calibrate the golden "
-            "again after a load changes"
         )
     runs = meta.get("runs", 1)
     if type(runs) is not int or runs < 1:
-        raise ValueError(f"{golden_path}: _meta.runs must be a positive integer")
+        raise ValueError(f"{label}: _meta.runs must be a positive integer")
     # Accuracy does not depend on the chip, so evaluations on different chips
     # may share one accuracy golden.
     if (
@@ -908,9 +943,26 @@ def _validate_golden_meta(
         and meta.get("accelerator") != manifest.accelerator
     ):
         raise ValueError(
-            f"{golden_path}: _meta.accelerator={meta.get('accelerator')!r} "
+            f"{label}: _meta.accelerator={meta.get('accelerator')!r} "
             f"does not match manifest accelerator {manifest.accelerator!r}"
         )
+    if not baseline_policy._json_equal(meta.get("params"), load_spec.params):
+        raise StaleGoldenParamsError(
+            f"{label}: _meta.params={meta.get('params')!r} does not match "
+            f"params {load_spec.params!r} of {load_spec.path}; calibrate the golden "
+            "again after a load changes"
+        )
+
+
+def _validate_golden_meta(
+    golden_path: Path, manifest: EvalManifest, load_spec: LoadSpec
+) -> None:
+    data = baseline_policy.load_json_object(golden_path, label="golden")
+    if not baseline_policy.gated_entries(data):
+        raise ValueError(f"{golden_path}: golden baseline has no gated entries")
+    validate_golden_meta(
+        data, label=str(golden_path), manifest=manifest, load_spec=load_spec
+    )
 
 
 def validate_repo(
@@ -932,6 +984,7 @@ def validate_repo(
                     schemas_dir=contract.schemas_dir,
                     require_jsonschema=require_jsonschema,
                 )
+                validate_load_files(spec, contract)
                 loads[spec.load_id] = spec
             except ValueError as exc:
                 errors.append(str(exc))
@@ -973,6 +1026,9 @@ def validate_repo(
                 else:
                     try:
                         validate_check_tolerance(
+                            loads[check.load], check, label=str(path)
+                        )
+                        validate_active_flow_check(
                             loads[check.load], check, label=str(path)
                         )
                     except ValueError as exc:
