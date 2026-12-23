@@ -952,17 +952,20 @@ def _check_recurrent_layer_supported(layer: Any) -> None:
     """Raises unless export can bind `layer`'s state and drive its forward.
 
     Export binds a recurrent layer's state as a conv/recurrent pair and hands
-    it the gated-delta-net style metadata, which only `GatedDeltaNetAttention`
-    layers read. Other recurrent layers (Mamba mixers, ShortConv) keep other
-    states and expect their own metadata type.
+    it the gated-delta-net style metadata, which `GatedDeltaNetAttention` and
+    `KdaAttention` (Kimi Delta Attention) layers read. Other recurrent layers
+    (Mamba mixers, ShortConv) keep other states and expect their own metadata
+    type.
     """
     from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 
-    if not isinstance(layer, GatedDeltaNetAttention):
+    from vllm_torchtpu.layers.adapter.kda_attention import KdaAttention
+
+    if not isinstance(layer, (GatedDeltaNetAttention, KdaAttention)):
         raise NotImplementedError(
             f"recurrent layer {type(layer).__name__} is not supported by export; "
-            "supported: GatedDeltaNetAttention (gated delta net linear attention, "
-            "e.g. Qwen3-Next)"
+            "supported: GatedDeltaNetAttention (e.g. Qwen3-Next, Qwen3.5), "
+            "KdaAttention (e.g. Kimi-K3)"
         )
 
 
@@ -972,14 +975,20 @@ def _recurrent_state_specs(
     """Device-local `[num_slots, ...]` specs of a recurrent layer's two states.
 
     `get_state_shape` gives one block's device-local shapes. The conv state is
-    split over the model axis along its channel dimension and the recurrent
-    state along its value heads, its first dimension.
+    split over the model axis along its channel dimension (always the last dim
+    for KDA's `(taps, 1, channels)` layout) and the recurrent state along its
+    value heads, its first dimension.
     """
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
+    from vllm_torchtpu.layers.adapter.kda_attention import KdaAttention
+
     conv_shape, recurrent_shape = layer.get_state_shape()
     conv_dtype, recurrent_dtype = layer.get_state_dtype()
-    conv_channel_dim = 0 if is_conv_state_dim_first() else len(conv_shape) - 1
+    if isinstance(layer, KdaAttention):
+        conv_channel_dim = len(conv_shape) - 1
+    else:
+        conv_channel_dim = 0 if is_conv_state_dim_first() else len(conv_shape) - 1
     specs = []
     for shape, dtype, split_dim in (
         (conv_shape, conv_dtype, conv_channel_dim),
@@ -1575,21 +1584,14 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
                 PallasAttentionBackendImpl,
                 PallasMLAttentionBackend,
                 PallasMLAttentionBackendImpl,
+                VllmTPUDeepseekV32IndexerBackend,
             )
         except Exception:
             return None
-        if any(
-            isinstance(getattr(layer, "impl", None), PallasMLAttentionBackendImpl)
-            and getattr(layer, "use_sparse", False)
-            for layer in attn_layers
-        ):
-            raise NotImplementedError(
-                "sparse MLA is not supported by export; supported: "
-                "dense MLA (e.g. DeepSeek-V2, DeepSeek-V3, Kimi-K2)"
-            )
         per_layer: list[list[api.ShapeDtypeStruct]] = []
         for layer in attn_layers:
             impl = getattr(layer, "impl", None)
+            backend = getattr(layer, "attn_backend", None)
             if isinstance(impl, PallasAttentionBackendImpl):
                 # An fp8 KV cache (`--kv-cache-dtype fp8`) stores quantized KV.
                 kv_dtype = getattr(
@@ -1598,7 +1600,6 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
                 # The shape the runner allocates: the layer's backend's, which
                 # for the batched RPA backend (`--attention-backend CUSTOM`)
                 # follows the configured KV cache layout.
-                backend = getattr(layer, "attn_backend", None)
                 if not (
                     isinstance(backend, type)
                     and issubclass(backend, PallasAttentionBackend)
@@ -1620,9 +1621,27 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
                         )
                     ]
                 )
-            elif isinstance(impl, PallasMLAttentionBackendImpl) and not getattr(
+            elif isinstance(impl, PallasMLAttentionBackendImpl) and getattr(
                 layer, "use_sparse", False
             ):
+                # Sparse MLA keeps separate replicated (nope, rope) KV caches.
+                kv_dtype = getattr(
+                    layer, "kv_cache_quantized_dtype", None
+                ) or tpu_lowering.torch_dtype(act_dtype_str)
+                sparse_specs = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+                    cfg.num_blocks, cfg.block_size, layer.head_size, kv_dtype
+                )
+                per_layer.append(
+                    [
+                        api.ShapeDtypeStruct(
+                            shape=tuple(int(d) for d in s.shape),
+                            dtype=tpu_lowering.dtype_name(s.torch_dtype),
+                            sharding=[None] * len(s.shape),
+                        )
+                        for s in sparse_specs
+                    ]
+                )
+            elif isinstance(impl, PallasMLAttentionBackendImpl):
                 # MLA keeps one latent KV head of `head_size` (kv_lora_rank +
                 # qk_rope_head_dim), packed the way the MLA kernel reads it and
                 # replicated on every TP rank.
@@ -1637,6 +1656,26 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
                         api.ShapeDtypeStruct(
                             shape=tuple(int(d) for d in kv_shape),
                             dtype=tpu_lowering.dtype_name(kv_dtype),
+                        )
+                    ]
+                )
+            elif (
+                isinstance(backend, type)
+                and issubclass(backend, VllmTPUDeepseekV32IndexerBackend)
+            ) or type(layer).__name__ == "DeepseekV32IndexerCache":
+                idx_head_size = int(
+                    getattr(layer, "head_size", None) or getattr(layer, "head_dim", 128)
+                )
+                with _current_vllm_config(getattr(self, "_vllm_config", None)):
+                    idx_shape = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape(
+                        cfg.num_blocks, cfg.block_size, 1, idx_head_size
+                    )
+                per_layer.append(
+                    [
+                        api.ShapeDtypeStruct(
+                            shape=tuple(int(d) for d in idx_shape),
+                            dtype="ui8",
+                            sharding=[None] * len(idx_shape),
                         )
                     ]
                 )
@@ -2404,7 +2443,11 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
                 it = iter(working_kvs)
                 layer_kvs = [[next(it) for _ in specs] for specs in per_layer]
                 for layer, bufs in zip(attn_layers, layer_kvs, strict=True):
-                    layer.kv_cache = bufs if _is_recurrent_layer(layer) else bufs[0]
+                    layer.kv_cache = (
+                        bufs
+                        if (_is_recurrent_layer(layer) or len(bufs) > 1)
+                        else bufs[0]
+                    )
             elif len(attn_layers) == len(working_kvs):
                 for layer, kv_buf in zip(attn_layers, working_kvs, strict=True):
                     layer.kv_cache = kv_buf
@@ -2471,10 +2514,10 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             elif layer_kvs is not None:
                 updated_kvs = [
                     buf
-                    for layer in attn_layers
+                    for layer, bufs in zip(attn_layers, layer_kvs, strict=True)
                     for buf in (
                         layer.kv_cache
-                        if _is_recurrent_layer(layer)
+                        if (_is_recurrent_layer(layer) or len(bufs) > 1)
                         else [
                             layer.kv_cache[0]
                             if isinstance(layer.kv_cache, list)

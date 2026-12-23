@@ -2602,10 +2602,17 @@ def test_layer_state_specs_take_the_kv_shape_of_the_layers_backend() -> None:
     )
 
 
-def test_layer_state_specs_reject_sparse_mla() -> None:
-    from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackendImpl
+def test_layer_state_specs_support_sparse_mla_and_indexer() -> None:
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasMLAttentionBackendImpl,
+        VllmTPUDeepseekV32IndexerBackend,
+    )
 
-    indexer_cache = SimpleNamespace(impl=None)
+    indexer_cache = SimpleNamespace(
+        impl=None,
+        attn_backend=VllmTPUDeepseekV32IndexerBackend,
+        head_size=128,
+    )
     sparse_mla = SimpleNamespace(
         impl=object.__new__(PallasMLAttentionBackendImpl),
         head_size=576,
@@ -2615,15 +2622,35 @@ def test_layer_state_specs_reject_sparse_mla() -> None:
     )
     exportable = SimpleNamespace(
         _export_config=SimpleNamespace(
-            dtype="bf16", num_blocks=16, block_size=1024, tensor_parallel_size=1
+            dtype="bf16", num_blocks=16, block_size=1024, tensor_parallel_size=8
         ),
         _attention_layers=lambda: [indexer_cache, sparse_mla],
     )
-    with pytest.raises(
-        NotImplementedError,
-        match="sparse MLA is not supported by export",
-    ):
-        universal_adapter.UniversalVllmExportableLLM._layer_state_specs(exportable)
+    per_layer = universal_adapter.UniversalVllmExportableLLM._layer_state_specs(
+        exportable
+    )
+    assert per_layer is not None
+    assert len(per_layer) == 2
+    assert len(per_layer[0]) == 1
+    assert per_layer[0][0].dtype == "ui8"
+    assert per_layer[0][0].shape[0] == 16
+    assert len(per_layer[1]) == 2  # (nope, rope)
+    assert all(s.shape[0] == 16 for s in per_layer[1])
+
+
+def test_recurrent_state_specs_support_kda_attention() -> None:
+    from vllm_torchtpu.layers.adapter.kda_attention import KdaAttention
+
+    kda_layer = object.__new__(KdaAttention)
+    kda_layer.get_state_shape = lambda: ((3, 1, 768), (4, 64, 64))  # type: ignore[method-assign]
+    kda_layer.get_state_dtype = lambda: (torch.float32, torch.float32)  # type: ignore[method-assign]
+    universal_adapter._check_recurrent_layer_supported(kda_layer)
+    specs = universal_adapter._recurrent_state_specs(kda_layer, num_slots=17, tp_size=4)
+    assert len(specs) == 2
+    assert specs[0].shape == (17, 3, 1, 768)
+    assert specs[0].sharding == [None, None, None, "model"]
+    assert specs[1].shape == (17, 4, 64, 64)
+    assert specs[1].sharding == [None, "model", None, None]
 
 
 @pytest.fixture
