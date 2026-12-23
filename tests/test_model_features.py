@@ -276,7 +276,7 @@ def _spy_entry(monkeypatch):
     )
 
     def apply(stage, **kwargs):
-        calls.append(("apply", stage))
+        calls.append(("apply", stage, kwargs))
         raise _Stop
 
     monkeypatch.setattr(patch_registry, "apply", apply)
@@ -295,7 +295,7 @@ def test_engine_core_configures_before_its_patches(monkeypatch):
     cfg.additional_config = {tpu_info.TPU_NUM_CHIPS_KEY: 4}
     with pytest.raises(_Stop):
         vllm_torchtpu._run_engine_core_with_tpu_patches(vllm_config=cfg)
-    assert calls == [("configure", cfg), ("apply", "engine_core")]
+    assert calls == [("configure", cfg), ("apply", "engine_core", {"vllm_config": cfg})]
     assert tpu_info.get_num_chips() == 4
 
 
@@ -311,5 +311,5 @@ def test_worker_configures_before_its_patches(monkeypatch):
     cfg.additional_config = {tpu_info.TPU_NUM_CHIPS_KEY: 4}
     with pytest.raises(_Stop):
         TPUWorker(cfg, local_rank=0, rank=0, distributed_init_method="")
-    assert calls == [("configure", cfg), ("apply", "worker_init")]
+    assert calls == [("configure", cfg), ("apply", "worker_init", {"vllm_config": cfg})]
     assert tpu_info.get_num_chips() == 4
