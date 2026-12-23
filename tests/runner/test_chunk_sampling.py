@@ -709,7 +709,6 @@ def test_greedy_verify_argmax_first_matches_dense_reference(
     )
     min_toks = _below_min_tokens(1) if use_min_tokens else None
     runner = _runner(all_greedy=True, spec_k=3, synthetic=synthetic)
-    runner._gather_spec_draft_probs = lambda *_args: None
 
     # Reference dense-prelude verify: mask min_tokens, gather target_logits, call
     # RejectionSampler with target_logits instead of target_argmax.

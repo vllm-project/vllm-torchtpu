@@ -151,7 +151,8 @@ class RejectionSampler:
           topk_candidates: Candidate vocab blocks for small top-k; 0 searches
             the full vocab. See `apply_top_k_top_p_candidates`.
           target_argmax: The target's greedy token per row, standing in for
-            target_logits on the greedy path (TPU_GREEDY_TOP_TOKENS).
+            target_logits on the greedy path (TPU_GREEDY_TOP_TOKENS or
+            spec_bonus_and_target_argmax).
           apply_topk_topp: False skips `apply_top_k_top_p` on the non-greedy
             path. The caller passes False only when no request sets top-k or
             top-p, where the two vocabulary searches are the identity. A
