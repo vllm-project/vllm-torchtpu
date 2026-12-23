@@ -1791,7 +1791,14 @@ def test_ring_prefill_with_a_partner_replica_sums_to_the_dense_moe(monkeypatch):
     groups, per_group, replicas = _RING_GROUPS, _RING_PER_GROUP, _RING_REPLICAS
     rng = np.random.default_rng(5)
     experts = groups * per_group
-    probs = rng.dirichlet(np.full(experts, 0.1))
+    # Group 0's last expert hot and group 1 busy on its own experts: the ring
+    # alone cannot level them, the pair 0 <-> 2 can (726 of the routes go to
+    # partner slots).
+    probs = np.ones(experts)
+    probs[2 * per_group : 3 * per_group] = 0.2
+    probs[per_group - 1] = 10.0
+    probs[per_group : per_group + 4] = 3.0
+    probs /= probs.sum()
     ids = np.stack(
         [rng.choice(experts, topk, replace=False, p=probs) for _ in range(tokens)]
     )
