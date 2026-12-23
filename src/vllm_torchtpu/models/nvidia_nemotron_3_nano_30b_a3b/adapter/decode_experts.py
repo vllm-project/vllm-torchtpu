@@ -127,19 +127,10 @@ def by_ep_rank(order: tuple[int, ...]) -> list[int]:
     return [order.index(r) for r in range(len(order))]
 
 
-def _exchange_op(mesh, order: tuple[int, ...]):
-    """torch op: x [n, e, ...] (block i destined for mesh index i) ->
-    [n * e, ...], block r (rows [r*e, (r+1)*e)) received from the rank holding
-    EP rank r's experts.
-
-    The result comes out at the shape the layer keeps: torch_tpu hands a
-    compiled program the buffer behind each argument, and a buffer of another
-    shape behind a view is re-materialized before every forward
-    (`vllm_torchtpu.utils.fresh_buffer`)."""
-    key = ("exchange", mesh, order)
-    op = _OPS.get(key)
-    if op is not None:
-        return op
+def exchange_fn(mesh, order: tuple[int, ...]):
+    """JAX function over the EP mesh: per mesh index, x [n, e, ...] (block i
+    destined for mesh index i) -> [n * e, ...], block r (rows [r*e, (r+1)*e))
+    received from the rank holding EP rank r's experts."""
     axis = mesh.axis_names[0]
     blocks = by_ep_rank(order)
 
@@ -151,13 +142,28 @@ def _exchange_op(mesh, order: tuple[int, ...]):
         body, mesh=mesh, in_specs=P(axis), out_specs=P(axis), check_vma=False
     )
 
-    # torch_tpu reads the operand types from these annotations.
+    # torch_tpu reads a jax_op's operand types from these annotations.
     def fn(x: jax.Array) -> jax.Array:
         return sharded(jax.device_put(x, NamedSharding(mesh, P(axis))))
 
+    return fn
+
+
+def _exchange_op(mesh, order: tuple[int, ...]):
+    """`exchange_fn` as a torch op.
+
+    The result comes out at the shape the layer keeps: torch_tpu hands a
+    compiled program the buffer behind each argument, and a buffer of another
+    shape behind a view is re-materialized before every forward
+    (`vllm_torchtpu.utils.fresh_buffer`)."""
+    key = ("exchange", mesh, order)
+    op = _OPS.get(key)
+    if op is not None:
+        return op
+    axis = mesh.axis_names[0]
     op = _OPS[key] = pallas.jax_op(
         f"pallas::nemotron_h_expert_exchange_{len(_OPS)}",
-        fn,
+        exchange_fn(mesh, order),
         mesh=mesh,
         input_partition_specs=(P(axis),),
         output_partition_specs=P(axis),

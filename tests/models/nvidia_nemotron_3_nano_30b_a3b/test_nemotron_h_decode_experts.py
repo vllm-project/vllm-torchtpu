@@ -249,6 +249,38 @@ def test_a_layer_without_the_copy_keeps_the_stock_forward(monkeypatch):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("order", [tuple(range(WORLD)), TPU7X_ORDER])
+def test_the_exchange_returns_each_rank_its_slices_at_the_kept_shape(order):
+    """The real all-to-all on an 8-device mesh: mesh index j ends with
+    [n * e, ...] whose block r is the slice j of EP rank r's experts."""
+    if len(jax.devices()) < WORLD:
+        pytest.skip(f"needs {WORLD} devices, has {len(jax.devices())}")
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:WORLD]), ("ep",))
+    e_local, rows, cols = 2, 8, 128
+    # sent[i][j]: what mesh index i (EP rank order[i]) sends to mesh index j.
+    sent = np.stack(
+        [
+            np.stack(
+                [
+                    np.full((e_local, rows, cols), 100 * order[i] + j, np.float32)
+                    + np.arange(e_local, dtype=np.float32)[:, None, None] / 10
+                    for j in range(WORLD)
+                ]
+            )
+            for i in range(WORLD)
+        ]
+    )
+    out = decode_experts.exchange_fn(mesh, order)(
+        jnp.asarray(sent.reshape(WORLD * WORLD, e_local, rows, cols))
+    )
+    assert out.shape == (WORLD * WORLD * e_local, rows, cols)
+    got = np.asarray(out).reshape(WORLD, WORLD * e_local, rows, cols)
+    for j in range(WORLD):
+        want = np.concatenate([sent[order.index(r), j] for r in range(WORLD)])
+        np.testing.assert_array_equal(got[j], want)
+
+
+@pytest.mark.tpu_test
 def test_the_op_builds(monkeypatch):
     """torch_tpu builds a jax_op only from fully annotated arguments."""
     monkeypatch.setattr(decode_experts, "_OPS", {})
