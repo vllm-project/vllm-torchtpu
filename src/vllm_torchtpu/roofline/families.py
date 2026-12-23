@@ -19,7 +19,10 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, cast
 
-from .constants import SLO_VERDICT_RULED_OUT
+from .constants import (
+    DEFAULT_TOP_K,
+    SLO_VERDICT_RULED_OUT,
+)
 from .modules import LayoutAxes, format_layout_label
 from .schema import (
     BoundFamilyEntry,
@@ -39,11 +42,13 @@ from .schema import (
     effective_slo_verdict,
     format_parallelism,
     pool_record_verdict,
+    tpot_slo_applies,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from .constants import SloVerdict
 _REF_AXIS_MAP: Final[dict[str, str]] = {
     "TP": "tp",
     "DP": "dp",
@@ -53,12 +58,18 @@ _REF_AXIS_MAP: Final[dict[str, str]] = {
     "DCP": "kv_split",
 }
 _EXPECTED_DISAGG_POOL_PARTS: Final[int] = 2
+_INSTANCE_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)[xX]\s+(.+)$")
+_TOPOLOGY_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(\d+(?:x\d+)+)\s+(.+)$", re.IGNORECASE
+)
 
 __all__ = [
     "attach_reference_report",
     "build_bound_families_by_concurrency",
+    "candidate_matches_layout",
     "ordered_candidates_by_concurrency",
     "parse_layout",
+    "parse_layout_specs",
     "reference_layout_report",
     "strict_rank",
 ]
@@ -222,6 +233,7 @@ def _summarize_bound_family(
     *,
     accept_len: float = 1.0,
     use_envelope: bool = False,
+    dc_cache: dict[int, dict[str, object]] | None = None,
 ) -> _BoundFamilySummary:
     """Aggregate one structural family into per-metric bound envelopes.
 
@@ -260,9 +272,9 @@ def _summarize_bound_family(
     )
     min_env_ttft = min(_point_ttft_floor_ms(point, use_envelope=True) for point in pool)
     active_tpot = min_env_tpot if use_envelope else min_bound_tpot
-    leaf_cache: dict[int, dict[str, object]] = {}
+    cache = dc_cache if dc_cache is not None else {}
     members: list[dict[str, object]] = [
-        dataclass_to_dict(point, cache=leaf_cache) for point in sorted_members
+        dataclass_to_dict(point, cache=cache) for point in sorted_members
     ]
     payload: BoundFamilyEntry = {
         "rank": 0,
@@ -296,6 +308,7 @@ def _summarize_pool_record_family(
     group: Sequence[PoolFloorRecord],
     *,
     scenario: TrafficScenario | None = None,
+    dc_cache: dict[int, dict[str, object]] | None = None,
 ) -> _BoundFamilySummary:
     """Aggregate one single-pool record family into role-specific bound metadata."""
     if scenario is not None:
@@ -375,8 +388,9 @@ def _summarize_pool_record_family(
     )
     min_bound_tpot = min_tpot if min_tpot is not None else float("inf")
     min_bound_ttft = min_ttft if min_ttft is not None else float("inf")
+    cache = dc_cache if dc_cache is not None else {}
     members: list[dict[str, object]] = [
-        dict(dataclass_to_dict(record)) for record in sorted_members
+        dataclass_to_dict(record, cache=cache) for record in sorted_members
     ]
     payload: BoundFamilyEntry = {
         "rank": 0,
@@ -420,16 +434,22 @@ def _rank_pool_role_families(
     records: Sequence[PoolFloorRecord],
     *,
     scenario: TrafficScenario | None = None,
+    dc_cache: dict[int, dict[str, object]] | None = None,
 ) -> list[BoundFamilyEntry]:
     """Group and rank single-role pool floor records by their active bound."""
     grouped: dict[tuple[object, ...], list[PoolFloorRecord]] = {}
     labels: dict[tuple[object, ...], tuple[str, ...]] = {}
     for record in records:
         key = (record.role, _pool_mesh_family(record.pool))
-        grouped.setdefault(key, []).append(record)
-        labels.setdefault(key, (record.role, _pool_family_label(record.pool)))
+        if key not in grouped:
+            grouped[key] = [record]
+            labels[key] = (record.role, _pool_family_label(record.pool))
+        else:
+            grouped[key].append(record)
     summaries = [
-        _summarize_pool_record_family(labels[key], group, scenario=scenario)
+        _summarize_pool_record_family(
+            labels[key], group, scenario=scenario, dc_cache=dc_cache
+        )
         for key, group in grouped.items()
     ]
     return _assign_family_ranks(summaries)
@@ -439,8 +459,10 @@ def _build_pool_families_by_concurrency(
     records: Sequence[PoolFloorRecord],
     *,
     scenario: TrafficScenario | None = None,
+    dc_cache: dict[int, dict[str, object]] | None = None,
 ) -> dict[str, list[BoundFamilyEntry]]:
     """Group per-pool floor records by (role, mesh_family), ranking roles separately."""
+    cache = dc_cache if dc_cache is not None else {}
     by_concurrency: dict[int, list[PoolFloorRecord]] = {}
     for record in records:
         by_concurrency.setdefault(record.concurrency, []).append(record)
@@ -450,10 +472,12 @@ def _build_pool_families_by_concurrency(
         decode_ranked = _rank_pool_role_families(
             [record for record in conc_records if record.role == "decode"],
             scenario=scenario,
+            dc_cache=cache,
         )
         prefill_ranked = _rank_pool_role_families(
             [record for record in conc_records if record.role == "prefill"],
             scenario=scenario,
+            dc_cache=cache,
         )
         result[str(concurrency)] = [*decode_ranked, *prefill_ranked]
     return result
@@ -461,13 +485,17 @@ def _build_pool_families_by_concurrency(
 
 def build_bound_families_by_concurrency(
     plan: ServingPlan,
+    dc_cache: dict[int, dict[str, object]] | None = None,
 ) -> dict[str, list[BoundFamilyEntry]]:
     """Group and rank layout families per pool by active lower bound per concurrency."""
+    cache = dc_cache if dc_cache is not None else {}
     if not plan.candidates:
         pool_records = (*plan.decode_pools, *plan.prefill_pools)
         if not pool_records:
             return {}
-        return _build_pool_families_by_concurrency(pool_records, scenario=plan.scenario)
+        return _build_pool_families_by_concurrency(
+            pool_records, scenario=plan.scenario, dc_cache=cache
+        )
     accept_len = max(1.0, plan.scenario.accept_len)
     by_concurrency: dict[int, list[ParetoPoint]] = {}
     for point in plan.candidates:
@@ -478,12 +506,19 @@ def build_bound_families_by_concurrency(
         labels: dict[tuple[object, ...], tuple[str, ...]] = {}
         for point in by_concurrency[concurrency]:
             key = _bound_family_key(point)
-            grouped.setdefault(key, []).append(point)
-            labels.setdefault(key, _bound_family_label(point))
+            if key not in grouped:
+                grouped[key] = [point]
+                labels[key] = _bound_family_label(point)
+            else:
+                grouped[key].append(point)
         use_env = plan.activation_model.prunes_on_envelope
         summaries = [
             _summarize_bound_family(
-                labels[key], group, accept_len=accept_len, use_envelope=use_env
+                labels[key],
+                group,
+                accept_len=accept_len,
+                use_envelope=use_env,
+                dc_cache=cache,
             )
             for key, group in grouped.items()
         ]
@@ -491,15 +526,44 @@ def build_bound_families_by_concurrency(
     return result
 
 
-def _parse_single_pool_layout(pool_text: str) -> dict[str, int]:
-    """Parse one pool layout string (e.g. 'TP8 x EP8') into an axis dictionary."""
-    stripped_pool_text = pool_text.strip()
-    if not stripped_pool_text:
+def _extract_pool_prefixes(pool_text: str) -> tuple[str, int | None, str | None]:
+    """Strip optional Nx instance and slice topology prefixes from one pool."""
+    remainder = pool_text.strip()
+    if not remainder:
         msg = f"empty layout string: {pool_text!r}"
         raise ValueError(msg)
-    raw_tokens = re.split(r"\s*[xX]\s*", stripped_pool_text)
+    instances: int | None = None
+    topology: str | None = None
+    inst_match = _INSTANCE_PREFIX_RE.match(remainder)
+    if inst_match is not None:
+        instances = int(inst_match.group(1))
+        if instances < 1:
+            msg = f"instance count must be at least 1: {pool_text!r}"
+            raise ValueError(msg)
+        remainder = inst_match.group(2).strip()
+    topo_match = _TOPOLOGY_PREFIX_RE.match(remainder)
+    if topo_match is not None:
+        topology = topo_match.group(1).lower()
+        remainder = topo_match.group(2).strip()
+    if instances is None:
+        inst_after = _INSTANCE_PREFIX_RE.match(remainder)
+        if inst_after is not None:
+            instances = int(inst_after.group(1))
+            if instances < 1:
+                msg = f"instance count must be at least 1: {pool_text!r}"
+                raise ValueError(msg)
+            remainder = inst_after.group(2).strip()
+    return remainder, instances, topology
+
+
+def _parse_single_pool_spec(pool_text: str) -> tuple[dict[str, int], str | None]:
+    """Parse one pool layout string into (axes, optional slice topology)."""
+    axes_text, instances, topology = _extract_pool_prefixes(pool_text)
+    raw_tokens = re.split(r"\s*[xX]\s*", axes_text)
     seen_axes: set[str] = set()
     axis_values: dict[str, int] = dict.fromkeys(_REF_AXIS_MAP.values(), 1)
+    if instances is not None:
+        axis_values["instances"] = instances
     for raw_token in raw_tokens:
         token = raw_token.strip()
         if not token:
@@ -522,7 +586,7 @@ def _parse_single_pool_layout(pool_text: str) -> dict[str, int]:
             msg = f"parallelism degree must be at least 1: {token!r}"
             raise ValueError(msg)
         axis_values[_REF_AXIS_MAP[axis_name]] = axis_degree
-    return axis_values
+    return axis_values, topology
 
 
 def _parse_disagg_layout_parts(
@@ -562,46 +626,63 @@ def _parse_disagg_layout_parts(
     return prefill_part, decode_part
 
 
-def _parse_disagg_layout(
+def _parse_disagg_layout_specs(
     layout_text: str, stripped_layout: str
-) -> dict[str, dict[str, int]]:
-    """Parse disaggregated layout text with prefill and decode pools."""
+) -> tuple[dict[str, dict[str, int]], dict[str, str | None]]:
+    """Parse disaggregated layout text into axes and optional topologies."""
     pool_parts = [part.strip() for part in stripped_layout.split("/")]
     prefill_part, decode_part = _parse_disagg_layout_parts(layout_text, pool_parts)
-    return {
-        "prefill": _parse_single_pool_layout(prefill_part),
-        "decode": _parse_single_pool_layout(decode_part),
-    }
+    prefill_axes, prefill_topo = _parse_single_pool_spec(prefill_part)
+    decode_axes, decode_topo = _parse_single_pool_spec(decode_part)
+    return (
+        {"prefill": prefill_axes, "decode": decode_axes},
+        {"prefill": prefill_topo, "decode": decode_topo},
+    )
 
 
-def _parse_single_layout(
+def _parse_single_layout_specs(
     layout_text: str, stripped_layout: str
-) -> dict[str, dict[str, int]]:
-    """Parse single-pool layout text into decode axes."""
+) -> tuple[dict[str, dict[str, int]], dict[str, str | None]]:
+    """Parse single-pool layout text into decode axes and optional topology."""
     decode_text = stripped_layout
     if decode_text.upper().startswith("D:"):
         decode_text = decode_text[2:].strip()
     elif decode_text.upper().startswith("P:"):
         msg = f"layout needs a decode part: {layout_text!r}"
         raise ValueError(msg)
-    return {
-        "decode": _parse_single_pool_layout(decode_text),
-    }
+    decode_axes, decode_topo = _parse_single_pool_spec(decode_text)
+    return {"decode": decode_axes}, {"decode": decode_topo}
 
 
-def parse_layout(layout_text: str) -> dict[str, dict[str, int]]:
-    """Parse reference layout specification into decode and optional prefill axes."""
+def parse_layout_specs(
+    layout_text: str,
+) -> tuple[dict[str, dict[str, int]], dict[str, str | None]]:
+    """Parse reference layout specification into axes and optional slice topologies."""
     stripped_layout = layout_text.strip()
     if not stripped_layout:
         msg = f"empty layout text: {layout_text!r}"
         raise ValueError(msg)
     if "/" in stripped_layout:
-        return _parse_disagg_layout(layout_text, stripped_layout)
-    return _parse_single_layout(layout_text, stripped_layout)
+        return _parse_disagg_layout_specs(layout_text, stripped_layout)
+    return _parse_single_layout_specs(layout_text, stripped_layout)
 
 
-def _pool_matches_axes(pool: PoolMeshPlan, axes: Mapping[str, int]) -> bool:
-    """Check if a pool mesh plan matches the exact reference axis values."""
+def parse_layout(layout_text: str) -> dict[str, dict[str, int]]:
+    """Parse reference layout specification into decode and optional prefill axes."""
+    parsed_axes, _ = parse_layout_specs(layout_text)
+    return parsed_axes
+
+
+def _pool_matches_axes(
+    pool: PoolMeshPlan,
+    axes: Mapping[str, int],
+    requested_topology: str | None = None,
+) -> bool:
+    """Check if a pool mesh plan matches exact reference axes and optional topology."""
+    if requested_topology is not None and pool.topology != requested_topology:
+        return False
+    if "instances" in axes and pool.instances != axes["instances"]:
+        return False
     return (
         pool.tp == axes["tp"]
         and pool.dp == axes["dp"]
@@ -612,16 +693,27 @@ def _pool_matches_axes(pool: PoolMeshPlan, axes: Mapping[str, int]) -> bool:
     )
 
 
-def _candidate_matches_layout(
-    candidate: ParetoPoint, parsed_layout: Mapping[str, Mapping[str, int]]
+def candidate_matches_layout(
+    candidate: ParetoPoint,
+    parsed_layout: Mapping[str, Mapping[str, int]],
+    parsed_topologies: Mapping[str, str | None] | None = None,
 ) -> bool:
     """Check if a candidate matches reference decode and prefill pools."""
-    if not _pool_matches_axes(candidate.decode_pool, parsed_layout["decode"]):
+    topo_map = parsed_topologies or {}
+    if not _pool_matches_axes(
+        candidate.decode_pool,
+        parsed_layout["decode"],
+        requested_topology=topo_map.get("decode"),
+    ):
         return False
     if "prefill" in parsed_layout:
         if candidate.prefill_pool is None:
             return False
-        return _pool_matches_axes(candidate.prefill_pool, parsed_layout["prefill"])
+        return _pool_matches_axes(
+            candidate.prefill_pool,
+            parsed_layout["prefill"],
+            requested_topology=topo_map.get("prefill"),
+        )
     return candidate.prefill_pool is None
 
 
@@ -655,20 +747,141 @@ def _point_axis_layout_key(
     )
 
 
+def _format_parsed_pool_layout(
+    axes: Mapping[str, int],
+    topology: str | None = None,
+) -> str:
+    """Format parsed pool axes while preserving any explicit Nx and topology."""
+    base_layout = format_parallelism(axes)
+    topo_prefix = f"{topology} " if topology is not None else ""
+    if "instances" in axes:
+        return f"{axes['instances']}x {topo_prefix}{base_layout}"
+    return f"{topo_prefix}{base_layout}"
+
+
+def _format_candidate_layout(point: ParetoPoint) -> str:
+    """Format a candidate topology, instance count, and parallelism axes as text."""
+    decode_prefix = (
+        f"{point.decode_pool.instances}x " if point.decode_pool.instances > 1 else ""
+    )
+    decode_dict = cast("dict[str, object]", dataclass_to_dict(point.decode_pool))
+    decode_text = (
+        f"{decode_prefix}{point.decode_pool.topology} {format_parallelism(decode_dict)}"
+    )
+    if point.prefill_pool is None:
+        return decode_text
+    prefill_prefix = (
+        f"{point.prefill_pool.instances}x " if point.prefill_pool.instances > 1 else ""
+    )
+    prefill_dict = cast("dict[str, object]", dataclass_to_dict(point.prefill_pool))
+    prefill_text = (
+        f"{prefill_prefix}{point.prefill_pool.topology} "
+        f"{format_parallelism(prefill_dict)}"
+    )
+    return f"P: {prefill_text} / D: {decode_text}"
+
+
+def _find_ordered_family_peer(
+    serving_plan: ServingPlan,
+    target_point: ParetoPoint | None,
+    *,
+    top_k: int | None = DEFAULT_TOP_K,
+) -> tuple[bool, str | None]:
+    """Return whether target_point mesh family has a top-k ordered peer."""
+    if target_point is None:
+        return False, None
+    ordered_by_conc = ordered_candidates_by_concurrency(serving_plan, top_k=top_k)
+    target_family = _bound_family_key(target_point)
+    for peer in ordered_by_conc.get(target_point.concurrency, ()):
+        if _bound_family_key(peer) == target_family:
+            return True, _format_candidate_layout(peer)
+    return False, None
+
+
+def _format_ruled_out_reason(candidate: ParetoPoint, serving_plan: ServingPlan) -> str:
+    """Format physical bound vs SLO margin explaining why candidate was ruled out."""
+    use_envelope = serving_plan.activation_model.prunes_on_envelope
+    active_tpot_ms = (
+        candidate.envelope_tpot_ms if use_envelope else candidate.bound_tpot_ms
+    )
+    active_ttft_ms = (
+        candidate.envelope_ttft_ms if use_envelope else candidate.bound_ttft_ms
+    )
+    violations: list[str] = []
+    if (
+        tpot_slo_applies(serving_plan.scenario.osl, serving_plan.scenario.tpot_slo_ms)
+        and serving_plan.scenario.tpot_slo_ms is not None
+        and active_tpot_ms > serving_plan.scenario.tpot_slo_ms
+    ):
+        margin_ms = active_tpot_ms - serving_plan.scenario.tpot_slo_ms
+        violations.append(
+            f"TPOT lower bound {active_tpot_ms:.3f} ms exceeds TPOT SLO "
+            f"{serving_plan.scenario.tpot_slo_ms:.3f} ms (+{margin_ms:.3f} ms)"
+        )
+    if (
+        serving_plan.scenario.ttft_slo_ms is not None
+        and active_ttft_ms > serving_plan.scenario.ttft_slo_ms
+    ):
+        margin_ms = active_ttft_ms - serving_plan.scenario.ttft_slo_ms
+        violations.append(
+            f"TTFT lower bound {active_ttft_ms:.2f} ms exceeds TTFT SLO "
+            f"{serving_plan.scenario.ttft_slo_ms:.2f} ms (+{margin_ms:.2f} ms)"
+        )
+    if violations:
+        return "; ".join(violations)
+    return (
+        "ruled out by closed-loop capacity ceiling "
+        f"(TPOT bound {active_tpot_ms:.3f} ms, TTFT bound {active_ttft_ms:.2f} ms)"
+    )
+
+
+def _point_diagnostics(
+    point: ParetoPoint | None,
+) -> tuple[
+    SloVerdict | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+]:
+    """Extract uniform scalar bound and memory diagnostic fields for one candidate."""
+    if point is None:
+        return (None, None, None, None, None, None)
+    hbm_used_gb = point.decode_pool.hbm_used_gb
+    if point.prefill_pool is not None:
+        hbm_used_gb = max(hbm_used_gb, point.prefill_pool.hbm_used_gb)
+    return (
+        effective_slo_verdict(point),
+        point.bound_tpot_ms,
+        point.bound_ttft_ms,
+        point.floor_throughput_per_chip,
+        hbm_used_gb,
+        point.min_decode_seqs,
+    )
+
+
 def reference_layout_report(
     plan: ServingPlan,
     layout_text: str,
     rejected_by: str,
+    *,
+    top_k: int | None = DEFAULT_TOP_K,
 ) -> ReferenceLayoutReport:
     """Compile reference layout ranking report against same-concurrency peers."""
-    parsed_layout = parse_layout(layout_text)
+    parsed_layout, parsed_topologies = parse_layout_specs(layout_text)
     if "prefill" in parsed_layout:
-        normalized_layout = (
-            f"P: {format_parallelism(parsed_layout['prefill'])} / "
-            f"D: {format_parallelism(parsed_layout['decode'])}"
+        pref_fmt = _format_parsed_pool_layout(
+            parsed_layout["prefill"], parsed_topologies.get("prefill")
         )
+        dec_fmt = _format_parsed_pool_layout(
+            parsed_layout["decode"], parsed_topologies.get("decode")
+        )
+        normalized_layout = f"P: {pref_fmt} / D: {dec_fmt}"
     else:
-        normalized_layout = format_parallelism(parsed_layout["decode"])
+        normalized_layout = _format_parsed_pool_layout(
+            parsed_layout["decode"], parsed_topologies.get("decode")
+        )
 
     accept_len = max(1.0, plan.scenario.accept_len)
     use_envelope = plan.activation_model.prunes_on_envelope
@@ -680,9 +893,10 @@ def reference_layout_report(
     matching_candidates = [
         candidate
         for candidate in all_searched
-        if _candidate_matches_layout(candidate, parsed_layout)
+        if candidate_matches_layout(candidate, parsed_layout, parsed_topologies)
     ]
     found = len(matching_candidates) > 0
+    diag_point: ParetoPoint | None = None
 
     if found:
         best_candidate = min(
@@ -757,10 +971,13 @@ def reference_layout_report(
             reference_throughput, other_throughputs, lower_is_better=False
         )
         reference_concurrency: int | None = best_candidate.concurrency
-        candidate_point_dict: Mapping[str, object] | None = dataclass_to_dict(
-            best_candidate
-        )
+        diag_point = best_candidate
         final_rejection_reason = ""
+        if ruled_out:
+            final_rejection_reason = _format_ruled_out_reason(best_candidate, plan)
+        candidate_point_dict: Mapping[str, object] | None = cast(
+            "dict[str, object]", dataclass_to_dict(best_candidate)
+        )
     else:
         num_candidates = len(
             {_point_axis_layout_key(candidate) for candidate in plan.candidates}
@@ -772,6 +989,17 @@ def reference_layout_report(
         candidate_point_dict = None
         final_rejection_reason = rejected_by
 
+    family_in_ordered_top_k, ordered_family_peer = _find_ordered_family_peer(
+        plan, diag_point, top_k=top_k
+    )
+    (
+        slo_verdict,
+        bound_tpot_ms,
+        bound_ttft_ms,
+        floor_throughput_per_chip,
+        hbm_used_gb,
+        min_decode_seqs,
+    ) = _point_diagnostics(diag_point)
     return {
         "layout": normalized_layout,
         "found": found,
@@ -781,7 +1009,15 @@ def reference_layout_report(
         "rank_by_tpot_bound": rank_by_tpot_bound,
         "rank_by_estimated_throughput": rank_by_estimated_throughput,
         "point": candidate_point_dict,
+        "family_in_ordered_top_k": family_in_ordered_top_k,
+        "ordered_family_peer": ordered_family_peer,
         "rejected_by": final_rejection_reason,
+        "slo_verdict": slo_verdict,
+        "bound_tpot_ms": bound_tpot_ms,
+        "bound_ttft_ms": bound_ttft_ms,
+        "floor_throughput_per_chip": floor_throughput_per_chip,
+        "hbm_used_gb": hbm_used_gb,
+        "min_decode_seqs": min_decode_seqs,
     }
 
 
