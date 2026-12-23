@@ -80,10 +80,11 @@ def test_everything_names_each_column_its_own_row():
     np.testing.assert_array_equal(prefix[column // 32] + below, column)
 
 
-def _push_on_8_ranks(count, seed, direct):
+def _push_on_8_ranks(count, seed, direct, route=1):
     """start_push, forward_push and finish_push's kernels run back to back in
     one interpreted kernel (interpret mode keeps no semaphore across calls),
-    with ``direct`` of every cycle's pages sent straight to every rank."""
+    with ``direct`` of every cycle's pages sent straight to every rank where
+    ``route`` relays, every page where it does not."""
     import types
 
     import jax
@@ -127,6 +128,7 @@ def _push_on_8_ranks(count, seed, direct):
         ids_ref,
         dest_ref,
         dests_ref,
+        route_ref,
         pool_hbm,
         table_hbm,
         send,
@@ -139,6 +141,7 @@ def _push_on_8_ranks(count, seed, direct):
             pages_ref,
             ids_ref,
             dest_ref,
+            route_ref,
             Pages(pool_hbm),
             table_hbm,
             send,
@@ -152,6 +155,7 @@ def _push_on_8_ranks(count, seed, direct):
         dx._forward_kernel(
             pages_ref,
             dests_ref,
+            route_ref,
             table_hbm,
             send,
             recv,
@@ -161,7 +165,9 @@ def _push_on_8_ranks(count, seed, direct):
             ranks=n,
             slots=slots,
         )
-        dx._wait_kernel(pages_ref, table_hbm, send, recv, table_hbm, flat=page, ranks=n)
+        dx._wait_kernel(
+            pages_ref, route_ref, table_hbm, send, recv, table_hbm, flat=page, ranks=n
+        )
 
     def body(local, pool, ids):
         every = jax.lax.all_gather(local[0], "k3_sp")
@@ -184,7 +190,7 @@ def _push_on_8_ranks(count, seed, direct):
                 (token_table.rows_of(capacity + extra), 128), jnp.int32
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=4,
+                num_scalar_prefetch=5,
                 in_specs=[hbm],
                 out_specs=hbm,
                 scratch_shapes=(
@@ -194,7 +200,14 @@ def _push_on_8_ranks(count, seed, direct):
                 ),
             ),
             compiler_params=pltpu.CompilerParams(collective_id=dx.PUSH_COLLECTIVE),
-        )(sent, ids[0], dests[jax.lax.axis_index("k3_sp")], dests.reshape(-1), fp8)
+        )(
+            sent,
+            ids[0],
+            dests[jax.lax.axis_index("k3_sp")],
+            dests.reshape(-1),
+            jnp.full((1,), route, jnp.int32),
+            fp8,
+        )
         return table[None], dests[None]
 
     op = jax.jit(
@@ -230,9 +243,11 @@ def _push_on_8_ranks(count, seed, direct):
                 )
 
 
-def test_push_counts_every_copy_it_waits_for(monkeypatch):
+@pytest.mark.parametrize("route", [0, 1])
+def test_push_counts_every_copy_it_waits_for(monkeypatch, route):
     """Every rank's waits match the copies sent to it and by it, for every
-    page count and direct share (a mismatch hangs or leaves a count behind)."""
+    page count and direct share, relayed or not (a mismatch hangs or leaves a
+    count behind)."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_prefix_exchange as dx
 
     n, cycle = 8, dx.PUSH_CYCLE
@@ -244,7 +259,7 @@ def test_push_counts_every_copy_it_waits_for(monkeypatch):
             sent, recv, relay = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
             for s in range(n):
                 for q in range(pages[s]):
-                    if q % cycle < direct or not dx._relays(n):
+                    if q % cycle < direct or not dx._relays(n) or not route:
                         sent[s] += n - 1
                         recv[[r for r in range(n) if r != s]] += 1
                         continue
@@ -256,9 +271,10 @@ def test_push_counts_every_copy_it_waits_for(monkeypatch):
                             sent[r] += 1
                             recv[r ^ 1] += 1
             for r in range(n):
-                relayed = int(dx._relayed(pages[r], n))
+                relayed = int(dx._relayed(pages[r], n, route))
                 relayed_in = sum(
-                    int(dx._relayed(pages[s], n)) for s in dx._relay_peers(r, n)
+                    int(dx._relayed(pages[s], n, route))
+                    for s in dx._relay_peers(r, n)
                 )
                 assert relay[r] == relayed_in
                 assert (
@@ -268,8 +284,8 @@ def test_push_counts_every_copy_it_waits_for(monkeypatch):
                 assert recv[r] == pages.sum() - pages[r] - relayed_in
 
 
-@pytest.mark.parametrize("direct", [0, 3, 8])
-def test_relayed_push_lands_every_page_on_8_interpreted_ranks(direct):
+@pytest.mark.parametrize("direct, route", [(0, 1), (3, 1), (8, 1), (3, 0)])
+def test_relayed_push_lands_every_page_on_8_interpreted_ranks(direct, route):
     """Every rank's pages land in every rank's table, relayed or straight, with
     no races."""
     root = Path(__file__).resolve().parents[3]
@@ -283,9 +299,42 @@ def test_relayed_push_lands_every_page_on_8_interpreted_ranks(direct):
     }
     code = (
         "from tests.megakernel.kimi_k3 import test_prefix_push as t; "
-        f"t._push_on_8_ranks(2, 0, {direct}); t._push_on_8_ranks(1, 1, {direct})"
+        f"t._push_on_8_ranks(2, 0, {direct}, {route}); "
+        f"t._push_on_8_ranks(1, 1, {direct}, {route})"
     )
     done = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True
     )
     assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-3000:]
+
+
+@pytest.mark.parametrize(
+    "window, count, context, relays",
+    [(8192, 1, 139264, 0), (4096, 2, 122880, 0), (2048, 4, 122880, 1), (512, 4, 4608, 1)],
+)
+def test_push_relays_only_where_its_link_time_outlasts_the_selection(
+    window, count, context, relays
+):
+    """The route from the shape alone: the direct push's bytes grow with the
+    sequences' cached tokens, the selection's keys with each row's sequence's,
+    so many short windows over long prefixes relay and one long window does
+    not, at any prefix (4 sequence slots, as a stage's arena groups)."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_prefix_exchange as dx
+
+    n, page, slots = 8, 512, 4
+    cached = np.zeros(slots, int)
+    cached[:count] = context - window
+    sizes = np.stack([(cached // page + r) // n * page for r in range(n)])
+    every = np.concatenate([np.zeros((n, slots), int), sizes], axis=1)
+    lengths = np.where(cached > 0, window, 0)
+    for pages in (sizes.sum(axis=1) // page, np.zeros(n, int)):
+        route = dx._relay_route(
+            jnp.asarray(every, jnp.int32),
+            jnp.asarray(pages, jnp.int32),
+            jnp.asarray(lengths, jnp.int32),
+            count=slots,
+            page_tokens=page,
+        )
+        assert int(route[0]) == (relays if pages.any() else 0)
