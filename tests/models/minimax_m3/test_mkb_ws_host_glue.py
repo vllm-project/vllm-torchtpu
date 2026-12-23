@@ -27,6 +27,7 @@ def test_preshape_is_r3(dtype, shape):
     got = mkb_ws._preshape(t)
     assert got.dtype == torch.float32 and tuple(got.shape) == (shape[0], 1, shape[1])
     assert got.is_contiguous()
+    assert got.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()  # never a view of the stack
     src = t.float().numpy() if dtype == torch.bfloat16 else t.numpy()
     want = _r3(jnp.asarray(src, dtype=jnp.bfloat16 if dtype == torch.bfloat16 else jnp.float32))
     np.testing.assert_array_equal(got.numpy().view(np.uint32), want.view(np.uint32))
