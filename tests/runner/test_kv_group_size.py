@@ -166,13 +166,13 @@ def test_tpu_builder_aligns_hidden_state_spec_alongside_gcd_groups(monkeypatch):
         mamba_cache_mode="align",
         page_size_padded=attn.page_size_bytes,
     )
-    # 1 * 512 * 2B = 1024 B/token -> max 8 tokens fit in 8192 B common_page.
+    # 1 * 384 * 2B = 768 B/token -> max 10 tokens in 8192 B -> gcd divisor 8.
     hidden = HiddenStateCacheSpec(
         block_size=16,
         num_kv_heads=1,
-        head_size=512,
+        head_size=384,
         dtype=torch.bfloat16,
-        page_size_padded=attn.page_size_bytes,
+        page_size_padded=4096,
     )
     spec = {
         **{f"attn.{i}": attn for i in range(4)},
