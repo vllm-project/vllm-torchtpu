@@ -1105,7 +1105,7 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
     )
     monkeypatch.setattr(tpu_runner.mm_encoder_rows, "hbm_reserve_bytes", lambda _: 0)
 
-    def _reserves(drafter):
+    def _reserves(drafter, pcp_streaming: int = 0):
         runner = SimpleNamespace(
             vllm_config=SimpleNamespace(),
             num_tokens_paddings=[8],
@@ -1114,12 +1114,14 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
             lora_slot_write_hbm_bytes=lambda: 0,
             pp_handoff_hbm_reserve_bytes=lambda: 0,
             megakernel_hbm_reserve_bytes=lambda: 0,
+            pcp_streaming_hbm_reserve_bytes=lambda: pcp_streaming,
             drafter=drafter,
         )
         return TPUModelRunner.post_profile_hbm_reserves(runner)
 
     assert _reserves(None).draft_step == 0
     assert _reserves(None).draft_probs == 0
+    assert _reserves(None, pcp_streaming=4096).pcp_streaming == 4096
     mock_drafter = MagicMock()
     mock_drafter.draft_step_hbm_bytes.return_value = 999
     mock_drafter.probabilistic_hbm_reserve_bytes.return_value = 777
@@ -1294,7 +1296,6 @@ def _sub_indices(req_id_to_index_copy, req_ids, num_scheduled, spec_k=None):
         speculative_config=(
             None if spec_k is None else SimpleNamespace(num_speculative_tokens=spec_k)
         ),
-        _last_sequence_layout_plan=None,
         pcp_manager=None,
         input_batch=SimpleNamespace(req_ids=req_ids),
     )
@@ -3611,9 +3612,6 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **kw: None)
     for name in ("set_forward_context", "set_vllm_model_wrapper_context"):
         monkeypatch.setattr(tpu_runner, name, lambda *a, **kw: contextlib.nullcontext())
-    from vllm_torchtpu.layers.core.sequence_layout import (
-        DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-    )
 
     runner = SimpleNamespace(
         device=torch.device("cpu"),
@@ -3650,11 +3648,6 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _needs_host_schedule=False,
         _token_lookback=None,
         pcp_manager=None,
-        sequence_layout_planner=SimpleNamespace(
-            prepare_dummy=lambda **kw: SimpleNamespace(
-                descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-            )
-        ),
         maybe_select_dummy_loras=lambda *a, **kw: contextlib.nullcontext(),
         _dp_num_tokens_across_dp=lambda n: None,
         forward_model=forward_model,

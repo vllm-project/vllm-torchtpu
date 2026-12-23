@@ -309,6 +309,8 @@ class TestTpuPlatform:
         vllm_config.model_config.dtype = torch.bfloat16
         vllm_config.model_config.is_hybrid = False
         vllm_config.model_config.is_attention_free = False
+        vllm_config.model_config.use_mla = False
+        vllm_config.model_config.is_multimodal_model = False
         vllm_config.model_config.hf_config = None
         # Set in ModelConfig.__post_init__, so the spec has no such attribute.
         vllm_config.model_config.runner_type = "generate"
@@ -335,6 +337,7 @@ class TestTpuPlatform:
         vllm_config.aux_output_config = AuxOutputConfig()
         vllm_config.parallel_config = MagicMock()
         vllm_config.parallel_config.prefill_context_parallel_size = 1
+        vllm_config.parallel_config.is_moe_model = False
         vllm_config.parallel_config.nnodes = 1
         vllm_config.parallel_config.node_rank = 0
         vllm_config.parallel_config.world_size = 1
@@ -967,6 +970,7 @@ class TestTpuPlatform:
         if connector_name in ("TPUConnector", "TPURaidenConnector"):
             raiden_pd_env(TPU_RAIDEN_QWEN35_ADMISSION="1")
             vllm_config.parallel_config.prefill_context_parallel_size = 4
+            vllm_config.compilation_config.compile_sizes = [512]
             kv_role = "kv_producer"
         else:
             raiden_pd_env(TPU_USE_RAIDEN_KV_CACHE_MANAGER=None)
@@ -1169,6 +1173,8 @@ class TestTpuPlatform:
         config hook, before the executor spends minutes loading weights."""
         raiden_pd_env(**env)
         vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+        if pcp_size > 1:
+            vllm_config.compilation_config.compile_sizes = [512]
         if architecture is not None:
             vllm_config.model_config.architecture = architecture
         vllm_config.kv_transfer_config = KVTransferConfig(
@@ -1467,7 +1473,6 @@ class TestTpuPlatform:
 
         assert vllm_config.scheduler_config.disable_chunked_mm_input is False
 
-    @pytest.mark.parametrize("use_pcp_manager", [False, True])
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
         "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
@@ -1478,10 +1483,8 @@ class TestTpuPlatform:
         mock_apply_patches,
         vllm_config,
         monkeypatch,
-        use_pcp_manager,
     ):
         monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
-        monkeypatch.setattr(tpu_platform.envs, "USE_TPU_PCP_MANAGER", use_pcp_manager)
         vllm_config.model_config.architecture = "Qwen3_5ForConditionalGeneration"
         vllm_config.model_config.use_mla = False
         vllm_config.model_config.is_multimodal_model = True
@@ -1517,9 +1520,7 @@ class TestTpuPlatform:
         mock_prepare_env,
         mock_apply_patches,
         vllm_config,
-        monkeypatch,
     ):
-        monkeypatch.setattr(tpu_platform.envs, "USE_TPU_PCP_MANAGER", True)
         vllm_config.model_config.architecture = "LlamaForCausalLM"
         vllm_config.model_config.use_mla = False
         vllm_config.model_config.is_multimodal_model = False
@@ -1542,6 +1543,26 @@ class TestTpuPlatform:
 
         TpuPlatform.check_and_update_config(vllm_config)
         assert 512 in vllm_config.compilation_config.compile_sizes
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_default_compile_sizes_mla_pcp_large_seqs(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        vllm_config.model_config.use_mla = True
+        vllm_config.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
+        vllm_config.model_config.max_model_len = 8192
+        vllm_config.compilation_config.compile_sizes = None
+        vllm_config.scheduler_config.max_num_batched_tokens = 2048
+        vllm_config.scheduler_config.max_num_seqs = 1024
+        vllm_config.parallel_config.prefill_context_parallel_size = 4
+        vllm_config.parallel_config.decode_context_parallel_size = 4
+        vllm_config.parallel_config.cp_kv_cache_interleave_size = 4
+
+        TpuPlatform.check_and_update_config(vllm_config)
+        assert 2048 in vllm_config.compilation_config.compile_sizes
 
     @pytest.mark.parametrize(
         ("initial_cls", "expected_cls"),
