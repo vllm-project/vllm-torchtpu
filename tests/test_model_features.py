@@ -191,6 +191,33 @@ def test_non_default_lists_only_the_features_turned_on(monkeypatch):
     assert model_features.non_default() == {"a": True, "t": 2}
 
 
+def test_compile_key_features_leave_out_graph_neutral_fields(monkeypatch):
+    @dataclasses.dataclass(frozen=True)
+    class Features(model_features.SharedFeatures):
+        graph: bool = False
+        neutral: float = dataclasses.field(
+            default=0.0, metadata=model_features.GRAPH_NEUTRAL
+        )
+
+    monkeypatch.setattr(model_features, "SharedFeatures", Features)
+    # Real fields may be graph-neutral too; check only the two declared here.
+    neutral = model_features.graph_neutral_fields()
+    assert "neutral" in neutral and "graph" not in neutral
+    monkeypatch.setattr(model_features, "_current", Features(neutral=0.5))
+    assert model_features.non_default() == {"neutral": 0.5}
+    assert model_features.compile_key_features() == {}
+    monkeypatch.setattr(model_features, "_current", Features(graph=True, neutral=0.5))
+    assert model_features.compile_key_features() == {"graph": True}
+
+
+def test_graph_neutral_marker_is_read_only():
+    # Field metadata keeps a view of the marker: a write would unmark (or
+    # mark) every field at once.
+    with pytest.raises(TypeError):
+        model_features.GRAPH_NEUTRAL["compile_key"] = True
+    assert model_features.GRAPH_NEUTRAL == {"compile_key": False}
+
+
 def test_turn_on_goes_through_a_listed_directory(monkeypatch):
     from model_features_test_utils import TEST_ARCHITECTURE, turn_on
 

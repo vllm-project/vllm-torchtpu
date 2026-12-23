@@ -192,3 +192,159 @@ def test_shared_expert_swiglustep_compiles(limit):
         expected = activation.forward_native(x)
         actual = torch.compile(activation, fullgraph=True)(x.to("tpu"))
         torch.testing.assert_close(actual.cpu(), expected)
+
+
+def _assert_adapter_row_mask_matches_stock(
+    *,
+    t_per_rank: int,
+    counts: list[int],
+    local_experts: int,
+    global_experts: int,
+    topk: int,
+    experts_start_val: int | None,
+    zero_first_real_gate: bool = False,
+) -> None:
+    use_ep = experts_start_val is not None
+    hidden, inter = 2048, 768
+    num_tokens = t_per_rank * len(counts)
+    dev = torch.device("tpu")
+    gen = torch.Generator().manual_seed(0)
+    w1 = (torch.randn(local_experts, hidden, 2 * inter, generator=gen) * 0.02).to(
+        torch.bfloat16
+    )
+    w2 = (torch.randn(local_experts, inter, hidden, generator=gen) * 0.02).to(
+        torch.bfloat16
+    )
+    x = torch.randn(num_tokens, hidden, generator=gen)
+    pad = torch.zeros(num_tokens, dtype=torch.bool)
+    for r, n in enumerate(counts):
+        pad[r * t_per_rank + n : (r + 1) * t_per_rank] = True
+    x[pad] *= 50
+
+    rows = torch.arange(num_tokens)[:, None]
+    ids = ((rows + 2 * torch.arange(topk)[None, :]) % global_experts).to(torch.int32)
+    weights = torch.rand(num_tokens, topk, generator=gen) * 0.25 + 0.05
+    if zero_first_real_gate and (~pad).any():
+        weights[0, 0] = 0.0
+    experts_start = (
+        torch.tensor(experts_start_val, dtype=torch.int32).to(dev)
+        if experts_start_val is not None
+        else None
+    )
+
+    w1, w2, x, ids, weights, row_info = (
+        t.to(dev)
+        for t in (
+            w1,
+            w2,
+            x.to(torch.bfloat16),
+            ids,
+            weights.to(torch.bfloat16),
+            pad,
+        )
+    )
+
+    fused_moe.prebuild_fused_moe_kernel(
+        topk=topk, activation="silu", use_ep=use_ep, skip_padded_tokens=False
+    )
+    fused_moe.prebuild_fused_moe_kernel(
+        topk=topk,
+        activation="silu",
+        use_ep=use_ep,
+        skip_padded_tokens=True,
+        has_row_info=True,
+    )
+
+    def stock(x, weights, ids, experts_start):
+        return fused_moe.fused_moe_gmm(
+            x,
+            w1,
+            w2,
+            None,
+            None,
+            None,
+            None,
+            weights,
+            ids,
+            experts_start,
+            topk,
+            "silu",
+            skip_padded_tokens=False,
+        )
+
+    def masked(x, weights, ids, experts_start, row_info):
+        return fused_moe.fused_moe_gmm(
+            x,
+            w1,
+            w2,
+            None,
+            None,
+            None,
+            None,
+            weights,
+            ids,
+            experts_start,
+            topk,
+            "silu",
+            skip_padded_tokens=True,
+            row_info=row_info,
+        )
+
+    compile_opts = dict(backend="tpu", fullgraph=True, dynamic=False)
+    ref = torch.compile(stock, **compile_opts)(x, weights, ids, experts_start).cpu()
+    out = torch.compile(masked, **compile_opts)(
+        x, weights, ids, experts_start, row_info
+    ).cpu()
+    assert torch.isfinite(out).all()
+    if (~pad).any():
+        assert torch.equal(out[~pad], ref[~pad])
+    if pad.any():
+        assert torch.equal(out[pad], torch.zeros_like(out[pad]))
+        assert ref[pad].float().abs().max() > 0
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens,num_valid", [(16, 0), (16, 9), (16, 16)])
+def test_adapter_row_mask_through_custom_op_matches_stock(num_tokens, num_valid):
+    """fused_moe_gmm passes the boolean padding mask as row_info: real rows
+    match the stock op bit for bit, padded rows (non-zero gates, perturbed
+    hidden states) are dropped."""
+    _assert_adapter_row_mask_matches_stock(
+        t_per_rank=num_tokens,
+        counts=[num_valid],
+        local_experts=16,
+        global_experts=16,
+        topk=8,
+        experts_start_val=None,
+        zero_first_real_gate=True,
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "t_per_rank, counts, experts_start_val",
+    [
+        # One-hot permute / unpermute path: single-rank and DP-gathered EP
+        (16, [9], 0),
+        (8, [6, 0, 8, 3], 8),
+        # SparseCore ragged_gather_v2 permute gate (> 511 routed rows on v5p/7x)
+        (64, [50, 0, 64, 7], 8),
+        # SparseCore ragged_gather_reduce_v2 VMEM gate (~4,900 rows at H=2048 bf16)
+        (320, [300, 0, 320, 7], 0),
+        (320, [0, 0, 0, 0], 0),
+    ],
+)
+def test_adapter_ep_row_mask_through_custom_op_matches_stock(
+    t_per_rank, counts, experts_start_val
+):
+    """fused_moe_gmm with use_ep=True and boolean padding mask row_info:
+    active rows match the stock EP op bit for bit and padded rows across every
+    rank segment are exact zero (while non-zero in the stock reference)."""
+    _assert_adapter_row_mask_matches_stock(
+        t_per_rank=t_per_rank,
+        counts=counts,
+        local_experts=8,
+        global_experts=16,
+        topk=4,
+        experts_start_val=experts_start_val,
+    )
