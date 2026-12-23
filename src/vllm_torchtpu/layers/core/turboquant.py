@@ -912,3 +912,48 @@ def dequant_mla_latent_ref(
         norm_bytes[:, 1:2].astype(jnp.uint32),
     )
     return rotate(vals * norm, jnp.asarray(tables.hadamard))
+
+
+# ======================================================================================
+# GQA Batched RPA TurboQuant (bf16 Hadamard + per-token native float4_e2m1fn)
+# ======================================================================================
+
+GQA_TURBOQUANT_PRESETS = TURBOQUANT_KV_CACHE_DTYPES
+
+_FP4_MAX = 6.0
+_FP4_SCALE_EPS = 1e-6
+
+
+def quantize_fp4_hadamard_per_token(
+    x: jax.Array,  # [..., D]
+    h_bf16: jax.Array,  # [D, D] bfloat16
+) -> tuple[jax.Array, jax.Array]:
+    """`x` -> (`u8[..., D // 2]` packed `float4_e2m1fn`, `bf16[...]` scale)."""
+    rot = rotate(x.astype(jnp.bfloat16), h_bf16)
+    scale = jnp.maximum(
+        jnp.max(jnp.abs(rot), axis=-1, keepdims=True) * jnp.float32(1.0 / _FP4_MAX),
+        jnp.float32(_FP4_SCALE_EPS),
+    ).astype(jnp.bfloat16)
+    q_fp4 = (rot * (jnp.float32(1.0) / scale.astype(jnp.float32))).astype(
+        jnp.float4_e2m1fn
+    )
+    packed = jax.lax.bitcast_convert_type(
+        q_fp4.reshape(*q_fp4.shape[:-1], q_fp4.shape[-1] // 2, 2),
+        jnp.uint8,
+    )
+    return packed, scale[..., 0]
+
+
+def dequant_fp4_hadamard_per_token_ref(
+    packed: jax.Array,  # [..., D // 2] uint8
+    scale: jax.Array,  # [...] bfloat16
+    h_bf16: jax.Array,  # [D, D] bfloat16
+) -> jax.Array:
+    """Pure-jnp reference: original-basis `f32[..., D]` reconstruction."""
+    vals = jax.lax.bitcast_convert_type(packed, jnp.float4_e2m1fn).reshape(
+        *packed.shape[:-1], packed.shape[-1] * 2
+    )
+    return rotate(
+        vals.astype(jnp.float32) * scale[..., jnp.newaxis].astype(jnp.float32),
+        h_bf16.astype(jnp.float32),
+    )

@@ -49,6 +49,9 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     validate_raiden_pd_config,
 )
+from vllm_torchtpu.dtype_utils import (
+    is_turboquant_kv_cache_dtype as _is_turboquant_cache_dtype,
+)
 from vllm_torchtpu.gqa_head_padding import pads_query_heads
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import (
@@ -1317,10 +1320,10 @@ class TpuPlatform(Platform):
             "turboquant_"
         ):
             from vllm_torchtpu.layers.adapter.turboquant_config import (
-                check_turboquant_sparse_mla_config,
+                check_turboquant_config,
             )
 
-            check_turboquant_sparse_mla_config(vllm_config)
+            check_turboquant_config(vllm_config)
 
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
@@ -1360,7 +1363,13 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if vllm_config.model_config is not None and any(
+        if (
+            _is_turboquant_cache_dtype(cache_dtype)
+            and vllm_config.model_config is not None
+            and not vllm_config.model_config.use_mla
+        ):
+            supported = ["LBHNC"]
+        elif vllm_config.model_config is not None and any(
             arch in vllm_config.model_config.architectures
             for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
         ):

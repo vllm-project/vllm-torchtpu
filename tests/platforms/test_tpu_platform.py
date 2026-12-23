@@ -3276,3 +3276,41 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_turboquant_gqa_forces_lbhnc(
+    mock_prepare_env, mock_apply_patches
+):
+    """Non-MLA TurboQuant selects CUSTOM backend and forces LBHNC KV layout."""
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+
+    vllm_config = _runai_vllm_config("auto", {"tensor_parallel_size": 1}, {})
+    vllm_config.model_config = cast(
+        Any,
+        SimpleNamespace(
+            dtype=torch.bfloat16,
+            use_mla=False,
+            is_hybrid=False,
+            is_attention_free=False,
+            architectures=["Qwen3MoeForCausalLM"],
+            get_head_size=lambda: 128,
+            model_arch_config=SimpleNamespace(total_num_hidden_layers=0),
+        ),
+    )
+    vllm_config.cache_config.cache_dtype = "turboquant_4bit_nc"
+    vllm_config.cache_config.kv_cache_layout = None
+    vllm_config.cache_config.kv_cache_dtype_skip_layers = []
+    vllm_config.attention_config.backend = None
+    with _device_left_unset():
+        TpuPlatform.check_and_update_config(vllm_config)
+    assert vllm_config.attention_config.backend == AttentionBackendEnum.CUSTOM
+    assert (
+        vllm_config.cache_config.get_resolved_kv_cache_layout()
+        is VllmKVCacheLayout.LBHNC
+    )
