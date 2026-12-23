@@ -1144,8 +1144,10 @@ def streamindex_topk(
       buffer_count: buffer count for the pallas kernel. This is a tuple of
         (decode, prefill, mixed) cases or a single integer. Defaults to (4, 3, 3).
       vmem_limit_bytes: the vmem limit for the pallas kernel.
-      enable_early_exit: whether to enable early exit using jax.lax.cond when k >=
-        kv_len for all sequences in the batch. Defaults to False.
+      enable_early_exit: whether to skip scoring when k >= kv_len for all
+        sequences in the batch and return every visible position. A chunked call
+        branches with jax.lax.cond; an unchunked one runs its scoring passes for
+        zero steps and selects the result after the top-k. Defaults to False.
       decode_req_batch_size: maximum decode batch size per iteration.
       kv_layout: memory layout of `cache_kv`. `SEQ_ALONG_LANE` removes the lane
         padding that per-token quantization forces on `HEAD_ALONG_SUBLANE` and is
@@ -1583,7 +1585,13 @@ def streamindex_topk(
         (spec, meta) for (spec, _), meta in zip(passes, pass_metas, strict=True)
     )
 
-    def _common_path(_):
+    def _common_path(skip_scoring):
+        """Scores and top-k; `skip_scoring`, if not None, skips the scoring.
+
+        Under the traced predicate `skip_scoring` every pass runs zero steps, so
+        the top-k reads an unwritten score buffer (the early exit's caller
+        discards its result then).
+        """
         # Raw f32 bits, not f32. The SparseCore top-k compares bits, and this is
         # the dtype it wants to read, so nothing has to reformat HBM scores.
         out_dtype = jnp.int32
@@ -1598,6 +1606,21 @@ def streamindex_topk(
         elif num_chunks > 1:
             group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
+        step_passes = passes
+        if skip_scoring is not None:
+            step_passes = tuple(
+                (
+                    spec,
+                    dataclasses.replace(
+                        meta,
+                        num_steps=jnp.where(
+                            skip_scoring, jnp.zeros_like(meta.num_steps), meta.num_steps
+                        ),
+                    ),
+                )
+                for spec, meta in passes
+            )
+
         topk_idxs = []
         topk_scores_list = []
         for m in range(num_chunks):
@@ -1609,7 +1632,7 @@ def streamindex_topk(
 
             start = m * chunk_len
             scores = _scores_for_chunk(
-                passes,
+                step_passes,
                 m,
                 chunk_starts[m],
                 chunk_len,
@@ -1675,12 +1698,14 @@ def streamindex_topk(
 
     if not enable_early_exit:
         return _common_path(None)
-    return jax.lax.cond(
-        jnp.max(seq_lens) // compression_ratio <= k,
-        _fast_path,
-        _common_path,
-        None,
-    )
+    all_short = jnp.max(seq_lens) // compression_ratio <= k
+    if num_chunks > 1:
+        return jax.lax.cond(all_short, _fast_path, _common_path, None)
+    # No conditional: the scoring passes run zero steps when the early exit
+    # applies, and its indices replace the top-k's. A SparseCore top-k inside a
+    # cond leaves XLA no TensorCore work from outside the call to run while it
+    # runs.
+    return jnp.where(all_short, _fast_path(None), _common_path(all_short))
 
 
 @functools.partial(
