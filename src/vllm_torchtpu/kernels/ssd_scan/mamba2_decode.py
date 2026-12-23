@@ -46,15 +46,15 @@ def _mamba2_decode_kernel(
     conv_w_ref,  # VMEM [K, conv_dim]
     conv_b_ref,  # VMEM [1, conv_dim]
     head_ref,  # VMEM f32[3, H]: A, D, dt_bias
-    conv_in_ref,  # HBM f32[S, K - 1, conv_dim], aliased to conv_out_ref
+    conv_in_ref,  # HBM f32[K - 1, S, conv_dim], aliased to conv_out_ref
     ssm_in_ref,  # HBM f32[S, H, P, N], aliased to ssm_out_ref
     y_ref,  # VMEM f32[R, H * P]
     conv_out_ref,
     ssm_out_ref,
     proj_buf,  # VMEM f32[R, F]
-    conv_zero,  # VMEM f32[K - 1, conv_dim]
+    conv_zero,  # VMEM f32[K - 1, 1, conv_dim]
     ssm_zero,  # VMEM f32[H, P, N]
-    conv_ring,  # VMEM f32[_RING, _BLOCK_ROWS, K - 1, conv_dim]
+    conv_ring,  # VMEM f32[_RING, K - 1, _BLOCK_ROWS, conv_dim]
     ssm_ring,  # VMEM f32[_RING, _BLOCK_ROWS, H, P, N]
     read_sem,  # DMA [2, _RING, _BLOCK_ROWS]
     write_sem,  # DMA [2, _RING, _BLOCK_ROWS]
@@ -66,7 +66,7 @@ def _mamba2_decode_kernel(
 ):
     num_rows = proj_ref.shape[0]
     n_heads, head_dim, d_state = ssm_zero.shape
-    hist, conv_dim = conv_zero.shape
+    hist, _, conv_dim = conv_zero.shape
     hp = n_heads * head_dim
     heads_per_group = n_heads // n_groups
     c_off = hp + n_groups * d_state
@@ -84,16 +84,17 @@ def _mamba2_decode_kernel(
         """The (conv, ssm) DMAs of row r of block b, from the caches or to them."""
         k = b * _BLOCK_ROWS + r
         ring = b % _RING
+        conv_row = conv_ring.at[ring, :, pl.ds(r, 1)]
         if write:
             sem = write_sem
             pairs = (
-                (conv_ring.at[ring, r], conv_out_ref.at[slot(k)]),
+                (conv_row, conv_out_ref.at[:, pl.ds(slot(k), 1)]),
                 (ssm_ring.at[ring, r], ssm_out_ref.at[slot(k)]),
             )
         else:
             sem = read_sem
             pairs = (
-                (conv_in_ref.at[slot(k)], conv_ring.at[ring, r]),
+                (conv_in_ref.at[:, pl.ds(slot(k), 1)], conv_row),
                 (ssm_in_ref.at[slot(k)], ssm_ring.at[ring, r]),
             )
         return [
@@ -121,7 +122,9 @@ def _mamba2_decode_kernel(
         ring = b % _RING
         return [
             pltpu.make_async_copy(
-                conv_zero, conv_ring.at[ring, r], read_sem.at[0, ring, r]
+                conv_zero,
+                conv_ring.at[ring, :, pl.ds(r, 1)],
+                read_sem.at[0, ring, r],
             ),
             pltpu.make_async_copy(
                 ssm_zero, ssm_ring.at[ring, r], read_sem.at[1, ring, r]
@@ -183,20 +186,18 @@ def _mamba2_decode_kernel(
         wait_reads(b)
 
         # Causal conv1d: taps in order over [window ; new input], as the XLA
-        # path. Rows >= n compute on stale buffers and are never written.
-        xc_rows = []
-        for r in range(_BLOCK_ROWS):
-            win = conv_ring[ring, r]
-            x_r = x_new[r : r + 1]
-            acc = win[0:1] * w[0:1]
-            for j in range(1, hist):
-                acc = acc + win[j : j + 1] * w[j : j + 1]
-            acc = acc + x_r * w[hist : hist + 1] + bias
-            if silu:
-                acc = jax.nn.silu(acc)
-            xc_rows.append(acc.astype(proj_ref.dtype).astype(jnp.float32))
-            conv_ring[ring, r] = jnp.concatenate([win[1:], x_r], axis=0)
-        xc = jnp.concatenate(xc_rows, axis=0)
+        # path, each tap one (rows, conv_dim) slab. Rows >= n compute on stale
+        # buffers and are never written.
+        acc = conv_ring[ring, 0] * w[0:1]
+        for j in range(1, hist):
+            acc = acc + conv_ring[ring, j] * w[j : j + 1]
+        acc = acc + x_new * w[hist : hist + 1] + bias
+        if silu:
+            acc = jax.nn.silu(acc)
+        xc = acc.astype(proj_ref.dtype).astype(jnp.float32)
+        for j in range(hist - 1):
+            conv_ring[ring, j] = conv_ring[ring, j + 1]
+        conv_ring[ring, hist - 1] = x_new
         xdt_t = (xc[:, :hp] * per_head_lanes(dt)).T  # (H * P, rows)
 
         y_rows = []
@@ -251,8 +252,11 @@ def mamba2_decode_vmem_bytes(
     conv_state_shape: tuple[int, ...],
     ssm_state_shape: tuple[int, ...],
 ) -> int:
-    """VMEM held by one ``mamba2_decode_step`` call: its VMEM operands and scratch."""
-    _, hist, conv_dim = conv_state_shape
+    """VMEM held by one ``mamba2_decode_step`` call: its VMEM operands and scratch.
+
+    ``conv_state_shape`` is the kernel operand's tap-major ``(K - 1, S, conv_dim)``.
+    """
+    hist, _, conv_dim = conv_state_shape
     _, n_heads, head_dim, d_state = ssm_state_shape
     rows = pl.cdiv(num_rows, _BLOCK_ROWS) * _BLOCK_ROWS
     conv_row = hist * conv_dim * 4
@@ -260,7 +264,9 @@ def mamba2_decode_vmem_bytes(
     return (
         rows * row_width * (jnp.dtype(proj_dtype).itemsize + 4)  # proj, proj_buf
         + rows * n_heads * head_dim * 4  # y
-        + (_RING * _BLOCK_ROWS + 1) * (conv_row + ssm_row)  # rings, zero rows
+        + (_RING * _BLOCK_ROWS + 1) * ssm_row  # state ring, zero state
+        # Window ring; the (K - 1, 1, conv_dim) zero window pads to 8 sublanes.
+        + (_RING * _BLOCK_ROWS + 8) * conv_row
         + 4 * conv_dim * 4  # weight and bias, upper bound
     )
 
@@ -295,7 +301,8 @@ def mamba2_decode_step(
       proj: ``(R, F)`` in_proj rows, one per request, ``R % 8 == 0``; the conv
         input is ``proj[:, x_offset : x_offset + conv_dim]`` and the raw dt is
         ``proj[:, dt_offset : dt_offset + H]``.
-      conv_state: ``(S, K - 1, conv_dim)`` float32 conv window cache.
+      conv_state: ``(K - 1, S, conv_dim)`` float32 conv window cache, tap-major
+        (``jnp.swapaxes`` of the slot-major cache, which TPU stores this way).
       ssm_state: ``(S, H, P, N)`` float32 SSM state cache.
       conv_weight: ``(K, conv_dim)`` tap-major depthwise conv weight.
       conv_bias: ``(1, conv_dim)``.
@@ -315,7 +322,7 @@ def mamba2_decode_step(
     num_rows, row_width = proj.shape
     if num_rows % _BLOCK_ROWS:
         raise ValueError(f"Expected a multiple of {_BLOCK_ROWS} rows, got {num_rows}.")
-    _, hist, conv_dim = conv_state.shape
+    hist, _, conv_dim = conv_state.shape
     _, n_heads, head_dim, d_state = ssm_state.shape
     kernel = functools.partial(
         _mamba2_decode_kernel,
@@ -328,9 +335,9 @@ def mamba2_decode_step(
     f32 = jnp.float32
     scratch = [
         pltpu.VMEM((num_rows, row_width), f32),
-        pltpu.VMEM((hist, conv_dim), f32),
+        pltpu.VMEM((hist, 1, conv_dim), f32),
         pltpu.VMEM((n_heads, head_dim, d_state), f32),
-        pltpu.VMEM((_RING, _BLOCK_ROWS, hist, conv_dim), f32),
+        pltpu.VMEM((_RING, hist, _BLOCK_ROWS, conv_dim), f32),
         pltpu.VMEM((_RING, _BLOCK_ROWS, n_heads, head_dim, d_state), f32),
         pltpu.SemaphoreType.DMA((2, _RING, _BLOCK_ROWS)),
         pltpu.SemaphoreType.DMA((2, _RING, _BLOCK_ROWS)),

@@ -73,11 +73,18 @@ def _use_decode_kernel(
             num_rows,
             projected_states.shape[1],
             projected_states.dtype,
-            conv_state.shape,
+            _tap_major(conv_state).shape,
             recurrent_state.shape,
         ),
         pltpu.get_tpu_info().vmem_capacity_bytes,
     )
+
+
+def _tap_major(conv_state: jax.Array) -> jax.Array:
+    """``(S, K - 1, D)`` conv cache as ``(K - 1, S, D)``: TPU lays the cache out
+    tap-major (its ``K - 1`` rows would pad a tile), so this swap is a bitcast
+    and the decode kernel reads the cache with no relayout copy."""
+    return jnp.swapaxes(conv_state, 0, 1)
 
 
 def _use_ragged_ssd(
@@ -386,7 +393,7 @@ def run_jax_mamba_mixer_local(
         )
         y, decode_conv_state, decode_recurrent_state = mamba2_decode_step(
             jnp.pad(j_projected_states[:k_cap], ((0, rows - k_cap), (0, 0))),
-            conv_state,
+            _tap_major(conv_state),
             recurrent_state,
             jnp.swapaxes(j_conv_weight[:, 0, :], 0, 1),
             conv_bias.reshape(1, tped_conv_size),
@@ -402,7 +409,8 @@ def run_jax_mamba_mixer_local(
             y[:k_cap].astype(j_projected_states.dtype),
             ((0, num_tokens - k_cap), (0, 0)),
         )
-        return decode_conv_state, decode_recurrent_state, y
+        # Back to slot-major: the inverse of `_tap_major`, also a bitcast.
+        return jnp.swapaxes(decode_conv_state, 0, 1), decode_recurrent_state, y
 
     if _use_decode_kernel(
         projected_states=j_projected_states,

@@ -95,7 +95,7 @@ def test_decode_step_matches_reference(num_rows, n, n_groups):
 
     y, new_conv, new_ssm = mamba2_decode_step(
         proj,
-        jnp.asarray(conv),
+        jnp.swapaxes(jnp.asarray(conv), 0, 1),
         jnp.asarray(ssm),
         w,
         b,
@@ -110,5 +110,7 @@ def test_decode_step_matches_reference(num_rows, n, n_groups):
         proj, conv, ssm, w, b, heads, n, reads, slots, n_groups=n_groups
     )
     np.testing.assert_allclose(np.asarray(y), ref_y, rtol=1e-5, atol=1e-4)
-    np.testing.assert_allclose(np.asarray(new_conv), ref_conv, rtol=0, atol=0)
+    np.testing.assert_allclose(
+        np.swapaxes(np.asarray(new_conv), 0, 1), ref_conv, rtol=0, atol=0
+    )
     np.testing.assert_allclose(np.asarray(new_ssm), ref_ssm, rtol=1e-5, atol=1e-5)
