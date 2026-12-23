@@ -50,7 +50,7 @@ def _tree(partials, cores):
     return np.stack(out), x_first, y_first
 
 
-def _scattered_on_8_ranks():
+def _scattered_on_8_ranks(width=WIDTH):
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -70,7 +70,7 @@ def _scattered_on_8_ranks():
     middle = rng.integers(-8, 9, (RANKS, rows, DEPTH)).astype(np.float32)
     # Each rank's partials are exact (integers times a power of two); sums round.
     w = (
-        rng.integers(-8, 9, (RANKS, DEPTH, WIDTH))
+        rng.integers(-8, 9, (RANKS, DEPTH, width))
         * (2.0 ** (5 * np.arange(RANKS)))[:, None, None]
     )
     partials = np.einsum("rtk,rkn->rtn", middle, w).astype(np.float32)
@@ -111,7 +111,8 @@ def _scattered_on_8_ranks():
     )[:8]
 
 
-def test_dense_down_scattered_matches_xlas_tree_on_8_interpreted_ranks():
+@pytest.mark.parametrize("blocks", [3, 5])
+def test_dense_down_scattered_matches_xlas_tree_on_8_interpreted_ranks(blocks):
     root = Path(__file__).resolve().parents[3]
     env = {
         **os.environ,
@@ -123,7 +124,7 @@ def test_dense_down_scattered_matches_xlas_tree_on_8_interpreted_ranks():
     }
     code = (
         "from tests.megakernel.kimi_k3 import test_dense_down_scatter as t; "
-        "t._scattered_on_8_ranks()"
+        f"t._scattered_on_8_ranks({blocks * BLOCK})"
     )
     done = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True

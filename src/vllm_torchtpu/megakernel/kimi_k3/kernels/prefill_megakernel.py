@@ -8060,6 +8060,8 @@ def dense_down(middle, w, *, tile_rows=DENSE_DOWN_TILE_ROWS, block_cols=DENSE_DO
 DENSE_SCATTER_WINDOWS = frozenset({8192})
 DENSE_SCATTER_TILES = 16  # each column block's units: the 8 ranks' two row halves
 DENSE_SCATTER_STEPS = 14  # each column block's adds: 8 chip, 4 first-axis, 2 last-axis
+SUM_BUFFERS = 8  # one for each of a block's 6 forwarded sums, 2 for the stored ones
+SUM_SENT, SUM_STORED = 1, 2  # what a sum buffer's DMA in flight does with it
 
 
 def xla_scatter_tree(cores):
@@ -8072,7 +8074,7 @@ def xla_scatter_tree(cores):
 
 
 def _dense_down_scatter_kernel(table, x, w, out, partials, landing, lhs, weights, staged, own, received, acc,
-                               lhs_sems, weight_sems, staged_sems, load_sems, acc_sems, recv_sems, done, *,
+                               lhs_sems, weight_sems, staged_sems, load_sems, acc_sems, recv_sems, done, pending, *,
                                axis_name, tile_rows, block_cols):
     """``out`` = this rank's rows of the sum over ranks of ``x @ w`` (F32),
     each element summed in XLA's tree (see DENSE_SCATTER_WINDOWS). ``table``:
@@ -8081,10 +8083,11 @@ def _dense_down_scatter_kernel(table, x, w, out, partials, landing, lhs, weights
     A unit is one rank's row half (``tile_rows`` rows) in one column block,
     named by its owner's core and its half. Each column block computes its 16
     units, the 8 owned on the chip partner's side first, each sent to the chip
-    partner (``landing``) as it lands, the rest kept in ``partials``. During
-    the next block's products (after the last one, alone) each rank runs the
-    block's 14 adds, one a product: 8 chip sums (those it forwards first),
-    4 first-axis sums, 2 last-axis sums into ``out``. Each sum overwrites its
+    partner (``landing``) as it lands, the rest kept in ``partials``. Each
+    rank runs a block's 14 adds one a product (after the last product, alone):
+    its 8 chip sums (those it forwards first) during the next block's products,
+    its 4 first-axis sums a block later, its 2 last-axis sums into ``out`` a
+    block after that (``step_block``). Each sum overwrites its
     unit in ``partials`` or goes on to the partner that adds it next. A unit's
     adds wait only for adds of an earlier level, which every rank runs first,
     and every landing slot is used once a call."""
@@ -8188,55 +8191,74 @@ def _dense_down_scatter_kernel(table, x, w, out, partials, landing, lhs, weights
     def wait_arrival(block, k):
         c, half = step_unit(k)
         at = step_slot(k, c, half)
-        pltpu.make_async_remote_copy(landing.at[block, at], landing.at[block, at], acc_sems.at[0, 0],
+        pltpu.make_async_remote_copy(landing.at[block, at], landing.at[block, at], acc_sems.at[0],
                                      recv_sems.at[block, at], device_id=(peers[0],),
                                      device_id_type=pl.DeviceIdType.MESH).wait_recv()
 
-    def step_ops(block, k, buf):
+    def step_block(window, k):
+        """The block whose add ``k`` runs in ``window``: a level a window, so
+        every unit an add waits for crossed its link a window earlier."""
+        return window - 1 - jnp.where(k < 8, 0, jnp.where(k < 12, 1, 2))
+
+    def step_valid(window, k):
+        block = step_block(window, k)
+        return (block >= 0) & (block < blocks)
+
+    def forwarded(k):
+        return (k < 4) | (k == 8) | (k == 9)
+
+    def sum_buffer(k):
+        """Each forwarded sum has its own buffer (its send then has a window to
+        finish); the sums stored locally alternate between two."""
+        return jnp.where(k < 4, k, jnp.where(forwarded(k), k - 4, 6 + k % 2))
+
+    def settle(buf):
+        """Wait for the DMA still reading sum buffer ``buf`` (any descriptor of
+        one unit's bytes waits for it: every sum DMA moves one unit)."""
+        kind = pending[buf]
+        when(kind == SUM_SENT, lambda: pltpu.make_async_remote_copy(
+            acc.at[buf], landing.at[0, 0], acc_sems.at[buf], recv_sems.at[0, 0], device_id=(peers[0],),
+            device_id_type=pl.DeviceIdType.MESH).wait_send())
+        when(kind == SUM_STORED, lambda: pltpu.make_async_copy(
+            acc.at[buf], out.at[pl.ds(0, tile_rows), cols(0)], acc_sems.at[buf]).wait())
+        pending[buf] = 0
+
+    def start_sum(block, k, buf):
         """Add ``k``'s sum: forwarded (the chip sums the partners add first, then
         the first-axis sums the owners add), kept in ``partials``, or the result."""
         c, half = step_unit(k)
         across_x = jnp.where(k < 4, half == 0, half == 1)
         to = jnp.where(across_x, peers[1], peers[2])
         at = jnp.where(k < 4, slot(1, c, half), slot(2, c, half))
-        forwarded = (k < 4) | (k == 8) | (k == 9)
         kept = ((k >= 4) & (k < 8)) | (k == 10) | (k == 11)
-        return (
-            (forwarded, lambda: pltpu.make_async_remote_copy(
-                acc.at[buf], landing.at[block, at], acc_sems.at[1, buf], recv_sems.at[block, at],
-                device_id=(to,), device_id_type=pl.DeviceIdType.MESH)),
-            (kept, lambda: pltpu.make_async_copy(
-                acc.at[buf], partials.at[kept_rows(c, half), cols(block)], acc_sems.at[2, buf])),
-            (k >= 12, lambda: pltpu.make_async_copy(
-                acc.at[buf], out.at[pl.ds(half * tile_rows, tile_rows), cols(block)], acc_sems.at[3, buf])),
-        )
+        when(forwarded(k), lambda: pltpu.make_async_remote_copy(
+            acc.at[buf], landing.at[block, at], acc_sems.at[buf], recv_sems.at[block, at],
+            device_id=(to,), device_id_type=pl.DeviceIdType.MESH).start())
+        when(kept, lambda: pltpu.make_async_copy(
+            acc.at[buf], partials.at[kept_rows(c, half), cols(block)], acc_sems.at[buf]).start())
+        when(k >= 12, lambda: pltpu.make_async_copy(
+            acc.at[buf], out.at[pl.ds(half * tile_rows, tile_rows), cols(block)], acc_sems.at[buf]).start())
+        pending[buf] = jnp.where(forwarded(k), SUM_SENT, SUM_STORED)
 
-    def wait_forward(block, k):
-        (forwarded, forward), _, _ = step_ops(block, k, k % 2)
-        when(forwarded, lambda: forward().wait_send())
-
-    def wait_kept(block, k):
-        _, (kept, keep), (last, result) = step_ops(block, k, k % 2)
-        when(kept, lambda: keep().wait())
-        when(last, lambda: result().wait())
-
-    def start_step(block, k):
-        # Every earlier sum is stored before this add reads its unit back.
-        when(k >= 1, lambda: wait_kept(block, k - 1))
-        when((k == 0) & (block >= 1), lambda: wait_kept(block - 1, k + DENSE_SCATTER_STEPS - 1))
+    # A unit an add reads back was stored a window earlier or more, and only the
+    # last two stored sums (of another block) can still be in flight.
+    def start_step(window, k):
+        block = step_block(window, k)
         wait_arrival(block, k)
         for copy in step_copies(block, k):
             copy.start()
 
-    def finish_step(block, k):
+    def finish_step(window, k):
+        block = step_block(window, k)
         for copy in step_copies(block, k):
             copy.wait()
-        when(k >= 2, lambda: wait_forward(block, k - 2))  # the sum buffer's previous user
-        buf = k % 2
+        buf = sum_buffer(k)
+        settle(buf)
         acc[buf] = own[...] + received[...]
-        for cond, op in step_ops(block, k, buf):
-            when(cond, lambda op=op: op().start())
+        start_sum(block, k, buf)
 
+    for buf in range(SUM_BUFFERS):
+        pending[buf] = 0
     total = blocks * DENSE_SCATTER_TILES
     weight_copy(0, 0).start()
     lhs_copy(0, 0).start()
@@ -8253,19 +8275,27 @@ def _dense_down_scatter_kernel(table, x, w, out, partials, landing, lhs, weights
 
         lhs_copy(index, buf).wait()
         pl.when(index + 1 < total)(lambda: lhs_copy(index + 1, 1 - buf).start())
-        adding = (block >= 1) & (t < DENSE_SCATTER_STEPS)
-        pl.when(adding)(lambda: start_step(block - 1, t))
+        adding = (t < DENSE_SCATTER_STEPS) & step_valid(block, t)
+        pl.when(adding)(lambda: start_step(block, t))
         pl.when(index >= 2)(lambda: wait_staged(index - 2))
         staged[buf] = jnp.dot(lhs[buf], weights[wbuf], preferred_element_type=jnp.float32)
         start_staged(index, buf)
-        pl.when(adding)(lambda: finish_step(block - 1, t))
+        pl.when(adding)(lambda: finish_step(block, t))
 
     for index in (total - 2, total - 1):
         wait_staged(index)
-    for k in range(DENSE_SCATTER_STEPS):
-        start_step(blocks - 1, jnp.int32(k))
-        finish_step(blocks - 1, jnp.int32(k))
-    wait_kept(blocks - 1, jnp.int32(DENSE_SCATTER_STEPS - 1))
+
+    @pl.loop(blocks, blocks + 3)  # the last blocks' remaining adds, in the same order on every rank
+    def _(window):
+        @pl.loop(0, DENSE_SCATTER_STEPS)
+        def _(k):
+            @pl.when(step_valid(window, k))
+            def _():
+                start_step(window, k)
+                finish_step(window, k)
+
+    for buf in range(SUM_BUFFERS):
+        settle(buf)
     # Exit handshake: no rank signals the next call's barrier before its partners have left this one.
     for peer in peers:
         pl.semaphore_signal(done, 1, device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
@@ -8284,6 +8314,8 @@ def dense_down_scattered(middle, w, cores, *, axis_name, collective_id, tile_row
     if rows != 8 * 2 * tile_rows or width % block_cols or w.shape[0] != depth:
         raise ValueError("the scattered dense down takes two row tiles a rank and whole column blocks")
     blocks = width // block_cols
+    if blocks < 3:  # the adds of a block's three levels then each find the stores they read settled
+        raise ValueError("the scattered dense down takes three column blocks or more")
     table = jnp.asarray(np.concatenate([cores, np.argsort(cores)]).astype(np.int32))
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     unit = pltpu.VMEM((tile_rows, block_cols), jnp.float32)
@@ -8303,14 +8335,15 @@ def dense_down_scattered(middle, w, cores, *, axis_name, collective_id, tile_row
                 pltpu.VMEM((2, tile_rows, block_cols), jnp.float32),
                 unit,
                 unit,
-                pltpu.VMEM((2, tile_rows, block_cols), jnp.float32),
+                pltpu.VMEM((SUM_BUFFERS, tile_rows, block_cols), jnp.float32),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((2, 2)),
                 pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA((4, 2)),
+                pltpu.SemaphoreType.DMA((SUM_BUFFERS,)),
                 pltpu.SemaphoreType.DMA((blocks, DENSE_SCATTER_STEPS)),
                 pltpu.SemaphoreType.REGULAR,
+                pltpu.SMEM((SUM_BUFFERS,), jnp.int32),
             ),
         ),
         compiler_params=pltpu.CompilerParams(collective_id=collective_id, vmem_limit_bytes=64 * 1024**2),
