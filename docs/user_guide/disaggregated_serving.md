@@ -170,7 +170,42 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 
 ---
 
-## 4. Reference Launch Scripts & GKE Manifests
+## 4. Decode-Leg Scheduler (`PrefixAwareScheduler`)
+
+`--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler` admits, among the first 64 waiting requests, the one with the fewest uncached prompt tokens first (preempted requests before all others). On a decode instance (`kv_role="kv_consumer"`) it also:
+
+* **Runs decoding requests before partial prefills.** Each step moves the decoding requests ahead of the prefilling ones in `running`, keeping their order, so a prefill chunk cannot take the step's token budget first. vLLM's FCFS preemption takes the last running request, so under KV cache pressure a request that is still prefilling is preempted (or, under section 3, aborted) before any decoding one.
+* **Promotes in both waiting queues.** Once per step, before vLLM's waiting scan, the warmest request of `kv_holding_waiting` and of `waiting` moves to the head of its queue. `async_kv_waiting` (vLLM's `--max-num-inflight-kv-loads`) is not reordered.
+* **Memoises prefix-cache lookups across steps.** A `find_longest_cache_hit` result is reused while none of the block hashes it probed has changed. The patch registry's two `prefix_change_log` entries keep the epoch and the change log on the scheduler's block pool only. The first 64 reuses are checked against a fresh lookup, and a mismatch turns the memo off. The memo stays off when a KV cache manager has a block pool of its own.
+* **Packs long prompt ids** of plain-text requests with at least 1,024 prompt tokens into one int32 buffer, when they are a Python list. vLLM 0.34 already keeps prompt ids in an int32 `TokenBuffer`, which is left as is.
+* **Logs telemetry** once a minute (below).
+
+Any other engine (no KV transfer, `kv_producer` or `kv_both`) keeps the warmest-first admission alone.
+
+Do not set this scheduler on a pipeline-parallel (PP > 1) instance: the platform then keeps the configured class and turns its pipeline chunk sizing off. Leave `--scheduler-cls` unset there, so that the platform installs its pipeline chunk scheduler.
+
+### Telemetry
+
+On a decode instance the scheduler logs one line a minute:
+
+```text
+prefix-scheduler telemetry: decoding=<n> prefilling=<n> sched_tokens=<n> stop=<reason> min_steps=<n> min_small_steps_waiting=<n> min_stops=<reason>:<count>,...
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `decoding`, `prefilling` | Running requests that decode, or still prefill, after the sampled step. |
+| `sched_tokens` | Tokens scheduled in the sampled step. |
+| `stop` | What ended vLLM's waiting scan in the sampled step: `align0` (the head request's Mamba block-aligned chunk came out 0 tokens), `idle` (nothing waited), `preempted`, `max_running`, `budget` (no token budget left), `drained` (every waiting request was admitted or deferred) or `other`. |
+| `min_steps` | Steps since the previous line. |
+| `min_small_steps_waiting` | Steps that started with requests waiting, scheduled at most two KV cache blocks of tokens, and left a request that vLLM has not deferred waiting. |
+| `min_stops` | The `stop` of each step that started with requests waiting, counted by reason. |
+
+A second line, `paw-memo telemetry: xstep=<on> xstep_hits=<n> computes=<n> verified=<n>`, reports the memo's counters. Running and waiting request counts and KV cache usage are in vLLM's own stats log.
+
+---
+
+## 5. Reference Launch Scripts & GKE Manifests
 
 | Script / Manifest | Description |
 | :--- | :--- |
@@ -183,7 +218,7 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 
 ---
 
-## 5. Key Raiden Environment Variables
+## 6. Key Raiden Environment Variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |

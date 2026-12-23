@@ -20,7 +20,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config import KVTransferConfig
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
@@ -75,6 +74,7 @@ def _make_scheduler(
         q.add_request(r)
     s.waiting = q
     s.kv_holding_waiting = FCFSRequestQueue()
+    s.async_kv_waiting = FCFSRequestQueue()
     s.running = []
     s.policy = SchedulingPolicy.FCFS
     s.WINDOW = window
@@ -368,6 +368,7 @@ def _make_step_scheduler(running, monkeypatch, budget=8192):
     s.running = list(running)
     s.waiting = FCFSRequestQueue()
     s.kv_holding_waiting = FCFSRequestQueue()
+    s.async_kv_waiting = FCFSRequestQueue()
     s.max_num_scheduled_tokens = budget
     s.kv_cache_manager = _kv_manager_with_free_blocks(4321)
     return s, seen
@@ -487,10 +488,31 @@ def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
     )
     assert s.schedule() is out
     (line,) = [x for x in lines if x.startswith("prefix-scheduler telemetry:")]
-    assert "running=2 waiting=0 decoding=1 prefilling=1 " in line
+    assert line.startswith("prefix-scheduler telemetry: decoding=1 prefilling=1 ")
     assert "stop=drained " in line
-    assert " pool_free=4321 " in line
+    # vLLM's own stats logger reports running, waiting and KV cache usage.
+    for field in ("running=", "waiting=", "pool_free="):
+        assert f" {field}" not in line
     assert "min_steps=1 min_small_steps_waiting=0 min_stops=drained:1" in line
+
+
+def test_a_step_with_requests_only_in_async_kv_waiting_is_waiting(monkeypatch):
+    """vLLM 0.34 keeps requests that may load KV asynchronously in
+    ``async_kv_waiting`` (with --max-num-inflight-kv-loads). A step that
+    leaves one there undeferred counts as a step with requests waiting: its
+    stop is not ``idle`` or ``drained``, and a short step is a small step."""
+    s, _ = _make_step_scheduler([_running_request("d1", 500, 501)], monkeypatch)
+    s.max_num_active_reqs = 32
+    s.num_waiting_for_streaming_input = 0
+    s.deferred_waiting = set()
+    s.block_size = 640
+    s._last_sched_log_t = float("inf")  # no telemetry line resets the counters
+    # vLLM's requests are hashable, as the deferred set needs.
+    s.async_kv_waiting.add_request(object())
+    assert s.get_request_counts() == (1, 1)
+    s.schedule()
+    assert s._tm["stops"] == {"other": 1}
+    assert s._tm["small_steps_waiting"] == 1
 
 
 @pytest.mark.parametrize(
@@ -514,34 +536,13 @@ def test_a_decode_leg_step_reads_vllms_scheduler_output_fields(monkeypatch, fiel
         s.schedule()
 
 
-def test_pool_free_is_read_from_vllms_block_pool():
-    """The telemetry line's ``pool_free`` is the free block count of vLLM's
-    block pool, read directly: a renamed method or a failing count raises
-    instead of logging ``pool_free=None``."""
-    assert callable(BlockPool.get_num_free_blocks)
-    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
-    s.kv_cache_manager = _kv_manager_with_free_blocks(17)
-    assert s._get_num_free_blocks() == 17
-    s.kv_cache_manager = SimpleNamespace(block_pool=SimpleNamespace())
-    with pytest.raises(AttributeError, match="get_num_free_blocks"):
-        s._get_num_free_blocks()
-
-    def failing_count():
-        raise RuntimeError("free block count failed")
-
-    s.kv_cache_manager = SimpleNamespace(
-        block_pool=SimpleNamespace(get_num_free_blocks=failing_count)
-    )
-    with pytest.raises(RuntimeError, match="free block count failed"):
-        s._get_num_free_blocks()
-
-
 def test_waiting_loop_stop_reason_and_admission_telemetry():
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
     s._is_kv_consumer = True
     s.running = []
     s.waiting = [object()]
     s.kv_holding_waiting = []
+    s.async_kv_waiting = []
     s.max_num_scheduled_tokens = 8192
     s.max_num_active_reqs = 32
     s.num_waiting_for_streaming_input = 0
@@ -558,9 +559,9 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     # The first stop of a waiting request wins; running requests are ignored.
     s._note_waiting_stop(SimpleNamespace(status=RequestStatus.RUNNING), "align0")
     assert s._step_wait_event is None
-    s._note_waiting_stop(SimpleNamespace(status=RequestStatus.WAITING), "lookahead0")
     s._note_waiting_stop(SimpleNamespace(status=RequestStatus.WAITING), "align0")
-    assert s._waiting_loop_stop_reason(out, 1) == "lookahead0"
+    s._note_waiting_stop(SimpleNamespace(status=RequestStatus.WAITING), "later")
+    assert s._waiting_loop_stop_reason(out, 1) == "align0"
 
     s._step_wait_event = None
     assert s._waiting_loop_stop_reason(out, 1) == "other"
@@ -575,22 +576,27 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     s.running = []
     s.waiting = []
     assert s._waiting_loop_stop_reason(out, 0) == "idle"
-    s.kv_holding_waiting = [object()]
-    assert s._waiting_loop_stop_reason(out, 0) == "drained"
-    s.kv_holding_waiting = []
+    # Undeferred requests in the other two queues are still waiting.
+    for queue in ("kv_holding_waiting", "async_kv_waiting"):
+        setattr(s, queue, [object()])
+        assert s._waiting_loop_stop_reason(out, 1) == "other"
+        s.deferred_waiting = set(getattr(s, queue))
+        assert s._waiting_loop_stop_reason(out, 1) == "drained"
+        s.deferred_waiting = set()
+        setattr(s, queue, [])
 
     s.waiting = [object()]
-    s._record_step_telemetry(out, 3, "lookahead0")
-    s._record_step_telemetry(out, 3, "lookahead0")
+    s._record_step_telemetry(out, 3, "align0")
+    s._record_step_telemetry(out, 3, "align0")
     s._record_step_telemetry(full, 0, "idle")
     # Every waiting request got in: a short step is not a small step then.
     s.waiting = []
     s._record_step_telemetry(out, 2, "drained")
-    text = s._admission_telemetry("lookahead0")
-    assert "stop=lookahead0" in text
-    assert " pool_free=250 " in text
+    text = s._admission_telemetry("align0")
+    assert "stop=align0" in text
+    assert "pool_free=" not in text
     assert "min_steps=4 min_small_steps_waiting=2" in text
-    assert "min_stops=lookahead0:2,drained:1" in text
+    assert "min_stops=align0:2,drained:1" in text
     # The per-minute counters restart after each telemetry line.
     text = s._admission_telemetry("idle")
     assert "min_steps=0" in text and "min_stops=-" in text
@@ -619,27 +625,19 @@ def test_a_zero_mamba_aligned_chunk_is_the_waiting_stop(monkeypatch, chunk):
     assert s._step_wait_event == (None if chunk else "align0")
 
 
-@pytest.mark.parametrize("chunk", [0, 640])
-def test_a_zero_lookahead_chunk_is_the_waiting_stop(monkeypatch, chunk):
-    """The override returns vLLM's chunk after the MTP lookahead reserve with
-    every argument passed on, and names ``lookahead0`` as the step's waiting
-    stop only when that chunk is 0 tokens."""
+def test_a_zero_lookahead_chunk_is_not_a_waiting_stop(monkeypatch):
+    """vLLM 0.34 requeues a request whose chunk comes out 0 tokens after the
+    MTP lookahead reserve and keeps scanning, so that names no waiting stop:
+    the scheduler takes vLLM's reserve as is."""
     from vllm.v1.core.sched.scheduler import Scheduler
 
-    seen = []
-
-    def base_reserve(self, *args):
-        seen.append(args)
-        return chunk
-
-    monkeypatch.setattr(Scheduler, "_reserve_prefill_lookahead", base_reserve)
+    monkeypatch.setattr(Scheduler, "_reserve_prefill_lookahead", lambda *a: 0)
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
     s._is_kv_consumer = True
     s._step_wait_event = None
     request = SimpleNamespace(status=RequestStatus.WAITING)
-    assert s._reserve_prefill_lookahead(request, 2048, 1000) == chunk
-    assert seen == [(request, 2048, 1000)]
-    assert s._step_wait_event == (None if chunk else "lookahead0")
+    assert s._reserve_prefill_lookahead(request, 2048, 1000) == 0
+    assert s._step_wait_event is None
 
 
 def test_local_prefix_hit_forwards_max_cache_hit_length(monkeypatch):

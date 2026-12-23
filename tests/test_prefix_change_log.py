@@ -32,6 +32,7 @@ import pytest
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
+    get_block_hash,
     make_block_hash_with_group_id,
 )
 
@@ -164,7 +165,7 @@ def test_the_unwritten_clear_logs_vllms_block_hash():
     key = make_block_hash_with_group_id(BlockHash(b"k" * 32), 0)
     cached, uncached = KVCacheBlock(0), KVCacheBlock(1)
     cached.block_hash = key
-    pool = SimpleNamespace(blocks=[cached, uncached])
+    pool = SimpleNamespace(blocks=[cached, uncached], cached_block_hashes_by_block={})
     d = pool.__dict__
     d[prefix_change_log.LOG] = []
     d[prefix_change_log.UNWRITTEN] = {0, 1}
@@ -174,4 +175,29 @@ def test_the_unwritten_clear_logs_vllms_block_hash():
 
     pool.blocks = [SimpleNamespace(block_id=0), uncached]
     with pytest.raises(AttributeError, match="block_hash"):
+        prefix_change_log.log_unwritten_clear(pool)
+
+
+def test_the_log_reads_vllms_keys_and_block_index_directly():
+    """A logged key is vLLM's ``get_block_hash`` of the cached key, for the
+    block's own key and every key ``cached_block_hashes_by_block`` holds for
+    it. That index is read directly: a pool without it raises instead of
+    leaving those keys out of the log."""
+    key = make_block_hash_with_group_id(BlockHash(b"k" * 32), 0)
+    other = make_block_hash_with_group_id(BlockHash(b"o" * 32), 1)
+    block = KVCacheBlock(0)
+    block.block_hash = key
+    pool = SimpleNamespace(blocks=[block], cached_block_hashes_by_block={0: {other}})
+    d = pool.__dict__
+    d[prefix_change_log.LOG] = []
+    d[prefix_change_log.UNWRITTEN] = {0}
+    d[prefix_change_log.EPOCH] = 1
+    prefix_change_log.log_unwritten_clear(pool)
+    assert d[prefix_change_log.LOG] == [
+        (2, get_block_hash(key)),
+        (2, get_block_hash(other)),
+    ]
+
+    del pool.cached_block_hashes_by_block
+    with pytest.raises(AttributeError, match="cached_block_hashes_by_block"):
         prefix_change_log.log_unwritten_clear(pool)

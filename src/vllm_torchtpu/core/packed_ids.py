@@ -11,25 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Packed int32 prompt token ids for the engine-core -> worker broadcast.
+"""Packed int32 prompt token ids for the engine-core to worker broadcast.
 
-``NewRequestData.prompt_token_ids`` is a Python list. Pickling it in the
-engine core and unpickling it in each of the 8 TP workers, then copying it
-element by element into ``InputBatch.token_ids_cpu``, costs ~7-8 ms per 94k
-prompt on the worker critical path. ``PackedPromptIds`` is an int32 ndarray
-whose pickle is a single inline ``bytes`` object; workers rebuild a plain
-read-only int32 ndarray with ``np.frombuffer`` (no per-element work), which
-``token_ids_cpu[row, :n] = ids`` copies with one memcpy.
-
-vLLM 0.34 also ships ``NewRequestData.prefill_token_ids``, which is the
-prompt list object itself while the request has no output tokens, so that
-the pickle carries the ids once. Packing replaces both attributes with the
-same array to keep that.
-
-Worker-side consumers on our path only need ``len()``, slicing/indexing and
-array assignment (``CachedRequestState.num_prompt_tokens`` / ``get_token_id``,
-``InputBatch.add_request``, M-RoPE ``len(input_tokens)``, and the output
-tokens after the prompt in ``prefill_token_ids``), which ndarrays support.
+``PackedPromptIds`` is an int32 ndarray that pickles as one ``bytes`` object;
+workers rebuild a read-only int32 ndarray with ``np.frombuffer``. Packing
+replaces a list in ``NewRequestData.prompt_token_ids``, and in
+``prefill_token_ids`` where it is the same list, so the ids travel once.
 """
 
 from array import array
@@ -66,15 +53,9 @@ def pack_prompt_ids(ids: Sequence[int]) -> PackedPromptIds | None:
 
 
 def _safe_to_pack(new_req) -> bool:
-    """Only plain text requests whose worker-side readers are known to accept
-    an ndarray. Excluded (kept as lists): multimodal (M-RoPE grid scan over
-    the ids), prompt embeds / mixed inputs, thinking_token_budget (upstream
-    ThinkingBudgetState compares list slices), prompt logprobs and custom
-    logits-processor args.
-
-    The fields are read directly: should the pinned vLLM rename one, the
-    AttributeError turns packing off (``_maybe_pack_prompt_ids``) instead of
-    packing a request that the field would have excluded."""
+    """Only plain-text requests whose worker-side readers accept an ndarray;
+    fields are read directly, so a renamed one raises and turns packing off.
+    """
     if new_req.mm_features:
         return False
     if new_req.prompt_embeds is not None:
@@ -92,10 +73,9 @@ def _safe_to_pack(new_req) -> bool:
 
 
 def pack_new_request_prompt_ids(scheduler_output, min_len: int = 1024) -> int:
-    """Replace list prompt ids of ``scheduled_new_reqs`` (len >= min_len) by
-    ``PackedPromptIds``, and ``prefill_token_ids`` too where it is the same
-    list. Only the NewRequestData attributes are replaced; the engine's Request
-    keeps its own list. Returns the number of tokens packed."""
+    """Packs the list prompt ids of ``scheduled_new_reqs`` with at least
+    ``min_len`` tokens; returns the number of tokens packed.
+    """
     packed = 0
     for new_req in scheduler_output.scheduled_new_reqs:
         ids = new_req.prompt_token_ids
