@@ -99,6 +99,9 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.core.kv_cache_compat import is_mamba_entry
 from vllm_torchtpu.distributed import utils as dist_utils
+from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+    _prefix_aware_load_enabled,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.metrics import (
     RaidenOffloadingConnectorStats,
@@ -467,11 +470,6 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         needs every child to agree before Stage-3 suffix loads can run. Gated
         on the prefix-aware flag so standalone offload keeps today's lookup.
         """
-        # Deferred: tpu_connector is heavy and only this property needs it.
-        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
-            _prefix_aware_load_enabled,
-        )
-
         return _prefix_aware_load_enabled()
 
     # Whether this connector drains the process-wide Raiden C++ sample buffer

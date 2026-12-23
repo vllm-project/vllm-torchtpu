@@ -2206,6 +2206,68 @@ def test_check_and_update_config_rejects_pcp_moe_without_expert_parallel(
         )
 
 
+@pytest.mark.parametrize(
+    ("kv_role", "prefix_caching", "flag", "client_skips", "inline_load", "match"),
+    [
+        ("kv_consumer", True, None, True, None, "TPU_RAIDEN_PREFIX_AWARE_LOAD=1"),
+        ("kv_consumer", True, "1", False, None, "TPU_RAIDEN_PREFIX_AWARE_LOAD=1"),
+        ("kv_consumer", True, "1", True, "1", "TPU_RAIDEN_INLINE_LOAD=1"),
+        ("kv_consumer", True, "1", True, None, None),
+        ("kv_consumer", False, None, True, "1", None),
+        ("kv_producer", True, None, True, "1", None),
+    ],
+    ids=[
+        "flag_off",
+        "client_without_dst_skip_bytes",
+        "inline_load",
+        "prefix_aware_loads",
+        "prefix_caching_off",
+        "prefill_replica",
+    ],
+)
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_dsv4_decode_prefix_caching_needs_prefix_aware_loads(
+    mock_prepare_env,
+    mock_apply_patches,
+    raiden_pd_env,
+    kv_role,
+    prefix_caching,
+    flag,
+    client_skips,
+    inline_load,
+    match,
+):
+    raiden_pd_env(
+        TPU_RAIDEN_DSV4_ADMISSION="1",
+        TPU_RAIDEN_TRANSFER_PARALLELISM="1",
+        TPU_RAIDEN_PREFIX_AWARE_LOAD=flag,
+        TPU_RAIDEN_INLINE_LOAD=inline_load,
+    )
+
+    def build():
+        with (
+            _device_left_unset(),
+            patch(
+                "vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation."
+                "_prefix_aware_load_supported",
+                return_value=client_skips,
+            ),
+        ):
+            VllmConfig(
+                cache_config=CacheConfig(enable_prefix_caching=prefix_caching),
+                kv_transfer_config=KVTransferConfig(
+                    kv_connector="TPURaidenConnector", kv_role=kv_role
+                ),
+            )
+
+    if match is not None:
+        with pytest.raises(ValueError, match=match):
+            build()
+    else:
+        build()
+
+
 @pytest.fixture
 def isolated_registry(monkeypatch):
     monkeypatch.setattr(patch_registry, "_applied", set())
