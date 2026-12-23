@@ -10,7 +10,7 @@ and every step runs in a pod through `.buildkite/kubernetes/run.sh`.
 | --- | --- | --- | --- |
 | `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR suites (two stages on a push that runs TPU; one stage for `/ci run` and the merge queue), `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
 | `vllm-torchtpu-nightly` | Daily 02:00 PT (pending: once `vllm-torchtpu-nightly-image` is renamed) | `pipeline_nightly.yml` | Builds candidate `ci`/`dev`/`prod` images, triggers `vllm-torchtpu-functional` and `vllm-torchtpu-performance` with the candidate `dev` and `prod` digests, promotes the tested digests (`latest`, `nightly-YYYYMMDD`, `lkg`) when both pass |
-| `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `functional` (auto-selected by slug; trigger sets `CI_SUITE=functional`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`, and `KUBE_OWNS_NIGHTLY=1` for the scheduled run only) | CPU checks, test wheels, unit, integration, verify, and light perf |
+| `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `functional` (auto-selected by slug; trigger sets `CI_SUITE=functional`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`, and `KUBE_OWNS_NIGHTLY=1` for the scheduled run only) | CPU checks, test wheels, unit, integration, and verify (no perf) |
 | `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `performance` (auto-selected by slug; trigger sets `CI_SUITE=performance`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`) | Light and heavy perf/eval |
 | `vllm-torchtpu-canary-vllm` | Daily 16:00 PT; triggered by `vllm-torchtpu-nightly` after a promotion | `vllm-canary` (auto-selected by slug) | Tests upstream vLLM `HEAD` and promotes LKG |
 | `vllm-torchtpu-canary-torchtpu` | Daily 02:00 UTC; triggered by `vllm-torchtpu-nightly` after a promotion | `default` + `torch-tpu` leg (auto-selected by slug); the schedule and the nightly's trigger add `NIGHTLY=1` | Daily `torch-tpu` wheel canary |
@@ -79,8 +79,43 @@ and `vllm-torchtpu-nightly` are not created in Buildkite yet.
 `tests/` in CPU pods (with `JAX_PLATFORMS=cpu` so JAX does not look for a TPU).
 `pipeline_tests.yml` runs tests marked `tpu_test` (or `multichip`) on TPU v7x
 slices (1x1x1 and 2x2x1). PR steps exclude `nightly` tests; nightly steps
-include them. Both use the CI image built by `pipeline_build.yml`. On a PR push
-that runs TPU, `bootstrap.py` uploads stage 0 (`pipeline_build.yml`, `pipeline_cpu.yml` and
+include them. The CPU and TPU unit-test steps use the CI image built by
+`pipeline_build.yml`.
+
+The tests under `tests/models/<model>/experimental/` (the Experimental tier,
+owned by its model-folder owners) are left out of the "Unit Tests - CPU",
+"Unit Tests - General" and "Unit Tests - Multichip" steps, PR and nightly
+alike, and run in steps of their own: "Unit Tests - Experimental Models - CPU",
+"Unit Tests - Experimental Models" and "Unit Tests - Experimental
+Multichip", each in a (PR) and a (Nightly) version. These experimental
+model-folder steps are `soft_fail`: a failure shows in the build but does not
+fail it, so it does not block other PRs. `nightly_report.sh` leaves them out
+of the steps a verified commit pair needs passed. Tests in other
+`experimental/` directories, such as `tests/kernels/experimental/` or
+`tests/experimental/`, are shared tests and stay in the blocking steps.
+The experimental CPU (PR) step runs in 12 shards with `split-by-example: true`
+(matching `Unit Tests - CPU (PR)` so PRs touching experimental models don't
+wait ~40–48 minutes on 3 shards), and the single-chip TPU step runs in one,
+since its ~170 cases take about 40 minutes of pytest in total. The experimental
+CPU (Nightly) step runs in 12 shards with `split-by-example: true` so `bktec`
+can split `megakernel/test_wholestep.py` (72 `nightly` cases, ~210 minutes
+unsplit) across shards alongside the ~238 minutes of other experimental CPU
+tests; it keeps `timeout_in_minutes: 300` as headroom while per-example timings
+seed.
+
+`bootstrap.py` sets `CI_EXPERIMENTAL_MODEL_TESTS` to `1` or `0` on every
+build, and the `if` of the experimental model-folder (PR) steps reads it at
+upload, so they go up only when it is `1`. It is `0` for a PR push, a `/ci
+run` or `/ci precheck` build (judged by its PR's changes), a merge-queue build
+or a post-merge commit build whose changes touch no file under
+`src/vllm_torchtpu/models/*/experimental/` or `tests/models/*/experimental/`
+(`select_pr_tests.is_experimental_model_file`) and neither
+`pipeline_cpu.yml` nor `pipeline_tests.yml`, which define the steps. A build
+whose changes `bootstrap.py` cannot read (a failed diff, a scheduled or canary
+build) and a nightly build get `1`. A value set on the build or pipeline is
+overwritten. The (Nightly) steps run on every nightly build.
+
+On a PR push that runs TPU, `bootstrap.py` uploads stage 0 (`pipeline_build.yml`, `pipeline_cpu.yml` and
 `pipeline_build_wheels.yml`) followed by a `wait` and an `upload-stages` step that
 uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
 `run-perf-eval` or `run-full-ci`) only after every stage-0 step (the image
@@ -199,12 +234,19 @@ file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
 `pipeline_integration.yml`; `*v7x_only` or `*heavy_v7x_only` in
 `pipeline_perf.yml`), so v6e's upload leaves it out.
 
-The sharded steps of `pipeline_tests.yml` report to one Test Engine suite,
-`tpu-ci`, for every generation. Its `tests` plugin sets `location-prefix` to
-the generation's name, so the suite records each generation's test durations
-under its own paths (`v6e/tests/...`, `v7x/tests/...`) and bktec balances a
-generation's shards on its own durations. A new generation gets its prefix from
-`TPU_GENERATION`.
+The sharded steps of `pipeline_cpu.yml` and `pipeline_tests.yml` report to one
+Test Engine suite, `tpu-ci`. Each step sets a distinct `location-prefix`
+(`cpu-pr/`, `cpu-nightly/`, and `${TPU_GENERATION}/<lane>/` such as
+`v7x/general-pr/` and `v7x/multichip-pr/`), so the suite records each lane's
+and generation's test durations under its own paths (`v7x/general-pr/tests/...`,
+`cpu-pr/tests/...`) and bktec balances every step's shards on its own
+durations. A new generation gets its prefix from `TPU_GENERATION`. Only
+canonical `main` and `main` merge-queue builds (`vllm-torchtpu-ci` with no
+overrides/canaries, and `vllm-torchtpu-functional` on `main` with no
+canary/commit/version overrides) upload results to `tpu-ci`; all other builds
+(PRs, vLLM/TorchTPU canaries, dev, and override builds) receive
+`upload-results: false` in their `tests` plugin config so `bktec` still splits
+shards without polluting flakiness or duration stats.
 
 The `integration` and `perf` lanes go up the same way as `tests`, once per
 generation in `TPU_GENERATION_FILES`: their eight-core steps take a v6e 2x4
@@ -230,10 +272,12 @@ run with it. Its heavy steps (multi-hour models, multi-host, P/D) run only when
 `bootstrap.py` sets `HEAVY_PERF=1`, which it substitutes into the YAML before
 upload. It is not a build setting: the suite decides it, else it follows
 `NIGHTLY`, so the `full` suite and the `run-full-ci` label run them, and
-`CI_SUITE=perf` runs them only with `NIGHTLY=1`. Two suites decide it
-themselves: `CI_SUITE=functional` (every lane, `NIGHTLY=1`, light perf only)
-for `vllm-torchtpu-functional`, and `CI_SUITE=performance` (image build and the
-perf lane, light and heavy) for `vllm-torchtpu-performance`. Either way, by
+`CI_SUITE=perf` runs them only with `NIGHTLY=1`. `CI_SUITE=functional`
+(`vllm-torchtpu-functional`) runs the non-perf lanes (`build`, `cpu`,
+`build_wheels`, `tests`, `integration`, `verify`) with `NIGHTLY=1` so light
+perf is not duplicated alongside `CI_SUITE=performance`
+(`vllm-torchtpu-performance`), which runs `build` and `perf` (light and heavy).
+Either way, by
 pipeline or by `CI_SUITE`, those two test the branch as it stands (a
 `[skip ci]` or docs-only last commit doesn't skip them) and run at the nightly
 class on `main`.
@@ -247,6 +291,29 @@ post-merge). On a PR,
 the suite labels `skip-tpu-ci`, `run-perf-eval`, and `run-full-ci` are mutually
 exclusive (`bootstrap.py` fails the build if more than one is set; `ready` and
 `oncall-fix` are orthogonal).
+
+`bootstrap.py` resolves marker eligibility once from `BuildContext` and
+publishes `main` to Buildkite meta-data (`CI_IMAGE_MARKER_PREFIX`), mirroring
+`TORCHTPU_NIGHTLY_LEG`. In `vllm-torchtpu-ci`,
+`.buildkite/scripts/setup_docker_env.sh` reads `CI_IMAGE_MARKER_PREFIX` and
+aliases the pushed or reused base CI image (`<commit>-<vllm><suffix>`, where
+`<suffix>` is empty for `dev` or `-prod` for `prod`) to
+`main-<commit>-<vllm><suffix>` on `main` builds (non-PR, non-`/ci`,
+non-merge-queue, non-tag, non-canary, full 40-character lowercase hex commit
+SHA matching `org.opencontainers.image.revision` and verified as an ancestor of
+`origin/main` when present, and no `CI_IMAGE` or `VLLM_COMMIT_HASH_OVERRIDE`
+overrides). The external outbound-only uBench evaluation poller triggered via
+`.github/workflows/ubench-eval.yml`
+([#4450](https://github.com/vllm-project/vllm-torchtpu/pull/4450)) reads these
+tags. For a `ref_type=main` run with `target_ref=<sha>`, the poller queries
+tags matching `main-<sha>*` in the `vllm-torchtpu-ci` Artifact Registry
+repository and resolves the matching tag to its immutable `@sha256` digest.
+
+Marker publication skips re-tagging when the marker tag already exists unless
+`CI_IMAGE_REBUILD=1` rebuilds the base image (in which case the marker tag is
+updated to the rebuilt image digest). It leaves `CI_IMAGE_TAG*` metadata
+unchanged and is advisory (a tagging failure logs a warning without failing the
+build).
 
 GitHub merge-queue builds (`BUILDKITE_MERGE_QUEUE_BASE_BRANCH`) and `/ci run`
 builds (`CI_RUN_TPU=1`, with optional `CI_EXTRAS=perf-eval,nightly-suite`) use
@@ -359,12 +426,15 @@ time doubles. (tpu-sync's API trigger from the `tpu-sync` golden workflow
 stays. A night that doesn't promote runs no canary; start one by hand if
 needed.)
 
-Each nightly and release image carries the commit it was built from in the
+Each nightly, release, and CI image built from a full 40-character commit SHA
+(`setup_docker_env.sh`) carries the commit it was built from in the
 `org.opencontainers.image.revision` label, which maps a tag that names no
-commit, such as a GAR `nightly-YYYYMMDD`, to one. An image built before the
-label was added has none: that covers tags pushed earlier, and releases from
-branches cut earlier, since a release branch runs the tooling it was cut with.
-Read the label without pulling the image (an image without it prints nothing):
+commit, such as a GAR `nightly-YYYYMMDD`, to one and lets CI tooling verify the
+full commit SHA from the manifest. An image built before the label was added (or
+a CI image built from a short or non-SHA ref) has none: that covers tags pushed
+earlier, and releases from branches cut earlier, since a release branch runs the
+tooling it was cut with. Read the label without pulling the image (an image
+without it prints nothing):
 
 ```bash
 docker buildx imagetools inspect <image>:<tag> \
@@ -396,8 +466,9 @@ On a plain PR build, `bootstrap.py` works out which of the PR TPU steps the
 change needs and can skip the rest. `scripts/select_pr_tests.py` makes the
 choice from the PR's changed files, using the rules in `ci_paths.yaml`:
 
-- `selectable_steps`: the PR TPU steps it may skip. Every other step always
-  runs.
+- `selectable_steps`: the PR TPU steps it may skip. Every other step runs,
+  except the experimental model-folder steps, which `bootstrap.py` leaves out
+  when `CI_EXPERIMENTAL_MODEL_TESTS=0` (no experimental model-folder change).
 - An integration script listed under `integration_scripts` needs only the
   steps that run it.
 - A docs file (`select_pr_tests.DOCS_RE`, the same pattern that makes
@@ -405,8 +476,10 @@ choice from the PR's changed files, using the rules in `ci_paths.yaml`:
   needs no TPU step.
 - A test file under `tests/` needs the two PR unit-test steps that collect it
   (`unit_tests_general_pr` and `unit_tests_multichip_pr`;
-  `test_speculative_decoding.py` maps to its own two steps). A test module
-  that other tests import from needs the full build.
+  `test_speculative_decoding.py` maps to its own two steps). A test file under
+  `tests/models/<model>/experimental/` needs no selectable step: those steps
+  leave it out, and the experimental model-folder steps that run it are not
+  selectable. A test module that other tests import from needs the full build.
 - Any other file, an empty diff, or a selector error runs every step.
 
 Skipped steps still show in the build, with a "Diff-aware selection" skip
@@ -432,7 +505,9 @@ The `CI_DIFF_AWARE_MODE` pipeline variable picks the mode:
 PR builds and `/ci run` builds of the plain PR suite select. Merge-queue,
 post-merge, nightly, release and `run-full-ci` builds, any build with
 `NIGHTLY=1`, and a build that tests another vLLM commit
-(`VLLM_COMMIT_HASH_OVERRIDE`) or a canary wheel always run every step.
+(`VLLM_COMMIT_HASH_OVERRIDE`) or a canary wheel skip no selectable step. The
+experimental model-folder (PR) steps follow `CI_EXPERIMENTAL_MODEL_TESTS` on
+every build (see "Lanes, labels, and scheduling").
 Post-merge and Nightly therefore catch a change whose needed step was
 skipped. The variable is temporary: once the split has run with no misses (no
 skipped step whose change then broke Nightly or post-merge), `on` becomes the
@@ -457,9 +532,18 @@ routed by the rules above instead. Recordings land under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/` and are uploaded as
 build artifacts after the step; a failed upload only warns. `ARTIFACTS_DIR`
 is left alone. A pod without `buildkite-agent` (the prod image), or one where
-the recorder cannot be installed, runs the step unrecorded. Steps that span
-several pods (`kubernetes/run_multihost.sh`) do not go through `run.sh` and
-are not recorded yet.
+the recorder cannot be installed, runs the step unrecorded. For multi-pod
+JobSet steps launched through `kubernetes/run_multihost.sh`, the two-replica
+GPC, P/D disagg, and Ray manifests record in `kubernetes/single_host_engine.sh`
+and `kubernetes/multihost_entry.sh`: each pod writes under
+`diff_aware_recordings/fnrec/<step key>/<parallel job>/<pod>/` (its role
+name, else its short hostname, or `host-<index>` on a Ray slice) so peers do
+not collide on artifact paths, and traps `SIGTERM` so peer pods torn down once
+the head succeeds still upload their recordings. The recorder writes each
+record as it happens, so a torn-down pod's recording keeps everything it ran;
+only its `#end` line, which marks a clean exit, is missing. The other
+multi-pod manifests (`--backend mp` / `mp_multihost_entry.sh`, `k3_1p1d.sh`,
+`disagg_engine.sh`) do not record.
 
 Bootstrap sets the variable on every step of the `tests` and `integration`
 lanes of a Nightly of main: the scheduled `NIGHTLY=1` build and a

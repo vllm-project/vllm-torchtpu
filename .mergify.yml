@@ -1,0 +1,41 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Temporary canary configuration for evaluating Mergify Merge Queue on
+# `mq-canary` ONLY. No rule matches `main`, so `main` stays
+# exclusively on GitHub Merge Queue.
+queue_rules:
+  - name: epic-precheck
+    batch_size: 3
+    batch_max_wait_time: 1 min
+    queue_conditions:
+      - base = mq-canary
+      - label = mergify-precheck
+      - "-label = mergify-queue"
+      - "-draft"
+    merge_conditions:
+      - check-success = buildkite/vllm-torchtpu-ci-mq-canary
+    merge_method: squash
+
+  - name: epic-default
+    batch_size: 3
+    batch_max_wait_time: 1 min
+    queue_conditions:
+      - base = mq-canary
+      - label = mergify-queue
+      - "-label = mergify-precheck"
+      - "-draft"
+    merge_conditions:
+      - check-success = buildkite/vllm-torchtpu-ci-mq-canary
+    merge_method: squash
