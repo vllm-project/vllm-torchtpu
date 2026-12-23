@@ -75,11 +75,26 @@ def test_vocab_shard_verify_tp_runs_candidate_steps(monkeypatch):
             },
             additional_config={VOCAB_PARALLEL_SAMPLING_KEY: "all"},
         )
+        prompt = [
+            "Repeat the phrase tensor parallelism twice: tensor parallelism, "
+            "tensor parallelism, "
+        ]
+        greedy_outs = llm.generate(
+            prompt,
+            sampling_params=SamplingParams(temperature=0.0, max_tokens=16),
+        )
+        steps_before_top1 = llm.collective_rpc(
+            lambda worker: list(worker.model_runner._shard_steps)
+        )
+        top1_outs = llm.generate(
+            prompt,
+            sampling_params=SamplingParams(temperature=0.8, top_k=1, max_tokens=16),
+        )
+        steps_after_top1 = llm.collective_rpc(
+            lambda worker: list(worker.model_runner._shard_steps)
+        )
         outs = llm.generate(
-            [
-                "Repeat the phrase tensor parallelism twice: tensor parallelism, "
-                "tensor parallelism, "
-            ],
+            prompt,
             sampling_params=SamplingParams(
                 temperature=0.8, top_k=64, top_p=0.95, max_tokens=16
             ),
@@ -100,6 +115,9 @@ def test_vocab_shard_verify_tp_runs_candidate_steps(monkeypatch):
             else:
                 os.environ[k] = val
 
+    assert all(len(o.outputs[0].token_ids) > 0 for o in greedy_outs)
+    assert top1_outs[0].outputs[0].token_ids == greedy_outs[0].outputs[0].token_ids
+    assert steps_after_top1[0][0] > steps_before_top1[0][0]
     assert all(len(o.outputs[0].token_ids) > 0 for o in outs)
     assert all(has_owner)
-    assert shard_steps[0][0] > 0
+    assert shard_steps[0][0] > steps_after_top1[0][0]

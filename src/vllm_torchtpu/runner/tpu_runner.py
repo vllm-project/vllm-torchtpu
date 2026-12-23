@@ -7322,7 +7322,11 @@ class TPUModelRunner(GPUModelRunner):
                         device=self.device,
                     )
 
-        if self._shard_head_owner is not None:
+        if (
+            self._pp_is_last
+            and not self.is_pooling_model
+            and self._shard_head_owner is not None
+        ):
             self._disable_shard_verify_if_sampling_drafter()
 
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):

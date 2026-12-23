@@ -540,7 +540,15 @@ def test_resolve_head_owner_rejections(monkeypatch, case, expected_reason):
     elif case == "lora":
         owner.logits_processor = object.__new__(LogitsProcessorWithLoRA)
     elif case == "custom_proc":
-        owner.logits_processor = torch.nn.Identity()
+        class _CustomProcessor(LogitsProcessor):
+            pass
+
+        with patch.object(
+            lp_module,
+            "get_current_vllm_config",
+            return_value=SimpleNamespace(model_config=None),
+        ):
+            owner.logits_processor = _CustomProcessor(VOCAB)
     elif case == "logits_as_input":
         owner = _owner(head, logits_as_input=True)
     elif case == "added_vocab":
@@ -650,7 +658,15 @@ def test_load_model_disables_shard_verify_after_probabilistic_dspark_load(monkey
 
     events: list[str] = []
     warnings: list[str] = []
+    orig_get_vp_sampling = (
+        tpu_runner.distributed_sampling.get_vocab_parallel_sampling_config
+    )
     patch_load_model_deps(monkeypatch, torch.nn.Linear(1, 1), events)
+    monkeypatch.setattr(
+        tpu_runner.distributed_sampling,
+        "get_vocab_parallel_sampling_config",
+        orig_get_vp_sampling,
+    )
     monkeypatch.setattr(tpu_runner.envs, "TPU_GREEDY_TOP_TOKENS", False)
     monkeypatch.setattr(
         tpu_runner,
