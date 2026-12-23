@@ -12,21 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import argparse
+import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 
 from vllm_torchtpu.distributed import tpu_communicator as comm
 
 
 @pytest.fixture
-def communicator(monkeypatch):
+def stub_communicator_base(monkeypatch):
     def init(instance, *args, **kwargs):
         instance.use_all2all = False
 
     monkeypatch.setattr(comm.DeviceCommunicatorBase, "__init__", init)
+
+
+@pytest.fixture
+def communicator(stub_communicator_base):
     return comm.TpuDeviceCommunicator()
+
+
+@pytest.fixture
+def packed_communicator(stub_communicator_base):
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        additional_config={"tpu_moe_packed_dispatch": True},
+    )
+    with set_current_vllm_config(config):
+        return comm.TpuDeviceCommunicator()
 
 
 @pytest.mark.parametrize("use_all2all", [False, True])
@@ -313,7 +331,7 @@ def _other_rank(x):
 @pytest.mark.parametrize("is_sequence_parallel", [False, True])
 @pytest.mark.parametrize("world_size", [1, 2])
 def test_packed_dispatch_matches_two_gathers(
-    monkeypatch, communicator, world_size, is_sequence_parallel
+    monkeypatch, communicator, packed_communicator, world_size, is_sequence_parallel
 ):
     group = Mock(world_size=world_size)
     getter = "get_ep_group" if is_sequence_parallel else "get_dp_group"
@@ -325,14 +343,12 @@ def test_packed_dispatch_matches_two_gathers(
     hidden = torch.randn(3, 16, generator=generator).to(torch.bfloat16)
     logits = torch.randn(3, 5, generator=generator).to(torch.bfloat16)
 
-    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "0")
     expected = communicator.dispatch_router_logits(
         hidden, logits, is_sequence_parallel=is_sequence_parallel
     )
     unpacked_calls = group.all_gather.call_count
     group.all_gather.reset_mock()
-    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
-    result = communicator.dispatch_router_logits(
+    result = packed_communicator.dispatch_router_logits(
         hidden, logits, is_sequence_parallel=is_sequence_parallel
     )
 
@@ -368,14 +384,13 @@ def test_packed_dispatch_matches_two_gathers(
     ],
 )
 def test_packed_dispatch_keeps_two_gathers(
-    monkeypatch, communicator, hidden_shape, logits_shape, logits_dtype, reason
+    monkeypatch, packed_communicator, hidden_shape, logits_shape, logits_dtype, reason
 ):
     group = Mock(world_size=2)
     monkeypatch.setattr(comm, "get_dp_group", lambda: group)
     group.all_gather.side_effect = lambda x, dim: torch.cat(
         [x, _other_rank(x)], dim=dim
     )
-    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
     logs = []
     monkeypatch.setattr(
         comm.logger, "info_once", lambda msg, *args: logs.append(msg % args)
@@ -384,7 +399,7 @@ def test_packed_dispatch_keeps_two_gathers(
     hidden = torch.randn(hidden_shape, generator=generator).to(torch.bfloat16)
     logits = torch.randn(logits_shape, generator=generator).to(logits_dtype)
 
-    result = communicator.dispatch_router_logits(hidden, logits)
+    result = packed_communicator.dispatch_router_logits(hidden, logits)
 
     assert group.all_gather.call_count == 2
     expected = [torch.cat([x, _other_rank(x)]) for x in (hidden, logits)]
@@ -392,7 +407,7 @@ def test_packed_dispatch_keeps_two_gathers(
         assert actual.dtype == reference.dtype
         assert torch.equal(actual, reference)
     assert logs == [
-        f"TPU_MOE_PACKED_DISPATCH: the MoE dispatch keeps two all-gathers: {reason}."
+        f"tpu_moe_packed_dispatch: the MoE dispatch keeps two all-gathers: {reason}."
     ]
 
 
@@ -418,13 +433,11 @@ class _TwoRankGroup:
     ],
 )
 def test_packed_dispatch_compiles_without_a_graph_break(
-    monkeypatch, communicator, logits_dtype, gathers
+    monkeypatch, packed_communicator, logits_dtype, gathers
 ):
-    """The real flag read and fallback log, traced as vLLM compiles the
-    dispatch."""
+    """Trace the dispatch and fallback log outside the config context."""
     group = _TwoRankGroup()
     monkeypatch.setattr(comm, "get_dp_group", lambda: group)
-    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
     generator = torch.Generator().manual_seed(0)
     hidden = torch.randn(3, 16, generator=generator).to(torch.bfloat16)
     logits = torch.randn(3, 5, generator=generator).to(logits_dtype)
@@ -432,7 +445,7 @@ def test_packed_dispatch_compiles_without_a_graph_break(
     torch._dynamo.reset()
     try:
         fn = torch.compile(
-            communicator.dispatch_router_logits, backend="eager", fullgraph=True
+            packed_communicator.dispatch_router_logits, backend="eager", fullgraph=True
         )
         result = fn(hidden, logits)
     finally:
@@ -443,3 +456,75 @@ def test_packed_dispatch_compiles_without_a_graph_break(
     for actual, reference in zip(result, expected):
         assert actual.dtype == reference.dtype
         assert torch.equal(actual, reference)
+
+
+def _check_packed_dispatch(rank: int) -> dict:
+    from vllm.distributed import parallel_state
+
+    world = parallel_state.get_world_group()
+    backend = torch.distributed.get_backend(world.device_group)
+    gen = torch.Generator().manual_seed(0)
+    # Each rank checks both modes against the same rank-ordered CPU tensors.
+    hidden, logits = [
+        torch.randn(world.world_size, 16, width, generator=gen).bfloat16()
+        for width in (4096, 512)
+    ]
+    inputs = hidden[rank].to("tpu"), logits[rank].to("tpu")
+    for enabled in (False, True):
+        config = VllmConfig(additional_config={"tpu_moe_packed_dispatch": enabled})
+        with set_current_vllm_config(config):
+            group = parallel_state.init_model_parallel_group(
+                [list(range(world.world_size))],
+                world.local_rank,
+                backend,
+                group_name="dp",
+            )
+        parallel_state._DP = group
+        communicator = group.device_communicator
+        assert isinstance(communicator, comm.TpuDeviceCommunicator)
+        assert communicator._packed_dispatch is enabled
+        dispatch = communicator.dispatch_router_logits
+        torch.compiler.reset()
+        compiled = torch.compile(dispatch, backend="tpu", fullgraph=True, dynamic=False)
+        for fn in (dispatch, compiled):
+            got_hidden, got_logits = fn(*inputs)
+            for actual, expected in ((got_hidden, hidden), (got_logits, logits)):
+                torch.testing.assert_close(
+                    actual.cpu(), expected.flatten(0, 1), rtol=0, atol=0
+                )
+    return {}
+
+
+@pytest.mark.multichip
+@pytest.mark.spawns_tpu_workers
+def test_packed_dispatch_on_real_dp_group(tmp_path):
+    from tests.distributed.tpu_test_utils import (
+        launch_torchrun_workers,
+        read_worker_results,
+        torchrun_worker_env,
+    )
+
+    world_size = 8
+    script = Path(__file__).resolve()
+    completed = launch_torchrun_workers(
+        script,
+        tmp_path,
+        world_size=world_size,
+        env=torchrun_worker_env(world_size),
+        cwd=script.parents[2],
+        timeout=480,
+    )
+    read_worker_results(tmp_path, world_size, completed)
+    assert completed.returncode == 0, completed.stdout[-4000:]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--result-dir", type=Path, required=True)
+    args = parser.parse_args()
+    if args.worker:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from tests.distributed.tpu_test_utils import run_torchrun_worker
+
+        run_torchrun_worker(args.result_dir, _check_packed_dispatch)
