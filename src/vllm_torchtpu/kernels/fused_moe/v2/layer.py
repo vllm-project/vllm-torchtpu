@@ -1148,6 +1148,7 @@ def fused_ep_moe_v2(
         bool(commit_slab),
         bool(packed_scales),
         has_x_scale,
+        bool(tail_barrier),
         bool(presum_rows),
     )
     body, out_specs = {
