@@ -1060,7 +1060,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Token-axis chunk size for the GLM-5.2 / DSv4 StreamIndex top-k kernel.
     # Cutting the flat token axis into `chunk_tokens`-sized pieces lets each
     # chunk's SparseCore top-k overlap the next chunk's TensorCore scoring.
-    # Unset means unchunked: one single pass, no pipelining.
+    # Unset means unchunked: one single pass, no pipelining. Must be a multiple
+    # of the op's decode rows per block (16 for the unsharded GLM-5.2 indexer
+    # over a SEQ_ALONG_LANE cache, else 4).
     "TPU_STREAMIDX_CHUNK_TOKENS": env_positive_int_or_none(
         "TPU_STREAMIDX_CHUNK_TOKENS"
     ),

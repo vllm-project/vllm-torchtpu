@@ -93,6 +93,17 @@ STREAMIDX_ENABLE_EARLY_EXIT = True
 # StreamIdx block sizes as (decode, prefill, MIXED), tuned by microbenchmark.
 STREAMIDX_KV_PAGES_PER_BLOCK = (2, 2, 2)
 STREAMIDX_QUERIES_PER_BLOCK = (1, 128, 128)
+# Decode rows per block of the StreamIdx decode pass (`streamindex_topk`'s own
+# default).
+STREAMIDX_DECODE_ROWS_PER_BLOCK = 4
+# The unsharded (non-DCP) indexer's block sizes over a SEQ_ALONG_LANE cache.
+# Every pipeline step costs ~0.4 us however little it moves, and at 4 rows x
+# 2 pages a 9k-token decode row streams its keys at about a tenth of HBM
+# bandwidth. Measured on tpu7x at GLM-5.2's shapes (8-9k token rows), per
+# indexer layer: 52 decode rows 277 -> 126 us; 48 decode rows plus a 976-token
+# chunk at a 5.9k-token prefix 584 -> 374 us. Other layouts keep the defaults.
+STREAMIDX_SAL_KV_PAGES_PER_BLOCK = (12, 2, 8)
+STREAMIDX_SAL_DECODE_ROWS_PER_BLOCK = 16
 # MIXED-pass KV pages per block for small buckets when only the bq knob is set.
 STREAMIDX_SMALL_BUCKET_DEFAULT_BKVP = 8
 
@@ -102,6 +113,7 @@ def _streamidx_block_sizes(
     small_bucket_bq: int | None,
     small_bucket_bkvp: int | None,
     small_bucket_tokens: int,
+    kv_pages_per_block: tuple[int, int, int] = STREAMIDX_KV_PAGES_PER_BLOCK,
 ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """(num_kv_pages_per_block, num_queries_per_block) for a padded token bucket.
 
@@ -110,10 +122,10 @@ def _streamidx_block_sizes(
     to `small_bucket_tokens` take the small-bucket sizes instead.
     """
     if small_bucket_bq is None or num_tokens > small_bucket_tokens:
-        return STREAMIDX_KV_PAGES_PER_BLOCK, STREAMIDX_QUERIES_PER_BLOCK
+        return kv_pages_per_block, STREAMIDX_QUERIES_PER_BLOCK
     bkvp = small_bucket_bkvp or STREAMIDX_SMALL_BUCKET_DEFAULT_BKVP
     return (
-        STREAMIDX_KV_PAGES_PER_BLOCK[:2] + (bkvp,),
+        kv_pages_per_block[:2] + (bkvp,),
         STREAMIDX_QUERIES_PER_BLOCK[:2] + (small_bucket_bq,),
     )
 
@@ -527,8 +539,15 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
+            sal = kv_layout == KVLayout.SEQ_ALONG_LANE
             kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
-                q.shape[0], *small_bucket
+                q.shape[0],
+                *small_bucket,
+                (
+                    STREAMIDX_SAL_KV_PAGES_PER_BLOCK
+                    if sal
+                    else STREAMIDX_KV_PAGES_PER_BLOCK
+                ),
             )
             topk_indices = streamindex_topk(
                 q,
@@ -542,6 +561,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 compression_ratio=1,
                 num_kv_pages_per_block=kv_pages_per_block,
                 num_queries_per_block=queries_per_block,
+                decode_req_batch_size=(
+                    STREAMIDX_SAL_DECODE_ROWS_PER_BLOCK
+                    if sal
+                    else STREAMIDX_DECODE_ROWS_PER_BLOCK
+                ),
                 enable_early_exit=STREAMIDX_ENABLE_EARLY_EXIT,
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
