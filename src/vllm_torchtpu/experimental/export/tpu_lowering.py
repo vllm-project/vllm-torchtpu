@@ -45,8 +45,11 @@ _DTYPE_SPECS: tuple[_DtypeSpec, ...] = (
     _DtypeSpec("i8", torch.int8, "int8"),
     _DtypeSpec("ui8", torch.uint8, "uint8"),
     _DtypeSpec("i16", torch.int16, "int16"),
+    _DtypeSpec("ui16", getattr(torch, "uint16", None), "uint16"),
     _DtypeSpec("i32", torch.int32, "int32"),
+    _DtypeSpec("ui32", getattr(torch, "uint32", None), "uint32"),
     _DtypeSpec("i64", torch.int64, "int64"),
+    _DtypeSpec("ui64", getattr(torch, "uint64", None), "uint64"),
     _DtypeSpec("i1", torch.bool, "bool"),
     _DtypeSpec(
         "f8E4M3FN",
