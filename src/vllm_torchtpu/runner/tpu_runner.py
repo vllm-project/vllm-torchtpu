@@ -8145,22 +8145,27 @@ class TPUModelRunner(GPUModelRunner):
                 self._distributed_sampling_owner
             )
         )
+
+        def zeros(n: int, dtype: torch.dtype = torch.int32) -> torch.Tensor:
+            return torch.zeros(n, dtype=dtype, device=device)
+
+        # One tensor per argument, as SpecDecodeMetadata passes them: Dynamo
+        # guards on arguments being the same tensor, so a graph warmed on a
+        # shared tensor recompiles at the first verify step of its shape.
         with self._precompile_timed("distributed_verify"):
             for num_tokens, num_reqs in self._spec_verify_warm_pairs():
-                per_token = torch.zeros(num_tokens, dtype=torch.int32, device=device)
-                per_req = torch.zeros(num_reqs, dtype=torch.int32, device=device)
                 out = self.verify_distributed_topk_topp(
                     torch.zeros(
                         (num_tokens, hsize),
                         dtype=self._hidden_states_dtype,
                         device=device,
                     ),
-                    per_req,
-                    per_token,
-                    per_token,
-                    per_req,
-                    torch.zeros(num_tokens, dtype=torch.int64, device=device),
-                    per_token,
+                    zeros(num_reqs),
+                    zeros(num_tokens),
+                    zeros(num_tokens),
+                    zeros(num_reqs),
+                    zeros(num_tokens, torch.int64),
+                    zeros(num_tokens),
                     torch.ones((num_reqs, 1), dtype=torch.float32, device=device),
                     torch.full((num_reqs, 1), 20, dtype=torch.int32, device=device),
                     torch.full((num_reqs, 1), 0.95, dtype=torch.float32, device=device),

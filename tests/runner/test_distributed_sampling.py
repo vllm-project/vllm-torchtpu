@@ -38,6 +38,9 @@ from vllm_torchtpu.layers.adapter.sample import (
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.runner import distributed_sampling, tpu_runner
 from vllm_torchtpu.runner.model_adapters import ModelHooks
+from vllm_torchtpu.runner.speculative_decoding_manager import (
+    SpeculativeDecodingManager,
+)
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
@@ -1594,6 +1597,80 @@ def test_runner_verify_distributed_draws_one_uniform_table_per_chunk():
     assert seen["temps"].dtype == torch.float32
     assert seen["temps"][:2, 0].tolist() == pytest.approx([0.7, 0.0])
     assert int(seen["top_k"][0, 0]) == 20
+
+
+def test_precompiled_distributed_verify_graphs_serve_runtime_metadata():
+    """Each graph `_precompile_distributed_verify` warms is the one a verify
+    step of its shape runs: `_verify_distributed` on the metadata
+    `get_spec_decode_metadata` builds compiles nothing new."""
+    vocab, tp_size, hidden = 512, 2, 8
+    shard = _shards(torch.zeros(vocab, hidden), tp_size)[0]
+    owner = distributed_sampling.resolve_head_owner(
+        _Owner(shard, vocab), dp_lockstep=False
+    )
+    graphs: list[torch.fx.GraphModule] = []
+
+    def backend(gm, _example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    @torch.compile(backend=backend, fullgraph=True, dynamic=False)
+    def verify(h, bonus, target, draft, lengths, seg, grp, temps, k, p, u):
+        rows = bonus.shape[0]
+        total = h.float().sum() + temps.sum() + k.sum() + p.sum() + u.sum()
+        total = total + target.sum() + draft.sum() + seg.sum() + grp.sum()
+        return (bonus + lengths).unsqueeze(1).expand(rows, 4) + total.int()
+
+    runner = object.__new__(TPUModelRunner)
+    runner._distributed_sampling_owner = owner
+    runner.verify_distributed_topk_topp = verify
+    runner._verify_from_shards_supported = lambda _mode: True
+    runner.get_pcp_planner = lambda: SimpleNamespace(
+        uses_selected_logits_hidden_states=True
+    )
+    runner.model_config = SimpleNamespace(get_hidden_size=lambda: hidden)
+    runner._hidden_states_dtype = torch.bfloat16
+    runner.device = torch.device("cpu")
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    runner._mtp_prefill_only = False
+    runner.structured_decoding_manager = SimpleNamespace(
+        target_grammar_bitmask_cpu=torch.zeros(32, 1)
+    )
+    runner.num_tokens_paddings = [16, 32]
+    runner.num_reqs_paddings = [4, 8]
+    runner.max_num_reqs = 8
+    runner.check_recompilation = False
+    runner.vocab_size = vocab
+    runner._precompile_distributed_verify()
+    warmed = len(graphs)
+    assert runner._spec_verify_warm_pairs() == [(16, 4), (16, 8), (32, 8)]
+    assert warmed == 3
+
+    manager_runner = MagicMock()
+    manager_runner.device = runner.device
+    manager_runner.arange_np = np.arange(64, dtype=np.int32)
+    manager_runner.num_tokens_paddings = runner.num_tokens_paddings
+    manager_runner.input_ids_cpu = torch.arange(64, dtype=torch.int32)
+    for drafts, padded_num_reqs in (
+        ([3, 3, 3], 4),
+        ([3, 3, 2, 1, 0], 8),
+        ([3] * 6, 8),
+    ):
+        num_draft_tokens = np.array(drafts, dtype=np.int32)
+        md = SpeculativeDecodingManager(manager_runner).get_spec_decode_metadata(
+            num_draft_tokens=num_draft_tokens,
+            cu_num_scheduled_tokens=np.cumsum(num_draft_tokens + 1),
+            padded_num_reqs=padded_num_reqs,
+        )
+        runner.input_batch, _ = _make_batch(
+            *[SamplingParams(temperature=1.0, top_k=20, top_p=0.95)] * len(drafts),
+            vocab_size=vocab,
+        )
+        rows = md.target_logits_indices.shape[0]
+        hidden_states = torch.zeros((rows, hidden), dtype=torch.bfloat16)
+        with torch.no_grad():  # as sample_tokens
+            runner._verify_distributed(hidden_states, md, 0, len(drafts), None)
+    assert len(graphs) == warmed, "a verify step recompiled a warmed shape"
 
 
 def test_verify_from_shards_defers_to_a_model_that_owns_its_verify():
