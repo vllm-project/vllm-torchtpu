@@ -58,4 +58,20 @@ Plan `tp8_ep8` (one tpu7x 2x2x1 host) is pinned in `plans.py` and
 no prefix caching, no speculative decoding, no context parallelism and no
 unified KV block pool.
 
+`expert_placement_tp8_ep8.json` is a static EP8 placement of the routed
+experts for that plan, served with
+`TPU_EXPERT_PLACEMENT=<path to the file>` (`layers/adapter/expert_placement.py`).
+The router's expert popularity is skewed and differs per layer: on random-token
+prompts (`vllm bench serve --dataset-name random`, ISL 4958) one expert takes
+up to ~85% of a layer's tokens, and the checkpoint's contiguous blocks of 16
+experts give one rank up to 2.7x the mean routed rows of an 8192-token step.
+Every rank then waits for the busiest one in the TP all-reduce that closes the
+layer. The table moves experts between ranks (a permutation, 16 per rank) to
+balance the routed rows of large steps and the experts each rank reads in
+32-row decode steps, fitted on the routing of 24 random-token prompts (seed 1)
+with sampled continuations: it is tuned to that benchmark traffic, and real
+text routes differently. Placement moves experts between ranks; tokens select
+the same experts except on exact top-k ties, and the routed outputs are summed
+in another order, so outputs are not bit-identical to the unplaced model.
+
 `experimental/` holds no experimental variant yet.
