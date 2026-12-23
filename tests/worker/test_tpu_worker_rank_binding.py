@@ -957,51 +957,6 @@ def test_external_launcher_preserves_dp_global_rank_and_world():
     assert b.chip is None
     assert not b.chip_inherited
 
-    # Explicit TORCH_TPU_SLICE_* env vars matching the DP-global world are accepted.
-    b_slice = binding.get_tpu_worker_binding(
-        pc,
-        rank=4,
-        local_rank=4,
-        env={
-            binding.SLICE_RANK_ENV: "4",
-            binding.SLICE_LOCAL_RANK_ENV: "4",
-            binding.SLICE_WORLD_SIZE_ENV: "8",
-            binding.SLICE_LOCAL_WORLD_SIZE_ENV: "8",
-        },
-    )
-    assert b_slice.rank == 4
-    assert b_slice.world_size == 8
-    assert b_slice.init_rank == 4
-    assert b_slice.init_world_size == 8
-
-    # Double-multiplied slice world (world_size * dp_size = 16) is rejected.
-    with pytest.raises(ValueError, match="external_launcher world_size"):
-        binding.get_tpu_worker_binding(
-            pc,
-            rank=4,
-            local_rank=4,
-            env={
-                binding.SLICE_RANK_ENV: "4",
-                binding.SLICE_LOCAL_RANK_ENV: "4",
-                binding.SLICE_WORLD_SIZE_ENV: "16",
-                binding.SLICE_LOCAL_WORLD_SIZE_ENV: "8",
-            },
-        )
-
-    # Slice rank disagreeing with worker rank is rejected.
-    with pytest.raises(ValueError, match="differs from worker rank"):
-        binding.get_tpu_worker_binding(
-            pc,
-            rank=4,
-            local_rank=4,
-            env={
-                binding.SLICE_RANK_ENV: "5",
-                binding.SLICE_LOCAL_RANK_ENV: "5",
-                binding.SLICE_WORLD_SIZE_ENV: "8",
-                binding.SLICE_LOCAL_WORLD_SIZE_ENV: "8",
-            },
-        )
-
     # Out-of-bounds rank is rejected with diagnostic details.
     with pytest.raises(ValueError, match="rank=8.*world_size=8"):
         binding.get_tpu_worker_binding(

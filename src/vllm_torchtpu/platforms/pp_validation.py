@@ -166,6 +166,11 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     resolve_pipeline_slices(vllm_config)
     if parallel_config.pipeline_parallel_size <= 1:
         return
+    if parallel_config.distributed_executor_backend == "external_launcher":
+        raise NotImplementedError(
+            "Pipeline parallelism on TPU does not support "
+            "distributed_executor_backend='external_launcher'."
+        )
     for name, remedy in _REMOVED_PIPELINE_ENVS.items():
         if name in os.environ:
             raise ValueError(f"{name} has been removed; {remedy}")

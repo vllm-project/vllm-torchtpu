@@ -404,3 +404,13 @@ def test_a_pipeline_over_slices_rejects_external_launcher(mp_backend):
                 distributed_executor_backend="external_launcher",
             )
         )
+
+
+def test_pipeline_parallel_rejects_external_launcher():
+    with pytest.raises(
+        NotImplementedError,
+        match=r"Pipeline parallelism on TPU does not support.*external_launcher",
+    ):
+        validate_pipeline_parallel_config(
+            _config(pp=2, tp=1, distributed_executor_backend="external_launcher")
+        )

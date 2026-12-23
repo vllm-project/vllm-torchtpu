@@ -176,44 +176,14 @@ def test_external_launcher_rejects_pp_slices(
         )
 
 
-def test_external_launcher_skips_pre_worker_runai_memory_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_actual_config_one_rank_external_launcher_uses_uni(
+    monkeypatch, tmp_path
 ) -> None:
-    """external_launcher defers Run:AI cap to worker load and resolves from
-    LOCAL_WORLD_SIZE without double-multiplying dp_size."""
-    from vllm_torchtpu.model_loader_patches import (
-        TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
-        _default_runai_memory_limit,
-        _resolve_auto_runai_memory_limit,
-    )
-
     model_dir = _write_tiny_model(tmp_path)
-    monkeypatch.setenv("RANK", "0")
     monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
-    monkeypatch.delenv("RUNAI_STREAMER_MEMORY_LIMIT", raising=False)
-    monkeypatch.setenv(
-        "VLLM_ENABLE_V1_MULTIPROCESSING",
-        os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1"),
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    vllm_config = _make_vllm_config(
+        model_dir, tensor_parallel_size=1, data_parallel_size=1
     )
-    # 4 hosts x 8 cores (world_size=32): driver defers, worker caps for 8 local ranks.
-    config = _make_vllm_config(
-        model_dir,
-        tensor_parallel_size=8,
-        data_parallel_size=4,
-        load_format="runai_streamer",
-    )
-    assert TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY not in config.additional_config
-    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
-    assert _resolve_auto_runai_memory_limit(config) == _default_runai_memory_limit(8)
-
-    # Small job (DP=2 x TP=2 = 4) must clamp by job_ranks=4 (not 4 * 2 = 8).
-    small_config = _make_vllm_config(
-        model_dir,
-        tensor_parallel_size=2,
-        data_parallel_size=2,
-        load_format="runai_streamer",
-    )
-    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
-    assert _resolve_auto_runai_memory_limit(
-        small_config
-    ) == _default_runai_memory_limit(4)
+    assert vllm_config.parallel_config.distributed_executor_backend == "uni"
+    assert "WORLD_SIZE" not in os.environ

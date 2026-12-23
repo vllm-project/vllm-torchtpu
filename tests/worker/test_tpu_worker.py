@@ -986,7 +986,9 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
         num_gpu_blocks_override=None,
     )
     worker.parallel_config = SimpleNamespace(
-        data_parallel_size=1, enable_expert_parallel=expert_parallel
+        data_parallel_size=1,
+        enable_expert_parallel=expert_parallel,
+        distributed_executor_backend="mp",
     )
     worker.vllm_config = SimpleNamespace(kv_transfer_config=None)
     worker.devices = []
@@ -2799,3 +2801,50 @@ def test_init_device_external_launcher_devices_per_host(monkeypatch, mode):
 
 if __name__ == "__main__":
     _run_spawn_probes()
+
+
+def test_update_weights_external_launcher_dp_indexes_by_global_rank() -> None:
+    worker = TPUWorker.__new__(TPUWorker)
+    received = []
+    engine = SimpleNamespace(update_weights=lambda info: received.append(info))
+    worker._require_weight_transfer_engine = lambda: engine
+    worker.rank = 4
+    worker.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            distributed_executor_backend="external_launcher",
+            data_parallel_index=1,
+            world_size=8,
+        )
+    )
+    infos = [{"rank": i} for i in range(8)]
+    worker.update_weights(infos)
+    assert received == [{"rank": 4}]
+
+
+def test_determine_available_memory_external_launcher_reduces_before_compact_mamba(
+    monkeypatch,
+) -> None:
+    local, world_min = 7 * utils.GBYTES, 5 * utils.GBYTES
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=local, peer=local
+    )
+    worker.parallel_config.distributed_executor_backend = "external_launcher"
+
+    world_group = object()
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker._world_cpu_group", lambda: world_group
+    )
+    seen_groups = []
+
+    def _fake_min_over_group(value, group):
+        seen_groups.append((value, group))
+        return min(value, world_min)
+
+    monkeypatch.setattr(utils, "min_over_group", _fake_min_over_group)
+
+    result = worker.determine_available_memory()
+    assert seen_groups[-1] == (local, world_group)
+    worker.model_runner.kv_cache_manager.size_compact_mamba_kv_cache.assert_called_once_with(
+        world_min
+    )
+    assert result == world_min

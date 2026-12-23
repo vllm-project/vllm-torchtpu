@@ -420,6 +420,9 @@ class TPUWorker(WorkerBase):
             # external_launcher cohorts (1 node gather instead of per-rank), and
             # only drop TORCH_TPU_DEVICES_PER_HOST when it mismatches this
             # cohort's local_world_size or local_rank_offset > 0.
+            # TODO(https://github.com/google-pytorch/torch_tpu/issues/7891):
+            # Remove once TorchTPU GetNodeLocalStore no longer assumes a
+            # single ppid owns TORCH_TPU_DEVICES_PER_HOST local ranks.
             raw_dph = os.environ.get("TORCH_TPU_DEVICES_PER_HOST")
             if raw_dph is not None:
                 try:
@@ -872,6 +875,11 @@ class TPUWorker(WorkerBase):
             )
             local_available = sized
         available = utils.min_across_ep_dp(self.parallel_config, local_available)
+        if (
+            self.parallel_config.distributed_executor_backend == "external_launcher"
+            and (world_cpu_group := _world_cpu_group()) is not None
+        ):
+            available = utils.min_over_group(available, world_cpu_group)
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
         total_hbm_limit_cap_gb = round(budget.cap / utils.GBYTES, 2)
@@ -1424,9 +1432,12 @@ class TPUWorker(WorkerBase):
         engine = self._require_weight_transfer_engine()
         if isinstance(update_info, list):
             pc = self.vllm_config.parallel_config
-            local_update_info = update_info[
-                pc.data_parallel_index * pc.world_size + self.rank
-            ]
+            idx = (
+                self.rank
+                if pc.distributed_executor_backend == "external_launcher"
+                else pc.data_parallel_index * pc.world_size + self.rank
+            )
+            local_update_info = update_info[idx]
         else:
             local_update_info = update_info
         engine.update_weights(local_update_info)

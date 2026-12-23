@@ -233,14 +233,8 @@ def _slice_binding_from_env(
     slice_world = int(env[SLICE_WORLD_SIZE_ENV])
     slice_local_world = int(env[SLICE_LOCAL_WORLD_SIZE_ENV])
 
-    is_external = parallel_config.distributed_executor_backend == "external_launcher"
-    expected_world = world_size if is_external else world_size * dp_size
+    expected_world = world_size * dp_size
     if slice_world != expected_world:
-        if is_external:
-            raise ValueError(
-                f"{SLICE_WORLD_SIZE_ENV}={slice_world} does not match "
-                f"external_launcher world_size ({expected_world})."
-            )
         raise ValueError(
             f"{SLICE_WORLD_SIZE_ENV}={slice_world} does not match "
             f"world_size ({world_size}) x data_parallel_size ({dp_size}) "
@@ -311,22 +305,6 @@ def get_tpu_worker_binding(
             if parallel_config.data_parallel_index is not None
             else parallel_config.data_parallel_rank
         )
-        executor_binding = _slice_binding_from_env(
-            env,
-            parallel_config=parallel_config,
-            rank=rank,
-            dp_rank=dp_rank,
-            dp_size=dp_size,
-            pcp_size=pcp_size,
-            local_rank_offset=local_rank_offset,
-        )
-        if executor_binding is not None:
-            if executor_binding.rank != rank:
-                raise ValueError(
-                    f"External launcher slice rank ({executor_binding.rank}) "
-                    f"differs from worker rank ({rank})."
-                )
-            return executor_binding
         raw_local_world = env.get("LOCAL_WORLD_SIZE")
         if raw_local_world:
             local_world = int(raw_local_world)
