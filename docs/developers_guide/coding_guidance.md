@@ -107,7 +107,9 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   | `kernels/` | JAX/Pallas kernels, tuned tables, kernel-eligibility predicates | jax/pallas + small pure helpers (`utils.py`, `logger.py`). **No vLLM imports, no torch** (torch only inside dedicated adapter files, e.g. `vllm_adapter.py`, that bridge a kernel to the torch side), no env reads |
   | `layers/core/` | Shared numeric/layout logic usable from any front-end | jax first; keep torch and vLLM imports at the boundary and minimal |
   | `layers/adapter/` | The vLLM/torch-facing layer: quant methods, fused-MoE wiring, attention backends, `custom_ops/` jax_op bridges | torch, vLLM, layers/core, kernels |
-  | `megakernel/core/` | The megakernel library and its framework-free runtime contract (`megakernel/core/runtime/contract.py`) | jax/pallas + small pure helpers, as `kernels/`. **No vLLM imports, no torch, no `megakernel/adapter/`** |
+  | `megakernel/core/` | The megakernel library and its framework-free runtime contract (`megakernel/core/runtime/contract.py`) | Use relative imports within core. Limit absolute imports to the standard library, JAX/Pallas and NumPy. Do not import `vllm_torchtpu`, vLLM or torch. |
+  | `megakernel/advisor/` | Offline fusion and memory estimates | No torch. Only `chips.py` and `spec_bridge.py` may import JAX. |
+  | `roofline/` | Offline serving estimates | No vLLM, torch, `torch_tpu`, NumPy or absolute `vllm_torchtpu` imports. The only parent import is `from ..kernels.gdn.head_geometry import derive_gdn_head_geometry`. |
   | `megakernel/adapter/` | The torch / vLLM bridge for megakernel plugins: config and plugin loading, runner views, startup guards, agreements, the per-step driver | torch, vLLM, jax, `megakernel/core/`; the modules a model folder's `SPEC` imports (`plugin`, `hooks`, `errors`) stay stdlib-only at import |
   | `platforms/`, `runner/`, `worker/`, `executors/` | vLLM integration surface | thin translation only |
 
@@ -125,9 +127,14 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
 - **R-2.4** Name kernels and modules by **functionality, not by model**
   (`ragged_paged_attention/`, `quantized_matmul/`, `kernel_hd64.py`). A
   functional name states what it does, when it is useful, and what can be
-  deleted without collateral damage. A model-named kernel directory is only
-  acceptable for a genuinely model-specific architecture component, and it
-  must not become the home for reusable pieces — factor those out.
+  deleted without collateral damage. Under `kernels/` and other shared
+  directories, a model-named directory is only acceptable for a genuinely
+  model-specific architecture component, and it must not become the home for
+  reusable pieces — factor those out. A model directory (`models/<model>/`) may
+  hold that model's own code and its copies (R-3.2), even when another model
+  could use it later. When a second model needs it, the model's own code moves
+  to a shared home; a copy does not move, its changes merge into the shared
+  original it came from and the copy is deleted.
 - **R-2.5** **Write against the pinned versions.** The JAX / libtpu /
   torch-tpu / vLLM pins in `pyproject.toml` are load-bearing (startup patches
   in `env_override.py` and `__init__.py` depend on them). No `hasattr`/
@@ -146,9 +153,27 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   | Area | Read first |
   |---|---|
   | `kernels/` | R-2.3, R-2.4, and §1 (Performance) of [optimization_best_practices.md](optimization_best_practices.md) (perf evidence, tuned tables, envelopes) |
+  | `megakernel/` and model-specific megakernel code | R-2.8 (fusion and reuse), R-3.2 (model-owned copies) |
   | `layers/adapter/quantization/`, `layers/core/quantization.py` | §2 (Quantization) of [optimization_best_practices.md](optimization_best_practices.md) (numeric verification, memory validation) |
   | `env_override.py`, `__init__.py` startup patches, version pins in `pyproject.toml` | R-2.5, R-2.6 (pins are load-bearing) |
   | `platforms/`, `runner/`, `custom_ops/*_op.py` bridges | R-2.2 (interface files stay thin) |
+  | `models/` (adding a new model) | [model_directories.md](model_directories.md#adding-a-model-directory) (tracking issue or PR description with executable plan, target date, and DRI; PR description note asking a `models/` code owner to add the model to the model tracker; `@kyuyeunk`, `@qizzzh`, or `@Nanfang-Li` approval) |
+
+- **R-2.8** **Megakernel owns how operations run together, not what they mean.**
+    - Reuse shared math primitives when the fused schedule and R-2.1 permit.
+      Otherwise, explain the constraint in the PR and test both implementations
+      against the same reference.
+    - Share hardware facts, layout contracts, memory accounting and validation
+      across serving, `roofline/` and `megakernel/advisor/`. When core cannot
+      import a helper, pass the result through `megakernel/adapter/`. For
+      example, derive GDN head splits with `derive_gdn_head_geometry` from
+      `kernels/gdn/head_geometry.py` outside core and pass in the local counts.
+    - Keep fusion-specific DMA scheduling, VMEM allocation and operation ordering
+      in `megakernel/`. In `megakernel/advisor/`, report fusion scratch space
+      separately from the standalone operation's memory requirements.
+    - For a model-specific copy of shared megakernel code, follow R-3.2 and
+      include a consolidation plan in the PR. Name the owner, the shared target
+      and the condition for removing the copy.
 
 ## 3. Reuse upstream first
 
@@ -191,10 +216,27 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
     Moving `TPUModelRunner` onto Model Runner V2 retires the package
     ([tracking issue](https://github.com/vllm-project/vllm-torchtpu/issues/3723)).
 
-- **R-3.2** **No per-model forks of shared layers.** New models extend or
-  subclass the common attention/MoE/RoPE implementation — never carry private
-  copies. If the common path can't express what a model needs, extend the
-  common path.
+- **R-3.2** **Shared code is extended, not forked; model directories copy on
+  write.** In shared code, extend the common attention/MoE/RoPE layer or kernel
+  when it can't express what a model needs; do not add a near-copy next to it.
+  A model that needs to specialize a shared layer, op or kernel for itself may
+  copy it into its model directory (`models/<model>/`, or
+  `models/<model>/experimental/` while it is still being measured) and change
+  the copy there. A model directory is defined in [Model
+  directories](model_directories.md); the legacy `models/vllm/` package is not
+  one and takes no copies. Each copy that runs behind a `jax_op` (a kernel, op
+  or layer copy) goes under a `kernels/`, `ops/` or `adapter/` folder there
+  (for example `models/<model>/experimental/kernels/`), or the model directory
+  registers its path with `register_compile_cache_key`, because the compile
+  cache key hashes model-directory files only under those three folders and the
+  registered paths. The copy's header records the source path and commit. The
+  model owners own the copy from then on, including keeping it working when the
+  pinned vLLM changes, and the shared original stays unchanged for other
+  models. A change that helps other models goes into the shared original, and
+  when a second model needs a copy's changes they merge into the shared
+  original instead of the copy moving next to it (a near-copy); a bug fix in a
+  shared original or in one copy is checked against every copy made from the
+  same source.
 - **R-3.3** Shared logic has a designated home (`layers/core/quantization.py`,
   `layers/core/utils.py`, `utils.py`). When flagging duplication, name the
   exact target file, not just "dedupe".

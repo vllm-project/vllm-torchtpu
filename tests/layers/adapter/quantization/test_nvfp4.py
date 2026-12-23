@@ -73,6 +73,9 @@ class FakeRoutedExperts(RoutedExperts):
         self.moe_config.experts_per_token = experts_per_token
         self.moe_config.ep_size = 1
         self.moe_config.ep_rank = 0
+        self.moe_config.swiglu_alpha = 1.702
+        self.moe_config.swiglu_limit = 7.0
+        self.moe_config.swiglu_beta = 1.0
         self.moe_config.moe_parallel_config = MagicMock()
         self.moe_config.moe_parallel_config.use_ep = use_ep
         self.global_num_experts = num_experts
@@ -635,7 +638,11 @@ class TestNvfp4MoEMethod:
             assert mock_load.call_count == 2
             mock_reg.assert_called_once_with(layer, device=layer.w13_weight.device)
             mock_prebuild.assert_called_once_with(
-                topk_weights_float32=False, topk=2, activation="silu", use_ep=False
+                topk_weights_float32=False,
+                topk=2,
+                activation="silu",
+                use_ep=False,
+                has_global_scale=False,
             )
 
         assert layer.w13_weight.shape == (E, H, two_i)
@@ -866,3 +873,733 @@ class TestNvfp4MoEMethod:
             out = method.apply_monolithic(layer, x, router_logits)
             assert torch.equal(out, torch.ones(4, 64))
             mock_pipe.assert_called_once()
+
+    @pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e4m3fn])
+    def test_process_weights_compact_u8_opt_in_and_swigluoai_uninterleave(
+        self, monkeypatch, scale_dtype
+    ):
+        """Opt-in compact uint8 E4M3 scales + FP32 global scales hand off to apply."""
+        monkeypatch.setattr(envs, "MOE_REQUANTIZE_BLOCK_SIZE", None)
+        torch.manual_seed(11)
+
+        class _CompactNvfp4MoEMethod(VllmNvfp4MoEMethod):
+            allow_fused_ep: bool = False
+            _use_compact_u8_scales: bool = True
+
+        e_cnt, two_i, h_dim, group_size = 2, 32, 64, 16
+        inter = two_i // 2
+        layer = FakeRoutedExperts(
+            num_experts=e_cnt, activation="swigluoai_uninterleave", use_ep=True
+        )
+        # Non-uniform E4M3 values catch both `.to(uint8)` truncation and bad transpose.
+        raw_w13_fp8 = (torch.rand(e_cnt, two_i, h_dim // group_size) * 3.0 + 0.25).to(
+            torch.float8_e4m3fn
+        )
+        raw_w2_fp8 = (torch.rand(e_cnt, h_dim, inter // group_size) * 3.0 + 0.25).to(
+            torch.float8_e4m3fn
+        )
+        raw_g13 = torch.tensor([[0.5, 0.25], [0.125, 2.0]], dtype=torch.float32)
+        raw_g2 = torch.tensor([0.5, 0.25], dtype=torch.float32)
+
+        layer.w13_weight = torch.nn.Parameter(
+            torch.randint(0, 256, (e_cnt, two_i, h_dim // 2), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.randint(0, 256, (e_cnt, h_dim, inter // 2), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        w13_scale_param = (
+            raw_w13_fp8.view(torch.uint8).clone()
+            if scale_dtype == torch.uint8
+            else raw_w13_fp8.clone()
+        )
+        w2_scale_param = (
+            raw_w2_fp8.view(torch.uint8).clone()
+            if scale_dtype == torch.uint8
+            else raw_w2_fp8.clone()
+        )
+        layer.w13_weight_scale = torch.nn.Parameter(
+            w13_scale_param, requires_grad=False
+        )
+        layer.w2_weight_scale = torch.nn.Parameter(w2_scale_param, requires_grad=False)
+        layer.w13_weight_scale_2 = torch.nn.Parameter(
+            raw_g13.clone(), requires_grad=False
+        )
+        layer.w2_weight_scale_2 = torch.nn.Parameter(
+            raw_g2.clone(), requires_grad=False
+        )
+
+        method = _CompactNvfp4MoEMethod(
+            MagicMock(group_size=group_size),
+            MagicMock(has_bias=False, is_act_and_mul=True),
+        )
+
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.load_kmajor_fp4"
+            ) as mock_load,
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4._to_kernel_scale"
+            ) as mock_4d_scale,
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.register_experts_start_buffer",
+                side_effect=lambda lyr, device=None: lyr.register_buffer(
+                    "_experts_start", torch.tensor(0, dtype=torch.int32)
+                ),
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.prebuild_fused_moe_kernel"
+            ) as mock_prebuild,
+        ):
+            mock_load.side_effect = lambda t: torch.zeros(
+                t.shape[0], t.shape[-1] * 2, t.shape[1], dtype=torch.uint8
+            )
+            method.process_weights_after_loading(layer)
+
+            mock_4d_scale.assert_not_called()
+            mock_prebuild.assert_called_once_with(
+                topk_weights_float32=False,
+                topk=2,
+                activation="swigluoai",
+                use_ep=True,
+                has_global_scale=True,
+            )
+
+        assert method._compact_u8_active is True
+        assert layer.w13_weight_scale.dtype == torch.uint8
+        assert layer.w13_weight_scale.shape == (e_cnt, h_dim // group_size, two_i)
+        assert layer.w2_weight_scale.dtype == torch.uint8
+        assert layer.w2_weight_scale.shape == (e_cnt, inter // group_size, h_dim)
+        assert layer.w13_global_scale.dtype == torch.float32
+        assert layer.w13_global_scale.shape == (e_cnt, 1, two_i)
+        assert layer.w2_global_scale.dtype == torch.float32
+        assert layer.w2_global_scale.shape == (e_cnt, 1, h_dim)
+
+        eff_w13 = (
+            layer.w13_weight_scale.view(torch.float8_e4m3fn).to(torch.float32)
+            * layer.w13_global_scale
+        )
+        exp_g13 = torch.cat(
+            [
+                raw_g13[:, 0:1].unsqueeze(-1).expand(-1, 1, inter),
+                raw_g13[:, 1:2].unsqueeze(-1).expand(-1, 1, inter),
+            ],
+            dim=-1,
+        )
+        exp_w13 = raw_w13_fp8.to(torch.float32).transpose(-1, -2) * exp_g13
+        torch.testing.assert_close(eff_w13, exp_w13, rtol=0.0, atol=0.0)
+
+        eff_w2 = (
+            layer.w2_weight_scale.view(torch.float8_e4m3fn).to(torch.float32)
+            * layer.w2_global_scale
+        )
+        exp_w2 = raw_w2_fp8.to(torch.float32).transpose(-1, -2) * raw_g2.view(-1, 1, 1)
+        torch.testing.assert_close(eff_w2, exp_w2, rtol=0.0, atol=0.0)
+
+        # Verify load -> apply handoff forwards the installed global scales.
+        layer.moe_config.is_sequence_parallel = False
+        x = torch.randn(4, h_dim, dtype=torch.bfloat16)
+        router_logits = torch.randn(4, e_cnt, dtype=torch.bfloat16)
+        expected_out = torch.ones(4, h_dim, dtype=torch.bfloat16)
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.route",
+                return_value=(
+                    torch.full((4, 2), 0.5),
+                    torch.zeros((4, 2), dtype=torch.int32),
+                ),
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.enable_pipelined_collective_and_compute",
+                return_value=False,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.fused_moe_gmm",
+                return_value=expected_out,
+            ) as mock_gmm,
+        ):
+            out = method.apply_monolithic(layer, x, router_logits)
+        assert torch.equal(out, expected_out)
+        mock_gmm.assert_called_once()
+        assert mock_gmm.call_args.kwargs["w1_global_scale"] is layer.w13_global_scale
+        assert mock_gmm.call_args.kwargs["w2_global_scale"] is layer.w2_global_scale
+
+    @pytest.mark.parametrize("mode", ["requant_block", "fused_ep_op"])
+    def test_compact_u8_opt_in_falls_back_when_requantized_or_fused_ep(
+        self, monkeypatch, mode
+    ):
+        """Compact u8 opt-in must fall back to 4D FP32 when requant or fused EP runs."""
+        monkeypatch.setattr(
+            envs,
+            "MOE_REQUANTIZE_BLOCK_SIZE",
+            32 if mode == "requant_block" else None,
+        )
+
+        class _CompactNvfp4MoEMethod(VllmNvfp4MoEMethod):
+            allow_fused_ep: bool = mode == "fused_ep_op"
+            _use_compact_u8_scales: bool = True
+
+        e_cnt, two_i, h_dim, group_size = 2, 64, 64, 16
+        inter = two_i // 2
+        layer = FakeRoutedExperts(num_experts=e_cnt, activation="silu", use_ep=False)
+        layer.w13_weight = torch.nn.Parameter(
+            torch.randint(0, 256, (e_cnt, two_i, h_dim // 2), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.randint(0, 256, (e_cnt, h_dim, inter // 2), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.w13_weight_scale = torch.nn.Parameter(
+            torch.full(
+                (e_cnt, two_i, h_dim // group_size), 1.5, dtype=torch.float8_e4m3fn
+            )
+            .view(torch.uint8)
+            .clone(),
+            requires_grad=False,
+        )
+        layer.w2_weight_scale = torch.nn.Parameter(
+            torch.full(
+                (e_cnt, h_dim, inter // group_size), 0.75, dtype=torch.float8_e4m3fn
+            )
+            .view(torch.uint8)
+            .clone(),
+            requires_grad=False,
+        )
+        layer.w13_weight_scale_2 = torch.nn.Parameter(
+            torch.ones(e_cnt, 2, dtype=torch.float32), requires_grad=False
+        )
+        layer.w2_weight_scale_2 = torch.nn.Parameter(
+            torch.ones(e_cnt, dtype=torch.float32), requires_grad=False
+        )
+
+        method = _CompactNvfp4MoEMethod(
+            MagicMock(group_size=group_size),
+            MagicMock(has_bias=False, is_act_and_mul=True),
+        )
+        mock_ep_op = MagicMock(name="fused_ep_op")
+
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4._prebuild_w4a8",
+                return_value=(mock_ep_op, 32),
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.fused_moe_ep.fused_moe_ep_unsupported_reason",
+                return_value=None,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.requant_load_kmajor_fp4",
+                return_value=(
+                    torch.zeros(e_cnt, 64, 64, dtype=torch.uint8),
+                    torch.zeros(e_cnt, 2, 1, 64, dtype=torch.float32),
+                ),
+            ) as mock_requant,
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.prebuild_fused_moe_kernel"
+            ) as mock_prebuild,
+        ):
+            method.process_weights_after_loading(layer)
+
+        assert method._compact_u8_active is False
+        assert mock_requant.call_count == 2
+        assert layer.w13_weight_scale.ndim == 4
+        assert layer.w13_weight_scale.dtype == torch.float32
+        assert layer.w2_weight_scale.ndim == 4
+        assert layer.w2_weight_scale.dtype == torch.float32
+        assert not hasattr(layer, "w13_global_scale")
+        assert not hasattr(layer, "w2_global_scale")
+        mock_prebuild.assert_called_once_with(
+            topk_weights_float32=False,
+            topk=2,
+            activation="silu",
+            use_ep=False,
+            has_global_scale=False,
+        )
+
+    @pytest.mark.parametrize("pipelined", [False, True])
+    def test_apply_monolithic_forwards_global_scales(self, pipelined):
+        layer = FakeRoutedExperts()
+        layer.moe_config.is_sequence_parallel = False
+        layer._experts_start = torch.zeros(4)
+        layer.w13_weight = torch.empty(0)
+        layer.w2_weight = torch.empty(0)
+        layer.w13_weight_scale = torch.empty(0, dtype=torch.uint8)
+        layer.w2_weight_scale = torch.empty(0, dtype=torch.uint8)
+        layer.w13_global_scale = torch.ones(4, 1, 32, dtype=torch.float32)
+        layer.w2_global_scale = torch.ones(4, 1, 64, dtype=torch.float32)
+
+        x = torch.randn(4, 64)
+        router_logits = torch.randn(4, 4)
+        method = VllmNvfp4MoEMethod(MagicMock(group_size=16), layer.moe_config)
+        method._tpu_activation_str = "swigluoai"
+        method._compact_u8_active = True
+
+        target = (
+            "vllm_torchtpu.layers.adapter.quantization.nvfp4.pipelined_fused_moe_gmm"
+            if pipelined
+            else "vllm_torchtpu.layers.adapter.quantization.nvfp4.fused_moe_gmm"
+        )
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.route",
+                return_value=(
+                    torch.full((4, 2), 0.5),
+                    torch.zeros((4, 2), dtype=torch.int32),
+                ),
+            ),
+            patch(target, return_value=torch.ones(4, 64)) as mock_call,
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.enable_pipelined_collective_and_compute",
+                return_value=pipelined,
+            ),
+        ):
+            out = method.apply_monolithic(layer, x, router_logits)
+            assert torch.equal(out, torch.ones(4, 64))
+            mock_call.assert_called_once()
+            kwargs = mock_call.call_args.kwargs
+            assert kwargs["w1_global_scale"] is layer.w13_global_scale
+            assert kwargs["w2_global_scale"] is layer.w2_global_scale
+
+    def test_apply_monolithic_default_does_not_probe_layer_for_global_scales(self):
+        """Non-compact methods must not probe layer attributes for global scales."""
+        layer = MagicMock()
+        layer.moe_config.experts_per_token = 2
+        layer.moe_config.is_sequence_parallel = False
+        x = torch.randn(4, 64)
+        router_logits = torch.randn(4, 4)
+        method = VllmNvfp4MoEMethod(MagicMock(group_size=16), layer.moe_config)
+        method._tpu_activation_str = "silu"
+        assert method._compact_u8_active is False
+
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.route",
+                return_value=(
+                    torch.full((4, 2), 0.5),
+                    torch.zeros((4, 2), dtype=torch.int32),
+                ),
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.fused_moe_gmm",
+                return_value=torch.ones(4, 64),
+            ) as mock_call,
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.enable_pipelined_collective_and_compute",
+                return_value=False,
+            ),
+        ):
+            method.apply_monolithic(layer, x, router_logits)
+            mock_call.assert_called_once()
+            assert "w1_global_scale" not in mock_call.call_args.kwargs
+            assert "w2_global_scale" not in mock_call.call_args.kwargs
+
+    def test_process_weights_uint8_scales_fallback_views_as_e4m3fn(self, monkeypatch):
+        """Fallback FP32 path bitcasts uint8 E4M3 scales instead of casting ints."""
+        monkeypatch.setattr(envs, "MOE_REQUANTIZE_BLOCK_SIZE", None)
+        e_cnt, two_i, h_dim, group_size = 2, 32, 64, 16
+        inter = two_i // 2
+        layer = FakeRoutedExperts(num_experts=e_cnt, activation="silu", use_ep=False)
+        raw_w13_fp8 = torch.full(
+            (e_cnt, two_i, h_dim // group_size), 1.5, dtype=torch.float8_e4m3fn
+        )
+        raw_w2_fp8 = torch.full(
+            (e_cnt, h_dim, inter // group_size), 0.75, dtype=torch.float8_e4m3fn
+        )
+        raw_g13 = torch.tensor([[0.5, 0.25], [0.125, 2.0]], dtype=torch.float32)
+        raw_g2 = torch.tensor([0.5, 0.25], dtype=torch.float32)
+        layer.w13_weight = torch.nn.Parameter(
+            torch.zeros((e_cnt, two_i, h_dim // 2), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.zeros((e_cnt, h_dim, inter // 2), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.w13_weight_scale = torch.nn.Parameter(
+            raw_w13_fp8.view(torch.uint8).clone(), requires_grad=False
+        )
+        layer.w2_weight_scale = torch.nn.Parameter(
+            raw_w2_fp8.view(torch.uint8).clone(), requires_grad=False
+        )
+        layer.w13_weight_scale_2 = torch.nn.Parameter(
+            raw_g13.clone(), requires_grad=False
+        )
+        layer.w2_weight_scale_2 = torch.nn.Parameter(
+            raw_g2.clone(), requires_grad=False
+        )
+
+        method = VllmNvfp4MoEMethod(
+            MagicMock(group_size=group_size),
+            MagicMock(has_bias=False, is_act_and_mul=True),
+        )
+        method.allow_fused_ep = False
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.load_kmajor_fp4",
+                side_effect=lambda t: torch.zeros(
+                    t.shape[0], t.shape[-1] * 2, t.shape[1], dtype=torch.uint8
+                ),
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.register_experts_start_buffer"
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.prebuild_fused_moe_kernel"
+            ),
+        ):
+            method.process_weights_after_loading(layer)
+
+        assert method._compact_u8_active is False
+        assert layer.w13_weight_scale.dtype == torch.float32
+        # 1.5 * 0.5 == 0.75 (not 60.0 * 0.5 from raw uint8 byte value).
+        torch.testing.assert_close(
+            layer.w13_weight_scale[0, 0, 0, 0], torch.tensor(0.75)
+        )
+        torch.testing.assert_close(
+            layer.w2_weight_scale[0, 0, 0, 0], torch.tensor(0.375)
+        )
+
+    @pytest.mark.parametrize(
+        ("alpha", "limit", "beta"),
+        [
+            (1.5, 7.0, 1.0),
+            (1.702, 5.0, 1.0),
+            (1.702, 7.0, 0.0),
+            (None, None, None),
+            (None, 7.0, None),
+        ],
+    )
+    def test_swigluoai_uninterleave_rejects_mismatched_constants(
+        self, alpha, limit, beta
+    ):
+        layer = FakeRoutedExperts(activation="swigluoai_uninterleave")
+        layer.moe_config.swiglu_alpha = alpha
+        layer.moe_config.swiglu_limit = limit
+        layer.moe_config.swiglu_beta = beta
+        method = VllmNvfp4MoEMethod(MagicMock(group_size=16), layer.moe_config)
+        with pytest.raises(NotImplementedError, match="swigluoai_uninterleave"):
+            method._resolve_tpu_activation(layer)
+
+    @pytest.mark.parametrize("bad_target", ["w13", "w2"])
+    def test_process_weights_compact_u8_rejects_unsupported_scale_dtype(
+        self, monkeypatch, bad_target
+    ):
+        """Compact u8 path accepts only uint8 or float8_e4m3fn block scales."""
+        monkeypatch.setattr(envs, "MOE_REQUANTIZE_BLOCK_SIZE", None)
+
+        class _CompactNvfp4MoEMethod(VllmNvfp4MoEMethod):
+            allow_fused_ep: bool = False
+            _use_compact_u8_scales: bool = True
+
+        e_cnt, two_i, h_dim, group_size = 2, 32, 64, 16
+        inter = two_i // 2
+        layer = FakeRoutedExperts(num_experts=e_cnt, activation="silu", use_ep=False)
+        layer.w13_weight = torch.nn.Parameter(
+            torch.zeros((e_cnt, two_i, h_dim // 2), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.zeros((e_cnt, h_dim, inter // 2), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        w13_s = torch.ones((e_cnt, two_i, h_dim // group_size), dtype=torch.float32)
+        w2_s = torch.ones((e_cnt, h_dim, inter // group_size), dtype=torch.float32)
+        layer.w13_weight_scale = torch.nn.Parameter(
+            w13_s if bad_target == "w13" else w13_s.to(torch.float8_e4m3fn),
+            requires_grad=False,
+        )
+        layer.w2_weight_scale = torch.nn.Parameter(
+            w2_s if bad_target == "w2" else w2_s.to(torch.float8_e4m3fn),
+            requires_grad=False,
+        )
+        layer.w13_weight_scale_2 = torch.nn.Parameter(
+            torch.ones((e_cnt, 2), dtype=torch.float32), requires_grad=False
+        )
+        layer.w2_weight_scale_2 = torch.nn.Parameter(
+            torch.ones((e_cnt,), dtype=torch.float32), requires_grad=False
+        )
+
+        method = _CompactNvfp4MoEMethod(
+            MagicMock(group_size=group_size),
+            MagicMock(has_bias=False, is_act_and_mul=True),
+        )
+        with pytest.raises(ValueError, match=f"{bad_target}_weight_scale"):
+            method.process_weights_after_loading(layer)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("fuse_act", [None, "swigluoai"])
+def test_nvfp4_compact_u8_gmm_matches_fp32_scale_on_tpu(fuse_act):
+    """Verify TPU gmm_v2 compact 3D uint8 E4M3 + rhs_global_scale vs 4D FP32 scale."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import gmm_wrapper
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires physical TPU backend")
+
+    rng = np.random.default_rng(7)
+    e_cnt, m_dim, k_dim, n_dim, g_sz = 4, 32, 256, 256, 16
+    lhs = jnp.asarray(rng.standard_normal((m_dim, k_dim)) * 0.2, dtype=jnp.bfloat16)
+    w_fp4 = jnp.asarray(
+        rng.standard_normal((e_cnt, k_dim, n_dim)) * 0.5, dtype=jnp.float32
+    ).astype(jnp.float4_e2m1fn)
+    s_fp8 = jnp.asarray(
+        rng.uniform(0.25, 2.0, (e_cnt, k_dim // g_sz, n_dim)), dtype=jnp.float8_e4m3fn
+    )
+    s_u8 = jax.lax.bitcast_convert_type(s_fp8, jnp.uint8)
+    # Use distinct per-expert gate and up global scales to exercise the
+    # post-reduction global_scale * pre-activation ordering under fuse_act.
+    half_n = n_dim // 2
+    g_gate = np.broadcast_to(rng.uniform(0.25, 1.5, (e_cnt, 1, 1)), (e_cnt, 1, half_n))
+    g_up = np.broadcast_to(rng.uniform(1.5, 3.0, (e_cnt, 1, 1)), (e_cnt, 1, half_n))
+    g_scale = jnp.asarray(np.concatenate([g_gate, g_up], axis=-1), dtype=jnp.float32)
+    s_4d_fp32 = (s_fp8.astype(jnp.float32) * g_scale)[:, :, None, :]
+    group_sizes = jnp.array([8, 8, 8, 8], dtype=jnp.int32)
+    group_offset = jnp.array([0], dtype=jnp.int32)
+
+    out_compact = jax.jit(
+        lambda a, b, s, gs, g, go: gmm_wrapper(
+            lhs=a,
+            rhs=b,
+            rhs_scale=s,
+            rhs_bias=None,
+            group_sizes=g,
+            group_offset=go,
+            fuse_act=fuse_act,
+            rhs_global_scale=gs,
+        )
+    )(lhs, w_fp4, s_u8, g_scale, group_sizes, group_offset)
+    out_fp32 = jax.jit(
+        lambda a, b, s, g, go: gmm_wrapper(
+            lhs=a,
+            rhs=b,
+            rhs_scale=s,
+            rhs_bias=None,
+            group_sizes=g,
+            group_offset=go,
+            fuse_act=fuse_act,
+            rhs_global_scale=None,
+        )
+    )(lhs, w_fp4, s_4d_fp32, group_sizes, group_offset)
+    jax.block_until_ready(out_compact)
+    jax.block_until_ready(out_fp32)
+
+    c_np = np.asarray(out_compact, dtype=np.float32)
+    f_np = np.asarray(out_fp32, dtype=np.float32)
+    assert np.all(np.isfinite(c_np))
+    cos = float(
+        np.dot(c_np.ravel(), f_np.ravel())
+        / (np.linalg.norm(c_np.ravel()) * np.linalg.norm(f_np.ravel()) + 1e-12)
+    )
+    assert cos > 0.9999, f"compact-u8 vs FP32 gmm_v2 cosine too low: {cos}"
+    np.testing.assert_allclose(c_np, f_np, rtol=2e-2, atol=0.1)
+
+
+@pytest.mark.tpu_test
+def test_fused_moe_func_compact_u8_matches_fp32_on_tpu():
+    """Verify full fused_moe_func -> moe_gmm W1+W2 path with compact uint8 scales."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import fused_moe_func
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires physical TPU backend")
+
+    rng = np.random.default_rng(19)
+    e_cnt, num_tokens, hidden, inter, g_sz, topk = 4, 16, 256, 128, 16, 2
+    x = jnp.asarray(rng.standard_normal((num_tokens, hidden)) * 0.1, dtype=jnp.bfloat16)
+    w1_fp4 = jnp.asarray(
+        rng.standard_normal((e_cnt, hidden, 2 * inter)) * 0.25, dtype=jnp.float32
+    ).astype(jnp.float4_e2m1fn)
+    w2_fp4 = jnp.asarray(
+        rng.standard_normal((e_cnt, inter, hidden)) * 0.25, dtype=jnp.float32
+    ).astype(jnp.float4_e2m1fn)
+
+    s1_fp8 = jnp.asarray(
+        rng.uniform(0.25, 1.25, (e_cnt, hidden // g_sz, 2 * inter)),
+        dtype=jnp.float8_e4m3fn,
+    )
+    s2_fp8 = jnp.asarray(
+        rng.uniform(0.25, 1.25, (e_cnt, inter // g_sz, hidden)),
+        dtype=jnp.float8_e4m3fn,
+    )
+    s1_u8 = jax.lax.bitcast_convert_type(s1_fp8, jnp.uint8)
+    s2_u8 = jax.lax.bitcast_convert_type(s2_fp8, jnp.uint8)
+
+    g1_gate = np.broadcast_to(rng.uniform(0.4, 0.9, (e_cnt, 1, 1)), (e_cnt, 1, inter))
+    g1_up = np.broadcast_to(rng.uniform(1.2, 2.0, (e_cnt, 1, 1)), (e_cnt, 1, inter))
+    g1 = jnp.asarray(np.concatenate([g1_gate, g1_up], axis=-1), dtype=jnp.float32)
+    g2 = jnp.asarray(
+        np.broadcast_to(rng.uniform(0.5, 1.5, (e_cnt, 1, 1)), (e_cnt, 1, hidden)),
+        dtype=jnp.float32,
+    )
+
+    s1_4d = (s1_fp8.astype(jnp.float32) * g1)[:, :, None, :]
+    s2_4d = (s2_fp8.astype(jnp.float32) * g2)[:, :, None, :]
+
+    topk_ids = jnp.asarray(
+        rng.integers(0, e_cnt, size=(num_tokens, topk)), dtype=jnp.int32
+    )
+    topk_w = jnp.full((num_tokens, topk), 0.5, dtype=jnp.bfloat16)
+
+    out_compact = fused_moe_func(
+        x,
+        w1_fp4,
+        w2_fp4,
+        s1_u8,
+        s2_u8,
+        None,
+        None,
+        topk_w,
+        topk_ids,
+        None,
+        topk=topk,
+        activation="swigluoai",
+        use_ep=False,
+        use_sparse_core=False,
+        w1_global_scale=g1,
+        w2_global_scale=g2,
+    )
+    out_fp32 = fused_moe_func(
+        x,
+        w1_fp4,
+        w2_fp4,
+        s1_4d,
+        s2_4d,
+        None,
+        None,
+        topk_w,
+        topk_ids,
+        None,
+        topk=topk,
+        activation="swigluoai",
+        use_ep=False,
+        use_sparse_core=False,
+    )
+    jax.block_until_ready(out_compact)
+    jax.block_until_ready(out_fp32)
+
+    c_np = np.asarray(out_compact, dtype=np.float32)
+    f_np = np.asarray(out_fp32, dtype=np.float32)
+    assert np.all(np.isfinite(c_np))
+    cos = float(
+        np.dot(c_np.ravel(), f_np.ravel())
+        / (np.linalg.norm(c_np.ravel()) * np.linalg.norm(f_np.ravel()) + 1e-12)
+    )
+    assert cos > 0.9999, f"compact-u8 vs FP32 fused_moe_func cosine too low: {cos}"
+    np.testing.assert_allclose(c_np, f_np, rtol=2e-2, atol=0.1)
+
+
+@pytest.mark.tpu_test
+def test_nvfp4_compact_u8_apply_monolithic_matches_default_on_tpu(monkeypatch):
+    """Verify full PyTorch process_weights_after_loading -> apply_monolithic on TPU."""
+    import jax
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires physical TPU backend")
+
+    monkeypatch.setattr(envs, "MOE_REQUANTIZE_BLOCK_SIZE", None)
+    monkeypatch.setattr(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 0)
+
+    class _CompactNvfp4MoEMethod(VllmNvfp4MoEMethod):
+        allow_fused_ep: bool = False
+        _use_compact_u8_scales: bool = True
+
+    class _DefaultNvfp4MoEMethod(VllmNvfp4MoEMethod):
+        allow_fused_ep: bool = False
+
+    dev = torch.device("tpu")
+    gen = torch.Generator().manual_seed(23)
+    e_cnt, num_tokens, hidden, inter, group_size, topk = 4, 16, 256, 128, 16, 2
+    two_i = 2 * inter
+
+    raw_w13 = torch.randint(
+        0, 256, (e_cnt, two_i, hidden // 2), dtype=torch.uint8, generator=gen
+    )
+    raw_w2 = torch.randint(
+        0, 256, (e_cnt, hidden, inter // 2), dtype=torch.uint8, generator=gen
+    )
+    raw_s13 = (
+        torch.rand((e_cnt, two_i, hidden // group_size), generator=gen) * 0.75 + 0.25
+    ).to(torch.float8_e4m3fn)
+    raw_s2 = (
+        torch.rand((e_cnt, hidden, inter // group_size), generator=gen) * 0.75 + 0.25
+    ).to(torch.float8_e4m3fn)
+    raw_g13 = torch.cat(
+        [
+            torch.rand((e_cnt, 1), generator=gen) * 0.1 + 0.08,
+            torch.rand((e_cnt, 1), generator=gen) * 0.16 + 0.24,
+        ],
+        dim=1,
+    ).to(torch.float32)
+    raw_g2 = (torch.rand((e_cnt,), generator=gen) * 0.1 + 0.05).to(torch.float32)
+
+    def _make_layer() -> FakeRoutedExperts:
+        lyr = FakeRoutedExperts(
+            num_experts=e_cnt,
+            experts_per_token=topk,
+            activation="swigluoai_uninterleave",
+            use_ep=False,
+        )
+        lyr.moe_config.has_bias = False
+        lyr.moe_config.is_act_and_mul = True
+        lyr.moe_config.is_sequence_parallel = False
+        lyr.custom_routing_function = None
+        lyr.renormalize = True
+        lyr.scoring_func = "softmax"
+        lyr.e_score_correction_bias = None
+        lyr.routed_scaling_factor = 1.0
+        lyr.hash_indices_table = None
+        lyr.w13_weight = torch.nn.Parameter(raw_w13.to(dev), requires_grad=False)
+        lyr.w2_weight = torch.nn.Parameter(raw_w2.to(dev), requires_grad=False)
+        lyr.w13_weight_scale = torch.nn.Parameter(raw_s13.to(dev), requires_grad=False)
+        lyr.w2_weight_scale = torch.nn.Parameter(raw_s2.to(dev), requires_grad=False)
+        lyr.w13_weight_scale_2 = torch.nn.Parameter(
+            raw_g13.to(dev), requires_grad=False
+        )
+        lyr.w2_weight_scale_2 = torch.nn.Parameter(raw_g2.to(dev), requires_grad=False)
+        return lyr
+
+    compact_layer = _make_layer()
+    default_layer = _make_layer()
+    compact_method = _CompactNvfp4MoEMethod(
+        MagicMock(group_size=group_size), compact_layer.moe_config
+    )
+    default_method = _DefaultNvfp4MoEMethod(
+        MagicMock(group_size=group_size), default_layer.moe_config
+    )
+    compact_method.process_weights_after_loading(compact_layer)
+    default_method.process_weights_after_loading(default_layer)
+
+    assert compact_method._compact_u8_active is True
+    assert default_method._compact_u8_active is False
+    assert compact_layer.w13_weight_scale.dtype == torch.uint8
+    assert default_layer.w13_weight_scale.dtype == torch.float32
+
+    x = (torch.randn((num_tokens, hidden), generator=gen) * 0.05).to(
+        dtype=torch.bfloat16, device=dev
+    )
+    router_logits = torch.randn((num_tokens, e_cnt), generator=gen).to(
+        dtype=torch.bfloat16, device=dev
+    )
+
+    out_compact = compact_method.apply_monolithic(compact_layer, x, router_logits).cpu()
+    out_default = default_method.apply_monolithic(default_layer, x, router_logits).cpu()
+
+    c_f32 = out_compact.float()
+    d_f32 = out_default.float()
+    assert torch.isfinite(c_f32).all()
+    assert torch.isfinite(d_f32).all()
+    cos = float(
+        torch.dot(c_f32.reshape(-1), d_f32.reshape(-1))
+        / (c_f32.norm() * d_f32.norm() + 1e-12)
+    )
+    assert cos > 0.9999, f"compact-u8 vs default apply_monolithic cosine too low: {cos}"
+    torch.testing.assert_close(c_f32, d_f32, rtol=2e-2, atol=0.1)

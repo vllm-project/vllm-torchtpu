@@ -36,7 +36,7 @@ from typing import Any
 
 import pytest
 
-from tests.models.qwen4_exp.experimental.megakernel.cpu_memory import (
+from tests.cpu_memory import (
     _RSS_LIMIT_ENV,
     _reclaim_cpu_jax_memory,
 )
