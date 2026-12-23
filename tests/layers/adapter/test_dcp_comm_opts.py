@@ -269,7 +269,7 @@ def _run_prebuild_cache_keying_case() -> None:
 
         shape_env = ShapeEnv()
         mode = FakeTensorMode(shape_env=shape_env)
-        for op, dcp_size, h_tot in ((op01, 2, 8), (op_cp4, 4, 16)):
+        for op, dcp_size, h_tot in ((op01, 2, 8), (op_cp4, 4, 24)):
             for lse_dtype in (torch.float32, torch.bfloat16):
                 real_out = torch.empty((16, h_tot, 256), dtype=torch.bfloat16)
                 with mode:
@@ -452,28 +452,12 @@ def test_packed_a2a_dynamic_token_branching_and_shape_variants() -> None:
     assert g_fb.rs_dtypes == [torch.float32]
 
 
-def test_non_backbone_model_tag_falls_back_without_token_guards(monkeypatch) -> None:
-    captured_graphs: list[torch.fx.GraphModule] = []
-
-    def _capture_backend(gm, _example_inputs):
-        captured_graphs.append(gm)
-        return gm
-
-    @torch.library.custom_op("test_dcp_comm::non_backbone_stub", mutates_args=())
-    def _packed_stub(
-        out: torch.Tensor, lse_t: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return out[:, :4].clone(), lse_t[:, :4].clone()
-
-    @_packed_stub.register_fake
-    def _(out: torch.Tensor, lse_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return (
-            torch.empty(
-                (out.shape[0], 4, out.shape[2]), dtype=out.dtype, device=out.device
-            ),
-            torch.empty((lse_t.shape[0], 4), dtype=torch.float32, device=lse_t.device),
-        )
-
+def _make_forward_with_dcp_harness(
+    monkeypatch,
+    packed_stub,
+    *,
+    forbid_reduce_scatter: bool = False,
+):
     def _build_kernel(_name, fn):
         scope = fn.keywords["attention_scope"]
 
@@ -483,12 +467,21 @@ def test_non_backbone_model_tag_falls_back_without_token_guards(monkeypatch) -> 
 
         return _kernel
 
+    if forbid_reduce_scatter:
+
+        def _reduce_scatter(_tensor, _dim):
+            raise AssertionError("backbone small decode should not call reduce_scatter")
+    else:
+
+        def _reduce_scatter(tensor, dim):
+            return (2 * tensor).chunk(2, dim)[0]
+
     group = SimpleNamespace(
         world_size=2,
         rank_in_group=0,
         ranks=(0, 1),
         all_gather=lambda tensor, dim: torch.cat([tensor, tensor], dim=dim),
-        reduce_scatter=lambda tensor, dim: (2 * tensor).chunk(2, dim)[0],
+        reduce_scatter=_reduce_scatter,
     )
     monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: group)
     monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
@@ -518,8 +511,35 @@ def test_non_backbone_model_tag_falls_back_without_token_guards(monkeypatch) -> 
             dcp_world_size=2,
             dcp_rank=0,
             dcp_comm_packed_a2a=True,
-            packed_a2a_op=_packed_stub,
+            packed_a2a_op=packed_stub,
         )
+
+    return _run_forward
+
+
+def test_non_backbone_model_tag_falls_back_without_token_guards(monkeypatch) -> None:
+    captured_graphs: list[torch.fx.GraphModule] = []
+
+    def _capture_backend(gm, _example_inputs):
+        captured_graphs.append(gm)
+        return gm
+
+    @torch.library.custom_op("test_dcp_comm::non_backbone_stub", mutates_args=())
+    def _packed_stub(
+        out: torch.Tensor, lse_t: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return out[:, :4].clone(), lse_t[:, :4].clone()
+
+    @_packed_stub.register_fake
+    def _(out: torch.Tensor, lse_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.empty(
+                (out.shape[0], 4, out.shape[2]), dtype=out.dtype, device=out.device
+            ),
+            torch.empty((lse_t.shape[0], 4), dtype=torch.float32, device=lse_t.device),
+        )
+
+    _run_forward = _make_forward_with_dcp_harness(monkeypatch, _packed_stub)
 
     # Eagerly under non-backbone tag: must fall back and never invoke packed_stub.
     q_small = torch.ones(64, 4, 256, dtype=torch.bfloat16)
@@ -577,54 +597,9 @@ def test_backbone_model_tag_invokes_packed_a2a_in_forward_with_dcp(
             torch.empty((lse_t.shape[0], 4), dtype=torch.float32, device=lse_t.device),
         )
 
-    def _build_kernel(_name, fn):
-        scope = fn.keywords["attention_scope"]
-
-        def _kernel(_cache, q, *_args):
-            val = 1.0 if scope == AttentionScope.CACHE_ONLY else 3.0
-            return torch.full_like(q, val), torch.zeros(q.shape[:2])
-
-        return _kernel
-
-    group = SimpleNamespace(
-        world_size=2,
-        rank_in_group=0,
-        ranks=(0, 1),
-        all_gather=lambda tensor, dim: torch.cat([tensor, tensor], dim=dim),
-        reduce_scatter=lambda _tensor, _dim: (_ for _ in ()).throw(
-            AssertionError("backbone small decode should not call reduce_scatter")
-        ),
+    _run_forward = _make_forward_with_dcp_harness(
+        monkeypatch, _packed_stub, forbid_reduce_scatter=True
     )
-    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: group)
-    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
-    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", _build_kernel)
-    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
-
-    layer = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
-    metadata = SimpleNamespace(
-        seq_lens=torch.tensor([2, 3, 4], dtype=torch.int32),
-        block_tables=torch.zeros(3, 2, dtype=torch.int32),
-        query_start_loc=torch.arange(4, dtype=torch.int32),
-        request_distribution=torch.tensor([3, 3, 3], dtype=torch.int32),
-    )
-
-    def _run_forward(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-        return cp_attention.forward_with_dcp(
-            layer=layer,
-            query=q,
-            key=k,
-            value=k,
-            kv_cache=torch.empty(1),
-            attn_metadata=metadata,
-            sliding_window=None,
-            sm_scale=0.0625,
-            logits_soft_cap=None,
-            kv_cache_quantized_dtype=None,
-            dcp_world_size=2,
-            dcp_rank=0,
-            dcp_comm_packed_a2a=True,
-            packed_a2a_op=_packed_stub,
-        )
 
     # 1. Eagerly under default model_tag == "backbone": invokes packed_a2a_op.
     assert vllm_compilation_backends.model_tag == "backbone"
@@ -652,6 +627,7 @@ def test_backbone_model_tag_invokes_packed_a2a_in_forward_with_dcp(
         assert "test_dcp_comm.backbone_stub" in gm.code
         assert shape_variants.unsupported_reason(env, 64) is None
         assert shape_variants.unsupported_reason(env, 512) is None
+        assert shape_variants.unsupported_reason(env, 513) is not None
         assert shape_variants.unsupported_reason(env, 1024) is not None
         assert stub_calls == [((64, 8, 256), (64, 8))]
         torch.testing.assert_close(
