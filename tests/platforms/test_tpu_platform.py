@@ -2381,7 +2381,13 @@ def test_engine_core_stage_precedes_original_entrypoint(monkeypatch):
     monkeypatch.setattr(
         EngineCoreProc, "_tpu_original_run_engine_core", run, raising=False
     )
-    cfg = SimpleNamespace(model_config=None, additional_config={})
+    cfg = SimpleNamespace(
+        model_config=None,
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, data_parallel_external_lb=False
+        ),
+        additional_config={},
+    )
     plugin._run_engine_core_with_tpu_patches("engine", rank=2, vllm_config=cfg)
     assert events == [
         ("engine_core", {"vllm_config": cfg}),
