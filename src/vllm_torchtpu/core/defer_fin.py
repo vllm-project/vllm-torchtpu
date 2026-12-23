@@ -252,7 +252,7 @@ def attach(engine: Any) -> None:
         return
     if not spin_wait.ensure_spin_wait_installed():
         return
-    _install_scheduler_hooks(getattr(engine, "scheduler", None))
+    _install_scheduler_hooks(engine.scheduler)
     spin_wait.register_wait_hooks(
         on_wait=note_wait, on_read=note_read, on_idle=_on_idle
     )

@@ -344,22 +344,41 @@ class TestDeferFin:
 
         defer_fin.attach(eng)
         assert defer_fin._ORIG["free"] is orig_free
-        assert getattr(Scheduler._free_request_blocks, defer_fin._PATCH_FLAG, False)
-        assert getattr(KVCacheManager.allocate_slots, defer_fin._PATCH_FLAG, False)
+        patched_free = Scheduler._free_request_blocks
+        patched_update = Scheduler.update_from_output
+        patched_sched = Scheduler.schedule
+        patched_reset = Scheduler.reset_prefix_cache
+        patched_alloc = KVCacheManager.allocate_slots
+        for fn in (
+            patched_free,
+            patched_update,
+            patched_sched,
+            patched_reset,
+            patched_alloc,
+        ):
+            assert getattr(fn, defer_fin._PATCH_FLAG, False)
         assert defer_fin.note_wait in spin_wait._WAIT_HOOKS
         assert defer_fin.note_read in spin_wait._READ_HOOKS
         assert defer_fin._on_idle in spin_wait._IDLE_HOOKS
 
-        # Second attach is idempotent (no stacked wrappers).
+        # Second attach is idempotent (no stacked class or instance wrappers).
         wrapped_update = sched.update_from_output
         wrapped_reset = sched.reset_prefix_cache
         defer_fin.attach(eng)
+        assert defer_fin._ORIG["free"] is orig_free
+        assert Scheduler._free_request_blocks is patched_free
+        assert Scheduler.update_from_output is patched_update
+        assert Scheduler.schedule is patched_sched
+        assert Scheduler.reset_prefix_cache is patched_reset
+        assert KVCacheManager.allocate_slots is patched_alloc
         assert sched.update_from_output is wrapped_update
         assert sched.reset_prefix_cache is wrapped_reset
 
-        # Instance-bound wrappers still track in_update and flush on reset.
+        # Instance-bound wrappers track and restore in_update and flush on reset.
         sched.update_from_output()
+        assert defer_fin._state["in_update"] == 0
         defer_fin.PENDING.append((sched, SimpleNamespace(request_id="r"), 0))
         monkeypatch.setitem(defer_fin._ORIG, "free", lambda _s, _r: None)
         sched.reset_prefix_cache()
+        assert defer_fin.stats["reset"] == 1
         assert events == ["in_update=1", "pending=0"]
