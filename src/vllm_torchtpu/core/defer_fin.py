@@ -190,26 +190,53 @@ def make_allocate_slots(orig: Any) -> Any:
     return allocate_slots
 
 
-def _install_scheduler_hooks() -> None:
+def _install_scheduler_hooks(sched: Any = None) -> None:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.sched.scheduler import Scheduler
 
-    if getattr(Scheduler._free_request_blocks, _PATCH_FLAG, False):
+    if not getattr(Scheduler._free_request_blocks, _PATCH_FLAG, False):
+        _ORIG["free"] = Scheduler._free_request_blocks
+        wrapped_free = make_free_request_blocks(Scheduler._free_request_blocks)
+        Scheduler._free_request_blocks = wrapped_free  # type: ignore[method-assign]
+        wrapped_update = make_update_from_output(Scheduler.update_from_output)
+        Scheduler.update_from_output = wrapped_update  # type: ignore[method-assign]
+        wrapped_sched = make_schedule(Scheduler.schedule)
+        Scheduler.schedule = wrapped_sched  # type: ignore[method-assign]
+        wrapped_reset = make_reset_prefix_cache(Scheduler.reset_prefix_cache)
+        Scheduler.reset_prefix_cache = wrapped_reset  # type: ignore[method-assign]
+        wrapped_alloc = make_allocate_slots(KVCacheManager.allocate_slots)
+        KVCacheManager.allocate_slots = wrapped_alloc  # type: ignore[method-assign]
+
+    # Wrap instance-bound methods captured during Scheduler.__init__ (e.g. by
+    # abort_on_preemption or raiden_pd) that would otherwise shadow class patches.
+    if sched is None:
         return
-    _ORIG["free"] = Scheduler._free_request_blocks
-    Scheduler._free_request_blocks = make_free_request_blocks(  # type: ignore[method-assign]
-        Scheduler._free_request_blocks
-    )
-    Scheduler.update_from_output = make_update_from_output(  # type: ignore[method-assign]
-        Scheduler.update_from_output
-    )
-    Scheduler.schedule = make_schedule(Scheduler.schedule)  # type: ignore[method-assign]
-    Scheduler.reset_prefix_cache = make_reset_prefix_cache(  # type: ignore[method-assign]
-        Scheduler.reset_prefix_cache
-    )
-    KVCacheManager.allocate_slots = make_allocate_slots(  # type: ignore[method-assign]
-        KVCacheManager.allocate_slots
-    )
+    if "update_from_output" in sched.__dict__:
+        bound_update = sched.__dict__["update_from_output"]
+        if not getattr(bound_update, _PATCH_FLAG, False):
+
+            def inst_update(*args: Any, **kwargs: Any) -> Any:
+                _state["in_update"] += 1
+                try:
+                    return bound_update(*args, **kwargs)
+                finally:
+                    _state["in_update"] -= 1
+
+            setattr(inst_update, _PATCH_FLAG, True)
+            inst_update.__dict__["__wrapped__"] = bound_update
+            sched.update_from_output = inst_update
+    if "reset_prefix_cache" in sched.__dict__:
+        bound_reset = sched.__dict__["reset_prefix_cache"]
+        if not getattr(bound_reset, _PATCH_FLAG, False):
+
+            def inst_reset(*args: Any, **kwargs: Any) -> Any:
+                if PENDING and threading.current_thread() is _MAIN:
+                    flush_all("reset")
+                return bound_reset(*args, **kwargs)
+
+            setattr(inst_reset, _PATCH_FLAG, True)
+            inst_reset.__dict__["__wrapped__"] = bound_reset
+            sched.reset_prefix_cache = inst_reset
 
 
 def attach(engine: Any) -> None:
@@ -225,7 +252,7 @@ def attach(engine: Any) -> None:
         return
     if not spin_wait.ensure_spin_wait_installed():
         return
-    _install_scheduler_hooks()
+    _install_scheduler_hooks(getattr(engine, "scheduler", None))
     spin_wait.register_wait_hooks(
         on_wait=note_wait, on_read=note_read, on_idle=_on_idle
     )

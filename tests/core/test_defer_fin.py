@@ -37,6 +37,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -297,3 +298,68 @@ class TestDeferFin:
         before = list(spin_wait._WAIT_HOOKS)
         defer_fin.attach(eng)
         assert spin_wait._WAIT_HOOKS == before
+
+    def test_attach_multiproc_installs_hooks_idempotently_and_wraps_bound_methods(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(defer_fin, "PENDING", defer_fin.collections.deque())
+        monkeypatch.setattr(defer_fin, "_ORIG", {})
+        monkeypatch.setattr(defer_fin, "_state", {"in_update": 0, "seq": 0})
+        monkeypatch.setattr(defer_fin, "stats", dict.fromkeys(defer_fin.stats, 0))
+        monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_READ_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_INIT_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_IDLE_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "ensure_spin_wait_installed", lambda: True)
+
+        orig_free = Scheduler._free_request_blocks
+        orig_update = Scheduler.update_from_output
+        orig_sched = Scheduler.schedule
+        orig_reset = Scheduler.reset_prefix_cache
+        orig_alloc = KVCacheManager.allocate_slots
+        monkeypatch.setattr(Scheduler, "_free_request_blocks", orig_free)
+        monkeypatch.setattr(Scheduler, "update_from_output", orig_update)
+        monkeypatch.setattr(Scheduler, "schedule", orig_sched)
+        monkeypatch.setattr(Scheduler, "reset_prefix_cache", orig_reset)
+        monkeypatch.setattr(KVCacheManager, "allocate_slots", orig_alloc)
+
+        # Simulate abort_on_preemption capturing instance-bound methods on
+        # scheduler before defer_fin.attach() runs.
+        events: list[str] = []
+        sched = SimpleNamespace()
+        sched.update_from_output = lambda: events.append(
+            f"in_update={defer_fin._state['in_update']}"
+        )
+        sched.reset_prefix_cache = lambda: events.append(
+            f"pending={len(defer_fin.PENDING)}"
+        )
+
+        eng = SimpleNamespace(
+            vllm_config=SimpleNamespace(additional_config={DEFER_FIN_KEY: True}),
+            model_executor=object.__new__(MultiprocExecutor),
+            scheduler=sched,
+        )
+        defer_fin.patch_defer_fin()
+        assert defer_fin.attach in spin_wait._INIT_HOOKS
+
+        defer_fin.attach(eng)
+        assert defer_fin._ORIG["free"] is orig_free
+        assert getattr(Scheduler._free_request_blocks, defer_fin._PATCH_FLAG, False)
+        assert getattr(KVCacheManager.allocate_slots, defer_fin._PATCH_FLAG, False)
+        assert defer_fin.note_wait in spin_wait._WAIT_HOOKS
+        assert defer_fin.note_read in spin_wait._READ_HOOKS
+        assert defer_fin._on_idle in spin_wait._IDLE_HOOKS
+
+        # Second attach is idempotent (no stacked wrappers).
+        wrapped_update = sched.update_from_output
+        wrapped_reset = sched.reset_prefix_cache
+        defer_fin.attach(eng)
+        assert sched.update_from_output is wrapped_update
+        assert sched.reset_prefix_cache is wrapped_reset
+
+        # Instance-bound wrappers still track in_update and flush on reset.
+        sched.update_from_output()
+        defer_fin.PENDING.append((sched, SimpleNamespace(request_id="r"), 0))
+        monkeypatch.setitem(defer_fin._ORIG, "free", lambda _s, _r: None)
+        sched.reset_prefix_cache()
+        assert events == ["in_update=1", "pending=0"]
