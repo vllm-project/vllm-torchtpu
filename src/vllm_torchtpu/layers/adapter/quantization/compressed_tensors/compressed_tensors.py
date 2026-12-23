@@ -262,6 +262,19 @@ class VllmCompressedTensorsConfig(CompressedTensorsConfig, VllmQuantConfig):
 class VllmCompressedTensorsKVCacheMethod(CompressedTensorsKVCacheMethod):
     """Compressed-tensors KV-cache method with unit dummy-load scales for TPU."""
 
+    def __init__(self, quant_config: CompressedTensorsConfig) -> None:
+        scheme = quant_config.kv_cache_scheme
+        if scheme is not None and (
+            scheme.get("strategy") == QuantizationStrategy.ATTN_HEAD
+        ):
+            # TODO: support per-head KV-cache scales.
+            raise NotImplementedError(
+                "Per-head compressed-tensors KV-cache quantization "
+                "(strategy='attn_head') is not supported on TPU; TPU attention "
+                "kernels only accept per-tensor scalar KV-cache scales."
+            )
+        super().__init__(quant_config)
+
     def create_weights(self, layer: torch.nn.Module) -> None:
         super().create_weights(layer)
         set_kv_cache_dummy_scales(layer)
