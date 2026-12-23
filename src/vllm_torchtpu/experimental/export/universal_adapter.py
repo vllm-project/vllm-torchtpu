@@ -1602,12 +1602,16 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
                         )
                     ]
                 )
-            elif isinstance(backend, type) and issubclass(
-                backend, VllmTPUDeepseekV32IndexerBackend
-            ):
+            elif (
+                isinstance(backend, type)
+                and issubclass(backend, VllmTPUDeepseekV32IndexerBackend)
+            ) or type(layer).__name__ == "DeepseekV32IndexerCache":
+                idx_head_size = int(
+                    getattr(layer, "head_size", None) or getattr(layer, "head_dim", 128)
+                )
                 with _current_vllm_config(getattr(self, "_vllm_config", None)):
-                    idx_shape = backend.get_kv_cache_shape(
-                        cfg.num_blocks, cfg.block_size, 1, layer.head_size
+                    idx_shape = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape(
+                        cfg.num_blocks, cfg.block_size, 1, idx_head_size
                     )
                 per_layer.append(
                     [
