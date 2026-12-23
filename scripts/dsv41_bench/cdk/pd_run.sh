@@ -50,7 +50,6 @@ repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel); head=$(git -C "$repo
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 git -C "$repo" archive HEAD | { mkdir -p "$work/tree"; tar -x -C "$work/tree"; }
 log() { echo "$(date -u +%FT%TZ) [pd_run $name] $*"; }
-t_start=$(date -u +%FT%TZ)
 
 create() {  # create <recipe>: a workbench job mapping this HEAD; prints its id
   # The task limit covers P's whole life: <= 120 min for D to get a slice and start, then the window and 90 min.
@@ -69,9 +68,12 @@ ready() {  # ready <job>: wait <= 60 min for the pod
 inbox() {  # inbox <job>: where its pods take tasks (a v7x-16's two pods share the job's)
   if [[ $1 == "$D_JOB" && $D_TOPO == dp16 ]]; then echo "gs://cloud-devkit/jobs/$1/inbox"; else echo "$(ready "$1")/inbox"; fi
 }
-queued_after() {  # queued_after <inbox>: another run queued a task there after this one started
-  gcloud storage ls -l "$1/*.tar" 2>/dev/null \
-    | awk -v t="$t_start" -v own="/$name-" '$3 ~ /^gs:/ && $2 > t && index($3, own) == 0 {f = 1} END {exit !f}'
+queued_after() {  # queued_after <job>: another run's task waits or runs there (sent or started, no rc, not cancelled)
+  gcloud storage ls "gs://cloud-devkit/jobs/$1/**" 2>/dev/null | awk -v own="$name-" '
+    match($0, /\/inbox\/[^\/]*\.(tar|cancel)$/) {t = substr($0, RSTART + 7); e = t; sub(/.*\./, "", e); sub(/\.[a-z]*$/, "", t)
+      if (e == "tar") open[t]; else over[t]; next}
+    match($0, /\/outbox\/[^\/]+\//) {t = substr($0, RSTART + 8, RLENGTH - 9); open[t]; if ($0 ~ /\/outbox\/[^\/]+\/rc$/) over[t]}
+    END {for (t in open) if (!(t in over) && index(t, own) != 1) f = 1; exit !f}'
 }
 submit() {  # submit <inbox> <task> <command>: the pod runs <command> in this HEAD with OUT=outbox/<task>
   mkdir -p "$work/$2"; ln -sfn "$work/tree" "$work/$2/tree"
@@ -143,7 +145,7 @@ gcloud storage cp -r -q "$PP/outbox/$name-p/*" "$out/"
 for j in "${created[@]}"; do
   if [[ $j == "$D_JOB" && $D_TOPO == dp16 ]]; then i="gs://cloud-devkit/jobs/$j/inbox"; else p=$(prefix "$j"); i=${p:+$p/inbox}; fi
   [[ -n $i ]] || continue
-  if queued_after "$i"; then log "kept $j: another run queued on it"; else echo | gcloud storage cp -q - "$i/release"; fi
+  if queued_after "$j"; then log "kept $j: another run queued on it"; else echo | gcloud storage cp -q - "$i/release"; fi
 done
 grep -E 'smoke|window|MISS|PASS' "$out/verdict" || true
 [[ " $PHASES " == *" 1a "* ]] && python3 "$repo/scripts/dsv41_bench/probes/pd_score.py" "$out/1a"
