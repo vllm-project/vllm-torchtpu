@@ -1453,6 +1453,8 @@ class TpuPlatform(Platform):
             scheduler_config = vllm_config.scheduler_config
             budget = scheduler_config.max_num_batched_tokens
             extra_bucket_sizes = list(envs.TPU_TOKEN_BUCKET_EXTRA)
+            if envs.TPU_TOKEN_BUCKET_MIDPOINTS:
+                extra_bucket_sizes += _get_midpoint_token_paddings(budget)
             if envs.TPU_TOKEN_BUCKET_LINEAR:
                 extra_bucket_sizes += _get_linear_token_paddings(
                     budget,
@@ -1999,6 +2001,25 @@ def _get_exponential_token_paddings(
         paddings.append(num)
         num *= 2
     paddings.append(max_token_size)
+    return paddings
+
+
+def _get_midpoint_token_paddings(
+    max_token_size: int, min_base: int = 512
+) -> list[int]:
+    """1.5x midpoint buckets (768, 1536, 3072, ...) between powers of two >= min_base.
+
+    Reduces worst-case padding waste on mixed prefill+decode batches from 50%
+    down to 33% while adding only one bucket per doubling interval.
+    """
+    paddings = []
+    base = min_base
+    while True:
+        midpoint = (base * 3) // 2
+        if midpoint >= max_token_size:
+            break
+        paddings.append(midpoint)
+        base *= 2
     return paddings
 
 

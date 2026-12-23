@@ -694,8 +694,15 @@ def test_resolve_head_owner_ignores_ineligible_configs_with_warning():
     lora_owner.logits_processor = MagicMock(spec=LogitsProcessorWithLoRA)
     lora_owner.logits_processor.scale = 1.0
 
+    spec_owner = _Owner(shard, 16)
+    assert (
+        distributed_sampling.resolve_head_owner(
+            spec_owner, dp_lockstep=False, speculative=True
+        )
+        is spec_owner
+    )
+
     ineligible_cases = [
-        (_Owner(shard, 16), False, True, "speculative decoding"),
         (_Owner(tp1_shard, 8), False, False, "tp_size <= 1"),
         (_Owner(shard, 16), True, False, "expert-parallel data parallelism"),
         (_Owner(dp_shard, 16), True, False, "TPU_DP_VOCAB_PARALLEL"),

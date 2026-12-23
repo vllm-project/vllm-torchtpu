@@ -90,10 +90,9 @@ def _ineligible_reason(
     model: torch.nn.Module,
     dp_lockstep: bool,
     *,
-    speculative: bool,
+    speculative: bool = False,
 ) -> tuple[torch.nn.Module | None, str | None]:
-    if speculative:
-        return None, "speculative decoding uses the full-logits rejection sampler"
+    del speculative
     owner, reason = find_passthrough_head_owner(model)
     if owner is None:
         return None, reason
@@ -250,8 +249,22 @@ def select_chunk_mode(
     return None
 
 
-def log_step_path(mode: DistributedSamplingMode, req_ids: Sequence[str | None]) -> None:
+def log_step_path(
+    mode: DistributedSamplingMode,
+    req_ids: Sequence[str | None],
+    *,
+    is_spec_step: bool = False,
+) -> None:
     """Logs once per mode when served traffic (not warmup) takes this path."""
     if all(req_id is None or req_id.startswith("__") for req_id in req_ids):
         return
-    logger.info_once("%s: step took mode=%s", VOCAB_PARALLEL_SAMPLING_KEY, mode.value)
+    if is_spec_step:
+        logger.info_once(
+            "%s: speculative verify step took mode=%s",
+            VOCAB_PARALLEL_SAMPLING_KEY,
+            mode.value,
+        )
+    else:
+        logger.info_once(
+            "%s: step took mode=%s", VOCAB_PARALLEL_SAMPLING_KEY, mode.value
+        )
