@@ -950,7 +950,8 @@ def test_export_speculative_config_keeps_vllm_field_names() -> None:
 @pytest.mark.parametrize(
     "raw, error",
     [
-        ({"method": "eagle3", "num_speculative_tokens": 1}, "not supported"),
+        ({"method": "medusa", "num_speculative_tokens": 1}, "not supported"),
+        ({"method": "eagle3", "num_speculative_tokens": 1}, "needs the draft model"),
         ({"method": "mtp", "num_speculative_tokens": 0}, "num_speculative_tokens"),
         (
             {"method": "mtp", "num_speculative_tokens": 1, "prompt_lookup_max": 3},
@@ -3755,3 +3756,29 @@ def test_dp_parallelism_and_ep_composite_sharding() -> None:
     )
     assert opts.tensor_parallel_size == 2
     assert opts.data_parallel_size == 4
+
+
+def test_eagle3_speculative_config_and_aux_hidden_states() -> None:
+    cfg = cli.export_speculative_config(
+        {
+            "method": "eagle3",
+            "num_speculative_tokens": 3,
+            "model": "org/eagle3-draft",
+            "draft_tensor_parallel_size": 4,
+        },
+        tensor_parallel_size=4,
+    )
+    assert cfg == {"method": "mtp", "num_speculative_tokens": 3}
+
+    draft = SimpleNamespace(model=SimpleNamespace(fc=SimpleNamespace(input_size=12288)))
+    adapter = object.__new__(universal_adapter.UniversalVllmExportableLLM)
+    adapter._mtp_draft = draft  # type: ignore[assignment]
+    adapter._draft_model = None
+    adapter._vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="eagle3")
+    )
+    adapter._export_config = api.TextOnlyLLMExportConfig(
+        model_name="m", speculative_config=cfg
+    )
+    assert adapter.drafter_intermediates() == ("aux_hidden_states",)
+    assert adapter.forward_extra_outputs() == [("aux_hidden_states", 12288)]
