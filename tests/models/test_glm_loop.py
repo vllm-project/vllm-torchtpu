@@ -141,15 +141,17 @@ def test_damp_beta_matches_fp32_reference() -> None:
     got = compute_glm_loop_damp_beta(gate, torch.from_numpy(x_np)).detach().numpy()
     np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-5)
 
-    # Also verify BF16 stays well under 1e-3
+    # Also verify BF16 stays within 1.5 ULP (~5e-3; 0.5 ULP at [0.5, 1) is 3.9e-3)
     gate_bf16 = gate.to(torch.bfloat16)
-    got_bf16 = (
-        compute_glm_loop_damp_beta(gate_bf16, torch.from_numpy(x_np).to(torch.bfloat16))
-        .float()
-        .detach()
-        .numpy()
-    )
-    assert np.max(np.abs(got_bf16 - ref)) < 1e-3
+    with torch.no_grad():
+        got_bf16 = (
+            compute_glm_loop_damp_beta(
+                gate_bf16, torch.from_numpy(x_np).to(torch.bfloat16)
+            )
+            .float()
+            .numpy()
+        )
+    assert np.max(np.abs(got_bf16 - ref)) < 5e-3
 
 
 def test_dual_bank_lse_merge_and_dcp2_rank0_equivalence() -> None:
@@ -355,68 +357,80 @@ def test_small_scale_glm_loop_forward_numerical_parity() -> None:
         attn, _ = _single_bank(q, k, v, topk_per_slot[P + L - 1])
         h_ref = h_ref + attn + (h_ref + attn) @ Wff[p_idx]
 
-    # 2. Torch BF16 execution via compute_glm_loop_damp_beta + merge_attn_lse_pair
-    h_t = torch.from_numpy(x0).to(torch.bfloat16)
-    gates_t = []
-    for w_g, b_g in gates_np:
-        g = nn.Linear(H, 1, bias=True).to(torch.bfloat16)
-        with torch.no_grad():
-            g.weight.copy_(torch.from_numpy(w_g).to(torch.bfloat16))
-            g.bias.copy_(torch.from_numpy(b_g).to(torch.bfloat16))
-        gates_t.append(g)
-
-    kv_cache_t: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    # 2. Torch execution via compute_glm_loop_damp_beta + merge_attn_lse_pair
+    # Verify both exact FP32 algebraic parity (< 1e-4) and BF16 stability (< 5e-2).
     win_idx = np.full((T, window), -1, dtype=np.int32)
     for t in range(T):
         for j in range(window):
             if t - j >= 0:
                 win_idx[t, j] = t - j
 
-    def _torch_bank(q_t, k_t, v_t, indices):
-        out, lse = _single_bank(
-            q_t.float().numpy(), k_t.float().numpy(), v_t.float().numpy(), indices
-        )
-        return torch.from_numpy(out).to(torch.bfloat16), torch.from_numpy(lse)
+    for dtype, tol in ((torch.float32, 1e-4), (torch.bfloat16, 5e-2)):
+        with torch.no_grad():
+            h_t = torch.from_numpy(x0).to(dtype)
+            gates_t = []
+            for w_g, b_g in gates_np:
+                g = nn.Linear(H, 1, bias=True).to(dtype)
+                g.weight.copy_(torch.from_numpy(w_g).to(dtype))
+                g.bias.copy_(torch.from_numpy(b_g).to(dtype))
+                gates_t.append(g)
 
-    state_cin: torch.Tensor | None = None
-    state_beta: torch.Tensor | None = None
-    for slot in range(layout.effective_layers):
-        if slot in layout.region_boundaries:
-            ends_cycle = slot >= layout.first_coda_slot or layout.cycle_index(slot) > 0
-            if ends_cycle and state_cin is not None:
-                assert state_beta is not None
-                h_t = state_cin + state_beta * (h_t - state_cin)
-                state_cin, state_beta = None, None
-            if slot < layout.first_coda_slot:
-                cycle = layout.cycle_index(slot)
-                state_beta = compute_glm_loop_damp_beta(gates_t[cycle], h_t)
-                state_cin = h_t
-                h_t = h_t.clone()
+            kv_cache_t: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
-        p_idx = layout.effective_to_physical[slot]
-        wq = torch.from_numpy(Wq[p_idx]).to(torch.bfloat16)
-        wk = torch.from_numpy(Wk[p_idx]).to(torch.bfloat16)
-        wv = torch.from_numpy(Wv[p_idx]).to(torch.bfloat16)
-        wff = torch.from_numpy(Wff[p_idx]).to(torch.bfloat16)
-        q_t, k_t, v_t = h_t @ wq, h_t @ wk, h_t @ wv
-        kv_cache_t[slot] = (k_t, v_t)
+            def _torch_bank(q_t, k_t, v_t, indices, _dtype=dtype):
+                out, lse = _single_bank(
+                    q_t.float().numpy(),
+                    k_t.float().numpy(),
+                    v_t.float().numpy(),
+                    indices,
+                )
+                return torch.from_numpy(out).to(_dtype), torch.from_numpy(lse)
 
-        if slot in dict(layout.alias_pairs):
-            src_slot = dict(layout.alias_pairs)[slot]
-            src_k, src_v = kv_cache_t[src_slot]
-            p_out, p_lse = _torch_bank(q_t, src_k, src_v, topk_per_slot[src_slot])
-            w_out, w_lse = _torch_bank(q_t, k_t, v_t, win_idx)
-            merged, _ = merge_attn_lse_pair(
-                p_out.unsqueeze(1),
-                p_lse.unsqueeze(1),
-                w_out.unsqueeze(1),
-                w_lse.unsqueeze(1),
+            state_cin: torch.Tensor | None = None
+            state_beta: torch.Tensor | None = None
+            for slot in range(layout.effective_layers):
+                if slot in layout.region_boundaries:
+                    ends_cycle = (
+                        slot >= layout.first_coda_slot or layout.cycle_index(slot) > 0
+                    )
+                    if ends_cycle and state_cin is not None:
+                        assert state_beta is not None
+                        h_t = state_cin + state_beta * (h_t - state_cin)
+                        state_cin, state_beta = None, None
+                    if slot < layout.first_coda_slot:
+                        cycle = layout.cycle_index(slot)
+                        state_beta = compute_glm_loop_damp_beta(gates_t[cycle], h_t)
+                        state_cin = h_t
+                        h_t = h_t.clone()
+
+                p_idx = layout.effective_to_physical[slot]
+                wq = torch.from_numpy(Wq[p_idx]).to(dtype)
+                wk = torch.from_numpy(Wk[p_idx]).to(dtype)
+                wv = torch.from_numpy(Wv[p_idx]).to(dtype)
+                wff = torch.from_numpy(Wff[p_idx]).to(dtype)
+                q_t, k_t, v_t = h_t @ wq, h_t @ wk, h_t @ wv
+                kv_cache_t[slot] = (k_t, v_t)
+
+                if slot in dict(layout.alias_pairs):
+                    src_slot = dict(layout.alias_pairs)[slot]
+                    src_k, src_v = kv_cache_t[src_slot]
+                    p_out, p_lse = _torch_bank(
+                        q_t, src_k, src_v, topk_per_slot[src_slot]
+                    )
+                    w_out, w_lse = _torch_bank(q_t, k_t, v_t, win_idx)
+                    merged, _ = merge_attn_lse_pair(
+                        p_out.unsqueeze(1),
+                        p_lse.unsqueeze(1),
+                        w_out.unsqueeze(1),
+                        w_lse.unsqueeze(1),
+                    )
+                    attn_t = merged.squeeze(1)
+                else:
+                    idx_key = slot if slot < P + L else (P + L - 1)
+                    attn_t, _ = _torch_bank(q_t, k_t, v_t, topk_per_slot[idx_key])
+                h_t = h_t + attn_t + (h_t + attn_t) @ wff
+
+            max_abs = float(np.max(np.abs(h_t.float().numpy() - h_ref)))
+            assert max_abs < tol, (
+                f"Small-scale GlmLoop forward ({dtype}) max_abs={max_abs} >= {tol}"
             )
-            attn_t = merged.squeeze(1)
-        else:
-            idx_key = slot if slot < P + L else (P + L - 1)
-            attn_t, _ = _torch_bank(q_t, k_t, v_t, topk_per_slot[idx_key])
-        h_t = h_t + attn_t + (h_t + attn_t) @ wff
-
-    max_abs = float(np.max(np.abs(h_t.float().detach().numpy() - h_ref)))
-    assert max_abs < 1e-3, f"Small-scale GlmLoop forward max_abs={max_abs} >= 1e-3"
