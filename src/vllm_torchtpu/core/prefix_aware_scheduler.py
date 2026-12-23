@@ -40,9 +40,7 @@ the configured class and turns pipeline chunk sizing off.
 """
 
 import time
-from bisect import bisect_right
 from itertools import islice
-from operator import itemgetter
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.logger import init_logger
@@ -176,28 +174,15 @@ class PrefixAwareScheduler(AsyncScheduler):
         ) and prefix_change_log.enable(pool)
 
     def _memo_trim_log(self) -> None:
-        pool = getattr(self.kv_cache_manager, "block_pool", None)
-        d = getattr(pool, "__dict__", None)
-        log = d.get("_tpu_prefix_change_log") if isinstance(d, dict) else None
-        if isinstance(d, dict) and log is not None and len(log) > self._MEMO_LOG_CAP:
-            cut = len(log) // 2
-            d["_tpu_prefix_change_log_base"] = log[cut - 1][0]
-            del log[:cut]
+        prefix_change_log.trim(self.kv_cache_manager.block_pool, self._MEMO_LOG_CAP)
 
     def _memo_still_exact(self, cached, epoch: int) -> bool:
         """True iff no hash probed by ``cached`` changed since its epoch."""
-        if len(cached) < 6 or cached[4] is None:
+        if len(cached) < 6 or cached[4] is None or cached[0] > epoch:
             return False
-        d = self.kv_cache_manager.block_pool.__dict__
-        log = d.get("_tpu_prefix_change_log")
-        if log is None:
-            return False
-        e0 = cached[0]
-        if e0 < d.get("_tpu_prefix_change_log_base", 0) or e0 > epoch:
-            return False
-        probes = cached[4]
-        start = bisect_right(log, e0, key=itemgetter(0))
-        return all(log[i][1] not in probes for i in range(start, len(log)))
+        return prefix_change_log.unchanged_since(
+            self.kv_cache_manager.block_pool, cached[4], cached[0]
+        )
 
     def _memo_get(self, request: Request, epoch: int | None, max_len: int):
         """Return a still-exact memo tuple for ``request`` or None."""

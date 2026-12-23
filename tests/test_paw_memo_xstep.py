@@ -400,6 +400,30 @@ def test_a_trim_inside_one_epoch_keeps_memos_exact(monkeypatch):
     assert not s._memo_still_exact(memo(3, {"d1"}), 4)
 
 
+def test_the_trim_and_the_check_read_the_change_log_names(monkeypatch):
+    """The scheduler trims and checks the change log through
+    prefix_change_log, under its LOG and BASE names, so renaming them there
+    cannot leave the log untrimmed or the check reading nothing."""
+    monkeypatch.setattr(prefix_change_log, "LOG", "_renamed_log")
+    monkeypatch.setattr(prefix_change_log, "BASE", "_renamed_base")
+    monkeypatch.setattr(PrefixAwareScheduler, "_MEMO_LOG_CAP", 4)
+    pool = SimpleNamespace()
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s.kv_cache_manager = SimpleNamespace(block_pool=pool)
+    log = [(epoch, f"h{epoch}") for epoch in range(1, 6)]
+    pool.__dict__["_renamed_log"] = log
+    s._memo_trim_log()
+    assert log == [(3, "h3"), (4, "h4"), (5, "h5")]
+    assert pool.__dict__["_renamed_base"] == 2
+
+    def memo(epoch, probes):
+        return (epoch, 0, None, 0, frozenset(probes), 0)
+
+    assert not s._memo_still_exact(memo(1, {"x"}), 5)
+    assert s._memo_still_exact(memo(2, {"x"}), 5)
+    assert not s._memo_still_exact(memo(2, {"h3"}), 5)
+
+
 def test_change_log_install_is_idempotent_over_the_same_step_patch(patched_pool):
     assert prefix_change_log.install() is None
     wrapped = BlockPool._insert_block_hash

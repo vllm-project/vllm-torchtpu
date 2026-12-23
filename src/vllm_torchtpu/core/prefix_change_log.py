@@ -45,6 +45,8 @@ Once ``enable(pool)`` has run, every event that can change the answer of
 """
 
 import functools
+from bisect import bisect_right
+from operator import itemgetter
 from typing import Literal
 
 LOG = "_tpu_prefix_change_log"
@@ -281,6 +283,28 @@ def disable(pool) -> None:
     d = pool.__dict__
     d.pop(LOG, None)
     d.pop(BASE, None)
+
+
+def trim(pool, cap: int) -> None:
+    """Drop the older half of ``pool``'s change log once it holds more than
+    ``cap`` entries; the base becomes the epoch of the last dropped entry."""
+    d = pool.__dict__
+    log = d.get(LOG)
+    if log is not None and len(log) > cap:
+        cut = len(log) // 2
+        d[BASE] = log[cut - 1][0]
+        del log[:cut]
+
+
+def unchanged_since(pool, probes, epoch: int) -> bool:
+    """Whether no hash in ``probes`` was logged after ``epoch``. False when
+    ``pool`` keeps no change log or its log no longer reaches ``epoch``."""
+    d = pool.__dict__
+    log = d.get(LOG)
+    if log is None or epoch < d.get(BASE, 0):
+        return False
+    start = bisect_right(log, epoch, key=itemgetter(0))
+    return all(log[i][1] not in probes for i in range(start, len(log)))
 
 
 def record_probes(pool, fn, *args):
