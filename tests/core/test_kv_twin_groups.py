@@ -92,10 +92,12 @@ class _FakeManager:
         call_log: dict[int, list[str]],
         block_size: int = 16,
         head_size: int = 64,
+        enable_caching: bool = True,
     ):
         self.kv_cache_group_id = gid
         self.kv_cache_spec = _FakeSpec(block_size=block_size, head_size=head_size)
         self.block_pool = pool
+        self.enable_caching = enable_caching
         self.req_to_blocks: dict[str, list[int]] = {}
         self._call_log = call_log
 
@@ -200,15 +202,16 @@ def test_kv_twin_groups_skips_zero_groups_and_no_twins():
     assert kv_twin_groups.install(no_prefix_coord) is None
     assert not hasattr(no_prefix_coord, "_tpu_twins")
 
-    # Different spec fields (including head_size) or different pools -> no twins,
-    # so coordinator and pools remain untouched.
+    # Different spec fields (including head_size), different scalar settings,
+    # or different pools -> no twins, so coordinator and pools remain untouched.
     pool_a, pool_b = _FakePool(), _FakePool()
     orig_get_a = pool_a.get_new_blocks
-    call_log: dict[int, list[str]] = {0: [], 1: [], 2: []}
+    call_log: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: []}
     managers = [
-        _FakeManager(0, pool_a, call_log, head_size=64),
-        _FakeManager(1, pool_a, call_log, head_size=128),
-        _FakeManager(2, pool_b, call_log, head_size=64),
+        _FakeManager(0, pool_a, call_log, head_size=64, enable_caching=True),
+        _FakeManager(1, pool_a, call_log, head_size=64, enable_caching=False),
+        _FakeManager(2, pool_a, call_log, head_size=128, enable_caching=True),
+        _FakeManager(3, pool_b, call_log, head_size=64, enable_caching=True),
     ]
     coord = _FakeCoordinator(managers)
     orig_alloc = coord.allocate_new_blocks

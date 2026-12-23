@@ -283,6 +283,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         p for p in reg.PATCHES if p.target.endswith(":patch_kv_cache_manager_for_twins")
     )
     assert twin_groups_entry.vllm_config is True
+    assert "patch_kv_cache_manager_for_twins" in stages["platform_activation"]
     gemma4_dp_encoder_entry = next(
         p for p in reg.PATCHES if p.target.endswith(":maybe_patch_gemma4_mm_dp_encoder")
     )
