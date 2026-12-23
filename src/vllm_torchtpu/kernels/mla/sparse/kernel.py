@@ -24,7 +24,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.mla import kv_cache_utils
-from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
+from vllm_torchtpu.kernels.mla.sparse import dense_prefix, dsa_gather, native_sc_gather
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 TENSORCORE_CACHE_LAYOUT = "tensorcore"
@@ -38,6 +38,9 @@ DEFAULT_SPARSECORE_GATHER_RING_SLOTS = 4
 # SparseCore gather (`sparse_ragged_paged_attention`'s `stage_min_tokens`);
 # decode buckets stay below it.
 DEFAULT_STAGE_MIN_TOKENS = 256
+# Calls of at least this many tokens route all-selected prefill chunks to
+# `dense_prefix` (`sparse_ragged_paged_attention`'s `dense_prefix_min_tokens`).
+DEFAULT_DENSE_PREFIX_MIN_TOKENS = 256
 # The native SparseCore gather's unit, which `topk_cap` must be a multiple of.
 GATHER_ATOM_ROWS = native_sc_gather.OCCURRENCES_PER_ATOM
 
@@ -1165,7 +1168,8 @@ def prepare_outputs(
 # Main attention kernel for GLM-5.2 DSA (top-k gather and attention).
 # The KV entries referenced by `topk_indices` (including the current batch's
 # own tokens) must already be resident in the caches before this call;
-# per-token kv_lens derive from the "-1" padding in `topk_indices`.
+# per-token kv_lens derive from the "-1" padding in `topk_indices`, a tail
+# that a row has only when it picked every causal key (`dense_prefix_min_tokens`).
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -1182,6 +1186,7 @@ def prepare_outputs(
         "sparsecore_gather_ring_slots",
         "small_chunk_tokens",
         "stage_min_tokens",
+        "dense_prefix_min_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
         "small_chunk_gather_atoms",
@@ -1217,6 +1222,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_ring_slots: int = DEFAULT_SPARSECORE_GATHER_RING_SLOTS,
     small_chunk_tokens: int = 16,
     stage_min_tokens: int = DEFAULT_STAGE_MIN_TOKENS,
+    dense_prefix_min_tokens: int = DEFAULT_DENSE_PREFIX_MIN_TOKENS,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
     small_chunk_gather_atoms: int = 1,
@@ -1232,7 +1238,9 @@ def sparse_ragged_paged_attention(
       cache_kv_nope: the current kv cache for nope.
       cache_kv_rope: the current kv cache for rope.
       topk_indices: for each query token, the indices of the top k key tokens to
-        attend to.
+        attend to, padded with a tail of -1 only when the token has fewer than
+        top k causal candidates (it then picked them all, positions
+        [0, kv_len)); the dense-prefix route relies on this.
       page_indices: flattened page indices look-up table by (seq_id, page_id).
       cu_q_lens: the cumulative sum of the effective query lengths. Similar to
         kv_lens, only the first num_seqs+1 values are valid.
@@ -1268,6 +1276,13 @@ def sparse_ragged_paged_attention(
         each chunk whose rows mostly pick from one sequence stages that
         sequence's pages in SparseCore shared VMEM and gathers those rows
         from there (`dsa_gather_native_sc`'s `stage`). Same output.
+      dense_prefix_min_tokens: SparseCore layout with a page table, split q,
+        no cap and no lse only: in calls of at least this many tokens (0
+        disables), a full chunk whose rows all belong to one sequence and
+        select every causal key (prefill while the sequence is shorter than
+        `topk`) attends that sequence's cache rows directly
+        (`dense_prefix.dense_prefix_attention`) instead of gathering them.
+        Same keys, values and mask; only summation order differs.
       small_chunk_batch_size: Attention grid step for small chunks, so the
         traced grid `cdiv(real tokens, batch)` walks real tokens only. None
         keeps `attention_kernel_batch_size`.
@@ -1481,7 +1496,45 @@ def sparse_ragged_paged_attention(
             cache_kv_rope.size // (cache_kv_nope.shape[0] * page_size) * 4,
             topk,
         )
-    seq_ids = _token_seq_ids(cu_q_lens, q.shape[0]) if stage_pages_per_seq else None
+    use_dense_prefix = (
+        sparsecore_layout
+        and topk_cap is None
+        and page_indices is not None
+        and q_pe is not None
+        and not return_lse
+        and 0 < dense_prefix_min_tokens <= q.shape[0]
+        and q.shape[0] % gather_and_attention_chunk_size == 0
+        and dense_prefix.supported(
+            num_heads=num_q_heads,
+            nope_dim=q.shape[-1],
+            rope_dim=q_pe.shape[-1],
+            page_size=page_size,
+            rope_words=rope_words,
+            topk=topk,
+        )
+    )
+    seq_ids = (
+        _token_seq_ids(cu_q_lens, q.shape[0])
+        if stage_pages_per_seq or use_dense_prefix
+        else None
+    )
+    dense_chunks = None
+    if use_dense_prefix:
+        assert seq_ids is not None and page_indices is not None and q_pe is not None
+        _, dense_batch = _chunk_kernel_batch_size(
+            gather_and_attention_chunk_size,
+            attention_kernel_batch_size,
+            small_chunk_tokens,
+            small_chunk_batch_size,
+        )
+        pages_per_seq = page_indices.shape[0] // (cu_q_lens.shape[0] - 1)
+        dense_chunks, dense_info, dense_meta = _dense_prefix_plan(
+            topk_indices,
+            seq_ids,
+            token_end=cu_q_lens[distribution[2]],
+            chunk_size=gather_and_attention_chunk_size,
+            batch_size=dense_batch,
+        )
 
     # Rows the grid never reaches (padding past `batch_end`) keep this
     # sentinel, so a downstream merge weights them at exp(min - max) == 0
@@ -1565,11 +1618,33 @@ def sparse_ragged_paged_attention(
             q_pe=q_pe,
             lse_lane_dense=lse_lane_dense,
             gather_stage=stage,
+            dense_chunk=None if dense_chunks is None else dense_chunks[i],
         )
         if return_lse:
             q, lse = result
         else:
             q = result
+
+    if dense_chunks is not None:
+        # After the chunks: a sparse chunk inside its row range then already
+        # holds its outputs, which it passes through.
+        q = dense_prefix.dense_prefix_attention(
+            q,
+            q_pe,
+            cache_kv_nope,
+            cache_kv_rope,
+            kv_lens,
+            page_indices,
+            dense_info,
+            dense_meta,
+            topk=topk,
+            pages_per_seq=pages_per_seq,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            batch_size=dense_batch,
+            chunk_size=gather_and_attention_chunk_size,
+            vmem_limit_bytes=vmem_limit_bytes,
+        )
 
     # [max_num_tokens, actual_num_q_heads, actual_head_dim]
     out = prepare_outputs(q, actual_num_q_heads, actual_head_dim)
@@ -1663,6 +1738,46 @@ def _chunk_sequence_stage(
     return indices, (pages, num_pages, staged_rows.astype(jnp.int32))
 
 
+def _dense_prefix_plan(
+    topk_indices: jax.Array,  # i32[num_tokens, topk], positions in the seq
+    seq_ids: jax.Array,  # i32[num_tokens]
+    *,
+    token_end: jax.Array,
+    chunk_size: int,
+    batch_size: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`(dense, chunks, meta)` for `dense_prefix.dense_prefix_attention`.
+
+    A chunk is dense when it has live rows, they all belong to its first row's
+    sequence, and each picked fewer than topk keys. The indexer pads a row with
+    -1 (a tail) only when it has fewer causal candidates than topk, having
+    picked them all: positions `[0, kv_len)`, as masked_dense's analytic route
+    assumes. A row at position topk - 1 picked them all too but is not
+    detected; its chunk stays sparse. The test reads each row's first and last
+    index only: every chunk's gather waits on it, and a pass over all indices
+    (an exact test) cost +3.5% on whole-layer calls with no dense chunk.
+    dense: bool[num_chunks]. chunks and meta: the kernel's operands.
+    """
+    num_tokens, topk = topk_indices.shape
+    num_chunks = num_tokens // chunk_size
+    rows = jnp.arange(num_tokens, dtype=jnp.int32)
+    all_selected = (topk_indices[:, 0] >= 0) & (topk_indices[:, topk - 1] < 0)
+    seq = seq_ids.reshape(num_chunks, chunk_size)
+    live = (rows < token_end).reshape(num_chunks, chunk_size)
+    ok = ~live | ((seq == seq[:, :1]) & all_selected.reshape(num_chunks, chunk_size))
+    starts = jnp.arange(num_chunks, dtype=jnp.int32) * chunk_size
+    valid = jnp.clip(token_end - starts, 0, chunk_size)
+    dense = (valid > 0) & jnp.all(ok, axis=1)
+    chunks = jnp.stack([dense.astype(jnp.int32), seq[:, 0]], axis=1).reshape(-1)
+    # Attended rows of a chunk: its live rows rounded up to the batch.
+    span = (valid + batch_size - 1) // batch_size * batch_size
+    begin = jnp.min(jnp.where(dense, starts, num_tokens))
+    end = jnp.max(jnp.where(dense, starts + span, 0))
+    begin = jnp.minimum(begin, end)
+    meta = jnp.stack([begin, end - begin, token_end]).astype(jnp.int32)
+    return dense, chunks.astype(jnp.int32), meta
+
+
 def prepare_gather_indices(
     topk_indices: jax.Array,  # i32[max_num_tokens, csa_topk]
     page_indices: jax.Array | None,  # i32[max_num_seqs * pages_per_seq]
@@ -1752,6 +1867,7 @@ def sparse_attention_chunk(
     lse_lane_dense: bool = False,
     gather_stage: tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]
     | None = None,
+    dense_chunk: jax.Array | None = None,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -1775,6 +1891,10 @@ def sparse_attention_chunk(
     `gather_stage` (SparseCore layout, uncapped): `(indices, stage)` from
     `_chunk_sequence_stage`, the chunk's gather indices and the
     `dsa_gather_native_sc` `stage` they are relative to.
+    `dense_chunk` (SparseCore layout, uncapped; bool scalar): when set, the
+    chunk's rows are attended by `dense_prefix.dense_prefix_attention`
+    instead, so its gather and sparse attention do nothing (zero live rows,
+    an empty grid) and its rows keep their values.
     """
     return_lse = lse is not None
     if topk_override is not None:
@@ -1978,6 +2098,11 @@ def sparse_attention_chunk(
     valid_rows = jnp.maximum(0, jnp.minimum(token_end, end_pos) - start_pos)
     batch_end = start_pos + cdiv(valid_rows, kernel_batch_size) * kernel_batch_size
     num_valid_indices = jnp.maximum(0, batch_end - start_pos) * topk
+    sparse_end = batch_end
+    if dense_chunk is not None:
+        assert sparsecore_layout and topk_cap is None
+        num_valid_indices = jnp.where(dense_chunk, 0, num_valid_indices)
+        sparse_end = jnp.where(dense_chunk, start_pos, batch_end)
 
     # For prefilling of short sequences (or early in the sequence), there are
     # very few number of KVs in the sequence, so different qs' selected topk
@@ -2046,13 +2171,21 @@ def sparse_attention_chunk(
             small_chunk_gather_atoms,
             sparsecore_atoms_per_batch,
         )
-        if (small_chunk and small_chunk_live_gather) or live_gather_all_chunks:
+        if (
+            (small_chunk and small_chunk_live_gather)
+            or live_gather_all_chunks
+            or dense_chunk is not None
+        ):
             live_kwargs = dict(
                 num_live_indices=num_valid_indices,
                 live_multiple=kernel_batch_size * topk,
             )
         if gather_stage is not None:
-            indices, live_kwargs["stage"] = gather_stage
+            indices, (stage_pages, stage_num_pages, stage_rows) = gather_stage
+            if dense_chunk is not None:
+                # A dense chunk gathers nothing, so it stages nothing either.
+                stage_num_pages = jnp.where(dense_chunk, 0, stage_num_pages)
+            live_kwargs["stage"] = (stage_pages, stage_num_pages, stage_rows)
         gathered_nope_buffer, gathered_rope_buffer = (
             native_sc_gather.dsa_gather_native_sc(
                 cache_kv_nope,
@@ -2093,7 +2226,7 @@ def sparse_attention_chunk(
         gathered_rope_buffer,
         kv_lens,
         start_seq_idx=start_pos,
-        end_seq_idx=batch_end,
+        end_seq_idx=sparse_end,
         kernel_batch_size=kernel_batch_size,
         lse=lse,
     )
