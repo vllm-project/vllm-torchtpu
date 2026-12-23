@@ -130,6 +130,11 @@ from vllm_torchtpu.offload.metrics import SubBlockSourceCounts
 if TYPE_CHECKING:
     import torch
 
+    from vllm_torchtpu.offload.tier_classes import (
+        TierClass,
+        TieredOffloadingManager,
+        TierPlan,
+    )
 
 logger = init_logger(__name__)
 
@@ -3595,8 +3600,6 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             self.extra_config.get("raiden_controller_port", _DEFAULT_CONTROLLER_PORT)
         )
         self.raiden_controller_port = dp_rank_local + self._controller_port_base
-        if isinstance(self.raiden_controller_port, int):
-            refuse_ephemeral_ports([self.raiden_controller_port])
         self.raiden_job_name = str(
             self.extra_config.get("raiden_job_name", f"vllm-offload-{config.engine_id}")
         )
@@ -3605,10 +3608,250 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         if self.dp_rank:
             self.raiden_job_name = f"{self.raiden_job_name}-dp{self.dp_rank}"
 
-        self._manager: RaidenOffloadingManager | None = None
-        self._worker: RaidenStoreOffloadingWorker | None = None
+        # Host tier in size classes (VLLM_TPU_OFFLOAD_TIER_CLASSES): None when off.
+        self.tier_plan: TierPlan | None = None
+        if envs.VLLM_TPU_OFFLOAD_TIER_CLASSES:
+            self.tier_plan = self._build_tier_plan(
+                config, vllm_config, int(cpu_bytes_to_use)
+            )
+        elif envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_KEY_ROWS is "
+                "a mode of the host tier classes and "
+                "needs VLLM_TPU_OFFLOAD_TIER_CLASSES=1"
+            )
+        elif isinstance(self.raiden_controller_port, int):
+            refuse_ephemeral_ports([self.raiden_controller_port])
+
+        self._manager: OffloadingManager | None = None
+        self._worker: OffloadingWorker | None = None
+
+    # -- host tier classes (offload/tier_classes.py) ---------------------------
+
+    def _build_tier_plan(
+        self, config: OffloadingConfig, vllm_config: VllmConfig, budget: int
+    ) -> TierPlan:
+        """The classes from every worker's own plan, refused outside the local
+        DRAM tier and outside the served geometry. A shared-memory host pool
+        is refused before this, with the flag or without."""
+        from vllm_torchtpu.offload.model_hooks import get_offload_hooks
+        from vllm_torchtpu.offload.tier_classes import (
+            build_tier_plan,
+            check_served_plan,
+        )
+
+        hooks = get_offload_hooks(vllm_config)
+        refused = []
+        if self.global_registry_address:
+            refused.append("a global registry (global_registry_address)")
+        if self.kv_pool_group:
+            refused.append("a peer store group (kv_pool_group)")
+        if self.storage_config is not None:
+            refused.append("a storage tier (raiden_storage_path / RAIDEN_STORAGE_PATH)")
+        if self.block_major_contract is not None:
+            refused.append("the block-major pool (VLLM_TPU_BLOCK_MAJOR_KV)")
+        if hooks is None:
+            refused.append(
+                f"model {vllm_config.model_config.architecture!r} "
+                "(no registered offload hooks)"
+            )
+        if refused:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_CLASSES serves "
+                "the local host DRAM tier only; refused with " + ", ".join(refused)
+            )
+        worker_configs = recorded_worker_kv_cache_configs()
+        if worker_configs is None:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_CLASSES needs the "
+                "per-worker KV cache configs, which were not recorded before the "
+                "spec was built"
+            )
+        key_row_bytes = None
+        merged_key_row_bytes = self._merged_key_row_bytes(vllm_config)
+        if merged_key_row_bytes is None and envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS:
+            key_row_bytes = self._compressed_key_live_bytes(vllm_config)
+        assert hooks is not None
+        plan = build_tier_plan(
+            worker_configs,
+            [group.group_id for group in config.groups],
+            hooks.tier_group_kind,
+            budget,
+            envs.VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO,
+            key_row_bytes=key_row_bytes,
+            merged_key_row_bytes=merged_key_row_bytes,
+        )
+        check_served_plan(plan)
+        refuse_ephemeral_ports(
+            [
+                self._controller_port_base
+                + self._dp_rank_local * len(plan.classes)
+                + c.index
+                for c in plan.classes
+            ]
+        )
+        logger.info(
+            "TPURaidenOffloadingConnector: host tier classes, budget %d B, ratio "
+            "%.2f (%d token-blocks, %d checkpoints): %s",
+            budget,
+            plan.ratio,
+            plan.token_blocks,
+            plan.checkpoints,
+            plan.describe(),
+        )
+        return plan
+
+    @staticmethod
+    def _compressed_key_live_bytes(vllm_config: VllmConfig) -> int:
+        from vllm_torchtpu.offload.model_hooks import get_offload_hooks
+
+        hooks = get_offload_hooks(vllm_config)
+        assert hooks is not None
+        return hooks.compressed_key_live_bytes(vllm_config)
+
+    @staticmethod
+    def _merged_key_row_bytes(vllm_config: VllmConfig) -> int | None:
+        """Bytes of one block's merged compressed keys (one key-region column), or
+        None when this engine does not merge them."""
+        from vllm_torchtpu.offload.model_hooks import get_offload_hooks
+
+        hooks = get_offload_hooks(vllm_config)
+        if hooks is None:
+            return None
+        return hooks.merged_key_row_bytes(vllm_config)
+
+    def tier_controller_port(self, tier_class: TierClass) -> int:
+        """Controller port of a class's store: one block of ports per local DP rank."""
+        assert self.tier_plan is not None
+        return (
+            self._controller_port_base
+            + self._dp_rank_local * len(self.tier_plan.classes)
+            + tier_class.index
+        )
+
+    def build_tier_manager(
+        self,
+        stores: Sequence[Any] | None = None,
+        store_types: Any = None,
+    ) -> TieredOffloadingManager:
+        """One manager per class (stores injected by tests), under one composite."""
+        from vllm_torchtpu.offload.slru import (
+            normalize_evict_policy,
+            validate_probation_frac,
+        )
+        from vllm_torchtpu.offload.tier_classes import TieredOffloadingManager
+
+        policy = normalize_evict_policy(envs.VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY)
+        probation_frac: float | None = None
+        if policy in ("slru", "slru_all"):
+            probation_frac = validate_probation_frac(
+                envs.VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC
+            )
+
+        plan = self.tier_plan
+        assert plan is not None
+        factor = self.device_block_size_factor
+        managers = []
+        for tier_class in plan.classes:
+            capacity = plan.capacity(tier_class)
+            use_slru = policy == "slru_all" or (
+                policy == "slru" and not tier_class.per_checkpoint
+            )
+            managers.append(
+                RaidenOffloadingManager(
+                    kernel_physical_blocks_capacity=capacity * factor,
+                    offload_logical_blocks_capacity=capacity,
+                    device_block_size_factor=factor,
+                    world_size=tier_class.num_workers,
+                    raiden_controller_port=self.tier_controller_port(tier_class),
+                    raiden_job_name=f"{self.raiden_job_name}-{tier_class.name}",
+                    store_server_ip=self.store_server_ip,
+                    key_namespace=self.key_namespace,
+                    dp_rank=self.dp_rank,
+                    device_row_stride=tier_class.rows_per_page,
+                    device_row_offset=tier_class.row_offset,
+                    track_held=True,
+                    slru_probation_frac=probation_frac if use_slru else None,
+                    slru_promote_hits=2 if tier_class.per_checkpoint else 1,
+                    store=None if stores is None else stores[tier_class.index],
+                    store_types=store_types,
+                )
+            )
+        return TieredOffloadingManager(plan, managers)
+
+    def _tier_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+        """A class worker for every class this worker has regions for."""
+        from vllm.distributed import parallel_state
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+            get_offloading_group_ids,
+        )
+
+        from vllm_torchtpu.offload.tier_classes import (
+            TieredStoreOffloadingWorker,
+            class_kv_caches,
+            worker_group_regions,
+        )
+
+        plan = self.tier_plan
+        assert plan is not None
+        rank = parallel_state.get_world_group().rank_in_group
+        refs_by_gid = dict(
+            zip(
+                get_offloading_group_ids(self.kv_cache_config),
+                kv_caches.group_data_refs,
+                strict=True,
+            )
+        )
+        workers: dict[str, RaidenStoreOffloadingWorker] = {}
+        for tier_class in plan.classes:
+            indices = sorted(
+                {ref.tensor_idx for g in tier_class.groups for ref in refs_by_gid[g]}
+            )
+            own = tuple(
+                sorted(
+                    {
+                        region
+                        for g in tier_class.groups
+                        for region in worker_group_regions(self.kv_cache_config, g)
+                    }
+                )
+            )
+            # register_kv_caches orders the tensors by region index.
+            assert tuple(indices) == own, (tier_class.name, indices, own)
+            if not own:
+                continue
+            assert own in tier_class.worker_regions, (
+                f"host tier class {tier_class.name}: rank {rank} uses regions {own}, "
+                f"which no recorded worker config plans ({tier_class.worker_regions})"
+            )
+            port = self.tier_controller_port(tier_class)
+            class_caches = class_kv_caches(kv_caches, indices)
+            row_bytes = (
+                tier_class.row_bytes
+                if tier_class.rows_per_page > 1 or tier_class.mirror
+                else None
+            )
+            workers[tier_class.name] = RaidenStoreOffloadingWorker(
+                class_caches,
+                vllm_config=self.vllm_config,
+                kv_cache_config=self.kv_cache_config,
+                host_blocks_to_allocate=plan.capacity(tier_class)
+                * self.device_block_size_factor,
+                controller_address=f"{self.store_server_ip or '127.0.0.1'}:{port}",
+                rank=rank,
+                row_bytes=row_bytes,
+                label=tier_class.name,
+            )
+        logger.info(
+            "TPURaidenOffloadingConnector: rank %d registers host tier classes %s",
+            rank,
+            {name: len(w._device_tensors) for name, w in workers.items()},
+        )
+        return TieredStoreOffloadingWorker(workers)
 
     def get_manager(self) -> OffloadingManager:
+        if self._manager is None and self.tier_plan is not None:
+            self._manager = self.build_tier_manager()
         if self._manager is None:
             secondary_backend_configs: list[object] = []
             storage = self.storage_config
@@ -3676,6 +3919,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         return self._manager
 
     def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+        if self._worker is None and self.tier_plan is not None:
+            self._worker = self._tier_worker(kv_caches)
         if self._worker is None:
             # The worker's index within its engine, not its world rank: see
             # StorageRankCoords.engine_rank.

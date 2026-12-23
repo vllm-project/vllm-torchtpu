@@ -127,6 +127,12 @@ SERVED_CLASSES_DRAFT_CACHE = {
 }
 
 
+def _draft_cache_on() -> bool:
+    from vllm_torchtpu.core.producer_draft_cache import _enabled
+
+    return _enabled()
+
+
 @dataclass(frozen=True)
 class TierClass:
     """One host-tier class: its groups and the pool regions they occupy by worker."""
@@ -362,6 +368,19 @@ def _with_merged_key_mirror(
     at = classes.index(main) + 1
     out = classes[:at] + [mirror] + classes[at:]
     return [replace(c, index=i) for i, c in enumerate(out)]
+
+
+def check_served_plan(plan: TierPlan) -> None:
+    """Holds the derived classes to the reviewed served table."""
+    got = {c.name: (c.num_regions, c.num_workers) for c in plan.classes}
+    want = SERVED_CLASSES_DRAFT_CACHE if _draft_cache_on() else SERVED_CLASSES
+    if got != want:
+        raise ValueError(
+            "VLLM_TPU_OFFLOAD_TIER_CLASSES: the model's plan gives classes "
+            f"(regions, workers) {got}, not the served prefill's {want}. "
+            "The classes are sized and validated for that "
+            "geometry only."
+        )
 
 
 @dataclass
