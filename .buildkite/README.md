@@ -53,15 +53,16 @@ also sets `CI_IMAGE`, or one that asks for a vLLM other than the image's pinned
 one (`VLLM_COMMIT_HASH_OVERRIDE`). The `-prod` image (a `NIGHTLY=1` canary
 builds it) stays per-commit.
 
-**Migration / legacy names:** legacy canary slugs `vllm-torchtpu-integration`
-(aliased to `vllm-torchtpu-canary-vllm`, plus `CI_SUITE=integration` ->
-`vllm-canary`) and `vllm-torchtpu-torchtpu-nightly` (replaced by
-`vllm-torchtpu-canary-torchtpu` and `vllm-torchtpu-canary-tpu-sync`) remain
-supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase.
+**Migration:** a build on the pre-rename `vllm-torchtpu-integration` pipeline,
+or with `CI_SUITE=integration`, fails with an error naming
+`vllm-torchtpu-canary-vllm` / `vllm-canary`. `vllm-torchtpu-torchtpu-nightly`
+was replaced by `vllm-torchtpu-canary-torchtpu` and
+`vllm-torchtpu-canary-tpu-sync`. `vllm-torchtpu-ci` is unchanged.
 `.buildkite/release/ci_gate.py` gates releases on either a passing
 `vllm-torchtpu-functional` build with a v7x nightly unit-test step plus a
 passing `vllm-torchtpu-performance` build with a v7x heavy perf step (what the
-`vllm-torchtpu-nightly` aggregator triggers), or a `NIGHTLY=1`
+`vllm-torchtpu-nightly` aggregator triggers; v7x light perf runs of
+`vllm-torchtpu-performance` are skipped), or a `NIGHTLY=1`
 `vllm-torchtpu-ci` build with both; see `.buildkite/release/README.md`. The
 gate reads each step's own GitHub status, so `vllm-torchtpu-functional` and
 `vllm-torchtpu-performance` need **Create a status for each job** turned on in
