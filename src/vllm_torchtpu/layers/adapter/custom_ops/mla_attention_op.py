@@ -1538,6 +1538,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
         qb_overlap_fn = self._qb_overlap_fn() if qb_overlap else None
+        # Layers share this op, so the chunked pipeline's group slot keys it.
+        group_slot = layer_index_of(self.k_cache.prefix) if chunk_tokens else None
 
         def _streamidx_topk_impl(
             q_bytes: jax.Array,  # uint8 view of fp8 q [num_tokens, H, D]
@@ -1627,7 +1629,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 enable_early_exit=STREAMIDX_ENABLE_EARLY_EXIT,
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
-                scheduling_group_slot=layer_index_of(self.k_cache.prefix),
+                scheduling_group_slot=group_slot,
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
@@ -1726,6 +1728,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 envs.TPU_SC_TOPK_COOP_V2,
                 envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY,
                 qb_overlap_fn,
+                group_slot,
             ),
             build_op,
         )
