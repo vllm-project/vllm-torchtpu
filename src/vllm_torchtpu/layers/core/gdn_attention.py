@@ -48,6 +48,12 @@ _RAW_MAX_QKV = 2048
 # one launch: the decode and verify buckets, where PER_SEQ is mostly empty (a
 # short prefill in them runs in the same launch).
 _SINGLE_LAUNCH_MAX_TOKENS = 128
+# Widest per-rank GDN output the single launch takes: it gathers the output in
+# a VMEM accumulator of one row per sublane tile, 8 x (tokens + PER_SEQ tile)
+# x width float32 (6 MiB at 1024 columns with the static 64-row tile, 8 MiB
+# with a 128-row dynamic one). This bounds that buffer; the tile budgets do
+# not count it.
+_SINGLE_LAUNCH_MAX_OUT_WIDTH = 1024
 
 
 def _gdn_tp_axis_name(mesh: jax.sharding.Mesh) -> str | None:
@@ -1196,7 +1202,13 @@ def run_jax_gdn_block_pooled_local(
         num_spec_tokens=num_spec_tokens,
         conv_weight_transposed=True,
         raw_ba_column=z_end if raw else None,
-        single_launch=raw and num_tokens <= _SINGLE_LAUNCH_MAX_TOKENS,
+        # The single launch writes each value head at a lane-tile offset.
+        single_launch=(
+            raw
+            and num_tokens <= _SINGLE_LAUNCH_MAX_TOKENS
+            and d_v % _LANE_TILE == 0
+            and n_v * d_v <= _SINGLE_LAUNCH_MAX_OUT_WIDTH
+        ),
         norm_weight=norm_weight if fused_norm else None,
         norm_eps=norm_eps if fused_norm else None,
     )

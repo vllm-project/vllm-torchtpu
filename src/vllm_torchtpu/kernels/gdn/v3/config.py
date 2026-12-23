@@ -101,6 +101,12 @@ class GDNConfig:
     # with this epsilon, z read from the raw block's columns
     # [dim_size, dim_size + v_dim_size), right after q/k/v.
     norm_eps: float | None = None
+    # Row output (single launch): tiles write their rows into a VMEM
+    # [batch + chunk, 1, v_dim_size] float32 accumulator (`out_acc_ref`, one
+    # row per sublane tile) instead of DMAing [rows, num_v_heads, v_head_dim]
+    # blocks; the launch writes it to HBM once, in the 2D layout the output
+    # projection reads, with the rows no sequence owns set to zero.
+    row_output: bool = False
 
     @property
     def raw(self) -> bool:

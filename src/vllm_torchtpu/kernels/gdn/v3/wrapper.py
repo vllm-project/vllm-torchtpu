@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import functools
 from collections.abc import Callable
 from typing import Any
@@ -97,6 +98,27 @@ def _gather_seq_rows(
     return jnp.stack(parts, axis=0)
 
 
+def _store_rows(
+    out_acc_ref: jax.Ref,  # [batch + chunk, 1, num_v_heads * v_head_dim] float32
+    out: jax.Array,  # [seq, chunk, num_v_heads, v_head_dim]
+    metadata_ref: memory_ref.MetadataRef,
+    p_id: jax.Array,
+    cfg: config.GDNConfig,
+):
+    """Writes each of the tile's sequences' real rows into the accumulator, one
+    value head per lane tile; rows past a sequence's size keep their value."""
+    row = jax.lax.broadcasted_iota(jnp.int32, (cfg.chunk_size, 1, 1), 0)
+    for idx in range(cfg.seq_tile_size):
+        r_base = metadata_ref.p_id_to_r_base[p_id, idx]
+        r_size = metadata_ref.p_id_to_r_size[p_id, idx]
+        rows = jnp.concatenate(
+            [out[idx, :, head : head + 1, :] for head in range(cfg.num_v_heads)],
+            axis=-1,
+        )
+        window = out_acc_ref.at[pl.ds(r_base, cfg.chunk_size)]
+        window[...] = jnp.where(row < r_size, rows, window[...])
+
+
 def inner_kernel(
     # Inputs.
     qkv_slot_ref: jax.Ref,  # [seq, chunk, 1, dim_size]
@@ -117,6 +139,7 @@ def inner_kernel(
     *,
     cfg: config.GDNConfig,
     p_id: jax.Array | None = None,
+    out_acc_ref: jax.Ref | None = None,
 ):
     """Orchestrates computation of Conv1D and GDN for a single tile.
 
@@ -290,14 +313,18 @@ def inner_kernel(
         # The norm reads the output as the unfused op does, rounded to its
         # dtype.
         out = compute_gdn.gated_rms_norm_silu(
-            out.astype(out_slot_ref.dtype).astype(jnp.float32),
+            out.astype(cfg.dtypes.act_out).astype(jnp.float32),
             z,
             weights_ref.gdn.norm[...].astype(jnp.float32),
             cfg.norm_eps,
         )
 
     # Store output and recurrent to vmem.
-    out_slot_ref[...] = out.astype(out_slot_ref.dtype)
+    if cfg.row_output:
+        assert out_acc_ref is not None
+        _store_rows(out_acc_ref, out, metadata_ref, p_id, cfg)
+    else:
+        out_slot_ref[...] = out.astype(out_slot_ref.dtype)
     # Round to the state dtype, then pack into the uint32 window.
     recurrent_out_slot_ref[...] = pltpu.bitcast(
         new_recurrent_state.astype(cfg.dtypes.recurrent_state), jnp.uint32
@@ -326,6 +353,7 @@ def outer_kernel(
     *,
     cfg: config.GDNConfig,
     unpack_metadata: Callable[[jax.Ref], Any] | None = None,
+    out_acc_ref: jax.Ref | None = None,
 ):
     """Setup memory allocations and emit pipeline for running inner_kernel.
 
@@ -367,7 +395,6 @@ def outer_kernel(
         cfg=cfg,
     )
     num_tiles = metadata_ref.num_tiles[...]
-    body = functools.partial(inner_kernel, cfg=cfg)
     scratches = (
         metadata_ref,
         weights_ref,
@@ -378,6 +405,27 @@ def outer_kernel(
     state_allocs = (conv_in_alloc, recurrent_in_alloc)
     out_allocs = (out_alloc, conv_out_alloc, recurrent_out_alloc)
     state_out_args = (conv_state_out_ref, recurrent_state_out_ref)
+    if not cfg.row_output:
+        body = functools.partial(inner_kernel, cfg=cfg)
+    else:
+        # The rows go to out_acc_ref; the pipeline moves only the states.
+        assert out_acc_ref is not None
+        out_allocs = out_allocs[1:]
+
+        def body(qkv, b, a, conv_in, rec_in, conv_out, rec_out, *scratch):
+            inner_kernel(
+                qkv,
+                b,
+                a,
+                conv_in,
+                rec_in,
+                None,
+                conv_out,
+                rec_out,
+                *scratch,
+                cfg=cfg,
+                out_acc_ref=out_acc_ref,
+            )
 
     pipeline_func = pltpu.emit_pipeline(
         body=body,
@@ -407,7 +455,7 @@ def outer_kernel(
             a_ref,
             conv_state_ref,
             recurrent_state_ref,
-            out_ref,
+            *(() if cfg.row_output else (out_ref,)),
             *state_out_args,
             scratches=scratches,
             allocations=allocations,
@@ -420,34 +468,52 @@ def _both_segments_kernel(
     packed_metadata_ref: jax.Ref,
     act_refs: tuple[jax.Array, jax.Array, jax.Array],
     states_ref: jax.Array | tuple[jax.Array, jax.Array],
-    in_act_ref: jax.Array | None,
     weights_ref: memory_ref.WeightRefs,
-    out_ref: jax.Array,
+    out_ref: jax.Array,  # [batch, num_v_heads * v_head_dim]
     states_out_ref: jax.Array | tuple[jax.Array, jax.Array],
     *,
     cfgs: tuple[config.GDNConfig, config.GDNConfig],
     unpack_metadata: Callable[[jax.Ref], Any],
 ):
     """outer_kernel of the BATCHED segment, then of the PER_SEQ one, on the
-    same activations, output and states, each with its own config, metadata
-    and scratch."""
-    metadata_refs = unpack_metadata(packed_metadata_ref)
-    for metadata_ref, cfg in zip(metadata_refs, cfgs, strict=True):
+    same activations and states, each with its own config, metadata and
+    scratch. Both write their rows (row output) into one VMEM accumulator,
+    which is written to `out_ref` last."""
+    metadata_refs, num_rows_ref = unpack_metadata(packed_metadata_ref)
 
-        def segment(metadata_ref=metadata_ref, cfg=cfg, **scratch_refs):
-            outer_kernel(
-                metadata_ref,
-                *act_refs,
-                states_ref,
-                in_act_ref,
-                weights_ref,
-                out_ref,
-                states_out_ref,
-                **scratch_refs,
-                cfg=cfg,
-            )
+    def with_acc(out_acc_ref, out_stage_ref):
+        for metadata_ref, cfg in zip(metadata_refs, cfgs, strict=True):
 
-        pl.run_scoped(segment, **cfg.get_scratch_shape_dict())
+            def segment(metadata_ref=metadata_ref, cfg=cfg, **scratch_refs):
+                outer_kernel(
+                    metadata_ref,
+                    *act_refs,
+                    states_ref,
+                    None,
+                    weights_ref,
+                    out_ref,
+                    states_out_ref,
+                    **scratch_refs,
+                    cfg=cfg,
+                    out_acc_ref=out_acc_ref,
+                )
+
+            pl.run_scoped(segment, **cfg.get_scratch_shape_dict())
+        rows = out_acc_ref[: out_ref.shape[0]].reshape(out_ref.shape)
+        # The segments write rows [0, num_rows); the rest was never written.
+        row = jax.lax.broadcasted_iota(jnp.int32, out_ref.shape, 0)
+        rows = jnp.where(row < num_rows_ref[...], rows, 0)
+        out_stage_ref[...] = rows.astype(out_ref.dtype)
+        pltpu.sync_copy(out_stage_ref, out_ref)
+
+    # Rows past the batch keep every chunk-sized window write in bounds.
+    acc_rows = out_ref.shape[0] + max(cfg.chunk_size for cfg in cfgs)
+    pl.run_scoped(
+        with_acc,
+        # One row per sublane tile: chunks start at any row.
+        pltpu.VMEM((acc_rows, 1, out_ref.shape[1]), jnp.float32),
+        pltpu.VMEM(out_ref.shape, out_ref.dtype),
+    )
 
 
 FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
@@ -611,7 +677,9 @@ def fused_conv1d_gdn(
             HBM row tiles.
         single_launch: Run the BATCHED and PER_SEQ segments in one kernel
             instead of two, so a decode or verify step launches no empty
-            PER_SEQ kernel and the output needs no hand-over between calls.
+            PER_SEQ kernel. Its tiles gather their rows in VMEM and the
+            kernel writes the whole output once, rows past the last
+            sequence zeroed (`zero_initialize_out` does not apply).
         norm_weight: [d_v] weight of the gated RMSNorm; with `norm_eps`.
         norm_eps: Raw inputs only. When set, the output is vLLM's
             RMSNormGated (norm before a silu gate, over each value head) of
@@ -963,23 +1031,23 @@ def fused_conv1d_gdn(
     def call_both(
         in_states: jax.Array | tuple[jax.Array, jax.Array],
     ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
-        # PER_SEQ writes into the output BATCHED wrote, as its own call does
-        # through the aliased `in_act`.
-        cfgs = (make_cfg(config.GDNMode.BATCHED), make_cfg(config.GDNMode.PER_SEQ))
+        # Both segments write their rows into one VMEM accumulator, which
+        # the launch writes out once (zeros where no sequence is).
+        cfgs = tuple(
+            dataclasses.replace(make_cfg(mode), row_output=True)
+            for mode in (config.GDNMode.BATCHED, config.GDNMode.PER_SEQ)
+        )
         metas = tuple(make_metadata(cfg) for cfg in cfgs)
+        # Rows from here on belong to no sequence: the output keeps them zero.
+        num_rows = query_start_loc[distribution[-1]]
         # One SMEM operand: the launch copies each one in with its own DMA.
-        packed_meta, unpack = memory_ref.pack_metadata(metas)
+        packed_meta, unpack = memory_ref.pack_metadata((metas, num_rows))
         acts = (qkv, b, a)
         state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
         state_pos = 1 + len(acts)
         num_states = len(jax.tree.leaves(in_states))
         aliases = {state_pos + i: 1 + i for i in range(num_states)}
-        out_shape = cfgs[0].get_out_shape()
-        in_act, in_out_spec = None, None
-        if zero_initialize_out:
-            in_act = out_shape = jnp.zeros_like(out_shape)
-            in_out_spec = hbm_spec
-            aliases[state_pos + num_states] = 0
+        out_shape = jax.ShapeDtypeStruct((padded_batch_size, n_v * d_v), act_out_dtype)
         return pl.pallas_call(
             functools.partial(_both_segments_kernel, cfgs=cfgs, unpack_metadata=unpack),
             out_shape=(out_shape, in_states),
@@ -987,7 +1055,6 @@ def fused_conv1d_gdn(
                 smem_spec,
                 jax.tree.map(lambda _: hbm_spec, acts),
                 state_spec,
-                in_out_spec,
                 weights_spec,
             ),
             out_specs=(hbm_spec, state_spec),
@@ -1001,7 +1068,7 @@ def fused_conv1d_gdn(
             ),
             name=f"{cfgs[0].get_kernel_name()}_and_per_seq",
             metadata=cfgs[0].get_metadata(),
-        )(packed_meta, acts, in_states, in_act, weights)
+        )(packed_meta, acts, in_states, weights)
 
     def call_kernel(
         in_states: jax.Array | tuple[jax.Array, jax.Array],
@@ -1071,6 +1138,8 @@ def fused_conv1d_gdn(
 
     out_act, out_states = None, states
     if single_launch and not (prefill_only or batched_only):
+        # The row output writes each value head at a lane-tile offset.
+        assert d_v % num_lanes == 0, d_v
         out_act, out_states = call_both(states)
     else:
         if not prefill_only:
