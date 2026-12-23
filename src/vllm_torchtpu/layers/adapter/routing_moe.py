@@ -39,6 +39,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import torch
+from tokamax._src.ops.experimental.routing_moe.common import (
+    extended_tpu_info as tk_tpu_info,
+)
 from tokamax._src.ops.experimental.routing_moe.common import spec as tk_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as tk_gmm_plan
 from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
@@ -61,6 +64,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
 )
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.tpu_info import get_chip_version
 
 logger = init_logger(__name__)
 
@@ -94,6 +98,13 @@ def unsupported_reason(layer) -> str | None:
     if layer.moe_config.skip_final_all_reduce:
         return "the model reduces the MoE output itself"
     return None
+
+
+def raise_if_unsupported(layer) -> None:
+    """Raise a routing refusal if this integration can't run ``layer``."""
+    reason = unsupported_reason(layer)
+    if reason is not None:
+        raise _refusal(reason)
 
 
 def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
@@ -268,9 +279,7 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     """
     if not envs.TPU_USE_ROUTING_MOE:
         return None
-    reason = unsupported_reason(layer)
-    if reason is not None:
-        raise _refusal(reason)
+    raise_if_unsupported(layer)
     mesh = build_ep_mesh()
     order = ep_rank_order()
     if mesh is None or order is None:
@@ -324,20 +333,63 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     )
 
 
+def resolve_w4a8_weight_block_size(
+    hidden_size: int, configured_block: int | None
+) -> int:
+    """Resolve and validate the FP4 weight block size for W4A8 routing_moe.
+
+    ``hidden_size`` is w13's contracting dimension. Raises ``ValueError`` if
+    the chip lacks FP4 W4A8 support or ``configured_block`` violates the
+    chip's MXU width, tokamax's activation block, or ``hidden_size``
+    divisibility.
+    """
+    tpu_info = tk_tpu_info.ExtendedTpuInfo.from_chip(get_chip_version())
+    if (
+        not tpu_info.is_dtype_supported(jnp.float4_e2m1fn)
+        or tpu_info.preferred_quantized_matmul_dtype(jnp.float4_e2m1fn) is None
+    ):
+        raise _refusal(
+            f"chip {tpu_info.chip_version} does not support FP4 W4A8 matmuls"
+        )
+    # Narrower weight blocks fall back to BF16 W4A16 in tokamax.
+    min_weight_block = tpu_info.mxu_column_size
+    activation_block = tk_gmm_plan.GmmPlanDefaults.create(tpu_info).x_quant_block_size
+    weight_block = min_weight_block if configured_block is None else configured_block
+    if weight_block < min_weight_block:
+        raise ValueError(
+            f"MOE_REQUANTIZE_BLOCK_SIZE ({weight_block}) must be >= "
+            f"{min_weight_block} for NVFP4 routing_moe."
+        )
+    if max(weight_block, activation_block) % min(weight_block, activation_block) != 0:
+        raise ValueError(
+            f"MOE_REQUANTIZE_BLOCK_SIZE ({weight_block}) must divide or be a "
+            f"multiple of activation block {activation_block}."
+        )
+    if hidden_size % weight_block != 0:
+        raise ValueError(
+            f"hidden_size ({hidden_size}) must be divisible by "
+            f"MOE_REQUANTIZE_BLOCK_SIZE ({weight_block})."
+        )
+    return weight_block
+
+
 def routing_moe(
     owner: Any,
     layer,
     hidden_states: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
+    *,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
 ) -> torch.Tensor:
     """Run one MoE layer through the routing MoE op prebuild recorded on
     `owner`, the layer's quant method.
 
     hidden_states [tokens, hidden] and the router's topk_weights and topk_ids
     [tokens, topk] (global expert ids) are this rank's; the layer holds this
-    rank's experts, w13 [E, H, 2I] (gate | up) and w2 [E, I, H], and their
-    scales [E, blocks, 1, N]. Returns this rank's [tokens, hidden].
+    rank's experts, w13 [E, H, 2I] (gate | up) and w2 [E, I, H], and the caller
+    passes their scales [E, blocks, 1, N]. Returns this rank's [tokens, hidden].
     """
 
     # Zero out the weights of padded tokens so the kernel can skip them.
@@ -355,7 +407,7 @@ def routing_moe(
         topk_ids.to(torch.int32),
         layer.w13_weight,
         layer.w2_weight,
-        layer.w13_weight_scale_inv,
-        layer.w2_weight_scale_inv,
+        w13_scale,
+        w2_scale,
         getattr(layer, ROUTING_MOE_EP_SHARD_IDX_ATTR),
     )

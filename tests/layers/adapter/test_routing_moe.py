@@ -13,7 +13,7 @@
 # limitations under the License.
 """Tests for the routing MoE bridge (layers/adapter/routing_moe.py).
 
-Only the op body test needs a TPU: the refusals and arming are decided before
+Only the op body tests need a TPU: the refusals and arming are decided before
 any op is built, `_build_op` is stubbed where prebuild would reach it, and the
 expert relabelling is plain Python.
 """
@@ -301,7 +301,15 @@ def test_forward_passes_the_layer_and_the_router_output():
     )
     x, weights = torch.ones(3, 8), torch.ones(3, 2)
     ids = torch.zeros(3, 2, dtype=torch.int64)
-    bridge.routing_moe(owner, layer, x, weights, ids)
+    bridge.routing_moe(
+        owner,
+        layer,
+        x,
+        weights,
+        ids,
+        w13_scale=layer.w13_weight_scale_inv,
+        w2_scale=layer.w2_weight_scale_inv,
+    )
     (args,) = calls
     assert args[0] is x and args[1] is weights
     assert args[2].dtype == torch.int32 and torch.equal(args[2], ids.int())
@@ -346,12 +354,150 @@ def test_forward_zeroes_padded_rows(skip_padded, sequence_parallel, valid, want)
     try:
         with patch.object(envs, "TPU_MOE_SKIP_PADDED_TOKENS", skip_padded):
             ids = torch.ones(3, 2, dtype=torch.int64)
-            bridge.routing_moe(owner, layer, torch.ones(3, 8), torch.ones(3, 2), ids)
+            bridge.routing_moe(
+                owner,
+                layer,
+                torch.ones(3, 8),
+                torch.ones(3, 2),
+                ids,
+                w13_scale=layer.w13_weight_scale_inv,
+                w2_scale=layer.w2_weight_scale_inv,
+            )
     finally:
         token_padding.set_padding_state(None)
     (args,) = calls
     assert args[1].tolist() == [[w, w] for w in want]
     assert torch.equal(args[2], ids.int())
+
+
+def test_forward_uses_explicit_weight_scales():
+    """routing_moe forwards caller-supplied scales without probing
+    ``w*_weight_scale_inv`` on the layer."""
+    layer = _layer()
+    del layer.w13_weight_scale_inv
+    del layer.w2_weight_scale_inv
+    w13_scale = torch.ones(4, 1, 1, 32)
+    w2_scale = torch.ones(4, 1, 1, 8)
+    calls = []
+    owner = SimpleNamespace()
+    setattr(
+        owner,
+        bridge.ROUTING_MOE_OP_ATTR,
+        _prebuild(
+            layer,
+            build_op=lambda *_args, **_kwargs: lambda *op_args: calls.append(op_args),
+        ),
+    )
+    hidden_states = torch.ones(3, 8)
+    topk_weights = torch.ones(3, 2)
+    topk_ids = torch.zeros(3, 2, dtype=torch.int64)
+    bridge.routing_moe(
+        owner,
+        layer,
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        w13_scale=w13_scale,
+        w2_scale=w2_scale,
+    )
+    (recorded_args,) = calls
+    assert recorded_args[5] is w13_scale
+    assert recorded_args[6] is w2_scale
+
+
+@pytest.mark.parametrize(
+    ("configured_block", "expected_block"),
+    [
+        pytest.param(None, 256, id="v7x_default"),
+        pytest.param(256, 256, id="v7x_256"),
+        pytest.param(512, 512, id="v7x_512"),
+    ],
+)
+def test_resolve_w4a8_weight_block_size_uses_chip_bounds(
+    monkeypatch, configured_block, expected_block
+):
+    monkeypatch.setattr(bridge, "get_chip_version", lambda: pltpu.ChipVersion.TPU_7X)
+    assert (
+        bridge.resolve_w4a8_weight_block_size(
+            hidden_size=512, configured_block=configured_block
+        )
+        == expected_block
+    )
+
+
+@pytest.mark.parametrize(
+    "chip",
+    [
+        pytest.param(pltpu.ChipVersion.TPU_V6E, id="v6e"),
+        pytest.param(pltpu.ChipVersion.TPU_V5E, id="v5e"),
+    ],
+)
+def test_resolve_w4a8_weight_block_size_refuses_unsupported_chips(monkeypatch, chip):
+    monkeypatch.setattr(bridge, "get_chip_version", lambda: chip)
+    with pytest.raises(ValueError, match="FP4 W4A8"):
+        bridge.resolve_w4a8_weight_block_size(hidden_size=512, configured_block=None)
+
+
+@pytest.mark.parametrize(
+    ("configured_block", "hidden_size", "error_match"),
+    [
+        pytest.param(128, 512, ">= 256", id="v7x_below_mxu"),
+        pytest.param(384, 768, "activation block 512", id="mismatch"),
+        pytest.param(512, 256, "divisible", id="hidden_indivisible"),
+    ],
+)
+def test_resolve_w4a8_weight_block_size_rejects_invalid(
+    monkeypatch, configured_block, hidden_size, error_match
+):
+    monkeypatch.setattr(bridge, "get_chip_version", lambda: pltpu.ChipVersion.TPU_7X)
+    with pytest.raises(ValueError, match=error_match):
+        bridge.resolve_w4a8_weight_block_size(
+            hidden_size=hidden_size, configured_block=configured_block
+        )
+
+
+def test_resolve_w4a8_weight_block_size_matches_tokamax_w4a8_contract(monkeypatch):
+    """Resolved FP4 blocks select tokamax's FP8 MXU path; half-MXU drops to BF16."""
+    chip = pltpu.ChipVersion.TPU_7X
+    tpu_info = tk_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    monkeypatch.setattr(bridge, "get_chip_version", lambda: chip)
+
+    def weight_spec(block_size: int) -> tk_spec.WeightSpec:
+        return tk_spec.WeightSpec(
+            group_size=2,
+            in_size=512,
+            out_size=512,
+            dtype=jnp.dtype(jnp.float4_e2m1fn),
+            quant=tk_spec.SubchannelQuantSpec(
+                block_size=block_size, is_replicated_scale=False
+            ),
+            has_bias=False,
+            fused_gate_up=True,
+        )
+
+    for configured in (None, 256, 512):
+        resolved = bridge.resolve_w4a8_weight_block_size(
+            hidden_size=512, configured_block=configured
+        )
+        assert (
+            tk_gmm_plan.preferred_matmul_x_dtype(
+                None,
+                x_dtype=jnp.bfloat16,
+                w=weight_spec(resolved),
+                tpu_info=tpu_info,
+            )
+            == jnp.float8_e4m3fn
+        )
+
+    assert (
+        tk_gmm_plan.preferred_matmul_x_dtype(
+            None,
+            x_dtype=jnp.bfloat16,
+            w=weight_spec(tpu_info.mxu_column_size // 2),
+            tpu_info=tpu_info,
+        )
+        == jnp.bfloat16
+    )
 
 
 def test_fp8_forward_hands_the_router_output_to_the_op(fp8_moe_runner_kit):
@@ -502,4 +648,105 @@ def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padde
     # element is loose and the relative L2 error is the tight check (the bounds
     # of tests/models/qwen4_exp/test_qwen4_exp_moe.py).
     assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
+    np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("remote_scatter", [True, False], ids=["remote", "local"])
+def test_fp4_op_body_matches_reference(two_devices, remote_scatter):
+    """Subchannel block-256 FP4 weights in routing_moe (W4A8) match a float32
+    reference on dequantized FP4 weights over a 2-device EP mesh."""
+    from vllm_torchtpu.layers.core.fused_moe_gmm import quantize_to_native_fp4_kmajor
+
+    ep_size = 2
+    local_experts = 4
+    total_experts = ep_size * local_experts
+    hidden_size = 512
+    inter_size = 512
+    weight_block_size = 256
+    topk = 2
+    rows_per_rank = 16
+    num_tokens = ep_size * rows_per_rank
+
+    rng = np.random.default_rng(1)
+    w1_float = rng.standard_normal((total_experts, hidden_size, 2 * inter_size)).astype(
+        np.float32
+    ) / np.sqrt(hidden_size)
+    w2_float = rng.standard_normal((total_experts, inter_size, hidden_size)).astype(
+        np.float32
+    ) / np.sqrt(inter_size)
+    w1_fp4, w1_scale = quantize_to_native_fp4_kmajor(
+        jnp.asarray(w1_float), block=weight_block_size, pack=False
+    )
+    w2_fp4, w2_scale = quantize_to_native_fp4_kmajor(
+        jnp.asarray(w2_float), block=weight_block_size, pack=False
+    )
+    # Multi-block subchannel layout: 512 / 256 == 2 weight scale blocks per expert.
+    assert w1_scale.shape == (
+        total_experts,
+        hidden_size // weight_block_size,
+        1,
+        2 * inter_size,
+    )
+    assert w2_scale.shape == (
+        total_experts,
+        inter_size // weight_block_size,
+        1,
+        hidden_size,
+    )
+
+    hidden_states = np.asarray(
+        rng.standard_normal((num_tokens, hidden_size)) * 0.5, jnp.bfloat16
+    )
+    gating_logits = rng.standard_normal((num_tokens, total_experts)).astype(np.float32)
+    topk_weights, topk_ids = _topk(gating_logits, topk)
+
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    moe_plan = tk_plan.RoutingMoEPlan(remote_scatter=remote_scatter)
+    spec = bridge._moe_spec(mesh, "silu", use_sp=True)
+
+    def place_on_mesh(array, partition_spec):
+        return jax.device_put(jnp.asarray(array), NamedSharding(mesh, partition_spec))
+
+    routing_fn = bridge._moe_fn(mesh, spec, moe_plan, None)
+    routing_out = jax.jit(routing_fn)(
+        place_on_mesh(hidden_states, spec.act_pspec),
+        place_on_mesh(topk_weights, spec.act_pspec),
+        place_on_mesh(topk_ids.astype(np.int32), spec.act_pspec),
+        place_on_mesh(w1_fp4, spec.w1_pspec),
+        place_on_mesh(w2_fp4, spec.w2_pspec),
+        place_on_mesh(w1_scale, spec.w1_scale_pspec),
+        place_on_mesh(w2_scale, spec.w2_scale_pspec),
+        place_on_mesh(np.arange(ep_size, dtype=np.int32), spec.ep_shard_idx_pspec),
+    )
+
+    def dequantize_fp4(weight_fp4, weight_scale):
+        weight_f32 = np.asarray(weight_fp4.astype(jnp.float32))
+        num_experts, size_k, size_n = weight_f32.shape
+        scale_f32 = np.asarray(weight_scale)[:, :, 0, :]
+        return (
+            weight_f32.reshape(
+                num_experts, size_k // weight_block_size, weight_block_size, size_n
+            )
+            * scale_f32[:, :, None, :]
+        ).reshape(num_experts, size_k, size_n)
+
+    got = np.asarray(routing_out, np.float32)
+    want = _reference_moe(
+        hidden_states.astype(np.float32),
+        topk_weights,
+        topk_ids,
+        dequantize_fp4(w1_fp4, w1_scale),
+        dequantize_fp4(w2_fp4, w2_scale),
+    )
+    assert np.isfinite(got).all()
+    # routing_moe quantizes activations, the SwiGLU intermediate, and (under
+    # remote_scatter) the output wire to FP8 E4M3 while _reference_moe stays
+    # float32. Bounds match test_fused_ep_moe_v2's FP8 band.
+    batch_rel_l2 = np.linalg.norm(got - want) / np.linalg.norm(want)
+    token_rel_l2 = np.linalg.norm(got - want, axis=-1) / np.linalg.norm(want, axis=-1)
+    assert batch_rel_l2 < 6e-2, f"batch rel L2 {batch_rel_l2:.4f}"
+    assert float(token_rel_l2.max()) < 8e-2, (
+        f"max token rel L2 {float(token_rel_l2.max()):.4f}"
+    )
     np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
