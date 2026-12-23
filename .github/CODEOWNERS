@@ -53,6 +53,9 @@
 /tests/test_pp_*.py @sixiang-google @yinlin09 @benliangw @qizzzh @Nanfang-Li @mrjunwan-lang @wenxindongwork
 /tests/test_abort_on_preemption.py @sixiang-google @yinlin09 @benliangw @qizzzh @Nanfang-Li @mrjunwan-lang @wenxindongwork
 /tests/test_eagle_block_drop.py @sixiang-google @yinlin09 @benliangw @qizzzh @Nanfang-Li @mrjunwan-lang @wenxindongwork
+/tests/test_packed_prompt_ids.py @sixiang-google @yinlin09 @benliangw @qizzzh @Nanfang-Li @mrjunwan-lang @wenxindongwork
+/tests/test_paw_memo_xstep.py @sixiang-google @yinlin09 @benliangw @qizzzh @Nanfang-Li @mrjunwan-lang @wenxindongwork
+/tests/test_prefix_change_log.py @sixiang-google @yinlin09 @benliangw @qizzzh @Nanfang-Li @mrjunwan-lang @wenxindongwork
 
 # Compilation, Executors & KV Offload
 /src/vllm_torchtpu/compilation/ @qizzzh @Nanfang-Li @benliangw @yinlin09 @yiw-wang @maxwillzq
