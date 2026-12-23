@@ -902,7 +902,7 @@ def test_execute_model_to_sample_tokens_mixed_chunks_and_hook_bypass(monkeypatch
         _logits_at_dp_vocab_rows=lambda h, idx: (
             events.append("compute_logits") or torch.zeros((1, 16), dtype=torch.float32)
         ),
-        speculative_config=SimpleNamespace(num_speculative_tokens=1),
+        speculative_config=SimpleNamespace(num_speculative_tokens=1, method="eagle"),
         drafter=None,
     )
     orig_prepare = runner._prepare_inputs
