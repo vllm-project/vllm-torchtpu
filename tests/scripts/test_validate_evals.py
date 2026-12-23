@@ -180,6 +180,7 @@ def _write_passing_results(results_dir: pathlib.Path) -> None:
             {
                 "completed": 320,
                 "num_prompts": 320,
+                "max_concurrency": 64,
                 "output_throughput": 5100.0,
                 "total_token_throughput": 10200.0,
                 "median_ttft_ms": 59.0,
@@ -1625,7 +1626,11 @@ _ACC = "results_mmlu_pro.json"
         ("gate_result.json", lambda d: d.update(verdict="ERROR"), "ended in ERROR"),
         ("gate_result.json", lambda d: d.update(engine="x"), "run used engine 'x'"),
         ("gate_result.json", lambda d: d.update(accelerator="v6e"), "chip 'v6e'"),
-        ("gate_result.json", lambda d: d.update(accelerator=None), "chip None"),
+        (
+            "gate_result.json",
+            lambda d: d.update(accelerator=None),
+            "did not record an accelerator chip",
+        ),
         ("gate_result.json", lambda d: d["checks"].pop(), "no check 'bench_serve'"),
         ("config.json", None, "cannot read"),
         ("config.json", lambda d: d.update(concurrency_options="8"), "concurrency"),
@@ -1644,7 +1649,7 @@ _ACC = "results_mmlu_pro.json"
         (_CELL, _drop("median_tpot_ms"), "median_tpot_ms must be a positive finite"),
         (_CELL, _drop("completed"), "completed must be a positive finite"),
         (_CELL, lambda d: d.update(output_throughput=float("nan")), "positive finite"),
-        (_CELL, lambda d: d.update(num_prompts=640), "another run has 320"),
+        (_CELL, lambda d: d.update(num_prompts=640), "num_prompts 640, expected 320"),
         # One run far from the median, so the gate would fail that run.
         (_CELL, lambda d: d.update(output_throughput=4000.0), "does not pass"),
     ],
@@ -1829,6 +1834,120 @@ def test_calibrate_eval_flag_validation(monkeypatch, capsys, argv, expected_erro
         check_regression.main()
     assert exc.value.code == 2
     assert expected_error in capsys.readouterr().err
+
+
+def test_calibrate_eval_rejects_low_completion_ratio(tmp_path):
+    """Per-run completion below 95% of effective num_prompts is rejected."""
+    repo = _make_mini_repo(tmp_path)
+    # 1. Load omits num_prompts -> effective default 320; 100/320 fails even
+    #    when all runs agree.
+    runs = [
+        _write_calibration_run(repo, tmp_path / f"r{i}", throughput=5100.0)
+        for i in range(3)
+    ]
+    for run in runs:
+        _edit_json(
+            run / _CELL,
+            lambda d: d.update(completed=100, num_prompts=320, max_concurrency=64),
+        )
+    with pytest.raises(ValueError, match="completed=100/320"):
+        _calibrate(repo, runs, load_id="bench_serve")
+
+    # 2. Load sets explicit num_prompts: 64 -> 1/64 fails even across all 3 runs.
+    bench = repo / "scripts" / "vllm" / "benchmarking"
+    (bench / "loads" / "bench_serve.yaml").write_text(
+        "schema_version: 1\n"
+        "id: bench_serve\n"
+        "kind: perf\n"
+        "runner: bench_serve\n"
+        "suite: bench_serve\n"
+        "params:\n"
+        "  isl_osl: ['1024:1024']\n"
+        "  concurrency: [64]\n"
+        "  num_prompts: 64\n"
+        "  random_range_ratio: 0.8\n"
+    )
+    (repo / _DEMO_PERF_GOLDEN).unlink()
+    runs64 = []
+    for i in range(3):
+        run = _write_calibration_run(repo, tmp_path / f"r64_{i}", throughput=5100.0)
+        _edit_json(run / "config.json", lambda d: d.update(num_prompts=64))
+        _edit_json(
+            run / _CELL,
+            lambda d: d.update(completed=1, num_prompts=64, max_concurrency=64),
+        )
+        gate = check_regression.evaluate_eval_manifest(
+            "demo-model", run, repo_root=repo, accelerator="v7x"
+        )
+        (run / "gate_result.json").write_text(json.dumps(gate))
+        runs64.append(run)
+    with pytest.raises(ValueError, match="completed=1/64"):
+        _calibrate(repo, runs64, load_id="bench_serve", gate_ttft_max_concurrency=0)
+    assert not (repo / _DEMO_PERF_GOLDEN).exists()
+
+
+def test_calibrate_eval_requires_raw_num_prompts_and_max_concurrency_to_match_load(
+    tmp_path,
+):
+    repo = _make_mini_repo(tmp_path)
+    run = _write_calibration_run(repo, tmp_path / "r", throughput=5100.0)
+
+    # Mismatched max_concurrency (16 vs load's 64) -> rejected.
+    _edit_json(run / _CELL, lambda d: d.update(max_concurrency=16))
+    with pytest.raises(ValueError, match="max_concurrency"):
+        _calibrate(repo, [run], load_id="bench_serve")
+
+    # Missing max_concurrency -> rejected.
+    _edit_json(run / _CELL, lambda d: d.pop("max_concurrency"))
+    with pytest.raises(ValueError, match="max_concurrency"):
+        _calibrate(repo, [run], load_id="bench_serve")
+
+    # Restore max_concurrency, mismatch raw num_prompts vs effective config (320).
+    _edit_json(
+        run / _CELL,
+        lambda d: d.update(max_concurrency=64, num_prompts=160, completed=160),
+    )
+    with pytest.raises(ValueError, match="num_prompts"):
+        _calibrate(repo, [run], load_id="bench_serve")
+
+    # When config.json explicitly records num_prompts: 64 (load omits it),
+    # raw cell num_prompts=64 with completed=62 passes, while 60 fails.
+    _edit_json(run / "config.json", lambda d: d.update(num_prompts=64))
+    _edit_json(run / _CELL, lambda d: d.update(num_prompts=64, completed=60))
+    with pytest.raises(ValueError, match="completed=60/64"):
+        _calibrate(repo, [run], load_id="bench_serve")
+    _edit_json(run / _CELL, lambda d: d.update(num_prompts=64, completed=62))
+    _calibrate(repo, [run], load_id="bench_serve")
+
+
+def test_calibrate_eval_rejects_skip_check_status(tmp_path):
+    repo = _make_mini_repo(tmp_path)
+    run = _write_calibration_run(repo, tmp_path / "r", throughput=5100.0)
+    _edit_json(
+        run / "gate_result.json",
+        lambda d: d["checks"][1].update(status="SKIP"),
+    )
+    with pytest.raises(ValueError, match="SKIP"):
+        _calibrate(repo, [run], load_id="bench_serve")
+
+
+def test_calibrate_eval_missing_chip_error_has_no_none_not_none(tmp_path):
+    repo = _make_mini_repo(tmp_path)
+    bench = repo / "scripts" / "vllm" / "benchmarking"
+    (bench / "evals" / "demo-model.yaml").write_text(
+        "schema_version: 1\n"
+        "id: demo-model\n"
+        "engine: demo-model\n"
+        "checks:\n"
+        "  - load: mmlu_pro\n"
+        f"    golden: {_DEMO_EVAL_GOLDEN}\n"
+        "    gate: required\n"
+    )
+    run = _write_calibration_run(repo, tmp_path / "r")
+    _edit_json(run / "gate_result.json", lambda d: d.update(accelerator=None))
+    with pytest.raises(ValueError, match="did not record an accelerator chip") as exc:
+        _calibrate(repo, [run], load_id="mmlu_pro")
+    assert "not None" not in str(exc.value)
 
 
 def test_supported_flow_suites_matches_shell_table():

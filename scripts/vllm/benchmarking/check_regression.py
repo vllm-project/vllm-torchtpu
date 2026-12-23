@@ -670,6 +670,7 @@ CALIBRATE_EVAL_ARGS = frozenset(
     }
 )
 _COMPLETED_ALLOWED_DROP = round(1.0 - COMPLETION_FLOOR_RATIO, 10)
+_DEFAULT_BENCH_NUM_PROMPTS = 320
 
 
 def _import_validate_evals():
@@ -1377,11 +1378,24 @@ def _check_calibration_runs(
                 f"not {manifest.engine!r}"
             )
         run_chip = gate.get("accelerator")
-        if run_chip is None or chip not in (None, run_chip):
+        if run_chip is None:
+            expected_hint = f" (expected {chip!r})" if chip is not None else ""
+            raise ValueError(
+                f"{run_dir}: run did not record an accelerator chip{expected_hint}"
+            )
+        if chip not in (None, run_chip):
             raise ValueError(f"{run_dir}: run used chip {run_chip!r}, not {chip!r}")
         chip = run_chip
-        if load_spec.load_id not in [check.get("load") for check in gate["checks"]]:
+        matching_checks = [
+            check for check in gate["checks"] if check.get("load") == load_spec.load_id
+        ]
+        if not matching_checks:
             raise ValueError(f"{run_dir}: run has no check {load_spec.load_id!r}")
+        if any(check.get("status") == "SKIP" for check in matching_checks):
+            raise ValueError(
+                f"{run_dir}: check {load_spec.load_id!r} was SKIP and did not "
+                "measure this load"
+            )
         if load_spec.runner == "bench_serve":
             mismatches = _validate_bench_serve_params(
                 load_spec.params,
@@ -1400,6 +1414,25 @@ def _check_calibration_runs(
     return chip
 
 
+def _effective_bench_num_prompts(load_spec: LoadSpec, run_dir: Path) -> int:
+    """Return expected `num_prompts` from load params, config.json, or default 320."""
+    if "num_prompts" in load_spec.params:
+        return int(load_spec.params["num_prompts"])
+    config_data = baseline_policy.load_json_object(run_dir / "config.json")
+    raw_prompts = config_data.get("num_prompts")
+    if raw_prompts is None:
+        return _DEFAULT_BENCH_NUM_PROMPTS
+    num = baseline_policy.positive_number(
+        raw_prompts, f"{run_dir}: config.json num_prompts"
+    )
+    if int(num) != num:
+        raise ValueError(
+            f"{run_dir}: config.json num_prompts must be an integer, "
+            f"got {raw_prompts!r}"
+        )
+    return int(num)
+
+
 def _calibrate_perf_load(
     load_spec: LoadSpec,
     results_dirs: list[Path],
@@ -1410,11 +1443,12 @@ def _calibrate_perf_load(
     params = load_spec.params
     if not {"isl_osl", "concurrency"} <= set(params):
         raise ValueError(f"{load_spec.path}: params must set isl_osl and concurrency")
-    cells = [
-        "isl{}_osl{}_c{}".format(*shape.split(":"), concurrency)
+    cell_specs = [
+        ("isl{}_osl{}_c{}".format(*shape.split(":"), concurrency), int(concurrency))
         for shape in params["isl_osl"]
         for concurrency in params["concurrency"]
     ]
+    cells = [cell for cell, _ in cell_specs]
     new_cells = [cell for cell in cells if cell not in old]
     if new_cells and gate_ttft_max_concurrency is None:
         raise ValueError(
@@ -1424,15 +1458,41 @@ def _calibrate_perf_load(
     fields = [metric.result_field for metric in GATED_METRICS]
     num_prompts: dict[str, float] = {}
     for run_dir in results_dirs:
+        expected_num_prompts = _effective_bench_num_prompts(load_spec, run_dir)
         run = load_perf_results(run_dir)
-        for cell in cells:
+        for cell, expected_conc in cell_specs:
             if cell not in run:
                 raise ValueError(f"{run_dir}: no result for cell {cell}")
-            for field in (*fields, "completed", "num_prompts"):
+            for field in (*fields, "completed", "num_prompts", "max_concurrency"):
                 baseline_policy.positive_number(
                     run[cell].get(field), f"{run_dir}: {cell}.{field}"
                 )
-            count = run[cell]["num_prompts"]
+            actual_conc = baseline_policy.positive_number(
+                run[cell].get("max_concurrency"), f"{run_dir}: {cell}.max_concurrency"
+            )
+            if actual_conc != float(expected_conc):
+                raise ValueError(
+                    f"{run_dir}: {cell} has max_concurrency "
+                    f"{run[cell]['max_concurrency']!r}, expected {expected_conc!r}"
+                )
+            count = baseline_policy.positive_number(
+                run[cell].get("num_prompts"), f"{run_dir}: {cell}.num_prompts"
+            )
+            if count != float(expected_num_prompts):
+                raise ValueError(
+                    f"{run_dir}: {cell} has num_prompts "
+                    f"{run[cell]['num_prompts']!r}, expected {expected_num_prompts!r}"
+                )
+            completed = baseline_policy.positive_number(
+                run[cell].get("completed"), f"{run_dir}: {cell}.completed"
+            )
+            floor_err = baseline_policy.check_completion_floor(
+                completed, expected_num_prompts
+            )
+            if floor_err is not None:
+                raise ValueError(
+                    f"{run_dir}: {cell} failed completion floor: {floor_err}"
+                )
             if num_prompts.setdefault(cell, count) != count:
                 raise ValueError(
                     f"{run_dir}: {cell} has num_prompts {count}, "
