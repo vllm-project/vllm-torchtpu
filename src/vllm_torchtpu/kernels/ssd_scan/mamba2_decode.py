@@ -35,8 +35,8 @@ from jax.experimental.pallas import tpu as pltpu
 
 # Rows per block: one f32 sublane tile.
 _BLOCK_ROWS = 8
-# Blocks of state in VMEM: the one being computed, the one being written back
-# and the ones being read ahead.
+# Blocks of state in VMEM, all read ahead at entry; a buffer is refilled once
+# its write-back has landed, which up to _RING * _BLOCK_ROWS rows never need.
 _RING = 4
 
 
@@ -57,8 +57,8 @@ def _mamba2_decode_kernel(
     conv_ring,  # VMEM f32[_RING, K - 1, _BLOCK_ROWS, conv_dim]
     ssm_ring,  # VMEM f32[_RING, _BLOCK_ROWS, H, P, N]
     xdt_lanes,  # VMEM f32[H * P, _BLOCK_ROWS * N]
-    read_sem,  # DMA [2, _RING, _BLOCK_ROWS]
-    write_sem,  # DMA [2, _RING, _BLOCK_ROWS]
+    read_sem,  # DMA [2, _RING]: (window, state) copies of a block's rows share one
+    write_sem,  # DMA [2, _RING]
     *,
     x_off: int,
     dt_off: int,
@@ -99,7 +99,7 @@ def _mamba2_decode_kernel(
                 (ssm_in_ref.at[slot(k)], ssm_ring.at[ring, r]),
             )
         return [
-            pltpu.make_async_copy(src, dst, sem.at[i, ring, r])
+            pltpu.make_async_copy(src, dst, sem.at[i, ring])
             for i, (src, dst) in enumerate(pairs)
         ]
 
@@ -125,10 +125,10 @@ def _mamba2_decode_kernel(
             pltpu.make_async_copy(
                 conv_zero,
                 conv_ring.at[ring, :, pl.ds(r, 1)],
-                read_sem.at[0, ring, r],
+                read_sem.at[0, ring],
             ),
             pltpu.make_async_copy(
-                ssm_zero, ssm_ring.at[ring, r], read_sem.at[1, ring, r]
+                ssm_zero, ssm_ring.at[ring, r], read_sem.at[1, ring]
             ),
         ]
 
@@ -157,7 +157,7 @@ def _mamba2_decode_kernel(
 
     conv_zero[...] = jnp.zeros(conv_zero.shape, jnp.float32)
     ssm_zero[...] = jnp.zeros(ssm_zero.shape, jnp.float32)
-    for b in range(_RING - 1):
+    for b in range(_RING):
 
         @pl.when(b < num_blocks)
         def _():
@@ -262,22 +262,21 @@ def _mamba2_decode_kernel(
         )
         for_writes(b, lambda cp: cp.start())
 
-        # The ring buffer of block b - 1 is the one the next read-ahead fills.
-        @pl.when(b >= 1)
+        # Block b - 1 + RING reuses block b - 1's ring buffer.
+        @pl.when((b >= 1) & (b - 1 + _RING < num_blocks))
         def _():
             for_writes(b - 1, lambda cp: cp.wait())
-
-        @pl.when(b + _RING - 1 < num_blocks)
-        def _():
-            start_reads(b + _RING - 1)
+            start_reads(b - 1 + _RING)
 
         return carry
 
     jax.lax.fori_loop(0, num_blocks, block, 0)
 
-    @pl.when(num_blocks >= 1)
-    def _():
-        for_writes(num_blocks - 1, lambda cp: cp.wait())
+    for i in range(_RING):  # the write-backs no refill waited for
+
+        @pl.when(num_blocks - _RING + i >= 0)
+        def _():
+            for_writes(num_blocks - _RING + i, lambda cp: cp.wait())
 
     row_id = jax.lax.broadcasted_iota(jnp.int32, (num_rows, 1), 0)
     y_ref[...] = jnp.where(row_id < n, y_ref[...], 0.0)
@@ -305,7 +304,10 @@ def mamba2_decode_vmem_bytes(
         + (_RING * _BLOCK_ROWS + 1) * ssm_row  # state ring, zero state
         # Window ring; the (K - 1, 1, conv_dim) zero window pads to 8 sublanes.
         + (_RING * _BLOCK_ROWS + 8) * conv_row
-        + _BLOCK_ROWS * ssm_row  # dt x broadcast over N lanes
+        # dt x broadcast over N lanes: the scratch, the product's result and
+        # its operands.
+        + 2 * _BLOCK_ROWS * ssm_row
+        + 3 * _BLOCK_ROWS * (n_heads * head_dim + _BLOCK_ROWS * d_state) * 2
         + 4 * conv_dim * 4  # weight and bias, upper bound
     )
 
@@ -379,8 +381,8 @@ def mamba2_decode_step(
         pltpu.VMEM((_RING, hist, _BLOCK_ROWS, conv_dim), f32),
         pltpu.VMEM((_RING, _BLOCK_ROWS, n_heads, head_dim, d_state), f32),
         pltpu.VMEM((n_heads * head_dim, _BLOCK_ROWS * d_state), f32),
-        pltpu.SemaphoreType.DMA((2, _RING, _BLOCK_ROWS)),
-        pltpu.SemaphoreType.DMA((2, _RING, _BLOCK_ROWS)),
+        pltpu.SemaphoreType.DMA((2, _RING)),
+        pltpu.SemaphoreType.DMA((2, _RING)),
     ]
     vmem_bytes = mamba2_decode_vmem_bytes(
         num_rows, row_width, proj.dtype, conv_state.shape, ssm_state.shape

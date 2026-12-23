@@ -62,14 +62,14 @@ def _reference(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups):
     return y, conv, ssm
 
 
-def _inputs(num_rows, n, n_groups):
+def _inputs(num_rows, n, n_groups, num_slots=NUM_SLOTS):
     rng = np.random.default_rng(num_rows * 10 + n)
     hp = N_HEADS * HEAD_DIM
     conv_dim = hp + 2 * n_groups * D_STATE
     proj = rng.standard_normal((num_rows, hp + conv_dim + N_HEADS)) * 0.5
     proj[n:] = np.nan  # rows past n must not leak into live rows
-    conv = rng.standard_normal((NUM_SLOTS, KERNEL - 1, conv_dim)).astype(np.float32)
-    ssm = rng.standard_normal((NUM_SLOTS, N_HEADS, HEAD_DIM, D_STATE)).astype(
+    conv = rng.standard_normal((num_slots, KERNEL - 1, conv_dim)).astype(np.float32)
+    ssm = rng.standard_normal((num_slots, N_HEADS, HEAD_DIM, D_STATE)).astype(
         np.float32
     )
     w = jnp.asarray(rng.standard_normal((KERNEL, conv_dim)) * 0.5, jnp.bfloat16)
@@ -82,7 +82,7 @@ def _inputs(num_rows, n, n_groups):
         ]
     ).astype(np.float32)
     # Row 1 starts a new request (no carried state); row 2 has no slot.
-    slots = [int(s) for s in rng.permutation(NUM_SLOTS)[:num_rows]]
+    slots = [int(s) for s in rng.permutation(num_slots)[:num_rows]]
     slots[2] = -1
     reads = [int(k != 1 and slots[k] >= 0) for k in range(num_rows)]
     # Rows past n repeat live slots: they must not touch them.
@@ -112,6 +112,7 @@ def _step(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups):
 @pytest.mark.parametrize(
     ("num_rows", "n", "n_groups"),
     [
+        (48, 45, 1),  # more blocks than ring buffers
         (32, 32, 1),
         (32, 5, 1),
         (16, 16, 1),
@@ -122,7 +123,10 @@ def _step(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups):
     ],
 )
 def test_decode_step_matches_reference(num_rows, n, n_groups):
-    proj, conv, ssm, w, b, heads, reads, slots = _inputs(num_rows, n, n_groups)
+    num_slots = max(NUM_SLOTS, num_rows + 1)
+    proj, conv, ssm, w, b, heads, reads, slots = _inputs(
+        num_rows, n, n_groups, num_slots
+    )
     y, new_conv, new_ssm = _step(
         proj, conv, ssm, w, b, heads, n, reads, slots, n_groups=n_groups
     )
