@@ -86,8 +86,7 @@ class RopeClassEntry:
 
 
 def mrope_aliases(mrope_cls: type) -> tuple[type, ...]:
-    """Both `MRotaryEmbedding` and any plugin alias (e.g. `vllm_omni/patch.py`
-    replaces `MRotaryEmbedding` with `OmniMRotaryEmbedding`)."""
+    """Both `MRotaryEmbedding` and any plugin subclass alias replacing it."""
     return tuple(
         dict.fromkeys(
             (
@@ -205,6 +204,7 @@ def _one_segment_spec(
     *,
     mscale: float = 1.0,
     match_query_dtype: bool = True,
+    cache_dtype: torch.dtype | None = None,
     is_mrope: bool = False,
     dim_modalities: tuple[int, ...] | None = None,
 ) -> RopeInGraphSpec:
@@ -212,7 +212,7 @@ def _one_segment_spec(
         segments=(CosSinSegment(0, num_rows, to_f32_tuple(inv_freq), mscale),),
         num_rows=num_rows,
         rotary_dim=int(rope.rotary_dim),
-        cache_dtype=rope.dtype,
+        cache_dtype=rope.dtype if cache_dtype is None else cache_dtype,
         match_query_dtype=match_query_dtype,
         is_neox_style=bool(rope.is_neox_style),
         is_mrope=is_mrope,
@@ -279,7 +279,12 @@ def _ntk_alpha_spec(rope: Any) -> RopeInGraphSpec:
     )
 
 
-def _yarn_spec(rope: Any, *, match_query_dtype: bool = True) -> RopeInGraphSpec:
+def _yarn_spec(
+    rope: Any,
+    *,
+    match_query_dtype: bool = True,
+    cache_dtype: torch.dtype | None = None,
+) -> RopeInGraphSpec:
     num_rows = _scaled_num_rows(rope.max_position_embeddings, rope.scaling_factor)
     return _one_segment_spec(
         rope,
@@ -287,6 +292,7 @@ def _yarn_spec(rope: Any, *, match_query_dtype: bool = True) -> RopeInGraphSpec:
         num_rows,
         mscale=float(rope.mscale),
         match_query_dtype=match_query_dtype,
+        cache_dtype=cache_dtype,
     )
 
 
@@ -381,12 +387,21 @@ def _build_registry(mrope_cls: type) -> Mapping[type, RopeClassEntry]:
             build_spec=functools.partial(_yarn_spec, match_query_dtype=False),
             tier1="custom_op",
         ),
+        # DeepseekV4ScalingRotaryEmbedding keeps cos_sin_cache in fp32
+        # regardless of `rope.dtype`; DSv4 compressor, indexer, and
+        # attention wrappers read it via `cos_sin_cache.index_select`.
+        upstream.DeepseekV4ScalingRotaryEmbedding: RopeClassEntry(
+            build_spec=functools.partial(
+                _yarn_spec, match_query_dtype=False, cache_dtype=torch.float32
+            ),
+            tier1="custom_op",
+        ),
         upstream.Phi3LongRoPEScaledRotaryEmbedding: RopeClassEntry(
             build_spec=_longrope_spec, tier1=None
         ),
     }
-    # Aliases first so a plugin alias (`OmniMRotaryEmbedding`) precedes
-    # `MRotaryEmbedding` in `TIER1_MROPE_CLASSES`.
+    # Aliases first so a plugin subclass alias precedes `MRotaryEmbedding` in
+    # `TIER1_MROPE_CLASSES`.
     for alias in mrope_aliases(mrope_cls):
         entries[alias] = mrope_entry
     entries.update(
@@ -411,7 +426,6 @@ def _build_registry(mrope_cls: type) -> Mapping[type, RopeClassEntry]:
             upstream.FourierRotaryEmbedding: RopeClassEntry(),
             upstream.Llama4VisionRotaryEmbedding: RopeClassEntry(),
             upstream.DualChunkRotaryEmbedding: RopeClassEntry(),
-            upstream.DeepseekV4ScalingRotaryEmbedding: RopeClassEntry(),
         }
     )
     return types.MappingProxyType(entries)
@@ -449,12 +463,12 @@ def _build_device_vector_f32(
     values: tuple[float, ...],
     device: torch.device,
 ) -> torch.Tensor:
-    """Materializes host-computed fp32 `inv_freq` values as in-graph constants.
+    """Materializes host-computed fp32 `inv_freq` values as constants.
 
-    Each value is emitted as an fp32 scalar constant and stacked so the exact
-    host-computed values reach the compiled graph unchanged rather than being
-    recomputed on the device.
+    Compiled traces need stacked scalar constants so host values stay exact.
     """
+    if not torch.compiler.is_compiling() and device.type == "cpu":
+        return torch.tensor(values, dtype=torch.float32, device=device)
     return torch.stack(
         [torch.full((), float(v), dtype=torch.float32, device=device) for v in values]
     )
@@ -634,9 +648,18 @@ def in_graph_spec_get_cos_sin(
     target_dtype = (
         cache.dtype if isinstance(cache, InGraphCosSinCache) else spec.cache_dtype
     )
-    positions = torch.arange(seqlen, dtype=torch.int32, device=device)
+    eager_accel = not torch.compiler.is_compiling() and device.type not in (
+        "cpu",
+        "meta",
+    )
+    # Eager VL callers pass varying grid sizes outside torch.compile; evaluate
+    # on CPU so eager calls never trigger TPU compilations.
+    eval_device = torch.device("cpu") if eager_accel else device
+    positions = torch.arange(seqlen, dtype=torch.int32, device=eval_device)
     cos_sin = eval_spec_cos_sin(spec, positions, target_dtype)
     cos, sin = cos_sin.chunk(2, dim=-1)
+    if eager_accel:
+        return cos.to(device), sin.to(device)
     return cos, sin
 
 
@@ -820,17 +843,6 @@ def _restore_upstream_table(rope: Any) -> None:
     if not rope.use_flashinfer:
         cache = cache.to(rope.dtype)
     rope.register_buffer("cos_sin_cache", cache, persistent=False)
-
-
-def require_cos_sin_table(module: nn.Module) -> None:
-    """Exempts `module` from the post-load sweep so `cos_sin_cache` stays a tensor.
-
-    For callers that pass the table to a kernel. `module` must not be a Tier-1
-    class: those are already converted at `__init__`.
-    """
-    # TODO(#2747): remove once the DeepSeek-V4 Pallas kernels take per-token
-    # cos/sin.
-    cast(Any, module)._tpu_rope_table_required = True
 
 
 class Tier1InGraphRopeMixin:

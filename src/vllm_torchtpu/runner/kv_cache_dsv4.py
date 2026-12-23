@@ -85,9 +85,9 @@ class DsV4KVCacheAllocator:
     def _is_ds_v4_swa_layer(layer_name: str, spec: KVCacheSpec) -> bool:
         """A DSv4 sliding-window cache (not a compressor state cache).
 
-        Both declare `SlidingWindowMLASpec`, so the name separates them.
+        Both use sliding-window MLA specs, so the name separates them.
         """
-        return isinstance(spec, SlidingWindowMLASpec) and "swa_cache" in layer_name
+        return "swa_cache" in layer_name and isinstance(spec, SlidingWindowMLASpec)
 
     def _classify_ds_v4_layers(
         self,
@@ -129,12 +129,12 @@ class DsV4KVCacheAllocator:
                 if layer_name in self.runner.shared_kv_cache_layers:
                     continue
                 spec = per_layer_spec(layer_name)
-                if isinstance(spec, MLAAttentionSpec):
-                    mla_layer_names.append(layer_name)
-                elif layer_name.endswith(self._DS_V4_STATE_CACHE_SUFFIX):
+                if layer_name.endswith(self._DS_V4_STATE_CACHE_SUFFIX):
                     state_layer_names.append(layer_name)
                 elif self._is_ds_v4_swa_layer(layer_name, spec):
                     swa_in_group.append(layer_name)
+                elif isinstance(spec, MLAAttentionSpec):
+                    mla_layer_names.append(layer_name)
                 else:
                     raise ValueError(
                         "DeepSeek-V4 layer has no known role (expected an "
@@ -359,7 +359,7 @@ class DsV4KVCacheAllocator:
         `TPUModelRunner._refresh_smem_request_caps` with those groups left
         out, so it must run after the runner's own refresh.
         """
-        # TODO(patemotter): give TPUModelRunner._refresh_smem_request_caps a
+        # TODO: give TPUModelRunner._refresh_smem_request_caps a
         # way to skip groups whose kernels never copy their full block table
         # into SMEM (for example a backend flag), then delete this copy.
         runner = self.runner
@@ -382,7 +382,7 @@ class DsV4KVCacheAllocator:
             return max(
                 attention_block_table_width(
                     runner.input_batch.block_table[gid],
-                    groups[gid].kv_cache_spec,
+                    groups[gid],
                     runner.vllm_config,
                     model_len,
                 )

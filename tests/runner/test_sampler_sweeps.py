@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The sampler-side precompile sweeps (sample_from_logits, gather_logprobs,
-structured_decoding's num_reqs sweep, repetition_penalty, and
+structured_decoding's num_reqs sweep, repetition_penalty, trace_replay, and
 thinking_budget's num_reqs + verify_logits sweeps): shape order with and
 without TPU_PARALLEL_PRECOMPILE, and why rotating them is safe."""
 
@@ -33,7 +33,7 @@ from vllm_torchtpu.layers.adapter.sample import (
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import CANDIDATE_BLOCK
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
-from vllm_torchtpu.runner import tpu_runner, tpu_runner_async_output
+from vllm_torchtpu.runner import tpu_runner, tpu_runner_async_output, trace_replay
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.structured_decoding import StructuredDecodingManager
@@ -93,7 +93,12 @@ def _runner(seen, speculative=False):
             _reasoning_config(), max_num_reqs=PADDINGS[-1], device=torch.device("cpu")
         ),
         _repetition_penalty=repetition_penalty_tracker.RepetitionPenaltyTracker(
-            4, PADDINGS[-1], async_scheduling=False, speculative_decoding=False
+            4, PADDINGS[-1], speculative_decoding=False
+        ),
+        _trace_replay=trace_replay.TraceReplayTracker(
+            max_num_reqs=PADDINGS[-1],
+            device=torch.device("cpu"),
+            upload=lambda _key, host: host,
         ),
     )
     # The real helper; without a speculative config it yields no verify rows.
@@ -109,6 +114,7 @@ SWEEPS = [
     TPUModelRunner._precompile_structured_decoding,
     TPUModelRunner._precompile_thinking_budget,
     TPUModelRunner._precompile_repetition_penalty,
+    TPUModelRunner._precompile_trace_replay,
 ]
 
 
@@ -305,6 +311,8 @@ def test_rotated_sweeps_hold_no_collective():
     )
     graphs += _trace(thinking_budget.force_logits_rows, logits, forced_ids)
     graphs += _trace(thinking_budget.force_token_ids, tokens_1d, forced_ids)
+    graphs += _trace(trace_replay.force_trace_rows, logits, forced_ids)
+    graphs += _trace(trace_replay.override_top_tokens, selected, forced_ids)
     graphs += _trace(
         thinking_budget.invalidate_forced_drafts, draft_ids, forced_tgt, did_force
     )

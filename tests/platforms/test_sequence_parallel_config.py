@@ -43,17 +43,23 @@ def configure_sp_moe():
 
 
 @pytest.mark.parametrize(
-    "tp,original,expected",
+    ("tp", "dp", "original", "expected"),
     [
-        (8, [8, 16, 24, 32, 48, 64, 128, 256], [16, 32, 64, 128, 256]),
-        (4, [4, 8, 16, 24, 32, 64], [8, 16, 32, 64]),
-        (2, [2, 4, 8, 16, 32], [4, 8, 16, 32]),
+        (8, 1, [8, 16, 24, 32, 48, 64, 128, 256], [16, 32, 64, 128, 256]),
+        (4, 1, [4, 8, 16, 24, 32, 64], [8, 16, 32, 64]),
+        (2, 1, [2, 4, 8, 16, 32], [4, 8, 16, 32]),
+        # _configure_sequence_parallel_moe does not read data_parallel_size;
+        # `dp` only labels the DP > 1 topologies retaining TP compile-size filtering.
+        (4, 2, [4, 8, 16, 24, 32, 8192], [8, 16, 32, 8192]),
+        (8, 2, [8, 16, 32, 48, 64, 8192], [16, 32, 64, 8192]),
+        (4, 4, [4, 8, 16, 32, 8192], [8, 16, 32, 8192]),
     ],
 )
-def test_sequence_parallel_compile_sizes(configure_sp_moe, tp, original, expected):
+def test_sequence_parallel_compile_sizes(configure_sp_moe, tp, dp, original, expected):
     parallel_config = SimpleNamespace(
         use_sequence_parallel_moe=True,
         tensor_parallel_size=tp,
+        data_parallel_size=dp,
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
     )
@@ -312,3 +318,124 @@ def test_dense_sp_platform_rejects_unsupported_configs(
 ) -> None:
     with pytest.raises(exc_type, match=match):
         validate_dense_sp(_gemma4_vllm_config(**overrides))
+
+
+@pytest.fixture(scope="module")
+def validate_moe_remote_scatter(configure_sp_moe):
+    """Yields `_validate_moe_remote_scatter` with platform stubs active."""
+    del configure_sp_moe
+    from vllm_torchtpu.platforms.tpu_platform import _validate_moe_remote_scatter
+
+    return _validate_moe_remote_scatter
+
+
+@pytest.mark.parametrize(
+    ("enabled", "model_type", "warns"),
+    [
+        (True, "qwen4_exp_text", False),
+        (True, "qwen4_moe_text", False),
+        (True, "qwen3_5_text", True),
+        (False, "qwen3_5_text", False),
+    ],
+)
+def test_moe_remote_scatter_warns_once_on_models_that_ignore_it(
+    monkeypatch: pytest.MonkeyPatch,
+    validate_moe_remote_scatter,
+    enabled: bool,
+    model_type: str,
+    warns: bool,
+) -> None:
+    from vllm_torchtpu.platforms import tpu_platform
+
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    validate_moe_remote_scatter(
+        SimpleNamespace(
+            additional_config={"tpu_moe_remote_scatter": True} if enabled else {},
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type=model_type)
+            ),
+        )
+    )
+    assert warn.called is warns
+
+
+def test_moe_remote_scatter_does_not_warn_under_routing_moe(
+    monkeypatch: pytest.MonkeyPatch, validate_moe_remote_scatter
+) -> None:
+    """Routing MoE layers read the flag for any model."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.platforms import tpu_platform
+
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    monkeypatch.setattr(envs, "TPU_USE_ROUTING_MOE", True)
+    validate_moe_remote_scatter(
+        SimpleNamespace(
+            additional_config={"tpu_moe_remote_scatter": True},
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="qwen3_5_text")
+            ),
+        )
+    )
+    assert not warn.called
+
+
+def test_moe_remote_scatter_validation_skips_model_less_config(
+    validate_moe_remote_scatter,
+) -> None:
+    validate_moe_remote_scatter(
+        SimpleNamespace(
+            additional_config={"tpu_moe_remote_scatter": True}, model_config=None
+        )
+    )
+
+
+@pytest.fixture(scope="module")
+def validate_attn_batched_rpa(configure_sp_moe):
+    """Yields `_validate_attn_batched_rpa` with platform stubs active."""
+    del configure_sp_moe
+    from vllm_torchtpu.platforms.tpu_platform import _validate_attn_batched_rpa
+
+    return _validate_attn_batched_rpa
+
+
+@pytest.mark.parametrize(
+    ("enabled", "model_type", "warns"),
+    [
+        (True, "qwen4_exp_text", False),
+        (True, "qwen4_moe_text", False),
+        (True, "qwen3_5_text", True),
+        (False, "qwen3_5_text", False),
+    ],
+)
+def test_attn_batched_rpa_warns_once_on_models_that_ignore_it(
+    monkeypatch: pytest.MonkeyPatch,
+    validate_attn_batched_rpa,
+    enabled: bool,
+    model_type: str,
+    warns: bool,
+) -> None:
+    from vllm_torchtpu.platforms import tpu_platform
+
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    validate_attn_batched_rpa(
+        SimpleNamespace(
+            additional_config={"tpu_attn_batched_rpa": True} if enabled else {},
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type=model_type)
+            ),
+        )
+    )
+    assert warn.called is warns
+
+
+def test_attn_batched_rpa_validation_skips_model_less_config(
+    validate_attn_batched_rpa,
+) -> None:
+    validate_attn_batched_rpa(
+        SimpleNamespace(
+            additional_config={"tpu_attn_batched_rpa": True}, model_config=None
+        )
+    )

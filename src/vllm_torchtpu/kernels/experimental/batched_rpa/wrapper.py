@@ -210,8 +210,8 @@ def get_kv_cache_shape(
     )
 
 
-def _is_sfs(tpu_info) -> bool:
-    """Returns True on Sunfish (TPU v8i).
+def _is_tpu_8i(tpu_info) -> bool:
+    """Returns True on TPU v8i.
 
     Accepts an enum or a string, since the unit tests mock chip_version with a
     plain string and a strict `==` against the enum would never match.
@@ -446,7 +446,7 @@ def calculate_block_sizes(
         is_8bit = jnp.dtype(serve_cfgs.dtype_q).itemsize == 1
 
         match tpu_info.generation:
-            case 8 if _is_sfs(tpu_info):
+            case 8 if _is_tpu_8i(tpu_info):
                 threshold = 800
             case 7:
                 threshold = 1500
@@ -576,8 +576,10 @@ def ragged_paged_attention(
 
     Args:
         queries: [max_num_tokens, num_q_heads, head_dim]. Output of q projection.
-        keys: [max_num_tokens, num_kv_heads, head_dim]. Output of k projection.
-        values: [max_num_tokens, num_kv_heads, head_dim]. Output of v projection.
+        keys: [max_num_tokens, num_kv_heads, head_dim]. Output of k projection,
+            in kv_cache's dtype (quantized by the caller for a quantized cache).
+        values: [max_num_tokens, num_kv_heads, head_dim]. Output of v projection,
+            in kv_cache's dtype.
         kv_cache: [num_pages, page_size, cdiv(num_kv_heads * 2, kv_packing),
             kv_packing, head_dim]. Stores existing kv cache data where k & vs are
             concatenated along num kv heads dim.
@@ -613,8 +615,9 @@ def ragged_paged_attention(
         debug_mode: Not used.
         out_dtype: Dtype of output. Defaults to dtype of queries.
         use_causal_mask: If False, every query attends to all of its sequence's
-            KV, including later tokens of the same step. Not supported with
-            sliding_window, cp_group_size, or a non-FULL attention_scope.
+            KV, including later tokens of the same step; a sliding window then
+            is symmetric (|q - k| < sliding_window). Not supported with
+            cp_group_size or a non-FULL attention_scope.
         skip_kv_update: If True, don't write keys/values back to kv_cache
             (KV-share). All kv, including this step's tokens, is read from kv_cache.
         update_kv_cache: If set, overrides skip_kv_update (update_kv_cache=False
@@ -665,6 +668,15 @@ def ragged_paged_attention(
         raise ValueError(
             "prepared_inputs already has the KV scales applied by prepare_inputs;"
             " dynamic_k_scale / dynamic_v_scale must be None."
+        )
+    # The kernel writes the new K/V into the cache without a cast; Mosaic would
+    # refuse a mismatch only when lowering for the TPU, with a DMA type error.
+    if not (keys.dtype == values.dtype == kv_cache.dtype):
+        raise ValueError(
+            f"Batched RPA kernel: keys ({keys.dtype}) and values ({values.dtype})"
+            f" must have the KV cache's dtype ({kv_cache.dtype}); the kernel"
+            " writes them to the cache without a cast, so quantize them to it"
+            " first."
         )
 
     # update_kv_cache (as passed by tpu-inference) overrides skip_kv_update when

@@ -131,7 +131,7 @@ def raiden_qwen35_admission_topology(
         # PP x PCP prefill: every stage-local PCP rank is a source unit
         # (TPU_RAIDEN_TRANSFER_PARALLELISM = PP * PCP) lowering its own
         # tokens and GDN heads of its stage's layers.
-        # TODO(yinlin): reachable once pp_validation admits context-parallel
+        # TODO: reachable once pp_validation admits context-parallel
         # stages, i.e. once the pinned torch_tpu builds a stage group's meshes
         # (google-pytorch/torch_tpu#4387, for a group made standalone).
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
@@ -195,6 +195,33 @@ def raiden_qwen35_admission_topology(
         # routes each KV head shard to it (TPU_RAIDEN_DST_SHARDS).
         return f"dp{dp_size}tp{tp_size}_decode"
     return f"dp{dp_size}_decode"
+
+
+def raiden_dsv4_admission_topology(vllm_config: Any, *, is_producer: bool) -> str:
+    """Validate and return the DSv4 Raiden Stage-3 admission topology name.
+
+    DSv4 Stage 3 moves whole requests between DP ranks, so nothing may be
+    striped across TP, prefill-context-parallel, pipeline, or transfer ranks.
+    """
+    parallel_config = vllm_config.parallel_config
+    pcp_size = int(parallel_config.prefill_context_parallel_size)
+    tp_size = int(parallel_config.tensor_parallel_size)
+    dp_size = int(parallel_config.data_parallel_size)
+    pp_size = int(parallel_config.pipeline_parallel_size)
+    if tp_size != 1 or pcp_size != 1 or pp_size != 1:
+        raise ValueError(
+            "Raiden DSv4 admission supports DP attention only "
+            f"(tp1/pcp1/pp1); got tensor_parallel_size={tp_size}, "
+            f"prefill_context_parallel_size={pcp_size}, "
+            f"pipeline_parallel_size={pp_size}"
+        )
+    transfer_parallelism = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
+    if transfer_parallelism != 1:
+        raise ValueError(
+            "Raiden DSv4 admission requires TPU_RAIDEN_TRANSFER_PARALLELISM=1 "
+            f"under DP attention; got {transfer_parallelism}"
+        )
+    return f"dp{dp_size}_prefill" if is_producer else f"dp{dp_size}_decode"
 
 
 def validate_raiden_pd_config(
@@ -270,6 +297,11 @@ def validate_raiden_pd_config(
             is_producer=bool(kv_transfer_config.is_kv_producer),
             tp_size_fallback=tp_size_fallback,
             seq_on_lane=seq_on_lane,
+        )
+    if admission == "TPU_RAIDEN_DSV4_ADMISSION":
+        raiden_dsv4_admission_topology(
+            vllm_config,
+            is_producer=bool(vllm_config.kv_transfer_config.is_kv_producer),
         )
 
     return admission

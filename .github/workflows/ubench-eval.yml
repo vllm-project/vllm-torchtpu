@@ -1,0 +1,137 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+name: uBench Eval
+run-name: "uBench Eval | config=${{ inputs.config_id }} | ref_type=${{ inputs.ref_type }} | target_ref=${{ inputs.target_ref }}"
+
+# Standalone request-only manual evaluation trigger. Separate from
+# `.github/workflows/ci-command.yml`: accepts only allowlisted config/ref
+# inputs, declares empty permissions with no secrets or third-party actions,
+# stays inert until `vars.UBENCH_EVAL_LIVE == 'true'`, and records a validated
+# request for an external outbound-only uBench poller.
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_id:
+        description: Allowlisted evaluation config identifier
+        required: true
+        type: choice
+        options:
+          - qwen3_5_35b_a3b_fp8_eval
+      ref_type:
+        description: Target reference type (main commit SHA or nightly date)
+        required: true
+        type: choice
+        default: main
+        options:
+          - main
+          - nightly
+      target_ref:
+        description: Commit SHA (7-40 hex chars) for main, or YYYYMMDD for nightly
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ubench-eval-${{ inputs.config_id }}-${{ inputs.ref_type }}-${{ inputs.target_ref }}
+  cancel-in-progress: false
+
+jobs:
+  ubench-eval:
+    name: Record uBench Eval Request
+    if: >-
+      github.repository == 'vllm-project/vllm-torchtpu' &&
+      vars.UBENCH_EVAL_LIVE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate inputs
+        env:
+          CONFIG_ID: ${{ inputs.config_id }}
+          REF_TYPE: ${{ inputs.ref_type }}
+          TARGET_REF: ${{ inputs.target_ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${CONFIG_ID}" =~ ^qwen3_5_35b_a3b_fp8_eval$ ]]; then
+            echo "::error::Unsupported config_id." >&2
+            exit 1
+          fi
+
+          if [[ ! "${RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid GitHub run_id." >&2
+            exit 1
+          fi
+
+          if [[ ! "${RUN_ATTEMPT}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid GitHub run_attempt." >&2
+            exit 1
+          fi
+
+          if [[ "${REF_TYPE}" == "main" ]]; then
+            if [[ ! "${TARGET_REF}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+              echo "::error::For ref_type=main, target_ref must be 7-40 hex characters." >&2
+              exit 1
+            fi
+          elif [[ "${REF_TYPE}" == "nightly" ]]; then
+            if [[ ! "${TARGET_REF}" =~ ^[0-9]{8}$ ]]; then
+              echo "::error::For ref_type=nightly, target_ref must be YYYYMMDD." >&2
+              exit 1
+            fi
+            python3 -I - "${TARGET_REF}" <<'PY'
+          import datetime
+          import sys
+
+          try:
+              datetime.datetime.strptime(sys.argv[1], "%Y%m%d")
+          except ValueError:
+              print(
+                  "::error::For ref_type=nightly, target_ref must be a valid YYYYMMDD calendar date.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+          else
+            echo "::error::Unsupported ref_type." >&2
+            exit 1
+          fi
+
+          echo "Validated uBench eval request: request_id=gh-run-${RUN_ID}-${RUN_ATTEMPT} config_id=${CONFIG_ID} ref_type=${REF_TYPE} target_ref=${TARGET_REF}"
+
+      - name: Write request summary
+        env:
+          CONFIG_ID: ${{ inputs.config_id }}
+          REF_TYPE: ${{ inputs.ref_type }}
+          TARGET_REF: ${{ inputs.target_ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          REQUEST_ID="gh-run-${RUN_ID}-${RUN_ATTEMPT}"
+          {
+            echo "## uBench Eval Request Recorded"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| Request ID | \`${REQUEST_ID}\` |"
+            echo "| Config | \`${CONFIG_ID}\` |"
+            echo "| Ref Type | \`${REF_TYPE}\` |"
+            echo "| Target Ref | \`${TARGET_REF}\` |"
+            echo ""
+            echo "An external uBench poller watches completed successful runs of this workflow and runs the allowlisted evaluation recipe asynchronously."
+          } >> "${GITHUB_STEP_SUMMARY}"

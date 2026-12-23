@@ -152,7 +152,7 @@ class ExpertDispatch:
 
     num_experts: int
     experts_per_token: int
-    dispatched_tokens: int
+    dispatched_tokens: float
     ep_shards: int
     is_prefill: bool = False
     tokens_per_seq: int = 1
@@ -162,7 +162,7 @@ class ExpertDispatch:
 def bernoulli_expected_experts(
     num_experts: int,
     experts_per_token: int,
-    dispatched_tokens: int,
+    dispatched_tokens: float,
 ) -> float:
     """Return expected distinct active experts under uniform i.i.d. routing."""
     if num_experts <= 0 or experts_per_token <= 0 or dispatched_tokens <= 0:
@@ -176,7 +176,7 @@ def bernoulli_expected_experts(
 def _interpolate_concave_hull(
     token_grid: tuple[int, ...],
     active_experts: tuple[float, ...],
-    token_count: int,
+    token_count: float,
 ) -> float:
     """Lower-chord linear interpolation from (0, 0.0) through concave hull knots."""
     if token_count >= token_grid[-1]:
@@ -263,7 +263,7 @@ def _binomial_pmf(trials: int, successes: int, prob: float) -> float:
 
 
 @lru_cache(maxsize=8192)
-def ep_busiest_experts(num_experts: int, top_k: int, rows: int, ranks: int) -> float:
+def ep_busiest_experts(num_experts: int, top_k: int, rows: float, ranks: int) -> float:
     """Expected distinct routed experts on the busiest rank under uniform EP."""
     if num_experts <= 0 or top_k <= 0 or rows <= 0 or ranks <= 0:
         return 0.0

@@ -539,6 +539,7 @@ def test_worker_arms_the_options_before_anything_else():
 
     config = _config({"fast_compiled_call": True})
     with (
+        patch("vllm_torchtpu.model_features.configure"),
         patch("vllm_torchtpu.patch_registry.apply", side_effect=Stop),
         pytest.raises(Stop),
     ):

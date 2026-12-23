@@ -54,7 +54,8 @@ from vllm_torchtpu.models.qwen4_exp.ops.ple import (
     head_vocab_sizes,
     layer_multipliers,
     ngram_ids,
-    ragged_tail,
+    ple_checkpoint_plan,
+    ple_spec_read_blocks,
     token_requests,
 )
 
@@ -79,8 +80,11 @@ class _PLEAttnMetadata(Protocol):
     query_start_loc: torch.Tensor
     seq_lens: torch.Tensor
     mamba_state_indices: torch.Tensor
+    mamba_ckpt_indices: torch.Tensor | None
+    mamba_slot_read_offsets: torch.Tensor | None
+    mamba_request_distribution: torch.Tensor | None
     mamba_prefill_ckpt_offsets: torch.Tensor | None
-    mamba_prefill_ckpt_indices: torch.Tensor
+    mamba_prefill_ckpt_indices: torch.Tensor | None
 
 
 @dataclass(frozen=True)
@@ -461,6 +465,7 @@ class Qwen4ExpPLELayer(nn.Module):
             request,
             chunk_pos,
         )
+        # conv_window is kept for test_ple_layer_matches_reference_for_any_chunking.
         return PLEOutput(gated_value + F.silu(conv_output), new_windows, conv_input)
 
 
@@ -517,10 +522,20 @@ class PLEStateCache(nn.Module, MambaBase):
         query_start_loc = metadata.query_start_loc
         num_reqs = query_start_loc.numel() - 1
         query_lens = query_start_loc[1:] - query_start_loc[:-1]
-        has_history = metadata.seq_lens[:num_reqs] - query_lens > 0
+        has_history = (metadata.seq_lens[:num_reqs] > query_lens) & (query_lens > 0)
+        state_blocks = metadata.mamba_state_indices[:num_reqs]
+        checkpoint_blocks = metadata.mamba_ckpt_indices
+        if checkpoint_blocks is not None:
+            slot_read_offsets = metadata.mamba_slot_read_offsets
+            assert slot_read_offsets is not None
+            read_blocks = ple_spec_read_blocks(
+                state_blocks, checkpoint_blocks[:num_reqs], slot_read_offsets
+            )
+        else:
+            read_blocks = state_blocks
         conv_window, ngram_context = read_ple_state(
             pool=pool,
-            block_ids=metadata.mamba_state_indices[:num_reqs],
+            block_ids=read_blocks,
             block_size=self._cache_config.block_size,
             is_lbhnc=self._is_lbhnc(),
             window_shape=self._window_shape,
@@ -539,7 +554,7 @@ class PLEStateCache(nn.Module, MambaBase):
         prev_windows: torch.Tensor,
         ple_out: PLEOutput,
     ) -> None:
-        """Writes each request's next state (and any prefill checkpoint) to the pool."""
+        """Writes each request's next state and its checkpoints to the pool."""
         pool = self.kv_cache[0]
         if pool.numel() == 0:
             return
@@ -548,41 +563,40 @@ class PLEStateCache(nn.Module, MambaBase):
         num_reqs = query_start_loc.numel() - 1
         query_lens = query_start_loc[1:] - query_start_loc[:-1]
         token_ids = inputs.input_ids.to(torch.int32)
-        blocks_out = metadata.mamba_state_indices[:num_reqs]
-        windows_out = ple_out.conv_window
-        context_out = ragged_tail(
-            token_ids, inputs.ngram_context, query_start_loc, query_lens
-        )
+        checkpoint_blocks = metadata.mamba_ckpt_indices
+        if checkpoint_blocks is None:
+            blocks_out = torch.where(
+                query_lens > 0, metadata.mamba_state_indices[:num_reqs], 0
+            ).unsqueeze(0)
+            ends_out = query_lens.unsqueeze(0)
+        else:
+            request_distribution = metadata.mamba_request_distribution
+            assert request_distribution is not None
+            blocks_out, ends_out = ple_checkpoint_plan(
+                checkpoint_blocks, query_lens, request_distribution[0]
+            )
         checkpoint_offsets = metadata.mamba_prefill_ckpt_offsets
         if checkpoint_offsets is not None:
+            prefill_ckpt_indices = metadata.mamba_prefill_ckpt_indices
+            assert prefill_ckpt_indices is not None
             offsets = checkpoint_offsets[:num_reqs]
+            prefill_blocks = prefill_ckpt_indices[:num_reqs]
+            valid = (offsets > 0) & (offsets < query_lens) & (prefill_blocks >= 0)
             blocks_out = torch.cat(
-                [
-                    metadata.mamba_prefill_ckpt_indices[:num_reqs].clamp(min=0),
-                    blocks_out,
-                ]
+                [torch.where(valid, prefill_blocks, 0).unsqueeze(0), blocks_out], dim=0
             )
-            windows_out = torch.cat(
-                [
-                    ragged_tail(
-                        ple_out.conv_input, prev_windows, query_start_loc, offsets
-                    ),
-                    windows_out,
-                ]
-            )
-            context_out = torch.cat(
-                [
-                    ragged_tail(
-                        token_ids, inputs.ngram_context, query_start_loc, offsets
-                    ),
-                    context_out,
-                ]
+            ends_out = torch.cat(
+                [torch.where(valid, offsets, 0).unsqueeze(0), ends_out], dim=0
             )
         write_ple_state(
             pool=pool,
             block_ids=blocks_out,
-            conv_window=windows_out,
-            ngram_context=context_out,
+            ends=ends_out,
+            conv_input=ple_out.conv_input,
+            prev_windows=prev_windows,
+            token_ids=token_ids,
+            prev_context=inputs.ngram_context,
+            query_start_loc=query_start_loc,
             block_size=self._cache_config.block_size,
             is_lbhnc=self._is_lbhnc(),
         )

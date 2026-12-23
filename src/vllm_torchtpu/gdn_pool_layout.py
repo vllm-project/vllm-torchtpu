@@ -51,6 +51,9 @@ QWEN_GDN_ARCHITECTURES = frozenset(
 )
 POOLED_GDN_ARCHITECTURES = QWEN_GDN_ARCHITECTURES | frozenset(
     {
+        # Bailing V3 runs its KDA layers through build_kimi_pooled_kda_op.
+        "BailingMoeV3ForCausalLM",
+        "BailingMoeV3VLForConditionalGeneration",
         # Kimi-Linear and Kimi-K3 run their KDA layers through the gather/scatter
         # pooled op (build_kimi_pooled_kda_op, around the fused conv1d + GDN v3
         # kernel). Kimi-K3's TP32 geometry is validated: prefix-cache hits are
@@ -75,6 +78,17 @@ DEFAULT_POOLED_GDN_SSM_STATE_DTYPE = "torch.float32"
 _ITEMSIZE_BY_DTYPE = {"torch.bfloat16": 2, "torch.float32": 4}
 
 GRANULE_BYTES = 512
+GRANULE_FP32_WORDS = GRANULE_BYTES // 4
+
+
+def pooled_gdn_ssm_is_wide(head_v_dim: int) -> bool:
+    """Whether a value head is wider than one granule of fp32 words.
+
+    The pool stores such a state row-major, `(heads, d_k, d_v)`, like any
+    other; GDN v3 always holds pool states in a compact VMEM layout
+    (`memory_ref.create_allocs`).
+    """
+    return head_v_dim > GRANULE_FP32_WORDS
 
 
 def pooled_gdn_state_dtypes(

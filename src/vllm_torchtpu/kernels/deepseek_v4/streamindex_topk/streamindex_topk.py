@@ -182,7 +182,6 @@ class _BlockedPrefillConfig:
 
 def kernel(
     # Prefetch
-    seq_lens_ref,  # [max_num_seqs]
     page_indices_ref,  # [max_num_seqs * pages_per_seq]
     cu_q_lens_ref,  # [max_num_seqs + 1]
     start_end_seq_idx_ref,  # [3] (start_seq, end_seq, chunk_token_start)
@@ -229,7 +228,7 @@ def kernel(
         kv_sublane_groups = None
         kv_head_dim_groups = None
 
-    max_num_seqs = seq_lens_ref.shape[0]
+    max_num_seqs = cu_q_lens_ref.shape[0] - 1
     num_page_indices = page_indices_ref.shape[0]
 
     pages_per_seq = num_page_indices // max_num_seqs
@@ -276,11 +275,12 @@ def kernel(
         kv_spec = pl.BlockSpec(
             (
                 pl.BoundedSlice(seq_batch_size),
+                bkv_p,
                 kv_sublane_groups,
                 kv_packing,
-                bkv_sz,
+                page_size,
             ),
-            lambda p_id: (seq_tile(p_id), 0, 0, bkv_block(p_id)),
+            lambda p_id: (seq_tile(p_id), bkv_block(p_id), 0, 0, 0),
             pipeline_mode=pl.Buffered(buffer_count=buffer_cnt, use_lookahead=True),
         )
     else:
@@ -327,7 +327,6 @@ def kernel(
             buffer_count=buffer_cnt,
             use_lookahead=True,
             bkv_p=bkv_p,
-            page_size=page_size,
             pages_per_seq=pages_per_seq,
             seq_batch_size=seq_batch_size,
             chunk_idx=chunk_idx,
@@ -359,35 +358,41 @@ def kernel(
     # ------------------------------------------------------------------------
     # SEQ_ALONG_LANE block access.
     #
-    # The VMEM block is u8[seq_batch, kv_sublane_groups, kv_packing, bkv_sz]:
-    # packed group g holds key dims [4g, 4g + 4) of every token, one byte per
-    # dim, and group `kv_head_dim_groups` holds the UE8M0 scale in byte 0.
-    # Viewed as u32, row `g * nt + j` (nt = bkv_sz // 128) is group g of lane
-    # tile j, so a sublane-strided load of rows `j, j + nt, ...` yields the
-    # [head_dim // 4, 128] words of lane tile j. Bitcasting those words to FP8
-    # gives [head_dim, 128] with key dim 4g + i taken from byte i -- exactly the
-    # MXU-native packed layout -- so no relayout is needed on the key path.
+    # The VMEM block is u8[seq_batch, bkv_p, kv_sublane_groups, kv_packing,
+    # page_size]: each page keeps its own HBM layout, so it lands with one
+    # contiguous DMA. Packed group g holds key dims [4g, 4g + 4) of every token,
+    # one byte per dim, and group `kv_head_dim_groups` holds the UE8M0 scale in
+    # byte 0. Viewed as u32 per page, row `g * nt + j` (nt = page_size // 128)
+    # is group g of lane tile j within that page, so a sublane-strided load of
+    # rows `j, j + nt, ...` yields the [head_dim // 4, 128] words of lane tile
+    # j. Bitcasting those words to FP8 gives [head_dim, 128] with key dim
+    # 4g + i taken from byte i -- exactly the MXU-native packed layout -- so no
+    # relayout is needed on the key path.
     # ------------------------------------------------------------------------
     num_lane_tiles_bkv = bkv_sz // 128
+    num_lane_tiles_page = page_size // 128
 
     def seq_along_lane_block_rows(bkv_vmem):
         return bkv_vmem.bitcast(jnp.uint32).reshape(
-            seq_batch_size, kv_sublane_groups * num_lane_tiles_bkv, 128
+            seq_batch_size, bkv_p, kv_sublane_groups * num_lane_tiles_page, 128
         )
 
     def seq_along_lane_key_tile(rows, batch_idx, lane_tile_idx):
         """[head_dim, 128] FP8 keys of lane tile `lane_tile_idx`."""
+        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
         words = rows[
             batch_idx,
-            pl.ds(lane_tile_idx, kv_head_dim_groups, stride=num_lane_tiles_bkv),
+            page,
+            pl.ds(tile, kv_head_dim_groups, stride=num_lane_tiles_page),
             :,
         ]
         return pltpu.bitcast(words, jnp.float8_e4m3fn)
 
     def seq_along_lane_scale_tile(rows, batch_idx, lane_tile_idx):
         """[1, 128] f32 dequantization scales of lane tile `lane_tile_idx`."""
-        row = kv_head_dim_groups * num_lane_tiles_bkv + lane_tile_idx
-        words = rows[batch_idx, pl.ds(row, 1), :]
+        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
+        row = kv_head_dim_groups * num_lane_tiles_page + tile
+        words = rows[batch_idx, page, pl.ds(row, 1), :]
         # UE8M0 holds a bare biased exponent, which is where f32 keeps its own:
         # moving byte 0 into the f32 exponent field yields 2^(e - 127) exactly
         # for every code the quantizer writes. The codes it never writes, 0 and
@@ -847,28 +852,29 @@ _INDEXER_KV_LAYOUT_FALLBACK_LOGGED: set[tuple[str, int | str]] = set()
 def indexer_kv_layout(
     block_size: int,
     mode: str | None = None,
+    *,
+    pcp_enabled: bool = False,
 ) -> KVLayout:
     """Returns the single-source `KVLayout` for an indexer K cache of `block_size`.
 
     `sal` requires `block_size` to be a positive multiple of 128 and is not
     supported by Raiden GLM Stage-3 admission (`build_glm_mla_pool_manifest` /
-    `lower_glm_row_spans` require packed-row `HEAD_ALONG_SUBLANE` geometry).
-    When `sal` is selected by default and Raiden GLM admission is enabled, or
-    when `block_size < 128` or `block_size % 128 != 0`, this helper selects
-    `KVLayout.HEAD_ALONG_SUBLANE` (logging a one-time warning) so cache
-    allocation and op execution always agree on the layout. Explicitly
-    requesting `sal` while Raiden GLM admission is enabled raises `ValueError`.
+    `lower_glm_row_spans` require packed-row `HEAD_ALONG_SUBLANE` geometry) or
+    when `prefill_context_parallel_size > 1`. When `sal` is selected by default
+    under those modes, or when `block_size < 128` or `block_size % 128 != 0`,
+    this helper selects `KVLayout.HEAD_ALONG_SUBLANE` (logging a one-time
+    warning) so cache allocation and op execution always agree on the layout.
+    Explicitly requesting `sal` while Raiden GLM admission or PCP is enabled
+    raises `ValueError`.
     """
     try:
         from vllm_torchtpu import envs
 
         raiden_glm_admission = envs.use_raiden_glm_admission()
-        pcp_manager = envs.USE_TPU_PCP_MANAGER
         explicit_env = envs.is_indexer_kv_cache_mode_explicit()
         env_mode = envs.VLLM_TPU_INDEXER_KV_CACHE_MODE
     except ImportError:
         raiden_glm_admission = False
-        pcp_manager = False
         explicit_env = False
         env_mode = DEFAULT_INDEXER_KV_CACHE_MODE
 
@@ -906,22 +912,23 @@ def indexer_kv_layout(
                     "VLLM_TPU_INDEXER_KV_CACHE_MODE=has to silence this warning.",
                 )
             return KVLayout.HEAD_ALONG_SUBLANE
-        if pcp_manager:
+        if pcp_enabled:
             if explicit_mode:
                 raise ValueError(
                     "VLLM_TPU_INDEXER_KV_CACHE_MODE='sal' is not supported with "
-                    "USE_TPU_PCP_MANAGER=1, which requires the HEAD_ALONG_SUBLANE "
-                    "indexer K layout. Set VLLM_TPU_INDEXER_KV_CACHE_MODE=has (or "
-                    "unset it to allow automatic fallback)."
+                    "prefill_context_parallel_size > 1, which requires the "
+                    "HEAD_ALONG_SUBLANE indexer K layout. Set "
+                    "VLLM_TPU_INDEXER_KV_CACHE_MODE=has (or unset it to allow "
+                    "automatic fallback)."
                 )
-            key = (resolved, "pcp_manager")
+            key = (resolved, "pcp")
             if key not in _INDEXER_KV_LAYOUT_FALLBACK_LOGGED:
                 _INDEXER_KV_LAYOUT_FALLBACK_LOGGED.add(key)
                 logger.warning(
                     "Default VLLM_TPU_INDEXER_KV_CACHE_MODE='sal' is not supported "
-                    "with USE_TPU_PCP_MANAGER=1; falling back to HEAD_ALONG_SUBLANE "
-                    "layout with 'has' writer. Set VLLM_TPU_INDEXER_KV_CACHE_MODE=has "
-                    "to silence this warning.",
+                    "with prefill_context_parallel_size > 1; falling back to "
+                    "HEAD_ALONG_SUBLANE layout with 'has' writer. Set "
+                    "VLLM_TPU_INDEXER_KV_CACHE_MODE=has to silence this warning.",
                 )
             return KVLayout.HEAD_ALONG_SUBLANE
         if block_size < 128 or block_size % 128 != 0:
@@ -1295,7 +1302,6 @@ def streamindex_topk(
         prepared_indexer_weights,
         cache_kv,
         scores_init,
-        seq_lens,
         page_indices,
         cu_q_lens,
         start_seq_idx,
@@ -1345,7 +1351,6 @@ def streamindex_topk(
 
         chunk_start = 0 if chunk_token_start is None else chunk_token_start
         scalar_prefetches = (
-            seq_lens,
             page_indices,
             cu_q_lens,
             jnp.array([start_seq_idx, end_seq_idx, chunk_start], jnp.int32),
@@ -1512,7 +1517,6 @@ def streamindex_topk(
                 prepared_indexer_weights,
                 cache_kv,
                 scores,
-                seq_lens,
                 page_indices,
                 cu_q_lens,
                 pass_meta=pass_meta,

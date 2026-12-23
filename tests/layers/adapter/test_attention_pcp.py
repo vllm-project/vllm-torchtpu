@@ -35,7 +35,6 @@ from vllm_torchtpu.layers.adapter.attention import (
     get_tpu_min_page_size,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -97,12 +96,6 @@ def _tensors():
 
 
 def _metadata(*, pcp_streaming=False, block_tables=None):
-    layout_kwargs = {}
-    if pcp_streaming:
-        layout_kwargs = {
-            "sequence_layout_kind": SequenceLayoutKind.PARTIAL.value,
-            "sequence_layout_protocol": "pcp_streaming",
-        }
     return AttentionMetadata(
         input_positions=torch.arange(3, dtype=torch.int32),
         block_tables=(
@@ -113,7 +106,7 @@ def _metadata(*, pcp_streaming=False, block_tables=None):
         seq_lens=torch.tensor([3, 0], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 3, 3], dtype=torch.int32),
         request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
-        **layout_kwargs,
+        use_pcp_streaming=pcp_streaming,
     )
 
 
@@ -130,6 +123,7 @@ def _capture_kernel(monkeypatch):
         use_pcp_streaming,
         cp_kv_cache_interleave_size,
         block_major=False,
+        kv_update_only=False,
     ):
         captured["build"] = {
             "q_scale": q_scale,
@@ -139,6 +133,7 @@ def _capture_kernel(monkeypatch):
             "use_pcp_streaming": use_pcp_streaming,
             "cp_kv_cache_interleave_size": cp_kv_cache_interleave_size,
             "block_major": block_major,
+            "kv_update_only": kv_update_only,
         }
 
         def fake_kernel(*args):
@@ -156,7 +151,7 @@ def _capture_kernel(monkeypatch):
 
 
 @pytest.mark.tpu_test
-def test_forward_routes_partial_layout_to_streaming_kernel(
+def test_forward_routes_pcp_streaming_to_streaming_kernel(
     monkeypatch, vllm_config_context
 ):
     captured = _capture_kernel(monkeypatch)
@@ -176,7 +171,7 @@ def test_forward_routes_partial_layout_to_streaming_kernel(
 
 
 @pytest.mark.tpu_test
-def test_forward_routes_fp8_partial_layout_with_kv_scales(
+def test_forward_routes_fp8_pcp_streaming_with_kv_scales(
     monkeypatch, vllm_config_context
 ):
     captured = _capture_kernel(monkeypatch)
@@ -276,6 +271,31 @@ def test_forward_keeps_non_pcp_batch_on_disabled_mode(monkeypatch, vllm_config_c
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("kv_update_only", [False, True])
+def test_forward_passes_kv_update_only_to_the_kernel_build(
+    monkeypatch, vllm_config_context, kv_update_only
+):
+    # Not a PCP test (pcp_size=1): it lives here to reuse this file's forward
+    # setup (`_capture_kernel`, `_impl`, `_tensors`, `_metadata`). The cache a
+    # kv_update_only call leaves is the same as a normal call's, so only the
+    # build arguments show whether forward asked for the fast kernel.
+    captured = _capture_kernel(monkeypatch)
+    query, key, value, kv_cache = _tensors()
+    impl = _impl()
+    impl.has_kv_update_only_kernel = True
+
+    with set_vllm_model_wrapper_context(
+        mesh=_mesh(), vllm_config=_vllm_config(pcp_size=1)
+    ):
+        impl.forward(
+            _layer(), query, key, value, kv_cache, _metadata(),
+            kv_update_only=kv_update_only,
+        )  # fmt: skip
+
+    assert captured["build"]["kv_update_only"] is kv_update_only
+
+
+@pytest.mark.tpu_test
 def test_initialize_kernel_prebuilds_streaming_variant_for_native_pcp(
     monkeypatch, vllm_config_context
 ):
@@ -290,6 +310,7 @@ def test_initialize_kernel_prebuilds_streaming_variant_for_native_pcp(
         use_pcp_streaming=False,
         cp_kv_cache_interleave_size=0,
         block_major=False,
+        kv_update_only=False,
     ):
         calls.append((use_pcp_streaming, cp_kv_cache_interleave_size))
         return MagicMock()
@@ -1128,15 +1149,17 @@ def _build_capturing_prefill_stage(monkeypatch, impl):
     return registered
 
 
+@pytest.mark.parametrize("head_size", [128, 64], ids=["hd128", "hd64"])
 @pytest.mark.parametrize(
     "kernel_entry", [None, _pallas_rpa_kernel_local], ids=["v3_sharded", "v3_local"]
 )
 def test_build_rpa_kernel_binds_the_prefill_stage(
-    monkeypatch, cpu_vllm_config_context, kernel_entry
+    monkeypatch, cpu_vllm_config_context, kernel_entry, head_size
 ):
     # DFlash routes rows to the PREFILL stage when `fixed_length_stage` says
-    # so; the kernel must be bound with that same size, or RPA v3 skips them.
-    impl = _impl()
+    # so; the kernel must be bound with that same size, or it does not run
+    # them in that stage.
+    impl = _impl(head_size=head_size)
     if kernel_entry is not None:
         impl._kernel_entry = kernel_entry
     impl.chunk_prefill_size = 16
@@ -1149,15 +1172,10 @@ def test_build_rpa_kernel_binds_the_prefill_stage(
     assert impl.fixed_length_stage(5) is None
 
 
-@pytest.mark.parametrize(
-    "make_impl",
-    [_batched_impl, lambda: _impl(head_size=64)],
-    ids=["batched", "hd64"],
-)
-def test_build_rpa_kernel_binds_no_prefill_stage_without_support(
-    monkeypatch, cpu_vllm_config_context, make_impl
+def test_build_rpa_kernel_binds_no_prefill_stage_on_batched_rpa(
+    monkeypatch, cpu_vllm_config_context
 ):
-    impl = make_impl()
+    impl = _batched_impl()
     impl.chunk_prefill_size = 16
     _reset_kernel_registry(monkeypatch)
 

@@ -15,6 +15,10 @@
 
 from __future__ import annotations
 
+from vllm_torchtpu.weight_sync.manifest_generator import (
+    generate_manifest,
+    generate_manifest_dict,
+)
 from vllm_torchtpu.weight_sync.weight_conversion import (
     SCHEMA_VERSION,
     TMP_KEY_PREFIX,
@@ -37,6 +41,8 @@ __all__ = [
     "execute_manifest",
     "from_hf",
     "from_hf_impl",
+    "generate_manifest",
+    "generate_manifest_dict",
     "invert_manifest",
     "to_hf",
     "to_hf_impl",

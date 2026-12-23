@@ -29,7 +29,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import torch
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 
 from vllm_torchtpu.kernels.quantized_matmul.util import (
     quantize_tensor,

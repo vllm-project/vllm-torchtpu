@@ -18,6 +18,9 @@ picks up was last written by the *other* prefix. Attention KV comes back from
 the cache either way; only a real state restore makes the continuation match
 the uncached one. Comparing token ids rather than an expected answer means a
 wrong state shows up even when it does not change the final answer.
+
+With `--reference cached`, the reference is a hit resumed right after the same
+prefix's uncached run, for servers whose prefill chunks span several KV blocks.
 """
 
 import argparse
@@ -151,6 +154,13 @@ def main() -> int:
     p.add_argument("--max-tokens", type=int, default=64)
     p.add_argument("--timeout", type=int, default=600)
     p.add_argument(
+        "--reference",
+        choices=("uncached", "cached"),
+        default="uncached",
+        help="What interleaved hits must match: the uncached first run, or a "
+        "hit resumed right after the same prefix (see the module docstring).",
+    )
+    p.add_argument(
         "--data-parallel-rank",
         type=int,
         help="Hold every request to this DP rank of the engine, with vLLM's "
@@ -185,66 +195,93 @@ def main() -> int:
         for t in tags
     }
 
+    def send(tag: str, rnd: int | str) -> dict | None:
+        try:
+            r = complete(
+                url,
+                a.model,
+                prompts[tag],
+                a.max_tokens,
+                a.timeout,
+                headers,
+                top_logprobs=top_logprobs,
+                chat_template_kwargs=a.chat_template_kwargs,
+            )
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode(errors="replace")[:300]
+            print(f"STATE_CONTAMINATION_REQUEST_FAILED {tag} r{rnd}: {exc}: {err_body}")
+            return None
+        except (urllib.error.URLError, TimeoutError) as exc:
+            print(f"STATE_CONTAMINATION_REQUEST_FAILED {tag} r{rnd}: {exc}")
+            return None
+        if not r["tokens"]:
+            print(
+                f"STATE_CONTAMINATION_EMPTY_TOKENS {tag} r{rnd}: "
+                "server returned no token_ids"
+            )
+            return None
+        return r
+
+    def first_diff(x: list[int], y: list[int]) -> int | None:
+        n = next((i for i, (u, v) in enumerate(zip(x, y)) if u != v), None)
+        return n if n is not None or len(x) == len(y) else min(len(x), len(y))
+
+    def show(
+        rnd: int | str, tag: str, r: dict, verdict: str, diag: dict | None = None
+    ) -> None:
+        record: dict = {
+            "round": rnd,
+            "prefix": tag,
+            "prompt_tokens": r["prompt_tokens"],
+            "cached_tokens": r["cached_tokens"],
+            "verdict": verdict,
+            "uncached_first_diff": first_diff(r["tokens"], uncached[tag]["tokens"])
+            if tag in uncached
+            else None,
+            "text": r["text"][:80],
+        }
+        if diag is not None:
+            record["diag"] = diag
+        print(json.dumps(record), flush=True)
+
+    uncached: dict[str, dict] = {}
     reference: dict[str, dict] = {}
     failures = 0
     hit_rounds = 0
 
-    for rnd in range(1, a.rounds + 1):
+    # Round 1 is uncached. With --reference cached, each prefix is resumed
+    # right after its own cold run, before the other prefix is first sent.
+    for tag in tags:
+        r = send(tag, 1)
+        if r is None:
+            return 1
+        uncached[tag] = r
+        show(1, tag, r, "uncached" if a.reference == "cached" else "reference")
+        if a.reference == "uncached":
+            reference[tag] = r
+            continue
+        r = send(tag, "ref")
+        if r is None:
+            return 1
+        if r["cached_tokens"] == 0:
+            print(f"STATE_CONTAMINATION_REFERENCE_NOT_CACHED {tag}")
+            return 1
+        reference[tag] = r
+        show("ref", tag, r, "reference")
+
+    for rnd in range(2, a.rounds + 1):
         for tag in tags:  # interleaved: the slot last held the other prefix
-            try:
-                r = complete(
-                    url,
-                    a.model,
-                    prompts[tag],
-                    a.max_tokens,
-                    a.timeout,
-                    headers,
-                    top_logprobs=top_logprobs,
-                    chat_template_kwargs=a.chat_template_kwargs,
-                )
-            except urllib.error.HTTPError as exc:
-                err_body = exc.read().decode(errors="replace")[:300]
-                print(
-                    f"STATE_CONTAMINATION_REQUEST_FAILED {tag} r{rnd}: "
-                    f"{exc}: {err_body}"
-                )
+            r = send(tag, rnd)
+            if r is None:
                 return 1
-            except (urllib.error.URLError, TimeoutError) as exc:
-                print(f"STATE_CONTAMINATION_REQUEST_FAILED {tag} r{rnd}: {exc}")
-                return 1
-
-            if not r["tokens"]:
-                print(
-                    f"STATE_CONTAMINATION_EMPTY_TOKENS {tag} r{rnd}: "
-                    "server returned no token_ids"
-                )
-                return 1
-
-            diag = None
-            if tag not in reference:
-                # Round 1 is uncached: this is the ground truth.
-                reference[tag] = r
-                verdict = "reference"
-            else:
-                same = r["tokens"] == reference[tag]["tokens"]
-                if r["cached_tokens"] > 0:
-                    hit_rounds += 1
-                    if not same:
-                        failures += 1
-                verdict = "match" if same else "DIVERGED"
+            same = r["tokens"] == reference[tag]["tokens"]
+            if r["cached_tokens"] > 0:
+                hit_rounds += 1
                 if not same:
-                    diag = _divergence_diag(reference[tag], r)
-            record: dict = {
-                "round": rnd,
-                "prefix": tag,
-                "prompt_tokens": r["prompt_tokens"],
-                "cached_tokens": r["cached_tokens"],
-                "verdict": verdict,
-                "text": r["text"][:80],
-            }
-            if diag is not None:
-                record["diag"] = diag
-            print(json.dumps(record), flush=True)
+                    failures += 1
+            verdict = "match" if same else "DIVERGED"
+            diag = None if same else _divergence_diag(reference[tag], r)
+            show(rnd, tag, r, verdict, diag)
 
     print(f"STATE_CONTAMINATION_CACHED_ROUNDS {hit_rounds}")
     print(f"STATE_CONTAMINATION_DIVERGENCES {failures}")

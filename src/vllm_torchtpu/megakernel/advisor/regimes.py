@@ -62,6 +62,7 @@ from .specs import (
     WorkloadSpec,
     format_measurements_source,
     load_measurements,
+    measurements_for_workload,
 )
 from .verdict import advise, search_layer_groups
 from .vmem import (
@@ -797,14 +798,22 @@ def _evaluate_sweep_workloads(
     profile: ModelProfile,
     chip_spec: ChipSpec,
     workloads: tuple[tuple[str, WorkloadSpec], ...],
-    measurements_input: MeasurementsData | Mapping[str, object] | Path | str | None,
+    measurements_data: MeasurementsData | None,
 ) -> tuple[list[RegimeEntry], list[AdvisorReport]]:
     """Evaluate workloads across all regimes and assemble report entries."""
     entries: list[RegimeEntry] = []
     reports: list[AdvisorReport] = []
     for label, workload in workloads:
         advisor_report = advise(
-            profile, workload, chip_spec, measurements=measurements_input
+            profile,
+            workload,
+            chip_spec,
+            measurements=measurements_for_workload(
+                measurements_data,
+                workload,
+                profile=profile,
+                chip_name=chip_spec.name,
+            ),
         )
         reports.append(advisor_report)
         recommended_scope = next(
@@ -1111,8 +1120,12 @@ def advise_regimes(
         preset,
     )
     measurements_data = (
-        load_measurements(measurements_input, chip_name=chip_spec.name)
-        if measurements_input
+        load_measurements(
+            measurements_input,
+            chip_name=chip_spec.name,
+            model_name=model_profile.name,
+        )
+        if measurements_input is not None
         else None
     )
     base_workload = replace(
@@ -1127,7 +1140,7 @@ def advise_regimes(
         _build_reference_workloads(base_workload, spec_tokens), preset
     )
     entries, reports = _evaluate_sweep_workloads(
-        model_profile, chip_spec, workloads, measurements_input
+        model_profile, chip_spec, workloads, measurements_data
     )
     decode_report = reports[DECODE_MED_REF_INDEX]
     ref_workload = workloads[DECODE_MED_REF_INDEX][1]
@@ -1186,7 +1199,7 @@ def advise_regimes(
             chip_spec,
             preset,
             selected_layouts,
-            (base_workload, measurements_input),
+            (base_workload, measurements_data),
         ),
         model_profile=model_profile,
         submodule_labels=_sublayer_labels(
@@ -1248,12 +1261,10 @@ def _sweep_layer_group_search(
     chip_spec: ChipSpec,
     layout_preset: DeploymentPreset | None,
     selected: _SelectedLayouts,
-    workload_and_measurements: tuple[
-        WorkloadSpec, MeasurementsData | Mapping[str, object] | Path | str | None
-    ],
+    workload_and_measurements: tuple[WorkloadSpec, MeasurementsData | None],
 ) -> LayerGroupSearchReport:
     """Evaluate `search_layer_groups` on the sweep's prefill role (or decode role)."""
-    base_workload, measurements = workload_and_measurements
+    base_workload, measurements_data = workload_and_measurements
     prefill_layout, decode_layout = selected.prefill, selected.decode
     if prefill_layout is not None:
         window_tokens = (
@@ -1277,5 +1288,13 @@ def _sweep_layer_group_search(
             batch=_round_dp_batch(max(1, base_workload.batch), decode_layout.dp),
         )
     return search_layer_groups(
-        model_profile, search_workload, chip_spec, measurements=measurements
+        model_profile,
+        search_workload,
+        chip_spec,
+        measurements=measurements_for_workload(
+            measurements_data,
+            search_workload,
+            profile=model_profile,
+            chip_name=chip_spec.name,
+        ),
     )

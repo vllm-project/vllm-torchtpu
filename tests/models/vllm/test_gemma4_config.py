@@ -14,7 +14,6 @@
 """The Gemma 4 config hook that vLLM runs while it builds `VllmConfig`."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import vllm.model_executor.models.config as models_config_mod
@@ -23,19 +22,18 @@ from vllm.config import VllmConfig
 import vllm_torchtpu.models.vllm as tpu_models
 
 
-@pytest.mark.parametrize(
-    "requested,expected,warned",
-    [("data", "weights", True), ("weights", "weights", False)],
-)
-def test_gemma4_encoder_runs_with_weights_tp_mode(
-    monkeypatch, requested, expected, warned
-):
+@pytest.mark.parametrize("requested", ["data", "weights"])
+def test_gemma4_keeps_requested_encoder_tp_mode(monkeypatch, requested):
     monkeypatch.setattr(
         models_config_mod,
         "MODELS_CONFIG_MAP",
         dict(models_config_mod.MODELS_CONFIG_MAP),
     )
     tpu_models.register_models()
+    assert (
+        models_config_mod.MODELS_CONFIG_MAP["Gemma4ForConditionalGeneration"]
+        is models_config_mod.Gemma4Config
+    )
     multimodal_config = SimpleNamespace(mm_encoder_tp_mode=requested)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -50,8 +48,6 @@ def test_gemma4_encoder_runs_with_weights_tp_mode(
         )
     )
 
-    with patch.object(tpu_models.logger, "warning_once") as warning_once:
-        VllmConfig.try_verify_and_update_config(vllm_config)
+    VllmConfig.try_verify_and_update_config(vllm_config)
 
-    assert multimodal_config.mm_encoder_tp_mode == expected
-    assert warning_once.called is warned
+    assert multimodal_config.mm_encoder_tp_mode == requested

@@ -29,6 +29,7 @@ _FP8_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
 _RAW_KEY_HEAD = 0
 _POOLED_KEY_HEAD = 1
 _Q_NDIM = 3
+_COS_SIN_NDIM = 2
 _POOL_NDIM = 5
 
 
@@ -44,7 +45,8 @@ def qsa_attention(
     block_tables: jax.Array,
     main_pool: jax.Array,
     index_pool: jax.Array,
-    cos_sin: jax.Array,
+    index_cos_sin: jax.Array,
+    pooled_cos_sin: jax.Array,
     k_norm_weight: jax.Array,
     kv_scales: jax.Array,
     num_kv_heads: int,
@@ -57,10 +59,17 @@ def qsa_attention(
 ) -> tuple[jax.Array, jax.Array]:
     """Plain-XLA QSA math; returns (output, updated index_pool)."""
     num_tokens, num_heads, head_dim, index_head_dim = _validate_qsa_inputs(
-        q, index_q, raw_keys, dense_out, kv_scales, num_kv_heads=num_kv_heads
+        q,
+        index_q,
+        raw_keys,
+        dense_out,
+        index_cos_sin,
+        pooled_cos_sin,
+        kv_scales,
+        num_kv_heads=num_kv_heads,
     )
     num_reqs = seq_lens.shape[0]
-    index_q = _rope(index_q, positions, cos_sin)
+    index_q = _rope(index_q, index_cos_sin)
     request, chunk_pos, valid = _token_requests(query_start_loc, num_tokens)
     index_pool = _update_index_pool(
         index_pool,
@@ -71,7 +80,7 @@ def qsa_attention(
         valid=valid,
         positions=positions,
         raw_keys=raw_keys,
-        cos_sin=cos_sin,
+        pooled_cos_sin=pooled_cos_sin,
         k_norm_weight=k_norm_weight,
         num_kv_heads=num_kv_heads,
         ratio=compress_ratio,
@@ -114,6 +123,8 @@ def _validate_qsa_inputs(
     index_q: jax.Array,
     raw_keys: jax.Array,
     dense_out: jax.Array,
+    index_cos_sin: jax.Array,
+    pooled_cos_sin: jax.Array,
     kv_scales: jax.Array,
     *,
     num_kv_heads: int,
@@ -140,6 +151,14 @@ def _validate_qsa_inputs(
         raise ValueError(
             f"raw_keys must be [{num_tokens}, {index_head_dim}], got {raw_keys.shape}."
         )
+    for name, rows in (
+        ("index_cos_sin", index_cos_sin),
+        ("pooled_cos_sin", pooled_cos_sin),
+    ):
+        if rows.ndim != _COS_SIN_NDIM or rows.shape[0] != num_tokens:
+            raise ValueError(
+                f"{name} must be [{num_tokens}, rotary_dim], got {rows.shape}."
+            )
     if kv_scales.shape != (2,):
         raise ValueError(
             f"kv_scales must be [k_scale, v_scale], got {kv_scales.shape}."
@@ -157,7 +176,7 @@ def _update_index_pool(
     valid: jax.Array,
     positions: jax.Array,
     raw_keys: jax.Array,
-    cos_sin: jax.Array,
+    pooled_cos_sin: jax.Array,
     k_norm_weight: jax.Array,
     num_kv_heads: int,
     ratio: int,
@@ -183,8 +202,7 @@ def _update_index_pool(
     pooled = block.astype(jnp.float32).mean(axis=1).astype(raw_keys.dtype)
     pooled = _rope(
         _rms_norm(pooled, k_norm_weight, norm_eps),
-        jnp.maximum(positions - (ratio - 1), 0),
-        cos_sin,
+        pooled_cos_sin,
     )
     pooled = jnp.where(((positions + 1) % ratio == 0)[:, None], pooled, 0)
     # Padding tokens write into slot 0, the null block.
@@ -492,11 +510,11 @@ def _rms_norm(x: jax.Array, weight: jax.Array, eps: float) -> jax.Array:
     return (x32 * (1.0 + weight.astype(jnp.float32))).astype(x.dtype)
 
 
-def _rope(x: jax.Array, positions: jax.Array, cos_sin: jax.Array) -> jax.Array:
-    """NeoX RoPE on the first ``cos_sin.shape[-1]`` dims of [T, ..., dim] rows."""
+def _rope(x: jax.Array, cos_sin: jax.Array) -> jax.Array:
+    """NeoX RoPE on the first ``cos_sin.shape[-1]`` dims using per-token rows."""
     rotary_dim = cos_sin.shape[-1]
     half = rotary_dim // 2
-    cs = cos_sin[positions].astype(jnp.float32)
+    cs = cos_sin.astype(jnp.float32)
     cos, sin = cs[:, :half], cs[:, half:]
     if x.ndim == _Q_NDIM:
         cos, sin = cos[:, None, :], sin[:, None, :]

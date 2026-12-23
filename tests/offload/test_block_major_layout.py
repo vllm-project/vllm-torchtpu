@@ -154,6 +154,7 @@ class TestNamespaceIsolation(unittest.TestCase):
             world_size=4,
             num_kv_cache_groups=1,
             num_kv_cache_tensors=3,
+            rope_in_graph=False,
             block_major_contract=contract,
         )
 

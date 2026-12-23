@@ -65,6 +65,7 @@ import torch
 from torch.distributed.constants import default_pg_timeout
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.distributed.tpu_mp_multihost import local_tpu_worker_count
 from vllm_torchtpu.logger import init_logger
 
@@ -128,7 +129,15 @@ def apply_default_runai_streamer_memory_limit(vllm_config: "VllmConfig") -> None
         # worker count. RayDistributedExecutorV2 exports LOCAL_WORLD_SIZE into
         # each worker, where the FileStreamer wrapper derives the cap at load time.
         return
-    local_ranks = local_tpu_worker_count(parallel_config)
+    # A multi-port DP rank is its own server, with data_parallel_size_local
+    # still 1 here (engine_core_kwargs raises it in its engine core), but the
+    # workers of all the server's ranks load on this host.
+    multiport_ranks = tpu_multiport_dp.local_dp_size(vllm_config)
+    local_ranks = (
+        multiport_ranks * parallel_config.local_world_size
+        if multiport_ranks
+        else local_tpu_worker_count(parallel_config)
+    )
     if local_ranks <= 1:
         return
     memory_limit = _default_runai_memory_limit(local_ranks)

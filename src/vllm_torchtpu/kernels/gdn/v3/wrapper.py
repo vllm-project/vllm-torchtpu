@@ -42,10 +42,12 @@ def inner_kernel(
     a_slot_ref: jax.Ref,  # [seq, chunk, 1, num_v_heads]
     conv_state_in_slot_ref: jax.Ref,  # [seq, 1, prev_kernel_size, 1, dim_size]
     recurrent_in_slot_ref: jax.Ref,  # [seq, 1, num_v_heads, kq_head, v_head]
+    # (unified pool, compact: [..., kq_head // packing, v_head // lanes, 1, lanes])
     # Outputs.
     out_slot_ref: jax.Ref,  # [seq, chunk, num_v_heads, v_head]
     conv_state_out_slot_ref: jax.Ref,  # [seq, window, prev_kernel_size, 1, dim]
     recurrent_out_slot_ref: jax.Ref,  # [seq, window, num_v_heads, kq, v]
+    # (unified pool, compact: [..., kq // packing, v // lanes, 1, lanes])
     # Scratches.
     metadata_ref: memory_ref.MetadataRef,
     weights_ref: memory_ref.WeightRefs,
@@ -200,9 +202,18 @@ def inner_kernel(
     # Store output and recurrent to vmem.
     out_slot_ref[...] = out.astype(out_slot_ref.dtype)
     # Round to the state dtype, then pack into the uint32 window.
-    recurrent_out_slot_ref[...] = pltpu.bitcast(
+    new_recurrent_words = pltpu.bitcast(
         new_recurrent_state.astype(cfg.dtypes.recurrent_state), jnp.uint32
     )
+    if cfg.is_shared:
+        # One row per (seq, window, head, packed k row); free since
+        # (d_k // packing) % num_sublanes == 0.
+        vmem_ldst.store_compact_rows(
+            recurrent_out_slot_ref,
+            new_recurrent_words.reshape(-1, cfg.v_head_dim),
+        )
+    else:
+        recurrent_out_slot_ref[...] = new_recurrent_words
 
     if carry_recurrent_scratch_ref is not None:
         carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
@@ -370,7 +381,7 @@ def fused_conv1d_gdn(
     compute_precision: jnp.dtype = jnp.float32.dtype,
     kernel_act_dtype: jnp.dtype = jnp.float32.dtype,
     kernel_conv_weight_dtype: jnp.dtype = jnp.float32.dtype,
-    # TODO(kyuyeunk): Calculate tile size based on input dimensions.
+    # TODO: Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
@@ -458,7 +469,7 @@ def fused_conv1d_gdn(
             structure as `states`.
         out: Fused output tensor.
     """
-    # TODO(kyuyeunk): Support bf16
+    # TODO: Support bf16
     if jnp.dtype(kernel_act_dtype) != jnp.float32:
         raise ValueError(
             f"kernel_act_dtype must be float32; got {jnp.dtype(kernel_act_dtype).name}."
@@ -560,19 +571,35 @@ def fused_conv1d_gdn(
     tpu_info = pltpu.get_tpu_info()
     num_lanes = tpu_info.num_lanes
     num_sublanes = tpu_info.num_sublanes
-    # The unified pool addresses its state regions in lane-row granules
-    # (`_GranuleStateRef._granule_width`), which a wider value head would
-    # straddle.
-    if is_shared and d_v != num_lanes:
+    mxu_column_size = int(tpu_info.mxu_column_size)
+    # The unified pool addresses its state regions in lane-row granules and
+    # always uses a compact recurrent VMEM window
+    # (see `memory_ref.create_allocs`) of uint32 words, whose rows are
+    # only reshaped for free when d_k // packing is a sublane multiple.
+    if is_shared and (d_v < num_lanes or d_v % num_lanes != 0):
         raise NotImplementedError(
-            f"The unified KV pool requires d_v == {num_lanes}; got d_v={d_v}."
+            "The unified KV pool requires d_v to be a positive multiple of "
+            f"{num_lanes}; got d_v={d_v}."
+        )
+    recurrent_packing = 4 // jnp.dtype(recurrent_dtype).itemsize
+    if is_shared and d_k % (recurrent_packing * num_sublanes) != 0:
+        raise NotImplementedError(
+            "Unified-pool recurrent states require d_k divisible by "
+            f"{recurrent_packing * num_sublanes} for a {jnp.dtype(recurrent_dtype)} "
+            f"state; got d_k={d_k}."
+        )
+    if is_shared and d_v > num_lanes and num_spec_tokens > 0:
+        raise NotImplementedError(
+            "Speculative decoding with value heads wider than "
+            f"{num_lanes} on the unified pool has no TPU test yet; got "
+            f"d_v={d_v}, num_spec_tokens={num_spec_tokens}."
         )
     # A bf16 recurrent state is packed (d_k // 2, 2, d_v) before the uint32
-    # bitcast; the full-row granule for d_v > num_lanes is only exercised for
-    # fp32 states.
+    # bitcast. The pool's compact window is dtype-agnostic, but the dense
+    # full-row granule for d_v > num_lanes is only supported for fp32 states.
     if not is_shared and jnp.dtype(recurrent_dtype) == jnp.bfloat16 and d_v > num_lanes:
         raise NotImplementedError(
-            f"A bf16 recurrent state requires d_v <= {num_lanes}; got d_v={d_v}."
+            f"A dense bf16 recurrent state requires d_v <= {num_lanes}; got d_v={d_v}."
         )
     packing = 4 // act_in_dtype.itemsize
     padded_batch_size = pl.cdiv(batch_size, packing) * packing
@@ -658,7 +685,7 @@ def fused_conv1d_gdn(
     b = b.reshape(padded_batch_size, 1, -1)
     a = a.reshape(padded_batch_size, 1, -1)
 
-    # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
+    # TODO: Ensure no reshape is needed and convert to assertion.
     conv_state_shape = None
     recurrent_state_shape = None
     if not is_shared:
@@ -670,7 +697,7 @@ def fused_conv1d_gdn(
         states = (states[0].reshape(-1, kernel_size - 1, 1, dim), rec_state)
 
     # Step 3: Weights pre-processing.
-    # TODO(kyuyeunk): To eliminate runtime cost, move this logic into model
+    # TODO: To eliminate runtime cost, move this logic into model
     # loading stage.
     conv_weight = conv_weight.swapaxes(0, 2).astype(kernel_conv_weight_dtype)
     if conv_bias is not None:
@@ -722,6 +749,8 @@ def fused_conv1d_gdn(
                 conv_state=conv_dtype,
             ),
             is_shared=is_shared,
+            num_lanes=num_lanes,
+            mxu_column_size=mxu_column_size,
         )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
@@ -817,7 +846,7 @@ def fused_conv1d_gdn(
         out_act, out_states = call_kernel(out_states, out_act, config.GDNMode.PER_SEQ)
 
     out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
-    # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
+    # TODO: Ensure no reshape is needed and convert to assertion.
     if conv_state_shape is not None:
         out_states = (out_states[0].reshape(conv_state_shape), out_states[1])
     if recurrent_state_shape is not None:
