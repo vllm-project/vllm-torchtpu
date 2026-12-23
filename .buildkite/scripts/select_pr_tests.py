@@ -63,13 +63,26 @@ DOCS_RE = re.compile(
     r"|^LICENSE$|^\.git-blame-ignore-revs$|^\.pyrefly-baseline\.json$)"
 )
 
-# The PR unit-test steps that collect every test file under tests/ (their
+# The PR unit-test steps that collect test files under tests/ (their
 # `test-file-pattern` in pipeline_tests.yml) before `-m` filters the tests.
-# Collection imports the file, so its module-level code runs in both.
+# Collection imports the file, so its module-level code runs in every step
+# whose pattern matches it.
 GENERAL_STEP = "unit_tests_general_pr"
+LLM_STEP = "unit_tests_llm_pr"
 MULTICHIP_STEP = "unit_tests_multichip_pr"
 UNIT_TEST_STEPS = frozenset({GENERAL_STEP, MULTICHIP_STEP})
-# Those two leave this file out; it has steps of its own.
+# Shared-engine single-chip E2E tests split out of unit_tests_general_pr into a
+# file-split step so unit_tests_general_pr can split by example without booting
+# an LLM engine per shard; unit_tests_multichip_pr still collects them.
+LLM_TEST_DIRS = ("tests/entrypoints/llm/",)
+LLM_TEST_FILES = frozenset(
+    {
+        "tests/models/qwen4_exp/test_qwen4_exp_mtp_tiny_e2e.py",
+        "tests/models/qwen4_exp/test_qwen4_exp_tiny_e2e.py",
+    }
+)
+LLM_TEST_STEPS = frozenset({LLM_STEP, MULTICHIP_STEP})
+# Those steps leave this file out; it has steps of its own.
 SPEC_DECODE_E2E = "tests/entrypoints/llm/test_speculative_decoding.py"
 SPEC_DECODE_STEPS = frozenset(
     {"unit_tests_spec_decode_pr", "unit_tests_spec_decode_multichip_pr"}
@@ -82,6 +95,31 @@ SPEC_DECODE_STEPS = frozenset(
 EXPERIMENTAL_MODEL_TESTS = "tests/models/*/experimental/**"
 EXPERIMENTAL_MODEL_TEST_FILES = "tests/models/*/experimental/**/{test_*,*_test}.py"
 UNIT_TEST_EXCLUDE = f"{{{SPEC_DECODE_E2E},{EXPERIMENTAL_MODEL_TESTS}}}"
+GENERAL_TEST_EXCLUDE = (
+    "{"
+    + ",".join(
+        [
+            *(f"{d}**" for d in LLM_TEST_DIRS),
+            EXPERIMENTAL_MODEL_TESTS,
+            *sorted(LLM_TEST_FILES),
+        ]
+    )
+    + "}"
+)
+LLM_TEST_PATTERN = (
+    "{"
+    + ",".join(
+        [
+            *(
+                pattern
+                for d in LLM_TEST_DIRS
+                for pattern in (f"{d}**/test_*.py", f"{d}**/*_test.py")
+            ),
+            *sorted(LLM_TEST_FILES),
+        ]
+    )
+    + "}"
+)
 # Experimental model-folder code, source and tests (conftest and helpers too):
 # src/vllm_torchtpu/models/<model>/experimental/ and
 # tests/models/<model>/experimental/, one segment for <model> as the exclude
@@ -113,6 +151,18 @@ def is_experimental_model_file(path: str) -> bool:
     tests.
     """
     return bool(_EXPERIMENTAL_MODEL_RE.match(path))
+
+
+def is_llm_test_file(path: str) -> bool:
+    """True if `path` is collected by `LLM_STEP` instead of `GENERAL_STEP`."""
+    return (
+        path != SPEC_DECODE_E2E
+        and not is_experimental_model_file(path)
+        and (
+            path in LLM_TEST_FILES
+            or any(path.startswith(prefix) for prefix in LLM_TEST_DIRS)
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +442,8 @@ def classify(
             return SPEC_DECODE_STEPS, "unit test file"
         if is_experimental_model_file(path):
             return frozenset(), "experimental model test file"
+        if is_llm_test_file(path):
+            return LLM_TEST_STEPS, "unit test file"
         return UNIT_TEST_STEPS, "unit test file"
     return None, "full build"
 

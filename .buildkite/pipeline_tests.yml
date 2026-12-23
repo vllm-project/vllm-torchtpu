@@ -70,26 +70,47 @@ steps:
   - group: "Unit Tests on TPU"
     steps:
       # test_speculative_decoding.py gets steps of its own so it runs on its
-      # own chips rather than serializing behind everything else; the general
-      # steps exclude the file so it is not run twice. They also exclude the
-      # experimental model-folder tests, which run in the soft_fail steps
-      # further down.
-      #
-      # Split by file, not by example, so a file that shares one engine
-      # across its tests starts it in one shard only.
+      # own chips rather than serializing behind everything else. Shared-engine
+      # single-chip E2E tests (module-scoped LLM fixtures) stay file-split in
+      # unit_tests_llm_pr so each file boots its engine in one shard only; the
+      # remaining single-chip PR tests split by example across their shards.
+      # Both exclude the experimental model-folder tests, which run in the
+      # soft_fail steps further down.
       - label: "Unit Tests - General (PR)"
         key: "unit_tests_general_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
-        parallelism: 8
+        parallelism: 6
+        env:
+          SHAPE: *shape_single
+          # bktec splits over a plain `pytest --collect-only`; PYTEST_ADDOPTS
+          # ensures only PR single-chip examples are planned across shards.
+          PYTEST_ADDOPTS: "-m 'tpu_test and not nightly and not multichip'"
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/general-pr/"
+              split-by-example: true
+              test-file-exclude-pattern: "{tests/entrypoints/llm/**,tests/models/*/experimental/**,tests/models/qwen4_exp/test_qwen4_exp_mtp_tiny_e2e.py,tests/models/qwen4_exp/test_qwen4_exp_tiny_e2e.py}"
+              test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      # Split by file, not by example, so a file that shares one engine
+      # across its tests starts it in one shard only.
+      - label: "Unit Tests - LLM (PR)"
+        key: "unit_tests_llm_pr"
+        <<: *tpu_step
+        if: 'build.env("NIGHTLY") != "1"'
+        parallelism: 2
         env:
           SHAPE: *shape_single
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              location-prefix: "${TPU_GENERATION:-v7x}/general-pr/"
-              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
+              location-prefix: "${TPU_GENERATION:-v7x}/llm-pr/"
+              test-file-pattern: "{tests/entrypoints/llm/**/test_*.py,tests/entrypoints/llm/**/*_test.py,tests/models/qwen4_exp/test_qwen4_exp_mtp_tiny_e2e.py,tests/models/qwen4_exp/test_qwen4_exp_tiny_e2e.py}"
+              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - Multichip (PR)"

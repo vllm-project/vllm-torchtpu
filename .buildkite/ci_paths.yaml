@@ -32,6 +32,7 @@
 selectable_steps:
   tests:
     - unit_tests_general_pr
+    - unit_tests_llm_pr
     - unit_tests_multichip_pr
     - unit_tests_spec_decode_pr
     - unit_tests_spec_decode_multichip_pr

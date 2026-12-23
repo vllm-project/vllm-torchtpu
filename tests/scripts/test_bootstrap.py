@@ -4391,6 +4391,9 @@ class TestBootstrapUnits(unittest.TestCase):
                             prefix.startswith(f"{gen.name}/") and prefix.endswith("/"),
                             (lane, gen.name, prefix),
                         )
+                        self.assertNotEqual(
+                            prefix, f"{gen.name}/", (lane, gen.name, prefix)
+                        )
                     self.assertEqual(
                         len(prefixes),
                         len(set(prefixes)),
@@ -4470,6 +4473,7 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         for gen in gens.TPU_GENERATION_FILES[".buildkite/pipeline_tests.yml"]:
             for key in (
+                "unit_tests_general_pr",
                 "unit_tests_multichip_pr",
                 "unit_tests_multichip_nightly",
                 "unit_tests_spec_decode_multichip_nightly",
