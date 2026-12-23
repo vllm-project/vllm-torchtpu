@@ -3119,3 +3119,51 @@ def test_run_benchmarks_eval_flag_needs_a_yaml_engine(flow):
     )
     assert proc.returncode == 1
     assert "ERROR: --eval needs a YAML engine" in proc.stdout
+
+
+def _split_eval(flow: _Flow, kind: str) -> str:
+    """Write an evaluation holding only one of the pilot's two checks."""
+    evals = flow._bench_dir / "evals"
+    manifest = yaml.safe_load((evals / f"{_YAML_ENGINE}.yaml").read_text())
+    load = {"accuracy": "mmlu_pro", "speed": "bench_serve"}[kind]
+    manifest["id"] = f"pilot-{kind}"
+    manifest["checks"] = [c for c in manifest["checks"] if c["load"] == load]
+    (evals / f"pilot-{kind}.yaml").write_text(yaml.safe_dump(manifest))
+    return f"pilot-{kind}"
+
+
+@pytest.mark.parametrize("kind", ["accuracy", "speed"])
+def test_one_engine_runs_accuracy_and_speed_evals_separately(flow, kind):
+    flow.stub_python_script("upload_results")
+    flow.stub_python_script("check_regression")
+    proc = _run_eval_manifest(
+        flow, _split_eval(flow, kind), env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "--tensor-parallel-size=4" in flow.argv("vllm")
+    assert ("bench" in flow.argv("vllm")) == (kind == "speed")
+    assert flow.option("lm_eval", "--tasks") == (
+        {"mmlu_pro"} if kind == "accuracy" else set()
+    )
+
+
+def test_benchmark_run_of_an_accuracy_only_eval_is_an_error(flow):
+    proc = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            _YAML_ENGINE,
+            "--eval",
+            _split_eval(flow, "accuracy"),
+            "--results-dir",
+            str(flow.results_dir),
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert "has no benchmark traffic to run" in proc.stdout
+    assert flow.argv("vllm") == []

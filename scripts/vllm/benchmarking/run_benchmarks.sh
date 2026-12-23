@@ -339,6 +339,13 @@ if [ -z "$MODEL" ]; then
     exit 1
 fi
 
+# An accuracy-only evaluation has no traffic to send. Without this check, a
+# benchmark run of it would start a server, measure nothing and exit 0.
+if [ "$BENCHMARK_MODE" = "serving" ] && [ -z "${ISL_OSL_CONFIGS// /}" ] && [ "$SKIP_BENCH_CELLS$SERVE_ONLY$DRY_RUN" = "000" ]; then
+    echo "ERROR: $CONFIG_NAME has no benchmark traffic to run (no bench_serve load, or an empty ISL_OSL_CONFIGS)"
+    exit 1
+fi
+
 if [ "$BENCHMARK_MODE" != "spec_bench" ]; then
     if [ -z "$RANDOM_RANGE_RATIO" ]; then
         echo "ERROR: Config must set RANDOM_RANGE_RATIO"

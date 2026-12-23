@@ -51,7 +51,11 @@ take it by the same name as a shell config. The three layers of a run are:
   tolerance of each.
 
 `--config <id>` on a YAML engine takes its workload from `evals/<id>.yaml`. An
-engine is either `engines/<id>.yaml` or `configs/<id>.sh`, never both:
+evaluation can have only accuracy loads or only a benchmark load, so accuracy and
+speed can run separately on one engine: add one `evals/<id>.yaml` for each and
+pass it to `--eval`.
+
+An engine is either `engines/<id>.yaml` or `configs/<id>.sh`, never both:
 `validate_evals.py` rejects a name that has both. To see the shell variables an
 engine sets:
 

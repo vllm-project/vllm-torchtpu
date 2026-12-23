@@ -170,8 +170,11 @@ def test_manifest_that_the_shell_scripts_cannot_express_is_rejected(repo):
     path = repo / _BENCH_REL / "evals" / f"{_PILOT}.yaml"
     original = path.read_text()
 
-    _edit(path, lambda d: d["checks"].pop(1))
-    with pytest.raises(ValueError, match="exactly one bench_serve check"):
+    second = repo / _BENCH_REL / "loads" / "bench_two.yaml"
+    load = yaml.safe_load((second.parent / "bench_serve.yaml").read_text())
+    second.write_text(yaml.safe_dump({**load, "id": "bench_two"}))
+    _edit(path, lambda d: d["checks"].append({**d["checks"][1], "load": "bench_two"}))
+    with pytest.raises(ValueError, match="run one bench_serve check, got 2"):
         validate_evals.render_engine(_PILOT, repo_root=repo)
 
     path.write_text(original)

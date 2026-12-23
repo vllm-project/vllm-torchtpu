@@ -117,11 +117,21 @@ def _workload_settings(
     manifest: EvalManifest, checks: Sequence[tuple[EvalCheckSpec, LoadSpec]]
 ) -> dict[str, str]:
     bench = [(check, load) for check, load in checks if load.runner == "bench_serve"]
-    if len(bench) != 1:
+    if len(bench) > 1:
         raise ValueError(
-            f"{manifest.path}: a YAML engine needs exactly one bench_serve check "
-            f"(use `gate: off` for an accuracy-only evaluation), got {len(bench)}"
+            f"{manifest.path}: the shell scripts run one bench_serve check, "
+            f"got {len(bench)}"
         )
+    tolerance = str(_accuracy_tolerance(manifest, checks))
+    if not bench:
+        # An accuracy-only evaluation sends no benchmark traffic. The scripts
+        # still require a range ratio, which nothing then reads.
+        return {
+            "ISL_OSL_CONFIGS": "",
+            "CONCURRENCY_OPTIONS": "",
+            "RANDOM_RANGE_RATIO": "0",
+            "EVAL_TOLERANCE": tolerance,
+        }
     check, load = bench[0]
     params = load.params
     missing = sorted({"isl_osl", "concurrency", "random_range_ratio"} - set(params))
@@ -131,7 +141,7 @@ def _workload_settings(
         "ISL_OSL_CONFIGS": " ".join(params["isl_osl"]),
         "CONCURRENCY_OPTIONS": " ".join(str(c) for c in params["concurrency"]),
         "RANDOM_RANGE_RATIO": str(params["random_range_ratio"]),
-        "EVAL_TOLERANCE": str(_accuracy_tolerance(manifest, checks)),
+        "EVAL_TOLERANCE": tolerance,
     }
     if "num_prompts" in params:
         settings["NUM_PROMPTS"] = str(params["num_prompts"])
