@@ -233,6 +233,20 @@ def test_index_query_matches_the_reference():
     np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(want[1]))
 
 
+def test_index_query_takes_the_given_products():
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_prefill
+
+    q_c, x, wq_t, wv_t = _query_inputs()
+    products = tuple(
+        jnp.dot(a, b, preferred_element_type=jnp.float32)
+        for a, b in ((q_c, wq_t), (x, wv_t))
+    )
+    got = dsa_prefill.index_query(None, None, None, None, products=products)
+    want = dsa_prefill.index_query(q_c, wq_t, x, wv_t)
+    np.testing.assert_array_equal(np.asarray(got[0]), np.asarray(want[0]))
+    np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(want[1]))
+
+
 # The masked-flash fixture: two sequences in a 512-row window (rows 456+ pad),
 # each continuing a cached prefix in a 1024-row arena.
 TOKENS, ARENA, HEADS, COUNT = 512, 1024, 3, 2

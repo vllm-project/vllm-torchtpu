@@ -97,17 +97,21 @@ def commit_index_pages(index, key_bytes, exponents, table, page_tokens: int, own
     return index
 
 
-def index_query(q_c, wq_t, x, wv_t):
+def index_query(q_c, wq_t, x, wv_t, products=None):
     """``(q f32 [R, 32, 128], w f32 [R, 32])``: rows ``q_c`` (the normalized
     query latent, ``[R, 1536]``) through the index heads ``wq_t`` (``[1536,
     32 * 128]``) as FP8 values with each head's power-of-two scale, and the
     head weights of rows ``x`` (the MLA layer's normalized input) through
     ``wv_t`` (``[hidden, 32]``) rounded to BF16, times ``32^-0.5`` rounded to
-    BF16, with the head's scale and ``128^-0.5`` folded in."""
-    q = jax.lax.dot_general(q_c, wq_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    BF16, with the head's scale and ``128^-0.5`` folded in. ``products``:
+    ``(query, weights)``, the two F32 products, if computed elsewhere (then
+    the four operands are unused)."""
+    if products is None:
+        products = (jax.lax.dot_general(q_c, wq_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32),
+                    jax.lax.dot_general(x, wv_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))
+    q, v = products
     q = q.astype(jnp.bfloat16).astype(jnp.float32).reshape(-1, INDEX_HEADS, INDEX_DIM)
     q, scale = dsa_cache.quantize_index_queries(q)
-    v = jax.lax.dot_general(x, wv_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
     v = (v.astype(jnp.bfloat16).astype(jnp.float32) * INDEX_HEADS**-0.5).astype(jnp.bfloat16)
     return q, v.astype(jnp.float32) * scale * INDEX_DIM**-0.5
 

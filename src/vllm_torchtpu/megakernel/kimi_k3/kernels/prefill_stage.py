@@ -645,7 +645,7 @@ MLA_LAYER_TRANSPOSED = {"m_kb_t": "m_kb"}
 
 
 def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, segment_desc, length, positions,
-                   *, segments, seq_len, capacity, ranks, stripe, debug=False, own_rows=False):
+                   *, segments, seq_len, capacity, ranks, stripe, debug=False, own_rows=False, index_products=None):
     """Kimi-K3.1's selection for the stage MLA layer's flash kernel
     (``mla_flash_prefill_packed``'s ``select`` and ``dense``): this rank's
     rows (window ``positions``) score the ``[arena | window]`` candidates,
@@ -660,7 +660,7 @@ def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, seg
     ``own_rows`` the words stay this rank's rows' (``[R, W]``, no exchange)
     and a dense window writes every candidate's
     (``mla_sparse_prefill.valid_words``), the words the attention reads.
-    ``debug``
+    ``index_products``: ``dsa_prefill.index_query``'s ``products``. ``debug``
     also returns the rows' ``q`` and ``w``, every candidate key (``keys``,
     ``[C + T, 128]``) and their ``scores`` (``[R, C + T]``,
     ``dsa_prefill.candidate_scores``, whatever the branch)."""
@@ -668,7 +668,7 @@ def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, seg
     desc = segment_desc[:5 * segments]
     cached = desc[4 * segments:]
     dense = jnp.all(cached + desc[segments:2 * segments] <= topk)
-    q, weights = dsa_prefill.index_query(query_latent, w["dsa_wq"], x, w["dsa_wv"])
+    q, weights = dsa_prefill.index_query(query_latent, w["dsa_wq"], x, w["dsa_wv"], products=index_products)
 
     def arena_keys():
         page = index_pages.shape[1] - dsa_cache.SCALE_ROWS
@@ -978,12 +978,13 @@ def _mla_gated_output(x, w_gate, attended_t, w_o, slot, prefix, mine):
 
 
 # Windows whose stage group ops take the MLA layer's query, KV and index-key down-projections (with their norms'
-# row sums), the MoE router and the routed rows' norm sums in xla_forms' kernels at 1024 rows a rank: the forms
-# below are those of XLA's fusions of them on device (each fusion's compiled K windows and reduction order, read
-# from the device's own compile; libtpu 0.0.50, O1; recheck after a compiler upgrade).
+# row sums), its index query and head weight projections, the MoE router and the routed rows' norm sums in
+# xla_forms' kernels at 1024 rows a rank: the forms below are those of XLA's fusions of them on device (each
+# fusion's compiled K windows and reduction order, read from the device's own compile; libtpu 0.0.50, O1; recheck
+# after a compiler upgrade).
 STAGE_DOT_FORM_WINDOWS = frozenset({8192})  # every path of these windows, the debug and flash ones too
-# The families taken in those kernels (the others stay XLA's): any subset of these five names.
-STAGE_DOT_FORMS = ("q_a", "kv_a", "index_key", "router", "routed_sum")
+# The families taken in those kernels (the others stay XLA's): any subset of these names.
+STAGE_DOT_FORMS = ("q_a", "kv_a", "index_key", "router", "routed_sum", "index_query", "head_weight")
 Q_A_WINDOW = 1280  # K window of the query down-projection
 Q_A_SUM_WINDOW = 512  # its fused square sum's column window
 KV_A_WINDOW = 1536  # K window of the KV down-projection
@@ -994,24 +995,33 @@ ROUTER_SPLIT = 768  # K after which some of its tiles pop each window too (the 1
 ROUTER_SPLIT_ROW = 736  # the first 256 columns' rows from this one,
 ROUTER_SPLIT_COLUMN = 768  # and every row of the columns from this one
 ROUTED_SUM_WINDOW = 1280  # lane window of the routed rows' square sums (the MoE tail's norm)
+# The index query and head weight projections take their whole K in one window.
 
 
-def _dot_form_latents(x, families, slot, projections, *, eps, index_keys):
-    """``k.mla_latents(x, projections)`` and, with ``index_keys``, the index key projection's ``(F32
-    product, row sums of its BF16 values)`` (``dsa_prefill.index_keys``' ``projection``; None where XLA
-    takes it): the same values, the ``STAGE_DOT_FORMS`` products and sums in one ``xla_forms.dots`` call
-    from the stacked families and the layer's ``slot``."""
+def _dot_form_latents(x, families, slot, projections, *, eps, index_keys, head_weights):
+    """``k.mla_latents(x, projections)``, with ``index_keys`` the index key projection's ``(F32 product, row
+    sums of its BF16 values)`` (``dsa_prefill.index_keys``' ``projection``) and with ``head_weights`` the head
+    weight projection's F32 product (None where XLA takes them): the same values, the ``STAGE_DOT_FORMS``
+    products and sums in one ``xla_forms.dots`` call from the stacked families and the layer's ``slot``."""
     forms = {
         "q_a": ("m_qa", xla_forms.Product(Q_A_WINDOW, "squares", Q_A_SUM_WINDOW)),
         "kv_a": ("m_ka", xla_forms.Product(KV_A_WINDOW, split=KV_A_SPLIT,
                                            split_tiles=((0, xla_forms.COLUMNS, 0),))),
         "index_key": ("dsa_wk", xla_forms.Product(INDEX_KEY_WINDOW, "rounded", xla_forms.LANES)),
+        "head_weight": ("dsa_wv", xla_forms.Product(x.shape[1])),
     }
-    pinned = [f for f in forms if f in STAGE_DOT_FORMS and (f != "index_key" or index_keys)]
+    wanted = {"index_key": index_keys, "head_weight": head_weights}
+    pinned = [f for f in forms if f in STAGE_DOT_FORMS and wanted.get(f, True)]
+
+    def weight(family):
+        stacked = families[forms[family][0]][0]
+        pad = -stacked.shape[2] % xla_forms.LANES  # to the kernel's whole lane tiles: zero columns, products unread
+        return jnp.pad(stacked, ((0, 0), (0, 0), (0, pad))) if pad else stacked
+
     out = {}
     if pinned:
-        out = dict(zip(pinned, xla_forms.dots(x, [families[forms[f][0]][0] for f in pinned], slot[0],
-                                              [forms[f][1] for f in pinned]), strict=True))
+        out = dict(zip(pinned, xla_forms.dots(x, [weight(f) for f in pinned], slot[0], [forms[f][1] for f in pinned]),
+                       strict=True))
     if "q_a" in out:
         query, sums = out["q_a"]
         query_latent = (query * jax.lax.rsqrt(sums[:, None] / query.shape[1] + eps)
@@ -1022,7 +1032,22 @@ def _dot_form_latents(x, families, slot, projections, *, eps, index_keys):
         latent = k.mla_compressed_kv_latent(out["kv_a"][0].astype(jnp.bfloat16), projections, epsilon=eps)
     else:
         latent = k.mla_kv_latent(x, projections, epsilon=eps)
-    return query_latent, latent, out.get("index_key")
+    head_weights = out["head_weight"][0][:, :families["dsa_wv"][0].shape[2]] if "head_weight" in out else None
+    return query_latent, latent, out.get("index_key"), head_weights
+
+
+def _index_query_products(query_latent, x, w, families, slot, head_weights):
+    """``dsa_prefill.index_query``'s ``products``: the index query projection's in its dot form (XLA's
+    without ``"index_query"``) and the head weight projection's ``head_weights`` (XLA's if None); None if
+    XLA takes both."""
+    if "index_query" not in STAGE_DOT_FORMS and head_weights is None:
+        return None
+    if "index_query" in STAGE_DOT_FORMS:
+        wq = families["dsa_wq"][0]
+        ((query, _),) = xla_forms.dots(query_latent, [wq], slot[0], [xla_forms.Product(wq.shape[1])])
+    else:
+        query = k._dot(query_latent, w["dsa_wq"])
+    return query, k._dot(x, w["dsa_wv"]) if head_weights is None else head_weights
 
 
 def _stage_mla_output(attended, gate, w, prefix, length, rows, stripe, n, latent, keys, *extra, kernel=None):
@@ -1093,12 +1118,13 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
     dot_forms = n == 8 and seq_len in STAGE_DOT_FORM_WINDOWS
 
     def rows_attention(w, projections, x, query_latent, latent, real, window_keys, pool, group_ids,
-                       group_desc, arena_desc, arena_count, length, index_cache, gathered_index):
+                       group_desc, arena_desc, arena_count, length, index_cache, gathered_index, index_products):
         """``KernelConfig.mla_sparse_prefill`` "rows": this rank's rows at every head over their selected
         tokens, ``[rows, 96 * 128]``. Each of the ``arena_count`` arena groups (``arena_desc``: the group's
         sequences, the others without rows; ``group_ids``/``group_desc``: this rank's prefix pages of them)
         holds at most one prefix arena; with one group it is the window's own. ``gathered_index``: each group's
-        index pages when already gathered (``run``'s ``index_pages``), else empty."""
+        index pages when already gathered (``run``'s ``index_pages``), else empty. ``index_products``:
+        ``dsa_prefill.index_query``'s ``products``."""
         heads = projections.query_up_projection.shape[-1] // 256 // n
         first = jax.lax.axis_index("k3_sp") * heads
         up_t = w.get("m_kb_t")  # None: the kernels transpose key_value_up_projection
@@ -1152,7 +1178,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             select = _dsa_selection(
                 dsa, w, x, query_latent, keys, index_pages, order, seg,
                 length, positions, segments=segments, seq_len=seq_len, capacity=prefix_capacity, ranks=n,
-                stripe=stripe, debug=False, own_rows=True)
+                stripe=stripe, debug=False, own_rows=True, index_products=index_products)
             token = functools.partial(
                 mla_sparse_prefill.attend_rows, window_latent=jnp.where(real[0], latent, 0),
                 key_value_up=projections.key_value_up_projection, order=order,
@@ -1294,10 +1320,13 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
              for name, value in families.items()}
         projections = k.ProjectionWeights(*(w[name] for name in k._PROJECTION_NAMES))
         x = hidden[0]
-        key_projection = None
+        key_projection = index_products = None
         if dot_forms:
-            query_latent, latent, key_projection = _dot_form_latents(
-                x, families, slot, projections, eps=eps, index_keys=dsa is not None and not rope_probe)
+            query_latent, latent, key_projection, head_weights = _dot_form_latents(
+                x, families, slot, projections, eps=eps, index_keys=dsa is not None and not rope_probe,
+                head_weights=dsa is not None)
+            if dsa is not None:
+                index_products = _index_query_products(query_latent, x, w, families, slot, head_weights)
         else:
             query_latent, latent = k.mla_latents(x, projections, epsilon=eps)
         keys, window_keys = (), None
@@ -1327,7 +1356,8 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             (packed,) = jax.lax.optimization_barrier((packed,))
             latent = in_window(packed[:, 1536:])[:, :576]
             mine = rows_attention(w, projections, x, query_latent, latent, real, window_keys, pool,
-                                  group_ids, group_desc, arena_desc, arena_count, length, index_cache, gathered_index)
+                                  group_ids, group_desc, arena_desc, arena_count, length, index_cache, gathered_index,
+                                  index_products)
             return _stage_mla_output(mine, gate, w, prefix, length, rows, stripe, n, latent, keys, kernel=kernel)
         window = in_window(packed)
         latent = window[:, 1536:1536 + 576]
@@ -1360,7 +1390,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             select = _dsa_selection(
                 dsa, w, x, query_latent, window_keys, index_pages, order, segment_desc, length, positions,
                 segments=segments, seq_len=seq_len, capacity=prefix_capacity, ranks=n, stripe=stripe,
-                debug=debug)
+                debug=debug, index_products=index_products)
         checked = {name: select.pop(name) for name in ("q", "w", "keys", "scores") if name in select}
         desc5 = segment_desc[:5 * segments]
         sparse = dict(segments=segments, seq_len=seq_len, capacity=prefix_capacity)
