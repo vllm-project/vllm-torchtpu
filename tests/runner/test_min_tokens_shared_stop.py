@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -529,11 +530,63 @@ def test_masked_helper_fx_graph_has_no_scatter_or_reshape() -> None:
     assert torch.equal(target_out, ref_target)
 
 
-@pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize(
+    ("flag_enabled", "dp_size", "enable_ep", "expect_enabled", "expect_warning"),
+    [
+        pytest.param(True, 2, True, False, True, id="dp2-ep-disables-warns"),
+        pytest.param(True, 1, True, True, False, id="dp1-ep-keeps-enabled"),
+        pytest.param(True, 2, False, True, False, id="dp2-no-ep-keeps-enabled"),
+        pytest.param(False, 2, True, False, False, id="flag-off-no-warning"),
+    ],
+)
+def test_init_min_tokens_shared_stop_where_disables_under_dp_lockstep(
+    caplog: pytest.LogCaptureFixture,
+    flag_enabled: bool,
+    dp_size: int,
+    enable_ep: bool,
+    expect_enabled: bool,
+    expect_warning: bool,
+) -> None:
+    runner = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=dp_size,
+            enable_expert_parallel=enable_ep,
+        ),
+        _min_tokens_shared_stop_where=False,
+    )
+    runner._dp_lockstep_enabled = TPUModelRunner._dp_lockstep_enabled.__get__(runner)
+    vllm_config = SimpleNamespace(
+        additional_config={MIN_TOKENS_SHARED_STOP_WHERE_KEY: flag_enabled}
+    )
+    with caplog.at_level(logging.WARNING, logger=tpu_runner.logger.name):
+        TPUModelRunner._init_min_tokens_shared_stop_where(
+            runner,  # type: ignore[arg-type]
+            vllm_config,  # type: ignore[arg-type]
+        )
+
+    assert runner._min_tokens_shared_stop_where is expect_enabled
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    if expect_warning:
+        assert len(warnings) == 1
+        assert MIN_TOKENS_SHARED_STOP_WHERE_KEY in warnings[0]
+        assert "lockstep" in warnings[0].lower()
+    else:
+        assert warnings == []
+
+
+@pytest.mark.parametrize(
+    ("enabled", "dp_lockstep"),
+    [
+        pytest.param(False, False, id="off"),
+        pytest.param(True, False, id="on"),
+        pytest.param(True, True, id="on-dp-lockstep"),
+    ],
+)
 @pytest.mark.parametrize("rejection_sample_method", ["strict", "synthetic"])
 def test_precompile_warms_shared_stop_masked_helper(
     monkeypatch: pytest.MonkeyPatch,
     enabled: bool,
+    dp_lockstep: bool,
     rejection_sample_method: str,
 ) -> None:
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
@@ -557,11 +610,12 @@ def test_precompile_warms_shared_stop_masked_helper(
     runner = SimpleNamespace(
         _is_async_drafter=True,
         _min_tokens_shared_stop_where=enabled,
+        _dp_lockstep_enabled=lambda: dp_lockstep,
         speculative_config=spec_config,
         rejection_sampler=_SamplerSpy(),
-        num_tokens_paddings=[8],
-        num_reqs_paddings=[2],
-        max_num_reqs=2,
+        num_tokens_paddings=[8, 16],
+        num_reqs_paddings=[4],
+        max_num_reqs=4,
         vocab_size=16,
         _greedy_head_owner=None,
         _hidden_states_dtype=torch.float32,
@@ -579,29 +633,22 @@ def test_precompile_warms_shared_stop_masked_helper(
     runner._spec_verify_warm_pairs = functools.partial(
         TPUModelRunner._spec_verify_warm_pairs, runner
     )
-    calls: list[str] = []
+    expected_pairs = runner._spec_verify_warm_pairs()
+    assert expected_pairs == [(8, 4), (16, 4)]
+
     masked_calls: list[tuple[torch.Tensor, torch.Tensor]] = []
-
-    def spy_method(name: str):
-        orig = getattr(TPUModelRunner, name)
-
-        def _wrapped(self_arg, *args, **kwargs):
-            calls.append(name)
-            return orig(self_arg, *args, **kwargs)
-
-        return functools.partial(_wrapped, runner)
-
     orig_masked = min_tokens.spec_bonus_and_target_argmax_masked
 
     def spy_masked(*args, **kwargs):
-        calls.append("spec_bonus_and_target_argmax_masked")
         masked_calls.append((args[3], args[4]))
         return orig_masked(*args, **kwargs)
 
     monkeypatch.setattr(min_tokens, "spec_bonus_and_target_argmax_masked", spy_masked)
-    runner.spec_bonus_and_target_logits = spy_method("spec_bonus_and_target_logits")
-    runner.spec_gather_bonus_and_target_logits = spy_method(
-        "spec_gather_bonus_and_target_logits"
+    runner.spec_bonus_and_target_logits = (
+        TPUModelRunner.spec_bonus_and_target_logits.__get__(runner)
+    )
+    runner.spec_gather_bonus_and_target_logits = (
+        TPUModelRunner.spec_gather_bonus_and_target_logits.__get__(runner)
     )
 
     with torch.compiler.set_stance("force_eager"):
@@ -609,10 +656,14 @@ def test_precompile_warms_shared_stop_masked_helper(
 
     argmax_calls = [kw for kw in rs_calls if kw.get("target_argmax") is not None]
     assert len(argmax_calls) == len(masked_calls)
-    if enabled:
-        assert len(masked_calls) >= 1
+    if enabled and not dp_lockstep:
+        assert len(masked_calls) == len(expected_pairs) == 2
+        assert sorted(active_rows.shape[0] for active_rows, _ in masked_calls) == [
+            8,
+            16,
+        ]
         for active_rows, shared_stop_ids in masked_calls:
-            assert active_rows.dtype == torch.bool and active_rows.shape == (8,)
+            assert active_rows.dtype == torch.bool and active_rows.ndim == 1
             assert shared_stop_ids.dtype == torch.int32
             assert shared_stop_ids.shape == (8,)
         for kw in argmax_calls:

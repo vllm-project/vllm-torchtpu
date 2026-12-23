@@ -1436,12 +1436,24 @@ class TPUModelRunner(GPUModelRunner):
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
         # Opt-in shared-stop-set min_tokens mask fused into greedy spec verify.
-        self._min_tokens_shared_stop_where: bool = additional_config_bool(
-            vllm_config, MIN_TOKENS_SHARED_STOP_WHERE_KEY
-        )
+        self._min_tokens_shared_stop_where: bool = False
+        self._init_min_tokens_shared_stop_where(vllm_config)
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
+
+    def _init_min_tokens_shared_stop_where(self, vllm_config: VllmConfig) -> None:
+        enabled = additional_config_bool(vllm_config, MIN_TOKENS_SHARED_STOP_WHERE_KEY)
+        if enabled and self._dp_lockstep_enabled():
+            logger.warning(
+                "Disabling additional_config[%r]: incompatible with "
+                "EP-DP lockstep (data_parallel_size > 1 with "
+                "enable_expert_parallel); falling back to scatter "
+                "min_tokens masking.",
+                MIN_TOKENS_SHARED_STOP_WHERE_KEY,
+            )
+            enabled = False
+        self._min_tokens_shared_stop_where = enabled
 
     def _init_token_buckets_and_host_buffers(self, vllm_config: VllmConfig) -> None:
         """Resolves per-rank and global token buckets and pre-sizes CPU staging
@@ -5957,12 +5969,10 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         """Masks the stop tokens of the rows still below min_tokens; `rows` as
         in `min_tokens.build_stop_table`. Returns `logits` when none is."""
-        if not rows:
-            return logits
-        table = min_tokens_mask.build_stop_table(min_toks, rows, logits.shape[0])
-        if table is None:
-            return logits
-        return min_tokens_mask.apply_stop_table(self, logits, *table)
+        masked, _ = min_tokens_mask.prepare_verify_stop_mask(
+            self, logits, rows, min_toks, use_shared_where=False
+        )
+        return masked
 
     def _sample_chunk_logits(
         self,
@@ -8950,7 +8960,10 @@ class TPUModelRunner(GPUModelRunner):
                     ),
                 )
                 synchronize_tensors(out)
-                if self._min_tokens_shared_stop_where:
+                if (
+                    self._min_tokens_shared_stop_where
+                    and not self._dp_lockstep_enabled()
+                ):
                     synchronize_tensors(
                         min_tokens_mask.warmup_shared_stop_argmax_masked(
                             self,
