@@ -30,6 +30,9 @@
 #   API_TIMING      1: P and D API servers log per-request timing       0
 #   D_STREAM_INTERVAL tokens per D stream chunk (first and last are sent  16
 #                   at once); every chunk costs the proxy a relay
+#   D_TRACE_AT      seconds into an AgentX level at which D traces 20   ""
+#                   live steps on every rank (dp16; in D's profile/;
+#                   serving stalls ~1 min, so not for a scored run)
 #   CDK, TAGS       cdk command and job tags                          cdk, workbench
 # Only committed code runs (git archive HEAD): commit a change before measuring it.
 set -euo pipefail
@@ -101,7 +104,7 @@ done_glob=$(outbox "$P_JOB" "$name-p")/done
 # A reused workbench keeps an earlier run's outbox under the same task names: its rc, done and
 # d_addr would end this run before it starts.
 for j in "$P_JOB" "$D_JOB" "${peers[@]}"; do gcloud storage rm -r -q "$(outbox "$j" "$name-*")" 2>/dev/null || true; done
-d_cmd="API_SERVERS=${D_API_SERVERS:-16} API_TIMING=${API_TIMING:-0} STREAM_INTERVAL=${D_STREAM_INTERVAL:-16} P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
+d_cmd="D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${D_API_SERVERS:-16} API_TIMING=${API_TIMING:-0} STREAM_INTERVAL=${D_STREAM_INTERVAL:-16} P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
 d_inbox=$(inbox "$D_JOB"); submit "$d_inbox" "$name-d" "$d_cmd"
 peer_globs= peer_inbox=()
 peer_cmd="API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} PHASES=serve P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/p_task.sh"
@@ -110,7 +113,7 @@ for i in "${!peers[@]}"; do
   peer_globs+="$(outbox "${peers[$i]}" "$name-p$i")/p_addr "
 done
 PP=$(ready "$P_JOB")
-submit "$PP/inbox" "$name-p" "API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
+submit "$PP/inbox" "$name-p" "D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
 P_SERVE=$(( 1 - CLIENT_POD )) D_LATE=${D_LATE:-1} D_AFFINITY=${D_AFFINITY:-1} BACKEND_KEEPALIVE=${BACKEND_KEEPALIVE:-0} SYS_USERS=$SYS_USERS SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=$(( 4 * K_P + D_CHIPS )) P_PEER_GLOBS='$peer_globs' \
 D_ADDR_GLOB='$(outbox "$D_JOB" "$name-d")/pd/d_addr' bash scripts/dsv41_bench/probes/p_task.sh"
 log "queued; P startup ~6 min, D ~35 min (v7x-16 cold: ~50), then $PHASES"

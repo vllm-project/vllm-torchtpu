@@ -136,8 +136,9 @@ proxy_up() {  # proxy_up <phase> <D slots per rank> <D max tokens, 0 = off> <sal
   log "proxy for $1 did not start"; exit 5
 }
 agentx() {  # agentx <phase> <users>: InferenceX AgentX replay through the proxy, P's /metrics
+  local rpc="http://$P1:8100"; [[ -n ${D_TRACE_AT:-} ]] && rpc="http://$D_IP:$D_PORT"
   DSV41_SERVER_URL=http://127.0.0.1:8000 AGENTX_METRICS_URL="http://$P1:8100" \
-    AGENTX_RPC_URL="http://$P1:8100" AGENTX_TRACE_AT=${TRACE_AT:-} \
+    AGENTX_RPC_URL="$rpc" AGENTX_TRACE_AT="${D_TRACE_AT:-${TRACE_AT:-}}" \
     DSV41_AGENTX_CONC="$2" DSV41_AGENTX_SECONDS="${AGENTX_SECONDS:-3600}" AGENTX_CHIPS="${SYS_CHIPS:-12}" \
     AGENTX_OUT="$OUT/$1" \
     bash "$B/agentx/agentx_sweep.sh" > "$OUT/$1.log" 2>&1
