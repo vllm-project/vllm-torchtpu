@@ -110,17 +110,27 @@ class SlruTracker:
         self._probation: OrderedDict[Any, None] = OrderedDict()
         # Ordered oldest real access -> newest real access (size <= protected_cap).
         self._protected: OrderedDict[Any, None] = OrderedDict()
+        # Probation keys that were previously promoted into protected and later
+        # demoted by protected-segment capacity pressure (proven multi-turn reuse).
+        self._demoted: set[Any] = set()
 
         self.promotes = 0
         self.demotes = 0
         self.rescues = 0
         self.pruned = 0
 
+    @property
+    def tracked_count(self) -> int:
+        return len(self._lru)
+
     def contains(self, key: Any) -> bool:
         return key in self._lru
 
     def is_protected(self, key: Any) -> bool:
         return key in self._protected
+
+    def is_demoted(self, key: Any) -> bool:
+        return key in self._demoted
 
     def _trim_overflow(self) -> None:
         """Bound shadow size when the store lacks an eviction callback."""
@@ -129,6 +139,7 @@ class SlruTracker:
             oldest, _ = self._lru.popitem(last=False)
             self._probation.pop(oldest, None)
             self._protected.pop(oldest, None)
+            self._demoted.discard(oldest)
             self.pruned += 1
 
     def record_insert(self, key: Any) -> None:
@@ -163,6 +174,7 @@ class SlruTracker:
             return False
         if self.protected_cap > 0:
             self._probation.pop(key, None)
+            self._demoted.discard(key)
             self._protected[key] = None
             self._protected.move_to_end(key)
             self.promotes += 1
@@ -171,6 +183,7 @@ class SlruTracker:
                 # Keep demoted entry in place inside self._lru so its physical
                 # position continues drifting toward the eviction tail.
                 self._probation[demoted] = None
+                self._demoted.add(demoted)
                 self.demotes += 1
             self._lru[key] = None
             self._lru.move_to_end(key)
@@ -200,6 +213,7 @@ class SlruTracker:
         if self.protected_cap <= 0:
             return False
         self._probation.pop(key, None)
+        self._demoted.discard(key)
         self._protected[key] = None
         self._protected.move_to_end(key)
         self.promotes += 1
@@ -208,7 +222,26 @@ class SlruTracker:
             # Keep demoted entry in place inside self._lru so its physical
             # position continues drifting toward the eviction tail.
             self._probation[demoted] = None
+            self._demoted.add(demoted)
             self.demotes += 1
+        return True
+
+    def demote_to_probation(self, key: Any, *, mark_demoted: bool = False) -> bool:
+        """Demote a protected key back to probation without moving ``_lru``.
+
+        Used by lazy-exclusive restore so an HBM-resident duplicate is no longer
+        rescued ahead of unique DRAM entries; ``mark_demoted=False`` keeps it
+        out of peer-spill demoted sets because HBM already holds its copy.
+        """
+        if key not in self._protected:
+            return False
+        self._protected.pop(key, None)
+        self._probation[key] = None
+        if mark_demoted:
+            self._demoted.add(key)
+        else:
+            self._demoted.discard(key)
+        self.demotes += 1
         return True
 
     def record_lru_refresh(self, key: Any) -> None:
@@ -220,6 +253,7 @@ class SlruTracker:
         """Remove a key reported evicted by ``KVCacheStore``."""
         self._protected.pop(key, None)
         self._probation.pop(key, None)
+        self._demoted.discard(key)
         self._lru.pop(key, None)
 
     def mark_missing(self, key: Any) -> None:
@@ -274,6 +308,36 @@ class SlruTracker:
             else:
                 victims_seen += 1
         return rescue
+
+    def tail_spill_candidates(
+        self,
+        max_count: int,
+        *,
+        exclude: Iterable[Any] = (),
+        demoted_only: bool = False,
+    ) -> list[Any]:
+        """Return up to ``max_count`` oldest non-protected probation keys in
+        physical C++ LRU order for remote spillover before local eviction.
+
+        When ``demoted_only=True``, restricts candidates to keys previously
+        promoted into ``protected`` and later demoted by capacity pressure,
+        avoiding polluting peer DRAM with one-shot cold probation blocks.
+        """
+        if max_count <= 0 or not self._probation:
+            return []
+        if demoted_only and not self._demoted:
+            return []
+        excluded = exclude if isinstance(exclude, (set, frozenset)) else set(exclude)
+        out: list[Any] = []
+        for key in self._lru:
+            if key in excluded or key in self._protected:
+                continue
+            if demoted_only and key not in self._demoted:
+                continue
+            out.append(key)
+            if len(out) >= max_count:
+                break
+        return out
 
     def stats(self) -> SlruStats:
         return SlruStats(

@@ -812,9 +812,8 @@ class DraftHbmSlotDirectory:
                 self._req_pinned_blocks.pop(req_id, None)
         if release_fresh_outside_window and dropped:
             for old_bid in dropped:
-                if (
-                    old_bid in self._step_allocated_blocks
-                    and not self.is_pinned(old_bid)
+                if old_bid in self._step_allocated_blocks and not self.is_pinned(
+                    old_bid
                 ):
                     slot_id = self._block_to_slot.pop(old_bid, None)
                     self._step_allocated_blocks.discard(old_bid)
@@ -1076,11 +1075,7 @@ class DraftSwaPrefixGuard:
     ) -> int:
         """Largest safe prefix token count ``<= matched_tokens`` with valid draft KV
         for every matched block overlapping ``[first_swa(num_tokens), ...)``."""
-        if (
-            matched_tokens <= 0
-            or not group_blocks
-            or not self.has_potential_missing()
-        ):
+        if matched_tokens <= 0 or not group_blocks or not self.has_potential_missing():
             return matched_tokens
         if num_tokens <= 0:
             return matched_tokens
@@ -1344,15 +1339,15 @@ def attach_draft_swa_prefix_guard(
                     needed_slots += 1
             if is_async_load:
                 eff_tokens = guard.effective_request_tokens(request)
-                max_tail = draft_swa_max_tail_blocks(
-                    guard.sliding_window, logical_b
-                )
+                max_tail = draft_swa_max_tail_blocks(guard.sliding_window, logical_b)
                 final_blocks = (eff_tokens + 1 + 16 + logical_b - 1) // logical_b
                 post_load_blocks = max(
                     0, final_blocks - max(window_start, total_blocks_after)
                 )
                 extra_reserve = min(max_tail + 1, max(1, post_load_blocks))
-            if (needed_slots > 0 or extra_reserve > 0) and not hbm_slot_dir.can_satisfy_alloc(
+            if (
+                needed_slots > 0 or extra_reserve > 0
+            ) and not hbm_slot_dir.can_satisfy_alloc(
                 request.request_id,
                 prev_group,
                 adopted_group_blocks=adopted_group,
@@ -1554,6 +1549,18 @@ class DraftSwaSidecarDirectory:
 
     def has_ready(self, key: OffloadKey) -> bool:
         return key in self._ready_slots
+
+    def touch_existing_keys(self, keys: Sequence[OffloadKey]) -> int:
+        """Refresh already-ready sidecar keys to MRU tail-first without
+        allocating or pinning so arriving requests keep their SWA tail alive."""
+        if not keys or not self._ready_slots:
+            return 0
+        touched = 0
+        for key in reversed(keys):
+            if key in self._ready_slots:
+                self._ready_slots.move_to_end(key)
+                touched += 1
+        return touched
 
     def cap_host_hit_chunks(
         self,

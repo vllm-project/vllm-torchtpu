@@ -680,12 +680,14 @@ class RaidenOffloadingManager(OffloadingManager):
     _key_events: dict | None = None
     _key_refreshed: dict | None = None
     _key_stored_at: dict | None = None
-    # Exclusive host-tier restore mode ("off", "demote", or "evict").
+    # Exclusive host-tier restore mode ("off", "demote", "evict", or "lazy_evict").
     # Class defaults cover partial instances built without __init__ in tests.
     _exclusive_mode: str = "off"
     _pending_exclusive: (
         dict[str, list[tuple[int, list[OffloadKey], list[bytes]]]] | None
     ) = None
+    _lazy_evict_pool: collections.OrderedDict[OffloadKey, float] | None = None
+    _lazy_evict_grace_s: float = 0.0
     _erased_keys: collections.OrderedDict[OffloadKey, float] | None = None
     _erased_block_hashes: set[bytes] | None = None
     _erased_overflow: bool = False
@@ -695,6 +697,29 @@ class RaidenOffloadingManager(OffloadingManager):
     _ERASED_BLOCK_HASHES_CAP: int = 1 << 16
     # Scan-resistant host-tier SLRU shadow tracker (None when off).
     _slru: SlruTracker | None = None
+    # Tail-first post-store LRU ordering (keeps prefix head #0 newest MRU while
+    # preserving ascending DMA coalescing during save()).
+    _tail_first_store_order: bool = False
+    # Elastic SaveRemote victim spillover to peer DRAM (default off).
+    _spill_to_peer: bool = False
+    _spill_high_watermark: float = 0.90
+    _spill_batch_size: int = 16
+    _spill_max_inflight: int = 128
+    _spill_demoted_only: bool = True
+    _spill_max_keys_per_s: float = 0.0
+    _spill_peer_raiden_id: Any = None
+    _spill_inflight_hashes: dict[bytes, OffloadKey] | None = None
+    _spill_inflight_keys: dict[OffloadKey, set[bytes]] | None = None
+    _spill_failed_keys: set[OffloadKey] | None = None
+    _spill_backoff_until: float = 0.0
+    _spill_tokens: float = 0.0
+    _spill_tokens_ts: float = 0.0
+    _spill_save_supported: bool = True
+    # Positive-only short-TTL cache for global-registry REMOTE slices.
+    _remote_lookup_ttl_s: float = 0.0
+    _remote_ttl_cache: collections.OrderedDict[bytes, tuple[float, Any]] | None = None
+    _REMOTE_TTL_CACHE_CAP: int = 65536
+    _lookup_match_mode_subset: Any = None
 
     def __init__(
         self,
@@ -728,6 +753,18 @@ class RaidenOffloadingManager(OffloadingManager):
         # Optional scan-resistant eviction policy layered over stock KVCacheStore
         # LRU (None: off; float in (0, 1): two-segment SLRU via offload/slru.py).
         slru_probation_frac: float | None = None,
+        # Re-order freshly saved multi-key batches tail-first (head #0 MRU)
+        # after DMA completion without breaking ascending DMA coalescing.
+        tail_first_store_order: bool = False,
+        # Elastic SaveRemote victim spillover from local host DRAM to peer DRAM.
+        spill_to_peer: bool = False,
+        spill_high_watermark: float = 0.90,
+        spill_batch_size: int = 16,
+        spill_max_inflight: int = 128,
+        spill_demoted_only: bool = True,
+        spill_max_keys_per_s: float = 0.0,
+        # Positive-only TTL cache (ms) for global-registry REMOTE slices (0: off).
+        remote_lookup_ttl_ms: float = 0.0,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
         store_types: Any = None,
@@ -837,6 +874,55 @@ class RaidenOffloadingManager(OffloadingManager):
         self._block_status = store_types.BlockStatus
         self._block_id_cls = store_types.RaidenBlockId
         self._raiden_id = self._store.raiden_id
+        lookup_match_mode = store_types.__dict__.get("LookupMatchMode")
+        self._lookup_match_mode_subset = (
+            lookup_match_mode.SUBSET if lookup_match_mode is not None else None
+        )
+        self._tail_first_store_order = bool(tail_first_store_order)
+        if not (0.0 < float(spill_high_watermark) <= 1.0):
+            raise ValueError(
+                f"spill_high_watermark must be in (0, 1], got {spill_high_watermark!r}"
+            )
+        if int(spill_batch_size) <= 0:
+            raise ValueError(
+                f"spill_batch_size must be positive, got {spill_batch_size!r}"
+            )
+        if int(spill_max_inflight) <= 0:
+            raise ValueError(
+                f"spill_max_inflight must be positive, got {spill_max_inflight!r}"
+            )
+        if float(spill_max_keys_per_s) < 0.0 or not math.isfinite(
+            float(spill_max_keys_per_s)
+        ):
+            raise ValueError(
+                f"spill_max_keys_per_s must be finite >= 0, got {spill_max_keys_per_s!r}"
+            )
+        if float(remote_lookup_ttl_ms) < 0.0 or not math.isfinite(
+            float(remote_lookup_ttl_ms)
+        ):
+            raise ValueError(
+                f"remote_lookup_ttl_ms must be finite >= 0, got {remote_lookup_ttl_ms!r}"
+            )
+        self._spill_to_peer = bool(spill_to_peer) and self._enable_global
+        self._spill_high_watermark = float(spill_high_watermark)
+        self._spill_batch_size = int(spill_batch_size)
+        self._spill_max_inflight = int(spill_max_inflight)
+        self._spill_demoted_only = bool(spill_demoted_only)
+        self._spill_max_keys_per_s = float(spill_max_keys_per_s)
+        self._spill_peer_raiden_id = None
+        self._spill_inflight_hashes = {}
+        self._spill_inflight_keys = {}
+        self._spill_failed_keys = set()
+        self._spill_backoff_until = 0.0
+        self._spill_tokens = float(self._spill_batch_size)
+        self._spill_tokens_ts = time.monotonic()
+        self._spill_save_supported = True
+        self._remote_lookup_ttl_s = float(remote_lookup_ttl_ms) / 1000.0
+        self._remote_ttl_cache = (
+            collections.OrderedDict()
+            if self._remote_lookup_ttl_s > 0.0 and self._allow_remote_reads
+            else None
+        )
 
         # Eviction tracking and callback registration with host LRU cache.
         self._eviction_lock = threading.Lock()
@@ -921,10 +1007,11 @@ class RaidenOffloadingManager(OffloadingManager):
         if slru_probation_frac is not None:
             from vllm_torchtpu.offload.slru import SlruTracker
 
-            self._slru = SlruTracker(
+            slru = SlruTracker(
                 offload_logical_blocks_capacity,
                 slru_probation_frac,
             )
+            self._slru = slru
             if not self._supports_eviction_callback:
                 logger.warning(
                     "TPURaidenOffloadingConnector: SLRU enabled without "
@@ -936,7 +1023,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 "(capacity=%d, protected_cap=%d, probation_frac=%.2f)",
                 raiden_job_name,
                 offload_logical_blocks_capacity,
-                self._slru.protected_cap,
+                slru.protected_cap,
                 slru_probation_frac,
             )
 
@@ -1056,28 +1143,35 @@ class RaidenOffloadingManager(OffloadingManager):
             return None
         return to_save
 
-    # -- exclusive restore (demote / evict on scheduled load) -------------
+    # -- exclusive restore (demote / evict / lazy_evict on scheduled load) -
 
     @property
     def exclusive_mode(self) -> str:
-        """Active load-side exclusive mode: 'off', 'demote', or 'evict'."""
+        """Active load-side exclusive mode: 'off', 'demote', 'evict', or 'lazy_evict'."""
         return self._exclusive_mode
 
-    def enable_exclusive_restore(self, mode: str) -> str:
+    def enable_exclusive_restore(
+        self, mode: str, *, lazy_evict_grace_s: float = 0.0
+    ) -> str:
         """Enable load-side exclusive restore using KVCacheStore.demote or
         KVCacheStore.evict.
 
-        ``mode`` must be ``"auto"``, ``"demote"``, or ``"evict"``. Explicit
-        ``"demote"`` / ``"evict"`` fails fast if the Raiden build lacks that
-        method; ``"auto"`` prefers ``demote`` (soft exclusive: keeps entries
-        at the LRU eviction end until displaced, avoiding D2H re-stores when
-        DRAM has headroom and eliminating sibling miss windows), falls back
-        to ``evict``, and otherwise logs a warning and returns ``"off"``.
+        ``mode`` must be ``"auto"``, ``"demote"``, ``"evict"``, or
+        ``"lazy_evict"``. Explicit modes fail fast if the Raiden build lacks
+        that method; ``"lazy_evict"`` marks loaded keys as evictable duplicates
+        without immediately calling ``evict()``, allowing 0-DMA rescue if HBM
+        evicts them before DRAM needs space and JIT-evicting oldest eligible
+        entries (older than ``lazy_evict_grace_s``) right before ``insert()``.
         """
-        if mode not in ("auto", "demote", "evict"):
+        if mode not in ("auto", "demote", "evict", "lazy_evict"):
             raise ValueError(
-                f"exclusive_restore mode must be 'auto', 'demote', or 'evict', "
-                f"got {mode!r}"
+                "exclusive_restore mode must be 'auto', 'demote', 'evict', or "
+                f"'lazy_evict', got {mode!r}"
+            )
+        grace_s = float(lazy_evict_grace_s)
+        if not math.isfinite(grace_s) or grace_s < 0.0:
+            raise ValueError(
+                f"lazy_evict_grace_s must be finite >= 0, got {lazy_evict_grace_s!r}"
             )
         has_demote = isinstance(self._store, _DemotableStore)
         has_evict = isinstance(self._store, _EvictableStore)
@@ -1088,13 +1182,13 @@ class RaidenOffloadingManager(OffloadingManager):
                     "requires a Raiden build with KVCacheStore.demote()"
                 )
             resolved = "demote"
-        elif mode == "evict":
+        elif mode in ("evict", "lazy_evict"):
             if not has_evict:
                 raise ValueError(
-                    "TPURaidenOffloadingConnector: exclusive_restore='evict' "
+                    f"TPURaidenOffloadingConnector: exclusive_restore={mode!r} "
                     "requires a Raiden build with KVCacheStore.evict()"
                 )
-            resolved = "evict"
+            resolved = mode
         elif has_demote:
             resolved = "demote"
         elif has_evict:
@@ -1111,17 +1205,25 @@ class RaidenOffloadingManager(OffloadingManager):
         self._exclusive_mode = resolved
         self._pending_exclusive = {}
         # Promote resident entries back to MRU when HBM evicts them so a
-        # demoted entry still sitting at the LRU end is rescued with 0 DMA.
+        # demoted/lazy-evict entry still sitting in DRAM is rescued with 0 DMA.
         self._lru_refresh_on_store = True
-        if resolved == "evict":
+        if resolved in ("evict", "lazy_evict"):
             self._erased_keys = collections.OrderedDict()
             self._erased_block_hashes = set()
             self._erased_overflow = False
+        if resolved == "lazy_evict":
+            self._lazy_evict_pool = collections.OrderedDict()
+            self._lazy_evict_grace_s = grace_s
+        else:
+            self._lazy_evict_pool = None
+            self._lazy_evict_grace_s = 0.0
+        method = "evict" if resolved == "lazy_evict" else resolved
         logger.info(
             "TPURaidenOffloadingConnector: exclusive restore enabled "
-            "(mode=%s, method=KVCacheStore.%s; deferred until scheduled)",
+            "(mode=%s, method=KVCacheStore.%s, grace_s=%.1f; deferred until scheduled)",
             resolved,
-            resolved,
+            method,
+            self._lazy_evict_grace_s,
         )
         return resolved
 
@@ -1221,8 +1323,33 @@ class RaidenOffloadingManager(OffloadingManager):
                 self._trace(keys, "demoted")
             return
 
+        if mode == "lazy_evict":
+            now = time.monotonic()
+            slru = self._slru
+            with self._eviction_lock:
+                pool = self._lazy_evict_pool
+                if pool is None:
+                    pool = self._lazy_evict_pool = collections.OrderedDict()
+                # Insert in reverse prefix order so tails sit at the front of
+                # `_lazy_evict_pool` and are JIT-evicted before prefix heads.
+                for key in reversed(keys):
+                    pool[key] = now
+                    pool.move_to_end(key)
+                    if slru is not None:
+                        slru.demote_to_probation(key, mark_demoted=False)
+            if self._stats is not None:
+                self._stats["exclusive_lazy_marked"] += len(keys)
+            return
+
         if mode != "evict":
             return
+        self._evict_exclusive_keys(keys, sub_hashes)
+
+    def _evict_exclusive_keys(
+        self, keys: list[OffloadKey], sub_hashes: list[bytes]
+    ) -> int:
+        if not sub_hashes:
+            return 0
         # Not under _eviction_lock: KVCacheStore.evict invokes _on_eviction
         # synchronously before returning, and _on_eviction acquires that lock.
         self._excl_evicting = frozenset(sub_hashes)
@@ -1237,7 +1364,10 @@ class RaidenOffloadingManager(OffloadingManager):
             self._exclusive_mode = "off"
             if self._pending_exclusive:
                 self._pending_exclusive.clear()
-            return
+            with self._eviction_lock:
+                if self._lazy_evict_pool:
+                    self._lazy_evict_pool.clear()
+            return 0
         finally:
             with self._eviction_lock:
                 self._excl_evicting = frozenset()
@@ -1247,14 +1377,14 @@ class RaidenOffloadingManager(OffloadingManager):
             self._stats["exclusive_evict_calls"] += 1
             self._stats["exclusive_evicted_entries"] += evicted
         if evicted <= 0:
-            return
+            return 0
         if actual_keys_set is not None:
             evicted_keys = [k for k in keys if k in actual_keys_set]
         else:
             evicted_keys = keys
             self._trace(evicted_keys, "erased")
         if not evicted_keys:
-            return
+            return evicted
         now = time.monotonic()
         erased_keys = self._erased_keys
         if erased_keys is None:
@@ -1270,6 +1400,368 @@ class RaidenOffloadingManager(OffloadingManager):
             if len(hashes) > self._ERASED_BLOCK_HASHES_CAP:
                 self._erased_block_hashes = None
                 self._erased_overflow = True
+        return evicted
+
+    def _lazy_evict_before_insert(self, keys: list[OffloadKey]) -> int:
+        """JIT-evict oldest eligible lazy-exclusive duplicates only when
+        incoming ``keys`` would exceed host DRAM capacity."""
+        if (
+            self._exclusive_mode != "lazy_evict"
+            or not self._lazy_evict_pool
+            or not keys
+        ):
+            return 0
+        exclude = set(keys)
+        slru = self._slru
+        now = time.monotonic()
+        grace_s = self._lazy_evict_grace_s
+        victims: list[OffloadKey] = []
+        with self._eviction_lock:
+            pool = self._lazy_evict_pool
+            if not pool:
+                return 0
+            if slru is not None:
+                live_est = slru.tracked_count
+                new_count = sum(1 for k in keys if not slru.contains(k))
+            else:
+                live_est = max(0, self._stored_key_count - self._evicted_key_count)
+                new_count = len(keys)
+            deficit = live_est + new_count - self._capacity_keys
+            if deficit <= 0:
+                return 0
+            stale: list[OffloadKey] = []
+            for key, marked_at in pool.items():
+                if slru is not None and not slru.contains(key):
+                    stale.append(key)
+                    continue
+                if key in exclude:
+                    continue
+                if grace_s > 0.0 and (now - marked_at) < grace_s:
+                    continue
+                victims.append(key)
+                if len(victims) >= deficit:
+                    break
+            for key in stale:
+                pool.pop(key, None)
+            for key in victims:
+                pool.pop(key, None)
+        if not victims:
+            return 0
+        return self._evict_exclusive_keys(victims, self._expand_keys(victims))
+
+    # -- positive-only TTL cache, subset local host helpers, SaveRemote spill -
+
+    def _record_peer_raiden_id(self, block: Any) -> None:
+        """Auto-discover the peer RaidenId from any observed REMOTE slice."""
+        if not self._spill_to_peer or self._spill_peer_raiden_id is not None:
+            return
+        if block.status != self._block_status.REMOTE:
+            return
+        peer_id = block.raiden_id
+        if peer_id is None or peer_id == self._raiden_id:
+            return
+        self._spill_peer_raiden_id = peer_id
+        logger.info(
+            "TPURaidenOffloadingConnector: discovered SaveRemote spill peer %s "
+            "(watermark=%.2f, batch=%d, max_inflight=%d, demoted_only=%s, "
+            "max_keys_per_s=%.1f)",
+            peer_id,
+            self._spill_high_watermark,
+            self._spill_batch_size,
+            self._spill_max_inflight,
+            self._spill_demoted_only,
+            self._spill_max_keys_per_s,
+        )
+
+    def _remote_ttl_get(self, sub_hash: bytes, now: float) -> Any | None:
+        cache = self._remote_ttl_cache
+        if cache is None:
+            return None
+        entry = cache.get(sub_hash)
+        if entry is None:
+            return None
+        expires_at, block = entry
+        if expires_at <= now:
+            cache.pop(sub_hash, None)
+            return None
+        cache.move_to_end(sub_hash)
+        return block
+
+    def _remote_ttl_put(self, sub_hash: bytes, block: Any, now: float) -> None:
+        cache = self._remote_ttl_cache
+        if cache is None or block.status != self._block_status.REMOTE:
+            return
+        cache[sub_hash] = (now + self._remote_lookup_ttl_s, block)
+        cache.move_to_end(sub_hash)
+        while len(cache) > self._REMOTE_TTL_CACHE_CAP:
+            cache.popitem(last=False)
+
+    def _remote_ttl_invalidate(self, sub_hashes: Iterable[bytes]) -> None:
+        cache = self._remote_ttl_cache
+        if not cache:
+            return
+        for sub_hash in sub_hashes:
+            cache.pop(sub_hash, None)
+
+    def _subset_host_lookup(
+        self, sub_hashes: list[bytes], *, pin_found: bool
+    ) -> list[tuple[bytes, Any]]:
+        """Check local host DRAM residency for every hash independently
+        (skipping misses and remote/storage entries, zero network RPCs)."""
+        if not sub_hashes:
+            return []
+        subset_mode = self._lookup_match_mode_subset
+        if subset_mode is not None:
+            try:
+                return self._store.lookup(
+                    sub_hashes,
+                    enable_global=False,
+                    pin_found=pin_found,
+                    host_resident_only=True,
+                    mode=subset_mode,
+                )
+            except TypeError:
+                self._lookup_match_mode_subset = None
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
+        factor = max(self._device_block_size_factor, 1)
+        out: list[tuple[bytes, Any]] = []
+        for i in range(0, len(sub_hashes), factor):
+            chunk = sub_hashes[i : i + factor]
+            matches = self._store.lookup(chunk) if pin_found else self._probe(chunk)
+            extra_pins: list[bytes] = []
+            for sub_hash, block in matches:
+                if block.status in host:
+                    out.append((sub_hash, block))
+                elif pin_found and block.status not in skip:
+                    extra_pins.append(sub_hash)
+            if extra_pins:
+                self._store.release(extra_pins)
+        return out
+
+    def _refresh_tail_first_keys(self, keys: Sequence[OffloadKey]) -> int:
+        """Pin locally resident sub-hashes of ``keys`` (across gaps, 0 RPCs)
+        and release in reverse order so ``keys[0]`` lands newest MRU."""
+        if not keys:
+            return 0
+        key_list = list(keys)
+        sub_hashes = self._expand_keys(key_list)
+        matches = self._subset_host_lookup(sub_hashes, pin_found=True)
+        if not matches:
+            return 0
+        held = [sub_hash for sub_hash, _ in matches]
+        self._store.release(held[::-1])
+        held_set = set(held)
+        refreshed_keys = [
+            key for key in key_list if all(h in held_set for h in self._sub_hashes(key))
+        ]
+        if self._key_refreshed is not None and refreshed_keys:
+            now = time.monotonic()
+            for key in refreshed_keys:
+                self._key_refreshed[key] = now
+        slru = self._slru
+        if slru is not None and refreshed_keys:
+            with self._eviction_lock:
+                for key in reversed(refreshed_keys):
+                    slru.record_lru_refresh(key)
+        if self._stats is not None:
+            self._stats["refreshed_entries"] += len(held)
+        return len(refreshed_keys)
+
+    def touch_local_resident(self, keys: Sequence[OffloadKey]) -> int:
+        """Zero-RPC arrival-time refresh of local host DRAM entries (skipping
+        lazy-evict duplicates already cached in HBM)."""
+        if not keys:
+            return 0
+        if self._exclusive_mode == "lazy_evict" and self._lazy_evict_pool:
+            with self._eviction_lock:
+                lazy_pool = self._lazy_evict_pool or ()
+                filtered = [k for k in keys if k not in lazy_pool]
+        else:
+            filtered = list(keys)
+        if not filtered:
+            return 0
+        return self._refresh_tail_first_keys(filtered)
+
+    def _maybe_spill_victims_to_peer(
+        self, *, exclude_keys: Iterable[OffloadKey] = ()
+    ) -> int:
+        """Proactively spill oldest eligible probation/demoted victims from
+        local host DRAM to peer DRAM via native C++ ``SaveRemote``."""
+        if (
+            not self._spill_to_peer
+            or not self._spill_save_supported
+            or self._spill_peer_raiden_id is None
+            or self._slru is None
+            or not isinstance(self._store, _EvictableStore)
+        ):
+            return 0
+        now = time.monotonic()
+        if now < self._spill_backoff_until:
+            return 0
+        inflight_keys = self._spill_inflight_keys
+        inflight_hashes = self._spill_inflight_hashes
+        if inflight_keys is None or inflight_hashes is None:
+            return 0
+        room = self._spill_max_inflight - len(inflight_keys)
+        if room <= 0:
+            return 0
+        take = min(self._spill_batch_size, room)
+        if self._spill_max_keys_per_s > 0.0:
+            elapsed = max(0.0, now - self._spill_tokens_ts)
+            self._spill_tokens_ts = now
+            self._spill_tokens = min(
+                float(self._spill_batch_size),
+                self._spill_tokens + elapsed * self._spill_max_keys_per_s,
+            )
+            allowed = int(self._spill_tokens)
+            if allowed <= 0:
+                return 0
+            take = min(take, allowed)
+        slru = self._slru
+        watermark_keys = int(self._capacity_keys * self._spill_high_watermark)
+        with self._eviction_lock:
+            if slru.tracked_count < watermark_keys:
+                return 0
+            exclude: set[OffloadKey] = set(exclude_keys)
+            exclude.update(inflight_keys)
+            exclude.update(self._inflight_store_keys)
+            if self._lazy_evict_pool:
+                exclude.update(self._lazy_evict_pool)
+            candidates = slru.tail_spill_candidates(
+                take,
+                exclude=exclude,
+                demoted_only=self._spill_demoted_only,
+            )
+        if not candidates:
+            return 0
+        # Verify every candidate is currently intact in local host DRAM and
+        # not owned by an active local admission before calling SaveRemote.
+        cand_subs = self._expand_keys(candidates)
+        found = {h for h, _ in self._subset_host_lookup(cand_subs, pin_found=False)}
+        ready_keys: list[OffloadKey] = []
+        ready_subs: list[bytes] = []
+        missing_keys: list[OffloadKey] = []
+        for key in candidates:
+            subs = self._sub_hashes(key)
+            if any(h in self._hash_to_admission or h in inflight_hashes for h in subs):
+                continue
+            if all(h in found for h in subs):
+                ready_keys.append(key)
+                ready_subs.extend(subs)
+            else:
+                missing_keys.append(key)
+        if missing_keys:
+            with self._eviction_lock:
+                for key in missing_keys:
+                    slru.mark_missing(key)
+        if not ready_keys:
+            return 0
+        store: Any = self._store
+        try:
+            ok = bool(store.save(ready_subs, dst_raiden_id=self._spill_peer_raiden_id))
+        except TypeError:
+            logger.warning(
+                "TPURaidenOffloadingConnector: KVCacheStore.save does not "
+                "accept dst_raiden_id; disabling SaveRemote spillover"
+            )
+            self._spill_save_supported = False
+            return 0
+        except Exception:  # noqa: BLE001 - spillover must never disrupt serving
+            logger.exception(
+                "TPURaidenOffloadingConnector: SaveRemote spill raised; backing off"
+            )
+            self._spill_backoff_until = now + 2.0
+            self._l3_count("spill_launch_failed", 1)
+            return 0
+        if not ok:
+            self._spill_backoff_until = now + 1.0
+            self._l3_count("spill_launch_failed", 1)
+            return 0
+        for key in ready_keys:
+            subs = self._sub_hashes(key)
+            inflight_keys[key] = set(subs)
+            for h in subs:
+                inflight_hashes[h] = key
+        if self._spill_max_keys_per_s > 0.0:
+            self._spill_tokens = max(0.0, self._spill_tokens - len(ready_keys))
+        self._l3_count("spill_submitted_keys", len(ready_keys))
+        return len(ready_keys)
+
+    def _handle_spill_poll(
+        self,
+        done: list[bytes],
+        failed: list[bytes],
+        existing: list[bytes],
+        unregistered: list[bytes],
+    ) -> None:
+        """Process SaveRemote poll verdicts and evict locally only after the
+        peer confirmed persistence and global-registry publication."""
+        inflight_hashes = self._spill_inflight_hashes
+        inflight_keys = self._spill_inflight_keys
+        failed_keys = self._spill_failed_keys
+        if not inflight_hashes or inflight_keys is None or failed_keys is None:
+            return
+        existing_set = set(existing)
+        unreg_set = set(unregistered)
+        # Note: C++ poll_save_status places `existing` and `unregistered` inside
+        # `failed` as failure annotations; `existing` (and not `unregistered`)
+        # means the peer already hosts and advertises the block.
+        evictable_subs = (
+            (set(done) | existing_set) - unreg_set
+        ) & inflight_hashes.keys()
+        bad_subs = ((set(failed) - existing_set) | unreg_set) & inflight_hashes.keys()
+        if not evictable_subs and not bad_subs:
+            return
+        keys_to_evict: list[OffloadKey] = []
+        had_real_failure = False
+        for sub_hash in bad_subs:
+            key = inflight_hashes.pop(sub_hash, None)
+            if key is None:
+                continue
+            failed_keys.add(key)
+            if sub_hash in unreg_set:
+                self._l3_count("spill_unregistered_sub", 1)
+            else:
+                had_real_failure = True
+                self._l3_count("spill_failed_sub", 1)
+            rem = inflight_keys.get(key)
+            if rem is not None:
+                rem.discard(sub_hash)
+                if not rem:
+                    inflight_keys.pop(key, None)
+                    failed_keys.discard(key)
+        for sub_hash in evictable_subs:
+            key = inflight_hashes.pop(sub_hash, None)
+            if key is None:
+                continue
+            if sub_hash in existing_set:
+                self._l3_count("spill_existing_sub", 1)
+            else:
+                self._l3_count("spill_done_sub", 1)
+            rem = inflight_keys.get(key)
+            if rem is not None:
+                rem.discard(sub_hash)
+                if not rem:
+                    inflight_keys.pop(key, None)
+                    if key in failed_keys:
+                        failed_keys.discard(key)
+                    else:
+                        keys_to_evict.append(key)
+        if had_real_failure:
+            self._spill_backoff_until = time.monotonic() + 1.0
+        if keys_to_evict:
+            # Evict locally WITHOUT marking `_erased_keys`: the block remains
+            # cluster-resident on the peer and discoverable via global lookup.
+            try:
+                evicted = int(self._store.evict(self._expand_keys(keys_to_evict)) or 0)
+            except Exception:  # noqa: BLE001 - spill cleanup must not stop serving
+                logger.exception(
+                    "TPURaidenOffloadingConnector: spill local evict failed"
+                )
+                return
+            self._l3_count("spill_evicted_keys", len(keys_to_evict))
+            self._l3_count("spill_evicted_entries", evicted)
 
     def take_erased_block_hashes(self) -> set[bytes] | None:
         """Block hashes erased since the last drain (empty when none or not
@@ -1395,11 +1887,41 @@ class RaidenOffloadingManager(OffloadingManager):
         cache: dict[bytes, Any] = {}
         pos = 0
         total_global_hits = 0
+        ttl_cache = self._remote_ttl_cache
+        now = time.monotonic() if ttl_cache is not None else 0.0
         for _ in range(_PREFETCH_MAX_ROUNDS):
             if pos >= len(sub_hashes):
                 break
+            if ttl_cache is not None:
+                # Check local DRAM first (0 RPCs) so local residency always
+                # takes precedence, then consume any positive TTL-cached peer
+                # slices before dialing the global registry.
+                local_first = self._probe(sub_hashes[pos:])
+                if local_first:
+                    cache.update(local_first)
+                    pos += len(local_first)
+                    if pos >= len(sub_hashes):
+                        break
+                ttl_hits = 0
+                while pos < len(sub_hashes):
+                    cached_block = self._remote_ttl_get(sub_hashes[pos], now)
+                    if cached_block is None:
+                        break
+                    cache[sub_hashes[pos]] = cached_block
+                    pos += 1
+                    ttl_hits += 1
+                if ttl_hits:
+                    total_global_hits += ttl_hits
+                    self._l3_count("remote_ttl_hit_sub", ttl_hits)
+                    if pos >= len(sub_hashes):
+                        break
             matches = self._probe(sub_hashes[pos:], enable_global=True)
             cache.update(matches)
+            for h, blk in matches:
+                if blk.status == self._block_status.REMOTE:
+                    self._record_peer_raiden_id(blk)
+                    if ttl_cache is not None:
+                        self._remote_ttl_put(h, blk, now)
             total_global_hits += len(matches)
             pos += len(matches)
             if pos >= len(sub_hashes):
@@ -1492,6 +2014,8 @@ class RaidenOffloadingManager(OffloadingManager):
             if (
                 status == self._block_status.REMOTE and allow_remote
             ) or status == self._block_status.SHARED_STORAGE:
+                if status == self._block_status.REMOTE:
+                    self._record_peer_raiden_id(block)
                 if self._is_remote_sub_hash_busy(sub_hash):
                     # A read_remote for this sub-hash is already prepared,
                     # queued, or in flight; a second launch on the same hash
@@ -1592,18 +2116,38 @@ class RaidenOffloadingManager(OffloadingManager):
                 break
         found = len(sub_is_remote)
         if found < len(sub_hashes):
+            ttl_cache = self._remote_ttl_cache
+            now = time.monotonic() if ttl_cache is not None else 0.0
             saw_remote = False
-            for sub_hash, block in self._probe(sub_hashes[found:], enable_global=True):
-                status = block.status
-                if status in host or (
-                    status == hbm and sub_hash in self._hash_to_admission
-                ):
-                    sub_is_remote.append(False)
-                elif status == remote:
+            if ttl_cache is not None:
+                ttl_hits = 0
+                while found < len(sub_hashes):
+                    cached_block = self._remote_ttl_get(sub_hashes[found], now)
+                    if cached_block is None:
+                        break
                     sub_is_remote.append(True)
                     saw_remote = True
-                else:
-                    break
+                    found += 1
+                    ttl_hits += 1
+                if ttl_hits:
+                    self._l3_count("remote_ttl_hit_sub", ttl_hits)
+            if found < len(sub_hashes):
+                for sub_hash, block in self._probe(
+                    sub_hashes[found:], enable_global=True
+                ):
+                    status = block.status
+                    if status in host or (
+                        status == hbm and sub_hash in self._hash_to_admission
+                    ):
+                        sub_is_remote.append(False)
+                    elif status == remote:
+                        self._record_peer_raiden_id(block)
+                        if ttl_cache is not None:
+                            self._remote_ttl_put(sub_hash, block, now)
+                        sub_is_remote.append(True)
+                        saw_remote = True
+                    else:
+                        break
             found = len(sub_is_remote)
             if saw_remote and found < len(sub_hashes):
                 for sub_hash, block in self._probe(sub_hashes[found:]):
@@ -2117,6 +2661,20 @@ class RaidenOffloadingManager(OffloadingManager):
         if remote_skipped:
             self._l3_count("store_keys_remote_skipped", remote_skipped)
         slru = self._slru
+        lazy_rescued: list[OffloadKey] = []
+        if (
+            resident_keys
+            and self._exclusive_mode == "lazy_evict"
+            and self._lazy_evict_pool
+        ):
+            with self._eviction_lock:
+                pool = self._lazy_evict_pool
+                if pool:
+                    for key in resident_keys:
+                        if pool.pop(key, None) is not None:
+                            lazy_rescued.append(key)
+            if lazy_rescued and stats is not None:
+                stats["exclusive_lazy_rescued"] += len(lazy_rescued)
         if resident_keys and (
             self._lru_refresh_on_store
             or (slru is not None and self._exclusive_mode == "off")
@@ -2134,6 +2692,13 @@ class RaidenOffloadingManager(OffloadingManager):
             # chain head #0 remains newest in both C++ LRU and SLRU shadow.
             with self._eviction_lock:
                 for key in reversed(resident_keys):
+                    slru.record_hit(key)
+        elif slru is not None and lazy_rescued:
+            # Under lazy_evict, only keys rescued from `_lazy_evict_pool`
+            # (loaded from DRAM and spilled back from HBM with 0 DMA) promote
+            # into SLRU protected, keeping write-through pools unsaturated.
+            with self._eviction_lock:
+                for key in reversed(lazy_rescued):
                     slru.record_hit(key)
         if len(keys_to_store) > self._capacity_keys:
             return None
@@ -2181,6 +2746,8 @@ class RaidenOffloadingManager(OffloadingManager):
                 slru = self._slru
                 if slru is not None:
                     slru.on_evict(key)
+                if self._lazy_evict_pool:
+                    self._lazy_evict_pool.pop(key, None)
                 if sub_hash in discarding:
                     self._trace((key,), "erased")
                     if evicted_sink is not None:
@@ -2333,6 +2900,12 @@ class RaidenOffloadingManager(OffloadingManager):
             if not job.live and not job.queued:
                 del self._store_jobs[job_id]
                 self._promote_paced_erased(job)
+                if (
+                    not job.failed
+                    and self._tail_first_store_order
+                    and len(job.logical_keys) > 1
+                ):
+                    self._refresh_tail_first_keys(job.logical_keys)
                 kept.append(
                     FinishedJob(
                         job_id=job_id, op=AdmissionOp.STORE, success=not job.failed
@@ -2422,6 +2995,10 @@ class RaidenOffloadingManager(OffloadingManager):
             )
             for dev_id in device_ids
         ]
+        if self._exclusive_mode == "lazy_evict":
+            self._lazy_evict_before_insert(keys)
+        if self._spill_to_peer:
+            self._maybe_spill_victims_to_peer(exclude_keys=keys)
         if self._slru is not None:
             self._slru_rescue_before_insert(keys)
         if not self._store.insert(sub_hashes, slices, on_host=False):
@@ -2760,7 +3337,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 slru = self._slru
                 if (
                     slru is not None
-                    and self._exclusive_mode == "evict"
+                    and self._exclusive_mode in ("evict", "lazy_evict")
                     and admission.saved_sub_hashes
                 ):
                     # Under exclusive evict, a loaded key is removed from host
@@ -2798,6 +3375,14 @@ class RaidenOffloadingManager(OffloadingManager):
             self._trace(admission.keys, "stored" if success else "store_failed")
             if success:
                 self._stored_key_count += len(admission.keys)
+                if (
+                    self._tail_first_store_order
+                    and admission.saved_sub_hashes
+                    and admission.job_id not in self._piece_parent
+                ):
+                    order_keys = admission.logical_keys or admission.keys
+                    if len(order_keys) > 1:
+                        self._refresh_tail_first_keys(order_keys)
             else:
                 slru = self._slru
                 if slru is not None and admission.saved_sub_hashes:
@@ -2908,6 +3493,8 @@ class RaidenOffloadingManager(OffloadingManager):
                 unloadable.append(key)
         if unloadable:
             self._unloadable.setdefault(req_id, set()).update(unloadable)
+            if self._remote_ttl_cache:
+                self._remote_ttl_invalidate(self._expand_keys(unloadable))
         return len(unloadable)
 
     def _clear_inflight_load_tracking(
@@ -2921,9 +3508,10 @@ class RaidenOffloadingManager(OffloadingManager):
             self._inflight_run_starts.difference_update(failed)
 
     def _poll_once(self) -> None:
-        if not self._admissions:
+        has_spills = bool(self._spill_inflight_hashes)
+        if not self._admissions and not has_spills:
             return
-        has_stores = any(
+        has_stores = has_spills or any(
             admission.op == AdmissionOp.STORE for admission in self._admissions.values()
         )
         has_loads = any(
@@ -2947,11 +3535,18 @@ class RaidenOffloadingManager(OffloadingManager):
         if has_stores:
             # Save polls carry two extra lists that annotate why a REMOTE save
             # failed; a hash in either is already in `failed`, and both are
-            # empty for the local saves this connector issues.
-            done, failed, _pending, _existing, _unregistered = (
+            # empty for local saves.
+            done, failed, _pending, existing, unregistered = (
                 self._store.poll_save_status()
             )
-            results.append((done, failed))
+            if has_spills and self._spill_inflight_hashes:
+                spill_set = self._spill_inflight_hashes
+                local_done = [h for h in done if h not in spill_set]
+                local_failed = [h for h in failed if h not in spill_set]
+                self._handle_spill_poll(done, failed, existing, unregistered)
+                results.append((local_done, local_failed))
+            else:
+                results.append((done, failed))
         if has_loads:
             done, failed, _pending = self._store.poll_load_status()
             load_poll_done.update(done)
@@ -2974,6 +3569,8 @@ class RaidenOffloadingManager(OffloadingManager):
                     continue
                 if sub_hash in admission.remote_sub_hashes:
                     self._l3_count("read_remote_failed_sub", 1)
+                    if self._remote_ttl_cache:
+                        self._remote_ttl_invalidate((sub_hash,))
                 admission.failed = True
                 admission.failed_sub_hashes.append(sub_hash)
                 admission.pending.discard(sub_hash)
@@ -3162,6 +3759,8 @@ class RaidenOffloadingManager(OffloadingManager):
     def poll_finished_jobs(self) -> list[FinishedJob]:
         """Poll raiden completion and return newly terminal jobs."""
         self._poll_once()
+        if self._spill_to_peer:
+            self._maybe_spill_victims_to_peer()
         self._launch_queued_loads()
         self._launch_queued_stores()
         finished = self._finished
@@ -4590,6 +5189,32 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             default=False,
             what="kv_connector_extra_config.dedup_remote_stores",
         )
+        self.tail_first_store_order = _parse_storage_flag(
+            self.extra_config.get("tail_first_store_order"),
+            default=False,
+            what="kv_connector_extra_config.tail_first_store_order",
+        )
+        self.spill_to_peer = _parse_storage_flag(
+            self.extra_config.get("spill_to_peer"),
+            default=False,
+            what="kv_connector_extra_config.spill_to_peer",
+        )
+        self.spill_high_watermark = float(
+            self.extra_config.get("spill_high_watermark", 0.90)
+        )
+        self.spill_batch_size = int(self.extra_config.get("spill_batch_size", 16))
+        self.spill_max_inflight = int(self.extra_config.get("spill_max_inflight", 128))
+        self.spill_demoted_only = _parse_storage_flag(
+            self.extra_config.get("spill_demoted_only"),
+            default=True,
+            what="kv_connector_extra_config.spill_demoted_only",
+        )
+        self.spill_max_keys_per_s = float(
+            self.extra_config.get("spill_max_keys_per_s", 0.0)
+        )
+        self.remote_lookup_ttl_ms = float(
+            self.extra_config.get("remote_lookup_ttl_ms", 0.0)
+        )
 
         # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
         # block moves as one DMA of a staging row instead of one per array.
@@ -4918,6 +5543,14 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 ),
                 max_inflight_load_runs=envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS,
                 slru_probation_frac=slru_frac,
+                tail_first_store_order=self.tail_first_store_order,
+                spill_to_peer=self.spill_to_peer,
+                spill_high_watermark=self.spill_high_watermark,
+                spill_batch_size=self.spill_batch_size,
+                spill_max_inflight=self.spill_max_inflight,
+                spill_demoted_only=self.spill_demoted_only,
+                spill_max_keys_per_s=self.spill_max_keys_per_s,
+                remote_lookup_ttl_ms=self.remote_lookup_ttl_ms,
             )
         return self._manager
 

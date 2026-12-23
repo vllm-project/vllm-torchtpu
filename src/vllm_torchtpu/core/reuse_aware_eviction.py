@@ -45,6 +45,7 @@ block pool is touched. Default off.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
@@ -364,3 +365,26 @@ def _wrap_free(
                 queue.decode_ids = set()
 
     kv_cache_manager.free = free
+
+
+def seed_loaded_block_hits(
+    free_queue: Any, block_ids: Iterable[int], delta: int
+) -> int:
+    """Seed hit counts on blocks restored from external tiers (local DRAM or
+    remote peer) so high-cost remote blocks enter the HBM protected segment
+    when freed instead of immediately thrashing out of probation."""
+    if (
+        delta <= 0
+        or not isinstance(free_queue, SegmentedFreeBlockQueue)
+        or free_queue.protect_hits <= 0
+    ):
+        return 0
+    hits = free_queue.hits
+    n_blocks = len(hits)
+    seeded = 0
+    for bid in block_ids:
+        idx = int(bid)
+        if 0 <= idx < n_blocks:
+            hits[idx] += delta
+            seeded += 1
+    return seeded

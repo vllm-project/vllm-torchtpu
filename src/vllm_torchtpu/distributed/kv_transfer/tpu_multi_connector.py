@@ -32,6 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
+from vllm_torchtpu.core.arrival_touch import ArrivalLocalToucher
 from vllm_torchtpu.core.eviction_aware_connector import (
     EvictionAwareConnector,
     FreeQueueReorderNotifier,
@@ -526,6 +527,17 @@ class TPUMultiConnector(MultiConnector):
         for c in self._connectors:
             if isinstance(c, FreeQueueReorderNotifier):
                 c.mark_free_queue_reordered()
+
+    def touch_local_on_arrival(self, request, num_local_tokens: int) -> tuple[int, int]:
+        # Forward zero-RPC arrival-time local DRAM & draft sidecar touch.
+        dram_total = 0
+        sidecar_total = 0
+        for c in self._connectors:
+            if isinstance(c, ArrivalLocalToucher):
+                dram, sidecar = c.touch_local_on_arrival(request, num_local_tokens)
+                dram_total += dram
+                sidecar_total += sidecar
+        return dram_total, sidecar_total
 
     def has_probeable_external_prefix(self, request, num_local_tokens: int) -> bool:
         # Forward O(1) eligibility checks to offloading children; children that

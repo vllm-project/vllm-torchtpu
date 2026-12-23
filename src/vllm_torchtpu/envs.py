@@ -440,6 +440,7 @@ if TYPE_CHECKING:
     VLLM_TPU_EVICT_PROTECT_HITS: int = 0
     VLLM_TPU_EVICT_PROTECTED_FRAC: float = 0.3
     VLLM_TPU_EVICT_PROTECT_PREFIX_BLOCKS: int = 0
+    VLLM_TPU_EVICT_SEED_LOADED_HITS: bool = False
     VLLM_TPU_PREFILL_SPACING_MIN_TOKENS: int = 8192
     VLLM_TPU_PREFILL_TPOT_TARGET_MS: float = 0.0
     VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S: float = 10.0
@@ -2643,9 +2644,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # XLA lowers to a select chain over scalar operands (~5 / 10 / 20 us each
     # at 64 / 128 / 256 verify rows). Every read value is the gathered one
     # (indices clamped as the TPU gather clamps): same tokens. Default off.
-    "TPU_SPEC_VERIFY_GLUE_TRIM": env_bool(
-        "TPU_SPEC_VERIFY_GLUE_TRIM", default=False
-    ),
+    "TPU_SPEC_VERIFY_GLUE_TRIM": env_bool("TPU_SPEC_VERIFY_GLUE_TRIM", default=False),
     # TPU_SAMPLER_TOP_P_KERNEL reads the gathered vocab shards as they arrive
     # ([tp, rows, padded shard], rows on sublanes) instead of a [rows, vocab]
     # relayout. Same steps; the per-row sums run in another order.
@@ -3291,6 +3290,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EVICT_PROTECT_PREFIX_BLOCKS": env_nonnegative_int(
         "VLLM_TPU_EVICT_PROTECT_PREFIX_BLOCKS", 0
     ),
+    # Reuse-aware eviction: seed HBM block hit counts on externally loaded
+    # blocks (+1 for local host DRAM, protect_hits for remote peer RDMA) so
+    # costly remote-fetched prefixes enter the HBM protected segment on free.
+    "VLLM_TPU_EVICT_SEED_LOADED_HITS": env_bool("VLLM_TPU_EVICT_SEED_LOADED_HITS"),
     # PrefillSpacingScheduler: decode-only time owed after a step that runs a
     # chunk of a long prompt, as a fraction of that step's time (0 disables
     # spacing; prefill chunks are still ordered shortest first).

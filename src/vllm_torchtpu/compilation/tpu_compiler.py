@@ -343,6 +343,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_DCP_PD_FINE_PREFIX",
     # Scheduler-only HBM free-queue prefix protection; never enters the graph.
     "VLLM_TPU_EVICT_PROTECT_PREFIX_BLOCKS",
+    "VLLM_TPU_EVICT_SEED_LOADED_HITS",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",

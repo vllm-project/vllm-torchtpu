@@ -55,6 +55,7 @@ Core mechanisms:
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import time
 from collections import Counter, OrderedDict
@@ -304,13 +305,17 @@ class WriteBackPolicy:
     # (WAITING_FOR_REMOTE_KVS requests are absent from scheduler_output).
     late_store_all_fresh: bool = False
     # Per-block only: load-side exclusive restore ("off", "auto", "demote",
-    # "evict"). Deferred until the loading request is scheduled and its blocks
-    # are cached in HBM. Implies `late_store`, `late_store_all_fresh`, and
-    # `hold_all_chunks`.
+    # "evict", "lazy_evict"). Deferred until the loading request is scheduled
+    # and its blocks are cached in HBM. Implies `late_store`,
+    # `late_store_all_fresh`, and `hold_all_chunks`.
     exclusive_restore: str = "off"
+    # Optional minimum residence time (seconds) before a lazy_evict entry is
+    # eligible for JIT eviction under DRAM pressure (0 disables the grace).
+    lazy_evict_grace_s: float = 0.0
     # Shorthand bundle in `store_policy`: False/"off", "victim", True/"auto",
-    # "demote", "evict", "load_demote", or "load_evict". Also set via
-    # connector-level `exclusive_host_tier` or `TPU_RAIDEN_WB_EXCLUSIVE`.
+    # "demote", "evict", "lazy_evict", "load_demote", "load_evict", or
+    # "load_lazy_evict". Also set via connector-level `exclusive_host_tier` or
+    # `TPU_RAIDEN_WB_EXCLUSIVE`.
     exclusive: bool | str = False
 
     @staticmethod
@@ -326,14 +331,16 @@ class WriteBackPolicy:
                 "auto",
                 "demote",
                 "evict",
+                "lazy_evict",
                 "load_demote",
                 "load_evict",
+                "load_lazy_evict",
             ):
                 return norm or "off"
         raise ValueError(
             "exclusive mode must be bool or one of 'off', 'victim', 'auto', "
-            "'demote', 'evict', 'load_demote', 'load_evict', "
-            f"got {value!r}"
+            "'demote', 'evict', 'lazy_evict', 'load_demote', 'load_evict', "
+            f"'load_lazy_evict', got {value!r}"
         )
 
     @classmethod
@@ -373,10 +380,21 @@ class WriteBackPolicy:
             raise ValueError(
                 f"store_policy granularity must be 'request' or 'block': {policy!r}"
             )
-        if written.exclusive_restore not in ("off", "auto", "demote", "evict"):
+        if written.exclusive_restore not in (
+            "off",
+            "auto",
+            "demote",
+            "evict",
+            "lazy_evict",
+        ):
             raise ValueError(
                 "store_policy exclusive_restore must be 'off', 'auto', "
-                f"'demote', or 'evict': {policy!r}"
+                f"'demote', 'evict', or 'lazy_evict': {policy!r}"
+            )
+        grace_s = float(written.lazy_evict_grace_s)
+        if not math.isfinite(grace_s) or grace_s < 0.0:
+            raise ValueError(
+                f"store_policy lazy_evict_grace_s must be finite >= 0: {policy!r}"
             )
 
         excl_mode = cls._normalize_exclusive_mode(written.exclusive)
@@ -415,7 +433,7 @@ class WriteBackPolicy:
             elif override_excl == "victim":
                 victim = True
                 exclusive_restore = "off"
-            elif override_excl in ("auto", "demote", "evict"):
+            elif override_excl in ("auto", "demote", "evict", "lazy_evict"):
                 victim = True
                 exclusive_restore = override_excl
             elif override_excl == "load_demote":
@@ -424,6 +442,9 @@ class WriteBackPolicy:
             elif override_excl == "load_evict":
                 victim = False
                 exclusive_restore = "evict"
+            elif override_excl == "load_lazy_evict":
+                victim = False
+                exclusive_restore = "lazy_evict"
 
         if excl_mode != "off":
             if written.granularity != "block":
@@ -437,13 +458,15 @@ class WriteBackPolicy:
             if override_excl is None:
                 if excl_mode == "victim":
                     victim = True
-                elif excl_mode in ("auto", "demote", "evict"):
+                elif excl_mode in ("auto", "demote", "evict", "lazy_evict"):
                     victim = True
                     exclusive_restore = excl_mode
                 elif excl_mode == "load_demote":
                     exclusive_restore = "demote"
                 elif excl_mode == "load_evict":
                     exclusive_restore = "evict"
+                elif excl_mode == "load_lazy_evict":
+                    exclusive_restore = "lazy_evict"
 
         if victim:
             if written.granularity != "block":
@@ -668,7 +691,19 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._exclusive_restore_active = False
         if self._write_back is not None and self._write_back.exclusive_restore != "off":
             active_mode = self._raiden_manager.enable_exclusive_restore(
-                self._write_back.exclusive_restore
+                self._write_back.exclusive_restore,
+                lazy_evict_grace_s=self._write_back.lazy_evict_grace_s,
+            )
+            self._exclusive_restore_active = active_mode != "off"
+        elif (
+            self._write_back is None
+            and isinstance(extra_config.get("exclusive_restore"), str)
+            and extra_config["exclusive_restore"].strip().lower() == "lazy_evict"
+        ):
+            raw_grace = extra_config.get("lazy_evict_grace_s", 0.0)
+            active_mode = self._raiden_manager.enable_exclusive_restore(
+                "lazy_evict",
+                lazy_evict_grace_s=float(raw_grace),
             )
             self._exclusive_restore_active = active_mode != "off"
         suppress_resident_refresh = self._exclusive_restore_active or (
@@ -1171,8 +1206,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 logger.info(
                     "Raiden exclusive restore stats (mode=%s): deferred=%d "
                     "dropped=%d | demote calls=%d entries=%d | evict calls=%d "
-                    "entries=%d discarded=%d | misses <%.0fs after erase=%d "
-                    "(%d tokens)",
+                    "entries=%d discarded=%d | lazy marked=%d rescued=%d | "
+                    "misses <%.0fs after erase=%d (%d tokens)",
                     self._raiden_manager.exclusive_mode,
                     mgr_stats.get("exclusive_restore_deferred", 0),
                     mgr_stats.get("exclusive_restore_dropped", 0),
@@ -1181,6 +1216,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     mgr_stats.get("exclusive_evict_calls", 0),
                     mgr_stats.get("exclusive_evicted_entries", 0),
                     mgr_stats.get("exclusive_discarded_entries", 0),
+                    mgr_stats.get("exclusive_lazy_marked", 0),
+                    mgr_stats.get("exclusive_lazy_rescued", 0),
                     self._RECENT_ERASE_S,
                     c["miss_erased_2s"],
                     c["miss_erased_2s_tokens"],
@@ -2125,6 +2162,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         if num_external_tokens:
             self._align_load_blocks_to_host_order(request, blocks)
+            self._seed_loaded_hbm_eviction_hits(request)
             guard = self._draft_prefix_guard
             if guard is not None and guard.hbm_slot_dir is not None and blocks.blocks:
                 from vllm_torchtpu.offload.draft_swa import draft_swa_first_block
@@ -2240,6 +2278,53 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             [b.block_id for b in aligned], dtype=dst_spec.block_ids.dtype
         )
 
+    def _seed_loaded_hbm_eviction_hits(self, request: Request) -> None:
+        """Seed HBM SLRU hit counts on blocks restored from external tiers.
+
+        Local DRAM loads receive ``+1`` hit (one further HBM hit promotes them
+        to protected); remote peer RDMA loads receive ``max(protect_hits, 2)``
+        so high-cost remote prefixes enter HBM's protected segment on free.
+        """
+        if not tpu_envs.VLLM_TPU_EVICT_SEED_LOADED_HITS or self._block_pool is None:
+            return
+        from vllm_torchtpu.core.reuse_aware_eviction import (
+            SegmentedFreeBlockQueue,
+            seed_loaded_block_hits,
+        )
+
+        free_queue = self._block_pool.free_block_queue
+        if (
+            not isinstance(free_queue, SegmentedFreeBlockQueue)
+            or free_queue.protect_hits <= 0
+        ):
+            return
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None or len(req_status.transfer_jobs) != 1:
+            return
+        job = self._current_batch_load_jobs.get(next(iter(req_status.transfer_jobs)))
+        if job is None:
+            return
+        src_spec, dst_spec = job.src_spec, job.dst_spec
+        if not isinstance(src_spec, RaidenLoadStoreSpec) or not src_spec.pinned:
+            return
+        block_ids = dst_spec.block_ids.tolist()
+        if len(block_ids) != len(src_spec.keys):
+            return
+        remote_slices = src_spec.remote_slices or {}
+        local_bids: list[int] = []
+        remote_bids: list[int] = []
+        for key, bid in zip(src_spec.keys, block_ids, strict=True):
+            if key in remote_slices:
+                remote_bids.append(int(bid))
+            else:
+                local_bids.append(int(bid))
+        if local_bids:
+            seed_loaded_block_hits(free_queue, local_bids, 1)
+        if remote_bids:
+            seed_loaded_block_hits(
+                free_queue, remote_bids, max(free_queue.protect_hits, 2)
+            )
+
     def _prefix_offload_keys(self, request: Request, start_token: int):
         """(tokens_per_chunk, keys) of the first prefix group's chunks from the
         chunk holding `start_token` on; None without a prefix group."""
@@ -2298,6 +2383,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     tokens_per_chunk, keys = found
                     if cap is not None:
                         keys = keys[: cap // tokens_per_chunk]
+                    if self._wb_load_window_full():
+                        # Window is full: only probe key 0 so any non-zero hit
+                        # defers cleanly without wasting a full global prefix RPC,
+                        # while 0-hit cold prompts still proceed immediately.
+                        keys = keys[:1]
                     if keys:
                         self._raiden_manager.prefetch_lookup_prefix(keys)
                         prefetched = True
@@ -2327,7 +2417,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> None:
         """Stats only: once per request, count a miss whose first missing key
         was erased by exclusive evict less than ``_RECENT_ERASE_S`` ago."""
-        if self._raiden_manager.exclusive_mode != "evict":
+        if self._raiden_manager.exclusive_mode not in ("evict", "lazy_evict"):
             return
         seen = self._erase_miss_req_ids
         if seen is None:
@@ -2348,6 +2438,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         seen.add(req_id)
         self.wb_counters["miss_erased_2s"] += 1
         self.wb_counters["miss_erased_2s_tokens"] += missing
+
+    def _wb_load_window_full(self) -> bool:
+        """Whether this step's host loads already filled ``window_blocks``."""
+        policy = self._write_back
+        return (
+            policy is not None
+            and policy.per_block
+            and policy.defer_loads
+            and policy.window_blocks > 0
+            and self._block_pool is not None
+            and self._wb_step_load_blocks >= policy.window_blocks
+        )
 
     def _wb_defer_load(self, num_tokens: int) -> bool:
         """Per-block write-back: hold a host load back to a later step when
@@ -2501,6 +2603,44 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         return is_offload_lookup_aligned(self.config.kv_group_configs, num_local_tokens)
 
     external_loads_are_async: bool = True
+
+    def touch_local_on_arrival(
+        self, request: Request, num_local_tokens: int
+    ) -> tuple[int, int]:
+        """Zero-RPC arrival-time refresh of local host DRAM and draft SWA
+        sidecar entries past ``num_local_tokens``."""
+        if request.skip_reading_prefix_cache or not request.block_hashes:
+            return 0, 0
+        found = self._prefix_offload_keys(request, num_local_tokens)
+        if found is None or not found[1]:
+            return 0, 0
+        tokens_per_chunk, keys = found
+        dram_touched = (
+            self._raiden_manager.touch_local_resident(keys)
+            if isinstance(self._raiden_manager, RaidenOffloadingManager)
+            else 0
+        )
+        sidecar_touched = 0
+        sidecar = self._draft_sidecar_dir
+        if sidecar is not None and sidecar.capacity > 0:
+            from vllm_torchtpu.offload.draft_swa import draft_swa_first_block
+
+            eff_tokens = self._draft_swa_effective_tokens(request)
+            first_swa = draft_swa_first_block(
+                max(1, eff_tokens),
+                sidecar.sliding_window,
+                sidecar.logical_block_tokens,
+            )
+            start_chunk = num_local_tokens // tokens_per_chunk
+            tail_keys = [
+                key
+                for idx, key in enumerate(keys)
+                if (start_chunk + idx) >= first_swa
+                or (start_chunk + idx) < sidecar.root_blocks
+            ]
+            if tail_keys:
+                sidecar_touched = sidecar.touch_existing_keys(tail_keys)
+        return dram_touched, sidecar_touched
 
     def has_probeable_external_prefix(
         self, request: Request, num_local_tokens: int
@@ -2921,6 +3061,16 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         """Notify the scheduler-side write-back tracker of external LRU rotation."""
         if self.connector_scheduler is not None:
             self.connector_scheduler.mark_free_queue_reordered()
+
+    def touch_local_on_arrival(
+        self, request: Request, num_local_tokens: int
+    ) -> tuple[int, int]:
+        """`ArrivalLocalToucher`: zero-RPC local DRAM and draft sidecar refresh."""
+        if self.connector_scheduler is None:
+            return 0, 0
+        return self.connector_scheduler.touch_local_on_arrival(
+            request, num_local_tokens
+        )
 
     @property
     def external_loads_are_async(self) -> bool:
