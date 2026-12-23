@@ -32,6 +32,7 @@ from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
     MIN_TOKENS_SHARED_STOP_WHERE_KEY,
+    MOE_ROUTING_COUNTS_DIR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
 )
 from vllm_torchtpu.distributed import tpu_multiport_dp
@@ -97,6 +98,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,
         TPU_ARTIFACT_STORE_KEY,
+        MOE_ROUTING_COUNTS_DIR_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
         MIN_TOKENS_SHARED_STOP_WHERE_KEY,
