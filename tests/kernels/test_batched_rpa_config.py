@@ -355,8 +355,10 @@ def test_prefill_bq_scales_down_when_page_aligned_bkv_does_not_fit():
 
 
 def test_prefill_bq_stays_equal_to_bkv_when_tile_fits():
-    """A config whose page-aligned tile fits keeps bq_sz == bkv_sz."""
+    """A config whose page-aligned tile fits keeps bq_sz == bkv_sz and still
+    grows past the 512 starting tile."""
     _, prefill = _v7x_block_sizes(configs.KVLayout.HEAD_ALONG_SUBLANE, 6, 1)
+    assert prefill.bkv_sz > 512
     assert prefill.bkv_sz % 512 == 0
     assert prefill.bq_sz == prefill.bkv_sz
 

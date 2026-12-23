@@ -148,11 +148,15 @@ def _wide_prefill_blocks(
     mxu_column_size: int,
     num_heads: int = 32,
     kv_dtype=jnp.bfloat16,
+    num_kv_heads: int | None = None,
 ):
     # 32 Q / 32 KV heads bf16, 512-token pages: bq_sz = bkv_sz = 512 does not fit
     # VMEM at batch_size=1 on v7x.
     model_cfg = configs.ModelConfigs(
-        num_q_heads=num_heads, num_kv_heads=num_heads, head_dim=128, mask_value=-1e9
+        num_q_heads=num_heads,
+        num_kv_heads=num_heads if num_kv_heads is None else num_kv_heads,
+        head_dim=128,
+        mask_value=-1e9,
     )
     serve_cfg = configs.ServingConfigs(
         num_seqs=8,
@@ -181,6 +185,13 @@ def test_prefill_bq_falls_back_on_v7x_when_page_aligned_tile_does_not_fit():
 
 def test_prefill_bq_fallback_is_gated_to_v7x():
     prefill = _wide_prefill_blocks(6, "v6e", 128)
+    assert prefill.bq_sz == prefill.bkv_sz
+
+
+def test_prefill_tile_grows_when_it_fits():
+    # 6 Q / 1 KV heads bf16: the 512 tile fits, so step 2 still grows it.
+    prefill = _wide_prefill_blocks(7, "v7x", 256, num_heads=6, num_kv_heads=1)
+    assert prefill.bkv_sz > 512
     assert prefill.bq_sz == prefill.bkv_sz
 
 
