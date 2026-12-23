@@ -348,6 +348,7 @@ def _ragged_paged_attention_kernel_loop(
     l_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
     m_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
     acc_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim],
+    kt_ref,  # [head_dim, bkv_csz] with decode_row_pairs: a block's K transposed
     *,
     use_causal_mask: bool = True,
     skip_kv_mask: bool = False,
@@ -365,6 +366,7 @@ def _ragged_paged_attention_kernel_loop(
     bq_csz,  # bq compute size
     bkv_csz,  # bkv compute size
     case: RpaCase = RpaCase.MIXED,
+    decode_row_pairs: bool = False,
     debug_mode: bool = False,
 ):
     assert q_hbm_ref.shape == o_hbm_ref.shape
@@ -462,20 +464,37 @@ def _ragged_paged_attention_kernel_loop(
         v,  # [bkv_csz, head_dim]
         l_ref,  # [actual_bq_csz * num_q_heads_per_kv_head, 128]
         m_ref,  # [actual_bq_csz * num_q_heads_per_kv_head, 128]
+        **kwargs,
+    ):
+        p, v, exp_m_diff, m_curr, l_curr = qk_softmax(
+            q, k, v, m_ref[...], l_ref[...], **kwargs
+        )
+        m_ref[...] = m_curr
+        l_ref[...] = l_curr
+        return p, v, exp_m_diff
+
+    def qk_softmax(
+        q,  # [actual_bq_csz * num_q_heads_per_kv_head, head_dim]
+        k,  # [bkv_csz, head_dim]
+        v,  # [bkv_csz, head_dim]
+        m_prev,  # [actual_bq_csz * num_q_heads_per_kv_head, 128]
+        l_prev,  # [actual_bq_csz * num_q_heads_per_kv_head, 128]
         *,
         processed_q_len,
         processed_kv_len,
         effective_kv_len,
         mask_v=True,
+        transpose_k=False,
     ):
+        """One flash attention step on values: (p, v, exp_m_diff, m, l)."""
         assert len(q.shape) == 2
         assert q.shape[0] % num_q_heads_per_kv_head == 0
         assert q.shape[1] == head_dim
         actual_bq_csz = q.shape[0] // num_q_heads_per_kv_head
         assert k.shape == (bkv_csz, head_dim)
         assert v.shape == (bkv_csz, head_dim)
-        assert l_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
-        assert m_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
+        assert l_prev.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
+        assert m_prev.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert k.dtype == v.dtype
 
         # Follow FlashAttention-2 forward pass.
@@ -488,7 +507,15 @@ def _ragged_paged_attention_kernel_loop(
                 q = jnp.clip(q, min=minval, max=maxval)
             q = q.astype(k.dtype)
 
-        s = jnp.matmul(q, k.T, preferred_element_type=jnp.float32).astype(out_dtype)
+        if transpose_k:
+            # The MXU takes K^T as weights faster than it transposes K itself; the
+            # round trip through VMEM keeps Mosaic from folding this transpose back
+            # into the dot.
+            kt_ref[...] = pltpu.einshape("mn->nm", k)
+            s = jnp.matmul(q, kt_ref[...], preferred_element_type=jnp.float32)
+        else:
+            s = jnp.matmul(q, k.T, preferred_element_type=jnp.float32)
+        s = s.astype(out_dtype)
         s *= sm_scale
         if k_scale is not None:
             s *= k_scale
@@ -531,17 +558,14 @@ def _ragged_paged_attention_kernel_loop(
             s = jnp.where(mask, s, cast(float, mask_value))
 
         s_rowmax = jnp.max(s, axis=1, keepdims=True)
-        m_prev = m_ref[...]
         m_curr = jnp.maximum(m_prev, s_rowmax)
-        m_ref[...] = m_curr
         p = jnp.exp(s - broadcast_minor(m_curr, s.shape))
 
         p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
         exp_m_diff = jnp.exp(m_prev - m_curr)
-        l_prev = l_ref[...]
-        l_ref[...] = exp_m_diff * l_prev + p_rowsum
+        l_curr = exp_m_diff * l_prev + p_rowsum
 
-        return p, v, exp_m_diff
+        return p, v, exp_m_diff, m_curr, l_curr
 
     def flash_attention_step2_pv(
         p,  # [actual_bq_csz * num_q_heads_per_kv_head, bkv_csz]
@@ -556,11 +580,13 @@ def _ragged_paged_attention_kernel_loop(
         assert v.shape == (bkv_csz, head_dim)
         assert exp_m_diff.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert o_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, head_dim)
+        o_ref[...] = pv_update(p, v, exp_m_diff, o_ref[...])
+
+    def pv_update(p, v, exp_m_diff, o_prev):
         pv = jnp.matmul(p, v, preferred_element_type=jnp.float32).astype(out_dtype)
         if v_scale is not None:
             pv *= v_scale
-        o_prev = o_ref[...]
-        o_ref[...] = broadcast_minor(exp_m_diff, o_prev.shape) * o_prev + pv
+        return broadcast_minor(exp_m_diff, o_prev.shape) * o_prev + pv
 
     def _async_copy(src, dst, sem, wait):
         if debug_mode:
@@ -982,32 +1008,37 @@ def _ragged_paged_attention_kernel_loop(
             acc_ref.at[*prev_lm_slice],
         )
 
-    def store_and_send_bo(bq_idx):
-        # Load acc and calculate final output.
-        acc = acc_ref[...]
-        l = broadcast_minor(l_ref[...], acc.shape)  # noqa
-        out = (
+    def normalize(acc, l):  # noqa: E741
+        l = broadcast_minor(l, acc.shape)  # noqa
+        return (
             acc * pl.reciprocal(l, approx=True)
             if (l.dtype == jnp.float32 and out_dtype != jnp.float32)
             else lax.div(acc, l)
         ).astype(out_dtype)
 
-        if decode_batched_qo:
-            # Every row's output stays in the one bo buffer; the epilogue sends all.
-            rows = bo_x2_ref.shape[2]
-            out_ref = (
-                bo_x2_ref.at[0]
-                .bitcast(jnp.int32)
-                .reshape(
-                    actual_num_kv_heads * rows * num_q_heads_per_kv_head_per_packing,
-                    head_dim,
-                )
+    def store_decode_row(seq_idx, out):
+        # Every row's output stays in the one bo buffer; the epilogue sends all.
+        rows = bo_x2_ref.shape[2]
+        out_ref = (
+            bo_x2_ref.at[0]
+            .bitcast(jnp.int32)
+            .reshape(
+                actual_num_kv_heads * rows * num_q_heads_per_kv_head_per_packing,
+                head_dim,
             )
-            out = pltpu.bitcast(out, jnp.int32)
-            row = seq_idx - start_seq_idx
-            for h in range(actual_num_kv_heads):
-                start = (h * rows + row) * num_q_heads_per_kv_head_per_packing
-                out_ref[pl.ds(start, num_q_heads_per_kv_head_per_packing)] = out[h]
+        )
+        out = pltpu.bitcast(out, jnp.int32)
+        row = seq_idx - start_seq_idx
+        for h in range(actual_num_kv_heads):
+            start = (h * rows + row) * num_q_heads_per_kv_head_per_packing
+            out_ref[pl.ds(start, num_q_heads_per_kv_head_per_packing)] = out[h]
+
+    def store_and_send_bo(bq_idx, seq_idx=seq_idx):
+        # Load acc and calculate final output.
+        out = normalize(acc_ref[...], l_ref[...])
+
+        if decode_batched_qo:
+            store_decode_row(seq_idx, out)
             return
 
         # Wait for the bo buffer's previous send before storing the new bo.
@@ -1278,7 +1309,9 @@ def _ragged_paged_attention_kernel_loop(
         if decode_batched_qo:
             decode_qo_copy(out=False, wait=True)
 
-    def process_decode():
+    def process_decode(seq_idx=seq_idx):
+        kv_len = kv_lens_ref[seq_idx]
+        kv_q_gap = kv_len - 1
         first_p = decode_first_page(seq_idx)
         l_ref[...] = jnp.full_like(l_ref, 0.0)
         m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
@@ -1363,7 +1396,97 @@ def _ragged_paged_attention_kernel_loop(
         else:
             pl.loop(0, decode_num_blocks(seq_idx), unroll=False)(compute_with_bkv)
 
-        store_and_send_bo(0)
+        store_and_send_bo(0, seq_idx)
+
+    # With decode_row_pairs, two consecutive rows that each fit one block are
+    # computed in one straight-line region, so their MXU and XLU work interleave;
+    # other rows go one at a time through process_decode.
+    # A pair's two blocks are in flight while the next pair's two are fetched.
+    assert not decode_row_pairs or (
+        decode_batched_qo and bkv_csz == bkv_sz and kv_lookahead == 2
+    )
+
+    def attend_one_block(s, bkv_sem_idx):
+        # process_decode's arithmetic, bit for bit, for a row of one block: l, m and
+        # acc start at their initial values and stay in registers.
+        kv_len = kv_lens_ref[s]
+        n = num_q_heads_per_kv_head
+        outs = []
+        for kv_head_idx in range(actual_num_kv_heads):
+            k, v = load_bkv(bkv_sem_idx, kv_head_idx, 0, bkv_csz)
+            q = load_bq(0, kv_head_idx, s - start_seq_idx, 1)
+            p, v, exp_m_diff, _, row_sum = qk_softmax(
+                q,
+                k,
+                v,
+                jnp.full((n, 128), -jnp.inf, out_dtype),
+                jnp.zeros((n, 128), out_dtype),
+                processed_q_len=kv_len - 1,
+                processed_kv_len=jnp.int32(decode_first_page(s) * page_size),
+                effective_kv_len=kv_len,
+                mask_v=False,
+                transpose_k=True,
+            )
+            acc = pv_update(p, v, exp_m_diff, jnp.zeros((n, head_dim), out_dtype))
+            outs.append(normalize(acc, row_sum))
+        return jnp.stack(outs)
+
+    def process_decode_pair_one_block(rows):
+        bkv_sem_idx = sem_ids_ref[1]
+        bufs = [(bkv_sem_idx + i) % num_bkv_bufs for i in range(len(rows))]
+        sem_ids_ref[1] = (bkv_sem_idx + len(rows)) % num_bkv_bufs
+        # compute_with_bkv's prefetch, wait, stale-KV clear and KV cache update per
+        # row, then the rows' attention together.
+        for s, buf in zip(rows, bufs):
+            ahead_seq_idx, ahead_bkv_idx = s, 0
+            for _ in range(kv_lookahead):
+                ahead_seq_idx, ahead_bkv_idx = decode_next_block(
+                    ahead_seq_idx, ahead_bkv_idx
+                )
+
+            @pl.when(ahead_seq_idx < end_seq_idx)
+            def _(ahead_seq_idx=ahead_seq_idx, ahead_bkv_idx=ahead_bkv_idx, buf=buf):
+                start_fetch_decode_bkv(
+                    ahead_seq_idx, ahead_bkv_idx, (buf + kv_lookahead) % num_bkv_bufs
+                )
+
+        for s, buf in zip(rows, bufs):
+            first_p = decode_first_page(s)
+            offset, update_sz = _fetch_bkv(s, 0, buf, wait=True, kv_p_start=first_p)
+            clear_stale_kv(
+                buf, jnp.minimum(kv_lens_ref[s] - first_p * page_size, bkv_sz)
+            )
+
+            @pl.when(update_sz > 0)
+            def _(s=s, buf=buf, offset=offset, update_sz=update_sz, first_p=first_p):
+                start_update_kv_cache(s, buf, offset, update_sz, first_p)
+
+        outs = [attend_one_block(s, buf) for s, buf in zip(rows, bufs)]
+        for s, out in zip(rows, outs):
+            store_decode_row(s, out)
+
+    def process_decode_pair():
+        nxt = seq_idx + 1
+        has_nxt = nxt < end_seq_idx
+        pair = jnp.logical_and(
+            has_nxt,
+            jnp.logical_and(
+                decode_num_blocks(seq_idx) == 1,
+                decode_num_blocks(jnp.minimum(nxt, end_seq_idx - 1)) == 1,
+            ),
+        )
+
+        @pl.when(pair)
+        def _():
+            process_decode_pair_one_block((seq_idx, nxt))
+
+        @pl.when(jnp.logical_not(pair))
+        def _():
+            process_decode(seq_idx)
+
+            @pl.when(has_nxt)
+            def _():
+                process_decode(nxt)
 
     ### ------- Kernel start ------- ###
 
@@ -1381,7 +1504,11 @@ def _ragged_paged_attention_kernel_loop(
     def pipeline():
         if case == RpaCase.DECODE:
             assert static_q_len == 1
-            process_decode()
+            if decode_row_pairs:
+                # Odd rows were processed with the row before them.
+                pl.when((seq_idx - start_seq_idx) % 2 == 0)(process_decode_pair)
+            else:
+                process_decode()
         else:
             process(static_q_len=static_q_len)
 
@@ -1831,6 +1958,9 @@ _DECODE_NUM_BQ_BUFS = 3
 # With the ring, decode queries and outputs up to this size per call move as one
 # DMA each instead of one per row.
 _DECODE_MAX_BATCHED_QO_BYTES = 1024 * 1024
+# Compute consecutive one-block decode rows two at a time (where the decode stage
+# allows it, see decode_row_pairs). The arithmetic is the same either way.
+_DECODE_ROW_PAIRS = True
 
 
 def get_default_block_sizes(
@@ -2128,6 +2258,15 @@ def ragged_paged_attention(
             if bq_sz == 1 and q_bytes <= _DECODE_MAX_BATCHED_QO_BYTES:
                 # Every decode row's queries and outputs in one buffer each.
                 num_bq_bufs, bq_rows = 1, max_num_seqs
+        # Measured on one bf16 KV head per device (the K transpose is 16-bit).
+        decode_row_pairs = (
+            _DECODE_ROW_PAIRS
+            and num_bq_bufs == 1
+            and bkv_csz == bkv_sz
+            and actual_num_kv_heads == 1
+            and jnp.dtype(kv_cache.dtype).itemsize == 2
+            and not debug_mode
+        )
 
         bkv_double_buf = pltpu.VMEM(
             (num_bkv_bufs, bkv_sz, bkv_stride, *kv_cache.shape[3:]),
@@ -2162,6 +2301,10 @@ def ragged_paged_attention(
             l_scratch,
             m_scratch,
             acc_scratch,
+            # (kt_ref) A decode block's K transposed, with decode_row_pairs.
+            pltpu.VMEM(
+                (head_dim, bkv_csz) if decode_row_pairs else (16, 128), kv_cache.dtype
+            ),
         ]
 
         # The seq and bo index each bo buffer was last sent for.
@@ -2204,6 +2347,7 @@ def ragged_paged_attention(
                 bq_csz=bq_csz,
                 bkv_csz=bkv_csz,
                 case=case,
+                decode_row_pairs=decode_row_pairs,
                 debug_mode=debug_mode,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(

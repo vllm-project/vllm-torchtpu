@@ -17,7 +17,8 @@ Decode rows walk page-aligned blocks (a sliding-window row starts at the page of
 its first key in the window) through a ring of KV buffers. The rows' kv_lens put
 windows on both sides of page and block boundaries, and the block sizes cover one
 block per row, several blocks and compute chunks per row, and blocks too large
-for the prefetch ring (double buffering).
+for the prefetch ring (double buffering). With one KV head, rows that fit one
+block are computed in pairs (an odd row count leaves a last row alone).
 """
 
 import jax
@@ -47,8 +48,9 @@ def _require_tpu() -> None:
     ],
 )
 @pytest.mark.parametrize("batched_qo", [True, False])
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
 def test_decode_stage_matches_reference(
-    sliding_window, page_size, d_block_pages, batched_qo, monkeypatch
+    sliding_window, page_size, d_block_pages, batched_qo, num_kv_heads, monkeypatch
 ):
     _require_tpu()
     if not batched_qo:  # the per-row query ring
@@ -57,7 +59,7 @@ def test_decode_stage_matches_reference(
     jax.clear_caches()
     rng = np.random.default_rng(0)
     dtype = jnp.bfloat16
-    num_q_heads, num_kv_heads, head_dim = 8, 2, 128
+    num_q_heads, head_dim = 4 * num_kv_heads, 128
     num_seqs = len(KV_LENS)
     pages_per_seq = -(-max(KV_LENS) // page_size)
     total_pages = num_seqs * pages_per_seq + 3
@@ -108,7 +110,8 @@ def test_decode_stage_matches_reference(
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("sliding_window", [None, 512])
-def test_decode_stage_keeps_a_non_finite_kv_in_its_row(sliding_window):
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
+def test_decode_stage_keeps_a_non_finite_kv_in_its_row(sliding_window, num_kv_heads):
     """A NaN in one row's KV must not reach rows whose blocks reuse its buffer."""
     _require_tpu()
     # A long row first, then shorter rows: the KV buffer ring hands row 0's
@@ -116,7 +119,7 @@ def test_decode_stage_keeps_a_non_finite_kv_in_its_row(sliding_window):
     kv_lens = [1500, 63, 300, 64, 65, 1023, 513, 700, 1, 200, 100, 50]
     rng = np.random.default_rng(1)
     dtype = jnp.bfloat16
-    num_q_heads, num_kv_heads, head_dim, page_size = 8, 2, 128, 64
+    num_q_heads, head_dim, page_size = 4 * num_kv_heads, 128, 64
     num_seqs = len(kv_lens)
     pages_per_seq = -(-max(kv_lens) // page_size)
     total_pages = num_seqs * pages_per_seq
@@ -154,3 +157,47 @@ def test_decode_stage_keeps_a_non_finite_kv_in_its_row(sliding_window):
     others = [r for r in range(num_seqs) if r != row]
     np.testing.assert_array_equal(dirty[others], clean[others])
     assert np.isnan(dirty[row]).any()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("sliding_window", [None, 100])
+@pytest.mark.parametrize("num_seqs", [8, 9])
+def test_decode_row_pairs_are_bit_exact(sliding_window, num_seqs, monkeypatch):
+    """Rows computed in pairs give the outputs and cache of rows computed alone."""
+    _require_tpu()
+    rng = np.random.default_rng(2)
+    dtype = jnp.bfloat16
+    num_q_heads, num_kv_heads, head_dim, page_size = 4, 1, 128, 64
+    kv_lens = rng.integers(1, 1500, num_seqs)
+    pages_per_seq = -(-int(kv_lens.max()) // page_size)
+    total_pages = num_seqs * pages_per_seq + 3
+    cache_shape = K.get_kv_cache_shape(
+        total_pages, page_size, num_kv_heads, head_dim, dtype
+    )
+    args = (
+        jnp.asarray(rng.standard_normal((num_seqs, num_q_heads, head_dim)), dtype),
+        jnp.asarray(rng.standard_normal((num_seqs, num_kv_heads, head_dim)), dtype),
+        jnp.asarray(rng.standard_normal((num_seqs, num_kv_heads, head_dim)), dtype),
+        jnp.asarray(rng.standard_normal(cache_shape), dtype),
+        jnp.asarray(kv_lens, jnp.int32),
+        jnp.asarray(
+            rng.permutation(total_pages)[: num_seqs * pages_per_seq], jnp.int32
+        ),
+        jnp.arange(num_seqs + 1, dtype=jnp.int32),
+        jnp.asarray([num_seqs] * 3, jnp.int32),
+    )
+
+    def run(pairs):
+        monkeypatch.setattr(K, "_DECODE_ROW_PAIRS", pairs)
+        # The switch is read at trace time and is not part of jit's cache key.
+        jax.clear_caches()
+        out, cache = K.ragged_paged_attention(
+            *[jnp.copy(a) for a in args],
+            sm_scale=head_dim**-0.5,
+            sliding_window=sliding_window,
+        )
+        return np.asarray(out, np.float32), np.asarray(cache, np.float32)
+
+    (out_a, cache_a), (out_b, cache_b) = run(True), run(False)
+    np.testing.assert_array_equal(out_a, out_b)
+    np.testing.assert_array_equal(cache_a, cache_b)
