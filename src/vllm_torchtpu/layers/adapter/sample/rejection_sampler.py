@@ -1983,10 +1983,16 @@ def arm_bonus_vmem_kernel(vocab: int) -> bool:
 
     from torch_tpu._internal import pallas
 
-    from vllm_torchtpu.layers.adapter.sample import bonus_vmem
+    from vllm_torchtpu.layers.adapter.sample import bonus_vmem, topp_vmem
     from vllm_torchtpu.logger import init_logger
 
-    bonus_vmem.slab_rows(vocab)  # raises for a vocab without the one-row order
+    if topp_vmem.one_row_tiles(vocab) is None:
+        init_logger(__name__).info(
+            "TPU_SAMPLER_BONUS_VMEM_KERNEL: no served top-p order for vocab %d; "
+            "the bonus rows keep the XLA sampler.",
+            vocab,
+        )
+        return False
     op = pallas.jax_op(
         "pallas::bonus_vmem_sample",
         functools.partial(bonus_vmem.bonus_sample, vocab=vocab),
@@ -2010,10 +2016,15 @@ def _bonus_vmem_applies(
     apply_top_k: bool,
 ) -> bool:
     """The armed op on bf16 TPU rows with bf16 temperatures, no top-k, and a
-    row count whose top-p search `bonus_vmem` keeps in the served order."""
+    row count whose top-p search `bonus_vmem` keeps in the served order (the
+    vmem search's: not with TPU_SAMPLER_TOPP_CANDIDATES, which `topp_mask`
+    would take first)."""
     if _bonus_vmem_op is None:
         return False
-    from vllm_torchtpu.layers.adapter.sample import bonus_vmem
+    from vllm_torchtpu.layers.adapter.sample import bonus_vmem, top_k_top_p
+
+    if top_k_top_p._topp_threshold_op is not None:
+        return False
 
     return (
         logits.device.type == "tpu"

@@ -371,6 +371,10 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/fused_moe.py",
     # Builds and selects the streaming LM head's Pallas ops.
     "vllm_torchtpu/layers/adapter/lm_head_stream.py",
+    # The sampler's Pallas bodies behind torch custom ops
+    # (TPU_SAMPLER_TOPP_VMEM_KERNEL, TPU_SAMPLER_BONUS_VMEM_KERNEL).
+    "vllm_torchtpu/layers/adapter/sample/topp_vmem.py",
+    "vllm_torchtpu/layers/adapter/sample/bonus_vmem.py",
     # The fused EP MoE op and the helper that registers it. Both sit behind a
     # torch custom-op boundary Dynamo cannot see through, and the kernel they
     # export is chosen from their source, so an edit here has to invalidate
