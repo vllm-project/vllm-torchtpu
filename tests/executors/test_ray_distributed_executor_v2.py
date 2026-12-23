@@ -24,6 +24,7 @@ from vllm_torchtpu.distributed import slicebuilder_hosts as sb
 from vllm_torchtpu.executors import ray_distributed_executor_v2 as rde2
 from vllm_torchtpu.executors.ray_distributed_executor_v2 import (
     RayDistributedExecutorV2,
+    _order_bundles_by_slice,
     _validate_driver_ray_tpu_device_count,
     get_tpu_bundles_for_indices,
 )
@@ -1182,6 +1183,138 @@ class TestTpuRayDistributedExecutorV2:
                 actor.initialize_worker.remote.assert_not_called()
 
             executor.ray_worker_handles = []
+
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
+        return_value={},
+    )
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_open_port",
+        return_value=9000,
+    )
+    @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
+    def test_init_executor_worker_ranks_follow_slice_order(
+        self,
+        mock_mq,
+        mock_port,
+        mock_driver_env,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        monkeypatch,
+    ):
+        # The driver runs on slice host 1 (worker id 1), so
+        # get_bundles_sorted_by_node returns its bundles first. Worker ranks
+        # must still follow the slice: ranks 0-1 on host 0, ranks 2-3 on host 1.
+        monkeypatch.delenv("VLLM_RAY_BUNDLE_INDICES", raising=False)
+        mock_platform.ray_device_key = "TPU"
+        mock_ray.is_initialized.return_value = True
+        mock_ray.nodes.return_value = [
+            {
+                "NodeID": "node_a",
+                "NodeManagerAddress": "10.0.0.1",
+                "Resources": {"TPU": 2.0},
+                "labels": {"ray.io/tpu-worker-id": "1"},
+            },
+            {
+                "NodeID": "node_z",
+                "NodeManagerAddress": "10.0.0.9",
+                "Resources": {"TPU": 2.0},
+                "labels": {"ray.io/tpu-worker-id": "0"},
+            },
+        ]
+        mock_ray.get_runtime_context().get_node_id.return_value = "node_a"
+        bundle_to_node = [
+            (0, "node_a", "10.0.0.1"),
+            (1, "node_a", "10.0.0.1"),
+            (2, "node_z", "10.0.0.9"),
+            (3, "node_z", "10.0.0.9"),
+        ]
+
+        self.parallel_config.world_size = 4
+        self.parallel_config.tensor_parallel_size = 4
+        self.parallel_config.placement_group = MagicMock()
+        executor = RayDistributedExecutorV2(self.vllm_config)
+        executor.vllm_config = self.vllm_config
+        executor.parallel_config = self.parallel_config
+
+        actors = [MagicMock() for _ in range(4)]
+        mock_remote_class = MagicMock()
+        mock_remote_class.options.return_value.remote.side_effect = actors
+        mock_ray.remote.return_value = mock_remote_class
+        worker_nodes = ["node_z", "node_z", "node_a", "node_a"]
+        mock_ray.get.side_effect = [
+            [(node, [chip]) for node, chip in zip(worker_nodes, [0, 1, 0, 1])],
+            "tcp://10.0.0.9:9000",
+            [None] * 4,
+            [{"status": "READY", "handle": f"handle_{i}"} for i in range(4)],
+        ]
+
+        with (
+            patch.object(
+                rde2, "get_bundles_sorted_by_node", return_value=bundle_to_node
+            ),
+            patch.object(rde2, "get_tpu_multihost_topology", return_value="2x2x1"),
+        ):
+            try:
+                executor._init_executor()
+            finally:
+                executor.ray_worker_handles = []
+
+        assert [
+            call.kwargs["scheduling_strategy"].placement_group_bundle_index
+            for call in mock_remote_class.options.call_args_list
+        ] == [2, 3, 0, 1]
+        assert [
+            actor.initialize_worker.remote.call_args[0][1]["NODE_RANK"]
+            for actor in actors
+        ] == ["0", "0", "1", "1"]
+
+
+# Slice order of four hosts on a chain. It differs from the hosts' text order
+# and from their node-ID order (hb=n0, ha=n1, hd=n2, hc=n3), so sorting on
+# either would fail these cases.
+_SLICE_HOSTS = ["hc", "ha", "hd", "hb"]
+
+
+@pytest.mark.parametrize(
+    ("bundles", "expected_bundle_order"),
+    [
+        # The driver's host (slice host 0) first, then node-ID order: slice
+        # hosts 0, 3, 1, 2, an order whose TP ring crosses the middle link
+        # twice as often. hb's bundles are out of index order, so the stable
+        # sort must keep them as given.
+        (
+            [
+                (0, "n3", "hc"),
+                (1, "n3", "hc"),
+                (7, "n0", "hb"),
+                (6, "n0", "hb"),
+                (2, "n1", "ha"),
+                (3, "n1", "ha"),
+                (4, "n2", "hd"),
+                (5, "n2", "hd"),
+            ],
+            [0, 1, 2, 3, 4, 5, 7, 6],
+        ),
+        # The driver is on slice host 2 and Ray lists its bundle first. Rank 0
+        # still goes to slice host 0, not to a rotation starting at the driver.
+        (
+            [(0, "n2", "hd"), (1, "n0", "hb"), (2, "n1", "ha"), (3, "n3", "hc")],
+            [3, 2, 0, 1],
+        ),
+    ],
+    ids=["congested_chain", "driver_mid_slice"],
+)
+def test_order_bundles_by_slice(bundles, expected_bundle_order):
+    ordered = _order_bundles_by_slice(bundles, _SLICE_HOSTS)
+    assert [bundle_idx for bundle_idx, _, _ in ordered] == expected_bundle_order
+
+
+def test_order_bundles_by_slice_rejects_host_outside_slice():
+    with pytest.raises(RuntimeError, match=r"bundles are on \['h9'\]"):
+        _order_bundles_by_slice([(0, "n0", "h0"), (1, "n9", "h9")], ["h0", "h1"])
 
 
 def test_ray_distributed_executor_bundle_expansion():

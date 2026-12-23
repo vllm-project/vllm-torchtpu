@@ -649,6 +649,25 @@ class TestBootstrapUnits(unittest.TestCase):
             ),
             (
                 {
+                    "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance",
+                    "BUILDKITE_BRANCH": "main",
+                    "BUILDKITE_SOURCE": "trigger_job",
+                },
+                "nightly",
+                (6, "nightly"),
+            ),
+            # Off main they are unclassed, as a NIGHTLY=1 build off main is.
+            (
+                {
+                    "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional",
+                    "BUILDKITE_BRANCH": "releases/v0.32.0",
+                    "BUILDKITE_SOURCE": "ui",
+                },
+                "unclassed-nightly",
+                (1, None),
+            ),
+            (
+                {
                     "TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev1",
                     "BUILDKITE_BRANCH": "main",
                     "BUILDKITE_SOURCE": "ui",
@@ -768,7 +787,7 @@ class TestBootstrapUnits(unittest.TestCase):
         with self.assertRaisesRegex(
             bp.BootstrapError,
             r"ERROR: CI_LANES was removed; set CI_SUITE=<name> "
-            r"\(suites: default full perf vllm-canary\)",
+            r"\(suites: default full perf functional performance vllm-canary\)",
         ):
             ctx({"CI_LANES": "perf"})
         for shape_var in ("KUBE_SHAPE_SINGLE", "KUBE_SHAPE_MULTI"):
@@ -1183,7 +1202,7 @@ class TestBootstrapUnits(unittest.TestCase):
             with self.assertRaisesRegex(
                 bp.BootstrapError,
                 rf"ERROR: unknown CI_SUITE '{bad_suite}'; "
-                r"suites are: default full perf vllm-canary",
+                r"suites are: default full perf functional performance vllm-canary",
             ):
                 bp.choose_suite(ctx({"CI_SUITE": bad_suite}))
 
@@ -1285,6 +1304,8 @@ class TestBootstrapUnits(unittest.TestCase):
                 "default",
             ),
             ({"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-tpu-sync"}, "default"),
+            ({"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional"}, "functional"),
+            ({"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance"}, "performance"),
         ):
             self.assertEqual(
                 bp.choose_suite(ctx(slug_env)),
@@ -1326,7 +1347,7 @@ class TestBootstrapUnits(unittest.TestCase):
         # 5. Every suite in SUITES maps to existing .buildkite/pipeline_<lane>.yml.
         self.assertEqual(
             set(bp.SUITES),
-            {"default", "full", "perf", "vllm-canary"},
+            {"default", "full", "perf", "functional", "performance", "vllm-canary"},
         )
         for suite in bp.SUITES.values():
             self.assertTrue(suite.about)
@@ -1806,9 +1827,11 @@ class TestBootstrapUnits(unittest.TestCase):
                         {
                             "files": 1,
                             "full_build_file": "src/vllm_torchtpu/envs.py",
-                            "mode": "shadow",
+                            # split, the default: PR 42 is even, so on.
+                            "mode": "on",
                             "rules": ["full build"],
                             "skipped": [],
+                            "split": True,
                             "would_skip": [],
                         }
                     ),
@@ -2653,10 +2676,13 @@ class TestBootstrapUnits(unittest.TestCase):
                     out[lane] = keys
             return out
 
-        # Shadow (the default): records and annotates, skips nothing.
-        shadow = self._run_bootstrap(pr_env, files=[script])
+        # Shadow: records and annotates, skips nothing.
+        shadow = self._run_bootstrap(
+            {**pr_env, "CI_DIFF_AWARE_MODE": "shadow"}, files=[script]
+        )
         record = json.loads(dict(shadow.meta)["diff-aware"])
         self.assertEqual(record["mode"], "shadow")
+        self.assertFalse(record["split"])
         self.assertEqual(record["skipped"], [])
         self.assertNotIn("integration_qwen35_apc_correctness", record["would_skip"])
         self.assertIn("unit_tests_general_pr", record["would_skip"])
@@ -2669,7 +2695,10 @@ class TestBootstrapUnits(unittest.TestCase):
         # Skips come only from this build's diff-aware record, never from the
         # environment: not the bootstrap job's, nor a variable set on the build
         # that the stage-2 uploader (which uploads the tests lane) inherits.
-        leaked = {"CI_DIFF_AWARE_SKIP": '{"unit_tests_general_pr": "r"}'}
+        leaked = {
+            "CI_DIFF_AWARE_MODE": "shadow",
+            "CI_DIFF_AWARE_SKIP": '{"unit_tests_general_pr": "r"}',
+        }
         from_env = self._run_bootstrap({**pr_env, **leaked}, files=[script])
         stage2 = self._run_next_stage(from_env, extra_env=leaked)
         self.assertIn("tests:v7x", [u[0] for u in stage2.uploads])
@@ -2700,6 +2729,48 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(skipped_keys(self._run_next_stage(full)), {})
         self.assertNotIn("diff-aware", [a[1] for a in full.annotations])
+
+        # split (the default when unset): an even PR number gets the on half,
+        # an odd one and a build with no PR number the shadow half. The record
+        # says which.
+        for env, half in (
+            (pr_env, "on"),
+            ({**pr_env, "BUILDKITE_PULL_REQUEST": "43"}, "shadow"),
+            ({**pr_env, "CI_DIFF_AWARE_MODE": " Split "}, "on"),
+            # A /ci run build carries its PR's number (ci_command.py sends
+            # pull_request_id), so it gets the same half as the PR's pushes.
+            ({**pr_env, "CI_RUN_TPU": "1"}, "on"),
+        ):
+            with self.subTest(env=env):
+                rec = self._run_bootstrap(env, files=[script])
+                record = json.loads(dict(rec.meta)["diff-aware"])
+                self.assertEqual((record["mode"], record["split"]), (half, True))
+                self.assertIn(f"is in the {half} half", rec.stdout)
+                tests_skips = skipped_keys(self._run_next_stage(rec)).get(
+                    "tests", set()
+                )
+                if half == "on":
+                    self.assertIn("unit_tests_general_pr", record["skipped"])
+                    self.assertIn("unit_tests_general_pr", tests_skips)
+                else:
+                    self.assertEqual(record["skipped"], [])
+                    self.assertEqual(tests_skips, set())
+        no_pr = self._run_bootstrap(
+            {"CI_RUN_TPU": "1", "BUILDKITE_BUILD_AUTHOR_EMAIL": "alice@example.com"},
+            files=[script],
+        )
+        record = json.loads(dict(no_pr.meta)["diff-aware"])
+        self.assertEqual((record["mode"], record["split"]), ("shadow", True))
+        # A split_half error is a selector error: annotated, every step runs.
+        with mock.patch.object(
+            bp.select_pr_tests, "split_half", side_effect=ValueError("bad pr")
+        ):
+            bad_half = self._run_bootstrap(pr_env, files=[script])
+        self.assertIn(
+            ("warning", "diff-aware"), [(a[0], a[1]) for a in bad_half.annotations]
+        )
+        self.assertNotIn("diff-aware", dict(bad_half.meta))
+        self.assertEqual(skipped_keys(self._run_next_stage(bad_half)), {})
 
         # Off, and builds outside the plain PR suite, never select.
         off = self._run_bootstrap(
@@ -3072,6 +3143,167 @@ class TestBootstrapUnits(unittest.TestCase):
             dict(_normalize_lane_uploads(mq_rel_s0, mq_rel_s1)),
             dict(_normalize_lane_uploads(direct_rel, None)),
         )
+
+    def test_heavy_perf_follows_the_suite(self) -> None:
+        bp = self.bp
+        # HEAVY_PERF is always substituted; without a suite's choice it follows
+        # NIGHTLY.
+        raw = 'if: \'build.env("HEAVY_PERF") == "1"\'\n'
+        for nightly, heavy_perf, value in (
+            (True, None, "1"),
+            (False, None, "0"),
+            (True, False, "0"),
+            (False, True, "1"),
+        ):
+            self.assertEqual(
+                bp.prepare_upload_yaml(
+                    raw, job_priority=1, nightly=nightly, heavy_perf=heavy_perf
+                ),
+                f'priority: 1\nif: \'"{value}" == "1"\'\n',
+            )
+
+        def perf_ifs(fx: _RunRecorder) -> dict[str, str]:
+            """The `if` of each perf-lane step that fx uploaded, by label."""
+            [content] = [c for tag, c, _ in fx.uploads if tag.startswith("perf")]
+            ifs: dict[str, str] = {}
+            pending = list(yaml.safe_load(content)["steps"])
+            while pending:
+                step = pending.pop()
+                if not isinstance(step, dict):
+                    continue
+                pending.extend(step.get("steps") or [])
+                if "group" not in step and "label" in step:
+                    ifs[step["label"]] = step.get("if", "")
+            return ifs
+
+        def heavy(fx: _RunRecorder) -> bool:
+            """Whether fx runs the heavy steps. Every "Nightly " step must be
+            gated the same way, and no other step gated at all."""
+            ifs = perf_ifs(fx)
+            gated = {k: v for k, v in ifs.items() if "Nightly " in k}
+            self.assertTrue(gated)
+            for label, cond in ifs.items():
+                self.assertNotIn("build.env", cond, msg=label)
+                if label in gated:
+                    self.assertRegex(cond, r'^"[01]" == "1"', msg=label)
+                else:
+                    self.assertNotRegex(cond, r'^"[01]" == "1"', msg=label)
+            runs = {cond.startswith('"1" == "1"') for cond in gated.values()}
+            self.assertEqual(len(runs), 1, msg=gated)
+            return runs.pop()
+
+        functional = self._run_bootstrap(
+            {"CI_SUITE": "functional", "BUILDKITE_SOURCE": "schedule"}
+        )
+        self.assertTrue(
+            functional.annotations[0][2].startswith(
+                "CI suite: functional [NIGHTLY=1] [no heavy perf]: "
+            )
+        )
+        self.assertEqual(
+            {tag.split(":")[0] for tag, _, _ in functional.uploads},
+            {"build", "cpu", "build_wheels", "tests", "integration", "perf", "verify"},
+        )
+        for _, content, _ in functional.uploads:
+            self.assertNotIn('build.env("NIGHTLY")', content)
+        self.assertFalse(heavy(functional))
+        self.assertEqual(functional.uploads[-1][2]["HEAVY_PERF"], "0")
+
+        performance = self._run_bootstrap({"CI_SUITE": "performance"})
+        self.assertTrue(
+            performance.annotations[0][2].startswith(
+                "CI suite: performance [heavy perf]: "
+            )
+        )
+        self.assertEqual([u[0] for u in performance.uploads], [*_PERF, "build"])
+        self.assertTrue(heavy(performance))
+
+        # The suites that leave it to NIGHTLY follow the build's NIGHTLY.
+        for env, expected in (
+            ({"NIGHTLY": "1", "BUILDKITE_SOURCE": "schedule"}, True),
+            ({"CI_SUITE": "perf"}, False),
+            ({"CI_SUITE": "perf", "NIGHTLY": "1"}, True),
+            # A build's HEAVY_PERF is not an input; the suite (else NIGHTLY)
+            # decides.
+            ({"CI_SUITE": "perf", "HEAVY_PERF": "1"}, False),
+            ({"NIGHTLY": "1", "HEAVY_PERF": "0"}, True),
+            ({"CI_SUITE": "functional", "HEAVY_PERF": "1"}, False),
+        ):
+            with self.subTest(env=env):
+                self.assertEqual(heavy(self._run_bootstrap(env)), expected)
+
+        # A later stage's uploader gets run_bootstrap's decision in its step
+        # env and uploads with it.
+        for labels, expected in (
+            ("ready,run-perf-eval", False),
+            ("ready,run-full-ci", True),
+        ):
+            with self.subTest(labels=labels):
+                pr = self._run_bootstrap(
+                    {
+                        "BUILDKITE_PULL_REQUEST": "42",
+                        "BUILDKITE_PULL_REQUEST_LABELS": labels,
+                    }
+                )
+                uploader = json.loads(pr.uploads[0][1])["steps"][1]
+                self.assertEqual(
+                    uploader["env"]["HEAVY_PERF"], "1" if expected else "0"
+                )
+                self.assertEqual(heavy(self._run_next_stage(pr)), expected)
+
+    def test_whole_tree_suites_are_nightly_class_on_main(self) -> None:
+        bp = self.bp
+        # CI_SUITE=functional/performance on vllm-torchtpu-ci are treated like
+        # their pipelines: whole tree, nightly class on main.
+        for env in (
+            {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional"},
+            {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance"},
+            {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci", "CI_SUITE": "functional"},
+            {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci", "CI_SUITE": "performance"},
+        ):
+            with self.subTest(env=env):
+                main_ctx = bp.BuildContext.from_env(
+                    {**env, "BUILDKITE_BRANCH": "main", "BUILDKITE_SOURCE": "ui"}
+                )
+                self.assertTrue(main_ctx.tests_whole_tree)
+                self.assertEqual(bp.build_kind(main_ctx), "nightly")
+                off_main = bp.BuildContext.from_env(
+                    {**env, "BUILDKITE_BRANCH": "releases/v0.32.0"}
+                )
+                self.assertEqual(bp.build_kind(off_main), "unclassed-nightly")
+        for env in ({"CI_SUITE": "perf"}, {"CI_SUITE": "full"}, {}):
+            with self.subTest(env=env):
+                self.assertFalse(bp.BuildContext.from_env(env).tests_whole_tree)
+
+    def test_whole_tree_suites_ignore_skip_and_docs_only(self) -> None:
+        # Functional and performance builds test main as it stands: a
+        # docs-only or [skip ci] last commit still uploads every lane, even
+        # when triggered without NIGHTLY=1.
+        for selector, lanes in (
+            (
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional"},
+                {"build", "tests", "perf", "verify"},
+            ),
+            (
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance"},
+                {"build", "perf"},
+            ),
+            ({"CI_SUITE": "functional"}, {"build", "tests", "perf", "verify"}),
+            ({"CI_SUITE": "performance"}, {"build", "perf"}),
+        ):
+            for message in ("docs: tweak", "docs: tweak [skip ci]"):
+                with self.subTest(selector=selector, message=message):
+                    run = self._run_bootstrap(
+                        {
+                            **selector,
+                            "BUILDKITE_BRANCH": "main",
+                            "BUILDKITE_SOURCE": "trigger_job",
+                            "BUILDKITE_MESSAGE": message,
+                        },
+                        files=["README.md"],
+                    )
+                    uploaded = {tag.split(":")[0] for tag, _, _ in run.uploads}
+                    self.assertLessEqual(lanes, uploaded)
 
     def test_pipeline_yaml_validation_and_nightly_report_keys(self) -> None:
         bp = self.bp

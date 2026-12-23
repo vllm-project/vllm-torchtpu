@@ -180,15 +180,13 @@ def _forward(model, config, x):
 def _warm(model, config) -> int:
     """Precompiles every bucket as the runner does at startup, before any
     adapter is loaded. Returns how many extra traces that took."""
-    retraces = 0
-    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
-        for num_tokens in BUCKETS:
-            _set_mapping(model, [0] * num_tokens)
-            if tracked.needs_retrace(num_tokens):
-                shape_variants.retrace(model, config)
-                retraces += 1
-            _forward(model, config, _inputs(num_tokens, seed=0))
-    return retraces
+
+    def run_bucket(num_tokens: int) -> None:
+        _set_mapping(model, [0] * num_tokens)
+        _forward(model, config, _inputs(num_tokens, seed=0))
+
+    with set_current_vllm_config(config):
+        return shape_variants.warmup_pass(model, config, BUCKETS, run_bucket).traces
 
 
 def _load_adapters(model, seed):
