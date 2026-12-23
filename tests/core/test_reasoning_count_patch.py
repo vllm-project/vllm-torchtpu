@@ -111,11 +111,95 @@ def test_reasoning_reachable_from_the_config_start_state():
     assert not reasoning_count_patch.reasoning_reachable(qwen3_config(False))
 
 
+def test_fast_count_short_circuits_unreachable_reasoning(monkeypatch):
+    from vllm.parser.engine.adapters import ParserEngineReasoningAdapter, make_adapters
+    from vllm.parser.engine.parser_engine import ParserEngine
+    from vllm.parser.qwen3 import qwen3_config
+
+    stock = ParserEngineReasoningAdapter.count_reasoning_tokens
+    monkeypatch.setattr(ParserEngineReasoningAdapter, "count_reasoning_tokens", stock)
+    monkeypatch.setattr(
+        ParserEngineReasoningAdapter, "_tpu_count_fast", False, raising=False
+    )
+    assert (
+        reasoning_count_patch.patch_reasoning_count_fast(_make_vllm_config(True))
+        is True
+    )
+
+    class _NoThinkEngine(ParserEngine):
+        def __init__(self, tokenizer, tools=None, **kwargs):
+            super().__init__(
+                tokenizer, tools, parser_engine_config=qwen3_config(False), **kwargs
+            )
+
+    adapter_cls, _ = make_adapters(_NoThinkEngine)
+    output = _ids("plain answer without thinking")
+    want = stock(adapter_cls(_qwen3_tokenizer()), output)
+    tok = _qwen3_tokenizer()
+    fast = adapter_cls(tok)
+    tok.decode.reset_mock()
+    assert fast.count_reasoning_tokens(output) == want == 0
+    tok.decode.assert_not_called()
+
+
+def test_fast_count_subclass_fallback_and_validator_false(monkeypatch):
+    from vllm.parser.engine.adapters import ParserEngineReasoningAdapter, make_adapters
+    from vllm.parser.engine.parser_engine import ParserEngine
+    from vllm.parser.engine.registered_adapters import Qwen3ParserReasoningAdapter
+    from vllm.parser.qwen3 import qwen3_config
+
+    stock = ParserEngineReasoningAdapter.count_reasoning_tokens
+    monkeypatch.setattr(ParserEngineReasoningAdapter, "count_reasoning_tokens", stock)
+    monkeypatch.setattr(
+        ParserEngineReasoningAdapter, "_tpu_count_fast", False, raising=False
+    )
+    assert (
+        reasoning_count_patch.patch_reasoning_count_fast(_make_vllm_config(True))
+        is True
+    )
+
+    # 1. Subclass overriding _single_pass_parse falls back to stock.
+    calls: list[str] = []
+
+    class _CustomSinglePassEngine(ParserEngine):
+        def __init__(self, tokenizer, tools=None, **kwargs):
+            super().__init__(
+                tokenizer, tools, parser_engine_config=qwen3_config(), **kwargs
+            )
+
+        def _single_pass_parse(self, text, token_ids, initial_state=None):
+            calls.append(text)
+            return super()._single_pass_parse(
+                text, token_ids, initial_state=initial_state
+            )
+
+    custom_cls, _ = make_adapters(_CustomSinglePassEngine)
+    output = _ids("think") + [51] + _ids("done")
+    want = stock(custom_cls(_qwen3_tokenizer()), output)
+    calls.clear()
+    assert custom_cls(_qwen3_tokenizer()).count_reasoning_tokens(output) == want
+    assert len(calls) == 1
+
+    # 2. Validator returning False matches stock count without running feed/finish.
+    fast_adapter = Qwen3ParserReasoningAdapter(_qwen3_tokenizer())
+    stock_adapter = Qwen3ParserReasoningAdapter(_qwen3_tokenizer())
+    # Force counting engine creation with a validator returning False.
+    fast_adapter.count_reasoning_tokens([ord("a")])
+    stock_adapter.count_reasoning_tokens([ord("a")])
+    fast_adapter._counting_parser_engine._complete_tool_call_validator = (
+        lambda _t: False
+    )
+    stock_adapter._counting_parser_engine._complete_tool_call_validator = (
+        lambda _t: False
+    )
+    assert fast_adapter.count_reasoning_tokens(output) == stock(stock_adapter, output)
+
+
 def test_fast_flag_off_leaves_vllm_unpatched():
     from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
 
     stock = ParserEngineReasoningAdapter.count_reasoning_tokens
-    assert reasoning_count_patch.patch_reasoning_count_fast(None) is False
+    assert reasoning_count_patch.patch_reasoning_count_fast(None) is None
     assert (
         reasoning_count_patch.patch_reasoning_count_fast(_make_vllm_config(False))
         is None
