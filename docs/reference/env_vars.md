@@ -138,6 +138,9 @@ Under the Qwen3.8-2.4T decode profile only, `--additional-config '{"tpu_moe_exch
 
 A capacity is written as a float (`2.0`, not `2`), and must be finite. An unknown key, a value of another type, an owner output mode other than `"off"` and `"on"` or a negative dense expert threshold fails startup. Every engine and worker gets the section in its `VllmConfig`, Ray DP engine actors included, so every rank builds the same exchange. The section is part of the compile cache key.
 
+### Mamba stale checkpoint demotion
+
+`--additional-config '{"prefix_demote_stale_checkpoint": true}'` (default `false`) wraps align-mode `MambaSpec` groups in `DemoteStaleCheckpointMambaSpec` (`core/prefix_cache_policy.py`) so that when a multi-turn request hits an earlier cached Mamba/GDN checkpoint and publishes a newer checkpoint at a higher boundary, the superseded hit-on checkpoint block is freed with `BlockPool.free_blocks(..., evict_first=True)` instead of returning to the MRU tail of `FreeKVCacheBlockQueue`. Demotion is skipped until the request has published at least one checkpoint of its own (capping the stale threshold at `min(live_from, max_own_tokens)` so chunked prefill with `prefix_cache_retention_interval=0` or sub-block first chunks cannot demote before a replacement exists), and blocks at `request.shared_prefix_boundary` keep stock MRU placement so sibling requests sharing a common prefix junction keep hitting them. It never changes cached block contents or compiled graphs, so it is listed in `HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`. A non-bool value fails at startup. Removal condition: remove this key and the local `MambaManager` subclass once `vllm-torchtpu` pins a vLLM release that includes [vllm-project/vllm#69626](https://github.com/vllm-project/vllm/pull/69626) (upstream superseded Mamba state deprioritization).
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
 | Variable | Default | Description |

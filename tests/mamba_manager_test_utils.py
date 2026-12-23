@@ -86,7 +86,9 @@ class Geometry:
 
 
 def make_kv_cache_manager(
-    geometry: Geometry, num_blocks: int = 4096, mamba_spec_cls: type = MambaSpec
+    geometry: Geometry,
+    num_blocks: int = 4096,
+    mamba_spec_cls: type[MambaSpec] = MambaSpec,
 ) -> KVCacheManager:
     init_none_hash(sha256)
     mamba = mamba_spec_cls(

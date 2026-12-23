@@ -11,44 +11,42 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Prefix-cache stale-checkpoint demotion for align-mode Mamba/GDN pools.
+"""Demote superseded align-mode Mamba checkpoints to evict-first on retirement.
 
-Opt-in host-only engine-core patch (``VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT=1``).
-Does not alter what any cached block stores or computes; only moves superseded
-hit-on Mamba checkpoints from the MRU tail to the evict-first head of the
-cached segment in ``FreeKVCacheBlockQueue`` under memory pressure.
-
-When a multi-turn request hits a GDN/Mamba checkpoint published by an earlier
-turn and then publishes a newer checkpoint at a higher replay boundary, vLLM's
-``MambaManager`` retires the hit-on checkpoint block and returns it to the MRU
-tail of ``FreeKVCacheBlockQueue``, where it can outlive newer checkpoints.
-Under this flag, any superseded hit-on checkpoint (a hashed block not published
-by this request whose ``block_hash_num_tokens`` is strictly below this
-request's lowest replay boundary) is instead inserted right after the hashless
-head run of the free queue. It remains cached and hittable until evicted, and
-if more than ``_MAX_WALK`` hashless blocks sit at the head (no memory pressure)
-it keeps stock MRU placement. A hit-on checkpoint at or past the request's own
-replay boundary is still the conversation's live checkpoint and keeps stock
-placement.
+Invariant: never alters cached block contents or computation; only frees
+superseded hit-on checkpoints via ``BlockPool.free_blocks(..., evict_first=True)``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import time
 import weakref
-from collections.abc import Iterable, Sequence
-from functools import wraps
-from typing import Any
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
-from vllm_torchtpu import envs
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.single_type_kv_cache_manager import (
+    MambaManager,
+    SingleTypeKVCacheManager,
+)
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+
+from vllm_torchtpu.additional_config_flags import (
+    PREFIX_DEMOTE_STALE_CHECKPOINT_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
-_DEMOTE_FLAG = "_tpu_prefix_demote_stale_checkpoint"
-# Longest hashless run at the queue head walked before deciding the pool is not
-# under pressure (falling back to stock MRU placement).
-_MAX_WALK = 512
 _LOG_EVERY_S = 60.0
 
 STATS: dict[str, Any] = {
@@ -70,68 +68,6 @@ def _maybe_log(now: float) -> None:
         )
 
 
-def _link_after(queue: Any, anchor: Any, block: Any) -> None:
-    nxt = anchor.next_free_block
-    anchor.next_free_block = block
-    block.prev_free_block = anchor
-    block.next_free_block = nxt
-    nxt.prev_free_block = block
-    queue.num_free_blocks += 1
-
-
-def evict_first_anchor(queue: Any, max_walk: int = _MAX_WALK) -> Any:
-    """Return the node after which a cached block is the next cached block evicted.
-
-    Walks past the hashless run at the head of ``queue``. Returns ``None`` if
-    more than ``max_walk`` hashless blocks sit at the head (no memory pressure).
-    """
-    anchor = queue.fake_free_list_head
-    node = anchor.next_free_block
-    tail = queue.fake_free_list_tail
-    walked = 0
-    while node is not None and node is not tail and node.block_hash is None:
-        anchor = node
-        node = node.next_free_block
-        walked += 1
-        if walked > max_walk:
-            return None
-    return anchor
-
-
-def free_evict_first(
-    queue: Any, blocks: Iterable[Any], max_walk: int = _MAX_WALK
-) -> list[Any]:
-    """Decrement ``ref_cnt`` on ``blocks`` and enqueue newly freed cached blocks
-    at the evict-first end of the cached segment (after the hashless head).
-
-    Hashless blocks go to the head and every block falls back to stock MRU
-    placement when the pool is not under pressure. Returns the blocks placed
-    evict-first.
-    """
-    freed = []
-    for block in blocks:
-        block.ref_cnt -= 1
-        if block.ref_cnt == 0 and not block.is_null:
-            freed.append(block)
-    demoted = []
-    anchor: Any = None
-    for block in freed:
-        if block.block_hash is None:
-            _link_after(queue, queue.fake_free_list_head, block)
-            continue
-        if anchor is None:
-            anchor = evict_first_anchor(queue, max_walk)
-            if anchor is None:
-                anchor = False  # no pressure: plain MRU placement
-        if anchor is False:
-            _link_after(queue, queue.fake_free_list_tail.prev_free_block, block)
-        else:
-            _link_after(queue, anchor, block)
-            anchor = block  # preserve input order
-            demoted.append(block)
-    return demoted
-
-
 def live_boundary(replay_boundaries: Sequence[int], block_size: int) -> int | None:
     """Lowest block-aligned position at which this request publishes a checkpoint."""
     if not replay_boundaries or block_size <= 0:
@@ -144,14 +80,26 @@ def split_stale(
     blocks: Sequence[Any],
     pool: Any = None,
     live_from: int | None = None,
+    shared_boundary: int = 0,
 ) -> tuple[list[Any], list[Any], int]:
-    """Split retiring Mamba blocks into ``(keep, stale, live_count)``.
+    """Split retiring blocks into ``(keep, stale, live_count)``.
 
-    ``own`` maps ``block_id -> block`` for checkpoints published by this
-    request. A hashed non-null block belonging to ``pool`` that this request did
-    not publish came from a prefix hit; it is stale only when its covered token
-    count (``block_hash_num_tokens``) is strictly below ``live_from``.
+    Demotes only hashed, non-owned, non-foreign blocks strictly below
+    ``min(live_from, max_own_tokens)`` and not at ``shared_boundary``.
     """
+    max_own = max(
+        (
+            b.block_hash_num_tokens
+            for b in (own or {}).values()
+            if b.block_hash_num_tokens is not None
+        ),
+        default=None,
+    )
+    threshold = (
+        min(live_from, max_own)
+        if live_from is not None and max_own is not None
+        else None
+    )
     keep, stale, live = [], [], 0
     for block in blocks:
         owned = own.get(block.block_id) if own else None
@@ -167,7 +115,12 @@ def split_stale(
             and not block.is_null
         ):
             position = block.block_hash_num_tokens
-            if live_from is not None and position is not None and position < live_from:
+            if (
+                threshold is not None
+                and position is not None
+                and position < threshold
+                and not (shared_boundary > 0 and position == shared_boundary)
+            ):
                 stale.append(block)
                 continue
             live += 1
@@ -175,98 +128,66 @@ def split_stale(
     return keep, stale, live
 
 
-def _own(manager: Any) -> dict[str, dict[int, Any]]:
-    """Checkpoints published by each request: ``req_id -> {block_id: block}``."""
-    return manager.__dict__.setdefault("_tpu_demote_own_checkpoints", {})
+# TODO(https://github.com/vllm-project/vllm/pull/69626): Remove this spec/manager
+# subclass and the `prefix_demote_stale_checkpoint` additional_config key once
+# vllm-torchtpu pins a vLLM release that includes upstream superseded Mamba
+# state deprioritization.
+@dataclasses.dataclass(frozen=True)
+class DemoteStaleCheckpointMambaSpec(MambaSpec):
+    """Align-mode MambaSpec that demotes superseded hit-on checkpoints."""
 
 
-def _live_from(manager: Any) -> dict[str, int | None]:
-    """Per request: lowest block-aligned replay boundary it publishes."""
-    return manager.__dict__.setdefault("_tpu_live_from", {})
+class DemoteStaleCheckpointMambaManager(MambaManager):
+    """MambaManager subclass that frees superseded hit-on checkpoints evict-first."""
 
+    def __init__(
+        self, kv_cache_spec: MambaSpec, block_pool: BlockPool, **kwargs: Any
+    ) -> None:
+        super().__init__(kv_cache_spec, block_pool, **kwargs)
+        self._own_checkpoints: dict[str, dict[int, KVCacheBlock]] = {}
+        self._live_from: dict[str, int | None] = {}
+        self._shared_boundary: dict[str, int] = {}
 
-def queue_contract_ok() -> bool:
-    """Verify ``FreeKVCacheBlockQueue`` linked-list contract before patching."""
-    from vllm.v1.core.kv_cache_utils import (
-        BlockHashWithGroupId,
-        FreeKVCacheBlockQueue,
-        KVCacheBlock,
-    )
-
-    free, cached, stale = (KVCacheBlock(block_id=i) for i in (1, 2, 3))
-    cached.set_block_hash(BlockHashWithGroupId(b"cached"))
-    stale.set_block_hash(BlockHashWithGroupId(b"stale"))
-    stale.ref_cnt = 1
-    queue = FreeKVCacheBlockQueue([free, cached])
-    if free_evict_first(queue, [stale]) != [stale]:
-        return False
-    order = [queue.popleft() for _ in range(queue.num_free_blocks)]
-    return order == [free, stale, cached]
-
-
-def _release_with_demote(manager: Any, request_id: str, blocks: list[Any]) -> None:
-    keep, stale, live = split_stale(
-        _own(manager).get(request_id),
-        blocks,
-        manager.block_pool,
-        _live_from(manager).get(request_id),
-    )
-    STATS["kept_live"] += live
-    if keep:
-        manager.block_pool.free_blocks(keep)
-    if stale:
-        STATS["demote_calls"] += 1
-        STATS["demoted"] += len(
-            free_evict_first(manager.block_pool.free_block_queue, stale)
+    def _release_with_demote(
+        self, request_id: str, blocks: list[KVCacheBlock]
+    ) -> None:
+        keep, stale, live = split_stale(
+            self._own_checkpoints.get(request_id),
+            blocks,
+            self.block_pool,
+            self._live_from.get(request_id),
+            shared_boundary=self._shared_boundary.get(request_id, 0),
         )
-        _maybe_log(time.monotonic())
+        STATS["kept_live"] += live
+        if keep:
+            self.block_pool.free_blocks(keep)
+        if stale:
+            demoted = sum(1 for b in stale if not b.is_null and b.ref_cnt == 1)
+            self.block_pool.free_blocks(stale, evict_first=True)
+            STATS["demote_calls"] += 1
+            STATS["demoted"] += demoted
+            _maybe_log(time.monotonic())
 
-
-def patch_demote_stale_checkpoints() -> None:
-    """Install the stale-checkpoint demotion patch on ``MambaManager``."""
-    if not envs.VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT:
-        return
-    from vllm.utils.math_utils import cdiv
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        MambaManager,
-        SingleTypeKVCacheManager,
-    )
-
-    if getattr(MambaManager.cache_blocks, _DEMOTE_FLAG, False):
-        return
-    if not queue_contract_ok():
-        raise RuntimeError(
-            "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT=1 cannot be applied: "
-            "FreeKVCacheBlockQueue does not satisfy the expected linked-list contract."
-        )
-
-    original_cache_blocks = MambaManager.cache_blocks
-    original_remove_range = MambaManager._remove_blocks_in_range
-    original_remove_skipped = MambaManager.remove_skipped_blocks
-    original_pop = MambaManager.pop_blocks_for_free
-
-    @wraps(original_cache_blocks)
     def cache_blocks(
         self,
-        request: Any,
+        request: Request,
         num_tokens: int,
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
         if self.mamba_cache_mode != "align":
-            return original_cache_blocks(
-                self,
+            return super().cache_blocks(
                 request,
                 num_tokens,
                 retention_interval,
                 replay_boundaries=replay_boundaries,
             )
         request_id = request.request_id
-        _live_from(self)[request_id] = live_boundary(replay_boundaries, self.block_size)
+        self._live_from[request_id] = live_boundary(replay_boundaries, self.block_size)
+        self._shared_boundary[request_id] = request.shared_prefix_boundary
         before = self.num_cached_block.get(request_id, 0)
-        original_cache_blocks(
-            self,
+        super().cache_blocks(
             request,
             num_tokens,
             retention_interval,
@@ -276,7 +197,7 @@ def patch_demote_stale_checkpoints() -> None:
         blocks = self.req_to_blocks.get(request_id)
         if not blocks:
             return
-        own = _own(self).setdefault(request_id, {})
+        own = self._own_checkpoints.setdefault(request_id, {})
         for idx in range(before, min(after, len(blocks))):
             block = blocks[idx]
             if not block.is_null and block.block_hash is not None:
@@ -288,37 +209,32 @@ def patch_demote_stale_checkpoints() -> None:
                 own.setdefault(block.block_id, block)
 
     # Mirrors MambaManager._remove_blocks_in_range in
-    # vllm.v1.core.single_type_kv_cache_manager (vLLM v0.34.0). Cannot wrap the
-    # upstream method because it calls self.block_pool.free_blocks(removed)
-    # inline before returning; identical except release goes through
-    # _release_with_demote.
-    @wraps(original_remove_range)
+    # vllm.v1.core.single_type_kv_cache_manager (vLLM v0.34.0). Cannot call
+    # super() because it calls self.block_pool.free_blocks(freed) inline.
     def _remove_blocks_in_range(
         self, request_id: str, first_block: int, last_block: int
     ) -> None:
         if self.mamba_cache_mode != "align":
-            return original_remove_range(self, request_id, first_block, last_block)
+            return super()._remove_blocks_in_range(request_id, first_block, last_block)
         blocks = self.req_to_blocks.get(request_id, [])
         first_block = max(first_block, self._num_retired_blocks.get(request_id, 0))
         last_block = min(last_block, len(blocks))
         if first_block >= last_block:
             return
-        removed = []
+        removed: list[KVCacheBlock] = []
         for i in range(last_block - 1, first_block - 1, -1):
             if blocks[i].is_null:
                 continue
             removed.append(blocks[i])
             blocks[i] = self._null_block
         if removed:
-            _release_with_demote(self, request_id, removed)
+            self._release_with_demote(request_id, removed)
         self._num_retired_blocks[request_id] = last_block
 
     # Mirrors MambaManager.remove_skipped_blocks in
     # vllm.v1.core.single_type_kv_cache_manager (vLLM v0.34.0) for
-    # mamba_cache_mode == "align". Cannot wrap the upstream method because it
-    # frees blocks[last] inline; identical except release goes through
-    # _release_with_demote.
-    @wraps(original_remove_skipped)
+    # mamba_cache_mode == "align". Cannot call super() because it frees
+    # blocks[last_state_block_idx] inline.
     def remove_skipped_blocks(
         self,
         request_id: str,
@@ -326,8 +242,8 @@ def patch_demote_stale_checkpoints() -> None:
         num_prompt_tokens: int | None = None,
     ) -> None:
         if self.mamba_cache_mode != "align":
-            return original_remove_skipped(
-                self, request_id, processed_computed_tokens, num_prompt_tokens
+            return super().remove_skipped_blocks(
+                request_id, processed_computed_tokens, num_prompt_tokens
             )
         SingleTypeKVCacheManager.remove_skipped_blocks(
             self, request_id, processed_computed_tokens, num_prompt_tokens
@@ -341,25 +257,32 @@ def patch_demote_stale_checkpoints() -> None:
             if blocks[last] != self._null_block:
                 block = blocks[last]
                 blocks[last] = self._null_block
-                _release_with_demote(self, request_id, [block])
+                self._release_with_demote(request_id, [block])
 
-    @wraps(original_pop)
-    def pop_blocks_for_free(self, request_id: str) -> Any:
-        _live_from(self).pop(request_id, None)
-        _own(self).pop(request_id, None)
-        return original_pop(self, request_id)
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._live_from.pop(request_id, None)
+        self._own_checkpoints.pop(request_id, None)
+        self._shared_boundary.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
 
-    for fn in (
-        cache_blocks,
-        _remove_blocks_in_range,
-        remove_skipped_blocks,
-        pop_blocks_for_free,
-    ):
-        setattr(fn, _DEMOTE_FLAG, True)
-    MambaManager.cache_blocks = cache_blocks
-    MambaManager._remove_blocks_in_range = _remove_blocks_in_range
-    MambaManager.remove_skipped_blocks = remove_skipped_blocks
-    MambaManager.pop_blocks_for_free = pop_blocks_for_free
-    logger.info(
-        "Applied TPU patch: stale (hit-on) Mamba checkpoints freed evict-first."
+
+def maybe_demote_stale_checkpoint_mamba_spec(
+    spec: KVCacheSpec, vllm_config: "VllmConfig | None"
+) -> KVCacheSpec:
+    """Wrap an align-mode ``MambaSpec`` when stale-checkpoint demotion is enabled."""
+    if not additional_config_bool(vllm_config, PREFIX_DEMOTE_STALE_CHECKPOINT_KEY):
+        return spec
+    if type(spec) is not MambaSpec or spec.mamba_cache_mode != "align":
+        return spec
+    return DemoteStaleCheckpointMambaSpec(
+        **{f.name: getattr(spec, f.name) for f in dataclasses.fields(spec) if f.init}
+    )
+
+
+def register_demote_stale_checkpoint_mamba_spec() -> None:
+    """Register ``DemoteStaleCheckpointMambaSpec`` in vLLM's KV cache registry."""
+    KVCacheSpecRegistry.register(
+        DemoteStaleCheckpointMambaSpec,
+        DemoteStaleCheckpointMambaManager,
+        uniform_type_base_spec=MambaSpec,
     )
