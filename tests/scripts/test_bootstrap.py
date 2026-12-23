@@ -1188,7 +1188,7 @@ class TestBootstrapUnits(unittest.TestCase):
             ),
             (
                 "ready,oncall-fix,run-full-ci",
-                "pr+nightly-suite",
+                "pr+all",
                 (
                     ("build", "cpu", "build_wheels"),
                     ("tests", "integration", "perf", "verify"),
@@ -1287,13 +1287,43 @@ class TestBootstrapUnits(unittest.TestCase):
             ),
             (
                 {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"},
+                ("perf-full",),
+                "pr+perf-full",
+            ),
+            (
+                {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"},
+                ("perf-eval", "perf-full"),
+                "pr+perf-full",
+            ),
+            (
+                {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"},
+                ("functional",),
+                "pr+functional",
+            ),
+            (
+                {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"},
+                ("functional", "perf-eval"),
+                "pr+functional+perf-eval",
+            ),
+            (
+                {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"},
+                ("functional", "perf-full"),
+                "pr+all",
+            ),
+            (
+                {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"},
+                ("all",),
+                "pr+all",
+            ),
+            (
+                {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"},
                 ("nightly-suite",),
-                "pr+nightly-suite",
+                "pr+all",
             ),
             (
                 {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "releases/v0.32.0"},
                 ("precheck-only",),
-                "pr+nightly-suite",
+                "pr+all",
             ),
             (
                 {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "releases/foo"},
@@ -1347,7 +1377,16 @@ class TestBootstrapUnits(unittest.TestCase):
                 "pr",
             ),
             ({"CI_RUN_TPU": "1", "CI_EXTRAS": "perf-eval"}, (), "pr+perf-eval"),
-            ({"CI_RUN_TPU": "1", "CI_EXTRAS": "nightly-suite"}, (), "pr+nightly-suite"),
+            ({"CI_RUN_TPU": "1", "CI_EXTRAS": "perf-full"}, (), "pr+perf-full"),
+            ({"CI_RUN_TPU": "1", "CI_EXTRAS": "functional"}, (), "pr+functional"),
+            (
+                {"CI_RUN_TPU": "1", "CI_EXTRAS": "functional,perf-eval"},
+                (),
+                "pr+functional+perf-eval",
+            ),
+            ({"CI_RUN_TPU": "1", "CI_EXTRAS": "functional,perf-full"}, (), "pr+all"),
+            ({"CI_RUN_TPU": "1", "CI_EXTRAS": "all"}, (), "pr+all"),
+            ({"CI_RUN_TPU": "1", "CI_EXTRAS": "nightly-suite"}, (), "pr+all"),
             # /ci builds and post-cutover PR pushes ignore PR labels, including
             # combinations that would fail a pre-cutover PR push.
             (
@@ -2075,7 +2114,7 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertNotIn("NIGHTLY", perf_eval_stage1.uploads[0][2])
 
         # PR run-full-ci + oncall-fix: priority 12, oncall-fix warning, 2-stage
-        # pr+nightly-suite with NIGHTLY=1 substituted in both stages.
+        # pr+all with NIGHTLY=1 substituted in both stages.
         oncall_full = self._run_bootstrap(
             {
                 "BUILDKITE_PULL_REQUEST": "42",
@@ -2088,9 +2127,7 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertEqual(oncall_full.annotations[0][0], "warning")
         self.assertEqual(oncall_full.annotations[0][1], "oncall-fix")
         self.assertTrue(
-            oncall_full.annotations[1][2].startswith(
-                "CI suite: pr+nightly-suite [NIGHTLY=1]: "
-            )
+            oncall_full.annotations[1][2].startswith("CI suite: pr+all [NIGHTLY=1]: ")
         )
         oncall_stage1 = self._run_next_stage(oncall_full)
         self.assertEqual(
@@ -2709,8 +2746,8 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("tpu-pr/alice@example.com", ci_run_by_lane[_TESTS[0]])
         self._assert_fails_fast(ci_run.uploads)
 
-        # /ci run nightly-suite also runs in one stage, but reports every
-        # failure, as every nightly-suite build does.
+        # /ci run nightly-suite (compat alias for `all`) also runs in one stage,
+        # reporting every failure with both NIGHTLY=1 and HEAVY_PERF=1.
         ci_full = self._run_bootstrap(
             {
                 "CI_RUN_TPU": "1",
@@ -2719,9 +2756,7 @@ class TestBootstrapUnits(unittest.TestCase):
             }
         )
         ci_full_note = ci_full.annotations[0][2]
-        self.assertTrue(
-            ci_full_note.startswith("CI suite: pr+nightly-suite [NIGHTLY=1]")
-        )
+        self.assertTrue(ci_full_note.startswith("CI suite: pr+all [NIGHTLY=1]"))
         self.assertIn(
             ": /ci run: the CPU checks, test wheels and TPU lanes", ci_full_note
         )
@@ -2730,6 +2765,72 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertNotIn("upload_stages", ci_full_lanes)
         self.assertIn(_PERF[0], ci_full_lanes)
         self._assert_no_fail_fast(ci_full.uploads)
+
+        # Composable `/ci run` extras: functional (NIGHTLY=1, no perf),
+        # perf-full (HEAVY_PERF=1, NIGHTLY=0, fail-fast), and
+        # functional+perf-eval (NIGHTLY=1, light perf only / HEAVY_PERF=0).
+        ci_func = self._run_bootstrap(
+            {
+                "CI_RUN_TPU": "1",
+                "CI_EXTRAS": "functional",
+                "BUILDKITE_BUILD_AUTHOR_EMAIL": "Alice@Example.com",
+            }
+        )
+        self.assertTrue(
+            ci_func.annotations[0][2].startswith(
+                "CI suite: pr+functional [NIGHTLY=1]: "
+            )
+        )
+        self.assertNotIn(_PERF[0], [u[0] for u in ci_func.uploads])
+        self._assert_no_fail_fast(ci_func.uploads)
+
+        ci_pfull = self._run_bootstrap(
+            {
+                "CI_RUN_TPU": "1",
+                "CI_EXTRAS": "perf-full",
+                "BUILDKITE_BUILD_AUTHOR_EMAIL": "Alice@Example.com",
+            }
+        )
+        self.assertTrue(
+            ci_pfull.annotations[0][2].startswith(
+                "CI suite: pr+perf-full [heavy perf]: "
+            )
+        )
+        pfull_perf = json.loads(
+            [c for tag, c, _ in ci_pfull.uploads if tag == _PERF[0]][0]
+        )
+        pfull_ifs = [
+            s.get("if", "")
+            for g in pfull_perf["steps"]
+            for s in g.get("steps", [g])
+            if "Nightly" in s.get("label", "")
+        ]
+        self.assertTrue(pfull_ifs)
+        self.assertTrue(all('"1" == "1"' in cond for cond in pfull_ifs))
+        self._assert_fails_fast(ci_pfull.uploads)
+
+        ci_fpe = self._run_bootstrap(
+            {
+                "CI_RUN_TPU": "1",
+                "CI_EXTRAS": "functional,perf-eval",
+                "BUILDKITE_BUILD_AUTHOR_EMAIL": "Alice@Example.com",
+            }
+        )
+        self.assertTrue(
+            ci_fpe.annotations[0][2].startswith(
+                "CI suite: pr+functional+perf-eval [NIGHTLY=1] [no heavy perf]: "
+            )
+        )
+        fpe_perf = json.loads([c for tag, c, _ in ci_fpe.uploads if tag == _PERF[0]][0])
+        fpe_ifs = [
+            s.get("if", "")
+            for g in fpe_perf["steps"]
+            for s in g.get("steps", [g])
+            if "Nightly" in s.get("label", "")
+        ]
+        self.assertTrue(fpe_ifs)
+        self.assertTrue(all('"0" == "1"' in cond for cond in fpe_ifs))
+        self._assert_no_fail_fast(ci_fpe.uploads)
 
         # CI_PRECHECK=1 runs pr+cpu-only even on [skip ci] / docs-only.
         pre = self._run_bootstrap(
@@ -2794,7 +2895,7 @@ class TestBootstrapUnits(unittest.TestCase):
             self.assertNotIn("tpu-pr/", content)
         self._assert_fails_fast(mq_main.uploads)
 
-        # Merge queue on releases/vX.Y.Z always runs pr+nightly-suite [NIGHTLY=1]
+        # Merge queue on releases/vX.Y.Z always runs pr+all [NIGHTLY=1]
         # and does not query GitHub comments for /ci merge extras.
         mq_rel = self._run_bootstrap(
             {
@@ -2804,11 +2905,11 @@ class TestBootstrapUnits(unittest.TestCase):
             mq_marker=(("precheck-only",), "alice", None),
         )
         self.assertEqual(mq_rel.mq_extras_calls, [])
-        # Like every queue build, it runs in one stage. As a nightly-suite build
+        # Like every queue build, it runs in one stage. As a full nightly build
         # it reports every failure rather than stopping at the first.
         self.assertEqual(
             mq_rel.annotations[0][2],
-            "CI suite: pr+nightly-suite [NIGHTLY=1]: merge queue: the CPU checks, "
+            "CI suite: pr+all [NIGHTLY=1]: merge queue: the CPU checks, "
             "test wheels and TPU lanes start together; every step runs to the end",
         )
         mq_rel_lanes = [u[0] for u in mq_rel.uploads]
@@ -3583,8 +3684,51 @@ class TestBootstrapUnits(unittest.TestCase):
                 ),
             ),
             (
-                "nightly-suite",
-                "pr+nightly-suite",
+                "functional",
+                "pr+functional",
+                True,
+                (
+                    (mq_base, (), ("functional",)),
+                    (
+                        {"CI_RUN_TPU": "1", "CI_EXTRAS": "functional", **author},
+                        (),
+                        (),
+                    ),
+                ),
+            ),
+            (
+                "perf-full",
+                "pr+perf-full",
+                False,
+                (
+                    (mq_base, (), ("perf-full",)),
+                    (
+                        {"CI_RUN_TPU": "1", "CI_EXTRAS": "perf-full", **author},
+                        (),
+                        (),
+                    ),
+                ),
+            ),
+            (
+                "functional+perf-eval",
+                "pr+functional+perf-eval",
+                True,
+                (
+                    (mq_base, (), ("functional", "perf-eval")),
+                    (
+                        {
+                            "CI_RUN_TPU": "1",
+                            "CI_EXTRAS": "functional,perf-eval",
+                            **author,
+                        },
+                        (),
+                        (),
+                    ),
+                ),
+            ),
+            (
+                "all",
+                "pr+all",
                 True,
                 (
                     (
@@ -3596,11 +3740,31 @@ class TestBootstrapUnits(unittest.TestCase):
                         (),
                         (),
                     ),
+                    (mq_base, (), ("all",)),
                     (mq_base, (), ("nightly-suite",)),
+                    (mq_base, (), ("functional", "perf-full")),
+                    (
+                        {
+                            "CI_RUN_TPU": "1",
+                            "CI_EXTRAS": "all",
+                            **author,
+                        },
+                        (),
+                        (),
+                    ),
                     (
                         {
                             "CI_RUN_TPU": "1",
                             "CI_EXTRAS": "nightly-suite",
+                            **author,
+                        },
+                        (),
+                        (),
+                    ),
+                    (
+                        {
+                            "CI_RUN_TPU": "1",
+                            "CI_EXTRAS": "functional,perf-full",
                             **author,
                         },
                         (),

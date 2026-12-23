@@ -67,14 +67,20 @@ _PR_FETCH_DEPTHS = (20, 200, 1000)
 # Build meta-data key holding the diff-aware selection record (the skipped
 # steps among it), which `run_bootstrap` writes and every stage's upload reads.
 _DIFF_AWARE_META = "diff-aware"
-_LABEL_EXTRAS = {"run-perf-eval": "perf-eval", "run-full-ci": "nightly-suite"}
+_LABEL_EXTRAS = {"run-perf-eval": "perf-eval", "run-full-ci": "all"}
 _PR_SUITE_LABELS = ("skip-tpu-ci", *_LABEL_EXTRAS)
+# Composable PR/MQ suite extras:
+# - functional: NIGHTLY=1 functional tests (tests, integration, verify; no perf)
+# - perf-eval: light perf/eval lane (HEAVY_PERF=0)
+# - perf-full: full perf/eval lane (light + heavy, HEAVY_PERF=1)
+# - all (and backward-compatible alias nightly-suite): functional + perf-full
+_PR_SUITE_EXTRAS = ("functional", "perf-eval", "perf-full", "all", "nightly-suite")
 # The TPU generation extras are not merge extras: their v6e steps are expected
 # to fail, so a merge-queue build never runs them.
 _VALID_CI_EXTRAS = frozenset(
-    (*_LABEL_EXTRAS.values(), *tpu_generations.TPU_GENERATION_EXTRAS)
+    (*_PR_SUITE_EXTRAS, *tpu_generations.TPU_GENERATION_EXTRAS)
 )
-_VALID_MERGE_EXTRAS = frozenset((*_LABEL_EXTRAS.values(), "precheck-only"))
+_VALID_MERGE_EXTRAS = frozenset((*_PR_SUITE_EXTRAS, "precheck-only"))
 _CANARY_LEGS: dict[str, str] = {
     "torch-tpu": "torch-tpu",
     "torch_tpu": "torch-tpu",
@@ -367,8 +373,8 @@ class BuildContext:
     def extras(self) -> frozenset[str]:
         if self.is_merge_queue:
             if _RELEASE_BRANCH_RE.match(self.merge_queue_base_branch):
-                # releases always run the nightly suite
-                return frozenset({"nightly-suite"})
+                # releases always run the full nightly functional + perf gate
+                return frozenset({"all"})
             return frozenset(self.mq_extras)  # from the /ci merge marker
         from_labels = {
             _LABEL_EXTRAS[label] for label in self.labels if label in _LABEL_EXTRAS
@@ -615,8 +621,12 @@ _SUITE_ALIASES: dict[str, str] = {
     "integration": "vllm-canary",
 }
 
-# Two-stage PR suites (plus cpu-only). `run-perf-eval` and `run-full-ci` share
-# `_FULL_TPU`; `pr+full` also sets `NIGHTLY=1` via `Suite.nightly`.
+# Two-stage PR suites (plus cpu-only). Composable extras pick along two
+# orthogonal axes:
+# - Functional depth: default PR tests vs `functional` (`NIGHTLY=1`, diff-aware off).
+# - Perf/eval depth: none vs `perf-eval` (light) vs `perf-full` (light + heavy).
+# `all` (and backward-compatible `nightly-suite`) enables both `functional` and
+# `perf-full`.
 _PR_SUITES: dict[str, Suite] = {
     "cpu-only": Suite(
         "pr+cpu-only",
@@ -628,18 +638,62 @@ _PR_SUITES: dict[str, Suite] = {
         "PR: TPU waits for the CPU checks and the test wheels",
         stages=(_CPU_STAGE, _DEFAULT_TPU),
     ),
-    "pr+perf": Suite(
-        "pr+perf-eval",
-        "PR: TPU and perf/eval wait for the CPU checks and the test wheels",
-        stages=(_CPU_STAGE, _FULL_TPU),
-    ),
-    "pr+full": Suite(
-        "pr+nightly-suite",
-        "PR: full nightly suite waits for the CPU checks and the test wheels",
-        stages=(_CPU_STAGE, _FULL_TPU),
+    "pr+functional": Suite(
+        "pr+functional",
+        "PR: nightly functional TPU suite (no perf) waits for the CPU checks "
+        "and the test wheels",
+        stages=(_CPU_STAGE, _DEFAULT_TPU),
         nightly=True,
     ),
+    "pr+perf-eval": Suite(
+        "pr+perf-eval",
+        "PR: TPU and light perf/eval wait for the CPU checks and the test wheels",
+        stages=(_CPU_STAGE, _FULL_TPU),
+        heavy_perf=False,
+    ),
+    "pr+perf-full": Suite(
+        "pr+perf-full",
+        "PR: TPU and full perf/eval wait for the CPU checks and the test wheels",
+        stages=(_CPU_STAGE, _FULL_TPU),
+        heavy_perf=True,
+    ),
+    "pr+functional+perf-eval": Suite(
+        "pr+functional+perf-eval",
+        "PR: nightly functional TPU suite and light perf/eval wait for the "
+        "CPU checks and the test wheels",
+        stages=(_CPU_STAGE, _FULL_TPU),
+        nightly=True,
+        heavy_perf=False,
+    ),
+    "pr+all": Suite(
+        "pr+all",
+        "PR: full nightly functional and perf/eval suite waits for the CPU "
+        "checks and the test wheels",
+        stages=(_CPU_STAGE, _FULL_TPU),
+        nightly=True,
+        heavy_perf=True,
+    ),
 }
+
+
+def _pr_suite_for_extras(extras: Collection[str]) -> Suite:
+    """Resolve the PR-like `Suite` from the union of requested extras."""
+    want_all = "all" in extras or "nightly-suite" in extras
+    want_functional = want_all or "functional" in extras
+    want_heavy_perf = want_all or "perf-full" in extras
+    want_perf = want_heavy_perf or "perf-eval" in extras
+
+    if want_functional and want_heavy_perf:
+        return _PR_SUITES["pr+all"]
+    if want_functional and want_perf:
+        return _PR_SUITES["pr+functional+perf-eval"]
+    if want_functional:
+        return _PR_SUITES["pr+functional"]
+    if want_heavy_perf:
+        return _PR_SUITES["pr+perf-full"]
+    if want_perf:
+        return _PR_SUITES["pr+perf-eval"]
+    return _PR_SUITES["pr"]
 
 
 def choose_suite(ctx: BuildContext) -> Suite:
@@ -658,11 +712,7 @@ def choose_suite(ctx: BuildContext) -> Suite:
     if ctx.pipeline_profile and ctx.pipeline_profile.default_suite:
         return SUITES[ctx.pipeline_profile.default_suite]
     if ctx.is_pr_like:
-        if "nightly-suite" in ctx.extras:
-            return _PR_SUITES["pr+full"]
-        if "perf-eval" in ctx.extras:
-            return _PR_SUITES["pr+perf"]
-        return _PR_SUITES["pr"]
+        return _pr_suite_for_extras(ctx.extras)
     return SUITES["full"] if ctx.nightly_env or ctx.is_release else SUITES["default"]
 
 
