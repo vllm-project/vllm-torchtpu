@@ -889,10 +889,11 @@ def vmem_bytes(block: int, columns: int, tokens: int, page_tokens: int, stage_wo
     maxima, the word stage, the window's keys, the two one-chunk logit
     stages, the two recent buffers, the kept values and keys, the page
     ring and the pack matrix, plus Mosaic's own copies of a step's large values (pack tiles,
-    stacked bits, iotas), fitted to TPU7x compiles: about 168 KiB a row
-    beyond 2.25 MiB (Mosaic's totals: 66.89 MiB at 16 rows x 917504
-    columns, 64.44 at 32 x 376832, both with an 8K window)."""
-    own = max(0, block * 168 * 1024 - 2304 * 1024)
+    stacked bits, iotas), fitted to TPU7x compiles: about 88 KiB a row
+    beyond 1.125 MiB (Mosaic's totals: 66.29 MiB at 16 rows x 851968
+    columns, 67.36 at 32 x 430080, 65.59 at 64 x 180224, all with an 8K
+    window; the buckets also compile with a 16K window or 256-token pages)."""
+    own = max(0, block * 88 * 1024 - 1152 * 1024)
     return (block * columns * 4 + block * (columns // GROUP * LANES) * 4 + block * stage_words * 4
             + tokens * INDEX_DIM * 2 + 2 * block * INDEX_HEADS * LANES * 4
             + 2 * block * pipeline_pages(block, page_tokens) * page_tokens * 4 + 4 * block * GROUP * 4
