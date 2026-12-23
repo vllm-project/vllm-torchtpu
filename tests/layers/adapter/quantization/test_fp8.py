@@ -33,6 +33,7 @@ from vllm.model_executor.layers.attention.attention import set_default_quant_sca
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.quantization.fp8 import Fp8KVCacheMethod
 from vllm.model_executor.layers.quantization.kv_cache import KVCacheScaleParameter
+from vllm.model_executor.model_loader.weight_utils import maybe_remap_kv_scale_name
 
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
@@ -83,11 +84,21 @@ def test_fp8_attention_kv_cache_scales(
     assert isinstance(method, Fp8KVCacheMethod)
     method.create_weights(attn)
     params = dict(attn.named_parameters())
-    for name, val in (("k_scale", k_val), ("v_scale", v_val)):
-        if val is not None:
-            param = params[name]
-            assert isinstance(param, KVCacheScaleParameter)
-            param.weight_loader(param, torch.tensor(val))
+    if k_val is not None and v_val is None:
+        # Exercise legacy single `.kv_scale` -> `.attn.k_scale` name remapping.
+        prefix = "model.layers.0.self_attn"
+        full_params = {f"{prefix}.attn.{k}": v for k, v in params.items()}
+        remapped = maybe_remap_kv_scale_name(f"{prefix}.kv_scale", full_params)
+        assert remapped == f"{prefix}.attn.k_scale"
+        param = full_params[remapped]
+        assert isinstance(param, KVCacheScaleParameter)
+        param.weight_loader(param, torch.tensor(k_val))
+    else:
+        for name, val in (("k_scale", k_val), ("v_scale", v_val)):
+            if val is not None:
+                param = params[name]
+                assert isinstance(param, KVCacheScaleParameter)
+                param.weight_loader(param, torch.tensor(val))
     method.process_weights_after_loading(attn)
     assert attn._k_scale_float == pytest.approx(expected_k)
     assert attn._v_scale_float == pytest.approx(expected_v)

@@ -535,6 +535,24 @@ class TestCompressedTensorsQuantMethod:
         assert attn._k_scale_float == 2.0
         assert attn._v_scale_float == 0.5
 
+    def test_get_quant_method_attention_rejects_attn_head(self):
+        cfg = VllmCompressedTensorsConfig(
+            target_scheme_map={},
+            ignore=[],
+            quant_format="dense",
+            kv_cache_scheme={
+                "num_bits": 8,
+                "type": "float",
+                "strategy": "attn_head",
+                "symmetric": True,
+                "dynamic": False,
+            },
+        )
+        attn = Attention.__new__(Attention)
+        torch.nn.Module.__init__(attn)
+        with pytest.raises(NotImplementedError, match="attn_head"):
+            cfg.get_quant_method(attn, "model.layers.0.self_attn.attn")
+
     def test_get_quant_method_other_layer_returns_none(self):
         cfg = VllmCompressedTensorsConfig(
             target_scheme_map={}, ignore=[], quant_format="dense"
