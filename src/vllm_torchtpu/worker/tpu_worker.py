@@ -876,12 +876,9 @@ class TPUWorker(WorkerBase):
                 local_available / utils.GBYTES,
             )
             local_available = sized
-        available = utils.min_across_ep_dp(self.parallel_config, local_available)
-        if (
-            self.parallel_config.distributed_executor_backend == "external_launcher"
-            and (world_cpu_group := _world_cpu_group()) is not None
-        ):
-            available = utils.min_over_group(available, world_cpu_group)
+        available = utils.min_across_kv_cache_ranks(
+            self.parallel_config, local_available
+        )
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
         total_hbm_limit_cap_gb = round(budget.cap / utils.GBYTES, 2)

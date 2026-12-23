@@ -97,10 +97,14 @@ def _run_worker(result_dir: Path) -> None:
         )
         if dp_rank == 0:
             prompts = ["tok3 tok4 tok5"]
-            sampling_params = SamplingParams(temperature=0.0, max_tokens=4)
+            sampling_params = SamplingParams(
+                temperature=0.0, max_tokens=4, ignore_eos=True
+            )
         else:
             prompts = ["tok10 tok11 tok12 tok13 tok14 tok15", "tok20 tok21"]
-            sampling_params = SamplingParams(temperature=0.0, max_tokens=8)
+            sampling_params = SamplingParams(
+                temperature=0.0, max_tokens=8, ignore_eos=True
+            )
 
         outputs = llm.generate(prompts, sampling_params, use_tqdm=False)
         result["dp_rank"] = dp_rank

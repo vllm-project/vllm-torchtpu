@@ -175,7 +175,7 @@ Inside `your_script.py`, construct `LLM(..., distributed_executor_backend="exter
 
 The launcher must export these variables into every worker process:
 
-- `RANK`, `LOCAL_RANK`, `LOCAL_WORLD_SIZE` (`WORLD_SIZE` is exported from `ParallelConfig.world_size` if unset)
+- `RANK`, `LOCAL_RANK`, `LOCAL_WORLD_SIZE` (`WORLD_SIZE` is always set from `ParallelConfig.world_size`)
 - `MASTER_ADDR`, `MASTER_PORT`
 - `TORCH_TPU_TOPOLOGY`, `TORCH_TPU_SLICEBUILDER_ADDRESSES`
 

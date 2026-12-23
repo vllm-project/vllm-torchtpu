@@ -180,6 +180,10 @@ def test_actual_config_one_rank_external_launcher_uses_uni(
     monkeypatch, tmp_path
 ) -> None:
     model_dir = _write_tiny_model(tmp_path)
+    monkeypatch.setenv(
+        "VLLM_ENABLE_V1_MULTIPROCESSING",
+        os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1"),
+    )
     monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
     monkeypatch.setenv("WORLD_SIZE", "1")
     vllm_config = _make_vllm_config(

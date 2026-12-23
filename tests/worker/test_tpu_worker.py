@@ -2943,10 +2943,6 @@ def test_init_device_external_launcher_devices_per_host(monkeypatch, mode):
     assert actual_method == expected_init_method
 
 
-if __name__ == "__main__":
-    _run_spawn_probes()
-
-
 def test_update_weights_external_launcher_dp_indexes_by_global_rank() -> None:
     worker = TPUWorker.__new__(TPUWorker)
     received = []
@@ -2970,13 +2966,19 @@ def test_determine_available_memory_external_launcher_reduces_before_compact_mam
 ) -> None:
     local, world_min = 7 * utils.GBYTES, 5 * utils.GBYTES
     worker = _ep_dp_worker(
-        monkeypatch, dp_size=1, expert_parallel=False, local=local, peer=local
+        monkeypatch, dp_size=2, expert_parallel=True, local=local, peer=local
     )
     worker.parallel_config.distributed_executor_backend = "external_launcher"
 
     world_group = object()
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(
-        "vllm_torchtpu.worker.tpu_worker._world_cpu_group", lambda: world_group
+        "vllm.distributed.parallel_state.model_parallel_is_initialized", lambda: True
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_world_group",
+        lambda: SimpleNamespace(world_size=8, cpu_group=world_group),
     )
     seen_groups = []
 
@@ -2987,8 +2989,13 @@ def test_determine_available_memory_external_launcher_reduces_before_compact_mam
     monkeypatch.setattr(utils, "min_over_group", _fake_min_over_group)
 
     result = worker.determine_available_memory()
-    assert seen_groups[-1] == (local, world_group)
+    assert (local, world_group) in seen_groups
+    assert all(group is world_group for _, group in seen_groups)
     worker.model_runner.kv_cache_manager.size_compact_mamba_kv_cache.assert_called_once_with(
         world_min
     )
     assert result == world_min
+
+
+if __name__ == "__main__":
+    _run_spawn_probes()

@@ -635,6 +635,38 @@ def test_available_kv_cache_hbm_leaves_room_for_encoder_rows(monkeypatch):
     assert runner.kv_cache_manager._available_kv_cache_hbm() == 6 * utils.GBYTES
 
 
+def test_available_kv_cache_hbm_reduces_across_world_for_external_launcher(monkeypatch):
+    """Under external_launcher, hybrid override sizing reduces across the world
+    CPU group so TP ranks with HBM jitter do not diverge in block counts."""
+    local, world_min = 7 * utils.GBYTES, 5 * utils.GBYTES
+    budget = utils.HbmBudget(total_limit=0, total_used=0, cap=0, available=local)
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    runner = _build_mock_cpu_runner()
+    runner.vllm_config.parallel_config.distributed_executor_backend = (
+        "external_launcher"
+    )
+    world_group = object()
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.model_parallel_is_initialized", lambda: True
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_world_group",
+        lambda: SimpleNamespace(world_size=8, cpu_group=world_group),
+    )
+    seen = []
+
+    def _fake_min_over_group(value, group):
+        seen.append((value, group))
+        return world_min
+
+    monkeypatch.setattr(utils, "min_over_group", _fake_min_over_group)
+
+    assert runner.kv_cache_manager._available_kv_cache_hbm() == world_min
+    assert seen == [(local, world_group)]
+
+
 @pytest.mark.tpu_test
 class TestKVCacheManager:
     def setup_method(self):
