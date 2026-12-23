@@ -33,7 +33,6 @@ from typing import TYPE_CHECKING, Any, cast
 import jax
 import numpy as np
 import torch
-import torch.distributed as dist
 import torch_tpu  # noqa: F401
 import vllm.envs as vllm_envs
 
@@ -56,7 +55,6 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorStats,
 )
-from vllm.distributed.parallel_state import get_world_group
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
@@ -9089,8 +9087,7 @@ class TPUModelRunner(GPUModelRunner):
         ):
             for P in prompt_lens:
                 if pipeline:
-                    if envs.TPU_PP_MTP_WARMUP_BARRIER:
-                        self._pp_warmup_barrier(f"MTP prefill warmup P={P}")
+                    self._pp_warmup_barrier(f"MTP prefill warmup P={P}")
                     if not self._warmup_one_mtp_prefill(P):
                         raise RuntimeError(
                             f"MTP prefill warmup failed at P={P}; refusing to "
@@ -9309,8 +9306,7 @@ class TPUModelRunner(GPUModelRunner):
         own.
         """
         assert self._pp_handoff is not None
-        if envs.TPU_PP_WARMUP_BARRIER:
-            self._pp_warmup_barrier()
+        self._pp_warmup_barrier()
         started = time.perf_counter()
         for num_tokens in self.num_tokens_paddings:
             self._dummy_run(
@@ -9338,20 +9334,11 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     def _pp_warmup_barrier(self, what: str = "hand-off warmup") -> None:
-        """Meet every pipeline stage before the hand-off warmup
-        (TPU_PP_WARMUP_BARRIER), or before one prompt length of the MTP
-        prefill warmup (TPU_PP_MTP_WARMUP_BARRIER); ``what`` names it in
-        the log line.
-
-        Each stage compiles its standalone forwards on its own, so stages
-        reach the hand-off warmup as far apart as their compile times. A
-        barrier on the world group's CPU (gloo) group, after this stage's
-        device work has drained, absorbs that skew under the process group's
-        own timeout so the warmup starts with every stage compiled.
-        """
-        started = time.perf_counter()
+        """Drain device work before the CPU barrier so cross-stage compile
+        skew is absorbed under the CPU timeout rather than timing out warmup."""
         synchronize_device()
-        dist.barrier(group=get_world_group().cpu_group)
+        started = time.perf_counter()
+        utils.world_barrier(f"pipeline {what}")
         logger.info(
             "Pipeline %s barrier: waited %.1f s for the other stages",
             what,

@@ -668,6 +668,25 @@ def test_engines_in_other_namespaces_share_a_store_without_meeting(queues):
     ]
 
 
+def test_every_worker_meets_at_the_engines_barrier():
+    store = _store()
+    world = 4
+
+    def meet(rank):
+        engine = _engine(store, rank, world, 2)
+        engine.barrier()
+        engine.barrier()
+        return rank
+
+    assert _on_every_rank(world, meet) == list(range(world))
+
+
+def test_engine_barrier_times_out_when_a_rank_is_missing():
+    engine = _engine(_store(), 0, 2, 1, timeout=timedelta(seconds=0.5))
+    with pytest.raises((RuntimeError, TimeoutError)):
+        engine.barrier()
+
+
 def _parameters(function):
     return [
         (p.name, p.kind, p.default)
