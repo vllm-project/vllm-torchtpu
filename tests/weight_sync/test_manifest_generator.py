@@ -844,9 +844,10 @@ def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(NotImplementedError, match="fused shared experts"):
         generate_manifest(m_fused)
 
-    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "round_robin")
-    with pytest.raises(NotImplementedError, match="TPU_EXPERT_PLACEMENT"):
-        generate_manifest(Qwen2ForCausalLM())
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "/tmp/placement.json")
+    assert (
+        generate_manifest_dict(Qwen2ForCausalLM())["schema_version"] == "weight_mapping"
+    )
 
 
 def test_equal_width_gdn_in_proj_qkvz_tp2_round_trip() -> None:

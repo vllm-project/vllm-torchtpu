@@ -585,3 +585,67 @@ def test_initialize_kv_cache_builds_capture_only_when_enabled(monkeypatch, enabl
     else:
         built.assert_not_called()
         assert runner._routed_experts is None
+
+
+@pytest.mark.parametrize("vllm_gathers_dp_rows", [False, True])
+def test_placed_layers_return_logical_expert_ids_identical_to_unplaced(
+    monkeypatch, on_host, vllm_gathers_dp_rows
+):
+    """Under a non-trivial TPU_EXPERT_PLACEMENT permutation, RoutedExpertsCapture
+    returns logical checkpoint expert ids matching an unpermuted router."""
+    from vllm_torchtpu.layers.adapter.expert_placement import EXPERT_ORDER_ATTR
+
+    num_experts = 512
+    rng = np.random.default_rng(123)
+    orders = {
+        0: tuple(int(x) for x in rng.permutation(num_experts)),
+        2: tuple(int(x) for x in rng.permutation(num_experts)),
+    }
+    inv_orders = {}
+    for layer_id, order in orders.items():
+        slot_of = np.empty(num_experts, dtype=np.int32)
+        for slot, logical in enumerate(order):
+            slot_of[logical] = slot
+        inv_orders[layer_id] = torch.from_numpy(slot_of)
+
+    dp_size = 2 if vllm_gathers_dp_rows else 1
+    dp_rank = 1 if vllm_gathers_dp_rows else 0
+    model = capture_utils.make_moe_model(
+        dp_size=dp_size,
+        dp_rank=dp_rank,
+        vllm_gathers_dp_rows=vllm_gathers_dp_rows,
+    )
+    for layer_id, order in orders.items():
+        setattr(model[layer_id].routed_experts, EXPERT_ORDER_ATTR, order)
+
+    cap = _capture(monkeypatch, model)
+    try:
+        _begin(cap, ["req_a", "req_b"])
+        # Logical expert ids an unpermuted router would select.
+        logical_rows = capture_utils.expert_ids(16, num_experts=num_experts, seed=7)
+        # Physical slot ids that the permuted router actually selects.
+        slot_rows = logical_rows.clone()
+        for layer_id, slot_of in inv_orders.items():
+            slot_rows[:, layer_id, :] = slot_of[logical_rows[:, layer_id, :].long()]
+
+        if vllm_gathers_dp_rows:
+            other_rank = capture_utils.expert_ids(16, num_experts=num_experts, seed=99)
+            hook_rows = torch.cat([other_rank, slot_rows])
+        else:
+            hook_rows = slot_rows
+
+        capture_utils.model_forward(model, hook_rows)
+        cap.take_forward(16, 10)
+        pending = cap.prepare_output(
+            ["req_a", "req_b"],
+            {"req_a": 6, "req_b": 4},
+            {},
+            np.zeros(2, dtype=np.int32),
+        )
+        assert pending is not None
+        outputs = pending.process_output([[1], [2]])
+
+        assert np.array_equal(outputs["req_a"].rows, logical_rows[:6].numpy())
+        assert np.array_equal(outputs["req_b"].rows, logical_rows[6:10].numpy())
+    finally:
+        cap.close()

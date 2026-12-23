@@ -347,6 +347,49 @@ def _forward_tables_reach_the_host_on_tpu(num_experts):
     assert np.array_equal(next_rows.numpy().astype(np.int32), next_expected.numpy())
 
 
+@pytest.mark.parametrize("num_forwards", [1, 2])
+def test_placed_expert_orders_remap_slots_to_logical_ids_on_host(on_host, num_forwards):
+    """Under TPU_EXPERT_PLACEMENT, capture() records physical slot ids inside
+    the compiled forward, and HostSnapshot.wait() remaps placed layers back to
+    logical checkpoint expert ids in place on the host while leaving unplaced
+    layers untouched."""
+    num_experts = 512
+    rng = np.random.default_rng(42)
+    order0 = tuple(int(x) for x in rng.permutation(num_experts))
+    order2 = tuple(int(x) for x in rng.permutation(num_experts))
+    # Layer 0 and 2 placed; layer 1 unplaced.
+    capturer = make_capturer(
+        num_experts=num_experts,
+        placed_expert_orders={0: order0, 2: order2},
+    )
+    graphs: list = []
+    forward = _compile_like_vllm(_bound_model(capturer), graphs)
+
+    slot_parts = []
+    for i in range(num_forwards):
+        bucket, real = 16, 7 + i
+        slots = expert_ids(bucket, num_experts=num_experts, seed=10 + i)
+        _run(forward, slots)
+        capturer.take_forward(bucket, real)
+        slot_parts.append(slots[:real])
+
+    total_tokens = sum(p.shape[0] for p in slot_parts)
+    snapshot_rows = capturer.snapshot_routing_data(total_tokens)
+    snapshot = capturer.take_snapshot()
+    snapshot.wait()
+
+    all_slots = torch.cat(slot_parts, dim=0)
+    expected = all_slots.clone()
+    expected[:, 0, :] = torch.tensor(order0, dtype=torch.int32)[
+        all_slots[:, 0, :].long()
+    ]
+    expected[:, 2, :] = torch.tensor(order2, dtype=torch.int32)[
+        all_slots[:, 2, :].long()
+    ]
+    assert torch.equal(snapshot_rows.to(torch.int32), expected)
+    assert len(graphs) == 1
+
+
 @pytest.mark.tpu_test
 @pytest.mark.spawns_tpu_workers
 @pytest.mark.parametrize("num_experts", [256, 512])
