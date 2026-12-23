@@ -370,6 +370,7 @@ def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, resi
             aux_hidden_states: list) -> torch.Tensor:
     """Layers first..59 of a WS step: the served front of layer `first` (input norm + residual add + qkv), the program,
     the aux hidden states, the final norm."""
+    from vllm_torchtpu import envs
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
 
     first = plan.ws_cfg["first"]
@@ -381,7 +382,8 @@ def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, resi
         if lo < t < hi:
             op = plan.ws_ops[b]
     _, resid, aux = op(*operands(inner, plan, step, qkv0, res0))
+    copy = envs.TPU_MINIMAX_M3_MK_WS_AUX_COPY
     for k, _ in enumerate(plan.ws_cfg["aux"]):
-        aux_hidden_states.append(aux[k])
+        aux_hidden_states.append(aux[k].clone() if copy else aux[k])
     # the last layer's qkv is a stand-in; the stream is the residual (the served final norm adds nothing)
     return inner.norm(resid)

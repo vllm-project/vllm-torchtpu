@@ -664,6 +664,8 @@ class MiniMaxM3Model(nn.Module):
         its own tensor. Host side: warm-ups that take the aux states shape
         their dummies alike, since a compiled call guards on their storage
         offsets."""
+        if envs.TPU_MINIMAX_M3_MK_WS_AUX_COPY:
+            return 0
         plan = mkb_backbone.pick(self, num_tokens)
         if (
             plan is None

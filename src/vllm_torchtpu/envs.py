@@ -496,6 +496,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_MODE: str = "full"
     TPU_MINIMAX_M3_MK_WS_BUCKETS: str = "32,64,96"
     TPU_MINIMAX_M3_MK_WS_PAD: str = ""
+    TPU_MINIMAX_M3_MK_WS_AUX_COPY: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
     TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
@@ -4206,6 +4207,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the backbone (layers 0..59 + final norm) to dst rows and slices the hidden / aux outputs back, so the drafter,
     # LM head and sampler stay at src. Empty (default): every WS bucket has its own program.
     "TPU_MINIMAX_M3_MK_WS_PAD": lambda: os.getenv("TPU_MINIMAX_M3_MK_WS_PAD", ""),
+    # MODE=ws: the whole-step program's aux hidden states leave the backbone as
+    # their own tensors (a copy inside the program), not as views into its
+    # [A, T, H] output, which the next compiled program (the drafter or the
+    # fused post-backbone one) would first materialize in a separate program.
+    "TPU_MINIMAX_M3_MK_WS_AUX_COPY": env_bool(
+        "TPU_MINIMAX_M3_MK_WS_AUX_COPY", default=False
+    ),
 }
 
 
