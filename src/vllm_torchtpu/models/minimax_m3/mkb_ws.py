@@ -187,10 +187,10 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
     return nl
 
 
-# EP tail gmm_decode_stream slots per T (a DMA pipeline depth: same bits); 3 elsewhere (T96 fits: see ws_period
-# SCORES_SCOPED / SHARE_XA, bf16 gate). T48 / T64 keep 4 weight chunks in flight: the routed stream runs near the HBM
-# roofline there and the 4th slot fits next to the program (deviceless AOT); 5-6 slots measured slower.
-EP_SLOTS = {48: 4, 64: 4}
+# EP tail gmm_decode_stream slots per T (a DMA pipeline depth: same bits); 3 elsewhere (T16). 4 weight chunks in
+# flight at T32-T96 (the 4th slot fits next to the program: deviceless AOT): with MKB_EP_OVERLAP knob e they all stream
+# under the shared expert / replica moves / route prep; 5-6 slots measured slower at T48 / T64.
+EP_SLOTS = {32: 4, 48: 4, 64: 4, 80: 4, 96: 4}
 
 
 def envs_kv_stack() -> bool:
