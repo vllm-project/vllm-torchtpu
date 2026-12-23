@@ -28,9 +28,9 @@ from vllm.config import VllmConfig
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
-    EMIT_PLACEMENT_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
 )
+from vllm_torchtpu.additional_config_sections import EMIT_PLACEMENT_KEY
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.executors import ray_rendezvous

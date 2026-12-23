@@ -21,13 +21,15 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from vllm_torchtpu.additional_config_flags import (
+    additional_config_bool,
+    routing_moe_gmm_vmem_fraction,
+)
+from vllm_torchtpu.additional_config_sections import (
     ATTN_BATCHED_RPA_KEY,
     DENSE_SEQUENCE_PARALLEL_KEY,
     EMIT_PLACEMENT_KEY,
     MOE_REMOTE_SCATTER_KEY,
     ROUTING_MOE_GMM_VMEM_FRACTION_KEY,
-    additional_config_bool,
-    routing_moe_gmm_vmem_fraction,
 )
 
 if TYPE_CHECKING:

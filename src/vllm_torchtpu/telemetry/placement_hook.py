@@ -19,10 +19,8 @@ import contextlib
 from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any
 
-from vllm_torchtpu.additional_config_flags import (
-    EMIT_PLACEMENT_KEY,
-    additional_config_bool,
-)
+from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import EMIT_PLACEMENT_KEY
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.platforms.build_app_patch import wrap_build_app
 from vllm_torchtpu.telemetry.placement_emitter import publish_placement

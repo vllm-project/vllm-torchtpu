@@ -78,6 +78,7 @@ from vllm.models.muse_spark.common.layers import (
 )
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.additional_config_sections import SILU_BF16_KEY
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.custom_ops.fp32_matmul_op import (
     fp32_matmul,
@@ -95,10 +96,7 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedFusedMoEMethod,
     VllmUnquantizedLinearMethod,
 )
-from vllm_torchtpu.moe_reference_parity import (
-    SILU_BF16_KEY,
-    get_moe_reference_parity,
-)
+from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 
 from .layers import (
     MuseRMSNorm,

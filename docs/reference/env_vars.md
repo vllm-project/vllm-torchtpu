@@ -4,6 +4,8 @@ All environment variables read by `vllm-torchtpu` are declared and validated in 
 
 At startup, `vllm-torchtpu` reports set environment variables that neither vLLM nor this package reads, and suggests the closest name for a likely typo. `--fail-on-environ-validation` turns the report into an error.
 
+`--additional-config` sections in this package's namespaces, every `tpu_*` key and the name of every model package under `models/` (such as `qwen4_exp`), are checked strictly: at engine start, for every model, a key in those namespaces that no reader in the installed build claims fails with an error that names the sections the build reads ([`additional_config_sections.py`](https://github.com/vllm-project/vllm-torchtpu/blob/main/src/vllm_torchtpu/additional_config_sections.py)). Other keys keep vLLM's pass-through.
+
 ---
 
 ## 1. Platform, Runtime & Compilation Cache

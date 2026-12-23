@@ -65,6 +65,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from vllm_torchtpu import config_section, envs
+from vllm_torchtpu.additional_config_sections import TPU_MULTIPORT_DP_KEY
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -72,7 +73,7 @@ logger = init_logger(__name__)
 # The --additional-config section. Launch topology only: each engine compiles
 # the same programs as under internal-LB DP, so runner/utils.py keeps it out of
 # the compile-cache key.
-SECTION = "tpu_multiport_dp"
+SECTION = TPU_MULTIPORT_DP_KEY
 
 
 @dataclasses.dataclass(frozen=True)
