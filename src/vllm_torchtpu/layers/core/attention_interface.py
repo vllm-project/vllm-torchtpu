@@ -1278,7 +1278,7 @@ def sparse_mla_attention_dcp_unified(
     k_pe: jax.Array | None,
     kv_cache: jax.Array,
     local_topk_indices: jax.Array,
-    seq_lens: jax.Array,
+    seq_lens: jax.Array | None,
     block_tables: jax.Array,
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
@@ -1312,7 +1312,7 @@ def sparse_mla_attention_dcp_unified(
             f"{local_topk_indices.shape[0]}"
         )
     if not skip_kv_update:
-        assert kv_c_normed is not None and k_pe is not None
+        assert kv_c_normed is not None and k_pe is not None and seq_lens is not None
 
     replicated_3d = P(None, None, None)
     cache_spec = sparse_mla_cache_partition_spec(dcp_size, dcp_axis_name)
@@ -1323,6 +1323,9 @@ def sparse_mla_attention_dcp_unified(
     )
     k_pe_arg = (
         k_pe if k_pe is not None else jnp.zeros((1, q_pe.shape[-1]), dtype=q_pe.dtype)
+    )
+    seq_lens_arg = (
+        seq_lens if seq_lens is not None else jnp.zeros((1,), dtype=jnp.int32)
     )
     in_specs = (
         replicated_3d,
@@ -1439,7 +1442,7 @@ def sparse_mla_attention_dcp_unified(
         k_pe_arg,
         kv_cache,
         local_topk_indices,
-        seq_lens,
+        seq_lens_arg,
         block_tables,
         query_start_loc,
         request_distribution,
@@ -1968,7 +1971,7 @@ def sparse_mla_attention_dcp(
     kv_cache_nope: jax.Array,
     kv_cache_rope: jax.Array,
     local_topk_indices: jax.Array,
-    seq_lens: jax.Array,
+    seq_lens: jax.Array | None,
     block_tables: jax.Array,
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
@@ -2044,13 +2047,16 @@ def sparse_mla_attention_dcp(
         f"{rope_dim}"
     )
     if not skip_kv_update:
-        assert kv_c_normed is not None and k_pe is not None
+        assert kv_c_normed is not None and k_pe is not None and seq_lens is not None
     kv_c_arg = (
         kv_c_normed
         if kv_c_normed is not None
         else jnp.zeros((1, lkv_dim), dtype=ql_nope.dtype)
     )
     k_pe_arg = k_pe if k_pe is not None else jnp.zeros((1, rope_dim), dtype=q_pe.dtype)
+    seq_lens_arg = (
+        seq_lens if seq_lens is not None else jnp.zeros((1,), dtype=jnp.int32)
+    )
 
     replicated_3d = P(None, None, None)
     cache_spec = sparse_mla_cache_partition_spec(dcp_size, dcp_axis_name)
@@ -2206,7 +2212,7 @@ def sparse_mla_attention_dcp(
         kv_cache_nope,
         kv_cache_rope,
         local_topk_indices,
-        seq_lens,
+        seq_lens_arg,
         block_tables,
         query_start_loc,
         request_distribution,
