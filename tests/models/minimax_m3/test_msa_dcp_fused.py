@@ -259,7 +259,8 @@ def test_fused_pair_issue8_table_in_smem(ctx, pad, call):
     the page table as a scalar operand under OPT "rows": bit for bit the call
     without them, every DMA semaphore 0 at exit."""
     opt = f"{_SERVED_PAIR}+pes"
-    _run("fp4", ctx, pad, "0", f"maxfree,close,checksems,pps128,opt={opt},vs={opt},{call}")
+    modes = f"maxfree,close,checksems,pps128,opt={opt},vs={opt},{call}"
+    _run("fp4", ctx, pad, "0", modes)
 
 
 def test_fused_pair_early_send_hook_before_store_detected():

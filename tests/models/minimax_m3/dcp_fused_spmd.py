@@ -51,13 +51,13 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
 )
 
 PAGE, D, HL, TOPK, DCP, ROWS = 128, 128, 8, 16, 2, 8
+SCALE = D**-0.5
 # Keyword arguments of the fused call under test ("u8" / "smem" modes).
 _UNDER_TEST: dict = {}
 
 
 def _fused_under_test(*a, **k):
     return msa_dcp_fused.fused_attend_and_merge(*a, **_UNDER_TEST, **k)
-SCALE = D**-0.5
 
 
 def step(ctx, pad, rng, pps=0):
