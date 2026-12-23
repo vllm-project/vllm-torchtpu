@@ -25,6 +25,17 @@ def l2_norm(x: jax.Array, eps: float = 1e-6) -> jax.Array:
     return (x_f32 / norm).astype(x.dtype)
 
 
+def gated_rms_norm_silu(
+    x: jax.Array, z: jax.Array, weight: jax.Array, eps: float
+) -> jax.Array:
+    """RMSNormGated (norm before a silu gate) over the last axis, in float32,
+    in the op order of gdn_attention.gated_rms_norm_silu."""
+    variance = jnp.sum(x * x, axis=-1, keepdims=True) * jnp.float32(1 / x.shape[-1])
+    out = x * jax.lax.rsqrt(variance + jnp.float32(eps))
+    out = out * weight
+    return out * (z / (jnp.float32(1) + jnp.exp(-z)))
+
+
 def get_mask_dtype(dtype: jnp.dtype) -> jax.typing.DTypeLike:
     match jnp.dtype(dtype).itemsize:
         case 4:

@@ -96,10 +96,24 @@ class GDNConfig:
     raw_rows: int = 0
     raw_align: int = 0
     raw_ba_column: int = 0
+    # Gated RMSNorm epilogue (raw inputs only): when set, the kernel writes
+    # RMSNormGated(out, z) (norm before a silu gate, over each value head)
+    # with this epsilon, z read from the raw block's columns
+    # [dim_size, dim_size + v_dim_size), right after q/k/v.
+    norm_eps: float | None = None
 
     @property
     def raw(self) -> bool:
         return self.raw_rows > 0
+
+    @property
+    def gated_norm(self) -> bool:
+        return self.norm_eps is not None
+
+    @property
+    def raw_width(self) -> int:
+        """Columns of the raw row block: q/k/v, and z for the gated norm."""
+        return self.dim_size + (self.v_dim_size if self.gated_norm else 0)
 
     @property
     def pair_v_heads(self) -> bool:
@@ -233,6 +247,8 @@ class GDNConfig:
             suffix += "_beta_scaled"
         if self.raw:
             suffix += "_raw"
+        if self.gated_norm:
+            suffix += "_norm"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
             f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"
@@ -332,6 +348,12 @@ class GDNConfig:
                 b_act=pltpu.VMEM(act + (self.num_lanes,), jnp.float32),
                 a_act=pltpu.VMEM(act + (self.num_lanes,), jnp.float32),
             )
+            if self.gated_norm:
+                # One value head per sublane: the kernel output's layout
+                # (padded to a full sublane tile below 8 heads).
+                raw_scratch["z_stage"] = pltpu.VMEM(
+                    stage[:1] + (self.num_v_heads, self.v_head_dim), jnp.float32
+                )
 
         return dict(
             carry_conv_scratch_ref=carry_conv_scratch,

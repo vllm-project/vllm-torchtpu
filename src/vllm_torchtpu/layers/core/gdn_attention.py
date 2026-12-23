@@ -32,6 +32,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.kernels.gdn.v3 import compute_gdn as gdn_v3_compute
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
 from vllm_torchtpu.utils import get_mesh_shape_product
 
@@ -862,6 +863,8 @@ def run_jax_gdn_attention_pooled_local(
     conv_weight_transposed: bool = False,
     raw_ba_column: int | None = None,
     single_launch: bool = False,
+    norm_weight: jnp.ndarray | None = None,
+    norm_eps: float | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -903,6 +906,8 @@ def run_jax_gdn_attention_pooled_local(
         conv_weight_transposed=conv_weight_transposed,
         raw_ba_column=raw_ba_column,
         single_launch=single_launch,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
     )
     return pool.reshape(pool_shape), output
 
@@ -1096,14 +1101,13 @@ def gated_rms_norm_silu(
     """vLLM's RMSNormGated (norm_before_gate, silu gate) over the last axis,
     with the op sequence torch_tpu lowers its forward_static to, so the result
     matches it bit for bit."""
-    out_dtype = x.dtype
-    x = x.astype(jnp.float32)
-    variance = jnp.sum(x * x, axis=-1, keepdims=True) * jnp.float32(1 / x.shape[-1])
-    out = x * jax.lax.rsqrt(variance + jnp.float32(eps))
-    out = out * weight.astype(jnp.float32)
-    z = z.astype(jnp.float32)
-    out = out * (z / (jnp.float32(1) + jnp.exp(-z)))
-    return out.astype(out_dtype)
+    out = gdn_v3_compute.gated_rms_norm_silu(
+        x.astype(jnp.float32),
+        z.astype(jnp.float32),
+        weight.astype(jnp.float32),
+        eps,
+    )
+    return out.astype(x.dtype)
 
 
 def run_jax_gdn_block_pooled_local(
@@ -1141,11 +1145,12 @@ def run_jax_gdn_block_pooled_local(
     the kernel's operand prep and the gated norm all live in this one jax
     region, so XLA reads every operand straight from the projection output
     and writes the normed ``[num_tokens, n_v * d_v]`` operand out_proj takes.
+    With raw inputs (and lane-aligned value heads) the kernel also reads z
+    and applies the gated norm.
     """
     num_tokens = mixed_qkvzba.shape[0]
     qkv_size = 2 * n_kq * d_k + n_v * d_v
     z_end = qkv_size + n_v * d_v
-    z = mixed_qkvzba[:, qkv_size:z_end]
     # The kernels read q/k/v and the b|a lane tile straight from the
     # projection output when its rows and columns fall on HBM tiles.
     raw = (
@@ -1156,6 +1161,8 @@ def run_jax_gdn_block_pooled_local(
         and mixed_qkvzba.shape[1] >= z_end + _LANE_TILE
         and 2 * n_v <= _LANE_TILE
     )
+    # The kernel stages z one lane-aligned value head at a time.
+    fused_norm = raw and d_v % _LANE_TILE == 0
     if raw:
         qkv = b = a = mixed_qkvzba
     else:
@@ -1190,7 +1197,12 @@ def run_jax_gdn_block_pooled_local(
         conv_weight_transposed=True,
         raw_ba_column=z_end if raw else None,
         single_launch=raw and num_tokens <= _SINGLE_LAUNCH_MAX_TOKENS,
+        norm_weight=norm_weight if fused_norm else None,
+        norm_eps=norm_eps if fused_norm else None,
     )
+    if fused_norm:
+        return pool, core.reshape(num_tokens, n_v * d_v)
+    z = mixed_qkvzba[:, qkv_size:z_end]
     normed = gated_rms_norm_silu(
         core.reshape(num_tokens, n_v, d_v),
         z.reshape(num_tokens, n_v, d_v),

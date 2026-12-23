@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """run_jax_gdn_block_pooled splits the fused projection output, runs the
-pooled GDN kernel entry and applies the gated norm.
+pooled GDN kernel entry and applies the gated norm (in the kernel when the
+projection output is handed over raw).
 
 The kernel entry is replaced by a stand-in, so these run on CPU with a
 one-device mesh.
@@ -124,6 +125,7 @@ def test_block_splits_the_projection_and_norms_the_kernel_output(monkeypatch):
     assert seen["kwargs"]["conv_weight_transposed"]
     assert seen["kwargs"]["raw_ba_column"] is None
     assert not seen["kwargs"]["single_launch"]
+    assert seen["kwargs"]["norm_eps"] is None
     assert out.shape == (T, N_V * D) and out.dtype == jnp.bfloat16
 
     ref = RMSNormGated.forward_static(
@@ -169,16 +171,18 @@ def test_block_hands_a_tile_aligned_projection_output_over_raw(monkeypatch):
     z_end = 2 * d + 2 * n_v * d  # q | k | v | z, a whole number of lane tiles
     rng = np.random.default_rng(2)
     x = jnp.asarray(rng.standard_normal((tokens, z_end + 128)), jnp.bfloat16)
-    seen = _stub_kernel_entry(monkeypatch, jnp.zeros((tokens, n_v * d), jnp.bfloat16))
+    core = jnp.asarray(rng.standard_normal((tokens, n_v * d)), jnp.bfloat16)
+    seen = _stub_kernel_entry(monkeypatch, core)
     ops = _operands()
-    gdn_attention.run_jax_gdn_block_pooled_local(
+    norm_weight = jnp.ones((d,), jnp.bfloat16)
+    _, out = gdn_attention.run_jax_gdn_block_pooled_local(
         x,
         ops["recurrent_state"],
         jnp.zeros((4, 1, 2 * d + n_v * d), jnp.float32),
         None,
         ops["j_A_log"],
         ops["j_dt_bias"],
-        jnp.ones((d,), jnp.bfloat16),
+        norm_weight,
         ops["query_start_loc"],
         ops["state_indices"],
         ops["distribution"],
@@ -195,3 +199,7 @@ def test_block_hands_a_tile_aligned_projection_output_over_raw(monkeypatch):
     assert qkv is x and b is x and a is x
     assert seen["kwargs"]["raw_ba_column"] == z_end
     assert seen["kwargs"]["single_launch"]
+    # The kernel applies the gated norm, reading z from the raw output.
+    assert seen["kwargs"]["norm_weight"] is norm_weight
+    assert seen["kwargs"]["norm_eps"] == EPS
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(core))

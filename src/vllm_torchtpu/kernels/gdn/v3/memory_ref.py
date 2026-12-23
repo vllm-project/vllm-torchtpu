@@ -52,6 +52,8 @@ class ConvWeightsRef:
 class GDNWeightsRef:
     a_log: Any
     dt_bias: Any
+    # [1, v_head_dim] gated-norm weight (`GDNConfig.gated_norm`).
+    norm: Any | None = None
 
 
 @jax.tree_util.register_dataclass
@@ -613,10 +615,10 @@ def create_allocs(
             align=cfg.raw_align,
         )
         qkv_alloc = raw_partial(
-            spec=block_spec_partial(block_shape=(cfg.raw_rows, cfg.dim_size)),
+            spec=block_spec_partial(block_shape=(cfg.raw_rows, cfg.raw_width)),
             dtype_or_type=qkv_ref,
             column=0,
-            width=cfg.dim_size,
+            width=cfg.raw_width,
         )
         # b and a share one lane tile of the source; each reads it.
         b_alloc, a_alloc = (

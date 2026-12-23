@@ -36,26 +36,58 @@ logger = init_logger(__name__)
 
 
 def _load_raw_rows(
-    block_ref: jax.Ref,  # [rows, width] raw row block (RowBlockInBufferedRef)
+    block_ref: jax.Ref,  # [rows, block width] raw row block (RowBlockInBufferedRef)
     stage_ref: jax.Ref,  # [rows + chunk, 1, width] float32 scratch
     metadata_ref: memory_ref.MetadataRef,
     p_id: jax.Array,
     cfg: config.GDNConfig,
 ) -> jax.Array:
-    """Casts a raw row block to float32 and gathers each sequence's rows.
+    """Casts a raw row block's first `width` columns to float32 and gathers
+    each sequence's rows.
 
     Returns [seq_tile_size, chunk_size, 1, width] float32, what the prepared
     [tokens, 1, width] input's slot would hold (the same exact cast). Rows past
     a sequence's real size hold neighbouring rows; the kernel masks them.
     """
-    rows, width = block_ref.shape
-    start = memory_ref.raw_block_start(
-        metadata_ref, p_id, rows, cfg.raw_align, cfg.batch_size
-    )
+    rows = block_ref.shape[0]
+    width = stage_ref.shape[-1]
     for col in range(0, width, cfg.num_lanes):
         stage_ref[pl.ds(0, rows), 0, col : col + cfg.num_lanes] = block_ref[
             :, col : col + cfg.num_lanes
         ].astype(jnp.float32)
+    return _gather_seq_rows(stage_ref, rows, metadata_ref, p_id, cfg)
+
+
+def _load_raw_z(
+    block_ref: jax.Ref,  # [rows, raw_width] raw row block
+    stage_ref: jax.Ref,  # [rows + chunk, num_v_heads, v_head_dim] float32
+    metadata_ref: memory_ref.MetadataRef,
+    p_id: jax.Array,
+    cfg: config.GDNConfig,
+) -> jax.Array:
+    """Returns z, columns [dim_size, dim_size + v_dim_size) of the raw rows, as
+    [seq_tile_size, chunk_size, num_v_heads, v_head_dim] float32: the layout
+    of the kernel's output, one value head per sublane."""
+    rows = block_ref.shape[0]
+    for head in range(cfg.num_v_heads):
+        col = cfg.dim_size + head * cfg.v_head_dim
+        stage_ref[pl.ds(0, rows), head, :] = block_ref[
+            :, col : col + cfg.v_head_dim
+        ].astype(jnp.float32)
+    return _gather_seq_rows(stage_ref, rows, metadata_ref, p_id, cfg)
+
+
+def _gather_seq_rows(
+    stage_ref: jax.Ref,  # [rows + chunk, ...] rows of the tile's raw block
+    rows: int,
+    metadata_ref: memory_ref.MetadataRef,
+    p_id: jax.Array,
+    cfg: config.GDNConfig,
+) -> jax.Array:
+    """Stacks each of the tile's sequences' chunk_size rows from the stage."""
+    start = memory_ref.raw_block_start(
+        metadata_ref, p_id, rows, cfg.raw_align, cfg.batch_size
+    )
     parts = []
     for idx in range(cfg.seq_tile_size):
         offset = jnp.clip(metadata_ref.p_id_to_r_base[p_id, idx] - start, 0, rows)
@@ -133,6 +165,7 @@ def inner_kernel(
     # single register which necessitate costly shuffling for every sliding.
     # Therefore, it is extremely important to leverage compact layout that
     # ensures 1 register only stores data from 1 row.
+    raw_block_ref = qkv_slot_ref
     if cfg.raw:
         assert raw_scratch_ref is not None
         qkv_in_compact = _load_raw_rows(
@@ -245,6 +278,20 @@ def inner_kernel(
             dt_bias=dt_bias,
             cfg=cfg,
             real_sizes=real_sizes,
+        )
+
+    if cfg.gated_norm:
+        assert raw_scratch_ref is not None and weights_ref.gdn.norm is not None
+        z = _load_raw_z(
+            raw_block_ref, raw_scratch_ref["z_stage"], metadata_ref, p_id, cfg
+        )
+        # The norm reads the output as the unfused op does, rounded to its
+        # dtype.
+        out = compute_gdn.gated_rms_norm_silu(
+            out.astype(out_slot_ref.dtype).astype(jnp.float32),
+            z,
+            weights_ref.gdn.norm[...].astype(jnp.float32),
+            cfg.norm_eps,
         )
 
     # Store output and recurrent to vmem.
@@ -415,6 +462,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "conv_weight_transposed",
     "raw_ba_column",
     "single_launch",
+    "norm_eps",
 )
 
 
@@ -439,6 +487,7 @@ def fused_conv1d_gdn(
     ckpt_indices: jax.Array | None = None,  # [num_seqs, num_spec_tokens + 1]
     prefill_ckpt_offsets: jax.Array | None = None,  # [num_seqs]
     prefill_ckpt_indices: jax.Array | None = None,  # [num_seqs]
+    norm_weight: jax.Array | None = None,  # [d_v]
     *,
     n_kq: int,
     n_v: int,
@@ -460,6 +509,7 @@ def fused_conv1d_gdn(
     conv_weight_transposed: bool = False,
     raw_ba_column: int | None = None,
     single_launch: bool = False,
+    norm_eps: float | None = None,
     # TODO: Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
@@ -551,6 +601,12 @@ def fused_conv1d_gdn(
         single_launch: Run the BATCHED and PER_SEQ segments in one kernel
             instead of two, so a decode or verify step launches no empty
             PER_SEQ kernel and the output needs no hand-over between calls.
+        norm_weight: [d_v] weight of the gated RMSNorm; with `norm_eps`.
+        norm_eps: Raw inputs only. When set, the output is vLLM's
+            RMSNormGated (norm before a silu gate, over each value head) of
+            the GDN output, with z read from columns
+            [dim_size, dim_size + n_v * d_v) of `qkv`, so no XLA op reads the
+            output or z back for the norm.
         decode_tile_size: Tile size along sequence dimension for decode sequences.
             Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
@@ -592,6 +648,11 @@ def fused_conv1d_gdn(
         )
 
     raw = raw_ba_column is not None
+    if norm_eps is not None:
+        assert raw and attention_mode == config.AttentionMode.GDN
+        assert norm_weight is not None and norm_weight.shape == (d_v,)
+        assert d_v % pltpu.get_tpu_info().num_lanes == 0, d_v
+        assert 2 * n_kq * d_k + 2 * n_v * d_v <= qkv.shape[1]
     if raw:
         b = a = qkv
     else:
@@ -800,7 +861,11 @@ def fused_conv1d_gdn(
 
     # Step 4: Wrap inputs for the kernel.
     conv_weights = memory_ref.ConvWeightsRef(weight=conv_weight, bias=conv_bias)
-    gdn_weights = memory_ref.GDNWeightsRef(a_log=a_log, dt_bias=dt_bias)
+    gdn_weights = memory_ref.GDNWeightsRef(
+        a_log=a_log,
+        dt_bias=dt_bias,
+        norm=None if norm_eps is None else norm_weight.reshape(1, d_v),
+    )
     weights = memory_ref.WeightRefs(conv=conv_weights, gdn=gdn_weights)
 
     # Step 5: Create specs.
@@ -855,6 +920,7 @@ def fused_conv1d_gdn(
             raw_rows=raw_rows,
             raw_align=raw_align if raw else 0,
             raw_ba_column=raw_ba_column or 0,
+            norm_eps=norm_eps,
         )
 
     # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
