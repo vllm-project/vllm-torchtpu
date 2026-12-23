@@ -1027,8 +1027,13 @@
     },
     {
       "path": "src/vllm_torchtpu/offload/raiden_connector.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `TPURaidenOffloadingScheduler` has no attribute `host_resident_tokens`"
+      "name": "unsupported-operation",
+      "concise_description": "`-` is not supported between `int` and `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/offload/raiden_connector.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `(key: OffloadKey) -> bool` is not assignable to parameter `tier_holds` with type `(bytes) -> bool` in function `vllm_torchtpu.offload.supersede.SupersedeTracker.__init__`"
     },
     {
       "path": "src/vllm_torchtpu/offload/raiden_store.py",

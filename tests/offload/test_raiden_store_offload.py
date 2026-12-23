@@ -3987,13 +3987,25 @@ class TestOffloadedGroupSubset(unittest.TestCase):
 
         spec = _build_spec(
             {"cpu_bytes_to_use": 1 << 20},
+            pcp_size=2,
             groups=[
-                SimpleNamespace(group_id=0, tokens_per_block=64),
-                SimpleNamespace(group_id=2, tokens_per_block=16),
+                SimpleNamespace(group_id=0, tokens_per_block=128),
+                SimpleNamespace(group_id=2, tokens_per_block=32),
             ],
-            kv_cache_groups=[group(64), group(32), group(16)],
+            kv_cache_groups=[group(64), group(4), group(16)],
         )
         self.assertIsNotNone(spec)
+        # A genuine CP-scaled mismatch on the offloaded group still raises.
+        with self.assertRaises(AssertionError):
+            _build_spec(
+                {"cpu_bytes_to_use": 1 << 20},
+                pcp_size=2,
+                groups=[
+                    SimpleNamespace(group_id=0, tokens_per_block=128),
+                    SimpleNamespace(group_id=2, tokens_per_block=16),
+                ],
+                kv_cache_groups=[group(64), group(4), group(16)],
+            )
 
 
 class TestAllRanksKvBytesPerBlock(unittest.TestCase):
@@ -5116,6 +5128,7 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
         tokens_per_hash=block_size,
         offload_prompt_only=False,
         extra_config={},
+        bytes_per_block_all_ranks=0,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False, self_describing_kv_events=False
         ),
