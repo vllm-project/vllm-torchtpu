@@ -437,6 +437,26 @@ def test_validate_requires_the_suffix_the_freeze_check_looks_for(tmp_path):
     assert "must end in .baseline.json" in errors[0]
 
 
+@pytest.mark.parametrize("golden_rel", [_DEMO_EVAL_GOLDEN, _DEMO_PERF_GOLDEN])
+def test_default_eval_must_name_the_goldens_that_config_finds(tmp_path, golden_rel):
+    repo = _make_mini_repo(tmp_path)
+    other_rel = golden_rel.replace(".baseline.json", ".other.baseline.json")
+    (repo / golden_rel).rename(repo / other_rel)
+    evals = repo / "scripts/vllm/benchmarking/evals"
+    text = (evals / "demo-model.yaml").read_text().replace(golden_rel, other_rel)
+    (evals / "demo-model.yaml").write_text(text)
+    errors = validate_evals.validate_repo(repo)
+    assert len(errors) == 1
+    assert "the default evaluation must name golden" in errors[0]
+
+    # Only the default evaluation stands in for --config.
+    (evals / "demo-model.yaml").unlink()
+    (evals / "demo-model.other.yaml").write_text(
+        text.replace("id: demo-model\n", "id: demo-model.other\n")
+    )
+    assert validate_evals.validate_repo(repo) == []
+
+
 def test_evals_on_two_chips_share_an_accuracy_golden_but_not_a_speed_golden(tmp_path):
     repo = _make_mini_repo(tmp_path)
     evals = repo / "scripts/vllm/benchmarking/evals"

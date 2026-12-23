@@ -2,6 +2,88 @@
 
 All configs target TPU v7x-8 (TP=8). KV cache is forced to fp8 in `run_benchmarks.sh`.
 
+## What goes where
+
+A run has three inputs: an engine, a load, and a golden file to compare with. An
+eval names all three.
+
+```text
+engines/<engine>.yaml          how the server starts (configs/<engine>.sh until migrated, never both)
+loads/<load>.yaml              what is sent: accuracy, speed or AgentX
+evals/<engine>[.<what>].yaml   which loads run on which engine, with golden and tolerance
+baselines/eval/<engine>.<load>.baseline.json
+baselines/perf/<chip>/<engine>[.<load>].baseline.json
+schema/                        JSON Schemas for these files
+task_configs/ lm_eval_tasks/ structured_schemas/ datasets/   files a load points to
+```
+
+- A load ID names the suite, then what differs: `bench_serve_1k1k_c64` sends
+  1024 input and 1024 output tokens at 64 concurrent requests.
+- The eval named `<engine>` is the default one, which `--config <engine>` runs.
+  Others add what differs: `<engine>.accuracy`, `<engine>.speed`,
+  `<engine>.agentx`, `<engine>.v6e`.
+- A golden belongs to an engine and a load, plus the chip for speed. It never
+  belongs to an eval, so two evals can name the same one. The speed load of the
+  default eval uses the short name, because `--config` finds goldens by name.
+  Any other speed load adds its ID.
+- `_meta` in a golden records its `engine`, `load`, `accelerator`, a copy of the
+  load's `params`, and the number of `runs` when it is known.
+  `validate_evals.py` fails when `params` differ from the load file, so a load
+  cannot change without calibrating its goldens again.
+
+### Example: add a second speed test to an engine
+
+`qwen3.5-35b-fp8-tp4-ep` has a speed load with 1024 input tokens. To also test
+8192 input tokens:
+
+1. Describe the traffic in `loads/bench_serve_8k1k_c16.yaml`:
+
+   ```yaml
+   schema_version: 1
+   id: bench_serve_8k1k_c16
+   kind: perf
+   runner: bench_serve
+   suite: bench_serve
+   params:
+     isl_osl: ["8192:1024"]
+     concurrency: [16]
+     random_range_ratio: 0.8
+     temperature: 0
+   ```
+
+2. Bind it to the engine in `evals/qwen3.5-35b-fp8-tp4-ep.speed-8k1k.yaml`:
+
+   ```yaml
+   schema_version: 1
+   id: qwen3.5-35b-fp8-tp4-ep.speed-8k1k
+   engine: qwen3.5-35b-fp8-tp4-ep
+   accelerator: v7x
+   checks:
+     - load: bench_serve_8k1k_c16
+       golden: scripts/vllm/benchmarking/baselines/perf/v7x/qwen3.5-35b-fp8-tp4-ep.bench_serve_8k1k_c16.baseline.json
+       gate: required
+       tolerance: 0.05
+   ```
+
+3. Run it three times. Each run needs its own `--results-dir`, because `--eval`
+   deletes earlier results from the directory. These runs fail with
+   `MISSING_GOLDEN`, since the golden does not exist yet:
+
+   ```bash
+   for i in 1 2 3; do
+     ./scripts/vllm/benchmarking/run_eval_flow.sh \
+       --eval qwen3.5-35b-fp8-tp4-ep.speed-8k1k --results-dir /tmp/speed-8k1k/$i
+   done
+   ```
+
+4. Write the golden with `check_regression.py --mode perf --calibrate`, one
+   `--results-dir` per run, and add its `_meta` block.
+5. Check the files:
+
+   ```bash
+   python3 scripts/vllm/benchmarking/validate_evals.py
+   ```
+
 ## Quick Start
 
 ```bash
@@ -42,18 +124,8 @@ All configs target TPU v7x-8 (TP=8). KV cache is forced to fp8 in `run_benchmark
 Most configs are shell files in `configs/`. Add your own by copying an existing one.
 
 `qwen3.5-35b-fp8-tp4-ep` is a YAML engine in `engines/`. `--config` and `--eval`
-take it by the same name as a shell config. The three layers of a run are:
-
-- `engines/<id>.yaml`: how the server is started (model, topology, serving
-  arguments, environment).
-- `loads/<id>.yaml`: what is sent to it (accuracy suite or benchmark traffic).
-- `evals/<id>.yaml`: which loads run on which engine, and the golden baseline and
-  tolerance of each.
-
-`--config <id>` on a YAML engine takes its workload from `evals/<id>.yaml`. An
-evaluation can have only accuracy loads or only a benchmark load, so accuracy and
-speed can run separately on one engine: add one `evals/<id>.yaml` for each and
-pass it to `--eval`.
+take it by the same name as a shell config, and both run its default eval (see
+[What goes where](#what-goes-where)).
 
 An engine is either `engines/<id>.yaml` or `configs/<id>.sh`, never both:
 `validate_evals.py` rejects a name that has both. To see the shell variables an

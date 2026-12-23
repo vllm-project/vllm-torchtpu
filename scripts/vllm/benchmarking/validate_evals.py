@@ -829,8 +829,19 @@ def resolve_eval_manifest(
     }
 
 
+def _golden_name_for_config(manifest: EvalManifest, load_spec: LoadSpec) -> str | None:
+    """The golden `--config` compares this load with, under `baselines_dir`."""
+    if load_spec.runner == "json_schema":
+        return "eval/json_schema.pass_rule.baseline.json"
+    if load_spec.kind == "accuracy":
+        return f"eval/{manifest.engine}.{load_spec.suite}{BASELINE_SUFFIX}"
+    if load_spec.runner == "bench_serve" and manifest.accelerator is not None:
+        return f"perf/{manifest.accelerator}/{manifest.engine}{BASELINE_SUFFIX}"
+    return None
+
+
 def resolve_golden_path(
-    contract: ContractPaths, manifest: EvalManifest, golden: str
+    contract: ContractPaths, manifest: EvalManifest, load_spec: LoadSpec, golden: str
 ) -> Path:
     """Resolve a manifest's golden path, which the freeze check must also see."""
     golden_path = _safe_rel_path(
@@ -845,6 +856,15 @@ def resolve_golden_path(
         raise ValueError(
             f"{manifest.path}: golden {golden!r} must end in {BASELINE_SUFFIX}"
         )
+    # `--config <engine>` runs the default evaluation but finds its goldens by
+    # name, so another name would gate the two entry points differently.
+    if manifest.eval_id == manifest.engine:
+        expected = _golden_name_for_config(manifest, load_spec)
+        if expected and golden_path != contract.baselines_dir / expected:
+            raise ValueError(
+                f"{manifest.path}: the default evaluation must name golden "
+                f"{expected!r}, which --config uses, got {golden!r}"
+            )
     return golden_path
 
 
@@ -975,7 +995,7 @@ def validate_repo(
                 if check.golden is not None:
                     try:
                         golden_path = resolve_golden_path(
-                            contract, manifest, check.golden
+                            contract, manifest, loads[check.load], check.golden
                         )
                         if not golden_path.is_file():
                             raise ValueError(

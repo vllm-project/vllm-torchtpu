@@ -23,6 +23,7 @@ HOST=""
 HOST_PORT_CLI=0
 CONFIG_NAME=""
 EVAL_MANIFEST_CLI=""
+EVAL_ID=""
 EVAL_MANIFEST_FILE=""
 EVAL_MANIFEST_ACCELERATOR=""
 EVAL_HAS_ACTIVE_PERF_CHECK=0
@@ -156,7 +157,7 @@ while [[ $# -gt 0 ]]; do
             echo "Unknown argument: $1"
             echo "Usage: $0 (--config CONFIG_NAME | --eval EVAL_ID_OR_PATH) [--base-url URL] [--served-model-name NAME] [--eval-suites LIST] [--perf-suites LIST] [--results-dir DIR] [--run-lm-eval] [--run-code-eval] [--run-mm-eval] [--host HOST] [--port PORT] [--skip-db-upload] [--skip-perf-check] [--skip-benchmark] [--baseline-config CONFIG_NAME]"
             # shellcheck disable=SC2016
-            echo '  --results-dir defaults to $ARTIFACTS_DIR/$CONFIG_NAME when ARTIFACTS_DIR is set, else /tmp/perf_eval_$CONFIG_NAME'
+            echo '  --results-dir defaults to $ARTIFACTS_DIR/NAME when ARTIFACTS_DIR is set, else /tmp/perf_eval_NAME, where NAME is the --config name or the ID of the --eval manifest'
             exit 1
             ;;
     esac
@@ -260,6 +261,7 @@ if [ -n "$EVAL_MANIFEST_CLI" ]; then
 import json, shlex, sys
 data = json.loads(sys.argv[1])
 print("CONFIG_NAME=" + shlex.quote(data["engine"]))
+print("EVAL_ID=" + shlex.quote(data["eval_id"]))
 print("EVAL_MANIFEST_FILE=" + shlex.quote(data["manifest_path"]))
 print("EVAL_MANIFEST_ACCELERATOR=" + shlex.quote(data.get("accelerator") or ""))
 print("EVAL_HAS_ACTIVE_PERF_CHECK=" + ("1" if data.get("has_active_perf_check") else "0"))
@@ -305,10 +307,12 @@ fi
 if [ -z "$RESULTS_DIR" ]; then
     # Under ARTIFACTS_DIR when the caller set one, so results are picked up as
     # artifacts without every step restating the path it already declared.
+    # Named after the evaluation, because --eval deletes earlier results below
+    # and one engine can have several evaluations.
     if [ -n "${ARTIFACTS_DIR:-}" ]; then
-        RESULTS_DIR="$ARTIFACTS_DIR/$CONFIG_NAME"
+        RESULTS_DIR="$ARTIFACTS_DIR/${EVAL_ID:-$CONFIG_NAME}"
     else
-        RESULTS_DIR="/tmp/perf_eval_$CONFIG_NAME"
+        RESULTS_DIR="/tmp/perf_eval_${EVAL_ID:-$CONFIG_NAME}"
     fi
 fi
 mkdir -p "$RESULTS_DIR"
