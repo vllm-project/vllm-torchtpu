@@ -48,8 +48,6 @@ if [ -z "${MODEL_URI:-}" ]; then
     EXTRA_SERVE_ARGS+=' --model-loader-extra-config={"enable_weights_track":true}'
 fi
 
-# TODO(#3602): recalibrate the v7x perf baseline once the sort-free grouped
-# top-k (#2984) lands.
 ISL_OSL_CONFIGS="1024:1024"
 CONCURRENCY_OPTIONS="64"
 # min: sample lengths in [0.8*len, len], as benchmark_serving.py does.
