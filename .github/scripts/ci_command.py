@@ -31,9 +31,6 @@ VALID_SUBCOMMANDS = ("precheck", "run", "merge", "cancel", "help")
 EXTRAS_SUBCOMMANDS = {"run", "merge"}
 RUN_EXTRAS = ("functional", "perf-eval", "perf-full", "all")
 MERGE_EXTRAS = ("functional", "perf-eval", "perf-full", "all", "precheck-only")
-# Backward-compatible extras kept accepted on the wire (e.g. for muscle memory
-# or un-rebased PR branches whose bootstrap.py predates `all`).
-COMPAT_EXTRAS = ("nightly-suite",)
 WRITE_ROLES = {"write", "maintain", "admin"}
 INFO_MARKER = "<!-- torchtpu-ci-info -->"
 MQ_STATUS_MARKER = "<!-- torchtpu-mq-status -->"
@@ -61,8 +58,7 @@ HELP_TEXT = (
     "  - `functional`: full nightly functional TPU suite (no perf)\n"
     "  - `perf-eval`: light perf/eval lane\n"
     "  - `perf-full`: full perf/eval lane (light + heavy)\n"
-    "  - `all`: everything (`functional` + `perf-full`, ~3–4h of TPU; "
-    "alias: `nightly-suite`)\n"
+    "  - `all`: everything (`functional` + `perf-full`, ~3–4h of TPU)\n"
     "  e.g. `/ci run perf-eval`, `/ci run functional perf-eval`, `/ci run all`.\n"
     "- **`/ci merge`**: queue for merge once approved and green (same as the "
     "**Merge when ready** button on the PR page). The merge queue runs the TPU "
@@ -153,9 +149,8 @@ def parse_ci_line(line: str) -> tuple[str | None, list[str] | None, str | None]:
             )
         return subcmd, [], None
     allowed = MERGE_EXTRAS if subcmd == "merge" else RUN_EXTRAS
-    accepted = (*allowed, *COMPAT_EXTRAS)
     for extra in tokens[2:]:
-        if extra not in accepted:
+        if extra not in allowed:
             valid_list = ", ".join(f"`{e}`" for e in allowed)
             return (
                 None,
@@ -163,7 +158,7 @@ def parse_ci_line(line: str) -> tuple[str | None, list[str] | None, str | None]:
                 f"Unknown `/ci {subcmd}` extra. "
                 f"Valid extras: {valid_list} (see `/ci help`).",
             )
-    extras = [e for e in accepted if e in tokens[2:]]
+    extras = [e for e in allowed if e in tokens[2:]]
     if "precheck-only" in extras and len(extras) > 1:
         return (
             None,
@@ -864,10 +859,7 @@ def handle_comment(
         else:
             extras_note = ", ".join(extras) if extras else "none"
             extras_set = set(extras)
-            if {"all", "nightly-suite"} & extras_set or {
-                "functional",
-                "perf-full",
-            } <= extras_set:
+            if "all" in extras_set or {"functional", "perf-full"} <= extras_set:
                 extras_note += ", ~3–4h of TPU; the queue waits for it"
             elif {"functional", "perf-full"} & extras_set:
                 extras_note += ", extended TPU run; the queue waits for it"

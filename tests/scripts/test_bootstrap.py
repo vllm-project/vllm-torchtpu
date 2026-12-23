@@ -922,7 +922,7 @@ class TestBootstrapUnits(unittest.TestCase):
                 "user": gh_bot,
                 "body": (
                     "Queued.\n\n"
-                    "<!-- ci-merge-extras: perf-eval, nightly-suite -->\n"
+                    "<!-- ci-merge-extras: perf-eval, all -->\n"
                     "<!-- ci-merge-actor: alice -->\n"
                     "<!-- ci-merge-sha: abcdef1234 -->"
                 ),
@@ -938,7 +938,7 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(
             bp.parse_merge_queue_comments_page(comments[:6], head_sha="abcdef1234"),
-            (True, ("perf-eval", "nightly-suite"), "alice"),
+            (True, ("perf-eval", "all"), "alice"),
         )
         self.assertEqual(
             bp.parse_merge_queue_comments_page(comments, head_sha="abcdef1234"),
@@ -1316,11 +1316,6 @@ class TestBootstrapUnits(unittest.TestCase):
                 "pr+all",
             ),
             (
-                {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"},
-                ("nightly-suite",),
-                "pr+all",
-            ),
-            (
                 {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "releases/v0.32.0"},
                 ("precheck-only",),
                 "pr+all",
@@ -1386,7 +1381,6 @@ class TestBootstrapUnits(unittest.TestCase):
             ),
             ({"CI_RUN_TPU": "1", "CI_EXTRAS": "functional,perf-full"}, (), "pr+all"),
             ({"CI_RUN_TPU": "1", "CI_EXTRAS": "all"}, (), "pr+all"),
-            ({"CI_RUN_TPU": "1", "CI_EXTRAS": "nightly-suite"}, (), "pr+all"),
             # /ci builds and post-cutover PR pushes ignore PR labels, including
             # combinations that would fail a pre-cutover PR push.
             (
@@ -2138,8 +2132,8 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("tpu-pr/oncall@example.com", oncall_stage1.uploads[-1][1])
         for _, content, _ in (*oncall_full.uploads[1:], *oncall_stage1.uploads):
             self.assertNotIn('build.env("NIGHTLY")', content)
-        # A nightly-suite PR build reports every failure: it is asked for to see
-        # the whole nightly picture, not just whether the change is OK.
+        # A full-suite (`pr+all`) PR build reports every failure: it is asked
+        # for to see the whole nightly picture, not just whether the change is OK.
         self._assert_no_fail_fast([*oncall_full.uploads, *oncall_stage1.uploads])
 
     def test_wheel_smoke_test_runs_only_where_a_release_is_checked(self) -> None:
@@ -2746,12 +2740,12 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("tpu-pr/alice@example.com", ci_run_by_lane[_TESTS[0]])
         self._assert_fails_fast(ci_run.uploads)
 
-        # /ci run nightly-suite (compat alias for `all`) also runs in one stage,
-        # reporting every failure with both NIGHTLY=1 and HEAVY_PERF=1.
+        # /ci run all also runs in one stage, reporting every failure with both
+        # NIGHTLY=1 and HEAVY_PERF=1.
         ci_full = self._run_bootstrap(
             {
                 "CI_RUN_TPU": "1",
-                "CI_EXTRAS": "nightly-suite",
+                "CI_EXTRAS": "all",
                 "BUILDKITE_BUILD_AUTHOR_EMAIL": "Alice@Example.com",
             }
         )
@@ -3741,21 +3735,11 @@ class TestBootstrapUnits(unittest.TestCase):
                         (),
                     ),
                     (mq_base, (), ("all",)),
-                    (mq_base, (), ("nightly-suite",)),
                     (mq_base, (), ("functional", "perf-full")),
                     (
                         {
                             "CI_RUN_TPU": "1",
                             "CI_EXTRAS": "all",
-                            **author,
-                        },
-                        (),
-                        (),
-                    ),
-                    (
-                        {
-                            "CI_RUN_TPU": "1",
-                            "CI_EXTRAS": "nightly-suite",
                             **author,
                         },
                         (),

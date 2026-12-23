@@ -73,8 +73,8 @@ _PR_SUITE_LABELS = ("skip-tpu-ci", *_LABEL_EXTRAS)
 # - functional: NIGHTLY=1 functional tests (tests, integration, verify; no perf)
 # - perf-eval: light perf/eval lane (HEAVY_PERF=0)
 # - perf-full: full perf/eval lane (light + heavy, HEAVY_PERF=1)
-# - all (and backward-compatible alias nightly-suite): functional + perf-full
-_PR_SUITE_EXTRAS = ("functional", "perf-eval", "perf-full", "all", "nightly-suite")
+# - all: functional + perf-full
+_PR_SUITE_EXTRAS = ("functional", "perf-eval", "perf-full", "all")
 # The TPU generation extras are not merge extras: their v6e steps are expected
 # to fail, so a merge-queue build never runs them.
 _VALID_CI_EXTRAS = frozenset(
@@ -625,8 +625,7 @@ _SUITE_ALIASES: dict[str, str] = {
 # orthogonal axes:
 # - Functional depth: default PR tests vs `functional` (`NIGHTLY=1`, diff-aware off).
 # - Perf/eval depth: none vs `perf-eval` (light) vs `perf-full` (light + heavy).
-# `all` (and backward-compatible `nightly-suite`) enables both `functional` and
-# `perf-full`.
+# `all` enables both `functional` and `perf-full`.
 _PR_SUITES: dict[str, Suite] = {
     "cpu-only": Suite(
         "pr+cpu-only",
@@ -678,7 +677,7 @@ _PR_SUITES: dict[str, Suite] = {
 
 def _pr_suite_for_extras(extras: Collection[str]) -> Suite:
     """Resolve the PR-like `Suite` from the union of requested extras."""
-    want_all = "all" in extras or "nightly-suite" in extras
+    want_all = "all" in extras
     want_functional = want_all or "functional" in extras
     want_heavy_perf = want_all or "perf-full" in extras
     want_perf = want_heavy_perf or "perf-eval" in extras
@@ -2061,17 +2060,19 @@ def run_bootstrap(
     suite = choose_suite(ctx)
     nightly = ctx.nightly_env or suite.nightly
     # The suite decides the heavy perf steps, else they follow NIGHTLY. There
-    # is no build-level input: CI_SUITE=performance is the way to ask for heavy
-    # perf without NIGHTLY=1.
+    # is no build-level input: CI_SUITE=performance (whole-tree) or the
+    # `perf-full` extra (`pr+perf-full`) asks for heavy perf without NIGHTLY=1,
+    # while `all` (`pr+all`) runs both NIGHTLY=1 and heavy perf.
     heavy_perf = nightly if suite.heavy_perf is None else suite.heavy_perf
     # A build tied to a PR (a push, `/ci run`, `/ci precheck` or a merge-queue
     # build) fails fast: its first failure already answers whether the change
     # is OK. Other builds report every failure:
     # - a build not tied to a PR (post-merge, scheduled, release, canary);
-    # - a nightly-suite build, PR-tied or not: it is asked for to see every
-    #   nightly failure, `main`'s nightly often fails on its own, and the
-    #   nightly model and feature steps (upload_models_and_features.sh) are
-    #   uploaded at run time without fail-fast anyway;
+    # - a NIGHTLY=1 build (`functional` / `all` / `run-full-ci`), PR-tied or
+    #   not: it is asked for to see every nightly failure, `main`'s nightly
+    #   often fails on its own, and the nightly model and feature steps
+    #   (upload_models_and_features.sh) are uploaded at run time without
+    #   fail-fast anyway;
     # - a build that names a TPU generation extra: v6e steps do not pass yet and
     #   are not soft_fail, so failing fast would cancel the v7x steps too.
     fail_fast = (

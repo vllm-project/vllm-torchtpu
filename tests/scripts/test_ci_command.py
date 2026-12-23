@@ -235,8 +235,7 @@ class TestCiCommand(unittest.TestCase):
                 "`functional`: full nightly functional TPU suite (no perf)",
                 "`perf-eval`: light perf/eval lane",
                 "`perf-full`: full perf/eval lane (light + heavy)",
-                "`all`: everything (`functional` + `perf-full`, ~3–4h of TPU; "
-                "alias: `nightly-suite`)",
+                "`all`: everything (`functional` + `perf-full`, ~3–4h of TPU)",
                 "e.g. `/ci run perf-eval`, `/ci run functional perf-eval`, "
                 "`/ci run all`.",
                 "**`/ci merge`**: queue for merge once approved and green",
@@ -451,9 +450,9 @@ class TestCiCommand(unittest.TestCase):
             ),
             (
                 "admin",
-                "/ci run nightly-suite perf-eval",
-                "perf-eval,nightly-suite",
-                "extras: perf-eval, nightly-suite",
+                "/ci run all perf-eval",
+                "perf-eval,all",
+                "extras: perf-eval, all",
             ),
         )
         for role, cmd, expected_extras, label in cases:
@@ -504,11 +503,11 @@ class TestCiCommand(unittest.TestCase):
         fake_api, calls = self._mock_api(role="write")
         with mock.patch.object(ci_command, "_api_json", side_effect=fake_api):
             r1 = ci_command.handle_comment(
-                REPO, 42, "alice", "/ci merge nightly-suite perf-eval", "gh-tok", ""
+                REPO, 42, "alice", "/ci merge all perf-eval", "gh-tok", ""
             )
             r2 = ci_command.handle_comment(REPO, 42, "alice", "/ci merge", "gh-tok", "")
         assert r1 is not None and r2 is not None
-        self.assertIn("<!-- ci-merge-extras: perf-eval,nightly-suite -->", r1)
+        self.assertIn("<!-- ci-merge-extras: perf-eval,all -->", r1)
         self.assertIn("<!-- ci-merge-actor: alice -->", r1)
         self.assertIn("<!-- ci-merge-sha: abcdef1234567890 -->", r1)
         self.assertIn("~3–4h of TPU; the queue waits for it", r1)
@@ -613,8 +612,7 @@ class TestCiCommand(unittest.TestCase):
             "/ci merge functional precheck-only",
             "/ci merge perf-full precheck-only",
             "/ci merge all precheck-only",
-            "/ci merge nightly-suite precheck-only",
-            "/ci merge perf-eval nightly-suite precheck-only",
+            "/ci merge perf-eval all precheck-only",
         ):
             bad_reply, bad_calls = self._run(combo)
             self.assertEqual(
