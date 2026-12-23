@@ -32,16 +32,14 @@ from __future__ import annotations
 import gc
 import glob
 import importlib.util
-import os
 import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
 
+from tests.distributed.tpu_test_utils import isolated_tpu_launch_env
 from vllm_torchtpu.weight_sync.weight_conversion import from_hf, validate_manifest
 
 
@@ -56,37 +54,12 @@ def _has_torch_tpu() -> bool:
 
 _HAS_TORCH_TPU = _has_torch_tpu()
 
-_TPU_LAUNCH_ENV_KEYS = (
-    "TORCH_TPU_TOPOLOGY",
-    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
-    "TORCH_TPU_XPROF_SESSION_ID",
-    "MASTER_ADDR",
-    "MASTER_PORT",
-    "WORLD_SIZE",
-)
-
 DEFAULT_PROMPTS = [
     "The capital of France is",
     "In mathematics, the Pythagorean theorem states that",
     "Write a Python function to compute factorial:",
     "Hello, my name is",
 ]
-
-
-@contextmanager
-def _isolated_tpu_launch_env() -> Iterator[None]:
-    """Save, clear, and restore TPU bootstrap env vars around an LLM run."""
-    saved = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
-    for k in _TPU_LAUNCH_ENV_KEYS:
-        os.environ.pop(k, None)
-    try:
-        yield
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
 
 
 def load_hf_state_dict(
@@ -241,7 +214,7 @@ def run_e2e_parity(
     }
 
     # 1. Baseline: standard vLLM checkpoint load_model()
-    with _isolated_tpu_launch_env():
+    with isolated_tpu_launch_env():
         baseline_llm = LLM(**common_kwargs)
         try:
             baseline_outputs = baseline_llm.generate(
@@ -259,7 +232,7 @@ def run_e2e_parity(
     #    get_weight_mapping_manifest -> from_hf -> apply_converted_weights
     hf_weights = load_hf_state_dict(model)
 
-    with _isolated_tpu_launch_env():
+    with isolated_tpu_launch_env():
         rl_llm = LLM(**common_kwargs, load_format="dummy")
         try:
             # Exercise updating a live worker that already served requests and
