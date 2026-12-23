@@ -796,13 +796,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         # max_num_batched_tokens >= max_num_seqs to hold: if it does not, the
         # compaction store and the loop-step read both run off the end of the
         # buffer.
-        # Call the padding helper straight: `_loop_bucket`'s DP-lockstep branch
+        # Use `_max_loop_bucket` straight: `_loop_bucket`'s DP-lockstep branch
         # needs per-step state and `_draft_has_moe`, neither valid at load time.
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
-        required_rows = _get_padded_token_len(
-            self.runner.num_tokens_paddings, self.runner.max_num_reqs
-        )
+        required_rows = self._max_loop_bucket()
         for buf in self._mtp_topk_buffers:
             if buf.shape[0] < required_rows:
                 sched = self.vllm_config.scheduler_config
@@ -2792,7 +2788,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         prev = reqs[bisect.bisect_left(reqs, width) - 1] if width != reqs[0] else 0
         ps = {
             _get_padded_token_len(runner.num_tokens_paddings, n)
-            for n in range(prev + 1, width + 1)
+            for n in range(prev + 1, min(width, self._max_loop_bucket()) + 1)
         }
         return [
             (p, q) for p in sorted(x for x in ps if x <= T) for q in sorted(qsl_widths)
@@ -3060,7 +3056,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # positions so the block-table build uses the zeroed-table branch
             # instead of slicing the real (idle-rank) block table.
             position_ids_override=chunk.attn_ctx.position_ids_override,
-            sequence_layout_descriptor=(chunk.attn_ctx.sequence_layout_descriptor),
+            use_pcp_streaming=chunk.attn_ctx.use_pcp_streaming,
         )
         try:
             slot_mappings = runner.empty_slot_mappings
@@ -3361,14 +3357,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 logger.info("  -- drafter combine num_tokens: %d", num_tokens)
 
     def _precompile_draft_seed(self) -> None:
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
         runner = self.runner
         # T is the global bucket (local bucket * pcp_size under PcpManager);
-        # index length p stays bounded by the loop bucket pad(max_num_reqs).
-        max_loop_bucket = _get_padded_token_len(
-            runner.num_tokens_paddings, runner.max_num_reqs
-        )
+        # index length p stays bounded by the clamped loop bucket.
+        max_loop_bucket = self._max_loop_bucket()
         idx_sizes = sorted(
             set(runner.num_reqs_paddings)
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
@@ -3406,12 +3398,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
     def _precompile_draft_rows_carry_and_token(self) -> None:
         """`_draft_rows_carry_and_token` at every (token bucket T, loop bucket
         p) pair step 0 can produce, mirroring `_precompile_draft_seed`."""
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
         runner = self.runner
-        max_loop_bucket = _get_padded_token_len(
-            runner.num_tokens_paddings, runner.max_num_reqs
-        )
+        max_loop_bucket = self._max_loop_bucket()
         idx_sizes = sorted(
             set(runner.num_reqs_paddings)
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
@@ -3434,8 +3422,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                     synchronize_tensors(out)
 
     def _precompile_compute_logits(self) -> None:
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
         runner = self.runner
         hidden_size = self._draft_hidden_size()
         # compute_logits is called on (a) num_reqs buckets in the first pass and
@@ -3446,9 +3432,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         # max_num_batched_tokens, compiling large [n, vocab] matmuls the loop never
         # hits.) Filtering by <= max_loop_bucket keeps every intermediate bucket
         # the loop can land on, unlike sampling only at num_reqs_paddings points.
-        max_loop_bucket = _get_padded_token_len(
-            runner.num_tokens_paddings, runner.max_num_reqs
-        )
+        max_loop_bucket = self._max_loop_bucket()
         all_sizes = set(runner.num_reqs_paddings) | {
             t for t in runner.num_tokens_paddings if t <= max_loop_bucket
         }
@@ -3522,9 +3506,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
 
         actual_num_reqs = min(bucket, num_reqs)
         qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
-        sequence_layout_descriptor = self._dp_dummy_sequence_layout_descriptor(
-            bucket=bucket, num_reqs=num_reqs
-        )
         attn_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
             start_index=0,
@@ -3541,7 +3522,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # slicing the real block table, which on an idle rank is shorter
             # than num_reqs and would fail to broadcast.
             position_ids_override=token_positions,
-            sequence_layout_descriptor=sequence_layout_descriptor,
+            use_pcp_streaming=(
+                runner.pcp_manager is not None and runner.pcp_manager.uses_pcp_streaming
+            ),
         )
         chunk = DraftChunkInputs(
             input_ids=input_ids,

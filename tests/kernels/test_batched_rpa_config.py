@@ -14,12 +14,16 @@
 """Tests for batched RPA config and block size calculations across TPU generations."""
 
 import dataclasses
+import itertools
 from unittest.mock import MagicMock, patch
 
 import jax.numpy as jnp
 import pytest
 
-from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
+    trace_ragged_paged_attention,
+)
+from vllm_torchtpu.kernels.experimental.batched_rpa import configs, kernel, wrapper
 
 
 def _create_mock_tpu_info(
@@ -246,3 +250,63 @@ def test_rpa_configs_rejects_unaligned_bkv_sz_both_layouts(kv_layout):
                 jnp.arange(5, dtype=jnp.int32),
                 jnp.array([4, 4, 4], dtype=jnp.int32),
             )
+
+
+# The caches the attention layer allocates for this kernel: bf16, and fp8 for
+# --kv-cache-dtype fp8 / fp8_e4m3 (e4m3) and fp8_e5m2.
+_CACHE_DTYPES = [jnp.bfloat16, jnp.float8_e4m3fn, jnp.float8_e5m2]
+
+
+def _dtype_id(dtype) -> str:
+    return jnp.dtype(dtype).name
+
+
+@pytest.fixture
+def kernel_calls():
+    """Counts the wrapper's kernel calls."""
+    with patch.object(kernel, "rpa_kernel", wraps=kernel.rpa_kernel) as calls:
+        yield calls
+
+
+@pytest.mark.parametrize("dtype", _CACHE_DTYPES, ids=_dtype_id)
+@pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
+def test_kv_in_the_cache_dtype_traces(kv_layout, dtype, kernel_calls):
+    trace_ragged_paged_attention(dtype, dtype, dtype, kv_layout)
+    assert kernel_calls.call_count == 2  # The DECODE and the MIXED kernel.
+
+
+@pytest.mark.parametrize(
+    "kv_dtype,cache_dtype",
+    list(itertools.permutations(_CACHE_DTYPES, 2)),
+    ids=_dtype_id,
+)
+@pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
+def test_kv_not_in_the_cache_dtype_is_refused_before_the_kernel(
+    kv_layout, kv_dtype, cache_dtype, kernel_calls
+):
+    """The kernel copies new K/V into the cache without a cast; Mosaic would
+    refuse the copy only when lowering for the TPU, with a DMA error."""
+    with pytest.raises(ValueError) as error:
+        trace_ragged_paged_attention(kv_dtype, kv_dtype, cache_dtype, kv_layout)
+    assert kernel_calls.call_count == 0
+    kv, cache = _dtype_id(kv_dtype), _dtype_id(cache_dtype)
+    message = str(error.value)
+    assert message.startswith("Batched RPA kernel:"), message
+    assert f"keys ({kv}) and values ({kv})" in message, message
+    assert f"the KV cache's dtype ({cache})" in message, message
+
+
+@pytest.mark.parametrize("other", [jnp.float8_e4m3fn, jnp.float32], ids=_dtype_id)
+@pytest.mark.parametrize("mismatched", ["keys", "values"])
+def test_keys_or_values_alone_not_in_the_cache_dtype_are_refused(
+    mismatched, other, kernel_calls
+):
+    # Checked before prepare_inputs concatenates them, where JAX would refuse
+    # fp8 next to bf16 with a type promotion error of its own.
+    bf16 = jnp.bfloat16
+    k_dtype, v_dtype = (other, bf16) if mismatched == "keys" else (bf16, other)
+    with pytest.raises(ValueError, match=rf"{mismatched} \({_dtype_id(other)}\)"):
+        trace_ragged_paged_attention(
+            k_dtype, v_dtype, bf16, configs.KVLayout.SEQ_ALONG_LANE
+        )
+    assert kernel_calls.call_count == 0

@@ -32,7 +32,6 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    tensor_model_parallel_all_gather,
 )
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.models.interfaces import (
@@ -57,11 +56,11 @@ from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.transformers_utils.processor import get_processor_config
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.collectives import isolated_all_gather
 from vllm_torchtpu.layers.adapter.multimodal_utils import merge_multimodal_embeddings
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
 from vllm_torchtpu.utils import (
     dp_engines_in_lockstep,
-    fresh_buffer,
     synchronize_tensors,
 )
 
@@ -381,7 +380,11 @@ class MuseSparkForConditionalGeneration(
             max_tokens, self._max_audio_items, max_step_tokens
         ):
             wav = torch.zeros(bucket * tower.patch_size * tower.data_channels)
-            self._encode_audio([wav] * batch)
+            outputs = self._encode_audio([wav] * batch)
+            if outputs and outputs[0].device.type == "tpu":
+                # AutoEncoder submits with wait=False; finish compiling each shape
+                # before returning so warmup timing and cache stats include it.
+                synchronize_tensors(outputs)
 
     def _run_dp_sharded_navit(
         self,
@@ -419,12 +422,8 @@ class MuseSparkForConditionalGeneration(
         else:
             local_output_padded = local_output
 
-        # After rank-divergent encoding, an eager all-gather pairs across ranks
-        # only with its input and output materialized.
-        materialized = fresh_buffer(local_output_padded)
-        synchronize_tensors(materialized)
-        gathered = tensor_model_parallel_all_gather(materialized, dim=0)
-        synchronize_tensors(gathered)
+        # The gather runs in a program of its own.
+        gathered = isolated_all_gather(local_output_padded, dim=0)
 
         original_order = [torch.Tensor()] * len(vision_items)
         for rank in range(tp_size):

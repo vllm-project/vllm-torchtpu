@@ -19,13 +19,13 @@ from typing import Any
 
 import pytest
 
-from tests.models.qwen4_exp.experimental.megakernel.cpu_isolation import (
-    register_cpu_isolation,
-)
-from tests.models.qwen4_exp.experimental.megakernel.cpu_memory import (
+from tests.cpu_memory import (
     _CPU_JAX_GROUP_RSS_LIMIT_MIB,
     _current_rss_mib,
     _reclaim_cpu_jax_memory,
+)
+from tests.models.qwen4_exp.experimental.megakernel.cpu_isolation import (
+    register_cpu_isolation,
 )
 from tests.models.qwen4_exp.experimental.megakernel.megakernel_helpers import (  # noqa: F401
     EXACT_FLIPS,
