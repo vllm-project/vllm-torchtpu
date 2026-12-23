@@ -22,7 +22,7 @@ from unittest.mock import patch
 import pytest
 
 from vllm_torchtpu.additional_config_flags import STAGE3_PARK_SEND_REGISTRATION_KEY
-from vllm_torchtpu.distributed.kv_transfer import stage3_send_park, tpu_connector
+from vllm_torchtpu.distributed.kv_transfer import tpu_connector
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     SendMeta,
     TPUConnectorMetadata,
@@ -30,6 +30,7 @@ from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
     TPURaidenConnectorWorker,
     _stage3_send_park_enabled,
+    _Stage3ParkedSends,
     _Stage3RegisteredSend,
 )
 from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
@@ -157,7 +158,7 @@ def test_producer_without_speculative_decoding_ignores_flag(monkeypatch):
 
 def test_parked_sends_wait_register_then_arm_finishes():
     event = _FakeEvent()
-    parked = stage3_send_park.ParkedSends(
+    parked = _Stage3ParkedSends(
         TPUConnectorMetadata(reqs_to_send={"r0": _send_meta(10), "r1": _send_meta(11)}),
         event,
     )
@@ -177,7 +178,7 @@ def test_parked_sends_wait_register_then_arm_finishes():
 
 
 def test_parked_sends_surface_deferred_device_error():
-    parked = stage3_send_park.ParkedSends(
+    parked = _Stage3ParkedSends(
         TPUConnectorMetadata(reqs_to_send={"r0": _send_meta(10)}),
         _FakeEvent(error=RuntimeError("deferred device failure")),
     )
@@ -192,6 +193,10 @@ def _record_calls(worker: TPURaidenConnectorWorker, calls: list):
         calls.append(
             ("register", sorted(meta.reqs_to_send), sorted(meta.reqs_to_release))
         )
+        for req_id, uuid in meta.reqs_to_release.items():
+            existing = worker._stage3_registered_sends.get(req_id)
+            if existing is not None and existing.uuid == int(uuid):
+                del worker._stage3_registered_sends[req_id]
         for req_id, send in meta.reqs_to_send.items():
             worker._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
                 uuid=send.uuid,
@@ -251,8 +256,13 @@ def test_worker_parks_registers_and_arms_finished():
     )
     with sync, event:
         worker.process_send_load(step1)
-    assert calls == [("sync", ["kv_tensor_0"], False), ("event",)]
+    assert calls == [
+        ("register", [], ["old"]),
+        ("sync", ["kv_tensor_0"], False),
+        ("event",),
+    ]
     assert worker._stage3_parked_sends is not None
+    assert worker._stage3_parked_sends.metadata.reqs_to_release == {}
     assert "r1" not in worker._stage3_registered_sends
 
     # The parked copy is independent of the caller's metadata.
@@ -270,7 +280,7 @@ def test_worker_parks_registers_and_arms_finished():
             )
         )
     assert worker._stage3_parked_sends is None
-    assert calls[2:] == [("register", ["r1"], ["old"]), ("register", ["r2"], [])]
+    assert calls[3:] == [("register", ["r1"], []), ("register", ["r2"], [])]
     assert worker._stage3_registered_sends["r1"].finish_pending is False
     assert math.isfinite(worker._stage3_registered_sends["r1"].expiration_time)
     assert worker._stage3_registered_sends["r2"].finish_pending is True
@@ -333,9 +343,73 @@ def test_worker_back_to_back_park_and_empty_drain():
     assert events[1].synchronized == 1
     assert "r2" in worker._stage3_registered_sends
     assert [c for c in calls if c[0] in ("sync_event", "register")] == [
+        ("register", [], ["rel1"]),
         ("sync_event", 1),
-        ("register", ["r1"], ["rel1"]),
+        ("register", ["r1"], []),
+        ("register", [], ["rel2"]),
         ("sync_event", 2),
-        ("register", ["r2"], ["rel2"]),
+        ("register", ["r2"], []),
         ("register", [], []),
     ]
+
+
+def test_worker_releases_ahead_entries_before_parking_with_finished_req_ids():
+    worker = _worker(park=True)
+    calls: list[tuple] = []
+    sync, event = _record_calls(worker, calls)
+
+    # Pre-populate two ahead-of-finish registrations: one will be aborted,
+    # and one will be replaced by a new finish-time send in the same step.
+    worker._stage3_registered_sends["aborted"] = _Stage3RegisteredSend(
+        uuid=10,
+        local_block_ids=(1, 2),
+        num_tokens=16,
+        expiration_time=math.inf,
+        finish_pending=True,
+    )
+    worker._stage3_registered_sends["replaced"] = _Stage3RegisteredSend(
+        uuid=20,
+        local_block_ids=(3, 4),
+        num_tokens=16,
+        expiration_time=math.inf,
+        finish_pending=True,
+    )
+
+    with sync, event:
+        worker.process_send_load(
+            TPUConnectorMetadata(
+                reqs_to_send={
+                    "replaced": _send_meta(21),
+                    "r1": _send_meta(101),
+                },
+                reqs_to_release={"aborted": 10, "replaced": 20},
+            )
+        )
+
+    assert calls == [
+        ("register", [], ["aborted", "replaced"]),
+        ("sync", ["kv_tensor_0"], False),
+        ("event",),
+    ]
+    assert worker._stage3_registered_sends == {}
+    assert worker._stage3_parked_sends is not None
+    assert worker._stage3_parked_sends.metadata.reqs_to_release == {}
+
+    # Same-step get_finished() must not arm the released stale entries,
+    # while deferring finish arming only for the newly parked sends.
+    worker.get_finished(finished_req_ids={"aborted", "replaced", "r1"})
+    assert worker._stage3_registered_sends == {}
+    assert worker._stage3_parked_sends.finished_req_ids == {"replaced", "r1"}
+
+    # Next step drains the parked sends and arms them cleanly.
+    with sync, event:
+        worker.process_send_load(TPUConnectorMetadata())
+
+    assert worker._stage3_parked_sends is None
+    assert "aborted" not in worker._stage3_registered_sends
+    assert worker._stage3_registered_sends["replaced"].uuid == 21
+    assert worker._stage3_registered_sends["replaced"].finish_pending is False
+    assert math.isfinite(worker._stage3_registered_sends["replaced"].expiration_time)
+    assert worker._stage3_registered_sends["r1"].uuid == 101
+    assert worker._stage3_registered_sends["r1"].finish_pending is False
+    assert math.isfinite(worker._stage3_registered_sends["r1"].expiration_time)

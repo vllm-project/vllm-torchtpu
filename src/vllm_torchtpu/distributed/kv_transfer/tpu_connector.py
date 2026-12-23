@@ -27,7 +27,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
@@ -82,7 +82,6 @@ from vllm_torchtpu.core.kv_cache_compat import (
     group_leaf_entries,
     is_mamba_entry,
 )
-from vllm_torchtpu.distributed.kv_transfer import stage3_send_park
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     ReqId,
@@ -474,6 +473,34 @@ class _Stage3RegisteredSend:
     # infinite and the status probe skips the request until
     # finished_req_ids names it.
     finish_pending: bool = False
+
+
+@dataclass
+class _Stage3ParkedSends:
+    """One step's send registration and the device event that gates it."""
+
+    metadata: TPUConnectorMetadata
+    event: torch.Event
+    finished_req_ids: set[str] = dataclasses.field(default_factory=set)
+
+    def note_finished(self, finished_req_ids: Iterable[str]) -> None:
+        """Defer the scheduler's finish of a parked send until registration."""
+        self.finished_req_ids.update(
+            req_id
+            for req_id in finished_req_ids
+            if req_id in self.metadata.reqs_to_send
+        )
+
+    def register(
+        self,
+        register: Callable[[TPUConnectorMetadata], None],
+        arm_finished: Callable[[str], None],
+    ) -> None:
+        """Wait for the event, register the sends, then apply deferred finishes."""
+        self.event.synchronize()
+        register(self.metadata)
+        for req_id in sorted(self.finished_req_ids):
+            arm_finished(req_id)
 
 
 def _get_extra_config(vllm_config: VllmConfig) -> dict[str, Any]:
@@ -2206,7 +2233,7 @@ class TPURaidenConnectorWorker:
         self._stage3_send_park_enabled = _stage3_send_park_enabled(
             vllm_config, self.is_producer
         )
-        self._stage3_parked_sends: stage3_send_park.ParkedSends | None = None
+        self._stage3_parked_sends: _Stage3ParkedSends | None = None
         # Collective membership stays identical on every TP rank, including
         # while the leader is between registration retries. Only the leader
         # owns submit tasks, retry clocks and controller RPC deadlines.
@@ -3529,17 +3556,21 @@ class TPURaidenConnectorWorker:
                 self._register_stage3_producer_sends, self._stage3_arm_send_finish
             )
             self._stage3_parked_sends = None
-        if self.vllm_config.speculative_config is not None and any(
+        if any(
             not req_meta.registered_ahead for req_meta in metadata.reqs_to_send.values()
         ):
+            # Release retired ahead-of-finish registrations immediately so the
+            # same step's get_finished() cannot arm stale entries for probing
+            # or block a replacement send.
+            if metadata.reqs_to_release:
+                self._register_stage3_producer_sends(
+                    TPUConnectorMetadata(reqs_to_release=dict(metadata.reqs_to_release))
+                )
             # Enqueue the blocking path's materialization set without waiting;
             # the event behind it covers every write enqueued so far.
             synchronize_tensors(self._flattened_kv_cache_tensors(), wait=False)
-            self._stage3_parked_sends = stage3_send_park.ParkedSends(
-                TPUConnectorMetadata(
-                    reqs_to_send=dict(metadata.reqs_to_send),
-                    reqs_to_release=dict(metadata.reqs_to_release),
-                ),
+            self._stage3_parked_sends = _Stage3ParkedSends(
+                TPUConnectorMetadata(reqs_to_send=dict(metadata.reqs_to_send)),
                 record_fence_event(),
             )
             return
