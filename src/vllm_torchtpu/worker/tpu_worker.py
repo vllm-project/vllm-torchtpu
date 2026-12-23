@@ -266,11 +266,12 @@ class TPUWorker(WorkerBase):
         # off by default) before any compiled function can run.
         compile_options.apply(vllm_config)
 
-        from vllm_torchtpu import model_features, patch_registry
+        from vllm_torchtpu import model_features, patch_registry, tpu_info
 
         # Before the worker patches: some install only for the features the
         # served model directory turns on.
         model_features.configure(vllm_config)
+        tpu_info.configure_num_chips(vllm_config)
         patch_registry.apply("worker_init")
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
