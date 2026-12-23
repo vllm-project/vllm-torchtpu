@@ -72,6 +72,7 @@ PATCHES = (
         "vllm_torchtpu.distributed.pallas_shapes:install_pallas_shape_conversion",
         _ACTIVE,
     ),
+    Patch("vllm_torchtpu.env_override:_patch_jax_pallas_fori_lowering", _ACTIVE),
     Patch("vllm_torchtpu.layers.adapter.custom_ops:_register_custom_ops", _ACTIVE),
     # Compilation and cache keys.
     # TODO(google-pytorch/torch_tpu#4892): Remove this patch once the pinned

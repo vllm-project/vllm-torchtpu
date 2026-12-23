@@ -510,6 +510,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
     # Post-load / post-warmup host memory release telemetry and cache file drop.
     "VLLM_TPU_WARMUP_HOST_RELEASE",
+    "VLLM_TPU_WARMUP_DROP_FILES",
     "TORCH_TPU_TIER2_COMPILATION_CACHE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Reloads newly compiled executables from their serialized artifact to drop

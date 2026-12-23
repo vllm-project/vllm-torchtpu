@@ -1086,7 +1086,12 @@ class TPUWorker(WorkerBase):
         # The host buffers the weights were staged in are freed, but the
         # allocator keeps their pages. Return them before initialize_from_config,
         # where a KV connector may allocate its host store.
-        _release_free_host_heap()
+        if envs.VLLM_TPU_WARMUP_HOST_RELEASE:
+            from vllm_torchtpu.worker import host_release
+
+            host_release.after_load(self.rank, release=_release_free_host_heap)
+        else:
+            _release_free_host_heap()
         weight_transfer_config = self.vllm_config.weight_transfer_config
         if weight_transfer_config is not None:
             from vllm.distributed.weight_transfer import WeightTransferEngineFactory
@@ -1108,7 +1113,6 @@ class TPUWorker(WorkerBase):
             self.weight_transfer_engine = self._ensure_raiden_weight_transfer_engine(
                 engine, shutdown_on_error=True
             )
-        # Switch to the serving thread count right after weight loading so
         # profile_run(), initialize_kv_cache(), and capture_model() all trace
         # under the runtime GLOBAL_STATE guard.
         set_torch_threads_for_runtime()
