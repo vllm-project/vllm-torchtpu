@@ -24,7 +24,15 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMTP
 
 
-@support_torch_compile
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "hidden_states": 0,
+        "intermediate_tensors": 0,
+        "inputs_embeds": 0,
+    }
+)
 class GlmLoopMTP(DeepSeekMTP):
     """GLM-5.4 MTP5 drafter reusing DeepSeekMTP + #4721 TPU MTP5 optimizations.
 

@@ -310,7 +310,14 @@ class _GlmLoopSlotBuilder:
         return layer
 
 
-@support_torch_compile
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "intermediate_tensors": 0,
+        "inputs_embeds": 0,
+    }
+)
 class GlmLoopModel(DeepseekV2Model):
     """Expanded GLM-5.4 decoder backbone with region damp gates."""
 
