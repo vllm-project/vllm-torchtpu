@@ -916,3 +916,89 @@ def test_max_inflight_loads_caps_real_async_loads_end_to_end(
     ]
     assert len(inflight_3) == 2
     assert len(conn.alloc_reqs) == 3
+
+
+def test_async_external_load_skips_compute_reserve(model_config, monkeypatch, clock):
+    """When the external prefix probe declares async loads, a waiting request
+    about to enter WAITING_FOR_REMOTE_KVS consumes 0 compute tokens on this
+    step and must NOT cut a running prefill chunk to reserve compute budget."""
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=128,
+        sync=True,
+        additional_config={"paw_external_weight": 0.9, "paw_max_inflight_loads": 4},
+    )
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorBase_V1,
+    )
+
+    from vllm_torchtpu.core.external_prefix_probe import AsyncExternalPrefixProbe
+
+    class _AsyncOffloadConnector(KVConnectorBase_V1, AsyncExternalPrefixProbe):
+        external_loads_are_async: bool = True
+
+        def __init__(self, ext_tokens_by_req: dict[str, int]) -> None:
+            self._ext = ext_tokens_by_req
+            self.alloc_reqs: list[str] = []
+
+        def start_load_kv(self, forward_context, **kwargs) -> None:
+            return None
+
+        def wait_for_layer_load(self, layer_name: str) -> None:
+            return None
+
+        def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs) -> None:
+            return None
+
+        def wait_for_save(self) -> None:
+            return None
+
+        def peek_external_prefix_tokens(
+            self, request: Request, num_local_tokens: int
+        ) -> int:
+            return max(self._ext.get(request.request_id, 0) - num_local_tokens, 0)
+
+        def get_num_new_matched_tokens(
+            self, request: Request, num_computed_tokens: int
+        ) -> tuple[int, bool]:
+            n = self.peek_external_prefix_tokens(request, num_computed_tokens)
+            return (n, n > 0)
+
+        def update_state_after_alloc(self, request, blocks, num_external_tokens):
+            if num_external_tokens > 0:
+                self.alloc_reqs.append(request.request_id)
+
+        def get_loaded_kv_cache_group_ids(self, request):
+            return (0,)
+
+        def build_connector_meta(self, scheduler_output):
+            return None
+
+    conn = _AsyncOffloadConnector({"ext_wait_1": 160, "ext_wait_2": 160})
+    s.connector = conn  # type: ignore[assignment]
+    s._paw_probe = conn
+
+    s.add_request(_req("running_big", 256, h, 1, T0))
+    assert s.schedule().num_scheduled_tokens == {"running_big": 64}
+
+    # Two waiting requests each have 160 external tokens + 16 cold (176 total);
+    # async loads enter WAITING_FOR_REMOTE_KVS with 0 compute tokens and share
+    # a single 1-token trigger so running_big keeps 63/64 tokens (not 32/64)
+    # while BOTH async loads launch immediately in the same step!
+    s.add_request(_req("ext_wait_1", 176, h, 2, T0))
+    s.add_request(_req("ext_wait_2", 176, h, 3, T0))
+    out = s.schedule()
+    assert out.num_scheduled_tokens == {"running_big": 63}
+    assert s._window_cold == [1, 0]
+    assert conn.alloc_reqs == ["ext_wait_1", "ext_wait_2"]
+
+    # A compute-ready waiting request (0 external hit) still reserves full budget.
+    s.add_request(_req("ready_short", 16, h, 4, T0))
+    out2 = s.schedule()
+    assert out2.num_scheduled_tokens == {"running_big": 48, "ready_short": 16}

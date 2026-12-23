@@ -114,6 +114,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.core.external_prefix_probe import AsyncExternalPrefixProbe
 from vllm_torchtpu.core.prefix_aware_scheduler import (
     _TIER_AGED,
     _TIER_NORMAL,
@@ -488,9 +489,10 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         queue: RequestQueue,
         live_ids: set[str],
         load_slots: list[int] | None,
-    ) -> list[tuple[tuple[int, float, float], int, Request]]:
+    ) -> list[tuple[tuple[int, float, float], int, Request, bool]]:
         """Sort ``queue``'s lookahead window in-place and return its admissible
-        ``(rank, warmth, request)`` entries in admission order."""
+        ``(rank, warmth, request, is_async_ext_load)`` entries in admission
+        order."""
         window = list(islice(queue, self.WINDOW))
         live_ids.update(r.request_id for r in window)
         scored = sorted(
@@ -503,18 +505,36 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             queue.prepend_requests(reversed(ordered))
         # Requests held this step (unfinished async load, sibling hold, or
         # in-flight load cap) reserve no budget: cutting a running chunk for
-        # them cannot admit them on this step.
-        admissible: list[tuple[tuple[int, float, float], int, Request]] = []
+        # them cannot admit them on this step. Requests starting an async
+        # external load transition to WAITING_FOR_REMOTE_KVS (0 compute tokens
+        # this step) and need only 1 token of token_budget so upstream's
+        # `while token_budget > 0` waiting loop runs and launches their loads.
+        async_loads = (
+            isinstance(self._paw_probe, AsyncExternalPrefixProbe)
+            and self._paw_probe.external_loads_are_async
+        )
+        admissible: list[tuple[tuple[int, float, float], int, Request, bool]] = []
         for (rank, warmth), r in scored:
             if self._is_waiting_blocked(r) or (
                 self._sib_hold and self._sib_max_s > 0 and self._sibling_held(r)
             ):
                 continue
-            if load_slots is not None and self._would_start_external_load(r):
-                if load_slots[0] <= 0:
-                    continue
-                load_slots[0] -= 1
-            admissible.append((rank, warmth, r))
+            is_async_ext = False
+            if self._would_start_external_load(r):
+                if load_slots is not None:
+                    if load_slots[0] <= 0:
+                        continue
+                    load_slots[0] -= 1
+                if async_loads:
+                    step_cache = self._paw_step_has_ext
+                    if step_cache is not None:
+                        is_async_ext = step_cache.get(r.request_id) is True
+                    else:
+                        is_async_ext = (
+                            self._paw_max_probes_per_step <= 0
+                            or self._paw_step_probes < self._paw_max_probes_per_step
+                        )
+            admissible.append((rank, warmth, r, is_async_ext))
         return admissible
 
     def _promote_all_waiting(self) -> None:
@@ -539,14 +559,26 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             if self._paw_max_inflight_loads > 0
             else None
         )
-        admissible: list[tuple[tuple[int, float, float], int, Request]] = []
+        admissible: list[tuple[tuple[int, float, float], int, Request, bool]] = []
         for q in queues:
             admissible.extend(self._sort_queue_window(q, live, load_slots))
         self._prune_external_cache(live)
-        self._window_cold = [
-            max(r.num_tokens - warmth, 1) for _, warmth, r in admissible
-        ]
-        self._window_key = [self._reserve_key(rank, r) for rank, _, r in admissible]
+        # All async external loads launched in this step consume 0 compute
+        # tokens and share a single 1-token entry trigger into upstream's
+        # `while token_budget > 0` waiting loop.
+        async_trigger_reserved = False
+        window_cold: list[int] = []
+        window_key: list[Any] = []
+        for rank, warmth, r, is_async_ext in admissible:
+            if is_async_ext:
+                cold = 0 if async_trigger_reserved else 1
+                async_trigger_reserved = True
+            else:
+                cold = max(r.num_tokens - warmth, 1)
+            window_cold.append(cold)
+            window_key.append(self._reserve_key(rank, r))
+        self._window_cold = window_cold
+        self._window_key = window_key
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self.srpt:

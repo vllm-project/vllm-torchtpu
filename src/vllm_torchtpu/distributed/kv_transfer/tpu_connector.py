@@ -3089,10 +3089,12 @@ class TPURaidenConnectorWorker:
         # queue.Queue for its task tracking: join() fences "every enqueued
         # submission has appended its outcome".
         self._stage3_submit_queue: queue.Queue = queue.Queue()
+        self._stage3_cancel_queue: queue.Queue = queue.Queue()
         self._stage3_submit_lock = threading.Lock()
         self._stage3_submit_outcomes: list[_Stage3SubmitOutcome] = []
         self._stage3_unreachable_sources: dict[str, float] = {}
         self._stage3_submit_threads: list[threading.Thread] = []
+        self._stage3_cancel_thread: threading.Thread | None = None
         # A queued/running RPC retains its destination blocks until its actual
         # outcome is drained. Enqueue age cannot prove that it will not arm a
         # receiver later. Native terminals arriving first are parked here.
@@ -5965,28 +5967,22 @@ class TPURaidenConnectorWorker:
                 int(req_meta.uuid),
             )
 
+        wave: list[tuple[str, _Stage3LoadMeta, list[int], bool]] = []
+
         def _on_dispatch(
             req_id: str,
             req_meta: _Stage3LoadMeta,
             dst_rows: list[int],
             synchronous: bool,
         ) -> None:
-            _, dst_controller_address = self._require_stage3_controller()
-            self._dispatch_one_stage3_load(
-                destination_req_id=req_id,
-                req_meta=req_meta,
-                dst_transfer_blocks=dst_rows,
-                dst_controller_address=dst_controller_address,
-                tp_group=tp_group,
-                synchronous=synchronous,
-            )
+            wave.append((req_id, req_meta, dst_rows, synchronous))
 
         page_tokens = int(self.vllm_config.cache_config.block_size)
         dcp_size = max(
             1,
             int(self.vllm_config.parallel_config.decode_context_parallel_size or 1),
         )
-        return packed.drain_pending_loads(
+        dispatched = packed.drain_pending_loads(
             tp_group=tp_group,
             tp_rank=self.tp_rank,
             aborted_req_ids=aborted_req_ids,
@@ -5997,6 +5993,14 @@ class TPURaidenConnectorWorker:
             logical_block_tokens=page_tokens * dcp_size,
             on_expired=_on_expired,
         )
+        if wave:
+            _, dst_controller_address = self._require_stage3_controller()
+            self._dispatch_stage3_packed_wave(
+                wave=wave,
+                dst_controller_address=dst_controller_address,
+                tp_group=tp_group,
+            )
+        return dispatched
 
     def has_direct_hbm_loads(self, metadata: TPUConnectorMetadata) -> bool:
         """Whether this step submits out-of-band RDMA writes directly into KV HBM.
@@ -7282,8 +7286,8 @@ class TPURaidenConnectorWorker:
         if synchronous:
             _release()
             return
-        self._stage3_submit_queue.put(_release)
-        self._ensure_stage3_submit_workers()
+        self._stage3_cancel_queue.put(_release)
+        self._ensure_stage3_cancel_worker()
 
     def _submit_stage3_loads(
         self,
@@ -7722,6 +7726,39 @@ class TPURaidenConnectorWorker:
                 int(req_meta.num_tokens),
             )
             return
+        pending = self._build_stage3_pending_submit(
+            destination_req_id=destination_req_id,
+            req_meta=req_meta,
+            dst_transfer_blocks=dst_transfer_blocks,
+            dst_controller_address=dst_controller_address,
+            tp_group=tp_group,
+            synchronous=synchronous,
+        )
+        if tp_group is not None:
+            pending.task = self._stage_stage3_submit_task(pending, synchronous)
+            ready: list[bool | None] = [None] * int(tp_group.world_size)
+            torch.distributed.all_gather_object(
+                ready, pending.task is not None, group=tp_group.cpu_group
+            )
+            if not all(ready):
+                self._record_stage3_load_failure(destination_req_id, local_blocks)
+                return
+        self._submit_staged_stage3_pending(pending, synchronous)
+
+    def _build_stage3_pending_submit(
+        self,
+        *,
+        destination_req_id: str,
+        req_meta: _Stage3LoadMeta,
+        dst_transfer_blocks: list[int],
+        dst_controller_address: str,
+        tp_group: Any,
+        synchronous: bool,
+    ) -> _Stage3PendingSubmit:
+        uuid = int(req_meta.uuid)
+        num_tokens = int(req_meta.num_tokens)
+        source_req_id = req_meta.source_req_id
+        local_blocks = self._load_block_ids[destination_req_id]
         now = time.time()
         retry_state = self._stage3_packed_retry_state.get(destination_req_id)
         if retry_state is not None:
@@ -7735,7 +7772,7 @@ class TPURaidenConnectorWorker:
             defer_deadline = None if defer_wait_s is None else now + defer_wait_s
             first_attempt_s = now
             wait_logged = False
-        pending = _Stage3PendingSubmit(
+        return _Stage3PendingSubmit(
             req_meta=req_meta,
             source_req_id=source_req_id,
             destination_req_id=destination_req_id,
@@ -7753,24 +7790,66 @@ class TPURaidenConnectorWorker:
             wait_logged=wait_logged,
             transfer_blocks=list(dst_transfer_blocks),
         )
-        if tp_group is not None:
-            pending.task = self._stage_stage3_submit_task(pending, synchronous)
-            ready: list[bool | None] = [None] * int(tp_group.world_size)
-            torch.distributed.all_gather_object(
-                ready, pending.task is not None, group=tp_group.cpu_group
-            )
-            if not all(ready):
-                self._record_stage3_load_failure(destination_req_id, local_blocks)
-                return
+
+    def _submit_staged_stage3_pending(
+        self, pending: _Stage3PendingSubmit, synchronous: bool
+    ) -> None:
         with TraceAnnotation(
             "KV_Cache_Decode_Submit_Load",
-            uuid=uuid,
-            request_id=str(destination_req_id),
-            source_req_id=str(source_req_id),
-            num_tokens=num_tokens,
-            num_blocks=len(local_blocks),
+            uuid=pending.uuid,
+            request_id=str(pending.destination_req_id),
+            source_req_id=str(pending.source_req_id),
+            num_tokens=pending.num_tokens,
+            num_blocks=len(pending.local_blocks),
         ):
             self._dispatch_stage3_load_submit(pending, synchronous)
+
+    def _dispatch_stage3_packed_wave(
+        self,
+        *,
+        wave: list[tuple[str, _Stage3LoadMeta, list[int], bool]],
+        dst_controller_address: str,
+        tp_group: Any,
+    ) -> None:
+        """Dispatch a wave of packed Stage-3 consumer loads, batching the TP
+        pre-arm readiness `all_gather_object` across async slices into one
+        collective per wave."""
+        if tp_group is None or len(wave) <= 1 or any(sync for _, _, _, sync in wave):
+            for req_id, req_meta, dst_rows, synchronous in wave:
+                self._dispatch_one_stage3_load(
+                    destination_req_id=req_id,
+                    req_meta=req_meta,
+                    dst_transfer_blocks=dst_rows,
+                    dst_controller_address=dst_controller_address,
+                    tp_group=tp_group,
+                    synchronous=synchronous,
+                )
+            return
+        pendings: list[_Stage3PendingSubmit] = []
+        local_ready: list[bool] = []
+        for req_id, req_meta, dst_rows, _ in wave:
+            pending = self._build_stage3_pending_submit(
+                destination_req_id=req_id,
+                req_meta=req_meta,
+                dst_transfer_blocks=dst_rows,
+                dst_controller_address=dst_controller_address,
+                tp_group=tp_group,
+                synchronous=False,
+            )
+            pending.task = self._stage_stage3_submit_task(pending, False)
+            pendings.append(pending)
+            local_ready.append(pending.task is not None)
+        gathered: list[list[bool] | None] = [None] * int(tp_group.world_size)
+        torch.distributed.all_gather_object(
+            gathered, local_ready, group=tp_group.cpu_group
+        )
+        for idx, pending in enumerate(pendings):
+            if not all(vec is not None and vec[idx] for vec in gathered):
+                self._record_stage3_load_failure(
+                    pending.destination_req_id, pending.local_blocks
+                )
+                continue
+            self._submit_staged_stage3_pending(pending, False)
 
     def _stage3_fa_skip_bytes(self, skip_tokens: int) -> int:
         """Use the same destination byte space for inline and queued submits."""
@@ -7992,6 +8071,25 @@ class TPURaidenConnectorWorker:
             )
             thread.start()
             self._stage3_submit_threads.append(thread)
+
+    def _ensure_stage3_cancel_worker(self) -> None:
+        if self._stage3_cancel_thread is not None:
+            return
+        thread = threading.Thread(
+            target=self._stage3_cancel_worker_loop,
+            name=f"raiden-stage3-cancel-r{self.tp_rank}",
+            daemon=True,
+        )
+        thread.start()
+        self._stage3_cancel_thread = thread
+
+    def _stage3_cancel_worker_loop(self) -> None:
+        while True:
+            task = self._stage3_cancel_queue.get()
+            try:
+                task()
+            finally:
+                self._stage3_cancel_queue.task_done()
 
     def _stage3_submit_worker_loop(self) -> None:
         while True:

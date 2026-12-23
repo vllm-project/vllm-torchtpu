@@ -37,6 +37,7 @@ from vllm_torchtpu.core.eviction_aware_connector import (
     FreeQueueReorderNotifier,
 )
 from vllm_torchtpu.core.external_prefix_probe import (
+    AsyncExternalPrefixProbe,
     ExternalErasureTracker,
     ExternalPrefixEligibility,
     ExternalPrefixProbe,
@@ -537,6 +538,13 @@ class TPUMultiConnector(MultiConnector):
             if c.has_probeable_external_prefix(request, num_local_tokens):
                 return True
         return False
+
+    @property
+    def external_loads_are_async(self) -> bool:
+        return any(
+            isinstance(c, AsyncExternalPrefixProbe) and c.external_loads_are_async
+            for c in self._connectors
+        )
 
     def peek_external_prefix_tokens_by_tier(
         self, request, num_local_tokens: int

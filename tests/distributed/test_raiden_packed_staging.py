@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -1857,8 +1858,9 @@ class TestStage3SlicedConsumerLifecycle:
             "src1", 200, [50, 51, 52, 53], skip_tokens=1024, slice_pages=2
         )
         worker._submit_stage3_loads(meta, engine, synchronous=False)
-        # Flush background submit worker for skipped-slice cancel.
+        # Flush background submit and cancel workers for skipped-slice cancel.
         worker._stage3_submit_queue.join()
+        worker._stage3_cancel_queue.join()
 
         assert cancelled == [("src1#s2", 202)]
         assert set(submitted_kwargs) == {"dst1#s0", "dst1#s1"}
@@ -1892,6 +1894,7 @@ class TestStage3SlicedConsumerLifecycle:
         engine.poll_stats.return_value = ([], [], [])
         _, done_recv = worker.get_finished(finished_req_ids={"dst1"})
         worker._stage3_submit_queue.join()
+        worker._stage3_cancel_queue.join()
         assert done_recv == set()
         assert cancelled == []
         assert not worker._stage3_recv_slices
@@ -2200,6 +2203,8 @@ class TestStage3SlicedConsumerLifecycle:
         worker1._submit_stage3_loads(meta, engine1, synchronous=False)
         worker0._stage3_submit_queue.join()
         worker1._stage3_submit_queue.join()
+        worker0._stage3_cancel_queue.join()
+        worker1._stage3_cancel_queue.join()
         assert cancelled0 == [("srcTP#s2", 852)]
         assert cancelled1 == []
 
@@ -2220,6 +2225,8 @@ class TestStage3SlicedConsumerLifecycle:
         worker1.get_finished(finished_req_ids={"dstTP"})
         worker0._stage3_submit_queue.join()
         worker1._stage3_submit_queue.join()
+        worker0._stage3_cancel_queue.join()
+        worker1._stage3_cancel_queue.join()
         assert ("srcTP#s1", 851) in cancelled0
         assert cancelled1 == []
         assert "dstTP#s1" not in worker1._stage3_submitted_load_metas
@@ -2241,6 +2248,8 @@ class TestStage3SlicedConsumerLifecycle:
         worker1.get_finished(finished_req_ids={"dstTP2"})
         worker0._stage3_submit_queue.join()
         worker1._stage3_submit_queue.join()
+        worker0._stage3_cancel_queue.join()
+        worker1._stage3_cancel_queue.join()
         assert ("srcTP2", 860) in cancelled0
         assert cancelled1 == []
 
@@ -2397,6 +2406,7 @@ class TestStage3SlicedConsumerLifecycle:
         # 2 draft rows and re-queue behind dstReg; dstReg immediately dispatches!
         _, done_recv = worker.get_finished()
         worker._stage3_submit_queue.join()
+        worker._stage3_cancel_queue.join()
         assert done_recv == set()
         assert not worker._stage3_pending_submits
         assert set(packed.recv_rows) == {"dstReg#s0", "dstReg#s1"}
@@ -3120,3 +3130,125 @@ class TestStage3AsyncPackedSends:
         assert packed.rows.num_free == 4
         assert not packed.cancelled_packing_send_ids
         assert facade.register_request_blocks.call_count == 0
+
+    def test_cancel_worker_does_not_block_live_stage3_submit(self, monkeypatch):
+        """A slow skipped-slice cancel RPC must not stall a live Stage-3 pull
+        RPC on TP0's single-threaded submit queue."""
+        tp_group = SimpleNamespace(
+            world_size=2,
+            cpu_group="cpu",
+            broadcast_object=lambda obj, src=0: obj,
+        )
+        monkeypatch.setattr(
+            torch.distributed,
+            "all_gather_object",
+            lambda out, obj, group=None: out.__setitem__(
+                slice(None), [obj for _ in out]
+            ),
+        )
+        helper = TestStage3SlicedConsumerLifecycle()
+        worker, engine, facade, _packed, _submitted, *_ = helper._make_consumer(
+            monkeypatch,
+            packed_rows=4,
+            slice_pages=2,
+            tp_rank=0,
+            tp_size=2,
+            tp_group=tp_group,
+        )
+        # Restore the real async submit worker queue (bypassing _make_consumer's
+        # _inline_dispatch) so live pulls genuinely ride _stage3_submit_queue.
+        monkeypatch.setattr(
+            worker,
+            "_dispatch_stage3_load_submit",
+            TPURaidenConnectorWorker._dispatch_stage3_load_submit.__get__(
+                worker, TPURaidenConnectorWorker
+            ),
+        )
+        cancel_entered = threading.Event()
+        cancel_release = threading.Event()
+        pull_done = threading.Event()
+        pulled_ids: list[str] = []
+
+        def _slow_cancel(req_id, uuid):
+            del req_id, uuid
+            cancel_entered.set()
+            assert cancel_release.wait(5.0)
+            return True
+
+        def _fast_exec(task):
+            pulled_ids.append(task.pending.destination_req_id)
+            pull_done.set()
+            return tc._Stage3SubmitOutcome(
+                task=task,
+                error=None,
+                submit_ms=0.1,
+                attempted_at=time.time(),
+            )
+
+        facade.cancel_request_blocks_if_unclaimed.side_effect = _slow_cancel
+        monkeypatch.setattr(worker, "_execute_stage3_submit", _fast_exec)
+
+        meta: Any = TPUConnectorMetadata()
+        meta.reqs_to_load["dst_blk"] = TestStage3SlicedConsumerLifecycle._load_meta(
+            "src_blk", 300, [10, 11], skip_tokens=1024, slice_pages=2
+        )
+        worker._submit_stage3_loads(meta, engine, synchronous=False)
+        assert cancel_entered.wait(2.0)
+        try:
+            assert pull_done.wait(1.0), "live pull blocked behind cancel RPC"
+            assert pulled_ids == ["dst_blk#s0"]
+        finally:
+            cancel_release.set()
+        worker._stage3_submit_queue.join()
+        worker._stage3_cancel_queue.join()
+
+    def test_packed_wave_batches_all_gather_object_into_one_collective(
+        self, monkeypatch
+    ):
+        """Dispatching multiple async packed slices in one wave runs a single
+        TP readiness all_gather_object and fails only the slice that was not
+        ready on all ranks."""
+        gather_calls: list[Any] = []
+
+        def _all_gather(out, obj, group=None):
+            del group
+            gather_calls.append(obj)
+            # Rank 0 sends `obj`; simulate rank 1 failing only index 1 when
+            # receiving a batched readiness vector.
+            if isinstance(obj, list):
+                rank1 = list(obj)
+                if len(rank1) >= 2:
+                    rank1[1] = False
+                out[0] = list(obj)
+                out[1] = rank1
+            else:
+                out[:] = [obj for _ in out]
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", _all_gather)
+        tp_group = SimpleNamespace(
+            world_size=2,
+            cpu_group="cpu",
+            broadcast_object=lambda obj, src=0: obj,
+        )
+        helper = TestStage3SlicedConsumerLifecycle()
+        worker, engine, _facade, _packed, submitted, *_ = helper._make_consumer(
+            monkeypatch,
+            packed_rows=6,
+            slice_pages=2,
+            tp_rank=0,
+            tp_size=2,
+            tp_group=tp_group,
+        )
+        meta: Any = TPUConnectorMetadata()
+        meta.reqs_to_load["dst_wave"] = TestStage3SlicedConsumerLifecycle._load_meta(
+            "src_wave", 400, [10, 11, 12, 13, 14, 15], skip_tokens=0, slice_pages=2
+        )
+        worker._submit_stage3_loads(meta, engine, synchronous=False)
+        worker._stage3_submit_queue.join()
+        worker._stage3_cancel_queue.join()
+
+        readiness_gathers = [g for g in gather_calls if isinstance(g, list)]
+        assert len(readiness_gathers) == 1
+        assert readiness_gathers[0] == [True, True, True]
+        assert set(submitted) == {"dst_wave#s0", "dst_wave#s2"}
+        assert "dst_wave" in worker._failed_recving

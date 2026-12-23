@@ -561,9 +561,7 @@ def parse_store_chunk_index_range(
     if raw_max is None:
         max_idx: int | None = None
     elif (
-        isinstance(raw_max, bool)
-        or not isinstance(raw_max, int)
-        or raw_max <= min_idx
+        isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max <= min_idx
     ):
         raise ValueError(
             f"{STORE_CHUNK_INDEX_RANGE_KEY} max must be an integer > min "
@@ -934,10 +932,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     pending = self._block_id_to_pending_jobs
                     real = {j for b in fresh if b in pending for j in pending[b]}
                     hit_only = {
-                        j
-                        for b in allocated - fresh
-                        if b in pending
-                        for j in pending[b]
+                        j for b in allocated - fresh if b in pending for j in pending[b]
                     } - real
                     for job_id in hit_only:
                         parked = self._fence_pending.get(job_id)
@@ -1166,7 +1161,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 c["drop_covered"],
                 c["kept_partial_hit"],
                 " ".join(
-                    f"{k[len('miss8k_'):]}={c[k]}/{c['miss8k_tok_' + k[len('miss8k_'):]]}"
+                    f"{k[len('miss8k_') :]}={c[k]}/{c['miss8k_tok_' + k[len('miss8k_') :]]}"
                     for k in sorted(c)
                     if k.startswith("miss8k_") and not k.startswith("miss8k_tok_")
                 )
@@ -1714,9 +1709,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         finally:
             manager.prepare_store = prepare_store
 
-    def _release_scheduled_exclusive(
-        self, scheduler_output: SchedulerOutput
-    ) -> None:
+    def _release_scheduled_exclusive(self, scheduler_output: SchedulerOutput) -> None:
         """Apply deferred demote/evict for requests scheduled this step, whose
         loaded blocks are now cached in HBM; drop preempted requests so their
         host copies stay intact."""
@@ -1852,9 +1845,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 req_num_tokens,
                 cand_keys,
                 cand_blocks,
-            ) in (
-                draft_store_candidates or ()
-            ):
+            ) in draft_store_candidates or ():
                 if req_id in flushed_non_urgent_reqs:
                     continue
                 entry = per_req_draft.get(req_id)
@@ -2109,9 +2100,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return self._draft_prefix_guard.effective_request_tokens(request)
         return int(request.num_tokens)
 
-    def _lookup(
-        self, req_status, max_num_new_tokens: int | None = None
-    ) -> int | None:
+    def _lookup(self, req_status, max_num_new_tokens: int | None = None) -> int | None:
         raw_hit = super()._lookup(req_status, max_num_new_tokens)
         if self._draft_sidecar_dir is None or not raw_hit:
             return raw_hit
@@ -2137,11 +2126,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if num_external_tokens:
             self._align_load_blocks_to_host_order(request, blocks)
             guard = self._draft_prefix_guard
-            if (
-                guard is not None
-                and guard.hbm_slot_dir is not None
-                and blocks.blocks
-            ):
+            if guard is not None and guard.hbm_slot_dir is not None and blocks.blocks:
                 from vllm_torchtpu.offload.draft_swa import draft_swa_first_block
 
                 eff_tokens = guard.effective_request_tokens(request)
@@ -2152,8 +2137,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 )
                 req_status = self._req_status.get(request.request_id)
                 local_full_blocks = (
-                    req_status.num_locally_computed_tokens
-                    // guard.logical_block_tokens
+                    req_status.num_locally_computed_tokens // guard.logical_block_tokens
                     if req_status is not None
                     else 0
                 )
@@ -2300,9 +2284,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 params.get("max_load_tokens") if isinstance(params, Mapping) else None
             )
             req_max = (
-                raw_req_max
-                if type(raw_req_max) is int and raw_req_max >= 0
-                else None
+                raw_req_max if type(raw_req_max) is int and raw_req_max >= 0 else None
             )
             max_caps = [c for c in (arg_max, req_max) if c is not None]
             cap = min(max_caps) if max_caps else None
@@ -2446,9 +2428,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> None:
         """Stats only: a host lookup that stopped short of the chain while its
         last key is resident is a chain stranded behind a missing head."""
-        found = self._prefix_offload_keys(
-            request, num_computed_tokens + num_hit_tokens
-        )
+        found = self._prefix_offload_keys(request, num_computed_tokens + num_hit_tokens)
         if found is None:
             return
         tokens_per_chunk, keys = found
@@ -2458,9 +2438,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self.wb_counters["lookup_partial"] += 1
         if self._raiden_manager.count_resident_prefix(keys[-1:]):
             self.wb_counters["lookup_stale_head"] += 1
-            self.wb_counters["lookup_stale_head_tokens"] += (
-                len(keys) * tokens_per_chunk
-            )
+            self.wb_counters["lookup_stale_head_tokens"] += len(keys) * tokens_per_chunk
 
     def request_finished(self, request: Request, *args, **kwargs):
         traced = getattr(self, "_traced_req_ids", None)
@@ -2521,6 +2499,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         from vllm_torchtpu import is_offload_lookup_aligned
 
         return is_offload_lookup_aligned(self.config.kv_group_configs, num_local_tokens)
+
+    external_loads_are_async: bool = True
 
     def has_probeable_external_prefix(
         self, request: Request, num_local_tokens: int
@@ -2942,6 +2922,13 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         if self.connector_scheduler is not None:
             self.connector_scheduler.mark_free_queue_reordered()
 
+    @property
+    def external_loads_are_async(self) -> bool:
+        """Whether external prefix loads transition requests to
+        ``WAITING_FOR_REMOTE_KVS`` asynchronously (0 compute tokens on the
+        load-launching step)."""
+        return self.connector_scheduler is not None
+
     def has_probeable_external_prefix(
         self, request: Request, num_local_tokens: int
     ) -> bool:
@@ -3334,11 +3321,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             # forward is proven done), so the rows return a step earlier.
             self._run_staging(meta)
             self._staging_ran_for = meta
-        if (
-            self._draft_sidecar is not None
-            and self._early_unpack
-            and meta.draft_loads
-        ):
+        if self._draft_sidecar is not None and self._early_unpack and meta.draft_loads:
             self._draft_sidecar.load_and_unpack(meta.draft_loads)
             self._draft_loads_ran_for = meta
 

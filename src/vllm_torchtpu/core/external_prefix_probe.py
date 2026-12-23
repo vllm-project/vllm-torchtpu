@@ -73,6 +73,18 @@ class ExternalPrefixEligibility(Protocol):
 
 
 @runtime_checkable
+class AsyncExternalPrefixProbe(ExternalPrefixProbe, Protocol):
+    """Optional extension declaring whether external prefix loads run
+    asynchronously (moving requests to ``WAITING_FOR_REMOTE_KVS`` with 0
+    compute tokens on the load-launching step)."""
+
+    @property
+    def external_loads_are_async(self) -> bool:
+        """True when launching an external load consumes 0 compute tokens."""
+        ...
+
+
+@runtime_checkable
 class ExternalErasureTracker(Protocol):
     """Optional connector hook reporting host-tier block hashes erased since
     the previous drain (used by exclusive host tiers to invalidate stale
