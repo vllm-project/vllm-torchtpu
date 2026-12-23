@@ -432,20 +432,15 @@ def test_shared_stop_where_fallbacks(case: str) -> None:
         assert out[0].tolist() == [4, 4, 4, 4]
 
 
-@pytest.mark.parametrize(
-    ("needs_logprobs", "dp_lockstep"),
-    [(False, False), (True, False), (False, True), (True, True)],
-)
-def test_sample_tokens_gates_shared_stop_where_on_logprobs_and_dp_lockstep(
+@pytest.mark.parametrize("needs_logprobs", [False, True])
+def test_sample_tokens_gates_shared_stop_where_on_logprobs(
     needs_logprobs: bool,
-    dp_lockstep: bool,
 ) -> None:
     logits = torch.zeros(4, 16, dtype=torch.float32)
     logits[:, 3] = 5.0
     logits[:, 5] = 2.0
     runner = plain_step_runner(logits)
     runner._min_tokens_shared_stop_where = True
-    runner._dp_lockstep_enabled = lambda: dp_lockstep
     runner._min_tokens.add("r0", SamplingParams(min_tokens=6, stop_token_ids=[3]))
     runner.requests["r0"] = SimpleNamespace(
         req_id="r0",
@@ -488,8 +483,7 @@ def test_sample_tokens_gates_shared_stop_where_on_logprobs_and_dp_lockstep(
     with patch.object(min_tokens, "spec_bonus_and_target_argmax_masked", masked_spy):
         output = run_sample_tokens(runner)
 
-    expect_shared = (not needs_logprobs) and (not dp_lockstep)
-    assert masked_spy.call_count == (1 if expect_shared else 0)
+    assert masked_spy.call_count == (0 if needs_logprobs else 1)
     assert output.sampled_token_ids == [[5, 5, 5, 5]]
 
 
@@ -540,6 +534,7 @@ def test_masked_helper_fx_graph_has_no_scatter_or_reshape() -> None:
     ],
 )
 def test_init_min_tokens_shared_stop_where_disables_under_dp_lockstep(
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     flag_enabled: bool,
     dp_size: int,
@@ -547,6 +542,7 @@ def test_init_min_tokens_shared_stop_where_disables_under_dp_lockstep(
     expect_enabled: bool,
     expect_warning: bool,
 ) -> None:
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
     runner = SimpleNamespace(
         parallel_config=SimpleNamespace(
             data_parallel_size=dp_size,
@@ -589,6 +585,7 @@ def test_precompile_warms_shared_stop_masked_helper(
     dp_lockstep: bool,
     rejection_sample_method: str,
 ) -> None:
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
 
     is_synthetic = rejection_sample_method == "synthetic"
@@ -609,8 +606,10 @@ def test_precompile_warms_shared_stop_masked_helper(
 
     runner = SimpleNamespace(
         _is_async_drafter=True,
-        _min_tokens_shared_stop_where=enabled,
-        _dp_lockstep_enabled=lambda: dp_lockstep,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=2 if dp_lockstep else 1,
+            enable_expert_parallel=dp_lockstep,
+        ),
         speculative_config=spec_config,
         rejection_sampler=_SamplerSpy(),
         num_tokens_paddings=[8, 16],
@@ -624,6 +623,12 @@ def test_precompile_warms_shared_stop_masked_helper(
         _topk_candidate_blocks=lambda: 0,
         drafter=None,
     )
+    runner._dp_lockstep_enabled = TPUModelRunner._dp_lockstep_enabled.__get__(runner)
+    TPUModelRunner._init_min_tokens_shared_stop_where(
+        runner,  # type: ignore[arg-type]
+        SimpleNamespace(additional_config={MIN_TOKENS_SHARED_STOP_WHERE_KEY: enabled}),  # type: ignore[arg-type]
+    )
+    assert runner._min_tokens_shared_stop_where is (enabled and not dp_lockstep)
     runner._max_spec_verify_len = functools.partial(
         TPUModelRunner._max_spec_verify_len, runner
     )

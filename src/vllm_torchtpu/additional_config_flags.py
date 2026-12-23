@@ -74,11 +74,10 @@ EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 # heterogeneous, wide (> 8), or structured-output restore stop tables, and under
 # EP-DP lockstep the runner logs a warning and disables the setting so helper
 # graphs are not warmed. Listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS because
-# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS because spec_bonus_and_target_argmax_masked
-# is an isolated @helper_compile subgraph (its helper cache dir is keyed by
-# helper name, with graph fingerprint and input metadata keying each entry
-# inside that directory) and changes no backbone, drafter, or existing helper
-# graph.
+# spec_bonus_and_target_argmax_masked is an isolated @helper_compile subgraph
+# (its helper cache dir is keyed by helper name, with graph fingerprint and
+# input metadata keying each entry inside that directory) and changes no
+# backbone, drafter, or existing helper graph.
 MIN_TOKENS_SHARED_STOP_WHERE_KEY = "tpu_min_tokens_shared_stop_where"
 
 

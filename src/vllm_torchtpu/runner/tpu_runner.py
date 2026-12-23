@@ -1436,7 +1436,6 @@ class TPUModelRunner(GPUModelRunner):
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
         # Opt-in shared-stop-set min_tokens mask fused into greedy spec verify.
-        self._min_tokens_shared_stop_where: bool = False
         self._init_min_tokens_shared_stop_where(vllm_config)
 
         self._init_phased_profiling()
@@ -6541,11 +6540,7 @@ class TPUModelRunner(GPUModelRunner):
                         if tb_chunk is not None:
                             spec_processors.append(tb_chunk)
                     sample_kwargs = (
-                        {
-                            "allow_shared_stop_mask": (
-                                not needs_logprobs and not self._dp_lockstep_enabled()
-                            )
-                        }
+                        {"allow_shared_stop_mask": not needs_logprobs}
                         if self._min_tokens_shared_stop_where
                         else {}
                     )
@@ -8960,10 +8955,7 @@ class TPUModelRunner(GPUModelRunner):
                     ),
                 )
                 synchronize_tensors(out)
-                if (
-                    self._min_tokens_shared_stop_where
-                    and not self._dp_lockstep_enabled()
-                ):
+                if self._min_tokens_shared_stop_where:
                     synchronize_tensors(
                         min_tokens_mask.warmup_shared_stop_argmax_masked(
                             self,
