@@ -154,6 +154,7 @@ PATCHES = (
     Patch(
         "vllm_torchtpu.core.frontend_block_hash:patch_frontend_block_hash",
         _ACTIVE,
+        vllm_config=True,
     ),
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
     Patch(

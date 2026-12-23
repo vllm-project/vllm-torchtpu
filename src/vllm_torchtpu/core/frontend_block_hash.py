@@ -78,10 +78,13 @@ class _FrontendHashView:
 def build_prompt_block_hasher(cfg: Any) -> Callable[[Any], list[Any]]:
     """Build vLLM's prompt block hasher matching ``PrefixHashConfig``."""
     from vllm.utils.hashing import get_hash_fn_by_name
-    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core import kv_cache_utils
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 
     hash_fn = get_hash_fn_by_name(cfg.hash_algo)
-    init_none_hash(hash_fn)
+    # Match EngineCore's root hash instead of calling init_none_hash(), which
+    # derives a process-local random seed when PYTHONHASHSEED is unset.
+    kv_cache_utils.NONE_HASH = cfg.none_hash
     return get_request_block_hasher(
         cfg.hash_block_size,
         hash_fn,
@@ -102,8 +105,10 @@ def maybe_attach_block_hashes(client: Any, request: Any) -> Any:
     return msgspec.structs.replace(request, block_hashes=hashes)
 
 
-def patch_frontend_block_hash() -> None:
-    """Install MPClient hooks for opt-in frontend prompt block hashing."""
+def patch_frontend_block_hash(vllm_config: Any = None) -> bool | None:
+    """Install MPClient hooks when ``tpu_frontend_block_hash`` is enabled."""
+    if not enabled(vllm_config):
+        return False
     from vllm.v1.engine import EngineCoreReadyResponse
     from vllm.v1.engine.core_client import (
         AsyncMPClient,
@@ -113,11 +118,11 @@ def patch_frontend_block_hash() -> None:
     )
 
     if getattr(MPClient._apply_ready_response, _PATCH_FLAG, False):
-        return
+        return None
 
     orig_apply = MPClient._apply_ready_response
 
-    def _apply_ready_response(self: Any, payload: bytes) -> None:
+    def _apply_ready(self: Any, payload: bytes) -> None:
         orig_apply(self, payload)
         if not payload or not enabled(self.vllm_config):
             return
@@ -132,9 +137,9 @@ def patch_frontend_block_hash() -> None:
                 cfg.hash_algo,
             )
 
-    setattr(_apply_ready_response, _PATCH_FLAG, True)
-    _apply_ready_response.__dict__["__wrapped__"] = orig_apply
-    MPClient._apply_ready_response = _apply_ready_response  # type: ignore[method-assign]
+    setattr(_apply_ready, _PATCH_FLAG, True)
+    _apply_ready.__dict__["__wrapped__"] = orig_apply
+    MPClient._apply_ready_response = _apply_ready  # type: ignore[method-assign]
 
     orig_sync_add = SyncMPClient.add_request
 
@@ -156,4 +161,6 @@ def patch_frontend_block_hash() -> None:
             async_add_request.__dict__["__wrapped__"] = orig
             return async_add_request
 
-        cls.add_request_async = _make_async(orig_async_add)  # type: ignore[method-assign]
+        wrapped_async = _make_async(orig_async_add)
+        cls.add_request_async = wrapped_async  # type: ignore[method-assign]
+    return None
