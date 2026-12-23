@@ -23,6 +23,7 @@ import dataclasses
 import math
 import os
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -269,6 +270,8 @@ from vllm_torchtpu.utils import fresh_buffer, synchronize_device, synchronize_te
 if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+
+    from vllm_torchtpu.layers.core.attention_metadata import _StagedWalk
 
 
 @dataclass
@@ -1261,6 +1264,15 @@ class TPUModelRunner(GPUModelRunner):
         # Last upload per `_upload_unless_unchanged` slot:
         # (key, device tensor, host source).
         self._h2d_reuse: dict[str, tuple[tuple, torch.Tensor, torch.Tensor]] = {}
+        # Last token-substitution index upload: (key of the unpadded index
+        # arrays, device tensors, padded host sources); see
+        # `_apply_async_token_substitution`.
+        self._subst_index_upload: (
+            tuple[tuple, tuple[torch.Tensor, ...], tuple[np.ndarray, ...]] | None
+        ) = None
+        # Walk layout -> its last staged block-table upload and walk products,
+        # least recently used first; see `stage_block_table_uploads`.
+        self._staged_walks: OrderedDict[tuple, _StagedWalk] = OrderedDict()
 
         self.speculative_config = self.vllm_config.speculative_config
         speculative_config = self.speculative_config
@@ -2959,47 +2971,17 @@ class TPUModelRunner(GPUModelRunner):
                 if len(next_tpu) >= len(input_ids):
                     return next_tpu[: len(input_ids)]
 
-            # Fast path 2: Cache persistent device indices to eliminate per-step
-            # H2D uploads
-            # Avoids Eager XLA overhead by relying on the compiled kernel + cached
-            # index tensors
-            subst_key = (
-                len(input_ids),
-                tuple(token_in_tpu_cur_input_indices),
-                tuple(token_in_tpu_pre_next_tokens_indices),
-            )
-            if (
-                getattr(self, "_cached_subst_key", None) == subst_key
-                and hasattr(self, "_cached_cur_input_indices")
-                and hasattr(self, "_cached_pre_next_tokens_indices")
-            ):
-                cur_input_indices = self._cached_cur_input_indices
-                pre_next_tokens_indices = self._cached_pre_next_tokens_indices
-            else:
-                idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-                _missing_mask = np.ones(len(input_ids), dtype=bool)
-                _missing_mask[token_in_tpu_cur_input_indices] = False
-                missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-                padded_token_in_tpu_cur_input_indices = np.concatenate(
-                    (token_in_tpu_cur_input_indices, missing_values)
-                )
-
-                padded_token_in_tpu_pre_next_tokens_indices = np.pad(
-                    token_in_tpu_pre_next_tokens_indices,
-                    (0, idx_pad_len),
-                    mode="constant",
-                    constant_values=-1,
-                )
-
-                cur_input_indices = torch.from_numpy(
-                    padded_token_in_tpu_cur_input_indices
-                ).to(self.device, non_blocking=True)
-                pre_next_tokens_indices = torch.from_numpy(
-                    padded_token_in_tpu_pre_next_tokens_indices
-                ).to(self.device, non_blocking=True)
-                self._cached_subst_key = subst_key
-                self._cached_cur_input_indices = cur_input_indices
-                self._cached_pre_next_tokens_indices = pre_next_tokens_indices
+        # Steady decode repeats the index arrays step after step: reuse their
+        # last upload while they do. The entry keeps the padded host arrays
+        # alive for the non-blocking copies.
+        subst_key = (
+            len(input_ids),
+            token_in_tpu_cur_input_indices.tobytes(),
+            token_in_tpu_pre_next_tokens_indices.tobytes(),
+        )
+        cached = self._subst_index_upload
+        if cached is not None and cached[0] == subst_key:
+            cur_input_indices, pre_next_tokens_indices = cached[1]
         else:
             idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
             _missing_mask = np.ones(len(input_ids), dtype=bool)
@@ -3022,6 +3004,14 @@ class TPUModelRunner(GPUModelRunner):
             pre_next_tokens_indices = torch.from_numpy(
                 padded_token_in_tpu_pre_next_tokens_indices
             ).to(self.device, non_blocking=True)
+            self._subst_index_upload = (
+                subst_key,
+                (cur_input_indices, pre_next_tokens_indices),
+                (
+                    padded_token_in_tpu_cur_input_indices,
+                    padded_token_in_tpu_pre_next_tokens_indices,
+                ),
+            )
 
         return _substitute_placeholder_token(
             input_ids,
@@ -3760,11 +3750,10 @@ class TPUModelRunner(GPUModelRunner):
             token_indices = (
                 positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
             )
-            torch.index_select(
-                self.input_batch.token_ids_cpu_tensor.flatten(),
-                0,
-                torch.from_numpy(token_indices),
-                out=self.input_ids_cpu[:num_reqs],
+            np.take(
+                self.input_batch.token_ids_cpu.reshape(-1),
+                token_indices,
+                out=self.input_ids_cpu.numpy()[:num_reqs],
             )
         else:
             # General path: mixed prefill + decode.
@@ -3793,11 +3782,10 @@ class TPUModelRunner(GPUModelRunner):
                 positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
             )
 
-            torch.index_select(
-                self.input_batch.token_ids_cpu_tensor.flatten(),
-                0,
-                torch.from_numpy(token_indices),
-                out=self.input_ids_cpu[:total_num_scheduled_tokens],
+            np.take(
+                self.input_batch.token_ids_cpu.reshape(-1),
+                token_indices,
+                out=self.input_ids_cpu.numpy()[:total_num_scheduled_tokens],
             )
 
         # Prepare the attention metadata.
@@ -3902,15 +3890,32 @@ class TPUModelRunner(GPUModelRunner):
             )
         if zero_pad_tail:
             # Zero out to avoid spurious values from prev iteration.
-            self.input_ids_cpu[
+            self.input_ids_cpu.numpy()[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
-        self.input_ids = self.input_ids_cpu[local_token_slice].to(
-            self.device, non_blocking=True
+        cur_input_indices, pre_next_tokens_indices = (
+            self._prepare_async_token_substitution_indices(
+                start_index, num_reqs, num_scheduled_tokens_per_req
+            )
+        )
+        host_input_ids = self.input_ids_cpu[local_token_slice]
+        if len(cur_input_indices) > 0:
+            # These slots take the previous step's tokens on the device, so their
+            # host values are stale placeholders. Zeroed, a steady decode step
+            # uploads the bytes of the step before and reuses that upload.
+            host_input_ids.numpy()[cur_input_indices] = 0
+        # The substitution scatters the tokens into this device tensor, so it is
+        # reused only while the same slots take the same requests' tokens:
+        # every slot the last scatter wrote is overwritten, and a later chunk
+        # of the step (other requests) never takes over an earlier one's.
+        self.input_ids = self._upload_unless_unchanged(
+            "input_ids",
+            host_input_ids,
+            extra_key=cur_input_indices.tobytes() + pre_next_tokens_indices.tobytes(),
         )
         if self.uses_mrope:
             if zero_pad_tail:
-                self.mrope_positions.cpu[
+                self.mrope_positions.np[
                     :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
                 ] = 0
             self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
@@ -4066,9 +4071,11 @@ class TPUModelRunner(GPUModelRunner):
             # windows either.
             chunk_static_verify_end = chunk_num_decode
         if self.mamba_slot_read_offsets is None:
-            self._request_distribution_cpu[0] = chunk_num_decode
-            self._request_distribution_cpu[1] = chunk_static_verify_end
-            self._request_distribution_cpu[2] = rd_num_reqs
+            self._request_distribution_cpu.numpy()[:] = (
+                chunk_num_decode,
+                chunk_static_verify_end,
+                rd_num_reqs,
+            )
 
         if (
             can_cache_decode_metadata
@@ -4195,6 +4202,9 @@ class TPUModelRunner(GPUModelRunner):
             start_index=start_index,
             use_max_model_len=use_max_model_len,
             seq_lens=seq_lens,
+            seq_lens_cpu=(
+                None if subtract_rejected else self.seq_lens_cpu[:target_num_reqs]
+            ),
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
             host_schedule=host_schedule,
@@ -4243,13 +4253,6 @@ class TPUModelRunner(GPUModelRunner):
                 set(self.input_batch.lora_id_to_lora_request.values()),
             )
 
-        # Prepare token substitution indices
-        cur_input_indices, pre_next_tokens_indices = (
-            self._prepare_async_token_substitution_indices(
-                start_index, num_reqs, num_scheduled_tokens_per_req
-            )
-        )
-
         self._collect_mamba_state_seed_copies(scheduler_output, start_index, num_reqs)
 
         return (
@@ -4294,7 +4297,12 @@ class TPUModelRunner(GPUModelRunner):
             self._fenced_h2d_sources.clear()
 
     def _upload_unless_unchanged(
-        self, slot: str, host: torch.Tensor, non_blocking: bool = True
+        self,
+        slot: str,
+        host: torch.Tensor,
+        non_blocking: bool = True,
+        *,
+        extra_key: bytes = b"",
     ) -> torch.Tensor:
         """`host.to(self.device)`, reusing `slot`'s previous upload when the
         values have not changed.
@@ -4305,9 +4313,10 @@ class TPUModelRunner(GPUModelRunner):
         The entry also holds `host`, so a temporary array stays alive while its
         non-blocking upload may still be reading it. Code that runs after the
         input-staging fence, such as `sample_tokens()`, passes
-        `non_blocking=False`.
+        `non_blocking=False`. `extra_key` holds whatever else the device
+        tensor's reuse depends on.
         """
-        key = (host.dtype, tuple(host.shape), host.numpy().tobytes())
+        key = (host.dtype, tuple(host.shape), host.numpy().tobytes(), extra_key)
         prev = self._h2d_reuse.get(slot)
         if prev is not None and prev[0] == key:
             return prev[1]
@@ -4816,18 +4825,21 @@ class TPUModelRunner(GPUModelRunner):
 
         # NOTE: setup current batch's metadata for kv connector.
         # Verified with TPURaidenConnector, TPUConnector, OffloadingConnector
-        with set_forward_context(None, self.vllm_config):
-            # Raiden overlap: block the worker main thread on the KV load only
-            # in inline mode. In the default async mode the load (network pull
-            # + DMA H2D into the cache) runs entirely on the Raiden C++
-            # threads while this step's forward computes; the request stays in
-            # WAITING_FOR_REMOTE_KVS until every rank reports done_recving.
-            raiden_inline = dist_utils.get_raiden_inline_load()
-            self.maybe_setup_kv_connector(
-                scheduler_output,
-                wait_for_completion=raiden_inline,
-                report_completion=not raiden_inline,
-            )
+        # Without a connector there is nothing to set up: skip the context.
+        if has_kv_transfer_group():
+            with set_forward_context(None, self.vllm_config):
+                # Raiden overlap: block the worker main thread on the KV load
+                # only in inline mode. In the default async mode the load
+                # (network pull + DMA H2D into the cache) runs entirely on the
+                # Raiden C++ threads while this step's forward computes; the
+                # request stays in WAITING_FOR_REMOTE_KVS until every rank
+                # reports done_recving.
+                raiden_inline = dist_utils.get_raiden_inline_load()
+                self.maybe_setup_kv_connector(
+                    scheduler_output,
+                    wait_for_completion=raiden_inline,
+                    report_completion=not raiden_inline,
+                )
 
         nan_check = (
             begin_kv_save_nan_check(get_kv_transfer_group())

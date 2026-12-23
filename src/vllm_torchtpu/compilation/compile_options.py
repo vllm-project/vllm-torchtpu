@@ -39,6 +39,15 @@ class CompileOptions:
     """Call those functions' compiled code directly when one of their cached
     entries' guards accepts the arguments, instead of going through Dynamo's
     frame evaluation on every call (``fast_dispatch``)."""
+    lean_aot_forward: bool = False
+    """Replace the Dynamo-transformed forward of the AOT-compiled model with a
+    copy that resolves its module tree once (``lean_forward``), after the
+    model is compiled."""
+    direct_split_call: bool = False
+    """Call a single-partition torch_tpu program's runner directly instead of
+    through its split graph and wrapper modules (``direct_split_call``, a
+    patch of torch_tpu installed through ``patch_registry``). It acts on
+    every compiled program of the process, the model's included."""
 
 
 def parse(raw: Any) -> CompileOptions:

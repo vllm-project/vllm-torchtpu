@@ -13,7 +13,8 @@
 # limitations under the License.
 
 # Helpers the in-tree V1 copies use that vLLM v0.34.0 deleted, copied from vLLM
-# v0.33.0 with their bodies unchanged; each names its source file.
+# v0.33.0; each names its source file. Bodies are unchanged except for the
+# commented decode shortcuts.
 
 from typing import TYPE_CHECKING, TypeVar
 
@@ -81,6 +82,17 @@ def reorder_batch_to_split_decodes_and_prefills(
     num_scheduled_tokens = [
         scheduler_output.num_scheduled_tokens[id] for id in input_batch.req_ids
     ]
+    # Every request decoding (the steady state) leaves the batch in place.
+    # Checked with plain ints: for a few requests the numpy pass below costs
+    # several times more.
+    if max(num_scheduled_tokens, default=0) <= decode_threshold and all(
+        num_computed > 0 and num_computed >= num_prompt
+        for num_computed, num_prompt in zip(
+            input_batch.num_computed_tokens_cpu[:num_reqs].tolist(),
+            input_batch.num_prompt_tokens[:num_reqs].tolist(),
+        )
+    ):
+        return False
     num_scheduled_tokens_np = np.array(num_scheduled_tokens)
     num_computed_tokens_np = input_batch.num_computed_tokens_cpu[:num_reqs]
     num_prompt_tokens_np = input_batch.num_prompt_tokens[:num_reqs]

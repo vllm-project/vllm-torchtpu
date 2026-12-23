@@ -55,7 +55,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_torchtpu import envs, profiler_trace, utils
-from vllm_torchtpu.compilation import compile_options, helper_cache
+from vllm_torchtpu.compilation import compile_options, helper_cache, lean_forward
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
 from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
@@ -243,7 +243,7 @@ class TPUWorker(WorkerBase):
         # Before the worker patches: some install only for the features the
         # served model directory turns on.
         model_features.configure(vllm_config)
-        patch_registry.apply("worker_init")
+        patch_registry.apply("worker_init", vllm_config=vllm_config)
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
 
@@ -1080,6 +1080,9 @@ class TPUWorker(WorkerBase):
         # After the stock precompile too: the megakernel's once-per-bind hook.
         if self.model_runner._megakernel is not None:
             self.model_runner._megakernel.on_warmup_done(self.model_runner)
+        if compile_options.get(self.vllm_config).lean_aot_forward:
+            replaced = lean_forward.install(self.model_runner.model)
+            logger.info("Lean AOT forward: replaced %d module forward(s)", replaced)
         compilation_time = time.perf_counter() - start
         self.compilation_config.compilation_time = compilation_time
         # torch records every compile artifact for save_cache_artifacts(), which

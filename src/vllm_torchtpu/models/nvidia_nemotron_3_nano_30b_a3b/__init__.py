@@ -27,15 +27,19 @@ _PATCH_TARGET = (
 
 
 def register() -> None:
-    """Route NemotronH here and add `patch.py`'s callback to the TPU patch
-    registry, once per process.
+    """Route NemotronH here, register its config hook (`config.py`) and add
+    `patch.py`'s callback to the TPU patch registry, once per process.
 
     It runs at plugin load, before the `platform_activation` and `model_load`
     stages that apply it; `patch_registry` imports only the standard library.
     """
     from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b import config
 
     ModelRegistry.register_model("NemotronHForCausalLM", _MODEL)
+    MODELS_CONFIG_MAP["NemotronHForCausalLM"] = config.TPUNemotronHForCausalLMConfig
 
     from vllm_torchtpu import patch_registry
 
