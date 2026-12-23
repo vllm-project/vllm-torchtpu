@@ -49,6 +49,12 @@ BASELINE_PATH = REPO_ROOT / "tools" / "env_reads_baseline.txt"
 EXEMPT_PATHS = {
     PACKAGE / "envs.py",
     PACKAGE / "env_override.py",
+    # Model-owned typed registries of the experimental Qwen3.8 tier
+    # (served-reference keys, 445 + 124 entries). Reads elsewhere in the tier
+    # go through them. Moving them to typed additional_config / tuned tables is
+    # a declared follow-up stack.
+    PACKAGE / "models" / "qwen4_exp" / "experimental" / "envs.py",
+    PACKAGE / "models" / "qwen4_exp" / "experimental" / "megakernel" / "envs.py",
 }
 
 # Process bootstrap, not user configuration. A name belongs here when this
