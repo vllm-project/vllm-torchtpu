@@ -225,10 +225,11 @@ def flat_scratch_shapes(index_cache_shape, index_cache_dtype, table_shape, table
 
 def flat_supported(v3_options, index_cache_shape, index_cache_dtype, block_q, pages_per_step) -> bool:
     """Whether the per-item loop's tiles (`v3_options`, groups of `pages_per_step` pages) score FLAT_CHUNK-page
-    chunks with lane maxima: then the flat walk's chunks are its chunks."""
+    chunks with lane maxima of folded 4-bit pages: then the flat walk's chunks are its chunks."""
     _, chunk = _chunk(index_cache_shape, index_cache_dtype, block_q, pages_per_step)
-    return (bool(v3_options.get("transposed")) and bool(v3_options.get("lane_maxima")) and chunk == FLAT_CHUNK
-            and pages_per_step % FLAT_CHUNK == 0 and not v3_options.get("quad") and not v3_options.get("token_scores"))
+    return (msa_fp4.scales_in_page(index_cache_shape[1], index_cache_dtype) and bool(v3_options.get("transposed"))
+            and bool(v3_options.get("lane_maxima")) and chunk == FLAT_CHUNK and pages_per_step % FLAT_CHUNK == 0
+            and not v3_options.get("quad") and not v3_options.get("token_scores"))
 
 
 class _Flat:
@@ -240,9 +241,10 @@ class _Flat:
     is the per-item body's dot and lane maxima, so the live pages' scores are its bits; a page slot past a chunk's
     live pages is not copied (stale finite int4 keys, non-finite slot scales zeroed, as the per-item body's pages past
     the request's end: its maxima land in columns past the request's pages, never read), and the last step's slots
-    past the last chunk repeat that chunk (the same values to the same place). Columns of chunks past a request's last live chunk keep
-    whatever the output held (the per-item body writes zeros there): a reader must mask past-the-end columns NaN-safely,
-    as the candidates' `where(visible, s, -inf)` does."""
+    past the last chunk repeat that chunk (the same values to the same place). Columns of chunks past a request's
+    last live chunk keep whatever the output held (the per-item body writes zeros there): a reader must mask
+    past-the-end columns NaN-safely, as the candidates' `where(visible, s, -inf)` does. Folded 4-bit pages only
+    (`flat_supported`): an uncopied slot's stale keys must be finite."""
 
     def __init__(self, work_s, tile_info_s, seq_pages_s, nwork_s, q_v, index_cache_hbm, table_hbm, out_ref,
                  buf, sems, table_ref, table_sem, pend_ref, walk_ref, *, block_q, group):
@@ -255,6 +257,7 @@ class _Flat:
         assert self.chunks >= 2 and step_pages % FLAT_CHUNK == 0, buf.shape
         self.dtype = index_cache_hbm.dtype
         self.folded = msa_fp4.scales_in_page(rows, self.dtype)
+        assert self.folded, "the flat walk leaves page slots past the live pages uncopied: folded 4-bit pages only"
         self.page_size = mi._page_tokens(rows, self.dtype)
         self.num_pages = index_cache_hbm.shape[0]
         self.words = index_cache_hbm.bitcast(jnp.uint32).reshape(self.num_pages, rows, head_dim)

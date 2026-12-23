@@ -245,9 +245,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # and the 128-row blocks picked together. Any value gives the same picks (a slot that runs out ends the row's
     # pass and the next pass resumes after its last pick); they trade list work and vector spills for passes.
     cand_depth = int(os.environ.get("MKB_WS_CAND_DEPTH", c32_layer.envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS))
+    cand_pair = int(os.environ.get("MKB_WS_CAND_PAIR", "2"))
+    if cand_depth < 1 or cand_pair < 1:
+        raise ValueError(f"MKB_WS_CAND_DEPTH={cand_depth} / MKB_WS_CAND_PAIR={cand_pair}: both must be >= 1")
     cp = msa_dcp.decode_candidates_parts(nrows, plan.width, block_size=page, topk=topk, init_blocks=0,
-                                         local_blocks=1, dcp=g.dcp * lanes, depth=cand_depth,
-                                         pair=int(os.environ.get("MKB_WS_CAND_PAIR", "2")),
+                                         local_blocks=1, dcp=g.dcp * lanes, depth=cand_depth, pair=cand_pair,
                                          sentinel=True, scores_in_vmem=nrows % msa_dcp._SLOT_ROWS == 0)
     idx_flat = idx_flat_chunks(os.environ.get("MKB_WS_IDX_FLAT", ""), t, plan.pages_per_step)
     if idx_flat:
