@@ -365,7 +365,10 @@ def test_small_scale_glm_loop_forward_numerical_parity() -> None:
             if t - j >= 0:
                 win_idx[t, j] = t - j
 
-    for dtype, tol in ((torch.float32, 1e-4), (torch.bfloat16, 5e-2)):
+    for dtype, atol, rtol in (
+        (torch.float32, 1e-4, 1e-4),
+        (torch.bfloat16, 2e-2, 2e-2),
+    ):
         with torch.no_grad():
             h_t = torch.from_numpy(x0).to(dtype)
             gates_t = []
@@ -430,7 +433,4 @@ def test_small_scale_glm_loop_forward_numerical_parity() -> None:
                     attn_t, _ = _torch_bank(q_t, k_t, v_t, topk_per_slot[idx_key])
                 h_t = h_t + attn_t + (h_t + attn_t) @ wff
 
-            max_abs = float(np.max(np.abs(h_t.float().numpy() - h_ref)))
-            assert max_abs < tol, (
-                f"Small-scale GlmLoop forward ({dtype}) max_abs={max_abs} >= {tol}"
-            )
+            np.testing.assert_allclose(h_t.float().numpy(), h_ref, atol=atol, rtol=rtol)
