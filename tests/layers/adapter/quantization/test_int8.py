@@ -22,6 +22,7 @@ must agree, so the native path changes no layout.
 import pytest
 import torch
 
+from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.adapter.quantization import fp8
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     _get_linear_quant_config,
@@ -185,7 +186,8 @@ def test_int8_checkpoint_requantizes_to_fp8_when_asked(monkeypatch):
 # the int8 runtime format on their own.
 
 
-def _w8a8_int8_config():
+def _w8a8_int8_config(*, fp8=False):
+    """A channel-wise W8A8 INT8 scheme, or its FP8 counterpart with `fp8`."""
     from compressed_tensors.quantization import (
         QuantizationArgs,
         QuantizationStrategy,
@@ -196,16 +198,17 @@ def _w8a8_int8_config():
         VllmCompressedTensorsConfig,
     )
 
+    qtype = QuantizationType.FLOAT if fp8 else QuantizationType.INT
     weights = QuantizationArgs(
         num_bits=8,
-        type=QuantizationType.INT,
+        type=qtype,
         strategy=QuantizationStrategy.CHANNEL,
         symmetric=True,
         dynamic=False,
     )
     tokens = QuantizationArgs(
         num_bits=8,
-        type=QuantizationType.INT,
+        type=qtype,
         strategy=QuantizationStrategy.TOKEN,
         symmetric=True,
         dynamic=True,
@@ -237,23 +240,32 @@ def _mock_tp1(monkeypatch):
         )
 
 
-def test_linear_layer_loads_int8_checkpoint(monkeypatch):
+def _gate_up_linear(quant_config, *, keep_vllm_layout):
     from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 
+    layer = MergedColumnParallelLinear(
+        input_size=128,
+        output_sizes=[64, 96],
+        bias=False,
+        quant_config=quant_config,
+        params_dtype=torch.bfloat16,
+        prefix="model.layers.0.mlp.gate_up_proj",
+    )
+    if keep_vllm_layout:
+        # As GDN in_proj_qkvz and Muse Spark gate_proj set it at construction.
+        setattr(layer, KEEP_VLLM_LAYOUT_ATTR, True)
+    return layer
+
+
+@pytest.mark.parametrize("keep_vllm_layout", [False, True])
+def test_linear_layer_loads_int8_checkpoint(monkeypatch, keep_vllm_layout):
     from vllm_torchtpu.layers.adapter.quantization.int8 import (
         VllmInt8LinearMethodTPU,
     )
 
     _unset_requant_env(monkeypatch)
     _mock_tp1(monkeypatch)
-    layer = MergedColumnParallelLinear(
-        input_size=128,
-        output_sizes=[64, 96],
-        bias=False,
-        quant_config=_w8a8_int8_config(),
-        params_dtype=torch.bfloat16,
-        prefix="model.layers.0.mlp.gate_up_proj",
-    )
+    layer = _gate_up_linear(_w8a8_int8_config(), keep_vllm_layout=keep_vllm_layout)
     assert type(layer.quant_method) is VllmInt8LinearMethodTPU
     assert layer.weight.dtype == torch.int8
     assert layer.weight_scale.shape == (160, 1)
@@ -269,7 +281,9 @@ def test_linear_layer_loads_int8_checkpoint(monkeypatch):
     layer.weight_scale.weight_loader(layer.weight_scale, up_s, 1)
 
     layer.quant_method.process_weights_after_loading(layer)
-    want_w = torch.cat([gate, up]).T
+    want_w = torch.cat([gate, up])
+    if not keep_vllm_layout:
+        want_w = want_w.T
     want_s = torch.cat([gate_s, up_s]).squeeze(-1)
     assert layer.weight.dtype == torch.int8
     torch.testing.assert_close(layer.weight.data, want_w, rtol=0, atol=0)
@@ -279,6 +293,34 @@ def test_linear_layer_loads_int8_checkpoint(monkeypatch):
     layer.quant_method.process_weights_after_loading(layer)
     torch.testing.assert_close(layer.weight.data, want_w, rtol=0, atol=0)
     torch.testing.assert_close(layer.weight_scale.data.float(), want_s, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("keep_vllm_layout", [False, True])
+def test_fp8_channel_checkpoint_to_int8_runtime_reenters(monkeypatch, keep_vllm_layout):
+    """A per-channel FP8 checkpoint requantized to INT8 is also left as is."""
+    from vllm_torchtpu.layers.adapter.quantization.int8 import (
+        VllmInt8LinearMethodTPU,
+    )
+
+    monkeypatch.setenv("REQUANTIZE_WEIGHT_DTYPE", "int8")
+    _mock_tp1(monkeypatch)
+    layer = _gate_up_linear(
+        _w8a8_int8_config(fp8=True), keep_vllm_layout=keep_vllm_layout
+    )
+    assert not isinstance(layer.quant_method, VllmInt8LinearMethodTPU)
+    assert layer.weight.dtype == torch.float8_e4m3fn
+    w = torch.randn(layer.weight.shape, generator=torch.Generator().manual_seed(8))
+    layer.weight.data.copy_(w.to(torch.float8_e4m3fn))
+    layer.weight_scale.data.fill_(0.01)
+
+    layer.quant_method.process_weights_after_loading(layer)
+    assert layer.weight.dtype == torch.int8 and layer.weight_scale.ndim == 1
+    want_w = layer.weight.data.clone()
+    want_s = layer.weight_scale.data.clone()
+
+    layer.quant_method.process_weights_after_loading(layer)
+    torch.testing.assert_close(layer.weight.data, want_w, rtol=0, atol=0)
+    torch.testing.assert_close(layer.weight_scale.data, want_s, rtol=0, atol=0)
 
 
 class _StopAfterLayout(Exception):
