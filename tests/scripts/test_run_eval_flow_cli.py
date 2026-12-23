@@ -2446,7 +2446,7 @@ def _seed_eval_manifest_fixture(
             "_meta": {
                 "schema_version": 1,
                 "engine": config_name,
-                "load": "bench_serve",
+                "load": "bench_serve_1k1k_c64",
                 "accelerator": accelerator or "v7x",
             },
             "isl1024_osl1024_c64": {
@@ -2486,7 +2486,7 @@ def _seed_eval_manifest_fixture(
     if include_perf:
         lines.extend(
             [
-                "  - load: bench_serve",
+                "  - load: bench_serve_1k1k_c64",
                 f"    golden: {perf_golden if perf_gate != 'off' else 'null'}",
                 f"    gate: {perf_gate}",
                 "    tolerance: 0.05",
@@ -2740,9 +2740,9 @@ def test_eval_manifest_soft_fail_only_softens_accuracy_regressions(flow):
 
     # 4. Config/load mismatch (exit 2) + EVAL_SOFT_FAIL=1 -> NOT softened (exit 2).
     eval_id = _seed_eval_manifest_fixture(flow, config_name="soft-err")
-    (flow._bench_dir / "loads" / "bench_serve.yaml").write_text(
+    (flow._bench_dir / "loads" / "bench_serve_1k1k_c64.yaml").write_text(
         "schema_version: 1\n"
-        "id: bench_serve\n"
+        "id: bench_serve_1k1k_c64\n"
         "kind: perf\n"
         "runner: bench_serve\n"
         "suite: bench_serve\n"
@@ -2766,9 +2766,9 @@ def test_eval_manifest_soft_fail_only_softens_accuracy_regressions(flow):
     # 5. Malformed golden JSON (exit 2, no JSON from comparator) + EVAL_SOFT_FAIL=1
     #    -> NOT softened (exit 2) and EXIT trap writes ERROR gate_result.json.
     eval_id = _seed_eval_manifest_fixture(flow, config_name="soft-broken-golden")
-    (flow._bench_dir / "loads" / "bench_serve.yaml").write_text(
+    (flow._bench_dir / "loads" / "bench_serve_1k1k_c64.yaml").write_text(
         "schema_version: 1\n"
-        "id: bench_serve\n"
+        "id: bench_serve_1k1k_c64\n"
         "kind: perf\n"
         "runner: bench_serve\n"
         "suite: bench_serve\n"
