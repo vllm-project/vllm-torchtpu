@@ -496,15 +496,10 @@ def _greedy_rejection_sample(
     return selected_tokens[:batch_size]
 
 
-@helper_compile("random_rejection_sample_with_segment")
-def _random_rejection_sample_with_segment(
+def _rejection_accept_and_recover(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
-    num_draft_tokens: torch.Tensor,
-    bonus_token_ids: torch.Tensor,
-    segment_ids: torch.Tensor,
     group_indices: torch.Tensor,
-    max_draft_tokens: int,
     temperatures: torch.Tensor,
     top_k: torch.Tensor,
     top_p: torch.Tensor,
@@ -516,15 +511,8 @@ def _random_rejection_sample_with_segment(
     apply_topk_topp: bool = True,
     draft_probs: torch.Tensor | None = None,
     draft_flags: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Vectorized non-greedy speculative decoding validation in Torch.
-
-    With `draft_probs` (the distribution q each draft token x was sampled
-    from) this is standard speculative sampling: accept iff u < p(x) / q(x),
-    recover from the residual max(0, p - q). Without it the draft is treated
-    as one-hot at x: accept iff u < p(x), recover from p with x removed.
-    Both are exact for the target distribution p.
-    """
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-token ``(accepted, recovered_token_ids)`` for rejection sampling."""
     device = draft_token_ids.device
     vocab_size = target_logits.shape[-1]
 
@@ -622,6 +610,54 @@ def _random_rejection_sample_with_segment(
         is_greedy | ~has_recovery_mass,
         target_logits_argmax,
         recovered_token_ids,
+    )
+    return accepted, recovered_token_ids
+
+
+@helper_compile("random_rejection_sample_with_segment")
+def _random_rejection_sample_with_segment(
+    draft_token_ids: torch.Tensor,
+    target_logits: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    accept_u: torch.Tensor,
+    recover_u: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+    synthetic_mode: bool,
+    topk_candidates: int = 0,
+    apply_topk_topp: bool = True,
+    draft_probs: torch.Tensor | None = None,
+    draft_flags: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Vectorized non-greedy speculative decoding validation in Torch.
+
+    With `draft_probs` (the distribution q each draft token x was sampled
+    from) this is standard speculative sampling: accept iff u < p(x) / q(x),
+    recover from the residual max(0, p - q). Without it the draft is treated
+    as one-hot at x: accept iff u < p(x), recover from p with x removed.
+    Both are exact for the target distribution p.
+    """
+    accepted, recovered_token_ids = _rejection_accept_and_recover(
+        draft_token_ids=draft_token_ids,
+        target_logits=target_logits,
+        group_indices=group_indices,
+        temperatures=temperatures,
+        top_k=top_k,
+        top_p=top_p,
+        accept_u=accept_u,
+        recover_u=recover_u,
+        synthetic_conditional_rates=synthetic_conditional_rates,
+        synthetic_mode=synthetic_mode,
+        topk_candidates=topk_candidates,
+        apply_topk_topp=apply_topk_topp,
+        draft_probs=draft_probs,
+        draft_flags=draft_flags,
     )
 
     return _assemble_selected_tokens(
