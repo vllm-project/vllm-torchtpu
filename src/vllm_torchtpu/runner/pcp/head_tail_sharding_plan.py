@@ -32,12 +32,15 @@ from typing import Any
 import numpy as np
 import torch
 from vllm.utils.math_utils import cdiv
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.core.kv_cache_compat import group_leaf_specs
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
+from vllm_torchtpu.platforms.pcp_validation import pcp_max_local_tokens
 from vllm_torchtpu.runner.pcp.sharding_plan import (
     PcpShardingPlan,
     assert_host_token_buffer_capacity,
@@ -49,19 +52,13 @@ logger = init_logger(__name__)
 
 def mla_kv_page_size(kv_cache_config: Any) -> int:
     """The single block size of the MLA KV cache groups (the sparse-MLA
-    cache's page size), looking inside `UniformTypeKVCacheSpecs`."""
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
-
+    cache's page size)."""
     sizes: set[int] = set()
     for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        specs = (
-            spec.kv_cache_specs.values()
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else (spec,)
-        )
         sizes.update(
-            int(s.block_size) for s in specs if isinstance(s, MLAAttentionSpec)
+            int(s.block_size)
+            for s in group_leaf_specs(group)
+            if isinstance(s, MLAAttentionSpec)
         )
     if len(sizes) != 1:
         raise ValueError(
@@ -266,17 +263,6 @@ def pcp_rank_token_counts(
         )
         for rank in range(pcp_size)
     ]
-
-
-def pcp_max_local_tokens(
-    max_num_batched_tokens: int, max_num_seqs: int, pcp_size: int
-) -> int:
-    """Upper bound on `pcp_rank_token_counts` for any schedulable step.
-
-    A rank holds 1/pcp of the prefill tokens, plus up to 2 per prefill from
-    rounding its two chunks up, plus every (replicated) decode.
-    """
-    return cdiv(int(max_num_batched_tokens), int(pcp_size)) + 3 * int(max_num_seqs)
 
 
 @dataclass

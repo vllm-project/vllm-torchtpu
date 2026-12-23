@@ -16,6 +16,7 @@ import pytest
 import torch
 from runner_input_test_utils import _BlockTable, _make_runner, _scheduler_output
 
+from vllm_torchtpu.core.kv_cache_compat import group_max_num_blocks_per_req
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -53,8 +54,8 @@ def test_smem_page_table_budget_splits_short_decode_batch(
         runner.max_model_len, runner.block_size
     )
     assert budget == expected_budget
-    spec = runner.kv_cache_config.kv_cache_groups[0].kv_cache_spec
-    pages = spec.max_num_blocks_per_req(runner.vllm_config, max_model_len)
+    group = runner.kv_cache_config.kv_cache_groups[0]
+    pages = group_max_num_blocks_per_req(group, runner.vllm_config, max_model_len)
     runner.input_batch.block_table[0] = _BlockTable(
         torch.zeros((64, pages), dtype=torch.int32)
     )

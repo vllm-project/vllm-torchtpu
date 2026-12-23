@@ -15,8 +15,6 @@
 
 from __future__ import annotations
 
-from typing import cast
-
 import torch
 from torch import nn
 from vllm.config import VllmConfig
@@ -25,7 +23,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -34,10 +31,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.model_executor.layers.mamba.mamba_utils import (
-    MambaStateDtypeCalculator,
-    is_conv_state_dim_first,
-)
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -46,11 +40,13 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
 from vllm_torchtpu.layers.adapter.custom_ops.kda_attention_op import (
-    build_kimi_dispatched_kda_op,
-    build_kimi_pooled_kda_op,
+    build_kda_ops,
+    fold_kda_conv_weights,
+    get_kda_metadata,
+    kda_state_shape,
+    run_kda_attention,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.utils import fresh_buffer
 
 
 def kda_state_dtype(vllm_config: VllmConfig) -> tuple[torch.dtype, torch.dtype]:
@@ -80,25 +76,6 @@ def kda_state_dtype(vllm_config: VllmConfig) -> tuple[torch.dtype, torch.dtype]:
         ssm_cache_dtype,
     )
     return torch.float32, recurrent_dtype
-
-
-def kda_state_shape(
-    *,
-    num_heads: int,
-    head_k_dim: int,
-    head_v_dim: int,
-    conv_kernel_size: int,
-) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-    """Per-rank conv and recurrent state shapes of one KDA layer.
-
-    The conv state is declared in the fused kernel's (taps, 1, q | k | v
-    channels) slot layout so XLA does not relayout the whole pool around
-    every call.
-    """
-    return (
-        (conv_kernel_size - 1, 1, num_heads * (2 * head_k_dim + head_v_dim)),
-        (num_heads, head_k_dim, head_v_dim),
-    )
 
 
 def load_a_log(parameter: torch.Tensor, loaded_weight: torch.Tensor) -> None:
@@ -287,26 +264,7 @@ class KdaAttention(nn.Module, MambaBase):
             reduce_results=False,
         )
         self.kv_cache = None
-        # The dispatched op owns the short convolution as well: the fused
-        # kernel does the convolution itself, so it cannot be fed by a separate
-        # convolution op.
-        self.dispatched_kda_op = build_kimi_dispatched_kda_op(
-            prefix,
-            lower_bound=gate_lower_bound,
-            eps=norm_eps,
-            state_dim_first=is_conv_state_dim_first(),
-            num_spec_tokens=self.num_spec_tokens,
-            beta_scale=beta_scale,
-        )
-        # Unified-pool variant: reads and writes both state regions through
-        # the single attention-shaped buffer; used when the runner binds the
-        # pool instead of the per-layer conv/recurrent caches. The manager
-        # block size lets the op derive the manager->pool-block split for
-        # its state-index remap. It is NOT final yet: the platform's
-        # block-size derivation for the pool runs after model construction
-        # (hybrid layers are built before the adjusted value exists), so the
-        # op reads cache_config.block_size per call, not here.
-        self.pooled_kda_op = build_kimi_pooled_kda_op(
+        self.dispatched_kda_op, self.pooled_kda_op = build_kda_ops(
             prefix,
             lower_bound=gate_lower_bound,
             eps=norm_eps,
@@ -343,41 +301,13 @@ class KdaAttention(nn.Module, MambaBase):
         return (self.conv_size, self.local_key_size * 2 + self.local_value_size)
 
     def _metadata(self) -> AttentionMetadata | None:
-        if not is_forward_context_available():
-            return None
-        metadata = get_forward_context().attn_metadata
-        if not isinstance(metadata, dict):
-            return None
-        layer_metadata = metadata[self.prefix]
-        if not isinstance(layer_metadata, AttentionMetadata):
-            raise TypeError("KDA received incompatible attention metadata")
-        return layer_metadata
+        return get_kda_metadata(self.prefix)
 
     def process_weights_after_loading(self) -> None:
-        """Fold the three depthwise conv weights into the kernels' layout.
-
-        The checkpoint keeps q/k/v as separate ``[channels, 1, kernel_size]``
-        tensors, and the ops used to concatenate and transpose them on every
-        step. Both convolution consumers want ``[kernel_size, q | k | v]``,
-        so build that once, here, at load time.
-        """
-        fused = torch.cat(
-            tuple(
-                w[:, 0, :].t()
-                for w in (
-                    self.q_conv1d.weight,
-                    self.k_conv1d.weight,
-                    self.v_conv1d.weight,
-                )
-            ),
-            dim=1,
-        ).reshape(self._conv_weight_shape())
-        # `fused` is the lazy result of a cat of views, and torch_tpu
-        # re-materializes that lineage as a per-step `tt_jit_as_strided`
-        # program at the dispatched op's boundary (same failure mode and fix as
-        # the w_scale case in quantization/fp8.py). `fresh_buffer` breaks the
-        # lazy chain so PJRT ships a plain row-major buffer.
-        self.conv_weight_fused = fresh_buffer(fused)
+        self.conv_weight_fused = fold_kda_conv_weights(
+            (self.q_conv1d.weight, self.k_conv1d.weight, self.v_conv1d.weight),
+            self._conv_weight_shape(),
+        )
 
     def _project_inputs(
         self, hidden_states: torch.Tensor
@@ -414,51 +344,20 @@ class KdaAttention(nn.Module, MambaBase):
         beta: torch.Tensor,
         output_gate: torch.Tensor,
     ) -> torch.Tensor:
-        """Run the KDA op on this layer's state; ``[tokens, heads * head_v]``."""
-        metadata = self._metadata()
-        if metadata is None or self.kv_cache is None or self.kv_cache[0].numel() == 0:
-            return torch.zeros_like(output_gate)
-        if len(self.kv_cache) == 1:
-            # Unified pool: the single attention-shaped buffer carries both
-            # KDA state regions.
-            return self._core_attention_pooled(
-                mixed_qkv,
-                raw_gate,
-                beta,
-                output_gate,
-                self.kv_cache[0],
-                metadata,
-            ).flatten(1)
-        sconv_cache, recurrent_cache = self.kv_cache
-        window_distribution = metadata.mamba_request_distribution
-        if window_distribution is None:
-            window_distribution = metadata.request_distribution
-        slot_read_offsets = metadata.mamba_slot_read_offsets
-        if slot_read_offsets is None:
-            # Non-speculative KDA keeps the legacy ABI without allocating
-            # a pool-sized offset tensor.  The op's static
-            # num_spec_tokens=0 path never indexes this dummy.
-            slot_read_offsets = metadata.mamba_state_indices
-            if slot_read_offsets is None:
-                slot_read_offsets = metadata.seq_lens
-        return self.dispatched_kda_op(
+        return run_kda_attention(
             mixed_qkv,
             raw_gate,
             beta,
             output_gate,
-            sconv_cache,
-            recurrent_cache,
-            self.conv_weight_fused,
-            self.A_log,
-            self.dt_bias,
-            self.o_norm.weight,
-            cast(torch.Tensor, metadata.query_start_loc),
-            cast(torch.Tensor, metadata.mamba_state_indices),
-            cast(torch.Tensor, metadata.seq_lens),
-            cast(torch.Tensor, metadata.request_distribution),
-            cast(torch.Tensor, window_distribution),
-            cast(torch.Tensor, slot_read_offsets),
-        ).flatten(1)
+            self.kv_cache,
+            self._metadata(),
+            dispatched_op=self.dispatched_kda_op,
+            pooled_op=self.pooled_kda_op,
+            conv_weight=self.conv_weight_fused,
+            a_log=self.A_log,
+            dt_bias=self.dt_bias,
+            norm_weight=self.o_norm.weight,
+        )
 
     def forward(
         self,
@@ -469,49 +368,3 @@ class KdaAttention(nn.Module, MambaBase):
         output = self._core_attention(*self._project_inputs(hidden_states))
         output, _ = self.o_proj(output)
         return get_tp_group().all_reduce(output)
-
-    def _core_attention_pooled(
-        self,
-        mixed_qkv: torch.Tensor,
-        raw_gate: torch.Tensor,
-        beta: torch.Tensor,
-        output_gate: torch.Tensor,
-        pool: torch.Tensor,
-        metadata: AttentionMetadata,
-    ) -> torch.Tensor:
-        """KDA over the unified pool: conv and recurrent state live in the
-        pool's per-block byte regions and are gathered/scattered by the op."""
-        if metadata.use_pcp_streaming:
-            raise NotImplementedError(
-                "KDA does not support PCP streaming prefill with the unified KV pool"
-            )
-        state_indices = metadata.mamba_state_indices
-        if state_indices is None:
-            raise RuntimeError(
-                "Pooled KDA requires mamba_state_indices in the attention metadata"
-            )
-        # AttentionMetadata also describes the JAX-side representation. The
-        # builder supplies Torch tensors here, before the Torch-to-JAX bridge.
-        window_distribution = cast(
-            torch.Tensor | None, metadata.mamba_request_distribution
-        )
-        slot_read_offsets = cast(torch.Tensor | None, metadata.mamba_slot_read_offsets)
-        ckpt_indices = cast(torch.Tensor | None, metadata.mamba_ckpt_indices)
-        return self.pooled_kda_op(
-            mixed_qkv,
-            raw_gate,
-            beta,
-            output_gate,
-            pool,
-            self.conv_weight_fused,
-            self.A_log,
-            self.dt_bias,
-            self.o_norm.weight,
-            cast(torch.Tensor, metadata.query_start_loc),
-            cast(torch.Tensor, state_indices),
-            cast(torch.Tensor, metadata.seq_lens),
-            cast(torch.Tensor, metadata.request_distribution),
-            window_distribution,
-            slot_read_offsets,
-            ckpt_indices,
-        )
