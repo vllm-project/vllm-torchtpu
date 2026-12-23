@@ -2208,12 +2208,12 @@ def test_moe_row_bucket_local_wn_multirank():
 )
 def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
     """Verify `ExecSpec(live_rows=1)` skips mid-batch pad rows in route dedup."""
-    H, IR, E, TOPK, B = 256, 128, 128, 2, 4
+    L, H, IR, E, TOPK, B = 2, 256, 128, 128, 2, 4
     base_tiles = dataclasses.replace(
         TINY_TILES, bank=512 << 10, ebank=32 << 10, nbe=6, mb8=0
     )
     g = FakeGeometry(
-        L=1,
+        L=L,
         att_every=1,
         H=H,
         NH=2,
@@ -2244,27 +2244,28 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
     wsh = planner.weight_shapes(ms, ex_live, p)
     nb_picks = scr_init["elist"].shape[0]
 
-    keys = jax.random.split(jax.random.PRNGKey(4745), 9)
+    keys = jax.random.split(jax.random.PRNGKey(4745), 7)
     hid = jax.random.normal(keys[0], (ex_live.M, H), dtype=F32) * 0.4
     # Row 0 (pad) routes to {1, 2}, picking live expert 1 before any live row;
-    # rows 1, 3 (live) route to {0, 1}; row 2 (pad) routes to {3, 2}.
+    # rows 1, 2 (live) route to {0, 1}; row 3 (pad) routes to {0, 3}, picking
+    # live expert 0 after the last live row (must not overwrite `s_live`).
     hid = hid.at[:, :4].set(0.0)
     hid = hid.at[0, 1].set(8.0).at[0, 2].set(7.0)
-    hid = hid.at[jnp.array([1, 3]), 0].set(8.0)
-    hid = hid.at[jnp.array([1, 3]), 1].set(7.0)
-    hid = hid.at[2, 3].set(8.0).at[2, 2].set(7.0)
+    hid = hid.at[jnp.array([1, 2]), 0].set(8.0)
+    hid = hid.at[jnp.array([1, 2]), 1].set(7.0)
+    hid = hid.at[3, 0].set(8.0).at[3, 3].set(7.0)
     hid = hid.astype(BF16)
 
-    router = jnp.zeros((1, H, E), dtype=BF16)
+    router = jnp.zeros((L, H, E), dtype=BF16)
     for idx in range(4):
-        router = router.at[0, idx, idx].set(4.0)
+        router = router.at[:, idx, idx].set(4.0)
 
-    e13 = (jax.random.normal(keys[1], (1, E, H, 2 * IR), dtype=F32) * 0.3).astype(FP8)
-    e2 = (jax.random.normal(keys[2], (1, E, IR, H), dtype=F32) * 0.3).astype(FP8)
+    e13 = (jax.random.normal(keys[1], (L, E, H, 2 * IR), dtype=F32) * 0.3).astype(FP8)
+    e2 = (jax.random.normal(keys[2], (L, E, IR, H), dtype=F32) * 0.3).astype(FP8)
     e13_s = jax.random.uniform(
-        keys[3], (1, E, 2 * IR), dtype=F32, minval=0.1, maxval=0.3
+        keys[3], (L, E, 2 * IR), dtype=F32, minval=0.1, maxval=0.3
     )
-    e2_s = jax.random.uniform(keys[4], (1, E, H), dtype=F32, minval=0.1, maxval=0.3)
+    e2_s = jax.random.uniform(keys[4], (L, E, H), dtype=F32, minval=0.1, maxval=0.3)
     # Nonzero shared-expert output so `part_sh + y_e1 + y_e0` is sensitive to
     # f32 summation order (1 ulp mismatch if expert order changes).
     sh13 = (jax.random.normal(keys[5], wsh["sh13"][0], dtype=F32) * 0.3).astype(
@@ -2273,7 +2274,7 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
     sh2 = (jax.random.normal(keys[6], wsh["sh2"][0], dtype=F32) * 0.3).astype(
         wsh["sh2"][1]
     )
-    sm = jnp.zeros((1, 1, p.smalls_width), dtype=F32)
+    sm = jnp.zeros(wsh["smalls"][0], dtype=F32)
     o_pn, w_pn = p.smalls_layout["post_norm"]
     sm = sm.at[:, 0, o_pn : o_pn + w_pn].set(0.1)
     for name in ("sh13_s", "sh2_s"):
@@ -2290,7 +2291,7 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
     w_by_name["smalls"] = sm
     w_by_name["es"] = jnp.concatenate([e13_s, e2_s], axis=-1).reshape(wsh["es"][0])
 
-    def _run(use_live: bool) -> tuple[jax.Array, np.ndarray, int]:
+    def _run(use_live: bool) -> tuple[jax.Array, np.ndarray, np.ndarray]:
         ex_v = dataclasses.replace(ex_live, live_rows=1 if use_live else 0)
         cp_v, scr_v = _build_moe_test_scratch(ms, ex_v)
         p_v = cp_v.plan
@@ -2331,22 +2332,34 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
             scr["res"][...] = hid_ref[: ex_v.MB].astype(F32)
             scr["mix"][...] = jnp.zeros(scr["mix"].shape, F32)
             moe.init_buffers(ctx)
-            pltpu.make_async_copy(
-                W["smalls"].at[0], scr["sm"].at[0], scr["sm_sem"].at[0]
-            ).wait()
-            moe.on_layer_start(ctx, jnp.int32(0), jnp.int32(0))
-            ctx.apply_input_norm(moe.input_norm, jnp.int32(0))
-            part = moe.emit(ctx, jnp.int32(0), jnp.int32(0))
-            out_refs["hidden"][: ex_v.MB] = part.astype(BF16)
-            part_out[...] = part
-            nh = scr["st"][0] // mp_v.TE
-            nhit_out[0] = nh
-            lax.fori_loop(
-                0,
-                nh,
-                lambda idx, _: (elist_out.at[idx].set(scr["elist"][idx]), 0)[1],
-                0,
-            )
+            for lyr in range(L):
+                slot = lyr % 2
+                ring.cur_layer = jnp.int32(lyr)
+                pltpu.make_async_copy(
+                    W["smalls"].at[lyr], scr["sm"].at[slot], scr["sm_sem"].at[slot]
+                ).wait()
+                if lyr + 1 < L:
+                    pltpu.make_async_copy(
+                        W["smalls"].at[lyr + 1],
+                        scr["sm"].at[1 - slot],
+                        scr["sm_sem"].at[1 - slot],
+                    ).start()
+                moe.on_layer_start(ctx, jnp.int32(lyr), jnp.int32(slot))
+                ctx.apply_input_norm(moe.input_norm, jnp.int32(slot))
+                part = moe.emit(ctx, jnp.int32(lyr), jnp.int32(slot))
+                out_refs["hidden"][lyr, : ex_v.MB] = part.astype(BF16)
+                part_out[lyr] = part
+                nh = scr["st"][0] // mp_v.TE
+                nhit_out[lyr] = nh
+                lax.fori_loop(
+                    0,
+                    nh,
+                    lambda idx, _, ly=lyr: (
+                        elist_out.at[ly, idx].set(scr["elist"][idx]),
+                        0,
+                    )[1],
+                    0,
+                )
 
         in_specs = (
             [
@@ -2359,10 +2372,10 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
         call = pl.pallas_call(
             body,
             out_shape=[
-                jax.ShapeDtypeStruct((ex_v.M, H), BF16),
-                jax.ShapeDtypeStruct((ex_v.MB, H), F32),
-                jax.ShapeDtypeStruct((nb_picks,), I32),
-                jax.ShapeDtypeStruct((1,), I32),
+                jax.ShapeDtypeStruct((L, ex_v.M, H), BF16),
+                jax.ShapeDtypeStruct((L, ex_v.MB, H), F32),
+                jax.ShapeDtypeStruct((L, nb_picks), I32),
+                jax.ShapeDtypeStruct((L,), I32),
             ],
             in_specs=in_specs,
             out_specs=[
@@ -2375,20 +2388,23 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
             interpret=pltpu.InterpretParams(),
         )
         pos = jnp.zeros((B,), dtype=I32)
-        live_arg = [jnp.array([0, 1, 0, 1], dtype=I32)] if use_live else []
+        live_arg = [jnp.array([0, 1, 1, 0], dtype=I32)] if use_live else []
         _out_h, out_part, out_el, out_nh = jax.jit(call)(
             pos, hid, *[w_by_name[k] for k in p_v.w_names], *live_arg
         )
-        return out_part[:B], np.asarray(out_el), int(np.asarray(out_nh)[0])
+        return out_part[:, :B], np.asarray(out_el), np.asarray(out_nh, dtype=np.int32)
 
     ref_h, ref_el, ref_nh = _run(False)
     got_h, got_el, got_nh = _run(True)
-    assert ref_el[:ref_nh].tolist() == [1, 2, 0, 3]
-    # Pad-only experts (2, 3) are excluded, while expert 1 stays ahead of 0
-    # (all-rows order) so live rows stay bit-identical in f32.
-    assert got_el[:got_nh].tolist() == [1, 0]
-    live_idx = jnp.array([1, 3])
-    np.testing.assert_array_equal(got_h[live_idx], ref_h[live_idx])
+    live_idx = jnp.array([1, 2])
+    for lyr in range(L):
+        assert ref_el[lyr, : int(ref_nh[lyr])].tolist() == [1, 2, 0, 3]
+        # Pad-only experts (2, 3) are excluded, while expert 1 stays ahead of 0
+        # (all-rows order) and expert 0 stays live after trailing pad row 3,
+        # across both layers so live rows stay bit-identical in f32.
+        assert got_el[lyr, : int(got_nh[lyr])].tolist() == [1, 0]
+        assert float(jnp.max(jnp.abs(ref_h[lyr, live_idx]))) >= 0.05
+        np.testing.assert_array_equal(got_h[lyr, live_idx], ref_h[lyr, live_idx])
 
 
 def test_moe_row_bucket_live_rows_nan_pad_in_pallas():
