@@ -77,6 +77,12 @@ named by a hash of its text, under a subdirectory named by a hash of the
 tokenizer, and a server whose own cache misses reads them from there before
 encoding. The files are kept to about ``VLLM_TPU_SEGMENT_TOKENIZE_SHARED_BYTES``
 per tokenizer, least recently read first.
+
+Prompt prefixes shared across API servers
+(``VLLM_TPU_SEGMENT_TOKENIZE_SHARED_PREFIXES=1``, with the directory and prefix
+reuse on): every tokenized prompt is also published there at its last added
+tokens, so a turn reuses the previous turn's ids whichever server tokenized it
+(``SharedPrompts``).
 """
 
 from __future__ import annotations
@@ -90,12 +96,15 @@ import json
 import os
 import re
 import stat
+import struct
 import threading
 import time
 from array import array
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
+
+import numpy as np
 
 from vllm_torchtpu.logger import init_logger
 
@@ -123,6 +132,20 @@ _CUT_PROBE = (
 # Texts that differ in the last chars before a position cannot share a prefix
 # up to it; comparing this many first skips most prompts of other conversations.
 _AGREEING_CHARS = 64
+# A new prompt looks for a shared prompt prefix among the added tokens of its
+# last 2**15 characters, then of its last 2**18; a turn that appends more is
+# encoded without one.
+_PREFIX_LOOKBACK_CHARS = (1 << 15, 1 << 18)
+# Prompt prefixes published per prompt, at its last added tokens: the next
+# turn replaces a chat template's generation prompt, up to two added tokens.
+_PUBLISHED_PREFIXES = 2
+_PREFIX_ENTRY = struct.Struct("<4sII16s")
+_PREFIX_MAGIC = b"SPP1"
+_SHARED_PREFIXES_NEEDS = (
+    "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_PREFIXES needs "
+    "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR and "
+    "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS > 0"
+)
 
 
 @dataclass
@@ -319,13 +342,13 @@ class RecentPrompts:
         if best is not None and shared <= best.end:
             return best
         tokens = bisect.bisect_right(prompt.token_ends, shared)
-        while tokens > 0 and not self._split_ends_at(prompt, tokens - 1):
+        while tokens > 0 and not self.split_ends_at(prompt, tokens - 1):
             tokens -= 1
         if tokens > 0 and (best is None or prompt.token_ends[tokens - 1] > best.end):
             return SharedPrefix(prompt, tokens)
         return best
 
-    def _split_ends_at(self, prompt: TokenizedPrompt, token: int) -> bool:
+    def split_ends_at(self, prompt: TokenizedPrompt, token: int) -> bool:
         start, end = prompt.token_starts[token], prompt.token_ends[token]
         first = max(0, end - self._longest_token + 1)
         text = prompt.text
@@ -386,22 +409,33 @@ class SharedPieces:
         return os.path.join(self._dir, digest[:2], digest[2:])
 
     def get(self, piece: str) -> array | None:
-        path = self._path(piece)
-        try:
-            with open(path, "rb") as f:
-                data = f.read()
-        except FileNotFoundError:
+        data = self.read(self._path(piece))
+        if data is None:
             return None
-        # A sweep may delete the file after the read; the ids are already read.
-        with contextlib.suppress(FileNotFoundError):
-            os.utime(path)
         ids = array("I")
         ids.frombytes(data)
         return ids
 
     def put(self, piece: str, ids: list[int]) -> None:
-        path = self._path(piece)
-        data = array("I", ids).tobytes()
+        self.write(self._path(piece), array("I", ids).tobytes())
+
+    def digest_path(self, digest: str, suffix: str) -> str:
+        return os.path.join(self._dir, digest[:2], digest[2:] + suffix)
+
+    def read(self, path: str, size: int = -1) -> bytes | None:
+        """The file's first ``size`` bytes (all with -1), or None if it is not
+        there; marks it used."""
+        try:
+            with open(path, "rb") as f:
+                data = f.read(size)
+        except FileNotFoundError:
+            return None
+        # A sweep may delete the file after the read; the data is already read.
+        with contextlib.suppress(FileNotFoundError):
+            os.utime(path)
+        return data
+
+    def write(self, path: str, data: bytes) -> None:
         tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             os.makedirs(os.path.dirname(path), 0o700, exist_ok=True)
@@ -457,6 +491,147 @@ class SharedPieces:
                 total -= size
 
 
+def _prefix_keys(text: str, ends: list[int]) -> list[str]:
+    """A digest of ``text[:end]`` for each of the increasing ``ends``, in one pass."""
+    h = hashlib.blake2b(digest_size=16, person=b"vllm-tpu-prefix")
+    keys, pos = [], 0
+    for end in ends:
+        h.update(text[pos:end].encode("utf-8", "surrogatepass"))
+        pos = end
+        keys.append(h.copy().hexdigest())
+    return keys
+
+
+@dataclass
+class SharedPromptPrefix:
+    prefix: SharedPrefix | None
+    data: bytes  # the prefix's ids, uint32
+    keys: dict[int, str]  # digests of the new prompt's text up to added-token ends
+
+
+class SharedPrompts:
+    """Prompt prefixes that the API servers sharing ``store`` reuse across processes.
+
+    With ``--api-server-count N`` consecutive turns of a conversation reach
+    different servers, so a server's own recent prompts rarely hold the
+    previous turn. Each tokenized prompt is published at its last
+    ``_PUBLISHED_PREFIXES`` added tokens whose split ends there (RecentPrompts'
+    rule): an index entry named by a digest of the text up to that token's end,
+    with the token positions and id counts up to it, pointing to one file of
+    the prompt's ids. A new prompt digests its text up to each added token of
+    its last characters (``_PREFIX_LOOKBACK_CHARS``) and takes the latest entry
+    it finds. Equal text before such an end gives the same split, so the
+    entry's ids are those of the new prompt's text up to it; entries are
+    trusted by digest, as the store's pieces are.
+    """
+
+    def __init__(
+        self, store: SharedPieces, split: re.Pattern, recent: RecentPrompts, vocab: int
+    ):
+        self._store = store
+        self._split = split
+        self._recent = recent
+        self._vocab = vocab
+
+    def longest(self, text: str, beyond: int) -> SharedPromptPrefix:
+        """The latest published prefix of ``text`` that ends past ``beyond``
+        (``prefix`` None if there is none), and the digests computed on the way."""
+        keys: dict[int, str] = {}
+        searched = len(text)
+        for lookback in _PREFIX_LOOKBACK_CHARS:
+            lo = max(beyond, len(text) - lookback)
+            if lo >= searched:
+                break
+            ends = [m.end() for m in self._split.finditer(text, lo, searched)]
+            searched = lo
+            keys.update(zip(ends, _prefix_keys(text, ends)))
+            for end in reversed(ends):
+                found = self._read(text, end, keys[end])
+                if found is not None:
+                    return SharedPromptPrefix(found[0], found[1], keys)
+        return SharedPromptPrefix(None, b"", keys)
+
+    def _read(self, text: str, end: int, key: str) -> tuple[SharedPrefix, bytes] | None:
+        entry_path = self._store.digest_path(key, ".idx")
+        entry = self._store.read(entry_path)
+        if entry is None:
+            return None
+        if len(entry) < _PREFIX_ENTRY.size or (len(entry) - _PREFIX_ENTRY.size) % 4:
+            self._damaged(entry_path)
+        magic, n_tokens, n_ids, data_key = _PREFIX_ENTRY.unpack_from(entry)
+        positions = array("I")
+        positions.frombytes(entry[_PREFIX_ENTRY.size :])
+        if (
+            magic != _PREFIX_MAGIC
+            or not n_tokens
+            or len(positions) != 3 * n_tokens
+            or positions[2 * n_tokens - 1] != end
+            or positions[3 * n_tokens - 1] != n_ids
+        ):
+            self._damaged(entry_path)
+        data_path = self._store.digest_path(data_key.hex(), ".ids")
+        data = self._store.read(data_path, 4 * n_ids)
+        if data is None or len(data) != 4 * n_ids:
+            return None  # swept since the entry was read
+        # In-vocabulary ids from here are trusted (validate_token_ids skips them).
+        if n_ids and int(np.frombuffer(data, np.uint32).max()) >= self._vocab:
+            self._damaged(data_path)
+        ids = array("I")
+        ids.frombytes(data)
+        prompt = TokenizedPrompt(
+            text=text[:end],
+            ids=ids.tolist(),
+            token_starts=positions[:n_tokens].tolist(),
+            token_ends=positions[n_tokens : 2 * n_tokens].tolist(),
+            ids_through_token=positions[2 * n_tokens :].tolist(),
+        )
+        return SharedPrefix(prompt, n_tokens), data
+
+    @staticmethod
+    def _damaged(path: str) -> NoReturn:
+        """Removes a damaged file, so only the request that found it fails."""
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        raise ValueError(f"damaged shared prompt prefix file {path}")
+
+    def publish(self, prompt: TokenizedPrompt, found: SharedPromptPrefix) -> None:
+        tokens: list[int] = []
+        for t in range(len(prompt.token_ends) - 1, -1, -1):
+            if len(tokens) == _PUBLISHED_PREFIXES:
+                break
+            if self._recent.split_ends_at(prompt, t):
+                tokens.insert(0, t)
+        if not tokens:
+            return
+        ends = [prompt.token_ends[t] for t in tokens]
+        if all(end in found.keys for end in ends):
+            keys = [found.keys[end] for end in ends]
+        else:
+            keys = _prefix_keys(prompt.text, ends)
+        n_ids = prompt.ids_through_token[tokens[-1]]
+        if found.prefix is not None:
+            done = len(found.data) // 4
+            data = found.data + array("I", prompt.ids[done:n_ids]).tobytes()
+        else:
+            data = array("I", prompt.ids[:n_ids]).tobytes()
+        self._store.write(self._store.digest_path(keys[-1], ".ids"), data)
+        data_key = bytes.fromhex(keys[-1])
+        for t, key in zip(tokens, keys):
+            n = t + 1
+            positions = array(
+                "I",
+                prompt.token_starts[:n]
+                + prompt.token_ends[:n]
+                + prompt.ids_through_token[:n],
+            )
+            header = _PREFIX_ENTRY.pack(
+                _PREFIX_MAGIC, n, prompt.ids_through_token[t], data_key
+            )
+            self._store.write(
+                self._store.digest_path(key, ".idx"), header + positions.tobytes()
+            )
+
+
 class SegmentTokenizer:
     """Encodes text exactly as ``backend.encode(text, add_special_tokens=False)``."""
 
@@ -468,6 +643,7 @@ class SegmentTokenizer:
         chunk_chars: int = 0,
         shared_dir: str = "",
         shared_bytes: int = 0,
+        shared_prefixes: bool = False,
     ):
         # Private copy: transformers mutates truncation/padding on the shared
         # backend per call, which must not leak into these encodes.
@@ -504,6 +680,14 @@ class SegmentTokenizer:
             fingerprint = hashlib.sha256(self._backend.to_str().encode()).hexdigest()
             self._shared = SharedPieces(shared_dir, fingerprint[:16], shared_bytes)
         self.shared_hits = 0
+        self._shared_prompts = None
+        if shared_prefixes:
+            if self._shared is None or self._recent is None:
+                raise ValueError(_SHARED_PREFIXES_NEEDS)
+            self._shared_prompts = SharedPrompts(
+                self._shared, self._split, self._recent, len(self._ints)
+            )
+        self.shared_prefix_hits = 0
 
     @staticmethod
     def _cuts(piece: str, chunk_chars: int) -> list[str]:
@@ -593,7 +777,14 @@ class SegmentTokenizer:
         if self._recent is None:
             return self.encode_pieces(text).ids, 0
         with self._lock:
-            prefix = self._recent.longest_prefix(text)
+            prefix = local = self._recent.longest_prefix(text)
+        shared = None
+        if self._shared_prompts is not None:
+            shared = self._shared_prompts.longest(text, prefix.end if prefix else 0)
+            if shared.prefix is not None:
+                with self._lock:
+                    self.shared_prefix_hits += 1
+                prefix = shared.prefix
         if prefix is None:
             prompt = self.encode_pieces(text)
             reused = 0
@@ -602,8 +793,10 @@ class SegmentTokenizer:
             reused = prefix.ids
         with self._lock:
             self._recent.add(
-                prompt, replaces=prefix.prompt if prefix and prefix.whole else None
+                prompt, replaces=local.prompt if local and local.whole else None
             )
+        if shared is not None:
+            self._shared_prompts.publish(prompt, shared)
         return prompt.ids, reused
 
     def encode_pieces(self, text: str) -> TokenizedPrompt:
@@ -711,6 +904,7 @@ def get_segment_tokenizer(
     chunk_chars: int = 0,
     shared_dir: str = "",
     shared_bytes: int = 0,
+    shared_prefixes: bool = False,
 ):
     """One ``SegmentTokenizer`` per vLLM tokenizer object, or None if ineligible."""
     with _INSTANCES_LOCK:
@@ -732,18 +926,20 @@ def get_segment_tokenizer(
                 chunk_chars,
                 shared_dir,
                 shared_bytes,
+                shared_prefixes,
             )
             logger.info(
                 "VLLM_TPU_SEGMENT_TOKENIZE: piecewise prompt tokenization on "
                 "(%d added tokens, cache %d tokens, ~12 B/token, prefix reuse "
                 "over %d recent prompts, long pieces cut every %d chars, "
-                "shared pieces in %r up to %d bytes).",
+                "shared pieces in %r up to %d bytes, shared prompt prefixes %s).",
                 len(seg._added_id),
                 max_cached_tokens,
                 max_prompts,
                 chunk_chars,
                 shared_dir,
                 shared_bytes,
+                "on" if shared_prefixes else "off",
             )
         else:
             logger.warning(
@@ -823,6 +1019,10 @@ def patch_renderer_segment_tokenize() -> None:
     chunk_chars = envs.VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS
     shared_dir = envs.VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR
     shared_bytes = envs.VLLM_TPU_SEGMENT_TOKENIZE_SHARED_BYTES
+    shared_prefixes = envs.VLLM_TPU_SEGMENT_TOKENIZE_SHARED_PREFIXES
+    if shared_prefixes and not (shared_dir and max_prompts):
+        # Refuse at startup rather than on every request.
+        raise ValueError(_SHARED_PREFIXES_NEEDS)
 
     def _tokenize_prompt(self, prompt, params):
         kwargs = params.get_encode_kwargs()
@@ -835,6 +1035,7 @@ def patch_renderer_segment_tokenize() -> None:
             chunk_chars,
             shared_dir,
             shared_bytes,
+            shared_prefixes,
         )
         if seg is None:
             return orig(self, prompt, params)

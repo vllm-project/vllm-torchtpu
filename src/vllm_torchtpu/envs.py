@@ -241,6 +241,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS: int = 0
     VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR: str = ""
     VLLM_TPU_SEGMENT_TOKENIZE_SHARED_BYTES: int = 1073741824
+    VLLM_TPU_SEGMENT_TOKENIZE_SHARED_PREFIXES: bool = False
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
     VLLM_TPU_API_SERVER_BALANCE: bool = False
     VLLM_TPU_WORKER_CPU_CORES: int = 0
@@ -1639,6 +1640,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # token; see SharedPieces in segment_tokenize.py).
     "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_BYTES": env_positive_int(
         "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_BYTES", 1073741824
+    ),
+    # API servers of a host also share prompt prefixes there, so a turn reuses
+    # the previous turn's ids whichever server tokenized it (SharedPrompts in
+    # segment_tokenize.py). Needs the shared dir and prefix prompts > 0.
+    "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_PREFIXES": env_bool(
+        "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_PREFIXES"
     ),
     # API server: prime each request's decode stream with the shortest prompt
     # suffix of 4 to 23 tokens that decodes to whole characters, instead of
