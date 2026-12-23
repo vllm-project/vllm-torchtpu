@@ -16,5 +16,25 @@
 This directory's TPU patches are in `patch.py`; the older ones
 (`maybe_patch_qwen3_vl`, `maybe_patch_qwen3_vl_video_prompt`) stay in
 `models/vllm/qwen3_vl_patch.py` for now, and moving them is a separate change.
-vLLM registers the models.
+vLLM registers the models. `register()` adds the config hook of `config.py` and
+the runner hooks of `hooks.py`.
 """
+
+
+def register() -> None:
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_torchtpu import additional_config_flags
+    from vllm_torchtpu.models.qwen3_vl.config import TPUQwen3VLConfig
+    from vllm_torchtpu.runner.model_adapters import register_model_adapter
+
+    architectures = additional_config_flags.SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES
+    for architecture in architectures:
+        MODELS_CONFIG_MAP[architecture] = TPUQwen3VLConfig
+    register_model_adapter(architectures, _hooks)
+
+
+def _hooks(runner):
+    from vllm_torchtpu.models.qwen3_vl import hooks
+
+    return hooks.make(runner)
