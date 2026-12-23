@@ -33,6 +33,7 @@ from vllm_torchtpu import (
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    FRONTEND_BLOCK_HASH_KEY,
     MOE_PACKED_DISPATCH_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     NEWREQ_BLKARR_KEY,
@@ -246,6 +247,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
         NEWREQ_BLKARR_KEY,
+        FRONTEND_BLOCK_HASH_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
         cpu_pinning.KEY,
@@ -263,6 +265,9 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
     )
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({NEWREQ_BLKARR_KEY: True})
+    )
+    assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
+        _StubVllmConfig({FRONTEND_BLOCK_HASH_KEY: True})
     )
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig(
