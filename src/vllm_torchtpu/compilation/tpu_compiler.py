@@ -282,20 +282,6 @@ _CANONICAL_XLA_FLAG_RE = re.compile(r"^--([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$")
 _UNSAFE_RAW_FLAG_CHARS = frozenset({"'", '"', "\\"})
 _INDIRECT_EXPANSION_FLAGS = frozenset({"flagfile", "fromenv", "tryfromenv"})
 
-# Explicit allowlist of independent scalar TPU flags injected by
-# `env_override.py` / JAX `cloud_tpu_init` or overridden by disagg launch
-# scripts (`--xla_tpu_scoped_vmem_limit_kib`). Unlisted flags stay in order.
-_SCALAR_TPU_XLA_FLAGS = frozenset(
-    {
-        # keep-sorted start
-        "--xla_tpu_scoped_vmem_limit_kib",
-        "--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes",
-        "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes",
-        "--xla_tpu_use_dynamic_smem_negotiation",
-        "--xla_tpu_use_enhanced_launch_barrier",
-        # keep-sorted end
-    }
-)
 _SET_LIKE_XLA_FLAGS = frozenset(
     {
         # keep-sorted start
@@ -304,7 +290,6 @@ _SET_LIKE_XLA_FLAGS = frozenset(
         # keep-sorted end
     }
 )
-
 _VLLM_TPU_COMPILE_ENV_VARS = ("VLLM_KV_CACHE_LAYOUT",)
 
 _RUNTIME_CACHE_KEY_PATHS = (
@@ -542,8 +527,7 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
 
 
 def _normalize_xla_flag_env(raw: str | None) -> str | None:
-    """Merge and sort allowlisted scalar TPU flags, dedupe HLO pass-filter flags,
-    and keep unlisted flags and non-canonical inputs in order."""
+    """Dedupe HLO pass-filter flags while keeping other flags in order."""
     if raw is None:
         return None
     if any(ch in raw for ch in _UNSAFE_RAW_FLAG_CHARS):
@@ -562,31 +546,17 @@ def _normalize_xla_flag_env(raw: str | None) -> str | None:
             return " ".join(tokens)
         parsed_tokens.append((name, value))
 
-    seen_names = {name for name, _ in parsed_tokens}
-    if any(name.startswith("no") and name[2:] in seen_names for name in seen_names):
-        return " ".join(tokens)
-
-    known_flags: dict[str, list[str | None]] = {}
-    unlisted: list[str] = []
+    seen_values: dict[str, set[str]] = {}
+    normalized: list[str] = []
     for name, value in parsed_tokens:
         flag_key = f"--{name}"
-        if flag_key in _SCALAR_TPU_XLA_FLAGS:
-            known_flags[flag_key] = [value]
-        elif flag_key in _SET_LIKE_XLA_FLAGS:
-            existing = known_flags.setdefault(flag_key, [])
-            # Keep empty `--flag=` entries verbatim because XLA's pass-filter
-            # validator rejects empty pass names rather than ignoring them.
+        if flag_key in _SET_LIKE_XLA_FLAGS:
+            existing = seen_values.setdefault(flag_key, set())
             if value and value in existing:
                 continue
-            existing.append(value)
-        else:
-            unlisted.append(flag_key if value is None else f"{flag_key}={value}")
-
-    normalized: list[str] = []
-    for flag_key in sorted(known_flags):
-        for val in known_flags[flag_key]:
-            normalized.append(flag_key if val is None else f"{flag_key}={val}")
-    normalized.extend(unlisted)
+            if value:
+                existing.add(value)
+        normalized.append(flag_key if value is None else f"{flag_key}={value}")
     return " ".join(normalized)
 
 
@@ -594,14 +564,14 @@ def _normalize_raw_env(raw: str | None) -> str | None:
     return raw
 
 
-# Each native C++ compile env var binds an explicit normalizer so shadowed or
-# reordered allowlisted XLA/libtpu flags do not split the compile cache. Keys
-# are serialized with json.dumps(..., sort_keys=True).
+# Each native compile env var binds its parser-aware normalizer. LIBTPU_INIT_ARGS
+# stays raw because libtpu's parser is not available here. Keys are serialized
+# with json.dumps(..., sort_keys=True).
 _NATIVE_TPU_COMPILE_ENV_NORMALIZERS: Mapping[
     str, Callable[[str | None], str | None]
 ] = MappingProxyType(
     {
-        "LIBTPU_INIT_ARGS": _normalize_xla_flag_env,
+        "LIBTPU_INIT_ARGS": _normalize_raw_env,
         "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS": _normalize_raw_env,
         "TORCH_TPU_INTERNAL_XLA_OPTIONS": _normalize_raw_env,
         "XLA_FLAGS": _normalize_xla_flag_env,

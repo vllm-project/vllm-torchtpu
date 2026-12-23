@@ -48,10 +48,11 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
 `compute_tpu_compilation_hash()` includes four native C++/XLA environment variables in the cache key used by `VLLM_CACHE_ROOT` artifacts (`torch_compile_cache`, `tpu_helper_cache`, and `tpu_artifact_store`):
 
 - `TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS` and `TORCH_TPU_INTERNAL_XLA_OPTIONS`: hashed verbatim as raw strings (unset and `""` remain distinct).
-- `LIBTPU_INIT_ARGS` and `XLA_FLAGS`:
+- `LIBTPU_INIT_ARGS`: hashed verbatim because libtpu's flag parser is not available to this cache-key normalizer. Reordering flags, changing whitespace, or changing an override therefore produces a distinct key.
+- `XLA_FLAGS`:
     - Unset, empty, and whitespace-only values hash identically.
-    - When every whitespace-separated token has the canonical `--<name>[=<value>]` form (`[A-Za-z0-9_]` flag names, no quotes or backslashes, no `--flagfile`/`--fromenv`/`--tryfromenv`, and no `--<name>` paired with `--no<name>`), the five allowlisted scalar TPU flags (`--xla_tpu_scoped_vmem_limit_kib`, `--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes`, `--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes`, `--xla_tpu_use_dynamic_smem_negotiation`, `--xla_tpu_use_enhanced_launch_barrier`) keep only their last value, the HLO pass-filter flags (`--xla_disable_hlo_passes`, `--xla_enable_hlo_passes_only`) drop repeated non-empty values, and those normalized flags are emitted first in flag-name order followed by all other flags in their relative input order. Moving an unlisted flag relative to an allowlisted or pass-filter flag keeps the same cache key, while editing an unlisted flag or reordering unlisted flags relative to one another forces a recompile.
-    - Strings containing quotes or backslashes are hashed after stripping outer whitespace, and other non-canonical strings keep their whitespace-split token sequence unchanged.
+    - When every whitespace-separated token has the canonical `--<name>[=<value>]` form (`[A-Za-z0-9_]` flag names, no quotes or backslashes, and no `--flagfile`/`--fromenv`/`--tryfromenv`), repeated non-empty values of `--xla_disable_hlo_passes` and `--xla_enable_hlo_passes_only` are deduplicated in place. All other flags stay in their relative input order.
+    - Strings containing quotes, backslashes, indirect-expansion flags, or non-canonical tokens keep their complete whitespace-normalized token sequence and skip HLO deduplication. Other flags are kept in input order because their parser semantics are not enumerated here.
 
 ## Device Placement (Multi-host EP and Single-rank Pallas)
 
