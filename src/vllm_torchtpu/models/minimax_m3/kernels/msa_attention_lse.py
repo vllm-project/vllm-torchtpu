@@ -726,6 +726,7 @@ def _kernel(
     first_copies: str = "",
     grid_step=None,
     issue_unroll: int = _START_UNROLL,
+    pair_match: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -796,7 +797,7 @@ def _kernel(
     parent kernel that runs this body once per step of the served call's grid
     in a loop (`mkb.dcp4_stage`); None reads them from the grid.
 
-    `issue_unroll` (with `pair`): `_pair_loop`'s."""
+    `issue_unroll`, `pair_match` (with `pair`): `_pair_loop`'s."""
     step_id, num_steps_ = (
         (pl.program_id(0), pl.num_programs(0)) if grid_step is None else grid_step
     )
@@ -2076,6 +2077,7 @@ def _kernel(
         ),
         **({"on_write": on_write} if on_write is not None else {}),
         **({"issue_unroll": issue_unroll} if issue_unroll != _START_UNROLL else {}),
+        **({"pair_match": True} if pair_match else {}),
     )
 
 
@@ -2084,6 +2086,7 @@ def _pair_loop(
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
     group_head, o_ref, rows=None, on_write=None, issue_unroll=_START_UNROLL,
+    pair_match=False,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them two at a time, both
@@ -2109,7 +2112,13 @@ def _pair_loop(
     the groups run one by one call it from their own `write`.
 
     `issue_unroll` (`_START_UNROLL` or twice it): page copies a group's start
-    loop issues per iteration (the same copies in the same order)."""
+    loop issues per iteration (the same copies in the same order).
+
+    `pair_match`: an aligned pair of a paired step runs as a pair only when
+    both groups run the same width body; otherwise its groups run one by one,
+    each at its own width (a padding tile then costs only its zero output, not
+    the other tile's width). Groups start and are waited in the same order,
+    and a tile's softmax is the same at either width: the same bits."""
     ring = sem_ref.shape[0]
     row_width = buf_ref.shape[-1]
     fp4 = scale_hbm_ref is not None
@@ -2214,7 +2223,11 @@ def _pair_loop(
     widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
 
     def two_at_a_time(i, carry):
-        w = lo + 2 * i
+        pair_at(lo + 2 * i, i)
+        return carry
+
+    def pair_at(w, i):
+        """Groups w, w + 1 (pair i of the step) in one body."""
         start_if(w + 2)
         start_if(w + 3)
         wait(w)
@@ -2258,12 +2271,37 @@ def _pair_loop(
 
         if on_write is not None and not _MUTATE_PAIR_WRITE:
             written()  # one of the branches above stored both tiles
-        return carry
 
     if tiles_per_step % 2:  # no pairs in a step
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
         return
     paired = hi - lo == tiles_per_step
+    if pair_match:
+
+        def width_class(count):
+            """The width body a group of `count` pages runs (-1: none)."""
+            k = jnp.int32(0)
+            for n in widths[:-1]:
+                k = k + (count > n).astype(jnp.int32)
+            return jnp.where(count == 0, -1, k)
+
+        def item(w):
+            """Groups w, w + 1 as a pair when both run the same width body,
+            else group w alone; the next group."""
+            nxt = jnp.minimum(w + 1, hi - 1)
+            both = (
+                paired & ((w - lo) % 2 == 0) & (w + 1 < hi)
+                & (width_class(work_count_ref[w]) == width_class(work_count_ref[nxt]))
+            )  # fmt: skip
+            pl.when(both)(functools.partial(pair_at, w, (w - lo) // 2))
+            @pl.when(jnp.logical_not(both))
+            def _one():
+                one_by_one(w, 0)
+
+            return w + jnp.where(both, 2, 1)
+
+        jax.lax.while_loop(lambda w: w < hi, item, lo)
+        return
 
     @pl.when(paired)
     def _pairs():

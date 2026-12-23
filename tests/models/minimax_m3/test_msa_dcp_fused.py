@@ -251,16 +251,26 @@ def test_fused_pair_early_send(ctx, pad, modes):
 
 
 @pytest.mark.parametrize("ctx,pad", _PAIR_STEPS)
-@pytest.mark.parametrize("call", ["u8", "smem", "u8,smem"])
+@pytest.mark.parametrize("call", ["u8", "smem", "u8,smem", "pm", "u8,smem,pm"])
 def test_fused_pair_issue8_table_in_smem(ctx, pad, call):
     """The whole-step program's knobs (ws_period TPU_MKB_WS_ATT_ISSUE8 /
     TPU_MKB_WS_ATT_TABLE_SMEM): 8 page copies per issue-loop iteration (counts
     past and short of a multiple of 8, with and without the 4-page block) and
-    the page table as a scalar operand under OPT "rows": bit for bit the call
-    without them, every DMA semaphore 0 at exit."""
+    the page table as a scalar operand under OPT "rows", pairs only of tiles
+    that use the same width body (TPU_MKB_WS_ATT_PAIR_MATCH; the steps hold a
+    padding tile and pairs of a <= 16-page and a 17-32-page tile): bit for bit
+    the call without them, every DMA semaphore 0 at exit."""
     opt = f"{_SERVED_PAIR}+pes"
     modes = f"maxfree,close,checksems,pps128,opt={opt},vs={opt},{call}"
     _run("fp4", ctx, pad, "0", modes)
+
+
+@pytest.mark.parametrize("ctx,pad", _PAIR_STEPS[:2])
+def test_fused_pair_match_running_max(ctx, pad):
+    """TPU_MKB_WS_ATT_PAIR_MATCH with the running-max softmax (one p @ v dot
+    over the width, no "pv1"): bit for bit the pair loop without it."""
+    opt = f"{_SERVED_PAIR}+pes"
+    _run("fp4", ctx, pad, "0", f"close,checksems,pps128,opt={opt},vs={opt},pm")
 
 
 def test_fused_pair_early_send_hook_before_store_detected():

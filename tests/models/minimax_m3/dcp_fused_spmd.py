@@ -27,9 +27,9 @@ TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT=OPT (a new item against the same
 options without it, when ``close`` leaves the unfused check loose).
 ``mutpes``: `_pair_loop` calls its write hook before the store; the "pes"
 interpret check must change the output.
-``u8`` / ``smem``: the fused call under test passes ``issue_unroll=8`` /
-``table_in_smem=True`` (the whole-step program's knobs; with ``vs=`` the
-same options without them).
+``u8`` / ``smem`` / ``pm``: the fused call under test passes
+``issue_unroll=8`` / ``table_in_smem=True`` / ``pair_match=True`` (the
+whole-step program's knobs; with ``vs=`` the same options without them).
 
 8 verify rows per request over the given contexts, then the padding rows.
 """
@@ -227,6 +227,8 @@ def main():
         _UNDER_TEST["issue_unroll"] = 8
     if "smem" in modes:
         _UNDER_TEST["table_in_smem"] = True
+    if "pm" in modes:
+        _UNDER_TEST["pair_match"] = True
     if "unsafe" in modes:  # keep the items pair mode drops (fault repro)
         msa_dcp_fused._ALLOW_UNSAFE_PAIR = True
     want = run(msa_dcp.attend_and_merge, cand)
@@ -286,7 +288,7 @@ def main():
             ref = run(msa_dcp_fused.fused_attend_and_merge, cand, row0=6 if shared else 0)
             os.environ[msa_dcp_fused.FUSED_OPT_ENV] = opt
             assert np.array_equal(ref, got), f"{m}: output differs"
-            assert m[3:] != opt or {"u8", "smem"} & modes, "vs: the same options"
+            assert m[3:] != opt or {"u8", "smem", "pm"} & modes, "vs: the same options"
     if "prechange" in modes:
         # The fused call in its earlier order (the first page copies in the
         # attention body, after the query wait): the same bits, with any OPT

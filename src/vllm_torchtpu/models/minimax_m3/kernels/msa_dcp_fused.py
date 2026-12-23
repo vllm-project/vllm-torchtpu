@@ -609,6 +609,7 @@ def _body(
     pages_per_step: int = msa_dcp._SMALL_BATCH_PAGES_PER_STEP,
     step_widths: tuple[int, ...] = msa_dcp.DECODE_STEP_WIDTHS,
     issue_unroll: int = 0,  # `msa_attention_lse._pair_loop`'s (0: its default)
+    pair_match: bool = False,  # `msa_attention_lse._pair_loop`'s
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -961,6 +962,7 @@ def _body(
             table_rows=table_rows,
             pair=pair,
             **({"issue_unroll": issue_unroll} if issue_unroll else {}),
+            **({"pair_match": True} if pair_match else {}),
             **({"row_split": 2, "on_write": attn_write} if early_send else {}),
             **({"on_write": attn_write} if tile_send else {}),
             **({"static_head": True} if static_head else {}),
@@ -1237,6 +1239,7 @@ def fused_attend_and_merge(
     lean_select: bool = False,
     table_in_smem: bool = False,
     issue_unroll: int = 0,
+    pair_match: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """`no_pair`: the step runs without "pair" (its "pes" becomes "et"), the
     rest of `effective_opt` as is (same values: pair mode only schedules two
@@ -1254,6 +1257,10 @@ def fused_attend_and_merge(
     `issue_unroll` (with OPT "pair"; 0: the default 4, or 8): page copies a
     page group's issue loop starts per iteration
     (`msa_attention_lse._pair_loop`). The same copies: bitwise.
+
+    `pair_match` (with OPT "pair"): a pair of tiles runs as one body only when
+    both use the same width body, else tile by tile at their own widths
+    (`msa_attention_lse._pair_loop`). The same per-tile softmax: bitwise.
 
     `layer` (`kernels.stacked`): `kv_cache` is an ``[L, ...]`` stack read
     at row `layer` in place, and `scale_cache` (or its `SharedScales` view,
@@ -1530,6 +1537,7 @@ def fused_attend_and_merge(
             rows=stream_rows,
             pair=pair,
             **({"issue_unroll": issue_unroll} if issue_unroll else {}),
+            **({"pair_match": True} if pair_match else {}),
             merge_t="mt" in opt,
             **({"exchange_late": True} if "qx" in opt else {}),
             **({"merge_rank": True} if "rk" in opt else {}),

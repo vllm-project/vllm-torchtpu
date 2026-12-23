@@ -224,6 +224,10 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # TPU_MKB_WS_ATT_ISSUE8 (same form, default off): the attention's page-group issue loop starts 8 page copies per
     # iteration, not 4 (msa_dcp_fused issue_unroll). Same copies: same bits.
     issue8 = _onebar_on(os.environ.get("TPU_MKB_WS_ATT_ISSUE8", "0"), t)
+    # TPU_MKB_WS_ATT_PAIR_MATCH (same form, default off): two tiles run as one pair body only when both use the same
+    # width body, else one by one at their own widths (msa_dcp_fused pair_match): a padding tile or a short tile no
+    # longer runs at its partner's width. Same per-tile softmax: same bits.
+    pmatch = _onebar_on(os.environ.get("TPU_MKB_WS_ATT_PAIR_MATCH", "0"), t)
     wps, fps = {}, {}
     for r0 in sorted(set(P.rows0)):
         wps[r0] = msa_write.write_fp4_runs(kv1, idx1, sc1, r0, k0, k0, k0[:, 0], zt, zt, max_runs=plan.max_runs,
@@ -231,7 +235,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         fps[r0] = msa_dcp_fused.fused_attend_and_merge(
             plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv1, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
             msa_fp4.with_row0(sc1, r0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
-            interpret=interpret, parts=True, lean_select=True, table_in_smem=tsmem, issue_unroll=8 if issue8 else 0)
+            interpret=interpret, parts=True, lean_select=True, table_in_smem=tsmem, issue_unroll=8 if issue8 else 0,
+            pair_match=pmatch)
     fp0 = fps[P.rows0[0]]
     # scalar operands (rank, zeros, zeros) = plan.fsp, with the table second when it is in SMEM
     assert fp0.num_sp == 3 + tsmem, (fp0.num_sp, tsmem)
