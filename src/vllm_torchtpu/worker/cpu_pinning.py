@@ -11,68 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Pin a TPU worker's threads to the host CPUs of its chip's NUMA node.
+"""Pin TPU worker, EngineCore, and API-server threads to host CPUs.
 
-Off by default: ``VLLM_TPU_CPU_PIN`` (``numa``, ``slice``, ``core``) or
-``--additional-config '{"tpu_cpu_pinning": true}'`` (``KEY``) turns it on.
-A model directory turns it on by default for its architectures with
-``vllm_config.additional_config.setdefault(KEY, True)`` in its
-``verify_and_update_config`` hook, so a user can still set it to false.
+Why not upstream's ``--numa-bind``: it binds workers at process start (before
+libtpu opens the chip) and during warmup compiles, and forces memory binding.
+Pinning here runs after warmup so parallel compiles keep every host CPU; when
+``--numa-bind`` is set, worker pinning is skipped. See
+``docs/user_guide/parallelism.md`` (section 6) for modes and options.
 
-Why a per-model default although the reason is the host: the only A/B so
-far is one model on tpu7x 2x2x1 (32 clients: +0.2% output throughput, -2.3%
-TPOT). TODO: default the key to true for every architecture once
-A/Bs on the other served models show no regression.
-
-Modes:
-  ``numa``   pin all threads of the worker to its chip's NUMA node CPUs.
-  ``slice``  each worker gets its own physical cores (with their SMT siblings)
-             on its chip's node; the node's last ``VLLM_TPU_CPU_PIN_RESERVE``
-             cores stay free for the engine core, API server and the kernel.
-             ``VLLM_TPU_CPU_PIN_SKIP_CPUS`` drops physical cores holding any
-             listed CPU after cores-per-slot is fixed, shifting slices past
-             those cores while keeping slice sizes unchanged.
-  ``core``   the step thread (the thread that runs warmup and every step)
-             alone on one physical core of its node: it runs on the core's
-             first CPU and nothing is pinned to the SMT sibling. Every other
-             thread of the worker may use the node's remaining CPUs; the
-             local-rank-0 worker also keeps the engine core and API server
-             processes off all workers' step cores. A watcher re-pins threads
-             the step thread spawns later (they inherit its single CPU).
-
-``physical_cores`` intersects the node's ``cpulist`` with the process's initial
-CPU affinity mask (``os.sched_getaffinity(0)``) so container cpuset limits are
-honored. On multi-tenant sub-host TPU slices whose containers share host NUMA
-node CPUs without cpuset partitioning, ``node_peers`` indexes slots across all
-host TPU PCI functions on that NUMA node so co-located slices select disjoint
-CPU slices and step cores.
-
-``VLLM_TPU_CPU_PIN_MIGRATE=1`` also moves the worker's private pages to its
-node (``migrate_pages``) and prefers the node for the step thread's new
-allocations. ``VLLM_TPU_CPU_IRQ_DUMP_S=N`` logs ``/proc/interrupts`` and
-``/proc/softirqs`` (read-only, gzip+base64) on rank 0 every N seconds.
-``VLLM_TPU_CPU_PROBE_S=N`` logs each worker's thread CPU placement every N s.
-
-The chip's node comes from the worker's open ``/dev/vfio/<group>`` file, so the
-binding follows whatever device libtpu opened.
-
-Why not upstream's ``--numa-bind``: it binds the worker subprocess to a node
-(CPUs and memory) when the process starts, before libtpu has opened the chip,
-and for the whole lifetime, including warmup. Pinning here runs after warmup,
-so the warmup's many parallel compiles keep every CPU of the host, and by
-default leaves memory placement alone (unless ``VLLM_TPU_CPU_PIN_MIGRATE=1``).
-When ``--numa-bind`` is set, the worker skips this pinning so the two never
-fight; setting the key to false also turns it off.
+TODO: default ``tpu_cpu_pinning`` on for every architecture once A/Bs on the
+other served models show no regression.
 """
 
 import contextlib
+import dataclasses
 import glob
 import os
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
+from vllm_torchtpu import config_section
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tpu_vfio import (
     TPU_PCI_VENDOR_ID,
@@ -85,7 +45,24 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# `--additional-config` key: pin each worker near its chip after warmup.
+# Pinning does not change any compiled graph, so the key is left out of the
+# compile cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`).
+KEY = "tpu_cpu_pinning"
+_VALID_MODES = ("off", "numa", "slice", "core")
+
 _INITIAL_CPUS: set[int] | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class CpuPinningOptions:
+    """``additional_config["tpu_cpu_pinning"]`` options."""
+
+    mode: str = "off"
+    reserve: int = 2
+    engine: str = "off"
+    migrate: bool = False
+    skip_cpus: str = ""
 
 
 def _read(path: str) -> str:
@@ -140,16 +117,17 @@ def _group_devices(group: str) -> list[tuple[int, str]]:
 
 
 def my_chip_devices() -> list[tuple[int, str]]:
-    """(node, PCI address) behind this process's open /dev/vfio/<group> files."""
+    """(node, PCI address) of the TPU vfio groups this process has open."""
     devices = set()
     for fd in glob.glob("/proc/self/fd/*"):
         try:
             target = os.readlink(fd)
         except OSError:
             continue
-        group = os.path.basename(target)
-        if target.startswith("/dev/vfio/") and group.isdigit():
-            devices.update(_group_devices(group))
+        if target.startswith("/dev/vfio/"):
+            group = target.removeprefix("/dev/vfio/")
+            if group.isdigit():
+                devices.update(_group_devices(group))
     return sorted(devices)
 
 
@@ -247,35 +225,27 @@ def _node_allowed(node: int, allowed: set[int] | None) -> bool:
 
 
 class SlicePinError(RuntimeError):
-    """VLLM_TPU_CPU_PIN=slice refused to pin."""
+    """CPU slice/engine pinning refused to pin."""
 
 
-def skip_cpus() -> set[int]:
-    """CPUs named by VLLM_TPU_CPU_PIN_SKIP_CPUS (empty when unset)."""
-    from vllm_torchtpu import envs
-
-    text = envs.VLLM_TPU_CPU_PIN_SKIP_CPUS.strip()
-    if not text:
+def skip_cpus(text: str = "") -> set[int]:
+    """Parse a ``skip_cpus`` CPU list string (empty -> empty set)."""
+    stripped = text.strip()
+    if not stripped:
         return set()
     try:
-        return set(_parse_cpulist(text))
+        return set(_parse_cpulist(stripped))
     except ValueError as err:
-        raise ValueError(f"Invalid VLLM_TPU_CPU_PIN_SKIP_CPUS={text!r}: {err}") from err
+        raise ValueError(
+            f"Invalid additional_config.{KEY}.skip_cpus={stripped!r}: {err}"
+        ) from err
 
 
 def slice_cores(
     node: int, slots: int, reserve: int, skip: set[int] | None = None
 ) -> tuple[list[tuple[int, ...]], int]:
-    """The node's physical cores and the cores per slot, validating core counts
-    and SMT sibling locality.
-
-    A physical core holding any CPU in ``skip`` (default:
-    ``VLLM_TPU_CPU_PIN_SKIP_CPUS``) is removed AFTER the cores per slot are
-    fixed, so every slot keeps its size; the node's slices shift past the
-    skipped core and the remainder (the engine reserve) shrinks by it. No slice
-    or reserve holds a skipped core. Empty ``skip`` (the default) changes
-    nothing.
-    """
+    """Return usable physical cores and cores-per-slot for ``node`` after
+    validating SMT locality, core counts, and any skipped CPUs."""
     cores = physical_cores(node)
     inside = node_cpus(node)
     for core in cores:
@@ -286,20 +256,19 @@ def slice_cores(
     if slots < 1 or len(cores) - reserve < slots:
         raise SlicePinError(
             f"too few physical cores: node {node} has {len(cores)} physical cores "
-            f"for {slots} slots + VLLM_TPU_CPU_PIN_RESERVE={reserve}"
+            f"for {slots} slots + reserve={reserve}"
         )
     per = (len(cores) - reserve) // slots
     if per < 1:
         raise SlicePinError(
             f"too few physical cores: node {node} gives {per} cores per slot"
         )
-    skip = skip_cpus() if skip is None else skip
     if skip:
         cores = [core for core in cores if not set(core) & skip]
         if len(cores) < slots * per:
             raise SlicePinError(
                 f"too few physical cores: node {node} keeps {len(cores)} physical "
-                f"cores after VLLM_TPU_CPU_PIN_SKIP_CPUS for {slots} slots of {per}"
+                f"cores after skip_cpus for {slots} slots of {per}"
             )
     return cores, per
 
@@ -341,49 +310,6 @@ def _all_step_cpus() -> set[int]:
     }
 
 
-def _pin_process(pid: int, cpus: set[int]) -> int:
-    """Set the affinity of every thread of another process (same user)."""
-    pinned = 0
-    try:
-        tasks = os.listdir(f"/proc/{pid}/task")
-    except OSError:
-        return 0
-    for task in tasks:
-        try:
-            os.sched_setaffinity(int(task), cpus)
-            pinned += 1
-        except OSError:
-            continue
-    return pinned
-
-
-def _parent_pid(pid: int) -> int:
-    try:
-        return int(_read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()[1])
-    except (OSError, ValueError, IndexError):
-        return 0
-
-
-def _vllm_ancestors() -> list[int]:
-    """The engine core and API server: this worker's parent and grandparent,
-    while they look like vLLM / Python processes."""
-    out = []
-    pid = os.getppid()
-    for _ in range(2):
-        if pid <= 1:
-            break
-        try:
-            cmd = _read(f"/proc/{pid}/cmdline").replace("\x00", " ")
-        except OSError:
-            break
-        cmd_lower = cmd.lower()
-        if "python" not in cmd_lower and "vllm" not in cmd_lower:
-            break
-        out.append(pid)
-        pid = _parent_pid(pid)
-    return out
-
-
 def _repin_new_threads(main_tid: int, others: set[int], period: float) -> None:
     """Threads the step thread starts after pinning inherit its single CPU;
     move them to ``others``. Only unseen thread ids are touched."""
@@ -408,19 +334,13 @@ def _repin_new_threads(main_tid: int, others: set[int], period: float) -> None:
         seen = now
 
 
-_MPOL_PREFERRED = 1
-_SYS_SET_MEMPOLICY = 238  # x86_64
-_SYS_MIGRATE_PAGES = 256  # x86_64
-
-
 def migrate_to_node(node: int) -> str:
     """Move this process's private pages to ``node`` and prefer ``node`` for
-    the calling thread's new allocations. Returns a short status string."""
+    the calling thread's new allocations via libnuma."""
     import ctypes
-    import platform
 
-    if platform.machine() != "x86_64":
-        return "skipped (not x86_64)"
+    from vllm.utils.numa_utils import get_libnuma
+
     nodes = sorted(
         int(os.path.basename(p)[4:])
         for p in glob.glob("/sys/devices/system/node/node[0-9]*")
@@ -428,120 +348,45 @@ def migrate_to_node(node: int) -> str:
     others = [n for n in nodes if n != node]
     if not others:
         return "skipped (one node)"
-    maxnode = max(nodes) + 2
-    words = (maxnode + 63) // 64
-    mask_t = ctypes.c_ulong * words
-
-    def mask(ns):
-        m = mask_t()
-        for n in ns:
-            m[n // 64] |= 1 << (n % 64)
-        return m
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.syscall.restype = ctypes.c_long
-    t = time.monotonic()
-    left = libc.syscall(
-        ctypes.c_long(_SYS_MIGRATE_PAGES),
-        ctypes.c_long(0),
-        ctypes.c_ulong(maxnode),
-        mask(others),
-        mask([node]),
-    )
-    err = ctypes.get_errno() if left < 0 else 0
-    pref = libc.syscall(
-        ctypes.c_long(_SYS_SET_MEMPOLICY),
-        ctypes.c_int(_MPOL_PREFERRED),
-        mask([node]),
-        ctypes.c_ulong(maxnode),
-    )
-    return (
-        f"migrate_pages={left} errno={err} set_mempolicy={pref} "
-        f"took {time.monotonic() - t:.1f}s"
-    )
-
-
-def _probe(interval: float, rank: int) -> None:
-    last: dict[int, tuple[int, int]] = {}
-    while True:
-        time.sleep(interval)
-        busy = []
-        migrated = 0
-        for task in os.listdir("/proc/self/task"):
-            try:
-                stat = _read(f"/proc/self/task/{task}/stat").rsplit(")", 1)[1].split()
-                status = _read(f"/proc/self/task/{task}/status")
-            except OSError:
-                continue
-            cpu, ticks = int(stat[36]), int(stat[11]) + int(stat[12])
-            nvcsw = int(status.rsplit("nonvoluntary_ctxt_switches:", 1)[1].split()[0])
-            prev = last.get(int(task))
-            last[int(task)] = (cpu, ticks)
-            if prev is not None:
-                migrated += prev[0] != cpu
-                if ticks - prev[1] > 0:
-                    busy.append((ticks - prev[1], int(task), cpu, nvcsw))
-        busy.sort(reverse=True)
-        logger.info(
-            "CPUPROBE rank=%d threads=%d migrated=%d top(ticks,tid,cpu,nvcsw)=%s",
-            rank,
-            len(last),
-            migrated,
-            busy[:6],
-        )
-
-
-# Read-only, log-only IRQ/softirq snapshot (VLLM_TPU_CPU_IRQ_DUMP_S).
-IRQ_DUMP_FILES = ("/proc/interrupts", "/proc/softirqs")
-IRQ_DUMP_CHUNK = 4000
-
-
-def irq_dump_lines(
-    rank: int,
-    seq: int,
-    paths: tuple[str, ...] = IRQ_DUMP_FILES,
-    chunk: int = IRQ_DUMP_CHUNK,
-    now: float | None = None,
-) -> list[str]:
-    """'CPU IRQ DUMP' log lines for one snapshot of each file: the raw bytes,
-    gzip-compressed (mtime 0) and base64-encoded, split into parts of at most
-    ``chunk`` characters, each part tagged with seq / time / source / part i/n /
-    raw byte count / raw md5. Reads the files only; an unreadable file gives one
-    UNREADABLE line."""
-    import base64
-    import gzip
-    import hashlib
-
-    t = time.time() if now is None else now
-    out = []
-    for path in paths:
-        try:
-            with open(path, "rb") as f:
-                raw = f.read()
-        except OSError as exc:
-            out.append(
-                f"CPU IRQ DUMP rank={rank} seq={seq} t={t:.3f} src={path} "
-                f"UNREADABLE {exc}"
-            )
-            continue
-        b64 = base64.b64encode(gzip.compress(raw, 6, mtime=0)).decode()
-        parts = [b64[i : i + chunk] for i in range(0, len(b64), chunk)] or [""]
-        md5 = hashlib.md5(raw).hexdigest()
-        for i, part in enumerate(parts):
-            out.append(
-                f"CPU IRQ DUMP rank={rank} seq={seq} t={t:.3f} src={path} "
-                f"part={i + 1}/{len(parts)} bytes={len(raw)} md5={md5} b64={part}"
-            )
-    return out
-
-
-def _irq_dump(interval: float, rank: int) -> None:
-    seq = 0
-    while True:
-        for line in irq_dump_lines(rank, seq):
-            logger.info("%s", line)
-        seq += 1
-        time.sleep(interval)
+    libnuma = get_libnuma()
+    if libnuma is None:
+        return "skipped (no libnuma)"
+    if isinstance(libnuma, ctypes.CDLL):
+        libnuma.numa_available.restype = ctypes.c_int
+        libnuma.numa_allocate_nodemask.restype = ctypes.c_void_p
+        libnuma.numa_bitmask_setbit.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        libnuma.numa_bitmask_setbit.restype = ctypes.c_void_p
+        libnuma.numa_bitmask_free.argtypes = [ctypes.c_void_p]
+        libnuma.numa_bitmask_free.restype = None
+        libnuma.numa_migrate_pages.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        libnuma.numa_migrate_pages.restype = ctypes.c_int
+        libnuma.numa_set_preferred.argtypes = [ctypes.c_int]
+        libnuma.numa_set_preferred.restype = None
+    if libnuma.numa_available() < 0:
+        return "skipped (numa unavailable)"
+    from_mask = libnuma.numa_allocate_nodemask()
+    to_mask = libnuma.numa_allocate_nodemask()
+    if not from_mask or not to_mask:
+        if from_mask:
+            libnuma.numa_bitmask_free(from_mask)
+        if to_mask:
+            libnuma.numa_bitmask_free(to_mask)
+        return "skipped (nodemask allocation failed)"
+    try:
+        for n in others:
+            libnuma.numa_bitmask_setbit(from_mask, n)
+        libnuma.numa_bitmask_setbit(to_mask, node)
+        t = time.monotonic()
+        left = libnuma.numa_migrate_pages(0, from_mask, to_mask)
+        libnuma.numa_set_preferred(node)
+    finally:
+        libnuma.numa_bitmask_free(from_mask)
+        libnuma.numa_bitmask_free(to_mask)
+    return f"numa_migrate_pages={left} took {time.monotonic() - t:.1f}s"
 
 
 def pin_all_threads(cpus: set[int]) -> int:
@@ -578,77 +423,90 @@ def pin_all_threads(cpus: set[int]) -> int:
     return pinned
 
 
-# `--additional-config` key: pin each worker near its chip after warmup.
-# Pinning does not change any compiled graph, so the key is left out of the
-# compile cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`).
-KEY = "tpu_cpu_pinning"
-
-
-def enabled(vllm_config: "VllmConfig") -> bool:
-    """The `KEY` setting (default False); a non-bool value raises."""
-    additional_config = cast("dict[str, Any]", vllm_config.additional_config)
-    value = additional_config.get(KEY, False)
-    if not isinstance(value, bool):
-        raise ValueError(f"additional_config[{KEY!r}] must be a bool, got {value!r}")
-    return value
-
-
-def _engine_node() -> int | None | Literal["off"]:
-    """Parse and validate ``VLLM_TPU_CPU_PIN_ENGINE`` against ``VLLM_TPU_CPU_PIN``.
+def _engine_node(opts: CpuPinningOptions) -> int | None | Literal["off"]:
+    """Parse and validate ``opts.engine`` against ``opts.mode``.
 
     Returns ``"off"`` when disabled, ``None`` for ``"reserved"`` (all TPU
     nodes), or the target NUMA node for ``"reserved:<node>"``.
     """
-    from vllm_torchtpu import envs
-
-    value = (envs.VLLM_TPU_CPU_PIN_ENGINE or "off").strip()
+    value = opts.engine.strip()
     if value in ("", "off"):
         return "off"
-    if envs.VLLM_TPU_CPU_PIN != "slice":
+    if opts.mode != "slice":
         raise SlicePinError(
-            f"VLLM_TPU_CPU_PIN_ENGINE={value!r} needs VLLM_TPU_CPU_PIN=slice "
-            f"(got {envs.VLLM_TPU_CPU_PIN!r})"
+            f"additional_config.{KEY}.engine={value!r} needs mode='slice' "
+            f"(got {opts.mode!r})"
         )
     if value == "reserved":
         return None
     if value.startswith("reserved:") and value[len("reserved:") :].isdigit():
         return int(value[len("reserved:") :])
     raise SlicePinError(
-        f"VLLM_TPU_CPU_PIN_ENGINE={value!r}: expected off, reserved or reserved:<node>"
+        f"additional_config.{KEY}.engine={value!r}: "
+        "expected off, reserved or reserved:<node>"
     )
 
 
-def validate_config(vllm_config: "VllmConfig") -> None:
-    """Validate CPU pinning env knobs and executor compatibility at startup."""
-    from vllm_torchtpu import envs
+def options(vllm_config: "VllmConfig | None") -> CpuPinningOptions:
+    """Parse and validate ``additional_config["tpu_cpu_pinning"]``.
 
-    enabled(vllm_config)
-    pin_mode = envs.VLLM_TPU_CPU_PIN
-    reserve = envs.VLLM_TPU_CPU_PIN_RESERVE
-    _ = envs.VLLM_TPU_CPU_PIN_MIGRATE
-    _ = envs.VLLM_TPU_CPU_IRQ_DUMP_S
-    _ = envs.VLLM_TPU_CPU_PROBE_S
-    skipped = skip_cpus()
-    engine = _engine_node()
-    if pin_mode == "slice":
+    Accepts a bool (``True`` -> ``mode="numa"``, ``False`` -> ``mode="off"``)
+    or a JSON object with ``CpuPinningOptions`` fields.
+    """
+    if vllm_config is None:
+        return CpuPinningOptions()
+    additional = vllm_config.additional_config
+    if isinstance(additional, dict):
+        raw = additional.get(KEY)
+        if isinstance(raw, bool):
+            return CpuPinningOptions(mode="numa" if raw else "off")
+    opts = config_section.get(CpuPinningOptions, KEY, vllm_config)
+    if opts.mode not in _VALID_MODES:
+        raise ValueError(
+            f"additional_config.{KEY}.mode must be one of {list(_VALID_MODES)}, "
+            f"got {opts.mode!r}"
+        )
+    if opts.reserve < 0:
+        raise ValueError(
+            f"additional_config.{KEY}.reserve must be >= 0, got {opts.reserve!r}"
+        )
+    skip_cpus(opts.skip_cpus)
+    _engine_node(opts)
+    return opts
+
+
+def enabled(vllm_config: "VllmConfig") -> bool:
+    """Whether ``additional_config["tpu_cpu_pinning"]`` enables pinning."""
+    return options(vllm_config).mode != "off"
+
+
+def validate_config(vllm_config: "VllmConfig") -> None:
+    """Validate CPU pinning config and executor compatibility at startup."""
+    if _ENGINE_DONE:
+        return
+    opts = options(vllm_config)
+    skipped = skip_cpus(opts.skip_cpus)
+    engine = _engine_node(opts)
+    if opts.mode == "slice":
         allowed = allowed_cpus()
         nodes = sorted({node for node, _ in all_chip_devices() if node >= 0})
         for node in nodes:
             if node != engine and not _node_allowed(node, allowed):
                 continue
             slots = max(1, len(node_peers(node)))
-            slice_cores(node, slots, reserve, skip=skipped)
+            slice_cores(node, slots, opts.reserve, skip=skipped)
     if engine != "off":
         backend = vllm_config.parallel_config.distributed_executor_backend
         if backend == "uni":
             raise SlicePinError(
-                f"VLLM_TPU_CPU_PIN_ENGINE={envs.VLLM_TPU_CPU_PIN_ENGINE.strip()!r} "
+                f"additional_config.{KEY}.engine={opts.engine.strip()!r} "
                 "is unsupported with the 'uni' executor because the worker runs "
                 "inside EngineCore"
             )
+        engine_target(opts)
 
 
-def _apply_core(rank: int, local_rank: int, node: int, slot: int, slots: int) -> None:
+def _apply_core(rank: int, local_rank: int, node: int, slot: int, slots: int) -> bool:
     cores = step_cores(node, slots)
     if slot >= len(cores):
         logger.warning(
@@ -660,46 +518,37 @@ def _apply_core(rank: int, local_rank: int, node: int, slot: int, slots: int) ->
             slot,
             slots,
         )
-        return
+        return False
     mine = cores[slot]
     reserved = _all_step_cpus()
     usable_node_cpus = {cpu for core in physical_cores(node) for cpu in core}
     others = usable_node_cpus - reserved
+    if not others:
+        logger.warning(
+            "CPU pin core skipped: rank %d node %d has no remaining CPUs "
+            "outside step cores for slot %d/%d",
+            rank,
+            node,
+            slot,
+            slots,
+        )
+        return False
     n = pin_all_threads(others)
     main_tid = threading.get_native_id()
     try:
         os.sched_setaffinity(0, {mine[0]})
     except OSError as e:
         logger.warning("CPU pin core: rank %d cannot use cpu %d (%s)", rank, mine[0], e)
-        return
+        return False
     threading.Thread(
         target=_repin_new_threads,
         args=(main_tid, others, 10.0),
         name="cpu-repin",
         daemon=True,
     ).start()
-    ancestors = []
-    if local_rank == 0:
-        allowed = allowed_cpus()
-        everything = (
-            set(allowed) if allowed is not None else set(range(os.cpu_count() or 1))
-        )
-        try:
-            host_all = {
-                cpu
-                for p in glob.glob("/sys/devices/system/node/node[0-9]*")
-                for cpu in _parse_cpulist(_read(f"{p}/cpulist"))
-            }
-            if host_all:
-                everything = host_all if allowed is None else (host_all & allowed)
-        except OSError:
-            pass
-        rest = everything - reserved
-        for pid in _vllm_ancestors():
-            ancestors.append((pid, _pin_process(pid, rest)))
     logger.info(
         "CPU pin: rank %d local_rank %d node %d mode core slot %d/%d step thread "
-        "%d -> cpu %d (core %s); %d other threads -> %d cpus; ancestors %s",
+        "%d -> cpu %d (core %s); %d other threads -> %d cpus",
         rank,
         local_rank,
         node,
@@ -710,54 +559,39 @@ def _apply_core(rank: int, local_rank: int, node: int, slot: int, slots: int) ->
         mine,
         n,
         len(others),
-        ancestors,
     )
+    return True
 
 
-def apply(rank: int, local_rank: int, mode: str | None = None) -> None:
+def apply(
+    rank: int, local_rank: int, options: CpuPinningOptions | None = None
+) -> None:
     """Pin this worker's threads to its chip's node (or a core slice/step core).
 
     Warns and skips when chip topology or CPU affinity is unavailable; raises
     ``ValueError`` or ``SlicePinError`` on invalid config or insufficient cores
     in ``slice`` mode.
     """
-    from vllm_torchtpu import envs
-
     global _INITIAL_CPUS
-    if envs.VLLM_TPU_CPU_PROBE_S > 0:
-        threading.Thread(
-            target=_probe,
-            args=(envs.VLLM_TPU_CPU_PROBE_S, rank),
-            name="cpu-probe",
-            daemon=True,
-        ).start()
-    if envs.VLLM_TPU_CPU_IRQ_DUMP_S > 0 and rank == 0:
-        threading.Thread(
-            target=_irq_dump,
-            args=(envs.VLLM_TPU_CPU_IRQ_DUMP_S, rank),
-            name="cpu-irq-dump",
-            daemon=True,
-        ).start()
-    if mode is None:
-        env_mode = envs.VLLM_TPU_CPU_PIN
-        mode = env_mode if env_mode != "off" else "numa"
+    opts = options if options is not None else CpuPinningOptions(mode="numa")
+    mode = opts.mode
     if mode == "off":
         return
-    if mode not in ("numa", "slice", "core"):
+    if mode not in _VALID_MODES:
         raise ValueError(
-            f"VLLM_TPU_CPU_PIN={mode!r}: expected off, numa, slice or core"
+            f"additional_config.{KEY}.mode={mode!r}: expected off, numa, slice or core"
         )
     mine = my_chip_devices()
     nodes = {node for node, _ in mine}
     if not mine:
-        reason = "no TPU vfio device is open in this process"
-    elif len(nodes) != 1:
-        reason = "its TPU devices are on several NUMA nodes"
-    elif min(nodes) < 0:
-        reason = "its TPU devices report no NUMA node (-1)"
+        reason = "no open TPU vfio device"
+    elif len(nodes) > 1:
+        reason = f"chip devices span nodes {sorted(nodes)}"
+    elif next(iter(nodes)) < 0:
+        reason = "chip NUMA node is unknown (-1)"
     else:
-        reason = None
-    if reason is not None:
+        reason = ""
+    if reason:
         logger.warning(
             "CPU pin skipped: rank %d: %s (chip devices %s)", rank, reason, mine
         )
@@ -771,9 +605,10 @@ def apply(rank: int, local_rank: int, mode: str | None = None) -> None:
         peers = node_peers(node)
         slots = max(1, len(peers))
         slot = peers.index(mine[0]) if mine[0] in peers else local_rank % slots
-        _apply_core(rank, local_rank, node, slot, slots)
+        if not _apply_core(rank, local_rank, node, slot, slots):
+            return
     else:
-        skipped = skip_cpus() if mode == "slice" else set()
+        skipped = skip_cpus(opts.skip_cpus) if mode == "slice" else set()
         try:
             if mode == "slice":
                 allowed = allowed_cpus()
@@ -802,7 +637,7 @@ def apply(rank: int, local_rank: int, mode: str | None = None) -> None:
                             node,
                             s,
                             slots,
-                            envs.VLLM_TPU_CPU_PIN_RESERVE,
+                            opts.reserve,
                             skip=skipped,
                         )
                         for s in owned_slots
@@ -834,7 +669,7 @@ def apply(rank: int, local_rank: int, mode: str | None = None) -> None:
         n = pin_all_threads(cpus)
         if skipped:
             logger.info(
-                "CPU pin skip: rank %d node %d VLLM_TPU_CPU_PIN_SKIP_CPUS=%s; "
+                "CPU pin skip: rank %d node %d skip_cpus=%s; "
                 "plan holds none of them: %s",
                 rank,
                 node,
@@ -863,7 +698,7 @@ def apply(rank: int, local_rank: int, mode: str | None = None) -> None:
                 sorted(cpus),
                 n,
             )
-    if envs.VLLM_TPU_CPU_PIN_MIGRATE:
+    if opts.migrate:
         logger.info(
             "CPU pin: rank %d pages -> node %d: %s",
             rank,
@@ -907,37 +742,67 @@ def pin_exact(cpus: set[int], passes: int = 3) -> int:
     )
 
 
-def engine_target() -> set[int] | None:
-    """The reserved CPU set for ``VLLM_TPU_CPU_PIN_ENGINE``, or None when off."""
-    from vllm_torchtpu import envs
+def _core_engine_target() -> set[int] | None:
+    """Allowed host CPUs outside every active worker's step core."""
+    reserved = _all_step_cpus()
+    if not reserved:
+        return None
+    allowed = allowed_cpus()
+    everything = (
+        set(allowed) if allowed is not None else set(range(os.cpu_count() or 1))
+    )
+    try:
+        host_all = {
+            cpu
+            for p in glob.glob("/sys/devices/system/node/node[0-9]*")
+            for cpu in _parse_cpulist(_read(f"{p}/cpulist"))
+        }
+        if host_all:
+            everything = host_all if allowed is None else (host_all & allowed)
+    except OSError:
+        pass
+    return (everything - reserved) or None
 
-    want = _engine_node()
+
+def engine_target(opts: CpuPinningOptions) -> set[int] | None:
+    """Target CPU set for EngineCore and API-server processes, or None when off."""
+    if opts.mode == "core":
+        return _core_engine_target()
+    want = _engine_node(opts)
     if want == "off":
         return None
     nodes = sorted({node for node, _ in all_chip_devices() if node >= 0})
+    if not nodes:
+        raise SlicePinError(
+            f"additional_config.{KEY}.engine: no TPU devices on this host"
+        )
     if want is not None and want not in nodes:
         raise SlicePinError(
-            f"VLLM_TPU_CPU_PIN_ENGINE: node {want} has no TPU devices ({nodes})"
+            f"additional_config.{KEY}.engine: node {want} has no TPU devices ({nodes})"
         )
     if want is None:
         allowed = allowed_cpus()
-        targets = [n for n in nodes if _node_allowed(n, allowed)] or nodes
+        targets = [n for n in nodes if _node_allowed(n, allowed)]
+        if not targets:
+            raise SlicePinError(
+                f"additional_config.{KEY}.engine: no TPU node {nodes} overlaps "
+                "the allowed CPUs"
+            )
     else:
         targets = [want]
-    if not targets:
-        raise SlicePinError("VLLM_TPU_CPU_PIN_ENGINE: no TPU devices on this host")
-    reserve = envs.VLLM_TPU_CPU_PIN_RESERVE
+    skipped = skip_cpus(opts.skip_cpus)
     cpus: set[int] = set()
     for node in targets:
         slots = max(1, len(node_peers(node)))
-        free = reserved_cpus(node, slots, reserve)
+        free = reserved_cpus(node, slots, opts.reserve, skip=skipped)
         if not free:
             raise SlicePinError(
-                f"VLLM_TPU_CPU_PIN_ENGINE: node {node} has no reserved cores"
+                f"additional_config.{KEY}.engine: node {node} has no reserved cores"
             )
         if not free <= node_cpus(node):
             raise SlicePinError(
-                f"VLLM_TPU_CPU_PIN_ENGINE: reserved {sorted(free)} not on node {node}"
+                f"additional_config.{KEY}.engine: reserved {sorted(free)} "
+                f"not on node {node}"
             )
         cpus |= free
     return cpus
@@ -945,7 +810,6 @@ def engine_target() -> set[int] | None:
 
 _ENGINE_PINNED = threading.Lock()
 _ENGINE_DONE: dict[str, int] = {}
-_ENGINE_PATCH_FLAG = "_q38_cpu_pin_engine"
 _API_PATCH_FLAG = "_q38_cpu_pin_api"
 
 
@@ -970,46 +834,33 @@ def pin_engine_process(role: str, cpus: set[int]) -> None:
     )
 
 
-def patch_engine_core_cpu_pin() -> None:
-    """engine_core stage: pin EngineCore once its executor and workers are up."""
-    target = engine_target()
+def pin_engine_core(vllm_config: "VllmConfig | None") -> None:
+    """Pin EngineCore after worker warmup completes (called by TpuMultiprocExecutor)."""
+    opts = options(vllm_config)
+    target = engine_target(opts)
     if target is None:
         return
-    if not target <= os.sched_getaffinity(0):
-        raise SlicePinError(
-            f"engine_core target {sorted(target)} is not inside the allowed CPUs"
-        )
-    from vllm.v1.engine.core import EngineCore
-
-    if getattr(EngineCore, _ENGINE_PATCH_FLAG, False):
-        return
-    orig_init = EngineCore.__init__
-
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
-        orig_init(self, *args, **kwargs)
-        pin_engine_process("engine_core", target)
-
-    EngineCore.__init__ = __init__  # type: ignore[method-assign]
-    setattr(EngineCore, _ENGINE_PATCH_FLAG, True)
-    logger.info(
-        "VLLM_TPU_CPU_PIN_ENGINE: patched EngineCore.__init__ (target %s)",
-        sorted(target),
-    )
+    pin_engine_process("engine_core", target)
 
 
-def patch_api_server_cpu_pin() -> bool | None:
+def patch_api_server_cpu_pin(
+    vllm_config: "VllmConfig | None" = None,
+) -> bool | None:
     """Pin each API-server process at FastAPI lifespan startup."""
-    if _engine_node() == "off":
+    opts = options(vllm_config)
+    if opts.mode != "core" and _engine_node(opts) == "off":
         return None
     from vllm_torchtpu.platforms.build_app_patch import (
         _BUILD_APP_MODULES,
+        prepend_lifespan_startup,
         wrap_build_app,
     )
 
     if not any(name in sys.modules for name in _BUILD_APP_MODULES):
         return False
-    target = engine_target()
-    assert target is not None
+    target = engine_target(opts)
+    if target is None:
+        return None
     if not target <= os.sched_getaffinity(0):
         raise SlicePinError(
             f"api_server target {sorted(target)} is not inside the allowed CPUs"
@@ -1018,15 +869,9 @@ def patch_api_server_cpu_pin() -> bool | None:
     def _with_pin(build_app: Any) -> Any:
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             app = build_app(*args, **kwargs)
-            inner = app.router.lifespan_context
-
-            @contextlib.asynccontextmanager
-            async def lifespan_with_pin(app_: Any) -> Any:
-                pin_engine_process("api_server", target)
-                async with inner(app_) as state:
-                    yield state
-
-            app.router.lifespan_context = lifespan_with_pin
+            prepend_lifespan_startup(
+                app, lambda _app: pin_engine_process("api_server", target)
+            )
             return app
 
         return wrapped
@@ -1034,7 +879,7 @@ def patch_api_server_cpu_pin() -> bool | None:
     if not wrap_build_app(_API_PATCH_FLAG, _with_pin):
         return False
     logger.info(
-        "VLLM_TPU_CPU_PIN_ENGINE: patched build_app lifespan (target %s)",
+        "Applied TPU patch: API-server CPU pinning (target %s).",
         sorted(target),
     )
     return None

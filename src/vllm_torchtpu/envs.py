@@ -216,13 +216,6 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
-    VLLM_TPU_CPU_PIN: str = "off"
-    VLLM_TPU_CPU_PIN_RESERVE: int = 2
-    VLLM_TPU_CPU_PIN_ENGINE: str = "off"
-    VLLM_TPU_CPU_PIN_MIGRATE: bool = False
-    VLLM_TPU_CPU_PIN_SKIP_CPUS: str = ""
-    VLLM_TPU_CPU_IRQ_DUMP_S: float = 0.0
-    VLLM_TPU_CPU_PROBE_S: float = 0.0
 
 
 def env_with_choices(
@@ -1409,26 +1402,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
-    # Worker CPU pinning mode ("off", "numa", "slice", or "core") + reserve cores
-    # + skip CPUs + NUMA page migration + IRQ dump + probe.
-    "VLLM_TPU_CPU_PIN": env_with_choices(
-        "VLLM_TPU_CPU_PIN", "off", ["off", "numa", "slice", "core"]
-    ),
-    "VLLM_TPU_CPU_PIN_RESERVE": env_nonnegative_int("VLLM_TPU_CPU_PIN_RESERVE", 2),
-    # Pin EngineCore and API-server processes to the cores worker slices leave
-    # free under VLLM_TPU_CPU_PIN=slice ("off", "reserved", or "reserved:<node>").
-    "VLLM_TPU_CPU_PIN_ENGINE": env_str("VLLM_TPU_CPU_PIN_ENGINE", "off"),
-    # Move each pinned worker's private pages to its chip's NUMA node
-    # (migrate_pages) and prefer that node for the step thread's new
-    # allocations (worker/cpu_pinning.py, default off).
-    "VLLM_TPU_CPU_PIN_MIGRATE": env_bool("VLLM_TPU_CPU_PIN_MIGRATE", default=False),
-    # CPU list (e.g. "0", "0-23") whose physical cores are omitted from worker
-    # slices and the engine reserve while keeping each slice's size.
-    "VLLM_TPU_CPU_PIN_SKIP_CPUS": env_str("VLLM_TPU_CPU_PIN_SKIP_CPUS", ""),
-    # Rank 0 logs /proc/interrupts and /proc/softirqs (gzip + base64) every N s
-    # (0 = off). Read-only, log-only.
-    "VLLM_TPU_CPU_IRQ_DUMP_S": env_nonnegative_float("VLLM_TPU_CPU_IRQ_DUMP_S", 0.0),
-    "VLLM_TPU_CPU_PROBE_S": env_nonnegative_float("VLLM_TPU_CPU_PROBE_S", 0.0),
 }
 
 

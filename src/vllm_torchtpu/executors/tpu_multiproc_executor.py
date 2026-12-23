@@ -18,12 +18,15 @@ shape so each shape gets its own 60-second shm_broadcast window (~4s per shape)
 instead of all 14 shapes sharing a single window and timing out.
 """
 
+from typing import Any
+
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
 )
+from vllm_torchtpu.worker import cpu_pinning
 
 
 class TpuMultiprocExecutor(MultiprocExecutor):
@@ -54,3 +57,8 @@ class TpuMultiprocExecutor(MultiprocExecutor):
             return
         for p in shapes[0]:
             self.collective_rpc("prewarm_kv_offload_shape", args=(p,))
+
+    def compile_or_warm_up_model(self) -> Any:
+        result = super().compile_or_warm_up_model()
+        cpu_pinning.pin_engine_core(self.vllm_config)
+        return result

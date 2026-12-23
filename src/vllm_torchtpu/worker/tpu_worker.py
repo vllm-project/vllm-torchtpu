@@ -1210,22 +1210,13 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
-        pin_mode = envs.VLLM_TPU_CPU_PIN
-        pin_requested = pin_mode != "off" or cpu_pinning.enabled(self.vllm_config)
-        diag_requested = (
-            envs.VLLM_TPU_CPU_PROBE_S > 0 or envs.VLLM_TPU_CPU_IRQ_DUMP_S > 0
-        )
-        if pin_requested:
+        pin_opts = cpu_pinning.options(self.vllm_config)
+        if pin_opts.mode != "off":
             if self.parallel_config.numa_bind:
                 # The user bound the worker with --numa-bind; keep that.
                 logger.info("CPU pin skipped: --numa-bind is set")
-                if diag_requested:
-                    cpu_pinning.apply(self.rank, self.local_rank, mode="off")
             else:
-                effective_mode = pin_mode if pin_mode != "off" else "numa"
-                cpu_pinning.apply(self.rank, self.local_rank, mode=effective_mode)
-        elif diag_requested:
-            cpu_pinning.apply(self.rank, self.local_rank, mode="off")
+                cpu_pinning.apply(self.rank, self.local_rank, options=pin_opts)
         # After warm-up, whose routes the counts file leaves out.
         moe_routing_counts.start_writing()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)

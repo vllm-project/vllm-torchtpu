@@ -12,10 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import base64
 import errno
-import gzip
-import hashlib
+import importlib
 import logging
 import os
 import subprocess
@@ -26,6 +24,7 @@ from unittest import mock
 import pytest
 
 from tests.distributed.tpu_test_utils import run_in_isolated_process
+from tests.launcher_test_utils import pinned_launcher_modules, run_launcher, stub_engine
 from vllm_torchtpu.worker import cpu_pinning
 
 
@@ -210,7 +209,9 @@ def test_apply_skips_when_the_node_is_outside_the_allowed_cpus(
     monkeypatch, capture_pin_logs, mode
 ):
     pinned = _pin_on_node0(monkeypatch, allowed={12, 13})
-    cpu_pinning.apply(rank=5, local_rank=3, mode=mode)
+    cpu_pinning.apply(
+        rank=5, local_rank=3, options=cpu_pinning.CpuPinningOptions(mode=mode)
+    )
     assert pinned == []
     assert any("outside the allowed set" in r.getMessage() for r in capture_pin_logs)
 
@@ -321,12 +322,47 @@ def test_apply_pins_to_the_chip_node_on_tpu(monkeypatch):
     run_in_isolated_process(_apply_pins_to_the_chip_node_on_tpu, timeout=180)
 
 
+
 CORES = 56  # one node: CPUs 0-55 with SMT siblings 112-167
 SLOTS, RESERVE = 4, 4
 
 
 def test_cpulist_parses_ranges_and_singles():
     assert cpu_pinning._parse_cpulist("0-2,5,112-113") == [0, 1, 2, 5, 112, 113]
+
+
+def test_options_parses_bool_and_dict_section():
+    assert cpu_pinning.options(_config()) == cpu_pinning.CpuPinningOptions()
+    assert cpu_pinning.options(_config(**{cpu_pinning.KEY: True})) == (
+        cpu_pinning.CpuPinningOptions(mode="numa")
+    )
+    assert cpu_pinning.options(_config(**{cpu_pinning.KEY: False})) == (
+        cpu_pinning.CpuPinningOptions(mode="off")
+    )
+    opts = cpu_pinning.options(
+        _config(
+            **{
+                cpu_pinning.KEY: {
+                    "mode": "slice",
+                    "reserve": 4,
+                    "engine": "reserved:0",
+                    "migrate": True,
+                    "skip_cpus": "0-1",
+                }
+            }
+        )
+    )
+    assert opts == cpu_pinning.CpuPinningOptions(
+        mode="slice",
+        reserve=4,
+        engine="reserved:0",
+        migrate=True,
+        skip_cpus="0-1",
+    )
+    with pytest.raises(ValueError, match="unknown keys"):
+        cpu_pinning.options(_config(**{cpu_pinning.KEY: {"bogus": 1}}))
+    with pytest.raises(ValueError, match="reserve"):
+        cpu_pinning.options(_config(**{cpu_pinning.KEY: {"reserve": "2"}}))
 
 
 def _node0(monkeypatch, cores=CORES):
@@ -489,12 +525,13 @@ def test_skip_cpu0_shifts_slices_keeps_size_and_frees_the_core(monkeypatch):
     assert not reserve & skip and not reserve & union
 
 
-def test_skip_reads_the_env(monkeypatch):
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", "0,112")
-    assert cpu_pinning.skip_cpus() == {0, 112}
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", "")
-    assert cpu_pinning.skip_cpus() == set()
-    monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
+def test_skip_parses_cpulist_text():
+    assert cpu_pinning.skip_cpus("0,112") == {0, 112}
+    assert cpu_pinning.skip_cpus("0-23,112-135") == (
+        set(range(24)) | set(range(112, 136))
+    )
+    assert cpu_pinning.skip_cpus("0-23") == set(range(24))
+    assert cpu_pinning.skip_cpus("") == set()
     assert cpu_pinning.skip_cpus() == set()
 
 
@@ -503,13 +540,6 @@ def test_skip_that_leaves_too_few_cores_refuses(monkeypatch):
     skip = set(range(0, 5))  # 5 cores gone: 51 < 4 slots x 13
     with pytest.raises(cpu_pinning.SlicePinError, match="too few physical cores"):
         cpu_pinning.slice_plan(0, 0, SLOTS, RESERVE, skip=skip)
-
-
-def test_skip_range_list_parses(monkeypatch):
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", "0-23,112-135")
-    assert cpu_pinning.skip_cpus() == set(range(24)) | set(range(112, 136))
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", "0-23")
-    assert cpu_pinning.skip_cpus() == set(range(24))
 
 
 def test_skip_without_siblings_drops_the_whole_core(monkeypatch):
@@ -536,87 +566,63 @@ def test_arm_c_reserve24_skip_0_23_gives_eight_core_slices(monkeypatch):
         assert cpu_pinning.reserved_cpus(0, SLOTS, 24, skip=skip) == set()
 
 
-def test_irq_dump_lines_round_trip(tmp_path):
-    a = tmp_path / "interrupts"
-    b = tmp_path / "softirqs"
-    a.write_bytes(
-        (
-            "CPU0 CPU1\n" + "".join(f" {i}: {i * 7} {i * 11} x\n" for i in range(3000))
-        ).encode()
-    )
-    b.write_bytes(b"NET_RX: 5 6\n")
-    lines = cpu_pinning.irq_dump_lines(
-        0, 3, paths=(str(a), str(b)), chunk=500, now=12.5
-    )
-    for p in (a, b):
-        mine = [x for x in lines if f" src={p} " in x]
-        n = int(mine[0].split(" part=1/")[1].split()[0])
-        assert len(mine) == n
-        assert all(
-            x.startswith("CPU IRQ DUMP rank=0 seq=3 t=12.500 src=") for x in mine
+def test_engine_target_off_and_validation():
+    off_opts = cpu_pinning.CpuPinningOptions()
+    assert cpu_pinning.engine_target(off_opts) is None
+    # Patch is a complete no-op when off.
+    assert cpu_pinning.patch_api_server_cpu_pin(_config()) is None
+
+    with pytest.raises(cpu_pinning.SlicePinError, match="mode='slice'"):
+        cpu_pinning.engine_target(
+            cpu_pinning.CpuPinningOptions(mode="numa", engine="reserved")
         )
-        raw = gzip.decompress(
-            base64.b64decode("".join(x.split(" b64=", 1)[1] for x in mine))
-        )
-        assert raw == p.read_bytes()
-        assert f"md5={hashlib.md5(raw).hexdigest()}" in mine[0]
-        assert all(len(x.split(" b64=", 1)[1]) <= 500 for x in mine)
-    assert len([x for x in lines if f" src={a} " in x]) > 1  # chunked
-    missing = cpu_pinning.irq_dump_lines(0, 0, paths=(str(tmp_path / "nope"),))
-    assert len(missing) == 1 and "UNREADABLE" in missing[0]
 
-
-def test_engine_target_off_and_validation(monkeypatch):
-    monkeypatch.delenv("VLLM_TPU_CPU_PIN_ENGINE", raising=False)
-    monkeypatch.delenv("VLLM_TPU_CPU_PIN", raising=False)
-    assert cpu_pinning.engine_target() is None
-    # Patches are complete no-ops when off.
-    cpu_pinning.patch_engine_core_cpu_pin()
-    cpu_pinning.patch_api_server_cpu_pin()
-
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "numa")
-    with pytest.raises(cpu_pinning.SlicePinError, match="VLLM_TPU_CPU_PIN=slice"):
-        cpu_pinning.engine_target()
-
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "bogus")
     with pytest.raises(cpu_pinning.SlicePinError, match="expected off, reserved"):
-        cpu_pinning.engine_target()
+        cpu_pinning.engine_target(
+            cpu_pinning.CpuPinningOptions(mode="slice", engine="bogus")
+        )
 
 
-def test_engine_target_computes_reserved_cpus(monkeypatch):
+def test_engine_target_computes_reserved_cpus_and_rejects_no_overlap(monkeypatch):
     _node0(monkeypatch)
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "4")
-    monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
-    monkeypatch.setattr(
-        cpu_pinning,
-        "all_chip_devices",
-        lambda: [(0, f"0000:0{i}:00.0") for i in range(SLOTS)],
-    )
+    monkeypatch.setattr(cpu_pinning, "_INITIAL_CPUS", None)
+    monkeypatch.setattr(cpu_pinning, "allowed_cpus", lambda: set(range(200)))
+    peers = [(0, f"0000:0{i}:00.0") for i in range(SLOTS)]
+    monkeypatch.setattr(cpu_pinning, "all_chip_devices", lambda: peers)
     monkeypatch.setattr(
         cpu_pinning,
         "node_peers",
-        lambda node: [(0, f"0000:0{i}:00.0") for i in range(SLOTS)]
-        if node == 0
-        else [],
+        lambda node: peers if node == 0 else [],
     )
     expected = cpu_pinning.reserved_cpus(0, SLOTS, 4)
     assert expected == set(range(52, 56)) | set(range(164, 168))
 
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
-    assert cpu_pinning.engine_target() == expected
-
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved:0")
-    assert cpu_pinning.engine_target() == expected
-
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved:1")
+    assert (
+        cpu_pinning.engine_target(
+            cpu_pinning.CpuPinningOptions(mode="slice", reserve=4, engine="reserved")
+        )
+        == expected
+    )
+    assert (
+        cpu_pinning.engine_target(
+            cpu_pinning.CpuPinningOptions(mode="slice", reserve=4, engine="reserved:0")
+        )
+        == expected
+    )
     with pytest.raises(cpu_pinning.SlicePinError, match="node 1 has no TPU devices"):
-        cpu_pinning.engine_target()
+        cpu_pinning.engine_target(
+            cpu_pinning.CpuPinningOptions(mode="slice", reserve=4, engine="reserved:1")
+        )
+
+    # When allowed CPUs do not overlap any TPU node, raise a clear error.
+    monkeypatch.setattr(cpu_pinning, "allowed_cpus", lambda: {200, 201})
+    with pytest.raises(cpu_pinning.SlicePinError, match="overlaps the allowed CPUs"):
+        cpu_pinning.engine_target(
+            cpu_pinning.CpuPinningOptions(mode="slice", reserve=4, engine="reserved")
+        )
 
 
-def test_pin_exact_and_engine_core_patch(monkeypatch):
+def test_pin_exact_and_pin_engine_core(monkeypatch):
     masks = {101: {0, 1, 2, 3}, 102: {0, 1, 2, 3}}
     orig_listdir = os.listdir
     monkeypatch.setattr(
@@ -647,88 +653,151 @@ def test_pin_exact_and_engine_core_patch(monkeypatch):
     with pytest.raises(cpu_pinning.SlicePinError, match="read back a mask"):
         cpu_pinning.pin_exact({2, 3}, passes=1)
 
-    # EngineCore patch pins once after the real EngineCore.__init__.
+    # pin_engine_core pins once after worker warmup.
     masks = {101: {0, 1, 2, 3}, 102: {0, 1, 2, 3}}
     monkeypatch.setattr(
         cpu_pinning.os,
         "sched_setaffinity",
         lambda tid, cpus: masks.__setitem__(tid, set(cpus)),
     )
-    monkeypatch.setattr(cpu_pinning, "engine_target", lambda: {2, 3})
+    monkeypatch.setattr(cpu_pinning, "engine_target", lambda _opts: {2, 3})
     monkeypatch.setattr(cpu_pinning, "_ENGINE_DONE", {})
 
-    order: list[str] = []
-
-    from vllm.v1.engine.core import EngineCore
-
-    def _stub_init(self, x):
-        order.append(f"init:{x}")
-
-    monkeypatch.setattr(EngineCore, "__init__", _stub_init)
-    monkeypatch.delattr(EngineCore, cpu_pinning._ENGINE_PATCH_FLAG, raising=False)
-    try:
-        cpu_pinning.patch_engine_core_cpu_pin()
-        EngineCore(7)  # type: ignore[call-arg]
-    finally:
-        if hasattr(EngineCore, cpu_pinning._ENGINE_PATCH_FLAG):
-            delattr(EngineCore, cpu_pinning._ENGINE_PATCH_FLAG)
-    assert order == ["init:7"]
+    cfg = _config(**{cpu_pinning.KEY: {"mode": "slice", "engine": "reserved"}})
+    cpu_pinning.pin_engine_core(cfg)
     assert masks == {101: {2, 3}, 102: {2, 3}}
     assert "engine_core" in cpu_pinning._ENGINE_DONE
 
 
-def test_validate_config_rejects_uni_executor_and_bad_env(monkeypatch):
-    def _cfg(backend="mp"):
-        return SimpleNamespace(
-            additional_config={},
-            parallel_config=SimpleNamespace(distributed_executor_backend=backend),
-        )
+def test_tpu_multiproc_executor_pins_engine_core_after_warmup(monkeypatch):
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
+    from vllm_torchtpu.executors.tpu_multiproc_executor import TpuMultiprocExecutor
+
+    events: list[object] = []
+    monkeypatch.setattr(
+        MultiprocExecutor,
+        "compile_or_warm_up_model",
+        lambda _self: (events.append("super_warmup"), "times")[1],
+    )
+    monkeypatch.setattr(
+        cpu_pinning,
+        "pin_engine_core",
+        lambda cfg: events.append(("pin", cfg.additional_config)),
+    )
+    executor = TpuMultiprocExecutor.__new__(TpuMultiprocExecutor)
+    executor.vllm_config = _config(**{cpu_pinning.KEY: {"mode": "core"}})
+    assert executor.compile_or_warm_up_model() == "times"
+    assert events == ["super_warmup", ("pin", {cpu_pinning.KEY: {"mode": "core"}})]
+
+
+def test_validate_config_rejects_uni_executor_and_bad_options(monkeypatch):
+    _node0(monkeypatch, cores=6)
+    peers = [(0, f"0000:0{i}:00.0") for i in range(4)]
     monkeypatch.setattr(cpu_pinning, "_INITIAL_CPUS", None)
+    monkeypatch.setattr(cpu_pinning, "_ENGINE_DONE", {})
     monkeypatch.setattr(
         cpu_pinning, "allowed_cpus", lambda: set(range(6)) | set(range(112, 118))
     )
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
-    monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
-    monkeypatch.delenv("VLLM_TPU_CPU_PIN_RESERVE", raising=False)
-    cpu_pinning.validate_config(_cfg("mp"))
-    with pytest.raises(cpu_pinning.SlicePinError, match="uni"):
-        cpu_pinning.validate_config(_cfg("uni"))
-
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "off")
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slic")
-    with pytest.raises(ValueError, match="VLLM_TPU_CPU_PIN"):
-        cpu_pinning.validate_config(_cfg("mp"))
-
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "-1")
-    with pytest.raises(ValueError, match="VLLM_TPU_CPU_PIN_RESERVE"):
-        cpu_pinning.validate_config(_cfg("mp"))
-
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "2")
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", "0-")
-    with pytest.raises(ValueError, match="VLLM_TPU_CPU_PIN_SKIP_CPUS"):
-        cpu_pinning.validate_config(_cfg("mp"))
-
-    # Slice mode validates per-node physical core counts at startup.
-    _node0(monkeypatch, cores=6)
-    peers = [(0, f"0000:0{i}:00.0") for i in range(4)]
     monkeypatch.setattr(cpu_pinning, "all_chip_devices", lambda: peers)
     monkeypatch.setattr(cpu_pinning, "node_peers", lambda _node: peers)
-    monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "2")
-    cpu_pinning.validate_config(_cfg("mp"))
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "4")
+
+    def _cfg(pin_cfg, backend="mp"):
+        return SimpleNamespace(
+            additional_config={cpu_pinning.KEY: pin_cfg},
+            parallel_config=SimpleNamespace(distributed_executor_backend=backend),
+        )
+
+    cpu_pinning.validate_config(
+        _cfg({"mode": "slice", "reserve": 2, "engine": "reserved"}, "mp")
+    )
+    with pytest.raises(cpu_pinning.SlicePinError, match="uni"):
+        cpu_pinning.validate_config(
+            _cfg({"mode": "slice", "reserve": 2, "engine": "reserved"}, "uni")
+        )
+
+    # validate_config calls engine_target(): rejects bad node and empty reserve.
+    with pytest.raises(cpu_pinning.SlicePinError, match="node 1 has no TPU devices"):
+        cpu_pinning.validate_config(
+            _cfg({"mode": "slice", "reserve": 2, "engine": "reserved:1"}, "mp")
+        )
+    with pytest.raises(cpu_pinning.SlicePinError, match="no reserved cores"):
+        cpu_pinning.validate_config(
+            _cfg(
+                {
+                    "mode": "slice",
+                    "reserve": 0,
+                    "engine": "reserved",
+                    "skip_cpus": "4-5",
+                },
+                "mp",
+            )
+        )
+
+    with pytest.raises(ValueError, match="mode"):
+        cpu_pinning.validate_config(_cfg({"mode": "slic"}, "mp"))
+
+    with pytest.raises(ValueError, match="reserve"):
+        cpu_pinning.validate_config(_cfg({"mode": "slice", "reserve": -1}, "mp"))
+
+    with pytest.raises(ValueError, match="skip_cpus"):
+        cpu_pinning.validate_config(
+            _cfg({"mode": "slice", "reserve": 2, "skip_cpus": "0-"}, "mp")
+        )
+
+    # Slice mode validates per-node physical core counts at startup.
     with pytest.raises(cpu_pinning.SlicePinError, match="too few physical cores"):
-        cpu_pinning.validate_config(_cfg("mp"))
+        cpu_pinning.validate_config(_cfg({"mode": "slice", "reserve": 4}, "mp"))
+
+
+def test_validate_config_returns_early_after_pin_engine_process(monkeypatch):
+    _node0(monkeypatch, cores=6)
+    peers = [(0, f"0000:0{i}:00.0") for i in range(4)]
+    monkeypatch.setattr(cpu_pinning, "_INITIAL_CPUS", None)
+    monkeypatch.setattr(cpu_pinning, "_ENGINE_DONE", {})
+    monkeypatch.setattr(cpu_pinning, "all_chip_devices", lambda: peers)
+    monkeypatch.setattr(cpu_pinning, "node_peers", lambda _node: peers)
+
+    masks = {101: set(range(6)) | set(range(112, 118))}
+    orig_listdir = os.listdir
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "listdir",
+        lambda p: ["101"] if p == "/proc/self/task" else orig_listdir(p),
+    )
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "sched_getaffinity",
+        lambda tid: set(masks[101]) if tid in (0, 101) else set(),
+    )
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "sched_setaffinity",
+        lambda tid, cpus: masks.__setitem__(tid, set(cpus)),
+    )
+
+    cpu_pinning.pin_engine_process("engine_core", {4, 5, 116, 117})
+    assert "engine_core" in cpu_pinning._ENGINE_DONE
+
+    # Simulate EngineCoreProc._perform_handshakes re-running VllmConfig.__post_init__
+    # with narrowed affinity and backend="uni": must return early without raising.
+    monkeypatch.setattr(cpu_pinning, "allowed_cpus", lambda: {4, 5, 116, 117})
+    cfg = SimpleNamespace(
+        additional_config={
+            cpu_pinning.KEY: {"mode": "slice", "reserve": 2, "engine": "reserved"}
+        },
+        parallel_config=SimpleNamespace(distributed_executor_backend="uni"),
+    )
+    cpu_pinning.validate_config(cfg)
 
 
 def test_validate_config_skips_disjoint_node_in_restricted_cpuset(monkeypatch):
-    cfg = SimpleNamespace(
-        additional_config={},
-        parallel_config=SimpleNamespace(distributed_executor_backend="mp"),
-    )
+    def _cfg(pin_cfg):
+        return SimpleNamespace(
+            additional_config={cpu_pinning.KEY: pin_cfg},
+            parallel_config=SimpleNamespace(distributed_executor_backend="mp"),
+        )
+
     sysfs = {
         "/sys/devices/system/node/node0/cpulist": "0-5,112-117",
         "/sys/devices/system/node/node1/cpulist": "56-61,168-173",
@@ -744,6 +813,7 @@ def test_validate_config_skips_disjoint_node_in_restricted_cpuset(monkeypatch):
     node1_peers = [(1, f"0000:8{i}:00.0") for i in range(4)]
 
     monkeypatch.setattr(cpu_pinning, "_INITIAL_CPUS", None)
+    monkeypatch.setattr(cpu_pinning, "_ENGINE_DONE", {})
     monkeypatch.setattr(cpu_pinning, "_read", lambda p: sysfs[p])
     monkeypatch.setattr(cpu_pinning, "allowed_cpus", lambda: set(node0_cpus))
     monkeypatch.setattr(
@@ -754,31 +824,31 @@ def test_validate_config_skips_disjoint_node_in_restricted_cpuset(monkeypatch):
         "node_peers",
         lambda node: node0_peers if node == 0 else node1_peers,
     )
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "2")
-    monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
 
-    monkeypatch.delenv("VLLM_TPU_CPU_PIN_ENGINE", raising=False)
-    cpu_pinning.validate_config(cfg)
+    cpu_pinning.validate_config(_cfg({"mode": "slice", "reserve": 2}))
 
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "3")
     with pytest.raises(cpu_pinning.SlicePinError, match="node 0"):
-        cpu_pinning.validate_config(cfg)
+        cpu_pinning.validate_config(_cfg({"mode": "slice", "reserve": 3}))
 
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "2")
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
-    cpu_pinning.validate_config(cfg)
-    assert cpu_pinning.engine_target() == {4, 5, 116, 117}
+    reserved_opts = cpu_pinning.CpuPinningOptions(
+        mode="slice", reserve=2, engine="reserved"
+    )
+    cpu_pinning.validate_config(
+        _cfg({"mode": "slice", "reserve": 2, "engine": "reserved"})
+    )
+    assert cpu_pinning.engine_target(reserved_opts) == {4, 5, 116, 117}
 
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved:0")
-    cpu_pinning.validate_config(cfg)
+    cpu_pinning.validate_config(
+        _cfg({"mode": "slice", "reserve": 2, "engine": "reserved:0"})
+    )
 
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved:1")
     with pytest.raises(cpu_pinning.SlicePinError, match="node 1 has 0 physical cores"):
-        cpu_pinning.validate_config(cfg)
+        cpu_pinning.validate_config(
+            _cfg({"mode": "slice", "reserve": 2, "engine": "reserved:1"})
+        )
 
 
-def test_apply_slice_multi_device_and_core_count_check(monkeypatch):
+def test_apply_slice_multi_device_skip_fallback_and_core_count_check(monkeypatch):
     _node0(monkeypatch, cores=10)
     peers = [(0, f"0000:0{i}:00.0") for i in range(4)]
     monkeypatch.setattr(cpu_pinning, "_INITIAL_CPUS", None)
@@ -792,31 +862,55 @@ def test_apply_slice_multi_device_and_core_count_check(monkeypatch):
     monkeypatch.setattr(
         cpu_pinning, "pin_all_threads", lambda cpus: (pinned.append(set(cpus)), 1)[1]
     )
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "2")
-    monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_MIGRATE", "0")
-    monkeypatch.setenv("VLLM_TPU_CPU_PROBE_S", "0")
-    monkeypatch.setenv("VLLM_TPU_CPU_IRQ_DUMP_S", "0")
 
-    cpu_pinning.apply(rank=0, local_rank=0, mode="slice")
+    cpu_pinning.apply(
+        rank=0,
+        local_rank=0,
+        options=cpu_pinning.CpuPinningOptions(mode="slice", reserve=2),
+    )
     # 10 cores - 2 reserve = 8 cores / 4 slots = 2 cores/slot; owns slots 0, 1.
     assert pinned == [{0, 1, 2, 3, 112, 113, 114, 115}]
 
-    # Malformed VLLM_TPU_CPU_PIN_SKIP_CPUS raises instead of logging skipped.
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", "cpu0")
-    with pytest.raises(ValueError, match="VLLM_TPU_CPU_PIN_SKIP_CPUS"):
-        cpu_pinning.apply(rank=0, local_rank=0, mode="slice")
+    # Valid non-empty skip_cpus shifts slots past core 0 while keeping size.
+    pinned.clear()
+    cpu_pinning.apply(
+        rank=0,
+        local_rank=0,
+        options=cpu_pinning.CpuPinningOptions(mode="slice", reserve=2, skip_cpus="0"),
+    )
+    assert pinned == [{1, 2, 3, 4, 113, 114, 115, 116}]
 
-    # Too few physical cores raises SlicePinError even without SKIP_CPUS.
-    monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "8")
+    # local_rank % slots fallback when my_chip_devices() is not in node_peers().
+    pinned.clear()
+    monkeypatch.setattr(cpu_pinning, "my_chip_devices", lambda: [(0, "0000:99:00.0")])
+    cpu_pinning.apply(
+        rank=5,
+        local_rank=5,
+        options=cpu_pinning.CpuPinningOptions(mode="slice", reserve=2),
+    )
+    # 5 % 4 == 1 -> slot 1 -> cores 2, 3.
+    assert pinned == [{2, 3, 114, 115}]
+
+    # Malformed skip_cpus raises ValueError instead of logging skipped.
+    with pytest.raises(ValueError, match="skip_cpus"):
+        cpu_pinning.apply(
+            rank=0,
+            local_rank=0,
+            options=cpu_pinning.CpuPinningOptions(
+                mode="slice", reserve=2, skip_cpus="cpu0"
+            ),
+        )
+
+    # Too few physical cores raises SlicePinError even without skip_cpus.
     with pytest.raises(cpu_pinning.SlicePinError, match="too few physical cores"):
-        cpu_pinning.apply(rank=0, local_rank=0, mode="slice")
+        cpu_pinning.apply(
+            rank=0,
+            local_rank=0,
+            options=cpu_pinning.CpuPinningOptions(mode="slice", reserve=8),
+        )
 
 
-def test_apply_core_pins_step_thread_ancestors_and_skips_short_cpuset(
-    monkeypatch, capture_pin_logs
-):
+def test_apply_core_pins_step_thread_and_gates_migration(monkeypatch, capture_pin_logs):
     _node0(monkeypatch, cores=6)
     peers = [(0, f"0000:0{i}:00.0") for i in range(4)]
     monkeypatch.setattr(cpu_pinning, "_INITIAL_CPUS", None)
@@ -824,14 +918,11 @@ def test_apply_core_pins_step_thread_ancestors_and_skips_short_cpuset(
     monkeypatch.setattr(cpu_pinning, "node_peers", lambda node: peers)
     monkeypatch.setattr(cpu_pinning, "all_chip_devices", lambda: peers)
     monkeypatch.setattr(cpu_pinning, "allowed_cpus", lambda: set(range(200)))
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_MIGRATE", "0")
-    monkeypatch.setenv("VLLM_TPU_CPU_PROBE_S", "0")
-    monkeypatch.setenv("VLLM_TPU_CPU_IRQ_DUMP_S", "0")
 
     pinned_other: list[set[int]] = []
     step_masks: list[tuple[int, set[int]]] = []
-    ancestor_pins: list[tuple[int, set[int]]] = []
     started_threads: list[tuple[str, tuple]] = []
+    migrated: list[int] = []
 
     monkeypatch.setattr(
         cpu_pinning,
@@ -843,11 +934,10 @@ def test_apply_core_pins_step_thread_ancestors_and_skips_short_cpuset(
         "sched_setaffinity",
         lambda tid, cpus: step_masks.append((tid, set(cpus))),
     )
-    monkeypatch.setattr(cpu_pinning, "_vllm_ancestors", lambda: [42])
     monkeypatch.setattr(
         cpu_pinning,
-        "_pin_process",
-        lambda pid, cpus: (ancestor_pins.append((pid, set(cpus))), 2)[1],
+        "migrate_to_node",
+        lambda node: (migrated.append(node), "ok")[1],
     )
 
     class _FakeThread:
@@ -860,51 +950,75 @@ def test_apply_core_pins_step_thread_ancestors_and_skips_short_cpuset(
     monkeypatch.setattr(cpu_pinning.threading, "Thread", _FakeThread)
     monkeypatch.setattr(cpu_pinning.glob, "glob", lambda _p: [])
 
-    cpu_pinning.apply(rank=0, local_rank=0, mode="core")
+    cpu_pinning.apply(
+        rank=0,
+        local_rank=0,
+        options=cpu_pinning.CpuPinningOptions(mode="core", migrate=True),
+    )
     # step_cores(0, 4) skips core 0 -> cores 1..4 -> slot 0 is (1, 113) -> cpu 1.
     assert step_masks == [(0, {1})]
     assert pinned_other == [{0, 5, 112, 117}]
-    assert ancestor_pins and ancestor_pins[0][0] == 42
-    assert not (ancestor_pins[0][1] & {1, 2, 3, 4, 113, 114, 115, 116})
     assert started_threads and started_threads[0][0] == "cpu-repin"
+    assert migrated == [0]
 
-    # Fewer usable physical cores than peers warns and skips instead of IndexError.
+    # Core mode engine_target excludes all step cores from allowed CPUs.
+    engine_cpus = cpu_pinning.engine_target(cpu_pinning.CpuPinningOptions(mode="core"))
+    assert engine_cpus is not None
+    assert not (engine_cpus & {1, 2, 3, 4, 113, 114, 115, 116})
+
+    # len(cores) == slots leaves `others` empty: warn, skip, and do NOT migrate.
+    _node0(monkeypatch, cores=4)
+    step_masks.clear()
+    migrated.clear()
+    capture_pin_logs.clear()
+    cpu_pinning.apply(
+        rank=0,
+        local_rank=0,
+        options=cpu_pinning.CpuPinningOptions(mode="core", migrate=True),
+    )
+    assert step_masks == []
+    assert migrated == []
+    assert any("no remaining CPUs" in r.getMessage() for r in capture_pin_logs)
+
+    # Fewer usable physical cores than peers warns, skips, and does NOT migrate.
     _node0(monkeypatch, cores=3)
     monkeypatch.setattr(cpu_pinning, "my_chip_devices", lambda: [peers[3]])
     step_masks.clear()
-    cpu_pinning.apply(rank=3, local_rank=3, mode="core")
+    migrated.clear()
+    capture_pin_logs.clear()
+    cpu_pinning.apply(
+        rank=3,
+        local_rank=3,
+        options=cpu_pinning.CpuPinningOptions(mode="core", migrate=True),
+    )
     assert step_masks == []
+    assert migrated == []
     assert any("CPU pin core skipped" in r.getMessage() for r in capture_pin_logs)
 
 
-def test_vllm_ancestors_matches_uppercase_engine_core(monkeypatch):
-    monkeypatch.setattr(cpu_pinning.os, "getppid", lambda: 200)
-    cmdlines = {
-        "/proc/200/cmdline": "VLLM::EngineCore\x00",
-        "/proc/100/cmdline": "/usr/bin/python3\x00-m\x00vllm\x00",
-    }
-    parents = {200: 100, 100: 1}
-    monkeypatch.setattr(cpu_pinning, "_read", lambda p: cmdlines[p])
-    monkeypatch.setattr(cpu_pinning, "_parent_pid", lambda pid: parents[pid])
-    assert cpu_pinning._vllm_ancestors() == [200, 100]
-
-
-def test_repin_new_threads_moves_self_off_step_core(monkeypatch):
+def test_repin_new_threads_moves_self_and_newly_spawned_threads(monkeypatch):
     calls: list[tuple[int, set[int]]] = []
     monkeypatch.setattr(
         cpu_pinning.os,
         "sched_setaffinity",
         lambda tid, cpus: calls.append((tid, set(cpus))),
     )
-    monkeypatch.setattr(cpu_pinning.os, "listdir", lambda _p: ["10"])
+    monkeypatch.setattr(cpu_pinning.os, "sched_getaffinity", lambda _tid: {1})
+    polls = iter([["1", "10"], ["1", "10", "20"]])
+    monkeypatch.setattr(cpu_pinning.os, "listdir", lambda _p: next(polls))
 
-    def _stop(_period):
-        raise StopIteration
+    sleeps = 0
 
-    monkeypatch.setattr(cpu_pinning.time, "sleep", _stop)
+    def _sleep(_period):
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps >= 2:
+            raise StopIteration
+
+    monkeypatch.setattr(cpu_pinning.time, "sleep", _sleep)
     with pytest.raises(StopIteration):
         cpu_pinning._repin_new_threads(main_tid=1, others={4, 5}, period=1.0)
-    assert calls == [(0, {4, 5})]
+    assert calls == [(0, {4, 5}), (20, {4, 5})]
 
 
 def test_host_chip_devices_excludes_sriov_pf_and_mgmt_vfs(monkeypatch, tmp_path):
@@ -985,12 +1099,9 @@ def test_group_devices_excludes_sriov_pf_and_mgmt_vfs(monkeypatch, tmp_path):
 
 
 def test_migrate_to_node_branches(monkeypatch):
-    import platform
+    from vllm.utils import numa_utils
 
-    monkeypatch.setattr(platform, "machine", lambda: "aarch64")
-    assert cpu_pinning.migrate_to_node(0) == "skipped (not x86_64)"
-
-    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    # Single-node host skips without calling libnuma.
     monkeypatch.setattr(
         cpu_pinning.glob,
         "glob",
@@ -998,22 +1109,71 @@ def test_migrate_to_node_branches(monkeypatch):
     )
     assert cpu_pinning.migrate_to_node(0) == "skipped (one node)"
 
+    # Multi-node host: missing libnuma.
+    monkeypatch.setattr(
+        cpu_pinning.glob,
+        "glob",
+        lambda _p: [
+            "/sys/devices/system/node/node0",
+            "/sys/devices/system/node/node1",
+        ],
+    )
+    monkeypatch.setattr(numa_utils, "get_libnuma", lambda: None)
+    assert cpu_pinning.migrate_to_node(0) == "skipped (no libnuma)"
+
+    # Multi-node host: libnuma reports unavailable.
+    monkeypatch.setattr(
+        numa_utils,
+        "get_libnuma",
+        lambda: SimpleNamespace(numa_available=lambda: -1),
+    )
+    assert cpu_pinning.migrate_to_node(0) == "skipped (numa unavailable)"
+
+    # Multi-node host: calls numa_migrate_pages + numa_set_preferred and frees masks.
+    masks: dict[int, set[int]] = {}
+    freed: list[int] = []
+    calls: list[tuple] = []
+
+    class _FakeLibnuma:
+        def __init__(self):
+            self._next_id = 1
+
+        def numa_available(self):
+            return 0
+
+        def numa_allocate_nodemask(self):
+            mid = self._next_id
+            self._next_id += 1
+            masks[mid] = set()
+            return mid
+
+        def numa_bitmask_setbit(self, mask, node):
+            masks[mask].add(node)
+            return mask
+
+        def numa_bitmask_free(self, mask):
+            freed.append(mask)
+
+        def numa_migrate_pages(self, pid, from_mask, to_mask):
+            calls.append(("migrate", pid, set(masks[from_mask]), set(masks[to_mask])))
+            return 0
+
+        def numa_set_preferred(self, node):
+            calls.append(("preferred", node))
+
+    monkeypatch.setattr(numa_utils, "get_libnuma", _FakeLibnuma)
+    status = cpu_pinning.migrate_to_node(0)
+    assert status.startswith("numa_migrate_pages=0 took ")
+    assert calls == [("migrate", 0, {1}, {0}), ("preferred", 0)]
+    assert freed == [1, 2]
+
 
 def test_patch_api_server_cpu_pin_lifespan(monkeypatch):
-    import asyncio
-    import contextlib
-    from types import ModuleType
-
     pinned: list[tuple[str, set[int]]] = []
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
-    monkeypatch.setattr(cpu_pinning, "engine_target", lambda: {2, 3})
-    monkeypatch.setattr(cpu_pinning.os, "sched_getaffinity", lambda _tid: {0, 1, 2, 3})
-    monkeypatch.setattr(
-        cpu_pinning,
-        "pin_engine_process",
-        lambda role, cpus: pinned.append((role, set(cpus))),
-    )
+    slice_cfg = _config(**{cpu_pinning.KEY: {"mode": "slice", "engine": "reserved"}})
+
+    # Disabled config is a no-op.
+    assert cpu_pinning.patch_api_server_cpu_pin(_config()) is None
 
     # Without any API-server launcher module loaded, return False before
     # touching engine_target() or os.sched_getaffinity(0) (e.g. worker_init).
@@ -1026,42 +1186,26 @@ def test_patch_api_server_cpu_pin_lifespan(monkeypatch):
     monkeypatch.setattr(
         cpu_pinning,
         "engine_target",
-        lambda: (_ for _ in ()).throw(AssertionError("should not be called")),
+        lambda _opts: (_ for _ in ()).throw(AssertionError("should not be called")),
     )
-    assert cpu_pinning.patch_api_server_cpu_pin() is False
+    assert cpu_pinning.patch_api_server_cpu_pin(slice_cfg) is False
 
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "off")
-    assert cpu_pinning.patch_api_server_cpu_pin() is None
+    # Against the real pinned launchers, lifespan startup pins the API server.
+    monkeypatch.setattr(cpu_pinning, "engine_target", lambda _opts: {2, 3})
+    monkeypatch.setattr(cpu_pinning.os, "sched_getaffinity", lambda _tid: {0, 1, 2, 3})
+    monkeypatch.setattr(
+        cpu_pinning,
+        "pin_engine_process",
+        lambda role, cpus: pinned.append((role, set(cpus))),
+    )
 
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
-    monkeypatch.setattr(cpu_pinning, "engine_target", lambda: {2, 3})
-
-    entered: list[str] = []
-
-    @contextlib.asynccontextmanager
-    async def _inner_lifespan(_app):
-        entered.append("inner")
-        yield {"ok": True}
-
-    def _fake_build_app(*_a, **_kw):
-        return SimpleNamespace(router=SimpleNamespace(lifespan_context=_inner_lifespan))
-
-    fake_mod = ModuleType("vllm.entrypoints.openai.api_server")
-    fake_mod.build_app = _fake_build_app  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "vllm.entrypoints.openai.api_server", fake_mod)
-    for other in (
-        "vllm.entrypoints.launchers.api_server.entry",
-        "vllm.entrypoints.launchers.app",
-    ):
-        monkeypatch.delitem(sys.modules, other, raising=False)
-
-    assert cpu_pinning.patch_api_server_cpu_pin() is None
-    app = fake_mod.build_app()
-
-    async def _run():
-        async with app.router.lifespan_context(app) as state:
-            assert state == {"ok": True}
-
-    asyncio.run(_run())
+    with pinned_launcher_modules():
+        engine = stub_engine(
+            **{cpu_pinning.KEY: {"mode": "slice", "engine": "reserved"}}
+        )
+        assert cpu_pinning.patch_api_server_cpu_pin(engine.vllm_config) is None
+        entry = importlib.import_module("vllm.entrypoints.launchers.api_server.entry")
+        run_launcher(
+            entry, lambda args: entry.build_and_serve(engine, "stub", None, args)
+        )
     assert pinned == [("api_server", {2, 3})]
-    assert entered == ["inner"]

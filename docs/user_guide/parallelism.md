@@ -180,19 +180,21 @@ Sizing:
 
 ## 6. Worker CPU Pinning After Warmup
 
-A tpu7x host has two NUMA nodes, each with half of the chips. CPU pinning is off by default and can be enabled via `--additional-config '{"tpu_cpu_pinning": true}'` (numa mode) or `VLLM_TPU_CPU_PIN` (`off`, `numa`, `slice`, `core`). Some model directories turn `tpu_cpu_pinning` on by default for their architectures; for those, `{"tpu_cpu_pinning": false}` turns it off. Non-bool `tpu_cpu_pinning` or invalid `VLLM_TPU_CPU_*` values fail at startup.
+A tpu7x host has two NUMA nodes, each with half of the chips. CPU pinning is off by default and configured under `--additional-config '{"tpu_cpu_pinning": ...}'`:
+
+- `true` / `false`: shorthand for `{"mode": "numa"}` and `{"mode": "off"}`. Some model directories turn `tpu_cpu_pinning` on by default for their architectures; for those, `{"tpu_cpu_pinning": false}` turns it off.
+- Object form: `{"mode": "off"|"numa"|"slice"|"core", "reserve": 2, "engine": "off"|"reserved"|"reserved:<node>", "migrate": false, "skip_cpus": ""}`. Unknown keys, wrong types, or invalid values fail at startup.
 
 Modes:
 
 - `numa`: limits every thread of each worker to the CPUs of its chip's NUMA node within the process's allowed CPU set (`taskset`, `numactl`, or cgroup cpuset is never widened).
-- `slice`: partitions the node's usable physical cores (with their SMT siblings) into disjoint per-worker slices, leaving the last `VLLM_TPU_CPU_PIN_RESERVE` cores (default `2`) free for the engine core, API server, and kernel. `VLLM_TPU_CPU_PIN_SKIP_CPUS` (e.g. `"0"` or `"0-23"`) omits physical cores containing any listed CPU while keeping slice sizes unchanged.
-- `core`: isolates each worker's step thread on one physical core (first CPU only, SMT sibling idle), pins other worker threads to the node's remaining CPUs (with a background watcher for newly spawned threads), and on local rank 0 keeps ancestor engine/API-server processes off all step cores.
+- `slice`: partitions each node's usable physical cores (with their SMT siblings) into disjoint per-worker slices, leaving the last `reserve` cores (default `2`) free for EngineCore, the API server, and the kernel. `skip_cpus` (e.g. `"0"` or `"0-23"`) omits physical cores containing any listed CPU after cores-per-slot is fixed, shifting slices past those cores while keeping slice sizes unchanged. On multi-tenant sub-host slices sharing host CPUs without cpuset partitioning, slots are indexed across all host TPU PCI functions on the node so co-located slices choose disjoint slices.
+- `core`: isolates each worker's step thread on one physical core (first CPU only, SMT sibling idle), pins other worker threads to the node's remaining CPUs (with a background watcher for newly spawned threads), and keeps EngineCore and API-server processes off all workers' step cores.
 
-Additional controls:
+Additional options:
 
-- `VLLM_TPU_CPU_PIN_ENGINE` (`off`, `reserved`, `reserved:<node>`): requires `VLLM_TPU_CPU_PIN=slice` and a multiprocess executor (unsupported with `uni`); pins EngineCore and API-server processes to the cores left free by worker slices.
-- `VLLM_TPU_CPU_PIN_MIGRATE=1`: moves each pinned worker's private pages to its chip's NUMA node (`migrate_pages`) and prefers that node for the step thread's new allocations (off by default, so memory placement does not change unless set).
-- `VLLM_TPU_CPU_PROBE_S=N` and `VLLM_TPU_CPU_IRQ_DUMP_S=N`: read-only diagnostics logging per-worker thread placement and rank-0 `/proc/interrupts` + `/proc/softirqs` snapshots every `N` seconds (`0` = off).
+- `engine` (`"off"`, `"reserved"`, `"reserved:<node>"`): requires `mode: "slice"` and a multiprocess executor (unsupported with `uni`); pins EngineCore (after worker warmup) and API-server processes (at lifespan startup) to the cores left free by worker slices.
+- `migrate` (`bool`, default `false`): moves each pinned worker's private pages to its chip's NUMA node via `libnuma` (`numa_migrate_pages`) and sets `numa_set_preferred` for the step thread's new allocations.
 
 With pinning on, each worker changes thread affinity after warmup so warmup compiles still use every CPU of the host, and logs one line:
 

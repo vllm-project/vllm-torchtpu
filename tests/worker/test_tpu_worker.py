@@ -1728,28 +1728,21 @@ def test_failed_pipeline_chunk_profile_is_left_out_of_the_routing_counts(
 
 
 @pytest.mark.parametrize(
-    "pin_env, additional_config, numa_bind, probe_s, expected_mode",
+    "pin_config, numa_bind, expected_mode",
     [
-        ("slice", {}, True, "0", None),
-        ("slice", {}, True, "5", "off"),
-        ("slice", {}, False, "0", "slice"),
-        ("core", {}, False, "0", "core"),
-        ("off", {"pin_cpu_to_tpu_numa": True}, False, "0", "numa"),
-        ("off", {}, False, "5", "off"),
+        ({"mode": "slice"}, True, None),
+        ({"mode": "slice"}, False, "slice"),
+        ({"mode": "core"}, False, "core"),
+        (True, False, "numa"),
+        (False, False, None),
+        ({"mode": "off"}, False, None),
     ],
 )
-def test_warmup_cpu_pinning_branches(
-    monkeypatch, pin_env, additional_config, numa_bind, probe_s, expected_mode
-):
+def test_warmup_cpu_pinning_branches(pin_config, numa_bind, expected_mode):
     from vllm_torchtpu.worker import cpu_pinning
 
-    if additional_config:
-        additional_config = {cpu_pinning.KEY: True}
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN", pin_env)
-    monkeypatch.setenv("VLLM_TPU_CPU_PROBE_S", probe_s)
-    monkeypatch.setenv("VLLM_TPU_CPU_IRQ_DUMP_S", "0")
     worker = _warmup_worker(
-        additional_config=additional_config,
+        additional_config={cpu_pinning.KEY: pin_config},
         parallel_config=SimpleNamespace(numa_bind=numa_bind),
         rank=2,
         local_rank=1,
@@ -1761,7 +1754,7 @@ def test_warmup_cpu_pinning_branches(
         patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
         patch(
             "vllm_torchtpu.worker.cpu_pinning.apply",
-            side_effect=lambda r, lr, mode: applied.append((r, lr, mode)),
+            side_effect=lambda r, lr, options: applied.append((r, lr, options.mode)),
         ),
     ):
         TPUWorker.compile_or_warm_up_model(worker)
@@ -1829,17 +1822,13 @@ _original_engine_run = EngineCoreProc.run_engine_core
 _PARENT_MARKER = "parent_process_only"
 
 
-def _check_engine_patches(stage: str = "engine_core"):
+def _check_engine_patches():
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.engine import core
 
     assert _PARENT_MARKER not in patch_registry._applied
-    expected = {
-        p.target
-        for p in patch_registry.PATCHES
-        if "engine_core" in p.stages and stage in p.stages
-    }
+    expected = {p.target for p in patch_registry.PATCHES if "engine_core" in p.stages}
     assert expected <= patch_registry._applied
     assert (
         core.resolve_kv_cache_block_sizes is kv_cache_utils.resolve_kv_cache_block_sizes
@@ -1872,7 +1861,7 @@ def _worker_entry(connection):
     )
 
     def before_worker_base(self, **kwargs):
-        _check_engine_patches(stage="worker_init")
+        _check_engine_patches()
         assert (
             "vllm_torchtpu:_patch_vllm_disable_compile_ranges"
             in patch_registry._applied
