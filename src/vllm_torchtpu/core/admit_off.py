@@ -241,10 +241,9 @@ def admit_one(sched: Any, request: Any, request_queue: Any = None) -> bool:
     num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
     assert num_computed_tokens <= request.num_tokens
 
-    spec_step_blocks = sched._spec_decode_step_blocks
-    if callable(spec_step_blocks):
-        spec_step_blocks = spec_step_blocks()
-    reserved_blocks = sched._inflight_prefill_reserved_blocks() + spec_step_blocks
+    reserved_blocks = (
+        sched._inflight_prefill_reserved_blocks() + sched._spec_decode_step_blocks
+    )
     new_blocks = kvm.allocate_slots(
         request,
         0,
@@ -339,16 +338,12 @@ def step_window() -> None:
         _state["window_n"] += 1
         stats["admitted"] += 1
         if stats["admitted"] == 1 or stats["admitted"] % LOG_EVERY == 0:
+            mean_ms = stats["admit_ns"] / stats["admitted"] / 1e6
             logger.info(
                 "ADMIT_OFF admitted=%d pulled=%d backout=%d ineligible=%d "
                 "held=%d reissued=%d admit_ms_mean=%.3f",
-                stats["admitted"],
-                stats["pulled"],
-                stats["backout"],
-                stats["ineligible"],
-                stats["held"],
-                stats["reissued"],
-                stats["admit_ns"] / stats["admitted"] / 1e6,
+                stats["admitted"], stats["pulled"], stats["backout"],
+                stats["ineligible"], stats["held"], stats["reissued"], mean_ms,
             )
     finally:
         _state["busy"] = False
@@ -420,15 +415,11 @@ def engage_reason(engine: Any) -> str | None:
     from vllm.v1.core.sched.scheduler import Scheduler
 
     if not spin_wait.is_multiproc_engine(engine):
-        return f"executor {type(engine.model_executor).__name__} is not MultiprocExecutor"
+        return f"executor {type(engine.model_executor).__name__} != MultiprocExecutor"
     sched: Any = getattr(engine, "scheduler", None)
     if sched is None or not isinstance(sched, Scheduler):
         return "scheduler is not vLLM's Scheduler"
-    for name in (
-        "schedule",
-        "finish_requests",
-        "_get_local_prefix_cache_hit",
-    ):
+    for name in ("schedule", "finish_requests", "_get_local_prefix_cache_hit"):
         if getattr(type(sched), name) is not getattr(Scheduler, name):
             return f"{type(sched).__name__} overrides Scheduler.{name}"
     transfer = sched.vllm_config.kv_transfer_config
@@ -458,8 +449,10 @@ def _install_scheduler_hooks() -> None:
 
     if getattr(Scheduler.finish_requests, _PATCH_FLAG, False):
         return
-    Scheduler.schedule = make_schedule(Scheduler.schedule)  # type: ignore[method-assign]
-    Scheduler.finish_requests = make_finish_requests(Scheduler.finish_requests)  # type: ignore[method-assign]
+    wrapped_sched = make_schedule(Scheduler.schedule)
+    Scheduler.schedule = wrapped_sched  # type: ignore[method-assign]
+    wrapped_fin = make_finish_requests(Scheduler.finish_requests)
+    Scheduler.finish_requests = wrapped_fin  # type: ignore[method-assign]
 
 
 def attach(engine: Any) -> None:
