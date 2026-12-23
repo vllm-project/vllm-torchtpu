@@ -13,6 +13,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 
+from vllm_torchtpu.compilation.direct_call import DirectCompiledCall
 from vllm_torchtpu.layers.core.sequence_layout import (
     AllSequenceLayoutPlanner,
     SequenceLayoutPlan,
@@ -44,13 +45,17 @@ def compile_draft_model_call(fn):
     and a rebound cache tensor must keep its shape, dtype and layout, or a
     stale graph runs instead of a recompile.
     """
-    return torch.compile(
-        fn,
-        backend="tpu",
-        fullgraph=True,
-        dynamic=False,
-        # A fresh dict per call: torch.compile pops guard_filter_fn from it.
-        options={"guard_filter_fn": torch.compiler.skip_guard_on_all_nn_modules_unsafe},
+    return DirectCompiledCall(
+        torch.compile(
+            fn,
+            backend="tpu",
+            fullgraph=True,
+            dynamic=False,
+            # A fresh dict per call: torch.compile pops guard_filter_fn from it.
+            options={
+                "guard_filter_fn": torch.compiler.skip_guard_on_all_nn_modules_unsafe
+            },
+        )
     )
 
 

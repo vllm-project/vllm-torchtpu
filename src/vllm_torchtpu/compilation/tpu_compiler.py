@@ -166,6 +166,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_API_SERVER_BALANCE",
     # Host CPU placement of the serving processes (worker/cpu_partition.py).
     "VLLM_TPU_WORKER_CPU_CORES",
+    # How the host calls cached compiled regions (compilation/direct_call.py).
+    "VLLM_TPU_DIRECT_COMPILED_CALLS",
     # Host threads copying Engram rows out of the Host-DRAM tables.
     "TPU_DEEPSEEK_V41_ENGRAM_GATHER_THREADS",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup

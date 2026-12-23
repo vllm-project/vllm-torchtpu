@@ -18,6 +18,7 @@ from vllm.models.deepseek_v41.nvidia import vl_model as upstream_vl
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation.direct_call import tpu_compile
 from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.kernels.logits_head import (
     is_supported_shape as is_supported_logits_head_shape,
@@ -243,9 +244,8 @@ def _place_decoder_rows(placement, *tensors):
 # context, compiled when serving first meets it. As compiled regions it is one
 # program per (token bucket, decoder bucket), which warmup compiles
 # (DeepseekV41Model._precompile_replay_glue).
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-_gather_replay_inputs_compiled = _tpu_compile(_gather_replay_inputs)
-_place_decoder_rows_compiled = _tpu_compile(_place_decoder_rows)
+_gather_replay_inputs_compiled = tpu_compile(_gather_replay_inputs)
+_place_decoder_rows_compiled = tpu_compile(_place_decoder_rows)
 
 
 def gather_replay_inputs(gather, *tensors):

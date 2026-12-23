@@ -4,6 +4,8 @@ from typing import NamedTuple, override
 
 import torch
 
+from vllm_torchtpu.compilation.direct_call import tpu_compile
+
 from ..common import engram as common
 from ..common.engram import (
     _INVALID_SCALE,
@@ -57,10 +59,9 @@ def _mapped_live_token_ids(token_map, input_ids, sentinel: int, dead_id: int):
     return token_map[input_ids].masked_fill(input_ids == sentinel, dead_id)
 
 
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-_slots_int32_compiled = _tpu_compile(_slots_int32)
-_mapped_token_ids_compiled = _tpu_compile(_mapped_token_ids)
-_mapped_live_token_ids_compiled = _tpu_compile(_mapped_live_token_ids)
+_slots_int32_compiled = tpu_compile(_slots_int32)
+_mapped_token_ids_compiled = tpu_compile(_mapped_token_ids)
+_mapped_live_token_ids_compiled = tpu_compile(_mapped_live_token_ids)
 
 
 def engram_cache_slots(kv_cache, metadata, positions):

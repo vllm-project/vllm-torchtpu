@@ -32,6 +32,7 @@ import numpy as np
 import torch
 from vllm.config import VllmConfig
 
+from vllm_torchtpu.compilation.direct_call import tpu_compile
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import compile_draft_model_call
@@ -263,7 +264,7 @@ class DSparkProposer(DFlashProposer):
             self._vocab_cache = int(w.shape[0])
         return self._vocab_cache
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def _sampled_forward_compiled(
         self,
         input_ids: torch.Tensor,
