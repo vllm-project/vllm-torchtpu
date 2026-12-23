@@ -2014,6 +2014,8 @@ def _kernel(
             f"issue_unroll {issue_unroll}: pair mode, {_START_UNROLL} or "
             f"{2 * _START_UNROLL}"
         )
+    if pair_match and (not pair or cached):
+        raise ValueError("pair_match: pair mode only")
     if first_copies == "start":
         group(0, mode="start")
         return
@@ -2293,7 +2295,11 @@ def _pair_loop(
                 paired & ((w - lo) % 2 == 0) & (w + 1 < hi)
                 & (width_class(work_count_ref[w]) == width_class(work_count_ref[nxt]))
             )  # fmt: skip
-            pl.when(both)(functools.partial(pair_at, w, (w - lo) // 2))
+
+            @pl.when(both)
+            def _pair():
+                pair_at(w, (w - lo) // 2)
+
             @pl.when(jnp.logical_not(both))
             def _one():
                 one_by_one(w, 0)
