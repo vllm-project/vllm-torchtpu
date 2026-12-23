@@ -386,14 +386,12 @@ class _CompactMambaSizing:
 
 def _is_kv_cache_attention_layer(mod: Any) -> bool:
     """True for decoder attention layers that own a KV cache spec."""
-    if not isinstance(mod, (Attention, MLAAttention)):
-        return False
-    if isinstance(getattr(mod, "kv_sharing_target_layer_name", None), str):
-        return False
-    attn_type = getattr(mod, "attn_type", None)
-    if isinstance(attn_type, AttentionType) and attn_type != AttentionType.DECODER:
-        return False
-    return True
+    if isinstance(mod, Attention):
+        return (
+            mod.kv_sharing_target_layer_name is None
+            and mod.attn_type == AttentionType.DECODER
+        )
+    return isinstance(mod, MLAAttention)
 
 
 _COMPACT_MAMBA_FIT_HINT = (
@@ -1262,10 +1260,11 @@ class KVCacheManager:
         vLLM overlays cache groups in the same backing allocation: one
         layer position from every group shares each region's block IDs.
         TPU's non-unified path keeps separate typed arrays for those layers.
-        Report a uniform page equal to the sum of their physical pages
-        (`num_attn_groups * attn_page + num_mamba_groups * mamba_unpadded`),
-        so the scheduler's block count fits every array within the HBM budget.
-        Attention bytes include TPU dtype packing and head/lane padding.
+        Report a uniform page equal to the sum of their physical pages per
+        region (`num_attn_groups * attn_page + sum_b ceil(|b| / group_size) *
+        mamba_unpadded_b` across Mamba buckets), so the scheduler's block
+        count fits every array within the HBM budget. Attention bytes include
+        TPU dtype packing and head/lane padding.
 
         Args:
             layers: A dictionary mapping layer names to their corresponding
@@ -1558,12 +1557,13 @@ class KVCacheManager:
 
         Sizing math
         -----------
-        vLLM allocates `group_size` layer regions, each shared across
-        `num_attn_groups` attention layers + `num_mamba_groups` mamba layers.
-        With per-tensor budget `B = avail / group_size` and
-        `N_mamba = max_num_reqs + 1`,
-            N_attn = floor((B - num_mamba_groups × N_mamba × mamba_unpadded)
-                            / (num_attn_groups × attn_page)).
+        Total KV HBM `avail` is shared across the model's physical attention
+        layers and Mamba layers. With `N_mamba = max_num_reqs * stride + 1`
+        compact slots per Mamba layer, Mamba takes
+        `mamba_total = N_mamba * mamba_slot_bytes` (or
+        `group_size * num_mamba_groups * N_mamba * unpadded_mamba_page_size_bytes`
+        when `mamba_slot_bytes` is omitted), and the remaining HBM buys
+            N_attn = floor((avail - mamba_total) / (num_attn_layers × attn_page)).
 
         We do NOT round to a sharding divisor: our single-process
         TP layout does not shard the mamba/attention block (leading) dim — TP
@@ -1573,13 +1573,19 @@ class KVCacheManager:
         Args:
             attn_page_size_bytes: TPU-actual bytes per block per attention
                 layer (accounts for dtype packing like fp8).
-            unpadded_mamba_page_size_bytes: bytes per slot per mamba layer
-                (`prod(shape) × dtype_size`, no padding).
-            num_attn_groups: # attention layers backed by each KVCacheTensor.
-            num_mamba_groups: # mamba layers backed by each KVCacheTensor.
-            group_size: # layer regions vLLM allocates (= layers per
-                kv-cache group); the same value passed to
+            unpadded_mamba_page_size_bytes: Fallback bytes per slot per mamba
+                layer (`prod(shape) × dtype_size`, no padding) when
+                `mamba_slot_bytes` is not provided.
+            num_attn_groups: # planner attention groups (used only as fallback
+                `group_size * num_attn_groups` when `num_attn_layers` is None).
+            num_mamba_groups: # planner mamba groups (used for attention-free
+                `num_gpu_blocks_override` and fallback sizing when
+                `mamba_slot_bytes` is None).
+            group_size: # layers per kv-cache group; the same value passed to
                 `_maybe_set_num_blocks_override`.
+            mamba_slot_bytes: Exact per-slot bytes summed across all Mamba
+                layers on this worker (accounts for per-bucket page sizes).
+            num_attn_layers: Real physical attention layer count on this worker.
 
         On success: sets `_mamba_num_blocks` and, unless the count is pinned,
         keeps the inputs for `size_compact_mamba_kv_cache`. Raises when the KV
@@ -1704,8 +1710,7 @@ class KVCacheManager:
         avail: int,
         pinned: bool = False,
     ) -> None:
-        # Total HBM = group_size regions, each holding num_attn_groups
-        # attention blocks + num_mamba_groups mamba slots.
+        # Physical attention and Mamba HBM totals on this worker.
         attn_bytes = (
             sizing.effective_num_attn_layers
             * attn_num_blocks

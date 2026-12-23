@@ -659,9 +659,7 @@ class TestKVCacheManager:
     def test_update_mamba_page_size_padded(self, mock_mem_info, mock_get_page_size):
         layers = {}
         for i in range(1):
-            mock_attn = _attention_layer_mock()
-            mock_attn.num_kv_heads = 2
-            mock_attn.head_size = 128
+            mock_attn = _attention_layer_mock(num_kv_heads=2, head_size=128)
             layers[f"attn_{i}"] = mock_attn
 
         for i in range(3):
@@ -713,9 +711,7 @@ class TestKVCacheManager:
         self.runner.vllm_config.cache_config.block_size = 264
 
         layers = {}
-        mock_attn = _attention_layer_mock()
-        mock_attn.num_kv_heads = 2
-        mock_attn.head_size = 128
+        mock_attn = _attention_layer_mock(num_kv_heads=2, head_size=128)
         layers["attn_0"] = mock_attn
         for i in range(3):
             layers[f"mamba_{i}"] = DummyMamba()
@@ -758,9 +754,7 @@ class TestKVCacheManager:
         silently shrinks the block pool ~50x, and raise in get_kv_cache_spec,
         before the profile run: the budget after it is no larger."""
         layers = {}
-        mock_attn = _attention_layer_mock()
-        mock_attn.num_kv_heads = 2
-        mock_attn.head_size = 128
+        mock_attn = _attention_layer_mock(num_kv_heads=2, head_size=128)
         layers["attn_0"] = mock_attn
         for i in range(3):
             layers[f"mamba_{i}"] = DummyMamba()
@@ -780,9 +774,7 @@ class TestKVCacheManager:
         from the budget the worker measures after it, so the count does not
         overshoot the gpu_memory_utilization cap by the profile residue."""
         gib = 1024**3
-        layers = {"attn_0": _attention_layer_mock()}
-        layers["attn_0"].num_kv_heads = 2
-        layers["attn_0"].head_size = 128
+        layers = {"attn_0": _attention_layer_mock(num_kv_heads=2, head_size=128)}
         layers.update({f"mamba_{i}": DummyMamba() for i in range(3)})
         mem = "vllm_torchtpu.utils.torch.accelerator.get_memory_info"
 
@@ -816,9 +808,7 @@ class TestKVCacheManager:
         padded to the mamba page), and nothing is resized after the profile
         run. A pin above the measured budget warns."""
         gib = 1024**3
-        layers = {"attn_0": _attention_layer_mock()}
-        layers["attn_0"].num_kv_heads = 2
-        layers["attn_0"].head_size = 128
+        layers = {"attn_0": _attention_layer_mock(num_kv_heads=2, head_size=128)}
         layers.update({f"mamba_{i}": DummyMamba() for i in range(3)})
         self.runner.cache_config.num_gpu_blocks_override = 100_000
         mem = "vllm_torchtpu.utils.torch.accelerator.get_memory_info"
@@ -858,9 +848,7 @@ class TestKVCacheManager:
         self.runner.vllm_config.kv_transfer_config = kv_tc
 
         layers = {}
-        mock_attn = _attention_layer_mock()
-        mock_attn.num_kv_heads = 2
-        mock_attn.head_size = 128
+        mock_attn = _attention_layer_mock(num_kv_heads=2, head_size=128)
         layers["attn_0"] = mock_attn
         for i in range(3):
             layers[f"mamba_{i}"] = DummyMamba()
@@ -893,9 +881,7 @@ class TestKVCacheManager:
         self.runner.lora_slot_write_hbm_bytes.return_value = utils.GBYTES
 
         layers = {}
-        mock_attn = _attention_layer_mock()
-        mock_attn.num_kv_heads = 2
-        mock_attn.head_size = 128
+        mock_attn = _attention_layer_mock(num_kv_heads=2, head_size=128)
         layers["attn_0"] = mock_attn
         for i in range(3):
             layers[f"mamba_{i}"] = DummyMamba()
@@ -3322,6 +3308,8 @@ class TestUpdateAttentionPageSizePadded:
         layer = MagicMock(spec=Attention)
         layer.num_kv_heads = num_kv_heads
         layer.head_size = head_size
+        layer.attn_type = AttentionType.DECODER
+        layer.kv_sharing_target_layer_name = None
         return layer
 
     @staticmethod

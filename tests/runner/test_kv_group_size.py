@@ -23,6 +23,7 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
+    HiddenStateCacheSpec,
     MambaSpec,
     SlidingWindowSpec,
 )
@@ -140,6 +141,55 @@ def test_tpu_builder_builds_gcd_strided_groups_and_warns_on_padding(
         padded_groups = builder.get_kv_cache_groups(vllm_config, {**spec, "lone": lone})
     assert sorted(len(g.layer_names) for g in padded_groups) == [1, 4, 4, 4, 4, 4]
     assert any("padding layers" in rec.message for rec in caplog.records)
+
+
+def test_tpu_builder_aligns_hidden_state_spec_alongside_gcd_groups(monkeypatch):
+    """HiddenStateCacheSpec layers stay in their own page-aligned group."""
+    _set_rule(monkeypatch, "gcd")
+    builder = kv_group_size.TpuKVCacheConfigBuilder()
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(supports_kv_cache_grouping=False),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(
+            mamba_page_size_padded=None,
+            enable_prefix_caching=False,
+        ),
+    )
+    attn = FullAttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((4, 64),),
+        dtypes=(torch.bfloat16,),
+        mamba_cache_mode="align",
+        page_size_padded=attn.page_size_bytes,
+    )
+    # 1 * 512 * 2B = 1024 B/token -> max 8 tokens fit in 8192 B common_page.
+    hidden = HiddenStateCacheSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.bfloat16,
+        page_size_padded=attn.page_size_bytes,
+    )
+    spec = {
+        **{f"attn.{i}": attn for i in range(4)},
+        **{f"mamba.{i}": mamba for i in range(6)},
+        "hidden_state": hidden,
+    }
+    groups = builder.get_kv_cache_groups(vllm_config, spec)
+    assert [g.layer_names for g in groups[:-1]] == [
+        ["attn.0", "attn.2"],
+        ["attn.1", "attn.3"],
+        ["mamba.0", "mamba.3"],
+        ["mamba.1", "mamba.4"],
+        ["mamba.2", "mamba.5"],
+    ]
+    assert groups[-1].layer_names == ["hidden_state"]
+    assert groups[-1].kv_cache_spec.block_size == 8
+    assert groups[-1].kv_cache_spec.page_size_padded == attn.page_size_bytes
 
 
 class _FakeAttn(Attention):
