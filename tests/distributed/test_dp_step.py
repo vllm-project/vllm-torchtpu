@@ -284,7 +284,9 @@ def test_a_waiting_request_takes_a_slot_only_when_its_kv_is_exact():
     than a slot: a failed load, a replayed window, a local prompt, an image."""
     scheduler = _Scheduler()
     scheduler.prefix_replay_tokens = 256
-    scheduler.vllm_config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+    scheduler.vllm_config.kv_transfer_config = SimpleNamespace(
+        is_kv_producer=False, is_kv_consumer=True
+    )
     exact = {"loaded", "failed", "partial"}
     scheduler.connector = SimpleNamespace(
         skips_prefix_replay=lambda request: request.request_id in exact
@@ -308,3 +310,16 @@ def test_a_waiting_request_takes_a_slot_only_when_its_kv_is_exact():
         if loading:
             request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
         assert dp_step._enters_in_slot(scheduler, request) == enters, request_id
+
+
+def test_a_prefill_server_admits_on_every_step():
+    """Its ranks never promise slots, so a prompt never waits for a step."""
+    scheduler = _Scheduler()
+    scheduler.vllm_config.kv_transfer_config = SimpleNamespace(
+        is_kv_producer=True, is_kv_consumer=False
+    )
+    for step in range(4):  # Idle schedules, which would otherwise promise none.
+        output = dp_step.gated_schedule(scheduler, _schedule)
+        assert getattr(output, dp_step.NEXT_STEP_TOKENS) is None, step
+    scheduler.waiting.append(_Request("prompt", 500, 0, False))
+    assert dp_step.gated_schedule(scheduler, _schedule).new

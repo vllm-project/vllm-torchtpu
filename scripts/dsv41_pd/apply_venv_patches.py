@@ -56,6 +56,41 @@ if "_connector_skips_prefix_replay" not in txt:
     open(p, "w").write(txt)
     py_compile.compile(p, doraise=True)
     print("patched", p)
+# 4b. vLLM scheduler: a spent token budget still starts asynchronous KV loads (2026-12-23). A long
+# prompt spends every step's budget, so upstream first looks at the next request on that prompt's last
+# chunk, and the rank idles for the whole host-cache load (s200s: 7.5% of P's rank time).
+p = os.path.join(pkg_dir("vllm"), "v1", "core", "sched", "scheduler.py")
+txt = open(p).read()
+if "loads_only" not in txt:
+    edits = [
+        ("""            while token_budget > 0:
+                # Requests holding KV blocks are always drained first.
+                request_queue = self.kv_holding_waiting or self.waiting
+                if not request_queue or input_budget <= draft_slots:
+                    break
+""",
+         """            while True:
+                # Requests holding KV blocks are always drained first.
+                request_queue = self.kv_holding_waiting or self.waiting
+                loads_only = token_budget <= 0 or input_budget <= draft_slots
+                if not request_queue or (loads_only and self.connector is None):
+                    break
+"""),
+        ("""                elif defer_prefills and num_computed_tokens < request.num_tokens - 1:
+""",
+         """                elif loads_only:
+                    # No budget to compute this one; it stays first in line.
+                    break
+                elif defer_prefills and num_computed_tokens < request.num_tokens - 1:
+"""),
+    ]
+    for old, new in edits:
+        assert txt.count(old) == 1, old[:60]
+        txt = txt.replace(old, new, 1)
+    open(p, "w").write(txt)
+    py_compile.compile(p, doraise=True)
+    print("patched", p, "(loads_only)")
+
 # 5. vLLM detokenizer: prime DecodeStream with the prompt tail only (2026-10-28)
 # FastIncrementalDetokenizer primed tokenizers' DecodeStream with the whole prompt, so the first
 # output token's step() decoded every prompt token: ~0.5 s for a 557k-token prompt, paid on both

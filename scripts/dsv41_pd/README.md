@@ -15,6 +15,8 @@ Topology: P and D are each one 4-chip v7x host, DP8 / TP1 / EP8. A proxy on the 
   1. runai_model_streamer_gcs: `bucket()` instead of `get_bucket()`.
   2. vLLM scheduler: loads the connector marks with `skips_prefix_replay(request)` are neither
      rounded down to a block nor replayed (D keeps prefix caching under `--swa-bounded-replay`).
+     A step whose token budget is spent still starts asynchronous KV loads (host cache, D's pulls),
+     so the next request's KV is there when the running prompt ends.
   3. vLLM detokenizer: prime `DecodeStream` with the prompt tail (was the whole prompt; ~0.5 s
      per hop at 557k tokens).
   4. vLLM DP engine: `VLLM_DP_WAVE_START_DELAY_MS` holds a new wave's first step so requests

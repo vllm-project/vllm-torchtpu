@@ -365,6 +365,11 @@ def _admissible(scheduler: Any) -> list[Any]:
 
 def _promised_slots(scheduler: Any) -> int | None:
     """Request slots covering this rank's step AHEAD schedules on, or None."""
+    config = scheduler.vllm_config.kv_transfer_config
+    if config is not None and config.is_kv_producer and not config.is_kv_consumer:
+        # A prefill server only runs prompts. A promise would hold the next one,
+        # and its whole rank, for AHEAD ~90 ms steps to save a ~1.5 ms reduce.
+        return None
     entering = _admissible(scheduler)
     if not _running_fits_slots(scheduler) or not all(
         _enters_in_slot(scheduler, request) for request in entering
