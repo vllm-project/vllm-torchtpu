@@ -80,6 +80,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     _KV_PARAMS_REJECTED,
     _STAGE3_REGISTRY_STATUS_CANCELLED,
     _STAGE3_REGISTRY_STATUS_UNKNOWN,
+    _Stage3ReceiveWait,
     _Stage3RegisteredSend,
     _Stage3SubmitOutcome,
     _Stage3TransferGroup,
@@ -2692,7 +2693,10 @@ class TestTPURaidenConnectorWorker:
         assert len(facade.complete_request_blocks_calls) == 1
 
     @pytest.mark.parametrize("architecture", [None, "KimiK3ForConditionalGeneration"])
-    def test_tp_follower_waits_for_leader_at_step_boundary(self, architecture):
+    @pytest.mark.parametrize("outcome", ["accepted", "uncertain"])
+    def test_tp_follower_waits_for_leader_at_step_boundary(
+        self, monkeypatch, architecture, outcome
+    ):
         worker = _make_raiden_worker(
             tp_rank=1,
             tp_size=2,
@@ -2703,8 +2707,10 @@ class TestTPURaidenConnectorWorker:
         engine.poll_results = []
         pending = SimpleNamespace(destination_req_id="dst", task=object())
         group = MagicMock()
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: 125.0)
         with (
             patch(f"{_MOD}.get_tp_group", return_value=group),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=10.0),
         ):
             worker._dispatch_stage3_load_submit(pending)
             assert worker._stage3_submit_queue.empty()
@@ -2716,11 +2722,35 @@ class TestTPURaidenConnectorWorker:
             group.broadcast_object.return_value = {}
             worker._drain_stage3_submit_outcomes()
             assert worker._stage3_tp_submits == {"dst"}
-            group.broadcast_object.return_value = {"dst": "accepted"}
+            group.broadcast_object.return_value = {"dst": outcome}
             worker._drain_stage3_submit_outcomes()
             assert worker._stage3_tp_submits == set()
             assert worker._stage3_inflight_submits == set()
             assert worker._stage3_controller_accepted == {"dst"}
+            assert worker._stage3_receive_waits == {
+                "dst": _Stage3ReceiveWait(135.0, uncertain=outcome == "uncertain")
+            }
+
+    def test_tp_leader_sync_stage3_tp_submit_states_broadcasts_outcome_kind(self):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=2, is_producer=False)
+        worker._stage3_tp_submits.update({"dst-accepted", "dst-uncertain"})
+        worker._stage3_controller_accepted.update({"dst-accepted", "dst-uncertain"})
+        worker._stage3_receive_waits["dst-accepted"] = _Stage3ReceiveWait(
+            135.0, uncertain=False
+        )
+        worker._stage3_receive_waits["dst-uncertain"] = _Stage3ReceiveWait(
+            135.0, uncertain=True
+        )
+        group = MagicMock()
+        group.broadcast_object.side_effect = lambda states, src=0: states
+        with patch(f"{_MOD}.get_tp_group", return_value=group):
+            worker._sync_stage3_tp_submit_states()
+
+        group.broadcast_object.assert_called_once_with(
+            {"dst-accepted": "accepted", "dst-uncertain": "uncertain"},
+            src=0,
+        )
+        assert worker._stage3_tp_submits == set()
 
     @pytest.mark.parametrize(
         "pcp,dcp,block_size,max_model_len,expected",
@@ -4566,7 +4596,7 @@ class TestTPURaidenConnectorWorker:
             patch.object(worker, "_raiden_hbm_memory_type", MagicMock(return_value=3)),
         ):
             assert worker.get_finished() == (set(), set())
-            assert "dst-late" in worker._stage3_pending_controller_failures
+            assert worker._stage3_receive_waits["dst-late"].uncertain
             assert worker._load_block_ids["dst-late"] == [11, 12]
             worker._submit_stage3_loads(dead_meta, engine)
             _flush_stage3_submits(worker)
@@ -4670,7 +4700,7 @@ class TestTPURaidenConnectorWorker:
             assert worker.get_finished() == (set(), {"dst-late"})
             assert worker.get_block_ids_with_load_errors() == {11, 12}
             assert worker._stage3_pending_submits == {}
-            assert worker._stage3_pending_controller_failures == {}
+            assert worker._stage3_receive_waits == {}
             assert worker._stage3_inflight_submits == set()
             # No second terminal or retry; acknowledgement clears tables.
             assert worker.get_finished({"dst-late"}) == (set(), set())
@@ -4680,7 +4710,7 @@ class TestTPURaidenConnectorWorker:
         else:
             assert worker.get_finished() == (set(), set())
             assert worker.get_block_ids_with_load_errors() == set()
-            assert "dst-late" in worker._stage3_pending_controller_failures
+            assert worker._stage3_receive_waits["dst-late"].uncertain
             assert "dst-late" in worker._stage3_submitted_loads
             assert worker._load_block_ids["dst-late"] == [11, 12]
         assert facade.start_transfer.call_count == 1
@@ -4706,7 +4736,9 @@ class TestTPURaidenConnectorWorker:
         if prior_state == "accepted":
             worker._stage3_controller_accepted.add("dst-late")
         if prior_state == "uncertain":
-            worker._stage3_pending_controller_failures["dst-late"] = time.time() + 120
+            worker._stage3_receive_waits["dst-late"] = _Stage3ReceiveWait(
+                time.perf_counter() + 120, uncertain=True
+            )
         _, facade = self._park_missing_registration_load(
             worker,
             [RuntimeError(error_text)],
@@ -4714,7 +4746,7 @@ class TestTPURaidenConnectorWorker:
         )
         assert worker.get_finished() == (set(), set())
         assert worker.get_block_ids_with_load_errors() == set()
-        assert "dst-late" in worker._stage3_pending_controller_failures
+        assert worker._stage3_receive_waits["dst-late"].uncertain
         assert worker._load_block_ids["dst-late"] == [11, 12]
         assert facade.start_transfer.call_count == 1
 
@@ -4743,7 +4775,9 @@ class TestTPURaidenConnectorWorker:
         if prior_state == "accepted":
             worker._stage3_controller_accepted.add("dst-late")
         if prior_state == "uncertain":
-            worker._stage3_pending_controller_failures["dst-late"] = time.time() + 120
+            worker._stage3_receive_waits["dst-late"] = _Stage3ReceiveWait(
+                time.perf_counter() + 120, uncertain=True
+            )
         error = TransferReleasedError(
             "Remote Controller Server execution failed: Raiden remote native "
             "execution failed: pool staging: uuid 1003 waited 10s for 2 slots "
@@ -4757,14 +4791,14 @@ class TestTPURaidenConnectorWorker:
                 if prior_state is None:
                     assert worker.get_finished() == (set(), {"dst-late"})
                     assert worker.get_block_ids_with_load_errors() == {11, 12}
-                    assert worker._stage3_pending_controller_failures == {}
+                    assert worker._stage3_receive_waits == {}
                     assert worker._stage3_inflight_submits == set()
                     message = log.call_args.args[0] % log.call_args.args[1:]
                     assert "with no receiver left" in message
                 else:
                     assert worker.get_finished() == (set(), set())
                     assert worker.get_block_ids_with_load_errors() == set()
-                    assert "dst-late" in worker._stage3_pending_controller_failures
+                    assert worker._stage3_receive_waits["dst-late"].uncertain
                     assert worker._load_block_ids["dst-late"] == [11, 12]
         assert facade.start_transfer.call_count == 1
 
@@ -5306,7 +5340,7 @@ class TestTPURaidenConnectorWorker:
         worker._raiden_transfer_engine = engine
         worker._bind_stage3_request_ids("timed-out-load", "timed-out-source")
         worker._stage3_controller_accepted.add("timed-out-load")
-        worker._stage3_pending_controller_failures["timed-out-load"] = 0.0
+        worker._stage3_receive_waits["timed-out-load"] = _Stage3ReceiveWait(0.0, True)
         worker._load_block_ids["timed-out-load"] = [51, 53]
 
         assert worker.get_finished() == (set(), {"timed-out-load"})
@@ -5314,15 +5348,138 @@ class TestTPURaidenConnectorWorker:
         assert worker.get_block_ids_with_load_errors() == {51, 53}
 
     @pytest.mark.parametrize(
+        ("expiry_poll", "expected_errors"),
+        [
+            (([], [], []), {71, 73}),
+            (([], ["stalled-load"], []), set()),
+        ],
+        ids=("timeout", "native_done_same_poll"),
+    )
+    def test_v4_stage3_accepted_load_times_out_on_pull_timeout(
+        self, monkeypatch, expiry_poll, expected_errors
+    ):
+        scheduler = _make_raiden_scheduler(is_producer=False, block_size=1024)
+        req = MagicMock()
+        req.request_id = "stalled-load"
+        req.num_prompt_tokens = 1537
+        req.kv_transfer_params = {
+            "req_id": "stalled-load",
+            "uuid": 777,
+            "num_tokens": 1536,
+            "src_controller_address": "source-controller.test:27000",
+            "src_job_name": "prefill",
+            "src_engine_id": "source-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 8,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = ([71, 73],)
+        scheduler.update_state_after_alloc(req, blocks, 1536)
+        meta = scheduler.build_connector_meta()
+
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], []), ([], [], []), expiry_poll]
+        facade = _FakeRaidenControllerFacade()
+        worker._raiden_transfer_engine = engine
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = "dest-controller.test:28000"
+        worker._new_raiden_controller_facade = MagicMock(return_value=facade)
+        worker._raiden_work_unit = SimpleNamespace(job_name="decode")
+        worker._raiden_manifest = SimpleNamespace(
+            tag_counts=lambda: {"fa": 15, "gdn.conv": 45, "gdn.ssm": 45}
+        )
+        worker._new_raiden_id = MagicMock(
+            side_effect=lambda fields: SimpleNamespace(**fields)
+        )
+        worker._raiden_hbm_memory_type = MagicMock(return_value="HBM")
+
+        now = [100.0]
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: now[0])
+        with (
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=10.0),
+        ):
+            worker.process_send_load(meta)
+            # Deadline must start at controller acceptance, not staging.
+            assert "stalled-load" not in worker._stage3_receive_waits
+            _flush_stage3_submits(worker)
+            now[0] = 125.0
+            assert worker.get_finished() == (set(), set())
+            assert worker._stage3_receive_waits["stalled-load"] == _Stage3ReceiveWait(
+                135.0, False
+            )
+
+            # Still armed past staging + timeout (110s), before accept + timeout (135s).
+            now[0] = 134.0
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_block_ids_with_load_errors() == set()
+
+            # Add an inflight and an unaccepted entry with expired deadlines to
+            # confirm the filter ignores both.
+            worker._stage3_receive_waits["inflight-req"] = _Stage3ReceiveWait(
+                1.0, False
+            )
+            worker._stage3_controller_accepted.add("inflight-req")
+            worker._stage3_inflight_submits.add("inflight-req")
+            worker._stage3_receive_waits["unaccepted-req"] = _Stage3ReceiveWait(
+                1.0, False
+            )
+
+            now[0] = 135.5
+            assert worker.get_finished() == (set(), {"stalled-load"})
+            assert worker.get_block_ids_with_load_errors() == expected_errors
+            assert "stalled-load" in worker._stage3_terminal_loads
+            assert "stalled-load" not in worker._stage3_receive_waits
+            assert "inflight-req" in worker._stage3_receive_waits
+            assert "unaccepted-req" in worker._stage3_receive_waits
+
+    @pytest.mark.parametrize("timeout", [0, -1])
+    @pytest.mark.parametrize("uncertain", [False, True])
+    def test_v4_stage3_nonpositive_pull_timeout_gates_accepted_only(
+        self, monkeypatch, timeout, uncertain
+    ):
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], [])]
+        worker._raiden_transfer_engine = engine
+        worker._bind_stage3_request_ids("timed-out-load", "timed-out-source")
+        worker._load_block_ids["timed-out-load"] = [51, 53]
+
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: 100.0)
+        with patch(
+            f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=timeout
+        ):
+            worker._track_stage3_receive("timed-out-load", uncertain=uncertain)
+
+        if not uncertain:
+            assert worker._stage3_receive_waits == {}
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_block_ids_with_load_errors() == set()
+        else:
+            assert worker._stage3_receive_waits == {
+                "timed-out-load": _Stage3ReceiveWait(100.0 + timeout, True)
+            }
+            assert worker.get_finished() == (set(), {"timed-out-load"})
+            assert worker.get_block_ids_with_load_errors() == {51, 53}
+
+    @pytest.mark.parametrize(
         "terminal_poll",
         [
             ([], ["aborted-load-prefill"], []),
             ([], [], ["aborted-load-prefill"]),
+            ([], [], []),
         ],
-        ids=("late_done", "late_failure"),
+        ids=("late_done", "late_failure", "no_native_terminal"),
     )
     def test_v4_stage3_aborted_load_retains_state_until_cancel_settles(
-        self, terminal_poll
+        self, monkeypatch, terminal_poll
     ):
         worker = _make_raiden_worker(
             tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
@@ -5341,15 +5498,19 @@ class TestTPURaidenConnectorWorker:
         worker._stage3_submitted_load_tokens["aborted-load-decode"] = 1536
         worker._stage3_load_start_times["aborted-load-decode"] = 100.0
         worker._bind_stage3_request_ids("aborted-load-decode", "aborted-load-prefill")
-        worker._stage3_controller_accepted.add("aborted-load-decode")
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: 100.0)
+        with patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=10):
+            worker._track_stage3_receive("aborted-load-decode", uncertain=False)
         worker._load_block_ids["aborted-load-decode"] = [61, 63]
 
         # vLLM has marked the request finished, but its delayed block free
         # still needs a connector terminal. While native cancel(911) reports
         # DMA still in flight (False), every field required to drain and
-        # free blocks safely is retained.
+        # free blocks safely is retained, while the receive wait is cleared
+        # immediately when cancellation starts.
         assert worker.get_finished({"aborted-load-decode"}) == (set(), set())
         assert ("cancel", 911) in engine.calls
+        assert worker._stage3_receive_waits == {}
         assert worker._stage3_submitted_loads == {"aborted-load-decode": 911}
         assert worker._stage3_load_start_times == {"aborted-load-decode": 100.0}
         assert worker._stage3_controller_accepted == {"aborted-load-decode"}
@@ -5369,6 +5530,7 @@ class TestTPURaidenConnectorWorker:
         # once with its failed blocks so the scheduler frees delayed blocks,
         # and only then retires the retained state.
         assert worker.get_finished() == (set(), {"aborted-load-decode"})
+        assert worker._stage3_receive_waits == {}
 
         assert worker._stage3_submitted_loads == {}
         assert worker._stage3_submitted_load_tokens == {}
@@ -5552,6 +5714,7 @@ class TestTPURaidenConnectorWorker:
             outcome if tp_rank == 0 else None, src=0
         )
         assert "dst-tp2" in worker._stage3_controller_accepted
+        assert not worker._stage3_receive_waits["dst-tp2"].uncertain
 
     @pytest.mark.parametrize("tp_rank", [0, 1])
     @pytest.mark.parametrize(
@@ -8189,7 +8352,10 @@ class TestStage3DmaDrainSafety:
         )
         return worker, engine, facade
 
-    def test_decode_late_done_recving_after_timeout_waits_for_dma(self, monkeypatch):
+    @pytest.mark.parametrize("uncertain", [False, True])
+    def test_decode_late_done_recving_after_timeout_waits_for_dma(
+        self, monkeypatch, uncertain
+    ):
         monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
         worker, engine = self._seeded_decode_worker(
             dst_req_id="dst-timeout-late-done",
@@ -8197,8 +8363,11 @@ class TestStage3DmaDrainSafety:
             uuid=601,
             blocks=[0, 2],
         )
-        worker._stage3_controller_accepted.add("dst-timeout-late-done")
-        worker._stage3_pending_controller_failures["dst-timeout-late-done"] = 0.0
+        now = [100.0]
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: now[0])
+        monkeypatch.setattr(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", lambda: 10)
+        worker._track_stage3_receive("dst-timeout-late-done", uncertain=uncertain)
+        now[0] += 10
 
         # Poll 1: Python wait timeout expires while H2D is still in flight.
         assert worker.get_finished() == (set(), set())
@@ -8313,7 +8482,9 @@ class TestStage3DmaDrainSafety:
             blocks=[4, 5],
         )
         worker._stage3_controller_accepted.add("dst-drain-settle")
-        worker._stage3_pending_controller_failures["dst-drain-settle"] = 0.0
+        worker._stage3_receive_waits["dst-drain-settle"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
 
         assert worker.get_finished() == (set(), set())
         assert worker.get_finished() == (set(), set())
@@ -8333,8 +8504,18 @@ class TestStage3DmaDrainSafety:
         )
         engine2.settled = True
         worker2._stage3_controller_accepted.add("dst-settled")
-        worker2._stage3_pending_controller_failures["dst-settled"] = 0.0
-        assert worker2.get_finished() == (set(), {"dst-settled"})
+        worker2._stage3_receive_waits["dst-settled"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
+        with patch(f"{_MOD}.logger.error") as err_log:
+            assert worker2.get_finished() == (set(), {"dst-settled"})
+        messages = [call.args[0] % call.args[1:] for call in err_log.call_args_list]
+        assert any(
+            "Stage-3 receiver native transfer failed "
+            "req_id=src-settled destination_req_id=dst-settled uuid=603" in msg
+            for msg in messages
+        )
+        assert not any("Stage-3 consumer load timed out" in msg for msg in messages)
         assert engine2.cancel_calls == [603]
         assert worker2.get_block_ids_with_load_errors() == {7}
 
@@ -8761,7 +8942,9 @@ class TestStage3DmaDrainSafety:
             blocks=[20, 21],
         )
         worker._stage3_controller_accepted.add("dst-inline-drain")
-        worker._stage3_pending_controller_failures["dst-inline-drain"] = 100.0
+        worker._stage3_receive_waits["dst-inline-drain"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
 
         now_s = [100.0]
         settle_checks = [0]
@@ -8815,8 +8998,8 @@ class TestStage3DmaDrainSafety:
         )
         worker._stage3_controller_accepted.add("dst-inline-armed")
         if pending_failure_deadline is not None:
-            worker._stage3_pending_controller_failures["dst-inline-armed"] = (
-                pending_failure_deadline
+            worker._stage3_receive_waits["dst-inline-armed"] = _Stage3ReceiveWait(
+                time.perf_counter() + pending_failure_deadline, uncertain=True
             )
         engine.settled = settle_on_cancel
 
@@ -8841,7 +9024,7 @@ class TestStage3DmaDrainSafety:
         assert "dst-inline-armed" in worker._failed_recving
         assert "dst-inline-armed" in worker._stage3_terminal_loads
         assert worker._stage3_draining_cancelled_loads == {}
-        assert worker._stage3_pending_controller_failures == {}
+        assert worker._stage3_receive_waits == {}
         assert worker.get_block_ids_with_load_errors() == {30, 31}
         # A native terminal replayed after the drain is not re-reported.
         engine.poll_results.append((["src-inline-armed"], [], []))
@@ -9014,7 +9197,9 @@ class TestStage3DmaDrainSafety:
             blocks=[30, 31, 32],
         )
         decode_worker._stage3_controller_accepted.add("dst-stuck")
-        decode_worker._stage3_pending_controller_failures["dst-stuck"] = 99.0
+        decode_worker._stage3_receive_waits["dst-stuck"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
 
         with patch(f"{_MOD}.logger.error") as decode_err:
             assert decode_worker.get_finished() == (set(), set())
@@ -9589,7 +9774,9 @@ class TestStage3DmaDrainSafety:
         async_engine = _TransientCancelRecvEngine()
         async_worker._raiden_transfer_engine = async_engine
         async_worker._stage3_controller_accepted.add("dst-async-retry")
-        async_worker._stage3_pending_controller_failures["dst-async-retry"] = 0.0
+        async_worker._stage3_receive_waits["dst-async-retry"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
 
         assert async_worker.get_finished() == (set(), set())
         assert async_engine.cancel_calls == [804]
@@ -9620,7 +9807,9 @@ class TestStage3DmaDrainSafety:
 
         engine.cancel = _flaky_cancel
         worker._stage3_controller_accepted.add("dst-settled-err")
-        worker._stage3_pending_controller_failures["dst-settled-err"] = 0.0
+        worker._stage3_receive_waits["dst-settled-err"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
 
         # Poll 1 (_cancel_or_drain_stage3_load): cancel raises -> logs once and
         # stays parked.

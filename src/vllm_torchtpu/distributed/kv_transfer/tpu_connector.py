@@ -121,6 +121,12 @@ __all__ = [
 ]
 
 
+@dataclass(frozen=True)
+class _Stage3ReceiveWait:
+    deadline: float
+    uncertain: bool
+
+
 _STAGE3_FINISH_DEDUP_LIMIT = 4096
 _STAGE3_D5_REGISTRATION_WAIT_S = 5.0
 # tpu_sync GetRequestBlockStatusResponse.Status values reported by the
@@ -2160,11 +2166,8 @@ class TPURaidenConnectorWorker:
         # completed safely.
         self._stage3_terminal_loads: set[str] = set()
         self._stage3_finished_loads_pending_cleanup: set[str] = set()
-        # A controller RPC can fail after the receiver has been armed and
-        # sibling pushes have started. Such requests stay pending until the
-        # native manager reports a terminal state, or until a full manager
-        # timeout has elapsed after the RPC returned.
-        self._stage3_pending_controller_failures: dict[str, float] = {}
+        # Both accepted and uncertain submissions can have an armed receiver.
+        self._stage3_receive_waits: dict[str, _Stage3ReceiveWait] = {}
         # Cancelled/timed-out receives held until native H2D DMA settles
         # (engine.cancel(uuid) == True).
         self._stage3_draining_cancelled_loads: dict[str, int | None] = {}
@@ -4328,7 +4331,7 @@ class TPURaidenConnectorWorker:
     def _cancel_or_drain_stage3_load(self, engine: Any, req_id: str) -> bool:
         """Cancels a Stage-3 load's native receive and either records immediate
         load failure (if DMA is settled) or parks it until DMA drains."""
-        self._stage3_pending_controller_failures.pop(req_id, None)
+        self._stage3_receive_waits.pop(req_id, None)
         uuid = self._stage3_submitted_loads.get(req_id)
         submit_pending = (
             req_id in self._stage3_inflight_submits or req_id in self._stage3_tp_submits
@@ -5069,13 +5072,7 @@ class TPURaidenConnectorWorker:
                     # Keep the request blocked and accept native terminal
                     # records; only surface recompute after manager failure or
                     # a full post-RPC manager timeout.
-                    self._stage3_controller_accepted.add(destination_req_id)
-                    deadline = time.time() + float(
-                        dist_utils.get_p2p_wait_pull_timeout()
-                    )
-                    self._stage3_pending_controller_failures[destination_req_id] = (
-                        deadline
-                    )
+                    self._track_stage3_receive(destination_req_id, uncertain=True)
                     logger.error(
                         "Stage-3 controller transfer outcome uncertain; "
                         "waiting for native terminal state req_id=%s "
@@ -5086,7 +5083,7 @@ class TPURaidenConnectorWorker:
                         error_text,
                     )
                     continue
-                self._stage3_controller_accepted.add(destination_req_id)
+                self._track_stage3_receive(destination_req_id, uncertain=False)
                 logger.info(
                     "%s",
                     json.dumps(
@@ -5563,7 +5560,7 @@ class TPURaidenConnectorWorker:
             # earlier attempt left accepted or uncertain.
             never_accepted = (
                 destination_req_id not in self._stage3_controller_accepted
-                and destination_req_id not in self._stage3_pending_controller_failures
+                and destination_req_id not in self._stage3_receive_waits
             )
             cancelled_registration = never_accepted and str(exc) == (
                 "Remote Controller Server execution failed: Request block "
@@ -5625,9 +5622,7 @@ class TPURaidenConnectorWorker:
             # Keep the request blocked and accept native terminal
             # records; only surface recompute after manager failure or
             # a full post-RPC manager timeout.
-            self._stage3_controller_accepted.add(destination_req_id)
-            deadline = time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
-            self._stage3_pending_controller_failures[destination_req_id] = deadline
+            self._track_stage3_receive(destination_req_id, uncertain=True)
             if self._stage3_fail_uncertain_loads_early:
                 self._failed_block_ids.update(pending.local_blocks)
             logger.error(
@@ -5640,7 +5635,7 @@ class TPURaidenConnectorWorker:
                 exc,
             )
             return
-        self._stage3_controller_accepted.add(destination_req_id)
+        self._track_stage3_receive(destination_req_id, uncertain=False)
         logger.info(
             "%s",
             json.dumps(
@@ -5707,9 +5702,10 @@ class TPURaidenConnectorWorker:
         states = {}
         if self.tp_rank == 0:
             for req_id in self._stage3_tp_submits:
+                wait = self._stage3_receive_waits.get(req_id)
                 if req_id in self._stage3_terminal_loads:
                     states[req_id] = "failed"
-                elif req_id in self._stage3_pending_controller_failures or (
+                elif (wait is not None and wait.uncertain) or (
                     req_id in self._stage3_draining_cancelled_loads
                     and req_id not in self._stage3_inflight_submits
                 ):
@@ -5725,14 +5721,17 @@ class TPURaidenConnectorWorker:
             if state == "failed":
                 self._record_stage3_load_failure(req_id, self._load_block_ids[req_id])
             else:
-                self._stage3_controller_accepted.add(req_id)
-                if (
-                    state == "uncertain"
-                    and req_id not in self._stage3_draining_cancelled_loads
-                ):
-                    self._stage3_pending_controller_failures[req_id] = (
-                        time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
-                    )
+                self._track_stage3_receive(req_id, uncertain=state == "uncertain")
+
+    def _track_stage3_receive(self, req_id: str, *, uncertain: bool) -> None:
+        self._stage3_controller_accepted.add(req_id)
+        if req_id in self._stage3_draining_cancelled_loads:
+            return
+        timeout = float(dist_utils.get_p2p_wait_pull_timeout())
+        if uncertain or timeout > 0:
+            self._stage3_receive_waits[req_id] = _Stage3ReceiveWait(
+                time.perf_counter() + timeout, uncertain
+            )
 
     def _drain_stage3_pending_submits(self, finished_req_ids: set[str] | None) -> None:
         """Re-attempts parked Stage-3 loads once per scheduler step, paced
@@ -6011,7 +6010,7 @@ class TPURaidenConnectorWorker:
             self._stage3_submitted_load_tokens.pop(req_id, None)
             self._stage3_load_start_times.pop(req_id, None)
             self._stage3_controller_accepted.discard(req_id)
-            self._stage3_pending_controller_failures.pop(req_id, None)
+            self._stage3_receive_waits.pop(req_id, None)
             self._clear_stage3_draining_cancelled_load(req_id)
             self._stage3_pending_submits.pop(req_id, None)
             self._stage3_tp_submits.discard(req_id)
@@ -6133,7 +6132,7 @@ class TPURaidenConnectorWorker:
             failed_recving = []
             terminal_recvs = set(done_recving) | native_failed_set
             for req_id in terminal_recvs:
-                self._stage3_pending_controller_failures.pop(req_id, None)
+                self._stage3_receive_waits.pop(req_id, None)
             now = time.time()
             if self._stage3_draining_cancelled_loads:
                 drain_timeout_s = float(dist_utils.get_p2p_wait_pull_timeout())
@@ -6180,12 +6179,29 @@ class TPURaidenConnectorWorker:
             for req_id in native_failed_recvs:
                 if self._cancel_or_drain_stage3_load(engine, req_id):
                     failed_recving.append(req_id)
-            expired_uncertain = [
+            now_mono = time.perf_counter()
+            expired = {
                 req_id
-                for req_id, deadline in self._stage3_pending_controller_failures.items()
-                if deadline <= now
-            ]
-            for req_id in expired_uncertain:
+                for req_id, wait in self._stage3_receive_waits.items()
+                if wait.deadline <= now_mono
+                and req_id in self._stage3_controller_accepted
+                and req_id not in self._stage3_inflight_submits
+                and req_id not in self._stage3_terminal_loads
+            }
+            timeout_logged: set[str] = set()
+            for req_id in expired:
+                if not self._stage3_receive_waits[req_id].uncertain:
+                    logger.error(
+                        "Stage-3 consumer load timed out req_id=%s "
+                        "destination_req_id=%s "
+                        "uuid=%s tp_rank=%d timeout_s=%s",
+                        self._stage3_source_request_id(req_id),
+                        req_id,
+                        self._stage3_submitted_loads.get(req_id, "unknown"),
+                        self.tp_rank,
+                        dist_utils.get_p2p_wait_pull_timeout(),
+                    )
+                    timeout_logged.add(req_id)
                 if self._cancel_or_drain_stage3_load(engine, req_id):
                     failed_recving.append(req_id)
             aborted_active = [
@@ -6325,6 +6341,8 @@ class TPURaidenConnectorWorker:
                             ),
                         )
             for req_id in failed_recving:
+                if req_id in timeout_logged:
+                    continue
                 source_req_id = self._stage3_source_request_id(req_id)
                 logger.error(
                     "Stage-3 receiver native transfer failed req_id=%s "
