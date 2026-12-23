@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import dataclasses
 import functools
 
 import jax
@@ -23,6 +24,9 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
     config,
     kernel,
     memory_ref,
+    word_major_config,
+    word_major_kernel,
+    word_major_refs,
 )
 
 
@@ -165,6 +169,128 @@ def main_kernel(
     )
 
 
+def _preprocess_word_major(
+    indices: jax.Array,
+    valid_rows_mask: jax.Array,
+    cfg: word_major_config.WordMajorConfig,
+) -> word_major_refs.IndexRef:
+    """Splits the output tile groups into one run per row partition.
+
+    The runs have near-equal SparseCore cost
+    (``word_major_config.TileGroupCost``).
+
+    Args:
+      indices: Indices for gather.
+      valid_rows_mask: Mask indicating valid rows, padded to whole tile groups.
+      cfg: Word-major kernel config.
+
+    Returns:
+      The kernel's index refs: the runs' tile-group bounds and the gather
+      indices with invalid rows marked -1.
+    """
+    cost = word_major_config.TileGroupCost
+    group_rows = jnp.sum(
+        valid_rows_mask.reshape(cfg.num_tile_groups, -1), axis=-1, dtype=jnp.int32
+    )
+    group_partitions = _split_runs(group_rows * cost.ROW + cost.GROUP, cfg)
+    masked_indices = _masked_indices(indices, valid_rows_mask, cfg)
+    return word_major_refs.IndexRef(
+        group_partitions=group_partitions,
+        indices=jnp.pad(masked_indices, (0, cfg.index_padding), constant_values=-1),
+    )
+
+
+def word_major_main_kernel(
+    scalar_ref: word_major_refs.IndexRef,
+    in_hbm_ref: jax.Ref,
+    topk_weights_hbm_ref: jax.Ref,
+    out_hbm_ref: jax.Ref,
+    row_slots_hbm_ref: jax.Ref,
+    row_sources_hbm_ref: jax.Ref,
+    row_weights_hbm_ref: jax.Ref,
+    scratch_ref: word_major_refs.ScratchRef,
+    *,
+    cfg: word_major_config.WordMajorConfig,
+):
+    core_id = jax.lax.axis_index((cfg.core_axis_name, cfg.subcore_axis_name))
+    refs = word_major_refs.KernelRefs(
+        index=scalar_ref,
+        data=word_major_refs.DataRef(
+            source=in_hbm_ref,
+            topk_weights=topk_weights_hbm_ref,
+            out=out_hbm_ref,
+            row_slots=row_slots_hbm_ref,
+            row_sources=row_sources_hbm_ref,
+            row_weights=row_weights_hbm_ref,
+        ),
+        scratch=scratch_ref,
+    )
+    partitions_dma = pltpu.make_async_copy(
+        refs.index.group_partitions,
+        refs.scratch.partitions_vmem,
+        refs.scratch.sem.at[0],
+    )
+    partitions_dma.start()
+    partitions_dma.wait()
+
+    word_major_kernel.call_kernel_pipeline(
+        core_id=core_id,
+        row_partition_id=core_id // cfg.num_column_partitions,
+        refs=refs,
+        col_start=(core_id % cfg.num_column_partitions) * cfg.col_size,
+        cfg=cfg,
+    )
+
+
+def _ragged_gather_reduce_word_major(
+    x: jax.Array,
+    indices: jax.Array,
+    topk_weights: jax.Array,
+    valid_rows_mask: jax.Array,
+    cfg: word_major_config.WordMajorConfig,
+) -> jax.Array:
+    """The SparseCore gather-reduce with word-major reduction (see
+    ``word_major_kernel``)."""
+    padding = cfg.padded_input_size - cfg.input_size
+    topk_weights_f32 = jnp.pad(
+        topk_weights.astype(jnp.float32), (0, padding + cfg.index_padding)
+    )
+    valid_rows_mask = jnp.pad(valid_rows_mask, (0, padding), constant_values=False)
+    scalar = _preprocess_word_major(indices, valid_rows_mask, cfg)
+
+    vector_mesh = plsc.VectorSubcoreMesh(
+        num_cores=cfg.sc_info.num_cores,
+        num_subcores=cfg.sc_info.num_subcores,
+        core_axis_name=cfg.core_axis_name,
+        subcore_axis_name=cfg.subcore_axis_name,
+    )
+    row_list = cfg.num_tot_cores * cfg.row_list_region_size
+    out, *_ = core_map_helper.kernel(
+        functools.partial(word_major_main_kernel, cfg=cfg),
+        out_type=(
+            jax.ShapeDtypeStruct(
+                (
+                    cfg.padded_input_size // cfg.reduce_group_size,
+                    cfg.aligned_hidden_size,
+                ),
+                x.dtype,
+            ),
+            jax.ShapeDtypeStruct((row_list,), jnp.int32),
+            jax.ShapeDtypeStruct((row_list,), jnp.int32),
+            jax.ShapeDtypeStruct((row_list,), jnp.float32),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            use_tc_tiling_on_sc=True,
+            disable_bounds_checks=True,
+            needs_layout_passes=False,
+        ),
+        scratch_types=(word_major_refs.ScratchRef.create_scratch_types(cfg),),
+        mesh=vector_mesh,
+        name="sc_ragged_gather_reduce_v2",
+    )(scalar, x, topk_weights_f32)
+    return out[: cfg.output_size, : cfg.hidden_size]
+
+
 @jax.jit(static_argnames=("reduce_group_size",))
 def ragged_gather_reduce_v2(
     x: jax.Array,
@@ -201,6 +327,16 @@ def ragged_gather_reduce_v2(
     if cfg.should_fallback:
         return _fallback_implementation(
             x, indices, topk_weights, valid_rows_mask, reduce_group_size
+        )
+    if word_major_config.is_supported(cfg):
+        return _ragged_gather_reduce_word_major(
+            x,
+            indices,
+            topk_weights,
+            valid_rows_mask,
+            word_major_config.WordMajorConfig(
+                **{f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
+            ),
         )
 
     # Step 3: Pre-process inputs (weights, padding, row partitions).

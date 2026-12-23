@@ -171,6 +171,60 @@ class ScatterTest(jtu.JaxTestCase):
             except Exception as e:  # pylint: disable=broad-except
                 print(f"Skipping {name} correctness check due to error: {e}")
 
+    @parameterized.parameters(
+        dict(num_tokens=1024, topk=8, hot=1.0, dtype=jnp.bfloat16),
+        dict(num_tokens=16384, topk=8, hot=1.0, dtype=jnp.bfloat16),
+        dict(num_tokens=16384, topk=8, hot=6.0, dtype=jnp.bfloat16),
+        dict(num_tokens=16384, topk=4, hot=6.0, dtype=jnp.bfloat16),
+        dict(num_tokens=16384, topk=2, hot=6.0, dtype=jnp.bfloat16),
+        dict(num_tokens=32768, topk=1, hot=6.0, dtype=jnp.bfloat16),
+        dict(num_tokens=4096, topk=8, hot=6.0, dtype=jnp.float32),
+        dict(num_tokens=32768, topk=1, hot=6.0, dtype=jnp.float32),
+        dict(num_tokens=2048, topk=16, hot=6.0, dtype=jnp.float32),
+    )
+    def test_sc_ragged_gather_reduce_v2_expert_parallel_routing(
+        self, num_tokens, topk, hot, dtype
+    ):
+        """v2 is correct on one expert-parallel rank's combine: top-k of 256
+        experts, 16 of them local. A hot local expert set gives tokens up to k
+        local rows. On a 16-lane SparseCore (tpu7x) the top-8 bfloat16 cases run
+        the word-major kernel, exercising every per-word-row reduction shape it
+        has (specialized and generic) and runs of empty output tile groups
+        where tokens have none; the other cases, and every case on other
+        chips, run the row-chain kernel on the same routing.
+        """
+        num_experts, num_local, hidden = 256, 16, 6144
+        rng = np.random.default_rng(0)
+        logits = rng.gumbel(size=(num_tokens, num_experts))
+        logits[:, :num_local] += np.log(hot)
+        experts = np.argsort(-logits, axis=1)[:, :topk]
+        local = (experts < num_local).reshape(-1)
+        # The expert GMM output: local rows first, grouped by expert.
+        order = np.argsort(
+            np.where(local, experts.reshape(-1), num_local), kind="stable"
+        )
+        indices = np.empty_like(order)
+        indices[order] = np.arange(order.size)
+        key = jax.random.key(0)
+        x = jax.random.normal(key, (order.size, hidden), jnp.float32).astype(dtype)
+        topk_weights = jax.random.uniform(key, (order.size,), jnp.float32).astype(
+            jnp.bfloat16
+        )
+        indices = jnp.asarray(indices, jnp.int32)
+        valid_rows_mask = jnp.asarray(local)
+        desired = reference_ragged_gather_reduce(
+            x, indices, topk_weights, valid_rows_mask, topk
+        )
+        actual = ragged_gather_reduce_v2(
+            x, indices, topk_weights, valid_rows_mask, topk
+        )
+        np.testing.assert_allclose(
+            actual.astype(jnp.float32),
+            desired.astype(jnp.float32),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+
     def test_sc_ragged_gather_reduce_v2_narrow_hidden(self):
         """v2 is correct at a 768-wide hidden (a latent-MoE width), where the
         column split has to continue past the pipeline-depth preference until
