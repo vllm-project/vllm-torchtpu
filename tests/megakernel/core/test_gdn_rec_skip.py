@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -51,7 +52,10 @@ from vllm_torchtpu.megakernel.core.planner import plan
 from vllm_torchtpu.megakernel.core.spec import LayerType, ModelSpec, SmallField
 
 
-def test_kern_rec_skip_tunable_default_off_and_gate() -> None:
+def test_kern_rec_skip_tunable_default_off_and_gate(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gdn_rec, "_WARNED_KSKIP", set())
     tiles_off = Tiles()
     tiles_on = Tiles().with_modules({"gdn": {"kern_rec_skip": True}})
     assert not tiles_off.module("gdn").kern_rec_skip
@@ -62,39 +66,46 @@ def test_kern_rec_skip_tunable_default_off_and_gate() -> None:
         ex=SimpleNamespace(live_rows=1, VER=True, resolved_tiles=tiles_off),
         extra=extra,
     )
-    assert not gdn_rec._kern_rec_skip_on(ctx_off)
-
     ctx_on = SimpleNamespace(
         ex=SimpleNamespace(live_rows=1, VER=True, resolved_tiles=tiles_on),
         extra=extra,
     )
-    assert gdn_rec._kern_rec_skip_on(ctx_on)
-    assert gdn_rec._kern_rec_skip_on(
-        ctx_off, cast(Any, SimpleNamespace(kern_rec_skip=True))
-    )
-    assert not gdn_rec._kern_rec_skip_on(
-        ctx_on, cast(Any, SimpleNamespace(kern_rec_skip=False))
-    )
+    with caplog.at_level(logging.WARNING, logger=gdn_rec.__name__):
+        assert not gdn_rec._kern_rec_skip_on(ctx_off)
+        assert gdn_rec._kern_rec_skip_on(ctx_on)
+        assert gdn_rec._kern_rec_skip_on(
+            ctx_off, cast(Any, SimpleNamespace(kern_rec_skip=True))
+        )
+        assert not gdn_rec._kern_rec_skip_on(
+            ctx_on, cast(Any, SimpleNamespace(kern_rec_skip=False))
+        )
+        assert not caplog.records
 
-    # Requires live_rows == 1, VER == True, and "live_rows" in ctx.extra.
-    assert not gdn_rec._kern_rec_skip_on(
-        SimpleNamespace(
-            ex=SimpleNamespace(live_rows=0, VER=True, resolved_tiles=tiles_on),
-            extra=extra,
+        # Requires live_rows == 1, VER == True, and "live_rows" in ctx.extra;
+        # each unsatisfied combination logs a warning once and falls back.
+        unsatisfied = [
+            SimpleNamespace(
+                ex=SimpleNamespace(live_rows=0, VER=True, resolved_tiles=tiles_on),
+                extra=extra,
+            ),
+            SimpleNamespace(
+                ex=SimpleNamespace(live_rows=1, VER=False, resolved_tiles=tiles_on),
+                extra=extra,
+            ),
+            SimpleNamespace(
+                ex=SimpleNamespace(live_rows=1, VER=True, resolved_tiles=tiles_on),
+                extra={},
+            ),
+        ]
+        for ctx in unsatisfied:
+            assert not gdn_rec._kern_rec_skip_on(ctx)
+        assert len(caplog.records) == 3
+        assert all(
+            "kern_rec_skip=True has no effect" in r.message for r in caplog.records
         )
-    )
-    assert not gdn_rec._kern_rec_skip_on(
-        SimpleNamespace(
-            ex=SimpleNamespace(live_rows=1, VER=False, resolved_tiles=tiles_on),
-            extra=extra,
-        )
-    )
-    assert not gdn_rec._kern_rec_skip_on(
-        SimpleNamespace(
-            ex=SimpleNamespace(live_rows=1, VER=True, resolved_tiles=tiles_on),
-            extra={},
-        )
-    )
+        # Repeated call with the same unsatisfied condition does not re-warn.
+        assert not gdn_rec._kern_rec_skip_on(unsatisfied[0])
+        assert len(caplog.records) == 3
 
 
 class _FakeGDNStream:

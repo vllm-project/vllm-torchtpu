@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import jax
@@ -507,12 +508,15 @@ def gdn_rec_chunked(ctx: Any, gp: GDNParams, o: Any, slot: Any) -> None:
             rec_chunk(ctx, gp, o, NF, s, True).start()
 
 
+logger = logging.getLogger(__name__)
+
 # Pad-request recurrence skip (`GDNTunables.kern_rec_skip`, default off): under
 # live-row mode 1 (`ExecSpec.live_rows == 1`, `VER=True`), skips pad requests'
 # recurrence compute using static per-request row offsets guarded by
 # `pl.when(req_live(ctx, s))`.
 # (B, T, vh) per traced flag-on recurrence (tests / engagement).
 GDN_KSKIP_TRACES: list[tuple[int, int, int]] = []
+_WARNED_KSKIP: set[tuple[Any, ...]] = set()
 
 
 def _kern_rec_skip_on(ctx: Any, gp: GDNParams | None = None) -> bool:
@@ -520,7 +524,26 @@ def _kern_rec_skip_on(ctx: Any, gp: GDNParams | None = None) -> bool:
         enabled = bool(gp.kern_rec_skip)
     else:
         enabled = bool(ctx.ex.resolved_tiles.module("gdn").kern_rec_skip)
-    return enabled and live_on(ctx) and ctx.ex.live_rows == 1 and bool(ctx.ex.VER)
+    if not enabled:
+        return False
+    has_live = live_on(ctx)
+    live_rows = ctx.ex.live_rows
+    ver = bool(ctx.ex.VER)
+    if has_live and live_rows == 1 and ver:
+        return True
+    key = (has_live, live_rows, ver)
+    if key not in _WARNED_KSKIP:
+        _WARNED_KSKIP.add(key)
+        logger.warning(
+            "GDNTunables.kern_rec_skip=True has no effect "
+            "(requires live_rows == 1, VER=True, and 'live_rows' in ctx.extra; "
+            "got live_rows=%r, VER=%r, live_on=%r); falling back to standard "
+            "recurrence.",
+            live_rows,
+            ver,
+            has_live,
+        )
+    return False
 
 
 def gdn_rec_kskip(ctx: Any, gp: GDNParams, u: Any, ybuf: Any, slot: Any) -> None:
