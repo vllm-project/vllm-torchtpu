@@ -7241,12 +7241,13 @@ def _moe_tail_up_kernel(table, routed, rstd, norm, up, partial, partner, prefix,
 
 
 def moe_tail_up(routed, partial, partner, prefix_local, length, latent_up, latent_norm, slot, *, axis_name, eps,
-                n, into=None):
+                n, into=None, row_sums=None):
     """Inside ``shard_map``: ``_moe_sp_tail(routed, _moe_sp_shared_pair_sum(partial, partner), ...)``
     with layer ``slot`` of the stacked ``latent_up`` / ``latent_norm``, the same values, in one kernel
-    (``_moe_tail_up_kernel``) that reads each weight column once. The norm's row sums stay in XLA.
-    ``into``: a ``[rows, width]`` BF16 buffer the kernel writes the output in place of (never read), so
-    the output takes that buffer and its tiling. TPU only (explicit MXU ops)."""
+    (``_moe_tail_up_kernel``) that reads each weight column once. The norm's row sums are XLA's
+    unless given. ``into``: a ``[rows, width]`` BF16 buffer the kernel writes the output in place of (never read), so
+    the output takes that buffer and its tiling. ``row_sums``: the routed rows' sums of squares
+    (``[rows]`` F32) for the norm, if summed elsewhere. TPU only (explicit MXU ops)."""
     rows, hidden = routed.shape
     width = latent_up.shape[2]
     if (rows != TAIL_UP_MXUS * TAIL_UP_ACCUMULATORS * TAIL_UP_CHUNK or hidden % 256
@@ -7259,7 +7260,10 @@ def moe_tail_up(routed, partial, partner, prefix_local, length, latent_up, laten
             raise ValueError(f"the latent-up kernel reads F32 {name} rows, not {x.dtype}")
     rank = jax.lax.axis_index(axis_name)
     valid_rows = sp_token_index(rank, jnp.arange(rows), window_stripe(rows), n) < length.reshape(())
-    rstd = jax.lax.rsqrt(jnp.mean(routed * routed, axis=1, keepdims=True) + eps)
+    if row_sums is None:
+        rstd = jax.lax.rsqrt(jnp.mean(routed * routed, axis=1, keepdims=True) + eps)
+    else:
+        rstd = jax.lax.rsqrt(row_sums[:, None] / hidden + eps)
     norm = jax.lax.dynamic_index_in_dim(latent_norm, slot[0], keepdims=False)[:, :hidden]
     table = jnp.stack([slot[0], rank % 2 * rows]).astype(jnp.int32)
     hbm, vmem = pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.VMEM)

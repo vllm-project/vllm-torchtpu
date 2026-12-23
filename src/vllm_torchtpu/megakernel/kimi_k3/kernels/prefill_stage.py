@@ -978,16 +978,18 @@ def _mla_gated_output(x, w_gate, attended_t, w_o, slot, prefix, mine):
 
 
 # Windows whose stage group ops take the MLA layer's query, KV and index-key down-projections (with their norms'
-# row sums) in xla_forms' kernels at 1024 rows a rank: the forms
+# row sums), the MoE router and the routed rows' norm sums in xla_forms' kernels at 1024 rows a rank: the forms
 # below are those of XLA's fusions of them on device (each fusion's compiled K windows and reduction order, read
 # from the device's own compile; libtpu 0.0.50, O1; recheck after a compiler upgrade).
 STAGE_DOT_FORM_WINDOWS = frozenset({8192})  # every path of these windows, the debug and flash ones too
-# The families taken in those kernels (the others stay XLA's): any subset of these names.
-STAGE_DOT_FORMS = ("q_a", "kv_a", "index_key")
+# The families taken in those kernels (the others stay XLA's): any subset of these five names.
+STAGE_DOT_FORMS = ("q_a", "kv_a", "index_key", "router", "routed_sum")
 Q_A_WINDOW = 1280  # K window of the query down-projection
 Q_A_SUM_WINDOW = 512  # its fused square sum's column window
 KV_A_WINDOW = 1536  # K window of the KV down-projection
 INDEX_KEY_WINDOW = 768  # K window of the index key projection (its BF16 row sum in one lane tile)
+ROUTER_WINDOW = 896  # K window of the router
+ROUTED_SUM_WINDOW = 1280  # lane window of the routed rows' square sums (the MoE tail's norm)
 
 
 def _dot_form_latents(x, families, slot, projections, *, eps, index_keys):
@@ -1495,6 +1497,7 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
     if v2: capacity = seq_len * 16      # the v2 prefill MoE keeps every route (it runs the list in passes of v2_entry.CHUNK): no fallback, so no dropping
     tables = k.mesh_ring_tables(mesh)
     tail_up = n == 8 and seq_len in k.TAIL_UP_WINDOWS
+    dot_forms = n == 8 and seq_len in STAGE_DOT_FORM_WINDOWS
     if page_ring is not None and not v2:
         raise ValueError("the prefix page ring runs in the v2 prefill MoE's GU kernel")
     prepare, ring_specs = page_ring if page_ring is not None else (None, ())
@@ -1506,8 +1509,11 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
             w[name] = w[name][slot[0]]
         rank = jax.lax.axis_index("k3_sp")
         x = hidden[0]
-        logits = jax.lax.dot_general(
-            x, w["router"], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        if dot_forms and "router" in STAGE_DOT_FORMS:
+            ((logits, _),) = xla_forms.dots(x, [families["router"][0]], slot[0], [xla_forms.Product(ROUTER_WINDOW)])
+        else:
+            logits = jax.lax.dot_general(
+                x, w["router"], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
         raw = jax.nn.sigmoid(logits)
         latent_local, local_ids, local_probs = fused.latent_down_packed(
             x, w["latent_down"], slot, raw, w["router_bias"], rank.reshape(1), length, ranks=n)
@@ -1541,9 +1547,12 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
                 tables, tokens=seq_len, capacity=capacity, collective_id=collective_id,
             )
         if tail_up:
+            row_sums = None
+            if dot_forms and "routed_sum" in STAGE_DOT_FORMS:
+                row_sums = xla_forms.row_square_sums(reduced, ROUTED_SUM_WINDOW)
             output = k.moe_tail_up(reduced, shared, partner, prefix[0], length, families["latent_up"][0],
                                    families["latent_norm"][0], slot, axis_name="k3_sp", eps=eps, n=n,
-                                   into=None if into is None else into[0])
+                                   into=None if into is None else into[0], row_sums=row_sums)
         else:
             shared = k._moe_sp_shared_pair_sum(shared, partner, "k3_sp")
             output = k._moe_sp_tail(reduced, shared, prefix[0], length, w, axis_name="k3_sp",
