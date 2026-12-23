@@ -485,22 +485,10 @@ class TestTpuPlatform:
     def test_check_and_update_config_disables_cuda_pass_config_attrs(
         self, mock_prepare_env, mock_apply_patches, vllm_config
     ):
-        all_pass_attrs = (
-            "fuse_norm_quant",
-            "fuse_act_quant",
-            "fuse_attn_quant",
-            "eliminate_noops",
-            "fuse_allreduce_rms",
-            "fuse_act_padding",
-            "fuse_rope_kvcache",
-            "fuse_rope_kvcache_cat_mla",
-            "fuse_qk_norm_rope_kvcache",
-            "enable_qk_norm_rope_fusion",
-            "fuse_mla_dual_rms_norm",
+        all_pass_attrs = tuple(
+            f.name for f in dataclasses.fields(PassConfig) if f.type is bool
         )
-        pass_config_fields = {f.name for f in dataclasses.fields(PassConfig)}
-        for attr in all_pass_attrs:
-            assert attr in pass_config_fields
+        assert all_pass_attrs
 
         pass_config = PassConfig()
         for attr in all_pass_attrs:
@@ -1917,6 +1905,7 @@ def test_check_and_update_config_keeps_declared_splitting_ops(
         )
 
     assert vllm_config.compilation_config.splitting_ops == expected
+    assert vllm_config.compilation_config.pass_config.fuse_rope_kvcache_cat_mla is False
     # Running the hook again neither drops nor duplicates a boundary.
     TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.compilation_config.splitting_ops == expected
