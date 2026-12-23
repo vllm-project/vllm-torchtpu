@@ -486,3 +486,40 @@ def test_reap_worker_session_holds_the_pid_until_the_group_kill(monkeypatch, tmp
     assert at_release == [(None, "Z")]
     assert at_group_kill == [(None, "Z")]
     assert proc.returncode == -15
+
+
+def test_isolated_tpu_launch_env(monkeypatch):
+    """isolated_tpu_launch_env clears bootstrap vars inside and restores after."""
+    for idx, key in enumerate(tpu_test_utils._TPU_LAUNCH_ENV_KEYS):
+        if idx % 2 == 0:
+            monkeypatch.setenv(key, f"val-{idx}")
+        else:
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("UNRELATED_TEST_VAR", "keep")
+
+    with tpu_test_utils.isolated_tpu_launch_env():
+        for key in tpu_test_utils._TPU_LAUNCH_ENV_KEYS:
+            assert key not in os.environ
+            os.environ[key] = "mutated"
+        assert os.environ["UNRELATED_TEST_VAR"] == "keep"
+
+    for idx, key in enumerate(tpu_test_utils._TPU_LAUNCH_ENV_KEYS):
+        if idx % 2 == 0:
+            assert os.environ[key] == f"val-{idx}"
+        else:
+            assert key not in os.environ
+    assert os.environ["UNRELATED_TEST_VAR"] == "keep"
+
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        tpu_test_utils.isolated_tpu_launch_env(),
+    ):
+        for key in tpu_test_utils._TPU_LAUNCH_ENV_KEYS:
+            os.environ[key] = "mutated-on-error"
+        raise RuntimeError("boom")
+
+    for idx, key in enumerate(tpu_test_utils._TPU_LAUNCH_ENV_KEYS):
+        if idx % 2 == 0:
+            assert os.environ[key] == f"val-{idx}"
+        else:
+            assert key not in os.environ
