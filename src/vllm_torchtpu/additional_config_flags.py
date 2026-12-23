@@ -79,6 +79,11 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Run due young-generation (gen-0 / gen-1) host GC passes on the main thread
+# while waiting on inter-process queues or async D2H token copies. Off by
+# default. Host-only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+GC_AT_WAITS_KEY = "tpu_gc_at_waits"
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:
@@ -158,6 +163,11 @@ def defer_kv_connector_init_enabled(vllm_config: "VllmConfig | None") -> bool:
     return additional_config_bool(
         vllm_config, DEFER_KV_CONNECTOR_INIT_KEY, default=True
     )
+
+
+def gc_at_waits_enabled(vllm_config: "VllmConfig | None") -> bool:
+    """Returns whether young-generation GC at wait boundaries is enabled."""
+    return additional_config_bool(vllm_config, GC_AT_WAITS_KEY, default=False)
 
 
 # The local directory MoE routing counts are written to (moe_routing_counts.py);

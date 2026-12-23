@@ -1278,9 +1278,11 @@ class TpuPlatform(Platform):
             additional_config_flags.NEWREQ_BLKARR_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
-        # Likewise for a non-bool CPU pinning or deferred KV connector value.
+        # Likewise for a non-bool CPU pinning, deferred KV connector, or
+        # wait-boundary GC value.
         cpu_pinning.enabled(vllm_config)
         additional_config_flags.defer_kv_connector_init_enabled(vllm_config)
+        additional_config_flags.gc_at_waits_enabled(vllm_config)
         # And a routing counts directory that is not a local path.
         additional_config_flags.moe_routing_counts_dir(vllm_config)
         # Validate RL Raiden additional_config keys before any worker starts

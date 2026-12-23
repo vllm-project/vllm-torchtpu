@@ -115,6 +115,10 @@ Removed context-parallel variables. Startup fails while any of them is set:
 
 `--additional-config '{"tpu_newreq_blkarr": true}'` (default `false`) packs `NewRequestData.block_ids` into a single int32 buffer during pickling and unpacks per-group `array.array('i')` on workers. A non-bool value fails at startup. Host-only serialization optimization, so it is excluded from the compile cache key. Off by default as a temporary fallback until the pinned vLLM includes upstream [vllm-project/vllm#75084](https://github.com/vllm-project/vllm/pull/75084) (at which point this key is removed; before then, it becomes default-on once an end-to-end long-context high-concurrency A/B shows a net host-CPU / TTFT win with zero regressions). See [Packed NewRequestData.block_ids](../developers_guide/newreq_blkarr.md).
 
+### Host GC scheduling at waits
+
+`--additional-config '{"tpu_gc_at_waits": true}'` (default `false`, experimental opt-in) runs due CPython young-generation garbage collections (generation 0, or generation 1 when its count is one short of its threshold) on the main thread during existing wait boundaries—`SpinCondition.wait`, `FutureWrapper.wait_briefly`, and pending `AsyncTPUCopyState.wait`—whenever `gc.isenabled()` is true and generation 0 has reached at least half its threshold. By draining young-generation GC while the host is already waiting on inter-process queues or device-to-host token copies, it avoids triggering automatic young-generation collections mid-step on the host critical path. Generation 2 stays under CPython's default policy. A non-bool value fails at startup. The setting is host-only and is excluded from the compile cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`). It remains off by default until A/B serving benchmarks confirm consistent ITL/TPOT tail-latency improvement with no throughput regression across standard TPU workloads.
+
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
 | Variable | Default | Description |
