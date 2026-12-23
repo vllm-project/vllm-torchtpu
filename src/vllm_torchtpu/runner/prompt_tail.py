@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Worker-side ``PromptTail`` container and admissibility checks for
-``VLLM_TPU_PD_PROMPT_TAIL``.
+``additional_config.pd_prompt_tail``.
 
 ``len(PromptTail)`` equals the full prompt length so length readers stay
 unchanged. Indexing or slicing at or above ``start`` returns the shipped tail
@@ -27,36 +27,21 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from vllm_torchtpu import envs
-from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.additional_config_flags import (
+    MIN_PD_PROMPT_TAIL_WINDOW as MIN_TOKENS_BELOW_COMPUTED,
+)
+from vllm_torchtpu.additional_config_flags import (
+    pd_prompt_tail_window,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-logger = init_logger(__name__)
-
-# Minimum tail margin below num_computed_tokens required by decode workers.
-MIN_TOKENS_BELOW_COMPUTED = 16
-
 
 class PromptTailError(RuntimeError):
     pass
-
-
-class WorkerTailStats:
-    """Worker-side engagement counters for accepted ``PromptTail`` admissions."""
-
-    LOG_EVERY = 100
-    accepted = 0
-    tokens_not_received = 0
-
-    @classmethod
-    def record(cls, tail: PromptTail) -> bool:
-        cls.accepted += 1
-        cls.tokens_not_received += tail.start
-        return cls.accepted == 1 or cls.accepted % cls.LOG_EVERY == 0
 
 
 class PromptTail:
@@ -81,8 +66,8 @@ class PromptTail:
     def _early(self, what: str) -> PromptTailError:
         return PromptTailError(
             f"{what} reads prompt positions below {self.start}, which were not "
-            f"shipped to this worker (VLLM_TPU_PD_PROMPT_TAIL; prompt length "
-            f"{self.length}). Turn the flag off for this workload."
+            f"shipped to this worker (additional_config.pd_prompt_tail; prompt "
+            f"length {self.length}). Turn the option off for this workload."
         )
 
     def __getitem__(self, idx: int | slice) -> Any:
@@ -159,15 +144,19 @@ def early_prompt_readers(nrd: Any) -> list[str]:
 
 
 def check_admissible(
-    new_req: Any, num_computed_tokens: int, spec_method: str | None
+    new_req: Any,
+    num_computed_tokens: int,
+    spec_method: str | None,
+    *,
+    min_margin: int = MIN_TOKENS_BELOW_COMPUTED,
 ) -> None:
     """Validate worker-side that a request carrying a ``PromptTail`` will not
     read prompt positions below ``tail.start``."""
     tail = new_req.prompt_token_ids
     problems: list[str] = []
-    if num_computed_tokens - tail.start < MIN_TOKENS_BELOW_COMPUTED:
+    if num_computed_tokens - tail.start < min_margin:
         problems.append(
-            f"tail starts at {tail.start}, within {MIN_TOKENS_BELOW_COMPUTED} of "
+            f"tail starts at {tail.start}, within {min_margin} of "
             f"num_computed_tokens {num_computed_tokens}"
         )
     if spec_method == "ngram":
@@ -180,9 +169,13 @@ def check_admissible(
         )
 
 
+# TODO(https://github.com/vllm-project/vllm/pull/77256): Remove this wrapper
+# once the pinned vLLM supports prompt_token_ids_offset in
+# InputBatch.add_request / RequestState.add_request.
 def _install_prompt_tail_add_request(batch: Any) -> None:
     """Wrap ``InputBatch.add_request`` to stage ``PromptTail`` via a
-    zero-strided full-length view and then copy only ``[start, length)``."""
+    zero-strided full-length view (writing zeros across ``[0, length)``) and
+    then overwrite ``[start, length)`` with ``tail``."""
     if getattr(batch, "_tpu_prompt_tail_wrapped", False):
         return
     orig = batch.add_request
@@ -212,53 +205,55 @@ def _install_prompt_tail_add_request(batch: Any) -> None:
     batch._tpu_prompt_tail_wrapped = True
 
 
+def _required_margin(runner: Any) -> int:
+    lookback = getattr(runner, "_token_lookback", None)
+    lookback_span = (
+        int(lookback.depth) + int(lookback.extra_spec_cols)
+        if lookback is not None
+        else 0
+    )
+    return max(MIN_TOKENS_BELOW_COMPUTED, lookback_span)
+
+
 def prepare_prompt_tails(
     runner: TPUModelRunner, scheduler_output: SchedulerOutput
 ) -> None:
-    """Accept prompts shipped as ``PromptTail`` (``VLLM_TPU_PD_PROMPT_TAIL``)
-    and validate no admitted or re-entering request reads below its tail."""
-    tail_on = envs.VLLM_TPU_PD_PROMPT_TAIL > 0
+    """Accept prompts shipped as ``PromptTail`` (``additional_config.pd_prompt_tail``)
+    and validate no admitted or cached request reads below its tail."""
+    tail_on = pd_prompt_tail_window(getattr(runner, "vllm_config", None)) > 0
+    min_margin = _required_margin(runner)
     for new_req in scheduler_output.scheduled_new_reqs:
         if isinstance(new_req.prompt_token_ids, PromptTail):
             if not tail_on:
                 raise PromptTailError(
                     f"request {new_req.req_id} arrived with a "
                     f"{new_req.prompt_token_ids!r} but this worker's "
-                    "VLLM_TPU_PD_PROMPT_TAIL is 0"
+                    "additional_config.pd_prompt_tail is 0"
                 )
             spec_method = (
                 runner.speculative_config.method if runner.speculative_config else None
             )
-            check_admissible(new_req, new_req.num_computed_tokens, spec_method)
-            if WorkerTailStats.record(new_req.prompt_token_ids):
-                logger.info(
-                    "PD prompt tail (worker): accepted %d tails, %d prompt "
-                    "tokens not received (latest %r)",
-                    WorkerTailStats.accepted,
-                    WorkerTailStats.tokens_not_received,
-                    new_req.prompt_token_ids,
-                )
+            check_admissible(
+                new_req,
+                new_req.num_computed_tokens,
+                spec_method,
+                min_margin=min_margin,
+            )
+            runner._pd_prompt_tail_accepted = (
+                getattr(runner, "_pd_prompt_tail_accepted", 0) + 1
+            )
     if not tail_on:
         return
     cached = scheduler_output.scheduled_cached_reqs
-    in_batch = runner.input_batch.req_id_to_index
-    resumed = cached.resumed_req_ids
-    all_token_ids = cached.all_token_ids
     for i, req_id in enumerate(cached.req_ids):
         state = runner.requests.get(req_id)
         if state is None or not isinstance(state.prompt_token_ids, PromptTail):
             continue
         tail = state.prompt_token_ids
-        if req_id in in_batch and req_id not in resumed:
-            continue
-        if cached.num_computed_tokens[i] - tail.start >= MIN_TOKENS_BELOW_COMPUTED:
-            continue
-        full = all_token_ids.get(req_id)
-        if full is None or len(full) < tail.length:
+        if cached.num_computed_tokens[i] - tail.start < min_margin:
             raise PromptTailError(
-                f"request {req_id} re-enters the batch at num_computed_tokens "
-                f"{cached.num_computed_tokens[i]}, below its {tail!r}, and "
-                "the scheduler did not ship its token ids"
+                f"cached request {req_id} has num_computed_tokens "
+                f"{cached.num_computed_tokens[i]}, within {min_margin} of "
+                f"{tail!r}"
             )
-        state.prompt_token_ids = list(full[: tail.length])
     _install_prompt_tail_add_request(runner.input_batch)

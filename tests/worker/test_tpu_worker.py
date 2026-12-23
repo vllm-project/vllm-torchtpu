@@ -1789,17 +1789,7 @@ def _check_engine_patches():
     from vllm.v1.engine import core
 
     assert _PARENT_MARKER not in patch_registry._applied
-    # Knob-gated engine-core patches only install when enabled on a matching
-    # engine (e.g., VLLM_TPU_PD_PROMPT_TAIL > 0 on a kv_consumer) and do not
-    # run in worker_init.
-    optional_engine_patches = {
-        "vllm_torchtpu.core.pd_prompt_tail:patch_new_request_data_for_prompt_tail",
-    }
-    expected = {
-        p.target
-        for p in patch_registry.PATCHES
-        if "engine_core" in p.stages and p.target not in optional_engine_patches
-    }
+    expected = {p.target for p in patch_registry.PATCHES if "engine_core" in p.stages}
     assert expected <= patch_registry._applied
     assert (
         core.resolve_kv_cache_block_sizes is kv_cache_utils.resolve_kv_cache_block_sizes

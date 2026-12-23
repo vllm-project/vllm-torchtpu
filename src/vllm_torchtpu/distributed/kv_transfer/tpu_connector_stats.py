@@ -83,6 +83,10 @@ class TpuKVConnectorStats(KVConnectorStats):
         self.data["runner_cpu_issue_seconds"].extend(cpu_samples)
         self.data["runner_device_elapsed_seconds"].extend(device_samples)
 
+    def record_prompt_tail_requests(self, count: int) -> None:
+        if count > 0:
+            self.data["prompt_tail_requests"].append(count)
+
     def reset(self):
         # Must be serializable
         self.data: dict[str, list[float | int | tuple[str, str, float]]] = {
@@ -90,6 +94,7 @@ class TpuKVConnectorStats(KVConnectorStats):
             "decode_queue_length": [],
             "runner_cpu_issue_seconds": [],
             "runner_device_elapsed_seconds": [],
+            "prompt_tail_requests": [],
         }
 
     def clone_and_reset(self) -> "TpuKVConnectorStats":
@@ -117,6 +122,9 @@ class TpuKVConnectorStats(KVConnectorStats):
             "Decode queue length": int(decode_queue_length.max())
             if decode_queue_length.size > 0
             else 0,
+            "Prompt tail requests": int(
+                sum(self.data.get("prompt_tail_requests", []))
+            ),
         }
 
     def is_empty(self) -> bool:

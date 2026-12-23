@@ -892,6 +892,7 @@ class TPUModelRunner(GPUModelRunner):
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
     _token_lookback: token_lookback.TokenLookbackBuffer | None = None
+    _pd_prompt_tail_accepted: int = 0
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _trace_replay: trace_replay.TraceReplayTracker | None = None
@@ -1623,6 +1624,8 @@ class TPUModelRunner(GPUModelRunner):
                 wait_for_save_with_nan_check(connector, nan_check)
 
     def get_finished_kv_transfers(self, scheduler_output):
+        prompt_tail_accepted = self._pd_prompt_tail_accepted
+        self._pd_prompt_tail_accepted = 0
         if not has_kv_transfer_group():
             self._stage_timing.take_samples()
             return None, None, set(), None, set(), None, None
@@ -1652,13 +1655,16 @@ class TPUModelRunner(GPUModelRunner):
         worker_meta = kv_connector.build_connector_worker_meta()
         kv_connector_stats = kv_connector.get_kv_connector_stats()
         cpu_samples, device_samples = self._stage_timing.take_samples()
-        if cpu_samples or device_samples:
+        if cpu_samples or device_samples or prompt_tail_accepted:
             # Preserve connector-owned stats; discard timings without a TPU sink.
             stats_to_visit = [kv_connector_stats]
             while stats_to_visit:
                 stats = stats_to_visit.pop()
                 if isinstance(stats, TpuKVConnectorStats):
-                    stats.record_runner_timings(cpu_samples, device_samples)
+                    if cpu_samples or device_samples:
+                        stats.record_runner_timings(cpu_samples, device_samples)
+                    if prompt_tail_accepted:
+                        stats.record_prompt_tail_requests(prompt_tail_accepted)
                     break
                 if isinstance(stats, MultiKVConnectorStats):
                     stats_to_visit.extend(stats.data.values())

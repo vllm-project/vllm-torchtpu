@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for VLLM_TPU_PD_PROMPT_TAIL (engine-core + worker halves)."""
+"""CPU unit tests for additional_config.pd_prompt_tail (scheduler + worker)."""
 
 from __future__ import annotations
 
@@ -20,16 +20,34 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 from vllm.sampling_params import SamplingParams
-from vllm.v1.core.sched.output import CachedRequestData, NewRequestData
+from vllm.v1.core.sched.output import (
+    CachedRequestData,
+    NewRequestData,
+    SchedulerOutput,
+)
+from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import LogitsProcessors
 
+from vllm_torchtpu.additional_config_flags import (
+    PD_PROMPT_TAIL_KEY,
+    pd_prompt_tail_window,
+)
 from vllm_torchtpu.core import pd_prompt_tail
+from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
+    TpuKVConnectorStats,
+)
+from vllm_torchtpu.runner import min_tokens
 from vllm_torchtpu.runner.prompt_tail import (
     PromptTail,
     PromptTailError,
     check_admissible,
     prepare_prompt_tails,
 )
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import InputBatch
 
 
 def _make_nrd(
@@ -53,6 +71,42 @@ def _make_nrd(
     )
 
 
+def _make_cfg(
+    *,
+    window: int | bool | str | None = 64,
+    kv_role: str = "kv_consumer",
+    kv_load_failure_policy: str = "fail",
+    logits_processors=None,
+    spec_method: str | None = None,
+) -> SimpleNamespace:
+    extra = {} if window is None else {PD_PROMPT_TAIL_KEY: window}
+    return SimpleNamespace(
+        additional_config=extra,
+        kv_transfer_config=SimpleNamespace(
+            kv_role=kv_role,
+            kv_load_failure_policy=kv_load_failure_policy,
+        ),
+        model_config=SimpleNamespace(logits_processors=logits_processors),
+        speculative_config=(
+            SimpleNamespace(method=spec_method) if spec_method is not None else None
+        ),
+    )
+
+
+class TestAdditionalConfigValidation:
+    def test_pd_prompt_tail_window_validation_and_hash_ignore(self):
+        assert PD_PROMPT_TAIL_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+        assert pd_prompt_tail_window(None) == 0
+        assert pd_prompt_tail_window(_make_cfg(window=None)) == 0
+        assert pd_prompt_tail_window(_make_cfg(window=0)) == 0
+        assert pd_prompt_tail_window(_make_cfg(window=16)) == 16
+        assert pd_prompt_tail_window(_make_cfg(window=64)) == 64
+
+        for bad in (True, False, "64", -1, 1, 8, 15):
+            with pytest.raises(ValueError, match=PD_PROMPT_TAIL_KEY):
+                pd_prompt_tail_window(_make_cfg(window=bad))
+
+
 class TestPromptTailContainer:
     def test_indexing_slicing_pickle_and_zeros(self):
         full = list(range(100))
@@ -69,7 +123,12 @@ class TestPromptTailContainer:
         assert restored[60:100] == full[60:]
 
         z = tail.zeros()
-        assert z.shape == (100,) and z.dtype == np.int32 and int(z.sum()) == 0
+        assert (
+            z.shape == (100,)
+            and z.dtype == np.int32
+            and z.strides == (0,)
+            and int(z.sum()) == 0
+        )
 
     def test_early_reads_fail_loudly(self):
         tail = PromptTail(100, 60, list(range(60, 100)))
@@ -89,7 +148,7 @@ class TestPromptTailContainer:
             PromptTail(100, 60, [1, 2, 3])
 
 
-class TestEngineCoreTrimming:
+class TestSchedulerTrimming:
     def test_tail_new_request_data_trims_prompt_and_prefill(self):
         nrd = _make_nrd(prompt_len=200, num_computed=180)
         out = pd_prompt_tail.tail_new_request_data(nrd, window=64)
@@ -97,90 +156,84 @@ class TestEngineCoreTrimming:
         assert out.prefill_token_ids is out.prompt_token_ids
         assert out.prompt_token_ids.start == 116
         assert len(out.prompt_token_ids) == 200
+        assert out.prompt_token_ids[116:200] == list(range(1116, 1200))
         # vLLM v0.34.0 gpu_model_runner reads prefill_token_ids[prompt_len:].
         assert list(out.prefill_token_ids[out.prompt_len :]) == []
 
     def test_ineligible_requests_keep_full_prompt(self):
-        # Penalty set
         nrd_pen = _make_nrd(presence_penalty=0.5)
         assert pd_prompt_tail.eligible(nrd_pen) is False
-        # thinking_token_budget set
         nrd_think = _make_nrd(thinking_token_budget=64)
         assert pd_prompt_tail.eligible(nrd_think) is False
-        # Resumed request with generated output tokens
         nrd_resumed = _make_nrd(extra_output=3)
         assert pd_prompt_tail.eligible(nrd_resumed) is False
-        # Short computed prefix (start <= 0)
         nrd_short = _make_nrd(prompt_len=200, num_computed=40)
         pd_prompt_tail.tail_new_request_data(nrd_short, window=64)
         assert isinstance(nrd_short.prompt_token_ids, list)
 
-    def test_patch_refusals(self, monkeypatch):
-        cfg = SimpleNamespace(
-            kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
-            model_config=SimpleNamespace(logits_processors=None),
-            speculative_config=None,
+    def test_refusal_reasons(self):
+        assert pd_prompt_tail._refusal(None) == "no vllm_config"
+        assert (
+            pd_prompt_tail._refusal(_make_cfg(kv_role="kv_producer"))
+            == "not a kv_consumer engine"
         )
-        monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "0")
-        assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is False
-        monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "8")
-        with pytest.raises(ValueError, match="VLLM_TPU_PD_PROMPT_TAIL"):
-            pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg)
-        monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "64")
-        assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is False
-        cfg.kv_transfer_config.kv_role = "kv_consumer"
-        cfg.model_config.logits_processors = [object()]
-        assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is False
-        cfg.model_config.logits_processors = None
-        cfg.speculative_config = SimpleNamespace(method="ngram")
-        assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is False
-
-    def test_patch_installs_wrapper_and_is_idempotent(self, monkeypatch):
-        from vllm.v1.core.sched import output as sched_output
-
-        cls = sched_output.NewRequestData
-        orig_from_request = cls.__dict__["from_request"]
-        monkeypatch.setattr(cls, "from_request", orig_from_request)
-        monkeypatch.setattr(cls, "_tpu_prompt_tail_patch", False, raising=False)
-        monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "64")
-
-        cfg = SimpleNamespace(
-            kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
-            model_config=SimpleNamespace(logits_processors=None),
-            speculative_config=None,
+        assert (
+            pd_prompt_tail._refusal(_make_cfg(kv_load_failure_policy="recompute"))
+            == "kv_load_failure_policy is recompute"
         )
-        assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is True
-        assert getattr(cls, "_tpu_prompt_tail_patch", False) is True
-        wrapped = cls.__dict__["from_request"]
-
-        # Second call is idempotent and does not wrap again.
-        assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is True
-        assert cls.__dict__["from_request"] is wrapped
-
-        # Driving NewRequestData.from_request returns a PromptTail for an
-        # eligible request.
-        req = SimpleNamespace(
-            request_id="req-wrap",
-            prompt_token_ids=list(range(1000, 1200)),
-            mm_features=[],
-            sampling_params=SamplingParams(max_tokens=16),
-            pooling_params=None,
-            lora_request=None,
-            prompt_embeds=None,
-            num_computed_tokens=180,
-            prefill_token_ids=list(range(1000, 1200)),
-            prompt_is_token_ids=None,
-            replay_start=0,
+        assert (
+            pd_prompt_tail._refusal(_make_cfg(logits_processors=[object()]))
+            == "custom logits processors are configured"
         )
-        nrd = cls.from_request(req, ([1, 2],), req.prefill_token_ids)
-        assert isinstance(nrd.prompt_token_ids, PromptTail)
-        assert nrd.prompt_token_ids.start == 116
-        assert len(nrd.prompt_token_ids) == 200
+        assert (
+            pd_prompt_tail._refusal(_make_cfg(spec_method="ngram"))
+            == "the ngram speculator reads the prompt"
+        )
+        assert pd_prompt_tail._refusal(_make_cfg()) is None
+
+    def test_patch_scheduler_init_wraps_schedule_per_instance_and_is_idempotent(
+        self, monkeypatch
+    ):
+        class _FakeScheduler:
+            def __init__(self, vllm_config):
+                self.vllm_config = vllm_config
+                self._nrd = _make_nrd(prompt_len=200, num_computed=180)
+
+            def schedule(self):
+                out = SchedulerOutput.make_empty()
+                out.scheduled_new_reqs = [self._nrd]
+                return out
+
+        monkeypatch.setattr(pd_prompt_tail, "Scheduler", _FakeScheduler)
+        pd_prompt_tail.patch_scheduler_init()
+        wrapped_init = _FakeScheduler.__init__
+        pd_prompt_tail.patch_scheduler_init()
+        assert _FakeScheduler.__init__ is wrapped_init
+
+        # Eligible kv_consumer with pd_prompt_tail=64 trims scheduled_new_reqs.
+        sched_on = _FakeScheduler(_make_cfg(window=64))
+        out_on = sched_on.schedule()
+        nrd_on = out_on.scheduled_new_reqs[0]
+        assert isinstance(nrd_on.prompt_token_ids, PromptTail)
+        assert nrd_on.prefill_token_ids is nrd_on.prompt_token_ids
+        assert nrd_on.prompt_token_ids.start == 116
+        assert nrd_on.prompt_token_ids[116:200] == list(range(1116, 1200))
+
+        # Refused engine (recompute policy) in the same process stays untrimmed.
+        sched_refused = _FakeScheduler(
+            _make_cfg(window=64, kv_load_failure_policy="recompute")
+        )
+        out_refused = sched_refused.schedule()
+        assert isinstance(out_refused.scheduled_new_reqs[0].prompt_token_ids, list)
+
+        # Disabled engine (window=0) stays untrimmed.
+        sched_off = _FakeScheduler(_make_cfg(window=0))
+        out_off = sched_off.schedule()
+        assert isinstance(out_off.scheduled_new_reqs[0].prompt_token_ids, list)
 
 
 class TestWorkerPreparationAndStaging:
     def test_check_admissible_margin_boundary_and_ngram(self):
-        # Exact 16-token margin (180 - 164 == 16) is accepted; 15 is rejected.
         nrd_exact = _make_nrd(prompt_len=200, num_computed=180)
         nrd_exact.prompt_token_ids = PromptTail(200, 164, list(range(36)))
         check_admissible(nrd_exact, 180, "eagle3")
@@ -208,14 +261,7 @@ class TestWorkerPreparationAndStaging:
             ("thinking_token_budget", 0, "thinking_token_budget"),
         ],
     )
-    def test_check_admissible_rejects_narrow_window_or_penalty(
-        self, field, value, match
-    ):
-        # Verify the exact 16-token margin (180 - 164 == 16) is accepted.
-        nrd_exact = _make_nrd(prompt_len=200, num_computed=180)
-        nrd_exact.prompt_token_ids = PromptTail(200, 164, list(range(36)))
-        check_admissible(nrd_exact, 180, "eagle3")
-
+    def test_check_admissible_rejects_early_prompt_readers(self, field, value, match):
         if field == "extra_output":
             nrd = _make_nrd(prompt_len=200, num_computed=180, extra_output=value)
         elif field in (
@@ -233,92 +279,156 @@ class TestWorkerPreparationAndStaging:
         with pytest.raises(PromptTailError, match=match):
             check_admissible(nrd, 180, None)
 
-    def test_runner_prepare_prompt_tails_and_add_request_wrapper(self, monkeypatch):
-        class _FakeBatch:
-            def __init__(self):
-                self.req_id_to_index: dict[str, int] = {}
-                self.token_ids_cpu = np.full((4, 200), -1, dtype=np.int32)
-                self.batch_update_builder = SimpleNamespace(added=[])
-
-            def add_request(self, request):
-                idx = 0
-                self.token_ids_cpu[idx, : len(request.prompt_token_ids)] = (
-                    request.prompt_token_ids
-                )
-                self.batch_update_builder.added.append(
-                    (idx, request.sampling_params, request.prompt_token_ids, [])
-                )
-                self.req_id_to_index[request.req_id] = idx
-                return idx
-
-        batch = _FakeBatch()
+    def test_token_lookback_margin_enforced(self):
+        nrd = _make_nrd(prompt_len=200, num_computed=180)
+        # Margin is 20 (> 16), but lookback needs depth=24 + extra_spec_cols=4 = 28.
+        pd_prompt_tail.tail_new_request_data(nrd, window=20)
+        batch = SimpleNamespace(req_id_to_index={}, add_request=lambda req: 0)
         runner = SimpleNamespace(
-            speculative_config=SimpleNamespace(method="eagle3"),
+            vllm_config=_make_cfg(window=20),
+            speculative_config=None,
             input_batch=batch,
             requests={},
+            _token_lookback=SimpleNamespace(depth=24, extra_spec_cols=4),
         )
-
-        nrd = _make_nrd(prompt_len=200, num_computed=180)
-        pd_prompt_tail.tail_new_request_data(nrd, window=64)
         sched_out = SimpleNamespace(
             scheduled_new_reqs=[nrd],
             scheduled_cached_reqs=CachedRequestData.make_empty(),
         )
-
-        # Flag off -> worker refuses incoming PromptTail.
-        monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "0")
-        with pytest.raises(PromptTailError, match="VLLM_TPU_PD_PROMPT_TAIL is 0"):
+        with pytest.raises(PromptTailError, match="within 28"):
             prepare_prompt_tails(runner, sched_out)
 
-        # Flag on -> accepts and wraps batch.add_request.
-        monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "64")
-        prepare_prompt_tails(runner, sched_out)
-
-        req_state = SimpleNamespace(
-            req_id="req-1",
-            prompt_token_ids=nrd.prompt_token_ids,
-            sampling_params=nrd.sampling_params,
+        # Window >= 28 passes.
+        nrd_ok = _make_nrd(prompt_len=200, num_computed=180)
+        pd_prompt_tail.tail_new_request_data(nrd_ok, window=28)
+        runner.vllm_config = _make_cfg(window=28)
+        sched_out_ok = SimpleNamespace(
+            scheduled_new_reqs=[nrd_ok],
+            scheduled_cached_reqs=CachedRequestData.make_empty(),
         )
-        idx = batch.add_request(req_state)
-        assert idx == 0
-        assert isinstance(req_state.prompt_token_ids, PromptTail)
-        assert isinstance(batch.batch_update_builder.added[-1][2], PromptTail)
-        assert np.all(batch.token_ids_cpu[0, :116] == 0)
-        assert batch.token_ids_cpu[0, 116:200].tolist() == list(range(1116, 1200))
+        prepare_prompt_tails(runner, sched_out_ok)
+        assert runner._pd_prompt_tail_accepted == 1
 
-    @pytest.mark.parametrize("has_all_tokens", [True, False])
-    def test_runner_reentry_recovery_or_error(self, monkeypatch, has_all_tokens):
-        full = list(range(1000, 1205))
+    def test_update_states_with_real_input_batch(self, monkeypatch):
+        """Drive a tailed NewRequestData through TPUModelRunner._update_states
+        on a real InputBatch."""
+        monkeypatch.setattr(
+            gpu_model_runner,
+            "get_pp_group",
+            lambda: SimpleNamespace(is_last_rank=True),
+        )
+        runner = object.__new__(TPUModelRunner)
+        runner.device = torch.device("cpu")
+        runner.vllm_config = _make_cfg(window=64)
+        runner.speculative_config = None
+        runner.scheduler_config = SimpleNamespace(async_scheduling=True)
+        runner.parallel_config = SimpleNamespace(
+            data_parallel_size=1, enable_expert_parallel=False
+        )
+        runner.use_async_scheduling = True
+        runner.use_async_spec_decode = False
+        runner.requests, runner.num_prompt_logprobs = {}, {}
+        runner._pre_async_results = None
+        runner._last_sequence_layout_plan = None
+        runner._mamba_state_pos, runner._mamba_slot_by_req_id = {}, {}
+        runner._free_mamba_slots, runner._mamba_offset_seeded = [], set()
+        runner._install_spec_token_room_guard = lambda: None
+        runner._min_tokens = min_tokens.MinTokensTracker()
+        runner.input_batch = InputBatch(
+            max_num_reqs=4,
+            max_model_len=256,
+            max_num_batched_tokens=64,
+            device=torch.device("cpu"),
+            vocab_size=160000,
+            block_sizes=[16],
+            max_num_blocks_per_req=[16],
+            logitsprocs=LogitsProcessors(),
+            logitsprocs_need_output_token_ids=False,
+        )
+        runner.late_interaction_runner = SimpleNamespace(
+            on_requests_finished=lambda _ids: None,
+            register_request=lambda _rid, _params: None,
+        )
+        runner.encoder_cache = {}
+        runner.is_pooling_model = runner.uses_mrope = False
+        runner.uses_xdrope_dim = 0
+        runner._may_reorder_batch = lambda _output: None
+
+        nrd = _make_nrd(prompt_len=200, num_computed=180)
+        pd_prompt_tail.tail_new_request_data(nrd, window=64)
+        output = SchedulerOutput.make_empty()
+        output.scheduled_new_reqs = [nrd]
+        output.num_scheduled_tokens = {"req-1": 20}
+        output.total_num_scheduled_tokens = 20
+
+        # Option off -> worker refuses incoming PromptTail.
+        runner.vllm_config = _make_cfg(window=0)
+        with pytest.raises(
+            PromptTailError, match="additional_config.pd_prompt_tail is 0"
+        ):
+            runner._update_states(output)
+
+        # Option on -> stages through real InputBatch.add_request.
+        runner.vllm_config = _make_cfg(window=64)
+        runner._update_states(output)
+
+        idx = runner.input_batch.req_id_to_index["req-1"]
+        assert isinstance(runner.requests["req-1"].prompt_token_ids, PromptTail)
+        assert np.all(runner.input_batch.token_ids_cpu[idx, :116] == 0)
+        assert runner.input_batch.token_ids_cpu[idx, 116:200].tolist() == list(
+            range(1116, 1200)
+        )
+        assert runner._pd_prompt_tail_accepted == 1
+
+    @pytest.mark.parametrize("in_batch", [True, False])
+    def test_cached_request_below_margin_raises_with_pinned_fields(self, in_batch):
+        full = list(range(1000, 1200))
         tail = PromptTail(200, 116, full[116:200])
-        state = SimpleNamespace(req_id="req-reenter", prompt_token_ids=tail)
+        state = SimpleNamespace(req_id="req-cached", prompt_token_ids=tail)
         batch = SimpleNamespace(
-            req_id_to_index={},
+            req_id_to_index={"req-cached": 0} if in_batch else {},
             add_request=lambda req: 0,
-            batch_update_builder=SimpleNamespace(added=[]),
         )
         runner = SimpleNamespace(
+            vllm_config=_make_cfg(window=64),
             speculative_config=None,
             input_batch=batch,
-            requests={"req-reenter": state},
+            requests={"req-cached": state},
         )
-        cached = CachedRequestData(
-            req_ids=["req-reenter"],
-            resumed_req_ids=set(),
+        # Pinned vLLM v0.34.0 CachedRequestData has exactly 5 fields.
+        cached_bad = CachedRequestData(
+            req_ids=["req-cached"],
             new_token_ids=[],
-            all_token_ids={"req-reenter": full} if has_all_tokens else {},
             new_block_ids=[None],
-            num_computed_tokens=[100],
+            num_computed_tokens=[131],  # 131 - 116 == 15 < 16
             num_output_tokens=[0],
         )
-        sched_out = SimpleNamespace(
+        sched_bad = SimpleNamespace(
             scheduled_new_reqs=[],
-            scheduled_cached_reqs=cached,
+            scheduled_cached_reqs=cached_bad,
         )
+        with pytest.raises(PromptTailError, match="within 16"):
+            prepare_prompt_tails(runner, sched_bad)
 
-        monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "64")
-        if has_all_tokens:
-            prepare_prompt_tails(runner, sched_out)
-            assert state.prompt_token_ids == full[:200]
-        else:
-            with pytest.raises(PromptTailError, match="re-enters the batch"):
-                prepare_prompt_tails(runner, sched_out)
+        cached_ok = CachedRequestData(
+            req_ids=["req-cached"],
+            new_token_ids=[],
+            new_block_ids=[None],
+            num_computed_tokens=[132],  # 132 - 116 == 16 >= 16
+            num_output_tokens=[0],
+        )
+        sched_ok = SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=cached_ok,
+        )
+        prepare_prompt_tails(runner, sched_ok)
+
+    def test_tpu_kv_connector_stats_records_prompt_tail_requests(self):
+        stats = TpuKVConnectorStats()
+        stats.record_prompt_tail_requests(3)
+        stats.record_prompt_tail_requests(2)
+        assert stats.reduce()["Prompt tail requests"] == 5
+        other = TpuKVConnectorStats()
+        other.record_prompt_tail_requests(4)
+        stats.aggregate(other)
+        assert stats.reduce()["Prompt tail requests"] == 9

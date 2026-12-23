@@ -231,6 +231,23 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 --additional-config '{"abort_on_preemption": true}'
 ```
 
+### Prompt-Tail Transfer (`additional_config.pd_prompt_tail`)
+
+On a Decode (`kv_consumer`) engine, a newly admitted request's prompt KV cache arrives via transfer, so workers never compute prompt positions below `num_computed_tokens`. By default, `NewRequestData` still pickles and broadcasts the full `prompt_token_ids` (and `prefill_token_ids`) list to every worker on admission.
+
+Set `additional_config.pd_prompt_tail` to a positive integer window `W >= 16` (`0` disables, the default) on the Decode instance to ship only the trailing prompt tokens starting at `start = num_computed_tokens - W` inside a `PromptTail` container:
+
+```bash
+--additional-config '{"pd_prompt_tail": 64}'
+```
+
+* `len(PromptTail)` returns the full prompt length; any access below `start` raises `PromptTailError` so unexpected early readers fail loudly instead of silently reading zeros.
+* `pd_prompt_tail` is host-only and excluded from the TPU compile cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`).
+* Engine-level refusals (automatically keeps full prompts): non-`kv_consumer` engines, `kv_load_failure_policy="recompute"`, custom `logits_processors`, or `ngram` speculative decoding.
+* Per-request refusals (automatically keeps full prompts): requests with `prompt_embeds`, `prompt_is_token_ids`, multimodal features, resumed output tokens in `prefill_token_ids`, `replay_start`, sampling penalties (`frequency_penalty`, `presence_penalty`, `repetition_penalty`), `prompt_logprobs`, or `thinking_token_budget`.
+* On workers using token lookback (`runner._token_lookback`), the window must also be at least `depth + extra_spec_cols`; otherwise admission raises `PromptTailError`.
+* Accepted tail counts are reported through `TpuKVConnectorStats` (`Prompt tail requests`).
+
 ---
 
 ## 4. Reference Launch Scripts & GKE Manifests
