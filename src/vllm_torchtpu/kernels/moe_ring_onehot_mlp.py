@@ -26,6 +26,7 @@ and its gate/up and down matmuls run on each chunk once it lands: gmm_v2's
 """
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -55,6 +56,10 @@ from vllm_torchtpu.kernels.router_topk import GATHER_LANE_ROWS
 W13_CHUNKS = 3
 W2_CHUNKS = 2
 CHUNKS_IN_FLIGHT = 3
+# The call declares its scratch plus this, not gmm_v2's whole-VMEM limit: XLA
+# keeps a call's declared VMEM clear of its VMEM operands and of the weight
+# prefetches that span it (as the decode rel-sink attention calls do).
+_VMEM_MARGIN = 8 << 20
 _LANES = 128
 _MXU_COLUMNS = 256
 
@@ -228,7 +233,8 @@ def _onehot_mlp_kernel(
     routes = rows * topk
     # The GMM's first tile is the lowest touched local expert: one no
     # placement moves (below first_replica) whenever any is touched. Its
-    # index goes to the scalar unit straight from the reduction.
+    # index goes to the scalar unit straight from the reduction. Routes run
+    # elsewhere, and padding tokens' routes, are -1: kept out of the min.
     immovable = (r.static_local >= 0) & (r.static_local < first_replica)
     first = jnp.min(jnp.where(immovable, r.static_local, per_group))
     streaming = first < per_group
@@ -443,7 +449,28 @@ def ring_replica_onehot_mlp_from_scores(
     )
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    cost = gmm_v2.get_cost_estimate(cfgs)
+    scratch_shapes = [
+        pltpu.VMEM((routes + tiles.tile_m, hidden), hidden_states.dtype),
+        pltpu.VMEM((2, *w1.shape[1:]), w1.dtype),
+        pltpu.VMEM((2, *w1_scale.shape[1:]), jnp.float32),
+        pltpu.VMEM((2, *w2.shape[1:]), w2.dtype),
+        pltpu.VMEM((2, *w2_scale.shape[1:]), jnp.float32),
+        pltpu.VMEM((tiles.tile_m, cfgs.out_size_n), cfgs.out_dtype),
+        pltpu.VMEM((2, tiles.tile_m // sub, sub, n_out), cfgs.down_out_dtype),
+        pltpu.VMEM((sub, n_out), cfgs.down_out_dtype),
+        pltpu.VMEM((8, _round_up(tokens, 128)), jnp.int32),
+        pltpu.SMEM((8, _round_up(tokens, 128)), jnp.int32),
+        pltpu.SemaphoreType.DMA((2, W13_CHUNKS + W2_CHUNKS)),
+        pltpu.SemaphoreType.DMA((2, 2)),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((1,)),
+    ]
+    scratch_bytes = sum(
+        math.prod(x.shape) * jnp.dtype(x.dtype).itemsize
+        for x in scratch_shapes
+        if not isinstance(x, pltpu.SemaphoreType) and x.memory_space == pltpu.VMEM
+    )
+    vmem_limit = min(vmem_limit, scratch_bytes + _VMEM_MARGIN)
     combine, computed, rows = pl.pallas_call(
         functools.partial(
             _onehot_mlp_kernel, placement=placement, select=(topk, scale), cfgs=cfgs
@@ -456,27 +483,12 @@ def ring_replica_onehot_mlp_from_scores(
         in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), vmem, vmem, vmem, vmem]
         + [hbm] * 4,
         out_specs=(vmem, vmem, hbm),
-        scratch_shapes=[
-            pltpu.VMEM((routes + tiles.tile_m, hidden), hidden_states.dtype),
-            pltpu.VMEM((2, *w1.shape[1:]), w1.dtype),
-            pltpu.VMEM((2, *w1_scale.shape[1:]), jnp.float32),
-            pltpu.VMEM((2, *w2.shape[1:]), w2.dtype),
-            pltpu.VMEM((2, *w2_scale.shape[1:]), jnp.float32),
-            pltpu.VMEM((tiles.tile_m, cfgs.out_size_n), cfgs.out_dtype),
-            pltpu.VMEM((2, tiles.tile_m // sub, sub, n_out), cfgs.down_out_dtype),
-            pltpu.VMEM((sub, n_out), cfgs.down_out_dtype),
-            pltpu.VMEM((8, _round_up(tokens, 128)), jnp.int32),
-            pltpu.SMEM((8, _round_up(tokens, 128)), jnp.int32),
-            pltpu.SemaphoreType.DMA((2, W13_CHUNKS + W2_CHUNKS)),
-            pltpu.SemaphoreType.DMA((2, 2)),
-            pltpu.SemaphoreType.DMA((2,)),
-            pltpu.SemaphoreType.DMA((1,)),
-        ],
+        scratch_shapes=scratch_shapes,
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem_limit, disable_bounds_checks=True
         ),
         name=f"ring_onehot_mlp-g_{local_experts}-m_{routes}-k_{hidden}-n_{n_out}",
-        cost_estimate=cost,
+        cost_estimate=gmm_v2.get_cost_estimate(cfgs),
     )(
         group,
         choice.astype(jnp.float32),
