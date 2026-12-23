@@ -2,6 +2,7 @@
 """TP1 CSA2 bridges, retaining stage-scoped gathered KV ownership."""
 
 import functools
+import inspect
 import math
 from typing import TYPE_CHECKING, Any, cast
 
@@ -19,7 +20,7 @@ from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import (
     prepare_swa_metadata_tables,
     publish_csa2_kv,
 )
-from vllm_torchtpu.kernels.deepseek_v41.csa2.csa2 import csa2
+from vllm_torchtpu.kernels.deepseek_v41.csa2.csa2 import EARLY_COPIES_MAX_TOKENS, csa2
 from vllm_torchtpu.kernels.deepseek_v41.csa2.pipeline import (
     csa2_gather_chunk_size,
     csa2_pipeline,
@@ -161,6 +162,24 @@ def _inverse_rope(cos_sin: jax.Array, positions: jax.Array) -> jax.Array:
     return jnp.stack((cos, sin), axis=1)
 
 
+def _fused_projection(q: jax.Array, projection) -> bool:
+    """Whether the attention kernel also runs the output projection: one
+    decode-sized tile (output_projection.prefetched_projection)."""
+    return (
+        projection is not None
+        and q.shape[0] <= EARLY_COPIES_MAX_TOKENS
+        and output_projection.prefetched_projection(q, *projection) is not None
+    )
+
+
+def _finish_projection(output: jax.Array, projection, fused: bool) -> jax.Array:
+    """The attention op's first result: the attention, or with
+    ``projection`` its output projection, which a fused kernel has run."""
+    if projection is None or fused:
+        return output
+    return _project_out(output, *projection)
+
+
 def _attend(
     q: jax.Array,
     words: jax.Array,
@@ -179,8 +198,10 @@ def _attend(
     scale: float,
     non_causal: bool,
     bq: int,
+    projection: tuple[jax.Array, ...] | None = None,
 ) -> jax.Array:
-    return csa2(
+    fused = _fused_projection(q, projection)
+    output = csa2(
         q,
         words,
         scales,
@@ -195,7 +216,9 @@ def _attend(
         compress_ratio=ratio,
         scale=scale,
         bq=bq,
+        projection=projection if fused else None,
     )
+    return _finish_projection(output, projection, fused)
 
 
 def _attend_swa(
@@ -212,9 +235,11 @@ def _attend_swa(
     scale: float,
     non_causal: bool,
     bq: int,
+    projection: tuple[jax.Array, ...] | None = None,
 ) -> jax.Array:
     """Attention over the SWA window alone: the layers whose compress ratio is 0."""
-    return csa2(
+    fused = _fused_projection(q, projection)
+    output = csa2(
         q,
         None,
         None,
@@ -227,7 +252,9 @@ def _attend_swa(
         swa_bounds=bounds if non_causal else None,
         scale=scale,
         bq=bq,
+        projection=projection if fused else None,
     )
+    return _finish_projection(output, projection, fused)
 
 
 def _gather_attend(
@@ -253,6 +280,7 @@ def _gather_attend(
     scale: float,
     non_causal: bool,
     bq: int,
+    projection: tuple[jax.Array, ...] | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     records, counts = prepare_main_records(
         selected,
@@ -282,6 +310,7 @@ def _gather_attend(
         scale,
         non_causal,
         bq,
+        projection,
     )
 
 
@@ -312,6 +341,7 @@ def _gather_project_attend(
     scale: float,
     non_causal: bool,
     bq: int,
+    projection: tuple[jax.Array, ...] | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``_gather_attend`` that also runs the Q-B projection (``qb_rope``).
 
@@ -350,6 +380,7 @@ def _gather_project_attend(
         scale,
         non_causal,
         bq,
+        projection,
     )
 
 
@@ -374,7 +405,10 @@ def _pipeline_attend(
     scale,
     non_causal,
     bq,
+    projection=None,
 ):
+    chunk_size = csa2_gather_chunk_size(q.shape[0])
+    fused = _fused_projection(q, projection) and q.shape[0] <= chunk_size
     output, words, scales = csa2_pipeline(
         q,
         raw if high is None else (raw, high),
@@ -388,13 +422,14 @@ def _pipeline_attend(
         metadata,
         bounds if non_causal else None,
         counts,
-        chunk_size=csa2_gather_chunk_size(q.shape[0]),
+        chunk_size=chunk_size,
         bq=bq,
         scale=scale,
         compress_ratio=ratio,
         deep_gather=envs.TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER,
+        projection=projection if fused else None,
     )
-    return output, words, scales, counts
+    return _finish_projection(output, projection, fused), words, scales, counts
 
 
 def _fake_gather_attend(q, raw, high, scales, high_scales, *_):
@@ -549,6 +584,59 @@ def _project_out(
     return _quantized_matmul_jax(wo_a_projection(output, wa, sa, None), wb, sb)
 
 
+def _attention_op(function, tensor_args: int, projected: bool):
+    """An attention function as an op body. ``projected`` adds the output
+    projection's four weights (wo_a, its scale, wo_b, its scale) after its
+    ``tensor_args`` arrays and makes its first result the projected
+    attention; otherwise the op is ``function`` without ``projection``."""
+
+    def call(*args):
+        if not projected:
+            return function(*args)
+        wa, sa, wb, sb = args[tensor_args : tensor_args + 4]
+        # The scale's layout as _project_out takes it.
+        projection = (wa, sa.reshape(-1), wb, sb)
+        return function(
+            *args[:tensor_args], *args[tensor_args + 4 :], projection=projection
+        )
+
+    # pallas.jax_op builds the op's schema from this signature (no __wrapped__,
+    # which inspect.unwrap would follow back to ``function``'s).
+    signature = inspect.signature(function)
+    params = [p for p in signature.parameters.values() if p.name != "projection"]
+    if projected:
+        params[tensor_args:tensor_args] = [
+            inspect.Parameter(
+                name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array
+            )
+            for name in ("wo_a", "wo_a_scale", "wo_b", "wo_b_scale")
+        ]
+    call.__signature__ = signature.replace(parameters=params)  # type: ignore[attr-defined]
+    call.__annotations__ = {
+        p.name: p.annotation
+        for p in params
+        if p.annotation is not inspect.Parameter.empty
+    } | {"return": signature.return_annotation}
+    call.__name__ = function.__name__ + ("_projected" if projected else "")
+    return call
+
+
+def _fake_projected(fake, tensor_args: int, rows_arg: int = 0):
+    """``fake`` with the projected first result: [T, wo_b columns], T from
+    argument ``rows_arg``."""
+
+    def call(*args):
+        projected = args[rows_arg].new_empty(
+            (args[rows_arg].shape[0], args[tensor_args + 2].shape[1])
+        )
+        result = fake(*args[:tensor_args], *args[tensor_args + 4 :])
+        if isinstance(result, tuple):
+            return (projected, *result[1:])
+        return projected
+
+    return call
+
+
 def _manual_bridge(function, mesh, tensor_args, out_specs):
     from jax.sharding import PartitionSpec as P
 
@@ -636,29 +724,26 @@ def initialize_csa2_ops() -> None:
             (P(),) * 6 + (None,) * 3,
             lambda r, h, *_: (torch.empty_like(r), torch.empty_like(h)),
         ),
-        (
-            "attend",
-            _attend,
-            (P(),) * 12 + (None,) * 5,
-            lambda q, *_: torch.empty_like(q),
-        ),
-        (
-            "attend_swa",
-            _attend_swa,
-            (P(),) * 9 + (None,) * 4,
-            lambda q, *_: torch.empty_like(q),
-        ),
-        (
-            "gather_attend",
-            _gather_attend,
-            (P(),) * 16 + (None,) * 6,
-            _fake_gather_attend,
-        ),
-        (
-            "gather_project_attend",
-            _gather_project_attend,
-            (P(),) * 20 + (None,) * 6,
-            _fake_gather_project_attend,
+        *(
+            (
+                name + ("_projected" if projected else ""),
+                _attention_op(function, tensors, projected),
+                (P(),) * (tensors + 4 * projected) + (None,) * statics,
+                _fake_projected(fake, tensors) if projected else fake,
+            )
+            for name, function, tensors, statics, fake in (
+                ("attend", _attend, 12, 5, lambda q, *_: torch.empty_like(q)),
+                ("attend_swa", _attend_swa, 9, 4, lambda q, *_: torch.empty_like(q)),
+                ("gather_attend", _gather_attend, 16, 6, _fake_gather_attend),
+                (
+                    "gather_project_attend",
+                    _gather_project_attend,
+                    20,
+                    6,
+                    _fake_gather_project_attend,
+                ),
+            )
+            for projected in (False, True)
         ),
         (
             "project",
@@ -685,6 +770,8 @@ def initialize_csa2_ops() -> None:
         "publish_swa_planned_banked": 2,
         "gather_attend": 4,
         "gather_project_attend": 4,
+        "gather_attend_projected": 4,
+        "gather_project_attend_projected": 4,
     }
     donated = {
         "prepare_publish_swa": (0,),
@@ -808,11 +895,19 @@ def attention(
     scale: float,
     non_causal: bool,
     q_projection: tuple[torch.Tensor, ...] | None = None,
+    projection: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """``q_projection`` = (qr, w, scale, w_head, rope_rows) replaces ``q``
     (None): ``qb_rope`` runs inside the op, after the KV gather is issued. Only
-    a layer that gathers takes it."""
+    a layer that gathers takes it.
+
+    ``projection`` = (wo_a, its scale, wo_b, its scale) returns
+    ``project_out`` of the attention instead, run by the attention kernel
+    itself at decode sizes (csa2's ``projection``)."""
     from . import attention_kernels
+
+    suffix = "" if projection is None else "_projected"
+    weights = () if projection is None else projection
 
     if q is None:
         assert q_projection is not None
@@ -823,10 +918,10 @@ def attention(
     if q is None and (not tokens or not records.shape[1]):
         q = _project_q(*q_projection)
     if not tokens:
-        return q
+        return q if projection is None else project_out(q, *projection)
     bq = 6 if tokens <= 384 else 16
     if not records.shape[1]:
-        return _ops["attend_swa"](
+        return _ops["attend_swa" + suffix](
             q,
             swa.raw,
             swa.raw_hi,
@@ -836,6 +931,7 @@ def attention(
             cos_sin,
             metadata.int(),
             bounds.int(),
+            *weights,
             swa.shape[1],
             scale,
             non_causal,
@@ -860,7 +956,7 @@ def attention(
     gathered = cache.get(main, records, layout) if cache is not None else None
     if gathered is None:
         output, words, scales, counts = _ops[
-            "gather_attend" if q is not None else "gather_project_attend"
+            ("gather_attend" if q is not None else "gather_project_attend") + suffix
         ](
             *((q,) if q is not None else q_projection),
             main.raw,
@@ -878,6 +974,7 @@ def attention(
             cos_sin,
             metadata.int(),
             bounds.int(),
+            *weights,
             page_size,
             swa.shape[1],
             ratio,
@@ -892,7 +989,7 @@ def attention(
     if q is None:
         q = _project_q(*q_projection)
     words, scales = gathered
-    return _ops["attend"](
+    return _ops["attend" + suffix](
         q,
         words,
         scales,
@@ -905,6 +1002,7 @@ def attention(
         metadata.int(),
         bounds.int(),
         cache.valid_counts,
+        *weights,
         swa.shape[1],
         ratio,
         scale,

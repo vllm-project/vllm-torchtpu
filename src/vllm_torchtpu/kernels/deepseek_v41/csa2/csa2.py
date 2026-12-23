@@ -13,6 +13,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.deepseek_v41 import output_projection
+
 # Calls whose query owner has at most this many rows (decode-sized steps)
 # start tile 0's copies beside the scalar copy and queue the first tiles'
 # copies in the order they are waited for; larger ones (prefill steps,
@@ -1041,6 +1043,7 @@ def csa2(
     out: jax.Array | None = None,
     kv_out: jax.Array | None = None,
     new_owners: bool = False,
+    projection: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
 
@@ -1064,6 +1067,12 @@ def csa2(
     ``main_kv=None`` (with ``main_kv_scale=None``) is SWA-only attention, the
     layers whose compress ratio is 0: the window is the whole key set and the
     kernel moves and computes no main KV.
+
+    ``projection`` (wo_a, its scale, wo_b, its scale) returns the attention
+    output projected by output_projection, [T,5120], instead of the
+    attention: one kernel whose first wo_a groups and wo_b windows load
+    during the attention. Only for decode-sized calls without owners, where
+    output_projection.prefetched_projection(q, *projection) is not None.
     """
     has_main = main_kv is not None
     if has_main != (main_kv_scale is not None):
@@ -1158,6 +1167,16 @@ def csa2(
         swa_bounds.shape != (batch, 2) or swa_bounds.dtype != jnp.int32
     ):
         raise ValueError("SWA bounds must be INT32 [B,2]")
+    prefetched = None
+    if projection is not None:
+        prefetched = output_projection.prefetched_projection(q, *projection)
+        if (
+            prefetched is None
+            or owners != "none"
+            or not tokens
+            or q.shape[0] > EARLY_COPIES_MAX_TOKENS
+        ):
+            raise ValueError("CSA2 projection needs a decode-sized call without owners")
     if not tokens:
         if new_owners:
             return jnp.zeros_like(q), jnp.zeros((q.shape[0], 512, 128), jnp.int32)
@@ -1222,72 +1241,79 @@ def csa2(
     # BlockSpec alone does not prevent an upstream whole-owner memory-space copy.
     inputs = jax.tree.map(pltpu.with_memory_space_constraint, inputs, spaces)
 
-    return pl.pallas_call(
-        functools.partial(
-            _csa2_kernel,
-            scale=scale,
-            non_causal=non_causal,
-            query_offset=query_offset,
-            owners=owners,
-            early_copies=early_copies,
+    kernel = functools.partial(
+        _csa2_kernel,
+        scale=scale,
+        non_causal=non_causal,
+        query_offset=query_offset,
+        owners=owners,
+        early_copies=early_copies,
+    )
+    # With early copies the kernel copies the scalars to SMEM itself, beside
+    # tile 0's first copies, instead of before it starts (scalar prefetch).
+    # The HBM spec does not place them; unlike the inputs they get no
+    # memory-space constraint, so XLA keeps these small arrays in VMEM, which
+    # copies to SMEM faster than HBM.
+    in_specs = (pl.BlockSpec(memory_space=pltpu.HBM),) * (
+        len(scalars) if early_copies else 0
+    ) + jax.tree.map(lambda space: pl.BlockSpec(memory_space=space), spaces)
+    scratch_shapes = (
+        pltpu.VMEM((4, bq, heads, 512), jnp.bfloat16),
+        pltpu.VMEM((4, bq, 512, 128), jnp.int32) if has_main else None,
+        *((input_sems,) if early_copies else ()),
+        None
+        if resident_metadata or not has_main
+        else pltpu.VMEM((4, bq, 1, 512), jnp.float32),
+        None if resident_metadata else pltpu.VMEM((4, bq, 2, 128), jnp.float32),
+        None if resident_metadata else pltpu.VMEM((2, bq, 2, 128), jnp.float32),
+        pltpu.VMEM(
+            (
+                4,
+                num_pages,
+                1,
+                page_size * rows_per_token,
+                banks[0].shape[-1],
+            ),
+            banks[0].dtype,
         ),
+        pltpu.VMEM((2, bq, heads, 512), jnp.bfloat16),
+        pltpu.VMEM((bq, 512, 512), jnp.float8_e4m3fn) if has_main else None,
+        pltpu.VMEM((2, 256, 512), jnp.bfloat16),
+        pltpu.VMEM((bq, heads, 256), jnp.float32),
+        pltpu.VMEM((bq, heads, 512), jnp.bfloat16) if has_main else None,
+        pltpu.VMEM((bq, heads, 256), jnp.bfloat16),
+        pltpu.VMEM((2, bq, heads, 1 if has_main else 128), jnp.float32),
+        pltpu.VMEM((bq, heads, 512), jnp.float32),
+        *(() if early_copies else (input_sems,)),
+        pltpu.SemaphoreType.DMA((4, num_pages)),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((4,)),
+        pltpu.SMEM((tile_capacity * 3,), jnp.int32),
+        None if fixed_tiles else pltpu.VMEM((bq, heads, 512), jnp.bfloat16),
+        pltpu.SemaphoreType.DMA((1,)),
+        *(
+            (
+                *(pltpu.SMEM(scalar.shape, jnp.int32) for scalar in scalars),
+                pltpu.SemaphoreType.DMA((len(scalars),)),
+            )
+            if early_copies
+            else ()
+        ),
+    )
+    if prefetched is not None:
+        return _projected_call(
+            kernel, prefetched, scalars, inputs, in_specs, scratch_shapes, projection
+        )
+    return pl.pallas_call(
+        kernel,
         out_shape=out_shape,
         input_output_aliases=aliases,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0 if early_copies else len(scalars),
             grid=(),
-            # With early copies the kernel copies the scalars to SMEM itself,
-            # beside tile 0's first copies, instead of before it starts
-            # (scalar prefetch). The HBM spec does not place them; unlike the
-            # inputs they get no memory-space constraint, so XLA keeps these
-            # small arrays in VMEM, which copies to SMEM faster than HBM.
-            in_specs=(pl.BlockSpec(memory_space=pltpu.HBM),)
-            * (len(scalars) if early_copies else 0)
-            + jax.tree.map(lambda space: pl.BlockSpec(memory_space=space), spaces),
+            in_specs=in_specs,
             out_specs=out_specs,
-            scratch_shapes=(
-                pltpu.VMEM((4, bq, heads, 512), jnp.bfloat16),
-                pltpu.VMEM((4, bq, 512, 128), jnp.int32) if has_main else None,
-                *((input_sems,) if early_copies else ()),
-                None
-                if resident_metadata or not has_main
-                else pltpu.VMEM((4, bq, 1, 512), jnp.float32),
-                None if resident_metadata else pltpu.VMEM((4, bq, 2, 128), jnp.float32),
-                None if resident_metadata else pltpu.VMEM((2, bq, 2, 128), jnp.float32),
-                pltpu.VMEM(
-                    (
-                        4,
-                        num_pages,
-                        1,
-                        page_size * rows_per_token,
-                        banks[0].shape[-1],
-                    ),
-                    banks[0].dtype,
-                ),
-                pltpu.VMEM((2, bq, heads, 512), jnp.bfloat16),
-                pltpu.VMEM((bq, 512, 512), jnp.float8_e4m3fn) if has_main else None,
-                pltpu.VMEM((2, 256, 512), jnp.bfloat16),
-                pltpu.VMEM((bq, heads, 256), jnp.float32),
-                pltpu.VMEM((bq, heads, 512), jnp.bfloat16) if has_main else None,
-                pltpu.VMEM((bq, heads, 256), jnp.bfloat16),
-                pltpu.VMEM((2, bq, heads, 1 if has_main else 128), jnp.float32),
-                pltpu.VMEM((bq, heads, 512), jnp.float32),
-                *(() if early_copies else (input_sems,)),
-                pltpu.SemaphoreType.DMA((4, num_pages)),
-                pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA((4,)),
-                pltpu.SMEM((tile_capacity * 3,), jnp.int32),
-                None if fixed_tiles else pltpu.VMEM((bq, heads, 512), jnp.bfloat16),
-                pltpu.SemaphoreType.DMA((1,)),
-                *(
-                    (
-                        *(pltpu.SMEM(scalar.shape, jnp.int32) for scalar in scalars),
-                        pltpu.SemaphoreType.DMA((len(scalars),)),
-                    )
-                    if early_copies
-                    else ()
-                ),
-            ),
+            scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
             disable_bounds_checks=True,
@@ -1298,3 +1324,51 @@ def csa2(
         *scalars,
         *inputs,
     )
+
+
+def _projected_call(
+    kernel, prefetched, scalars, inputs, in_specs, scratch_shapes, projection
+):
+    """csa2's ``projection``: the attention kernel, then the output
+    projection's tile in the same kernel, reading the attention back from
+    HBM. The projection's first weight copies start before the attention and
+    load under it; the attention's buffers are scoped to the attention, so
+    they share VMEM with the projection's."""
+    q = inputs[0]
+    wa, sa, wb, sb = projection
+    weights = tuple(
+        pltpu.with_memory_space_constraint(w, pltpu.HBM)
+        for w in (wa, sa.reshape(1, -1), wb, sb)
+    )
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    rows = -(-q.shape[0] // output_projection.STORE_ROWS) * output_projection.STORE_ROWS
+
+    def projected_kernel(*refs):
+        *operands, weight_hbm, attention, projected, weight_refs = refs
+        prefetched.prefetch(weight_hbm, weight_refs)
+        pl.run_scoped(
+            lambda *scratch: kernel(*operands, attention, *scratch), *scratch_shapes
+        )
+        prefetched.project(attention, weight_hbm, projected, weight_refs)
+
+    _, out = pl.pallas_call(
+        projected_kernel,
+        out_shape=(
+            pltpu.HBM(shape=q.shape, dtype=q.dtype),
+            pltpu.HBM(shape=(rows, wb.shape[1]), dtype=q.dtype),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(),
+            in_specs=(*in_specs, (hbm,) * len(weights)),
+            out_specs=(hbm, hbm),
+            scratch_shapes=(prefetched.weight_scratch,),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
+            vmem_limit_bytes=prefetched.vmem_limit(scratch_shapes),
+        ),
+        name="csa2_output_projection",
+    )(*scalars, *inputs, weights)
+    return out[: q.shape[0]] if rows != q.shape[0] else out

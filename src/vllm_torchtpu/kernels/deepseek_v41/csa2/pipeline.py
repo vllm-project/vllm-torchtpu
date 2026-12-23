@@ -62,6 +62,7 @@ def csa2_pipeline(
     scale: float,
     compress_ratio: int,
     deep_gather: bool = False,
+    projection: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Return attention and contiguous gathered KV for subsequent layer reuse.
 
@@ -79,10 +80,13 @@ def csa2_pipeline(
     bounds retain their absolute positions, including future draft tokens.
 
     ``deep_gather`` selects the three-slot SparseCore gather
-    (``gather_csa2_kv_sc(deep=True)``).
+    (``gather_csa2_kv_sc(deep=True)``). ``projection`` is csa2's, for a
+    single chunk: the first result is then the projected attention.
     """
     if chunk_size < 1 or not q.shape[0]:
         raise ValueError("CSA2 pipeline requires nonempty queries and positive chunks")
+    if projection is not None and q.shape[0] > chunk_size:
+        raise ValueError("CSA2 pipeline projects only a single chunk")
     if records.shape != (q.shape[0], 512) or counts.shape != q.shape[:1]:
         raise ValueError("CSA2 pipeline requires [T,512] records and [T] counts")
     kwargs = dict(
@@ -106,6 +110,7 @@ def csa2_pipeline(
             sink,
             rope,
             main_lengths=counts,
+            projection=projection,
             **kwargs,
         )
         return output, gathered_words, gathered_scales

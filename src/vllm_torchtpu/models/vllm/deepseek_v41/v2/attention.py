@@ -626,6 +626,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             )
         self._fused_wo_b = False
         self._defer_o_proj = False
+        self._csa2_projects = False
         # The fused Q-A/KV, Q-B and compressor kernels are TP1, 64-head kernels;
         # other TP sizes write the same CSA2 records through the unfused path.
         self._fused_preprocess = (
@@ -752,7 +753,9 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             positions,
             o_padded,
         )
-        self._prepare_and_attn_fn(*args)
+        projected = self._prepare_and_attn_fn(*args)
+        if getattr(self, "_csa2_projects", False) and projected is not None:
+            return projected
         o = o_padded[:, : self.n_local_heads, :]
         if getattr(self, "_defer_o_proj", False):
             # The layer's FFN mHC projects o, range by range where the token
@@ -1237,7 +1240,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         positions,
         output,
     ):
-        """Attend into ``output``.
+        """Attend into ``output``, or with ``_csa2_projects`` on the CSA2 path
+        return the attention's output projection.
 
         With ``_fused_preprocess``, ``kv`` already carries its SWA RoPE."""
         metadata = get_forward_context().attn_metadata
@@ -1823,6 +1827,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             if self._csa2:
                 assert (q is None) != (q_projection is None)
                 assert csa2_metadata is not None and csa2_bounds is not None
+                projects = getattr(self, "_csa2_projects", False)
                 result = csa2_adapter.attention(
                     q,
                     swa_cache,
@@ -1840,7 +1845,19 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     self.scale,
                     non_causal,
                     q_projection=q_projection,
+                    projection=(
+                        (
+                            self.wo_a.weight,
+                            self.wo_a.weight_scale,
+                            self.wo_b.weight,
+                            self.wo_b.weight_scale,
+                        )
+                        if projects
+                        else None
+                    ),
                 )
+                if projects:
+                    return result
                 output.copy_(result)
                 return None
             assert records is not None and q is not None
@@ -2174,6 +2191,13 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         # this projection so it can run range by range (forward).
         self._defer_o_proj = (
             self._fused_wo_b and envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS > 1
+        )
+        # Otherwise the CSA2 attention op returns the projection itself.
+        self._csa2_projects = (
+            self._fused_wo_b
+            and not self._defer_o_proj
+            and self.padded_heads == self.n_local_heads
+            and envs.TPU_DEEPSEEK_V41_CSA2_PROJECTION
         )
 
     def _flip_compressor_weight(self):

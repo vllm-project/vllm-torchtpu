@@ -20,7 +20,7 @@ tiling does not change any bits.
 
 import functools
 import math
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -69,6 +69,13 @@ MAX_TILE = 320
 # groups in flight starve wo_a (526 us).
 PREFILL_TILE = 512
 PREFILL_DEPTHS = Depths(group=3, window=2, b_issue=(6, 7))
+# A PrefetchedProjection's rings: every window it holds is prefetched, so
+# none is issued during wo_a. A fourth wo_b window beside the attention's
+# buffers: v7 csa2 + projection, T48 / T96 36.8 -> 36.3 / 49.7 -> 48.1 us;
+# at T192 both take 74.6-74.8 us, so tiles above PREFETCH_DEEP_ROWS keep
+# three and leave XLA the VMEM for the attention's resident tables.
+PREFETCH_DEPTHS = Depths(group=3, window=4, b_issue=())
+PREFETCH_DEEP_ROWS = 96
 # Token counts in (MAX_TILE, TWO_TILE_MIN) take the two-kernel chain, measured
 # when they ran as two fused tiles that each read the full weights (v7, 50
 # calls each, fused vs chain: T330 62.4 vs 58.0 us, T384 64.3 vs 63.3 us, T416
@@ -159,6 +166,56 @@ def _kernel(
     )
 
 
+class _Weights(NamedTuple):
+    """The weight and scale streams: HBM sources, VMEM rings, semaphores."""
+
+    wa: Any
+    sa: Any
+    wb: Any
+    sb: Any
+    wab: Any  # [group depth, 4096, width] fp8
+    wbb: Any  # [window depth, 8192, WINDOW] fp8
+    sav: Any
+    sbv: Any
+    wsem: Any
+    bsem: Any
+    ssem: Any
+
+    def a_copy(self, g, slot):
+        width = self.wab.shape[2]
+        return pltpu.make_async_copy(
+            self.wa.at[:, pl.ds(g * width, width)],
+            self.wab.at[slot],
+            self.wsem.at[slot],
+        )
+
+    def b_copy(self, i, slot):
+        return pltpu.make_async_copy(
+            self.wb.at[:, pl.ds(i * WINDOW, WINDOW)],
+            self.wbb.at[slot],
+            self.bsem.at[slot],
+        )
+
+    def scale_copies(self):
+        return (
+            pltpu.make_async_copy(self.sa, self.sav, self.ssem.at[0]),
+            pltpu.make_async_copy(self.sb, self.sbv, self.ssem.at[1]),
+        )
+
+    def prefetch(self):
+        """Start every copy a projection tile issues before its first x row
+        lands: the scales, the first ``group depth`` wo_a groups and the first
+        ``window depth`` wo_b windows. A tile run with ``prefetched`` then
+        waits on them as if it had started them itself."""
+        sa_copy, sb_copy = self.scale_copies()
+        sa_copy.start()
+        sb_copy.start()
+        for g in range(self.wab.shape[0]):
+            self.a_copy(g, g).start(priority=WEIGHT_PRIORITY)
+        for i in range(self.wbb.shape[0]):
+            self.b_copy(i, i).start(priority=WEIGHT_PRIORITY)
+
+
 def _tile(
     x,
     wa,
@@ -195,7 +252,10 @@ def _tile(
     first: bool | jax.Array,
     last: bool | jax.Array,
     x_base: int = 0,
+    prefetched: bool = False,
 ):
+    # prefetched: _Weights.prefetch already started this one-step call's
+    # scales and first weight windows.
     # first / last: whether this is the call's first / last grid step. The
     # scales load once per call, and each step but the last loads the next
     # step's first wo_a groups behind its own wo_b weight windows, so the next
@@ -243,19 +303,8 @@ def _tile(
             )
         )
 
-    def wa_copy(g, slot):
-        return pltpu.make_async_copy(
-            wa.at[:, pl.ds(g * width, width)],
-            wab.at[slot],
-            wsem.at[slot],
-        )
-
-    def wb_copy(i, slot):
-        return pltpu.make_async_copy(
-            wb.at[:, pl.ds(i * WINDOW, WINDOW)],
-            wbb.at[slot],
-            bsem.at[slot],
-        )
+    weights = _Weights(wa, sa, wb, sb, wab, wbb, sav, sbv, wsem, bsem, ssem)
+    wa_copy, wb_copy = weights.a_copy, weights.b_copy
 
     # The output DMA moves whole bf16 row tiles; out has room for the zero
     # padding rows past the last token, which the caller slices off.
@@ -268,8 +317,7 @@ def _tile(
             osem.at[i % 2],
         )
 
-    sa_copy = pltpu.make_async_copy(sa, sav, ssem.at[0])
-    sb_copy = pltpu.make_async_copy(sb, sbv, ssem.at[1])
+    sa_copy, sb_copy = weights.scale_copies()
 
     # The quantized wo_a input alternates between two slots. Callers pass the
     # slot as a Python int: with a traced index the compiler cannot tell the
@@ -421,6 +469,8 @@ def _tile(
         )
 
     def issue_b(g):
+        if prefetched:
+            return
         for i, at in enumerate(b_issue):
             if isinstance(g, int):
                 if g == at:
@@ -432,6 +482,10 @@ def _tile(
                     wb_copy(i, i).start(priority=WEIGHT_PRIORITY)
 
     def start_groups():
+        if prefetched:
+            for g in range(group_depth):
+                x_copy(g, g).start()
+            return
         sa_copy.start()
         # Group 0's matmul needs both x0 and wa0; queue wa0 right behind x0
         # instead of behind every activation copy.
@@ -602,6 +656,36 @@ def _tile(
 VMEM_FIT_MAX_ROWS = 192
 VMEM_FIT_MARGIN = 2 * 1024**2
 
+# _tile's scratch operands: the weight streams (_Weights), which a prefetched
+# tile's caller holds from before the tile starts, and the rest.
+_WEIGHT_SCRATCH = (1, 7, 8, 9, 12, 13, 15)
+
+
+def _scratch(xb_shape, x_dtype, wa, wb, rows: int, width: int, depths: Depths):
+    """_tile's VMEM scratch and semaphores, in its operand order; width is
+    one wo_a group's output columns."""
+    reduction, features = wa.shape
+    k, n = wb.shape
+    f32, fp8 = jnp.float32, wa.dtype
+    return (
+        pltpu.VMEM(xb_shape, x_dtype),
+        pltpu.VMEM((depths.group, reduction, width), fp8),
+        pltpu.VMEM((2, rows, reduction), fp8),
+        pltpu.VMEM((2, rows, 1), f32),
+        pltpu.VMEM((rows, features), x_dtype),
+        pltpu.VMEM((rows, 1), f32),
+        pltpu.VMEM((rows, 1), f32),
+        pltpu.VMEM((depths.window, k, WINDOW), fp8),
+        pltpu.VMEM((1, features), f32),
+        pltpu.VMEM((n,), f32),
+        pltpu.VMEM((2, rows, WINDOW), x_dtype),
+        pltpu.SemaphoreType.DMA((depths.group,)),
+        pltpu.SemaphoreType.DMA((depths.group,)),
+        pltpu.SemaphoreType.DMA((depths.window,)),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+    )
+
 
 def _vmem_bytes(scratch) -> int:
     """VMEM bytes of the scratch buffers, each padded to whole tiles of
@@ -618,6 +702,73 @@ def _vmem_bytes(scratch) -> int:
         dims[-2] = -(-dims[-2] // sublanes) * sublanes
         total += math.prod(dims) * itemsize
     return total
+
+
+class PrefetchedProjection(NamedTuple):
+    """``wo_b(wo_a(x))`` of one decode-sized tile as the tail of another
+    kernel, whose own work hides the first weight windows' copies.
+
+    The host kernel takes wa, sa (as [1, features]), wb and sb as HBM
+    operands and ``weight_scratch`` as scratch; it calls ``prefetch`` before
+    its own work and ``project`` once x [tokens, 64, 512] is in HBM. The
+    tile's other buffers live only inside ``project``. Same operations as
+    fused_output_projection, so the same bits."""
+
+    tokens: int
+    weight_scratch: tuple
+    tile_scratch: tuple
+
+    def vmem_limit(self, host_scratch) -> int:
+        """The host kernel's VMEM limit when ``host_scratch``, its own
+        buffers, are scoped to its work before ``project``. Only
+        VMEM_FIT_MARGIN is left for the host's Mosaic-internal scratch: a host
+        kernel that grows temporaries fails to compile here first."""
+        scoped = max(_vmem_bytes(self.tile_scratch), _vmem_bytes(host_scratch))
+        held = _vmem_bytes(self.weight_scratch)
+        return min(VMEM_LIMIT_BYTES, held + scoped + VMEM_FIT_MARGIN)
+
+    def prefetch(self, weights, weight_refs) -> None:
+        _Weights(*weights, *weight_refs).prefetch()
+
+    def project(self, x, weights, out, weight_refs) -> None:
+        def tile(*tile_refs):
+            rest = iter(tile_refs)
+            given = dict(zip(_WEIGHT_SCRATCH, weight_refs))
+            refs = [given[i] if i in given else next(rest) for i in range(16)]
+            _tile(
+                x,
+                *weights,
+                out,
+                *refs,
+                start=0,
+                tokens=self.tokens,
+                b_issue=PREFETCH_DEPTHS.b_issue,
+                first=True,
+                last=True,
+                prefetched=True,
+            )
+
+        pl.run_scoped(tile, *self.tile_scratch)
+
+
+def prefetched_projection(x, wa, sa, wb, sb) -> PrefetchedProjection | None:
+    """The prefetched tile for an x shaped like ``x``, or None when the
+    projection is not one decode-sized fused tile (see is_supported)."""
+    tokens = x.shape[0]
+    if not (is_supported(x, wa, sa, wb, sb) and tokens <= VMEM_FIT_MAX_ROWS):
+        return None
+    rows = -(-tokens // QUANT_ROWS) * QUANT_ROWS
+    width = wa.shape[1] // (x.shape[1] // HEADS_PER_GROUP)
+    depths = PREFETCH_DEPTHS
+    if rows > PREFETCH_DEEP_ROWS:
+        depths = depths._replace(window=3)
+    xb_shape = (depths.group, rows, HEADS_PER_GROUP, x.shape[2])
+    scratch = _scratch(xb_shape, x.dtype, wa, wb, rows, width, depths)
+    return PrefetchedProjection(
+        tokens,
+        tuple(scratch[i] for i in _WEIGHT_SCRATCH),
+        tuple(b for i, b in enumerate(scratch) if i not in _WEIGHT_SCRATCH),
+    )
 
 
 def _call(
@@ -638,16 +789,15 @@ def _call(
     tile at a static ``start``, written into ``out`` (fresh when None) of
     ``total`` rows; output row r is input row ``x_base + r``."""
     _, heads, head_dim = x.shape
-    reduction, features = wa.shape
-    width = features // (heads // HEADS_PER_GROUP)
-    k, n = wb.shape
+    width = wa.shape[1] // (heads // HEADS_PER_GROUP)
+    n = wb.shape[1]
     # The output DMA moves whole bf16 row tiles, so the output has
     # STORE_ROWS-aligned rows; the caller's rows are sliced back out.
     padded = -(-total // STORE_ROWS) * STORE_ROWS
     rows = -(-tokens // QUANT_ROWS) * QUANT_ROWS
     prefill = rows > MAX_TILE
     depths = PREFILL_DEPTHS if prefill else DEPTHS
-    group_depth, window_depth = depths.group, depths.window
+    group_depth = depths.group
     # Prefill tiles land x by 128-lane column block for quantize_a's strided
     # loads; at decode sizes they measured no faster, so decode keeps x whole.
     assert head_dim % _LANES == 0
@@ -659,25 +809,7 @@ def _call(
     hbm = pltpu.HBM
     inputs = (x, wa, sa, wb, sb) + (() if out is None else (out,))
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
-    f32, fp8 = jnp.float32, wa.dtype
-    scratch = (
-        pltpu.VMEM(xb_shape, x.dtype),
-        pltpu.VMEM((group_depth, reduction, width), fp8),
-        pltpu.VMEM((2, rows, reduction), fp8),
-        pltpu.VMEM((2, rows, 1), f32),
-        pltpu.VMEM((rows, features), x.dtype),
-        pltpu.VMEM((rows, 1), f32),
-        pltpu.VMEM((rows, 1), f32),
-        pltpu.VMEM((window_depth, k, WINDOW), fp8),
-        pltpu.VMEM((1, features), f32),
-        pltpu.VMEM((n,), f32),
-        pltpu.VMEM((2, rows, WINDOW), x.dtype),
-        pltpu.SemaphoreType.DMA((group_depth,)),
-        pltpu.SemaphoreType.DMA((group_depth,)),
-        pltpu.SemaphoreType.DMA((window_depth,)),
-        pltpu.SemaphoreType.DMA((2,)),
-        pltpu.SemaphoreType.DMA((2,)),
-    )
+    scratch = _scratch(xb_shape, x.dtype, wa, wb, rows, width, depths)
     vmem_limit = VMEM_LIMIT_BYTES
     if envs.TPU_DEEPSEEK_V41_OPROJ_VMEM_FIT and x.shape[0] <= VMEM_FIT_MAX_ROWS:
         # A 64 MiB limit makes XLA evict every live buffer around the call;
