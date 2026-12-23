@@ -998,8 +998,8 @@ def test_execute_model_to_sample_tokens_mixed_chunks_and_hook_bypass(monkeypatch
 
 
 def test_candidate_argmax_breaks_ties_by_lowest_token_id():
-    values = torch.tensor([[5.0, 5.0, 1.0], [2.0, 3.0, 3.0]], dtype=torch.float32)
-    ids = torch.tensor([[42, 7, 1], [9, 100, 12]], dtype=torch.int64)
+    values = torch.tensor([[5.0, 5.0, 1.0], [3.0, 3.0, 2.0]], dtype=torch.float32)
+    ids = torch.tensor([[42, 7, 1], [100, 12, 9]], dtype=torch.int64)
     got = vocab_shard_verify.candidate_argmax(values, ids)
     assert got.dtype == torch.int32
     assert got.tolist() == [7, 12]
