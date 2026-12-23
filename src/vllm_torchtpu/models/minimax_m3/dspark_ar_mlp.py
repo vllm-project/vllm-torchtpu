@@ -91,14 +91,20 @@ def routing() -> dict:
     }
 
 
-def _transport(rows: int, hidden: int, route: dict) -> dict | None:
+def _transport(
+    rows: int, hidden: int, route: dict, xchg_always: bool = False
+) -> dict | None:
     """The all-reduce's mode, third-level exchange and parts for [rows,
     hidden] draft rows (the standalone RH call's per-bucket plan,
-    `pallas_all_reduce.rh_transport`), or None for a mode the kernels lack."""
+    `pallas_all_reduce.rh_transport`), or None for a mode the kernels lack.
+    ``xchg_always``: the exchange (the same bits) also at rows no plan entry
+    covers; the qkv op's choice (`linear_kernel_args`)."""
     mode = "f32" if rows < route["rh_min"] else route["rh_mode"]
     if mode not in ("f32", "bf16"):
         return None
     xchg, parts = pallas_all_reduce.rh_transport(rows, hidden, route["parts"], mode)
+    if xchg_always and rh.planned(rows, pallas_all_reduce.rh_plan(hidden)) is None:
+        xchg = True
     return {"mode": mode, "parts": parts, "xchg": xchg}
 
 
@@ -192,7 +198,7 @@ def linear_max_rows(hidden: int, n: int, route: dict) -> int:
     up to MAX_ROWS that `rh.linear_fits` takes (0 for none)."""
     top = 0
     for rows in range(8, MAX_ROWS + 1, 8):
-        args = _transport(rows, hidden, route)
+        args = _transport(rows, hidden, route, xchg_always=True)
         if args is None or not rh.linear_fits(
             rows, hidden, n, args["mode"], args["xchg"]
         ):
@@ -206,7 +212,10 @@ def linear_kernel_args(rows: int, hidden: int, n: int, route: dict) -> dict | No
     up to `linear_max_rows`, else None (the XLA math)."""
     if rows % 8 or rows > linear_max_rows(hidden, n, route):
         return None
-    return _transport(rows, hidden, route)
+    # Also at rows the RH plan does not cover: this op's weight streams
+    # within its all-reduce, which then sets its time, so one dependent hop
+    # fewer pays (the MLP op's longer weight stream does not gain from it).
+    return _transport(rows, hidden, route, xchg_always=True)
 
 
 def _linear_body(armed, tab, hidden: int, n: int, eps: float, route: dict):
