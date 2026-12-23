@@ -179,31 +179,59 @@ class TestEngineCoreTrimming:
 
 
 class TestWorkerPreparationAndStaging:
-    def test_check_admissible_rejects_narrow_window_or_penalty(self):
-        nrd = _make_nrd(prompt_len=200, num_computed=180)
-        nrd.prompt_token_ids = PromptTail(200, 170, list(range(30)))
+    def test_check_admissible_margin_boundary_and_ngram(self):
+        # Exact 16-token margin (180 - 164 == 16) is accepted; 15 is rejected.
+        nrd_exact = _make_nrd(prompt_len=200, num_computed=180)
+        nrd_exact.prompt_token_ids = PromptTail(200, 164, list(range(36)))
+        check_admissible(nrd_exact, 180, "eagle3")
+
+        nrd_narrow = _make_nrd(prompt_len=200, num_computed=180)
+        nrd_narrow.prompt_token_ids = PromptTail(200, 165, list(range(35)))
         with pytest.raises(PromptTailError, match="within 16"):
-            check_admissible(nrd, 180, None)
+            check_admissible(nrd_narrow, 180, None)
 
-        nrd_ok = _make_nrd(prompt_len=200, num_computed=180)
-        nrd_ok.prompt_token_ids = PromptTail(200, 120, list(range(80)))
-        check_admissible(nrd_ok, 180, "eagle3")
         with pytest.raises(PromptTailError, match="ngram"):
-            check_admissible(nrd_ok, 180, "ngram")
-        nrd_ok.sampling_params.thinking_token_budget = 0
-        with pytest.raises(PromptTailError, match="thinking_token_budget"):
-            check_admissible(nrd_ok, 180, "eagle3")
+            check_admissible(nrd_exact, 180, "ngram")
 
-        nrd_replay = _make_nrd(prompt_len=200, num_computed=180)
-        nrd_replay.prompt_token_ids = PromptTail(200, 120, list(range(80)))
-        nrd_replay.replay_start = 4
-        with pytest.raises(PromptTailError, match="replay_start"):
-            check_admissible(nrd_replay, 180, None)
+    @pytest.mark.parametrize(
+        ("field", "value", "match"),
+        [
+            ("prompt_embeds", object(), "prompt_embeds"),
+            ("prompt_is_token_ids", True, "prompt_is_token_ids"),
+            ("mm_features", [object()], "multimodal features"),
+            ("replay_start", 4, "replay_start"),
+            ("extra_output", 2, "resumed prefill_token_ids"),
+            ("frequency_penalty", 0.5, "frequency_penalty"),
+            ("presence_penalty", 0.5, "presence_penalty"),
+            ("repetition_penalty", 1.1, "repetition_penalty"),
+            ("prompt_logprobs", 1, "prompt_logprobs"),
+            ("thinking_token_budget", 0, "thinking_token_budget"),
+        ],
+    )
+    def test_check_admissible_rejects_narrow_window_or_penalty(
+        self, field, value, match
+    ):
+        # Verify the exact 16-token margin (180 - 164 == 16) is accepted.
+        nrd_exact = _make_nrd(prompt_len=200, num_computed=180)
+        nrd_exact.prompt_token_ids = PromptTail(200, 164, list(range(36)))
+        check_admissible(nrd_exact, 180, "eagle3")
 
-        nrd_resumed = _make_nrd(prompt_len=200, num_computed=180, extra_output=2)
-        nrd_resumed.prompt_token_ids = PromptTail(200, 120, list(range(80)))
-        with pytest.raises(PromptTailError, match="resumed prefill_token_ids"):
-            check_admissible(nrd_resumed, 180, None)
+        if field == "extra_output":
+            nrd = _make_nrd(prompt_len=200, num_computed=180, extra_output=value)
+        elif field in (
+            "frequency_penalty",
+            "presence_penalty",
+            "repetition_penalty",
+            "prompt_logprobs",
+            "thinking_token_budget",
+        ):
+            nrd = _make_nrd(prompt_len=200, num_computed=180, **{field: value})
+        else:
+            nrd = _make_nrd(prompt_len=200, num_computed=180)
+            setattr(nrd, field, value)
+        nrd.prompt_token_ids = PromptTail(200, 120, list(range(80)))
+        with pytest.raises(PromptTailError, match=match):
+            check_admissible(nrd, 180, None)
 
     def test_runner_prepare_prompt_tails_and_add_request_wrapper(self, monkeypatch):
         class _FakeBatch:
