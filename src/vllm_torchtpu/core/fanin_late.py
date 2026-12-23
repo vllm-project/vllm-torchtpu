@@ -155,10 +155,9 @@ def drain_pending(
     mqs = executor.response_mqs
     t0 = time.perf_counter_ns()
     while st["pending"]:
-        ranks, keep = st["pending"][0]
-        drained_resps: list[Any] = []
-        entry_carry: list[Any] = []
-        has_failure = False
+        ranks, keep, partial = st["pending"][0]
+        drained_resps: list[Any] = partial["resps"]
+        entry_carry: list[Any] = partial["carry"]
         while ranks:
             r = ranks[0]
             failed, result, has_payload = _read_rank(
@@ -167,7 +166,7 @@ def drain_pending(
             ranks.popleft()
             stats["drained"] += 1
             if failed:
-                has_failure = True
+                partial["failed"] = True
                 if has_payload:
                     drained_resps.append(result)
                 continue
@@ -177,7 +176,7 @@ def drain_pending(
             elif result:
                 stats["dropped"] += 1
         st["pending"].popleft()
-        if has_failure:
+        if partial["failed"]:
             _raise_on_failures(executor, drained_resps, KVConnectorOutput)
         if entry_carry:
             st["carry"].extend(entry_carry)
@@ -282,6 +281,7 @@ def collective_rpc_late(
                 (
                     collections.deque(r for r in range(len(mqs)) if r != rank),
                     bool(result),
+                    {"resps": [], "carry": [], "failed": False},
                 )
             )
             stats["late"] += 1
