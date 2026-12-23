@@ -207,8 +207,23 @@ def pack_new_request_block_ids(scheduler_output: SchedulerOutput) -> None:
         if block_ids and isinstance(block_ids[0], list):
             # Deliberately not the declared lists: the same ids, as buffers.
             new_req.block_ids = cast(
-                tuple[list[int], ...], tuple(array("i", ids) for ids in block_ids)
+                tuple[list[int], ...], tuple(_pack_block_ids(ids) for ids in block_ids)
             )
+
+
+def _pack_block_ids(ids: list[int]) -> array:
+    """`array("i", ids)`, its leading null-block ids (0) filled as zero bytes.
+
+    A sliding-window group's list holds a null placeholder for every block
+    below the window, most of it at long context. Counting them and checking
+    that they lead the list run in C; any other list is converted as is.
+    """
+    nulls = ids.count(0)
+    if not nulls or any(ids[:nulls]):
+        return array("i", ids)
+    packed = array("i", bytes(nulls * array("i").itemsize))
+    packed.fromlist(ids[nulls:])
+    return packed
 
 
 def _may_pack_prompts(vllm_config: VllmConfig) -> bool:
