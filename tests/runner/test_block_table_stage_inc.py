@@ -628,6 +628,19 @@ def test_block_table_stage_inc_eviction_reallocation_and_last_fallback(
     _drain_fence(r_incr)
     _drain_fence(r_stock)
 
+    # With `last` now at `bufs[0]` and all buffers idle, packing another
+    # distinct geometry must skip `last` (`bufs[0]`) and evict `bufs[1]`.
+    buf0_geom = bufs[0]["geom"]
+    ctx_sixth = _make_ctx(num_reqs=2, start_index=4)
+    got_sixth = bts.pack_and_upload_inc(r_incr, ctx_sixth, entries, num_reqs_padded=4)
+    want_sixth = am._pack_and_upload(r_stock, ctx_sixth, entries, num_reqs_padded=4)
+    assert torch.equal(got_sixth, want_sixth)
+    assert len(bufs) == bts._INC_MAX_BUFS
+    assert r_incr._bt_inc_pool["last"] is bufs[1]
+    assert bufs[0]["geom"] == buf0_geom
+    _drain_fence(r_incr)
+    _drain_fence(r_stock)
+
     # 2. Keep buffers 0.._INC_MAX_BUFS-2 in flight and release only `last`:
     #    packing a new geometry must evict `last` instead of falling back.
     r2 = _make_runner()
