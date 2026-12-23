@@ -267,24 +267,45 @@ def test_vision_attention_v2_supports_gqa_and_batched_no_cu_seqlens(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    "backend,v7x,heads,kv_heads,dtype,batched_cu,expected",
+    "backend,v7x,heads,kv_heads,dtype,batched_cu,seq_len,cu_slots,expected",
     [
-        ("auto", True, 2, 2, torch.bfloat16, False, "v1"),
-        ("auto", True, 4, 4, torch.bfloat16, False, "v1"),
-        ("auto", True, 8, 8, torch.bfloat16, False, "v2"),
-        ("auto", False, 16, 16, torch.bfloat16, False, "v1"),
-        ("auto", True, 16, 16, torch.float32, False, "v1"),
-        ("auto", True, 16, 16, torch.bfloat16, True, "v1"),
-        ("auto", False, 16, 4, torch.bfloat16, False, "native"),
-        ("auto", True, 4, 2, torch.bfloat16, False, "native"),
-        ("v1", True, 16, 4, torch.bfloat16, False, "native"),
-        ("v1", True, 16, 16, torch.bfloat16, False, "v1"),
-        ("v2", True, 2, 2, torch.bfloat16, False, "v2"),
-        ("v2", True, 16, 16, torch.bfloat16, False, "v2"),
+        ("auto", True, 2, 2, torch.bfloat16, False, 5, None, "v1"),
+        ("auto", True, 4, 4, torch.bfloat16, False, 5, None, "v1"),
+        ("auto", True, 8, 8, torch.bfloat16, False, 5, None, "v2"),
+        ("auto", False, 16, 16, torch.bfloat16, False, 5, None, "v1"),
+        ("auto", True, 16, 16, torch.float32, False, 5, None, "v1"),
+        ("auto", True, 16, 16, torch.bfloat16, True, 5, 2, "v1"),
+        ("auto", False, 16, 4, torch.bfloat16, False, 5, None, "native"),
+        ("auto", True, 4, 2, torch.bfloat16, False, 5, None, "native"),
+        ("v1", True, 16, 4, torch.bfloat16, False, 5, None, "native"),
+        ("v1", True, 16, 16, torch.bfloat16, False, 5, None, "v1"),
+        ("v2", True, 2, 2, torch.bfloat16, False, 5, None, "v2"),
+        ("v2", True, 16, 16, torch.bfloat16, False, 5, None, "v2"),
+        # Window streams <= 4096 tokens stay on v1 in auto mode (8H and 16H,
+        # eager and padded compiled cu_seqlens); larger budgets, full-attention
+        # streams, forced v2, and GQA stay on v2.
+        ("auto", True, 8, 8, torch.bfloat16, False, 1024, 16, "v1"),
+        ("auto", True, 16, 16, torch.bfloat16, False, 1024, 16, "v1"),
+        ("auto", True, 8, 8, torch.bfloat16, False, 4096, 64, "v1"),
+        ("auto", True, 16, 16, torch.bfloat16, False, 4096, 258, "v1"),
+        ("auto", True, 8, 8, torch.bfloat16, False, 4160, 65, "v2"),
+        ("auto", True, 8, 8, torch.bfloat16, False, 4096, 2, "v2"),
+        ("auto", True, 16, 16, torch.bfloat16, False, 4096, 16, "v2"),
+        ("auto", True, 16, 4, torch.bfloat16, False, 1024, 16, "v2"),
+        ("v2", True, 16, 16, torch.bfloat16, False, 1024, 16, "v2"),
     ],
 )
 def test_vision_attention_dispatch(
-    monkeypatch, backend, v7x, heads, kv_heads, dtype, batched_cu, expected
+    monkeypatch,
+    backend,
+    v7x,
+    heads,
+    kv_heads,
+    dtype,
+    batched_cu,
+    seq_len,
+    cu_slots,
+    expected,
 ):
     calls = []
 
@@ -307,9 +328,17 @@ def test_vision_attention_dispatch(
     )
     monkeypatch.setattr(attn, "forward_native", record("native"))
     batch = 2 if batched_cu else 1
-    cu = torch.tensor([0, 2, 5], dtype=torch.int32) if batched_cu else None
-    q = torch.ones((batch, 5, heads * 64), dtype=dtype)
-    kv = torch.ones((batch, 5, kv_heads * 64), dtype=dtype)
+    if cu_slots is None:
+        cu = None
+    elif batched_cu:
+        cu = torch.tensor([0, 2, seq_len], dtype=torch.int32)
+    else:
+        step = max(seq_len // cu_slots, 1)
+        cu = torch.clamp(
+            torch.arange(cu_slots + 1, dtype=torch.int32) * step, max=seq_len
+        )
+    q = torch.ones((batch, seq_len, heads * 64), dtype=dtype)
+    kv = torch.ones((batch, seq_len, kv_heads * 64), dtype=dtype)
     out = attn.forward_oot(q, kv, kv, cu_seqlens=cu)
     assert out.shape == q.shape
     assert calls == [expected]
