@@ -99,7 +99,7 @@ DECODE_MAX_NUM_SEQS="${DECODE_MAX_NUM_SEQS:-8}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"
 ASYNC_SCHEDULING="${ASYNC_SCHEDULING:-0}"
 # DSv4 runs DP attention: every rank owns whole requests, so no page is striped
-# and the connector raises out of request_finished on anything but 1.
+# and startup validation (validate_raiden_pd_config) rejects anything but 1.
 TPU_RAIDEN_TRANSFER_PARALLELISM="${TPU_RAIDEN_TRANSFER_PARALLELISM:-1}"
 # A full DSv4 boot is roughly 27 minutes of weight load plus compile.
 STARTUP_TIMEOUT_S="${STARTUP_TIMEOUT_S:-3600}"

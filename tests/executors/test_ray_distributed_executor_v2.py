@@ -94,7 +94,10 @@ class MockVllmConfig:
         self.instance_id = "vllm-test-instance"
 
 
-@patch("vllm.v1.executor.ray_executor_v2.RayExecutorV2.__init__", lambda x, y: None)
+@patch(
+    "vllm.v1.executor.ray_executor_v2.RayExecutorV2.__init__",
+    lambda x, y: setattr(x, "vllm_config", y),
+)
 @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.ray")
 @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.current_platform")
 @patch(
@@ -3838,3 +3841,45 @@ def test_resolve_slice_host_layout_empty_hosts_fails_without_caching(monkeypatch
         ),
     ):
         executor._resolve_slice_host_layout("TPU", target_slice_name="slice-0")
+
+
+@pytest.mark.parametrize("use_existing_pg", [False, True])
+def test_initialize_ray_cluster_applies_tpu_num_chips_override(
+    monkeypatch, use_existing_pg
+):
+    """Ray DP engine-core actors bypass run_engine_core and configure here."""
+    from vllm_torchtpu import tpu_info
+
+    monkeypatch.setattr(tpu_info, "_accel_device_files", lambda: [])
+    monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 4)
+    tpu_info.reset_num_chips_override()
+
+    cfg = MockVllmConfig()
+    cfg.additional_config = {tpu_info.TPU_NUM_CHIPS_KEY: 6}
+    cfg.parallel_config.world_size = 2
+    cfg.parallel_config.pipeline_parallel_size = 1
+    if use_existing_pg:
+        cfg.parallel_config.placement_group = MagicMock()
+
+    mock_pg = MagicMock()
+    mock_pg.bundle_specs = [{"TPU": 1.0}] * 2
+
+    executor = RayDistributedExecutorV2.__new__(RayDistributedExecutorV2)
+    executor.vllm_config = cfg
+    executor.parallel_config = cfg.parallel_config
+
+    with (
+        patch.object(rde2, "ray") as mock_ray,
+        patch.object(rde2, "current_platform") as mock_platform,
+        patch.object(rde2, "_wait_until_pg_ready"),
+    ):
+        mock_platform.ray_device_key = "TPU"
+        mock_platform.device_name = "tpu"
+        mock_ray.is_initialized.return_value = True
+        mock_ray.nodes.return_value = [_ray_node("driver", 6)]
+        mock_ray.get_runtime_context.return_value.get_node_id.return_value = "driver"
+        mock_ray.util.placement_group.return_value = mock_pg
+
+        executor._initialize_ray_cluster()
+
+    assert tpu_info.get_num_chips() == 6
