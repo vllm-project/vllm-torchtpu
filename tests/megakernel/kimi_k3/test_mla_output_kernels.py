@@ -22,57 +22,11 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
-from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.kimi_k3.kernels import mla_sparse_prefill as sp
 
 pytestmark = pytest.mark.cpu_test
-
-
-class _Accumulator:
-    def __init__(self, ref, mxu):
-        self.ref, self.mxu = ref, mxu
-
-
-@pytest.fixture
-def emulated_mxu(monkeypatch):
-    staged, latched = {}, {}
-    run_scoped = pl.run_scoped
-
-    def scoped(body, *types):
-        if not types or not isinstance(types[0], tuple):
-            return run_scoped(body, *types)
-        mxus = [t[0] for t in types]
-        return run_scoped(
-            lambda *refs: body(*map(_Accumulator, refs, mxus)),
-            *[pltpu.VMEM(shape, dtype) for _, shape, dtype in types],
-        )
-
-    def push(rhs, staging, mxu, *, transpose=False):
-        staged[mxu, staging] = rhs.T if transpose else rhs
-
-    def product(acc, lhs, load_staged_rhs=None):
-        if load_staged_rhs is not None:
-            latched[acc.mxu] = staged.pop((acc.mxu, load_staged_rhs))
-        acc.ref[...] += jnp.dot(
-            lhs.astype(jnp.float32),
-            latched[acc.mxu].astype(jnp.float32),
-            precision=jax.lax.Precision.HIGHEST,
-        )
-
-    def pop(acc):
-        value = acc.ref[...]
-        acc.ref[...] = jnp.zeros_like(value)
-        return value
-
-    monkeypatch.setattr(pl, "run_scoped", scoped)
-    monkeypatch.setattr(
-        pltpu, "ACC", lambda mxu: lambda shape, dtype: (mxu, shape, dtype)
-    )
-    monkeypatch.setattr(pltpu, "matmul_push_rhs", push)
-    monkeypatch.setattr(pltpu, "matmul_acc_lhs", product)
-    monkeypatch.setattr(pltpu, "matmul_pop", pop)
 
 
 def test_value_up_kernel_matches_the_einsum(emulated_mxu):
