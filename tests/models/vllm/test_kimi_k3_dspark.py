@@ -48,3 +48,21 @@ def test_k3_dspark_draft_keeps_its_architecture():
     DSparkSpeculatorConfig.adapt_draft_model_config(spec)
     assert hf_config.architectures == ["K3DSparkModel"]
     assert hf_config.model_type == "k3_dspark"
+
+
+def test_k3_dspark_is_unused_checkpoint_weight():
+    """The loader skips borrowed head/embed and unused confidence-head tensors."""
+    draft = object.__new__(K3DSparkForCausalLM)
+    for unused_name in (
+        "embed_tokens.weight",
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+        "confidence_head.proj.weight",
+    ):
+        assert draft.is_unused_checkpoint_weight(unused_name) is True
+    for used_name in (
+        "layers.0.self_attn.q_a_proj.weight",
+        "markov_head.markov_w1.weight",
+        "final_norm.weight",
+    ):
+        assert draft.is_unused_checkpoint_weight(used_name) is False

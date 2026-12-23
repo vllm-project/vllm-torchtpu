@@ -392,6 +392,15 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
 
     # --- Weight loading -----------------------------------------------------
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Lets the loader skip target-model tensors (and unused confidence head)."""
+        return (
+            _remap_dspark_name(
+                name, keep_confidence_head=self.model.confidence_head is not None
+            )
+            is None
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load ``mtp.{i}.*`` draft weights from the target checkpoint.
 

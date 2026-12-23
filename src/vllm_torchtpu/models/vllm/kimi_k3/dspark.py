@@ -345,16 +345,19 @@ class K3DSparkForCausalLM(nn.Module):
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.bias(markov_embed, self.logits_processor)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Lets the loader skip borrowed head/embed and confidence-head weights."""
+        return any(
+            part in name for part in ("confidence_head", "embed_tokens", "lm_head")
+        )
+
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
         def filtered_weights():
             for name, weight in weights:
-                if any(
-                    part in name
-                    for part in ("confidence_head", "embed_tokens", "lm_head")
-                ):
+                if self.is_unused_checkpoint_weight(name):
                     continue
                 yield name, weight
 
