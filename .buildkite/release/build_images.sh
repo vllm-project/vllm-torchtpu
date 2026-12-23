@@ -36,18 +36,12 @@ bash "${SCRIPT_DIR}/../scripts/cleanup_docker.sh"
 ROWS=""
 for target in ci dev prod; do
     image="${RELEASE_GAR}/vllm-torchtpu-${target}"
-    echo "--- :docker: Building ${image}:${VERSION}"
-    ./docker/build_image.sh --target "${target}" -t "${image}:${VERSION}" \
-        --label "$(image_revision_label "${REVISION}")"
+    echo "--- :docker: Building and pushing ${image}:${VERSION}"
+    ref="$(build_and_push "${target}" "${image}:${VERSION}" \
+        --label "$(image_revision_label "${REVISION}")")"
+    echo "--- :docker: Pushing ${image}:${DATE}-${VERSION}"
     docker tag "${image}:${VERSION}" "${image}:${DATE}-${VERSION}"
-
-    echo "--- :docker: Pushing ${image}:${VERSION} and :${DATE}-${VERSION}"
-    docker push "${image}:${VERSION}"
     docker push "${image}:${DATE}-${VERSION}"
-
-    ref="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${image}:${VERSION}" \
-        | grep -m 1 "^${image}@sha256:")" \
-        || die "no ${image} digest after the push."
     buildkite-agent meta-data set "release-image-${target}" "${ref}"
     ROWS+="| ${target} | \`${image}:${VERSION}\` | \`$(digest_of "${ref}")\` |"$'\n'
 

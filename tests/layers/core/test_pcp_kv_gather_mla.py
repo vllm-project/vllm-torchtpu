@@ -142,7 +142,6 @@ def _plan_step(pcp, num_computed, num_prompt, q_lens):
             num_reqs=len(q_lens),
             num_scheduled_tokens_per_req=q_lens,
             total_num_scheduled_tokens=sum(q_lens),
-            use_max_model_len=False,
             target_num_reqs=LOCAL_REQS,
             padded_num_reqs=MAX_REQS,
         )

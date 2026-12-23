@@ -217,24 +217,30 @@ def prepare_boundary_batch(
     dest = jnp.where(is_decode, index, dest_prefill)
     dest = jnp.where(valid_token, dest, output_size)
 
-    # 6. Scatter to output once
+    # 6. Scatter to output once (1D int32 only). Scattering a 2D float32
+    # cos_sin buffer with mode="drop" triggers a TPU v7x SparseCore UserFatal
+    # halt inside the full DeepSeek-V4 graph at num_tokens=512; scatter the 1D
+    # source token indices instead and gather cos_sin once.
     def scatter(default_val, src):
         return (
-            jnp.full((output_size, *src.shape[1:]), default_val, dtype=src.dtype)
+            jnp.full((output_size,), default_val, dtype=src.dtype)
             .at[dest]
             .set(src, mode="drop")
         )
 
-    boundary_cos_sin = (
-        scatter(0.0, _pack_array(cos_sin, safe, valid[:, None], 0.0))
-        if cos_sin is not None
-        else None
-    )
+    boundary_kv = scatter(-1, kv)
+    if cos_sin is not None:
+        boundary_tok_idx = scatter(0, safe)
+        boundary_cos_sin = jnp.where(
+            (boundary_kv >= 0)[:, None], cos_sin[boundary_tok_idx], 0.0
+        )
+    else:
+        boundary_cos_sin = None
 
     return (
         scatter(0, pos),
         scatter(0, req),
-        scatter(-1, kv),
+        boundary_kv,
         boundary_cos_sin,
     )
 

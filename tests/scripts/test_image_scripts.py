@@ -67,8 +67,8 @@ esac
 """
 # Build meta-data is one file per key under $META_DIR, empty unless a test or
 # a script under test sets a key. For a missing key `meta-data exists` says
-# "not found": 100 for the release-* keys of the release library, 1 for the
-# approval lookup of the nightly script. Every other call succeeds.
+# "not found": 100 for the release-* keys of the release library, else 1.
+# Every other call succeeds.
 _BUILDKITE_AGENT_STUB = """#!/bin/bash
 if [ "$1" = "meta-data" ]; then
     case "$2" in
@@ -349,6 +349,26 @@ def test_dockerhub_nightly_is_the_labeled_dev_build_and_its_tag_names_that_commi
     assert [tag for _, tag in dockerhub_tags] == [
         push for push in pushes if push.startswith("vllm/vllm-torchtpu:")
     ]
+
+
+def test_release_branch_nightly_never_touches_docker_hub(release):
+    # PUBLISH_DOCKERHUB=1 comes from pipeline_nightly_image.yml on every
+    # branch; a release branch's images still stop at GAR.
+    completed, calls = release.run(
+        _NIGHTLY_SCRIPT,
+        BUILDKITE_COMMIT=release.head,
+        PUBLISH_DOCKERHUB="1",
+        DOCKERHUB_REPO="vllm/vllm-torchtpu",
+        DOCKERHUB_USERNAME="u",
+        DOCKERHUB_TOKEN_VLLM_TORCHTPU="t",
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert not [call for call in calls if call[0] == "login"]
+    pushes = [call[1] for call in calls if call[0] == "push"]
+    assert pushes
+    assert all(push.startswith(f"{_REGISTRY}/") for push in pushes)
+    assert {push.rsplit(":", 1)[1] for push in pushes} == {"0.29.0", "20261118-0.29.0"}
 
 
 def test_each_release_image_is_labeled_with_the_commit_it_was_built_from(release):
