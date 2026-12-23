@@ -70,6 +70,7 @@ def _play_back(run_rank, tp_size, monkeypatch):
     calls = [0]
 
     def record(pair, dim):
+        assert pair.shape[-1] == 2
         recorded.setdefault(calls[0], []).append(pair)
         calls[0] += 1
         return pair.repeat(1, tp_size)
@@ -145,9 +146,18 @@ def test_top_token_ids_and_fused_loop_compile_fullgraph(monkeypatch):
     )
     assert loop.top_tokens is True
     compiled_loop = torch.compile(loop, backend="eager", fullgraph=True)
-    got = compiled_loop(
-        input_ids, positions, start_hidden, torch.zeros(rows, dtype=torch.int32)
-    )
+    orig_compute_logits = mtp.compute_logits
+
+    def _forbid_compute_logits(*_args, **_kwargs):
+        raise AssertionError("top_tokens=True must not call compute_logits")
+
+    mtp.compute_logits = _forbid_compute_logits
+    try:
+        got = compiled_loop(
+            input_ids, positions, start_hidden, torch.zeros(rows, dtype=torch.int32)
+        )
+    finally:
+        mtp.compute_logits = orig_compute_logits
     want = mtp_fused_loop._MtpFusedLoop(
         vllm_config=None, prefix="p", mtp=mtp, num_steps=2, top_tokens=False
     )(input_ids, positions, start_hidden, torch.zeros(rows, dtype=torch.int32))
