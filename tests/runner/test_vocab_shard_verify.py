@@ -14,11 +14,13 @@
 """Vocabulary-shard speculative verification against the full-logits verify,
 on fake tensor-parallel shards whose all-gather is played back from every rank."""
 
+import contextlib
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from runner_output_test_utils import _host_copy_state
 from vllm import SamplingParams
 from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -34,6 +36,7 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.runner import tpu_runner, vocab_shard_verify
+from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
 
 _random_rejection_sample_orig = getattr(
@@ -61,11 +64,14 @@ class _HeadShard(torch.nn.Module):
         num_pad=0,
         num_added=0,
         num_embeddings_per_partition=None,
+        vocab=VOCAB,
     ):
         super().__init__()
         self.weight = weight
         self.bias = bias
         self.tp_size = tp_size
+        self.num_embeddings = vocab
+        self.org_vocab_size = vocab
         self.num_embeddings_per_partition = (
             weight.shape[0]
             if num_embeddings_per_partition is None
@@ -523,6 +529,7 @@ def test_verify_candidates_treats_sub_eps_temp_as_greedy():
         ("logits_as_input", "logits_as_input=True"),
         ("added_vocab", "added vocabulary"),
         ("bad_soft_cap", "non-positive soft_cap"),
+        ("vocab_mismatch", "token vocabulary"),
         ("non_tensor_start", "not registered as buffers"),
         ("non_tensor_pad", "not registered as buffers"),
         ("tiny_shard", "shard width"),
@@ -569,6 +576,8 @@ def test_resolve_head_owner_rejections(monkeypatch, case, expected_reason):
         head.shard_indices.num_added_elements = 4
     elif case == "bad_soft_cap":
         owner = _owner(head, soft_cap=0.0)
+    elif case == "vocab_mismatch":
+        head.num_embeddings = VOCAB - 1
     elif case == "non_tensor_start":
         del head._buffers["org_vocab_start_index"]
         head.org_vocab_start_index = 0
@@ -945,6 +954,7 @@ def test_execute_model_to_sample_tokens_mixed_chunks_and_hook_bypass(monkeypatch
 
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=3,
+        scheduled_encoder_inputs={},
         num_scheduled_tokens={"r0": 2, "r1": 1},
         scheduled_new_reqs=[],
         scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
@@ -953,14 +963,31 @@ def test_execute_model_to_sample_tokens_mixed_chunks_and_hook_bypass(monkeypatch
         scheduled_spec_decode_tokens={"r0": [5]},
         kv_connector_metadata=None,
     )
-    runner.execute_model(scheduler_output)
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+            return_value=False,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.set_forward_context",
+            side_effect=lambda *_a, **_kw: contextlib.nullcontext(),
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.set_vllm_model_wrapper_context",
+            side_effect=lambda *_a, **_kw: contextlib.nullcontext(),
+        ),
+        patch.object(
+            AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy_state
+        ),
+    ):
+        runner.execute_model(scheduler_output)
 
-    state = runner.execute_model_state
-    assert state.candidate_chunks == [True, False]
-    assert runner._shard_steps == [1, 0]
-    assert events == ["compute_candidates", "compute_logits"]
+        state = runner.execute_model_state
+        assert state.candidate_chunks == [True, False]
+        assert runner._shard_steps == [1, 0]
+        assert events == ["compute_candidates", "compute_logits"]
 
-    out = runner.sample_tokens(None)
+        out = runner.sample_tokens(None)
     assert out is not None
     assert events == [
         "compute_candidates",
@@ -968,6 +995,14 @@ def test_execute_model_to_sample_tokens_mixed_chunks_and_hook_bypass(monkeypatch
         "verify_candidates",
         "sample_plain",
     ]
+
+
+def test_candidate_argmax_breaks_ties_by_lowest_token_id():
+    values = torch.tensor([[5.0, 5.0, 1.0], [2.0, 3.0, 3.0]], dtype=torch.float32)
+    ids = torch.tensor([[42, 7, 1], [9, 100, 12]], dtype=torch.int64)
+    got = vocab_shard_verify.candidate_argmax(values, ids)
+    assert got.dtype == torch.int32
+    assert got.tolist() == [7, 12]
 
 
 def test_verify_candidates_flags_bf16_scaled_bonus_tie():

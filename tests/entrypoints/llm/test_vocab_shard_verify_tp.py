@@ -65,7 +65,7 @@ def test_vocab_shard_verify_tp_runs_candidate_steps(monkeypatch):
             max_num_seqs=8,
             max_model_len=128,
             tensor_parallel_size=2,
-            async_scheduling=True,
+            async_scheduling=False,
             gpu_memory_utilization=0.6,
             enforce_eager=False,
             speculative_config={

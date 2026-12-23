@@ -281,11 +281,13 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     (matching the full-logits distribution, not per-seed token identity).
 
 Steps with logprobs, structured outputs, `min_tokens`, `repetition_penalty`, or
-`thinking_token_budget` fall back to full logits. Ineligible model/parallelism
-configs (`TP == 1`, LoRA LM heads, `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added
-vocab, an LM head vocabulary other than the logits', selected-hidden-states
-layouts, or custom `compute_logits`) log one warning at load and fall back to
-full logits.
+`thinking_token_budget` fall back to full logits. With speculative decoding
+enabled, only speculative verification chunks use shard candidates (non-verify
+chunks fall back to full logits). Ineligible model/parallelism configs
+(`TP == 1`, LoRA LM heads, `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab,
+an LM head vocabulary other than the logits', custom `compute_logits`, or — for
+speculative verification only — selected-hidden-states layouts) log one warning
+at load and fall back to full logits.
 
 ---
 
