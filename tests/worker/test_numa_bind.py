@@ -21,7 +21,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.worker import cpu_pinning, numa_bind, worker_options
 
 _NODE1_CPUS = "56-111,168-223"
@@ -33,6 +35,13 @@ def _no_platform_device_count():
     devices are its TPU PCI functions, one device each (tpu7x)."""
     with patch.object(numa_bind, "get_num_chips", return_value=0):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _no_chip_order(monkeypatch):
+    """No host chip order unless a test sets one, as on /dev/accel hosts: the
+    chips are taken in PCI address order."""
+    monkeypatch.setattr(tpu_info, "get_ordered_chip_ids", lambda: None)
 
 
 def _bind(inherited, node=1, node_cpulist=_NODE1_CPUS, cdll=None):
@@ -298,6 +307,49 @@ def test_chip_lookup_orders_tpu_functions_by_pci_address(tmp_path):
         assert numa_bind.pci_numa_node("0000:ff:00.0") is None
 
 
+# A ct6e-standard-8t host whose libtpu index order differs from its PCI
+# address order: PCI position p holds libtpu chip _ORDER[p] (as
+# tpu_info.get_ordered_chip_ids() returns it). The first four functions are
+# on node 0, the last four on node 1, so libtpu's chip 0, at position 6, is on
+# node 1.
+_ORDER = (2, 1, 3, 6, 4, 5, 0, 7)
+_V6E_FUNCTIONS = [f"0000:00:{slot:02x}.0" for slot in range(4, 12)]
+
+
+@pytest.mark.parametrize("order", [_ORDER, None], ids=["vfio_order", "no_order"])
+def test_chip_is_found_at_its_pci_address_in_libtpus_order(order, monkeypatch):
+    """Eight ranks on the whole host: rank r opens libtpu's chip r, so the
+    bind reads the node of the function libtpu's order puts chip r at. Without
+    a chip order the chips are taken in PCI address order."""
+    monkeypatch.setattr(tpu_info, "get_ordered_chip_ids", lambda: order)
+    read = []
+    with (
+        patch.object(numa_bind, "tpu_pci_devices", return_value=_V6E_FUNCTIONS),
+        patch.object(numa_bind, "pci_numa_node", side_effect=lambda d: read.append(d)),
+    ):
+        for rank in range(8):
+            numa_bind.bind_to_chip_numa_node(rank, 8)
+    if order is None:
+        assert read == _V6E_FUNCTIONS
+    else:
+        assert read == [_V6E_FUNCTIONS[order.index(chip)] for chip in range(8)]
+        assert read[0] == "0000:00:0a.0"  # chip 0: position 6, node 1
+
+
+def test_chip_order_of_another_chip_count_leaves_placement_unchanged(
+    monkeypatch,
+):
+    monkeypatch.setattr(tpu_info, "get_ordered_chip_ids", lambda: (1, 0, 3, 2))
+    with (
+        patch.object(numa_bind, "tpu_pci_devices", return_value=_V6E_FUNCTIONS),
+        patch.object(numa_bind, "pci_numa_node") as node,
+        patch("os.sched_setaffinity") as setaffinity,
+    ):
+        numa_bind.bind_to_chip_numa_node(0, 8)
+    node.assert_not_called()
+    setaffinity.assert_not_called()
+
+
 def _worker(section):
     additional = {} if section is None else {"tpu_worker": section}
     return SimpleNamespace(vllm_config=SimpleNamespace(additional_config=additional))
@@ -308,6 +360,7 @@ def _binding(native_local_rank=3, slice_local_world_size=4, local_rank_offset=0)
         native_local_rank=native_local_rank,
         slice_local_world_size=slice_local_world_size,
         local_rank_offset=local_rank_offset,
+        chip=None,
     )
 
 
@@ -361,6 +414,47 @@ def test_bind_counts_the_hosts_workers(
     with patch("vllm_torchtpu.worker.tpu_worker.bind_to_chip_numa_node") as bind:
         TPUWorker._maybe_bind_numa(_worker({"numa_bind": True}), binding)
     bind.assert_called_once_with(*expected)
+
+
+@pytest.mark.parametrize(
+    "tp, env, local_rank, expected_position",
+    [
+        # One TP8 engine on the whole host keeps the native binding: rank 0
+        # opens libtpu's chip 0, at PCI position 6.
+        (8, {}, 0, 6),
+        # Two dense DP TP4 replicas: the second one's rank 2 takes PCI
+        # position 6 (TpuWorkerBinding.chip = _ORDER[6] = 0), not libtpu's
+        # chip 6, at position 3.
+        (4, {"TORCH_TPU_DP_SIZE": "2"}, 2, 6),
+    ],
+    ids=["tp8_whole_host", "dense_dp2"],
+)
+def test_bind_reads_the_node_of_the_chip_the_binding_opens(
+    monkeypatch, tp, env, local_rank, expected_position
+):
+    """On a v6e host whose libtpu index order differs from its PCI address
+    order, the bind reads the node of the chip the worker opens, for both
+    layouts that fill the host."""
+    from vllm.config import ParallelConfig
+
+    from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
+    from vllm_torchtpu.worker.tpu_worker import TPUWorker
+
+    for key in _INIT_DEVICE_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(tpu_info, "get_ordered_chip_ids", lambda: _ORDER)
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    pc = ParallelConfig(tensor_parallel_size=tp)
+    pc.data_parallel_index = 1 if env else 0
+    binding = get_tpu_worker_binding(
+        pc, local_rank, local_rank, env={**env, "LOCAL_RANK": str(local_rank)}
+    )
+    with (
+        patch.object(numa_bind, "tpu_pci_devices", return_value=_V6E_FUNCTIONS),
+        patch.object(numa_bind, "pci_numa_node", return_value=None) as node,
+    ):
+        TPUWorker._maybe_bind_numa(_worker({"numa_bind": True}), binding)
+    node.assert_called_once_with(_V6E_FUNCTIONS[expected_position])
 
 
 _INIT_DEVICE_ENV_KEYS = (

@@ -392,18 +392,20 @@ class TPUWorker(WorkerBase):
         host-local DP engines, also for dense DP, where vLLM sets each
         engine's local DP size to 1.
 
-        The bind assumes rank r runs on the host's r-th TPU device. A setting
-        that moves ranks to other devices (``_device_remap``) would make it
-        pick the wrong node, so then placement is left unchanged."""
+        The worker opens the chip the binding names (``binding.chip``, by
+        libtpu's index: a dense DP replica's, or one taken in PCI address
+        order on part of a v6e host), else the device of its native local
+        rank, and the bind reads that device's node. A setting that moves
+        ranks to other devices (``_device_remap``) would make it pick the
+        wrong node, so then placement is left unchanged."""
         if not worker_options.get(self.vllm_config).numa_bind:
             return
         remap = _device_remap(binding.local_rank_offset)
         if remap is not None:
             logger.info("NUMA bind: %s; placement unchanged", remap)
             return
-        bind_to_chip_numa_node(
-            binding.native_local_rank, binding.slice_local_world_size
-        )
+        device = binding.native_local_rank if binding.chip is None else binding.chip
+        bind_to_chip_numa_node(device, binding.slice_local_world_size)
 
     def init_device(self):
         # vLLM's MultiprocExecutor passes per-engine rank/local_rank as
