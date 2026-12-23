@@ -182,6 +182,7 @@ from vllm_torchtpu.platforms.pcp_validation import (
 )
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
 from vllm_torchtpu.runner import (
+    block_table_staging,
     bounded_replay,
     chunk_processors,
     distributed_sampling,
@@ -2155,7 +2156,14 @@ class TPUModelRunner(GPUModelRunner):
         if ctx.staged_block_tables is None:
             # One batched H2D for every group's block table (zero-filled for
             # dummy runs); see `stage_block_table_uploads`.
-            stage_block_table_uploads(self, ctx, effective_num_reqs_padded)
+            packer = (
+                block_table_staging.pack_and_upload_inc
+                if model_features.current().block_table_stage_inc
+                else None
+            )
+            stage_block_table_uploads(
+                self, ctx, effective_num_reqs_padded, packer=packer
+            )
 
         common = SimpleNamespace(num_reqs=effective_num_reqs_padded)
         per_layer_attn_metadata: dict[str, AttentionMetadata] = {}
@@ -2200,6 +2208,11 @@ class TPUModelRunner(GPUModelRunner):
         ctx = self._attn_metadata_builder_ctx
         if ctx.staged_block_tables is None and selected_groups:
             # One H2D for exactly the groups this targeted walk will build.
+            packer = (
+                block_table_staging.pack_and_upload_inc
+                if model_features.current().block_table_stage_inc
+                else None
+            )
             stage_block_table_uploads(
                 self,
                 ctx,
@@ -2210,6 +2223,7 @@ class TPUModelRunner(GPUModelRunner):
                     ).kv_cache_group_id
                     for group, _ in selected_groups
                 },
+                packer=packer,
             )
         common = SimpleNamespace(num_reqs=num_reqs_padded)
         metadata: dict[str, AttentionMetadata] = {}

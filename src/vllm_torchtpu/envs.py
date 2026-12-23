@@ -215,8 +215,6 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
-    VLLM_TPU_BLOCK_TABLE_STAGE_INC: bool = False
-    VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
 
 
 def env_with_choices(
@@ -1395,17 +1393,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
-    ),
-    # Incremental block-table staging (layers/core/attention_metadata.py):
-    # track dirty rows per BlockTable and pack only mutated rows when geometry
-    # is unchanged.
-    "VLLM_TPU_BLOCK_TABLE_STAGE_INC": env_bool(
-        "VLLM_TPU_BLOCK_TABLE_STAGE_INC", default=False
-    ),
-    # Compare each of the first N incremental packs with a full pack and raise
-    # on any difference (0 = off).
-    "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK": env_nonnegative_int(
-        "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK", 0
     ),
 }
 

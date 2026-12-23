@@ -58,6 +58,31 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # Runner (host-only block-table staging in `runner/block_table_staging.py`
+    # and dirty-row tracking in `runner/vllm_v1/worker/block_table.py`):
+    # pack only mutated block-table rows into a fence-tracked pinned buffer
+    # pool instead of repacking every group in full on each walk.
+    # Graph-neutral: changes only host CPU packing and H2D reuse; every
+    # compiled program sees the identical staged flat block-table tensor.
+    # Off by default: host-only optimization not yet benchmarked across models
+    # on TPU. TODO(hhb): make it the default and remove this field (and
+    # `block_table_stage_inc_check`) once same-rig TPU A/B runs for decode,
+    # prefill, and mixed show no regression and reduced host staging time.
+    block_table_stage_inc: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
+    # Runner (`runner/block_table_staging.py`): compare each of the first N
+    # incremental block-table packs with a full pack and raise on any
+    # byte-level difference (0 = off).
+    # Graph-neutral: host-only verification check; changes no compiled graph.
+    # Off by default: debug check that re-packs the full table on every
+    # checked step. TODO(hhb): remove alongside `block_table_stage_inc` once
+    # incremental staging is promoted to the default.
+    block_table_stage_inc_check: int = dataclasses.field(
+        default=0, metadata=GRAPH_NEUTRAL
+    )
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

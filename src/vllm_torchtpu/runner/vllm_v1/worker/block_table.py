@@ -15,8 +15,8 @@
 # Copied from vLLM v0.33.0 vllm/v1/worker/block_table.py
 # (see vllm_torchtpu/runner/vllm_v1/__init__.py).
 # TPU-specific changes:
-# - Dirty-row tracking (`_TRACK_DIRTY_ROWS`, `drain_dirty_rows()`) across
-#   mutation methods for `VLLM_TPU_BLOCK_TABLE_STAGE_INC`.
+# - Dirty-row tracking (`_track_dirty_rows`, `drain_dirty_rows()`) across
+#   mutation methods for `SharedFeatures.block_table_stage_inc`.
 # - `move_row` clears the source row after copying.
 
 import math
@@ -39,11 +39,10 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.utils import CpuGpuBuffer
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
-_TRACK_DIRTY_ROWS: bool = bool(envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC)
 
 
 def get_block_table_width(
@@ -122,6 +121,9 @@ class BlockTable:
             self.dcp_rank = 0
         self.cp_kv_cache_interleave_size = cp_kv_cache_interleave_size
         self.slot_mapping_mode = slot_mapping_mode
+        self._track_dirty_rows: bool = bool(
+            model_features.current().block_table_stage_inc
+        )
         self._dirty_rows: set[int] = set()
         self._dirty_all: bool = False
         if self.slot_mapping_mode == SlotMappingMode.TOKEN_TO_KV_SLOT:
@@ -140,7 +142,7 @@ class BlockTable:
     ) -> None:
         if not block_ids:
             return
-        if _TRACK_DIRTY_ROWS:
+        if self._track_dirty_rows:
             self._dirty_rows.add(int(row_idx))
 
         num_blocks = len(block_ids)
@@ -149,13 +151,13 @@ class BlockTable:
         self.block_table.np[row_idx, start : start + num_blocks] = block_ids
 
     def add_row(self, block_ids: list[int], row_idx: int) -> None:
-        if _TRACK_DIRTY_ROWS:
+        if self._track_dirty_rows:
             self._dirty_rows.add(int(row_idx))
         self.num_blocks_per_row[row_idx] = 0
         self.append_row(block_ids, row_idx)
 
     def clear_row(self, row_idx: int) -> None:
-        if _TRACK_DIRTY_ROWS:
+        if self._track_dirty_rows:
             self._dirty_rows.add(int(row_idx))
         num_blocks = self.num_blocks_per_row[row_idx]
         if num_blocks > 0:
@@ -163,7 +165,7 @@ class BlockTable:
         self.num_blocks_per_row[row_idx] = 0
 
     def move_row(self, src: int, tgt: int) -> None:
-        if _TRACK_DIRTY_ROWS:
+        if self._track_dirty_rows:
             self._dirty_rows.add(int(src))
             self._dirty_rows.add(int(tgt))
         num_blocks = self.num_blocks_per_row[src]
@@ -177,7 +179,7 @@ class BlockTable:
         self.num_blocks_per_row[src] = 0
 
     def swap_row(self, src: int, tgt: int) -> None:
-        if _TRACK_DIRTY_ROWS:
+        if self._track_dirty_rows:
             self._dirty_rows.add(int(src))
             self._dirty_rows.add(int(tgt))
         src_tgt, tgt_src = [src, tgt], [tgt, src]
@@ -216,7 +218,7 @@ class BlockTable:
         self.block_table.copy_to_gpu(num_reqs)
 
     def clear(self) -> None:
-        if _TRACK_DIRTY_ROWS:
+        if self._track_dirty_rows:
             self._dirty_all = True
             self._dirty_rows.clear()
         self.block_table.gpu.fill_(0)
@@ -224,6 +226,10 @@ class BlockTable:
 
     def drain_dirty_rows(self) -> tuple[set[int] | None, bool]:
         """Return and clear accumulated dirty row indices and full-clear flag."""
+        if not self._track_dirty_rows:
+            self._dirty_all = False
+            self._dirty_rows.clear()
+            return None, True
         dirty_all = self._dirty_all
         self._dirty_all = False
         if self._dirty_rows:
