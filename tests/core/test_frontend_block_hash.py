@@ -187,3 +187,29 @@ class TestFrontendBlockHash:
                 assert len(seen[0].block_hashes) == 5
             else:
                 assert seen[0].block_hashes is None
+
+    @pytest.mark.parametrize(
+        ("prompt_token_ids", "block_hashes"),
+        [
+            ([1, 2, 3], [b"existing"]),
+            (None, None),
+        ],
+    )
+    def test_noop_when_already_hashed_or_no_prompt_tokens(
+        self, prompt_token_ids, block_hashes
+    ):
+        req = EngineCoreRequest(
+            request_id="req-skip",
+            prompt_token_ids=prompt_token_ids,
+            mm_features=None,
+            sampling_params=SamplingParams(),
+            pooling_params=None,
+            eos_token_id=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            block_hashes=block_hashes,
+        )
+        client = SimpleNamespace(_tpu_prompt_block_hasher=lambda _r: [b"new"])
+        assert frontend_block_hash.maybe_attach_block_hashes(client, req) is req
