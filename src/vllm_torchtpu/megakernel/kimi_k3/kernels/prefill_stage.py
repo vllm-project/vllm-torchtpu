@@ -984,8 +984,8 @@ def _mla_gated_output(x, w_gate, attended_t, w_o, slot, prefix, mine):
 # order, read from the device's own compile; libtpu 0.0.50, O1; recheck after a compiler upgrade).
 STAGE_DOT_FORM_WINDOWS = frozenset({8192})  # every path of these windows, the debug and flash ones too
 # The families taken in those kernels (the others stay XLA's): any subset of these names.
-STAGE_DOT_FORMS = ("q_a", "kv_a", "index_key", "router", "routed_sum", "index_query", "head_weight",
-                   "up")  # "up": the query and KV up-projections
+STAGE_DOT_FORMS = ("q_a", "kv_a", "index_key", "router", "routed_sum", "index_query", "head_weight", "up",
+                   "kv_sum", "key_sum")  # "up": the query and KV up-projections
 Q_A_WINDOW = 1280  # K window of the query down-projection
 Q_A_SUM_WINDOW = 512  # its fused square sum's column window
 KV_A_WINDOW = 1536  # K window of the KV down-projection
@@ -997,6 +997,8 @@ ROUTER_SPLIT_ROW = 736  # the first 256 columns' rows from this one,
 ROUTER_SPLIT_COLUMN = 768  # and every row of the columns from this one
 ROUTED_SUM_WINDOW = 1280  # lane window of the routed rows' square sums (the MoE tail's norm)
 # The index query, head weight and up-projections take their whole K in one window.
+KV_SUM_WINDOW = 512  # lane window of the KV latent's square sums (its norm)
+KEY_SUM_WINDOW = 128  # lane window of the index key's centred square sums (its norm's variance)
 
 
 def _dot_form_latents(x, families, slot, projections, *, eps, index_keys, head_weights):
@@ -1030,9 +1032,13 @@ def _dot_form_latents(x, families, slot, projections, *, eps, index_keys, head_w
     else:
         query_latent = k.mla_query_latent(x, projections, epsilon=eps)
     if "kv_a" in out:
-        latent = k.mla_compressed_kv_latent(out["kv_a"][0].astype(jnp.bfloat16), projections, epsilon=eps)
+        compressed = out["kv_a"][0].astype(jnp.bfloat16)
     else:
-        latent = k.mla_kv_latent(x, projections, epsilon=eps)
+        compressed = k._dot(x, projections.key_value_down_projection).astype(jnp.bfloat16)
+    row_sums = None
+    if "kv_sum" in STAGE_DOT_FORMS:
+        row_sums = xla_forms.row_square_sums(compressed[:, :512].astype(jnp.float32), KV_SUM_WINDOW)
+    latent = k.mla_compressed_kv_latent(compressed, projections, epsilon=eps, row_sums=row_sums)
     head_weights = out["head_weight"][0][:, :families["dsa_wv"][0].shape[2]] if "head_weight" in out else None
     return query_latent, latent, out.get("index_key"), head_weights
 
@@ -1329,20 +1335,22 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
              for name, value in families.items()}
         projections = k.ProjectionWeights(*(w[name] for name in k._PROJECTION_NAMES))
         x = hidden[0]
-        key_projection = index_products = None
+        key_projection = index_products = key_sums = None
         if dot_forms:
             query_latent, latent, key_projection, head_weights = _dot_form_latents(
                 x, families, slot, projections, eps=eps, index_keys=dsa is not None and not rope_probe,
                 head_weights=dsa is not None)
             if dsa is not None:
                 index_products = _index_query_products(query_latent, x, w, families, slot, head_weights)
+            if "key_sum" in STAGE_DOT_FORMS:
+                key_sums = functools.partial(xla_forms.row_square_sums, window=KEY_SUM_WINDOW)
         else:
             query_latent, latent = k.mla_latents(x, projections, epsilon=eps)
         keys, window_keys = (), None
         if dsa is not None:
             key_bytes, exponents = (in_window(part) for part in dsa_prefill.index_keys(
                 x, latent, w["dsa_wk"], w["dsa_knorm"], rope_probe=rope_probe, eps=dsa.norm_eps,
-                projection=key_projection))
+                projection=key_projection, square_sums=key_sums))
             window_keys = dsa_cache.dequantize_index_keys(key_bytes, exponents)
             filled = jnp.arange(seq_len) < length.reshape(())
             keys = (jnp.where(filled[:, None], key_bytes, 0)[None],

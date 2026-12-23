@@ -3032,14 +3032,18 @@ def mla_kv_latent(hidden, weights, *, epsilon=1e-5):
     return mla_compressed_kv_latent(compressed, weights, epsilon=epsilon)
 
 
-def mla_compressed_kv_latent(compressed, weights, *, epsilon=1e-5):
-    """``mla_kv_latent`` from the rows' KV down-projection ``compressed`` (BF16)."""
+def mla_compressed_kv_latent(compressed, weights, *, epsilon=1e-5, row_sums=None):
+    """``mla_kv_latent`` from the rows' KV down-projection ``compressed`` (BF16).
+    ``row_sums``: the sums of squares of its first 512 columns (``[T]`` F32),
+    if summed elsewhere."""
     kv_latent = compressed[:, :512].astype(jnp.float32)
+    if row_sums is None:
+        mean_square = jnp.mean(kv_latent * kv_latent, axis=1, keepdims=True)
+    else:
+        mean_square = row_sums[:, None] / kv_latent.shape[1]
     kv_latent = (
         kv_latent
-        * jax.lax.rsqrt(
-            jnp.mean(kv_latent * kv_latent, axis=1, keepdims=True) + epsilon
-        )
+        * jax.lax.rsqrt(mean_square + epsilon)
         * weights.key_value_normalization
     ).astype(jnp.bfloat16)
     return jnp.concatenate((kv_latent, compressed[:, 512:576]), axis=1)

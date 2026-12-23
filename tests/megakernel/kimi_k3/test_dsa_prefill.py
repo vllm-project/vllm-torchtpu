@@ -78,6 +78,24 @@ def test_index_keys_match_the_reference(rope_probe):
     np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(want[1]))
 
 
+def test_index_keys_take_the_given_square_sums():
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_prefill
+
+    rng = np.random.default_rng(1)
+    x = jnp.asarray(rng.standard_normal((256, 7168)).astype(BF16))
+    fam = dsa.stage_synthetic_indexer("random", 0, (3,), 1536, 7168, BF16)
+    wk_t, knorm = jnp.asarray(fam["dsa_wk"][0]), jnp.asarray(fam["dsa_knorm"][0])
+    product = jnp.dot(x, wk_t, preferred_element_type=jnp.float32)
+    sums = jnp.sum(product.astype(BF16).astype(jnp.float32), axis=1)
+    kwargs = dict(rope_probe=False, eps=1e-5, projection=(product, sums))
+    want = dsa_prefill.index_keys(x, None, wk_t, knorm, **kwargs)
+    got = dsa_prefill.index_keys(
+        x, None, wk_t, knorm, square_sums=lambda c: jnp.sum(c * c, axis=1), **kwargs
+    )
+    np.testing.assert_array_equal(np.asarray(got[0]), np.asarray(want[0]))
+    np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(want[1]))
+
+
 def test_index_pages_lay_out_keys_as_the_decoders_commit():
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache, dsa_prefill
 

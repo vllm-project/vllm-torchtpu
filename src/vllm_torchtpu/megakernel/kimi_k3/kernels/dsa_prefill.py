@@ -32,14 +32,16 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
 _ROPE = slice(512, 576)  # the latent row's rope lanes
 
 
-def index_keys(x, latent, wk_t, knorm, *, rope_probe: bool, eps: float, projection=None):
+def index_keys(x, latent, wk_t, knorm, *, rope_probe: bool, eps: float, projection=None, square_sums=None):
     """``(bytes uint8 [T, 128], exponents uint8 [T])``: the index keys of
     rows ``x`` (``[T, hidden]``, the MLA layer's normalized input) whose
     compressed KV is ``latent`` (``[T, 576]``), with the key projection
     ``wk_t`` (``[hidden, 128]``, ``x -> k``) and the key LayerNorm ``knorm``
     (``[2, 128]``: weight, bias). ``projection``: ``(product, sums)``, the
     key projection's F32 product and the rows' sums of its BF16 values, if
-    computed elsewhere (then ``x``, ``wk_t`` and ``rope_probe`` are unused)."""
+    computed elsewhere (then ``x``, ``wk_t`` and ``rope_probe`` are unused).
+    ``square_sums``: a function giving the rows' sums of squares of ``[T,
+    128]`` F32 values, for the norm's variance (else XLA's)."""
     if projection is not None:
         product, sums = projection
         key = product.astype(jnp.bfloat16).astype(jnp.float32)
@@ -55,7 +57,10 @@ def index_keys(x, latent, wk_t, knorm, *, rope_probe: bool, eps: float, projecti
         key = projected.astype(jnp.float32)
         mean = jnp.mean(key, axis=-1, keepdims=True)
     centered = key - mean
-    variance = jnp.mean(centered * centered, axis=-1, keepdims=True)
+    if square_sums is None:
+        variance = jnp.mean(centered * centered, axis=-1, keepdims=True)
+    else:
+        variance = square_sums(centered)[:, None] / centered.shape[-1]
     normed = centered * jax.lax.rsqrt(variance + eps)
     weight, bias = (knorm[i].astype(jnp.float32) for i in range(2))
     return dsa_cache.quantize_index_keys((normed * weight + bias).astype(jnp.bfloat16))
