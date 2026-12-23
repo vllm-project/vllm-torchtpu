@@ -30,6 +30,7 @@ from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 from vllm_torchtpu import envs, profiler_trace, tpu_info
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
+    DRAFT_TOP_TOKENS_KEY,
     EMIT_PLACEMENT_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
 )
@@ -95,6 +96,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
         TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,
+        DRAFT_TOP_TOKENS_KEY,
         TPU_ARTIFACT_STORE_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,

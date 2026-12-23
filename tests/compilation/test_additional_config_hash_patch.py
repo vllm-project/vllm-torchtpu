@@ -28,6 +28,7 @@ from vllm.config import VllmConfig
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics, tpu_info
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
+    DRAFT_TOP_TOKENS_KEY,
     EMIT_PLACEMENT_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
 )
@@ -227,6 +228,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RAIDEN_TELEMETRY_KEY,
         RUNAI_MEM_KEY,
         SAMPLING_KEY,
+        DRAFT_TOP_TOKENS_KEY,
         STORE_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,

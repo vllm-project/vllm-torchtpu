@@ -65,6 +65,14 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
+# Opt-in vocabulary-parallel greedy argmax for draft tokens
+# (`runner/greedy_top_tokens.py`) without gathering full draft logits. Off by
+# default; does not change the target backbone graph (listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS; `_MtpFusedLoop` uses a distinct cache
+# prefix when enabled). Goes away once TPU A/B benchmarks confirm latency win
+# and parity and it becomes the default.
+DRAFT_TOP_TOKENS_KEY = "tpu_draft_top_tokens"
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",

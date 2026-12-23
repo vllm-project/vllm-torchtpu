@@ -28,6 +28,10 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_flags import (
+    DRAFT_TOP_TOKENS_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.core.kv_cache_compat import is_full_attention_entry
@@ -44,6 +48,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner import greedy_top_tokens
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -292,6 +297,8 @@ class Eagle3Proposer:
         # load_model; None means the per-step loop.
         self._mtp_fused_loop: torch.nn.Module | None = None
         self._mtp_fused_loop_warm = False
+        # Resolved draft LM-head owner when `tpu_draft_top_tokens` is enabled.
+        self._draft_head_owner: torch.nn.Module | None = None
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -362,6 +369,7 @@ class Eagle3Proposer:
         self._init_mtp_index_sharing()
         if self._share_mtp_indices:
             self._build_mtp_loop_model()
+        self._draft_head_owner = self._resolve_draft_head_owner()
         self._build_mtp_fused_loop()
 
         # IndexShare assumes the draft owns its KV cache and advances
@@ -574,9 +582,10 @@ class Eagle3Proposer:
 
         Only for the plain case: IndexShare restores top-k rows between steps
         on the host, a draft->target id map would need its gather in the
-        program, and a cross-model KV-sharing draft (Gemma-4 MTP) keeps
-        positions and seq_lens fixed across steps where the program advances
-        them.
+        program, a cross-model KV-sharing draft (Gemma-4 MTP) keeps positions
+        and seq_lens fixed across steps where the program advances them, and a
+        `tpu_draft_top_tokens` head owner on a submodule cannot be read off the
+        MTP module directly.
         """
         draft_model = self.draft_model
         if (
@@ -594,6 +603,15 @@ class Eagle3Proposer:
         K = self.speculative_config.num_speculative_tokens
         if K < 2:
             return
+        owner = self._draft_head_owner
+        if owner is not None and owner is not draft_model:
+            # The loop takes the top tokens from the MTP module itself.
+            logger.warning(
+                "%s: the draft's LM head sits on a submodule; draft loop steps "
+                "run one program each.",
+                DRAFT_TOP_TOKENS_KEY,
+            )
+            return
         try:
             from vllm_torchtpu.spec_decode.mtp_fused_loop import build_mtp_fused_loop
 
@@ -604,12 +622,14 @@ class Eagle3Proposer:
                 ),
                 set_current_vllm_config(self.draft_vllm_config),
             ):
+                suffix = "_top_tokens" if owner is not None else ""
                 self._mtp_fused_loop = build_mtp_fused_loop(
                     vllm_config=self.draft_vllm_config,
-                    prefix=f"mtp_fused_loop_k{K}",
+                    prefix=f"mtp_fused_loop_k{K}{suffix}",
                     mtp=draft_model,
                     num_steps=K - 1,
                     dynamic_arg_dims=draft_dims,
+                    top_tokens=owner is not None,
                 )
         except Exception:
             logger.warning(
@@ -1169,6 +1189,32 @@ class Eagle3Proposer:
             indexer_names,
         )
 
+    def _resolve_draft_head_owner(self) -> torch.nn.Module | None:
+        """The draft module whose LM head serves the vocabulary-parallel
+        argmax (`tpu_draft_top_tokens`), or None when the flag is off."""
+        if not additional_config_bool(self.vllm_config, DRAFT_TOP_TOKENS_KEY):
+            return None
+        assert self.draft_model is not None
+        if getattr(self.draft_model, "draft_id_to_target_id", None) is not None:
+            raise NotImplementedError(
+                f"{DRAFT_TOP_TOKENS_KEY}: the draft head emits draft-vocabulary "
+                "ids that need draft_id_to_target_id; unset it."
+            )
+        try:
+            owner = greedy_top_tokens.resolve_head_owner(
+                self.draft_model, self.runner._dp_lockstep_enabled()
+            )
+        except NotImplementedError as exc:
+            raise NotImplementedError(
+                str(exc).replace("TPU_GREEDY_TOP_TOKENS", DRAFT_TOP_TOKENS_KEY)
+            ) from exc
+        logger.info(
+            "Draft tokens take the vocabulary-parallel argmax "
+            "(%s); the draft logits are not gathered.",
+            DRAFT_TOP_TOKENS_KEY,
+        )
+        return owner
+
     @static_shape_args_owned
     @tpu_compile
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -1179,6 +1225,8 @@ class Eagle3Proposer:
         # the K-step propose loop -> a fresh fused program per context. Enclosing
         # them makes a fixed, bucketed program per [n, hidden] shape.
         assert self.draft_model is not None
+        if self._draft_head_owner is not None:
+            return greedy_top_tokens.top_token_ids(self._draft_head_owner, hidden)
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
         if d2t is None:
             # No draft->target mapping table. Upstream compute_logits then asserts
