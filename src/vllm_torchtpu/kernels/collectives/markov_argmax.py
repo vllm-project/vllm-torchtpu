@@ -43,6 +43,18 @@ elementwise max and 128-column chunk index per lane (strict ``>``, chunks in
 id order, so each lane keeps its first maximum), one cross-lane reduction per
 step, and pad columns as -inf logits instead of a per-element column mask.
 The first-maximum id is the same as with ``lanes=False``.
+
+``fast=True`` (TPU_DSPARK_MARKOV_KERNEL_FAST, `_call_fast`) scores as
+``lanes=True`` and shortens each step's serial chain, with the same ids:
+  - every row's pair travels in one 128-lane row (row r's max at lane r, its
+    id at lane 64 + r): 512 bytes per peer instead of a lane tile per row;
+  - the n-way pick is elementwise on the max and id lanes, where ``lanes``
+    picks from width-1 lane slices (each candidate a dependent cross-lane
+    round trip);
+  - the tile loop is unrolled, so a tile's scoring overlaps the next tile's
+    weight pushes to the MXU;
+  - step 0's embedding rows are fetched under the entry barrier;
+  - each row's id is read straight from the merged vector.
 """
 
 import functools
@@ -364,6 +376,221 @@ def _call(
     )
 
 
+@functools.cache
+def _call_fast(
+    n: int,
+    k: int,
+    rp: int,
+    vp: int,
+    rank_dim: int,
+    vocab: int,
+    w1_dtype,
+    rows: int,
+    interpret=None,
+):
+    nt = vp // TILE_COLS
+    chunks = TILE_COLS // _LANES
+    blk = _SUBLANES_32 * 4 // jnp.dtype(w1_dtype).itemsize
+    assert vocab % blk == 0, (vocab, blk)
+    half = _LANES // 2
+    assert rows <= half, rows  # one lane per row for the max, one for the id
+
+    def kernel(
+        rank_ref,  # SMEM [1] mesh index (remote DMA addressing)
+        start_ref,  # SMEM [1] global id of this rank's first vocab column
+        prev0_ref,  # SMEM [rp]
+        logits_hbm,  # ANY [k, rp, vp] bf16, pad columns -inf
+        w1_hbm,  # ANY [vocab, rank_dim] bf16
+        w2_hbm,  # ANY [vp, rank_dim] bf16
+        out_ref,  # SMEM [k, rp] int32
+        w2_v,
+        lg_v,
+        e_v,
+        send_v,
+        recv_v,
+        load_sem,
+        lg_sem,
+        e_sem,
+        send_sem,
+        recv_sem,
+    ):
+        me = rank_ref[0]
+
+        def w2_copy(t):
+            c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
+            return pltpu.make_async_copy(
+                w2_hbm.at[pl.ds(c0, TILE_COLS)],
+                w2_v.at[pl.ds(c0, TILE_COLS)],
+                load_sem.at[t],
+            )
+
+        for t in range(nt):
+            w2_copy(t).start()
+
+        def lg_copy(i):
+            return pltpu.make_async_copy(
+                logits_hbm.at[i], lg_v.at[i % 2], lg_sem.at[i % 2]
+            )
+
+        lg_copy(0).start()
+
+        def gather(ids):
+            # One aligned `blk`-row block per row (see `_call`).
+            gs = []
+            for r in range(rows):
+                b0 = pl.multiple_of((ids[r] // blk) * blk, blk)
+                g = pltpu.make_async_copy(
+                    w1_hbm.at[pl.ds(b0, blk)], e_v.at[r], e_sem.at[0]
+                )
+                g.start()
+                gs.append(g)
+            return gs
+
+        prev = [prev0_ref[r] for r in range(rows)]
+        gathers = gather(prev)
+
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(n):
+            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, n)
+
+        lane = lax.broadcasted_iota(jnp.int32, (rp, _LANES), 1)
+        lane_f = lane.astype(F32)
+        sub = lax.broadcasted_iota(jnp.int32, (rp, _LANES), 0)
+        lane_x = lax.broadcasted_iota(jnp.int32, (_SUBLANES_32, _LANES), 1)
+        erow = lax.broadcasted_iota(jnp.int32, (rp, rank_dim), 0)
+        bsub = lax.broadcasted_iota(jnp.int32, (blk, rank_dim), 0)
+        start = start_ref[0]
+
+        for i in range(k):
+            par = i % 2
+            if i + 1 < k:
+                lg_copy(i + 1).start()
+            lg_copy(i).wait()
+            for g in gathers:
+                g.wait()
+            e = jnp.zeros((rp, rank_dim), F32)
+            for r in range(rows):
+                hit = bsub == lax.rem(prev[r], blk)
+                row = jnp.sum(
+                    jnp.where(hit, e_v[r].astype(F32), 0.0), axis=0, keepdims=True
+                )
+                e = jnp.where(erow == r, row, e)
+            e = e.astype(BF16)
+
+            # Running per-lane max and its 128-column chunk, as `_call`'s
+            # lanes path, over the tiles unrolled.
+            acc_m = jnp.full((rp, _LANES), -jnp.inf, F32)
+            acc_q = jnp.zeros((rp, _LANES), jnp.int32)
+            for t in range(nt):
+                if i == 0:
+                    w2_copy(t).wait()
+                c0 = t * TILE_COLS
+                bias = lax.dot_general(
+                    e,
+                    w2_v[pl.ds(c0, TILE_COLS), :],
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=F32,
+                ).astype(BF16)
+                for c in range(chunks):
+                    lg = lg_v[par, :, pl.ds(c0 + c * _LANES, _LANES)]
+                    b = bias[:, c * _LANES : (c + 1) * _LANES]
+                    sc = (lg.astype(F32) + b.astype(F32)).astype(BF16).astype(F32)
+                    take = sc > acc_m
+                    acc_m = jnp.where(take, sc, acc_m)
+                    acc_q = jnp.where(take, t * chunks + c, acc_q)
+            best_m = jnp.max(acc_m, axis=1, keepdims=True)
+            best_i = jnp.min(
+                jnp.where(
+                    acc_m == best_m, (acc_q * _LANES).astype(F32) + lane_f, 2.0**30
+                ),
+                axis=1,
+                keepdims=True,
+            )
+            gid = best_i + (jnp.zeros((rp, 1), jnp.int32) + start).astype(F32)
+            # Row r's max to lane r and its id to lane 64 + r (a max over -inf).
+            pair = jnp.max(
+                jnp.where(
+                    lane == sub, best_m, jnp.where(lane == sub + half, gid, -jnp.inf)
+                ),
+                axis=0,
+                keepdims=True,
+            )
+            pair = jnp.broadcast_to(pair, (_SUBLANES_32, _LANES))
+            send_v[par] = pair
+            recv_v[par, me] = pair
+            sends = []
+            for step in range(1, n):
+                t = lax.rem(me + step, n)
+                cp = pltpu.make_async_remote_copy(
+                    send_v.at[par, pl.ds(0, 1)],
+                    recv_v.at[par, me, pl.ds(0, 1)],
+                    send_sem.at[par, step],
+                    recv_sem.at[par, me],
+                    device_id=(t,),
+                    device_id_type=_MESH,
+                )
+                cp.start()
+                sends.append(cp)
+            for step in range(1, n):
+                t = lax.rem(me + n - step, n)
+                rv = recv_v.at[par, t, pl.ds(0, 1)]
+                pltpu.make_async_copy(rv, rv, recv_sem.at[par, t]).wait_recv()
+
+            def split(c):
+                # (max, id) lanes of a received pair: row r's at lane r (and
+                # swapped at lane 64 + r). Only sublane 0 is a peer's.
+                q = pltpu.roll(c, half, 1)
+                return jnp.where(lane_x < half, c, q), jnp.where(lane_x < half, q, c)
+
+            # Largest max; equal maxima -> the lower global id.
+            wm, wi = split(recv_v[par, 0])
+            for s_ in range(1, n):
+                cm, ci = split(recv_v[par, s_])
+                better = (cm > wm) | ((cm == wm) & (ci < wi))
+                wm = jnp.where(better, cm, wm)
+                wi = jnp.where(better, ci, wi)
+            ids = wi.astype(jnp.int32)
+            prev = []
+            for r in range(rows):
+                v = jnp.clip(ids[0, r], 0, vocab - 1)
+                prev.append(v)
+                out_ref[i, r] = v
+            if i + 1 < k:
+                gathers = gather(prev)
+            for cp in sends:
+                cp.wait_send()
+
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((k, rp), jnp.int32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=3,
+            in_specs=[hbm, hbm, hbm],
+            out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
+            scratch_shapes=[
+                pltpu.VMEM((vp, rank_dim), BF16),
+                pltpu.VMEM((2, rp, vp), BF16),
+                pltpu.VMEM((rp, blk, rank_dim), w1_dtype),
+                pltpu.VMEM((2, _SUBLANES_32, _LANES), F32),
+                pltpu.VMEM((2, n, _SUBLANES_32, _LANES), F32),
+                pltpu.SemaphoreType.DMA((nt,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.SemaphoreType.DMA((2, n)),
+                pltpu.SemaphoreType.DMA((2, n)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=vmem_bytes(rp, vp, rank_dim) + (8 << 20),
+        ),
+        name=f"dspark_markov_argmax-k_{k}-r_{rows}-v_{vp}-n_{n}-fast",
+        **({} if interpret is None else {"interpret": interpret}),
+    )
+
+
 def markov_argmax(
     logits: jax.Array,
     prev0: jax.Array,
@@ -376,6 +603,7 @@ def markov_argmax(
     interpret=None,
     ablate: frozenset = frozenset(),
     lanes: bool = False,
+    fast: bool = False,
 ) -> jax.Array:
     """Greedy Markov drafts ``[rows, k]`` int32 (global ids).
 
@@ -388,6 +616,8 @@ def markov_argmax(
                                  ``padded_vocab(vs)``
       rank   [1] int32           this rank's mesh index
       start  [1] int32           global id of this rank's first vocab column
+
+    ``fast`` selects `_call_fast` (scores as ``lanes``; same ids).
     """
     rows, k, width = logits.shape
     assert rows <= MAX_ROWS, (rows, MAX_ROWS)
@@ -396,18 +626,25 @@ def markov_argmax(
     assert vp == padded_vocab(vs), (vp, vs)
     vocab = w1.shape[0]
     rp = padded_rows(rows)
+    assert not (fast and ablate), ablate
     lg = jnp.transpose(logits, (1, 0, 2))
-    if lanes:
+    if lanes or fast:
         # Pad columns can never win: -inf plus any finite bias.
         lg = jnp.pad(lg, ((0, 0), (0, 0), (0, vp - vs)), constant_values=-jnp.inf)
         lg = jnp.pad(lg, ((0, 0), (0, rp - rows), (0, 0)))
     else:
         lg = jnp.pad(lg, ((0, 0), (0, rp - rows), (0, vp - vs)))
     p0 = jnp.pad(prev0.astype(jnp.int32), (0, rp - rows))
-    out = _call(
-        n, k, rp, vp, vs, rank_dim, vocab, jnp.dtype(w1.dtype), rows, interpret, ablate,
-        lanes,
-    )(
+    if fast:
+        call = _call_fast(
+            n, k, rp, vp, rank_dim, vocab, jnp.dtype(w1.dtype), rows, interpret
+        )
+    else:
+        call = _call(
+            n, k, rp, vp, vs, rank_dim, vocab, jnp.dtype(w1.dtype), rows, interpret,
+            ablate, lanes,
+        )
+    out = call(
         rank.reshape(1).astype(jnp.int32),
         start.reshape(1).astype(jnp.int32),
         p0,

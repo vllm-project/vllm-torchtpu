@@ -68,14 +68,14 @@ class FusedMarkov:
         return ids.to(torch.int64)
 
 
-def _make_op(mesh, vs: int, lanes: bool = False):
+def _make_op(mesh, vs: int, lanes: bool = False, fast: bool = False):
     axis = mesh.axis_names[0]
     n = int(mesh.size)
     specs = (P(axis),) * 6
 
     def body(logits, prev0, w1, w2p, rank, start):
         return kernel.markov_argmax(
-            logits, prev0, w1, w2p, rank, start, n, vs, lanes=lanes
+            logits, prev0, w1, w2p, rank, start, n, vs, lanes=lanes, fast=fast
         )
 
     sharded = jax.shard_map(
@@ -98,7 +98,8 @@ def _make_op(mesh, vs: int, lanes: bool = False):
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        "pallas::dspark_markov_argmax" + ("_lanes" if lanes else ""),
+        "pallas::dspark_markov_argmax"
+        + ("_fast" if fast else "_lanes" if lanes else ""),
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -198,8 +199,11 @@ def arm(
     vp = kernel.padded_vocab(vs)
     # Lane-accumulated scoring (same ids); pad columns stay -inf because the
     # w2p pad rows below are zeros.
-    lanes = bool(envs.TPU_DSPARK_MARKOV_KERNEL_LANES)
-    op = _make_op(mesh, vs, lanes)
+    # The fast kernel scores as the lanes one (the same pad-row zeros apply)
+    # and takes precedence over it.
+    fast = bool(envs.TPU_DSPARK_MARKOV_KERNEL_FAST)
+    lanes = bool(envs.TPU_DSPARK_MARKOV_KERNEL_LANES) and not fast
+    op = _make_op(mesh, vs, lanes, fast)
     rank_t = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
     tp_rank = tp.rank_in_group
 
@@ -245,7 +249,7 @@ def arm(
     logger.info(
         "TPU_DSPARK_MARKOV_KERNEL=1: fused DSpark Markov kernel armed over %d "
         "ranks (mesh index %d, vocab start %d, shard %d -> %d cols, k=%d, "
-        "w1 %s, lanes %s); self-test passed",
+        "w1 %s, lanes %s, fast %s); self-test passed",
         n,
         mesh_index,
         vocab_start,
@@ -254,5 +258,6 @@ def arm(
         k,
         w1_dtype,
         lanes,
+        fast,
     )
     return fused

@@ -292,6 +292,7 @@ if TYPE_CHECKING:
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
     TPU_DSPARK_MARKOV_KERNEL: bool = False
     TPU_DSPARK_MARKOV_KERNEL_LANES: bool = False
+    TPU_DSPARK_MARKOV_KERNEL_FAST: bool = False
     TPU_SPEC_SUBTRACT_REJECTED_ONEHOT: bool = False
     TPU_DRAFT_KV_WRITE_PAGE_IN_BOUNDS: bool = False
     TPU_SAMPLER_TOP_P_SKIP_PAD: bool = False
@@ -2514,6 +2515,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rows at c48/c64 buckets). Same ids.
     "TPU_DSPARK_MARKOV_KERNEL_LANES": env_bool(
         "TPU_DSPARK_MARKOV_KERNEL_LANES", default=False
+    ),
+    # With TPU_DSPARK_MARKOV_KERNEL: the kernel with a shorter per-step chain
+    # (markov_argmax._call_fast: compact pair exchange with an elementwise
+    # pick, unrolled tile loop; scores as the lanes kernel). Same ids.
+    "TPU_DSPARK_MARKOV_KERNEL_FAST": env_bool(
+        "TPU_DSPARK_MARKOV_KERNEL_FAST", default=False
     ),
     # Async spec decode: subtract the previous step's rejected counts from
     # seq_lens / positions with a one-hot reduce over the source requests

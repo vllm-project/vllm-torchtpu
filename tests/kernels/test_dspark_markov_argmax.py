@@ -70,7 +70,7 @@ def _inputs(rows, vs, seed, tie_heavy):
     return lg, w1, w2, p0
 
 
-def _run(lg, w1, w2, p0, vs, perm=tuple(range(N)), lanes=False):
+def _run(lg, w1, w2, p0, vs, perm=tuple(range(N)), lanes=False, fast=False):
     """Mesh position d holds vocab shard perm[d]."""
     perm = np.asarray(perm)
     devs = jax.devices()
@@ -86,7 +86,7 @@ def _run(lg, w1, w2, p0, vs, perm=tuple(range(N)), lanes=False):
     def body(lg, p0, w1, w2p, rank, start):
         return mk.markov_argmax(
             lg[0], p0[0], w1, w2p[0], rank[0], start[0], N, vs,
-            interpret=pltpu.InterpretParams(), lanes=lanes,
+            interpret=pltpu.InterpretParams(), lanes=lanes, fast=fast,
         )[None]
 
     f = jax.jit(
@@ -117,14 +117,15 @@ def _run(lg, w1, w2, p0, vs, perm=tuple(range(N)), lanes=False):
 
 
 @pytest.mark.parametrize(
-    "rows,tie_heavy,lanes",
-    [(3, False, False), (2, True, False), (3, False, True), (2, True, True),
-     (19, False, True)],
+    "rows,tie_heavy,lanes,fast",
+    [(3, False, False, False), (2, True, False, False), (3, False, True, False),
+     (2, True, True, False), (19, False, True, False), (3, False, False, True),
+     (2, True, False, True), (9, True, False, True), (19, False, False, True)],
 )
-def test_markov_argmax_matches_reference(rows, tie_heavy, lanes):
+def test_markov_argmax_matches_reference(rows, tie_heavy, lanes, fast):
     vs = 4000  # padded to 7168: the last tile is partly past the shard
     lg, w1, w2, p0 = _inputs(rows, vs, seed=rows, tie_heavy=tie_heavy)
-    out = _run(lg, w1, w2, p0, vs, lanes=lanes)
+    out = _run(lg, w1, w2, p0, vs, lanes=lanes, fast=fast)
     ref = _reference(lg, w1, w2, p0, vs)
     assert (out == out[0:1]).all(), "ranks disagree"
     np.testing.assert_array_equal(out[0], ref)
@@ -136,8 +137,8 @@ def test_markov_argmax_padded_vocab():
     assert mk.padded_rows(1) == 16 and mk.padded_rows(17) == 32
 
 
-@pytest.mark.parametrize("lanes", [False, True])
-def test_markov_argmax_ties_go_to_the_lowest_id(lanes):
+@pytest.mark.parametrize("lanes,fast", [(False, False), (True, False), (False, True)])
+def test_markov_argmax_ties_go_to_the_lowest_id(lanes, fast):
     """Equal maxima on two ranks and twice within a rank, including one past
     the first bias tile: the lowest global id wins, as torch.argmax picks."""
     vs, rows = 4000, 2
@@ -148,7 +149,8 @@ def test_markov_argmax_ties_go_to_the_lowest_id(lanes):
     lg[3, :, :, 3500] = 5.0
     lg[3, :, :, 3700] = 5.0
     # Shards in a mesh order other than vocab order: ties still go by id.
-    out = _run(lg, w1, w2, p0, vs, perm=(5, 2, 7, 3, 0, 6, 1, 4), lanes=lanes)
+    perm = (5, 2, 7, 3, 0, 6, 1, 4)
+    out = _run(lg, w1, w2, p0, vs, perm=perm, lanes=lanes, fast=fast)
     np.testing.assert_array_equal(out[0], np.full((rows, K), 3 * vs + 3500))
     np.testing.assert_array_equal(out[0], _reference(lg, w1, w2, p0, vs))
 
@@ -204,3 +206,26 @@ def test_hbm_pin_is_bitwise(lanes, monkeypatch):
     monkeypatch.setattr(envs, "TPU_HBM_PIN_OPERANDS", True, raising=False)
     faulty = _run(lg, w1, w2, p0, vs, lanes=lanes)
     assert not np.array_equal(faulty, runs[False]), "the fault went unseen"
+
+
+@pytest.mark.parametrize("rows", [2, 9, 16])
+def test_fast_is_bitwise(rows, monkeypatch):
+    """TPU_DSPARK_MARKOV_KERNEL_FAST: the same draft ids as the lanes kernel,
+    bit for bit, on real-valued inputs (near-ties everywhere) with the shards
+    in a permuted mesh order. A fast kernel whose pick reads the max as the
+    id (no lane rotation) is caught."""
+    vs = 4000
+    perm = (5, 2, 7, 3, 0, 6, 1, 4)
+    lg, w1, w2, p0 = _real_inputs(rows, vs, seed=100 + rows)
+    ref = _run(lg, w1, w2, p0, vs, perm=perm, lanes=True)
+    out = _run(lg, w1, w2, p0, vs, perm=perm, fast=True)
+    np.testing.assert_array_equal(out, ref)
+    assert (out == out[0:1]).all(), "ranks disagree"
+
+    mk._call_fast.cache_clear()
+    monkeypatch.setattr(mk.pltpu, "roll", lambda x, shift, axis: x)
+    try:
+        faulty = _run(lg, w1, w2, p0, vs, perm=perm, fast=True)
+    finally:
+        mk._call_fast.cache_clear()
+    assert not np.array_equal(faulty, ref), "the fault went unseen"
