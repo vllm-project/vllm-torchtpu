@@ -19,8 +19,8 @@ Enforces the evaluation contract declared in `.eval-contract.yaml`:
 - Validates `loads/*.yaml`, `evals/*.yaml`, and `gate_result.json` against the
   JSON Schemas under `schema/`.
 - Enforces a single source of truth: every referenced engine exists under
-  `configs/<id>.sh`, every referenced load and golden file exists, and
-  referenced goldens' `_meta` fields match the manifest.
+  `configs/<id>.sh`, every referenced load and golden file exists, and every
+  golden's `_meta` block matches the manifest and the load's parameters.
 - Rejects cloud-storage and internal-only URI literals inside public manifests.
 
 Usage:
@@ -46,6 +46,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import baseline_policy  # noqa: E402
+from check_baseline_updates import BASELINE_SUFFIX  # noqa: E402
 
 try:
     import jsonschema  # type: ignore[import-untyped]
@@ -776,41 +777,67 @@ def resolve_eval_manifest(
     }
 
 
+def resolve_golden_path(
+    contract: ContractPaths, manifest: EvalManifest, golden: str
+) -> Path:
+    """Resolve a manifest's golden path, which the freeze check must also see."""
+    golden_path = _safe_rel_path(
+        contract.repo_root, golden, label=f"{manifest.path}: golden"
+    )
+    if not golden_path.is_relative_to(contract.baselines_dir):
+        raise ValueError(
+            f"{manifest.path}: golden {golden!r} must live under "
+            f"{contract.baselines_dir.relative_to(contract.repo_root)}"
+        )
+    if not golden_path.name.endswith(BASELINE_SUFFIX):
+        raise ValueError(
+            f"{manifest.path}: golden {golden!r} must end in {BASELINE_SUFFIX}"
+        )
+    return golden_path
+
+
 def _validate_golden_meta(
-    golden_path: Path,
-    *,
-    expected_engine: str,
-    expected_load: str,
-    expected_accelerator: str | None,
+    golden_path: Path, manifest: EvalManifest, load_spec: LoadSpec
 ) -> None:
     data = baseline_policy.load_json_object(golden_path, label="golden")
     if not baseline_policy.gated_entries(data):
         raise ValueError(f"{golden_path}: golden baseline has no gated entries")
     meta = data.get("_meta")
-    if meta is None:
-        return
+    if meta is None and load_spec.runner == "json_schema":
+        return  # One fixed pass rule, shared by every engine.
     if not isinstance(meta, dict):
         raise ValueError(f"{golden_path}: _meta must be a JSON object")
     if meta.get("schema_version") != 1:
         raise ValueError(f"{golden_path}: _meta.schema_version must be 1")
-    if meta.get("engine") != expected_engine:
+    if meta.get("engine") != manifest.engine:
         raise ValueError(
             f"{golden_path}: _meta.engine={meta.get('engine')!r} does not match "
-            f"manifest engine {expected_engine!r}"
+            f"manifest engine {manifest.engine!r}"
         )
-    if meta.get("load") != expected_load:
+    if meta.get("load") != load_spec.load_id:
         raise ValueError(
             f"{golden_path}: _meta.load={meta.get('load')!r} does not match "
-            f"manifest check load {expected_load!r}"
+            f"manifest check load {load_spec.load_id!r}"
         )
+    if meta.get("params") != load_spec.params:
+        raise ValueError(
+            f"{golden_path}: _meta.params={meta.get('params')!r} does not match "
+            f"params {load_spec.params!r} of {load_spec.path}; calibrate the golden "
+            "again after a load changes"
+        )
+    runs = meta.get("runs", 1)
+    if type(runs) is not int or runs < 1:
+        raise ValueError(f"{golden_path}: _meta.runs must be a positive integer")
+    # Accuracy does not depend on the chip, so evaluations on different chips
+    # may share one accuracy golden.
     if (
-        expected_accelerator is not None
-        and "accelerator" in meta
-        and meta.get("accelerator") != expected_accelerator
+        load_spec.kind == "perf"
+        and manifest.accelerator is not None
+        and meta.get("accelerator") != manifest.accelerator
     ):
         raise ValueError(
             f"{golden_path}: _meta.accelerator={meta.get('accelerator')!r} "
-            f"does not match manifest accelerator {expected_accelerator!r}"
+            f"does not match manifest accelerator {manifest.accelerator!r}"
         )
 
 
@@ -863,6 +890,7 @@ def validate_repo(
                         f"{path}: load {check.load!r} not found under "
                         f"{contract.loads_dir}"
                     )
+                    continue
                 else:
                     try:
                         validate_check_tolerance(
@@ -887,28 +915,14 @@ def validate_repo(
                     )
                 if check.golden is not None:
                     try:
-                        golden_path = _safe_rel_path(
-                            contract.repo_root,
-                            check.golden,
-                            label=f"{path}: check {check.load!r} golden",
+                        golden_path = resolve_golden_path(
+                            contract, manifest, check.golden
                         )
-                        try:
-                            golden_path.relative_to(contract.baselines_dir)
-                        except ValueError as exc:
-                            raise ValueError(
-                                f"{path}: golden {check.golden!r} must live under "
-                                f"{contract.baselines_dir.relative_to(contract.repo_root)}"
-                            ) from exc
                         if not golden_path.is_file():
                             raise ValueError(
                                 f"{path}: golden file not found: {check.golden}"
                             )
-                        _validate_golden_meta(
-                            golden_path,
-                            expected_engine=manifest.engine,
-                            expected_load=check.load,
-                            expected_accelerator=manifest.accelerator,
-                        )
+                        _validate_golden_meta(golden_path, manifest, loads[check.load])
                     except ValueError as exc:
                         errors.append(str(exc))
 

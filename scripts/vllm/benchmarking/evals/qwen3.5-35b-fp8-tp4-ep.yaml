@@ -22,7 +22,7 @@ checks:
     golden: scripts/vllm/benchmarking/baselines/eval/qwen3.5-35b-fp8-tp4-ep.mmlu_pro.baseline.json
     gate: required
     tolerance: 0.02
-  - load: bench_serve
+  - load: bench_serve_1k1k_c64
     golden: scripts/vllm/benchmarking/baselines/perf/v7x/qwen3.5-35b-fp8-tp4-ep.baseline.json
     gate: required
     tolerance: 0.05

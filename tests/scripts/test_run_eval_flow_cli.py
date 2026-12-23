@@ -50,6 +50,7 @@ _COPIED_FILES = (
     "agentx_points.py",
     "bench_metrics.py",
     "bq_utils.py",
+    "check_baseline_updates.py",
     "check_regression.py",
     "baseline_policy.py",
     "roofline_gate.py",
