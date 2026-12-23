@@ -432,13 +432,27 @@ class TestSetupDockerEnv(unittest.TestCase):
 
     def test_non_canary_trusted_build_writes_shared_cache(self) -> None:
         cases = [
-            ("main_dev", "dev", "CI_IMAGE_TAG", {"BUILDKITE_BRANCH": "main"}),
-            ("main_prod", "prod", "CI_IMAGE_TAG-prod", {"BUILDKITE_BRANCH": "main"}),
+            ("main_dev", "dev", "CI_IMAGE_TAG", {"BUILDKITE_BRANCH": "main"}, False),
+            (
+                "main_prod",
+                "prod",
+                "CI_IMAGE_TAG-prod",
+                {"BUILDKITE_BRANCH": "main"},
+                False,
+            ),
+            (
+                "nightly_main_dev",
+                "dev",
+                "CI_IMAGE_TAG",
+                {"NIGHTLY": "1", "BUILDKITE_BRANCH": "main"},
+                True,
+            ),
             (
                 "release_dev",
                 "dev",
                 "CI_IMAGE_TAG",
                 {"BUILDKITE_BRANCH": "releases/v0.34.0"},
+                True,
             ),
             (
                 "merge_queue_dev",
@@ -448,9 +462,10 @@ class TestSetupDockerEnv(unittest.TestCase):
                     "BUILDKITE_BRANCH": "gh-readonly-queue/main/pr-4878-deadbeef",
                     "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main",
                 },
+                False,
             ),
         ]
-        for label, target, expected_key, branch_env in cases:
+        for label, target, expected_key, branch_env, expect_no_cache in cases:
             suffix = "" if target == "dev" else f"-{target}"
             expected_tag = f"{_IMAGE_REPO}:deadbeef-vllmsha123{suffix}"
             with self.subTest(case=label):
@@ -463,8 +478,12 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
                 [build] = _docker_calls(calls, "build")
                 cache_ref = f"{_IMAGE_REPO}:buildcache-{target}"
-                self.assertIn("--cache-from", build)
-                self.assertIn(f"type=registry,ref={cache_ref}", build)
+                self.assertEqual("--no-cache" in build, expect_no_cache)
+                if expect_no_cache:
+                    self.assertNotIn("--cache-from", build)
+                else:
+                    self.assertIn("--cache-from", build)
+                    self.assertIn(f"type=registry,ref={cache_ref}", build)
                 self.assertIn("--cache-to", build)
                 self.assertIn(
                     f"type=registry,ref={cache_ref},mode=max,"
@@ -475,6 +494,261 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertEqual(_docker_calls(calls, "push"), [])
                 self.assertEqual(_docker_calls(calls, "rmi"), [])
                 self.assertEqual(_meta_sets(calls), [(expected_key, expected_tag)])
+
+    def test_non_canary_build_cache_policy(self) -> None:
+        cases: list[tuple[str, str, dict[str, str], bool]] = [
+            (
+                "pr_uses_cache",
+                "dev",
+                {"BUILDKITE_PULL_REQUEST": "123", "BUILDKITE_BRANCH": "feat/fast"},
+                False,
+            ),
+            (
+                "pr_from_release_branch_name_uses_cache",
+                "dev",
+                {
+                    "BUILDKITE_PULL_REQUEST": "123",
+                    "BUILDKITE_BRANCH": "releases/v0.30.0",
+                },
+                False,
+            ),
+            (
+                "merge_queue_uses_cache",
+                "dev",
+                {
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "releases/v0.30.0",
+                    "BUILDKITE_BRANCH": "releases/v0.30.0",
+                },
+                False,
+            ),
+            (
+                "post_merge_main_uses_cache",
+                "dev",
+                {"BUILDKITE_PULL_REQUEST": "false", "BUILDKITE_BRANCH": "main"},
+                False,
+            ),
+            (
+                "non_release_tag_uses_cache",
+                "dev",
+                {"BUILDKITE_PULL_REQUEST": "false", "BUILDKITE_TAG": "dev-snapshot"},
+                False,
+            ),
+            (
+                "nightly_dev_uses_no_cache",
+                "dev",
+                {
+                    "NIGHTLY": "1",
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_BRANCH": "main",
+                },
+                True,
+            ),
+            (
+                "nightly_prod_uses_no_cache",
+                "prod",
+                {
+                    "NIGHTLY": "1",
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_BRANCH": "main",
+                },
+                True,
+            ),
+            (
+                "release_branch_uses_no_cache",
+                "dev",
+                {
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_BRANCH": "releases/v0.30.0",
+                },
+                True,
+            ),
+            (
+                "release_tag_uses_no_cache",
+                "dev",
+                {
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_TAG": "v0.30.0rc1",
+                },
+                True,
+            ),
+        ]
+        for label, target, extra_env, expect_no_cache in cases:
+            with self.subTest(case=label):
+                proc, calls = self._run(
+                    target=target,
+                    meta_leg="",
+                    manifest_rc=1,
+                    extra_env=extra_env,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                [build] = _docker_calls(calls, "build")
+                self.assertEqual("--no-cache" in build, expect_no_cache)
+                self.assertEqual("--cache-from" in build, not expect_no_cache)
+
+    def test_canary_base_image_build_cache_policy(self) -> None:
+        for label, extra_env, expect_no_cache in (
+            (
+                "pr_canary_base_uses_cache",
+                {
+                    "BUILDKITE_PULL_REQUEST": "123",
+                    "TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev9",
+                },
+                False,
+            ),
+            (
+                "nightly_canary_base_uses_no_cache",
+                {
+                    "NIGHTLY": "1",
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_BRANCH": "main",
+                    "TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev9",
+                },
+                True,
+            ),
+        ):
+            with self.subTest(case=label):
+                proc, calls = self._run(
+                    target="dev",
+                    meta_leg="torch-tpu",
+                    manifest_rc=1,
+                    pull_rc=1,
+                    extra_env=extra_env,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                builds = _docker_calls(calls, "build")
+                self.assertEqual(len(builds), 2)
+                self.assertEqual("--no-cache" in builds[0], expect_no_cache)
+                self.assertEqual("--cache-from" in builds[0], not expect_no_cache)
+                self.assertNotIn("--no-cache", builds[1])
+
+        with self.subTest(case="nightly_canary_reuses_prebuilt_base_when_pulled"):
+            proc, calls = self._run(
+                target="dev",
+                meta_leg="torch-tpu",
+                manifest_rc=0,
+                pull_rc=0,
+                extra_env={
+                    "NIGHTLY": "1",
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_BRANCH": "main",
+                    "TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev9",
+                },
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            [delta_build] = _docker_calls(calls, "build")
+            self.assertIn("docker/Dockerfile.override", delta_build)
+            self.assertNotIn("--no-cache", delta_build)
+
+    def test_registry_reuse_skipped_for_nightly_and_release_builds(self) -> None:
+        cases: list[tuple[str, str, dict[str, str], bool]] = [
+            (
+                "pr_reuses_registry_image",
+                "dev",
+                {"BUILDKITE_PULL_REQUEST": "123", "BUILDKITE_BRANCH": "feat/fast"},
+                False,
+            ),
+            (
+                "post_merge_main_reuses_registry_image",
+                "dev",
+                {"BUILDKITE_PULL_REQUEST": "false", "BUILDKITE_BRANCH": "main"},
+                False,
+            ),
+            (
+                "merge_queue_reuses_registry_image",
+                "dev",
+                {
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "releases/v0.30.0",
+                    "BUILDKITE_BRANCH": "releases/v0.30.0",
+                },
+                False,
+            ),
+            (
+                "nightly_dev_rebuilds_with_no_cache",
+                "dev",
+                {
+                    "NIGHTLY": "1",
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_BRANCH": "main",
+                },
+                True,
+            ),
+            (
+                "nightly_prod_rebuilds_with_no_cache",
+                "prod",
+                {
+                    "NIGHTLY": "1",
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_BRANCH": "main",
+                },
+                True,
+            ),
+            (
+                "release_branch_rebuilds_with_no_cache",
+                "dev",
+                {
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_BRANCH": "releases/v0.30.0",
+                },
+                True,
+            ),
+            (
+                "release_tag_rebuilds_with_no_cache",
+                "dev",
+                {
+                    "BUILDKITE_PULL_REQUEST": "false",
+                    "BUILDKITE_TAG": "v0.30.0rc1",
+                },
+                True,
+            ),
+        ]
+        for label, target, extra_env, expect_rebuild in cases:
+            with self.subTest(case=label):
+                proc, calls = self._run(
+                    target=target,
+                    meta_leg="",
+                    manifest_rc=0,
+                    extra_env=extra_env,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                builds = _docker_calls(calls, "build")
+                self.assertEqual(_docker_calls(calls, "push"), [])
+                if expect_rebuild:
+                    self.assertEqual(len(builds), 1)
+                    self.assertIn("--no-cache", builds[0])
+                    self.assertNotIn("--cache-from", builds[0])
+                    self.assertIn("--push", builds[0])
+                else:
+                    self.assertEqual(builds, [])
+
+    def test_release_tag_regex_matches_bootstrap(self) -> None:
+        lib_sh = _REPO_ROOT / ".buildkite" / "release" / "lib.sh"
+        shell_regex = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1" && printf "%s" "$RELEASE_TAG_REGEX"',
+                "_",
+                str(lib_sh),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        bootstrap_regex = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "import bootstrap; print(bootstrap._RELEASE_TAG_RE.pattern, end='')",
+                str(_REPO_ROOT / ".buildkite" / "scripts"),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.assertEqual(shell_regex, bootstrap_regex)
 
     def test_single_leg_selection_override_and_metadata(self) -> None:
         cases = [
