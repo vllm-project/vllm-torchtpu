@@ -15,21 +15,21 @@ copies P's outbox to `./pd-base/`, releases both pods and prints the verdict and
 The submission layout is several P hosts and one v7x-16 D. It is measured directly, on all its chips:
 
 ```bash
-CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1280 SYS_SLOTS=20 \
+CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1280 SYS_SLOTS=21 \
   bash scripts/dsv41_bench/cdk/pd_run.sh sys
 ```
 
 It takes ~2 h 15 min, ~50 min of it D's cold start. Expected (3600 s each, 1,280 users, 16 scored
-chips, 20 slots measured on
-badf128542, 24 slots on 5e8098a4b6):
+chips; 21 slots measured on
+c35dd54cff, 20 on badf128542, 24 on 5e8098a4b6):
 
 | `SYS_SLOTS` | M tok/$ | x | TPOT p90 | errors |
 |---|---|---|---|---|
+| 21 | 1,225 | 148.7 | 6.72 ms | 0.10% |
 | 20 | 1,175 | 149.9 | 6.67 ms | 0.09% |
 | 24 | 1,240 | 133.6 | 7.48 ms | 0.14% |
 
-Earlier 20-slot runs gave 1,158 at 147.5 and 1,163 at 148.0. The 128-row decode step landed after
-these runs; alone it took the mean step from 21.73 to 21.60 ms (1,172 at 149.3).
+Use 21: its 126 rows fill the 128-row step. 22 slots need the 192-row step, 1.9 ms slower.
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
 `CLIENT_POD=1` gives the proxy and client a host of their own (at 1,024 users they needed ~75 GiB,
