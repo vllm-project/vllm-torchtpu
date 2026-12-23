@@ -303,13 +303,11 @@ class PrefixAwareScheduler(AsyncScheduler):
             now = time.monotonic()
             if now - getattr(self, "_last_sched_log_t", 0.0) >= 60.0:
                 self._last_sched_log_t = now
-                # Counted after the step, as running and waiting are.
+                # Counted after the step.
                 num_decoding = sum(1 for r in self.running if _is_decoding(r))
                 logger.info(
-                    "prefix-scheduler telemetry: running=%d waiting=%d decoding=%d "
-                    "prefilling=%d sched_tokens=%d %s",
-                    len(self.running),
-                    len(self.waiting),
+                    "prefix-scheduler telemetry: decoding=%d prefilling=%d "
+                    "sched_tokens=%d %s",
                     num_decoding,
                     len(self.running) - num_decoding,
                     out.total_num_scheduled_tokens,
@@ -400,11 +398,9 @@ class PrefixAwareScheduler(AsyncScheduler):
         """Formats the sampled step's admission state plus the per-minute step
         counters, and resets the counters."""
         tm = getattr(self, "_tm", None) or {}
-        pool_free = self._get_num_free_blocks()
         stops = dict(sorted((tm.get("stops") or {}).items(), key=lambda kv: -kv[1]))
         text = (
             f"stop={stop} "
-            f"pool_free={pool_free} "
             f"min_steps={tm.get('steps', 0)} "
             f"min_small_steps_waiting={tm.get('small_steps_waiting', 0)} "
             f"min_stops={format_counts(stops)}"
@@ -434,10 +430,6 @@ class PrefixAwareScheduler(AsyncScheduler):
     def _get_block_size(self) -> int:
         """The scheduler's KV cache block size in tokens."""
         return self.block_size
-
-    def _get_num_free_blocks(self) -> int:
-        """The free KV cache blocks of vLLM's block pool."""
-        return self.kv_cache_manager.block_pool.get_num_free_blocks()
 
     def _get_prefix_cache_epoch(self) -> int | None:
         """Return the prefix-cache mutation epoch of the block pool, or None

@@ -20,7 +20,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config import KVTransferConfig
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
@@ -491,9 +490,11 @@ def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
     )
     assert s.schedule() is out
     (line,) = [x for x in lines if x.startswith("prefix-scheduler telemetry:")]
-    assert "running=2 waiting=0 decoding=1 prefilling=1 " in line
+    assert line.startswith("prefix-scheduler telemetry: decoding=1 prefilling=1 ")
     assert "stop=drained " in line
-    assert " pool_free=4321 " in line
+    # vLLM's own stats logger reports running, waiting and KV cache usage.
+    for field in ("running=", "waiting=", "pool_free="):
+        assert f" {field}" not in line
     assert "min_steps=1 min_small_steps_waiting=0 min_stops=drained:1" in line
 
 
@@ -535,28 +536,6 @@ def test_a_decode_leg_step_reads_vllms_scheduler_output_fields(monkeypatch, fiel
     seen["out"] = SimpleNamespace(**{k: v for k, v in fields.items() if k != field})
     with pytest.raises(AttributeError, match=field):
         s.schedule()
-
-
-def test_pool_free_is_read_from_vllms_block_pool():
-    """The telemetry line's ``pool_free`` is the free block count of vLLM's
-    block pool, read directly: a renamed method or a failing count raises
-    instead of logging ``pool_free=None``."""
-    assert callable(BlockPool.get_num_free_blocks)
-    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
-    s.kv_cache_manager = _kv_manager_with_free_blocks(17)
-    assert s._get_num_free_blocks() == 17
-    s.kv_cache_manager = SimpleNamespace(block_pool=SimpleNamespace())
-    with pytest.raises(AttributeError, match="get_num_free_blocks"):
-        s._get_num_free_blocks()
-
-    def failing_count():
-        raise RuntimeError("free block count failed")
-
-    s.kv_cache_manager = SimpleNamespace(
-        block_pool=SimpleNamespace(get_num_free_blocks=failing_count)
-    )
-    with pytest.raises(RuntimeError, match="free block count failed"):
-        s._get_num_free_blocks()
 
 
 def test_waiting_loop_stop_reason_and_admission_telemetry():
@@ -617,7 +596,7 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     s._record_step_telemetry(out, 2, "drained")
     text = s._admission_telemetry("align0")
     assert "stop=align0" in text
-    assert " pool_free=250 " in text
+    assert "pool_free=" not in text
     assert "min_steps=4 min_small_steps_waiting=2" in text
     assert "min_stops=align0:2,drained:1" in text
     # The per-minute counters restart after each telemetry line.
