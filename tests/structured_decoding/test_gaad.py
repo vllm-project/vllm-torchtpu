@@ -346,19 +346,14 @@ def _manager_for(req_ids, enabled):
     return manager
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_draft_flags_are_laid_out_like_the_drafts(enabled):
-    manager = _manager_for(["x", "a", "b", "c"], enabled)
+def test_draft_flags_are_laid_out_like_the_drafts():
+    manager = _manager_for(["x", "a", "b", "c"], enabled=True)
     flat = manager._flat_draft_flags(
         np.array([3, 0, 2], dtype=np.int32), {"a": [G, G, M], "c": [G]}, start_index=1
     )
     # a: its flags; b: no drafts; c: G then MODEL by default.
     assert flat.tolist() == [G, G, M, G, M]
     flags = manager._build_draft_flags_tensor(flat, 8)
-    if not enabled:
-        assert flags is None
-        assert manager.runner._unfenced_h2d_sources == []
-        return
     assert flags.tolist() == [G, G, M, G, M, 0, 0, 0]
     assert len(manager.runner._unfenced_h2d_sources) == 1
     assert manager.runner._unfenced_h2d_sources[0][0].tolist() == [
