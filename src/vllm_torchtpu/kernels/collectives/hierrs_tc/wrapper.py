@@ -36,39 +36,49 @@ from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_microbatch import (
     hier_rs_kernel,
     make_unified_scratch_shapes,
 )
+from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_stream_16 import (
+    supports_stream_16,
+    supports_stream_16_hidden,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-_SUPPORTED_NUM_DEVICES = 8
+_SUPPORTED_NUM_DEVICES = (8, 16)
 _MIN_OUTPUT_ROWS = 8
+_BF16_ITEMSIZE = 2
 # Every dtype's sublane tile on tpu7x divides 32, so per-device chunks padded
 # to it are legal DMA slice and block sizes.
 _SEQ_TILE_ROWS = 32
 
 
 def supports_num_devices(num_devices: int) -> bool:
-    return num_devices == _SUPPORTED_NUM_DEVICES
+    return num_devices in _SUPPORTED_NUM_DEVICES
 
 
-# tpu7x 2x2x1: four chips of two TensorCores. Config asserts the core count
-# when JAX traces the kernel, so callers check this before arming it.
-_SUPPORTED_NUM_CHIPS = 4
+# tpu7x 2x2x1 (4 chips) and 2x2x2 (8 chips), two TensorCores per chip. The
+# 8-device Config asserts the core count when JAX traces the kernel, so
+# callers check this before arming it.
+_SUPPORTED_NUM_CHIPS = (4, 8)
 _SUPPORTED_CORES_PER_CHIP = 2
 
 
 def supports_chip_topology(num_chips: int, cores_per_chip: int) -> bool:
     return (
-        num_chips == _SUPPORTED_NUM_CHIPS
+        num_chips in _SUPPORTED_NUM_CHIPS
         and cores_per_chip == _SUPPORTED_CORES_PER_CHIP
     )
 
 
-def supports_hidden(num_devices: int, hidden: int) -> bool:
+def supports_hidden(num_devices: int, hidden: int, *, fp8_comm: bool = False) -> bool:
+    if num_devices == 16:
+        return supports_stream_16_hidden(hidden, _BF16_ITEMSIZE, fp8_comm=fp8_comm)
     return splits_hidden_evenly(hidden, _MIN_SAFE_MICRO_BATCHES, num_devices)
 
 
 def is_supported_by_hierrs_tc(num_devices: int, rows: int, hidden: int) -> bool:
+    if num_devices == 16:
+        return supports_stream_16(rows, hidden, _BF16_ITEMSIZE)
     return (
         supports_num_devices(num_devices)
         and rows % num_devices == 0

@@ -116,7 +116,7 @@ _SUPPORTED = dict(
     ep=SimpleNamespace(world_size=8, ranks=list(RANKS)),
     world_size=8,
     dp_ranks=list(RANKS),
-    topology=SimpleNamespace(num_chips=4, cores_per_chip=2),
+    device_ids=(0, 1, 4, 5, 6, 7, 2, 3),
     chip="7x",
 )
 
@@ -125,7 +125,7 @@ def _set_world(monkeypatch, **overrides):
     import torch.distributed as dist
     from vllm.distributed import parallel_state
 
-    from vllm_torchtpu.distributed import chip_topology, ep_mesh
+    from vllm_torchtpu.distributed import ep_mesh
 
     world = {**_SUPPORTED, **overrides}
     monkeypatch.setattr(ep_mesh, "get_ep_group", lambda: world["ep"])
@@ -135,15 +135,77 @@ def _set_world(monkeypatch, **overrides):
         "get_dp_group",
         lambda: SimpleNamespace(ranks=world["dp_ranks"]),
     )
-    monkeypatch.setattr(chip_topology, "get_chip_topology", lambda: world["topology"])
+    monkeypatch.setattr(ep_mesh, "ep_device_ids", lambda: world["device_ids"])
     from jax.experimental.pallas import tpu as pltpu
 
-    monkeypatch.setattr(hrs, "_chip_version", lambda: pltpu.ChipVersion(world["chip"]))
+    monkeypatch.setattr(
+        hrs,
+        "_chip_version",
+        lambda: None if world["chip"] is None else pltpu.ChipVersion(world["chip"]),
+    )
 
 
 def test_world_reason_accepts_supported_world(monkeypatch):
     _set_world(monkeypatch)
     assert hrs._unsupported_world_reason(draft_model=False) is None
+
+
+def test_world_reason_accepts_16_device_2x2x2(monkeypatch):
+    ranks = list(range(16))
+    _set_world(
+        monkeypatch,
+        ep=SimpleNamespace(world_size=16, ranks=ranks),
+        world_size=16,
+        dp_ranks=ranks,
+        device_ids=tuple(reversed(ranks)),
+    )
+    assert hrs._unsupported_world_reason(draft_model=False) is None
+
+
+def test_16_device_eligibility_and_fp8_vmem_gate():
+    assert (
+        hrs._ineligible_reason(16, torch.zeros(128, 8192, dtype=torch.bfloat16)) is None
+    )
+    assert (
+        hrs._ineligible_reason(
+            16, torch.zeros(4096, 8192, dtype=torch.bfloat16), fp8_comm=True
+        )
+        is None
+    )
+    # 144 is divisible by 16 (9 rows/device) but not 8-row aligned per device.
+    why_rows = hrs._ineligible_reason(16, torch.zeros(144, 8192, dtype=torch.bfloat16))
+    assert why_rows is not None and "row count" in why_rows
+    # hidden=16384 fits in BF16 (and below FP8_MIN_BYTES) but not on the FP8 wire.
+    assert (
+        hrs._ineligible_reason(
+            16, torch.zeros(1024, 16384, dtype=torch.bfloat16), fp8_comm=False
+        )
+        is None
+    )
+    assert (
+        hrs._ineligible_reason(
+            16, torch.zeros(256, 16384, dtype=torch.bfloat16), fp8_comm=True
+        )
+        is None
+    )
+    why_fp8 = hrs._ineligible_reason(
+        16, torch.zeros(1024, 16384, dtype=torch.bfloat16), fp8_comm=True
+    )
+    assert why_fp8 is not None and "hidden size 16384" in why_fp8
+
+
+def test_world_reason_gathers_device_ids_before_a_rank_local_refusal(monkeypatch):
+    # The id gather is a collective: a rank that refuses on its own accelerator
+    # type must still join it, or the other ranks wait in it.
+    _set_world(monkeypatch, chip="v6e")
+    from vllm_torchtpu.distributed import ep_mesh
+
+    calls = []
+    monkeypatch.setattr(
+        ep_mesh, "ep_device_ids", lambda: calls.append(1) or _SUPPORTED["device_ids"]
+    )
+    assert "tuned for tpu7x" in hrs._unsupported_world_reason(draft_model=False)
+    assert calls == [1]
 
 
 def test_world_reason_refuses_a_draft_model(monkeypatch):
@@ -169,18 +231,14 @@ def test_world_reason_refuses_a_draft_model(monkeypatch):
             "DP group's ranks differ",
             id="dp_ranks",
         ),
-        pytest.param(dict(topology=None), "topology is unknown", id="no_topology"),
         pytest.param(
-            dict(topology=SimpleNamespace(num_chips=8, cores_per_chip=1)),
-            "not 8 of 1",
-            id="single_core_chips",
+            dict(device_ids=(8, 9, 10, 11, 12, 13, 14, 15)),
+            "device ids are not 0..7",
+            id="half_of_a_slice",
         ),
-        pytest.param(
-            dict(topology=SimpleNamespace(num_chips=2, cores_per_chip=2)),
-            "not 2 of 2",
-            id="two_chips",
-        ),
+        pytest.param(dict(device_ids=None), "device ids are not", id="no_ids"),
         pytest.param(dict(chip="v6e"), "tuned for tpu7x", id="not_tpu7x"),
+        pytest.param(dict(chip=None), "tuned for tpu7x", id="unknown_tpu_type"),
     ],
 )
 def test_world_reason_refuses(monkeypatch, overrides, reason):
@@ -343,6 +401,47 @@ def test_fallback_log_compiles_without_a_graph_break(armed):
     )
     assert fn(torch.zeros(64, 2816, dtype=torch.bfloat16)).shape == (8, 2816)
     assert armed.calls == 0
+
+
+@pytest.mark.parametrize("fp8_comm", [False, True])
+def test_16_device_compiles_with_dynamic_shapes(monkeypatch, fp8_comm):
+    ranks = tuple(range(16))
+    group = _Group(ranks=ranks)
+    monkeypatch.setattr(
+        hrs,
+        "_ARMED",
+        hrs._Armed(
+            op=lambda x: x[: x.shape[0] // 16] + 1,
+            ranks=ranks,
+            fp8_comm=fp8_comm,
+        ),
+    )
+    fn = torch.compile(
+        lambda x: hrs.moe_combine_reduce_scatter(group, x),
+        backend="eager",
+        fullgraph=True,
+        dynamic=True,
+    )
+    for rows in (512, 1024, 2048):
+        out = fn(torch.zeros(rows, 8192, dtype=torch.bfloat16))
+        assert out.shape == (rows // 16, 8192)
+        assert out[0, 0].item() == 1.0
+    # Unaligned row count falls back to the group's reduce-scatter without breaking.
+    fb = fn(torch.zeros(144, 8192, dtype=torch.bfloat16))
+    assert fb.shape == (9, 8192)
+    assert fb[0, 0].item() == 0.0
+
+    # Dynamic token dimension with static hidden=16384: BF16 fits, FP8 falls back.
+    fn_row_dyn = torch.compile(
+        lambda x: hrs.moe_combine_reduce_scatter(group, x),
+        backend="eager",
+        fullgraph=True,
+    )
+    x_wide = torch.zeros(1024, 16384, dtype=torch.bfloat16)
+    torch._dynamo.mark_dynamic(x_wide, 0)
+    wide_out = fn_row_dyn(x_wide)
+    assert wide_out.shape == (64, 16384)
+    assert wide_out[0, 0].item() == (0.0 if fp8_comm else 1.0)
 
 
 def test_load_model_arms_through_the_runner(monkeypatch):

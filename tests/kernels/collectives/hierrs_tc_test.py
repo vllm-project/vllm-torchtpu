@@ -24,7 +24,11 @@ from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
 from vllm_torchtpu.kernels.collectives.hierrs_tc import config as hrs_config
-from vllm_torchtpu.kernels.collectives.hierrs_tc import dispatch, kernel_stream
+from vllm_torchtpu.kernels.collectives.hierrs_tc import (
+    dispatch,
+    kernel_stream,
+    kernel_stream_16,
+)
 from vllm_torchtpu.kernels.collectives.hierrs_tc import wrapper as hrs
 from vllm_torchtpu.kernels.fp8_wire import FP8_E4M3_MAX
 
@@ -659,6 +663,85 @@ class HierarchicalReduceScatterPlanningTest(jtu.JaxTestCase):
                 if enabled:
                     self.assertGreater(frac, 0.0)
                     self.assertLess(frac, 1.0)
+
+    def test_16_device_stream_planning_and_vmem_budget(self):
+        self.assertTrue(hrs.supports_num_devices(8))
+        self.assertTrue(hrs.supports_num_devices(16))
+        self.assertFalse(hrs.supports_num_devices(32))
+        self.assertTrue(hrs.supports_chip_topology(4, 2))
+        self.assertTrue(hrs.supports_chip_topology(8, 2))
+        self.assertFalse(hrs.supports_chip_topology(8, 1))
+
+        self.assertEqual(
+            kernel_stream_16.col_splits_16(8192), ((0, 2816, 5504), (2816, 2688, 2688))
+        )
+        self.assertEqual(
+            kernel_stream_16.col_splits_16(8448), ((0, 2816, 5632), (2816, 2816, 2816))
+        )
+        with self.assertRaises(ValueError):
+            kernel_stream_16.col_splits_16(256)
+        with self.assertRaises(ValueError):
+            kernel_stream_16.col_splits_16(8190)
+
+        budget = (
+            kernel_stream_16._VMEM_LIMIT_BYTES - kernel_stream_16._VMEM_HEADROOM_BYTES
+        )
+        for br in (8, 16, 32):
+            for fp8_comm in (False, True):
+                self.assertLessEqual(
+                    kernel_stream_16.scratch_bytes_16(8192, 2, br, fp8_comm=fp8_comm),
+                    budget,
+                )
+        # Tile-padded FP8 scratch at hidden=16384 exceeds the 54 MiB budget
+        # (32-row FP8 tile packing), while BF16 still fits.
+        self.assertTrue(hrs.supports_hidden(16, 16384, fp8_comm=False))
+        self.assertFalse(hrs.supports_hidden(16, 16384, fp8_comm=True))
+
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(128, 8192, 2), 8)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(256, 8192, 2), 8)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(512, 8192, 2), 16)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(1024, 8192, 2), 32)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(4096, 8192, 2), 32)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(2048, 4096, 2), 64)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(4096, 16384, 2), 16)
+        self.assertTrue(
+            kernel_stream_16.supports_stream_16(16 * 24, 8192, 2, block_rows=24)
+        )
+        for br in (8, 16, 24, 32, 40, 48):
+            st = kernel_stream_16._sub_tile_rows(br)
+            self.assertIn(st, (8, 16))
+            self.assertEqual(br % st, 0)
+        for rows in (128, 512, 1024, 2048, 4096):
+            self.assertTrue(hrs.is_supported_by_hierrs_tc(16, rows, 8192))
+        self.assertFalse(hrs.is_supported_by_hierrs_tc(16, 64, 8192))
+        self.assertFalse(hrs.is_supported_by_hierrs_tc(16, 144, 8192))
+        self.assertFalse(hrs.is_supported_by_hierrs_tc(16, 1024, 256))
+        self.assertFalse(hrs.is_supported_by_hierrs_tc(16, 1024, 8190))
+
+    @parameterized.parameters(False, True)
+    def test_16_device_stream_jaxpr_traces_without_pad(self, fp8_comm):
+        ep_order = (8, 9, 14, 15, 10, 11, 12, 13, 0, 1, 6, 7, 2, 3, 4, 5)
+        abs_dev = jax.sharding.AbstractDevice("TPU7x", 2, "tpu")
+        abs_mesh = jax.sharding.AbstractMesh((16,), ("x",), abstract_device=abs_dev)
+        spec = P("x", None)
+        sharding = jax.sharding.NamedSharding(abs_mesh, spec)
+        with jax.sharding.use_abstract_mesh(abs_mesh):
+            for seq_len in (128, 512, 1024, 2048, 4096):
+                x_spec = jax.ShapeDtypeStruct(
+                    (seq_len * 16, 8192), jnp.bfloat16, sharding=sharding
+                )
+                rs_fn = dispatch.make_reduce_scatter_fn(
+                    abs_mesh,
+                    ep_order,
+                    axis_name="x",
+                    fp8_comm=fp8_comm,
+                    fp8_static_scale=16.0 if fp8_comm else None,
+                )
+                jaxpr = jax.make_jaxpr(rs_fn)(x_spec)
+                self.assertEqual(len(jaxpr.out_avals), 1)
+                self.assertEqual(jaxpr.out_avals[0].shape, (seq_len, 8192))
+                self.assertEqual(jaxpr.out_avals[0].dtype, jnp.bfloat16)
+                self.assertNotIn("pad", str(jaxpr))
 
 
 if __name__ == "__main__":
