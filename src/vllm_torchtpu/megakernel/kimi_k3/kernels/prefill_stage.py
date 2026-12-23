@@ -870,10 +870,10 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 if dense and dense_below:
                     pages = jnp.where(flash, 0, pages)
                 ids0, index_pages, keys = jax.lax.optimization_barrier((ids0, index_pages, keys))
-                pages, table, sems = dsa_prefix_exchange.start_push(pool, ids0, every, pages, count=segments,
-                                                                    capacity=prefix_capacity, extra=flat)
-                table, index_pages = jax.lax.optimization_barrier((table, index_pages))
-                pushed = (pages, table, sems)
+                pushed = dsa_prefix_exchange.start_push(pool, ids0, every, pages, count=segments,
+                                                        capacity=prefix_capacity, extra=flat)
+                table, index_pages = jax.lax.optimization_barrier((pushed.table, index_pages))
+                pushed = pushed._replace(table=table)
             select = _dsa_selection(
                 dsa, w, x, query_latent, keys, index_pages, order, seg,
                 length, positions, segments=segments, seq_len=seq_len, capacity=prefix_capacity, ranks=n,
@@ -885,6 +885,13 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 rows=mla_sparse_prefill.STEP_ROWS, value_kernel=value_kernel, key_value_up_t=up_t)
             words, transposed = _sparse_words(select, desc5, length, positions=positions, segments=segments,
                                               seq_len=seq_len, capacity=prefix_capacity)
+            if pushed is not None:
+                # The relayed pages go on to the chip partners after the selection, whose time covers their
+                # crossing, and before the compaction, whose time covers the forwards.
+                table, words = jax.lax.optimization_barrier((pushed.table, words))
+                pushed = dsa_prefix_exchange.forward_push(pool, pushed._replace(table=table))
+                table, words = jax.lax.optimization_barrier((pushed.table, words))
+                pushed = pushed._replace(table=table)
 
             def exchanged_prefix(spans):
                 """The cached latents this rank's rows selected (``dsa_prefix_exchange``), their ``prefix`` and
@@ -916,11 +923,11 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                     table, prefix, used = exchanged_prefix(spans)
                 elif pushed is not None:
                     # Waited for after the compaction; a masked-flash window pushed no pages, so has none to wait for.
-                    table, used = pushed[1], order[0] * page_tokens
+                    table, used = pushed.table, order[0] * page_tokens
                     prefix = dsa_prefix_exchange.everything(prefix_capacity)
 
                     def ready(table):
-                        return dsa_prefix_exchange.finish_push(pool, (pushed[0], table, pushed[2]))
+                        return dsa_prefix_exchange.finish_push(pool, pushed._replace(table=table))
                 else:
                     table = k.gathered_prefix_pages(pool, ids0, desc0, tables, "k3_sp", count=segments,
                                                     capacity=prefix_capacity, flat_extra=flat, every=every)[0]
