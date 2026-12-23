@@ -4445,17 +4445,17 @@ def kda_prefill_tiled_body(
             def prepared_of(source):
                 return tuple(ref.at[source] for ref in prepared_vmem)
 
-            def under(product, chain, per_wave, lead=0, pop_first=None):
-                """``chain()``, with the ``2 * tile``-row ``product`` (``(lhs, weight,
-                store, high_level)``, `kda_mxu.Mxu.stream`'s operands and the
-                high-level form) issued under its products (``mxu``) or after it."""
+            def under(product, chain, per_wave, lead=0, first=None):
+                """``chain()`` (``chain(first())``), with the ``2 * tile``-row ``product``
+                (``(lhs, weight, store, high_level)``, `kda_mxu.Mxu.stream`'s operands
+                and the high-level form) issued under its products (``mxu``) or after it."""
                 lhs, weight, store, high_level = product
                 if mxu is None:
-                    result = chain()
+                    result = chain() if first is None else chain(first())
                     high_level()
                     return result
                 return mxu.behind(lhs, weight, store, chain, rows=2 * tile, per_wave=per_wave, lead=lead,
-                                  pop_first=pop_first)
+                                  first=first)
 
             def input_product(first, columns):  # the pair's input projection columns [first, first + columns)
                 weight = proj_w_vmem.at[:, pl.ds(first, columns)]
@@ -4583,53 +4583,46 @@ def kda_prefill_tiled_body(
                 # rest, so they run under it; q, k and the decay wait in the
                 # buffers of results the chunk prepare writes last.
                 q_stash, k_stash, decay_stash = prepared_vmem[3], prepared_vmem[5], prepared_vmem[0]
+                betas, qk_history = [], histories(0, 2 * width)
+                for b in range(2):
+                    tile_row, real, filtered = tile_inputs(b, qk_history, 0, 2 * width)
+                    update_rate = tile_update_rate(projected_vmem.at[b], tile_row - (t - in_block) * tile, real)
+                    q_stash[b], k_stash[b], decay_stash[b], beta = key_inputs(filtered, gate_vmem[b], update_rate, real)
+                    betas.append(beta)
+                # The input projection's rest, as the output projection's `first`
+                # (below): its accumulators then take result-buffer entries the
+                # gate projection above did not, so its latches need not wait for
+                # the gate's pops.
+                def project_rest():
+                    run(input_product(early_columns, projected_vmem.shape[-1] - early_columns))
+                    v_history = histories(2 * width, 3 * width)  # before the carry rewrites the even tile's
 
-                def pair_key_inputs():
-                    if early_rest:  # the early columns' last pops, unless their tile popped them at once
-                        pl.when(first_load | ((in_block > 0) & (t > first_tile)))(early_rest[0])
-                    betas, qk_history = [], histories(0, 2 * width)
-                    for b in range(2):
-                        tile_row, real, filtered = tile_inputs(b, qk_history, 0, 2 * width)
-                        update_rate = tile_update_rate(projected_vmem.at[b], tile_row - (t - in_block) * tile, real)
-                        q_stash[b], k_stash[b], decay_stash[b], beta = key_inputs(
-                            filtered, gate_vmem[b], update_rate, real)
-                        betas.append(beta)
-                    return betas
+                    @pl.when((in_block + 2 < block_tiles) | continuing)
+                    def prefetch_next_pair():
+                        load_tile(t + 2, buf).start()
+                        load_tile(t + 3, 1 - buf).start()
 
-                rest = input_product(early_columns, projected_vmem.shape[-1] - early_columns)
-                if mxu is None:
-                    betas = pair_key_inputs()
-                    run(rest)
-                else:
-                    betas = mxu.stream(*rest[:3], rows=2 * tile,
-                                       interject=(pair_schedule.early_pops_after, pair_key_inputs))
-                v_history = histories(2 * width, 3 * width)  # before the carry rewrites the even tile's
+                    if next_group is not None:
+                        @pl.when(passing & (in_block + 2 == block_tiles))
+                        def pass_rows():  # the block's last read of the rows
+                            load_tile(t - in_block, buf).start()
+                            load_tile(t - in_block + 1, 1 - buf).start()
+                    carry_history(projected_vmem.at[buf])
+                    if next_group is not None:  # when ``follows``, after the preceding group's last read of them
+                        pl.when((landing & jnp.logical_not(follows)) | (follows & (in_block == 2)))(next_output.wait)
 
-                @pl.when((in_block + 2 < block_tiles) | continuing)
-                def prefetch_next_pair():
-                    load_tile(t + 2, buf).start()
-                    load_tile(t + 3, 1 - buf).start()
+                        @pl.when((follows | continued) & (in_block == 2))
+                        def wait_preceding_partials():  # partial_bufs' next write is below
+                            store_partial(t + preceding_end - 4, buf, preceding_ref).wait()
+                            store_partial(t + preceding_end - 3, 1 - buf, preceding_ref).wait()
 
-                if next_group is not None:
-                    @pl.when(passing & (in_block + 2 == block_tiles))
-                    def pass_rows():  # the block's last read of the rows
-                        load_tile(t - in_block, buf).start()
-                        load_tile(t - in_block + 1, 1 - buf).start()
-                carry_history(projected_vmem.at[buf])
-                if next_group is not None:  # when ``follows``, after the preceding group's last read of them
-                    pl.when((landing & jnp.logical_not(follows)) | (follows & (in_block == 2)))(next_output.wait)
+                    @pl.when(in_block >= 4)
+                    def wait_previous_pair_partials():  # partial_bufs' next write is below
+                        store_partial(t - 4, buf).wait()
+                        store_partial(t - 3, 1 - buf).wait()
+                    return v_history
 
-                    @pl.when((follows | continued) & (in_block == 2))
-                    def wait_preceding_partials():  # partial_bufs' next write is below
-                        store_partial(t + preceding_end - 4, buf, preceding_ref).wait()
-                        store_partial(t + preceding_end - 3, 1 - buf, preceding_ref).wait()
-
-                @pl.when(in_block >= 4)
-                def wait_previous_pair_partials():  # partial_bufs' next write is below
-                    store_partial(t - 4, buf).wait()
-                    store_partial(t - 3, 1 - buf).wait()
-
-                def prepare_and_attend():
+                def prepare_and_attend(v_history):
                     def both(stash):
                         return jnp.concatenate((stash[0], stash[1]), axis=0)
                     values = [value_inputs(tile_inputs(b, v_history, 2 * width, 3 * width)[2]) for b in range(2)]
@@ -4643,7 +4636,7 @@ def kda_prefill_tiled_body(
                 # work (the block's first pair: the preceding group's last pair's
                 # when ``follows``, else a discarded one).
                 outputs = under(output_product(), prepare_and_attend, pair_schedule.output_behind,
-                                pair_schedule.output_lead)
+                                pair_schedule.output_lead, first=project_rest)
                 out_bufs.at[buf][...] = gate_rows(outputs, projected_vmem[buf, :, 3 * width : 4 * width])
                 if next_group is not None:
                     @pl.when((follows | continued) & (in_block == 0))

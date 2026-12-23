@@ -111,7 +111,7 @@ class Mxu:
         self._r1_rhs = r1_rhs
         self._k_tile = k_tile
         self._behind = None  # (latches, latches per wave) of a `behind` product
-        self._held = None  # {mxu: accumulators} `holding` allocated for `behind`
+        self._entries = ACC_ENTRIES  # result-buffer entries a `stream` or `narrow` group may take
 
     def _issue_behind(self, every=False):
         """Issue the `behind` product's next latches for one wave (``every``: all left)."""
@@ -298,11 +298,7 @@ class Mxu:
         k_tile = self._k_tile
         k_tiles = -(-weight.shape[0] // k_tile)
         n_tiles = -(-weight.shape[1] // TILE)
-        group = 2 * max(1, self._entries() // (rows * TILE // ACC_ENTRY_VALUES))
-        after, work = interject if interject is not None else (None, None)
-        if after is not None and not 0 <= after <= k_tiles * n_tiles:
-            raise ValueError(f"interject after {after} of the product's {k_tiles * n_tiles} latches")
-        issued, result = itertools.count(), None
+        group = 2 * max(1, self._entries // (rows * TILE // ACC_ENTRY_VALUES))
 
         def latched():  # after each latch: whether ``work`` is due
             return next(issued) + 1 == after
@@ -344,7 +340,7 @@ class Mxu:
         if depth % TILE or columns > HALF:
             raise ValueError(f"narrow products take whole 256-row K tiles and at most 128 columns, not {weight.shape}")
         total = None
-        wave = 2 * max(1, self._entries() // (rows * TILE // ACC_ENTRY_VALUES))  # both MXUs' result buffers
+        wave = 2 * max(1, self._entries // (rows * TILE // ACC_ENTRY_VALUES))  # both MXUs' result buffers
         for first in range(0, depth // TILE, wave):
             tiles = range(first, min(first + wave, depth // TILE))
             plan = [self._next() for _ in tiles]
@@ -362,7 +358,7 @@ class Mxu:
                 total = window if total is None else window + total
         store(0, total)
 
-    def behind(self, lhs, weight, store, body, *, rows, per_wave, lead=0, pop_first=None):
+    def behind(self, lhs, weight, store, body, *, rows, per_wave, lead=0, first=None):
         """``body()``, with `stream`'s product of ``lhs`` and ``weight`` (256-row
         K tiles) issued in its instruction stream: ``lead`` of the product's
         latches before ``body``, ``per_wave`` after each product wave ``body``
@@ -370,11 +366,10 @@ class Mxu:
         operations run in program order, so the product fills the MXUs while
         ``body``'s chain of dependent products waits for its pops. The product's
         accumulators take ``BEHIND_ENTRIES`` of each MXU's result buffer;
-        ``body``'s products the rest. Returns ``body()``'s result. Within
-        `holding`, the accumulators are its; with ``pop_first``, the product's
-        last column group pops only its first ``pop_first`` tiles, and this
-        returns ``(body(), pop_rest)``: ``pop_rest()`` pops the others, until
-        the next `behind` product of the same accumulators."""
+        ``body``'s products the rest. Returns ``body()``'s result. With
+        ``first``, ``body(first())``: ``first`` runs before the lead latches
+        and may issue `stream` and `narrow` products, which take the
+        result-buffer entries the product's accumulators leave."""
         if self._k_tile != TILE:
             raise ValueError("a product behind a chain takes 256-row K tiles")
         k_tiles = -(-weight.shape[0] // TILE)
@@ -408,10 +403,18 @@ class Mxu:
             if self._behind is not None:
                 raise ValueError("one product at a time behind a chain")
             steps = latches(accs)
+            if first is None:
+                head = ()
+            else:
+                self._entries = min(ACC_ENTRIES, MRB_ENTRIES - BEHIND_ENTRIES)
+                try:
+                    head = (first(),)
+                finally:
+                    self._entries = ACC_ENTRIES
             for _ in itertools.islice(steps, lead):
                 pass
             self._behind = (steps, per_wave)
-            result = body()
+            result = body(*head)
             self._issue_behind(every=True)
             return result
 
