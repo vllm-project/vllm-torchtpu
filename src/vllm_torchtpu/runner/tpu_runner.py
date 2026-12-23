@@ -2587,7 +2587,17 @@ class TPUModelRunner(GPUModelRunner):
             rows = np.arange(num_reqs)[:, None]
             ids = self.input_batch.token_ids_cpu[rows, np.clip(pos, 0, None)]
             buf.np[:num_reqs] = np.where(valid, ids, -1)
-        return buf.copy_to_gpu()
+        # In steady decode every row is -1 (past its prompt) step after step,
+        # and the device buffer still holds the last upload's rows: skip the
+        # copy when they are unchanged.
+        last = getattr(self, "_lookback_upload", None)
+        self._lookback_upload_issued = last is None or not np.array_equal(
+            last[0], buf.np
+        )
+        if self._lookback_upload_issued:
+            self._lookback_upload = (buf.np.copy(), buf.copy_to_gpu())
+        assert self._lookback_upload is not None
+        return self._lookback_upload[1]
 
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Any:
         invalidated_req_ids = (
@@ -5520,6 +5530,8 @@ class TPUModelRunner(GPUModelRunner):
                 if depth
                 else None
             )
+            # (host rows, device tensor) of the last lookback upload.
+            self._lookback_upload: tuple[np.ndarray, torch.Tensor] | None = None
         if self.parallel_config.pipeline_parallel_size > 1:
             # A sparse model's layers share one top-k index table, and under a
             # pipeline the layer that writes it and the layers that reuse it

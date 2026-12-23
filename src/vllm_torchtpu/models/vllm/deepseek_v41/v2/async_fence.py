@@ -9,7 +9,7 @@ scheduling the next step can refill the host buffer while the previous upload
 still reads it. Rather than edit the shared runner, V4.1 wraps that one method
 to fence its own upload: wait for the previous upload before refilling, record
 an event after copying (before the forward is dispatched, like the runner's
-staging fence).
+staging fence). A step that reuses the previous upload records nothing.
 """
 
 import torch
@@ -27,9 +27,10 @@ def install_lookback_fence() -> None:
         if fence is not None:
             fence.synchronize()
         ids = original(self, num_reqs)
-        fence = torch.tpu.Event()
-        fence.record()
-        self._deepseek_v41_lookback_fence = fence
+        if getattr(self, "_lookback_upload_issued", True):
+            fence = torch.tpu.Event()
+            fence.record()
+            self._deepseek_v41_lookback_fence = fence
         return ids
 
     prepare._deepseek_v41_fenced = True  # type: ignore[attr-defined]
