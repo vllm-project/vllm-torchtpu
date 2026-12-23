@@ -957,6 +957,32 @@ def test_external_launcher_preserves_dp_global_rank_and_world():
     assert b.chip is None
     assert not b.chip_inherited
 
+    # Multi-host cohort: LOCAL_WORLD_SIZE < world_size with rank != local_rank.
+    pc_multihost = _parallel_config(
+        world_size=16,
+        prefill_context_parallel_size=1,
+        data_parallel_size=4,
+        data_parallel_index=3,
+        enable_expert_parallel=True,
+        distributed_executor_backend="external_launcher",
+    )
+    b_mh = binding.get_tpu_worker_binding(
+        pc_multihost, rank=12, local_rank=4, env={"LOCAL_WORLD_SIZE": "8"}
+    )
+    assert b_mh.rank == 12
+    assert b_mh.local_rank == 4
+    assert b_mh.world_size == 16
+    assert b_mh.local_world_size == 8
+    assert b_mh.init_rank == 12
+    assert b_mh.init_world_size == 16
+    assert b_mh.dp_rank == 3
+    assert b_mh.dp_size == 4
+    assert b_mh.chip is None
+    with pytest.raises(ValueError, match="local_rank=8.*local_world=8"):
+        binding.get_tpu_worker_binding(
+            pc_multihost, rank=12, local_rank=8, env={"LOCAL_WORLD_SIZE": "8"}
+        )
+
     # Out-of-bounds rank is rejected with diagnostic details.
     with pytest.raises(ValueError, match="rank=8.*world_size=8"):
         binding.get_tpu_worker_binding(

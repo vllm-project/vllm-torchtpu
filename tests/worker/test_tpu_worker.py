@@ -1450,10 +1450,10 @@ def _world(monkeypatch, world_size, peer_pinned=1):
     world = SimpleNamespace(world_size=world_size, cpu_group="world")
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(
-        "vllm_torchtpu.worker.tpu_worker.model_parallel_is_initialized", lambda: True
+        "vllm.distributed.parallel_state.model_parallel_is_initialized", lambda: True
     )
     monkeypatch.setattr(
-        "vllm_torchtpu.worker.tpu_worker.get_world_group", lambda: world
+        "vllm.distributed.parallel_state.get_world_group", lambda: world
     )
     reduced = []
 
@@ -1497,7 +1497,7 @@ def test_kv_cache_size_pinned_without_model_parallel_groups(monkeypatch):
     vLLM's model-parallel groups; the check then stays local."""
     reduced = _world(monkeypatch, world_size=8, peer_pinned=0)
     monkeypatch.setattr(
-        "vllm_torchtpu.worker.tpu_worker.model_parallel_is_initialized", lambda: False
+        "vllm.distributed.parallel_state.model_parallel_is_initialized", lambda: False
     )
 
     assert _pinned_worker()._kv_cache_size_pinned() is True
@@ -1936,11 +1936,11 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
         patch("torch.distributed.is_available", return_value=True),
         patch("torch.distributed.is_initialized", return_value=True),
         patch(
-            "vllm_torchtpu.worker.tpu_worker.model_parallel_is_initialized",
+            "vllm.distributed.parallel_state.model_parallel_is_initialized",
             return_value=True,
         ),
         patch(
-            "vllm_torchtpu.worker.tpu_worker.get_world_group",
+            "vllm.distributed.parallel_state.get_world_group",
             return_value=SimpleNamespace(world_size=8, cpu_group=cpu_group),
         ),
         patch(

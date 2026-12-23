@@ -44,9 +44,7 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    get_world_group,
     init_distributed_environment,
-    model_parallel_is_initialized,
 )
 from vllm.lora.request import LoRARequest
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
@@ -154,20 +152,6 @@ def _release_free_host_heap() -> None:
         logger.info("Released free host heap via glibc malloc_trim.")
 
 
-def _world_cpu_group() -> Any:
-    """Return the world CPU process group when multi-rank groups are ready."""
-    dist = torch.distributed
-    if (
-        dist.is_available()
-        and dist.is_initialized()
-        and model_parallel_is_initialized()
-    ):
-        world = get_world_group()
-        if world.world_size > 1:
-            return world.cpu_group
-    return None
-
-
 def _barrier_before_kv_connector_registration() -> None:
     """Synchronize ranks on the world CPU group before deferred connector init.
 
@@ -176,7 +160,7 @@ def _barrier_before_kv_connector_registration() -> None:
     `ReshardStore`'s `_wait_for_address_ready` timeout while slower ranks are
     still compiling.
     """
-    if (cpu_group := _world_cpu_group()) is not None:
+    if (cpu_group := utils.world_cpu_group()) is not None:
         torch.distributed.barrier(group=cpu_group)
 
 
@@ -799,7 +783,7 @@ class TPUWorker(WorkerBase):
         each get their own tpu_dist world (see init_device).
         """
         pinned = int(self.cache_config.num_gpu_blocks_override is not None)
-        if (cpu_group := _world_cpu_group()) is not None:
+        if (cpu_group := utils.world_cpu_group()) is not None:
             pinned = utils.min_over_group(pinned, cpu_group)
         return bool(pinned)
 
