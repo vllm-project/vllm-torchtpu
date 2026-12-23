@@ -14,21 +14,10 @@
 """Prefill-only MTP: the step without the draft-placeholder rows vLLM pads
 onto a request's final prompt token.
 
-The rows come from the ``pad_spec_decode`` rule in ``Scheduler.schedule()``
-(vLLM 0.34). With speculative decoding on, a waiting request that has one
-token left to compute, as after a full prefix-cache hit, is scheduled as
-``1 + num_spec_tokens`` rows, with a -1 draft placeholder in each extra
-row. The rule also needs a step that schedules no running prefill chunk
-and room for the rows and the sampled token within ``max_model_len``. vLLM
-sends such a request in ``scheduled_new_reqs``, a resumed one too. It never
-pads a running request this way: it schedules a running request's last
-prompt token alone.
-
-On the prefill-only MTP path the padded step crosses the end of the prompt,
-and the runner's guard refuses such a step (a serving crash: computed
-126208, scheduled 2, prompt 126209). ``TPUModelRunner.execute_model``
-strips the placeholder rows before it reads the step, and vLLM's scheduler
-counts them as rejected drafts.
+The rows come from vLLM's ``pad_spec_decode`` rule in
+``Scheduler.schedule()``: with speculative decoding on, a waiting request
+that has one token left to compute is scheduled with one -1 draft
+placeholder row per speculative token.
 
 TODO(https://github.com/vllm-project/vllm/pull/72572): remove this module
 and its call in ``execute_model`` once the vLLM pin has
