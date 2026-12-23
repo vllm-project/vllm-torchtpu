@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Copied from src/vllm_torchtpu/kernels/gdn/v3/compute_gdn.py at vllm-torchtpu main
-# 4b8c3cb32a8cc26ce5e1d4f6bdbc851eb96be716, with its imports pointed at this copy.
+# 75bf606eec0691e303f28f4f27de33ec8aa347fc, with its imports pointed at this copy.
 # It runs only for the Qwen3.5 MoE configurations that models/qwen3_5 turns it
 # on for (shared_features in models/qwen3_5/__init__.py); every other model
 # keeps kernels/gdn/v3. models/qwen3_5/README.md ("GDN kernel copy") says when

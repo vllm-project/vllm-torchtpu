@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Copied from src/vllm_torchtpu/kernels/gdn/v3/metadata.py at vllm-torchtpu main
-# 4b8c3cb32a8cc26ce5e1d4f6bdbc851eb96be716, with its imports pointed at this copy.
+# 75bf606eec0691e303f28f4f27de33ec8aa347fc, with its imports pointed at this copy.
 # It runs only for the Qwen3.5 MoE configurations that models/qwen3_5 turns it
 # on for (shared_features in models/qwen3_5/__init__.py); every other model
 # keeps kernels/gdn/v3. models/qwen3_5/README.md ("GDN kernel copy") says when
@@ -67,7 +67,7 @@ def compute_batched_seq_metadata(
 
     # NOTE: Only supports use case where query_lens[i] <= cfg.window_size where
     # i < end_seq. This must be guaranteed by the function caller.
-    # TODO(kyuyeunk): Add error handling when above condition is not met.
+    # TODO: Add error handling when above condition is not met.
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
     is_valid_seqs = jnp.where(all_seqs < end_seq, True, False)
     has_initial_state = (seq_lens - query_lens) > 0
