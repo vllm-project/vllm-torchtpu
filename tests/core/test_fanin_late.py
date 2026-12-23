@@ -180,9 +180,10 @@ class TestFaninLate:
             )
         assert agg.ft_deferred == [[kv_out]]
 
-        # 2. TimeoutError mid-drain preserves unread ranks in st["pending"].
+        # 2. TimeoutError mid-drain preserves unread ranks AND partial replies
+        # already read from earlier ranks in the same entry.
         ex_to, (m0, m1, m2) = _make_ex(
-            [[(ok, "a0")], [TimeoutError("slow"), (ok, "a1")], [(ok, "a2")]],
+            [[(ok, "a0")], [(ok, "a1")], [TimeoutError("slow"), (ok, "a2")]],
             kv_agg=agg,
         )
         fanin_late.collective_rpc_late(
@@ -194,11 +195,12 @@ class TestFaninLate:
         )
         with pytest.raises(TimeoutError, match="timed out"):
             fanin_late.drain_pending(ex_to, method="next")
-        assert list(fanin_late._st(ex_to)["pending"][0][0]) == [1, 2]
-        # Retrying drain reads the preserved ranks cleanly.
+        assert list(fanin_late._st(ex_to)["pending"][0][0]) == [2]
+        # Retrying drain reads rank 2 and flushes both a1 and a2 into carry.
         fanin_late.drain_on_idle(SimpleNamespace(model_executor=ex_to))
         assert not fanin_late._st(ex_to)["pending"]
-        assert m1.reads == 2 and m2.reads == 1
+        assert fanin_late._st(ex_to)["carry"] == ["a1", "a2"]
+        assert m1.reads == 1 and m2.reads == 2
 
     def test_late_carry_merges_into_next_call_and_falsy_preserves_carry(
         self, monkeypatch
