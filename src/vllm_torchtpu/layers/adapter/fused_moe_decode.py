@@ -924,3 +924,11 @@ def arm_runner_models(model_runner: Any) -> int:
     if isinstance(draft, torch.nn.Module) and draft is not model_runner.model:
         armed += arm_fused_moe_decode(draft, "draft model")
     return armed
+
+
+def fused_moe_decode_supported(quant_method: Any) -> bool:
+    """True when the quant method's monolithic forward should call fused_moe_decode
+    (False under static dispatch, where calls reaching it are m > max_tokens)."""
+    return getattr(
+        quant_method, FUSED_MOE_DECODE_OP_ATTR, None
+    ) is not None and not getattr(quant_method, _QM_STATIC_DISPATCH_ATTR, False)
