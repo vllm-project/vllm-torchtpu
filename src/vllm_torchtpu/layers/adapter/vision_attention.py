@@ -16,11 +16,11 @@
 Registers ``TpuMMEncoderAttention`` via ``CustomOp.register_oot`` so packed
 variable-length vision attention runs on Pallas instead of SDPA.
 - **v2**: TPU v7x BF16 varlen ``flash_attention/v2`` (MHA & GQA, ``head_dim <= 256``,
-  ``bsz == 1`` with ``cu_seqlens``; ``"auto"`` needs ``>= 8`` heads, non-window MHA).
-- **v1 / native**: MHA falls back to dense Pallas ``flash_attention`` (incl. ``<= 4096``
-  window streams); cross-attention and GQA outside v2 (non-v7x, ``< 8`` heads,
-  ``head_dim > 256``, non-BF16, ``bsz != 1`` with ``cu_seqlens``, ``"v1"``) use native.
-"""
+  ``bsz == 1`` with ``cu_seqlens``; ``"auto"`` needs ``>= 8`` heads, skips small
+  many-slot MHA).
+- **v1 / native**: MHA falls back to dense ``flash_attention``; cross-attention and
+  GQA outside v2 (non-v7x, ``< 8`` heads, ``head_dim > 256``, non-BF16, ``bsz != 1``
+  with ``cu_seqlens``, or ``"v1"``) fall back to ``forward_native``."""
 
 import math
 from typing import Any, cast
@@ -57,20 +57,25 @@ _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 # image and four packed 4K images.
 _MIN_V2_AUTO_HEADS = 8
 
-# Native IO runs one kernel pass per cu_seqlens slot, so dense v1 beats v2 on
-# small window streams (<= 4096 tokens, e.g. Qwen2.5-VL 64-token windows) while
-# v2 wins on larger budgets (16K+) and full-attention streams.
-_MAX_V1_WINDOW_TOKENS = 4096
-_MAX_WINDOW_TOKENS_PER_SLOT = 64
-_MIN_WINDOW_SLOTS = 4
+# Native IO runs one kernel pass per non-empty cu_seqlens segment, so dense v1
+# beats v2 on Qwen2.5-VL window streams <= 4096 tokens (1.2-1.6x). Keyed only
+# on static (q_len, cu_seqlens) shapes, this gate routes small MHA streams with
+# >= 4 slots and <= 64 tokens/slot to v1 (which also catches compiled full-attn
+# buckets padded to that slot density, e.g. default max_batch_size=64 at <= 4K).
+_MAX_V1_MANY_SLOT_TOKENS = 4096
+_MAX_MANY_SLOT_TOKENS_PER_SLOT = 64
+_MIN_MANY_SLOT_COUNT = 4
 
 
-def _is_small_window_stream(q_len: int, cu_seqlens: torch.Tensor | None) -> bool:
-    """Check whether static (q_len, cu_seqlens) shapes look like a window stream."""
-    if cu_seqlens is None or q_len > _MAX_V1_WINDOW_TOKENS:
+def _is_small_many_slot_stream(q_len: int, cu_seqlens: torch.Tensor | None) -> bool:
+    """Return whether static (q_len, cu_seqlens) shapes hit the many-slot v1 gate."""
+    if cu_seqlens is None or q_len > _MAX_V1_MANY_SLOT_TOKENS:
         return False
     slots = cu_seqlens.numel() - 1
-    return slots >= _MIN_WINDOW_SLOTS and q_len <= slots * _MAX_WINDOW_TOKENS_PER_SLOT
+    return (
+        slots >= _MIN_MANY_SLOT_COUNT
+        and q_len <= slots * _MAX_MANY_SLOT_TOKENS_PER_SLOT
+    )
 
 
 # `additional_config` key ("auto" | "v1" | "v2", default "auto"); read once in __init__.
@@ -247,7 +252,7 @@ class TpuMMEncoderAttention(MMEncoderAttention):
             return False
         return not (
             self.num_heads == self.num_kv_heads
-            and _is_small_window_stream(query.size(1), cu_seqlens)
+            and _is_small_many_slot_stream(query.size(1), cu_seqlens)
         )
 
     def forward_oot(

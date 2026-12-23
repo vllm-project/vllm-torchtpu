@@ -182,9 +182,9 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 
 `--additional-config '{"tpu_vision_attn_backend": "auto"}'` (default `"auto"`) selects the Pallas attention backend in `TpuMMEncoderAttention` and is read once at layer construction. Valid modes are `"auto"`, `"v1"`, and `"v2"` (case-insensitive; any other value raises at startup):
 
-- `"auto"` (default): routes to `flash_attention/v2` on TPU v7x for BF16 Q/K/V inputs with `0 < head_dim <= 256`, `num_heads % num_kv_heads == 0`, at least 8 query heads per rank, self-attention (`q_len == kv_len`), and `bsz == 1` when `cu_seqlens` is passed, except that MHA window streams with `q_len <= 4096` and static `cu_seqlens` slot count `slots >= 4` and `q_len <= slots * 64` stay on dense `flash_attention` (v1); otherwise falls back to dense `flash_attention` (v1, MHA only) or `forward_native` (GQA and cross-attention).
+- `"auto"` (default): routes to `flash_attention/v2` on TPU v7x for BF16 Q/K/V inputs with `0 < head_dim <= 256`, `num_heads % num_kv_heads == 0`, at least 8 query heads per rank, self-attention (`q_len == kv_len`), and `bsz == 1` when `cu_seqlens` is passed, except that MHA streams with `q_len <= 4096` and static `cu_seqlens` slot count `slots >= 4` and `q_len <= slots * 64` stay on dense `flash_attention` (v1) — this keeps small window streams on v1 and also catches compiled full-attention buckets whose padded `cu_seqlens` reaches that slot density; otherwise falls back to dense `flash_attention` (v1, MHA only) or `forward_native` (GQA and cross-attention).
 - `"v1"`: forces the legacy dense `flash_attention` path for MHA (GQA and cross-attention still use `forward_native`).
-- `"v2"`: forces `flash_attention/v2` regardless of head count or window-stream size and raises `ValueError` on non-v7x chips or unsupported inputs.
+- `"v2"`: forces `flash_attention/v2` regardless of head count or `cu_seqlens` slot density and raises `ValueError` on non-v7x chips or unsupported inputs.
 
 The `"v1"` fallback will be removed once `flash_attention/v2` has shipped a release with validated accuracy and latency across all supported TPU v7x vision encoders, including low-head-count TP ranks.
 

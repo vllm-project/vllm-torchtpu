@@ -267,32 +267,35 @@ def test_vision_attention_v2_supports_gqa_and_batched_no_cu_seqlens(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    "backend,v7x,heads,kv_heads,dtype,batched_cu,seq_len,cu_slots,expected",
+    "backend,v7x,heads,kv_heads,dtype,batched_cu,seq_len,cu_spec,expected",
     [
         ("auto", True, 2, 2, torch.bfloat16, False, 5, None, "v1"),
         ("auto", True, 4, 4, torch.bfloat16, False, 5, None, "v1"),
         ("auto", True, 8, 8, torch.bfloat16, False, 5, None, "v2"),
         ("auto", False, 16, 16, torch.bfloat16, False, 5, None, "v1"),
         ("auto", True, 16, 16, torch.float32, False, 5, None, "v1"),
-        ("auto", True, 16, 16, torch.bfloat16, True, 5, 2, "v1"),
+        ("auto", True, 16, 16, torch.bfloat16, True, 5, (2, 2), "v1"),
         ("auto", False, 16, 4, torch.bfloat16, False, 5, None, "native"),
         ("auto", True, 4, 2, torch.bfloat16, False, 5, None, "native"),
         ("v1", True, 16, 4, torch.bfloat16, False, 5, None, "native"),
         ("v1", True, 16, 16, torch.bfloat16, False, 5, None, "v1"),
         ("v2", True, 2, 2, torch.bfloat16, False, 5, None, "v2"),
         ("v2", True, 16, 16, torch.bfloat16, False, 5, None, "v2"),
-        # Window streams <= 4096 tokens stay on v1 in auto mode (8H and 16H,
-        # eager and padded compiled cu_seqlens); larger budgets, full-attention
-        # streams, forced v2, and GQA stay on v2.
-        ("auto", True, 8, 8, torch.bfloat16, False, 1024, 16, "v1"),
-        ("auto", True, 16, 16, torch.bfloat16, False, 1024, 16, "v1"),
-        ("auto", True, 8, 8, torch.bfloat16, False, 4096, 64, "v1"),
-        ("auto", True, 16, 16, torch.bfloat16, False, 4096, 258, "v1"),
-        ("auto", True, 8, 8, torch.bfloat16, False, 4160, 65, "v2"),
-        ("auto", True, 8, 8, torch.bfloat16, False, 4096, 2, "v2"),
-        ("auto", True, 16, 16, torch.bfloat16, False, 4096, 16, "v2"),
-        ("auto", True, 16, 4, torch.bfloat16, False, 1024, 16, "v2"),
-        ("v2", True, 16, 16, torch.bfloat16, False, 1024, 16, "v2"),
+        # Small many-slot MHA streams (q_len <= 4096, slots >= 4, q_len <= slots * 64)
+        # stay on v1 in auto mode: eager/padded window streams and compiled buckets
+        # padded to >= 64 slots at 4K. Streams with < 4 slots, > 4096 tokens, fewer
+        # slots (e.g. max_vision_items=8 or 16 at 4K), GQA, or forced v2 route to v2.
+        ("auto", True, 8, 8, torch.bfloat16, False, 1024, (16, 16), "v1"),
+        ("auto", True, 16, 16, torch.bfloat16, False, 1024, (16, 16), "v1"),
+        ("auto", True, 8, 8, torch.bfloat16, False, 4096, (64, 64), "v1"),
+        ("auto", True, 16, 16, torch.bfloat16, False, 4096, (64, 258), "v1"),
+        ("auto", True, 16, 16, torch.bfloat16, False, 4096, (1, 64), "v1"),
+        ("auto", True, 16, 16, torch.bfloat16, False, 128, (2, 2), "v2"),
+        ("auto", True, 8, 8, torch.bfloat16, False, 4160, (65, 65), "v2"),
+        ("auto", True, 8, 8, torch.bfloat16, False, 4096, (1, 8), "v2"),
+        ("auto", True, 16, 16, torch.bfloat16, False, 4096, (1, 16), "v2"),
+        ("auto", True, 16, 4, torch.bfloat16, False, 1024, (16, 16), "v2"),
+        ("v2", True, 16, 16, torch.bfloat16, False, 1024, (16, 16), "v2"),
     ],
 )
 def test_vision_attention_dispatch(
@@ -304,7 +307,7 @@ def test_vision_attention_dispatch(
     dtype,
     batched_cu,
     seq_len,
-    cu_slots,
+    cu_spec,
     expected,
 ):
     calls = []
@@ -328,15 +331,20 @@ def test_vision_attention_dispatch(
     )
     monkeypatch.setattr(attn, "forward_native", record("native"))
     batch = 2 if batched_cu else 1
-    if cu_slots is None:
+    if cu_spec is None:
         cu = None
     elif batched_cu:
         cu = torch.tensor([0, 2, seq_len], dtype=torch.int32)
     else:
-        step = max(seq_len // cu_slots, 1)
-        cu = torch.clamp(
-            torch.arange(cu_slots + 1, dtype=torch.int32) * step, max=seq_len
-        )
+        real_segs, total_slots = cu_spec
+        step = seq_len // real_segs
+        real = torch.arange(real_segs + 1, dtype=torch.int32) * step
+        real[-1] = seq_len
+        if total_slots > real_segs:
+            pad = torch.full((total_slots - real_segs,), seq_len, dtype=torch.int32)
+            cu = torch.cat([real, pad])
+        else:
+            cu = real
     q = torch.ones((batch, seq_len, heads * 64), dtype=dtype)
     kv = torch.ones((batch, seq_len, kv_heads * 64), dtype=dtype)
     out = attn.forward_oot(q, kv, kv, cu_seqlens=cu)
