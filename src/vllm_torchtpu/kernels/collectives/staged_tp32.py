@@ -237,35 +237,34 @@ def _all_gather_kernel(
     """`produce` writes this rank's block (into a [r, h] ref) from the
     kernel's operands and scratch while the entry barrier's signals fly; the
     stages then gather every rank's block into o_ref ([32, r, h]). With a
-    `Side`, its program runs beside them (see `Side`)."""
+    `Side`, its program runs beside them and writes the kernel's only output
+    from the gathered blocks, which stay in VMEM scratch in q order (see
+    `Side`)."""
     n_side_in = len(side.operands) if side is not None else 0
-    n_out = 2 if side is not None else 1
     operands, refs = refs[:n_operands], refs[n_operands:]
     side_in, refs = refs[:n_side_in], refs[n_side_in:]
-    outs, (send_sems, recv_sems), rest = (
-        refs[:n_out],
-        refs[n_out : n_out + 2],
-        refs[n_out + 2 :],
-    )
-    o_ref = outs[0]
+    o_ref, (send_sems, recv_sems), rest = refs[0], refs[1:3], refs[3:]
     if side is not None:
         n_side_scratch = len(side.scratch_shapes)
         side_scratch, rest = (
             rest[len(rest) - n_side_scratch :],
             rest[: len(rest) - n_side_scratch],
         )
-    stg, scratch = (rest[0], rest[1:]) if perm is not None else (o_ref, rest)
+        # The gathered blocks, in q order.
+        stg, scratch = rest[0], rest[1:]
+    else:
+        stg, scratch = (rest[0], rest[1:]) if perm is not None else (o_ref, rest)
     _, npeer = _stage_layout(stages)
     barrier = _signal_peers(row, npeer)
     side_prog = None
     if side is not None:
-        side_prog = side.program(*side_in, *side_scratch, outs[1])
+        side_prog = side.program(*side_in, *side_scratch, o_ref)
         next(side_prog)  # starts the side's DMAs
     produce(*operands, *scratch, stg.at[row[0]])
     if side_prog is not None:
         next(side_prog)  # the side's work before its first step
     pl.semaphore_wait(barrier, npeer)
-    w = o_ref.shape[2] // lanes
+    w = stg.shape[2] // lanes
 
     def lane_blocks(lane):
         return lambda lo, n: stg.at[pl.ds(lo, n), :, pl.ds(lane * w, w)]
@@ -276,10 +275,26 @@ def _all_gather_kernel(
         )
         for lane in range(lanes)
     ]
-    sends = _interleave(programs + ([side_prog] if side_prog is not None else []))
-    if perm is not None:
-        for m in range(NUM_DEVICES):
-            o_ref[m] = stg[perm[m]]
+    if side_prog is None:
+        sends = _interleave(programs)
+        if perm is not None:
+            for m in range(NUM_DEVICES):
+                o_ref[m] = stg[perm[m]]
+    else:
+
+        def side_steps():
+            while (step := next(side_prog)) is not GATHERED:
+                yield step
+
+        sends = _interleave([*programs, side_steps()])
+        # Every lane has received its last stage: hand the side the blocks.
+        qs = perm or tuple(range(NUM_DEVICES))
+        try:
+            side_prog.send(lambda m: stg.at[qs[m]])
+        except StopIteration:
+            pass
+        else:
+            raise RuntimeError("a Side program must return after GATHERED")
     for copy in sends:
         copy.wait_send()
 
@@ -343,18 +358,26 @@ def all_gather(
     )
 
 
+# What a `Side` program yields when it needs the gathered blocks.
+GATHERED = object()
+
+
 @dataclasses.dataclass(frozen=True)
 class Side:
-    """Work a `produce_and_all_gather` kernel runs beside its gather, for its
-    own second output: `operands` (laid out by `in_specs`) and VMEM/semaphore
-    `scratch_shapes` are its own; `out_shape` is its output's.
+    """Work a `produce_and_all_gather` kernel runs beside its gather, which
+    then writes the kernel's output from the gathered blocks: `operands` (laid
+    out by `in_specs`) and VMEM/semaphore `scratch_shapes` are its own;
+    `out_shape` is the kernel's output's.
 
     program(*operand_refs, *scratch_refs, out_ref) is a generator: the code
     before its first yield runs at kernel entry (start DMAs there), before the
     second right after `produce`, while the entry barrier's signals fly; each
-    later step runs between the gather lanes' exchanges (yield after each
-    step), and it writes out_ref before it returns. The gather's VMEM bytes
-    are checked by `all_gather_fits` with the side's as `extra_bytes`."""
+    later step runs between the gather lanes' exchanges (yield [] after each
+    step). It then yields GATHERED and is sent block(m), the [r, h] ref of
+    mesh index m's gathered block, once every block has arrived; it writes
+    out_ref and returns. The gather's VMEM bytes are checked by
+    `all_gather_fits` in q order (qs = range(32): no staging copy) with the
+    side's as `extra_bytes`."""
 
     operands: tuple
     in_specs: tuple
@@ -387,22 +410,21 @@ def produce_and_all_gather(
     barrier's signals are in flight. Saves the producer's own launch and its
     output's round trip. The block, with the VMEM bytes of
     `scratch_shapes` as `extra_bytes`, must pass `all_gather_fits`. With a
-    `side`, returns (the gathered blocks, the side's output), and the block,
-    with the producer's and the side's VMEM bytes, must pass it at
-    `SIDE_VMEM_LIMIT_BYTES`."""
+    `side`, returns the side's output (`Side`), and the block, with the
+    producer's and the side's VMEM bytes, must pass `all_gather_fits` in q
+    order at `SIDE_VMEM_LIMIT_BYTES`."""
     perm = None if tuple(qs) == tuple(range(NUM_DEVICES)) else tuple(int(q) for q in qs)
     block_shape = tuple(block_shape)
     if block_shape[1] % (lanes * 128):
         lanes = 1
     scratch = [_semaphores(stages, lanes), _semaphores(stages, lanes)]
-    if perm is not None:
+    if perm is not None or side is not None:
         scratch.append(pltpu.VMEM((NUM_DEVICES, *block_shape), dtype))
     out_shape = jax.ShapeDtypeStruct((NUM_DEVICES, *block_shape), dtype)
-    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    side_operands, side_specs, out_specs = (), (), vmem
+    side_operands, side_specs = (), ()
     if side is not None:
         side_operands, side_specs = tuple(side.operands), tuple(side.in_specs)
-        out_shape, out_specs = (out_shape, side.out_shape), (vmem, vmem)
+        out_shape = side.out_shape
         scratch_shapes = (*scratch_shapes, *side.scratch_shapes)
     return pl.pallas_call(
         functools.partial(
@@ -418,7 +440,7 @@ def produce_and_all_gather(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[*in_specs, *side_specs],
-            out_specs=out_specs,
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
             scratch_shapes=scratch + list(scratch_shapes),
         ),
         compiler_params=pltpu.CompilerParams(

@@ -642,7 +642,8 @@ def _output_reduce_all_gather(
     same kernel ([32, tokens, hidden]; row, qs: staged_tp32.all_gather's):
     the reduction runs while the gather's entry barrier is in flight, and
     its rows go straight to the gather's buffer. With `side` (the shared
-    expert, `_shared_expert_side`), returns (that, the side's output)."""
+    expert, `_shared_expert_side`), returns the side's output: the gathered
+    rows + the gated shared expert, [tokens, hidden]."""
     operands, in_specs, scratch = _output_reduce_operands(records, rows, cfg)
 
     def produce(records_hbm, rows_hbm, rows_vmem, acc_vmem, weights_smem, sems, out):
@@ -676,16 +677,39 @@ def _output_reduce_all_gather(
 _SHARED_INTERLEAVED_CHUNKS = len(staged_tp32.DEFAULT_STAGES)
 
 
+# Output rows (one bf16 sublane tile) and columns the combine adds at a time.
+_COMBINE_ROWS = 16
+_COMBINE_COLS = 2048
+
+
+def shared_expert_combines(num_tokens: int, ep_size: int) -> bool:
+    """Whether `_shared_expert_side`'s combine takes `num_tokens` replicated
+    tokens over `ep_size` ranks: each rank's rows divide an output row tile,
+    so a tile is whole ranks' blocks. Plain // and %: asked under
+    torch.compile."""
+    per_rank = num_tokens // ep_size
+    return per_rank > 0 and _COMBINE_ROWS % per_rank == 0
+
+
 def _shared_expert_side(x: jax.Array, shared: tuple, slots: int) -> staged_tp32.Side:
     """The shared expert (`shared_expert_stream`) as a staged gather's `Side`:
     shared = (gate [T, 1], w13, w13_scale, w2) as `shared_expert_stream.
-    shared_expert` takes them; its output is the gated expert [T, hidden]."""
+    shared_expert` takes them. The kernel's output is the gathered routed rows
+    + the gated expert [T, hidden], as upstream's shared + routed add rounds
+    them."""
     gate, w13, w13_scale, w2 = shared
     spec = shared_expert_stream.spec_for(x, w2, slots=slots)
     operands, in_specs = zip(
         *shared_expert_stream.operands(x, gate, w13, w13_scale, w2)
     )
     interleaved = min(_SHARED_INTERLEAVED_CHUNKS, spec.chunks)
+    num_tokens, hidden = x.shape
+    if not shared_expert_combines(num_tokens, staged_tp32.NUM_DEVICES):
+        raise ValueError(
+            f"routing_moe: no shared-expert combine for {num_tokens} tokens"
+        )
+    per_rank = num_tokens // staged_tp32.NUM_DEVICES
+    ranks = _COMBINE_ROWS // per_rank  # mesh indices per output row tile
 
     def program(x_ref, w13_hbm, scale_hbm, w2_hbm, gate_ref, *rest):
         *scratch, out_ref = rest
@@ -700,7 +724,15 @@ def _shared_expert_side(x: jax.Array, shared: tuple, slots: int) -> staged_tp32.
             prog.steps(j, j + 1)
             yield []
         prog.steps(interleaved, spec.chunks)
-        out_ref[...] = prog.output(gate_ref[...])
+        block = yield staged_tp32.GATHERED
+        for t in range(num_tokens // _COMBINE_ROWS):
+            rows = slice(t * _COMBINE_ROWS, (t + 1) * _COMBINE_ROWS)
+            for c in range(0, hidden, _COMBINE_COLS):
+                cols = slice(c, c + _COMBINE_COLS)
+                routed = jnp.concatenate(
+                    [block(t * ranks + i)[:, cols] for i in range(ranks)], axis=0
+                )
+                out_ref[rows, cols] = prog.output(gate_ref[rows], rows, cols) + routed
 
     return staged_tp32.Side(
         operands=tuple(operands),
@@ -736,7 +768,7 @@ def shared_expert_fits(
     return staged_tp32.all_gather_fits(
         (num_tokens // ep, hidden),
         jnp.bfloat16,
-        (),
+        range(staged_tp32.NUM_DEVICES),  # beside a side: q order, no staging copy
         reduce_bound + side,
         staged_tp32.SIDE_VMEM_LIMIT_BYTES,
     )
@@ -756,7 +788,7 @@ def _routed_and_shared(
         if staged_tp32.all_gather_fits(
             shape,
             x.dtype,
-            qs,
+            range(staged_tp32.NUM_DEVICES),  # beside a side: q order, no staging copy
             reduce_bytes + _shared_expert_bytes(x, shared, slots),
             staged_tp32.SIDE_VMEM_LIMIT_BYTES,
         ):
@@ -767,10 +799,9 @@ def _routed_and_shared(
             "beside the staged gather"
         )
     row = jnp.asarray(table)[ep_shard_idx[0]]
-    routed, gated = _output_reduce_all_gather(
+    return _output_reduce_all_gather(
         records, rows, reduce_cfg, row, qs, side=_shared_expert_side(x, shared, slots)
     )
-    return routed.reshape(-1, routed.shape[2]) + gated
 
 
 @dataclasses.dataclass(frozen=True)

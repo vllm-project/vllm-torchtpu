@@ -361,17 +361,19 @@ def _check_produce_in_process() -> None:
 
 
 def _check_side_in_process() -> None:
-    """A `Side` whose program DMAs its own operand, runs two steps between the
-    gather's lanes and writes its own output leaves the gathered blocks as
-    `produce` made them, on every rank, in mesh order and through the staging
-    copy; a fault that skips a step is caught."""
+    """A `Side` whose program DMAs its own operand, runs steps between the
+    gather's lanes, then writes the output from the gathered blocks (mesh
+    index m's block, here added to its own rows) gets every rank's block as
+    `produce` made it, on every rank, for an ascending and a scrambled slice;
+    a fault that skips a step is caught."""
     import jax
     import jax.numpy as jnp
-    import ml_dtypes
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import Mesh
     from jax.sharding import PartitionSpec as P
+
+    rows = 2
 
     def double(x_ref, block):
         block[...] = x_ref[...] * 2
@@ -386,7 +388,10 @@ def _check_side_in_process() -> None:
             for k in range(steps):
                 buf[...] = buf[...] * 3 + k
                 yield []
-            out[...] = buf[...]
+            block = yield staged_tp32.GATHERED
+            for m in range(32):
+                r = slice(m * rows, (m + 1) * rows)
+                out[r, :] = buf[r, :] + block(m)[...].astype(jnp.float32)
 
         return staged_tp32.Side(
             operands=(y,),
@@ -401,17 +406,16 @@ def _check_side_in_process() -> None:
 
     rng = np.random.default_rng(9)
     mesh = Mesh(np.array(jax.devices()), ("x",))
-    x = jnp.asarray(rng.standard_normal((64, 512)), dtype=jnp.bfloat16)
+    x = jnp.asarray(rng.standard_normal((32 * rows, 512)), dtype=jnp.bfloat16)
     # Small integers: every step's arithmetic is exact.
-    y = jnp.asarray(rng.integers(-100, 100, (32 * 8, 256)), dtype=jnp.float32)
-    want_y = np.asarray(y) * 9 + 1
+    y = jnp.asarray(rng.integers(-100, 100, (32 * 32 * rows, 512)), jnp.float32)
     for order in _orders().values():
         devices = _slice_devices(order)
         table, qs = staged_tp32.layout(staged_tp32.device_coords(devices))
         for steps, caught in ((2, False), (1, True)):
 
             def local(t, idx, v, w, qs=qs, steps=steps):
-                out, side_out = staged_tp32.produce_and_all_gather(
+                return staged_tp32.produce_and_all_gather(
                     double,
                     (v,),
                     [pl.BlockSpec(memory_space=pltpu.VMEM)],
@@ -421,27 +425,22 @@ def _check_side_in_process() -> None:
                     qs,
                     side=side(w, steps),
                 )
-                return out.reshape(-1, v.shape[1]), side_out
 
             f = jax.jit(
                 jax.shard_map(
                     local,
                     mesh=mesh,
                     in_specs=(P(), P("x"), P("x"), P("x")),
-                    out_specs=(P("x"), P("x")),
+                    out_specs=P("x"),
                     check_vma=False,
                 )
             )
             with pltpu.force_tpu_interpret_mode():
-                out, side_out = f(
-                    jnp.asarray(table), jnp.arange(32, dtype=jnp.int32), x, y
-                )
-            out = np.asarray(out).reshape(32, 64, -1)
-            for m in range(32):
-                np.testing.assert_array_equal(
-                    out[m].view(ml_dtypes.bfloat16), np.asarray(x * 2), err_msg=f"{m}"
-                )
-            assert np.array_equal(np.asarray(side_out), want_y) != caught, steps
+                out = f(jnp.asarray(table), jnp.arange(32, dtype=jnp.int32), x, y)
+            want = np.asarray(y).reshape(32, 32 * rows, -1) * 9 + 1
+            want = want + np.asarray(x * 2, np.float32)[None]
+            same = np.array_equal(np.asarray(out).reshape(want.shape), want)
+            assert same != caught, (steps, order)
     print("STAGED_OK")
 
 

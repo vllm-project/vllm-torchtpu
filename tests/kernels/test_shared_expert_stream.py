@@ -21,6 +21,11 @@ keeps excess precision across bf16 roundings, so there the check is a
 relative error, which still catches a dropped chunk.
 """
 
+import os
+import subprocess
+import sys
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -28,6 +33,8 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import shared_expert_stream as se
+
+_DEVICE_COUNT_FLAG = "--xla_force_host_platform_device_count"
 
 QB = se.QUANT_BLOCK
 
@@ -126,3 +133,115 @@ def test_matches_served_path(rows):
     want = jax.jit(_tail)(gu, gate, w2)
     got = jax.jit(se.shared_expert)(x, gate, w13, w13_scale, w2)
     assert _max_ulps(got, want) <= 2.0
+
+
+def test_combine_admits_whole_rank_blocks():
+    from vllm_torchtpu.kernels import routing_moe_replicated as rmr
+
+    assert [t for t in range(32, 257, 32) if rmr.shared_expert_combines(t, 32)] == [
+        32,
+        64,
+        128,
+        256,
+    ]
+
+
+def test_side_combine_interpret():
+    """The routing MoE op's shared-expert Side beside the staged gather (32 CPU
+    devices, interpret mode): every rank's output is the gathered routed rows,
+    in mesh order, + the gated expert."""
+    flags = [
+        f
+        for f in os.environ.get("XLA_FLAGS", "").split()
+        if not f.startswith(_DEVICE_COUNT_FLAG)
+    ]
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS=" ".join([*flags, f"{_DEVICE_COUNT_FLAG}=32"]),
+    )
+    out = subprocess.run(
+        [sys.executable or "python3", __file__, "side"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
+    assert "SIDE_OK" in out.stdout, out.stdout[-2000:]
+
+
+def _check_side_in_process() -> None:
+    from jax.experimental import pallas as pl
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.kernels import routing_moe_replicated as rmr
+    from vllm_torchtpu.kernels.collectives import staged_tp32
+
+    rows, hidden, inter = 64, 2048, 512
+    x, gate, w13, w13_scale, w2 = _inputs(rows, hidden, inter, seed=5)
+    shared = _tail(_gate_up_jnp(x, w13, w13_scale), gate, w2)
+    routed = jnp.asarray(
+        np.random.default_rng(6).standard_normal((rows, hidden)) * 0.05, jnp.bfloat16
+    )
+    want = np.asarray((shared + routed).astype(jnp.float32))
+    mesh = Mesh(np.array(jax.devices()), ("x",))
+    order = [int(i) for i in np.random.default_rng(7).permutation(32)]
+    devices = []
+    for p in order:  # a scrambled 2x2x4 slice: q order is not mesh order
+        chip = p // 2
+        coords = (chip % 2, (chip // 2) % 2, chip // 4)
+        devices.append(SimpleNamespace(coords=coords, core_on_chip=p % 2))
+    table, qs = staged_tp32.layout(staged_tp32.device_coords(devices))
+
+    def copy_in(r_ref, block):
+        block[...] = r_ref[...]
+
+    def local(t, i, r, x, gate, w13, w13_scale, w2):
+        side = rmr._shared_expert_side(x, (gate, w13, w13_scale, w2), slots=2)
+        return staged_tp32.produce_and_all_gather(
+            copy_in,
+            (r,),
+            [pl.BlockSpec(memory_space=pltpu.VMEM)],
+            r.shape,
+            r.dtype,
+            t[i[0]],
+            qs,
+            side=side,
+        )
+
+    f = jax.jit(
+        jax.shard_map(
+            local,
+            mesh=mesh,
+            in_specs=(P(), P("x"), P("x"), P(), P(), P(), P(), P()),
+            out_specs=P("x"),
+            check_vma=False,
+        )
+    )
+    with pltpu.force_tpu_interpret_mode():
+        out = f(
+            jnp.asarray(table),
+            jnp.arange(32, dtype=jnp.int32),
+            routed,
+            x,
+            gate,
+            w13,
+            w13_scale,
+            w2,
+        )
+    out = np.asarray(out.astype(jnp.float32)).reshape(32, rows, hidden)
+    for m in range(32):
+        err = np.linalg.norm(out[m] - want) / np.linalg.norm(want)
+        assert err < 5e-3, (m, err)
+    # Fault: the routed rows in q order (what the gather holds) are caught.
+    q_order = np.asarray(routed, np.float32).reshape(32, 2, hidden)[np.argsort(qs)]
+    bad = np.asarray(shared.astype(jnp.float32)) + q_order.reshape(rows, hidden)
+    assert np.linalg.norm(bad - want) / np.linalg.norm(want) > 5e-2
+    print("SIDE_OK")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["side"]:
+        _check_side_in_process()

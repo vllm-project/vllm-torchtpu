@@ -1268,8 +1268,9 @@ def shared_expert_in_op(layer, hidden_states: torch.Tensor) -> bool:
     """Whether this replicated-token bucket runs the layer's shared expert in
     its routing MoE op: the op is armed for the layer (`arm_shared_expert`),
     routes now (`routes_in_op`), and the bucket's kernel routes and
-    all-gathers on staged_tp32 (`_moe_fn`) with the expert beside it. Plain
-    integer arithmetic: asked under torch.compile."""
+    all-gathers on staged_tp32 (`_moe_fn`) with the expert beside it and its
+    combine takes the bucket. Plain integer arithmetic: asked under
+    torch.compile."""
     max_tokens = getattr(layer, ROUTING_MOE_SHARED_MAX_TOKENS_ATTR, 0)
     if not max_tokens or not routes_in_op(layer):
         return False
@@ -1277,12 +1278,16 @@ def shared_expert_in_op(layer, hidden_states: torch.Tensor) -> bool:
     num_tokens = hidden_states.shape[0]
     # The runner's gate gives bf16 logits (the MoE runner's arming checks
     # it), which routed_supported takes (arm_shared_expert).
-    return num_tokens <= max_tokens and routing_moe_replicated.supported(
-        num_tokens,
-        layer.moe_config.experts_per_token,
-        layer.global_num_experts,
-        ep,
-        split,
+    return (
+        num_tokens <= max_tokens
+        and routing_moe_replicated.shared_expert_combines(num_tokens, ep)
+        and routing_moe_replicated.supported(
+            num_tokens,
+            layer.moe_config.experts_per_token,
+            layer.global_num_experts,
+            ep,
+            split,
+        )
     )
 
 

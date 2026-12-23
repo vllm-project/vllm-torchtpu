@@ -242,10 +242,11 @@ class Program:
         elif hi > lo:
             jax.lax.fori_loop(lo, hi, lambda j, c: (self._step(j), c)[1], 0)
 
-    def output(self, gate):
-        """bf16(gate [rows, 1] * the expert), as upstream's gated shared
-        expert rounds it."""
-        shared = self.acc[...].astype(jnp.bfloat16)
+    def output(self, gate, rows=None, cols=None):
+        """bf16(gate [rows, 1] * the expert) at those rows and columns (slices;
+        None: all), as upstream's gated shared expert rounds it."""
+        rows, cols = rows or slice(None), cols or slice(None)
+        shared = self.acc[rows, cols].astype(jnp.bfloat16)
         return (gate * shared).astype(jnp.bfloat16)
 
 
