@@ -38,6 +38,7 @@ from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
+from vllm_torchtpu.platforms.pcp_validation import pcp_max_local_tokens
 from vllm_torchtpu.runner.pcp.sharding_plan import (
     PcpShardingPlan,
     assert_host_token_buffer_capacity,
@@ -266,17 +267,6 @@ def pcp_rank_token_counts(
         )
         for rank in range(pcp_size)
     ]
-
-
-def pcp_max_local_tokens(
-    max_num_batched_tokens: int, max_num_seqs: int, pcp_size: int
-) -> int:
-    """Upper bound on `pcp_rank_token_counts` for any schedulable step.
-
-    A rank holds 1/pcp of the prefill tokens, plus up to 2 per prefill from
-    rounding its two chunks up, plus every (replicated) decode.
-    """
-    return cdiv(int(max_num_batched_tokens), int(pcp_size)) + 3 * int(max_num_seqs)
 
 
 @dataclass

@@ -515,3 +515,43 @@ def test_build_image_rejects_a_label_that_is_not_key_value(nightly, args, shown)
     assert completed.returncode == 1
     assert f"--label expects KEY=VALUE, got: {shown}" in completed.stderr
     assert calls == []
+
+
+def test_build_image_passes_cache_and_push_flags_to_docker_build(nightly):
+    completed, calls = nightly.run(
+        _BUILD_IMAGE_SCRIPT,
+        "-t",
+        "img:tag",
+        "--cache-from",
+        "type=registry,ref=img:cache-a",
+        "--cache-from",
+        "type=registry,ref=img:cache-b",
+        "--cache-to",
+        "type=registry,ref=img:cache-a,mode=max",
+        "--cache-to",
+        "type=local,dest=/tmp/cache",
+        "--push",
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    (build,) = _builds(calls)
+    cache_from = [build[i + 1] for i, a in enumerate(build) if a == "--cache-from"]
+    cache_to = [build[i + 1] for i, a in enumerate(build) if a == "--cache-to"]
+    assert cache_from == [
+        "type=registry,ref=img:cache-a",
+        "type=registry,ref=img:cache-b",
+    ]
+    assert cache_to == [
+        "type=registry,ref=img:cache-a,mode=max",
+        "type=local,dest=/tmp/cache",
+    ]
+    assert "--push" in build
+
+
+@pytest.mark.parametrize("flag", ["--cache-from", "--cache-to"])
+def test_build_image_rejects_empty_cache_spec(nightly, flag):
+    completed, calls = nightly.run(_BUILD_IMAGE_SCRIPT, "-t", "img:tag", flag)
+
+    assert completed.returncode == 1
+    assert f"{flag} expects a cache spec" in completed.stderr
+    assert calls == []

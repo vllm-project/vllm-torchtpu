@@ -27,12 +27,14 @@ from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
-from vllm_torchtpu import envs, profiler_trace
+from vllm_torchtpu import envs, profiler_trace, tpu_info
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    PAW_CONNECTOR_WARMTH_KEY,
 )
 from vllm_torchtpu.distributed import tpu_multiport_dp
+from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 from vllm_torchtpu.weight_sync.raiden_worker_sync import (
@@ -75,10 +77,11 @@ VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
 
 # Keys that steer profiling, caching, scheduling, telemetry, host CPU pinning,
-# standalone sampling subgraphs, startup host-side loading, or RL weight-sync
-# runtime options and do not directly change the compiled backbone graph (any
-# downstream KV block-count shift is hashed through cache_config.num_gpu_blocks),
-# so `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
+# host chip-count override, standalone sampling subgraphs, startup host-side
+# loading, Ray rendezvous endpoints, or RL weight-sync runtime options and do
+# not directly change the compiled backbone graph (any downstream KV
+# block-count shift is hashed through cache_config.num_gpu_blocks), so
+# `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
 # The single-host multi-port DP section only sets the launch topology, under
 # which each engine compiles the same programs as under internal-LB DP.
@@ -95,12 +98,15 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         TPU_ARTIFACT_STORE_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
+        PAW_CONNECTOR_WARMTH_KEY,
         cpu_pinning.KEY,
+        tpu_info.TPU_NUM_CHIPS_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
         tpu_multiport_dp.SECTION,
+        ray_rendezvous.SECTION,
     }
 )
 

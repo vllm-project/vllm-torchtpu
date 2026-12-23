@@ -21,7 +21,11 @@ from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
 
 
 def test_local_suffix_update():
-    mask = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+    retained: list[torch.Tensor] = []
+    mask = TokenPaddingState(
+        local_padding_mask=torch.zeros(8, dtype=torch.bool),
+        retain_host=retained.append,
+    )
     mask.update(3, 6)
     assert mask.get_local_padding_mask(6).tolist() == [
         False,
@@ -31,8 +35,14 @@ def test_local_suffix_update():
         True,
         True,
     ]
-    mask.update(2, 2)
+    assert retained[-1][:6].tolist() == [False, False, False, True, True, True]
+    token_padding.set_padding_state(mask)
+    try:
+        token_padding.mark_padding(2, 2)
+    finally:
+        token_padding.set_padding_state(None)
     assert mask.get_local_padding_mask(8).sum().item() == 0
+    assert len(retained) == 2 and retained[-1].sum().item() == 0
 
 
 def test_dummy_batch_is_all_padding():
@@ -568,4 +578,48 @@ def test_padding_of_rows_under_torch_compile_fullgraph():
         assert token_padding._padding_state is state
     finally:
         torch._dynamo.reset()
+        token_padding.set_padding_state(None)
+
+
+def test_get_padding_mask_for_tokens_dp_sp_gathered_matches_dp_major_ep_order(
+    monkeypatch,
+):
+    """At DP > 1 with SP=1 and is_local_tensor=False, get_padding_mask_for_tokens
+    gathers each DP rank's full step mask across DP, matching DP-major EP gather."""
+    # DP=2, TP=2, 2 tokens per TP rank -> 4 tokens per DP step -> 8 gathered rows.
+    # DP0 valid=1 -> [F, T, T, T]; DP1 valid=2 -> [F, F, T, T].
+    # Use sequence_parallel_rank=1 so an un-gathered _local_padding_mask call
+    # returns rank 1's shard ([F, F, F, F]) instead of DP0's step mask.
+    dp0_state = token_padding.TokenPaddingState.create(
+        8, "cpu", sequence_parallel_rank=1, sequence_parallel_size=2
+    )
+    dp0_state.update(1, 4)
+    token_padding.set_padding_state(dp0_state)
+
+    class _FakeDpGroup:
+        world_size = 2
+
+        @staticmethod
+        def all_gather(t, dim=0):
+            assert t.dtype == torch.int8
+            dp1_step = torch.tensor([0, 0, 1, 1], dtype=t.dtype)
+            return torch.cat([t, dp1_step], dim=dim)
+
+    class _FakePcpGroup:
+        world_size = 1
+
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeDpGroup()
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.pcp.get_pcp_group", lambda: _FakePcpGroup()
+    )
+    try:
+        mask = token_padding.get_padding_mask_for_tokens(
+            8, is_local_tensor=False, is_sequence_parallel=True
+        )
+        assert mask is not None
+        assert mask.dtype == torch.bool
+        assert mask.tolist() == [False, True, True, True, False, False, True, True]
+    finally:
         token_padding.set_padding_state(None)

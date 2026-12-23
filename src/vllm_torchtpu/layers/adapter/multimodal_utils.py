@@ -13,9 +13,33 @@
 # limitations under the License.
 """Static-shape placement of multimodal embeddings into token embeddings."""
 
+import contextlib
+import contextvars
+from collections.abc import Iterator
+
 import torch
 from vllm.model_executor.models.utils import _flatten_embeddings
 from vllm.multimodal.inputs import NestedTensors
+
+_valid_rows: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "valid_multimodal_rows", default=None
+)
+
+
+@contextlib.contextmanager
+def padded_embeddings(valid_rows: int | None) -> Iterator[None]:
+    """Merges in this block read only the first `valid_rows` multimodal rows;
+    the rest pad them to a token bucket (`EncoderEmbeds.gather`). None: every
+    row is an embedding.
+
+    The model's `embed_input_ids` takes vLLM's signature, which carries no row
+    count, and may merge several times (Qwen3-VL's deepstack).
+    """
+    token = _valid_rows.set(valid_rows)
+    try:
+        yield
+    finally:
+        _valid_rows.reset(token)
 
 
 def merge_multimodal_embeddings(
@@ -37,7 +61,8 @@ def merge_multimodal_embeddings(
     - Returns `inputs_embeds` when there is nothing to merge and a new tensor
       otherwise; vLLM's version writes into `inputs_embeds`.
     - Raises `ValueError` if the mask is missing, if the shapes do not match, or
-      if the number of embeddings differs from the number of placeholders.
+      if the number of embeddings (the valid rows inside `padded_embeddings`)
+      differs from the number of placeholders.
     - Call it eagerly: the host reads cannot be traced into a compiled graph.
     """
     if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
@@ -56,7 +81,8 @@ def merge_multimodal_embeddings(
             f"{mask_cpu.numel()} mask entries"
         )
     expected = int(mask_cpu.sum().item())
-    actual = mm_embeds.shape[0]
+    valid_rows = _valid_rows.get()
+    actual = mm_embeds.shape[0] if valid_rows is None else valid_rows
     if actual != expected:
         raise ValueError(
             f"Attempted to assign {actual} multimodal tokens to {expected} placeholders"

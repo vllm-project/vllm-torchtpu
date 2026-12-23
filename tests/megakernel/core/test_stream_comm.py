@@ -190,21 +190,24 @@ def test_tworing_stream_and_lazy_segment_in_pallas(lazy: bool):
 
 
 def _run_wrapping_hybrid_switch_slot(
-    *, lazy: bool, rel_fetch: bool
+    *, lazy: bool, rel_fetch: bool, L: int = 4
 ) -> tuple[jax.Array, jax.Array]:
-    # bank=64 KiB, nbd=2, L=4, att_every=2:
+    # bank=64 KiB, nbd=2, att_every=2:
     # Branch 0 (_AltTileModule: 2 tiles) + Branch 1 (_TwoTileModule: 3 tiles).
-    # T_TOTAL = 10 tiles across NBD = 2 banks (each bank reused 4x >= 3x).
+    # L=4 -> T_TOTAL = 10; L=5 (partial last cycle) -> T_TOTAL = 12.
     tiles = dataclasses.replace(TINY_TILES, bank=64 << 10, nbd=2, rel_fetch=rel_fetch)
     ex = ExecSpec(B=4, T=1, R=1, ctx=128, tiles=tiles, interpret=True)
-    g = FakeGeometry(L=4, att_every=2, H=256)
+    g = FakeGeometry(L=L, att_every=2, H=256)
     sw = SwitchSlot(
         "mixer", branches=(_AltTileModule(), _TwoTileModule()), branch_counts=(1, 1)
     )
     ms = ModelSpec("hybrid_tworing", config=g, layer_type=LayerType("lt", slots=(sw,)))
     cp, scratch = vmem.build_scratch(ms, ex)
     sp = cp.stream
-    assert sp.NBD == 2 and sp.T_TOTAL == 10
+    n_b0 = (L + 1) // 2
+    n_b1 = L // 2
+    expected_total = n_b0 * 2 + n_b1 * 3
+    assert sp.NBD == 2 and expected_total == sp.T_TOTAL
     s_names = list(scratch.keys())
 
     def pallas_body(x_ref, w_alt_ref, w1_ref, w2_ref, out_ref, *scr_refs):
@@ -240,9 +243,9 @@ def _run_wrapping_hybrid_switch_slot(
     wsh = planner.weight_shapes(ms, ex, cp.plan)
     k0, k1, k2, k3 = jax.random.split(jax.random.PRNGKey(7), 4)
     x = jax.random.normal(k0, (ex.MB, 256), dtype=BF16)
-    w_alt_full = jax.random.normal(k1, (2, 256, 256), dtype=BF16) * 0.1
-    w1_full = jax.random.normal(k2, (2, 256, 256), dtype=BF16) * 0.1
-    w2_full = jax.random.normal(k3, (2, 256, 128), dtype=BF16) * 0.1
+    w_alt_full = jax.random.normal(k1, (n_b0, 256, 256), dtype=BF16) * 0.1
+    w1_full = jax.random.normal(k2, (n_b1, 256, 256), dtype=BF16) * 0.1
+    w2_full = jax.random.normal(k3, (n_b1, 256, 128), dtype=BF16) * 0.1
 
     call = pl.pallas_call(
         pallas_body,
@@ -268,28 +271,33 @@ def _run_wrapping_hybrid_switch_slot(
     assert ipc.races is not None and not ipc.races.races_found
 
     ref = x.astype(F32)
-    for cyc in range(2):
-        y0 = (ref.astype(BF16).astype(F32) @ w_alt_full[cyc].astype(F32))[:, :128]
-        ref = ref.at[:, :128].set(
-            (ref[:, :128].astype(BF16).astype(F32) + y0).astype(BF16).astype(F32)
-        )
-        h1 = (
-            (ref.astype(BF16).astype(F32) @ w1_full[cyc].astype(F32))
-            .astype(BF16)
-            .astype(F32)
-        )
-        y1 = h1 @ w2_full[cyc].astype(F32)
-        ref = ref.at[:, :128].set(
-            (ref[:, :128].astype(BF16).astype(F32) + y1).astype(BF16).astype(F32)
-        )
+    for lyr in range(L):
+        if lyr % 2 == 0:
+            y0 = (ref.astype(BF16).astype(F32) @ w_alt_full[lyr // 2].astype(F32))[
+                :, :128
+            ]
+            ref = ref.at[:, :128].set(
+                (ref[:, :128].astype(BF16).astype(F32) + y0).astype(BF16).astype(F32)
+            )
+        else:
+            h1 = (
+                (ref.astype(BF16).astype(F32) @ w1_full[lyr // 2].astype(F32))
+                .astype(BF16)
+                .astype(F32)
+            )
+            y1 = h1 @ w2_full[lyr // 2].astype(F32)
+            ref = ref.at[:, :128].set(
+                (ref[:, :128].astype(BF16).astype(F32) + y1).astype(BF16).astype(F32)
+            )
     return out, ref
 
 
 @pytest.mark.parametrize("lazy", [False, True])
-def test_tworing_hybrid_switch_slot_in_pallas(lazy: bool):
-    """Verify wrapping `SwitchSlot` prefetch across `lazy` and `rel_fetch`."""
-    out_abs, ref = _run_wrapping_hybrid_switch_slot(lazy=lazy, rel_fetch=False)
-    out_rel, _ = _run_wrapping_hybrid_switch_slot(lazy=lazy, rel_fetch=True)
+@pytest.mark.parametrize("L", [4, 5], ids=["full_cycles", "partial_last_cycle"])
+def test_tworing_hybrid_switch_slot_in_pallas(lazy: bool, L: int):
+    """Verify wrapping `SwitchSlot` prefetch across `lazy`, `rel_fetch`, partial L."""
+    out_abs, ref = _run_wrapping_hybrid_switch_slot(lazy=lazy, rel_fetch=False, L=L)
+    out_rel, _ = _run_wrapping_hybrid_switch_slot(lazy=lazy, rel_fetch=True, L=L)
     assert jnp.allclose(out_abs, ref, atol=1e-2, rtol=1e-2)
     assert jnp.array_equal(out_rel, out_abs)
 
