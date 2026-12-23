@@ -18,10 +18,21 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import Literal, TypedDict, Unpack
+from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from .chips import SliceTopology
 
 from .chips import CHIPS, ChipSpec
-from .collectives import Algo, Collective, CollectiveConfig, Kind, make
+from .collectives import (
+    Algo,
+    Collective,
+    CollectiveConfig,
+    Kind,
+    make,
+)
 from .constants import (
     ACTIVATION_BYTES_BF16,
     BF16_BYTES,
@@ -47,6 +58,7 @@ from .constants import (
     VECTOR_SUB_BYTE_ELEMENTS_PER_WORD,
 )
 from .geometry import (
+    ExecutionMode,
     HostTableResidency,
     HostTableSpec,
     LayerCounts,
@@ -58,6 +70,7 @@ from .geometry import (
     host_table_hbm_fraction,
     host_table_resident_scale,
     layer_ffn_kinds,
+    slice_geometry_layers,
 )
 from .occupancy import (
     ExpertActivationModel,
@@ -607,7 +620,9 @@ class StepShape:
     prefill_tokens: int = 0
     prefix_hit_rate: float = 0.0
     shared_prefix_tokens: int = 0
+    execution: ExecutionMode = "full"
     host_table_residency: HostTableResidency = "auto"
+    prefill_draft: bool = False
     _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -624,7 +639,9 @@ class StepShape:
                     self.prefill_tokens,
                     self.prefix_hit_rate,
                     self.shared_prefix_tokens,
+                    self.execution,
                     self.host_table_residency,
+                    self.prefill_draft,
                 )
             ),
         )
@@ -4562,8 +4579,318 @@ class PassCostOptions(TypedDict, total=False):
     activation_model: ExpertActivationModel
     unpadded_linear: bool
     chip: ChipSpec | None
+    topology: SliceTopology | None
     include_embed: bool
     include_lm_head: bool
+
+
+_CED_HIT_TOL = 1e-12
+
+
+def _merge_opt_float(
+    val_a: float | None,
+    val_b: float | None,
+    fallback_a: float,
+    fallback_b: float,
+) -> float | None:
+    """Sum two optional lower-bound or envelope metrics when either is set."""
+    if val_a is None and val_b is None:
+        return None
+    return fallback_a + fallback_b
+
+
+def _merge_collective_counts(
+    entries_a: tuple[tuple[Collective, int], ...] | None,
+    entries_b: tuple[tuple[Collective, int], ...] | None,
+    raw_a: tuple[Collective, ...],
+    raw_b: tuple[Collective, ...],
+) -> tuple[tuple[Collective, int], ...] | None:
+    """Merge deduplicated (Collective, count) pairs in first-seen order."""
+    if entries_a is None and entries_b is None:
+        return None
+    counts: dict[Collective, int] = {}
+    seq_a = entries_a if entries_a is not None else tuple((c, 1) for c in raw_a)
+    seq_b = entries_b if entries_b is not None else tuple((c, 1) for c in raw_b)
+    for coll, cnt in (*seq_a, *seq_b):
+        counts[coll] = counts.get(coll, 0) + cnt
+    return tuple(counts.items())
+
+
+def _merge_two_module_costs(first: ModuleCost, second: ModuleCost) -> ModuleCost:
+    """Combine two same-named ModuleCost records across a split pass."""
+    strict_a = (
+        first.strict_collectives
+        if first.strict_collectives is not None
+        else first.unique_collectives
+    )
+    strict_b = (
+        second.strict_collectives
+        if second.strict_collectives is not None
+        else second.unique_collectives
+    )
+    strict_colls = (
+        None
+        if (first.strict_collectives is None and second.strict_collectives is None)
+        else _merge_collective_counts(
+            strict_a, strict_b, first.collectives, second.collectives
+        )
+    )
+    return ModuleCost(
+        name=first.name,
+        hbm_bytes=first.hbm_bytes + second.hbm_bytes,
+        fp8_flops=first.fp8_flops + second.fp8_flops,
+        bf16_flops=first.bf16_flops + second.bf16_flops,
+        collectives=first.collectives + second.collectives,
+        hbm_bytes_min=_merge_opt_float(
+            first.hbm_bytes_min,
+            second.hbm_bytes_min,
+            first.strict_hbm_bytes,
+            second.strict_hbm_bytes,
+        ),
+        unique_collectives=_merge_collective_counts(
+            first.unique_collectives,
+            second.unique_collectives,
+            first.collectives,
+            second.collectives,
+        ),
+        fp8_flops_min=_merge_opt_float(
+            first.fp8_flops_min,
+            second.fp8_flops_min,
+            first.strict_fp8_flops,
+            second.strict_fp8_flops,
+        ),
+        bf16_flops_min=_merge_opt_float(
+            first.bf16_flops_min,
+            second.bf16_flops_min,
+            first.strict_bf16_flops,
+            second.strict_bf16_flops,
+        ),
+        vector_flops=first.vector_flops + second.vector_flops,
+        strict_vector_flops=first.strict_vector_flops + second.strict_vector_flops,
+        hbm_bytes_envelope=_merge_opt_float(
+            first.hbm_bytes_envelope,
+            second.hbm_bytes_envelope,
+            first.envelope_hbm_bytes,
+            second.envelope_hbm_bytes,
+        ),
+        fp8_flops_envelope=_merge_opt_float(
+            first.fp8_flops_envelope,
+            second.fp8_flops_envelope,
+            first.envelope_fp8_flops,
+            second.envelope_fp8_flops,
+        ),
+        bf16_flops_envelope=_merge_opt_float(
+            first.bf16_flops_envelope,
+            second.bf16_flops_envelope,
+            first.envelope_bf16_flops,
+            second.envelope_bf16_flops,
+        ),
+        fp4_flops=first.fp4_flops + second.fp4_flops,
+        int8_flops=first.int8_flops + second.int8_flops,
+        int4_flops=first.int4_flops + second.int4_flops,
+        fp4_flops_min=_merge_opt_float(
+            first.fp4_flops_min,
+            second.fp4_flops_min,
+            first.strict_fp4_flops,
+            second.strict_fp4_flops,
+        ),
+        int8_flops_min=_merge_opt_float(
+            first.int8_flops_min,
+            second.int8_flops_min,
+            first.strict_int8_flops,
+            second.strict_int8_flops,
+        ),
+        int4_flops_min=_merge_opt_float(
+            first.int4_flops_min,
+            second.int4_flops_min,
+            first.strict_int4_flops,
+            second.strict_int4_flops,
+        ),
+        fp4_flops_envelope=_merge_opt_float(
+            first.fp4_flops_envelope,
+            second.fp4_flops_envelope,
+            first.envelope_fp4_flops,
+            second.envelope_fp4_flops,
+        ),
+        int8_flops_envelope=_merge_opt_float(
+            first.int8_flops_envelope,
+            second.int8_flops_envelope,
+            first.envelope_int8_flops,
+            second.envelope_int8_flops,
+        ),
+        int4_flops_envelope=_merge_opt_float(
+            first.int4_flops_envelope,
+            second.int4_flops_envelope,
+            first.envelope_int4_flops,
+            second.envelope_int4_flops,
+        ),
+        strict_collectives=strict_colls,
+        pcie_h2d_s=first.pcie_h2d_s + second.pcie_h2d_s,
+    )
+
+
+def _merge_module_costs(modules: Sequence[ModuleCost]) -> tuple[ModuleCost, ...]:
+    """Merge same-named ModuleCost records in order of first appearance."""
+    merged: dict[str, ModuleCost] = {}
+    for mod in modules:
+        existing = merged.get(mod.name)
+        merged[mod.name] = (
+            mod if existing is None else _merge_two_module_costs(existing, mod)
+        )
+    return tuple(merged.values())
+
+
+def _ced_replay_shape(
+    geometry: ModelGeometry,
+    shape: StepShape,
+    *,
+    unpadded_linear: bool = False,
+) -> StepShape:
+    """Cap prefill tokens and cached prefix to the CED sliding-window replay length."""
+    if shape.prefill_tokens <= 0:
+        return replace(shape, execution="full")
+    clamped_hit = min(1.0, max(0.0, shape.prefix_hit_rate))
+    cached = max(0, round(shape.prefill_tokens * clamped_hit))
+    raw_uncached_f = float(shape.prefill_tokens) * max(0.0, 1.0 - clamped_hit)
+    sw = max(0, geometry.sliding_window)
+    if clamped_hit >= 1.0 or raw_uncached_f <= 0.0:
+        return replace(
+            shape,
+            prefill_tokens=min(cached, sw),
+            prefix_hit_rate=1.0,
+            execution="full",
+        )
+    if cached <= sw and raw_uncached_f <= float(sw):
+        return replace(shape, execution="full")
+    eff_cached = min(cached, sw)
+    if unpadded_linear:
+        eff_uncached_f = min(raw_uncached_f, float(sw))
+        eff_total = max(1, eff_cached + max(1, math.ceil(eff_uncached_f)))
+        eff_hit = 1.0 - eff_uncached_f / float(eff_total)
+        if float(eff_total) * max(0.0, 1.0 - eff_hit) > eff_uncached_f:
+            eff_hit = math.nextafter(eff_hit, 1.0)
+        return replace(
+            shape,
+            prefill_tokens=eff_total,
+            prefix_hit_rate=eff_hit,
+            execution="full",
+        )
+    raw_uncached = max(0, math.ceil(raw_uncached_f))
+    uncached = max(1, raw_uncached)
+    eff_uncached = max(1, min(uncached, sw))
+    eff_total = eff_cached + eff_uncached
+    eff_hit = float(eff_cached) / float(eff_total)
+    # Prevent 1-ULP IEEE-754 underflow on `1.0 - eff_hit` from inflating `ceil(...)`
+    # by one row downstream in `pass_costs` when `cached` hits the window cap.
+    if float(eff_total) * max(0.0, 1.0 - eff_hit) > float(eff_uncached):
+        eff_hit = math.nextafter(eff_hit, 1.0)
+    return replace(
+        shape,
+        prefill_tokens=eff_total,
+        prefix_hit_rate=eff_hit,
+        execution="full",
+    )
+
+
+def _is_ced_active(
+    geometry: ModelGeometry,
+    shape: StepShape,
+    *,
+    unpadded_linear: bool = False,
+) -> bool:
+    """Return True when CED replay alters ``shape`` for ``geometry``."""
+    sparse = geometry.sparse_attn
+    if not (
+        shape.execution == "ced"
+        and sparse is not None
+        and shape.prefill_tokens > 0
+        and geometry.sliding_window > 0
+        and (sparse.ced_post_only or 0 < sparse.ced_boundary < geometry.num_layers)
+    ):
+        return False
+    replay = _ced_replay_shape(geometry, shape, unpadded_linear=unpadded_linear)
+    return (
+        replay.prefill_tokens != shape.prefill_tokens
+        or abs(replay.prefix_hit_rate - shape.prefix_hit_rate) > _CED_HIT_TOL
+    )
+
+
+def _stage_uses_ced_handoff(
+    stage_geom: ModelGeometry,
+    shape: StepShape,
+) -> bool:
+    """Return True when ``stage_geom`` exits with a CED replay handoff shape."""
+    sparse = stage_geom.sparse_attn
+    return bool(
+        shape.execution == "ced"
+        and sparse is not None
+        and shape.prefill_tokens > 0
+        and stage_geom.sliding_window > 0
+        and (
+            sparse.ced_post_only
+            or sparse.ced_handoff_at_end
+            or 0 < sparse.ced_boundary < stage_geom.num_layers
+        )
+    )
+
+
+def _stage_handoff_shape(
+    stage_geom: ModelGeometry,
+    shape: StepShape,
+    *,
+    unpadded_linear: bool = False,
+) -> StepShape:
+    """Return the post-stage step shape used to size inter-stage P2P transfers."""
+    if _stage_uses_ced_handoff(stage_geom, shape):
+        return _ced_replay_shape(stage_geom, shape, unpadded_linear=unpadded_linear)
+    return shape
+
+
+def _pp_handoff_mods(
+    geometry: ModelGeometry,
+    chip: ChipSpec,
+    parallel: Parallel,
+    shape: StepShape,
+    *,
+    unpadded_linear: bool = False,
+) -> list[ModuleCost]:
+    """Construct pipeline P2P handoff collective module directly from step shape."""
+    if parallel.pp <= 1:
+        return []
+    decode_rows = shape.batch * shape.rows_per_seq
+    raw_uncached = (
+        shape.prefill_tokens
+        * max(0.0, 1.0 - shape.prefix_hit_rate)
+        / max(1, parallel.pcp)
+    )
+    eff_prefill: int | float = (
+        (raw_uncached if unpadded_linear else max(1, math.ceil(raw_uncached)))
+        if shape.prefill_tokens > 0
+        else 0
+    )
+    rows = decode_rows + eff_prefill
+    eff_ranks = (
+        parallel.ranks_per_chip
+        if parallel.ranks_per_chip is not None
+        else chip.cores_per_chip
+    )
+    p2p = make(
+        "pp_p2p",
+        "p2p",
+        float(rows * geometry.hidden * geometry.hc_mult) * activation_wire_bytes("a16"),
+        parallel.pp,
+        CollectiveConfig(algo=parallel.ar_algo, ranks_per_chip=eff_ranks),
+    )
+    return [
+        ModuleCost(
+            name="pp_p2p",
+            hbm_bytes=0.0,
+            fp8_flops=0.0,
+            bf16_flops=0.0,
+            collectives=(p2p,),
+            unique_collectives=((p2p, 1),),
+        )
+    ]
 
 
 _COMPONENT_CACHE_MAXSIZE = 65536
@@ -4951,6 +5278,46 @@ def pass_costs(
     **options: Unpack[PassCostOptions],
 ) -> tuple[ModuleCost, ...]:
     """Compute per-module resource work for one decode, prefill, or mixed pass."""
+    sparse = geometry.sparse_attn
+    unpadded_linear = options.get("unpadded_linear", False)
+    if _is_ced_active(geometry, shape, unpadded_linear=unpadded_linear):
+        if parallel.pp > 1 and geometry.num_layers > 0:
+            msg = (
+                "pass_costs does not evaluate PP > 1 under active CED; "
+                "call step_floor or scale_pp_stage_floor instead."
+            )
+            raise ValueError(msg)
+        replay = _ced_replay_shape(geometry, shape, unpadded_linear=unpadded_linear)
+        if sparse is not None and sparse.ced_post_only:
+            return pass_costs(geometry, parallel, replay, dtypes, **options)
+        if sparse is not None and 0 < sparse.ced_boundary < geometry.num_layers:
+            pre_g = slice_geometry_layers(geometry, 0, sparse.ced_boundary)
+            post_g = slice_geometry_layers(
+                geometry, sparse.ced_boundary, geometry.num_layers
+            )
+            pre_opts: PassCostOptions = {**options, "include_lm_head": False}
+            post_opts: PassCostOptions = {**options, "include_embed": False}
+            pre_m = tuple(
+                m
+                for m in pass_costs(
+                    pre_g,
+                    parallel,
+                    replace(shape, execution="full"),
+                    dtypes,
+                    **pre_opts,
+                )
+                if m.name != "lm_head"
+            )
+            post_m = tuple(
+                m
+                for m in pass_costs(post_g, parallel, replay, dtypes, **post_opts)
+                if m.name != "embed"
+            )
+            return _merge_module_costs((*pre_m, *post_m))
+    elif shape.execution == "ced":
+        return pass_costs(
+            geometry, parallel, replace(shape, execution="full"), dtypes, **options
+        )
     mxu_m_tile = options.get("mxu_m_tile", 1)
     chip = options.get("chip")
     eff_chip = chip if chip is not None else CHIPS["tpu7x"]

@@ -46,6 +46,7 @@ from .constants import (
 
 __all__ = [
     "DraftSpec",
+    "ExecutionMode",
     "HOST_TABLE_RESIDENCY_MODES",
     "HostTableResidency",
     "HostTableSpec",
@@ -67,6 +68,7 @@ __all__ = [
     "supports",
 ]
 
+type ExecutionMode = Literal["full", "ced"]
 type HostTableResidency = Literal["auto", "hbm", "host", "first"]
 HOST_TABLE_RESIDENCY_MODES: tuple[HostTableResidency, ...] = get_args(
     HostTableResidency.__value__
