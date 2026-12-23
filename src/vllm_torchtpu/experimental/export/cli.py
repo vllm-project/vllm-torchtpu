@@ -703,7 +703,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             checkpoint.run_cpu_load_worker(parse_args(argv))
         else:
             checkpoint.export_checkpoint(
-                argv, launch.tensor_parallel_size, launch.output_dir
+                argv,
+                launch.tensor_parallel_size * launch.data_parallel_size,
+                launch.output_dir,
             )
         return 0
     args = parse_args(argv)
@@ -712,9 +714,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.export_worker:
         run_export_from_args(args)
         return 0
-    tp_size = args.tensor_parallel_size
+    world_size = args.tensor_parallel_size * args.data_parallel_size
     _launch_workers(
-        argv, tp_size, args.output_dir, save_checkpoint=args.export_mode == "all"
+        argv, world_size, args.output_dir, save_checkpoint=args.export_mode == "all"
     )
     return 0
 
@@ -725,5 +727,6 @@ def _launch_options(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--export-mode", choices=EXPORT_MODES, default="all")
     parser.add_argument("--output-dir")
     parser.add_argument("-tp", "--tensor-parallel-size", type=int, default=1)
+    parser.add_argument("-dp", "--data-parallel-size", type=int, default=1)
     parser.add_argument("--export-worker", action="store_true")
     return parser.parse_known_args(argv)[0]
