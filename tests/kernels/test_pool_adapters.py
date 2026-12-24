@@ -187,10 +187,10 @@ def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(mode, debug_chec
 
 
 @pytest.mark.parametrize("with_in_pool", [False, True])
-def test_copy_blocks_uses_hbm_vmem_scratch_and_skips_empty_launch(with_in_pool):
-    """Verify _copy_blocks_unchecked emits an HBM-spaced Pallas kernel with VMEM
-    scratch for non-empty inputs (both debug-check modes) and omits pallas_call
-    when na == 0."""
+def test_copy_blocks_gates_dmas_on_src_ne_dst_and_skips_empty_launch(with_in_pool):
+    """Verify _copy_blocks_unchecked gates both HBM DMAs behind @pl.when(s != d),
+    keeps pl.debug_check outside the conditional when in_pool is passed, and
+    omits pallas_call when na == 0."""
     pool = jax.ShapeDtypeStruct((NB, BS, KH, PACK, LANES), jnp.bfloat16)
     src = jnp.zeros((4,), dtype=jnp.int32)
     dst = jnp.zeros((4,), dtype=jnp.int32)
@@ -201,18 +201,26 @@ def test_copy_blocks_uses_hbm_vmem_scratch_and_skips_empty_launch(with_in_pool):
     )
     pallas_eqns = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
     assert len(pallas_eqns) == 1
-    gm = pallas_eqns[0].params["grid_mapping"]
-    assert gm.num_scratch_operands == 2
-    scratch_avals = [
-        v.aval for v in pallas_eqns[0].params["jaxpr"].invars[gm.slice_scratch_ops]
-    ]
-    assert scratch_avals[0].memory_space == pltpu.VMEM
-    assert scratch_avals[1].memory_space == pltpu.SEMAPHORE
-    assert str(scratch_avals[1].dtype) == "dma_sem"
-    # Whole-pool HBM operands map with full pool shape (unlike single-block BlockSpecs).
-    for bm in gm.block_mappings[-2:]:
-        assert bm.array_aval.shape == pool.shape
-        assert tuple(bs.block_size for bs in bm.block_shape) == pool.shape
+
+    kernel_eqns = pallas_eqns[0].params["jaxpr"].eqns
+    top_prims = [e.primitive.name for e in kernel_eqns]
+    assert "dma_start" not in top_prims
+    assert "dma_wait" not in top_prims
+
+    cond_eqns = [e for e in kernel_eqns if e.primitive.name == "cond"]
+    assert len(cond_eqns) == 1
+    branches = cond_eqns[0].params["branches"]
+    false_prims = [e.primitive.name for e in branches[0].jaxpr.eqns]
+    true_prims = [e.primitive.name for e in branches[1].jaxpr.eqns]
+    assert "dma_start" not in false_prims
+    assert "dma_wait" not in false_prims
+    assert true_prims == ["dma_start", "dma_wait", "dma_start", "dma_wait"]
+
+    if with_in_pool:
+        assert "check" in top_prims
+        assert "check" not in false_prims and "check" not in true_prims
+    else:
+        assert "check" not in top_prims
 
     empty = jnp.zeros((0,), dtype=jnp.int32)
     empty_in_pool = jnp.zeros((0,), dtype=jnp.bool_) if with_in_pool else None
@@ -220,6 +228,31 @@ def test_copy_blocks_uses_hbm_vmem_scratch_and_skips_empty_launch(with_in_pool):
         pool, empty, empty, in_pool=empty_in_pool
     )
     assert not any(e.primitive.name == "pallas_call" for e in empty_jaxpr.jaxpr.eqns)
+
+
+def test_copy_blocks_unchecked_interpret_skips_oob_noop_and_catches_oob_copy():
+    """Prove dynamically in CPU interpret mode that src == dst skips the HBM
+    DMAs (out-of-range [NB] -> [NB] is untouched and does not raise) while
+    src != dst executes the HBM DMA (out-of-range [NB] -> [0] raises)."""
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()),
+    ):
+        pool = _pool()
+        before = np.asarray(pool)
+        out = pool_adapters._copy_blocks_unchecked(
+            pool,
+            jnp.asarray([NB], dtype=jnp.int32),
+            jnp.asarray([NB], dtype=jnp.int32),
+        )
+        np.testing.assert_array_equal(np.asarray(out), before)
+
+        with pytest.raises((IndexError, jax.errors.JaxRuntimeError)):
+            pool_adapters._copy_blocks_unchecked(
+                pool,
+                jnp.asarray([NB], dtype=jnp.int32),
+                jnp.asarray([0], dtype=jnp.int32),
+            )
 
 
 def test_copy_blocks_debug_check_raises_on_the_host():

@@ -22,6 +22,7 @@ bytes.
 
 import base64
 import re
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import jax
@@ -249,3 +250,12 @@ def test_with_debug_checks_both_programs_copy_valid_pairs_on_tpu():
     the test fails. A pair outside the pool is not run here, because the halt
     would fail every later program in the session."""
     run_in_isolated_process(_copies_with_debug_checks_on_tpu)
+
+
+def test_copy_step_budget_bytes_uses_half_vmem_single_block():
+    with patch.object(
+        mamba_state_copy_op.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(vmem_capacity_bytes=32 << 20),
+    ):
+        assert mamba_state_copy_op._copy_step_budget_bytes() == 16 << 20

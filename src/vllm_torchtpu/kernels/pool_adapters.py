@@ -472,7 +472,8 @@ def copy_blocks(pool, src_indices, dst_indices):
     Seeds a request's new mamba state block from its previous one whenever
     the block-table-derived state block advances (chunked-prefill boundary,
     decode crossing, or prefix-cache resume). Pairs with src == dst are
-    skipped in the kernel without issuing HBM DMAs so padding pairs are free.
+    skipped in the kernel without issuing HBM DMAs so padding pairs skip both
+    HBM transfers.
 
     Valid indices are `[0, pool.shape[0])`. A pair whose src or dst is
     outside that range is replaced by the `(0, 0)` padding pair
