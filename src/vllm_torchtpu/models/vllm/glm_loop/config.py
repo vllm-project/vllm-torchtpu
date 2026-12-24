@@ -28,6 +28,8 @@ from vllm_torchtpu.models.vllm.glm_loop.layout import (
     GLM_LOOP_WINDOW_GRANULARITY,
     _expand_quantization_exclusions,
     expand_glm_loop_config,
+    resolve_glm_loop_layout,
+    resolve_glm_loop_pp_plan,
 )
 
 if TYPE_CHECKING:
@@ -330,9 +332,39 @@ class TPUGlmLoopConfig(VerifyAndUpdateConfig):
         GlmLoopKVCacheOptions.from_vllm_config(vllm_config)
 
         parallel_config = vllm_config.parallel_config
-        if parallel_config.pipeline_parallel_size != 1:
-            raise NotImplementedError(
-                "GLM-5.4 Day-0 Route A on TPU requires pipeline_parallel_size=1."
+        pp_size = parallel_config.pipeline_parallel_size
+        if pp_size != 1:
+            if pp_size < 4:
+                raise NotImplementedError(
+                    "GLM-5.4 looping pipeline parallelism on TPU requires "
+                    f"pipeline_parallel_size >= 4 (e.g. PP4), got {pp_size}."
+                )
+            if parallel_config.decode_context_parallel_size != 1:
+                raise NotImplementedError(
+                    "GLM-5.4 looping pipeline parallelism does not support "
+                    "decode_context_parallel_size > 1 yet."
+                )
+            if parallel_config.prefill_context_parallel_size != 1:
+                raise NotImplementedError(
+                    "GLM-5.4 looping pipeline parallelism does not support "
+                    "prefill_context_parallel_size > 1 yet."
+                )
+            if vllm_config.speculative_config is not None:
+                raise NotImplementedError(
+                    "GLM-5.4 looping pipeline parallelism does not support "
+                    "speculative decoding yet."
+                )
+            layout = resolve_glm_loop_layout(hf_config)
+            if layout.cycles != 2:
+                raise NotImplementedError(
+                    "GLM-5.4 looping pipeline parallelism currently supports "
+                    f"loop_cycles=2, got {layout.cycles}."
+                )
+            resolve_glm_loop_pp_plan(
+                layout,
+                pp_size=pp_size,
+                pp_rank=0,
+                index_topk_pattern=getattr(hf_config, "index_topk_pattern", None),
             )
         # Upstream vLLM's GPU ParallelConfig.use_sequence_parallel_moe property
         # transiently returns True for DP>1 + TP>1 + EP before TPU's

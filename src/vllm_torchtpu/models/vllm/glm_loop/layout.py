@@ -74,6 +74,216 @@ class GlmLoopLayout:
         return (slot - self.first_cycle_start) // self.loop_layers
 
 
+@dataclass(frozen=True)
+class GlmLoopPPHop:
+    """One directed hand-off edge in a looping pipeline schedule."""
+
+    channel_id: int
+    src_stage: int
+    src_pass: int
+    dst_stage: int
+    dst_pass: int
+    carries_topk: bool
+    carries_cycle_input: bool
+
+
+@dataclass(frozen=True)
+class GlmLoopPPPlan:
+    """Pipeline stage partitioning and looping route for GLM-5.4.
+
+    For ``pp_size == 1``, stage 0 owns all effective slots in a single pass.
+    For ``pp_size >= 4`` (e.g. PP4: ``PP0 -> PP1 -> PP2 -> PP1 -> PP2 -> PP3``):
+    - ``PP0`` owns prelude slots ``0 .. P-1`` (1 pass).
+    - ``PP1 .. PP_{pp_size-2}`` split the ``L`` physical loop layers evenly and
+      execute ``K`` passes (one per loop cycle), co-locating each physical
+      layer's Cycle 0 Full KV, Top-K indices, and Cycle 1..K-1 SWA KV on the
+      same stage.
+    - ``PP_{pp_size-1}`` owns coda slots ``P+K*L .. P+K*L+C-1`` (1 pass).
+    """
+
+    layout: GlmLoopLayout
+    pp_size: int
+    pp_rank: int
+    stage_passes: tuple[tuple[int, int], ...]
+    all_stage_passes: tuple[tuple[tuple[int, int], ...], ...]
+    hop_route: tuple[tuple[int, int], ...]
+    hops: tuple[GlmLoopPPHop, ...]
+
+    @property
+    def is_looping_pp(self) -> bool:
+        return self.pp_size > 1
+
+    @property
+    def is_first_stage(self) -> bool:
+        return self.pp_rank == 0
+
+    @property
+    def is_last_stage(self) -> bool:
+        return self.pp_rank == self.pp_size - 1
+
+    @property
+    def is_loop_stage(self) -> bool:
+        return self.pp_size > 1 and 0 < self.pp_rank < self.pp_size - 1
+
+    @property
+    def is_first_loop_stage(self) -> bool:
+        return self.pp_size > 1 and self.pp_rank == 1
+
+    @property
+    def is_last_loop_stage(self) -> bool:
+        return self.pp_size > 1 and self.pp_rank == self.pp_size - 2
+
+    @property
+    def num_passes(self) -> int:
+        return len(self.stage_passes)
+
+    @property
+    def owned_slots(self) -> tuple[int, ...]:
+        slots: list[int] = []
+        for start, end in self.stage_passes:
+            slots.extend(range(start, end))
+        return tuple(slots)
+
+    def incoming_hop(self, pass_idx: int) -> GlmLoopPPHop | None:
+        for hop in self.hops:
+            if hop.dst_stage == self.pp_rank and hop.dst_pass == pass_idx:
+                return hop
+        return None
+
+    def outgoing_hop(self, pass_idx: int) -> GlmLoopPPHop | None:
+        for hop in self.hops:
+            if hop.src_stage == self.pp_rank and hop.src_pass == pass_idx:
+                return hop
+        return None
+
+
+def _split_evenly(total: int, parts: int) -> tuple[tuple[int, int], ...]:
+    base, rem = divmod(total, parts)
+    ranges: list[tuple[int, int]] = []
+    cur = 0
+    for idx in range(parts):
+        size = base + (1 if idx < rem else 0)
+        ranges.append((cur, cur + size))
+        cur += size
+    return tuple(ranges)
+
+
+def resolve_glm_loop_pp_plan(
+    layout: GlmLoopLayout,
+    pp_size: int,
+    pp_rank: int,
+    index_topk_pattern: str | None = None,
+) -> GlmLoopPPPlan:
+    """Derive the looping pipeline stage plan for ``(pp_size, pp_rank)``."""
+    if not (isinstance(pp_size, int) and pp_size >= 1):
+        raise ValueError(f"pp_size must be an int >= 1, got {pp_size!r}")
+    if not (0 <= pp_rank < pp_size):
+        raise ValueError(f"pp_rank={pp_rank} out of range for pp_size={pp_size}")
+
+    if pp_size == 1:
+        passes = ((0, layout.effective_layers),)
+        return GlmLoopPPPlan(
+            layout=layout,
+            pp_size=1,
+            pp_rank=0,
+            stage_passes=passes,
+            all_stage_passes=(passes,),
+            hop_route=((0, 0),),
+            hops=(),
+        )
+
+    if pp_size < 4:
+        raise NotImplementedError(
+            "GLM LoopLM looping pipeline parallelism requires pp_size >= 4 "
+            "(e.g. PP4: PP0 -> PP1 -> PP2 -> PP1 -> PP2 -> PP3), "
+            f"got pp_size={pp_size}."
+        )
+    num_loop_stages = pp_size - 2
+    if layout.prelude_layers < 1:
+        raise ValueError(
+            "Looping PP requires loop_prelude_layers >= 1 for PP0, "
+            f"got {layout.prelude_layers}."
+        )
+    if layout.coda_layers < 1:
+        raise ValueError(
+            "Looping PP requires loop_coda_layers >= 1 for the last PP stage, "
+            f"got {layout.coda_layers}."
+        )
+    if layout.loop_layers < num_loop_stages:
+        raise ValueError(
+            f"Looping PP{pp_size} requires loop_layers >= {num_loop_stages}, "
+            f"got loop_layers={layout.loop_layers}."
+        )
+
+    loop_splits = _split_evenly(layout.loop_layers, num_loop_stages)
+    all_passes: list[tuple[tuple[int, int], ...]] = [((0, layout.prelude_layers),)]
+    for local_start, local_end in loop_splits:
+        stage_p = tuple(
+            (cycle_start + local_start, cycle_start + local_end)
+            for cycle_start in layout.cycle_starts
+        )
+        all_passes.append(stage_p)
+    all_passes.append(((layout.first_coda_slot, layout.effective_layers),))
+    all_stage_passes = tuple(all_passes)
+
+    route: list[tuple[int, int]] = [(0, 0)]
+    for cycle in range(layout.cycles):
+        for stage in range(1, pp_size - 1):
+            route.append((stage, cycle))
+    route.append((pp_size - 1, 0))
+    hop_route = tuple(route)
+
+    pattern = index_topk_pattern or ("F" * layout.effective_layers)
+    if len(pattern) != layout.effective_layers:
+        raise ValueError(
+            f"index_topk_pattern length {len(pattern)} != "
+            f"effective_layers {layout.effective_layers}"
+        )
+
+    hops: list[GlmLoopPPHop] = []
+    last_cycle = layout.cycles - 1
+    for ch_id, ((src_stage, src_pass), (dst_stage, dst_pass)) in enumerate(
+        zip(hop_route[:-1], hop_route[1:])
+    ):
+        dst_first_slot = all_stage_passes[dst_stage][dst_pass][0]
+        # Only Cycle 0 (and Coda) stages can inherit an active Top-K table from
+        # the previous stage when their first slot is 'S'. Later cycles on loop
+        # stages always reuse their own locally saved Cycle 0 Top-K tables.
+        dst_is_loop_later_cycle = (0 < dst_stage < pp_size - 1) and dst_pass > 0
+        carries_topk = (not dst_is_loop_later_cycle) and (
+            pattern[dst_first_slot] == "S"
+        )
+        # Final cycle's entry hidden state must reach the last loop stage so it
+        # can apply the final damp gate before handing off to the coda stage.
+        carries_cycle_input = (
+            src_pass == last_cycle
+            and dst_pass == last_cycle
+            and 0 < src_stage < pp_size - 1
+            and 0 < dst_stage < pp_size - 1
+        )
+        hops.append(
+            GlmLoopPPHop(
+                channel_id=ch_id,
+                src_stage=src_stage,
+                src_pass=src_pass,
+                dst_stage=dst_stage,
+                dst_pass=dst_pass,
+                carries_topk=carries_topk,
+                carries_cycle_input=carries_cycle_input,
+            )
+        )
+
+    return GlmLoopPPPlan(
+        layout=layout,
+        pp_size=pp_size,
+        pp_rank=pp_rank,
+        stage_passes=all_stage_passes[pp_rank],
+        all_stage_passes=all_stage_passes,
+        hop_route=hop_route,
+        hops=tuple(hops),
+    )
+
+
 def _validate_glm_loop_config(config) -> tuple[int, int, int, int]:
     prelude = config.loop_prelude_layers
     loop_layers = config.loop_layers

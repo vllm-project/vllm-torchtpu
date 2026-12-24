@@ -812,7 +812,17 @@ class KVCacheManager:
         # MLA-family specs up front so vLLM's `unify_kv_cache_spec_page_size`
         # keeps two true hybrid groups (Full+Indexer vs SWA) instead of falling
         # back to full attention (DCP=1) or raising NotImplementedError (DCP>1).
-        if any(
+        # Under Looping PP, PP0/PP3 have no local SWA layers while PP1/PP2 do,
+        # so check the global GLM Loop SWA config as well so all stages agree.
+        from vllm_torchtpu.models.vllm.glm_loop.config import GLM_LOOP_MODEL_TYPES
+        from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
+
+        hf_text = getattr(self.runner.model_config, "hf_text_config", None)
+        has_global_loop_swa = (
+            getattr(hf_text, "model_type", None) in GLM_LOOP_MODEL_TYPES
+            and GlmLoopKVCacheOptions.from_vllm_config(self.runner.vllm_config).swa
+        )
+        if has_global_loop_swa or any(
             isinstance(spec, SlidingWindowMLASpec) for spec in kv_cache_spec.values()
         ):
             max_page_bytes = max(
@@ -2325,7 +2335,16 @@ class KVCacheManager:
         # Pure-attention HMA groups overlay native placement regions. The
         # non-unified Mamba path instead budgets separate typed arrays in
         # _update_mamba_page_size_padded and must keep those allocations.
-        share_attention_regions = not kv_cache_config.has_mamba_layers
+        # Under Looping PP, a loop stage (PP1/PP2) interleaves Cycle 0 of
+        # step s+1 ahead of Cycle 1 of step s; keep Cycle 0 Full KV and
+        # Cycle 1 SWA KV on disjoint backing tensors so a block freed by SWA
+        # and reallocated to Full KV in step s+1 is never overwritten by
+        # Cycle 1 of step s.
+        pp_loop_plan = getattr(self.runner, "_pp_loop_plan", None)
+        is_loop_pp_stage = pp_loop_plan is not None and pp_loop_plan.is_loop_stage
+        share_attention_regions = (
+            not kv_cache_config.has_mamba_layers and not is_loop_pp_stage
+        )
         attention_regions: dict[
             tuple[int, int],
             dict[

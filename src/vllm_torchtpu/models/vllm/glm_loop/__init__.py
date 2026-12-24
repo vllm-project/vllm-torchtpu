@@ -23,17 +23,22 @@ from vllm_torchtpu.models.vllm.glm_loop.config import (
 from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.glm_loop.layout import (
     GlmLoopLayout,
+    GlmLoopPPHop,
+    GlmLoopPPPlan,
     check_glm_loop_gate_weights,
     compute_glm_loop_damp_beta,
     expand_glm_loop_config,
     remap_glm_loop_weight_name,
     resolve_glm_loop_layout,
+    resolve_glm_loop_pp_plan,
 )
 
 __all__ = [
     "GlmLoopConfig",
     "GlmLoopKVCacheOptions",
     "GlmLoopLayout",
+    "GlmLoopPPHop",
+    "GlmLoopPPPlan",
     "GlmLoopTextConfig",
     "GlmLoopVisionConfig",
     "TPUGlmLoopConfig",
@@ -43,4 +48,5 @@ __all__ = [
     "register_glm_loop_control_plane",
     "remap_glm_loop_weight_name",
     "resolve_glm_loop_layout",
+    "resolve_glm_loop_pp_plan",
 ]

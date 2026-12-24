@@ -64,11 +64,18 @@ from vllm.sequence import IntermediateTensors
 from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.glm_loop.layout import (
     GlmLoopLayout,
+    GlmLoopPPPlan,
     check_glm_loop_gate_weights,
     compute_glm_loop_damp_beta,
     expand_glm_loop_config,
     remap_glm_loop_weight_name,
+    resolve_glm_loop_pp_plan,
 )
+
+# IntermediateTensors key carrying the cycle-entry residual stream across loop
+# stages (e.g. PP1 -> PP2 on the final loop cycle so PP2 applies the final damp
+# gate before handing off to PP3).
+CYCLE_INPUT_KEY = "glm_loop_cycle_input"
 
 
 def _normalize_positions(positions: torch.Tensor) -> torch.Tensor:
@@ -247,7 +254,13 @@ class _GlmLoopState:
 
 
 class _GlmLoopSlotBuilder:
-    """Constructs all ``P + K*L + C`` effective slots with per-anchor Top-K buffers."""
+    """Constructs effective slots with per-anchor Top-K buffers.
+
+    Under Looping PP (``pp_plan.is_looping_pp``), only this stage's owned slots
+    are built, with every Cycle 0 anchor (and any incoming shared-indexer
+    prefix on a loop stage) given a dedicated local buffer reused by later
+    cycles on the same stage.
+    """
 
     def __init__(
         self,
@@ -255,17 +268,33 @@ class _GlmLoopSlotBuilder:
         text_config: Any,
         layout: GlmLoopLayout,
         shared_buffer: torch.Tensor,
+        pp_plan: GlmLoopPPPlan | None = None,
     ) -> None:
         self.vllm_config = vllm_config
         self.text_config = text_config
         self.layout = layout
+        self.pp_plan = pp_plan
         self.pattern: str = text_config.index_topk_pattern
         self.window: int = text_config.loop_swa_window
         self.shared_buffer = shared_buffer
         self.alias_sources = dict(layout.alias_pairs)
         self.sources: dict[int, DeepseekV2DecoderLayer] = {}
         self.slot_buffers: dict[int, torch.Tensor] = {}
-        self.current_buffer = shared_buffer
+        self.incoming_cycle0_buffer: torch.Tensor | None = None
+        if (
+            pp_plan is not None
+            and pp_plan.is_loop_stage
+            and (in_hop := pp_plan.incoming_hop(0)) is not None
+            and in_hop.carries_topk
+        ):
+            # Dedicated buffer for leading 'S' slots on a loop stage (e.g.
+            # L40..41 on PP2 inheriting L38's Top-K from PP1). Keeping it
+            # distinct from shared_buffer ensures Cycle 1 on this stage reuses
+            # the exact saved Cycle 0 Top-K without re-transferring from PP1.
+            self.incoming_cycle0_buffer = torch.empty_like(shared_buffer)
+            self.current_buffer = self.incoming_cycle0_buffer
+        else:
+            self.current_buffer = shared_buffer
 
     def build(self, prefix: str) -> nn.Module:
         slot = int(prefix.rsplit(".", 1)[-1])
@@ -312,6 +341,94 @@ class _GlmLoopSlotBuilder:
 
 @support_torch_compile(
     dynamic_arg_dims={
+        "positions": 0,
+        "intermediate_tensors": 0,
+    }
+)
+class _GlmLoopStagePass(nn.Module):
+    """One compiled pass of a multi-pass looping PP stage (PP1 or PP2).
+
+    Holds non-owning references (via ``__dict__``) to the parent model's layer
+    and damp-gate modules so ``named_parameters()`` and ``AutoWeightsLoader``
+    only see the canonical ``model.layers.*`` and ``model.loop_damp_gates.*``
+    names without duplicate prefixes.
+    """
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str,
+        parent: GlmLoopModel,
+        pass_idx: int,
+        start_slot: int,
+        end_slot: int,
+    ) -> None:
+        # Set self.prefix before nn.Module/TorchCompileWithNoGuardsWrapper init
+        # so compile_prefix isolation uses this deterministic pass prefix.
+        object.__setattr__(self, "prefix", prefix)
+        super().__init__()
+        self.__dict__["_parent"] = parent
+        self.pass_idx = pass_idx
+        self.start_slot = start_slot
+        self.end_slot = end_slot
+        self.is_first_loop_stage = parent.pp_loop_plan.is_first_loop_stage
+        self.is_last_loop_stage = parent.pp_loop_plan.is_last_loop_stage
+        self.is_final_cycle = pass_idx == parent.loop_layout.cycles - 1
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors,
+    ) -> IntermediateTensors:
+        parent: GlmLoopModel = self.__dict__["_parent"]
+        positions_1d = _normalize_positions(positions)
+        hidden_states = intermediate_tensors["hidden_states"]
+        residual: torch.Tensor | None = intermediate_tensors["residual"]
+
+        cycle_input_out: torch.Tensor | None = None
+        if self.is_first_loop_stage:
+            if residual is not None:
+                hidden_states = hidden_states + residual
+            if self.pass_idx > 0:
+                prev_cycle_input = intermediate_tensors[CYCLE_INPUT_KEY]
+                beta_prev = compute_glm_loop_damp_beta(
+                    parent.loop_damp_gates[self.pass_idx - 1], prev_cycle_input
+                )
+                hidden_states = prev_cycle_input + beta_prev * (
+                    hidden_states - prev_cycle_input
+                )
+            cycle_input_out = hidden_states
+            hidden_states = hidden_states.clone()
+            residual = None
+
+        for slot in range(self.start_slot, self.end_slot):
+            layer = parent.layers[slot]
+            hidden_states, residual = layer(positions_1d, hidden_states, residual)
+
+        if self.is_last_loop_stage and self.is_final_cycle:
+            if residual is not None:
+                hidden_states = hidden_states + residual
+            cycle_input = intermediate_tensors[CYCLE_INPUT_KEY]
+            beta = compute_glm_loop_damp_beta(
+                parent.loop_damp_gates[self.pass_idx], cycle_input
+            )
+            hidden_states = cycle_input + beta * (hidden_states - cycle_input)
+            return IntermediateTensors({"hidden_states": hidden_states})
+
+        out: dict[str, torch.Tensor] = {
+            "hidden_states": hidden_states,
+            "residual": residual
+            if residual is not None
+            else torch.zeros_like(hidden_states),
+        }
+        if cycle_input_out is not None:
+            out[CYCLE_INPUT_KEY] = cycle_input_out
+        return IntermediateTensors(out)
+
+
+@support_torch_compile(
+    dynamic_arg_dims={
         "input_ids": 0,
         "positions": 0,
         "intermediate_tensors": 0,
@@ -336,6 +453,16 @@ class GlmLoopModel(DeepseekV2Model):
         self.use_mha = False
         self.is_v32 = True
 
+        pp_group = get_pp_group()
+        pp_size = int(pp_group.world_size)
+        pp_rank = int(pp_group.rank_in_group)
+        self.pp_loop_plan = resolve_glm_loop_pp_plan(
+            layout,
+            pp_size=pp_size,
+            pp_rank=pp_rank,
+            index_topk_pattern=config.index_topk_pattern,
+        )
+
         self.topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             config.index_topk,
@@ -343,7 +470,7 @@ class GlmLoopModel(DeepseekV2Model):
             device=self.device,
         )
 
-        if get_pp_group().is_first_rank:
+        if pp_group.is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -358,16 +485,55 @@ class GlmLoopModel(DeepseekV2Model):
             text_config=config,
             layout=layout,
             shared_buffer=self.topk_indices_buffer,
+            pp_plan=self.pp_loop_plan,
         )
-        self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers, slot_builder.build, prefix=f"{prefix}.layers"
-        )
-        # Keep non-parameter references to per-anchor buffers alive.
+        if self.pp_loop_plan.is_looping_pp:
+            owned = set(self.pp_loop_plan.owned_slots)
+            layer_list: list[nn.Module] = []
+            for slot in range(layout.effective_layers):
+                if slot in owned:
+                    layer_list.append(slot_builder.build(f"{prefix}.layers.{slot}"))
+                else:
+                    layer_list.append(PPMissingLayer())
+            self.layers = nn.ModuleList(layer_list)
+            self.start_layer, self.end_layer = self.pp_loop_plan.stage_passes[0]
+        else:
+            self.start_layer, self.end_layer, self.layers = make_layers(
+                config.num_hidden_layers, slot_builder.build, prefix=f"{prefix}.layers"
+            )
+        # Keep non-parameter references to per-anchor buffers alive (deterministic
+        # order matching Cycle 0 slot traversal).
         self._cycle0_topk_buffers = list(
             {id(b): b for b in slot_builder.slot_buffers.values()}.values()
         )
+        self.pp_cycle0_topk_buffers: tuple[torch.Tensor, ...] = tuple(
+            self._cycle0_topk_buffers
+        )
 
-        if get_pp_group().is_last_rank:
+        # Explicit per-stage Top-K hand-off buffers for Looping PP.
+        self.pp_incoming_topk_buffer: torch.Tensor | None = None
+        self.pp_outgoing_topk_buffers: dict[int, torch.Tensor] = {}
+        if self.pp_loop_plan.is_looping_pp:
+            in_hop0 = self.pp_loop_plan.incoming_hop(0)
+            if in_hop0 is not None and in_hop0.carries_topk:
+                self.pp_incoming_topk_buffer = (
+                    slot_builder.incoming_cycle0_buffer
+                    if self.pp_loop_plan.is_loop_stage
+                    else self.topk_indices_buffer
+                )
+            for pass_idx in range(self.pp_loop_plan.num_passes):
+                out_hop = self.pp_loop_plan.outgoing_hop(pass_idx)
+                if out_hop is None or not out_hop.carries_topk:
+                    continue
+                if self.pp_loop_plan.is_loop_stage:
+                    c0_end = self.pp_loop_plan.stage_passes[0][1]
+                    self.pp_outgoing_topk_buffers[pass_idx] = slot_builder.slot_buffers[
+                        c0_end - 1
+                    ]
+                else:
+                    self.pp_outgoing_topk_buffers[pass_idx] = self.topk_indices_buffer
+
+        if pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
@@ -385,6 +551,46 @@ class GlmLoopModel(DeepseekV2Model):
         self.loop_damp_gates = nn.ModuleList(
             nn.Linear(config.hidden_size, 1, bias=True) for _ in range(layout.cycles)
         )
+
+        # Per-pass compiled entrypoints for multi-pass loop stages (PP1, PP2).
+        # Registered as nn.ModuleList so shape_variants / wrapper reset find
+        # them via model.modules(); each pass holds only a non-submodule
+        # reference to `self`, so named_parameters() / load_weights() are
+        # unaffected. Untouched on PP=1, PP0, and PP3.
+        if self.pp_loop_plan.is_loop_stage:
+            self._stage_pass_modules: nn.ModuleList | None = nn.ModuleList(
+                _GlmLoopStagePass(
+                    vllm_config=vllm_config,
+                    prefix=f"{self.prefix}.pp{pp_rank}.cycle{pass_idx}",
+                    parent=self,
+                    pass_idx=pass_idx,
+                    start_slot=start_slot,
+                    end_slot=end_slot,
+                )
+                for pass_idx, (start_slot, end_slot) in enumerate(
+                    self.pp_loop_plan.stage_passes
+                )
+            )
+        else:
+            self._stage_pass_modules = None
+
+    def forward_pass(
+        self,
+        pass_idx: int,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors,
+    ) -> IntermediateTensors:
+        """Execute one compiled cycle pass on a looping PP stage (PP1/PP2)."""
+        assert self._stage_pass_modules is not None, (
+            "forward_pass() is only valid on multi-pass loop stages (PP1/PP2)."
+        )
+        out = self._stage_pass_modules[pass_idx](
+            positions=positions,
+            intermediate_tensors=intermediate_tensors,
+        )
+        if isinstance(out, (list, tuple)) and len(out) == 1:
+            out = out[0]
+        return cast(IntermediateTensors, out)
 
     def _enter_region(
         self,
@@ -516,6 +722,18 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM):
             self.model.make_empty_intermediate_tensors
         )
         self.set_moe_parameters()
+
+    def forward_pass(
+        self,
+        pass_idx: int,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors,
+    ) -> IntermediateTensors:
+        return cast(GlmLoopModel, self.model).forward_pass(
+            pass_idx=pass_idx,
+            positions=positions,
+            intermediate_tensors=intermediate_tensors,
+        )
 
     def set_moe_parameters(self) -> None:
         self.num_expert_groups = getattr(self.config, "n_group", 1)

@@ -36,6 +36,7 @@ from vllm_torchtpu.models.vllm.glm_loop.layout import (
     expand_glm_loop_config,
     remap_glm_loop_weight_name,
     resolve_glm_loop_layout,
+    resolve_glm_loop_pp_plan,
 )
 
 
@@ -608,3 +609,341 @@ def test_glm_loop_compile_prefix_is_set_for_persistent_cache() -> None:
     assert super_stmt_idx is not None and prefix_stmt_idx < super_stmt_idx, (
         "GlmLoopMTP.__init__ must set self.prefix before super().__init__"
     )
+
+
+def test_glm54_looping_pp4_plan_78l_and_12l() -> None:
+    """Verify Looping PP4 partitioning and hop routing on 78L and pruned 12L."""
+    # Full 78-layer (106 logical) GLM-5.4: 26 / 14 / 14 / 24
+    cfg_78 = SimpleNamespace(
+        num_hidden_layers=78,
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+        loop_coda_layers=24,
+        index_topk=2048,
+        loop_swa_window=128,
+        indexer_types=_glm54_indexer_types(),
+    )
+    layout_78 = expand_glm_loop_config(cfg_78)
+    plans_78 = [
+        resolve_glm_loop_pp_plan(layout_78, 4, r, cfg_78.index_topk_pattern)
+        for r in range(4)
+    ]
+    assert plans_78[0].stage_passes == ((0, 26),)
+    assert plans_78[1].stage_passes == ((26, 40), (54, 68))
+    assert plans_78[2].stage_passes == ((40, 54), (68, 82))
+    assert plans_78[3].stage_passes == ((82, 106),)
+    assert plans_78[0].hop_route == ((0, 0), (1, 0), (2, 0), (1, 1), (2, 1), (3, 0))
+    # All 106 logical slots partitioned cleanly with no overlap or gaps.
+    all_owned = sorted(s for p in plans_78 for s in p.owned_slots)
+    assert all_owned == list(range(106))
+
+    # Verify per-hop Top-K & cycle_input metadata on 78L:
+    # L26 is 'F', L40 is 'S', L54 (slot 82) is 'F'.
+    hops_78 = plans_78[0].hops
+    assert len(hops_78) == 5
+    assert [(h.src_stage, h.src_pass, h.dst_stage, h.dst_pass) for h in hops_78] == [
+        (0, 0, 1, 0),
+        (1, 0, 2, 0),
+        (2, 0, 1, 1),
+        (1, 1, 2, 1),
+        (2, 1, 3, 0),
+    ]
+    assert [h.carries_topk for h in hops_78] == [False, True, False, False, False]
+    assert [h.carries_cycle_input for h in hops_78] == [
+        False,
+        False,
+        False,
+        True,
+        False,
+    ]
+
+    # Pruned 12-physical / 18-logical layer test config (4 / 3 / 3 / 2)
+    # where PP2 starts with 'S' and PP3 starts with 'S' to test general Top-K.
+    cfg_12 = SimpleNamespace(
+        num_hidden_layers=12,
+        loop_prelude_layers=4,
+        loop_layers=6,
+        loop_cycles=2,
+        loop_coda_layers=2,
+        index_topk=2048,
+        loop_swa_window=128,
+        indexer_types=[
+            "full",
+            "full",
+            "full",
+            "shared",  # PP0: 0..3
+            "full",
+            "shared",
+            "shared",  # PP1: 4..6
+            "shared",
+            "full",
+            "shared",  # PP2: 7..9 (starts with 'S'!)
+            "shared",
+            "full",  # PP3: 10..11 (starts with 'S'!)
+        ],
+    )
+    layout_12 = expand_glm_loop_config(cfg_12)
+    plans_12 = [
+        resolve_glm_loop_pp_plan(layout_12, 4, r, cfg_12.index_topk_pattern)
+        for r in range(4)
+    ]
+    assert plans_12[0].stage_passes == ((0, 4),)
+    assert plans_12[1].stage_passes == ((4, 7), (10, 13))
+    assert plans_12[2].stage_passes == ((7, 10), (13, 16))
+    assert plans_12[3].stage_passes == ((16, 18),)
+    assert [h.carries_topk for h in plans_12[0].hops] == [
+        False,
+        True,
+        False,
+        False,
+        True,
+    ]
+
+    # Unsupported PP sizes and invalid bounds fail loudly.
+    with pytest.raises(NotImplementedError, match="pp_size >= 4"):
+        resolve_glm_loop_pp_plan(layout_78, 2, 0, cfg_78.index_topk_pattern)
+    with pytest.raises(NotImplementedError, match="pp_size >= 4"):
+        resolve_glm_loop_pp_plan(layout_78, 3, 0, cfg_78.index_topk_pattern)
+    with pytest.raises(ValueError, match="out of range"):
+        resolve_glm_loop_pp_plan(layout_78, 4, 4, cfg_78.index_topk_pattern)
+
+
+def test_glm_loop_pp4_interleaved_dual_inflight_matches_pp1() -> None:
+    """Verify Looping PP4 with two interleaved in-flight microbatches matches PP1.
+
+    Executes two distinct microbatches (M0, M1) through the exact interleaved
+    PP0 -> PP1(c0) -> PP2(c0) -> PP1(c1) -> PP2(c1) -> PP3 schedule where
+    PP1/PP2 run c0(M1) before c1(M0), asserting exact parity with PP1 and zero
+    cross-microbatch state overwrite of damp gates or per-anchor Top-K tables.
+    """
+    rng = np.random.default_rng(5404)
+    P, L, K, C = 4, 6, 2, 2
+    phys_layers = P + L + C
+    T, H, D, window, topk = 10, 32, 16, 4, 6
+    scale = D**-0.5
+
+    Wq = [
+        torch.from_numpy(rng.standard_normal((H, D)).astype(np.float32) * 0.1)
+        for _ in range(phys_layers)
+    ]
+    Wk = [
+        torch.from_numpy(rng.standard_normal((H, D)).astype(np.float32) * 0.1)
+        for _ in range(phys_layers)
+    ]
+    Wv = [
+        torch.from_numpy(rng.standard_normal((H, H)).astype(np.float32) * 0.1)
+        for _ in range(phys_layers)
+    ]
+    Wff = [
+        torch.from_numpy(rng.standard_normal((H, H)).astype(np.float32) * 0.05)
+        for _ in range(phys_layers)
+    ]
+    gates = []
+    for _ in range(K):
+        g = nn.Linear(H, 1, bias=True)
+        with torch.no_grad():
+            g.weight.copy_(
+                torch.from_numpy(rng.standard_normal((1, H)).astype(np.float32) * 0.15)
+            )
+            g.bias.copy_(
+                torch.from_numpy(rng.standard_normal((1,)).astype(np.float32) * 0.1)
+            )
+        gates.append(g)
+
+    cfg = SimpleNamespace(
+        num_hidden_layers=phys_layers,
+        loop_prelude_layers=P,
+        loop_layers=L,
+        loop_cycles=K,
+        loop_coda_layers=C,
+        index_topk=topk,
+        loop_swa_window=window,
+        indexer_types=[
+            "full",
+            "full",
+            "full",
+            "shared",
+            "full",
+            "shared",
+            "shared",
+            "shared",
+            "full",
+            "shared",
+            "full",
+            "shared",
+        ],
+    )
+    layout = expand_glm_loop_config(cfg)
+    plans = [
+        resolve_glm_loop_pp_plan(layout, 4, r, cfg.index_topk_pattern) for r in range(4)
+    ]
+    alias_sources = dict(layout.alias_pairs)
+
+    win_idx = np.full((T, window), -1, dtype=np.int32)
+    for t in range(T):
+        for j in range(window):
+            if t - j >= 0:
+                win_idx[t, j] = t - j
+
+    def _make_topk(seed: int) -> dict[int, np.ndarray]:
+        r_loc = np.random.default_rng(seed)
+        table: dict[int, np.ndarray] = {}
+        active = None
+        for slot in range(layout.effective_layers):
+            if cfg.index_topk_pattern[slot] == "F":
+                idx = np.full((T, topk), -1, dtype=np.int32)
+                for t in range(T):
+                    avail = np.arange(t + 1, dtype=np.int32)
+                    chosen = (
+                        avail
+                        if len(avail) <= topk
+                        else np.sort(r_loc.choice(avail, size=topk, replace=False))
+                    )
+                    idx[t, : len(chosen)] = chosen
+                active = idx
+            assert active is not None
+            table[slot] = active.copy()
+        return table
+
+    def _bank_attn(q_t, k_t, v_t, indices):
+        q_np, k_np, v_np = q_t.numpy(), k_t.numpy(), v_t.numpy()
+        out = np.zeros((T, H), dtype=np.float32)
+        lse = np.full((T,), -np.inf, dtype=np.float32)
+        for t in range(T):
+            valid = indices[t][indices[t] >= 0]
+            sc = (q_np[t] @ k_np[valid].T) * scale
+            m = np.max(sc)
+            ex = np.exp(sc - m)
+            denom = np.sum(ex)
+            out[t] = (ex / denom) @ v_np[valid]
+            lse[t] = m + np.log(denom)
+        return torch.from_numpy(out), torch.from_numpy(lse)
+
+    def _run_layer(slot, h, kv_store, topk_idx):
+        p = layout.effective_to_physical[slot]
+        q, k, v = h @ Wq[p], h @ Wk[p], h @ Wv[p]
+        kv_store[slot] = (k, v)
+        if slot in alias_sources:
+            src_k, src_v = kv_store[alias_sources[slot]]
+            po, pl = _bank_attn(q, src_k, src_v, topk_idx)
+            wo, wl = _bank_attn(q, k, v, win_idx)
+            merged, _ = merge_attn_lse_pair(
+                po.unsqueeze(1), pl.unsqueeze(1), wo.unsqueeze(1), wl.unsqueeze(1)
+            )
+            attn = merged.squeeze(1)
+        else:
+            attn, _ = _bank_attn(q, k, v, topk_idx)
+        return h + attn + (h + attn) @ Wff[p]
+
+    microbatches = [
+        (
+            torch.from_numpy(rng.standard_normal((T, H)).astype(np.float32)),
+            _make_topk(101),
+        ),
+        (
+            torch.from_numpy(rng.standard_normal((T, H)).astype(np.float32)),
+            _make_topk(202),
+        ),
+    ]
+
+    # Reference PP1 execution per microbatch.
+    pp1_outputs = []
+    with torch.no_grad():
+        for x0, topk_map in microbatches:
+            h = x0.clone()
+            kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            cin: torch.Tensor | None = None
+            beta: torch.Tensor | None = None
+            for slot in range(layout.effective_layers):
+                if slot in layout.region_boundaries:
+                    ends = (
+                        slot >= layout.first_coda_slot or layout.cycle_index(slot) > 0
+                    )
+                    if ends and cin is not None:
+                        assert beta is not None
+                        h = cin + beta * (h - cin)
+                        cin, beta = None, None
+                    if slot < layout.first_coda_slot:
+                        c_idx = layout.cycle_index(slot)
+                        beta = compute_glm_loop_damp_beta(gates[c_idx], h)
+                        cin = h.clone()
+                src_slot = alias_sources.get(slot, slot)
+                h = _run_layer(slot, h, kv, topk_map[src_slot])
+            pp1_outputs.append(h)
+
+    # Interleaved Looping PP4 execution: c0(M0) -> c0(M1) -> c1(M0) -> c1(M1)
+    # on PP1 and PP2, with separate per-microbatch KV stores & snapshotted state.
+    with torch.no_grad():
+        pp0_out = []
+        for x0, topk_map in microbatches:
+            h = x0.clone()
+            kv_p0: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            for slot in range(*plans[0].stage_passes[0]):
+                h = _run_layer(slot, h, kv_p0, topk_map[slot])
+            pp0_out.append(h)
+
+        # PP1 Cycle 0 for M0, then M1 (interleaved!)
+        pp1_kv = [{}, {}]
+        pp1_saved_cin = [None, None]
+        pp1_saved_topk: list[dict[int, np.ndarray]] = [{}, {}]
+        pp1_to_pp2_c0 = []
+        for mb_idx, (_, topk_map) in enumerate(microbatches):
+            h = pp0_out[mb_idx].clone()
+            pp1_saved_cin[mb_idx] = h.clone()
+            for slot in range(*plans[1].stage_passes[0]):
+                h = _run_layer(slot, h, pp1_kv[mb_idx], topk_map[slot])
+                pp1_saved_topk[mb_idx][slot] = topk_map[slot].copy()
+            # Carry L38-equivalent Top-K to PP2 (last slot of PP1 Cycle 0).
+            last_c0 = plans[1].stage_passes[0][1] - 1
+            pp1_to_pp2_c0.append((h, pp1_saved_topk[mb_idx][last_c0].copy()))
+
+        # PP2 Cycle 0 for M0, then M1 (interleaved!)
+        pp2_kv = [{}, {}]
+        pp2_saved_topk: list[dict[int, np.ndarray]] = [{}, {}]
+        pp2_to_pp1_c0 = []
+        for mb_idx, (_, topk_map) in enumerate(microbatches):
+            h, incoming_topk = pp1_to_pp2_c0[mb_idx]
+            active_topk = incoming_topk
+            for slot in range(*plans[2].stage_passes[0]):
+                if cfg.index_topk_pattern[slot] == "F":
+                    active_topk = topk_map[slot]
+                h = _run_layer(slot, h, pp2_kv[mb_idx], active_topk)
+                pp2_saved_topk[mb_idx][slot] = active_topk.copy()
+            pp2_to_pp1_c0.append(h)
+
+        # PP1 Cycle 1 for M0, then M1 (using snapshotted cin & local Top-K!)
+        pp1_to_pp2_c1 = []
+        for mb_idx in range(2):
+            h = pp2_to_pp1_c0[mb_idx].clone()
+            cin0 = pp1_saved_cin[mb_idx]
+            assert cin0 is not None
+            beta0 = compute_glm_loop_damp_beta(gates[0], cin0)
+            h = cin0 + beta0 * (h - cin0)
+            cin1 = h.clone()
+            for slot in range(*plans[1].stage_passes[1]):
+                src = alias_sources[slot]
+                h = _run_layer(slot, h, pp1_kv[mb_idx], pp1_saved_topk[mb_idx][src])
+            pp1_to_pp2_c1.append((h, cin1))
+
+        # PP2 Cycle 1 for M0, then M1 -> apply Cycle 1 damp gate -> PP3 Coda
+        pp4_outputs = []
+        for mb_idx, (_, topk_map) in enumerate(microbatches):
+            h, cin1 = pp1_to_pp2_c1[mb_idx]
+            for slot in range(*plans[2].stage_passes[1]):
+                src = alias_sources[slot]
+                h = _run_layer(slot, h, pp2_kv[mb_idx], pp2_saved_topk[mb_idx][src])
+            beta1 = compute_glm_loop_damp_beta(gates[1], cin1)
+            h = cin1 + beta1 * (h - cin1)
+            kv_p3: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            for slot in range(*plans[3].stage_passes[0]):
+                h = _run_layer(slot, h, kv_p3, topk_map[slot])
+            pp4_outputs.append(h)
+
+    for mb_idx in range(2):
+        np.testing.assert_allclose(
+            pp4_outputs[mb_idx].numpy(),
+            pp1_outputs[mb_idx].numpy(),
+            atol=1e-4,
+            rtol=1e-4,
+        )

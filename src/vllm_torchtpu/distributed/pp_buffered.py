@@ -278,14 +278,21 @@ class IciLink(HopLink):
         peer: int,
         specs: tuple[tuple[tuple[int, ...], torch.dtype], ...],
         device: torch.device,
+        *,
+        tag_offset: int = 0,
+        tag_stride: int = 1,
     ):
         self.peer = peer
         # The row shape and dtype of each carried tensor, in carried order.
         self.specs = specs
         self.device = device
+        self.tag_offset = int(tag_offset)
+        self.tag_stride = int(tag_stride)
 
     def _tag(self, transfer: int, index: int) -> int:
-        return (transfer * len(self.specs) + index) % _TAG_SPAN
+        return (
+            (transfer * len(self.specs) + index) * self.tag_stride + self.tag_offset
+        ) % _TAG_SPAN
 
     def receive(self, transfer: int, rows: int) -> tuple[torch.Tensor, ...]:
         """Posts the receives of one transfer of ``rows`` rows and returns

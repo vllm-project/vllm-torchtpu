@@ -779,6 +779,22 @@ class TPUWorker(WorkerBase):
         # KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
         local_available = budget.available - sum(reserves)
+        # On a Looping PP loop stage (PP1/PP2), Cycle 0 Full KV and Cycle 1
+        # SWA-128 KV use disjoint physical HBM tensors to keep dual in-flight
+        # microbatches alias-free. Scale this stage's reported KV budget by
+        # (budgeted_regions / actual_unshared_layers) so vLLM's num_blocks
+        # matches actual physical allocation without inflating page_size_padded
+        # on PP0/PP3.
+        unshared_scale = self.model_runner.pp_loop_kv_budget_scale()
+        if unshared_scale < 1.0:
+            logger.info(
+                "Looping PP loop stage unshared-KV budget scale: %.4f "
+                "(%.2f GiB -> %.2f GiB)",
+                unshared_scale,
+                local_available / utils.GBYTES,
+                (local_available * unshared_scale) / utils.GBYTES,
+            )
+            local_available = int(local_available * unshared_scale)
         # A model adapter that owns its cache can report the bytes that cache
         # takes (e.g. sized by profiling on a scratch pool). That number is
         # the adapter's whole KV budget: it already accounts for what the
@@ -920,6 +936,9 @@ class TPUWorker(WorkerBase):
         runner = self.model_runner
         bucket, target_num_chunks = runner._dp_coordinated_step(0, 0)
         if bucket is None:
+            if runner.is_pp_loop_stage():
+                runner._drain_pp_loop_pending()
+                return
             # TPU compiles exact token buckets, so the idle-engine dummy must
             # use one of the precompiled model-forward shapes.
             dummy_tokens = runner.num_tokens_paddings[0]

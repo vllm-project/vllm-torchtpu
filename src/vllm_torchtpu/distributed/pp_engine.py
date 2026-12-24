@@ -169,6 +169,46 @@ def _raise_steps_in_flight() -> None:
     VllmConfig._tpu_pp_steps_patch = True
 
 
+def _install_loop_pp_batch_queue_drain(vllm_config: Any) -> None:
+    """Drain deferred looping-PP Cycle-1 state if all requests vanish mid-flight.
+
+    During normal execution, ``EngineCore.step_with_batch_queue`` dispatches an
+    empty ``execute_model`` (DP=1) or ``DPEngineCoreProc`` dispatches
+    ``execute_dummy_batch`` (DP>1) whenever no new tokens are scheduled, which
+    drains any deferred Cycle-1 pass on loop stages (PP1/PP2). If the very last
+    in-flight request is aborted while still sitting in ``batch_queue``,
+    ``scheduler.has_requests()`` becomes False and ``step_with_batch_queue``
+    jumps straight to ``batch_queue.pop()``. Issuing ``execute_dummy_batch()``
+    right before waiting guarantees the last deferred pass drains cleanly.
+    """
+    from vllm_torchtpu.models.vllm.glm_loop.config import GLM_LOOP_MODEL_TYPES
+
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_text = getattr(model_config, "hf_text_config", None)
+    if getattr(hf_text, "model_type", None) not in GLM_LOOP_MODEL_TYPES:
+        return
+
+    from vllm.v1.engine.core import EngineCore
+
+    if getattr(EngineCore, "_tpu_loop_pp_drain_patch", False):
+        return
+    orig_step = EngineCore.step_with_batch_queue
+
+    def step_with_batch_queue(self: Any):
+        batch_queue = self.batch_queue
+        if (
+            batch_queue is not None
+            and len(batch_queue) == 1
+            and not self.scheduler.has_requests()
+            and self.vllm_config.parallel_config.pipeline_parallel_size > 1
+        ):
+            self.model_executor.execute_dummy_batch()
+        return orig_step(self)
+
+    EngineCore.step_with_batch_queue = step_with_batch_queue
+    EngineCore._tpu_loop_pp_drain_patch = True
+
+
 def patch_executor_for_pp_buffered(vllm_config: Any) -> None:
     """Install the buffered hand-off's engine side: the extra steps in flight,
     the wider ring buffers, and draft tokens taken without asking the
@@ -185,6 +225,7 @@ def patch_executor_for_pp_buffered(vllm_config: Any) -> None:
     extra = buffered_extra_steps(stages)
     _widen_rpc_ring(stages, extra)
     _raise_steps_in_flight()
+    _install_loop_pp_batch_queue_drain(vllm_config)
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
     if getattr(MultiprocExecutor, "_tpu_pp_buffered_patch", False):

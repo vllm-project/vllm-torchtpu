@@ -274,11 +274,15 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         )
     # Counts the activations and, for a model whose layers share a top-k
     # index table, that table; the hand-off checks again with the
-    # tensors the model hands on.
+    # tensors the model hands on. Looping PP models (e.g. GLM-5.4) use
+    # LoopPPBuffered, which enforces the per-device 7-flag budget across its
+    # directed channels directly.
     from vllm_torchtpu.distributed.pp_buffered import check_buffered_receives
+    from vllm_torchtpu.models.vllm.glm_loop.config import GLM_LOOP_MODEL_TYPES
 
     hf_config = vllm_config.model_config.hf_text_config
-    carried = 2 if getattr(hf_config, "index_topk", None) is not None else 1
-    check_buffered_receives(
-        parallel_config.pipeline_parallel_size, envs.TPU_PP_HANDOFF_DEPTH, carried
-    )
+    if getattr(hf_config, "model_type", None) not in GLM_LOOP_MODEL_TYPES:
+        carried = 2 if getattr(hf_config, "index_topk", None) is not None else 1
+        check_buffered_receives(
+            parallel_config.pipeline_parallel_size, envs.TPU_PP_HANDOFF_DEPTH, carried
+        )
