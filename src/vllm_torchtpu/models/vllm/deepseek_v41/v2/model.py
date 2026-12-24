@@ -197,15 +197,24 @@ def _replay_bounds(plan, positions, reuse: dict):
     def bounds():
         device = positions.device
         kept = len(plan.indices)
-        return (
-            torch.tensor(plan.query_start_loc, dtype=torch.int32, device=device),
-            torch.tensor(plan.replay_starts, dtype=positions.dtype, device=device),
+        staged = envs.TPU_DEEPSEEK_V41_ASYNC_REPLAY_BOUNDS
+        target = None if staged else device
+        host = (
+            torch.tensor(plan.query_start_loc, dtype=torch.int32, device=target),
+            torch.tensor(plan.replay_starts, dtype=positions.dtype, device=target),
             torch.tensor(
                 [False] * kept + [True] * (plan.padded_num_tokens - kept),
                 dtype=torch.bool,
-                device=device,
+                device=target,
             ),
         )
+        if not staged:
+            return host
+        # The copies read `host` after this returns; keep the sources of the
+        # last two plans alive. A plan is replaced only by a later step's
+        # forward, after the step that read its tensors has been sampled.
+        reuse["bounds_host"] = (reuse.get("bounds_host", (None, None))[1], host)
+        return tuple(t.to(device, non_blocking=True) for t in host)
 
     key = (
         plan.query_start_loc,

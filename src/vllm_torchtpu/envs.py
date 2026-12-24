@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_CED: bool = False
     TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY: bool = True
     TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY: bool = False
+    TPU_DEEPSEEK_V41_ASYNC_REPLAY_BOUNDS: bool = False
     TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX: int = 0
     TPU_DEEPSEEK_V41_CED_DECODER_MAX_ROWS: int = 0
     TPU_DEEPSEEK_V41_PUBLISH_BLOCK_MAX_ANY_ROWS: int = 0
@@ -529,6 +530,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scatter of every such step. Real rows are unchanged.
     "TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY": env_bool(
         "TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY", default=False
+    ),
+    # CED: upload a new decoder replay plan's query bounds, replay starts and
+    # padding mask without waiting for the copies (a plan changes whenever a
+    # rank's batch does). Values, shapes and dtypes are unchanged.
+    "TPU_DEEPSEEK_V41_ASYNC_REPLAY_BOUNDS": env_bool(
+        "TPU_DEEPSEEK_V41_ASYNC_REPLAY_BOUNDS", default=False
     ),
     # CED with DP: for a token bucket of at most this many tokens, every DP
     # rank runs the decoder at the full bucket without the Gloo all-reduce
