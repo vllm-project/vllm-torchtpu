@@ -123,6 +123,8 @@ if TYPE_CHECKING:
     TPU_ROUTING_MOE_EXPERT_SPLIT: int = 1
     TPU_ROUTING_MOE_SHARED_EXPERT: bool = True
     TPU_POST_ATTENTION_TAIL: bool = True
+    TPU_ROUTING_MOE_EPLB_STEPS: int = 0
+    TPU_ROUTING_MOE_EPLB_SWAPS: int = 32
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -963,6 +965,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # intermediate width, spread over as many devices (layers/adapter/
     # routing_moe.py, "Expert slices"). 1 keeps whole experts.
     "TPU_ROUTING_MOE_EXPERT_SPLIT": env_int("TPU_ROUTING_MOE_EXPERT_SPLIT", 1),
+    # Under TPU_USE_ROUTING_MOE, move experts between EP device groups after
+    # this many steps, then at doubling intervals up to 16x, so each group's
+    # share of the weight slices streamed at decode and prefill steps evens out
+    # (layers/adapter/routing_moe_eplb.py). 0 keeps the checkpoint's placement.
+    "TPU_ROUTING_MOE_EPLB_STEPS": env_int("TPU_ROUTING_MOE_EPLB_STEPS", 0),
+    # The most expert swaps per layer at one rebalance (routing_moe_eplb).
+    "TPU_ROUTING_MOE_EPLB_SWAPS": env_int("TPU_ROUTING_MOE_EPLB_SWAPS", 32),
     # Replicated-token routing MoE buckets whose op picks the experts and
     # all-gathers on staged_tp32 also run the layer's replicated shared expert,
     # its weights streamed beside the gather (kernels/shared_expert_stream.py);

@@ -60,11 +60,13 @@ slices are exchanged once, at weight load.
 import contextlib
 import dataclasses
 import functools
+import inspect
 from collections.abc import Iterator
 from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import torch
 from jax import lax
 from jax.sharding import PartitionSpec
@@ -101,7 +103,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
 )
 from vllm_torchtpu.kernels import router_topk, routing_moe_replicated
 from vllm_torchtpu.kernels.collectives import staged_tp32
-from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+from vllm_torchtpu.layers.adapter import moe_routing, routing_moe_eplb, token_padding
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -360,9 +362,11 @@ def _sp_routing_moe(
     mesh,
     spec,
     plan,
+    with_group_sizes: bool = False,
 ):
     """tk_modular.routing_moe for tokens sharded over the EP mesh with
-    remote scatter: each rank returns its own tokens' rows."""
+    remote scatter: each rank returns its own tokens' rows. with_group_sizes:
+    also return every rank's rows per kernel expert, the same on every rank."""
     moe_spec = tk_moe_spec.RoutingMoESpec.create(
         x=tk_spec.ActivationSpec(
             row_size=x.shape[0], col_size=x.shape[1], dtype=x.dtype, quant=None
@@ -440,9 +444,10 @@ def _sp_routing_moe(
             row_group=row_group,
             custom_plan=cfg.plan.gmm_plan,
         )
-        return tk_combine.output_reduce_unpack(
+        out = tk_combine.output_reduce_unpack(
             rows_out, topk_weights, plan=cfg.plan.combine_plan
         )
+        return (out, group_sizes) if with_group_sizes else out
 
     return jax.shard_map(
         local,
@@ -457,7 +462,9 @@ def _sp_routing_moe(
             moe_spec.w2_scale_pspec,
             moe_spec.ep_shard_idx_pspec,
         ),
-        out_specs=moe_spec.out_pspec,
+        out_specs=(moe_spec.out_pspec, PartitionSpec())
+        if with_group_sizes
+        else moe_spec.out_pspec,
         check_vma=False,
     )(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx)
 
@@ -498,6 +505,7 @@ def _moe_fn(
     router: routing_moe_replicated.Router | None = None,
     shared_expert: bool = False,
     norm_eps: float | None = None,
+    count_streams: bool = False,
 ):
     """The JAX function _build_op exports, on global operands laid out by
     spec's partition specs. gather_layout: staged_tp32.layout of the mesh,
@@ -511,7 +519,12 @@ def _moe_fn(
     (routing_moe_replicated, `shared`), for the buckets whose kernel routes
     and gathers on staged_tp32 (`shared_expert_in_op`); with norm_eps also
     the residual and the next layer's input norm weight, returning (residual,
-    normed rows) (`SharedExpert`)."""
+    normed rows) (`SharedExpert`). count_streams: the function takes
+    routing_moe_eplb's counts after ep_shard_idx and returns them after its
+    result, with the weight slices each expert's device group streams for this
+    call added: one per picked expert in the decode half where the dispatch
+    kernel runs (replicated tokens), the expert's row tiles in the prefill half
+    in the token-sharded op, nothing elsewhere."""
     if router is not None and (spec.use_sp or mesh_expert_order is not None):
         raise ValueError("routing in the op needs replicated tokens in mesh order")
     ep = mesh.shape[EP_AXIS_NAME]
@@ -519,7 +532,16 @@ def _moe_fn(
     # Every operand is annotated jax.Array: torch_tpu infers static argnums
     # from the signature and refuses an unannotated one.
     def moe(
-        x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx, *shared
+        x,
+        topk_weights,
+        topk_ids,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        ep_shard_idx,
+        *shared,
+        counts=None,
     ):
         topk = topk_ids.shape[1] if router is None else router.topk
         # With a router the op takes the router logits and the padding mask in
@@ -591,6 +613,7 @@ def _moe_fn(
                 router=kernel_router,
                 shared=shared,
                 norm_eps=norm_eps,
+                counts=counts,
             )
         if split > 1:
             # [tokens, topk * split]: every slice of each picked expert (ids
@@ -600,8 +623,9 @@ def _moe_fn(
                 topk_ids.shape[0], -1
             )
             topk_weights = jnp.repeat(topk_weights, split, axis=1)
+        uncounted = () if counts is None else (counts,)
         if staged_layout is not None:
-            return _replicated_routing_moe_staged(
+            out = _replicated_routing_moe_staged(
                 x,
                 topk_weights,
                 topk_ids,
@@ -615,8 +639,9 @@ def _moe_fn(
                 plan=moe_plan,
                 gather_layout=staged_layout,
             )
+            return (out, *uncounted) if uncounted else out
         if remote_scatter and spec.use_sp:
-            return _sp_routing_moe(
+            out = _sp_routing_moe(
                 x,
                 topk_weights,
                 topk_ids,
@@ -628,8 +653,22 @@ def _moe_fn(
                 mesh=mesh,
                 spec=spec,
                 plan=moe_plan,
+                with_group_sizes=counts is not None,
             )
-        return tk_modular.routing_moe(
+            if counts is None:
+                return out
+            out, sizes = out
+            if split > 1:
+                # Every slice of an expert gets the expert's rows.
+                sizes = sizes[jnp.asarray([t[0] for t in table], jnp.int32)]
+            # Rows per tile: the plan's; for buckets where `_gmm_plan` leaves
+            # the tiling to tokamax (64+ rows per expert), its floor of the
+            # slice width / 16, an approximation that only weighs placement.
+            tile = moe_plan.gmm_plan.tile_m or w2.shape[1] // 16
+            half = counts.shape[0] // 2
+            tiles = (sizes + tile - 1) // tile
+            return out, counts.at[half:].add(tiles.reshape(half, -1))
+        out = tk_modular.routing_moe(
             x,
             topk_weights,
             topk_ids,
@@ -648,6 +687,7 @@ def _moe_fn(
             plan=moe_plan,
             ep_shard_idx=ep_shard_idx,
         )
+        return (out, *uncounted) if uncounted else out
 
     # Every operand is annotated jax.Array: torch_tpu infers static argnums
     # from the signature and refuses an unannotated one.
@@ -686,7 +726,7 @@ def _moe_fn(
                 norm_weight,
             )
 
-        return moe_shared_norm
+        return _counted(moe_shared_norm, moe) if count_streams else moe_shared_norm
 
     if shared_expert:
 
@@ -719,7 +759,7 @@ def _moe_fn(
                 shared_w2,
             )
 
-        return moe_shared
+        return _counted(moe_shared, moe) if count_streams else moe_shared
 
     def moe_routed(
         x: jax.Array,
@@ -733,7 +773,43 @@ def _moe_fn(
     ) -> jax.Array:
         return moe(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx)
 
-    return moe_routed
+    return _counted(moe_routed, moe) if count_streams else moe_routed
+
+
+# The operands before routing_moe_eplb's counts in a counted op: the routed
+# op's x, picks (or logits, padding), the four expert parameters and
+# ep_shard_idx. The counts come right after them, before any shared-expert
+# operand, so that every trace reads them where the token-sharded one does
+# (shape_variants hands buckets between traces whose inputs match in order).
+_COUNTS_POSITION = 8
+
+
+def _counted(signature_fn, moe):
+    """`moe` with signature_fn's operands and the counts at _COUNTS_POSITION,
+    returning signature_fn's result and then the counts: torch_tpu builds the
+    op's schema from the signature."""
+    sig = inspect.signature(signature_fn)
+    params = list(sig.parameters.values())
+    params.insert(
+        _COUNTS_POSITION,
+        inspect.Parameter(
+            "eplb_counts", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array
+        ),
+    )
+    result = sig.return_annotation
+    results = (
+        result.__args__ if getattr(result, "__origin__", None) is tuple else (result,)
+    )
+
+    def counted(*args):
+        counts = args[_COUNTS_POSITION]
+        rest = args[:_COUNTS_POSITION] + args[_COUNTS_POSITION + 1 :]
+        return moe(*rest, counts=counts)
+
+    counted.__signature__ = sig.replace(
+        parameters=params, return_annotation=tuple[(*results, jax.Array)]
+    )
+    return counted
 
 
 # Width of the intermediate (w2 input) slices routing_gmm streams per step.
@@ -903,6 +979,110 @@ def _build_split_op(mesh, split: int):
     )
 
 
+def _swap_slots_fn(mesh, split: int, masks: tuple[int, ...]):
+    """The JAX function that swaps expert slots between device groups (groups
+    of `split` neighbouring mesh indices, routing_moe_eplb), on global
+    operands sharded over the EP axis: one expert parameter (w13, w2 or a
+    scale) indexed by slot along dim 0, and each mesh index's `ep_shard_idx`;
+    and the plan slots, active [len(masks), groups], the same on every rank.
+    In round r group g and group g ^ masks[r] trade slot slots[r, g] for slot
+    slots[r, g ^ masks[r]], member h with member h, where active[r, g]."""
+    ep = mesh.shape[EP_AXIS_NAME]
+    sharded = PartitionSpec(EP_AXIS_NAME)
+    replicated = PartitionSpec()
+
+    def local(w, ep_shard_idx, slots, active):
+        group = ep_shard_idx[0] // split
+        for r, mask in enumerate(masks):
+            # Mesh index m's partner is the same member of group g ^ mask.
+            perm = [(m, (m // split ^ mask) * split + m % split) for m in range(ep)]
+
+            # Every round trades, an idle group sending its slot back unchanged:
+            # no collective under a conditional (suspected in a 4-host hang).
+            slot = slots[r, group]
+            send = lax.dynamic_index_in_dim(w, slot, keepdims=False)
+            got = lax.ppermute(send, EP_AXIS_NAME, perm=perm)
+            w = lax.dynamic_update_index_in_dim(
+                w, jnp.where(active[r, group] != 0, got, send), slot, 0
+            )
+        return w
+
+    # torch_tpu infers static argnums from the annotations (see _moe_fn).
+    def swap_slots(
+        w: jax.Array, ep_shard_idx: jax.Array, slots: jax.Array, active: jax.Array
+    ) -> jax.Array:
+        return jax.shard_map(
+            local,
+            mesh=mesh,
+            in_specs=(sharded, sharded, replicated, replicated),
+            out_specs=sharded,
+            check_vma=False,
+        )(w, ep_shard_idx, slots, active)
+
+    return swap_slots
+
+
+@functools.cache
+def _build_swap_op(mesh, split: int, masks: tuple[int, ...], param: str):
+    sharded = PartitionSpec(EP_AXIS_NAME)
+    return pallas.jax_op(
+        f"{ROUTING_MOE_OP_NAME}_split{split}_swap_{param}_r{len(masks)}",
+        _swap_slots_fn(mesh, split, masks),
+        mesh=mesh,
+        input_partition_specs=(sharded, sharded, PartitionSpec(), PartitionSpec()),
+        output_partition_specs=sharded,
+    )
+
+
+def _swappable(ep: int, split: int) -> bool:
+    """Whether routing_moe_eplb can move experts between the device groups of
+    `split` neighbouring mesh indices: a power-of-two group count (the swap
+    rounds pair groups by XOR)."""
+    groups = ep // split
+    return groups > 1 and groups & (groups - 1) == 0
+
+
+def swap_groups(layer) -> tuple[int, tuple[int, ...]]:
+    """The layer's device groups (EP ranks / expert slices) and the group
+    pairings of one sweep of swap rounds."""
+    ep, split = _ep_and_split(layer)
+    groups = ep // split
+    return groups, tuple(range(1, groups))
+
+
+def swap_expert_slots(layer, slots, active) -> None:
+    """Run the swap rounds slots, active [rounds, groups]
+    (routing_moe_eplb.schedule, padded here to whole sweeps of `swap_groups`)
+    on the layer's expert parameters; with no rounds, one sweep that moves
+    nothing (to compile the op)."""
+    _, split = _ep_and_split(layer)
+    groups, masks = swap_groups(layer)
+    sweep = len(masks)
+    rounds = max(1, -(-len(slots) // sweep)) * sweep
+    plan_slots = np.zeros((rounds, groups), np.int32)
+    plan_active = np.zeros((rounds, groups), np.int32)
+    plan_slots[: len(slots)] = slots
+    plan_active[: len(active)] = active
+    mesh = build_ep_mesh()
+    device = layer.w13_weight.device
+    shard = getattr(layer, ROUTING_MOE_EP_SHARD_IDX_ATTR)
+    for start in range(0, rounds, sweep):
+        plan = (
+            torch.tensor(plan_slots[start : start + sweep], device=device),
+            torch.tensor(plan_active[start : start + sweep], device=device),
+        )
+        # One parameter at a time: each swap returns a new copy of it.
+        for name in (
+            "w13_weight",
+            "w2_weight",
+            "w13_weight_scale_inv",
+            "w2_weight_scale_inv",
+        ):
+            param = getattr(layer, name)
+            op = _build_swap_op(mesh, split, masks, name)
+            param.data.copy_(op(param, shard, *plan))
+
+
 # The slice count a layer's expert parameters hold, set by _split_layer_experts.
 _EXPERT_SPLIT_ATTR = "_routing_moe_expert_split"
 
@@ -938,6 +1118,7 @@ def _build_op(
     router: routing_moe_replicated.Router | None = None,
     shared_expert: bool = False,
     norm_eps: float | None = None,
+    count_streams: bool = False,
 ):
     spec = _moe_spec(mesh, activation, use_sp)
     gather_layout = (
@@ -969,9 +1150,12 @@ def _build_op(
         # The exact epsilon: ops registered under one name share a dispatch entry.
         eps = float(norm_eps).hex().replace("-", "m").replace(".", "_")
         shared += "_norm_eps" + eps.replace("+", "p")
+    counted = "_counted" if count_streams else ""
+    outputs = (spec.out_pspec,) if norm_eps is None else (spec.out_pspec,) * 2
+    outputs += (PartitionSpec(),) * count_streams
     op = pallas.jax_op(
         f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{gather}{slices}"
-        f"{routed}{shared}",
+        f"{routed}{shared}{counted}",
         _moe_fn(
             mesh,
             spec,
@@ -982,6 +1166,7 @@ def _build_op(
             router,
             shared_expert,
             norm_eps,
+            count_streams,
         ),
         mesh=mesh,
         input_partition_specs=(
@@ -993,21 +1178,21 @@ def _build_op(
             spec.w1_scale_pspec,
             spec.w2_scale_pspec,
             spec.ep_shard_idx_pspec,
-            # The shared expert's operands, the same on every rank.
-            *(PartitionSpec(),) * shared_operands,
+            # routing_moe_eplb's counts and the shared expert's operands, the
+            # same on every rank.
+            *(PartitionSpec(),) * (count_streams + shared_operands),
         ),
-        output_partition_specs=spec.out_pspec
-        if norm_eps is None
-        else (spec.out_pspec, spec.out_pspec),
+        output_partition_specs=outputs[0] if len(outputs) == 1 else outputs,
     )
 
     # The op returns the rows it was given (with the next norm: the residual
-    # and the normalized rows), so the output shape is known without
-    # exporting.
-    def _fake(x, *_args, **_kwargs):
-        if norm_eps is None:
-            return torch.empty_like(x)
-        return torch.empty_like(x), torch.empty_like(x)
+    # and the normalized rows), then the counts it was given, so the output
+    # shape is known without exporting.
+    def _fake(x, *args, **_kwargs):
+        rows = tuple(torch.empty_like(x) for _ in range(1 if norm_eps is None else 2))
+        if count_streams:
+            rows += (torch.empty_like(args[_COUNTS_POSITION - 1]),)
+        return rows[0] if len(rows) == 1 else rows
 
     op.register_fake(_fake)
     return op
@@ -1136,6 +1321,10 @@ def prebuild_routing_moe(
 
     order = None if tuple(order) == tuple(range(ep)) else tuple(order)
     replicated_op = routed_op = routed_shared_op = build_shared = None
+    # Expert balancing (routing_moe_eplb) moves the experts of layers whose
+    # replicated-token op routes; every op of such a layer counts the weight
+    # slices each call streams.
+    count_streams = False
     if moe_config.is_sequence_parallel and envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS:
         if moe_config.dp_size > 1:
             raise _refusal(
@@ -1143,10 +1332,24 @@ def prebuild_routing_moe(
                 "rank of the EP group can hold the same tokens"
             )
         staged = remote_scatter and _staged_gather_ok(mesh)
-        replicated_op = _build_op(
-            mesh, activation, order, remote_scatter, False, staged, split=split
-        )
         reason = _router_refusal(layer)
+        count_streams = (
+            envs.TPU_ROUTING_MOE_EPLB_STEPS > 0
+            and reason is None
+            and order is None
+            and _swappable(ep, split)
+            and layer.global_num_experts % routing_moe_replicated.LANES == 0
+        )
+        replicated_op = _build_op(
+            mesh,
+            activation,
+            order,
+            remote_scatter,
+            False,
+            staged,
+            split=split,
+            count_streams=count_streams,
+        )
         if reason is None and order is None:
             router = routing_moe_replicated.Router(
                 topk=layer.moe_config.experts_per_token,
@@ -1161,6 +1364,7 @@ def prebuild_routing_moe(
                 staged,
                 split=split,
                 router=router,
+                count_streams=count_streams,
             )
             # Kept only for a layer whose shared expert it can run (the MoE
             # runner's arm_shared_experts).
@@ -1176,6 +1380,7 @@ def prebuild_routing_moe(
                     split=split,
                     router=router,
                     shared_expert=True,
+                    count_streams=count_streams,
                 )
                 routed_shared_op = build_shared()
         else:
@@ -1197,6 +1402,22 @@ def prebuild_routing_moe(
     )
     if split > 1:
         _split_layer_experts(layer, mesh, split)
+    if count_streams:
+        layer.register_buffer(
+            routing_moe_eplb.STREAMS_ATTR,
+            routing_moe_eplb.new_counts(
+                layer.global_num_experts, layer.w13_weight.device
+            ),
+            persistent=False,
+        )
+    elif envs.TPU_ROUTING_MOE_EPLB_STEPS > 0:
+        logger.info_once(
+            "[MoE]: TPU_ROUTING_MOE_EPLB_STEPS leaves the experts of layers in "
+            "place whose replicated-token op does not route itself, whose EP "
+            "ranks are not in mesh order, whose device group count is not a "
+            "power of two or whose expert count is not a multiple of %d.",
+            routing_moe_replicated.LANES,
+        )
     logger.info_once(
         "[MoE]: routing_moe over %d devices, %d experts each in %d slice(s), "
         "%s tokens; %s scatter.",
@@ -1206,7 +1427,15 @@ def prebuild_routing_moe(
         "per-device" if use_sp else "replicated",
         "remote" if remote_scatter else "default",
     )
-    return _build_op(mesh, activation, order, remote_scatter, use_sp, split=split)
+    return _build_op(
+        mesh,
+        activation,
+        order,
+        remote_scatter,
+        use_sp,
+        split=split,
+        count_streams=count_streams,
+    )
 
 
 def routing_moe(
@@ -1246,7 +1475,8 @@ def routing_moe(
             is_local_tensor=True,
             is_sequence_parallel=sharded_tokens,
         )
-    return op(
+    counts = routing_moe_eplb.counted_operands(layer)
+    out = op(
         hidden_states,
         topk_weights,
         topk_ids.to(torch.int32),
@@ -1255,7 +1485,9 @@ def routing_moe(
         layer.w13_weight_scale_inv,
         layer.w2_weight_scale_inv,
         getattr(layer, ROUTING_MOE_EP_SHARD_IDX_ATTR),
+        *counts,
     )
+    return routing_moe_eplb.keep_counts(layer, out)
 
 
 def routes_in_op(layer) -> bool:
@@ -1440,7 +1672,7 @@ def routing_moe_from_logits(
         if shared.norm_eps is not None:
             op = getattr(layer, ROUTING_MOE_SHARED_NORM_OPS_ATTR)[shared.norm_eps]
             extra = (*extra, shared.residual, shared.norm_weight)
-    return op(
+    out = op(
         hidden_states,
         router_logits,
         padding,
@@ -1449,5 +1681,7 @@ def routing_moe_from_logits(
         layer.w13_weight_scale_inv,
         layer.w2_weight_scale_inv,
         getattr(layer, ROUTING_MOE_EP_SHARD_IDX_ATTR),
+        *routing_moe_eplb.counted_operands(layer),
         *extra,
     )
+    return routing_moe_eplb.keep_counts(layer, out)

@@ -362,6 +362,37 @@ def _hbm_outputs_kernel(body, shard_ref, a_ref, b_ref, *refs):
         c.wait()
 
 
+def _counting_kernel(body, shard_ref, a_ref, b_ref, counts_in, *refs):
+    """`_hbm_outputs_kernel` whose last output is `counts_in` with one added
+    in its first rows, one lane per expert, for every expert with a pick.
+    A new buffer, not `counts_in` in place: an aliased input that the caller
+    does not donate costs XLA a copy of it before the kernel."""
+    outputs, counts_out = refs[:4], refs[4]
+    vmem, counts, sems = refs[5:9], refs[9], refs[10]
+    rows = counts.shape[0]
+    fetch = pltpu.make_async_copy(counts_in.at[:rows], counts, sems.at[4])
+    fetch.start()
+    copies = []
+    if counts_in.shape[0] > rows:
+        copies.append(
+            pltpu.make_async_copy(counts_in.at[rows:], counts_out.at[rows:], sems.at[5])
+        )
+        copies[-1].start()
+    body(shard_ref, a_ref, b_ref, *vmem)
+    fetch.wait()
+    # vmem[0]: the group sizes, [rows, LANES] over the experts.
+    counts[...] += (vmem[0][...] > 0).astype(jnp.int32)
+    out = [
+        pltpu.make_async_copy(v, o, sems.at[i])
+        for i, (v, o) in enumerate(zip(vmem, outputs, strict=True))
+    ]
+    out.append(pltpu.make_async_copy(counts, counts_out.at[:rows], sems.at[4]))
+    for c in out:
+        c.start()
+    for c in out + copies:
+        c.wait()
+
+
 def _dispatch_call(
     body,
     shard: jax.Array,
@@ -374,9 +405,11 @@ def _dispatch_call(
     tokens_per_rank: int,
     split: int,
     interpret: bool,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    counts: jax.Array | None = None,
+) -> tuple[jax.Array, ...]:
     """The dispatch kernel with `body`(shard_ref, a_ref, b_ref, outputs...)
-    and its outputs reshaped as `dispatch_metadata` returns them."""
+    and its outputs reshaped as `dispatch_metadata` returns them, then with
+    `counts` the counts updated (`dispatch_metadata`)."""
     ep_size = num_tokens // tokens_per_rank
     if not supported(num_tokens, topk, num_experts, ep_size, split):
         raise ValueError(
@@ -391,36 +424,61 @@ def _dispatch_call(
         jax.ShapeDtypeStruct((rows, LANES), jnp.int32),
         jax.ShapeDtypeStruct((record_rows, LANES), jnp.int32),
     )
-    sizes, scatter, gather, records = pl.pallas_call(
-        functools.partial(
-            _hbm_outputs_kernel,
-            functools.partial(
-                body,
-                num_experts=num_experts,
-                tokens_per_rank=tokens_per_rank,
-                split=split,
-            ),
-        ),
+    body = functools.partial(
+        body,
+        num_experts=num_experts,
+        tokens_per_rank=tokens_per_rank,
+        split=split,
+    )
+    # Inputs whole in VMEM; outputs written to HBM by the kernel, where
+    # routing_gmm and the output reduction read them.
+    in_specs = [
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+    ]
+    scratch = [pltpu.VMEM(o.shape, o.dtype) for o in out_shape]
+    operands = [shard.astype(jnp.int32), a, b]
+    if counts is None:
+        kernel = functools.partial(_hbm_outputs_kernel, body)
+        scratch.append(pltpu.SemaphoreType.DMA((len(out_shape),)))
+    else:
+        if (
+            num_experts % LANES
+            or counts.ndim != 2
+            or counts.shape[1] != LANES
+            or counts.shape[0] < num_experts // LANES
+            or counts.dtype != jnp.int32
+        ):
+            raise ValueError(
+                f"counts {counts.dtype}{counts.shape} need {num_experts} experts "
+                "in whole int32 lane rows"
+            )
+        kernel = functools.partial(_counting_kernel, body)
+        in_specs.append(pl.BlockSpec(memory_space=pl.ANY))
+        operands.append(counts)
+        out_shape = (*out_shape, jax.ShapeDtypeStruct(counts.shape, jnp.int32))
+        scratch += [
+            pltpu.VMEM(out_shape[0].shape, jnp.int32),
+            pltpu.SemaphoreType.DMA((6,)),
+        ]
+    outs = pl.pallas_call(
+        kernel,
         out_shape=tuple(pltpu.HBM(o.shape, o.dtype) for o in out_shape),
-        # Inputs whole in VMEM; outputs written to HBM by the kernel, where
-        # routing_gmm and the output reduction read them.
-        in_specs=[
-            pl.BlockSpec(memory_space=pltpu.SMEM),
-            pl.BlockSpec(memory_space=pltpu.VMEM),
-            pl.BlockSpec(memory_space=pltpu.VMEM),
-        ],
+        in_specs=in_specs,
         out_specs=[pl.BlockSpec(memory_space=pl.ANY)] * len(out_shape),
-        scratch_shapes=[pltpu.VMEM(o.shape, o.dtype) for o in out_shape]
-        + [pltpu.SemaphoreType.DMA((len(out_shape),))],
+        scratch_shapes=scratch,
         name="routing_moe_dispatch",
         interpret=interpret,
-    )(shard.astype(jnp.int32), a, b)
-    return (
+    )(*operands)
+    sizes, scatter, gather, records = outs[:4]
+    arrays = (
         sizes.reshape(-1)[:num_experts],
         scatter.reshape(-1),
         gather.reshape(-1),
         records.reshape(-1),
     )
+    return arrays if counts is None else (*arrays, outs[4])
 
 
 @functools.partial(
@@ -436,7 +494,8 @@ def dispatch_metadata(
     tokens_per_rank: int,
     split: int = 1,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    counts: jax.Array | None = None,
+) -> tuple[jax.Array, ...]:
     """The arrays tokamax's routing MoE builds before and after routing_gmm.
 
     topk_ids [T, K] int32 global expert ids, topk_weights [T, K], shard [1]
@@ -456,6 +515,11 @@ def dispatch_metadata(
 
     scatter and gather hold T*K rows, then zeros.
 
+    With `counts` int32 [R, 128], R >= E / 128 (E a multiple of 128), also
+    returns counts with one added in its first E / 128 rows, one lane per
+    expert, for each expert with a pick (routing_moe_eplb counts the experts
+    a call streams).
+
     ``interpret`` runs the kernel on the host, for tests without a TPU.
     """
     num_tokens, topk = topk_ids.shape
@@ -470,6 +534,7 @@ def dispatch_metadata(
         tokens_per_rank=tokens_per_rank,
         split=split,
         interpret=interpret,
+        counts=counts,
     )
 
 
@@ -500,7 +565,8 @@ def routed_dispatch_metadata(
     split: int = 1,
     weights_dtype=jnp.bfloat16,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    counts: jax.Array | None = None,
+) -> tuple[jax.Array, ...]:
     """`dispatch_metadata` of the router's picks, routed in the same kernel.
 
     router_logits [T, E] bf16 over the E whole experts, padding [T] (nonzero:
@@ -526,6 +592,7 @@ def routed_dispatch_metadata(
         tokens_per_rank=tokens_per_rank,
         split=split,
         interpret=interpret,
+        counts=counts,
     )
 
 
@@ -1097,7 +1164,8 @@ def _replicated_moe_local(
     router: Router | None = None,
     shared: tuple = (),
     norm_eps: float | None = None,
-) -> jax.Array:
+    counts: jax.Array | None = None,
+):
     """tokamax's per-device routing MoE (modular._routing_moe_local) for
     replicated tokens with remote scatter: the sort, group sizes, row maps
     and the output reduction's weight records come from one kernel
@@ -1113,7 +1181,8 @@ def _replicated_moe_local(
     the replicated shared expert's weights stream beside the staged gather,
     and the result is routed + gated shared expert; with the residual and the
     next layer's input norm weight after them and `norm_eps`, that layer's
-    input (`_shared_expert_side`).
+    input (`_shared_expert_side`). With `counts` (`dispatch_metadata`), the
+    counts the dispatch kernel updated follow the result.
     """
     num_tokens = x.shape[0]
     topk = b.shape[1] if router is None else router.topk
@@ -1126,16 +1195,17 @@ def _replicated_moe_local(
     x_compact = tk_pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
 
     if router is None:
-        group_sizes, scatter, gather, records = dispatch_metadata(
+        metadata = dispatch_metadata(
             b,
             a,
             shard,
             num_experts=local_experts * ep // split,
             tokens_per_rank=tokens_per_rank,
             split=split,
+            counts=counts,
         )
     else:
-        group_sizes, scatter, gather, records = routed_dispatch_metadata(
+        metadata = routed_dispatch_metadata(
             a,
             b,
             shard,
@@ -1143,7 +1213,15 @@ def _replicated_moe_local(
             tokens_per_rank=tokens_per_rank,
             split=split,
             weights_dtype=router.weights_dtype,
+            counts=counts,
         )
+    group_sizes, scatter, gather, records = metadata[:4]
+
+    def result(out):
+        if counts is None:
+            return out
+        return (*out, metadata[4]) if isinstance(out, tuple) else (out, metadata[4])
+
     # The whole experts of this device's group start at the group's first
     # whole expert, in the order of the group's slices on each member.
     # (Unsigned: signed division's sign fix-up adds scalar XLA ops per call.)
@@ -1168,16 +1246,18 @@ def _replicated_moe_local(
     )
     shape = (tokens_per_rank, x.shape[1])
     if shared:
-        return _routed_and_shared(
-            x,
-            records,
-            rows.data,
-            reduce_cfg,
-            shape,
-            ep_shard_idx,
-            gather_layout,
-            shared,
-            norm_eps,
+        return result(
+            _routed_and_shared(
+                x,
+                records,
+                rows.data,
+                reduce_cfg,
+                shape,
+                ep_shard_idx,
+                gather_layout,
+                shared,
+                norm_eps,
+            )
         )
     if gather_layout is not None and staged_tp32.all_gather_fits(
         shape, x.dtype, gather_layout[1], _output_reduce_vmem_bytes(reduce_cfg)
@@ -1185,17 +1265,19 @@ def _replicated_moe_local(
         table, qs = gather_layout
         row = jnp.asarray(table)[ep_shard_idx[0]]
         out = _output_reduce_all_gather(records, rows.data, reduce_cfg, row, qs)
-        return out.reshape(-1, out.shape[2])
+        return result(out.reshape(-1, out.shape[2]))
     out = _output_reduce(records, rows.data, reduce_cfg)
     if gather_layout is not None:
         table, qs = gather_layout
         row = jnp.asarray(table)[ep_shard_idx[0]]
-        return staged_tp32.all_gather(out, row, qs).reshape(-1, out.shape[1])
-    return jax.lax.all_gather(
-        out,
-        axis_name=cfg.spec.reduction_axis,
-        axis=0,
-        tiled=True,
+        return result(staged_tp32.all_gather(out, row, qs).reshape(-1, out.shape[1]))
+    return result(
+        jax.lax.all_gather(
+            out,
+            axis_name=cfg.spec.reduction_axis,
+            axis=0,
+            tiled=True,
+        )
     )
 
 
@@ -1218,6 +1300,7 @@ def routing_moe(
     router: Router | None = None,
     shared: tuple = (),
     norm_eps: float | None = None,
+    counts: jax.Array | None = None,
 ):
     """tk_modular.routing_moe for replicated tokens with remote scatter, on
     `_replicated_moe_local`: same spec, plan and sharding. gather_layout,
@@ -1227,7 +1310,9 @@ def routing_moe(
     mask [T], and the dispatch kernel picks the experts (`_route`). shared:
     the replicated shared expert's (gate, w13, w13_scale, w2), the same on
     every rank (`_replicated_moe_local`); with norm_eps, returns (residual,
-    normed rows) of the next layer's input norm (`_shared_expert_side`)."""
+    normed rows) of the next layer's input norm (`_shared_expert_side`).
+    counts: int32 [R, 128], the same on every rank; returned after the result
+    with one added for each expert a token picked (`dispatch_metadata`)."""
     topk = topk_ids.shape[1] if router is None else router.topk
     moe_spec = tk_moe_spec.RoutingMoESpec.create(
         x=tk_spec.ActivationSpec(
@@ -1259,7 +1344,9 @@ def routing_moe(
     if plan.gmm_plan is not None and plan.gmm_plan.live_group_walk:
         raise ValueError("routing_moe_replicated does not support live_group_walk")
 
-    def local(x, a, b, w1, w2, w1_scale, w2_scale, ep_shard_idx, *shared):
+    counted = () if counts is None else (counts,)
+
+    def local(x, a, b, w1, w2, w1_scale, w2_scale, ep_shard_idx, *rest):
         return _replicated_moe_local(
             x,
             a,
@@ -1273,10 +1360,13 @@ def routing_moe(
             gather_layout=gather_layout,
             split=split,
             router=router,
-            shared=shared,
+            shared=rest[: len(shared)],
             norm_eps=norm_eps,
+            counts=rest[len(shared)] if counted else None,
         )
 
+    out_specs = (moe_spec.out_pspec,) if norm_eps is None else (moe_spec.out_pspec,) * 2
+    out_specs += (jax.sharding.PartitionSpec(),) * len(counted)
     return jax.shard_map(
         local,
         mesh=mesh,
@@ -1289,10 +1379,19 @@ def routing_moe(
             moe_spec.w1_scale_pspec,
             moe_spec.w2_scale_pspec,
             moe_spec.ep_shard_idx_pspec,
-            *(jax.sharding.PartitionSpec(),) * len(shared),
+            *(jax.sharding.PartitionSpec(),) * (len(shared) + len(counted)),
         ),
-        out_specs=moe_spec.out_pspec
-        if norm_eps is None
-        else (moe_spec.out_pspec, moe_spec.out_pspec),
+        out_specs=out_specs[0] if len(out_specs) == 1 else out_specs,
         check_vma=False,
-    )(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx, *shared)
+    )(
+        x,
+        topk_weights,
+        topk_ids,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        ep_shard_idx,
+        *shared,
+        *counted,
+    )

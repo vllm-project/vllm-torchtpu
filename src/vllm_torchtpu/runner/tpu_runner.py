@@ -120,6 +120,7 @@ from vllm_torchtpu.layers.adapter import (
     dp_vocab_parallel,
     expert_placement,
     moe_skip_policy,
+    routing_moe_eplb,
     token_padding,
 )
 from vllm_torchtpu.layers.adapter.attention import (
@@ -4733,6 +4734,7 @@ class TPUModelRunner(GPUModelRunner):
             # safe to do for a zero-token step since no collectives are
             # triggered.
             return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+        routing_moe_eplb.step()
         if self._mtp_prefill_only:
             # Validate the actual scheduled span before any forward/collective.
             # Ending exactly at the prompt boundary produces the first output;
@@ -7053,6 +7055,12 @@ class TPUModelRunner(GPUModelRunner):
 
             arm_post_attention_tails(self.model)
         self._arm_ring_reduce_scatter()
+        routing_moe_eplb.setup(
+            (
+                self.model,
+                self._async_drafter.draft_model if self._is_async_drafter else None,
+            )
+        )
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.

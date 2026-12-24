@@ -288,3 +288,50 @@ def test_routed_nan_row_is_poisoned_like_the_unfused_ops():
     np.testing.assert_array_equal(np.asarray(ids), np.asarray(rids))
     assert np.isnan(np.asarray(w)[0]).all() and np.isnan(np.asarray(rw)[0]).all()
     assert sorted(np.asarray(ids)[0].tolist()) == list(range(TOPK))
+
+
+@pytest.mark.parametrize("routed", [False, True], ids=["picks", "routed"])
+@pytest.mark.parametrize("split", [1, 2])
+def test_counts_add_one_per_picked_expert(routed, split):
+    """With counts, the kernel adds one in row 0 for every expert a pick of
+    nonzero weight goes to, leaves row 1 alone, and the dispatch arrays are
+    those of the call without counts."""
+    tokens = 64
+    rng = np.random.default_rng(7 + split)
+    counts = jnp.asarray(rng.integers(0, 1000, (2 * EXPERTS // 128, 128)), jnp.int32)
+    if routed:
+        logits, padding = _router_logits(tokens, "padded", rng)
+        args = (logits, padding, jnp.array([3], jnp.int32))
+        kw = dict(topk=TOPK, tokens_per_rank=tokens // EP, split=split)
+        call = routed_dispatch_metadata
+        ids, weights = _select_experts(logits, padding)
+    else:
+        ids, weights = _routing(tokens, "padded", rng)
+        ids, weights = jnp.asarray(ids), jnp.asarray(weights, jnp.bfloat16)
+        args = (ids, weights, jnp.array([3], jnp.int32))
+        kw = dict(num_experts=EXPERTS, tokens_per_rank=tokens // EP, split=split)
+        call = dispatch_metadata
+    plain = call(*args, interpret=True, **kw)
+    *got, updated = call(*args, interpret=True, counts=counts, **kw)
+    for name, g, w in zip(("sizes", "scatter", "gather", "records"), got, plain):
+        np.testing.assert_array_equal(np.asarray(g), np.asarray(w), err_msg=name)
+    picked = np.zeros(EXPERTS, np.int32)
+    ids, weights = np.asarray(ids), np.asarray(weights, np.float32)
+    picked[ids[weights != 0]] = 1
+    want = np.asarray(counts).reshape(2, EXPERTS).copy()
+    want[0] += picked
+    np.testing.assert_array_equal(np.asarray(updated), want.reshape(-1, 128))
+
+
+def test_counts_need_whole_lane_rows():
+    ids, weights = _routing(64, "uniform", np.random.default_rng(0))
+    for bad in ((2, EXPERTS), (EXPERTS // 128 - 1, 128)):
+        with pytest.raises(ValueError, match="whole int32 lane rows"):
+            dispatch_metadata(
+                jnp.asarray(ids),
+                jnp.asarray(weights),
+                jnp.zeros((1,), jnp.int32),
+                num_experts=EXPERTS,
+                tokens_per_rank=2,
+                counts=jnp.zeros(bad, jnp.int32),
+            )

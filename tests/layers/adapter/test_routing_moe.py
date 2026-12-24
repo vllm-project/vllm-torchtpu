@@ -18,6 +18,7 @@ any op is built, `_build_op` is stubbed where prebuild would reach it, and the
 expert relabelling is plain Python.
 """
 
+import inspect
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -26,7 +27,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter import routing_moe as bridge
@@ -1009,3 +1010,177 @@ def test_sharded_tokens_op_matches_tokamax_bitwise(two_devices, padded, split, r
     np.testing.assert_array_equal(
         np.asarray(ours, np.float32), np.asarray(theirs, np.float32)
     )
+
+
+def _moe_operands(rng, ep, local, hidden, inter):
+    w1, w1_scale = _quantize_fp8(
+        rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
+    )
+    w2, w2_scale = _quantize_fp8(
+        rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
+    )
+    return w1, w2, w1_scale, w2_scale
+
+
+def _put_weights(mesh, spec, split, operands):
+    def put(a, spec):
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec))
+
+    ep = mesh.shape[bridge.EP_AXIS_NAME]
+    shard_idx = put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec)
+    w1, w2, w1_scale, w2_scale = operands
+    weights = (
+        put(w1, spec.w1_pspec),
+        put(w2, spec.w2_pspec),
+        put(w1_scale, spec.w1_scale_pspec),
+        put(w2_scale, spec.w2_scale_pspec),
+    )
+    if split > 1:
+        weights = jax.jit(bridge._split_experts_fn(mesh, split))(*weights, shard_idx)
+    return put, weights, shard_idx
+
+
+@pytest.mark.parametrize("shared", [None, "shared", "shared_norm"])
+def test_counted_op_takes_and_returns_the_counts(shared):
+    """torch_tpu builds the op's schema from the exported function's
+    signature: the counted op takes the counts right after ep_shard_idx and
+    returns them after the rows."""
+    from vllm_torchtpu.kernels import routing_moe_replicated
+
+    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: 2})
+    spec = SimpleNamespace(use_sp=False)
+    kw = {"router": routing_moe_replicated.Router(topk=2, weights_dtype=jnp.bfloat16)}
+    if shared:
+        kw["shared_expert"] = True
+    if shared == "shared_norm":
+        kw["norm_eps"] = 1e-6
+    plain = inspect.signature(bridge._moe_fn(mesh, spec, True, None, **kw))
+    counted = inspect.signature(
+        bridge._moe_fn(mesh, spec, True, None, count_streams=True, **kw)
+    )
+    names = list(plain.parameters)
+    names.insert(bridge._COUNTS_POSITION, "eplb_counts")
+    assert list(counted.parameters) == names
+    assert names[bridge._COUNTS_POSITION - 1] == "ep_shard_idx"
+    assert all(p.annotation is jax.Array for p in counted.parameters.values())
+    rows = plain.return_annotation
+    rows = rows.__args__ if getattr(rows, "__origin__", None) is tuple else (rows,)
+    assert counted.return_annotation == tuple[(*rows, jax.Array)]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("split", [1, 2], ids=["whole", "split2"])
+@pytest.mark.parametrize("rows", [2, 64], ids=["one_hot", "counted"])
+def test_counted_sharded_op_adds_row_tiles(two_devices, split, rows):
+    """The token-sharded op with count_streams: the same rows as the op
+    without, and the counts with every rank's row tiles per whole expert
+    added in the prefill half."""
+    # Counts come in whole lane rows of experts.
+    ep, local, hidden, inter, topk = 2, 64, 256, 256, 2
+    rng = np.random.default_rng(5)
+    tokens = ep * rows
+    x = np.asarray(rng.standard_normal((tokens, hidden)) * 0.5, jnp.bfloat16)
+    weights, ids = _topk(rng.standard_normal((tokens, ep * local)), topk)
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", use_sp=True)
+    put, w, shard_idx = _put_weights(
+        mesh, spec, split, _moe_operands(rng, ep, local, hidden, inter)
+    )
+    # Whole experts' picks: the op expands them to the slices.
+    args = (
+        put(x, spec.act_pspec),
+        put(weights, spec.act_pspec),
+        put(ids.astype(np.int32), spec.act_pspec),
+        *w,
+        shard_idx,
+    )
+    counts = rng.integers(0, 100, (2 * ep * local // 128, 128)).astype(np.int32)
+    plain = jax.jit(bridge._moe_fn(mesh, spec, True, None, split=split))(*args)
+    out, updated = jax.jit(
+        bridge._moe_fn(mesh, spec, True, None, split=split, count_streams=True)
+    )(*args, put(counts, PartitionSpec()))
+    np.testing.assert_array_equal(
+        np.asarray(out, np.float32), np.asarray(plain, np.float32)
+    )
+    plan = bridge._moe_plan(
+        True,
+        num_tokens=tokens,
+        topk=topk * split,
+        num_experts=ep * local * split,
+        intermediate_size=inter // split,
+        split=split,
+    )
+    tile = plan.gmm_plan.tile_m or inter // split // 16
+    rows_per_expert = np.bincount(ids.reshape(-1), minlength=ep * local)
+    want = counts.reshape(2, -1).copy()
+    want[1] += -(-rows_per_expert // tile)
+    np.testing.assert_array_equal(np.asarray(updated), want.reshape(counts.shape))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("split", [1, 2], ids=["whole", "split2"])
+def test_counted_routed_op_adds_picked_experts(two_devices, split):
+    """The routing op with count_streams: the same rows as without, and the
+    counts with one added in the decode half per expert a real (unpadded)
+    token picked."""
+    from vllm_torchtpu.kernels import routing_moe_replicated
+
+    # The dispatch kernel counts whole lane rows of experts.
+    ep, local, hidden, inter, topk, rows = 2, 64, 256, 256, 2, 64
+    rng = np.random.default_rng(6)
+    x = np.asarray(rng.standard_normal((rows, hidden)) * 0.5, jnp.bfloat16)
+    logits = np.asarray(rng.standard_normal((rows, ep * local)) * 2, jnp.bfloat16)
+    padding = np.arange(rows) >= rows // 2
+    router = routing_moe_replicated.Router(topk=topk, weights_dtype=jnp.bfloat16)
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", use_sp=False)
+    put, w, shard_idx = _put_weights(
+        mesh, spec, split, _moe_operands(rng, ep, local, hidden, inter)
+    )
+    args = (
+        put(x, spec.act_pspec),
+        put(logits, spec.act_pspec),
+        put(padding, spec.act_pspec),
+        *w,
+        shard_idx,
+    )
+    counts = rng.integers(0, 100, (2 * ep * local // 128, 128)).astype(np.int32)
+    routed = bridge._moe_fn(mesh, spec, True, None, split=split, router=router)
+    plain = jax.jit(routed)(*args)
+    counted = bridge._moe_fn(
+        mesh, spec, True, None, split=split, router=router, count_streams=True
+    )
+    out, updated = jax.jit(counted)(*args, put(counts, PartitionSpec()))
+    np.testing.assert_array_equal(
+        np.asarray(out, np.float32), np.asarray(plain, np.float32)
+    )
+    _, ids = jax.jit(lambda lg, pad: bridge._route_in_op(lg, pad, router, mesh))(
+        put(logits, spec.act_pspec), put(padding, spec.act_pspec)
+    )
+    want = counts.reshape(2, -1).copy()
+    want[0, np.unique(np.asarray(ids)[~padding])] += 1
+    np.testing.assert_array_equal(np.asarray(updated), want.reshape(counts.shape))
+
+
+@pytest.mark.tpu_test
+def test_swap_slots_fn_trades_the_planned_slots(two_devices):
+    """On a 2-device mesh (two groups of one device), a round of the swap
+    trades slot slots[g] of each group with its partner's; an idle round
+    moves nothing."""
+    ep, slots = 2, 4
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    sharded = NamedSharding(mesh, PartitionSpec(bridge.EP_AXIS_NAME))
+    replicated = NamedSharding(mesh, PartitionSpec())
+    w = np.arange(ep * slots * 3, dtype=np.float32).reshape(ep * slots, 3)
+    fn = jax.jit(bridge._swap_slots_fn(mesh, 1, (1, 1)))
+    plan_slots = np.array([[1, 3], [0, 0]], np.int32)  # round 2 idle
+    plan_active = np.array([[1, 1], [0, 0]], np.int32)
+    got = fn(
+        jax.device_put(w, sharded),
+        jax.device_put(np.arange(ep, dtype=np.int32), sharded),
+        jax.device_put(plan_slots, replicated),
+        jax.device_put(plan_active, replicated),
+    )
+    want = w.copy()
+    want[1], want[slots + 3] = w[slots + 3], w[1]
+    np.testing.assert_array_equal(np.asarray(got), want)
