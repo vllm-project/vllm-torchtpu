@@ -21,6 +21,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels import moe_replica_assign
+from vllm_torchtpu.kernels.collectives import combine_reduce_scatter as combine_rs
 from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
@@ -790,8 +791,14 @@ def moe_gmm(
     combine_matrix: jax.Array | None = None,
     layer: jax.Array | None = None,
     lhs_row_scale: jax.Array | None = None,
+    reduce_scatter: tuple | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
+
+    ``reduce_scatter`` (rank, ``combine_reduce_scatter.RowScatter``), with
+    ``shared``: the TensorCore combine and the TP row reduce-scatter of its
+    output run as one kernel, and the result is this rank's
+    [num_tokens / 8, H] rows of the sum over ranks; any other path raises.
 
     ``layer`` (TPU_MINIMAX_M3_MK_BACKBONE): w1/w2 and scales are [L, ...]
     stacks read at this row (fp4 gmm_v2_mlp path only).
@@ -1094,6 +1101,30 @@ def moe_gmm(
             envs.TPU_MOE_TC_COMBINE and tc_combine_mod.supported(num_tokens, *tc_args)
         ):
             pieces = _combine_pieces(num_tokens, tc_args)
+            if reduce_scatter is not None:
+                if shared is None or pieces != 1:
+                    raise ValueError(
+                        "the fused combine reduce-scatter needs one "
+                        "shared-in-combine TensorCore combine call"
+                    )
+                rank, spec = reduce_scatter
+                act, ws, wscale, routed_scale, *row = shared
+                return combine_rs.combine_reduce_scatter(
+                    gmm2_res,
+                    argsort_revert_indices,
+                    topk_weights_flat,
+                    valid_mask_flat,
+                    combine_sizes,
+                    act,
+                    ws,
+                    wscale,
+                    rank,
+                    spec.tab(),
+                    topk=topk,
+                    routed_scale=routed_scale,
+                    parts=spec.parts,
+                    layer=row[0] if row else None,
+                ).astype(x_dtype)
             per = num_tokens // pieces
             out = []
             for i in range(pieces):
@@ -1237,6 +1268,39 @@ def _tc_shared_applies(
     )
 
 
+def combine_rs_applies(
+    num_tokens: int,
+    hidden: int,
+    topk: int,
+    local_experts: int,
+    native_experts: int | None,
+    shared_k: int,
+    shared_w_dtype,
+    parts: int,
+) -> bool:
+    """Whether an EP shared-in-combine ``fused_moe_func`` step (no dual
+    layout, unpadded hidden) reaches moe_gmm's TensorCore combine and the
+    fused combine reduce-scatter takes it (``reduce_scatter=``): past the
+    dense-expert caps and the one-hot threshold, on the groups the combine
+    plans for (``combine_experts``)."""
+    if not envs.USE_MOE_SPARSE_CORE:
+        return False
+    onehot = resolve_onehot_permute_threshold()
+    dense_cap = max(
+        _DENSE_EXPERT_THRESHOLD, _DENSE_FP4_MAX_TOKENS, _DENSE_FP4_SPARSE_MAX_TOKENS
+    )
+    if num_tokens <= dense_cap or num_tokens * topk <= onehot:
+        return False
+    above_cap = num_tokens * topk > moe_replica_assign.MAX_ROUTES
+    experts = (
+        native_experts if native_experts is not None and above_cap else local_experts
+    )
+    args = (num_tokens, hidden, topk, experts, jnp.bfloat16, shared_k, shared_w_dtype)
+    return _tc_shared_applies(
+        *args, use_ep=True, use_sparse_core=True, onehot_moe_permute_threshold=onehot
+    ) and combine_rs.supported(*args, parts=parts)
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -1249,6 +1313,7 @@ def _tc_shared_applies(
         "skip_padded_tokens",
         "shared_routed_scale",
         "native_experts",
+        "reduce_scatter",
     ),
 )
 def fused_moe_func(
@@ -1277,8 +1342,16 @@ def fused_moe_func(
     tp_experts: "TpSlicedExperts | None" = None,
     layer: jax.Array | None = None,
     hidden_row_scale: jax.Array | None = None,
+    reduce_scatter: "combine_rs.RowScatter | None" = None,
+    rs_rank: jax.Array | None = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
+
+    ``reduce_scatter`` (static) with ``rs_rank`` (this rank's mesh index):
+    the shared-in-combine TensorCore combine runs fused with the TP row
+    reduce-scatter of its output (``combine_reduce_scatter``) and the result
+    is this rank's [T / 8, H] rows of the sum over ranks; a step that would
+    take another path raises.
 
     ``layer`` (int32 [1], TPU_MINIMAX_M3_MK_BACKBONE): w1, w2 and their scales
     are ``[L, ...]`` stacks (layers/adapter/mkb_layout.py) read in place at
@@ -1638,6 +1711,11 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
     ) and padded_hidden_size == hidden_size
+    if reduce_scatter is not None and not tc_shared:
+        raise ValueError(
+            "the fused combine reduce-scatter needs the shared-in-combine "
+            "TensorCore combine"
+        )
     x = moe_gmm(
         x,
         w1,
@@ -1663,7 +1741,10 @@ def fused_moe_func(
         combine_experts=combine_experts,
         layer=layer,
         **({} if x_row_scale is None else {"lhs_row_scale": x_row_scale}),
+        reduce_scatter=None if reduce_scatter is None else (rs_rank, reduce_scatter),
     )
+    if reduce_scatter is not None:
+        return x
     x = x[:num_tokens, :hidden_size]
     return x if tc_shared else _with_shared(x, shared)
 

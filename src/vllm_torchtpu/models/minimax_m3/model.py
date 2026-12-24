@@ -429,6 +429,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
             and ffn.local_route_applies(shard.shape[0] * tp)
         ):
             shard, gathered, routing = self._norm_gather_route(shard, update)
+            rows = gathered[0]
+            armed = ffn.combine_rs_armed(*rows.shape, get_tp_group().ranks)
+            if armed is not None:  # combine and reduce-scatter as one kernel
+                return shard, ffn(gathered, routing=routing, reduce_scatter=armed)
             return shard, _reduce_scatter_rows(ffn(gathered, routing=routing))
         gather = self._norm_gather_pieces if n > 1 else self._norm_gather
         shard, gathered = gather(
@@ -439,6 +443,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
             envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
         )
         if n == 1:
+            if self.is_moe_layer:
+                rows = gathered[0] if isinstance(gathered, tuple) else gathered
+                armed = ffn.combine_rs_armed(*rows.shape, get_tp_group().ranks)
+                if armed is not None:  # combine and reduce-scatter as one kernel
+                    return shard, ffn(gathered, reduce_scatter=armed)
             return shard, _reduce_scatter_rows(ffn(gathered))
         # The MoE's padding mask is indexed by row: give it piece-major rows.
         tokens = shard.shape[0] * tp

@@ -112,6 +112,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_QRS: bool = False
     TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS: int = 2048
     TPU_MINIMAX_M3_SP_QRS_PARTS: int = 2
+    TPU_MINIMAX_M3_COMBINE_RS: bool = False
     TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_CAST_SKIP: str = "shared_experts.gate_up_proj"
     TPU_MINIMAX_M3_FP8_CAST_IN_TORCH: bool = False
@@ -1457,6 +1458,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_SP_QRS_PARTS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_QRS_PARTS", 2
     ),
+    # SP steps whose MoE runs the shared-in-combine TensorCore combine and
+    # whose row reduce-scatter is qar_reduce_scatter (TPU_MINIMAX_M3_SP_QRS):
+    # the combine and the reduce-scatter run as one kernel
+    # (kernels/collectives/combine_reduce_scatter.py), the combine under the
+    # ring's transfers, with the same bits as the two kernels. Other steps
+    # keep both.
+    "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=False),
     # MiniMax-M3 e4m3 linears: token buckets of at least this many rows cast
     # the bf16 activations to e4m3 unscaled (clamped to +-448; no abs-max
     # pass) and run the matmul fp8 x fp8 on the MXU with f32 accumulation.

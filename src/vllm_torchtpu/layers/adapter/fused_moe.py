@@ -15,15 +15,19 @@
 
 import enum
 import functools
+import inspect
 from collections.abc import Callable
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import torch
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 from torch_tpu._internal import pallas
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.kernels.collectives import combine_reduce_scatter as combine_rs
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     TpSlicedExperts,
     fused_moe_func,
@@ -966,6 +970,159 @@ def fused_moe_shared_e4m3_ready(
     return key in _fused_moe_shared_kernel_cache
 
 
+# Shared-in-combine op fused with the TP row reduce-scatter of its output
+# (TPU_MINIMAX_M3_COMBINE_RS, kernels/collectives/combine_reduce_scatter.py):
+# the shared-in-combine op's operands in its order, plus this rank's mesh
+# index last (where the qrs reduce-scatter op reads it), as a mesh op over
+# the qar_reduce_scatter op's mesh; returns this rank's [T / TP, H] rows of
+# the sum over ranks. Built once the reduce-scatter is armed, outside the
+# traced forward (the build reads the armed numpy layout table). Keyed on the
+# kernel statics only: the reduce-scatter is armed once per process.
+_fused_moe_shared_rs_cache: dict[tuple, Callable] = {}
+
+
+def _fused_moe_shared_rs_key(
+    *,
+    topk: int,
+    activation: str,
+    rhs_quant_dtype=None,
+    skip_padded_tokens: bool | None = None,
+    tp_dense: bool = False,
+    native_experts: int | None = None,
+    stacked: bool = False,
+    e4m3_rows: bool = False,
+) -> tuple:
+    if skip_padded_tokens is None:
+        skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
+    return (
+        topk,
+        activation,
+        rhs_quant_dtype,
+        skip_padded_tokens,
+        tp_dense,
+        native_experts,
+        stacked,
+        e4m3_rows,
+    )
+
+
+def _shared_rs_operand_names(
+    tp_dense: bool, stacked: bool, e4m3_rows: bool
+) -> list[str]:
+    """The shared-in-combine op's operands (`fused_moe_gmm_shared`'s call
+    order), then the rank."""
+    return (
+        ["hidden_states"]
+        + (["hidden_row_scale"] if e4m3_rows else [])
+        + ["w1", "w2", "w1_scale", "w2_scale", "topk_weights", "topk_ids",
+           "experts_start", "shared_act", "shared_w", "shared_scale"]
+        + (["tp_dense_w", "tp_dense_s"] if tp_dense else [])
+        + (["layer"] if stacked else [])
+        + ["rank"]
+    )
+
+
+def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None:
+    """Build the fused combine reduce-scatter op for these statics
+    (`_fused_moe_shared_rs_key`) over `armed`'s mesh
+    (`pallas_all_reduce.qrs_armed_for`)."""
+    cache_key = _fused_moe_shared_rs_key(**statics)
+    if cache_key in _fused_moe_shared_rs_cache:
+        return
+    (topk, activation, rhs_quant_dtype, skip_padded_tokens, tp_dense,
+     native_experts, stacked, e4m3_rows) = cache_key
+    spec = combine_rs.RowScatter.of(armed.qrs_tab, parts)
+    mesh = armed.mesh
+    axis = mesh.axis_names[0]
+    n = int(mesh.size)
+    names = _shared_rs_operand_names(tp_dense, stacked, e4m3_rows)
+    kw = dict(
+        topk=topk,
+        activation=activation,
+        use_ep=True,
+        use_sparse_core=envs.USE_MOE_SPARSE_CORE,
+        onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
+        reduce_scatter=spec,
+    )
+
+    def body(*args):
+        a = dict(zip(names, args))  # the TP-dense copy is unread, as in the unfused op
+        out = fused_moe_func(
+            a["hidden_states"],
+            a["w1"],
+            a["w2"],
+            a["w1_scale"],
+            a["w2_scale"],
+            None,
+            None,
+            a["topk_weights"],
+            a["topk_ids"],
+            a["experts_start"],
+            shared_act=a["shared_act"],
+            shared_w=a["shared_w"],
+            shared_scale=a["shared_scale"],
+            layer=a.get("layer"),
+            hidden_row_scale=a.get("hidden_row_scale"),
+            rs_rank=a["rank"],
+            **kw,
+        )
+        rows = a["hidden_states"].shape[0]
+        if out.shape != (rows // n, a["hidden_states"].shape[1]):
+            raise ValueError(
+                f"fused combine reduce-scatter gave {out.shape} for {rows} rows"
+            )
+        return out
+
+    # Every operand is this rank's tensor (sharded on the mesh axis) except
+    # experts_start: a 0-d value that differs per rank, passed as the
+    # shared-in-combine op takes it so both read the layer's buffers in one
+    # order. A 0-d array has no axis to shard: its spec is P(), and each
+    # device's shard_map body still reads its own buffer.
+    specs = tuple(P() if nm == "experts_start" else P(axis) for nm in names)
+    sharded = jax.shard_map(
+        body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
+    )
+
+    def fn(*args):
+        return sharded(
+            *(jax.device_put(x, NamedSharding(mesh, sp)) for x, sp in zip(args, specs))
+        )
+
+    # torch_tpu builds the op schema from the signature's annotations.
+    fn.__signature__ = inspect.Signature(
+        [
+            inspect.Parameter(
+                nm, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array
+            )
+            for nm in names
+        ],
+        return_annotation=jax.Array,
+    )
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        f"pallas::fused_moe_shared_rs_kernel_{_allocate_kernel_instance_id()}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=P(axis),
+    )
+    op.register_fake(
+        lambda x, *args: x.new_empty(
+            (x.shape[0] // n, x.shape[1]), dtype=torch.bfloat16
+        )
+    )
+    _fused_moe_shared_rs_cache[cache_key] = op
+
+
+def fused_moe_shared_rs_ready(**statics) -> bool:
+    """Whether the fused combine reduce-scatter op for these statics was
+    prebuilt: a traced forward must not build a jax_op on first use."""
+    return _fused_moe_shared_rs_key(**statics) in _fused_moe_shared_rs_cache
+
+
 def fused_moe_gmm_shared(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -986,6 +1143,7 @@ def fused_moe_gmm_shared(
     native_experts: int | None = None,
     layer: torch.Tensor | None = None,
     hidden_row_scale: torch.Tensor | None = None,
+    reduce_scatter=None,
 ) -> torch.Tensor:
     """``fused_moe_gmm`` (no biases) plus the shared expert's down projection
     ``bf16(shared_act @ bf16(shared_w)) * shared_scale``, added with the
@@ -994,9 +1152,52 @@ def fused_moe_gmm_shared(
     layer's TP-dense decode copy (packed weights, scales), passed through
     unread (`_fused_moe_shared_tp_dense_func`). ``hidden_row_scale`` (f32
     [T, 1], TPU_MOE_SP_E4M3_LHS): ``hidden_states`` is e4m3 rows with these
-    per-row scales (the op prebuilt with ``e4m3_rows=True``); bf16 out."""
+    per-row scales (the op prebuilt with ``e4m3_rows=True``); bf16 out.
+    ``reduce_scatter``: the armed qar_reduce_scatter record
+    (`pallas_all_reduce.qrs_armed_for`) of an EP step; the result is then
+    this rank's reduce-scattered rows of the sum over ranks, from one fused
+    combine + reduce-scatter kernel (the op prebuilt by
+    `prebuild_fused_moe_shared_rs_kernel`)."""
     use_ep = experts_start is not None
     e4m3_rows = hidden_row_scale is not None
+    if reduce_scatter is not None:
+        if not use_ep:
+            raise ValueError(
+                "the fused combine reduce-scatter needs expert parallelism"
+            )
+        statics = dict(
+            topk=topk,
+            activation=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            skip_padded_tokens=skip_padded_tokens,
+            tp_dense=tp_dense is not None,
+            native_experts=native_experts,
+            stacked=layer is not None,
+            e4m3_rows=e4m3_rows,
+        )
+        op = _fused_moe_shared_rs_cache.get(_fused_moe_shared_rs_key(**statics))
+        if op is None:
+            raise RuntimeError(
+                f"fused combine reduce-scatter op for {statics} was not prebuilt "
+                "(prebuild_fused_moe_shared_rs_kernel)"
+            )
+        return op(
+            hidden_states,
+            *((hidden_row_scale,) if e4m3_rows else ()),
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            experts_start,
+            shared_act,
+            shared_w,
+            shared_scale,
+            *(tp_dense or ()),
+            *(() if layer is None else (layer,)),
+            reduce_scatter.rank,
+        )
     op = _get_fused_moe_shared_custom_op(
         topk=topk,
         activation=activation,

@@ -8092,6 +8092,12 @@ class TPUModelRunner(GPUModelRunner):
             mkb_backbone.arm_ws(
                 self.model, self.num_tokens_paddings, self._mkb_route_large
             )
+        if envs.TPU_MINIMAX_M3_COMBINE_RS and envs.TPU_MINIMAX_M3_SP_QRS:
+            # After the Pallas all-reduce (the op runs over its qrs mesh) and
+            # the stacked layout (the op takes the layer's current operands).
+            from vllm_torchtpu.models.minimax_m3 import moe as minimax_m3_moe
+
+            minimax_m3_moe.arm_combine_rs(self.model)
         if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR > 0:
             from vllm_torchtpu.models.minimax_m3 import residual_ar
 

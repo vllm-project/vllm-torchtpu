@@ -92,6 +92,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
     prebuild_fused_moe_shared_kernel,
+    prebuild_fused_moe_shared_rs_kernel,
     requant_load_kmajor_fp4,
 )
 from vllm_torchtpu.layers.adapter.linear_common import quantized_matmul_fp4
@@ -794,6 +795,28 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             or enable_pipelined_collective_and_compute()
         )
 
+    def prebuild_shared_rs(self, layer: RoutedExperts, armed, parts: int) -> None:
+        """Build the ops `apply_monolithic_shared` takes with ``reduce_scatter``
+        (the armed qar_reduce_scatter record ``armed``), outside a traced
+        forward: the layer's current layout (stacked under the MK backbone),
+        on bf16 rows and, where its op is built, on e4m3 rows."""
+        layer = cast("TpuRoutedExperts", layer)
+        assert self._tpu_activation_str is not None
+        statics = dict(
+            topk=layer.moe_config.experts_per_token,
+            activation=self._tpu_activation_str,
+            tp_dense=moe_tp_dense.active(layer),
+            native_experts=moe_redundant.native_experts(layer),
+            stacked=mkb_layout.ep_row(layer) is not None,
+        )
+        e4m3 = [False]
+        if fused_moe_shared_e4m3_ready(use_ep=True, **statics):
+            e4m3.append(True)
+        for e4m3_rows in e4m3:
+            prebuild_fused_moe_shared_rs_kernel(
+                armed, parts=parts, e4m3_rows=e4m3_rows, **statics
+            )
+
     def apply_monolithic_shared(
         self,
         layer: RoutedExperts,
@@ -804,6 +827,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         shared_scale: torch.Tensor,
         rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         routing: tuple[torch.Tensor, torch.Tensor, bool] | None = None,
+        reduce_scatter=None,
     ) -> torch.Tensor:
         """apply_monolithic's GMM path plus the shared expert's down
         projection, added inside the TensorCore combine where it runs
@@ -814,7 +838,10 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         instead of ``x`` (routing still reads ``x``).
 
         ``routing``: `route_select`'s decision for x's rows, made elsewhere
-        (TPU_MINIMAX_M3_SP_LOCAL_ROUTE); ``router_logits`` is then None."""
+        (TPU_MINIMAX_M3_SP_LOCAL_ROUTE); ``router_logits`` is then None.
+
+        ``reduce_scatter``: as `fused_moe_gmm_shared`'s (TPU_MINIMAX_M3_COMBINE_RS,
+        its op built by `prebuild_shared_rs`)."""
         layer = cast("TpuRoutedExperts", layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None
@@ -861,6 +888,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 tp_dense=(moe_tp_dense.operands(layer) if tp_dense else None),
                 native_experts=native,
                 layer=mkb_layer,
+                reduce_scatter=reduce_scatter,
                 **row_kw,
             )
         return fused_moe_gmm_shared(
@@ -880,6 +908,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             # Same subgraph inputs as apply_monolithic's TP-dense op.
             tp_dense=(moe_tp_dense.operands(layer) if tp_dense else None),
             native_experts=native,
+            reduce_scatter=reduce_scatter,
             **row_kw,
         )
 
