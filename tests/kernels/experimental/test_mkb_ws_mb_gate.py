@@ -71,3 +71,13 @@ def test_r3_pre_operands(monkeypatch):
     got, xs = _derived(ops["norm_w_r3"])
     want = np.stack([np.asarray(jnp.asarray(x).reshape(1, -1).astype(jnp.float32)) for x in xs])
     assert np.array_equal(got, want)
+
+
+def test_kall_operands():
+    # the ws-c4 form: every layer KA (tw / ts stacks over all layers), EP stacks are 1-row stand-ins, bf16 gate copy
+    case = ws_mb.ws_period_kall_opt(8, C.served(layers=1, ctx=CTX, h=1024, is_=128), nl=8)
+    ops = _ops(case)
+    assert ops["tw_stk"].shape[0] == 8 and ops["ts_stk"].shape[0] == 8
+    assert all(o.shape[0] == 1 for n, o in ops.items() if n.startswith("ep_") and n.endswith("_stk"))
+    assert ops["gate_bf16_stk"].shape[0] == 8 and ops["gate_bf16_stk"].dtype == jnp.bfloat16
+    assert ws_mb.nka_of("kall", 8) == 8 and ws_mb._moe_of("kall", 7, 8) == "ka"

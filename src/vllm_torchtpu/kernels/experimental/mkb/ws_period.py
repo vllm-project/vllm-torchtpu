@@ -284,6 +284,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         assert [h_ for i, h_ in enumerate(ka_hbm) if i not in (ws_ka.TW_SLOT, ws_ka.TS_SLOT)] == \
             [h_ for i, h_ in enumerate(hbm_kind) if i not in (ws_ka.TW_SLOT, ws_ka.TS_SLOT)], (ka_hbm, hbm_kind)
     assert not ka_pre or not any(hbm_kind[i] for i, _ in KA_PRE), "WS_KA_PRE: an operand Kernel A takes from HBM"
+    # ka_all: the KA segment covers the whole program; the EP / TP tail stacks are then never read (stand-ins allowed)
+    ka_all = ka is not None and ka.lo == P.base and ka.hi == P.base + P.layers
 
     me_op = me.reshape(1).astype(I32)
     smem_tabs = [plan.vrank, *plan.runs, plan.work, plan.tile_info, plan.seq_pages, plan.nwork, plan.col_rows,
@@ -616,6 +618,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
 
             if ka is None:
                 moe_tail()
+            elif ka_all:  # every program layer is a KA layer (the ws-c4 form): no EP / TP tail body
+                ka_block(ka.parts.kern, kseg_scr, True)
             else:  # runtime branch on the traced layer: both MoE bodies per static j, the attention once
                 kin = ka.has(lay)
                 pl.when(kin)(lambda: ka_block(ka.parts.kern, kseg_scr, True))

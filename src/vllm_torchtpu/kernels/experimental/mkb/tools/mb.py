@@ -166,6 +166,9 @@ def _prof(chain, args, reps_arr, tag, hlo_text=None):
                         tl.append((round((e.start_ns - (last.start_ns if last else 0)) / 1e3, 2), round(e.duration_ns / 1e3, 2),
                                    e.name, ln.name))
         tl.sort()
+    # MB_PROF_DEVTL="mk_s26_routed,mk_s27_ar2": per device, those scopes' durations in order within the LAST call
+    # (one entry per layer): which rank is slow at each layer
+    devtl = dev_timeline(pd.planes, [k for k in os.environ.get("MB_PROF_DEVTL", "").split(",") if k])
     for plane in pd.planes:
         if not plane.name.startswith("/device:TPU:0") or "SparseCore" in plane.name:
             continue
@@ -200,6 +203,7 @@ def _prof(chain, args, reps_arr, tag, hlo_text=None):
             "prof_segops_us": {k: round(v / r, 2) for k, v in stop} if len(segs) > 1 else {},
             "prof_ops_n": len(ops), "prof_stat_names": stat_names or [],
             **({"prof_timeline": tl} if tl else {}),
+            **({"prof_dev_tl": devtl} if devtl else {}),
             **({"prof_dev_scopes_us": {dv: {k: round(v / r, 2) for k, v in sorted(x.items())}
                                        for dv, x in sorted(per_dev.items())}} if per_dev else {})}, out
 
@@ -325,6 +329,28 @@ def run_arm(spec, t, cfg, mesh, pool, a):
                 rec["one_prof_err"] = repr(e)[:300]
     del args
     return rec, cmp
+
+
+def dev_timeline(planes, keys):
+    """{device: {scope: [duration us, in start order]}} of the named scopes in each TPU device's last XLA module."""
+    out = {}
+    if not keys:
+        return out
+    for plane in planes:
+        m = re.match(r"/device:TPU:(\d+)$", plane.name)
+        if not m:
+            continue
+        mods = [e for ln in plane.lines if ln.name == "XLA Modules" for e in ln.events]
+        if not mods:
+            continue
+        last = max(mods, key=lambda e: e.start_ns)
+        end = last.start_ns + last.duration_ns
+        evs = sorted((e.start_ns, e.name, e.duration_ns) for ln in plane.lines if ln.name not in ("XLA Modules", "XLA Ops")
+                     for e in ln.events if e.name in keys and last.start_ns <= e.start_ns < end)
+        dv = out.setdefault(int(m.group(1)), {})
+        for _, nm, du in evs:
+            dv.setdefault(nm, []).append(round(du / 1e3, 2))
+    return out
 
 
 def _prof_one(one, args, feed, tag, hlo_text, calls):

@@ -214,6 +214,29 @@ def test_ws_period_ka_matches_layer_chain(served_interp, monkeypatch, t, opt):
                               _bits(np.asarray(ref[f"idx_{l:02d}"]).reshape(N, -1))), l
 
 
+@pytest.mark.parametrize("t", [8, 32])
+def test_ws_period_kall_matches_layer_chain(served_interp, monkeypatch, t):
+    """The ws-c4 form (moe="kall": every program layer Kernel A + its TP-dense experts, EP tail body not traced, 1-row
+    EP stand-ins) equals the per-layer chain (c32_split_layer + ws_ka.ka_moe) bitwise: qkv, residual, caches."""
+    _check_prologue(t)
+    cfg = _small(monkeypatch)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    pool = harness.Pool(mesh, seed=0)
+    ref = _run(ws_mb.ws_seq_kall(t, cfg, nl=NL), mesh, pool)
+    case = ws_mb.ws_period_kall_opt(t, cfg, nl=NL)
+    assert {o.name: o.shape[0] for o in case.operands}["ep_w13_stk"] == 1
+    got = _run(case, mesh, pool)
+    for k in ("qkv", "residual"):
+        assert np.isfinite(np.asarray(ref[k], np.float32)).all()
+        assert np.array_equal(_bits(ref[k]), _bits(got[k])), k
+    kv, idx = np.asarray(got["kv_stk"]), np.asarray(got["idx_stk"])
+    for l in range(NL):
+        assert np.array_equal(_bits(kv.reshape(N, NL, -1)[:, l]),
+                              _bits(np.asarray(ref[f"kv_{l:02d}"]).reshape(N, -1))), l
+        assert np.array_equal(_bits(idx.reshape(N, NL, -1)[:, l]),
+                              _bits(np.asarray(ref[f"idx_{l:02d}"]).reshape(N, -1))), l
+
+
 @pytest.mark.parametrize("t", [8, 16, 24, 32])
 def test_ka_moe_ws_form_matches_full_form(served_interp, t):
     """The KA segment's Kernel A build (qkvn_late: the qkv weight in a scope after the routed experts) equals the

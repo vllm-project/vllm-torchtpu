@@ -104,7 +104,14 @@ def _layer_ops(t, cfg, base_ops, l, moe="ep"):
 
 
 def _moe_of(moe, l, nl):
+    if moe == "kall":
+        return "ka"
     return ("ka" if l < n_ka(nl) else "ep") if moe == "mix" else moe
+
+
+def nka_of(moe, nl):
+    """KA layers of a program: every layer under "kall" (the ws-c4 form), the first n_ka under "mix"."""
+    return nl if moe == "kall" else n_ka(nl)
 
 
 def _operands(t, cfg, nl, stacked, moe="ep"):
@@ -135,6 +142,12 @@ def _operands(t, cfg, nl, stacked, moe="ep"):
         b = bs[0]
         ops.append(C.Operand(f"{fam}_stk", (len(bs), *b.shape), b.dtype, b.sharded, None, weight=b.weight,
                              stacked=True, stack=tuple(bs), donate=b.donate))
+    if moe == "kall":  # no EP layer: one-row EP stand-ins (the program's EP body is not traced; ep_stage reads shapes)
+        for o in B.ep32_operands(cfg, t, 0):
+            if o.name.startswith("ep_"):
+                b = _ren(o, 0)
+                ops.append(C.Operand(f"{b.name[:-3]}_stk", (1, *b.shape), b.dtype, b.sharded, None, weight=b.weight,
+                                     stacked=True, stack=(b,), donate=b.donate))
     if gate_bf16_on(moe):
         ops.append(_gate_bf16("gate_bf16_stk", tuple(fams["gate_w"])))
     if R3_PRE:  # the program's [L, 1, N] f32 small stacks, built at load time (served TPU_MINIMAX_M3_MK_WS_R3_STACKS)
@@ -154,7 +167,7 @@ R3_FAMS = ("norm_w", "bias", "sh_s1", "sh_s2", "so", "nxt_nw2", "nxt_sq")
 
 def gate_bf16_on(moe):
     """The router reads bf16(gate) (router_prec bf16): mixed programs always, EP ones under WS_GATE_BF16 (default)."""
-    return moe == "mix" or (moe == "ep" and os.environ.get("WS_GATE_BF16", "1") == "1")
+    return moe in ("mix", "kall") or (moe == "ep" and os.environ.get("WS_GATE_BF16", "1") == "1")
 
 
 def _gate_bf16(name, srcs):
@@ -247,9 +260,9 @@ def ws_period_fn(o, cfg, nl, moe="ep", bskip=None, pre=None):
                       moves=o["ep_rx_moves_stk"])
     ka = ka_ops = None
     offs = ()
-    if moe == "mix":  # layers [0, nka) Kernel A (tw / ts rows = lay), the rest EP (EP stack rows = lay - nka)
+    if moe in ("mix", "kall"):  # layers [0, nka) Kernel A (tw / ts rows = lay), the rest EP (rows = lay - nka)
         from vllm_torchtpu.kernels.experimental.mkb import ws_ka
-        nka = n_ka(nl)
+        nka = nka_of(moe, nl)
         tw, ts = o["tw_stk"], o["ts_stk"]
         ka = ws_ka.ka_stage(n=cfg.n, t=t, h=h, e=gate.shape[1], is2=o["sh_w1_stk"].shape[2], rows=tw.shape[2],
                             srows=ts.shape[2], f2=tw.shape[3], lo=0, hi=nka, rank_axis="x", nq=nq,
@@ -319,7 +332,7 @@ def ws_seq(t, cfg, nl=None, moe="ep"):
     sn = C._scale_name(cfg, 0)
     outs = ("qkv", "residual", sn, *[f"kv_{l:02d}" for l in range(nl)], *[f"idx_{l:02d}" for l in range(nl)])
     carry = {k: k for k in outs}
-    return C.Case("ws_seq" + {"tp": "_tp", "mix": "_ka"}.get(moe, ""), t, cfg, ops,
+    return C.Case("ws_seq" + {"tp": "_tp", "mix": "_ka", "kall": "_kall"}.get(moe, ""), t, cfg, ops,
                   functools.partial(ws_seq_fn, cfg=cfg, nl=nl, moe=moe), outs, carry,
                   compare=("qkv", "residual"), family="ws", meta=dict(pages=pages, layers=nl))
 
@@ -330,7 +343,7 @@ def ws_period(t, cfg, nl=None, moe="ep", bskip=None, pre=None, name=None):
     sn = C._scale_name(cfg, 0)
     outs = ("qkv", "residual", "kv_stk", "idx_stk", f"{sn}_stk")
     carry = {k: k for k in outs}
-    return C.Case(name or ("ws_period" + {"tp": "_tp", "mix": "_ka"}.get(moe, "") + ("_pre" if pre else "")), t, cfg, ops,
+    return C.Case(name or ("ws_period" + {"tp": "_tp", "mix": "_ka", "kall": "_kall"}.get(moe, "") + ("_pre" if pre else "")), t, cfg, ops,
                   functools.partial(ws_period_fn, cfg=cfg, nl=nl, moe=moe, bskip=bskip, pre=pre), outs, carry,
                   compare=("qkv", "residual"), family="ws", meta=dict(pages=pages, layers=nl))
 
@@ -378,3 +391,14 @@ def ws_period_ka(t, cfg, nl=None):
 def ws_period_ka_opt(t, cfg, nl=None):
     """ws_period_ka with the KA barrier skip + WS_KA_PRE (the served ws body options)."""
     return ws_period(t, cfg, nl, moe="mix", bskip=True, pre=True, name="ws_period_ka_opt")
+
+
+def ws_period_kall_opt(t, cfg, nl=None):
+    """The ws-c4 form: every program layer Kernel A with its TP-dense experts (no EP layer, no EP restack), the served
+    ws body options (KA barrier skip + WS_KA_PRE)."""
+    return ws_period(t, cfg, nl, moe="kall", bskip=True, pre=True, name="ws_period_kall_opt")
+
+
+def ws_seq_kall(t, cfg, nl=None):
+    """Reference of ws_period_kall_opt: per layer c32_split_layer, then Kernel A (ws_ka.ka_moe)."""
+    return ws_seq(t, cfg, nl, moe="kall")
