@@ -3400,6 +3400,15 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                         # Experimental TPU_DCP_MERGE_VSPACE_FUSED: the chunked
                         # merge builds its operand in V space (no pre-merge
                         # projection); same W_UV buffers as uv_first.
+                        # TPU_DCP_MERGE_VSPACE_PREQUANT: o_proj's fp8 dtype,
+                        # set at arming (`arm_oproj_prequant`).
+                        quant_dtype = getattr(
+                            layer, _cp_mla_attention.OPROJ_PREQUANT_DTYPE_ATTR, None
+                        )
+                        if not _cp_mla_attention.vspace_prequant_applies(
+                            partial, layer.W_UV_dcp_qrep, wire_dtype, quant_dtype
+                        ):
+                            quant_dtype = None
                         outputs = (
                             _cp_mla_attention.merge_lse_partials_scatter_heads_vspace(
                                 partial,
@@ -3407,8 +3416,18 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                 layer.W_UV_dcp_qrep,
                                 layer.W_UV_dcp_qrep_scale,
                                 wire_dtype=wire_dtype,
+                                quant_dtype=quant_dtype,
                             )
                         )
+                        if quant_dtype is not None:
+                            # Quantized for o_proj: the wrapper runs it on the
+                            # pair. The latent-merge buckets' W_UV, as below.
+                            q, s = outputs
+                            if envs.TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS > 0:
+                                s = _retain_buffers(
+                                    s, layer.W_UV, getattr(layer, "W_UV_scale", None)
+                                )
+                            return _cp_mla_attention.QuantizedMerge(q, s)
                     else:
                         partial, combine_w_uv = _uv_before_merge_partial(
                             partial,

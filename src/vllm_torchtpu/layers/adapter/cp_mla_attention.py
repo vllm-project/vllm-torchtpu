@@ -34,7 +34,7 @@ Each DCP rank stores a shard of the KV cache, so it can only produce a
 from __future__ import annotations
 
 import inspect
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -44,7 +44,10 @@ from torch_tpu._internal import pallas
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
-from vllm_torchtpu.kernels.lse_rescale import lse_rescale_quantize
+from vllm_torchtpu.kernels.lse_rescale import (
+    lse_rescale_quantize,
+    quantize_head_major_pieces,
+)
 from vllm_torchtpu.kernels.mla.project_uv import (
     can_use_fused_project_uv,
     can_use_fused_project_uv_vmem,
@@ -385,18 +388,41 @@ def vspace_fused_applies(
     return _merge_chunks(num_tokens) > 1
 
 
+# The attention layer's attribute naming o_proj's fp8 dtype where o_proj takes
+# the V-space merge pre-quantized (TPU_DCP_MERGE_VSPACE_PREQUANT; set by
+# mla_attention_op.arm_oproj_prequant).
+OPROJ_PREQUANT_DTYPE_ATTR = "_tpu_oproj_prequant_dtype"
+
+
+class QuantizedMerge(NamedTuple):
+    """The V-space merge handed to o_proj already quantized per token
+    (`merge_lse_partials_scatter_heads_vspace` with `quant_dtype`): `q`
+    `[T, H / world * V]` and its f32 `scale` `[T, 1]`, as o_proj's own
+    activation quant would compute them from the merged `[T, H / world, V]`."""
+
+    q: torch.Tensor
+    scale: torch.Tensor
+
+
 def merge_lse_partials_scatter_heads_vspace(
     output: torch.Tensor,
     lse: torch.Tensor,
     w_uv: torch.Tensor,
     w_uv_scale: torch.Tensor | None,
     wire_dtype: torch.dtype | None = None,
-) -> torch.Tensor:
+    quant_dtype: torch.dtype | None = None,
+) -> torch.Tensor | QuantizedMerge:
     """`merge_lse_partials_scatter_heads` on a bucket `vspace_fused_applies`
     takes, merging in V space: every chunk projects this rank's latent
     partial `[T, H, C]` through W_UV `[H, C, V]` for all `H` heads, weights it
     and reduce-scatters the V-wide result. Returns `[T, H / world, V]`, this
-    rank's heads already through W_UV."""
+    rank's heads already through W_UV.
+
+    `quant_dtype` (o_proj's fp8 weight dtype; `vspace_prequant_applies`):
+    return the merge quantized per token for o_proj instead, built from the
+    chunks' head-major reduce-scatter outputs in one pass, so the merge's
+    head-major -> token-major copies and o_proj's own amax and convert passes
+    over the bf16 result go away. Bit for bit o_proj's own quant."""
     group = get_dcp_group()
     narrow = envs.TPU_DCP_RS_OUT_PRECISION
     rs_dtype = (wire_dtype or output.dtype) if narrow else None
@@ -405,11 +431,52 @@ def merge_lse_partials_scatter_heads_vspace(
     if output.dtype == torch.bfloat16 and lse_rs_applies(
         tokens, chunks, heads, latent, w_uv.shape[-1], w_uv.element_size()
     ):
+        assert quant_dtype is None, "vspace_prequant_applies excludes the lse RS"
         return _retain_rank(_merge_lse_rs(output, lse, w_uv, w_uv_scale, chunks))
     merged = _merge_chunked(
-        output, lse, group, chunks, rs_dtype=rs_dtype, vspace=(w_uv, w_uv_scale)
+        output,
+        lse,
+        group,
+        chunks,
+        rs_dtype=rs_dtype,
+        vspace=(w_uv, w_uv_scale),
+        quant_dtype=quant_dtype,
     )
+    if isinstance(merged, QuantizedMerge):
+        return QuantizedMerge(merged.q, _retain_rank(merged.scale))
     return _retain_rank(merged)
+
+
+def vspace_prequant_applies(
+    output: torch.Tensor,
+    w_uv: torch.Tensor,
+    wire_dtype: torch.dtype | None,
+    quant_dtype: torch.dtype | None,
+) -> bool:
+    """Whether `merge_lse_partials_scatter_heads_vspace` can hand this
+    bucket to o_proj quantized (TPU_DCP_MERGE_VSPACE_PREQUANT): a chunked
+    V-space merge (not the lse reduce-scatter) whose reduce-scatter wire is
+    the partial's bf16, so the pieces are the values o_proj would quantize.
+    Fixed at trace time on the static bucket size."""
+    if quant_dtype is None or not envs.TPU_DCP_MERGE_VSPACE_PREQUANT:
+        return False
+    tokens, heads, latent = output.shape
+    chunks = _merge_chunks(tokens)
+    if output.dtype != torch.bfloat16 or lse_rs_applies(
+        tokens, chunks, heads, latent, w_uv.shape[-1], w_uv.element_size()
+    ):
+        return False
+    rs_dtype = (wire_dtype or output.dtype) if envs.TPU_DCP_RS_OUT_PRECISION else None
+    wire = torch.bfloat16 if envs.TPU_DCP_MERGE_RS_BF16 == 1 else rs_dtype
+    group = get_dcp_group()
+    return (
+        chunks in _PREQUANT_OPS
+        and wire == torch.bfloat16
+        and group is not None
+        and heads % int(group.world_size) == 0
+        and (tokens // chunks) % 16 == 0
+        and w_uv.shape[-1] % 128 == 0
+    )
 
 
 # The log-sum-exp reduce-scatter ops over the DCP mesh (TPU_DCP_MERGE_LSE_RS),
@@ -646,10 +713,12 @@ def _merge_chunked(
     chunks: int,
     rs_dtype: torch.dtype | None = None,
     vspace: tuple[torch.Tensor, torch.Tensor | None] | None = None,
-) -> torch.Tensor:
+    quant_dtype: torch.dtype | None = None,
+) -> torch.Tensor | QuantizedMerge:
     """The reduce-scatter merge (`cp_lse_ag_out_rs`) over `chunks`
     independent token chunks. `vspace` (TPU_DCP_MERGE_VSPACE_FUSED):
-    `(W_UV, scale)` over every head; the result is `[T, H / world, V]`.
+    `(W_UV, scale)` over every head; the result is `[T, H / world, V]`, or
+    with `quant_dtype` its per-token quant (`_join_pieces`).
 
     Every token's merge depends on its own row alone (the lse all-gather,
     logsumexp, weight and reduce-scatter sum all run per token), so splitting
@@ -663,7 +732,7 @@ def _merge_chunked(
     step = output.shape[0] // chunks
     if _lse_gathered_once(output.shape[0]):
         return _merge_chunked_lse_gathered(
-            output, lse, group, chunks, rs_dtype, vspace=vspace
+            output, lse, group, chunks, rs_dtype, vspace=vspace, quant_dtype=quant_dtype
         )
     if envs.TPU_DCP_MERGE_RS_BF16 or envs.TPU_DCP_MERGE_WEIGHTED_HM or vspace:
         # `cp_lse_ag_out_rs` op for op, except the scatter-sum's wire dtype
@@ -681,9 +750,10 @@ def _merge_chunked(
                     rs_dtype,
                     vspace=vspace,
                     piece=(c, chunks),
+                    head_major=quant_dtype is not None,
                 )
             )
-        return torch.cat(pieces, dim=0)
+        return _join_pieces(pieces, quant_dtype)
     pieces = [
         cp_lse_ag_out_rs(
             output[c * step : (c + 1) * step],
@@ -746,17 +816,20 @@ def _weighted_reduce_scatter(
     rs_dtype: torch.dtype | None = None,
     vspace: tuple[torch.Tensor, torch.Tensor | None] | None = None,
     piece: tuple[int, int] = (0, 1),
+    head_major: bool = False,
 ) -> torch.Tensor:
     """`cp_lse_ag_out_rs` after its lse gather, op for op, on `output`'s row
     block `piece` (`_row_block`): `lses` is `[world, T, H]` for exactly those
     `T` rows. `vspace` (TPU_DCP_MERGE_VSPACE_FUSED): the operand is built in
-    V space, reading the rows in place."""
+    V space, reading the rows in place; `head_major` keeps the
+    reduce-scatter's `[H / world, T, V]` (`_weighted_reduce_scatter_vspace`)."""
     merged_lse = torch.logsumexp(lses, dim=0)
     if vspace is not None:
         weight = torch.exp(lse_f32 - merged_lse)
         return _weighted_reduce_scatter_vspace(
-            output, weight, vspace, group, rs_dtype, piece=piece
+            output, weight, vspace, group, rs_dtype, piece=piece, head_major=head_major
         )
+    assert not head_major, "head_major is the V-space merge's"
     output = _row_block(output, piece)
     # The heads-major operand feeds the f32 or the bf16 (RS_BF16=1)
     # reduce-scatter; RS_BF16=2's all-to-all keeps the tokens-major operand.
@@ -813,6 +886,7 @@ def _weighted_reduce_scatter_vspace(
     group: Any,
     rs_dtype: torch.dtype | None = None,
     piece: tuple[int, int] = (0, 1),
+    head_major: bool = False,
 ) -> torch.Tensor:
     """`[N, H, C]` partial, f32 `[T, H]` weights of its row block `piece`
     (`_row_block`), `(W_UV [H, C, V], scale)` -> this rank's
@@ -821,7 +895,8 @@ def _weighted_reduce_scatter_vspace(
     the operand built heads-major in one computation (TPU_DCP_MERGE_VSPACE_FUSED).
     The kernel reads the block's rows in place: slicing them here would make
     XLA copy each block out of the partial before the call.
-    Wire dtype as `_weighted_reduce_scatter_heads_major`'s."""
+    Wire dtype as `_weighted_reduce_scatter_heads_major`'s. `head_major`
+    returns the reduce-scatter's own `[H / world, T, V]` in the wire dtype."""
     w_uv, w_uv_scale = vspace
     wire = torch.bfloat16 if envs.TPU_DCP_MERGE_RS_BF16 == 1 else rs_dtype
     wire = wire or torch.float32
@@ -841,7 +916,68 @@ def _weighted_reduce_scatter_vspace(
             v = v * w_uv_scale.to(torch.float32).reshape(v.shape[0], 1, -1)
         w = weight.to(torch.float32).transpose(0, 1).unsqueeze(-1)
         x = torch.where(w > 0, v * w, torch.zeros_like(v)).to(wire)
-    return group.reduce_scatter(x.contiguous(), dim=0).transpose(0, 1).to(output.dtype)
+    scattered = group.reduce_scatter(x.contiguous(), dim=0)
+    if head_major:
+        return scattered
+    return scattered.transpose(0, 1).to(output.dtype)
+
+
+def _join_pieces(
+    pieces: list[torch.Tensor], quant_dtype: torch.dtype | None
+) -> torch.Tensor | QuantizedMerge:
+    """The chunked merge's result from its chunks' outputs: concatenated, or
+    with `quant_dtype` the head-major pieces quantized per token for o_proj
+    in one pass (`quantize_head_major_pieces`)."""
+    if quant_dtype is None:
+        return torch.cat(pieces, dim=0)
+    q, scale = _PREQUANT_OPS[len(pieces)](
+        *pieces, str(quant_dtype).removeprefix("torch.")
+    )
+    return QuantizedMerge(q, scale)
+
+
+def _prequant_signature(pieces: int, annotation) -> inspect.Signature:
+    """(p0, ..., p{pieces - 1}, out_dtype): a torch custom op takes no varargs."""
+    params = [
+        inspect.Parameter(
+            f"p{i}", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
+        )
+        for i in range(pieces)
+    ]
+    params.append(
+        inspect.Parameter(
+            "out_dtype", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=str
+        )
+    )
+    return inspect.Signature(params, return_annotation=tuple[annotation, annotation])
+
+
+def _register_prequant(pieces: int):
+    def fn(*args):
+        return tuple(quantize_head_major_pieces(args[:-1], args[-1]))
+
+    def fake(*args):
+        parts, out_dtype = args[:-1], args[-1]
+        heads, rows, dim = parts[0].shape
+        tokens = rows * len(parts)
+        return (
+            parts[0].new_empty((tokens, heads * dim), dtype=getattr(torch, out_dtype)),
+            parts[0].new_empty((tokens, 1), dtype=torch.float32),
+        )
+
+    # The op registry types the torch schema from the signature.
+    # pyrefly: ignore[missing-attribute]
+    fn.__signature__ = _prequant_signature(pieces, jax.Array)
+    # pyrefly: ignore[missing-attribute]
+    fake.__signature__ = _prequant_signature(pieces, torch.Tensor)
+    op = pallas.jax_op(f"pallas::quantize_head_major_pieces_{pieces}", fn)
+    op.register_fake(fake)
+    return op
+
+
+# Chunk count -> the per-token quant of the chunked V-space merge for o_proj
+# (TPU_DCP_MERGE_VSPACE_PREQUANT); registered at import, never in a trace.
+_PREQUANT_OPS = {pieces: _register_prequant(pieces) for pieces in (2, 4, 8)}
 
 
 def _weighted_reduce_scatter_heads_major(
@@ -884,7 +1020,8 @@ def _merge_chunked_lse_gathered(
     chunks: int,
     rs_dtype: torch.dtype | None = None,
     vspace: tuple[torch.Tensor, torch.Tensor | None] | None = None,
-) -> torch.Tensor:
+    quant_dtype: torch.dtype | None = None,
+) -> torch.Tensor | QuantizedMerge:
     """`_merge_chunked` with one lse all-gather for every chunk
     (`TPU_DCP_MERGE_CHUNKED_LSE_AG`).
 
@@ -924,9 +1061,10 @@ def _merge_chunked_lse_gathered(
                 rs_dtype,
                 vspace=vspace,
                 piece=(c, chunks),
+                head_major=quant_dtype is not None,
             )
         )
-    return torch.cat(pieces, dim=0)
+    return _join_pieces(pieces, quant_dtype)
 
 
 def _fake_lse_rescale_quantize(

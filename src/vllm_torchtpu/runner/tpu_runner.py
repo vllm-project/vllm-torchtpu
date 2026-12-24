@@ -6446,6 +6446,18 @@ class TPUModelRunner(GPUModelRunner):
 
             prefill_token_split.arm(self.model, self.num_tokens_paddings)
 
+        # After the prefill split: a split model keeps o_proj's own quant.
+        if envs.TPU_DCP_MERGE_VSPACE_PREQUANT:
+            from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+                arm_oproj_prequant,
+            )
+
+            logger.info(
+                "TPU_DCP_MERGE_VSPACE_PREQUANT: %d MLA layers hand o_proj the "
+                "V-space merge quantized",
+                arm_oproj_prequant(self.model),
+            )
+
         # Last: after every hook above that reads the draft's MoE (the drafter
         # load, the fused MoE decode, moe_tp_decode and its nvfp4 arming, the
         # prequant pairing and the prefill split), and before the KV cache is

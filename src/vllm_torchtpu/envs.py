@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_LSE_ROW_PAIRS: bool = False
     TPU_DCP_MERGE_LSE_RS: bool = False
     TPU_DCP_MERGE_LSE_RS_MAX_TOKENS: int = 2048
+    TPU_DCP_MERGE_VSPACE_PREQUANT: bool = True
     TPU_LSE_RS_NATIVE_FP8_WEIGHT: bool = False
     TPU_DCP_MLA_OPROJ_ALL_REDUCE: bool = False
     TPU_DCP_MLA_TOKEN_SPLIT: bool = False
@@ -1099,6 +1100,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it; 0 = no cap.
     "TPU_DCP_MERGE_LSE_RS_MAX_TOKENS": env_nonnegative_int(
         "TPU_DCP_MERGE_LSE_RS_MAX_TOKENS", 2048
+    ),
+    # With TPU_DCP_MERGE_VSPACE_FUSED on a chunked bucket with a bf16
+    # reduce-scatter wire, where o_proj is a per-channel fp8 linear: the merge
+    # hands o_proj its result already quantized per token, built from the
+    # chunks' head-major reduce-scatter outputs in one Pallas pass, instead of
+    # copying them token-major for o_proj to quantize. Bit-identical.
+    "TPU_DCP_MERGE_VSPACE_PREQUANT": env_bool(
+        "TPU_DCP_MERGE_VSPACE_PREQUANT", default=True
     ),
     # With TPU_DCP_MERGE_LSE_RS: multiply bf16 partials directly against fp8_e4m3fn
     # W_UV on MXU instead of casting W_UV to bf16 inside every chunk iteration.

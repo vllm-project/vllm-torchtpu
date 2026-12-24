@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Pallas `lse_rescale_head_major` and `lse_rescale_quantize` vs the XLA
-expressions they replace."""
+"""Pallas `lse_rescale_head_major`, `lse_rescale_quantize` and
+`quantize_head_major_pieces` vs the XLA expressions they replace."""
 
 import jax
 import jax.numpy as jnp
@@ -22,6 +22,7 @@ import pytest
 from vllm_torchtpu.kernels.lse_rescale import (
     lse_rescale_head_major,
     lse_rescale_quantize,
+    quantize_head_major_pieces,
 )
 from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
 
@@ -92,4 +93,48 @@ def test_quantized_matches_reference(tokens, heads, dim):
     # next FP8 step: an eighth of it, or the subnormal step, scale / 512.
     np.testing.assert_array_less(
         np.abs(got - want), np.abs(want) / 8 + np.asarray(scale) / 256
+    )
+
+
+@pytest.mark.parametrize(
+    "interpret", [True, pytest.param(False, marks=pytest.mark.tpu_test)]
+)
+@pytest.mark.parametrize(
+    ("pieces", "heads", "rows", "dim"),
+    [(8, 32, 512, 256), (2, 32, 1024, 256), (3, 16, 48, 128)],
+)
+def test_pieces_quantize_is_o_proj_quant_bit_for_bit(
+    pieces, heads, rows, dim, interpret
+):
+    """The head-major merge pieces, quantized per token in one pass, are
+    bitwise `quantize_tensor` of their token-major concatenation (an all-zero
+    token included); a piece out of order is not."""
+    rng = np.random.default_rng(pieces * rows + heads)
+    parts = [
+        jnp.array(
+            rng.standard_normal((heads, rows, dim))
+            * np.exp(rng.standard_normal((1, rows, 1))),
+            jnp.bfloat16,
+        )
+        for _ in range(pieces)
+    ]
+    parts[0] = parts[0].at[:, 5, :].set(0)
+    q, scale = quantize_head_major_pieces(
+        tuple(parts), "float8_e4m3fn", interpret=interpret
+    )
+    tokens_major = jnp.concatenate([p.transpose(1, 0, 2) for p in parts])
+    ref_q, ref_scale = quantize_tensor(
+        tokens_major.reshape(pieces * rows, heads * dim), jnp.float8_e4m3fn
+    )
+    np.testing.assert_array_equal(
+        np.asarray(q).view(np.uint8), np.asarray(ref_q).view(np.uint8)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(scale).view(np.uint32), np.asarray(ref_scale).view(np.uint32)
+    )
+    swapped, _ = quantize_head_major_pieces(
+        (parts[1], parts[0], *parts[2:]), "float8_e4m3fn", interpret=interpret
+    )
+    assert not np.array_equal(
+        np.asarray(swapped).view(np.uint8), np.asarray(ref_q).view(np.uint8)
     )
