@@ -1347,6 +1347,7 @@ def _build_push_moe_kernel(
                             w1b=w1b_row,
                             after_gate_up=after_gate_up,
                             after_down_dot=after_down_dot,
+                            interleave_act=not has_w1_bias,
                             logical_intermediate_size=(
                                 effective_inter if trim_gate_up_padding else None
                             ),
@@ -1608,9 +1609,9 @@ def _build_push_moe_kernel(
             pushes is otherwise idle: between two visits they ran serially
             (about 70 bundles per destination). The commits of the previous
             visit's last tile (`pending` blocks on `parity`) are waited after
-            the gate/up contraction, a whole contraction after they were
-            issued; destination d's run goes out after down output chunk
-            d * chunks // ep."""
+            the gate/up contraction and its activation, a whole contraction
+            after they were issued; destination d's run goes out after down
+            output chunk d * chunks // ep."""
             prev = visit_sm[jnp.maximum(visit_i - 1, 0)]
             chunks = hidden // FP4_OUTPUT_CHUNK
 

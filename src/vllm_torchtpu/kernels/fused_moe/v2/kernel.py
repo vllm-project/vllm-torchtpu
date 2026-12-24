@@ -188,6 +188,25 @@ def _apply_act(gate, up, act_fn):
     )
 
 
+def _activated_chunk(gate, up, act_fn, amax):
+    """One column chunk of the intermediate rows, as bf16, and the running
+    row maximum with it folded in."""
+    chunk = _apply_act(gate, up, act_fn).astype(jnp.bfloat16)
+    chunk_amax = _absmax_rows(chunk)
+    return chunk, chunk_amax if amax is None else jnp.maximum(amax, chunk_amax)
+
+
+def _requantized_rows(mid_chunks, amax):
+    """The intermediate rows' chunks quantized against their row maximum, as
+    one left-hand side, and the row scale the down matmul's result owes."""
+    mid_scale, mid_sinv, usable = _row_scale(amax)
+    sinv_bf16 = mid_sinv.astype(jnp.bfloat16)
+    mid_q = jnp.concatenate(
+        [_quant_apply(chunk, sinv_bf16, usable) for chunk in mid_chunks], axis=-1
+    )
+    return mid_q, mid_scale
+
+
 def routed_rows_bound(tile_m, rows_alloc, g_local, ep):
     """The rows a shard's experts can be routed, from its slab size.
 
@@ -415,19 +434,14 @@ def _intermediate_rows(
         if w1b is not None:
             gate = gate + w1b[:, c0:c1]
             up = up + w1b[:, inter + c0 : inter + c1]
-        chunk = _apply_act(gate, up, act_fn).astype(jnp.bfloat16)
-        mid_chunks.append(chunk)
         if requantize:
-            chunk_amax = _absmax_rows(chunk)
-            amax = chunk_amax if amax is None else jnp.maximum(amax, chunk_amax)
+            chunk, amax = _activated_chunk(gate, up, act_fn, amax)
+        else:
+            chunk = _apply_act(gate, up, act_fn).astype(jnp.bfloat16)
+        mid_chunks.append(chunk)
     if not requantize:
         return jnp.concatenate(mid_chunks, axis=-1), None
-    mid_scale, mid_sinv, usable = _row_scale(amax)
-    sinv_bf16 = mid_sinv.astype(jnp.bfloat16)
-    mid_q = jnp.concatenate(
-        [_quant_apply(chunk, sinv_bf16, usable) for chunk in mid_chunks], axis=-1
-    )
-    return mid_q, mid_scale
+    return _requantized_rows(mid_chunks, amax)
 
 
 def _chunked_dot(lhs, rhs_chunk, n_chunks, kb):
@@ -482,6 +496,7 @@ def expert_ffn_blockscale(
     after_gate_up=None,
     after_down_dot=None,
     logical_intermediate_size=None,
+    interleave_act=False,
 ):
     """One expert's FFN on block-scaled weights: the same body as
     expert_ffn_fp8 with each matmul summed over contraction blocks carrying
@@ -496,6 +511,13 @@ def expert_ffn_blockscale(
     Nothing below depends on what the block was stored as; every other line
     here runs on either, and a block-scaled integer-four form would reuse
     this body verbatim with a different bitcast in the reader.
+
+    `interleave_act` contracts gate output chunk c and up output chunk c back
+    to back and applies the activation to each pair as soon as it exists,
+    instead of the whole gate/up contraction followed by the whole
+    activation: the vector work then sits among the next pairs' matrix
+    pushes rather than in a stretch where the matrix unit has nothing to do.
+    Same per-element arithmetic and the same row maximum, so the same bits.
     """
     # Padding elision adapted from vllm-project/vllm-torchtpu PR #2160.
     # Keep decode height rungs and cross-expert prefetch unchanged.
@@ -503,9 +525,9 @@ def expert_ffn_blockscale(
     inter = w1s_blocks.shape[-1] // 2
     hidden = w2s_blocks.shape[-1]
 
-    def contract(lhs, rhs_block, scales, n_blocks, n_out, *, down=False):
+    def contract(lhs, rhs_block, scales, n_blocks, n_out, *, down=False, n_lo=0):
         chunks = []
-        for n_start in range(0, n_out, FP4_OUTPUT_CHUNK):
+        for n_start in range(n_lo, n_out, FP4_OUTPUT_CHUNK):
             n_end = min(n_start + FP4_OUTPUT_CHUNK, n_out)
             if (
                 not down
@@ -539,18 +561,50 @@ def expert_ffn_blockscale(
             chunks.append(acc)
         return jnp.concatenate(chunks, axis=-1)
 
-    acc1 = contract(act_q, w1_block, w1s_blocks, n_blocks1, 2 * inter)
-    if after_gate_up is not None:
-        after_gate_up()
-    mid_q, mid_scale = _intermediate_rows(
-        acc1,
-        act_scale,
-        inter,
-        w1s=None,
-        act_fn=act_fn,
-        w1b=w1b,
-        logical_intermediate_size=logical_intermediate_size,
-    )
+    def interleaved_intermediate():
+        """_intermediate_rows' result, one gate/up output chunk pair at a
+        time (four-bit: the block scales are already in the sums)."""
+        if w1b is not None:
+            raise NotImplementedError("interleave_act takes no gate/up bias")
+        active = (
+            inter if logical_intermediate_size is None else logical_intermediate_size
+        )
+        mids, amax = [], None
+        for c0 in range(0, active, FP4_OUTPUT_CHUNK):
+            width = min(FP4_OUTPUT_CHUNK, active - c0)
+            # Gate first, then up: the pair's contractions run in this order.
+            gate = contract(act_q, w1_block, w1s_blocks, n_blocks1, c0 + width, n_lo=c0)
+            up = contract(
+                act_q,
+                w1_block,
+                w1s_blocks,
+                n_blocks1,
+                inter + c0 + width,
+                n_lo=inter + c0,
+            )
+            if act_scale is not None:
+                gate, up = gate * act_scale, up * act_scale
+            chunk, amax = _activated_chunk(gate, up, act_fn, amax)
+            mids.append(chunk)
+        if after_gate_up is not None:
+            after_gate_up()
+        return _requantized_rows(mids, amax)
+
+    if interleave_act:
+        mid_q, mid_scale = interleaved_intermediate()
+    else:
+        acc1 = contract(act_q, w1_block, w1s_blocks, n_blocks1, 2 * inter)
+        if after_gate_up is not None:
+            after_gate_up()
+        mid_q, mid_scale = _intermediate_rows(
+            acc1,
+            act_scale,
+            inter,
+            w1s=None,
+            act_fn=act_fn,
+            w1b=w1b,
+            logical_intermediate_size=logical_intermediate_size,
+        )
     acc2 = contract(mid_q, w2_block, w2s_blocks, n_blocks2, hidden, down=True)
     return acc2, mid_scale
 
