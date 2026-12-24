@@ -342,8 +342,13 @@ def step_window() -> None:
             logger.info(
                 "ADMIT_OFF admitted=%d pulled=%d backout=%d ineligible=%d "
                 "held=%d reissued=%d admit_ms_mean=%.3f",
-                stats["admitted"], stats["pulled"], stats["backout"],
-                stats["ineligible"], stats["held"], stats["reissued"], mean_ms,
+                stats["admitted"],
+                stats["pulled"],
+                stats["backout"],
+                stats["ineligible"],
+                stats["held"],
+                stats["reissued"],
+                mean_ms,
             )
     finally:
         _state["busy"] = False
