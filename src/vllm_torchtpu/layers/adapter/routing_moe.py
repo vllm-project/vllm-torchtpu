@@ -1211,8 +1211,9 @@ def routes_in_op(layer) -> bool:
 class SharedExpert:
     """A replicated shared expert (vLLM's Qwen2MoeMLP) as the routed shared op
     takes it: the per-token gate sigmoid(shared_expert_gate(x)) [tokens, 1]
-    bf16, gate_up's FP8 weight [hidden, 2I] (gate | up columns) and gmm_v2
-    block scales [1, hidden / 512, 1, 2I], and down's bf16 weight [I, hidden]."""
+    bf16 (or on every lane of [tokens, 128]), gate_up's FP8 weight [hidden, 2I]
+    (gate | up columns) and gmm_v2 block scales [1, hidden / 512, 1, 2I], and
+    down's bf16 weight [I, hidden]."""
 
     gate: torch.Tensor
     w13: torch.Tensor

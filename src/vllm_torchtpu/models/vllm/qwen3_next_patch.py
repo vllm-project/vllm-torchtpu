@@ -116,26 +116,43 @@ def patched_decoder_layer_forward(
                 self.attn_layer_scale.to(hidden_states.dtype) + 1
             )
 
+    # The MoE runner that runs this bucket's post-attention tail in the
+    # attention all-reduce (VllmMoERunner.forward_post_attention_tail), if any.
+    tail = None
+    if replicated:
+        # Deferred like fp8's: routing_moe imports torch.tpu's Pallas bridge.
+        from vllm_torchtpu.layers.adapter import routing_moe
+
+        runner = getattr(self.mlp, "experts", None)
+        with routing_moe.replicated_tokens():
+            if getattr(runner, "post_attention_tail_in_op", lambda _: False)(
+                hidden_states
+            ):
+                tail = runner
+
     if sharded:
         _check_tokens_divide_by_tp(full_num_tokens)
         hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
-    elif replicated:
+    elif replicated and tail is None:
         hidden_states = tensor_model_parallel_all_reduce(hidden_states)
 
     # Fully Connected
-    hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+    if tail is not None:
+        with routing_moe.replicated_tokens():
+            hidden_states, residual = tail.forward_post_attention_tail(
+                hidden_states, residual, self.post_attention_layernorm.weight
+            )
+    else:
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
     if sharded:
         hidden_states = self.mlp(
             hidden_states,
             already_sequence_parallel=True,
         )
-    elif replicated:
-        # Deferred like fp8's: routing_moe imports torch.tpu's Pallas bridge.
-        from vllm_torchtpu.layers.adapter import routing_moe
-
+    elif replicated and tail is None:
         with routing_moe.replicated_tokens():
             hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
-    else:
+    elif not replicated:
         hidden_states = self.mlp(hidden_states)
 
     if self.layer_scale:

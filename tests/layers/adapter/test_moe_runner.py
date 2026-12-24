@@ -245,3 +245,42 @@ def test_binder_hooks_the_layer_route_reads(capture_runner):
 
     assert len(calls) == 1
     assert calls[0][0] == 7 and calls[0][1] is ids
+
+
+def _tail_runner(*, router_flipped=True, gate_shape=(1, 64), gate_flipped=False):
+    """What VllmMoERunner._tail_refusal reads: a router and a shared expert
+    gate as the TPU linear methods store them (the router flipped [H, E];
+    the gate unquantized [1, H] by vLLM's own method, or flipped [H, 1])."""
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+    def linear(shape, flipped):
+        lin = SimpleNamespace(
+            weight=torch.zeros(shape, dtype=torch.bfloat16), bias=None
+        )
+        setattr(lin, WEIGHT_FLIPPED_ATTR, flipped)
+        return lin
+
+    return SimpleNamespace(
+        _shared_expert_armed=True,
+        _shared_experts=SimpleNamespace(
+            _layer=SimpleNamespace(expert_gate=linear(gate_shape, gate_flipped))
+        ),
+        gate=linear((64, 16), router_flipped),
+        moe_config=SimpleNamespace(hidden_dim=64),
+        routed_experts=SimpleNamespace(global_num_experts=16),
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs, refused",
+    [
+        ({}, False),
+        ({"gate_shape": (64, 1), "gate_flipped": True}, False),
+        ({"gate_shape": (64, 1)}, True),  # unflipped but stored K-major: no
+        ({"router_flipped": False}, True),
+    ],
+    ids=["gate_vllm_layout", "gate_k_major", "gate_wrong_layout", "router_n_major"],
+)
+def test_post_attention_tail_takes_either_shared_gate_layout(kwargs, refused):
+    reason = VllmMoERunner._tail_refusal(_tail_runner(**kwargs))
+    assert (reason is not None) is refused, reason

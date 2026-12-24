@@ -121,6 +121,7 @@ if TYPE_CHECKING:
     RMOE_GMM_VMEM_USAGE_FRACTION: float | None = None
     TPU_ROUTING_MOE_EXPERT_SPLIT: int = 1
     TPU_ROUTING_MOE_SHARED_EXPERT: bool = True
+    TPU_POST_ATTENTION_TAIL: bool = True
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -960,6 +961,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # its weights streamed beside the gather (kernels/shared_expert_stream.py);
     # 0 keeps the shared expert on the MoE runner.
     "TPU_ROUTING_MOE_SHARED_EXPERT": env_bool("TPU_ROUTING_MOE_SHARED_EXPERT", True),
+    # Layers whose replicated-token routing MoE runs the shared expert (above)
+    # also run their attention all-reduce, residual norm, router and shared
+    # expert gate as one staged all-reduce with an epilogue
+    # (kernels/post_attention_tail.py). 0 keeps them as separate ops.
+    "TPU_POST_ATTENTION_TAIL": env_bool("TPU_POST_ATTENTION_TAIL", True),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.

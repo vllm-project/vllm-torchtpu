@@ -13,8 +13,10 @@
 # limitations under the License.
 """Pin upstream Qwen3.5 MoE forwards and verify trace-stable SP forward patch."""
 
+import contextlib
 import hashlib
 import inspect
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -257,6 +259,222 @@ def test_patched_decoder_layer_forward_replicated_tokens(monkeypatch):
     torch.testing.assert_close(patched_r, residual + hidden * 0.05 + attn * 0.1)
     assert seen == [(True, {"already_sequence_parallel": True})]
     assert not routing_moe._replicated_tokens
+
+
+class _TailRunner:
+    """A MoE runner that runs the post-attention tail."""
+
+    def __init__(self, seen):
+        self.seen = seen
+
+    def post_attention_tail_in_op(self, hidden_states):
+        return routing_moe._replicated_tokens
+
+    def forward_post_attention_tail(self, partial, residual, norm_weight):
+        self.seen.append((routing_moe._replicated_tokens, norm_weight))
+        return partial * 2.0, residual + partial
+
+
+def test_patched_decoder_layer_forward_post_attention_tail(monkeypatch):
+    """A bucket whose runner runs the post-attention tail hands it the
+    partial rows: no separate all-reduce or norm, the tail inside
+    replicated_tokens()."""
+    monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", 16)
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the tail runs the all-reduce")
+
+    monkeypatch.setattr(patch_mod, "tensor_model_parallel_all_reduce", refuse)
+    seen = []
+    norm_weight = torch.ones(64)
+
+    class DummyLayer:
+        use_attn_reduce_scatter_for_moe = True
+        layer_type = "linear_attention"
+        layer_scale = False
+
+        def __init__(self):
+            self.mlp = torch.nn.Module()
+            self.mlp.experts = _TailRunner(seen)
+            self.post_attention_layernorm = torch.nn.Module()
+            self.post_attention_layernorm.weight = norm_weight
+
+        def input_layernorm(self, x, residual=None):
+            return x * 1.05, residual + x * 0.05
+
+        def linear_attn(self, hidden_states):
+            return hidden_states + 1.0
+
+    hidden, residual = torch.randn(8, 64), torch.randn(8, 64)
+    out, new_residual = patched_decoder_layer_forward(
+        DummyLayer(), hidden, residual, torch.arange(8)
+    )
+    partial = hidden * 1.05 + 1.0
+    torch.testing.assert_close(out, partial * 2.0)
+    torch.testing.assert_close(new_residual, residual + hidden * 0.05 + partial)
+    assert seen == [(True, norm_weight)]
+
+
+class _Norm(torch.nn.Module):
+    """Reads its weight, then the residual, as GemmaRMSNorm does."""
+
+    def __init__(self, hidden):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(hidden), requires_grad=False)
+
+    def forward(self, x, residual):
+        w = self.weight.float() + 1.0
+        return x * w, residual + x
+
+
+def _param(*shape):
+    return torch.nn.Parameter(torch.randn(*shape), requires_grad=False)
+
+
+# The step state the sequence-parallel context reads (a graph input).
+_SP_TOKENS = torch.tensor([8])
+
+
+class _Linear(torch.nn.Module):
+    def __init__(self, *shape, scale=False):
+        super().__init__()
+        self.weight = _param(*shape)
+        if scale:
+            self.weight_scale = _param(1, shape[0])
+
+
+class _ParamRunner(torch.nn.Module):
+    """VllmMoERunner's tail path (the real `forward_post_attention_tail`) on
+    parameters, and the sharded-token MoE forward reading them in upstream's
+    order: router gate, the SP context's token counts, shared gate_up, shared
+    down, shared gate, routed experts."""
+
+    def __init__(self, hidden=64, experts=16, inter=32):
+        super().__init__()
+        self.gate = _Linear(hidden, experts)
+        self.routed_experts = torch.nn.Module()
+        self.routed_experts.w13_weight = _param(hidden, inter)
+        self.routed_experts._ensure_moe_quant_config_init = lambda: None
+        mlp = torch.nn.Module()
+        mlp.gate_up_proj = _Linear(hidden, 2 * inter, scale=True)
+        mlp.down_proj = _Linear(inter, hidden)
+        mlp.expert_gate = _Linear(hidden, 1)
+        self._shared_experts = torch.nn.Module()
+        self._shared_experts._layer = mlp
+        self.router = SimpleNamespace(prepare_monolithic_logits=lambda x: x)
+        self._tail_eps = 1e-6
+
+    @contextlib.contextmanager
+    def _sequence_parallel_context(self):
+        yield _SP_TOKENS + 0
+
+    def _maybe_add_zero_expert_output(self, out):
+        return out
+
+    def post_attention_tail_in_op(self, hidden_states):
+        return routing_moe._replicated_tokens
+
+    def forward_post_attention_tail(self, partial, residual, norm_weight):
+        from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
+
+        return VllmMoERunner.forward_post_attention_tail(
+            self, partial, residual, norm_weight
+        )
+
+    def sharded(self, x):
+        mlp = self._shared_experts._layer
+        logits = x @ self.gate.weight
+        with self._sequence_parallel_context() as tokens:
+            gu = (x @ mlp.gate_up_proj.weight) * mlp.gate_up_proj.weight_scale
+            shared = gu[:, : gu.shape[1] // 2] @ mlp.down_proj.weight
+            gated = shared * torch.sigmoid(x @ mlp.expert_gate.weight)
+            routed = x @ self.routed_experts.w13_weight
+        return gated + routed.sum() + logits.sum() + tokens.sum()
+
+
+class _ParamLayer(torch.nn.Module):
+    use_attn_reduce_scatter_for_moe = True
+    layer_type = "linear_attention"
+    layer_scale = False
+
+    def __init__(self, hidden=64):
+        super().__init__()
+        self.post_attention_layernorm = _Norm(hidden)
+        self.mlp = torch.nn.Module()
+        self.mlp.experts = _ParamRunner(hidden)
+        self.mlp.forward = lambda x, **kwargs: self.mlp.experts.sharded(x)
+
+    def input_layernorm(self, x, residual=None):
+        return x * 1.05, residual + x * 0.05
+
+    def linear_attn(self, hidden_states):
+        return hidden_states + 1.0
+
+
+def _subgraph_inputs(layer, num_tokens, rows):
+    """The inputs a split subgraph of the layer's compiled graph takes, in
+    order (vLLM splits with keep_original_order), but the hidden states."""
+    from torch.fx.passes.split_module import split_module
+
+    seen = []
+
+    def backend(gm, example_inputs):
+        sub = split_module(gm, None, lambda node: 0, keep_original_order=True)
+        names = [n.target for n in sub.submod_0.graph.nodes if n.op == "placeholder"]
+        seen.extend(t for t in names if "hidden" not in t)
+        return gm
+
+    torch._dynamo.reset()
+    hidden, residual = torch.randn(rows, 64), torch.randn(rows, 64)
+    torch.compile(patched_decoder_layer_forward, backend=backend, fullgraph=True)(
+        layer, hidden, residual, torch.arange(num_tokens)
+    )
+    return seen
+
+
+def test_tail_and_sharded_traces_take_inputs_in_one_order(monkeypatch):
+    """shape_variants hands a bucket between the replicated- and sharded-token
+    traces only when their split subgraphs take the same inputs in the same
+    order: the tail's all-reduce reads every weight at once, so the tail
+    path must first read each where the sharded path does."""
+    from vllm_torchtpu.distributed import staged_all_reduce
+
+    tp = 2
+    layer = _ParamLayer()
+    monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", 16)
+    monkeypatch.setattr(
+        patch_mod.shape_variants, "can_branch_on_token_count", lambda: True
+    )
+    monkeypatch.setattr(patch_mod, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(
+        patch_mod,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim=0: torch.cat([x] * tp, dim=dim),
+    )
+    monkeypatch.setattr(
+        patch_mod,
+        "tensor_model_parallel_reduce_scatter",
+        lambda x, dim=0: x.narrow(dim, 0, x.shape[dim] // tp),
+    )
+
+    def tail(ranks, x, residual, norm_w, eps, gate_w, sg_w):
+        # Reads the weights in another order than the anchors' (as the op
+        # takes them): the anchors must decide the order.
+        return residual + x, x * norm_w, x @ gate_w, x @ sg_w
+
+    def routed(layer_, normed, logits, shared):
+        gu = normed @ shared.w13 * shared.w13_scale
+        shared_out = gu[:, : shared.w2.shape[0]] @ shared.w2 * shared.gate
+        return normed @ layer_.w13_weight @ shared.w2 + logits.sum() + shared_out
+
+    monkeypatch.setattr(staged_all_reduce, "staged_all_reduce_tail", tail)
+    monkeypatch.setattr(routing_moe, "routing_moe_from_logits", routed)
+    group = SimpleNamespace(ranks=[0, 1])
+    monkeypatch.setattr("vllm.distributed.get_tp_group", lambda: group)
+    replicated = _subgraph_inputs(layer, num_tokens=8, rows=8)
+    sharded = _subgraph_inputs(layer, num_tokens=32, rows=16)
+    assert len(replicated) >= 9, replicated
+    assert replicated == sharded
 
 
 def test_check_tokens_divide_by_tp():

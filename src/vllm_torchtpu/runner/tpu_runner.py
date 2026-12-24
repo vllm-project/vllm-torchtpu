@@ -7041,6 +7041,13 @@ class TPUModelRunner(GPUModelRunner):
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
         self._arm_staged_all_reduce()
+        # After the staged all-reduce and the shared experts, which it runs on.
+        if envs.TPU_POST_ATTENTION_TAIL and envs.TPU_ROUTING_MOE_SHARED_EXPERT:
+            from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+                arm_post_attention_tails,
+            )
+
+            arm_post_attention_tails(self.model)
         self._arm_ring_reduce_scatter()
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a

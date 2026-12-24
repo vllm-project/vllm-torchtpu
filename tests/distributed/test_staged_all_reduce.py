@@ -34,7 +34,7 @@ class _Op:
     def __init__(self):
         self.calls = 0
 
-    def __call__(self, x, rank):
+    def __call__(self, x, rank, *operands):
         self.calls += 1
         return x
 
@@ -43,7 +43,9 @@ class _Op:
 def armed(monkeypatch):
     op = _Op()
     monkeypatch.setattr(
-        sar, "_ARMED", sar._Armed(op=op, ranks=RANKS, rank=torch.zeros(1))
+        sar,
+        "_ARMED",
+        sar._Armed(op=op, ranks=RANKS, rank=torch.zeros(1), mesh=None, table=None),
     )
     return op
 
@@ -52,6 +54,26 @@ def test_not_armed_declines(monkeypatch):
     monkeypatch.setattr(sar, "_ARMED", None)
     x = torch.zeros(64, HIDDEN, dtype=torch.bfloat16)
     assert sar.staged_all_reduce(RANKS, x) is None
+
+
+def test_tail_max_tokens(armed, monkeypatch):
+    """The most group-size multiples up to MAX_ROWS the tail kernel takes."""
+    assert sar.tail_max_tokens(8192, 512) == sar.MAX_ROWS
+    monkeypatch.setattr(sar, "_ARMED", None)
+    assert sar.tail_max_tokens(8192, 512) == 0
+
+
+def test_tail_needs_an_armed_epsilon(armed, monkeypatch):
+    x = torch.zeros(64, HIDDEN, dtype=torch.bfloat16)
+    args = (x, x, torch.zeros(HIDDEN), 1e-6, x, x)
+    with pytest.raises(RuntimeError):
+        sar.staged_all_reduce_tail(RANKS, *args)
+    tail_op = _Op()
+    monkeypatch.setitem(sar._ARMED_TAILS, 1e-6, tail_op)
+    assert sar.staged_all_reduce_tail(RANKS, *args) is x
+    with pytest.raises(RuntimeError):
+        sar.staged_all_reduce_tail(RANKS[1:], *args)
+    assert tail_op.calls == 1
 
 
 def test_armed_serves_its_group(armed):

@@ -696,7 +696,8 @@ def shared_expert_combines(num_tokens: int, ep_size: int) -> bool:
 def _shared_expert_side(x: jax.Array, shared: tuple, slots: int) -> staged_tp32.Side:
     """The shared expert (`shared_expert_stream`) as a staged gather's `Side`:
     shared = (gate [T, 1], w13, w13_scale, w2) as `shared_expert_stream.
-    shared_expert` takes them. The kernel's output is the gathered routed rows
+    shared_expert` takes them (or the gate on every lane of [T, 128]). The
+    kernel's output is the gathered routed rows
     + the gated expert [T, hidden], as upstream's shared + routed add rounds
     them."""
     gate, w13, w13_scale, w2 = shared
@@ -738,7 +739,8 @@ def _shared_expert_side(x: jax.Array, shared: tuple, slots: int) -> staged_tp32.
                 routed = jnp.concatenate(
                     [block(t * ranks + i)[:, cols] for i in range(ranks)], axis=0
                 )
-                out_ref[rows, cols] = prog.output(gate_ref[rows], rows, cols) + routed
+                gate = gate_ref[rows, :1]
+                out_ref[rows, cols] = prog.output(gate, rows, cols) + routed
 
     return staged_tp32.Side(
         operands=tuple(operands),

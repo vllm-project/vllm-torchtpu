@@ -370,6 +370,154 @@ class VllmMoERunner(MoERunner):
             )
         return self._maybe_add_zero_expert_output(out)
 
+    # Set by `arm_post_attention_tail`: the most replicated tokens whose
+    # bucket runs the layer's post-attention tail with its all-reduce
+    # (`forward_post_attention_tail`, 0: none) and the norm's epsilon.
+    _tail_max_tokens = 0
+    _tail_eps = 0.0
+
+    def _tail_refusal(self) -> str | None:
+        """Why kernels/post_attention_tail can't run this layer's tail, or
+        None: its shared expert runs in the routing MoE op, its router is a
+        bias-free bf16 linear stored K-major ([hidden, experts]) and its shared
+        expert gate a bias-free bf16 linear to one output, stored either way
+        ([hidden, 1] K-major, or vLLM's [1, hidden])."""
+        from vllm_torchtpu.layers.adapter.linear_common import (
+            KEEP_VLLM_LAYOUT_ATTR,
+            WEIGHT_FLIPPED_ATTR,
+        )
+
+        if not self._shared_expert_armed:
+            return "the shared expert is not in the routing MoE op"
+        expert_gate = getattr(self._shared_experts._layer, "expert_gate", None)
+        if expert_gate is None:
+            return "the shared expert has no gate"
+        hidden = self.moe_config.hidden_dim
+        experts = self.routed_experts.global_num_experts
+
+        def k_major(linear) -> bool:
+            return getattr(linear, WEIGHT_FLIPPED_ATTR, False) and not getattr(
+                linear, KEEP_VLLM_LAYOUT_ATTR, False
+            )
+
+        for linear in (self.gate, expert_gate):
+            if (
+                linear.weight.dtype != torch.bfloat16
+                or getattr(linear, "bias", None) is not None
+            ):
+                return "the router or the shared expert gate is not bf16 without bias"
+        if not k_major(self.gate) or tuple(self.gate.weight.shape) != (
+            hidden,
+            experts,
+        ):
+            return f"the router is not stored K-major [{hidden}, {experts}]"
+        gate_shape = (hidden, 1) if k_major(expert_gate) else (1, hidden)
+        if tuple(expert_gate.weight.shape) != gate_shape:
+            return f"the shared expert gate is not [{hidden}, 1] or [1, {hidden}]"
+        return None
+
+    def arm_post_attention_tail(self, eps: float) -> str | None:
+        """Run this layer's post-attention tail (RMS norm of epsilon `eps`)
+        in its attention all-reduce in the replicated-token buckets that
+        fit; why not, or None. After the weights load and the staged
+        all-reduce is armed: it builds and self-tests the op."""
+        from vllm_torchtpu.distributed import staged_all_reduce
+        from vllm_torchtpu.layers.adapter import routing_moe
+
+        reason = self._tail_refusal()
+        if reason is None:
+            max_tokens = min(
+                getattr(
+                    self.routed_experts, routing_moe.ROUTING_MOE_SHARED_MAX_TOKENS_ATTR
+                ),
+                staged_all_reduce.tail_max_tokens(
+                    self.moe_config.hidden_dim, self.gate.weight.shape[1]
+                ),
+            )
+            if not max_tokens:
+                reason = "no replicated-token bucket fits the tail"
+        if reason is not None:
+            return reason
+        staged_all_reduce.arm_tail(
+            eps,
+            min(64, max_tokens),
+            self.gate.weight,
+            self._shared_experts._layer.expert_gate.weight,
+        )
+        object.__setattr__(self, "_tail_max_tokens", max_tokens)
+        object.__setattr__(self, "_tail_eps", float(eps))
+        return None
+
+    def post_attention_tail_in_op(self, hidden_states: torch.Tensor) -> bool:
+        """Whether this replicated-token bucket runs the layer's tail in its
+        attention all-reduce (`forward_post_attention_tail`): bf16 rows (the
+        staged all-reduce's), up to the armed bound. Plain integer
+        arithmetic: asked under torch.compile."""
+        from vllm_torchtpu.layers.adapter import routing_moe
+
+        return bool(
+            self._tail_max_tokens
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[0] <= self._tail_max_tokens
+            and routing_moe.shared_expert_in_op(self.routed_experts, hidden_states)
+        )
+
+    def forward_post_attention_tail(
+        self,
+        partial: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """A replicated-token decode layer from its attention all-reduce on,
+        for a bucket `post_attention_tail_in_op` admits: the all-reduce of
+        the mixer's partial rows with the residual add, the Gemma RMS norm
+        (norm_weight + 1), the router and the shared expert's gate as its
+        epilogue (staged_all_reduce_tail), then the routing MoE op with the
+        shared expert beside its gather. Returns (MoE output, the new
+        residual). Parameters and step state are first
+        read in the order the other buckets' traces read them (the norm's
+        weight, the residual, the router gate, the sequence-parallel
+        context's token counts, shared gate_up, shared down, shared gate,
+        routed experts), so this trace lifts the same placeholders and
+        shape_variants can hand buckets between them."""
+        from vllm.distributed import get_tp_group
+
+        from vllm_torchtpu.distributed.staged_all_reduce import staged_all_reduce_tail
+        from vllm_torchtpu.layers.adapter import routing_moe
+
+        layer = self.routed_experts
+        layer._ensure_moe_quant_config_init()
+        mlp = self._shared_experts._layer
+        gate_up, down, expert_gate = mlp.gate_up_proj, mlp.down_proj, mlp.expert_gate
+        partial = anchor_tensors_for_trace(partial, norm_weight, residual)
+        partial = anchor_tensors_for_trace(partial, self.gate.weight)
+        with self._sequence_parallel_context():
+            partial = anchor_tensors_for_trace(
+                partial, gate_up.weight, gate_up.weight_scale, down.weight
+            )
+            partial = anchor_tensors_for_trace(partial, expert_gate.weight)
+            residual, normed, logits, gate = staged_all_reduce_tail(
+                get_tp_group().ranks,
+                partial,
+                residual,
+                norm_weight,
+                self._tail_eps,
+                self.gate.weight,
+                expert_gate.weight,
+            )
+            out = routing_moe.routing_moe_from_logits(
+                layer,
+                normed,
+                self.router.prepare_monolithic_logits(logits),
+                routing_moe.SharedExpert(
+                    gate=gate,
+                    w13=gate_up.weight,
+                    w13_scale=gate_up.weight_scale,
+                    w2=down.weight,
+                ),
+            )
+        return self._maybe_add_zero_expert_output(out), residual
+
     def _fused_ep_owns_pcp_collectives(self) -> bool:
         # The fused EP kernel is armed per layer after checking that layer's
         # weights, routing and device resources, so an armed layer suppresses
@@ -431,6 +579,44 @@ def arm_shared_experts(model: torch.nn.Module) -> int:
             "layers beside its staged gather%s.",
             armed,
             len(runners),
+            f" (others: {'; '.join(sorted(why))})" if why else "",
+        )
+    return armed
+
+
+def arm_post_attention_tails(model: torch.nn.Module) -> int:
+    """After the staged all-reduce is armed: let each decoder layer whose MoE
+    runner runs the shared expert in the routing op, and whose
+    post-attention norm is a Gemma RMS norm, run its post-attention tail in
+    the attention all-reduce (`VllmMoERunner.arm_post_attention_tail`; the
+    decoder layer's forward takes it, models/vllm/qwen3_next_patch.py).
+    Returns the layers armed."""
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+
+    layers = [
+        m
+        for m in model.modules()
+        if isinstance(getattr(m, "post_attention_layernorm", None), torch.nn.Module)
+        and isinstance(getattr(getattr(m, "mlp", None), "experts", None), VllmMoERunner)
+    ]
+    armed, why = 0, set()
+    for layer in layers:
+        norm = layer.post_attention_layernorm
+        reason = (
+            f"post-attention norm {type(norm).__name__}"
+            if type(norm) is not GemmaRMSNorm
+            else layer.mlp.experts.arm_post_attention_tail(norm.variance_epsilon)
+        )
+        if reason is None:
+            armed += 1
+        else:
+            why.add(reason)
+    if layers:
+        logger.info(
+            "Replicated-token decode layers run the post-attention tail in their "
+            "all-reduce in %d of %d layers%s.",
+            armed,
+            len(layers),
             f" (others: {'; '.join(sorted(why))})" if why else "",
         )
     return armed
