@@ -786,8 +786,16 @@ def _sequence(r, hidden, logits_indices, md, chunk, counter):
     return out, counter, drafts, src, rej
 
 
+def _without_drafts(seq):
+    """`_sequence`'s outputs as the fused program returns them: its drafts
+    reach the host inside the substitution source only."""
+    out, counter, _, src, rej = seq
+    return out, counter, src, rej
+
+
 def _compare(got, want, buf_got, buf_want, cache_got, cache_want):
-    names = ("out", "counter", "drafts", "src", "rejected")
+    names = ("out", "counter", "src", "rejected")
+    assert len(got) == len(want) == len(names)
     for name, a, b in zip(names, got, want):
         assert a.dtype == b.dtype and torch.equal(a, b), name
     assert torch.equal(buf_got, buf_want)
@@ -799,7 +807,9 @@ def _compare(got, want, buf_got, buf_want, cache_got, cache_want):
 def test_fused_body_equals_the_sequence(env, mode, seed):
     hidden, logits_indices, md, chunk = _step_inputs(seed)
     ref = _runner([], seed)
-    want = _sequence(ref, hidden, logits_indices, md, chunk, torch.tensor(5, dtype=torch.int32))
+    want = _without_drafts(
+        _sequence(ref, hidden, logits_indices, md, chunk, torch.tensor(5, dtype=torch.int32))
+    )
     assert ref.drafter.calls == ["ctx_kv", "contexts", "draft"]
 
     r = _runner([], seed)
@@ -840,7 +850,9 @@ def test_fused_body_fault_controls(env, fault):
     keyed verify fed the counter before the previous step's rebind."""
     hidden, logits_indices, md, chunk = _step_inputs(3)
     ref = _runner([], 3)
-    want = _sequence(ref, hidden, logits_indices, md, chunk, torch.tensor(5, dtype=torch.int32))
+    want = _without_drafts(
+        _sequence(ref, hidden, logits_indices, md, chunk, torch.tensor(5, dtype=torch.int32))
+    )
     r = _runner([], 3)
     counter = torch.tensor(5, dtype=torch.int32)
     if fault == "skip_seq_copy":
@@ -1748,12 +1760,12 @@ def test_fused_split_equals_todays_split_path(split_env, split_bonus, seed):
         ),
     )
     for rank in range(SPLIT_TP):
-        (out, counter, drafts, src, rej), cache, buf = got[rank]
+        (out, counter, src, rej), cache, buf = got[rank]
         w_out, w_counter = want[rank]
         assert torch.equal(out, w_out), rank
         assert int(counter) == int(w_counter) == 6
         _compare(
-            (out, counter, drafts, src, rej), unsplit, buf,
+            (out, counter, src, rej), unsplit, buf,
             ref.drafter._fold_seq_lens[RP], cache, ref.drafter.cache,
         )
 

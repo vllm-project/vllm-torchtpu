@@ -6863,8 +6863,11 @@ class TPUModelRunner(GPUModelRunner):
         its ``copy_``), the folded draft step
         (`_dflash_folded_forward_and_sample`, with its ``seq_lens_buffer``
         write) and the substitution glue (`spec_substitution_glue`).
-        Returns (verify tokens, advanced RNG counter, drafts, substitution
-        source, rejected count); the draft hidden states are dropped.
+        Returns (verify tokens, advanced RNG counter, substitution source,
+        rejected count). The drafts reach the host only inside the
+        substitution source, so they are not an output of their own (an
+        output costs the program a copy to HBM); the draft hidden states are
+        dropped too.
 
         ``split_head`` / ``split_bonus`` / ``row_split``
         (TPU_SPEC_FUSED_POST_SPLIT_HEAD, `_fused_post_split_consts`):
@@ -6937,12 +6940,12 @@ class TPUModelRunner(GPUModelRunner):
         src, num_rejected = _spec_substitution_glue_impl(
             out, drafts, draft_lengths, rows, None, src_len, rejected_len
         )
-        return out, rng_counter, drafts, src, num_rejected
+        return out, rng_counter, src, num_rejected
 
     def _fused_post_launch(self, state: ExecuteModelState) -> tuple:
         """Host prep, then the one launch of `_fused_post_backbone`, then the
-        RNG counter rebind. Returns (verify tokens, drafts, substitution
-        source, rejected count)."""
+        RNG counter rebind. Returns (verify tokens, substitution source,
+        rejected count)."""
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         head = state.fused_post
@@ -6992,7 +6995,7 @@ class TPUModelRunner(GPUModelRunner):
             self._stage_timing.stage("fused_post_backbone"),
             xla_options_context(fused_post_xla_options(head.hidden_states.shape[0])),
         ):
-            out, counter, drafts, src, num_rejected = self._compiled_call(
+            out, counter, src, num_rejected = self._compiled_call(
                 "fused_post_backbone",
                 self._fused_post_backbone,
                 head.hidden_states,
@@ -7027,7 +7030,7 @@ class TPUModelRunner(GPUModelRunner):
                 *split_consts,
             )
         self._synthetic_rng_counter = counter
-        return out, drafts, src, num_rejected
+        return out, src, num_rejected
 
     def _fused_post_logits_now(self, state: ExecuteModelState) -> None:
         """A step execute_model left to the fused program that sample_tokens
@@ -7062,7 +7065,7 @@ class TPUModelRunner(GPUModelRunner):
         md = state.spec_decode_metadata_list[0]
         assert md is not None
         chunk_num_reqs = state.num_reqs_list[0]
-        out, _drafts, src, spec_num_rejected = self._fused_post_launch(state)
+        out, src, spec_num_rejected = self._fused_post_launch(state)
 
         mamba_indices = (state.mamba_state_indices_list or [None])[0]
         self._update_mamba_slot_read_offsets(mamba_indices, out, chunk_num_reqs)
