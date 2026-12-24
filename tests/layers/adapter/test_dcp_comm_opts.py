@@ -452,18 +452,41 @@ def test_packed_a2a_dynamic_token_branching_and_shape_variants() -> None:
     assert g_fb.rs_dtypes == [torch.float32]
 
 
+def test_packed_a2a_unsupported_dtype_falls_back_to_ag_out_rs() -> None:
+    g_fb = _FakeDcpGroup(
+        2,
+        0,
+        [torch.zeros(1, 8, 256, dtype=torch.float16)] * 2,
+        [torch.zeros(1, 8, dtype=torch.float32)] * 2,
+    )
+    dcp_comm.cp_lse_packed_a2a(
+        torch.ones(4, 8, 256, dtype=torch.float16),
+        torch.zeros(4, 8, dtype=torch.float32),
+        g_fb,
+        prebuilt_op=lambda _out, _lse: (_ for _ in ()).throw(
+            AssertionError("should fallback")
+        ),
+        max_tokens=512,
+    )
+    assert g_fb.rs_dtypes == [torch.float32]
+
+
 def _make_forward_with_dcp_harness(
     monkeypatch,
     packed_stub,
     *,
     forbid_reduce_scatter: bool = False,
+    lse_dtype: torch.dtype | None = None,
 ):
     def _build_kernel(_name, fn):
         scope = fn.keywords["attention_scope"]
 
         def _kernel(_cache, q, *_args):
             val = 1.0 if scope == AttentionScope.CACHE_ONLY else 3.0
-            return torch.full_like(q, val), torch.zeros(q.shape[:2])
+            resolved_lse_dtype = q.dtype if lse_dtype is None else lse_dtype
+            return torch.full_like(q, val), torch.zeros(
+                q.shape[:2], dtype=resolved_lse_dtype, device=q.device
+            )
 
         return _kernel
 
@@ -528,7 +551,9 @@ def test_non_backbone_model_tag_falls_back_without_token_guards(monkeypatch) -> 
     def _packed_stub(
         out: torch.Tensor, lse_t: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return out[:, :4].clone(), lse_t[:, :4].clone()
+        return out[:, :4].clone(), torch.zeros(
+            (lse_t.shape[0], 4), dtype=torch.float32, device=lse_t.device
+        )
 
     @_packed_stub.register_fake
     def _(out: torch.Tensor, lse_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -569,24 +594,34 @@ def test_non_backbone_model_tag_falls_back_without_token_guards(monkeypatch) -> 
         assert shape_variants.unsupported_reason(draft_env, 8192) is None
 
 
+@pytest.mark.parametrize("lse_dtype", [torch.bfloat16, torch.float32])
 def test_backbone_model_tag_invokes_packed_a2a_in_forward_with_dcp(
     monkeypatch,
+    lse_dtype: torch.dtype,
 ) -> None:
     captured_graphs: list[torch.fx.GraphModule] = []
-    stub_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    stub_calls: list[
+        tuple[tuple[int, ...], torch.dtype, tuple[int, ...], torch.dtype]
+    ] = []
 
     def _capture_backend(gm, _example_inputs):
         captured_graphs.append(gm)
         return gm
 
-    @torch.library.custom_op("test_dcp_comm::backbone_stub", mutates_args=())
+    op_name = f"test_dcp_comm::backbone_stub_{str(lse_dtype).split('.')[-1]}"
+
+    @torch.library.custom_op(op_name, mutates_args=())
     def _packed_stub(
         out: torch.Tensor, lse_t: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        stub_calls.append((tuple(out.shape), tuple(lse_t.shape)))
+        stub_calls.append(
+            (tuple(out.shape), out.dtype, tuple(lse_t.shape), lse_t.dtype)
+        )
         # Return value 5.0 with LSE 0.0 so merging with NEW_TOKENS (val 3.0, LSE 0.0)
         # yields exact (5.0 + 3.0) / 2 = 4.0, distinct from the ag_out_rs result.
-        return torch.full_like(out[:, :4], 5.0), torch.zeros_like(lse_t[:, :4])
+        return torch.full_like(out[:, :4], 5.0), torch.zeros(
+            (lse_t.shape[0], 4), dtype=torch.float32, device=lse_t.device
+        )
 
     @_packed_stub.register_fake
     def _(out: torch.Tensor, lse_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -598,7 +633,7 @@ def test_backbone_model_tag_invokes_packed_a2a_in_forward_with_dcp(
         )
 
     _run_forward = _make_forward_with_dcp_harness(
-        monkeypatch, _packed_stub, forbid_reduce_scatter=True
+        monkeypatch, _packed_stub, forbid_reduce_scatter=True, lse_dtype=lse_dtype
     )
 
     # 1. Eagerly under default model_tag == "backbone": invokes packed_a2a_op.
@@ -607,7 +642,7 @@ def test_backbone_model_tag_invokes_packed_a2a_in_forward_with_dcp(
     k_small = torch.ones(64, 1, 256, dtype=torch.bfloat16)
     stub_calls.clear()
     out_eager = _run_forward(q_small, k_small)
-    assert stub_calls == [((64, 8, 256), (64, 8))]
+    assert stub_calls == [((64, 8, 256), torch.bfloat16, (64, 8), lse_dtype)]
     torch.testing.assert_close(
         out_eager, torch.full_like(q_small, 4.0), rtol=1e-2, atol=1e-2
     )
@@ -616,6 +651,7 @@ def test_backbone_model_tag_invokes_packed_a2a_in_forward_with_dcp(
     #    selects backbone_stub and splits at 512 tokens.
     torch._dynamo.mark_dynamic(q_small, 0)
     torch._dynamo.mark_dynamic(k_small, 0)
+    expected_op_target = f"test_dcp_comm.backbone_stub_{str(lse_dtype).split('.')[-1]}"
     with shape_variants.warmup():
         captured_graphs.clear()
         stub_calls.clear()
@@ -624,12 +660,12 @@ def test_backbone_model_tag_invokes_packed_a2a_in_forward_with_dcp(
         assert len(captured_graphs) == 1
         gm = captured_graphs[0]
         env = shape_variants.trace_shape_env(gm)
-        assert "test_dcp_comm.backbone_stub" in gm.code
+        assert expected_op_target in gm.code
         assert shape_variants.unsupported_reason(env, 64) is None
         assert shape_variants.unsupported_reason(env, 512) is None
         assert shape_variants.unsupported_reason(env, 513) is not None
         assert shape_variants.unsupported_reason(env, 1024) is not None
-        assert stub_calls == [((64, 8, 256), (64, 8))]
+        assert stub_calls == [((64, 8, 256), torch.bfloat16, (64, 8), lse_dtype)]
         torch.testing.assert_close(
             out_compiled, torch.full_like(q_small, 4.0), rtol=1e-2, atol=1e-2
         )
