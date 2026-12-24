@@ -43,9 +43,10 @@ def ws_args(moe: str) -> tuple:
 
 
 # TPU_MINIMAX_M3_MK_WS_PRESHAPE: the bf16 per-row scale stacks ws_body widens to f32 [R, 1, N] (`r3`), built once
-# at arm time as mkb_layout groups "ws_f32_<operand>". Each is a relayout ([R, N] T(8,128) -> [R, 1, N] T(1,128)) the
-# program otherwise runs on every step, and [R, 1, N] f32 is the device's default layout for that shape, so the
-# program takes these as they are.
+# at arm time as mkb_layout groups "ws_f32_<operand>" (with TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32 also the f32 norm and
+# routing-bias stacks, built on the host: `_preshape_f32`). Each is a relayout ([R, N] T(8,128) -> [R, 1, N]
+# T(1,128)) the program otherwise runs on every step, and [R, 1, N] f32 is the device's default layout for that
+# shape, so the program takes these as they are.
 PRESHAPE_GROUP = "ws_f32_{}"
 
 
@@ -54,7 +55,7 @@ def _preshape(t: torch.Tensor) -> torch.Tensor:
     narrower stacks: the widening writes a new buffer, while a reshape or same-dtype copy of an f32 stack stays a
     view on torch_tpu that a separate program relays out on every step (served xprof: execute_as_strided)."""
     if t.dtype == torch.float32:
-        raise ValueError("an f32 stack keeps its in-program reshape (a preshaped copy would be a view)")
+        raise ValueError("an f32 stack takes _preshape_f32 (a device-side preshaped copy would be a view)")
     return t.reshape(t.shape[0], 1, -1).to(torch.float32)
 
 
@@ -216,12 +217,16 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
         if envs.TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32:
             (n_key,) = nkeys
             for nm, src in (("norms", norm_hoist._STACKS[n_key]), ("bias", S["ep_bias"])):
-                mkb_layout.add_derived(PRESHAPE_GROUP.format(nm), _preshape_f32(src))
+                pre = _preshape_f32 if src.dtype == torch.float32 else _preshape
+                mkb_layout.add_derived(PRESHAPE_GROUP.format(nm), pre(src))
         prefix = PRESHAPE_GROUP.format("")
         pre_bytes = sum(g["bytes"] for k, g in mkb_layout.stats()["groups"].items() if k.startswith(prefix))
-        logger.warning("[mkb] MODE=ws: f32 [R, 1, N] scale stacks built once (TPU_MINIMAX_M3_MK_WS_PRESHAPE): %s, "
-                       "%.1f MiB", sorted(k for k in mkb_layout.stats()["groups"] if k.startswith(prefix)),
-                       pre_bytes / 2**20)
+        logger.warning("[mkb] MODE=ws: f32 [R, 1, N] stacks built once (TPU_MINIMAX_M3_MK_WS_PRESHAPE, _F32=%d): %s, "
+                       "%.1f MiB", envs.TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32,
+                       sorted(k for k in mkb_layout.stats()["groups"] if k.startswith(prefix)), pre_bytes / 2**20)
+    elif envs.TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32:
+        logger.warning("[mkb] MODE=ws: TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32 has no effect without "
+                       "TPU_MINIMAX_M3_MK_WS_PRESHAPE")
     plan.ws_pad_ops = build_pad_ops(plan.mesh, plan.axis, sorted(set(mb.ws_pad_map().values())))
     logger.warning("[mkb] MODE=ws: layers %d..%d in one program per T %s (aux after %s, AR %s, offs %s)", first,
                    first + nl - 1, sorted(plan.ws_ops), aux, ar_map, offs)

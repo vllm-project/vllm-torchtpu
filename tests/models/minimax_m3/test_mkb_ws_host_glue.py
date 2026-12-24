@@ -41,7 +41,7 @@ def test_preshape_is_r3(shape):
 
 def test_preshape_refuses_f32():
     # an f32 stack's [R, 1, N] copy would stay a view on torch_tpu
-    with pytest.raises(ValueError, match="f32 stack"):
+    with pytest.raises(ValueError, match="_preshape_f32"):
         mkb_ws._preshape(torch.zeros(4, 128))
 
 
