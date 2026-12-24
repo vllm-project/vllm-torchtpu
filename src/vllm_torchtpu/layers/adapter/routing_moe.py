@@ -64,7 +64,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
 )
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.tpu_info import get_chip_version
+from vllm_torchtpu.tpu_info import get_tpu_type, parse_chip_version
 
 logger = init_logger(__name__)
 
@@ -85,12 +85,14 @@ def routing_moe_supported(owner: Any) -> bool:
     return getattr(owner, ROUTING_MOE_OP_ATTR, None) is not None
 
 
-def unsupported_reason(layer) -> str | None:
+def unsupported_reason(layer, *, allow_fused_ep: bool = True) -> str | None:
     """Why this integration can't run the layer, or None if it can.
 
     Only what the integration itself doesn't handle; routing is the shared
     router's, and the kernel raises for what it doesn't support.
     """
+    if not allow_fused_ep:
+        return "the model calls gmm_v2 directly (allow_fused_ep=False)"
     if not layer.moe_config.moe_parallel_config.use_ep:
         return "the experts are not expert-parallel"
     if layer.moe_config.pcp_size > 1:
@@ -100,9 +102,9 @@ def unsupported_reason(layer) -> str | None:
     return None
 
 
-def raise_if_unsupported(layer) -> None:
+def raise_if_unsupported(layer, *, allow_fused_ep: bool = True) -> None:
     """Raise a routing refusal if this integration can't run ``layer``."""
-    reason = unsupported_reason(layer)
+    reason = unsupported_reason(layer, allow_fused_ep=allow_fused_ep)
     if reason is not None:
         raise _refusal(reason)
 
@@ -306,6 +308,15 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
             "hold its own tokens (TPU_MOE_SEQUENCE_PARALLEL or DP > 1)"
         )
 
+    order = tuple(order)
+    op = _build_op(
+        mesh,
+        activation,
+        None if order == tuple(range(ep)) else order,
+        remote_scatter,
+        use_sp,
+        vmem_fraction,
+    )
     layer.register_buffer(
         ROUTING_MOE_EP_SHARD_IDX_ATTR,
         torch.tensor(
@@ -313,7 +324,6 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         ),
         persistent=False,
     )
-    order = tuple(order)
     logger.info_once(
         "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s "
         "scatter; routing_gmm VMEM fraction %s.",
@@ -323,14 +333,7 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         "remote" if remote_scatter else "default",
         "default" if vmem_fraction is None else vmem_fraction,
     )
-    return _build_op(
-        mesh,
-        activation,
-        None if order == tuple(range(ep)) else order,
-        remote_scatter,
-        use_sp,
-        vmem_fraction,
-    )
+    return op
 
 
 def resolve_w4a8_weight_block_size(
@@ -339,11 +342,15 @@ def resolve_w4a8_weight_block_size(
     """Resolve and validate the FP4 weight block size for W4A8 routing_moe.
 
     ``hidden_size`` is w13's contracting dimension. Raises ``ValueError`` if
-    the chip lacks FP4 W4A8 support or ``configured_block`` violates the
-    chip's MXU width, tokamax's activation block, or ``hidden_size``
-    divisibility.
+    the chip is unrecognized or lacks FP4 W4A8 support, or if
+    ``configured_block`` violates the chip's MXU width, tokamax's activation
+    block, or ``hidden_size`` divisibility.
     """
-    tpu_info = tk_tpu_info.ExtendedTpuInfo.from_chip(get_chip_version())
+    try:
+        chip_version = parse_chip_version(get_tpu_type() or "")
+    except ValueError as exc:
+        raise _refusal(str(exc)) from exc
+    tpu_info = tk_tpu_info.ExtendedTpuInfo.from_chip(chip_version)
     if (
         not tpu_info.is_dtype_supported(jnp.float4_e2m1fn)
         or tpu_info.preferred_quantized_matmul_dtype(jnp.float4_e2m1fn) is None
@@ -355,20 +362,23 @@ def resolve_w4a8_weight_block_size(
     min_weight_block = tpu_info.mxu_column_size
     activation_block = tk_gmm_plan.GmmPlanDefaults.create(tpu_info).x_quant_block_size
     weight_block = min_weight_block if configured_block is None else configured_block
+    block_label = (
+        f"default weight block ({weight_block}, from chip MXU width)"
+        if configured_block is None
+        else f"MOE_REQUANTIZE_BLOCK_SIZE ({weight_block})"
+    )
     if weight_block < min_weight_block:
         raise ValueError(
-            f"MOE_REQUANTIZE_BLOCK_SIZE ({weight_block}) must be >= "
-            f"{min_weight_block} for NVFP4 routing_moe."
+            f"{block_label} must be >= {min_weight_block} for NVFP4 routing_moe."
         )
     if max(weight_block, activation_block) % min(weight_block, activation_block) != 0:
         raise ValueError(
-            f"MOE_REQUANTIZE_BLOCK_SIZE ({weight_block}) must divide or be a "
-            f"multiple of activation block {activation_block}."
+            f"{block_label} must divide or be a multiple of "
+            f"activation block {activation_block}."
         )
     if hidden_size % weight_block != 0:
         raise ValueError(
-            f"hidden_size ({hidden_size}) must be divisible by "
-            f"MOE_REQUANTIZE_BLOCK_SIZE ({weight_block})."
+            f"hidden_size ({hidden_size}) must be divisible by {block_label}."
         )
     return weight_block
 

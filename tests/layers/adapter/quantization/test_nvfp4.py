@@ -26,7 +26,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from jax.experimental.pallas import tpu as pltpu
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoeWeightScaleSupported,
@@ -1390,9 +1389,7 @@ class TestNvfp4MoEMethod:
         monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
         monkeypatch.setattr(envs, "MOE_FUSED_EP_KERNEL_IMPL", None)
         monkeypatch.setattr(envs, "MOE_REQUANTIZE_BLOCK_SIZE", configured_block)
-        monkeypatch.setattr(
-            routing_moe, "get_chip_version", lambda: pltpu.ChipVersion.TPU_7X
-        )
+        monkeypatch.setattr(routing_moe, "get_tpu_type", lambda: "tpu7x-8")
 
     @staticmethod
     def _fake_requant(weight, _scale, block_size):
@@ -1405,19 +1402,20 @@ class TestNvfp4MoEMethod:
         )
 
     @pytest.mark.parametrize(
-        ("configured_block", "expected_block", "inter_size"),
+        ("hidden_size", "configured_block", "expected_block", "inter_size"),
         [
-            pytest.param(None, 256, 256, id="auto_default_256"),
-            pytest.param(256, 256, 256, id="explicit_256"),
-            pytest.param(512, 512, 512, id="explicit_512"),
+            pytest.param(512, None, 256, 256, id="auto_default_256"),
+            pytest.param(512, 256, 256, 256, id="explicit_256"),
+            pytest.param(512, 512, 512, 512, id="explicit_512"),
+            pytest.param(512, 512, 512, 1024, id="inter_differs_from_block"),
         ],
     )
     def test_process_weights_routing_moe_resolves_w4a8_block_size(
-        self, monkeypatch, configured_block, expected_block, inter_size
+        self, monkeypatch, hidden_size, configured_block, expected_block, inter_size
     ):
         self._configure_routing_moe_envs(monkeypatch, configured_block)
         layer = self._make_nvfp4_moe_layer(
-            num_experts=2, hidden_size=512, inter_size=inter_size
+            num_experts=2, hidden_size=hidden_size, inter_size=inter_size
         )
         method = VllmNvfp4MoEMethod(
             MagicMock(group_size=16),
@@ -1451,6 +1449,25 @@ class TestNvfp4MoEMethod:
         mock_prebuild_routing.assert_called_once_with(layer, activation="silu")
         assert getattr(method, routing_moe.ROUTING_MOE_OP_ATTR) is sentinel_op
         assert method.supports_internal_mk is True
+
+    def test_process_weights_routing_moe_checks_w13_hidden_size_not_inter(
+        self, monkeypatch
+    ):
+        """hidden_size validation checks w13's contracting dim, not w2's."""
+        self._configure_routing_moe_envs(monkeypatch, configured_block=512)
+        layer = self._make_nvfp4_moe_layer(hidden_size=256, inter_size=512)
+        method = VllmNvfp4MoEMethod(
+            MagicMock(group_size=16),
+            MagicMock(has_bias=False, is_act_and_mul=True),
+        )
+
+        with (
+            patch.object(routing_moe, "prebuild_routing_moe") as mock_prebuild_routing,
+            pytest.raises(ValueError, match=r"hidden_size \(256\) must be divisible"),
+        ):
+            method.process_weights_after_loading(layer)
+
+        mock_prebuild_routing.assert_not_called()
 
     def test_process_weights_routing_moe_disables_compact_u8_scales(self, monkeypatch):
         """Compact u8 stays inactive when routing_moe requantizes for W4A8."""
@@ -1509,11 +1526,53 @@ class TestNvfp4MoEMethod:
 
         mock_prebuild_routing.assert_not_called()
 
-    def test_process_weights_routing_moe_respects_allow_fused_ep_false(
+    def test_process_weights_routing_moe_prebuild_refusal_keeps_checkpoint_weights(
         self, monkeypatch
     ):
+        """A prebuild refusal fails before requantizing or deleting scales."""
         self._configure_routing_moe_envs(monkeypatch)
-        layer = self._make_nvfp4_moe_layer(hidden_size=64, inter_size=32)
+        layer = self._make_nvfp4_moe_layer(hidden_size=512, inter_size=256)
+        orig_w13 = layer.w13_weight
+        orig_w2 = layer.w2_weight
+        method = VllmNvfp4MoEMethod(
+            MagicMock(group_size=16),
+            MagicMock(has_bias=False, is_act_and_mul=True),
+        )
+
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.requant_load_kmajor_fp4"
+            ) as mock_requant,
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4._requant_moe_w4a8"
+            ) as mock_torch_requant,
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.load_kmajor_fp4"
+            ) as mock_load,
+            patch.object(
+                routing_moe,
+                "prebuild_routing_moe",
+                side_effect=ValueError("routing_moe can't run: there is no EP group"),
+            ),
+            pytest.raises(ValueError, match="no EP group"),
+        ):
+            method.process_weights_after_loading(layer)
+
+        mock_requant.assert_not_called()
+        mock_torch_requant.assert_not_called()
+        mock_load.assert_not_called()
+        assert layer.w13_weight is orig_w13
+        assert layer.w2_weight is orig_w2
+        assert hasattr(layer, "w13_weight_scale_2")
+        assert hasattr(layer, "w2_weight_scale_2")
+
+    def test_process_weights_routing_moe_refuses_allow_fused_ep_false(
+        self, monkeypatch
+    ):
+        """TPU_USE_ROUTING_MOE fails fast when a model calls gmm_v2 directly."""
+        self._configure_routing_moe_envs(monkeypatch)
+        layer = self._make_nvfp4_moe_layer(hidden_size=512, inter_size=256)
+        orig_w13 = layer.w13_weight
         method = VllmNvfp4MoEMethod(
             MagicMock(group_size=16),
             MagicMock(has_bias=False, is_act_and_mul=True),
@@ -1522,26 +1581,22 @@ class TestNvfp4MoEMethod:
 
         with (
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.nvfp4.load_kmajor_fp4",
-                side_effect=lambda weight: weight,
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.load_kmajor_fp4"
             ) as mock_load,
             patch(
                 "vllm_torchtpu.layers.adapter.quantization.nvfp4.requant_load_kmajor_fp4"
             ) as mock_requant,
-            patch(
-                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.validate_linear_ep_placement"
-            ),
-            patch(
-                "vllm_torchtpu.layers.adapter.quantization.nvfp4.prebuild_fused_moe_kernel"
-            ),
             patch.object(routing_moe, "prebuild_routing_moe") as mock_prebuild_routing,
+            pytest.raises(ValueError, match="allow_fused_ep=False"),
         ):
             method.process_weights_after_loading(layer)
 
-        assert mock_load.call_count == 2
+        mock_load.assert_not_called()
         mock_requant.assert_not_called()
         mock_prebuild_routing.assert_not_called()
-        assert getattr(method, routing_moe.ROUTING_MOE_OP_ATTR) is None
+        assert layer.w13_weight is orig_w13
+        assert hasattr(layer, "w13_weight_scale_2")
+        assert getattr(method, routing_moe.ROUTING_MOE_OP_ATTR, None) is None
         assert method.supports_internal_mk is False
 
     def test_process_weights_routing_moe_refuses_non_ep_layer(self, monkeypatch):

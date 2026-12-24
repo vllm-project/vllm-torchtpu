@@ -18,10 +18,11 @@ E4M3 scales + per-tensor FP32 global scale) and runs them on the TPU GMM /
 quantized-matmul kernels in W4A16 mode (bf16 activations, fp4 weights).
 ``MOE_REQUANTIZE_BLOCK_SIZE`` changes the MoE weight block size without
 changing the GMM activation precision. W4A8 is opt-in via fused EP MoE v2
-(``USE_MOE_FUSED_EP_KERNEL=1`` and ``MOE_FUSED_EP_ENABLE_W4A8=1``) or routing
-MoE (``TPU_USE_ROUTING_MOE=1``). Only admitted EP layers default to the
-kernel's smallest supported weight block when no explicit block is configured;
-refused fused-EP layers retain their GMM weight recipe.
+(``USE_MOE_FUSED_EP_KERNEL=1`` and ``MOE_FUSED_EP_ENABLE_W4A8=1``), adaptive
+fused EP (``MOE_FUSED_EP_KERNEL_IMPL=adaptive``), or routing MoE
+(``TPU_USE_ROUTING_MOE=1``). Only admitted EP layers default to the kernel's
+smallest supported weight block when no explicit block is configured; refused
+fused-EP layers retain their GMM weight recipe.
 
 Design:
   - Reuse upstream `ModelOptNvFp4{LinearMethod,RoutedExperts}.create_weights` for
@@ -34,8 +35,8 @@ Design:
     the kernel's K-major layout once here at load (`load_kmajor_fp4`), so the
     forward hands native fp4 straight to the kernel with no per-forward unpack.
     Ordinary and pipelined GMM keep activations in bf16 (W4A16), including
-    layers refused by fused EP. Fused EP MoE v2 and routing MoE quantize
-    gate/up activations to FP8.
+    layers refused by fused EP. Fused EP MoE v2, adaptive fused EP, and routing
+    MoE quantize gate/up activations to FP8.
 
 Requires torch_tpu's native `torch.float4_e2m1fn_x2` dtype
 (google-pytorch/torch_tpu#1560).
@@ -327,7 +328,8 @@ class VllmNvfp4Config(ModelOptNvFp4Config, VllmQuantConfig):
 
 
 class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
-    """NVFP4 MoE for TPU: W4A16 GMM, or opt-in W4A8 fused EP v2 / routing MoE.
+    """NVFP4 MoE for TPU: W4A16 GMM, or opt-in W4A8 fused EP (v2 / adaptive) /
+    routing MoE.
 
     Reuses upstream `ModelOptNvFp4FusedMoE.create_weights` for parameter
     registration. The E2M1 weights are unpacked to native fp4 in the kernel's
@@ -339,8 +341,9 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
-    # False for layers whose model calls gmm_v2 itself: an admitted fused EP or
-    # routing MoE op would requantize the experts to its block size and never run.
+    # False for layers whose model calls gmm_v2 itself: an admitted fused EP op
+    # would requantize the experts to its block size and never run, and
+    # TPU_USE_ROUTING_MOE refuses such layers at weight load.
     allow_fused_ep: bool = True
     # Opt-in 3D uint8 E4M3 block scales + separate FP32 global scales on W4A16 gmm_v2.
     # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/2765): make default
@@ -499,18 +502,25 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             op, requant_block = _prebuild_w4a8(layer, activation_str, configured_block)
         else:
             op, requant_block = None, configured_block
-        use_routing_moe = (
-            not self._use_adaptive_fused_moe
-            and self.allow_fused_ep
-            and op is None
-            and envs.TPU_USE_ROUTING_MOE
-        )
-        if use_routing_moe:
-            # Refuse unsupported layers (e.g. non-EP) before block-size validation.
-            routing_moe.raise_if_unsupported(layer)
+        routing_op = None
+        if envs.TPU_USE_ROUTING_MOE:
+            # Startup rejects TPU_USE_ROUTING_MOE alongside any fused EP flag,
+            # so op is None and _use_adaptive_fused_moe is False here; keep the
+            # guard for direct unit-test callers.
+            if self._use_adaptive_fused_moe or op is not None:
+                raise ValueError(
+                    "TPU_USE_ROUTING_MOE is exclusive with fused EP kernels; "
+                    "set only one."
+                )
+            # Finish all routing_moe admission checks before requantizing or
+            # mutating checkpoint weights.
+            routing_moe.raise_if_unsupported(layer, allow_fused_ep=self.allow_fused_ep)
             requant_block = routing_moe.resolve_w4a8_weight_block_size(
                 hidden_size=layer.w13_weight.shape[-1] * 2,
                 configured_block=configured_block,
+            )
+            routing_op = routing_moe.prebuild_routing_moe(
+                layer, activation=activation_str
             )
 
         w13_scale = layer.w13_weight_scale.data  # [E, 2I, H/group] e4m3
@@ -644,11 +654,6 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             self._adaptive_fused_moe_op = op
         else:
             setattr(self, FUSED_MOE_EP_OP_ATTR, op)
-        routing_op = (
-            routing_moe.prebuild_routing_moe(layer, activation=activation_str)
-            if use_routing_moe
-            else None
-        )
         setattr(self, routing_moe.ROUTING_MOE_OP_ATTR, routing_op)
         if op is not None:
             register_score_bias_buffer(layer)
