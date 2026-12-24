@@ -65,6 +65,10 @@ ROW_ALIGN = 8
 _RAW = ("w13_weight", "w13_weight_scale", "w13_weight_scale_2",
         "w2_weight", "w2_weight_scale", "w2_weight_scale_2")
 _STATS = {"layers": 0, "bytes": 0}
+# TPU_MOE_TP_DENSE_STACK_NATIVE: the copy is written into rows of the mkb_layout ka_tw / ka_ts stacks (row = the
+# layer's place in prepare order, i.e. layer order over the layers that took the copy); no per-layer buffers.
+STACK_NATIVE: bool = bool(envs.TPU_MOE_TP_DENSE_STACK_NATIVE)
+_NATIVE: dict = {"layers": []}
 
 
 def parse_layers(spec: str) -> tuple[int, int] | None:
@@ -126,6 +130,9 @@ def prepare(layer: Any, hidden_size: int, intermediate_size: int) -> None:
         logger.info_once("[moe-tp-dense] TPU_MOE_TP_DENSE_FP4_LAYERS=%d:%d: layers outside the range keep "
                          "the EP path (first: %s)", LAYERS[0], LAYERS[1], getattr(layer, "layer_name", "?"))
         return
+    native = STACK_NATIVE
+    if native:
+        _native_refusals()
     moe_redundant._widen_ep_weight_filter()
     layer._tpd = {
         "ep": ep,
@@ -136,6 +143,32 @@ def prepare(layer: Any, hidden_size: int, intermediate_size: int) -> None:
         "raw": {},
         "seen": {n: set() for n in _RAW},
     }
+    if native:
+        layer._tpd.update(native=True, row=len(_NATIVE["layers"]))
+        _NATIVE["layers"].append(layer)
+
+
+def _native_refusals() -> None:
+    """TPU_MOE_TP_DENSE_STACK_NATIVE against the readers it does not cover (they take per-layer tensors)."""
+    from vllm_torchtpu.layers.adapter import moe_tp_only
+
+    bad = []
+    if moe_tp_only.ENABLED or moe_tp_only.DUAL:
+        bad.append(f"TPU_MOE_EXPERT_LAYOUT={moe_tp_only.LAYOUT} (the dual / TP-only copies are not stack-native)")
+    if envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE:
+        bad.append("TPU_MINIMAX_M3_SHARED_IN_COMBINE (its per-layer op takes the TP-dense copy without a layer row)")
+    if bad:
+        raise NotImplementedError("TPU_MOE_TP_DENSE_STACK_NATIVE: " + "; ".join(bad))
+
+
+def native_layers() -> list:
+    """The layers whose copy lives in the stack-native ka_tw / ka_ts rows, in row order."""
+    return list(_NATIVE["layers"])
+
+
+def reset_native() -> None:
+    """Tests: forget the stack-native registry."""
+    _NATIVE["layers"].clear()
 
 
 def _raw_buffer(st: dict, name: str, shape: tuple, dtype, device) -> torch.Tensor:
@@ -185,8 +218,10 @@ def _capture(st: dict, pname: str, param: torch.Tensor, lw: torch.Tensor,
         buf[eid].copy_(lw.reshape(-1)[0].to(torch.float32).to(dev))
         st["seen"][pname].add((eid, shard_id))
     want = 2 * E if pname.startswith("w13") else E
-    if len(st["seen"][pname]) == want and pname in st["raw"] and st["raw"][pname].device.type == "cpu":
-        # One host-to-device copy per tensor once every expert's slice is in.
+    if len(st["seen"][pname]) == want and pname in st["raw"] and st["raw"][pname].device.type == "cpu" and \
+            not st.get("native"):
+        # One host-to-device copy per tensor once every expert's slice is in. Stack-native: the slices stay on the
+        # host until this layer's finalize (the device holds the stack plus one layer's slices, never all of them).
         st["raw"][pname] = st["raw"][pname].to(param.device)
 
 
@@ -268,6 +303,9 @@ def finalize(layer: Any, ep_w13_scale: torch.Tensor, activation: str) -> None:
         raise RuntimeError(f"[moe-tp-dense] {layer.layer_name}: slices never loaded {missing} "
                            "(is the EP weight filter still on?)")
     dev = layer.w13_weight.device
+    if st.get("native"):
+        for name in list(raw):  # this layer's host slices to the device, now (stack-native)
+            raw[name] = raw[name].to(dev)
     if missing:  # dummy weights: shapes only.
         g = 16
         raw.setdefault("w13_weight", torch.zeros((E, 2 * i_s, H // 2), dtype=torch.uint8, device=dev))
@@ -294,30 +332,58 @@ def finalize(layer: Any, ep_w13_scale: torch.Tensor, activation: str) -> None:
             return
         # dual + TPU_MOE_TP_DENSE_FP4_MAX_TOKENS: also the packed Kernel A copy below (same slices)
     w, s = _pack_op()(w13, s13k, w2, s2k)
+    packed_shapes = [list(w.shape), list(s.shape)]
     shapes = [list(w13.shape), list(s13k.shape), list(w2.shape), list(s2k.shape)]
     del w13, s13k, w2, s2k
-    layer.register_buffer("_tpd_w", w, persistent=False)
-    layer.register_buffer("_tpd_s", s, persistent=False)
+    native = bool(st.get("native"))
+    if native:
+        _native_store(layer, st, w, s)
+    else:
+        layer.register_buffer("_tpd_w", w, persistent=False)
+        layer.register_buffer("_tpd_s", s, persistent=False)
     # Traced code reads only the buffers and plain ints, never the load-time state.
     layer._tpd = None
     layer._tpd_fs = int(i_s)
     nbytes = sum(int(t.numel()) * t.element_size() for t in (w, s))
+    if native:
+        del w, s
+        if dev.type == "tpu":
+            from vllm_torchtpu.layers.adapter import mkb_layout
+
+            # run this layer's put now, so its packed copy and slices are freed before the next layer's
+            mkb_layout._release_device_memory(dev, mkb_layout.stack(mkb_layout.KA_GROUPS[0]))
     _STATS["layers"] += 1
     _STATS["bytes"] += nbytes
     if dev.type == "tpu":
         # Build the op outside tracing, with the exact key forward uses.
-        get_op(topk=layer.moe_config.experts_per_token, fs=int(i_s), activation=activation)
+        get_op(topk=layer.moe_config.experts_per_token, fs=int(i_s), activation=activation,
+               stacked="ka" if native else False)
     if _STATS["layers"] == 1:
         logger.info(
             "[moe-tp-dense] TPU_MOE_TP_DENSE_FP4_MAX_TOKENS=%d on: E=%d ep=%d rank=%d "
             "slice I/ep=%d w13/s13/w2/s2=%s packed w=%s s=%s bytes/layer=%d row_align=%d first_layer=%s "
             "TPU_MOE_TP_DENSE_FP4_BD2=%s TPU_MOE_TP_DENSE_FUSED_PROLOGUE=%s TPU_MOE_TP_DENSE_FP4_LAYERS=%s",
-            MAX_TOKENS, E, ep, st["rank"], i_s, shapes, list(w.shape), list(s.shape), nbytes,
+            MAX_TOKENS, E, ep, st["rank"], i_s, shapes, packed_shapes[0], packed_shapes[1], nbytes,
             ROW_ALIGN, getattr(layer, "layer_name", "?"), BD2, FUSED_PROLOGUE,
             "%d:%d" % LAYERS if LAYERS else "all")
     if LAYERS is not None:
         logger.info("[moe-tp-dense] copy built on %d layers (%s), %d bytes total",
                     _STATS["layers"], getattr(layer, "layer_name", "?"), _STATS["bytes"])
+    if native and st["row"] == len(_NATIVE["layers"]) - 1:
+        logger.info("[moe-tp-dense] TPU_MOE_TP_DENSE_STACK_NATIVE: %d layers in the ka_tw / ka_ts stacks, %d bytes",
+                    len(_NATIVE["layers"]), _STATS["bytes"])
+
+
+def _native_store(layer: Any, st: dict, w: torch.Tensor, s: torch.Tensor) -> None:
+    """Writes the layer's packed copy into its row of the ka_tw / ka_ts stacks (the first layer allocates them, one
+    row per prepared layer) and gives the layer that row (mkb_layout.native_put)."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    rows = len(_NATIVE["layers"])
+    for g, t in zip(mkb_layout.KA_GROUPS, (w, s)):
+        if not mkb_layout.has(g):
+            mkb_layout.native_alloc(g, rows, tuple(t.shape), t.dtype, t.device)
+        mkb_layout.native_put(g, layer, t, int(st["row"]))
 
 
 def dual_ka(layer: Any) -> bool:
@@ -390,7 +456,7 @@ def _op_body(hidden_states: jax.Array, w1: jax.Array, w2: jax.Array, w1_scale: j
 
 
 def _op_impl(hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
-             experts_start, logical_ids, tw, ts, topk, activation, fs, layer=None):
+             experts_start, logical_ids, tw, ts, topk, activation, fs, layer=None, tp_layer=None):
     from vllm_torchtpu.layers.core.fused_moe_gmm import (
         fused_moe_func,
         resolve_onehot_permute_threshold,
@@ -398,7 +464,8 @@ def _op_impl(hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
 
     if 0 < hidden_states.shape[0] <= MAX_TOKENS and activation in ("silu", "swigluoai"):
         logger.info_once("[moe-tp-dense] TP-dense fp4 decode MoE selected (T<=%d, %s)", MAX_TOKENS, activation)
-        return tp_dense_routed(hidden_states, topk_weights, logical_ids, tw, ts, fs=fs, act=activation, layer=layer)
+        return tp_dense_routed(hidden_states, topk_weights, logical_ids, tw, ts, fs=fs, act=activation,
+                               layer=layer if tp_layer is None else tp_layer)
     return fused_moe_func(
         hidden_states, w1, w2, w1_scale, w2_scale, None, None, topk_weights, topk_ids,
         experts_start, topk=topk, activation=activation, use_ep=True,
@@ -417,11 +484,23 @@ def _op_body_stacked(hidden_states: jax.Array, w1: jax.Array, w2: jax.Array, w1_
                     experts_start, logical_ids, tw, ts, topk, activation, fs, layer=layer)
 
 
+def _op_body_ka(hidden_states: jax.Array, w1: jax.Array, w2: jax.Array, w1_scale: jax.Array,
+                w2_scale: jax.Array, topk_weights: jax.Array, topk_ids: jax.Array,
+                experts_start: jax.Array, logical_ids: jax.Array, tw: jax.Array,
+                ts: jax.Array, layer: jax.Array, topk: int, activation: str, fs: int) -> jax.Array:
+    """`_op_body` with the EP experts per layer and the TP-dense copy as the stack-native [L, ...] stacks plus the
+    layer's row (TPU_MOE_TP_DENSE_STACK_NATIVE without the restacked EP experts)."""
+    return _op_impl(hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
+                    experts_start, logical_ids, tw, ts, topk, activation, fs, tp_layer=layer)
+
+
 _OPS: dict = {}
 
 
-def get_op(*, topk: int, fs: int, activation: str = "silu", stacked: bool = False):
-    key = (topk, activation, fs) + (("stacked",) if stacked else ())
+def get_op(*, topk: int, fs: int, activation: str = "silu", stacked: bool | str = False):
+    """stacked: False (per-layer tensors), True (EP experts and TP-dense copy as stacks, one layer row) or "ka" (EP
+    per layer, the TP-dense copy as the stack-native stacks read at the row)."""
+    key = (topk, activation, fs) + ({True: ("stacked",), "ka": ("ka_stacked",)}.get(stacked, ()))
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -429,7 +508,8 @@ def get_op(*, topk: int, fs: int, activation: str = "silu", stacked: bool = Fals
 
     # Statics go in as trailing call arguments (as moe_redundant's assign op).
     if stacked:
-        op = pallas.jax_op(f"pallas::fused_moe_tp_dense_{len(_OPS)}", _op_body_stacked)
+        op = pallas.jax_op(f"pallas::fused_moe_tp_dense_{len(_OPS)}",
+                           _op_body_ka if stacked == "ka" else _op_body_stacked)
         op.register_fake(
             lambda hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
             experts_start, logical_ids, tw, ts, layer, topk, activation, fs: torch.empty_like(hidden_states)
@@ -448,11 +528,17 @@ def fused_moe(layer: Any, kwargs: dict, logical_ids: torch.Tensor,
               mkb_layer: torch.Tensor | None = None) -> torch.Tensor:
     """Torch side: the EP fused-MoE call of nvfp4 apply, plus the TP copy.
     ``mkb_layer``: the EP kwargs hold [L, ...] stacks, read at this row."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    # the EP experts per layer with the stack-native TP-dense copy: the "ka" op, the layer row read by tw / ts only
+    ka = mkb_layer is None and mkb_layout.ka_row(layer) is not None
     op = get_op(topk=kwargs["topk"], fs=layer._tpd_fs, activation=kwargs["activation"],
-                stacked=mkb_layer is not None)
+                stacked="ka" if ka else mkb_layer is not None)
     head = (kwargs["hidden_states"], kwargs["w1"], kwargs["w2"], kwargs["w1_scale"],
             kwargs["w2_scale"], kwargs["topk_weights"], kwargs["topk_ids"],
             kwargs["experts_start"], logical_ids.to(torch.int32), *operands(layer))
     if mkb_layer is not None:
         head = head + (mkb_layer,)
+    elif ka:
+        head = head + (mkb_layout.layer_operand(layer),)
     return op(*head, kwargs["topk"], kwargs["activation"], layer._tpd_fs)

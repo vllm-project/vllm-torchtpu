@@ -228,6 +228,53 @@ def restack(
     return out
 
 
+def native_alloc(group: str, rows: int, shape: tuple, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """TPU_MOE_TP_DENSE_STACK_NATIVE: preallocate ``group``'s ``[rows, *shape]`` stack (in the pieces' own dtype, as
+    restack) and adopt it; the producer fills it row by row with ``native_put``. No original is ever copied."""
+    assert group not in _STACKS, f"mkb_layout: group {group!r} adopted twice"
+    out = torch.empty((int(rows),) + tuple(shape), dtype=dtype, device=device)
+    _STACKS[group] = out
+    nbytes = out.numel() * out.element_size()
+    _STATS["groups"][group] = {"rows": int(rows), "shape": list(out.shape), "dtype": str(dtype), "bytes": nbytes,
+                               "seconds": 0.0, "copy": False, "native": True, "filled": set()}
+    logger.info("[mkb-layout] native %s: %d x %s %s (%.3f GiB) allocated", group, rows, list(shape), dtype,
+                nbytes / 2**30)
+    return out
+
+
+def native_put(group: str, module: Any, piece: torch.Tensor, r: int) -> None:
+    """``stack(group)[r] = piece`` (on TPU the donated put, the registry rebound to its output) and ``module`` gets
+    row ``r`` in ``group`` (the stacked readers then take (stack, row); the module keeps no tensor of its own)."""
+    st = _STACKS[group]
+    if tuple(piece.shape) != tuple(st.shape[1:]) or piece.dtype != st.dtype or piece.device != st.device:
+        raise ValueError(f"mkb_layout: native {group} row {r}: {list(piece.shape)} {piece.dtype} {piece.device}, "
+                         f"stack rows are {list(st.shape[1:])} {st.dtype} {st.device}")
+    if not 0 <= r < st.shape[0]:
+        raise ValueError(f"mkb_layout: native {group} row {r} outside [0, {st.shape[0]})")
+    filled = _STATS["groups"][group]["filled"]
+    if r in filled:
+        raise ValueError(f"mkb_layout: native {group} row {r} written twice")
+    rows = module.__dict__.setdefault(ROWS_ATTR, {})
+    if any(v != r for v in rows.values()):
+        raise RuntimeError(f"mkb_layout: {getattr(module, 'layer_name', module)} has row {r} in {group} and rows "
+                           f"{rows} in other groups (the stacked ops take one row)")
+    put = _tpu_put if st.device.type == "tpu" else _cpu_put
+    _STACKS[group] = put(st, piece, r)
+    filled.add(r)
+    rows[group] = r
+
+
+def is_native(group: str) -> bool:
+    """``group`` was built stack-native (native_alloc), not restacked."""
+    return bool(_STATS["groups"].get(group, {}).get("native"))
+
+
+def native_complete(group: str) -> bool:
+    """Every row of a native group was written (False for a group that is not native)."""
+    g = _STATS["groups"].get(group, {})
+    return bool(g.get("native")) and len(g["filled"]) == g["rows"]
+
+
 def reset() -> None:
     """Tests: forget every stack."""
     _STACKS.clear()
@@ -272,6 +319,20 @@ KA_ATTRS = ("_tpd_w", "_tpd_s")
 
 def ka_row(routed: Any) -> int | None:
     return row(routed, KA_GROUPS[0])
+
+
+def ka_native_refusals(ka_layers: Sequence[Any]) -> list[str]:
+    """TPU_MOE_TP_DENSE_STACK_NATIVE: the ka_tw / ka_ts stacks moe_tp_dense built row by row hold exactly the
+    TP-dense layers, every row written, rows in layer order (empty = OK)."""
+    out = []
+    for g in KA_GROUPS:
+        if not native_complete(g):
+            gs = _STATS["groups"].get(g, {})
+            out.append(f"mkb_layout: native {g}: {len(gs.get('filled', ()))} of {gs.get('rows')} rows written")
+    rows = [ka_row(m) for m in ka_layers]
+    if rows != list(range(len(ka_layers))) or (KA_GROUPS[0] in _STACKS and _STACKS[KA_GROUPS[0]].shape[0] != len(rows)):
+        out.append(f"mkb_layout: native ka rows {rows[:4]}... of {len(rows)} TP-dense layers are not 0..{len(rows) - 1}")
+    return out
 
 
 def restack_ka(ka_layers: Sequence[Any]) -> None:
@@ -493,18 +554,20 @@ def _prebuild_ep_ops(routed_layers: Sequence[Any]) -> None:
         act = qm._tpu_activation_str
         use_ep = routed.moe_config.moe_parallel_config.use_ep
         native = moe_redundant.native_experts(routed)
+        stacked = ep_row(routed) is not None
         if moe_tp_dense.active(routed):
-            moe_tp_dense.get_op(topk=topk, fs=routed._tpd_fs, activation=act, stacked=True)
+            moe_tp_dense.get_op(topk=topk, fs=routed._tpd_fs, activation=act,
+                                stacked=True if stacked else "ka" if ka_row(routed) is not None else False)
         else:
             prebuild_fused_moe_kernel(topk=topk, activation=act, use_ep=use_ep,
-                                      native_experts=native, stacked=True)
+                                      native_experts=native, stacked=stacked)
         if envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE:
             for e4m3_rows in (False, True) if envs.TPU_MOE_SP_E4M3_LHS else (False,):
                 # e4m3_rows: the variant SP steps call with the gathered e4m3 rows.
                 prebuild_fused_moe_shared_kernel(
                     topk=topk, activation=act, use_ep=use_ep,
                     tp_dense=moe_tp_dense.active(routed), native_experts=native,
-                    stacked=True, e4m3_rows=e4m3_rows,
+                    stacked=stacked, e4m3_rows=e4m3_rows,
                 )
 
 
@@ -536,12 +599,25 @@ def arm(model: Any) -> None:
 
     ka_layers = [m for m in routed_layers if moe_tp_dense.active(m)]
     for m in ka_layers:
-        if getattr(m, "_tpd_s").dtype != torch.float32:
+        if moe_tp_dense.operands(m)[1].dtype != torch.float32:
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: TP-dense scales are not f32")
-    if not ws:
+    # TPU_MOE_TP_DENSE_STACK_NATIVE: the ka_tw / ka_ts stacks already exist (built row by row at load, adopted: no
+    # restack_ka). MODE=ws without dual: the all-KA program reads no EP stack (mkb_ws.arm_ws checks the KA segment
+    # covers every program layer), so the EP experts stay per layer too (no restack_ep: prefill and the non-WS steps
+    # read them like RESTACK=0)
+    ka_native = is_native(KA_GROUPS[0])
+    if ka_native and (bad := ka_native_refusals(ka_layers)):
+        raise RuntimeError("TPU_MOE_TP_DENSE_STACK_NATIVE: " + "; ".join(bad))
+    ep_restack = not ws and not (ka_native and ws_mode)
+    if ep_restack:
         restack_ep(routed_layers)
-    if ka_layers and not ws:
+    if ka_layers and not ws and not ka_native:
         restack_ka(ka_layers)
+    if ka_native and ep_restack:
+        for m in ka_layers:  # the stacked ops take one row for both groups (restack_ka's check)
+            if ka_row(m) != ep_row(m):
+                raise RuntimeError(f"mkb_layout: {getattr(m, 'layer_name', m)} native TP-dense row {ka_row(m)} != EP "
+                                   f"row {ep_row(m)} (TP-dense layers must be the first MoE layers)")
     # ws + dual with TP-dense (Kernel A) layers (moe_tp_dense builds both copies: a MODE=full extra plan,
     # TPU_MINIMAX_M3_MK_BACKBONE_PLANS): the EP experts stay per layer, so the Kernel A copies do too (no ka_* stacks;
     # Kernel A and the full plan read each layer's own _tpd_w / _tpd_s, the RESTACK=0 form)
@@ -580,7 +656,7 @@ def arm(model: Any) -> None:
                     raise RuntimeError(f"mkb_layout: shared rows {rows} != MoE row {want} "
                                        "(Kernel A reads both at one layer row)")
     if not ws:
-        _prebuild_ep_ops(routed_layers)
+        _prebuild_ep_ops(routed_layers)  # (EP per layer + native TP-dense: the "ka" op keys)
     moved = sum(g["bytes"] for g in _STATS["groups"].values() if not g["copy"])
     copied = sum(g["bytes"] for g in _STATS["groups"].values() if g["copy"])
     logger.warning("[mkb-layout] TPU_MINIMAX_M3_MK_BACKBONE=1: groups %s; restacked %.3f GiB, MKB-only copies "

@@ -184,6 +184,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DENSE_FP4_BD2: bool = False
     TPU_MOE_TP_DENSE_FUSED_PROLOGUE: bool = False
     TPU_MOE_TP_DENSE_FP4_LAYERS: str = ""
+    TPU_MOE_TP_DENSE_STACK_NATIVE: bool = False
     TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MEGA_MOE_OPTS: str = ""
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
@@ -2025,6 +2026,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # layer's copy costs one 1/ep slice of its routed experts per rank, so a
     # range trades decode time on fewer layers for KV memory. "" = every layer.
     "TPU_MOE_TP_DENSE_FP4_LAYERS": env_str("TPU_MOE_TP_DENSE_FP4_LAYERS", ""),
+    # With TPU_MOE_TP_DENSE_FP4_MAX_TOKENS: build the TP-dense copy stack-native. The first layer's finalize
+    # allocates ONE [L, ...] stack per kind (packed weights, f32 scales; L = the layers that took the copy, rows in
+    # layer order) and every layer's packed copy is written into its row (donated put), then freed; the stacks are
+    # adopted as the mkb_layout ka_tw / ka_ts groups (no restack copy, no per-layer tensor or view: the layers get
+    # the row, every reader takes (stack, row)). The raw TP slices stay on the host until their layer's finalize,
+    # so the load-time device peak is the stack plus one layer's transients (not the stack plus every layer's raw
+    # slices, nor restack_ka's stack plus the not-yet-copied originals). For MODE=ws all-KA programs
+    # (TPU_MINIMAX_M3_MK_WS_KA_LAYERS = every program layer): mkb_layout.arm then also skips the EP restack.
+    # Default off: per-layer _tpd_w / _tpd_s buffers (unchanged).
+    "TPU_MOE_TP_DENSE_STACK_NATIVE": env_bool("TPU_MOE_TP_DENSE_STACK_NATIVE", default=False),
     # MiniMax-M3 MoE layers with the TP-dense copy (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS):
     # steps of up to this many tokens (<= 32) run the post-attention block
     # (o_proj all-reduce, residual add + RMSNorm, router, shared expert, routed

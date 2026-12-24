@@ -184,7 +184,9 @@ def _build_op(mesh, n: int, statics: tuple, hier=None, qkvn=None):
     op also takes the layer row right after experts_start, the order the served path reads them; both unread."""
     from vllm_torchtpu.layers.adapter import mkb_layout
 
-    stacked = mkb_layout.has(mkb_layout.EP_GROUPS[0])
+    # TPU_MOE_TP_DENSE_STACK_NATIVE: tw / ts are the native [L, ...] stacks even with the EP experts per layer; the
+    # stacked op's layer row is then the TP-dense row (_ep_operands)
+    stacked = mkb_layout.has(mkb_layout.EP_GROUPS[0]) or mkb_layout.is_native(mkb_layout.KA_GROUPS[0])
     shared_stacked = mkb_layout.shared_stacked()
     assert stacked or not shared_stacked, "XLA_STACKS=shared needs the stacked EP layout (the layer row operand)"
     key = (id(mesh), n, statics, None if hier is None else (hier[0].tobytes(), *hier[1:]), qkvn) + (
@@ -424,6 +426,13 @@ def _arm_qkvn(model: torch.nn.Module, mesh, n: int, hier) -> int:
     return count
 
 
+def unlink_qkvn(layer: Any, mesh, n: int) -> None:
+    """Drops the layer's qkvn link (NEXT_ATTR) and rebuilds its Kernel A op without it (a qkvn layer had no
+    two-level all-reduce: _qkvn_refusal), so its steps return (MoE output, residual) again."""
+    layer.__dict__.pop(NEXT_ATTR)
+    layer.__dict__[OP_ATTR] = _build_op(mesh, n, layer.__dict__["_mega_moe_statics"], None)
+
+
 def folds_next_qkv(layer: Any, num_tokens: int) -> bool:
     """Whether this layer's Kernel A step returns (next layer's qkv, residual stream) (qkvn); a shape guard."""
     return NEXT_ATTR in layer.__dict__ and applies(layer, num_tokens)
@@ -538,6 +547,11 @@ def _ep_operands(routed: Any, start: torch.Tensor) -> tuple:
     from vllm_torchtpu.layers.adapter import mkb_layout
 
     mkb_row = mkb_layout.ep_row(routed)
+    if mkb_row is None and mkb_layout.ka_row(routed) is not None:
+        # TPU_MOE_TP_DENSE_STACK_NATIVE with the EP experts per layer: the layer's own EP tensors, then the row the
+        # kernel reads tw / ts at (layer_operand: the module's only rows are the TP-dense ones)
+        return (routed.w13_weight, routed.w2_weight, routed.w13_weight_scale, routed.w2_weight_scale, start,
+                mkb_layout.layer_operand(routed))
     if mkb_row is None:
         return (routed.w13_weight, routed.w2_weight, routed.w13_weight_scale, routed.w2_weight_scale, start)
     return (*mkb_layout.ep_operands(routed), start, mkb_layout.layer_operand(routed))

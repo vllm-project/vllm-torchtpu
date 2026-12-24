@@ -154,6 +154,9 @@ class WsCfg:
     # attention with these fused from_scores statics (sorted items) and c4_env (sorted (name, value) trace env items)
     c4: tuple = ()
     c4_env: tuple = ()
+    # TPU_MOE_TP_DENSE_STACK_NATIVE all-KA program without the restacked EP experts: the EP tail operands are the
+    # first program layer's own EP tensors as 1-row stand-ins ([None] in the op; ws_period ka_all never reads them)
+    ep_standin: bool = False
 
 
 def _fit_rows(name: str, rows: list, first: int, hi=None) -> tuple:
@@ -243,8 +246,30 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
     from vllm_torchtpu.layers.adapter import moe_tp_only
     moe_kind = "tp" if moe_tp_only.DUAL else "ep"
     ep_geo = ()
+    # EP tail without the EP stacks (TPU_MOE_TP_DENSE_STACK_NATIVE: mkb_layout.arm skips restack_ep under MODE=ws):
+    # only an all-KA program can run (every WS program carries a KA segment over every program layer), checked below
+    standin = moe_kind == "ep" and not mkb_layout.has(mkb_layout.EP_GROUPS[0])
     if moe_kind == "tp":
         offs.append(_fit_rows("tw1", [mkb_layout.tp_row(r) for r in routed], first))
+    elif standin:
+        bad = ep_standin_refusals(mb.ws_ka_layers(), mb.ws_ka_buckets(), mb.ws_program_buckets(), first, nl)
+        if not mkb_layout.is_native(mkb_layout.KA_GROUPS[0]):
+            bad.append("MODE=ws EP tail without the EP stacks needs the stack-native TP-dense copy "
+                       "(TPU_MOE_TP_DENSE_STACK_NATIVE=1)")
+        if not mkb_layout.has("ep_rx_moves"):
+            bad.append("MODE=ws EP tail: no ep_rx_moves copy (replica moves table)")
+        if bad:
+            raise RuntimeError("; ".join(bad))
+        from vllm_torchtpu.kernels.megablox import gmm_decode_stream as gds
+        from vllm_torchtpu.layers.adapter import moe_redundant
+        from vllm_torchtpu.models.minimax_m3 import mkb_c32_ep
+        from vllm_torchtpu.kernels.experimental.mkb import ws_period
+        e_, local, groups = mkb_c32_ep.layer_geom(prog[0], n)
+        spec = gds.parse_spec(envs.TPU_GMM_V2_DECODE_STREAM)
+        ep_geo = (e_, local, groups, int(moe_redundant.MOVES_REFINE),
+                  bool(envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS)
+                  or ws_period.valid_mask_on(),
+                  int(spec[0]) if spec else 1536)
     else:
         from vllm_torchtpu.kernels.megablox import gmm_decode_stream as gds
         from vllm_torchtpu.layers.adapter import moe_redundant
@@ -318,13 +343,22 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
                   decode_rows=st["decode_rows"], eps=float(a0.q_norm.variance_epsilon), first=first, layers=nl,
                   rows0=rows0, sc_share=share, offs=tuple(offs), aux_rows=aux, ar=ar_map.get(t), moe=moe_kind,
                   ep=ep_geo + ((EP_SLOTS.get(t, 3),) if ep_geo else ()),
-                  ka=program_ka(t, ka_cfg, ka_buckets), **program_c4(t, c4_buckets, c4_from, c4_over))
+                  ka=program_ka(t, ka_cfg, ka_buckets), **program_c4(t, c4_buckets, c4_from, c4_over),
+                  **({"ep_standin": True} if standin else {}))
         plan.ws_ops[t] = build_ws_op(plan.mesh, c, f"pallas::minimax_m3_mkb_ws_t{t}")
     plan.ws_cfg = {"first": first, "layers": nl, "aux": aux, "moe": moe_kind,
                    "ka_programs": tuple(b for b in ka_buckets if b in plan.ws_ops) if ka_cfg else ()}
+    if standin:  # flag off: no key (the old ws_cfg)
+        plan.ws_cfg["ep_standin"] = True
     if c4_buckets:  # flag off: no key (the old ws_cfg)
         plan.ws_cfg["c4_programs"] = tuple(b for b in c4_buckets if b in plan.ws_ops)
     plan.ws_pad_ops = build_pad_ops(plan.mesh, plan.axis, sorted(set(mb.ws_pad_map().values())))
+    # The served layer before the program (WS_FIRST - 1) must hand it the served stream: when its Kernel A (with qkvn
+    # into the first program layer) also runs at a WS bucket (TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS >= that bucket, e.g.
+    # the c4 hybrid's T8 / T16 programs next to its full@24 plan), drop that one qkvn link. Otherwise the WS step reached
+    # the program with a folded qkv (model.forward's assert). Configs whose WS buckets are all above the Kernel A range
+    # keep the link (unchanged).
+    unlink_prev_qkvn(layers, first, plan.mesh, n)
     logger.warning("[mkb] MODE=ws: layers %d..%d in one program per T %s (aux after %s, AR %s, offs %s, KA segment %s)",
                    first, first + nl - 1, sorted(plan.ws_ops), aux, ar_map, offs,
                    f"{ka_cfg[0]}..{ka_cfg[1] - 1} in T{list(plan.ws_cfg['ka_programs'])}" if ka_cfg else "off")
@@ -332,6 +366,39 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
         logger.warning("[mkb] MODE=ws TPU_MINIMAX_M3_MK_WS_ATTN_C4: T%s programs run the c4 attention (from_scores %s, "
                        "traced under %s)", list(plan.ws_cfg["c4_programs"]), dict(c4_from), c4_over)
     return nl
+
+
+def ep_standin_refusals(ka_rng, ka_buckets, programs, first: int, nl: int) -> list:
+    """MODE=ws EP tail without the EP stacks (EP stand-ins): every WS program must be the all-KA program, i.e.
+    TPU_MINIMAX_M3_MK_WS_KA_LAYERS covers the program layers first .. first + nl - 1 and every WS program bucket is in
+    TPU_MINIMAX_M3_MK_WS_KA_BUCKETS (ws_period ka_all: the EP tail body is never traced)."""
+    out = []
+    if ka_rng is None or tuple(ka_rng) != (first, first + nl - 1):
+        out.append(f"MODE=ws without the EP stacks: TPU_MINIMAX_M3_MK_WS_KA_LAYERS must be {first}-{first + nl - 1} "
+                   f"(every program layer runs Kernel A), got {ka_rng}")
+    rest = [b for b in programs if b not in tuple(ka_buckets)]
+    if rest:
+        out.append(f"MODE=ws without the EP stacks: WS programs {rest} are not in TPU_MINIMAX_M3_MK_WS_KA_BUCKETS "
+                   f"{tuple(ka_buckets)} (they would run the EP tail)")
+    return out
+
+
+def unlink_prev_qkvn(layers: list, first: int, mesh, n: int) -> bool:
+    """mega_moe.unlink_qkvn on layer first - 1 when its Kernel A folds the first program layer's qkv on a WS step
+    (a WS bucket <= TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS); returns whether it did."""
+    from vllm_torchtpu.models.minimax_m3 import mega_moe
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    prev = layers[first - 1] if first >= 1 else None
+    if prev is None or prev.__dict__.get(mega_moe.NEXT_ATTR) is not layers[first]:
+        return False
+    if not any(mega_moe.applies(prev, b) for b in mb.ws_buckets()):
+        return False
+    mega_moe.unlink_qkvn(prev, mesh, n)
+    logger.warning("[mkb] MODE=ws: layer %d's Kernel A runs at WS buckets %s: its qkvn into layer %d dropped (the "
+                   "program takes the served stream)", first - 1,
+                   [b for b in mb.ws_buckets() if mega_moe.applies(prev, b)], first)
+    return True
 
 
 def program_ka(t: int, ka_cfg: tuple, ka_buckets) -> tuple:
@@ -438,6 +505,8 @@ def ws_body(c: WsCfg):
         r3 = r3_arg  # [R, N] -> [R, 1, N] f32 (prebuilt under TPU_MINIMAX_M3_MK_WS_R3_STACKS)
         small = dict(nw=r3(o["norms"]), bias=r3(o["bias"]), s1=r3(o["s1"]), s2=r3(o["s2"]), gate=gate, w1s=w1s,
                      w2s=o["w2s"])
+        if c.ep_standin:  # one layer's EP tensors as 1-row stacks (a leading unit dim: no copy), never read
+            o = dict(o, **{nm: o[nm][None] for nm in ("w13", "s13", "w2", "s2e")})
         if c.moe == "ep":
             from vllm_torchtpu.kernels.experimental.mkb import ep_layer
             e_, local, groups, refine, skip_padded, chunk, slots = c.ep
@@ -558,7 +627,11 @@ def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.
     qk_key = _norm_row(attn, norm_hoist.QK_TABLE)[0]
     n_key = _norm_row(ly0.post_attention_layernorm, norm_hoist._WEIGHT)[0]
     routed0 = ly0.block_sparse_moe.experts.routed_experts
-    if plan.ws_cfg.get("moe") == "ep":
+    if plan.ws_cfg.get("ep_standin"):
+        # the all-KA program's EP stand-ins: the first program layer's own EP tensors (graph inputs already, no copy)
+        experts = [routed0.w13_weight, routed0.w13_weight_scale, routed0.w2_weight, routed0.w2_weight_scale,
+                   S["ep_rx_moves"]]
+    elif plan.ws_cfg.get("moe") == "ep":
         w13, w2e, s13, s2e = mkb_layout.ep_operands(routed0)
         experts = [w13, s13, w2e, s2e, S["ep_rx_moves"]]
     else:

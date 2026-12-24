@@ -848,6 +848,11 @@ def _trace_setup(model, vllm_config, blocks: int):
     fake.walk(model)
     fake.walk(vllm_config.compilation_config.static_forward_context)
     fake.globals_()
+    # mkb_ws._R3 maps id(served small stack) -> its [R, 1, N] copy: re-key it by the fakes' ids (the walk faked keys'
+    # tensors and values, not the int keys), as the served process keys it by its own tensors
+    from vllm_torchtpu.models.minimax_m3 import mkb_ws
+
+    mkb_ws._R3.update({id(fake.memo[k][1]): fake.tensor(v) for k, v in list(mkb_ws._R3.items()) if k in fake.memo})
     STUBS.append(f"--trace/--aot: {fake.count} tensors (model, plan, KV caches, vllm_torchtpu module-level holders) "
                  "replaced by fake 'tpu' tensors; traced collectives = vLLM's custom ops (fakes)")
     caches = {k: fake.tensor(v) for k, v in caches.items()}

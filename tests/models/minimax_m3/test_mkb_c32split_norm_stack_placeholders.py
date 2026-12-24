@@ -329,3 +329,39 @@ def test_attn_c4_dist_operand_keeps_inputs(env):
         plan.ops[("c32split", s.idx)] = op
     _prebuild(inner, plan)
     assert_same_placeholders({"ws+ATTN_C4 dist": _model_forward(inner)}, _make_args, num_tokens=NUM_TOKENS)
+
+
+# ---- TPU_MOE_TP_DENSE_STACK_NATIVE: the ka_tw / ka_ts stacks moe_tp_dense builds row by row (mkb_layout.native_alloc)
+# are read by the WS op only (and by Kernel A / the TP-dense op at steps the MKB does not take). They live in the
+# mkb_layout registry like a restacked group, so the anchor reads them first in every trace.
+
+
+def _check_native_ka(norm_hoist, monkeypatch, anchored=True):
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    inner, plan = _inner(norm_hoist)
+    mkb_layout.reset()
+    tw = mkb_layout.native_alloc("ka_tw", 2 * L, (4, 8), torch.uint8, torch.device("cpu"))
+    ts = mkb_layout.native_alloc("ka_ts", 2 * L, (4, 8), torch.float32, torch.device("cpu"))
+    try:
+        for s in plan.sites:  # the MKB op (the WS program) reads both native stacks
+            plan.ops[("c32split", s.idx)] = (
+                lambda *a: OPS.layer(list(a[:_N_OUT]), a[_N_OUT], list(a[_N_OUT + 1:]) + [tw, ts]))
+        if not anchored:
+            monkeypatch.setattr(mkb_layout, "_STACKS", {})
+        ops = mb._anchor_operands(inner, plan)
+        assert (any(t is tw for t in ops) and any(t is ts for t in ops)) == anchored
+        _prebuild(inner, plan)
+        assert_same_placeholders({"ws+native ka": _model_forward(inner)}, _make_args, num_tokens=NUM_TOKENS)
+    finally:
+        mkb_layout.reset()
+
+
+def test_native_ka_stacks_anchored_mkb_and_served_traces_share_inputs(env, monkeypatch):
+    _check_native_ka(env, monkeypatch)
+
+
+def test_unanchored_native_ka_stacks_are_caught(env, monkeypatch):
+    """Negative control: a native stack outside the mkb_layout registry is an input of the MKB trace only."""
+    with pytest.raises(AssertionError, match=r"placeholder lists differ"):
+        _check_native_ka(env, monkeypatch, anchored=False)

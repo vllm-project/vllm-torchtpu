@@ -1561,7 +1561,9 @@ def _arm_full(inner: Any, layers: list, armed: Any, world: int, t0: float) -> Pl
             raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: layer {i} experts are not restacked")
         # RESTACK=0: the stacked groups go per layer (unstack); l0 only indexes the XLA / norm stacks
         if mega_moe.OP_ATTR in ly.__dict__:
-            kind, l0 = "ka", (int(mkb_layout.ka_row(routed)) if restacked else i - first)
+            # TPU_MOE_TP_DENSE_STACK_NATIVE (EP per layer): tw / ts are read in the native stacks at the TP-dense row
+            ka_stk = restacked or _ka_native(routed)
+            kind, l0 = "ka", (int(mkb_layout.ka_row(routed)) if ka_stk else i - first)
             if not moe_tp_dense.active(routed):
                 raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: Kernel A layer {i} has no TP-dense copy")
         else:
@@ -2088,8 +2090,17 @@ def _layer_names(plan: Plan, s: LayerSite):
     stack = tuple(n for n, _ in s.offsets) if plan.mode == "full" else tuple(
         n for n, _ in s.offsets if n in ("o_w", "o_s", "qk_tab", "kv", "idx", "sc"))
     unstack = () if moe == ly.ATTN or _restacked() else (ly.STACKED if moe is None else ly.EP_STACKED)
+    if moe is None and unstack and _ka_native(s.layer.block_sparse_moe.experts.routed_experts):
+        unstack = ()  # TPU_MOE_TP_DENSE_STACK_NATIVE: tw / ts stay the [L, ...] stacks (read at l0 = the TP-dense row)
     per, stk = ly.operand_groups(moe, stack, unstack)
     return moe, stack, per, stk
+
+
+def _ka_native(routed: Any) -> bool:
+    """The layer's TP-dense copy is a row of the stack-native ka_tw / ka_ts stacks (TPU_MOE_TP_DENSE_STACK_NATIVE)."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    return mkb_layout.is_native(mkb_layout.KA_GROUPS[0]) and mkb_layout.ka_row(routed) is not None
 
 
 def _restacked() -> bool:
