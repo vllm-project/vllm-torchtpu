@@ -14,9 +14,12 @@
 """Unit tests for vllm_torchtpu.layers.adapter.moe_routing helpers."""
 
 import functools
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
+from model_features_test_utils import turn_on
 
 from vllm_torchtpu.layers.adapter import moe_routing
 
@@ -175,6 +178,70 @@ def test_router_topk_op_is_registered_at_import():
 
     assert router_topk._op is not None
     assert hasattr(torch.ops.pallas, "moe_router_topk")
+
+
+def test_router_topk_module_is_none_by_default(monkeypatch):
+    monkeypatch.setattr(moe_routing, "_softmax_select", object())
+    moe_routing.bind_router_topk()
+    assert moe_routing._softmax_select is None
+
+
+def test_binding_a_router_topk_module_without_softmax_select_fails(monkeypatch):
+    """A module without `softmax_select` fails when a runner binds it, not in
+    the first forward."""
+    stub = types.ModuleType("_moe_router_topk_without_select")
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    turn_on(monkeypatch, moe_router_topk_module=stub.__name__)
+    with pytest.raises(AttributeError, match="softmax_select"):
+        moe_routing.bind_router_topk()
+
+
+@pytest.mark.parametrize("selects", [True, False])
+def test_select_experts_takes_the_router_topk_module_where_it_selects(
+    monkeypatch, selects
+):
+    """A model directory's router top-k module (`moe_router_topk_module`)
+    gets the logits and the layer's scoring first; where it returns experts
+    they are the routing, a routed scaling factor still applied after it,
+    and where it returns None the shared scoring runs."""
+    torch = pytest.importorskip("torch")
+    stub = types.ModuleType("_moe_router_topk_stub")
+    seen = []
+    ids = torch.tensor([[3, 1]] * 8, dtype=torch.int32)
+    weights = torch.full((8, 2), 0.5)
+
+    def softmax_select(router_logits, topk, **kwargs):
+        seen.append((router_logits, topk, kwargs))
+        return (weights, ids) if selects else None
+
+    stub.softmax_select = softmax_select
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    turn_on(monkeypatch, moe_router_topk_module=stub.__name__)
+    moe_routing.bind_router_topk()
+    assert moe_routing._softmax_select is softmax_select
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    layer = _routing_layer(topk=2, routed_scaling_factor=2.0)
+    logits = torch.randn(8, 16)
+    got_w, got_i = moe_routing.select_experts(
+        hidden_states=torch.ones(8, 4),
+        router_logits=logits,
+        topk=2,
+        renormalize=True,
+        scoring_fn="softmax",
+        layer=layer,
+    )
+    ((got_logits, topk, kwargs),) = seen
+    assert got_logits is logits and topk == 2
+    assert kwargs == dict(
+        renormalize=True, scoring_fn="softmax", e_score_correction_bias=None
+    )
+    if selects:
+        assert torch.equal(got_i, ids)
+        torch.testing.assert_close(got_w, weights * 2.0)
+        return
+    ref_w, ref_i = torch.topk(logits.softmax(dim=-1), 2, dim=-1)
+    assert torch.equal(got_i, ref_i.to(torch.int32))
+    torch.testing.assert_close(got_w, ref_w / ref_w.sum(dim=-1, keepdim=True) * 2.0)
 
 
 @pytest.mark.tpu_test

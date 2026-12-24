@@ -98,6 +98,13 @@ class SharedFeatures:
     # a same-rig decode A/B of a second NVFP4 MoE model shows no slower step.
     moe_gmm_module: str = ""
 
+    # The router top-k module that `moe_routing.select_experts` tries first ("": none).
+    # Off by default: the softmax top-k kernel was timed only on Qwen3.8-2.4T
+    # decode. TODO(yinlin09): removed once the kernel moves to
+    # kernels/router_topk.py after a same-rig decode A/B of a second
+    # softmax-scored MoE model shows no slower step with it.
+    moe_router_topk_module: str = ""
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
