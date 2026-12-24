@@ -557,7 +557,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
     use_fp8_ds_mla_layout = False
     _ced_decoder = False
     _ced_global_from_encoder = False
-    _layer_idx: int | None = None
+    _pin_indexer_weights_hbm = False
     _sp_sharded_input = False
     _q_projection_rope_op: Any = None
     # TP1 FP8-KV layers run the fused Q-A/KV, Q-B and compressor kernels.
@@ -639,12 +639,6 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         self._config = vllm_config.model_config.hf_config.to_dict()
         self._max_model_len = vllm_config.model_config.max_model_len
-        prefix_str = getattr(self, "prefix", "")
-        self._layer_idx = (
-            upstream.extract_layer_index(prefix_str)
-            if any(part.isdigit() for part in prefix_str.split("."))
-            else None
-        )
         object.__setattr__(self, "mla_attn", self)
         self._prepare_and_attn_fn = self._prepare_tpu
 
@@ -756,18 +750,18 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         return qr_kv, kv_score, index_weights
 
     def _project_indexer_weights(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Keep prefill weights_proj weight in HBM on layers < 14 to match baseline."""
+        """Keep prefill weights_proj weight in HBM on armed encoder layers."""
         proj = self.indexer.weights_proj
         w = getattr(proj, "weight", None)
         if (
             self._csa2
             and self._fp8_kv
+            and self._pin_indexer_weights_hbm
             and get_tensor_model_parallel_world_size() == 1
             and hidden_states.shape[0] >= 512
             and hidden_states.shape[0] % 512 == 0
-            and self._layer_idx is not None
-            and self._layer_idx < 14
             and getattr(proj, "bias", None) is None
+            and getattr(proj, "weight_scale", None) is None
             and w is not None
             and isinstance(w, torch.Tensor)
             and w.ndim == 2

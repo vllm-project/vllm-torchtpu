@@ -710,7 +710,7 @@ def _per_sub_block(x, window):
     Index arithmetic, not data movement: the sub-block axis is expanded over
     the pairs that share it and merged away again, both inside whatever
     fusion consumes the result. Materialising a ``[.., sub, window, ..]``
-    array instead would pad a 32-wide minor axis out to a 128-lane tile.
+    array instead would pad a `window`-wide (64) minor axis out to a 128-lane tile.
     """
     n_blocks, n_sub = x.shape[:2]
     tail = x.shape[2:]
@@ -1536,13 +1536,21 @@ def vmem_tile_body_arrays(
 
     The row staging a tile reads is a view of lhs_vm, not a second array,
     so it is not counted again here.
+
+    When `fused_epilogue` is set for four-bit weights, the fused epilogue
+    streams gate/up and down chunks without materializing full `acc1` or
+    `acc2`; it keeps `mid_q`, up to four float32 chunk accumulators live at
+    once in tail-pairing mode (`acc_a`, `acc_b`, and the `[tile_m, 2*chunk_n]`
+    paired partial), `down_bf16`, `widened_weight_block`, and (on an eight-bit
+    wire) `wire_rows`.
     """
     form = weight_form(weight_format)
     tile_m = capacity
     if fused_epilogue and weight_format == WeightFormat.FP4:
         chunk_n = fp4_output_chunk or max(2 * inter, hidden)
         arrays: list[tuple[str, tuple[int, ...], Any]] = [
-            ("acc_chunk", (tile_m, chunk_n), jnp.float32),
+            ("mid_q", (tile_m, inter), FP8),
+            ("acc_chunks", (4, tile_m, chunk_n), jnp.float32),
             ("down_bf16", (tile_m, hidden), jnp.bfloat16),
             (
                 "widened_weight_block",

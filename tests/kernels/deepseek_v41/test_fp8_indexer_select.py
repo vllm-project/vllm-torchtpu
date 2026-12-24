@@ -610,3 +610,42 @@ def test_pin_router_inputs_emits_hints_only_for_prefill(rows, expect_hint):
         )
     mlir = exported.mlir_module()
     assert ('xla_coloring_hint = "true"' in mlir) is expect_hint
+
+
+@pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU coloring hint")
+@pytest.mark.parametrize("h_space,w_space", [(0, 1), (1, 0), (1, 1), (-1, -1)])
+def test_pin_router_inputs_is_bit_identical_on_tpu(h_space, w_space):
+    """_pin_router_inputs preserves bits when consumed by downstream ops on TPU."""
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.sparse_mqa_indexer import (
+        _pin_router_inputs,
+    )
+
+    rng = np.random.default_rng(11)
+    # Positive finite bf16 values so adding a runtime-traced +0.0 preserves
+    # every bit while giving XLA a real downstream consumer to strip the
+    # xla_coloring_hint custom call (hints are consumer-side, not root outputs).
+    x = jnp.abs(jnp.asarray(rng.normal(size=(2048, 512)), jnp.bfloat16))
+    w = jnp.abs(jnp.asarray(rng.normal(size=(384, 512)), jnp.bfloat16))
+    zero = jnp.zeros((1, 1), jnp.bfloat16)
+
+    def run(a, b, z):
+        a_pin, b_pin = _pin_router_inputs(a, b, h_space, w_space, 2048)
+        return (
+            a_pin + z,
+            b_pin + z,
+            jnp.matmul(a_pin, b_pin.T, preferred_element_type=jnp.float32),
+        )
+
+    x_out, w_out, logits_out = jax.jit(run)(x, w, zero)
+    logits_ref = jax.jit(
+        lambda a, b: jnp.matmul(a, b.T, preferred_element_type=jnp.float32)
+    )(x, w)
+    np.testing.assert_array_equal(
+        np.asarray(x_out).view(np.uint16), np.asarray(x).view(np.uint16)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(w_out).view(np.uint16), np.asarray(w).view(np.uint16)
+    )
+    np.testing.assert_allclose(
+        np.asarray(logits_out), np.asarray(logits_ref), rtol=1e-2, atol=1e-2
+    )
