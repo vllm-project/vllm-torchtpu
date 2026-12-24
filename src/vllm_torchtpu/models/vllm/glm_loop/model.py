@@ -325,6 +325,7 @@ class GlmLoopModel(DeepseekV2Model):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
+        self.prefix = prefix or "model"
         config = vllm_config.model_config.hf_text_config
         layout = expand_glm_loop_config(config)
         self.config = config

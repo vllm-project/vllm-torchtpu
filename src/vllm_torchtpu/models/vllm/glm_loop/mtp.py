@@ -48,6 +48,11 @@ class GlmLoopMTP(DeepSeekMTP):
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         draft_model_config = speculative_config.draft_model_config
+        resolved_prefix = prefix or "mtp"
+        # Set self.prefix before super().__init__ so both DeepSeekMTP's and
+        # GlmLoopMTP's @support_torch_compile wrappers receive a deterministic
+        # compile_prefix for persistent on-disk caching and peer replay.
+        object.__setattr__(self, "prefix", resolved_prefix)
         # Target model_config has expanded 106 layers (logical slots 0..105);
         # physical MTP layer 78 would collide with target logical slot 78 in
         # vLLM's shared static_forward_context if prefix="" is used. Namespace
@@ -55,7 +60,7 @@ class GlmLoopMTP(DeepSeekMTP):
         # nn.Module weight names under model.layers.78.* for load_weights).
         super().__init__(
             vllm_config=replace(vllm_config, model_config=draft_model_config),
-            prefix=prefix or "mtp",
+            prefix=resolved_prefix,
         )
 
     def forward(  # type: ignore[override]

@@ -520,3 +520,91 @@ def test_glm_loop_control_plane_hooks_are_picklable(
     finally:
         spec_cls.hf_config_override = orig_attr
         glm_cfg._ORIG_SPEC_HF_CONFIG_OVERRIDE = orig_saved
+
+
+def test_glm_loop_compile_prefix_is_set_for_persistent_cache() -> None:
+    """GlmLoopModel and GlmLoopMTP set deterministic self.prefix for compile cache."""
+    import ast
+    from pathlib import Path
+
+    root = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "vllm_torchtpu"
+        / "models"
+        / "vllm"
+        / "glm_loop"
+    )
+    model_src = (root / "model.py").read_text()
+    mtp_src = (root / "mtp.py").read_text()
+
+    model_tree = ast.parse(model_src)
+    model_cls = next(
+        n
+        for n in ast.walk(model_tree)
+        if isinstance(n, ast.ClassDef) and n.name == "GlmLoopModel"
+    )
+    model_init = next(
+        n
+        for n in model_cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+    )
+    model_assigns_prefix = any(
+        isinstance(n, ast.Assign)
+        and any(
+            isinstance(t, ast.Attribute)
+            and isinstance(t.value, ast.Name)
+            and t.value.id == "self"
+            and t.attr == "prefix"
+            for t in n.targets
+        )
+        for n in ast.walk(model_init)
+    )
+    assert model_assigns_prefix, "GlmLoopModel.__init__ must set self.prefix"
+
+    mtp_tree = ast.parse(mtp_src)
+    mtp_cls = next(
+        n
+        for n in ast.walk(mtp_tree)
+        if isinstance(n, ast.ClassDef) and n.name == "GlmLoopMTP"
+    )
+    mtp_init = next(
+        n
+        for n in mtp_cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+    )
+    prefix_stmt_idx = None
+    super_stmt_idx = None
+    for idx, stmt in enumerate(mtp_init.body):
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "__setattr__"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "prefix"
+            ) or (
+                isinstance(node, ast.Assign)
+                and any(
+                    isinstance(t, ast.Attribute)
+                    and isinstance(t.value, ast.Name)
+                    and t.value.id == "self"
+                    and t.attr == "prefix"
+                    for t in node.targets
+                )
+            ):
+                prefix_stmt_idx = idx
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "__init__"
+                and isinstance(node.func.value, ast.Call)
+                and isinstance(node.func.value.func, ast.Name)
+                and node.func.value.func.id == "super"
+            ):
+                super_stmt_idx = idx
+    assert prefix_stmt_idx is not None, "GlmLoopMTP.__init__ must set self.prefix"
+    assert super_stmt_idx is not None and prefix_stmt_idx < super_stmt_idx, (
+        "GlmLoopMTP.__init__ must set self.prefix before super().__init__"
+    )
