@@ -634,6 +634,9 @@ def test_local_valid_count_counts_unpadded_prefix():
         assert count.shape == (1,) and count.dtype == torch.int32
         assert count.tolist() == [5]
         assert token_padding.local_valid_count(4).tolist() == [4]
+        with token_padding.padding_of_rows(torch.tensor([7, 0, 6, 1])):
+            with pytest.raises(NotImplementedError, match="padding_of_rows"):
+                token_padding.local_valid_count(4)
     finally:
         token_padding.set_padding_state(None)
     with pytest.raises(AssertionError, match="padding state"):

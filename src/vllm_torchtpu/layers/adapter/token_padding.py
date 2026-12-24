@@ -149,6 +149,10 @@ def local_valid_count(num_tokens: int) -> torch.Tensor:
     int32 [1]: the mask marks a suffix of the rows (TokenPaddingState.update).
     Needs a padding state."""
     assert _padding_state is not None, "local_valid_count needs a padding state"
+    if isinstance(_padding_state, _RowSubsetPadding):
+        raise NotImplementedError(
+            "local_valid_count inside padding_of_rows is not supported."
+        )
     padding = _padding_state.get_local_padding_mask(num_tokens)
     return (num_tokens - padding.sum(dtype=torch.int32)).reshape(1)
 
