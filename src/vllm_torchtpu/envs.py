@@ -790,7 +790,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # On the 32 TensorCores of a 2x2x4 tpu7x slice, run the replicated-token
     # routing MoE's output all-gather and the TP group's decode-sized
-    # all-reduces on the staged Pallas kernels
+    # all-reduces and narrow all-gathers on the staged Pallas kernels
     # (kernels/collectives/staged_tp32.py); 0 keeps XLA's collectives.
     "TPU_STAGED_TP32_COLLECTIVES": env_bool("TPU_STAGED_TP32_COLLECTIVES", True),
     # When the TP group spans the world and its rank order makes a ring over

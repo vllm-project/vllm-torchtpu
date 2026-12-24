@@ -7079,13 +7079,17 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     def _arm_staged_all_reduce(self) -> None:
-        """Arms TPU_STAGED_TP32_COLLECTIVES' all-reduce once, outside Dynamo:
-        its self-test runs collectives."""
+        """Arms TPU_STAGED_TP32_COLLECTIVES' all-reduce and all-gather once,
+        outside Dynamo: their self-tests run collectives."""
+        from vllm_torchtpu.distributed.staged_all_gather import (
+            prebuild_staged_all_gather,
+        )
         from vllm_torchtpu.distributed.staged_all_reduce import (
             prebuild_staged_all_reduce,
         )
 
         prebuild_staged_all_reduce(self.device, self.model_config.get_hidden_size())
+        prebuild_staged_all_gather(self.device)
 
     def _arm_ring_reduce_scatter(self) -> None:
         """Arms TPU_RING_ORDERED_REDUCE_SCATTER once, outside Dynamo: it builds
