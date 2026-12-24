@@ -236,7 +236,9 @@ def _physical_rows_kernel(
     # 128-word chunk per row (a leading index loads it whole)
     table_ref,
     topk_ref,  # VMEM i32[block_tokens, topk]: logical top-k positions
-    out_ref,  # VMEM i32[block_tokens * topk // 128, 128]: physical rows
+    # VMEM i32[block_tokens * topk // 128, 128] physical rows, or with
+    # `token_major` i32[block_tokens, topk]
+    out_ref,
     win_ref,  # VMEM i32[8, 128]: one table chunk per sub-block token
     *,
     first_token: int,
@@ -247,6 +249,7 @@ def _physical_rows_kernel(
     total_num_pages: int,
     pack: int,
     num_chunks: int,
+    token_major: bool = False,
 ):
     """`prepare_gather_indices`' physical rows for one token block.
 
@@ -257,7 +260,8 @@ def _physical_rows_kernel(
     in the low and high 16 bits of chunk c's word l, so a chunk spans 256
     pages. -1 slots take `scatter_padding_slots`' rows, hashed only in
     sub-blocks that hold one. Token t's slots [128 j, 128 j + 128) go to row
-    `t * topk // 128 + j`: the native gather's flat index list.
+    `t * topk // 128 + j`: the native gather's flat index list (with
+    `token_major`, token t's row of a [tokens, topk] array instead).
     """
     b = pl.program_id(0)
     groups = topk // 128
@@ -291,7 +295,10 @@ def _physical_rows_kernel(
         phys = page * page_size + offset
         rows = sb * _PHYS_SUB_TOKENS * groups
 
-        def store(values, rows=rows):
+        def store(values, rows=rows, sb=sb):
+            if token_major:
+                out_ref[pl.ds(sb * _PHYS_SUB_TOKENS, _PHYS_SUB_TOKENS), :] = values
+                return
             for j in range(groups):
                 out_ref[pl.ds(rows + j, _PHYS_SUB_TOKENS, stride=groups), :] = values[
                     :, j * 128 : (j + 1) * 128
@@ -330,6 +337,20 @@ def linear_physical_rows_supported(
     )
 
 
+# Largest VMEM-resident page table `prepare_gather_indices` hands the [tokens,
+# topk] form to `prepare_physical_rows` with; bigger tables keep the windowed walk.
+_PHYS_TOKEN_MAJOR_TABLE_BYTES = 4 << 20
+
+
+def _physical_rows_table_bytes(
+    max_num_seqs: int, pages_per_seq: int, total_num_pages: int
+) -> int:
+    """VMEM bytes of `prepare_physical_rows`' resident page table: one
+    [1, 128] row (padded to an (8, 128) i32 tile) per 128-word chunk."""
+    pack = 2 if total_num_pages <= 1 << 16 else 1
+    return max_num_seqs * cdiv(pages_per_seq, 128 * pack) * 8 * 128 * 4
+
+
 def prepare_physical_rows(
     topk_indices: jax.Array,  # i32[num_tokens, topk]
     live_slots: jax.Array,  # i32[num_tokens]: non -1 slots per token
@@ -339,6 +360,7 @@ def prepare_physical_rows(
     chunk_tokens: int,
     page_size: int,
     total_num_pages: int,
+    token_major: bool = False,
 ) -> tuple[jax.Array, ...]:
     """`prepare_gather_indices`' physical rows, one kernel call per chunk.
 
@@ -347,7 +369,8 @@ def prepare_physical_rows(
     `(t - chunk_start) * topk // 128 + j`, which reshapes to the native
     gather's flat index list as a bitcast. Separate calls let each chunk's
     gather start as soon as its own rows exist. Page-table entries must be
-    page ids in [0, total_num_pages).
+    page ids in [0, total_num_pages). `token_major`: each chunk's rows as
+    i32[chunk, topk] instead (the [tokens, topk] form).
     """
     num_tokens, topk = topk_indices.shape
     if topk % 128:
@@ -406,6 +429,7 @@ def prepare_physical_rows(
                 total_num_pages=total_num_pages,
                 pack=pack,
                 num_chunks=num_chunks,
+                token_major=token_major,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=2,
@@ -421,12 +445,17 @@ def prepare_physical_rows(
                     ),
                 ],
                 out_specs=pl.BlockSpec(
-                    (block_tokens * groups, 128), lambda t, *_: (t, 0)
+                    (block_tokens, topk)
+                    if token_major
+                    else (block_tokens * groups, 128),
+                    lambda t, *_: (t, 0),
                 ),
                 scratch_shapes=[pltpu.VMEM((_PHYS_SUB_TOKENS, 128), jnp.int32)],
                 grid=(span // block_tokens,),
             ),
-            out_shape=jax.ShapeDtypeStruct((span * groups, 128), jnp.int32),
+            out_shape=jax.ShapeDtypeStruct(
+                (span, topk) if token_major else (span * groups, 128), jnp.int32
+            ),
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("arbitrary",),
                 disable_bounds_checks=True,
@@ -438,7 +467,9 @@ def prepare_physical_rows(
             table,
             topk_indices,
         )
-        rows.append(out if span == tokens else out[: tokens * groups])
+        rows.append(
+            out if span == tokens else out[: tokens * (1 if token_major else groups)]
+        )
     return tuple(rows)
 
 
@@ -5719,6 +5750,28 @@ def prepare_gather_indices(
             total_num_pages=total_num_pages,
         )
         return kv_lens, physical_rows
+    if (
+        page_indices is not None
+        and topk % 128 == 0
+        and num_tokens > 0
+        and _physical_rows_table_bytes(
+            max_num_seqs, page_indices.shape[0] // max_num_seqs, total_num_pages
+        )
+        <= _PHYS_TOKEN_MAJOR_TABLE_BYTES
+    ):
+        # The same rows as the page-table path below, from the table-resident
+        # lookup kernel in one call (no per-token window of the table).
+        (physical_indices,) = prepare_physical_rows(
+            topk_indices,
+            live_slots,
+            page_indices,
+            cu_q_lens,
+            chunk_tokens=num_tokens,
+            page_size=page_size,
+            total_num_pages=total_num_pages,
+            token_major=True,
+        )
+        return kv_lens, physical_indices
     is_padding = topk_indices == -1
     flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
         num_tokens, topk

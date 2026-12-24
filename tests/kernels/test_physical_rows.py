@@ -143,6 +143,52 @@ def test_physical_rows_match_reference(case):
     np.testing.assert_array_equal(got, want)
 
 
+@pytest.mark.parametrize("windowed", [False, True])
+@pytest.mark.parametrize("is_dcp_mode", [False, True])
+@pytest.mark.parametrize("case", list(CASES))
+def test_token_major_rows_match_reference(case, is_dcp_mode, windowed):
+    """The [tokens, topk] form `prepare_gather_indices` returns without
+    `linear_chunk_tokens` (the DCP path) holds the same rows, from the
+    table-resident kernel and, past its table budget, the windowed walk."""
+    num_tokens, topk, max_num_seqs, pages_per_seq, ctx_pages, total_pages = CASES[case][
+        :6
+    ]
+    page_size, used, pad_frac = CASES[case][6:9]
+    rng = np.random.default_rng(1)
+    topk_indices, page_indices, cu_q_lens = _inputs(
+        rng,
+        num_tokens,
+        topk,
+        max_num_seqs,
+        pages_per_seq,
+        ctx_pages,
+        total_pages,
+        page_size,
+        used,
+        pad_frac,
+    )
+    budget = 0 if windowed else sparse_mla._PHYS_TOKEN_MAJOR_TABLE_BYTES
+    with (
+        cpu_interpret.cpu_interpret_context(),
+        mock.patch.object(sparse_mla, "_PHYS_TOKEN_MAJOR_TABLE_BYTES", budget),
+    ):
+        kv_lens, rows = sparse_mla.prepare_gather_indices(
+            jnp.asarray(topk_indices),
+            jnp.asarray(page_indices),
+            jnp.asarray(cu_q_lens),
+            page_size=page_size,
+            total_num_pages=total_pages,
+            is_dcp_mode=is_dcp_mode,
+            num_valid_tokens=jnp.int32(used),
+        )
+    want_lens = (topk_indices != -1).sum(axis=1)
+    if is_dcp_mode:
+        want_lens = np.where(np.arange(num_tokens) < used, want_lens, 0)
+    np.testing.assert_array_equal(np.asarray(kv_lens), want_lens)
+    want = _reference(topk_indices, page_indices, cu_q_lens, page_size, total_pages)
+    np.testing.assert_array_equal(np.asarray(rows), want)
+
+
 def test_physical_rows_reference_catches_a_wrong_page():
     """Positive control: one page-table entry the top-k reaches, changed only
     for the kernel, must show up in the comparison."""
