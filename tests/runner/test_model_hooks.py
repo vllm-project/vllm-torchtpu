@@ -82,6 +82,7 @@ def test_defaults_are_no_ops():
     assert hooks.sample_verify_chunk(runner, MagicMock()) is None
     assert hooks.verify_logits(runner, None, torch.zeros(1), torch.zeros(1)) is None
     assert hooks.precompile(runner) is None
+    assert hooks.get_model_all_reduce(runner) is None
     exc = RuntimeError()
     assert hooks.warmup_failure_is_fatal(runner, exc) is False
     assert hooks.warmup_failure_is_fatal(runner, exc, will_retry=True) is False

@@ -329,6 +329,44 @@ class TestTpuCompilerCache:
         assert first == first_again
         assert first != hosts_swapped
 
+    def test_tpu_hash_covers_the_installed_model_all_reduce(self, monkeypatch):
+        """A model all-reduce installed at load replaces vLLM's in the
+        compiled programs, so the key names its class; with none installed
+        the key is the one main computes."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.distributed import tpu_communicator as comm
+
+        class _AllReduce:
+            pass
+
+        hashed = []
+        real_dumps = tpu_compiler_module.json.dumps
+
+        def recording_dumps(obj, **kwargs):
+            hashed.append(obj)
+            return real_dumps(obj, **kwargs)
+
+        monkeypatch.setattr(
+            tpu_compiler_module, "json", SimpleNamespace(dumps=recording_dumps)
+        )
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            monkeypatch.setattr(comm, "_model_all_reduce", None)
+            vllm_all_reduce = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setattr(
+                comm, "_model_all_reduce", comm._Installed(_AllReduce(), (0, 1))
+            )
+            installed = compute_tpu_compilation_hash(self._config())
+
+        vllm_factors, installed_factors = hashed
+        assert "model_all_reduce" not in vllm_factors
+        assert installed_factors["model_all_reduce"] == (
+            f"{_AllReduce.__module__}.{_AllReduce.__qualname__}"
+        )
+        assert installed != vllm_all_reduce
+
     def test_tpu_hash_ignores_reload_and_tier2_cache_switches(self):
         """Reloading newly compiled executables or changing the Tier-2 cache
         name does not alter the serialized executable bytes or disk cache key."""
