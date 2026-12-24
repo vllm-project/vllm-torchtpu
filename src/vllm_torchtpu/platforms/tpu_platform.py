@@ -826,6 +826,8 @@ class TpuPlatform(Platform):
         "MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS",
         "TPU_DP_VOCAB_PARALLEL",
         "TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY",
+        "TPU_DRAFT_FP8_LM_HEAD",
+        "VLLM_TPU_FUSED_DRAFT_LOOP",
         "MOE_FUSED_EP_ENABLE_W4A8",
         "MOE_FUSED_EP_KERNEL_IMPL",
         # Every EP rank must hold the same placement: a rank that served
