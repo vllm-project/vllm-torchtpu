@@ -49,6 +49,9 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+# Mosaic scheduler hints for prefill FP4 builds: spread critical-path nodes,
+# allow DMA done rescheduling, and let register producers hoist up to 16 ops
+# to hide weight-widening latency without increasing VREG spill pressure.
 _PREFILL_FP4_MOSAIC_FLAGS = {
     "XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True,
     "XLA_TPU_RESCHEDULE_DMA_DONES": True,
@@ -535,6 +538,12 @@ def expert_ffn_blockscale_fused(
     Avoids materializing full gate/up and down float32 accumulators in VMEM,
     reduces cross-lane max reductions to two per tile, and optionally pairs
     a partial tail K-block across two adjacent down output chunks.
+
+    Returns `(wire_rows, wire_scales)` matching `wire_row_and_scale` (where
+    `wire_scales` is None when `wire_dtype` is not FP8). When `w1s_tile` /
+    `w2s_tile` are supplied in place of `w1s_blocks` / `w2s_blocks`, each
+    reader `fn(b0, sz, n0, n1)` must return a `[sz, n1 - n0]` scale slice
+    starting at block `b0`, and the `*_override` dimensions are required.
     """
     n_blocks1 = (
         n_blocks1_override if n_blocks1_override is not None else w1s_blocks.shape[0]
@@ -1046,8 +1055,12 @@ def _build_fused_ep_moe_kernel(
     )
     # Large prefill FP4 buckets (not push_from_vmem) fuse the FFN epilogue,
     # stream scales on demand, trim padded weight slabs to fit nbuf=3, and
-    # unroll LHS layout conversion; decode buckets stay byte-identical.
-    prefill_fp4 = rhs_packed4 and not push_from_vmem
+    # unroll LHS layout conversion. All push_from_vmem builds (decode and
+    # small prefill buckets) stay byte-identical. Require lane-aligned inter
+    # so the fused gate/up slice at lane offset `inter` stays 128-aligned.
+    prefill_fp4 = (
+        rhs_packed4 and not push_from_vmem and inter % host.HIDDEN_LANE_BLOCK == 0
+    )
     trim_w1_cols = (
         w1_last_valid_column if (prefill_fp4 and trim_gate_up_padding) else None
     )
@@ -1062,9 +1075,7 @@ def _build_fused_ep_moe_kernel(
     )
     layout_rows = tuned_block_sizes.INPUT_LAYOUT_ROWS.get(input_key)
     if not rhs_packed4 or (
-        layout_rows is not None
-        and any(height % layout_rows for height in height_rungs)
-        and not (prefill_fp4 and tile_m % layout_rows == 0)
+        layout_rows is not None and any(height % layout_rows for height in height_rungs)
     ):
         layout_rows = None
     input_slots = 3 if interleave_inputs else OUT_PARITIES
@@ -2149,8 +2160,7 @@ def _build_fused_ep_moe_kernel(
                     if layout_rows is not None:
                         assert lhs_compute_vm is not None
                         if prefill_fp4:
-                            n_blks = (height + layout_rows - 1) // layout_rows
-                            for blk in range(n_blks):
+                            for blk in range(height // layout_rows):
                                 row = blk * layout_rows
                                 raw = lhs_vm[input_slot, pl.ds(row, layout_rows), :, :]
                                 lhs_compute_vm[pl.ds(row, layout_rows), :] = (
@@ -2190,9 +2200,7 @@ def _build_fused_ep_moe_kernel(
                     w1b_row = (
                         cast(jax.Ref, w1b_vm)[pl.ds(e, 1), :] if has_w1_bias else None
                     )
-                    if prefill_fp4:
-                        # Block scales and epilogue apply inside
-                        # expert_ffn_blockscale_fused.
+                    if rhs_packed4:
                         assert w1s_vm is not None and w2s_vm is not None
                         first_tile, last_tile = t == 0, t == n_tiles - 1
                         w1_block, w2_block = _fp4_block_readers(
@@ -2208,6 +2216,13 @@ def _build_fused_ep_moe_kernel(
                                 else None
                             ),
                         )
+                    else:
+                        w1_block = w2_block = None
+                    if prefill_fp4:
+                        # Block scales and epilogue apply inside
+                        # expert_ffn_blockscale_fused.
+                        assert w1s_vm is not None and w2s_vm is not None
+                        assert w1_block is not None and w2_block is not None
 
                         def _scale_tile(ref, b0, sz, n0, n1):
                             load_sz = host.U32_SUBLANE_TILE if pad_scale_rows else sz
@@ -2257,20 +2272,7 @@ def _build_fused_ep_moe_kernel(
                             # expert_ffn_blockscale, so the epilogues below must
                             # not apply w2s again.
                             assert w1s_vm is not None and w2s_vm is not None
-                            first_tile, last_tile = t == 0, t == n_tiles - 1
-                            w1_block, w2_block = _fp4_block_readers(
-                                slot,
-                                wait_slab=(
-                                    _slab_waiter(e, slot, first_tile)
-                                    if streams_weights
-                                    else None
-                                ),
-                                slab_retired=(
-                                    _start_next_gate_up(visit_i, slot, last_tile)
-                                    if starts_next_weights
-                                    else None
-                                ),
-                            )
+                            assert w1_block is not None and w2_block is not None
                             if pad_scale_rows:
                                 # The slot holds the padded table; the rows
                                 # past the last block are padding.

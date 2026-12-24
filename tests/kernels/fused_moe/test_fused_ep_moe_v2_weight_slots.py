@@ -747,10 +747,21 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
 
 
 @pytest.mark.cpu_test
-def test_expert_ffn_blockscale_fused_matches_reference_bit_for_bit():
-    """Fused FP4 FFN epilogue with down_pair_k and on-demand scales is bit-exact."""
+@pytest.mark.parametrize(
+    "hidden,inter,logical_inter,qb",
+    [
+        (1024, 1024, 768, 512),
+        (5120, 2560, 2304, 512),
+        (1024, 1024, None, 512),
+    ],
+    ids=["paired_small", "paired_dsv41_reload", "unpaired_full"],
+)
+def test_expert_ffn_blockscale_fused_matches_reference_bit_for_bit(
+    hidden, inter, logical_inter, qb
+):
+    """Fused FP4 epilogue matches reference across scale reloads and tail pairing."""
     rng = np.random.default_rng(7)
-    rows, hidden, inter, logical_inter, qb = 16, 1024, 1024, 768, 512
+    rows = 16
     act_q = jnp.asarray(rng.normal(scale=0.5, size=(rows, hidden)), jnp.float8_e4m3fn)
     act_scale = jnp.asarray(rng.uniform(0.1, 1.0, (rows, 1)), jnp.float32)
     w1 = jnp.asarray(rng.normal(scale=0.5, size=(hidden, 2 * inter)), jnp.float8_e4m3fn)
@@ -813,7 +824,7 @@ def test_fused_epilogue_vmem_estimate_fits_nbuf3_on_tpu7x():
         weight_format=host.WeightFormat.FP4,
         rhs_qb=512,
         input_slots=3,
-        cache_layout_rows=64,
+        cache_layout_rows=32,
         effective_inter=2304,
         w1_cols=4864,
         fused_epilogue=True,
