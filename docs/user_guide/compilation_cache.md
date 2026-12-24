@@ -52,7 +52,7 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
 - `XLA_FLAGS`:
     - Unset, empty, and whitespace-only values hash identically.
     - When every token is separated by a space, tab, carriage return, or line feed and has the canonical `--<name>[=<value>]` form (`name` starts with a letter or underscore and continues with letters, digits, or underscores, with no quotes or backslashes and no `--flagfile`/`--fromenv`/`--tryfromenv`), repeated non-empty values of `--xla_disable_hlo_passes` and `--xla_enable_hlo_passes_only` are deduplicated in place. All other flags stay in their relative input order.
-    - Strings containing quotes, backslashes, indirect-expansion flags, non-canonical tokens, or other separators keep their complete sequence after applying only those parser whitespace rules and skip HLO deduplication. Other flags are kept in input order because their parser semantics are not enumerated here.
+    - Strings containing quotes, backslashes, indirect-expansion flags, non-canonical tokens, or whitespace characters outside those parser separators keep their complete sequence after applying only those parser whitespace rules and skip HLO deduplication. Other flags are kept in input order because their parser semantics are not enumerated here.
 
 ## Device Placement (Multi-host EP and Single-rank Pallas)
 

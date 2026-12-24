@@ -535,6 +535,8 @@ def _normalize_xla_flag_env(raw: str | None) -> str | None:
     raw = raw.strip(_XLA_FLAG_WHITESPACE)
     if not raw:
         return None
+    if any(ch.isspace() and ch not in _XLA_FLAG_WHITESPACE for ch in raw):
+        return raw
     if any(ch in raw for ch in _UNSAFE_RAW_FLAG_CHARS):
         return raw
     tokens = _XLA_FLAG_SPLIT_RE.split(raw)
