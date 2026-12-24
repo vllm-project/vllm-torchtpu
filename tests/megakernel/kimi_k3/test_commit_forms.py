@@ -369,8 +369,12 @@ def test_draft_state_commit_writes_the_row_loops_bytes(
     np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
 
-@pytest.mark.parametrize("requests", [8, 16, 24, 32])
-def test_post_state_sources_continue_each_live_sequence_in_its_own_rows(requests):
+@pytest.mark.parametrize(
+    "requests,rows_per", [(2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4)]
+)
+def test_post_state_sources_continue_each_live_sequence_in_its_own_rows(
+    requests, rows_per
+):
     """paged._post_state_sources: under attention DP2 a live sequence whose rows
     hold the same request as the last verify's reads the post-state row that
     DecodeOps._finish_verify committed from, one of its own rows; padding
@@ -380,7 +384,7 @@ def test_post_state_sources_continue_each_live_sequence_in_its_own_rows(requests
         dp_row_owners,
     )
 
-    dp, rows_per, bank = 2, 4, 33
+    dp, bank = 2, 33
     rows, share = requests * rows_per, requests // dp
     group_rows = rows // dp
     rng = np.random.default_rng(requests)
@@ -389,7 +393,11 @@ def test_post_state_sources_continue_each_live_sequence_in_its_own_rows(requests
         live = rng.permutation(np.arange(1, bank))[:share] + g * (bank - 1)
         slots[g * share : (g + 1) * share] = np.where(rng.random(share) < 0.2, 0, live)
     moved = slots.copy()
-    moved[[0, share]] = moved[[1, share + 1]]  # a swap in each group
+    if share > 1:
+        moved[[0, share]] = moved[[1, share + 1]]  # a swap in each group
+    else:  # each group's one request is another slot's
+        local = np.where(slots == 0, 0, slots - np.arange(dp) * (bank - 1))
+        moved = np.where(local == 1, 2, 1) + np.arange(dp) * (bank - 1)
     accepted = rng.integers(0, rows_per, requests)
     order = np.argsort(dp_group_rows(rows, dp))
     owners = dp_row_owners(rows)

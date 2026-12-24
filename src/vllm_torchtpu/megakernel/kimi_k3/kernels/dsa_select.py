@@ -223,6 +223,9 @@ SEED_FINE_BINS = SEED_FINE_BLOCKS << (WINDOW_SHIFT[8] - SEED_FINE_SHIFT)
 SEED_COARSE = (WINDOW_BINS[8] - 2 - SEED_FINE_BINS) // 2
 if SEED_FINE_BLOCKS % 2 == 0 or SEED_COARSE < 0 or WINDOW_BINS[8] != 2 + 2 * SEED_COARSE + SEED_FINE_BINS:
     raise ValueError("the seeded window's bins must fill the window's 64 around the seed's block")
+# Attention DP2 verifies (requests, rows per sequence) whose gathered keys go to the farthest peers first, as the
+# window round's counts do (SelectForm.far_gather).
+GATHER_FAR_FIRST_SHAPES = ((2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -243,7 +246,8 @@ class SelectForm:
     the first round's window is around each row's seed (the module docstring); ``carry`` whether a call's
     rounds continue the exchange parity the previous pass of the layer's rows ended on (the module docstring);
     ``tile_parts`` whether the first round's counts and the gathered keys after it go a packet tile's rows at a time
-    (the module docstring)."""
+    (the module docstring);
+    ``far_gather`` whether the gathered keys go to the farthest peers first (``_inbox_exchange``'s ``far_first``)."""
 
     bits: int
     exchange: str
@@ -259,6 +263,7 @@ class SelectForm:
     seeded: bool = False
     carry: bool = False
     tile_parts: bool = False
+    far_gather: bool = False
 
     def __post_init__(self):
         if self.bits not in ((4, 6, 8) if self.compact else (4, 8)) or self.exchange not in ("flat", "host", "chip") or (
@@ -286,6 +291,8 @@ class SelectForm:
             raise ValueError(f"a carried parity needs the window and the stop after any round, not {self}")
         if self.tile_parts and not (self.seeded and self.wire == "pack16" and not self.carry):
             raise ValueError(f"tile parts need a seeded one-pass window with 16-bit counts, not {self}")
+        if self.far_gather and not self.gather:
+            raise ValueError(f"a far-first gather needs the gathered keys, not {self}")
 
     @property
     def window_bits(self) -> int:
@@ -411,7 +418,8 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
         return SelectForm(bits, "flat", "packed", "after", wire, "any" if carry else stop, PACKED_UNROLL or 4,
                           window=True, compact=_config().dsa_select_window_slots, gather=gather,
                           mark_bound=_config().attention_dp == 2 and shape in _config().dsa_select_mark_bound_shapes,
-                          seeded=seeded, carry=carry, tile_parts=tile_parts)
+                          seeded=seeded, carry=carry, tile_parts=tile_parts,
+                          far_gather=gather > 0 and _config().attention_dp == 2 and shape in GATHER_FAR_FIRST_SHAPES)
     if mla_dcp.GROUP == 16 and rows in DCP16_FORMS:
         return dataclasses.replace(DCP16_FORMS[rows], stop=stop, unroll=COUNT_UNROLL)
     if PACK16 and (rows == 8 or two_eights and window) and local_tokens < 2**16:
@@ -1674,7 +1682,7 @@ class TopkSelect:
                 self._get_rows(rows, self._part_blocks(part)), self.form.gather_width,
                 (part[2] * SUBLANES, LANES), self.vrows // self.gather_packet[0])
             mine, received = inbox.at[0, self.member, part_rows], self.tile_sems.at[1, part[0]]
-        for offset in range(1, self.group):
+        for offset in range(self.group - 1, 0, -1) if self.form.far_gather else range(1, self.group):
             peer = self.member ^ offset
             pltpu.make_async_remote_copy(
                 mine, mine, sems.at[0, 0], received,

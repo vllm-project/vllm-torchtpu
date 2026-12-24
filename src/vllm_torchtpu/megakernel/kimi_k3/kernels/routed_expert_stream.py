@@ -88,6 +88,7 @@ _PHASE_SCOPES = _config().phase_scopes
 TILE = 8  # token rows of one pass
 PAIR = 2 * TILE  # token rows of a paired pass (``sixteen_rows``)
 TRIPLE = 3 * TILE  # token rows of a hot expert's last pass when its count of ``TILE``-row passes is odd (``_stream``'s ``triple_passes``)
+QUAD = 4 * TILE  # token rows of a hot expert's leading passes (``_stream``'s ``quad_passes``)
 KS = K // 128  # 128-lane tiles of the latent
 LATENT_Q_ROWS = -(-KS // 32) * 32  # rows of a token's quantized latent in the stream: KS padded to whole (32, 128) FP8 tiles
 BLOCK = 32  # MXFP4 scale block
@@ -102,6 +103,7 @@ MAX_ROWS = 2 * TOKEN_LANES  # largest M of the gathered path
 STAGE_NEXT_ROWS = True  # gathered path: the next visit's first pass operands are staged while this visit's last results drain (see ``_stream``)
 EARLY_START_ROWS = 1  # the M whose first expert loads the caller starts early (see :func:`_stream_single`)
 COMPACT_ORDER_ROW = 6  # the compact tables' rows 6 and 7 (spare) hold final_groups' order (see :func:`_group_order`)
+COMPACT_SENDS_ROW = 2  # with planned_sends, the compact tables' spare row 2 holds each visit's send bound (see :func:`_group_sends`)
 ROW_PACK_ROWS = (1, 2)  # live rows of a gathered single-pass visit run by :func:`_block_dot_rows` (4 rows: VALU bound, slower than TILE)
 ROW_PACK_MAX_M = 128  # largest M of ROW_PACK_ROWS; above it WIDE_ROW_PACK_ROWS, or TWO_ROW_PACK_ROWS with two_row_passes
 WIDE_ROW_PACK_ROWS = (1,)  # at 192 and 256 rows every pass form is hot: with the TRIPLE pass, a 2-row body too makes the visit loop too large
@@ -787,6 +789,44 @@ def _group_order(m, group, selections, counts, ref, row, hot=None, picks=None):
     ref[row + 1 : row + 2, 0:128] = jnp.max(jnp.where(sub == lane, last_col, -after), axis=0, keepdims=True)
 
 
+def _group_sends(ref, order_row, groups):
+    """``planned_sends``: lane ``j`` of ``ref[COMPACT_SENDS_ROW]``, how many groups of :func:`_group_order`'s order are final after visit
+    ``j`` (``ref[3]``'s expert): those whose last expert is at most visit ``j``'s. The order is sorted by that expert, so they are its first
+    ones, the groups ``final_groups``' check sends by visit ``j``."""
+    sub = lax.broadcasted_iota(I32, (128, 128), 0)
+    lane = lax.broadcasted_iota(I32, (128, 128), 1)
+    last_col = jnp.max(jnp.where(sub == lane, ref[order_row + 1 : order_row + 2, 0:128], -(1 << 20)), axis=1, keepdims=True)  # sublane r
+    final = (last_col <= ref[3:4, 0:128]) & (sub < groups)  # [order position, visit]
+    ref[COMPACT_SENDS_ROW : COMPACT_SENDS_ROW + 1, 0:128] = jnp.sum(final.astype(I32), axis=0, keepdims=True)
+
+
+def start_first_loads(selected_experts, local_route_counts, copy_expert, loads, hot=None, hot_routes=0):
+    """Start the ring loads of the first ``loads`` visits of :func:`_stream` (its ``started_loads``) from the routes alone: the touched
+    local experts in ascending id, the ones the stream's count row picks, each into the slot of its visit index.
+
+    ``selected_experts`` ``[m, SEL]`` and ``local_route_counts`` ``[m]`` are the stream's routes; ``hot`` (with ``hot_routes`` replica
+    slots) is its hot routes' ``[m, 128]`` lanes (``_route_masks``)."""
+    m, slots = selected_experts.shape
+    assert 0 < loads <= SLOTS and m > DENSE_MAX, (loads, m)
+    lane = lax.broadcasted_iota(I32, (m, 128), 1)
+    counts = local_route_counts[:, None]
+    hit = jnp.zeros((m, 128), jnp.bool_)
+    for s in range(slots):
+        hit = hit | ((selected_experts[:, s : s + 1] == lane) & (s < counts))
+    if hot is not None:
+        hit = hit | ((hot[0:m] >= 0.0) & (lane < EXPERTS + hot_routes))
+    touched = jnp.max(hit.astype(I32), axis=0, keepdims=True) > 0
+    row = lax.broadcasted_iota(I32, (1, 128), 1)
+    after = -1
+    for u in range(loads):
+        after = jnp.min(jnp.where(touched & (row > after), row, 1 << 20))
+
+        @pl.when(after < 1 << 20)
+        def _(u=u, expert=after):
+            for cp in _ring_copies(copy_expert(expert, u)):
+                cp.start()
+
+
 def _check_shapes(m, gate_up_ring, down_ring, expert_input_size, expert_width, expert_output_size):
     assert (expert_input_size, expert_width, expert_output_size) == (K, NSL * WS, K), (
         expert_input_size, expert_width, expert_output_size,
@@ -807,7 +847,8 @@ def _stream(
     gate_up_ring, down_ring, expert_output, copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None,
     before_latent=None, advance_latent=None, under_latent=None, after_latent=None, router_scores=None, sixteen_rows=False, early_setup=False,
     final_groups=None, hot_routes=0, narrow_rows=0, before_visit=None, advance_latent_ready=None, triple_passes=False, unrolled_quantize=False,
-    reduced_visits=False, route_picks=None, two_row_passes=False, before_advance=None, compact_few_rows=False,
+    reduced_visits=False, route_picks=None, two_row_passes=False, before_advance=None, tables_under_latent=False, started_loads=0,
+    few_row_passes=False, quad_passes=False, planned_sends=False, compact_few_rows=False,
 ):
     """One layer of the routed-expert stream; see the module docstring. ``compact`` (a trace-time constant of ``m``) picks between the
     two row paths at the four places they differ: the compact row buffers, a pass's row fetch, the accumulator and
@@ -829,10 +870,13 @@ def _stream(
     ``sixteen_rows``: an expert of more than ``TILE`` rows runs its passes in pairs, ``PAIR`` rows a pass (one dot per weight tile
     for both halves, so the weights are converted and pushed once for both), and an odd last pass alone. A row's products, scales
     and sums are those of its ``TILE``-row pass, so the outputs are the same. With ``triple_passes`` the odd last pass and the pair before
-    it run as one ``TRIPLE``-row pass instead (the weights converted and pushed once for 24 rows rather than twice). A gathered
+    it run as one ``TRIPLE``-row pass instead (the weights converted and pushed once for 24 rows rather than twice). With ``quad_passes``
+    as well, an expert of four or more passes runs its leading passes ``QUAD`` rows a pass and the last two, three or five as a pair, a
+    ``TRIPLE``-row pass or both (one conversion and push per 32 rows rather than two). A gathered
     single-pass visit of at most ``max(ROW_PACK_ROWS)`` rows (``WIDE_ROW_PACK_ROWS`` above ``ROW_PACK_MAX_M``) runs a pass of just those rows
     (:func:`_block_dot_rows`), with the same products and sums, unless ``narrow_rows`` is set. With ``two_row_passes`` (above
-    ``ROW_PACK_MAX_M``) the row packs are ``TWO_ROW_PACK_ROWS``: a 1-row visit runs the 2-row pass, its padding row's result dropped.
+    ``ROW_PACK_MAX_M``) the row packs are ``TWO_ROW_PACK_ROWS``: a 1-row visit runs the 2-row pass, its padding row's result dropped. ``few_row_passes``: such a visit runs
+    that pass without ``sixteen_rows`` too, on either row path; the other visits run ``TILE``-row passes.
 
     ``before_visit(j, expert)`` (gathered path) runs at the top of visit ``j`` of ``expert``, after ``progress``: every expert below
     ``expert`` has been accumulated into ``expert_output``, so a row none of whose routes reaches ``expert`` holds its final sum.
@@ -847,10 +891,20 @@ def _stream(
 
     The compact path builds its tables with vector ops (:func:`_compact_tables`), so it has no token table and no scalar visit order.
 
+    ``started_loads`` (with ``early_setup``): the caller has started the loads of the first ``started_loads`` visits
+    (:func:`start_first_loads`), which the setup then does not start.
+
+    ``tables_under_latent`` (with ``early_setup``, where the other ring loads can take their experts from the count row: the compact path, and
+    the direct path without hot routes): the tables' SMEM copy is waited only after the latent's quantization, right before its first
+    reader (the compact row copies, the first staged pass), so the copy's latency runs under the latent wait and the quantization.
+
     ``final_groups`` (``(group, send)``): as soon as a visit has accumulated the last expert of a group of ``group`` consecutive tokens,
     ``send(g, rows)`` gets that group's final ``[group, K]`` output rows (``g``: the group's index; the compact path's from its f32
     accumulator, which holds the values it writes to ``expert_output`` after the stream), so the caller can start their transfer while later
     experts stream; every group is sent by the time the stream returns (order: :func:`_group_order`).
+    ``planned_sends`` (compact, with ``final_groups``): each visit's count of final groups is a table row built with the tables
+    (:func:`_group_sends`) and read with the visit's other table entries, so a visit sends its groups in a counted loop instead of
+    loading and comparing a group's last expert before each send; the same groups in the same order.
 
     ``unrolled_quantize``: the latent's quantization chunks are unrolled even where the B256 VMEM profile loops them.
     ``reduced_visits`` (the direct path without hot routes): the visit list of :func:`_visit_list_reduced`; with ``early_setup`` the
@@ -868,10 +922,11 @@ def _stream(
     _check_shapes(m, gate_up_ring, down_ring, expert_input_size, expert_width, expert_output_size)
     compact = m <= PRECOPY_MAX
     if final_groups is not None:
-        assert 2 * final_groups[0] == TILE, "final_groups are half output tiles"
+        assert TILE % final_groups[0] == 0 and (compact or 2 * final_groups[0] == TILE), "final_groups: half output tiles, or less compact"
         assert compact or (DIRECT_TOKENS and _token_rows(m) >= m + 3), "gathered: final_groups' order rides in the token table"
     # final_groups' order (two rows): the compact tables' spare rows, or the gathered token table's rows after its count row
     order_row = COMPACT_ORDER_ROW if compact else m + 1
+    assert not planned_sends or (compact and final_groups is not None), "planned_sends: the compact tables' final_groups"
     assert before_visit is None or not compact, "the compact path writes expert_output after its last visit"
     assert before_visit is None or not hot_routes, "before_visit's final rows count no hot routes"
     pad = _np_pad(m)
@@ -890,11 +945,15 @@ def _stream(
                    else -(-m * selected_experts.shape[1] // 128) * 128 + 128)
     assert not vector_visits or table_width >= EXPERTS + SLOTS, EXPERTS
     triple = sixteen_rows and triple_passes
-    capacity = TRIPLE if triple else PAIR if sixteen_rows else TILE  # rows of the largest pass
+    quad = triple and quad_passes
+    assert quad or not quad_passes, "quad passes ride the triple passes"
+    capacity = QUAD if quad else TRIPLE if triple else PAIR if sixteen_rows else TILE  # rows of the largest pass
     assert not narrow_rows or (sixteen_rows and not sequential and narrow_rows < TILE), "narrow passes ride the paired visit body"
     row_pack = ROW_PACK_ROWS if m <= ROW_PACK_MAX_M else TWO_ROW_PACK_ROWS if two_row_passes else WIDE_ROW_PACK_ROWS
     # a single-pass visit of at most max(row_pack) rows runs a few-row pass, unless narrow passes run the 1- and 2-row visits
-    few_rows = sixteen_rows and REPACKED and (compact_few_rows or not compact) and bool(row_pack) and not narrow_rows
+    few_rows = REPACKED and bool(row_pack) and not narrow_rows and (
+        few_row_passes or (sixteen_rows and (compact_few_rows or not compact)))
+    assert not (few_row_passes and sixteen_rows and compact), "the paired visit body's few-row passes accumulate into expert_output"
     looped = m >= 2 * TOKEN_LANES and chunk % 8 == 0 and _config().attention_dp == 2 and not unrolled_quantize
 
     # scoped scratch in allocation order: name -> spec
@@ -1021,14 +1080,17 @@ def _stream(
             else:
                 masks, counts_row = (_compact_counts if compact else _expert_counts)(
                     m, selected_experts, selected_probabilities, local_route_counts, probability_totals, b.weights_ref, hot)
-        lead = min(LEAD_LOADS, SLOTS) if early_setup else 0
-        # the token table's wait right before the latent's: the other ring loads take their experts from the count row
-        late_tables = early_setup and vector_visits
+        assert early_setup or not started_loads, "started_loads come before the early setup's lead loads"
+        lead = max(min(LEAD_LOADS, SLOTS) if early_setup else 0, started_loads)
+        # the token table's wait right before the latent's (or after its quantization): the other ring loads take their experts from
+        # the count row
+        late_tables = early_setup and (vector_visits or (compact and tables_under_latent))
+        tables_after_quantize = late_tables and tables_under_latent
         touched = jnp.sum((counts_row > 0).astype(I32))
         if lead:
             with _phase("expert_stream_prime"):
                 lead_experts = ring_experts(counts_row, lead)
-                start_ring_loads(lead_experts, touched, 0)
+                start_ring_loads(lead_experts[started_loads:], touched, started_loads)
         try_advance()
         with _phase("expert_stream_tables"):
             if compact:
@@ -1040,6 +1102,8 @@ def _stream(
             if final_groups is not None:  # gathered: in the count row's block, which always goes to SMEM
                 _group_order(m, final_groups[0], selected_experts, local_route_counts, b.table_vmem if compact else b.tokens_vmem,
                              order_row, hot, picks=route_picks)
+                if planned_sends:
+                    _group_sends(b.table_vmem, order_row, m // final_groups[0])
             tokens_copies = token_copies()
             run_copies(tokens_copies, "start")
         try_advance()
@@ -1091,10 +1155,14 @@ def _stream(
             under_latent()
         if not compact:  # accumulated in place into expert_output (zero in the padding columns too)
             expert_output[...] = jnp.zeros(expert_output.shape, F32)
-        if late_tables:
+
+        def wait_tables():
             with _phase("expert_stream_tablewait"):
                 run_copies(tokens_copies, "wait")
-            visits = b.table_smem[5, 0]
+            return b.table_smem[5, 0]
+
+        if late_tables and not tables_after_quantize:
+            visits = wait_tables()
         if before_latent is not None:
             with _phase("expert_stream_latent_wait"):
                 before_latent()
@@ -1138,6 +1206,8 @@ def _stream(
                     n = min(TOKEN_LANES, m - h * TOKEN_LANES)
                     half = every[h * TOKEN_LANES : h * TOKEN_LANES + n]
                     b.scale_lanes[:, h * TOKEN_LANES : (h + 1) * TOKEN_LANES] = _lane_major(jnp.broadcast_to(half, (n, 128)), n, 1.0)[0:1, :]
+        if tables_after_quantize:
+            visits = wait_tables()
         if compact:  # each routed row is copied once into its expert's compact run, up to the buffer's end
 
             def copy_row(r, c):
@@ -1232,6 +1302,18 @@ def _stream(
 
             return lax.while_loop(unsent, send_next, sent)
 
+        def send_planned_groups(bound, sent):
+            """``planned_sends``: send the groups ``sent`` .. ``bound - 1`` of the order (``bound``: the visit's entry of the sends row)."""
+            group, send = final_groups
+
+            def send_one(k, c):
+                g = b.table_smem[order_row, k]
+                send(g, b.mix[pl.ds(g * group, group)].reshape(group, K))
+                return c
+
+            lax.fori_loop(sent, bound, send_one, 0)
+            return bound
+
         def visit_body(j, carry):
             """One visit. ``slot`` (the ring slot of visit ``j``, carried in the loop instead of ``j % SLOTS``; with ``final_groups`` the carry
             is ``(slot, sent)``, ``sent`` the groups sent so far) already holds its weights:
@@ -1252,6 +1334,7 @@ def _stream(
                 first = b.table_smem[4, j]
                 count = b.table_smem[4, j + 1] - first
             next_expert = b.table_smem[3, j + SLOTS]  # read here, in the compute block: only the DMA starts are left for the tail
+            send_bound = b.table_smem[COMPACT_SENDS_ROW, j] if planned_sends else None
             if expand_at_top and not narrow_rows:
                 with _phase("expert_stream_expand"):
                     if few_rows:  # a few-row pass reads its multipliers from the ring
@@ -1374,15 +1457,29 @@ def _stream(
                 @pl.when(count > TILE)
                 def _():
                     passes = (count + TILE - 1) // TILE
+                    rest = passes  # the TILE-row passes after the QUAD-row ones
+                    if quad:  # the leading QUAD-row passes leave two, three or five TILE-row passes (none if a multiple of four)
+                        quads = passes // 4 - (passes % 4 == 1).astype(I32)
+                        rest = passes - 4 * quads
                     last = TRIPLE if triple else TILE  # rows of the pass that takes an odd last TILE rows
-                    pairs = passes // 2 - passes % 2 if triple else passes // 2  # the pairs before it
+                    pairs = rest // 2 - rest % 2 if triple else rest // 2  # the pairs before it
+
+                    def quad_body(q, c):
+                        compute_pass(q * QUAD, rows=QUAD)
+                        accumulate_pass(q * QUAD, QUAD)
+                        return c
+
+                    def pair_start(q):
+                        return quads * QUAD + q * PAIR if quad else q * PAIR
 
                     def pair_body(q, c):
-                        compute_pass(q * PAIR, rows=PAIR)
-                        accumulate_pass(q * PAIR, PAIR)
+                        compute_pass(pair_start(q), rows=PAIR)
+                        accumulate_pass(pair_start(q), PAIR)
                         return c
 
                     with _phase("expert_stream_compute"):
+                        if quad:
+                            lax.fori_loop(0, quads, quad_body, 0)
                         lax.fori_loop(0, pairs, pair_body, 0)
 
                         @pl.when(passes % 2 == 1)
@@ -1414,11 +1511,8 @@ def _stream(
                         with _phase("expert_stream_accumulate"):
                             accumulate_pass(0)
 
-            if sixteen_rows and narrow_rows:  # the wider visits' path last: it falls through to the visit's tail
-                lax.cond(count <= narrow_rows, narrow_visit, wide_visit)
-            elif sixteen_rows:
-                paired_passes()
-            else:
+            def tile_passes():
+                """``TILE``-row passes over the expert's rows."""
                 with _phase("expert_stream_compute"):
                     compute_pass(0, staged_rows=staged)
                     refill(count <= TILE)  # in the pass's block, so its scalar work overlaps the pass rather than following the visit
@@ -1435,9 +1529,34 @@ def _stream(
                     lax.fori_loop(1, (count + TILE - 1) // TILE, pass_body, 0)
                     refill(True)
 
+            def few_row_visit():
+                """A visit of at most ``max(row_pack)`` rows as one few-row pass of the fewest ``row_pack`` rows that hold them, the
+                others as :func:`tile_passes` (``few_row_passes`` without ``sixteen_rows``). Its results go through ``pass_out`` as an
+                8-row pass's do."""
+                for low, rows in zip((0, *row_pack), row_pack):
+
+                    @pl.when((count > low) & (count <= rows))
+                    def _(rows=rows):
+                        with _phase("expert_stream_compute"):
+                            compute_pass(0, staged_rows=staged, rows=rows)
+                            refill(True)
+                        with _phase("expert_stream_accumulate"):
+                            accumulate_pass(0)
+
+                pl.when(count > row_pack[-1])(tile_passes)
+
+            if sixteen_rows and narrow_rows:  # the wider visits' path last: it falls through to the visit's tail
+                lax.cond(count <= narrow_rows, narrow_visit, wide_visit)
+            elif sixteen_rows:
+                paired_passes()
+            elif few_rows:
+                few_row_visit()
+            else:
+                tile_passes()
+
             if final_groups is not None:
                 with _phase("expert_stream_routed_send"):
-                    sent = send_final_groups(expert_id, sent)
+                    sent = send_planned_groups(send_bound, sent) if planned_sends else send_final_groups(expert_id, sent)
 
             next_slot = jnp.where(slot == SLOTS - 1, 0, slot + 1)
             with _phase("expert_stream_visit_wait"):
@@ -1695,7 +1814,8 @@ def run_routed_expert_stream(
     copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None, before_latent=None, advance_latent=None,
     under_latent=None, after_latent=None, router_scores=None, sixteen_row_passes=False, early_setup=False, final_groups=None, hot_routes=0,
     narrow_rows=0, before_visit=None, advance_latent_ready=None, triple_passes=False, unrolled_quantize=False, reduced_visits=False,
-    route_picks=None, two_row_passes=False, before_advance=None, compact_few_rows=False,
+    route_picks=None, two_row_passes=False, before_advance=None, tables_under_latent=False, started_loads=0, few_row_passes=False,
+    quad_passes=False, planned_sends=False, compact_few_rows=False,
     **unused,
 ):
     """``decode_megakernel._run_routed_expert_stream``'s signature; the scale rings, accumulators and compact sources are Kimi's loop's and
@@ -1703,8 +1823,8 @@ def run_routed_expert_stream(
     latent all-gather, which only the gathered and compact paths overlap with their routing-only work; the one-row and dense feeds wait
     first, as the caller used to (after ``under_latent``, see ``_stream``). ``sixteen_row_passes``: the gathered and compact paths' paired passes (``_stream``'s ``sixteen_rows``);
     ``early_setup``, ``final_groups``, ``hot_routes``, ``narrow_rows``, ``before_visit``, ``advance_latent_ready``, ``triple_passes``,
-    ``unrolled_quantize``, ``reduced_visits``, ``route_picks``, ``two_row_passes``, ``before_advance``,
-    ``compact_few_rows``: ``_stream``'s."""
+    ``unrolled_quantize``, ``reduced_visits``, ``route_picks``, ``two_row_passes``, ``before_advance``, ``tables_under_latent``,
+    ``started_loads``, ``few_row_passes``, ``quad_passes``, ``planned_sends``, ``compact_few_rows``: ``_stream``'s."""
     m = selected_experts.shape[0]
     gate_up_ring, down_ring = _native_rings(gate_up_ring, gate_up_scale_ring, down_ring, down_scale_ring)
     args = (
@@ -1720,6 +1840,10 @@ def run_routed_expert_stream(
         assert not narrow_rows, "narrow passes need the gathered or compact stream"
         assert before_visit is None, "before_visit needs the gathered stream"
         assert route_picks is None, "route picks need the gathered stream"
+        assert not tables_under_latent, "tables_under_latent needs the gathered or compact stream"
+        assert not started_loads, "started_loads need the gathered or compact stream"
+        assert not few_row_passes, "few-row passes need the gathered or compact stream"
+        assert not planned_sends, "planned sends need the compact stream"
         if under_latent is not None:
             under_latent()
         if before_latent is not None:
@@ -1733,4 +1857,5 @@ def run_routed_expert_stream(
                 hot_routes=hot_routes, narrow_rows=narrow_rows, before_visit=before_visit, advance_latent_ready=advance_latent_ready,
                 triple_passes=triple_passes, unrolled_quantize=unrolled_quantize, reduced_visits=reduced_visits,
                 route_picks=route_picks, two_row_passes=two_row_passes, before_advance=before_advance,
-                compact_few_rows=compact_few_rows)
+                tables_under_latent=tables_under_latent, started_loads=started_loads, few_row_passes=few_row_passes,
+                quad_passes=quad_passes, planned_sends=planned_sends, compact_few_rows=compact_few_rows)

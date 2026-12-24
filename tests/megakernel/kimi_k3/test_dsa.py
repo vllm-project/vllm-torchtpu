@@ -3162,6 +3162,62 @@ def test_e4m3_values_decode_every_finite_code():
     np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
 
 
+def test_e4m3_codes_encode_every_finite_value():
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    codes = finite_e4m3_codes()
+    values = jnp.asarray(codes.view(ml_dtypes.float8_e4m3fn).astype(np.float32))
+    np.testing.assert_array_equal(
+        np.asarray(dsa_decode.e4m3_codes(values)), codes.astype(np.int32)
+    )
+
+
+@pytest.mark.parametrize("rows", [32, 48, 64])
+def test_byte_field_packet_reads_as_the_field_packet(rows):
+    """The byte field packet's every row-head reads back the values and weight
+    the 32-bit field packet gives, bit for bit (a zero v keeps its sign)."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    heads, members = 2, 4
+    rng = np.random.default_rng(rows)
+    fields = []
+    for _ in range(heads):
+        scale = rng.choice([1e-3, 1.0, 30.0], (rows, 1))
+        q_projection = jnp.asarray(
+            rng.standard_normal((rows, 128)) * scale, jnp.bfloat16
+        )
+        v_projection = jnp.asarray(rng.standard_normal((rows, 1)), jnp.float32)
+        fields.append(list(dsa_decode.query_fields(q_projection, v_projection)))
+    fields[1][1] = fields[1][1].at[5].set(-0.0)
+    packet = np.asarray(
+        dsa_decode.row_head_byte_packet(*(list(part) for part in zip(*fields)))
+    )
+    quarter = heads * rows // 4
+    assert packet.shape == (quarter + 8, 128) and not packet[quarter + 2 :].any()
+    inbox = np.stack([packet] * members)
+    for k, field in enumerate(fields):
+        # field_packet's rows read as members: row r's values and weight
+        want = dsa_decode.read_field_packet(
+            dsa_decode.field_packet(*field, roll=jnp.roll), roll=jnp.roll
+        )
+        for row in range(rows):
+            q = k * rows + row
+            got = dsa_decode.read_row_head_byte_packets(
+                jnp.asarray(inbox[:, q % quarter]),
+                jnp.asarray(inbox[:, quarter]),
+                jnp.asarray(inbox[:, quarter + 1]),
+                q // quarter,
+                q,
+            )
+            for got_part, want_part in zip(got, want, strict=True):
+                np.testing.assert_array_equal(
+                    np.asarray(got_part).view(np.uint32),
+                    np.broadcast_to(np.asarray(want_part)[row], (members, 128)).view(
+                        np.uint32
+                    ),
+                )
+
+
 def test_query_fields_are_the_reference_indexer_query():
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
 

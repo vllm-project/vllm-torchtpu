@@ -325,6 +325,73 @@ class PreparedOp:
         )
 
 
+def operand_runs(
+    in_specs: tuple, donate_argnums: tuple[int, ...] = ()
+) -> list[tuple[int, int]]:
+    """The maximal runs ``[start, end)`` of consecutive operands with one
+    partition spec and donation: :func:`register_grouped_global_op` passes
+    each as one list argument."""
+    donated = set(donate_argnums)
+    runs: list[tuple[int, int]] = []
+    for i, spec in enumerate(in_specs):
+        if runs:
+            start = runs[-1][0]
+            if in_specs[start] == spec and (start in donated) == (i in donated):
+                runs[-1] = (start, i + 1)
+                continue
+        runs.append((i, i + 1))
+    return runs
+
+
+def register_grouped_global_op(
+    name: str,
+    mesh: Mesh,
+    fn: Callable[..., Any],
+    in_specs: tuple,
+    out_specs: tuple,
+    donate_argnums: tuple[int, ...] = (),
+    export_key: str | None = None,
+) -> Callable[..., Any]:
+    """As :func:`register_global_op` for more operands than a Torch op schema
+    holds (64): each of :func:`operand_runs` is one ``Tensor[]`` argument
+    (torch_tpu applies its spec to every element and donates them together).
+    The returned callable takes the operands flat, as ``fn`` does."""
+    runs = operand_runs(in_specs, donate_argnums)
+    donated = set(donate_argnums)
+
+    def traced(*groups):
+        with spmd_safe_axis_index():
+            return fn(*(x for group in groups for x in group))
+
+    params = ", ".join(f"a{i}: list[jax.Array]" for i in range(len(runs)))
+    call = ", ".join(f"a{i}" for i in range(len(runs)))
+    returns = ", ".join("jax.Array" for _ in out_specs)
+    namespace: dict[str, Any] = {"jax": jax, "_traced": traced}
+    exec(  # noqa: S102 -- fixed template, no external input
+        f"def op({params}) -> tuple[{returns}]:\n    return _traced({call})\n",
+        namespace,
+    )
+    op = sharded_jax_op(
+        name,
+        namespace["op"],
+        mesh=mesh,
+        input_partition_specs=tuple(in_specs[start] for start, _ in runs),
+        output_partition_specs=out_specs,
+        donate_argnums=tuple(g for g, (start, _) in enumerate(runs) if start in donated)
+        or None,
+        configure_callable=export_cache.hook(_keyed_on_kernel_config(export_key)),
+    )
+
+    def grouped(*operands):
+        if len(operands) != len(in_specs):
+            raise ValueError(
+                f"{name}: {len(operands)} operands for {len(in_specs)} specs"
+            )
+        return op(*(list(operands[start:end]) for start, end in runs))
+
+    return grouped
+
+
 def upload(value: np.ndarray) -> torch.Tensor:
     """Host array -> ``[1, ...]`` device tensor (bf16 via its uint16 view)."""
     value = np.ascontiguousarray(value)

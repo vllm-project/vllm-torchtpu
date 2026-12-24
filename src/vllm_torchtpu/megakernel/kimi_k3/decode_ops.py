@@ -42,6 +42,7 @@ from vllm_torchtpu.megakernel.bridge import (
     hbm,
     kernel_mesh,
     materialize,
+    register_grouped_global_op,
     register_op,
     report_load_stats,
     stream_to_device,
@@ -560,10 +561,15 @@ class DecodeOps:
 
     def post_state_buffer(self) -> torch.Tensor:
         """The recurrent post-states buffer of the verifies that defer their
-        KDA states (``KernelConfig.draft_state_commit_shapes``), rows enough
-        for the largest; the verify op writes it in place and returns it."""
+        KDA states (``KernelConfig.draft_state_commit_shapes`` and
+        ``kda_post_state_chain_shapes``), rows enough for the largest; the
+        verify op writes it in place and returns it."""
         if self.post_states is None:
-            shapes = kernel_config.active().draft_state_commit_shapes
+            settings = kernel_config.active()
+            shapes = (
+                settings.draft_state_commit_shapes
+                + settings.kda_post_state_chain_shapes
+            )
             rows = max(r * k for r, k in shapes)
             self.post_states = torch.zeros(
                 (1, rows, KDA_LAYERS, 3, 128, 128), dtype=self.recurrent_dtype
@@ -713,7 +719,6 @@ class DecodeOps:
         return (
             self.attention_dp == 2
             and settings.kda_skip_null_commits
-            and (requests, rows_per) in settings.draft_state_commit_shapes
             and (requests, rows_per) in settings.kda_post_state_chain_shapes
         )
 
@@ -927,6 +932,7 @@ class DecodeOps:
         block: bool = False,
         deferred_states: tuple[tuple[int, int], ...] = (),
         aux_reads=None,
+        following: dict | None = None,
     ) -> list:
         """The configured primary decoder graphs, using shape-only operands.
         ``synthetic_rates``: the rates, or ``drafts -> rates`` (per draft
@@ -937,7 +943,9 @@ class DecodeOps:
         whose (non-block) op defers its recurrent KDA states (to the draft, or
         chained to the next verify, :meth:`chains_states`, which also compiles
         the commit :meth:`settle_states` runs). ``aux_reads``: as
-        :meth:`verify_batched`'s, for the greedy batched verifies."""
+        :meth:`verify_batched`'s, for the greedy batched verifies. ``following``:
+        by shape, the :class:`FollowingCall` a chained verify's op runs
+        (:meth:`verify_batched`'s ``then``), compiled in it."""
         from vllm_torchtpu.megakernel.compilation import CompileCall
 
         operands = self._operands()
@@ -951,6 +959,7 @@ class DecodeOps:
             deferred=False,
             leading=None,
             chained_rows=None,
+            followed=(),
         ):
             calls.append(
                 CompileCall(
@@ -964,6 +973,7 @@ class DecodeOps:
                             else operands
                         ),
                         torch.empty(size, dtype=torch.int32),
+                        *followed,
                     ),
                     self._compiler_options(rows),
                     priority=2 * rows + sampled,
@@ -1056,21 +1066,28 @@ class DecodeOps:
                     )
                 )
             for sampled in (False, True)[: 1 + block]:
-                op = (
-                    self._build_verify(aux_layers, control, rates, sampled)
-                    if single
-                    else self._build_verify_batched(
-                        aux_layers,
-                        requests,
-                        rows_per,
-                        control,
-                        rates,
-                        sampled,
-                        not sampled and deferred,
-                        not sampled and carried,
-                        None if sampled else aux_reads,
-                    )
+                verify_args = (
+                    aux_layers,
+                    requests,
+                    rows_per,
+                    control,
+                    rates,
+                    sampled,
+                    not sampled and deferred,
+                    not sampled and carried,
+                    None if sampled else aux_reads,
                 )
+                then = None if sampled else (following or {}).get((requests, rows_per))
+                if single:
+                    op = self._build_verify(aux_layers, control, rates, sampled)
+                elif then is not None:
+                    if chained_rows is None:
+                        raise ValueError("a verify runs a following call only chained")
+                    op = self._build_verify_then(
+                        self._build_verify_batched(*verify_args, program=True), then
+                    )
+                else:
+                    op = self._build_verify_batched(*verify_args)
                 if not sampled:
                     add(
                         op,
@@ -1079,6 +1096,7 @@ class DecodeOps:
                         deferred=deferred,
                         leading=leading,
                         chained_rows=chained_rows,
+                        followed=then.operands if then is not None else (),
                     )
                     continue
                 bank = (1, control.slots, self.VERIFY_ROWS - 1, VOCAB // TP_SIZE)
@@ -1346,6 +1364,7 @@ class DecodeOps:
         defer_states=False,
         carry_states=False,
         aux_reads=None,
+        program=False,
     ) -> Any:
         """A speculative verify of ``requests`` sequences of ``rows_per``
         tokens each (kernel ``sequence_rows``): each group starts from its
@@ -1372,7 +1391,8 @@ class DecodeOps:
         Chained (:meth:`chains_states`), it also takes the last verify's rows,
         whose requests in the same rows continue from their post-states there,
         and leaves the convolution states uncommitted too, in the donated
-        :meth:`conv_post_state_buffer`."""
+        :meth:`conv_post_state_buffer`. ``program``: the op's
+        :class:`ShardedProgram` instead (:meth:`verify_batched`'s ``then``)."""
         if defer_states and carry_states:
             raise ValueError(
                 "a verify either defers its states to the draft or carries them"
@@ -1385,7 +1405,7 @@ class DecodeOps:
         key += ("chained",) if chained else ()
         key += (("aux_reads", aux_reads),) if aux_reads is not None else ()
         if key in self._ops:
-            return self._ops[key]
+            return self._ops[key + ("program",) if program else key]
         rows, paged, names = requests * rows_per, self.paged, self.names
         count = len(names)
         options = decode_options(rows)
@@ -1563,10 +1583,19 @@ class DecodeOps:
             + (("carry_states",) if carry_states else ())
             + (("chained",) if chained else ())
         )
-        self._ops[key] = register_op(
+        parts = ShardedProgram(
             f"pallas::k3_decode_verify{requests}x{rows_per}{'_block' if block else ''}"
             + ("_states" if defer_states else "")
             + ("_carried" if carry_states else ""),
+            body,
+            in_specs,
+            out_specs,
+            donated,
+            export_key,
+        )
+        self._ops[key + ("program",)] = parts
+        self._ops[key] = register_op(
+            parts.name,
             self.mesh,
             body,
             in_specs,
@@ -1574,6 +1603,36 @@ class DecodeOps:
             donate_argnums=donated,
             export_key=export_key,
         )
+        return self._ops[key + ("program",) if program else key]
+
+    def _build_verify_then(self, verify: ShardedProgram, then: FollowingCall) -> Any:
+        """One op running ``verify``'s program and then ``then.fn`` on its
+        logits, aux rows and decisions: one device program for both."""
+        key = ("verify_then", verify.export_key, then.key)
+        if key not in self._ops:
+            count = len(verify.in_specs)
+            mapped = jax.shard_map(
+                verify.body,
+                mesh=self.mesh,
+                in_specs=verify.in_specs,
+                out_specs=verify.out_specs,
+                check_vma=False,
+            )
+
+            def fn(*args):
+                outputs = mapped(*args[:count])
+                logits, aux, decisions = outputs[:3]
+                return (*outputs, *then.fn(aux, logits, decisions, *args[count:]))
+
+            self._ops[key] = register_grouped_global_op(
+                f"{verify.name}_{then.name}",
+                self.mesh,
+                fn,
+                verify.in_specs + then.in_specs,
+                verify.out_specs + then.out_specs,
+                donate_argnums=verify.donated + tuple(count + i for i in then.donated),
+                export_key=repr((verify.export_key, then.key)),
+            )
         return self._ops[key]
 
     def verify_batched(
@@ -1591,6 +1650,7 @@ class DecodeOps:
         packet=None,
         row_slots=None,
         aux_reads=None,
+        then: FollowingCall | None = None,
     ):
         """Batched verify/accept/commit with only persistent state live out:
         ``(logits, aux, decisions, accepted)``. ``defer_states`` (attention
@@ -1608,7 +1668,10 @@ class DecodeOps:
         (the draft's ``aux_reads``; the stack's, in the decoder's row order: a
         DP group's requests are its rows), or None for every row. With it the
         returned aux, though replicated in form, may hold on each device only
-        what that device's reader takes: read it only there."""
+        what that device's reader takes: read it only there.
+        ``then`` (a chained verify): the op runs it after the verify, in one
+        device program (:meth:`_build_verify_then`), and returns
+        ``then.finish`` of its outputs instead."""
         block = bank is not None
         shape = (requests, rows_per)
         carry = not (block or defer_states) and self._carries_kda_commit(*shape)
@@ -1618,7 +1681,7 @@ class DecodeOps:
             )(ids, state, modes, *((bank,) if block else ()))
         elif block:
             raise ValueError("a block verify's packet leads with the bank's scores")
-        op = self._build_verify_batched(
+        verify_args = (
             tuple(aux_layers),
             requests,
             rows_per,
@@ -1629,7 +1692,16 @@ class DecodeOps:
             carry,
             aux_reads,
         )
+        op = self._build_verify_batched(*verify_args)
         chained = defer_states and self.chains_states(requests, rows_per)
+        followed = ()
+        if then is not None:
+            if not chained:
+                raise ValueError("a verify runs a following call only chained")
+            op = self._build_verify_then(
+                self._build_verify_batched(*verify_args, program=True), then
+            )
+            followed = then.operands
         chained_rows = None
         if chained:
             key = ((requests, rows_per), row_slots)
@@ -1653,8 +1725,11 @@ class DecodeOps:
         else:
             operands = self._operands()
         sharded, aux, decisions, conv, recurrent, *pools = self._run(
-            op, requests * rows_per, *operands, packet
+            op, requests * rows_per, *operands, packet, *followed
         )
+        if then is not None:
+            followed = pools[-len(then.out_specs) :]
+            pools = pools[: -len(then.out_specs)]
         accepted = None
         if carry:
             *pools, self.carried_states, rows = pools  # the buffer, written in place
@@ -1676,6 +1751,8 @@ class DecodeOps:
                 )
                 recurrent = None  # the bank is the commit's until it is adopted back
         self._adopt(conv, recurrent, pools)
+        if then is not None:
+            return then.finish(tuple(followed))
         return sharded, aux, decisions, accepted
 
     def _adopt_recurrent(self, recurrent) -> None:
@@ -1853,6 +1930,41 @@ class DecodeOps:
 # Torch's 64-operand limit; the stack reads each family at its offset
 # (stacked_norms).
 STACKED_FAMILIES = (("attn_norm", "ffn_norm", "attn_res", "mlp_res"),)
+
+
+@dataclasses.dataclass(frozen=True)
+class ShardedProgram:
+    """What :func:`register_op` (``body`` a ``shard_map`` body) or
+    :func:`register_global_op` (a global-view function) builds an op from, for
+    an op that runs the program inside its own
+    (:meth:`DecodeOps._build_verify_then`)."""
+
+    name: str
+    body: Callable[..., Any]
+    in_specs: tuple
+    out_specs: tuple
+    donated: tuple[int, ...]
+    export_key: str
+
+
+@dataclasses.dataclass
+class FollowingCall:
+    """A global-view call that a chained verify's op runs after the verify, in
+    its device program (:meth:`DecodeOps.verify_batched`'s ``then``):
+    ``fn(aux, logits, decisions, *operands)`` takes the verify's aux rows,
+    logits and decisions as its op would (global arrays of the verify's output
+    specs) and ``operands`` (``in_specs``, ``donated`` indices into them);
+    ``finish`` takes its ``out_specs`` outputs. ``key`` and ``name``: the op's
+    static configuration and name, as its own op's."""
+
+    key: str
+    name: str
+    fn: Callable[..., Any]
+    operands: tuple
+    in_specs: tuple
+    out_specs: tuple
+    donated: tuple[int, ...]
+    finish: Callable[[tuple], Any] | None  # None: a compilation call's
 
 
 @dataclasses.dataclass

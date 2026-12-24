@@ -192,10 +192,12 @@ def test_sublane_broadcasts_are_bit_exact():
     )
 
 
-def rolled_verify_kda_call(projected, history, state, chunk, by_head, lane_keys=False):
+def rolled_verify_kda_call(
+    projected, history, state, chunk, by_head, lane_keys=False, post_states=False
+):
     """The DP2 verify's rolled, streamed KDA recurrence (4-row sequences) on one
     held shard; ``lane_keys`` gives every chunk one (empty) fused item and
-    lane-broadcast keys."""
+    lane-broadcast keys; ``post_states``: separate post-state buffers."""
     from jax.experimental.pallas import tpu as pltpu
 
     from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as kernel
@@ -220,6 +222,7 @@ def rolled_verify_kda_call(projected, history, state, chunk, by_head, lane_keys=
         state_chunks,
         reads,
         writes,
+        *posts,
     ):
         no_copy = SimpleNamespace(wait=lambda: None)
         weights = SimpleNamespace(
@@ -247,6 +250,7 @@ def rolled_verify_kda_call(projected, history, state, chunk, by_head, lane_keys=
             chunks=batch // chunk,
             slots=slots_ref,
             sequence_rows=sequence_rows,
+            post_states=posts or None,
         )
         stream.prime()
         kernel.kda(
@@ -300,9 +304,23 @@ def rolled_verify_kda_call(projected, history, state, chunk, by_head, lane_keys=
         ),
         scratch_shapes=[
             pltpu.VMEM((3, chunk, *history.shape[1:]), history.dtype),
-            pltpu.VMEM((3, chunk, *state.shape[1:]), state.dtype),
+            pltpu.VMEM(
+                (3, chunk // sequence_rows if post_states else chunk, *state.shape[1:]),
+                state.dtype,
+            ),
             pltpu.SemaphoreType.DMA((3, 2)),
             pltpu.SemaphoreType.DMA((3, 2)),
+            *(
+                (
+                    pltpu.VMEM(
+                        (kernel.KDA_POST_STATE_BUFFERS, chunk, *state.shape[1:]),
+                        state.dtype,
+                    ),
+                    pltpu.SemaphoreType.DMA((kernel.KDA_POST_STATE_BUFFERS,)),
+                )
+                if post_states
+                else ()
+            ),
         ],
         interpret=True,
     )(
@@ -335,6 +353,23 @@ def test_verify_recurrence_by_head_matches_by_sequence(chunk, lane_keys):
     np.testing.assert_array_equal(by_head[0][:, :, :, :3], by_sequence[0][:, :, :, :3])
     np.testing.assert_array_equal(by_head[1], by_sequence[1])
     np.testing.assert_array_equal(by_head[2], by_sequence[2])
+
+
+@pytest.mark.parametrize("chunk", [8, 16])
+def test_verify_recurrence_with_post_state_buffers_matches(chunk):
+    """The DP2 verify's KDA chunks by head with separate post-state buffers
+    (KDA_POST_STATE_SHAPES) equal the in-place form bit for bit."""
+    rng = np.random.default_rng(11)
+    batch = 64
+    projected = jnp.asarray(rng.normal(size=(batch, 1664)), jnp.bfloat16)
+    history = jnp.asarray(rng.normal(size=(batch, 3, 3, 4, 128)), jnp.bfloat16)
+    state = jnp.asarray(rng.normal(size=(batch, 3, 128, 128)) * 0.3, jnp.float32)
+    in_place = rolled_verify_kda_call(projected, history, state, chunk, by_head=True)
+    separate = rolled_verify_kda_call(
+        projected, history, state, chunk, by_head=True, post_states=True
+    )
+    for ours, theirs in zip(separate, in_place, strict=True):
+        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
 
 
 def test_prefill_rejects_bf16_instead_of_ignoring_the_flag():

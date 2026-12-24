@@ -57,20 +57,20 @@ def test_row_pair_wires_sum_the_lane_wires_bits(rows):
     np.testing.assert_array_equal(np.asarray(pairs), np.asarray(lanes))
 
 
-@pytest.mark.parametrize("rows", [64, 96, 128])
+@pytest.mark.parametrize("rows", [48, 64, 96, 128])
 def test_row_pair_wire_halves_are_slices_of_the_whole_wire(rows):
     """The split reductions (draft_split_reduction_shapes) pack and unpack each
-    row half on its own."""
-    words, half = rows // 4, rows // 2
+    row part (dspark_dp2._reduction_parts: halves, 32 + 16 rows at 48) on its own."""
+    half = rows // 2
     pack_pairs, unpack_pairs = dspark_dp2._pack_row_pairs, dspark_dp2._unpack_row_pairs
 
     def kernel(partial_ref, whole_ref, halves_ref, unpacked_ref):
         whole_ref[...] = pack_pairs(partial_ref[...].astype(jnp.bfloat16))
-        for h in range(2):
-            part = partial_ref[pl.ds(h * half, half)].astype(jnp.bfloat16)
-            halves_ref[pl.ds(h * words, words)] = pack_pairs(part)
-            unpacked = unpack_pairs(whole_ref[pl.ds(h * words, words)])
-            unpacked_ref[pl.ds(h * half, half)] = unpacked
+        for first, count in dspark_dp2._reduction_parts(rows):
+            words = pl.ds(first // 2, count // 2)
+            part = partial_ref[pl.ds(first, count)].astype(jnp.bfloat16)
+            halves_ref[words] = pack_pairs(part)
+            unpacked_ref[pl.ds(first, count)] = unpack_pairs(whole_ref[words])
 
     partial = jax.random.normal(jax.random.PRNGKey(rows), (rows, CHUNK)) * 100
     wire = jax.ShapeDtypeStruct((half, CHUNK), jnp.float32)

@@ -72,6 +72,11 @@ def _run(
     reduced_visits=False,
     route_picks=None,
     two_row_passes=False,
+    quad_passes=False,
+    tables_under_latent=False,
+    started_loads=0,
+    few_row_passes=False,
+    planned_sends=False,
     **constants,
 ):
     """The stream's output bits; with ``final_groups`` also each 4-token group's
@@ -130,6 +135,10 @@ def _run(
             sent[pl.ds(g * 4, 4), : layout.K] = rows
 
         unused = (None,) * 5  # Kimi's loop's accumulators and compact sources
+        if started_loads:
+            stream.start_first_loads(
+                selections[...], counts[...][:, 0], copy_expert, started_loads
+            )
         stream.run_routed_expert_stream(
             latent, selections[...], probabilities[...], counts[...][:, 0],
             totals[...][:, 0], gate_up, None, down, None, out, *unused, copy_expert,
@@ -138,6 +147,11 @@ def _run(
             early_setup=early_setup,
             triple_passes=triple_passes, reduced_visits=reduced_visits,
             route_picks=tuple(picks) if picks else None, two_row_passes=two_row_passes,
+            quad_passes=quad_passes,
+            tables_under_latent=tables_under_latent,
+            started_loads=started_loads,
+            few_row_passes=few_row_passes,
+            planned_sends=planned_sends,
             final_groups=(4, hand_over) if final_groups else None,
         )  # fmt: skip
 
@@ -215,6 +229,58 @@ def test_two_row_passes_match_one_and_two_row_passes(monkeypatch):
     padded = _run(monkeypatch, inputs, two_row_passes=True, **common)
     assert np.abs(exact.view(np.float32)).sum() > 0
     np.testing.assert_array_equal(padded, exact)
+
+
+def _exact_expert():
+    """Stand-ins for the stream's gate/up and down that read a pass's rows, row
+    scales and entry with exact arithmetic: the CPU's elementwise code rounds some
+    elements of a 32-row pass differently from the same rows of a narrower pass, so
+    only exact arithmetic compares pass bookkeeping bit for bit."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_layout as layout
+
+    ws, k = layout.WS, layout.K
+
+    def gate_up(lhs, row_scale, ring, scales, slot, entry, stage=None, narrow=False):
+        rows = lhs.astype(jnp.float32)[:, entry * ws : (entry + 1) * ws]
+        return rows * jnp.where(row_scale > 0.025, 2.0, 1.0)  # about half the rows
+
+    def down(act, ring, scales, slot, entry, stage=None, narrow=False):
+        out = jnp.concatenate([act] * -(-k // ws), axis=1)[:, :k]
+        return out if stage is None else out.reshape(act.shape[0], k // 128, 128)
+
+    return {"_gate_up_activation": gate_up, "_down": down}
+
+
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_quad_passes_match_eight_row_passes(monkeypatch, precopy_max):
+    """32-row leading passes take the rows, scales and weights of the 8-row passes
+    and accumulate them alike on both row paths, with experts of 64 rows (two 32-row
+    passes), 52 (one, then the 24-row pass), 44 (one, then a pair) and 40 (a pair
+    and the 24-row pass)."""
+    latent, selections, probabilities, counts, totals, gate_up, down = _inputs(
+        64, 4, seed=24
+    )
+    a, b, c, d = selections[0, :4]  # the four local experts
+    for t in range(64):
+        routes = [a] + [b] * (t < 44) + [c] * (t < 52) + [d] * (t >= 24)
+        counts[t, 0] = len(routes)
+        selections[t, : len(routes)] = routes
+    inputs = (latent, selections, probabilities, counts, totals, gate_up, down)
+    exact = _exact_expert()
+    eight = _run(monkeypatch, inputs, PRECOPY_MAX=precopy_max, **exact)
+    quad = _run(
+        monkeypatch,
+        inputs,
+        sixteen_row_passes=True,
+        triple_passes=True,
+        quad_passes=True,
+        PRECOPY_MAX=precopy_max,
+        **exact,
+    )
+    assert np.abs(eight.view(np.float32)).sum() > 0
+    np.testing.assert_array_equal(quad, eight)
 
 
 @pytest.mark.parametrize("precopy_max", [128, 8])
@@ -328,6 +394,59 @@ def test_route_picks_hand_over_the_final_rows(monkeypatch):
     )  # fmt: skip
     np.testing.assert_array_equal(out, base)
     np.testing.assert_array_equal(sent[:, :K], base[:, :K])
+
+
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_few_row_passes_keep_the_bits(monkeypatch, precopy_max):
+    """Few-row passes without paired passes (the 1- and 2-row visits as passes of
+    just their rows, the others as 8-row passes) give the 8-row passes' bits on
+    both row paths, with experts of 1, 2 and more rows."""
+    inputs = _inputs(40, 30, seed=7)
+    selections, counts = inputs[1], inputs[3][:, 0]
+    rows = np.bincount(
+        np.concatenate([selections[t, : counts[t]] for t in range(40)]), minlength=1
+    )
+    assert {1, 2} <= set(rows.tolist()) and rows.max() > 2
+    options = dict(early_setup=True, tables_under_latent=True, PRECOPY_MAX=precopy_max)
+    eight = _run(monkeypatch, inputs, **options)
+    few = _run(monkeypatch, inputs, few_row_passes=True, **options)
+    np.testing.assert_array_equal(few, eight)
+
+
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_tables_under_latent_keep_the_bits(monkeypatch, precopy_max):
+    """Waiting the tables' SMEM copy after the quantization (the other ring loads'
+    experts from the count row) gives the early setup's bits on both row paths."""
+    inputs = _inputs(40, 30, seed=9)
+    early = _run(monkeypatch, inputs, early_setup=True, PRECOPY_MAX=precopy_max)
+    late = _run(
+        monkeypatch,
+        inputs,
+        early_setup=True,
+        tables_under_latent=True,
+        PRECOPY_MAX=precopy_max,
+    )
+    np.testing.assert_array_equal(late, early)
+
+
+@pytest.mark.parametrize("started_loads", [1, 3])
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_started_loads_keep_the_bits(monkeypatch, precopy_max, started_loads):
+    """The first ring loads started from the routes before the stream
+    (start_first_loads) load the experts the stream visits first: the early
+    setup's bits on both row paths, with and without the late table wait."""
+    inputs = _inputs(40, 30, seed=11)
+    early = _run(monkeypatch, inputs, early_setup=True, PRECOPY_MAX=precopy_max)
+    for late in (False, True):
+        started = _run(
+            monkeypatch,
+            inputs,
+            early_setup=True,
+            tables_under_latent=late,
+            started_loads=started_loads,
+            PRECOPY_MAX=precopy_max,
+        )
+        np.testing.assert_array_equal(started, early)
 
 
 @pytest.mark.parametrize("m", [72, 192, 256])
@@ -552,3 +671,18 @@ def test_final_groups_hand_over_the_final_rows(monkeypatch, precopy_max):
     out, sent = _run(monkeypatch, inputs, final_groups=True, PRECOPY_MAX=precopy_max)
     np.testing.assert_array_equal(out, base)
     np.testing.assert_array_equal(sent[:, :K], base[:, :K])
+
+
+@pytest.mark.parametrize("few_row_passes", [False, True])
+def test_planned_sends_hand_over_the_final_rows(monkeypatch, few_row_passes):
+    """Compact path: each visit's planned count of final groups hands over the
+    same final rows as the checked sends, with the output unchanged."""
+    inputs = _inputs(40, 30, seed=13)
+    options = dict(
+        early_setup=True, tables_under_latent=True, few_row_passes=few_row_passes,
+        final_groups=True, PRECOPY_MAX=128,
+    )  # fmt: skip
+    base = _run(monkeypatch, inputs, **options)
+    planned = _run(monkeypatch, inputs, planned_sends=True, **options)
+    for got, want in zip(planned, base):
+        np.testing.assert_array_equal(got, want)

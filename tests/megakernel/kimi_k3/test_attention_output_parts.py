@@ -13,10 +13,9 @@
 # limitations under the License.
 """The own-row attention-output reduction in row parts
 (decode_megakernel._OwnRowPartsReduction) on 32 interpreted ranks: every core's own
-rows, in two parts (part 0 on the whole form's semaphores or on its own; at B64x4's
-even split with wires in column blocks), carry the bits of the one-part reduction
-(the layout, sums and semaphores of _reduce_attention_output_to_uneven_own_rows),
-with no races."""
+rows, in one part and in two, carry the bits of the two-hop sums the column-parts
+form (_reduce_attention_output_in_parts) gives both cores, and at B64x4's even split
+with wires in column blocks the bits of the one-part reduction, with no races."""
 
 import os
 import subprocess
@@ -67,8 +66,6 @@ def _on_32_ranks(reduce, held, host_dtype):
             pltpu.VMEM((2, STAGING_ROWS, 128), jnp.bfloat16),
             pltpu.VMEM((4, HOST_ROWS, 128), host_dtype),
             pltpu.SemaphoreType.DMA((16,)),
-            pltpu.SemaphoreType.DMA((16,)),
-            pltpu.SemaphoreType.DMA((16,)),
         ],
         compiler_params=pltpu.CompilerParams(collective_id=0),
     )
@@ -86,6 +83,35 @@ def _on_32_ranks(reduce, held, host_dtype):
     )
 
 
+def _two_hop_sums(comm, held, bf16_host):
+    """Every rank's [held, HIDDEN] rows as the two-hop forms sum them: column half l of
+    pair p's rows from the four same-host lane-l ranks' BF16 wires in pair order (FP32),
+    each host's sum crossing in the host wire's dtype, then the two hosts in order."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    half = HIDDEN // 2
+    wires = jnp.asarray(comm).astype(jnp.bfloat16).astype(jnp.float32)
+    out = np.zeros((32, held, HIDDEN), np.float32)
+    for rank in range(32):
+        group, pair = rank // 16, (rank % 8) // 2
+        rows = slice(pair * held, (pair + 1) * held)
+        for lane in range(2):
+            host_sums = []
+            for host in range(2):
+                sources = [group * 16 + host * 8 + 2 * q + lane for q in range(4)]
+                total = jnp.sum(
+                    jnp.stack([wires[s, rows, :half] for s in sources]), axis=0
+                )
+                if bf16_host:
+                    total = total.astype(jnp.bfloat16).astype(jnp.float32)
+                host_sums.append(total)
+            out[rank, :, lane * half : (lane + 1) * half] = np.asarray(
+                jnp.sum(jnp.stack(host_sums), axis=0)
+            )
+    return np.asarray(jnp.asarray(out).astype(jnp.bfloat16)).view(np.uint16)
+
+
 def _parts_on_32_ranks():
     import jax
     import jax.numpy as jnp
@@ -100,25 +126,21 @@ def _parts_on_32_ranks():
         own_split,
         bf16_host,
         parts,
-        own_first_part=False,
         column_blocks=False,
         in_flight=0,
         chunks=1,
         by_chunk=False,
     ):
-        def reduce(comm, out, staging, host, sends, recvs, part_semaphores):
+        def reduce(comm, out, staging, host, part_semaphores):
             out[...] = jnp.zeros(out.shape, out.dtype)
             reduction = dm._OwnRowPartsReduction(
                 staging,
                 host,
-                sends,
-                recvs,
                 part_semaphores,
                 held,
                 own_split,
                 parts,
                 half=HIDDEN // 2,
-                own_first_part=own_first_part,
                 column_blocks=column_blocks,
                 in_flight=in_flight,
                 chunks=chunks,
@@ -158,54 +180,26 @@ def _parts_on_32_ranks():
                 np.arange(32)[:, None] % 2 == 0
             )
             for bf16_host in (True, False):
-                want, _ = _interpret(in_parts(held, own_split, bf16_host, 1), comm)
-                # (Zero-initialized outputs: the reductions wrote the own rows.)
-                assert (want[own] != 0).mean() > 0.99, (held, own_split, bf16_host)
-                # B64x4's parts also leave in order
-                # (ATTENTION_OUTPUT_ROW_PARTS_IN_FLIGHT), whole or in column chunks
-                # (ATTENTION_OUTPUT_ROW_PART_CHUNKS), finished whole or a chunk at a
-                # time (ATTENTION_OUTPUT_ROW_PART_CHUNK_FINISH_SHAPES).
-                variants = (
-                    (
-                        (True, True, 0, 1, False),
-                        (True, True, 1, 1, False),
-                        (True, True, 1, 2, False),
-                        (True, True, 1, 2, True),
-                    )
-                    if (held, own_split) in COLUMN_BLOCK_FORMS
-                    else ((False, False, 0, 1, False), (True, False, 0, 1, False))
-                )
-                for (
-                    own_first_part,
-                    column_blocks,
-                    in_flight,
-                    chunks,
-                    by_chunk,
-                ) in variants:
+                if (held, own_split) in COLUMN_BLOCK_FORMS:
+                    # B64x4's parts also leave in order
+                    # (ATTENTION_OUTPUT_ROW_PARTS_IN_FLIGHT), whole or in column chunks
+                    # (ATTENTION_OUTPUT_ROW_PART_CHUNKS), finished whole or a chunk at a
+                    # time (ATTENTION_OUTPUT_ROW_PART_CHUNK_FINISH_SHAPES).
+                    want, _ = _interpret(in_parts(held, own_split, bf16_host, 1), comm)
+                    variants = [
+                        (2, True, 0, 1, False),
+                        (2, True, 1, 1, False),
+                        (2, True, 1, 2, False),
+                        (2, True, 1, 2, True),
+                    ]
+                else:
+                    want = _two_hop_sums(comm, held, bf16_host)
+                    variants = [(1, False, 0, 1, False), (2, False, 0, 1, False)]
+                for variant in variants:
                     got, races = _interpret(
-                        in_parts(
-                            held,
-                            own_split,
-                            bf16_host,
-                            2,
-                            own_first_part,
-                            column_blocks,
-                            in_flight,
-                            chunks,
-                            by_chunk,
-                        ),
-                        comm,
+                        in_parts(held, own_split, bf16_host, *variant), comm
                     )
-                    form = (
-                        held,
-                        own_split,
-                        bf16_host,
-                        own_first_part,
-                        column_blocks,
-                        in_flight,
-                        chunks,
-                        by_chunk,
-                    )
+                    form = (held, own_split, bf16_host, *variant)
                     assert (got[own] == want[own]).all(), form
                     assert not races, form
 

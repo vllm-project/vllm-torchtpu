@@ -327,8 +327,8 @@ def test_dcp16_b64x4_verify_passes_carry_the_parity(monkeypatch):
     assert (form.carry, form.stop, form.seeded) == (False, "any", True)
 
 
-def test_dcp16_b32x4_b48x4_and_b64x4_verifies_select_in_tile_parts(monkeypatch):
-    """Attention DP2's B32x4, B48x4 and B64x4 verifies (dsa_select_tile_parts_shapes)
+def test_dcp16_b48x4_and_b64x4_verifies_select_in_tile_parts(monkeypatch):
+    """Attention DP2's B48x4 and B64x4 verifies (dsa_select_tile_parts_shapes)
     send the first round and the gathered keys of their one seeded pass in runs of
     packet tiles; their carried passes and plain B96 do not."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select, mla_dcp
@@ -341,9 +341,10 @@ def test_dcp16_b32x4_b48x4_and_b64x4_verifies_select_in_tile_parts(monkeypatch):
         attention_dp=2, dcp_group=16, dsa_select_window_gather=30, dsa_select_seeds=True
     )
     monkeypatch.setattr(dsa_select, "_config", lambda: config)
-    for rows in (64, 96, 128):
+    for rows in (96, 128):
         form = dsa_select.select_form(rows, 9216, 1, 4, seeded=True)
         assert (form.tile_parts, form.seeded, form.wire) == (True, True, "pack16")
+    assert not dsa_select.select_form(64, 9216, 1, 4, seeded=True).tile_parts  # B32x4
     assert not dsa_select.select_form(64, 9216, 2, 4, seeded=True).tile_parts
     assert not dsa_select.select_form(96, 9216, 1, 1, seeded=True).tile_parts
 
@@ -368,6 +369,38 @@ def test_dcp16_eight_row_verifies_take_the_listed_window_form(monkeypatch):
     dp1 = dp2.replace(attention_dp=1, dcp_group=32)
     monkeypatch.setattr(dsa_select, "_config", lambda: dp1)
     assert not dsa_select.select_form(8, 2**16, 1, 4).window
+
+
+def test_dcp16_verifies_gather_far_first(monkeypatch):
+    """Attention DP2's verifies (GATHER_FAR_FIRST_SHAPES) send the gathered keys to the
+    farthest peers first; plain decode, the B48x4/B64x4 verifies and DCP32 keep the
+    nearest-first order."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select, mla_dcp
+
+    monkeypatch.setattr(mla_dcp, "GROUP", 16)
+    monkeypatch.setattr(dsa_select, "STOP", True)
+    monkeypatch.setattr(dsa_select, "PACKED_UNROLL", 4)
+    dp2 = dsa_select._config().replace(attention_dp=2, dcp_group=16)
+    monkeypatch.setattr(dsa_select, "_config", lambda: dp2)
+    # (group rows, sequence rows): B2x8, B4x4, B8x4 .. B32x4, then plain B32/B64 and
+    # B48x4/B64x4.
+    for rows, sequence_rows, far in (
+        (8, 8, True),
+        (8, 4, True),
+        (16, 4, True),
+        (32, 4, True),
+        (48, 4, True),
+        (64, 4, True),
+        (16, 1, False),
+        (32, 1, False),
+        (96, 4, False),
+        (128, 4, False),
+    ):
+        form = dsa_select.select_form(rows, 9216, 1, sequence_rows, seeded=True)
+        assert form.gather and form.far_gather == far, (rows, sequence_rows)
+    dp1 = dp2.replace(attention_dp=1, dcp_group=32)
+    monkeypatch.setattr(dsa_select, "_config", lambda: dp1)
+    assert not dsa_select.select_form(8, 2**16, 1, 4, seeded=True).far_gather
 
 
 WORD_POINTS = [

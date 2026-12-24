@@ -277,6 +277,14 @@ class MlaDsparkDraft:
 
     aux_reads = None  # every aux row (DsparkDraft.aux_reads)
 
+    def follows_verify(self, requests: int, rows_per: int) -> bool:
+        """Its own op after the verify's (``DsparkDraft.follows_verify``)."""
+        return False
+
+    def compilation_following(self, control, spec_shapes, runner_rows=0) -> dict:
+        """None in a verify's op (``DsparkDraft.compilation_following``)."""
+        return {}
+
     def chained_operand(self, control_state, vectors, modes) -> None:
         """No next verify operand (``DsparkDraft.chained_operand``)."""
         return None
@@ -887,6 +895,7 @@ class MlaDsparkDraft:
         state_bank=None,
         post_states=None,
         runner_rows=0,
+        followed=(),
     ) -> list:
         from vllm_torchtpu.megakernel.compilation import CompileCall
 

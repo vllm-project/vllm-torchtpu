@@ -28,13 +28,13 @@ import pytest
 pytestmark = pytest.mark.cpu_test
 
 HIDDEN = 1024
-# (held rows of a rank pair, first of core 1's own rows): the B2x8/B4x4 and B8x4
-# verifies, whose two cores both keep every held row, and that form at 16 rows.
+# (held rows of a rank pair, first of core 1's own rows): the B2x8/B4x4 verifies,
+# whose two cores both keep every held row, and that form at 4 and 16 rows.
 ALL_ROWS_FORMS = ((2, None), (4, None), (16, None))
-# The B16x4, B24x4 and B32x4 verifies (own-row attention output), whose cores keep
+# The B8x4, B16x4, B24x4 and B32x4 verifies (own-row attention output), whose cores keep
 # only their own rows; B32x4 (AUX_DIRECT_CAPTURE_SHAPES) sends to the other DP
 # group's rank 16 away, not MOE_ROWS_CROSS_PEER.
-OWN_ROWS_FORMS = ((8, 4), (12, 8), (16, 8, 16))
+OWN_ROWS_FORMS = ((4, 2), (8, 4), (12, 8), (16, 8, 16))
 
 
 def _aux_output(mesh, held_rows, own_split, cross_peer=None):

@@ -27,6 +27,11 @@ import pytest
 pytestmark = pytest.mark.cpu_test
 
 ROWS = 8  # FP32 rows of a token group's partial
+# B2x8/B4x4: FP32 rows of a lane's two-token shard, the one group (off whole tiles).
+LANE_ROWS = 28
+TOKEN_ROWS = (
+    14  # FP32 rows of one token's partial (one-token send groups, off whole tiles)
+)
 
 
 def _decode(words):
@@ -61,7 +66,9 @@ def _reduce(value, destination):
     destination[...] = _encode(jnp.sum(_decode(value), axis=1))
 
 
-def _tail_on_32_ranks(groups, pair_split, group_receives=False):
+def _tail_on_32_ranks(
+    groups, pair_split, group_receives=False, rows=ROWS, group_lanes=1, apart=False
+):
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -72,7 +79,15 @@ def _tail_on_32_ranks(groups, pair_split, group_receives=False):
 
     from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as dm
 
-    lane_payload = groups * ROWS
+    lane_payload = groups * rows
+    host_rows = dm._host_partial_rows(lane_payload, groups)
+    # Several groups off whole tiles (ROUTED_SEND_SMALL_GROUPS): each group on whole
+    # tiles, here and in the send buffer.
+    stride = host_rows // groups if groups > 1 else rows
+    # apart (ROUTED_HOST_GATHER_APART_SHAPES): the group sums and the gather in the rows
+    # after the four hosts' partials.
+    sums_region = 4 if apart else 0
+    gather_row = sums_region * host_rows
 
     def kernel(
         partial_ref,
@@ -90,18 +105,40 @@ def _tail_on_32_ranks(groups, pair_split, group_receives=False):
         rank = jax.lax.axis_index("tp")
         lane, host = rank % 8, rank // 8
         own_tokens = lane % 2 == rank // 16
-        send_buf[...] = partial_ref[...]
-        for group in range(8 * groups):
+        if stride == rows:
+            send_buf[...] = partial_ref[...]
+        for group in range(8 * groups if stride != rows else 0):
+            send_buf[pl.ds(group * stride, rows)] = partial_ref[
+                pl.ds(group * rows, rows)
+            ]
+        # group_lanes > 1 (moe's send_routed_group at two tokens a lane): each stream
+        # group's lanes' shards, at their rows (interpret mode cannot copy from the
+        # kernel's reshaped shard view).
+        for group in range(8 // group_lanes):
+            for k in range(group_lanes if group_lanes > 1 else 0):
+                target = group * group_lanes + k
+                dm._send_partial_to_owners(
+                    send_buf.at[pl.ds(target * lane_payload, lane_payload)],
+                    slots,
+                    target,
+                    0,
+                    0,
+                    lane_payload,
+                    sends,
+                    receives,
+                )
+        for group in range(8 * groups if group_lanes == 1 else 0):
             target = group // groups
             dm._send_partial_to_owners(
-                send_buf.at[pl.ds(group * ROWS, ROWS)],
+                send_buf.at[pl.ds(group * stride, rows)],
                 slots,
                 target,
-                (group % groups) * ROWS,
+                (group % groups) * stride,
                 group % groups,
                 lane_payload,
                 sends,
                 receives,
+                groups=groups,
             )
 
         def receive(offset, group=None):
@@ -126,21 +163,23 @@ def _tail_on_32_ranks(groups, pair_split, group_receives=False):
             return pltpu.make_async_copy(view, view, receive(offset, group))
 
         def slot(source_lane):
-            return slots.at[source_lane, :lane_payload, :]
+            return slots.at[source_lane, gather_row : gather_row + lane_payload, :]
 
         if pair_split:
             send_group, finish = dm._pair_split_gather_by_groups(
                 own_tokens,
                 slot,
                 groups,
-                ROWS,
+                rows,
                 direct_copy,
                 direct_receive,
                 (pair_send.at[0], pair_receive.at[0]),
                 group_landed=(
                     (
-                        lambda offset, group: pl.semaphore_read(receive(offset, group))
-                        >= ROWS * 128 * 4 // 32
+                        lambda offset, group: (
+                            pl.semaphore_read(receive(offset, group))
+                            >= ROWS * 128 * 4 // 32
+                        )
                     )
                     if group_receives
                     else None
@@ -148,7 +187,21 @@ def _tail_on_32_ranks(groups, pair_split, group_receives=False):
             )
         else:
             send_group, finish = dm._direct_gather_by_groups(
-                own_tokens, slot, groups, ROWS, direct_copy, direct_receive
+                own_tokens,
+                slot,
+                groups,
+                rows,
+                direct_copy,
+                direct_receive,
+                **(
+                    {
+                        "group_slot": lambda g: slots.at[
+                            lane, pl.ds(gather_row + g * stride, rows)
+                        ]
+                    }
+                    if stride != rows
+                    else {}
+                ),
             )
         for offset in range(7, 0, -1):
 
@@ -167,13 +220,14 @@ def _tail_on_32_ranks(groups, pair_split, group_receives=False):
             lambda: dm._sum_host_partials(
                 slots,
                 host_sums,
-                send_buf.at[pl.ds(lane * lane_payload, lane_payload)],
+                send_buf.at[pl.ds(lane * groups * stride, groups * stride)],
                 groups,
-                ROWS,
+                rows,
                 receives,
-                consumed,
+                None if apart else consumed,
                 _reduce,
                 send_group,
+                sums_region=sums_region,
             )
         )
         finish()
@@ -187,7 +241,12 @@ def _tail_on_32_ranks(groups, pair_split, group_receives=False):
                     device_id=(rank ^ (8 * o),),
                     device_id_type=pl.DeviceIdType.MESH,
                 ).wait_send()
-        out_ref[...] = slots[:, :lane_payload, :]
+        if stride == rows:
+            out_ref[...] = slots[:, gather_row : gather_row + lane_payload, :]
+        for g in range(groups if stride != rows else 0):
+            out_ref[:, pl.ds(g * rows, rows)] = slots[
+                :, pl.ds(gather_row + g * stride, rows), :
+            ]
 
     call = pl.pallas_call(
         kernel,
@@ -195,9 +254,9 @@ def _tail_on_32_ranks(groups, pair_split, group_receives=False):
         in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
         scratch_shapes=[
-            pltpu.VMEM((8 * lane_payload, 128), jnp.float32),
-            pltpu.VMEM((8, 4 * lane_payload, 128), jnp.float32),
-            pltpu.VMEM((4, lane_payload, 128), jnp.float32),
+            pltpu.VMEM((8 * groups * stride, 128), jnp.float32),
+            pltpu.VMEM((8, (5 if apart else 4) * host_rows, 128), jnp.float32),
+            pltpu.VMEM((4, host_rows, 128), jnp.float32),
             pltpu.SemaphoreType.DMA((16,)),
             pltpu.SemaphoreType.DMA((16,)),
             pltpu.SemaphoreType.DMA((4, dm.ROUTED_TAIL_MAX_GROUPS)),
@@ -252,6 +311,7 @@ def _tail_on_32_ranks(groups, pair_split, group_receives=False):
         groups,
         pair_split,
         group_receives,
+        apart,
     )
     for rank in range(32):
         group = rank // 16
@@ -276,6 +336,20 @@ def _run_on_32_ranks():
         _tail_on_32_ranks(2, True)  # B16x4
         _tail_on_32_ranks(2, True, group_receives=True)
         _tail_on_32_ranks(3, True, group_receives=True)  # an odd group count
+        _tail_on_32_ranks(1, False, rows=LANE_ROWS, group_lanes=2)  # B2x8/B4x4
+        _tail_on_32_ranks(1, False, apart=True)  # B8x4, gather apart
+        _tail_on_32_ranks(
+            2, False, rows=LANE_ROWS, apart=True
+        )  # B8x4, two-token groups (off whole tiles), gather apart
+        _tail_on_32_ranks(
+            1, False, rows=LANE_ROWS, group_lanes=2, apart=True
+        )  # B2x8/B4x4, gather apart
+        _tail_on_32_ranks(
+            4, False, rows=TOKEN_ROWS, apart=True
+        )  # B8x4, one-token groups, gather apart
+        _tail_on_32_ranks(
+            2, False, rows=TOKEN_ROWS, apart=True
+        )  # B2x8/B4x4, one-token groups, gather apart
 
 
 def test_routed_host_partials_on_32_interpreted_ranks():
