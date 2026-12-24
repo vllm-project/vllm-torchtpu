@@ -485,6 +485,9 @@ def copy_blocks(
     When `vmem_budget_bytes` is given, the FIFO ring scratch budget scales up to
     `min(8, vmem_budget_bytes // block_bytes)` slots; otherwise a 32 MiB
     default fits half of 64 MiB VMEM and TPU v6e's 32 MiB scoped VMEM cap.
+    When an explicit larger budget makes ring scratch exceed 32 MiB,
+    `pltpu.CompilerParams(vmem_limit_bytes=vmem_budget_bytes * 2)` is set so
+    Pallas raises its default 32 MiB compile-time scoped VMEM cap.
 
     Replaced pairs are reported only when `pl.enable_debug_checks` is set as
     the program is traced; otherwise nothing is added to the program. With it
@@ -623,36 +626,29 @@ def _run_ring_copy_loop(
             def _(slot=slot, d_k=d_k):
                 pltpu.make_async_copy(_slot(slot), _pout(d_k), out_sems.at[slot]).wait()
 
-    def _body(i, carry):
+    def _step_real(s, d, carry):
         w_head, r_head, free_head, in_cnt, out_cnt, slot_src, slot_dst, slot_state = (
             carry
         )
-        if ok_ref is not None:
-            pl.debug_check(ok_ref[i] != 0, message)
-        s = src_ref[i]
-        d = dst_ref[i]
-        is_real = s != d
-
         hazard = jnp.bool_(False)
         for k in range(num_slots):
             active = slot_state[k] != zero
             reading = slot_state[k] == one
             hazard = hazard | (active & ((s == slot_dst[k]) | (d == slot_dst[k])))
             hazard = hazard | (reading & (d == slot_src[k]))
-        need_drain = is_real & hazard
 
-        @pl.when(need_drain)
+        @pl.when(hazard)
         def _():
             _drain(w_head, r_head, in_cnt, out_cnt, slot_src, slot_dst)
 
-        w_head = jnp.where(need_drain, zero, w_head)
-        r_head = jnp.where(need_drain, zero, r_head)
-        free_head = jnp.where(need_drain, zero, free_head)
-        in_cnt = jnp.where(need_drain, zero, in_cnt)
-        out_cnt = jnp.where(need_drain, zero, out_cnt)
-        slot_state = tuple(jnp.where(need_drain, zero, st) for st in slot_state)
+        w_head = jnp.where(hazard, zero, w_head)
+        r_head = jnp.where(hazard, zero, r_head)
+        free_head = jnp.where(hazard, zero, free_head)
+        in_cnt = jnp.where(hazard, zero, in_cnt)
+        out_cnt = jnp.where(hazard, zero, out_cnt)
+        slot_state = tuple(jnp.where(hazard, zero, st) for st in slot_state)
 
-        need_pop = is_real & ((in_cnt + out_cnt) == n_i32)
+        need_pop = (in_cnt + out_cnt) == n_i32
         w_dst = _pick(slot_dst, w_head)
 
         @pl.when(need_pop)
@@ -668,28 +664,24 @@ def _run_ring_copy_loop(
         w_head = jnp.where(need_pop, (w_head + one) % n_i32, w_head)
         out_cnt = jnp.where(need_pop, out_cnt - one, out_cnt)
 
-        @pl.when(is_real)
-        def _():
-            pltpu.make_async_copy(
-                _pin(s), _slot(free_head), in_sems.at[free_head]
-            ).start()
+        pltpu.make_async_copy(_pin(s), _slot(free_head), in_sems.at[free_head]).start()
 
         slot_src = tuple(
-            jnp.where(is_real & (free_head == jnp.int32(k)), s, slot_src[k])
+            jnp.where(free_head == jnp.int32(k), s, slot_src[k])
             for k in range(num_slots)
         )
         slot_dst = tuple(
-            jnp.where(is_real & (free_head == jnp.int32(k)), d, slot_dst[k])
+            jnp.where(free_head == jnp.int32(k), d, slot_dst[k])
             for k in range(num_slots)
         )
         slot_state = tuple(
-            jnp.where(is_real & (free_head == jnp.int32(k)), one, slot_state[k])
+            jnp.where(free_head == jnp.int32(k), one, slot_state[k])
             for k in range(num_slots)
         )
-        free_head = jnp.where(is_real, (free_head + one) % n_i32, free_head)
-        in_cnt = jnp.where(is_real, in_cnt + one, in_cnt)
+        free_head = (free_head + one) % n_i32
+        in_cnt = in_cnt + one
 
-        need_promote = is_real & (in_cnt >= jnp.int32(read_lead))
+        need_promote = in_cnt >= jnp.int32(read_lead)
         r_src = _pick(slot_src, r_head)
         r_dst = _pick(slot_dst, r_head)
 
@@ -716,6 +708,18 @@ def _run_ring_copy_loop(
             slot_src,
             slot_dst,
             slot_state,
+        )
+
+    def _body(i, carry):
+        if ok_ref is not None:
+            pl.debug_check(ok_ref[i] != 0, message)
+        s = src_ref[i]
+        d = dst_ref[i]
+        return lax.cond(
+            s != d,
+            lambda args: _step_real(*args),
+            lambda args: args[2],
+            (s, d, carry),
         )
 
     init_carry = (
@@ -750,13 +754,23 @@ def _copy_blocks_unchecked(
     `pl.debug_check` on its entry. Pairs with src == dst skip both HBM DMAs
     inside the kernel; multi-pair launches within the scratch budget stream
     through an N-slot FIFO ring overlapping reads (`priority=0`) and writes
-    (`priority=1`)."""
+    (`priority=1`). When an explicit `vmem_budget_bytes` makes ring scratch
+    exceed 32 MiB, `CompilerParams(vmem_limit_bytes=vmem_budget_bytes * 2)` is
+    passed so Pallas raises its default 32 MiB scoped VMEM cap."""
     na = src_indices.shape[0]
     if na == 0:
         return pool
     block_shape = (1,) + pool.shape[1:]
     trailing = (slice(None),) * (pool.ndim - 1)
     num_slots = _copy_ring_slots(pool, na, vmem_budget_bytes=vmem_budget_bytes)
+    block_bytes = math.prod(pool.shape[1:]) * jnp.dtype(pool.dtype).itemsize
+    scratch_bytes = num_slots * block_bytes
+    compiler_params = (
+        pltpu.CompilerParams(vmem_limit_bytes=vmem_budget_bytes * 2)
+        if vmem_budget_bytes is not None
+        and scratch_bytes > _COPY_DEFAULT_RING_BUDGET_BYTES
+        else None
+    )
     message = None if in_pool is None else _replaced_pair_message(pool.shape[0])
 
     if num_slots == 1:
@@ -835,4 +849,5 @@ def _copy_blocks_unchecked(
         ),
         out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         input_output_aliases={num_prefetch: 0},
+        compiler_params=compiler_params,
     )(*prefetch_args, pool)

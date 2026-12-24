@@ -80,24 +80,15 @@ def copy_mamba_state_blocks(
 copy_pool_blocks = copy_mamba_state_blocks
 
 
-_COPY_MAX_SCOPED_VMEM_BYTES = 32 << 20
-
-
 def _copy_step_budget_bytes() -> int:
     """Returns the per-step VMEM byte budget for `copy_blocks`.
 
-    Caps combined scoped scratch at `min(vmem_capacity_bytes // 2, 32 MiB)` so
-    every TPU generation (including v6e with a 32 MiB default scoped VMEM limit)
-    fits 4 ring slots cleanly without extra VMEM overrides: `budget // 4`.
-    Evaluated at trace time: `get_tpu_info()` initializes the PJRT runtime.
+    Half of the core's VMEM is left to the compiler and the rest is divided
+    across four ring slots (`vmem_capacity_bytes // 2 // 4`, so 4 slots fit
+    within `vmem_capacity_bytes // 2`). Evaluated at trace time:
+    `get_tpu_info()` initializes the PJRT runtime.
     """
-    return (
-        min(
-            pltpu.get_tpu_info().vmem_capacity_bytes // 2,
-            _COPY_MAX_SCOPED_VMEM_BYTES,
-        )
-        // 4
-    )
+    return pltpu.get_tpu_info().vmem_capacity_bytes // 2 // 4
 
 
 def _row_copy_step_rows(rows: int, kernel_block_bytes: int, budget_bytes: int) -> int:

@@ -268,6 +268,7 @@ def test_copy_blocks_gates_dmas_on_src_ne_dst_and_skips_empty_launch(
     if expected_slots > 1:
         assert grid == (1,)
         assert any(p in uncond_prims for p in ("scan", "while"))
+        assert "select_n" not in uncond_prims
         assert all_prims.count("dma_start") > 2
     else:
         assert grid == (na,)
@@ -406,6 +407,53 @@ def test_copy_ring_slots_respects_budget_and_na(shape, na, budget, expected):
     assert (
         pool_adapters._copy_ring_slots(pool, na, vmem_budget_bytes=budget) == expected
     )
+
+
+@pytest.mark.parametrize(
+    ("pool_shape", "budget", "expected_slots", "expected_vmem_limit"),
+    [
+        ((NB, 128, 64, 2, 2, LANES), None, 4, None),  # 8 MiB default -> 32 MiB
+        ((NB, 128, 64, 2, 2, LANES), 32 << 20, 4, None),  # 8 MiB @ 32 MiB cap
+        ((NB, BS, KH, PACK, LANES), 64 << 20, 8, None),  # 64 KiB -> 512 KiB <= 32 MiB
+        ((NB, 128, 64, 2, 2, LANES), 64 << 20, 8, 128 << 20),  # 8 MiB -> 64 MiB
+        ((NB, 64, 128, 4, 2, LANES), 64 << 20, 4, 128 << 20),  # 16 MiB -> 64 MiB
+    ],
+    ids=[
+        "default-32mib",
+        "explicit-32mib",
+        "small-block-64mib-budget",
+        "8mib-block-64mib-budget",
+        "16mib-block-64mib-budget",
+    ],
+)
+def test_copy_blocks_sets_compiler_vmem_limit_only_above_32mib(
+    pool_shape, budget, expected_slots, expected_vmem_limit
+):
+    """Verify Pallas CompilerParams raises vmem_limit_bytes only when ring
+    scratch exceeds the 32 MiB default cap, and lowers cleanly for TPU."""
+    pool = jax.ShapeDtypeStruct(pool_shape, jnp.bfloat16)
+    src = jnp.zeros((8,), dtype=jnp.int32)
+    dst = jnp.zeros((8,), dtype=jnp.int32)
+    assert (
+        pool_adapters._copy_ring_slots(pool, 8, vmem_budget_bytes=budget)
+        == expected_slots
+    )
+    extra = {} if budget is None else {"vmem_budget_bytes": budget}
+    jaxpr = jax.make_jaxpr(lambda p, s, d: pool_adapters.copy_blocks(p, s, d, **extra))(
+        pool, src, dst
+    )
+    pallas_eqns = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
+    assert len(pallas_eqns) == 1
+    cp = pallas_eqns[0].params.get("compiler_params")
+    actual_limit = cp.vmem_limit_bytes if cp is not None else None
+    assert actual_limit == expected_vmem_limit
+
+    lowered = (
+        jax.jit(lambda p, s, d: pool_adapters.copy_blocks(p, s, d, **extra))
+        .trace(pool, src, dst)
+        .lower(lowering_platforms=("tpu",))
+    )
+    assert "_copy_kernel" in lowered.as_text()
 
 
 def test_copy_blocks_debug_check_raises_on_the_host():

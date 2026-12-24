@@ -22,7 +22,6 @@ bytes.
 
 import base64
 import re
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import jax
@@ -253,14 +252,54 @@ def test_with_debug_checks_both_programs_copy_valid_pairs_on_tpu():
 
 
 @pytest.mark.parametrize(
-    ("vmem_mib", "expected_mib"),
-    [(32, 4), (64, 8), (128, 8)],
-    ids=["32MiB->4MiB", "64MiB->8MiB", "128MiB->8MiB"],
+    ("chip", "expected_step_mib", "expected_vmem_limit"),
+    [
+        ("TPU_V5P", 8, None),
+        ("TPU_7X", 8, None),
+        ("TPU_V5E", 16, 128 << 20),
+        ("TPU_V6E", 16, 128 << 20),
+    ],
 )
-def test_copy_step_budget_bytes_caps_four_ring_slots_in_32mib(vmem_mib, expected_mib):
-    with patch.object(
-        mamba_state_copy_op.pltpu,
-        "get_tpu_info",
-        lambda: SimpleNamespace(vmem_capacity_bytes=vmem_mib << 20),
-    ):
-        assert mamba_state_copy_op._copy_step_budget_bytes() == expected_mib << 20
+def test_copy_step_budget_and_ring_vmem_limit_across_chip_versions(
+    chip, expected_step_mib, expected_vmem_limit
+):
+    """Each TPU generation sizes 4 ring slots within half of its default VMEM
+    and raises CompilerParams.vmem_limit_bytes only when scratch exceeds 32 MiB."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    info = pltpu.get_tpu_info_for_chip(getattr(pltpu.ChipVersion, chip), 1)
+    with patch.object(mamba_state_copy_op.pltpu, "get_tpu_info", lambda: info):
+        step_budget = mamba_state_copy_op._copy_step_budget_bytes()
+    assert step_budget == expected_step_mib << 20
+    assert step_budget * 4 == info.vmem_capacity_bytes // 2
+
+    step_pool = jax.ShapeDtypeStruct((4, step_budget // (2 * 128), 128), jnp.bfloat16)
+    assert (
+        pool_adapters._copy_ring_slots(
+            step_pool, 128, vmem_budget_bytes=step_budget * 4
+        )
+        == 4
+    )
+
+    src = jnp.zeros((128,), dtype=jnp.int32)
+    dst = jnp.zeros((128,), dtype=jnp.int32)
+    jaxpr = jax.make_jaxpr(
+        lambda p, s, d: pool_adapters._copy_blocks_unchecked(
+            p, s, d, vmem_budget_bytes=step_budget * 4
+        )
+    )(step_pool, src, dst)
+    pallas_eqns = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
+    assert len(pallas_eqns) == 1
+    cp = pallas_eqns[0].params.get("compiler_params")
+    assert (cp.vmem_limit_bytes if cp is not None else None) == expected_vmem_limit
+
+    small_pool = jax.ShapeDtypeStruct((4, 64, 2, 2, 128), jnp.bfloat16)
+    small_jaxpr = jax.make_jaxpr(
+        lambda p, s, d: pool_adapters._copy_blocks_unchecked(
+            p, s, d, vmem_budget_bytes=step_budget * 4
+        )
+    )(small_pool, src, dst)
+    small_eqns = [
+        e for e in small_jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"
+    ]
+    assert small_eqns[0].params.get("compiler_params") is None
