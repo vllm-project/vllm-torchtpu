@@ -249,28 +249,29 @@ def tile_steps(nh: int, bpp: int, nc: int):
     return steps, max(steps) + 1
 
 
-def schedule(me: jax.Array, tab: np.ndarray, num_tokens: int, nh: int):
-    """int32 [K] token block, [K] column half and [K] own-row block of each
-    work item: an item of this core's own rows of a ring unit gives its block
-    within the VMEM own-row buffer (two units deep), else -1."""
+def schedule(tab: np.ndarray, num_tokens: int, nh: int):
+    """int32 [8, K] token block of each rank's work items, [K] column half
+    and [K] own-row block of each item: an item of this core's own rows of a
+    ring unit gives its block within the VMEM own-row buffer (two units
+    deep), else -1. Static: every rank's blocks, so the kernel indexes its
+    own by its mesh index (no per-call glue)."""
     cr = num_tokens // _N
     th = cr // nh
     bpp, bpc = th // TB, cr // TB
     _, order, _, _ = _items(nh, bpp)
-    t = jnp.asarray(tab)
-    me = me.reshape(()).astype(jnp.int32)
-    pos, core = t[qrs.POS, me], t[qrs.CORE, me]
-    blocks = []
-    for rel, sib, hf, sub, _ in order:
-        c = 1 - core if sib else core
-        chunk = t[qrs.OWNER, lax.rem(pos + rel + 8, 4) * 2 + c]
-        blocks.append(chunk * bpc + hf * (th // TB) + sub)
+    blocks = np.zeros((_N, len(order)), np.int32)
+    for me in range(_N):
+        pos, core = tab[qrs.POS, me], tab[qrs.CORE, me]
+        for k, (rel, sib, hf, sub, _) in enumerate(order):
+            c = 1 - core if sib else core
+            chunk = tab[qrs.OWNER, (pos + rel + 8) % 4 * 2 + c]
+            blocks[me, k] = chunk * bpc + hf * (th // TB) + sub
     half = np.array([it[4] for it in order], np.int32)
     own = np.array(
         [-1 if it[1] else (_unit_of(it, nh) % 2) * bpp + it[3] for it in order],
         np.int32,
     )
-    return jnp.stack(blocks).astype(jnp.int32), jnp.asarray(half), jnp.asarray(own)
+    return blocks, half, own
 
 
 @functools.cache
@@ -285,6 +286,7 @@ def _fused_call(
     w_dtype,
     w_dt,
     nob: int,
+    table: tuple[tuple[int, ...], ...],
     interpret=None,
 ):
     cr = t // _N
@@ -305,6 +307,8 @@ def _fused_call(
     G = NU * ntile  # ring tiles
     GS = 3 * nh * ntile  # tiles of steps 0-2 (they send)
     steps, KG = tile_steps(nh, bpp, nc)
+    tab = np.asarray(table, np.int32)
+    sched, half, own = schedule(tab, t, nh)
     tstep = np.full((KG + 1,), -1, np.int32)
     for g, s in enumerate(steps):
         tstep[s] = g
@@ -616,7 +620,7 @@ def _fused_call(
                 c.start()
 
         def tile_copy(item, i, parity):
-            blk = sched_ref[item]
+            blk = sched_ref[me * K + item]
             t_ = tiles_ref[blk * maxt + i]
             cols = pl.ds(pl.multiple_of(half_ref[item] * w, 128), w)
             return pltpu.make_async_copy(
@@ -632,7 +636,7 @@ def _fused_call(
 
         def issue(item):
             parity = item % 2
-            count = count_ref[sched_ref[item]]
+            count = count_ref[sched_ref[me * K + item]]
 
             def body4(gg, c):
                 for u_ in range(4):
@@ -655,7 +659,7 @@ def _fused_call(
             # predicated starts whose SMEM reads all come first: in a loop, each
             # start's DMA descriptor stores order the next start's reads.
             nxt = jnp.minimum(item, K - 1)
-            blk = sched_ref[nxt]
+            blk = sched_ref[me * K + nxt]
             count = jnp.where(item < K, count_ref[blk], 0)
             cols = pl.ds(pl.multiple_of(half_ref[nxt] * w, 128), w)
             par = item % 2
@@ -681,7 +685,7 @@ def _fused_call(
 
         issue_flat(k + 1)
 
-        blk = sched_ref[kc]
+        blk = sched_ref[me * K + kc]
         d = half_ref[kc]
         parity = k % 2
         n = count_ref[blk]
@@ -873,8 +877,8 @@ def _fused_call(
     groups = TB * topk // 128
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
 
-    def blk_of(k, r):
-        return r[5][jnp.minimum(k, K - 1)]
+    def blk_of(k, r):  # r: the scalar prefetch refs (r[3] the rank, r[5] the blocks)
+        return r[5][r[3][0] * K + jnp.minimum(k, K - 1)]
 
     in_specs = [
         pl.BlockSpec((None, groups, 128), lambda k, *r: (blk_of(k, r), 0, 0)),
@@ -938,13 +942,21 @@ def _fused_call(
         **kw,
     )
 
-    def run(*args):
+    def run(tiles, counts, valid_rows, rank, layer, *args):
         return call(
-            *args[:9],
+            tiles,
+            counts,
+            valid_rows,
+            rank,
+            jnp.asarray(tab),
+            jnp.asarray(sched.reshape(-1)),
+            jnp.asarray(half),
+            jnp.asarray(own),
+            layer,
             jnp.asarray(tstep),
             jnp.asarray(sibrow),
             jnp.asarray(sibidx),
-            *args[9:],
+            *args,
         )
 
     return run
@@ -1013,7 +1025,6 @@ def combine_reduce_scatter(
         w = w.astype(F32)
     ws = shared_w if shared_w.dtype in _FP8_WEIGHTS else shared_w.astype(BF16)
     nh = row_parts(num_tokens // _N, parts)
-    sched, half, own = schedule(me, tab, num_tokens, nh)
     rank = me.reshape(1).astype(jnp.int32)
     call = _fused_call(
         num_tokens,
@@ -1026,6 +1037,7 @@ def combine_reduce_scatter(
         ws.dtype,
         w.dtype,
         send_bufs(num_tokens, h, topk, num_experts, shared_k, shared_w.dtype, parts),
+        tuple(tuple(int(v) for v in row) for row in np.asarray(tab)),
         interpret,
     )
     return call(
@@ -1033,10 +1045,6 @@ def combine_reduce_scatter(
         counts,
         valid_rows,
         rank,
-        jnp.asarray(tab),
-        sched,
-        half,
-        own,
         layer.reshape(1).astype(jnp.int32),
         rows,
         w,

@@ -287,9 +287,9 @@ def test_work_order_covers_every_item_once():
         nh = crs.row_parts(t // 8, parts)
         bpp = t // 8 // nh // K.TOKEN_BLOCK
         tab = qrs.layout_table(_devices())
+        blocks, half, own_rows = crs.schedule(tab, t, nh)
         for me in range(8):
-            blocks, half, own_rows = crs.schedule(jnp.int32(me), tab, t, nh)
-            seen = set(zip(np.asarray(blocks).tolist(), np.asarray(half).tolist()))
+            seen = set(zip(blocks[me].tolist(), half.tolist()))
             assert len(seen) == len(half) == 2 * t // K.TOKEN_BLOCK
         units, order, d2d_after, ring_after = crs._items(nh, bpp)
         nc = 3072 // crs.ring_cols(3072)
