@@ -73,6 +73,11 @@ EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 # default for non-PCP steps and remove this key.
 MOE_DEVICE_PADDING_MASK_KEY = "tpu_moe_device_padding_mask"
 
+# Opt-in event-gated Stage-3 send registration on pipeline KV producers
+# (distributed/kv_transfer/tpu_connector.py). Off by default. Host-side only,
+# so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",

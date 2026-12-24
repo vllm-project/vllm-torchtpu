@@ -35,6 +35,9 @@ from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
+from vllm_torchtpu.layers.adapter.sample import (
+    distributed_sampling as distributed_sampling_ops,
+)
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
@@ -45,6 +48,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner import distributed_sampling
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -293,6 +297,11 @@ class Eagle3Proposer:
         # load_model; None means the per-step loop.
         self._mtp_fused_loop: torch.nn.Module | None = None
         self._mtp_fused_loop_warm = False
+        # The module holding the draft's LM head when _draft_propose_token and
+        # the fused MTP loop take the greedy tokens from per-vocab-shard
+        # (max, id) pairs; None takes the argmax of the gathered logits.
+        # Resolved in load_model.
+        self._draft_greedy_owner: torch.nn.Module | None = None
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -341,6 +350,7 @@ class Eagle3Proposer:
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
+        self._draft_greedy_owner = self._resolve_draft_greedy_owner()
         if self.speculative_config.method == "eagle3":
             # Lazy + guarded: only eagle3 needs this vLLM internal, so a wrong vLLM
             # checkout shouldn't break unrelated TPU runs at import time.
@@ -610,6 +620,7 @@ class Eagle3Proposer:
                     prefix=f"mtp_fused_loop_k{K}",
                     mtp=draft_model,
                     num_steps=K - 1,
+                    greedy_owner=self._draft_greedy_owner,
                     dynamic_arg_dims=draft_dims,
                 )
         except Exception:
@@ -1176,6 +1187,26 @@ class Eagle3Proposer:
             indexer_names,
         )
 
+    def _resolve_draft_greedy_owner(self) -> torch.nn.Module | None:
+        """The module holding the draft's LM head when `_draft_propose_token`
+        and the fused MTP loop all-gather each rank's (max, id) pair over the
+        TP group instead of the [n, vocab] logits, or None."""
+        assert self.draft_model is not None
+        if getattr(self.draft_model, "draft_id_to_target_id", None) is not None:
+            owner, reason = None, "the draft maps its token ids to the target's"
+        else:
+            owner, reason = distributed_sampling.draft_greedy_head_owner(
+                self.draft_model
+            )
+        if owner is None:
+            logger.info("Draft tokens: argmax of the full logits (%s).", reason)
+        else:
+            logger.info(
+                "Draft tokens: from the per-vocab-shard (max, id) pairs gathered "
+                "over the TP group."
+            )
+        return owner
+
     @static_shape_args_owned
     @tpu_compile
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -1186,6 +1217,11 @@ class Eagle3Proposer:
         # the K-step propose loop -> a fresh fused program per context. Enclosing
         # them makes a fixed, bucketed program per [n, hidden] shape.
         assert self.draft_model is not None
+        if self._draft_greedy_owner is not None:
+            tokens = distributed_sampling_ops.greedy_tokens(
+                self._draft_greedy_owner, hidden
+            )
+            return tokens.view(-1).to(torch.int32)
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
         if d2t is None:
             # No draft->target mapping table. Upstream compute_logits then asserts
