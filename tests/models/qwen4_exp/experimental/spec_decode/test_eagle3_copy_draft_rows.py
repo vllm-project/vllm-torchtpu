@@ -227,10 +227,11 @@ def test_load_model_binds_shared_selection_only_when_draft_rows_on(
     proposer._build_mtp_loop_model = lambda: None
     proposer._build_mtp_fused_loop = lambda: None
 
-    with mock.patch(
-        "vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3."
-        "get_layers_from_vllm_config",
-        return_value={},
+    mod = "vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3"
+    with (
+        mock.patch(f"{mod}.get_layers_from_vllm_config", return_value={}),
+        mock.patch(f"{mod}.maybe_share_embeddings"),
+        mock.patch(f"{mod}.maybe_share_lm_head"),
     ):
         proposer.load_model(target)
 
