@@ -232,3 +232,26 @@ def test_content_hash_tracks_table_bytes(tmp_path, monkeypatch):
     path.write_text(json.dumps(_table(layers={"3": [[0, 1, 2, 3], [4, 5, 6, 7]]})))
     expert_placement._read_once.cache_clear()
     assert expert_placement.content_hash() != first
+
+
+@pytest.mark.cpu_test
+def test_prefill_r4_layout_resolves_and_passes_check_layout():
+    """Shipped DP8 prefill layout resolves by name and passes check_layout.py."""
+    import importlib.util
+    from pathlib import Path
+
+    path = expert_placement.resolve("dsv41_flash_dp8_prefill_r4")
+    with open(path) as fh:
+        pl = expert_placement.parse(json.load(fh), path)
+    assert (pl.experts, pl.shards, pl.slots(0)) == (384, 8, 52)
+    assert pl.target.layers is not None and len(pl.target.layers) == 40
+
+    script = (
+        Path(__file__).resolve().parents[1]
+        / "scripts/dsv41_bench/expert_layout/check_layout.py"
+    )
+    spec = importlib.util.spec_from_file_location("check_layout", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.main([path]) == 0
