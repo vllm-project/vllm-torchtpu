@@ -1061,6 +1061,26 @@ def fused_ep_moe_push(
                         for a in (slab_row, scale_bits)
                     )
                 scale_slab = _scale_slab_onehot(slab_row, scale_bits, scale_rows)
+            elif pair_bits is not None:
+                # The pair rows kernel points every entry without a pair here
+                # at an element of its own past the slab: in bounds and never
+                # negative, so lax's scatter needs neither jnp's negative-index
+                # wrap nor the drop mode's bounds check.
+                n_slab = scale_rows * HIDDEN_LANE_BLOCK
+                added = lax.scatter_add(
+                    jnp.zeros((n_slab + slab_row.size,), jnp.int32),
+                    slab_row[:, None],
+                    scale_bits,
+                    lax.ScatterDimensionNumbers(
+                        update_window_dims=(),
+                        inserted_window_dims=(0,),
+                        scatter_dims_to_operand_dims=(0,),
+                    ),
+                    mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS,
+                )
+                scale_slab = lax.bitcast_convert_type(
+                    added[:n_slab], jnp.float32
+                ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
             else:
                 scale_slab = lax.bitcast_convert_type(
                     jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)

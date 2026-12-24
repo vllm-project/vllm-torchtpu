@@ -33,7 +33,7 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe import tc_exchange as tx
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     ROWBLK,
     ROWBLK_SHIFT,
-    off_shard_slab_row,
+    act_scale_slab_rows,
     pow2_shift,
 )
 
@@ -546,7 +546,7 @@ def _build_exchange_rows_tables(
         if pair_rows is not None:
             # Every payload, read while the tables are built; the pair rows
             # then come from it and the tables' plan bases.
-            n, topk, scale_at, off_shard, shard_stride = pair_rows
+            n, topk, scale_at, slab_end = pair_rows
             pay_vm, psem = rest[7:]
             pay = pltpu.make_async_copy(out_hbm, pay_vm, psem)
             pay.start()
@@ -556,7 +556,7 @@ def _build_exchange_rows_tables(
                 rb, mb = (jnp.concatenate(part, 1) for part in t["plan"][:2])
                 _pair_rows(
                     me, pay_vm, rb, mb, t["plan"][2], pair_o, ep=ep, g=g, n=n,
-                    topk=topk, off=off_shard - me * shard_stride, scale_at=scale_at,
+                    topk=topk, slab_end=slab_end, scale_at=scale_at,
                 )  # fmt: skip
 
         _tables_after_exchange(
@@ -642,13 +642,11 @@ def build_exchange_rows_tables(
     if g > LANES or ep > LANES or 2 * g + 3 > LANES:
         raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
     if pair_rows is not None:
-        stride = int(pair_rows["shard_stride"])
         pair_rows = (
             int(pair_rows["t_local"]) * int(pair_rows["topk"]),
             int(pair_rows["topk"]),
             pair_rows["scale_at"],
-            off_shard_slab_row(stride, ep),
-            stride,
+            act_scale_slab_rows(int(pair_rows["shard_stride"])) * LANES,
         )
     return _build_exchange_rows_tables(
         ep,
@@ -1196,11 +1194,13 @@ def _pair_rows_tiles(n):
     return _align(-(-n // LANES), 8)
 
 
-def _pair_rows(me, pay, rb, mb, run, outs, *, ep, g, n, topk, off, scale_at):
+def _pair_rows(me, pay, rb, mb, run, outs, *, ep, g, n, topk, slab_end, scale_at):
     """build_pair_rows' body. `pay` [ep, >= rows, 128] holds every source's
     payload (a ref); rb, mb [1, k] the recv and mirror bases per expert (0
     past e_total) and run [ep, >= g] the run bases, as values; `outs` the
-    (pos, mirror, slab row[, bits]) refs; `off` this shard's off-slab row."""
+    (pos, mirror, slab row[, bits]) refs. A slab_row entry with no pair on
+    this shard points at slab_end + its own index: past the scale slab, and
+    no two alike."""
     i32 = jnp.int32
     nc = _pair_rows_tiles(n)
     tiles = nc // 8
@@ -1251,7 +1251,8 @@ def _pair_rows(me, pay, rb, mb, run, outs, *, ep, g, n, topk, off, scale_at):
             mine = (loc >= 0) & (loc < g) & real
             got = _lookup(run[s : s + 1], jnp.where(mine, loc, 0)) + (w >> 16)
             at = pl.ds(pl.multiple_of(s * nc + 8 * i, 8), 8)
-            slab_o[at, :] = jnp.where(mine, got, off)
+            own = slab_end + (s * nc + 8 * i + sub) * LANES + lane
+            slab_o[at, :] = jnp.where(mine, got, own)
             if s_rows:
                 tok = _div_small(p, topk)
                 bits_o[0][at, :] = jnp.where(real, _lookup(srow, tok), 0)
@@ -1281,13 +1282,12 @@ def _unpack_pair_rows(outs, t_local, topk):
 
 
 @functools.cache
-def _build_pair_rows(ep, g, n, topk, e_total, off_shard, shard_stride, scale_at,
-                     interpret):  # fmt: skip
+def _build_pair_rows(ep, g, n, topk, e_total, slab_end, scale_at, interpret):
     def kernel(me_sm, pay_vm, rb_ref, mb_ref, run_ref, *outs):
         me = me_sm[0]
         _pair_rows(
             me, pay_vm, rb_ref[...], mb_ref[...], run_ref[...], outs, ep=ep, g=g,
-            n=n, topk=topk, off=off_shard - me * shard_stride, scale_at=scale_at,
+            n=n, topk=topk, slab_end=slab_end, scale_at=scale_at,
         )  # fmt: skip
 
     vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
@@ -1316,9 +1316,12 @@ def build_pair_rows(
     (`exchange_out`, the exchange kernel's raw [ep, rows, 128] output, every
     source's build_local_ranks words in its leading rows) and the table
     kernel's plan tables (`recv_base`/`mirror_base` [e_total], `run_base`
-    [ep, g]). Same integers. slab_row is one row of LANES * k entries per
-    source (k = its pair rows, in whole tiles); the entries past a source's
-    t_local * topk pairs point off the slab, like every off-shard pair. With
+    [ep, g]). Same integers, except where a pair computes on another shard:
+    there slab_row points past the scale slab at an element of its own
+    (act_scale_slab_rows(shard_stride) * 128 + its index), not at the plan's
+    off-shard row. slab_row is one row of LANES * k entries per source (k =
+    its pair rows, in whole tiles); the entries past a source's t_local *
+    topk pairs point past the slab the same way. With
     `scale_at` (the payload's row-scale offset) it also returns each of those
     entries' row-scale bits (0 past the pairs): the operand pair of the scale
     slab's scatter, in place of the row scales repeated per pair."""
@@ -1326,8 +1329,8 @@ def build_pair_rows(
     n = t_local * topk
     ke = _align(e_total, LANES)
     call = _build_pair_rows(
-        ep, g, n, topk, e_total, off_shard_slab_row(shard_stride, ep),
-        shard_stride, scale_at, interpret,
+        ep, g, n, topk, e_total, act_scale_slab_rows(shard_stride) * LANES,
+        scale_at, interpret,
     )  # fmt: skip
     pad = ((0, ke - e_total),)
     outs = call(
