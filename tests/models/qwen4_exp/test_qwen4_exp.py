@@ -213,7 +213,13 @@ def _vllm_config_for_checks(
             mamba_ssm_cache_dtype="auto", kv_offloading_size=kv_offloading_size
         ),
         kv_transfer_config=(
-            None if kv_connector is None else SimpleNamespace(kv_connector=kv_connector)
+            kv_transfer_config
+            if kv_transfer_config is not None
+            else (
+                None
+                if kv_connector is None
+                else SimpleNamespace(kv_connector=kv_connector)
+            )
         ),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
@@ -229,7 +235,6 @@ def _vllm_config_for_checks(
         ),
         speculative_config=speculative_config,
         additional_config={},
-        kv_transfer_config=kv_transfer_config,
     )
 
 
@@ -663,7 +668,7 @@ _SPARSE_LEN = 2 * _QSA["indexer_budget"]
     ("layer_types", "max_model_len", "rejected"),
     [
         (LAYER_TYPES, _SPARSE_LEN, True),
-        (LAYER_TYPES, _DENSE_LEN, False),
+        (LAYER_TYPES, _DENSE_LEN, True),
         (["full_attention", "full_attention"], _SPARSE_LEN, False),
     ],
     ids=["sparse_hybrid", "dense_hybrid", "sparse_attention_only"],
@@ -674,7 +679,7 @@ def test_config_rejects_sparse_qsa_with_gdn_layers_without_the_unified_pool(
     max_model_len: int,
     rejected: bool,
 ) -> None:
-    """Only the unified pool budgets the index pool of a hybrid model."""
+    """Hybrid Qwen4Exp requires the unified pool; attention-only sparse QSA does not."""
     monkeypatch.setattr(
         "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
     )
@@ -684,7 +689,7 @@ def test_config_rejects_sparse_qsa_with_gdn_layers_without_the_unified_pool(
     if not rejected:
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
         return
-    with pytest.raises(NotImplementedError, match="needs the unified KV pool"):
+    with pytest.raises(NotImplementedError, match="unified KV pool"):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
 
 
