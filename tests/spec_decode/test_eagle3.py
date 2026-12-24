@@ -3991,6 +3991,112 @@ def test_draft_seed_fused_flag_triggers_compiled_seed(
     assert torch.equal(fused_rej, eager_rej)
 
 
+def test_draft_seed_fused_localizes_pcp_draft_layout(monkeypatch):
+    """`tpu_draft_seed_fused=True` with `chunk.pcp_draft_layout` localizes
+    `draft_input_ids` and `gather_indices` identically to the flag-off path."""
+    from vllm_torchtpu.spec_decode import eagle3 as e3
+
+    inv = e3.INVALID_TOKEN_ID
+    # req0 accepts 1/2 drafts -> global idx 1 (unowned on rank 0 -> -1);
+    # req1 accepts 1/2 drafts -> global idx 4 (owned on rank 0 -> local idx 2).
+    next_tokens = torch.tensor(
+        [
+            [11, 22, inv],
+            [33, 44, inv],
+            [inv, inv, inv],
+            [inv, inv, inv],
+        ],
+        dtype=torch.int32,
+    )
+
+    class _FakeTpuTensor:
+        def __init__(self, tensor: torch.Tensor):
+            self.tensor = tensor
+            self.shape = tensor.shape
+            self.dtype = tensor.dtype
+            self.device = SimpleNamespace(type="tpu")
+
+        def __ne__(self, other):
+            return self.tensor != other
+
+        def gather(self, *args, **kwargs):
+            return self.tensor.gather(*args, **kwargs)
+
+    proposer = object.__new__(e3.Eagle3Proposer)
+    proposer._draft_seed_fused = True
+    proposer._draft_seed_device_indices = False
+    proposer._propose_device_constants = False
+    proposer._device_constants = {}
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        device=torch.device("cpu"),
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+    )
+    proposer._loop_bucket = lambda n: 4
+    proposer._seed_overrides = lambda *args, **kwargs: torch.full(
+        (4,), inv, dtype=torch.int32
+    )
+    proposer._draft_seed_input_ids = lambda ids, lti, nti: (
+        torch.cat((ids[1:], ids[-1:]), dim=0).index_put((lti,), nti.to(ids.dtype))
+    )
+
+    chunk = SimpleNamespace(
+        num_reqs=2,
+        start_index=0,
+        query_start_loc_np=np.array([0, 3, 6], dtype=np.int32),
+        draft_lengths=torch.tensor([2, 2, 0, 0], dtype=torch.int32),
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.tensor([0, 3, 6], dtype=torch.int32)
+        ),
+        input_ids=torch.tensor([100, 101, 102, 103, 104, 105], dtype=torch.int32),
+        position_ids=torch.arange(3, dtype=torch.int32),
+        pcp_draft_layout=_rank0_pcp_draft_layout(),
+    )
+    sched = SimpleNamespace(
+        scheduled_spec_decode_tokens={"r0": [1, 2], "r1": [3, 4]}
+    )
+
+    compiled_calls = 0
+
+    def spy_compiled(nt, num_draft, qsl, n_dev, input_ids, p):
+        nonlocal compiled_calls
+        compiled_calls += 1
+        return e3._async_seed_inputs_impl(
+            nt.tensor, num_draft, qsl, n_dev, input_ids, p
+        )
+
+    monkeypatch.setattr(e3, "_async_seed_inputs_compiled", spy_compiled)
+    fake_nt = _FakeTpuTensor(next_tokens)
+
+    fused_ids, fused_pos, fused_gather, fused_rej = proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=[],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=sched,
+        next_tokens_device=fake_nt,
+    )
+    assert compiled_calls == 1
+    assert fused_ids.shape == (3,)
+    assert fused_gather[:2].tolist() == [-1, 2]
+
+    proposer._draft_seed_fused = False
+    eager_ids, eager_pos, eager_gather, eager_rej = proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=[],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=sched,
+        next_tokens_device=fake_nt,
+    )
+    assert compiled_calls == 1
+    assert torch.equal(fused_ids, eager_ids)
+    assert torch.equal(fused_pos, eager_pos)
+    assert torch.equal(fused_gather, eager_gather)
+    assert torch.equal(fused_rej, eager_rej)
+
+
 def test_draft_seed_device_indices_matches_flag_off(monkeypatch):
     """`tpu_draft_seed_device_indices=True` routes both `device_seed` and
     host-seed paths through `_device_int64_indices` and matches flag-off."""
