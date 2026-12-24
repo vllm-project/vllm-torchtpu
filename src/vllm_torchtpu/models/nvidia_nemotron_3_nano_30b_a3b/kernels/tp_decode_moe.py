@@ -13,13 +13,16 @@
 # limitations under the License.
 """Routed experts of one TP rank at decode, as one weight-streaming pallas_call.
 
-Every rank holds a W-column slice of all E experts (up [E, H, W], down
-[E, W, H]) and computes every routed pair on it; the caller's all-reduce sums
-the ranks' partials. A decode batch hits most experts with one to a few rows
-each, so the cost is reading each hit expert's slice once: the kernel compacts
-the hit experts from topk_ids (scalar prefetch) and streams their slices
-through a ring of VMEM slots, copies issued ahead of compute, multiplying all
-T rows of x per expert and keeping each row's own routing weight.
+Every rank holds a W-column slice of all E experts (up [E, H, Wu], down
+[E, W, H]; Wu is W rounded up to whole lane tiles, the up columns past W zero)
+and computes every routed pair on it; the caller's all-reduce sums the ranks'
+partials. A down ring slot holds Wu rows: a copy fills the first W and the
+rest are zeroed once at entry, so the down product adds exact zeros there.
+A decode batch hits most experts with one to a few rows each, so the cost is
+reading each hit expert's slice once: the kernel compacts the hit experts from
+topk_ids (scalar prefetch) and streams their slices through a ring of VMEM
+slots, copies issued ahead of compute, multiplying all T rows of x per expert
+and keeping each row's own routing weight.
 
 `tp_decode_moe_all_reduce` is the same kernel ending the MoE layer: it adds
 the shared expert's partial to the scaled routed partial and all-reduces the
@@ -75,7 +78,8 @@ def _routed_experts(
 ):
     """acc_ref = this rank's f32 partial of the routed experts."""
     m, h = x_ref.shape
-    experts = up_hbm.shape[0]
+    experts, _, wu = up_hbm.shape
+    w = down_hbm.shape[1]
     picks = ids_smem.shape[0]
     nb = num_buffers
 
@@ -97,12 +101,20 @@ def _routed_experts(
     lax.fori_loop(0, picks, mark, 0, unroll=_UNROLL)
     count = lax.fori_loop(0, experts, compact, jnp.int32(0), unroll=_UNROLL)
 
+    def down_slot(slot):
+        return down_buf.at[slot] if w == wu else down_buf.at[slot, pl.ds(0, w)]
+
     def copies(step):
         e, slot = active_ref[step], step % nb
         return (
             pltpu.make_async_copy(up_hbm.at[e], up_buf.at[slot], sem.at[slot, 0]),
-            pltpu.make_async_copy(down_hbm.at[e], down_buf.at[slot], sem.at[slot, 1]),
+            pltpu.make_async_copy(down_hbm.at[e], down_slot(slot), sem.at[slot, 1]),
         )
+
+    if w < wu:
+        # No copy writes these rows; uninitialised VMEM times a zero activation
+        # could be NaN.
+        down_buf[:, w:, :] = jnp.zeros((nb, wu - w, h), down_buf.dtype)
 
     for s in range(nb):
 
@@ -248,12 +260,15 @@ def can_use_tp_decode_moe(x, up, down, topk_weights, topk_ids) -> bool:
     if x.ndim != 2 or up.ndim != 3 or down.ndim != 3:
         return False
     m, h = x.shape
-    experts, _, w = up.shape
+    experts, _, wu = up.shape
+    w = down.shape[1]
     return (
         m in ROW_BUCKETS
-        and up.shape == (experts, h, w)
+        and up.shape == (experts, h, wu)
         and down.shape == (experts, w, h)
-        and w % info.num_lanes == 0
+        and wu % info.num_lanes == 0
+        and w % info.get_sublane_tiling(jnp.bfloat16) == 0
+        and wu - info.num_lanes < w <= wu
         and h % _N_CHUNK == 0
         and topk_weights.shape == topk_ids.shape
         and topk_ids.shape[0] == m
@@ -282,13 +297,13 @@ def _exact_in_bf16(value: float) -> bool:
     return float(np.asarray(value, dtype=jnp.bfloat16)) == float(value)
 
 
-def _experts_call(m, h, w, experts, k, num_buffers, info):
+def _experts_call(m, h, wu, experts, k, num_buffers, info):
     """(scratch shapes, VMEM bytes) of the routed-expert part of a call."""
     if num_buffers < 2:
         raise ValueError(
             f"num_buffers must be >= 2 (two slots are read at once), got {num_buffers}"
         )
-    slot = _tiled_bytes(h, w, 2, info) + _tiled_bytes(w, h, 2, info)
+    slot = _tiled_bytes(h, wu, 2, info) + _tiled_bytes(wu, h, 2, info)
     need = (
         num_buffers * slot
         + _tiled_bytes(m, h, 2, info)  # x
@@ -296,8 +311,8 @@ def _experts_call(m, h, w, experts, k, num_buffers, info):
         + 2 * _tiled_bytes(m, k, 4, info)
     )
     scratch = [
-        pltpu.VMEM((num_buffers, h, w), jnp.bfloat16),
-        pltpu.VMEM((num_buffers, w, h), jnp.bfloat16),
+        pltpu.VMEM((num_buffers, h, wu), jnp.bfloat16),
+        pltpu.VMEM((num_buffers, wu, h), jnp.bfloat16),
         pltpu.VMEM((m, h), jnp.float32),
         pltpu.SMEM((experts,), jnp.int32),
         pltpu.SMEM((experts,), jnp.int32),
@@ -316,7 +331,8 @@ def tp_decode_moe(x, up, down, topk_weights, topk_ids, *, num_buffers=NUM_BUFFER
 
     Args:
       x: [T, H] bf16 hidden states.
-      up: [E, H, W] bf16, this rank's W columns of every expert's up projection.
+      up: [E, H, Wu] bf16, this rank's W columns of every expert's up
+        projection, zero-padded to Wu (whole lane tiles).
       down: [E, W, H] bf16, the matching rows of every down projection.
       topk_weights: [T, K] routing weights (rounded to bf16, as the GMM path).
       topk_ids: [T, K] int32 expert ids in [0, E).
@@ -326,10 +342,11 @@ def tp_decode_moe(x, up, down, topk_weights, topk_ids, *, num_buffers=NUM_BUFFER
       sum over (t, k) of w[t, k] * relu(x[t] @ up[e])^2 @ down[e], e = ids[t, k].
     """
     m, h = x.shape
-    experts, _, w = up.shape
+    experts, _, wu = up.shape
+    w = down.shape[1]
     info = pltpu.get_tpu_info()
     scratch, need = _experts_call(
-        m, h, w, experts, topk_ids.shape[1], num_buffers, info
+        m, h, wu, experts, topk_ids.shape[1], num_buffers, info
     )
     need += _tiled_bytes(m, h, 2, info)  # out
     topk_weights = topk_weights.astype(jnp.bfloat16)
@@ -345,7 +362,7 @@ def tp_decode_moe(x, up, down, topk_weights, topk_ids, *, num_buffers=NUM_BUFFER
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_vmem_limit(need, info)),
-        name=f"tp_decode_moe-e_{experts}-m_{m}-h_{h}-w_{w}-nb_{num_buffers}",
+        name=f"tp_decode_moe-e_{experts}-m_{m}-h_{h}-w_{w}-wu_{wu}-nb_{num_buffers}",
     )(topk_ids.reshape(-1), x, topk_ids, topk_weights, up, down)
 
 
@@ -377,11 +394,12 @@ def tp_decode_moe_all_reduce(
     columns >= H of the result are zero.
     """
     m, h = x.shape
-    experts, _, w = up.shape
+    experts, _, wu = up.shape
+    w = down.shape[1]
     info = pltpu.get_tpu_info()
     spec = all_reduce.make_spec(n_ranks, m, width)
     scratch, need = _experts_call(
-        m, h, w, experts, topk_ids.shape[1], num_buffers, info
+        m, h, wu, experts, topk_ids.shape[1], num_buffers, info
     )
     need += (
         _tiled_bytes(m, h, 2, info)  # shared
@@ -407,7 +425,7 @@ def tp_decode_moe_all_reduce(
             collective_id=all_reduce.COLLECTIVE_ID,
         ),
         name=(
-            f"tp_decode_moe_all_reduce-e_{experts}-m_{m}-h_{h}-w_{w}"
+            f"tp_decode_moe_all_reduce-e_{experts}-m_{m}-h_{h}-w_{w}-wu_{wu}"
             f"-nb_{num_buffers}-n_{n_ranks}"
         ),
     )(

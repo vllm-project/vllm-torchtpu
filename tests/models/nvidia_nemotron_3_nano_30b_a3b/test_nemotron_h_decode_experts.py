@@ -64,9 +64,11 @@ def _exchange(sent: list[torch.Tensor], order: tuple[int, ...]) -> list[torch.Te
 
 
 def test_slice_width_covers_the_intermediate_dim():
-    assert decode_experts.slice_width(1856, 8) == 256
+    assert decode_experts.slice_width(1856, 8) == 240
     assert decode_experts.slice_width(1024, 8) == 128
-    assert decode_experts.slice_width(100, 8) == 128
+    assert decode_experts.slice_width(100, 8) == 16
+    assert decode_experts.up_width(1856, 8) == 256
+    assert decode_experts.up_width(100, 8) == 128
 
 
 def test_by_ep_rank_inverts_the_mesh_order():
@@ -93,11 +95,13 @@ def test_every_rank_gets_its_slice_of_every_expert(order):
     )
 
     w = decode_experts.slice_width(inter, WORLD)
+    wu = decode_experts.up_width(inter, WORLD)
     full_up = torch.nn.functional.pad(up, (0, WORLD * w - inter))
     full_down = torch.nn.functional.pad(down, (0, 0, 0, WORLD * w - inter))
     for i in range(WORLD):
         cols = slice(i * w, (i + 1) * w)
-        assert torch.equal(got_up[i], full_up[..., cols])
+        assert torch.equal(got_up[i][..., :w], full_up[..., cols])
+        assert not got_up[i][..., w:].any() and got_up[i].shape[-1] == wu
         assert torch.equal(got_down[i], full_down[:, cols])
 
 
@@ -112,7 +116,8 @@ def test_the_slices_partials_sum_to_the_expert():
     ups = decode_experts.split_up(up, inter, WORLD)[:, 0]
     downs = decode_experts.split_down(down, inter, WORLD)[:, 0]
 
-    partial = sum(torch.relu(x @ u).square() @ d for u, d in zip(ups, downs))
+    w = decode_experts.slice_width(inter, WORLD)
+    partial = sum(torch.relu(x @ u[:, :w]).square() @ d for u, d in zip(ups, downs))
     torch.testing.assert_close(partial, torch.relu(x @ up[0]).square() @ down[0])
 
 
@@ -547,6 +552,48 @@ def test_the_copy_matches_the_ep_layer_at_decode_rows(monkeypatch, tokens):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [16, 32, 64])
+def test_a_down_slice_narrower_than_its_slots_equals_its_zero_padded_slice(tokens):
+    """The kernel copies a 240-row down slice into 256-row ring slots and
+    zeroes the slot tail itself: bit-identical to the slice zero-padded in
+    HBM, with no non-finite value from uninitialised VMEM."""
+    if jax.default_backend() != "tpu":
+        pytest.fail(f"Expected JAX TPU backend, got {jax.default_backend()}.")
+    hidden, experts, w, wu, topk = 2688, 128, 240, 256, 6
+    keys = jax.random.split(jax.random.key(11), 5)
+    x = jax.random.normal(keys[0], (tokens, hidden), jnp.float32).astype(jnp.bfloat16)
+    up = (
+        (jax.random.normal(keys[1], (experts, hidden, wu), jnp.float32) / 50)
+        .at[..., w:]
+        .set(0)
+        .astype(jnp.bfloat16)
+    )
+    down = (jax.random.normal(keys[2], (experts, w, hidden), jnp.float32) / 30).astype(
+        jnp.bfloat16
+    )
+    ids = jax.vmap(lambda k: jax.random.permutation(k, experts)[:topk])(
+        jax.random.split(keys[3], tokens)
+    ).astype(jnp.int32)
+    weights = jax.random.uniform(keys[4], (tokens, topk)).astype(jnp.bfloat16)
+    padded = jnp.pad(down, ((0, 0), (0, wu - w), (0, 0)))
+    assert tp_decode_moe_kernel.can_use_tp_decode_moe(x, up, down, weights, ids)
+
+    got = np.asarray(
+        tp_decode_moe_kernel.tp_decode_moe(x, up, down, weights, ids).astype(
+            jnp.float32
+        )
+    )
+    want = np.asarray(
+        tp_decode_moe_kernel.tp_decode_moe(x, up, padded, weights, ids).astype(
+            jnp.float32
+        )
+    )
+
+    assert np.isfinite(got).all() and np.abs(want).max() > 0
+    np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [16, 32])
 def test_the_layer_kernel_equals_the_unfused_layer_bit_for_bit(tokens):
     """On the 8-device mesh at Nemotron-3-Nano's shapes: the fused kernel's
@@ -555,7 +602,7 @@ def test_the_layer_kernel_equals_the_unfused_layer_bit_for_bit(tokens):
     rounds it) and the two-shot all-reduce."""
     if len(jax.devices()) < WORLD:
         pytest.skip(f"needs {WORLD} devices, has {len(jax.devices())}")
-    hidden, experts, w, topk, scale = 2688, 128, 256, 6, 2.5
+    hidden, experts, w, wu, topk, scale = 2688, 128, 240, 256, 6, 2.5
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:WORLD]), ("ep",))
     sharded = NamedSharding(mesh, P("ep"))
     keys = jax.random.split(jax.random.key(7), 6)
@@ -566,7 +613,10 @@ def test_the_layer_kernel_equals_the_unfused_layer_bit_for_bit(tokens):
             return (jax.random.normal(k, shape, jnp.float32) * std).astype(jnp.bfloat16)
 
         x = jnp.tile(normal(keys[0], (tokens, hidden), 1.0), (WORLD, 1))
-        up = normal(keys[1], (WORLD * experts, hidden, w), 1 / 50)
+        up = jnp.pad(
+            normal(keys[1], (WORLD * experts, hidden, w), 1 / 50),
+            ((0, 0), (0, 0), (0, wu - w)),
+        )
         down = normal(keys[2], (WORLD * experts, w, hidden), 1 / 30)
         shared = normal(keys[3], (WORLD * tokens, hidden), 0.1)
         ids = jax.vmap(lambda k: jax.random.permutation(k, experts)[:topk])(

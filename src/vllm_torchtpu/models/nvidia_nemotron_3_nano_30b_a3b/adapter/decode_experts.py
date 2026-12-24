@@ -21,8 +21,9 @@ and the TP all-reduce that closes the layer waits for the busiest rank.
 With this copy every rank also holds 1/n of every routed expert, split on the
 intermediate dim (rank at EP-mesh index i holds columns [i*w, (i+1)*w) of the
 up projection and the same rows of the down projection, zero past the
-intermediate size). A decode step (a row bucket `kernels/tp_decode_moe.py`
-takes) computes all its routed pairs against that slice in one
+intermediate size; the up slice is zero-padded to whole lane tiles). A
+decode step (a row bucket `kernels/tp_decode_moe.py` takes) computes all its
+routed pairs against that slice in one
 weight-streaming kernel: every rank reads the same experts, 1/n of each, and
 returns a partial sum that the layer's TP all-reduce adds up exactly as it
 adds the EP ranks' partials. Larger steps keep the EP path. The copy is built
@@ -74,16 +75,27 @@ W2_ATTR = "_tpu_decode_w2"
 OP_ATTR = "_tpu_decode_moe_op"
 # The keyword arguments `_get_op` built OP_ATTR with.
 _STATICS_ATTR = "_tpu_decode_moe_statics"
-# The slice width is rounded up to whole lane tiles, the widths
-# `can_use_tp_decode_moe` admits.
-SLICE_ALIGN = 128
+# The slice width is rounded up to whole bf16 sublane tiles (the down slice's
+# rows) and the up slice is zero-padded to whole lane tiles (its columns), the
+# shapes `can_use_tp_decode_moe` admits. Each rank streams its padded slice of
+# every hit expert, so a narrower even split streams fewer down bytes: 1856
+# over 8 ranks is 240 rows, not 256.
+SLICE_ALIGN = 16
+LANES = 128
 
 _OPS: dict[tuple, Any] = {}
 
 
+def _round_up(x: int, align: int) -> int:
+    return -(-x // align) * align
+
+
 def slice_width(intermediate: int, n: int) -> int:
-    per_rank = -(-intermediate // n)
-    return -(-per_rank // SLICE_ALIGN) * SLICE_ALIGN
+    return _round_up(-(-intermediate // n), SLICE_ALIGN)
+
+
+def up_width(intermediate: int, n: int) -> int:
+    return _round_up(slice_width(intermediate, n), LANES)
 
 
 def eligible(layer, n_ranks: int) -> str | None:
@@ -177,11 +189,14 @@ def _exchange_op(mesh, order: tuple[int, ...]):
 
 
 def split_up(w13: torch.Tensor, intermediate: int, n: int) -> torch.Tensor:
-    """[e, hidden, >=intermediate] -> [n, e, hidden, w]: block i holds
-    columns [i*w, (i+1)*w) of the unpadded intermediate dim, zero-filled past it."""
+    """[e, hidden, >=intermediate] -> [n, e, hidden, up_width]: block i holds
+    columns [i*w, (i+1)*w) of the unpadded intermediate dim, zero-filled past
+    it and past w."""
     w = slice_width(intermediate, n)
     up = torch.nn.functional.pad(w13[..., :intermediate], (0, n * w - intermediate))
-    return up.reshape(*up.shape[:-1], n, w).permute(2, 0, 1, 3).contiguous()
+    up = up.reshape(*up.shape[:-1], n, w)
+    up = torch.nn.functional.pad(up, (0, up_width(intermediate, n) - w))
+    return up.permute(2, 0, 1, 3).contiguous()
 
 
 def split_down(w2: torch.Tensor, intermediate: int, n: int) -> torch.Tensor:
