@@ -194,13 +194,20 @@ def _select_t_tile(t: int, target_tile: int) -> int:
     return tt
 
 
+# Minimum token count for the Pallas fused_sparse_q_split kernel. At small
+# decode buckets (e.g. T=48), Pallas DMA/VMEM startup (~11 us) plus slicing
+# [T, H, 128] -> [T, H, 64] exceeds XLA's fused dot_general + RoPE (~2 us).
+FUSED_SPARSE_Q_MIN_TOKENS = 128
+
+
 def can_use_fused_sparse_q_split(
     t: int, h_total: int, nope: int, rope: int, lkv: int
 ) -> bool:
-    """Whether `(t, h_total, nope, rope, lkv)` satisfies Mosaic tiling rules."""
+    """Whether `(t, h_total, nope, rope, lkv)` satisfies Mosaic tiling rules
+    and meets the prefill token threshold where the Pallas kernel wins."""
     head_in = nope + rope
     return (
-        t > 0
+        t >= FUSED_SPARSE_Q_MIN_TOKENS
         and t % 8 == 0
         and h_total > 0
         and head_in % LANES == 0
