@@ -248,9 +248,11 @@ def test_quantized_all_to_all_combine_matches_reduce_scatter(
         assert rel_l2 < 0.04, f"rank={d} rel_l2={rel_l2}"
 
 
-def test_shared_expert_overlap_c1_and_c1b_parity() -> None:
-    """Verify C1 barrier and C1b residual reassociation match baseline exactly."""
+@pytest.mark.parametrize("scale", [1.0, 2.5])
+def test_shared_expert_overlap_c1_and_c1b_parity(scale: float) -> None:
+    """Verify C1b captures post-scale outputs once (never double-scaling)."""
     from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+        VllmMoERunner,
         run_shared_expert_overlap_decoder_layer,
     )
 
@@ -260,7 +262,6 @@ def test_shared_expert_overlap_c1_and_c1b_parity() -> None:
     residual_in = torch.randn(tokens, hidden, dtype=torch.bfloat16)
     shared_val = torch.randn(tokens, hidden, dtype=torch.bfloat16)
     routed_raw = torch.randn(tokens, hidden, dtype=torch.bfloat16)
-    scale = 2.5
 
     barrier_calls = []
 
@@ -268,25 +269,30 @@ def test_shared_expert_overlap_c1_and_c1b_parity() -> None:
         barrier_calls.append(tuple(x.shape))
         return x.clone()
 
-    runner = SimpleNamespace(
-        shared_experts=object(),
-        moe_config=SimpleNamespace(ep_size=2),
-        routed_output_transform=None,
-        router=object(),
-        routed_scaling_factor=scale,
-        _maybe_apply_routed_scale_to_output=lambda x: x * scale,
-        _tpu_shared_overlap_slot=[None, False],
-        _tpu_shared_barrier_op=fake_barrier,
-    )
+    runner = VllmMoERunner.__new__(VllmMoERunner)
+    torch.nn.Module.__init__(runner)
+    runner._shared_experts = SimpleNamespace()
+    runner.moe_config = SimpleNamespace(ep_size=2)
+    runner.routed_input_transform = None
+    runner.routed_output_transform = None
+    runner.router = object()
+    runner.routed_scaling_factor = scale
+    runner._tpu_shared_overlap_slot = [None, False]
+    runner._tpu_shared_barrier_op = fake_barrier
+
     layer = SimpleNamespace(
         mlp=SimpleNamespace(experts=runner),
         use_sequence_parallel_moe=False,
     )
 
     def orig_forward(_pos, _h, res, _l4=None):
-        if runner._tpu_shared_overlap_slot[1]:
-            runner._tpu_shared_overlap_slot[0] = (shared_val, routed_raw)
-        return routed_raw * scale + shared_val, res
+        # Mirror upstream MoERunner.forward: _maybe_apply_routed_scale_to_output
+        # scales fused_output in-place by routed_scaling_factor before adding.
+        s_out, r_out = runner._maybe_apply_routed_scale_to_output(
+            shared_val.clone(), routed_raw.clone()
+        )
+        assert s_out is not None
+        return r_out + s_out, res
 
     with (
         patch.object(envs, "TPU_MOE_SHARED_EXPERT_OVERLAP", 2),
