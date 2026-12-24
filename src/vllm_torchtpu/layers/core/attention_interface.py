@@ -31,6 +31,7 @@ from jax.sharding import PartitionSpec as P
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched
 import vllm_torchtpu.kernels.mla.sparse.kernel as sparse_mla_kernel
+import vllm_torchtpu.kernels.mla.sparse.union_kernel as sparse_mla_union_kernel
 import vllm_torchtpu.kernels.mla.v2.kernel as mla_v2_kernel
 import vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel as rpa_default
 import vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel_hd64 as rpa_hd64
@@ -1168,6 +1169,20 @@ def sparse_mla_attention_unified(
         **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
     }
     split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    use_union_prefill = (
+        envs.TPU_SPARSE_MLA_UNION_PREFILL
+        and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+        and topk_indices is not None
+        and sparse_mla_union_kernel.supports_union_prefill(
+            ql_nope,
+            q_pe,
+            topk_indices,
+            cache_layout=cache_layout,
+            window_size=window_size,
+            min_tokens=envs.TPU_SPARSE_MLA_UNION_MIN_TOKENS,
+            chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
+        )
+    )
     if (
         window_size is None
         and tune_glm52
@@ -1178,6 +1193,38 @@ def sparse_mla_attention_unified(
     ):
         chunk_kwargs["gather_and_attention_chunk_size"] = 128
         split_q = True
+
+    # Compute (or trace-reuse across shared-indexer layers) the union plan
+    # outside shard_map so all layers sharing the same topk_indices tracer
+    # execute `sc_mla_union_bitset` once per full-indexer anchor.
+    # When the dynamic runtime gate (`max_mean_u > 0`) is enabled:
+    # - pass `min_tokens` so decode steps running inside a large compiled bucket
+    #   (e.g. `compile_sizes=[1024]` with `token_end <= 16`) short-circuit
+    #   `sc_mla_union_bitset` in ~5 us with zero HBM/bitset work;
+    # - disable the TC `lax.sort` cap-overflow fallback so mixed decode+prefill
+    #   chunks with `u_lens > u_cap` route directly to `gcz_128` via `use_union_rt`
+    #   (~1.5 ms instead of ~27.5 ms TC sort).
+    union_plan_arg: Any = None
+    if use_union_prefill:
+        assert topk_indices is not None
+        use_rt_gate = envs.TPU_SPARSE_MLA_UNION_MAX_MEAN_U > 0
+        union_plan_arg = sparse_mla_union_kernel.prepare_union_plan_for_step(
+            topk_indices,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            page_size=kv_cache.shape[1] * 8 // 9,
+            total_num_pages=kv_cache.shape[0],
+            chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
+            fallback_on_overflow=not use_rt_gate,
+            min_tokens=(envs.TPU_SPARSE_MLA_UNION_MIN_TOKENS if use_rt_gate else 0),
+        )
+        in_specs = (
+            *in_specs,
+            sparse_mla_union_kernel.UnionPlan(
+                P(None), P(None), P(None), P(None), P(None)
+            ),
+        )
 
     def _local(
         ql_nope,
@@ -1190,6 +1237,7 @@ def sparse_mla_attention_unified(
         block_tables_,
         query_start_loc_,
         request_distribution_,
+        *extra_args,
     ):
         if not skip_kv_update:
             kv_cache = sparse_mla_write_unified_kv_shard(
@@ -1201,6 +1249,118 @@ def sparse_mla_attention_unified(
                 query_start_loc_,
                 spec=spec,
             )
+        if use_union_prefill:
+            plan_ = extra_args[0]
+            max_mean_u = envs.TPU_SPARSE_MLA_UNION_MAX_MEAN_U
+            # Prevent XLA from hoisting `kv_cache.reshape(-1, 144)` across the
+            # `lax.cond` boundary after `scatter_unified`: keeping the 3D
+            # `[num_pages, page_words, 128]` shape on the conditional tuple
+            # preserves exact 128-minor tiling and eliminates a 10.8 ms/layer
+            # 3.26 GB KV-cache re-tiling copy on Cycle 0.
+            kv_cache_read = (
+                jax.lax.optimization_barrier(kv_cache)
+                if (not skip_kv_update and max_mean_u > 0)
+                else kv_cache
+            )
+
+            def _run_union_branch():
+                res_u = sparse_mla_union_kernel.sparse_mla_union_prefill(
+                    ql_nope,
+                    q_pe,
+                    kv_cache_read,
+                    None,
+                    topk_idx,
+                    block_tables_,
+                    query_start_loc_,
+                    request_distribution_,
+                    union_plan=plan_,
+                    sm_scale=sm_scale or 1.0,
+                    k_scale=dequant_scale,
+                    return_lse=return_lse,
+                    cache_layout=cache_layout,
+                    chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
+                    u_tile=envs.TPU_SPARSE_MLA_UNION_U_TILE,
+                    kv_block=envs.TPU_SPARSE_MLA_UNION_KV_BLOCK,
+                    compute_mode=envs.TPU_SPARSE_MLA_UNION_COMPUTE_MODE,
+                    sparsecore_gather_ring_slots=chunk_kwargs[
+                        "sparsecore_gather_ring_slots"
+                    ],
+                )
+                if return_lse:
+                    out_u, lse_u = res_u
+                    return out_u[..., :lkv_dim], lse_u
+                return cast(jax.Array, res_u)[..., :lkv_dim]
+
+            def _run_fallback_branch():
+                tk_fb = topk_idx
+                owns_fb = None
+                if return_lse:
+                    owns_fb = jnp.any(tk_fb >= 0, axis=-1)
+                    tk_fb = tk_fb.at[:, 0].set(
+                        jnp.where(owns_fb, tk_fb[:, 0], jnp.int32(0))
+                    )
+                if split_q:
+                    q_fb, sk_fb = (
+                        ql_nope,
+                        {
+                            "q_pe": q_pe,
+                            **({"lse_lane_dense": True} if return_lse else {}),
+                        },
+                    )
+                else:
+                    q_fb, sk_fb = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
+                res_fb = sparse_mla_ragged_paged_attention(
+                    q_fb,
+                    kv_cache_read,
+                    None,
+                    tk_fb,
+                    block_tables_,
+                    query_start_loc_,
+                    request_distribution_,
+                    sm_scale=sm_scale or 1.0,
+                    k_scale=dequant_scale,
+                    return_lse=return_lse,
+                    cache_layout=cache_layout,
+                    **chunk_kwargs,
+                    **sk_fb,
+                )
+                if return_lse:
+                    out_fb, lse_fb = res_fb
+                    assert owns_fb is not None
+                    lse_fb = jnp.where(owns_fb[:, None], lse_fb, -jnp.inf)
+                    return out_fb[..., :lkv_dim], lse_fb
+                return cast(jax.Array, res_fb)[..., :lkv_dim]
+
+            if max_mean_u > 0:
+                sg_spans = jnp.maximum(
+                    plan_.sg_ends - plan_.sg_starts, jnp.int32(0)
+                ).astype(jnp.float32)
+                live_sgs = jnp.maximum(
+                    jnp.sum((sg_spans > 0.0).astype(jnp.float32)), jnp.float32(1.0)
+                )
+                mean_live_sg_u = jnp.sum(sg_spans) / live_sgs
+                token_end_ = query_start_loc_[request_distribution_[2]]
+                no_overflow = jnp.max(plan_.u_lens) <= jnp.int32(plan_.u_phys.shape[1])
+                use_union_rt = (
+                    (token_end_ >= jnp.int32(envs.TPU_SPARSE_MLA_UNION_MIN_TOKENS))
+                    & no_overflow
+                    & (mean_live_sg_u <= jnp.float32(max_mean_u))
+                )
+                res_gated = jax.lax.cond(
+                    use_union_rt,
+                    _run_union_branch,
+                    _run_fallback_branch,
+                )
+            else:
+                res_gated = _run_union_branch()
+
+            if return_lse:
+                out_slice, lse = res_gated
+                return (
+                    (out_slice, lse) if skip_kv_update else (out_slice, lse, kv_cache)
+                )
+            out_slice = cast(jax.Array, res_gated)
+            return (out_slice,) if skip_kv_update else (out_slice, kv_cache)
         if window_size is not None:
             topk_idx = kv_cache_utils.build_causal_window_indices(
                 ql_nope.shape[0], seq_lens_, query_start_loc_, window_size
@@ -1242,11 +1402,7 @@ def sparse_mla_attention_unified(
         out_slice = res[..., :lkv_dim]
         return (out_slice,) if skip_kv_update else (out_slice, kv_cache)
 
-    results = jax.jit(
-        shard_map.shard_map(
-            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
-        )
-    )(
+    call_args: tuple[Any, ...] = (
         ql_nope,
         q_pe,
         kv_c_arg,
@@ -1258,6 +1414,13 @@ def sparse_mla_attention_unified(
         query_start_loc,
         request_distribution,
     )
+    if use_union_prefill:
+        call_args = (*call_args, union_plan_arg)
+    results = jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(*call_args)
     if skip_kv_update and return_lse:
         output, lse = results
         return output, lse
@@ -1961,6 +2124,21 @@ def sparse_mla_attention(
         **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
     }
     split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    use_union_prefill = (
+        envs.TPU_SPARSE_MLA_UNION_PREFILL
+        and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+        and not allow_masked_dense
+        and topk_indices is not None
+        and sparse_mla_union_kernel.supports_union_prefill(
+            ql_nope,
+            q_pe,
+            topk_indices,
+            cache_layout=cache_layout,
+            window_size=window_size,
+            min_tokens=envs.TPU_SPARSE_MLA_UNION_MIN_TOKENS,
+            chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
+        )
+    )
     # The non-DCP path handles the full 1024-token prefill chunk. Keep
     # explicit chunk overrides, small requests and non-ring layouts intact.
     if (
@@ -1975,6 +2153,25 @@ def sparse_mla_attention(
         chunk_kwargs["gather_and_attention_chunk_size"] = 128
         split_q = True
 
+    union_plan_arg_split: Any = None
+    if use_union_prefill:
+        assert topk_indices is not None
+        union_plan_arg_split = sparse_mla_union_kernel.prepare_union_plan_for_step(
+            topk_indices,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            page_size=kv_cache_nope.shape[1],
+            total_num_pages=kv_cache_nope.shape[0],
+            chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
+        )
+        in_specs = (
+            *in_specs,
+            sparse_mla_union_kernel.UnionPlan(
+                P(None), P(None), P(None), P(None), P(None)
+            ),
+        )
+
     def _sparse_mla_ragged_paged_attention(
         ql_nope,
         q_pe,
@@ -1987,6 +2184,7 @@ def sparse_mla_attention(
         block_tables_,
         query_start_loc_,
         request_distribution_,
+        *extra_args,
     ):
         if not skip_kv_update:
             kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
@@ -1999,6 +2197,112 @@ def sparse_mla_attention(
                 query_start_loc_,
                 nope_spec=nope_spec,
                 rope_spec=rope_spec,
+            )
+        if use_union_prefill:
+            plan_ = extra_args[0]
+            lkv_dim_u = ql_nope.shape[-1]
+
+            def _run_union_split():
+                res_u = sparse_mla_union_kernel.sparse_mla_union_prefill(
+                    ql_nope,
+                    q_pe,
+                    kv_cache_nope,
+                    kv_cache_rope,
+                    topk_idx,
+                    block_tables_,
+                    query_start_loc_,
+                    request_distribution_,
+                    union_plan=plan_,
+                    sm_scale=sm_scale or 1.0,
+                    k_scale=dequant_scale,
+                    return_lse=return_lse,
+                    cache_layout=cache_layout,
+                    chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
+                    u_tile=envs.TPU_SPARSE_MLA_UNION_U_TILE,
+                    kv_block=envs.TPU_SPARSE_MLA_UNION_KV_BLOCK,
+                    compute_mode=envs.TPU_SPARSE_MLA_UNION_COMPUTE_MODE,
+                    sparsecore_gather_ring_slots=chunk_kwargs[
+                        "sparsecore_gather_ring_slots"
+                    ],
+                )
+                if return_lse:
+                    out_u, lse_u = res_u
+                    return out_u[..., :lkv_dim_u], lse_u
+                return cast(jax.Array, res_u)[..., :lkv_dim_u]
+
+            def _run_fallback_split():
+                tk_fb = topk_idx
+                owns_fb = None
+                if return_lse:
+                    owns_fb = jnp.any(tk_fb >= 0, axis=-1)
+                    tk_fb = tk_fb.at[:, 0].set(
+                        jnp.where(owns_fb, tk_fb[:, 0], jnp.int32(0))
+                    )
+                if split_q:
+                    q_fb, sk_fb = (
+                        ql_nope,
+                        {
+                            "q_pe": q_pe,
+                            **({"lse_lane_dense": True} if return_lse else {}),
+                        },
+                    )
+                else:
+                    q_fb, sk_fb = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
+                res_fb = sparse_mla_ragged_paged_attention(
+                    q_fb,
+                    kv_cache_nope,
+                    kv_cache_rope,
+                    tk_fb,
+                    block_tables_,
+                    query_start_loc_,
+                    request_distribution_,
+                    sm_scale=sm_scale or 1.0,
+                    k_scale=dequant_scale,
+                    return_lse=return_lse,
+                    cache_layout=cache_layout,
+                    **chunk_kwargs,
+                    **sk_fb,
+                )
+                if return_lse:
+                    out_fb, lse_fb = res_fb
+                    assert owns_fb is not None
+                    lse_fb = jnp.where(owns_fb[:, None], lse_fb, -jnp.inf)
+                    return out_fb[..., :lkv_dim_u], lse_fb
+                return cast(jax.Array, res_fb)[..., :lkv_dim_u]
+
+            max_mean_u = envs.TPU_SPARSE_MLA_UNION_MAX_MEAN_U
+            if max_mean_u > 0:
+                sg_spans = jnp.maximum(
+                    plan_.sg_ends - plan_.sg_starts, jnp.int32(0)
+                ).astype(jnp.float32)
+                live_sgs = jnp.maximum(
+                    jnp.sum((sg_spans > 0.0).astype(jnp.float32)), jnp.float32(1.0)
+                )
+                mean_live_sg_u = jnp.sum(sg_spans) / live_sgs
+                token_end_ = query_start_loc_[request_distribution_[2]]
+                use_union_rt = (
+                    token_end_ >= jnp.int32(envs.TPU_SPARSE_MLA_UNION_MIN_TOKENS)
+                ) & (mean_live_sg_u <= jnp.float32(max_mean_u))
+                res_gated = jax.lax.cond(
+                    use_union_rt,
+                    _run_union_split,
+                    _run_fallback_split,
+                )
+            else:
+                res_gated = _run_union_split()
+
+            if return_lse:
+                out_slice, lse = res_gated
+                return (
+                    (out_slice, lse)
+                    if skip_kv_update
+                    else (out_slice, lse, kv_cache_nope, kv_cache_rope)
+                )
+            out_slice = cast(jax.Array, res_gated)
+            return (
+                (out_slice,)
+                if skip_kv_update
+                else (out_slice, kv_cache_nope, kv_cache_rope)
             )
         if window_size is not None:
             topk_idx = kv_cache_utils.build_causal_window_indices(
@@ -2081,15 +2385,7 @@ def sparse_mla_attention(
             else (out_slice, kv_cache_nope, kv_cache_rope)
         )
 
-    results = jax.jit(
-        shard_map.shard_map(
-            _sparse_mla_ragged_paged_attention,
-            mesh=mesh,
-            in_specs=in_specs,
-            out_specs=out_specs,
-            check_rep=False,
-        )
-    )(
+    split_call_args: tuple[Any, ...] = (
         ql_nope,
         q_pe,
         kv_c_arg,
@@ -2102,6 +2398,17 @@ def sparse_mla_attention(
         query_start_loc,
         request_distribution,
     )
+    if use_union_prefill:
+        split_call_args = (*split_call_args, union_plan_arg_split)
+    results = jax.jit(
+        shard_map.shard_map(
+            _sparse_mla_ragged_paged_attention,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            check_rep=False,
+        )
+    )(*split_call_args)
     if skip_kv_update and return_lse:
         output, lse = results
         return output, lse
