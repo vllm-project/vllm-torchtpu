@@ -148,8 +148,11 @@ def _sequential_mamba2_reference(
     expected_conv = np.array(
         conv_state.astype(jnp.float32), dtype=np.float32, copy=True
     )
-    expected_rec = np.array(
-        recurrent_state.astype(jnp.float32), dtype=np.float32, copy=True
+    # The cache stores each slot's state transposed, (N, H * P).
+    expected_rec = (
+        np.array(recurrent_state.astype(jnp.float32), dtype=np.float32, copy=True)
+        .reshape(num_slots, d_state, num_heads, head_dim)
+        .transpose(0, 2, 3, 1)
     )
 
     w_np = np.asarray(j_conv_weight.astype(jnp.float32), dtype=np.float32)
@@ -244,6 +247,9 @@ def _sequential_mamba2_reference(
             expected_conv[slot] = c_win
             expected_rec[slot] = np.asarray(h, dtype=np.float32)
 
+    expected_rec = expected_rec.transpose(0, 3, 1, 2).reshape(
+        num_slots, d_state, num_heads * head_dim
+    )
     return expected_y, expected_conv, expected_rec
 
 
@@ -682,7 +688,7 @@ class TestVllmMambaMixer2:
             (max_seqs, kernel_size - 1, tped_conv_size), dtype=jnp.float32
         )
         recurrent_state = jnp.zeros(
-            (max_seqs, num_heads, head_dim, d_state), dtype=jnp.float32
+            (max_seqs, d_state, num_heads * head_dim), dtype=jnp.float32
         )
         j_conv_weight = jnp.ones((tped_conv_size, 1, kernel_size), dtype=jnp.float32)
         j_conv_bias = jnp.zeros((tped_conv_size,), dtype=jnp.float32)
@@ -760,7 +766,7 @@ class TestVllmMambaMixer2:
             (max_seqs, kernel_size - 1, tped_conv_size), dtype=jnp.float32
         )
         recurrent_state = jnp.zeros(
-            (max_seqs, num_heads, head_dim, d_state), dtype=jnp.float32
+            (max_seqs, d_state, num_heads * head_dim), dtype=jnp.float32
         )
         j_conv_weight = _identity_conv_weight(tped_conv_size, kernel_size)
         j_A = -jnp.ones((num_heads,), dtype=jnp.float32)
@@ -873,7 +879,7 @@ class TestVllmMambaMixer2:
         )
         conv_orig = np.array(conv_state, copy=True)
         recurrent_state = jax.random.normal(
-            k3, (num_slots, num_heads, head_dim, d_state), dtype=jnp.float32
+            k3, (num_slots, d_state, num_heads * head_dim), dtype=jnp.float32
         )
         recurrent_orig = np.array(recurrent_state, copy=True)
         j_conv_weight = jax.random.normal(
@@ -1058,7 +1064,7 @@ class TestVllmMambaMixer2:
         )
         conv_orig = np.array(conv_state, copy=True)
         recurrent_state = jax.random.normal(
-            k3, (num_slots, num_heads, head_dim, d_state), dtype=jnp.float32
+            k3, (num_slots, d_state, num_heads * head_dim), dtype=jnp.float32
         )
         recurrent_orig = np.array(recurrent_state, copy=True)
 
@@ -1167,7 +1173,7 @@ class TestVllmMambaMixer2:
             (max_seqs, kernel_size - 1, tped_conv_size), dtype=jnp.float32
         )
         recurrent_state = jnp.zeros(
-            (max_seqs, num_heads, head_dim, d_state), dtype=jnp.float32
+            (max_seqs, d_state, num_heads * head_dim), dtype=jnp.float32
         )
         j_conv_weight_3d = jnp.ones(
             (tped_conv_size, 1, kernel_size), dtype=jnp.bfloat16

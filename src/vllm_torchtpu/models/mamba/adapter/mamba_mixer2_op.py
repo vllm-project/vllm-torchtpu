@@ -33,7 +33,10 @@ from vllm_torchtpu.models.mamba.adapter.mamba_op_utils import (
     unpack_mamba_kv_cache,
     use_fused_jax_rms_norm,
 )
-from vllm_torchtpu.models.mamba.ops.mamba_mixer2 import run_jax_mamba_mixer
+from vllm_torchtpu.models.mamba.ops.mamba_mixer2 import (
+    mamba2_recurrent_state_shape,
+    run_jax_mamba_mixer,
+)
 from vllm_torchtpu.models.mamba.ops.mamba_utils import TPU_SSD_BLOCK_LEN
 from vllm_torchtpu.utils import fresh_buffer
 
@@ -68,6 +71,10 @@ class VllmMambaMixer2(MambaMixer2):
                 conv_state_dtype,
             )
         return torch.float32, ssm_state_dtype
+
+    def get_state_shape(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        conv_shape, (heads, head_dim, d_state) = super().get_state_shape()
+        return conv_shape, mamba2_recurrent_state_shape(heads, head_dim, d_state)
 
     def process_weights_after_loading(self) -> None:
         conv_weight = cast(torch.nn.Parameter, self.conv1d.weight)

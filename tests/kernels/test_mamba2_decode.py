@@ -90,13 +90,24 @@ def _inputs(num_rows, n, n_groups, num_slots=NUM_SLOTS):
     return proj, conv, ssm, w, b, heads, reads, slots
 
 
+def _to_kernel_state(ssm):
+    """(S, H, P, N) -> the kernel's transposed (S, N, H * P)."""
+    return np.ascontiguousarray(ssm.transpose(0, 3, 1, 2)).reshape(
+        ssm.shape[0], D_STATE, N_HEADS * HEAD_DIM
+    )
+
+
+def _from_kernel_state(ssm):
+    return ssm.reshape(ssm.shape[0], D_STATE, N_HEADS, HEAD_DIM).transpose(0, 2, 3, 1)
+
+
 def _step(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups, state_resident):
     hp = N_HEADS * HEAD_DIM
     conv_dim = conv.shape[-1]
     y, new_conv, new_ssm = mamba2_decode_step(
         jnp.asarray(proj, jnp.bfloat16),
         jnp.swapaxes(jnp.asarray(conv), 0, 1),
-        jnp.asarray(ssm),
+        jnp.asarray(_to_kernel_state(ssm)),
         w,
         b,
         jnp.asarray(heads),
@@ -107,7 +118,11 @@ def _step(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups, state_resi
         state_resident=state_resident,
         interpret=True,
     )
-    return np.asarray(y), np.swapaxes(np.asarray(new_conv), 0, 1), np.asarray(new_ssm)
+    return (
+        np.asarray(y),
+        np.swapaxes(np.asarray(new_conv), 0, 1),
+        _from_kernel_state(np.asarray(new_ssm)),
+    )
 
 
 @pytest.mark.parametrize("state_resident", [False, True])
@@ -181,3 +196,36 @@ def test_diverged_row_stays_in_its_slot(state_resident):
     others = [s for s in slots[1:n] if s >= 0]
     np.testing.assert_allclose(new_ssm[others], ref_ssm[others], rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(y[1:], ref_y[1:], rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.parametrize("state_resident", [False, True])
+def test_non_finite_b_stays_in_its_slot(state_resident):
+    """A live row whose B overflows corrupts its own state only, though B and C
+    of a block's rows are broadcast together."""
+    num_rows = n = 16
+    proj, conv, ssm, w, b, heads, reads, slots = _inputs(num_rows, n, 1)
+    hp = N_HEADS * HEAD_DIM
+    proj[3, 2 * hp : 2 * hp + D_STATE] = 3e38  # B of row 3: the conv overflows
+    y, _, new_ssm = _step(
+        proj,
+        conv,
+        ssm,
+        w,
+        b,
+        heads,
+        n,
+        reads,
+        slots,
+        n_groups=1,
+        state_resident=state_resident,
+    )
+    proj = jnp.asarray(proj, jnp.bfloat16)
+    with np.errstate(over="ignore", invalid="ignore"):
+        ref_y, _, ref_ssm = _reference(
+            proj, conv, ssm, w, b, heads, n, reads, slots, n_groups=1
+        )
+    assert not np.isfinite(new_ssm[slots[3]]).all()
+    rows = [k for k in range(n) if k != 3]
+    others = [slots[k] for k in rows if slots[k] >= 0]
+    np.testing.assert_allclose(new_ssm[others], ref_ssm[others], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(y[rows], ref_y[rows], rtol=1e-5, atol=1e-4)

@@ -35,8 +35,9 @@ activations, 0/1 masks) with a float32 one split into bfloat16 parts: three
 parts, exact products, for everything that reaches the carried state; two parts
 (16 mantissa bits) for terms that only reach the bf16 output ``y``. Where the
 parts fit, they are stacked along the contraction so one MXU pass sums them.
-The state is carried transposed, ``(N, H * P)`` per group, so the per-chunk
-contractions need no transposes.
+The state is carried transposed, ``(N, H * P)`` per group, as the state cache
+stores it, so neither the per-chunk contractions nor the state copies need
+transposes.
 """
 
 from __future__ import annotations
@@ -143,10 +144,10 @@ def _ragged_ssd_kernel(
     a_row_ref,  # VMEM f32[1, 3H]: A, 3 times
     d_ref,  # VMEM f32[1, H * P]: D, repeated over P
     expand_ref,  # VMEM bf16[3H, H * P]: 1 where lane // P == row % H
-    cache_ref,  # HBM f32[num_slots, H * P, N]
+    cache_ref,  # HBM f32[num_slots, N, H * P]
     # Outputs.
     y_ref,  # VMEM [block_rows, H * P]
-    final_ref,  # HBM f32[k_cap, H * P, N]
+    final_ref,  # HBM f32[k_cap, N, H * P]
     # Scratch, per chunk of the step where indexed by chunk.
     carry_ref,  # VMEM f32[G, N, H * P / G]: the state, transposed per group
     acc_ref,  # VMEM f32[chunks, chunk, H * P]: y before the D skip
@@ -155,9 +156,9 @@ def _ragged_ssd_kernel(
     cs_ref,  # VMEM f32[chunks, chunk, 3H]: segment-local cumsum of dt * A, 3 times
     to_end_ref,  # VMEM f32[chunks, chunk, 3H]: its sum over the segment's later rows
     bt_ref,  # VMEM bf16[chunks, G, N, chunk]: B transposed
-    in_buf,  # VMEM f32[_IN_RING, H * P, N]
+    in_buf,  # VMEM f32[_IN_RING, N, H * P]
     in_sem,  # DMA[_IN_RING]
-    out_buf,  # VMEM f32[_OUT_RING, H * P, N]
+    out_buf,  # VMEM f32[_OUT_RING, N, H * P]
     out_sem,  # DMA[_OUT_RING]
     count_ref,  # SMEM i32[1]: final states issued
     *,
@@ -355,9 +356,9 @@ def _ragged_ssd_kernel(
                 @pl.when(first & (rank >= 0))
                 def _():
                     in_copy(rank).wait()
-                    s0 = in_buf[rank % _IN_RING]  # [H * P, N]
+                    s0 = in_buf[rank % _IN_RING]  # [N, H * P]
                     for g in range(n_groups):
-                        carry_ref[g] = s0[g * gp : (g + 1) * gp].T
+                        carry_ref[g] = s0[:, g * gp : (g + 1) * gp]
                     start_read(rank + _IN_RING)
 
                 @pl.when(first & (rank < 0))
@@ -382,7 +383,7 @@ def _ragged_ssd_kernel(
                             out_copy(o, 0).wait()
 
                         for g in range(n_groups):
-                            out_buf[o, g * gp : (g + 1) * gp] = s_new[g].T
+                            out_buf[o, :, g * gp : (g + 1) * gp] = s_new[g]
                         out_copy(o, out_row).start()
                         count_ref[0] = n + 1
 
@@ -595,7 +596,8 @@ def ragged_ssd_pallas(
       dt: ``(T, H)`` float32 discretization step (after softplus).
       A: ``(H,)`` float32 (negative) state decay rate.
       D: ``(H,)`` skip weight.
-      state_cache: ``(num_slots, H, P, N)`` float32 state cache (read only).
+      state_cache: ``(num_slots, N, H * P)`` float32 state cache, transposed
+        (read only).
       query_start_loc: ``(S + 1,)`` row offsets, clipped to the valid
         sequences (``clip_query_start_loc``); rows past the last valid
         sequence belong to none.
@@ -611,7 +613,7 @@ def ragged_ssd_pallas(
 
     Returns:
       ``(y, final_states)``: ``y`` ``(T, H * P)`` in ``xbc.dtype`` and
-      ``final_states`` ``(num_out_states, H, P, N)`` float32 (rows past the
+      ``final_states`` ``(num_out_states, N, H * P)`` float32 (rows past the
       non-empty sequences are unwritten).
     """
     num_tokens = xbc.shape[0]
@@ -628,7 +630,7 @@ def ragged_ssd_pallas(
             f"d_state {d_state}, chunk_size {chunk_size}, {xbc.dtype} activations, "
             f"{state_cache.dtype} states."
         )
-    if state_cache.shape[1:] != (n_heads, head_dim, d_state):
+    if state_cache.shape[1:] != (d_state, hp):
         raise ValueError(f"Unexpected state_cache shape {state_cache.shape}.")
     if block_rows % chunk_size:
         raise ValueError(
@@ -688,7 +690,7 @@ def ragged_ssd_pallas(
         num_seqs=num_seqs,
         chunk=chunk_size,
     )
-    state_shape = (hp, d_state)
+    state_shape = (d_state, hp)
     y, final = pl.pallas_call(
         kernel,
         out_shape=(
@@ -748,6 +750,6 @@ def ragged_ssd_pallas(
         jnp.tile(A.astype(jnp.float32), 3).reshape(1, 3 * n_heads),
         jnp.repeat(D.astype(jnp.float32), head_dim)[None, :],
         expand,
-        state_cache.reshape(num_slots, *state_shape),
+        state_cache,
     )
-    return y[:num_tokens], final.reshape(num_out_states, n_heads, head_dim, d_state)
+    return y[:num_tokens], final

@@ -63,7 +63,7 @@ def test_ragged_prefill_matches_chunked_path(monkeypatch):
             jnp.bfloat16,
         ),
         jnp.asarray(rng.standard_normal((num_slots, K - 1, CONV)), jnp.float32),
-        jnp.asarray(rng.standard_normal((num_slots, H, P, N)) * 0.3, jnp.float32),
+        jnp.asarray(rng.standard_normal((num_slots, N, H * P)) * 0.3, jnp.float32),
         jnp.asarray(rng.standard_normal((CONV, 1, K)) * 0.5, jnp.bfloat16),
         jnp.asarray(rng.standard_normal((CONV,)) * 0.1, jnp.bfloat16),
         -jnp.exp(jnp.asarray(rng.uniform(-1.0, 2.0, H), jnp.float32)),

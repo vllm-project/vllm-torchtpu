@@ -53,18 +53,18 @@ def _use_decode_kernel(
     num_rows: int,
     conv_state: jax.Array,
     recurrent_state: jax.Array,
+    n_groups: int,
     interpret: bool,
 ) -> bool:
     """Whether pure-decode steps run ``mamba2_decode_step`` (static shapes)."""
-    _, n_heads, head_dim, d_state = recurrent_state.shape
+    _, d_state, hp = recurrent_state.shape
     if not (
         projected_states.shape[0] > 0
         and conv_state.ndim == 3
         and conv_state.dtype == jnp.float32
         and recurrent_state.dtype == jnp.float32
         and d_state % 128 == 0
-        and (n_heads * head_dim) % 128 == 0
-        and head_dim % 8 == 0
+        and (hp // n_groups) % 128 == 0
     ):
         return False
     if interpret:  # CPU tests: no TPU VMEM to fit
@@ -76,6 +76,7 @@ def _use_decode_kernel(
             projected_states.dtype,
             _tap_major(conv_state).shape,
             recurrent_state.shape,
+            n_groups=n_groups,
         ),
         pltpu.get_tpu_info().vmem_capacity_bytes,
     )
@@ -88,6 +89,7 @@ def _decode_state_resident(
     max_reqs: int,
     conv_state: jax.Array,
     recurrent_state: jax.Array,
+    n_groups: int,
     interpret: bool,
 ) -> bool:
     """Whether ``mamba2_decode_step`` takes both caches whole in VMEM and
@@ -115,10 +117,34 @@ def _decode_state_resident(
             projected_states.dtype,
             _tap_major(conv_state).shape,
             recurrent_state.shape,
+            n_groups=n_groups,
             state_resident=True,
         ),
         pltpu.get_tpu_info().vmem_capacity_bytes,
     )
+
+
+def mamba2_recurrent_state_shape(
+    num_heads: int, head_dim: int, d_state: int
+) -> tuple[int, int]:
+    """Per-slot shape of the SSM state cache: ``(N, H * P)``, the state
+    transposed, so the decode and prefill kernels update it with no transposes.
+    """
+    return d_state, num_heads * head_dim
+
+
+def _states_to_hpn(states: jax.Array, num_heads: int) -> jax.Array:
+    """``(k, N, H * P)`` states as ``(k, H, P, N)``."""
+    k, d_state, hp = states.shape
+    return jnp.transpose(
+        states.reshape(k, d_state, num_heads, hp // num_heads), (0, 2, 3, 1)
+    )
+
+
+def _states_from_hpn(states: jax.Array) -> jax.Array:
+    """``(k, H, P, N)`` states as ``(k, N, H * P)``."""
+    k, n_heads, head_dim, d_state = states.shape
+    return jnp.transpose(states, (0, 3, 1, 2)).reshape(k, d_state, n_heads * head_dim)
 
 
 def _tap_major(conv_state: jax.Array) -> jax.Array:
@@ -189,7 +215,17 @@ def run_jax_mamba_mixer_local(
     has_silu_activation: bool = True,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Run local per-rank Mamba-2 mixer over a ragged batch."""
+    """Run local per-rank Mamba-2 mixer over a ragged batch.
+
+    ``recurrent_state`` is ``(S, N, H * P)``, each slot's state transposed
+    (``mamba2_recurrent_state_shape``).
+    """
+    expected_state = mamba2_recurrent_state_shape(num_heads, head_dim, d_state)
+    if recurrent_state.shape[1:] != expected_state:
+        raise ValueError(
+            f"Expected a (slots, {expected_state[0]}, {expected_state[1]}) "
+            f"recurrent state, got {recurrent_state.shape}."
+        )
     num_tokens = j_projected_states.shape[0]
     max_reqs = seq_lens.shape[0]
     num_slots = recurrent_state.shape[0]
@@ -257,7 +293,7 @@ def run_jax_mamba_mixer_local(
         X, B_grouped, C_grouped = _split(out_conv)
         if num_tokens == 0:
             return (
-                jnp.zeros((k_cap, num_heads, head_dim, d_state), dtype=jnp.float32),
+                jnp.zeros((k_cap, *expected_state), dtype=jnp.float32),
                 jnp.zeros(
                     (num_tokens, num_heads * head_dim),
                     dtype=j_projected_states.dtype,
@@ -269,11 +305,14 @@ def run_jax_mamba_mixer_local(
             0,
             jnp.maximum(num_tokens - 1, 0),
         )
-        init_h = gather_active_mamba_states(
-            recurrent_state,
-            compact_safe_slots,
-            compact_need_init,
-            num_active=meta.num_nonempty_seqs,
+        init_h = _states_to_hpn(
+            gather_active_mamba_states(
+                recurrent_state,
+                compact_safe_slots,
+                compact_need_init,
+                num_active=meta.num_nonempty_seqs,
+            ),
+            num_heads,
         )
 
         x_f32 = X[tok_pos].astype(jnp.float32)
@@ -309,7 +348,7 @@ def run_jax_mamba_mixer_local(
             .at[dst_tok]
             .set(y_k, mode="drop")
         )
-        return new_h, y_final
+        return _states_from_hpn(new_h), y_final
 
     ragged_ssd_shapes = dict(
         num_heads=num_heads,
@@ -368,11 +407,14 @@ def run_jax_mamba_mixer_local(
 
         active_chunk_compact = meta.compact_valid & active_chunk_seq[compact_ids]
         should_read_init = compact_need_init & active_chunk_compact
-        init_states_compact = gather_active_mamba_states(
-            recurrent_state,
-            compact_safe_slots,
-            should_read_init,
-            num_active=meta.num_nonempty_seqs,
+        init_states_compact = _states_to_hpn(
+            gather_active_mamba_states(
+                recurrent_state,
+                compact_safe_slots,
+                should_read_init,
+                num_active=meta.num_nonempty_seqs,
+            ),
+            num_heads,
         )
         init_h_per_seq = pack_active_chunk_initial_states(
             init_states_compact,
@@ -401,7 +443,7 @@ def run_jax_mamba_mixer_local(
             + X.reshape(num_tokens, num_heads * head_dim).astype(jnp.float32)
             * jnp.repeat(j_D.astype(jnp.float32), head_dim)[None, :]
         ).astype(j_projected_states.dtype)
-        return new_recurrent_states, y_final
+        return _states_from_hpn(new_recurrent_states), y_final
 
     _prefill_ssm = (
         _ragged_prefill_ssm
@@ -460,6 +502,7 @@ def run_jax_mamba_mixer_local(
                 max_reqs=max_reqs,
                 conv_state=conv_state,
                 recurrent_state=recurrent_state,
+                n_groups=n_groups,
                 interpret=interpret,
             ),
             interpret=interpret,
@@ -476,6 +519,7 @@ def run_jax_mamba_mixer_local(
         num_rows=k_cap,
         conv_state=conv_state,
         recurrent_state=recurrent_state,
+        n_groups=n_groups,
         interpret=interpret,
     ):
         new_conv_state, updated_recurrent_state, Y_final = jax.lax.cond(

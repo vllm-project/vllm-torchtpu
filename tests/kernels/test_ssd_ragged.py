@@ -30,6 +30,17 @@ from vllm_torchtpu.kernels.ssd_scan import (
 )
 
 
+def _transposed(states):
+    """(k, H, P, N) states as (k, N, H * P)."""
+    k, h, p, n = states.shape
+    return np.ascontiguousarray(states.transpose(0, 3, 1, 2)).reshape(k, n, h * p)
+
+
+def _untransposed(states, n_heads):
+    k, n, hp = states.shape
+    return states.reshape(k, n, n_heads, hp // n_heads).transpose(0, 2, 3, 1)
+
+
 def _reference(x, B, C, dt, A, D, cache, qsl, num_valid, slots, read_init):
     """Sequential float64 recurrence per sequence; returns (y, final states)."""
     T, H, P = x.shape
@@ -134,7 +145,8 @@ def test_ragged_ssd_matches_sequential_reference(
         jnp.asarray(c["dt"]),
         jnp.asarray(c["A"]),
         jnp.asarray(c["D"]),
-        jnp.asarray(c["cache"]),
+        # The kernel's cache is transposed per slot: (S, N, H * P).
+        jnp.asarray(_transposed(c["cache"])),
         jnp.asarray(c["qsl"]),
         jnp.asarray(c["num_valid"], jnp.int32),
         jnp.asarray(c["slots"]),
@@ -169,7 +181,7 @@ def test_ragged_ssd_matches_sequential_reference(
     assert y.shape == (num_tokens, hp) and y.dtype == jnp.bfloat16
     # y is rounded to bf16 twice (scan output, then after the D skip).
     np.testing.assert_allclose(got_y, ref_y, atol=1e-2 * np.abs(ref_y).max(), rtol=1e-2)
-    got_finals = np.asarray(finals)
+    got_finals = _untransposed(np.asarray(finals), H)
     assert len(ref_finals) <= max_seqs
     for k, ref in enumerate(ref_finals):
         np.testing.assert_allclose(

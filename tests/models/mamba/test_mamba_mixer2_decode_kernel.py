@@ -45,7 +45,7 @@ def _decode_batch(num_tokens, n, n_groups, *, with_bias, seed):
             rng.standard_normal((NUM_SLOTS, KERNEL - 1, conv_dim)), jnp.float32
         ),
         jnp.asarray(
-            rng.standard_normal((NUM_SLOTS, N_HEADS, HEAD_DIM, D_STATE)), jnp.float32
+            rng.standard_normal((NUM_SLOTS, D_STATE, N_HEADS * HEAD_DIM)), jnp.float32
         ),
         jnp.asarray(rng.standard_normal((conv_dim, 1, KERNEL)) * 0.5, bf16),
         jnp.asarray(rng.standard_normal(conv_dim) * 0.1, bf16) if with_bias else None,
@@ -134,7 +134,10 @@ def test_decode_state_resident_selection(
         num_rows=num_rows,
         max_reqs=max_reqs,
         conv_state=jnp.zeros((num_slots, KERNEL - 1, conv_dim), jnp.float32),
-        recurrent_state=jnp.zeros((num_slots, N_HEADS, HEAD_DIM, D_STATE), jnp.float32),
+        recurrent_state=jnp.zeros(
+            (num_slots, D_STATE, N_HEADS * HEAD_DIM), jnp.float32
+        ),
+        n_groups=1,
         interpret=False,
     )
     assert chosen == expected
