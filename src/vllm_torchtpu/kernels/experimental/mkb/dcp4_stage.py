@@ -106,14 +106,17 @@ def eligible(
 
 
 def _merge_body(num_tokens: int):
-    """The candidate merge kernel `msa_dcp.merge_head_candidates` runs on
-    `num_tokens` rows, its row block and the rows padded to whole blocks
-    (zeros, as there)."""
-    block_t = min(msa_dcp._MERGE_BLOCK_TOKENS, -(-num_tokens // 8) * 8)
-    padded = -(-num_tokens // block_t) * block_t
-    if block_t % msa_dcp._TRANSPOSED_ROWS == 0:
-        return msa_dcp._merge_kernel_t, block_t, padded
-    return msa_dcp._merge_kernel, block_t, padded
+    """The candidate merge body for `num_tokens` rows, its row block and the
+    rows padded to whole blocks (zeros; their picks are never read). Always
+    the transposed body on whole 128-row tiles: the lane-reduction body
+    (`msa_dcp._merge_kernel`, which `merge_head_candidates` takes below 128
+    rows and at 192) compiles to ~7.4k-9.2k bundles at 16-192 rows against
+    1.3k / 1.9k for the transposed one at 128 / 256 rows (tpu7x), and both
+    pick the same blocks."""
+    rows = -(-num_tokens // msa_dcp._TRANSPOSED_ROWS) * msa_dcp._TRANSPOSED_ROWS
+    block_t = min(msa_dcp._MERGE_BLOCK_TOKENS, rows)
+    padded = -(-rows // block_t) * block_t
+    return msa_dcp._merge_kernel_t, block_t, padded
 
 
 def _block(ref, block_shape, index):
