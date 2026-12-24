@@ -43,8 +43,6 @@ dependencies = [
     # installed torch at import time. Published to PyPI as nightly .dev
     # pre-releases, so it needs no registry source below. Currently published
     # for x86_64 only.
-    # TODO(google/tpu-sync#1649): Verify this wheel against the pinned
-    # torch_tpu's XLA revision once the disagg suites pass on this pin.
     "tpu-sync-torch==0.1.2.dev20261215081910; platform_machine == 'x86_64'",
     # Imported directly by src/vllm_torchtpu/models/vllm/qwen3_vl_patch.py and
     # qwen4_exp/, so declared here rather than leaned on as a vLLM transitive.
@@ -235,6 +233,7 @@ ignore = [
 # command-line tools print to the terminal on purpose.
 "!src/**" = ["T20"]
 "src/vllm_torchtpu/tools/merge_xplane.py" = ["T20"]
+"src/vllm_torchtpu/tools/build_expert_placement.py" = ["T20"]
 
 [tool.ruff.format]
 docstring-code-format = true

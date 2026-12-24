@@ -212,6 +212,176 @@ def launch_torchrun_workers(
     return subprocess.CompletedProcess(process.args, process.returncode, output, "")
 
 
+def _proc_stat(pid: int) -> tuple[str, int, str] | None:
+    """Returns `(state, pgrp, starttime)` from `/proc/<pid>/stat`, or None."""
+    from pathlib import Path
+
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    # Field 2 (comm) is wrapped in parentheses and may contain spaces or ')'.
+    _, sep, rest = raw.rpartition(")")
+    if not sep:
+        return None
+    fields = rest.split()
+    if len(fields) <= 19:
+        return None
+    try:
+        return fields[0], int(fields[2]), fields[19]
+    except ValueError:
+        return None
+
+
+def _descendant_processes(root_pid: int) -> dict[int, str]:
+    """Maps every descendant PID of `root_pid` to its `/proc/<pid>/stat` starttime."""
+    from collections import deque
+    from pathlib import Path
+
+    descendants: dict[int, str] = {}
+    queue: deque[int] = deque([root_pid])
+    seen: set[int] = {root_pid}
+    while queue:
+        pid = queue.popleft()
+        task_dir = Path(f"/proc/{pid}/task")
+        try:
+            child_files = list(task_dir.glob("*/children"))
+        except OSError:
+            continue
+        for child_file in child_files:
+            try:
+                text = child_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for token in text.split():
+                try:
+                    child_pid = int(token)
+                except ValueError:
+                    continue
+                if child_pid in seen:
+                    continue
+                seen.add(child_pid)
+                stat = _proc_stat(child_pid)
+                if stat is not None:
+                    descendants[child_pid] = stat[2]
+                    queue.append(child_pid)
+    return descendants
+
+
+def _process_group_alive(pgid: int) -> bool:
+    """Whether any non-zombie process still belongs to process group `pgid`."""
+    import os
+    from pathlib import Path
+
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return True
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        stat = _proc_stat(int(entry.name))
+        if stat is not None and stat[1] == pgid and stat[0] != "Z":
+            return True
+    return False
+
+
+def _kill_recorded_processes(recorded: dict[int, str]) -> dict[int, str]:
+    """SIGKILLs any recorded PID that still has the same `/proc` start time
+    and returns the PIDs it signalled."""
+    import contextlib
+    import os
+    import signal
+
+    killed: dict[int, str] = {}
+    for pid, start_ticks in recorded.items():
+        stat = _proc_stat(pid)
+        if stat is not None and stat[2] == start_ticks:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+                killed[pid] = start_ticks
+    return killed
+
+
+# SIGKILL returns before the target closes its device nodes.
+_SIGKILL_EXIT_TIMEOUT_S = 10.0
+
+
+def _wait_killed_processes_exit(killed: dict[int, str], timeout: float) -> None:
+    """Polls until every killed PID is gone or a zombie, up to `timeout`."""
+    import time
+
+    def running(pid: int, start_ticks: str) -> bool:
+        stat = _proc_stat(pid)
+        return stat is not None and stat[2] == start_ticks and stat[0] != "Z"
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and any(
+        running(pid, start_ticks) for pid, start_ticks in killed.items()
+    ):
+        time.sleep(0.05)
+
+
+def reap_worker_session(process: Any, log_path: Any, *, grace: float = 60) -> str:
+    """Stops the session `process` leads, waits until no process holds a TPU
+    chip and returns the workers' log. Raises if the chips stay held. If the
+    caller already reaped `process`, sends nothing to its PID or group and only
+    waits for the chips."""
+    import contextlib
+    import os
+    import signal
+    import time
+    from pathlib import Path
+
+    from tests.tpu_release import wait_for_tpu_release
+
+    # Record descendants before SIGTERM: torchrun starts each worker in its own
+    # session, so only torchrun stops them cleanly, and a timeout must SIGKILL
+    # surviving workers directly so the next test gets the chips back.
+    #
+    # `process.pid` is also the group's PGID. Until `process` is reaped, its PID
+    # (at worst a zombie's) cannot be reused, so `process` is reaped only after
+    # the final group SIGKILL. If the caller already reaped it, the PID may name
+    # an unrelated process or group, so nothing is sent to that PID or its group.
+    owns_pid = process.returncode is None
+    recorded = _descendant_processes(process.pid) if owns_pid else {}
+    if owns_pid:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGTERM)
+        # `process` is often a thin bootstrapper with no SIGTERM handler that
+        # exits immediately; wait for the whole group (including torchrun) to
+        # finish stopping its workers, up to `grace`. The zombie bootstrapper
+        # does not count as alive.
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline and _process_group_alive(process.pid):
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    release_error: RuntimeError | None = None
+    try:
+        wait_for_tpu_release()
+    except RuntimeError as exc:
+        release_error = exc
+    finally:
+        if owns_pid:
+            recorded.update(_descendant_processes(process.pid))
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+        killed = _kill_recorded_processes(recorded)
+        process.wait()
+        _wait_killed_processes_exit(killed, _SIGKILL_EXIT_TIMEOUT_S)
+    log_text = Path(log_path).read_text(errors="replace")
+    if release_error is not None:
+        raise RuntimeError(
+            f"{release_error}; bootstrap exit code {process.returncode}, "
+            f"log tail:\n{log_text[-4000:]}"
+        ) from release_error
+    return log_text
+
+
 def read_worker_results(result_dir: Any, world_size: int, completed: Any) -> list:
     """Every rank's result; fails the test if a rank reported an error."""
     import json

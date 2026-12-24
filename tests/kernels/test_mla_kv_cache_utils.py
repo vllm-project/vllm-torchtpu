@@ -23,14 +23,18 @@ import numpy as np
 from absl.testing import parameterized
 
 from vllm_torchtpu.kernels.mla.kv_cache_utils import (
+    OOB_PAGE,
     SKIP_ROW,
     WORD_BYTES,
     KVCacheLayout,
     KVCacheType,
     SparseMLAKVCacheSpec,
+    _row_positions,
     as_token_bytes,
     get_dst_rows,
+    get_page_and_slot,
     pack_tokens,
+    token_seq_ids,
     update_sparse_mla_kv_cache_dcp_jax,
     update_sparse_mla_kv_cache_jax,
 )
@@ -429,7 +433,9 @@ class UpdateSparseMLAKvCacheDcpTest(parameterized.TestCase):
             block_tables_2d=block_tables,
         )
 
-    def _run_group(self, inputs, dcp_size, interleave_size, nope_spec, rope_spec):
+    def _run_group(
+        self, inputs, dcp_size, interleave_size, nope_spec, rope_spec, num_seqs=None
+    ):
         """Every rank's shards after the whole group has written."""
         return [
             update_sparse_mla_kv_cache_dcp_jax(
@@ -445,6 +451,7 @@ class UpdateSparseMLAKvCacheDcpTest(parameterized.TestCase):
                 rope_spec=rope_spec,
                 dcp_size=dcp_size,
                 interleave_size=interleave_size,
+                num_seqs=num_seqs,
             )
             for rank in range(dcp_size)
         ]
@@ -540,6 +547,68 @@ class UpdateSparseMLAKvCacheDcpTest(parameterized.TestCase):
             for rows in nope_rows
         )
         self.assertEqual(written, inputs["num_valid"])
+
+    def test_stale_trailing_query_start_loc_ignored_with_num_seqs(self):
+        """Trailing slots >= num_seqs must not corrupt active DCP writes."""
+        dcp_size, interleave_size = 4, 8
+        nope_spec = SparseMLAKVCacheSpec.create(
+            KVCacheType.NOPE,
+            KVCacheLayout.SPARSECORE,
+            TOTAL_PAGES,
+            PAGE_SIZE,
+            LKV_DIM,
+            KV_PACKING,
+        )
+        rope_spec = SparseMLAKVCacheSpec.create(
+            KVCacheType.ROPE,
+            KVCacheLayout.SPARSECORE,
+            TOTAL_PAGES,
+            PAGE_SIZE,
+            ROPE_DIM,
+            KV_PACKING,
+        )
+        base = self._inputs(dcp_size, interleave_size)
+        # Pad from 2 active sequences to 5 slots. Slot 2 (seq_idx == num_seqs)
+        # holds a non-empty increasing interval [q_end, q_end + 2) covering
+        # padded tokens, and slot 4 holds a stale overlapping interval [0, q0).
+        q0 = int(base["query_start_loc"][1])
+        q_end = int(base["query_start_loc"][2])
+        seq_lens = jnp.concatenate(
+            [base["seq_lens"], jnp.asarray([17, 13, 19], jnp.int32)]
+        )
+        stale_bt = np.zeros((3, self.PAGES_PER_SEQ), np.int32)
+        stale_bt[0] = [10, 11, 12, 13]
+        stale_bt[1] = [14, 15, 6, 8]
+        stale_bt[2] = [16, 17, 18, 19]
+        block_tables = jnp.asarray(
+            np.concatenate([base["block_tables_2d"], stale_bt], axis=0).reshape(-1)
+        )
+        stale_inputs = dict(
+            base,
+            seq_lens=seq_lens,
+            block_tables=block_tables,
+            query_start_loc=jnp.asarray([0, q0, q_end, q_end + 2, 0, q0], jnp.int32),
+        )
+        ref_inputs = dict(
+            base,
+            seq_lens=seq_lens,
+            block_tables=block_tables,
+            query_start_loc=jnp.asarray([0, q0, q_end, q_end, q_end, q_end], jnp.int32),
+        )
+        got = self._run_group(
+            stale_inputs,
+            dcp_size,
+            interleave_size,
+            nope_spec,
+            rope_spec,
+            num_seqs=jnp.int32(2),
+        )
+        ref = self._run_group(
+            ref_inputs, dcp_size, interleave_size, nope_spec, rope_spec
+        )
+        for (got_n, got_r), (ref_n, ref_r) in zip(got, ref, strict=True):
+            np.testing.assert_array_equal(np.asarray(got_n), np.asarray(ref_n))
+            np.testing.assert_array_equal(np.asarray(got_r), np.asarray(ref_r))
 
     @parameterized.named_parameters(
         dict(testcase_name="i4", interleave_size=4),
@@ -854,3 +923,158 @@ class SparseCoreRopePackingTest(parameterized.TestCase):
         # The attention body bitcasts each row to four tokens' uint8 rows.
         tokens_u8 = unpack4(got["packed"]).reshape(-1, 128)
         np.testing.assert_array_equal(tokens_u8, expected_u8)
+
+
+class RaggedAddressingMembershipMaskTest(parameterized.TestCase):
+    """Membership-mask token->sequence mapping matches searchsorted/repeat
+    without lowering to HLO while loops."""
+
+    @parameterized.named_parameters(
+        dict(
+            testcase_name="single_seq_padded",
+            num_tokens=16,
+            seq_lens=[45],
+            cu_q_lens=[0, 9],
+        ),
+        dict(
+            testcase_name="mixed_decode_and_chunked_prefill",
+            num_tokens=32,
+            seq_lens=[120, 7, 300, 18],
+            cu_q_lens=[0, 1, 5, 25, 28],
+        ),
+        dict(
+            testcase_name="empty_leading_middle_trailing_slots",
+            num_tokens=24,
+            seq_lens=[0, 64, 0, 128, 0],
+            cu_q_lens=[0, 0, 6, 6, 17, 17],
+        ),
+        dict(
+            testcase_name="all_padding_dummy_step",
+            num_tokens=16,
+            seq_lens=[0, 0, 0, 0],
+            cu_q_lens=[0, 0, 0, 0, 0],
+        ),
+    )
+    def test_row_positions_and_token_seq_ids_match_reference(
+        self,
+        num_tokens: int,
+        seq_lens: list[int],
+        cu_q_lens: list[int],
+    ):
+        seq_lens_jnp = jnp.asarray(seq_lens, jnp.int32)
+        cu_q_lens_jnp = jnp.asarray(cu_q_lens, jnp.int32)
+        num_seqs = len(seq_lens)
+
+        tok, seq_id, pos, valid = _row_positions(
+            num_tokens, seq_lens_jnp, cu_q_lens_jnp
+        )
+        ref_tok = np.arange(num_tokens, dtype=np.int32)
+        ref_valid = ref_tok < cu_q_lens[-1]
+        ref_seq = np.minimum(
+            np.searchsorted(cu_q_lens[1:], ref_tok, side="right"), num_seqs - 1
+        ).astype(np.int32)
+        cu_np = np.asarray(cu_q_lens, np.int32)
+        seq_np = np.asarray(seq_lens, np.int32)
+        ref_q_len = cu_np[ref_seq + 1] - cu_np[ref_seq]
+        ref_pos = seq_np[ref_seq] - ref_q_len + (ref_tok - cu_np[ref_seq])
+
+        np.testing.assert_array_equal(np.asarray(tok), ref_tok)
+        np.testing.assert_array_equal(np.asarray(valid), ref_valid)
+        np.testing.assert_array_equal(np.asarray(seq_id)[ref_valid], ref_seq[ref_valid])
+        np.testing.assert_array_equal(np.asarray(pos)[ref_valid], ref_pos[ref_valid])
+        self.assertTrue(
+            np.all((np.asarray(seq_id) >= 0) & (np.asarray(seq_id) < num_seqs))
+        )
+
+        # Unused padding rows must map to OOB_PAGE in get_page_and_slot.
+        block_tables = jnp.arange(num_seqs * PAGES_PER_SEQ, dtype=jnp.int32)
+        page, _ = get_page_and_slot(
+            num_tokens, seq_lens_jnp, block_tables, cu_q_lens_jnp, PAGE_SIZE
+        )
+        np.testing.assert_array_equal(
+            np.asarray(page)[~ref_valid],
+            np.full(int(np.sum(~ref_valid)), OOB_PAGE, np.int32),
+        )
+
+        # token_seq_ids must agree on every active token and stay in bounds.
+        got_seq_ids = np.asarray(token_seq_ids(cu_q_lens_jnp, num_tokens))
+        tokens_per_seq = cu_np[1:] - cu_np[:-1]
+        ref_repeat = np.repeat(np.arange(num_seqs, dtype=np.int32), tokens_per_seq)
+        np.testing.assert_array_equal(got_seq_ids[: len(ref_repeat)], ref_repeat)
+        self.assertTrue(np.all((got_seq_ids >= 0) & (got_seq_ids < num_seqs)))
+
+    def test_token_seq_ids_ignores_stale_trailing_cu_q_lens(self):
+        # Active sequences [0, 5) and [5, 10); slot 2 (seq_idx == num_seqs) holds
+        # a non-empty increasing stale interval [10, 12) (catching a <= off-by-one),
+        # and slot 4 holds an overlapping stale interval [6, 8).
+        cu_q_lens = jnp.asarray([0, 5, 10, 12, 6, 8], jnp.int32)
+        got = np.asarray(token_seq_ids(cu_q_lens, 16, num_seqs=jnp.int32(2)))
+        expected = np.asarray([0] * 5 + [1] * 5 + [0] * 6, dtype=np.int32)
+        np.testing.assert_array_equal(got, expected)
+
+    def test_get_page_and_slot_ignores_stale_trailing_query_start_loc(self):
+        # Same 5-slot stale layout as above: slot 2 covers [10, 12) on padding
+        # tokens and slot 4 overlaps active tokens [6, 8).
+        num_tokens, num_seqs = 16, 2
+        query_start_loc = jnp.asarray([0, 5, 10, 12, 6, 8], jnp.int32)
+        seq_lens = jnp.asarray([5, 9, 7, 3, 4], jnp.int32)
+        block_tables = jnp.arange(5 * PAGES_PER_SEQ, dtype=jnp.int32)
+        page, slot = get_page_and_slot(
+            num_tokens,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            PAGE_SIZE,
+            num_seqs=jnp.int32(num_seqs),
+        )
+        # Reference: the same live sequences with monotonic tail padding.
+        page_ref, slot_ref = get_page_and_slot(
+            num_tokens,
+            seq_lens,
+            block_tables,
+            jnp.asarray([0, 5, 10, 10, 10, 10], jnp.int32),
+            PAGE_SIZE,
+        )
+        np.testing.assert_array_equal(np.asarray(page), np.asarray(page_ref))
+        np.testing.assert_array_equal(np.asarray(slot), np.asarray(slot_ref))
+        self.assertTrue(np.all(np.asarray(page)[10:] == OOB_PAGE))
+
+    def test_overlapping_intervals_keep_seq_id_in_bounds(self):
+        # Slots 1 and 3 both cover [4, 8), so their raw id sum is 4 (> max slot 3)
+        # and would go out of bounds without the clamp in _sequence_membership.
+        query_start_loc = jnp.asarray([0, 4, 8, 4, 8], jnp.int32)
+        _, seq_id, _, _ = _row_positions(
+            8, jnp.asarray([4, 4, 4, 4], jnp.int32), query_start_loc
+        )
+        self.assertTrue(np.all((np.asarray(seq_id) >= 0) & (np.asarray(seq_id) < 4)))
+
+    def test_row_positions_rejects_mismatched_seq_lens_length(self):
+        with self.assertRaises(ValueError):
+            _row_positions(
+                8,
+                jnp.asarray([4], jnp.int32),
+                jnp.asarray([0, 4, 8, 8, 8], jnp.int32),
+            )
+
+    def test_compiled_hlo_contains_no_while_loops(self):
+        @jax.jit
+        def fn(seq_lens, cu_q_lens, num_seqs):
+            _, seq_id, pos, valid = _row_positions(1024, seq_lens, cu_q_lens)
+            seg_all = token_seq_ids(cu_q_lens, 1024)
+            seg_bounded = token_seq_ids(cu_q_lens, 1024, num_seqs=num_seqs)
+            return seq_id, pos, valid, seg_all, seg_bounded
+
+        lowered = fn.lower(
+            jax.ShapeDtypeStruct((64,), jnp.int32),
+            jax.ShapeDtypeStruct((65,), jnp.int32),
+            jax.ShapeDtypeStruct((), jnp.int32),
+        )
+        stablehlo = lowered.as_text()
+        hlo = lowered.compile().as_text()
+        # Covers both regressions on CPU: jnp.searchsorted compiles to while(,
+        # while jnp.repeat(..., total_repeat_length=...) lowers via cumsum
+        # (stablehlo.reduce_window) + non-unique scatter.
+        self.assertNotIn("reduce_window", stablehlo)
+        self.assertNotIn("scatter", stablehlo)
+        self.assertNotIn("while(", hlo)
+        self.assertNotIn("scatter", hlo)

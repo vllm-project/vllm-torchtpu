@@ -59,7 +59,8 @@ x-integration-step-defaults: &integration_step
 x-shape-single: &shape_single "${KUBE_SHAPE_SINGLE:-tpu7x-standard-1t/1x1x1}"
 x-shape-multi: &shape_multi "${KUBE_SHAPE_MULTI:-tpu7x-standard-4t/2x2x1}"
 
-# The `if` of a step only v7x runs (see the header).
+# The `if` of a step only v7x runs (see the header). Some nightly-only steps
+# keep keys without `nightly_` to preserve Buildkite step history.
 x-v7x-only: &v7x_only '"${TPU_GENERATION:-v7x}" == "v7x"'
 x-nightly-v7x-only: &nightly_v7x_only 'build.env("NIGHTLY") == "1" && "${TPU_GENERATION:-v7x}" == "v7x"'
 
@@ -67,11 +68,13 @@ steps:
   - group: "Integration Tests on TPU"
     key: "integration_tpu"
     steps:
+      # Nightly only: default-settings P/D disagg variant; the production
+      # settings step below (`qwen35-pcp4-2tp2dp`) covers PR / merge queue.
       # RUN_ROOT is relative: a pod has no writable /perf_eval_results, and only
       # what is under ARTIFACTS_DIR is uploaded before the pod is deleted.
-      - label: "Integration: qwen35-pcp4-dp4-disagg-correctness"
+      - label: "Integration: Nightly qwen35-pcp4-dp4-disagg-correctness"
         key: "integration_qwen35_pcp4_dp4_disagg_correctness"
-        if: *v7x_only
+        if: *nightly_v7x_only
         env:
           SHAPE: *shape_multi
           TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: "1"
@@ -259,12 +262,14 @@ steps:
             env MODEL=gs://tpu-commons-ci/glm/GLM-5.2-NVFP4
             bash ./scripts/vllm/integration/run_glm52_fp4_offload_correctness.sh
 
-      # Kimi-K3 (hybrid MLA + KDA) prefix caching and host KV offload in one
-      # boot. Not staged: the rig's default MODEL is the gs:// copy, streamed
-      # with runai_streamer, since ~443 GiB does not fit an agent's disk.
-      - label: "Integration: k3-pruned75-apc-offload-correctness"
+      # Nightly only: Kimi-K3 (hybrid MLA + KDA) prefix caching and host KV
+      # offload in one boot; large (~443 GiB) checkpoint streaming makes it
+      # heavy for PR / merge queue. Not staged: the rig's default MODEL is the
+      # gs:// copy, streamed with runai_streamer, since ~443 GiB does not fit
+      # an agent's disk.
+      - label: "Integration: Nightly k3-pruned75-apc-offload-correctness"
         key: "integration_k3_pruned75_apc_offload_correctness"
-        if: *v7x_only
+        if: *nightly_v7x_only
         env:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
@@ -275,6 +280,24 @@ steps:
           - *kube_plugin
         commands:
           - .buildkite/kubernetes/run.sh bash ./scripts/vllm/integration/run_k3_pruned75_apc_offload_correctness.sh
+
+      # Nightly storage-tier arm: runs two Kimi-K3 server boots sharing a local
+      # raiden_storage_path so Boot 2 must recall offloaded blocks from disk
+      # with cold HBM and host DRAM. Kept on the nightly lane because two boots
+      # stream ~443 GiB of weights twice.
+      - label: "Integration: Nightly k3-pruned75-storage-offload-correctness"
+        key: "integration_nightly_k3_pruned75_storage_offload_correctness"
+        if: *nightly_v7x_only
+        env:
+          SHAPE: *shape_multi
+          TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
+          RUN_ROOT: "perf_eval_results/k3_pruned75_storage_offload_ci"
+          SERVED_MODEL_NAME: "mgoin/Kimi-K3-pruned75"
+        <<: *integration_step
+        plugins:
+          - *kube_plugin
+        commands:
+          - .buildkite/kubernetes/run.sh bash ./scripts/vllm/integration/run_k3_pruned75_apc_offload_correctness.sh --storage-restart
 
       # A two-host slice, so it goes through run_multihost.sh and the JobSet in
       # manifests/. Kueue holds it until a 2x2x2 slice is free, so it starts with
@@ -314,9 +337,13 @@ steps:
       # None uploads artifacts. The pod is deleted when the run ends and these
       # submit a manifest rather than going through run.sh's upload wrapper, so the
       # logs are the record - as for the multihost step above.
-      - label: "Integration: qwen35-pcp8-2tp4dp-disagg-correctness"
+      # Nightly only: two-host 8-chip PCP8 -> TP2xDP4 disagg test; PR / merge
+      # queue keeps single-host disagg (`qwen35-pcp4-2tp2dp`,
+      # `qwen35-pcp4tp1-tp4dcp2`) and two-host role-per-host GPC
+      # (`qwen35-gpc-correctness`).
+      - label: "Integration: Nightly qwen35-pcp8-2tp4dp-disagg-correctness"
         key: "integration_qwen35_pcp8_2tp4dp_disagg_correctness"
-        if: *v7x_only
+        if: *nightly_v7x_only
         <<: *integration_step
         plugins:
           - *kube_plugin

@@ -463,12 +463,12 @@ def _build_device_vector_f32(
     values: tuple[float, ...],
     device: torch.device,
 ) -> torch.Tensor:
-    """Materializes host-computed fp32 `inv_freq` values as in-graph constants.
+    """Materializes host-computed fp32 `inv_freq` values as constants.
 
-    Each value is emitted as an fp32 scalar constant and stacked so the exact
-    host-computed values reach the compiled graph unchanged rather than being
-    recomputed on the device.
+    Compiled traces need stacked scalar constants so host values stay exact.
     """
+    if not torch.compiler.is_compiling() and device.type == "cpu":
+        return torch.tensor(values, dtype=torch.float32, device=device)
     return torch.stack(
         [torch.full((), float(v), dtype=torch.float32, device=device) for v in values]
     )
@@ -648,9 +648,18 @@ def in_graph_spec_get_cos_sin(
     target_dtype = (
         cache.dtype if isinstance(cache, InGraphCosSinCache) else spec.cache_dtype
     )
-    positions = torch.arange(seqlen, dtype=torch.int32, device=device)
+    eager_accel = not torch.compiler.is_compiling() and device.type not in (
+        "cpu",
+        "meta",
+    )
+    # Eager VL callers pass varying grid sizes outside torch.compile; evaluate
+    # on CPU so eager calls never trigger TPU compilations.
+    eval_device = torch.device("cpu") if eager_accel else device
+    positions = torch.arange(seqlen, dtype=torch.int32, device=eval_device)
     cos_sin = eval_spec_cos_sin(spec, positions, target_dtype)
     cos, sin = cos_sin.chunk(2, dim=-1)
+    if eager_accel:
+        return cos.to(device), sin.to(device)
     return cos, sin
 
 

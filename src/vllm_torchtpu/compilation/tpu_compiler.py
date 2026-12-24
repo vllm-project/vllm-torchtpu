@@ -49,6 +49,7 @@ from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, hash_config
 
 from vllm_torchtpu import envs, model_features, utils
+from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
 from vllm_torchtpu.compilation import executable_reload, shape_variants
 from vllm_torchtpu.compilation.graph_fingerprint import (
     _graph_fingerprint,
@@ -326,9 +327,10 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the routing MoE op (`pallas::routing_moe`), whose body this module
     # builds with `jax_op` around tokamax's kernel.
     "vllm_torchtpu/layers/adapter/routing_moe.py",
-    # And the mesh they export with: `build_ep_mesh` decides the axis, the
-    # shape and the device order (the DeviceAssignment) the kernel runs on.
+    # And the mesh they export with: `build_ep_mesh` and `build_tp_mesh` decide
+    # the axis, shape, and device order (DeviceAssignment) the kernels run on.
     "vllm_torchtpu/distributed/ep_mesh.py",
+    "vllm_torchtpu/distributed/tp_mesh.py",
     "vllm_torchtpu/distributed/pcp.py",
     # Same reason: dcp.py owns the DCP kernels' mesh shape and device order.
     "vllm_torchtpu/distributed/dcp.py",
@@ -626,6 +628,10 @@ def compute_tpu_compilation_hash(
     features = model_features.compile_key_features()
     if features:
         factors["model_features"] = features
+    # Counting routes adds buffers and ops to the forward; the directory does
+    # not. Without counting the key is unchanged.
+    if moe_routing_counts_dir(vllm_config):
+        factors["moe_routing_counts"] = True
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
@@ -1001,14 +1007,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
+        replay_after_save: bool = True,
     ) -> tuple[Callable[..., Any], bool]:
-        """Compile `graph`, save its entry to `save_path`, and rebuild its runnable.
+        """Compile `graph`, save its entry to `save_path`, and optionally rebuild.
 
         Returns `(runnable, saved)`. Runs the backend itself rather than taking
         its runnable, so no caller frame keeps the CompileAndLoad executable
-        alive while `_reload_compiled` (or `_replay`) loads the replacement.
-        `orig_graph` is the caller's untouched graph, copied again only if a
-        fallback recompile is needed.
+        alive while `_reload_compiled` (or `_replay` when `replay_after_save`
+        is True) loads the replacement. `orig_graph` is the caller's untouched
+        graph, copied again only if a fallback recompile is needed.
         """
         with executable_reload.track_compilation() as compile_tracker:
             compiled_fn, entry = self._run_backend(graph, example_inputs)
@@ -1029,7 +1036,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         saved = save_path is not None and save(entry, graph)
         if entry is None or not compile_tracker.compiled_now:
             entry = None
-            if saved:
+            if saved and replay_after_save:
                 # Run the artifact just saved, not the in-process compile
                 # result: the latter keeps device tensors alive once it has
                 # run, which a runnable rebuilt from the artifact does not.
@@ -1603,6 +1610,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         *,
         label: str,
         try_local: bool = False,
+        replay_after_save: bool = True,
     ) -> tuple[Callable[..., Any], tuple[str, str, bool] | None]:
         """Compile `graph` or replay a local/peer artifact when `save_path` is set."""
         # aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied
@@ -1704,6 +1712,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                replay_after_save=replay_after_save,
             )
             handle = (
                 (key, save_path, was_wrapped)
@@ -1827,8 +1836,14 @@ class TpuCompilerAdaptor(CompilerInterface):
         graph: fx.GraphModule,
         example_inputs: list[Any],
         key: str,
+        *,
+        replay_after_save: bool = True,
     ) -> Callable[..., Any]:
-        """Compile or replay a graph keyed by `key` (without shape_variants)."""
+        """Compile or replay a graph keyed by `key` (without shape_variants).
+
+        Set `replay_after_save=False` to keep the in-process runnable on a cold
+        compile instead of replaying the saved artifact from disk.
+        """
         cache_key = (self.cache_dir, key)
         cached = _KEYED_RUNNABLES.get(cache_key)
         if cached is not None:
@@ -1846,6 +1861,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             key,
             label=key,
             try_local=True,
+            replay_after_save=replay_after_save,
         )
         _KEYED_RUNNABLES[cache_key] = compiled_fn
         return compiled_fn

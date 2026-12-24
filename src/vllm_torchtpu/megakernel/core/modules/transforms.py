@@ -244,7 +244,7 @@ def apply_hf_transforms(
     out: dict[str, jax.Array] = {}
     for d in unique_decls.values():
         if d.transform.fuse_into is None:
-            out[d.name] = sharded[d.name]
+            out[d.name] = sharded.pop(d.name)
     for target, members in fuse_groups.items():
         members_sorted = sorted(members, key=lambda m: m.transform.fuse_order)
         axes = [
@@ -257,7 +257,7 @@ def apply_hf_transforms(
                 f"inconsistent fuse axes {axes}: "
                 f"{[(m.name, m.transform.fuse_axis) for m in members_sorted]}"
             )
-        out[target] = jnp.concatenate(
-            [sharded[m.name] for m in members_sorted], axis=axes[0]
-        )
+        parts = [sharded.pop(m.name) for m in members_sorted]
+        out[target] = jnp.concatenate(parts, axis=axes[0])
+        del parts
     return out

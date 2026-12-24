@@ -117,8 +117,8 @@ class DraftChunkInputs:
     # Real (unpadded) request count in the chunk.
     num_reqs: int
     # Per-layer aux hidden states from the target forward; each is
-    # [padded_chunk_tokens, aux_hidden]. Only consumed when the draft
-    # checkpoint wants them.
+    # [padded_chunk_tokens, aux_hidden]. Consumed when the draft declares aux
+    # hidden-state input; EP-DP lockstep replay does not populate them.
     aux_hidden_states: list[torch.Tensor]
     # Immutable per-chunk PCP draft layout; None when PCP is disabled.
     pcp_draft_layout: PcpDraftLayout | None = None
@@ -132,6 +132,10 @@ class DraftChunkInputs:
     hidden_states: torch.Tensor | None = None
     # Optional pre-built attention metadata from the target model's forward pass
     attn_metadata: Any = None
+    # DFlash on an M-RoPE target: the chunk's 1-D sequence positions
+    # ([padded_chunk_tokens], int32), computed on first use and reused by the
+    # context-KV update and the query-block build of the same step.
+    sequence_positions: torch.Tensor | None = None
 
 
 @contextlib.contextmanager
