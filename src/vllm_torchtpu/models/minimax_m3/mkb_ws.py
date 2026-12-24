@@ -413,7 +413,7 @@ def c4_arm_refusals(c4_buckets, programs, ka_cfg: tuple, ka_buckets, first: int,
     layout), and its MoE block is one of the two verified hybrid forms: the EP tail on every layer (the bucket is not a
     KA program; ws_mb ws_period_ep_c4) or the all-KA program (the KA segment covers layers first .. first + nl - 1 and
     the bucket is a KA program; ws_mb ws_period_kall_c4). A partial KA segment (the runtime EP / KA branch) is not a
-    verified c4 form. B2 (no KA barrier skip) is forced in ws_body, B3 (no ONEBAR form) is ws_attn_c4_refusals'."""
+    verified c4 form. B2 (no KA barrier skip; the split round under MKB_WS_KA_SPLITBAR) is ws_body's, B3 (no ONEBAR form) is ws_attn_c4_refusals'."""
     out = [f"TPU_MINIMAX_M3_MK_WS_ATTN_C4 {t}: not a WS program {tuple(programs)}" for t in c4_buckets
            if t not in programs]
     if moe_kind != "ep":
@@ -537,7 +537,7 @@ def ws_body(c: WsCfg):
         res = ws_period.ws_period_call(
             plan, (o["sl"], o["bt"], o["cu"]), qkv0, res0, cos_sin, o["qkt"], kv, idx, sc, o_w, r3(o["o_s"]),
             _s_table(c.interpret), me, ep_ops, nxt_ops, period=period, geom=geom, ep=tm, ar_tab=tab,
-            interpret=c.interpret, alias_caches=c.interpret, ka_barrier_skip=not c4, ka_pre=True,
+            interpret=c.interpret, alias_caches=c.interpret, ka_barrier_skip=None if c4 else True, ka_pre=True,
             aux_rows=c.aux_rows, **kseg, **({"attn": "c4"} if c4 else {}))
         qkv, resid = res[0], res[1]
         aux = res[-1] if c.aux_rows else jnp.zeros((1, t, h), BF16)

@@ -315,7 +315,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # must be call-lifetime: gat_v / a2a_out are persistent already; the fused scratch becomes persistent (bufs).
     # The env value is "1" (all T) or a "+" list of T ("32+48+64": T96 EP slots 3 + the persistent fused scratch exceed
     # VMEM by 1.7 MiB, and slots 3 is worth more there).
-    onebar = _onebar_on(os.environ.get("TPU_MKB_WS_ATT_ONEBAR", "0"), t) and not interpret and not c4
+    # MKB_WS_C4_ONEBAR (same spec; attn="c4"): the c4 form's one per-layer attention round (the fused stage's DCP pair
+    # round) dropped by the same chain: the partner's fused sends of layer l follow its AR2(l-1), which needs this
+    # rank's AR contribution of layer l-1, after (program order) this rank's last read of the fused receive buffers.
+    onebar = (_onebar_on(os.environ.get("MKB_WS_C4_ONEBAR" if c4 else "TPU_MKB_WS_ATT_ONEBAR", "0"), t)
+              and not interpret)
     fused_bufs = stage.shapes([], [], fp0.scratch) if interpret else []
     # ONEBAR: only the fused stage's remote-written scratch is call-lifetime (q_all, cand_all, recv_o, recv_lse and the
     # send / recv DMA semaphores); the rest stays scoped (VMEM: the whole fused scratch persistent overflows T64).
@@ -338,7 +342,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     #   (a2a_out cannot race even without rounds: a peer's next a2a send needs this rank's next gather data.)
     jit_spec = os.environ.get("TPU_MKB_WS_ATT_JITTER", "")
     jit_max, jit_seed = (int(x) for x in jit_spec.split(":")) if jit_spec else (0, 0)
-    negctl = os.environ.get("TPU_MKB_WS_ATT_NEGCTL", "0") == "1" and not interpret and not c4  # gat_v: c32 only
+    # (c4: the late reader is the fused stage's call-lifetime recv_o, ONEBAR only)
+    negctl = os.environ.get("TPU_MKB_WS_ATT_NEGCTL", "0") == "1" and not interpret and (not c4 or onebar)
     # Kernel A split round (c4): ka_barrier_skip="split" or MKB_WS_KA_SPLITBAR
     splitbar = c4 and (ka_barrier_skip == "split" or (ka_barrier_skip is None
                                                        and _onebar_on(os.environ.get("MKB_WS_KA_SPLITBAR", "0"), t)))
@@ -698,9 +703,17 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 pl.run_scoped(idx_region, idx_out, *idx_scratch)
                 # 5. fused DCP attention from the block scores (the pick in-call)
                 sc.enter("mk_s12_fused")
-                with barrier(msa_dcp_fused, bar.at[2]):
-                    stage.run(fp.kern, [qrot_v, cand_v, wo_v, po_v, atab, kv_r, sc_r], [attn_v], fp.scratch,
-                              lead=(sp_s,), bufs=fbufs)
+                jitter(lay, 2)
+                msa_dcp_fused.BARRIER_SKIP[0] = onebar
+                try:
+                    with barrier(msa_dcp_fused, bar.at[2]):
+                        fscr = [stage.Given(fkeep[i]) if i in fkeep else s_ for i, s_ in enumerate(fp.scratch)]
+                        stage.run(fp.kern, [qrot_v, cand_v, wo_v, po_v, atab, kv_r, sc_r], [attn_v], fscr,
+                                  lead=(sp_s,), bufs=fbufs)
+                finally:
+                    msa_dcp_fused.BARRIER_SKIP[0] = False
+                if negctl:
+                    snap_v[0] = _bitsum(fkeep[9])
                 # 6. o_proj, then the next layer's o_w / o_s / qk_tab DMA (under the MoE block)
                 sc.enter("mk_s13_oproj")
                 pf[0].wait()
@@ -756,7 +769,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                     row = rn[pl.ds(0, 1), :]
                     rn[pl.ds(0, 1), :] = jnp.where(kbad > 0, row + jnp.asarray(1, row.dtype), row)
                 if negctl:
-                    cnt = (_bitsum(gat_v) != snap_v[0]).astype(I32)
+                    cnt = (_bitsum(fkeep[9] if c4 else gat_v) != snap_v[0]).astype(I32)
                     rn = res_c[1 - j % 2]
                     row = rn[pl.ds(0, 1), :]
                     rn[pl.ds(0, 1), :] = jnp.where(cnt > 0, row + jnp.asarray(1, row.dtype), row)

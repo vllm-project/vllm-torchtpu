@@ -284,7 +284,7 @@ def test_body_c4_program(mocked):
     assert np.array_equal(np.asarray(cos_sin, np.float32), np.asarray(p["cos_sin"][:T], np.float32))
     me = rest[7]  # (qk_tab, kv, idx, sc, o_w, o_s, s_table, me, ...)
     assert np.asarray(me).tolist() == [5]
-    assert kw["attn"] == "c4" and kw["ka_barrier_skip"] is False and kw["ka"] == "KA" and kw["ep"] == "EP"
+    assert kw["attn"] == "c4" and kw["ka_barrier_skip"] is None and kw["ka"] == "KA" and kw["ep"] == "EP"
 
 
 def test_body_flag_off_program(mocked, monkeypatch):
