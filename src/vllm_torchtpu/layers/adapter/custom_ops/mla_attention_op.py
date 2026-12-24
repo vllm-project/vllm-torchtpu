@@ -1144,6 +1144,7 @@ class VllmTPUMLAAttention(MLAAttention):
                 attn_backend=attn_backend,
                 use_sparse=use_sparse,
                 indexer=indexer,
+                topk_indices_buffer=topk_indices_buffer,
                 **extra_impl_args,
             )
         finally:
