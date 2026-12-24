@@ -68,6 +68,7 @@ def test_multihost_plan(model: Path, mode: str) -> None:
             "--kv-cache-dtype=fp8",
             "--enable-expert-parallel",
             "--enable-ep-weight-filter",
+            "--safetensors-load-strategy=prefetch",
             "--max-model-len=1048576",
             "--max-num-batched-tokens=1024",
             "--max-num-seqs=8",
@@ -126,6 +127,7 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
         multihost.main()
     _, argv, env = run.call_args.args
     assert "--load-format=dummy" in argv and "--load-format=auto" not in argv
+    assert not any(arg.startswith("--safetensors-load-strategy") for arg in argv)
     assert "--gpu-memory-utilization=0.75" in argv
     assert "VLLM_PP_LAYER_PARTITION" not in env
     root = Path(multihost.__file__).resolve().parents[2]

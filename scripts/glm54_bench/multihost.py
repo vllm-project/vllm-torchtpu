@@ -119,6 +119,10 @@ def main() -> None:
             "--data-parallel-rpc-port=29500",
         ]
     )
+    # With the EP weight filter, prefetch only the local tensor ranges into
+    # the host page cache. Avoid demand paging remote checkpoints per tensor.
+    if args.load_format != "dummy":
+        command.append("--safetensors-load-strategy=prefetch")
     if rank == 0:
         # The profiling RPC must only be reachable from the local client.
         bind = "127.0.0.1" if args.result_dir is not None else "0.0.0.0"
