@@ -588,8 +588,8 @@ def trace_env() -> dict[str, str | None]:
 
 @contextlib.contextmanager
 def env_scope(over: dict[str, str | None]):
-    """os.environ with `over` applied (None unsets), restored on exit; the envs module cache (if enabled) is
-    cleared on entry and exit so envs.* reads see the scope."""
+    """os.environ with `over` applied (None unsets), restored on exit; the envs module cache (if enabled) and the
+    frozen globals of the scoped names (freeze_envs) are cleared on entry and exit so envs.* reads see the scope."""
     if not over:
         yield
         return
@@ -599,6 +599,12 @@ def env_scope(over: dict[str, str | None]):
         cc = getattr(envs.__getattr__, "cache_clear", None)
         if cc is not None:
             cc()
+        # TPU_HOST_ENVS_FREEZE (envs.freeze_envs): a read stores the value as a module global; drop those of the
+        # scoped names, so the next read re-evaluates from os.environ (and re-stores if frozen)
+        g = vars(envs)
+        for k in over:
+            if k in envs.environment_variables:
+                g.pop(k, None)
 
     try:
         for k, v in over.items():
@@ -1251,6 +1257,7 @@ def ws_env_refusals(env: Mapping[str, str]) -> list[str]:
         return out + [str(e)]
     out += ws_pad_refusals(pad, buckets)
     out += ws_ka_refusals(env)
+    out += ws_attn_c4_refusals(env)
     return out
 
 
@@ -1308,6 +1315,58 @@ def ws_ka_buckets(spec: str | None = None) -> tuple:
         return tuple(sorted({int(x) for x in str(spec or "").replace("+", ",").split(",") if x.strip()}))
     except ValueError as e:
         raise ValueError(f"TPU_MINIMAX_M3_MK_WS_KA_BUCKETS={spec!r}: WS bucket list (e.g. 16 or 16+32)") from e
+
+
+def ws_attn_c4_buckets(spec: str | None = None) -> tuple:
+    """TPU_MINIMAX_M3_MK_WS_ATTN_C4 ("16+32"): the WS program buckets whose program runs the c4 attention
+    (ws_period attn="c4"); () = off."""
+    spec = envs.TPU_MINIMAX_M3_MK_WS_ATTN_C4 if spec is None else spec
+    try:
+        return tuple(sorted({int(x) for x in str(spec or "").replace("+", ",").split(",") if x.strip()}))
+    except ValueError as e:
+        raise ValueError(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4={spec!r}: WS bucket list (e.g. 16 or 16+32)") from e
+
+
+# the c4 fused stage's "cs" form takes at most this many rows (msa_dcp_fused.CS_MAX_TOKENS: attn_pos is one 128-row
+# slot block)
+WS_ATTN_C4_MAX_T = 128
+
+
+def ws_attn_c4_refusals(env: Mapping[str, str]) -> list[str]:
+    """TPU_MINIMAX_M3_MK_WS_ATTN_C4 (the hybrid: c4 attention + the ws Kernel A tail): each listed bucket is a WS
+    program bucket (not a TPU_MINIMAX_M3_MK_WS_PAD src), at most WS_ATTN_C4_MAX_T rows, a KA program (the only
+    verified form is the all-KA program; arm_ws checks that the segment covers every program layer) and outside
+    TPU_MKB_WS_ATT_ONEBAR (no c4 form). Empty: off, nothing checked."""
+    try:
+        c4 = ws_attn_c4_buckets(env.get("TPU_MINIMAX_M3_MK_WS_ATTN_C4", "") or "")
+    except ValueError as e:
+        return [str(e)]
+    if not c4:
+        return []
+    out = []
+    try:
+        wb = {int(x) for x in str(env.get("TPU_MINIMAX_M3_MK_WS_BUCKETS", "32,64,96")).replace("+", ",").split(",")
+              if x.strip()}
+        pad = ws_pad_map(env.get("TPU_MINIMAX_M3_MK_WS_PAD", "") or "")
+        kb = ws_ka_buckets(env.get("TPU_MINIMAX_M3_MK_WS_KA_BUCKETS", "16"))
+    except ValueError as e:
+        return [str(e)]
+    ka_on = bool((env.get("TPU_MINIMAX_M3_MK_WS_KA_LAYERS", "") or "").strip())
+    onebar = str(env.get("TPU_MKB_WS_ATT_ONEBAR", "0") or "0").strip()
+    for b in c4:
+        if b not in wb or b in pad:
+            out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: {b} must be a WS bucket with its own program "
+                       f"(TPU_MINIMAX_M3_MK_WS_BUCKETS {sorted(wb)}, not a TPU_MINIMAX_M3_MK_WS_PAD src)")
+        if b > WS_ATTN_C4_MAX_T:
+            out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: {b} > {WS_ATTN_C4_MAX_T} rows (the fused cs form)")
+        if not ka_on or b not in kb:
+            out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: {b} must be a KA program (TPU_MINIMAX_M3_MK_WS_KA_LAYERS set, "
+                       f"{b} in TPU_MINIMAX_M3_MK_WS_KA_BUCKETS {list(kb)}): only the all-KA program is verified "
+                       "with the c4 attention")
+        if onebar == "1" or (onebar not in ("", "0") and str(b) in onebar.split("+")):
+            out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: {b} is in TPU_MKB_WS_ATT_ONEBAR={onebar!r} (no c4 form: drop "
+                       f"{b} from it)")
+    return out
 
 
 def ws_ka_refusals(env: Mapping[str, str]) -> list[str]:

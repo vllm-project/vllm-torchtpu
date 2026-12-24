@@ -511,6 +511,9 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_WS_PAD: str = ""
     TPU_MINIMAX_M3_MK_WS_KA_LAYERS: str = ""
     TPU_MINIMAX_M3_MK_WS_KA_BUCKETS: str = "16"
+    TPU_MINIMAX_M3_MK_WS_ATTN_C4: str = ""
+    TPU_MINIMAX_M3_MK_WS_ATTN_C4_FUSED_OPT: str = ""
+    TPU_MINIMAX_M3_MK_WS_ATTN_C4_INDEXER_OPT: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
     TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
@@ -4345,6 +4348,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_MINIMAX_M3_MK_WS_KA_LAYERS is set ("+" / "," separated; default "16": KA wins only at T <= 16, mb j-f5fd1c18).
     # A padded src (24:32, 8:16) runs its dst's program, so it gets KA iff the dst is listed.
     "TPU_MINIMAX_M3_MK_WS_KA_BUCKETS": lambda: os.getenv("TPU_MINIMAX_M3_MK_WS_KA_BUCKETS", "16"),
+    # MODE=ws: the WS programs (buckets with their own program, "+" / "," separated, e.g. "16+32") whose attention is
+    # the c4 decode form (ws_period attn="c4": rope -> fp4 write -> indexer over the T rows -> fused "cs" stage from
+    # the block scores -> o_proj) instead of the c32 split attention; Kernel A / the MoE tail are unchanged. Only the
+    # all-KA program is verified (TPU_MINIMAX_M3_MK_WS_KA_LAYERS = every program layer, bucket in _KA_BUCKETS). The
+    # c4 programs are traced under their own fused / indexer decode options (below); the served ops of the same step
+    # (layers 0..3, the c32 prologue, the other WS buckets, non-WS steps) keep the process environment. Empty
+    # (default): every WS program runs the c32 split attention (unchanged).
+    "TPU_MINIMAX_M3_MK_WS_ATTN_C4": lambda: os.getenv("TPU_MINIMAX_M3_MK_WS_ATTN_C4", ""),
+    # TPU_MINIMAX_M3_MK_WS_ATTN_C4 programs: TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT while they are traced (must carry pk,
+    # no ip / ai). Empty (default): rows+mt+pk+rp+et+rls+one+pv1+g32 (the c4 dash's).
+    "TPU_MINIMAX_M3_MK_WS_ATTN_C4_FUSED_OPT": lambda: os.getenv("TPU_MINIMAX_M3_MK_WS_ATTN_C4_FUSED_OPT", ""),
+    # TPU_MINIMAX_M3_MK_WS_ATTN_C4 programs: TPU_MINIMAX_M3_INDEXER_DECODE_OPT while they are traced. Empty (default):
+    # noclamp+defer+lanes+ds+spread+pages256+even (the c4 dash's).
+    "TPU_MINIMAX_M3_MK_WS_ATTN_C4_INDEXER_OPT": lambda: os.getenv("TPU_MINIMAX_M3_MK_WS_ATTN_C4_INDEXER_OPT", ""),
     # MKB EP block (ep_layer.ep_moe): Kernel A's VMEM phase layout, "<T>=<knobs>;*=<knobs>", knobs "+"-joined:
     # o (o_proj partial / residual from HBM into the phase-A scope), a (AR1 landing buffers + routing table in the
     # phase-A scope), y (qkvn: AR2 result in the normed rows' buffer). Same bits; empty (default) = the old layout.

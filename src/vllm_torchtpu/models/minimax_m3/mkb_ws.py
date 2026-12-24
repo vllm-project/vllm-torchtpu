@@ -42,8 +42,46 @@ WS_ARGS_EP = WS_ARGS[:WS_ARGS.index("tw1")] + ("w13", "s13", "w2", "s2e", "moves
 WS_ARGS_KA = ("ka_tw", "ka_ts")
 
 
-def ws_args(moe: str, ka: bool = False) -> tuple:
-    return (WS_ARGS_EP if moe == "ep" else WS_ARGS) + (WS_ARGS_KA if ka else ())
+# TPU_MINIMAX_M3_MK_WS_ATTN_C4: a c4-attention program builds its C4Plan in the op from the step meta; the
+# request distribution (prologue.prologue's class plan reads [2]) comes in last
+WS_ARGS_C4 = ("dist",)
+
+
+def ws_args(moe: str, ka: bool = False, c4: bool = False) -> tuple:
+    return (WS_ARGS_EP if moe == "ep" else WS_ARGS) + (WS_ARGS_KA if ka else ()) + (WS_ARGS_C4 if c4 else ())
+
+
+# TPU_MINIMAX_M3_MK_WS_ATTN_C4 programs are traced under the c4 dash's fused / indexer decode options (the kernels
+# read them at trace time: msa_dcp_fused.fused_opt from os.environ, msa_indexer.decode_opt through envs; neither is
+# cached). prologue.prologue needs pk (the c32 prologue's ip would raise there), so the scope covers the whole op
+# body and nothing else: layers 0..3, the c32 prologue op, the other WS programs keep the process values.
+C4_FUSED_OPT = "rows+mt+pk+rp+et+rls+one+pv1+g32"
+C4_INDEXER_OPT = "noclamp+defer+lanes+ds+spread+pages256+even"
+FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
+INDEXER_OPT_ENV = "TPU_MINIMAX_M3_INDEXER_DECODE_OPT"
+
+
+def c4_trace_env() -> dict:
+    """The env the c4-attention programs are traced under (mkb_backbone._jax_op over= -> env_scope):
+    TPU_MINIMAX_M3_MK_WS_ATTN_C4_FUSED_OPT / _INDEXER_OPT or the c4 dash defaults."""
+    from vllm_torchtpu import envs
+    return {FUSED_OPT_ENV: str(envs.TPU_MINIMAX_M3_MK_WS_ATTN_C4_FUSED_OPT or "").strip() or C4_FUSED_OPT,
+            INDEXER_OPT_ENV: str(envs.TPU_MINIMAX_M3_MK_WS_ATTN_C4_INDEXER_OPT or "").strip() or C4_INDEXER_OPT}
+
+
+def c4_env_refusals(over: dict) -> list:
+    """The c4 trace env against what the C4Plan / fused cs form need (prologue._fused_operands: pk, no ai; the
+    c32 prologue's ip has no meaning there)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused
+    out = []
+    try:
+        opt = msa_dcp_fused.fused_opt(over[FUSED_OPT_ENV])
+    except ValueError as e:
+        return [f"MODE=ws TPU_MINIMAX_M3_MK_WS_ATTN_C4_FUSED_OPT: {e}"]
+    if "pk" not in opt or opt & {"ai", "ip", "pair", "cs"}:
+        out.append(f"MODE=ws TPU_MINIMAX_M3_MK_WS_ATTN_C4_FUSED_OPT={over[FUSED_OPT_ENV]!r}: the c4 attention needs pk "
+                   "and none of ai / ip / pair / cs (the program picks in-call from the block scores itself)")
+    return out
 
 
 # TPU_MINIMAX_M3_MK_WS_R3_STACKS=1: the small stacks the program reads as [R, 1, N] f32 rows (norms, o_s, bias, s1, s2,
@@ -105,6 +143,10 @@ class WsCfg:
     moe: str = "tp"           # "tp" (dual: v5 over the TP stacks) | "ep" (EP routed over the EP stacks)
     ep: tuple = ()            # moe ep: (num_experts, local, groups, refine, skip_padded, chunk, slots)
     ka: tuple = ()            # KA segment (TPU_MINIMAX_M3_MK_WS_KA_LAYERS): (lo, hi exclusive, Kernel A copts); () off
+    # TPU_MINIMAX_M3_MK_WS_ATTN_C4: () = the c32 split attention (default, the flag-off config); else the c4
+    # attention with these fused from_scores statics (sorted items) and c4_env (sorted (name, value) trace env items)
+    c4: tuple = ()
+    c4_env: tuple = ()
 
 
 def _fit_rows(name: str, rows: list, first: int, hi=None) -> tuple:
@@ -244,6 +286,19 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
         bad = [b for b in ka_buckets if b not in mb.ws_program_buckets()]
         if bad:
             raise RuntimeError(f"MODE=ws TPU_MINIMAX_M3_MK_WS_KA_BUCKETS {bad}: not WS programs {mb.ws_program_buckets()}")
+    # ---- TPU_MINIMAX_M3_MK_WS_ATTN_C4: programs with the c4 attention (the hybrid)
+    c4_buckets = mb.ws_attn_c4_buckets()
+    c4_from, c4_over = (), {}
+    if c4_buckets:
+        c4_over = c4_trace_env()
+        bad = mb.ws_attn_c4_refusals(dict(os.environ))
+        bad += c4_arm_refusals(c4_buckets, mb.ws_program_buckets(), ka_cfg, ka_buckets, first, nl)
+        bad += c4_env_refusals(c4_over)
+        if bad:
+            raise RuntimeError("; ".join(dict.fromkeys(bad)))
+        _sm, _topk, init_blocks, local_blocks = a0.msa_config
+        c4_from = tuple(sorted(dict(init_blocks=int(init_blocks), local_blocks=int(local_blocks),
+                                    depth=int(envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS)).items()))
     if r3_on():
         S = mkb_layout._STACKS
         r3_build([S["oproj_s"], norm_hoist._STACKS[next(iter(nkeys))], S["ep_bias"], S["sh_gu_s"], S["sh_dn_s"],
@@ -256,14 +311,19 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
                   decode_rows=st["decode_rows"], eps=float(a0.q_norm.variance_epsilon), first=first, layers=nl,
                   rows0=rows0, sc_share=share, offs=tuple(offs), aux_rows=aux, ar=ar_map.get(t), moe=moe_kind,
                   ep=ep_geo + ((EP_SLOTS.get(t, 3),) if ep_geo else ()),
-                  ka=program_ka(t, ka_cfg, ka_buckets))
+                  ka=program_ka(t, ka_cfg, ka_buckets), **program_c4(t, c4_buckets, c4_from, c4_over))
         plan.ws_ops[t] = build_ws_op(plan.mesh, c, f"pallas::minimax_m3_mkb_ws_t{t}")
     plan.ws_cfg = {"first": first, "layers": nl, "aux": aux, "moe": moe_kind,
                    "ka_programs": tuple(b for b in ka_buckets if b in plan.ws_ops) if ka_cfg else ()}
+    if c4_buckets:  # flag off: no key (the old ws_cfg)
+        plan.ws_cfg["c4_programs"] = tuple(b for b in c4_buckets if b in plan.ws_ops)
     plan.ws_pad_ops = build_pad_ops(plan.mesh, plan.axis, sorted(set(mb.ws_pad_map().values())))
     logger.warning("[mkb] MODE=ws: layers %d..%d in one program per T %s (aux after %s, AR %s, offs %s, KA segment %s)",
                    first, first + nl - 1, sorted(plan.ws_ops), aux, ar_map, offs,
                    f"{ka_cfg[0]}..{ka_cfg[1] - 1} in T{list(plan.ws_cfg['ka_programs'])}" if ka_cfg else "off")
+    if c4_buckets:
+        logger.warning("[mkb] MODE=ws TPU_MINIMAX_M3_MK_WS_ATTN_C4: T%s programs run the c4 attention (from_scores %s, "
+                       "traced under %s)", list(plan.ws_cfg["c4_programs"]), dict(c4_from), c4_over)
     return nl
 
 
@@ -271,6 +331,30 @@ def program_ka(t: int, ka_cfg: tuple, ka_buckets) -> tuple:
     """WsCfg.ka of the T program: the KA segment only in TPU_MINIMAX_M3_MK_WS_KA_BUCKETS' programs, () elsewhere (the
     program is then the flag-off one: WsCfg equal, op body equal)."""
     return ka_cfg if (ka_cfg and t in ka_buckets) else ()
+
+
+def c4_arm_refusals(c4_buckets, programs, ka_cfg: tuple, ka_buckets, first: int, nl: int) -> list:
+    """TPU_MINIMAX_M3_MK_WS_ATTN_C4 against the armed program: each c4 bucket is a WS program, and the program is the
+    all-KA one (the KA segment covers layers first .. first + nl - 1 and the bucket is a KA program): the only
+    verified hybrid (ws_mb ws_period_kall_c4). B2 (no KA barrier skip) is forced in ws_body, B3 (no ONEBAR form) is
+    ws_attn_c4_refusals'."""
+    out = [f"TPU_MINIMAX_M3_MK_WS_ATTN_C4 {t}: not a WS program {tuple(programs)}" for t in c4_buckets
+           if t not in programs]
+    if not ka_cfg or (ka_cfg[0], ka_cfg[1]) != (first, first + nl):
+        got = "off" if not ka_cfg else f"{ka_cfg[0]}-{ka_cfg[1] - 1}"
+        out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: needs the all-KA program (TPU_MINIMAX_M3_MK_WS_KA_LAYERS="
+                   f"{first}-{first + nl - 1}, got {got})")
+    out += [f"TPU_MINIMAX_M3_MK_WS_ATTN_C4 {t}: not in TPU_MINIMAX_M3_MK_WS_KA_BUCKETS {list(ka_buckets)}"
+            for t in c4_buckets if t not in ka_buckets]
+    return out
+
+
+def program_c4(t: int, c4_buckets, c4_from: tuple, c4_over: dict) -> dict:
+    """WsCfg's c4 / c4_env of the T program: set only in TPU_MINIMAX_M3_MK_WS_ATTN_C4's programs, {} elsewhere (the
+    flag-off WsCfg: equal config, equal op)."""
+    if t not in c4_buckets:
+        return {}
+    return dict(c4=tuple(c4_from), c4_env=tuple(sorted(c4_over.items())))
 
 
 # EP tail gmm_decode_stream slots per T (a DMA pipeline depth: same bits): T96 needs 2 next to the program (AOT 12-16)
@@ -301,30 +385,41 @@ def ws_body(c: WsCfg):
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
 
     plan_fn = mb._c32_plan_fn(c.n // c.dcp, c.dcp, c.topk, c.decode_rows, c.hq)
+    c4 = bool(c.c4)
 
     def body(*args):
         it = iter(args)
         p = {nm: next(it) for nm in mb.C32_PLAN_OUT}
-        o = {nm: next(it) for nm in ws_args(c.moe, bool(c.ka))}
+        o = {nm: next(it) for nm in ws_args(c.moe, bool(c.ka), c4)}
         qkv0, res0 = o["qkv0"], o["res0"]
         t, h = res0.shape
         kv, idx, sc = o["kv"], o["idx"], o["sc"]
         kv1, idx1, sc1 = (stacked_ops.layer_view(x) for x in (kv, idx, sc))
-        sds = lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype)  # noqa: E731
-        cs_real, plan_real = jax.eval_shape(plan_fn, sds(o["sl"]), sds(o["bt"]), sds(o["cu"]),
-                                            jax.ShapeDtypeStruct((3,), I32), jax.ShapeDtypeStruct((t,), I32),
-                                            jax.ShapeDtypeStruct((1,), I32), jax.ShapeDtypeStruct((1,), I32),
-                                            jax.ShapeDtypeStruct((1, p["cos_sin"].shape[1]), p["cos_sin"].dtype),
-                                            sds(p["had"]), sds(kv1), sds(idx1), sds(sc1))
-        cut = lambda x, r: x[tuple(slice(0, d) for d in r.shape)]  # noqa: E731
-        leaves, tree = jax.tree_util.tree_flatten(plan_real)
-        vals = [cut(p[nm], r) for nm, r in zip(mb.C32_PLAN_OUT[1:-1], leaves[:-1])]
-        plan = jax.tree_util.tree_unflatten(tree, vals + [p["small_ok"].reshape(-1)[0] != 0])
-        cos_sin = cut(p["cos_sin"], cs_real)
+        if c4:
+            # the c4 attention's own step tables (C4Plan, under the c4 trace env). The c32 prologue op's outputs
+            # (served env, begin_step) give cos_sin (padded on dim 0 only: its width is T-independent) and this
+            # rank's vrank = lane * dcp + dcp rank, the program's me as in the c32 form; the DCP rank is vrank % dcp.
+            cos_sin = p["cos_sin"][:t]
+            me = p["vrank"].reshape(-1)[:1].astype(I32)
+            # one layer's caches for the statics (shapes only; the slices are dead), as _c32_plan_fn
+            plan = ws_period.c4_plan(o["sl"], o["bt"], o["cu"], o["dist"], me % c.dcp, kv[0], idx[0], t=t,
+                                     dcp=c.dcp, topk=c.topk, decode_rows=c.decode_rows, from_scores=dict(c.c4))
+        else:
+            sds = lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype)  # noqa: E731
+            cs_real, plan_real = jax.eval_shape(plan_fn, sds(o["sl"]), sds(o["bt"]), sds(o["cu"]),
+                                                jax.ShapeDtypeStruct((3,), I32), jax.ShapeDtypeStruct((t,), I32),
+                                                jax.ShapeDtypeStruct((1,), I32), jax.ShapeDtypeStruct((1,), I32),
+                                                jax.ShapeDtypeStruct((1, p["cos_sin"].shape[1]), p["cos_sin"].dtype),
+                                                sds(p["had"]), sds(kv1), sds(idx1), sds(sc1))
+            cut = lambda x, r: x[tuple(slice(0, d) for d in r.shape)]  # noqa: E731
+            leaves, tree = jax.tree_util.tree_flatten(plan_real)
+            vals = [cut(p[nm], r) for nm, r in zip(mb.C32_PLAN_OUT[1:-1], leaves[:-1])]
+            plan = jax.tree_util.tree_unflatten(tree, vals + [p["small_ok"].reshape(-1)[0] != 0])
+            cos_sin = cut(p["cos_sin"], cs_real)
+            me = plan.vrank.reshape(1).astype(I32)
         o_w = o["o_w"]
         geom = c32_layer.C32Geom(t=t, h=int(o_w.shape[-1]), nq_heads=c.hq, d=c.d, rotary=int(cos_sin.shape[1]),
                                  nq=int(qkv0.shape[1]), eps=c.eps, n=c.n, dcp=c.dcp, topk=c.topk)
-        me = plan.vrank.reshape(1).astype(I32)
         form = None if c.ar in (None, "flat") else (c.ar[5:] if c.ar.startswith("hier_") else c.ar)
         tab = _ar_tab(c.ar)
         gate = o["gate"]
@@ -362,8 +457,8 @@ def ws_body(c: WsCfg):
         res = ws_period.ws_period_call(
             plan, (o["sl"], o["bt"], o["cu"]), qkv0, res0, cos_sin, o["qkt"], kv, idx, sc, o_w, r3(o["o_s"]),
             _s_table(c.interpret), me, ep_ops, nxt_ops, period=period, geom=geom, ep=tm, ar_tab=tab,
-            interpret=c.interpret, alias_caches=c.interpret, ka_barrier_skip=True, ka_pre=True,
-            aux_rows=c.aux_rows, **kseg)
+            interpret=c.interpret, alias_caches=c.interpret, ka_barrier_skip=not c4, ka_pre=True,
+            aux_rows=c.aux_rows, **kseg, **({"attn": "c4"} if c4 else {}))
         qkv, resid = res[0], res[1]
         aux = res[-1] if c.aux_rows else jnp.zeros((1, t, h), BF16)
         return qkv, resid, aux
@@ -382,7 +477,7 @@ def _ar_tab(ar: str | None):
 def build_ws_op(mesh, c: WsCfg, name: str):
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
 
-    args = mb.C32_PLAN_OUT + ws_args(c.moe, bool(c.ka))
+    args = mb.C32_PLAN_OUT + ws_args(c.moe, bool(c.ka), bool(c.c4))
     iq, ir = args.index("qkv0"), args.index("res0")
     na = max(1, len(c.aux_rows))
 
@@ -392,8 +487,9 @@ def build_ws_op(mesh, c: WsCfg, name: str):
                 r.new_empty((na,) + tuple(r.shape), dtype=torch.bfloat16))
 
     spec = P(c.axis)
+    # c4 programs: traced under their own fused / indexer options (env_scope around the body and the fake only)
     return mb._jax_op(name, mesh, ws_body(c), args, tuple(spec for _ in args), (spec, spec, P(None, c.axis)), fake,
-                      over={})
+                      over=dict(c.c4_env) if c.c4 else {})
 
 
 def build_pad_ops(mesh, axis: str, dsts) -> dict:
@@ -434,7 +530,8 @@ def unpad_rows_body(y, like):
     return y[:like.shape[0]]
 
 
-def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.Tensor, ka: bool = False) -> list:
+def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.Tensor, ka: bool = False,
+             c4: bool = False) -> list:
     """The op's inputs for this step (the served stacks + the step's prologue tables / meta)."""
     from vllm.forward_context import get_forward_context
 
@@ -461,7 +558,7 @@ def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.
             attn.kv_cache.kv_cache, attn.index_cache.kv_cache, attn.scale_cache.kv_cache, norm_hoist._STACKS[qk_key],
             S["oproj_w"], r3_sub(S["oproj_s"]), r3_sub(norm_hoist._STACKS[n_key]), r3_sub(S["ep_bias"]),
             r3_sub(S["sh_gu_s"]), r3_sub(S["sh_dn_s"]), S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], *experts, S["qkv_w"],
-            r3_sub(S["qkv_s"]), *ka]
+            r3_sub(S["qkv_s"]), *ka, *([md.request_distribution] if c4 else [])]
 
 
 def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, residual: torch.Tensor,
@@ -479,7 +576,8 @@ def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, resi
         if lo < t < hi:
             prog = mb.ws_pad_map().get(b, b)
             op = plan.ws_ops[prog]
-    _, resid, aux = op(*operands(inner, plan, step, qkv0, res0, ka=prog in plan.ws_cfg.get("ka_programs", ())))
+    _, resid, aux = op(*operands(inner, plan, step, qkv0, res0, ka=prog in plan.ws_cfg.get("ka_programs", ()),
+                                 c4=prog in plan.ws_cfg.get("c4_programs", ())))
     for k, _ in enumerate(plan.ws_cfg["aux"]):
         aux_hidden_states.append(aux[k])
     # the last layer's qkv is a stand-in; the stream is the residual (the served final norm adds nothing)
