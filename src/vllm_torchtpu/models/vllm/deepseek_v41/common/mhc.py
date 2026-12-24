@@ -864,9 +864,9 @@ def shifted_post_pre(
         if pre_mix is None:
             pre_mix = _default_pre_mix(residual, hc_scale.dtype)
         if fuse_rms and norm_weight is not None:
-            from vllm_torchtpu.layers.adapter import fused_moe_ep
+            from vllm_torchtpu.models.vllm.deepseek_v41.v2 import split_proj_mhc
 
-            deferred_proj = fused_moe_ep.split_proj_mhc_pop_deferred_project_out(x)
+            deferred_proj = split_proj_mhc.pop_deferred_project_out(x)
             if deferred_proj is not None:
                 (
                     flat_new,
@@ -878,7 +878,7 @@ def shifted_post_pre(
                     g1,
                     rs0,
                     rs1,
-                ) = fused_moe_ep.split_proj_mhc_op()(
+                ) = split_proj_mhc.get_split_proj_mhc_op()(
                     *deferred_proj,
                     residual.flatten(1),
                     post_layer_mix,
@@ -895,7 +895,7 @@ def shifted_post_pre(
                     sinkhorn_repeat,
                     norm_eps,
                 )
-                fused_moe_ep.split_proj_mhc_set_routed((g0, g1, rs0, rs1))
+                split_proj_mhc.set_routed((g0, g1, rs0, rs1))
             else:
                 # The kernel reads only the residual's rows of a padded x.
                 op = get_shifted_post_pre_rms_op()

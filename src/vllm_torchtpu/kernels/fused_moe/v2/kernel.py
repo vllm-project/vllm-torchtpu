@@ -49,6 +49,9 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+# Mosaic scheduler hints for prefill FP4 builds: spread critical-path nodes,
+# allow DMA done rescheduling, and let register producers hoist up to 16 ops
+# to hide weight-widening latency without increasing VREG spill pressure.
 _PREFILL_FP4_MOSAIC_FLAGS = {
     "XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True,
     "XLA_TPU_RESCHEDULE_DMA_DONES": True,
@@ -160,7 +163,7 @@ def input_slots_for(input_key, rows_alloc):
     return slots if rows_alloc >= min_rows else OUT_PARITIES
 
 
-def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
+def tile_height_rungs(tile_m, rows_alloc=None, g_local=None, ep=None):
     """The ascending static tile heights a build emits, ending at tile_m.
 
     Equally spaced so that a tail tile's rounding-up waste is bounded by one
@@ -168,15 +171,12 @@ def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
     every commit offset is in -- so a tile_m that does not divide into whole
     ROWBLK steps keeps the single full height it had.
 
-    Only a TAIL tile is short, so the rungs pay in proportion to the share of
-    tiles that are tails, while their cost -- a copy of the FFN body in the
-    program text per rung -- is paid by every tile. A build gets them only
-    where a routed expert is expected to fit inside one tile, which is where
-    every tile is the tail: `rows_alloc` bounds the shard slab for the case
-    of every routed row landing on one shard, so `ep` shards' worth of it is
-    what a shard's `g_local` experts actually expect to hold.
-
+    The height ladder is enabled for every build whose tile_m divides cleanly
+    into ROWBLK steps (prefill and decode alike) so short tail tiles avoid
+    wasted compute. `rows_alloc`, `g_local`, and `ep` are retained as optional
+    parameters for compatibility with existing callers and tests.
     """
+    del rows_alloc, g_local, ep
     rungs = envs.MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE or HEIGHT_RUNGS
     step = tile_m // rungs
     if rungs < 2 or step % ROWBLK or step * rungs != tile_m:
@@ -189,17 +189,19 @@ def density_choices(
 ):
     """(tile height rungs, push_from_vmem) for a build.
 
-    Both assume a shard's rows spread over the slots that can hold them:
-    `occupied_slots` when given (an expert layout's staging slots never hold
-    rows), else all `g_local`. Counting empty slots would make experts look
-    sparser than they are and pick the full height ladder and the VMEM push
-    for loads whose hot experts carry several tiles.
+    The tile height ladder is always enabled when `tile_m` divides cleanly
+    into `ROWBLK` steps; only `push_from_vmem` depends on density, assuming a
+    shard's rows spread over the slots that can hold them (`occupied_slots`
+    when given, since an expert layout's staging slots never hold rows, else
+    all `g_local`). Counting empty slots would make experts look sparser than
+    they are and pick the VMEM push for loads whose hot experts carry several
+    tiles.
 
     `density_rows_alloc` is the slab the same token bucket gets without the
     layout's extra slots. The real slab carries alignment padding for every
-    physical slot, and at a bucket whose routed rows sit exactly on the
-    one-tile-per-expert bound that padding alone would flip the ladder; with
-    both given, a placed build makes the choices the unplaced build makes.
+    physical slot, and at a bucket whose routed rows sit on the one-tile-per-
+    expert bound that padding alone would flip `push_from_vmem`; with both
+    given, a placed build makes the same push choice as the unplaced build.
     """
     g_rows = g_local if occupied_slots is None else min(occupied_slots, g_local)
     rows = (
@@ -530,6 +532,12 @@ def expert_ffn_blockscale_fused(
     Avoids materializing full gate/up and down float32 accumulators in VMEM,
     reduces cross-lane max reductions to two per tile, and optionally pairs
     a partial tail K-block across two adjacent down output chunks.
+
+    Returns `(wire_rows, wire_scales)` matching `wire_row_and_scale` (where
+    `wire_scales` is None when `wire_dtype` is not FP8). When `w1s_tile` /
+    `w2s_tile` are supplied in place of `w1s_blocks` / `w2s_blocks`, each
+    reader `fn(b0, sz, n0, n1)` must return a `[sz, n1 - n0]` scale slice
+    starting at block `b0`, and the `*_override` dimensions are required.
     """
     n_blocks1 = (
         n_blocks1_override if n_blocks1_override is not None else w1s_blocks.shape[0]
@@ -894,6 +902,10 @@ def _build_fused_ep_moe_kernel(
     viewed per expert. Each slot then stages an expert's whole padded table
     and the FFN reads only its first K / rhs_qb rows, so the result is the
     unpadded build's bit for bit.
+
+    `lhs_split_rows`: row count of the first activation slab when gathered
+    activations arrive as a two-slab tuple `(lhs_hbm, lhs_hbm1)`; `0` means a
+    single activation slab.
     """
     if pad_scale_rows and weight_format != host.WeightFormat.FP4:
         raise ValueError(
@@ -1042,8 +1054,12 @@ def _build_fused_ep_moe_kernel(
     )
     # Large prefill FP4 buckets (not push_from_vmem) fuse the FFN epilogue,
     # stream scales on demand, trim padded weight slabs to fit nbuf=3, and
-    # unroll LHS layout conversion; decode buckets stay byte-identical.
-    prefill_fp4 = rhs_packed4 and not push_from_vmem
+    # unroll LHS layout conversion. All push_from_vmem builds (decode and
+    # small prefill buckets) stay byte-identical. Require lane-aligned inter
+    # so the fused gate/up slice at lane offset `inter` stays 128-aligned.
+    prefill_fp4 = (
+        rhs_packed4 and not push_from_vmem and inter % host.HIDDEN_LANE_BLOCK == 0
+    )
     trim_w1_cols = (
         w1_last_valid_column if (prefill_fp4 and trim_gate_up_padding) else None
     )
@@ -1058,9 +1074,7 @@ def _build_fused_ep_moe_kernel(
     )
     layout_rows = tuned_block_sizes.INPUT_LAYOUT_ROWS.get(input_key)
     if not rhs_packed4 or (
-        layout_rows is not None
-        and any(height % layout_rows for height in height_rungs)
-        and not (prefill_fp4 and tile_m % layout_rows == 0)
+        layout_rows is not None and any(height % layout_rows for height in height_rungs)
     ):
         layout_rows = None
     input_slots = 3 if interleave_inputs else OUT_PARITIES
@@ -2109,9 +2123,10 @@ def _build_fused_ep_moe_kernel(
                     wait_gather_window(copy_base, copy_slot)
 
                 def issue_input_chunk(column):
-                    # Static slices, no runtime branch/fori_loop in the DMA path.
-                    # Source groups occupy the first tile_m // 16 columns. Final LLO
-                    # must confirm their issue positions and available runway.
+                    # Static slices, no fori_loop in the DMA path (split-LHS
+                    # builds use a scalar pl.when branch per row to pick slab 0
+                    # vs slab 1). Source groups occupy the first tile_m // 16
+                    # columns. Final LLO must confirm their issue positions.
                     if column < tile_m // 16:
                         for r in range(16):
                             dst_row = column * 16 + r
@@ -2162,8 +2177,7 @@ def _build_fused_ep_moe_kernel(
                     if layout_rows is not None:
                         assert lhs_compute_vm is not None
                         if prefill_fp4:
-                            n_blks = (height + layout_rows - 1) // layout_rows
-                            for blk in range(n_blks):
+                            for blk in range(height // layout_rows):
                                 row = blk * layout_rows
                                 raw = lhs_vm[input_slot, pl.ds(row, layout_rows), :, :]
                                 lhs_compute_vm[pl.ds(row, layout_rows), :] = (
@@ -2203,9 +2217,7 @@ def _build_fused_ep_moe_kernel(
                     w1b_row = (
                         cast(jax.Ref, w1b_vm)[pl.ds(e, 1), :] if has_w1_bias else None
                     )
-                    if prefill_fp4:
-                        # Block scales and epilogue apply inside
-                        # expert_ffn_blockscale_fused.
+                    if rhs_packed4:
                         assert w1s_vm is not None and w2s_vm is not None
                         first_tile, last_tile = t == 0, t == n_tiles - 1
                         w1_block, w2_block = _fp4_block_readers(
@@ -2221,6 +2233,13 @@ def _build_fused_ep_moe_kernel(
                                 else None
                             ),
                         )
+                    else:
+                        w1_block = w2_block = None
+                    if prefill_fp4:
+                        # Block scales and epilogue apply inside
+                        # expert_ffn_blockscale_fused.
+                        assert w1s_vm is not None and w2s_vm is not None
+                        assert w1_block is not None and w2_block is not None
 
                         def _scale_tile(ref, b0, sz, n0, n1):
                             load_sz = host.U32_SUBLANE_TILE if pad_scale_rows else sz
@@ -2270,20 +2289,7 @@ def _build_fused_ep_moe_kernel(
                             # expert_ffn_blockscale, so the epilogues below must
                             # not apply w2s again.
                             assert w1s_vm is not None and w2s_vm is not None
-                            first_tile, last_tile = t == 0, t == n_tiles - 1
-                            w1_block, w2_block = _fp4_block_readers(
-                                slot,
-                                wait_slab=(
-                                    _slab_waiter(e, slot, first_tile)
-                                    if streams_weights
-                                    else None
-                                ),
-                                slab_retired=(
-                                    _start_next_gate_up(visit_i, slot, last_tile)
-                                    if starts_next_weights
-                                    else None
-                                ),
-                            )
+                            assert w1_block is not None and w2_block is not None
                             if pad_scale_rows:
                                 # The slot holds the padded table; the rows
                                 # past the last block are padding.
@@ -2543,8 +2549,10 @@ def _build_fused_ep_moe_kernel(
             # Remote pushes go per (expert, dest) at true length; run starts
             # stay aligned, so recv positions are unchanged. Each is predicated
             # on its own length: a zero-length REMOTE DMA must never issue.
-            for _ds in range(ep):
-                d = lax.rem(me + jnp.int32(1 + _ds), jnp.int32(ep))
+            # Rotate destination order from (me + 1) % ep so shards spread
+            # remote RDMA traffic across peers instead of converging on rank 0.
+            for hop in range(ep):
+                d = lax.rem(me + jnp.int32(1 + hop), jnp.int32(ep))
                 region_blocks = commit_len_sm[e, d]
                 src_block = contrib_off_sm[e, d]
                 dst_block = push_dst_sm[e, d]
@@ -2810,13 +2818,30 @@ def _build_fused_ep_moe_kernel(
                 disable_bounds_checks=True,
                 **compiler_kwargs,
             ),
+            # 6*M*K*N flops (gate, up, down = 3 GEMMs * 2 ops/MAC), M*N
+            # activation transcendentals, activation+wire row traffic, and
+            # 3*H*I weights per local expert (0.5 B/elem for packed FP4).
             cost_estimate=pl.CostEstimate(
                 flops=int(
                     6 * recv_rows * hidden * (logical_intermediate_size or inter)
                 ),
                 transcendentals=int(recv_rows * (logical_intermediate_size or inter)),
                 bytes_accessed=int(
-                    recv_rows * hidden * 2 + g_local * 3 * hidden * inter // 2
+                    recv_rows
+                    * hidden
+                    * (
+                        jnp.dtype(form.act_dtype).itemsize
+                        + jnp.dtype(form.wire_dtype).itemsize
+                    )
+                    + (
+                        g_local * 3 * hidden * inter // 2
+                        if rhs_packed4
+                        else g_local
+                        * 3
+                        * hidden
+                        * inter
+                        * jnp.dtype(form.weight_dtype).itemsize
+                    )
                 ),
             ),
             name=name,
@@ -2878,6 +2903,21 @@ def _build_fused_ep_moe_kernel(
                     f"{what}, and it is "
                     f"{'present' if operand is not None else 'absent'}"
                 )
+        is_split_operand = isinstance(act_q_gathered, tuple)
+        if is_split_operand != (lhs_split_rows > 0):
+            raise ValueError(
+                f"act_q_gathered split mismatch: got "
+                f"{'tuple' if is_split_operand else 'array'} for "
+                f"lhs_split_rows={lhs_split_rows}"
+            )
+        if is_split_operand and (
+            len(act_q_gathered) != 2 or act_q_gathered[0].shape[0] != lhs_split_rows
+        ):
+            raise ValueError(
+                f"Split act_q_gathered must be a 2-tuple with "
+                f"act_q_gathered[0].shape[0] == {lhs_split_rows}; got "
+                f"{tuple(a.shape for a in act_q_gathered)}"
+            )
         act_scale_arg = (
             (
                 act_scales.reshape(
@@ -3146,10 +3186,14 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=host.vmem_limit(), disable_bounds_checks=True
         ),
+        # 2*T*K*H flops (scale + accumulate); arrival wire reads + output writes.
         cost_estimate=pl.CostEstimate(
             flops=int(2 * t_local * topk * hidden),
             transcendentals=0,
-            bytes_accessed=int(t_local * topk * hidden + t_local * hidden * 2),
+            bytes_accessed=int(
+                t_local * topk * hidden * jnp.dtype(wire_dtype).itemsize
+                + t_local * hidden * jnp.dtype(out_dtype).itemsize
+            ),
         ),
         name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}",
     )

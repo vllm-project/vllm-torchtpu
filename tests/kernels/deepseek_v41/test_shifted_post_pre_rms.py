@@ -3,6 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax import export as jexport
 
 from vllm_torchtpu.kernels.deepseek_v41.mhc import shifted_post_pre_rms as mhc
 
@@ -76,8 +77,6 @@ def test_padded_tokens_equal_the_kernel_rows(tokens):
 @pytest.mark.cpu_test
 def test_sliced_return_fp8_exports_on_tpu7x():
     """Two-half sliced shifted_post_pre_rms with return_fp8 exports on TPU7x."""
-    from jax import export as jexport
-
     mesh = jax.sharding.AbstractMesh(
         (1,),
         ("x",),
@@ -134,3 +133,70 @@ def test_sliced_return_fp8_exports_on_tpu7x():
     assert exported.out_avals[5].shape == (1024, D)
     assert exported.out_avals[5].dtype == jnp.float8_e4m3fn
     assert exported.out_avals[6].shape == (1024, 1)
+
+
+@pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
+def test_sliced_return_fp8_matches_unsliced_and_rowquant_bitwise():
+    """Two-half sliced shifted_post_pre_rms + return_fp8 matches unsliced bitwise."""
+    from vllm_torchtpu.kernels.fused_moe.v2.kernel import rowquant_fp8
+
+    x, flat, post, comb, pre, weight, scale, base, norm = _inputs(2048)
+
+    def _unsliced(x, flat, post, comb, weight, scale, base, pre, norm):
+        return mhc.shifted_post_pre_rms(
+            x, flat, post, comb, weight, scale, base, pre, norm_weight=norm
+        )
+
+    def _sliced(x0, x1, flat, post, comb, weight, scale, base, pre, norm):
+        carry, q0, rs0 = mhc.shifted_post_pre_rms(
+            x0,
+            flat,
+            post,
+            comb,
+            weight,
+            scale,
+            base,
+            pre,
+            norm_weight=norm,
+            row_start=0,
+            row_count=1024,
+            return_fp8=True,
+            return_raw_carry=True,
+        )
+        *out5, q1, rs1 = mhc.shifted_post_pre_rms(
+            x1,
+            flat,
+            post,
+            comb,
+            weight,
+            scale,
+            base,
+            pre,
+            norm_weight=norm,
+            row_start=1024,
+            row_count=1024,
+            out_buffers_in=carry,
+            return_fp8=True,
+        )
+        return (
+            *out5,
+            jnp.concatenate([q0, q1], axis=0),
+            jnp.concatenate([rs0, rs1], axis=0),
+        )
+
+    ref5 = jax.jit(_unsliced)(x, flat, post, comb, weight, scale, base, pre, norm)
+    *got5, q_got, rs_got = jax.jit(_sliced)(
+        x[:1024], x[1024:], flat, post, comb, weight, scale, base, pre, norm
+    )
+    for r, g in zip(ref5, got5, strict=True):
+        np.testing.assert_array_equal(
+            np.ascontiguousarray(r).view(np.uint8),
+            np.ascontiguousarray(g).view(np.uint8),
+        )
+    q_ref, rs_ref = jax.jit(rowquant_fp8)(ref5[3])
+    np.testing.assert_array_equal(
+        np.asarray(q_got).view(np.uint8), np.asarray(q_ref).view(np.uint8)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(rs_got).view(np.uint32), np.asarray(rs_ref).view(np.uint32)
+    )

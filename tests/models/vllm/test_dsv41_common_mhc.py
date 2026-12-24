@@ -264,23 +264,210 @@ def test_aux_mean_preserves_tpu_reduction_order(tokens):
 @pytest.mark.cpu_test
 def test_split_proj_mhc_eligibility_and_state_lifecycle():
     """Split proj+mHC+all_gather activates for large prefill, never decode."""
-    from vllm_torchtpu.layers.adapter import fused_moe_ep
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import split_proj_mhc
 
-    assert not fused_moe_ep._is_split_eligible(128, *fused_moe_ep._split_halves(128))
-    assert not fused_moe_ep._is_split_eligible(288, *fused_moe_ep._split_halves(288))
-    s0, s1 = fused_moe_ep._split_halves(2048)
-    assert (s0, s1) == (1024, 1024)
-    assert fused_moe_ep._is_split_eligible(2048, s0, s1)
+    assert not split_proj_mhc.is_eligible_tokens(128)
+    assert not split_proj_mhc.is_eligible_tokens(288)
+    assert not split_proj_mhc.is_eligible_tokens(1024)
+    assert split_proj_mhc._split_halves(2048) == (1024, 1024)
+    assert split_proj_mhc.is_eligible_tokens(2048)
 
-    fused_moe_ep.split_proj_mhc_begin_layer()
-    dummy = torch.empty((4, 8))
-    ph = fused_moe_ep.split_proj_mhc_maybe_defer_project_out(dummy, 1, 2, 3, 4)
-    assert ph is not None
-    assert fused_moe_ep.split_proj_mhc_pop_deferred_project_out(ph) == (
-        dummy,
-        1,
-        2,
-        3,
-        4,
+    split_proj_mhc.begin_layer()
+    try:
+        dummy = torch.empty((4, 8))
+        ph = split_proj_mhc.maybe_defer_project_out(dummy, 1, 2, 3, 4)
+        assert ph is not None
+        assert split_proj_mhc.pop_deferred_project_out(ph) == (dummy, 1, 2, 3, 4)
+        split_proj_mhc.set_routed(("g0", "g1", "rs0", "rs1"))
+        assert split_proj_mhc.pop_routed() == ("g0", "g1", "rs0", "rs1")
+        split_proj_mhc.end_layer(check_empty=True)
+    finally:
+        split_proj_mhc.end_layer(check_empty=False)
+
+
+@pytest.mark.cpu_test
+def test_try_arm_layer_rejects_out_of_envelope_configs(monkeypatch):
+    """Unsupported head/hidden shapes or chip versions fall back instead of arming."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.kernels.quantized_matmul import tuned_block_sizes as tbs
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import split_proj_mhc
+
+    monkeypatch.setattr(tbs, "get_tpu_version", lambda: 7)
+
+    def _make_layer(*, heads=64, hidden=5120, hc_mult=4, csa2=True, fused_wo_b=True):
+        return SimpleNamespace(
+            use_sequence_parallel=False,
+            fuse_mhc_all_reduce=False,
+            hc_mult=hc_mult,
+            hidden_size=hidden,
+            attn=SimpleNamespace(
+                _csa2=csa2,
+                _fused_wo_b=fused_wo_b,
+                n_local_heads=heads,
+                head_dim=512,
+                wo_a=SimpleNamespace(
+                    weight=torch.empty((4096, 8192), dtype=torch.float8_e4m3fn),
+                    weight_scale=torch.empty((8192,), dtype=torch.float32),
+                ),
+                wo_b=SimpleNamespace(
+                    weight=torch.empty((8192, hidden), dtype=torch.float8_e4m3fn),
+                    weight_scale=torch.empty((hidden,), dtype=torch.float32),
+                ),
+            ),
+            ffn=SimpleNamespace(
+                experts=SimpleNamespace(
+                    routed_experts=SimpleNamespace(quant_method=object())
+                )
+            ),
+        )
+
+    assert not split_proj_mhc._layer_matches_kernel_envelope(_make_layer(heads=32))
+    assert not split_proj_mhc._layer_matches_kernel_envelope(_make_layer(hidden=4096))
+    assert not split_proj_mhc._layer_matches_kernel_envelope(_make_layer(csa2=False))
+    assert split_proj_mhc._layer_matches_kernel_envelope(_make_layer())
+
+    monkeypatch.setattr(tbs, "get_tpu_version", lambda: 6)
+    assert not split_proj_mhc._layer_matches_kernel_envelope(_make_layer())
+
+
+@pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x split overlap")
+def test_split_proj_mhc_local_matches_unsplit_bitwise_on_tpu7x():
+    """Two-half split projection + mHC + FP8 gather matches unsplit bitwise on v7."""
+    from jax.sharding import Mesh, PartitionSpec
+
+    from vllm_torchtpu.kernels.deepseek_v41.mhc import (
+        shifted_post_pre_rms as mhc_mod,
     )
-    fused_moe_ep.split_proj_mhc_end_layer(check_empty=True)
+    from vllm_torchtpu.kernels.fused_moe.v2.kernel import rowquant_fp8
+    from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (
+        get_tpu_version,
+    )
+    from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import (
+        deepseek_v41_mhc_op,
+    )
+    from vllm_torchtpu.layers.adapter.fused_moe_ep import EP_AXIS_NAME
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import (
+        csa2_adapter,
+        split_proj_mhc,
+    )
+
+    if get_tpu_version() != 7:
+        pytest.skip("Split output-projection + mHC overlap requires TPU v7")
+
+    devs = jax.devices()
+    mesh = Mesh(np.array(devs), (EP_AXIS_NAME,))
+    ep = len(devs)
+    t_loc, mult, dim = 2048, 4, 5120
+    ks = jax.random.split(jax.random.PRNGKey(23), 12)
+    out_g = (jax.random.normal(ks[0], (ep * t_loc, 64, 512)) * 0.2).astype(jnp.bfloat16)
+    wa = (jax.random.normal(ks[1], (4096, 8192)) * 0.1).astype(jnp.float8_e4m3fn)
+    sa = jax.random.uniform(ks[2], (8192,), minval=0.005, maxval=0.03)
+    wb = (jax.random.normal(ks[3], (8192, dim)) * 0.1).astype(jnp.float8_e4m3fn)
+    sb = jax.random.uniform(ks[4], (dim,), minval=0.005, maxval=0.03)
+    flat_g = (jax.random.normal(ks[5], (ep * t_loc, mult * dim)) * 0.5).astype(
+        jnp.bfloat16
+    )
+    post_g = jax.nn.sigmoid(jax.random.normal(ks[6], (ep * t_loc, mult, 1))) * 2.0
+    comb_g = jax.nn.softmax(jax.random.normal(ks[7], (ep * t_loc, mult, mult)), axis=-1)
+    pre_g = jax.nn.sigmoid(jax.random.normal(ks[8], (ep * t_loc, mult))) + 1e-6
+    w_mhc = mhc_mod.pack_mix_weight(
+        jax.random.normal(ks[9], (mult * (mult + 2), mult * dim)) * 0.01
+    )
+    sc_mhc = jnp.array([0.1, 0.2, 0.3], jnp.float32)
+    b_mhc = jax.random.normal(ks[10], (mult * (mult + 2),)) * 0.1
+    nw = (1.0 + 0.1 * jax.random.normal(ks[11], (dim,))).astype(jnp.bfloat16)
+
+    p, r = PartitionSpec(EP_AXIS_NAME), PartitionSpec()
+    in_sp = (p, r, r, r, r, p, p, p, r, r, r, p, r)
+    kw = dict(
+        rms_eps=1e-20,
+        pre_eps=1e-6,
+        sinkhorn_eps=1e-6,
+        post_multiplier=2.0,
+        repeats=20,
+        norm_eps=1e-6,
+    )
+
+    def _run_split(*args):
+        return split_proj_mhc._split_proj_mhc_local(*args, early_prep=False, **kw)
+
+    def _run_ref(
+        out_l,
+        wa_r,
+        sa_r,
+        wb_r,
+        sb_r,
+        flat_l,
+        post_l,
+        comb_l,
+        w_r,
+        sc_r,
+        b_r,
+        pre_l,
+        nw_r,
+    ):
+        po = csa2_adapter._project_out(out_l, wa_r, sa_r, wb_r, sb_r)
+        out5 = deepseek_v41_mhc_op._post_pre_rms_jax(
+            po,
+            flat_l,
+            post_l,
+            comb_l,
+            w_r,
+            sc_r,
+            b_r,
+            pre_l,
+            nw_r,
+            kw["rms_eps"],
+            kw["pre_eps"],
+            kw["sinkhorn_eps"],
+            kw["post_multiplier"],
+            kw["repeats"],
+            kw["norm_eps"],
+        )
+        q, rs = rowquant_fp8(out5[3])
+        s0 = t_loc // 2
+        g0 = jax.lax.all_gather(
+            q[:s0].reshape(s0, dim // 128, 128), EP_AXIS_NAME, axis=0, tiled=True
+        )
+        g1 = jax.lax.all_gather(
+            q[s0:].reshape(s0, dim // 128, 128), EP_AXIS_NAME, axis=0, tiled=True
+        )
+        return (
+            *out5,
+            jax.lax.bitcast_convert_type(g0, jnp.uint8),
+            jax.lax.bitcast_convert_type(g1, jnp.uint8),
+            rs[:s0],
+            rs[s0:],
+        )
+
+    args = (
+        out_g,
+        wa,
+        sa,
+        wb,
+        sb,
+        flat_g,
+        post_g,
+        comb_g,
+        w_mhc,
+        sc_mhc,
+        b_mhc,
+        pre_g,
+        nw,
+    )
+    got = jax.jit(
+        jax.shard_map(
+            _run_split, mesh=mesh, in_specs=in_sp, out_specs=(p,) * 9, check_vma=False
+        )
+    )(*args)
+    ref = jax.jit(
+        jax.shard_map(
+            _run_ref, mesh=mesh, in_specs=in_sp, out_specs=(p,) * 9, check_vma=False
+        )
+    )(*args)
+    for g, rf in zip(got, ref, strict=True):
+        np.testing.assert_array_equal(
+            np.ascontiguousarray(g).view(np.uint8),
+            np.ascontiguousarray(rf).view(np.uint8),
+        )

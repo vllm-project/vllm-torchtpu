@@ -98,25 +98,40 @@ def shifted_post_pre_rms(
     streamed square sums change the reference reduction order.
 
     Returns:
-        (residual [T,M*D], next_post [T,M,1], next_comb [T,M,M],
-        value [T,D], next_pre [T,M]). Value includes RMSNorm when
-        norm_weight [D] is supplied. Other keyword arguments are JIT-static.
-        One call: the gates are computed in the epilogue, and all of them move
-        as [M,T] HBM arrays by DMA inside the call (between layers the [T,M]
-        views are transposes of the next call's inputs, not copies).
-        ``early_prep`` builds tile 0's gate coefficients while the first
-        activation tiles are still in flight instead of after they land.
+        - Default (``return_fp8=False, return_raw_carry=False``):
+          ``(residual [T_total,M*D], next_post [T_total,M,1],
+          next_comb [T_total,M,M], value [T_total,D], next_pre [T_total,M])``.
+          Value includes RMSNorm when ``norm_weight [D]`` is supplied.
+        - ``return_fp8=True, return_raw_carry=False``: appends slice-local
+          FP8 quantized activations ``(q [t,D] fp8, row_scale [t,1] f32)``
+          (7 outputs total, where ``t = row_count or T_total``).
+        - ``return_raw_carry=True``: returns raw aliased HBM carry buffers
+          ``(residual, value, pre_raw [M,T_total], post_raw [M,T_total],
+          comb_raw [M,M,T_total])`` for a follow-up slice's ``out_buffers_in``;
+          when ``return_fp8=True`` is also set, returns ``(carry, q, row_scale)``.
+
+    Slicing (``row_count is not None``):
+        Processes contiguous rows ``[row_start, row_start + row_count)`` of
+        ``flat`` and the incoming gates; ``x`` must supply only the slice's
+        ``row_count`` rows. Rows outside the slice are untouched unless passed
+        in via ``out_buffers_in``.
+
+    Other keyword arguments are JIT-static. ``early_prep`` builds tile 0's
+    gate coefficients while the first activation tiles are still in flight
+    instead of after they land.
     """
-    # x may carry padding rows past the T rows of the residual: only the T
-    # real rows are read.
+    # x may carry padding rows past the T rows of the residual when unsliced;
+    # sliced calls pass exactly row_count slice-local rows.
     t_total, d = flat.shape[0], x.shape[1]
     t = t_total if row_count is None else row_count
     if row_count is not None:
         assert row_start % 128 == 0 and t % 128 == 0 and t_total % 128 == 0
         assert row_start >= 0 and row_start + t <= t_total
+        assert x.ndim == 2 and x.shape[0] == t
+    else:
+        assert x.ndim == 2 and x.shape[0] >= t
     if return_fp8:
         assert norm_weight is not None and t % 128 == 0
-    assert x.ndim == 2 and x.shape[0] >= t
     # Every op is per token except the block-diagonal mix, which multiplies a
     # group's rows together: pad rows only need to be finite (masked to zero).
     ragged = t % 32 != 0 and t <= 128
@@ -454,6 +469,9 @@ def shifted_post_pre_rms(
                                     keepdims=True,
                                 ),
                             )
+                        # Reproduces _row_scale / rowquant_fp8 in
+                        # kernels/fused_moe/v2/kernel.py (bf16 inverse scale,
+                        # bf16 multiply) so fused FP8 matches MoE quantization.
                         sc = amax / jnp.float32(448.0)
                         ok = jnp.isfinite(sc) & (sc > jnp.float32(0.0))
                         sc = jnp.where(ok, sc, jnp.float32(0.0))
@@ -660,7 +678,7 @@ def shifted_post_pre_rms(
         ),
         cost_estimate=pl.CostEstimate(
             flops=int(2 * t * width * mixes),
-            transcendentals=int(t * mixes * 20),
+            transcendentals=int(t * mixes * sinkhorn_repeat),
             bytes_accessed=int(4 * t * (width + d) + 2 * width * 128),
         ),
     )(

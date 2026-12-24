@@ -1611,3 +1611,68 @@ def test_fused_ep_padding_uses_stage_bounds_and_obeys_the_global_switch(
         assert torch.isneginf(routed[valid_rows:]).all()
     else:
         assert routed is logits
+
+
+def test_split_routed_op_skips_dynamic_eplb_and_rejects_expert_load(monkeypatch):
+    """arm_split_routed_op skips dynamic-EPLB layers and _build_op refuses both."""
+    built: list[dict] = []
+
+    def fake_build_op(*_args, **kwargs):
+        built.append(dict(kwargs))
+        return object()
+
+    fake_mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+    placed = torch.zeros((_STUB_EP, 1), dtype=torch.int32)
+    monkeypatch.setattr(bridge.expert_placement, "expert_slot_table", lambda *_: placed)
+    monkeypatch.setattr(
+        bridge.expert_placement, "physical_experts", lambda *_: _STUB_EP
+    )
+
+    # Static placement (no expert load): prebuild stashes recipe; arm builds sibling.
+    monkeypatch.setattr(bridge.expert_load_tap, "enabled", lambda: False)
+    op_ok = _prebuild(
+        _fp4_layer(), weight_format="fp4", rhs_qb=512, build_op=fake_build_op
+    )
+    assert op_ok is not None
+    assert len(built) == 1  # prebuild alone must not eagerly build split op
+    owner_ok = SimpleNamespace(**{bridge.FUSED_MOE_EP_OP_ATTR: op_ok})
+    with patch.object(bridge, "_build_op", side_effect=fake_build_op):
+        assert bridge.arm_split_routed_op(owner_ok, pop_routed=lambda: None) is not None
+    assert len(built) == 2 and built[-1].get("has_split_routed") is True
+
+    # Dynamic EPLB (placed + expert_load_tap enabled): must not arm split op.
+    built.clear()
+    monkeypatch.setattr(bridge.expert_load_tap, "enabled", lambda: True)
+    op_eplb = _prebuild(
+        _fp4_layer(), weight_format="fp4", rhs_qb=512, build_op=fake_build_op
+    )
+    assert op_eplb is not None
+    owner_eplb = SimpleNamespace(**{bridge.FUSED_MOE_EP_OP_ATTR: op_eplb})
+    with patch.object(bridge, "_build_op", side_effect=fake_build_op):
+        assert bridge.arm_split_routed_op(owner_eplb, pop_routed=lambda: None) is None
+    assert len(built) == 1
+
+    # Direct _build_op with both has_split_routed and has_expert_load must raise.
+    with (
+        patch(
+            "vllm_torchtpu.compilation.moe_preprocessing.prepare_moe_preprocessing",
+            return_value=None,
+        ),
+        pytest.raises(ValueError, match="has_split_routed.*has_expert_load"),
+    ):
+        bridge._build_op(
+            fake_mesh,
+            6,
+            True,
+            "silu",
+            tuple(range(_STUB_EP)),
+            True,
+            "fp4",
+            512,
+            "softmax",
+            False,
+            1.0,
+            False,
+            has_expert_load=True,
+            has_split_routed=True,
+        )

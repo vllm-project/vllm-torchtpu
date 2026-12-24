@@ -194,6 +194,10 @@ def _get_pinned_router_gate_cls(base_cls: type) -> type:
         return pinned
 
     class _PinnedRouterGate(base_cls):  # type: ignore[valid-type, misc]
+        # Mirrors upstream vllm GateLinear.forward (unquantized path: input
+        # cast to weight dtype when out_dtype is set, linear/matmul, cast to
+        # out_dtype, return (output, None) when return_bias is True) while
+        # attaching numbering-independent XLA memory coloring hints on prefill.
         def forward(self, x: torch.Tensor):
             w = getattr(self, "weight", None)
             if (
@@ -242,6 +246,8 @@ def _get_pinned_router_gate_cls(base_cls: type) -> type:
 
 
 class DeepseekV41DecoderLayer(upstream.DeepseekV4DecoderLayer):
+    _split_proj_mhc: bool = False
+
     def __init__(self, vllm_config, prefix: str = "", **kwargs) -> None:
         layer_idx = upstream.extract_layer_index(prefix)
         ced_enabled, ced_boundary = _ced_config(vllm_config)
@@ -264,28 +270,23 @@ class DeepseekV41DecoderLayer(upstream.DeepseekV4DecoderLayer):
     )
 
     def forward(self, *args, **kwargs):
-        from vllm_torchtpu.layers.adapter import fused_moe_ep
+        from . import split_proj_mhc
 
-        routed_experts = getattr(
-            getattr(getattr(self, "ffn", None), "experts", None),
-            "routed_experts",
-            None,
-        )
-        quant_method = getattr(routed_experts, "quant_method", None)
+        x = args[0] if args else kwargs.get("x")
         if (
-            not getattr(self, "use_sequence_parallel", False)
-            and not getattr(self, "fuse_mhc_all_reduce", False)
-            and getattr(self.attn, "_csa2", False)
-            and getattr(self.attn, "_fused_wo_b", False)
-            and fused_moe_ep.split_proj_mhc_armed_for(quant_method)
+            self._split_proj_mhc
+            and x is not None
+            and isinstance(x, torch.Tensor)
+            and x.ndim >= 1
+            and split_proj_mhc.is_eligible_tokens(x.shape[0])
         ):
-            fused_moe_ep.split_proj_mhc_begin_layer()
+            split_proj_mhc.begin_layer()
             try:
                 out = self._base_forward(*args, **kwargs)
             except BaseException:
-                fused_moe_ep.split_proj_mhc_end_layer(check_empty=False)
+                split_proj_mhc.end_layer(check_empty=False)
                 raise
-            fused_moe_ep.split_proj_mhc_end_layer(check_empty=True)
+            split_proj_mhc.end_layer(check_empty=True)
             return out
         return self._base_forward(*args, **kwargs)
 
@@ -539,6 +540,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     _current_host_inputs: HostEngramInputs | None = None
     _prefetched_uploads: dict[int, "PreparedEngramUpload"] | None = None
     _hbm_engram_cached: bool | None = None
+    _split_proj_mhc_armed_checked: bool = False
     # Device hashes handed to the stage that runs the HBM Engram layer.
     _stage_engram_hashes: torch.Tensor | None = None
 
@@ -851,6 +853,25 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                             gathered_hashes[:, engram.layer_hash_index]
                         )
 
+    def _arm_split_proj_mhc(self) -> None:
+        """Arm split projection+mHC+MoE overlap once after weights load."""
+        from . import split_proj_mhc
+
+        self._split_proj_mhc_armed_checked = True
+        layers = getattr(self, "layers", None)
+        start_layer = getattr(self, "start_layer", None)
+        end_layer = getattr(self, "end_layer", None)
+        if layers is None or start_layer is None or end_layer is None:
+            return
+        armed = 0
+        for layer_idx in range(start_layer, end_layer):
+            layer = layers[layer_idx]
+            if isinstance(layer, DeepseekV41DecoderLayer):
+                layer._split_proj_mhc = split_proj_mhc.try_arm_layer(layer)
+                armed += int(layer._split_proj_mhc)
+        if armed:
+            logger.info("Armed split_proj_mhc_ag overlap on %d decoder layers", armed)
+
     def forward(
         self,
         input_ids,
@@ -859,6 +880,8 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         inputs_embeds=None,
         lookback_token_ids=None,
     ):
+        if not getattr(self, "_split_proj_mhc_armed_checked", True):
+            self._arm_split_proj_mhc()
         if not self._raw_dma_enabled:
             return self._forward_impl(
                 input_ids,
@@ -1705,26 +1728,32 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             )
 
     def _install_router_input_pins(self) -> None:
-        """Install numbering-independent coloring hints on encoder MoE gates."""
+        """Install numbering-independent coloring hints on encoder layers."""
+        from vllm_torchtpu.models.vllm import vllm_model_wrapper_context
+
         from .sparse_mqa_indexer import register_indexer_ops
 
-        register_indexer_ops()
+        if vllm_model_wrapper_context._vllm_model_wrapper_context is not None:
+            register_indexer_ops()
         pinned = 0
+        split = self._engram_split_layer
         for layer_idx in range(
             self.start_layer, min(self._ced_boundary, self.end_layer)
         ):
-            ffn = getattr(self.layers[layer_idx], "ffn", None)
+            layer = self.layers[layer_idx]
+            attn = getattr(layer, "attn", None)
+            if attn is not None:
+                attn._pin_indexer_weights_hbm = split is not None and layer_idx < split
+            ffn = getattr(layer, "ffn", None)
             gate = getattr(ffn, "gate", None)
             if gate is None or not isinstance(gate, torch.nn.Module):
                 continue
             h_space, w_space = _router_pin_spaces(
                 layer_idx,
                 first_split=self._engram_first_split_layer,
-                split=self._engram_split_layer,
+                split=split,
                 ced_boundary=self._ced_boundary,
             )
-            if h_space < 0 and w_space < 0:
-                continue
             gate._router_pin_h_space = h_space
             gate._router_pin_w_space = w_space
             gate._router_pin_min_rows = _ROUTER_PIN_MIN_ROWS
