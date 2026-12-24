@@ -226,7 +226,7 @@ def merge_attn_lse_pair(
     Computes the exact combined output and log-sum-exp in float32, treating
     non-finite (``-inf``) LSE entries as zero weight (empty bank). Uses the
     same bf16 hi/lo weight split as ``_merge_received`` to preserve precision
-    when XLA lowers products.
+    when XLA lowers products. Two empty banks yield a zero output and ``-inf`` LSE.
 
     Args:
       out_a, out_b: ``[T, H, V]`` normalized attention outputs.
@@ -254,8 +254,9 @@ def merge_attn_lse_pair(
     wa = ea / safe_denom
     wb = eb / safe_denom
 
-    oa_f32 = out_a.to(torch.float32)
-    ob_f32 = out_b.to(torch.float32)
+    # An empty bank may contain NaNs even when its weight is zero.
+    oa_f32 = torch.where(finite_a.unsqueeze(-1), out_a, 0.0).to(torch.float32)
+    ob_f32 = torch.where(finite_b.unsqueeze(-1), out_b, 0.0).to(torch.float32)
     wa_hi = wa.to(torch.bfloat16).to(torch.float32)
     wa_lo = wa - wa_hi
     wb_hi = wb.to(torch.bfloat16).to(torch.float32)

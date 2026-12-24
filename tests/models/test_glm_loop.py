@@ -19,6 +19,7 @@ import pickle
 import sys
 import types
 from types import SimpleNamespace
+from unittest.mock import sentinel
 
 import numpy as np
 import pytest
@@ -115,6 +116,52 @@ def test_glm54_layout_expansion_and_weight_remapping() -> None:
     check_glm_loop_gate_weights(layout, good_gates)
     with pytest.raises(RuntimeError, match="missing damp gates"):
         check_glm_loop_gate_weights(layout, good_gates[:-1])
+
+
+def test_glm54_cropped_slot_buffers_and_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check actual Top-K storage and Cycle 1 source links without allocating MoE."""
+    from scripts.glm54_bench.prepare import build_config
+    from vllm_torchtpu.models.vllm.glm_loop import model
+
+    cfg = SimpleNamespace(**build_config())
+    layout = expand_glm_loop_config(cfg)
+    shared = torch.empty((2, cfg.index_topk), dtype=torch.int32, device="cpu")
+
+    def make_source(*, topk_indices_buffer, **kwargs):
+        return SimpleNamespace(
+            hidden_size=cfg.hidden_size,
+            routed_scaling_factor=1.0,
+            self_attn=SimpleNamespace(topk_indices_buffer=topk_indices_buffer),
+            input_layernorm=nn.Identity(),
+            post_attention_layernorm=nn.Identity(),
+            mlp=nn.Identity(),
+        )
+
+    # Keep the real later-cycle decoder so it binds the source modules itself.
+    monkeypatch.setattr(model, "DeepseekV2DecoderLayer", make_source)
+    monkeypatch.setattr(model, "DeepseekV2MLAAttention", SimpleNamespace)
+    monkeypatch.setattr(model, "GlmLoopLaterCycleMLAAttention", SimpleNamespace)
+    builder = model._GlmLoopSlotBuilder(sentinel.vllm_config, cfg, layout, shared)
+    layers = [builder.build(f"model.layers.{i}") for i in range(cfg.num_hidden_layers)]
+    assert len(layers) == 18
+    buffers = [layer.self_attn.topk_indices_buffer for layer in layers]
+    # Original layers 26 and 30 anchor separate Top-K tables for both cycles.
+    anchor26, anchor30 = buffers[4], buffers[8]
+    assert len({b.data_ptr() for b in (shared, anchor26, anchor30)}) == 3
+    for i in (0, 1, 2, 3, 16, 17):
+        assert buffers[i] is shared
+    for i in (4, 5, 6, 7, 10, 11, 12, 13):
+        assert buffers[i] is anchor26
+    for i in (8, 9, 14, 15):
+        assert buffers[i] is anchor30
+    for i in range(6):
+        src, dst = layers[4 + i], layers[10 + i]
+        assert dst.self_attn.source is src.self_attn
+        assert dst.mlp is src.mlp
+        assert dst.input_layernorm is src.input_layernorm
+        assert dst.post_attention_layernorm is src.post_attention_layernorm
 
 
 def test_kv_cache_options_toggle() -> None:
@@ -221,14 +268,14 @@ def test_dual_bank_lse_merge_and_dcp2_rank0_equivalence() -> None:
         np.testing.assert_allclose(combined_o.numpy(), exact_out, atol=1e-5, rtol=1e-5)
         np.testing.assert_allclose(combined_l.numpy(), exact_lse, atol=1e-5, rtol=1e-5)
 
-    # Also test empty rank-0 prefix (-inf LSE) merges cleanly with window + rank 1
+    # Both the empty prefix and the masked window can contain undefined values.
     l_p0_empty = np.full_like(l_p0, -np.inf)
-    exact_no_p0, _ = _bank_attn(
+    exact_no_p0, lse_no_p0 = _bank_attn(
         q, np.concatenate([k_p1, k_win], axis=1), np.concatenate([v_p1, v_win], axis=1)
     )
     r0_o, r0_l = merge_rank0_window_lse(
         torch.tensor(True),
-        torch.zeros_like(torch.from_numpy(o_p0)),
+        torch.full_like(torch.from_numpy(o_p0), torch.nan),
         torch.from_numpy(l_p0_empty),
         torch.from_numpy(o_win),
         torch.from_numpy(l_win),
@@ -237,11 +284,21 @@ def test_dual_bank_lse_merge_and_dcp2_rank0_equivalence() -> None:
         torch.tensor(False),
         torch.from_numpy(o_p1),
         torch.from_numpy(l_p1),
-        torch.from_numpy(o_win),
+        torch.full_like(torch.from_numpy(o_win), torch.nan),
         torch.from_numpy(l_win),
     )
-    combined_o, _ = merge_attn_lse_pair(r0_o, r0_l, r1_o, r1_l)
+    torch.testing.assert_close(r1_o, torch.from_numpy(o_p1))
+    combined_o, combined_l = merge_attn_lse_pair(r0_o, r0_l, r1_o, r1_l)
     np.testing.assert_allclose(combined_o.numpy(), exact_no_p0, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(combined_l.numpy(), lse_no_p0, atol=1e-5, rtol=1e-5)
+
+
+def test_dual_bank_empty_heads_return_zero_and_negative_infinity() -> None:
+    out = torch.tensor([[[torch.nan], [2.0]]], dtype=torch.bfloat16)
+    lse = torch.tensor([[-torch.inf, 0.0]])
+    merged, merged_lse = merge_attn_lse_pair(out, lse, out, lse)
+    torch.testing.assert_close(merged, torch.tensor([[[0.0], [2.0]]], dtype=out.dtype))
+    torch.testing.assert_close(merged_lse, torch.logaddexp(lse, lse))
 
 
 def test_small_scale_glm_loop_forward_numerical_parity() -> None:
