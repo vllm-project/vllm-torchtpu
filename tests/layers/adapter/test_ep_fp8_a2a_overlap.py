@@ -393,3 +393,33 @@ def test_fp8_weight_moe_dispatch_overlap_end_to_end_parity(
         (logits_ref.argmax(dim=-1) == logits_cand.argmax(dim=-1)).float().mean()
     )
     assert match_rate >= 0.95, f"greedy argmax match_rate={match_rate}"
+
+
+def test_glm_loop_cycle0_fused_layer_preserves_c1b_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GlmLoopCycle0DecoderLayer fused path must still invoke C1b overlap hook."""
+    from vllm_torchtpu.models.vllm.glm_loop import model as glm_model
+
+    called: list[str] = []
+
+    def _fake_overlap(layer, orig_fn, positions, hidden_states, residual, l4=None):
+        called.append("overlap")
+        return orig_fn(positions, hidden_states, residual, l4)
+
+    def _fake_fused(layer, positions, hidden_states, residual, l4=None):
+        called.append("fused")
+        return hidden_states, residual if residual is not None else hidden_states
+
+    monkeypatch.setattr(
+        glm_model, "run_shared_expert_overlap_decoder_layer", _fake_overlap
+    )
+    monkeypatch.setattr(glm_model, "_forward_glm_loop_decoder_layer", _fake_fused)
+
+    layer = object.__new__(glm_model.GlmLoopCycle0DecoderLayer)
+    layer._tpu_fused_mlp_mode = "moe_shared"
+    x = torch.zeros(4, 16, dtype=torch.bfloat16)
+    pos = torch.arange(4, dtype=torch.int32)
+    out, res = glm_model.GlmLoopCycle0DecoderLayer.forward(layer, pos, x, x)
+    assert called == ["overlap", "fused"]
+    assert torch.equal(out, x) and torch.equal(res, x)

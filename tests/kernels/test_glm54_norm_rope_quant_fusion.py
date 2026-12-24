@@ -39,7 +39,7 @@ def _cosine_and_max_abs(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
 def _make_fp8_linear_weights(
     rng: np.random.Generator, k: int, n: int
 ) -> tuple[jax.Array, jax.Array]:
-    w_f32 = rng.standard_normal((k, n)).astype(np.float32) * 0.05
+    w_f32 = (rng.standard_normal((k, n)) / np.sqrt(float(k))).astype(np.float32)
     abs_max = np.maximum(np.max(np.abs(w_f32), axis=0), 1e-6)
     fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
     w_s = (abs_max / fp8_max).astype(np.float32)

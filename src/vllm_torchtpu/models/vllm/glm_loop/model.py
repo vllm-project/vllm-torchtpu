@@ -385,6 +385,17 @@ def _forward_glm_loop_decoder_layer(
 class GlmLoopCycle0DecoderLayer(DeepseekV2DecoderLayer):
     """Cycle 0 / prelude / coda decoder layer sharing fused norm+quant execution."""
 
+    def _forward_fused(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        llama_4_scaling: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _forward_glm_loop_decoder_layer(
+            self, positions, hidden_states, residual, llama_4_scaling
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -396,8 +407,13 @@ class GlmLoopCycle0DecoderLayer(DeepseekV2DecoderLayer):
             getattr(self, "_tpu_fused_attn_in", None) is not None
             or getattr(self, "_tpu_fused_mlp_mode", None) is not None
         ):
-            return _forward_glm_loop_decoder_layer(
-                self, positions, hidden_states, residual, llama_4_scaling
+            return run_shared_expert_overlap_decoder_layer(
+                self,
+                self._forward_fused,
+                positions,
+                hidden_states,
+                residual,
+                llama_4_scaling,
             )
         return super().forward(positions, hidden_states, residual, llama_4_scaling)
 
