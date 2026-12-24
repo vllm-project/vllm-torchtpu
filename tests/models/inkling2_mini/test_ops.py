@@ -36,7 +36,12 @@ from vllm_torchtpu.models.inkling2_mini.kernels import (
     rel_sink_attention,
     short_conv,
 )
-from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
+from vllm_torchtpu.models.inkling2_mini.ops import (
+    attention,
+    attn_res,
+    head_exchange,
+    sconv,
+)
 from vllm_torchtpu.models.inkling2_mini.ops import q_rel_sink as q_rel_sink_op
 
 _HEAD_DIM = 128
@@ -1421,6 +1426,13 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
             )  # fmt: skip
             assert y.shape == x.shape and rest == [None, None]
 
+        heads = torch.empty(4, t, 8, dtype=torch.bfloat16)
+        gate = torch.empty(t, 32, dtype=torch.bfloat16)
+        for flipped in (True, False):
+            weight = torch.empty((32, 24) if flipped else (24, 32))
+            out = head_exchange.gated_head_output(heads, gate, weight, flipped)
+            assert out.shape == (t, 24) and out.dtype == heads.dtype
+
         tp_size, rank = 4, torch.empty(1, dtype=torch.int32)
         shard = torch.empty(t // tp_size, 32, dtype=torch.bfloat16)
         exchanged = sconv.inkling2_exchange_rows(
@@ -1470,3 +1482,46 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
         )
         assert [(o.shape, o.dtype) for o in outs] == [(h.shape, h.dtype)] * 3
         assert [(r.shape, r.dtype) for r in new_rms] == [(inv_rms.shape, inv_rms.dtype)]
+
+
+# --- sequence-parallel attention: gated output on the returned head blocks -----
+
+
+def _gated_head_output_inputs(size: int = 4, rows: int = 8, width: int = 16):
+    keys = jax.random.split(jax.random.key(0), 3)
+    hidden = 24
+    heads = jax.random.normal(keys[0], (size, rows, width), jnp.float32)
+    gate = jax.random.normal(keys[1], (rows, size * width), jnp.float32)
+    weight = jax.random.normal(keys[2], (size * width, hidden), jnp.float32) * 0.1
+    return [x.astype(jnp.bfloat16) for x in (heads, gate, weight)]
+
+
+def _gated_head_output_reference(heads, gate, weight):
+    """The stacked form: the blocks side by side in head order, gated, then
+    the output projection, in float64."""
+    stacked = np.concatenate(list(np.asarray(heads, np.float64)), axis=-1)
+    gate = np.asarray(gate, np.float64)
+    return (stacked / (1 + np.exp(-gate))) @ np.asarray(weight, np.float64)
+
+
+@pytest.mark.parametrize("flipped", [True, False])
+def test_gated_head_output_matches_stacked_blocks(flipped: bool) -> None:
+    heads, gate, weight = _gated_head_output_inputs()
+    w = weight if flipped else weight.T
+    got = head_exchange.gated_head_output_jax(heads, gate, w, int(flipped))
+    assert got.dtype == jnp.bfloat16 and got.shape == (heads.shape[1], weight.shape[1])
+    want = _gated_head_output_reference(heads, gate, weight)
+    np.testing.assert_allclose(np.asarray(got, np.float64), want, rtol=2e-2, atol=2e-2)
+
+
+def test_gated_head_output_tolerance_catches_block_order() -> None:
+    """Blocks taken in the wrong order (rank r's heads read as rank r+1's)."""
+    heads, gate, weight = _gated_head_output_inputs()
+    got = head_exchange.gated_head_output_jax(
+        jnp.roll(heads, 1, axis=0), gate, weight, 1
+    )
+    want = _gated_head_output_reference(heads, gate, weight)
+    with pytest.raises(AssertionError):
+        np.testing.assert_allclose(
+            np.asarray(got, np.float64), want, rtol=2e-2, atol=2e-2
+        )

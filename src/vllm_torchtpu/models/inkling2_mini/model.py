@@ -113,7 +113,7 @@ from .conv_state import (
     runtime_metadata,
 )
 from .hf_config import Inkling2LoopTextConfig
-from .ops import all_reduce, attention, attn_res, q_rel_sink
+from .ops import all_reduce, attention, attn_res, head_exchange, q_rel_sink
 from .ops.lm_head import Inkling2LMHeadMethod, fp32_accumulate_matmul_nt
 from .quant import Inkling2Mxfp8MoEMethod, ring_replicated_experts
 
@@ -1017,11 +1017,21 @@ class Inkling2Attention(nn.Module):
             )
         k, v, _ = self._conv_kv(k, v, dyn_taps, caches, sync=sync)
         out = self._attend(q, k, v, rel, sink.float(), caches)
-        # [size, rows, heads * head_dim] back to the rows' owners, who stack
-        # the ranks' heads in head order (a concatenation: the TPU export
-        # refuses the reshape of a transpose at a symbolic row count).
+        # [size, rows, heads * head_dim] back to the rows' owners.
         out = out.reshape(size, rows, self.num_heads * self.head_dim)
-        out = torch.cat(shard.exchange(out).unbind(0), dim=-1)
+        out = shard.exchange(out)
+        if isinstance(rows_proj.out.quant_method, UnquantizedLinearMethod):
+            # The op does the linear's (bias-free) matmul itself, on the
+            # weight in whichever layout UnquantizedLinearMethod left it.
+            return head_exchange.gated_head_output(
+                out,
+                gate,
+                rows_proj.out.weight,
+                getattr(rows_proj.out, WEIGHT_FLIPPED_ATTR, False),
+            )
+        # The ranks' heads stacked in head order (a concatenation: the TPU
+        # export refuses the reshape of a transpose at a symbolic row count).
+        out = torch.cat(out.unbind(0), dim=-1)
         out = (out.float() * torch.sigmoid(gate.float())).to(dtype)
         out, _ = rows_proj.out(out)
         return out
