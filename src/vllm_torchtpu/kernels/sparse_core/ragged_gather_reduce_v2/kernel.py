@@ -353,7 +353,9 @@ def _col_kernel(
     src_idx_slice = refs.scratch.src_indices_vmem[row_slice]
     prev_dst_vals_vec = refs.scratch.prev_dst_val_vmem[row_slice]
 
-    @plsc.parallel_loop(0, cfg.col_chunk_size, step=num_simd_lanes)
+    @plsc.parallel_loop(
+        0, cfg.col_chunk_size, step=num_simd_lanes, unroll=cfg.col_loop_unroll
+    )
     def col_loop(col_compute_offset: jax.Array):
         col_slice = pl.ds(col_compute_offset, num_simd_lanes)
         # Running sum, seeded by the carry from the previous sub-chunk.

@@ -19,8 +19,10 @@ SIMD lanes. `Config.num_column_partitions` and `ragged_gather_reduce_v2` are
 copied from `kernels/sparse_core/ragged_gather_reduce_v2/` (config.py and
 wrapper.py) at 498a0df735; changes: the legal-partitioning loop drops its
 lane-alignment condition, a hidden size that needs padding pads to a width
-with few column chunks (`aligned_hidden_size`), and the wrapper pads x's
-columns to that width. The kernel itself is the shared one.
+with few column chunks (`aligned_hidden_size`), the wrapper pads x's columns
+to that width, and the column chunk and its compute loop are sized for this
+model (`max_col_chunk_size`, `col_loop_unroll`). The kernel itself is the
+shared one.
 """
 
 import dataclasses
@@ -42,6 +44,17 @@ from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
 
 class Config(config.Config):
+    # A whole column partition (2 x 1408 at hidden 2688) is one chunk, so each
+    # reduced row leaves in one scatter DMA instead of one per chunk, and the
+    # unrolled compute loop overlaps its rows' loads.
+    @property
+    def max_col_chunk_size(self) -> int:
+        return 1536
+
+    @property
+    def col_loop_unroll(self) -> int:
+        return 4
+
     @property
     def num_column_partitions(self) -> int:
         """Calculates the number of row partitions."""
@@ -104,8 +117,9 @@ class Config(config.Config):
         each partition in the fewest column chunks, narrowest first.
 
         Each column chunk is one gather pipeline pass, and a partition width
-        with no large lane-multiple divisor runs many small ones: 1408 = 11 x
-        128 columns go in 11 chunks of 128, 1536 in 2 of 768.
+        with no large lane-multiple divisor under `max_col_chunk_size` runs
+        many small ones (at a 1024 cap: 1408 = 11 x 128 columns in 11 chunks
+        of 128, 1536 in 2 of 768).
         """
         num_lanes = self.tpu_info.num_lanes
         num_partitions = self.num_column_partitions

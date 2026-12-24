@@ -40,9 +40,9 @@ to XLA's all-reduce. Larger steps keep vLLM's all-reduce.
 non-gated activation, the unquantized MoE method pads the up-only w13 as one
 half, and the EP combine uses `kernels/ragged_gather_reduce_v2.py`, a copy of
 the SparseCore kernel's config and wrapper that pads hidden sizes of an odd
-lane-tile count (2688 = 21 x 128) to whole column partitions that gather in
-few chunks (3072). The down projection's output is allocated at that width,
-so the combine pads nothing.
+lane-tile count (2688 = 21 x 128) to whole column partitions (2816), each
+gathered as one chunk by an unrolled compute loop. The down projection's
+output is allocated at that width, so the combine pads nothing.
 Gated MoE layers, the only kind other models build, keep the shared path.
 It also caps RPA v3's default decode KV block (`adapter/attention.py`) at
 6144 tokens: the block is a static tile every decode request computes over in

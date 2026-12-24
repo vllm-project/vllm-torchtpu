@@ -102,14 +102,16 @@ def patch_gmm_combine_width() -> None:
     """Allocate moe_gmm's down projection at the EP combine's row width.
 
     The SparseCore combine (`kernels/ragged_gather_reduce_v2.py`) gathers rows
-    padded to whole column partitions of few gather chunks (2688 -> 3072). A down
+    padded to whole column partitions of few gather chunks (2688 -> 2816). A down
     projection output allocated that wide needs no pad copy of the whole routed
     buffer; its extra columns are never written, every consumer in `moe_gmm`
     keeps columns apart, and `fused_moe_func` slices the result to hidden. Only
     while that combine is installed (`patch_ragged_gather_reduce_v2`), on a chip
     whose SparseCore it runs on; the up projection (the call with the
-    activation) is unchanged. Decode batches, which never reach that combine,
-    keep the width too: their one-hot combine measured faster at it. Without
+    activation) is unchanged. Decode batches that run `moe_gmm` (the served
+    decode buckets run the TP decode experts instead) never reach that
+    combine and keep the width too: their one-hot combine measured faster at
+    a padded width (2816 or 3072) than at 2688. Without
     EP, `moe_gmm` combines with no pad to save, so it reads the wider rows.
     """
     from vllm_torchtpu.layers.core import fused_moe_gmm

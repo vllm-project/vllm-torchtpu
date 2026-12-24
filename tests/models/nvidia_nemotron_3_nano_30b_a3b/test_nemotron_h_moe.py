@@ -210,9 +210,9 @@ def _v5e_info():
 @pytest.mark.parametrize(
     ("tpu_info", "hidden", "rows", "width"),
     [
-        (_tpu7x_info, 2688, 6 * 8192, 3072),
+        (_tpu7x_info, 2688, 6 * 8192, 2816),
         (_tpu7x_info, 2048, 6 * 8192, 2048),
-        (_tpu7x_info, 2688, 6 * 32, 3072),
+        (_tpu7x_info, 2688, 6 * 32, 2816),
         (_v5e_info, 2688, 6 * 8192, 2688),
     ],
     ids=["padded", "aligned", "decode_batch", "no_sparse_core"],
@@ -296,8 +296,8 @@ def test_moe_gmm_down_projection_writes_the_combine_width(monkeypatch, use_ep):
         onehot_moe_permute_threshold=threshold,
     )
 
-    assert calls == [("relu2_no_mul", None), (None, 3072)]
-    assert actual.shape == (num_tokens, 3072)
+    assert calls == [("relu2_no_mul", None), (None, 2816)]
+    assert actual.shape == (num_tokens, 2816)
     np.testing.assert_allclose(
         np.asarray(actual[:, :hidden]),
         np.asarray(

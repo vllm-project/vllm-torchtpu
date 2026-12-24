@@ -236,6 +236,16 @@ class Config:
         return self.aligned_hidden_size // self.num_column_partitions
 
     @property
+    def max_col_chunk_size(self) -> int:
+        """Upper bound on `col_chunk_size`."""
+        return _CostModelConstants.MAX_COL_CHUNK_SIZE
+
+    @property
+    def col_loop_unroll(self) -> int:
+        """Unroll factor of the kernel's per-column-chunk compute loop."""
+        return 1
+
+    @property
     def col_chunk_size(self) -> int:
         """Picks the column chunk size the inner pipeline gathers at a time.
 
@@ -251,7 +261,7 @@ class Config:
         max_safe_col = (target_bytes // bytes_per_col // num_lanes) * num_lanes
 
         # Larger chunk sizes cause larger pipeline bubbles, so cap it.
-        max_safe_col = min(max_safe_col, _CostModelConstants.MAX_COL_CHUNK_SIZE)
+        max_safe_col = min(max_safe_col, self.max_col_chunk_size)
 
         start_col = (min(self.col_size, max_safe_col) // num_lanes) * num_lanes
         for chunk in range(start_col, num_lanes - 1, -num_lanes):
