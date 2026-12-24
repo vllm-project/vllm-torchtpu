@@ -297,7 +297,8 @@ def replay_from_peer(
     subgroup compiles and the others replay it.
     """
     timeout_s = getattr(_peer_wait, "timeout_s", 0.0)
-    deadline = time.monotonic() + timeout_s
+    started = time.monotonic()
+    deadline = started + timeout_s
     allowed = getattr(_peer_wait, "allowed_dirs", None)
     seen_inodes: set[tuple[int, int]] = set()
     peer_failed_other = False
@@ -307,9 +308,10 @@ def replay_from_peer(
         failed = peer_failed(compiler, key, fingerprint, allowed_dirs=allowed)
         if failed is not None:
             logger.info(
-                "[TpuCompilerAdaptor] %s: its owner could not save it; "
-                "compiling it here instead of waiting",
+                "[TpuCompilerAdaptor] %s: its owner could not save it "
+                "after waiting %.3fs; compiling it here",
                 failed,
+                time.monotonic() - started,
             )
             return None
         if allowed is None and peer_failed(compiler, key, None) is not None:
@@ -317,6 +319,14 @@ def replay_from_peer(
             break
         time.sleep(poll_s)
         paths = compiler._peer_paths(key, allowed_dirs=allowed)
+    if timeout_s > 0:
+        logger.info(
+            "[TpuCompilerAdaptor] Peer artifact lookup for %s: "
+            "elapsed=%.3fs found=%s",
+            key,
+            time.monotonic() - started,
+            bool(paths),
+        )
     replayed = try_replay_paths(
         compiler, paths, graph, was_wrapped, fingerprint, seen_inodes
     )
@@ -334,17 +344,32 @@ def replay_from_peer(
     owner = compiler._claim(key, fingerprint, run_id)
     if owner == mine:
         return None
+    owner_started = time.monotonic()
     while not os.path.exists(owner):
         if owner_failed(owner, fingerprint):
             logger.info(
-                "[TpuCompilerAdaptor] %s: its owner could not save it; "
-                "compiling it here instead of waiting",
+                "[TpuCompilerAdaptor] %s: its owner could not save it "
+                "after waiting %.3fs; compiling it here",
                 owner,
+                time.monotonic() - owner_started,
             )
             return None
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if now >= deadline:
+            logger.info(
+                "[TpuCompilerAdaptor] Timed out waiting for %s: "
+                "owner_wait=%.3fs total_wait=%.3fs",
+                owner,
+                now - owner_started,
+                now - started,
+            )
             return None
         time.sleep(poll_s)
+    logger.info(
+        "[TpuCompilerAdaptor] Found subgroup artifact %s after %.3fs",
+        owner,
+        time.monotonic() - owner_started,
+    )
     return try_replay_paths(
         compiler, [owner], graph, was_wrapped, fingerprint, seen_inodes
     )

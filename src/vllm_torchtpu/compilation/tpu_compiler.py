@@ -899,6 +899,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         graph: fx.GraphModule,
         example_inputs: list[Any],
         size: int | None = None,
+        *,
+        key: str | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -961,8 +963,9 @@ class TpuCompilerAdaptor(CompilerInterface):
                     e,
                 )
         logger.info(
-            "[TpuCompilerAdaptor] Backend call finished: backend=%.3fs "
+            "[TpuCompilerAdaptor] Backend call finished for %s: backend=%.3fs "
             "bundle=%.3fs serializable=%s",
+            key,
             backend_finished - started,
             time.monotonic() - backend_finished,
             entry is not None,
@@ -1043,7 +1046,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         graph, copied again only if a fallback recompile is needed.
         """
         with executable_reload.track_compilation() as compile_tracker:
-            compiled_fn, entry = self._run_backend(graph, example_inputs, size=size)
+            compiled_fn, entry = self._run_backend(
+                graph, example_inputs, size=size, key=key
+            )
 
         def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
             assert key is not None and save_path is not None
@@ -1125,7 +1130,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         # compiles, so `graph` is no longer a pristine input.
         fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
         compiled_fn, entry = self._run_backend(
-            fallback_graph, example_inputs, size=size
+            fallback_graph, example_inputs, size=size, key=key
         )
         if saved:
             assert save_path is not None
