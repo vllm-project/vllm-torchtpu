@@ -249,6 +249,9 @@ def qk_norm_rope(
     if gate:
         out_specs.append(pl.BlockSpec((tile, m.q_dim), lambda i: (i, 0)))
         out_shape.append(jax.ShapeDtypeStruct((num_tokens, m.q_dim), qkv.dtype))
+    # The pipeline copies qkv's head blocks from HBM; left to XLA, it stages
+    # the whole projection in VMEM by a copy it waits on before the call.
+    qkv = pltpu.with_memory_space_constraint(qkv, memory_space=pltpu.HBM)
     name = f"qk_norm_rope-t{tile}-h{num_q_heads}-kv{num_kv_heads}-d{head_dim}"
     if kv_dtype is not None:
         name += "-q8"
