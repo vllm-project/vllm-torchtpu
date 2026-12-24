@@ -145,6 +145,27 @@ def test_model_declares_the_float32_conv_state_of_the_tpu_mixer():
     assert ours == (torch.float32, *upstream[1:])
 
 
+def test_config_defaults_turn_on_vocab_parallel_sampling_unless_set():
+    from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.config import (
+        apply_defaults,
+    )
+    from vllm_torchtpu.runner import distributed_sampling
+
+    default = SimpleNamespace(additional_config={})
+    apply_defaults(default)
+    user = SimpleNamespace(additional_config={"tpu_vocab_parallel_sampling": "off"})
+    apply_defaults(user)
+
+    assert (
+        distributed_sampling.get_vocab_parallel_sampling_config(default)
+        is distributed_sampling.VocabParallelSamplingConfig.ALL
+    )
+    assert (
+        distributed_sampling.get_vocab_parallel_sampling_config(user)
+        is distributed_sampling.VocabParallelSamplingConfig.OFF
+    )
+
+
 def test_every_plan_equals_its_snapshot():
     snapshots = {
         path.stem: json.loads(path.read_text())

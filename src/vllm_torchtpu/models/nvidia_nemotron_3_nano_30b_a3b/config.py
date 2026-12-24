@@ -44,6 +44,9 @@ _TPU_COMPILE_DEFAULTS = {
 
 
 def apply_defaults(vllm_config: VllmConfig) -> None:
+    # runner.utils imports torch_tpu and vLLM's scheduler: kept off plugin load.
+    from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
+
     additional = cast("dict[str, Any]", vllm_config.additional_config)
     section = additional.setdefault(compile_options.SECTION, {})
     # Any other type is the user's, and compile_options.get rejects it.
@@ -53,6 +56,10 @@ def apply_defaults(vllm_config: VllmConfig) -> None:
     # Every TP worker's host loop sits on the decode step's dispatch chain, and
     # an unpinned worker can drive its chip from the far NUMA node.
     additional.setdefault(cpu_pinning.KEY, True)
+    # Each TP rank samples its own vocabulary shard and only per-row
+    # candidates cross TP, instead of every rank gathering and sampling the
+    # full [rows, vocab] logits (runner/distributed_sampling.py).
+    additional.setdefault(VOCAB_PARALLEL_SAMPLING_KEY, "all")
 
 
 class TPUNemotronHForCausalLMConfig(VerifyAndUpdateConfig):

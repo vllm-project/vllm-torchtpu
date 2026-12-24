@@ -205,7 +205,9 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 ### Vocab-parallel sampling
 
 `--additional-config '{"tpu_vocab_parallel_sampling": "<mode>"}'` selects
-vocabulary-parallel LM-head sampling (off by default, `"off"`):
+vocabulary-parallel LM-head sampling (off by default, `"off"`; the NemotronH
+config hook, `models/nvidia_nemotron_3_nano_30b_a3b/config.py`, defaults it to
+`"all"`):
 
 - `"greedy"` enables vocabulary-parallel argmax on all-greedy steps without
   logprobs, structured outputs, `min_tokens`, or `repetition_penalty`.
