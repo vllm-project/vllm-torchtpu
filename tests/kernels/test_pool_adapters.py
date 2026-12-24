@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -140,9 +141,15 @@ def test_copy_blocks_replaces_a_pair_outside_the_pool_by_the_null_pair(mode):
 @pytest.mark.parametrize(
     "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
 )
-def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(mode, debug_checks):
+@pytest.mark.parametrize("max_slots", [None, 1], ids=["batched-slots", "single-slot"])
+def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(
+    monkeypatch, mode, debug_checks, max_slots
+):
     """Run the real copy kernel (TPU or CPU interpret mode) across padded
-    src == dst pairs, overlapping chains, duplicate dst entries, and empty inputs."""
+    src == dst pairs, overlapping chains, duplicate dst entries, and empty
+    inputs on both the batched multi-slot and single-slot paths."""
+    if max_slots is not None:
+        monkeypatch.setattr(pool_adapters, "_COPY_BATCH_MAX_SLOTS", max_slots)
     interpret = mode == "interpret"
     with (
         jax.default_device(jax.devices("cpu")[0])
@@ -184,6 +191,8 @@ def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(mode, debug_chec
             empty = jnp.zeros((0,), dtype=jnp.int32)
             out_empty = pool_adapters.copy_blocks(pool, empty, empty)
             np.testing.assert_array_equal(np.asarray(out_empty), before)
+        if interpret:
+            assert ipc.races is not None and not ipc.races.races_found
 
 
 def _collect_unconditional_prims(jaxpr):
@@ -244,8 +253,16 @@ def test_copy_blocks_gates_dmas_on_src_ne_dst_and_skips_empty_launch(
     assert len(pallas_eqns) == 1
 
     kernel_jaxpr = pallas_eqns[0].params["jaxpr"]
+    grid = pallas_eqns[0].params["grid_mapping"].grid
     uncond_prims = _collect_unconditional_prims(kernel_jaxpr)
     all_prims = _collect_all_prims(kernel_jaxpr)
+    if len(pool_shape) == 5:  # small-block -> batched grid=(1,) loop
+        assert grid == (1,)
+        assert any(p in uncond_prims for p in ("scan", "while"))
+    else:  # large-block -> single-slot grid=(na,) path
+        assert grid == (4,)
+        assert all_prims.count("dma_start") == 2
+        assert all_prims.count("dma_wait") == 2
     assert "dma_start" not in uncond_prims
     assert "dma_wait" not in uncond_prims
     assert "dma_start" in all_prims
@@ -291,10 +308,14 @@ def test_copy_blocks_unchecked_interpret_skips_oob_noop_and_catches_oob_copy(na)
 @pytest.mark.parametrize(
     "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
 )
-def test_copy_blocks_hazards_and_multibatch(mode, debug_checks):
+@pytest.mark.parametrize("max_slots", [None, 1], ids=["batched-slots", "single-slot"])
+def test_copy_blocks_hazards_and_multibatch(monkeypatch, mode, debug_checks, max_slots):
     """Verify exact sequential semantics across multi-batch overflow (>8 pairs),
     RAW chains, WAW overwrites, WAR shifts/swaps, RAR broadcasts, and mixed
-    random fuzz sequences on both TPU and CPU interpret mode (detect_races)."""
+    random fuzz sequences on both batched and single-slot paths (TPU + CPU
+    interpret with detect_races)."""
+    if max_slots is not None:
+        monkeypatch.setattr(pool_adapters, "_COPY_BATCH_MAX_SLOTS", max_slots)
     interpret = mode == "interpret"
     nb_big = 16
     with (
@@ -324,7 +345,7 @@ def test_copy_blocks_hazards_and_multibatch(mode, debug_checks):
             ([3] * 10, [0, 1, 2, 4, 5, 6, 7, 8, 9, 10]),
             # 3-way swap via temp slot (WAR + RAW within same batch)
             ([0, 1, 3], [3, 0, 1]),
-            # Random fuzz with dense hazards and ~25% no-ops
+            # Random fuzz with dense hazards and ~1/16 (~6%) no-ops
             (
                 rng.integers(0, nb_big, size=36).tolist(),
                 rng.integers(0, nb_big, size=36).tolist(),
@@ -345,11 +366,13 @@ def test_copy_blocks_hazards_and_multibatch(mode, debug_checks):
                 for s, d in zip(src_list, dst_list):
                     expected[d] = expected[s]
                 np.testing.assert_array_equal(np.asarray(out), expected)
+        if interpret:
+            assert ipc.races is not None and not ipc.races.races_found
 
 
-def test_copy_batch_slots_respects_8mib_cap_and_na():
-    """Verify static batch slot selection stays within <= 8 MiB scratch."""
-    cases = [
+@pytest.mark.parametrize(
+    ("shape", "na", "expected"),
+    [
         ((NB, 64, 2, 2, 128), 128, 8),  # 64 KiB -> 8
         ((NB, 128, 4, 2, 128), 128, 8),  # 256 KiB -> 8
         ((NB, 128, 16, 2, 128), 128, 8),  # 1 MiB -> 8
@@ -358,10 +381,12 @@ def test_copy_batch_slots_respects_8mib_cap_and_na():
         ((NB, 64, 128, 4, 2, 128), 128, 1),  # 16 MiB -> 1
         ((NB, 64, 2, 2, 128), 3, 3),  # capped by na
         ((NB, 64, 2, 2, 128), 1, 1),  # single pair -> single-slot
-    ]
-    for shape, na, expected in cases:
-        pool = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
-        assert pool_adapters._copy_batch_slots(pool, na) == expected
+    ],
+)
+def test_copy_batch_slots_respects_8mib_cap_and_na(shape, na, expected):
+    """Verify static batch slot selection stays within <= 8 MiB scratch."""
+    pool = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+    assert pool_adapters._copy_batch_slots(pool, na) == expected
 
 
 def test_copy_blocks_debug_check_raises_on_the_host():

@@ -521,11 +521,10 @@ def _copy_batch_slots(pool, na: int) -> int:
     Bounded to <= 8 MiB of VMEM scratch (half of the smallest TPU's 16 MiB
     VMEM) purely from static block byte size so CPU-only TPU lowering does not
     call `pltpu.get_tpu_info()`. Blocks larger than 4 MiB use 1 slot (already
-    bandwidth-bound and kept within `vmem_capacity_bytes // 2`).
+    bandwidth-bound; row copies also size their step within
+    `vmem_capacity_bytes // 2`).
     """
     block_bytes = math.prod(pool.shape[1:]) * jnp.dtype(pool.dtype).itemsize
-    if block_bytes <= 0:
-        return 1
     return min(
         na,
         _COPY_BATCH_MAX_SLOTS,
