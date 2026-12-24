@@ -4882,7 +4882,12 @@ class TPUModelRunner(GPUModelRunner):
         if self.scheduler_config.async_scheduling:
             self._unmap_disjoint_async_results()
         if scheduler_output.total_num_scheduled_tokens == 0:
-            if self.is_pp_loop_stage() and not self._dp_lockstep_enabled():
+            pp_loop = getattr(self, "_pp_loop", None)
+            if (
+                pp_loop is not None
+                and pp_loop.plan.is_loop_stage
+                and not self._dp_lockstep_enabled()
+            ):
                 self._drain_pp_loop_pending()
             if (
                 self.scheduler_config.async_scheduling
@@ -4931,9 +4936,10 @@ class TPUModelRunner(GPUModelRunner):
         local_cannot_use_top_tokens = (
             0 if self._local_greedy_top_tokens_eligible() else 1
         )
+        pp_loop = getattr(self, "_pp_loop", None)
         local_pre_drain_pp_loop = int(
-            self._pp_loop is not None
-            and self._pp_loop.needs_pre_drain(scheduler_output.finished_req_ids)
+            pp_loop is not None
+            and pp_loop.needs_pre_drain(scheduler_output.finished_req_ids)
         )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
             scheduler_output.total_num_scheduled_tokens,
@@ -4948,10 +4954,14 @@ class TPUModelRunner(GPUModelRunner):
             local_cannot_use_top_tokens=local_cannot_use_top_tokens,
             local_pre_drain_pp_loop=local_pre_drain_pp_loop,
         )
-        if self.is_pp_loop_stage() and (
-            self._dp_step_pre_drain_pp_loop
-            if self._dp_lockstep_enabled()
-            else bool(local_pre_drain_pp_loop)
+        if (
+            pp_loop is not None
+            and pp_loop.plan.is_loop_stage
+            and (
+                self._dp_step_pre_drain_pp_loop
+                if self._dp_lockstep_enabled()
+                else bool(local_pre_drain_pp_loop)
+            )
         ):
             self._drain_pp_loop_pending()
         self._dp_step_num_chunks = target_num_chunks
@@ -9138,8 +9148,9 @@ class TPUModelRunner(GPUModelRunner):
                 self.cache_config.block_size, self.max_num_tokens, False
             )
             rows |= set(chunk_buckets(self.max_num_tokens, granularity))
-        if self._pp_loop is not None:
-            return self._pp_loop.hbm_reserve_bytes(
+        pp_loop = getattr(self, "_pp_loop", None)
+        if pp_loop is not None:
+            return pp_loop.hbm_reserve_bytes(
                 self.max_num_tokens,
                 envs.TPU_PP_HANDOFF_DEPTH,
                 sum(rows),
@@ -9157,8 +9168,9 @@ class TPUModelRunner(GPUModelRunner):
         self._add_pipeline_chunk_buckets()
         # Once the token buckets are final.
         model_hooks(self).before_capture(self)
-        if self._pp_loop is not None:
-            self._pp_loop.build_handoff(
+        pp_loop = getattr(self, "_pp_loop", None)
+        if pp_loop is not None:
+            pp_loop.build_handoff(
                 self.device,
                 self.max_num_tokens,
                 depth=envs.TPU_PP_HANDOFF_DEPTH,
