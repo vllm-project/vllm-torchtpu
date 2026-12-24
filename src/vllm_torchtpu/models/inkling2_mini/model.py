@@ -87,6 +87,9 @@ from vllm_torchtpu.distributed.collectives import all_to_all
 from vllm_torchtpu.distributed.ep_mesh import device_sorted_group
 from vllm_torchtpu.distributed.mesh_utils import get_cp_group_layout
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+    optimization_barrier_op,
+)
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
@@ -607,6 +610,9 @@ class Inkling2Attention(nn.Module):
             if sequence_parallel
             else None
         )
+        # Built here, not in the traced forward: Dynamo cannot trace building
+        # a jax_op.
+        self.gate_fence = optimization_barrier_op() if sequence_parallel else None
 
     def stack_q_rel_sink(self) -> None:
         """Builds the decode kernel's (``ops/q_rel_sink.py``) stacked copies of
@@ -892,8 +898,11 @@ class Inkling2Attention(nn.Module):
         runs there over all rows, and a second all-to-all returns each row's
         head outputs for the gate and the output projection."""
         rows_proj = self.rows
-        assert rows_proj is not None
+        assert rows_proj is not None and self.gate_fence is not None
         rows, dtype, size = xq.shape[0], xq.dtype, shard.size
+        # Unfused from the gating after the exchange, so the gate's matmul can
+        # run while the head outputs are in flight.
+        gate = self.gate_fence(rows_proj("gate_attn", xq))
         q = rows_proj("wq_du", xq).view(rows, -1, self.head_dim)
         q = l2_clip(q, self.qk_clip, rows_proj.q_scale).to(dtype)
         rel = rows_proj("wr_du", xq).view(rows, q.shape[1], -1)
@@ -944,7 +953,6 @@ class Inkling2Attention(nn.Module):
         # refuses the reshape of a transpose at a symbolic row count).
         out = out.reshape(size, rows, self.num_heads * self.head_dim)
         out = torch.cat(shard.exchange(out).unbind(0), dim=-1)
-        gate = rows_proj("gate_attn", xq)
         out = (out.float() * torch.sigmoid(gate.float())).to(dtype)
         out, _ = rows_proj.out(out)
         return out
