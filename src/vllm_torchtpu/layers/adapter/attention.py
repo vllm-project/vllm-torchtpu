@@ -17,7 +17,7 @@ import functools
 import inspect
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, Literal, cast, get_args
 
 import jax
 import torch
@@ -31,6 +31,7 @@ from vllm.config import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
 )
+from vllm.config.kv_transfer import KVProducer, KVTransferConfig
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -47,7 +48,6 @@ from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
 from vllm_torchtpu import envs
-from vllm_torchtpu.additional_config_schema import parse_section
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -59,6 +59,10 @@ from vllm_torchtpu.distributed.dcp import (
     get_or_create_dcp_mesh,
 )
 from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
+from vllm_torchtpu.distributed.kv_transfer.connector_names import (
+    MULTI_CONNECTORS,
+    RAIDEN_PD_CONNECTOR_NAMES,
+)
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
@@ -116,6 +120,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
+from vllm_torchtpu.platforms.additional_config_schema import parse_section
 from vllm_torchtpu.tpu_info import get_chip_version
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -322,6 +327,25 @@ def _batched_rpa_kernel_pages(
     return [128, 256]
 
 
+def _raiden_pd_producer(transfer: KVTransferConfig | None) -> bool:
+    """Whether ``transfer`` runs the Raiden P/D connector as a producer, as the
+    connector's worker reads it (``is_kv_producer``, so ``kv_producer`` or
+    ``kv_both``) from its own config: ``transfer`` itself when it names the
+    connector, or the child that names it in a multi-connector."""
+    if transfer is None:
+        return False
+    if transfer.kv_connector in RAIDEN_PD_CONNECTOR_NAMES:
+        return transfer.is_kv_producer
+    if transfer.kv_connector not in MULTI_CONNECTORS:
+        return False
+    children = (transfer.kv_connector_extra_config or {}).get("connectors", [])
+    return any(
+        child.get("kv_connector") in RAIDEN_PD_CONNECTOR_NAMES
+        and child.get("kv_role") in get_args(KVProducer)
+        for child in children
+    )
+
+
 def check_kv_transfer_page(
     vllm_config: VllmConfig,
     layout: VllmKVCacheLayout,
@@ -333,8 +357,9 @@ def check_kv_transfer_page(
     and so does a page the engine applies but cannot run, so the engine stops
     before its workers load the model: a page outside its batched-RPA kernel
     page list, and on an engine with prefill context parallelism a page that
-    ``cp_kv_cache_interleave_size`` does not divide or, on a prefill
-    (``kv_producer``) engine, a page other than that interleave size. A page
+    ``cp_kv_cache_interleave_size`` does not divide or, on an engine whose
+    Raiden P/D connector is a producer (``kv_producer`` or ``kv_both``), a
+    page other than that interleave size. A page
     the engine will not apply is logged once. Only the batched-RPA backend
     (``--attention-backend CUSTOM``) pages by the setting. An engine with
     ``--kv-offloading-size`` counts as having KV transfer: vLLM builds its KV
@@ -390,14 +415,13 @@ def check_kv_transfer_page(
             f"{interleave}; the PCP streaming kernel needs a page that the "
             "interleave size divides."
         )
-    transfer = vllm_config.kv_transfer_config
-    producer = transfer is not None and transfer.kv_role == "kv_producer"
-    if producer and page != interleave:
+    if _raiden_pd_producer(vllm_config.kv_transfer_config) and page != interleave:
         raise ValueError(
             f"{setting}={page} differs from cp_kv_cache_interleave_size="
-            f"{interleave}; the seq-on-lane Raiden transfer of a prefill "
-            "(kv_producer) engine with prefill context parallelism needs the "
-            "page equal to the interleave size."
+            f"{interleave}; the seq-on-lane Raiden transfer of an engine with "
+            "prefill context parallelism whose Raiden connector is a producer "
+            "(kv_producer or kv_both) needs the page equal to the interleave "
+            "size."
         )
 
 

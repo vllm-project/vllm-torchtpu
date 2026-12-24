@@ -39,7 +39,7 @@ import dataclasses
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from vllm_torchtpu.additional_config_schema import parse_section
+from vllm_torchtpu.platforms.additional_config_schema import parse_section
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
