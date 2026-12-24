@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+import pickle
+import sys
+import types
 from types import SimpleNamespace
 
 import numpy as np
@@ -434,3 +437,86 @@ def test_small_scale_glm_loop_forward_numerical_parity() -> None:
                 h_t = h_t + attn_t + (h_t + attn_t) @ wff
 
             np.testing.assert_allclose(h_t.float().numpy(), h_ref, atol=atol, rtol=rtol)
+
+
+def test_glm_loop_control_plane_hooks_are_picklable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spawn multiprocessing pickles SpeculativeConfig.hf_config_override."""
+
+    class _DummyPretrainedConfig:
+        def __init__(self, **kwargs):
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+        def update(self, mapping):
+            for k, v in mapping.items():
+                setattr(self, k, v)
+
+    class _DummyVerifyAndUpdateConfig:
+        pass
+
+    class _DummySpeculativeConfig:
+        @staticmethod
+        def hf_config_override(hf_config, transformers_mtp_overrides=None):
+            return ("orig", hf_config, transformers_mtp_overrides)
+
+    try:
+        from vllm.config.speculative import SpeculativeConfig as spec_cls
+    except Exception:
+        tf_mod = types.ModuleType("transformers")
+        tf_mod.PretrainedConfig = _DummyPretrainedConfig  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "transformers", tf_mod)
+
+        for mod_name in (
+            "vllm",
+            "vllm.model_executor",
+            "vllm.model_executor.models",
+            "vllm.model_executor.models.config",
+            "vllm.config",
+            "vllm.config.speculative",
+        ):
+            if mod_name not in sys.modules:
+                monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
+        sys.modules["vllm.model_executor.models.config"].VerifyAndUpdateConfig = (  # type: ignore[attr-defined]
+            _DummyVerifyAndUpdateConfig
+        )
+        sys.modules["vllm.config.speculative"].SpeculativeConfig = (  # type: ignore[attr-defined]
+            _DummySpeculativeConfig
+        )
+        spec_cls = _DummySpeculativeConfig
+
+    import vllm_torchtpu.models.vllm.glm_loop.config as glm_cfg
+
+    orig_saved = glm_cfg._ORIG_SPEC_HF_CONFIG_OVERRIDE
+    orig_attr = spec_cls.__dict__["hf_config_override"]
+    try:
+        glm_cfg._patch_speculative_hf_config_override()
+        # Idempotent second call must not wrap again or clobber saved orig.
+        first_orig = glm_cfg._ORIG_SPEC_HF_CONFIG_OVERRIDE
+        glm_cfg._patch_speculative_hf_config_override()
+        assert glm_cfg._ORIG_SPEC_HF_CONFIG_OVERRIDE is first_orig
+
+        override_fn = spec_cls.hf_config_override
+        assert override_fn is glm_cfg._patched_hf_config_override
+        assert "<locals>" not in override_fn.__qualname__
+        assert pickle.loads(pickle.dumps(override_fn)) is override_fn
+        assert (
+            pickle.loads(pickle.dumps(glm_cfg._patched_is_deepseek_mla))
+            is glm_cfg._patched_is_deepseek_mla
+        )
+
+        # Verify glm_loop override behavior and non-glm_loop delegation.
+        text_cfg = glm_cfg.GlmLoopTextConfig()
+        loop_cfg = glm_cfg.GlmLoopConfig(text_config=text_cfg)
+        mtp_cfg = override_fn(loop_cfg)
+        assert mtp_cfg.model_type == "glm_loop_mtp"
+        assert mtp_cfg.num_hidden_layers == 78
+        assert mtp_cfg.architectures == ["GlmLoopMTPModel"]
+
+        if spec_cls is _DummySpeculativeConfig:
+            other = SimpleNamespace(model_type="llama")
+            assert override_fn(other, None) == ("orig", other, None)
+    finally:
+        spec_cls.hf_config_override = orig_attr
+        glm_cfg._ORIG_SPEC_HF_CONFIG_OVERRIDE = orig_saved

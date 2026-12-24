@@ -37,6 +37,9 @@ logger = init_logger(__name__)
 
 GLM_LOOP_MODEL_TYPES = ("glm_loop", "glm_loop_text", "glm_loop_mtp")
 
+_ORIG_IS_DEEPSEEK_MLA: Any = None
+_ORIG_SPEC_HF_CONFIG_OVERRIDE: Any = None
+
 
 class GlmLoopTextConfig(PretrainedConfig):
     """Physical GLM-5.4 decoder configuration (``model_type = glm_loop_text``)."""
@@ -360,7 +363,19 @@ def _register_hf_configs() -> None:
             _CONFIG_REGISTRY[model_type] = cls
 
 
+def _patched_is_deepseek_mla(self: Any) -> bool:
+    model_type = getattr(self.hf_text_config, "model_type", None)
+    if model_type in GLM_LOOP_MODEL_TYPES:
+        return getattr(self.hf_text_config, "kv_lora_rank", None) is not None
+    assert _ORIG_IS_DEEPSEEK_MLA is not None
+    return _ORIG_IS_DEEPSEEK_MLA(self)
+
+
+_patched_is_deepseek_mla._glm_loop_patched = True  # type: ignore[attr-defined]
+
+
 def _patch_model_arch_convertor() -> None:
+    global _ORIG_IS_DEEPSEEK_MLA
     from vllm.transformers_utils import model_arch_config_convertor as conv_mod
 
     if "glm_loop_mtp" not in conv_mod.MODEL_ARCH_CONFIG_CONVERTORS:
@@ -371,84 +386,89 @@ def _patch_model_arch_convertor() -> None:
     base_cls = conv_mod.ModelArchConfigConvertorBase
     if getattr(base_cls.is_deepseek_mla, "_glm_loop_patched", False):
         return
-    orig_is_deepseek_mla = base_cls.is_deepseek_mla
-
-    def _patched_is_deepseek_mla(self) -> bool:
-        model_type = getattr(self.hf_text_config, "model_type", None)
-        if model_type in GLM_LOOP_MODEL_TYPES:
-            return getattr(self.hf_text_config, "kv_lora_rank", None) is not None
-        return orig_is_deepseek_mla(self)
-
-    _patched_is_deepseek_mla._glm_loop_patched = True  # type: ignore[attr-defined]
+    _ORIG_IS_DEEPSEEK_MLA = base_cls.is_deepseek_mla
     base_cls.is_deepseek_mla = _patched_is_deepseek_mla
 
 
+def _patched_hf_config_override(
+    hf_config: Any,
+    transformers_mtp_overrides: dict[str, Any] | None = None,
+) -> Any:
+    if transformers_mtp_overrides is None and getattr(
+        hf_config, "model_type", None
+    ) in ("glm_loop", "glm_loop_text"):
+        text_config = copy.deepcopy(hf_config.get_text_config())
+        n_predict = getattr(text_config, "num_nextn_predict_layers", 0)
+        if n_predict < 1:
+            raise ValueError("GLM Loop MTP requires num_nextn_predict_layers > 0")
+        text_config.num_hidden_layers = (
+            text_config.loop_prelude_layers
+            + text_config.loop_layers
+            + text_config.loop_coda_layers
+        )
+        # Strip any previously expanded attributes on the copied draft config.
+        if hasattr(text_config, "loop_physical_num_hidden_layers"):
+            delattr(text_config, "loop_physical_num_hidden_layers")
+        if hasattr(text_config, "index_topk_pattern"):
+            delattr(text_config, "index_topk_pattern")
+        quantization_config = getattr(hf_config, "quantization_config", None)
+        if quantization_config is not None:
+            qcfg = copy.deepcopy(quantization_config)
+            for excl_key in ("ignored_layers", "modules_to_not_convert"):
+                entries = (
+                    qcfg.get(excl_key)
+                    if isinstance(qcfg, dict)
+                    else getattr(qcfg, excl_key, None)
+                )
+                if not isinstance(entries, list):
+                    continue
+                extra: list[str] = []
+                for entry in entries:
+                    if not isinstance(entry, str):
+                        continue
+                    norm = entry
+                    if norm.startswith("model.language_model."):
+                        norm = "model." + norm[len("model.language_model.") :]
+                        if norm not in entries and norm not in extra:
+                            extra.append(norm)
+                    if norm.startswith("model.layers."):
+                        prefixed = f"mtp.{norm}"
+                        if prefixed not in entries and prefixed not in extra:
+                            extra.append(prefixed)
+                entries.extend(extra)
+            text_config.quantization_config = qcfg
+        text_config.model_type = "glm_loop_mtp"
+        _strip_text_only_mrope_section(text_config)
+        text_config.update(
+            {
+                "n_predict": n_predict,
+                "architectures": ["GlmLoopMTPModel"],
+            }
+        )
+        return text_config
+    if _ORIG_SPEC_HF_CONFIG_OVERRIDE is None:
+        from vllm.config.speculative import SpeculativeConfig
+
+        orig = SpeculativeConfig.hf_config_override
+        if orig is _patched_hf_config_override:
+            raise RuntimeError(
+                "Original SpeculativeConfig.hf_config_override was not captured."
+            )
+        return orig(hf_config, transformers_mtp_overrides)
+    return _ORIG_SPEC_HF_CONFIG_OVERRIDE(hf_config, transformers_mtp_overrides)
+
+
+_patched_hf_config_override._glm_loop_patched = True  # type: ignore[attr-defined]
+
+
 def _patch_speculative_hf_config_override() -> None:
+    global _ORIG_SPEC_HF_CONFIG_OVERRIDE
     from vllm.config.speculative import SpeculativeConfig
 
     orig_fn = SpeculativeConfig.hf_config_override
     if getattr(orig_fn, "_glm_loop_patched", False):
         return
-
-    def _patched_hf_config_override(
-        hf_config,
-        transformers_mtp_overrides: dict[str, Any] | None = None,
-    ):
-        if transformers_mtp_overrides is None and getattr(
-            hf_config, "model_type", None
-        ) in ("glm_loop", "glm_loop_text"):
-            text_config = copy.deepcopy(hf_config.get_text_config())
-            n_predict = getattr(text_config, "num_nextn_predict_layers", 0)
-            if n_predict < 1:
-                raise ValueError("GLM Loop MTP requires num_nextn_predict_layers > 0")
-            text_config.num_hidden_layers = (
-                text_config.loop_prelude_layers
-                + text_config.loop_layers
-                + text_config.loop_coda_layers
-            )
-            # Strip any previously expanded attributes on the copied draft config.
-            if hasattr(text_config, "loop_physical_num_hidden_layers"):
-                delattr(text_config, "loop_physical_num_hidden_layers")
-            if hasattr(text_config, "index_topk_pattern"):
-                delattr(text_config, "index_topk_pattern")
-            quantization_config = getattr(hf_config, "quantization_config", None)
-            if quantization_config is not None:
-                qcfg = copy.deepcopy(quantization_config)
-                for excl_key in ("ignored_layers", "modules_to_not_convert"):
-                    entries = (
-                        qcfg.get(excl_key)
-                        if isinstance(qcfg, dict)
-                        else getattr(qcfg, excl_key, None)
-                    )
-                    if not isinstance(entries, list):
-                        continue
-                    extra: list[str] = []
-                    for entry in entries:
-                        if not isinstance(entry, str):
-                            continue
-                        norm = entry
-                        if norm.startswith("model.language_model."):
-                            norm = "model." + norm[len("model.language_model.") :]
-                            if norm not in entries and norm not in extra:
-                                extra.append(norm)
-                        if norm.startswith("model.layers."):
-                            prefixed = f"mtp.{norm}"
-                            if prefixed not in entries and prefixed not in extra:
-                                extra.append(prefixed)
-                    entries.extend(extra)
-                text_config.quantization_config = qcfg
-            text_config.model_type = "glm_loop_mtp"
-            _strip_text_only_mrope_section(text_config)
-            text_config.update(
-                {
-                    "n_predict": n_predict,
-                    "architectures": ["GlmLoopMTPModel"],
-                }
-            )
-            return text_config
-        return orig_fn(hf_config, transformers_mtp_overrides)
-
-    _patched_hf_config_override._glm_loop_patched = True  # type: ignore[attr-defined]
+    _ORIG_SPEC_HF_CONFIG_OVERRIDE = orig_fn
     SpeculativeConfig.hf_config_override = staticmethod(_patched_hf_config_override)
 
 
