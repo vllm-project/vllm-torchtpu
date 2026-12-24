@@ -579,14 +579,16 @@ def test_qwen4_attention_unfolded_cores_refuse_a_folded_pool(
             layer, "plan", AttentionPlan.resolve(layer.desc, core_attn=core)
         )
     else:
-        # Sparse plans never fold; force the flag to reach the guard.
+        # Sparse plans without a tokamax op stay unfolded; force the flag to
+        # reach the guard.
         assert layer.plan.core_attn is core
         assert not layer.kv_fold_active
         monkeypatch.setattr(layer, "kv_fold_active", True)
     _, rpa_v3_calls = _attach_fake_attn_and_metadata(
         monkeypatch, layer, kv_cache=_registered_pool(layer)
     )
-    with pytest.raises(AssertionError, match="lane-folded"):
+    expected_exc = AssertionError if core is CoreAttn.RPA_V3 else RuntimeError
+    with pytest.raises(expected_exc, match="lane-folded"):
         layer(
             torch.arange(4, dtype=torch.int64),
             torch.zeros((4, 256), dtype=torch.bfloat16),
@@ -740,4 +742,55 @@ def test_config_rejects_non_bool_tpu_attn_batched_rpa(
         monkeypatch, {"tpu_attn_batched_rpa": "yes"}
     )
     with pytest.raises(ValueError, match="tpu_attn_batched_rpa"):
+        qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)
+
+
+@pytest.mark.parametrize(
+    "additional",
+    [None, {}, {"tpu_attn_tokamax_qsa": False}, {"tpu_attn_tokamax_qsa": True}],
+)
+def test_config_accepts_valid_tpu_attn_tokamax_qsa(
+    monkeypatch: pytest.MonkeyPatch,
+    additional: dict[str, object] | None,
+) -> None:
+    monkeypatch.setattr(qwen4_config_mod.tpu_info, "get_tpu_type", lambda: "tpu8i-2")
+    vllm_cfg = _mock_config_verify_vllm_cfg(monkeypatch, additional)
+    qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)
+
+
+def test_config_rejects_non_bool_tpu_attn_tokamax_qsa(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vllm_cfg = _mock_config_verify_vllm_cfg(
+        monkeypatch, {"tpu_attn_tokamax_qsa": "yes"}
+    )
+    with pytest.raises(ValueError, match="tpu_attn_tokamax_qsa"):
+        qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)
+
+
+@pytest.mark.parametrize(
+    ("tpu_type", "enabled", "expect_reject"),
+    [
+        ("tpu8t-2", True, True),
+        ("tpu8t-2", False, False),
+        ("tpu8i-2", True, False),
+        ("tpu7x-8", True, False),
+        ("v6e-8", True, False),
+        (None, True, False),
+    ],
+)
+def test_config_gates_tpu_attn_tokamax_qsa_on_int32_tiling(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_type: str | None,
+    enabled: bool,
+    expect_reject: bool,
+) -> None:
+    monkeypatch.setattr(qwen4_config_mod.tpu_info, "get_tpu_type", lambda: tpu_type)
+    vllm_cfg = _mock_config_verify_vllm_cfg(
+        monkeypatch, {"tpu_attn_tokamax_qsa": enabled}
+    )
+    if expect_reject:
+        with pytest.raises(NotImplementedError, match=r"int32 tiling.*16, 128"):
+            qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)
+    else:
         qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)

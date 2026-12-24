@@ -21,6 +21,7 @@ import socket
 from dataclasses import dataclass
 from importlib import metadata as importlib_metadata
 
+import jax.numpy as jnp
 import requests
 from jax.experimental.pallas import tpu as pltpu
 from jax.typing import DTypeLike
@@ -125,6 +126,23 @@ def is_matmul_supported(
     return bool(
         pltpu.get_tpu_info_for_chip(chip, 1).is_matmul_supported(lhs_dtype, rhs_dtype)
     )
+
+
+def int32_sublane_tiling(tpu_type: str | None) -> tuple[int, int] | None:
+    """Static ``(sublanes, lanes)`` int32 VREG tiling for ``tpu_type``, or None.
+
+    Asks JAX's static per-chip table (``get_tpu_info_for_chip``), so host-side
+    and worker-side callers can check without initializing a TPU client.
+    Returns None for a missing or unrecognized accelerator type.
+    """
+    if not tpu_type:
+        return None
+    try:
+        chip = parse_chip_version(tpu_type)
+    except ValueError:
+        return None
+    info = pltpu.get_tpu_info_for_chip(chip, 1)
+    return int(info.get_sublane_tiling(jnp.dtype(jnp.int32))), int(info.num_lanes)
 
 
 def get_libtpu_version() -> str | None:

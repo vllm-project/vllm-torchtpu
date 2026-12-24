@@ -44,6 +44,12 @@ ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 
+# Opt-in tokamax QSA (and lane-folded fp8 KV pages) for sparse Qwen4Exp
+# attention layers. Off by default; becomes the default (and this key goes
+# away) once tokamax QSA passes accuracy and performance gates across
+# supported TPU generations.
+ATTN_TOKAMAX_QSA_KEY = "tpu_attn_tokamax_qsa"
+
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
 # tokens still need new HBM blocks at admission; it becomes the default (and

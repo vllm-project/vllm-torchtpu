@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -45,13 +46,14 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     OutProj,
     QKVProj,
     TokamaxQsaRuntime,
-    _tokamax_qsa_static_supported,
-    _tokamax_qsa_supported,
+    _tokamax_qsa_static_rejection_reason,
+    tokamax_qsa_rejection_reason,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
     DEFAULT_PREFILL_GROUP_SIZE,
     Qwen4ExpQSA,
     dense_max_model_len,
+    load_tokamax_qsa_op,
     qsa_rope_params,
 )
 
@@ -74,6 +76,7 @@ class Qwen4ExpAttention(nn.Module):
         prefix: str,
         reduce_results: bool = True,
         attn_batched_rpa: bool = False,
+        attn_tokamax_qsa: bool = False,
         core_attn: CoreAttn | None = None,
         qsa_prefill_group_size: int = DEFAULT_PREFILL_GROUP_SIZE,
     ) -> None:
@@ -112,27 +115,6 @@ class Qwen4ExpAttention(nn.Module):
             rope_parameters=cast("dict[str, object] | None", config.rope_parameters),
         )
 
-        # Resolve the 3-step plan once; forward() only matches on self.plan.
-        self.dense_max_model_len = dense_max_model_len(config)
-        vllm_config = get_current_vllm_config_or_none()
-        spec_config = None if vllm_config is None else vllm_config.speculative_config
-        qsa_rope = qsa_rope_params(config, self.head_dim)
-        self.desc = AttentionDesc.from_configs(
-            num_heads=self.num_heads,
-            num_kv_heads=self.num_kv_heads,
-            head_dim=self.head_dim,
-            sparse=model_config.max_model_len > self.dense_max_model_len,
-            model_config=model_config,
-            cache_config=cache_config,
-            batched_rpa=attn_batched_rpa,
-            compress_ratio=config.indexer_compress_ratio or 0,
-            rope_1d_unscaled=qsa_rope is not None,
-            rope_dim=0 if qsa_rope is None else qsa_rope[0],
-            index_head_dim=config.indexer_head_dim or 0,
-            num_speculative_tokens=(
-                0 if spec_config is None else spec_config.num_speculative_tokens
-            ),
-        )
         # Static layer default for tokamax QSA grouped prefill; a step may
         # override it via QsaCompactCache. Never derived from tensor shapes.
         if qsa_prefill_group_size < 1:
@@ -140,6 +122,42 @@ class Qwen4ExpAttention(nn.Module):
                 f"qsa_prefill_group_size must be >= 1, got {qsa_prefill_group_size}."
             )
         self.qsa_prefill_group_size = qsa_prefill_group_size
+
+        # Resolve the 3-step plan once; forward() only matches on self.plan.
+        self.dense_max_model_len = dense_max_model_len(config)
+        vllm_config = get_current_vllm_config_or_none()
+        spec_config = None if vllm_config is None else vllm_config.speculative_config
+        qsa_rope = qsa_rope_params(config, self.head_dim)
+        compress_ratio = config.indexer_compress_ratio or 0
+        budget = config.indexer_budget or 0
+        topk_blocks = budget // compress_ratio if compress_ratio > 0 else 0
+        base_desc = AttentionDesc.from_configs(
+            num_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            sparse=model_config.max_model_len > self.dense_max_model_len,
+            model_config=model_config,
+            cache_config=cache_config,
+            batched_rpa=attn_batched_rpa,
+            tokamax_qsa=attn_tokamax_qsa,
+            compress_ratio=compress_ratio,
+            topk_blocks=topk_blocks,
+            rope_1d_unscaled=qsa_rope is not None,
+            rope_dim=0 if qsa_rope is None else qsa_rope[0],
+            index_head_dim=config.indexer_head_dim or 0,
+            num_speculative_tokens=(
+                0 if spec_config is None else spec_config.num_speculative_tokens
+            ),
+            prefill_group_size=qsa_prefill_group_size,
+        )
+        tokamax_qsa_static_reason = _tokamax_qsa_static_rejection_reason(base_desc)
+        tokamax_qsa_op = (
+            load_tokamax_qsa_op() if tokamax_qsa_static_reason is None else None
+        )
+        self.desc = dataclasses.replace(
+            base_desc,
+            tokamax_qsa_op_available=tokamax_qsa_op is not None,
+        )
         self.plan = AttentionPlan.resolve(self.desc, core_attn=core_attn)
         if self.plan.core_attn is CoreAttn.BATCHED_RPA:
             # Register the tokamax custom op outside torch.compile tracing.
@@ -155,10 +173,27 @@ class Qwen4ExpAttention(nn.Module):
                 self.desc.kv_cache_dtype,
                 self.desc.head_dim,
             )
+        if attn_tokamax_qsa and (
+            self.plan.core_attn is not CoreAttn.QSA or tokamax_qsa_op is None
+        ):
+            reason = (
+                f"core_attn={self.plan.core_attn}"
+                if self.plan.core_attn is not CoreAttn.QSA
+                else (
+                    tokamax_qsa_static_reason
+                    if tokamax_qsa_static_reason is not None
+                    else "tokamax qsa_attention op is unavailable"
+                )
+            )
+            init_logger(__name__).warning_once(
+                "additional_config['tpu_attn_tokamax_qsa']=True fell back to %s (%s).",
+                self.plan.core_attn,
+                reason,
+            )
 
-        # The plan picks the KV page (lane-folded fp8 only for dense Batched
-        # RPA). Query heads scale by the same fold so num_heads % num_kv_heads
-        # holds.
+        # The plan picks the KV page (lane-folded fp8 for dense Batched RPA and
+        # tokamax-backed sparse QSA). Query heads scale by the same fold so
+        # num_heads % num_kv_heads holds.
         folded = self.plan.kv_cache_geometry
         self.kv_fold_active = folded is not None
         cache_kv_heads, cache_head_size = folded or (self.num_kv_heads, self.head_dim)
@@ -185,7 +220,7 @@ class Qwen4ExpAttention(nn.Module):
                 main_attn_layer_name=self.attn.layer_name,
                 quant_config=quant_config,
                 prefix=prefix,
-                use_tokamax=_tokamax_qsa_static_supported(self.desc),
+                tokamax_op=tokamax_qsa_op,
                 default_prefill_group_size=qsa_prefill_group_size,
             )
             if self.plan.core_attn is CoreAttn.QSA
@@ -291,13 +326,48 @@ class Qwen4ExpAttention(nn.Module):
         v_scale = float(cast("float", self.attn._v_scale_float))  # noqa: SLF001
         return k_scale, v_scale
 
+    def _tokamax_qsa_step_inputs(
+        self,
+        indexer: Qwen4ExpQSA,
+        main_pool: torch.Tensor,
+        override: QsaCompactCache | None,
+    ) -> tuple[StepAttnMetadata, QsaCompactCache] | str:
+        """Resolves and validates step inputs for tokamax QSA, or returns a reason."""
+        attn_metadata = get_forward_context().attn_metadata
+        if (
+            not isinstance(attn_metadata, dict)
+            or self.attn.layer_name not in attn_metadata
+        ):
+            return f"missing attention metadata for '{self.attn.layer_name}'"
+        metadata = cast("StepAttnMetadata", attn_metadata[self.attn.layer_name])
+        cache = _resolve_tokamax_qsa_cache(indexer, metadata, override=override)
+        if cache is None:
+            return f"compact QSA side caches are not bound for '{indexer.prefix}'"
+        if cache.prefill_group_size is not None and cache.prefill_group_size < 1:
+            raise ValueError(
+                f"prefill_group_size must be >= 1, got {cache.prefill_group_size}."
+            )
+        step_desc = (
+            self.desc
+            if cache.prefill_group_size is None
+            else dataclasses.replace(
+                self.desc, prefill_group_size=cache.prefill_group_size
+            )
+        )
+        reason = tokamax_qsa_rejection_reason(
+            step_desc, _tokamax_qsa_runtime(main_pool, cache)
+        )
+        if reason is not None:
+            return reason
+        return metadata, cache
+
     def _run_tokamax_qsa(
         self,
         hidden_states: torch.Tensor,
         q: torch.Tensor,
         kv: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-    ) -> torch.Tensor | None:
-        """Output of the tokamax QSA core, or None for the plain-XLA path.
+    ) -> torch.Tensor | str:
+        """Output of the tokamax QSA core, or a rejection reason for plain-XLA.
 
         Runs when the op is loaded and compact caches are available either via
         an explicit ``QsaCompactCache`` forward-context override or via the
@@ -308,28 +378,23 @@ class Qwen4ExpAttention(nn.Module):
         """
         indexer = self.indexer
         if indexer is None or indexer.tokamax_op is None:
-            return None
+            return "tokamax qsa_attention op is unavailable"
         override = read_qsa_compact_cache(indexer.prefix)
         main_pool = self.attn.kv_cache
         if main_pool.numel() == 0:
-            # Profiling/warmup before the KV cache is bound.
-            return (
-                torch.zeros_like(q)
-                if (override is not None or indexer.raw_ring.numel() > 0)
-                else None
-            )
-        attn_metadata = get_forward_context().attn_metadata
-        if (
-            not isinstance(attn_metadata, dict)
-            or self.attn.layer_name not in attn_metadata
-        ):
-            return None
-        metadata = cast("StepAttnMetadata", attn_metadata[self.attn.layer_name])
-        cache = _resolve_tokamax_qsa_cache(indexer, metadata, override=override)
-        if cache is None or not _tokamax_qsa_supported(
-            self.desc, _tokamax_qsa_runtime(main_pool, cache)
-        ):
-            return None
+            # Profiling/warmup runs before the KV pool and QSA side caches are
+            # allocated; a lane-folded QSA layer cannot fall back to self.attn.
+            if (
+                self.kv_fold_active
+                or override is not None
+                or indexer.raw_ring.numel() > 0
+            ):
+                return torch.zeros_like(q)
+            return "main KV pool is empty and no compact QSA cache is bound"
+        step_inputs = self._tokamax_qsa_step_inputs(indexer, main_pool, override)
+        if isinstance(step_inputs, str):
+            return step_inputs
+        metadata, cache = step_inputs
         k_scale, v_scale = self._static_kv_scales(main_pool)
         return indexer.forward_tokamax(
             q=q,
@@ -361,14 +426,23 @@ class Qwen4ExpAttention(nn.Module):
                 return self._run_batched_rpa(q, k, v)
             case CoreAttn.QSA:
                 assert self.indexer is not None
-                tokamax_out = self._run_tokamax_qsa(hidden_states, q, kv)
-                if tokamax_out is not None:
-                    return tokamax_out
+                tokamax_result = self._run_tokamax_qsa(hidden_states, q, kv)
+                if not isinstance(tokamax_result, str):
+                    return tokamax_result
                 # Plain-XLA QSA runs self.attn (RPA v3) and kernels/qsa.py on the pool.
-                assert not self.kv_fold_active, (
-                    "QSA must not run on a lane-folded fp8 KV page."
-                )
+                if self.kv_fold_active:
+                    raise RuntimeError(
+                        "tokamax QSA rejected the lane-folded fp8 KV pool "
+                        f"({tokamax_result}); plain-XLA QSA cannot run on a "
+                        "lane-folded fp8 KV page."
+                    )
                 main_pool = self.attn.kv_cache
+                if self.indexer.tokamax_op is not None and main_pool.numel() > 0:
+                    init_logger(__name__).warning_once(
+                        "tokamax QSA fell back to plain-XLA QSA for '%s' (%s).",
+                        self.indexer.prefix,
+                        tokamax_result,
+                    )
                 if main_pool.numel() > 0:
                     attn_metadata = get_forward_context().attn_metadata
                     assert isinstance(attn_metadata, dict)
@@ -443,7 +517,7 @@ def _tokamax_qsa_runtime(
         main_pool_dtype=main_pool.dtype,
         main_pages=_dim(main_pool, 0),
         page_size=_dim(main_pool, 1),
-        pool_lane_dim=int(main_pool.shape[-1]),
+        pool_lane_dim=int(main_pool.shape[-1]) if main_pool.ndim > 0 else 0,
         index_pages=_dim(cache.index_pool, 0),
         index_blocks_per_page=2 * _dim(cache.index_pool, 1),
         shared_index_tables=cache.index_block_tables is None,

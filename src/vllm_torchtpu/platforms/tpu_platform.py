@@ -1231,6 +1231,7 @@ class TpuPlatform(Platform):
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
+            additional_config_flags.ATTN_TOKAMAX_QSA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
@@ -1442,6 +1443,7 @@ class TpuPlatform(Platform):
         _validate_dense_sequence_parallel(vllm_config)
         _validate_moe_remote_scatter(vllm_config)
         _validate_attn_batched_rpa(vllm_config)
+        _validate_attn_tokamax_qsa(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
         _validate_token_budget_fits_compile_sizes(vllm_config)
 
@@ -2183,8 +2185,8 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         )
 
 
-# Text model types of Qwen4Exp, whose layers read `tpu_moe_remote_scatter` and
-# `tpu_attn_batched_rpa`.
+# Text model types of Qwen4Exp, whose layers read `tpu_moe_remote_scatter`,
+# `tpu_attn_batched_rpa`, and `tpu_attn_tokamax_qsa`.
 _QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
 
 
@@ -2232,21 +2234,33 @@ def _validate_routing_moe_gmm_vmem_fraction(vllm_config: VllmConfig) -> None:
         logger.warning_once("%s has no effect without TPU_USE_ROUTING_MOE=1.", key)
 
 
-def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
-    """Warns when `tpu_attn_batched_rpa` is set on a model that ignores it."""
-    if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.ATTN_BATCHED_RPA_KEY
-    ):
+def _validate_qwen4_exp_attn_flag(vllm_config: VllmConfig, key: str) -> None:
+    """Warns when a Qwen4Exp attention flag is set on a model that ignores it."""
+    if not additional_config_flags.additional_config_bool(vllm_config, key):
         return
     if vllm_config.model_config is None:
         return
     model_type = vllm_config.model_config.hf_text_config.model_type
     if model_type not in _QWEN4_EXP_TEXT_MODEL_TYPES:
         logger.warning_once(
-            "tpu_attn_batched_rpa has no effect on model_type=%s "
-            "(only Qwen4Exp is supported).",
+            "%s has no effect on model_type=%s (only Qwen4Exp is supported).",
+            key,
             model_type,
         )
+
+
+def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
+    """Warns when `tpu_attn_batched_rpa` is set on a model that ignores it."""
+    _validate_qwen4_exp_attn_flag(
+        vllm_config, additional_config_flags.ATTN_BATCHED_RPA_KEY
+    )
+
+
+def _validate_attn_tokamax_qsa(vllm_config: VllmConfig) -> None:
+    """Warns when `tpu_attn_tokamax_qsa` is set on a model that ignores it."""
+    _validate_qwen4_exp_attn_flag(
+        vllm_config, additional_config_flags.ATTN_TOKAMAX_QSA_KEY
+    )
 
 
 def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:

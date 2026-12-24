@@ -868,15 +868,18 @@ def test_model_matches_hyper_connection_reference() -> None:
 
 @pytest.mark.usefixtures("fake_sublayers")
 @pytest.mark.parametrize(
-    ("additional_config", "expect_batched_rpa"),
+    ("additional_config", "expect_batched_rpa", "expect_tokamax_qsa"),
     [
-        ({"tpu_attn_batched_rpa": True}, True),
-        ({}, False),
+        ({"tpu_attn_batched_rpa": True}, True, False),
+        ({"tpu_attn_tokamax_qsa": True}, False, True),
+        ({"tpu_attn_batched_rpa": True, "tpu_attn_tokamax_qsa": True}, True, True),
+        ({}, False, False),
     ],
 )
 def test_model_forwards_additional_config_attn_flags(
     additional_config: dict[str, object],
     expect_batched_rpa: bool,
+    expect_tokamax_qsa: bool,
 ) -> None:
     model = qwen4_model.Qwen4ExpModel(
         vllm_config=_model_vllm_config(
@@ -890,6 +893,7 @@ def test_model_forwards_additional_config_attn_flags(
     assert attn_layers
     for layer in attn_layers:
         assert layer.self_attn.kwargs["attn_batched_rpa"] is expect_batched_rpa
+        assert layer.self_attn.kwargs["attn_tokamax_qsa"] is expect_tokamax_qsa
 
 
 @pytest.mark.usefixtures("fake_sublayers")
