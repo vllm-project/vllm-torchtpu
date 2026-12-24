@@ -37,6 +37,21 @@ def test_build_and_sub(monkeypatch):
         mkb_ws.r3_sub(torch.zeros(4, 8))
 
 
+def test_build_never_aliases_the_stack(monkeypatch):
+    """An f32 stack's copy is new storage (reshape / .to(f32) / .contiguous alone return views): the anchor passes both
+    the stack and the copy, and two graph inputs on one buffer are aliased program arguments."""
+    monkeypatch.setenv("TPU_MINIMAX_M3_MK_WS_R3_STACKS", "1")
+    b = torch.randn(60, 768, dtype=torch.float32)
+    old = b.reshape(60, 1, -1).to(torch.float32).contiguous()
+    assert old.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()  # the old build: a view (control)
+    mkb_ws.r3_build([b])
+    y = mkb_ws.r3_sub(b)
+    assert y.untyped_storage().data_ptr() != b.untyped_storage().data_ptr()
+    assert torch.equal(y[:, 0], b)
+    b.add_(1.0)  # no shared storage: the copy keeps the build-time values
+    assert not torch.equal(y[:, 0], b)
+
+
 def test_r3_arg_same_bits_both_forms():
     x = np.random.default_rng(0).standard_normal((60, 6144)).astype(np.float32)
     xb = jnp.asarray(x, jnp.bfloat16)

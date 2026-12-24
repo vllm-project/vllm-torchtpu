@@ -96,10 +96,14 @@ def r3_on() -> bool:
 
 
 def r3_build(stacks) -> None:
-    """The [R, 1, N] f32 copies of the served small stacks (load time, in arm_ws)."""
+    """The [R, 1, N] f32 copies of the served small stacks (load time, in arm_ws). Always new storage: for an f32
+    stack reshape / .to / .contiguous would all return a view of it, and the anchor would then pass the stack and a
+    view of its storage as two graph inputs (aliased program arguments; c16r3b / c4hyb hung in the first T128 call)."""
     for x in stacks:
         if id(x) not in _R3:
-            _R3[id(x)] = x.reshape(x.shape[0], 1, -1).to(torch.float32).contiguous()
+            y = torch.empty((x.shape[0], 1, x[0].numel()), dtype=torch.float32, device=x.device)
+            y.copy_(x.reshape(x.shape[0], 1, -1))
+            _R3[id(x)] = y
 
 
 def r3_stacks() -> list:
