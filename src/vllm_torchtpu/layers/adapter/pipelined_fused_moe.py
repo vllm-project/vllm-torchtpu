@@ -27,7 +27,11 @@ import torch
 from vllm.distributed.parallel_state import get_tp_group
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.distributed.collectives import quantized_all_gather
+from vllm_torchtpu.distributed.collectives import (
+    packed_fp8_all_gather_dispatch,
+    quantized_all_gather,
+    quantized_all_to_all_combine,
+)
 from vllm_torchtpu.distributed.hier_reduce_scatter import moe_combine_reduce_scatter
 from vllm_torchtpu.distributed.pcp import get_pcp_group
 from vllm_torchtpu.distributed.tpu_communicator import moe_collective_group
@@ -300,29 +304,58 @@ def pipelined_fused_moe_gmm(
     # would only round the activations for nothing. Native fp4 weights run
     # W4A16: gmm_wrapper keeps their activations in bf16, because FP8
     # activations lose accuracy there, so their gather stays bf16 too.
+    dispatch_mode = envs.TPU_MOE_EP_FP8_DISPATCH if parallel_size > 1 else "off"
+    combine_mode = envs.TPU_MOE_EP_FP8_COMBINE if parallel_size > 1 else "off"
     fp8_ag_requested = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER
-    skip_fp8_ag_for_fp4 = fp8_ag_requested and w1.dtype == torch.float4_e2m1fn_x2
+    is_fp4_weight = w1.dtype == torch.float4_e2m1fn_x2
+    skip_fp8_ag_for_fp4 = (fp8_ag_requested or dispatch_mode != "off") and is_fp4_weight
     quantize_ag = fp8_ag_requested and not skip_fp8_ag_for_fp4
     if skip_fp8_ag_for_fp4:
+        dispatch_mode = "off"
         _log_fp4_keeps_bf16_gather(collective_kind, parallel_size)
+
+    def _dispatch_slice(hs_slice, weights_slice, ids_slice):
+        assert collective_group is not None
+        if dispatch_mode != "off":
+            return packed_fp8_all_gather_dispatch(
+                hs_slice,
+                weights_slice,
+                ids_slice,
+                collective_group,
+                packed=(dispatch_mode == "packed"),
+            )
+        if quantize_ag:
+            ag_hs = quantized_all_gather(hs_slice, collective_group)
+        else:
+            ag_hs = collective_group.all_gather(hs_slice, dim=0)
+        ag_tw = (
+            collective_group.all_gather(weights_slice, dim=0)
+            if weights_slice is not None
+            else None
+        )
+        ag_ti = (
+            collective_group.all_gather(ids_slice, dim=0)
+            if ids_slice is not None
+            else None
+        )
+        return ag_hs, ag_tw, ag_ti
+
+    def _combine_slice(out_slice, *, single_chunk: bool):
+        assert collective_group is not None
+        if combine_mode != "off":
+            return quantized_all_to_all_combine(
+                out_slice,
+                collective_group,
+                packed=(combine_mode == "packed"),
+            )
+        if single_chunk:
+            return moe_combine_reduce_scatter(collective_group, out_slice)
+        return collective_group.reduce_scatter(out_slice, dim=0)
 
     if num_chunks == 1 or parallel_size == 1:
         if parallel_size > 1:
-            # parallel_size > 1 only when collective_group is set.
-            assert collective_group is not None
-            if quantize_ag:
-                ag_hidden_states = quantized_all_gather(hidden_states, collective_group)
-            else:
-                ag_hidden_states = collective_group.all_gather(hidden_states, dim=0)
-            ag_topk_weights = (
-                collective_group.all_gather(topk_weights, dim=0)
-                if topk_weights is not None
-                else None
-            )
-            ag_topk_ids = (
-                collective_group.all_gather(topk_ids, dim=0)
-                if topk_ids is not None
-                else None
+            ag_hidden_states, ag_topk_weights, ag_topk_ids = _dispatch_slice(
+                hidden_states, topk_weights, topk_ids
             )
         else:
             ag_hidden_states = hidden_states
@@ -349,8 +382,7 @@ def pipelined_fused_moe_gmm(
         )
 
         if parallel_size > 1:
-            assert collective_group is not None
-            return moe_combine_reduce_scatter(collective_group, out)
+            return _combine_slice(out, single_chunk=True)
         return out
 
     _log_active_chunk_pipeline(collective_kind, parallel_size)
@@ -378,22 +410,9 @@ def pipelined_fused_moe_gmm(
         else [None] * num_chunks
     )
 
-    def _all_gather_hs(hs_slice):
-        if quantize_ag:
-            return quantized_all_gather(hs_slice, collective_group)
-        return collective_group.all_gather(hs_slice, dim=0)
-
     # Prime pipeline with initial all-gather for chunk 0
-    ag_hs_curr = _all_gather_hs(hs_slices[0])
-    ag_tw_curr = (
-        collective_group.all_gather(weights_slices[0], dim=0)
-        if weights_slices[0] is not None
-        else None
-    )
-    ag_ti_curr = (
-        collective_group.all_gather(ids_slices[0], dim=0)
-        if ids_slices[0] is not None
-        else None
+    ag_hs_curr, ag_tw_curr, ag_ti_curr = _dispatch_slice(
+        hs_slices[0], weights_slices[0], ids_slices[0]
     )
 
     rs_outputs = []
@@ -402,19 +421,8 @@ def pipelined_fused_moe_gmm(
         ag_hs_next = ag_tw_next = ag_ti_next = None
         # Issue asynchronous all-gather for next chunk if available
         if i + 1 < num_chunks:
-            ag_hs_next = _all_gather_hs(hs_slices[i + 1])
-            # Locals let the None checks below narrow; subscripts do not.
-            weights_next = weights_slices[i + 1]
-            ag_tw_next = (
-                collective_group.all_gather(weights_next, dim=0)
-                if weights_next is not None
-                else None
-            )
-            ids_next = ids_slices[i + 1]
-            ag_ti_next = (
-                collective_group.all_gather(ids_next, dim=0)
-                if ids_next is not None
-                else None
+            ag_hs_next, ag_tw_next, ag_ti_next = _dispatch_slice(
+                hs_slices[i + 1], weights_slices[i + 1], ids_slices[i + 1]
             )
 
         # Compute MoE kernel for current gathered chunk
@@ -436,10 +444,8 @@ def pipelined_fused_moe_gmm(
             topk_weights_float32=topk_weights_float32,
         )
 
-        # Reduce-scatter partial output for current chunk. The group's
-        # collective overlaps the next chunk's MoE compute; a TensorCore
-        # kernel (TPU_MOE_EP_HIER_RS) would not.
-        rs_i = collective_group.reduce_scatter(out_i, dim=0)
+        # Combine partial output for current chunk (overlaps next chunk compute).
+        rs_i = _combine_slice(out_i, single_chunk=False)
         rs_outputs.append(rs_i)
 
         if i + 1 < num_chunks:

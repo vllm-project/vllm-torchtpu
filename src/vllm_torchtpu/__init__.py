@@ -297,6 +297,39 @@ def _patch_moe_explicit_pcp_collectives() -> None:
     )
 
 
+def _patch_deepseek_v2_shared_expert_overlap() -> None:
+    """Enable C1b shared-expert + residual overlap on DeepseekV2DecoderLayer."""
+    if envs.TPU_MOE_SHARED_EXPERT_OVERLAP != 2:
+        return
+    from vllm.model_executor.models import deepseek_v2 as _ds
+
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+        run_shared_expert_overlap_decoder_layer,
+    )
+
+    cls = _ds.DeepseekV2DecoderLayer
+    if getattr(cls, "_tpu_shared_expert_overlap_patch", False):
+        return
+    original = cls.forward
+
+    def forward(self, positions, hidden_states, residual, llama_4_scaling=None):
+        return run_shared_expert_overlap_decoder_layer(
+            self,
+            lambda p, h, r, l4: original(self, p, h, r, l4),
+            positions,
+            hidden_states,
+            residual,
+            llama_4_scaling,
+        )
+
+    cls.forward = forward
+    cls._tpu_shared_expert_overlap_patch = True
+    logger.info(
+        "Applied TPU patch: C1b shared-expert + residual overlap on "
+        "DeepseekV2DecoderLayer."
+    )
+
+
 def _patch_expert_map_host_lookup() -> None:
     """Build the expert map on the host and serve host readers from a copy.
 
@@ -814,9 +847,11 @@ def _patch_sequence_parallel_moe_admission() -> None:
 
     if envs.TPU_MOE_SEQUENCE_PARALLEL:
         ParallelConfig.use_sequence_parallel_moe = property(
-            lambda self: self.enable_expert_parallel
-            and self.tensor_parallel_size > 1
-            and self.data_parallel_size == 1
+            lambda self: (
+                self.enable_expert_parallel
+                and self.tensor_parallel_size > 1
+                and self.data_parallel_size == 1
+            )
         )
     else:
         ParallelConfig.use_sequence_parallel_moe = property(lambda self: False)
