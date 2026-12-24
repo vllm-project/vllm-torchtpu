@@ -790,10 +790,17 @@ def test_validate_config_rejects_uni_executor_and_bad_options(monkeypatch):
 
 
 def test_validate_config_returns_early_after_pin_engine_process(monkeypatch):
-    _node0(monkeypatch, cores=6)
+    sysfs = {"/sys/devices/system/node/node0/cpulist": "0-5,112-117"}
+    for c in range(6):
+        sib = f"{c},{c + 112}"
+        sysfs[f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list"] = sib
+        sysfs[f"/sys/devices/system/cpu/cpu{c + 112}/topology/thread_siblings_list"] = (
+            sib
+        )
     peers = [(0, f"0000:0{i}:00.0") for i in range(4)]
     monkeypatch.setattr(cpu_pinning, "_INITIAL_CPUS", None)
     monkeypatch.setattr(cpu_pinning, "_ENGINE_DONE", {})
+    monkeypatch.setattr(cpu_pinning, "_read", lambda p: sysfs[p])
     monkeypatch.setattr(cpu_pinning, "all_chip_devices", lambda: peers)
     monkeypatch.setattr(cpu_pinning, "node_peers", lambda _node: peers)
 
@@ -817,10 +824,12 @@ def test_validate_config_returns_early_after_pin_engine_process(monkeypatch):
 
     cpu_pinning.pin_engine_process("engine_core", {4, 5, 116, 117})
     assert "engine_core" in cpu_pinning._ENGINE_DONE
+    # Affinity narrowed to the 2 reserved cores; without the _ENGINE_DONE guard,
+    # both validate_config and patch_api_server_cpu_pin would fail in slice_cores.
+    assert cpu_pinning.physical_cores(0) == [(4, 116), (5, 117)]
 
     # Simulate EngineCoreProc._perform_handshakes re-running VllmConfig.__post_init__
     # with narrowed affinity and backend="uni": must return early without raising.
-    monkeypatch.setattr(cpu_pinning, "allowed_cpus", lambda: {4, 5, 116, 117})
     cfg = SimpleNamespace(
         additional_config={
             cpu_pinning.KEY: {"mode": "slice", "reserve": 2, "engine": "reserved"}
