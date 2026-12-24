@@ -25,8 +25,7 @@ rows; callers check ``mamba2_decode_vmem_bytes`` against the core's VMEM.
 
 When both caches fit in VMEM (``state_resident``), a second kernel takes them
 whole as VMEM operands and updates each row's slot in place with vector loads
-and stores: no copies through a ring, and every block of rows in one
-straight-line program.
+and stores, with no copies through a ring.
 """
 
 from __future__ import annotations
@@ -307,6 +306,7 @@ def _mamba2_decode_resident_kernel(
     conv_out_ref,
     ssm_out_ref,
     written_ref,  # SMEM i32[S]: whether a live row wrote the slot
+    unwritten_ref,  # SMEM i32[S]: the slots no live row wrote
     *,
     x_off: int,
     dt_off: int,
@@ -316,9 +316,9 @@ def _mamba2_decode_resident_kernel(
     """``_mamba2_decode_kernel`` with both caches whole in VMEM.
 
     Each row's conv window and state are read from its slot and written back
-    to it with vector loads and stores, and the blocks of rows are unrolled
-    into one straight-line program. Rows past ``n`` compute on their slot's
-    state and store nothing.
+    to it with vector loads and stores. Blocks past ``n`` are skipped; rows
+    past ``n`` in a live block compute on their slot's state and store
+    nothing.
     """
     num_rows = proj_ref.shape[0]
     num_slots, n_heads, head_dim, d_state = ssm_in_ref.shape
@@ -340,14 +340,15 @@ def _mamba2_decode_resident_kernel(
     d_lanes = _per_head_lanes(d_h, head_dim)
     pick = _broadcast_pick(_BLOCK_ROWS, d_state)
 
-    for row0 in range(0, num_rows, _BLOCK_ROWS):
-        ks = range(row0, row0 + _BLOCK_ROWS)
+    def block(b, carry):
+        row0 = pl.multiple_of(b * _BLOCK_ROWS, _BLOCK_ROWS)
+        ks = [row0 + r for r in range(_BLOCK_ROWS)]
         # A row with no slot reads slot 0; a row that writes no state masks
         # its stores. No row needs a value this call stores, so loads come
         # from the input refs and need not wait for the stores.
         slots = [jnp.maximum(slot(k), 0) for k in ks]
         carried = [(k < n) & (meta_ref[1 + k] != 0) for k in ks]
-        proj = proj_ref[row0 : row0 + _BLOCK_ROWS, :].astype(jnp.float32)
+        proj = proj_ref[pl.ds(row0, _BLOCK_ROWS), :].astype(jnp.float32)
         x_new = proj[:, x_off : x_off + conv_dim]
         dt = jax.nn.softplus(proj[:, dt_off : dt_off + n_heads] + dt_bias)
         dA = jnp.exp(dt * a_h)
@@ -425,15 +426,20 @@ def _mamba2_decode_resident_kernel(
                     axis=1,
                 )
             )
-        y_ref[row0 : row0 + _BLOCK_ROWS, :] = jnp.where(
+        y_ref[pl.ds(row0, _BLOCK_ROWS), :] = jnp.where(
             live, jnp.concatenate(y_rows, axis=0) + d_lanes * xc[:, :hp], 0.0
         )
+        return carry
+
+    # Blocks past the live rows are skipped; their y rows stay zero.
+    y_ref[...] = jnp.zeros(y_ref.shape, y_ref.dtype)
+    jax.lax.fori_loop(0, pl.cdiv(n, _BLOCK_ROWS), block, 0)
 
     # XLA may stage a cache through the call's VMEM instead of keeping it in
     # VMEM across the call; the output then starts undefined. So every slot no
-    # live row wrote is copied over (onto itself when the caches alias).
-    # Unrolled: a loop over the slots measured slower. Callers keep the slots
-    # few (mamba2_decode_state_fits_resident, and rows that cover most slots).
+    # live row wrote is copied over (onto itself when the caches alias): the
+    # slots are listed in SMEM and copied in a loop that runs once per listed
+    # slot (none or one in a full decode batch).
     for slot_id in range(num_slots):
         written_ref[slot_id] = 0
     for k in range(num_rows):
@@ -442,14 +448,18 @@ def _mamba2_decode_resident_kernel(
         def _():
             written_ref[slot(k)] = 1
 
+    count = jnp.int32(0)
     for slot_id in range(num_slots):
+        unwritten_ref[count] = slot_id
+        count = count + (1 - written_ref[slot_id])
 
-        @pl.when(written_ref[slot_id] == 0)
-        def _():
-            ssm_out_ref[slot_id] = ssm_in_ref[slot_id]
-            conv_out_ref[:, slot_id : slot_id + 1, :] = conv_in_ref[
-                :, slot_id : slot_id + 1, :
-            ]
+    def copy_unwritten(i, carry):
+        slot_id = unwritten_ref[i]
+        ssm_out_ref[slot_id] = ssm_in_ref[slot_id]
+        conv_out_ref[:, pl.ds(slot_id, 1)] = conv_in_ref[:, pl.ds(slot_id, 1)]
+        return carry
+
+    jax.lax.fori_loop(0, count, copy_unwritten, 0)
 
 
 def mamba2_decode_vmem_bytes(
@@ -506,9 +516,8 @@ def mamba2_decode_fits_vmem(vmem_bytes: int, vmem_capacity_bytes: int) -> bool:
     return vmem_bytes + _VMEM_HEADROOM_BYTES <= vmem_capacity_bytes
 
 
-# The resident kernel unrolls its rows and slots into straight-line code
-# (~280 bundles per row, ~70 per slot): caps on its code size, set at
-# twice the largest shape measured (32 rows, 33 slots).
+# The resident kernel unrolls its per-row and per-slot scalar bookkeeping:
+# caps set at twice the largest shape measured (32 rows, 33 slots).
 _RESIDENT_MAX_ROWS = 64
 _RESIDENT_MAX_SLOTS = 128
 
@@ -684,7 +693,7 @@ def _mamba2_decode_resident_step(
             num_scalar_prefetch=1,
             in_specs=[pl.BlockSpec(memory_space=vmem)] * 6,
             out_specs=[pl.BlockSpec(memory_space=vmem)] * 3,
-            scratch_shapes=[pltpu.SMEM((num_slots,), jnp.int32)],
+            scratch_shapes=[pltpu.SMEM((num_slots,), jnp.int32)] * 2,
         ),
         # Operand indices count the scalar-prefetch operand.
         input_output_aliases={5: 1, 6: 2},
