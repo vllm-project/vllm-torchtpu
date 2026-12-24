@@ -216,6 +216,16 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_SPEC_TAIL_COMPILED: bool = False
+    VLLM_TPU_SPEC_TAIL_REJ_PAD: bool = False
+    VLLM_TPU_DRAFT_ASM_FOLD: bool = False
+    VLLM_TPU_DRAFT_ASM_CHECK_STEPS: int = 0
+    VLLM_TPU_DRAFT_ASM_AB: str = ""
+    VLLM_TPU_DRAFT_ASM_CARRY_LOOP: bool = False
+    VLLM_TPU_DRAFT_ASM_ONE: bool = False
+    VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB: str = ""
+    VLLM_TPU_DRAFT_ASM_ONE_AB: str = ""
+    VLLM_TPU_DRAFT_ASM_CAP: bool = False
 
 
 def env_with_choices(
@@ -1402,6 +1412,49 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Compile the async spec-decode substitution tail into one steady-decode
+    # program (read by spec_decode/draft_asm.py and Qwen38Runner).
+    "VLLM_TPU_SPEC_TAIL_COMPILED": env_bool(
+        "VLLM_TPU_SPEC_TAIL_COMPILED", default=False
+    ),
+    # Pad the compiled spec-decode tail's rejected counts to max_num_reqs so
+    # Draft ASM's folded tail matches the base tail shape.
+    "VLLM_TPU_SPEC_TAIL_REJ_PAD": env_bool("VLLM_TPU_SPEC_TAIL_REJ_PAD", default=False),
+    # Draft ASM fold (spec_decode/draft_asm.py): on steady async decode verify
+    # steps, fold step-1 seq_lens / tail bonus / rejected into seed, step-1
+    # positions into carry, and the stride-(1+K) substitution source into the
+    # fused draft loop. Compile-keyed (hashed).
+    "VLLM_TPU_DRAFT_ASM_FOLD": env_bool("VLLM_TPU_DRAFT_ASM_FOLD", default=False),
+    # Run the folded Draft ASM programs beside the base path for the first N
+    # eligible serving steps and compare outputs (0 = off). Host-only.
+    "VLLM_TPU_DRAFT_ASM_CHECK_STEPS": env_nonnegative_int(
+        "VLLM_TPU_DRAFT_ASM_CHECK_STEPS", 0
+    ),
+    # Optional Draft ASM window switch ("", "0", "1"). Host-only.
+    "VLLM_TPU_DRAFT_ASM_AB": env_with_choices(
+        "VLLM_TPU_DRAFT_ASM_AB", "", ["", "0", "1"], case_sensitive=False
+    ),
+    # Fold draft step 0's carry into the fused draft-loop program
+    # (spec_decode/draft_one.py). Requires VLLM_TPU_DRAFT_ASM_FOLD.
+    # Compile-keyed.
+    "VLLM_TPU_DRAFT_ASM_CARRY_LOOP": env_bool(
+        "VLLM_TPU_DRAFT_ASM_CARRY_LOOP", default=False
+    ),
+    # Run draft step 0, the hidden/position carry, and the K-1 fused loop
+    # steps as one compiled program per loop bucket (spec_decode/draft_one.py).
+    # Requires VLLM_TPU_DRAFT_ASM_FOLD. Compile-keyed.
+    "VLLM_TPU_DRAFT_ASM_ONE": env_bool("VLLM_TPU_DRAFT_ASM_ONE", default=False),
+    # Optional Draft ASM stage window switches ("", "0", "1"). Host-only.
+    "VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB": env_with_choices(
+        "VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB", "", ["", "0", "1"], case_sensitive=False
+    ),
+    "VLLM_TPU_DRAFT_ASM_ONE_AB": env_with_choices(
+        "VLLM_TPU_DRAFT_ASM_ONE_AB", "", ["", "0", "1"], case_sensitive=False
+    ),
+    # Run each combined draft-one program over min(loop_bucket, capacity)
+    # request slots instead of full request capacity (spec_decode/draft_cap.py).
+    # Requires VLLM_TPU_DRAFT_ASM_ONE. Compile-keyed.
+    "VLLM_TPU_DRAFT_ASM_CAP": env_bool("VLLM_TPU_DRAFT_ASM_CAP", default=False),
 }
 
 
