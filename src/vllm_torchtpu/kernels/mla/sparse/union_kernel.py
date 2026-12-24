@@ -45,7 +45,6 @@ from typing import NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -576,18 +575,17 @@ def _union_attention_pallas_kernel(
         cp_qn.wait()
         cp_qp.wait()
 
-        # Precompute static 1-hot query bit columns per q_sub tile.
+        # Compute static 1-hot query bit columns from broadcasted_iota (no
+        # captured array constants inside pallas_call).
+        row_iota = lax.broadcasted_iota(jnp.int32, (q_sub_rows, 1), 0)
+        if num_heads & (num_heads - 1) == 0:
+            head_shift = num_heads.bit_length() - 1
+            q_local_in_sub = lax.shift_right_arithmetic(row_iota, jnp.int32(head_shift))
+        else:
+            q_local_in_sub = row_iota // jnp.int32(num_heads)
         q_bit_cols = [
-            jnp.asarray(
-                np.repeat(
-                    np.uint32(1)
-                    << np.arange(
-                        qs * q_sub_tokens, (qs + 1) * q_sub_tokens, dtype=np.uint32
-                    ),
-                    num_heads,
-                )[:, None],
-                dtype=jnp.uint32,
-            )
+            jnp.uint32(1)
+            << (jnp.int32(qs * q_sub_tokens) + q_local_in_sub).astype(jnp.uint32)
             for qs in range(q_sub_iters)
         ]
 
