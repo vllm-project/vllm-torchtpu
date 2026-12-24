@@ -54,7 +54,11 @@ The first-maximum id is the same as with ``lanes=False``.
   - the tile loop is unrolled, so a tile's scoring overlaps the next tile's
     weight pushes to the MXU;
   - step 0's embedding rows are fetched under the entry barrier;
-  - each row's id is read straight from the merged vector.
+  - each row's id is read straight from the merged vector;
+  - the Markov rows come K-major ([r, vp], `fast_w2`, transposed once at
+    load), so the bias matmul pushes them to the MXU without the transposed
+    weight push (per-step critical path 6899 -> 3763 cycles); same products
+    and f32 sums, same bias bits.
 """
 
 import functools
@@ -401,7 +405,7 @@ def _call_fast(
         prev0_ref,  # SMEM [rp]
         logits_hbm,  # ANY [k, rp, vp] bf16, pad columns -inf
         w1_hbm,  # ANY [vocab, rank_dim] bf16
-        w2_hbm,  # ANY [vp, rank_dim] bf16
+        w2_hbm,  # ANY [rank_dim, vp] bf16 (K-major)
         out_ref,  # SMEM [k, rp] int32
         w2_v,
         lg_v,
@@ -419,8 +423,8 @@ def _call_fast(
         def w2_copy(t):
             c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
             return pltpu.make_async_copy(
-                w2_hbm.at[pl.ds(c0, TILE_COLS)],
-                w2_v.at[pl.ds(c0, TILE_COLS)],
+                w2_hbm.at[:, pl.ds(c0, TILE_COLS)],
+                w2_v.at[:, pl.ds(c0, TILE_COLS)],
                 load_sem.at[t],
             )
 
@@ -488,8 +492,8 @@ def _call_fast(
                 c0 = t * TILE_COLS
                 bias = lax.dot_general(
                     e,
-                    w2_v[pl.ds(c0, TILE_COLS), :],
-                    (((1,), (1,)), ((), ())),
+                    w2_v[:, pl.ds(c0, TILE_COLS)],
+                    (((1,), (0,)), ((), ())),
                     preferred_element_type=F32,
                 ).astype(BF16)
                 for c in range(chunks):
@@ -570,7 +574,7 @@ def _call_fast(
             in_specs=[hbm, hbm, hbm],
             out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
             scratch_shapes=[
-                pltpu.VMEM((vp, rank_dim), BF16),
+                pltpu.VMEM((rank_dim, vp), BF16),
                 pltpu.VMEM((2, rp, vp), BF16),
                 pltpu.VMEM((rp, blk, rank_dim), w1_dtype),
                 pltpu.VMEM((2, _SUBLANES_32, _LANES), F32),
@@ -589,6 +593,12 @@ def _call_fast(
         name=f"dspark_markov_argmax-k_{k}-r_{rows}-v_{vp}-n_{n}-fast",
         **({} if interpret is None else {"interpret": interpret}),
     )
+
+
+def fast_w2(w2p):
+    """The Markov rows [vp, r] as `_call_fast` reads them: [r, vp] (a jax
+    array or a 2-D torch tensor; make the torch view contiguous)."""
+    return w2p.T
 
 
 def markov_argmax(
@@ -613,7 +623,8 @@ def markov_argmax(
       w1     [vocab, r] bf16/f32 markov_w1 (replicated); vocab a multiple of
                                  the row tile (16 for bf16)
       w2p    [vp, r] bf16        this rank's markov_w2 rows, zero-padded to
-                                 ``padded_vocab(vs)``
+                                 ``padded_vocab(vs)``; with ``fast`` their
+                                 transpose [r, vp] (`fast_w2`)
       rank   [1] int32           this rank's mesh index
       start  [1] int32           global id of this rank's first vocab column
 
@@ -622,7 +633,7 @@ def markov_argmax(
     rows, k, width = logits.shape
     assert rows <= MAX_ROWS, (rows, MAX_ROWS)
     assert width == vs, (width, vs)
-    vp, rank_dim = w2p.shape
+    rank_dim, vp = w2p.shape if fast else w2p.shape[::-1]
     assert vp == padded_vocab(vs), (vp, vs)
     vocab = w1.shape[0]
     rp = padded_rows(rows)

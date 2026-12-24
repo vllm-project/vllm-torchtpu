@@ -51,7 +51,7 @@ class FusedMarkov:
     rank: torch.Tensor  # [1, 1] int32 mesh index
     start: torch.Tensor  # [1, 1] int32 first global id of this rank's shard
     w1: torch.Tensor  # [vocab, r]
-    w2p: torch.Tensor  # [padded_vocab(vs), r] bf16
+    w2p: torch.Tensor  # [padded_vocab(vs), r] bf16; fast: [r, padded_vocab(vs)]
     vs: int
 
     def draft(self, logits: torch.Tensor, prev0: torch.Tensor) -> torch.Tensor:
@@ -111,6 +111,11 @@ def _make_op(mesh, vs: int, lanes: bool = False, fast: bool = False):
         )
     )
     return op
+
+
+def _kernel_w2(w2p: torch.Tensor, fast: bool) -> torch.Tensor:
+    """The padded Markov rows [vp, r] in the layout the kernel reads."""
+    return kernel.fast_w2(w2p).contiguous() if fast else w2p
 
 
 def _bf16(x: np.ndarray) -> np.ndarray:
@@ -219,7 +224,7 @@ def arm(
         rank_t,
         t_start,
         torch.from_numpy(tw1).to(torch.bfloat16).to(w1_dtype).to(device),
-        t_w2.to(device),
+        _kernel_w2(t_w2, fast).to(device),
         vs,
     )
     got = test.draft(
@@ -243,7 +248,7 @@ def arm(
         rank_t,
         torch.tensor([[vocab_start]], dtype=torch.int32, device=device),
         w1.detach().to(w1_dtype).contiguous(),
-        w2p,
+        _kernel_w2(w2p, fast),
         vs,
     )
     logger.info(

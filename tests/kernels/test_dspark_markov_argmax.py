@@ -82,6 +82,8 @@ def _run(lg, w1, w2, p0, vs, perm=tuple(range(N)), lanes=False, fast=False):
     lg = lg[perm]
     # Pad rows hold large values: only the kernel's column mask may hide them.
     w2p = jnp.pad(w2r, ((0, 0), (0, vp - vs), (0, 0)), constant_values=8.0)
+    if fast:
+        w2p = jax.vmap(mk.fast_w2)(w2p)
 
     def body(lg, p0, w1, w2p, rank, start):
         return mk.markov_argmax(
