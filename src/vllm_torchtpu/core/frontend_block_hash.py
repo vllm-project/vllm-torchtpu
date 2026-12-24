@@ -21,10 +21,9 @@ Host-only; excluded from the compile cache key.
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Callable
 from typing import Any
-
-import msgspec
 
 from vllm_torchtpu.additional_config_flags import (
     FRONTEND_BLOCK_HASH_KEY,
@@ -102,6 +101,7 @@ def maybe_attach_block_hashes(client: Any, request: Any) -> Any:
     ):
         return request
     hashes = hasher(_FrontendHashView(request))
+    msgspec = importlib.import_module("msgspec")
     return msgspec.structs.replace(request, block_hashes=hashes)
 
 
@@ -126,7 +126,9 @@ def patch_frontend_block_hash(vllm_config: Any = None) -> bool | None:
         orig_apply(self, payload)
         if not payload or not enabled(self.vllm_config):
             return
-        response = msgspec.msgpack.decode(payload, type=EngineCoreReadyResponse)
+        response = importlib.import_module("msgspec.msgpack").decode(
+            payload, type=EngineCoreReadyResponse
+        )
         cfg = response.prefix_hash_config
         if cfg is not None:
             self.__dict__["_tpu_prompt_block_hasher"] = build_prompt_block_hasher(cfg)

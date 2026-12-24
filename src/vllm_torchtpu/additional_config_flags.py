@@ -84,6 +84,7 @@ NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 # Off by default; host-only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 FRONTEND_BLOCK_HASH_KEY = "tpu_frontend_block_hash"
 
+
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:
         return None
