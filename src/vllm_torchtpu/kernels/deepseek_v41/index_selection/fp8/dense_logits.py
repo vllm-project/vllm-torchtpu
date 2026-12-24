@@ -133,8 +133,8 @@ class _DenseKernel:
 
     def release_outputs(self, pair):
         # counts: rows pending per score slot [0, 4), [4, 6) unused, -inf
-        # padding row copies [6, 8) per query slot and live pages [8, 12)
-        # per page-table slot.
+        # padding row copies [6, 8) per query slot, live pages [8, 12)
+        # per page-table slot and streamed pages issued [12, 16) per K slot.
         for slot in (2 * pair, 2 * pair + 1)[: self.tiles]:
             src = self.scores.at[slot]
             _dma_rows(src, src, self.write_sem.at[slot], self.counts[slot], wait=True)
@@ -146,7 +146,7 @@ class _DenseKernel:
         row = pltpu.make_async_copy(src, dst, self.pad_sem.at[pair])
         lax.fori_loop(0, self.counts[6 + pair], lambda i, _: row.wait(), None)
 
-    def mask_dead_pages(self, page_slot):
+    def mask_dead_pages(self, page_slot, upto=None):
         """Point pages past the owner's longest row at distinct pages.
 
         Tables hold the null page there, and repeated reads of one page
@@ -154,6 +154,9 @@ class _DenseKernel:
         """
         layout, pages, first = self.layout, self.tile_pages, page_slot * self.page_count
         live, unroll = self.counts[8 + page_slot], math.gcd(8, pages)
+        # Past its live pages a streamed tile loads the first `upto`, which
+        # its emit issues statically, and at most one `load_from` chunk.
+        end = pages if upto is None else upto
 
         def spread(chunk, _):
             for j in range(unroll):
@@ -163,8 +166,8 @@ class _DenseKernel:
                 record = self.pages[first + i]
                 self.pages[first + i] = jnp.where(i < live, record, address)
 
-        start = jnp.clip(live, 0, pages) // unroll
-        lax.fori_loop(start, pages // unroll, spread, None)
+        start = jnp.clip(live, 0, end) // unroll
+        lax.fori_loop(start, pl.cdiv(end, unroll), spread, None)
 
     def load_page(self, i, page_slot, slot):
         record = self.page_record(i, page_slot)
@@ -188,9 +191,12 @@ class _DenseKernel:
             self.load_page(page, page_slot, slot)
 
     def load_from(self, first, page_slot, slot):
-        """Issue the tile's pages from static `first` to its end in a loop."""
+        """Issue the tile's pages from static `first` in a loop: to its end on
+        resident tiles, to its last live page on streamed ones."""
         rest = self.tile_pages - first
         if rest <= 0:
+            if not self.reuse_keys:
+                self.counts[12 + slot] = jnp.int32(self.tile_pages)
             return
         chunk = next(c for c in (8, 6, 4, 2, 1) if rest % c == 0)
 
@@ -198,11 +204,26 @@ class _DenseKernel:
             for j in range(chunk):
                 self.load_page(first + i * chunk + j, page_slot, slot)
 
-        lax.fori_loop(0, rest // chunk, body, None)
+        steps = rest // chunk
+        if not self.reuse_keys:
+            live = jnp.clip(self.counts[8 + page_slot], first, self.tile_pages)
+            steps = pl.cdiv(live - first, chunk)
+            self.counts[12 + slot] = first + steps * chunk
+        lax.fori_loop(0, steps, body, None)
 
-    def wait_keys(self, slot):
+    def wait_keys(self, slot, issued=None):
+        """Wait for a K slot's pages: all of them, or the `issued` count."""
         src = self.keys.at[slot]
-        pltpu.make_async_copy(src, src, self.read_sem.at[slot]).wait()
+        if issued is None:
+            pltpu.make_async_copy(src, src, self.read_sem.at[slot]).wait()
+            return
+        # DMA waits count the bytes of their descriptor and the issued pages
+        # are the slot's first `issued`: wait for them in power-of-two parts.
+        rows = self.layout.page_rows
+        for bit in range(self.tile_pages.bit_length()):
+            part = src.at[pl.ds(0, (1 << bit) * rows)]
+            copy = pltpu.make_async_copy(part, part, self.read_sem.at[slot])
+            pl.when((issued >> bit) & 1 == 1)(copy.wait)
 
     def next_query(self, query):
         return _next_query_tile(query, self.offsets, self.q_tile, self.end)
@@ -302,7 +323,7 @@ class _QueryBlock:
         """values[g] of the group g that owns a future tile."""
         return _pick(future, self.ends, values)
 
-    def load_table(self, future, wait=False):
+    def load_table(self, future, wait=False, upto=None):
         k = self.k
         row, tile = self.owner(future)
         slot = self.page_slot(future)
@@ -313,7 +334,7 @@ class _QueryBlock:
         if k.reuse_keys:
             return
         if wait:
-            k.mask_dead_pages(slot)
+            k.mask_dead_pages(slot, upto)
         else:
             live = self.pick(future, self.longest) - tile * k.key_tile
             k.counts[8 + slot] = pl.cdiv(live, k.layout.page_size)
@@ -326,7 +347,7 @@ class _QueryBlock:
 
     def prefill(self, i):
         page_slot, key_slot = self.page_slot(i), self.key_slot(i)
-        self.load_table(i, wait=True)
+        self.load_table(i, wait=True, upto=self.k.half_pages)
         self.k.load_pages(0, self.k.half_pages, page_slot, key_slot)
         self.k.load_from(self.k.half_pages, page_slot, key_slot)
 
@@ -374,11 +395,6 @@ class _QueryBlock:
         """Score the first `count` fragments of `tile`; the rest are -inf."""
         k = self.k
         metadata, following = self.page_slot(tile + 2), self.key_slot(tile + 2)
-        if prefetch:
-            self.load_table(tile + 2, wait=True)
-        base = tile * k.key_tile + jnp.arange(PAGE_RECORDS)
-        remaining = jnp.maximum(self.lengths_vector, 0)[:, None] - base[None, :]
-        pending, depth = {}, k.config.issue_depth
         # Partly scored tiles interleave only the next tile's pages their
         # stages cover and drop the issue-only stages; the rest follow in a loop.
         split = count < k.fragments
@@ -388,6 +404,11 @@ class _QueryBlock:
             if split
             else k.tile_pages
         )
+        if prefetch:
+            self.load_table(tile + 2, wait=True, upto=inline_pages)
+        base = tile * k.key_tile + jnp.arange(PAGE_RECORDS)
+        remaining = jnp.maximum(self.lengths_vector, 0)[:, None] - base[None, :]
+        pending, depth = {}, k.config.issue_depth
         stages = count + depth if split else max(count + depth, k.fragments)
         # Each fragment's head-sum unit follows the half or whole tile its
         # step lies in, so a fragment's score is the same whichever step
@@ -416,6 +437,8 @@ class _QueryBlock:
                 self.store(tile, fragment, values, remaining)
             if prefetch:
                 k.load_pages(middle, last, metadata, following)
+        if prefetch and not split:
+            k.counts[12 + following] = jnp.int32(k.tile_pages)
         if split:
             start, width = count * k.mxu_size, k.key_tile - count * k.mxu_size
             fill = jnp.full((k.q_tile, width), -jnp.inf, jnp.float32)
@@ -452,7 +475,8 @@ class _QueryBlock:
         # one tile ahead of the two-tile K prefetch.
         pl.when(tile + 3 < self.table_tiles)(partial(self.load_table, tile + 3))
         if not self.k.reuse_keys:
-            self.k.wait_keys(self.key_slot(tile))
+            slot = self.key_slot(tile)
+            self.k.wait_keys(slot, self.k.counts[12 + slot])
         pl.when(tile >= 2)(partial(self.publish, tile - 2, wait=True))
         # One branch per tile: a per-page predicate costs scalar issue
         # slots in every fragment stage.
@@ -646,7 +670,7 @@ def fp8_paged_mqa_logits(
             pltpu.VMEM((2 * tile, heads, dim), q.dtype),
             pltpu.VMEM((config.key_buffers, key_rows, dim), jnp.int32),
             pltpu.VMEM((4, tile, config.key_tile), jnp.float32),
-            pltpu.SMEM((12,), jnp.int32),
+            pltpu.SMEM((12 + config.key_buffers,), jnp.int32),
             pltpu.SMEM((4 * page_count,), jnp.int32),
             pltpu.VMEM((tile, config.key_tile), jnp.float32),
         )
