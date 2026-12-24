@@ -6,6 +6,8 @@ Per layer (lay = base + p * nl + j; j static, so the layer's scale row rows0[j] 
   stacks) -> in-kernel o_proj (o_w / o_s rows lay, DMA'd one layer ahead) -> Kernel A + EP routed experts
   (ep_layer: AR1 -> add + norm -> router -> shared -> routed -> AR2) with qkvn (the next layer's add + norm + qkv
   inside AR2) -> carry (qkv [T, Nq] and residual [T, H] stay in VMEM across layers).
+attn="c4" (the hybrid): the attention stages are layer.layers_call's c4 decode form instead (rope -> fp4 write -> indexer
+over the T rows -> fused stage from the block scores -> o_proj; C4Plan tables), the rest as above.
 The step tables (prologue plan, rope matrices, fold / candidate tables, hadamard) are copied once per call.
 Loop: lax.fori_loop over periods, nl static layer bodies per period (one copy of the code per j).
 
@@ -162,9 +164,55 @@ def valid_mask(t: int, cu) -> jax.Array:
     return (jnp.arange(t, dtype=I32)[:, None] < cu[-1]).astype(F32)
 
 
+ATTN_FORMS = ("c32split", "c4")
+
+
+@dataclasses.dataclass(frozen=True)
+class C4Plan:
+    """The step tables of ws_period_call(attn="c4"): the c4 decode attention's (prologue.prologue StepPlan + the write
+    run tables of layer_adapter.write_plan), as mkb.chain_adapter feeds layer.layers_call."""
+    num_tokens: int
+    runs: tuple            # (num_runs[1], run_page, run_lo, run_hi, run_tok0) i32
+    max_runs: int
+    work: jax.Array        # indexer work list / tile info / pages per seq / work count (SMEM)
+    tile_info: jax.Array
+    seq_pages: jax.Array
+    nwork: jax.Array
+    col: jax.Array         # i32[T]: each query row's row of the indexer output
+    sp: jax.Array          # fused stage scalars (pk: rank, zeros, rp windows)
+    words: jax.Array       # i32[T, 3] (local page, limit, base)
+    attn_pos: jax.Array    # i32[1, 128] padded positions (the in-call pick's)
+    table: jax.Array       # flat page table (the indexer's; layers_call feeds the fused stage the same one)
+    dcp_rank: jax.Array    # i32[1]
+    max_tiles: int
+    block_q: int
+    q_pad: int
+    pages_per_step: int
+    from_scores: tuple     # sorted items of the fused stage's from_scores statics
+
+
+def c4_plan(seq_lens, block_tables, cu, dist, dcp_rank, kv, idx, *, t, dcp, topk, decode_rows, from_scores):
+    """C4Plan of a decode step of t rows (kv / idx: one layer's cache, shapes only), under the env at trace time
+    (DCP_FUSED_DECODE_OPT must carry pk, prologue.prologue). The same tables mkb.chain_adapter.mkb_chain_fn builds."""
+    from vllm_torchtpu.kernels.experimental.mkb import layer_adapter, prologue
+    meta = prologue.StepMeta(seq_lens=seq_lens, block_tables=block_tables, query_start_loc=cu,
+                             request_distribution=dist, positions=jnp.zeros((t,), I32), dcp_rank=dcp_rank,
+                             cos_sin_cache=jnp.zeros((t, 64), BF16))
+    sp = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=kv, index_cache=idx, dcp=dcp, topk=topk,
+                                                                decode_rows=decode_rows))
+    if sp.attn_table.shape != sp.table.shape:  # as mkb_chain_fn: one table for the indexer and the fused stage
+        raise NotImplementedError("ws c4: one table for the indexer and the fused stage")
+    wpl = layer_adapter.write_plan(sp, kv.shape[0], seq_lens.shape[0])
+    return C4Plan(num_tokens=t, runs=tuple(wpl["tables"]), max_runs=int(wpl["max_runs"]), work=sp.work,
+                  tile_info=sp.tile_info, seq_pages=sp.seq_pages, nwork=sp.nwork, col=sp.col, sp=sp.sp,
+                  words=sp.words, attn_pos=sp.attn_pos, table=sp.table, dcp_rank=dcp_rank,
+                  max_tiles=int(sp.max_tiles), block_q=int(sp.block_q), q_pad=int(sp.q_pad),
+                  pages_per_step=int(sp.pages_per_step), from_scores=tuple(sorted(dict(from_scores).items())))
+
+
 def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, ep_ops, nxt_ops,
                    *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None, ka_barrier_skip=None,
-                   ka_pre=None, aux_rows=(), hook=None, ka=None, ka_ops=None):
+                   ka_pre=None, aux_rows=(), hook=None, ka=None, ka_ops=None, attn="c32split"):
     """period.layers c32 decode layers per rank in one call. plan / meta / cos_sin / s_table / me as
     c32_split_layer; qkv0 [T, Nq] bf16 the first layer's qkv, res0 [T, H] bf16 its residual; qk_tab [L, 11, D] f32,
     kv / idx [L, ...], sc [L / sc_share, ...] the layer-major caches; o_w [L, Hl D, H] e4m3, o_s [L, 1, H] f32;
@@ -184,12 +232,21 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     srows, f2] f32} at Period.row("tw" / "ts", lay); every other layer runs ep. The small / router / shared stacks
     (ep_ops nw .. w2s) and the qkvn stacks are shared: their rows cover both kinds. The MoE block is a runtime branch
     on lay (both bodies compiled once per static j, the attention stages once).
+    attn: the attention form of every layer. "c32split" (default): the c32 split attention (plan a
+    c32_prologue.C32Plan). "c4": the c4 decode attention of layer.layers_call (plan a C4Plan; under the c4 fused /
+    indexer env): rope -> fp4 write -> indexer q rows -> indexer over the T rows + score-row gather -> fused stage
+    from the scores ("cs" form, the pick in-call) -> o_proj; no gather / fold / candidates / all-to-all. The MoE block,
+    stacks and carry are the same. c4 keeps Kernel A's per-layer barrier round (no KA barrier skip: its argument
+    leans on the c32 lane-group gather round) and has no ONEBAR / WS_IDX_EARLY form.
     Returns (qkv [T, Nq] of the layer after the last, residual [T, H], kv, idx, sc[, aux][, *hook outputs])."""
+    assert attn in ATTN_FORMS, attn
+    c4 = attn == "c4"
     g, P = geom, period
     t, d, hl, lanes = g.t, g.d, g.nq_heads, g.lanes
     nrows = lanes * t
     assert P.nl % 2 == 0 and len(P.rows0) == P.nl, P
-    assert plan.num_tokens == t and plan.num_heads == lanes, (plan.num_tokens, plan.num_heads, t, lanes)
+    assert plan.num_tokens == t and (c4 or plan.num_heads == lanes), (plan.num_tokens, t, lanes)
+    assert c4 == isinstance(plan, C4Plan), (attn, type(plan))
     alias = interpret if alias_caches is None else alias_caches
     sl, bt, cu = meta
     kv_st, idx_st, sc_st = kv, idx, sc
@@ -205,20 +262,37 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     axis = attn_stage.dcp_partner("x")
     tw = c32_layer.write_rows(t)  # T8 / T24: a 16-row-padded write (the prologue's padded run tables)
     wps, fps = {}, {}
+    pps = bt.shape[0] // sl.shape[0]  # pages per sequence (c4: the gathered scores' width)
     for r0 in sorted(set(P.rows0)):
         wps[r0] = c32_layer.write_parts(kv1, idx1, sc1, r0, tw, d, plan.max_runs)
+        if c4:  # the "cs" form (layers_call's): block scores [T, 1, P] in, the pick in-call
+            from vllm_torchtpu.kernels.experimental.mkb import layer as ly
+            fps[r0], _ = ly.fused_parts_for(plan.dcp_rank, kv1, msa_fp4.with_row0(sc1, r0), sl, bt, cu, None, t=t,
+                                            hq=hl, d=d, axis=axis, sm_scale=d ** -0.5, topk=topk,
+                                            from_scores=plan.from_scores, cands=False, interpret=interpret,
+                                            dcp=g.dcp)
+            continue
         fps[r0] = msa_dcp_fused.fused_attend_and_merge(
             plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv1, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
             msa_fp4.with_row0(sc1, r0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
             interpret=interpret, parts=True)
     fp0 = fps[P.rows0[0]]
-    cp = msa_dcp.decode_candidates_parts(nrows, plan.width, block_size=page, topk=topk, init_blocks=0,
-                                         local_blocks=1, dcp=g.dcp * lanes,
-                                         depth=c32_layer.envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS)
-    idx_scratch, idx_scr_bytes = indexer_loop.scratch_shapes(
-        idx1.shape, idx1.dtype, plan.itable.shape, plan.itable.dtype, block_q=plan.block_q,
-        pages_per_step=plan.pages_per_step, slots=plan.slots)
-    idx_out = pltpu.VMEM((plan.max_tiles * plan.block_q, plan.width), F32)
+    if c4:
+        assert fp0.num_sp == 1 and len(fp0.in_specs) == 7, (fp0.num_sp, len(fp0.in_specs))
+        assert plan.block_q == indexer_loop.BLOCK_Q, plan.block_q  # layers_call's indexer output rows
+        cp = {"vmem_bytes": 0}
+        idx_scratch, c4_idx_opts = indexer_loop.stage_config(idx1.shape, idx1.dtype, plan.table.shape,
+                                                             plan.table.dtype, plan.pages_per_step)
+        idx_scr_bytes = _bytes(idx_scratch)
+        idx_out = pltpu.VMEM((plan.max_tiles * plan.block_q, pps), F32)
+    else:
+        cp = msa_dcp.decode_candidates_parts(nrows, plan.width, block_size=page, topk=topk, init_blocks=0,
+                                             local_blocks=1, dcp=g.dcp * lanes,
+                                             depth=c32_layer.envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS)
+        idx_scratch, idx_scr_bytes = indexer_loop.scratch_shapes(
+            idx1.shape, idx1.dtype, plan.itable.shape, plan.itable.dtype, block_q=plan.block_q,
+            pages_per_step=plan.pages_per_step, slots=plan.slots)
+        idx_out = pltpu.VMEM((plan.max_tiles * plan.block_q, plan.width), F32)
     gpart = tar.group_parts(g.n, g.dcp, True, interpret)
     apart = tar.group_parts(g.n, g.dcp, False, interpret)
     rope = functools.partial(qnr._kernel, num_heads=hl, num_kv_heads=1, head_dim=d, rotary_dim=g.rotary, eps=g.eps,
@@ -230,7 +304,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # must be call-lifetime: gat_v / a2a_out are persistent already; the fused scratch becomes persistent (bufs).
     # The env value is "1" (all T) or a "+" list of T ("32+48+64": T96 EP slots 3 + the persistent fused scratch exceed
     # VMEM by 1.7 MiB, and slots 3 is worth more there).
-    onebar = _onebar_on(os.environ.get("TPU_MKB_WS_ATT_ONEBAR", "0"), t) and not interpret
+    onebar = _onebar_on(os.environ.get("TPU_MKB_WS_ATT_ONEBAR", "0"), t) and not interpret and not c4
     fused_bufs = stage.shapes([], [], fp0.scratch) if interpret else []
     # ONEBAR: only the fused stage's remote-written scratch is call-lifetime (q_all, cand_all, recv_o, recv_lse and the
     # send / recv DMA semaphores); the rest stays scoped (VMEM: the whole fused scratch persistent overflows T64).
@@ -253,9 +327,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     #   (a2a_out cannot race even without rounds: a peer's next a2a send needs this rank's next gather data.)
     jit_spec = os.environ.get("TPU_MKB_WS_ATT_JITTER", "")
     jit_max, jit_seed = (int(x) for x in jit_spec.split(":")) if jit_spec else (0, 0)
-    negctl = os.environ.get("TPU_MKB_WS_ATT_NEGCTL", "0") == "1" and not interpret
+    negctl = os.environ.get("TPU_MKB_WS_ATT_NEGCTL", "0") == "1" and not interpret and not c4  # gat_v: c32 only
     dbg_scr = ([pltpu.SMEM((1,), I32)] if jit_max else []) + ([pltpu.SMEM((1,), I32)] if negctl else [])
-    v3 = plan.v3_kwargs()
+    v3 = None if c4 else plan.v3_kwargs()
     oform = oproj_stage.served_oproj_form(t, hl * d, g.h)
     oscale = oproj_stage.kernel_scale(oform)
     assert oscale is not None, f"ws: T{t} has no in-kernel o_proj form ({oform})"
@@ -269,7 +343,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     ka_pre = os.environ.get("WS_KA_PRE", "0") == "1" if ka_pre is None else bool(ka_pre)
     # WS_IDX_EARLY=1: the indexer prologue split around steps 4 / 5 (its table-run copies under the q gather finish,
     # its first page groups under the q rows), steps 4-7 in one scope (the indexer's: same peak). Same bits.
-    idx_early = os.environ.get("WS_IDX_EARLY", "1") == "1"  # default on (62 A/B: -0.6..-1.0 us/layer, bitwise)
+    idx_early = os.environ.get("WS_IDX_EARLY", "1") == "1" and not c4  # default on (62 A/B: -0.6..-1.0 us/layer, bitwise)
     stk_of = {**ep_ops, **nxt_ops}
     from vllm_torchtpu.kernels.experimental.mkb import ws_ka
     if ka is not None:
@@ -288,17 +362,23 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     ka_all = ka is not None and ka.lo == P.base and ka.hi == P.base + P.layers
 
     me_op = me.reshape(1).astype(I32)
-    smem_tabs = [plan.vrank, *plan.runs, plan.work, plan.tile_info, plan.seq_pages, plan.nwork, plan.col_rows,
-                 *plan.fsp]
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(d, g.rotary))
-    staged = [qkv0, cos_sin, partner, factors, plan.fold_src, plan.cand_pos, plan.local_page, plan.local_limit,
-              plan.base, plan.hadamard, res0, valid_mask(t, cu)]
+    if c4:
+        smem_tabs = [*plan.runs, plan.work, plan.tile_info, plan.seq_pages, plan.nwork, plan.col, plan.sp]
+        staged = [qkv0, cos_sin, partner, factors, plan.words, plan.attn_pos, res0, valid_mask(t, cu)]
+        hbm_tabs = [plan.table, plan.table]  # (indexer, fused): one table, as layers_call
+    else:
+        smem_tabs = [plan.vrank, *plan.runs, plan.work, plan.tile_info, plan.seq_pages, plan.nwork, plan.col_rows,
+                     *plan.fsp]
+        staged = [qkv0, cos_sin, partner, factors, plan.fold_src, plan.cand_pos, plan.local_page, plan.local_limit,
+                  plan.base, plan.hadamard, res0, valid_mask(t, cu)]
+        hbm_tabs = [plan.itable, plan.atable]
     n_staged = len(staged)
     tab_ops = [jnp.asarray(ar_tab, I32)] if has_tab else []
     ep_list = [ep_ops[k] for k in names]
     nxt_list = [nxt_ops[k] for k in NXT_NAMES]
     ka_list = [ka_ops[k] for k in ws_ka.KA_NAMES] if ka is not None else []
-    any_ops = [*smem_tabs, *staged, *tab_ops, plan.itable, plan.atable,
+    any_ops = [*smem_tabs, *staged, *tab_ops, *hbm_tabs,
                *c32_layer.hbm_caches((kv_st, idx_st, sc_st), alias), qk_tab.astype(F32), o_w, o_s.astype(F32),
                s_table, *ep_list, *nxt_list, *ka_list]
     n_main = len(any_ops)
@@ -326,7 +406,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         hk_out = take(len(hk_alias))
         # persistent scratch
         tabs_v = take(len(smem_tabs))
-        (qkv_v, cs_v, pa_v, fa_v, src_v, cpos_v, lp_v, ll_v, base_v, had_v, res_a, mask_v) = take(n_staged)
+        staged_v = take(n_staged)
+        if c4:
+            (qkv_v, cs_v, pa_v, fa_v, wo_v, po_v, res_a, mask_v) = staged_v
+        else:
+            (qkv_v, cs_v, pa_v, fa_v, src_v, cpos_v, lp_v, ll_v, base_v, had_v, res_a, mask_v) = staged_v
         tab_v = take(len(tab_ops))
         (ssem,) = take(1)
         res_b, qt_v = take(2)
@@ -374,9 +458,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
 
         # ---- once per call: step tables (SMEM), staged operands, AR layout table ----
         cps = [pltpu.make_async_copy(h, v, ssem.at[i]) for i, (h, v) in
-               enumerate(zip([*tabs_h, *staged_h, *tab_h, st_h], [*tabs_v, qkv_v, cs_v, pa_v, fa_v, src_v, cpos_v,
-                                                                lp_v, ll_v, base_v, had_v, res_a, mask_v, *tab_v,
-                                                                stab_v]))]
+               enumerate(zip([*tabs_h, *staged_h, *tab_h, st_h], [*tabs_v, *staged_v, *tab_v, stab_v]))]
         for c in cps:
             c.start()
 
@@ -399,8 +481,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             pl.semaphore_wait(bsem, g.n)
         for c in cps:
             c.wait()
-        vrank_s, *rest = tabs_v
-        runs_s, (work_s, tinfo_s, spages_s, nwork_s, col_s), fsp = rest[:5], rest[5:10], rest[10:13]
+        if c4:
+            runs_s, (work_s, tinfo_s, spages_s, nwork_s, col_s), (sp_s,) = tabs_v[:5], tabs_v[5:10], tabs_v[10:]
+        else:
+            vrank_s, *rest = tabs_v
+            runs_s, (work_s, tinfo_s, spages_s, nwork_s, col_s), fsp = rest[:5], rest[5:10], rest[10:13]
         axis.me_ref = me_s
         hmat = _hadamard(d)
         tab_s = tab_v[0] if has_tab else None
@@ -540,10 +625,51 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
 
                 if not borrow:
                     next_ow()
+
+            # attn="c4": layer.layers_call's attention stages 1-6 (cand_v: the gathered block scores [T, P] f32)
+            def attn_part_c4(q_v, k_v, v_v, iq_v, ik_v, qrows_v, cand_v, qrot_v, attn_v):
+                # 1. qk_norm_rope
+                sc.enter("mk_s01_rope")
+                stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
+                # 2. fp4 KV / index write (write-through)
+                sc.enter("mk_s03_write")
+                stage.run(wp["kern"], [*c32_layer.pad_write_rows((k_v, v_v, ik_v), wpad, t), kv_r, idx_r, sc_r],
+                          [kv_r, idx_r, sc_r], wp["scratch"], lead=tuple(runs_s))
+                # 3. indexer q rows (zero padding rows) and the rotated q
+                sc.enter("mk_s05_qrows")
+                qrows_v[pl.ds(0, t), :] = rotate_stage.rotate_rows(iq_v[...], hmat).astype(F32)
+                qrows_v[pl.ds(t, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
+                for i in range(hl):
+                    qrot_v[i] = rotate_stage.rotate_rows(q_v[i], hmat)
+
+                # 4. indexer over the T rows + score-row gather
+                def idx_region(out_v, *scr):
+                    indexer_loop.block_scores_loop_body(work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab,
+                                                        out_v, *scr, **dict(c4_idx_opts))
+
+                    def row(i, carry):
+                        cand_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
+                        return carry
+                    lax.fori_loop(0, t, row, 0)
+                sc.enter("mk_s06_indexer")
+                pl.run_scoped(idx_region, idx_out, *idx_scratch)
+                # 5. fused DCP attention from the block scores (the pick in-call)
+                sc.enter("mk_s12_fused")
+                with barrier(msa_dcp_fused, bar.at[2]):
+                    stage.run(fp.kern, [qrot_v, cand_v, wo_v, po_v, atab, kv_r, sc_r], [attn_v], fp.scratch,
+                              lead=(sp_s,), bufs=fbufs)
+                # 6. o_proj, then the next layer's o_w / o_s / qk_tab DMA (under the MoE block)
+                sc.enter("mk_s13_oproj")
+                pf[0].wait()
+                pf[1].wait()
+                xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], stab_v[...], scale=oscale)
+                if not borrow:
+                    next_ow()
+            att_fn = attn_part_c4 if c4 else attn_part
             if att_scoped:
-                pl.run_scoped(attn_part, *att_shapes)
+                pl.run_scoped(att_fn, *att_shapes)
             else:
-                attn_part(q_v, k_v, v_v, iq_v, ik_v, qrows_v, cand_v, qrot_v, attn_v)
+                att_fn(q_v, k_v, v_v, iq_v, ik_v, qrows_v, cand_v, qrot_v, attn_v)
 
             sc.enter("mk_s14_moe_block")
             # 14. Kernel A + EP routed + qkvn: residual res_c[j % 2] -> res_c[1 - j % 2], qkv -> qkv_v
@@ -645,8 +771,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # written): with it they live in a scope around those steps instead of persistent VMEM, so the MoE block's peak
     # does not hold them (same bits). The remote-written buffers (gathered index q, all-to-all in / out) stay.
     att_scoped = _onebar_on(os.environ.get("MKB_WS_ATT_SCOPED", "0"), t)
+    # (c4: indexer q rows [T + q_pad, D]; the candidates slot holds the gathered block scores [T, P], read by the fused
+    # stage)
     att_shapes = [pltpu.VMEM((hl, t, d), BF16), *[pltpu.VMEM((t, d), BF16)] * 4,
-                  pltpu.VMEM((nrows + plan.q_pad, d), F32), pltpu.VMEM((nrows, 2 * topk), F32),
+                  pltpu.VMEM(((t if c4 else nrows) + plan.q_pad, d), F32),
+                  pltpu.VMEM((t, pps) if c4 else (nrows, 2 * topk), F32),
                   pltpu.VMEM((hl, t, d), BF16), pltpu.VMEM((t, hl * d), BF16)]
     att_p = [pltpu.VMEM((8, 128), x.dtype) for x in att_shapes] if att_scoped else att_shapes
     att_bytes = _bytes(att_shapes) if att_scoped else 0
@@ -660,12 +789,13 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         pltpu.VMEM(tuple(qk_tab.shape[1:]), F32),          # qk_tab of the layer
         att_p[0],                                          # q
         *att_p[1:5],                                       # k, v, iq, ik
-        pltpu.VMEM((lanes, t, d), BF16),                   # gathered index q
+        pltpu.VMEM((8, 128) if c4 else (lanes, t, d), BF16),  # gathered index q (c4: unused stand-in)
         att_p[5],                                          # indexer q rows
-        pltpu.VMEM((8, 128) if SCORES_SCOPED else (nrows, plan.width), F32),  # gathered scores (scoped: a stand-in)
-        att_p[6],                                          # candidates
-        pltpu.VMEM((lanes, t, 2 * topk), F32),             # all-to-all in
-        pltpu.VMEM((lanes, t, 2 * topk), F32),             # all-to-all out
+        pltpu.VMEM((8, 128) if (SCORES_SCOPED or c4) else (nrows, plan.width), F32),  # gathered scores (scoped / c4:
+                                                           # a stand-in; c4 gathers into the candidates slot)
+        att_p[6],                                          # candidates (c4: gathered block scores)
+        pltpu.VMEM((8, 128) if c4 else (lanes, t, 2 * topk), F32),  # all-to-all in (c4: unused stand-in)
+        pltpu.VMEM((8, 128) if c4 else (lanes, t, 2 * topk), F32),  # all-to-all out (c4: unused stand-in)
         att_p[7],                                          # rotated q
         att_p[8],                                          # attention out
         pltpu.VMEM((8, 128) if SHARE_XA else (t, g.h), BF16),  # o_proj out (xa; SHARE_XA: a stand-in)
@@ -678,6 +808,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         *([pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []),  # the write's 16-row-padded k, v, ik
     ]
     skip = KA_BARRIER_SKIP if ka_barrier_skip is None else bool(ka_barrier_skip)
+    # c4: no lane-group gather round per layer, the skip's argument (KA_BARRIER_SKIP) does not hold: Kernel A keeps
+    # its round
+    skip = skip and not c4
     # borrow: the routed stage's gathered-rows buffer (v5 x_all / the EP stream lhs, ep_layer x_buf) in the o_w buffer
     borrow = t >= (BORROW_OW_MIN_T if tp else BORROW_OW_MIN_T_EP)
     if borrow:
@@ -700,7 +833,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     scratch += list(hook.scratch) if hook is not None else []
     persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers) + _bytes(kseg_own) + _bytes(fused_pers)
                      + sum(_bytes([stk_of[k][0]]) for _, k in KA_PRE) * bool(ka_pre))
-    idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4 + ((nrows * plan.width * 4 + cp["vmem_bytes"]) if SCORES_SCOPED else 0)
+    idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4 + (
+        (nrows * plan.width * 4 + cp["vmem_bytes"]) if (SCORES_SCOPED and not c4) else 0)
     if os.environ.get("MKB_WS_VMEM_DEBUG") == "1":
         big = sorted(((_bytes([x]), getattr(x, "shape", None), str(getattr(x, "dtype", ""))) for x in scratch),
                      key=lambda z: -z[0])[:14]

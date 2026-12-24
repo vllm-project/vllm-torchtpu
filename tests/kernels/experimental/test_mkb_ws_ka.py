@@ -7,6 +7,7 @@ Reduced geometry (H 1024, TP-dense fs 256, EP F 512), flat AR (the hier / RH ker
 Run with XLA_FLAGS=--xla_force_host_platform_device_count=8."""
 
 import functools
+import os
 
 import numpy as np
 import pytest
@@ -235,6 +236,90 @@ def test_ws_period_kall_matches_layer_chain(served_interp, monkeypatch, t):
                               _bits(np.asarray(ref[f"kv_{l:02d}"]).reshape(N, -1))), l
         assert np.array_equal(_bits(idx.reshape(N, NL, -1)[:, l]),
                               _bits(np.asarray(ref[f"idx_{l:02d}"]).reshape(N, -1))), l
+
+
+# layers of the hybrid tests: one period (the interpreter takes ~28 min for T8 + its negative control at 4 layers);
+# MKB_WS_C4_TEST_NL=8 for two periods
+NL_C4 = int(os.environ.get("MKB_WS_C4_TEST_NL", "4"))
+
+
+@pytest.fixture
+def c4_env(monkeypatch):
+    """The attn="c4" factories set ws_mb.C4_ATTN_ENV for the process: restore it after the test."""
+    for k in ws_mb.C4_ATTN_ENV:
+        monkeypatch.setenv(k, os.environ.get(k, ""))
+    yield
+
+
+@pytest.mark.parametrize("t", [8, 32])
+def test_ws_period_kall_c4_matches_layer_chain(served_interp, c4_env, monkeypatch, t):
+    """The hybrid (ws_period_call(attn="c4"), moe="kall": every program layer layers_call's c4 attention + Kernel A
+    with its TP-dense experts, one program) equals the per-layer chain (layers_call attention-only on the same
+    C4Plan, then ws_ka.ka_moe) bitwise: qkv, residual, caches. T8: also a negative control (one residual row
+    perturbed before the first layer must change the outputs)."""
+    cfg = _small(monkeypatch)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    pool = harness.Pool(mesh, seed=0)
+    ref = _run(ws_mb.ws_seq_kall_c4(t, cfg, nl=NL_C4), mesh, pool)
+    assert os.environ["TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"] == ws_mb.C4_ATTN_ENV["TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"]
+    case = ws_mb.ws_period_kall_c4(t, cfg, nl=NL_C4)
+    got = _run(case, mesh, pool)
+    sn = C._scale_name(ws_mb._cfg(cfg), 0)
+    for k in ("qkv", "residual"):
+        assert np.isfinite(np.asarray(ref[k], np.float32)).all()
+        assert np.array_equal(_bits(ref[k]), _bits(got[k])), k
+    nsc = -(-NL_C4 // 4)
+    scs = np.asarray(got[f"{sn}_stk"]).reshape(N, nsc, -1)
+    assert np.array_equal(_bits(np.asarray(ref[sn]).reshape(N, -1)), _bits(scs[:, -1])), sn
+    kv, idx = np.asarray(got["kv_stk"]), np.asarray(got["idx_stk"])
+    for l in range(NL_C4):
+        assert np.array_equal(_bits(kv.reshape(N, NL_C4, -1)[:, l]),
+                              _bits(np.asarray(ref[f"kv_{l:02d}"]).reshape(N, -1))), l
+        assert np.array_equal(_bits(idx.reshape(N, NL_C4, -1)[:, l]),
+                              _bits(np.asarray(ref[f"idx_{l:02d}"]).reshape(N, -1))), l
+    if t == 8:
+        neg = _run(ws_mb.ws_period_kall_c4_negctl(t, cfg, nl=NL_C4), mesh, pool)
+        assert not np.array_equal(_bits(ref["residual"]), _bits(neg["residual"]))
+        assert not np.array_equal(_bits(ref["qkv"]), _bits(neg["qkv"]))
+
+
+def test_c4_plan_matches_prologue(c4_env, monkeypatch):
+    """ws_period.c4_plan carries prologue.prologue's tables and layer_adapter.write_plan's run tables (T8: the
+    16-row-padded write; T16: the prologue's own runs), and refuses the c32 fused env (no pk)."""
+    from vllm_torchtpu.kernels.experimental.mkb import layer_adapter, prologue
+    ws_mb.c4_attn_env()
+    cfg = C.smoke(pages_per_seq=256)
+    for t in (8, 16):
+        (sl, bt, cu, dist), pages = C.step_meta(t, cfg, 0)
+        sl, bt, cu, dist = (jnp.asarray(x) for x in (sl, bt, cu, dist))
+        kv = jax.ShapeDtypeStruct((pages, 16, 4, 256), jnp.uint8)
+        idx = jax.ShapeDtypeStruct((pages, 17, 4, 128), jnp.uint8)
+        dr = jnp.zeros((1,), jnp.int32)
+        p = ws_period.c4_plan(sl, bt, cu, dist, dr, kv, idx, t=t, dcp=2, topk=16, decode_rows=8, from_scores=C.FROM)
+        meta = prologue.StepMeta(seq_lens=sl, block_tables=bt, query_start_loc=cu, request_distribution=dist,
+                                 positions=jnp.zeros((t,), jnp.int32), dcp_rank=dr,
+                                 cos_sin_cache=jnp.zeros((t, 64), jnp.bfloat16))
+        sp = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=kv, index_cache=idx, dcp=2, topk=16,
+                                                                    decode_rows=8))
+        wpl = layer_adapter.write_plan(sp, pages, sl.shape[0])
+        assert p.num_tokens == t and p.pages_per_step == 256 and p.block_q == 8 and p.max_runs == wpl["max_runs"]
+        assert p.from_scores == tuple(sorted(C.FROM.items()))
+        for a, b in zip(p.runs, wpl["tables"]):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+        for name in ("work", "tile_info", "seq_pages", "nwork", "col", "sp", "words", "attn_pos", "table"):
+            np.testing.assert_array_equal(np.asarray(getattr(p, name)), np.asarray(getattr(sp, name)), name)
+        assert (t % 16 == 0) == sp.write_fp4
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT", "pair+rows+mt+rls+one+pv1+g32+ip+pes")
+    with pytest.raises(NotImplementedError):
+        ws_period.c4_plan(sl, bt, cu, dist, dr, kv, idx, t=16, dcp=2, topk=16, decode_rows=8, from_scores=C.FROM)
+
+
+def test_ws_period_attn_gate():
+    """ws_period_call's attn forms: an unknown form and a plan of the other form are refused before tracing."""
+    assert ws_period.ATTN_FORMS == ("c32split", "c4")
+    with pytest.raises(AssertionError):
+        ws_period.ws_period_call(None, None, None, None, None, None, None, None, None, None, None, None, None, {}, {},
+                                 period=None, geom=None, ep=None, attn="c5")
 
 
 @pytest.mark.parametrize("t", [8, 16, 24, 32])

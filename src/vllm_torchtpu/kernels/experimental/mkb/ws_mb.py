@@ -13,6 +13,10 @@ Outputs (qkv of the layer after the last, residual, caches); qkv / residual carr
   ws_seq_ka / ws_period_ka  the mixed layout (c16 lean: Kernel A layers, then EP layers): the first WS_KA layers
              (default NL - NL // 4 - 2: the KA -> EP switch inside a period, as served 25 -> 26) run Kernel A's own
              TP-dense experts (ws_ka.ka_moe per layer; ws_period_call(ka=KaSeg) in the program), the rest EP
+  ws_period_kall_c4 / ws_seq_kall_c4  the hybrid: ws_period_call(attn="c4") (every layer layer.layers_call's c4
+             attention + Kernel A with its TP-dense experts, one program) and its per-layer reference (layers_call
+             attention-only, then ws_kall's ws_ka.ka_moe). Their factories set C4_ATTN_ENV (the fused / indexer decode
+             options of the c4 attention, read at trace time) for the process: run them in their own process.
 Env: WS_NL (layers, default 4), WS_FIRST (served id of layer 0, default 4; must be % 4 == 0), WS_AR ("form" = the
 served Kernel A AR form per T via c32b_mb.ka_form, default; "flat"), WS_SERVED_PLACEMENT (default "1": served rx2
 moves + trace routing bias per served layer, c32b_mb.ep32_operands; "0" = the old synthetic moves / bias).
@@ -22,6 +26,7 @@ import dataclasses
 import functools
 import os
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
@@ -189,10 +194,83 @@ def _ep_kw(t):
                 slots=SLOTS.get(t, 3), chunk=min(1536, B.F_EP))
 
 
-def ws_seq_fn(o, cfg, nl, moe="ep"):
+# The c4 attention's decode env (c4_chain.C4_ENV's fused / indexer items), set by the attn="c4" factories over the
+# c32 env c32_attn applied. Only these two: c4_chain.apply_env would also unset WRITE_RUNS_IN_KERNEL_MAX_TOKENS (the
+# prologue's write form) and set the MEGA / TP-dense routing items; the c32 o_proj env stays (ws needs an in-kernel
+# o_proj form).
+C4_ATTN_ENV = {
+    "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT": "rows+mt+pk+rp+et+rls+one+pv1+g32",
+    "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer+lanes+ds+spread+pages256+even",
+}
+
+
+def c4_attn_env():
+    """Set C4_ATTN_ENV for this process (the kernels read it at trace time)."""
+    os.environ.update(C4_ATTN_ENV)
+
+
+def _plan_c4(o, cfg, kv, idx):
+    """ws_period.C4Plan + (meta, me, s_table, geom) as B._plan returns them (B._plan's c32 prologue refuses the c4
+    fused env)."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_layer, layer_adapter as la, ws_period
+    qkv = o["qkv"]
+    t = qkv.shape[0]
+    sl, bt, cu, dist = o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"]
+    me = lax.axis_index("x").astype(I32).reshape(1)
+    plan = ws_period.c4_plan(sl, bt, cu, dist, C._dcp_rank(), kv, idx, t=t, dcp=M.DCP, topk=M.TOPK,
+                             decode_rows=C.ROWS, from_scores=C.FROM)
+    s_table = o["s_table"] if "s_table" in o else la._s_table(cfg.interpret)
+    geom = c32_layer.C32Geom(t=t, h=cfg.h, nq_heads=M.HQ, d=M.D, rotary=o["cos_sin"].shape[1], nq=qkv.shape[1],
+                             n=cfg.n, dcp=M.DCP, topk=M.TOPK, oproj_at=cfg.oproj_at)
+    return plan, (sl, bt, cu), me, s_table, geom
+
+
+def c4_attn_layer(plan, meta, qkv, res, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, *, row0, geom,
+                  interpret):
+    """One layer's c4 attention + o_proj as its own call (the per-layer reference of ws_period_call(attn="c4")):
+    layer.layers_call(moe=ATTN) on the C4Plan, with the ws program's o_proj row scale. o_s f32 [1, H]. Returns
+    (xa [T, H], kv, idx, sc); interpret: the caches aliased in -> out."""
+    from vllm_torchtpu.kernels.experimental.mkb import attn_stage, c32_layer, indexer_loop, layer as ly, oproj_stage
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
+    from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qnr
+    g = geom
+    t, d, hl = g.t, g.d, g.nq_heads
+    sl, bt, cu = meta
+    pps = bt.shape[0] // sl.shape[0]
+    wp = c32_layer.write_parts(kv, idx, sc, row0, ly.write_rows(t), d, plan.max_runs)
+    fp, _ = ly.fused_parts_for(plan.dcp_rank, kv, msa_fp4.with_row0(sc, row0), sl, bt, cu, None, t=t, hq=hl, d=d,
+                               axis=attn_stage.dcp_partner("x"), sm_scale=d ** -0.5, topk=g.topk,
+                               from_scores=plan.from_scores, cands=False, interpret=interpret, dcp=g.dcp)
+    isc, idx_opts = indexer_loop.stage_config(idx.shape, idx.dtype, plan.table.shape, plan.table.dtype,
+                                              plan.pages_per_step)
+    oscale = oproj_stage.kernel_scale(oproj_stage.served_oproj_form(t, hl * d, g.h))
+    lg = ly.LayerGeom(t=t, h=g.h, nq_heads=hl, d=d, rotary=g.rotary, nq=qkv.shape[1], eps=g.eps, q_pad=plan.q_pad,
+                      max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=plan.max_runs, idx_opts=idx_opts,
+                      oproj_scale=oscale)
+    caches = (kv, idx, sc)
+    call = ly.layers_call(lg, 1, write_parts=[wp], fused_parts=[fp], ka_parts=None, idx_scratch=isc,
+                          interpret=interpret, me=me if interpret else None, moe=ly.ATTN,
+                          alias_caches=tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in caches) if interpret
+                          else ())
+    partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(d, g.rotary))
+    lead = (me.reshape(1).astype(I32),) if interpret else ()
+    shared = dict(qkv=qkv, res=res, cos_sin=cos_sin, partner=partner, factors=factors, table=plan.table,
+                  words=plan.words, pos=plan.attn_pos, mask=jnp.ones((t, 1), F32), s_table=s_table)
+    per = dict(qk_tab=qk_tab.astype(F32), kv=kv, idx=idx, sc=sc, o_w=o_w, o_s=o_s)
+    out = call(*lead, *plan.runs, plan.work, plan.tile_info, plan.seq_pages, plan.nwork, plan.col, plan.sp,
+               jnp.zeros((1,), I32), *[shared[n] for n in ly.SHARED], *[per[n] for n in ly.ATTN_PER_LAYER])
+    if interpret:
+        return out[0], *out[2:5]
+    return out[0], kv, idx, sc
+
+
+def ws_seq_fn(o, cfg, nl, moe="ep", attn="c32split"):
     from vllm_torchtpu.kernels.experimental.mkb import c32_layer, ep_layer, ws_tp_tail
     sn = C._scale_name(cfg, 0)
-    plan, meta, me, s_table, geom, _ = B._plan({**o, "kv_00": o["kv_00"], "idx_00": o["idx_00"]}, cfg)
+    if attn == "c4":
+        plan, meta, me, s_table, geom = _plan_c4(o, cfg, o["kv_00"], o["idx_00"])
+    else:
+        plan, meta, me, s_table, geom, _ = B._plan({**o, "kv_00": o["kv_00"], "idx_00": o["idx_00"]}, cfg)
     t = o["qkv"].shape[0]
     ar, tab = _form(t, cfg)
     alias = cfg.interpret
@@ -203,10 +281,16 @@ def ws_seq_fn(o, cfg, nl, moe="ep"):
     kvs, idxs = [], []
     for l in range(nl):
         w = lambda nm: o[f"{nm}_{l:02d}"]  # noqa: E731
-        xa, kv, idx, sc = c32_layer.c32_split_layer(
-            plan, meta, qkv, o["cos_sin"], w("qkt"), w("kv"), w("idx"), sc, w("wo"),
-            w("so").reshape(1, -1).astype(F32), s_table, me, row0=M._row0(cfg, l), geom=geom,
-            interpret=cfg.interpret, alias_caches=alias)
+        if attn == "c4":
+            xa, kv, idx, sc = c4_attn_layer(
+                plan, meta, qkv, res, o["cos_sin"], w("qkt"), w("kv"), w("idx"), sc, w("wo"),
+                w("so").reshape(1, -1).astype(F32), s_table, me, row0=M._row0(cfg, l), geom=geom,
+                interpret=cfg.interpret)
+        else:
+            xa, kv, idx, sc = c32_layer.c32_split_layer(
+                plan, meta, qkv, o["cos_sin"], w("qkt"), w("kv"), w("idx"), sc, w("wo"),
+                w("so").reshape(1, -1).astype(F32), s_table, me, row0=M._row0(cfg, l), geom=geom,
+                interpret=cfg.interpret, alias_caches=alias)
         nxt = (w("nxt_nw2"), w("nxt_wq"), w("nxt_sq"))
         if _moe_of(moe, l, nl) == "ka":  # the MODE=full KA layer's MoE block (Kernel A, TP-dense, qkvn)
             from vllm_torchtpu.kernels.experimental.mkb import ws_ka
@@ -235,11 +319,14 @@ def ws_seq_fn(o, cfg, nl, moe="ep"):
     return out
 
 
-def ws_period_fn(o, cfg, nl, moe="ep", bskip=None, pre=None):
+def ws_period_fn(o, cfg, nl, moe="ep", bskip=None, pre=None, attn="c32split"):
     from vllm_torchtpu.kernels.experimental.mkb import ep_layer, ws_period, ws_tp_tail
     sn = C._scale_name(cfg, 0)
     kv, idx, sc = o["kv_stk"], o["idx_stk"], o[f"{sn}_stk"]
-    plan, meta, me, s_table, geom, _ = B._plan({**o, "kv_00": kv[0], "idx_00": idx[0], sn: sc[0]}, cfg)
+    if attn == "c4":
+        plan, meta, me, s_table, geom = _plan_c4(o, cfg, kv[0], idx[0])
+    else:
+        plan, meta, me, s_table, geom, _ = B._plan({**o, "kv_00": kv[0], "idx_00": idx[0], sn: sc[0]}, cfg)
     t, h = o["residual"].shape
     nq = o["qkv"].shape[1]
     ar, tab = _form(t, cfg)
@@ -271,7 +358,7 @@ def ws_period_fn(o, cfg, nl, moe="ep", bskip=None, pre=None):
         ka_ops = dict(tw=tw, ts=ts)
         offs = tuple((k, -nka, 1, None) for k in ("w13", "s13", "w2", "s2e", "moves"))
     return _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep, ep_ops, tab, r, h, nq, bskip,
-                        pre, ka=ka, ka_ops=ka_ops, offs=offs)
+                        pre, ka=ka, ka_ops=ka_ops, offs=offs, attn=attn)
 
 
 def _ep_stage(o, cfg, t, h, nq, gate, form):
@@ -285,7 +372,7 @@ def _ep_stage(o, cfg, t, h, nq, gate, form):
 
 
 def _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep, ep_ops, tab, r, h, nq, bskip=None,
-                 pre=None, ka=None, ka_ops=None, offs=()):
+                 pre=None, ka=None, ka_ops=None, offs=(), attn="c32split"):
     from vllm_torchtpu.kernels.experimental.mkb import ws_period
     nxt_ops = dict(nw2=r("nxt_nw2", h), wq=o["nxt_wq_stk"], sq=r("nxt_sq", nq))
     # WS_SPLIT=K (D2-MK mb0): the step as K sequential programs of nl / K layers (Period.base offsets), qkv / residual
@@ -302,7 +389,7 @@ def _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep,
             plan, meta, qkv, res, o["cos_sin"], o["qkt_stk"], kv, idx, sc, o["wo_stk"],
             r("so", h), s_table, me, ep_ops, nxt_ops, period=period, geom=geom, ep=ep, ar_tab=tab,
             interpret=cfg.interpret, alias_caches=cfg.interpret or ALIAS, ka_barrier_skip=bskip, ka_pre=pre,
-            hook=HOOK(k, o) if HOOK is not None else None, **kseg(ka, ka_ops, period))
+            hook=HOOK(k, o) if HOOK is not None else None, attn=attn, **kseg(ka, ka_ops, period))
         qkv, res, kv, idx, sc = got[:5]
         extra.update({f"hook{k}_{i}": x for i, x in enumerate(got[5:])})
     out = {"qkv": qkv, "residual": res, "kv_stk": kv, "idx_stk": idx, f"{sn}_stk": sc, **extra}
@@ -326,25 +413,26 @@ def _cfg(cfg):
     return dataclasses.replace(cfg, first_layer=FIRST)
 
 
-def ws_seq(t, cfg, nl=None, moe="ep"):
+def ws_seq(t, cfg, nl=None, moe="ep", attn="c32split", name=None):
     cfg, nl = _cfg(cfg), nl or NL
     ops, pages = _operands(t, cfg, nl, stacked=False, moe=moe)
     sn = C._scale_name(cfg, 0)
     outs = ("qkv", "residual", sn, *[f"kv_{l:02d}" for l in range(nl)], *[f"idx_{l:02d}" for l in range(nl)])
     carry = {k: k for k in outs}
-    return C.Case("ws_seq" + {"tp": "_tp", "mix": "_ka", "kall": "_kall"}.get(moe, ""), t, cfg, ops,
-                  functools.partial(ws_seq_fn, cfg=cfg, nl=nl, moe=moe), outs, carry,
+    return C.Case(name or ("ws_seq" + {"tp": "_tp", "mix": "_ka", "kall": "_kall"}.get(moe, "")), t, cfg, ops,
+                  functools.partial(ws_seq_fn, cfg=cfg, nl=nl, moe=moe, attn=attn), outs, carry,
                   compare=("qkv", "residual"), family="ws", meta=dict(pages=pages, layers=nl))
 
 
-def ws_period(t, cfg, nl=None, moe="ep", bskip=None, pre=None, name=None):
+def ws_period(t, cfg, nl=None, moe="ep", bskip=None, pre=None, name=None, attn="c32split"):
     cfg, nl = _cfg(cfg), nl or NL
     ops, pages = _operands(t, cfg, nl, stacked=True, moe=moe)
     sn = C._scale_name(cfg, 0)
     outs = ("qkv", "residual", "kv_stk", "idx_stk", f"{sn}_stk")
     carry = {k: k for k in outs}
     return C.Case(name or ("ws_period" + {"tp": "_tp", "mix": "_ka", "kall": "_kall"}.get(moe, "") + ("_pre" if pre else "")), t, cfg, ops,
-                  functools.partial(ws_period_fn, cfg=cfg, nl=nl, moe=moe, bskip=bskip, pre=pre), outs, carry,
+                  functools.partial(ws_period_fn, cfg=cfg, nl=nl, moe=moe, bskip=bskip, pre=pre, attn=attn), outs,
+                  carry,
                   compare=("qkv", "residual"), family="ws", meta=dict(pages=pages, layers=nl))
 
 
@@ -402,3 +490,34 @@ def ws_period_kall_opt(t, cfg, nl=None):
 def ws_seq_kall(t, cfg, nl=None):
     """Reference of ws_period_kall_opt: per layer c32_split_layer, then Kernel A (ws_ka.ka_moe)."""
     return ws_seq(t, cfg, nl, moe="kall")
+
+
+def ws_period_kall_c4(t, cfg, nl=None):
+    """The hybrid: ws_period_kall_opt's program (every layer Kernel A + its TP-dense experts, WS_KA_PRE) with the c4
+    attention form (ws_period_call(attn="c4")); Kernel A keeps its per-layer barrier round (no bskip under c4). Sets
+    C4_ATTN_ENV for the process."""
+    c4_attn_env()
+    return ws_period(t, cfg, nl, moe="kall", bskip=False, pre=True, name="ws_period_kall_c4", attn="c4")
+
+
+def ws_seq_kall_c4(t, cfg, nl=None):
+    """Reference of ws_period_kall_c4: per layer the c4 attention (c4_attn_layer: layers_call attention-only), then
+    Kernel A (ws_ka.ka_moe). Sets C4_ATTN_ENV for the process."""
+    c4_attn_env()
+    return ws_seq(t, cfg, nl, moe="kall", attn="c4", name="ws_seq_kall_c4")
+
+
+def _negctl_fn(ops, inner):
+    """inner on the operands with residual row T - 1 scaled by 1 + 2^-6 (a pair that must differ)."""
+    ops = dict(ops)
+    r = ops["residual"]
+    ops["residual"] = r.at[-1].set((r[-1].astype(F32) * (1.0 + 2.0 ** -6)).astype(r.dtype))
+    return inner(ops)
+
+
+def ws_period_kall_c4_negctl(t, cfg, nl=None):
+    """ws_period_kall_c4 with one residual row perturbed: ws_seq_kall_c4:ws_period_kall_c4_negctl must differ."""
+    c = ws_period_kall_c4(t, cfg, nl)
+    c.name = "ws_period_kall_c4_negctl"
+    c.fn = functools.partial(_negctl_fn, inner=c.fn)
+    return c

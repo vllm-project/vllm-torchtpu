@@ -88,6 +88,10 @@ class LayerGeom:
     # candidates call's body) picks them from the gathered scores into VMEM, and the fused stage, built without
     # from_scores (fused_attend_and_merge on [T, 2 * topk] candidates), takes them as the served call does.
     cands: tuple = ()
+    # o_proj row-scale mode (oproj_stage.oproj_split scale=): None = its default ("table"); a ws program passes the
+    # bucket's served form (oproj_stage.kernel_scale), so the per-layer c4 reference of ws_period_call(attn="c4")
+    # takes the same o_proj.
+    oproj_scale: str | None = None
 
 
 def cands_config(*, num_rows, num_cols, block_size, topk, init_blocks, local_blocks, dcp, depth):
@@ -240,7 +244,7 @@ def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpr
 
 def layers_call(geom, nl, *, write_parts=None, fused_parts=None, ka_parts=None, idx_scratch=None, interpret=False,
                 me=None, debug=False, probe=frozenset(), moe=None, stack=(), stack_offset=None, qkvn=True, unstack=(),
-                dcp4=None):
+                dcp4=None, alias_caches=()):
     """nl consecutive KA layers in one call (S2), statically unrolled: the per-layer weights of the XLA-consumed
     groups stay separate operands (no stack + originals), the Kernel A expert slices come stacked [nl, ...] and are
     read with .at[l]. write_parts / fused_parts: one per layer (their static scale row0 = 2 * (layer % 4)); the
@@ -259,7 +263,10 @@ def layers_call(geom, nl, *, write_parts=None, fused_parts=None, ka_parts=None, 
     picked statically, so nl > 1 needs no stack for them.
     moe=ATTN_DCP4 (c48 / c56 DCP 4 attention-only, default off): dcp4 = dcp4_layer.attn_layer's arguments (plan,
     meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_rank, row0, [alias_caches]); returns its outputs
-    (xa [T, H], kv, idx, sc[, debug outputs]) instead of a pallas_call."""
+    (xa [T, H], kv, idx, sc[, debug outputs]) instead of a pallas_call.
+    alias_caches: () or the (kv, idx, sc) operands' abstract values (attention-only, nl = 1, per-layer caches; for the
+    CPU interpreter, which loses a write-through into a plain operand): the caches aliased in -> out and returned
+    last, the body writing the output refs (the per-layer c4 reference of ws_period_call(attn="c4"))."""
     if moe == ATTN_DCP4:
         from vllm_torchtpu.kernels.experimental.mkb import dcp4_layer
         assert nl == 1 and dcp4 is not None and not probe and not stack and not unstack, \
@@ -278,6 +285,8 @@ def layers_call(geom, nl, *, write_parts=None, fused_parts=None, ka_parts=None, 
     # returns (MoE out after the second all-reduce [T, H], residual) instead of (next qkv, residual).
     assert qkvn or nl == 1, "qkvn=False: one layer per call"
     per_names, stacked_names = operand_groups(moe, stack, unstack)
+    assert not alias_caches or (attn and nl == 1 and not set(KV_NAMES) & set(stack)), \
+        "alias_caches: attention-only, one layer, per-layer caches"
     if moe is not None and not attn:
         from vllm_torchtpu.kernels.experimental.mkb import ep_layer
         ka_parts = moe.ka_parts
@@ -317,6 +326,13 @@ def layers_call(geom, nl, *, write_parts=None, fused_parts=None, ka_parts=None, 
         for fp_ in fused_parts:
             assert "from_scores" in fp_.kern.keywords, "cs form: fused parts built with from_scores (or set cands)"
 
+    # The CPU interpreter loses the grid context inside run_scoped, and the fused body reads pl.program_id: there its
+    # scratch is the parent's (stage.run bufs; one set, the layers' fused parts share their shapes).
+    fused_bufs = stage.shapes([], [], fused_parts[0].scratch) if interpret else []
+    if fused_bufs:
+        sig = lambda xs: [(tuple(getattr(x, "shape", ())), str(getattr(x, "dtype", x))) for x in xs]  # noqa: E731
+        assert all(sig(f.scratch) == sig(fused_parts[0].scratch) for f in fused_parts), "fused scratch shapes differ"
+
     def parent(*refs):
         it = iter(refs)
         take = lambda n: [next(it) for _ in range(n)]  # noqa: E731
@@ -345,6 +361,8 @@ def layers_call(geom, nl, *, write_parts=None, fused_parts=None, ka_parts=None, 
                 per[li][n] = stk[n].at[pl.ds(row, 1)] if len(stk[n].shape) == 2 else stk[n].at[row]
         qkv_out, res_out = take(2)
         dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
+        if alias_caches:  # the aliased outputs are the caches the body reads and writes
+            per[0].update(zip(KV_NAMES, take(len(KV_NAMES))))
         (q_v, k_v, v_v, iq_v, ik_v, qrot_v, qrows_v, scores_v, attn_v, xa_v, res_v, qkv_c, res_n, sem,
          bar, ow_v, os_v, tab_v, psem) = take(19)
         # small operands staged up front (persistent VMEM): step-shared ones once per call, per-layer ones at layer
@@ -356,6 +374,7 @@ def layers_call(geom, nl, *, write_parts=None, fused_parts=None, ka_parts=None, 
             kg_v, kw1_v, kw2_v, kwq_v, ksem = take(5)
         mo_v = None if qkvn else next(it)
         cand_v = next(it) if g.cands else None
+        fbufs = take(len(fused_bufs)) if fused_bufs else None
         shared_cp = [pltpu.make_async_copy(src, dst, ssem.at[i]) for i, (src, dst) in enumerate(
             ((cos_sin, cs_v), (partner, pa_v), (factors, fa_v), (words, wo_v), (pos, po_v), (mask_hbm, mk_v)))]
         for c in shared_cp:
@@ -477,7 +496,7 @@ def layers_call(geom, nl, *, write_parts=None, fused_parts=None, ka_parts=None, 
                     fops = [qrot_v, cand_v, wo_v, table, w["kv"], w["sc"]]
                 else:  # "cs": the block scores and the padded positions in, the pick in-call
                     fops = [qrot_v, scores_v, wo_v, po_v, table, w["kv"], w["sc"]]
-                stage.run(fp.kern, fops, [attn_v], fp.scratch, lead=tuple(fsp))
+                stage.run(fp.kern, fops, [attn_v], fp.scratch, lead=tuple(fsp), bufs=fbufs)
               else:
                 attn_v[...] = jnp.zeros(attn_v.shape, BF16)
 
@@ -492,9 +511,11 @@ def layers_call(geom, nl, *, write_parts=None, fused_parts=None, ka_parts=None, 
                     # oproj_zero (timing arm): the matmul on zeros, not on the fused stage's output
                     x_in = jnp.zeros(attn_v.shape, BF16) if "oproj_zero" in probe else attn_v[...]
                     if g.oproj_mode == "value":
-                        xa_v[...] = oproj_split(x_in, ow_v[...], os_v[...], tab_v[...], ntile=g.oproj_ntile)
+                        xa_v[...] = oproj_split(x_in, ow_v[...], os_v[...], tab_v[...], scale=g.oproj_scale,
+                                                ntile=g.oproj_ntile)
                     elif g.oproj_mode == "ref":  # each column tile loads only its slice of the weight
-                        xa_v[...] = oproj_split(x_in, ow_v, os_v[...], tab_v[...], ntile=g.oproj_ntile)
+                        xa_v[...] = oproj_split(x_in, ow_v, os_v[...], tab_v[...], scale=g.oproj_scale,
+                                                ntile=g.oproj_ntile)
                     else:  # "stage": the standalone stage body (~1 us measured alone)
                         oproj_stage.oproj_body(attn_v, ow_v, os_v, tab_v, xa_v, ntile=g.oproj_ntile)
             if not pf_on or "oproj_dot" in probe:
@@ -578,7 +599,7 @@ def layers_call(geom, nl, *, write_parts=None, fused_parts=None, ka_parts=None, 
         pltpu.VMEM((1, g.nq), F32), pltpu.SemaphoreType.DMA((13,))] + (
         [pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []) + (
         [*pre_specs, pltpu.SemaphoreType.DMA((4,))] if pre else []) + ([] if qkvn else [pltpu.VMEM((t, h), BF16)]) + (
-        [pltpu.VMEM((t, 2 * cand_topk), F32)] if g.cands else [])
+        [pltpu.VMEM((t, 2 * cand_topk), F32)] if g.cands else []) + list(fused_bufs)
     ka_vmem = 0 if attn else ka_parts.vmem_used + (moe.sparts["vmem_bytes"] if moe is not None else 0)
     vmem = max(ka_vmem - pre_bytes, fused_parts[0].vmem_limit) + (24 << 20) + pre_bytes
     extra = {"interpret": True} if interpret else {}
@@ -587,14 +608,21 @@ def layers_call(geom, nl, *, write_parts=None, fused_parts=None, ka_parts=None, 
         dbg_shapes = [jax.ShapeDtypeStruct(sh, dt) for sh, dt in (
             ((hl, t, d), BF16), ((t, d), BF16), ((t, d), BF16), ((t, d), BF16), ((t, d), BF16),
             ((t + g.q_pad, d), F32), ((t, g.pages_per_seq), F32), ((t, hl * d), BF16), ((t, h), BF16))]
+    # alias_caches: cache operand index (scalar prefetch included) -> output index; shapes come from the call's args
+    ca_shapes, ca_alias = [], {}
+    if alias_caches:
+        base = n_smem + len(SHARED)
+        ca_alias = {base + per_names.index(n): 2 + len(dbg_shapes) + i for i, n in enumerate(KV_NAMES)}
+        ca_shapes = [jax.ShapeDtypeStruct(sd.shape, sd.dtype) for sd in alias_caches]
     call = pl.pallas_call(
         parent, **extra,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=n_smem, grid=(1,), in_specs=[anyspec] * n_any,
-            out_specs=(anyspec,) * (2 + len(dbg_shapes)), scratch_shapes=scratch),
+            out_specs=(anyspec,) * (2 + len(dbg_shapes) + len(ca_shapes)), scratch_shapes=scratch),
         out_shape=(jax.ShapeDtypeStruct((t, h if (attn or not qkvn) else g.nq), BF16),
                    jax.ShapeDtypeStruct((t, h), BF16),
-                   *dbg_shapes),
+                   *dbg_shapes, *ca_shapes),
+        input_output_aliases=ca_alias,
         # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
         compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 60 << 20),
                                              disable_bounds_checks=True),
