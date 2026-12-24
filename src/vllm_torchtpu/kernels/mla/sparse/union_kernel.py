@@ -67,7 +67,7 @@ UNION_SUBGROUP_Q = 16
 UNION_CHUNK_Q = 32
 UNION_U_TILE = 6144
 UNION_KV_BLOCK = 1024
-UNION_MEGA_CHUNKS = 8
+UNION_MEGA_CHUNKS = 32
 UNION_INVALID_KEY = 0x7FFFFFFF  # 2**31 - 1
 UNION_SC_CAP_32 = 16384
 UNION_SC_CAP_64 = 32768
@@ -1251,9 +1251,8 @@ def _union_attention_pallas_kernel(
     # VMEM scratch
     q_nope_vmem_ref,  # bf16[chunk_q, num_heads, nope_dim] (also output staging)
     q_pe_vmem_ref,  # bf16[chunk_q, num_heads, rope_dim]
-    q_nope_scaled_vmem_ref,  # bf16 or fp8 [chunk_q, num_heads, nope_dim]
-    q_pe_scaled_vmem_ref,  # bf16[chunk_q, num_heads, 128] (always BF16 RoPE!)
-    q_scale_vmem_ref,  # f32[chunk_q, num_heads, 1] (q_nope-only scale in fp8 mode)
+    q_full_vmem_ref,  # bf16 or fp8 [chunk_q, num_heads, 640] (pre-scaled once!)
+    q_scale_vmem_ref,  # f32[chunk_q, num_heads, 1] (used in fp8 QK mode)
     o_acc_vmem_ref,  # f32[chunk_q, num_heads, nope_dim]
     m_vmem_ref,  # f32[num_subgroups, q_sub_iters, q_sub_rows, 1]
     l_lanes_vmem_ref,  # f32[num_subgroups, q_sub_iters, q_sub_rows, 128]
@@ -1282,7 +1281,7 @@ def _union_attention_pallas_kernel(
 
     num_heads = q_nope_hbm_ref.shape[1]
     nope_dim = q_nope_hbm_ref.shape[2]
-    rope_pad_dim = 128
+    head_dim = 640
     num_subgroups = chunk_q // subgroup_q
     q_sub_iters = subgroup_q // q_sub_tokens
     q_sub_rows = q_sub_tokens * num_heads
@@ -1334,16 +1333,12 @@ def _union_attention_pallas_kernel(
             raw_rope = jnp.stack([q0, q1], axis=1).reshape(
                 kv_block // native_sc_gather.ROPE_PACKING, 128
             )
-        kv_rope = pltpu.bitcast(raw_rope, jnp.uint8).reshape(kv_block, rope_pad_dim)
+        kv_rope = pltpu.bitcast(raw_rope, jnp.uint8).reshape(kv_block, 128)
         kv_rope = pltpu.bitcast(kv_rope, jnp.float8_e4m3fn)
 
-        # Keep kv_nope [kv_block, 512] and kv_rope [kv_block, 128] separate
-        # (eliminates [kv_block, 640] VPU concat and protects RoPE precision).
-        k_pos_n = bi * kv_block + lax.broadcasted_iota(jnp.int32, kv_nope.shape, 0)
-        kv_nope = jnp.where(k_pos_n < u_len, kv_nope, 0)
-        k_pos_r = bi * kv_block + lax.broadcasted_iota(jnp.int32, kv_rope.shape, 0)
-        kv_rope = jnp.where(k_pos_r < u_len, kv_rope, 0)
-        return kv_nope, kv_rope
+        kv = jnp.concatenate([kv_nope, kv_rope], axis=-1)  # fp8[kv_block, 640]
+        k_pos = bi * kv_block + lax.broadcasted_iota(jnp.int32, kv.shape, 0)
+        return jnp.where(k_pos < u_len, kv, 0)
 
     def _write_empty_chunk():
         q_nope_vmem_ref[...] = jnp.zeros((chunk_q, num_heads, nope_dim), dtype=q_dtype)
@@ -1390,30 +1385,25 @@ def _union_attention_pallas_kernel(
         cp_qn.wait()
         cp_qp.wait()
 
-        # Pre-scale split Q ONCE outside KV loop! Keep q_pe in BF16 (exact
-        # RoPE precision) and scale q_nope independently in fp8 mode so RoPE
-        # outliers never degrade q_nope mantissa precision.
+        # Pre-build concatenated, padded, and pre-scaled Q ONCE outside KV loop!
         for t_blk in range(0, chunk_q, q_sub_tokens):
             qn = q_nope_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :].astype(jnp.float32)
             qp = q_pe_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :].astype(jnp.float32)
-            qp_pad = jnp.pad(
-                qp * scale_log2, ((0, 0), (0, 0), (0, rope_pad_dim - qp.shape[-1]))
-            )
-            q_pe_scaled_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :] = qp_pad.astype(
-                jnp.bfloat16
-            )
+            qf = jnp.concatenate([qn, qp], axis=-1)
+            if qf.shape[-1] < head_dim:
+                qf = jnp.pad(qf, ((0, 0), (0, 0), (0, head_dim - qf.shape[-1])))
             if use_fp8_qk:
                 q_absmax = jnp.maximum(
-                    jnp.max(jnp.abs(qn), axis=-1, keepdims=True), 1e-6
+                    jnp.max(jnp.abs(qf), axis=-1, keepdims=True), 1e-6
                 )
                 q_sc = q_absmax * (1.0 / _FP8_Q_MAX)
-                q_nope_scaled_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :] = (
-                    qn * pl.reciprocal(q_sc, approx=True)
+                q_full_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :] = (
+                    qf * pl.reciprocal(q_sc, approx=True)
                 ).astype(jnp.float8_e4m3fn)
                 q_scale_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :] = q_sc * scale_log2
             else:
-                q_nope_scaled_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :] = (
-                    qn * scale_log2
+                q_full_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :] = (
+                    qf * scale_log2
                 ).astype(jnp.bfloat16)
 
         # Static 1-hot query bit columns at per-token granularity (q_sub_tokens, 1)
@@ -1440,10 +1430,9 @@ def _union_attention_pallas_kernel(
                 _start_fetch_kv(bi + 1, nxt)
 
             _wait_fetch_kv(cur)
-            kv_nope_fp8, kv_rope_fp8 = _unpack_kv_tile_fp8(cur, bi)
-            kv_nope_k = kv_nope_fp8 if use_fp8_qk else kv_nope_fp8.astype(jnp.bfloat16)
-            kv_rope_bf16 = kv_rope_fp8.astype(jnp.bfloat16)
-            kv_v = kv_nope_fp8 if use_fp8_pv else kv_nope_k
+            kv_fp8 = _unpack_kv_tile_fp8(cur, bi)  # fp8[kv_block, 640]
+            kv_k = kv_fp8 if use_fp8_qk else kv_fp8.astype(jnp.bfloat16)
+            kv_v = kv_fp8[:, :nope_dim] if use_fp8_pv else kv_k[:, :nope_dim]
 
             b_lo = bi * kv_block
             b_hi = b_lo + kv_block
@@ -1480,16 +1469,13 @@ def _union_attention_pallas_kernel(
                         prev_t0 = 0
                         for qs in range(q_sub_iters):
                             t0 = sg * subgroup_q + qs * q_sub_tokens
-                            qn_sub = q_nope_scaled_vmem_ref[
+                            q_sub = q_full_vmem_ref[
                                 pl.ds(t0, q_sub_tokens), :, :
-                            ].reshape(q_sub_rows, nope_dim)
-                            qp_sub = q_pe_scaled_vmem_ref[
-                                pl.ds(t0, q_sub_tokens), :, :
-                            ].reshape(q_sub_rows, rope_pad_dim)
+                            ].reshape(q_sub_rows, head_dim)
                             s = jnp.einsum(
                                 "md,nd->mn",
-                                qn_sub,
-                                kv_nope_k,
+                                q_sub,
+                                kv_k,
                                 preferred_element_type=jnp.float32,
                             )
                             if use_fp8_qk:
@@ -1497,12 +1483,6 @@ def _union_attention_pallas_kernel(
                                     pl.ds(t0, q_sub_tokens), :, :
                                 ].reshape(q_sub_rows, 1)
                                 s = s * q_sc_sub
-                            s = s + jnp.einsum(
-                                "md,nd->mn",
-                                qp_sub,
-                                kv_rope_bf16,
-                                preferred_element_type=jnp.float32,
-                            )
 
                             valid_tok = (mask_word & bit_cols[qs]) != 0
                             valid = jnp.broadcast_to(
@@ -1743,13 +1723,12 @@ def _run_union_tile_tpu(
         q_sub_tokens //= 2
     q_sub_iters = subgroup_q // q_sub_tokens
     q_sub_rows = q_sub_tokens * num_heads
-    q_nope_scaled_dtype = jnp.float8_e4m3fn if compute_mode == "fp8" else jnp.bfloat16
+    q_full_dtype = jnp.float8_e4m3fn if compute_mode == "fp8" else jnp.bfloat16
 
     scratch_shapes = [
         pltpu.VMEM((chunk_q, num_heads, nope_dim), q_nope.dtype),  # q_nope + bo
         pltpu.VMEM((chunk_q, num_heads, rope_dim), q_pe.dtype),  # q_pe
-        pltpu.VMEM((chunk_q, num_heads, nope_dim), q_nope_scaled_dtype),  # q_nope_sc
-        pltpu.VMEM((chunk_q, num_heads, 128), jnp.bfloat16),  # q_pe_scaled (BF16)
+        pltpu.VMEM((chunk_q, num_heads, 640), q_full_dtype),  # q_full
         pltpu.VMEM((chunk_q, num_heads, 1), jnp.float32),  # q_scale
         pltpu.VMEM((chunk_q, num_heads, nope_dim), jnp.float32),  # o_acc
         pltpu.VMEM((num_subgroups, q_sub_iters, q_sub_rows, 1), jnp.float32),  # m
