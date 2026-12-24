@@ -703,6 +703,7 @@ def _build_fused_ep_moe_kernel(
     tail_barrier=True,
     presum_rows=False,
     stacked=False,
+    scale_row_axis=False,
 ):
     """Build the pallas_call and the function that invokes it. ``wire_dtype``:
     `host.weight_form`'s wire override (None: the format's own wire).
@@ -736,7 +737,12 @@ def _build_fused_ep_moe_kernel(
     layers/adapter/mkb_layout.py) and the invoking function takes this
     layer's row (``layer``, int32[1]), one more scalar prefetch after the
     others: the kernel reads ``ref.at[layer]`` in place, as
-    `kernels.stacked` does, so no slice copies a stack."""
+    `kernels.stacked` does, so no slice copies a stack.
+
+    ``scale_row_axis`` (with ``fp4_colscale``, f32 scales): the block scales
+    keep the grouped matmul's singleton row axis, [E, blocks, 1, N], as the
+    bf16-pair words do; the scale copy reads row 0 of it, so the caller
+    hands the installed tables over without relaying them out per call."""
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
             f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
@@ -752,6 +758,10 @@ def _build_fused_ep_moe_kernel(
         raise ValueError(f"fp4_colscale takes four-bit weights, not {weight_format!r}")
     if packed_scales and not fp4_colscale:
         raise ValueError("packed_scales needs fp4_colscale")
+    if scale_row_axis and (packed_scales or not fp4_colscale):
+        raise ValueError("scale_row_axis takes f32 scales with fp4_colscale")
+    # The scale tables' singleton row axis, read at row 0 by the scale copy.
+    scale_rows = packed_scales or scale_row_axis
     # The weight prefetch distance and the slot count it needs are chosen
     # below, once the shapes they are sized against have been checked: they
     # are a property of THIS build and not of the process, so everything
@@ -1153,12 +1163,12 @@ def _build_fused_ep_moe_kernel(
 
         def w1s_copy(expert, slot):
             assert w1s_hbm is not None
-            src = w1s_hbm.at[expert, :, 0] if packed_scales else w1s_hbm.at[expert]
+            src = w1s_hbm.at[expert, :, 0] if scale_rows else w1s_hbm.at[expert]
             return _slot_copy(src, w1s_vm, w1s_sems, slot)
 
         def w2s_copy(expert, slot):
             assert w2s_hbm is not None
-            src = w2s_hbm.at[expert, :, 0] if packed_scales else w2s_hbm.at[expert]
+            src = w2s_hbm.at[expert, :, 0] if scale_rows else w2s_hbm.at[expert]
             return _slot_copy(src, w2s_vm, w2s_sems, slot)
 
         def weight_starts(expert, slot):
@@ -2588,6 +2598,7 @@ def _build_fused_ep_moe_kernel(
             f"{'_bf16wire' if bf16_wire else ''}"
             f"{'_colscale' if fp4_colscale else ''}"
             f"{'_pairs' if packed_scales else ''}"
+            f"{'_rowaxis' if scale_row_axis else ''}"
             f"{'_slab' if commit_slab else ''}"
             f"{f'_r{rung_count}' if rung_count else ''}"
             f"{'' if tail_barrier else '_notail'}"

@@ -384,16 +384,22 @@ def _f32_block_scale(scale):
 
 
 def _sp_block_scales(w1_scale, w2_scale):
-    """(w1 scale, w2 scale, packed) for the SP op: bf16 pairs (`scale_pairs`,
-    MOE_REQUANTIZE_SCALE_DTYPE=bfloat16) as installed, which the kernel
-    widens a chunk at a time (`packed_scales`), else f32 tables as
-    `_f32_block_scale`. Widening the pairs here would write an f32 copy of
-    every slot's tables on each call."""
+    """(w1 scale, w2 scale, packed, row axis) for the SP op: bf16 pairs
+    (`scale_pairs`, MOE_REQUANTIZE_SCALE_DTYPE=bfloat16) as installed, which
+    the kernel widens a chunk at a time (`packed_scales`), and f32 tables as
+    installed too, [E, K/block, 1, N], which the kernel reads at their row
+    (`scale_row_axis`); a mixed pair as `_f32_block_scale`. Widening the
+    pairs, or dropping the f32 tables' singleton axis (a relayout: ~32 MiB
+    a MiniMax-M3.1 layer), would write a copy of every slot's tables on
+    each call."""
     from vllm_torchtpu.kernels.megablox import scale_pairs
 
-    if scale_pairs.is_packed(w1_scale) and scale_pairs.is_packed(w2_scale):
-        return w1_scale, w2_scale, True
-    return _f32_block_scale(w1_scale), _f32_block_scale(w2_scale), False
+    packed = scale_pairs.is_packed(w1_scale), scale_pairs.is_packed(w2_scale)
+    if all(packed):
+        return w1_scale, w2_scale, True, False
+    if not any(packed):
+        return w1_scale, w2_scale, False, True
+    return _f32_block_scale(w1_scale), _f32_block_scale(w2_scale), False, False
 
 
 class _SortedGatherOp:
@@ -1031,14 +1037,12 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
     as the grouped matmul's fp8 x fp8 prefill path does. Under the MK
     backbone layout (TPU_MINIMAX_M3_MK_BACKBONE, `mkb_layout.ep_row`) it
     takes the ``[L, ...]`` expert stacks and the layer's row, which the
-    kernel reads in place (bf16-pair scales only: widening an f32 table's
-    stack to the kernel's layout would copy it on every call).
+    kernel reads in place.
     """
     from vllm.distributed import get_tp_group
 
     from vllm_torchtpu.distributed import pallas_all_reduce
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
-    from vllm_torchtpu.kernels.megablox import scale_pairs
     from vllm_torchtpu.layers.adapter import mkb_layout, moe_routing
 
     armed = pallas_all_reduce.armed_for(get_tp_group().ranks)
@@ -1085,8 +1089,6 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         reason = f"weight block {rhs_qb} is not one the four-bit kernel takes"
     if reason is None and moe_routing._SIMULATION_STRATEGY is not None:
         reason = "VLLM_MOE_ROUTING_SIMULATION_STRATEGY is set"
-    if reason is None and stacked and not scale_pairs.is_packed(w13_scale):
-        reason = "stacked experts need bf16-pair scales (MOE_REQUANTIZE_SCALE_DTYPE)"
     if reason is not None:
         logger.warning_once("Fused EP SP MoE not engaged: %s", reason)
         return None
@@ -1133,7 +1135,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             out_specs=spec,
             check_vma=False,
         )(gating, is_padding, rank)
-        w1_scale, w2_scale, packed = _sp_block_scales(w1_scale, w2_scale)
+        w1_scale, w2_scale, packed, row_axis = _sp_block_scales(w1_scale, w2_scale)
         return fused_ep_moe_v2(
             x,
             w1,
@@ -1157,6 +1159,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             wire_dtype=jnp.bfloat16,
             fp4_colscale=True,
             packed_scales=packed,
+            scale_row_axis=row_axis,
             sharded_plan=sharded_plan,
             x_scale=x_scale,
             # Safe off only while the next remote-DMA kernel opens with a

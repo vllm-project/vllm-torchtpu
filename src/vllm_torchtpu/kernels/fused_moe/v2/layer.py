@@ -351,6 +351,7 @@ def fused_ep_moe_v2(
     one_scatter=False,
     small_exchange=False,
     layer=None,
+    scale_row_axis=False,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -450,6 +451,9 @@ def fused_ep_moe_v2(
     ``[L, ...]`` stacks of every layer's (the MK backbone layout), sharded
     over the mesh axis on their expert dim, and names this layer's row,
     which the kernel reads in place (its ``stacked`` build).
+    scale_row_axis (fp4_colscale, f32 scales) takes the four-bit block
+    scales as the grouped matmul stores them, [experts, blocks, 1, N], as
+    packed_scales does its words: no relayout of the tables per call.
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -520,6 +524,19 @@ def fused_ep_moe_v2(
                 raise ValueError(
                     f"packed {name} {s.dtype}{tuple(s.shape)} is not the "
                     f"bf16-pair form int32{want}"
+                )
+    elif scale_row_axis:
+        if not fp4_colscale:
+            raise ValueError("scale_row_axis needs fp4_colscale")
+        for name, s, n in (
+            ("w1_scale", w1_scale, 2 * inter),
+            ("w2_scale", w2_scale, hidden),
+        ):
+            want = (e_total, s.shape[lead + 1], 1, n)
+            if s.ndim != 4 + lead or tuple(s.shape[lead:]) != want:
+                raise ValueError(
+                    f"{name} {s.dtype}{tuple(s.shape)} is not the grouped "
+                    f"matmul's [experts, blocks, 1, N] form {want}"
                 )
     elif form.has_scales:
         ndim = 3 if form.scale_layout == "per_contraction_block" else 2
@@ -660,6 +677,7 @@ def fused_ep_moe_v2(
         **({} if tail_barrier else {"tail_barrier": False}),
         **({"presum_rows": True} if presum_rows else {}),
         **({"stacked": True} if stacked else {}),
+        **({"scale_row_axis": True} if scale_row_axis else {}),
     )
 
     layout = _exchange_layout(
@@ -1229,6 +1247,7 @@ def fused_ep_moe_v2(
         bool(one_scatter),
         bool(small_exchange),
         stacked,
+        bool(scale_row_axis),
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),
