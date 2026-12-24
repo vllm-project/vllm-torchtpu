@@ -483,3 +483,58 @@ def test_compact_mamba_sizing_budgets_real_attn_layer_count_under_gcd():
         num_attn_layers=1,
     )
     assert sizing.attn_blocks_that_fit(avail) == 30
+
+
+def test_compact_mamba_attn_num_blocks_with_padded_mamba_bucket_under_gcd():
+    """_compact_mamba_attn_num_blocks checks avail against total mamba bytes,
+    not avail // group_size against per-tensor bytes."""
+    sizing = _CompactMambaSizing(
+        attn_page_size_bytes=500,
+        unpadded_mamba_page_size_bytes=100,
+        num_attn_groups=1,
+        num_mamba_groups=1,
+        group_size=3,
+        mamba_num_blocks=10,
+        mamba_slot_bytes=100,
+        num_attn_layers=3,
+    )
+    # avail // group_size == 833 <= 1000 == mamba_total < avail == 2500:
+    # 1 attention block fits ((2500 - 1000) // (3 * 500) == 1).
+    assert KVCacheManager._compact_mamba_attn_num_blocks(sizing, 2500) == 1
+    with pytest.raises(ValueError, match="mamba slots alone need"):
+        KVCacheManager._compact_mamba_attn_num_blocks(sizing, 1000)
+
+
+def test_maybe_select_and_size_compact_mamba_layout_forwards_num_attn_layers():
+    """_maybe_select_compact_mamba_layout forwards num_attn_layers into
+    _CompactMambaSizing and size_compact_mamba_kv_cache applies it."""
+    attn_page = 1000
+    mamba_page = 100
+    mamba_slot_bytes = 3 * mamba_page
+    avail = 30_000 + 10 * mamba_slot_bytes
+
+    mgr = KVCacheManager.__new__(KVCacheManager)
+    mgr.runner = SimpleNamespace(
+        cache_config=SimpleNamespace(num_gpu_blocks_override=None),
+        max_num_reqs=9,
+        _mamba_slot_stride=1,
+        _mamba_num_blocks=None,
+    )
+    mgr._compact_mamba_sizing = None
+    mgr._available_kv_cache_hbm = lambda: avail
+
+    mgr._maybe_select_compact_mamba_layout(
+        attn_page_size_bytes=attn_page,
+        unpadded_mamba_page_size_bytes=mamba_page,
+        num_attn_groups=1,
+        num_mamba_groups=1,
+        group_size=3,
+        mamba_slot_bytes=mamba_slot_bytes,
+        num_attn_layers=1,
+    )
+    assert mgr._compact_mamba_sizing is not None
+    assert mgr._compact_mamba_sizing.num_attn_layers == 1
+    assert mgr.runner._mamba_num_blocks == 10
+
+    mgr.size_compact_mamba_kv_cache(avail)
+    assert mgr.runner.cache_config.num_gpu_blocks_override == 30
