@@ -15,9 +15,11 @@
 
 Listed in `models.MODEL_DIRECTORIES` for `shared_features()`, which turns on
 this folder's copy of the fused Conv1D-GDN v3 kernel (`kernels/gdn`) for the
-Qwen3.5 MoE configurations the copy was validated on. The model itself is
-still registered by `models/vllm.register_models()`. Plugin load imports this
-package in every process, so it imports only the standard library.
+Qwen3.5 MoE configurations the copy was validated on, and the Qwen3.8-2.4T
+decode paths of `experimental/` for the ``qwen3.8-2.4t-decode`` model plan
+profile. The model itself is still registered by
+`models/vllm.register_models()`. Plugin load imports this package in every
+process, so it imports only the standard library.
 """
 
 from typing import Any
@@ -56,18 +58,178 @@ GDN_KERNEL_COPY_CONFIGS: dict[tuple[Any, ...], frozenset[int]] = {
     (2048, 16, 32, 128, 128, 4): frozenset({4}),
 }
 
+# The model plan: ``--additional-config '{"model_plan": {"profile":
+# "qwen3.8-2.4t-decode"}}'``. Its optional ``"off"`` list names features of
+# `DECODE_PROFILE_FEATURES` the profile leaves at their defaults.
+PLAN_KEY = "model_plan"
+_PLAN_FIELDS = frozenset({"profile", "off"})
+DECODE_PROFILE = "qwen3.8-2.4t-decode"
+
+# The text config of the one checkpoint the decode profile serves,
+# Qwen3.8-2.4T (tests/megakernel/data/advisor/hf_configs/qwen3.8-2.4t.json),
+# which loads as Qwen3_5MoeForCausalLM.
+QWEN3_8_2_4T: dict[str, int] = {
+    "hidden_size": 8192,
+    "num_hidden_layers": 92,
+    "num_experts": 512,
+    "num_experts_per_tok": 10,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 128,
+    "linear_key_head_dim": 128,
+    "linear_value_head_dim": 128,
+}
+
+_EXPERIMENTAL = "vllm_torchtpu.models.qwen3_5.experimental"
+
+# The shared features the decode profile turns on, each naming the
+# `experimental/` module (or the value) that serves it.
+DECODE_PROFILE_FEATURES: dict[str, Any] = {
+    "moe_exchange_module": f"{_EXPERIMENTAL}.ops.exchange",
+    "moe_gmm_module": f"{_EXPERIMENTAL}.ops.gmm",
+    "moe_router_topk_module": f"{_EXPERIMENTAL}.ops.router_topk",
+    "gdn_kernel_module": f"{_EXPERIMENTAL}.kernels.gdn.wrapper",
+    "gdn_two_slot_ckpts": True,
+    "batched_rpa_kernel_module": f"{_EXPERIMENTAL}.kernels.batched_rpa",
+    "batched_rpa_kv_page_runs": True,
+}
+
+# The profile's feature that model hooks serve rather than a shared feature:
+# the hierarchical TP4 all-reduce as the TP all-reduce
+# (`experimental/ops/tp4_all_reduce.Tp4AllReduceHooks`). The ``"off"`` list
+# names it like the shared features.
+MODEL_ALL_REDUCE = "model_all_reduce"
+_PROFILE_NAMES = frozenset({*DECODE_PROFILE_FEATURES, MODEL_ALL_REDUCE})
+
+# Profile features that run only on the module another feature names: a
+# feature stays on only while that feature is on.
+_NEEDS = {
+    "gdn_two_slot_ckpts": "gdn_kernel_module",
+    "batched_rpa_kv_page_runs": "batched_rpa_kernel_module",
+}
+
 
 def register() -> None:
-    """Qwen3.5 is still registered by models/vllm.register_models()."""
+    """Registers the decode profile's runner setup and model hooks for the
+    Qwen3.5 MoE architectures; the model itself is still registered by
+    models/vllm.register_models()."""
+    # The registry imports no framework at load (runner/model_adapters.py).
+    from vllm_torchtpu.runner.model_adapters import register_model_adapter
+
+    register_model_adapter(sorted(_ARCHITECTURES), _model_hooks, setup=_runner_setup)
+
+
+def _model_hooks(runner: Any) -> Any:
+    """Under the decode profile with `MODEL_ALL_REDUCE` on, the model hooks
+    that give the TP4 all-reduce; else None: the runner keeps its own inputs,
+    cache and hooks."""
+    if MODEL_ALL_REDUCE not in decode_profile(getattr(runner, "vllm_config", None)):
+        return None
+    from vllm_torchtpu.models.qwen3_5.experimental.ops import tp4_all_reduce
+
+    return tp4_all_reduce.Tp4AllReduceHooks()
+
+
+def _runner_setup(vllm_config: Any) -> None:
+    """At the start of each runner's ``__init__``: under the decode profile,
+    the setup of `experimental/hooks.py` (the decode switches and the compile
+    cache key); without it, nothing."""
+    if not decode_profile(vllm_config):
+        return
+    from vllm_torchtpu.models.qwen3_5.experimental import hooks
+
+    hooks.setup(vllm_config)
+
+
+def decode_profile(vllm_config: Any) -> frozenset[str]:
+    """The names of the profile's features (`DECODE_PROFILE_FEATURES` and
+    `MODEL_ALL_REDUCE`) that ``additional_config["model_plan"]`` turns on,
+    minus its ``"off"`` list; empty without a model plan.
+
+    Raises ValueError for a model plan that is not ``{"profile":
+    "qwen3.8-2.4t-decode"}`` with an optional ``"off"`` list of those
+    features' names, for an ``"off"`` list that leaves a feature on without
+    the feature it needs (`_NEEDS`), and for the profile on a checkpoint other
+    than Qwen3.8-2.4T (`QWEN3_8_2_4T`).
+    """
+    additional = getattr(vllm_config, "additional_config", None)
+    plan = additional.get(PLAN_KEY) if isinstance(additional, dict) else None
+    if plan is None:
+        return frozenset()
+    if not isinstance(plan, dict) or not set(plan) <= _PLAN_FIELDS:
+        raise ValueError(
+            f'additional_config.{PLAN_KEY} must look like {{"profile": '
+            f'"{DECODE_PROFILE}", "off": [<feature>, ...]}} ("off" optional), '
+            f"got {plan!r}"
+        )
+    profile = plan.get("profile")
+    if profile != DECODE_PROFILE:
+        raise ValueError(
+            f"Unknown Qwen3.5 MoE profile {profile!r} in "
+            f"additional_config.{PLAN_KEY}; known: [{DECODE_PROFILE!r}]"
+        )
+    text_config = vllm_config.model_config.hf_text_config
+    geometry = {name: getattr(text_config, name, None) for name in QWEN3_8_2_4T}
+    if geometry != QWEN3_8_2_4T:
+        raise ValueError(
+            f"Profile {DECODE_PROFILE!r} serves only Qwen3.8-2.4T "
+            f"({QWEN3_8_2_4T}); this checkpoint's text config has {geometry}. "
+            f"Remove additional_config.{PLAN_KEY}."
+        )
+    off = plan.get("off", [])
+    if not isinstance(off, list):
+        raise ValueError(
+            f"additional_config.{PLAN_KEY}.off must be a list of feature names, "
+            f"got {off!r}"
+        )
+    unknown = [
+        name for name in off if not isinstance(name, str) or name not in _PROFILE_NAMES
+    ]
+    if unknown:
+        raise ValueError(
+            f"additional_config.{PLAN_KEY}.off names unknown feature(s) "
+            f"{unknown}; valid: {sorted(_PROFILE_NAMES)}"
+        )
+    for name, needed in _NEEDS.items():
+        if name not in off and needed in off:
+            raise ValueError(
+                f"additional_config.{PLAN_KEY}.off turns {needed} off but leaves "
+                f"{name} on, which needs it; add {name} to the list"
+            )
+    return _PROFILE_NAMES - frozenset(off)
+
+
+def decode_profile_features(vllm_config: Any) -> dict[str, Any]:
+    """The `DECODE_PROFILE_FEATURES` that the decode profile turns on
+    (`decode_profile`); ``{}`` without a model plan. With the GDN copy on,
+    also the GDN kernel options of the decode paths that
+    ``additional_config["tpu_decode_fast_paths"]`` turns on
+    (`experimental/decode_switches.gdn_kernel_features`).
+
+    Raises ValueError where `decode_profile` does, and for a malformed
+    ``tpu_decode_fast_paths`` section.
+    """
+    on = decode_profile(vllm_config)
+    features = {
+        name: value for name, value in DECODE_PROFILE_FEATURES.items() if name in on
+    }
+    if "gdn_kernel_module" in features:
+        # Deferred: only the profile reads the decode switch table, which
+        # imports no framework.
+        from vllm_torchtpu.models.qwen3_5.experimental import decode_switches
+
+        features.update(decode_switches.gdn_kernel_features(vllm_config))
+    return features
 
 
 def shared_features(vllm_config: Any) -> dict[str, Any]:
-    """The GDN kernel copy for a validated Qwen3.5 MoE configuration, else
-    nothing (`vllm_torchtpu.model_features`).
+    """The GDN kernel copy for a validated Qwen3.5 MoE configuration, and the
+    decode profile's features (`decode_profile_features`) when the config
+    names it, else nothing (`vllm_torchtpu.model_features`).
 
     Reads only fields that every process of a server sees the same: the
-    architectures, the text config's hidden size and GDN geometry, and the
-    tensor-parallel size.
+    architectures, the text config's hidden size, GDN geometry and the other
+    `QWEN3_8_2_4T` fields, the tensor-parallel size and the model plan in
+    ``additional_config``.
     """
     model_config = vllm_config.model_config
     if _ARCHITECTURES.isdisjoint(model_config.architectures):
@@ -79,6 +241,9 @@ def shared_features(vllm_config: Any) -> dict[str, Any]:
     tp_size = vllm_config.parallel_config.tensor_parallel_size
     key = tuple(getattr(text_config, name, None) for name in _GATE_FIELDS)
     tp_sizes = GDN_KERNEL_COPY_CONFIGS.get(key)
-    if tp_sizes is None or tp_size not in tp_sizes:
-        return {}
-    return {"gdn_kernel_module": GDN_KERNEL_COPY}
+    features: dict[str, Any] = {}
+    if tp_sizes is not None and tp_size in tp_sizes:
+        features["gdn_kernel_module"] = GDN_KERNEL_COPY
+    # Last, so the profile's GDN kernel wins over an entry above.
+    features.update(decode_profile_features(vllm_config))
+    return features
