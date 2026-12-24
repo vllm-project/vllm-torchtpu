@@ -37,8 +37,8 @@ carries the received array as a ``PromptIds``, and the engine's Request
 (``ArrayPromptRequest``) reads its tokens as that array followed by the output
 list (``TokenIds``). The scheduler output hands the same array to the model
 runner, whose input batch copies it into its numpy buffer as bytes.
-Resumable requests and every request of an engine with a KV connector keep the
-list (``_keeps_array``).
+Resumable requests and every request of an engine whose KV connector reads
+tokens keep the list (``_keeps_array``).
 
 The engine receives the same ids in the same order: only their encoding on
 the wire changes. A request with prompt embeddings keeps vLLM's path. The
@@ -205,10 +205,22 @@ class TokenIds(Sequence):
 _engine_keeps_arrays = False
 
 
+def connector_reads_tokens(vllm_config: Any) -> bool:
+    """Whether the KV connector reads a request's token ids or block hashes.
+
+    The decode side of TPURaidenConnector does not: it pulls the blocks that the
+    prefill side's kv_transfer_params name, and uses only the prompt's length."""
+    kv = vllm_config.kv_transfer_config
+    return kv is not None and (kv.kv_connector, kv.kv_role) != (
+        "TPURaidenConnector",
+        "kv_consumer",
+    )
+
+
 def _keeps_array(request: Any) -> bool:
     """vLLM edits the prompt list of a resumable (streaming) request in place,
-    and KV connectors slice, copy or pop the token list of any request (offload
-    hashing, P/D producer truncation), so those keep the list."""
+    and some KV connectors slice, copy or pop the token list of any request
+    (offload hashing, P/D producer truncation), so those keep the list."""
     return _engine_keeps_arrays and not request.resumable
 
 
@@ -236,7 +248,7 @@ def _array_prompt_request(request_class: type) -> type:
 def _install_array_prompt_request() -> None:
     """Build the engine core's Request as ArrayPromptRequest for a PromptIds
     prompt; every other request keeps vLLM's Request. The EngineCore records
-    whether it has a KV connector (``_keeps_array``)."""
+    whether its KV connector reads tokens (``_keeps_array``)."""
     from vllm.v1.engine.core import EngineCore
     from vllm.v1.request import Request
 
@@ -257,7 +269,7 @@ def _install_array_prompt_request() -> None:
         global _engine_keeps_arrays
         # Keyed on the config, as the byte block hasher is: a connector reads
         # requests that carry no kv_transfer_params too.
-        _engine_keeps_arrays = vllm_config.kv_transfer_config is None
+        _engine_keeps_arrays = not connector_reads_tokens(vllm_config)
         original_init(self, vllm_config, *args, **kwargs)
 
     Request.from_engine_core_request = classmethod(from_engine_core_request)

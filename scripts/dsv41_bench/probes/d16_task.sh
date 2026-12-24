@@ -32,6 +32,9 @@ if [[ -n ${D_TRACE_AT:-} ]]; then  # p_task.sh arms 20 coordinated live steps (s
   export PYTHONPATH="$W/scripts/dsv41_bench/server_steps"
   extra+=" --worker-extension-cls server_step_worker.ServerStepWorker --profiler-config {\"profiler\":\"torch\",\"torch_profiler_dir\":\"$OUT/profile\"}"
 fi
+# Prompts reach the engine core as one array: decoding, packing and hashing a 300K-token list holds the
+# GIL for ~19 ms on the input thread, and the step loop waits for it (s214a: 0.43 ms off the mean step).
+export VLLM_TPU_PACKED_PROMPT_IDS=1 VLLM_TPU_ENGINE_ARRAY_PROMPT=1
 VLLM_HTTP_TIMEOUT_KEEP_ALIVE=330 ASYNC_SCHED=1 MAX_NUM_SEQS=48 DECODE_COMPILE_SIZES='[72,96,128,192,288,2048]' \
   EXTRA_ARGS="$extra" \
   setsid bash "$P/start_1p1d_epic.sh" decode > "$OUT/d_server.log" 2>&1 &

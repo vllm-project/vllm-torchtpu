@@ -311,10 +311,15 @@ def test_resumable_requests_keep_the_list(array_prompt):
     assert type(decoded.prompt_token_ids) is list and decoded.prompt_token_ids == ids
 
 
-def test_engines_with_a_kv_connector_keep_the_list(array_prompt):
+def test_engines_whose_kv_connector_reads_tokens_keep_the_list(array_prompt):
     """KV connectors slice, copy and pop every request's token list, with or
-    without kv_transfer_params (offload hashing, P/D producer truncation)."""
-    engine_core_built(kv_transfer_config=object())
+    without kv_transfer_params (offload hashing, P/D producer truncation). The
+    P/D decode side reads only its length."""
+    prefill, decode = (
+        types.SimpleNamespace(kv_connector="TPURaidenConnector", kv_role=role)
+        for role in ("kv_producer", "kv_consumer")
+    )
+    engine_core_built(kv_transfer_config=prefill)
     ids = random_ids(40)
     for extra_args in (None, {"kv_transfer_params": {"x": 1}}):
         request = core_request(ids)
@@ -323,8 +328,9 @@ def test_engines_with_a_kv_connector_keep_the_list(array_prompt):
         decoded = MsgpackDecoder(EngineCoreRequest).decode(over_zmq(frames))
         assert type(decoded.prompt_token_ids) is list
         assert decoded.prompt_token_ids == ids
-    engine_core_built()
-    assert type(received_request(ids).prompt_token_ids) is packed_ids.PromptIds
+    for connector in (None, decode):
+        engine_core_built(kv_transfer_config=connector)
+        assert type(received_request(ids).prompt_token_ids) is packed_ids.PromptIds
 
 
 def same_tokens(array_request, list_request):

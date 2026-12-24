@@ -14,7 +14,7 @@ vLLM's pickled form. Up to sha256 collisions, two blocks get equal hashes
 exactly when their parent hash, token ids and extra keys are equal, as before,
 so the prefix cache finds the same blocks; only the hash values differ. The
 hashes stay inside one engine process, so the change applies only when no KV
-connector or KV event publisher reads them, and only for vLLM's default
+connector or KV event publisher reads them (the P/D decode side does not), and only for vLLM's default
 ``sha256`` algorithm. It is installed in the engine-core process
 (patch_registry's ``engine_core`` stage).
 """
@@ -24,7 +24,11 @@ from array import array
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from vllm_torchtpu.core.packed_prompt_ids import ENGINE_PACKED, PromptIds
+from vllm_torchtpu.core.packed_prompt_ids import (
+    ENGINE_PACKED,
+    PromptIds,
+    connector_reads_tokens,
+)
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -157,7 +161,7 @@ def get_request_block_hasher(
 
 def _hashes_leave_the_process(vllm_config: Any) -> bool:
     kv_events = vllm_config.kv_events_config
-    return vllm_config.kv_transfer_config is not None or (
+    return connector_reads_tokens(vllm_config) or (
         kv_events is not None and kv_events.enable_kv_cache_events
     )
 
@@ -178,7 +182,7 @@ def install_byte_block_hasher() -> None:
             return
         if _hashes_leave_the_process(vllm_config):
             logger.info_once(
-                "Kept vLLM's prefix-cache block hasher, because a KV connector "
+                "Kept vLLM's prefix-cache block hasher, because the KV connector "
                 "or KV events read the block hashes."
             )
             return
