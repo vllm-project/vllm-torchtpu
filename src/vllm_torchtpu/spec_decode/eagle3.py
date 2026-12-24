@@ -43,6 +43,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.spec_decode import draft_lm_head
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -292,6 +293,7 @@ class Eagle3Proposer:
         # load_model; None means the per-step loop.
         self._mtp_fused_loop: torch.nn.Module | None = None
         self._mtp_fused_loop_warm = False
+        self._mtp_fused_loop_fuses_step0 = False
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -340,6 +342,7 @@ class Eagle3Proposer:
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
+        draft_lm_head.maybe_quantize_draft_lm_head(self.draft_model)
         if self.speculative_config.method == "eagle3":
             # Lazy + guarded: only eagle3 needs this vLLM internal, so a wrong vLLM
             # checkout shouldn't break unrelated TPU runs at import time.
@@ -534,17 +537,18 @@ class Eagle3Proposer:
                     f"the draft compiles with dynamic dims {dict(draft_dims)} "
                     f"but the loop-step program uses {MTP_DYNAMIC_ARG_DIMS}"
                 )
+            loop_vllm_config = self._mtp_loop_vllm_config()
             # Built the way _load_draft_model builds the draft: the compile
             # wrapper takes its config from the current one.
             with (
                 set_model_tag("eagle_head"),
                 set_vllm_model_wrapper_context(
-                    mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+                    mesh=self.runner.mesh, vllm_config=loop_vllm_config
                 ),
-                set_current_vllm_config(self.draft_vllm_config),
+                set_current_vllm_config(loop_vllm_config),
             ):
                 self._mtp_loop_model = MtpLoopStepModel(
-                    vllm_config=self.draft_vllm_config,
+                    vllm_config=loop_vllm_config,
                     prefix="mtp_index_share_loop",
                     mtp=self.draft_model,
                 )
@@ -605,19 +609,22 @@ class Eagle3Proposer:
         try:
             from vllm_torchtpu.spec_decode.mtp_fused_loop import build_mtp_fused_loop
 
+            loop_vllm_config = self._mtp_loop_vllm_config()
             with (
                 set_model_tag("eagle_head"),
                 set_vllm_model_wrapper_context(
-                    mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+                    mesh=self.runner.mesh, vllm_config=loop_vllm_config
                 ),
-                set_current_vllm_config(self.draft_vllm_config),
+                set_current_vllm_config(loop_vllm_config),
             ):
                 self._mtp_fused_loop = build_mtp_fused_loop(
-                    vllm_config=self.draft_vllm_config,
+                    vllm_config=loop_vllm_config,
                     prefix=prefix,
                     mtp=draft_model,
                     num_steps=K - 1,
                     dynamic_arg_dims=draft_dims,
+                    fuse_step0_head=True,
+                    draft_replicated=self._draft_replicated,
                 )
         except Exception:
             logger.warning(
@@ -626,10 +633,12 @@ class Eagle3Proposer:
                 exc_info=True,
             )
             self._mtp_fused_loop = None
+            self._mtp_fused_loop_fuses_step0 = False
             return
         self._mtp_fused_loop_warm = False
+        self._mtp_fused_loop_fuses_step0 = True
         logger.info(
-            "MTP draft loop steps 1..%d run as one compiled program%s.",
+            "MTP draft step-0 head + loop steps 1..%d run as one compiled program%s.",
             K - 1,
             " (with IndexShare)" if self._share_mtp_indices else "",
         )
@@ -641,7 +650,7 @@ class Eagle3Proposer:
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         seq_lens: torch.Tensor,
-    ) -> tuple[torch.Tensor, ...]:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Execute the compiled fused MTP loop under the draft forward context.
 
         Shared by busy chunks (`_run_mtp_fused_loop`) and EP-DP padding/idle
@@ -651,29 +660,36 @@ class Eagle3Proposer:
         assert self._mtp_fused_loop is not None
         self._mtp_set_skip_topk(True)
         num_tokens = input_ids.shape[0]
-        with (
-            set_model_tag("eagle_head"),
-            set_forward_context(
-                attn_metadata,
-                self.draft_vllm_config,
-                num_tokens=num_tokens,
-                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
-            ),
-            set_vllm_model_wrapper_context(
-                mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
-            ),
-            self._draft_moe_ctx(),
-        ):
-            if not self._mtp_fused_loop_warm:
-                # The first call traces and compiles; like the loop-step
-                # program's, its outputs can carry symbolic sizes, so run it
-                # again compiled. The repeat rewrites the same KV entries;
-                # seq_lens is put back first because the program advanced it.
-                seq_lens_step1 = seq_lens.clone()
-                self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
-                seq_lens.copy_(seq_lens_step1)
-                self._mtp_fused_loop_warm = True
-            return self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
+        try:
+            with (
+                set_model_tag("eagle_head"),
+                set_forward_context(
+                    attn_metadata,
+                    self.draft_vllm_config,
+                    num_tokens=num_tokens,
+                    num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(
+                        num_tokens
+                    ),
+                ),
+                set_vllm_model_wrapper_context(
+                    mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+                ),
+                self._draft_moe_ctx(),
+            ):
+                if not self._mtp_fused_loop_warm:
+                    # The first call traces and compiles; like the loop-step
+                    # program's, its outputs can carry symbolic sizes, so run it
+                    # again compiled. The repeat rewrites the same KV entries;
+                    # seq_lens is put back first because the program advanced it.
+                    seq_lens_step1 = seq_lens.clone()
+                    self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
+                    seq_lens.copy_(seq_lens_step1)
+                    self._mtp_fused_loop_warm = True
+                return self._mtp_fused_loop(
+                    input_ids, positions, hidden_states, seq_lens
+                )
+        finally:
+            self._mtp_set_skip_topk(False)
 
     def _run_mtp_fused_loop(
         self,
@@ -685,7 +701,7 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None,
         loop_query_start_loc: torch.Tensor,
         loop_request_distribution: torch.Tensor,
-    ) -> tuple[torch.Tensor, ...] | None:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
         """Draft steps 1..K-1 of one chunk in one dispatch.
 
         `input_ids` is step 0's token and `positions` step 1's. Returns the
@@ -720,12 +736,75 @@ class Eagle3Proposer:
             attn_metadata, input_ids, positions, hidden_states, seq_lens
         )
 
+    def _draft_loop_paddings(self) -> list[int]:
+        """Token padding buckets available to the draft model's loop steps.
+
+        Starts from ``runner.num_tokens_paddings`` and, for MTP drafts whose
+        ``max_num_reqs`` sits below the target's smallest verify/prefill bucket
+        (e.g. ``max_num_seqs=8`` with ``compile_sizes=[48, 512]``), adds valid
+        request-sized loop buckets from ``runner.num_reqs_paddings`` so draft
+        steps 1..K-1 and step-0 lm_head run at ``T=8`` instead of padding 6x
+        to ``T=48``, without forcing the target backbone to compile ``T=8``.
+        """
+        runner = self.runner
+        base = [int(b) for b in runner.num_tokens_paddings]
+        if not base or self.speculative_config.method != "mtp":
+            return base
+        smallest_target = base[0]
+        req_paddings = getattr(runner, "num_reqs_paddings", None) or ()
+        if not req_paddings:
+            return base
+        max_reqs = int(getattr(runner, "max_num_reqs", smallest_target))
+        tp_size = int(self.vllm_config.parallel_config.tensor_parallel_size)
+        pcp_mgr = getattr(runner, "pcp_manager", None)
+        pcp_mult = (
+            int(pcp_mgr.local_compile_token_multiple) if pcp_mgr is not None else 1
+        )
+        extra: list[int] = []
+        for raw_r in req_paddings:
+            r = int(raw_r)
+            if r < 2 or r >= smallest_target or r > max_reqs:
+                continue
+            if not self._draft_replicated and tp_size > 1:
+                if r % tp_size != 0:
+                    continue
+                if envs.TPU_MOE_SEQUENCE_PARALLEL:
+                    rows = r // tp_size
+                    if rows % 8 != 0 and rows not in (2, 4):
+                        continue
+            if pcp_mult > 1 and r % pcp_mult != 0:
+                continue
+            extra.append(r)
+        if not extra:
+            return base
+        return sorted(set(base) | set(extra))
+
+    def _mtp_loop_vllm_config(self) -> VllmConfig:
+        """Shallow copy of ``draft_vllm_config`` scoped to loop buckets only.
+
+        ``MtpLoopStepModel`` and ``_MtpFusedLoop`` only ever run at buckets
+        ``<= _max_loop_bucket()`` (e.g. ``[8]``), so excluding larger target
+        buckets avoids unused XLA compilations.
+        """
+        cc = getattr(self.draft_vllm_config, "compilation_config", None)
+        if cc is None or not getattr(cc, "compile_sizes", None):
+            return self.draft_vllm_config
+        max_loop = self._max_loop_bucket()
+        loop_sizes = [int(s) for s in self._draft_loop_paddings() if int(s) <= max_loop]
+        if not loop_sizes:
+            return self.draft_vllm_config
+        cfg = copy.copy(self.draft_vllm_config)
+        cc_copy = copy.copy(cc)
+        cc_copy.compile_sizes = loop_sizes
+        cfg.compilation_config = cc_copy
+        return cfg
+
     def _max_loop_bucket(self) -> int:
         """The largest loop bucket p `_loop_bucket` can return."""
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
         runner = self.runner
-        return _get_padded_token_len(runner.num_tokens_paddings, runner.max_num_reqs)
+        return _get_padded_token_len(self._draft_loop_paddings(), runner.max_num_reqs)
 
     def _chunk_loop_inputs(
         self,
@@ -952,7 +1031,7 @@ class Eagle3Proposer:
         keeps the configured chunk size as the bound at the largest bucket.
         """
         return fixed_moe_collection_chunks(
-            tuple(int(bucket) for bucket in self.runner.num_tokens_paddings)
+            tuple(int(bucket) for bucket in self._draft_loop_paddings())
         )
 
     def _load_draft_model(self, target_model: torch.nn.Module | None = None) -> None:
@@ -975,6 +1054,20 @@ class Eagle3Proposer:
         draft_compilation_config.inductor_compile_config["_vllm_model_tag"] = (
             "eagle_head"
         )
+        if getattr(self.runner, "num_tokens_paddings", None) and getattr(
+            draft_compilation_config, "compile_sizes", None
+        ):
+            draft_paddings = self._draft_loop_paddings()
+            if draft_paddings != [
+                int(s) for s in draft_compilation_config.compile_sizes
+            ]:
+                logger.info(
+                    "MTP draft compile_sizes extended with dedicated loop "
+                    "bucket(s): %s (target stays %s).",
+                    draft_paddings,
+                    list(self.runner.num_tokens_paddings),
+                )
+                draft_compilation_config.compile_sizes = list(draft_paddings)
         self.draft_vllm_config.compilation_config = draft_compilation_config
         with (
             set_model_tag("eagle_head"),
@@ -1216,9 +1309,9 @@ class Eagle3Proposer:
         assert self.draft_model is not None
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
         if d2t is None:
-            from vllm_torchtpu.layers.adapter import dp_vocab_parallel
-
-            top = dp_vocab_parallel.draft_top_tokens(self.draft_model, hidden)
+            top = draft_lm_head.draft_top_tokens(
+                self.draft_model, hidden, draft_replicated=self._draft_replicated
+            )
             if top is not None:
                 return top
             # No draft->target mapping table. Upstream compute_logits then asserts
@@ -1386,13 +1479,21 @@ class Eagle3Proposer:
         # chunk's drafts stay [p]-shaped through the loop; we slice to the real
         # num_reqs only once at the end.
         hidden_carry_per_chunk = []
+        last_hidden_carry_per_chunk = []
         positions_carry_per_chunk = []
         rejected_per_chunk = []
         # The same counts as host arrays for the draft metadata builds; None
         # when async, where they stay on device.
         rejected_np_per_chunk: list[np.ndarray | None] = []
         uses_aux_hidden_state = self._draft_uses_aux_hidden_state()
-        draft_tokens_per_chunk = []
+        fuse_step0_head = (
+            K > 1
+            and self._mtp_fused_loop is not None
+            and self._mtp_fused_loop_fuses_step0
+        )
+        draft_tokens_per_chunk: list[list[torch.Tensor]] = (
+            [[] for _ in chunks] if fuse_step0_head else []
+        )
         # EP-DP lockstep: know up front whether any padding step-0 chunks will
         # run after our real chunks so single-chunk IndexShare skips the
         # redundant snapshot + restore copies of the 8 MiB top-k buffer.
@@ -1475,11 +1576,13 @@ class Eagle3Proposer:
                 )
             )
             hidden_carry_per_chunk.append(hidden_carry)
+            last_hidden_carry_per_chunk.append(last_hidden_carry)
             positions_carry_per_chunk.append(positions_carry)
-            with set_model_tag("eagle_head"):
-                draft_tokens_per_chunk.append(
-                    [self._draft_propose_token(last_hidden_carry)]
-                )
+            if not fuse_step0_head:
+                with set_model_tag("eagle_head"):
+                    draft_tokens_per_chunk.append(
+                        [self._draft_propose_token(last_hidden_carry)]
+                    )
 
         # EP-DP lockstep: a rank with fewer chunks than the step's coordinated
         # bound pads with dummy chunks. Collectives pair across ranks in
@@ -1490,10 +1593,15 @@ class Eagle3Proposer:
         def pad_dp_draft_step(step: int) -> None:
             if dp_dummy is not None:
                 for _ in range(num_dp_pad_chunks):
-                    self._dp_dummy_draft_step(dp_dummy, step)
+                    self._dp_dummy_draft_step(
+                        dp_dummy,
+                        step,
+                        run_lm_head=not (step == 0 and fuse_step0_head),
+                    )
 
         pad_dp_draft_step(0)
 
+        per_chunk_stacked: list[torch.Tensor] | None = None
         if K > 1:
             # Loop steps: uniform decode shape, one query per request. The
             # carries are already padded to the chunk's bucket p, so the loop
@@ -1503,6 +1611,10 @@ class Eagle3Proposer:
             loop_hidden = [
                 _maybe_pad_dim0(h, p)
                 for h, p in zip(hidden_carry_per_chunk, padded_nr_per_chunk)
+            ]
+            loop_last_hidden = [
+                _maybe_pad_dim0(h, p)
+                for h, p in zip(last_hidden_carry_per_chunk, padded_nr_per_chunk)
             ]
             loop_positions = [
                 _maybe_pad_dim1(pos, p)
@@ -1549,17 +1661,26 @@ class Eagle3Proposer:
                 loop_hidden[ci] = hidden
 
             if self._mtp_fused_loop is not None:
-                # Fused: each chunk's steps 1..K-1 in one dispatch (both single-
-                # rank and EP-DP lockstep). Under IndexShare, restore a chunk's
-                # saved top-k rows once before its fused loop when multiple
-                # step-0 chunks shared the buffer.
+                # Fused: step-0 head (when enabled) + steps 1..K-1 in one
+                # dispatch (both single-rank and EP-DP lockstep). Under
+                # IndexShare, restore a chunk's saved top-k rows once before
+                # its fused loop when multiple step-0 chunks shared the buffer.
+                fused_stacked: list[torch.Tensor] = []
                 for ci, chunk in enumerate(chunks):
                     if needs_topk_restore:
                         self._mtp_restore_topk(saved_topk_per_chunk[ci])
                     fused = self._run_mtp_fused_loop(
                         chunk=chunk,
-                        input_ids=draft_tokens_per_chunk[ci][-1],
-                        positions=loop_positions[ci] + 1,
+                        input_ids=(
+                            loop_last_hidden[ci]
+                            if fuse_step0_head
+                            else draft_tokens_per_chunk[ci][-1]
+                        ),
+                        positions=(
+                            loop_positions[ci]
+                            if fuse_step0_head
+                            else loop_positions[ci] + 1
+                        ),
                         hidden_states=loop_hidden[ci],
                         num_rejected_np=rejected_np_per_chunk[ci],
                         num_rejected_dev=rejected_dev_per_chunk[ci],
@@ -1567,11 +1688,29 @@ class Eagle3Proposer:
                         loop_request_distribution=loop_reqdist_per_chunk[ci],
                     )
                     if fused is not None:
-                        draft_tokens_per_chunk[ci].extend(fused)
+                        if fuse_step0_head:
+                            assert isinstance(fused, torch.Tensor)
+                            fused_stacked.append(fused)
+                        else:
+                            assert isinstance(fused, tuple)
+                            draft_tokens_per_chunk[ci].extend(fused)
                         continue
                     # This chunk's metadata doesn't fit the program.
+                    if fuse_step0_head:
+                        with set_model_tag("eagle_head"):
+                            draft_tokens_per_chunk[ci].append(
+                                self._draft_propose_token(
+                                    last_hidden_carry_per_chunk[ci]
+                                )
+                            )
                     for step in range(1, K):
                         run_draft_step(ci, step)
+                    if fuse_step0_head:
+                        fused_stacked.append(
+                            torch.stack(draft_tokens_per_chunk[ci], dim=1)
+                        )
+                if fuse_step0_head:
+                    per_chunk_stacked = fused_stacked
                 if dp_dummy is not None:
                     for _ in range(num_dp_pad_chunks):
                         self._dp_dummy_fused_loop(dp_dummy)
@@ -1588,9 +1727,10 @@ class Eagle3Proposer:
         # to the real num_reqs at the end. Sync slices on the host (the [p, K] D2H
         # is constant-shape, so no recompile); async keeps the device slice
         # (matches prior behaviour for the substitution source).
-        per_chunk_stacked = [
-            torch.stack(toks, dim=1) for toks in draft_tokens_per_chunk
-        ]
+        if per_chunk_stacked is None:
+            per_chunk_stacked = [
+                torch.stack(toks, dim=1) for toks in draft_tokens_per_chunk
+            ]
         if return_device:
             return torch.cat(
                 [s[: c.num_reqs] for s, c in zip(per_chunk_stacked, chunks)], dim=0
@@ -2337,7 +2477,7 @@ class Eagle3Proposer:
         runner = self.runner
         if self._dp_lockstep_sharded():
             num_reqs = dp_lockstep_num_reqs(runner._dp_step_max_reqs, num_reqs)
-        return _get_padded_token_len(runner.num_tokens_paddings, num_reqs)
+        return _get_padded_token_len(self._draft_loop_paddings(), num_reqs)
 
     def _precompile_combine_hidden_states(self) -> None:
         if self.speculative_config.method == "mtp":
@@ -2376,7 +2516,7 @@ class Eagle3Proposer:
         max_loop_bucket = self._max_loop_bucket()
         idx_sizes = sorted(
             set(runner.num_reqs_paddings)
-            | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
+            | {t for t in self._draft_loop_paddings() if t <= max_loop_bucket}
         )
         with runner._precompile_timed("drafter seed_input_ids"):
             for T in runner.num_tokens_paddings:
@@ -2403,7 +2543,7 @@ class Eagle3Proposer:
         max_loop_bucket = self._max_loop_bucket()
         all_sizes = sorted(
             set(runner.num_reqs_paddings)
-            | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
+            | {t for t in self._draft_loop_paddings() if t <= max_loop_bucket}
         )
         with (
             set_model_tag("eagle_head"),
@@ -2436,19 +2576,35 @@ class Eagle3Proposer:
             return
         self._draft_md_cache.clear()
         dummy = self._build_dp_dummy_draft()
+        fuse_step0_head = (
+            K > 1
+            and self._mtp_fused_loop is not None
+            and self._mtp_fused_loop_fuses_step0
+        )
         toks: list[torch.Tensor] = [
-            self._dp_dummy_draft_step(dummy, 0) for _ in range(num_chunks)
+            tok
+            for _ in range(num_chunks)
+            if (
+                tok := self._dp_dummy_draft_step(
+                    dummy, 0, run_lm_head=not fuse_step0_head
+                )
+            )
+            is not None
         ]
         if K > 1:
             if self._mtp_fused_loop is not None:
                 for _ in range(num_chunks):
-                    toks.extend(self._dp_dummy_fused_loop(dummy))
+                    fused_out = self._dp_dummy_fused_loop(dummy)
+                    if isinstance(fused_out, torch.Tensor):
+                        toks.append(fused_out)
+                    else:
+                        toks.extend(fused_out)
             else:
-                toks.extend(
-                    self._dp_dummy_draft_step(dummy, step)
-                    for step in range(1, K)
-                    for _ in range(num_chunks)
-                )
+                for step in range(1, K):
+                    for _ in range(num_chunks):
+                        tok = self._dp_dummy_draft_step(dummy, step)
+                        if tok is not None:
+                            toks.append(tok)
         # Nothing consumes the drafts; wait so this idle rank's draft
         # collectives have fired before it moves on.
         synchronize_tensors(toks)
@@ -2566,7 +2722,9 @@ class Eagle3Proposer:
             combine_plain=combine_plain,
         )
 
-    def _dp_dummy_draft_step(self, dummy: _DpDummyDraft, step: int) -> torch.Tensor:
+    def _dp_dummy_draft_step(
+        self, dummy: _DpDummyDraft, step: int, *, run_lm_head: bool = True
+    ) -> torch.Tensor | None:
         """Draft step `step` of one EP-DP padding chunk: the programs and
         shapes a real chunk's step `step` runs in propose()."""
         if step == 0:
@@ -2577,7 +2735,7 @@ class Eagle3Proposer:
                 elif dummy.combine_plain is not None:
                     assert self.draft_model is not None
                     self.draft_model.combine_hidden_states(dummy.combine_plain)
-            self._forward_draft(
+            out_last, _ = self._forward_draft(
                 chunk=dummy.chunk,
                 input_ids=dummy.input_ids,
                 positions=dummy.positions,
@@ -2587,6 +2745,9 @@ class Eagle3Proposer:
                 num_rejected_np=None,
                 num_tokens_padded=dummy.bucket,
             )
+            if not run_lm_head:
+                synchronize_tensors(out_last, wait=False)
+                return out_last
             lm_head_input = dummy.first_pass_carry
         else:
             # A real loop step: forward @p -> lm head @p. Under IndexShare,
@@ -2616,10 +2777,12 @@ class Eagle3Proposer:
         synchronize_tensors(tok, wait=False)
         return tok
 
-    def _dp_dummy_fused_loop(self, dummy: _DpDummyDraft) -> tuple[torch.Tensor, ...]:
-        """Run steps 1..K-1 of one EP-DP padding chunk through `_mtp_fused_loop`
-        so padding/idle ranks pair on the identical compiled program and
-        collectives as busy ranks."""
+    def _dp_dummy_fused_loop(
+        self, dummy: _DpDummyDraft
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """Run step-0 head (when fused) + steps 1..K-1 of one EP-DP padding
+        chunk through `_mtp_fused_loop` so padding/idle ranks pair on the
+        identical compiled program and collectives as busy ranks."""
         attn_metadata = self._build_draft_attn_metadata(
             chunk=dummy.chunk,
             step_idx=1,
@@ -2640,10 +2803,16 @@ class Eagle3Proposer:
         self._draft_md_cache.pop(id(dummy.chunk), None)
         toks = self._call_mtp_fused_loop(
             attn_metadata,
-            dummy.loop_input_ids,
+            (
+                dummy.first_pass_carry
+                if self._mtp_fused_loop_fuses_step0
+                else dummy.loop_input_ids
+            ),
             dummy.loop_positions,
             dummy.loop_hidden,
             seq_lens,
         )
-        synchronize_tensors(list(toks), wait=False)
+        synchronize_tensors(
+            toks if isinstance(toks, torch.Tensor) else list(toks), wait=False
+        )
         return toks

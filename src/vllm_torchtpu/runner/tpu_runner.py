@@ -7821,8 +7821,14 @@ class TPUModelRunner(GPUModelRunner):
             # hidden states it drafts from to these buckets, so the draft
             # needs a graph for every one of them.
             if isinstance(self.drafter, Eagle3Proposer):
-                self.drafter.draft_vllm_config.compilation_config.compile_sizes = list(
-                    self.num_tokens_paddings
+                existing = (
+                    self.drafter.draft_vllm_config.compilation_config.compile_sizes
+                    or ()
+                )
+                self.drafter.draft_vllm_config.compilation_config.compile_sizes = (
+                    sorted(
+                        set(int(s) for s in existing) | set(self.num_tokens_paddings)
+                    )
                 )
         logger.info(
             "Pipeline chunks: granularity %d tokens (KV block %d, block "

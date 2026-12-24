@@ -112,7 +112,10 @@ def _ineligible_reason(vllm_config: "VllmConfig") -> str | None:
             "pooling models compute no logits, so busy engines would skip the "
             "lm_head collectives that idle engines run"
         )
-    if vllm_config.model_config.is_multimodal_model:
+    mm_config = vllm_config.model_config.multimodal_config
+    if vllm_config.model_config.is_multimodal_model and not (
+        mm_config is not None and mm_config.language_model_only
+    ):
         # TODO: multimodal models embed outside the compiled forward, around
         # rank-local merges; enable once a multimodal DP + EP test covers it.
         return "multimodal models are not covered yet"

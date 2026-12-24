@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     TPU_GREEDY_TOP_TOKENS: bool = False
     TPU_DP_VOCAB_PARALLEL: bool = False
     TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY: bool = False
+    TPU_DRAFT_FP8_LM_HEAD: bool = False
     DP_SCHED_ENABLED: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
     MIXED_Q_SPLIT: int | None = None
@@ -868,6 +869,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY": env_bool(
         "TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY"
     ),
+    # Quantize a private draft-only per-channel FP8 e4m3fn copy of the shared
+    # lm_head weight shard (W8A16) for speculative MTP/Eagle drafting, halving
+    # draft lm_head HBM reads while keeping target verification bit-exact BF16.
+    "TPU_DRAFT_FP8_LM_HEAD": env_bool("TPU_DRAFT_FP8_LM_HEAD"),
     # Enable TpuDpScheduler.
     "DP_SCHED_ENABLED": lambda: bool(int(os.getenv("DP_SCHED_ENABLED") or "0")),
     # Tile size for MLA transpose pipeline.

@@ -48,6 +48,26 @@ class MtpDraftModel(Protocol):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor: ...
 
 
+def _draft_step_top_tokens(
+    mtp: MtpDraftModel,
+    last_hidden: torch.Tensor,
+    spec_step_idx: int,
+    *,
+    draft_replicated: bool = False,
+) -> torch.Tensor:
+    from vllm_torchtpu.spec_decode import draft_lm_head
+
+    top = draft_lm_head.draft_top_tokens(
+        mtp,  # type: ignore[arg-type]
+        last_hidden,
+        spec_step_idx=spec_step_idx,
+        draft_replicated=draft_replicated,
+    )
+    if top is not None:
+        return top
+    return mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
+
+
 class _MtpFusedLoop(nn.Module):
     def __init__(
         self,
@@ -56,12 +76,16 @@ class _MtpFusedLoop(nn.Module):
         prefix: str = "",
         mtp: MtpDraftModel,
         num_steps: int,
+        fuse_step0_head: bool = False,
+        draft_replicated: bool = False,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
         self.prefix = prefix
         self.mtp = mtp
         self.num_steps = num_steps
+        self.fuse_step0_head = fuse_step0_head
+        self.draft_replicated = draft_replicated
 
     def forward(
         self,
@@ -71,17 +95,38 @@ class _MtpFusedLoop(nn.Module):
         seq_lens: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, ...]:
-        """`positions` and `seq_lens` are step 1's. Returns the K-1 draft
-        tokens, one [p] int32 tensor per step."""
-        tokens = []
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """Run MTP loop steps in one compiled program.
+
+        - When ``fuse_step0_head`` is False (default): ``input_ids`` is step
+          0's ``[p]`` token ids, ``positions`` and ``seq_lens`` are step 1's,
+          and returns the K-1 draft tokens as a tuple of ``[p]`` int32 tensors.
+        - When ``fuse_step0_head`` is True: ``input_ids`` carries step 0's
+          gathered ``[p, hidden]`` last hidden states, ``positions`` is step
+          0's gathered positions (incremented in-graph for steps 1..K-1), and
+          ``seq_lens`` is step 1's (incremented in-place for steps 2..K-1).
+          Computes step 0's draft head + all K-1 loop steps and returns the
+          stacked ``[p, K]`` int32 draft tokens in one dispatch.
+        """
+        tokens: list[torch.Tensor] = []
+        if self.fuse_step0_head:
+            cur_ids = _draft_step_top_tokens(
+                self.mtp,
+                input_ids,
+                spec_step_idx=0,
+                draft_replicated=self.draft_replicated,
+            )
+            tokens.append(cur_ids)
+        else:
+            cur_ids = input_ids
         for i in range(self.num_steps):
-            if i > 0:
+            if self.fuse_step0_head or i > 0:
                 positions = positions + 1
+            if i > 0:
                 seq_lens.add_(1)
             out = type(self.mtp).forward(
                 self.mtp,
-                input_ids,
+                cur_ids,
                 positions,
                 hidden_states,
                 intermediate_tensors,
@@ -95,18 +140,15 @@ class _MtpFusedLoop(nn.Module):
                 last_hidden, hidden_states = out
             else:
                 last_hidden = hidden_states = out
-            from vllm_torchtpu.layers.adapter import dp_vocab_parallel
-
-            top = dp_vocab_parallel.draft_top_tokens(
-                self.mtp, last_hidden, spec_step_idx=i + 1
+            cur_ids = _draft_step_top_tokens(
+                self.mtp,
+                last_hidden,
+                spec_step_idx=i + 1,
+                draft_replicated=self.draft_replicated,
             )
-            if top is not None:
-                input_ids = top
-            else:
-                input_ids = (
-                    self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
-                )
-            tokens.append(input_ids)
+            tokens.append(cur_ids)
+        if self.fuse_step0_head:
+            return torch.stack(tokens, dim=1)
         return tuple(tokens)
 
 
@@ -117,6 +159,8 @@ def build_mtp_fused_loop(
     mtp: MtpDraftModel,
     num_steps: int,
     dynamic_arg_dims: dict,
+    fuse_step0_head: bool = False,
+    draft_replicated: bool = False,
 ) -> nn.Module:
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
     MTP marks positions -1, DeepSeek's 0), so both programs specialise the
@@ -124,4 +168,11 @@ def build_mtp_fused_loop(
     cls = support_torch_compile(dynamic_arg_dims=dict(dynamic_arg_dims))(
         type("MtpFusedLoop", (_MtpFusedLoop,), {})
     )
-    return cls(vllm_config=vllm_config, prefix=prefix, mtp=mtp, num_steps=num_steps)
+    return cls(
+        vllm_config=vllm_config,
+        prefix=prefix,
+        mtp=mtp,
+        num_steps=num_steps,
+        fuse_step0_head=fuse_step0_head,
+        draft_replicated=draft_replicated,
+    )
