@@ -528,6 +528,54 @@ def test_row_projections_send_each_rank_its_kv_heads(monkeypatch, tp, kv_heads):
         torch.testing.assert_close(blocks[:, rank], shard.t().repeat(rows, 1))
 
 
+@pytest.mark.parametrize(
+    ("tp", "heads", "kv_heads"), [(16, 48, 8), (4, 8, 2), (2, 4, 8)]
+)
+def test_stacked_send_matches_the_separate_projections(heads, kv_heads, tp):
+    """A local layer's one send matmul gives, in rank d's block, what the
+    separate projections send there: rank d's rel and sink heads, then its KV
+    heads' k and v (as per_rank_kv places them), in that order."""
+    torch.manual_seed(0)
+    hidden, rows, d_rel, head_dim = 8, 5, 2, 3
+    pieces = (
+        ("wr_du", heads, d_rel),
+        ("attn_sink_proj", heads, 1),
+        ("wk_dv", kv_heads, head_dim),
+        ("wv_dv", kv_heads, head_dim),
+    )
+    layout = SimpleNamespace(
+        size=tp,
+        total_kv_heads=kv_heads,
+        loaders={},
+        sources={},
+        send_widths=[],
+        proj={name: None for name, _, _ in pieces},
+    )
+    layout._send_loader = model_mod._RowProjections._send_loader.__get__(layout)
+    model_mod._RowProjections._stack_send(
+        layout,
+        tuple((name, n) for name, n, _ in pieces),
+        {name: n * w for name, n, w in pieces},
+        hidden,
+        FP32,
+    )
+    assert not layout.proj
+    weights = {name: torch.randn(n * w, hidden) for name, n, w in pieces}
+    for name, weight in weights.items():
+        layout.loaders[f"{name}.weight"](layout.send, weight)
+        assert layout.sources[f"{name}.weight"] == "send"
+    x = torch.randn(rows, hidden)
+    send = (x @ layout.send).view(rows, tp, -1)
+    expected = [
+        (x @ weights["wr_du"].t()).reshape(rows, tp, -1),
+        (x @ weights["attn_sink_proj"].t()).reshape(rows, tp, -1),
+        model_mod._RowProjections.per_rank_kv(layout, x @ weights["wk_dv"].t()),
+        model_mod._RowProjections.per_rank_kv(layout, x @ weights["wv_dv"].t()),
+    ]
+    assert layout.send_widths == [e.shape[-1] for e in expected]
+    torch.testing.assert_close(send, torch.cat(expected, dim=-1))
+
+
 def test_conv_taps_are_indexed_by_lag():
     """Conv1d's last tap weights the current token; taps[0] must."""
     weight = torch.arange(2 * 4, dtype=FP32).reshape(2, 1, 4)

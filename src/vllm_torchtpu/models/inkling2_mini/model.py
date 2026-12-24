@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple, cast
 
@@ -268,6 +269,16 @@ def log_scaling_tau(
     return 1.0 + alpha * torch.log(((positions + 1).float() / n_floor).clamp(min=1.0))
 
 
+def _rank_heads(rank: int, tp_size: int, total_heads: int) -> tuple[int, int]:
+    """The first of rank ``rank``'s heads and their count: equal blocks, each
+    head replicated over ``tp_size / total_heads`` consecutive ranks when there
+    are fewer heads than ranks, as QKVParallelLinear does."""
+    local = max(1, total_heads // tp_size)
+    if total_heads >= tp_size:
+        return rank * local, local
+    return rank // (tp_size // total_heads), local
+
+
 def head_shard_loader(
     total_heads: int, dim: int = 0, transform: WeightLoader | None = None
 ) -> WeightLoader:
@@ -276,11 +287,10 @@ def head_shard_loader(
     ``tp / total_heads`` consecutive ranks, as QKVParallelLinear does."""
 
     def load(param: torch.Tensor, loaded: torch.Tensor) -> None:
-        tp_size = get_tensor_model_parallel_world_size()
-        rank = get_tensor_model_parallel_rank()
-        local = max(1, total_heads // tp_size)
-        first = (
-            rank * local if total_heads >= tp_size else rank // (tp_size // total_heads)
+        first, local = _rank_heads(
+            get_tensor_model_parallel_rank(),
+            get_tensor_model_parallel_world_size(),
+            total_heads,
         )
         per_head = loaded.shape[dim] // total_heads
         shard = loaded.narrow(dim, first * per_head, local * per_head)
@@ -452,13 +462,63 @@ class _RowProjections(nn.Module):
         self.out = linear(total_heads * head_dim, hidden, "out")
         dtype = vllm_config.model_config.dtype
         self.q_scale = _parameter((total_heads, head_dim), dtype)
-        self.r_scale = _parameter((total_heads, config.d_rel), dtype)
         self.sources = {f"{name}.weight": f"proj.{name}.weight" for name in widths}
-        self.sources |= {
-            "wo_ud.weight": "out.weight",
-            "q_scale": "q_scale",
-            "r_scale": "r_scale",
-        }
+        self.sources |= {"wo_ud.weight": "out.weight", "q_scale": "q_scale"}
+        # Checkpoint tensor -> its loader into the copy, where not the default.
+        self.loaders: dict[str, WeightLoader] = {}
+        # The send blocks' pieces, in block order: (projection, its heads).
+        pieces = (
+            ("wr_du", total_heads),
+            ("attn_sink_proj", total_heads),
+            ("wk_dv", total_kv_heads),
+            ("wv_dv", total_kv_heads),
+        )
+        self.send: nn.Parameter | None = None
+        self.send_widths: list[int] = []
+        if is_local and all(
+            isinstance(self.proj[name].quant_method, UnquantizedLinearMethod)
+            for name, _ in pieces
+        ):
+            self._stack_send(pieces, widths, hidden, dtype)
+
+    def _stack_send(
+        self,
+        pieces: tuple[tuple[str, int], ...],
+        widths: dict[str, int],
+        hidden: int,
+        dtype: torch.dtype,
+    ) -> None:
+        """A local layer's q, k and v inputs are one tensor, so one matmul
+        with ``send`` ``[hidden, size * width]`` makes the whole all-to-all
+        send buffer: block ``d`` the rel, sink, k and v columns of the heads
+        rank ``d`` holds (``_rank_heads``). Separate projections left their
+        outputs in layouts that took weight relayouts and a copy per piece to
+        pack."""
+        offset = 0
+        for name, heads in pieces:
+            width = widths[name] // heads * _rank_heads(0, self.size, heads)[1]
+            self.loaders[f"{name}.weight"] = self._send_loader(offset, heads)
+            self.sources[f"{name}.weight"] = "send"
+            self.send_widths.append(width)
+            offset += width
+            del self.proj[name]
+        self.send = _parameter((hidden, self.size * offset), dtype)
+
+    def _send_loader(self, offset: int, total_heads: int) -> WeightLoader:
+        """Loads a checkpoint projection ``[total_heads * w, hidden]`` into
+        columns ``[offset, offset + len)`` of every rank's block of ``send``,
+        with the heads that rank holds."""
+
+        def load(param: torch.Tensor, loaded: torch.Tensor) -> None:
+            block = param.shape[1] // self.size
+            per_head = loaded.shape[0] // total_heads
+            for rank in range(self.size):
+                first, local = _rank_heads(rank, self.size, total_heads)
+                rows = loaded.narrow(0, first * per_head, local * per_head)
+                start = rank * block + offset
+                param.data[:, start : start + rows.shape[0]].copy_(rows.t())
+
+        return load
 
     def forward(self, name: str, x: torch.Tensor) -> torch.Tensor:
         """``x`` ``[rows, hidden]`` projected by the full copy of ``name``."""
@@ -905,19 +965,29 @@ class Inkling2Attention(nn.Module):
         gate = self.gate_fence(rows_proj("gate_attn", xq))
         q = rows_proj("wq_du", xq).view(rows, -1, self.head_dim)
         q = l2_clip(q, self.qk_clip, rows_proj.q_scale).to(dtype)
-        rel = rows_proj("wr_du", xq).view(rows, q.shape[1], -1)
-        rel = l2_clip(rel, self.rel_clip, rows_proj.r_scale).to(dtype)
-        kv_inputs = [rows_proj("wk_dv", xk), rows_proj("wv_dv", xv)]
-        if not self.is_local:
-            kv_inputs += [rows_proj("k_dyn_proj", xk), rows_proj("v_dyn_proj", xv)]
-        # Block d of [size, rows, width]: rank d's heads, then the inputs of
-        # its KV heads. q travels alone, so it reaches the attention kernel
-        # contiguous: a view of it out of a wider buffer is a slow relayout.
-        pieces = [rel.reshape(rows, size, -1)]
-        pieces.append(rows_proj("attn_sink_proj", xq).reshape(rows, size, -1))
-        pieces += [rows_proj.per_rank_kv(x) for x in kv_inputs]
-        widths = [x.shape[-1] for x in pieces]
-        send = torch.cat([x.transpose(0, 1) for x in pieces], dim=-1)
+        # Block d of [size, rows, width]: rank d's heads' rel (clipped by the
+        # head owner) and sink, then the inputs of its KV heads. q travels
+        # alone, so it reaches the attention kernel contiguous: a view of it
+        # out of a wider buffer is a slow relayout.
+        if rows_proj.send is not None:
+            # A local layer: xq, xk and xv are one tensor (a loop model's
+            # message gates would make them differ; Inkling2LoopModel refuses
+            # sequence parallelism there).
+            send = torch.matmul(xq, rows_proj.send).view(rows, size, -1)
+            send = send.transpose(0, 1)
+            widths = rows_proj.send_widths
+        else:
+            kv_inputs = [rows_proj("wk_dv", xk), rows_proj("wv_dv", xv)]
+            if not self.is_local:
+                kv_inputs += [
+                    rows_proj("k_dyn_proj", xk),
+                    rows_proj("v_dyn_proj", xv),
+                ]
+            pieces = [rows_proj("wr_du", xq).reshape(rows, size, -1)]
+            pieces.append(rows_proj("attn_sink_proj", xq).reshape(rows, size, -1))
+            pieces += [rows_proj.per_rank_kv(x) for x in kv_inputs]
+            widths = [x.shape[-1] for x in pieces]
+            send = torch.cat([x.transpose(0, 1) for x in pieces], dim=-1)
         # All rows, cut to the token count as ``TokenShard.gather`` cuts them.
         num_tokens = shard.num_tokens
         q = shard.exchange(q.reshape(rows, size, -1).transpose(0, 1))
@@ -928,9 +998,8 @@ class Inkling2Attention(nn.Module):
         )
         received = shard.exchange(send).flatten(0, 1).narrow(0, 0, num_tokens)
         rel, sink, k, v, *dyn = received.split(widths, dim=-1)
-        # A copy of the slice first: a view of a slice lowers to a copy of all
-        # of ``received``.
-        rel = rel.contiguous().view(num_tokens, self.num_heads, -1)
+        rel = rel.view(num_tokens, self.num_heads, -1)
+        rel = l2_clip(rel, self.rel_clip, self.r_scale).to(dtype)
         if tau is not None:
             # On all rows, as in ``forward``. ``tau``'s rows come from the
             # positions, not the token count: multiplying ties the two for the
@@ -1888,16 +1957,18 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
             return None
         return name
 
-    def _row_copy(self, name: str) -> str | None:
+    def _row_copy(self, name: str) -> tuple[str, WeightLoader] | None:
         """The full-weight copy (``_RowProjections``) parameter ``name`` also
-        loads into, if any."""
+        loads into, if any, and its loader there."""
         match = self._attention_param.match(name)
         if match is None:
             return None
         rows = getattr(self.get_submodule(match.group(1)), "rows", None)
-        if rows is None or match.group(2) not in rows.sources:
+        source = match.group(2)
+        if rows is None or source not in rows.sources:
             return None
-        return f"{match.group(1)}.rows.{rows.sources[match.group(2)]}"
+        loader = rows.loaders.get(source, default_weight_loader)
+        return f"{match.group(1)}.rows.{rows.sources[source]}", loader
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
@@ -1924,16 +1995,25 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
                 getattr(param, "weight_loader", default_weight_loader)(param, weight)
             sources.setdefault(name, set()).add(checkpoint_name)
             if (copy := self._row_copy(name)) is not None:
-                default_weight_loader(params[copy], weight)
-                sources.setdefault(copy, set()).add(checkpoint_name)
-        for module in self.modules():
+                copy_name, load = copy
+                load(params[copy_name], weight)
+                sources.setdefault(copy_name, set()).add(checkpoint_name)
+        # Checkpoint tensors each parameter takes, where more than one.
+        expected = {
+            name: 2
+            for name in params
+            if name.endswith((".message_queries", ".forget_gain"))
+        }
+        for prefix, module in self.named_modules():
             if isinstance(module, Inkling2Attention):
                 module.stack_q_rel_sink()
+            if isinstance(module, _RowProjections):
+                for copy, count in Counter(module.sources.values()).items():
+                    expected[f"{prefix}.{copy}"] = count
         incomplete = [
             name
             for name in params
-            if len(sources.get(name, ()))
-            < (2 if name.endswith((".message_queries", ".forget_gain")) else 1)
+            if len(sources.get(name, ())) < expected.get(name, 1)
         ]
         if incomplete:
             raise ValueError(f"Missing Inkling2 checkpoint tensors for {incomplete}")

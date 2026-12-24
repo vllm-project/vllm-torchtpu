@@ -45,7 +45,7 @@ class Inkling2ForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     # Mixed steps of the served 8192-token bucket keep the residual stream
     # sharded by token: the attention-residual mixes and output convs run on
     # T / TP rows, attention trades rows for heads by all-to-alls (with full
-    # copies of its projections, ~9.4 GB a rank taken from the KV pool), and
+    # copies of its projections, ~10.2 GB a rank taken from the KV pool), and
     # the MoE's all-reduce becomes a reduce-scatter.
     sequence_parallel = True
 
