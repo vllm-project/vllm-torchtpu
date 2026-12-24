@@ -4017,20 +4017,44 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         # to bypass PyTorch ATen `einsum` permute/copy_/as_strided decomposition.
         from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 
-        if q_nope.device.type == "tpu" and fp8_linear_op.is_registered():
-            ql_nope = fp8_linear_op.mla_token_major_bmm(
-                q_nope, w_uk_t_src, w_uk_t_scale
-            ).to(input_dtype)
-        else:
-            w_uk_t = (
-                w_uk_t_src.to(q_nope.dtype)
-                if w_uk_t_src.dtype != q_nope.dtype
-                else w_uk_t_src
+        q_fuse = kwargs.get("q_fuse")
+        if (
+            q_fuse is not None
+            and not use_qrep
+            and w_uk_t_src.dtype == torch.bfloat16
+            and w_uk_t_scale is None
+            and q_fuse[0].device.type == "tpu"
+            and fp8_linear_op.is_registered()
+        ):
+            q_flat, rope_c, rope_s = q_fuse
+            ql_nope, q_pe = fp8_linear_op.fused_sparse_q_split(
+                q_flat, rope_c, rope_s, w_uk_t_src
             )
-            ql_nope = torch.einsum("thd,hdk->thk", q_nope, w_uk_t)
-            if w_uk_t_scale is not None:
-                ql_nope = ql_nope * w_uk_t_scale.transpose(0, 1)
             ql_nope = ql_nope.to(input_dtype)
+            q_pe = q_pe.to(input_dtype)
+        else:
+            if q_fuse is not None:
+                _, rope_c, rope_s = q_fuse
+                q_pe_swap = torch.stack(
+                    (q_pe[..., 1::2], q_pe[..., ::2]), dim=-1
+                ).flatten(-2)
+                q_pe = (
+                    q_pe * rope_c.unsqueeze(-2) + q_pe_swap * rope_s.unsqueeze(-2)
+                ).to(input_dtype)
+            if q_nope.device.type == "tpu" and fp8_linear_op.is_registered():
+                ql_nope = fp8_linear_op.mla_token_major_bmm(
+                    q_nope, w_uk_t_src, w_uk_t_scale
+                ).to(input_dtype)
+            else:
+                w_uk_t = (
+                    w_uk_t_src.to(q_nope.dtype)
+                    if w_uk_t_src.dtype != q_nope.dtype
+                    else w_uk_t_src
+                )
+                ql_nope = torch.einsum("thd,hdk->thk", q_nope, w_uk_t)
+                if w_uk_t_scale is not None:
+                    ql_nope = ql_nope * w_uk_t_scale.transpose(0, 1)
+                ql_nope = ql_nope.to(input_dtype)
 
         ql_nope_flat = ql_nope.view(-1, attn_heads, layer.kv_lora_rank)
         q_pe_flat = q_pe.view(-1, attn_heads, layer.qk_rope_head_dim)
@@ -4271,7 +4295,13 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 attn_metadata.request_distribution,
             )
 
-        outputs_3d = outputs.reshape(-1, layer.num_heads, layer.kv_lora_rank)
+        outputs_3d = (
+            outputs
+            if outputs.ndim == 3
+            and outputs.shape[1] == layer.num_heads
+            and outputs.shape[2] == layer.kv_lora_rank
+            else outputs.reshape(-1, layer.num_heads, layer.kv_lora_rank)
+        )
         fused_o_proj = kwargs.get("fused_o_proj")
         w_uv_scale = getattr(layer, "W_UV_scale", None)
         if (
@@ -4281,7 +4311,11 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             and fp8_linear_op.is_registered()
         ):
             w8a16_max_rows = int(
-                getattr(fused_o_proj.quant_method, "w8a16_max_rows", 0)
+                getattr(
+                    fused_o_proj,
+                    "_tpu_w8a16_max_rows",
+                    getattr(fused_o_proj.quant_method, "w8a16_max_rows", 0),
+                )
             )
             out = fp8_linear_op.mla_w_uv_and_o_proj(
                 outputs_3d,

@@ -738,6 +738,122 @@ def fused_add_rmsnorm_fp8_dual_linear(
     )
 
 
+def _rmsnorm_bf16_and_fp8_kernel(
+    x_ref,
+    gamma_ref,
+    normed_ref,
+    q_ref,
+    s_ref,
+    *,
+    eps: float,
+    gamma_offset: float,
+    quant_dtype: jnp.dtype,
+) -> None:
+    normed = _rmsnorm(x_ref[...], gamma_ref[...], eps, gamma_offset)
+    normed_ref[...] = normed
+    q, scale = quantize_block(
+        normed.astype(jnp.float32), axis=1, target_dtype=quant_dtype
+    )
+    q_ref[...] = q
+    s_ref[...] = jnp.broadcast_to(scale, (normed.shape[0], _SCALE_LANES))
+
+
+def _fused_rmsnorm_bf16_and_fp8_quant_pallas(
+    x: jax.Array,
+    gamma: jax.Array,
+    quant_dtype: jnp.dtype,
+    eps: float,
+    gamma_offset: float,
+    *,
+    bm: int,
+    vmem_capacity_bytes: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    m, k = x.shape
+    vmem_limit = _vmem_limit_bytes(vmem_capacity_bytes)
+    kernel = functools.partial(
+        _rmsnorm_bf16_and_fp8_kernel,
+        eps=eps,
+        gamma_offset=gamma_offset,
+        quant_dtype=quant_dtype,
+    )
+    normed, x_q, x_s_padded = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((m, k), x.dtype),
+            jax.ShapeDtypeStruct((m, k), quant_dtype),
+            jax.ShapeDtypeStruct((m, _SCALE_LANES), jnp.float32),
+        ),
+        grid=(m // bm,),
+        in_specs=(
+            pl.BlockSpec((bm, k), lambda i: (i, 0)),
+            pl.BlockSpec((k,), lambda _: (0,)),
+        ),
+        out_specs=(
+            pl.BlockSpec((bm, k), lambda i: (i, 0)),
+            pl.BlockSpec((bm, k), lambda i: (i, 0)),
+            pl.BlockSpec((bm, _SCALE_LANES), lambda i: (i, 0)),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=vmem_limit,
+        ),
+        name="fused_rmsnorm_bf16_fp8",
+    )(x, gamma)
+    return normed, x_q, x_s_padded[:, :1]
+
+
+def fused_rmsnorm_bf16_and_fp8_quant(
+    x: jax.Array,
+    gamma: jax.Array,
+    eps: float = 1e-6,
+    w8a16_max_rows: int = 0,
+    vmem_capacity_bytes: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Fuse RMSNorm -> ``(normed_bf16, x_q_u8, x_s)`` in one pass.
+
+    Used on layer 0 when a BF16 consumer (e.g. ``indexer.wk_weights_proj``) and
+    an FP8 consumer (``fused_qkv_a_proj``) share the same RMSNorm input.
+    """
+    m, k = _validate_x_and_gamma(x, gamma)
+    vmem = _resolve_vmem_capacity_bytes(vmem_capacity_bytes)
+    if 0 < m <= w8a16_max_rows:
+        normed = _rmsnorm(x, gamma, eps, 0.0)
+        dummy_q = jnp.zeros((m, k), dtype=jnp.uint8)
+        dummy_s = jnp.ones((m, 1), dtype=jnp.float32)
+        return normed, dummy_q, dummy_s
+    bm = _select_fused_block_m(m, k, vmem, extra_bytes_per_elem=6)
+    if bm is not None:
+        normed, x_q, x_s = _fused_rmsnorm_bf16_and_fp8_quant_pallas(
+            x,
+            gamma,
+            jnp.float8_e4m3fn,
+            eps,
+            0.0,
+            bm=bm,
+            vmem_capacity_bytes=vmem,
+        )
+    else:
+        normed = _rmsnorm(x, gamma, eps, 0.0)
+        x_q, x_s = quantize_block(normed, axis=-1, target_dtype=jnp.float8_e4m3fn)
+        x_s = x_s.astype(jnp.float32)
+    return normed, jax.lax.bitcast_convert_type(x_q, jnp.uint8), x_s
+
+
+def prequantized_or_w8a16_fp8_matmul(
+    x_bf16: jax.Array,
+    x_q_u8: jax.Array,
+    x_s: jax.Array,
+    w_q: jax.Array,
+    w_s: jax.Array,
+    w8a16_max_rows: int = 0,
+) -> jax.Array:
+    """W8A16 matmul when ``0 < m <= w8a16_max_rows``, else pre-quantized W8A8."""
+    if 0 < x_bf16.shape[0] <= w8a16_max_rows:
+        return xla_quantized_matmul(x_bf16, w_q, w_s, quantize_activation=False)
+    x_q = jax.lax.bitcast_convert_type(x_q_u8, w_q.dtype)
+    return xla_prequantized_matmul(x_q, x_s, w_q, w_s, out_dtype=x_bf16.dtype)
+
+
 def fused_add_rmsnorm_bf16_and_fp8_quant(
     x: jax.Array,
     residual: jax.Array,
