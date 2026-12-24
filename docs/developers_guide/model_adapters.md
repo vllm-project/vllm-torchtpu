@@ -42,7 +42,7 @@ no registration or a `None` result, so the call sites do not branch.
 | Hook | When the runner calls it | What the adapter does |
 | --- | --- | --- |
 | `bind_model(model)` | Once, after the target model loads. | Binds the model (for example, builds its cache object). |
-| `get_kv_cache_spec()` | From `KVCacheManager.get_kv_cache_spec`. | Returns the KV cache spec of each layer that needs a cache. |
+| `get_kv_cache_spec()` | From `KVCacheManager.get_kv_cache_spec`. | Returns `dict[str, KVCacheSpec]` mapping each layer name that needs a cache to its vLLM KV cache spec. On vLLM v0.34, the manager forwards this dict directly to vLLM's KV cache planner. |
 | `initialize_kv_cache(config)` | From `KVCacheManager.initialize_kv_cache`, in place of the ordinary allocation. | Allocates the cache and sets `runner.kv_cache_config` (to `config`), `runner.attn_groups`, `runner.kv_caches`, the input batch block tables and any mamba slot state. The manager sets `runner.empty_slot_mappings` before the call and checks the first three right after it. Returns the live named buffers; it may return `None` only when no KV connector is configured. The manager stashes the returned buffers for `register_kv_connector_caches()` (called after warmup compilation by default, or right after `initialize_kv_cache` returns when `additional_config["tpu_defer_kv_connector_init"]` is `False` or under `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH`) and precompiles the placeholder-token substitution (`_precompile_substitute_placeholder_token`) unless `enforce_eager` is set. |
 | `begin_step()` | Once per `execute_model` step, after request reordering. | Returns the token store that every snapshot of the step carries. |
 | `prepare_inputs(snapshot)` | Once per forward chunk, with a `ModelInputSnapshot`. | Returns the model kwargs of the chunk; the runner passes them to the model through `_forward_model_with_kwargs`, not `forward_model`, so a runner that overrides `forward_model` is rejected at load. |
@@ -72,6 +72,27 @@ path unchanged. A model overrides only the hooks it needs, in its
 | `precompile(runner)` | `capture_model`, after the stock spec-decode precompiles (after the stock passes without an async drafter), inside `_precompile_timed` (no_grad). | No-op. | Not called with `enforce_eager`. Runs after the KV cache is sized: programs warmed here keep HBM that the KV budget does not subtract, so measure HBM after `capture_model` when a model adds programs here. |
 | `warmup_failure_is_fatal(runner, exc, *, will_retry=False)` | The spec-decode real warmup (`_warmup_spec_decode`), when a synthetic step raises: one request (`_warmup_one_spec_request`) or a batched decode/mixed step (`_warmup_spec_batch`). | `False`: the failure is logged and that warmup is skipped. | `True` re-raises after the synthetic requests are torn down. `will_retry` is `True` on a one-request warmup's first attempt, which is retried once. Never called when the spec warmup does not run (`SPEC_WARMUP=0`, `enforce_eager`, no async drafter, a non-empty batch) or for a request size the KV cache has too few blocks for. |
 | `skip_verify_precompile(runner)` | `capture_model` with an async drafter, before the stock rejection-sampler verify warm-up. | `False`: the stock verify warm-up runs. | A predicate only: `True` skips the stock verify warm-up, and the model warms the verify programs its steps run in `precompile`. The top-tokens verify warm-up runs whenever `_greedy_head_owner` is set, whatever the hook returns. |
+
+## Model-owned KV caches (`TpuOwnedKVCache`)
+
+A layer outside vLLM's built-in attention classes can declare its own KV cache
+by subclassing `TpuOwnedKVCache`
+(`src/vllm_torchtpu/layers/adapter/owned_kv_cache.py`, a subclass of
+`AttentionLayerBase`):
+
+- Implement `get_kv_cache_spec(vllm_config) -> KVCacheSpec | None` to declare
+  the layer's KV cache spec on vLLM v0.34.
+- Leave `kv_cache_shape(num_blocks)` at its default (`None`) to let
+  `normalize_kv_cache_specs_for_tpu` normalize the spec and let the attention
+  backend derive the allocated tensor shape. An integer `MLAAttentionSpec`
+  cannot use this default and must override `kv_cache_shape()`, since
+  `get_kv_cache_spec` raises `ValueError` when it is left at `None`.
+- Override `kv_cache_shape(num_blocks) -> tuple[int, ...]` to bypass
+  normalization and allocate an exact tensor shape. The spec must then be an
+  `MLAAttentionSpec`, the unified KV block pool must be off, the leading axis
+  must be `num_blocks`, the spec's page size must match `kv_cache_shape(1)`,
+  and all layers sharing a KV cache group must return the same shape.
+  `TpuOwnedKVCache` is not supported in models with Mamba layers.
 
 ## Supported configurations and limits
 

@@ -48,6 +48,8 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
 from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import TPUMultiConnector
 from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
 
+from .test_tpu_connector import _make_raiden_scheduler
+
 
 class _FakeRaidenChild:
     """Stands in for TPURaidenConnector: accepts a runner."""
@@ -494,3 +496,114 @@ class TestRaidenTelemetryDrainOwnership:
             )
             == 2048.0
         )
+
+
+class TestGetFinishedCount:
+    @staticmethod
+    def _multi(child_counts: list[int | None], world_size: int) -> TPUMultiConnector:
+        multi = object.__new__(TPUMultiConnector)
+        multi._vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(world_size=world_size)
+        )
+        multi._connectors = [
+            SimpleNamespace(get_finished_count=lambda count=c: count)
+            for c in child_counts
+        ]
+        return multi
+
+    @pytest.mark.parametrize(
+        ("child_counts", "world_size", "expected"),
+        [
+            ([], 8, None),
+            ([None, None], 8, None),
+            ([None, 0], 8, None),
+            ([None, 8], 8, None),
+            ([0, 8], 8, None),
+            ([2, 2], 8, 2),
+            ([None, 1], 1, None),
+            ([None, 4], 4, None),
+        ],
+    )
+    def test_agrees_after_world_normalization(
+        self, child_counts: list[int | None], world_size: int, expected: int | None
+    ) -> None:
+        assert self._multi(child_counts, world_size).get_finished_count() == expected
+
+    @pytest.mark.parametrize(
+        ("child_counts", "world_size", "expected_details"),
+        [
+            ([None, 2], 8, "SimpleNamespace=8, SimpleNamespace=2"),
+            ([0, 2], 8, "SimpleNamespace=8, SimpleNamespace=2"),
+            ([2, 4], 8, "SimpleNamespace=2, SimpleNamespace=4"),
+            ([None, 2], 4, "SimpleNamespace=4, SimpleNamespace=2"),
+        ],
+    )
+    def test_disagreement_raises(
+        self,
+        child_counts: list[int | None],
+        world_size: int,
+        expected_details: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=expected_details):
+            self._multi(child_counts, world_size).get_finished_count()
+
+    @pytest.mark.parametrize(
+        ("is_producer", "tp_size", "pp_size", "pcp_size", "dp_size", "world_size"),
+        [
+            # PP4/TP1 prefill
+            (True, 1, 4, 1, 1, 4),
+            # PCP4/TP1 prefill
+            (True, 1, 1, 4, 1, 4),
+            # TP4 prefill
+            (True, 4, 1, 1, 1, 4),
+            # TP2 decode
+            (False, 2, 1, 1, 1, 2),
+            # TP8 DP4 1p1d prefill & decode (world_size is per-engine TP*PP*PCP)
+            (True, 8, 1, 1, 4, 8),
+            (False, 8, 1, 1, 4, 8),
+        ],
+    )
+    def test_shipped_raiden_and_offload_layouts_agree(
+        self,
+        is_producer: bool,
+        tp_size: int,
+        pp_size: int,
+        pcp_size: int,
+        dp_size: int,
+        world_size: int,
+    ) -> None:
+        raiden = _bare_raiden_connector(None)
+        raiden.connector_scheduler = _make_raiden_scheduler(
+            is_producer=is_producer,
+            tp_size=tp_size,
+            pp_size=pp_size,
+            pcp_size=pcp_size,
+            dp_size=dp_size,
+        )
+        offload = _bare_offload_connector()
+        multi = object.__new__(TPUMultiConnector)
+        multi._vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(world_size=world_size)
+        )
+        multi._connectors = [raiden, offload]  # type: ignore[assignment]
+
+        assert multi.get_finished_count() is None
+
+    def test_real_children_disagreement_names_each_child(self) -> None:
+        # Verify ValueError names both real child classes when their counts disagree.
+        raiden = _bare_raiden_connector(None)
+        raiden.connector_scheduler = _make_raiden_scheduler(
+            is_producer=True, tp_size=2, pp_size=1, pcp_size=1
+        )
+        offload = _bare_offload_connector()
+        multi = object.__new__(TPUMultiConnector)
+        multi._vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(world_size=4)
+        )
+        multi._connectors = [raiden, offload]  # type: ignore[assignment]
+
+        with pytest.raises(
+            ValueError,
+            match=r"TPURaidenConnector=2, TPURaidenOffloadingConnector=4",
+        ):
+            multi.get_finished_count()

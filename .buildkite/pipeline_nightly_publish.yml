@@ -50,6 +50,22 @@ steps:
     commands:
       - bash .buildkite/scripts/publish_nightly_experimental_gar.sh
 
+  # The vLLM canary, at the promoted commit, so a failure points at upstream
+  # vLLM HEAD rather than at untested vllm-torchtpu code. It builds its own
+  # image with vLLM HEAD, so it takes no BASE_IMAGE_OVERRIDE. LKG promotion
+  # stays off: update_lkg_version.sh would push the new vLLM pin on top of
+  # origin/main, which may hold merges that this canary did not test.
+  - trigger: vllm-torchtpu-canary-vllm
+    label: ":hatching_chick: vLLM HEAD canary at the qualified commit"
+    key: canary_vllm
+    async: true
+    build:
+      commit: "${NIGHTLY_COMMIT}"
+      branch: "${BUILDKITE_BRANCH}"
+      message: "vLLM HEAD canary at qualified ${NIGHTLY_COMMIT}"
+      env:
+        LKG_PROMOTE_ENABLED: "false"
+
   # The wheel canaries, at the promoted commit and over its tested dev image,
   # so their pipeline files and the image agree (setup_docker_env.sh refuses a
   # base image of another commit). Async: the nightly doesn't wait on them.

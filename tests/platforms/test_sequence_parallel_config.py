@@ -43,17 +43,23 @@ def configure_sp_moe():
 
 
 @pytest.mark.parametrize(
-    "tp,original,expected",
+    ("tp", "dp", "original", "expected"),
     [
-        (8, [8, 16, 24, 32, 48, 64, 128, 256], [16, 32, 64, 128, 256]),
-        (4, [4, 8, 16, 24, 32, 64], [8, 16, 32, 64]),
-        (2, [2, 4, 8, 16, 32], [4, 8, 16, 32]),
+        (8, 1, [8, 16, 24, 32, 48, 64, 128, 256], [16, 32, 64, 128, 256]),
+        (4, 1, [4, 8, 16, 24, 32, 64], [8, 16, 32, 64]),
+        (2, 1, [2, 4, 8, 16, 32], [4, 8, 16, 32]),
+        # _configure_sequence_parallel_moe does not read data_parallel_size;
+        # `dp` only labels the DP > 1 topologies retaining TP compile-size filtering.
+        (4, 2, [4, 8, 16, 24, 32, 8192], [8, 16, 32, 8192]),
+        (8, 2, [8, 16, 32, 48, 64, 8192], [16, 32, 64, 8192]),
+        (4, 4, [4, 8, 16, 32, 8192], [8, 16, 32, 8192]),
     ],
 )
-def test_sequence_parallel_compile_sizes(configure_sp_moe, tp, original, expected):
+def test_sequence_parallel_compile_sizes(configure_sp_moe, tp, dp, original, expected):
     parallel_config = SimpleNamespace(
         use_sequence_parallel_moe=True,
         tensor_parallel_size=tp,
+        data_parallel_size=dp,
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
     )

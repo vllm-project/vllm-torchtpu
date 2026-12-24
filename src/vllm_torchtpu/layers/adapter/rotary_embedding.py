@@ -303,9 +303,9 @@ TIER1_STATIC_ROPE_CLASSES: frozenset[type[RotaryEmbedding]] = cast(
     frozenset(c for c, e in _REGISTRY.items() if e.tier1 == "static"),
 )
 
-# `vllm_omni/patch.py` (vllm-omni==0.32.0rc1) replaces `MRotaryEmbedding` with
-# `OmniMRotaryEmbedding`, a subclass of upstream `MRotaryEmbedding`. Register
-# both the original class and any patched alias so Tier-1 covers either entry.
+# Plugins may replace `MRotaryEmbedding` with a subclass alias in the same
+# process. Register both the original class and any patched alias so Tier-1
+# covers either entry.
 TIER1_MROPE_CLASSES: tuple[type[MRotaryEmbedding], ...] = cast(
     tuple[type[MRotaryEmbedding], ...],
     tuple(c for c, e in _REGISTRY.items() if e.tier1 == "mrope"),

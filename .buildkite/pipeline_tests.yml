@@ -51,9 +51,9 @@ x-tests-plugin-defaults: &tests_plugin_defaults
   test-file-pattern: "tests/**/{test_*,*_test}.py"
   install-client: false
   oidc-lifetime: 7200
-  # bktec splits a step's files across its shards by recorded duration, which
-  # differs by generation. With the prefix it plans and uploads under
-  # v6e/tests/... or v7x/tests/..., and strips it before running pytest.
+  # Each step sets its own location-prefix under ${TPU_GENERATION:-v7x}/<lane>/
+  # so recorded P90 durations stay isolated across TPU generations and suites
+  # (general vs multichip, PR vs nightly).
   location-prefix: "${TPU_GENERATION:-v7x}/"
 
 # The generation's shapes, from bootstrap.py; the defaults are v7x's, for an
@@ -62,12 +62,18 @@ x-tests-plugin-defaults: &tests_plugin_defaults
 x-shape-single: &shape_single "${KUBE_SHAPE_SINGLE:-tpu7x-standard-1t/1x1x1}"
 x-shape-multi: &shape_multi "${KUBE_SHAPE_MULTI:-tpu7x-standard-4t/2x2x1}"
 
+# The `if` of the experimental model-folder PR steps; bootstrap.py sets the
+# variable. .buildkite/README.md ("Lanes, labels, and scheduling") has the rules.
+x-pr-experimental-models: &pr_experimental_models 'build.env("NIGHTLY") != "1" && "${CI_EXPERIMENTAL_MODEL_TESTS:-1}" == "1"'
+
 steps:
   - group: "Unit Tests on TPU"
     steps:
       # test_speculative_decoding.py gets steps of its own so it runs on its
       # own chips rather than serializing behind everything else; the general
-      # steps exclude the file so it is not run twice.
+      # steps exclude the file so it is not run twice. They also exclude the
+      # experimental model-folder tests, which run in the soft_fail steps
+      # further down.
       #
       # Split by file, not by example, so a file that shares one engine
       # across its tests starts it in one shard only.
@@ -75,28 +81,37 @@ steps:
         key: "unit_tests_general_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
-        parallelism: 3
+        parallelism: 8
         env:
           SHAPE: *shape_single
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
+              location-prefix: "${TPU_GENERATION:-v7x}/general-pr/"
+              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
               test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - Multichip (PR)"
         key: "unit_tests_multichip_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
-        parallelism: 3
+        parallelism: 6
         env:
           SHAPE: *shape_multi
+          # bktec splits over a plain `pytest --collect-only`; PYTEST_ADDOPTS
+          # ensures only PR multichip examples are planned across shards.
+          PYTEST_ADDOPTS: "-m 'not nightly and multichip'"
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
+              location-prefix: "${TPU_GENERATION:-v7x}/multichip-pr/"
+              # Split slow multichip kernel files (e.g. test_fused_ep_moe_v2.py,
+              # hierrs_tc_test.py) across shards by example so one file does not
+              # pin the whole step.
+              split-by-example: true
+              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
               test-cmd: "pytest -sv --timeout=600 -m 'not nightly and multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       # Representative correctness cases run on PRs; the full parameter matrix
@@ -106,7 +121,7 @@ steps:
         key: "unit_tests_spec_decode_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
-        parallelism: 3
+        parallelism: 4
         env:
           SHAPE: *shape_single
           # bktec splits over a plain `pytest --collect-only`, which does not
@@ -118,6 +133,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/spec-decode-pr/"
               split-by-example: true
               test-file-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=1800 -m 'not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
@@ -126,14 +142,52 @@ steps:
         key: "unit_tests_spec_decode_multichip_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
+        parallelism: 2
+        env:
+          SHAPE: *shape_multi
+          PYTEST_ADDOPTS: "-m 'not nightly and multichip'"
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/spec-decode-multichip-pr/"
+              split-by-example: true
+              test-file-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
+              test-cmd: "pytest -sv --timeout=3600 -m 'not nightly and multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      # Experimental-tier tests, on chips of their own and soft_fail so a
+      # failure there cannot fail the build; see .buildkite/README.md.
+      # One shard: the ~170 single-chip cases take about 40 minutes of pytest
+      # in total, so splitting them only adds chip requests.
+      - label: "Unit Tests - Experimental Models (PR)"
+        key: "unit_tests_experimental_models_pr"
+        <<: *tpu_step
+        if: *pr_experimental_models
+        soft_fail: true
+        env:
+          SHAPE: *shape_single
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/experimental-pr/"
+              test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
+              test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      - label: "Unit Tests - Experimental Multichip (PR)"
+        key: "unit_tests_experimental_models_multichip_pr"
+        <<: *tpu_step
+        if: *pr_experimental_models
+        soft_fail: true
         env:
           SHAPE: *shape_multi
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              test-file-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
-              test-cmd: "pytest -sv --timeout=3600 -m 'not nightly and multichip' --junit-xml={{resultPath}} {{testExamples}}"
+              location-prefix: "${TPU_GENERATION:-v7x}/experimental-multichip-pr/"
+              test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
+              test-cmd: "pytest -sv --timeout=600 -m 'not nightly and multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - Speculative Decoding (Nightly)"
         key: "unit_tests_spec_decode_nightly"
@@ -147,6 +201,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/spec-decode-nightly/"
               split-by-example: true
               test-file-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=600 -m 'not multichip' --junit-xml={{resultPath}} {{testExamples}}"
@@ -158,13 +213,16 @@ steps:
         key: "unit_tests_spec_decode_multichip_nightly"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") == "1"'
+        parallelism: 3
         env:
           SHAPE: *shape_multi
+          PYTEST_ADDOPTS: "-m 'multichip'"
           # The DSv4 DSpark tests compile DeepSeek-V4 on eight ranks, and the
           # saved artifacts reach ~70 GB within minutes. On the pod's ephemeral
           # storage that gets the pod evicted, and the Job reruns the whole file
-          # until the launcher's deadline. The caches go to the compilation
-          # bucket, as in the DSv4 manifests, and the inductor scratch to shm.
+          # until the launcher's deadline. Keep the shared /cache/jax paths (not
+          # per-shard) so dynamically allocated bktec shards reuse warm caches
+          # across runs, and put inductor scratch in shm.
           VLLM_CACHE_ROOT: "/cache/jax/vllm"
           VLLM_XLA_CACHE_PATH: "/cache/jax/xla"
           TMPDIR: "/dev/shm"
@@ -173,6 +231,8 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/spec-decode-multichip-nightly/"
+              split-by-example: true
               test-file-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=3600 -m 'multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
@@ -180,25 +240,67 @@ steps:
         key: "unit_tests_general_nightly"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") == "1"'
-        parallelism: 3
+        parallelism: 8
         env:
           SHAPE: *shape_single
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
+              location-prefix: "${TPU_GENERATION:-v7x}/general-nightly/"
+              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
               test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - Multichip (Nightly)"
         key: "unit_tests_multichip_nightly"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") == "1"'
+        parallelism: 6
+        env:
+          SHAPE: *shape_multi
+          # bktec splits over a plain `pytest --collect-only`; PYTEST_ADDOPTS
+          # ensures only multichip examples are planned across shards.
+          PYTEST_ADDOPTS: "-m 'multichip'"
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/multichip-nightly/"
+              # Split slow multichip kernel files across shards by example so
+              # one file does not pin the whole step (as in Multichip (PR)).
+              split-by-example: true
+              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
+              test-cmd: "pytest -sv --timeout=600 -m 'multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      # soft_fail, and left out of nightly_report.sh's verified-pair check.
+      # One shard, as in the (PR) step: the nightly-only experimental cases
+      # are CPU interpret cases, so this step runs the same single-chip set.
+      - label: "Unit Tests - Experimental Models (Nightly)"
+        key: "unit_tests_experimental_models_nightly"
+        <<: *tpu_step
+        if: 'build.env("NIGHTLY") == "1"'
+        soft_fail: true
+        env:
+          SHAPE: *shape_single
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/experimental-nightly/"
+              test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
+              test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      - label: "Unit Tests - Experimental Multichip (Nightly)"
+        key: "unit_tests_experimental_models_multichip_nightly"
+        <<: *tpu_step
+        if: 'build.env("NIGHTLY") == "1"'
+        soft_fail: true
         env:
           SHAPE: *shape_multi
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
+              location-prefix: "${TPU_GENERATION:-v7x}/experimental-multichip-nightly/"
+              test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
               test-cmd: "pytest -sv --timeout=600 -m 'multichip' --junit-xml={{resultPath}} {{testExamples}}"

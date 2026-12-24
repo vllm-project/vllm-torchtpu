@@ -18,19 +18,6 @@ from types import SimpleNamespace
 
 import pytest
 
-# TODO: drop this guard once #2608, #4212 are on main. Until then the shared
-# code this module needs is missing there and the module is skipped.
-try:
-    from vllm_torchtpu.compilation.graph_fingerprint import (
-        mark_rank_dependent,  # noqa: F401
-    )
-    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #2608, #4212 (not on main yet)",
-        allow_module_level=True,
-    )
-
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
     qwen38_driver as drv,
 )
@@ -55,7 +42,6 @@ def _run(monkeypatch, *, steps, calls_per_step, program=_DEFAULT_PROGRAM, warm_a
 
 def test_disabled_whole_step_at_self_check_is_fatal(monkeypatch):
     """VLLM_TPU_MK_ALLOW_FALLBACK unset: a disabled whole-step program raises."""
-    import pytest
 
     from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 

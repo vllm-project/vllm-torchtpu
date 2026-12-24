@@ -26,6 +26,7 @@ from unittest.mock import MagicMock, call, create_autospec, patch
 import pytest
 import torch
 from functorch.compile import make_boxed_func
+from jax.experimental.pallas import tpu as pltpu
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.utils import counters as dynamo_counters
 from vllm.config import ParallelConfig
@@ -33,7 +34,7 @@ from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
-from vllm_torchtpu import patch_registry, utils
+from vllm_torchtpu import patch_registry, tpu_info, utils
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
@@ -136,6 +137,14 @@ def test_reconcile_tpu_visible_device_paths_clears_when_override_set(
     assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
 
 
+def _unset_init_device_env(monkeypatch):
+    """Unset what init_device reads and writes in os.environ, and have
+    monkeypatch restore each variable after the test."""
+    for key in _INIT_DEVICE_ENV_KEYS + ("VLLM_TPU_DEVICE_ORDER",):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+        monkeypatch.delenv(key)
+
+
 @contextmanager
 def _init_device_patches():
     """Lets TPUWorker.init_device run on the CPU; yields the mocked
@@ -171,6 +180,24 @@ def _init_device_patches():
         yield init_distributed_environment
 
 
+def _init_device(pc, *, rank=0, local_rank=0):
+    """Run TPUWorker.init_device for `pc` with the distributed setup and the
+    model runner stubbed out."""
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.vllm_config = MagicMock()
+    worker.parallel_config = pc
+    worker.rank = rank
+    worker.local_rank = local_rank
+    worker.distributed_init_method = "tcp://127.0.0.1:29500"
+    worker.devices = [torch.device("cpu")]
+    worker.is_driver_worker = True
+    # Newer vLLM-TorchTPU builds the runner via `model_runner_cls`; stub both.
+    worker.model_runner_cls = MagicMock()
+
+    with _init_device_patches():
+        worker.init_device()
+
+
 @pytest.mark.parametrize(
     "case,device_paths,expect_cleared",
     [
@@ -187,12 +214,7 @@ def test_init_device_reconciles_tpu_visible_device_paths_per_branch(
     monkeypatch, case, device_paths, expect_cleared
 ):
     """Verify init_device passes binding.slice_local_world_size to reconciliation."""
-    for key in _INIT_DEVICE_ENV_KEYS + (
-        "VLLM_TPU_DEVICE_ORDER",
-        "DEBUG_TPU_LOCAL_RANK_OFFSET",
-    ):
-        monkeypatch.setenv(key, os.environ.get(key, ""))
-        monkeypatch.delenv(key)
+    _unset_init_device_env(monkeypatch)
 
     monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", device_paths)
 
@@ -244,19 +266,7 @@ def test_init_device_reconciles_tpu_visible_device_paths_per_branch(
     else:
         raise AssertionError(f"Unhandled case {case}")
 
-    worker = TPUWorker.__new__(TPUWorker)
-    worker.vllm_config = MagicMock()
-    worker.parallel_config = pc
-    worker.rank = 0
-    worker.local_rank = 0
-    worker.distributed_init_method = "tcp://127.0.0.1:29500"
-    worker.devices = [torch.device("cpu")]
-    worker.is_driver_worker = True
-    # Newer vLLM-TorchTPU builds the runner via `model_runner_cls`; stub both.
-    worker.model_runner_cls = MagicMock()
-
-    with _init_device_patches():
-        worker.init_device()
+    _init_device(pc)
 
     if expect_cleared:
         assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
@@ -323,6 +333,170 @@ def test_init_device_brings_a_worker_of_a_later_slice_up_in_its_slices_world(
     init_distributed_environment.assert_not_called()
     # vLLM's groups span the slice's stages, not the whole pipeline's.
     assert ensure_initialized.call_args.kwargs["pipeline_model_parallel_size"] == 2
+
+
+@pytest.mark.parametrize(("local_rank", "chip"), [(0, 7), (1, 5), (2, 6), (3, 4)])
+def test_init_device_pins_a_dense_dp_replica_to_its_pci_ordered_chip(
+    monkeypatch, local_rank, chip
+):
+    """DP2 x TP4 without EP on the 8-chip v6e host: the second replica's ranks
+    take the second tray's chips in PCI address order, not chips 4..7."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 0, 7, 5, 6, 4)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    pc = ParallelConfig(
+        tensor_parallel_size=4,
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        enable_expert_parallel=False,
+        numa_bind=False,
+    )
+    pc.data_parallel_index = 1
+    monkeypatch.setenv("TORCH_TPU_DP_MASTER_PORT", "29600")
+    monkeypatch.setenv(
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        ",".join(f"localhost:{8070 + i}" for i in range(8)),
+    )
+
+    _init_device(pc, rank=local_rank, local_rank=local_rank)
+
+    assert os.environ["TPU_VISIBLE_CHIPS"] == str(chip)
+    assert os.environ["TPU_VISIBLE_DEVICES"] == str(chip)
+
+
+# A chip order seen on a ct6e-standard-8t (2x4) pod, with libtpu's chip 0 on
+# the second tray. TP4 at TPU_LOCAL_RANK_OFFSET=4 takes chips 4, 5, 0 and 7
+# there.
+_V6E_8T_CHIP_0_ON_TRAY_1_ORDER = (2, 1, 3, 6, 4, 5, 0, 7)
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "local_rank", "offset", "chip"),
+    [
+        (1, 0, None, 2),
+        (1, 0, 2, 3),
+        (1, 0, 6, 0),
+        # A worker past rank 0: positions 5 and 6 are chips 5 and 0.
+        (2, 1, 5, 0),
+    ],
+)
+def test_init_device_pins_an_engine_to_its_pci_ordered_chip(
+    monkeypatch, tp_size, local_rank, offset, chip
+):
+    """An engine on part of the 8-chip v6e host, at position 0 or at the one
+    DEBUG_TPU_LOCAL_RANK_OFFSET gives it: each worker takes the chip at its
+    position of the PCI address order, a one-chip engine as one of several
+    chips, so two servers at different positions share no chip."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_CHIP_0_ON_TRAY_1_ORDER
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    if offset is not None:
+        monkeypatch.setenv("DEBUG_TPU_LOCAL_RANK_OFFSET", str(offset))
+
+    _init_device(
+        ParallelConfig(tensor_parallel_size=tp_size, numa_bind=False),
+        rank=local_rank,
+        local_rank=local_rank,
+    )
+
+    assert os.environ["LOCAL_RANK"] == str(local_rank + (offset or 0))
+    assert os.environ["TPU_VISIBLE_CHIPS"] == str(chip)
+    assert os.environ["TPU_VISIBLE_DEVICES"] == str(chip)
+
+
+def test_init_device_leaves_the_chip_to_a_set_device_order(monkeypatch):
+    """VLLM_TPU_DEVICE_ORDER is used as given: init_device names no chip."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_CHIP_0_ON_TRAY_1_ORDER
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    monkeypatch.setenv("VLLM_TPU_DEVICE_ORDER", "0,1,2,3,4,5,6,7")
+    monkeypatch.setenv("DEBUG_TPU_LOCAL_RANK_OFFSET", "2")
+
+    _init_device(ParallelConfig(tensor_parallel_size=1, numa_bind=False))
+
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert "TPU_VISIBLE_DEVICES" not in os.environ
+
+
+@pytest.mark.parametrize("name", ["TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES"])
+@pytest.mark.parametrize("offset", [None, 2])
+def test_init_device_keeps_the_chip_a_one_rank_engine_was_started_with(
+    monkeypatch, name, offset
+):
+    """A TP1 server started with its chip named, as a user does to put several
+    one-chip servers on a host: init_device leaves that chip as it is, at any
+    DEBUG_TPU_LOCAL_RANK_OFFSET, rather than move the server to the chip at
+    its position of the PCI address order, where two such servers would
+    meet."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_CHIP_0_ON_TRAY_1_ORDER
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    monkeypatch.setenv(name, "5")
+    if offset is not None:
+        monkeypatch.setenv("DEBUG_TPU_LOCAL_RANK_OFFSET", str(offset))
+
+    _init_device(ParallelConfig(tensor_parallel_size=1, numa_bind=False))
+
+    chip_env = {
+        chip_name: os.environ.get(chip_name)
+        for chip_name in ("TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES")
+    }
+    assert chip_env == {
+        "TPU_VISIBLE_CHIPS": None,
+        "TPU_VISIBLE_DEVICES": None,
+        name: "5",
+    }
+
+
+def test_init_device_keeps_the_chip_the_spawn_named_for_an_ep_dp_worker(monkeypatch):
+    """Expert-parallel DP: the spawn wrapper names the worker's chip before
+    torch_tpu is imported, and init_device leaves it as it is."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "5")
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "5")
+    pc = ParallelConfig(
+        tensor_parallel_size=2,
+        data_parallel_size=4,
+        data_parallel_size_local=4,
+        enable_expert_parallel=True,
+        numa_bind=False,
+    )
+    pc.data_parallel_index = 1
+    monkeypatch.setenv("TORCH_TPU_DP_MASTER_PORT", "29600")
+
+    _init_device(pc)
+
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "5"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "5"
+
+
+def test_init_device_preserves_ray_subhost_tpu_visible_chips(monkeypatch):
+    """A sub-host Ray worker (dp_size=1, TP=2 on an 8-chip node) keeps the
+    executor-assigned TPU_VISIBLE_CHIPS even though LOCAL_RANK starts at 0."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_CHIP_0_ON_TRAY_1_ORDER
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "5")
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "5")
+    pc = ParallelConfig(tensor_parallel_size=2, numa_bind=False)
+
+    _init_device(pc, rank=1, local_rank=1)
+
+    assert os.environ["LOCAL_RANK"] == "1"
+    assert os.environ["LOCAL_WORLD_SIZE"] == "8"
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "5"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "5"
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
@@ -1010,9 +1184,16 @@ def test_out_of_memory_error_shows_the_routed_experts_reserve(monkeypatch):
     assert "--max-num-batched-tokens or --max-num-seqs" in message
 
 
-def test_out_of_memory_error_shows_the_megakernel_reserve(monkeypatch):
-    """Only the megakernel reserve pushes the budget below zero, so the error
-    must show it and suggest turning the megakernel off."""
+@pytest.mark.parametrize(
+    ("reserve", "hint"),
+    [
+        ("megakernel", "turning the megakernel off"),
+        ("encoder_rows", "turning cudagraph_mm_encoder off"),
+    ],
+)
+def test_out_of_memory_error_shows_the_capture_reserves(monkeypatch, reserve, hint):
+    """Only the megakernel's or the encoder rows' reserve pushes the budget
+    below zero, so the error must show it and the setting that shrinks it."""
     worker = _ep_dp_worker(
         monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
     )
@@ -1028,16 +1209,16 @@ def test_out_of_memory_error_shows_the_megakernel_reserve(monkeypatch):
         lora_slot_write=0,
         pp_handoff=0,
         routed_experts=0,
-        megakernel=2 * utils.GBYTES,
+        **{reserve: 2 * utils.GBYTES},
     )
 
     with pytest.raises(ValueError) as error:
         worker.determine_available_memory()
 
     message = str(error.value)
-    assert "megakernel_hbm_reserve_gb=2.0GiB" in message
+    assert f"{reserve}_hbm_reserve_gb=2.0GiB" in message
     assert "by 1.0GiB" in message
-    assert "turning the megakernel off" in message
+    assert hint in message
     assert "--max-loras" not in message
 
 
@@ -1090,6 +1271,64 @@ def test_out_of_memory_error_shows_the_draft_step_reserve(monkeypatch):
     assert "num_speculative_tokens" in message
 
 
+def test_out_of_memory_error_shows_the_draft_probs_reserve(monkeypatch):
+    """Only probabilistic DSpark drafting's reserve pushes the budget below
+    zero, so the error must show it and the settings that shrink it."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
+    )
+    budget = utils.HbmBudget(
+        total_limit=32 * utils.GBYTES,
+        total_used=18 * utils.GBYTES,
+        cap=19 * utils.GBYTES,
+        available=utils.GBYTES,
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        draft_probs=2 * utils.GBYTES,
+    )
+
+    with pytest.raises(ValueError) as error:
+        worker.determine_available_memory()
+
+    message = str(error.value)
+    assert "draft_probs_hbm_reserve_gb=2.0GiB" in message
+    assert "by 1.0GiB" in message
+    assert 'draft_sample_method="greedy"' in message
+    assert "or lowering --max-num-seqs" in message
+
+
+def test_pcp_streaming_reserve_is_subtracted_logged_and_shown_on_oom(monkeypatch):
+    """The interleaved PCP streaming reserve reduces available HBM and is logged."""
+    from tests.utils.logging import captured_report
+
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+
+    def mk(gb, routed=0):
+        return utils.HbmReserves(0, 0, 0, routed, pcp_streaming=gb * utils.GBYTES)
+
+    worker.model_runner.post_profile_hbm_reserves.return_value = mk(1)
+    with captured_report() as logs:
+        assert worker.determine_available_memory() == 6 * utils.GBYTES
+    assert any("pcp_streaming_hbm_reserve_gb=1.0GiB" in msg for msg in logs)
+
+    worker.model_runner.post_profile_hbm_reserves.return_value = mk(8)
+    with pytest.raises(ValueError, match="pcp_streaming_hbm_reserve_gb=8.0GiB") as err:
+        worker.determine_available_memory()
+    assert "--max-num-batched-tokens" in str(err.value)
+
+    worker.model_runner.post_profile_hbm_reserves.return_value = mk(8, utils.GBYTES)
+    with pytest.raises(ValueError) as both_err:
+        worker.determine_available_memory()
+    assert str(both_err.value).count("--max-num-batched-tokens or --max-num-seqs") == 1
+
+
 def test_shutdown_stops_the_routed_experts_connector():
     """Shutdown closes the connector, whose writer thread would otherwise
     outlive the engine. A worker without capture, or one that failed before
@@ -1103,6 +1342,31 @@ def test_shutdown_stops_the_routed_experts_connector():
         worker.shutdown()
 
     capture.close.assert_called_once_with()
+
+
+def test_shutdown_writes_the_routing_counts_even_when_that_fails(monkeypatch):
+    """Shutdown rewrites the routing counts file with the routes since its
+    last rewrite, after closing routed-experts capture; the base shutdown
+    still runs when that write raises."""
+    from vllm.v1.worker.worker_base import WorkerBase
+
+    events = []
+
+    def write(final=False):
+        events.append(("write", final))
+        raise RuntimeError("device lost")
+
+    monkeypatch.setattr(tpu_worker.moe_routing_counts, "write", write)
+    runner = SimpleNamespace(close_routed_experts=lambda: events.append("close"))
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, runner)
+    with (
+        patch.object(WorkerBase, "shutdown", side_effect=lambda: events.append("base")),
+        pytest.raises(RuntimeError, match="device lost"),
+    ):
+        worker.shutdown()
+
+    assert events == ["close", ("write", True), "base"]
 
 
 def test_determine_available_memory_profiles_an_unpinned_kv_cache(monkeypatch):
@@ -1389,6 +1653,76 @@ def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
     ):
         TPUWorker.compile_or_warm_up_model(worker)
     assert events == (["capture", ("done", runner)] if with_megakernel else ["capture"])
+
+
+def test_warmup_starts_the_routing_counts_file_after_capture_model(monkeypatch):
+    """The routing counts file starts after warm-up, so it leaves out the
+    routes of the warm-up forwards."""
+    events = []
+    monkeypatch.setattr(
+        tpu_worker.moe_routing_counts,
+        "start_writing",
+        lambda: events.append("start counts"),
+    )
+    worker = _warmup_worker(capture_model=lambda: events.append("capture"))
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    assert events == ["capture", "start counts"]
+
+
+def test_pipeline_chunk_profile_is_left_out_of_the_routing_counts(monkeypatch):
+    """The engine core profiles pipeline chunks after warm-up, once the
+    routing counts file has started; the routes of the profile's forwards are
+    left out of it."""
+    events = []
+    monkeypatch.setattr(
+        tpu_worker.moe_routing_counts,
+        "leave_out_counted",
+        lambda: events.append("leave out"),
+    )
+    report = {"granularity": 256}
+
+    def profile():
+        events.append("profile")
+        return report
+
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, SimpleNamespace(profile_pipeline_chunks=profile))
+    assert worker.profile_pipeline_chunks() is report
+    assert events == ["profile", "leave out"]
+
+
+@pytest.mark.parametrize("read_fails", [False, True])
+def test_failed_pipeline_chunk_profile_is_left_out_of_the_routing_counts(
+    monkeypatch, read_fails
+):
+    """A pipeline chunk profile that raises after some forwards still leaves
+    their routes out of the routing counts file; the profile's error
+    propagates, also when reading the counts raises."""
+    events = []
+
+    def leave_out_counted():
+        events.append("leave out")
+        if read_fails:
+            raise RuntimeError("device lost")
+
+    monkeypatch.setattr(
+        tpu_worker.moe_routing_counts, "leave_out_counted", leave_out_counted
+    )
+
+    def profile():
+        events.append("profile")
+        raise ValueError("bucket does not fit")
+
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, SimpleNamespace(profile_pipeline_chunks=profile))
+    with pytest.raises(ValueError, match="bucket does not fit"):
+        worker.profile_pipeline_chunks()
+    assert events == ["profile", "leave out"]
 
 
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
@@ -2298,7 +2632,6 @@ class TestRaidenRLWeightSync:
         [
             ("parallel", "pipeline_parallel_size", 2, "PP"),
             ("parallel", "prefill_context_parallel_size", 2, "PCP"),
-            ("parallel", "decode_context_parallel_size", 2, "DCP"),
             ("vllm", "lora_config", SimpleNamespace(max_loras=1), "LoRA"),
             (
                 "vllm",
@@ -2354,6 +2687,86 @@ class TestRaidenRLWeightSync:
         worker.finish_weight_update()
         assert not worker.has_incomplete_weight_update()
 
+    def test_delta_layers_forwarded_and_metrics_separate_from_checksums(self):
+        _, worker = self._make_raiden_worker(tp_size=1)
+        fake_sync = MagicMock()
+        fake_sync.auto_h2d = False
+        fake_sync.delta_enabled = False
+        fake_sync.matches_binding.return_value = True
+        fake_sync.checksums.return_value = {"__grand_total__": 1.0}
+        fake_sync.metrics.return_value = {
+            "last_h2d_time_ms": 2.5,
+            "h2d_tail_ms": 2.5,
+        }
+        fake_sync.resolve_delta_layers.side_effect = ValueError("bad delta_layers")
+        delta = {"model.norm.weight": {"capacity": 8, "trainer_shards": [1]}}
+        with (
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
+                return_value=1,
+            ),
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank",
+                return_value=0,
+            ),
+            patch(
+                "vllm_torchtpu.weight_sync.raiden_worker_sync.RaidenWorkerSync",
+                return_value=fake_sync,
+            ) as mock_cls,
+        ):
+            # Delta OFF: delta_layers is omitted from RaidenWorkerSync.
+            worker.init_weight_transfer_engine({"job_name": "rollout"})
+            assert "delta_layers" not in mock_cls.call_args.kwargs
+            # Delta ON: delta_layers is forwarded to RaidenWorkerSync.
+            worker.weight_transfer_engine._sync = None
+            worker.init_weight_transfer_engine(
+                {"job_name": "rollout", "delta_layers": delta}
+            )
+            assert mock_cls.call_args.kwargs["delta_layers"] == delta
+            # Invalid re-init spec fails before tearing down the live binding.
+            bad = {"x": {"capacity": 1}}
+            with pytest.raises(ValueError, match="delta_layers"):
+                worker.init_weight_transfer_engine(
+                    {"job_name": "rollout", "delta_layers": bad}
+                )
+            fake_sync.resolve_delta_layers.assert_called_once_with(bad)
+            fake_sync.shutdown.assert_not_called()
+
+        # Checksums stay empty when verify_weights=False; metrics live on
+        # get_weight_transfer_metrics().
+        worker.start_weight_update()
+        worker.update_weights({"uuid": 1})
+        assert worker.get_weight_transfer_checksums() == {}
+        assert worker.get_weight_transfer_metrics()["h2d_tail_ms"] == 2.5
+        worker.update_weights({"uuid": 2, "verify_weights": True})
+        assert worker.get_weight_transfer_checksums() == {"__grand_total__": 1.0}
+        worker.finish_weight_update()
+
+    def test_get_weight_mesh_shapes_is_read_only(self):
+        from tests.weight_sync._fakes import Qwen2ForCausalLM
+        from vllm_torchtpu.weight_sync import raiden_worker_sync
+
+        cfg, worker = self._make_raiden_worker(tp_size=2, with_engine=False)
+        model = Qwen2ForCausalLM(tp_size=2)
+        worker.model_runner.get_model.return_value = model
+        with (
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
+                return_value=2,
+            ),
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank",
+                return_value=1,
+            ),
+            patch.object(raiden_worker_sync, "_get_ws_lib") as mock_ws_lib,
+        ):
+            shapes = worker.get_weight_mesh_shapes()
+        # Works without a configured engine and never touches tpu_sync.
+        mock_ws_lib.assert_not_called()
+        assert shapes["model.embed_tokens.weight"] == [2, 1]
+        assert shapes["model.layers.0.self_attn.qkv_proj.weight"] == [1, 2]
+        assert shapes["model.layers.0.input_layernorm.weight"] == [1]
+
 
 def _run_spawn_probes():
     patch_registry.apply("platform_activation")
@@ -2370,7 +2783,9 @@ def _run_spawn_probes():
             kwargs = {}
             if stage == "engine_core":
                 kwargs["vllm_config"] = SimpleNamespace(
-                    model_config=None, parallel_config=ParallelConfig(numa_bind=False)
+                    model_config=None,
+                    parallel_config=ParallelConfig(numa_bind=False),
+                    additional_config={},
                 )
             process = context.Process(target=target, args=(child,), kwargs=kwargs)
             process.start()

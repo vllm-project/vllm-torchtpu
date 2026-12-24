@@ -25,7 +25,6 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
     VllmUnquantizedFusedMoEMethod,
 )
-from vllm_torchtpu.runner import tpu_runner as runner_module
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
@@ -34,14 +33,14 @@ def _runner():
     runner = object.__new__(TPUModelRunner)
     runner._token_padding_state = None
     runner._bf16_moe_skip_policy = msp.Bf16MoeSkipPolicy(enabled=False)
-    runner._last_sequence_layout_plan = None
+    runner.pcp_manager = None
+    runner._last_non_pcp_local_num_tokens = None
+    runner._unfenced_h2d_sources = []
     return runner
 
 
 def _step(runner, valid: int, padded: int) -> None:
-    runner._last_sequence_layout_plan = SimpleNamespace(
-        kind=runner_module.SequenceLayoutKind.ALL, local_num_tokens=valid
-    )
+    runner._last_non_pcp_local_num_tokens = valid
     runner._token_padding_update(padded)
 
 
@@ -72,13 +71,76 @@ def test_every_step_updates_padding_state_including_full_buckets():
     """Single graph: every step, full buckets included, writes the padding
     mask before forward."""
     runner = _runner()
-    state = token_padding.TokenPaddingState.create(256, "cpu")
+    state = token_padding.TokenPaddingState.create(
+        256,
+        "cpu",
+        retain_host=lambda host: runner._unfenced_h2d_sources.append((host, None)),
+    )
     runner._token_padding_state = state
     for valid, padded in [(15, 16), (16, 16), (255, 256), (256, 256), (3, 32)]:
         _step(runner, valid, padded)
         expected_mask = [False] * 256
         expected_mask[valid:padded] = [True] * (padded - valid)
         assert state.local_padding_mask.tolist() == expected_mask
+        assert runner._unfenced_h2d_sources[-1][0].tolist() == expected_mask
+    assert len(runner._unfenced_h2d_sources) == 5
+
+
+def test_load_model_wires_token_padding_host_retention(monkeypatch):
+    """load_model wires retain_h2d_source into TokenPaddingState for all callers."""
+    from tests.runner.test_model_hooks import patch_load_model_deps
+
+    events: list[str] = []
+    patch_load_model_deps(
+        monkeypatch, torch.nn.Linear(1, 1), events, skip_padded_tokens=True
+    )
+    runner = _runner()
+    runner.model_config = SimpleNamespace(
+        architecture="ToyPaddingForCausalLM", quantization=None
+    )
+    runner.kv_cache_manager = SimpleNamespace()
+    runner.device_config = SimpleNamespace()
+    runner.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+        additional_config={},
+    )
+    runner.load_config = None
+    runner.mesh = None
+    runner.lora_config = None
+    runner.drafter = None
+    runner.device = torch.device("cpu")
+    runner.max_num_tokens = 8
+    runner.max_num_reqs = 4
+    runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
+    runner.is_pooling_model = True
+    runner._pp_is_last = True
+    runner.speculative_config = None
+    runner._resolve_bf16_moe_skip_policy = lambda: None
+    runner._prompt_logprobs_unsupported_reason = lambda: None
+    runner._resolve_static_pooler = lambda: None
+    runner._initialize_pallas_kernels = lambda: None
+    runner._install_model_all_reduce = lambda: None
+    runner._arm_hier_reduce_scatter = lambda: None
+    runner._update_num_xla_graphs = lambda case: None
+
+    try:
+        TPUModelRunner.load_model(runner)
+        assert runner._token_padding_state is not None
+        _step(runner, 3, 6)
+        token_padding.mark_padding(1, 4)
+        runner._token_padding_state.update(2, 5)
+    finally:
+        token_padding.set_padding_state(None)
+
+    assert len(runner._unfenced_h2d_sources) == 3
+    expected = [
+        [False, False, False, True, True, True, False, False],
+        [False, True, True, True, False, False, False, False],
+        [False, False, True, True, True, False, False, False],
+    ]
+    for (host, release), want in zip(runner._unfenced_h2d_sources, expected):
+        assert host.tolist() == want
+        assert callable(release)
 
 
 def test_resolve_bf16_policy_supported_enables_skipping(monkeypatch):

@@ -252,10 +252,25 @@ def test_tied_keys_dropped_keys_and_chaining_invariants() -> None:
     assert set(out) == {"embed", "norm", "lm_head"} and torch.equal(out["lm_head"], emb)
     inv = invert_manifest(m)
     assert inv["tied_keys"] == []
-    assert inv["dropped_keys"] == ["drop_dst"]
+    assert inv["dropped_keys"] == ["drop_dst", "lm_head"]
     rec = execute_manifest(inv, out)
     assert set(rec) == {"embed", "norm"}
     assert torch.equal(rec["embed"], emb) and torch.equal(rec["norm"], norm)
+
+    # Dropping a rule target key directly skips the rule, pops tmp, and inverts.
+    m_drop_tgt = _m(
+        [
+            {"source_keys": ["keep"], "target_keys": ["keep"], "ops": []},
+            {"source_keys": ["s"], "target_keys": ["__tmp__:mid"], "ops": []},
+            {"source_keys": ["__tmp__:mid"], "target_keys": ["drop_t"], "ops": []},
+        ],
+        dropped_keys=["drop_t"],
+    )
+    out_dt = execute_manifest(m_drop_tgt, {"keep": norm, "s": norm})
+    assert set(out_dt) == {"keep"}
+    inv_dt = invert_manifest(m_drop_tgt)
+    assert inv_dt["dropped_keys"] == ["drop_t"]
+    assert set(execute_manifest(inv_dt, out_dt)) == {"keep"}
 
     # Same-name source key reused across rules is not pruned or clobbered.
     x = torch.tensor([1.0, 2.0])
@@ -420,11 +435,168 @@ def test_validate_manifest_strict_edge_cases() -> None:
         ),
         _m([{"source_keys": ["__tmp__:x"], "target_keys": ["b"], "ops": []}]),
         _m([{"source_keys": ["a"], "target_keys": ["__tmp__:dangling"], "ops": []}]),
+        # Empty / bare __tmp__: keys and reserved namespace checks
+        _m([{"source_keys": [""], "target_keys": ["b"], "ops": []}]),
+        _m([{"source_keys": ["a"], "target_keys": [""], "ops": []}]),
+        _m([{"source_keys": ["__tmp__:"], "target_keys": ["b"], "ops": []}]),
+        _m([{"source_keys": ["a"], "target_keys": ["__tmp__:"], "ops": []}]),
+        _m([], tied_keys=[["__tmp__:a", "b"]]),
+        _m([], tied_keys=[["a", "__tmp__:b"]]),
+        _m([], tied_keys=[["", "b"]]),
+        _m([], dropped_keys=["__tmp__:x"]),
+        _m([], dropped_keys=[""]),
+        # Linear single-use __tmp__:* consumption (no fan-out or duplicate read)
+        _m(
+            [
+                {"source_keys": ["a"], "target_keys": ["__tmp__:t"], "ops": []},
+                {"source_keys": ["__tmp__:t"], "target_keys": ["b"], "ops": []},
+                {"source_keys": ["__tmp__:t"], "target_keys": ["c"], "ops": []},
+            ]
+        ),
+        _m(
+            [
+                {"source_keys": ["a"], "target_keys": ["__tmp__:t"], "ops": []},
+                {
+                    "source_keys": ["__tmp__:t", "__tmp__:t"],
+                    "target_keys": ["b"],
+                    "ops": [{"concat": {"axis": 0, "sizes": [2, 2]}}],
+                },
+            ]
+        ),
+        # Mixed real + __tmp__:* targets and sharding on temporary rules
+        _m(
+            [
+                {
+                    "source_keys": ["a"],
+                    "target_keys": ["real", "__tmp__:t"],
+                    "ops": [{"split": {"axis": 0, "sizes": [2, 2]}}],
+                },
+                {"source_keys": ["__tmp__:t"], "target_keys": ["b"], "ops": []},
+            ]
+        ),
+        _m(
+            [
+                {
+                    "source_keys": ["a"],
+                    "target_keys": ["__tmp__:t"],
+                    "ops": [],
+                    "sharding": ["tp", None],
+                },
+                {"source_keys": ["__tmp__:t"], "target_keys": ["b"], "ops": []},
+            ]
+        ),
+        # Invalid default_float_dtype
+        {"schema_version": SCHEMA_VERSION, "rules": [], "default_float_dtype": "int32"},
+        {
+            "schema_version": SCHEMA_VERSION,
+            "rules": [],
+            "default_float_dtype": "unknown",
+        },
+        {"schema_version": SCHEMA_VERSION, "rules": [], "default_float_dtype": 123},
     ],
 )
 def test_validate_manifest_rejects_invalid_schemas(bad: Any) -> None:
     with pytest.raises(ValueError, match=r".+"):
         validate_manifest(bad)
+
+
+def test_passthrough_default_float_dtype_batched_concat_split_and_tmp_isolation() -> (
+    None
+):
+    """Verify Protocol Doc pass-through, default_float_dtype, batched ops, and tmp."""
+    from vllm_torchtpu.weight_sync.weight_installer import extract_sharding_map
+
+    # 1. Batched concat (4 -> 2) and batched split (2 -> 4) round-trip cleanly.
+    a0, a1 = torch.randn(2, 3), torch.randn(4, 3)
+    b0, b1 = torch.randn(2, 3), torch.randn(4, 3)
+    m_batched = _m(
+        [
+            {
+                "source_keys": ["a0", "a1", "b0", "b1"],
+                "target_keys": ["ab0", "ab1"],
+                "ops": [{"concat": {"axis": 0, "sizes": [2, 4]}}],
+            }
+        ]
+    )
+    dst_b, _ = _round_trip(m_batched, {"a0": a0, "a1": a1, "b0": b0, "b1": b1})
+    assert torch.equal(dst_b["ab0"], torch.cat([a0, a1], dim=0))
+    assert torch.equal(dst_b["ab1"], torch.cat([b0, b1], dim=0))
+
+    # 2. Unlisted-key pass-through + default_float_dtype (never casts __tmp__:*
+    #    intermediates, non-floating tensors, or rules with explicit cast).
+    x_fp32 = torch.randn(4, dtype=torch.float32)
+    extra_fp32 = torch.randn(4, dtype=torch.float32)
+    extra_int = torch.arange(4, dtype=torch.int64)
+    y_fp32 = torch.randn(4, dtype=torch.float32)
+    m_dfd = {
+        "schema_version": SCHEMA_VERSION,
+        "default_float_dtype": "bfloat16",
+        "rules": [
+            {"source_keys": ["x"], "target_keys": ["__tmp__:x"], "ops": []},
+            {
+                "source_keys": ["__tmp__:x"],
+                "target_keys": ["x_kept_fp32"],
+                "ops": [{"cast": {"src_dtype": "float32", "dst_dtype": "float32"}}],
+            },
+            {"source_keys": ["y"], "target_keys": ["y_out"], "ops": []},
+        ],
+    }
+    out_dfd = execute_manifest(
+        m_dfd,
+        {"x": x_fp32, "y": y_fp32, "extra_f": extra_fp32, "extra_i": extra_int},
+    )
+    assert out_dfd["x_kept_fp32"].dtype == torch.float32
+    assert out_dfd["y_out"].dtype == torch.bfloat16
+    assert out_dfd["extra_f"].dtype == torch.bfloat16
+    assert out_dfd["extra_i"].dtype == torch.int64
+    assert torch.equal(out_dfd["extra_i"], extra_int)
+
+    # 3. extract_sharding_map skips __tmp__:* targets.
+    smap = extract_sharding_map(validate_manifest(m_dfd))
+    assert "__tmp__:x" not in smap
+    assert set(smap) == {"x_kept_fp32", "y_out"}
+
+    # 4. src_weights using __tmp__:* prefix fails fast.
+    with pytest.raises(ValueError, match="__tmp__:"):
+        execute_manifest(_m([]), {"__tmp__:bad": x_fp32})
+
+    # 5. invert_manifest validates its output (rejects non-invertible fan-out).
+    m_fanout = _m(
+        [
+            {"source_keys": ["x"], "target_keys": ["a"], "ops": []},
+            {"source_keys": ["x"], "target_keys": ["b"], "ops": []},
+        ]
+    )
+    with pytest.raises(ValueError, match="duplicate target key"):
+        invert_manifest(m_fanout)
+
+    # 6. Bare "__tmp__:" key is rejected even when produced then consumed.
+    m_bare_tmp = _m(
+        [
+            {"source_keys": ["a"], "target_keys": ["__tmp__:"], "ops": []},
+            {"source_keys": ["__tmp__:"], "target_keys": ["b"], "ops": []},
+        ]
+    )
+    with pytest.raises(ValueError, match="invalid manifest key"):
+        validate_manifest(m_bare_tmp)
+
+    # 7. tied_keys overwrites an existing target in out, and tied_dst in
+    # src_weights does not pass through when src_k is dropped.
+    m_tied_overwrite = _m(
+        [
+            {"source_keys": ["a_src"], "target_keys": ["a"], "ops": []},
+            {"source_keys": ["b_src"], "target_keys": ["b"], "ops": []},
+        ],
+        tied_keys=[["a", "b"]],
+    )
+    a_val = torch.ones(2, 2, dtype=torch.float32)
+    b_val = torch.full((2, 2), 9.0, dtype=torch.float32)
+    out_tied = execute_manifest(m_tied_overwrite, {"a_src": a_val, "b_src": b_val})
+    assert torch.equal(out_tied["b"], a_val)
+
+    m_tied_dropped = _m([], tied_keys=[["a", "b"]], dropped_keys=["a"])
+    out_dropped = execute_manifest(m_tied_dropped, {"a": a_val, "b": b_val})
+    assert "a" not in out_dropped and "b" not in out_dropped
 
 
 def test_runtime_mismatches_raise_errors() -> None:
@@ -443,6 +615,16 @@ def test_runtime_mismatches_raise_errors() -> None:
         execute_manifest(
             _op_m({"concat": {"axis": 0, "sizes": [2, 4]}}, ["a", "b"], ["c"]),
             {"a": t, "b": t},
+        )
+    with pytest.raises(ValueError, match="multiple of"):
+        execute_manifest(
+            _op_m({"concat": {"axis": 0, "sizes": [4, 4]}}, ["a", "b", "c"], ["d"]),
+            {"a": t, "b": t, "c": t},
+        )
+    with pytest.raises(ValueError, match="rank"):
+        execute_manifest(
+            _op_m({"concat": {"axis": 0, "sizes": [4, 4]}}, ["a", "b"], ["c"]),
+            {"a": t, "b": torch.zeros(4, dtype=torch.float32)},
         )
     with pytest.raises(ValueError, match="axis"):
         execute_manifest(_op_m({"pad": {"axis": 5, "sizes": [0, 1]}}), {"a": t})

@@ -84,18 +84,28 @@ def _o_proj(quantized: bool = True) -> RowParallelLinear:
 class _AttentionBlock(torch.nn.Module):
     """An attention block whose attribute names match no model's names."""
 
-    def __init__(self, *, qkv_heads: int | None = _HEADS, quantized: bool = True):
+    def __init__(
+        self,
+        *,
+        qkv_heads: int | None = _HEADS,
+        quantized: bool = True,
+        qkv_head_dim: int = _HEAD_DIM,
+        lane_fold: int = 1,
+    ):
         super().__init__()
+        # A lane-folded cache registers each head as `lane_fold` narrower ones.
         self.core = Attention(
-            _HEADS,
+            _HEADS * lane_fold,
             _HEAD_DIM,
             _HEAD_DIM**-0.5,
-            num_kv_heads=_KV_HEADS,
+            num_kv_heads=_KV_HEADS * lane_fold,
             prefix=f"layers.{next(_LAYER_IDS)}.attn",
         )
         self.out = _o_proj(quantized)
         if qkv_heads is not None:
-            self.inp = _linear(QKVParallelLinear, _K, _HEAD_DIM, qkv_heads, _KV_HEADS)
+            self.inp = _linear(
+                QKVParallelLinear, _K, qkv_head_dim, qkv_heads, _KV_HEADS
+            )
 
 
 class _MlpBlock(torch.nn.Module):
@@ -144,6 +154,27 @@ def test_tag_finds_attention_o_proj_by_type(monkeypatch, cpu_vllm_config):
     plain.out.quant_method = unquantized.out.quant_method
     assert tag_attn_out_relayout_projections(model) == 1
     assert not hasattr(plain.out, ATTN_OUT_FENCE_OP_ATTR)
+
+
+def test_tag_compares_projection_widths_for_lane_folded_attention(
+    monkeypatch, cpu_vllm_config
+):
+    # The cache folds each 256-wide head into two 128-wide ones, doubling
+    # `attn.num_heads`. Head counts alone would then match a gated
+    # `qkv_proj`; the projection widths still tell the gate apart.
+    _set_chip(monkeypatch, pltpu.ChipVersion.TPU_7X)
+    wide = 2 * _HEAD_DIM
+    folded_gated = _AttentionBlock(qkv_heads=2 * _HEADS, qkv_head_dim=wide, lane_fold=2)
+    folded_plain = _AttentionBlock(qkv_heads=_HEADS, qkv_head_dim=wide, lane_fold=2)
+    assert folded_gated.inp.num_heads == folded_gated.core.num_heads
+    assert folded_plain.inp.num_heads * wide == folded_plain.core.num_heads * _HEAD_DIM
+
+    model = torch.nn.ModuleList([folded_gated, folded_plain])
+    assert tag_attn_out_relayout_projections(model) == 1
+    assert not hasattr(folded_gated.out, ATTN_OUT_FENCE_OP_ATTR)
+    assert (
+        getattr(folded_plain.out, ATTN_OUT_FENCE_OP_ATTR) is optimization_barrier_op()
+    )
 
 
 @pytest.mark.parametrize(

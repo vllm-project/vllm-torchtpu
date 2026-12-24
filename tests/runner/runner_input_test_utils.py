@@ -26,8 +26,14 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.layers.core.sequence_layout import create_sequence_layout_planner
 from vllm_torchtpu.runner import bounded_replay, min_tokens, repetition_penalty
+from vllm_torchtpu.runner.pcp import PcpManager
+from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+    InterleavedPcpShardingPlan,
+)
+from vllm_torchtpu.runner.speculative_decoding_manager import (
+    SpeculativeDecodingManager,
+)
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
@@ -54,6 +60,7 @@ def _make_runner(
     uses_mrope=False,
     mtp_enabled=False,
     pcp_size=2,
+    pcp_rank=0,
     dp_size=1,
     dp_rank=0,
     enable_ep=False,
@@ -138,9 +145,19 @@ def _make_runner(
             static_forward_context={}, fast_moe_cold_start=False
         ),
     )
-    runner.sequence_layout_planner = create_sequence_layout_planner(runner.vllm_config)
-    runner.pcp_manager = None
-    runner.get_pcp_planner = types.MethodType(TPUModelRunner.get_pcp_planner, runner)
+    runner.pcp_manager = (
+        PcpManager(
+            InterleavedPcpShardingPlan(
+                pcp_size=pcp_size,
+                pcp_rank=pcp_rank,
+                interleave_size=block_size,
+                max_num_batched_tokens=max_num_tokens * pcp_size,
+            )
+        )
+        if pcp_size > 1
+        else None
+    )
+    runner._last_non_pcp_local_num_tokens = None
     runner.cache_config = SimpleNamespace(
         block_size=block_size, num_gpu_blocks=8, num_gpu_blocks_override=None
     )
@@ -152,14 +169,17 @@ def _make_runner(
         }
     )
 
-    runner.input_ids_cpu = torch.zeros(max_num_tokens, dtype=torch.int32)
-    runner.positions_cpu = torch.zeros(max_num_tokens, dtype=torch.int32)
+    host_num_tokens = max(
+        max_num_tokens * pcp_size, sum(int(s) for s in scheduled_tokens)
+    )
+    runner.input_ids_cpu = torch.zeros(host_num_tokens, dtype=torch.int32)
+    runner.positions_cpu = torch.zeros(host_num_tokens, dtype=torch.int32)
     runner.positions_np = runner.positions_cpu.numpy()
     runner.query_start_loc_cpu = torch.zeros(max_num_tokens + 1, dtype=torch.int32)
     runner.query_start_loc_np = runner.query_start_loc_cpu.numpy()
     runner.seq_lens_cpu = torch.zeros(max_num_tokens, dtype=torch.int32)
     runner.seq_lens_np = runner.seq_lens_cpu.numpy()
-    runner.arange_np = np.arange(max_num_tokens, dtype=np.int64)
+    runner.arange_np = np.arange(host_num_tokens, dtype=np.int64)
     runner._request_distribution_cpu = torch.zeros(3, dtype=torch.int32)
     runner._decode_device_cache_key = None
     # The staging-tensor fence is recorded by execute_model; these tests
@@ -170,6 +190,7 @@ def _make_runner(
     runner._fenced_h2d_sources = []
     runner._free_h2d_sources = {}
     runner._registered_h2d_sources = set()
+    runner._dp_token_counts = {}
     runner._wait_input_staging_fence = types.MethodType(
         TPUModelRunner._wait_input_staging_fence, runner
     )
@@ -217,8 +238,12 @@ def _make_runner(
     runner._collect_mamba_state_seed_copies = (
         TPUModelRunner._collect_mamba_state_seed_copies.__get__(runner)
     )
+    runner._stage_seq_lens_positions = TPUModelRunner._stage_seq_lens_positions.__get__(
+        runner
+    )
     runner._bounded_replay = bounded_replay.BoundedReplayTracker()
     runner._needs_host_schedule = False
+    runner._token_lookback = None
     runner._prepare_async_token_substitution_indices = lambda *_args, **_kwargs: (
         np.array([], dtype=np.int32),
         np.array([], dtype=np.int32),
@@ -230,7 +255,7 @@ def _make_runner(
             return SimpleNamespace(cpu=torch.zeros((rows, cols), dtype=dtype))
 
         runner._make_buffer = make_buffer
-        runner.mrope_positions = make_buffer(3, max_num_tokens + 1, dtype=torch.int32)
+        runner.mrope_positions = make_buffer(3, host_num_tokens + 1, dtype=torch.int32)
 
         def fill_mrope_positions(_scheduler_output):
             positions = torch.arange(
@@ -302,14 +327,29 @@ def _make_runner(
             query_start_loc=ctx.query_start_loc,
             request_distribution=ctx.request_distribution,
             mamba_state_indices=ctx.mamba_state_indices,
-            sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
-            sequence_layout_protocol=ctx.sequence_layout_descriptor.protocol,
-            sequence_layout_version=ctx.sequence_layout_descriptor.version,
+            use_pcp_streaming=ctx.use_pcp_streaming,
         )
         return {"layer.0": md}, None
 
     runner._build_attention_metadata = fake_build_attention_metadata
     return runner
+
+
+class _FakeTpuEvent:
+    """Minimal stand-in for `torch.tpu.Event` tracking record/synchronize."""
+
+    instances: list["_FakeTpuEvent"] = []
+
+    def __init__(self) -> None:
+        self.recorded = False
+        self.synchronized = 0
+        _FakeTpuEvent.instances.append(self)
+
+    def record(self) -> None:
+        self.recorded = True
+
+    def synchronize(self) -> None:
+        self.synchronized += 1
 
 
 def _fake_tpu_events(monkeypatch):
@@ -320,6 +360,21 @@ def _fake_tpu_events(monkeypatch):
     )
 
 
+def _make_update_states_runner() -> TPUModelRunner:
+    """Minimal TPUModelRunner shell for exercising `_update_states` directly."""
+    runner = object.__new__(TPUModelRunner)
+    runner._min_tokens = min_tokens.MinTokensTracker()
+    runner._bounded_replay = bounded_replay.BoundedReplayTracker()
+    runner._mamba_state_pos = {}
+    runner._mamba_slot_by_req_id = {}
+    runner._free_mamba_slots = []
+    runner._mamba_offset_seeded = set()
+    runner._pre_async_results = None
+    runner.requests = {}
+    runner._install_spec_token_room_guard = lambda: None
+    return runner
+
+
 def _scheduler_output(scheduled_tokens):
     return SimpleNamespace(
         total_num_scheduled_tokens=sum(scheduled_tokens),
@@ -328,6 +383,20 @@ def _scheduler_output(scheduled_tokens):
         },
         scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
+    )
+
+
+def _substitution_runner(fast, next_tokens=(101, 102, 103, 104)):
+    """Stand-in runner for `TPUModelRunner._apply_async_token_substitution`:
+    the previous step's `next_tokens` on CPU and empty input-staging lists."""
+    return SimpleNamespace(
+        _fast_token_substitution=fast,
+        device=torch.device("cpu"),
+        _pre_async_results=SimpleNamespace(
+            next_tokens_tpu=torch.tensor(next_tokens, dtype=torch.int64)
+        ),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
     )
 
 
@@ -410,7 +479,6 @@ def _make_sample_runner(
         _repetition_penalty=repetition_penalty.RepetitionPenaltyTracker(
             vocab_size,
             max_num_reqs,
-            async_scheduling=async_scheduling,
             speculative_decoding=spec_k is not None,
         ),
         _routed_experts=None,
@@ -464,6 +532,8 @@ def _make_sample_runner(
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
         TPUModelRunner._modify_prev_results,
+        TPUModelRunner._settle_in_flight_outputs,
+        TPUModelRunner._settle_prev_async_results,
         TPUModelRunner._update_placeholder,
         TPUModelRunner._sync_replicated_drafts_across_tp,
         TPUModelRunner._sync_one_replicated_draft,
@@ -475,6 +545,7 @@ def _make_sample_runner(
         TPUModelRunner._sample_plain_chunk,
         TPUModelRunner._plain_chunk_processors,
         TPUModelRunner._sample_spec_verify_chunk,
+        TPUModelRunner._gather_spec_draft_probs,
         TPUModelRunner.spec_bonus_and_target_logits,
         TPUModelRunner.spec_bonus_and_target_tokens,
         TPUModelRunner.spec_gather_bonus_and_target_logits,
@@ -507,8 +578,9 @@ def attention_layer_mock(backend=PallasAttentionBackend, **attrs):
     """
     layer = MagicMock(spec=Attention)
     layer.get_attn_backend.return_value = backend
-    # A real layer always has an impl; a plain one keeps its KV DCP-sharded.
-    layer.impl = None
+    # `impl` is set in Attention.__init__, so the spec omits it. An ordinary
+    # layer: KV not sharded over DCP by a drafter hook.
+    layer.impl = SimpleNamespace(sharded_draft_dcp=None)
     if attrs:
         defaults = {
             "attn_type": AttentionType.DECODER,
@@ -519,3 +591,18 @@ def attention_layer_mock(backend=PallasAttentionBackend, **attrs):
         for name, value in {**defaults, **attrs}.items():
             setattr(layer, name, value)
     return layer
+
+
+def _fresh_metadata_manager(device, input_ids, num_tokens_paddings=(8, 16, 32, 64)):
+    """A `SpeculativeDecodingManager` on a mock runner that has every field
+    `get_spec_decode_metadata` reads, including the staging lists of
+    `stage_h2d_upload`. `input_ids` becomes the runner's `input_ids_cpu`;
+    `arange_np` covers the largest of the `num_tokens_paddings` buckets."""
+    mock_runner = MagicMock()
+    mock_runner.device = device
+    mock_runner.arange_np = np.arange(num_tokens_paddings[-1] + 1, dtype=np.int32)
+    mock_runner.num_tokens_paddings = list(num_tokens_paddings)
+    mock_runner.input_ids_cpu = input_ids
+    mock_runner._unfenced_h2d_sources = []
+    mock_runner._registered_h2d_sources = set()
+    return SpeculativeDecodingManager(mock_runner)

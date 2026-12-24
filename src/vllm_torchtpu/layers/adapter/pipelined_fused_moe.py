@@ -230,6 +230,8 @@ def pipelined_fused_moe_gmm(
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
     is_sequence_parallel: bool = False,
+    w1_global_scale: torch.Tensor | None = None,
+    w2_global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Wrapper around fused_moe_gmm to pipeline DP/PCP/EP collectives and compute.
 
@@ -271,6 +273,10 @@ def pipelined_fused_moe_gmm(
             after this wrapper's reduce-scatter would already have run.
         is_sequence_parallel: Whether the enclosing MoE layer is token-sharded
             (sequence parallel), in which case collectives run over the EP group.
+        w1_global_scale: Optional FP32 per-channel global scale for w1
+            ``[E, 1, 2*I]`` used with compact 3D ``uint8`` E4M3 block scales.
+        w2_global_scale: Optional FP32 per-channel global scale for w2
+            ``[E, 1, H]`` used with compact 3D ``uint8`` E4M3 block scales.
 
     Returns:
         torch.Tensor: Reduced local output activations [S, H].
@@ -364,6 +370,8 @@ def pipelined_fused_moe_gmm(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             row_info=ag_row_info,
+            w1_global_scale=w1_global_scale,
+            w2_global_scale=w2_global_scale,
         )
 
         if parallel_size > 1:
@@ -465,6 +473,8 @@ def pipelined_fused_moe_gmm(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             row_info=chunk_row_info,
+            w1_global_scale=w1_global_scale,
+            w2_global_scale=w2_global_scale,
         )
 
         # Reduce-scatter partial output for current chunk. The group's

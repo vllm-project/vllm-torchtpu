@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterator
 from contextlib import nullcontext
 from functools import partial
@@ -79,6 +80,30 @@ def _tpu7x_abstract_mesh(request: pytest.FixtureRequest) -> Iterator[None]:
     mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
     with jax.sharding.use_abstract_mesh(mesh):
         yield
+
+
+def _hlo_entry_root_depends_on_param(hlo_text: str, param_index: int) -> bool:
+    """Return True if the compiled HLO ENTRY ROOT transitively uses parameter(i)."""
+    entry_match = re.search(r"ENTRY\b[^{]*\{(.*?)\n\}", hlo_text, re.DOTALL)
+    assert entry_match is not None, "ENTRY computation not found in compiled HLO"
+    tainted: set[str] = set()
+    root_name: str | None = None
+    param_token = f"parameter({param_index})"
+    for raw_line in entry_match.group(1).splitlines():
+        line = raw_line.strip()
+        if not line or "=" not in line:
+            continue
+        lhs, rhs = line.split("=", 1)
+        is_root = lhs.startswith("ROOT ")
+        name = lhs.removeprefix("ROOT ").strip()
+        if param_token in rhs or any(
+            ref in tainted for ref in re.findall(r"%[A-Za-z0-9_.-]+", rhs)
+        ):
+            tainted.add(name)
+        if is_root:
+            root_name = name
+    assert root_name is not None, "ROOT instruction not found in ENTRY computation"
+    return root_name in tainted
 
 
 def _oracle_write_sub_rows(
@@ -373,6 +398,36 @@ def test_should_handle_multiblock_bursts_partial_merges_all_invalid_and_after() 
                 pallas_eqns.append(eqn)
         assert len(pallas_eqns) == 1
         assert pallas_eqns[0].invars[0] in tainted
+
+    # Lock post-compilation dependency for leading-zero-padded `after` tensors:
+    # without optimization_barrier(after) before `.reshape(-1)[0]`, XLA folds
+    # element 0 of a leading-zero pad to constant 0 and drops parameter(3)
+    # from the compiled ENTRY computation.
+    for sample_after, pad_width in (
+        (jnp.array([1.0, 2.0], dtype=jnp.bfloat16), (1, 0)),
+        (jnp.array([[1.0], [2.0]], dtype=jnp.bfloat16), ((1, 0), (0, 0))),
+    ):
+        compiled_hlo = (
+            jax.jit(
+                lambda c, u, s, a, _pw=pad_width: write_sub_rows(
+                    c,
+                    u,
+                    s,
+                    after=jnp.pad(a, _pw),
+                    page_tokens=page_tokens,
+                    interpret=True,
+                )
+            )
+            .lower(
+                jnp.asarray(pool_np[:6]),
+                jnp.asarray(updates_np[:3]),
+                jnp.asarray(slots_np[:3]),
+                sample_after,
+            )
+            .compile()
+            .as_text()
+        )
+        assert _hlo_entry_root_depends_on_param(compiled_hlo, param_index=3)
 
 
 @pytest.mark.parametrize(("num_rows", "num_tokens"), [(0, 4), (4, 0), (0, 0)])

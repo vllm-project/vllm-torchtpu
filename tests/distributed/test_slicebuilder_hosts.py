@@ -25,7 +25,12 @@ from vllm_torchtpu.distributed import slicebuilder_hosts as sb
 
 @pytest.fixture(autouse=True)
 def _clean_lws_env(monkeypatch):
-    for key in ("LWS_LEADER_ADDRESS", "LWS_WORKER_INDEX"):
+    for key in (
+        "LWS_LEADER_ADDRESS",
+        "LWS_WORKER_INDEX",
+        "TPU_WORKER_HOSTNAMES",
+        "TPU_WORKER_ID",
+    ):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -124,6 +129,95 @@ def test_resolve_local_slicebuilder_host_uses_non_loopback_fqdn(monkeypatch):
     assert sb.resolve_local_slicebuilder_host("2001:db8::9") == "tpu-host-0.internal"
 
 
+def _fake_dns(monkeypatch, dns_map):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *a, **kw: (
+            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (dns_map[host], 0, 0, 0))]
+            if host in dns_map
+            else (_ for _ in ()).throw(socket.gaierror(f"unknown {host}"))
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "worker_id,local_ip,expected_host",
+    [
+        ("0", "2001:db8::20", "slice-host-0"),  # 0 is a valid index, not "unset"
+        ("1", "2001:db8::21", "slice-host-1"),
+    ],
+)
+def test_resolve_local_slicebuilder_host_prefers_tpu_worker_hostnames(
+    monkeypatch, worker_id, local_ip, expected_host
+):
+    # The local FQDN resolves to a non-loopback address on this host, but only
+    # here (e.g. it lives in this host's /etc/hosts), so peers cannot resolve it.
+    # TPU_WORKER_HOSTNAMES holds the names every host can resolve.
+    monkeypatch.setattr(socket, "getfqdn", lambda: "pod-a1b2.local-only")
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "slice-host-0, slice-host-1")
+    monkeypatch.setenv("TPU_WORKER_ID", worker_id)
+    _fake_dns(
+        monkeypatch,
+        {
+            "pod-a1b2.local-only": local_ip,
+            "slice-host-0": "2001:db8::20",
+            "slice-host-1": "2001:db8::21",
+        },
+    )
+    assert sb.resolve_local_slicebuilder_host(local_ip) == expected_host
+
+
+def test_resolve_local_slicebuilder_host_lws_before_tpu_worker_hostnames(
+    monkeypatch,
+):
+    leader_dns = "vllm-lws-2.vllm-lws.default.svc.cluster.local"
+    monkeypatch.setenv("LWS_LEADER_ADDRESS", leader_dns)
+    monkeypatch.setenv("LWS_WORKER_INDEX", "0")
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "slice-host-0")
+    monkeypatch.setenv("TPU_WORKER_ID", "0")
+    _fake_dns(
+        monkeypatch, {leader_dns: "2001:db8:1::10", "slice-host-0": "2001:db8::20"}
+    )
+    assert sb.resolve_local_slicebuilder_host("fd00:1::3") == leader_dns
+
+
+@pytest.mark.parametrize(
+    "hostnames,worker_id",
+    [
+        ("slice-host-0,slice-host-1", None),  # no TPU_WORKER_ID
+        ("slice-host-0,slice-host-1", "2"),  # TPU_WORKER_ID out of range
+        ("slice-host-0,slice-host-1", "-1"),  # TPU_WORKER_ID negative
+        ("slice-host-0,slice-host-1", "x"),  # TPU_WORKER_ID not an index
+        ("slice-host-0,slice-host-1", "\u00b2"),  # isdigit() but not int()
+        ("slice-host-0,", "1"),  # empty entry
+        ("slice-host-0,localhost", "1"),  # loopback name
+        ("slice-host-0,loopback-1", "1"),  # name resolving to ::1
+        ("slice-host-0,unresolvable-1", "1"),  # entry does not resolve
+    ],
+)
+def test_resolve_local_slicebuilder_host_tpu_worker_hostnames_falls_back(
+    monkeypatch, hostnames, worker_id
+):
+    monkeypatch.setattr(socket, "getfqdn", lambda: "tpu-host-1.internal")
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", hostnames)
+    if worker_id is not None:
+        monkeypatch.setenv("TPU_WORKER_ID", worker_id)
+    # Every listed name except "unresolvable-1" resolves, so a dropped range or
+    # loopback check would return that name instead of falling back.
+    _fake_dns(
+        monkeypatch,
+        {
+            "slice-host-0": "2001:db8::20",
+            "slice-host-1": "2001:db8::22",
+            "localhost": "::1",
+            "loopback-1": "::1",
+            "tpu-host-1.internal": "2001:db8::21",
+        },
+    )
+    assert sb.resolve_local_slicebuilder_host("2001:db8::21") == "tpu-host-1.internal"
+
+
 def test_resolve_local_slicebuilder_host_raises_when_unresolvable(monkeypatch):
     monkeypatch.setattr(socket, "getfqdn", lambda: "localhost")
     monkeypatch.setattr(socket, "gethostname", lambda: "localhost")
@@ -139,18 +233,6 @@ def test_resolve_local_slicebuilder_host_raises_when_unresolvable(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="Failed to resolve local IPv6"):
         sb.resolve_local_slicebuilder_host("2001:db8::dead")
-
-
-def _fake_dns(monkeypatch, dns_map):
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda host, *a, **kw: (
-            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (dns_map[host], 0, 0, 0))]
-            if host in dns_map
-            else (_ for _ in ()).throw(socket.gaierror(f"unknown {host}"))
-        ),
-    )
 
 
 def test_validate_slicebuilder_hosts_accepts_distinct_and_rejects_duplicates(
@@ -248,3 +330,48 @@ def test_node_identity_probe_pickles_by_value_without_heavy_imports():
         "assert not heavy, heavy\n"
     )
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+@pytest.mark.parametrize(
+    ("addr", "expected"),
+    [
+        ("127.0.0.1", True),
+        ("127.0.1.1", True),
+        ("::1", True),
+        ("[::1]", True),
+        ("localhost", True),
+        ("LOCALHOST.", True),
+        ("ip6-localhost", True),
+        ("ip6-loopback", True),
+        ("10.0.0.9", False),
+        ("fd00::1", False),
+        ("host0.internal", False),
+    ],
+)
+def test_is_loopback_address(addr, expected):
+    assert sb.is_loopback_address(addr) is expected
+
+
+def test_node_identity_probe_resolve_sb_host_false_skips_dns(monkeypatch):
+    monkeypatch.setenv("LWS_WORKER_INDEX", "2")
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("DNS must not run when resolve_sb_host=False")
+        ),
+    )
+    monkeypatch.setattr(
+        socket,
+        "getnameinfo",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Reverse DNS must not run when resolve_sb_host=False")
+        ),
+    )
+    probe = sb.make_node_identity_probe()
+    assert probe(
+        "fd00::2",
+        "vllm-lws.default.svc.cluster.local",
+        verify_host=None,
+        resolve_sb_host=False,
+    ) == (2, None)
