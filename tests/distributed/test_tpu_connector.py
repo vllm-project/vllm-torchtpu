@@ -10037,7 +10037,7 @@ def test_unified_stage3_registration_handles_release_for_row_spans_and_dsv4(mode
                     [0, 0, 0, 0, 0, 0, 0, 47],
                     [50],
                     [60],
-                    [70, 71, 72, 73],
+                    [0, 0, 0, 73],
                 ],
                 num_tokens=1024,
                 expiration_time=1e20,
