@@ -11,7 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Counter-based in-graph uniform draws using MurmurHash3's 32-bit finalizer."""
+"""Counter-based in-graph uniform draws using MurmurHash3's 32-bit finalizer.
+
+Provides ``fmix32`` (shared with ``experimental/export/sampling.py``) and
+indexed uniform draws (``counter_uniform_at``) for vocab-parallel speculative
+verification (VPS, e.g. ``vocab_shard_verify`` / ``vp_sampler``), which
+partitions each verification step into disjoint index ranges for bonus-token
+rows, draft-acceptance slots, and target-recovery rows via ``vps_rng_layout``.
+"""
 
 import torch
 

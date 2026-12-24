@@ -31,26 +31,6 @@ def _counter_uniform(shape: tuple[int, ...], counter: torch.Tensor) -> torch.Ten
     return counter_uniform.counter_uniform_at(counter, idx).view(shape)
 
 
-def _full_draws(
-    counter: torch.Tensor,
-    num_bonus: int,
-    accept_shape: tuple[int, ...],
-    num_target: int,
-    vocab: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Materialize ``(bonus [B, V], accept, recover [T, V])`` for ``vps_rng_layout``."""
-    na = 1
-    for d in accept_shape:
-        na *= d
-    a0, r0, total = counter_uniform.vps_rng_layout(num_bonus, na, num_target, vocab)
-    u = _counter_uniform((total,), counter)
-    return (
-        u[:a0].view(num_bonus, vocab),
-        u[a0:r0].view(accept_shape),
-        u[r0:].view(num_target, vocab),
-    )
-
-
 class TestCounterUniform:
     def test_counter_uniform_range_and_determinism(self):
         c0 = torch.tensor(counter_uniform.initial_counter(42), dtype=torch.int32)
@@ -142,18 +122,37 @@ class TestCounterUniform:
         got = compiled_at(ctr, idx)
         assert torch.equal(got, full[idx.long()])
 
-    def test_vps_rng_layout_and_full_draws(self):
+    def test_initial_counter_and_vps_initial_counter_values(self):
+        def ref_initial(seed: int) -> int:
+            x = (seed * 0x9E3779B9 + 0x7F4A7C15) & 0xFFFFFFFF
+            return x - (1 << 32) if x >= (1 << 31) else x
+
+        for seed in (0, 42, -123456, 1 << 31, (1 << 31) + 7, 0xFFFFFFFF):
+            c = counter_uniform.initial_counter(seed)
+            vc = counter_uniform.vps_initial_counter(seed)
+            assert -(1 << 31) <= c < (1 << 31)
+            assert -(1 << 31) <= vc < (1 << 31)
+            assert c == ref_initial(seed)
+            assert vc == ref_initial((seed ^ 0x56505352) & 0xFFFFFFFF)
+            assert vc != c
+
+    def test_vps_rng_layout_disjoint_ranges(self):
         ctr = torch.tensor(counter_uniform.vps_initial_counter(123), dtype=torch.int32)
         a0, r0, total = counter_uniform.vps_rng_layout(2, 6, 6, 32)
         assert (a0, r0, total) == (64, 70, 262)
-        bonus_u, accept_u, recover_u = _full_draws(ctr, 2, (6,), 6, 32)
-        assert bonus_u.shape == (2, 32)
-        assert accept_u.shape == (6,)
-        assert recover_u.shape == (6, 32)
         flat = _counter_uniform((total,), ctr)
-        assert torch.equal(bonus_u.reshape(-1), flat[:a0])
-        assert torch.equal(accept_u.reshape(-1), flat[a0:r0])
-        assert torch.equal(recover_u.reshape(-1), flat[r0:])
+        bonus_u = counter_uniform.counter_uniform_at(
+            ctr, torch.arange(0, 64, dtype=torch.int32)
+        )
+        accept_u = counter_uniform.counter_uniform_at(
+            ctr, torch.arange(64, 70, dtype=torch.int32)
+        )
+        recover_u = counter_uniform.counter_uniform_at(
+            ctr, torch.arange(70, 262, dtype=torch.int32)
+        )
+        assert torch.equal(bonus_u, flat[:a0])
+        assert torch.equal(accept_u, flat[a0:r0])
+        assert torch.equal(recover_u, flat[r0:])
 
     def test_vps_rng_layout_overflow_raises(self):
         with pytest.raises(ValueError, match="int32"):
