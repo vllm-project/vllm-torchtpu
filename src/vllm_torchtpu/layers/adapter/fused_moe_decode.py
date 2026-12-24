@@ -83,6 +83,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     resolve_onehot_permute_threshold,
+    resolve_owner_output_mode,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -157,6 +158,7 @@ def _gmm_layer(
         rhs_quant_dtype=None,
         skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
         moe_gmm_module=moe_gmm_module,
+        owner_output_mode=resolve_owner_output_mode(),
     )
     if routed_scale != 1.0:
         routed = routed * routed_scale

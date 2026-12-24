@@ -14,7 +14,7 @@
 
 import contextlib
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -37,6 +37,9 @@ class TokenPaddingState:
     sequence_parallel_rank: torch.Tensor | None = None
     sequence_parallel_size: int = 1
     retain_host: Callable[[torch.Tensor], None] | None = None
+    # The padded row range last written (None: not written yet): only
+    # `update` writes the mask, so a repeat of that range writes nothing.
+    _written: tuple[int, int] | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def create(
@@ -67,6 +70,12 @@ class TokenPaddingState:
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask without blocking the stream."""
+        padded_rows = (local_valid_tokens, local_padded_tokens)
+        if local_valid_tokens >= local_padded_tokens:
+            padded_rows = (0, 0)
+        if self._written == padded_rows:
+            return
+        self._written = padded_rows
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
         if self.retain_host is not None:

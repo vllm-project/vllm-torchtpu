@@ -493,6 +493,33 @@ def test_prebuild_fused_moe_kernel_isolates_has_global_scale_cache_key():
         assert registered_names[1].startswith("pallas::fused_moe_global_scale_")
 
 
+@pytest.mark.parametrize("env, mode", [(None, "off"), ("ON", "on")])
+def test_fused_moe_op_binds_the_owner_output_mode_when_built(monkeypatch, env, mode):
+    """The op reads TPU_MOE_OWNER_OUTPUT_MODE when it is built and binds it as
+    fused_moe_func's static ``owner_output_mode``, with no local-routes MoE
+    (jax_op takes no callable parameter)."""
+    from unittest.mock import MagicMock, patch
+
+    if env is None:
+        monkeypatch.delenv("TPU_MOE_OWNER_OUTPUT_MODE", raising=False)
+    else:
+        monkeypatch.setenv("TPU_MOE_OWNER_OUTPUT_MODE", env)
+    built = []
+
+    def _fake_jax_op(name, fn):
+        built.append(fn)
+        return MagicMock(name=name)
+
+    with (
+        patch.dict(fused_moe._fused_moe_kernel_cache, {}, clear=True),
+        patch.object(fused_moe.pallas, "jax_op", side_effect=_fake_jax_op),
+    ):
+        fused_moe.prebuild_fused_moe_kernel(topk=2, activation="silu", use_ep=True)
+    (fn,) = built
+    assert fn.keywords["owner_output_mode"] == mode
+    assert fn.keywords["local_routes_moe"] is None
+
+
 def test_fused_moe_func_rejects_return_rows_with_global_scales():
     """return_rows=True must fail fast when compact global scales are passed."""
     import jax.numpy as jnp

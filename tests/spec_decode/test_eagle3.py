@@ -13,12 +13,15 @@
 # limitations under the License.
 
 import contextlib
+import sys
+import types
 from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.model_executor.layers import logits_processor as lp_module
@@ -1845,6 +1848,8 @@ def test_run_dp_dummy_draft_sharded_replays_propose_trace(monkeypatch):
     # @p=16 across both (p = pad(_dp_step_max_reqs)).
     assert [f["num_tokens_padded"] for f in fwd] == [64, 64, 16, 16, 16, 16]
     assert [f["step_idx"] for f in fwd] == [0, 0, 1, 1, 2, 2]
+    # Every row of a padding chunk is padding.
+    assert [f["num_valid_tokens"] for f in fwd] == [0] * 6
     # Loop steps carry the loop metadata tensors (shape parity with propose).
     assert all(
         f.get("loop_query_start_loc") is not None for f in fwd if f["step_idx"] > 0
@@ -3154,6 +3159,158 @@ def _forward_draft_harness(monkeypatch):
         )
 
     return proposer, run
+
+
+@pytest.mark.parametrize("with_exchange", [False, True])
+def test_forward_draft_marks_padded_rows_before_the_draft_runs(
+    monkeypatch, with_exchange
+):
+    """With a token padding state, every draft forward first writes its
+    padding mask, with or without a model directory's MoE exchange (a module
+    with no functions here): rows from num_valid_tokens on (all rows when it
+    is not given, or in a chunk with a PCP draft layout)."""
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    if with_exchange:
+        stub = types.ModuleType("_eagle3_moe_exchange_stub")
+        monkeypatch.setitem(sys.modules, stub.__name__, stub)
+        turn_on(monkeypatch, moe_exchange_module=stub.__name__)
+    proposer, _ = _forward_draft_harness(monkeypatch)
+    log = []
+
+    class _State:
+        def update(self, valid, padded):
+            log.append((valid, padded))
+
+    monkeypatch.setattr(token_padding, "_padding_state", _State())
+
+    class _Draft:
+        def __call__(self, **kwargs):
+            log.append("draft")
+            return kwargs["hidden_states"]
+
+    proposer.draft_model = _Draft()
+    default = SimpleNamespace(pcp_draft_layout=None)
+    pcp = SimpleNamespace(pcp_draft_layout=object())
+    for chunk, valid in ((default, 3), (default, None), (pcp, 3), (default, 0)):
+        proposer._forward_draft(
+            chunk=chunk,
+            input_ids=torch.zeros(8, dtype=torch.int32),
+            positions=torch.zeros(8, dtype=torch.int32),
+            target_hidden_states=torch.zeros((8, 2)),
+            step_idx=0,
+            seq_lens_delta=0,
+            num_rejected_np=None,
+            num_valid_tokens=valid,
+        )
+    assert log == [(3, 8), "draft", (8, 8), "draft", (8, 8), "draft", (0, 8), "draft"]
+
+
+def test_propose_marks_each_draft_forward_s_real_rows():
+    """The first pass's real rows are the chunk's verify rows (several per
+    request), each loop step's its requests (one per request)."""
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 3
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=2, req_ids=["r0", "r1"]),
+        device=device,
+        requests={},
+        max_num_reqs=16,
+        num_reqs_max_model_len=16,
+        num_reqs_most_model_len=16,
+        num_tokens_paddings=[16, 32],
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    # Two requests of four and three verify rows.
+    chunk = _make_chunk(
+        input_ids=torch.zeros(16, dtype=torch.int32, device=device),
+        position_ids=torch.zeros(16, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 4, 7], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        hidden=1,
+        device=device,
+        hidden_states=torch.zeros((16, 1), device=device),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+    proposer.draft_chunks = [chunk]
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+    # Each request's last row, padded to the loop bucket.
+    last_rows = torch.tensor([3, 6] + [0] * 14, dtype=torch.int64, device=device)
+    proposer._prepare_draft_inputs = lambda *_args, **_kwargs: (
+        torch.zeros(16, dtype=torch.int32, device=device),
+        chunk.position_ids,
+        last_rows,
+        np.zeros(2, dtype=np.int32),
+    )
+    proposer._chunk_loop_inputs = lambda *_args: SimpleNamespace(
+        rejected_dev=None, query_start_loc=None, request_distribution=None
+    )
+    seen = []
+
+    def forward(**kwargs):
+        seen.append((kwargs["step_idx"], kwargs["num_valid_tokens"]))
+        rows = kwargs["num_tokens_padded"]
+        return torch.zeros((rows, 1)), torch.zeros((rows, 1))
+
+    proposer._forward_draft = forward
+    proposer._draft_gather_rows = lambda hidden, positions, last, idx: (
+        hidden[idx],
+        positions[idx],
+        last[idx],
+    )
+    proposer._draft_propose_token = lambda last: torch.zeros(
+        last.shape[0], dtype=torch.int32
+    )
+    proposer.propose(
+        sampled_token_ids=[[101], [202]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+    )
+    assert seen == [(0, 7), (1, 2), (2, 2)]
+
+
+def test_mtp_fused_loop_marks_its_requests_before_it_runs(monkeypatch):
+    """The fused loop's steps run one row per request: it marks the rows past
+    the requests as padding before the program runs."""
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    proposer, _ = _forward_draft_harness(monkeypatch)
+    seq_lens = torch.zeros(16, dtype=torch.int32)
+    proposer._build_draft_attn_metadata = lambda **_kwargs: {
+        "layer": SimpleNamespace(seq_lens=seq_lens)
+    }
+    log = []
+
+    class _State:
+        def update(self, valid, padded):
+            log.append((valid, padded))
+
+    monkeypatch.setattr(token_padding, "_padding_state", _State())
+
+    def fused_loop(*_args):
+        log.append("loop")
+        return (torch.zeros(16, dtype=torch.int32),)
+
+    proposer._mtp_fused_loop = fused_loop
+    proposer._mtp_fused_loop_warm = True
+    chunk = SimpleNamespace(num_reqs=3, pcp_draft_layout=None)
+    proposer._run_mtp_fused_loop(
+        chunk=chunk,
+        input_ids=torch.zeros(16, dtype=torch.int32),
+        positions=torch.zeros(16, dtype=torch.int32),
+        hidden_states=torch.zeros((16, 2)),
+        num_rejected_np=None,
+        num_rejected_dev=None,
+        loop_query_start_loc=None,
+        loop_request_distribution=None,
+    )
+    assert log == [(3, 16), "loop"]
 
 
 def test_forward_draft_without_index_share_runs_the_draft_at_every_step(monkeypatch):

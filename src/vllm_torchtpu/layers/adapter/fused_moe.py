@@ -32,6 +32,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     quantize_to_native_fp4_kmajor,
     requant_unpack_kmajor,
     resolve_onehot_permute_threshold,
+    resolve_owner_output_mode,
     unpack_fp4_to_e2m1,
     unpack_packed_fp4_kmajor,
 )
@@ -325,6 +326,9 @@ def _build_fused_moe_custom_op(
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
         moe_gmm_module=moe_gmm_module,
+        owner_output_mode=resolve_owner_output_mode(),
+        # Bound: jax_op takes no callable parameter.
+        local_routes_moe=None,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
