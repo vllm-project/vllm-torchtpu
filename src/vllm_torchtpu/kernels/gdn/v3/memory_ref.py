@@ -75,6 +75,16 @@ class OutProjRefs:
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
+class InProjRefs:
+    """The FP8 input projection the single launch computes its raw rows with."""
+
+    lhs: Any  # [batch, k] bf16: the projection's input
+    weight: Any  # [k, width] float8_e4m3fn
+    scale: Any  # [1, k // 512, 1, width] float32: one quant block per 512 rows
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
 class SmemWrapper:
     """Maps physical 1-D data into logical N-D representation."""
 

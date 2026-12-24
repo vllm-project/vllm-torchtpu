@@ -2248,3 +2248,119 @@ def test_extract_mamba_step_metadata_contracts(
     slots_fc, _, dist_fc, _ = mamba_op_utils.extract_mamba_step_metadata("layers.0")
     assert torch.equal(slots_fc, torch.tensor([7, 4], dtype=torch.int32))
     assert torch.equal(dist_fc, dist_t)
+
+
+def _fused_block_attn(*, in_scale_dtype=torch.float32, reduce_results=True):
+    """A layer on the fused-block path whose in_proj and out_proj are the
+    (k, n) FP8 block linears the block op can run itself."""
+    from vllm_torchtpu.layers.adapter.linear_common import (
+        KEEP_VLLM_LAYOUT_ATTR,
+        WEIGHT_FLIPPED_ATTR,
+    )
+
+    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    attn.num_spec = 0
+    attn.head_v_dim = 128
+    attn.num_v_heads = 4
+    attn.tp_size = 1
+    attn.prefix = "test_layer"
+    attn._pcp_streaming_configured = False
+    attn._conv_weight_t = torch.zeros(4, 1, 768)
+    attn.conv1d = SimpleNamespace(weight=torch.randn(1), bias=None)
+    attn.A_log = torch.randn(4)
+    attn.dt_bias = torch.randn(4)
+    attn.norm = SimpleNamespace(weight=torch.ones(128))
+    attn.kv_cache = (torch.zeros(4, 12, 2),)
+    attn._in_proj_fp8_method = True
+    in_proj = MagicMock(return_value=(torch.zeros(2, 1408), None))
+    in_proj.weight = torch.zeros(1024, 1408, dtype=torch.float8_e4m3fn)
+    in_proj.weight_scale = torch.ones(1, 2, 1, 1408, dtype=in_scale_dtype)
+    in_proj.bias = None
+    in_proj.gather_output = False
+    setattr(in_proj, WEIGHT_FLIPPED_ATTR, True)
+    setattr(in_proj, KEEP_VLLM_LAYOUT_ATTR, False)
+    attn.in_proj_qkvz = in_proj
+    out_proj = MagicMock(return_value=(torch.zeros(2, 1024), None))
+    out_proj.weight = torch.zeros(512, 1024, dtype=torch.float8_e4m3fn)
+    out_proj.weight_scale = torch.ones(1, 1, 1, 1024)
+    out_proj.output_size_per_partition = 1024
+    out_proj.reduce_results = reduce_results
+    out_proj.tp_size = 32
+    setattr(out_proj, WEIGHT_FLIPPED_ATTR, True)
+    setattr(out_proj, KEEP_VLLM_LAYOUT_ATTR, False)
+    attn.out_proj = out_proj
+    attn.gdn_block_pooled_op = MagicMock(return_value=torch.zeros(2, 512))
+    attn.gdn_block_out_proj_op = MagicMock(return_value=torch.zeros(2, 1024))
+    return attn
+
+
+@pytest.mark.parametrize("reduce_results", [True, False])
+@patch(
+    "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+    "tensor_model_parallel_all_reduce"
+)
+@patch("vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context")
+def test_fused_block_runs_both_projections_in_the_op(
+    mock_get_forward_context, mock_all_reduce, reduce_results
+):
+    attn = _fused_block_attn(reduce_results=reduce_results)
+    mock_get_forward_context.return_value = SimpleNamespace(
+        attn_metadata={"test_layer": _pooled_metadata(None, None)}
+    )
+    reduced = torch.ones(2, 1024)
+    mock_all_reduce.return_value = reduced
+    hidden = torch.randn(2, 1024)
+
+    out = attn.forward(hidden)
+
+    attn.in_proj_qkvz.assert_not_called()
+    attn.out_proj.assert_not_called()
+    attn.gdn_block_pooled_op.assert_not_called()
+    args = attn.gdn_block_out_proj_op.call_args.args
+    assert args[0] is hidden
+    assert args[15:] == (
+        attn.out_proj.weight,
+        attn.out_proj.weight_scale,
+        attn.in_proj_qkvz.weight,
+        attn.in_proj_qkvz.weight_scale,
+    )
+    assert mock_all_reduce.called == reduce_results
+    assert out is (reduced if reduce_results else attn.gdn_block_out_proj_op())
+
+
+@patch(
+    "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+    "tensor_model_parallel_all_reduce"
+)
+@patch("vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context")
+def test_fused_block_projects_in_the_layer_when_in_proj_does_not_qualify(
+    mock_get_forward_context, mock_all_reduce
+):
+    attn = _fused_block_attn(in_scale_dtype=torch.bfloat16)
+    mock_get_forward_context.return_value = SimpleNamespace(
+        attn_metadata={"test_layer": _pooled_metadata(None, None)}
+    )
+
+    attn.forward(torch.randn(2, 1024))
+
+    attn.in_proj_qkvz.assert_called_once()
+    args = attn.gdn_block_out_proj_op.call_args.args
+    assert args[0] is attn.in_proj_qkvz.return_value[0]
+    assert len(args) == 17
+    mock_all_reduce.assert_called_once()
+
+
+@patch("vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context")
+def test_fused_block_keeps_out_proj_when_it_does_not_qualify(mock_get_forward_context):
+    attn = _fused_block_attn()
+    attn.out_proj.weight_scale = torch.ones(1024)  # per-channel: not gmm_v2's
+    mock_get_forward_context.return_value = SimpleNamespace(
+        attn_metadata={"test_layer": _pooled_metadata(None, None)}
+    )
+
+    attn.forward(torch.randn(2, 1024))
+
+    attn.gdn_block_out_proj_op.assert_not_called()
+    attn.in_proj_qkvz.assert_called_once()
+    attn.out_proj.assert_called_once()
+    assert len(attn.gdn_block_pooled_op.call_args.args) == 15

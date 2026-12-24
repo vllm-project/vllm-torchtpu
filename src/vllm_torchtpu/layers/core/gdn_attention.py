@@ -875,6 +875,8 @@ def run_jax_gdn_attention_pooled_local(
     norm_eps: float | None = None,
     out_proj_weight: jnp.ndarray | None = None,
     out_proj_scale: jnp.ndarray | None = None,
+    in_proj_weight: jnp.ndarray | None = None,
+    in_proj_scale: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -920,6 +922,8 @@ def run_jax_gdn_attention_pooled_local(
         norm_eps=norm_eps,
         out_proj_weight=out_proj_weight,
         out_proj_scale=out_proj_scale,
+        in_proj_weight=in_proj_weight,
+        in_proj_scale=in_proj_scale,
     )
     return pool.reshape(pool_shape), output
 
@@ -1195,6 +1199,8 @@ def run_jax_gdn_block_pooled_local(
     prefill_ckpt_indices: jnp.ndarray | None = None,
     out_proj_weight: jnp.ndarray | None = None,
     out_proj_scale: jnp.ndarray | None = None,
+    in_proj_weight: jnp.ndarray | None = None,
+    in_proj_scale: jnp.ndarray | None = None,
     *,
     n_kq: int,
     n_v: int,
@@ -1225,13 +1231,20 @@ def run_jax_gdn_block_pooled_local(
     weight (``out_proj_epilogue_supported``), and gmm_v2 does after the block
     elsewhere. Both are gmm_v2's arithmetic, so the result does not depend on
     which one ran.
+
+    With ``in_proj_weight`` / ``in_proj_scale`` (the fused in_proj in the
+    same layout) ``mixed_qkvzba`` is the projection's input instead, and the
+    projection runs in the kernel where it can
+    (``in_proj_prologue_supported``), else as gmm_v2 before the block: the
+    same arithmetic either way.
     """
     num_tokens = mixed_qkvzba.shape[0]
     qkv_size = 2 * n_kq * d_k + n_v * d_v
     z_end = qkv_size + n_v * d_v
+    width = mixed_qkvzba.shape[1] if in_proj_weight is None else in_proj_weight.shape[1]
     launch = gdn_block_launch(
         num_tokens,
-        mixed_qkvzba.shape[1],
+        width,
         mixed_qkvzba.dtype,
         n_kq=n_kq,
         n_v=n_v,
@@ -1245,6 +1258,15 @@ def run_jax_gdn_block_pooled_local(
             num_tokens, *out_proj_weight.shape
         )
     )
+    fused_in_proj = (
+        in_proj_weight is not None
+        and launch.single_launch
+        and gdn_v3_wrapper.in_proj_prologue_supported(
+            num_tokens, *in_proj_weight.shape, mixed_qkvzba.dtype
+        )
+    )
+    if in_proj_weight is not None and not fused_in_proj:
+        mixed_qkvzba = _block_fp8_matmul(mixed_qkvzba, in_proj_weight, in_proj_scale)
     if launch.raw:
         qkv = b = a = mixed_qkvzba
     else:
@@ -1283,6 +1305,8 @@ def run_jax_gdn_block_pooled_local(
         norm_eps=norm_eps if launch.fused_norm else None,
         out_proj_weight=out_proj_weight if fused_out_proj else None,
         out_proj_scale=out_proj_scale if fused_out_proj else None,
+        in_proj_weight=in_proj_weight if fused_in_proj else None,
+        in_proj_scale=in_proj_scale if fused_in_proj else None,
     )
     if fused_out_proj:
         return pool, core
@@ -1298,14 +1322,18 @@ def run_jax_gdn_block_pooled_local(
         ).reshape(num_tokens, n_v * d_v)
     if out_proj_weight is None:
         return pool, normed
-    # quantized_matmul's blockwise path (linear_common._quantized_matmul_jax).
-    return pool, gmm_v2(
-        lhs=normed,
-        rhs=out_proj_weight[None],
-        group_sizes=jnp.array([num_tokens], dtype=jnp.int32),
-        rhs_scale=out_proj_scale,
+    return pool, _block_fp8_matmul(normed, out_proj_weight, out_proj_scale)
+
+
+def _block_fp8_matmul(x: jnp.ndarray, weight: jnp.ndarray, scale: jnp.ndarray):
+    """quantized_matmul's blockwise path (linear_common._quantized_matmul_jax)."""
+    return gmm_v2(
+        lhs=x,
+        rhs=weight[None],
+        group_sizes=jnp.array([x.shape[0]], dtype=jnp.int32),
+        rhs_scale=scale,
         group_offset=jnp.array([0], dtype=jnp.int32),
-        preferred_element_type=normed.dtype,
+        preferred_element_type=x.dtype,
         maybe_quantize_lhs=True,
         zero_initialize=True,
     )
@@ -1340,6 +1368,8 @@ def run_jax_gdn_block_pooled(
     prefill_ckpt_indices: jnp.ndarray | None = None,
     out_proj_weight: jnp.ndarray | None = None,
     out_proj_scale: jnp.ndarray | None = None,
+    in_proj_weight: jnp.ndarray | None = None,
+    in_proj_scale: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """run_jax_gdn_block_pooled_local sharded on the mesh's "model" axis.
 
@@ -1350,7 +1380,8 @@ def run_jax_gdn_block_pooled(
     `(num_tokens, n_v * d_v)` out_proj operand, or with `out_proj_weight` /
     `out_proj_scale` (run_jax_gdn_block_pooled_local's) the out_proj product,
     which is unreduced: it needs a single-device "model" axis, the caller
-    reducing it across ranks.
+    reducing it across ranks. With `in_proj_weight` / `in_proj_scale` too,
+    the first operand is in_proj's (replicated) input.
     """
     pool_spec = P(*([None] * recurrent_state.ndim))  # attention-shaped pool
     in_specs = (
@@ -1375,6 +1406,8 @@ def run_jax_gdn_block_pooled(
     )
     tp_size = get_mesh_shape_product(mesh, "model")
     out_spec = P(None, "model")
+    if in_proj_weight is not None and out_proj_weight is None:
+        raise ValueError("A fused in_proj needs the fused out_proj")
     if out_proj_weight is not None:
         if tp_size != 1:
             raise ValueError(
@@ -1386,6 +1419,10 @@ def run_jax_gdn_block_pooled(
         extra_args = extra_args + (out_proj_weight, out_proj_scale)
         extra_specs = extra_specs + (P("model", None), P(None, None, None, None))
         out_spec = P(None, None)
+    if in_proj_weight is not None:
+        extra_args = extra_args + (in_proj_weight, in_proj_scale)
+        extra_specs = extra_specs + (P(None, "model"), P(None, None, None, "model"))
+        in_specs = (P(None, None),) + in_specs[1:]  # in_proj's input
     mapped_fn = jax.shard_map(
         functools.partial(
             run_jax_gdn_block_pooled_local,

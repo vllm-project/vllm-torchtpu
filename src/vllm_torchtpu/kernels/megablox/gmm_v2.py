@@ -145,6 +145,13 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
             raise NotImplementedError(f"Unsupported activation function: {fuse_act}")
 
 
+# Rows of lhs quantized together. Input quantization involves reading all
+# elements in a block to compute scale value. Since this operation is very
+# memory intensive, we use a block size that is small enough to minimize memory
+# overhead but large enough to minimize compute overhead of quantization.
+LHS_QUANT_BLOCK_SIZE = 512
+
+
 def align_to(x, a):
     return pl.cdiv(x, a) * a
 
@@ -1362,11 +1369,7 @@ def make_gmm_configs(
 
     lhs_cfgs = InputConfigs(
         quant_dtype=lhs_q_dtype,
-        # Input quantization involves reading all elements in a block to compute
-        # scale value. Since this operation is very memory intensive, we use a
-        # block size that is small enough to minimize memory overhead but large
-        # enough to minimize compute overhead of quantization.
-        quant_block_size=512,
+        quant_block_size=LHS_QUANT_BLOCK_SIZE,
         dtype=lhs.dtype,
     )
 

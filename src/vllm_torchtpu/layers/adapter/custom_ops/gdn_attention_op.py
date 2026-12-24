@@ -54,6 +54,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.kernels.megablox.gmm_v2 import LHS_QUANT_BLOCK_SIZE
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -118,6 +119,13 @@ def _is_kn_block_fp8(layer: torch.nn.Module) -> bool:
         and scale.ndim == 4
         and getattr(layer, "bias", None) is None
     )
+
+
+def _fp8_linear_method() -> type:
+    """VllmFp8LinearMethodTPU; its module imports this package (custom_ops)."""
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    return VllmFp8LinearMethodTPU
 
 
 def _to_jax_ssm_state_dtype(dtype: torch.dtype) -> jnp.dtype:
@@ -393,6 +401,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     gdn_block_pooled_op: Callable[..., torch.Tensor] | None = None
     # gdn_block_pooled_op ending in out_proj's matmul (`_out_proj_operands`).
     gdn_block_out_proj_op: Callable[..., torch.Tensor] | None = None
+    # in_proj_qkvz's quant method is the FP8 linear (read while tracing).
+    _in_proj_fp8_method: bool = False
 
     # Narrowed to the layer that _create_conv1d installs.
     # pyrefly: ignore[bad-override-mutable-attribute]
@@ -590,6 +600,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             )
             self.gdn_block_pooled_op = self._build_pooled_gdn_block_op(
                 block_major=self._bm_kernel
+            )
+            self._in_proj_fp8_method = isinstance(
+                self.in_proj_qkvz.quant_method, _fp8_linear_method()
             )
             if self._out_proj_fusable():
                 self.gdn_block_out_proj_op = self._build_pooled_gdn_block_op(
@@ -945,7 +958,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         """The pooled GDN op from the fused projection output to out_proj's
         operand (`run_jax_gdn_block_pooled`): split, kernel and gated norm.
         With `out_size`, the op also takes out_proj's FP8 weight and scale
-        and returns its unreduced `[num_tokens, out_size]` product."""
+        and returns its unreduced `[num_tokens, out_size]` product; then it
+        may also take the fused in_proj's weight and scale, and its first
+        operand is in_proj's input (`_in_proj_operands`)."""
         vllm_context = get_vllm_model_wrapper_context()
         local_num_v_heads = self.num_v_heads // self.tp_size
         vllm_config = cast(VllmConfig, vllm_context.vllm_config)
@@ -977,6 +992,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             prefill_ckpt_indices: jax.Array | None = None,
             out_proj_weight: jax.Array | None = None,
             out_proj_scale: jax.Array | None = None,
+            in_proj_weight: jax.Array | None = None,
+            in_proj_scale: jax.Array | None = None,
         ) -> tuple[jax.Array, jax.Array]:
             pool = kernel_view(recurrent_state) if block_major else recurrent_state
             new_pool, output = run_jax_gdn_block_pooled(
@@ -1008,6 +1025,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 prefill_ckpt_indices=prefill_ckpt_indices,
                 out_proj_weight=out_proj_weight,
                 out_proj_scale=out_proj_scale,
+                in_proj_weight=in_proj_weight,
+                in_proj_scale=in_proj_scale,
             )
             if block_major:
                 new_pool = new_pool.reshape(recurrent_state.shape)
@@ -1348,7 +1367,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         self, hidden_states: torch.Tensor, state_pool: torch.Tensor
     ) -> torch.Tensor:
         """Fused in_proj, then one op from its output to out_proj's operand
-        (`gdn_block_pooled_op`), then out_proj; the unified pool path only."""
+        (`gdn_block_pooled_op`), then out_proj; the unified pool path only.
+        Where out_proj (and in_proj) qualify, the op runs them itself
+        (`gdn_block_out_proj_op`) and this only all-reduces its product."""
         attn_metadata = cast(
             "dict[str, _GdnAttentionMetadata]", get_forward_context().attn_metadata
         )[self.prefix]
@@ -1367,18 +1388,24 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         prefill_ckpt_offsets, prefill_ckpt_indices = self._prefill_ckpt_operands(
             attn_metadata
         )
-        mixed_qkvzba, _ = self.in_proj_qkvz(hidden_states)
         out_proj_operands = (
             self._out_proj_operands() if self.gdn_block_out_proj_op else None
         )
+        in_proj_operands = None
         if out_proj_operands is not None:
             assert self.gdn_block_out_proj_op is not None
             block_op = self.gdn_block_out_proj_op
+            in_proj_operands = self._in_proj_operands()
         else:
             assert self.gdn_block_pooled_op is not None
             block_op = self.gdn_block_pooled_op
+        if in_proj_operands is not None:
+            # The op runs in_proj itself (in the GDN kernel where it can).
+            block_input = hidden_states
+        else:
+            block_input, _ = self.in_proj_qkvz(hidden_states)
         output = block_op(
-            mixed_qkvzba,
+            block_input,
             state_pool,
             self._conv_weight_t,
             self.conv1d.bias,
@@ -1394,6 +1421,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             prefill_ckpt_offsets,
             prefill_ckpt_indices,
             *(out_proj_operands or ()),
+            *(in_proj_operands or ()),
         )
         if output.shape[0] != hidden_states.size(0):
             raise RuntimeError("GDN block op returned an incompatible output shape.")
@@ -1411,17 +1439,39 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # fp8 imports this package (custom_ops), so it is imported here.
         from vllm_torchtpu.layers.adapter.quantization.fp8 import (
             ATTN_OUT_FENCE_OP_ATTR,
-            VllmFp8LinearMethodTPU,
         )
 
         out_proj = self.out_proj
         return (
             isinstance(out_proj, RowParallelLinear)
-            and isinstance(out_proj.quant_method, VllmFp8LinearMethodTPU)
+            and isinstance(out_proj.quant_method, _fp8_linear_method())
             and out_proj.bias is None
             and out_proj.input_is_parallel
             and getattr(out_proj, ATTN_OUT_FENCE_OP_ATTR, None) is None
         )
+
+    def _in_proj_operands(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The fused in_proj's weight and scale when the block op can run its
+        matmul: the (k, n) FP8 block format quantized_matmul runs through
+        gmm_v2 (`_is_kn_block_fp8`, which `_fuse_ba_into_qkvz` required), with
+        512-row quant blocks and an ungathered output."""
+        in_proj = self.in_proj_qkvz
+        if (
+            not self._in_proj_fp8_method
+            or in_proj.gather_output
+            or not _is_kn_block_fp8(in_proj)
+        ):
+            return None
+        weight, scale = in_proj.weight, in_proj.weight_scale
+        k, n = weight.shape
+        # The kernel scales each lhs block by its own weight-scale row, so the
+        # weight's quant blocks must be gmm_v2's lhs blocks.
+        qbs = LHS_QUANT_BLOCK_SIZE
+        if k % qbs or tuple(scale.shape) != (1, k // qbs, 1, n):
+            return None
+        if scale.dtype != torch.float32:
+            return None
+        return weight, scale
 
     def _out_proj_operands(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """out_proj's weight and scale when the block op can end in its

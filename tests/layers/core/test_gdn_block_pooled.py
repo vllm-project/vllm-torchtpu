@@ -280,3 +280,81 @@ def test_block_runs_out_proj_after_a_split_launch(monkeypatch):
     assert calls["rhs_scale"] is s_out
     assert calls["maybe_quantize_lhs"] and calls["zero_initialize"]
     assert out.shape == (256, 512)
+
+
+@pytest.mark.parametrize("tokens", [16, 256])
+def test_block_runs_in_proj_in_a_single_launch_only(monkeypatch, tokens):
+    args, kw, w_out, s_out = _raw_block_operands(tokens)
+    projected = args[0]
+    hidden = jnp.ones((tokens, 512), jnp.bfloat16)
+    w_in = jnp.zeros((512, projected.shape[1]), jnp.float8_e4m3fn)
+    s_in = jnp.ones((1, 1, 1, projected.shape[1]), jnp.float32)
+    # The kernel returns out_proj's product in a single launch, else normed rows.
+    core_width = 512 if tokens <= 128 else 2 * 128
+    seen = _stub_kernel_entry(
+        monkeypatch, jnp.zeros((tokens, core_width), jnp.bfloat16)
+    )
+    monkeypatch.setattr(
+        gdn_attention.gdn_v3_wrapper, "out_proj_epilogue_supported", lambda *_: True
+    )
+    monkeypatch.setattr(
+        gdn_attention.gdn_v3_wrapper, "in_proj_prologue_supported", lambda *_: True
+    )
+    lhs_seen = []
+
+    def fake_gmm(**kwargs):
+        lhs_seen.append(kwargs["lhs"])
+        width = kwargs["rhs"].shape[-1]
+        return projected if width == projected.shape[1] else jnp.zeros((tokens, width))
+
+    monkeypatch.setattr(gdn_attention, "gmm_v2", fake_gmm)
+    gdn_attention.run_jax_gdn_block_pooled_local(
+        hidden, *args[1:], w_out, s_out, w_in, s_in, **kw, norm_eps=EPS
+    )
+    qkv = seen["args"][0]
+    if tokens <= 128:
+        # The kernel projects the input itself.
+        assert qkv is hidden and not lhs_seen
+        assert seen["kwargs"]["in_proj_weight"] is w_in
+        assert seen["kwargs"]["in_proj_scale"] is s_in
+    else:
+        # gmm_v2 projects before the block and applies out_proj after it.
+        assert lhs_seen[0] is hidden and qkv is projected
+        assert seen["kwargs"]["in_proj_weight"] is None
+
+
+def test_sharded_block_forwards_the_projection_operands(monkeypatch):
+    # The entry the layer's op calls: run_jax_gdn_block_pooled on its
+    # one-device mesh, with every optional operand the op can pass.
+    args, kw, w_out, s_out = _raw_block_operands(tokens=16)
+    hidden = jnp.ones((16, 512), jnp.bfloat16)
+    w_in = jnp.zeros((512, args[0].shape[1]), jnp.float8_e4m3fn)
+    s_in = jnp.ones((1, 1, 1, args[0].shape[1]), jnp.float32)
+    seen = _stub_kernel_entry(monkeypatch, jnp.zeros((16, 512), jnp.bfloat16))
+    for name in ("out_proj_epilogue_supported", "in_proj_prologue_supported"):
+        monkeypatch.setattr(gdn_attention.gdn_v3_wrapper, name, lambda *_: True)
+    _, out = gdn_attention.run_jax_gdn_block_pooled(
+        hidden,
+        args[1],
+        args[2],
+        None,
+        args[4],
+        args[5],
+        args[6],
+        args[8],
+        args[7],
+        args[9],
+        args[10],
+        jnp.zeros((6,), jnp.int32),
+        jnp.zeros((4, 2), jnp.int32),
+        **kw,
+        mesh=Mesh(np.asarray(jax.devices()[:1]), ("model",)),
+        norm_eps=EPS,
+        out_proj_weight=w_out,
+        out_proj_scale=s_out,
+        in_proj_weight=w_in,
+        in_proj_scale=s_in,
+    )
+    assert seen["kwargs"]["in_proj_weight"].shape == w_in.shape
+    assert seen["kwargs"]["out_proj_weight"].shape == w_out.shape
+    assert out.shape == (16, 512)
