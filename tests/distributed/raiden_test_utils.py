@@ -336,15 +336,36 @@ def sol_tp8_gdn():
     )
 
 
-def seq_on_lane_manifest(fa_shape, gdn_geometry, *, num_kv_heads, builder):
-    """Build a synthetic Qwen3.5 FA + GDN manifest for seq-on-lane tests."""
+_GDN_STATE_ITEMSIZE = {"torch.bfloat16": 2, "torch.float32": 4}
+
+
+def seq_on_lane_manifest(
+    fa_shape,
+    gdn_geometry,
+    *,
+    num_kv_heads,
+    builder,
+    block_size=8192,
+    conv_dtype="torch.bfloat16",
+    ssm_dtype="torch.float32",
+):
+    """Build a synthetic Qwen3.5 FA + GDN manifest for seq-on-lane tests:
+    one fp8 FA layer of ``fa_shape`` (head_dim 256) and one GDN layer, with
+    ``block_size``-token blocks and the GDN conv and SSM states in
+    ``conv_dtype`` and ``ssm_dtype``."""
     fa_name = "model.layers.3.self_attn.attn"
     gdn_name = "model.layers.0.linear_attn"
     tokens = fa_shape[0] * fa_shape[4]
-    blocks = tokens // 8192
-    conv = FakeTensor((blocks, 3, gdn_geometry.conv_dim), 2, dtype="torch.bfloat16")
+    blocks = tokens // block_size
+    conv = FakeTensor(
+        (blocks, 3, gdn_geometry.conv_dim),
+        _GDN_STATE_ITEMSIZE[conv_dtype],
+        dtype=conv_dtype,
+    )
     ssm = FakeTensor(
-        (blocks, gdn_geometry.local_value_heads, 128, 128), 4, dtype="torch.float32"
+        (blocks, gdn_geometry.local_value_heads, 128, 128),
+        _GDN_STATE_ITEMSIZE[ssm_dtype],
+        dtype=ssm_dtype,
     )
     named = {
         fa_name: FakeTensor(fa_shape, 1, dtype="torch.float8_e4m3fn"),
@@ -354,7 +375,7 @@ def seq_on_lane_manifest(fa_shape, gdn_geometry, *, num_kv_heads, builder):
         types.SimpleNamespace(
             layer_names=(fa_name,),
             kv_cache_spec=types.SimpleNamespace(
-                block_size=8192, num_kv_heads=num_kv_heads, head_size=256
+                block_size=block_size, num_kv_heads=num_kv_heads, head_size=256
             ),
         ),
         types.SimpleNamespace(

@@ -37,7 +37,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
 from vllm_torchtpu.layers.adapter import attention
 from vllm_torchtpu.layers.adapter.attention import PallasBatchedRPAAttentionBackend
 
-from .seq_on_lane_test_utils import SOL_LAYOUT, TP8_GDN, qwen35_manifest
+from .raiden_test_utils import SOL_LAYOUT, seq_on_lane_manifest, sol_tp8_gdn
 
 BATCHED = PallasBatchedRPAAttentionBackend
 
@@ -51,6 +51,7 @@ DECODE_BLOCK = 640  # TP8 decode
 TP1_GDN = rpm.GdnHeadGeometry(
     local_key_heads=16, local_value_heads=64, key_head_dim=128, value_head_dim=128
 )
+TP8_GDN = sol_tp8_gdn()
 
 
 @contextlib.contextmanager
@@ -107,10 +108,11 @@ def _leg_fingerprint(*, block, kernel_page, num_kv_heads, gdn):
     paged at ``kernel_page`` (two blocks, one FA and one GDN layer, with main's
     GDN state dtypes)."""
     fa_shape = (2 * block // kernel_page, 2 * num_kv_heads, 64, 4, kernel_page)
-    manifest = qwen35_manifest(
+    manifest = seq_on_lane_manifest(
         fa_shape,
         gdn,
         num_kv_heads=num_kv_heads,
+        builder=sol.build_qwen35_pool_manifest_sol,
         block_size=block,
         conv_dtype="torch.float32",
         ssm_dtype="torch.bfloat16",
