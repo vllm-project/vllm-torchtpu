@@ -293,7 +293,14 @@ def get_kv_cache_shape(
     )
 
 
-def _ragged_paged_attention_kernel(*args, **kwargs):
+def _ragged_paged_attention_kernel(*args, decode_page_table_dma=False, **kwargs):
+    if decode_page_table_dma:
+        # The page table comes in HBM after the scalar prefetches, and its SMEM copy
+        # (see start_page_table_copy) and DMA semaphores after the other scratch.
+        kv_lens, cu_q_lens, distribution, page_indices_hbm, *refs = args
+        *refs, page_indices_smem, page_table_sems = refs
+        args = (kv_lens, page_indices_smem, cu_q_lens, distribution, *refs)
+        kwargs["page_table_dma"] = (page_indices_hbm, page_table_sems)
     distribution_ref = args[3]
     start_seq_idx, end_seq_idx = kwargs["case"].get_range(distribution_ref)
 
@@ -368,6 +375,7 @@ def _ragged_paged_attention_kernel_loop(
     bkv_csz,  # bkv compute size
     case: RpaCase = RpaCase.MIXED,
     decode_row_pairs: bool = False,
+    page_table_dma=None,
     debug_mode: bool = False,
 ):
     assert q_hbm_ref.shape == o_hbm_ref.shape
@@ -682,8 +690,9 @@ def _ragged_paged_attention_kernel_loop(
                 n_grp = n_full // _DECODE_FETCH_UNROLL
                 lax.fori_loop(0, n_grp, full_pages, 0)
                 lax.fori_loop(n_grp * _DECODE_FETCH_UNROLL, n_full, full_page, 0)
+                # At most the row's last entry, the end of its copy in a decode call.
                 fetch_page(
-                    jnp.minimum(n_full, num_page_indices - 1 - page_indices_offset),
+                    jnp.minimum(n_full, pages_per_seq - 1 - kv_p_start),
                     bkv_sz_frm_cache - n_full * page_size,
                 )
             for i in range(0 if case == RpaCase.DECODE else bkv_p):
@@ -1330,10 +1339,54 @@ def _ragged_paged_attention_kernel_loop(
             start = pl.multiple_of(p * page_rows, page_rows)
             buf[pl.ds(start, page_rows)] = jnp.zeros((page_rows, head_dim), jnp.uint32)
 
+    def start_page_table_copy(lo, hi, sem_idx):
+        # Rows [lo, hi)'s page-table entries up to kv_len, HBM to SMEM: a row's
+        # live pages, not the whole pages_per_seq-wide row a scalar prefetch copies.
+        # One entry more than its pages: a zero-sized partial-page fetch at a page
+        # boundary reads the next (see _fetch_bkv). Returns the copy's wait.
+        page_indices_hbm_ref, page_table_sems = page_table_dma
+        sem = page_table_sems.at[sem_idx]
+        u = _PAGE_TABLE_DMA_UNIT
+
+        def row(s, total):
+            # Whole tiles of the row, from its start.
+            n = cdiv(kv_lens_ref[s], page_size) + 1
+            n = pl.multiple_of(jnp.minimum((n + u - 1) // u * u, pages_per_seq), u)
+            off = pl.multiple_of(s * pages_per_seq, u)
+            _async_copy(
+                page_indices_hbm_ref.at[pl.ds(off, n)],
+                page_indices_ref.at[pl.ds(off, n)],
+                sem,
+                wait=False,
+            )
+            return total + n
+
+        total = pl.multiple_of(lax.fori_loop(lo, hi, row, jnp.int32(0)), u)
+
+        def wait():
+            @pl.when(total > 0)
+            def _():
+                _async_copy(
+                    page_indices_hbm_ref.at[pl.ds(0, total)],
+                    page_indices_ref.at[pl.ds(0, total)],
+                    sem,
+                    wait=True,
+                )
+
+        return wait
+
     def decode_prologue():
         # Every buffer may hold anything at first (see clear_stale_kv).
         for i in range(num_bkv_bufs):
             bkv_update_ids_ref[bkv_live_ids + i] = bkv_sz
+
+        if page_table_dma is not None:
+            # The first kv_lookahead blocks are from the first kv_lookahead rows at
+            # most.
+            head_end = jnp.minimum(start_seq_idx + kv_lookahead, end_seq_idx)
+            wait_head = start_page_table_copy(start_seq_idx, head_end, 0)
+            wait_rest = start_page_table_copy(head_end, end_seq_idx, 1)
+            wait_head()
 
         if decode_batched_qo:
             decode_qo_copy(out=False, wait=False)
@@ -1354,6 +1407,8 @@ def _ragged_paged_attention_kernel_loop(
 
         if decode_batched_qo:
             decode_qo_copy(out=False, wait=True)
+        if page_table_dma is not None:
+            wait_rest()
 
     def process_decode(seq_idx=seq_idx):
         kv_len = kv_lens_ref[seq_idx]
@@ -2015,6 +2070,12 @@ _DECODE_FETCH_UNROLL = 8
 # Compute consecutive one-block decode rows two at a time (where the decode stage
 # allows it, see decode_row_pairs). The arithmetic is the same either way.
 _DECODE_ROW_PAIRS = True
+# Decode calls copy each row's page-table entries up to its kv_len to SMEM (DMAs
+# in the prologue) instead of scalar-prefetching every row's pages_per_seq entries
+# (128 KiB at 32 rows x 1024). Mosaic moves the 1-D int32 table in tiles of 512
+# bytes, the unit of a row's copy.
+_DECODE_PAGE_TABLE_DMA = True
+_PAGE_TABLE_DMA_UNIT = 128
 # A call whose queries and new KV rows take at most this many bytes (every decode
 # bucket) reserves only its scratch plus _SMALL_CALL_VMEM_HEADROOM_BYTES (Mosaic's
 # temporaries and spills) instead of all of VMEM: XLA keeps a call's VMEM limit
@@ -2388,13 +2449,29 @@ def ragged_paged_attention(
                 vmem_limit_bytes, scratch_vmem_bytes + _SMALL_CALL_VMEM_HEADROOM_BYTES
             )
 
-        scalar_prefetches = (
-            kv_lens,
-            # TODO: can we use ragged page_indices to save some smem?
-            page_indices,
-            cu_q_lens,
-            distribution,
+        # Measured on v7 only.
+        decode_page_table_dma = (
+            _DECODE_PAGE_TABLE_DMA
+            and case == RpaCase.DECODE
+            and tpu_version >= 7
+            and pages_per_seq % _PAGE_TABLE_DMA_UNIT == 0
+            and not debug_mode
         )
+        if decode_page_table_dma:
+            scalar_prefetches = (kv_lens, cu_q_lens, distribution)
+            in_specs = [pl.BlockSpec(memory_space=pltpu.HBM), *in_specs]
+            scratch_shapes += [
+                pltpu.SMEM(page_indices.shape, page_indices.dtype),
+                pltpu.SemaphoreType.DMA((2,)),
+            ]
+        else:
+            scalar_prefetches = (
+                kv_lens,
+                # TODO: can we use ragged page_indices to save some smem?
+                page_indices,
+                cu_q_lens,
+                distribution,
+            )
 
         scope_name = (
             f"RPA{case.symbol}-p_{page_size}-bq_{bq_sz}_{bq_csz}-bkv_{bkv_sz}_{bkv_csz}"
@@ -2421,6 +2498,7 @@ def ragged_paged_attention(
                 bkv_csz=bkv_csz,
                 case=case,
                 decode_row_pairs=decode_row_pairs,
+                decode_page_table_dma=decode_page_table_dma,
                 debug_mode=debug_mode,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -2461,6 +2539,11 @@ def ragged_paged_attention(
             def run(scalar_prefetches, q, kv, kv_cache):
                 return kernel(
                     *scalar_prefetches,
+                    *(
+                        [pltpu.with_memory_space_constraint(page_indices, pltpu.HBM)]
+                        if decode_page_table_dma
+                        else []
+                    ),
                     pltpu.with_memory_space_constraint(q, pltpu.HBM),
                     pltpu.with_memory_space_constraint(kv, pltpu.HBM),
                     pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
@@ -2468,7 +2551,8 @@ def ragged_paged_attention(
         else:
             # TODO: v6 has issues with pinning aliased memory.
             def run(scalar_prefetches, q, kv, kv_cache):
-                return kernel(*scalar_prefetches, q, kv, kv_cache)
+                extra = [page_indices] if decode_page_table_dma else []
+                return kernel(*scalar_prefetches, *extra, q, kv, kv_cache)
 
         return run(scalar_prefetches, q, kv, kv_cache)
 

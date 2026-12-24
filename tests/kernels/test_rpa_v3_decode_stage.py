@@ -201,3 +201,55 @@ def test_decode_row_pairs_are_bit_exact(sliding_window, num_seqs, monkeypatch):
     (out_a, cache_a), (out_b, cache_b) = run(True), run(False)
     np.testing.assert_array_equal(out_a, out_b)
     np.testing.assert_array_equal(cache_a, cache_b)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("sliding_window", [None, 100])
+@pytest.mark.parametrize("num_seqs", [1, 8, 9])
+@pytest.mark.parametrize("pages_per_seq", [128, 256])
+@pytest.mark.parametrize("skip_kv_update", [False, True])
+def test_decode_page_table_dma_is_bit_exact(
+    sliding_window, num_seqs, pages_per_seq, skip_kv_update, monkeypatch
+):
+    """Copying each row's live page-table entries gives the scalar prefetch's result."""
+    _require_tpu()
+    rng = np.random.default_rng(3)
+    dtype = jnp.bfloat16
+    num_q_heads, num_kv_heads, head_dim, page_size = 4, 1, 128, 16
+    # Rows of 1 to 130 pages: the copy's 128-entry units, whole and partial, and
+    # rows ending on a page boundary (128 pages: one entry past a whole unit).
+    kv_lens = rng.integers(1, min(130, pages_per_seq) * page_size, num_seqs)
+    kv_lens[0] = 1
+    kv_lens[-1] = min(128, pages_per_seq - 1) * page_size
+    total_pages = num_seqs * pages_per_seq + 3
+    cache_shape = K.get_kv_cache_shape(
+        total_pages, page_size, num_kv_heads, head_dim, dtype
+    )
+    args = (
+        jnp.asarray(rng.standard_normal((num_seqs, num_q_heads, head_dim)), dtype),
+        jnp.asarray(rng.standard_normal((num_seqs, num_kv_heads, head_dim)), dtype),
+        jnp.asarray(rng.standard_normal((num_seqs, num_kv_heads, head_dim)), dtype),
+        jnp.asarray(rng.standard_normal(cache_shape), dtype),
+        jnp.asarray(kv_lens, jnp.int32),
+        jnp.asarray(
+            rng.permutation(total_pages)[: num_seqs * pages_per_seq], jnp.int32
+        ),
+        jnp.arange(num_seqs + 1, dtype=jnp.int32),
+        jnp.asarray([num_seqs] * 3, jnp.int32),
+    )
+
+    def run(page_table_dma):
+        monkeypatch.setattr(K, "_DECODE_PAGE_TABLE_DMA", page_table_dma)
+        # The switch is read at trace time and is not part of jit's cache key.
+        jax.clear_caches()
+        out, cache = K.ragged_paged_attention(
+            *[jnp.copy(a) for a in args],
+            sm_scale=head_dim**-0.5,
+            sliding_window=sliding_window,
+            skip_kv_update=skip_kv_update,
+        )
+        return np.asarray(out, np.float32), np.asarray(cache, np.float32)
+
+    (out_a, cache_a), (out_b, cache_b) = run(True), run(False)
+    np.testing.assert_array_equal(out_a, out_b)
+    np.testing.assert_array_equal(cache_a, cache_b)
