@@ -181,7 +181,9 @@ class KimiDecoder:
                         2 * fuller[0] <= compiled
                         and below // 2 < fuller[1]
                         and compiled <= max(ops.batch_sizes)
-                        and supports_spec_tokens(compiled, k, self.groups, ops.dsa is not None)
+                        and supports_spec_tokens(
+                            compiled, k, self.groups, ops.dsa is not None
+                        )
                     ):
                         shapes.add((compiled, k + 1))
             elif k and (b >= 2 or k == 3):
@@ -1265,6 +1267,7 @@ class KimiDecoder:
             defer_states=not block and self._defers_states(compiled, k),
             packet=packet,
             row_slots=tuple(entry[0] for entry in entries),
+            aux_reads=self.draft.aux_reads,
         )
         states, emitted, self.control = self.draft.step_batched(
             states,
@@ -1360,6 +1363,7 @@ class KimiDecoder:
                 masked_ops=True,
                 block=self.block,
                 deferred_states=deferred,
+                aux_reads=self.draft.aux_reads if self.draft is not None else None,
             )
             if self.draft is not None:
                 calls.extend(
@@ -1481,6 +1485,7 @@ class KimiDecoder:
                     defer_states=not block and self._defers_states(requests, rows_per),
                     packet=packet,
                     row_slots=(0,) * requests,
+                    aux_reads=self.draft.aux_reads,
                 )
                 states, emitted, self.control = self.draft.step_batched(
                     states,

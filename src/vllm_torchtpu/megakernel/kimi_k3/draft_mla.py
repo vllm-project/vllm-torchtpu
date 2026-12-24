@@ -275,6 +275,8 @@ class MlaDsparkDraft:
         """Tokens in the draft's rows (``DsparkDraft.takes_rows``)."""
         return False
 
+    aux_reads = None  # every aux row (DsparkDraft.aux_reads)
+
     def chained_operand(self, control_state, vectors, modes) -> None:
         """No next verify operand (``DsparkDraft.chained_operand``)."""
         return None

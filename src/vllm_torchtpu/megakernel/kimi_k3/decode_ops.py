@@ -926,6 +926,7 @@ class DecodeOps:
         masked_ops: bool = False,
         block: bool = False,
         deferred_states: tuple[tuple[int, int], ...] = (),
+        aux_reads=None,
     ) -> list:
         """The configured primary decoder graphs, using shape-only operands.
         ``synthetic_rates``: the rates, or ``drafts -> rates`` (per draft
@@ -935,7 +936,8 @@ class DecodeOps:
         the block verify ops. ``deferred_states``: the batched verify shapes
         whose (non-block) op defers its recurrent KDA states (to the draft, or
         chained to the next verify, :meth:`chains_states`, which also compiles
-        the commit :meth:`settle_states` runs)."""
+        the commit :meth:`settle_states` runs). ``aux_reads``: as
+        :meth:`verify_batched`'s, for the greedy batched verifies."""
         from vllm_torchtpu.megakernel.compilation import CompileCall
 
         operands = self._operands()
@@ -1066,6 +1068,7 @@ class DecodeOps:
                         sampled,
                         not sampled and deferred,
                         not sampled and carried,
+                        None if sampled else aux_reads,
                     )
                 )
                 if not sampled:
@@ -1342,6 +1345,7 @@ class DecodeOps:
         block=False,
         defer_states=False,
         carry_states=False,
+        aux_reads=None,
     ) -> Any:
         """A speculative verify of ``requests`` sequences of ``rows_per``
         tokens each (kernel ``sequence_rows``): each group starts from its
@@ -1379,6 +1383,7 @@ class DecodeOps:
         key += ("defer_states",) if defer_states else ()
         key += ("carry_states",) if carry_states else ()
         key += ("chained",) if chained else ()
+        key += (("aux_reads", aux_reads),) if aux_reads is not None else ()
         if key in self._ops:
             return self._ops[key]
         rows, paged, names = requests * rows_per, self.paged, self.names
@@ -1391,6 +1396,8 @@ class DecodeOps:
             sequence_rows=rows_per,
             aux_hidden_layers=tuple(aux_layers),
         )
+        if aux_reads is not None:
+            options["aux_reads"] = aux_reads
         pool_map, owner_table = self.pool_map, self.owner_table
         pools = len(self.unified_pools)
         index = int(self.index_cache is not None)
@@ -1402,6 +1409,11 @@ class DecodeOps:
             self.attention_dp == 2
             and (requests, rows_per)
             in kernel_config.active().verify_aux_transpose_shapes
+        )
+        transpose_logits = (
+            self.attention_dp == 2
+            and (requests, rows_per)
+            in kernel_config.active().verify_logits_transpose_shapes
         )
 
         if defer_states:  # _deferred_operands
@@ -1482,7 +1494,11 @@ class DecodeOps:
                 **({"stacked_norms": STACKED_FAMILIES} if defer_states else {}),
             )
             if placed is not None:
-                logits = logits[placed]
+                logits = (
+                    from_dp_group_rows(logits, self.attention_dp)
+                    if transpose_logits
+                    else logits[placed]
+                )
                 aux = (
                     from_dp_group_rows(aux, self.attention_dp, axis=1)
                     if transpose_aux
@@ -1574,6 +1590,7 @@ class DecodeOps:
         defer_states=False,
         packet=None,
         row_slots=None,
+        aux_reads=None,
     ):
         """Batched verify/accept/commit with only persistent state live out:
         ``(logits, aux, decisions, accepted)``. ``defer_states`` (attention
@@ -1586,7 +1603,12 @@ class DecodeOps:
         state, modes)``, built by the caller's op (not with ``bank``).
         ``row_slots``: each plan row's KDA slot (the host's plan); a chained
         verify whose shape and row slots are the last one's continues from its
-        post-states, any other first commits them (:meth:`settle_states`)."""
+        post-states, any other first commits them (:meth:`settle_states`).
+        ``aux_reads``: what each rank's reader of the aux rows takes of them
+        (the draft's ``aux_reads``; the stack's, in the decoder's row order: a
+        DP group's requests are its rows), or None for every row. With it the
+        returned aux, though replicated in form, may hold on each device only
+        what that device's reader takes: read it only there."""
         block = bank is not None
         shape = (requests, rows_per)
         carry = not (block or defer_states) and self._carries_kda_commit(*shape)
@@ -1605,6 +1627,7 @@ class DecodeOps:
             block,
             defer_states,
             carry,
+            aux_reads,
         )
         chained = defer_states and self.chains_states(requests, rows_per)
         chained_rows = None

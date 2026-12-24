@@ -69,10 +69,14 @@ def _run(
     early_setup=False,
     final_groups=False,
     triple_passes=False,
+    reduced_visits=False,
+    route_picks=None,
+    two_row_passes=False,
     **constants,
 ):
     """The stream's output bits; with ``final_groups`` also each 4-token group's
-    rows as ``final_groups`` handed them over."""
+    rows as ``final_groups`` handed them over. ``route_picks``: the stream's, as
+    arrays (passed as VMEM refs)."""
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
@@ -96,6 +100,7 @@ def _run(
 
     monkeypatch.setattr(stream, "pl", StrideZeroAsOneRow())
     m, slots = inputs[0].shape[0], stream.SLOTS
+    n_picks = 0 if route_picks is None else len(route_picks)
 
     def kernel(
         latent,
@@ -105,9 +110,9 @@ def _run(
         totals,
         gate_up_hbm,
         down_hbm,
-        out,
         *refs,
     ):
+        picks, (out, *refs) = refs[:n_picks], refs[n_picks:]
         sent = refs[0] if final_groups else None
         gate_up, down, semaphores = refs[-3:]
 
@@ -131,7 +136,8 @@ def _run(
             expert_input_size=layout.K, expert_width=layout.NSL * layout.WS,
             expert_output_size=layout.K, sixteen_row_passes=sixteen_row_passes,
             early_setup=early_setup,
-            triple_passes=triple_passes,
+            triple_passes=triple_passes, reduced_visits=reduced_visits,
+            route_picks=tuple(picks) if picks else None, two_row_passes=two_row_passes,
             final_groups=(4, hand_over) if final_groups else None,
         )  # fmt: skip
 
@@ -139,7 +145,7 @@ def _run(
     call = pl.pallas_call(
         kernel,
         out_shape=[jax.ShapeDtypeStruct((m, 4096), jnp.float32)] * (1 + final_groups),
-        in_specs=[vmem] * 5 + [hbm] * 2,
+        in_specs=[vmem] * 5 + [hbm] * 2 + [vmem] * n_picks,
         out_specs=[vmem] * (1 + final_groups),
         scratch_shapes=[
             pltpu.VMEM((slots, layout.NSL, layout.GU_ROWS, 2 * layout.WS), jnp.uint32),
@@ -149,7 +155,7 @@ def _run(
         interpret=pltpu.InterpretParams(),
     )
     latent, *rest = inputs
-    results = call(jnp.asarray(latent, jnp.bfloat16), *rest)
+    results = call(jnp.asarray(latent, jnp.bfloat16), *rest, *(route_picks or ()))
     outputs = [np.asarray(o).view(np.uint32) for o in results]
     return outputs if final_groups else outputs[0]
 
@@ -192,6 +198,25 @@ def test_sixteen_row_passes_match_eight_row_passes(
     np.testing.assert_array_equal(sixteen, eight)
 
 
+def test_two_row_passes_match_one_and_two_row_passes(monkeypatch):
+    """With two_row_passes, the gathered path's 1-row visits run the 2-row pass with
+    a padding row and give the 1-row passes' bits (WIDE_ROW_PACK_ROWS=(1, 2), each
+    visit a pass of exactly its rows); ROW_PACK_MAX_M=0 puts 40 tokens above the
+    1- and 2-row packs, as at 192 and 256 rows."""
+    inputs = _inputs(40, 30, seed=11)
+    _, selections, _, counts = inputs[:4]
+    routes = np.concatenate([selections[t, : counts[t, 0]] for t in range(40)])
+    rows = np.bincount(routes)
+    assert (rows == 1).any() and (rows == 2).any()  # both visit kinds the pass takes
+    common = dict(
+        sixteen_row_passes=True, triple_passes=True, PRECOPY_MAX=8, ROW_PACK_MAX_M=0
+    )
+    exact = _run(monkeypatch, inputs, WIDE_ROW_PACK_ROWS=(1, 2), **common)
+    padded = _run(monkeypatch, inputs, two_row_passes=True, **common)
+    assert np.abs(exact.view(np.float32)).sum() > 0
+    np.testing.assert_array_equal(padded, exact)
+
+
 @pytest.mark.parametrize("precopy_max", [128, 8])
 def test_early_setup_keeps_the_bits(monkeypatch, precopy_max):
     """The shortened setup (first loads at the token table, used token rows only,
@@ -210,6 +235,99 @@ def test_early_setup_keeps_the_bits(monkeypatch, precopy_max):
             PRECOPY_MAX=precopy_max,
         )
         np.testing.assert_array_equal(early, base)
+
+
+def test_reduced_visits_keep_the_bits(monkeypatch):
+    """The gathered path's early setup with the reduced visit list (its later ring
+    loads' experts from the list's lanes) gives the same bits as with the vector one."""
+    inputs = _inputs(40, 30, seed=7)
+    vector = _run(
+        monkeypatch, inputs, sixteen_row_passes=True, early_setup=True, PRECOPY_MAX=8
+    )
+    reduced = _run(
+        monkeypatch, inputs, sixteen_row_passes=True, early_setup=True,
+        reduced_visits=True, PRECOPY_MAX=8,
+    )  # fmt: skip
+    np.testing.assert_array_equal(reduced, vector)
+
+
+def _as_picks(inputs, seed):
+    """The routes of ``inputs`` as the stream's ``route_picks`` (one 128-token half):
+    each token's slots at random pick positions in slot order, the picks between them
+    local ids it does not own."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_layout as layout
+
+    _, selections, probabilities, counts, totals = inputs[:5]
+    rng = np.random.default_rng(seed)
+    m = selections.shape[0]
+    local = rng.integers(0, layout.EXPERTS, (SELECTIONS, 128)).astype(np.int32)
+    picked = rng.random((SELECTIONS, 128)).astype(np.float32)
+    owned = np.zeros((SELECTIONS, 128), np.int32)
+    total = np.ones((8, 128), np.float32)
+    for t in range(m):
+        count = counts[t, 0]
+        at = np.sort(rng.choice(SELECTIONS, count, replace=False))
+        local[at, t], picked[at, t] = selections[t, :count], probabilities[t, :count]
+        owned[at, t] = 1
+        total[0, t] = totals[t, 0]
+    return local, picked, owned, total
+
+
+def test_route_picks_keep_the_bits(monkeypatch):
+    """The gathered path fed the routes as picks (route_picks) gives the bits of the
+    per-token slots."""
+    inputs = _inputs(40, 30, seed=7)
+    slots = _run(
+        monkeypatch, inputs, sixteen_row_passes=True, early_setup=True, PRECOPY_MAX=8
+    )
+    picks = _run(
+        monkeypatch, inputs, sixteen_row_passes=True, early_setup=True,
+        route_picks=_as_picks(inputs, seed=3), PRECOPY_MAX=8,
+    )  # fmt: skip
+    np.testing.assert_array_equal(picks, slots)
+
+
+def test_group_order_of_route_picks():
+    """final_groups' order from the routes as picks (route_picks) is the order the
+    per-token slots give."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_stream as stream
+
+    m = 40
+    inputs = _inputs(m, 30, seed=11)
+    _, selections, _, counts, _ = inputs[:5]
+
+    def kernel(selections, counts, *refs):
+        picks, (by_slots, by_picks) = refs[:4], refs[4:]
+        routes = (m, 4, selections[...], counts[...][:, 0])
+        stream._group_order(*routes, by_slots, 0)
+        stream._group_order(*routes, by_picks, 0, picks=picks)
+
+    order = jax.ShapeDtypeStruct((8, 128), jnp.int32)
+    by_slots, by_picks = pl.pallas_call(kernel, out_shape=[order] * 2, interpret=True)(
+        selections, counts, *_as_picks(inputs, seed=5)
+    )
+    by_slots, by_picks = np.asarray(by_slots)[:2], np.asarray(by_picks)[:2]
+    assert len(set(by_slots[1, : m // 4])) > 2
+    np.testing.assert_array_equal(by_picks, by_slots)
+
+
+def test_route_picks_hand_over_the_final_rows(monkeypatch):
+    """The gathered path fed the routes as picks hands over each 4-token group's
+    final rows, and gives the per-token slots' output bits."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels.routed_expert_layout import K
+
+    inputs = _inputs(40, 30, seed=11)
+    base = _run(monkeypatch, inputs, final_groups=True, PRECOPY_MAX=8)[0]
+    out, sent = _run(
+        monkeypatch, inputs, final_groups=True, route_picks=_as_picks(inputs, seed=5),
+        PRECOPY_MAX=8,
+    )  # fmt: skip
+    np.testing.assert_array_equal(out, base)
+    np.testing.assert_array_equal(sent[:, :K], base[:, :K])
 
 
 @pytest.mark.parametrize("m", [72, 192, 256])
@@ -260,9 +378,10 @@ def test_token_table_lists_each_experts_tokens(m):
         assert tokens[: len(picked), e].tolist() == picked
 
 
+@pytest.mark.parametrize("form", ["_visit_list_vector", "_visit_list_reduced"])
 @pytest.mark.parametrize("touched", [0, 1, 37, 112])
-def test_visit_list_holds_the_touched_experts(touched):
-    """The gathered path's vector visit list: the experts with tokens in ascending id,
+def test_visit_list_holds_the_touched_experts(touched, form):
+    """The gathered path's vector visit lists: the experts with tokens in ascending id,
     then zeros (a valid id after the last visit), and their number."""
     import jax
     import jax.numpy as jnp
@@ -276,7 +395,7 @@ def test_visit_list_holds_the_touched_experts(touched):
     counts = np.zeros((1, 128), np.int32)
     counts[0, ids] = rng.integers(1, 9, touched)
     table = pl.pallas_call(
-        lambda counts_row, table: stream._visit_list_vector(counts_row[...], table),
+        lambda counts_row, table: getattr(stream, form)(counts_row[...], table),
         out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int32),
         interpret=pltpu.InterpretParams(),
     )(counts)

@@ -327,6 +327,27 @@ def test_dcp16_b64x4_verify_passes_carry_the_parity(monkeypatch):
     assert (form.carry, form.stop, form.seeded) == (False, "any", True)
 
 
+def test_dcp16_b32x4_b48x4_and_b64x4_verifies_select_in_tile_parts(monkeypatch):
+    """Attention DP2's B32x4, B48x4 and B64x4 verifies (dsa_select_tile_parts_shapes)
+    send the first round and the gathered keys of their one seeded pass in runs of
+    packet tiles; their carried passes and plain B96 do not."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select, mla_dcp
+
+    monkeypatch.setattr(mla_dcp, "GROUP", 16)
+    monkeypatch.setattr(dsa_select, "STOP", True)
+    monkeypatch.setattr(dsa_select, "PACK16", True)
+    monkeypatch.setattr(dsa_select, "PACKED_UNROLL", 4)
+    config = dsa_select._config().replace(
+        attention_dp=2, dcp_group=16, dsa_select_window_gather=30, dsa_select_seeds=True
+    )
+    monkeypatch.setattr(dsa_select, "_config", lambda: config)
+    for rows in (64, 96, 128):
+        form = dsa_select.select_form(rows, 9216, 1, 4, seeded=True)
+        assert (form.tile_parts, form.seeded, form.wire) == (True, True, "pack16")
+    assert not dsa_select.select_form(64, 9216, 2, 4, seeded=True).tile_parts
+    assert not dsa_select.select_form(96, 9216, 1, 1, seeded=True).tile_parts
+
+
 def test_dcp16_eight_row_verifies_take_the_listed_window_form(monkeypatch):
     """Attention DP2's B4x4 and B2x8 verifies (8 group rows, dsa_select_window_shapes)
     take the window form with 6-bit digits and seeds; other 8-row calls keep theirs."""
@@ -1123,6 +1144,59 @@ def test_seeded_window_select_in_carried_passes_has_no_races():
         form=form,
         words=True,
         passes=2,
+        seeds=SEED_MODES["exact"],
+    )
+
+
+# Rows whose packets hold several 8-row tiles: two of 16-row packets at 48 rows, two and
+# one of 24-row packets at 96 and two and two of 32-row packets at 128 (with a mark
+# bound, as at the B48x4 and B64x4 verifies).
+TILE_PART_POINTS = [
+    ((48, 512, [9000, 3000, 30000, 2100], "normal"), False),
+    ((48, 512, [9000, 3000, 30000, 2100], "ties"), False),
+    ((64, 512, [7000, 2100, 20000, 2048], "normal"), True),
+    ((96, 512, [5000, 2047, 2048, 9999], "exact"), True),
+    ((128, 512, [3000, 2100, 4097, 2048], "ties"), True),
+]
+
+
+def _tile_parts_form(mark_bound=False, slots=8):
+    import dataclasses
+
+    return dataclasses.replace(
+        _seeded_form("pack16"), tile_parts=True, mark_bound=mark_bound, compact=slots
+    )
+
+
+@pytest.mark.parametrize("mode", ["exact", "coarse", "mixed"])
+def test_seeded_window_select_in_tile_parts_is_the_reference(mode):
+    """The seeded form with round 0 and the gathered keys after it in runs of packet
+    tiles, whatever the seeds (rows outside a fine bin go on through round 1 and the
+    gathered keys' resend): exact, ties included, each row leaving its threshold key."""
+    for point, mark_bound in TILE_PART_POINTS:
+        _select_on_ranks(
+            8, [point], form=_tile_parts_form(mark_bound), seeds=SEED_MODES[mode]
+        )
+
+
+def test_seeded_window_select_in_tile_parts_counts_every_plane_past_its_slots():
+    """Two candidate slots: members past them in one run mark that run's gathered keys
+    as overflowed and count every plane after: exact, ties included."""
+    for point, mark_bound in TILE_PART_POINTS[:2]:
+        _select_on_ranks(
+            8,
+            [point],
+            form=_tile_parts_form(mark_bound, slots=2),
+            seeds=SEED_MODES["near"],
+        )
+
+
+def test_seeded_window_select_in_tile_parts_has_no_races():
+    _select_on_ranks(
+        8,
+        [TILE_PART_POINTS[0][0]],
+        races=True,
+        form=_tile_parts_form(),
         seeds=SEED_MODES["exact"],
     )
 

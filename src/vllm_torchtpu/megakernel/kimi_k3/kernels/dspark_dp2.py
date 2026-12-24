@@ -96,6 +96,7 @@ SHARD_VOCAB = 5120  # TP32 vocabulary rows per shard
 VOCAB = 2 * SHARD_VOCAB  # vocabulary rows per rank: TP32 shards i and i + 16
 LM_CHUNK = 256  # LM head columns per chunk (the MLP quarter buffers)
 LM_CHUNKS = VOCAB // LM_CHUNK  # 40
+LM_CHUNK_PIECES = 2  # row pieces an LM head chunk is copied in at draft_lm_chunk_piece_shapes (one semaphore)
 FC_PIECE = 1792  # fc rows staged at a time: 5 per TP32 quarter, each inside one aux layer (7168 = 4 pieces)
 MLP_QUARTER = MLP_PADDED // 2  # 256 MLP channels per step (two per 512-padded TP32 half)
 SLAB_COMMIT_ROWS = 16  # ring rows a slab commit copy writes: one BF16 (16, 128) tile
@@ -103,6 +104,9 @@ DEEP_RING_BUFFERS = 4  # ring slices in flight at draft_deep_ring_shapes (else 2
 LENT_W2T_DOWN = 5  # down chunks the raw w2t buffer lends (draft_lent_projection_shapes), with one o chunk
 LENT_LOGITS_O = 4  # o chunks the raw logits buffer lends (draft_lent_projection_shapes)
 ARGMAX_FIELDS = 8  # rows of a verify argmax packet sent as field rows (draft_field_row_argmax_shapes): one int32 tile
+# The host peers (rank ^ offset) a reduction's host gather sends this rank's chunk to at draft_chip_gather_shapes, one
+# core of each other chip of the host, each relaying it to its sibling: the same core (2, 4, 6) or the other (3, 5, 7).
+CHIP_GATHER_PEERS = (3, 5, 7)
 
 VMEM_NAMES = (
     "ln1", "ln2", "qnorm", "kvnorm", "hidden_norm", "final_norm", "mask_embed",
@@ -133,6 +137,30 @@ def _lanes_to_rows(columns, count):
 def _rows_to_lanes(rows, count):
     """Inverse of :func:`_lanes_to_rows`: ``rows [k, 128]`` -> ``[count, 128]``, row ``r`` lane ``r``."""
     return jnp.pad(rows, ((0, 128 - rows.shape[0]), (0, 0))).T[:count]
+
+
+def fc_aux_pieces(local_host: int, hidden: int) -> list[tuple[int, int]]:
+    """(aux layer, first column) of the ``FC_PIECE`` aux columns of its DP group's rows that each fc piece of a rank
+    on local host ``local_host`` contracts, in stream order: its TP32 quarters ``2 local_host`` and ``2 local_host +
+    1``, each piece inside one aux layer."""
+    return [divmod((2 * local_host + k) * FC_IN + piece * FC_PIECE, hidden)
+            for k in range(2) for piece in range(FC_IN // FC_PIECE)]
+
+
+def aux_reads(hidden: int) -> tuple[tuple[tuple[int, int, int], ...], ...]:
+    """Per local host, the (aux layer, first column, columns) spans of its DP group's aux rows that its ranks read
+    (:func:`fc_aux_pieces`, adjacent pieces merged): all a verify's aux output must hold for this draft
+    (``decode_megakernel.stack``'s ``aux_reads``)."""
+    reads = []
+    for local_host in range(2):
+        spans: list[tuple[int, int, int]] = []
+        for layer, lo in fc_aux_pieces(local_host, hidden):
+            if spans and spans[-1][0] == layer and spans[-1][1] + spans[-1][2] == lo:
+                spans[-1] = (layer, spans[-1][1], spans[-1][2] + FC_PIECE)
+            else:
+                spans.append((layer, lo, FC_PIECE))
+        reads.append(tuple(spans))
+    return tuple(reads)
 
 
 # --------------------------------------------------------------------------
@@ -361,6 +389,45 @@ class _StateCommit:
         jax.lax.while_loop(lambda retired: retired < self.counters[self.TOTAL], step, self.counters[self.RETIRE])
 
 
+class _ChipGather:
+    """One row half of a reduction's host gather by chip (draft_chip_gather_shapes): this rank's chunk (the slot
+    ``slot_of(lane)``) goes to one core of each other chip of the host (``CHIP_GATHER_PEERS``) and to the sibling
+    core, and each chunk received from another chip is relayed to the sibling as it lands. Every chunk lands in the
+    slot the direct gather's seven copies fill, each crossing a chip-to-chip link once, not twice. Semaphore ``base +
+    o`` carries the chunk ``o`` lanes away, as in the direct gather; ``remote(src, dst, index, offset)`` is the copy
+    to ``rank ^ offset``. ``landed(index, slot)``, if given, runs before each wait for the chunk into ``slot`` on
+    semaphore ``index`` (the state commit pumps there)."""
+
+    def __init__(self, remote, slot_of, lane, base, landed=None):
+        own = slot_of(lane)
+        self.direct = [remote(own, own, base + o, o) for o in CHIP_GATHER_PEERS]
+        self.sibling = remote(own, own, base + 1, 1)
+        # The sibling's slot for chunk lane ^ o is o ^ 1 lanes from it.
+        self.relays = [remote(slot_of(lane ^ o), slot_of(lane ^ o), base + (o ^ 1), 1) for o in CHIP_GATHER_PEERS]
+        self.landed = (lambda offset: landed(base + offset, slot_of(lane ^ offset))) if landed else (lambda _: None)
+
+    def start(self):
+        for item in (*self.direct, self.sibling):
+            item.start()
+
+    def relay(self):
+        """Relay each other chip's chunk to the sibling once it has landed."""
+        for o, item, relay in zip(CHIP_GATHER_PEERS, self.direct, self.relays, strict=True):
+            self.landed(o)
+            item.wait_recv()
+            relay.start()
+
+    def wait(self):
+        """After :meth:`relay`: every copy sent and every chunk landed."""
+        for item in self.direct:
+            item.wait_send()
+        self.landed(1)
+        self.sibling.wait()
+        for o, relay in zip(CHIP_GATHER_PEERS, self.relays, strict=True):
+            self.landed(o ^ 1)  # the sibling's relay of chunk lane ^ o ^ 1
+            relay.wait()
+
+
 class _CopyGroup:
     """Copies started and waited together; ``in_fc`` (each copy's flag) picks a part to start."""
 
@@ -391,7 +458,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
                late_anchor_sends: bool = False, double_embed_fetch: bool = False, paired_visits: bool = False,
                field_rows: bool = False, lent_projections: bool = False, ring_in_place: bool = False,
                split_reductions: bool = False, split_attention: bool = False, slab_height: int = 128,
-               fp8: bool = False):
+               chip_gather: bool = False, lm_q_buffer: bool = False, early_lm_chunks: bool = False,
+               lm_down_buffer: bool = False, lm_chunk_pieces: bool = False, fp8: bool = False):
     """``slab_outputs``: the third output is the group's new-row slabs ``[R, layers, 2, slab_height, 2 head_dim]``
     (:func:`_commit_slabs` writes them), not the ring cache. ``whole_projections``: ``o_buf`` and ``down_buf``
     hold a layer's whole weight, fetched a layer ahead, not its first 896-column chunk. ``eager_mlp_refills``:
@@ -426,7 +494,15 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
     attends the first half of the requests, projects their rows through o and sends that row half's partials,
     then attends the second half, so the first half's reduce-scatter flies under the second half's visits.
     ``slab_height``: the rows of the aligned slab that carries a request's new rows out (two slabs hold its first
-    and last). ``fp8`` (with ``ring_in_place``): the ring is FP8 (``dspark.ring_cache_shape``, uint8): a visit
+    and last). ``chip_gather`` (with ``split_reductions``): each row half's host gather runs by chip
+    (:class:`_ChipGather`), not as seven direct copies. ``lm_q_buffer``: the LM head streams its chunks through three
+    buffers, the third a view of ``q_buf`` (idle after the last layer's queries), not two. ``early_lm_chunks``: the
+    LM head's first chunks start in the last layer, each once its buffer's last read (the last q, gate and up
+    products) is done, so they stream under the down projection and reduction. ``lm_down_buffer`` (with
+    ``lent_projections``, ``lm_q_buffer`` and ``early_lm_chunks``): a fourth buffer, ``down_buf`` viewed as one chunk
+    (idle once the last layer's down chunks are read), its chunk started before the last down reduction.
+    ``lm_chunk_pieces``: each LM head chunk is copied as ``LM_CHUNK_PIECES`` row pieces on its semaphore, not one.
+    ``fp8`` (with ``ring_in_place``): the ring is FP8 (``dspark.ring_cache_shape``, uint8): a visit
     attends the slice's exact BF16 values with its K scales on the scores and its V scales on the probabilities,
     and writes its new rows quantized into ``dspark.RING_FP8_TILE_ROWS``-row tiles and their scales into the
     scale tiles of their slots (slab buffers 2 and 3)."""
@@ -456,6 +532,17 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         raise ValueError("a deep draft ring takes an even buffer count dividing the group's requests")
     if split_reductions and (not row_pair_wires or T % 32):
         raise ValueError("the draft splits its reductions by row halves of whole row-pair word tiles")
+    if early_lm_chunks and not eager_mlp_refills:
+        raise ValueError("the draft starts its LM head chunks in the last layer only with eager MLP refills")
+    if lm_chunk_pieces and hidden % (16 * LM_CHUNK_PIECES):
+        raise ValueError("the draft copies an LM head chunk in row pieces of whole BF16 tiles")
+    if lm_down_buffer and not (lent_projections and lm_q_buffer and early_lm_chunks):
+        raise ValueError("the draft streams LM head chunks through its down buffer only with lent projections and "
+                         "the early q buffer chunk")
+    if chip_gather and not split_reductions:
+        raise ValueError("the draft gathers by chip only with split reductions")
+    if {1, *CHIP_GATHER_PEERS, *(o ^ 1 for o in CHIP_GATHER_PEERS)} != set(range(1, 8)):
+        raise ValueError("CHIP_GATHER_PEERS names one core of each other chip of the host")
     if split_attention and (not (split_reductions and batched_head_dots and (whole_projections or lent_projections))
                             or R % 4):
         raise ValueError("the draft splits its attention by request halves only with split reductions, batched head "
@@ -530,10 +617,14 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             if commit is not None:
                 commit.pump()
 
-        def wait_remote(item, sem_index, dst):
-            """``item.wait()``; with the state commit, pumping it until the incoming copy has landed."""
+        def pump_until_landed(sem_index, dst):
+            """With the state commit, pump it until the incoming copy into ``dst`` on ``sem_index`` has landed."""
             if commit is not None:
                 commit.pump_until(recvs.at[sem_index], math.prod(dst.shape) * dst.dtype.itemsize // 32)
+
+        def wait_remote(item, sem_index, dst):
+            """``item.wait()``; with the state commit, pumping it until the incoming copy has landed."""
+            pump_until_landed(sem_index, dst)
             item.wait()
 
         rank = jax.lax.axis_index("tp")
@@ -623,16 +714,29 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
                     wait_remote(host_copies[h], h * SEMS_PER_SLOT + SEM_HOST + 8, host_packed.at[0, local_host, words])
                     reduced = wire_unpack(host_packed[0, 0, words]) + wire_unpack(host_packed[0, 1, words])
                     gather_recv[0, lane, words] = wire_pack(_bf16(reduced))
-                    items = [remote(gather_recv.at[0, lane, words], gather_recv.at[0, lane, words],
-                                    h * SEMS_PER_SLOT + SEM_GATHER + offset, rank ^ offset) for offset in range(1, 8)]
-                    for item in items:
-                        item.start()
+                    if chip_gather:
+                        items = _ChipGather(lambda src, dst, index, offset: remote(src, dst, index, rank ^ offset),
+                                            lambda j, words=words: gather_recv.at[0, j, words], lane,
+                                            h * SEMS_PER_SLOT + SEM_GATHER, pump_until_landed)
+                        items.start()
+                    else:
+                        items = [remote(gather_recv.at[0, lane, words], gather_recv.at[0, lane, words],
+                                        h * SEMS_PER_SLOT + SEM_GATHER + offset, rank ^ offset)
+                                 for offset in range(1, 8)]
+                        for item in items:
+                            item.start()
                     gather_copies.append(items)
             with _phase("ar_gather"):
+                if chip_gather:  # both halves' relays before either half's adds
+                    for items in gather_copies:
+                        items.relay()
                 for h, (words, rows_h) in enumerate(halves):
                     pump()
-                    for offset, item in enumerate(gather_copies[h], start=1):
-                        wait_remote(item, h * SEMS_PER_SLOT + SEM_GATHER + offset, gather_recv.at[0, lane, words])
+                    if chip_gather:
+                        gather_copies[h].wait()
+                    else:
+                        for offset, item in enumerate(gather_copies[h], start=1):
+                            wait_remote(item, h * SEMS_PER_SLOT + SEM_GATHER + offset, gather_recv.at[0, lane, words])
                     for j in range(8):
                         columns = pl.ds(j * CHUNK, CHUNK)
                         part = wire_unpack(gather_recv[0, j, words])
@@ -915,6 +1019,28 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         layer_buffers = {"q": q_buf, "kv": kv_buf, "o": o_buf, "gate": gate_buf, "up": up_buf, "down": down_buf}
         layer_sems = {"q": 2, "kv": 3, "o": 4, "gate": 5, "up": 6, "down": 7}
 
+        # The LM head's chunk stream (its first chunks start in the last layer at early_lm_chunks).
+        chunk_buffers = (gate_buf, up_buf)
+        chunk_sems = (5, 6)
+        if lm_q_buffer:  # the q weight's buffer is idle after the last layer's queries
+            chunk_buffers += (q_buf.at[:, pl.ds(0, LM_CHUNK)],)
+            chunk_sems += (layer_sems["q"],)
+        if lm_down_buffer:  # the down buffer's two lent chunk slots are one LM chunk's bytes
+            chunk_buffers += (pool_alias.view(down_buf, (hidden, LM_CHUNK), jnp.bfloat16),)
+            chunk_sems += (layer_sems["down"],)
+        in_flight = len(chunk_buffers)
+
+        def chunk_copy(chunk):
+            source = weights["lm_head"].at[:, pl.ds(chunk * LM_CHUNK, LM_CHUNK)]
+            buffer, sem = chunk_buffers[chunk % in_flight], chunk_sems[chunk % in_flight]
+            if not lm_chunk_pieces:
+                return copy(source, buffer, sem)
+            piece = hidden // LM_CHUNK_PIECES
+            return _CopyGroup([(copy(source.at[pl.ds(p * piece, piece)], buffer.at[pl.ds(p * piece, piece)], sem), None)
+                               for p in range(LM_CHUNK_PIECES)])
+
+        chunk_copies = [chunk_copy(chunk) for chunk in range(in_flight)]
+
         def layer_copy(name, layer, half=0):
             if name in lent_chunks:  # every chunk into its slot, one semaphore: waited all before the first matmul
                 return _CopyGroup([(copy(weights[name].at[layer, :, pl.ds(k * CHUNK, CHUNK)], ref, layer_sems[name]),
@@ -1007,9 +1133,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             return tpu.make_async_copy(weights["fc"].at[k, pl.ds(piece * FC_PIECE, FC_PIECE)], fc_buf, fc_sem)
 
         def aux_copy(i, lh):
-            k, piece = fc_order[i]
-            start = (2 * lh + k) * FC_IN + piece * FC_PIECE
-            layer_index, lo = start // hidden, start % hidden  # one aux layer per piece
+            layer_index, lo = fc_aux_pieces(lh, hidden)[i]
             _, aux_buf, _, aux_sem = fc_buffers(i)
             return tpu.make_async_copy(aux_hbm.at[layer_index, group, :, pl.ds(lo, FC_PIECE)], aux_buf, aux_sem)
 
@@ -1235,6 +1359,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             if layer + 1 < layers:
                 pending["q"] = layer_copy("q", layer + 1)
                 pending["q"].start()
+            elif early_lm_chunks and lm_q_buffer:
+                chunk_copies[2].start()
             sumsq = _grouped_sumsq(_f32(q), small["head_ones"][...])
             normed = _f32(q) * jax.lax.rsqrt(sumsq * (1.0 / c.head_dim) + eps)
             q = _bf16(_f32(_bf16(normed)) * _f32(small["qnorm"][layer]))
@@ -1329,8 +1455,12 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
                 if next_quarter and eager_mlp_refills:  # streams under the up quarter's wait
                     pending["gate"] = layer_copy("gate", nxt_layer, nxt_half)
                     pending["gate"].start()
+                elif not next_quarter and early_lm_chunks:
+                    chunk_copies[0].start()
                 pending["up"].wait()
                 up = _bf16(_dot(h_ref[...], up_buf[...]))
+                if not next_quarter and early_lm_chunks:
+                    chunk_copies[1].start()
                 if next_quarter:
                     if not eager_mlp_refills:
                         pending["gate"] = layer_copy("gate", nxt_layer, nxt_half)
@@ -1351,32 +1481,27 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
                 pending["kv"] = None
                 newkv_buf[...] = _f32(kv_rows(ctx_ref[...], layer + 1, cos_new, sin_new))
             elif lent_projections:  # the last chunks are read: the w2t buffer takes the w2t weight
+                if lm_down_buffer:  # and the down buffer its LM chunk, first: the LM head reads it before w2t
+                    chunk_copies[3].start()
                 w2t_copy.start()
             all_reduce_finish(handles, 0, x_ref)
 
         # ---------------- LM head (10240 vocabulary rows: TP32 shards i, i + 16) ----------------
         phase("g_lm")
         norm_rows(x_ref, small["final_norm"][...], h_ref)
-        chunk_buffers = (gate_buf, up_buf)
-        chunk_sems = (5, 6)
-
-        def chunk_copy(chunk):
-            return copy(weights["lm_head"].at[:, pl.ds(chunk * LM_CHUNK, LM_CHUNK)], chunk_buffers[chunk % 2],
-                        chunk_sems[chunk % 2])
-
-        chunk_copies = [chunk_copy(chunk) for chunk in range(2)]
-        for item in chunk_copies:
-            item.start()
+        if not early_lm_chunks:
+            for item in chunk_copies:
+                item.start()
         per_half = SHARD_VOCAB // LM_CHUNK
         for chunk in range(LM_CHUNKS):
             if commit is not None:  # w2t_buf's VMEM goes back to the w2t weight once the commit is done
                 commit.pump()
                 commit.release(w2t_copy.start)
-            chunk_copies[chunk % 2].wait()
-            logits = _f32(_bf16(_dot(h_ref[...], chunk_buffers[chunk % 2][...])))
-            if chunk + 2 < LM_CHUNKS:
-                chunk_copies[chunk % 2] = chunk_copy(chunk + 2)
-                chunk_copies[chunk % 2].start()
+            chunk_copies[chunk % in_flight].wait()
+            logits = _f32(_bf16(_dot(h_ref[...], chunk_buffers[chunk % in_flight][...])))
+            if chunk + in_flight < LM_CHUNKS:
+                chunk_copies[chunk % in_flight] = chunk_copy(chunk + in_flight)
+                chunk_copies[chunk % in_flight].start()
             half, column = chunk // per_half, (chunk % per_half) * LM_CHUNK
             logits_vmem[pl.ds(half * T, T), pl.ds(column, LM_CHUNK)] = logits
 
@@ -1610,6 +1735,7 @@ def _store_enter_operand(control, requests: int, block: int, state, vectors, mod
     R, k, total = requests, block, requests * block
     slots, fields, pages, size = control.slots, control.FIELDS, control.pages, control.size
     ids_size = _enter_operand_sizes(control, R, k, False)[0]
+    unrolled_table = (R, k) in _config().dspark_enter_unrolled_table_shapes
 
     def bank(index):
         index = jnp.where(index < 0, index + size, index)
@@ -1634,7 +1760,7 @@ def _store_enter_operand(control, requests: int, block: int, state, vectors, mod
             for field, value in enumerate((tokens, position + t, slot, entry)):
                 store(field * total + j * k + t, value)
 
-        @pl.loop(0, pages)
+        @pl.loop(0, pages, unroll=True if unrolled_table else None)
         def table(p):
             store(4 * total + j * pages + p, state[control.tables_start + j * pages + p])
 
@@ -1715,6 +1841,11 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
     lent_projections = (requests, block) in _config().draft_lent_projection_shapes
     split_reductions = (requests, block) in _config().draft_split_reduction_shapes
     split_attention = (requests, block) in _config().draft_split_attention_shapes
+    chip_gather = (requests, block) in _config().draft_chip_gather_shapes
+    lm_q_buffer = (requests, block) in _config().draft_lm_q_buffer_shapes
+    early_lm_chunks = (requests, block) in _config().draft_early_lm_chunk_shapes
+    lm_down_buffer = (requests, block) in _config().draft_lm_down_buffer_shapes
+    lm_chunk_pieces = (requests, block) in _config().draft_lm_chunk_piece_shapes
     if lent_projections and (whole_projections or commit_states):
         raise ValueError("the draft lends its w2t buffer to whole o/down chunks only without whole buffers or the "
                          "state commit")
@@ -1735,7 +1866,8 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
                                                   null_period, row_pair_wires, batched_head_dots, new_row_tiles,
                                                   ring_buffers, late_anchor_sends, double_embed_fetch, paired_visits,
                                                   field_rows, lent_projections, ring_in_place, split_reductions,
-                                                  split_attention, slab_height, fp8)
+                                                  split_attention, slab_height, chip_gather,
+                                                  lm_q_buffer, early_lm_chunks, lm_down_buffer, lm_chunk_pieces, fp8)
     fc_slots = (2,) if double_fc and not lent_projections else ()  # lent: the second piece in the down slots
     projection_columns = c.hidden if whole_projections else CHUNK
     RT, window, hidden = requests, c.window, c.hidden
@@ -1775,6 +1907,8 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
             raise ValueError("the draft's logits buffer is too small for its lent o chunks and fc aux columns")
         if lent_projections and double_fc and _lent_slot_counts()[1] * 2 * MLP_PADDED < FC_PIECE:
             raise ValueError("the draft's down slots are too small for its second fc piece")
+        if lm_down_buffer and down_slots * 2 * MLP_PADDED * CHUNK != c.hidden * LM_CHUNK:
+            raise ValueError("the draft views its down slots as one LM head chunk: they must hold its bytes exactly")
         smalls = [tpu.VMEM((R, window), jnp.int32), tpu.VMEM((R, 128), jnp.int32)]
         smalls += [tpu.VMEM(*_small_shape(c, name)) for name in VMEM_NAMES]
         scratch = (

@@ -166,7 +166,7 @@ def test_dp2_control_update_kernel_matches_the_xla_updates(requests, rows_per):
         np.testing.assert_array_equal(np.asarray(have), np.asarray(want))
 
 
-@pytest.mark.parametrize("requests,rows_per", [(2, 8), (4, 4), (32, 4)])
+@pytest.mark.parametrize("requests,rows_per", [(2, 8), (4, 4), (32, 4), (64, 4)])
 def test_dp2_control_update_chains_the_enter_operand(requests, rows_per):
     """make_control_update's chain_enter (Pallas TPU interpret mode): the same
     emitted tokens and control, and the next ids and packet equal
@@ -212,7 +212,7 @@ def test_dp2_control_update_chains_the_enter_operand(requests, rows_per):
         np.testing.assert_array_equal(np.asarray(have), np.asarray(expected))
 
 
-@pytest.mark.parametrize("requests,rows_per", [(2, 8), (32, 4)])
+@pytest.mark.parametrize("requests,rows_per", [(2, 8), (32, 4), (64, 4)])
 def test_dp2_draft_op_takes_the_runner_rows(requests, rows_per):
     """_batched_fn's row_take (the control kernel's runner_rows, Pallas TPU
     interpret mode): the tokens in the runner's rows, as KimiDecoder._row_take
@@ -584,7 +584,7 @@ def test_enter_one_pass_ids_match_the_request_loop(monkeypatch, requests, rows_p
         np.testing.assert_array_equal(other, ids[0])
 
 
-@pytest.mark.parametrize("requests, rows_per", [(2, 8), (4, 4), (32, 4)])
+@pytest.mark.parametrize("requests, rows_per", [(2, 8), (4, 4), (32, 4), (64, 4)])
 def test_enter_packet_matches_the_verify_metadata_op(monkeypatch, requests, rows_per):
     """KernelConfig.dspark_enter_packet_shapes: the enter op's packet is the one
     DecodeOps._build_verify_metadata builds from its ids, and its ids are the
@@ -614,6 +614,7 @@ def test_enter_packet_matches_the_verify_metadata_op(monkeypatch, requests, rows
         layout=layout,
         ops=types.SimpleNamespace(mesh=None, cached_op=lambda key, build: build()),
     )
+    owner._pack_vectors = lambda count: KimiDecoder._pack_vectors(owner, count)
     outputs = []
     for shapes in (((requests, rows_per),), ()):
         settings = kernel_config.active().replace(
@@ -634,7 +635,9 @@ def test_enter_packet_matches_the_verify_metadata_op(monkeypatch, requests, rows
     np.testing.assert_array_equal(np.asarray(packet), np.asarray(expected))
 
 
-@pytest.mark.parametrize("requests, rows_per", [(2, 8), (4, 4), (32, 4)])
+@pytest.mark.parametrize(
+    "requests, rows_per", [(2, 8), (4, 4), (32, 4), (48, 4), (64, 4)]
+)
 def test_enter_kernel_matches_the_one_pass_ops(monkeypatch, requests, rows_per):
     """KernelConfig.dspark_enter_kernel_shapes: dspark_dp2.make_enter_operand
     (Pallas TPU interpret mode) returns the one-pass XLA ops' ids and packet, with

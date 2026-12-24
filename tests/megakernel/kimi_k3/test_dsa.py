@@ -3254,6 +3254,101 @@ def test_field_packet_round_trips_values_and_weight():
     )
 
 
+@pytest.mark.parametrize("rows", [64, 96, 128])
+def test_byte_field_packet_reads_back_the_bf16_pair_packets_bits(rows):
+    """The attention DP2 verifies' byte packet (two heads, FP8 value codes four
+    rows a lane row, v and the exponent in one word a row) gives every row the
+    values and weight the BF16-pair packet gives, bit for bit: zeros of both
+    signs, subnormal codes and the exponent's whole range included."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    rng = np.random.default_rng(63)
+    heads = []
+    for k in range(2):
+        scales = np.exp(rng.uniform(-30, 8, (rows, 1)))
+        queries = rng.standard_normal((rows, 128)) * scales
+        queries[0, :8] = [0.0, -0.0, 1e-30, -1e-30, 3e-3, -3e-3, 448.0, -448.0]
+        values, _ = dsa_cache.quantize_index_queries(jnp.asarray(queries, jnp.float32))
+        v = rng.standard_normal((rows, 1)).astype(BF16).astype(np.float32)
+        v[3 + k] = -0.0
+        exponent = rng.integers(0, 256, (rows, 1)).astype(np.int32)
+        exponent[:2] = [[-7], [300]]  # past the biased byte both ways
+        heads.append((values, jnp.asarray(v), jnp.asarray(exponent)))
+    packet = np.asarray(dsa_decode.byte_field_packet(heads))
+    quarter = rows // 4
+    assert packet.shape == (dsa_decode.byte_field_rows(rows, 2), 128)
+    assert not packet[2 * quarter + 2 :].any()
+    members = 3  # every member's slot holds the same packet here
+    for k, (values, v, exponent) in enumerate(heads):
+        want_values, want_weight = dsa_decode.read_field_packet(
+            dsa_decode.field_packet(values, v, exponent, roll=jnp.roll), roll=jnp.roll
+        )
+        words = jnp.asarray(np.repeat(packet[2 * quarter + k][None], members, 0))
+        for row in range(rows):
+            codes = np.repeat(packet[k * quarter + row % quarter][None], members, 0)
+            got_values, got_weight = dsa_decode.read_byte_field(
+                jnp.asarray(codes), words, row // quarter, row
+            )
+            for got, want in ((got_values, want_values), (got_weight, want_weight)):
+                want = np.repeat(np.asarray(want)[row : row + 1], members, 0)
+                np.testing.assert_array_equal(
+                    np.asarray(got).view(np.uint32), want.view(np.uint32)
+                )
+
+
+def test_scorer_reads_byte_field_inboxes_like_bf16_pair_packets():
+    """IndexScorer._read_fields over a byte-packet inbox of several members
+    (traced rows, strided member loads) gives each head's member rows the
+    BF16-pair packet's values and weights, bit for bit."""
+    from types import SimpleNamespace as NS
+
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    rows, members = 96, 4
+    rng = np.random.default_rng(64)
+    packets, want = [], []
+    for _ in range(members):
+        heads = []
+        for _ in range(2):
+            queries = jnp.asarray(rng.standard_normal((rows, 128)), jnp.float32)
+            values, _ = dsa_cache.quantize_index_queries(queries)
+            v = rng.standard_normal((rows, 1)).astype(BF16).astype(np.float32)
+            exponent = rng.integers(60, 200, (rows, 1)).astype(np.int32)
+            heads.append((values, jnp.asarray(v), jnp.asarray(exponent)))
+        packets.append(np.asarray(dsa_decode.byte_field_packet(heads)))
+        want.append(
+            [
+                dsa_decode.read_field_packet(
+                    dsa_decode.field_packet(*head, roll=jnp.roll), roll=jnp.roll
+                )
+                for head in heads
+            ]
+        )
+
+    def kernel(inbox_ref, values_ref, weights_ref):
+        scorer = NS(s=NS(field_inbox=inbox_ref), batch=rows, heads=2, byte_fields=True)
+
+        @pl.loop(0, rows)
+        def _(row):
+            values_ref[row], weights_ref[row] = dsa_decode.IndexScorer._read_fields(
+                scorer, row
+            )
+
+    shape = jax.ShapeDtypeStruct((rows, 2 * members, 128), jnp.float32)
+    got = pl.pallas_call(kernel, out_shape=(shape, shape), interpret=True)(
+        jnp.asarray(np.stack(packets))
+    )
+    for k in range(2):  # head k of member m is query k members + m
+        for m in range(members):
+            for g, w in zip(got, want[m][k], strict=True):
+                np.testing.assert_array_equal(
+                    np.asarray(g)[:, k * members + m].view(np.uint32),
+                    np.asarray(w).view(np.uint32),
+                )
+
+
 @pytest.mark.parametrize("races", [False, True])
 @pytest.mark.parametrize("rows", [16, 32])
 def test_index_fields_all_gather_on_8_interpreted_ranks(rows, races):
@@ -4099,6 +4194,40 @@ def test_carried_fetch_stores_the_walked_fetchs_scores(monkeypatch, rows, chunk,
     walked, carried = scores
     assert np.isfinite(walked).any()
     np.testing.assert_array_equal(carried.view(np.uint32), walked.view(np.uint32))
+
+
+@pytest.mark.parametrize("first", [0, 4])
+def test_item_table_bounds_mask_the_lengths_lanes(first):
+    """The item table's clipped bound words (IndexScorer._build_items, two rows a
+    word) mask a four-row sequence's sublanes of a page's chunks as its rows'
+    lengths do, at pages before, across and past each row's last token."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    tokens, rows = 512, 4
+    rng = np.random.default_rng(first)
+    sublane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+    keep = (sublane >= first) & (sublane < first + rows)
+    for _ in range(64):
+        steps = np.cumsum(rng.integers(0, 2, rows))
+        lengths = [int(n) for n in rng.integers(0, 3) * tokens + steps]
+        for page in range(4):
+            walked = dsa_decode._on_sublanes(
+                [jnp.int32(n - page * tokens) for n in lengths],
+                [first + j for j in range(rows)],
+            )
+            clipped = [min(max(n - page * tokens, 0), tokens) for n in lengths]
+            words = [
+                jnp.int32(clipped[2 * w] | clipped[2 * w + 1] << 16)
+                for w in range(rows // 2)
+            ]
+            table = dsa_decode._bounds_on_sublanes(words, rows)
+            for c in range(tokens // 128):
+                lanes = lane + 128 * c
+                np.testing.assert_array_equal(
+                    np.asarray((lanes < table) & keep),
+                    np.asarray((lanes < walked) & keep),
+                )
 
 
 def test_score_rows_refuses_calls_that_do_not_cover_every_row():

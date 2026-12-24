@@ -160,6 +160,67 @@ def test_local_route_rows_match_the_replicated_router(rows, first_local_expert):
     assert np.array_equal(row_totals.view(np.uint32), want_totals.view(np.uint32))
 
 
+@pytest.mark.parametrize("rows", [128, 192, 256])
+@pytest.mark.parametrize("first_local_expert", [0, 364, 868])
+def test_local_route_picks_hold_the_replicated_routes(rows, first_local_expert):
+    """_local_route_picks (STREAM_ROUTE_PICK_SHAPES): each row's owned picks in pick
+    order are the replicated router's slots, and its totals are the bits of
+    _local_routes_from_pick_rows'."""
+    rng = np.random.default_rng(rows + first_local_expert)
+    local = np.arange(first_local_expert, first_local_expert + LOCAL_EXPERTS)
+    pool = np.concatenate([local, local, local, np.arange(896)])
+    winners = np.stack(
+        [rng.permutation(np.unique(rng.choice(pool, 64)))[:TOP_K] for _ in range(rows)]
+    ).astype(np.int32)
+    probabilities = rng.random((rows, TOP_K), np.float32)
+    live = rng.random(rows) < 0.9
+
+    def kernel(winners_ref, picked_ref, live_ref, *out_refs):
+        live_rows = live_ref[0, :] != 0
+        local_experts = winners_ref[...] - first_local_expert
+        picks = decode_megakernel._local_route_picks(
+            local_experts, picked_ref[...], LOCAL_EXPERTS, live_rows
+        )
+        slot_totals = decode_megakernel._local_routes_from_pick_rows(
+            local_experts, picked_ref[...], LOCAL_EXPERTS, live_rows
+        )[3]
+        for ref, value in zip(out_refs, (*picks, slot_totals[None, :])):
+            ref[...] = value
+
+    k_rows = (TOP_K, rows)
+    outputs = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct(k_rows, jnp.int32),
+            jax.ShapeDtypeStruct(k_rows, jnp.float32),
+            jax.ShapeDtypeStruct(k_rows, jnp.int32),
+            jax.ShapeDtypeStruct((1, rows), jnp.float32),
+            jax.ShapeDtypeStruct((1, rows), jnp.float32),
+        ),
+        interpret=True,
+    )(
+        winners.T.copy(),
+        probabilities.T.copy(),
+        np.broadcast_to(live, (8, rows)).astype(np.int32),
+    )
+    experts, picked, owned, totals, slot_totals = map(np.asarray, outputs)
+
+    want_experts, want_picked, want_counts = _reference(
+        winners, probabilities, first_local_expert, live
+    )
+    assert want_counts.max() > 1 and (want_counts == 0).any()
+    np.testing.assert_array_equal(experts, winners.T - first_local_expert)
+    for row in range(rows):
+        mine = owned[:, row] != 0
+        assert mine.sum() == want_counts[row]
+        count = want_counts[row]
+        np.testing.assert_array_equal(experts[mine, row], want_experts[row, :count])
+        assert np.array_equal(
+            picked[mine, row].view(np.uint32), want_picked[row, :count].view(np.uint32)
+        )
+    assert np.array_equal(totals.view(np.uint32), slot_totals.view(np.uint32))
+
+
 def test_held_route_peers_hold_every_block_once():
     """Each rank's peers and its own pair hold the eight row blocks once, block
     ``pair * 2 + group`` being the MoE input's: _dp_moe_row_pieces' finish stores

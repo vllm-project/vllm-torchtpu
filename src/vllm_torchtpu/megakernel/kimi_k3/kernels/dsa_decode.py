@@ -477,6 +477,51 @@ def packed_field_packet(values, v, exponent, *, roll=pltpu.roll):
     return jnp.concatenate((rows, last, jnp.zeros((7, 128), jnp.int32)), axis=0)
 
 
+def byte_fields(batch: int, sequence_rows: int, group: int, heads: int) -> bool:
+    """Whether a call's field packet is :func:`byte_field_packet`: attention DP2's verifies at
+    ``KernelConfig.dsa_byte_fields_shapes`` (two index heads a rank, at most 128 group rows)."""
+    return (heads == 2 and batch % 32 == 0 and batch <= 128 and sequence_rows > 1 and _config().attention_dp == 2
+            and (compile_size(batch, sequence_rows), sequence_rows) in _config().dsa_byte_fields_shapes)
+
+
+def byte_field_rows(batch: int, heads: int) -> int:
+    """The rows of :func:`byte_field_packet`: a quarter of each head's rows, a word row a head, to whole tiles."""
+    return -(-(heads * batch // 4 + heads) // 8) * 8
+
+
+def byte_field_packet(heads):
+    """The fields' all-gather packet of every row of each head in ``heads`` (``(values, v, exponent)`` each, as
+    :func:`query_fields`), int32 ``[byte_field_rows, 128]``. With ``q = B / 4``, rows ``k q .. k q + q - 1`` hold head
+    ``k``'s E4M3 value codes, row ``r``'s lane ``w`` in byte ``r // q`` of row ``k q + r % q`` lane ``w``; row
+    ``len(heads) q + k`` lane ``r`` holds head ``k``'s row ``r`` ``v`` bits (high half, exact: ``v`` is BF16) and
+    exponent (low half, two's complement: exact for :func:`query_fields`' biased exponents, which fit in int16); the
+    rest zero."""
+    batch = heads[0][0].shape[0]
+    quarter = batch // 4
+    lane = jax.lax.broadcasted_iota(jnp.int32, (batch, 128), 1)
+    row = jax.lax.broadcasted_iota(jnp.int32, (batch, 128), 0)
+    codes, words = [], []
+    for values, v, exponent in heads:
+        code = jax.lax.bitcast_convert_type(values.astype(jnp.float8_e4m3fn), jnp.uint8).astype(jnp.int32)
+        codes.append(functools.reduce(jnp.bitwise_or, [
+            jnp.left_shift(code[b * quarter:(b + 1) * quarter], 8 * b) for b in range(4)]))
+        word = (jax.lax.bitcast_convert_type(v, jnp.int32) & jnp.int32(-65536)) | (exponent & 0xFFFF)
+        words.append(jnp.sum(jnp.where(lane == row, word, 0), axis=0, keepdims=True))
+    padding = byte_field_rows(batch, len(heads)) - len(heads) * (quarter + 1)
+    return jnp.concatenate((*codes, *words, jnp.zeros((padding, 128), jnp.int32)), axis=0)
+
+
+def read_byte_field(codes, words, byte, row):
+    """``(values f32 [G, 128], w f32 [G, 128])`` of every member's row of one head from :func:`byte_field_packet`:
+    ``codes`` its members' value row (byte ``byte`` is this row's), ``words`` their word row (lane ``row``)."""
+    values = e4m3_values(jax.lax.shift_right_logical(codes, jnp.full(codes.shape, 8 * byte, jnp.int32)) & 255)
+    word = jnp.take_along_axis(words, jnp.full(words.shape, row, jnp.int32), axis=1,
+                               mode="promise_in_bounds", wrap_negative_indices=False)
+    v = jax.lax.bitcast_convert_type(word & jnp.int32(-65536), jnp.float32)
+    exponent = jax.lax.shift_right_arithmetic(jnp.left_shift(word, 16), 16)
+    return values, head_weight(v, exponent)
+
+
 def field_relay(batch: int, sequence_rows: int, group: int, heads: int) -> bool:
     """Whether a call relays the fields' all-gather through the chip's other rank: the
     verifies of four-row sequences and plain B32 (32 ranks, one index head a rank) at DCP32,
@@ -490,17 +535,19 @@ def field_relay(batch: int, sequence_rows: int, group: int, heads: int) -> bool:
 
 
 def field_persistent_scratch(batch: int, group: int, heads: int = 1, *, relay: bool = False,
-                             packed: bool = False) -> tuple:
+                             packed: bool = False, bytes_: bool = False) -> tuple:
     """The fields' all-gather buffers (``FIELD_NAMES``), which peers write: the
     inbox ``[group, heads * batch, 128]`` int32 (slot ``member`` each member's
     :func:`field_packet` rows, head ``k``'s at rows ``k * batch ..``; attention
     DP2 has two index heads a rank) and its received / sent DMA semaphores, a
-    second pair with ``relay`` (:func:`field_relay`)."""
+    second pair with ``relay`` (:func:`field_relay`); with ``bytes_`` (:func:`byte_fields`) a member's slot is
+    its :func:`byte_field_packet`."""
     if heads not in (1, 2):
         raise ValueError(f"the index fields' all-gather carries one or two heads a rank, not {heads}")
     if batch % 8:
         raise ValueError(f"the index fields' all-gather takes whole 8-row tiles, not {batch} rows")
-    return (pltpu.VMEM((group, batch // 2 + 8 if packed else heads * batch, 128), jnp.int32),
+    rows = batch // 2 + 8 if packed else byte_field_rows(batch, heads) if bytes_ else heads * batch
+    return (pltpu.VMEM((group, rows, 128), jnp.int32),
             pltpu.SemaphoreType.DMA((4 if relay else 2,)))
 
 
@@ -553,6 +600,36 @@ def carried_cursor(batch: int, ring: int, sequence_rows: int = 1) -> int:
     wide = WIDE_BLOCK_UNITS if sequence_rows == 1 else VERIFY_WIDE_BLOCK_UNITS
     ring = max(ring, *(units * (block_steps_ahead(units, batch) + 1) for units in (BLOCK_UNITS, wide)))
     return 1 + ring + 1 + batch + 1
+
+
+def item_table_names(batch: int, local_tokens: int, sequence_rows: int = 1) -> tuple[str, ...]:
+    """:func:`item_table`'s entries: each item's pool block, sequence's first row and page, then one word of two
+    rows' bounds for each pair of a sequence's rows; none off ``KernelConfig.dsa_score_item_table_shapes``, outside
+    the carried one-pass form (:func:`fetch_carry`, one :func:`select_rows` pass) or with its fetches ablated."""
+    config = _config()
+    if not ((compile_size(batch, sequence_rows), sequence_rows) in config.dsa_score_item_table_shapes
+            and fetch_carry(batch, sequence_rows) and select_rows(batch, local_tokens, sequence_rows) == batch
+            and "index_fetch" not in config.dcp_skip):
+        return ()
+    if sequence_rows % 2 or 8 % sequence_rows:
+        raise ValueError(f"the item table packs two rows' bounds a word in tiles of whole sequences, not "
+                         f"{sequence_rows}-row ones")
+    return ("dsa item blocks", "dsa item rows", "dsa item pages",
+            *(f"dsa item bounds {w}" for w in range(sequence_rows // 2)))
+
+
+def item_table(batch: int, local_tokens: int, page_tokens: int, sequence_rows: int = 1) -> tuple:
+    """The carried one-pass scorer's persistent SMEM item table (:func:`item_table_names`), one int32 entry an item
+    in the fetch order: room for every sequence's local pages, the step past the last item (whose reads stay in
+    bounds) and a ring of fetches past it (read, never issued). Positions and the block table are the step's, so
+    the step's first MLA layer builds it for all (``IndexScorer._build_items``)."""
+    names = item_table_names(batch, local_tokens, sequence_rows)
+    if not names:
+        return ()
+    units = block_units(batch, sequence_rows, one_pass=True)
+    items = batch // sequence_rows * (local_tokens // page_tokens)
+    return tuple(pltpu.SMEM((items + ring_slots(batch, local_tokens, sequence_rows) + units,), jnp.int32)
+                 for _ in names)
 
 
 def scoped_scratch(batch: int, debug: bool, ring: int = RING_SLOTS, sequence_rows: int = 1) -> tuple:
@@ -701,6 +778,15 @@ def _on_sublanes(values, sublanes):
     return out
 
 
+def _bounds_on_sublanes(words, rows: int):
+    """``[8, 128]`` int32 with row ``s % rows``'s bound on sublane ``s``, from words of two rows' 16-bit bounds
+    (``IndexScorer._build_items``)."""
+    row = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0) % rows
+    word = functools.reduce(lambda out, w: jnp.where(row // 2 == w, words[w], out), range(len(words) - 1),
+                            jnp.broadcast_to(words[-1], (8, 128)))
+    return jax.lax.shift_right_logical(word, 16 * (row % 2)) & 0xFFFF
+
+
 def _scale(exponents):
     """``2^(e - 127)`` FP32 of UE8M0 exponent bytes (int32)."""
     return pltpu.bitcast(exponents << 23, jnp.float32)
@@ -740,6 +826,7 @@ class IndexScratch:
     gather: Any = None  # dsa_gather.GatherScratch: the gathered fold's lists
     tokens: int = 0
     seeds: tuple | None = None
+    items: tuple | None = None  # item_table's SMEM, persistent over the step's MLA layers
 
 
 class IndexScorer:
@@ -800,10 +887,12 @@ class IndexScorer:
         # dsa_select.sort_rows's order (SMEM [3, batch]): rows on virtual rows by slot; None: by row.
         self.order = order
         self.packet_fields = fields_on_packets(batch, sequence_rows)
+        self.byte_fields = not self.packet_fields and byte_fields(batch, sequence_rows, group, heads)
+        inbox_rows = byte_field_rows(batch, heads) if self.byte_fields else batch * heads
         if (scratch.field_inbox is not None and not field_packed(batch, sequence_rows, group, heads)
-                and scratch.field_inbox.shape[:2] != (group, batch * heads)):
+                and scratch.field_inbox.shape[:2] != (group, inbox_rows)):
             raise ValueError(f"the field inbox {scratch.field_inbox.shape[:2]} is not {group} members' "
-                             f"{batch * heads} rows")
+                             f"{inbox_rows} rows")
         self.selection: Any = None  # one TopkSelect per pass of select_rows rows (a list when there are several)
         self.after_select: Any = None  # runs once the last pass's select is done, whether or not the step scores
         self.before_select: Any = None  # runs once before the first pass's select, whether or not the step scores
@@ -855,6 +944,11 @@ class IndexScorer:
                                 and "index_off" not in self.skip
                                 and (compile_size(batch, sequence_rows), sequence_rows)
                                 in _config().dsa_fields_in_score_shapes)
+        # KernelConfig.dsa_score_item_table_shapes: fetches and items read item_table (_build_items).
+        self.items = scratch.items
+        if self.items is not None and not (self.carry and self.select_rows == batch and self.parts == 1
+                                           and order is None):
+            raise ValueError("the item table takes the carried one-pass scorer of rows in order")
 
     def _debug_copy(self, outputs, name, source):
         return pltpu.make_async_copy(source, outputs[name].at[self.layer],
@@ -906,6 +1000,9 @@ class IndexScorer:
         if not self.packet_fields:
             if field_packed(self.batch, self.sequence_rows, self.group, self.heads):
                 self.s.field_inbox[self.member] = packed_field_packet(*heads[0])
+                return
+            if self.byte_fields:
+                self.s.field_inbox[self.member] = byte_field_packet(heads)
                 return
             packets = [field_packet(*head) for head in heads]
             self.s.field_inbox[self.member] = packets[0] if self.heads == 1 else jnp.concatenate(packets, axis=0)
@@ -1009,6 +1106,14 @@ class IndexScorer:
         inbox = self.s.field_inbox
         members, stride = inbox.shape[0], inbox.shape[1]
         flat = inbox.reshape(members * stride, 128)
+        if self.byte_fields:
+            quarter = self.batch // 4
+            part, byte = jax.lax.rem(row, quarter), jax.lax.div(row, quarter)
+            heads = [read_byte_field(flat[pl.ds(k * quarter + part, members, stride=stride), :],
+                                     flat[pl.ds(self.heads * quarter + k, members, stride=stride), :], byte, row)
+                     for k in range(self.heads)]
+            return (jnp.concatenate([head[0] for head in heads], axis=0),
+                    jnp.concatenate([head[1] for head in heads], axis=0))
         # head k of member m is query k members + m (TP32 rank order)
         heads = [read_field_packet(flat[pl.ds(k * self.batch + row, members, stride=stride), :])
                  for k in range(self.heads)]
@@ -1100,6 +1205,12 @@ class IndexScorer:
                 s.starts[self._row_at(i)] = total
                 total = total + counts[i]
             s.counts[self.batch], s.starts[self.batch], s.following[self.batch] = 0, total, self.batch
+            if self.items is not None:  # the step's first MLA layer builds the table the walk's fetches read
+                pl.when(self.layer == 0)(lambda: self._build_items(total))
+                first = jnp.minimum(total, self.ahead * self.units)
+                self._fetch_items(0, first)
+                s.cursor[self.item_at] = first
+                return
             following, count, entry = jnp.int32(self.batch), jnp.int32(0), jnp.int32(0)
             if self.carry:  # past the last row: table entry 0, in bounds
                 s.cursor[self.entry_at + 1 + self.batch] = entry
@@ -1185,16 +1296,77 @@ class IndexScorer:
         block = self.table_ref[entry]
 
         def issue():
-            if "index_dma" in self.skip:  # no copy consumes them: a store keeps them (counts[batch] is never read)
-                s.counts[self.batch] = block + slot
-            else:
-                pltpu.make_async_copy(s.cache.at[block, self.layer], s.ring.at[slot], s.semaphores.at[slot]).start()
+            self._start_fetch(block, slot)
             s.cursor[self.meta_at + slot] = row | (page << 16)
 
         if live is None:
             issue()
         else:
             pl.when(live)(issue)
+
+    def _start_fetch(self, block, slot):
+        """Start the DMA of pool block ``block``'s page into ring slot ``slot``."""
+        s = self.s
+        if "index_dma" in self.skip:  # no copy consumes them: a store keeps them (counts[batch] is never read)
+            s.counts[self.batch] = block + slot
+        else:
+            pltpu.make_async_copy(s.cache.at[block, self.layer], s.ring.at[slot], s.semaphores.at[slot]).start()
+
+    def _build_items(self, total):
+        """:func:`item_table` for the step, from :meth:`prime`'s counts and starts (``total`` items): item ``starts[row]
+        + p``, the sequence at batch row ``row``'s local page ``p``, holds the page's pool block, ``row``, ``p`` and
+        each pair of the sequence's rows' bounds within the page, ``clip(L - p tokens, 0, tokens)`` (the lanes below
+        it are the lanes below ``L - p tokens``), two 16-bit halves a word; the ``units`` items past the last, row 0's
+        page 0 with no tokens."""
+        s, W, tokens = self.s, self.sequence_rows, self.page_tokens
+        blocks, rows, pages, *bounds = self.items
+        stride = self.group if self.global_pages else 1
+
+        def sequence(q, item):
+            row, count = q * W, s.counts[q * W]
+            lengths = [local_length(self.position_ref[row + j], self.owner, tokens, self.group) for j in range(W)]
+            entry = self._first_entry(row)
+
+            @pl.loop(0, count)
+            def page(p):
+                at = item + p
+                blocks[at] = self.table_ref[entry + p * stride]
+                rows[at], pages[at] = row, p
+                clipped = [jnp.clip(length - p * tokens, 0, tokens) for length in lengths]
+                for w, ref in enumerate(bounds):
+                    ref[at] = clipped[2 * w] | (clipped[2 * w + 1] << 16)
+
+            return item + count
+
+        jax.lax.fori_loop(0, self.batch // W, sequence, jnp.int32(0))
+        for k in range(self.units):
+            rows[total + k], pages[total + k] = 0, 0
+            for ref in bounds:
+                ref[total + k] = 0
+
+    def _fetch_items(self, first, n):
+        """Start the DMAs of items ``first .. first + n`` (traced) of the item table, each into its ring slot."""
+        def fetch(item, slot):
+            self._start_fetch(self.items[0][item], slot)
+            return jnp.where(slot + 1 == self.ring_count, 0, slot + 1)
+
+        jax.lax.fori_loop(first, first + n, fetch, jax.lax.rem(first, self.ring_count))
+
+    def _fetch_table_step(self, n, base, slots):
+        """:meth:`_fetch_step` from the item table for the step of items ``base ..`` in ring slots ``slots``, with
+        ``n`` fetches (traced): ``(fetch, rest)``. In the steady state (the cursor a ring beyond ``base``, so ``n`` is
+        at most ``units``) ``fetch(k)`` takes item ``base + ring + k`` into item ``k``'s slot; otherwise ``rest()``
+        takes every one in order. The same DMAs in the same order as the walk's."""
+        s, ahead = self.s, self.items[0].at[pl.ds(self.ring_count, self.items[0].shape[0] - self.ring_count)]
+        cursor = s.cursor[self.item_at]
+        done = jnp.where(cursor == base + self.ring_count, n, 0)
+
+        def fetch(k: int):
+            block = ahead[base + k]
+            pl.when(k < done)(lambda: self._start_fetch(block, slots[k]))
+
+        s.cursor[self.item_at] = cursor + n
+        return fetch, lambda: pl.when(n > done)(lambda: self._fetch_items(cursor + done, n - done))
 
     def _first_entry(self, row):
         """The flat table entry of row ``row``'s first page on this rank."""
@@ -1552,10 +1724,12 @@ class IndexScorer:
         if not self.carry:
             s.cursor[2], s.cursor[3] = s.following[first], 0  # the walk: the scoring position and page of the next item
 
-        @pl.loop(0, rows, unroll=LENGTH_ROWS)  # each row's local length (the scores' bound), once a call
-        def length(j):
+        def length(j):  # each row's local length (the scores' bound), once a call
             row = self._row_at(first + j)
             s.cursor[4 + row] = local_length(self.position_ref[row], self.owner, tokens, self.group)
+
+        if self.items is None:  # the item table holds each item's bounds
+            pl.loop(0, rows, unroll=LENGTH_ROWS)(length)
 
         # The carried fetch: the step's first ring slot in the loop carry (one remainder a call, then increments).
         slot0 = (jax.lax.rem(item_lo.astype(jnp.uint32), jnp.uint32(self.ring_count)).astype(jnp.int32)
@@ -1597,12 +1771,16 @@ class IndexScorer:
                     pl.when(valid)(copy.wait)
             if self.carry:  # into the slots of the items scored so far: up to a ring beyond them
                 limit = jnp.minimum(total, jnp.minimum(base + U, item_hi) + self.ring_count)
-                fetch, rest = self._fetch_step(jnp.clip(limit - s.cursor[self.item_at], 0, 2 * U), base)
+                n = jnp.clip(limit - s.cursor[self.item_at], 0, 2 * U)
+                fetch, rest = (self._fetch_step(n, base) if self.items is None
+                               else self._fetch_table_step(n, base, [slot for *_, slot in items]))
             # The ring, queries, weights and scores may be views of one allocation (the decode stack's): every read
             # of the step goes before its stores, which would otherwise order the later reads behind them.
             reads = []
             for k, (valid, row, page, slot) in enumerate(items):
-                if self.carry:  # as the item's fetch recorded them: always a fetched (or prime's) sequence's first row
+                if self.items is not None:  # the item's: past the call's last, row 0's page 0
+                    row, page = self.items[1][base + k], self.items[2][base + k]
+                elif self.carry:  # as the item's fetch recorded them: a fetched (or prime's) sequence's first row
                     meta = s.cursor[self.meta_at + slot]
                     row, page = meta & 0xFFFF, jax.lax.shift_right_logical(meta, 16)
                 else:
@@ -1612,7 +1790,9 @@ class IndexScorer:
                 keys = pltpu.bitcast(held[pl.ds(0, tokens), :], jnp.float8_e4m3fn) if dots else None
                 stacked = s.queries[pl.ds(row, W)].reshape(INDEX_HEADS * W, INDEX_DIM) if dots else None
                 weights = s.weights[pl.ds(row, W)] if dots else None
-                lengths = [s.cursor[4 + row + j] for j in range(W)]
+                # The item's bound words (_build_items), else its rows' lengths.
+                lengths = ([ref[base + k] for ref in self.items[3:]] if self.items is not None
+                           else [s.cursor[4 + row + j] for j in range(W)])
                 reads.append((row, page, exponents, keys, stacked, weights, lengths))
                 # Every k, in order: _fetch_step wrote the cursor as if each live one ran. A live fetch k has
                 # k < n <= min(base + units, item_hi) - base, so item k is in the call and waited on above.
@@ -1629,8 +1809,9 @@ class IndexScorer:
                     sub_first, tile_base = vrow & 7, pl.multiple_of(vrow - (vrow & 7), 8)
                     keep = (sublane >= sub_first) & (sublane < sub_first + W) & valid
                     page = page if self.carry else jnp.where(valid, page, 0)
-                    limits = _on_sublanes([length - page * tokens for length in lengths],
-                                          [sub_first + j for j in range(W)])
+                    limits = (_bounds_on_sublanes(lengths, W) if self.items is not None
+                              else _on_sublanes([length - page * tokens for length in lengths],
+                                                [sub_first + j for j in range(W)]))
                     planes = s.scores.at[pl.ds(page * chunks, chunks), pl.ds(tile_base, 8), :]
                 else:
                     page = page if self.carry else jnp.where(valid, page, 0)

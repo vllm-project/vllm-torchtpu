@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Layer 0's dense reduce to the row owners (decode_megakernel._dense_scatter_rows)
-on 32 interpreted ranks: the pipelined rounds, with one and two host slots, give
-the bits of the barriered rounds, with no races."""
+on 32 interpreted ranks: the pipelined rounds, with one and two host slots, and
+the pair-split rounds give the bits of the barriered rounds, with no races."""
 
 import os
 import subprocess
@@ -43,7 +43,7 @@ def _host_slots_on_32_ranks():
     round_payload = 8 * HIDDEN // 256
     mesh = Mesh(np.asarray(jax.devices("cpu")[:32]), ("tp",))
 
-    def scatter(pipelined, host_rounds):
+    def scatter(pipelined, host_rounds, pair_split=False):
         def reduce(partial, output, local, hosts, sends, recvs):
             dm._dense_scatter_rows(
                 partial,
@@ -55,6 +55,7 @@ def _host_slots_on_32_ranks():
                 4,
                 pipelined=pipelined,
                 two_host_slots=True,
+                pair_split=pair_split,
             )
 
         call = pl.pallas_call(
@@ -94,6 +95,9 @@ def _host_slots_on_32_ranks():
     for host_rounds in (1, 2):
         got, races = scatter(True, host_rounds)
         assert (got == want).all() and not races, host_rounds
+    for pipelined, host_rounds in ((False, 1), (True, 1), (True, 2)):
+        got, races = scatter(pipelined, host_rounds, pair_split=True)
+        assert (got == want).all() and not races, ("pair split", pipelined, host_rounds)
 
 
 def test_dense_scatter_host_slots_on_32_interpreted_ranks():

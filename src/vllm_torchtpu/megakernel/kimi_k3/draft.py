@@ -435,6 +435,13 @@ class DsparkDraft:
     def aux_layers(self) -> tuple[int, ...]:
         return self._aux_layers
 
+    @property
+    def aux_reads(self) -> tuple[tuple[tuple[int, int, int], ...], ...] | None:
+        """What each rank of a batched draft reads of the verify's aux rows
+        (``decode_ops.DecodeOps.verify_batched``'s ``aux_reads``): the DP2
+        kernel's (``dspark_dp2.aux_reads``), else None (every row)."""
+        return None if self.dp2 is None else self.dp2.aux_reads(self.config.hidden)
+
     def load_weights(self) -> float:
         """This rank's kernel-layout shard (``kernels.dspark.save_kernel_shards``)
         with the RoPE table regenerated for ``max_position`` (the stored one

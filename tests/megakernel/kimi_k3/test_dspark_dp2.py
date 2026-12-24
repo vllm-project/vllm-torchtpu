@@ -78,6 +78,23 @@ def test_draft_attention_dp_rejects():
         draft_attention_dp(2, 2, block_verification=True)
 
 
+def test_aux_reads_cover_exactly_the_fc_pieces():
+    hidden = 7168
+    for local_host, spans in enumerate(dspark_dp2.aux_reads(hidden)):
+        read = {
+            (layer, column)
+            for layer, lo, columns in spans
+            for column in range(lo, lo + columns, dspark_dp2.FC_PIECE)
+        }
+        pieces = dspark_dp2.fc_aux_pieces(local_host, hidden)
+        assert read == set(pieces) and len(pieces) == len(read)
+    # The two hosts read disjoint halves of the five aux layers.
+    assert dspark_dp2.aux_reads(hidden) == (
+        ((0, 0, 7168), (1, 0, 7168), (2, 0, 3584)),
+        ((2, 3584, 3584), (3, 0, 7168), (4, 0, 7168)),
+    )
+
+
 def _tagged_read(source, name):
     """A fake TP32 shard of ``name``: small arrays whose entries name ``source``
     (``o`` keeps its eight 896-column blocks, each tagged with its block)."""

@@ -61,7 +61,7 @@ def _reduce(value, destination):
     destination[...] = _encode(jnp.sum(_decode(value), axis=1))
 
 
-def _tail_on_32_ranks(groups, pair_split):
+def _tail_on_32_ranks(groups, pair_split, group_receives=False):
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -104,18 +104,26 @@ def _tail_on_32_ranks(groups, pair_split):
                 receives,
             )
 
-        def direct_copy(view, offset):
+        def receive(offset, group=None):
+            # group_receives: the sibling's shard on one receive, each other chip's
+            # groups on their own. The sibling's offset is the literal 1; the others
+            # are traced when the group is (_sum_host_partials sends in arrival order).
+            if group_receives and not (isinstance(offset, int) and offset == 1):
+                return recvs.at[1 + (offset // 2 - 1) * groups + group]
+            return recvs.at[offset - 1]
+
+        def direct_copy(view, offset, group=None):
             return pltpu.make_async_remote_copy(
                 view,
                 view,
                 sends.at[offset - 1],
-                recvs.at[offset - 1],
+                receive(offset, group),
                 device_id=(rank ^ offset,),
                 device_id_type=pl.DeviceIdType.MESH,
             )
 
-        def direct_receive(view, offset):
-            return pltpu.make_async_copy(view, view, recvs.at[offset - 1])
+        def direct_receive(view, offset, group=None):
+            return pltpu.make_async_copy(view, view, receive(offset, group))
 
         def slot(source_lane):
             return slots.at[source_lane, :lane_payload, :]
@@ -129,6 +137,14 @@ def _tail_on_32_ranks(groups, pair_split):
                 direct_copy,
                 direct_receive,
                 (pair_send.at[0], pair_receive.at[0]),
+                group_landed=(
+                    (
+                        lambda offset, group: pl.semaphore_read(receive(offset, group))
+                        >= ROWS * 128 * 4 // 32
+                    )
+                    if group_receives
+                    else None
+                ),
             )
         else:
             send_group, finish = dm._direct_gather_by_groups(
@@ -232,7 +248,11 @@ def _tail_on_32_ranks(groups, pair_split):
     got = np.asarray(jax.block_until_ready(tail(partials)))
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call
 
-    assert not interpret_pallas_call.races.races_found, (groups, pair_split)
+    assert not interpret_pallas_call.races.races_found, (
+        groups,
+        pair_split,
+        group_receives,
+    )
     for rank in range(32):
         group = rank // 16
         for lane in range(group, 8, 2):
@@ -254,6 +274,8 @@ def _run_on_32_ranks():
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
         _tail_on_32_ranks(1, False)  # B8x4
         _tail_on_32_ranks(2, True)  # B16x4
+        _tail_on_32_ranks(2, True, group_receives=True)
+        _tail_on_32_ranks(3, True, group_receives=True)  # an odd group count
 
 
 def test_routed_host_partials_on_32_interpreted_ranks():
