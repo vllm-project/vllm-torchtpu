@@ -40,6 +40,7 @@ from . import envs, plan
 from .attention import QSA_BLOCK_SIZE
 from .config import first_qsa_layer_index, mtp_layer_prefixes, native_cache_specs
 from .mamba_tail_fold import fold_blocked_by_context_parallel, with_prefill_checkpoint
+from .pp import pipeline_size
 
 # Explicit physical format shared by this model's page planner and GDN ops.
 POOLED_GDN_CONV_STATE_DTYPE = torch.float32
@@ -204,8 +205,9 @@ def pooled_cache_specs(cfg):
     # ``main_kernel_pages`` kernel pages; the rest of the pool page is free.
     packed_slots = page_bytes // (block_size // QSA_BLOCK_SIZE * compressed_bytes)
     compressed_names = [name for name in specs if name.endswith(".compressed_k")]
+    pp = pipeline_size(cfg)
     owners: list[tuple[str, str, int]] = []
-    if packed_slots > 1:
+    if packed_slots > 1 and pp == 1:
         # Consecutive QSA layers (the MTP draft's last) share one owner
         # group; one block table and one page lifetime cover all of them,
         # since compressed keys of every layer track the same token span.
@@ -219,6 +221,10 @@ def pooled_cache_specs(cfg):
         packed_slots = 1
     main_owners: list[tuple[str, str, int]] = []
     if pack_main_kv_enabled():
+        if pp > 1:
+            raise ValueError(
+                f"{PACK_MAIN_KV_ENV}=1 is not supported with pipeline parallelism"
+            )
         packing = 4 if main.dtype == torch.float8_e4m3fn else 2
         if main.num_kv_heads != 1 or packing * main.num_head_slots != 4:
             raise ValueError(

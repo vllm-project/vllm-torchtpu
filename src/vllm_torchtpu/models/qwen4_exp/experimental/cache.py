@@ -38,6 +38,11 @@ TEMP_HEADROOM = 8 * 1024**3
 
 class Qwen4ExpCache:
     def __init__(self, runner, model):
+        parallel_cfg = getattr(runner, "parallel_config", None) or getattr(
+            getattr(runner, "vllm_config", None), "parallel_config", None
+        )
+        if getattr(parallel_cfg, "pipeline_parallel_size", 1) > 1:
+            raise NotImplementedError("Qwen4Exp pipeline stages need the unified pool")
         self.runner, self.model = runner, model
         self.slots = runner.max_num_reqs + 1
         self.owners = {}

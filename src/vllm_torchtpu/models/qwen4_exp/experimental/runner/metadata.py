@@ -46,6 +46,17 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     stage_h2d_upload,
     zeros_h2d_source,
 )
+
+try:
+    from vllm_torchtpu.layers.core.attention_metadata import (
+        _pack_and_upload_inc,
+        stage_inc_enabled,
+    )
+except ImportError:
+    _pack_and_upload_inc = None  # type: ignore[assignment]
+
+    def stage_inc_enabled() -> bool:
+        return False
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.steady_decode_metadata import (
@@ -524,6 +535,17 @@ def stage_block_table_uploads(
 
 
 def _pack_and_upload(runner, ctx, entries, num_reqs_padded, table_geom, stage_key):
+    if stage_inc_enabled() and _pack_and_upload_inc is not None:
+        runner.__dict__.pop("_block_table_pack_delta", None)
+        return _pack_and_upload_inc(
+            runner,
+            ctx,
+            entries,
+            num_reqs_padded,
+            table_geom,
+            stage_key,
+            upload_reuse=envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE,
+        )
     total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
     # VLLM_TPU_BLOCK_TABLE_PACK_DELTA (with UPLOAD_REUSE): re-pack only the
     # changed tables.

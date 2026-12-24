@@ -102,7 +102,7 @@ def _model(text):
     return NS(model=NS(layers=layers))
 
 
-def _cache(monkeypatch, tp=1, gpu_blocks_override=None):
+def _cache(monkeypatch, tp=1, gpu_blocks_override=None, pp_handoff_reserve=0):
     monkeypatch.setattr(qconfig, "use_unified_pool", lambda: True)
     monkeypatch.setattr(pooled_cache, "hbm_pool_sizing", qconfig.hbm_pool_sizing)
     monkeypatch.setattr(pooled_cache, "synchronize_tensors", lambda *a, **k: None)
@@ -123,6 +123,7 @@ def _cache(monkeypatch, tp=1, gpu_blocks_override=None):
         may_reinitialize_input_batch=lambda *a: None,
         _build_mamba_copy_plan=lambda *a: None,
         _precompile_mamba_state_seed_copies=lambda: None,
+        pp_handoff_hbm_reserve_bytes=lambda: pp_handoff_reserve,
     )
     model = _model(cfg.model_config.hf_text_config)
     return pooled_cache.Qwen4ExpPooledCache(runner, model), runner, model
@@ -195,6 +196,18 @@ def test_profile_on_scratch_then_planned_pool(monkeypatch):
     # Later dummy forwards (graph capture) run on the planned pool.
     cache.allocate(16)
     assert cache.materialized.raw_tensors[0] is pool
+
+
+def test_memory_budget_subtracts_pp_handoff_reserve_before_headroom(monkeypatch):
+    pp_handoff = 4 * GiB
+    cache, _, _ = _cache(monkeypatch, pp_handoff_reserve=pp_handoff)
+    _budget(monkeypatch, used=10 * GiB)
+    cache.allocate(16)
+    scratch_bytes = 16 * cache.block_bytes
+    expected_bytes = 80 * GiB + scratch_bytes - pp_handoff - 6 * GiB
+    assert cache.memory_budget() == (
+        expected_bytes // cache.block_bytes * cache.block_bytes
+    )
 
 
 def test_blocks_override_keeps_the_fixed_pool(monkeypatch):

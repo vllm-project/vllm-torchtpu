@@ -93,8 +93,8 @@ def test_native_qsa_and_ple_lift_initial_dense_model_limits():
             "only method='mtp'",
         ),
         ("parallel_config", "pipeline_parallel_size", 2, "PP/CP1"),
-        ("parallel_config", "prefill_context_parallel_size", 2, "PP/CP1"),
-        ("parallel_config", "decode_context_parallel_size", 2, "PP/CP1"),
+        ("parallel_config", "prefill_context_parallel_size", 2, "CP1"),
+        ("parallel_config", "decode_context_parallel_size", 2, "CP1"),
     ],
 )
 def test_config_keeps_unsupported_execution_modes_closed(

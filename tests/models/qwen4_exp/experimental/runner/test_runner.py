@@ -53,13 +53,7 @@ def _served_runner_flags(monkeypatch):
 # Methods Qwen38Runner adds; every other method it defines overrides one of
 # TPUModelRunner's.
 NEW_METHODS = {
-    "_num_reqs_tensor",
-    "_upload_keyed",
-    "_padded_sampling_params",
-    "_spec_seed_copies",
     "_precompile_spec_tail",
-    "_sample_spec_verify_fused",
-    "_precompile_verify_fused",
     "_steady_decode_lookup",
     "_steady_walk_margin",
     "_padded_sampling_params_uncached",
@@ -67,17 +61,24 @@ NEW_METHODS = {
     "_samples_candidates",
     "_local_logits",
     "compute_selected_local_logits",
-    "_sample_spec_verify_candidates",
     "_candidate_seed_args",
     "_partial_request_indices",
     "_ro_slot_group_shapes",
     "_candidate_read_offsets",
+    "_sample_spec_verify_vocab_shard_candidates",
     "_sample_spec_verify_candidate_chunk",
     "_precompile_candidate_verify",
     "_substitution_in_step_inputs",
     "_step_substitution_sources",
     "_stage_seed_copies_late",
     "_precompile_sampling_copies",
+}
+
+# Methods where Qwen38Runner extends TPUModelRunner's signature with Qwen3.8-specific
+# parameters (e.g. pad_top_k extension).
+EXTENDED_OVERRIDES = {
+    "_padded_sampling_params",
+    "_upload_keyed",
 }
 
 
@@ -94,13 +95,15 @@ def test_every_override_names_a_runner_method():
     override must still replace a TPUModelRunner method with the same
     parameters, and each added method must not shadow one."""
     own = _own_methods()
-    assert set(own) >= NEW_METHODS
+    assert set(own) >= NEW_METHODS | EXTENDED_OVERRIDES
     for name, fn in own.items():
         base = getattr(TPUModelRunner, name, None)
         if name in NEW_METHODS:
             assert base is None, f"TPUModelRunner now defines {name}"
             continue
         assert inspect.isfunction(base), f"TPUModelRunner has no method {name}"
+        if name in EXTENDED_OVERRIDES:
+            continue
         assert list(inspect.signature(fn).parameters) == list(
             inspect.signature(base).parameters
         ), name
@@ -415,6 +418,25 @@ def test_seed_copies_equal_main_selection(offset, split, new, row):
     assert torch.equal(got.mamba_slot_read_offsets, ref.mamba_slot_read_offsets)
 
 
+@pytest.mark.parametrize("offset", [0, 1, 2])
+@pytest.mark.parametrize("split", [1, 3])
+@pytest.mark.parametrize("new", [False, True])
+def test_seed_copies_window_log_equal_main(offset, split, new):
+    sched = SimpleNamespace(num_scheduled_tokens={"a": 1})
+    got = _spec_self(Qwen38Runner, offset, split=split, new=new)
+    ref = _spec_self(TPUModelRunner, offset, split=split, new=new)
+    got._mamba_window_log_gids = frozenset({1})
+    ref._mamba_window_log_gids = frozenset({1})
+    Qwen38Runner._collect_mamba_state_seed_copies(got, sched, 0, 1)
+    TPUModelRunner._collect_mamba_state_seed_copies(ref, sched, 0, 1)
+    assert [_real_pairs(s) for s in got._pending_mamba_state_copies] == [
+        _real_pairs(s) for s in ref._pending_mamba_state_copies
+    ]
+    assert torch.equal(got.mamba_slot_read_offsets, ref.mamba_slot_read_offsets)
+    # Existing owner migrates offset to dst block 11; new owner resets to 0.
+    assert int(got.mamba_slot_read_offsets[11]) == (0 if new else offset)
+
+
 @pytest.mark.parametrize("split", [1, 2, 3])
 @pytest.mark.parametrize("num_crossings", [1, 5, 9])
 def test_spec_seed_copies_split_lands_on_bucket_ladder(split, num_crossings):
@@ -500,14 +522,14 @@ def test_precompile_mamba_rollback_helpers_warms_spec_seed_ladder(monkeypatch, s
 def test_padding_mask_reuse_skips_unchanged_rows():
     state = SkipUnchangedTokenPaddingState.create(8, "cpu")
     state.update(3, 8)
-    assert state.local_padding_mask.tolist() == [False] * 3 + [True] * 5
+    assert state.get_local_padding_mask(8).tolist() == [False] * 3 + [True] * 5
     state.local_padding_mask[0] = True  # a skipped write leaves this alone
     state.update(3, 8)
     assert state.local_padding_mask[0]
     state.update(2, 8)
-    assert state.local_padding_mask.tolist() == [False] * 2 + [True] * 6
+    assert state.get_local_padding_mask(8).tolist() == [False] * 2 + [True] * 6
     state.update(3, 8)
-    assert state.local_padding_mask.tolist() == [False] * 3 + [True] * 5
+    assert state.get_local_padding_mask(8).tolist() == [False] * 3 + [True] * 5
 
 
 @pytest.mark.parametrize("with_state", [False, True])
@@ -604,8 +626,8 @@ def test_padding_state_switches_keep_the_shared_mask_values(
     for i, (valid, padded) in enumerate(steps):
         if i % 2:
 
-            def device_mask(v=valid, p=padded):
-                host = torch.zeros(128, dtype=torch.bool)
+            def device_mask(v=valid, p=padded, n=state.local_padding_mask.shape[0]):
+                host = torch.zeros(n, dtype=torch.bool)
                 host[v:p] = True
                 return host
 
@@ -616,3 +638,184 @@ def test_padding_state_switches_keep_the_shared_mask_values(
         assert torch.equal(
             state.get_local_padding_mask(padded), ref.local_padding_mask[:padded]
         )
+
+
+@pytest.mark.parametrize("is_spec", [False, True])
+def test_execute_model_and_sample_tokens_ordinary_and_speculative(monkeypatch, is_spec):
+    """Exercise execute_model -> sample_tokens against real ExecuteModelState
+    and _sample_spec_verify_chunk signatures on both ordinary and speculative
+    steps (catches stale/missing VPS helper references or unsupported kwargs)."""
+    monkeypatch.setattr(qr, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(qr, "set_forward_context", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(
+        qr, "set_vllm_model_wrapper_context", lambda *a, **k: nullcontext()
+    )
+
+    class _NoopTrace:
+        @staticmethod
+        def is_enabled():
+            return False
+
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(qr, "TraceAnnotation", _NoopTrace)
+    monkeypatch.setattr(qr, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(qr.spec_boundary_state, "copy_states", lambda *a, **k: None)
+    monkeypatch.setattr(qr.spec_boundary_state, "plan_copies", lambda *a, **k: None)
+    monkeypatch.setattr(qr, "_seedfix", None)
+    monkeypatch.setattr(
+        qr.QwenAsyncTPUCopyState,
+        "from_device_chunks",
+        staticmethod(
+            lambda *a, **k: SimpleNamespace(fence_pending_device_work=lambda: None)
+        ),
+    )
+
+    orig_base_spec = TPUModelRunner._sample_spec_verify_chunk
+    spec_calls: list[bool] = []
+
+    def fake_base_spec(self, *args, **kwargs):
+        inspect.signature(orig_base_spec).bind(self, *args, **kwargs)
+        spec_calls.append(True)
+        return torch.tensor([[5, 6]], dtype=torch.int32)
+
+    monkeypatch.setattr(TPUModelRunner, "_sample_spec_verify_chunk", fake_base_spec)
+
+    runner = object.__new__(Qwen38Runner)
+    runner.device = torch.device("cpu")
+    runner.mesh = None
+    runner._kv_cache_bundle = None
+    runner.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=128)
+    )
+    runner.scheduler_config = SimpleNamespace(async_scheduling=False)
+    runner.speculative_config = (
+        SimpleNamespace(
+            method="ngram", num_speculative_tokens=1, use_eagle=lambda: False
+        )
+        if is_spec
+        else None
+    )
+    runner.is_pooling_model = False
+    runner.supports_mm_inputs = False
+    runner.phase_based_profiler = None
+    runner.execute_model_state = None
+    runner._pre_async_results = None
+    runner._mtp_prefill_only = False
+    runner._pp_handoff = None
+    runner._pp_wave = None
+    runner._pp_is_first = True
+    runner._pp_is_last = True
+    runner._pp_last_async_output = True
+    runner._is_dspark_pd_producer = False
+    runner._vfy = None
+    runner._dp_step_other_decode = False
+    runner.speculative_decode_manager = None
+    runner._adaptive_verification = None
+    runner._routed_experts = None
+    runner._shard_head_owner = None
+    runner.pcp_manager = None
+    runner._dp_vocab_logits = False
+    runner.num_prompt_logprobs = {}
+    runner._dp_step_prompt_logprob_rows = 0
+    runner.mamba_slot_read_offsets = None
+    runner._attn_metadata_builder_ctx = SimpleNamespace(seq_lens=None)
+    runner._stage_timing = SinkStageTiming(0)
+    runner.input_ids = torch.zeros(4, dtype=torch.int32)
+    runner.position_ids = torch.zeros(4, dtype=torch.int32)
+    runner.query_start_loc_np = np.array([0, 1], dtype=np.int32)
+    runner._last_sequence_layout_plan = None
+    runner.input_batch = SimpleNamespace(
+        num_reqs=1,
+        req_ids=["r0"],
+        req_id_to_index={"r0": 0},
+        all_greedy=True,
+        max_num_logprobs=None,
+        generators={},
+        no_penalties=True,
+        temperature_cpu_tensor=torch.zeros(1),
+        top_k_cpu_tensor=torch.zeros(1, dtype=torch.int32),
+        top_p_cpu_tensor=torch.ones(1),
+    )
+    runner.requests = {"r0": SimpleNamespace(num_computed_tokens=0, num_tokens=1)}
+    runner.model_adapter = None
+    runner._update_states = lambda _so: None
+    runner._reorder_batch_for_rpa = lambda _so: (0, 0)
+    runner._count_input_chunks = lambda _so: (1, 1)
+    runner._any_decode = lambda _so: is_spec
+    runner._dp_local_prompt_logprob_rows = lambda _so: 0
+    runner._dp_coordinated_step = lambda *_a, **_k: (None, 1)
+    runner._readmit_trimmed_drafts = lambda *_a: None
+    runner._greedy_top_tokens_this_step = lambda: False
+    runner._samples_candidates = lambda _so: False
+    runner._distributed_sampling_step_eligible = lambda: False
+    runner._shard_candidates_this_step = lambda: False
+    runner.maybe_setup_kv_connector = lambda *_a, **_k: None
+    runner._flush_mamba_state_seed_copies = lambda: None
+    runner._reset_read_offsets_for_new_requests = lambda *_a: None
+    runner._record_input_staging_fence = lambda: None
+    runner._wait_input_staging_fence = lambda: None
+    runner._mamba_spec_boundary_plan = lambda *_a: None
+    runner._get_mamba_state_indices_for_chunk = lambda *_a: None
+    runner._dp_num_tokens_across_dp = lambda _n: None
+    runner._finalize_hidden_states = lambda h, _p: h
+    runner._maybe_select_logits_hidden_states = lambda *_a: None
+    runner.compute_logits = lambda h, _idx: torch.zeros((2, 8))
+    runner.compute_selected_logits = lambda h, _idx: torch.zeros((2, 8))
+    runner.forward_model = lambda **_k: (torch.zeros((4, 8)), None)
+    runner._min_tokens_batch_state = lambda: None
+    runner._get_sampling_generator = lambda: None
+    runner._update_mamba_slot_read_offsets = lambda *_a: None
+    runner._update_num_xla_graphs = lambda _name: None
+    runner._sample_plain_chunk = lambda *_a, **_k: (
+        torch.tensor([5], dtype=torch.int32),
+        None,
+    )
+    runner._build_model_runner_output = lambda *_a, **_k: "done"
+    runner.maybe_wait_for_kv_save = lambda *_a, **_k: None
+    runner._build_kv_connector_output = lambda *_a, **_k: None
+    runner._finish_step_kv_connector = lambda *_a, **_k: None
+
+    spec_md = (
+        SimpleNamespace(
+            draft_token_ids=torch.tensor([3], dtype=torch.int32),
+            draft_lengths=torch.tensor([1], dtype=torch.int32),
+            draft_lengths_cpu=np.array([1], dtype=np.int32),
+            bonus_logits_indices=torch.tensor([1], dtype=torch.int32),
+            final_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
+        )
+        if is_spec
+        else None
+    )
+    runner._prepare_inputs = lambda *_a: (
+        SimpleNamespace(num_tokens=4),
+        torch.tensor([0, 1], dtype=torch.int32),
+        1,
+        1,
+        1,
+        np.array([], dtype=np.int32),
+        np.array([], dtype=np.int32),
+        spec_md,
+        None,
+        None,
+    )
+
+    so = SimpleNamespace(
+        total_num_scheduled_tokens=2 if is_spec else 1,
+        num_scheduled_tokens={"r0": 2 if is_spec else 1},
+        scheduled_encoder_inputs={},
+        scheduled_spec_decode_tokens={"r0": [3]} if is_spec else {},
+        finished_req_ids=set(),
+    )
+    assert Qwen38Runner.execute_model(runner, so) is None
+    assert isinstance(runner.execute_model_state, qr.ExecuteModelState)
+    out = Qwen38Runner.sample_tokens(runner, None)
+    assert out is not None
+    assert spec_calls == ([True] if is_spec else [])
