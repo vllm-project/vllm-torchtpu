@@ -108,7 +108,9 @@ def cp_lse_ag_out_rs(
 
     Returns:
       merged_output [T, H, D] in output.dtype, plus merged_lse [T, H] in f32
-      if return_lse. Computed in f32 unless ``weight_in_out_dtype`` is True.
+      if return_lse. LSE reduction stays in f32; weighting runs in f32 unless
+      both ``weight_in_out_dtype`` is True and ``rs_dtype`` is set, and the
+      reduce-scatter runs in ``rs_dtype`` (or f32 when ``rs_dtype`` is None).
 
     Note: we do not implement Helix-style `dcp_a2a_lse_reduce` merge (one
       a2a of output + LSE, then a local combine), as we observe no benefit

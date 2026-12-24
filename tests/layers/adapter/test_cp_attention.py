@@ -30,6 +30,8 @@ from vllm.config import (
 )
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from vllm_torchtpu.additional_config_flags import DCP_GQA_RS_BF16_KEY
+from vllm_torchtpu.distributed import dcp_comm
 from vllm_torchtpu.kernels.experimental.batched_rpa.configs import (
     AttentionScope,
     KVLayout,
@@ -38,6 +40,7 @@ from vllm_torchtpu.layers.adapter import attention, cp_attention
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 
 @pytest.fixture
@@ -220,6 +223,21 @@ def test_dcp_gqa_rs_bf16_switch_controls_reduce_scatter_dtype(monkeypatch, gqa_r
     monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: _Group())
     monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
 
+    real_merge = dcp_comm.cp_lse_ag_out_rs
+    real_weight = dcp_comm.weight_by_lse
+
+    def _spy_merge(*args, **kwargs):
+        seen["weight_in_out_dtype"] = kwargs.get("weight_in_out_dtype", False)
+        seen["rs_dtype_arg"] = kwargs.get("rs_dtype")
+        return real_merge(*args, **kwargs)
+
+    def _spy_weight(*args, **kwargs):
+        seen["weight_out_dtype"] = kwargs.get("out_dtype")
+        return real_weight(*args, **kwargs)
+
+    monkeypatch.setattr(cp_attention, "cp_lse_ag_out_rs", _spy_merge)
+    monkeypatch.setattr(dcp_comm, "weight_by_lse", _spy_weight)
+
     def _cache_kernel(_kv, q_ag, *args):
         return torch.full_like(q_ag, 1.5), torch.zeros(
             q_ag.shape[:2], dtype=torch.bfloat16
@@ -255,6 +273,10 @@ def test_dcp_gqa_rs_bf16_switch_controls_reduce_scatter_dtype(monkeypatch, gqa_r
         dcp_rank=0,
         gqa_rs_bf16=gqa_rs_bf16,
     )
+    expected_dtype = torch.bfloat16 if gqa_rs_bf16 else None
+    assert seen["weight_in_out_dtype"] is gqa_rs_bf16
+    assert seen["rs_dtype_arg"] == expected_dtype
+    assert seen["weight_out_dtype"] == expected_dtype
     assert out.dtype == torch.bfloat16
     assert seen["rs_dtype"] == (torch.bfloat16 if gqa_rs_bf16 else torch.float32)
     torch.testing.assert_close(
@@ -265,13 +287,7 @@ def test_dcp_gqa_rs_bf16_switch_controls_reduce_scatter_dtype(monkeypatch, gqa_r
 def test_dcp_gqa_rs_bf16_additional_config_validation_and_wiring(
     cpu_vllm_config_context, monkeypatch
 ):
-    from vllm_torchtpu.additional_config_flags import DCP_GQA_RS_BF16_KEY
-    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-
     cfg = get_current_vllm_config()
-    cfg.additional_config = {DCP_GQA_RS_BF16_KEY: True}
-    assert _impl().dcp_gqa_rs_bf16 is True
-
     captured = {}
 
     def _fake_forward(**kwargs):
@@ -279,12 +295,22 @@ def test_dcp_gqa_rs_bf16_additional_config_validation_and_wiring(
         return torch.zeros_like(kwargs["query"])
 
     monkeypatch.setattr(attention, "_forward_with_dcp", _fake_forward)
-    impl = _impl()
     dummy = torch.zeros(2, 8, 16, dtype=torch.bfloat16)
-    impl._run_dcp_forward(
-        SimpleNamespace(), dummy, dummy, dummy, dummy, SimpleNamespace()
-    )
-    assert captured["gqa_rs_bf16"] is True
+
+    for extra, expected in [
+        (None, False),
+        ({}, False),
+        ({DCP_GQA_RS_BF16_KEY: False}, False),
+        ({DCP_GQA_RS_BF16_KEY: True}, True),
+    ]:
+        cfg.additional_config = extra
+        impl = _impl()
+        assert impl.dcp_gqa_rs_bf16 is expected
+        captured.clear()
+        impl._run_dcp_forward(
+            SimpleNamespace(), dummy, dummy, dummy, dummy, SimpleNamespace()
+        )
+        assert captured["gqa_rs_bf16"] is expected
 
     cfg.additional_config = {DCP_GQA_RS_BF16_KEY: False}
     TpuPlatform.check_and_update_config(cfg)
@@ -295,8 +321,6 @@ def test_dcp_gqa_rs_bf16_additional_config_validation_and_wiring(
 
 
 def test_weight_by_lse_out_dtype_avoids_f32_output_cast_and_masks_nan():
-    from vllm_torchtpu.distributed import dcp_comm
-
     class _Group:
         def all_gather(self, tensor, dim=0):
             peer = torch.tensor([[[1.0], [-float("inf")], [1.0], [1.0]]])
