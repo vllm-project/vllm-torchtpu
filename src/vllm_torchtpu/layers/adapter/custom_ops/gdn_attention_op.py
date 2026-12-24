@@ -43,7 +43,10 @@ from vllm_torchtpu.distributed.pcp import (
     get_pcp_rank,
     get_pcp_world_size,
 )
-from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
+from vllm_torchtpu.gdn_pool_layout import (
+    gdn_two_slot_ckpts,
+    prefill_checkpoint_enabled,
+)
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import projection_scale
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
@@ -61,6 +64,7 @@ from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.core.gdn_attention import (
     GdnKernelOptions,
     gdn_kernel_options,
+    gdn_kernel_wrapper,
     run_jax_gdn_attention,
     run_jax_gdn_attention_pcp_tp_prefill,
     run_jax_gdn_attention_pooled,
@@ -511,6 +515,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         if spec is None:
             return None
         assert isinstance(spec, MambaSpec)
+        if gdn_two_slot_ckpts(spec.num_speculative_blocks):
+            self._check_two_slot_ckpts_fit()
+            # The window's start state and its last state.
+            spec = dataclasses.replace(spec, num_speculative_blocks=1)
         spec = _localize_gdn_mamba_spec_for_pcp(
             spec,
             _get_pcp_size(vllm_config),
@@ -530,6 +538,27 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 prefill_checkpoint_alignment=1,
             )
         return spec
+
+    def _check_two_slot_ckpts_fit(self) -> None:
+        """Refuse two-slot checkpoints without a `gdn_kernel_module` that
+        defines `two_slot_ckpts_fit`, or for heads it says it cannot run."""
+        kernel_module = model_features.current().gdn_kernel_module
+        fit = getattr(gdn_kernel_wrapper(kernel_module), "two_slot_ckpts_fit", None)
+        if fit is None:
+            raise ValueError(
+                "Two-slot GDN checkpoints (gdn_two_slot_ckpts) need a GDN kernel "
+                f"that runs them; {kernel_module} does not."
+            )
+        geometry = self.tp_head_geometry
+        n_kq, n_v = geometry.local_num_kq_heads, geometry.local_num_v_heads
+        d_k, d_v = self.head_k_dim, self.head_v_dim
+        if not fit(n_kq, n_v, d_k, d_v):
+            raise ValueError(
+                f"Two-slot GDN checkpoints: the GDN kernel {kernel_module} "
+                f"cannot run them for {self.prefix}, which has {n_kq} key and "
+                f"{n_v} value heads of {d_k} / {d_v} per rank (qkv width "
+                f"{2 * n_kq * d_k + n_v * d_v})."
+            )
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()
@@ -753,7 +782,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # checkpoint selection (see TPUModelRunner.mamba_slot_read_offsets).
         num_spec_tokens = self.num_spec
         # The kernel variant the options pick is baked into the op and its key.
-        kernel_options = gdn_kernel_options(pooled=True)
+        # Two-slot checkpoints are the layer's choice (`get_kv_cache_spec`).
+        kernel_options = gdn_kernel_options(
+            pooled=True, two_slot_ckpts=gdn_two_slot_ckpts(num_spec_tokens)
+        )
 
         # Written out rather than functools.partial so pool_block_tokens is
         # read per call instead of at build time; pallas.jax_op requires a

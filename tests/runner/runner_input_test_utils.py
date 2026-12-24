@@ -226,6 +226,7 @@ def _make_runner(
     runner.mamba_slot_read_offsets = None
     # Affine checkpoint addressing (no per-checkpoint blocks) in these tests.
     runner._mamba_ckpt_window = 1
+    runner._two_slot_ckpts = False
     runner._unified_kv_layout = False
     # No GDN internal prefill checkpoints in these layout tests.
     runner._prefill_ckpt_units = None
@@ -515,6 +516,7 @@ def _make_sample_runner(
         _greedy_sample=lambda x: torch.argmax(x, dim=-1, keepdim=True),
         _sampler_topk_candidates=lambda *_a: 0,
         _update_mamba_slot_read_offsets=lambda *_args: None,
+        _two_slot_ckpts=False,
         _update_num_xla_graphs=lambda *_args: None,
         _drafts_per_chunk=TPUModelRunner._drafts_per_chunk,
         # One chunk per step: the async-spec source holds max_num_reqs rows.

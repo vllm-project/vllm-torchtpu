@@ -110,12 +110,13 @@ class TestAttentionMetadataBuilderPlumbing:
             kv_cache_group_id=kv_cache_group_id,
         )
 
-    def _make_mamba_builder(self, runner, kv_cache_group_id=0):
+    def _make_mamba_builder(self, runner, kv_cache_group_id=0, **spec_options):
         spec = MambaSpec(
             block_size=16,
             shapes=[(4, 128), (8, 64, 32)],
             dtypes=[torch.bfloat16, torch.float32],
             page_size_padded=16384,
+            **spec_options,
         )
         runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
             layer_names=["gdn.0"], kv_cache_spec=spec
@@ -312,6 +313,53 @@ class TestAttentionMetadataBuilderPlumbing:
                 )
         # Checkpoint 0 is the state block the affine path also uses.
         assert torch.equal(meta.mamba_ckpt_indices[:, 0], meta.mamba_state_indices)
+
+    def test_two_slot_rows_name_the_completed_block_and_its_position(self):
+        """Two-slot checkpoint rows: the pair (state column and the next),
+        then the block that the first boundary strictly inside the window
+        completes and the window position whose state the boundary needs, -1
+        where the window completes no block."""
+        runner = self._make_runner_mock(max_num_blocks_per_req=6, max_num_reqs=9)
+        runner._unified_kv_layout = True
+        builder = self._make_mamba_builder(runner)
+        # Windows [6, 10), [14, 18), [30, 34), [28, 32), [47, 48), [16, 20),
+        # [0, 17), [0, 40) of 16-token blocks, and a padded row.
+        seq_lens = torch.tensor([10, 18, 34, 32, 48, 20, 17, 40, 0], dtype=torch.int32)
+        ctx = AttentionMetadataBuilderContext(
+            num_reqs=9,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=seq_lens,
+            query_start_loc=torch.tensor(
+                [0, 4, 8, 12, 16, 17, 21, 38, 78, 78], dtype=torch.int32
+            ),
+            request_distribution=torch.tensor([6, 6, 9], dtype=torch.int32),
+            mamba_ckpt_window=2,
+            mamba_two_slot_ckpts=True,
+        )
+        runner._attn_metadata_builder_ctx = ctx
+
+        meta = builder.build(common_prefix_len=0, common_attn_metadata=self._make_cm(9))
+
+        bt = runner.input_batch.block_table[0].get_cpu_tensor.return_value
+        expected = torch.tensor(
+            [
+                [bt[0, 0], bt[0, 1], 0, -1],  # completes no block
+                [bt[1, 1], bt[1, 2], bt[1, 0], 1],  # 16 after position 1
+                [bt[2, 2], bt[2, 3], bt[2, 1], 1],  # 32 after position 1
+                [bt[3, 1], bt[3, 2], 0, 3],  # last token completes block 1
+                [bt[4, 2], bt[4, 3], 0, 0],  # one-token window completing 2
+                [bt[5, 1], bt[5, 2], 0, -1],  # starts on 16, next boundary 32
+                [bt[6, 1], bt[6, 2], bt[6, 0], 15],  # 16 after position 15
+                # A prefill chunk past 16 and 32: block 0 after position 15.
+                [bt[7, 2], bt[7, 3], bt[7, 0], 15],
+                [0, 0, 0, -1],
+            ],
+            dtype=torch.int32,
+        )
+        assert torch.equal(meta.mamba_ckpt_indices, expected)
+        assert torch.equal(meta.mamba_ckpt_indices[:, 0], meta.mamba_state_indices)
+        assert ctx.mamba_window_boundary.tolist() == [-1, 1, 1, 3, 0, -1, 15, 15, -1]
 
     def test_no_ckpt_indices_without_a_window(self):
         runner = self._make_runner_mock(max_num_blocks_per_req=4)
@@ -577,6 +625,107 @@ class TestAttentionMetadataBuilderPlumbing:
                     meta_staged.mamba_ckpt_indices.dtype
                     == meta_plain.mamba_ckpt_indices.dtype
                 )
+
+    @pytest.mark.parametrize("prefill_ckpts", [False, True])
+    def test_two_slot_staged_build_matches_unstaged_build(self, prefill_ckpts):
+        """The batched mamba derivation emits the same two-slot rows and
+        window boundary positions as the per-group build, and with prefill
+        checkpoints the same checkpoint block ids after them."""
+        num_reqs = 8
+        spec_options = {}
+        offsets = None
+        if prefill_ckpts:
+            spec_options = dict(
+                mamba_cache_mode="align",
+                num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=1,
+            )
+            offsets = torch.full((num_reqs,), 4, dtype=torch.int32)
+
+        def make(staged):
+            runner = self._make_runner_mock(
+                num_groups=3, max_num_blocks_per_req=6, max_num_reqs=num_reqs
+            )
+            runner._unified_kv_layout = True
+            attn = self._make_builder(runner, kv_cache_group_id=0)
+            mambas = [
+                self._make_mamba_builder(runner, kv_cache_group_id=gid, **spec_options)
+                for gid in (1, 2)
+            ]
+            self._make_attn_groups(runner, [attn] + mambas)
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=num_reqs,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.tensor(
+                    [0, 18, 34, 32, 47, 20, 17, 45], dtype=torch.int32
+                ),
+                query_start_loc=torch.tensor(
+                    [0, 0, 4, 8, 12, 16, 20, 37, 72], dtype=torch.int32
+                ),
+                request_distribution=torch.tensor([6, 6, 8], dtype=torch.int32),
+                mamba_ckpt_window=2,
+                mamba_two_slot_ckpts=True,
+                mamba_prefill_ckpt_offsets=offsets,
+                unified_mamba_state_indices=[],
+            )
+            runner._attn_metadata_builder_ctx = ctx
+            if staged:
+                stage_block_table_uploads(runner, ctx, num_reqs)
+                assert ctx.staged_mamba_products is not None
+            metas = [
+                b.build(
+                    common_prefix_len=0, common_attn_metadata=self._make_cm(num_reqs)
+                )
+                for b in mambas
+            ]
+            return metas, ctx.mamba_window_boundary
+
+        (staged, pos_staged), (plain, pos_plain) = make(True), make(False)
+        assert pos_staged.tolist() == pos_plain.tolist() == [-1, 1, 1, 3, -1, -1, 15, 5]
+        for gid, meta_staged, meta_plain in zip((1, 2), staged, plain):
+            assert meta_plain.mamba_ckpt_indices.shape == (num_reqs, 4)
+            assert torch.equal(
+                meta_staged.mamba_ckpt_indices, meta_plain.mamba_ckpt_indices
+            )
+            assert (
+                meta_staged.mamba_ckpt_indices.dtype
+                == meta_plain.mamba_ckpt_indices.dtype
+            )
+            # Row r's table is r * 6 + column, plus 100 * gid. Rows 1, 2 and 6
+            # cross a boundary inside the window and complete the block one
+            # column before their state columns 1, 2 and 1; row 5's window
+            # starts on a boundary and completes no block. Row 7's chunk
+            # [10, 45) crosses 16 and 32: 16 completes column 0.
+            assert meta_plain.mamba_ckpt_indices[:, 2].tolist() == [
+                0,
+                100 * gid + 6,
+                100 * gid + 13,
+                0,
+                0,
+                0,
+                100 * gid + 36,
+                100 * gid + 42,
+            ]
+            if not prefill_ckpts:
+                assert meta_staged.mamba_prefill_ckpt_indices is None
+                continue
+            # The column before each live row's state block (columns 1, 2,
+            # 1, 2, 1, 1 and 2); row 0 is padding.
+            assert meta_plain.mamba_prefill_ckpt_indices.tolist() == [
+                -1,
+                100 * gid + 6,
+                100 * gid + 13,
+                100 * gid + 18,
+                100 * gid + 25,
+                100 * gid + 30,
+                100 * gid + 36,
+                100 * gid + 43,
+            ]
+            assert torch.equal(
+                meta_staged.mamba_prefill_ckpt_indices,
+                meta_plain.mamba_prefill_ckpt_indices,
+            )
 
     def test_single_group_fast_path(self):
         """Single-group pure attention must stage directly without mamba derivation."""

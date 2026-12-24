@@ -641,6 +641,7 @@ def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
         drafter=None,
         _pp_is_last=True,
         _is_async_drafter=False,
+        _two_slot_ckpts=False,
         _resolve_bf16_moe_skip_policy=lambda: None,
         _prompt_logprobs_unsupported_reason=lambda: None,
         _resolve_static_pooler=lambda: events.append("pooler"),

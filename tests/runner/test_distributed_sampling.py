@@ -1212,7 +1212,10 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
             or torch.full((h.shape[0], 1), 7, dtype=torch.int64)
         ),
         _attn_metadata_builder_ctx=SimpleNamespace(
-            mamba_state_indices=None, unified_mamba_state_indices=None, seq_lens=None
+            mamba_state_indices=None,
+            unified_mamba_state_indices=None,
+            seq_lens=None,
+            mamba_window_boundary=None,
         ),
         mamba_slot_read_offsets=None,
         speculative_config=None,

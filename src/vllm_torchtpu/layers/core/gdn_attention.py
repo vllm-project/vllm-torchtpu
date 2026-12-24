@@ -64,14 +64,24 @@ def gdn_kernel_wrapper(kernel_module: str | None = None) -> ModuleType:
     return importlib.import_module(kernel_module)
 
 
-def gdn_kernel_options(*, pooled: bool) -> GdnKernelOptions:
+def gdn_kernel_options(
+    *, pooled: bool, two_slot_ckpts: bool = False
+) -> GdnKernelOptions:
     """The keyword arguments the GDN layer's dense or pooled op passes to its
-    kernel module's `fused_conv1d_gdn`: the shared features
-    `gdn_kernel_options`, plus `gdn_pooled_kernel_options` on the pooled op."""
+    kernel module's `fused_conv1d_gdn`: the shared features `gdn_kernel_options`
+    (plus `gdn_pooled_kernel_options` when pooled), and `two_slot_ckpts`."""
     features = model_features.current()
     options = dict(features.gdn_kernel_options)
     if pooled:
         options.update(features.gdn_pooled_kernel_options)
+    if "two_slot_ckpts" in options:
+        raise ValueError(
+            "gdn_kernel_options and gdn_pooled_kernel_options cannot set "
+            "two_slot_ckpts; the pooled GDN op passes it under the shared "
+            "feature gdn_two_slot_ckpts."
+        )
+    if two_slot_ckpts:
+        options["two_slot_ckpts"] = True
     return tuple(sorted(options.items()))
 
 
@@ -1032,8 +1042,9 @@ def run_jax_gdn_attention_pooled(
     extra_args: tuple = ()
     if slot_read_offsets is not None:
         # `slot_read_offsets` is the per-slot offset buffer indexed by manager
-        # block id: `slot_read_offsets[block]` holds `num_accepted - 1` for
-        # the request whose state block is `block`. Index it by
+        # block id: `slot_read_offsets[block]` holds `num_accepted - 1` (a
+        # read code under two-slot checkpoints) for the request whose state
+        # block is `block`. Index it by
         # `state_indices` (each sequence's state block) to get the
         # per-sequence read offsets the kernel expects (shape (num_seqs,));
         # it then reads each request's initial state from checkpoint
@@ -1043,9 +1054,9 @@ def run_jax_gdn_attention_pooled(
         extra_args = extra_args + (slot_read_offsets[state_indices],)
         in_specs = in_specs + (P(None),)
     if ckpt_indices is not None:
-        # `(num_seqs, num_spec_tokens + 1)` block id per checkpoint. Already
-        # per-sequence (row s names sequence s's checkpoint blocks), so it
-        # needs no gather by state_indices.
+        # `(num_seqs, num_spec_tokens + 1)` block id per checkpoint, four
+        # columns under two-slot checkpoints. Already per-sequence (row s names
+        # sequence s's checkpoint blocks), so it needs no gather by state_indices.
         assert slot_read_offsets is not None, (
             "ckpt_indices selects a checkpoint per sequence, which needs "
             "slot_read_offsets to say which one"

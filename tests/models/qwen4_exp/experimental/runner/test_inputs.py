@@ -666,6 +666,7 @@ def test_load_model_arms_the_target_before_the_padding_state(monkeypatch):
         drafter=None,
         _pp_is_last=True,
         _is_async_drafter=False,
+        _two_slot_ckpts=False,
         _check_model_adapter_support=lambda: None,
         _resolve_bf16_moe_skip_policy=lambda: NS(enabled=False),
         _prompt_logprobs_unsupported_reason=lambda: None,

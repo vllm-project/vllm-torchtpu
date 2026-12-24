@@ -109,12 +109,21 @@ def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
 
 
 # A GDN kernel wrapper module whose kernel takes options of its own (shared
-# features `gdn_kernel_options` and `gdn_pooled_kernel_options`).
+# features `gdn_kernel_options` and `gdn_pooled_kernel_options`) and runs
+# two-slot checkpoints for the heads `fits` admits; `fit_calls` records the
+# heads it is asked about.
 _OPTIONS_MODULE = "_gdn_kernel_options_test_wrapper"
 
 
-def _options_module(monkeypatch):
+def _options_module(monkeypatch, *, fits=True):
     module = types.ModuleType(_OPTIONS_MODULE)
+    module.fit_calls = []
+
+    def two_slot_ckpts_fit(n_kq, n_v, d_k, d_v):
+        module.fit_calls.append((n_kq, n_v, d_k, d_v))
+        return fits
+
+    module.two_slot_ckpts_fit = two_slot_ckpts_fit
     monkeypatch.setitem(sys.modules, _OPTIONS_MODULE, module)
     return module
 
@@ -725,6 +734,132 @@ class TestVllmGatedDeltaNetAttention:
         pooled_options = (("on", True), ("pooled_only", True))
         assert mock_core.call_args.kwargs["kernel_options"] == pooled_options
         assert shared_op.call_args.args[1][-2:] == (_OPTIONS_MODULE, pooled_options)
+
+    @pytest.mark.parametrize(
+        ("two_slot", "num_spec", "passed"),
+        [(True, 3, True), (True, 2, True), (True, 1, False), (False, 3, False)],
+    )
+    def test_pooled_op_passes_two_slot_ckpts(
+        self, two_slot, num_spec, passed, cpu_vllm_config_context, monkeypatch
+    ):
+        """The pooled op passes `two_slot_ckpts=True` whenever the layer keeps
+        two state blocks per request, on top of the features' options; the
+        dense op never does."""
+        _options_module(monkeypatch)
+        turn_on(
+            monkeypatch,
+            gdn_kernel_module=_OPTIONS_MODULE,
+            gdn_two_slot_ckpts=two_slot,
+            gdn_pooled_kernel_options=(("pooled_only", True),),
+        )
+        attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+        attn.num_spec = num_spec
+        built = {}
+
+        def fake_jax_op(name, wrapped_fn, **_kwargs):
+            built[name] = wrapped_fn
+            return MagicMock()
+
+        with (
+            set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "pallas.jax_op",
+                side_effect=fake_jax_op,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "gdn_attention_pooled_core_tpu",
+            ) as mock_core,
+        ):
+            attn._build_gdn_op()
+            attn._build_pooled_gdn_op()
+            (pooled_fn,) = [
+                fn
+                for name, fn in built.items()
+                if name.startswith("pallas::gdn_attention_pooled_")
+            ]
+            pooled_fn(*([MagicMock()] * 12))
+
+        (dense_fn,) = [
+            fn
+            for name, fn in built.items()
+            if not name.startswith("pallas::gdn_attention_pooled_")
+        ]
+        assert dense_fn.keywords["kernel_options"] == ()
+        expected = (("pooled_only", True),)
+        if passed:
+            expected = (("pooled_only", True), ("two_slot_ckpts", True))
+        assert mock_core.call_args.kwargs["kernel_options"] == expected
+
+    @pytest.mark.parametrize(
+        "features",
+        [
+            dict(gdn_kernel_options=(("two_slot_ckpts", True),)),
+            dict(gdn_pooled_kernel_options=(("two_slot_ckpts", False),)),
+        ],
+    )
+    def test_kernel_options_cannot_set_two_slot_ckpts(self, features, monkeypatch):
+        turn_on(monkeypatch, **features)
+        with pytest.raises(ValueError, match="cannot set two_slot_ckpts"):
+            gdn_attention_op.gdn_kernel_options(pooled=True)
+
+    @pytest.mark.parametrize(
+        ("two_slot", "num_spec", "blocks"),
+        [(True, 3, 1), (True, 2, 1), (True, 1, 1), (False, 3, 3)],
+    )
+    def test_two_slot_ckpts_declare_one_speculative_block(
+        self, two_slot, num_spec, blocks, monkeypatch
+    ):
+        """Two state blocks per request, from two drafts up: the speculative
+        block holds the window's last state."""
+        _options_module(monkeypatch)
+        turn_on(
+            monkeypatch,
+            gdn_kernel_module=_OPTIONS_MODULE,
+            gdn_two_slot_ckpts=two_slot,
+        )
+        attn = _qwen38_gdn_attn("language_model.model.layers.0.linear_attn")
+        attn.num_spec = num_spec
+        attn.get_state_dtype = lambda: (torch.float32, torch.float32)
+        vllm_config = _vllm_config()
+        vllm_config.num_speculative_tokens = num_spec
+
+        spec = attn.get_kv_cache_spec(vllm_config)
+
+        assert isinstance(spec, MambaSpec)
+        assert spec.num_speculative_blocks == blocks
+
+    @pytest.mark.parametrize(
+        ("kernel_module", "fits", "match"),
+        [
+            # kernels/gdn/v3 runs no two-slot checkpoints.
+            (None, True, "kernels.gdn.v3.wrapper does not"),
+            # A kernel module that runs them, but not for these heads.
+            (_OPTIONS_MODULE, False, "2 key and 16 value heads"),
+        ],
+    )
+    def test_two_slot_ckpts_need_a_kernel_that_runs_them(
+        self, kernel_module, fits, match, monkeypatch
+    ):
+        """The kernel module is asked about each rank's heads: at TP=2, half
+        of the 4 key and 32 value heads, then the key and value head sizes."""
+        module = _options_module(monkeypatch, fits=fits)
+        features = dict(gdn_two_slot_ckpts=True)
+        if kernel_module is not None:
+            features["gdn_kernel_module"] = kernel_module
+        turn_on(monkeypatch, **features)
+        attn = _qwen38_gdn_attn("language_model.model.layers.0.linear_attn", tp_size=2)
+        attn.head_v_dim = 64
+        attn.num_spec = 3
+        attn.get_state_dtype = lambda: (torch.float32, torch.float32)
+        vllm_config = _vllm_config(tp_size=2)
+        vllm_config.num_speculative_tokens = 3
+
+        with pytest.raises(ValueError, match=match):
+            attn.get_kv_cache_spec(vllm_config)
+        expected = [] if kernel_module is None else [(2, 16, 128, 64)]
+        assert module.fit_calls == expected
 
     @patch(
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_pcp_world_size",
