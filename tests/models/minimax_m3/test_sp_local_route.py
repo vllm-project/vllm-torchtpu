@@ -71,8 +71,11 @@ def _combine(self, hidden_states, router_logits, rows=None, routed_rows=None,
     """Stand-in for the TensorCore combine: the rank's routed partial from
     the routing (made here from the logits unless given)."""
     qm = self.experts.routed_experts.quant_method
-    if routing is None:
-        routing = qm.route_select(None, hidden_states, router_logits)
+    routing = (
+        qm.route_select(None, hidden_states, router_logits)
+        if routing is None
+        else routing()
+    )
     weights, ids, _ = qm.route_physical(None, *routing)
     gate = (weights.float() * (ids.float() + 1.0)).sum(-1, keepdim=True)
     e = self.experts

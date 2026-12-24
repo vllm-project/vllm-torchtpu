@@ -58,7 +58,7 @@ from vllm_torchtpu.models.minimax_m3 import (
 )
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
-from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP, MiniMaxM3MoE
+from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP, MiniMaxM3MoE, Routing
 from vllm_torchtpu.models.minimax_m3.ops import decode_add_norm
 from vllm_torchtpu.models.minimax_m3.ops.sp_norm import get_add_norm_quant_op
 from vllm_torchtpu.models.minimax_m3.quant import CT_TO_MODELOPT_EXPERT_SUFFIX
@@ -337,23 +337,30 @@ class MiniMaxM3DecoderLayer(nn.Module):
     ) -> tuple[
         torch.Tensor,
         tuple[torch.Tensor, torch.Tensor],
-        tuple[torch.Tensor, torch.Tensor, bool],
+        Callable[[], Routing],
     ]:
         """`_norm_gather` of the FFN input as e4m3 rows, plus the MoE's routing
         of the gathered rows (TPU_MINIMAX_M3_SP_LOCAL_ROUTE): this rank routes
         its own rows before they leave and the routing is all-gathered beside
-        them, so the router runs while the rows' gather is in flight."""
+        them, so the router runs while the rows' gather is in flight. The
+        routing comes as the call that finishes it (`MiniMaxM3MoE.route_rows`):
+        only the order the trace reads parameters in depends on when it runs."""
         moe = self.block_sparse_moe
         shard, q, scale = self._norm_quant(self.post_attention_layernorm, shard, update)
         gathered = _gather_rows_e4m3(q, scale)
         tokens = shard.shape[0] * self.tp_size
-        with token_padding.padding_of_rows(
-            lambda mask: sp_o_proj.local_rows(mask[:tokens])
-        ):
-            weights, ids, padding_done = moe.route_rows((q, scale))
-        weights = pallas_all_reduce.tp_all_gather(weights, 0)
-        ids = pallas_all_reduce.tp_all_gather(ids, 0)
-        return shard, gathered, (weights, ids, padding_done)
+        decide = moe.route_rows((q, scale))
+
+        def routing() -> Routing:
+            with token_padding.padding_of_rows(
+                lambda mask: sp_o_proj.local_rows(mask[:tokens])
+            ):
+                weights, ids, padding_done = decide()
+            weights = pallas_all_reduce.tp_all_gather(weights, 0)
+            ids = pallas_all_reduce.tp_all_gather(ids, 0)
+            return weights, ids, padding_done
+
+        return shard, gathered, routing
 
     def _forward_sp(
         self,
