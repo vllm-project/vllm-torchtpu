@@ -133,7 +133,7 @@ def _selftest(op, rank: torch.Tensor, n: int, hidden: int, cols: int) -> bool:
     """Whether one fused call on known rows (every rank's, from one seed)
     gives the host's bits: integer e4m3 rows times a sparse ternary e4m3
     weight sum exactly in f32 in any order, so the output must equal
-    bf16(f32(acc * scale) * w_scale) bitwise; a misplaced row chunk or a
+    bf16(f32(acc * scale) * w_scale) exactly; a misplaced row chunk or a
     wrong scale does not."""
     me = int(rank.reshape(-1)[0].item())
     rows = 4 * agm.ROW_ALIGN  # two chunks per half shard
@@ -152,7 +152,8 @@ def _selftest(op, rank: torch.Tensor, n: int, hidden: int, cols: int) -> bool:
         rank,
     )
     want = ((q.double() @ w.double()).float() * s * ws).to(torch.bfloat16)
-    return bool(torch.equal(out.cpu().view(torch.int16), want.view(torch.int16)))
+    # Values, not bit patterns: a sum that cancels to zero may carry either sign.
+    return bool(torch.equal(out.cpu(), want))
 
 
 def arm(model: nn.Module) -> int:
