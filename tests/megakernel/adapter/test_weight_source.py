@@ -604,6 +604,9 @@ def test_bf16_experts_load_without_scales() -> None:
     """bf16 routed experts load with no scale (same packed weights as their fp8
     source dequantized by the library); fp8 experts still require a scale."""
 
+    base_schedule = SynthHybridVLLM.schedule
+    assert base_schedule is not None
+
     class Bf16Experts(SynthHybridVLLM):
         name = "test_bf16_experts"
         moe = dataclasses.replace(
@@ -613,7 +616,7 @@ def test_bf16_experts_load_without_scales() -> None:
                 "weight_dtypes": {"e13": "bf16", "e2": "bf16"},
             },
         )
-        schedule = dataclasses.replace(SynthHybridVLLM.schedule, ffn=moe)
+        schedule = dataclasses.replace(base_schedule, ffn=moe)
 
     g, ex = _ep_geom(), _exec()
     torch.manual_seed(0)
@@ -670,6 +673,72 @@ def test_reshard_bf16_experts_ep_to_tp_without_scales() -> None:
     delattr(bad.experts, "w2_weight_scale")
     with pytest.raises(ValueError, match="missing w2_weight_scale"):
         reshard_layer_experts_ep_to_tp(bad, **kw)
+
+
+def test_direct_tensor_scale_source_ignores_parent_weight_scale() -> None:
+    """Explicit `alias.scale_source` wins over an unrelated parent `weight_scale`,
+    and `from_layers` infers `_dev` from resolved weights."""
+    w = _fp8(4, 8)
+    s_good = torch.full((1, 8), 2.5, dtype=torch.float32)
+    s_wrong = torch.full((1, 8), 99.0, dtype=torch.float32)
+    mlp = SimpleNamespace(
+        weight=_fp8(4, 8),
+        weight_scale=s_wrong,
+        _fused_weight=w,
+        _fused_scale=s_good,
+    )
+    source = VLLMWeightSource.from_layers([SimpleNamespace(mlp=mlp)])
+    alias = VLLMAlias(
+        "mlp._fused_weight",
+        ("proj",),
+        scale_targets=("proj_s",),
+        scale_source="mlp._fused_scale",
+        flipped=True,
+    )
+    w_decl = HFParamDecl("proj", "proj", (4, 8), jnp.float8_e4m3fn)
+    s_decl = HFParamDecl(
+        "proj_s",
+        "proj_s",
+        (8,),
+        jnp.float32,
+        transform=ParamTransform(scale_for="proj"),
+    )
+    resolved = source.resolve_alias(
+        0, 0, alias, (w_decl,), {"proj_s": s_decl}, R=1, tp_rank=0
+    )
+    assert torch.equal(resolved["proj_s"], s_good.reshape(8))
+    assert source._dev == w.device
+    assert source.ops.zeros((2,), jnp.float32).device == w.device
+
+
+def test_reshard_experts_ep_to_tp_local_validates_scales() -> None:
+    """`reshard_experts_ep_to_tp_local` rejects mismatched optional scales."""
+    g, ex = _ep_geom(), _exec()
+    w13 = _fp8(g.E, g.H, 2 * g.I)
+    w2 = _fp8(g.E, g.I, g.H)
+    s13 = torch.ones((g.E, 1, 2 * g.I), dtype=torch.float32)
+    with pytest.raises(ValueError, match="s13_all and s2_all"):
+        wc_mod.reshard_experts_ep_to_tp_local(w13, w2, s13, None, 0, g, ex)
+
+
+def test_read_model_param_skips_non_tensor_candidate() -> None:
+    """`read_model_param` skips candidate objects without a tensor `.weight`."""
+    norm_w = _param(torch.ones((16,), dtype=torch.bfloat16))
+    bb = SimpleNamespace(
+        layers=[],
+        bad_norm=SimpleNamespace(weight=None),
+        norm=SimpleNamespace(weight=norm_w),
+    )
+    decl = HFParamDecl(
+        "final_norm",
+        "model.norm.weight",
+        (16,),
+        jnp.bfloat16,
+        vllm_aliases=(VLLMAlias("bad_norm", ("final_norm",)),),
+    )
+    src = VLLMWeightSource(bb, None)
+    got = src.read_model_param(decl, R=1, tp_rank=0)
+    assert torch.equal(got, norm_w)
 
 
 def test_bridge_and_weight_collector_have_no_vllm_imports() -> None:

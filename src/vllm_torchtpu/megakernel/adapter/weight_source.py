@@ -118,9 +118,10 @@ class TorchArrayOps:
         if not any(torch_pad):
             return x
         if x.dtype == torch.float8_e4m3fn:
-            return F.pad(x.view(torch.uint8), tuple(torch_pad), value=0).view(
-                torch.float8_e4m3fn
+            x_u8 = (x if (x.ndim == 0 or x.stride(-1) == 1) else x.contiguous()).view(
+                torch.uint8
             )
+            return F.pad(x_u8, tuple(torch_pad), value=0).view(torch.float8_e4m3fn)
         return F.pad(x, tuple(torch_pad), value=0)
 
     def cast(self, x: torch.Tensor, dtype: Any) -> torch.Tensor:
@@ -263,21 +264,26 @@ def _walk_attr(root: Any, dotted: str) -> tuple[Any, str, Any] | None:
 class VLLMWeightSource:
     """`WeightSource` backed by a live vLLM decoder `backbone` (`layers` + `norm`)."""
 
-    def __init__(self, backbone: Any, g: Any) -> None:
+    def __init__(
+        self, backbone: Any, g: Any, *, device: torch.device | None = None
+    ) -> None:
         self._backbone = backbone
-        self._dev = None
+        self._dev = device
         if g is not None:
             _need(
                 len(self._backbone.layers) == g.L,
                 f"expected {g.L} layers, got {len(self._backbone.layers)}",
             )
-            self._dev = backbone.norm.weight.device
+            if self._dev is None:
+                self._dev = backbone.norm.weight.device
         self._ops = TorchArrayOps(device=self._dev)
 
     @classmethod
-    def from_layers(cls, layers: Sequence[Any]) -> VLLMWeightSource:
+    def from_layers(
+        cls, layers: Sequence[Any], *, device: torch.device | None = None
+    ) -> VLLMWeightSource:
         """Resolve aliases on a sequence of layers without requiring a final norm."""
-        return cls(SimpleNamespace(layers=layers), None)
+        return cls(SimpleNamespace(layers=layers), None, device=device)
 
     @property
     def ops(self) -> ArrayOps:
@@ -297,17 +303,22 @@ class VLLMWeightSource:
         return self.has_layer_alias(lyr, ord_idx, param_name)
 
     def _read_scale(
-        self, layer: Any, proj_or_parent: Any, alias: VLLMAlias
+        self,
+        layer: Any,
+        proj_or_parent: Any,
+        alias: VLLMAlias,
+        *,
+        is_direct_tensor: bool = False,
     ) -> torch.Tensor | None:
-        if hasattr(proj_or_parent, "weight"):
-            for s_attr in ("weight_scale_inv", "weight_scale"):
-                s = getattr(proj_or_parent, s_attr, None)
-                if s is not None and isinstance(s, torch.Tensor):
-                    return s.data
         if alias.scale_source is not None:
             res = _walk_attr(layer, alias.scale_source)
             if res is not None and isinstance(res[2], torch.Tensor):
                 return res[2].data
+        if not is_direct_tensor and hasattr(proj_or_parent, "weight"):
+            for s_attr in ("weight_scale_inv", "weight_scale"):
+                s = getattr(proj_or_parent, s_attr, None)
+                if s is not None and isinstance(s, torch.Tensor):
+                    return s.data
         return None
 
     def resolve_alias(
@@ -342,6 +353,9 @@ class VLLMWeightSource:
         s_buf: torch.Tensor | None = None
         is_expert = d0.transform.expert_axis == 0
         w = weight if is_expert else weight.detach()
+        if self._dev is None:
+            self._dev = w.device
+            self._ops._dev = w.device
         if is_expert:
             _need(w.ndim == 3, f"{alias.source} must be 3D, got shape {tuple(w.shape)}")
             _need(
@@ -357,7 +371,9 @@ class VLLMWeightSource:
             )
             # bf16 (unquantized) experts carry no scale; fp8 experts must.
             if self._ops.is_fp8(w):
-                s_raw = self._read_scale(layer, proj_obj, alias)
+                s_raw = self._read_scale(
+                    layer, proj_obj, alias, is_direct_tensor=is_direct_tensor
+                )
                 _need(
                     s_raw is not None,
                     f"FP8 expert weight {alias.source!r} is missing its scale "
@@ -387,7 +403,9 @@ class VLLMWeightSource:
             w_kn = _orient_2d_kn(w, explicit_flip, alias.source, valid_k, valid_n)
 
             if w_kn.dtype == torch.float8_e4m3fn:
-                s_raw = self._read_scale(layer, proj_obj, alias)
+                s_raw = self._read_scale(
+                    layer, proj_obj, alias, is_direct_tensor=is_direct_tensor
+                )
                 _need(
                     s_raw is not None,
                     f"FP8 projection {alias.source!r} is missing weight_scale",
@@ -425,11 +443,14 @@ class VLLMWeightSource:
                 res = _walk_attr(self._backbone, path)
                 if res is not None:
                     val = res[2]
-                    t = (
-                        val.detach()
+                    raw_t = (
+                        val
                         if isinstance(val, torch.Tensor)
-                        else val.weight.detach()
+                        else getattr(val, "weight", None)
                     )
+                    if not isinstance(raw_t, torch.Tensor):
+                        continue
+                    t = raw_t.detach()
                     self._dev = t.device
                     self._ops._dev = t.device
                     if decl.vllm_aliases and decl.transform.shard_axis is not None:

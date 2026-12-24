@@ -124,6 +124,14 @@ def reshard_experts_ep_to_tp_local(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Slice global `E`-expert weights/scales into `tp_rank`'s TP-sharded tensors
     (scales `None` for bf16 experts)."""
+    _need(
+        g.I % ex.R == 0,
+        f"intermediate size I={g.I} must be divisible by R={ex.R}",
+    )
+    _need(
+        (s13_all is None) == (s2_all is None),
+        "s13_all and s2_all must either both be provided or both be None",
+    )
     ir = g.I // ex.R
     g0 = tp_rank * ir
     u0 = g.I + tp_rank * ir
