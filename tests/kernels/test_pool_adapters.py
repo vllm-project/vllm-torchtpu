@@ -135,21 +135,28 @@ def test_copy_blocks_replaces_a_pair_outside_the_pool_by_the_null_pair(mode):
         np.testing.assert_array_equal(after[block], before[block])
 
 
+def _configure_copy_path(monkeypatch, pool, path: str) -> None:
+    if path == "pipelined":
+        monkeypatch.setattr(pool_adapters, "_COPY_BATCH_MAX_SLOTS", 1)
+    elif path == "single":
+        monkeypatch.setattr(pool_adapters, "_COPY_BATCH_MAX_SLOTS", 1)
+        monkeypatch.setattr(pool_adapters, "_COPY_DEFAULT_PIPELINED_BUDGET_BYTES", 0)
+    assert pool_adapters._copy_plan(pool, 8)[0] == path
+
+
 @pytest.mark.parametrize(
     "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
 )
 @pytest.mark.parametrize(
     "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
 )
-@pytest.mark.parametrize("max_slots", [None, 1], ids=["batched-slots", "single-slot"])
+@pytest.mark.parametrize("path", ["batched", "pipelined", "single"])
 def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(
-    monkeypatch, mode, debug_checks, max_slots
+    monkeypatch, mode, debug_checks, path
 ):
     """Run the real copy kernel (TPU or CPU interpret mode) across padded
     src == dst pairs, overlapping chains, duplicate dst entries, and empty
-    inputs on both the batched multi-slot and single-slot paths."""
-    if max_slots is not None:
-        monkeypatch.setattr(pool_adapters, "_COPY_BATCH_MAX_SLOTS", max_slots)
+    inputs on batched, 2-slot pipelined, and single-slot paths."""
     interpret = mode == "interpret"
     with (
         jax.default_device(jax.devices("cpu")[0])
@@ -157,6 +164,7 @@ def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(
         else contextlib.nullcontext()
     ):
         pool = _pool()
+        _configure_copy_path(monkeypatch, pool, path)
         before = np.asarray(pool)
         with (
             pl.enable_debug_checks(debug_checks),
@@ -228,15 +236,16 @@ def _collect_all_prims(jaxpr):
 
 @pytest.mark.parametrize("with_in_pool", [False, True])
 @pytest.mark.parametrize(
-    "pool_shape",
+    ("pool_shape", "expected_mode"),
     [
-        (NB, BS, KH, PACK, LANES),  # 64 KiB -> batched multi-slot path
-        (NB, 128, 64, 2, 2, LANES),  # 8 MiB > 4 MiB -> single-slot path
+        ((NB, BS, KH, PACK, LANES), "batched"),  # 64 KiB -> batched (<= 2 MiB)
+        ((NB, 64, 64, 2, 2, LANES), "pipelined"),  # 4 MiB -> 2-slot ping-pong
+        ((NB, 128, 128, 4, 2, LANES), "single"),  # 32 MiB > 32/2 MiB -> single
     ],
-    ids=["small-block", "large-block"],
+    ids=["small-block", "medium-block", "large-block"],
 )
 def test_copy_blocks_gates_dmas_on_src_ne_dst_and_skips_empty_launch(
-    with_in_pool, pool_shape
+    with_in_pool, pool_shape, expected_mode
 ):
     """Verify _copy_blocks_unchecked gates all HBM DMAs behind conditionals,
     keeps pl.debug_check unconditional when in_pool is passed, and omits
@@ -256,10 +265,16 @@ def test_copy_blocks_gates_dmas_on_src_ne_dst_and_skips_empty_launch(
     grid = pallas_eqns[0].params["grid_mapping"].grid
     uncond_prims = _collect_unconditional_prims(kernel_jaxpr)
     all_prims = _collect_all_prims(kernel_jaxpr)
-    if len(pool_shape) == 5:  # small-block -> batched grid=(1,) loop
+    if expected_mode == "batched":
         assert grid == (1,)
         assert any(p in uncond_prims for p in ("scan", "while"))
-    else:  # large-block -> single-slot grid=(na,) path
+        assert all_prims.count("dma_start") > 2
+    elif expected_mode == "pipelined":
+        assert grid == (1,)
+        assert any(p in uncond_prims for p in ("scan", "while"))
+        assert all_prims.count("dma_start") == 2
+        assert all_prims.count("dma_wait") == 4
+    else:
         assert grid == (4,)
         assert all_prims.count("dma_start") == 2
         assert all_prims.count("dma_wait") == 2
@@ -281,8 +296,14 @@ def test_copy_blocks_gates_dmas_on_src_ne_dst_and_skips_empty_launch(
     assert not any(e.primitive.name == "pallas_call" for e in empty_jaxpr.jaxpr.eqns)
 
 
-@pytest.mark.parametrize("na", [1, 4], ids=["single-slot", "multi-slot"])
-def test_copy_blocks_unchecked_interpret_skips_oob_noop_and_catches_oob_copy(na):
+@pytest.mark.parametrize(
+    ("na", "expected_mode"),
+    [(1, "single"), (2, "pipelined"), (4, "batched")],
+    ids=["single-slot", "pipelined", "batched"],
+)
+def test_copy_blocks_unchecked_interpret_skips_oob_noop_and_catches_oob_copy(
+    na, expected_mode
+):
     """Prove dynamically in CPU interpret mode that src == dst skips the HBM
     DMAs (out-of-range [NB] -> [NB] is untouched and does not raise) while
     src != dst executes the HBM DMA (out-of-range [NB] -> [0] raises)."""
@@ -291,6 +312,7 @@ def test_copy_blocks_unchecked_interpret_skips_oob_noop_and_catches_oob_copy(na)
         pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)),
     ):
         pool = _pool()
+        assert pool_adapters._copy_plan(pool, na)[0] == expected_mode
         before = np.asarray(pool)
         oob_noop = jnp.full((na,), NB, dtype=jnp.int32)
         out = pool_adapters._copy_blocks_unchecked(pool, oob_noop, oob_noop)
@@ -308,14 +330,12 @@ def test_copy_blocks_unchecked_interpret_skips_oob_noop_and_catches_oob_copy(na)
 @pytest.mark.parametrize(
     "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
 )
-@pytest.mark.parametrize("max_slots", [None, 1], ids=["batched-slots", "single-slot"])
-def test_copy_blocks_hazards_and_multibatch(monkeypatch, mode, debug_checks, max_slots):
+@pytest.mark.parametrize("path", ["batched", "pipelined", "single"])
+def test_copy_blocks_hazards_and_multibatch(monkeypatch, mode, debug_checks, path):
     """Verify exact sequential semantics across multi-batch overflow (>8 pairs),
     RAW chains, WAW overwrites, WAR shifts/swaps, RAR broadcasts, and mixed
-    random fuzz sequences on both batched and single-slot paths (TPU + CPU
-    interpret with detect_races)."""
-    if max_slots is not None:
-        monkeypatch.setattr(pool_adapters, "_COPY_BATCH_MAX_SLOTS", max_slots)
+    random fuzz sequences on batched, pipelined, and single-slot paths (TPU +
+    CPU interpret with detect_races)."""
     interpret = mode == "interpret"
     nb_big = 16
     with (
@@ -327,6 +347,7 @@ def test_copy_blocks_hazards_and_multibatch(monkeypatch, mode, debug_checks, max
         pool = jnp.asarray(
             rng.standard_normal((nb_big, BS, KH, PACK, LANES)), dtype=jnp.bfloat16
         )
+        _configure_copy_path(monkeypatch, pool, path)
         before = np.asarray(pool)
 
         cases = [
@@ -371,22 +392,26 @@ def test_copy_blocks_hazards_and_multibatch(monkeypatch, mode, debug_checks, max
 
 
 @pytest.mark.parametrize(
-    ("shape", "na", "expected"),
+    ("shape", "na", "budget", "expected"),
     [
-        ((NB, 64, 2, 2, 128), 128, 8),  # 64 KiB -> 8
-        ((NB, 128, 4, 2, 128), 128, 8),  # 256 KiB -> 8
-        ((NB, 128, 16, 2, 128), 128, 8),  # 1 MiB -> 8
-        ((NB, 64, 64, 2, 2, 128), 128, 2),  # 4 MiB -> 2
-        ((NB, 128, 64, 2, 2, 128), 128, 1),  # 8 MiB -> 1
-        ((NB, 64, 128, 4, 2, 128), 128, 1),  # 16 MiB -> 1
-        ((NB, 64, 2, 2, 128), 3, 3),  # capped by na
-        ((NB, 64, 2, 2, 128), 1, 1),  # single pair -> single-slot
+        ((NB, 64, 2, 2, 128), 128, None, ("batched", 8)),  # 64 KiB -> 8
+        ((NB, 128, 4, 2, 128), 128, None, ("batched", 8)),  # 256 KiB -> 8
+        ((NB, 128, 16, 2, 128), 128, None, ("batched", 8)),  # 1 MiB -> 8
+        ((NB, 128, 32, 2, 128), 128, None, ("batched", 4)),  # 2 MiB -> 4
+        ((NB, 64, 64, 2, 2, 128), 128, None, ("pipelined", 2)),  # 4 MiB -> ping-pong
+        ((NB, 128, 64, 2, 2, 128), 128, None, ("pipelined", 2)),  # 8 MiB -> ping-pong
+        ((NB, 64, 128, 4, 2, 128), 128, None, ("pipelined", 2)),  # 16 MiB -> ping-pong
+        ((NB, 128, 128, 4, 2, 128), 128, None, ("single", 1)),  # 32 MiB > 32/2 MiB
+        ((NB, 128, 128, 4, 2, 128), 128, 64 << 20, ("pipelined", 2)),  # 128 MiB VMEM
+        ((NB, 64, 2, 2, 128), 3, None, ("batched", 3)),  # capped by na
+        ((NB, 64, 2, 2, 128), 2, None, ("pipelined", 2)),  # 2 pairs -> ping-pong
+        ((NB, 64, 2, 2, 128), 1, None, ("single", 1)),  # 1 pair -> single-slot
     ],
 )
-def test_copy_batch_slots_respects_8mib_cap_and_na(shape, na, expected):
-    """Verify static batch slot selection stays within <= 8 MiB scratch."""
+def test_copy_plan_selects_batched_pipelined_and_single(shape, na, budget, expected):
+    """Verify static plan selection across batched, 2-slot pipelined, and single."""
     pool = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
-    assert pool_adapters._copy_batch_slots(pool, na) == expected
+    assert pool_adapters._copy_plan(pool, na, vmem_budget_bytes=budget) == expected
 
 
 def test_copy_blocks_debug_check_raises_on_the_host():

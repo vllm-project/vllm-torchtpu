@@ -83,12 +83,12 @@ copy_pool_blocks = copy_mamba_state_blocks
 def _copy_step_budget_bytes() -> int:
     """Returns the per-step VMEM byte budget for `copy_blocks`.
 
-    Half of the core's VMEM is left to the compiler and the rest holds the
-    VMEM scratch used by `copy_blocks` (one block for blocks > 4 MiB, or up
-    to 8 MiB of batched scratch slots for smaller blocks). Evaluated at trace
-    time: `get_tpu_info()` initializes the PJRT runtime.
+    Reserves half of the core's VMEM for the compiler and splits the other half
+    across two ping-pong scratch banks (`vmem_capacity_bytes // 4` per step,
+    `2 * step_bytes <= vmem_capacity_bytes // 2` total). Evaluated at trace time:
+    `get_tpu_info()` initializes the PJRT runtime.
     """
-    return pltpu.get_tpu_info().vmem_capacity_bytes // 2
+    return pltpu.get_tpu_info().vmem_capacity_bytes // 4
 
 
 def _row_copy_step_rows(rows: int, kernel_block_bytes: int, budget_bytes: int) -> int:
@@ -107,7 +107,12 @@ def _row_copy_step_rows(rows: int, kernel_block_bytes: int, budget_bytes: int) -
 
 
 @functools.cache
-def _row_copy_fn(num_pools: int, split: int, step_rows: int):
+def _row_copy_fn(
+    num_pools: int,
+    split: int,
+    step_rows: int,
+    vmem_budget_bytes: int | None = None,
+):
     """Compiles the whole-row copy `pool[dst[i]] = pool[src[i]]` for one geometry.
 
     A manager row of the `(num_blocks, num_pools * split, *page)` pool packs
@@ -134,11 +139,17 @@ def _row_copy_fn(num_pools: int, split: int, step_rows: int):
         offsets = jnp.arange(steps, dtype=src.dtype)
         src_steps = (src[:, None] * steps + offsets).reshape(-1)
         dst_steps = (dst[:, None] * steps + offsets).reshape(-1)
-        new_pool = pool_adapters.copy_blocks(view, src_steps, dst_steps)
+        extra = (
+            {}
+            if vmem_budget_bytes is None
+            else {"vmem_budget_bytes": vmem_budget_bytes}
+        )
+        new_pool = pool_adapters.copy_blocks(view, src_steps, dst_steps, **extra)
         return new_pool.reshape(pool.shape), src[0]
 
+    budget_suffix = "" if vmem_budget_bytes is None else f"b{vmem_budget_bytes}"
     op = pallas.jax_op(
-        f"pallas::mamba_state_row_copy_{num_pools}x{split}s{step_rows}",
+        f"pallas::mamba_state_row_copy_{num_pools}x{split}s{step_rows}{budget_suffix}",
         _rows_fn,
         donate_argnums=(0,),
     )
@@ -158,14 +169,15 @@ def copy_mamba_state_rows(
     """Copies whole manager-block rows in place within the merged block-major pool.
 
     Each `(src[i], dst[i])` pair moves `num_pools * split` kernel blocks.
-    `src` and `dst` are manager rows, valid in `[0, pool.shape[0])`. A pair
+    `src` and ``dst`` are manager rows, valid in `[0, pool.shape[0])`. A pair
     with either index outside that range changes no row: it is marked before
     the rows expand into kernel blocks, so `pool_adapters.copy_blocks`
     replaces each of its kernel-block pairs by the `(0, 0)` padding pair,
     and reports them as `copy_blocks` describes.
     """
     kernel_block_bytes = pool[0, 0].numel() * pool.element_size()
-    step_rows = _row_copy_step_rows(
-        num_pools * split, kernel_block_bytes, _copy_step_budget_bytes()
+    step_budget = _copy_step_budget_bytes()
+    step_rows = _row_copy_step_rows(num_pools * split, kernel_block_bytes, step_budget)
+    return _row_copy_fn(num_pools, split, step_rows, vmem_budget_bytes=step_budget * 2)(
+        pool, src, dst
     )
-    return _row_copy_fn(num_pools, split, step_rows)(pool, src, dst)

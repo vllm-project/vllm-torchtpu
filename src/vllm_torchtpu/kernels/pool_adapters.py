@@ -466,7 +466,9 @@ def _raise_on_replaced_pairs(num_blocks, in_pool, src_indices, dst_indices):
         )
 
 
-def copy_blocks(pool, src_indices, dst_indices):
+def copy_blocks(
+    pool, src_indices, dst_indices, *, vmem_budget_bytes: int | None = None
+):
     """Whole-block copies within the pool: pool[dst[i]] = pool[src[i]].
 
     Seeds a request's new mamba state block from its previous one whenever
@@ -479,6 +481,10 @@ def copy_blocks(pool, src_indices, dst_indices):
     outside that range is replaced by the `(0, 0)` padding pair
     (`null_out_of_range_pairs`) and changes no block. Pairs inside the pool
     are copied unchanged.
+
+    When `vmem_budget_bytes` is given, 2-slot ping-pong pipelining uses it as
+    the combined budget (`2 * block_bytes <= vmem_budget_bytes`); otherwise a
+    32 MiB default fits half of the smallest supported 64 MiB VMEM.
 
     Replaced pairs are reported only when `pl.enable_debug_checks` is set as
     the program is traced; otherwise nothing is added to the program. With it
@@ -494,8 +500,11 @@ def copy_blocks(pool, src_indices, dst_indices):
     src, dst = null_out_of_range_pairs(
         src_indices, dst_indices, num_blocks, in_pool=in_pool
     )
+    extra = (
+        {} if vmem_budget_bytes is None else {"vmem_budget_bytes": vmem_budget_bytes}
+    )
     if not pl.enable_debug_checks.value:
-        return _copy_blocks_unchecked(pool, src, dst)
+        return _copy_blocks_unchecked(pool, src, dst, **extra)
     # The callback only where it can run: a TPU program holds none.
     checked = lax.platform_dependent(
         in_pool,
@@ -507,29 +516,44 @@ def copy_blocks(pool, src_indices, dst_indices):
     # `checked` is always 0. Adding it makes the copy depend on the report, so
     # the report runs before the kernel; do not drop it as a no-op.
     return _copy_blocks_unchecked(
-        pool, src + checked.astype(src.dtype), dst, in_pool=in_pool
+        pool, src + checked.astype(src.dtype), dst, in_pool=in_pool, **extra
     )
 
 
 _COPY_BATCH_MAX_SLOTS = 8
 _COPY_BATCH_SCRATCH_BUDGET_BYTES = 8 << 20
+# Half of the smallest supported 64 MiB TPU VMEM for 2-slot ping-pong copies.
+_COPY_DEFAULT_PIPELINED_BUDGET_BYTES = 32 << 20
 
 
-def _copy_batch_slots(pool, na: int) -> int:
-    """Returns the number of VMEM scratch slots for batched HBM DMAs.
+def _copy_plan(pool, na: int, vmem_budget_bytes: int | None = None) -> tuple[str, int]:
+    """Selects (`mode`, `num_slots`) for `_copy_blocks_unchecked` purely from shapes.
 
-    Bounded to <= 8 MiB of VMEM scratch (half of the smallest TPU's 16 MiB
-    VMEM) purely from static block byte size so CPU-only TPU lowering does not
-    call `pltpu.get_tpu_info()`. Blocks larger than 4 MiB use 1 slot (already
-    bandwidth-bound; row copies also size their step within
-    `vmem_capacity_bytes // 2`).
+    - `"batched"` (`num_slots` in 3..8): blocks where >= 3 slots fit in the
+      8 MiB small-block scratch cap batch hazard-free HBM reads then writes.
+    - `"pipelined"` (2 slots): larger blocks where 2 VMEM tiles fit inside
+      the 2-slot budget (`vmem_budget_bytes` or 32 MiB default), overlapping
+      `in_copy(cur)` (`priority=0`) with `out_copy(prev)` (`priority=1`).
+    - `"single"` (1 slot): `na <= 1` or blocks exceeding the 2-slot budget.
     """
     block_bytes = math.prod(pool.shape[1:]) * jnp.dtype(pool.dtype).itemsize
-    return min(
+    if na <= 1:
+        return ("single", 1)
+    batch_slots = min(
         na,
         _COPY_BATCH_MAX_SLOTS,
-        max(1, _COPY_BATCH_SCRATCH_BUDGET_BYTES // block_bytes),
+        _COPY_BATCH_SCRATCH_BUDGET_BYTES // block_bytes,
     )
+    if batch_slots > 2:
+        return ("batched", batch_slots)
+    pipe_budget = (
+        _COPY_DEFAULT_PIPELINED_BUDGET_BYTES
+        if vmem_budget_bytes is None
+        else vmem_budget_bytes
+    )
+    if 2 * block_bytes <= pipe_budget:
+        return ("pipelined", 2)
+    return ("single", 1)
 
 
 def _copy_if_different(pool_in_ref, pool_out_ref, vmem_ref, dma_sem, s, d, trailing):
@@ -547,6 +571,89 @@ def _copy_if_different(pool_in_ref, pool_out_ref, vmem_ref, dma_sem, s, d, trail
         out_copy = pltpu.make_async_copy(vmem_ref, dst_slice, dma_sem)
         out_copy.start()
         out_copy.wait()
+
+
+def _run_pipelined_copy_loop(
+    src_ref,
+    dst_ref,
+    ok_ref,
+    pool_in_ref,
+    pool_out_ref,
+    vmem_ref,
+    in_sems,
+    out_sems,
+    na: int,
+    trailing,
+    message: str | None,
+):
+    """2-bank ping-pong HBM->VMEM->HBM copy inside grid=(1,).
+
+    Overlaps `in_copy(cur)` (`priority=0`) with `out_copy(prev)` (`priority=1`)
+    across distinct VMEM banks and DMA semaphores. Only an inter-bank RAW
+    (`s == prev_dst`) drains `out_copy(prev)` before starting `in_copy(cur)`.
+    """
+
+    def _slot(slot):
+        return vmem_ref.at[(pl.ds(slot, 1),) + trailing]
+
+    def _pin(idx):
+        return pool_in_ref.at[(pl.ds(idx, 1),) + trailing]
+
+    def _pout(idx):
+        return pool_out_ref.at[(pl.ds(idx, 1),) + trailing]
+
+    def _body(i, carry):
+        cur_slot, prev_active, prev_dst = carry
+        if ok_ref is not None:
+            pl.debug_check(ok_ref[i] != 0, message)
+        s = src_ref[i]
+        d = dst_ref[i]
+        is_real = s != d
+        prev_slot = jnp.int32(1) - cur_slot
+        raw_hazard = is_real & prev_active & (s == prev_dst)
+        need_late_wait = is_real & prev_active & (~raw_hazard)
+
+        @pl.when(raw_hazard)
+        def _():
+            pltpu.make_async_copy(
+                _slot(prev_slot), _pout(prev_dst), out_sems.at[prev_slot]
+            ).wait()
+
+        @pl.when(is_real)
+        def _():
+            pltpu.make_async_copy(
+                _pin(s), _slot(cur_slot), in_sems.at[cur_slot]
+            ).start()
+
+        @pl.when(need_late_wait)
+        def _():
+            pltpu.make_async_copy(
+                _slot(prev_slot), _pout(prev_dst), out_sems.at[prev_slot]
+            ).wait()
+
+        @pl.when(is_real)
+        def _():
+            pltpu.make_async_copy(_pin(s), _slot(cur_slot), in_sems.at[cur_slot]).wait()
+            pltpu.make_async_copy(
+                _slot(cur_slot), _pout(d), out_sems.at[cur_slot]
+            ).start(priority=1)
+
+        return (
+            jnp.where(is_real, prev_slot, cur_slot),
+            prev_active | is_real,
+            jnp.where(is_real, d, prev_dst),
+        )
+
+    cur_slot, prev_active, prev_dst = lax.fori_loop(
+        0, na, _body, (jnp.int32(0), jnp.bool_(False), jnp.int32(0))
+    )
+    prev_slot = jnp.int32(1) - cur_slot
+
+    @pl.when(prev_active)
+    def _():
+        pltpu.make_async_copy(
+            _slot(prev_slot), _pout(prev_dst), out_sems.at[prev_slot]
+        ).wait()
 
 
 def _run_batched_copy_loop(
@@ -640,21 +747,29 @@ def _run_batched_copy_loop(
         _flush_batch(count, b_src, b_dst)
 
 
-def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
+def _copy_blocks_unchecked(
+    pool,
+    src_indices,
+    dst_indices,
+    in_pool=None,
+    *,
+    vmem_budget_bytes: int | None = None,
+):
     """The copy kernel of `copy_blocks`. It does no bounds checks: every index
     must be inside the pool. With `in_pool`, every pair also runs
     `pl.debug_check` on its entry. Pairs with src == dst skip both HBM DMAs
-    inside the kernel; small blocks batch up to 8 hazard-free pairs concurrently
-    within an 8 MiB VMEM scratch cap."""
+    inside the kernel; small blocks batch hazard-free pairs concurrently and
+    larger blocks within the 2-slot budget overlap `in_copy` and `out_copy` via
+    ping-pong VMEM banks."""
     na = src_indices.shape[0]
     if na == 0:
         return pool
     block_shape = (1,) + pool.shape[1:]
     trailing = (slice(None),) * (pool.ndim - 1)
-    num_slots = _copy_batch_slots(pool, na)
+    mode, num_slots = _copy_plan(pool, na, vmem_budget_bytes=vmem_budget_bytes)
     message = None if in_pool is None else _replaced_pair_message(pool.shape[0])
 
-    if num_slots == 1:
+    if mode == "single":
         scratch = [pltpu.VMEM(block_shape, pool.dtype), pltpu.SemaphoreType.DMA(())]
         grid = (na,)
 
@@ -672,6 +787,31 @@ def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
                 src_ref[i],
                 dst_ref[i],
                 trailing,
+            )
+
+    elif mode == "pipelined":
+        scratch = [
+            pltpu.VMEM((2,) + pool.shape[1:], pool.dtype),
+            (pltpu.SemaphoreType.DMA((2,)), pltpu.SemaphoreType.DMA((2,))),
+        ]
+        grid = (1,)
+
+        def _body_impl(
+            src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref, vmem_ref, sems
+        ):
+            in_sems, out_sems = sems
+            _run_pipelined_copy_loop(
+                src_ref,
+                dst_ref,
+                ok_ref,
+                pool_in_ref,
+                pool_out_ref,
+                vmem_ref,
+                in_sems,
+                out_sems,
+                na,
+                trailing,
+                message,
             )
 
     else:
