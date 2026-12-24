@@ -1815,7 +1815,12 @@ class Eagle3Proposer:
                 num_draft_full = stage_h2d_upload(
                     runner, torch.from_numpy(num_draft_np)
                 )
-            if not ov_i and self._draft_seed_fused and nt.device.type == "tpu":
+            if (
+                not ov_i
+                and self._draft_seed_fused
+                and nt.device.type == "tpu"
+                and nt.dtype == torch.int32
+            ):
                 # Seed, input shift/scatter and gather pad in one program.
                 draft_input_ids, gather_indices, num_rejected_out = (
                     _async_seed_inputs_compiled(

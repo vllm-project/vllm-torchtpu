@@ -3879,12 +3879,15 @@ def test_draft_seed_fused_flag_triggers_compiled_seed(
     monkeypatch, draft_lengths_none, discard_indices
 ):
     """`tpu_draft_seed_fused=True` dispatches `_prepare_draft_inputs` into
-    `_async_seed_inputs_compiled` on TPU (with int32 `num_draft` even when
-    `draft_lengths` is None), skips it when discard overrides are present,
+    `_async_seed_inputs_compiled` on TPU for int32 verify outputs, skips it for
+    int64 plain-chunk outputs (`draft_lengths_none=True`) or discard overrides,
     and matches the eager async path."""
     from vllm_torchtpu.spec_decode import eagle3 as e3
 
     inv = e3.INVALID_TOKEN_ID
+    # Plain (non-verify) chunks in a multi-chunk spec step have draft_lengths=None
+    # and carry int64 sampled tokens; verify chunks carry int32 rejection outputs.
+    nt_dtype = torch.int64 if draft_lengths_none else torch.int32
     next_tokens = torch.tensor(
         [
             [11, 22, inv],
@@ -3892,13 +3895,14 @@ def test_draft_seed_fused_flag_triggers_compiled_seed(
             [inv, inv, inv],
             [inv, inv, inv],
         ],
-        dtype=torch.int32,
+        dtype=nt_dtype,
     )
 
     class _FakeTpuTensor:
         def __init__(self, tensor: torch.Tensor):
             self.tensor = tensor
             self.shape = tensor.shape
+            self.dtype = tensor.dtype
             self.device = SimpleNamespace(type="tpu")
 
         def __ne__(self, other):
@@ -3965,7 +3969,7 @@ def test_draft_seed_fused_flag_triggers_compiled_seed(
         scheduler_output=sched,
         next_tokens_device=fake_nt,
     )
-    if discard_indices:
+    if discard_indices or draft_lengths_none:
         assert compiled_dtypes == []
     else:
         assert compiled_dtypes == [torch.int32]
@@ -4106,6 +4110,119 @@ def test_async_seed_warm_keys_cover_reachable_buckets():
         (16, 5),
         (16, 9),
     ]
+
+
+def test_precompile_async_seed_inputs_and_device_indices(monkeypatch):
+    """`precompile()` gates `_precompile_async_seed_inputs` on `_draft_seed_fused`,
+    `_precompile_async_seed_inputs` warms every reachable `(T, width, p, q)` with
+    the expected shapes/dtypes, and `_precompile_draft_seed` routes int32 indices
+    through `_device_int64_indices` when `_draft_seed_device_indices=True`."""
+    import contextlib
+
+    from vllm_torchtpu.spec_decode import eagle3 as e3
+
+    # 1) precompile() gate on _draft_seed_fused.
+    called: list[str] = []
+    proposer = _loop_inputs_proposer()
+    proposer.runner.enforce_eager = False
+    proposer._precompile_combine_hidden_states = lambda: called.append("combine")
+    proposer._precompile_draft_seed = lambda: called.append("seed")
+    proposer._precompile_async_seed_inputs = lambda: called.append("async_seed")
+    proposer._precompile_compute_logits = lambda: called.append("logits")
+
+    proposer._draft_seed_fused = False
+    proposer.precompile()
+    assert called == ["combine", "seed", "logits"]
+
+    called.clear()
+    proposer._draft_seed_fused = True
+    proposer.precompile()
+    assert called == ["combine", "seed", "async_seed", "logits"]
+
+    # 2) _precompile_async_seed_inputs shapes and dtypes.
+    warm_proposer = _loop_inputs_proposer()
+    warm_proposer.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    warm_proposer.runner.device = SimpleNamespace(type="tpu")
+    warm_proposer.runner.pcp_manager = None
+    warm_proposer.runner.num_reqs_paddings = [8]
+    warm_proposer.runner.num_tokens_paddings = [8, 16]
+    warm_proposer.runner.max_num_reqs = 8
+    warm_proposer.runner._precompile_timed = lambda _name: contextlib.nullcontext()
+    warm_proposer._dp_lockstep_sharded = lambda: False
+
+    real_to = torch.Tensor.to
+
+    def _cpu_to(self, *args, **kwargs):
+        if args and getattr(args[0], "type", None) == "tpu":
+            return self
+        return real_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", _cpu_to)
+    monkeypatch.setattr(e3, "synchronize_tensors", lambda _out: None)
+
+    seen_warm: list[tuple] = []
+
+    def spy_compiled(nt, nd, qsl, n_dev, ids, p):
+        seen_warm.append(
+            (
+                tuple(nt.shape),
+                nt.dtype,
+                tuple(nd.shape),
+                nd.dtype,
+                tuple(qsl.shape),
+                qsl.dtype,
+                tuple(n_dev.shape),
+                n_dev.dtype,
+                tuple(ids.shape),
+                ids.dtype,
+                p,
+            )
+        )
+        return (ids, qsl, nd)
+
+    monkeypatch.setattr(e3, "_async_seed_inputs_compiled", spy_compiled)
+    warm_proposer._precompile_async_seed_inputs()
+    assert seen_warm == [
+        (
+            (8, 4),
+            torch.int32,
+            (8,),
+            torch.int32,
+            (q,),
+            torch.int32,
+            (),
+            torch.int64,
+            (T,),
+            torch.int32,
+            8,
+        )
+        for T in (8, 16)
+        for q in (5, 9)
+    ]
+
+    # 3) _precompile_draft_seed with _draft_seed_device_indices=True.
+    idx_proposer = _loop_inputs_proposer()
+    idx_proposer._draft_seed_device_indices = True
+    idx_proposer.runner.pcp_manager = None
+    idx_proposer.runner.num_reqs_paddings = [8]
+    idx_proposer.runner.num_tokens_paddings = [8]
+    idx_proposer.runner.max_num_reqs = 8
+    idx_proposer.runner._precompile_timed = lambda _name: contextlib.nullcontext()
+    dev_idx_in: list[tuple[tuple[int, ...], torch.dtype]] = []
+    seed_lti_dtypes: list[torch.dtype] = []
+    real_dev_idx = e3._device_int64_indices
+
+    def spy_dev_idx(indices_i32: torch.Tensor) -> torch.Tensor:
+        dev_idx_in.append((tuple(indices_i32.shape), indices_i32.dtype))
+        return real_dev_idx(indices_i32)
+
+    monkeypatch.setattr(e3, "_device_int64_indices", spy_dev_idx)
+    idx_proposer._draft_seed_input_ids = lambda ids, lti, nti: (
+        seed_lti_dtypes.append(lti.dtype) or ids
+    )
+    idx_proposer._precompile_draft_seed()
+    assert dev_idx_in == [((8,), torch.int32)]
+    assert seed_lti_dtypes == [torch.int64]
 
 
 @pytest.mark.tpu_test
