@@ -27,7 +27,6 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     Dimensions,
     InputConfigs,
     calculate_tiling,
-    gmm_v2,
 )
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     compact_tc_permute_bf16,
@@ -85,35 +84,28 @@ def test_counting_sort_positions_matches_stable_argsort(num_rows, num_buckets, s
     np.testing.assert_array_equal(np.asarray(counts), expected_counts)
 
 
-def test_quantize_lhs_fp8_matches_inline_gmm_formula():
+def test_packed_u32_routing_metadata_roundtrip():
     rng = np.random.default_rng(7)
-    x_np = rng.normal(0.0, 2.0, size=(32, 1024)).astype(np.float32)
-    # Include an all-zero row and an all-zero block to verify zero-scale guard.
-    x_np[0, :] = 0.0
-    x_np[3, 512:] = 0.0
-    x = jnp.asarray(x_np, dtype=jnp.bfloat16)
+    num_tokens, topk = 768, 8
+    tok_ids = jnp.asarray(
+        np.repeat(np.arange(num_tokens, dtype=np.int32), topk), dtype=jnp.int32
+    )
+    wts = jnp.asarray(
+        rng.uniform(-1.5, 2.5, size=(num_tokens * topk,)).astype(np.float32),
+        dtype=jnp.bfloat16,
+    )
+    wts = wts.at[::7].set(jnp.bfloat16(0.0))
 
-    x_q, scale = fused_moe_gmm._quantize_lhs_fp8(x, block_size=512)
-    assert x_q.shape == (32, 1024)
-    assert x_q.dtype == jnp.float8_e4m3fn
-    assert scale.shape == (32, 2)
-    assert scale.dtype == jnp.bfloat16
-
-    dtype_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
-    for b in range(2):
-        blk = x[:, b * 512 : (b + 1) * 512]
-        abs_max = jnp.max(jnp.abs(blk), axis=1, keepdims=True)
-        expected_scale = abs_max / dtype_max
-        inv = jnp.where(expected_scale == 0, 0, 1 / expected_scale)
-        expected_q = (blk * inv).astype(jnp.float8_e4m3fn)
-        np.testing.assert_array_equal(
-            np.asarray(x_q[:, b * 512 : (b + 1) * 512].astype(jnp.float32)),
-            np.asarray(expected_q.astype(jnp.float32)),
-        )
-        np.testing.assert_array_equal(
-            np.asarray(scale[:, b : b + 1].astype(jnp.float32)),
-            np.asarray(expected_scale.astype(jnp.float32)),
-        )
+    weight_bits = jax.lax.bitcast_convert_type(wts, jnp.uint16).astype(jnp.uint32)
+    packed = (tok_ids.astype(jnp.uint32) << 16) | weight_bits
+    unpacked_ids = (packed >> 16).astype(jnp.int32)
+    unpacked_wts = jax.lax.bitcast_convert_type(
+        (packed & jnp.uint32(0xFFFF)).astype(jnp.uint16), jnp.bfloat16
+    )
+    np.testing.assert_array_equal(np.asarray(unpacked_ids), np.asarray(tok_ids))
+    np.testing.assert_array_equal(
+        np.asarray(unpacked_wts, dtype=np.float32), np.asarray(wts, dtype=np.float32)
+    )
 
 
 def test_decode_and_prefill_dispatch_gates(monkeypatch):
@@ -144,7 +136,7 @@ def test_decode_and_prefill_dispatch_gates(monkeypatch):
             topk_weights_float32=False,
         )
 
-    # Prefill 4-chip EP2 (T=2048) & 8-chip EP4 (T=4096) -> prequant FP8 + SC v3.
+    # Prefill 4-chip EP2 (T=2048) & 8-chip EP4 (T=4096) -> SC v3 combine.
     for t_pre in (2048, 4096):
         x_pre = jax.ShapeDtypeStruct((t_pre, 6144), jnp.bfloat16)
         assert not fused_moe_gmm._can_use_fused_decode_gmm(
@@ -162,7 +154,6 @@ def test_decode_and_prefill_dispatch_gates(monkeypatch):
             return_rows=False,
             topk_weights_float32=False,
         )
-        assert fused_moe_gmm._can_prequantize_fp8_lhs(x_pre, w1, w1_s, None)
         gmm2_out = jax.ShapeDtypeStruct((t_pre * 8, 6144), jnp.bfloat16)
         revert = jax.ShapeDtypeStruct((t_pre * 8,), jnp.int32)
         assert fused_moe_gmm._can_use_sc_v3_combine(
@@ -183,7 +174,7 @@ def test_decode_tiling_vmem_and_bucket_base(monkeypatch):
     )
     vmem_limit = int(64 * 1024 * 1024 * 0.9)
 
-    # Decode gate_up (g=8, m=1536, k=6144, n=4096, fused silu, direct gather T=256)
+    # Decode gate_up (g=8, m=1536, k=6144, n=4096, fused silu, bb=32)
     dims_up = Dimensions(
         size_m=1536,
         size_k=6144,
@@ -195,8 +186,8 @@ def test_decode_tiling_vmem_and_bucket_base(monkeypatch):
     lhs_cfgs_up = InputConfigs(
         quant_dtype=jnp.float8_e4m3fn,
         quant_block_size=512,
-        dtype=jnp.float8_e4m3fn,
-        has_scale=True,
+        dtype=jnp.bfloat16,
+        has_scale=False,
     )
     rhs_cfgs_up = InputConfigs(
         quant_dtype=jnp.float8_e4m3fn,
@@ -212,7 +203,6 @@ def test_decode_tiling_vmem_and_bucket_base(monkeypatch):
         fuse_act="silu",
         bucket_base_override=32,
         out_dtype=jnp.bfloat16,
-        fixed_vmem_bytes=256 * (6144 + 256),
     )
     assert t_up.bucket_base == 32
     assert t_up.tile_m == 128
@@ -409,21 +399,6 @@ def test_fused_decode_gmm_zero_active_experts():
         onehot_moe_permute_threshold=512,
     )
     np.testing.assert_array_equal(np.asarray(out), np.zeros((num_tokens, hidden)))
-    # Also verify pre-quantized gmm_v2 direct call with zero group_sizes.
-    x_q, x_s = fused_moe_gmm._quantize_lhs_fp8(x)
-    out_direct = gmm_v2(
-        x_q,
-        w1,
-        jnp.zeros((num_experts,), dtype=jnp.int32),
-        rhs_scale=w1_s,
-        lhs_scale=x_s,
-        lhs_gather_indices=jnp.zeros((num_tokens * topk,), dtype=jnp.int32),
-        fuse_act="silu",
-        preferred_element_type=jnp.bfloat16,
-        zero_initialize=False,
-        bucket_base_override=32,
-    )
-    assert out_direct.shape == (num_tokens * topk, inter)
 
 
 @pytest.mark.tpu_test
