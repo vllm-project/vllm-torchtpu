@@ -61,7 +61,7 @@ from vllm.v1.worker.utils import (
     prepare_kernel_block_sizes,
 )
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import envs, model_features, utils
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolBindable,
     BlockMajorPoolLayout,
@@ -116,6 +116,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
+from vllm_torchtpu.runner.kv_page_runs import bind_kv_page_runs
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -1926,6 +1927,10 @@ class KVCacheManager:
         )
         if materialized.bm_pool_layout is not None:
             self._bind_block_major_pool_layers(materialized.bm_pool_layout)
+        if model_features.current().batched_rpa_kv_page_runs:
+            bind_kv_page_runs(
+                self.runner, kv_cache_config, kernel_block_size_by_gid, materialized
+            )
 
         self._stash_pending_kv_caches(cast("dict[str, LayerKVCache]", kv_caches))
 
@@ -2088,6 +2093,15 @@ class KVCacheManager:
             kv_cache_config: Configuration for the KV cache, including the KV
             cache size of each layer
         """
+        if (
+            model_features.current().batched_rpa_kv_page_runs
+            and self.model_adapter is not None
+        ):
+            raise NotImplementedError(
+                "batched_rpa_kv_page_runs needs the unified KV pool of the "
+                "KV cache manager, which expands each manager block into "
+                "consecutive kernel pages; this model's adapter owns its KV cache"
+            )
         if self.model_adapter is not None:
             # The manager keeps the bookkeeping that needs only the config and
             # the runner paddings; the adapter owns the cache itself.

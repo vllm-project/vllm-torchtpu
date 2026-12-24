@@ -1387,6 +1387,12 @@ class TpuPlatform(Platform):
                     "layout, which the head_dim==64 RPA kernel does not "
                     "implement. Use VLLM_KV_CACHE_LAYOUT=NHD for this model."
                 )
+        if model_features.current().batched_rpa_kv_page_runs:
+            _validate_kv_page_runs_config(
+                vllm_config,
+                batched_backend=issubclass(backend, PallasBatchedRPAAttentionBackend),
+                seq_along_lane=layout is VllmKVCacheLayout.LBHNC,
+            )
         kv_cache_layout = get_flashinfer_layout_string(layout)
         pcp_config = PcpStaticSupportValidator.validate_platform_config(
             vllm_config,
@@ -2246,6 +2252,49 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
             f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
             "which uses no draft model or auxiliary hidden states, is "
             "compatible)."
+        )
+
+
+def _validate_kv_page_runs_config(
+    vllm_config: VllmConfig, *, batched_backend: bool, seq_along_lane: bool
+) -> None:
+    """Refuses the `batched_rpa_kv_page_runs` shared feature where the config
+    alone rules the page runs out. The KV cache manager probes each block
+    table and pool when it builds them, and each layer refuses what only it
+    knows (sliding window, KV sharing, head size).
+
+    `batched_backend`: the attention backend runs the batched RPA kernel;
+    `seq_along_lane`: the resolved KV cache layout is HND.
+    """
+    missing = []
+    if (
+        model_features.current().batched_rpa_kernel_module
+        == model_features.SharedFeatures.batched_rpa_kernel_module
+    ):
+        missing.append(
+            "a model directory's batched RPA kernel module whose kernel copies "
+            "the runs (shared feature batched_rpa_kernel_module)"
+        )
+    if not batched_backend:
+        missing.append("the batched RPA attention backend (--attention-backend CUSTOM)")
+    if not seq_along_lane:
+        missing.append("HND KV cache pages (VLLM_KV_CACHE_LAYOUT=HND)")
+    parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.prefill_context_parallel_size > 1
+        or parallel_config.decode_context_parallel_size > 1
+    ):
+        missing.append("no context parallelism, which gives each rank its own pages")
+    if vllm_config.model_config is not None and not unified_kv_layout_enabled(
+        vllm_config
+    ):
+        missing.append(
+            "the unified KV layout (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1), which "
+            "expands each manager block into consecutive kernel pages"
+        )
+    if missing:
+        raise NotImplementedError(
+            "The batched_rpa_kv_page_runs shared feature needs " + "; ".join(missing)
         )
 
 

@@ -858,10 +858,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MIXED_Q_SPLIT": env_optional_int("MIXED_Q_SPLIT"),
     "MIXED_NUM_QUERIES_PER_BLOCK": env_optional_int("MIXED_NUM_QUERIES_PER_BLOCK"),
     "MIXED_NUM_KV_PAGES_PER_BLOCK": env_optional_int("MIXED_NUM_KV_PAGES_PER_BLOCK"),
-    # Parent switch of the one-query draft path (draft_one_query) in the
-    # decode switch table (models/qwen3_5/experimental/decode_switches.py):
-    # "window" turns that path on unless the tpu_decode_fast_paths section's
-    # off list names it; unset leaves it off.
+    # Decode block of the batched RPA kernel for multi-token verify windows
+    # (speculative decoding). "window" keeps the kernel's default KV block and
+    # sequences per block but computes the whole window per KV block in one
+    # pass instead of the kernel's split into query chunks (bit-identical
+    # outputs). Unset keeps the kernel default. Set, it is also the parent
+    # switch of the one-query draft path (decode_switches.PATHS:
+    # draft_one_query). Layers that run the prefill or decode context-parallel
+    # kernels keep the kernel default and take neither. Only a model
+    # directory's batched RPA kernel module
+    # (`SharedFeatures.batched_rpa_kernel_module`) acts on it.
     "TPU_BATCHED_RPA_VERIFY_BLOCK": env_with_choices(
         "TPU_BATCHED_RPA_VERIFY_BLOCK", None, ["window"]
     ),

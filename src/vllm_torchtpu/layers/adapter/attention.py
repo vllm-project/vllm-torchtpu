@@ -14,9 +14,11 @@
 
 import dataclasses
 import functools
+import importlib
 import inspect
 import math
 from collections.abc import Callable, Mapping, Sequence
+from types import ModuleType
 from typing import Any, ClassVar, Literal, cast
 
 import jax
@@ -46,7 +48,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, model_features
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -600,9 +602,37 @@ def _pallas_rpa_kernel_batched(
     decode_query_size: int = 1,
     block_major: bool = False,
     subpage_split: int = 1,
+    kernel_options: tuple[str, ...] = (),
+    kv_run_pages: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
-    `PallasBatchedRPAAttentionBackendImpl`."""
+    `PallasBatchedRPAAttentionBackendImpl`. A model directory's batched RPA
+    kernel module (`batched_rpa_kernel_module`) builds the kernel call from
+    `decode_query_size`, the flags named in `kernel_options` (the layer's
+    `_batched_rpa_options`, plus one_query_steps) and `kv_run_pages`, the
+    number of kernel pages per manager block that decode steps copy with one
+    DMA (`set_kv_run_pages`). Without one, both must be unset."""
+    rpa_module = batched_rpa_kernel_module()
+    if rpa_module is not None:
+        rpa_func = rpa_module.build_rpa_func(
+            decode_query_size,
+            kv_run_pages=kv_run_pages,
+            **dict.fromkeys(kernel_options, True),
+        )
+    elif kernel_options or kv_run_pages is not None:
+        raise NotImplementedError(
+            f"Batched RPA kernel options {list(kernel_options)} and "
+            f"kv_run_pages={kv_run_pages} need a model directory's batched RPA "
+            "kernel module (shared feature batched_rpa_kernel_module)"
+        )
+    else:
+        rpa_func = (
+            functools.partial(
+                ragged_paged_attention_batched, decode_query_size=decode_query_size
+            )
+            if decode_query_size > 1
+            else ragged_paged_attention_batched
+        )
     return _pallas_rpa_kernel_impl(
         kv_cache,
         query,
@@ -619,13 +649,7 @@ def _pallas_rpa_kernel_batched(
         mesh=mesh,
         sliding_window=sliding_window,
         skip_kv_update=skip_kv_update,
-        rpa_func=(
-            functools.partial(
-                ragged_paged_attention_batched, decode_query_size=decode_query_size
-            )
-            if decode_query_size > 1
-            else ragged_paged_attention_batched
-        ),
+        rpa_func=rpa_func,
         sm_scale=sm_scale,
         soft_cap=soft_cap,
         use_causal_mask=use_causal_mask,
@@ -633,6 +657,20 @@ def _pallas_rpa_kernel_batched(
         block_major=block_major,
         subpage_split=subpage_split,
     )
+
+
+def batched_rpa_kernel_module() -> ModuleType | None:
+    """The batched RPA kernel module that this process's shared feature
+    `batched_rpa_kernel_module` names (`model_features.SharedFeatures`), or
+    None when it names kernels/experimental/batched_rpa, which the batched
+    RPA entry calls directly. A model directory's module is imported only
+    then; it provides `kernel_options(vllm_config)`,
+    `build_rpa_func(decode_query_size, kv_run_pages=..., **flags)` and
+    `mark_draft_layers(vllm_config, layers, names)`."""
+    name = model_features.current().batched_rpa_kernel_module
+    if name == rpa_batched_wrapper.__package__:
+        return None
+    return importlib.import_module(name)
 
 
 # ======================================================================================
@@ -963,6 +1001,16 @@ class PallasAttentionBackendImpl(AttentionImpl):
     )
     _kernel_op_prefix: ClassVar[str] = "pallas::rpa_kernel"
     decode_query_size: int = 1
+    # Set on speculative draft layers (`mark_draft_layers` of the batched RPA
+    # kernel module) to also run the one-query decode kernel for passes in
+    # which every sequence carries one query. PCP and DCP layers ignore it.
+    one_query_steps: bool = False
+    # Flags of the batched RPA entry that this layer's kernel is built with
+    # (`kernel_options` of the batched RPA kernel module), set in __init__.
+    _batched_rpa_options: tuple[str, ...] = ()
+    # Kernel pages per manager block that decode steps copy with one DMA;
+    # set by `set_kv_run_pages()` (shared feature batched_rpa_kv_page_runs).
+    kv_run_pages: int | None = None
     # Query tokens per request in RPA v3's fixed-length PREFILL stage. Set by a
     # speculative drafter whose forward holds exactly this many queries per
     # request (DFlash: one draft block). None leaves the stage out of the
@@ -1048,6 +1096,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
             isinstance(self, PallasBatchedRPAAttentionBackendImpl)
             and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
         )
+        # Flags of the batched RPA entry that the batched RPA kernel module
+        # (`batched_rpa_kernel_module`) turns on for this config, none without
+        # one; compiled forwards must not read the config.
+        rpa_module = batched_rpa_kernel_module()
+        self._batched_rpa_options = (
+            rpa_module.kernel_options(vllm_config) if rpa_module is not None else ()
+        )
         self.rpa_kernel = None
         # Populated by initialize_kernel() before torch.compile traces the
         # model. Forward can then reuse the custom op without resolving a PCP
@@ -1099,6 +1154,27 @@ class PallasAttentionBackendImpl(AttentionImpl):
         """Binds this layer to its region index within the merged block-major pool."""
         assert self._bm_kernel, "kernels were built for per-region pools"
         self._bm_region = (pool_index, layout)
+
+    def set_kv_run_pages(self, runs: int) -> None:
+        """Copies the `runs` kernel pages of each manager block with one DMA.
+
+        The caller has checked that the block table and the pool keep them at
+        consecutive indices. Refuses a layer whose kernel would not copy runs.
+        """
+        missing = []
+        if not self._pool_is_seq_along_lane:
+            missing.append("the batched RPA kernel on SEQ_ALONG_LANE (HND) pages")
+        if self.head_size == 64:
+            missing.append("a head size other than 64 (the hd64 kernel)")
+        if self.sliding_window is not None:
+            missing.append("no sliding window")
+        if self.kv_sharing_target_layer_name is not None:
+            missing.append("a layer that writes its own KV cache")
+        if missing:
+            raise NotImplementedError(
+                "batched_rpa_kv_page_runs needs " + "; ".join(missing)
+            )
+        self.kv_run_pages = runs
 
     @classmethod
     def _allocate_kernel_instance_id(cls) -> int:
@@ -1173,6 +1249,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self._kernel_entry,
             self.chunk_prefill_size,
             kv_update_only,
+            self.one_query_steps,
+            self._batched_rpa_options,
+            self.kv_run_pages,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
@@ -1222,6 +1301,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self._subpage_split,
             chunk_prefill_size,
             kv_update_only,
+            self.one_query_steps,
+            self._batched_rpa_options,
+            self.kv_run_pages,
         )
         existing = self._kernel_registry.get(registry_key)
         if existing is not None:
@@ -1261,6 +1343,26 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             if "decode_query_size" in entry_params:
                 entry_kwargs["decode_query_size"] = self.decode_query_size
+            if self.kv_run_pages is not None:
+                if "kv_run_pages" not in entry_params:
+                    raise NotImplementedError(
+                        "batched_rpa_kv_page_runs: "
+                        f"{type(self).__name__} runs kernel "
+                        f"{self._kernel_entry.__name__}, which copies one page "
+                        "per DMA"
+                    )
+                entry_kwargs["kv_run_pages"] = self.kv_run_pages
+            if "kernel_options" in entry_params:
+                options = list(self._batched_rpa_options)
+                if self.one_query_steps:
+                    options.append("one_query_steps")
+                if options:
+                    logger.info_once(
+                        "Batched RPA kernel options: %s", ", ".join(options)
+                    )
+                # Bound even when empty: the custom op takes only array and
+                # plain-type parameters unless they are bound here.
+                entry_kwargs["kernel_options"] = tuple(options)
             if chunk_prefill_size is not None:
                 entry_kwargs["chunk_prefill_size"] = chunk_prefill_size
             if kv_update_only:
