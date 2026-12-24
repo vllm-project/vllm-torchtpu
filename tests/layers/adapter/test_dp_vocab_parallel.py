@@ -660,7 +660,7 @@ def test_glm_loop_packed_top_tokens_opt_out(field, value):
 
 
 @pytest.mark.parametrize("dp", [4, 16])
-@pytest.mark.parametrize("draft,rows", [(False, 48), (True, 16)])
+@pytest.mark.parametrize("draft,rows", [(False, 48), (True, 16), (True, 32)])
 def test_glm_loop_packed_top_tokens_dispatch(dp, draft, rows):
     """Inspect the EP pair for source rank 1, duplicating it to mock the peers."""
     processor = _TPU(154880)
@@ -711,3 +711,54 @@ def test_glm_loop_packed_top_tokens_dispatch(dp, draft, rows):
         processor.scale = 2.0
         torch.testing.assert_close(processor.get_top_tokens(head, hidden), expected)
         packed.assert_called_once()
+
+
+@pytest.mark.parametrize("dp", [4, 16])
+def test_glm_loop_packed_dynamic_mtp_trace(dp):
+    """The fused draft trace must be valid for every vLLM compile bucket."""
+    from vllm_torchtpu.compilation import shape_variants
+
+    processor = _TPU(154880)
+    width = 154880 // (dp * 2)
+    group = SimpleNamespace(world_size=dp, all_gather=lambda x, dim: x.repeat(dp, 1))
+    tp = SimpleNamespace(world_size=2)
+    bounds = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=width)
+    head = SimpleNamespace(
+        parallel_group=SimpleNamespace(world_size=dp * 2),
+        shard_indices=bounds,
+        _tpu_dp_vocab=True,
+    )
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    def forward(x):
+        return dp_vocab_parallel.get_top_tokens(processor, x, head, None)
+
+    with (
+        patch.multiple(
+            dp_vocab_parallel.envs,
+            TPU_DP_VOCAB_PARALLEL=True,
+            TPU_GREEDY_TOP_TOKENS=True,
+        ),
+        patch.object(dp_vocab_parallel, "_groups", lambda: (group, tp)),
+        patch.object(dp_vocab_parallel, "all_to_all", lambda send, _group: send),
+        patch.object(
+            processor, "_apply_head", lambda h, x, b: x[:, :1].expand(-1, width)
+        ),
+    ):
+        dp_vocab_parallel.configure_glm_loop_top_tokens(
+            processor, _glm_loop_config(dp), draft=True
+        )
+        x = torch.ones(16, 6144, dtype=torch.bfloat16)
+        torch._dynamo.maybe_mark_dynamic(x, 0)
+        ids = torch.compile(forward, fullgraph=True, backend=backend, dynamic=False)(x)
+        assert ids.shape == (16,) and not ids.any()
+    (graph,) = graphs
+    assert "amax" in graph.code
+    shape_env = shape_variants.trace_shape_env(graph)
+    assert shape_env is not None and shape_env.var_to_range
+    for size in (16, 32, 48, 1024):
+        assert shape_variants.unsupported_reason(shape_env, size) is None

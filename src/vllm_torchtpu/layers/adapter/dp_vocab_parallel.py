@@ -301,8 +301,13 @@ def get_top_tokens(
     )
     local = local.masked_fill(col_ids >= vocab_end, float("-inf"))
 
+    # The MTP fused loop traces once for all token buckets. Comparing its
+    # symbolic row count to 16 would specialize the entire draft graph.
+    # Use the configured draft role for every row count, keeping the
+    # selected target head restricted to its fixed 48-row verify bucket.
+    packed_rows = getattr(processor, "_glm_loop_packed_rows", None)
     if (
-        getattr(processor, "_glm_loop_packed_rows", None) == rows
+        (packed_rows == 16 or (packed_rows == 48 and rows == 48))
         and getattr(lm_head, DP_VOCAB_ATTR, False)
         and dp.world_size in (4, 16)
         and tp.world_size == 2
@@ -423,7 +428,7 @@ class TpuLogitsProcessor(LogitsProcessor):
 def configure_glm_loop_top_tokens(
     processor: "LogitsProcessor | None", config: "VllmConfig", *, draft: bool
 ) -> None:
-    """Restrict packed top tokens to GLM Loop MTP5 verify and draft buckets."""
+    """Select the GLM Loop MTP5 head by its nominal verify or draft bucket."""
     if not isinstance(processor, TpuLogitsProcessor):
         return
     pc = config.parallel_config
