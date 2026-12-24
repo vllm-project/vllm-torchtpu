@@ -49,10 +49,10 @@ _GROUP = len(_OUTER) + len(_INNER)
 # Groups batched per shared-LHS wave when a 3-dot plan has distinct outer/inner LHS.
 # Batch size 2 bounds live register-held inner-pair tails while keeping LHS reuse.
 _PLAN_BATCH_GROUPS = 2
-# Fine fragment windows (1K, 4K, 8K keys) for short tiles and coarse tails.
-_FINE_WINDOW_SIZES = (_GROUP, 16, 32)
+# Fine fragment windows (1K, 4K, 8K, 12K keys) for short tiles and coarse tails.
+_FINE_WINDOW_SIZES = (_GROUP, 16, 32, 48)
 # Max remainder appended after a coarse window before snapping to the next coarse.
-_COARSE_TAIL_CAP = 16
+_COARSE_TAIL_CAP = 48
 # Pages scanned per scalar bitmask check when a tile contains an invalid (-1) hole.
 _INVALID_SCAN_CHUNK = 8
 
