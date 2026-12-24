@@ -233,6 +233,50 @@ def test_transport_tables_the_kernel_derives(ep, t_local, g_local, topk, skew, s
 
 @pytest.mark.parametrize("ep,t_local,g_local,topk", GEOMETRIES)
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
+def test_expert_slab_runs_start_after_their_own_shard(ep, t_local, g_local, topk, skew):
+    """An expert's runs tile its slab from the dest after its home shard round
+    to the home shard itself, every plan alike, and each row sits inside its
+    own (expert, dest) run."""
+    idx, kwargs = _routing_inputs(ep, t_local, g_local, topk, skew=skew, seed=3)
+    e_total = kwargs["e_total"]
+    whole = host.build_routing_tables(idx, **kwargs)
+    rows = np.asarray(whole.run_rows_aligned)
+    start = np.asarray(whole.run_start_aligned)
+    for e in range(e_total):
+        order = [(e // g_local + 1 + k) % ep for k in range(ep)]
+        np.testing.assert_array_equal(
+            start[e, order], np.concatenate([[0], np.cumsum(rows[e, order])[:-1]])
+        )
+    flat = np.asarray(idx).reshape(-1)
+    owner = np.arange(flat.size) // (t_local * topk)
+    base = np.asarray(whole.expert_base)
+    slab = np.asarray(whole.slab_row)
+    for i in np.nonzero(flat < e_total)[0]:
+        e, d = flat[i], owner[i]
+        lo = base[e] + start[e, d]
+        assert lo <= slab[i] < lo + rows[e, d], (i, e, d)
+    for me in range(ep):
+        shard = host.build_routing_tables_sharded(
+            idx,
+            jnp.int32(me),
+            all_gather_rows=lambda row: jnp.asarray(
+                np.stack(
+                    [
+                        np.bincount(
+                            flat[d * t_local * topk : (d + 1) * t_local * topk],
+                            minlength=e_total,
+                        )
+                        for d in range(ep)
+                    ]
+                ).astype(np.int32)
+            ),
+            **kwargs,
+        )
+        np.testing.assert_array_equal(np.asarray(shard.run_start_aligned), start)
+
+
+@pytest.mark.parametrize("ep,t_local,g_local,topk", GEOMETRIES)
+@pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
 def test_receive_offsets_are_block_aligned(ep, t_local, g_local, topk, skew):
     """The premise of the derivation, stated on its own.
 
