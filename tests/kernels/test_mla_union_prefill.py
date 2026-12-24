@@ -199,15 +199,31 @@ def test_prepare_union_plan_exact_dedup_and_masks(chunk_q: int):
                 expected[phys] = expected.get(phys, 0) | (1 << q_off)
 
         u_len = int(u_lens[c])
-        assert u_len == len(expected)
         got_keys = u_phys[c, :u_len]
-        assert len(set(got_keys.tolist())) == u_len
+        # Accumulate per-physical-key membership across emitted rows and check
+        # disjointness (no query bit may appear twice for the same physical key;
+        # on multi-seq chunks with shared prefix pages, separate seq segments
+        # emit disjoint query-bit masks for the shared physical page).
+        got_map: dict[int, int] = {}
         for idx in range(u_len):
             phys = int(got_keys[idx])
             bitmask = 0
             for sg in range(num_subgroups):
                 bitmask |= int(u_masks[c, sg, idx]) << (16 * sg)
-            assert bitmask == expected[phys]
+            assert bitmask != 0
+            assert (got_map.get(phys, 0) & bitmask) == 0, (
+                f"duplicate query bit for phys={phys} in chunk {c}"
+            )
+            got_map[phys] = got_map.get(phys, 0) | bitmask
+        assert got_map == expected
+        # Single-sequence chunks must have zero duplicate physical keys.
+        live_in_c = [
+            int(seq_of_tok[c * chunk_q + q_off])
+            for q_off in range(chunk_q)
+            if c * chunk_q + q_off < token_end
+        ]
+        if len(set(live_in_c)) <= 1:
+            assert u_len == len(expected)
         # Padding past u_len must have zero membership mask.
         assert np.all(u_masks[c, :, u_len:] == 0)
 
