@@ -39,6 +39,11 @@ from vllm_torchtpu.utils import get_mesh_shape_product
 
 _GDN_TP_AXIS_NAME = "tp"
 
+# Keyword arguments a GDN op passes to its kernel module's `fused_conv1d_gdn`
+# on top of the shared ones, as sorted (name, value) pairs, so an op key can
+# hold them (`gdn_attention_op.gdn_kernel_options`).
+GdnKernelOptions = tuple[tuple[str, bool], ...]
+
 
 def gdn_kernel_wrapper(kernel_module: str | None = None) -> ModuleType:
     """Return the fused Conv1D-GDN v3 wrapper module named `kernel_module`.
@@ -94,6 +99,7 @@ def run_jax_gdn_attention(
     mesh: jax.sharding.Mesh,
     num_spec_tokens: int = 0,
     kernel_module: str | None = None,
+    kernel_options: GdnKernelOptions = (),
 ) -> tuple[tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
     """Runs the Jax GDN attention mechanism.
 
@@ -129,6 +135,8 @@ def run_jax_gdn_attention(
         mesh: The device mesh for distributed computation.
         kernel_module: The GDN v3 wrapper module to run, by name
           (`gdn_kernel_wrapper`); None runs `kernels/gdn/v3`.
+        kernel_options: More keyword arguments of the module's
+          `fused_conv1d_gdn` (`gdn_attention_op.gdn_kernel_options`).
 
     Returns:
         A tuple containing:
@@ -177,6 +185,7 @@ def run_jax_gdn_attention(
         d_v=d_v,
         kernel_size=kernel_size,
         num_spec_tokens=num_spec_tokens,
+        **dict(kernel_options),
     )
 
     mapped_fn = jax.shard_map(
@@ -872,6 +881,7 @@ def run_jax_gdn_attention_pooled_local(
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
     kernel_module: str | None = None,
+    kernel_options: GdnKernelOptions = (),
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -910,6 +920,7 @@ def run_jax_gdn_attention_pooled_local(
         num_spec_tokens=num_spec_tokens,
         prefill_ckpt_offsets=prefill_ckpt_offsets,
         prefill_ckpt_indices=prefill_ckpt_indices,
+        **dict(kernel_options),
     )
     return pool.reshape(pool_shape), output
 
@@ -942,6 +953,7 @@ def run_jax_gdn_attention_pooled(
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
     kernel_module: str | None = None,
+    kernel_options: GdnKernelOptions = (),
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -980,6 +992,8 @@ def run_jax_gdn_attention_pooled(
           for prefill checkpoints (-1 for none).
         kernel_module: The GDN v3 wrapper module to run, by name
           (`gdn_kernel_wrapper`); None runs `kernels/gdn/v3`.
+        kernel_options: More keyword arguments of the module's
+          `fused_conv1d_gdn` (`gdn_attention_op.gdn_kernel_options`).
 
     Returns:
         A tuple containing:
@@ -1054,6 +1068,7 @@ def run_jax_gdn_attention_pooled(
         num_spec_tokens=num_spec_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
         kernel_module=kernel_module,
+        kernel_options=kernel_options,
     )
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,
