@@ -8190,16 +8190,9 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     def spec_verify_hbm_reserve_bytes(self) -> int:
-        """HBM for the non-greedy verify's float32 `recover_u` uniforms,
-        `[padded_logits_length, vocab_size]` at the longest verify chunk.
-
-        profile_run never verifies drafts, so it does not see them. A sampling
-        verify step builds them under every speculative method, including
-        ngram, which `_precompile_rejection_sampler` does not warm.
-
-        0 where no step verifies drafts: no speculative decoding, a pipeline
-        stage before the last, or prefill-only MTP.
-        """
+        """HBM for the sampling verify's float32 `recover_u` at the longest
+        verify chunk. profile_run never verifies drafts, and a sampling verify
+        step builds `recover_u` under each speculative method, ngram included."""
         if (
             self.speculative_config is None
             or not self._pp_is_last
@@ -8866,6 +8859,7 @@ class TPUModelRunner(GPUModelRunner):
             for num_tokens, num_reqs in pairs:
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
                     warm_q = None
+                    warm_recover_u = None
                     token_inputs = (
                         torch.zeros(
                             (num_tokens, self.vocab_size),
@@ -8876,7 +8870,6 @@ class TPUModelRunner(GPUModelRunner):
                         torch.zeros(num_tokens, dtype=torch.int64).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                     )
-                    warm_recover_u = None
                     warm_recover_u = torch.zeros(
                         (num_tokens, self.vocab_size),
                         dtype=torch.float32,

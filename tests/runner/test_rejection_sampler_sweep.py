@@ -233,6 +233,8 @@ def test_spec_verify_reserve_is_the_largest_warmed_recover_u(
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.delenv(FLAG, raising=False)
     runner, _ = _runner()
+    # bfloat16 logits, so a reserve sized by the logits dtype would be off.
+    runner._hidden_states_dtype = torch.bfloat16
     runner.max_num_reqs = max_num_reqs
     runner.num_reqs_paddings = [
         n for n in runner.num_reqs_paddings if n <= max_num_reqs
@@ -248,7 +250,7 @@ def test_spec_verify_reserve_is_the_largest_warmed_recover_u(
 def test_verify_warmup_holds_one_recover_u_at_a_time(monkeypatch, flag):
     """spec_verify_hbm_reserve_bytes reserves one `recover_u`, so the warmup
     builds it once per length, not per (length, num_reqs) pair, and drops the
-    previous length's before building the next."""
+    previous length's before building the next length's logits."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.setenv("LOCAL_RANK", "3")
     if flag is None:
@@ -264,20 +266,18 @@ def test_verify_warmup_holds_one_recover_u_at_a_time(monkeypatch, flag):
 
     def tracking_zeros(*args, **kwargs):
         t = zeros(*args, **kwargs)
-        if (
-            t.dtype == torch.float32
-            and t.dim() == 2
-            and t.shape[1] == runner.vocab_size
-        ):
+        if t.dim() == 2 and t.shape[1] == runner.vocab_size:
+            # A [rows, vocab] tensor: the logits or `recover_u`.
             live_at_build.append(sum(r() is not None for r in built))
-            built.append(weakref.ref(t))
+            if t.dtype == torch.float32:
+                built.append(weakref.ref(t))
         return t
 
     monkeypatch.setattr(torch, "zeros", tracking_zeros)
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
 
     assert len(built) == len({num_tokens for num_tokens, _ in PAIRS})
-    assert live_at_build == [0] * len(built)
+    assert live_at_build == [0] * (2 * len(built))
 
 
 @pytest.mark.parametrize(
