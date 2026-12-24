@@ -97,7 +97,7 @@ class TestFrontendBlockHash:
             num_lookahead_tokens=0,
         )
         hasher = frontend_block_hash.build_prompt_block_hasher(cfg)
-        assert kv_cache_utils.NONE_HASH == engine_root
+        assert engine_root == kv_cache_utils.NONE_HASH
 
         client = SimpleNamespace(_tpu_prompt_block_hasher=hasher)
         req = _sample_request(with_mm=with_mm)
