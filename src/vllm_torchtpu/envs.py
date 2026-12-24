@@ -464,6 +464,9 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_DECODE_CADENCE: int = 0
     VLLM_TPU_PREFILL_CADENCE_REF_DECODERS: int = 0
     VLLM_TPU_PREFILL_CADENCE_REF_POWER: float = 1.0
+    VLLM_TPU_PREFILL_CADENCE_OUTPUT_TOKENS: int = 0
+    VLLM_TPU_PREFILL_CADENCE_OUTPUT_MIN_WEIGHT: float = 0.1
+    VLLM_TPU_PREFILL_CADENCE_OUTPUT_MAX_WEIGHT: float = 3.0
     VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S: float = 10.0
     VLLM_TPU_PREFILL_COALESCE_TOKENS: int = 0
     VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S: float = 0.5
@@ -3459,6 +3462,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (decoding / ref) to this power.
     "VLLM_TPU_PREFILL_CADENCE_REF_POWER": env_nonnegative_float(
         "VLLM_TPU_PREFILL_CADENCE_REF_POWER", 1.0
+    ),
+    # With VLLM_TPU_PREFILL_CADENCE_REF_DECODERS: a decoding request counts as
+    # this many tokens / its max_tokens decoders in that scale (and in the
+    # long-prompt lane's), clamped to [_OUTPUT_MIN_WEIGHT, _OUTPUT_MAX_WEIGHT]:
+    # a prefill step adds the same stall to every decoding request, which is a
+    # larger share of a short output's decode time. 0 (default): each counts 1.
+    "VLLM_TPU_PREFILL_CADENCE_OUTPUT_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_CADENCE_OUTPUT_TOKENS", 0
+    ),
+    "VLLM_TPU_PREFILL_CADENCE_OUTPUT_MIN_WEIGHT": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_CADENCE_OUTPUT_MIN_WEIGHT", 0.1
+    ),
+    "VLLM_TPU_PREFILL_CADENCE_OUTPUT_MAX_WEIGHT": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_CADENCE_OUTPUT_MAX_WEIGHT", 3.0
     ),
     # With VLLM_TPU_PREFILL_DECODE_CADENCE or VLLM_TPU_PREFILL_COALESCE_TOKENS:
     # neither defers prefill while a waiting prompt not started yet arrived

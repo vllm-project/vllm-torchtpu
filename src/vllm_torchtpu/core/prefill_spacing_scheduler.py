@@ -115,7 +115,15 @@ warmest-first admission, each step this scheduler:
   ``VLLM_TPU_PREFILL_CADENCE_REF_DECODERS`` = R the steps owed are scaled by
   (requests decoding now / R) ^ ``VLLM_TPU_PREFILL_CADENCE_REF_POWER``,
   re-evaluated every step: a prefill step stalls every decoding request, so
-  prefill waits longer while many decode and less while few do.
+  prefill waits longer while many decode and less while few do. With
+  ``VLLM_TPU_PREFILL_CADENCE_OUTPUT_TOKENS`` = M a decoding request counts as
+  M / its ``max_tokens`` requests there (clamped to
+  ``VLLM_TPU_PREFILL_CADENCE_OUTPUT_MIN_WEIGHT`` ..
+  ``VLLM_TPU_PREFILL_CADENCE_OUTPUT_MAX_WEIGHT``), and so in the long-prompt
+  lane's scale: the same stall is a larger share of a short output's decode
+  time, so prefill waits longer while short outputs decode. Like the TPOT
+  hold, this reads ``max_tokens`` as the output length, so it is meant for
+  clients that set it (a request without it gets the minimum weight).
 * with ``VLLM_TPU_PREFILL_COALESCE_TOKENS`` set, while requests decode, holds
   prefill until the pending prefill tokens (uncached tokens of the waiting
   prompts the free running slots can admit, plus the running chunks' tokens
@@ -398,6 +406,23 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.cadence = envs.VLLM_TPU_PREFILL_DECODE_CADENCE
         self.cadence_ref = envs.VLLM_TPU_PREFILL_CADENCE_REF_DECODERS
         self.cadence_power = envs.VLLM_TPU_PREFILL_CADENCE_REF_POWER
+        self.cadence_output_tokens = envs.VLLM_TPU_PREFILL_CADENCE_OUTPUT_TOKENS
+        self.cadence_output_weights = (
+            envs.VLLM_TPU_PREFILL_CADENCE_OUTPUT_MIN_WEIGHT,
+            envs.VLLM_TPU_PREFILL_CADENCE_OUTPUT_MAX_WEIGHT,
+        )
+        if self.cadence_output_tokens and not self.cadence_ref:
+            raise ValueError(
+                "VLLM_TPU_PREFILL_CADENCE_OUTPUT_TOKENS weights the scale of "
+                "VLLM_TPU_PREFILL_CADENCE_REF_DECODERS, which is not set"
+            )
+        if self.cadence_output_tokens and not (
+            0 < self.cadence_output_weights[0] <= self.cadence_output_weights[1]
+        ):
+            raise ValueError(
+                "VLLM_TPU_PREFILL_CADENCE_OUTPUT_MIN_WEIGHT / _MAX_WEIGHT="
+                f"{self.cadence_output_weights}: need 0 < min <= max"
+            )
         self.cadence_max_wait_s = envs.VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S
         self.coalesce_tokens = envs.VLLM_TPU_PREFILL_COALESCE_TOKENS
         self.coalesce_max_wait_s = envs.VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S
@@ -536,11 +561,14 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         if self.cadence or self.coalesce_tokens:
             logger.info(
                 "PrefillSpacingScheduler decode cadence=%d ref_decoders=%d "
-                "ref_power=%.2f coalesce_tokens=%d coalesce_max_wait_s=%.2f "
+                "ref_power=%.2f output_tokens=%d output_weights=%s "
+                "coalesce_tokens=%d coalesce_max_wait_s=%.2f "
                 "cadence_max_wait_s=%.1f",
                 self.cadence,
                 self.cadence_ref,
                 self.cadence_power,
+                self.cadence_output_tokens,
+                self.cadence_output_weights,
                 self.coalesce_tokens,
                 self.coalesce_max_wait_s,
                 self.cadence_max_wait_s,
@@ -771,12 +799,13 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 live.update(r.request_id for r in queue or ())
                 self._tail_u0 = {k: v for k, v in self._tail_u0.items() if k in live}
             self._tail_begin_step(decoders)
-        self._long_hold = self._long_lane_held(len(decoders))
+        num_decoders = self._scaled_decoders(decoders)
+        self._long_hold = self._long_lane_held(num_decoders)
         self._long_hold_steps += self._long_hold
         if queue is not None:
             self._promote_warmest(queue)
         if self.cadence_ref and self._cadence_base:
-            self._scale_cadence(len(decoders))
+            self._scale_cadence(num_decoders)
         decoding = bool(decoders)
         if not decoding:
             self._debt_s = 0.0
@@ -975,7 +1004,19 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             return True
         return False
 
-    def _long_lane_held(self, num_decoders: int) -> bool:
+    def _scaled_decoders(self, decoders: list[Request]) -> float:
+        """Decoding requests the cadence and the lane scale with: one each,
+        or with ``cadence_output_tokens``, each weighted by that over its
+        ``max_tokens`` within ``cadence_output_weights``."""
+        if not self.cadence_output_tokens:
+            return len(decoders)
+        lo, hi = self.cadence_output_weights
+        return sum(
+            min(hi, max(lo, self.cadence_output_tokens / max(r.max_tokens, 1)))
+            for r in decoders
+        )
+
+    def _long_lane_held(self, num_decoders: float) -> bool:
         """Whether the long-prompt lane waits this step."""
         if not self.long_lane_tokens or not num_decoders or not self._long_base:
             return False
@@ -996,7 +1037,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         """Whether the long-prompt lane holds ``request`` this step."""
         return self._long_hold and self._in_long_lane(request)
 
-    def _scale_cadence(self, num_decoders: int) -> None:
+    def _scale_cadence(self, num_decoders: float) -> None:
         """Decode-only steps still owed at the current decoder count."""
         scale = (num_decoders / self.cadence_ref) ** self.cadence_power
         owed = math.ceil(self._cadence_base * scale)
