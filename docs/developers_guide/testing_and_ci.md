@@ -16,30 +16,33 @@ The commands below match the exact marker expressions and file filters executed 
 
 ### 1. Fast CPU Unit Tests (No TPU Required)
 
-Unmarked unit tests run on CPU using the JAX CPU backend (`CPU_ONLY=1` / `JAX_PLATFORMS=cpu`) and mocked TPU devices:
+Unmarked unit tests run on CPU using the JAX CPU backend (`CPU_ONLY=1` / `JAX_PLATFORMS=cpu`) and mocked TPU devices. The PR step leaves out the experimental model-folder tests (see section 5):
 
 ```bash
 JAX_PLATFORMS=cpu pytest tests/ -sv --timeout=600 \
+  --ignore-glob='tests/models/*/experimental' \
   -m "not tpu_test and not multichip and not nightly"
 ```
 
 ### 2. General Single-Host TPU Tests (2-Chip Queue)
 
-On a TPU VM, run the general `tpu_test` suite (excluding `test_speculative_decoding.py`, which runs in its own dedicated CI step):
+On a TPU VM, run the general `tpu_test` suite (excluding `test_speculative_decoding.py`, which runs in its own dedicated CI step, and the experimental model-folder tests, see section 5):
 
 ```bash
 pytest tests/ -sv --timeout=600 \
   --ignore=tests/entrypoints/llm/test_speculative_decoding.py \
+  --ignore-glob='tests/models/*/experimental' \
   -m "tpu_test and not nightly and not multichip"
 ```
 
 ### 3. Multi-Chip TPU Tests (8-Chip Queue)
 
-On an 8-chip (or 8-device TPU v7x) host, run multi-chip distributed and kernel tests:
+On an 8-chip (or 8-device TPU v7x) host, run multi-chip distributed and kernel tests (with the same exclusions as the general suite):
 
 ```bash
 pytest tests/ -sv --timeout=600 \
   --ignore=tests/entrypoints/llm/test_speculative_decoding.py \
+  --ignore-glob='tests/models/*/experimental' \
   -m "not nightly and multichip"
 ```
 
@@ -57,7 +60,25 @@ pytest tests/entrypoints/llm/test_speculative_decoding.py -sv --timeout=3600 \
   -m "not nightly and multichip"
 ```
 
-### 5. Omni Multimodal & Diffusion TPU Tests
+### 5. Experimental Model-Folder Tests
+
+Tests under `tests/models/<model>/experimental/` belong to the Experimental tier and run in non-blocking (`soft_fail`) steps of their own: "Unit Tests - Experimental Models - CPU", "Unit Tests - Experimental Models" and "Unit Tests - Experimental Multichip", each in a (PR) and a (Nightly) version. A failure there shows in the build but does not fail it. The (PR) steps are created only when the build's changes touch `src/vllm_torchtpu/models/*/experimental/`, `tests/models/*/experimental/` or the pipeline files that define the steps (or when the changes cannot be read); the (Nightly) steps run on every nightly build. See `.buildkite/README.md` for the full rules. Tests in other `experimental/` directories, such as `tests/kernels/experimental/`, are shared tests and run in the blocking steps above.
+
+```bash
+# CPU step
+JAX_PLATFORMS=cpu pytest tests/models/*/experimental/ -sv --timeout=600 \
+  -m "not tpu_test and not multichip and not nightly"
+
+# Single-chip TPU step
+pytest tests/models/*/experimental/ -sv --timeout=600 \
+  -m "tpu_test and not nightly and not multichip"
+
+# Multi-chip TPU step
+pytest tests/models/*/experimental/ -sv --timeout=600 \
+  -m "not nightly and multichip"
+```
+
+### 6. Omni Multimodal & Diffusion TPU Tests
 
 Tests for `vllm-omni` multimodal and diffusion models live in the [`vllm-omni-torchtpu`](https://github.com/vllm-project/vllm-omni-torchtpu) repository.
 

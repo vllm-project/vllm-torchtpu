@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Boolean `--additional-config` switches.
+"""`--additional-config` switches and settings.
 
 Kept free of vLLM model-layer imports so the platform can validate values at
 startup.
@@ -34,8 +34,22 @@ DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 # an override.
 MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 
+# Fraction of the VMEM limit, in (0, 1], that the routing_gmm tile plan of
+# `TPU_USE_ROUTING_MOE=1` layers may use (tokamax
+# `RoutingGmmPlan.vmem_usage_fraction`). Unset keeps tokamax's default (0.9).
+# Lower it (0.8, say) when routing_gmm fails to compile with a VMEM
+# out-of-memory error. Qwen4Exp's routing MoE layers don't read it.
+ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
+
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
+
+# PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
+# KV connector (host offload) could load as warm. Off by default because host
+# tokens still need new HBM blocks at admission; it becomes the default (and
+# this key goes away) once an on/off A/B at high KV usage on a host-offload
+# config shows a p90 E2EL and TPS gain. See docs/reference/env_vars.md.
+PAW_CONNECTOR_WARMTH_KEY = "paw_connector_warmth"
 
 # Defer KV connector cache registration (register_kv_caches,
 # set_host_xfer_buffer_ops, register_runner) until after capture_model() and
@@ -70,6 +84,32 @@ def additional_config_bool(
     if not isinstance(value, bool):
         raise ValueError(f"additional_config[{key!r}] must be a bool, got {value!r}")
     return value
+
+
+def routing_moe_gmm_vmem_fraction(vllm_config: "VllmConfig | None") -> float | None:
+    """Returns `additional_config[ROUTING_MOE_GMM_VMEM_FRACTION_KEY]`, or None
+    when unset; a value that isn't a number in (0, 1] raises."""
+    if vllm_config is None:
+        return None
+    extra = vllm_config.additional_config
+    # Treat None or non-dict test stubs (e.g. MagicMock) as unset.
+    if not isinstance(extra, dict):
+        return None
+    value = cast("dict[str, Any]", extra).get(ROUTING_MOE_GMM_VMEM_FRACTION_KEY)
+    if value is None:
+        return None
+    # A bool is an int, so True would otherwise read as 1. nan fails the range
+    # test: every comparison with nan is False.
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not 0 < value <= 1
+    ):
+        raise ValueError(
+            f"additional_config[{ROUTING_MOE_GMM_VMEM_FRACTION_KEY!r}] must be a "
+            f"number greater than 0 and at most 1, got {value!r}"
+        )
+    return float(value)
 
 
 def defer_kv_connector_init_enabled(vllm_config: "VllmConfig | None") -> bool:

@@ -424,6 +424,67 @@ def test_two_stage_extraction_exact_when_all_top_k_cluster_in_one_lane():
     assert {i + 1000 for i in contig_ids}.issubset(set(ids[1].tolist()))
 
 
+def _assert_exact_candidates_with_masked_logits(extract, dtype, device):
+    """``extract`` returns each row's top candidates and their token ids when
+    the shard holds ``-inf`` logits and needs block padding."""
+    num_candidates = distributed_sampling_ops.CANDIDATES_PER_SHARD
+    # Qwen3's shard at TP=8: two-stage path, not a multiple of the block size.
+    shard_vocab, start = 18992, 1000
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn(4, shard_vocab, generator=gen)
+    logits[:, -100:] = float("-inf")
+    logits[:, 5000] = float("-inf")
+    # Fewer finite tokens than candidates.
+    logits[3] = float("-inf")
+    logits[3, 100:160] = torch.randn(60, generator=gen)
+    logits = logits.to(dtype)
+
+    vals, ids = extract(
+        logits.to(device), torch.tensor(start, dtype=torch.int32).to(device)
+    )
+    vals, ids = vals.cpu().float(), ids.cpu().long() - start
+
+    expected = torch.topk(logits.float(), num_candidates, dim=-1).values
+    assert torch.equal(vals.sort(dim=-1).values, expected.sort(dim=-1).values)
+    finite = torch.isfinite(vals)
+    assert int(finite[3].sum()) == 60
+    at_ids = logits.float().gather(1, ids.clamp(0, shard_vocab - 1))
+    assert torch.equal(at_ids[finite], vals[finite])
+    for row in range(vals.shape[0]):
+        row_ids = ids[row, finite[row]]
+        assert row_ids.unique().numel() == row_ids.numel()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_two_stage_extraction_preserves_nan_logits(dtype):
+    shard_vocab, start = 18992, 1000
+    logits = torch.randn(2, shard_vocab, generator=torch.Generator().manual_seed(1))
+    logits[0, 123] = float("nan")
+    logits = logits.to(dtype)
+    vals, _ = distributed_sampling_ops._extract_candidates(
+        logits, torch.tensor(start, dtype=torch.int32)
+    )
+    assert torch.isnan(vals[0]).any()
+    assert not torch.isnan(vals[1]).any()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_two_stage_extraction_exact_with_masked_logits(dtype):
+    _assert_exact_candidates_with_masked_logits(
+        distributed_sampling_ops._extract_candidates, dtype, "cpu"
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_two_stage_extraction_exact_with_masked_logits_compiled(dtype):
+    compiled = torch.compile(
+        distributed_sampling_ops._extract_candidates, backend="tpu", fullgraph=True
+    )
+    _assert_exact_candidates_with_masked_logits(compiled, dtype, "tpu")
+
+
 @pytest.mark.parametrize("tp_size", [2, 4, 8])
 @pytest.mark.parametrize("soft_cap", [None, 30.0])
 def test_distributed_sampling_modes_lockstep_padding_and_ties(
@@ -987,15 +1048,18 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
 
     chunk_spans = [(0, 1), (1, 3), (3, 4)]
     chunk_iter = iter(chunk_spans)
+    last_logits_idx: list[torch.Tensor] = []
 
     def _prepare_inputs(_so, start_index, _num_decode, _num_windowed):
         s, e = next(chunk_iter)
         assert s == start_index
         n = e - s
         empty = torch.empty(0, dtype=torch.int32)
+        logits_idx = torch.arange(n, dtype=torch.int64)
+        last_logits_idx[:] = [logits_idx]
         return (
             None,
-            torch.arange(n, dtype=torch.int64),
+            logits_idx,
             n,
             n,
             e,
@@ -1023,6 +1087,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _mtp_prefill_only=False,
         _reorder_batch_for_rpa=lambda _so: (0, 0),
         _count_input_chunks=lambda _so: (len(chunk_spans), 2),
+        _dp_lockstep_enabled=lambda: False,
         _dp_coordinated_step=lambda *_a, **_kw: (None, len(chunk_spans)),
         _dp_local_prompt_logprob_rows=lambda _so: 0,
         _dp_step_prompt_logprob_rows=0,
@@ -1045,7 +1110,6 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         num_prompt_logprobs={},
         _run_dp_dummy_chunk=MagicMock(),
         query_start_loc_np=np.zeros(4, dtype=np.int32),
-        _last_sequence_layout_plan=None,
         position_ids=torch.zeros(4, dtype=torch.int32),
         _flush_mamba_state_seed_copies=lambda: None,
         _reset_read_offsets_for_new_requests=lambda *_a: None,
@@ -1059,14 +1123,15 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _kv_cache_bundle=None,
         _stage_timing=MagicMock(),
         is_pooling_model=False,
-        pcp_manager=None,
-        sequence_layout_planner=SimpleNamespace(
-            maybe_select_logits_hidden_states=(
-                (lambda hs, _plan, idx: hs.index_select(0, idx))
-                if preselected_hidden
-                else (lambda _hs, _plan, _idx: None)
-            ),
-            finalize_hidden_states=lambda hs, _plan: hs,
+        pcp_manager=(
+            SimpleNamespace(
+                maybe_select_logits_hidden_states=lambda hs: hs.index_select(
+                    0, last_logits_idx[0]
+                ),
+                finalize_hidden_states=lambda hs: hs,
+            )
+            if preselected_hidden
+            else None
         ),
         select_sample_hidden_states=lambda h, idx: (
             select_calls.append(idx.shape[0]) or h.index_select(0, idx)
@@ -1208,9 +1273,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
 
     runner = SimpleNamespace(
         _distributed_sampling_owner=owner,
-        get_pcp_planner=lambda: SimpleNamespace(
-            uses_selected_logits_hidden_states=False
-        ),
+        pcp_manager=None,
         model_config=SimpleNamespace(get_hidden_size=lambda: 16),
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.bfloat16,

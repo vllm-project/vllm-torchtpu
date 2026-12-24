@@ -143,7 +143,10 @@ def _extract_candidates(
         vals, idx = torch.topk(logits, CANDIDATES_PER_SHARD, dim=-1, sorted=False)
         return vals, idx.to(torch.int32) + vocab_start
 
-    blocks = _pad_to_blocks(logits, _STAGE1_BLOCK)
+    # TODO(https://github.com/google-pytorch/torch_tpu/issues/7812): remove the
+    # clamp and -inf restore once compiled TPU topk+gather handles -inf blocks.
+    floor = torch.finfo(logits.dtype).min
+    blocks = _pad_to_blocks(logits, _STAGE1_BLOCK).clamp_min(floor)
     block_max = blocks.amax(dim=-1)
     top_blocks = torch.topk(
         block_max, CANDIDATES_PER_SHARD, dim=-1, sorted=False
@@ -156,6 +159,7 @@ def _extract_candidates(
     global_ids = (orig_block * _STAGE1_BLOCK + (local_idx % _STAGE1_BLOCK)).to(
         torch.int32
     ) + vocab_start
+    vals = torch.where(vals != floor, vals, torch.full_like(vals, float("-inf")))
     return vals, global_ids
 
 

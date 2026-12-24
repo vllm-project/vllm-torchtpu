@@ -16,116 +16,23 @@
 from types import SimpleNamespace
 
 import pytest
-import torch
-from vllm import SamplingParams
-from vllm.config import (
-    CacheConfig,
-    DeviceConfig,
-    ModelConfig,
-    ParallelConfig,
-    SchedulerConfig,
-    VllmConfig,
-)
-from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-)
 from vllm.v1.request import Request, RequestStatus
-from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.scheduler_test_utils import (
+    BLOCK_SIZE,
+    _build_real_scheduler,
+    _local_model_config,
+    _make_real_request,
+)
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import SrptPrefillScheduler
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 
-BLOCK_SIZE = 16
-MODEL = "facebook/opt-125m"
-
 
 @pytest.fixture(scope="module")
-def shared_model_config():
-    return ModelConfig(model=MODEL, dtype="float16", seed=42, max_model_len=2048)
-
-
-def _build_real_scheduler(
-    model_config: ModelConfig,
-    *,
-    scheduler_cls=SrptPrefillScheduler,
-    num_blocks: int = 32,
-    max_num_seqs: int = 8,
-    max_num_batched_tokens: int = 64,
-    long_prefill_token_threshold: int = 0,
-    scheduler_reserve_full_isl: bool = False,
-    policy: str = "fcfs",
-):
-    vllm_config = VllmConfig(
-        scheduler_config=SchedulerConfig(
-            max_num_seqs=max_num_seqs,
-            max_num_batched_tokens=max_num_batched_tokens,
-            max_model_len=2048,
-            enable_chunked_prefill=True,
-            long_prefill_token_threshold=long_prefill_token_threshold,
-            scheduler_reserve_full_isl=scheduler_reserve_full_isl,
-            is_encoder_decoder=False,
-            watermark=0.0,
-            async_scheduling=True,
-            policy=policy,
-        ),
-        model_config=model_config,
-        cache_config=CacheConfig(
-            block_size=BLOCK_SIZE,
-            gpu_memory_utilization=0.9,
-            cache_dtype="auto",
-            enable_prefix_caching=True,
-        ),
-        parallel_config=ParallelConfig(),
-        device_config=DeviceConfig(device="cpu"),
-    )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer0"],
-                FullAttentionSpec(
-                    block_size=BLOCK_SIZE,
-                    num_kv_heads=1,
-                    head_size=64,
-                    dtype=torch.float16,
-                ),
-            )
-        ],
-    )
-    vllm_config.cache_config.num_gpu_blocks = num_blocks
-    register_all_kvcache_specs(vllm_config)
-    scheduler = scheduler_cls(
-        vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
-        structured_output_manager=StructuredOutputManager(vllm_config),
-        block_size=BLOCK_SIZE,
-    )
-    init_none_hash(sha256)
-    hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
-    return scheduler, hasher
-
-
-def _make_real_request(
-    request_id: str,
-    num_tokens: int,
-    hasher,
-    seed: int = 0,
-    shared_prefix: list[int] | None = None,
-) -> Request:
-    params = SamplingParams(max_tokens=8, ignore_eos=True)
-    params.update_from_generation_config({}, 2)
-    prefix = list(shared_prefix) if shared_prefix is not None else []
-    tail_len = num_tokens - len(prefix)
-    prompt = prefix + [seed * 100_000 + i for i in range(tail_len)]
-    return Request(request_id, prompt, params, None, block_hasher=hasher)
+def shared_model_config(tmp_path_factory):
+    return _local_model_config(tmp_path_factory)
 
 
 def _running_long_prefill(scheduler, hasher, num_tokens: int = 64) -> Request:
@@ -206,6 +113,7 @@ def test_holds_for_next_waiting_request_without_reordering_waiting(
     not promote a warmer request behind it."""
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         max_num_batched_tokens=16,
     )
     assert isinstance(scheduler, AsyncScheduler)
@@ -241,6 +149,7 @@ def test_holds_for_next_waiting_request_without_reordering_waiting(
 def test_no_hold_when_waiting_request_is_longer(shared_model_config):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         max_num_batched_tokens=16,
     )
     _running_long_prefill(scheduler, hasher, num_tokens=32)  # 16 left
@@ -252,6 +161,7 @@ def test_no_hold_when_waiting_request_is_longer(shared_model_config):
 def test_no_hold_at_max_num_seqs(shared_model_config):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         max_num_seqs=2,
         max_num_batched_tokens=32,
         long_prefill_token_threshold=16,
@@ -276,6 +186,7 @@ def test_no_hold_on_throttled_step_or_priority_policy(
 ):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         max_num_batched_tokens=16,
         policy=policy,
     )
@@ -289,6 +200,7 @@ def test_no_hold_on_throttled_step_or_priority_policy(
 def test_holds_only_the_chunks_needed(shared_model_config):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         max_num_batched_tokens=48,
         long_prefill_token_threshold=32,
     )
@@ -306,6 +218,7 @@ def test_holds_only_the_chunks_needed(shared_model_config):
 def test_hold_never_exceeds_max_num_seqs(shared_model_config):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         max_num_seqs=4,
         max_num_batched_tokens=64,
         long_prefill_token_threshold=16,
@@ -330,6 +243,7 @@ def test_hold_never_exceeds_max_num_seqs(shared_model_config):
 def test_failed_hold_backs_off_exponentially_per_target(shared_model_config):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         max_num_seqs=4,
         max_num_batched_tokens=16,
     )
@@ -400,6 +314,7 @@ def test_full_isl_reservation_checks_whole_prompt_before_holding(
 ):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         num_blocks=16,
         max_num_batched_tokens=16,
         scheduler_reserve_full_isl=scheduler_reserve_full_isl,
@@ -420,6 +335,7 @@ def test_full_isl_reservation_checks_whole_prompt_before_holding(
 def test_hold_with_speculative_decoding_draft_slots(shared_model_config):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         max_num_batched_tokens=40,
     )
     _running_long_prefill(scheduler, hasher, num_tokens=96)
@@ -439,6 +355,7 @@ def test_hold_with_speculative_decoding_draft_slots(shared_model_config):
 def test_consecutive_holds_are_capped(shared_model_config):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         max_num_batched_tokens=16,
     )
     scheduler.max_consecutive_holds = 2
@@ -460,6 +377,7 @@ def test_consecutive_holds_are_capped(shared_model_config):
 def test_progress_is_measured_in_kv_cache_blocks(shared_model_config):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         max_num_batched_tokens=20,
     )
     scheduler.max_consecutive_holds = 2
@@ -487,6 +405,7 @@ def test_prefill_crowded_out_by_shorter_running_prefill_is_promoted(
 ):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         max_num_batched_tokens=16,
     )
     scheduler.max_consecutive_holds = 2
@@ -508,7 +427,9 @@ def test_env_vars_are_read_and_skip_the_compile_cache(shared_model_config, monke
     monkeypatch.setenv("VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS", "16")
     monkeypatch.setenv("VLLM_TPU_SRPT_ATTN_WORK_CAP", "25000000")
     monkeypatch.setenv("VLLM_TPU_SRPT_ATTN_TILE_TOKENS", "16")
-    scheduler, _ = _build_real_scheduler(shared_model_config)
+    scheduler, _ = _build_real_scheduler(
+        shared_model_config, scheduler_cls=SrptPrefillScheduler
+    )
     assert scheduler.max_consecutive_holds == 16
     assert scheduler.attn_work_cap == 25_000_000
     assert scheduler.attn_tile_tokens == 16
@@ -526,6 +447,7 @@ def _capped_long_prefill(shared_model_config, first_chunk: int = 128, **kwargs):
     uncapped chunk of `first_chunk` tokens, while another DP rank decodes."""
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         num_blocks=64,
         max_num_batched_tokens=first_chunk,
         **kwargs,
@@ -573,6 +495,7 @@ def test_attn_work_cap_skips_later_chunk_without_room_for_a_tile(
 ):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         num_blocks=64,
         max_num_batched_tokens=256,
         long_prefill_token_threshold=64,
@@ -590,6 +513,7 @@ def test_attn_work_cap_skips_later_chunk_without_room_for_a_tile(
 def test_attn_work_cap_no_hold_once_target_reaches_next_tile(shared_model_config):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         num_blocks=128,
         max_num_batched_tokens=256,
         long_prefill_token_threshold=64,
@@ -660,6 +584,7 @@ def test_attn_work_cap_applies_while_this_rank_decodes(shared_model_config):
 def test_attn_work_cap_holds_chunk_with_most_attention_work(shared_model_config):
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
+        scheduler_cls=SrptPrefillScheduler,
         num_blocks=128,
         max_num_batched_tokens=256,
         long_prefill_token_threshold=64,

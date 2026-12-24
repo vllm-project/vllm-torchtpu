@@ -11,10 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import importlib
 import os
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import wraps
 from typing import Any, NamedTuple, cast
 
@@ -240,6 +241,15 @@ class HbmReserves(NamedTuple):
                        take (allocated at capture_model).
       draft_step:      the transients of a DFlash2 draft step, whose warmup
                        runs only after the KV cache is sized.
+      draft_probs:     what probabilistic DSpark drafting holds: the buffer
+                       of draft distributions q, kept from precompile on,
+                       and while a step runs, one chunk's q, noise and draft
+                       logits and the q a verify chunk gathers.
+      encoder_rows:    what encoder outputs held by row handles take
+                       beyond vLLM's per-item outputs (their padding).
+      pcp_streaming:   peak single-layer scratch buffers for interleaved PCP
+                       streamed attention and GDN kernels, which profile_run
+                       skips on an empty KV cache.
     """
 
     kv_connector: int
@@ -248,6 +258,9 @@ class HbmReserves(NamedTuple):
     routed_experts: int
     megakernel: int = 0
     draft_step: int = 0
+    draft_probs: int = 0
+    encoder_rows: int = 0
+    pcp_streaming: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:
@@ -372,6 +385,24 @@ def tpu_bind_kv_cache(
         forward_context[layer_name].kv_cache = kv_cache
 
 
+_UNSET = object()
+
+
+@contextlib.contextmanager
+def override_attribute(obj: Any, name: str, value: Any) -> Iterator[None]:
+    """Shadow `obj.<name>` with `value` on the instance while the block runs,
+    then restore the instance's own value or, without one, its class's."""
+    previous = obj.__dict__.get(name, _UNSET)
+    setattr(obj, name, value)
+    try:
+        yield
+    finally:
+        if previous is _UNSET:
+            del obj.__dict__[name]
+        else:
+            setattr(obj, name, previous)
+
+
 def synchronize_device() -> None:
     """Synchronize the TPU hardware execution stream (Device Stream Barrier).
 
@@ -462,8 +493,29 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
 class HostScheduleModel:
     """Mixin for models that read ``AttentionMetadata.host_schedule``.
 
-    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on
-    ``SequenceLayoutKind.ALL`` steps (and all-zero snapshots on idle
-    ``dp_lockstep`` ALL-layout dummy runs) only when the loaded model
-    subclasses ``HostScheduleModel``.
+    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on non-PCP
+    steps (and all-zero snapshots on idle ``dp_lockstep`` non-PCP dummy
+    runs) only when the loaded model subclasses ``HostScheduleModel``.
     """
+
+
+class TokenLookbackModel:
+    """Mixin requesting per-step host token lookback windows.
+
+    Set ``token_lookback_depth`` to the number of preceding token IDs per
+    request that ``TPUModelRunner`` stages and passes to ``model.forward`` as
+    ``lookback_token_ids`` (``int32[max_num_reqs, token_lookback_depth]``).
+    ``0`` disables lookback staging and omits the kwarg.
+
+    For each active request row at ``num_computed_tokens`` position ``start``,
+    column ``k`` (``0 <= k < token_lookback_depth``) holds the token ID at
+    position ``start - (k + 1)`` (reverse offset order). Positions outside
+    ``[0, max(num_prompt_tokens, replay_start))`` — including generated tokens
+    during normal decode — are filled with ``-1`` (``LOOKBACK_PAD_TOKEN_ID``);
+    unlike upstream vLLM v0.34.0's stateless path, models using this mixin are
+    expected to resolve generated history from device-side cache and only use
+    host lookback for prompt tokens and pre-``replay_start`` tokens skipped
+    during bounded replay.
+    """
+
+    token_lookback_depth: int = 0

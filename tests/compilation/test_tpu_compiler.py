@@ -486,6 +486,7 @@ class TestTpuCompilerCache:
         assert {
             "vllm_torchtpu/gdn_pool_layout.py",
             "vllm_torchtpu/kv_cache_spec_normalizer.py",
+            "vllm_torchtpu/runner/verify_prefill_stage.py",
             "vllm_torchtpu/kernels/quantized_matmul/blockwise_kernel.py",
             "vllm_torchtpu/kernels/pool_adapters.py",
             "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
@@ -591,6 +592,8 @@ class TestTpuCompilerCache:
             "TPU_LOCAL_RANK_OFFSET",
             "TPU_SHARDED_LOAD_SYNC_EVERY",
             "RUNAI_STREAMER_MEMORY_LIMIT",
+            "OPENCV_FFMPEG_THREADS",
+            "VLLM_TPU_ONE_PASS_VIDEO_DECODE",
             "VLLM_TPU_DEBUG_PCP_LAYOUT",
             "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
             "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
@@ -600,6 +603,7 @@ class TestTpuCompilerCache:
             "TPU_VISIBLE_DEVICE_PATHS",
             "LWS_WORKER_INDEX",
             "LWS_LEADER_ADDRESS",
+            "TPU_WORKER_HOSTNAMES",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED
@@ -1414,22 +1418,27 @@ class TestTpuCompilerCache:
     ):
         import threading
 
+        import torch
+
         from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
         )
         result = {}
+        # Pre-trace on the main thread: torch.fx.symbolic_trace is not thread-safe.
+        graph_a = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+        graph_b = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
 
         def waiter():
             with wait_for_peer_artifact(30.0):
-                result["fn"], _ = compile(b)
+                result["fn"], _ = compile(b, graph_b)
 
         thread = threading.Thread(target=waiter)
         thread.start()
         thread.join(0.2)
         assert thread.is_alive()
-        compile(a)
+        compile(a, graph_a)
         thread.join(30.0)
 
         assert not thread.is_alive()
@@ -1509,9 +1518,11 @@ class TestTpuCompilerCache:
         assert compiled == [0, 1]
         assert replayed == []
 
-    def test_a_marker_for_another_graph_is_ignored(self, tmp_path, monkeypatch):
-        """A marker from a rank that traced a different graph does not cut the
-        wait short: the rank compiling this graph may still save it."""
+    def test_a_rank_tracing_another_graph_claims_the_bucket_at_once(
+        self, tmp_path, monkeypatch
+    ):
+        """A failed marker from another graph does not hold a waiter back:
+        the waiter claims the bucket for its own graph and compiles at once."""
         import time
 
         import torch
@@ -1530,9 +1541,9 @@ class TestTpuCompilerCache:
         compile(a, graph=torch.fx.symbolic_trace(lambda x: x * 3 - 1))
         assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
         start = time.monotonic()
-        with wait_for_peer_artifact(0.3):
+        with wait_for_peer_artifact(30.0):
             compile(b)
-        assert time.monotonic() - start >= 0.3
+        assert time.monotonic() - start < 10.0
         assert compiled == [0, 1]
 
     def test_a_marker_from_an_earlier_run_is_ignored(self, tmp_path, monkeypatch):
@@ -1600,6 +1611,7 @@ class TestTpuCompilerCache:
             raise AssertionError("looked for a peer artifact")
 
         monkeypatch.setattr(TpuCompilerAdaptor, "_peer_paths", no_peer_lookup)
+        monkeypatch.setattr(TpuCompilerAdaptor, "_claim", no_peer_lookup)
         monkeypatch.setattr(TpuCompilerAdaptor, "_link_artifact", no_peer_lookup)
         monkeypatch.setattr(tpu_compiler, "_graph_fingerprint", no_peer_lookup)
 
@@ -1615,17 +1627,16 @@ class TestTpuCompilerCache:
         with open(path, "rb") as f:
             assert pickle.load(f).fingerprint is None
 
-    def test_a_peer_artifact_is_replayed_across_c10d_subgroups(
+    def test_a_peer_artifact_is_replayed_for_another_handle_of_the_same_group(
         self, tmp_path, monkeypatch, group_stand_ins
     ):
-        """Ranks in distinct DP/TP subgroups trace different rank-local c10d
-        group_name strings for the same collective role, yet replay the first
-        rank's compiled artifact."""
+        """Ranks trace different rank-local c10d group_name strings for the
+        same process group, yet replay the first rank's compiled artifact."""
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
         )
         compile(a, _trace_all_reduce_graph("1"))
-        fn, handle = compile(b, _trace_all_reduce_graph("7"))
+        fn, handle = compile(b, _trace_all_reduce_graph("17"))
 
         assert compiled == [0]
         # Each compiling rank also reloads the artifact it saved.
@@ -1634,6 +1645,226 @@ class TestTpuCompilerCache:
         key, path, _ = handle
         assert a.cache_dir is not None
         assert os.path.samefile(path, os.path.join(a.cache_dir, key))
+
+    def test_another_c10d_subgroup_compiles_its_own_artifact(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """torch_tpu compiles a group's collective for the group's own
+        devices, so a TP subgroup on other ranks must not replay the artifact
+        of the first one: it fingerprints differently and compiles."""
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        compile(a, _trace_all_reduce_graph("1"))
+        fn, handle = compile(b, _trace_all_reduce_graph("7"))
+
+        assert compiled == [0, 1]
+        # Each compiling rank reloads only the artifact it saved itself.
+        assert replayed == ["entry-from-rank-0", "entry-from-rank-1"]
+        assert fn() == "entry-from-rank-1"
+        key, path, _ = handle
+        assert b.cache_dir is not None
+        assert os.path.samefile(path, os.path.join(b.cache_dir, key))
+
+    def test_a_subgroup_replays_its_own_owner_past_another_subgroups_artifact(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """Ranks 1 and 2, of TP subgroup "7", wait while rank 0, of subgroup
+        "1", compiles the bucket: they do not replay rank 0's artifact or wait
+        out the timeout, one of them claims and compiles the bucket for their
+        subgroup, and the other replays that one's artifact."""
+        import threading
+        import time
+
+        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=3
+        )
+        compile(a, _trace_all_reduce_graph("1"))
+        results = {}
+
+        # Pre-trace on the main thread: torch.fx.symbolic_trace mutates a
+        # process-global CURRENT_PATCHER and is not thread-safe.
+        waiter_graphs = [(r, _trace_all_reduce_graph("7")) for r in (b, c)]
+
+        def waiter(compiler, graph):
+            with wait_for_peer_artifact(30.0, run_id="test_run"):
+                results[compiler.rank] = compile(compiler, graph)
+
+        start = time.monotonic()
+        threads = [
+            threading.Thread(target=waiter, args=(r, g)) for r, g in waiter_graphs
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30.0)
+        assert time.monotonic() - start < 10.0
+        assert not any(thread.is_alive() for thread in threads)
+
+        assert compiled[0] == 0 and len(compiled) == 2 and compiled[1] in (1, 2)
+        owner = compiled[1]
+        tag = f"entry-from-rank-{owner}"
+        assert replayed.count("entry-from-rank-0") == 1
+        assert replayed.count(tag) == 2
+        for rank in (1, 2):
+            fn, (key, path, _) = results[rank]
+            assert fn() == tag
+            owner_dir = (b, c)[owner - 1].cache_dir
+            assert owner_dir is not None
+            assert os.path.samefile(path, os.path.join(owner_dir, key))
+
+    def test_subgroup_stops_waiting_when_other_subgroup_and_owner_fail(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """When subgroup "1" leaves a failed marker and subgroup "7"'s claimant
+        also cannot save, subgroup "7" waiters exit via `_owner_failed` instead
+        of waiting until the deadline."""
+        import threading
+        import time
+
+        from vllm_torchtpu.compilation.tpu_compiler import (
+            TpuCompilerAdaptor,
+            wait_for_peer_artifact,
+        )
+
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=3
+        )
+        both_claimed = threading.Event()
+        claim_lock = threading.Lock()
+        claim_count = 0
+        orig_claim = TpuCompilerAdaptor._claim
+
+        def spy_claim(self, key, fingerprint, run_id):
+            nonlocal claim_count
+            owner = orig_claim(self, key, fingerprint, run_id)
+            with claim_lock:
+                claim_count += 1
+                if claim_count == 2:
+                    both_claimed.set()
+            return owner
+
+        def fail_save(self, *args, **kwargs):
+            if self.rank != 0:
+                both_claimed.wait(5.0)
+            return False
+
+        monkeypatch.setattr(TpuCompilerAdaptor, "_claim", spy_claim)
+        monkeypatch.setattr(TpuCompilerAdaptor, "_save_handle", fail_save)
+
+        compile(a, _trace_all_reduce_graph("1"))
+        assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
+
+        # Pre-trace on the main thread: torch.fx.symbolic_trace is not thread-safe.
+        waiter_graphs = [(r, _trace_all_reduce_graph("7")) for r in (b, c)]
+
+        def waiter(compiler, graph):
+            with wait_for_peer_artifact(30.0, run_id="test_run"):
+                compile(compiler, graph)
+
+        start = time.monotonic()
+        threads = [
+            threading.Thread(target=waiter, args=(r, g)) for r, g in waiter_graphs
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30.0)
+        assert both_claimed.is_set()
+        assert time.monotonic() - start < 10.0
+        assert not any(thread.is_alive() for thread in threads)
+        assert sorted(compiled) == [0, 1, 2]
+        assert replayed == []
+
+    def test_prior_run_static_claim_does_not_block_waiting_subgroup(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """A claim under an earlier run_id naming a missing rank does not block
+        a new run: one waiter of subgroup "7" compiles and the other replays."""
+        import threading
+        import time
+
+        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=3
+        )
+        compile(a, _trace_all_reduce_graph("1"))
+        wrapped7, _ = tpu_compiler._ensure_tuple_output(_trace_all_reduce_graph("7"))
+        fp7 = tpu_compiler._graph_fingerprint(wrapped7)
+        assert fp7 is not None
+        old_dir = tmp_path / "hash" / "peer_claims" / "old_run" / "static" / "backbone"
+        old_dir.mkdir(parents=True)
+        old_claim = old_dir / f"artifact_bucket.{fp7}"
+        old_claim.write_text("rank_9_0")
+
+        results = {}
+
+        # Pre-trace on the main thread: torch.fx.symbolic_trace is not thread-safe.
+        waiter_graphs = [(r, _trace_all_reduce_graph("7")) for r in (b, c)]
+
+        def waiter(compiler, graph):
+            with wait_for_peer_artifact(30.0, run_id="new_run"):
+                results[compiler.rank] = compile(compiler, graph)
+
+        start = time.monotonic()
+        threads = [
+            threading.Thread(target=waiter, args=(r, g)) for r, g in waiter_graphs
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30.0)
+        assert time.monotonic() - start < 10.0
+        assert not any(thread.is_alive() for thread in threads)
+        assert compiled[0] == 0 and len(compiled) == 2 and compiled[1] in (1, 2)
+        owner = compiled[1]
+        owner_dir = (b, c)[owner - 1].cache_dir
+        assert owner_dir is not None
+        expected_path = os.path.join(owner_dir, "artifact_bucket")
+        new_claim = (
+            tmp_path
+            / "hash"
+            / "peer_claims"
+            / "new_run"
+            / "static"
+            / "backbone"
+            / f"artifact_bucket.{fp7}"
+        )
+        assert new_claim.read_text() == f"rank_{owner}_0"
+        assert old_claim.read_text() == "rank_9_0"
+        tag = f"entry-from-rank-{owner}"
+        assert replayed.count(tag) == 2
+        for rank in (1, 2):
+            fn, (_, path, _) = results[rank]
+            assert fn() == tag
+            assert os.path.samefile(path, expected_path)
+
+    def test_the_third_rank_replays_the_second_ranks_artifact(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """Ranks on groups "1", "7", "7": the third rank does not stop at the
+        first rank's artifact, which is for another subgroup, and replays the
+        second rank's."""
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=3
+        )
+        compile(a, _trace_all_reduce_graph("1"))
+        compile(b, _trace_all_reduce_graph("7"))
+        fn, (key, path, _) = compile(c, _trace_all_reduce_graph("7"))
+
+        assert compiled == [0, 1]
+        assert replayed == [
+            "entry-from-rank-0",
+            "entry-from-rank-1",
+            "entry-from-rank-1",
+        ]
+        assert fn() == "entry-from-rank-1"
+        assert b.cache_dir is not None
+        assert os.path.samefile(path, os.path.join(b.cache_dir, key))
 
     def test_replay_from_peer_tries_later_candidates_and_honors_allowed_dirs(
         self, tmp_path, monkeypatch

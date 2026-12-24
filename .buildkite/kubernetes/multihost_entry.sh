@@ -41,6 +41,17 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${HERE}/multihost_lib.sh"
 pod_setup
 
+# Diff-aware recording, off unless CI_DIFF_AWARE_RECORD=1. Every host of the
+# slice shares BUILDKITE_STEP_KEY and BUILDKITE_PARALLEL_JOB, so tag by index.
+diff_aware_upload=""
+if [ "${CI_DIFF_AWARE_RECORD:-}" = "1" ]; then
+  # shellcheck disable=SC2034  # read by record_env.sh
+  DIFF_AWARE_POD="host-${INDEX}"
+  # shellcheck source=.buildkite/scripts/diff_aware/record_env.sh
+  # shellcheck disable=SC1091
+  . .buildkite/scripts/diff_aware/record_env.sh
+fi
+
 export RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS=1
 export TPU_MULTIHOST_BACKEND=ray
 export JAX_PLATFORMS=""
@@ -140,15 +151,28 @@ run_head() {
 }
 
 if [ "$INDEX" = "0" ]; then
-  run_head "$@"
-  rc=$?
+  if [ -n "$diff_aware_upload" ]; then
+    rc=0
+    diff_aware_run run_head "$@" || rc=$?
+  else
+    run_head "$@"
+    rc=$?
+  fi
   # A failed upload decides the step only when the work itself passed; a run
   # that already failed keeps its own exit code.
   if ! publish_results && [ "$rc" -eq 0 ]; then
     rc=1
   fi
 else
-  run_worker
-  rc=$?
+  if [ -n "$diff_aware_upload" ]; then
+    rc=0
+    diff_aware_run run_worker || rc=$?
+  else
+    run_worker
+    rc=$?
+  fi
+fi
+if [ -n "$diff_aware_upload" ]; then
+  diff_aware_upload_recordings
 fi
 exit "$rc"

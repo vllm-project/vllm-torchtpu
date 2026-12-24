@@ -32,7 +32,6 @@ from vllm.model_executor.layers.attention.attention import set_default_quant_sca
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
-from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backend import AttentionBackend, MultipleOf
@@ -99,17 +98,16 @@ class QSAMetadata:
 
 def make_rope_cache(max_positions: int, *, rotary_dim: int, theta: float):
     """BF16 cos/sin rows, padded to TPU's 128-column gather alignment."""
-    # Match upstream RoPE frequencies on CPU before moving the BF16 cache.
+    # The Pallas kernels gather rows from this table, so build it directly:
+    # under `tpu_rope_in_graph` a rotary module holds no table. Same math as
+    # upstream `RotaryEmbedding._compute_cos_sin_cache`, on CPU.
     with torch.device("cpu"):
-        rotary = RotaryEmbedding(
-            head_size=rotary_dim,
-            rotary_dim=rotary_dim,
-            max_position_embeddings=max_positions,
-            base=theta,
-            is_neox_style=True,
-            dtype=torch.bfloat16,
+        inv_freq = 1.0 / (
+            theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim)
         )
-        cache = rotary.cos_sin_cache
+        t = torch.arange(max_positions, dtype=torch.float32)
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        cache = torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(torch.bfloat16)
         return torch.nn.functional.pad(cache, (0, (-rotary_dim) % 128))
 
 

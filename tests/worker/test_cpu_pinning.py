@@ -18,9 +18,11 @@ import os
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
+from tests.distributed.tpu_test_utils import run_in_isolated_process
 from vllm_torchtpu.worker import cpu_pinning
 
 
@@ -256,12 +258,9 @@ def _thread_masks() -> dict[int, set[int]]:
     return masks
 
 
-@pytest.mark.tpu_test
-def test_apply_pins_to_the_chip_node_on_tpu(monkeypatch):
-    """On a chip: the open vfio group gives one TPU node, and `apply` limits
-    every thread to that node's CPUs within the allowed set, with the per-rank
-    `CPU pin:` line."""
+def _apply_pins_to_the_chip_node_on_tpu() -> None:
     import torch
+    import torch_tpu  # noqa: F401
 
     torch.ones(8).to("tpu").cpu()  # opens the chip
     mine = cpu_pinning.my_chip_devices()
@@ -281,18 +280,11 @@ def test_apply_pins_to_the_chip_node_on_tpu(monkeypatch):
         def warning(self, msg: str, *args: object) -> None:
             raise AssertionError(msg % args)
 
-    monkeypatch.setattr(cpu_pinning, "logger", _RecordingLogger())
-    before = _thread_masks()
-    try:
+    with mock.patch.object(cpu_pinning, "logger", _RecordingLogger()):
+        before = _thread_masks()
         cpu_pinning.apply(rank=0, local_rank=0)
         after = _thread_masks()
-    finally:
-        # Give the rest of the test process its CPUs back.
-        for tid, mask in before.items():
-            try:
-                os.sched_setaffinity(tid, mask)
-            except OSError:
-                continue
+
     assert len(infos) == 1, infos
     assert infos[0].startswith(
         f"CPU pin: rank 0 local_rank 0 node {node} cpus {sorted(cpus)} ("
@@ -300,3 +292,25 @@ def test_apply_pins_to_the_chip_node_on_tpu(monkeypatch):
     for tid, mask in after.items():
         if tid in before and before[tid] & cpus:
             assert mask == before[tid] & cpus, (tid, mask)
+
+
+@pytest.mark.multichip
+@pytest.mark.spawns_tpu_workers
+def test_apply_pins_to_the_chip_node_on_tpu(monkeypatch):
+    """On a multi-NUMA 4-chip host: a single-chip worker's open vfio group
+    gives one TPU node, and `apply` limits every thread to that node's CPUs
+    within the allowed set, with the per-rank `CPU pin:` line."""
+    for key in (
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        "TORCH_TPU_TOPOLOGY",
+        "TORCH_TPU_XPROF_SESSION_ID",
+        "TPU_CHIPS_PER_HOST_BOUNDS",
+        "TPU_HOST_BOUNDS",
+        "TPU_TOPOLOGY",
+        "TPU_VISIBLE_DEVICE_PATHS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "0")
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
+
+    run_in_isolated_process(_apply_pins_to_the_chip_node_on_tpu, timeout=180)

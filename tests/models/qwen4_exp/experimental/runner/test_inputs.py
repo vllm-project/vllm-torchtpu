@@ -668,6 +668,7 @@ def test_load_model_arms_the_target_before_the_padding_state(monkeypatch):
         _resolve_bf16_moe_skip_policy=lambda: NS(enabled=False),
         _prompt_logprobs_unsupported_reason=lambda: None,
         _resolve_static_pooler=lambda: None,
+        _init_token_lookback=lambda: None,
         _initialize_pallas_kernels=lambda: None,
         _install_model_all_reduce=lambda: None,
         _arm_hier_reduce_scatter=lambda: None,

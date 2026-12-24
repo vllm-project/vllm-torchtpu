@@ -25,7 +25,9 @@ from vllm_torchtpu.additional_config_flags import (
     DENSE_SEQUENCE_PARALLEL_KEY,
     EMIT_PLACEMENT_KEY,
     MOE_REMOTE_SCATTER_KEY,
+    ROUTING_MOE_GMM_VMEM_FRACTION_KEY,
     additional_config_bool,
+    routing_moe_gmm_vmem_fraction,
 )
 
 if TYPE_CHECKING:
@@ -70,3 +72,39 @@ def test_additional_config_bool_accepts_bool(key: str, value: bool) -> None:
 def test_additional_config_bool_rejects_non_bool(key: str, value: object) -> None:
     with pytest.raises(ValueError, match=key):
         additional_config_bool(_config(**{key: value}), key)
+
+
+@pytest.mark.parametrize(
+    "vllm_config",
+    [
+        None,
+        cast("VllmConfig", SimpleNamespace(additional_config=None)),
+        _config(),
+        _config(**{ROUTING_MOE_GMM_VMEM_FRACTION_KEY: None}),
+    ],
+    ids=["no_vllm_config", "none_additional_config", "unset", "null"],
+)
+def test_routing_moe_gmm_vmem_fraction_reads_none_when_unset(
+    vllm_config: VllmConfig | None,
+) -> None:
+    assert routing_moe_gmm_vmem_fraction(vllm_config) is None
+
+
+@pytest.mark.parametrize("value, expected", [(0.6, 0.6), (1, 1.0), (1.0, 1.0)])
+def test_routing_moe_gmm_vmem_fraction_accepts_values_in_range(
+    value: object, expected: float
+) -> None:
+    config = _config(**{ROUTING_MOE_GMM_VMEM_FRACTION_KEY: value})
+    assert routing_moe_gmm_vmem_fraction(config) == expected
+
+
+@pytest.mark.parametrize(
+    "value", [0, -0.1, 1.2, float("nan"), float("inf"), "0.8", True]
+)
+def test_routing_moe_gmm_vmem_fraction_rejects_anything_else(value: object) -> None:
+    """A budget of 0 or below has no room, one above 1 overshoots the limit it is
+    a fraction of, nan and inf can't scale a byte count, and a string or a bool
+    is a typo."""
+    config = _config(**{ROUTING_MOE_GMM_VMEM_FRACTION_KEY: value})
+    with pytest.raises(ValueError, match=ROUTING_MOE_GMM_VMEM_FRACTION_KEY):
+        routing_moe_gmm_vmem_fraction(config)

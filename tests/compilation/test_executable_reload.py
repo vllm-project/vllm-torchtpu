@@ -33,6 +33,7 @@ import pytest
 import torch
 from torch_tpu._internal.compile.split_compiler import _SplitCompiledExecutable
 from torch_tpu._internal.compile.torch_tpu_compiled_executable import (
+    CompiledArtifact,
     NoOpCompiledArtifact,
     TorchTpuCompiledExecutable,
 )
@@ -85,6 +86,11 @@ class _ReloadLeafArtifact(TorchTpuCompiledExecutable):
         self._fast_runner = object()
         self.name = name
         self.scale = scale
+        self.release_calls = 0
+
+    def release(self) -> None:
+        self.release_calls += 1
+        super().release()
 
     @property
     def released(self) -> bool:
@@ -121,6 +127,34 @@ class _ReloadSplitArtifact(_SplitCompiledExecutable):
 
 class _UnknownArtifact:
     pass
+
+
+class _OpaqueCompiledArtifact(CompiledArtifact):
+    """CompiledArtifact subclass inheriting the default `[self]` property."""
+
+    def __call__(self, inputs: Any) -> Any:
+        return inputs
+
+    def __reduce__(self):
+        return (_OpaqueCompiledArtifact, ())
+
+
+class _CompositeCompiledArtifact(CompiledArtifact):
+    """Non-split CompiledArtifact subclass overriding `compiled_executables`."""
+
+    def __init__(self, children: list[Any]) -> None:
+        super().__init__()
+        self._children = children
+
+    @property
+    def compiled_executables(self) -> list[Any]:
+        return self._children
+
+    def __call__(self, inputs: Any) -> Any:
+        return inputs
+
+    def __reduce__(self):
+        return (_CompositeCompiledArtifact, (self._children,))
 
 
 class _ReloadLoadable:
@@ -609,15 +643,26 @@ class TestReloadCompiledExecutable:
                 _ReloadSplitArtifact([]),
             ]
         )
+        composite_leaf = _ReloadLeafArtifact("composite", 3)
+        composite = _CompositeCompiledArtifact(
+            [composite_leaf, NoOpCompiledArtifact(reconstruct_fx_outputs_fn=None)]
+        )
         bw = _ReloadLeafArtifact("bw", 1)
 
         release_entry_executables(_ReloadBundledEntry(_ReloadLoadable(cyclic)))
         release_entry_executables(
             _ReloadBundledEntry(_ReloadLoadable(None), _ReloadLoadable(bw))
         )
+        release_entry_executables(_ReloadBundledEntry(_ReloadLoadable(composite)))
+        # Verify the real _SplitCompiledExecutable class passes the override check.
+        real_split = _SplitCompiledExecutable(
+            torch.fx.GraphModule({}, torch.fx.Graph())
+        )
+        release_entry_executables(_ReloadBundledEntry(_ReloadLoadable(real_split)))
 
-        assert shared.released
-        assert bw.released
+        assert shared.released and shared.release_calls == 1
+        assert composite_leaf.released and composite_leaf.release_calls == 1
+        assert bw.released and bw.release_calls == 1
 
     def test_release_entry_executables_rejects_unsupported_types_unreleased(self):
         """An unsupported artifact anywhere in the entry raises `TypeError`
@@ -627,18 +672,24 @@ class TestReloadCompiledExecutable:
         )
 
         unsupported = SimpleNamespace(_executable=object(), _fast_runner=object())
+        opaque = _OpaqueCompiledArtifact()
         earlier = _ReloadLeafArtifact("earlier", 2)
         fw_leaf = _ReloadLeafArtifact("fw", 3)
         for entry in (
             _ReloadBundledEntry(
                 _ReloadLoadable(_ReloadSplitArtifact([earlier, unsupported]))
             ),
+            _ReloadBundledEntry(
+                _ReloadLoadable(_ReloadSplitArtifact([earlier, opaque]))
+            ),
+            _ReloadBundledEntry(_ReloadLoadable(opaque)),
             _ReloadBundledEntry(_ReloadLoadable(fw_leaf), _ReloadLoadable(unsupported)),
+            _ReloadBundledEntry(_ReloadLoadable(fw_leaf), _ReloadLoadable(opaque)),
         ):
             with pytest.raises(TypeError, match="Unsupported CompiledArtifact type"):
                 release_entry_executables(entry)
-        assert not earlier.released
-        assert not fw_leaf.released
+        assert not earlier.released and earlier.release_calls == 0
+        assert not fw_leaf.released and fw_leaf.release_calls == 0
 
 
 def _compile_and_reload_on_tpu(root: str, inductor_dir: str) -> None:
@@ -720,11 +771,7 @@ def _compile_and_reload_on_tpu(root: str, inductor_dir: str) -> None:
         result = released[0].compiled_fw.result
         leaves = [
             sub
-            for sub in (
-                result.compiled_executables
-                if isinstance(result, _SplitCompiledExecutable)
-                else [result]
-            )
+            for sub in result.compiled_executables
             if isinstance(sub, TorchTpuCompiledExecutable)
         ]
         assert len(leaves) >= min_leaves, (

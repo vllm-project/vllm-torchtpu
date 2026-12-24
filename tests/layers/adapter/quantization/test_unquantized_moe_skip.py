@@ -312,11 +312,15 @@ def test_init_outside_runner_scope_runs_stock(monkeypatch):
     "use_ep, skip, expected_keys",
     [
         # (topk, activation, use_ep, rhs_quant_dtype, skip_padded_tokens,
-        #  topk_weights_float32, has_row_info, return_rows)
-        (False, False, [(_TOPK, "silu", False, None, False, False, False, False)]),
-        (False, True, [(_TOPK, "silu", False, None, True, False, True, False)]),
-        (True, False, [(_TOPK, "silu", True, None, False, False, False, False)]),
-        (True, True, [(_TOPK, "silu", True, None, True, False, True, False)]),
+        #  topk_weights_float32, has_row_info, return_rows, has_global_scale)
+        (
+            False,
+            False,
+            [(_TOPK, "silu", False, None, False, False, False, False, False)],
+        ),
+        (False, True, [(_TOPK, "silu", False, None, True, False, True, False, False)]),
+        (True, False, [(_TOPK, "silu", True, None, False, False, False, False, False)]),
+        (True, True, [(_TOPK, "silu", True, None, True, False, True, False, False)]),
     ],
 )
 def test_process_weights_after_loading_prebuilds_expected_kernels(

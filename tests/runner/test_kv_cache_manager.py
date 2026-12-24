@@ -70,6 +70,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor 
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+from vllm_torchtpu.runner import mm_encoder_rows
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
@@ -336,6 +337,9 @@ def _build_mock_cpu_runner(
     runner.lora_slot_write_hbm_bytes.return_value = 0
     runner.pp_handoff_hbm_reserve_bytes.return_value = 0
     runner.megakernel_hbm_reserve_bytes.return_value = 0
+    runner._pp_is_first = True
+    runner._encoder_outside_budget_graphs.return_value = "no encoder"
+    runner.pcp_streaming_hbm_reserve_bytes.return_value = 0
     # Dummy values. post_profile_hbm_reserves reads them to size the
     # routed-experts reserve, which is 0 because capture is off.
     runner.num_tokens_paddings = []
@@ -615,6 +619,20 @@ def test_available_kv_cache_hbm_leaves_room_for_the_megakernel(monkeypatch):
     assert runner.post_profile_hbm_reserves().megakernel == utils.GBYTES
     assert runner.kv_cache_manager._available_kv_cache_hbm() == 6 * utils.GBYTES
     assert seen == [runner, runner]
+
+
+def test_available_kv_cache_hbm_leaves_room_for_encoder_rows(monkeypatch):
+    """Encoder outputs kept as row handles take their reserve off the KV
+    budget."""
+    budget = utils.HbmBudget(
+        total_limit=0, total_used=0, cap=0, available=7 * utils.GBYTES
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    runner = _build_mock_cpu_runner()
+    assert runner.kv_cache_manager._available_kv_cache_hbm() == 7 * utils.GBYTES
+    monkeypatch.setattr(mm_encoder_rows, "hbm_reserve_bytes", lambda r: utils.GBYTES)
+    assert runner.post_profile_hbm_reserves().encoder_rows == utils.GBYTES
+    assert runner.kv_cache_manager._available_kv_cache_hbm() == 6 * utils.GBYTES
 
 
 @pytest.mark.tpu_test

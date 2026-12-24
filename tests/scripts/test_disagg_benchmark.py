@@ -215,6 +215,20 @@ _WRITE_RESULT = """\
 out = next(a for a in args if a.startswith("--result-file="))
 pathlib.Path(out.split("=", 1)[1]).write_text('{"completed": 8, "failed": 0}\\n')
 """
+# Also records the sys.prefix of the python3 that the run's PATH resolves.
+_RECORD_PYTHON3 = (
+    _WRITE_RESULT
+    + """\
+import subprocess
+probe = subprocess.run(
+    ["python3", "-c", "import sys; print(sys.prefix)"],
+    capture_output=True, text=True, check=True,
+)
+prefix_file = pathlib.Path(os.environ["TEST_CALL_LOG"]).with_name("python3.prefix")
+with prefix_file.open("a") as f:
+    f.write(probe.stdout)
+"""
+)
 # Kills the router during the first cell.
 _KILL_ROUTER = """\
 import signal
@@ -250,8 +264,10 @@ def _free_port() -> int:
 
 
 def _stub_path(bin_dir: pathlib.Path) -> str:
-    """PATH for a run: the stubs first, then the real curl's directory."""
-    path_entries = [str(bin_dir)]
+    """PATH for a run: the stubs first, then the test interpreter's directory,
+    then the real curl's directory. The interpreter's own directory, unlike a
+    python3 symlink elsewhere, keeps its virtual environment's packages."""
+    path_entries = [str(bin_dir), str(pathlib.Path(sys.executable).parent)]
     if _CURL is not None:
         curl_dir = str(pathlib.Path(_CURL).parent)
         if curl_dir not in path_entries:
@@ -305,7 +321,6 @@ def _run_pod(
     fake_vllm.mkdir(parents=True)
     (fake_vllm / "__init__.py").write_text("")
 
-    (bin_dir / "python3").symlink_to(sys.executable)
     write_stub(bin_dir, "vllm-router", router)
     write_stub(bin_dir, "vllm", vllm)
     write_stub(bin_dir, "lm_eval", _LM_EVAL)
@@ -732,6 +747,17 @@ def test_the_cells_and_the_accuracy_rows_share_the_bigquery_gate(
     )
     [flow_args] = _cmd_args(calls, "run_eval_flow")
     assert ("--skip-db-upload" not in flow_args) == uploads, flow_args
+
+
+def test_python3_on_the_run_path_keeps_the_test_interpreters_environment(tmp_path):
+    # The real flow's eval_json_schema.py imports yaml, so its python3 has to
+    # see the packages of the environment the tests run in, venv included.
+    proc, _, calls = _run_pod(tmp_path, _ROUTER_IDLE, _RECORD_PYTHON3, stub_curl=True)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _cmd_args(calls, "vllm")
+    prefixes = (tmp_path / "python3.prefix").read_text().splitlines()
+    assert set(prefixes) == {sys.prefix}
 
 
 def test_the_1p1d_config_matches_the_engines_it_evaluates(tmp_path):

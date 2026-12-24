@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -37,9 +37,6 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     pcp_local_token_counts,
 )
-from vllm_torchtpu.layers.core.sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.platforms.pcp_validation import (
@@ -54,6 +51,8 @@ from vllm_torchtpu.runner.pcp.sharding_plan import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
     from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 
 logger = init_logger(__name__)
@@ -303,7 +302,7 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
     plan_name = PcpShardingPlanName.INTERLEAVED
     requires_backend_preinit = True
     local_compile_token_multiple = PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE
-    sequence_layout_descriptor = PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
+    uses_pcp_streaming = True
 
     def __init__(
         self,
@@ -385,7 +384,11 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
             ):
                 crosses_boundary = True
 
-        if not q_lens_list or not any(n > 0 for n in q_lens_list):
+        if any(n < 0 for n in q_lens_list):
+            raise ValueError(
+                f"num_scheduled_tokens_per_req must be non-negative, got {q_lens_list}."
+            )
+        if not q_lens_list or all(n == 0 for n in q_lens_list):
             return None
         if crosses_boundary:
             raise NotImplementedError(
@@ -420,7 +423,9 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
         num_scheduled_tokens_per_req: Any,
     ) -> int:
         del scheduler_output
-        scheduled = np.asarray(num_scheduled_tokens_per_req, dtype=np.int32)
+        scheduled = np.asarray(num_scheduled_tokens_per_req, dtype=np.int64)
+        if scheduled.ndim != 1:
+            raise ValueError("num_scheduled_tokens_per_req must be a 1D array.")
         chunk = self._evaluate_chunk(
             runner=runner,
             start_index=start_index,
@@ -559,3 +564,113 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
 
     def finalize_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return all_gather_equal_tokens(hidden_states, dim=0)
+
+
+def pcp_streaming_hbm_reserve_bytes(
+    vllm_config: VllmConfig, local_num_tokens: int, max_num_seqs: int
+) -> int:
+    """Peak single-layer HBM for skipped interleaved PCP kernels.
+
+    ``profile_run`` runs on an empty KV cache and skips streamed PCP attention
+    and GDN kernels; layers execute sequentially, so take the per-layer max.
+    """
+    pcp_size = int(vllm_config.parallel_config.prefill_context_parallel_size)
+    model_config = vllm_config.model_config
+    if pcp_size <= 1 or local_num_tokens <= 0 or model_config is None:
+        return 0
+
+    # Deferred: only used during post-profile sizing; avoids import cycles with
+    # layers/adapter and keeps module import light.
+    from vllm.config import get_layers_from_vllm_config
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+    from vllm.utils.math_utils import cdiv
+
+    from vllm_torchtpu.gdn_pool_layout import (
+        prefill_checkpoint_enabled,
+        unified_kv_layout_enabled_for_architecture,
+    )
+    from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import TPU_TILE_ROWS
+    from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.kernel import (
+        ONLINE_STATE_PADDED_LANES,
+    )
+    from vllm_torchtpu.kernels.gdn.head_geometry import (
+        GdnHeadGeometry,
+        derive_gdn_head_geometry,
+    )
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasAttentionBackendImpl,
+        get_dtype_packing,
+    )
+
+    dtype = model_config.dtype
+    act_dtype = dtype if isinstance(dtype, torch.dtype) else torch.bfloat16
+    act_bytes = act_dtype.itemsize
+    q_packing = get_dtype_packing(act_dtype)
+    fp32 = torch.float32.itemsize
+    peak_bytes = 0
+
+    attn_layers = get_layers_from_vllm_config(
+        vllm_config,
+        AttentionLayerBase,  # type: ignore[type-abstract]
+    )
+    for layer in attn_layers.values():
+        impl = getattr(layer, "impl", None)
+        if not isinstance(impl, PallasAttentionBackendImpl):
+            continue
+        kv_dtype = (
+            impl.kv_cache_quantized_dtype
+            if impl.kv_cache_quantized_dtype is not None
+            else act_dtype
+        )
+        q_heads, kv_heads, head_dim = (
+            int(impl.num_heads),
+            int(impl.num_kv_heads),
+            int(impl.head_size),
+        )
+        q_per_kv = q_heads // kv_heads
+        q_heads_padded = kv_heads * cdiv(q_per_kv, q_packing) * q_packing
+        kv_packing = get_dtype_packing(kv_dtype)
+        kv_heads_x2_padded = cdiv(2 * kv_heads, kv_packing) * kv_packing
+        # m/l online state (2 * padded_lanes) + fp32 accumulator + captured KV.
+        layer_bytes = local_num_tokens * (
+            q_heads_padded * (2 * ONLINE_STATE_PADDED_LANES + head_dim) * fp32
+            + pcp_size * kv_heads_x2_padded * head_dim * kv_dtype.itemsize
+        )
+        peak_bytes = max(peak_bytes, layer_bytes)
+
+    # Query the shared base so both VllmGatedDeltaNetAttention and
+    # Qwen4ExpGatedDeltaNetAttention are accounted for.
+    gdn_layers = get_layers_from_vllm_config(vllm_config, QwenGatedDeltaNetAttention)
+    unified = bool(gdn_layers) and unified_kv_layout_enabled_for_architecture(
+        model_config.architecture
+    )
+    ckpt_copies = 2 if unified and prefill_checkpoint_enabled(vllm_config) else 1
+    for layer in gdn_layers.values():
+        tp_geom = cast(GdnHeadGeometry, layer.tp_head_geometry)
+        pcp_geom = derive_gdn_head_geometry(
+            tp_geom.local_num_kq_heads, tp_geom.local_num_v_heads, pcp_size
+        )
+        d_k, d_v = int(layer.head_k_dim), int(layer.head_v_dim)
+        tp_v_dim = tp_geom.local_num_v_heads * d_v
+        pcp_conv_dim = pcp_geom.local_conv_dim(d_k, d_v)
+        # projected_qkv + packed_out + gdn_out (+ fused pooled Z tile output).
+        layer_width = pcp_size * pcp_conv_dim + 2 * tp_v_dim
+        if unified:
+            layer_width += pcp_size * TPU_TILE_ROWS * 128
+        layer_bytes = local_num_tokens * layer_width * act_bytes
+        if unified and max_num_seqs > 0:
+            rec_dtype = layer.get_state_dtype()[1]
+            rec_bytes = (
+                rec_dtype.itemsize if isinstance(rec_dtype, torch.dtype) else fp32
+            )
+            conv_bytes = max(0, int(layer.conv_kernel_size) - 1) * pcp_conv_dim * fp32
+            state_per_seq = (
+                pcp_geom.local_num_v_heads * d_k * d_v * rec_bytes + conv_bytes
+            )
+            layer_bytes += ckpt_copies * max_num_seqs * state_per_seq
+        peak_bytes = max(peak_bytes, layer_bytes)
+
+    return peak_bytes

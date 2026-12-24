@@ -28,6 +28,7 @@ from torch import nn
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 
 from vllm_torchtpu.layers.adapter import kda_attention
+from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op as kda_ops
 from vllm_torchtpu.layers.adapter.kda_attention import KdaAttention
 
 pytestmark = pytest.mark.usefixtures("cpu_model_tests")
@@ -137,8 +138,8 @@ def build_kda(monkeypatch: pytest.MonkeyPatch):
         pooled_op_kwargs.update(kwargs)
         return _POOLED_OP
 
-    monkeypatch.setattr(kda_attention, "build_kimi_dispatched_kda_op", build_dispatched)
-    monkeypatch.setattr(kda_attention, "build_kimi_pooled_kda_op", build_pooled)
+    monkeypatch.setattr(kda_ops, "build_kimi_dispatched_kda_op", build_dispatched)
+    monkeypatch.setattr(kda_ops, "build_kimi_pooled_kda_op", build_pooled)
 
     def build(**layer_kwargs):
         context = {}
@@ -249,6 +250,12 @@ def _bare_layer(head_k_dim: int, head_v_dim: int) -> KdaAttention:
     layer.head_k_dim, layer.head_v_dim, layer.gate_rank = head_k_dim, head_v_dim, 2
     layer.local_key_size = HEADS * head_k_dim
     layer.local_value_size = HEADS * head_v_dim
+    layer.dispatched_kda_op = lambda *args: pytest.fail("unexpected KDA call")
+    layer.pooled_kda_op = lambda *args: pytest.fail("unexpected pooled KDA call")
+    layer.conv_weight_fused = torch.empty(0)
+    layer.A_log = nn.Parameter(torch.zeros(HEADS))
+    layer.dt_bias = nn.Parameter(torch.zeros(layer.local_key_size))
+    layer.o_norm = SimpleNamespace(weight=torch.ones(head_v_dim))
     return layer
 
 
@@ -344,9 +351,6 @@ def test_forward_splits_projections_by_key_and_value_head_size(
     layer.g_b_proj = _ArangeProjection(value, offset=200.0)
     layer.o_proj = _IdentityProjection()
     layer.conv_weight_fused = torch.zeros(CONV, 2 * key + value)
-    layer.A_log = nn.Parameter(torch.zeros(HEADS))
-    layer.dt_bias = nn.Parameter(torch.zeros(key))
-    layer.o_norm = SimpleNamespace(weight=torch.ones(HEAD_V))
     layer.kv_cache = (torch.zeros(1, CONV - 1, 1, 2 * key + value), torch.zeros(1))
     layer._metadata = lambda: SimpleNamespace(
         query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
