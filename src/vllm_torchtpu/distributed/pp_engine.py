@@ -33,6 +33,7 @@ process widens its own reply ring (``widen_message_rings``); the ring size
 is the widest any pipeline in the process asked for.
 """
 
+from collections import deque
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -169,6 +170,60 @@ def _raise_steps_in_flight() -> None:
     VllmConfig._tpu_pp_steps_patch = True
 
 
+def _is_glm_loop_pp(vllm_config: Any) -> bool:
+    from vllm_torchtpu.models.vllm.glm_loop.config import GLM_LOOP_MODEL_TYPES
+
+    if vllm_config is None:
+        return False
+    stages = int(vllm_config.parallel_config.pipeline_parallel_size)
+    if stages <= 1:
+        return False
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_text = getattr(model_config, "hf_text_config", None)
+    return getattr(hf_text, "model_type", None) in GLM_LOOP_MODEL_TYPES
+
+
+def _install_loop_pp_nonblock_dummy_batch(executor_cls: Any, vllm_config: Any) -> None:
+    """Make ``execute_dummy_batch`` non-blocking on Looping PP4.
+
+    Under interleaved Looping PP4 (PP0->PP1->PP2->PP1->PP2->PP3), PP1/PP2
+    defer Cycle 1 of step ``s`` until step ``s+1`` (or a drain step), so PP3
+    cannot finish step ``s`` until step ``s+1`` is dispatched to PP1/PP2.
+    An idle DP rank calling blocking ``execute_dummy_batch()`` on step ``s``
+    would block waiting for its own PP3 (which waits in EP/DP collectives for
+    the busy DP rank's PP3), preventing the idle DP rank from dispatching
+    step ``s+1`` and deadlocking the pipeline.
+
+    Using ``collective_rpc("execute_dummy_batch", non_block=True)`` with a
+    bounded FIFO queue of ``max_concurrent_batches`` matches ``batch_queue``'s
+    in-flight depth and lets idle DP ranks advance in lockstep with busy ranks.
+    """
+    if not _is_glm_loop_pp(vllm_config):
+        return
+    if getattr(executor_cls, "_tpu_loop_pp_nonblock_dummy_patch", False):
+        return
+    orig = executor_cls.execute_dummy_batch
+
+    def execute_dummy_batch(self: Any) -> None:
+        if not _is_glm_loop_pp(getattr(self, "vllm_config", None)):
+            orig(self)
+            return
+        pending: deque[Any] | None = getattr(self, "_loop_pp_dummy_futs", None)
+        if pending is None:
+            pending = deque()
+            self._loop_pp_dummy_futs = pending
+        while pending and pending[0].done():
+            pending.popleft().result()
+        max_in_flight = max(2, int(self.vllm_config.max_concurrent_batches))
+        while len(pending) >= max_in_flight:
+            pending.popleft().result()
+        fut = self.collective_rpc("execute_dummy_batch", non_block=True)
+        pending.append(fut)
+
+    executor_cls.execute_dummy_batch = execute_dummy_batch
+    executor_cls._tpu_loop_pp_nonblock_dummy_patch = True
+
+
 def _install_loop_pp_batch_queue_drain(vllm_config: Any) -> None:
     """Drain deferred looping-PP Cycle-1 state if all requests vanish mid-flight.
 
@@ -178,14 +233,11 @@ def _install_loop_pp_batch_queue_drain(vllm_config: Any) -> None:
     drains any deferred Cycle-1 pass on loop stages (PP1/PP2). If the very last
     in-flight request is aborted while still sitting in ``batch_queue``,
     ``scheduler.has_requests()`` becomes False and ``step_with_batch_queue``
-    jumps straight to ``batch_queue.pop()``. Issuing ``execute_dummy_batch()``
-    right before waiting guarantees the last deferred pass drains cleanly.
+    jumps straight to ``batch_queue.pop()``. Issuing a single drain
+    ``execute_dummy_batch()`` before waiting guarantees the last deferred pass
+    drains cleanly without issuing a duplicate DP dummy batch.
     """
-    from vllm_torchtpu.models.vllm.glm_loop.config import GLM_LOOP_MODEL_TYPES
-
-    model_config = getattr(vllm_config, "model_config", None)
-    hf_text = getattr(model_config, "hf_text_config", None)
-    if getattr(hf_text, "model_type", None) not in GLM_LOOP_MODEL_TYPES:
+    if not _is_glm_loop_pp(vllm_config):
         return
 
     from vllm.v1.engine.core import EngineCore
@@ -200,9 +252,18 @@ def _install_loop_pp_batch_queue_drain(vllm_config: Any) -> None:
             batch_queue is not None
             and len(batch_queue) == 1
             and not self.scheduler.has_requests()
-            and self.vllm_config.parallel_config.pipeline_parallel_size > 1
+            and _is_glm_loop_pp(self.vllm_config)
         ):
-            self.model_executor.execute_dummy_batch()
+            oldest_fut = batch_queue[-1][0]
+            if not getattr(oldest_fut, "_loop_pp_drained", False):
+                oldest_fut._loop_pp_drained = True
+                self.model_executor.execute_dummy_batch()
+                if int(self.vllm_config.parallel_config.data_parallel_size) > 1:
+                    # On DP > 1, returning model_executed=True tells
+                    # DPEngineCoreProc we already paired this wave's DP
+                    # collective via execute_dummy_batch(); the next loop tick
+                    # pops the now-drained future.
+                    return None, True
         return orig_step(self)
 
     EngineCore.step_with_batch_queue = step_with_batch_queue
@@ -228,6 +289,7 @@ def patch_executor_for_pp_buffered(vllm_config: Any) -> None:
     _install_loop_pp_batch_queue_drain(vllm_config)
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
+    _install_loop_pp_nonblock_dummy_batch(MultiprocExecutor, vllm_config)
     if getattr(MultiprocExecutor, "_tpu_pp_buffered_patch", False):
         return
     _install_take_draft_token_ids(MultiprocExecutor)

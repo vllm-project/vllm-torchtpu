@@ -401,3 +401,76 @@ def test_snapshot_metadata_and_pre_drain_and_kv_budget_scale() -> None:
         cycle0_topk=(),
     )
     assert state_pp0.kv_budget_scale(pp1_specs) == 1.0
+
+
+def test_loop_pp_nonblock_dummy_batch_queues_without_blocking():
+    """Looping PP4 execute_dummy_batch dispatches non-blocking RPCs up to
+    max_concurrent_batches and reaps oldest futures in FIFO order."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.distributed.pp_engine import (
+        _install_loop_pp_nonblock_dummy_batch,
+    )
+
+    class _FakeFuture:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self._done = False
+            self.awaited = False
+
+        def done(self) -> bool:
+            return self._done
+
+        def result(self) -> None:
+            self.awaited = True
+            self._done = True
+
+    class _FakeExecutor:
+        def __init__(self, vllm_config) -> None:
+            self.vllm_config = vllm_config
+            self.rpc_calls: list[tuple[str, bool]] = []
+            self.futures: list[_FakeFuture] = []
+            self.sync_calls = 0
+
+        def execute_dummy_batch(self) -> None:
+            self.sync_calls += 1
+
+        def collective_rpc(self, method: str, *, non_block: bool = False):
+            self.rpc_calls.append((method, non_block))
+            fut = _FakeFuture(len(self.futures))
+            self.futures.append(fut)
+            return fut
+
+    loop_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=4),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="glm_loop_text")
+        ),
+        max_concurrent_batches=3,
+    )
+    _install_loop_pp_nonblock_dummy_batch(_FakeExecutor, loop_cfg)
+
+    ex = _FakeExecutor(loop_cfg)
+    ex.execute_dummy_batch()
+    ex.execute_dummy_batch()
+    ex.execute_dummy_batch()
+    assert ex.rpc_calls == [("execute_dummy_batch", True)] * 3
+    assert not any(f.awaited for f in ex.futures)
+
+    # 4th call hits max_concurrent_batches=3 -> awaits oldest future (idx 0).
+    ex.execute_dummy_batch()
+    assert ex.futures[0].awaited
+    assert not ex.futures[1].awaited
+
+    # Non-looping PP1 falls back to original synchronous method.
+    non_loop_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="glm_loop_text")
+        ),
+        max_concurrent_batches=1,
+    )
+    ex_pp1 = _FakeExecutor(non_loop_cfg)
+    ex_pp1.execute_dummy_batch()
+    assert ex_pp1.sync_calls == 1
+    assert ex_pp1.rpc_calls == []
