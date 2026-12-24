@@ -2524,6 +2524,10 @@ class DcpSend(NamedTuple):
     # `pairs`: merge a non-own step's blocks at the next step's end
     # (`_dcp_pair_step`; `msa_dcp_send_merge.pair_defer_applies`).
     defer: bool = False
+    # `defer`: the first step (the diagonal chip's head, `order_table`) still
+    # merges and sends at its own end, so its two-hop sends leave a step
+    # earlier (`msa_dcp_send_merge.pair_send_first_applies`).
+    send_first: bool = False
 
 
 # The barrier semaphore of `dcp_send` calls (the DCP merges' and the TP
@@ -3325,7 +3329,8 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
 
         if keep:
             # Steps whose merge waits a step: every step before the last two
-            # (the last is the own head's, the one before it merges at once).
+            # (the last is the own head's, the one before it merges at once),
+            # but the first with `DcpSend.send_first`.
             # Relies on one KV head a step and the own head last
             # (`_attention_call`'s assert, `msa_dcp_send_merge.order_table`).
             assert num_steps is not None, "defer: num_steps"
@@ -3353,10 +3358,15 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
                     keep_l[parity, i] = lse_ref[mine]
 
                 at = step - 1 + k
+                # `send_first`: step 0 merges at its own end, not at step 1's.
+                first = 1 + spec.send_first
+                now = step >= num_steps - 2
+                if spec.send_first:
+                    now = now | (step == 0)
                 go = jnp.where(
                     k == 0,
-                    (step >= 1) & (step - 1 < num_steps - 2),
-                    jnp.logical_not(own) & (step >= num_steps - 2),
+                    (step >= first) & (step - 1 < num_steps - 2),
+                    jnp.logical_not(own) & now,
                 )
 
                 @pl.when(go)

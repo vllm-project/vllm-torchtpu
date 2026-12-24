@@ -56,6 +56,7 @@ ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE"
 PAIRS_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS"
 TIGHT_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM"
 DEFER_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER"
+SEND_FIRST_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST"
 DCP = 8
 _LANES = 128
 
@@ -117,6 +118,19 @@ def pair_defer_applies(num_tokens: int) -> bool:
     from vllm_torchtpu import envs
 
     spans = _intervals(DEFER_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def pair_send_first_applies(num_tokens: int) -> bool:
+    """Whether a deferring pairs step still merges and sends its first
+    step's blocks at that step's end (`msa_attention_lse.DcpSend.send_first`;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST token intervals, read at
+    trace time)."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(
+        SEND_FIRST_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST
+    )
     return any(lo <= num_tokens <= hi for lo, hi in spans)
 
 
@@ -183,11 +197,11 @@ def tight_vmem_applies(num_tokens: int) -> bool:
 
 def spec(
     axis: str, dcp: int, pairs: bool = False, tight_vmem: bool = True,
-    defer: bool = False,
+    defer: bool = False, send_first: bool = False,
 ) -> msa_attention_lse.DcpSend:
     return msa_attention_lse.DcpSend(
         dcp=dcp, axis=axis, pairs=pairs, tight_vmem=tight_vmem,
-        defer=pairs and defer,
+        defer=pairs and defer, send_first=pairs and defer and send_first,
     )
 
 

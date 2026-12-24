@@ -473,6 +473,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM: str = "1-512"
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST: str = ""
     TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "64-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
@@ -3547,6 +3548,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # another chip's (same bits). "" = off.
     "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER": env_str(
         "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER", ""
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_DCP_SEND_MERGE) whose deferring pairs
+    # sends (TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER) still merge and send
+    # the first step's blocks (the diagonal chip's, the longest route) at that
+    # step's end (same bits). "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST", ""
     ),
     # MiniMax M3 DCP over several KV heads: decode steps (4-bit caches, fp8
     # decode QK, TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS) whose token count

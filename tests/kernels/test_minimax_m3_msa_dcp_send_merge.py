@@ -111,9 +111,9 @@ def _table():
     return msa_dcp_merge_rh.layout_table(jax.devices()[:N])
 
 
-def _run(args, send, defer=False):
+def _run(args, send, defer=False, send_first=False):
     """``send``: None (attention, then the one-hop merge), "raw" or "pairs"
-    (`defer`: `DcpSend.defer`)."""
+    (`defer` / `send_first`: `DcpSend.defer` / `DcpSend.send_first`)."""
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     rh_table = _table()
     # The served configuration: pairs only where the table pairs a chip's cores.
@@ -130,7 +130,9 @@ def _run(args, send, defer=False):
             )
             return y[None]
         order = msa_dcp_send_merge.head_order(rank[0], rh_table, G * HG, G, N)
-        spec = msa_dcp_send_merge.spec("x", N, pairs=send == "pairs", defer=defer)
+        spec = msa_dcp_send_merge.spec(
+            "x", N, pairs=send == "pairs", defer=defer, send_first=send_first
+        )
         sel_rot = jnp.take(ins[0], order, axis=1)
         out, lse, *sent = _attend(
             q, sel_rot, *ins[1:], dcp_send=spec, send_ids=(order, rank[0])
@@ -196,6 +198,19 @@ def test_send_merge_pairs_defer_same_bits(served, reqs):
     jax.clear_caches()
     ref = _run(args, send="pairs")
     got = _run(args, send="pairs", defer=True)
+    assert np.isfinite(got).all()
+    np.testing.assert_array_equal(ref, got)
+
+
+@needs_8_tpu
+@pytest.mark.parametrize("reqs", [24, 64])
+def test_send_merge_pairs_send_first_same_bits(served, reqs):
+    """Deferring pairs whose first step still merges at its own end
+    (`DcpSend.send_first`): the bits of the pairs merged at each step's end."""
+    args = _inputs(reqs, seed=reqs + 3)
+    jax.clear_caches()
+    ref = _run(args, send="pairs")
+    got = _run(args, send="pairs", defer=True, send_first=True)
     assert np.isfinite(got).all()
     np.testing.assert_array_equal(ref, got)
 
