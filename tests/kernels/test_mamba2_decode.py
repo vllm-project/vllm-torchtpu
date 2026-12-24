@@ -90,7 +90,7 @@ def _inputs(num_rows, n, n_groups, num_slots=NUM_SLOTS):
     return proj, conv, ssm, w, b, heads, reads, slots
 
 
-def _step(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups):
+def _step(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups, state_resident):
     hp = N_HEADS * HEAD_DIM
     conv_dim = conv.shape[-1]
     y, new_conv, new_ssm = mamba2_decode_step(
@@ -104,11 +104,13 @@ def _step(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups):
         x_offset=hp,
         dt_offset=hp + conv_dim,
         n_groups=n_groups,
+        state_resident=state_resident,
         interpret=True,
     )
     return np.asarray(y), np.swapaxes(np.asarray(new_conv), 0, 1), np.asarray(new_ssm)
 
 
+@pytest.mark.parametrize("state_resident", [False, True])
 @pytest.mark.parametrize(
     ("num_rows", "n", "n_groups"),
     [
@@ -122,13 +124,23 @@ def _step(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups):
         (8, 8, 2),
     ],
 )
-def test_decode_step_matches_reference(num_rows, n, n_groups):
+def test_decode_step_matches_reference(num_rows, n, n_groups, state_resident):
     num_slots = max(NUM_SLOTS, num_rows + 1)
     proj, conv, ssm, w, b, heads, reads, slots = _inputs(
         num_rows, n, n_groups, num_slots
     )
     y, new_conv, new_ssm = _step(
-        proj, conv, ssm, w, b, heads, n, reads, slots, n_groups=n_groups
+        proj,
+        conv,
+        ssm,
+        w,
+        b,
+        heads,
+        n,
+        reads,
+        slots,
+        n_groups=n_groups,
+        state_resident=state_resident,
     )
     proj = jnp.asarray(proj, jnp.bfloat16)
     ref_y, ref_conv, ref_ssm = _reference(
@@ -139,14 +151,27 @@ def test_decode_step_matches_reference(num_rows, n, n_groups):
     np.testing.assert_allclose(new_ssm, ref_ssm, rtol=1e-5, atol=1e-5)
 
 
-def test_diverged_row_stays_in_its_slot():
+@pytest.mark.parametrize("state_resident", [False, True])
+def test_diverged_row_stays_in_its_slot(state_resident):
     """A live row whose dt * x overflows corrupts its own state only."""
     num_rows = n = 16
     proj, conv, ssm, w, b, heads, reads, slots = _inputs(num_rows, n, 1)
     hp = N_HEADS * HEAD_DIM
     proj[0, hp : 2 * hp] = 4.0  # x of row 0
     proj[0, -N_HEADS:] = 3e38  # its raw dt: dt * x overflows float32
-    y, _, new_ssm = _step(proj, conv, ssm, w, b, heads, n, reads, slots, n_groups=1)
+    y, _, new_ssm = _step(
+        proj,
+        conv,
+        ssm,
+        w,
+        b,
+        heads,
+        n,
+        reads,
+        slots,
+        n_groups=1,
+        state_resident=state_resident,
+    )
     proj = jnp.asarray(proj, jnp.bfloat16)
     with np.errstate(over="ignore"):
         ref_y, _, ref_ssm = _reference(

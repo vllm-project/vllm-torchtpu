@@ -15,6 +15,7 @@
 
 from vllm_torchtpu.kernels.ssd_scan.mamba2_decode import (
     mamba2_decode_fits_vmem,
+    mamba2_decode_state_fits_resident,
     mamba2_decode_step,
     mamba2_decode_vmem_bytes,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "chunk_scan_pallas",
     "chunk_state_pallas",
     "mamba2_decode_fits_vmem",
+    "mamba2_decode_state_fits_resident",
     "mamba2_decode_step",
     "mamba2_decode_vmem_bytes",
     "ragged_ssd_fits_vmem",

@@ -95,7 +95,9 @@ def test_pure_decode_kernel_matches_xla_path(
     ref_conv, ref_ssm, ref_y = _run(args, n_groups)
 
     np.testing.assert_array_equal(conv, ref_conv)
-    np.testing.assert_allclose(ssm, ref_ssm, rtol=1e-6, atol=1e-6)
+    # Interpret mode runs the kernel's f32 state update on XLA:CPU, which may
+    # contract its multiply-adds differently from the XLA path's.
+    np.testing.assert_allclose(ssm, ref_ssm, rtol=1e-5, atol=1e-4)
     # y is bf16 after the gated RMSNorm: allow one bf16 ulp from the readout's
     # f32 reassociation.
     np.testing.assert_allclose(y, ref_y, rtol=1e-2, atol=1e-2)

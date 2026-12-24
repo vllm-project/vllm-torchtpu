@@ -23,6 +23,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.ssd_scan import (
     mamba2_decode_fits_vmem,
+    mamba2_decode_state_fits_resident,
     mamba2_decode_step,
     mamba2_decode_vmem_bytes,
     ragged_ssd_fits_vmem,
@@ -75,6 +76,31 @@ def _use_decode_kernel(
             projected_states.dtype,
             _tap_major(conv_state).shape,
             recurrent_state.shape,
+        ),
+        pltpu.get_tpu_info().vmem_capacity_bytes,
+    )
+
+
+def _decode_state_resident(
+    *,
+    projected_states: jax.Array,
+    num_rows: int,
+    conv_state: jax.Array,
+    recurrent_state: jax.Array,
+    interpret: bool,
+) -> bool:
+    """Whether ``mamba2_decode_step`` takes both caches whole in VMEM and
+    updates each row in place, rather than copying rows through a VMEM ring."""
+    if interpret:  # CPU tests: no TPU VMEM to fit
+        return True
+    return mamba2_decode_state_fits_resident(
+        mamba2_decode_vmem_bytes(
+            num_rows,
+            projected_states.shape[1],
+            projected_states.dtype,
+            _tap_major(conv_state).shape,
+            recurrent_state.shape,
+            state_resident=True,
         ),
         pltpu.get_tpu_info().vmem_capacity_bytes,
     )
@@ -403,6 +429,13 @@ def run_jax_mamba_mixer_local(
             dt_offset=tped_intermediate_size + tped_conv_size,
             n_groups=n_groups,
             silu=has_silu_activation,
+            state_resident=_decode_state_resident(
+                projected_states=j_projected_states,
+                num_rows=rows,
+                conv_state=conv_state,
+                recurrent_state=recurrent_state,
+                interpret=interpret,
+            ),
             interpret=interpret,
         )
         y = jnp.pad(
