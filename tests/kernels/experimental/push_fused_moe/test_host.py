@@ -764,8 +764,9 @@ def test_pair_rows_kernel_matches_the_xla_plan(ep, t_local, g_local, topk, block
 
 
 def test_wide_pair_tables_admit_only_their_sizes():
-    """The wide kernels take prefill-sized steps whose sorted rows, ranks and
-    source tokens fit their 16-bit word fields; others keep the XLA path."""
+    """The wide kernels take the steps past build_pair_tables' whose sorted
+    rows, ranks and source tokens fit their 16-bit word fields; others keep
+    the XLA path."""
     from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
         WIDE_PAIRS_MAX,
         wide_pair_tables_apply,
@@ -773,6 +774,6 @@ def test_wide_pair_tables_admit_only_their_sizes():
 
     assert wide_pair_tables_apply(1024, 6, 256)
     assert not wide_pair_tables_apply(16, 6, 32)  # decode: build_pair_tables
-    assert not wide_pair_tables_apply(288, 6, 64)  # not whole [8, 128] tiles
+    assert wide_pair_tables_apply(128, 6, 256)  # decode, padded to whole tiles
     assert not wide_pair_tables_apply(16384, 6, 256)  # rows overflow 16 bits
     assert WIDE_PAIRS_MAX < 1 << 15
