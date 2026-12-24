@@ -47,6 +47,7 @@ from vllm.config import (
     get_layers_from_vllm_config,
     set_current_vllm_config,
 )
+from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.distributed import get_pcp_group
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
@@ -165,6 +166,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     SAMPLING_EPS as SAMPLING_EPS,
     apply_temperature_fp32,
     random_sampler_variants,
+    reconstruct_processed_logits,
     sample_masked,
     select_topk_candidates,
     should_apply_top_k_top_p,
@@ -5964,14 +5966,17 @@ class TPUModelRunner(GPUModelRunner):
         all_greedy: bool,
         grammar_output: "GrammarOutput | None",
         sampling_generator: torch.Generator | None,
-    ) -> tuple[torch.Tensor, _ChunkSamplingParams | None]:
-        """Samples one token per row of a chunk's ``[rows, vocab]`` logits.
-
-        Returns the ``[rows, 1]`` token IDs and, for a sampled (not all-greedy)
-        chunk, the padded sampling params that drew them.
-        """
+        need_processed_logits: bool = False,
+    ) -> tuple[torch.Tensor, _ChunkSamplingParams | None, torch.Tensor | None]:
+        """Samples one token per row of ``[rows, vocab]`` logits, returning
+        ``(token_ids, params, processed_logits)`` (third entry set only when
+        ``need_processed_logits`` is True)."""
         if all_greedy:
-            return self._greedy_sample(logits), None
+            return (
+                self._greedy_sample(logits),
+                None,
+                logits if need_processed_logits else None,
+            )
         temperatures, top_k, top_p = self._build_padded_sampling_params(
             cur_start_idx, cur_end_idx, logits
         )
@@ -5981,7 +5986,19 @@ class TPUModelRunner(GPUModelRunner):
             top_p,
             self._sampler_topk_candidates(cur_start_idx, cur_end_idx, grammar_output),
         )
+        apply_topk_topp = self._sampler_applies_topk_topp()
         u = torch.rand_like(logits, dtype=torch.float32, generator=sampling_generator)
+        if need_processed_logits:
+            token_ids, processed_logits = self.sample_with_processed_logits(
+                logits,
+                temperatures,
+                u,
+                top_k,
+                top_p,
+                topk_candidates=params.topk_candidates,
+                apply_topk_topp=apply_topk_topp,
+            )
+            return token_ids, params, processed_logits
         token_ids = self.sample_from_logits_func(
             logits,
             temperatures,
@@ -5990,9 +6007,9 @@ class TPUModelRunner(GPUModelRunner):
             top_p,
             all_greedy=False,
             topk_candidates=params.topk_candidates,
-            apply_topk_topp=self._sampler_applies_topk_topp(),
+            apply_topk_topp=apply_topk_topp,
         )
-        return token_ids, params
+        return token_ids, params, None
 
     def _plain_chunk_processors(
         self,
@@ -6040,6 +6057,7 @@ class TPUModelRunner(GPUModelRunner):
         min_toks: min_tokens_mask.MinTokensState,
         rep_pen: bool = False,
         processors: Sequence[chunk_processors.PlainChunkProcessor] = (),
+        need_processed_logits: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Mask and sample a plain chunk ``[cur_start_idx, cur_end_idx)``.
 
@@ -6053,10 +6071,11 @@ class TPUModelRunner(GPUModelRunner):
         penalty, in order
         (``chunk_processors.PlainChunkProcessor``).
 
-        Returns ``(selected_token_ids, logprob_logits)``. Logprobs come from the
-        logits before the min_tokens mask and the repetition penalty, as vLLM's
-        default raw_logprobs mode precedes its logits processors (the TPU runner
-        has no logprobs_mode).
+        Returns ``(selected_token_ids, logprob_logits)``. For ``raw_*`` modes,
+        logprobs come from the post-grammar logits before ``min_tokens``,
+        ``repetition_penalty``, and ``processors``; with
+        ``need_processed_logits``, they come from the post-processor logits (as
+        they are on ``all_greedy``, or after temperature and top-k/top-p).
         """
         if distributed_mode is not None:
             assert (
@@ -6111,26 +6130,42 @@ class TPUModelRunner(GPUModelRunner):
                 cur_start_idx,
                 cur_end_idx,
             )
+        deferred_trace_procs: list[trace_replay.TraceReplayPlainChunk] = []
         if not top_tokens:
             for proc in processors:
-                logits = proc.apply(logits)
+                if need_processed_logits and isinstance(
+                    proc, trace_replay.TraceReplayPlainChunk
+                ):
+                    # Defer trace forcing until after sampling so processed_logits
+                    # reflect the real post-sampling distribution rather than
+                    # one-hot [0.0, -inf] trace-forced rows.
+                    deferred_trace_procs.append(proc)
+                else:
+                    logits = proc.apply(logits)
+        processed_logits: torch.Tensor | None = None
         with self._stage_timing.stage("sample"):
             if top_tokens:
                 selected = logits
                 for proc in processors:
                     selected = proc.override_top_tokens(selected)
             else:
-                selected, _ = self._sample_chunk_logits(
+                selected, _, processed_logits = self._sample_chunk_logits(
                     logits,
                     cur_start_idx=cur_start_idx,
                     cur_end_idx=cur_end_idx,
                     all_greedy=all_greedy,
                     grammar_output=grammar_output,
                     sampling_generator=sampling_generator,
+                    need_processed_logits=need_processed_logits,
                 )
+                for proc in deferred_trace_procs:
+                    selected = proc.override_top_tokens(selected)
             for proc in processors:
                 proc.on_sampled(selected)
-        return selected, logprob_logits
+        return (
+            selected,
+            logprob_logits if processed_logits is None else processed_logits,
+        )
 
     def _sample_spec_verify_chunk(
         self,
@@ -6262,7 +6297,7 @@ class TPUModelRunner(GPUModelRunner):
                         md.group_indices,
                         max_draft_tokens,
                     )
-                bonus_token_ids, params = self._sample_chunk_logits(
+                bonus_token_ids, params, _ = self._sample_chunk_logits(
                     bonus_logits,
                     cur_start_idx=cur_start_idx,
                     cur_end_idx=cur_end_idx,
@@ -6380,6 +6415,10 @@ class TPUModelRunner(GPUModelRunner):
             else token_id_logprobs.StepPlan()
         )
         needs_logprobs = (max_num_logprobs is not None) or (logprob_plan.width > 0)
+        need_processed_logits = (
+            needs_logprobs
+            and self.model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        )
         # step_eligible keeps grammar and logprobs steps on the full logits.
         assert not state.top_tokens or (
             grammar_output is None
@@ -6641,11 +6680,13 @@ class TPUModelRunner(GPUModelRunner):
                         scheduler_output,
                         discard_sampled_tokens_req_ids,
                     ),
+                    need_processed_logits=need_processed_logits,
                 )
-                # NOTE (NickLucche) Use the original logits (before any penalties or
-                # temperature scaling) for the top-k logprobs. We can't enforce it
-                # due to recompilations outside torch.compiled code, so just make
-                # sure `sample_from_logits` does not modify the logits in-place.
+                # NOTE (NickLucche) For raw_* modes, use the original logits
+                # (before any penalties or temperature scaling) for the top-k
+                # logprobs. We can't enforce it due to recompilations outside
+                # torch.compiled code, so just make sure `sample_from_logits`
+                # does not modify the logits in-place.
                 if needs_logprobs:
                     logprobs_chunks.append(
                         LogprobsChunk(
@@ -8454,7 +8495,10 @@ class TPUModelRunner(GPUModelRunner):
                     self.num_reqs_paddings, "trace_replay"
                 ),
                 dummy_logits_fn=self._dummy_logits,
-                precompile_top_tokens=self._greedy_head_owner is not None,
+                precompile_top_tokens=(
+                    self._greedy_head_owner is not None
+                    or self.model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES
+                ),
             )
 
     def _precompile_min_tokens_mask(self) -> None:
@@ -8541,6 +8585,8 @@ class TPUModelRunner(GPUModelRunner):
                     widths,
                     sync_fn=synchronize_tensors,
                 )
+                if self.model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES:
+                    self._precompile_processed_logits(num_reqs)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _stage_seq_lens_positions(
@@ -8728,6 +8774,41 @@ class TPUModelRunner(GPUModelRunner):
                 "  -- subtract shapes: %d, extract shapes: %d",
                 len(subtract),
                 len(extract),
+            )
+
+    def _precompile_processed_logits(self, num_reqs: int) -> None:
+        """Warm `sample_with_processed_logits` (and fp32 `gather_logprobs`)
+        for the variants `sample_tokens` runs."""
+        logits, temperatures, u, top_k, top_p = _dummy_sampler_inputs(
+            self._dummy_logits(num_reqs), self.device
+        )
+        processed = None
+        for topk_candidates, apply_topk_topp in random_sampler_variants(
+            self._topk_candidate_blocks()
+        ):
+            tokens, processed = self.sample_with_processed_logits(
+                logits,
+                temperatures,
+                u,
+                top_k,
+                top_p,
+                topk_candidates=topk_candidates,
+                apply_topk_topp=apply_topk_topp,
+            )
+            synchronize_tensors((tokens, processed))
+        if processed is not None and processed.dtype != logits.dtype:
+            dummy_tokens = torch.zeros((num_reqs, 1), dtype=torch.int64).to(
+                self.device
+            )
+            out = self.gather_logprobs(processed, dummy_tokens)
+            synchronize_tensors(out.logprobs)
+            # FP32 processed logits also feed the `logprob_token_ids` gathers.
+            token_id_logprobs.precompile_for_rows(
+                self,
+                processed,
+                dummy_tokens,
+                token_id_logprobs.static_widths(self.model_config.max_logprobs),
+                sync_fn=synchronize_tensors,
             )
 
     def _precompile_spec_logprobs(self) -> None:
@@ -11227,6 +11308,30 @@ class TPUModelRunner(GPUModelRunner):
         )
         return tokens
 
+    @helper_compile("sample_with_processed_logits")
+    def sample_with_processed_logits(
+        self,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        u: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        topk_candidates: int = 0,
+        apply_topk_topp: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sample a batch and return processed logits for processed_* logprobs modes."""
+        tokens, masked_logits = sample_masked(
+            logits,
+            self._apply_temperature(logits, temperatures),
+            temperatures,
+            u,
+            top_k,
+            top_p,
+            topk_candidates,
+            apply_topk_topp,
+        )
+        return tokens, reconstruct_processed_logits(masked_logits, apply_topk_topp)
+
     @helper_compile("spec_logprob_row_tokens")
     def spec_logprob_row_tokens(
         self,
@@ -11247,12 +11352,16 @@ class TPUModelRunner(GPUModelRunner):
         Gather the top_logprobs with corresponding tokens. Use a fixed number
         of logprobs as an alternative to having multiple pre-compiled graphs.
         Select the number of logprobs actually demanded by each request on CPU.
+
+        `logits` are raw or processed per `logprobs_mode`; the `*_logits`
+        modes return them unnormalized.
         """
         return token_id_logprobs.gather_logprobs(
             logits,
             sampled_tokens,
             max_logprobs=self.model_config.max_logprobs,
             include_topk=True,
+            normalize=_normalize_logprobs(self.model_config),
         )
 
     @helper_compile("gather_logprobs_for_token_ids")
@@ -11270,6 +11379,7 @@ class TPUModelRunner(GPUModelRunner):
             include_topk=False,
             target_token_ids=target_token_ids,
             valid_mask=valid_mask,
+            normalize=_normalize_logprobs(self.model_config),
         )
 
     @helper_compile("gather_logprobs_with_token_ids")
@@ -11290,7 +11400,13 @@ class TPUModelRunner(GPUModelRunner):
             target_token_ids=target_token_ids,
             valid_mask=valid_mask,
             use_custom=use_custom,
+            normalize=_normalize_logprobs(self.model_config),
         )
+
+
+def _normalize_logprobs(model_config: Any) -> bool:
+    """`raw_logits` / `processed_logits` modes return unnormalized logits."""
+    return model_config.logprobs_mode not in ("raw_logits", "processed_logits")
 
 
 def _dummy_sampler_inputs(

@@ -1552,6 +1552,20 @@ class TpuPlatform(Platform):
                 "TPU supports rejection_sample_method 'standard' and 'synthetic' "
                 f"(got {speculative_config.rejection_sample_method!r})."
             )
+        if speculative_config is not None and model_config is not None:
+            # Imported here: vllm.config.model pulls in vllm.config, which
+            # needs the platform this module defines.
+            from vllm.config.model import PROCESSED_LOGPROBS_MODES
+
+            # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/5115):
+            # Remove once speculative decoding supports processed_* logprobs_mode.
+            if model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES:
+                raise NotImplementedError(
+                    f"logprobs_mode={model_config.logprobs_mode!r} is not "
+                    "supported with speculative decoding on TPU; use "
+                    "logprobs_mode='raw_logprobs'/'raw_logits' or disable "
+                    "speculative decoding."
+                )
         is_attention_free = (
             model_config.is_attention_free if model_config is not None else False
         )
