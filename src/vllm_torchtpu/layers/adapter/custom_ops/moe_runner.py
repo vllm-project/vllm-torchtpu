@@ -76,6 +76,18 @@ def check_upstream_forward_signature(forward_fn: Callable | None = None) -> None
         )
 
 
+def _k_major(linear) -> bool:
+    """Whether TPU's linear method stored the weight [n_in, n_out]."""
+    from vllm_torchtpu.layers.adapter.linear_common import (
+        KEEP_VLLM_LAYOUT_ATTR,
+        WEIGHT_FLIPPED_ATTR,
+    )
+
+    return getattr(linear, WEIGHT_FLIPPED_ATTR, False) and not getattr(
+        linear, KEEP_VLLM_LAYOUT_ATTR, False
+    )
+
+
 @MoERunner.register_oot
 class VllmMoERunner(MoERunner):
     """vLLM builds every MoE layer's runner as ``MoERunner(...)`` unless a
@@ -239,10 +251,6 @@ class VllmMoERunner(MoERunner):
 
         from vllm_torchtpu.kernels import shared_expert_stream
         from vllm_torchtpu.layers.adapter import routing_moe
-        from vllm_torchtpu.layers.adapter.linear_common import (
-            KEEP_VLLM_LAYOUT_ATTR,
-            WEIGHT_FLIPPED_ATTR,
-        )
 
         layer = self.routed_experts
         if getattr(layer, routing_moe.ROUTING_MOE_ROUTED_SHARED_OP_ATTR, None) is None:
@@ -279,9 +287,7 @@ class VllmMoERunner(MoERunner):
                 "shared expert weights are not FP8 [1, 512]-blocked gate_up + bf16 down"
             )
         if not all(
-            getattr(lin, WEIGHT_FLIPPED_ATTR, False)
-            and not getattr(lin, KEEP_VLLM_LAYOUT_ATTR, False)
-            and getattr(lin, "bias", None) is None
+            _k_major(lin) and getattr(lin, "bias", None) is None
             for lin in (gate_up, down)
         ):
             return "shared expert linears are not K-major without bias"
@@ -387,11 +393,6 @@ class VllmMoERunner(MoERunner):
         bias-free bf16 linear stored K-major ([hidden, experts]) and its shared
         expert gate a bias-free bf16 linear to one output, stored either way
         ([hidden, 1] K-major, or vLLM's [1, hidden])."""
-        from vllm_torchtpu.layers.adapter.linear_common import (
-            KEEP_VLLM_LAYOUT_ATTR,
-            WEIGHT_FLIPPED_ATTR,
-        )
-
         if not self._shared_expert_armed:
             return "the shared expert is not in the routing MoE op"
         expert_gate = getattr(self._shared_experts._layer, "expert_gate", None)
@@ -400,23 +401,18 @@ class VllmMoERunner(MoERunner):
         hidden = self.moe_config.hidden_dim
         experts = self.routed_experts.global_num_experts
 
-        def k_major(linear) -> bool:
-            return getattr(linear, WEIGHT_FLIPPED_ATTR, False) and not getattr(
-                linear, KEEP_VLLM_LAYOUT_ATTR, False
-            )
-
         for linear in (self.gate, expert_gate):
             if (
                 linear.weight.dtype != torch.bfloat16
                 or getattr(linear, "bias", None) is not None
             ):
                 return "the router or the shared expert gate is not bf16 without bias"
-        if not k_major(self.gate) or tuple(self.gate.weight.shape) != (
+        if not _k_major(self.gate) or tuple(self.gate.weight.shape) != (
             hidden,
             experts,
         ):
             return f"the router is not stored K-major [{hidden}, {experts}]"
-        gate_shape = (hidden, 1) if k_major(expert_gate) else (1, hidden)
+        gate_shape = (hidden, 1) if _k_major(expert_gate) else (1, hidden)
         if tuple(expert_gate.weight.shape) != gate_shape:
             return f"the shared expert gate is not [{hidden}, 1] or [1, {hidden}]"
         return None

@@ -146,10 +146,12 @@ def test_combine_admits_whole_rank_blocks():
     ]
 
 
-def test_side_combine_interpret():
+@pytest.mark.parametrize("mode", ["side", "norm_side"])
+def test_side_combine_interpret(mode):
     """The routing MoE op's shared-expert Side beside the staged gather (32 CPU
     devices, interpret mode): every rank's output is the gathered routed rows,
-    in mesh order, + the gated expert."""
+    in mesh order, + the gated expert; with the next layer's input norm
+    ("norm_side"), the residual + that sum and its RMS norm."""
     flags = [
         f
         for f in os.environ.get("XLA_FLAGS", "").split()
@@ -161,31 +163,7 @@ def test_side_combine_interpret():
         XLA_FLAGS=" ".join([*flags, f"{_DEVICE_COUNT_FLAG}=32"]),
     )
     out = subprocess.run(
-        [sys.executable or "python3", __file__, "side"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=900,
-    )
-    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
-    assert "SIDE_OK" in out.stdout, out.stdout[-2000:]
-
-
-def test_side_next_norm_interpret():
-    """The shared-expert Side that also runs the next layer's input norm: the
-    residual + the MoE output and its RMS norm, on every rank."""
-    flags = [
-        f
-        for f in os.environ.get("XLA_FLAGS", "").split()
-        if not f.startswith(_DEVICE_COUNT_FLAG)
-    ]
-    env = dict(
-        os.environ,
-        JAX_PLATFORMS="cpu",
-        XLA_FLAGS=" ".join([*flags, f"{_DEVICE_COUNT_FLAG}=32"]),
-    )
-    out = subprocess.run(
-        [sys.executable or "python3", __file__, "norm_side"],
+        [sys.executable or "python3", __file__, mode],
         env=env,
         capture_output=True,
         text=True,

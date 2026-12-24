@@ -19,6 +19,7 @@ The kernel runs in tests/kernels/collectives/test_staged_tp32.py.
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -163,3 +164,56 @@ def test_declines(kwargs):
 def test_a_failed_selftest_raises():
     with pytest.raises(RuntimeError, match="self-test failed"):
         _arm(selftest=False)
+
+
+def _fake_tail(rows, *, router_off=1.0):
+    """A tail op computing the self-test's sums and the tail from them (as
+    every rank's partials are known), router logits scaled by router_off."""
+
+    def op(x, rank, residual, norm_weight, gate_weight, shared_gate_weight):
+        hidden = x.shape[1]
+        cols = np.arange(hidden)[None, :] // 128
+        total = (
+            np.stack(
+                [
+                    ((d + 1) * 3 + np.arange(rows)[:, None] * 5 + cols * 7) % 11 - 5
+                    for d in range(32)
+                ]
+            )
+            .sum(0)
+            .astype(np.float32)
+        )
+        normed = total / np.sqrt((total * total).mean(axis=1, keepdims=True) + 1e-6)
+        logits = normed @ gate_weight.float().numpy() * router_off
+        gate = 1 / (
+            1 + np.exp(-(normed @ shared_gate_weight.float().numpy().reshape(-1, 1)))
+        )
+        return tuple(
+            torch.from_numpy(a.astype(np.float32)).to(torch.bfloat16)
+            for a in (total, normed, logits, np.repeat(gate, 128, axis=1))
+        )
+
+    return op
+
+
+@pytest.mark.parametrize("router_off, ok", [(1.0, True), (1.1, False)])
+def test_arm_tail_checks_the_epilogue(armed, monkeypatch, router_off, ok):
+    """The arming self-test passes the tail's outputs and refuses router
+    logits 10% off."""
+    from vllm_torchtpu.distributed import hier_reduce_scatter
+
+    rows = 16
+    monkeypatch.setattr(sar, "_ARMED_TAILS", {})
+    monkeypatch.setattr(
+        sar, "_build_tail_op", lambda *a: _fake_tail(rows, router_off=router_off)
+    )
+    monkeypatch.setattr(hier_reduce_scatter, "_gather_reasons", lambda r: [r])
+    gen = torch.Generator().manual_seed(0)
+    gate_w = (torch.randn(HIDDEN, 128, generator=gen) * 0.02).to(torch.bfloat16)
+    sg_w = (torch.randn(1, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
+    if ok:
+        sar.arm_tail(1e-6, rows, gate_w, sg_w)
+        assert 1e-6 in sar._ARMED_TAILS
+    else:
+        with pytest.raises(RuntimeError, match="router logits"):
+            sar.arm_tail(1e-6, rows, gate_w, sg_w)

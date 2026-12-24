@@ -343,8 +343,9 @@ def arm_tail(
     """Build the tail op for norm epsilon `eps` and self-test it on `rows`
     replicated tokens (a bucket `tail_max_tokens` admits) with these weights
     (one layer's): integer partials and a zero residual must come out as
-    their exact sum, and every output finite. Call on every rank, outside
-    Dynamo, on an armed group; a failure raises."""
+    their exact sum, and the norm, logits and gate within rounding of a host
+    reference. Call on every rank, outside Dynamo, on an armed group; a
+    failure raises."""
     armed = _ARMED
     if armed is None:
         raise RuntimeError("staged_all_reduce_tail: the staged all-reduce is not armed")
@@ -378,13 +379,24 @@ def arm_tail(
             gate_weight,
             shared_gate_weight,
         )
-        res = outs[0].to(torch.float32).cpu().numpy()
-        if not np.array_equal(res, parts.sum(0)):
-            wrong = "a wrong sum"
-        elif not all(bool(torch.isfinite(o).all()) for o in outs):
-            wrong = "a non-finite output"
+        got = [o.to(torch.float32).cpu().numpy() for o in outs]
     finally:
         faulthandler.cancel_dump_traceback_later()
+    total = parts.sum(0)
+    normed = total / np.sqrt((total * total).mean(axis=1, keepdims=True) + eps)
+    gate_w = gate_weight.to(torch.float32).cpu().numpy()
+    sg_w = shared_gate_weight.to(torch.float32).cpu().numpy().reshape(hidden, 1)
+    want = [normed @ gate_w, 1.0 / (1.0 + np.exp(-(normed @ sg_w)))]
+
+    def far(a, b):  # beyond bf16 rounding of the inputs and outputs
+        return not np.linalg.norm(a - b) <= 1e-2 * np.linalg.norm(b) + 1e-6
+
+    if not np.array_equal(got[0], total):
+        wrong = "a wrong sum"
+    elif not all(np.isfinite(g).all() for g in got):
+        wrong = "a non-finite output"
+    elif far(got[1], normed) or far(got[2], want[0]) or far(got[3][:, :1], want[1]):
+        wrong = "a wrong norm, router logits or shared gate"
     seen = _gather_reasons(wrong and f"mesh index {index} got {wrong}")
     if any(seen):
         raise RuntimeError(f"staged_all_reduce_tail: the self-test failed: {seen}")
