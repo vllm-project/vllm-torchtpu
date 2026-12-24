@@ -1383,6 +1383,8 @@ def vmem_scratch_arrays(
     input_slots=OUT_PARITIES,
     cache_layout_rows=None,
     pad_scale_rows=False,
+    effective_inter=None,
+    w1_cols=None,
 ):
     """The kernel's VMEM scratch buffers, as (name, shape, dtype).
 
@@ -1428,9 +1430,11 @@ def vmem_scratch_arrays(
     if weight_format == WeightFormat.FP4:
         # Four-bit weights stream as PACKED u32 words ([K/8, N]), so the
         # transfer moves half the bytes an eight-bit slab would.
+        w2_inter = inter if effective_inter is None else effective_inter
+        w1_n = 2 * inter if w1_cols is None else w1_cols
         weights = [
-            ("w1_vm", (nbuf, hidden // PACK4, 2 * inter), jnp.uint32),
-            ("w2_vm", (nbuf, inter // PACK4, hidden), jnp.uint32),
+            ("w1_vm", (nbuf, hidden // PACK4, w1_n), jnp.uint32),
+            ("w2_vm", (nbuf, w2_inter // PACK4, hidden), jnp.uint32),
             (
                 "w1s_vm",
                 (
@@ -1505,7 +1509,14 @@ def vmem_scratch_arrays(
 
 
 def vmem_tile_body_arrays(
-    capacity, hidden, inter, *, weight_format=WeightFormat.FP8, rhs_qb=QB4
+    capacity,
+    hidden,
+    inter,
+    *,
+    weight_format=WeightFormat.FP8,
+    rhs_qb=QB4,
+    fused_epilogue=False,
+    fp4_output_chunk=None,
 ):
     """What one tile body keeps live, as (name, shape, dtype).
 
@@ -1528,7 +1539,21 @@ def vmem_tile_body_arrays(
     """
     form = weight_form(weight_format)
     tile_m = capacity
-    arrays: list[tuple[str, tuple[int, ...], Any]] = [
+    if fused_epilogue and weight_format == WeightFormat.FP4:
+        chunk_n = fp4_output_chunk or max(2 * inter, hidden)
+        arrays: list[tuple[str, tuple[int, ...], Any]] = [
+            ("acc_chunk", (tile_m, chunk_n), jnp.float32),
+            ("down_bf16", (tile_m, hidden), jnp.bfloat16),
+            (
+                "widened_weight_block",
+                (WIDENED_BLOCK_BUFFERS, rhs_qb, chunk_n),
+                FP8,
+            ),
+        ]
+        if form.wire_dtype is FP8:
+            arrays.append(("wire_rows", (tile_m, hidden), FP8))
+        return arrays
+    arrays = [
         ("acc1", (tile_m, 2 * inter), jnp.float32),
         ("mid_chunks", (tile_m, inter), jnp.bfloat16),
     ]
@@ -1584,6 +1609,10 @@ def vmem_estimate_bytes(
     *,
     input_slots=OUT_PARITIES,
     cache_layout_rows=None,
+    effective_inter=None,
+    w1_cols=None,
+    fused_epilogue=False,
+    fp4_output_chunk=None,
 ):
     """VMEM one built kernel occupies, from the arrays it declares.
 
@@ -1611,9 +1640,17 @@ def vmem_estimate_bytes(
         has_w2_bias=has_w2_bias,
         input_slots=input_slots,
         cache_layout_rows=cache_layout_rows,
+        effective_inter=effective_inter,
+        w1_cols=w1_cols,
     )
     arrays += vmem_tile_body_arrays(
-        capacity, hidden, inter, weight_format=weight_format, rhs_qb=rhs_qb
+        capacity,
+        hidden,
+        inter,
+        weight_format=weight_format,
+        rhs_qb=rhs_qb,
+        fused_epilogue=fused_epilogue,
+        fp4_output_chunk=fp4_output_chunk,
     )
     return sum(array_vmem_bytes(shape, dtype, info) for _, shape, dtype in arrays)
 
@@ -1650,6 +1687,10 @@ def fit_weight_slots(
     has_w2_bias=False,
     input_slots=OUT_PARITIES,
     cache_layout_rows=None,
+    effective_inter=None,
+    w1_cols=None,
+    fused_epilogue=False,
+    fp4_output_chunk=None,
     info=None,
     limit=None,
 ):
@@ -1695,6 +1736,10 @@ def fit_weight_slots(
                 has_w2_bias=has_w2_bias,
                 input_slots=input_slots,
                 cache_layout_rows=cache_layout_rows,
+                effective_inter=effective_inter,
+                w1_cols=w1_cols,
+                fused_epilogue=fused_epilogue,
+                fp4_output_chunk=fp4_output_chunk,
                 info=info,
             ),
             limit,

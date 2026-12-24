@@ -49,6 +49,12 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+_PREFILL_FP4_MOSAIC_FLAGS = {
+    "XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True,
+    "XLA_TPU_RESCHEDULE_DMA_DONES": True,
+    "XLA_TPU_EXTRA_HOISTING_RANGE_FOR_REGISTER_PRODUCERS": 16,
+}
+
 DN = (((1,), (0,)), ((), ()))
 # The single-axis mesh name the layer's shard_map uses.
 AXIS = "d"
@@ -481,6 +487,258 @@ def expert_ffn_blockscale(
     return acc2, mid_scale
 
 
+def _update_lane_absmax(lane_max, chunk):
+    """Fold 128-lane slices with elementwise max (no cross-lane reduction)."""
+    c = jnp.abs(chunk)
+    if chunk.shape[-1] % HIDDEN_LANE_BLOCK == 0:
+        for k in range(0, chunk.shape[-1], HIDDEN_LANE_BLOCK):
+            sl = c[:, k : k + HIDDEN_LANE_BLOCK]
+            lane_max = sl if lane_max is None else jnp.maximum(lane_max, sl)
+        return lane_max
+    row_m = jnp.max(c, axis=-1, keepdims=True)
+    return row_m if lane_max is None else jnp.maximum(lane_max, row_m)
+
+
+def _finish_lane_absmax(lane_max):
+    """Finalize lane-wise absmax with a single cross-lane reduction."""
+    if lane_max.shape[-1] == 1:
+        return lane_max
+    return jnp.max(lane_max, axis=-1, keepdims=True)
+
+
+def expert_ffn_blockscale_fused(
+    act_q,
+    act_scale,
+    w1_block,
+    w2_block,
+    w1s_blocks,
+    w2s_blocks,
+    *,
+    qb=QB4,
+    act_fn="silu",
+    w1b=None,
+    w2b=None,
+    wire_dtype=FP8,
+    after_gate_up=None,
+    after_down_dot=None,
+    logical_intermediate_size=None,
+    down_pair_k=False,
+    w1s_tile=None,
+    w2s_tile=None,
+    n_blocks1_override=None,
+    n_blocks2_override=None,
+    inter_override=None,
+    hidden_override=None,
+):
+    """Bit-exact fused-epilogue FP4 block-scaled FFN with 2-reduce lane absmax.
+
+    Avoids materializing full gate/up and down float32 accumulators in VMEM,
+    reduces cross-lane max reductions to two per tile, and optionally pairs
+    a partial tail K-block across two adjacent down output chunks.
+    """
+    n_blocks1 = (
+        n_blocks1_override if n_blocks1_override is not None else w1s_blocks.shape[0]
+    )
+    n_blocks2 = (
+        n_blocks2_override if n_blocks2_override is not None else w2s_blocks.shape[0]
+    )
+    inter = inter_override if inter_override is not None else w1s_blocks.shape[-1] // 2
+    hidden = hidden_override if hidden_override is not None else w2s_blocks.shape[-1]
+    active_inter = (
+        inter if logical_intermediate_size is None else logical_intermediate_size
+    )
+    rows = act_q.shape[0]
+
+    def contract_slice(
+        lhs,
+        rhs_block,
+        scales,
+        scale_tile,
+        n_blocks,
+        n0,
+        n1,
+        *,
+        down=False,
+        chunk_idx=-1,
+    ):
+        acc = None
+        s_tile = None
+        s_base = 0
+        for b in range(n_blocks):
+            active_k = qb
+            if down and logical_intermediate_size is not None:
+                active_k = min(qb, logical_intermediate_size - b * qb)
+                rhs = rhs_block(b, n0, n1, block_rows=active_k)
+            else:
+                rhs = rhs_block(b, n0, n1)
+            part = lax.dot_general(
+                lhs[:, b * qb : b * qb + active_k],
+                rhs,
+                DN,
+                preferred_element_type=jnp.float32,
+            )
+            if down and after_down_dot is not None and b == 0:
+                after_down_dot(chunk_idx)
+            if scale_tile is not None:
+                if s_tile is None or b - s_base >= host.U32_SUBLANE_TILE:
+                    s_base = b
+                    s_tile = scale_tile(
+                        s_base,
+                        min(host.U32_SUBLANE_TILE, n_blocks - s_base),
+                        n0,
+                        n1,
+                    )
+                sb = s_tile[b - s_base : b - s_base + 1, :]
+            else:
+                sb = scales[b : (b + 1), n0:n1]
+            part = part * sb
+            acc = part if acc is None else acc + part
+        assert acc is not None
+        return acc
+
+    mid_chunks, amax_lane = [], None
+    for c0 in range(0, active_inter, FP4_OUTPUT_CHUNK):
+        c1 = min(c0 + FP4_OUTPUT_CHUNK, active_inter)
+        gate = contract_slice(act_q, w1_block, w1s_blocks, w1s_tile, n_blocks1, c0, c1)
+        up = contract_slice(
+            act_q, w1_block, w1s_blocks, w1s_tile, n_blocks1, inter + c0, inter + c1
+        )
+        if act_scale is not None:
+            gate = gate * act_scale
+            up = up * act_scale
+        if w1b is not None:
+            gate = gate + w1b[:, c0:c1]
+            up = up + w1b[:, inter + c0 : inter + c1]
+        chunk = _apply_act(gate, up, act_fn).astype(jnp.bfloat16)
+        mid_chunks.append(chunk)
+        amax_lane = _update_lane_absmax(amax_lane, chunk)
+
+    if after_gate_up is not None:
+        after_gate_up()
+    amax = _finish_lane_absmax(amax_lane)
+    mid_scale, mid_sinv, usable = _row_scale(amax)
+    sinv_bf16 = mid_sinv.astype(jnp.bfloat16)
+    mid_q = jnp.concatenate(
+        [_quant_apply(ch, sinv_bf16, usable) for ch in mid_chunks], axis=-1
+    )
+
+    def _finish_down_chunk(acc_c, n0, n1, down_chunks, down_amax_lane):
+        down_c = acc_c * mid_scale
+        if w2b is not None:
+            down_c = down_c + w2b[:, n0:n1]
+        down_bf16_c = down_c.astype(jnp.bfloat16)
+        down_chunks.append(down_bf16_c)
+        if wire_dtype is FP8:
+            down_amax_lane = _update_lane_absmax(down_amax_lane, down_bf16_c)
+        return down_amax_lane
+
+    down_chunks, down_amax_lane = [], None
+    pair_tail = (
+        down_pair_k
+        and logical_intermediate_size is not None
+        and n_blocks2 >= 2
+        and (logical_intermediate_size - (n_blocks2 - 1) * qb) == FP4_OUTPUT_CHUNK
+        and hidden % (2 * FP4_OUTPUT_CHUNK) == 0
+    )
+    if pair_tail:
+        b_last = n_blocks2 - 1
+        tail_k = logical_intermediate_size - b_last * qb
+        mid_tail = mid_q[:, b_last * qb : b_last * qb + tail_k]
+        for n0 in range(0, hidden, 2 * FP4_OUTPUT_CHUNK):
+            n1 = n0 + FP4_OUTPUT_CHUNK
+            n2 = n1 + FP4_OUTPUT_CHUNK
+            if w2s_tile is not None and n_blocks2 <= host.U32_SUBLANE_TILE:
+                s2_a = w2s_tile(0, n_blocks2, n0, n1)
+                s2_b = w2s_tile(0, n_blocks2, n1, n2)
+                s_arg = None
+
+                def _st_a(b0, sz, _n0, _n1, _s=s2_a):
+                    return _s[b0 : b0 + sz, :]
+
+                def _st_b(b0, sz, _n0, _n1, _s=s2_b):
+                    return _s[b0 : b0 + sz, :]
+
+                st_a, st_b = _st_a, _st_b
+                sa_tail = s2_a[b_last : b_last + 1, :]
+                sb_tail = s2_b[b_last : b_last + 1, :]
+            else:
+                s_arg, st_a, st_b = w2s_blocks, w2s_tile, w2s_tile
+                if w2s_tile is not None:
+                    b0_t = (b_last // host.U32_SUBLANE_TILE) * host.U32_SUBLANE_TILE
+                    sz_t = min(host.U32_SUBLANE_TILE, n_blocks2 - b0_t)
+                    off = b_last - b0_t
+                    sa_tail = w2s_tile(b0_t, sz_t, n0, n1)[off : off + 1, :]
+                    sb_tail = w2s_tile(b0_t, sz_t, n1, n2)[off : off + 1, :]
+                else:
+                    sa_tail = w2s_blocks[b_last : b_last + 1, n0:n1]
+                    sb_tail = w2s_blocks[b_last : b_last + 1, n1:n2]
+            acc_a = contract_slice(
+                mid_q,
+                w2_block,
+                s_arg,
+                st_a,
+                b_last,
+                n0,
+                n1,
+                down=True,
+                chunk_idx=n0 // FP4_OUTPUT_CHUNK,
+            )
+            acc_b = contract_slice(
+                mid_q,
+                w2_block,
+                s_arg,
+                st_b,
+                b_last,
+                n1,
+                n2,
+                down=True,
+                chunk_idx=n1 // FP4_OUTPUT_CHUNK,
+            )
+            w_a = w2_block(b_last, n0, n1, block_rows=tail_k)
+            w_b = w2_block(b_last, n1, n2, block_rows=tail_k)
+            part_pair = lax.dot_general(
+                mid_tail,
+                jnp.concatenate([w_a, w_b], axis=-1),
+                DN,
+                preferred_element_type=jnp.float32,
+            )
+            acc_a = acc_a + part_pair[:, :FP4_OUTPUT_CHUNK] * sa_tail
+            acc_b = acc_b + part_pair[:, FP4_OUTPUT_CHUNK:] * sb_tail
+            down_amax_lane = _finish_down_chunk(
+                acc_a, n0, n1, down_chunks, down_amax_lane
+            )
+            down_amax_lane = _finish_down_chunk(
+                acc_b, n1, n2, down_chunks, down_amax_lane
+            )
+    else:
+        for n0 in range(0, hidden, FP4_OUTPUT_CHUNK):
+            n1 = min(n0 + FP4_OUTPUT_CHUNK, hidden)
+            acc2_c = contract_slice(
+                mid_q,
+                w2_block,
+                w2s_blocks,
+                w2s_tile,
+                n_blocks2,
+                n0,
+                n1,
+                down=True,
+                chunk_idx=n0 // FP4_OUTPUT_CHUNK,
+            )
+            down_amax_lane = _finish_down_chunk(
+                acc2_c, n0, n1, down_chunks, down_amax_lane
+            )
+
+    if wire_dtype is FP8:
+        down_amax = _finish_lane_absmax(down_amax_lane)
+        w_scale, w_sinv, w_usable = _row_scale(down_amax)
+        w_sinv_bf16 = w_sinv.astype(jnp.bfloat16)
+        wire_rows = jnp.concatenate(
+            [_quant_apply(ch, w_sinv_bf16, w_usable) for ch in down_chunks], axis=-1
+        )
+        return wire_rows, w_scale
+    return jnp.concatenate(down_chunks, axis=-1), jnp.ones((rows, 1), jnp.float32)
+
+
 def expert_ffn_bf16(act, w1, w2, act_fn="silu", w1b=None):
     """One expert's FFN on unquantized sixteen-bit weights.
 
@@ -786,6 +1044,16 @@ def _build_fused_ep_moe_kernel(
     height_rungs, push_from_vmem = density_choices(
         tile_m, ragged_rows_alloc, g_local, ep, occupied_slots, density_rows_alloc
     )
+    # Large prefill FP4 buckets (not push_from_vmem) fuse the FFN epilogue,
+    # stream scales on demand, trim padded weight slabs to fit nbuf=3, and
+    # unroll LHS layout conversion; decode buckets stay byte-identical.
+    prefill_fp4 = rhs_packed4 and not push_from_vmem
+    trim_w1_cols = (
+        w1_last_valid_column if (prefill_fp4 and trim_gate_up_padding) else None
+    )
+    trim_w2_vmem_inter = (
+        effective_inter if (prefill_fp4 and trim_gate_up_padding) else None
+    )
     input_key = (pltpu.get_tpu_info().chip_version, tile_m, hidden, inter, rhs_qb)
     interleave_inputs = (
         rhs_packed4
@@ -794,7 +1062,9 @@ def _build_fused_ep_moe_kernel(
     )
     layout_rows = tuned_block_sizes.INPUT_LAYOUT_ROWS.get(input_key)
     if not rhs_packed4 or (
-        layout_rows is not None and any(height % layout_rows for height in height_rungs)
+        layout_rows is not None
+        and any(height % layout_rows for height in height_rungs)
+        and not (prefill_fp4 and tile_m % layout_rows == 0)
     ):
         layout_rows = None
     input_slots = 3 if interleave_inputs else OUT_PARITIES
@@ -814,6 +1084,10 @@ def _build_fused_ep_moe_kernel(
         has_w2_bias=has_w2_bias,
         input_slots=input_slots,
         cache_layout_rows=layout_rows,
+        effective_inter=trim_w2_vmem_inter,
+        w1_cols=trim_w1_cols,
+        fused_epilogue=prefill_fp4,
+        fp4_output_chunk=FP4_OUTPUT_CHUNK if prefill_fp4 else None,
     )
     # A tuned input combination may cost more than the legacy minimum.
     # Preserve formerly supported shapes if even one weight slot cannot fit.
@@ -838,6 +1112,10 @@ def _build_fused_ep_moe_kernel(
             has_w2_bias=has_w2_bias,
             input_slots=input_slots,
             cache_layout_rows=layout_rows,
+            effective_inter=trim_w2_vmem_inter,
+            w1_cols=trim_w1_cols,
+            fused_epilogue=prefill_fp4,
+            fp4_output_chunk=FP4_OUTPUT_CHUNK if prefill_fp4 else None,
         )
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
@@ -944,6 +1222,8 @@ def _build_fused_ep_moe_kernel(
         input_slots=input_slots,
         cache_layout_rows=layout_rows,
         pad_scale_rows=pad_scale_rows,
+        effective_inter=trim_w2_vmem_inter,
+        w1_cols=trim_w1_cols,
     )
 
     def kernel(*refs):
@@ -1104,6 +1384,12 @@ def _build_fused_ep_moe_kernel(
 
         def w1_copy(expert, slot):
             """The gate/up weight slab of `expert`, into weight slot `slot`."""
+            if trim_w1_cols is not None:
+                return pltpu.make_async_copy(
+                    w1_hbm.at[expert, :, pl.ds(0, trim_w1_cols)],
+                    w1_vm.at[slot, :, pl.ds(0, trim_w1_cols)],
+                    w1_sems.at[slot],
+                )
             return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
 
         def w2_copy(expert, slot):
@@ -1861,24 +2147,32 @@ def _build_fused_ep_moe_kernel(
                     """
                     full = height == tile_m
                     if layout_rows is not None:
-                        # Preserve the raw input DMA layout. A real row loop
-                        # bounds relayout temporaries; GUP reads K slices from
-                        # the final-layout Ref instead of loading a full SSA tile.
-                        def convert_rows(block, unused):
-                            assert layout_rows is not None
-                            row = block * layout_rows
-                            raw = lhs_vm[input_slot, pl.ds(row, layout_rows), :, :]
-                            assert lhs_compute_vm is not None
-                            lhs_compute_vm[pl.ds(row, layout_rows), :] = raw.reshape(
-                                layout_rows, hidden
-                            )
-                            return unused
-
-                        assert layout_rows is not None
-                        lax.fori_loop(
-                            0, height // layout_rows, convert_rows, jnp.int32(0)
-                        )
                         assert lhs_compute_vm is not None
+                        if prefill_fp4:
+                            n_blks = (height + layout_rows - 1) // layout_rows
+                            for blk in range(n_blks):
+                                row = blk * layout_rows
+                                raw = lhs_vm[input_slot, pl.ds(row, layout_rows), :, :]
+                                lhs_compute_vm[pl.ds(row, layout_rows), :] = (
+                                    raw.reshape(layout_rows, hidden)
+                                )
+                        else:
+                            # Preserve the raw input DMA layout. A real row loop
+                            # bounds relayout temporaries; GUP reads K slices from
+                            # the final-layout Ref instead of loading a full SSA tile.
+                            def convert_rows(block, unused):
+                                assert layout_rows is not None
+                                row = block * layout_rows
+                                raw = lhs_vm[input_slot, pl.ds(row, layout_rows), :, :]
+                                assert lhs_compute_vm is not None
+                                lhs_compute_vm[pl.ds(row, layout_rows), :] = (
+                                    raw.reshape(layout_rows, hidden)
+                                )
+                                return unused
+
+                            lax.fori_loop(
+                                0, height // layout_rows, convert_rows, jnp.int32(0)
+                            )
                         act_rows = lhs_compute_vm.at[pl.ds(0, height), :]
                     else:
                         act_rows = (
@@ -1896,19 +2190,10 @@ def _build_fused_ep_moe_kernel(
                     w1b_row = (
                         cast(jax.Ref, w1b_vm)[pl.ds(e, 1), :] if has_w1_bias else None
                     )
-                    if rhs_packed4:
-                        # The block scales apply inside
-                        # expert_ffn_blockscale, so the epilogues below must
-                        # not apply w2s again.
+                    if prefill_fp4:
+                        # Block scales and epilogue apply inside
+                        # expert_ffn_blockscale_fused.
                         assert w1s_vm is not None and w2s_vm is not None
-                        if pad_scale_rows:
-                            # The slot holds the padded table; the rows
-                            # past the last block are padding.
-                            w1s_blocks = w1s_vm[slot, pl.ds(0, hidden // rhs_qb), :]
-                            w2s_blocks = w2s_vm[slot, pl.ds(0, inter // rhs_qb), :]
-                        else:
-                            w1s_blocks = w1s_vm[slot]  # [nb1, 2*inter] f32
-                            w2s_blocks = w2s_vm[slot]  # [nb2, hidden] f32
                         first_tile, last_tile = t == 0, t == n_tiles - 1
                         w1_block, w2_block = _fp4_block_readers(
                             slot,
@@ -1923,16 +2208,28 @@ def _build_fused_ep_moe_kernel(
                                 else None
                             ),
                         )
-                        acc2, mid_scale = expert_ffn_blockscale(
+
+                        def _scale_tile(ref, b0, sz, n0, n1):
+                            load_sz = host.U32_SUBLANE_TILE if pad_scale_rows else sz
+                            return ref[slot, pl.ds(b0, load_sz), pl.ds(n0, n1 - n0)]
+
+                        w2b_row = (
+                            cast(jax.Ref, w2b_vm)[pl.ds(e, 1), :]
+                            if has_w2_bias
+                            else None
+                        )
+                        wire_rows, wire_scales = expert_ffn_blockscale_fused(
                             act_rows,
                             act_scales,
                             w1_block,
                             w2_block,
-                            w1s_blocks,
-                            w2s_blocks,
+                            None,
+                            None,
                             qb=rhs_qb,
                             act_fn=act_fn,
                             w1b=w1b_row,
+                            w2b=w2b_row,
+                            wire_dtype=form.wire_dtype,
                             after_gate_up=wait_next_input_index
                             if interleave_inputs
                             else None,
@@ -1942,64 +2239,123 @@ def _build_fused_ep_moe_kernel(
                             logical_intermediate_size=(
                                 effective_inter if trim_gate_up_padding else None
                             ),
-                        )
-                    elif weight_format == host.WeightFormat.INT8:
-                        assert w1s_vm is not None
-                        w1_chunk, w2_chunk = _int8_chunk_readers(slot)
-                        acc2, mid_scale = expert_ffn_int8(
-                            act_rows,
-                            w1_chunk,
-                            w2_chunk,
-                            w1s_vm[pl.ds(slot, 1), :],
-                            n_chunks1=hidden // host.WIDEN_KCHUNK,
-                            n_chunks2=inter // host.WIDEN_KCHUNK,
-                            act_fn=act_fn,
-                            w1b=w1b_row,
-                        )
-                    elif weight_format == host.WeightFormat.BF16:
-                        acc2, mid_scale = expert_ffn_bf16(
-                            act_rows,
-                            w1_vm[slot],
-                            w2_vm[slot],
-                            act_fn=act_fn,
-                            w1b=w1b_row,
+                            down_pair_k=True,
+                            w1s_tile=lambda b0, sz, n0, n1: _scale_tile(
+                                w1s_vm, b0, sz, n0, n1
+                            ),
+                            w2s_tile=lambda b0, sz, n0, n1: _scale_tile(
+                                w2s_vm, b0, sz, n0, n1
+                            ),
+                            n_blocks1_override=hidden // rhs_qb,
+                            n_blocks2_override=inter // rhs_qb,
+                            inter_override=inter,
+                            hidden_override=hidden,
                         )
                     else:
-                        assert w1s_vm is not None
-                        acc2, mid_scale = expert_ffn_fp8(
-                            act_rows,
-                            act_scales,
-                            w1_vm[slot],
-                            w2_vm[slot],
-                            w1s_vm[pl.ds(slot, 1), :],
-                            act_fn=act_fn,
-                            w1b=w1b_row,
+                        if rhs_packed4:
+                            # The block scales apply inside
+                            # expert_ffn_blockscale, so the epilogues below must
+                            # not apply w2s again.
+                            assert w1s_vm is not None and w2s_vm is not None
+                            first_tile, last_tile = t == 0, t == n_tiles - 1
+                            w1_block, w2_block = _fp4_block_readers(
+                                slot,
+                                wait_slab=(
+                                    _slab_waiter(e, slot, first_tile)
+                                    if streams_weights
+                                    else None
+                                ),
+                                slab_retired=(
+                                    _start_next_gate_up(visit_i, slot, last_tile)
+                                    if starts_next_weights
+                                    else None
+                                ),
+                            )
+                            if pad_scale_rows:
+                                # The slot holds the padded table; the rows
+                                # past the last block are padding.
+                                w1s_blocks = w1s_vm[slot, pl.ds(0, hidden // rhs_qb), :]
+                                w2s_blocks = w2s_vm[slot, pl.ds(0, inter // rhs_qb), :]
+                            else:
+                                w1s_blocks = w1s_vm[slot]  # [nb1, 2*inter] f32
+                                w2s_blocks = w2s_vm[slot]  # [nb2, hidden] f32
+                            acc2, mid_scale = expert_ffn_blockscale(
+                                act_rows,
+                                act_scales,
+                                w1_block,
+                                w2_block,
+                                w1s_blocks,
+                                w2s_blocks,
+                                qb=rhs_qb,
+                                act_fn=act_fn,
+                                w1b=w1b_row,
+                                after_gate_up=wait_next_input_index
+                                if interleave_inputs
+                                else None,
+                                after_down_dot=issue_input_chunk
+                                if interleave_inputs
+                                else None,
+                                logical_intermediate_size=(
+                                    effective_inter if trim_gate_up_padding else None
+                                ),
+                            )
+                        elif weight_format == host.WeightFormat.INT8:
+                            assert w1s_vm is not None
+                            w1_chunk, w2_chunk = _int8_chunk_readers(slot)
+                            acc2, mid_scale = expert_ffn_int8(
+                                act_rows,
+                                w1_chunk,
+                                w2_chunk,
+                                w1s_vm[pl.ds(slot, 1), :],
+                                n_chunks1=hidden // host.WIDEN_KCHUNK,
+                                n_chunks2=inter // host.WIDEN_KCHUNK,
+                                act_fn=act_fn,
+                                w1b=w1b_row,
+                            )
+                        elif weight_format == host.WeightFormat.BF16:
+                            acc2, mid_scale = expert_ffn_bf16(
+                                act_rows,
+                                w1_vm[slot],
+                                w2_vm[slot],
+                                act_fn=act_fn,
+                                w1b=w1b_row,
+                            )
+                        else:
+                            assert w1s_vm is not None
+                            acc2, mid_scale = expert_ffn_fp8(
+                                act_rows,
+                                act_scales,
+                                w1_vm[slot],
+                                w2_vm[slot],
+                                w1s_vm[pl.ds(slot, 1), :],
+                                act_fn=act_fn,
+                                w1b=w1b_row,
+                            )
+                        # The destination applies the router weight, not this.
+                        # Four-bit weights carry w2s inside the block sums; the
+                        # formats whose second matmul took bf16 rows return no
+                        # row scale, so the only thing left to apply is the
+                        # per-channel weight scale where the format has one. The
+                        # epilogue itself is a module-level function, so the
+                        # placement of each of these -- and the down bias's
+                        # add-once property in particular -- has a host-side
+                        # witness rather than only a device-marked one.
+                        wire_rows, wire_scales = wire_row_and_scale(
+                            acc2,
+                            mid_scale,
+                            w2s=(
+                                cast(jax.Ref, w2s_vm)[pl.ds(slot, 1), :]
+                                if (has_scales and not rhs_packed4)
+                                else None
+                            ),
+                            w2b=(
+                                cast(jax.Ref, w2b_vm)[pl.ds(e, 1), :]
+                                if has_w2_bias
+                                else None
+                            ),
+                            wire_dtype=form.wire_dtype,
+                            tile_m=height,
                         )
-                    # The destination applies the router weight, not this.
-                    # Four-bit weights carry w2s inside the block sums; the
-                    # formats whose second matmul took bf16 rows return no row
-                    # scale, so the only thing left to apply is the
-                    # per-channel weight scale where the format has one. The
-                    # epilogue itself is a module-level function, so the
-                    # placement of each of these -- and the down bias's
-                    # add-once property in particular -- has a host-side
-                    # witness rather than only a device-marked one.
-                    wire_rows, wire_scales = wire_row_and_scale(
-                        acc2,
-                        mid_scale,
-                        w2s=(
-                            cast(jax.Ref, w2s_vm)[pl.ds(slot, 1), :]
-                            if (has_scales and not rhs_packed4)
-                            else None
-                        ),
-                        w2b=(
-                            cast(jax.Ref, w2b_vm)[pl.ds(e, 1), :]
-                            if has_w2_bias
-                            else None
-                        ),
-                        wire_dtype=form.wire_dtype,
-                        tile_m=height,
-                    )
                     wire_rows_staged = wire_rows.reshape(
                         height, lane_blocks, HIDDEN_LANE_BLOCK
                     )
@@ -2417,7 +2773,10 @@ def _build_fused_ep_moe_kernel(
             f"_g{g_local}_c{capacity}_nb{nbuf}"
             f"{'_i3' if interleave_inputs else ''}"
             f"{f'_lhscache{layout_rows}' if layout_rows is not None else ''}"
+            f"{'_fe' if prefill_fp4 else ''}"
+            f"{'_tw1' if trim_w1_cols is not None else ''}"
         )
+        compiler_kwargs = {"flags": _PREFILL_FP4_MOSAIC_FLAGS} if prefill_fp4 else {}
         return pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -2433,6 +2792,7 @@ def _build_fused_ep_moe_kernel(
                 vmem_limit_bytes=host.vmem_limit(),
                 # Bounds checks cost time and change no computed value.
                 disable_bounds_checks=True,
+                **compiler_kwargs,
             ),
             name=name,
         )
