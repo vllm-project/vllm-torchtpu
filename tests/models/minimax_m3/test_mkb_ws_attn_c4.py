@@ -49,13 +49,14 @@ def test_refusals():
     assert mb.ws_attn_c4_refusals(C16E_KA) == []  # flag off: nothing checked
     assert mb.ws_attn_c4_refusals(C16E_KA_C4) == []
     assert mb.ws_attn_c4_refusals(dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_ATTN_C4="16+32")) == []
+    # the EP tail (served c16 / c32: no KA segment, or the bucket not a KA program): arm_ws checks the MoE form
+    assert mb.ws_attn_c4_refusals(dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_KA_LAYERS="")) == []
+    assert mb.ws_attn_c4_refusals(dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_KA_BUCKETS="32")) == []
     bad = {
         "pad src": (dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_ATTN_C4="24"), "not a TPU_MINIMAX_M3_MK_WS_PAD src"),
         "not WS": (dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_ATTN_C4="48"), "must be a WS bucket"),
         "> 128": (dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_BUCKETS="16+24+32+160", TPU_MINIMAX_M3_MK_WS_KA_BUCKETS="160",
                        TPU_MINIMAX_M3_MK_WS_ATTN_C4="160"), "> 128 rows"),
-        "KA off": (dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_KA_LAYERS=""), "must be a KA program"),
-        "not KA bucket": (dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_KA_BUCKETS="32"), "must be a KA program"),
         "onebar all": (dict(C16E_KA_C4, TPU_MKB_WS_ATT_ONEBAR="1"), "TPU_MKB_WS_ATT_ONEBAR"),
         "onebar T16": (dict(C16E_KA_C4, TPU_MKB_WS_ATT_ONEBAR="16+32"), "TPU_MKB_WS_ATT_ONEBAR"),
         "spec": (dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_ATTN_C4="x"), "WS bucket list"),

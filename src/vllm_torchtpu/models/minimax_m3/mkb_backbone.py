@@ -1334,9 +1334,9 @@ WS_ATTN_C4_MAX_T = 128
 
 def ws_attn_c4_refusals(env: Mapping[str, str]) -> list[str]:
     """TPU_MINIMAX_M3_MK_WS_ATTN_C4 (the hybrid: c4 attention + the ws Kernel A tail): each listed bucket is a WS
-    program bucket (not a TPU_MINIMAX_M3_MK_WS_PAD src), at most WS_ATTN_C4_MAX_T rows, a KA program (the only
-    verified form is the all-KA program; arm_ws checks that the segment covers every program layer) and outside
-    TPU_MKB_WS_ATT_ONEBAR (no c4 form). Empty: off, nothing checked."""
+    program bucket (not a TPU_MINIMAX_M3_MK_WS_PAD src), at most WS_ATTN_C4_MAX_T rows and outside
+    TPU_MKB_WS_ATT_ONEBAR (no c4 form). Its MoE block is the EP tail (not a KA program) or the all-KA program: arm_ws
+    (mkb_ws.c4_arm_refusals) refuses a partial KA segment and the dual tail. Empty: off, nothing checked."""
     try:
         c4 = ws_attn_c4_buckets(env.get("TPU_MINIMAX_M3_MK_WS_ATTN_C4", "") or "")
     except ValueError as e:
@@ -1348,10 +1348,8 @@ def ws_attn_c4_refusals(env: Mapping[str, str]) -> list[str]:
         wb = {int(x) for x in str(env.get("TPU_MINIMAX_M3_MK_WS_BUCKETS", "32,64,96")).replace("+", ",").split(",")
               if x.strip()}
         pad = ws_pad_map(env.get("TPU_MINIMAX_M3_MK_WS_PAD", "") or "")
-        kb = ws_ka_buckets(env.get("TPU_MINIMAX_M3_MK_WS_KA_BUCKETS", "16"))
     except ValueError as e:
         return [str(e)]
-    ka_on = bool((env.get("TPU_MINIMAX_M3_MK_WS_KA_LAYERS", "") or "").strip())
     onebar = str(env.get("TPU_MKB_WS_ATT_ONEBAR", "0") or "0").strip()
     for b in c4:
         if b not in wb or b in pad:
@@ -1359,10 +1357,6 @@ def ws_attn_c4_refusals(env: Mapping[str, str]) -> list[str]:
                        f"(TPU_MINIMAX_M3_MK_WS_BUCKETS {sorted(wb)}, not a TPU_MINIMAX_M3_MK_WS_PAD src)")
         if b > WS_ATTN_C4_MAX_T:
             out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: {b} > {WS_ATTN_C4_MAX_T} rows (the fused cs form)")
-        if not ka_on or b not in kb:
-            out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: {b} must be a KA program (TPU_MINIMAX_M3_MK_WS_KA_LAYERS set, "
-                       f"{b} in TPU_MINIMAX_M3_MK_WS_KA_BUCKETS {list(kb)}): only the all-KA program is verified "
-                       "with the c4 attention")
         if onebar == "1" or (onebar not in ("", "0") and str(b) in onebar.split("+")):
             out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: {b} is in TPU_MKB_WS_ATT_ONEBAR={onebar!r} (no c4 form: drop "
                        f"{b} from it)")
