@@ -11,36 +11,45 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Token-level 16Q Block Union + 64Q SC Chunk Dedup Sparse MLA Prefill kernel.
+"""Token-level 16Q Block Union + 32Q/64Q SC Chunk Dedup Sparse MLA Prefill kernel.
 
 Eliminates redundant KV HBM reads and SparseCore indirect gathers during
 long-context prefill when nearby queries share overlapping Top-K token indices:
 
-1. **SparseCore direct bitset token-level dedup** (NOT block-128 dedup):
-   runs across TPU v7x's 32 SparseCore subcores using windowed direct bitset
-   scatter + `plsc.store_compressed` + in-VMEM page-table translation
-   (`plsc.load_gather`), deduplicating `chunk_q` queries (64 or 16) in ~0.05–
-   0.15 ms (vs ~27 ms for TensorCore `lax.sort`). Emits physical KV row IDs
-   in page-coherent logical order along with exact 16-bit per-subgroup
-   membership masks, handling multi-sequence ragged chunks, `-1` padding,
-   intra-row duplicates, and arbitrary context lengths without silent
-   truncation.
-2. **Dynamic SparseCore gather** (`dsa_gather_native_sc` with
+1. **SparseCore direct-bitset token-level dedup with 3-bucket subgroup
+   partitioning** (NOT block-128 dedup):
+   runs across TPU v7x's 32 SparseCore subcores (`chunk_q=32` gives 100% 32/32
+   subcore occupancy for `T=1024` with a single 65,536-token VMEM bitset
+   window), double-buffering `topk_indices` HBM reads, translating logical
+   indices to physical KV rows via in-VMEM `plsc.load_gather` on the page
+   table, and emitting `[sg0_only | both | sg1_only]` with exact per-subgroup
+   bounds `(sg_starts, sg_ends)` and zero post-SC TensorCore compaction pass.
+2. **Trace-scoped shared-indexer plan reuse**:
+   when consecutive layers share identical `(topk_indices, page_indices,
+   cu_q_lens, distribution)` inside the same compiled trace (GLM-5.4's
+   `[full, shared, shared, shared]` cadence and PP=1 Cycle 0 -> Cycle 1),
+   `prepare_union_plan` reuses the exact SSA `UnionPlan` outputs so
+   `sc_mla_union_bitset` executes once per full-indexer anchor.
+3. **Dynamic SparseCore gather** (`dsa_gather_native_sc` with
    `live_row_counts` and `pack_rope_p64=True`): gathers ONLY live unique KV
-   rows in dynamic 64-row-masked outer tiles of `U_tile = 6,144` tokens,
-   multi-tiled with exact online LSE merge so even `U > 10,240` never
-   truncates, spills VMEM, or falls back.
-3. **Tiled 16Q Block Union TC attention**: pre-builds split-Q `[chunk_q, H,
-   640]` once per chunk in VMEM, streams each `B_kv` tile (512/1024) from HBM
-   into VMEM once with double-buffered async DMA, unpacks FP8 KV to BF16 once,
-   skips inactive 16Q sub-groups per KV block, and executes native BF16 MXU
-   `QK` + `PV` with `exp2` online softmax.
+   rows in dynamic outer tiles of `U_tile = 6,144` tokens, multi-tiled with
+   exact 2-way online LSE merge so even `U > 10,240` never truncates, spills
+   VMEM, or falls back.
+4. **Tiled 16Q Block Union TC attention**:
+   - Zero `input_output_aliases` on `q_nope_hbm_ref` (stacks cleanly with
+     Cycle-1 Bank B split-Q fusion without `copy.q_hbm_ref`).
+   - Pre-scales split-Q once per chunk, skips inactive 16Q subgroups via
+     SC-emitted `(sg_starts, sg_ends)`, eliminates prologue `o_acc`/`m`/`l`
+     zero-fills, computes 1-bit validity masks at per-token granularity (64x
+     fewer bit-ops), and uses 128-lane `lane_sum` accumulators instead of
+     in-loop cross-lane reductions.
 """
 
 from __future__ import annotations
 
 import functools
 import math
+import weakref
 from typing import Any, NamedTuple, cast
 
 import jax
@@ -55,13 +64,13 @@ from vllm_torchtpu.kernels.mla.sparse import native_sc_gather
 from vllm_torchtpu.kernels.sparse_core import core_map_helper
 
 UNION_SUBGROUP_Q = 16
-UNION_CHUNK_Q = 64
+UNION_CHUNK_Q = 32
 UNION_U_TILE = 6144
-UNION_KV_BLOCK = 512
-UNION_MEGA_CHUNKS = 8
+UNION_KV_BLOCK = 1024
+UNION_MEGA_CHUNKS = 32
 UNION_INVALID_KEY = 0x7FFFFFFF  # 2**31 - 1
-UNION_FAST_SIG_SORT_CAP = 16384
-UNION_SC_CAP = 32768
+UNION_SC_CAP_32 = 16384
+UNION_SC_CAP_64 = 32768
 UNION_SC_WINDOW = 32768
 UNION_SC_FLUSH = 1024
 
@@ -69,39 +78,81 @@ _LOG2E = float(1.0 / math.log(2.0))
 _LN2 = float(math.log(2.0))
 _MASK_NEG_SCORE = -1e30
 _INIT_MAX_SCORE = -1e20
-
-_SIG_TO_RANK = (
-    15,  # 0000: unused / padding
-    0,  # 0001: {0}
-    6,  # 0010: {1}
-    1,  # 0011: {0, 1}
-    7,  # 0100: {2}
-    11,  # 0101: {0, 2}
-    5,  # 0110: {1, 2}
-    2,  # 0111: {0, 1, 2}
-    9,  # 1000: {3}
-    13,  # 1001: {0, 3}
-    12,  # 1010: {1, 3}
-    14,  # 1011: {0, 1, 3}
-    8,  # 1100: {2, 3}
-    10,  # 1101: {0, 2, 3}
-    4,  # 1110: {1, 2, 3}
-    3,  # 1111: {0, 1, 2, 3}
-)
+_FP8_P_SCALE = 256.0
+_FP8_Q_MAX = 240.0
 
 
 class UnionPlan(NamedTuple):
     """Deduplicated physical KV index plan shared across layers with the same top-k."""
 
-    # Physical KV row indices per chunk, with tail padding past `u_lens[c]`
-    # hashed to valid physical rows to avoid SparseCore bank hotspots.
-    # Shape: i32[num_chunks, u_cap].
+    # Physical KV row indices per chunk. Shape: i32[num_chunks, u_cap].
     u_phys: jax.Array
-    # Per-chunk 16-bit membership masks for each 16Q sub-group (bits 0..15).
-    # Shape: u32[num_chunks, num_subgroups, u_cap].
+    # Per-chunk packed 32-bit query membership words.
+    # Shape: u32[num_chunks, mask_words, u_cap] where mask_words = 1 for
+    # chunk_q in (16, 32) and mask_words = 2 for chunk_q == 64.
     u_masks: jax.Array
     # Exact number of unique valid KV tokens per chunk. Shape: i32[num_chunks].
     u_lens: jax.Array
+    # Inclusive/exclusive active token ranges per 16Q subgroup in [0, u_cap].
+    # Shape: i32[num_chunks, num_subgroups].
+    sg_starts: jax.Array
+    sg_ends: jax.Array
+
+
+# Trace-scoped SSA memoization for `prepare_union_plan` so shared-indexer
+# layers (`[full, shared, shared, shared]` + PP=1 Cycle 1) reuse one
+# `sc_mla_union_bitset` execution inside the same compiled HLO graph.
+_TRACE_PLAN_CACHE: dict[int, list[tuple[Any, ...]]] = {}
+
+
+def _lookup_trace_plan(
+    trace_obj: Any,
+    topk_indices: jax.Array,
+    page_indices: jax.Array | None,
+    cu_q_lens: jax.Array,
+    end_key: jax.Array,
+    cfg: tuple[int, int, int, int],
+) -> UnionPlan | None:
+    tid = id(trace_obj)
+    entries = _TRACE_PLAN_CACHE.get(tid)
+    if not entries:
+        return None
+    for entry in entries:
+        t_ref, e_tk, e_pg, e_cu, e_ek, e_cfg, plan = entry
+        if (
+            t_ref() is trace_obj
+            and e_cfg == cfg
+            and e_tk is topk_indices
+            and e_pg is page_indices
+            and e_cu is cu_q_lens
+            and e_ek is end_key
+        ):
+            return plan
+    return None
+
+
+def _store_trace_plan(
+    trace_obj: Any,
+    topk_indices: jax.Array,
+    page_indices: jax.Array | None,
+    cu_q_lens: jax.Array,
+    end_key: jax.Array,
+    cfg: tuple[int, int, int, int],
+    plan: UnionPlan,
+) -> None:
+    try:
+        t_ref = weakref.ref(trace_obj)
+    except TypeError:
+        return
+    tid = id(trace_obj)
+    # Prune dead traces so we never retain tracers across compilations.
+    dead = [k for k, v in _TRACE_PLAN_CACHE.items() if not v or v[0][0]() is None]
+    for k in dead:
+        _TRACE_PLAN_CACHE.pop(k, None)
+    entries = _TRACE_PLAN_CACHE.setdefault(tid, [])
+    entries.append((t_ref, topk_indices, page_indices, cu_q_lens, end_key, cfg, plan))
+    if len(entries) > 16:
+        del entries[:-16]
 
 
 def cdiv(a: int | jax.Array, b: int) -> int | jax.Array:
@@ -207,58 +258,6 @@ def _compact_unique_rows(
     return out_keys, out_lo, out_hi
 
 
-def _sort_by_sig_rank(
-    u_phys: jax.Array,  # i32[B, N]
-    u_lo: jax.Array,  # u32[B, N]
-    u_hi: jax.Array,  # u32[B, N]
-    u_lens: jax.Array,  # i32[B]
-    fast_cap: int = UNION_FAST_SIG_SORT_CAP,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Reorders each chunk's unique keys by spatial-locality 4-bit signature."""
-    n = u_phys.shape[1]
-    rank_lut = jnp.asarray(_SIG_TO_RANK, dtype=jnp.int32)
-
-    def _compute_rank(lo: jax.Array, hi: jax.Array) -> jax.Array:
-        m0 = (lo & jnp.uint32(0xFFFF)) != 0
-        m1 = (lo >> jnp.uint32(16)) != 0
-        m2 = (hi & jnp.uint32(0xFFFF)) != 0
-        m3 = (hi >> jnp.uint32(16)) != 0
-        sig = (
-            m0.astype(jnp.int32)
-            | (m1.astype(jnp.int32) << 1)
-            | (m2.astype(jnp.int32) << 2)
-            | (m3.astype(jnp.int32) << 3)
-        )
-        return rank_lut[sig]
-
-    def _sort_prefix(cap: int, args):
-        phys, lo, hi = args
-        r = _compute_rank(lo[:, :cap], hi[:, :cap])
-        _, sp, slo, shi = lax.sort(
-            (r, phys[:, :cap], lo[:, :cap], hi[:, :cap]),
-            dimension=1,
-            num_keys=1,
-            is_stable=False,
-        )
-        if cap == n:
-            return sp, slo, shi
-        return (
-            phys.at[:, :cap].set(sp),
-            lo.at[:, :cap].set(slo),
-            hi.at[:, :cap].set(shi),
-        )
-
-    eff_fast_cap = min(fast_cap, n)
-    if eff_fast_cap < n:
-        return lax.cond(
-            jnp.max(u_lens) <= eff_fast_cap,
-            functools.partial(_sort_prefix, eff_fast_cap),
-            functools.partial(_sort_prefix, n),
-            (u_phys, u_lo, u_hi),
-        )
-    return _sort_prefix(n, (u_phys, u_lo, u_hi))
-
-
 def _prepare_union_plan_sort(
     topk_indices: jax.Array,  # i32[num_tokens, topk]
     page_indices: jax.Array | None,  # i32[max_num_seqs * pages_per_seq]
@@ -272,6 +271,7 @@ def _prepare_union_plan_sort(
     u_cap: int | None = None,
 ) -> UnionPlan:
     """Exact sort + associative segmented-OR union plan (CPU & overflow fallback)."""
+    del total_num_pages
     num_tokens, topk = topk_indices.shape
     num_chunks = num_tokens // chunk_q
     num_subgroups = chunk_q // subgroup_q
@@ -345,38 +345,34 @@ def _prepare_union_plan_sort(
         is_emit, u_idx, sorted_keys, acc_lo, acc_hi
     )
 
-    if num_subgroups == 4:
-        assert u_hi is not None
-        u_phys, u_lo, u_hi = _sort_by_sig_rank(u_phys, u_lo, u_hi, u_lens)
-
     out_w = chunk_slots if u_cap is None else min(u_cap, chunk_slots)
     u_phys = u_phys[:, :out_w]
     u_lo = u_lo[:, :out_w]
     if u_hi is not None:
         u_hi = u_hi[:, :out_w]
 
-    total_kv_rows = total_num_pages * page_size
-    flat_pos = jnp.arange(num_chunks * out_w, dtype=jnp.int32).reshape(
-        num_chunks, out_w
-    )
-    scattered = ((flat_pos * jnp.int32(104729)) & jnp.int32(0x7FFFFFFF)) % jnp.int32(
-        total_kv_rows
-    )
     valid_slot = jnp.arange(out_w, dtype=jnp.int32)[None, :] < u_lens[:, None]
-    u_phys = jnp.where(valid_slot, u_phys, scattered).astype(jnp.int32)
-
+    u_phys = jnp.where(valid_slot, u_phys, jnp.int32(0)).astype(jnp.int32)
     u_lo = jnp.where(valid_slot, u_lo, jnp.uint32(0))
-    masks_list = [u_lo & jnp.uint32(0xFFFF)]
-    if num_subgroups >= 2:
-        masks_list.append(u_lo >> jnp.uint32(16))
-    if num_subgroups >= 4:
+
+    if chunk_q <= 32:
+        u_masks = u_lo[:, None, :]
+    else:
         assert u_hi is not None
         u_hi = jnp.where(valid_slot, u_hi, jnp.uint32(0))
-        masks_list.append(u_hi & jnp.uint32(0xFFFF))
-        masks_list.append(u_hi >> jnp.uint32(16))
-    u_masks = jnp.stack(masks_list, axis=1)
+        u_masks = jnp.stack([u_lo, u_hi], axis=1)
 
-    return UnionPlan(u_phys=u_phys, u_masks=u_masks, u_lens=u_lens)
+    # Sort fallback covers full [0, u_len) for every subgroup (exact bounds).
+    sg_starts = jnp.zeros((num_chunks, num_subgroups), dtype=jnp.int32)
+    sg_ends = jnp.broadcast_to(u_lens[:, None], (num_chunks, num_subgroups))
+
+    return UnionPlan(
+        u_phys=u_phys,
+        u_masks=u_masks,
+        u_lens=u_lens,
+        sg_starts=sg_starts,
+        sg_ends=sg_ends,
+    )
 
 
 def _sc_bitset_dedup_body(
@@ -388,7 +384,7 @@ def _sc_bitset_dedup_body(
     out_phys_hbm_ref,  # i32[num_chunks * u_cap] (1D flat, 128-aligned)
     out_lo_hbm_ref,  # i32[num_chunks * u_cap] (1D flat, 128-aligned)
     out_hi_hbm_ref,  # i32[num_chunks * u_cap] or i32[128] when chunk_q <= 32
-    out_lens_hbm_ref,  # i32[num_chunks * 128] (lane 0 per chunk holds u_len)
+    out_meta_hbm_ref,  # i32[num_chunks * 128]: [u_len, sg0_s, sg0_e, sg1_s, sg1_e, ...]
     *,
     core_axis_name: str,
     subcore_axis_name: str,
@@ -405,19 +401,16 @@ def _sc_bitset_dedup_body(
     use_hi: bool,
     **scratch: Any,
 ):
-    """SparseCore direct-bitset token dedup + in-VMEM page-table translation.
+    """SparseCore direct-bitset token dedup + 3-bucket subgroup partition.
 
-    Each SparseCore subcore processes `c = owner, owner + 32, ...`:
-    - Iterates over contiguous sequence runs inside the chunk (1 run for 95%+
-      single-sequence prefill chunks, exact for multi-sequence ragged chunks).
-    - For each `window_size`-token window up to the run's max logical index:
-      1. Zeroes the bitset table (`mask_lo` [+ `mask_hi` for 64Q]).
-      2. Scatters each live query's bit `1 << q` into the bitset table
-         (idempotent even for intra-row duplicates).
-      3. Compresses non-zero entries via `plsc.store_compressed`, translating
-         logical positions to physical KV rows via `plsc.load_gather` on the
-         sequence's VMEM-resident page table, flushing to HBM in `flush_size`
-         chunks.
+    Runs across TPU v7x's 32 SparseCore subcores (`chunk_q=32` -> 1 chunk per
+    subcore for `T=1024`, 100% occupancy):
+    - Double-buffers `topk_buf[2, topk]` HBM DMA with scatter compute.
+    - For `chunk_q=32` (2 subgroups) and `chunk_q=64` (2 halves = 4 subgroups),
+      emits tokens in 3 contiguous buckets `[left_only | both | right_only]`
+      and records exact `(left_start, left_end, right_start, right_end)` in
+      `out_meta_hbm_ref`, enabling zero-cost subgroup KV-block skipping in the
+      TensorCore kernel without any TC sort or post-SC HBM pass.
     """
     hbm_align = 128
     lanes = native_sc_gather.NUM_LANES  # 16
@@ -427,14 +420,14 @@ def _sc_bitset_dedup_body(
     owners_shift = num_owners.bit_length() - 1
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
     topk_vecs = topk // lanes
-    win_vecs = window_size // lanes
     page_shift = page_size.bit_length() - 1
     page_mask = page_size - 1
     page_is_po2 = (page_size & (page_size - 1)) == 0
+    use_3bucket = chunk_q >= 32
 
     mask_lo = scratch["mask_lo"]  # i32[window_size]
     mask_hi = scratch.get("mask_hi")  # i32[window_size] or None
-    topk_buf = scratch["topk_buf"]  # i32[topk]
+    topk_buf = scratch["topk_buf"]  # i32[2, topk] (double-buffered!)
     pt_buf = scratch["pt_buf"]  # i32[padded_pps]
     seq_buf = scratch["seq_buf"]  # i32[128]
     rmax_buf = scratch["rmax_buf"]  # i32[128]
@@ -443,15 +436,15 @@ def _sc_bitset_dedup_body(
     f_lo = scratch["f_lo"]  # i32[flush_size + 16]
     f_hi = scratch.get("f_hi")  # i32[flush_size + 16] or None
     len_buf = scratch["len_buf"]  # i32[128]
-    dma_sem = scratch["dma_sem"]  # DMA((1,))
+    dma_sem = scratch["dma_sem"]  # DMA((2,))
 
     cp_meta = pltpu.make_async_copy(meta_hbm_ref, meta_buf, dma_sem.at[0])
     cp_meta.start()
     cp_meta.wait()
     token_end = meta_buf[pl.ds(0, lanes)][0]
 
-    def _copy_in(src, dst):
-        cp = pltpu.make_async_copy(src, dst, dma_sem.at[0])
+    def _copy_in(src, dst, sem_idx=0):
+        cp = pltpu.make_async_copy(src, dst, dma_sem.at[sem_idx])
         cp.start()
         cp.wait()
 
@@ -470,7 +463,6 @@ def _sc_bitset_dedup_body(
         _copy_in(row_max_hbm_ref.at[pl.ds(c_meta_off, hbm_align)], rmax_buf)
 
         def _flush_block(hbm_off, buf_cnt):
-            # Flush `flush_size` entries if room in u_cap, then shift tail down.
             can_write = hbm_off + flush_size <= u_cap
 
             @pl.when(can_write)
@@ -491,7 +483,6 @@ def _sc_bitset_dedup_body(
                         out_hi_hbm_ref.at[pl.ds(dst_off, flush_size)],
                     )
 
-            # Shift leftover (< 16) elements from [flush_size:] down to [0:16].
             f_phys[pl.ds(0, lanes)] = f_phys[pl.ds(flush_size, lanes)]
             f_lo[pl.ds(0, lanes)] = f_lo[pl.ds(flush_size, lanes)]
             if use_hi:
@@ -500,16 +491,24 @@ def _sc_bitset_dedup_body(
             return hbm_off + flush_size, buf_cnt - flush_size
 
         def _run_cond(state):
-            q_start, _, _, _ = state
+            q_start = state[0]
             return q_start < live_q
 
         def _run_seq_segment(state):
-            q_start, hbm_off, buf_cnt, total_emitted = state
+            (
+                q_start,
+                hbm_off,
+                buf_cnt,
+                total_emitted,
+                l_start,
+                l_end,
+                r_start,
+                r_end,
+            ) = state
             cur_seq = plsc.load_gather(
                 seq_buf, [jnp.full((lanes,), q_start, jnp.int32)]
             )[0]
 
-            # Find contiguous [q_start, q_end) sharing cur_seq.
             def _find_end_cond(q_i):
                 in_b = q_i < live_q
                 s_i = plsc.load_gather(
@@ -524,8 +523,6 @@ def _sc_bitset_dedup_body(
                 pt_off = pl.multiple_of(cur_seq * padded_pps, hbm_align)
                 _copy_in(page_table_hbm_ref.at[pl.ds(pt_off, padded_pps)], pt_buf)
 
-            # Compute max valid logical position across [q_start, q_end) from
-            # precomputed per-row maxima (avoids an extra pass over topk_hbm_ref).
             def _max_q_body(q_i, cur_max):
                 rm = plsc.load_gather(rmax_buf, [jnp.full((lanes,), q_i, jnp.int32)])[0]
                 return jnp.maximum(cur_max, rm)
@@ -540,33 +537,75 @@ def _sc_bitset_dedup_body(
             )
 
             def _win_body(w_idx, w_state):
-                w_hbm_off, w_buf_cnt, w_total = w_state
+                (
+                    w_hbm_off,
+                    w_buf_cnt,
+                    w_total,
+                    wl_s,
+                    wl_e,
+                    wr_s,
+                    wr_e,
+                ) = w_state
                 w_lo = w_idx * window_size
                 w_hi = w_lo + window_size
+                # Only clear & scan up to the actual max_pos inside this window!
+                win_lim = jnp.minimum(
+                    jnp.int32(window_size), max_pos - w_lo + jnp.int32(1)
+                )
+                live_win_vecs = lax.shift_right_arithmetic(
+                    win_lim + jnp.int32(lanes - 1), jnp.int32(lanes_shift)
+                )
 
-                # 1. Clear bitset table.
+                # 1. Clear bitset table [0, live_win_vecs).
                 z_i32 = jnp.zeros((lanes,), jnp.int32)
 
-                def _clear(vi):
-                    mask_lo[pl.ds(vi * lanes, lanes)] = z_i32
+                def _clear_body(vi, _):
+                    off = vi * lanes
+                    mask_lo[pl.ds(off, lanes)] = z_i32
                     if use_hi:
                         assert mask_hi is not None
-                        mask_hi[pl.ds(vi * lanes, lanes)] = z_i32
+                        mask_hi[pl.ds(off, lanes)] = z_i32
+                    return 0
 
-                plsc.parallel_loop(0, win_vecs, unroll=8)(_clear)
+                lax.fori_loop(0, live_win_vecs, _clear_body, 0)
 
-                # 2. Scatter each query's bit into mask_lo / mask_hi.
-                def _scatter_q(q_i, _):
-                    tk_off = pl.multiple_of((chunk_base + q_i) * topk, hbm_align)
-                    _copy_in(topk_hbm_ref.at[pl.ds(tk_off, topk)], topk_buf)
+                # 2. Double-buffered DMA + scatter for queries [q_start, q_end).
+                n_seg_q = q_end - q_start
+                tk0_off = pl.multiple_of((chunk_base + q_start) * topk, hbm_align)
+                pltpu.make_async_copy(
+                    topk_hbm_ref.at[pl.ds(tk0_off, topk)],
+                    topk_buf.at[0],
+                    dma_sem.at[0],
+                ).start()
+
+                def _scatter_step(step_i, _):
+                    q_i = q_start + step_i
+                    cur_s = jnp.bitwise_and(step_i, 1)
+                    nxt_s = 1 - cur_s
+
+                    @pl.when(step_i + 1 < n_seg_q)
+                    def _prefetch_q():
+                        tk_nxt = pl.multiple_of(
+                            (chunk_base + q_i + 1) * topk, hbm_align
+                        )
+                        pltpu.make_async_copy(
+                            topk_hbm_ref.at[pl.ds(tk_nxt, topk)],
+                            topk_buf.at[nxt_s],
+                            dma_sem.at[nxt_s],
+                        ).start()
+
+                    buf_ref = topk_buf.at[cur_s]
+                    pltpu.make_async_copy(buf_ref, buf_ref, dma_sem.at[cur_s]).wait()
+
                     if use_hi:
                         is_hi_q = q_i >= 32
                         shift = jnp.where(is_hi_q, q_i - jnp.int32(32), q_i)
-                        bit_val = lax.shift_left(jnp.int32(1), shift)
-                        bit_vec = jnp.full((lanes,), bit_val, jnp.int32)
+                        bit_vec = jnp.full(
+                            (lanes,), lax.shift_left(jnp.int32(1), shift), jnp.int32
+                        )
 
                         def _sc_lo(vi):
-                            idx = topk_buf[pl.ds(vi * lanes, lanes)]
+                            idx = buf_ref[pl.ds(vi * lanes, lanes)]
                             ok = (idx >= w_lo) & (idx < w_hi)
                             off = jnp.where(ok, idx - w_lo, 0)
                             cur = plsc.load_gather(mask_lo, [off], mask=ok)
@@ -574,7 +613,7 @@ def _sc_bitset_dedup_body(
 
                         def _sc_hi(vi):
                             assert mask_hi is not None
-                            idx = topk_buf[pl.ds(vi * lanes, lanes)]
+                            idx = buf_ref[pl.ds(vi * lanes, lanes)]
                             ok = (idx >= w_lo) & (idx < w_hi)
                             off = jnp.where(ok, idx - w_lo, 0)
                             cur = plsc.load_gather(mask_hi, [off], mask=ok)
@@ -592,7 +631,7 @@ def _sc_bitset_dedup_body(
                         )
 
                         def _sc_only_lo(vi):
-                            idx = topk_buf[pl.ds(vi * lanes, lanes)]
+                            idx = buf_ref[pl.ds(vi * lanes, lanes)]
                             ok = (idx >= w_lo) & (idx < w_hi)
                             off = jnp.where(ok, idx - w_lo, 0)
                             cur = plsc.load_gather(mask_lo, [off], mask=ok)
@@ -601,93 +640,189 @@ def _sc_bitset_dedup_body(
                         plsc.parallel_loop(0, topk_vecs, unroll=4)(_sc_only_lo)
                     return 0
 
-                lax.fori_loop(q_start, q_end, _scatter_q, 0)
+                lax.fori_loop(0, n_seg_q, _scatter_step, 0)
 
                 # 3. Scan bitset window, translate pos -> phys, compress & flush.
                 lane_iota = lax.iota(jnp.int32, lanes)
+                low16 = jnp.int32(0xFFFF)
 
-                def _scan_vec(vi, s_state):
-                    s_hbm, s_cnt, s_tot = s_state
-                    off = vi * lanes
-                    ml = mask_lo[pl.ds(off, lanes)]
-                    if use_hi:
-                        assert mask_hi is not None
-                        mh = mask_hi[pl.ds(off, lanes)]
-                        active = (ml | mh) != 0
-                    else:
-                        mh = None
-                        active = ml != 0
-                    pop = plsc.all_reduce_population_count(active)[0]
-
-                    def _emit():
-                        pos = w_lo + off + lane_iota
-                        if has_page_table:
-                            if page_is_po2:
-                                pg = lax.shift_right_arithmetic(
-                                    pos, jnp.int32(page_shift)
-                                )
-                                rem = pos & jnp.int32(page_mask)
-                            else:
-                                pg = pos // jnp.int32(page_size)
-                                rem = pos - pg * jnp.int32(page_size)
-                            pg_safe = jnp.clip(pg, 0, padded_pps - 1)
-                            phys_pg = plsc.load_gather(pt_buf, [pg_safe], mask=active)
-                            phys = phys_pg * jnp.int32(page_size) + rem
-                        else:
-                            phys = pos
-                        plsc.store_compressed(
-                            f_phys.at[pl.ds(s_cnt, lanes)], phys, mask=active
-                        )
-                        plsc.store_compressed(
-                            f_lo.at[pl.ds(s_cnt, lanes)], ml, mask=active
-                        )
+                def _run_bucket_pass(bucket_mode: int, p_state):
+                    # bucket_mode:
+                    #  -1: all active (chunk_q=16)
+                    #   0: left_only  (has_l & ~has_r)
+                    #   1: both       (has_l & has_r)
+                    #   2: right_only (~has_l & has_r)
+                    def _scan_vec(vi, s_state):
+                        s_hbm, s_cnt, s_tot = s_state
+                        off = vi * lanes
+                        ml = mask_lo[pl.ds(off, lanes)]
                         if use_hi:
-                            assert f_hi is not None and mh is not None
+                            assert mask_hi is not None
+                            mh = mask_hi[pl.ds(off, lanes)]
+                            has_l = ml != 0
+                            has_r = mh != 0
+                        else:
+                            mh = None
+                            if bucket_mode >= 0:
+                                has_l = (ml & low16) != 0
+                                has_r = lax.shift_right_logical(ml, jnp.int32(16)) != 0
+                            else:
+                                has_l = ml != 0
+                                has_r = jnp.zeros((lanes,), jnp.bool_)
+
+                        if bucket_mode == -1:
+                            active = has_l
+                        elif bucket_mode == 0:
+                            active = has_l & jnp.logical_not(has_r)
+                        elif bucket_mode == 1:
+                            active = has_l & has_r
+                        else:
+                            active = jnp.logical_not(has_l) & has_r
+
+                        pop = plsc.all_reduce_population_count(active)[0]
+
+                        def _emit():
+                            pos = w_lo + off + lane_iota
+                            if has_page_table:
+                                if page_is_po2:
+                                    pg = lax.shift_right_arithmetic(
+                                        pos, jnp.int32(page_shift)
+                                    )
+                                    rem = pos & jnp.int32(page_mask)
+                                else:
+                                    pg = pos // jnp.int32(page_size)
+                                    rem = pos - pg * jnp.int32(page_size)
+                                pg_safe = jnp.clip(pg, 0, padded_pps - 1)
+                                phys_pg = plsc.load_gather(
+                                    pt_buf, [pg_safe], mask=active
+                                )
+                                phys = phys_pg * jnp.int32(page_size) + rem
+                            else:
+                                phys = pos
                             plsc.store_compressed(
-                                f_hi.at[pl.ds(s_cnt, lanes)], mh, mask=active
+                                f_phys.at[pl.ds(s_cnt, lanes)], phys, mask=active
                             )
+                            plsc.store_compressed(
+                                f_lo.at[pl.ds(s_cnt, lanes)], ml, mask=active
+                            )
+                            if use_hi:
+                                assert f_hi is not None and mh is not None
+                                plsc.store_compressed(
+                                    f_hi.at[pl.ds(s_cnt, lanes)], mh, mask=active
+                                )
 
-                    pl.when(pop > 0)(_emit)
-                    new_cnt = s_cnt + pop
-                    new_tot = s_tot + pop
-                    new_hbm, new_cnt = lax.cond(
-                        new_cnt >= flush_size,
-                        lambda pair: _flush_block(pair[0], pair[1]),
-                        lambda pair: pair,
-                        (s_hbm, new_cnt),
+                        pl.when(pop > 0)(_emit)
+                        new_cnt = s_cnt + pop
+                        new_tot = s_tot + pop
+                        new_hbm, new_cnt = lax.cond(
+                            new_cnt >= flush_size,
+                            lambda pair: _flush_block(pair[0], pair[1]),
+                            lambda pair: pair,
+                            (s_hbm, new_cnt),
+                        )
+                        return new_hbm, new_cnt, new_tot
+
+                    return lax.fori_loop(0, live_win_vecs, _scan_vec, p_state)
+
+                if use_3bucket:
+                    # Bucket 0: left_only
+                    t0 = w_total
+                    w_hbm_off, w_buf_cnt, t1 = _run_bucket_pass(
+                        0, (w_hbm_off, w_buf_cnt, t0)
                     )
-                    return new_hbm, new_cnt, new_tot
+                    wl_s = jnp.where(t1 > t0, jnp.minimum(wl_s, t0), wl_s)
+                    wl_e = jnp.where(t1 > t0, jnp.maximum(wl_e, t1), wl_e)
 
-                return lax.fori_loop(
-                    0, win_vecs, _scan_vec, (w_hbm_off, w_buf_cnt, w_total)
-                )
+                    # Bucket 1: both
+                    w_hbm_off, w_buf_cnt, t2 = _run_bucket_pass(
+                        1, (w_hbm_off, w_buf_cnt, t1)
+                    )
+                    wl_s = jnp.where(t2 > t1, jnp.minimum(wl_s, t1), wl_s)
+                    wl_e = jnp.where(t2 > t1, jnp.maximum(wl_e, t2), wl_e)
+                    wr_s = jnp.where(t2 > t1, jnp.minimum(wr_s, t1), wr_s)
+                    wr_e = jnp.where(t2 > t1, jnp.maximum(wr_e, t2), wr_e)
 
-            hbm_off, buf_cnt, total_emitted = lax.fori_loop(
+                    # Bucket 2: right_only
+                    w_hbm_off, w_buf_cnt, t3 = _run_bucket_pass(
+                        2, (w_hbm_off, w_buf_cnt, t2)
+                    )
+                    wr_s = jnp.where(t3 > t2, jnp.minimum(wr_s, t2), wr_s)
+                    wr_e = jnp.where(t3 > t2, jnp.maximum(wr_e, t3), wr_e)
+                    w_total = t3
+                else:
+                    t0 = w_total
+                    w_hbm_off, w_buf_cnt, t1 = _run_bucket_pass(
+                        -1, (w_hbm_off, w_buf_cnt, t0)
+                    )
+                    wl_s = jnp.where(t1 > t0, jnp.minimum(wl_s, t0), wl_s)
+                    wl_e = jnp.where(t1 > t0, jnp.maximum(wl_e, t1), wl_e)
+                    w_total = t1
+
+                return w_hbm_off, w_buf_cnt, w_total, wl_s, wl_e, wr_s, wr_e
+
+            (
+                hbm_off,
+                buf_cnt,
+                total_emitted,
+                l_start,
+                l_end,
+                r_start,
+                r_end,
+            ) = lax.fori_loop(
                 0,
                 num_windows,
                 _win_body,
-                (hbm_off, buf_cnt, total_emitted),
+                (hbm_off, buf_cnt, total_emitted, l_start, l_end, r_start, r_end),
             )
-            return q_end, hbm_off, buf_cnt, total_emitted
+            return (
+                q_end,
+                hbm_off,
+                buf_cnt,
+                total_emitted,
+                l_start,
+                l_end,
+                r_start,
+                r_end,
+            )
 
-        _, final_hbm_off, final_cnt, total_emitted = lax.while_loop(
+        (
+            _,
+            final_hbm_off,
+            final_cnt,
+            total_emitted,
+            l_start,
+            l_end,
+            r_start,
+            r_end,
+        ) = lax.while_loop(
             _run_cond,
             _run_seq_segment,
-            (jnp.int32(0), jnp.int32(0), jnp.int32(0), jnp.int32(0)),
+            (
+                jnp.int32(0),
+                jnp.int32(0),
+                jnp.int32(0),
+                jnp.int32(0),
+                jnp.int32(UNION_INVALID_KEY),
+                jnp.int32(0),
+                jnp.int32(UNION_INVALID_KEY),
+                jnp.int32(0),
+            ),
         )
 
-        # Flush final tail (< flush_size) padded to a multiple of 16 lanes.
+        # Flush final tail (< flush_size), zeroing unused phys & mask slots so
+        # `dsa_gather_native_sc` and TC attention never touch garbage indices.
         @pl.when(final_cnt > 0)
         def _flush_tail():
-            # Zero the unused part of the final flush_size block so masks are 0.
             pad_vecs = lax.shift_right_arithmetic(
                 final_cnt + jnp.int32(lanes - 1), jnp.int32(lanes_shift)
             )
             pad_end = lax.shift_left(pad_vecs, jnp.int32(lanes_shift))
             z_i32 = jnp.zeros((lanes,), jnp.int32)
-            # Zero any lanes in [final_cnt, pad_end) and remaining flush block.
             tail_vec = pad_end - jnp.int32(lanes)
             lane_mask = (tail_vec + lax.iota(jnp.int32, lanes)) < final_cnt
+            f_phys[pl.ds(tail_vec, lanes)] = jnp.where(
+                lane_mask, f_phys[pl.ds(tail_vec, lanes)], z_i32
+            )
             f_lo[pl.ds(tail_vec, lanes)] = jnp.where(
                 lane_mask, f_lo[pl.ds(tail_vec, lanes)], z_i32
             )
@@ -699,6 +834,7 @@ def _sc_bitset_dedup_body(
 
             def _zero_rest(vi, _):
                 off = vi * lanes
+                f_phys[pl.ds(off, lanes)] = z_i32
                 f_lo[pl.ds(off, lanes)] = z_i32
                 if use_hi:
                     assert f_hi is not None
@@ -727,10 +863,18 @@ def _sc_bitset_dedup_body(
                         out_hi_hbm_ref.at[pl.ds(dst_off, flush_size)],
                     )
 
-        len_buf[pl.ds(0, lanes)] = jnp.full((lanes,), total_emitted, jnp.int32)
-        _push_out(len_buf, out_lens_hbm_ref.at[pl.ds(c_meta_off, hbm_align)])
+        # Pack metadata into lanes 0..4 of len_buf:
+        # [u_len, l_start, l_end, r_start, r_end, 0, ...]
+        li = lax.iota(jnp.int32, lanes)
+        meta_lanes = jnp.zeros((lanes,), jnp.int32)
+        meta_lanes = jnp.where(li == 0, total_emitted, meta_lanes)
+        meta_lanes = jnp.where(li == 1, l_start, meta_lanes)
+        meta_lanes = jnp.where(li == 2, l_end, meta_lanes)
+        meta_lanes = jnp.where(li == 3, r_start, meta_lanes)
+        meta_lanes = jnp.where(li == 4, r_end, meta_lanes)
+        len_buf[pl.ds(0, lanes)] = meta_lanes
+        _push_out(len_buf, out_meta_hbm_ref.at[pl.ds(c_meta_off, hbm_align)])
 
-    # Walk all chunks owned by this subcore: owner, owner + num_owners, ...
     rem_chunks = jnp.int32(num_chunks - 1) - owner
     if owners_is_po2:
         chunks_for_owner = (
@@ -758,14 +902,13 @@ def _prepare_union_plan_sc(
     chunk_q: int,
     subgroup_q: int,
 ) -> UnionPlan:
-    """Fast SparseCore direct-bitset token-level dedup with exact overflow fallback."""
+    """Fast SparseCore direct-bitset token-level dedup with zero post-SC TC pass."""
     num_tokens, topk = topk_indices.shape
     num_chunks = num_tokens // chunk_q
-    num_subgroups = chunk_q // subgroup_q
     chunk_slots = chunk_q * topk
     flush_size = UNION_SC_FLUSH
-    # Round u_cap up to a multiple of flush_size (and <= UNION_SC_CAP).
-    u_cap = min(UNION_SC_CAP, int(cdiv(chunk_slots, flush_size)) * flush_size)
+    cap_limit = UNION_SC_CAP_64 if chunk_q > 32 else UNION_SC_CAP_32
+    u_cap = min(cap_limit, int(cdiv(chunk_slots, flush_size)) * flush_size)
     use_hi = chunk_q > 32
     lanes = native_sc_gather.NUM_LANES
     hbm_align = 128
@@ -811,12 +954,10 @@ def _prepare_union_plan_sc(
         subcore_axis_name="subcore",
     )
 
-    # 16Q/32Q only needs mask_lo (4 B/pos -> 256 KiB for 65,536 tokens = 1 pass
-    # over 60K context); 64Q uses mask_lo + mask_hi (8 B/pos -> 256 KiB for 32K).
     window_size = UNION_SC_WINDOW if use_hi else UNION_SC_WINDOW * 2
     scratch_types: dict[str, Any] = {
         "mask_lo": pltpu.VMEM((window_size,), jnp.int32),
-        "topk_buf": pltpu.VMEM((topk,), jnp.int32),
+        "topk_buf": pltpu.VMEM((2, topk), jnp.int32),
         "pt_buf": pltpu.VMEM((padded_pps,), jnp.int32),
         "seq_buf": pltpu.VMEM((hbm_align,), jnp.int32),
         "rmax_buf": pltpu.VMEM((hbm_align,), jnp.int32),
@@ -824,7 +965,7 @@ def _prepare_union_plan_sc(
         "f_phys": pltpu.VMEM((flush_size + lanes,), jnp.int32),
         "f_lo": pltpu.VMEM((flush_size + lanes,), jnp.int32),
         "len_buf": pltpu.VMEM((hbm_align,), jnp.int32),
-        "dma_sem": pltpu.SemaphoreType.DMA((1,)),
+        "dma_sem": pltpu.SemaphoreType.DMA((2,)),
     }
     if use_hi:
         scratch_types["mask_hi"] = pltpu.VMEM((window_size,), jnp.int32)
@@ -856,7 +997,7 @@ def _prepare_union_plan_sc(
         padded_pps=padded_pps,
         use_hi=use_hi,
     )
-    out_phys_flat, out_lo_flat, out_hi_flat, out_lens_flat = core_map_helper.kernel(
+    out_phys_flat, out_lo_flat, out_hi_flat, out_meta_flat = core_map_helper.kernel(
         body,
         out_type=(
             jax.ShapeDtypeStruct((num_chunks * u_cap,), jnp.int32),
@@ -879,36 +1020,37 @@ def _prepare_union_plan_sc(
     out_lo = lax.bitcast_convert_type(out_lo_flat, jnp.uint32).reshape(
         num_chunks, u_cap
     )
-    out_hi = lax.bitcast_convert_type(out_hi_flat, jnp.uint32).reshape(
-        (num_chunks, u_cap) if use_hi else (1, hbm_align)
+    meta_2d = out_meta_flat.reshape(num_chunks, hbm_align)
+    u_lens = meta_2d[:, 0]
+    l_start = meta_2d[:, 1]
+    l_end = meta_2d[:, 2]
+    r_start = meta_2d[:, 3]
+    r_end = meta_2d[:, 4]
+
+    if chunk_q == 16:
+        u_masks = out_lo[:, None, :]
+        sg_starts = l_start[:, None]
+        sg_ends = l_end[:, None]
+    elif chunk_q == 32:
+        u_masks = out_lo[:, None, :]
+        sg_starts = jnp.stack([l_start, r_start], axis=1)
+        sg_ends = jnp.stack([l_end, r_end], axis=1)
+    else:
+        out_hi = lax.bitcast_convert_type(out_hi_flat, jnp.uint32).reshape(
+            num_chunks, u_cap
+        )
+        u_masks = jnp.stack([out_lo, out_hi], axis=1)
+        sg_starts = jnp.stack([l_start, l_start, r_start, r_start], axis=1)
+        sg_ends = jnp.stack([l_end, l_end, r_end, r_end], axis=1)
+
+    sc_plan = UnionPlan(
+        u_phys=out_phys,
+        u_masks=u_masks,
+        u_lens=u_lens,
+        sg_starts=sg_starts,
+        sg_ends=sg_ends,
     )
-    u_lens = out_lens_flat.reshape(num_chunks, hbm_align)[:, 0]
 
-    # Hash tail slots past u_lens[c] across physical cache rows & zero masks.
-    total_kv_rows = total_num_pages * page_size
-    flat_pos = jnp.arange(num_chunks * u_cap, dtype=jnp.int32).reshape(
-        num_chunks, u_cap
-    )
-    scattered = ((flat_pos * jnp.int32(104729)) & jnp.int32(0x7FFFFFFF)) % jnp.int32(
-        total_kv_rows
-    )
-    valid_slot = jnp.arange(u_cap, dtype=jnp.int32)[None, :] < u_lens[:, None]
-    out_phys = jnp.where(valid_slot, out_phys, scattered).astype(jnp.int32)
-    out_lo = jnp.where(valid_slot, out_lo, jnp.uint32(0))
-
-    masks_list = [out_lo & jnp.uint32(0xFFFF)]
-    if num_subgroups >= 2:
-        masks_list.append(out_lo >> jnp.uint32(16))
-    if num_subgroups >= 4:
-        out_hi = jnp.where(valid_slot, out_hi, jnp.uint32(0))
-        masks_list.append(out_hi & jnp.uint32(0xFFFF))
-        masks_list.append(out_hi >> jnp.uint32(16))
-    u_masks = jnp.stack(masks_list, axis=1)
-
-    sc_plan = UnionPlan(u_phys=out_phys, u_masks=u_masks, u_lens=u_lens)
-
-    # If chunk_slots > u_cap (64Q with adversarial U > 32,768), guard against
-    # truncation by falling back to the exact sort path.
     if chunk_slots > u_cap:
         overflow = jnp.max(u_lens) > u_cap
         return lax.cond(
@@ -934,7 +1076,7 @@ def _prepare_union_plan_sc(
     jax.jit,
     static_argnames=("page_size", "total_num_pages", "chunk_q", "subgroup_q"),
 )
-def prepare_union_plan(
+def _prepare_union_plan_impl(
     topk_indices: jax.Array,  # i32[num_tokens, topk]
     page_indices: jax.Array | None,  # i32[max_num_seqs * pages_per_seq]
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
@@ -945,24 +1087,7 @@ def prepare_union_plan(
     chunk_q: int = UNION_CHUNK_Q,
     subgroup_q: int = UNION_SUBGROUP_Q,
 ) -> UnionPlan:
-    """Computes the token-level deduplicated union plan for all query chunks.
-
-    Uses the fast SparseCore direct-bitset kernel on TPU v7x and the exact
-    sort+scan implementation on CPU.
-    """
-    num_tokens, topk = topk_indices.shape
-    if chunk_q % subgroup_q != 0 or subgroup_q != UNION_SUBGROUP_Q:
-        raise ValueError(
-            f"chunk_q ({chunk_q}) must be a multiple of subgroup_q={UNION_SUBGROUP_Q}"
-        )
-    if chunk_q not in (16, 32, 64):
-        raise ValueError(f"chunk_q must be 16, 32, or 64; got {chunk_q}")
-    if num_tokens % chunk_q != 0:
-        raise ValueError(
-            f"num_tokens ({num_tokens}) must be divisible by chunk_q ({chunk_q})"
-        )
-
-    if _has_sparsecore_v7() and topk % 128 == 0:
+    if _has_sparsecore_v7() and topk_indices.shape[1] % 128 == 0:
         return _prepare_union_plan_sc(
             topk_indices,
             page_indices,
@@ -983,6 +1108,95 @@ def prepare_union_plan(
         chunk_q=chunk_q,
         subgroup_q=subgroup_q,
     )
+
+
+def prepare_union_plan_for_step(
+    topk_indices: jax.Array,  # i32[num_tokens, topk]
+    page_indices: jax.Array | None,  # i32[max_num_seqs * pages_per_seq]
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]
+    *,
+    page_size: int,
+    total_num_pages: int,
+    chunk_q: int = UNION_CHUNK_Q,
+    subgroup_q: int = UNION_SUBGROUP_Q,
+) -> UnionPlan:
+    """Trace-memoized union plan keyed on step-level `(topk, page, cu_q, dist)`."""
+    cfg = (page_size, total_num_pages, chunk_q, subgroup_q)
+    trace_obj = getattr(topk_indices, "_trace", None)
+    if trace_obj is not None:
+        cached = _lookup_trace_plan(
+            trace_obj, topk_indices, page_indices, cu_q_lens, distribution, cfg
+        )
+        if cached is not None:
+            return cached
+
+    token_end = cu_q_lens[distribution[2]]
+    plan = prepare_union_plan(
+        topk_indices,
+        page_indices,
+        cu_q_lens,
+        token_end,
+        page_size=page_size,
+        total_num_pages=total_num_pages,
+        chunk_q=chunk_q,
+        subgroup_q=subgroup_q,
+    )
+    if trace_obj is not None:
+        _store_trace_plan(
+            trace_obj, topk_indices, page_indices, cu_q_lens, distribution, cfg, plan
+        )
+    return plan
+
+
+def prepare_union_plan(
+    topk_indices: jax.Array,  # i32[num_tokens, topk]
+    page_indices: jax.Array | None,  # i32[max_num_seqs * pages_per_seq]
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    token_end: jax.Array,  # i32[]
+    *,
+    page_size: int,
+    total_num_pages: int,
+    chunk_q: int = UNION_CHUNK_Q,
+    subgroup_q: int = UNION_SUBGROUP_Q,
+) -> UnionPlan:
+    """Computes (or reuses within the active trace) the token-level union plan."""
+    num_tokens, _ = topk_indices.shape
+    if chunk_q % subgroup_q != 0 or subgroup_q != UNION_SUBGROUP_Q:
+        raise ValueError(
+            f"chunk_q ({chunk_q}) must be a multiple of subgroup_q={UNION_SUBGROUP_Q}"
+        )
+    if chunk_q not in (16, 32, 64):
+        raise ValueError(f"chunk_q must be 16, 32, or 64; got {chunk_q}")
+    if num_tokens % chunk_q != 0:
+        raise ValueError(
+            f"num_tokens ({num_tokens}) must be divisible by chunk_q ({chunk_q})"
+        )
+
+    cfg = (page_size, total_num_pages, chunk_q, subgroup_q)
+    trace_obj = getattr(topk_indices, "_trace", None)
+    if trace_obj is not None:
+        cached = _lookup_trace_plan(
+            trace_obj, topk_indices, page_indices, cu_q_lens, token_end, cfg
+        )
+        if cached is not None:
+            return cached
+
+    plan = _prepare_union_plan_impl(
+        topk_indices,
+        page_indices,
+        cu_q_lens,
+        token_end,
+        page_size=page_size,
+        total_num_pages=total_num_pages,
+        chunk_q=chunk_q,
+        subgroup_q=subgroup_q,
+    )
+    if trace_obj is not None:
+        _store_trace_plan(
+            trace_obj, topk_indices, page_indices, cu_q_lens, token_end, cfg, plan
+        )
+    return plan
 
 
 def _select_sc_gather_params(
@@ -1014,7 +1228,8 @@ def _select_sc_gather_params(
 def _union_attention_pallas_kernel(
     # Scalar prefetches (SMEM)
     chunk_u_lens_ref,  # i32[mega_chunks]
-    tile_active_ref,  # i32[mega_chunks, num_subgroups, max_kv_blocks]
+    sg_starts_ref,  # i32[mega_chunks, num_subgroups]
+    sg_ends_ref,  # i32[mega_chunks, num_subgroups]
     q_bounds_ref,  # i32[2] = (mega_start_q, token_end)
     # HBM inputs
     q_nope_hbm_ref,  # bf16[total_tokens, num_heads, nope_dim]
@@ -1022,16 +1237,17 @@ def _union_attention_pallas_kernel(
     kv_nope_hbm_ref,  # u32[mega_chunks, u_tile, 128]
     kv_rope_hbm_ref,  # u32[mega_chunks, u_tile // rope_pack, 128]
     mask_hbm_ref,  # u32[mega_chunks, 8, u_tile]
-    # HBM outputs
+    # HBM outputs (no aliasing with q_nope_hbm_ref -> zero copy.q_hbm_ref!)
     o_out_hbm_ref,  # bf16[mega_q, num_heads, nope_dim]
     lse_out_hbm_ref,  # f32[mega_q, num_heads]
     # VMEM scratch
     q_nope_vmem_ref,  # bf16[chunk_q, num_heads, nope_dim] (also output staging)
     q_pe_vmem_ref,  # bf16[chunk_q, num_heads, rope_dim]
-    q_full_vmem_ref,  # bf16[chunk_q, num_heads, 640] (pre-built once!)
+    q_full_vmem_ref,  # bf16 or fp8 [chunk_q, num_heads, 640] (pre-scaled once!)
+    q_scale_vmem_ref,  # f32[chunk_q, num_heads, 1] (used in fp8 QK mode)
     o_acc_vmem_ref,  # f32[chunk_q, num_heads, nope_dim]
     m_vmem_ref,  # f32[num_subgroups, q_sub_iters, q_sub_rows, 1]
-    l_vmem_ref,  # f32[num_subgroups, q_sub_iters, q_sub_rows, 1]
+    l_lanes_vmem_ref,  # f32[num_subgroups, q_sub_iters, q_sub_rows, 128]
     bkv_nope_x2_ref,  # u32[2, kv_block, 128]
     bkv_rope_x2_ref,  # u32[2, kv_block // rope_pack, 128]
     bmask_x2_ref,  # u32[2, 8, kv_block]
@@ -1045,8 +1261,9 @@ def _union_attention_pallas_kernel(
     q_sub_tokens: int,
     kv_block: int,
     rope_pack: int,
+    compute_mode: str,
 ):
-    """Pallas TPU kernel executing 16Q Block Union attention with native BF16 MXU."""
+    """Pallas TPU kernel executing 16Q Block Union attention with VPU/MXU opts."""
     c = pl.program_id(0)
     mega_start_q = q_bounds_ref[0]
     token_end = q_bounds_ref[1]
@@ -1063,6 +1280,9 @@ def _union_attention_pallas_kernel(
     scale_log2 = float(sm_scale * k_scale * _LOG2E)
     is_p64 = rope_pack == native_sc_gather.ROPE_PACKING_P64
     kv_rope_block = kv_block // rope_pack
+    use_fp8_qk = compute_mode == "fp8"
+    use_fp8_pv = compute_mode in ("fp8", "bf16_fp8pv")
+    o_final_scale = (k_scale / _FP8_P_SCALE) if use_fp8_pv else k_scale
 
     def _start_fetch_kv(bi, slot):
         k_off = bi * kv_block
@@ -1091,7 +1311,7 @@ def _union_attention_pallas_kernel(
         dst_m = bmask_x2_ref.at[slot]
         pltpu.make_async_copy(dst_m, dst_m, sems_ref.at[2, slot]).wait()
 
-    def _unpack_kv_tile_bf16(slot, bi):
+    def _unpack_kv_tile_fp8(slot, bi):
         raw_nope = bkv_nope_x2_ref.at[slot][...]
         kv_nope = pltpu.bitcast(raw_nope, jnp.uint8).reshape(kv_block, nope_dim)
         kv_nope = pltpu.bitcast(kv_nope, jnp.float8_e4m3fn)
@@ -1108,10 +1328,7 @@ def _union_attention_pallas_kernel(
 
         kv = jnp.concatenate([kv_nope, kv_rope], axis=-1)  # fp8[kv_block, 640]
         k_pos = bi * kv_block + lax.broadcasted_iota(jnp.int32, kv.shape, 0)
-        kv = jnp.where(k_pos < u_len, kv, 0)
-        # Cast FP8 -> BF16 ONCE per KV block so both QK and PV hit native
-        # 1-pass BF16 MXU (avoids 6-pass FP32-emulated MXU and repeated casts).
-        return kv.astype(jnp.bfloat16)
+        return jnp.where(k_pos < u_len, kv, 0)
 
     def _write_empty_chunk():
         q_nope_vmem_ref[...] = jnp.zeros((chunk_q, num_heads, nope_dim), dtype=q_dtype)
@@ -1146,44 +1363,45 @@ def _union_attention_pallas_kernel(
         cp_qn.start()
         cp_qp.start()
 
-        # 2. Overlap first KV block DMA and accumulator init with Q DMA.
+        # 2. Overlap first KV block DMA with Q DMA. No prologue o_acc zero-fill!
         num_kv_blocks = cdiv(u_len, kv_block)
         _start_fetch_kv(jnp.int32(0), jnp.int32(0))
-
-        o_acc_vmem_ref[...] = jnp.zeros(
-            (chunk_q, num_heads, nope_dim), dtype=jnp.float32
-        )
-        m_vmem_ref[...] = jnp.full(
-            (num_subgroups, q_sub_iters, q_sub_rows, 1),
-            _INIT_MAX_SCORE,
-            dtype=jnp.float32,
-        )
-        l_vmem_ref[...] = jnp.zeros(
-            (num_subgroups, q_sub_iters, q_sub_rows, 1), dtype=jnp.float32
-        )
 
         cp_qn.wait()
         cp_qp.wait()
 
-        # Pre-build concatenated + padded Q ONCE outside the KV loop!
+        # Pre-build concatenated, padded, and pre-scaled Q ONCE outside KV loop!
         for t_blk in range(0, chunk_q, q_sub_tokens):
-            qn = q_nope_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :]
-            qp = q_pe_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :]
+            qn = q_nope_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :].astype(jnp.float32)
+            qp = q_pe_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :].astype(jnp.float32)
             qf = jnp.concatenate([qn, qp], axis=-1)
             if qf.shape[-1] < head_dim:
                 qf = jnp.pad(qf, ((0, 0), (0, 0), (0, head_dim - qf.shape[-1])))
-            q_full_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :] = qf.astype(jnp.bfloat16)
+            if use_fp8_qk:
+                q_absmax = jnp.maximum(
+                    jnp.max(jnp.abs(qf), axis=-1, keepdims=True), 1e-6
+                )
+                q_sc = q_absmax * (1.0 / _FP8_Q_MAX)
+                q_full_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :] = (
+                    qf * pl.reciprocal(q_sc, approx=True)
+                ).astype(jnp.float8_e4m3fn)
+                q_scale_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :] = q_sc * scale_log2
+            else:
+                q_full_vmem_ref[pl.ds(t_blk, q_sub_tokens), :, :] = (
+                    qf * scale_log2
+                ).astype(jnp.bfloat16)
 
-        # Compute static 1-hot query bit columns from broadcasted_iota.
-        row_iota = lax.broadcasted_iota(jnp.int32, (q_sub_rows, 1), 0)
-        if num_heads & (num_heads - 1) == 0:
-            head_shift = num_heads.bit_length() - 1
-            q_local_in_sub = lax.shift_right_arithmetic(row_iota, jnp.int32(head_shift))
-        else:
-            q_local_in_sub = row_iota // jnp.int32(num_heads)
-        q_bit_cols = [
+        # Static 1-hot query bit columns at per-token granularity (q_sub_tokens, 1)
+        # instead of (q_sub_tokens * num_heads, 1) -> 64x fewer VPU bit-ops!
+        tok_iota = lax.broadcasted_iota(jnp.int32, (q_sub_tokens, 1), 0)
+        tok_bit_cols_lo = [
             jnp.uint32(1)
-            << (jnp.int32(qs * q_sub_tokens) + q_local_in_sub).astype(jnp.uint32)
+            << (jnp.int32(qs * q_sub_tokens) + tok_iota).astype(jnp.uint32)
+            for qs in range(q_sub_iters)
+        ]
+        tok_bit_cols_hi = [
+            jnp.uint32(1)
+            << (jnp.int32(16 + qs * q_sub_tokens) + tok_iota).astype(jnp.uint32)
             for qs in range(q_sub_iters)
         ]
 
@@ -1197,20 +1415,40 @@ def _union_attention_pallas_kernel(
                 _start_fetch_kv(bi + 1, nxt)
 
             _wait_fetch_kv(cur)
-            kv_bf16 = _unpack_kv_tile_bf16(cur, bi)  # bf16[kv_block, 640]
-            v_bf16 = kv_bf16[:, :nope_dim]  # bf16[kv_block, 512]
-            k_in_range = (
-                bi * kv_block + lax.broadcasted_iota(jnp.int32, (1, kv_block), 1)
+            kv_fp8 = _unpack_kv_tile_fp8(cur, bi)  # fp8[kv_block, 640]
+            kv_k = kv_fp8 if use_fp8_qk else kv_fp8.astype(jnp.bfloat16)
+            kv_v = kv_fp8[:, :nope_dim] if use_fp8_pv else kv_k[:, :nope_dim]
+
+            b_lo = bi * kv_block
+            b_hi = b_lo + kv_block
+            # Apply k_in_range ONCE on the 1-row mask word (not on [M, kv_block]).
+            k_in_range_1d = (
+                b_lo + lax.broadcasted_iota(jnp.int32, (1, kv_block), 1)
             ) < u_len
+            m_word0 = jnp.where(
+                k_in_range_1d, bmask_x2_ref[cur, pl.ds(0, 1), :], jnp.uint32(0)
+            )
+            m_word1 = (
+                jnp.where(
+                    k_in_range_1d, bmask_x2_ref[cur, pl.ds(1, 1), :], jnp.uint32(0)
+                )
+                if chunk_q > 32
+                else None
+            )
 
             for sg in range(num_subgroups):
-                active = tile_active_ref[c, sg, bi] != 0
+                sg_s = sg_starts_ref[c, sg]
+                sg_e = sg_ends_ref[c, sg]
+                active = (b_lo < sg_e) & (b_hi > sg_s)
 
                 @pl.when(active)
-                def _attend_sg(sg=sg):
-                    mask_sg = bmask_x2_ref[cur, pl.ds(sg, 1), :]  # u32[1, kv_block]
+                def _attend_sg(sg=sg, sg_s=sg_s):
+                    is_first = b_lo <= sg_s
+                    mask_word = m_word0 if sg < 2 else m_word1
+                    assert mask_word is not None
+                    bit_cols = tok_bit_cols_lo if (sg % 2 == 0) else tok_bit_cols_hi
 
-                    prev_p_bf16 = None
+                    prev_p = None
                     prev_alpha = None
                     prev_t0 = 0
                     for qs in range(q_sub_iters):
@@ -1221,56 +1459,102 @@ def _union_attention_pallas_kernel(
                         s = jnp.einsum(
                             "md,nd->mn",
                             q_sub,
-                            kv_bf16,
+                            kv_k,
                             preferred_element_type=jnp.float32,
                         )
-                        s = s * scale_log2
-                        valid = ((mask_sg & q_bit_cols[qs]) != 0) & k_in_range
+                        if use_fp8_qk:
+                            q_sc_sub = q_scale_vmem_ref[
+                                pl.ds(t0, q_sub_tokens), :, :
+                            ].reshape(q_sub_rows, 1)
+                            s = s * q_sc_sub
+
+                        # Per-token 1-bit mask (64x smaller) broadcast across heads!
+                        valid_tok = (mask_word & bit_cols[qs]) != 0  # [q_sub_tokens, K]
+                        valid = jnp.broadcast_to(
+                            valid_tok[:, None, :], (q_sub_tokens, num_heads, kv_block)
+                        ).reshape(q_sub_rows, kv_block)
                         s = jnp.where(valid, s, _MASK_NEG_SCORE)
 
-                        m_prev = m_vmem_ref[sg, qs]
-                        m_new = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
-                        p = jnp.exp2(s - m_new)
-                        alpha = jnp.exp2(m_prev - m_new)
-                        l_new = alpha * l_vmem_ref[sg, qs] + jnp.sum(
-                            p, axis=1, keepdims=True
+                        s_max = jnp.max(s, axis=1, keepdims=True)
+                        m_prev = jnp.where(
+                            is_first,
+                            jnp.full((q_sub_rows, 1), _INIT_MAX_SCORE, jnp.float32),
+                            m_vmem_ref[sg, qs],
                         )
-                        m_vmem_ref[sg, qs] = m_new
-                        l_vmem_ref[sg, qs] = l_new
-                        p_bf16 = p.astype(jnp.bfloat16)
+                        m_new = jnp.maximum(m_prev, s_max)
+                        p = jnp.exp2(s - m_new)
+                        alpha = jnp.where(is_first, 0.0, jnp.exp2(m_prev - m_new))
 
-                        if prev_p_bf16 is not None:
+                        # Lane-wise sum over 128-lane chunks (no cross-lane reduce!).
+                        lanes_p = p[:, :128]
+                        for loff in range(128, kv_block, 128):
+                            lanes_p = lanes_p + p[:, loff : loff + 128]
+                        l_prev = jnp.where(
+                            is_first,
+                            jnp.zeros((q_sub_rows, 128), jnp.float32),
+                            l_lanes_vmem_ref[sg, qs],
+                        )
+                        l_lanes_vmem_ref[sg, qs] = alpha * l_prev + lanes_p
+                        m_vmem_ref[sg, qs] = m_new
+
+                        p_mat = (
+                            (p * _FP8_P_SCALE).astype(jnp.float8_e4m3fn)
+                            if use_fp8_pv
+                            else p.astype(jnp.bfloat16)
+                        )
+
+                        if prev_p is not None:
                             assert prev_alpha is not None
                             pv = jnp.einsum(
                                 "mn,nd->md",
-                                prev_p_bf16,
-                                v_bf16,
+                                prev_p,
+                                kv_v,
                                 preferred_element_type=jnp.float32,
                             )
-                            o_prev = o_acc_vmem_ref[
-                                pl.ds(prev_t0, q_sub_tokens), :, :
-                            ].reshape(q_sub_rows, nope_dim)
-                            o_acc_vmem_ref[pl.ds(prev_t0, q_sub_tokens), :, :] = (
-                                prev_alpha * o_prev + pv
-                            ).reshape(q_sub_tokens, num_heads, nope_dim)
 
-                        prev_p_bf16 = p_bf16
+                            def _store_first_prev(_pv=pv, _t0=prev_t0):
+                                o_acc_vmem_ref[pl.ds(_t0, q_sub_tokens), :, :] = (
+                                    _pv.reshape(q_sub_tokens, num_heads, nope_dim)
+                                )
+
+                            def _store_accum_prev(_pv=pv, _a=prev_alpha, _t0=prev_t0):
+                                o_prev = o_acc_vmem_ref[
+                                    pl.ds(_t0, q_sub_tokens), :, :
+                                ].reshape(q_sub_rows, nope_dim)
+                                o_acc_vmem_ref[pl.ds(_t0, q_sub_tokens), :, :] = (
+                                    _a * o_prev + _pv
+                                ).reshape(q_sub_tokens, num_heads, nope_dim)
+
+                            pl.when(is_first)(_store_first_prev)
+                            pl.when(jnp.logical_not(is_first))(_store_accum_prev)
+
+                        prev_p = p_mat
                         prev_alpha = alpha
                         prev_t0 = t0
 
-                    assert prev_p_bf16 is not None and prev_alpha is not None
+                    assert prev_p is not None and prev_alpha is not None
                     pv = jnp.einsum(
                         "mn,nd->md",
-                        prev_p_bf16,
-                        v_bf16,
+                        prev_p,
+                        kv_v,
                         preferred_element_type=jnp.float32,
                     )
-                    o_prev = o_acc_vmem_ref[pl.ds(prev_t0, q_sub_tokens), :, :].reshape(
-                        q_sub_rows, nope_dim
-                    )
-                    o_acc_vmem_ref[pl.ds(prev_t0, q_sub_tokens), :, :] = (
-                        prev_alpha * o_prev + pv
-                    ).reshape(q_sub_tokens, num_heads, nope_dim)
+
+                    def _store_first_last(_pv=pv, _t0=prev_t0):
+                        o_acc_vmem_ref[pl.ds(_t0, q_sub_tokens), :, :] = _pv.reshape(
+                            q_sub_tokens, num_heads, nope_dim
+                        )
+
+                    def _store_accum_last(_pv=pv, _a=prev_alpha, _t0=prev_t0):
+                        o_prev = o_acc_vmem_ref[pl.ds(_t0, q_sub_tokens), :, :].reshape(
+                            q_sub_rows, nope_dim
+                        )
+                        o_acc_vmem_ref[pl.ds(_t0, q_sub_tokens), :, :] = (
+                            _a * o_prev + _pv
+                        ).reshape(q_sub_tokens, num_heads, nope_dim)
+
+                    pl.when(is_first)(_store_first_last)
+                    pl.when(jnp.logical_not(is_first))(_store_accum_last)
 
             return 0
 
@@ -1282,36 +1566,53 @@ def _union_attention_pallas_kernel(
             jnp.int32, eye_shape, 1
         )
         for sg in range(num_subgroups):
-            for qs in range(q_sub_iters):
-                t0 = sg * subgroup_q + qs * q_sub_tokens
-                m_fin = m_vmem_ref[sg, qs]
-                l_fin = l_vmem_ref[sg, qs]
-                has_mass = l_fin > 0.0
-                l_safe = jnp.where(has_mass, l_fin, 1.0)
-                o_raw = o_acc_vmem_ref[pl.ds(t0, q_sub_tokens), :, :].reshape(
-                    q_sub_rows, nope_dim
+            sg_has_any = sg_ends_ref[c, sg] > sg_starts_ref[c, sg]
+
+            def _fin_active(sg=sg):
+                for qs in range(q_sub_iters):
+                    t0 = sg * subgroup_q + qs * q_sub_tokens
+                    m_fin = m_vmem_ref[sg, qs]
+                    l_fin = jnp.sum(l_lanes_vmem_ref[sg, qs], axis=1, keepdims=True)
+                    has_mass = l_fin > 0.0
+                    l_safe = jnp.where(has_mass, l_fin, 1.0)
+                    o_raw = o_acc_vmem_ref[pl.ds(t0, q_sub_tokens), :, :].reshape(
+                        q_sub_rows, nope_dim
+                    )
+                    if o_final_scale != 1.0:
+                        o_raw = o_raw * o_final_scale
+                    o_norm = (
+                        lax.div(o_raw, l_safe)
+                        if q_dtype == jnp.float32
+                        else o_raw * pl.reciprocal(l_safe, approx=True)
+                    )
+                    o_norm = jnp.where(has_mass, o_norm, 0.0).astype(q_dtype)
+                    q_nope_vmem_ref[pl.ds(t0, q_sub_tokens), :, :] = o_norm.reshape(
+                        q_sub_tokens, num_heads, nope_dim
+                    )
+
+                    lse_col = jnp.where(
+                        has_mass, m_fin * _LN2 + jnp.log(l_safe), -jnp.inf
+                    )
+                    for qi in range(q_sub_tokens):
+                        col = lse_col[pl.ds(qi * num_heads, num_heads), :]
+                        row = jnp.max(
+                            jnp.where(eye, jnp.broadcast_to(col, eye_shape), -jnp.inf),
+                            axis=0,
+                            keepdims=True,
+                        )
+                        blse_vmem_ref[pl.ds(t0 + qi, 1), :] = row
+
+            def _fin_empty(sg=sg):
+                t0 = sg * subgroup_q
+                q_nope_vmem_ref[pl.ds(t0, subgroup_q), :, :] = jnp.zeros(
+                    (subgroup_q, num_heads, nope_dim), dtype=q_dtype
                 )
-                if k_scale != 1.0:
-                    o_raw = o_raw * k_scale
-                o_norm = (
-                    lax.div(o_raw, l_safe)
-                    if q_dtype == jnp.float32
-                    else o_raw * pl.reciprocal(l_safe, approx=True)
-                )
-                o_norm = jnp.where(has_mass, o_norm, 0.0).astype(q_dtype)
-                q_nope_vmem_ref[pl.ds(t0, q_sub_tokens), :, :] = o_norm.reshape(
-                    q_sub_tokens, num_heads, nope_dim
+                blse_vmem_ref[pl.ds(t0, subgroup_q), :] = jnp.full(
+                    (subgroup_q, num_heads), -jnp.inf, dtype=jnp.float32
                 )
 
-                lse_col = jnp.where(has_mass, m_fin * _LN2 + jnp.log(l_safe), -jnp.inf)
-                for qi in range(q_sub_tokens):
-                    col = lse_col[pl.ds(qi * num_heads, num_heads), :]
-                    row = jnp.max(
-                        jnp.where(eye, jnp.broadcast_to(col, eye_shape), -jnp.inf),
-                        axis=0,
-                        keepdims=True,
-                    )
-                    blse_vmem_ref[pl.ds(t0 + qi, 1), :] = row
+            pl.when(sg_has_any)(_fin_active)
+            pl.when(jnp.logical_not(sg_has_any))(_fin_empty)
 
         cp_o = pltpu.make_async_copy(
             q_nope_vmem_ref,
@@ -1339,8 +1640,10 @@ def _run_union_tile_tpu(
     cache_kv_nope: jax.Array,
     cache_kv_rope: jax.Array | None,
     tile_phys: jax.Array,  # i32[mega_chunks, u_tile]
-    tile_masks: jax.Array,  # u32[mega_chunks, num_subgroups, u_tile]
+    tile_masks: jax.Array,  # u32[mega_chunks, mask_words, u_tile]
     tile_u_lens: jax.Array,  # i32[mega_chunks]
+    tile_sg_starts: jax.Array,  # i32[mega_chunks, num_subgroups]
+    tile_sg_ends: jax.Array,  # i32[mega_chunks, num_subgroups]
     *,
     mega_start_q: int,
     token_end: jax.Array,
@@ -1350,6 +1653,7 @@ def _run_union_tile_tpu(
     subgroup_q: int,
     kv_block: int,
     q_sub_tokens_override: int | None,
+    compute_mode: str,
     vmem_limit_bytes: int,
     unified: bool,
     sparsecore_gather_ring_slots: int,
@@ -1357,7 +1661,8 @@ def _run_union_tile_tpu(
 ) -> tuple[jax.Array, jax.Array]:
     """Gathers one `U_tile` slice via SparseCore and attends on TensorCore."""
     mega_chunks, u_tile = tile_phys.shape
-    num_subgroups = tile_masks.shape[1]
+    mask_words = tile_masks.shape[1]
+    num_subgroups = chunk_q // subgroup_q
     _, num_heads, nope_dim = q_nope.shape
     rope_dim = q_pe.shape[-1]
     mega_q = mega_chunks * chunk_q
@@ -1384,15 +1689,9 @@ def _run_union_tile_tpu(
     gathered_nope = gathered_nope.reshape(mega_chunks, u_tile, 128)
     gathered_rope = gathered_rope.reshape(mega_chunks, u_tile // rope_pack, 128)
 
-    max_kv_blocks = u_tile // kv_block
-    tile_active = jnp.any(
-        tile_masks.reshape(mega_chunks, num_subgroups, max_kv_blocks, kv_block) != 0,
-        axis=-1,
-    ).astype(jnp.int32)
-
-    if num_subgroups < 8:
+    if mask_words < 8:
         mask_padded = jnp.pad(
-            tile_masks, ((0, 0), (0, 8 - num_subgroups), (0, 0)), constant_values=0
+            tile_masks, ((0, 0), (0, 8 - mask_words), (0, 0)), constant_values=0
         )
     else:
         mask_padded = tile_masks
@@ -1400,19 +1699,21 @@ def _run_union_tile_tpu(
     if q_sub_tokens_override is not None:
         q_sub_tokens = min(subgroup_q, q_sub_tokens_override)
     else:
-        q_sub_tokens = min(subgroup_q, max(1, 256 // num_heads))
+        q_sub_tokens = min(subgroup_q, max(1, 512 // num_heads))
     while subgroup_q % q_sub_tokens != 0:
         q_sub_tokens //= 2
     q_sub_iters = subgroup_q // q_sub_tokens
     q_sub_rows = q_sub_tokens * num_heads
+    q_full_dtype = jnp.float8_e4m3fn if compute_mode == "fp8" else jnp.bfloat16
 
     scratch_shapes = [
         pltpu.VMEM((chunk_q, num_heads, nope_dim), q_nope.dtype),  # q_nope + bo
         pltpu.VMEM((chunk_q, num_heads, rope_dim), q_pe.dtype),  # q_pe
-        pltpu.VMEM((chunk_q, num_heads, 640), jnp.bfloat16),  # q_full
+        pltpu.VMEM((chunk_q, num_heads, 640), q_full_dtype),  # q_full
+        pltpu.VMEM((chunk_q, num_heads, 1), jnp.float32),  # q_scale
         pltpu.VMEM((chunk_q, num_heads, nope_dim), jnp.float32),  # o_acc
         pltpu.VMEM((num_subgroups, q_sub_iters, q_sub_rows, 1), jnp.float32),  # m
-        pltpu.VMEM((num_subgroups, q_sub_iters, q_sub_rows, 1), jnp.float32),  # l
+        pltpu.VMEM((num_subgroups, q_sub_iters, q_sub_rows, 128), jnp.float32),  # l
         pltpu.VMEM((2, kv_block, 128), jnp.uint32),  # bkv_nope_x2
         pltpu.VMEM((2, kv_block // rope_pack, 128), jnp.uint32),  # bkv_rope_x2
         pltpu.VMEM((2, 8, kv_block), jnp.uint32),  # bmask_x2
@@ -1421,7 +1722,8 @@ def _run_union_tile_tpu(
     ]
     scalar_prefetches = (
         tile_u_lens.astype(jnp.int32),
-        tile_active,
+        tile_sg_starts.astype(jnp.int32),
+        tile_sg_ends.astype(jnp.int32),
         jnp.array([mega_start_q, token_end], dtype=jnp.int32),
     )
     in_specs = [
@@ -1437,7 +1739,7 @@ def _run_union_tile_tpu(
     ]
     scope_name = (
         f"MLA-union-cq{chunk_q}_sq{subgroup_q}_ut{u_tile}_"
-        f"kb{kv_block}_qs{q_sub_tokens}_mc{mega_chunks}"
+        f"kb{kv_block}_qs{q_sub_tokens}_{compute_mode}_mc{mega_chunks}"
     )
     body = functools.partial(
         _union_attention_pallas_kernel,
@@ -1448,6 +1750,7 @@ def _run_union_tile_tpu(
         q_sub_tokens=q_sub_tokens,
         kv_block=kv_block,
         rope_pack=rope_pack,
+        compute_mode=compute_mode,
     )
     kernel = jax.named_scope(scope_name)(
         pl.pallas_call(
@@ -1526,13 +1829,29 @@ def _unpack_sc_cache_host_jax(
     return nope_fp8, rope_fp8
 
 
+def _unpack_submasks_for_ref(
+    tile_masks: jax.Array,  # u32[mega_chunks, mask_words, u_tile]
+    num_subgroups: int,
+) -> jax.Array:
+    """Expands packed 32-bit membership words to `[mega, num_subgroups, u_tile]`."""
+    lo = tile_masks[:, 0, :]
+    parts = [lo & jnp.uint32(0xFFFF)]
+    if num_subgroups >= 2:
+        parts.append(lo >> jnp.uint32(16))
+    if num_subgroups >= 4:
+        hi = tile_masks[:, 1, :]
+        parts.append(hi & jnp.uint32(0xFFFF))
+        parts.append(hi >> jnp.uint32(16))
+    return jnp.stack(parts, axis=1)
+
+
 def _run_union_tile_reference(
     q_nope: jax.Array,  # [total_tokens, H, 512]
     q_pe: jax.Array,  # [total_tokens, H, 64]
     cache_kv_nope: jax.Array,
     cache_kv_rope: jax.Array | None,
     tile_phys: jax.Array,  # i32[mega_chunks, u_tile]
-    tile_masks: jax.Array,  # u32[mega_chunks, num_subgroups, u_tile]
+    tile_masks: jax.Array,  # u32[mega_chunks, mask_words, u_tile]
     tile_u_lens: jax.Array,  # i32[mega_chunks]
     *,
     mega_start_q: int,
@@ -1547,7 +1866,7 @@ def _run_union_tile_reference(
     """Pure-JAX reference mirroring `_union_attention_pallas_kernel` on CPU."""
     del kv_block
     mega_chunks, u_tile = tile_phys.shape
-    num_subgroups = tile_masks.shape[1]
+    num_subgroups = chunk_q // subgroup_q
     _, num_heads, nope_dim = q_nope.shape
     mega_q = mega_chunks * chunk_q
     q_dtype = q_nope.dtype
@@ -1565,10 +1884,11 @@ def _run_union_tile_reference(
     qp_c = qp_slice.reshape(mega_chunks, num_subgroups, subgroup_q, num_heads, 64)
 
     scale_log2 = float(sm_scale * k_scale * _LOG2E)
+    sub_masks = _unpack_submasks_for_ref(tile_masks, num_subgroups)
     q_bits = (jnp.uint32(1) << jnp.arange(subgroup_q, dtype=jnp.uint32))[
         None, None, :, None
     ]
-    valid = ((tile_masks[:, :, None, :] & q_bits) != 0) & k_in_range[:, None, None, :]
+    valid = ((sub_masks[:, :, None, :] & q_bits) != 0) & k_in_range[:, None, None, :]
 
     scores = (
         jnp.einsum("csqhd,ckd->csqhk", qn_c.astype(jnp.float32), kv_nope_f32)
@@ -1631,7 +1951,7 @@ def supports_union_prefill(
     min_tokens: int = 128,
     chunk_q: int = UNION_CHUNK_Q,
 ) -> bool:
-    """Whether the token-level 16Q/64Q union prefill path applies cleanly."""
+    """Whether the token-level 16Q/32Q/64Q union prefill path applies cleanly."""
     if window_size is not None:
         return False
     if cache_layout not in (
@@ -1669,6 +1989,7 @@ def supports_union_prefill(
         "u_tile",
         "kv_block",
         "q_sub_tokens",
+        "compute_mode",
         "mega_chunks",
         "vmem_limit_bytes",
         "sparsecore_gather_ring_slots",
@@ -1696,6 +2017,7 @@ def sparse_mla_union_prefill(
     u_tile: int = UNION_U_TILE,
     kv_block: int = UNION_KV_BLOCK,
     q_sub_tokens: int | None = None,
+    compute_mode: str = "bf16",
     mega_chunks: int = UNION_MEGA_CHUNKS,
     vmem_limit_bytes: int = sparse_kernel.DEFAULT_VMEM_LIMIT_BYTES,
     sparsecore_gather_ring_slots: int = (
@@ -1704,7 +2026,7 @@ def sparse_mla_union_prefill(
     sparsecore_gather_step_rows: int | None = None,
     use_pallas: bool | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """Token-level 16Q Block Union + 64Q SC Chunk Dedup Sparse MLA Prefill."""
+    """Token-level 16Q Block Union + 32Q/64Q SC Chunk Dedup Sparse MLA Prefill."""
     unified = cache_layout == sparse_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
     page_size = cache_kv_nope.shape[1] * 8 // 9 if unified else cache_kv_nope.shape[1]
     total_num_pages = cache_kv_nope.shape[0]
@@ -1715,6 +2037,8 @@ def sparse_mla_union_prefill(
             f"u_tile ({u_tile}) must be divisible by kv_block ({kv_block}) and "
             f"{native_sc_gather.OCCURRENCES_PER_ATOM}"
         )
+    if kv_block % 128 != 0:
+        raise ValueError(f"kv_block ({kv_block}) must be divisible by 128")
 
     plan = (
         union_plan
@@ -1731,7 +2055,7 @@ def sparse_mla_union_prefill(
         )
     )
 
-    u_phys, u_masks, u_lens = plan
+    u_phys, u_masks, u_lens, sg_starts, sg_ends = plan
     num_chunks, u_cap = u_phys.shape
 
     padded_u_cap = int(cdiv(u_cap, u_tile)) * u_tile
@@ -1752,11 +2076,15 @@ def sparse_mla_union_prefill(
         m_phys: jax.Array,
         m_masks: jax.Array,
         m_lens: jax.Array,
+        m_sg_s: jax.Array,
+        m_sg_e: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
         start_u = tile_idx * jnp.int32(u_tile)
         t_phys = lax.dynamic_slice_in_dim(m_phys, start_u, u_tile, axis=1)
         t_masks = lax.dynamic_slice_in_dim(m_masks, start_u, u_tile, axis=2)
         t_lens = jnp.clip(m_lens - start_u, 0, u_tile).astype(jnp.int32)
+        t_sg_s = jnp.clip(m_sg_s - start_u, 0, u_tile).astype(jnp.int32)
+        t_sg_e = jnp.clip(m_sg_e - start_u, 0, u_tile).astype(jnp.int32)
         mega_start_q = mega_idx * eff_mega * chunk_q
         if run_pallas:
             return _run_union_tile_tpu(
@@ -1767,6 +2095,8 @@ def sparse_mla_union_prefill(
                 t_phys,
                 t_masks,
                 t_lens,
+                t_sg_s,
+                t_sg_e,
                 mega_start_q=mega_start_q,
                 token_end=token_end,
                 sm_scale=sm_scale,
@@ -1775,6 +2105,7 @@ def sparse_mla_union_prefill(
                 subgroup_q=subgroup_q,
                 kv_block=kv_block,
                 q_sub_tokens_override=q_sub_tokens,
+                compute_mode=compute_mode,
                 vmem_limit_bytes=vmem_limit_bytes,
                 unified=unified,
                 sparsecore_gather_ring_slots=sparsecore_gather_ring_slots,
@@ -1806,8 +2137,12 @@ def sparse_mla_union_prefill(
         m_phys = u_phys[c0:c1]
         m_masks = u_masks[c0:c1]
         m_lens = u_lens[c0:c1]
+        m_sg_s = sg_starts[c0:c1]
+        m_sg_e = sg_ends[c0:c1]
 
-        out_acc, lse_acc = _run_tile(m_idx, jnp.int32(0), m_phys, m_masks, m_lens)
+        out_acc, lse_acc = _run_tile(
+            m_idx, jnp.int32(0), m_phys, m_masks, m_lens, m_sg_s, m_sg_e
+        )
 
         max_u = jnp.max(m_lens)
         num_outer = jnp.asarray(cdiv(max_u, u_tile), dtype=jnp.int32)
@@ -1819,11 +2154,15 @@ def sparse_mla_union_prefill(
             _m_phys=m_phys,
             _m_masks=m_masks,
             _m_lens=m_lens,
+            _m_sg_s=m_sg_s,
+            _m_sg_e=m_sg_e,
             _num_outer=num_outer,
         ):
             def _tile_step(t_idx, state):
                 cur_o, cur_lse = state
-                t_o, t_lse = _run_tile(_m_idx, t_idx, _m_phys, _m_masks, _m_lens)
+                t_o, t_lse = _run_tile(
+                    _m_idx, t_idx, _m_phys, _m_masks, _m_lens, _m_sg_s, _m_sg_e
+                )
                 return _merge_tile_lse(cur_o, cur_lse, t_o, t_lse)
 
             return lax.fori_loop(jnp.int32(1), _num_outer, _tile_step, carry)

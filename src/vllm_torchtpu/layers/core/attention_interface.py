@@ -1195,6 +1195,28 @@ def sparse_mla_attention_unified(
         chunk_kwargs["gather_and_attention_chunk_size"] = 128
         split_q = True
 
+    # Compute (or trace-reuse across shared-indexer layers) the union plan
+    # outside shard_map so all layers sharing the same topk_indices tracer
+    # execute `sc_mla_union_bitset` once per full-indexer anchor.
+    union_plan_arg: Any = None
+    if use_union_prefill:
+        assert topk_indices is not None
+        union_plan_arg = sparse_mla_union_kernel.prepare_union_plan_for_step(
+            topk_indices,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            page_size=kv_cache.shape[1] * 8 // 9,
+            total_num_pages=kv_cache.shape[0],
+            chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
+        )
+        in_specs = (
+            *in_specs,
+            sparse_mla_union_kernel.UnionPlan(
+                P(None), P(None), P(None), P(None), P(None)
+            ),
+        )
+
     def _local(
         ql_nope,
         q_pe,
@@ -1206,6 +1228,7 @@ def sparse_mla_attention_unified(
         block_tables_,
         query_start_loc_,
         request_distribution_,
+        *extra_args,
     ):
         if not skip_kv_update:
             kv_cache = sparse_mla_write_unified_kv_shard(
@@ -1218,6 +1241,7 @@ def sparse_mla_attention_unified(
                 spec=spec,
             )
         if use_union_prefill:
+            plan_ = extra_args[0]
             res = sparse_mla_union_kernel.sparse_mla_union_prefill(
                 ql_nope,
                 q_pe,
@@ -1227,6 +1251,7 @@ def sparse_mla_attention_unified(
                 block_tables_,
                 query_start_loc_,
                 request_distribution_,
+                union_plan=plan_,
                 sm_scale=sm_scale or 1.0,
                 k_scale=dequant_scale,
                 return_lse=return_lse,
@@ -1234,6 +1259,7 @@ def sparse_mla_attention_unified(
                 chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
                 u_tile=envs.TPU_SPARSE_MLA_UNION_U_TILE,
                 kv_block=envs.TPU_SPARSE_MLA_UNION_KV_BLOCK,
+                compute_mode=envs.TPU_SPARSE_MLA_UNION_COMPUTE_MODE,
                 sparsecore_gather_ring_slots=chunk_kwargs[
                     "sparsecore_gather_ring_slots"
                 ],
@@ -1287,11 +1313,7 @@ def sparse_mla_attention_unified(
         out_slice = res[..., :lkv_dim]
         return (out_slice,) if skip_kv_update else (out_slice, kv_cache)
 
-    results = jax.jit(
-        shard_map.shard_map(
-            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
-        )
-    )(
+    call_args: tuple[Any, ...] = (
         ql_nope,
         q_pe,
         kv_c_arg,
@@ -1303,6 +1325,13 @@ def sparse_mla_attention_unified(
         query_start_loc,
         request_distribution,
     )
+    if use_union_prefill:
+        call_args = (*call_args, union_plan_arg)
+    results = jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(*call_args)
     if skip_kv_update and return_lse:
         output, lse = results
         return output, lse
@@ -1884,6 +1913,25 @@ def sparse_mla_attention(
         chunk_kwargs["gather_and_attention_chunk_size"] = 128
         split_q = True
 
+    union_plan_arg_split: Any = None
+    if use_union_prefill:
+        assert topk_indices is not None
+        union_plan_arg_split = sparse_mla_union_kernel.prepare_union_plan_for_step(
+            topk_indices,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            page_size=kv_cache_nope.shape[1],
+            total_num_pages=kv_cache_nope.shape[0],
+            chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
+        )
+        in_specs = (
+            *in_specs,
+            sparse_mla_union_kernel.UnionPlan(
+                P(None), P(None), P(None), P(None), P(None)
+            ),
+        )
+
     def _sparse_mla_ragged_paged_attention(
         ql_nope,
         q_pe,
@@ -1896,6 +1944,7 @@ def sparse_mla_attention(
         block_tables_,
         query_start_loc_,
         request_distribution_,
+        *extra_args,
     ):
         if not skip_kv_update:
             kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
@@ -1910,6 +1959,7 @@ def sparse_mla_attention(
                 rope_spec=rope_spec,
             )
         if use_union_prefill:
+            plan_ = extra_args[0]
             res = sparse_mla_union_kernel.sparse_mla_union_prefill(
                 ql_nope,
                 q_pe,
@@ -1919,6 +1969,7 @@ def sparse_mla_attention(
                 block_tables_,
                 query_start_loc_,
                 request_distribution_,
+                union_plan=plan_,
                 sm_scale=sm_scale or 1.0,
                 k_scale=dequant_scale,
                 return_lse=return_lse,
@@ -1926,6 +1977,7 @@ def sparse_mla_attention(
                 chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
                 u_tile=envs.TPU_SPARSE_MLA_UNION_U_TILE,
                 kv_block=envs.TPU_SPARSE_MLA_UNION_KV_BLOCK,
+                compute_mode=envs.TPU_SPARSE_MLA_UNION_COMPUTE_MODE,
                 sparsecore_gather_ring_slots=chunk_kwargs[
                     "sparsecore_gather_ring_slots"
                 ],
@@ -2026,15 +2078,7 @@ def sparse_mla_attention(
             else (out_slice, kv_cache_nope, kv_cache_rope)
         )
 
-    results = jax.jit(
-        shard_map.shard_map(
-            _sparse_mla_ragged_paged_attention,
-            mesh=mesh,
-            in_specs=in_specs,
-            out_specs=out_specs,
-            check_rep=False,
-        )
-    )(
+    split_call_args: tuple[Any, ...] = (
         ql_nope,
         q_pe,
         kv_c_arg,
@@ -2047,6 +2091,17 @@ def sparse_mla_attention(
         query_start_loc,
         request_distribution,
     )
+    if use_union_prefill:
+        split_call_args = (*split_call_args, union_plan_arg_split)
+    results = jax.jit(
+        shard_map.shard_map(
+            _sparse_mla_ragged_paged_attention,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            check_rep=False,
+        )
+    )(*split_call_args)
     if skip_kv_update and return_lse:
         output, lse = results
         return output, lse

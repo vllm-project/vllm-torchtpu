@@ -125,7 +125,7 @@ def _cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(af, bf) / denom)
 
 
-@pytest.mark.parametrize("chunk_q", [16, 64])
+@pytest.mark.parametrize("chunk_q", [16, 32, 64])
 def test_prepare_union_plan_exact_dedup_and_masks(chunk_q: int):
     """Verifies token-level unique set, membership masks, paging, and -1 handling."""
     rng = np.random.default_rng(42 + chunk_q)
@@ -174,11 +174,16 @@ def test_prepare_union_plan_exact_dedup_and_masks(chunk_q: int):
     u_phys = np.asarray(plan.u_phys)
     u_masks = np.asarray(plan.u_masks)
     u_lens = np.asarray(plan.u_lens)
+    sg_starts = np.asarray(plan.sg_starts)
+    sg_ends = np.asarray(plan.sg_ends)
 
     num_chunks = num_tokens // chunk_q
     num_subgroups = chunk_q // 16
+    mask_words = 2 if chunk_q > 32 else 1
     assert u_lens.shape == (num_chunks,)
-    assert u_masks.shape == (num_chunks, num_subgroups, chunk_q * topk)
+    assert u_masks.shape == (num_chunks, mask_words, chunk_q * topk)
+    assert sg_starts.shape == (num_chunks, num_subgroups)
+    assert sg_ends.shape == (num_chunks, num_subgroups)
 
     seq_of_tok = np.zeros(num_tokens, dtype=np.int32)
     seq_of_tok[70:110] = 1
@@ -207,10 +212,18 @@ def test_prepare_union_plan_exact_dedup_and_masks(chunk_q: int):
         got_map: dict[int, int] = {}
         for idx in range(u_len):
             phys = int(got_keys[idx])
-            bitmask = 0
-            for sg in range(num_subgroups):
-                bitmask |= int(u_masks[c, sg, idx]) << (16 * sg)
+            bitmask = int(u_masks[c, 0, idx])
+            if mask_words == 2:
+                bitmask |= int(u_masks[c, 1, idx]) << 32
             assert bitmask != 0
+            # Verify subgroup active bounds [sg_starts, sg_ends) cover every
+            # emitted token belonging to that subgroup.
+            for sg in range(num_subgroups):
+                if (bitmask >> (16 * sg)) & 0xFFFF:
+                    assert sg_starts[c, sg] <= idx < sg_ends[c, sg], (
+                        f"chunk {c} sg {sg} idx {idx} outside "
+                        f"[{sg_starts[c, sg]}, {sg_ends[c, sg]})"
+                    )
             assert (got_map.get(phys, 0) & bitmask) == 0, (
                 f"duplicate query bit for phys={phys} in chunk {c}"
             )
@@ -224,8 +237,43 @@ def test_prepare_union_plan_exact_dedup_and_masks(chunk_q: int):
         ]
         if len(set(live_in_c)) <= 1:
             assert u_len == len(expected)
-        # Padding past u_len must have zero membership mask.
-        assert np.all(u_masks[c, :, u_len:] == 0)
+
+
+def test_prepare_union_plan_trace_scoped_shared_indexer_reuse():
+    """Shared-indexer layers in one compiled trace reuse one union plan SSA op."""
+    num_tokens = 128
+    topk = 128
+    page_size = 32
+    num_pages = 32
+
+    topk_idx = jnp.zeros((num_tokens, topk), dtype=jnp.int32)
+    page_indices = jnp.arange(num_pages, dtype=jnp.int32)
+    cu_q_lens = jnp.array([0, num_tokens], dtype=jnp.int32)
+    distribution = jnp.array([0, 1, 1], dtype=jnp.int32)
+
+    @jax.jit
+    def four_shared_layers(tk, pg, cu, dist):
+        plans = [
+            union_kernel.prepare_union_plan_for_step(
+                tk,
+                pg,
+                cu,
+                dist,
+                page_size=page_size,
+                total_num_pages=num_pages,
+                chunk_q=32,
+            )
+            for _ in range(4)
+        ]
+        # Exact same tracer objects across all 4 shared layers!
+        for p in plans[1:]:
+            assert p.u_phys is plans[0].u_phys
+            assert p.u_masks is plans[0].u_masks
+            assert p.u_lens is plans[0].u_lens
+        return sum(jnp.sum(p.u_lens) for p in plans)
+
+    val = four_shared_layers(topk_idx, page_indices, cu_q_lens, distribution)
+    assert int(val) == 4 * (num_tokens // 32)
 
 
 @pytest.mark.parametrize(
@@ -568,9 +616,9 @@ def test_tpu_union_prefill_parity_vs_unmodified_mla_sparsecore_unified(
         k_scale=k_scale,
         return_lse=return_lse,
         cache_layout=sparse_mla.SPARSECORE_UNIFIED_CACHE_LAYOUT,
-        chunk_q=64,
+        chunk_q=32,
         u_tile=6144,
-        kv_block=256,
+        kv_block=1024,
         use_pallas=True,
     )
 

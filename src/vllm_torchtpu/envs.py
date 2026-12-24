@@ -171,9 +171,10 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_UNIFIED_CACHE: bool = True
     TPU_SPARSE_MLA_UNION_PREFILL: bool = True
     TPU_SPARSE_MLA_UNION_MIN_TOKENS: int = 128
-    TPU_SPARSE_MLA_UNION_CHUNK_Q: int = 64
+    TPU_SPARSE_MLA_UNION_CHUNK_Q: int = 32
     TPU_SPARSE_MLA_UNION_U_TILE: int = 6144
-    TPU_SPARSE_MLA_UNION_KV_BLOCK: int = 512
+    TPU_SPARSE_MLA_UNION_KV_BLOCK: int = 1024
+    TPU_SPARSE_MLA_UNION_COMPUTE_MODE: str = "bf16"
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_P2P_WAIT_PULL_TIMEOUT: int = 120
     TPU_RAIDEN_STAGE3_STATUS_PROBE_S: float = 1.0
@@ -584,9 +585,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_SPARSE_MLA_UNION_PREFILL", default=True
     ),
     "TPU_SPARSE_MLA_UNION_MIN_TOKENS": env_int("TPU_SPARSE_MLA_UNION_MIN_TOKENS", 128),
-    "TPU_SPARSE_MLA_UNION_CHUNK_Q": env_int("TPU_SPARSE_MLA_UNION_CHUNK_Q", 64),
+    "TPU_SPARSE_MLA_UNION_CHUNK_Q": env_int("TPU_SPARSE_MLA_UNION_CHUNK_Q", 32),
     "TPU_SPARSE_MLA_UNION_U_TILE": env_int("TPU_SPARSE_MLA_UNION_U_TILE", 6144),
-    "TPU_SPARSE_MLA_UNION_KV_BLOCK": env_int("TPU_SPARSE_MLA_UNION_KV_BLOCK", 512),
+    "TPU_SPARSE_MLA_UNION_KV_BLOCK": env_int("TPU_SPARSE_MLA_UNION_KV_BLOCK", 1024),
+    "TPU_SPARSE_MLA_UNION_COMPUTE_MODE": lambda: os.getenv(
+        "TPU_SPARSE_MLA_UNION_COMPUTE_MODE", "bf16"
+    ).lower(),
     # JAX platform selection (e.g., "tpu", "cpu", "proxy")
     "JAX_PLATFORMS": lambda: os.getenv("JAX_PLATFORMS", "").lower(),
     # TPU accelerator type (e.g., "v5litepod-16", "v4-8")
