@@ -67,7 +67,7 @@ def ring_depths(B: int) -> tuple[int, int]:
         return 12, 10
     if B <= 48:
         return 6, 10
-    return (6, 4) if B <= 64 else (2, 3)
+    return (6, 6) if B <= 64 else (2, 3)
 
 
 def segment_tiles(
