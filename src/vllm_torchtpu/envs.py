@@ -452,6 +452,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON: float = 1.0
     VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S: float = 0.0
     VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS: int = 0
+    VLLM_TPU_PREFILL_TPOT_LONG_HOLD_MIN_DECODERS: int | None = None
+    VLLM_TPU_PREFILL_TPOT_LONG_HOLD_TOKENS: int = 8192
     VLLM_TPU_PREFILL_TPOT_LATE_S: float = 0.0
     VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS: int = 0
     VLLM_TPU_PREFILL_SHORT_MAX_WAIT_S: float = 0.0
@@ -3356,6 +3358,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of them. 0 (default): at any count.
     "VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS": env_nonnegative_int(
         "VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS", 0
+    ),
+    # PrefillSpacingScheduler: the TPOT target keeps holding long prompts
+    # (more than VLLM_TPU_PREFILL_TPOT_LONG_HOLD_TOKENS prompt tokens left to
+    # compute) while more than this many requests decode, below
+    # VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS: there a hold step runs every
+    # other prefill as without the hold, so only long prompts wait. Unset
+    # (default): the same as VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS.
+    "VLLM_TPU_PREFILL_TPOT_LONG_HOLD_MIN_DECODERS": env_optional_int(
+        "VLLM_TPU_PREFILL_TPOT_LONG_HOLD_MIN_DECODERS"
+    ),
+    # PrefillSpacingScheduler: prompt tokens left to compute above which
+    # VLLM_TPU_PREFILL_TPOT_LONG_HOLD_MIN_DECODERS holds a prompt.
+    "VLLM_TPU_PREFILL_TPOT_LONG_HOLD_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_TPOT_LONG_HOLD_TOKENS", 8192
     ),
     # PrefillSpacingScheduler: a decoding request up to this many seconds past
     # its TPOT budget still holds prefill under VLLM_TPU_PREFILL_TPOT_TARGET_MS

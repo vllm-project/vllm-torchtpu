@@ -49,7 +49,12 @@ warmest-first admission, each step this scheduler:
   and none while a pending prefill arrived more than
   ``VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S`` ago (when set), nor while at most
   ``VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS`` requests decode (a prefill step
-  then stalls few of them, so held prompts run there). A request already
+  then stalls few of them, so held prompts run there), except that while more
+  than ``VLLM_TPU_PREFILL_TPOT_LONG_HOLD_MIN_DECODERS`` (when set lower) decode,
+  the hold still keeps waiting the prompts with more than
+  ``VLLM_TPU_PREFILL_TPOT_LONG_HOLD_TOKENS`` prompt tokens left to compute,
+  and only those: a held long prompt otherwise runs there as a train of full
+  chunks beside the few requests still decoding. A request already
   past its target is no longer protected, unless it is less than
   ``VLLM_TPU_PREFILL_TPOT_LATE_S`` past it: then it holds prefill, so a
   request decoding near the target rate is not abandoned to a train of long
@@ -369,6 +374,14 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.hold_horizon = envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON
         self.max_wait_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S
         self.hold_min_decoders = envs.VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS
+        # None: long prompts are held from the same decoder count as others.
+        self.long_hold_min_decoders = envs.VLLM_TPU_PREFILL_TPOT_LONG_HOLD_MIN_DECODERS
+        self.long_hold_tokens = envs.VLLM_TPU_PREFILL_TPOT_LONG_HOLD_TOKENS
+        # Whether the last hold decision holds only long prompts (few
+        # decoders), whether this step does, and how many steps did.
+        self._long_only_hold = False
+        self._long_only_step = False
+        self._long_only_steps = 0
         self.short_max_wait_s = envs.VLLM_TPU_PREFILL_SHORT_MAX_WAIT_S
         # Overdue short prompts this step prefills through a hold (None: not
         # such a step), and how many steps did.
@@ -782,12 +795,23 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         # Prefill tokens a priced TPOT hold lets through (0: none or no hold).
         fit = 0
         held = self.tpot_target_s > 0 and self._hold_for_tpot(decoders, queue)
+        # Whether only prefills of up to long_hold_tokens left run this step.
+        self._long_only_step = False
         if held:
-            fit = self._fit_tokens() if self.priced and not defer_debt else 0
-            spacing = not fit
+            if defer_debt:
+                fit = 0
+            elif self._long_only_hold:
+                self._long_only_step = True
+                self._long_only_steps += 1
+            else:
+                fit = self._fit_tokens() if self.priced else 0
+            spacing = not (fit or self._long_only_step)
         if (
             self.short_max_wait_s > 0
-            and (spacing or (held and fit < self.fit_bins[-1]))
+            and (
+                spacing
+                or (held and not self._long_only_step and fit < self.fit_bins[-1])
+            )
             and not throttle_prefills
         ):
             overdue = self._overdue_head(queue)
@@ -856,11 +880,12 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         now = time.monotonic()
         self._track_decoders(decoders, now)
         pending = bool(queue) or any(r.is_prefill_chunk for r in self.running)
-        hold = (
-            pending
-            and len(decoders) > self.hold_min_decoders
-            and self._short_of_slack(decoders, now)
-        )
+        floor = self.hold_min_decoders
+        long_floor = self.long_hold_min_decoders
+        if long_floor is not None:
+            floor = min(floor, max(long_floor, 0))
+        hold = pending and len(decoders) > floor and self._short_of_slack(decoders, now)
+        self._long_only_hold = hold and len(decoders) <= self.hold_min_decoders
         if hold and self.max_wait_s > 0 and self._waited_too_long(queue):
             hold = False
         if not hold:
@@ -1157,6 +1182,16 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             self._fit_used += num_new_tokens
         if (
             self._in_schedule
+            and self._long_only_step
+            and num_computed_tokens < request.num_prompt_tokens
+            and request.num_tokens - num_computed_tokens > self.long_hold_tokens
+            and not (running and self._is_exempt(request))
+        ):
+            # Long-only hold: a long prompt's chunks wait (long-output exempt
+            # chunks aside, as through every hold), shorter ones run.
+            num_new_tokens = 0
+        if (
+            self._in_schedule
             and self._tail_exempt is not None
             and num_computed_tokens < request.num_prompt_tokens
             and request.request_id not in self._tail_exempt
@@ -1267,6 +1302,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             if self.short_max_wait_s > 0:
                 logger.info(
                     "PrefillSpacingScheduler: short_overdue=%d", self._overdue_steps
+                )
+            if self._long_only_steps:
+                logger.info(
+                    "PrefillSpacingScheduler: long_only_holds=%d",
+                    self._long_only_steps,
                 )
             if self.tail_p > 0:
                 logger.info(

@@ -27,6 +27,7 @@ def _sched(target_ms=6.0, horizon=1.0, priced=False, max_wait_s=0.0):
     s.fit_bins = fit_bins(4096)
     s.fit_horizon = 1.0
     s.max_wait_s = max_wait_s
+    s.long_hold_min_decoders = None
     s._decode_t0 = {}
     s._tokens_per_step = 1.0
     s._slack_s = float("inf")
