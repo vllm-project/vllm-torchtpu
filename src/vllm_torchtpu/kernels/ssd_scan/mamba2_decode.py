@@ -516,8 +516,8 @@ def mamba2_decode_fits_vmem(vmem_bytes: int, vmem_capacity_bytes: int) -> bool:
     return vmem_bytes + _VMEM_HEADROOM_BYTES <= vmem_capacity_bytes
 
 
-# The resident kernel unrolls its per-row and per-slot scalar bookkeeping:
-# caps set at twice the largest shape measured (32 rows, 33 slots).
+# The resident kernel unrolls its per-row and per-slot scalar bookkeeping
+# (a few bundles each); larger shapes than these were never measured.
 _RESIDENT_MAX_ROWS = 64
 _RESIDENT_MAX_SLOTS = 128
 

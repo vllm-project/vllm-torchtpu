@@ -115,9 +115,9 @@ def test_pure_decode_kernel_matches_xla_path(
     ("num_tokens", "num_rows", "max_reqs", "num_slots", "expected"),
     [
         (32, 32, 32, 33, True),  # a full decode batch's program
-        (16, 16, 32, 33, False),  # rows cover too few slots
+        (16, 16, 32, 33, True),  # a smaller decode program
         (8192, 32, 32, 33, False),  # mixed-step program
-        (72, 72, 72, 129, False),  # more rows than the kernel unrolls
+        (72, 72, 72, 72, False),  # over the row cap
     ],
 )
 def test_decode_state_resident_selection(

@@ -93,14 +93,15 @@ def _decode_state_resident(
     """Whether ``mamba2_decode_step`` takes both caches whole in VMEM and
     updates each row in place, rather than copying rows through a VMEM ring.
 
-    That kernel computes every row and copies every slot no live row writes,
-    so it is chosen only where pure-decode steps run full: in programs no
-    larger than a full decode batch (``num_tokens <= max_reqs``) whose rows
-    can cover more than half the slots. Measured on NemotronH (TP8, 33 slots,
-    23 layers per decode step): the 32-token program gains 35 us per step;
-    the 16-token program loses ~60 us per step with 1-8 live rows.
+    Only in programs no larger than a full decode batch (``num_tokens <=
+    max_reqs``): larger ones take the decode branch for no step, and their
+    prefill branch is the program's cost. Measured on NemotronH (TP8, 33
+    slots, 23 layers per decode step, full-depth microbenchmark): the Mamba
+    decode kernels take 223 -> 147 us per step with 32 live rows, 138 -> 111
+    with 16, 94 -> 88 with 8, and 84 -> 93 with 1 (the copies of the slots no
+    live row wrote).
     """
-    if projected_states.shape[0] > max_reqs or 2 * num_rows <= recurrent_state.shape[0]:
+    if projected_states.shape[0] > max_reqs:
         return False
     if interpret:  # CPU tests: no TPU VMEM to fit
         return True
