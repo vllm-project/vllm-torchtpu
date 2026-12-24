@@ -1595,8 +1595,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             )
 
             if moe_prefill_one_core_supported(self):
-                # Admitted at load (TP1, no EP, collectives not owned): the
-                # routed experts of every bucket, by token count, as
+                # Admitted at load (every routed expert local, collectives not
+                # owned): the routed experts of every bucket, by token count, as
                 # fused_moe_gmm's output would be.
                 return moe_prefill_one_core(self, layer, x, topk_weights, topk_ids)
 

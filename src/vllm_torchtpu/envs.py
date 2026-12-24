@@ -1857,9 +1857,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a16", ["w4a16", "w4a8"]
     ),
     # Serve prefill / mixed buckets of at least
-    # FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS tokens on MoE layers that run
-    # TP1 with no EP (e.g. one chip per pipeline stage) and hold unpacked
-    # K-major FP4 routed experts with the one-core W4A8 build of
+    # FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS tokens on MoE layers that hold
+    # every routed expert (TP1 or TP with no EP or EP size 1, e.g. one chip or
+    # one TP group per pipeline stage; under TP each rank's I-slice) as unpacked
+    # K-major FP4, with the one-core W4A8 build of
     # fused_moe_prefill_nvfp4 (layers/adapter/moe_prefill_one_core.py) instead
     # of the GMM W4A16 path; smaller buckets keep the GMM path. Each stage logs
     # its admission ("one-core MoE prefill: armed A/M ..."). Default off.

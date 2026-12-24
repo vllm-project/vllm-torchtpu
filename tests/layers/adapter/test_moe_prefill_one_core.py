@@ -7,7 +7,8 @@ The kernel itself is tested in tests/kernels/test_fused_moe_prefill_nvfp4_one_co
 GMM path's kernels do not run on CPU). Here the two branches of the op's body are
 stubbed, which is enough to pin what the bridge decides:
 
-  - admission: a TP1 layer with unpacked FP4 experts is armed, and each condition
+  - admission: a layer holding every routed expert as unpacked FP4 (TP1, or TP2
+    under EP size 1 as TPU_MOE_EP_TP_SIZE leaves it) is armed, and each condition
     alone refuses it, by name;
   - the body's branch by static token count, at the default and other
     FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS, and the exact arguments each
@@ -71,7 +72,7 @@ def _layer(**over):
     """A routed-experts layer as J6p's load leaves it at TP1: unpacked K-major
     FP4 experts ([E, H, 2I] / [E, I, H] as float4_e2m1fn_x2 pairs) and 4D float32
     block-512 scales."""
-    pc = SimpleNamespace(use_ep=False, tp_size=1, pcp_size=1, sp_size=1)
+    pc = SimpleNamespace(use_ep=False, ep_size=1, tp_size=1, pcp_size=1, sp_size=1)
     layer = SimpleNamespace(
         moe_config=SimpleNamespace(moe_parallel_config=pc, experts_per_token=TOPK),
         w13_weight=torch.empty((E, H, INTER), dtype=FP4_X2),
@@ -83,7 +84,7 @@ def _layer(**over):
         _experts_start=None,
     )
     for k, v in over.items():
-        if k in ("use_ep", "tp_size", "pcp_size", "sp_size"):
+        if k in ("use_ep", "ep_size", "tp_size", "pcp_size", "sp_size"):
             setattr(pc, k, v)
         else:
             setattr(layer, k, v)
@@ -183,12 +184,28 @@ def test_admits_tp1_unpacked_fp4_layer_and_probes_the_kernel(kernel, captured_ja
     assert captured_jax_op[0].fake(hidden).shape == hidden.shape
 
 
+@needs_fp4
+@pytest.mark.parametrize(
+    "over,use_ep",
+    [({"tp_size": 2}, False), ({"tp_size": 2, "use_ep": True, "ep_size": 1}, True)],
+    ids=["tp2", "ep1xtp2"],
+)
+def test_admits_a_tp_slice_of_every_expert(kernel, captured_jax_op, over, use_ep):
+    """Under TP each rank holds an I-slice of all experts (flat TP, or EP size 1
+    from TPU_MOE_EP_TP_SIZE over the whole TP group): the op returns the rank's
+    partial, which the runner all-reduces as it does fused_moe_gmm's, and the
+    GMM buckets keep fused_moe_gmm's use_ep."""
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    assert mod.arm_moe_prefill_one_core(qm, _layer(**over), activation="silu")
+    _, statics = getattr(qm, mod._STATICS_ATTR)
+    assert statics == mod._gmm_statics(topk=TOPK, activation="silu", use_ep=use_ep)
+
+
 def _refusal_cases():
     fp8 = torch.float8_e4m3fn
     return [
         ("adaptive", {}, {"_use_adaptive_fused_moe": True}, "adaptive fused MoE"),
-        ("ep", {"use_ep": True}, {}, "needs TP1 with no EP"),
-        ("tp2", {"tp_size": 2}, {}, "needs TP1 with no EP"),
+        ("ep2", {"use_ep": True, "ep_size": 2}, {}, "needs every routed expert"),
         ("pcp", {"pcp_size": 2}, {}, "needs no PCP / SP"),
         ("sp", {"sp_size": 2}, {}, "needs no PCP / SP"),
         ("bias", {"w13_bias": torch.zeros(1)}, {}, "routed expert biases"),
@@ -323,18 +340,24 @@ def test_body_branches_on_the_bucket(
 def test_gmm_branch_uses_fused_moe_gmms_own_statics(captured_jax_op, monkeypatch):
     """Buckets at or below the gate run what fused_moe_gmm runs: the same
     function with the same statics, for the settings J6p serves and others."""
-    for skip, sortfree, sparse in ((True, "1", False), (False, "0", True)):
+    for skip, sortfree, sparse, use_ep in (
+        (True, "1", False, False),
+        (False, "0", True, False),
+        (True, "1", True, True),
+    ):
         monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1" if skip else "0")
         monkeypatch.setenv("TPU_MOE_ONEHOT_SORTFREE", sortfree)
         monkeypatch.setenv("USE_MOE_SPARSE_CORE", "1" if sparse else "0")
         monkeypatch.setattr(fused_moe_mod, "_fused_moe_kernel_cache", {})
         fused_moe_mod._get_fused_moe_custom_op(
-            topk=TOPK, activation="silu", use_ep=False, rhs_quant_dtype=None
+            topk=TOPK, activation="silu", use_ep=use_ep, rhs_quant_dtype=None
         )
         served = captured_jax_op[-1].fn
         assert isinstance(served, functools.partial)
         assert served.func is mod.fused_moe_func
-        assert served.keywords == mod._gmm_statics(topk=TOPK, activation="silu")
+        assert served.keywords == mod._gmm_statics(
+            topk=TOPK, activation="silu", use_ep=use_ep
+        )
 
 
 def test_trace_record_counts_new_op_shapes(kernel, gmm):
@@ -398,6 +421,24 @@ def test_prequant_body_gives_the_kernel_the_norms_rows(kernel, gmm):
             args, kwargs = gmm[-1]
             assert args[0] is x and args[9] is es and kwargs == statics
     assert len(kernel.calls) == 2 and len(gmm) == 2
+
+
+@needs_fp4
+@pytest.mark.parametrize(
+    "attr", ["_moe_tp_decode_nvfp4_op", "_moe_tp_decode_op"], ids=["nvfp4", "fp8"]
+)
+def test_no_norm_pairing_when_a_tp_decode_op_takes_the_layer(
+    kernel, captured_jax_op, attr
+):
+    """A TP layer the one-core op admits may also be armed by moe_tp_decode(_nvfp4),
+    which apply_monolithic dispatches first: the norm must not hand the one-core
+    op rows that the other op would receive."""
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    layer = _layer(quant_method=qm, tp_size=2)
+    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+    setattr(qm, attr, object())
+    assert mod.arm_prequant_op(layer) is None
+    assert getattr(qm, mod._OP_PREQUANT_ATTR, None) is None
 
 
 @needs_fp4
@@ -541,12 +582,12 @@ def test_a_refusal_is_logged_at_load(kernel, monkeypatch):
     lines = _fake_logger(monkeypatch)
     assert not mod.arm_moe_prefill_one_core(
         SimpleNamespace(_use_adaptive_fused_moe=False),
-        _layer(tp_size=2),
+        _layer(use_ep=True, ep_size=2),
         activation="silu",
     )
     ((level, args),) = lines
     assert level == "warning" and args[1:3] == (1, 0)
-    assert args[3].startswith("needs TP1 with no EP")
+    assert args[3].startswith("needs every routed expert")
 
 
 def test_body_runs_under_jit_with_a_static_branch(kernel, gmm):

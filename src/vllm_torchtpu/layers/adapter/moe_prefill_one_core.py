@@ -18,12 +18,19 @@ returns them and ``routed_scale`` 1.0, so the routed scaling factor stays with
 the runner, which applies it to the output of either branch. The shared expert
 stays on the runner too.
 
-A layer is admitted at load (``arm_moe_prefill_one_core``) when it runs TP1
-with no EP, PCP or SP, its MoE path does not own collectives, it has no routed
-biases, its activation is SiLU, its routed experts are unpacked K-major FP4
-(``float4_e2m1fn_x2``) with 4D float32 block scales, and the kernel's own
-admission accepts its shapes. The admission reads the layer's tensors and
-parallel config, not the requantization record or the requantization flags.
+A layer is admitted at load (``arm_moe_prefill_one_core``) when every routed
+expert is on this rank (no EP, or EP of size 1 as ``TPU_MOE_EP_TP_SIZE`` leaves
+it when it spans the whole TP group) and it runs no PCP or SP, its MoE path does
+not own collectives, it has no routed biases, its activation is SiLU, its routed
+experts are unpacked K-major FP4 (``float4_e2m1fn_x2``) with 4D float32 block
+scales, and the kernel's own admission accepts its shapes. Under TP > 1 each
+rank holds an I-slice of every expert, so the op returns this rank's partial
+sum, which the runner all-reduces over TP (or, with DP folded into the MoE TP
+size, combines) as it does ``fused_moe_gmm``'s. Each rank keeps TP1's per-row
+intermediate requant per I-chunk (the kernel's admission requires ``i_chunk`` to
+divide the local I); the cross-rank sum is the runner's BF16 all-reduce. The
+admission reads the layer's tensors and parallel config, not the
+requantization record or the requantization flags.
 """
 
 import collections
@@ -80,13 +87,14 @@ def _sds(t: torch.Tensor):
     return tensor_sds(t)
 
 
-def _gmm_statics(*, topk: int, activation: str) -> dict[str, Any]:
-    """The statics ``fused_moe_gmm`` builds its op with, for a non-EP layer
-    with unpacked FP4 weights (``rhs_quant_dtype`` None)."""
+def _gmm_statics(*, topk: int, activation: str, use_ep: bool = False) -> dict[str, Any]:
+    """The statics ``fused_moe_gmm`` builds its op with, for a layer with
+    unpacked FP4 weights (``rhs_quant_dtype`` None); ``use_ep`` as it derives it
+    (the layer has an ``experts_start``)."""
     return {
         "topk": topk,
         "activation": activation,
-        "use_ep": False,
+        "use_ep": use_ep,
         "use_sparse_core": envs.USE_MOE_SPARSE_CORE,
         "onehot_moe_permute_threshold": resolve_onehot_permute_threshold(),
         "rhs_quant_dtype": None,
@@ -260,8 +268,8 @@ def admission_refusal(quant_method: Any, layer: Any, *, activation: str) -> str 
     if getattr(quant_method, "_use_adaptive_fused_moe", False):
         return "the adaptive fused MoE serves this layer"
     pc = layer.moe_config.moe_parallel_config
-    if pc.use_ep or pc.tp_size != 1:
-        return f"needs TP1 with no EP (tp {pc.tp_size}, use_ep {pc.use_ep})"
+    if pc.use_ep and pc.ep_size != 1:
+        return f"needs every routed expert on this rank (ep {pc.ep_size})"
     pcp, sp = getattr(pc, "pcp_size", 1), getattr(pc, "sp_size", 1)
     if pcp != 1 or sp != 1:
         return f"needs no PCP / SP (pcp {pcp}, sp {sp})"
@@ -324,7 +332,9 @@ def arm_moe_prefill_one_core(quant_method: Any, layer: Any, *, activation: str) 
         return False
     gate_edge = envs.bucket_gate_edge(envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS)
     statics = _gmm_statics(
-        topk=layer.moe_config.experts_per_token, activation=activation
+        topk=layer.moe_config.experts_per_token,
+        activation=activation,
+        use_ep=layer.moe_config.moe_parallel_config.use_ep,
     )
     setattr(quant_method, _OP_ATTR, _get_op(gate_edge, statics))
     setattr(quant_method, _STATICS_ATTR, (gate_edge, statics))
@@ -332,13 +342,30 @@ def arm_moe_prefill_one_core(quant_method: Any, layer: Any, *, activation: str) 
     return True
 
 
+def _taken_before_one_core(quant_method: Any) -> bool:
+    """Whether an op that ``apply_monolithic`` dispatches ahead of the one-core
+    branch also armed this layer (they arm after it, at load or later, and can
+    hold TP layers too): its rows then never reach the one-core op."""
+    from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+    from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
+    from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
+        moe_tp_decode_nvfp4_supported,
+    )
+
+    return (
+        fused_moe_ep_supported(quant_method)
+        or moe_tp_decode_supported(quant_method)
+        or moe_tp_decode_nvfp4_supported(quant_method)
+    )
+
+
 def arm_prequant_op(layer: Any) -> int | None:
     """``TPU_FUSED_ADD_RMSNORM_QUANT_MOE``: build (at load, outside Dynamo) the
     op of an armed layer that takes its norm's fp8 rows. Returns the token
     count above which it runs the one-core kernel on them, or ``None`` when
-    the layer is not armed."""
+    the layer is not armed, or another MoE op takes it first."""
     method = layer.quant_method
-    if not moe_prefill_one_core_supported(method):
+    if not moe_prefill_one_core_supported(method) or _taken_before_one_core(method):
         return None
     gate_edge, statics = getattr(method, _STATICS_ATTR)
     setattr(method, _OP_PREQUANT_ATTR, _get_op(gate_edge, statics, prequant=True))
@@ -387,8 +414,8 @@ def moe_prefill_one_core(
 
     experts_start = getattr(layer, "_experts_start", None)
     if experts_start is None:
-        # The GMM branch runs with use_ep False and never reads it, but the op
-        # needs a tensor to keep a fixed arity, as fused_moe_gmm does.
+        # A non-EP layer's GMM branch runs with use_ep False and never reads it,
+        # but the op needs a tensor to keep a fixed arity, as fused_moe_gmm does.
         experts_start = torch.zeros((), dtype=torch.int32, device=x.device)
     # TPU_FUSED_ADD_RMSNORM_QUANT_MOE: the norm that produced `x` left this
     # op's own row quantization of it, on the one-core buckets.
