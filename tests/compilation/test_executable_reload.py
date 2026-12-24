@@ -360,6 +360,38 @@ class TestReloadCompiledExecutable:
         assert any("Reloaded compiled executable" in m for m in messages)
         assert torch.equal(fn(torch.tensor([3, 4])), torch.tensor([30, 40]))
 
+    def test_compile_keyed_without_post_save_replay_still_reloads(
+        self, tmp_path, monkeypatch, reload_state
+    ):
+        """`replay_after_save=False` skips only the post-save replay: a new
+        CompileAndLoad is still released, Tier-1 cleared, and the executable
+        reloaded from the artifact just saved."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        monkeypatch.setattr(tpu_compiler, "_KEYED_RUNNABLES", {})
+        self._install(monkeypatch, _FakeTpuBackend(reload_state, 10))
+        reload_state.check_released_on_load = True
+
+        fn = _adaptor(tmp_path / "cache").compile_keyed(
+            torch.fx.symbolic_trace(lambda x: x),
+            [torch.tensor([3, 4])],
+            "helper_key",
+            replay_after_save=False,
+        )
+
+        assert all(leaf.released for leaf in reload_state.live_leaves)
+        assert reload_state.events == [
+            "pickle_dumps:c0_fw0",
+            "pickle_dumps:c0_fw1",
+            "pickle_dumps:c0_bw",
+            "clear_tier1_cache",
+            "pickle_loads:c0_fw0",
+            "pickle_loads:c0_fw1",
+            "pickle_loads:c0_bw",
+            "deserialize_entry",
+        ]
+        assert torch.equal(fn(torch.tensor([3, 4])), torch.tensor([30, 40]))
+
     def test_warm_load_replays_reloaded_handle_without_recompile(
         self, tmp_path, monkeypatch, reload_state
     ):

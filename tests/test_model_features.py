@@ -218,6 +218,24 @@ def test_graph_neutral_marker_is_read_only():
     assert model_features.GRAPH_NEUTRAL == {"compile_key": False}
 
 
+def test_internal_dcp_fine_prefix_stays_out_of_the_compile_cache_key(monkeypatch):
+    # The real fields are declared GRAPH_NEUTRAL, so turning them on keeps the
+    # TPU compile cache key.
+    from model_features_test_utils import turn_on
+
+    monkeypatch.setattr(model_features, "SharedFeatures", _REAL_FEATURES)
+    turn_on(
+        monkeypatch,
+        internal_dcp_fine_prefix=True,
+        internal_dcp_fine_prefix_seq_tail=True,
+    )
+    assert model_features.non_default() == {
+        "internal_dcp_fine_prefix": True,
+        "internal_dcp_fine_prefix_seq_tail": True,
+    }
+    assert model_features.compile_key_features() == {}
+
+
 def test_turn_on_goes_through_a_listed_directory(monkeypatch):
     from model_features_test_utils import TEST_ARCHITECTURE, turn_on
 
@@ -267,19 +285,31 @@ def _spy_entry(monkeypatch):
 
 def test_engine_core_configures_before_its_patches(monkeypatch):
     import vllm_torchtpu
+    from vllm_torchtpu import tpu_info
+
+    monkeypatch.setattr(tpu_info, "_accel_device_files", lambda: [])
+    monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 1)
 
     calls = _spy_entry(monkeypatch)
     cfg = _config()
+    cfg.additional_config = {tpu_info.TPU_NUM_CHIPS_KEY: 4}
     with pytest.raises(_Stop):
         vllm_torchtpu._run_engine_core_with_tpu_patches(vllm_config=cfg)
     assert calls == [("configure", cfg), ("apply", "engine_core")]
+    assert tpu_info.get_num_chips() == 4
 
 
 def test_worker_configures_before_its_patches(monkeypatch):
+    from vllm_torchtpu import tpu_info
     from vllm_torchtpu.worker.tpu_worker import TPUWorker
+
+    monkeypatch.setattr(tpu_info, "_accel_device_files", lambda: [])
+    monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 1)
 
     calls = _spy_entry(monkeypatch)
     cfg = _config()
+    cfg.additional_config = {tpu_info.TPU_NUM_CHIPS_KEY: 4}
     with pytest.raises(_Stop):
         TPUWorker(cfg, local_rank=0, rank=0, distributed_init_method="")
     assert calls == [("configure", cfg), ("apply", "worker_init")]
+    assert tpu_info.get_num_chips() == 4

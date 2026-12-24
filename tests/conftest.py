@@ -30,10 +30,15 @@ os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
 os.environ.setdefault("VLLM_DO_NOT_TRACK", "1")
 
+from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+from tests.cpu_memory import (
+    _reclaim_cpu_jax_memory,
+)
 
 
 def pytest_collection_modifyitems(items):
@@ -97,6 +102,15 @@ def _reset_compile_cache_key_registry():
     tpu_compiler._COMPILE_HASH_COMPUTED = computed
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _reclaim_cpu_memory_per_module() -> Iterator[None]:
+    """Clear JAX's caches after every module when XLA:CPU is the only backend, so a
+    CPU shard does not run out of JIT space. Root conftest because pytest 9.1 drops a
+    subdirectory conftest's fixtures when the file arguments re-enter its directory."""
+    yield
+    _reclaim_cpu_jax_memory()
+
+
 @pytest.fixture(autouse=True)
 def _reset_warning_once():
     """`warning_once` dedups by message for the life of the process, so without
@@ -140,6 +154,9 @@ def _reset_ep_device_placement():
         if ep_mesh is not None:
             ep_mesh._GATHERED_DEVICE_IDS.clear()
             ep_mesh._PLACEMENT_KEY_READ = False
+        tp_mesh = sys.modules.get("vllm_torchtpu.distributed.tp_mesh")
+        if tp_mesh is not None:
+            tp_mesh._MESH_CACHE.clear()
 
     reset()
     yield
@@ -160,6 +177,23 @@ def _reset_model_features():
         features = sys.modules.get("vllm_torchtpu.model_features")
         if features is not None:
             features.reset()
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_tpu_num_chips_override():
+    """Start and end every test without a process-local tpu_num_chips override.
+
+    Resets directly instead of through `monkeypatch`, for the reason given in
+    `_reset_ep_device_placement`."""
+
+    def reset():
+        tpu_info_mod = sys.modules.get("vllm_torchtpu.tpu_info")
+        if tpu_info_mod is not None:
+            tpu_info_mod.reset_num_chips_override()
 
     reset()
     yield
@@ -188,6 +222,7 @@ def raiden_pd_env(monkeypatch):
         "TPU_KV_RESHARD_TRANSPORT",
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_POOL_TAGS_PER_LAYER",
+        "TPU_RAIDEN_TRANSFER_PARALLELISM",
         *RAIDEN_PD_ADMISSION_FLAGS,
         *_REMOVED_KV_TRANSFER_ENVS,
     )
@@ -555,6 +590,7 @@ def fp8_moe_runner_kit(monkeypatch):
             self.topk_group = 1
             self.custom_routing_function = None
             self.capture_fn = None
+            self._tpu_routing_counts = None
             self.routed_scaling_factor = 1.0
             self.expert_placement_strategy = "linear"
             f8 = torch.float8_e4m3fn

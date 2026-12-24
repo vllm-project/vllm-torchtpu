@@ -87,37 +87,51 @@
 /tests/layers/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin @lk-chen @wenxindongwork
 
 # Model Implementations & Model Loader
-/src/vllm_torchtpu/models/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
-/tests/models/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
+# Umbrella fallback for new model folders, models/__init__.py, and legacy
+# files directly under models/vllm/ (and matching tests/models/ paths).
+/src/vllm_torchtpu/models/ @kyuyeunk @qizzzh @Nanfang-Li
+/tests/models/ @kyuyeunk @qizzzh @Nanfang-Li
 /tests/model_loader/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
 
+# Existing model directories (mamba keeps prior umbrella owners)
+/src/vllm_torchtpu/models/bailing_moe_v3/ @sixiang-google @guowei-dev @qizzzh @Nanfang-Li
+# TODO(Nanfang-Li): Replace this per-file rule with directory ownership when
+# the Bailing tests move to /tests/models/bailing_moe_v3/.
+/tests/models/test_bailing_moe_v3.py @sixiang-google @guowei-dev @qizzzh @Nanfang-Li
+/src/vllm_torchtpu/models/mamba/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
+/tests/models/mamba/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
+/src/vllm_torchtpu/models/vllm/kimi_k3/ @yiw-wang @qizzzh @Nanfang-Li @QiliangCui
+# TODO(Nanfang-Li): Remove this per-file rule when the Kimi test moves to
+# /tests/models/kimi_k3/, which already has directory owners.
+/tests/models/vllm/test_kimi_k3.py @yiw-wang @qizzzh @Nanfang-Li @QiliangCui
+
 # Kernels: Umbrella Fallback
-/src/vllm_torchtpu/kernels/ @kyuyeunk @qizzzh @bigeye @gxd3 @jrplatin @patemotter
-/tests/kernels/ @kyuyeunk @qizzzh @bigeye @gxd3 @jrplatin @patemotter
+/src/vllm_torchtpu/kernels/ @kyuyeunk @qizzzh @bigeye @gxd3 @jrplatin @patemotter @Nanfang-Li
+/tests/kernels/ @kyuyeunk @qizzzh @bigeye @gxd3 @jrplatin @patemotter @Nanfang-Li
 
 # Kernels: Ragged Paged Attention (RPA v2/v3)
-/src/vllm_torchtpu/kernels/ragged_paged_attention/ @kyuyeunk @qizzzh @bigeye @jrplatin @kwang3939
-/tests/kernels/test_rpa_*.py @kyuyeunk @qizzzh @bigeye @jrplatin @kwang3939
+/src/vllm_torchtpu/kernels/ragged_paged_attention/ @kyuyeunk @qizzzh @bigeye @jrplatin @kwang3939 @Nanfang-Li
+/tests/kernels/test_rpa_*.py @kyuyeunk @qizzzh @bigeye @jrplatin @kwang3939 @Nanfang-Li
 
 # Kernels: Multi-Head Latent Attention (MLA)
-/src/vllm_torchtpu/kernels/mla/ @kyuyeunk @qizzzh @bigeye @annyan09023 @lenscloth @pritha90 @m-liu @aaronndx
-/tests/kernels/test_*mla*.py @kyuyeunk @qizzzh @bigeye @annyan09023 @lenscloth @pritha90 @m-liu @aaronndx
-/tests/kernels/test_dsa_gather.py @kyuyeunk @qizzzh @bigeye @annyan09023 @lenscloth @pritha90 @m-liu @aaronndx
+/src/vllm_torchtpu/kernels/mla/ @kyuyeunk @qizzzh @bigeye @annyan09023 @lenscloth @pritha90 @m-liu @aaronndx @Nanfang-Li
+/tests/kernels/test_*mla*.py @kyuyeunk @qizzzh @bigeye @annyan09023 @lenscloth @pritha90 @m-liu @aaronndx @Nanfang-Li
+/tests/kernels/test_dsa_gather.py @kyuyeunk @qizzzh @bigeye @annyan09023 @lenscloth @pritha90 @m-liu @aaronndx @Nanfang-Li
 
 # Kernels: Fused MoE
-/src/vllm_torchtpu/kernels/fused_moe/ @kyuyeunk @qizzzh @bigeye @gxd3 @annyan09023 @helloworld1 @vanbasten23
-/tests/kernels/fused_moe/ @kyuyeunk @qizzzh @bigeye @gxd3 @annyan09023 @helloworld1 @vanbasten23
+/src/vllm_torchtpu/kernels/fused_moe/ @kyuyeunk @qizzzh @bigeye @gxd3 @annyan09023 @helloworld1 @vanbasten23 @Nanfang-Li
+/tests/kernels/fused_moe/ @kyuyeunk @qizzzh @bigeye @gxd3 @annyan09023 @helloworld1 @vanbasten23 @Nanfang-Li
 
 # Kernels: SparseCore Offload & Gather
-/src/vllm_torchtpu/kernels/sparse_core/ @kyuyeunk @qizzzh @bigeye @guowei-dev
-/tests/kernels/*ragged_gather*.py @kyuyeunk @qizzzh @bigeye @guowei-dev
+/src/vllm_torchtpu/kernels/sparse_core/ @kyuyeunk @qizzzh @bigeye @guowei-dev @Nanfang-Li
+/tests/kernels/*ragged_gather*.py @kyuyeunk @qizzzh @bigeye @guowei-dev @Nanfang-Li
 
 # Kernels: Pallas Collectives
-/src/vllm_torchtpu/kernels/collectives/ @kyuyeunk @qizzzh @bigeye @jparkerh @guowei-dev
-/tests/kernels/test_*collective*.py @kyuyeunk @qizzzh @bigeye @jparkerh @guowei-dev
+/src/vllm_torchtpu/kernels/collectives/ @kyuyeunk @qizzzh @bigeye @jparkerh @guowei-dev @Nanfang-Li
+/tests/kernels/test_*collective*.py @kyuyeunk @qizzzh @bigeye @jparkerh @guowei-dev @Nanfang-Li
 
 # Kernels: Causal Conv1D
-/src/vllm_torchtpu/kernels/causal_conv1d/ @kyuyeunk @qizzzh @bigeye @helloworld1 @jrplatin @ShobhitBehl
+/src/vllm_torchtpu/kernels/causal_conv1d/ @kyuyeunk @qizzzh @bigeye @helloworld1 @jrplatin @ShobhitBehl @Nanfang-Li
 
 # Kernels: Gated Delta Net (GDN)
 /src/vllm_torchtpu/kernels/gdn/ @mhhuang-machine @annyan09023 @kyuyeunk @brianseung-google
@@ -134,9 +148,10 @@
 /tests/kernels/test_batched_rpa_config.py @kwang3939 @a1yssan13 @Nanfang-Li
 
 # Context Parallelism
+/src/vllm_torchtpu/pcp_sharding_plan.py @wenxindongwork @weiyu0824 @Nanfang-Li @bhuvanpkaruturi
+/src/vllm_torchtpu/runner/pcp/ @wenxindongwork @weiyu0824 @Nanfang-Li @bhuvanpkaruturi
 /src/vllm_torchtpu/distributed/pcp*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
 /src/vllm_torchtpu/platforms/pcp_validation.py @wenxindongwork @weiyu0824 @Nanfang-Li @bhuvanpkaruturi
-/src/vllm_torchtpu/layers/core/pcp_sequence_layout.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
 /src/vllm_torchtpu/layers/adapter/cp_attention.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
 /src/vllm_torchtpu/layers/adapter/cp_mla_attention.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
 /src/vllm_torchtpu/kernels/experimental/gdn_pcp_fused/ @wenxindongwork @weiyu0824 @bhuvanpkaruturi
@@ -173,8 +188,8 @@
 /tests/models/minimax_m3/ @DRZDONG @caojx-google @qizzzh @Annie215 @Nanfang-Li
 
 # Models: Kimi-K3
-/src/vllm_torchtpu/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh
-/tests/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh
+/src/vllm_torchtpu/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh @Nanfang-Li
+/tests/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh @Nanfang-Li
 
 # Models: OLMo 3.5
 /src/vllm_torchtpu/models/olmo35/ @sierraisland @wenxindongwork

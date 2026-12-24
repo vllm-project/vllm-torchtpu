@@ -644,9 +644,7 @@ class DFlashProposer:
             padded_len = self._get_padded_len(total_draft_tokens)
 
         query_start_loc_device = chunk.attn_ctx.query_start_loc
-        position_ids_device = chunk.position_ids
-        if position_ids_device.dim() > 1:
-            position_ids_device = position_ids_device[0]
+        position_ids_device = self._draft_token_positions(chunk)
 
         # Route to the appropriate pre-compiled XLA Graph
         if next_tokens_device is not None:
@@ -743,6 +741,61 @@ class DFlashProposer:
                 "hidden states for the configured target_layer_ids."
             )
 
+    def _draft_token_positions(self, chunk: DraftChunkInputs) -> torch.Tensor:
+        """1-D sequential token positions of the chunk for the draft.
+
+        DFlash positions also set the draft's KV slots and seq_lens, so they
+        must be the tokens' sequence indices. An M-RoPE target's `[3, N]`
+        position_ids are not: from an image on, every axis lags the sequence
+        index (all image tokens share one temporal position). Rebuild the
+        indices from the chunk's seq_lens and query_start_loc instead; async
+        scheduling already corrects both for rejected drafts.
+        """
+        positions = chunk.position_ids
+        if positions.dim() == 1:
+            return positions
+        # The context-KV update and the query-block build both read these for
+        # the same chunk in one step; compute them once and keep them on it.
+        if chunk.sequence_positions is None:
+            ctx = chunk.attn_ctx
+            chunk.sequence_positions = self._tpu_sequential_token_positions(
+                ctx.query_start_loc, ctx.seq_lens, positions.shape[-1]
+            )
+        return chunk.sequence_positions
+
+    @tpu_compile
+    def _tpu_sequential_token_positions(
+        self,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        """`seq_len - (query_end - token)` for each token's request.
+
+        Padded requests repeat the last query end, so the strict `>=`
+        count maps every real token to its own request. Padding tokens past
+        the last real one get position 0, as the runner pads positions: the
+        request row they land on may be padded, and the runner only writes
+        live rows of seq_lens, so its value can be left over from an earlier
+        batch. The final clamp keeps every position a valid RoPE index, as
+        `_layout_draft_block` does.
+        """
+        assert query_start_loc.shape[0] == seq_lens.shape[0] + 1, (
+            f"query_start_loc ({query_start_loc.shape[0]}) must be "
+            f"seq_lens ({seq_lens.shape[0]}) + 1"
+        )
+        ends = query_start_loc[1:]
+        tokens = torch.arange(
+            num_tokens, dtype=query_start_loc.dtype, device=query_start_loc.device
+        )
+        req = (tokens.unsqueeze(1) >= ends.unsqueeze(0)).sum(dim=1, dtype=torch.int32)
+        req = torch.clamp(req, max=ends.shape[0] - 1)
+        positions = seq_lens[req] - ends[req] + tokens
+        # ends[-1] is the chunk's real token count (padded rows repeat it).
+        positions = torch.where(tokens < ends[-1], positions, 0)
+        positions = torch.clamp(positions, min=0, max=self._max_model_len - 1)
+        return positions.to(torch.int32)
+
     def _update_draft_kv_cache_from_target(self, chunk: DraftChunkInputs) -> None:
         """
         Projects the target model's hidden states into the draft model's KV cache.
@@ -758,10 +811,7 @@ class DFlashProposer:
         aux_hidden = target_hidden[0]
         num_tokens = aux_hidden.shape[0]
 
-        positions = chunk.position_ids
-        if positions.dim() > 1:
-            positions = positions[0]
-        positions = positions[:num_tokens]
+        positions = self._draft_token_positions(chunk)[:num_tokens]
         draft_md_tuple = self._build_draft_layer_metadata(chunk.attn_metadata)
 
         with set_vllm_model_wrapper_context(
@@ -921,6 +971,14 @@ class DFlashProposer:
                         num_blocks=runner.max_num_blocks_per_req,
                         sync=True,
                     )
+                    if runner.uses_mrope:
+                        # M-RoPE targets rebuild 1-D draft positions at the
+                        # target bucket, keyed on its request bucket too.
+                        self._dummy_sequential_token_positions(
+                            num_tokens=num_tokens,
+                            num_reqs=runner.num_reqs_max_model_len,
+                            sync=True,
+                        )
                     if runner.most_model_len is not None:
                         assert runner.num_reqs_most_model_len is not None
                         assert runner.num_blocks_per_most_len_req is not None
@@ -930,6 +988,12 @@ class DFlashProposer:
                             num_blocks=runner.num_blocks_per_most_len_req,
                             sync=True,
                         )
+                        if runner.uses_mrope:
+                            self._dummy_sequential_token_positions(
+                                num_tokens=num_tokens,
+                                num_reqs=runner.num_reqs_most_model_len,
+                                sync=True,
+                            )
 
                 # Context-KV updates allow short chunks;
                 # draft forward needs a full block.
@@ -943,6 +1007,27 @@ class DFlashProposer:
                     self._dummy_draft_forward(
                         num_tokens=num_tokens, use_max_model_len=False, sync=True
                     )
+
+    def _dummy_sequential_token_positions(
+        self,
+        num_tokens: int,
+        num_reqs: int,
+        sync: bool,
+    ) -> None:
+        """One `_tpu_sequential_token_positions` pass on constant dummies;
+        `num_reqs` is the chunk's request bucket and `sync` is as in
+        `_dummy_precompute_and_update_kv_cache`."""
+        runner = self.runner
+        query_start_loc = torch.zeros(
+            num_reqs + 1, dtype=runner.query_start_loc_cpu.dtype
+        ).to(runner.device)
+        seq_lens = torch.zeros(num_reqs, dtype=runner.seq_lens_cpu.dtype).to(
+            runner.device
+        )
+        out = self._tpu_sequential_token_positions(
+            query_start_loc, seq_lens, num_tokens
+        )
+        synchronize_tensors(out, wait=sync)
 
     def _dummy_kv_update_inputs(
         self,

@@ -53,15 +53,16 @@ also sets `CI_IMAGE`, or one that asks for a vLLM other than the image's pinned
 one (`VLLM_COMMIT_HASH_OVERRIDE`). The `-prod` image (a `NIGHTLY=1` canary
 builds it) stays per-commit.
 
-**Migration / legacy names:** legacy canary slugs `vllm-torchtpu-integration`
-(aliased to `vllm-torchtpu-canary-vllm`, plus `CI_SUITE=integration` ->
-`vllm-canary`) and `vllm-torchtpu-torchtpu-nightly` (replaced by
-`vllm-torchtpu-canary-torchtpu` and `vllm-torchtpu-canary-tpu-sync`) remain
-supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase.
+**Migration:** a build on the pre-rename `vllm-torchtpu-integration` pipeline,
+or with `CI_SUITE=integration`, fails with an error naming
+`vllm-torchtpu-canary-vllm` / `vllm-canary`. `vllm-torchtpu-torchtpu-nightly`
+was replaced by `vllm-torchtpu-canary-torchtpu` and
+`vllm-torchtpu-canary-tpu-sync`. `vllm-torchtpu-ci` is unchanged.
 `.buildkite/release/ci_gate.py` gates releases on either a passing
 `vllm-torchtpu-functional` build with a v7x nightly unit-test step plus a
 passing `vllm-torchtpu-performance` build with a v7x heavy perf step (what the
-`vllm-torchtpu-nightly` aggregator triggers), or a `NIGHTLY=1`
+`vllm-torchtpu-nightly` aggregator triggers; v7x light perf runs of
+`vllm-torchtpu-performance` are skipped), or a `NIGHTLY=1`
 `vllm-torchtpu-ci` build with both; see `.buildkite/release/README.md`. The
 gate reads each step's own GitHub status, so `vllm-torchtpu-functional` and
 `vllm-torchtpu-performance` need **Create a status for each job** turned on in
@@ -93,16 +94,15 @@ fail it, so it does not block other PRs. `nightly_report.sh` leaves them out
 of the steps a verified commit pair needs passed. Tests in other
 `experimental/` directories, such as `tests/kernels/experimental/` or
 `tests/experimental/`, are shared tests and stay in the blocking steps.
-The experimental CPU (PR) step runs in three shards and the single-chip TPU
-step in one, since its ~170 cases take about 40 minutes of pytest in total.
-The experimental CPU (Nightly) step runs in six shards. On main's nightly build
-16599 (Dec 18) the experimental CPU cases took about 238 minutes of pytest
-outside `megakernel/test_wholestep.py`, so five shards keep each near 48
-minutes (40% of the 120-minute timeout). bktec splits by file, and that one
-file (72 `nightly` cases) ran 23 cases in 67 minutes before the timeout, so it
-takes a shard of its own. At about 2.9 minutes per case its 72 cases need about
-210 minutes, so this step sets `timeout_in_minutes: 300` in place of the 120 of
-`cpu_unit_test_defaults`.
+The experimental CPU (PR) step runs in 12 shards with `split-by-example: true`
+(matching `Unit Tests - CPU (PR)` so PRs touching experimental models don't
+wait ~40–48 minutes on 3 shards), and the single-chip TPU step runs in one,
+since its ~170 cases take about 40 minutes of pytest in total. The experimental
+CPU (Nightly) step runs in 12 shards with `split-by-example: true` so `bktec`
+can split `megakernel/test_wholestep.py` (72 `nightly` cases, ~210 minutes
+unsplit) across shards alongside the ~238 minutes of other experimental CPU
+tests; it keeps `timeout_in_minutes: 300` as headroom while per-example timings
+seed.
 
 `bootstrap.py` sets `CI_EXPERIMENTAL_MODEL_TESTS` to `1` or `0` on every
 build, and the `if` of the experimental model-folder (PR) steps reads it at
@@ -241,7 +241,13 @@ Test Engine suite, `tpu-ci`. Each step sets a distinct `location-prefix`
 `v7x/general-pr/` and `v7x/multichip-pr/`), so the suite records each lane's
 and generation's test durations under its own paths (`v7x/general-pr/tests/...`,
 `cpu-pr/tests/...`) and bktec balances every step's shards on its own
-durations. A new generation gets its prefix from `TPU_GENERATION`.
+durations. A new generation gets its prefix from `TPU_GENERATION`. Only
+canonical `main` and `main` merge-queue builds (`vllm-torchtpu-ci` with no
+overrides/canaries, and `vllm-torchtpu-functional` on `main` with no
+canary/commit/version overrides) upload results to `tpu-ci`; all other builds
+(PRs, vLLM/TorchTPU canaries, dev, and override builds) receive
+`upload-results: false` in their `tests` plugin config so `bktec` still splits
+shards without polluting flakiness or duration stats.
 
 The `integration` and `perf` lanes go up the same way as `tests`, once per
 generation in `TPU_GENERATION_FILES`: their eight-core steps take a v6e 2x4

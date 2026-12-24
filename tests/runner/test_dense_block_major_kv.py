@@ -316,6 +316,7 @@ def test_hybrid_unified_block_major_layout_per_backend(
             is_attention_free=False,
             enable_return_routed_experts=False,
             hf_config=None,
+            hf_text_config=None,
             get_head_size=lambda: 256,
             model_arch_config=_FakeArchConfig(),
         )
@@ -398,6 +399,7 @@ def test_hybrid_unified_block_major_rejects_explicit_block_outermost_layout(
             architectures=["Qwen3_5MoeForConditionalGeneration"],
             is_hybrid=True,
             hf_config=None,
+            hf_text_config=None,
             get_head_size=lambda: 256,
             model_arch_config=SimpleNamespace(
                 total_num_hidden_layers=1,
@@ -754,6 +756,7 @@ def test_kv_cache_manager_dense_block_major_both_pool_modes_and_raiden(
     fake_connector = SimpleNamespace(
         connector_worker=SimpleNamespace(
             kv_cache_config=kv_cfg,
+            spec=SimpleNamespace(skip_draft_kv=False),
             _init_worker=lambda canonical: captured.setdefault("c", canonical),
         ),
         _vllm_config=vllm_cfg,

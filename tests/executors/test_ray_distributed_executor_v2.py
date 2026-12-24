@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import socket
 from unittest.mock import MagicMock, patch
 
@@ -29,6 +30,30 @@ from vllm_torchtpu.executors.ray_distributed_executor_v2 import (
     get_tpu_bundles_for_indices,
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+_ISOLATED_ENV_VARS = (
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+    "TORCH_TPU_XPROF_SESSION_ID",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "TPU_CHIPS_PER_HOST_BOUNDS",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ray_topology_env():
+    """Prevent _init_executor() os.environ writes from leaking across tests."""
+    prior = {var: os.environ.get(var) for var in _ISOLATED_ENV_VARS}
+    for var in _ISOLATED_ENV_VARS:
+        os.environ.pop(var, None)
+    try:
+        yield
+    finally:
+        for var, val in prior.items():
+            if val is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = val
 
 
 class MockParallelConfig:
@@ -54,6 +79,7 @@ class MockParallelConfig:
 class MockVllmConfig:
     def __init__(self):
         self.parallel_config = MockParallelConfig()
+        self.additional_config = {}
         self.model_config = MagicMock()
         self.cache_config = MagicMock(spec=CacheConfig)
         self.cache_config.num_gpu_blocks_override = None
@@ -68,7 +94,10 @@ class MockVllmConfig:
         self.instance_id = "vllm-test-instance"
 
 
-@patch("vllm.v1.executor.ray_executor_v2.RayExecutorV2.__init__", lambda x, y: None)
+@patch(
+    "vllm.v1.executor.ray_executor_v2.RayExecutorV2.__init__",
+    lambda x, y: setattr(x, "vllm_config", y),
+)
 @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.ray")
 @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.current_platform")
 @patch(
@@ -489,6 +518,8 @@ class TestTpuRayDistributedExecutorV2:
             assert worker_env_w0["NODE_RANK"] == "0"
             assert worker_env_w0["MASTER_ADDR"] == "10.0.0.1"
             assert worker_env_w0["TORCH_TPU_TOPOLOGY"] == "2x2"
+            assert worker_env_w0["TPU_VISIBLE_CHIPS"] == "0"
+            assert worker_env_w0["TPU_VISIBLE_DEVICES"] == "0"
             assert "10.0.0.1:8070" in worker_env_w0["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
             assert "10.0.0.2:8070" in worker_env_w0["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
             assert kwargs_w0["assigned_physical_gpu_ids"] == [0]
@@ -506,9 +537,650 @@ class TestTpuRayDistributedExecutorV2:
             assert worker_env_w1["NODE_RANK"] == "1"
             assert worker_env_w1["MASTER_ADDR"] == "10.0.0.1"
             assert worker_env_w1["TORCH_TPU_TOPOLOGY"] == "2x2"
+            assert worker_env_w1["TPU_VISIBLE_CHIPS"] == "0"
+            assert worker_env_w1["TPU_VISIBLE_DEVICES"] == "0"
             assert kwargs_w1["assigned_physical_gpu_ids"] == [0]
 
             executor.ray_worker_handles = []
+
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
+        return_value={},
+    )
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_open_port",
+        return_value=9000,
+    )
+    @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
+    def test_init_executor_preserves_preset_env(
+        self,
+        mock_mq,
+        mock_port,
+        mock_driver_env,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", "")
+        monkeypatch.setenv(
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES", " 10.0.0.2:18070 , 10.0.0.1:18070 "
+        )
+        # Ambient MASTER_ADDR / MASTER_PORT / TPU_CHIPS_PER_HOST_BOUNDS must
+        # not be read or copied; rendezvous overrides come from additional_config
+        # and Ray no-set comes from TpuPlatform.ray_noset_device_env_vars.
+        monkeypatch.setenv("MASTER_ADDR", "10.0.0.99")
+        monkeypatch.setenv("MASTER_PORT", "55555")
+        monkeypatch.setenv("TPU_CHIPS_PER_HOST_BOUNDS", "1,1,1")
+        self.vllm_config.additional_config = {
+            "tpu_ray_rendezvous": {
+                "master_addr": "10.0.0.9",
+                "master_port": 12345,
+            }
+        }
+
+        mock_platform.ray_device_key = "TPU"
+        mock_platform.device_control_env_var = "TPU_VISIBLE_CHIPS"
+        mock_platform.ray_noset_device_env_vars = TpuPlatform.ray_noset_device_env_vars
+        mock_platform._get_tpu_topology.return_value = "2x2"
+
+        mock_ray.is_initialized.return_value = True
+        mock_placement_group = MagicMock()
+        mock_placement_group.bundle_specs = [{"TPU": 1.0}, {"TPU": 1.0}]
+        mock_ray.util.placement_group.return_value = mock_placement_group
+        # node_2 has tpu-worker-id 0, so slice host order is [10.0.0.2, 10.0.0.1]
+        # while get_bundles_sorted_by_node returns IP order [node_1, node_2].
+        mock_ray.nodes.return_value = [
+            {
+                "NodeID": "node_1",
+                "NodeManagerAddress": "10.0.0.1",
+                "Resources": {"TPU": 1.0},
+                "labels": {"ray.io/tpu-worker-id": "1"},
+            },
+            {
+                "NodeID": "node_2",
+                "NodeManagerAddress": "10.0.0.2",
+                "Resources": {"TPU": 1.0},
+                "labels": {"ray.io/tpu-worker-id": "0"},
+            },
+        ]
+        bundle_to_node = [(0, "node_1", "10.0.0.1"), (1, "node_2", "10.0.0.2")]
+
+        with (
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_bundles_sorted_by_node",
+                return_value=bundle_to_node,
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_tpu_multihost_topology",
+                return_value="2x2",
+            ),
+        ):
+            mock_ray.get_runtime_context().get_node_id.return_value = "node_2"
+            self.parallel_config.world_size = 2
+            self.parallel_config.tensor_parallel_size = 2
+            self.parallel_config.pipeline_parallel_size = 1
+            self.parallel_config.local_world_size = 1
+
+            executor = RayDistributedExecutorV2(self.vllm_config)
+            executor.vllm_config = self.vllm_config
+            executor.parallel_config = self.parallel_config
+
+            mock_actor_2 = MagicMock()
+            mock_actor_1 = MagicMock()
+            mock_remote_class = MagicMock()
+            mock_remote_class.options.return_value.remote.side_effect = [
+                mock_actor_2,
+                mock_actor_1,
+            ]
+            mock_ray.remote.return_value = mock_remote_class
+            mock_ray.get.side_effect = [
+                [("node_2", [0]), ("node_1", [0])],
+                "tcp://10.0.0.2:9000",
+                [None, None],
+                [
+                    {"status": "READY", "handle": "handle_2"},
+                    {"status": "READY", "handle": "handle_1"},
+                ],
+            ]
+
+            try:
+                executor._init_executor()
+            finally:
+                executor.ray_worker_handles = []
+
+            for call in mock_remote_class.options.call_args_list:
+                assert (
+                    call.kwargs["runtime_env"]["env_vars"][
+                        "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"
+                    ]
+                    == "1"
+                )
+            env_0 = mock_actor_2.initialize_worker.remote.call_args[0][1]
+            env_1 = mock_actor_1.initialize_worker.remote.call_args[0][1]
+            assert env_0["NODE_RANK"] == "0"
+            assert env_1["NODE_RANK"] == "1"
+            for env in (env_0, env_1):
+                assert env["MASTER_ADDR"] == "10.0.0.9"
+                assert env["MASTER_PORT"] == "12345"
+                assert (
+                    env["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
+                    == "10.0.0.2:18070,10.0.0.1:18070"
+                )
+                assert "TPU_CHIPS_PER_HOST_BOUNDS" not in env
+            mock_port.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "preset_sb",
+        [
+            None,
+            "10.0.0.1:8070",
+            "10.0.0.1:8070,10.0.0.2:8070,10.0.0.3:8070",
+            "10.0.0.1:8070,",
+        ],
+    )
+    def test_init_executor_validates_preset_sb_and_loopback_master(
+        self,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        monkeypatch,
+        preset_sb,
+    ):
+        monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", "")
+        mock_platform.ray_device_key = "TPU"
+        mock_platform.ray_noset_device_env_vars = TpuPlatform.ray_noset_device_env_vars
+        mock_ray.is_initialized.return_value = True
+        pg = MagicMock()
+        pg.bundle_specs = [{"TPU": 1.0}, {"TPU": 1.0}]
+        mock_ray.util.placement_group.return_value = pg
+        mock_ray.nodes.return_value = [
+            {
+                "NodeID": "node_1",
+                "NodeManagerAddress": "10.0.0.1",
+                "Resources": {"TPU": 1.0},
+                "labels": {"ray.io/tpu-worker-id": "0"},
+            },
+            {
+                "NodeID": "node_2",
+                "NodeManagerAddress": "10.0.0.2",
+                "Resources": {"TPU": 1.0},
+                "labels": {"ray.io/tpu-worker-id": "1"},
+            },
+        ]
+        self.parallel_config.world_size = 2
+        self.parallel_config.tensor_parallel_size = 2
+        self.parallel_config.pipeline_parallel_size = 1
+        self.parallel_config.local_world_size = 1
+
+        cases = (
+            [("sb", preset_sb)]
+            if preset_sb is not None
+            else [("addr", addr) for addr in ("127.0.0.1", "::1", "[::1]", "localhost")]
+        )
+        for kind, val in cases:
+            if kind == "sb":
+                monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", val)
+                self.vllm_config.additional_config = {}
+                match = "Pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES"
+            else:
+                monkeypatch.delenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", raising=False)
+                self.vllm_config.additional_config = {
+                    "tpu_ray_rendezvous": {"master_addr": val, "master_port": 12345}
+                }
+                match = "must not be a loopback address"
+
+            with (
+                patch(
+                    "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                    "get_bundles_sorted_by_node",
+                    return_value=[(0, "node_1", "10.0.0.1"), (1, "node_2", "10.0.0.2")],
+                ),
+                patch(
+                    "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                    "get_tpu_multihost_topology",
+                    return_value="2x2",
+                ),
+                patch(
+                    "vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue"
+                ),
+                patch(
+                    "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                    "get_driver_env_vars",
+                    return_value={},
+                ),
+            ):
+                mock_ray.get_runtime_context().get_node_id.return_value = "node_1"
+                mock_remote_class = MagicMock()
+                mock_remote_class.options.return_value.remote.side_effect = [
+                    MagicMock(),
+                    MagicMock(),
+                ]
+                mock_ray.remote.return_value = mock_remote_class
+                mock_ray.get.side_effect = [
+                    [("node_1", [0]), ("node_2", [0])],
+                    "tcp://10.0.0.1:9000",
+                ]
+                executor = RayDistributedExecutorV2(self.vllm_config)
+                executor.vllm_config = self.vllm_config
+                executor.parallel_config = self.parallel_config
+                try:
+                    with pytest.raises(ValueError, match=match):
+                        executor._init_executor()
+                finally:
+                    executor.ray_worker_handles = []
+
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
+        return_value={},
+    )
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_open_port",
+        return_value=9000,
+    )
+    @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
+    def test_init_executor_allows_loopback_master_addr_on_single_host(
+        self,
+        mock_mq,
+        mock_port,
+        mock_driver_env,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", "")
+        self.vllm_config.additional_config = {
+            "tpu_ray_rendezvous": {"master_addr": "127.0.0.1", "master_port": 12345}
+        }
+        mock_platform.ray_device_key = "TPU"
+        mock_platform.ray_noset_device_env_vars = TpuPlatform.ray_noset_device_env_vars
+        mock_ray.is_initialized.return_value = True
+        pg = MagicMock()
+        pg.bundle_specs = [{"TPU": 1.0}]
+        mock_ray.util.placement_group.return_value = pg
+        mock_ray.nodes.return_value = [
+            {
+                "NodeID": "node_1",
+                "NodeManagerAddress": "10.0.0.1",
+                "Resources": {"TPU": 1.0},
+            }
+        ]
+        with (
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_bundles_sorted_by_node",
+                return_value=[(0, "node_1", "10.0.0.1")],
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_tpu_multihost_topology",
+                return_value="1x1",
+            ),
+        ):
+            mock_ray.get_runtime_context().get_node_id.return_value = "node_1"
+            self.parallel_config.world_size = 1
+            self.parallel_config.tensor_parallel_size = 1
+            self.parallel_config.pipeline_parallel_size = 1
+            self.parallel_config.local_world_size = 1
+            actor = MagicMock()
+            mock_remote_class = MagicMock()
+            mock_remote_class.options.return_value.remote.return_value = actor
+            mock_ray.remote.return_value = mock_remote_class
+            mock_ray.get.side_effect = [
+                [("node_1", [0])],
+                "tcp://10.0.0.1:9000",
+                [None],
+                [{"status": "READY", "handle": "h1"}],
+            ]
+            executor = RayDistributedExecutorV2(self.vllm_config)
+            executor.vllm_config = self.vllm_config
+            executor.parallel_config = self.parallel_config
+            try:
+                executor._init_executor()
+            finally:
+                executor.ray_worker_handles = []
+            env = actor.initialize_worker.remote.call_args[0][1]
+            assert env["MASTER_ADDR"] == "127.0.0.1"
+            assert env["MASTER_PORT"] == "12345"
+
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
+        return_value={},
+    )
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_open_port",
+        return_value=9000,
+    )
+    @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
+    def test_init_executor_dp1_subhost_assigns_ray_chips(
+        self,
+        mock_mq,
+        mock_port,
+        mock_driver_env,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        monkeypatch,
+    ):
+        # Sub-host dp_size == 1 placement: 2 workers placed by Ray onto chips
+        # 4 and 5 of an 8-chip host while RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS
+        # is active. Workers must receive their Ray-assigned chips rather than
+        # falling back to engine-local rank 0 and 1.
+        monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", "")
+        self.vllm_config.additional_config = {}
+        mock_platform.ray_device_key = "TPU"
+        mock_platform.device_control_env_var = "TPU_VISIBLE_CHIPS"
+        mock_platform.ray_noset_device_env_vars = TpuPlatform.ray_noset_device_env_vars
+        mock_ray.is_initialized.return_value = True
+        pg = MagicMock()
+        pg.bundle_specs = [{"TPU": 1.0}, {"TPU": 1.0}]
+        mock_ray.util.placement_group.return_value = pg
+        mock_ray.nodes.return_value = [
+            {
+                "NodeID": "node_1",
+                "NodeManagerAddress": "10.0.0.1",
+                "Resources": {"TPU": 8.0},
+            }
+        ]
+        with (
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_bundles_sorted_by_node",
+                return_value=[(0, "node_1", "10.0.0.1"), (1, "node_1", "10.0.0.1")],
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_tpu_multihost_topology",
+                return_value="1x2",
+            ),
+        ):
+            mock_ray.get_runtime_context().get_node_id.return_value = "node_1"
+            self.parallel_config.world_size = 2
+            self.parallel_config.tensor_parallel_size = 2
+            self.parallel_config.pipeline_parallel_size = 1
+            self.parallel_config.local_world_size = 2
+            self.parallel_config.data_parallel_size = 1
+
+            actors = [MagicMock(), MagicMock()]
+            mock_remote_class = MagicMock()
+            mock_remote_class.options.return_value.remote.side_effect = actors
+            mock_ray.remote.return_value = mock_remote_class
+            mock_ray.get.side_effect = [
+                [("node_1", [4]), ("node_1", [5])],
+                "tcp://10.0.0.1:9000",
+                [None, None],
+                [
+                    {"status": "READY", "handle": "h1"},
+                    {"status": "READY", "handle": "h2"},
+                ],
+            ]
+
+            executor = RayDistributedExecutorV2(self.vllm_config)
+            executor.vllm_config = self.vllm_config
+            executor.parallel_config = self.parallel_config
+            try:
+                executor._init_executor()
+            finally:
+                executor.ray_worker_handles = []
+
+            for call in mock_remote_class.options.call_args_list:
+                assert (
+                    call.kwargs["runtime_env"]["env_vars"][
+                        "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"
+                    ]
+                    == "1"
+                )
+            args_0 = actors[0].initialize_worker.remote.call_args[0]
+            args_1 = actors[1].initialize_worker.remote.call_args[0]
+            assert args_0[0] == 0
+            assert args_1[0] == 1
+            assert args_0[1]["LOCAL_WORLD_SIZE"] == "8"
+            assert args_0[1]["TPU_VISIBLE_CHIPS"] == "4"
+            assert args_0[1]["TPU_VISIBLE_DEVICES"] == "4"
+            assert args_1[1]["LOCAL_WORLD_SIZE"] == "8"
+            assert args_1[1]["TPU_VISIBLE_CHIPS"] == "5"
+            assert args_1[1]["TPU_VISIBLE_DEVICES"] == "5"
+            assert actors[0].initialize_worker.remote.call_args.kwargs[
+                "assigned_physical_gpu_ids"
+            ] == [4, 5]
+
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
+        return_value={},
+    )
+    @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
+    def test_init_executor_rejects_tpu_ray_rendezvous_with_dp(
+        self,
+        mock_mq,
+        mock_driver_env,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", "")
+        monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+        monkeypatch.delenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", raising=False)
+        self.vllm_config.additional_config = {
+            "tpu_ray_rendezvous": {"master_addr": "10.0.0.9"}
+        }
+        mock_platform.ray_device_key = "TPU"
+        mock_platform.ray_noset_device_env_vars = TpuPlatform.ray_noset_device_env_vars
+        mock_ray.is_initialized.return_value = True
+        pg = MagicMock()
+        pg.bundle_specs = [{"TPU": 1.0}]
+        mock_ray.util.placement_group.return_value = pg
+        mock_ray.nodes.return_value = [
+            {
+                "NodeID": "node_1",
+                "NodeManagerAddress": "10.0.0.1",
+                "Resources": {"TPU": 2.0},
+            }
+        ]
+        self.parallel_config.world_size = 1
+        self.parallel_config.tensor_parallel_size = 1
+        self.parallel_config.pipeline_parallel_size = 1
+        self.parallel_config.local_world_size = 1
+        self.parallel_config.data_parallel_size = 2
+        self.parallel_config.data_parallel_index = 0
+        with (
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_bundles_sorted_by_node",
+                return_value=[(0, "node_1", "10.0.0.1")],
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_tpu_multihost_topology",
+                return_value="1x1",
+            ),
+        ):
+            mock_ray.get_runtime_context().get_node_id.return_value = "node_1"
+            mock_remote_class = MagicMock()
+            mock_remote_class.options.return_value.remote.return_value = MagicMock()
+            mock_ray.remote.return_value = mock_remote_class
+            mock_ray.get.side_effect = [[("node_1", [0])]]
+            executor = RayDistributedExecutorV2(self.vllm_config)
+            executor.vllm_config = self.vllm_config
+            executor.parallel_config = self.parallel_config
+            try:
+                with pytest.raises(
+                    ValueError, match="is not supported with data_parallel_size=2"
+                ):
+                    executor._init_executor()
+            finally:
+                executor.ray_worker_handles = []
+
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
+        return_value={},
+    )
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_open_port",
+        return_value=9000,
+    )
+    @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
+    def test_init_executor_sequential_instances_do_not_reuse_generated_sb_addresses(
+        self,
+        mock_mq,
+        mock_port,
+        mock_driver_env,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", "")
+        mock_platform.ray_device_key = "TPU"
+        mock_platform.device_control_env_var = "TPU_VISIBLE_CHIPS"
+        mock_ray.is_initialized.return_value = True
+
+        # Instance 1: single IPv6 host, 1 chip.
+        pg1 = MagicMock()
+        pg1.bundle_specs = [{"TPU": 1.0}]
+        # Instance 2: two IPv6 hosts, 2 chips total.
+        pg2 = MagicMock()
+        pg2.bundle_specs = [{"TPU": 1.0}, {"TPU": 1.0}]
+        mock_ray.util.placement_group.side_effect = [pg1, pg2]
+
+        node_a, node_b, node_c = "a" * 56, "b" * 56, "c" * 56
+        nodes_1 = [
+            {
+                "NodeID": node_a,
+                "NodeManagerAddress": "fd00::1",
+                "Resources": {"TPU": 1.0},
+                "labels": {"ray.io/tpu-worker-id": "0"},
+            }
+        ]
+        nodes_2 = [
+            {
+                "NodeID": node_b,
+                "NodeManagerAddress": "fd00::2",
+                "Resources": {"TPU": 1.0},
+                "labels": {"ray.io/tpu-worker-id": "0"},
+            },
+            {
+                "NodeID": node_c,
+                "NodeManagerAddress": "fd00::3",
+                "Resources": {"TPU": 1.0},
+                "labels": {"ray.io/tpu-worker-id": "1"},
+            },
+        ]
+        state = {"nodes": nodes_1, "node_id": node_a}
+        mock_ray.nodes.side_effect = lambda: state["nodes"]
+        mock_ray.get_runtime_context().get_node_id.side_effect = lambda: state[
+            "node_id"
+        ]
+
+        actor_1 = MagicMock()
+        actor_2a = MagicMock()
+        actor_2b = MagicMock()
+        mock_remote_class = MagicMock()
+        mock_remote_class.options.return_value.remote.side_effect = [
+            actor_1,
+            actor_2a,
+            actor_2b,
+        ]
+        probe_remote = MagicMock()
+        probe_remote.options.return_value.remote.return_value = "probe_ref_c"
+        mock_ray.remote.side_effect = (
+            lambda target: mock_remote_class
+            if isinstance(target, type)
+            else probe_remote
+        )
+        mock_ray.get.side_effect = [
+            [(node_a, [0])],
+            "tcp://[fd00::1]:9000",
+            [None],
+            [{"status": "READY", "handle": "h1"}],
+            [(1, "host-c.internal")],
+            [(node_b, [0]), (node_c, [0])],
+            "tcp://[fd00::2]:9000",
+            [None, None],
+            [
+                {"status": "READY", "handle": "h2a"},
+                {"status": "READY", "handle": "h2b"},
+            ],
+        ]
+
+        with (
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_bundles_sorted_by_node",
+                side_effect=[
+                    [(0, node_a, "fd00::1")],
+                    [(0, node_b, "fd00::2"), (1, node_c, "fd00::3")],
+                ],
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_tpu_multihost_topology",
+                return_value="2x1",
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "resolve_local_slicebuilder_host",
+                side_effect=["host-a.internal", "host-b.internal"],
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "validate_slicebuilder_hosts",
+                side_effect=[
+                    ["host-a.internal"],
+                    ["host-b.internal", "host-c.internal"],
+                ],
+            ) as mock_validate_sb,
+        ):
+            self.parallel_config.world_size = 1
+            self.parallel_config.tensor_parallel_size = 1
+            self.parallel_config.pipeline_parallel_size = 1
+            self.parallel_config.local_world_size = 1
+            exec1 = RayDistributedExecutorV2(self.vllm_config)
+            exec1.vllm_config = self.vllm_config
+            exec1.parallel_config = self.parallel_config
+            try:
+                exec1._init_executor()
+            finally:
+                exec1.ray_worker_handles = []
+
+            assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
+            assert (
+                actor_1.initialize_worker.remote.call_args[0][1][
+                    "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+                ]
+                == "host-a.internal:8070"
+            )
+
+            state["nodes"] = nodes_2
+            state["node_id"] = node_b
+            self.parallel_config.placement_group = None
+            self.parallel_config.world_size = 2
+            self.parallel_config.tensor_parallel_size = 2
+            exec2 = RayDistributedExecutorV2(self.vllm_config)
+            exec2.vllm_config = self.vllm_config
+            exec2.parallel_config = self.parallel_config
+            try:
+                exec2._init_executor()
+            finally:
+                exec2.ray_worker_handles = []
+
+            assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
+            assert mock_validate_sb.call_count == 2
+            assert (
+                actor_2a.initialize_worker.remote.call_args[0][1][
+                    "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+                ]
+                == "host-b.internal:8070,host-c.internal:8070"
+            )
 
     def test_ray_distributed_executor_v2_bundle_expansion(
         self, mock_wait_until_pg_ready, mock_get_ip, mock_platform, mock_ray
@@ -740,7 +1412,19 @@ class TestTpuRayDistributedExecutorV2:
         mock_ray.util.placement_group.assert_not_called()
         mock_wait_until_pg_ready.assert_not_called()
 
-    @pytest.mark.parametrize("bundle_indices", ["", "0,1", "1,0"])
+    @pytest.mark.parametrize(
+        ("bundle_indices", "preset_sb"),
+        [
+            ("", None),
+            ("0,1", None),
+            ("1,0", None),
+            (
+                "0,1",
+                "sb0:18070,sb0:18071,sb0:18072,sb0:18073,"
+                "sb1:18070,sb1:18071,sb1:18072,sb1:18073",
+            ),
+        ],
+    )
     @patch(
         "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
         return_value={},
@@ -756,6 +1440,7 @@ class TestTpuRayDistributedExecutorV2:
         mock_ray,
         monkeypatch,
         bundle_indices,
+        preset_sb,
     ):
         # TP=2 x DP=4 over two 4-chip hosts. This engine is DP rank 1 and Ray
         # gave it chips 2 and 3 of the first host, so its slice position comes
@@ -763,6 +1448,14 @@ class TestTpuRayDistributedExecutorV2:
         monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
         monkeypatch.delenv("TORCH_TPU_DP_MASTER_PORT", raising=False)
         monkeypatch.delenv("TORCH_TPU_BASE_PORT", raising=False)
+        if preset_sb is not None:
+            monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", preset_sb)
+        else:
+            monkeypatch.delenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", raising=False)
+        # Pre-set MASTER_ADDR / MASTER_PORT must not override DP rendezvous
+        # settings on host_order[0].
+        monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+        monkeypatch.setenv("MASTER_PORT", "12345")
         monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", bundle_indices)
 
         mock_platform.ray_device_key = "TPU"
@@ -873,12 +1566,16 @@ class TestTpuRayDistributedExecutorV2:
                 assert env["NNODES"] == "2"
                 assert env["NODE_RANK"] == "0"
                 # Topology and slicebuilder list cover the whole DP*TP slice,
-                # derived from the cluster rather than this engine's bundles.
+                # derived from the cluster rather than this engine's bundles
+                # (or preserved when TORCH_TPU_SLICEBUILDER_ADDRESSES is set).
                 assert env["TORCH_TPU_TOPOLOGY"] == "1,2,2,2"
-                assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == (
-                    "10.0.0.1:8070,10.0.0.1:8071,10.0.0.1:8072,10.0.0.1:8073,"
+                expected_sb = (
+                    preset_sb
+                    if preset_sb is not None
+                    else "10.0.0.1:8070,10.0.0.1:8071,10.0.0.1:8072,10.0.0.1:8073,"
                     "10.0.0.2:8070,10.0.0.2:8071,10.0.0.2:8072,10.0.0.2:8073"
                 )
+                assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == expected_sb
                 assert env["TORCH_TPU_DP_SIZE"] == "4"
                 assert env["TORCH_TPU_DP_MASTER_ADDR"] == "10.0.0.1"
                 assert env["TORCH_TPU_DP_MASTER_PORT"] == "8074"
@@ -1658,6 +2355,128 @@ def test_resolve_slice_host_layout_remote_probe_resolves_driver_host(
     probe_remote.options.return_value.remote.assert_called_once_with(
         "fd00::2", "", driver_host
     )
+
+
+def test_resolve_slice_host_layout_skips_ipv6_sb_probe_when_preset(monkeypatch):
+    """Pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES skips the IPv6 node probe."""
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "host0:8070,host1:8070")
+    monkeypatch.setattr(rde2.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        rde2.ray,
+        "get_runtime_context",
+        lambda: MagicMock(get_node_id=lambda: "0" * 56),
+    )
+    monkeypatch.setattr(
+        rde2.ray,
+        "nodes",
+        lambda: [
+            {
+                "NodeID": "1" * 56,
+                "NodeManagerAddress": "fd00::2",
+                "Resources": {"TPU": 4},
+                "labels": {"ray.io/tpu-worker-id": "1"},
+            },
+            {
+                "NodeID": "0" * 56,
+                "NodeManagerAddress": "fd00::1",
+                "Resources": {"TPU": 4},
+                "labels": {"ray.io/tpu-worker-id": "0"},
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        rde2.ray,
+        "remote",
+        lambda _fn: pytest.fail("IPv6 node probe must not run when preset"),
+    )
+
+    executor = RayDistributedExecutorV2.__new__(RayDistributedExecutorV2)
+    layout = executor._resolve_slice_host_layout("TPU")
+    assert layout.host_order == ["fd00::1", "fd00::2"]
+
+
+def test_resolve_slice_host_layout_lws_ipv6_skips_sb_host_when_preset(monkeypatch):
+    """With LWS IPv6 and preset slicebuilder addresses, probe skips host DNS."""
+    leader_dns = "vllm-lws-2.vllm-lws.default.svc.cluster.local"
+    node0_id, node1_id = "0" * 56, "1" * 56
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "host0:8070,host1:8070")
+    monkeypatch.setenv("LWS_LEADER_ADDRESS", leader_dns)
+    monkeypatch.setenv("LWS_WORKER_INDEX", "0")
+    monkeypatch.setattr(
+        rde2,
+        "resolve_local_slicebuilder_host",
+        lambda _ip: pytest.fail("Driver slicebuilder host resolution must skip"),
+    )
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Cluster DNS must not be queried when preset")
+        ),
+    )
+    monkeypatch.setattr(rde2.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        rde2.ray,
+        "get_runtime_context",
+        lambda: MagicMock(get_node_id=lambda: node0_id),
+    )
+    monkeypatch.setattr(
+        rde2.ray,
+        "nodes",
+        lambda: [
+            {
+                "NodeID": node1_id,
+                "NodeManagerAddress": "fd00::2",
+                "Resources": {"TPU": 4},
+            },
+            {
+                "NodeID": node0_id,
+                "NodeManagerAddress": "fd00::1",
+                "Resources": {"TPU": 4},
+            },
+        ],
+    )
+
+    probe_remote = MagicMock()
+    probe_remote.options.return_value.remote.side_effect = (
+        lambda ip, leader, verify_host, **kwargs: (ip, leader, verify_host, kwargs)
+    )
+    monkeypatch.setattr(rde2.ray, "remote", lambda fn: (fn, probe_remote)[1])
+
+    def _run_probe(refs, timeout=None):
+        probe_fn = sb.make_node_identity_probe()
+        monkeypatch.setenv("LWS_WORKER_INDEX", "1")
+        return [
+            probe_fn(ip, leader, verify_host, **kwargs)
+            for ip, leader, verify_host, kwargs in refs
+        ]
+
+    monkeypatch.setattr(rde2.ray, "get", _run_probe)
+
+    executor = RayDistributedExecutorV2.__new__(RayDistributedExecutorV2)
+    layout = executor._resolve_slice_host_layout("TPU")
+    assert layout.host_order == ["fd00::1", "fd00::2"]
+    assert layout.sb_host_by_ip == {"fd00::1": "fd00::1", "fd00::2": "fd00::2"}
+    probe_remote.options.return_value.remote.assert_called_once_with(
+        "fd00::2", leader_dns, None, resolve_sb_host=False
+    )
+
+
+def test_build_runtime_env_sets_ray_noset_tpu_visible_chips():
+    executor = RayDistributedExecutorV2.__new__(RayDistributedExecutorV2)
+    base_runtime_env = {"env_vars": {"EXISTING": "yes"}}
+    executor.parallel_config = MockParallelConfig()
+    executor.parallel_config.ray_runtime_env = base_runtime_env
+
+    with patch(
+        "vllm.v1.executor.ray_executor_v2.current_platform",
+        TpuPlatform,
+    ):
+        runtime_env = executor._build_runtime_env()
+
+    assert runtime_env["env_vars"]["RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"] == "1"
+    assert runtime_env["env_vars"]["EXISTING"] == "yes"
+    assert base_runtime_env == {"env_vars": {"EXISTING": "yes"}}
 
 
 def _ray_node(node_id: str, num_tpus: int | None) -> dict:
@@ -3022,3 +3841,45 @@ def test_resolve_slice_host_layout_empty_hosts_fails_without_caching(monkeypatch
         ),
     ):
         executor._resolve_slice_host_layout("TPU", target_slice_name="slice-0")
+
+
+@pytest.mark.parametrize("use_existing_pg", [False, True])
+def test_initialize_ray_cluster_applies_tpu_num_chips_override(
+    monkeypatch, use_existing_pg
+):
+    """Ray DP engine-core actors bypass run_engine_core and configure here."""
+    from vllm_torchtpu import tpu_info
+
+    monkeypatch.setattr(tpu_info, "_accel_device_files", lambda: [])
+    monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 4)
+    tpu_info.reset_num_chips_override()
+
+    cfg = MockVllmConfig()
+    cfg.additional_config = {tpu_info.TPU_NUM_CHIPS_KEY: 6}
+    cfg.parallel_config.world_size = 2
+    cfg.parallel_config.pipeline_parallel_size = 1
+    if use_existing_pg:
+        cfg.parallel_config.placement_group = MagicMock()
+
+    mock_pg = MagicMock()
+    mock_pg.bundle_specs = [{"TPU": 1.0}] * 2
+
+    executor = RayDistributedExecutorV2.__new__(RayDistributedExecutorV2)
+    executor.vllm_config = cfg
+    executor.parallel_config = cfg.parallel_config
+
+    with (
+        patch.object(rde2, "ray") as mock_ray,
+        patch.object(rde2, "current_platform") as mock_platform,
+        patch.object(rde2, "_wait_until_pg_ready"),
+    ):
+        mock_platform.ray_device_key = "TPU"
+        mock_platform.device_name = "tpu"
+        mock_ray.is_initialized.return_value = True
+        mock_ray.nodes.return_value = [_ray_node("driver", 6)]
+        mock_ray.get_runtime_context.return_value.get_node_id.return_value = "driver"
+        mock_ray.util.placement_group.return_value = mock_pg
+
+        executor._initialize_ray_cluster()
+
+    assert tpu_info.get_num_chips() == 6

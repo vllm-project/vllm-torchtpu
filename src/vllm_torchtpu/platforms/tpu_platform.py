@@ -60,7 +60,8 @@ from vllm_torchtpu.platforms.pcp_validation import (
     PcpStaticSupportValidator,
     effective_step_token_budget,
     interleaved_max_local_tokens,
-    is_interleaved_pcp_manager_enabled,
+    is_interleaved_pcp_enabled,
+    pcp_max_local_tokens,
     pcp_rank0_token_count,
     pcp_streaming_local_token_multiple,
 )
@@ -677,17 +678,7 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
         return
     parallel_config = vllm_config.parallel_config
     unsupported = {
-        # Comes with fused EP v2, where SP pays off. With chunk pipelining or
-        # FP8 all-gather, `route()` would also see only this rank's tokens.
-        "MoE sequence parallelism (TPU_MOE_SEQUENCE_PARALLEL)": (
-            parallel_config.use_sequence_parallel_moe
-        ),
-        # Experts are picked on this rank's share of the tokens.
-        "TPU_K3_SP_PREFILL": envs.TPU_K3_SP_PREFILL,
-        # The kernel picks experts itself, without `route()`.
-        "MOE_FUSED_EP_KERNEL_IMPL=adaptive": (
-            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
-        ),
+        **_route_misses_engine_tokens(parallel_config),
         # Placed layers pick expert slots, not checkpoint expert ids.
         "TPU_EXPERT_PLACEMENT": bool(envs.TPU_EXPERT_PLACEMENT),
         # Under async scheduling the next step starts after every scheduled
@@ -710,6 +701,49 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
         raise NotImplementedError(
             "--enable-return-routed-experts on TPU does not support "
             f"{'; '.join(rejected)} yet. Change these settings or disable it."
+        )
+
+
+def _route_misses_engine_tokens(parallel_config) -> dict[str, bool]:
+    """Each setting under which `route()` misses some of this engine's tokens (it
+    routes only this rank's share, or a kernel picks the experts), and whether it
+    is on: routed-experts capture and routing counts read what `route()` picks."""
+    return {
+        # Comes with fused EP v2, where SP pays off. With chunk pipelining or
+        # FP8 all-gather, `route()` would also see only this rank's tokens.
+        "MoE sequence parallelism (TPU_MOE_SEQUENCE_PARALLEL)": (
+            parallel_config.use_sequence_parallel_moe
+        ),
+        # Experts are picked on this rank's share of the tokens.
+        "TPU_K3_SP_PREFILL": envs.TPU_K3_SP_PREFILL,
+        # The kernel picks experts itself, without `route()`.
+        "MOE_FUSED_EP_KERNEL_IMPL=adaptive": (
+            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
+        ),
+    }
+
+
+def _validate_routing_counts_config(vllm_config: "VllmConfig") -> None:
+    """Rejects a routing counts directory that is not a local path, and the
+    settings and models under which the first TP rank's `route()` does not see
+    exactly its engine's tokens; `moe_routing_counts.setup` checks the layers."""
+    if not additional_config_flags.moe_routing_counts_dir(vllm_config):
+        return
+    parallel_config = vllm_config.parallel_config
+    model_config = vllm_config.model_config
+    unsupported = {
+        # vLLM gathers the PCP ranks' rows too.
+        "PCP": parallel_config.prefill_context_parallel_size > 1,
+        **_route_misses_engine_tokens(parallel_config),
+        # Its MoE block picks the experts itself, without `route()`.
+        "Qwen4Exp": model_config is not None
+        and model_config.hf_text_config.model_type in _QWEN4_EXP_TEXT_MODEL_TYPES,
+    }
+    rejected = [setting for setting, hit in unsupported.items() if hit]
+    if rejected:
+        raise NotImplementedError(
+            f"additional_config[{additional_config_flags.MOE_ROUTING_COUNTS_DIR_KEY!r}]"
+            f" does not support {'; '.join(rejected)}."
         )
 
 
@@ -840,6 +874,7 @@ class TpuPlatform(Platform):
     ray_device_key: str = "TPU"
     dist_backend: str = "tpu_dist"
     device_control_env_var: str = "TPU_VISIBLE_CHIPS"
+    ray_noset_device_env_vars: list[str] = ["RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"]
     simple_compile_backend: str = "tpu"
     _is_hybrid: bool = False
 
@@ -890,7 +925,6 @@ class TpuPlatform(Platform):
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
-        "USE_TPU_PCP_MANAGER",
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
         "TPU_RAIDEN_DATA_NICS",
@@ -1262,6 +1296,9 @@ class TpuPlatform(Platform):
         # A malformed tpu_compile section fails here, where the config is first
         # known, not in each worker that arms the options.
         compile_options.get(vllm_config)
+        from vllm_torchtpu.executors import ray_rendezvous
+
+        ray_rendezvous.validate(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "
@@ -1273,6 +1310,11 @@ class TpuPlatform(Platform):
                 "TPU_MOE_TOPK_WEIGHTS_FLOAT32 is no longer supported. Unset it "
                 "and pass --additional-config "
                 "'{\"tpu_moe_topk_weights_float32\": true}' instead."
+            )
+        if "USE_TPU_PCP_MANAGER" in os.environ:
+            raise ValueError(
+                "USE_TPU_PCP_MANAGER has been removed; PcpManager is now always "
+                "used when --prefill-context-parallel-size > 1. Unset it."
             )
         if envs.TPU_USE_ROUTING_MOE and envs.USE_MOE_FUSED_EP_KERNEL:
             raise ValueError(
@@ -1289,11 +1331,15 @@ class TpuPlatform(Platform):
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
+            additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
+            additional_config_flags.NEWREQ_BLKARR_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
         cpu_pinning.enabled(vllm_config)
         additional_config_flags.defer_kv_connector_init_enabled(vllm_config)
+        # And a routing counts directory that is not a local path.
+        additional_config_flags.moe_routing_counts_dir(vllm_config)
         # Validate RL Raiden additional_config keys before any worker starts
         # (deferred import keeps weight_sync out of early platform load).
         from vllm_torchtpu.weight_sync.raiden_worker_sync import (
@@ -1303,7 +1349,10 @@ class TpuPlatform(Platform):
         get_raiden_sync_config(vllm_config)
         # Before the activation patches: some install only for the features
         # the served model directory turns on.
+        from vllm_torchtpu import tpu_info
+
         model_features.configure(vllm_config)
+        tpu_info.configure_num_chips(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,
@@ -1487,11 +1536,19 @@ class TpuPlatform(Platform):
                     "set TPU_KERNEL_ITER_MODE=1 or drop those boundaries."
                 )
 
-        # Disable inductor-specific fusion passes (only available on CUDA).
-        compilation_config.pass_config.fuse_norm_quant = False
-        compilation_config.pass_config.fuse_act_quant = False
-        compilation_config.pass_config.fuse_attn_quant = False
-        compilation_config.pass_config.eliminate_noops = False
+        # Disable inductor-specific fusion passes (CUDA/ROCm only).
+        pass_config = compilation_config.pass_config
+        pass_config.fuse_norm_quant = False
+        pass_config.fuse_act_quant = False
+        pass_config.fuse_attn_quant = False
+        pass_config.eliminate_noops = False
+        pass_config.fuse_allreduce_rms = False
+        pass_config.fuse_act_padding = False
+        pass_config.fuse_rope_kvcache = False
+        pass_config.fuse_rope_kvcache_cat_mla = False
+        pass_config.fuse_qk_norm_rope_kvcache = False
+        pass_config.enable_qk_norm_rope_fusion = False
+        pass_config.fuse_mla_dual_rms_norm = False
 
         # Set compile_sizes to match the token padding buckets used by
         # TPUModelRunner. These are the exact shapes PiecewiseBackend
@@ -1507,7 +1564,7 @@ class TpuPlatform(Platform):
                     + scheduler_config.max_num_seqs,
                 )
             max_token_size = budget
-            if is_interleaved_pcp_manager_enabled(vllm_config):
+            if is_interleaved_pcp_enabled(vllm_config):
                 max_token_size = max(
                     max_token_size, pcp_streaming_local_token_multiple()
                 )
@@ -1585,6 +1642,7 @@ class TpuPlatform(Platform):
         # dtype the model runs in.
         _validate_lora_config(vllm_config)
         _validate_routed_experts_config(vllm_config)
+        _validate_routing_counts_config(vllm_config)
 
         scheduler_config = vllm_config.scheduler_config
         cache_config = vllm_config.cache_config
@@ -2224,9 +2282,11 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
 
 def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
     """Rejects server configs incompatible with `tpu_dense_sequence_parallel`."""
-    if not additional_config_flags.additional_config_bool(
+    enabled = additional_config_flags.additional_config_bool(
         vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
-    ):
+    )
+    additional_config_flags.dense_sp_hier_rs_mode(vllm_config)
+    if not enabled:
         return
     if vllm_config.model_config is None:
         return
@@ -2362,7 +2422,8 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
     The runner deals a step's tokens to ranks in chunks of
     cp_kv_cache_interleave_size, round-robin from rank 0
     (pcp_local_token_counts), so rank 0 holds the most rows and is the one
-    that must fit.
+    that must fit. Sparse MLA (HeadTail) PCP also replicates decodes and is
+    bounded by ``pcp_max_local_tokens``.
 
     Raises:
         ValueError: if a step of the full budget could put more rows on one
@@ -2376,9 +2437,9 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
     pc = vllm_config.parallel_config
     pcp = max(1, int(pc.prefill_context_parallel_size))
     interleave = max(1, int(pc.cp_kv_cache_interleave_size)) if pcp > 1 else 1
-    interleaved_manager = is_interleaved_pcp_manager_enabled(vllm_config)
+    interleaved_pcp = is_interleaved_pcp_enabled(vllm_config)
     budget_flag, budget = effective_step_token_budget(sc)
-    if interleaved_manager:
+    if interleaved_pcp:
         multiple = pcp_streaming_local_token_multiple()
         compile_sizes = [s for s in compile_sizes if s % multiple == 0]
         min_compile_size = interleaved_max_local_tokens(budget, pcp, interleave)
@@ -2389,6 +2450,25 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
                 f"add a {min_compile_size} bucket to "
                 "--compilation-config compile_sizes."
             )
+    elif (
+        pcp > 1
+        and vllm_config.model_config is not None
+        and vllm_config.model_config.use_mla
+    ):
+        max_num_seqs = int(sc.max_num_seqs)
+        min_compile_size = pcp_max_local_tokens(budget, max_num_seqs, pcp)
+        largest = max(compile_sizes)
+        limit = max(largest, (largest - 3 * max_num_seqs) * pcp)
+        if budget <= limit:
+            return
+        raise ValueError(
+            f"{budget_flag} ({budget}) exceeds the largest step that fits "
+            f"compile_sizes (largest entry {largest}, {pcp} prefill context "
+            f"parallel ranks, max_num_seqs {max_num_seqs}: {limit} tokens), so "
+            f"a step could have no compiled size to pad to. Set {budget_flag} "
+            f"to at most {limit}, or add a compile size of at least "
+            f"{min_compile_size}."
+        )
     else:
         min_compile_size = pcp_rank0_token_count(budget, pcp, interleave)
     cycle = pcp * interleave

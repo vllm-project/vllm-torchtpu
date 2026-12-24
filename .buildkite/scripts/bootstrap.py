@@ -99,16 +99,11 @@ class PipelineProfile:
     tests_whole_tree: bool = False
 
 
-# Single mapping of standard (and legacy) canary Buildkite pipeline slugs, and
-# the functional and performance pipelines vllm-torchtpu-nightly triggers, to
-# their default suite, build kind, and canary leg.
-# TODO: Remove `vllm-torchtpu-integration` once Buildkite schedules and
-# triggers migrate to `vllm-torchtpu-canary-vllm`.
+# Single mapping of the canary Buildkite pipeline slugs, and the functional and
+# performance pipelines vllm-torchtpu-nightly triggers, to their default suite,
+# build kind, and canary leg.
 _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
     "vllm-torchtpu-canary-vllm": PipelineProfile(
-        default_suite="vllm-canary", build_kind="other", uses_vllm_head=True
-    ),
-    "vllm-torchtpu-integration": PipelineProfile(
         default_suite="vllm-canary", build_kind="other", uses_vllm_head=True
     ),
     "vllm-torchtpu-canary-torchtpu": PipelineProfile(
@@ -124,11 +119,25 @@ _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
         default_suite="performance", tests_whole_tree=True
     ),
 }
+# Renamed canary pipelines: a build on an old slug fails, naming the new one,
+# rather than running a plain suite unnoticed.
+_RENAMED_PIPELINES: dict[str, str] = {
+    "vllm-torchtpu-integration": "vllm-torchtpu-canary-vllm",
+}
 # CI_SUITE values that test the branch as it stands and, on main, run at the
 # nightly class, as their pipelines (above) do.
 _WHOLE_TREE_SUITES = frozenset({"functional", "performance"})
 _PR_NUM_RE = re.compile(r"^[0-9]+$")
 _CANONICAL_CI_PIPELINE_SLUG = "vllm-torchtpu-ci"
+_FUNCTIONAL_PIPELINE_SLUG = "vllm-torchtpu-functional"
+# Only these pipelines on main (or the main merge queue) upload results to
+# Buildkite Test Engine (`tpu-ci`). Every other pipeline (vLLM / TorchTPU
+# canaries, dev, mq-canary) and non-main/override build still gets `bktec`
+# test splitting with `upload-results: false`.
+_TEST_ENGINE_UPLOAD_PIPELINES = frozenset(
+    {_CANONICAL_CI_PIPELINE_SLUG, _FUNCTIONAL_PIPELINE_SLUG}
+)
+TEST_ENGINE_UPLOAD_RESULTS_ENV = "CI_TEST_ENGINE_UPLOAD_RESULTS"
 _MQ_BRANCH_PR_RE = re.compile(r"^gh-readonly-queue/.+/pr-([0-9]+)-[^/]+$")
 _CI_MERGE_MARKER_RE = re.compile(
     r"^<!-- ?ci-merge-extras: ?([^\n>]*?) ?-->$", re.MULTILINE
@@ -265,6 +274,7 @@ class BuildContext:
     ci_extras: tuple[str, ...] = ()
     mq_extras: tuple[str, ...] = ()
     ci_image_override: str = ""
+    base_image_override: str = ""
 
     @property
     def is_pr(self) -> bool:
@@ -306,17 +316,13 @@ class BuildContext:
     def tests_whole_tree(self) -> bool:
         """A functional or performance build, by pipeline or by CI_SUITE: it
         tests the branch as it stands, like a nightly."""
-        return self.resolved_suite_override in _WHOLE_TREE_SUITES or bool(
+        return self.suite_override in _WHOLE_TREE_SUITES or bool(
             self.pipeline_profile and self.pipeline_profile.tests_whole_tree
         )
 
     @property
-    def resolved_suite_override(self) -> str:
-        return _SUITE_ALIASES.get(self.suite_override, self.suite_override)
-
-    @property
     def is_vllm_canary(self) -> bool:
-        return self.resolved_suite_override == "vllm-canary" or bool(
+        return self.suite_override == "vllm-canary" or bool(
             self.pipeline_profile and self.pipeline_profile.uses_vllm_head
         )
 
@@ -413,8 +419,17 @@ class BuildContext:
                     f"generation, or {tpu_generations.TPU_V6E_EXTRA} to run "
                     "v6e alone"
                 )
+        if suite_override == "integration":
+            raise BootstrapError(
+                "ERROR: CI_SUITE=integration was removed; set CI_SUITE=vllm-canary"
+            )
         ci_extras = _parse_ci_extras(env.get("CI_EXTRAS", ""))
         pipeline_slug = env.get("BUILDKITE_PIPELINE_SLUG", "")
+        if renamed_to := _RENAMED_PIPELINES.get(pipeline_slug):
+            raise BootstrapError(
+                f"ERROR: the {pipeline_slug} pipeline was renamed; run "
+                f"{renamed_to} instead"
+            )
         profile = _PIPELINE_PROFILES.get(pipeline_slug)
         canary_leg = resolve_canary_leg(
             env, profile_leg=profile.canary_leg if profile else None
@@ -466,6 +481,7 @@ class BuildContext:
             ci_pr_push_cpu_only=ci_pr_push_cpu_only,
             ci_extras=ci_extras,
             ci_image_override=env.get("CI_IMAGE", ""),
+            base_image_override=env.get("BASE_IMAGE_OVERRIDE", ""),
         )
 
 
@@ -491,6 +507,39 @@ def resolve_image_marker_prefix(ctx: BuildContext) -> str | None:
     ):
         return None
     return "main"
+
+
+def should_upload_test_results(ctx: BuildContext) -> bool:
+    """Whether `bktec` should upload test results to Buildkite Test Engine (`tpu-ci`).
+
+    Allowlist only canonical `main` and `main` merge-queue builds without
+    canaries or version/commit/image overrides so vLLM-HEAD / TorchTPU
+    canaries, PR branch builds, and custom-override runs still get `bktec`
+    shard splitting without polluting `tpu-ci` flakiness or timing data:
+    - `vllm-torchtpu-ci` on `main` or a `main` merge-queue branch, with no
+      PR/command/tag/canary/commit/image overrides.
+    - `vllm-torchtpu-functional` on `main`, with no PR/command/tag/canary/
+      commit/base-image overrides (`vllm-torchtpu-nightly` always passes the
+      candidate `main` `CI_IMAGE` digest into `vllm-torchtpu-functional`).
+    """
+    if (
+        ctx.pipeline_slug not in _TEST_ENGINE_UPLOAD_PIPELINES
+        or ctx.is_pr
+        or ctx.is_ci_command
+        or ctx.tag
+        or ctx.is_torchtpu_canary
+        or ctx.is_vllm_canary
+        or ctx.vllm_commit_override
+        or ctx.base_image_override
+    ):
+        return False
+    if ctx.pipeline_slug == _CANONICAL_CI_PIPELINE_SLUG:
+        if ctx.ci_image_override:
+            return False
+        if ctx.is_merge_queue:
+            return ctx.merge_queue_base_branch == "main"
+        return ctx.branch == "main"
+    return not ctx.is_merge_queue and ctx.branch == "main"
 
 
 @dataclass(frozen=True)
@@ -565,12 +614,6 @@ SUITES: dict[str, Suite] = {
     )
 }
 
-# Backward-compatible CI_SUITE aliases during workflow rename rollout.
-# TODO: Remove once Buildkite schedules and triggers use `vllm-canary`.
-_SUITE_ALIASES: dict[str, str] = {
-    "integration": "vllm-canary",
-}
-
 # Two-stage PR suites (plus cpu-only). `run-perf-eval` and `run-full-ci` share
 # `_FULL_TPU`; `pr+full` also sets `NIGHTLY=1` via `Suite.nightly`.
 _PR_SUITES: dict[str, Suite] = {
@@ -601,13 +644,12 @@ _PR_SUITES: dict[str, Suite] = {
 def choose_suite(ctx: BuildContext) -> Suite:
     """Return the `Suite` for `ctx`; `CI_SUITE` takes precedence."""
     if ctx.suite_override:
-        suite_name = ctx.resolved_suite_override
-        if suite_name not in SUITES:
+        if ctx.suite_override not in SUITES:
             raise BootstrapError(
                 f"ERROR: unknown CI_SUITE '{ctx.suite_override}'; "
                 f"suites are: {' '.join(SUITES)}"
             )
-        return SUITES[suite_name]
+        return SUITES[ctx.suite_override]
     ctx.check_suite_labels()
     if not ctx.runs_tpu:
         return _PR_SUITES["cpu-only"]
@@ -1245,6 +1287,27 @@ def _add_fail_fast(steps: Sequence[Any]) -> None:
                     config["test-cmd"] = "pytest -x " + cmd.removeprefix("pytest ")
 
 
+def _disable_test_engine_uploads(steps: Sequence[Any]) -> int:
+    """Set `upload-results: false` on every `tests` plugin step in place.
+
+    `tests#v1.0.0` defaults `BUILDKITE_PLUGIN_TESTS_UPLOAD_RESULTS` to `true`
+    and exports `BUILDKITE_TEST_ENGINE_UPLOAD_RESULTS` from it, overwriting
+    any plain step env var. Setting `upload-results: false` in the plugin
+    config keeps `bktec` test splitting active while stopping result uploads
+    to Test Engine (`tpu-ci`).
+    """
+    count = 0
+    for step in tpu_generations.own_steps(steps):
+        for plugin in step.get("plugins") or []:
+            for name, config in plugin.items() if isinstance(plugin, dict) else ():
+                if name.partition("#")[0] != _TESTS_PLUGIN_SOURCE:
+                    continue
+                if isinstance(config, dict):
+                    config["upload-results"] = False
+                    count += 1
+    return count
+
+
 def _add_record_env(steps: Sequence[Any]) -> int:
     """Set CI_DIFF_AWARE_RECORD=1 on a parsed pipeline's command steps.
 
@@ -1335,6 +1398,7 @@ def upload_with_priority(
     fail_fast: bool = False,
     diff_aware_skips: Mapping[str, str] | None = None,
     diff_aware_record: bool = False,
+    upload_test_results: bool = True,
 ) -> None:
     """Upload one pipeline YAML file with priority, diff-aware skips, and
     optional PR TPU capping.
@@ -1348,7 +1412,8 @@ def upload_with_priority(
     `fail_fast` makes the steps stop once the build fails (_add_fail_fast).
     `diff_aware_skips` (step key -> reason) marks those steps `skip:`.
     `diff_aware_record` makes the steps record which code they run
-    (_add_record_env).
+    (_add_record_env). `upload_test_results=False` sets `upload-results: false`
+    on every `tests` plugin step (_disable_test_engine_uploads).
     """
     upload = yaml_file
     if tpu_generation is not None:
@@ -1367,6 +1432,7 @@ def upload_with_priority(
         and not fail_fast
         and not skips
         and not diff_aware_record
+        and upload_test_results
     ):
         _agent("pipeline", "upload", input_text=payload, env=env)
         return
@@ -1456,6 +1522,23 @@ def upload_with_priority(
             )
         else:
             _add_fail_fast(pipeline.get("steps") or [])
+
+    # Best-effort, like fail_fast above: if --dry-run failed to parse, the file
+    # still goes up rather than failing the build.
+    if not upload_test_results:
+        if pipeline is None:
+            print(
+                f"WARNING: could not disable Test Engine result uploads for "
+                f"{upload}: {problem}",
+                file=sys.stderr,
+            )
+        else:
+            disabled = _disable_test_engine_uploads(pipeline.get("steps") or [])
+            if disabled:
+                print(
+                    f"Disabled Test Engine result uploads on {disabled} step(s) "
+                    f"of {upload}"
+                )
 
     # A pull-request build's TPU steps go in its author's concurrency group. If
     # that fails the file goes up uncapped rather than failing the build.
@@ -1549,6 +1632,9 @@ def upload_stages(
     # run_bootstrap passes its decision to a later stage's uploader in the
     # step env; without it (an uploader run by hand), follow NIGHTLY.
     heavy_perf = _env_or(child_env, "HEAVY_PERF", "1" if nightly else "0") == "1"
+    # run_bootstrap passes its Test Engine upload allowlist decision in the
+    # step env; default to disabled (fail closed) for hand-run uploaders.
+    upload_test_results = _env_or(child_env, TEST_ENGINE_UPLOAD_RESULTS_ENV, "0") == "1"
     concurrency_group = child_env.get("PR_TPU_CONCURRENCY_GROUP") or None
     # The build's extras as run_bootstrap resolved them, passed on to a later
     # stage's uploader in its step env below. Checked again here, before
@@ -1584,12 +1670,12 @@ def upload_stages(
             k: child_env[k]
             for k in (
                 "CI_EXTRAS",
-                "CI_FLEET",
                 EXPERIMENTAL_MODELS_ENV,
                 "JOB_PRIORITY",
                 "NIGHTLY",
                 "HEAVY_PERF",
                 "PR_TPU_CONCURRENCY_GROUP",
+                TEST_ENGINE_UPLOAD_RESULTS_ENV,
             )
             if child_env.get(k)
         }
@@ -1652,6 +1738,7 @@ def upload_stages(
                 fail_fast=fail_fast,
                 diff_aware_skips=diff_aware_skips,
                 diff_aware_record=lane in record_lanes,
+                upload_test_results=upload_test_results,
             )
             _agent("meta-data", "set", meta_key, "1", env=child_env)
     return 0
@@ -2019,6 +2106,13 @@ def run_bootstrap(
             "model-folder steps are not uploaded."
         )
     child_env["HEAVY_PERF"] = "1" if heavy_perf else "0"
+    upload_test_results = should_upload_test_results(ctx)
+    child_env[TEST_ENGINE_UPLOAD_RESULTS_ENV] = "1" if upload_test_results else "0"
+    if not upload_test_results:
+        print(
+            "Test Engine result uploads disabled for this build "
+            "(bktec shard splitting remains enabled)."
+        )
     # Read by the `if` of pipeline_build_wheels.yml's smoke test.
     child_env["RUN_WHEEL_SMOKE_TEST"] = (
         "1" if runs_wheel_smoke_test(ctx, suite) else "0"
@@ -2118,6 +2212,7 @@ def run_bootstrap_dev(
         nightly=_env_or(child_env, "NIGHTLY", "0") == "1",
         pr_tpu_concurrency_group=child_env.get("PR_TPU_CONCURRENCY_GROUP") or None,
         env=child_env,
+        upload_test_results=False,
     )
     print("--- Buildkite Dev Bootstrap Finished")
     return 0

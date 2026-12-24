@@ -48,6 +48,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 )
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -309,9 +311,18 @@ def _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=65536):
     "dcp_size,kernel_page_size,expected_cap,expected_pages,most_pages",
     [(1, 384, 47, 2731, 171), (8, 384, 64, 342, 22), (8, 16, 15, 8208, 528)],
 )
-@pytest.mark.parametrize("uniform_group", [False, True])
+@pytest.mark.parametrize(
+    "uniform_group,kernel_sized_builder",
+    [(False, False), (False, True), (True, False)],
+)
 def test_smem_caps_match_metadata_and_schedule_geometry(
-    dcp_size, kernel_page_size, expected_cap, expected_pages, most_pages, uniform_group
+    dcp_size,
+    kernel_page_size,
+    expected_cap,
+    expected_pages,
+    most_pages,
+    uniform_group,
+    kernel_sized_builder,
 ):
     runner = _smem_runner(dcp_size, kernel_page_size)
     if uniform_group:
@@ -326,8 +337,11 @@ def test_smem_caps_match_metadata_and_schedule_geometry(
     assert runner._attention_capacity == {}
     assert runner._decode_device_cache_key is None
 
+    builder_spec = runner.kv_cache_config.kv_cache_groups[0].kv_cache_spec
+    if kernel_sized_builder:
+        builder_spec = builder_spec.copy_with_new_block_size(kernel_page_size)
     builder = AttentionMetadataBuilder(
-        runner.kv_cache_config.kv_cache_groups[0].kv_cache_spec,
+        builder_spec,
         ["attn.0"],
         runner.vllm_config,
         torch.device("cpu"),
@@ -1105,7 +1119,7 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
     )
     monkeypatch.setattr(tpu_runner.mm_encoder_rows, "hbm_reserve_bytes", lambda _: 0)
 
-    def _reserves(drafter):
+    def _reserves(drafter, pcp_streaming: int = 0):
         runner = SimpleNamespace(
             vllm_config=SimpleNamespace(),
             num_tokens_paddings=[8],
@@ -1114,12 +1128,14 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
             lora_slot_write_hbm_bytes=lambda: 0,
             pp_handoff_hbm_reserve_bytes=lambda: 0,
             megakernel_hbm_reserve_bytes=lambda: 0,
+            pcp_streaming_hbm_reserve_bytes=lambda: pcp_streaming,
             drafter=drafter,
         )
         return TPUModelRunner.post_profile_hbm_reserves(runner)
 
     assert _reserves(None).draft_step == 0
     assert _reserves(None).draft_probs == 0
+    assert _reserves(None, pcp_streaming=4096).pcp_streaming == 4096
     mock_drafter = MagicMock()
     mock_drafter.draft_step_hbm_bytes.return_value = 999
     mock_drafter.probabilistic_hbm_reserve_bytes.return_value = 777
@@ -1294,7 +1310,6 @@ def _sub_indices(req_id_to_index_copy, req_ids, num_scheduled, spec_k=None):
         speculative_config=(
             None if spec_k is None else SimpleNamespace(num_speculative_tokens=spec_k)
         ),
-        _last_sequence_layout_plan=None,
         pcp_manager=None,
         input_batch=SimpleNamespace(req_ids=req_ids),
     )
@@ -2054,6 +2069,23 @@ class TestAttentionMetadataBuilder:
             )
             block_tables.append(bt)
         runner.input_batch.block_table = block_tables
+        default_spec = FullAttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            page_size_padded=16384,
+        )
+        runner.kv_cache_config = KVCacheConfig(
+            num_blocks=max_num_blocks_per_req,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    layer_names=[f"attn.{gid}"], kv_cache_spec=default_spec
+                )
+                for gid in range(num_groups)
+            ],
+        )
         return runner
 
     def _make_builder(self, runner, kv_cache_group_id=0, spec=None):
@@ -2065,6 +2097,9 @@ class TestAttentionMetadataBuilder:
                 dtype=torch.bfloat16,
                 page_size_padded=16384,
             )
+        runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
+            layer_names=["attn.0"], kv_cache_spec=spec
+        )
         config = MagicMock()
         config.parallel_config.decode_context_parallel_size = 1
         return AttentionMetadataBuilder(
@@ -3611,9 +3646,6 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **kw: None)
     for name in ("set_forward_context", "set_vllm_model_wrapper_context"):
         monkeypatch.setattr(tpu_runner, name, lambda *a, **kw: contextlib.nullcontext())
-    from vllm_torchtpu.layers.core.sequence_layout import (
-        DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-    )
 
     runner = SimpleNamespace(
         device=torch.device("cpu"),
@@ -3650,11 +3682,6 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _needs_host_schedule=False,
         _token_lookback=None,
         pcp_manager=None,
-        sequence_layout_planner=SimpleNamespace(
-            prepare_dummy=lambda **kw: SimpleNamespace(
-                descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-            )
-        ),
         maybe_select_dummy_loras=lambda *a, **kw: contextlib.nullcontext(),
         _dp_num_tokens_across_dp=lambda n: None,
         forward_model=forward_model,
@@ -3673,14 +3700,20 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
     bt.max_num_blocks_per_req = 4
     bt.get_cpu_tensor.return_value = torch.zeros((4, 4), dtype=torch.int32)
     runner.input_batch = SimpleNamespace(block_table=[bt])
+    spec = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.bfloat16,
+        page_size_padded=16384,
+    )
+    runner.kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=spec)],
+    )
     builder = AttentionMetadataBuilder(
-        kv_cache_spec=FullAttentionSpec(
-            block_size=16,
-            num_kv_heads=2,
-            head_size=128,
-            dtype=torch.bfloat16,
-            page_size_padded=16384,
-        ),
+        kv_cache_spec=spec,
         layer_names=["attn.0"],
         vllm_config=MagicMock(),
         device=runner.device,
@@ -5378,6 +5411,7 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
         device=real_device("cpu"),
         vllm_config=SimpleNamespace(device_config=None, quant_config=None),
         model_config=SimpleNamespace(quantization=None, seed=42, architecture=None),
+        parallel_config=SimpleNamespace(data_parallel_index=0),
         kv_cache_manager=SimpleNamespace(),
         is_pooling_model=False,
         _sampling_generator=None,
@@ -5391,6 +5425,95 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     assert isinstance(runner._sampling_generator, torch.Generator)
     assert runner._sampling_generator.initial_seed() == 42
     assert TPUModelRunner._get_sampling_generator(runner) is runner._sampling_generator
+
+
+def _sampling_generator_runner(
+    *,
+    seed: int | None,
+    data_parallel_index: int,
+    rank: int = 0,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(seed=seed),
+        parallel_config=SimpleNamespace(
+            data_parallel_index=data_parallel_index,
+            rank=rank,
+        ),
+        _sampling_generator=None,
+    )
+
+
+def _upstream_dp_seed(
+    monkeypatch: pytest.MonkeyPatch,
+    seed: int,
+    data_parallel_index: int,
+) -> int:
+    """Capture the seed upstream vLLM's set_random_seed derives without
+    mutating process-global RNG state."""
+    from vllm.platforms import current_platform
+    from vllm.utils import torch_utils as vllm_torch_utils
+
+    captured_seeds: list[int] = []
+    with monkeypatch.context() as patch_ctx:
+        patch_ctx.setattr(vllm_torch_utils.random, "seed", lambda _val: None)
+        patch_ctx.setattr(vllm_torch_utils.np.random, "seed", lambda _val: None)
+        patch_ctx.setattr(
+            vllm_torch_utils.torch,
+            "manual_seed",
+            lambda val: captured_seeds.append(int(val)),
+        )
+        patch_ctx.setattr(current_platform, "manual_seed_all", lambda _val: None)
+        vllm_torch_utils.set_random_seed(seed, data_parallel_index)
+    assert len(captured_seeds) == 1
+    return captured_seeds[0]
+
+
+@pytest.mark.parametrize("base_seed", [None, 0, 42, 2**32 - 1])
+def test_sampling_generator_seed_varies_across_data_parallel_indices(
+    monkeypatch: pytest.MonkeyPatch,
+    base_seed: int | None,
+):
+    """Distinct DP ranks mix data_parallel_index into the sampling seed
+    matching upstream set_random_seed so DP engines do not draw identical noise."""
+    normalized_seed = int(base_seed or 0)
+    dp_indices = (0, 1, 2, 3)
+    seeds: list[int] = []
+    draws: list[torch.Tensor] = []
+
+    for data_parallel_index in dp_indices:
+        expected_seed = _upstream_dp_seed(
+            monkeypatch, normalized_seed, data_parallel_index
+        )
+        runner = _sampling_generator_runner(
+            seed=base_seed,
+            data_parallel_index=data_parallel_index,
+        )
+        generator = TPUModelRunner._get_sampling_generator(runner)
+        assert generator.initial_seed() == expected_seed
+        seeds.append(generator.initial_seed())
+        draws.append(torch.rand((8,), generator=generator))
+
+    assert len(set(seeds)) == len(dp_indices)
+    for first_idx in range(len(draws)):
+        for second_idx in range(first_idx + 1, len(draws)):
+            assert not torch.equal(draws[first_idx], draws[second_idx])
+
+
+def test_sampling_generator_seed_matches_across_tp_ranks_in_same_dp_rank():
+    """TP ranks within the same DP rank share data_parallel_index and stay in
+    lockstep on the same sampling stream."""
+    tp_rank_zero = _sampling_generator_runner(seed=42, data_parallel_index=2, rank=0)
+    tp_rank_one = _sampling_generator_runner(seed=42, data_parallel_index=2, rank=1)
+
+    gen_zero = TPUModelRunner._get_sampling_generator(tp_rank_zero)
+    gen_one = TPUModelRunner._get_sampling_generator(tp_rank_one)
+
+    assert gen_zero.initial_seed() == gen_one.initial_seed()
+    assert torch.equal(
+        torch.rand((8,), generator=gen_zero),
+        torch.rand((8,), generator=gen_one),
+    )
 
 
 def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(

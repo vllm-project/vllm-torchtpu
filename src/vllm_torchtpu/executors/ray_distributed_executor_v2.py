@@ -51,10 +51,12 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.slicebuilder_hosts import (
+    is_loopback_address,
     make_node_identity_probe,
     resolve_local_slicebuilder_host,
     validate_slicebuilder_hosts,
 )
+from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
 )
@@ -65,7 +67,7 @@ from vllm_torchtpu.platforms.tpu_platform import (
     TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP,
     get_tpu_multihost_topology,
 )
-from vllm_torchtpu.tpu_info import get_num_chips
+from vllm_torchtpu.tpu_info import configure_num_chips, get_num_chips
 from vllm_torchtpu.utils import get_dp_size
 from vllm_torchtpu.worker.tpu_rank_binding import slice_binding_env
 
@@ -319,6 +321,8 @@ class RayDistributedExecutorV2(RayExecutorV2):
         self,
         nodes: list[tuple[str, str]],
         current_node_id: str | None,
+        *,
+        needs_sb_host: bool = True,
     ) -> dict[str, tuple[int | None, str | None]]:
         """Read ``(LWS_WORKER_INDEX, local_sb_host)`` once per Ray node.
 
@@ -327,16 +331,20 @@ class RayDistributedExecutorV2(RayExecutorV2):
         instead of falling back, so every DP engine either derives the same
         host layout or fails. Remote probes also resolve the driver's IPv6
         slicebuilder host, which the driver can only check with its own
-        resolver.
+        resolver. When ``needs_sb_host`` is False (pre-set
+        ``TORCH_TPU_SLICEBUILDER_ADDRESSES``), skips hostname resolution and
+        driver-host DNS verification.
         """
         probed: dict[str, tuple[int | None, str | None]] = {}
         remote_nodes: list[tuple[str, str]] = []
         driver_sb_host: str | None = None
         for node_id, node_ip in nodes:
             if current_node_id is not None and node_id == current_node_id:
-                sb_host = resolve_local_slicebuilder_host(node_ip)
+                sb_host = (
+                    resolve_local_slicebuilder_host(node_ip) if needs_sb_host else None
+                )
                 probed[node_ip] = (tpu_envs.LWS_WORKER_INDEX, sb_host)
-                if ":" in node_ip:
+                if needs_sb_host and ":" in node_ip:
                     # An IPv4 driver publishes its IP, which peers need not resolve.
                     driver_sb_host = sb_host
             elif not node_id:
@@ -351,6 +359,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
             return probed
 
         leader_address = tpu_envs.LWS_LEADER_ADDRESS
+        remote_kwargs = {} if needs_sb_host else {"resolve_sb_host": False}
         try:
             probe_fn = ray.remote(make_node_identity_probe())
             refs = [
@@ -359,7 +368,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
                     scheduling_strategy=NodeAffinitySchedulingStrategy(
                         node_id=node_id, soft=False
                     ),
-                ).remote(node_ip, leader_address, driver_sb_host)
+                ).remote(node_ip, leader_address, driver_sb_host, **remote_kwargs)
                 for node_id, node_ip in remote_nodes
             ]
             reported = ray.get(refs, timeout=_RAY_NODE_PROBE_TIMEOUT_S)
@@ -465,13 +474,18 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 f"in {_slice_scope(target_slice_name)}."
             )
 
-        needs_sb_host = any(":" in ip for _, ip, _, _ in hosts)
+        has_preset_sb = bool(
+            (os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES") or "").strip()
+        )
+        needs_sb_host = any(":" in ip for _, ip, _, _ in hosts) and not has_preset_sb
         needs_lws_order = (
             len(hosts) > 1 and not has_worker_id and bool(tpu_envs.LWS_LEADER_ADDRESS)
         )
         probed = (
             self._probe_ray_nodes(
-                [(node_id, ip) for _, ip, _, node_id in hosts], current_node_id
+                [(node_id, ip) for _, ip, _, node_id in hosts],
+                current_node_id,
+                needs_sb_host=needs_sb_host,
             )
             if (needs_sb_host or needs_lws_order)
             else None
@@ -838,23 +852,43 @@ class RayDistributedExecutorV2(RayExecutorV2):
             offset += chips_per_host[ip]
 
         base_port = tpu_envs.TORCH_TPU_BASE_PORT
-        sb_addresses = [
-            f"{slice_layout.sb_host_by_ip[ip]}:{base_port + chip}"
-            for ip in host_order
-            for chip in range(chips_per_host[ip])
-        ]
-        slicebuilder_addresses = ",".join(sb_addresses)
-        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = slicebuilder_addresses
-        logger.info(
-            "RayDistributedExecutorV2 | "
-            "Constructed TORCH_TPU_SLICEBUILDER_ADDRESSES: %s",
-            slicebuilder_addresses,
-        )
+        preset_sb = (os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES") or "").strip()
+        if preset_sb:
+            expected_sb_count = sum(chips_per_host.values())
+            sb_entries = [entry.strip() for entry in preset_sb.split(",")]
+            if len(sb_entries) != expected_sb_count or any(not e for e in sb_entries):
+                raise ValueError(
+                    "Pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES must contain "
+                    f"{expected_sb_count} non-empty comma-separated entries "
+                    f"(one per TPU device across {len(host_order)} host(s)), "
+                    f"got {preset_sb!r}."
+                )
+            slicebuilder_addresses = ",".join(sb_entries)
+            logger.info(
+                "RayDistributedExecutorV2 | "
+                "Preserving pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES: %s",
+                slicebuilder_addresses,
+            )
+        else:
+            sb_addresses = [
+                f"{slice_layout.sb_host_by_ip[ip]}:{base_port + chip}"
+                for ip in host_order
+                for chip in range(chips_per_host[ip])
+            ]
+            slicebuilder_addresses = ",".join(sb_addresses)
+            logger.info(
+                "RayDistributedExecutorV2 | "
+                "Constructed TORCH_TPU_SLICEBUILDER_ADDRESSES: %s",
+                slicebuilder_addresses,
+            )
 
         node_rank_by_ip = {ip: rank for rank, ip in enumerate(host_order)}
         num_nodes = len(host_order)
-        master_addr = host_order[0]
+        rendezvous = ray_rendezvous.validate(
+            self.vllm_config, require_ray_backend=False
+        )
         if dp_size > 1:
+            master_addr = host_order[0]
             # Every worker of every DP engine joins one TorchTPU world, so the
             # rendezvous port must be agreed on without a side channel. The
             # slicebuilder ports occupy [base_port, base_port + chips per host)
@@ -864,7 +898,22 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 base_port + max_chips_per_host
             )
         else:
-            master_port = str(get_open_port())
+            if (
+                rendezvous.master_addr
+                and num_nodes > 1
+                and is_loopback_address(rendezvous.master_addr)
+            ):
+                raise ValueError(
+                    f"additional_config.{ray_rendezvous.SECTION}.master_addr "
+                    f"must not be a loopback address on a multi-host slice "
+                    f"({num_nodes} hosts), got {rendezvous.master_addr!r}."
+                )
+            master_addr = rendezvous.master_addr or host_order[0]
+            master_port = (
+                str(rendezvous.master_port)
+                if rendezvous.master_port
+                else str(get_open_port())
+            )
 
         driver_info = next((n for n in ray_nodes if n.get("NodeID") == driver_node), {})
         off_slice_driver = (
@@ -1016,6 +1065,14 @@ class RayDistributedExecutorV2(RayExecutorV2):
                         local_world_size=local_world_size,
                     )
                 )
+            else:
+                # TpuPlatform.ray_noset_device_env_vars stops Ray from writing
+                # TPU_HOST_BOUNDS=1,1,1, which also stops Ray from setting
+                # TPU_VISIBLE_CHIPS. Propagate Ray's allocated physical chip id
+                # explicitly so sub-host placements (where engine_local_rank is
+                # 0..) do not collide on chip 0.. in TPUWorker.init_device().
+                worker_env_vars["TPU_VISIBLE_CHIPS"] = str(slice_local_rank)
+                worker_env_vars["TPU_VISIBLE_DEVICES"] = str(slice_local_rank)
             self.ray_worker_handles[i].local_rank = engine_local_rank
             logger.info(
                 "RayDistributedExecutorV2 | Worker rank=%d dp_rank=%d "
@@ -1084,6 +1141,9 @@ class RayDistributedExecutorV2(RayExecutorV2):
 
     def _initialize_ray_cluster(self) -> None:
         """Initialize Ray and select this engine's placement group."""
+        # Ray DP engine-core actors (DPMoEEngineCoreActor / EngineCoreActor)
+        # construct the executor without going through EngineCoreProc.run_engine_core.
+        configure_num_chips(self.vllm_config)
         # Check if placement group is already provided (e.g., by ray.serve.llm)
         if self.parallel_config.placement_group is not None:
             # _init_executor builds the slice from Ray's device counts on this

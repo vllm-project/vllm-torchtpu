@@ -32,11 +32,6 @@ from runner_input_test_utils import (
 
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-_PCP_LAYOUT_RANK = "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_rank"
-_PCP_LAYOUT_WORLD_SIZE = (
-    "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_world_size"
-)
-
 
 def _ids(tensors):
     return {id(t) for t in tensors}
@@ -94,7 +89,7 @@ def test_logits_indices_upload_is_staged():
     assert logits_indices.tolist()[:2] == [2, 4]
 
 
-def test_pcp_mtp_request_major_input_ids_upload_is_staged(monkeypatch):
+def test_pcp_mtp_request_major_input_ids_upload_is_staged():
     """With PCP and MTP, `_prepare_inputs` copies the request-major input ids
     into a host tensor built for the step; its upload is staged."""
     scheduled = [25]
@@ -102,12 +97,11 @@ def test_pcp_mtp_request_major_input_ids_upload_is_staged(monkeypatch):
         num_computed_tokens=[0],
         prompt_tokens=scheduled,
         scheduled_tokens=scheduled,
-        token_paddings=[256],
+        token_paddings=[512],
         mtp_enabled=True,
         pcp_size=2,
+        pcp_rank=1,
     )
-    monkeypatch.setattr(_PCP_LAYOUT_RANK, lambda: 1)
-    monkeypatch.setattr(_PCP_LAYOUT_WORLD_SIZE, lambda: 2)
 
     prepared = TPUModelRunner._prepare_inputs(
         runner, _scheduler_output(scheduled), 0, 0

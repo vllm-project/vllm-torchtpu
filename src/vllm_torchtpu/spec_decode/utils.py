@@ -132,6 +132,10 @@ class DraftChunkInputs:
     hidden_states: torch.Tensor | None = None
     # Optional pre-built attention metadata from the target model's forward pass
     attn_metadata: Any = None
+    # DFlash on an M-RoPE target: the chunk's 1-D sequence positions
+    # ([padded_chunk_tokens], int32), computed on first use and reused by the
+    # context-KV update and the query-block build of the same step.
+    sequence_positions: torch.Tensor | None = None
 
 
 @contextlib.contextmanager
