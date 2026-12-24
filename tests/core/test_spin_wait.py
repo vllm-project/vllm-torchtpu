@@ -148,8 +148,13 @@ class TestSpinWait:
 
         monkeypatch.setattr(shm_broadcast, "SPINLOOP_EXT_ENABLED", False, raising=False)
         events: list[str] = []
-        on_wait = lambda _c: events.append("wait")
-        on_read = lambda _c: events.append("read")
+
+        def on_wait(_c):
+            events.append("wait")
+
+        def on_read(_c):
+            events.append("read")
+
         spin_wait.register_wait_hooks(on_wait=on_wait, on_read=on_read)
         try:
             # SHA mismatch still wraps SpinCondition and returns True, while
@@ -240,7 +245,10 @@ class TestSpinWait:
 
     def test_wrap_input_queue_runs_idle_hooks_and_multiproc_check(self):
         idle_calls: list[object] = []
-        on_idle = lambda eng: idle_calls.append(eng)
+
+        def on_idle(eng):
+            idle_calls.append(eng)
+
         spin_wait.register_wait_hooks(on_idle=on_idle)
         try:
             q: queue.Queue = queue.Queue()

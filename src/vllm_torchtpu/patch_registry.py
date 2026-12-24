@@ -140,7 +140,9 @@ PATCHES = (
         vllm_config=True,
     ),
     # TODO(https://github.com/vllm-project/vllm/pull/77240): Remove once vLLM
-    # provides SpinCondition wait hooks in shm_broadcast.py.
+    # provides native SpinCondition wait/read hooks, spin_until_readable
+    # integration, and EngineCoreProc init/idle hooks (replacing the
+    # EngineCoreProc.__init__ and input_queue.get wrappers in spin_wait.py).
     Patch(
         "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
         ("engine_core",),

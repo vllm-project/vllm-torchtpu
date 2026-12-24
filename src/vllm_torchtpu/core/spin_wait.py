@@ -33,7 +33,9 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 # TODO(https://github.com/vllm-project/vllm/pull/77240): Remove this module
-# once vLLM provides SpinCondition wait hooks and spin_until_readable integration.
+# (wrapping SpinCondition.wait/record_read, MessageQueue.spin_until_readable,
+# EngineCoreProc.__init__, and input_queue.get) once vLLM provides native
+# SpinCondition wait/read hooks and EngineCoreProc init/idle hooks.
 
 _PATCH_FLAG = "_tpu_spin_wait_patch"
 _MAIN = threading.main_thread()
