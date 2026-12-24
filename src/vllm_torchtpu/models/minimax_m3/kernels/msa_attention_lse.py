@@ -5140,8 +5140,9 @@ def decode_qk8_min_tokens() -> int:
 
 def decode_q_in_hbm(num_tokens: int) -> bool:
     """Whether a decode call of `num_tokens` tokens reads q from HBM
-    (`_attention_call` `q_in_hbm`; TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM token
-    intervals, read when the program is traced). A decode call's q has just
+    (`_attention_call` `q_in_hbm`: copied by the call itself where `q_manual`
+    holds, else streamed by its q BlockSpec; TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM
+    token intervals, read when the program is traced). A decode call's q has just
     crossed the DCP query all-gather: an XLA copy of it into VMEM waits on
     the gather and holds up the call (measured faster at 128..512 rows; at
     16 / 32 rows the copy is cheap and the VMEM q faster)."""

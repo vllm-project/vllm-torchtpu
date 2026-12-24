@@ -3772,8 +3772,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # MiniMax M3 MSA decode attention: calls whose token count falls in one of
     # these `<lo>-<hi>` intervals (`,` or `;`) read their query heads from
-    # HBM (`msa_attention_lse.decode_q_in_hbm`), copying them in the call,
-    # instead of an XLA copy into VMEM ahead of the call. Same values.
+    # HBM (`msa_attention_lse.decode_q_in_hbm`), copied or streamed by the
+    # call, instead of an XLA copy into VMEM ahead of the call. Same values.
     "TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM": env_str(
         "TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM", "128-512"
     ),

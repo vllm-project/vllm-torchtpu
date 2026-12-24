@@ -144,6 +144,31 @@ def test_decode_q_manual_same_bits(served):
     _same(ref, _run(args, 16, served, "pair+rows"))
 
 
+def test_decode_q_in_hbm_same_bits(served):
+    """A 96-token call reading q from HBM (TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM)
+    gives the bits of the call that takes q in VMEM."""
+    args = _inputs(np.random.default_rng(11), 2, 4, 12, 512, 12)
+    served.setenv(msa_attention_lse.DECODE_Q_IN_HBM_ENV, "")
+    ref = _run(args, 16, served, "pair+rows")
+    served.setenv(msa_attention_lse.DECODE_Q_IN_HBM_ENV, "96-96")
+    _same(ref, _run(args, 16, served, "pair+rows"))
+
+
+def test_decode_q_in_hbm_intervals(monkeypatch):
+    """TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM names the token counts whose decode
+    calls read q from HBM: by default 128 tokens and up."""
+    env = msa_attention_lse.DECODE_Q_IN_HBM_ENV
+    in_hbm = msa_attention_lse.decode_q_in_hbm
+    monkeypatch.delenv(env, raising=False)
+    assert [in_hbm(t) for t in (64, 96, 128, 512)] == [False, False, True, True]
+    monkeypatch.setenv(env, "64-64;96-512")
+    got = [in_hbm(t) for t in (32, 48, 64, 96, 128)]
+    assert got == [False, False, True, True, True]
+    monkeypatch.setenv(env, "16-x")
+    with pytest.raises(ValueError):
+        in_hbm(16)
+
+
 @pytest.mark.parametrize("reqs", [2, 16, 24])
 def test_decode_lse_heads_same_bits(served, reqs):
     """Paired one-call calls of 16-head KV groups write their lse head-major in
