@@ -550,7 +550,9 @@ class EngineQueues:
         """Meet every rank of the engine through the rendezvous store."""
         seq = self._barrier_seq
         self._barrier_seq += 1
-        self._group(f"barrier_{seq}").barrier(timeout=self.timeout.total_seconds())
+        store = PrefixStore(f"{self.namespace}/barrier_{seq}", self.store)
+        store.set(str(self.rank), "1")
+        store.wait([str(rank) for rank in range(self.world_size)], self.timeout)
 
     def _check_rank(self, what: str, rank: int) -> None:
         if not 0 <= rank < self.world_size:

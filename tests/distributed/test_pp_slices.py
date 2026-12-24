@@ -17,6 +17,7 @@ vLLM's pipeline group and inner data-parallel world on its workers."""
 import contextlib
 import inspect
 import threading
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -705,7 +706,9 @@ def test_every_worker_meets_at_the_engines_barrier():
     assert _on_every_rank(world, meet) == list(range(world))
     for step in (0, 1):
         enter_indices = [
-            i for i, (s, phase, _) in enumerate(events) if s == step and phase == "enter"
+            i
+            for i, (s, phase, _) in enumerate(events)
+            if s == step and phase == "enter"
         ]
         exit_indices = [
             i for i, (s, phase, _) in enumerate(events) if s == step and phase == "exit"
@@ -719,6 +722,15 @@ def test_engine_barrier_times_out_when_a_rank_is_missing():
     engine = _engine(_store(), 0, 2, 1, timeout=timedelta(seconds=0.5))
     with pytest.raises((RuntimeError, TimeoutError)):
         engine.barrier()
+
+
+def test_engine_barrier_times_out_once_with_two_missing_ranks():
+    timeout = timedelta(seconds=1.0)
+    engine = _engine(_store(), 0, 3, 1, timeout=timeout)
+    started = time.perf_counter()
+    with pytest.raises((RuntimeError, TimeoutError)):
+        engine.barrier()
+    assert time.perf_counter() - started < timeout.total_seconds() * 1.8
 
 
 def _parameters(function):
