@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import importlib
 
 import jax
 from jax import numpy as jnp
@@ -277,6 +278,73 @@ def gmm_wrapper(
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
+    )
+
+
+def expert_mlp(
+    x,
+    w1,
+    w1_scale,
+    w1_bias,
+    w2,
+    w2_scale,
+    w2_bias,
+    group_sizes,
+    group_offset,
+    *,
+    activation,
+    rhs_quant_dtype=None,
+    w1_global_scale=None,
+    w2_global_scale=None,
+    moe_gmm_module="",
+):
+    """Gate/up GMM with the fused activation, then the down GMM, per routed row.
+
+    A non-empty ``moe_gmm_module`` (the shared feature, as `fused_moe_func`'s
+    caller reads it) names a module whose `expert_mlp` runs with the other
+    arguments instead; the module is imported only then.
+    """
+    if moe_gmm_module:
+        return importlib.import_module(moe_gmm_module).expert_mlp(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            w2,
+            w2_scale,
+            w2_bias,
+            group_sizes,
+            group_offset,
+            activation=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            w1_global_scale=w1_global_scale,
+            w2_global_scale=w2_global_scale,
+        )
+    gmm1_res = gmm_wrapper(
+        x,
+        w1,
+        w1_scale,
+        w1_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        fuse_act=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=w1_global_scale,
+    )
+    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
+    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
+    return gmm_wrapper(
+        gmm1_res,
+        w2,
+        w2_scale,
+        w2_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        preferred_element_type=x.dtype,
+        rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=w2_global_scale,
     )
 
 
@@ -576,6 +644,7 @@ def moe_gmm(
     rhs_quant_dtype: jnp.dtype | None = None,
     w1_global_scale: jax.Array | None = None,
     w2_global_scale: jax.Array | None = None,
+    moe_gmm_module: str = "",
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -587,35 +656,24 @@ def moe_gmm(
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
 
-    gmm1_res = gmm_wrapper(
+    topk_weights = topk_weights_flat.reshape((num_tokens, topk))
+    valid_mask = valid_mask_flat.reshape((num_tokens, topk))
+
+    gmm2_res = expert_mlp(
         x,
         w1,
         w1_scale,
         w1_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        fuse_act=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
-        rhs_global_scale=w1_global_scale,
-    )
-    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
-
-    topk_weights = topk_weights_flat.reshape((num_tokens, topk))
-    valid_mask = valid_mask_flat.reshape((num_tokens, topk))
-
-    gmm2_res = gmm_wrapper(
-        gmm1_res,
         w2,
         w2_scale,
         w2_bias,
         group_sizes,
         group_offset,
-        zero_initialize=False,
-        preferred_element_type=x.dtype,
+        activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
-        rhs_global_scale=w2_global_scale,
+        w1_global_scale=w1_global_scale,
+        w2_global_scale=w2_global_scale,
+        moe_gmm_module=moe_gmm_module,
     )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
@@ -796,6 +854,7 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "moe_gmm_module",
     ),
 )
 def fused_moe_func(
@@ -821,6 +880,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    moe_gmm_module: str = "",
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -849,6 +909,10 @@ def fused_moe_func(
     ``uint8`` (bitcast ``float8_e4m3fn``) with shape ``[E, K // block, N]``,
     paired with required FP32 ``w1_global_scale`` / ``w2_global_scale`` of
     shape ``[E, 1, N]`` forwarded to ``gmm_v2(..., rhs_global_scale=...)``.
+
+    ``moe_gmm_module`` is the shared feature `moe_gmm_module`, read by the
+    caller: a non-empty name runs that module's `expert_mlp` for the routed
+    expert step instead of gmm_v2's two GMMs.
     """
 
     # Compact 3D uint8 E4M3 block scales require their paired FP32 global scales.
@@ -1000,5 +1064,6 @@ def fused_moe_func(
         rhs_quant_dtype=rhs_quant_dtype,
         w1_global_scale=w1_global_scale,
         w2_global_scale=w2_global_scale,
+        moe_gmm_module=moe_gmm_module,
     )
     return x[:num_tokens, :hidden_size]
