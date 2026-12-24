@@ -514,14 +514,9 @@ def _ragged_paged_attention_kernel_loop(
         if soft_cap is not None:
             s = soft_cap * jnp.tanh(s / soft_cap)
 
-        max_kv_len = pages_per_seq * page_size
-        int_ty = jnp.int32
-        if (
-            get_dtype_packing(q_dtype) != 1
-            and get_tpu_version() >= 6
-            and max_kv_len <= jnp.iinfo(jnp.int16).max
-        ):
-            int_ty = jnp.int16
+        int_ty = _kv_span_dtype(
+            q_dtype, pages_per_seq * page_size, bkv_csz, sliding_window
+        )
         processed_q_len_int = processed_q_len.astype(int_ty)
         processed_kv_len_int = processed_kv_len.astype(int_ty)
         effective_kv_len_int = effective_kv_len.astype(int_ty)
@@ -1605,6 +1600,19 @@ def static_validate_inputs(
     del q_scale
     del k_scale
     del v_scale
+
+
+def _kv_span_dtype(q_dtype, max_kv_len: int, bkv_csz: int, sliding_window):
+    """int16 for the KV positions only if none wraps: the last chunk ends at
+    align_to(kv_len, bkv_csz), which can pass max_kv_len, plus the window."""
+    max_kv_idx = align_to(max_kv_len, bkv_csz) + (sliding_window or 0)
+    if (
+        get_dtype_packing(q_dtype) != 1
+        and get_tpu_version() >= 6
+        and max_kv_idx <= jnp.iinfo(jnp.int16).max
+    ):
+        return jnp.int16
+    return jnp.int32
 
 
 _DECODE_BKV_CSZ = 512
