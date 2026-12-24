@@ -182,6 +182,25 @@ For the command above (`Qwen/Qwen3-4B` with `deepseek-ai/dspark_qwen3_4b_block7`
 
 Every term grows with `--max-num-seqs`. If the reserve does not fit, lower `--max-num-seqs` or draft greedily.
 
+#### Host KV offload without the drafter's K/V (`skip_draft_kv`)
+
+With the Raiden host KV offload connector (`TPURaidenOffloadingConnector`), `"skip_draft_kv": true` in `kv_connector_extra_config` keeps the drafter's K/V arrays out of the host store. The host pool then holds more blocks for the same `cpu_bytes_to_use`, because each host block no longer carries the drafter's pages.
+
+```bash
+--kv-transfer-config '{
+  "kv_connector": "TPURaidenOffloadingConnector",
+  "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {"cpu_bytes_to_use": 549755813888, "skip_draft_kv": true}
+}'
+```
+
+- The cost is draft acceptance on requests that load a prefix from host. A host load fills the newest blocks of the prefix, so the drafter's sliding window holds stale K/V until it moves past them. The target's output does not change.
+- Only the drafter's sliding-window layers are skipped: the K/V layers whose spec has `is_draft` set (the runner sets it on every drafter layer) and a `sliding_window`.
+- Requires `--speculative-config`, `--disable-hybrid-kv-cache-manager` (one KV cache group), and drafter arrays that share no storage with the target's. Otherwise the server raises at startup.
+- Engines with and without the option use different store namespaces, so they never share host blocks.
+- Off by default.
+
 ### DFlash and DSpark with decode context parallelism
 
 With `--decode-context-parallel-size` (DCP) above 1, each draft attention layer keeps its KV whole on every rank: the draft attends over the full context with its own (non-causal) mask, as without DCP, and reads its KV through the target's block table.

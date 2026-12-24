@@ -36,7 +36,10 @@ from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
-from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+    MASKED_LOGIT_VALUE,
+    apply_top_k_top_p,
+)
 from vllm_torchtpu.runner import distributed_sampling, tpu_runner, trace_replay
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
@@ -172,8 +175,20 @@ def _run_across_ranks(fn_per_rank, tp_size: int, monkeypatch):
         barrier.wait()
         return gathered
 
+    def lockstep_all_reduce(tensor: torch.Tensor) -> torch.Tensor:
+        slots[tls.rank] = tensor
+        barrier.wait()
+        reduced = torch.stack([t for t in slots if t is not None], dim=0).sum(dim=0)
+        barrier.wait()
+        return reduced
+
     monkeypatch.setattr(
         distributed_sampling_ops, "tensor_model_parallel_all_gather", lockstep_gather
+    )
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_reduce",
+        lockstep_all_reduce,
     )
 
     def worker(rank: int) -> None:
@@ -560,6 +575,28 @@ def test_distributed_sampling_modes_lockstep_padding_and_ties(
         assert torch.equal(out[0, 0], expected_greedy)
         assert bool((out < vocab).all())
 
+    u_search = torch.rand(
+        (
+            4,
+            distributed_sampling_ops.rng_width(
+                Mode.SEARCH_TOPK_TOPP, tp_size, shard_vocab
+            ),
+        ),
+        generator=gen,
+        dtype=torch.float32,
+    )
+    outs_search = _run_across_ranks(
+        lambda r: distributed_sampling_ops.sample_by_cutoff_search(
+            owners[r], hidden_states, temps, top_k, top_p, u_search
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    for out in outs_search:
+        assert torch.equal(out, outs_search[0])
+        assert torch.equal(out[0, 0], expected_greedy)
+        assert bool((out < vocab).all())
+
 
 @pytest.mark.parametrize(
     "tp_size, mode, top_k_val, top_p_val, max_kl, max_tvd",
@@ -567,16 +604,19 @@ def test_distributed_sampling_modes_lockstep_padding_and_ties(
         (2, Mode.TOPK_TOPP, 32, 0.90, 0.005, 0.020),
         (4, Mode.TOPK_TOPP, 100, 0.90, 0.010, 0.030),
         (2, Mode.PURE_TEMP, -1, 1.0, 0.060, 0.075),
+        # Rows of a chunk that mixes small top_k with pure temperature.
+        (2, Mode.SEARCH_TOPK_TOPP, 32, 0.90, 0.005, 0.020),
+        (2, Mode.SEARCH_TOPK_TOPP, -1, 1.0, 0.060, 0.075),
     ],
 )
 def test_statistical_kl_and_support_parity(
     monkeypatch, tp_size, mode, top_k_val, top_p_val, max_kl, max_tvd
 ):
     gen = torch.Generator().manual_seed(123 + tp_size)
-    # Use shard_vocab > 4096 for TOPK_TOPP to exercise the two-stage block-max
-    # + topk path; keep PURE_TEMP at 4096 so finite-sample KL bias (V / 2N)
-    # stays small with 16k draws.
-    vocab = 4096 if mode is Mode.PURE_TEMP else (9000 if tp_size == 2 else 17000)
+    # Use shard_vocab > 4096 with top_k to exercise the two-stage block-max
+    # + topk path; keep pure temperature at 4096 so finite-sample KL bias
+    # (V / 2N) stays small with 16k draws.
+    vocab = 4096 if top_k_val <= 0 else (9000 if tp_size == 2 else 17000)
     hidden = 16
     weight = torch.randn(vocab, hidden, generator=gen, dtype=torch.float32) * 1.4
     h = torch.randn(1, hidden, generator=gen, dtype=torch.float32)
@@ -616,6 +656,14 @@ def test_statistical_kl_and_support_parity(
         if mode is Mode.TOPK_TOPP:
             outs = _run_across_ranks(
                 lambda r, u_step=u: distributed_sampling_ops.sample_topk_topp(
+                    owners[r], h_rep, t_rep, k_rep, p_rep, u_step
+                ),
+                tp_size,
+                monkeypatch,
+            )
+        elif mode is Mode.SEARCH_TOPK_TOPP:
+            outs = _run_across_ranks(
+                lambda r, u_step=u: distributed_sampling_ops.sample_by_cutoff_search(
                     owners[r], h_rep, t_rep, k_rep, p_rep, u_step
                 ),
                 tp_size,
@@ -848,7 +896,7 @@ def test_probe_enforces_exact_head_bias_and_allows_vllm_torchtpu_passthrough():
     )
 
 
-def test_step_eligible_and_mixed_chunk_routing():
+def test_step_eligible_and_chunk_routing():
     ib_greedy, reqs_greedy = _make_batch(SamplingParams(temperature=0.0))
     assert not distributed_sampling.step_eligible(ib_greedy, reqs_greedy)
 
@@ -879,34 +927,50 @@ def test_step_eligible_and_mixed_chunk_routing():
     )
     assert distributed_sampling.select_chunk_mode(ib_t, 0, 2, 100000) is Mode.PURE_TEMP
 
-    # Mixed TOPK_TOPP + PURE_TEMP (+ greedy) chunk -> Mode.MIXED (eligible!).
-    ib_mixed, _ = _make_batch(
+    # Small top_k next to pure temperature (+ greedy) searches both cutoffs.
+    ib_k_and_t, _ = _make_batch(
         SamplingParams(temperature=0.0),
         SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
         SamplingParams(temperature=0.9, top_k=-1, top_p=1.0),
     )
-    assert distributed_sampling.select_chunk_mode(ib_mixed, 0, 3, 100000) is Mode.MIXED
+    assert (
+        distributed_sampling.select_chunk_mode(ib_k_and_t, 0, 3, 100000)
+        is Mode.SEARCH_TOPK_TOPP
+    )
 
-    # Pure top_p-only (top_k=-1, top_p=0.95) -> None (full-logits fallback).
+    # top_p without top_k searches the top-p cutoff only.
     ib_p, reqs_p = _make_batch(SamplingParams(temperature=0.8, top_k=-1, top_p=0.95))
     assert distributed_sampling.step_eligible(ib_p, reqs_p)
-    assert distributed_sampling.select_chunk_mode(ib_p, 0, 1, 100000) is None
+    assert (
+        distributed_sampling.select_chunk_mode(ib_p, 0, 1, 100000) is Mode.SEARCH_TOPP
+    )
 
-    # A chunk mixing an eligible row with a top_p-only row falls back to None,
-    # while separate chunks route individually.
+    # A chunk mixing that row with a top_k row searches both cutoffs; split
+    # into separate chunks, each row keeps its own mode.
     ib_mix_kp, _ = _make_batch(
         SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
         SamplingParams(temperature=0.8, top_k=-1, top_p=0.95),
     )
-    assert distributed_sampling.select_chunk_mode(ib_mix_kp, 0, 2, 100000) is None
+    assert (
+        distributed_sampling.select_chunk_mode(ib_mix_kp, 0, 2, 100000)
+        is Mode.SEARCH_TOPK_TOPP
+    )
     assert (
         distributed_sampling.select_chunk_mode(ib_mix_kp, 0, 1, 100000)
         is Mode.TOPK_TOPP
     )
-    assert distributed_sampling.select_chunk_mode(ib_mix_kp, 1, 2, 100000) is None
+    assert (
+        distributed_sampling.select_chunk_mode(ib_mix_kp, 1, 2, 100000)
+        is Mode.SEARCH_TOPP
+    )
 
     ib_wide, _ = _make_batch(SamplingParams(temperature=1.0, top_k=200, top_p=0.95))
-    assert distributed_sampling.select_chunk_mode(ib_wide, 0, 1, 100000) is None
+    assert (
+        distributed_sampling.select_chunk_mode(ib_wide, 0, 1, 100000)
+        is Mode.SEARCH_TOPK_TOPP
+    )
+    # Only an empty chunk has no mode.
+    assert distributed_sampling.select_chunk_mode(ib_wide, 1, 1, 100000) is None
 
 
 def test_runner_distributed_sampling_step_gating():
@@ -982,6 +1046,7 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner._registered_h2d_sources = set()
 
     seen: dict[Mode, tuple[torch.Tensor, tuple[int, ...]]] = {}
+    search_top_k: list[torch.Tensor | None] = []
 
     def record(m: Mode, tok_val: int):
         def fn(*args):
@@ -990,31 +1055,31 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
 
         return fn
 
+    def record_search(hidden, temps, top_k, _top_p, u):
+        search_top_k.append(top_k)
+        return record(mode, 33)(hidden, temps, u)
+
     runner.sample_distributed_topk_topp = record(Mode.TOPK_TOPP, 11)
     runner.sample_distributed_pure_temp = record(Mode.PURE_TEMP, 22)
-    runner.select_mixed_distributed_tokens = lambda tk, topk_t, pure_t: torch.where(
-        tk > 0, topk_t, pure_t
-    )
-    out = runner._sample_distributed(
+    runner.sample_distributed_cutoff_search = record_search
+    runner._sample_distributed(
         torch.zeros((4, 8), dtype=torch.bfloat16), mode, 0, 2, None
     )
-    if mode is Mode.MIXED:
-        assert set(seen) == {Mode.TOPK_TOPP, Mode.PURE_TEMP}
-        assert out[:2, 0].tolist() == [11, 22]
-        for sub_mode in (Mode.TOPK_TOPP, Mode.PURE_TEMP):
-            temps, u_shape = seen[sub_mode]
-            assert temps.dtype == torch.float32
-            assert u_shape == (
-                4,
-                distributed_sampling_ops.rng_width(sub_mode, 2, 4096),
-            )
+    # Each chunk runs one LM-head sampling graph.
+    assert set(seen) == {mode}
+    temps, u_shape = seen[mode]
+    assert temps.dtype == torch.float32
+    torch.testing.assert_close(
+        temps[:2, 0], torch.tensor([0.7, 0.3], dtype=torch.float32), rtol=0, atol=0
+    )
+    assert u_shape == (4, distributed_sampling_ops.rng_width(mode, 2, 4096))
+    # The top-k search is skipped only when no row of the chunk sets top_k.
+    if mode is Mode.SEARCH_TOPP:
+        assert search_top_k == [None]
+    elif mode is Mode.SEARCH_TOPK_TOPP:
+        assert [k[:2, 0].tolist() for k in search_top_k] == [[64, 0]]
     else:
-        temps, u_shape = seen[mode]
-        assert temps.dtype == torch.float32
-        torch.testing.assert_close(
-            temps[:2, 0], torch.tensor([0.7, 0.3], dtype=torch.float32), rtol=0, atol=0
-        )
-        assert u_shape == (4, distributed_sampling_ops.rng_width(mode, 2, 4096))
+        assert search_top_k == []
 
 
 @pytest.mark.parametrize("preselected_hidden", [False, True])
@@ -1022,9 +1087,10 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
     preselected_hidden,
 ):
     """Real TPUModelRunner.execute_model + sample_tokens with an active owner:
-    per-chunk modes route eligible chunks through hidden states and fallback
-    chunks through full logits."""
-    # Chunk 0: req 0 (TOPK_TOPP); Chunk 1: req 1,2 (MIXED); Chunk 2: req 3 (top_p-only).
+    every chunk samples from hidden states. The runner stub has no full-logits
+    methods, so computing or sampling full logits would raise."""
+    # Chunk 0: req 0 (TOPK_TOPP); Chunk 1: req 1,2 (top_k + pure temperature);
+    # Chunk 2: req 3 (top_p-only).
     ib, reqs = _make_batch(
         SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
         SamplingParams(temperature=1.0, top_k=32, top_p=0.95),
@@ -1048,10 +1114,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
     assert owner is not None
 
     select_calls: list[int] = []
-    full_selected_calls: list[int] = []
-    full_from_hidden_calls: list[int] = []
     dist_sample_calls: list[tuple[Mode, int, int]] = []
-    full_sample_calls: list[tuple[int, int]] = []
 
     chunk_spans = [(0, 1), (1, 3), (3, 4)]
     chunk_iter = iter(chunk_spans)
@@ -1143,19 +1206,9 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         select_sample_hidden_states=lambda h, idx: (
             select_calls.append(idx.shape[0]) or h.index_select(0, idx)
         ),
-        _logits_at_dp_vocab_rows=lambda h, idx: (
-            full_selected_calls.append(idx.shape[0]) or torch.zeros((idx.shape[0], 128))
-        ),
-        compute_logits_from_hidden_states=lambda h: (
-            full_from_hidden_calls.append(h.shape[0]) or torch.zeros((h.shape[0], 128))
-        ),
         _sample_distributed=lambda h, mode, s, e, _g: (
             dist_sample_calls.append((mode, s, e))
             or torch.full((h.shape[0], 1), 7, dtype=torch.int64)
-        ),
-        _sample_chunk_logits=lambda logits, cur_start_idx, cur_end_idx, **_kw: (
-            full_sample_calls.append((cur_start_idx, cur_end_idx))
-            or (torch.full((logits.shape[0], 1), 11, dtype=torch.int64), None)
         ),
         _attn_metadata_builder_ctx=SimpleNamespace(
             mamba_state_indices=None, unified_mamba_state_indices=None, seq_lens=None
@@ -1222,34 +1275,38 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         assert runner.execute_model_state is not None
         assert runner.execute_model_state.distributed_sampling_modes == [
             Mode.TOPK_TOPP,
-            Mode.MIXED,
-            None,
+            Mode.SEARCH_TOPK_TOPP,
+            Mode.SEARCH_TOPP,
         ]
         out = runner.sample_tokens(None)
 
     if preselected_hidden:
         assert select_calls == []
-        assert full_selected_calls == []
-        assert full_from_hidden_calls == [1]
     else:
-        assert select_calls == [1, 2]
-        assert full_selected_calls == [1]
-        assert full_from_hidden_calls == []
-    assert dist_sample_calls == [(Mode.TOPK_TOPP, 0, 1), (Mode.MIXED, 1, 3)]
-    assert full_sample_calls == [(3, 4)]
-    assert out.sampled_token_ids == [[7], [7], [7], [11]]
+        assert select_calls == [1, 2, 1]
+    assert dist_sample_calls == [
+        (Mode.TOPK_TOPP, 0, 1),
+        (Mode.SEARCH_TOPK_TOPP, 1, 3),
+        (Mode.SEARCH_TOPP, 3, 4),
+    ]
+    assert out.sampled_token_ids == [[7], [7], [7], [7]]
 
 
 def test_log_step_path_skips_synthetic_warmup_and_logs_once():
     with _capture_vllm_logs(logging.INFO) as records:
         distributed_sampling.log_step_path(Mode.TOPK_TOPP, ["__warmup_0__", None])
         assert records == []
-        for mode in (Mode.TOPK_TOPP, Mode.TOPK_TOPP, Mode.PURE_TEMP, Mode.MIXED):
+        for mode in (
+            Mode.TOPK_TOPP,
+            Mode.TOPK_TOPP,
+            Mode.PURE_TEMP,
+            Mode.SEARCH_TOPK_TOPP,
+        ):
             distributed_sampling.log_step_path(mode, ["__warmup_0__", "req-1"])
     assert [r.getMessage() for r in records] == [
         f"{VOCAB_PARALLEL_SAMPLING_KEY}: step took mode=topk_topp",
         f"{VOCAB_PARALLEL_SAMPLING_KEY}: step took mode=pure_temp",
-        f"{VOCAB_PARALLEL_SAMPLING_KEY}: step took mode=mixed",
+        f"{VOCAB_PARALLEL_SAMPLING_KEY}: step took mode=search_topk_topp",
     ]
 
 
@@ -1260,17 +1317,18 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         _Owner(shard, 512), dp_lockstep=False
     )
     select_grad_modes: list[bool] = []
-    seen_u: list[torch.Tensor] = []
+    seen_u: list[tuple[Mode, torch.Tensor]] = []
     seen_temp_dtypes: list[torch.dtype] = []
-    mixed_calls: list[int] = []
 
     def _rec_select(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         select_grad_modes.append(torch.is_grad_enabled())
         return h.index_select(0, idx)
 
-    def _rec_sample(temps: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+    def _rec_sample(
+        mode_val: Mode, temps: torch.Tensor, u: torch.Tensor
+    ) -> torch.Tensor:
         seen_temp_dtypes.append(temps.dtype)
-        seen_u.append(u)
+        seen_u.append((mode_val, u))
         return torch.zeros((u.shape[0], 1), dtype=torch.int64)
 
     @contextlib.contextmanager
@@ -1289,18 +1347,284 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         max_num_reqs=8,
         _precompile_timed=_timed,
         select_sample_hidden_states=_rec_select,
-        sample_distributed_topk_topp=lambda _h, t, _k, _p, u: _rec_sample(t, u),
-        sample_distributed_pure_temp=lambda _h, t, u: _rec_sample(t, u),
-        select_mixed_distributed_tokens=lambda tk, a, b: (
-            mixed_calls.append(tk.shape[0]) or torch.where(tk > 0, a, b)
+        sample_distributed_topk_topp=lambda _h, t, _k, _p, u: _rec_sample(
+            Mode.TOPK_TOPP, t, u
+        ),
+        sample_distributed_pure_temp=lambda _h, t, u: _rec_sample(Mode.PURE_TEMP, t, u),
+        sample_distributed_cutoff_search=lambda _h, t, k, _p, u: _rec_sample(
+            Mode.SEARCH_TOPP if k is None else Mode.SEARCH_TOPK_TOPP, t, u
         ),
     )
     TPUModelRunner._precompile_distributed_sampling(runner)
     assert select_grad_modes and not any(select_grad_modes)
-    assert seen_temp_dtypes == [torch.float32] * 4
-    assert len(seen_u) == 4
-    assert len({id(t) for t in seen_u}) == 4
-    assert mixed_calls == [4, 8]
+    assert seen_temp_dtypes == [torch.float32] * 8
+    # Per request bucket; top_k=None and a top_k tensor are separate graphs.
+    assert [mode_val for mode_val, _ in seen_u] == [
+        Mode.TOPK_TOPP,
+        Mode.PURE_TEMP,
+        Mode.SEARCH_TOPP,
+        Mode.SEARCH_TOPK_TOPP,
+    ] * 2
+    assert owner is not None
+    tp_size, v_loc = distributed_sampling.head_tp_and_shard_vocab(owner)
+    for mode_val, u in seen_u:
+        assert u.shape[1] == distributed_sampling_ops.rng_width(
+            mode_val, tp_size, v_loc
+        )
+
+
+_DTYPES = pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+_TP_SIZES = pytest.mark.parametrize("tp_size", [2, 4])
+# Not a multiple of either TP size, so the last shard ends in vocab padding.
+_SEARCH_VOCAB = 613
+
+
+def _column(values: list[float], dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    return torch.tensor(values, dtype=dtype).unsqueeze(-1)
+
+
+def _spread_logits(rows: int, dtype: torch.dtype) -> torch.Tensor:
+    """``[rows, _SEARCH_VOCAB]`` logits ``-0.5 * rank``, ranks shuffled per row.
+
+    The shuffle spreads the top tokens over all shards; the top 256 values are
+    exact and distinct in ``bfloat16``.
+    """
+    gen = torch.Generator().manual_seed(0)
+    ranks = torch.stack(
+        [torch.randperm(_SEARCH_VOCAB, generator=gen) for _ in range(rows)]
+    )
+    return (-0.5 * ranks).to(dtype)
+
+
+def _run_cutoff_search(
+    monkeypatch,
+    full_logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor | None,
+    top_p: torch.Tensor,
+    tp_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Runs ``sample_by_cutoff_search`` on ``tp_size`` simulated TP ranks.
+
+    Each rank's head returns its slice of ``full_logits`` [B, V] as is.
+
+    Returns:
+      kept_logits: The ``float32`` scaled logits every rank samples from,
+        concatenated over shards, with dropped tokens at ``-inf``.
+        [B, padded_vocab]
+      tokens: Sampled token ids per rank. [tp_size, B]
+    """
+    rows, vocab = full_logits.shape
+    shards = _shards(full_logits.T.contiguous(), tp_size, min_shard_rows=1)
+    for shard in shards:
+        # A matmul would turn -0.0 into +0.0.
+        shard.quant_method = SimpleNamespace(
+            apply=lambda layer, _hidden, bias=None: layer.weight.T
+        )
+    owners = [_Owner(shard, vocab) for shard in shards]
+    hidden = torch.zeros((rows, 1), dtype=full_logits.dtype)
+    _, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(owners[0])
+    width = distributed_sampling_ops.rng_width(
+        Mode.SEARCH_TOPK_TOPP, tp_size, shard_vocab
+    )
+    u = torch.rand((rows, width), generator=torch.Generator().manual_seed(0))
+
+    kept_by_vocab_start: dict[int, torch.Tensor] = {}
+    shard_sample_payload = distributed_sampling_ops._shard_sample_payload
+
+    def record_kept(scaled_shard, vocab_start, *args):
+        kept_by_vocab_start[int(vocab_start)] = scaled_shard
+        return shard_sample_payload(scaled_shard, vocab_start, *args)
+
+    monkeypatch.setattr(distributed_sampling_ops, "_shard_sample_payload", record_kept)
+    tokens = _run_across_ranks(
+        lambda rank: distributed_sampling_ops.sample_by_cutoff_search(
+            owners[rank], hidden, temperatures, top_k, top_p, u
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    kept_logits = torch.cat(
+        [kept_by_vocab_start[start] for start in sorted(kept_by_vocab_start)], dim=-1
+    )
+    return kept_logits, torch.cat(tokens, dim=-1).T
+
+
+def _float32_oracle_support(
+    full_logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor | None,
+    top_p: torch.Tensor,
+) -> torch.Tensor:
+    """Tokens that full-vocab ``apply_top_k_top_p`` keeps on ``float32``
+    ``logits / T``.
+
+    This is not the ``bfloat16`` full-logits path, which scales and
+    normalizes in ``bfloat16`` and can keep a different set.
+    """
+    if top_k is None:
+        top_k = torch.zeros_like(top_p, dtype=torch.int32)
+    scaled = full_logits.to(torch.float32) / temperatures
+    return apply_top_k_top_p(scaled, top_k, top_p) > MASKED_LOGIT_VALUE
+
+
+@_TP_SIZES
+@_DTYPES
+@pytest.mark.parametrize(
+    ("temperatures", "top_k", "top_p", "expected_kept"),
+    [
+        pytest.param(
+            [1.0, 0.7, 10.0], None, [0.9, 0.6, 0.8], [5, 2, 33], id="top_p_only"
+        ),
+        pytest.param(
+            [1.0, 1.0], [101, 150], [1.0, 1.0], [101, 150], id="top_k_above_100"
+        ),
+        # top_k alone keeps 150 tokens and top_p alone 72.
+        pytest.param([50.0], [150], [0.51], [51], id="binding_top_k_and_top_p"),
+        # Rows with top_k <= 0 or top_p == 1.0 skip that filter.
+        pytest.param(
+            [1.0, 1.0, 1.0, 1.0],
+            [0, -1, 150, 0],
+            [0.9, 0.9, 1.0, 1.0],
+            [5, 5, 150, _SEARCH_VOCAB],
+            id="rows_without_top_k_or_top_p",
+        ),
+    ],
+)
+def test_cutoff_search_support_matches_float32_oracle(
+    monkeypatch, dtype, tp_size, temperatures, top_k, top_p, expected_kept
+):
+    full_logits = _spread_logits(len(temperatures), dtype)
+    temperatures = _column(temperatures)
+    top_k = None if top_k is None else _column(top_k, torch.int32)
+    top_p = _column(top_p)
+    kept_logits, _ = _run_cutoff_search(
+        monkeypatch, full_logits, temperatures, top_k, top_p, tp_size
+    )
+    kept = torch.isfinite(kept_logits[:, :_SEARCH_VOCAB])
+    oracle = _float32_oracle_support(full_logits, temperatures, top_k, top_p)
+    assert torch.equal(kept, oracle)
+    assert kept.sum(dim=-1).tolist() == expected_kept
+
+
+@_DTYPES
+def test_cutoff_search_top_p_uses_mass_renormalized_after_top_k(monkeypatch, dtype):
+    """With probabilities [.4, .2, .3, .1] and ``top_k=2``, the top token holds
+    .4 / .7 of the kept mass, which reaches ``top_p=0.5``; .4 of the full mass
+    would not."""
+    full_logits = torch.tensor([[0.4, 0.2, 0.3, 0.1]]).log().to(dtype)
+    kept_logits, _ = _run_cutoff_search(
+        monkeypatch,
+        full_logits,
+        temperatures=_column([1.0]),
+        top_k=_column([2], torch.int32),
+        top_p=_column([0.5]),
+        tp_size=2,
+    )
+    assert torch.isfinite(kept_logits).tolist() == [[True, False, False, False]]
+
+
+@_DTYPES
+@pytest.mark.parametrize("tied", [(1.0, 1.0), (0.0, -0.0)], ids=["equal", "zeros"])
+def test_cutoff_search_keeps_cross_shard_ties_at_top_k_cutoff(monkeypatch, dtype, tied):
+    """Both tokens tied for third place are kept with ``top_k=3``, one per
+    shard, including ``+0.0`` against ``-0.0``."""
+    full_logits = torch.tensor([[3.0, tied[0], -3.0, 2.0, tied[1], -3.0]], dtype=dtype)
+    kept_logits, _ = _run_cutoff_search(
+        monkeypatch,
+        full_logits,
+        temperatures=_column([1.0]),
+        top_k=_column([3], torch.int32),
+        top_p=_column([1.0]),
+        tp_size=2,
+    )
+    assert torch.isfinite(kept_logits).tolist() == [
+        [True, True, False, True, True, False]
+    ]
+    assert torch.signbit(kept_logits[0, [1, 4]]).tolist() == [
+        math.copysign(1.0, value) < 0 for value in tied
+    ]
+
+
+@_TP_SIZES
+@pytest.mark.parametrize("top_k", [None, _SEARCH_VOCAB + 1])
+def test_cutoff_search_never_keeps_vocab_padding(monkeypatch, tp_size, top_k):
+    """Padding is dropped even when ``top_k`` exceeds the real vocabulary."""
+    full_logits = _spread_logits(1, torch.bfloat16)
+    kept_logits, tokens = _run_cutoff_search(
+        monkeypatch,
+        full_logits,
+        temperatures=_column([1.0]),
+        top_k=None if top_k is None else _column([top_k], torch.int32),
+        top_p=_column([1.0]),
+        tp_size=tp_size,
+    )
+    kept = torch.isfinite(kept_logits)
+    assert kept.shape[1] > _SEARCH_VOCAB
+    assert kept[:, :_SEARCH_VOCAB].all()
+    assert not kept[:, _SEARCH_VOCAB:].any()
+    assert int(tokens.max()) < _SEARCH_VOCAB
+
+
+@_TP_SIZES
+@pytest.mark.parametrize("with_top_k", [False, True])
+def test_cutoff_search_ranks_agree_on_argmax_for_greedy_rows_and_a_kept_token(
+    monkeypatch, tp_size, with_top_k
+):
+    rows = 4
+    full_logits = _spread_logits(rows, torch.bfloat16)
+    temperatures = _column([0.0, 0.0, 10.0, 10.0])
+    kept_logits, tokens = _run_cutoff_search(
+        monkeypatch,
+        full_logits,
+        temperatures,
+        top_k=torch.full((rows, 1), 120, dtype=torch.int32) if with_top_k else None,
+        top_p=torch.full((rows, 1), 0.8),
+        tp_size=tp_size,
+    )
+    assert torch.equal(tokens, tokens[:1].expand(tp_size, rows))
+    assert torch.equal(tokens[0, :2], full_logits[:2].argmax(dim=-1))
+    assert torch.isfinite(kept_logits.gather(1, tokens[:1].T))[2:].all()
+
+
+@_TP_SIZES
+@_DTYPES
+def test_cutoff_search_samples_greedy_small_top_k_and_pure_temp_chunk(
+    monkeypatch, dtype, tp_size
+):
+    """Three requests in a four-row bucket; the last row is padding."""
+    ib, _ = _make_batch(
+        SamplingParams(temperature=0.0),
+        SamplingParams(temperature=1.0, top_k=5, top_p=0.9),
+        SamplingParams(temperature=2.0, top_k=-1, top_p=1.0),
+        vocab_size=_SEARCH_VOCAB,
+    )
+    assert (
+        distributed_sampling.select_chunk_mode(ib, 0, 3, _SEARCH_VOCAB)
+        is Mode.SEARCH_TOPK_TOPP
+    )
+    runner = object.__new__(TPUModelRunner)
+    runner.input_batch = ib
+    runner.vocab_size = _SEARCH_VOCAB
+    runner.device = torch.device("cpu")
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
+    full_logits = _spread_logits(4, dtype)
+    temperatures, top_k, top_p = runner._build_padded_sampling_params(
+        0, 3, full_logits, temp_dtype=torch.float32
+    )
+    assert top_k[:, 0].tolist() == [0, 5, 0, 0]
+
+    kept_logits, tokens = _run_cutoff_search(
+        monkeypatch, full_logits, temperatures, top_k, top_p, tp_size
+    )
+    assert torch.equal(tokens, tokens[:1].expand(tp_size, 4))
+    assert tokens[0, 0] == full_logits[0].argmax()
+    kept = torch.isfinite(kept_logits[:, :_SEARCH_VOCAB])
+    oracle = _float32_oracle_support(full_logits, temperatures, top_k, top_p)
+    assert torch.equal(kept[1:], oracle[1:])
+    assert kept[1:].sum(dim=-1).tolist() == [4, _SEARCH_VOCAB, _SEARCH_VOCAB]
+    assert kept.gather(1, tokens[:1].T)[1:].all()
 
 
 @pytest.mark.parametrize("tp_size", [2, 8])
@@ -1310,6 +1634,11 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         distributed_sampling_ops,
         "tensor_model_parallel_all_gather",
         lambda t, dim=-1: torch.cat([t] * tp_size, dim=dim),
+    )
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_reduce",
+        lambda t: t * tp_size,
     )
     vocab, hidden = (8501 if tp_size == 2 else 33501), 16
     shards = _shards(
@@ -1347,6 +1676,14 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         (distributed_sampling_ops.sample_topk_topp, (h, temps, top_k, top_p, u_tktp)),
         (distributed_sampling_ops.sample_pure_temp, (h, temps, u_temp)),
         (distributed_sampling_ops.greedy_tokens, (h,)),
+        (
+            distributed_sampling_ops.sample_by_cutoff_search,
+            (h, temps, None, top_p, u_temp),
+        ),
+        (
+            distributed_sampling_ops.sample_by_cutoff_search,
+            (h, temps, top_k, top_p, u_temp),
+        ),
     ):
         codes: list[str] = []
         for r in range(tp_size):
@@ -1486,3 +1823,92 @@ def test_greedy_tokens_on_tpu_keep_the_bf16_logits(monkeypatch, device, tp_size)
         )
         out = tpu_compile(distributed_sampling_ops.greedy_tokens)(owners[rank], h)
         assert out.cpu().view(-1).tolist() == [3] * rows, rank
+
+
+def test_cutoff_search_nonfinite_scaled_max_falls_back_to_argmax(monkeypatch):
+    """Overflowed logits/T (+inf), literal +inf, and all--inf fall back to argmax."""
+    vocab = 16
+    # Tokens 3 and 11 both overflow to +inf; only the raw logits tell which is
+    # the argmax.
+    overflow = torch.zeros((1, vocab), dtype=torch.bfloat16)
+    overflow[0, 3] = 5e34
+    overflow[0, 11] = 1e35
+
+    pos_inf = torch.zeros((1, vocab), dtype=torch.bfloat16)
+    pos_inf[0, 9] = float("inf")
+    pos_inf[0, 3] = 200.0
+    pos_inf[0, 4] = 199.0
+
+    neg_inf = torch.full((1, vocab), float("-inf"), dtype=torch.bfloat16)
+
+    cases = [
+        (overflow, 2e-5, 2, 1.0, 11),
+        (pos_inf, 1.0, -1, 0.9, 9),
+        (neg_inf, 1.0, -1, 0.9, 0),
+    ]
+    for full_logits, temperature, k, p, expected in cases:
+        for top_k in (_column([k], torch.int32), None):
+            _, tokens = _run_cutoff_search(
+                monkeypatch,
+                full_logits,
+                _column([temperature]),
+                top_k,
+                _column([p]),
+                tp_size=2,
+            )
+            assert tokens.tolist() == [[expected], [expected]]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "use_top_k", [False, True], ids=["search_topp", "search_topk_topp"]
+)
+@torch.inference_mode()
+def test_cutoff_search_and_payload_compiled_matches_cpu(monkeypatch, dtype, use_top_k):
+    """Compiled `_cutoff_keep_mask` + `_shard_sample_payload` on TPU matches CPU."""
+    monkeypatch.setattr(
+        distributed_sampling_ops, "tensor_model_parallel_all_reduce", lambda x: x
+    )
+    rows, vocab, start = 4, 2000, 1000
+    gen = torch.Generator().manual_seed(0)
+    logits = (torch.randn(rows, vocab, generator=gen) * 3.0).to(dtype)
+    # Include -inf vocab padding and scattered masked entries.
+    logits[:, -100:] = float("-inf")
+    logits[:, 500] = float("-inf")
+    temperatures = _column([0.8, 1.0, 1.5, 0.7])
+    top_k = _column([150, 120, 0, 200], torch.int32) if use_top_k else None
+    top_p = _column([0.9, 0.7, 0.85, 1.0])
+    block = distributed_sampling_ops.CANDIDATE_BLOCK
+    num_blocks = (vocab + block - 1) // block
+    u = torch.rand(
+        rows,
+        1 + num_blocks + block,
+        generator=gen,
+        dtype=torch.float32,
+    ).clamp(1e-4, 1.0 - 1e-4)
+    vocab_start = torch.tensor(start, dtype=torch.int32)
+
+    def run(x, temps, k, p, vstart, u_in):
+        scaled = x.to(torch.float32) / temps
+        scaled_max = scaled.amax(dim=-1)
+        keep = distributed_sampling_ops._cutoff_keep_mask(x, scaled, scaled_max, k, p)
+        masked = torch.where(keep, scaled, torch.full_like(scaled, float("-inf")))
+        payload, _ = distributed_sampling_ops._shard_sample_payload(
+            masked, vstart, 1, u_in
+        )
+        return keep, payload[:, 1]
+
+    cpu_keep, cpu_tok = run(logits, temperatures, top_k, top_p, vocab_start, u)
+
+    compiled = torch.compile(run, backend="tpu", fullgraph=True, dynamic=False)
+    tpu_keep, tpu_tok = compiled(
+        logits.to("tpu"),
+        temperatures.to("tpu"),
+        None if top_k is None else top_k.to("tpu"),
+        top_p.to("tpu"),
+        vocab_start.to("tpu"),
+        u.to("tpu"),
+    )
+    assert torch.equal(tpu_keep.cpu(), cpu_keep)
+    assert torch.equal(tpu_tok.cpu(), cpu_tok)

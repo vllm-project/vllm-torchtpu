@@ -58,6 +58,36 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # The module whose `fused_conv1d_gdn` the dense and pooled GDN ops run
+    # (`layers/core/gdn_attention.gdn_kernel_wrapper`); the PCP prefills always
+    # run the default. A model directory with its own copy of the kernel names
+    # the copy for the configurations it was validated on (`models/qwen3_5`).
+    # Off by default: a copy is validated only on its own model's
+    # configurations. TODO(mshrihari3): removed once that copy's changes are
+    # folded back into kernels/gdn/v3 and the copy is deleted
+    # (models/qwen3_5/README.md, "GDN kernel copy").
+    gdn_kernel_module: str = "vllm_torchtpu.kernels.gdn.v3.wrapper"
+
+    # Engine core: prefix hits at the hash block inside a group block D times
+    # larger, with vLLM DCP size 1 (core/internal_dcp_fine_prefix.py).
+    # Off by default: only DCP inside a model gives this layout.
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): remove once vLLM's
+    # DCP hybrid coordinator hits at the hash unit.
+    # Graph-neutral: only the scheduler reads it; the runner's copy path is unchanged.
+    internal_dcp_fine_prefix: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
+    # With internal_dcp_fine_prefix: at free, also register the hash boundaries
+    # inside the request's last block. Needs a Mamba checkpoint at each of them
+    # (prefix_cache_retention_interval) to raise the hit; at 0 it is metadata only.
+    # Off by default: same layout as internal_dcp_fine_prefix.
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): removed with it.
+    # Graph-neutral, like internal_dcp_fine_prefix.
+    internal_dcp_fine_prefix_seq_tail: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

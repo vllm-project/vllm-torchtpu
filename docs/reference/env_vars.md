@@ -115,6 +115,10 @@ Removed context-parallel variables. Startup fails while any of them is set:
 
 `--additional-config '{"tpu_dcp_gqa_rs_bf16": true}'` (default `false`) reduces and scatters weighted `CACHE_ONLY` outputs in `forward_with_dcp` in the output dtype (`bfloat16`) instead of `float32`, keeping LSE `all_gather`, `logsumexp`, and `weight > 0` masking in `float32`. This helps under GQA DCP (`dcp_world_size > 1`) on large `[T, H * dcp, D]` prefill and high-token buckets, where it halves `reduce_scatter` ICI bytes and avoids materializing an intermediate `float32` `[T, H * dcp, D]` tensor. Kept off by default so other GQA models keep `float32` multiply and reduce-scatter numerics (and MLA's existing `TPU_DCP_RS_OUT_PRECISION` path keeps its `float32` multiply before casting) until cross-model GQA DCP accuracy evaluations cover it. A non-bool value fails at startup in `TpuPlatform.check_and_update_config()`; because toggling it changes the compiled graph, it stays in the compile cache key.
 
+### Packed `NewRequestData.block_ids` (`additional_config`)
+
+`--additional-config '{"tpu_newreq_blkarr": true}'` (default `false`) packs `NewRequestData.block_ids` into a single int32 buffer during pickling and unpacks per-group `array.array('i')` on workers. A non-bool value fails at startup. Host-only serialization optimization, so it is excluded from the compile cache key. Off by default as a temporary fallback until the pinned vLLM includes upstream [vllm-project/vllm#75084](https://github.com/vllm-project/vllm/pull/75084) (at which point this key is removed; before then, it becomes default-on once an end-to-end long-context high-concurrency A/B shows a net host-CPU / TTFT win with zero regressions). See [Packed NewRequestData.block_ids](../developers_guide/newreq_blkarr.md).
+
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
 | Variable | Default | Description |
@@ -224,6 +228,10 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_P2P_WAIT_PULL_TIMEOUT` | `120` | KV transfer timeout in seconds. Also sets the producer registration lease. On decode, a positive value limits how long each Stage-3 load waits for native completion after controller acceptance, excluding registration retries. Expiry triggers cancellation. With native drain support, the worker waits for in-flight copies to settle before reporting failure or recomputation. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
 
+### Parked Stage-3 send registration
+
+`--additional-config '{"tpu_stage3_park_send_registration": true}'` (default `false`) makes a pipeline Stage-3 KV producer with speculative decoding enqueue the finishing step's KV materialization without waiting, record a device event behind it, and register that step's sends at the next `process_send_load` after the event completes. Other producers ignore it with a warning. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. Off by default because parking delays send registration by one producer step (until the next `process_send_load`, eating into the consumer's registration wait window and relying on a follow-up step to drain the last parked send); it can become the default (and the key be removed) once an on/off A/B benchmark on pipeline-parallel speculative-decoding disaggregated serving confirms a producer step-time / throughput gain without increasing consumer registration timeouts or stranding sends.
+
 ---
 
 ## 6. Profiling & Developer Debugging
@@ -263,11 +271,15 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     tokens tie at the `top_k`-th logit on one shard.
   - Pure temperature (`top_k` unset, `top_p = 1.0`): exact two-level Gumbel-max
     per shard plus cross-shard logsumexp sampling.
-  - Mixed chunks combining `top_k` (`1 <= top_k <= 100`), pure-temperature, and
-    greedy rows run both paths and select per row.
+  - Every other chunk (`top_p < 1.0` without `top_k`, `top_k > 100`, or any
+    mixture of row kinds, such as `top_k <= 100` rows next to pure-temperature
+    rows) finds the global `top_k` / `top_p` cutoffs by quaternary search
+    over the sharded logits and draws via two-level Gumbel-max. Temperature
+    scaling and probabilities are `float32` on this path, so on a `bfloat16`
+    head the kept set can differ from full-logits sampling, which scales and
+    normalizes in `bfloat16`.
 
-Chunks with `top_p` without `top_k` or `top_k > 100`, and steps with logprobs,
-structured outputs, `min_tokens`, `repetition_penalty`, or
+Steps with logprobs, structured outputs, `min_tokens`, `repetition_penalty`, or
 `thinking_token_budget` fall back to full logits. Ineligible model/parallelism
 configs (`TP == 1`, speculative decoding, LoRA LM heads,
 `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, an LM head vocabulary

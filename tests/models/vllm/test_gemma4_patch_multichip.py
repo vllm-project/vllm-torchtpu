@@ -319,6 +319,87 @@ def _check(rank: int) -> dict:
             except Exception as exc:  # noqa: BLE001 - reported to the parent
                 traceback.print_exc()
                 out[f"{how}/error"] = repr(exc)
+        # 4. Hierarchical RS + fused epilogue (`bf16` and `fp8`) on real TP ranks.
+        from vllm_torchtpu.distributed import ep_mesh
+
+        for wire_mode in ("bf16", "fp8"):
+            with set_current_vllm_config(
+                VllmConfig(
+                    additional_config={
+                        "tpu_dense_sequence_parallel": True,
+                        "tpu_dense_sp_hier_rs": wire_mode,
+                    }
+                )
+            ):
+                for layer in layers:
+                    gemma4_patch._configure_layer(layer, num_hidden_layers=NUM_LAYERS)
+                has_collectives = all(
+                    gemma4_patch._layer_state(layer).streaming_collectives is not None
+                    for layer in layers
+                )
+                out[f"hier_{wire_mode}/has_collectives"] = has_collectives
+                out[f"hier_{wire_mode}/placement_recorded"] = bool(
+                    ep_mesh.ep_device_placement_key()
+                )
+                for how in ("eager", "compiled"):
+                    try:
+                        if how == "eager":
+                            got = run_patched(pos_sp, x_sp).cpu().float()
+                            want = run_upstream(pos_sp, x_sp).cpu().float()
+                            fused_ops: list[str] = []
+                        else:
+                            fused_ops = []
+                            tpu_backend = torch._dynamo.lookup_backend("tpu")
+
+                            def _capture_tpu(
+                                gm,
+                                example_inputs,
+                                _seen=fused_ops,
+                                _backend=tpu_backend,
+                            ):
+                                _seen.extend(
+                                    str(n.target)
+                                    for n in gm.graph.nodes
+                                    if "dense_sp_rs_" in str(n.target)
+                                )
+                                return _backend(gm, example_inputs)
+
+                            torch._dynamo.reset()
+                            with torch.no_grad(), shape_variants.warmup():
+                                fn_patched = torch.compile(
+                                    run_patched,
+                                    backend=_capture_tpu,
+                                    fullgraph=True,
+                                    dynamic=False,
+                                )
+                                got = fn_patched(pos_sp, x_sp).cpu().float()
+                            torch._dynamo.reset()
+                            with torch.no_grad():
+                                fn_upstream = torch.compile(
+                                    run_upstream,
+                                    backend="tpu",
+                                    fullgraph=True,
+                                    dynamic=False,
+                                )
+                                want = fn_upstream(pos_sp, x_sp).cpu().float()
+                        diff = (got - want).abs()
+                        cos = float(
+                            torch.nn.functional.cosine_similarity(
+                                got.reshape(1, -1), want.reshape(1, -1)
+                            ).item()
+                        )
+                        out[f"hier_{wire_mode}/{how}"] = {
+                            "shape": list(got.shape),
+                            "max_abs_err": float(diff.max()),
+                            "mean_abs_err": float(diff.mean()),
+                            "ref_max_abs": float(want.abs().max()),
+                            "cosine_sim": cos,
+                            "checksum": float(got.sum()),
+                            "fused_ops": fused_ops,
+                        }
+                    except Exception as exc:  # noqa: BLE001 - reported to the parent
+                        traceback.print_exc()
+                        out[f"hier_{wire_mode}/{how}/error"] = repr(exc)
         return out
 
 
@@ -371,6 +452,50 @@ def test_gemma4_dense_sequence_parallel_on_real_collectives(tmp_path) -> None:
             assert max(checksums) - min(checksums) <= 1e-2 * max(
                 abs(checksums[0]), 1.0
             ), (how, name, checksums)
+
+    for wire_mode in ("bf16", "fp8"):
+        for r in results:
+            assert r["check"][f"hier_{wire_mode}/has_collectives"], (
+                r["rank"],
+                wire_mode,
+            )
+            assert r["check"][f"hier_{wire_mode}/placement_recorded"], (
+                r["rank"],
+                wire_mode,
+            )
+        for how in ("eager", "compiled"):
+            checksums = []
+            for r in results:
+                err_key = f"hier_{wire_mode}/{how}/error"
+                assert err_key not in r["check"], (
+                    f"rank={r['rank']} wire={wire_mode} how={how}: "
+                    f"{r['check'][err_key]}"
+                )
+                case = r["check"][f"hier_{wire_mode}/{how}"]
+                assert case["shape"] == [SP_TOKENS, HIDDEN], (
+                    r["rank"],
+                    wire_mode,
+                    case,
+                )
+                if how == "compiled":
+                    # 2 layers -> 2 norm_add_next_norm + 1 norm_add_scale_next_norm
+                    # + 1 norm_add_scale = 4 fused ops with the requested wire dtype.
+                    assert len(case["fused_ops"]) == 4, (r["rank"], wire_mode, case)
+                    assert all(f"_{wire_mode}_" in op for op in case["fused_ops"]), (
+                        r["rank"],
+                        wire_mode,
+                        case["fused_ops"],
+                    )
+                min_cos = 0.995 if wire_mode == "bf16" else 0.99
+                max_mae = 0.02 if wire_mode == "bf16" else 0.04
+                assert case["cosine_sim"] >= min_cos, (r["rank"], wire_mode, how, case)
+                assert case["mean_abs_err"] <= max_mae * max(
+                    case["ref_max_abs"], 1.0
+                ), (r["rank"], wire_mode, how, case)
+                checksums.append(case["checksum"])
+            assert max(checksums) - min(checksums) <= 1e-2 * max(
+                abs(checksums[0]), 1.0
+            ), (wire_mode, how, checksums)
 
 
 if __name__ == "__main__":
