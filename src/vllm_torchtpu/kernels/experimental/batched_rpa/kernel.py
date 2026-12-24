@@ -566,6 +566,9 @@ def rpa_body(
     q_p = cfgs.aligned_num_q_heads_per_kv_head // cfgs.serve.packing_q
     if cfgs.q_resident:
         # Each lane's query block, from the whole query at its first token.
+        # Rows past a block's own may hold any bits (padding tokens included):
+        # each stays in its own row, and decode's select resets at is_last_k
+        # (`fuse_accum`) keep it from the next sequence's rows.
         q_u32 = q_vref.bitcast(jnp.uint32)
         blocks = []
         for b_idx in range(cfgs.batch_size):
