@@ -249,3 +249,42 @@ def test_one_core_layer_pairs_the_moe_op_and_the_shared_expert(
         d = (got.cpu().view(torch.int16) != ref.cpu().view(torch.int16)).sum()
         print(f"ONE-CORE rows={rows} shared_out_mismatch={int(d)}")
         assert int(d) == 0
+
+
+def test_unarmed_moe_layer_pairs_only_the_shared_expert(
+    vllm_config_context, monkeypatch
+):
+    """No MoE op takes the routed rows (the generic fused MoE): the norm is
+    paired with its shared expert's gate_up_proj alone, its Pallas rows fill
+    that slot, and the shared expert's output is bit-identical to the linear
+    quantizing y itself."""
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner
+
+    from vllm_torchtpu.layers.adapter import (
+        moe_prefill_one_core,
+        moe_tp_decode,
+        moe_tp_decode_nvfp4,
+    )
+
+    monkeypatch.setattr(moe_runner, "MoERunner", _OneCoreRunner)
+    monkeypatch.setattr(moe_tp_decode, "arm_prequant_op", lambda experts: None)
+    monkeypatch.setattr(moe_tp_decode_nvfp4, "arm_prequant_op", lambda experts: None)
+    monkeypatch.setattr(moe_prefill_one_core, "arm_prequant_op", lambda experts: None)
+    layer = _OneCoreMoELayer()
+    assert tpu_rmsnorm.arm_prequant_moe(layer) == 0, "no routed MoE pair"
+    ln, lin = layer.post_attention_layernorm, layer.mlp.shared_experts.gate_up_proj
+    slot = ln._prequant_slot
+    assert slot is not None and getattr(lin, PREQUANT_ATTR) is slot
+    assert ln._prequant_moe_slot is None
+    torch.manual_seed(17)
+    for rows in (1024, 4096):
+        x = (0.7 * torch.randn(rows, H)).to(torch.bfloat16).to("tpu")
+        r = (4 * torch.randn(rows, H)).to(torch.bfloat16).to("tpu")
+        y, _ = ln(x, r)
+        assert slot.value is not None
+        got = lin(y)
+        assert slot.value is None, "the shared expert must take its rows"
+        ref = lin(y)
+        d = (got.cpu().view(torch.int16) != ref.cpu().view(torch.int16)).sum()
+        print(f"SHARED-ONLY rows={rows} shared_out_mismatch={int(d)}")
+        assert int(d) == 0

@@ -442,7 +442,9 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
     prefill cut-over, so a filled slot always meets the prefill kernel. A
     FUSED_MOE_PREFILL_NVFP4_ONE_CORE op is paired on its one-core buckets
     only (`rows > cut-over`), and there the norm also emits the fp8 rows of
-    the shared expert the runner runs beside it.
+    the shared expert the runner runs beside it. Where no MoE op takes the
+    rows, the norm is paired with the shared expert's ``gate_up_proj`` alone,
+    as ``arm_prequant`` pairs a dense layer's.
 
     TPU_FUSED_ADD_RMSNORM_SLICES=2: where the runner's gate is the plain bf16
     matmul, the norm also takes an alias of the gate weight as its own buffer
@@ -460,7 +462,7 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
         arm_prequant_op,
     )
 
-    n = routed = shared = 0
+    n = routed = shared = shared_only = 0
     for layer in model.modules():
         ln_post = getattr(layer, "post_attention_layernorm", None)
         mlp = getattr(layer, "mlp", None)
@@ -482,7 +484,15 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
             one_core = moe_prefill_one_core.arm_prequant_op(experts)
         if one_core is not None:
             cut_over = one_core
-        elif cut_over is None or (
+        elif cut_over is None:
+            # No MoE op takes the norm's fp8 rows (the generic fused MoE): the
+            # norm still emits its shared expert's, as it does for a dense
+            # layer's gate_up_proj, and y still feeds the router and experts.
+            shared_linear = _shared_expert_linear(runners[0])
+            if shared_linear is not None and _pair(ln_post, shared_linear, True):
+                shared_only += 1
+            continue
+        elif (
             not envs.TPU_PREFILL_SEQ_PARALLEL
             and envs.bucket_gate_edge(ln_post._min_rows) < cut_over
         ):
@@ -532,6 +542,12 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
             "shared expert's fp8 rows",
             shared,
             n,
+        )
+    if shared_only:
+        logger.info(
+            "TPU_FUSED_ADD_RMSNORM_QUANT_MOE: %d MoE norms feed only their shared "
+            "expert's fp8 rows (no MoE op takes the routed rows)",
+            shared_only,
         )
     return n
 
