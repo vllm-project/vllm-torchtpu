@@ -225,6 +225,47 @@ def row_lane_blocks(hidden):
     return hidden // HIDDEN_LANE_BLOCK
 
 
+# A 32-bit word holds this many eight-bit elements.
+BYTES_PER_WORD = 4
+
+
+def lhs_word_rows(hidden, act_dtype):
+    """(word rows, word-row stride) of one staged token row where the rows
+    are eight-bit and staged as 32-bit words, else None.
+
+    An eight-bit token row [lane blocks, 128] packs four consecutive lane
+    blocks per word, so it is [lane blocks / 4, 128] words. Staged at a
+    stride of whole 32-bit sublane tiles, the same word row of consecutive
+    tokens is one strided vector load, and the matrix unit's operand is a
+    byte extraction of those words instead of a sublane relayout of the
+    rows.
+    """
+    blocks = row_lane_blocks(hidden)
+    if jnp.dtype(act_dtype).itemsize != 1 or blocks % BYTES_PER_WORD:
+        return None
+    words = blocks // BYTES_PER_WORD
+    # A tile's live rows are a whole number of ROWBLK, so its words are a
+    # whole number of sublane tiles only when ROWBLK rows of words are.
+    if ROWBLK * words % U32_SUBLANE_TILE:
+        return None
+    return words, align_up(words, U32_SUBLANE_TILE)
+
+
+def out_word_rows(hidden, wire_dtype):
+    """Word rows of one staged wire row where the wire is sixteen-bit and
+    the row is staged as 32-bit words, else None: [lane blocks, 128] packs
+    two consecutive lane blocks per word, so a tile's rows are written as
+    word pairs of its result columns, a strided store per pair, instead of
+    relayed out as rows."""
+    blocks = row_lane_blocks(hidden)
+    # The rows are addressed through a flat [rows * words, 128] view of the
+    # staging, which is contiguous only at a whole number of sublane tiles
+    # per row.
+    if jnp.dtype(wire_dtype).itemsize != 2 or blocks % (2 * U32_SUBLANE_TILE):
+        return None
+    return blocks // 2
+
+
 def act_scale_slab_rows(rows_alloc):
     """Sublanes the activation row-scale slab is handed to the kernel as.
 
@@ -344,15 +385,27 @@ WEIGHT_FORMS = {
 WEIGHT_FORMAT_NAMES = tuple(WEIGHT_FORMS)
 
 
-def weight_form(weight_format):
-    """The record for a format; raises naming the accepted set."""
+def weight_form(weight_format, wire_dtype=None):
+    """The record for a format; raises naming the accepted set.
+
+    ``wire_dtype`` BF16 overrides an eight-bit wire: result rows then cross
+    the transport unquantized (their scale mirror is all ones), for a model
+    whose combine must stay in bf16. None keeps the format's own wire.
+    """
     try:
-        return WEIGHT_FORMS[WeightFormat(weight_format)]
+        form = WEIGHT_FORMS[WeightFormat(weight_format)]
     except ValueError:
         raise NotImplementedError(
             f"the fused EP MoE kernel takes weight formats "
             f"{WEIGHT_FORMAT_NAMES}; got {weight_format!r}"
         ) from None
+    if wire_dtype is None or jnp.dtype(wire_dtype) == jnp.dtype(form.wire_dtype):
+        return form
+    if jnp.dtype(wire_dtype) != jnp.dtype(BF16):
+        raise NotImplementedError(
+            f"the fused EP MoE wire is the format's own or bf16; got {wire_dtype!r}"
+        )
+    return form._replace(wire_dtype=BF16)
 
 
 def weight_format_of_dtype(dtype):
@@ -664,6 +717,11 @@ class ShardRoutingTables(NamedTuple):
     rows_alloc: int
     n_tokens: int
     topk: int
+    # With pre-summed returns (`presum_absorbed`), the rows each of this
+    # shard's (expert, dest) runs pushes [G, ep], and how many of this
+    # shard's own pairs arrive inside another pair's row; None without.
+    run_rows_pushed: Any = None
+    recv_absorbed: Any = None
 
     @property
     def pair_grid(self):
@@ -834,6 +892,7 @@ def build_routing_tables_sharded(
     shard_stride,
     all_gather_rows=None,
     gathered=None,
+    absorbed=None,
 ):
     """Build only the routing-plan slices consumed by shard ``me``.
 
@@ -848,6 +907,11 @@ def build_routing_tables_sharded(
     ``gathered`` supplies it instead, from a caller that folded the count row
     into the routing all-gather it was already paying for; ``topk_idx`` is
     then unused. Every table below is identical either way.
+
+    ``absorbed`` [T, K] (`presum_absorbed`) moves each (expert, dest) run's
+    absorbed pairs behind its pushed ones and takes them out of the arrival
+    positions: they come back inside their absorber's row. Run lengths, run
+    starts and every arrival region keep their aligned sizes.
     """
     if (gathered is None) == (all_gather_rows is None):
         raise ValueError("pass exactly one of all_gather_rows and gathered")
@@ -885,6 +949,17 @@ def build_routing_tables_sharded(
     else:
         my_blocks, my_hist = gathered.local_blocks, gathered.block_hist
         rows_by_dest = gathered.rows_by_dest
+    recv_absorbed = None
+    if absorbed is not None:
+        absorbed_blocks = absorbed.reshape(n_blocks, block)
+        my_absorbed = lax.dynamic_slice(
+            absorbed_blocks, (me * blocks_per_dest, 0), (blocks_per_dest, block)
+        )
+        # An absorbed pair lands in no arrival row of its own: out of every
+        # expert bin, as a padding row is.
+        my_blocks = jnp.where(my_absorbed, jnp.int32(e_total), my_blocks)
+        my_hist = _block_hist(my_blocks, bins)
+        recv_absorbed = my_absorbed.astype(jnp.int32).sum()
     my_off = jnp.cumsum(my_hist, axis=0) - my_hist
 
     run_rows = rows_by_dest.T
@@ -941,21 +1016,37 @@ def build_routing_tables_sharded(
     # Across all tokens, compute offsets only for this rank's local experts.
     first = me * g_local
     my_experts = first + jnp.arange(g_local, dtype=jnp.int32)
-    win_hist = _window_hist(expert_blocks, my_experts, window)
+    run_rows_pushed = None
+    if absorbed is None:
+        keys, key_bins = expert_blocks, my_experts
+    else:
+        # Absorbed pairs rank as their own class of each expert, placed
+        # behind the run's pushed rows.
+        valid = (expert_blocks >= 0) & (expert_blocks < e_total)
+        keys = jnp.where(
+            valid, expert_blocks + absorbed_blocks.astype(jnp.int32) * e_total, -1
+        )
+        key_bins = jnp.concatenate([my_experts, my_experts + e_total])
+    win_hist = _window_hist(keys, key_bins, window)
     hist_mine = _over_sub_blocks(win_hist)
-    by_source = hist_mine.reshape(ep, blocks_per_dest, g_local)
+    by_source = hist_mine.reshape(ep, blocks_per_dest, key_bins.shape[0])
     off_in_source = jnp.cumsum(by_source, axis=1) - by_source
     run_base = (
         lax.dynamic_slice(expert_base, (first,), (g_local,))[None, :]
         + lax.dynamic_slice(run_start_aligned, (first, 0), (g_local, ep)).T
     )
+    if absorbed is not None:
+        pushed = by_source[:, :, :g_local].sum(axis=1)  # [dest, G]
+        run_rows_pushed = pushed.T
+        run_base = jnp.concatenate([run_base, run_base + pushed], axis=1)
     row_table = _window_table(
-        (off_in_source + run_base[:, None, :]).reshape(n_blocks, g_local), win_hist
+        (off_in_source + run_base[:, None, :]).reshape(n_blocks, key_bins.shape[0]),
+        win_hist,
     )
     on_me = (expert_blocks >= first) & (expert_blocks < first + g_local)
-    my_row = _lookup_per_sub_pair(
-        row_table, expert_blocks, my_experts, window
-    ) + _rank_within_window(expert_blocks, window)
+    my_row = _lookup_per_sub_pair(row_table, keys, key_bins, window) + (
+        _rank_within_window(keys, window)
+    )
     slab_row = jnp.where(
         on_me, my_row, jnp.int32(off_shard_slab_row(shard_stride, ep))
     ).reshape(-1)
@@ -976,6 +1067,8 @@ def build_routing_tables_sharded(
         rows_alloc=ep * shard_stride,
         n_tokens=T,
         topk=K,
+        run_rows_pushed=run_rows_pushed,
+        recv_absorbed=recv_absorbed,
     )
 
 
@@ -1029,25 +1122,85 @@ def shard_token_gather(routing, me, *, shard_stride, rows=None):
     why the upper one is floored at zero. build_routing_tables refuses T = 0
     before any of this; the clip is written so that it would hold on its own.
     """
-    T, K = routing.pair_grid
-    # The token number of each routed pair is a counted repeat, not a
-    # division: pair i belongs to token i // K, which is the token index
-    # broadcast K times. K is the selection width and need not be a power
-    # of two, so this is the spelling that removes the division rather
-    # than the one that shifts it.
-    token_of_pair = jnp.broadcast_to(
-        jnp.arange(T, dtype=jnp.int32)[:, None], (T, K)
-    ).reshape(-1)
     row = (
         local_slab_rows(routing, me, shard_stride=shard_stride)
         if rows is None
         else rows
     )
-    gather_lo, gather_hi = gather_clamp_bounds(T)
     scattered = (
-        jnp.zeros((shard_stride,), jnp.int32).at[row].add(token_of_pair, mode="drop")
+        jnp.zeros((shard_stride,), jnp.int32)
+        .at[row]
+        .add(_token_of_pair(routing), mode="drop")
     )
+    return _clamp_token_gather(routing, scattered)
+
+
+def _token_of_pair(routing):
+    """The token number of each routed pair, [T * K]: a counted repeat, not
+    a division. Pair i belongs to token i // K, which is the token index
+    broadcast K times. K is the selection width and need not be a power of
+    two, so this is the spelling that removes the division rather than the
+    one that shifts it."""
+    T, K = routing.pair_grid
+    return jnp.broadcast_to(jnp.arange(T, dtype=jnp.int32)[:, None], (T, K)).reshape(-1)
+
+
+def _clamp_token_gather(routing, scattered):
+    """`shard_token_gather`'s clamp of the scattered token numbers."""
+    gather_lo, gather_hi = gather_clamp_bounds(routing.pair_grid[0])
     return jnp.clip(scattered, jnp.int32(gather_lo), jnp.int32(gather_hi))
+
+
+def shard_slab_scatter(routing, me, *, shard_stride, rows, scale_bits, absorb):
+    """`shard_token_gather`, the activation scale slab (`act_scale_slab_rows`
+    lane blocks of row-scale bits at `rows`, i32) and `absorb_list_entries`
+    of (slots, values) from ONE scatter: (token gather, flat scale slab or
+    None, (words, ratios) or None), the same values the three scatters give.
+
+    XLA hands each scatter to the SparseCore as its own call and runs a
+    shard's calls there one after another, each issued only once the one
+    before is done; behind the router glue and the shared expert the second
+    and third then wait with the TensorCore idle in front of the fused
+    kernel. One scatter over the concatenated destinations is one call.
+    Each table's own index goes to its section; an index past its table (a
+    pair another shard computes) goes to a distinct position past the end,
+    which the scatter drops, as each table's own scatter drops it.
+    """
+    del me
+    pieces = [(shard_stride, rows, _token_of_pair(routing))]
+    if scale_bits is not None:
+        pieces.append(
+            (act_scale_slab_rows(shard_stride) * HIDDEN_LANE_BLOCK, rows, scale_bits)
+        )
+    if absorb is not None:
+        slots, values = absorb
+        pieces.append(
+            (presum_list_rows(shard_stride) * 2 + slots.shape[0], slots, values)
+        )
+    total = sum(size for size, _, _ in pieces)
+    index, update, start, spill = [], [], 0, total
+    for size, at, value in pieces:
+        n = at.shape[0]
+        past = spill + jnp.arange(n, dtype=jnp.int32)
+        index.append(jnp.where((at >= 0) & (at < size), at + start, past))
+        update.append(value)
+        start += size
+        spill += n
+    flat = (
+        jnp.zeros((total,), jnp.int32)
+        .at[jnp.concatenate(index)]
+        .add(jnp.concatenate(update), mode="drop")
+    )
+    tables, start = [], 0
+    for size, _, _ in pieces:
+        tables.append(flat[start : start + size])
+        start += size
+    token_gather = _clamp_token_gather(routing, tables[0])
+    scale_slab = tables[1] if scale_bits is not None else None
+    entries = None
+    if absorb is not None:
+        entries = _absorb_list_split(tables[-1], shard_stride)
+    return token_gather, scale_slab, entries
 
 
 def expert_visit_list(rows, g_local):
@@ -1082,6 +1235,255 @@ def expert_visit_list(rows, g_local):
     return visit, n_visit
 
 
+# Partner rows a pre-summing tile stages at once (1.5 MiB at hidden 6144); a
+# tile with more takes the rest a chunk at a time.
+PRESUM_ROWS_PER_CHUNK = 128
+
+
+def presum_smem_bytes(shard_stride):
+    """Scalar memory a pre-summing build's list takes (two words an entry)."""
+    return 2 * presum_list_rows(shard_stride) * 4
+
+
+# A pre-sum list entry packs two slab rows in 16 bits each, and its length
+# bound is the top-4 one (`presum_list_rows`).
+PRESUM_MAX_STRIDE = 1 << 16
+PRESUM_MAX_TOPK = 4
+
+
+def presum_supported(num_tokens, topk, e_total, capacity, hidden):
+    """Whether pre-summed returns fit a step: the list's packing and length
+    bound (`PRESUM_MAX_STRIDE`, `PRESUM_MAX_TOPK`), whole tokens in every
+    routing-block row (`_token_peers` shifts within a row; `routing_block` is
+    a power of two), and a bf16 wire staged as word rows, which the kernel
+    adds partner rows in."""
+    return (
+        topk <= PRESUM_MAX_TOPK
+        and MAX_ROUTING_BLOCK % topk == 0
+        and out_word_rows(hidden, BF16) is not None
+        and ragged_stride_bound(num_tokens, topk, e_total, capacity)
+        <= PRESUM_MAX_STRIDE
+    )
+
+
+def presum_list_rows(shard_stride):
+    """Entries a shard's pre-sum list holds at most: an absorbed pair has an
+    absorber of the same token on its shard, so at most (K - 1) / K <= 3/4
+    of the shard's pairs (top-4) are absorbed."""
+    return align_up(3 * shard_stride // 4, HIDDEN_LANE_BLOCK)
+
+
+def _token_peers(topk, block):
+    """For the flat [blocks, block] pair grid (token-major, `topk` picks a
+    token): the lane offsets to a token's other picks, and a function
+    reading each pair's peer at an offset, `fill` where it leaves the token.
+    Shifts along the lanes, so the grid keeps its lane-dense layout: a
+    [tokens, topk] view puts `topk` live lanes in a 128-lane tile."""
+    pick = jnp.arange(block, dtype=jnp.int32)[None, :] % topk
+    offsets = [o for o in range(1 - topk, topk) if o]
+
+    def peer(x, o, fill):
+        fill = jnp.asarray(fill, x.dtype)
+        cut = x[:, o:] if o > 0 else x[:, :o]
+        shifted = lax.pad(cut, fill, [(0, 0, 0), (max(-o, 0), max(o, 0), 0)])
+        return jnp.where((pick + o >= 0) & (pick + o < topk), shifted, fill)
+
+    return offsets, peer
+
+
+def presum_absorbed(pairs, weights, rows_by_dest, *, e_total, ep, t_local, topk):
+    """Which picks return inside another pick's row, and whose.
+
+    A token's picks on one remote expert shard are pre-summed there: the
+    pick whose expert that shard visits last (`expert_visit_list`) is the
+    absorber, and adds each other pick's row, scaled by the ratio of their
+    router weights, into its own before the push, so the token's owner
+    receives one row per (token, shard) instead of one per pick. Own-shard
+    picks never cross the wire and are left alone, as are picks with a zero
+    weight. Every shard derives the same flags from the exchanged pairs,
+    weights and counts.
+
+    pairs [blocks, block] i32 expert ids and weights [blocks, block] f32 are
+    the exchanged pair grid (token-major); rows_by_dest [ep, E] the count
+    table. Returns, over the same grid, (absorbed bool, absorber i32: the
+    lane offset from a pick to its absorber, 0 where it has none, ratio f32:
+    an absorbed pick's weight over its absorber's, 0 elsewhere).
+    """
+    n_blocks, block = pairs.shape
+    g_local = e_total // ep
+    experts = jnp.arange(e_total, dtype=jnp.int32)
+    rows = ((rows_by_dest + (ROWBLK - 1)) & jnp.int32(-ROWBLK)).sum(axis=0)
+    # expert_visit_list's key (a larger key is visited later on its shard),
+    # with the shard in the low digit: equal digits are one shard, and
+    # there the larger value is the later visit.
+    order = (experts % g_local - rows * g_local) * ep + experts // g_local
+    rank = _lookup_per_pair(
+        jnp.broadcast_to(order[None, :], (n_blocks, e_total)), pairs, experts
+    )
+    owner = (
+        jnp.arange(n_blocks, dtype=jnp.int32)[:, None] * block
+        + jnp.arange(block, dtype=jnp.int32)[None, :]
+    ) // (t_local * topk)
+    outside = jnp.iinfo(jnp.int32).min
+    group = (
+        (pairs >= 0) & (pairs < e_total) & (weights != 0) & (pairs // g_local != owner)
+    )
+    rank = jnp.where(group, rank, outside)
+    offsets, peer = _token_peers(topk, block)
+    absorber = jnp.zeros(pairs.shape, jnp.int32)
+    best = rank
+    weight_of_best = weights
+    for o in offsets:
+        other = peer(rank, o, outside)
+        take = group & (other != outside) & (other % ep == rank % ep) & (other > best)
+        absorber = jnp.where(take, jnp.int32(o), absorber)
+        best = jnp.where(take, other, best)
+        weight_of_best = jnp.where(take, peer(weights, o, 1.0), weight_of_best)
+    absorbed = absorber != 0
+    return absorbed, absorber, jnp.where(absorbed, weights / weight_of_best, 0.0)
+
+
+def shard_absorb_list(
+    routing,
+    me,
+    pairs,
+    absorber,
+    ratio,
+    slab_row,
+    expert_rows,
+    slab_base,
+    contrib_off,
+    *,
+    e_total,
+    ep,
+    t_local,
+    topk,
+    shard_stride,
+):
+    """Shard `me`'s pre-sum list, in the order its tiles run, as the
+    operands of the one scatter that lays it out (`absorb_list_entries`).
+
+    One entry per absorbed pick on this shard's experts: word 0 holds its
+    absorber's slab row in the low 16 bits and, in the high 16 (unsigned),
+    the pick's own row in the contribution slab, where its expert's earlier
+    visit committed it;
+    word 1 its `presum_absorbed` ratio. Entries run in the order the
+    absorbers' rows are computed: visit order, then slab row. Index
+    arithmetic on the plan's own select-sum passes over the flat pair grid.
+
+    pairs, absorber and ratio are `presum_absorbed`'s grids, slab_row
+    [blocks * block] is `local_slab_rows`, contrib_off [G, ep] the commit
+    offsets in ROWBLK blocks. Returns (entries [1] i32, slots, values).
+    """
+    n_blocks, block = pairs.shape
+    g_local = e_total // ep
+    first = me * g_local
+    lmax = presum_list_rows(shard_stride)
+    if shard_stride > PRESUM_MAX_STRIDE or topk > PRESUM_MAX_TOPK:
+        raise ValueError(
+            f"a pre-sum entry packs two slab rows in 16 bits each and the list "
+            f"is sized for top-{PRESUM_MAX_TOPK}; a {shard_stride}-row slab at "
+            f"top-{topk} does not fit (presum_supported)"
+        )
+    blocks_per_dest = (t_local * topk) // block
+    local = pairs - first
+    partner = (absorber != 0) & (local >= 0) & (local < g_local)
+    srow = slab_row.reshape(n_blocks, block)
+    local_c = jnp.clip(local, 0, g_local - 1)
+    # The absorber's slab row and expert, read in one pass: a slab row fits
+    # 16 bits (checked above).
+    mine = srow | jnp.left_shift(local_c, 16)
+    offsets, peer = _token_peers(topk, block)
+    of_absorber = jnp.where(absorber == 0, mine, 0)
+    for o in offsets:
+        of_absorber = of_absorber + jnp.where(absorber == o, peer(mine, o, 0), 0)
+    row_a = of_absorber & 0xFFFF
+    local_a = jnp.right_shift(of_absorber, 16)
+    # The pick's slab row, rebased from its expert's slab onto its run's
+    # commit offset in the contribution slab; the run's dest is the block's.
+    run_start = lax.dynamic_slice(
+        routing.run_start_aligned, (first, 0), (g_local, ep)
+    ).astype(jnp.int32)
+    rebase = contrib_off.astype(jnp.int32) * ROWBLK - slab_base[:, None] - run_start
+    g = jnp.arange(g_local, dtype=jnp.int32)
+    # Each dest's row repeated over its blocks: a broadcast, not a gather.
+    contrib_row = srow + _lookup_per_pair(
+        jnp.repeat(rebase.T, blocks_per_dest, axis=0), local, g
+    )
+    words = row_a | jnp.left_shift(contrib_row, 16)
+    # List position: absorbers in visit order, then by run (dest), then in
+    # pair order inside a run -- the order their slab rows have -- which is
+    # the slab plan's rank pass keyed by the absorber's expert.
+    window = rank_window(block, blocks_per_dest * block)
+    my_experts = first + g
+    key = jnp.where(partner, local_a + first, -1)
+    win_hist = _window_hist(key, my_experts, window)
+    by_source = _over_sub_blocks(win_hist).reshape(ep, blocks_per_dest, g_local)
+    off_in_source = jnp.cumsum(by_source, axis=1) - by_source
+    per_run = by_source.sum(axis=1)  # [dest, G]
+    run_off = jnp.cumsum(per_run, axis=0) - per_run
+    visit_key = g - expert_rows.astype(jnp.int32) * g_local
+    before = visit_key[None, :] < visit_key[:, None]  # [g, g']: g' runs first
+    expert_off = jnp.sum(jnp.where(before, per_run.sum(axis=0)[None, :], 0), axis=1)
+    table = _window_table(
+        (off_in_source + (expert_off[None, :] + run_off)[:, None, :]).reshape(
+            n_blocks, g_local
+        ),
+        win_hist,
+    )
+    pos = _lookup_per_sub_pair(table, key, my_experts, window) + _rank_within_window(
+        key, window
+    )
+    # Every other pair gets a slot of its own past the list
+    # (`absorb_list_entries`).
+    n = n_blocks * block
+    spare = 2 * lmax + jnp.arange(2 * n, dtype=jnp.int32)
+    pos = pos.reshape(-1)
+    partner = partner.reshape(-1)
+    slots = jnp.where(
+        jnp.concatenate([partner, partner]), jnp.concatenate([pos, pos + lmax]), spare
+    )
+    values = jnp.concatenate(
+        [words.reshape(-1), lax.bitcast_convert_type(ratio, jnp.int32).reshape(-1)]
+    )
+    return per_run.sum().reshape(1).astype(jnp.int32), slots, values
+
+
+def absorb_list_entries(slots, values, shard_stride):
+    """`shard_absorb_list`'s scatter: (words [presum_list_rows] i32, ratios
+    [presum_list_rows] f32). One one-dimensional scatter, the form XLA hands
+    the SparseCore, over distinct slots: with the pairs that are no entry
+    sent to one slot, or dropped past the end, its updates collide and it
+    runs 4.5x as long."""
+    lmax = presum_list_rows(shard_stride)
+    entries = jnp.zeros((lmax * 2 + slots.shape[0],), jnp.int32).at[slots].add(values)
+    return _absorb_list_split(entries, shard_stride)
+
+
+def _absorb_list_split(entries, shard_stride):
+    """(words, ratios) of `absorb_list_entries`' scattered entries."""
+    lmax = presum_list_rows(shard_stride)
+    return entries[:lmax], lax.bitcast_convert_type(
+        entries[lmax : 2 * lmax], jnp.float32
+    )
+
+
+def _pushed_rows(routing, me, g_local, ep):
+    """Rows each of shard `me`'s (expert, dest) runs pushes, [G, ep]: its
+    true rows, less the absorbed ones under pre-summed returns."""
+    pushed = getattr(routing, "run_rows_pushed", None)
+    if pushed is not None:
+        return pushed.astype(jnp.int32)
+    return lax.dynamic_slice(routing.run_rows, (me * g_local, 0), (g_local, ep))
+
+
+def _less_absorbed(rows, routing):
+    """`rows` less the shard's pairs that arrive inside another pair's row,
+    which only pre-summed returns have."""
+    n = getattr(routing, "recv_absorbed", None)
+    return rows if n is None else rows - n.astype(rows.dtype)
+
+
 def shard_push_tables_in_rows(routing, me, *, e_total, ep):
     """Shard `me`'s push tables in ROW units, for true-length pushes."""
     # true_rows [G, ep] rows per (e, d), recv_row_off [G, ep] the arrival row
@@ -1090,16 +1492,17 @@ def shard_push_tables_in_rows(routing, me, *, e_total, ep):
     # arrival tables do not move.
     g_local = e_total // ep
     all_run_rows = routing.run_rows  # [E, ep]
-    true_rows = lax.dynamic_slice(all_run_rows, (me * g_local, 0), (g_local, ep))
+    true_rows = _pushed_rows(routing, me, g_local, ep)
     recv_base = routing.recv_base  # [d, s, g]
     my_recv_base = lax.dynamic_slice(recv_base, (0, me, 0), (ep, 1, g_local))[:, 0]
     recv_row_off = my_recv_base.T  # [G, d]
     not_me = (jnp.arange(ep) != me).astype(true_rows.dtype)
     send_true = (true_rows * not_me[None, :]).sum()
     self_true = (true_rows * (1 - not_me)[None, :]).sum()
-    recv_true = (
+    recv_true = _less_absorbed(
         lax.dynamic_slice(all_run_rows.sum(axis=0).astype(jnp.int32), (me,), (1,))[0]
-        - self_true
+        - self_true,
+        routing,
     )
     return (
         true_rows.astype(jnp.int32),
@@ -1127,7 +1530,8 @@ def shard_transport_tables_in_blocks(routing, me, *, e_total, ep):
     recv_base = routing.recv_base  # [d, s, g]
 
     not_me = jnp.arange(ep) != me
-    # contrib includes the own-dest region, which hops to recvbuf later.
+    # contrib spans the own-dest region too; a slab build commits those rows
+    # straight to recvbuf and leaves it unwritten.
     out_total = my_region_rows.sum(axis=0)  # [d] incl. me
     contrib_base = jnp.cumsum(out_total) - out_total  # [d]
     grp_off = jnp.cumsum(my_region_rows, axis=0) - my_region_rows  # [g, d]
@@ -1221,9 +1625,7 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
     """
     g_local = e_total // ep
     all_run_rows = routing.run_rows  # [E, ep]
-    true_rows = lax.dynamic_slice(
-        all_run_rows, (me * g_local, 0), (g_local, ep)
-    ).astype(jnp.int32)
+    true_rows = _pushed_rows(routing, me, g_local, ep).astype(jnp.int32)
     aligned = lax.dynamic_slice(
         routing.run_rows_aligned, (me * g_local, 0), (g_local, ep)
     ).astype(jnp.int32)
@@ -1247,7 +1649,8 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
         [
             over_experts(true_rows * other[None, :]),
             over_experts(
-                (recv_rows_all * mine)[None, :] * first - true_rows * mine[None, :]
+                (_less_absorbed(recv_rows_all, routing) * mine)[None, :] * first
+                - true_rows * mine[None, :]
             ),
             over_experts(aligned * other[None, :]),
             over_experts(
@@ -1362,6 +1765,9 @@ def vmem_scratch_arrays(
     rhs_qb=QB4,
     has_w1_bias=False,
     has_w2_bias=False,
+    wire_dtype=None,
+    packed_scales=False,
+    presum_rows=False,
 ):
     """The kernel's VMEM scratch buffers, as (name, shape, dtype).
 
@@ -1382,21 +1788,23 @@ def vmem_scratch_arrays(
     offset legal. It does that for every element type, which is why a
     sixteen-bit wire takes the same geometry at twice the bytes.
     """
-    form = weight_form(weight_format)
+    form = weight_form(weight_format, wire_dtype)
     lane_blocks = row_lane_blocks(hidden)
     # The tile height IS the capacity, and the out pair is in tile units.
     tile_m = capacity
     # A scale table rides the weight slots, not the expert list: it is read
     # only alongside the slab it scales, so it is staged with that slab and
     # is nbuf deep.
+    pair, scale_dtype = (2, jnp.int32) if packed_scales else (1, jnp.float32)
     if weight_format == WeightFormat.FP4:
         # Four-bit weights stream as PACKED u32 words ([K/8, N]), so the
         # transfer moves half the bytes an eight-bit slab would.
         weights = [
             ("w1_vm", (nbuf, hidden // PACK4, 2 * inter), jnp.uint32),
             ("w2_vm", (nbuf, inter // PACK4, hidden), jnp.uint32),
-            ("w1s_vm", (nbuf, hidden // rhs_qb, 2 * inter), jnp.float32),
-            ("w2s_vm", (nbuf, inter // rhs_qb, hidden), jnp.float32),
+            # bf16-pair words of half the columns with packed_scales.
+            ("w1s_vm", (nbuf, hidden // rhs_qb, 2 * inter // pair), scale_dtype),
+            ("w2s_vm", (nbuf, inter // rhs_qb, hidden // pair), scale_dtype),
         ]
     else:
         weights = [
@@ -1435,28 +1843,67 @@ def vmem_scratch_arrays(
         if form.quantized_activations
         else []
     )
-    return [
-        # The indirect form keeps each token row as one lane-block row.
-        # Parity-deep for the same reason ls_vm is.
+    word_rows = lhs_word_rows(hidden, form.act_dtype)
+    out_words = out_word_rows(hidden, form.wire_dtype)
+    # The indirect form keeps each token row as one lane-block row (or, for
+    # eight-bit rows, one word-row block: `lhs_word_rows`). Parity-deep for
+    # the same reason ls_vm is.
+    lhs = (
         (
             "lhs_vm",
             (OUT_PARITIES, capacity, lane_blocks, HIDDEN_LANE_BLOCK),
             form.act_dtype,
-        ),
+        )
+        if word_rows is None
+        else (
+            "lhs_vm",
+            (OUT_PARITIES, capacity * word_rows[1], HIDDEN_LANE_BLOCK),
+            jnp.uint32,
+        )
+    )
+    return [
+        lhs,
         *weights,
         *biases,
         *act_scale,
         (
-            "out_vm",
-            (OUT_PARITIES, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
-            form.wire_dtype,
+            (
+                "out_vm",
+                (OUT_PARITIES, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
+                form.wire_dtype,
+            )
+            if out_words is None
+            else (
+                "out_vm",
+                (OUT_PARITIES, tile_m, out_words, HIDDEN_LANE_BLOCK),
+                jnp.uint32,
+            )
         ),
         ("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32),
+        # Pre-summed returns stage a tile's partner rows here (word rows:
+        # the kernel refuses them on any other wire).
+        *(
+            [
+                (
+                    "pbuf_vm",
+                    (PRESUM_ROWS_PER_CHUNK, out_words, HIDDEN_LANE_BLOCK),
+                    jnp.uint32,
+                )
+            ]
+            if presum_rows
+            else []
+        ),
     ]
 
 
 def vmem_tile_body_arrays(
-    capacity, hidden, inter, *, weight_format=WeightFormat.FP8, rhs_qb=QB4
+    capacity,
+    hidden,
+    inter,
+    *,
+    weight_format=WeightFormat.FP8,
+    rhs_qb=QB4,
+    wire_dtype=None,
 ):
     """What one tile body keeps live, as (name, shape, dtype).
 
@@ -1474,10 +1921,11 @@ def vmem_tile_body_arrays(
     weights widen a scale block to fp8, integer weights a fixed contraction
     chunk to bf16.
 
-    The row staging a tile reads is a view of lhs_vm, not a second array,
-    so it is not counted again here.
+    The operand the first matmul reads -- lhs_vm reshaped, or on the word
+    path (`lhs_word_rows`) the bytes extracted from it -- is not counted:
+    both forms are a value the compiler stages, not a buffer here.
     """
-    form = weight_form(weight_format)
+    form = weight_form(weight_format, wire_dtype)
     tile_m = capacity
     arrays: list[tuple[str, tuple[int, ...], Any]] = [
         ("acc1", (tile_m, 2 * inter), jnp.float32),
@@ -1532,6 +1980,9 @@ def vmem_estimate_bytes(
     has_w1_bias=False,
     has_w2_bias=False,
     info=None,
+    wire_dtype=None,
+    packed_scales=False,
+    presum_rows=False,
 ):
     """VMEM one built kernel occupies, from the arrays it declares.
 
@@ -1557,9 +2008,17 @@ def vmem_estimate_bytes(
         rhs_qb=rhs_qb,
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
+        wire_dtype=wire_dtype,
+        packed_scales=packed_scales,
+        presum_rows=presum_rows,
     )
     arrays += vmem_tile_body_arrays(
-        capacity, hidden, inter, weight_format=weight_format, rhs_qb=rhs_qb
+        capacity,
+        hidden,
+        inter,
+        weight_format=weight_format,
+        rhs_qb=rhs_qb,
+        wire_dtype=wire_dtype,
     )
     return sum(array_vmem_bytes(shape, dtype, info) for _, shape, dtype in arrays)
 
@@ -1596,6 +2055,9 @@ def fit_weight_slots(
     has_w2_bias=False,
     info=None,
     limit=None,
+    wire_dtype=None,
+    packed_scales=False,
+    presum_rows=False,
 ):
     """The deepest prefetch schedule this shape's VMEM leaves room for.
 
@@ -1638,6 +2100,9 @@ def fit_weight_slots(
                 has_w1_bias=has_w1_bias,
                 has_w2_bias=has_w2_bias,
                 info=info,
+                wire_dtype=wire_dtype,
+                packed_scales=packed_scales,
+                presum_rows=presum_rows,
             ),
             limit,
         )
