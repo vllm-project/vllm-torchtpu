@@ -115,6 +115,7 @@ def _create_mock_attention():
     attn.candidate_block_size = 16
     attn._max_model_len = 4096
     attn._fp8_kv = False
+    attn._csa2 = False
     attn._config = {"index_topk": 2048, "candidate_topk_blocks": 64}
     attn._sp_sharded_input = False
     attn._ced_global_from_encoder = False

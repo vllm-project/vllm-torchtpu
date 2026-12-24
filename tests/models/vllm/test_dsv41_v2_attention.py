@@ -529,3 +529,168 @@ def test_router_pin_spaces_derives_from_stage_boundaries():
     assert _router_pin_spaces(9, first_split=2, split=10, ced_boundary=16) == (1, 0)
     assert _router_pin_spaces(15, first_split=2, split=10, ced_boundary=16) == (1, 0)
     assert _router_pin_spaces(16, first_split=2, split=10, ced_boundary=16) == (-1, -1)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("transposed", [False, True], ids=["eh", "he"])
+def test_pinned_router_gate_matches_upstream_gate_linear(monkeypatch, transposed):
+    """_PinnedRouterGate.forward matches GateLinear on both weight layouts."""
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import (
+        _get_pinned_router_gate_cls,
+    )
+
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=1)
+    )
+    hidden, experts = 256, 128
+    gate = GateLinear(
+        input_size=hidden,
+        output_size=experts,
+        bias=False,
+        out_dtype=torch.float32,
+        prefix="model.layers.0.ffn.gate",
+    )
+    torch.manual_seed(0)
+    with torch.no_grad():
+        gate.weight.copy_(torch.randn_like(gate.weight) * 0.1)
+    x = torch.randn(32, hidden, dtype=torch.bfloat16)
+    expected = gate(x)
+    if transposed:
+        gate.weight = torch.nn.Parameter(gate.weight.detach().T.contiguous())
+
+    calls: list[tuple[int, int, int]] = []
+
+    def fake_pin(x_in, w_in, h_space, w_space, min_rows):
+        calls.append((h_space, w_space, min_rows))
+        return x_in, w_in
+
+    monkeypatch.setattr(
+        torch.ops.pallas,
+        "dsv41_packed_fp8_pin_router_inputs",
+        fake_pin,
+        raising=False,
+    )
+    gate._router_pin_h_space = 0
+    gate._router_pin_w_space = 1
+    gate._router_pin_min_rows = 2048
+    gate.__class__ = _get_pinned_router_gate_cls(type(gate))
+
+    got = gate(x)
+    assert calls == [(0, 1, 2048)]
+    assert isinstance(got, tuple) and len(got) == 2 and got[1] is None
+    assert got[0].dtype == torch.float32
+    torch.testing.assert_close(got[0], expected[0], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.cpu_test
+def test_install_router_input_pins_handles_split_and_unsplit(monkeypatch):
+    """_install_router_input_pins sets gate spaces and indexer HBM flag from split."""
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import (
+        model as v2_model,
+    )
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import (
+        sparse_mqa_indexer,
+    )
+
+    monkeypatch.setattr(sparse_mqa_indexer, "register_indexer_ops", lambda: None)
+
+    class DummyGate(torch.nn.Module):
+        pass
+
+    def _run(split):
+        layers = [
+            SimpleNamespace(
+                attn=SimpleNamespace(_pin_indexer_weights_hbm=False),
+                ffn=SimpleNamespace(gate=DummyGate()),
+            )
+            for _ in range(6)
+        ]
+        owner = SimpleNamespace(
+            start_layer=0,
+            end_layer=6,
+            _ced_boundary=4,
+            _engram_first_split_layer=None,
+            _engram_split_layer=split,
+            layers=layers,
+        )
+        v2_model.DeepseekV41Model._install_router_input_pins(owner)
+        return layers
+
+    unsplit = _run(None)
+    assert [
+        (g._router_pin_h_space, g._router_pin_w_space)
+        for g in (ly.ffn.gate for ly in unsplit[:4])
+    ] == [(0, 1), (0, 1), (0, 1), (1, 0)]
+    assert [ly.attn._pin_indexer_weights_hbm for ly in unsplit] == [False] * 6
+
+    split_layers = _run(2)
+    assert [
+        (g._router_pin_h_space, g._router_pin_w_space)
+        for g in (ly.ffn.gate for ly in split_layers[:4])
+    ] == [(0, 1), (1, 0), (0, 1), (1, 0)]
+    assert [ly.attn._pin_indexer_weights_hbm for ly in split_layers] == [
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("transposed", [False, True], ids=["nh", "hn"])
+def test_project_indexer_weights_hints_armed_prefill_only(monkeypatch, transposed):
+    """_project_indexer_weights hints HBM only when armed and rows >= 512."""
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=1)
+    )
+    monkeypatch.setattr(v2_attn, "get_tensor_model_parallel_world_size", lambda: 1)
+    hidden, n_head = 256, 128
+    proj = ReplicatedLinear(hidden, n_head, bias=False, params_dtype=torch.bfloat16)
+    torch.manual_seed(1)
+    with torch.no_grad():
+        proj.weight.copy_(torch.randn_like(proj.weight) * 0.1)
+
+    x512 = torch.randn(512, hidden, dtype=torch.bfloat16)
+    x288 = torch.randn(288, hidden, dtype=torch.bfloat16)
+    ref512 = proj(x512)[0]
+    if transposed:
+        proj.weight = torch.nn.Parameter(proj.weight.detach().T.contiguous())
+
+    calls: list[tuple[int, ...]] = []
+
+    def fake_color(w):
+        calls.append(tuple(w.shape))
+        return w
+
+    monkeypatch.setattr(
+        torch.ops.pallas,
+        "dsv41_packed_fp8_color_input_hbm",
+        fake_color,
+        raising=False,
+    )
+    attn = object.__new__(v2_attn.DeepseekV41Attention)
+    attn._csa2 = True
+    attn._fp8_kv = True
+    attn._pin_indexer_weights_hbm = True
+    attn.indexer = SimpleNamespace(weights_proj=proj)
+
+    out512 = attn._project_indexer_weights(x512)
+    assert len(calls) == 1
+    torch.testing.assert_close(out512, ref512, atol=1e-4, rtol=1e-4)
+
+    # Decode row count (288) and unarmed layer must not emit the hint.
+    calls.clear()
+    if not transposed:
+        attn._project_indexer_weights(x288)
+        assert calls == []
+        attn._pin_indexer_weights_hbm = False
+        attn._project_indexer_weights(x512)
+        assert calls == []
