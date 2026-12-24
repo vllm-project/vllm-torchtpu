@@ -1781,6 +1781,18 @@ class Qwen38SegmentDriver:
             cc = copy.copy(self.cfg.compilation_config)
             cc.compile_sizes = list(buckets)
             object.__setattr__(self.whole_cfg, "compilation_config", cc)
+            last_qsa_attn = next(
+                lay.self_attn
+                for lay in reversed(self.segments.layers)
+                if lay.layer_type == "full_attention"
+            )
+            whole_has_l47 = bool(
+                mk_options.VLLM_TPU_MK_WHOLE_L47 or mk_options.VLLM_TPU_MK_WHOLE_L45
+            )
+            emit_last_selection = bool(
+                whole_has_l47
+                and getattr(last_qsa_attn, "_selection_sink", None) is not None
+            )
             whole = Qwen38WholeStep(
                 runner.model,
                 self.g,
@@ -1789,6 +1801,7 @@ class Qwen38SegmentDriver:
                 budget=budget,
                 max_groups=max_groups,
                 hold=self.whole_hold,
+                emit_last_selection=emit_last_selection,
             )
             assert self.segments.pool is not None
             whole.bind_pool(self.segments.pool, self.segments.layout)
