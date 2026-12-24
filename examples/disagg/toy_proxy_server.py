@@ -542,10 +542,7 @@ async def stream_from_decode(
                 raise
             await _backoff_before_retry(attempt, "DECODE", request_id, e)
         except (httpx.TransportError, httpx.HTTPStatusError) as e:
-            if (
-                isinstance(e, httpx.HTTPStatusError)
-                and 400 <= e.response.status_code < 500
-            ):
+            if isinstance(e, httpx.HTTPStatusError) and e.response.is_client_error:
                 # Decode rejected the request: the client gets its status.
                 raise
             if yielded_any:
@@ -749,13 +746,14 @@ async def _handle_completions(api: str, request: Request):
         )
 
     except Exception as e:
-        if isinstance(e, httpx.HTTPStatusError) and 400 <= e.response.status_code < 500:
+        if isinstance(e, httpx.HTTPStatusError) and e.response.is_client_error:
             # A backend rejected the request itself (bad parameters, a prompt
             # too long, ...): give the client that status and error body, not
             # a bare HTTP 500.
             print(
                 f"Backend rejected a request to the {api} endpoint: "
-                f"HTTP {e.response.status_code} req_id={request_id}",
+                f"HTTP {e.response.status_code} from {e.request.url} "
+                f"req_id={request_id}",
                 flush=True,
             )
             return Response(

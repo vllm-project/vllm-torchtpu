@@ -193,12 +193,13 @@ def test_proxy_relays_every_chunk_of_a_decode_stream() -> None:
     assert _toy_proxy_server.app.state.decode_router.inflight == [0]
 
 
-def test_proxy_passes_prefill_4xx_to_client() -> None:
+def test_proxy_passes_prefill_4xx_to_client(capsys) -> None:
     response = _completion(_proxy_client(_rejects, _never_called))
 
     assert response.status_code == 400
     assert response.headers["content-type"] == "application/json"
     assert response.json() == _REJECTED
+    assert "HTTP 400 from http://prefill/v1/completions " in capsys.readouterr().out
 
 
 def test_proxy_passes_decode_4xx_to_client(capsys) -> None:
@@ -210,7 +211,9 @@ def test_proxy_passes_decode_4xx_to_client(capsys) -> None:
     assert response.headers["content-type"] == "application/json"
     assert response.json() == _REJECTED
     assert _toy_proxy_server.app.state.decode_router.inflight == [0]
-    assert "[UNSAFE-DECODE]" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "HTTP 400 from http://decode/v1/completions " in out
+    assert "[UNSAFE-DECODE]" not in out
 
 
 def _overloaded(request: httpx.Request) -> httpx.Response:
