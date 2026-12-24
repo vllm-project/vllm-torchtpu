@@ -25,6 +25,10 @@ if TYPE_CHECKING:
 # Sequence parallelism for dense tensor-parallel decoder layers (wired for
 # dense per-channel or per-tensor FP8 Gemma 4). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
+# Hierarchical reduce-scatter + residual epilogue mode ("off"|"bf16"|"fp8")
+# when `tpu_dense_sequence_parallel` is enabled. Off by default.
+DENSE_SP_HIER_RS_KEY = "tpu_dense_sp_hier_rs"
+_DENSE_SP_HIER_RS_VALUES = frozenset({"off", "bf16", "fp8"})
 
 # Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
 # with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens. Off
@@ -76,6 +80,16 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
 
+def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
+    if vllm_config is None:
+        return None
+    extra = vllm_config.additional_config
+    # Treat None or non-dict test stubs (e.g. MagicMock) as unset.
+    if not isinstance(extra, dict):
+        return None
+    return cast("dict[str, Any]", extra)
+
+
 def additional_config_bool(
     vllm_config: "VllmConfig | None",
     key: str,
@@ -83,13 +97,9 @@ def additional_config_bool(
     default: bool = False,
 ) -> bool:
     """Returns `additional_config[key]` (or `default`); a non-bool raises."""
-    if vllm_config is None:
+    additional_config = _additional_config(vllm_config)
+    if additional_config is None:
         return default
-    extra = vllm_config.additional_config
-    # Treat None or non-dict test stubs (e.g. MagicMock) as unset.
-    if not isinstance(extra, dict):
-        return default
-    additional_config = cast("dict[str, Any]", extra)
     value = additional_config.get(key, default)
     if not isinstance(value, bool):
         raise ValueError(f"additional_config[{key!r}] must be a bool, got {value!r}")
@@ -120,6 +130,27 @@ def routing_moe_gmm_vmem_fraction(vllm_config: "VllmConfig | None") -> float | N
             f"number greater than 0 and at most 1, got {value!r}"
         )
     return float(value)
+
+
+def dense_sp_hier_rs_mode(vllm_config: "VllmConfig | None") -> str:
+    """Returns `additional_config['tpu_dense_sp_hier_rs']` (`off|bf16|fp8`)."""
+    additional_config = _additional_config(vllm_config)
+    if additional_config is None:
+        return "off"
+    value = additional_config.get(DENSE_SP_HIER_RS_KEY, "off")
+    if not isinstance(value, str) or value not in _DENSE_SP_HIER_RS_VALUES:
+        raise ValueError(
+            f"additional_config[{DENSE_SP_HIER_RS_KEY!r}] must be one of "
+            f"{sorted(_DENSE_SP_HIER_RS_VALUES)}, got {value!r}"
+        )
+    if value != "off" and not additional_config_bool(
+        vllm_config, DENSE_SEQUENCE_PARALLEL_KEY
+    ):
+        raise ValueError(
+            f"additional_config[{DENSE_SP_HIER_RS_KEY!r}]={value!r} requires "
+            f"additional_config[{DENSE_SEQUENCE_PARALLEL_KEY!r}] = True"
+        )
+    return value
 
 
 def defer_kv_connector_init_enabled(vllm_config: "VllmConfig | None") -> bool:

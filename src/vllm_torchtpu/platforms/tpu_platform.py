@@ -2188,9 +2188,11 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
 
 def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
     """Rejects server configs incompatible with `tpu_dense_sequence_parallel`."""
-    if not additional_config_flags.additional_config_bool(
+    enabled = additional_config_flags.additional_config_bool(
         vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
-    ):
+    )
+    additional_config_flags.dense_sp_hier_rs_mode(vllm_config)
+    if not enabled:
         return
     if vllm_config.model_config is None:
         return
