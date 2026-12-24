@@ -194,6 +194,10 @@ def _get_pinned_router_gate_cls(base_cls: type) -> type:
         return pinned
 
     class _PinnedRouterGate(base_cls):  # type: ignore[valid-type, misc]
+        # Mirrors upstream vllm GateLinear.forward (unquantized path: input
+        # cast to weight dtype when out_dtype is set, linear/matmul, cast to
+        # out_dtype, return (output, None) when return_bias is True) while
+        # attaching numbering-independent XLA memory coloring hints on prefill.
         def forward(self, x: torch.Tensor):
             w = getattr(self, "weight", None)
             if (
@@ -1705,26 +1709,32 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             )
 
     def _install_router_input_pins(self) -> None:
-        """Install numbering-independent coloring hints on encoder MoE gates."""
+        """Install numbering-independent coloring hints on encoder layers."""
+        from vllm_torchtpu.models.vllm import vllm_model_wrapper_context
+
         from .sparse_mqa_indexer import register_indexer_ops
 
-        register_indexer_ops()
+        if vllm_model_wrapper_context._vllm_model_wrapper_context is not None:
+            register_indexer_ops()
         pinned = 0
+        split = self._engram_split_layer
         for layer_idx in range(
             self.start_layer, min(self._ced_boundary, self.end_layer)
         ):
-            ffn = getattr(self.layers[layer_idx], "ffn", None)
+            layer = self.layers[layer_idx]
+            attn = getattr(layer, "attn", None)
+            if attn is not None:
+                attn._pin_indexer_weights_hbm = split is not None and layer_idx < split
+            ffn = getattr(layer, "ffn", None)
             gate = getattr(ffn, "gate", None)
             if gate is None or not isinstance(gate, torch.nn.Module):
                 continue
             h_space, w_space = _router_pin_spaces(
                 layer_idx,
                 first_split=self._engram_first_split_layer,
-                split=self._engram_split_layer,
+                split=split,
                 ced_boundary=self._ced_boundary,
             )
-            if h_space < 0 and w_space < 0:
-                continue
             gate._router_pin_h_space = h_space
             gate._router_pin_w_space = w_space
             gate._router_pin_min_rows = _ROUTER_PIN_MIN_ROWS

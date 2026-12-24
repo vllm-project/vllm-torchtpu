@@ -67,6 +67,8 @@ def test_model_startup_registers_real_jax_ops_on_cpu(monkeypatch):
             "select",
             "prepare_candidates",
             "select_prepared",
+            "color_input_hbm",
+            "pin_router_inputs",
         }
         select = sparse_mqa_indexer._ops["select"]
         cache.initialize_cache_ops()
