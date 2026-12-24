@@ -486,6 +486,11 @@ def _build_push_moe_kernel(
     # Whether the TensorCore pushes any visit position at all: with
     # sc_prepush == g_local the SparseCore delivered every one.
     tc_dispatch = sc_prepush < g_local
+    # A visit's dispatch push goes out from inside its first FFN wherever the
+    # FFN takes hooks (the four-bit body) and the head window leaves any.
+    dispatch_in_ffn = (
+        tc_dispatch and rhs_packed4 and sc_prepush + dispatch_ahead < g_local
+    )
     n_prefetch = N_PREFETCH + N_DISPATCH_TABLES
 
     def kernel(*refs):
@@ -728,47 +733,46 @@ def _build_push_moe_kernel(
 
         prologue()
 
-        def dispatch_issue(lo_v, hi_v):
-            """Push the (dest, expert) segments of visit positions [lo_v,
-            hi_v); never blocks. Destinations are staggered by rank (d = me +
-            1, me + 2, ...) like the SparseCore pre-push, so the shards do not
-            all hit the same peer first."""
+        def dispatch_segment(v, d):
+            """Push visit position v's segment for the d-th destination of
+            the stagger (me + 1 + d); never blocks. Destinations are
+            staggered by rank like the SparseCore pre-push, so the shards do
+            not all hit the same peer first."""
+            p = v * ep + lax.rem(d + me + 1, ep)
+            a = dpairs_sm[p]
+            n = jnp.bitwise_and(a, 65535)
 
-            def one(p, c):
-                a = dpairs_sm[p]
-                n = jnp.bitwise_and(a, 65535)
+            @pl.when(n > 0)
+            def _():
+                dest = jnp.right_shift(a, 24)
+                el = jnp.bitwise_and(jnp.right_shift(a, 16), 255)
+                src = lhs_hbm.at[pl.ds(dpairs_sm[n_segs + p], n)]
+                dst = dispatch_hbm.at[pl.ds(dpairs_sm[2 * n_segs + p], n)]
 
-                @pl.when(n > 0)
+                # Local destinations are a local HBM copy on the same
+                # receive semaphore.
+                @pl.when(dest == me)
                 def _():
-                    dest = jnp.right_shift(a, 24)
-                    el = jnp.bitwise_and(jnp.right_shift(a, 16), 255)
-                    src = lhs_hbm.at[pl.ds(dpairs_sm[n_segs + p], n)]
-                    dst = dispatch_hbm.at[pl.ds(dpairs_sm[2 * n_segs + p], n)]
+                    pltpu.make_async_copy(src, dst, dsems.at[el]).start(priority=0)
 
-                    # Local destinations are a local HBM copy on the same
-                    # receive semaphore.
-                    @pl.when(dest == me)
-                    def _():
-                        pltpu.make_async_copy(src, dst, dsems.at[el]).start(priority=0)
+                @pl.when(dest != me)
+                def _():
+                    pltpu.make_async_remote_copy(
+                        src_ref=src,
+                        dst_ref=dst,
+                        send_sem=dsend_sem,
+                        recv_sem=dsems.at[el],
+                        device_id=(dest,),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    ).start(priority=0)
 
-                    @pl.when(dest != me)
-                    def _():
-                        pltpu.make_async_remote_copy(
-                            src_ref=src,
-                            dst_ref=dst,
-                            send_sem=dsend_sem,
-                            recv_sem=dsems.at[el],
-                            device_id=(dest,),
-                            device_id_type=pl.DeviceIdType.MESH,
-                        ).start(priority=0)
-
-                return c
+        def dispatch_issue(lo_v, hi_v):
+            """Push the segments of visit positions [lo_v, hi_v)."""
 
             def one_v(v, c_v):
-                base_p = v * ep
-
                 def one_d(d, c_d):
-                    return one(base_p + lax.rem(d + me + 1, ep), c_d)
+                    dispatch_segment(v, d)
+                    return c_d
 
                 # Unrolled, so the scalar chain of one destination's copy
                 # (three table loads, the address arithmetic, the start)
@@ -1278,6 +1282,12 @@ def _build_push_moe_kernel(
                         other_parity,
                         jnp.where(parity == 0, carried[2], carried[1]),
                     )
+                after_gate_up = pushes_prev[0] if pushes_prev else None
+                after_down_dot = pushes_prev[1] if pushes_prev else None
+                if dispatch_in_ffn:
+                    after_down_dot = dispatch_ahead_in_ffn(
+                        t == 0, visit_i, after_down_dot
+                    )
 
                 def compute_tile(height):
                     """Run the FFN on the tile's leading `height` rows.
@@ -1335,8 +1345,8 @@ def _build_push_moe_kernel(
                             qb=rhs_qb,
                             act_fn=act_fn,
                             w1b=w1b_row,
-                            after_gate_up=pushes_prev and pushes_prev[0],
-                            after_down_dot=pushes_prev and pushes_prev[1],
+                            after_gate_up=after_gate_up,
+                            after_down_dot=after_down_dot,
                             logical_intermediate_size=(
                                 effective_inter if trim_gate_up_padding else None
                             ),
@@ -1616,11 +1626,32 @@ def _build_push_moe_kernel(
 
             return after_gate_up, after_down_dot
 
+        def dispatch_ahead_in_ffn(first_ffn, visit_i, then=None):
+            """An after_down_dot hook for expert_ffn_blockscale that pushes
+            the visit position `dispatch_ahead` past this visit's window from
+            inside its first FFN, where the matrix unit binds and the scalar
+            unit is otherwise idle; between two visits the same issue runs
+            serially. The d-th destination of the stagger goes out after down
+            output chunk d * chunks // ep; `then` is the hook it wraps."""
+            ahead = visit_i + sc_prepush + dispatch_ahead
+            chunks = hidden // FP4_OUTPUT_CHUNK
+
+            def after_down_dot(chunk):
+                if then is not None:
+                    then(chunk)
+                for d in range(ep):
+                    if d * chunks // ep == chunk:
+                        pl.when(jnp.logical_and(first_ffn, ahead < g_local))(
+                            lambda d=d: dispatch_segment(ahead, d)
+                        )
+
+            return after_down_dot
+
         def visit_step(visit_i, carry):
             """One step of the visit list: compute, then drain and push (a
             staged four-bit build pushes from inside the next FFN instead)."""
             e = visit_sm[visit_i]
-            if tc_dispatch:
+            if tc_dispatch and not dispatch_in_ffn:
                 # Push the position sc_prepush + dispatch_ahead visits ahead,
                 # so a peer's rows for its next experts are in flight while it
                 # computes.
