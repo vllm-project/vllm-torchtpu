@@ -51,11 +51,16 @@ from jax.experimental.pallas import tpu as pltpu
 # Rows per grid step (whole chunks), at most: the carry-free work of the
 # step's chunks overlaps. Short batches take one step of whole chunks.
 _BLOCK_ROWS = 1024
+# Fewest rows per grid step over a longer batch: the transposed dt block puts
+# tokens along lanes.
+_MIN_BLOCK_ROWS = 128
 # Rows per SSD chunk the model layers use: larger chunks carry the state
 # between fewer chunks, at a quadratic cost within each.
 RAGGED_SSD_CHUNK_SIZE = 256
 # Initial-state buffers read ahead, and final-state buffers being written.
 _IN_RING = 4
+# Rows of the window a short segment runs on (the bf16 sublane tile).
+_SHORT = 16
 _OUT_RING = 4
 
 _NN = (((1,), (0,)), ((), ()))  # a @ b
@@ -198,7 +203,6 @@ def _ragged_ssd_kernel(
     expand = expand_ref[...]  # bf16 0/1
     iota_r = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 0)
     iota_c = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 1)
-    row_ids = jax.lax.broadcasted_iota(jnp.int32, (chunk, 1), 0)
     lane_head = jax.lax.broadcasted_iota(jnp.int32, (1, 128), 1) // head_dim
 
     def expand_heads(v3):  # f32[rows, 3H] (3 copies) -> f32[rows, H * P], exact
@@ -225,10 +229,16 @@ def _ragged_ssd_kernel(
 
     # Per row: dt 3 times and the id of its sequence (-1 past the last one),
     # tokens along lanes, then transposed so tokens run along sublanes.
+    # Only sequences [lo, hi) meet the step's rows; every earlier one has ended.
     row_g = blk * block_rows + jax.lax.broadcasted_iota(jnp.int32, (8, block_rows), 1)
-    seq_id = jnp.zeros((8, block_rows), jnp.int32)
-    for i in range(1, num_seqs + 1):
-        seq_id = seq_id + (row_g >= seq_start_ref[i]).astype(jnp.int32)
+    lo = chunk_lo_ref[blk * chunks]
+    hi = chunk_hi_ref[blk * chunks + chunks - 1]
+    seq_id = jax.lax.fori_loop(
+        lo + 1,
+        hi + 1,
+        lambda i, ids: ids + (row_g >= seq_start_ref[i]).astype(jnp.int32),
+        jnp.full((8, block_rows), lo, jnp.int32),
+    )
     seq_id = jnp.where(row_g < seq_start_ref[num_seqs], seq_id, -1)
     dt_t = dt_ref[...]
     rows_t = jnp.concatenate(
@@ -276,38 +286,49 @@ def _ragged_ssd_kernel(
             bt_ref[j, g] = b_of(xbc, g).T  # [N, C]
 
         # Intra-chunk output y[q] = sum_s (C_q . B_s) exp(cs_q - cs_s) x_s,
-        # one head at a time.
-        cs_t = _dot(dt_t * a_col_ref[...], maskf, _NT, split="lhs")  # [H, C]
+        # one head at a time, per block of target rows over the source rows up
+        # to the block's end (the rest is above the diagonal). Decays as powers
+        # of two: exp(x) is exp2(x * log2(e)), scaled once per row and head
+        # instead of once per decay entry.
+        cs2 = cs[:, :n_heads] * jnp.float32(1.4426950408889634)  # [C, H]
+        cs2_t = cs2.T  # [H, C], the same values
         cbs = [
             jax.lax.dot_general(
                 c_of(xbc, g), b_of(xbc, g), _NT, preferred_element_type=jnp.float32
             )
             for g in range(n_groups)
         ]
-        for t in range(hp // 128):
-            x_tile = xdt[:, t * 128 : (t + 1) * 128]
-            y_tile = None
-            for k in range(kh):
-                h = t * kh + k
-                decay = jnp.where(
-                    mask, jnp.exp(cs[:, h : h + 1] - cs_t[h : h + 1, :]), 0.0
-                )
-                z = _dot(
-                    cbs[h * n_groups // n_heads] * decay,
-                    x_tile,
-                    _NN,
-                    split="lhs",
-                    parts=2,
-                )
-                y_tile = z if y_tile is None else jnp.where(lane_head == k, z, y_tile)
-            acc_ref[j, :, t * 128 : (t + 1) * 128] = y_tile
+        qb = min(chunk, 128)
+        for q0 in range(0, chunk, qb):
+            rq = slice(q0, q0 + qb)
+            ke = q0 + qb
+            for t in range(hp // 128):
+                x_tile = xdt[:ke, t * 128 : (t + 1) * 128]
+                y_tile = None
+                for k in range(kh):
+                    h = t * kh + k
+                    decay = jnp.where(
+                        mask[rq, :ke],
+                        jnp.exp2(cs2[rq, h : h + 1] - cs2_t[h : h + 1, :ke]),
+                        0.0,
+                    )
+                    z = _dot(
+                        cbs[h * n_groups // n_heads][rq, :ke] * decay,
+                        x_tile,
+                        _NN,
+                        split="lhs",
+                        parts=2,
+                    )
+                    y_tile = (
+                        z if y_tile is None else jnp.where(lane_head == k, z, y_tile)
+                    )
+                acc_ref[j, rq, t * 128 : (t + 1) * 128] = y_tile
 
     def chunk_carry(j):
         """Chunk ``j``'s segments: state-to-output, states and the carry."""
         chunk_id = blk * chunks + j
         base = chunk_id * chunk
         xbc = chunk_rows(j)[0]
-        cs = cs_ref[j]
 
         def seg_step(i, _):
             start = seq_start_ref[i]
@@ -320,7 +341,6 @@ def _ragged_ssd_kernel(
                 first = start >= base
                 last_chunk = end <= base + chunk
                 rank = seq_dma_ref[i]
-                in_rows = (row_ids >= b) & (row_ids < e)
 
                 @pl.when(first & (rank >= 0))
                 def _():
@@ -334,55 +354,88 @@ def _ragged_ssd_kernel(
                 def _():
                     carry_ref[...] = jnp.zeros_like(carry_ref)
 
-                # The segment's decay to its last row, per row and head.
-                cs_last = jnp.sum(
-                    jnp.where(row_ids == e - 1, cs, 0.0), axis=0, keepdims=True
-                )  # [1, 3H]
-                w = jnp.where(in_rows, jnp.exp(cs_last - cs), 0.0)  # [C, 3H]
-                x_w = xdt_ref[j].astype(jnp.float32) * expand_heads(w)
-                dec = expand_heads(
-                    jnp.exp(jnp.broadcast_to(cs_last, (8, 3 * n_heads)))
-                )[:1]
-                y_off = []
-                s_new = []
-                for g in range(n_groups):
-                    lanes = slice(g * gp, (g + 1) * gp)
-                    s_in = carry_ref[g]  # [N, gp]
-                    # Off-diagonal output from the incoming state; y only.
-                    y_off.append(
-                        _dot_stacked(c_of(xbc, g), s_in, _NN, split="rhs", parts=2)
-                    )
-                    b_t = bt_ref[j, g]  # [N, C]
-                    s_new.append(
-                        # [b_t] * 3 needs lane-aligned chunks to stack.
-                        (_dot_stacked if chunk % 128 == 0 else _dot)(
-                            b_t, x_w[:, lanes], _NN, split="rhs"
-                        )
-                        + s_in * dec[:, lanes]
-                    )
-                y_off = y_off[0] if n_groups == 1 else jnp.concatenate(y_off, axis=1)
-                acc_ref[j] += jnp.where(in_rows, ecs_ref[j] * y_off, 0.0)
-
-                @pl.when(jnp.logical_not(last_chunk))
-                def _():
-                    for g in range(n_groups):
-                        carry_ref[g] = s_new[g]
-
                 out_row = seq_out_ref[i]
 
-                @pl.when(last_chunk & (out_row >= 0))
-                def _():
-                    n = count_ref[0]
-                    o = n % _OUT_RING
-
-                    @pl.when(n >= _OUT_RING)
+                def finish(s_new):
+                    @pl.when(jnp.logical_not(last_chunk))
                     def _():
-                        out_copy(o, 0).wait()
+                        for g in range(n_groups):
+                            carry_ref[g] = s_new[g]
 
+                    @pl.when(last_chunk & (out_row >= 0))
+                    def _():
+                        n = count_ref[0]
+                        o = n % _OUT_RING
+
+                        @pl.when(n >= _OUT_RING)
+                        def _():
+                            out_copy(o, 0).wait()
+
+                        for g in range(n_groups):
+                            out_buf[o, g * gp : (g + 1) * gp] = s_new[g].T
+                        out_copy(o, out_row).start()
+                        count_ref[0] = n + 1
+
+                def segment(r0, rows):
+                    """The segment's work on chunk rows [r0, r0 + rows), which
+                    hold all of its rows: output from the incoming state, the
+                    state at its last row."""
+                    row = r0 + jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0)
+                    in_seg = (row >= b) & (row < e)
+                    cs_w = cs_ref[j, pl.ds(r0, rows)]  # [rows, 3H]
+                    # The segment's decay to its last row, per row and head.
+                    cs_last = jnp.sum(
+                        jnp.where(row == e - 1, cs_w, 0.0), axis=0, keepdims=True
+                    )  # [1, 3H]
+                    w = jnp.where(in_seg, jnp.exp(cs_last - cs_w), 0.0)
+                    x_w = xdt_ref[j, pl.ds(r0, rows)].astype(
+                        jnp.float32
+                    ) * expand_heads(w)
+                    dec = expand_heads(
+                        jnp.exp(jnp.broadcast_to(cs_last, (8, 3 * n_heads)))
+                    )[:1]
+                    xbc_w = xbc_ref[pl.ds(j * chunk + r0, rows), :]
+                    y_off = []
+                    s_new = []
                     for g in range(n_groups):
-                        out_buf[o, g * gp : (g + 1) * gp] = s_new[g].T
-                    out_copy(o, out_row).start()
-                    count_ref[0] = n + 1
+                        lanes = slice(g * gp, (g + 1) * gp)
+                        s_in = carry_ref[g]  # [N, gp]
+                        # Off-diagonal output from the incoming state; y only.
+                        y_off.append(
+                            _dot_stacked(
+                                c_of(xbc_w, g), s_in, _NN, split="rhs", parts=2
+                            )
+                        )
+                        if rows == chunk:
+                            b_t = bt_ref[j, g]  # [N, C]
+                        else:
+                            b_t = jnp.where(in_seg, b_of(xbc_w, g), 0).T
+                        s_new.append(
+                            # [b_t] * 3 needs lane-aligned rows to stack.
+                            (_dot_stacked if rows % 128 == 0 else _dot)(
+                                b_t, x_w[:, lanes], _NN, split="rhs"
+                            )
+                            + s_in * dec[:, lanes]
+                        )
+                    y_off = (
+                        y_off[0] if n_groups == 1 else jnp.concatenate(y_off, axis=1)
+                    )
+                    acc_ref[j, pl.ds(r0, rows)] += jnp.where(
+                        in_seg, ecs_ref[j, pl.ds(r0, rows)] * y_off, 0.0
+                    )
+                    finish(s_new)
+
+                # A segment inside one aligned window of _SHORT rows (decode
+                # rows, short tails) runs on that window only.
+                short = (b // _SHORT) == ((e - 1) // _SHORT)
+
+                @pl.when(short)
+                def _():
+                    segment(pl.multiple_of((b // _SHORT) * _SHORT, _SHORT), _SHORT)
+
+                @pl.when(jnp.logical_not(short))
+                def _():
+                    segment(0, chunk)
 
             return 0
 
@@ -436,11 +489,17 @@ def ragged_ssd_supported(
 
 
 def ragged_ssd_vmem_bytes(
-    n_heads: int, head_dim: int, n_groups: int, d_state: int, chunk_size: int
+    n_heads: int,
+    head_dim: int,
+    n_groups: int,
+    d_state: int,
+    chunk_size: int,
+    block_rows: int = _BLOCK_ROWS,
 ) -> int:
-    """VMEM one ``ragged_ssd_pallas`` call holds: blocks, scratch, temporaries."""
+    """VMEM one ``ragged_ssd_pallas`` call with ``block_rows`` rows per grid
+    step holds: blocks, scratch, temporaries."""
     hp = n_heads * head_dim
-    rows = max(chunk_size, _BLOCK_ROWS)
+    rows = max(chunk_size, block_rows)
     state = hp * d_state * 4
     # Double-buffered blocks: xbc and y (bf16), dt (f32).
     blocks = 2 * rows * (2 * (hp + 2 * n_groups * d_state) + 4 * n_heads + 2 * hp)
@@ -469,6 +528,29 @@ def ragged_ssd_fits_vmem(vmem_bytes: int, vmem_capacity_bytes: int) -> bool:
     return vmem_bytes + _VMEM_HEADROOM_BYTES <= vmem_capacity_bytes
 
 
+def ragged_ssd_block_rows(
+    n_heads: int,
+    head_dim: int,
+    n_groups: int,
+    d_state: int,
+    chunk_size: int,
+    vmem_capacity_bytes: int,
+) -> int | None:
+    """Rows per grid step for ``ragged_ssd_pallas`` on a core with this VMEM:
+    the most whole chunks, up to ``_BLOCK_ROWS`` and at least
+    ``_MIN_BLOCK_ROWS``, that fit; None when none does. ``chunk_size`` must
+    pass ``ragged_ssd_supported``."""
+    rows = _BLOCK_ROWS
+    while rows >= max(chunk_size, _MIN_BLOCK_ROWS):
+        need = ragged_ssd_vmem_bytes(
+            n_heads, head_dim, n_groups, d_state, chunk_size, rows
+        )
+        if ragged_ssd_fits_vmem(need, vmem_capacity_bytes):
+            return rows
+        rows //= 2
+    return None
+
+
 def ragged_ssd_pallas(
     xbc: jax.Array,
     dt: jax.Array,
@@ -486,6 +568,7 @@ def ragged_ssd_pallas(
     d_state: int,
     num_out_states: int,
     chunk_size: int = 64,
+    block_rows: int = _BLOCK_ROWS,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Chunked Mamba-2 SSD over a ragged batch, ``D`` skip included.
@@ -511,6 +594,8 @@ def ragged_ssd_pallas(
       num_out_states: rows of the returned final states; final state ``k``
         belongs to the ``k``-th non-empty valid sequence.
       chunk_size: rows per SSD chunk (``ragged_ssd_supported``).
+      block_rows: rows per grid step at most, whole chunks
+        (``ragged_ssd_block_rows``); short batches take fewer.
 
     Returns:
       ``(y, final_states)``: ``y`` ``(T, H * P)`` in ``xbc.dtype`` and
@@ -533,10 +618,19 @@ def ragged_ssd_pallas(
         )
     if state_cache.shape[1:] != (n_heads, head_dim, d_state):
         raise ValueError(f"Unexpected state_cache shape {state_cache.shape}.")
+    if block_rows % chunk_size:
+        raise ValueError(
+            f"block_rows {block_rows} is not whole chunks of {chunk_size}."
+        )
 
-    block_rows = min(_BLOCK_ROWS, max(1, pl.cdiv(num_tokens, chunk_size)) * chunk_size)
+    block_rows = min(block_rows, max(1, pl.cdiv(num_tokens, chunk_size)) * chunk_size)
     chunks = block_rows // chunk_size
     padded = pl.cdiv(num_tokens, block_rows) * block_rows
+    if block_rows < padded and block_rows % _MIN_BLOCK_ROWS:
+        raise ValueError(
+            f"block_rows {block_rows} over {padded} rows is not a multiple of "
+            f"{_MIN_BLOCK_ROWS}."
+        )
     n_chunks = padded // chunk_size
     pad = padded - num_tokens
     starts = query_start_loc.astype(jnp.int32)
@@ -622,7 +716,7 @@ def ragged_ssd_pallas(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=ragged_ssd_vmem_bytes(
-                n_heads, head_dim, n_groups, d_state, chunk_size
+                n_heads, head_dim, n_groups, d_state, chunk_size, block_rows
             )
             + _VMEM_HEADROOM_BYTES,
         ),

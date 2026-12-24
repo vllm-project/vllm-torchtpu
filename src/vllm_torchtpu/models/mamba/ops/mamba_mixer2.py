@@ -27,10 +27,9 @@ from vllm_torchtpu.kernels.ssd_scan import (
     mamba2_decode_state_fits_resident,
     mamba2_decode_step,
     mamba2_decode_vmem_bytes,
-    ragged_ssd_fits_vmem,
+    ragged_ssd_block_rows,
     ragged_ssd_pallas,
     ragged_ssd_supported,
-    ragged_ssd_vmem_bytes,
 )
 from vllm_torchtpu.layers.core import causal_conv1d
 from vllm_torchtpu.models.mamba.ops.mamba_utils import (
@@ -129,7 +128,7 @@ def _tap_major(conv_state: jax.Array) -> jax.Array:
     return jnp.swapaxes(conv_state, 0, 1)
 
 
-def _use_ragged_ssd(
+def _ragged_ssd_block_rows(
     *,
     num_heads: int,
     head_dim: int,
@@ -138,19 +137,27 @@ def _use_ragged_ssd(
     dtype: jax.typing.DTypeLike,
     state_dtype: jax.typing.DTypeLike,
     interpret: bool,
-) -> bool:
-    """Whether the prefill scan runs ``ragged_ssd_pallas`` (static shapes)."""
+) -> int | None:
+    """Rows per grid step of ``ragged_ssd_pallas`` (static shapes), or None
+    when the prefill scan cannot run it."""
     chunk_size = RAGGED_SSD_CHUNK_SIZE
     if not ragged_ssd_supported(
         num_heads, head_dim, n_groups, d_state, chunk_size, dtype, state_dtype
     ):
-        return False
-    if interpret:  # CPU tests: no TPU VMEM to fit
-        return True
-    return ragged_ssd_fits_vmem(
-        ragged_ssd_vmem_bytes(num_heads, head_dim, n_groups, d_state, chunk_size),
-        pltpu.get_tpu_info().vmem_capacity_bytes,
+        return None
+    vmem_capacity = (
+        1 << 62  # CPU tests: no TPU VMEM to fit
+        if interpret
+        else pltpu.get_tpu_info().vmem_capacity_bytes
     )
+    return ragged_ssd_block_rows(
+        num_heads, head_dim, n_groups, d_state, chunk_size, vmem_capacity
+    )
+
+
+def _use_ragged_ssd(**kwargs) -> bool:
+    """Whether the prefill scan runs ``ragged_ssd_pallas`` (static shapes)."""
+    return _ragged_ssd_block_rows(**kwargs) is not None
 
 
 def run_jax_mamba_mixer_local(
@@ -304,6 +311,16 @@ def run_jax_mamba_mixer_local(
         )
         return new_h, y_final
 
+    ragged_ssd_shapes = dict(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        n_groups=n_groups,
+        d_state=d_state,
+        dtype=j_projected_states.dtype,
+        state_dtype=recurrent_state.dtype,
+        interpret=interpret,
+    )
+
     def _ragged_prefill_ssm(out_conv: jax.Array) -> tuple[jax.Array, jax.Array]:
         y_final, final_states = ragged_ssd_pallas(
             out_conv,
@@ -321,6 +338,7 @@ def run_jax_mamba_mixer_local(
             d_state=d_state,
             num_out_states=k_cap,
             chunk_size=RAGGED_SSD_CHUNK_SIZE,
+            block_rows=_ragged_ssd_block_rows(**ragged_ssd_shapes),
             interpret=interpret,
         )
         return final_states, y_final.astype(j_projected_states.dtype)
@@ -387,15 +405,7 @@ def run_jax_mamba_mixer_local(
 
     _prefill_ssm = (
         _ragged_prefill_ssm
-        if _use_ragged_ssd(
-            num_heads=num_heads,
-            head_dim=head_dim,
-            n_groups=n_groups,
-            d_state=d_state,
-            dtype=j_projected_states.dtype,
-            state_dtype=recurrent_state.dtype,
-            interpret=interpret,
-        )
+        if _use_ragged_ssd(**ragged_ssd_shapes)
         else _chunked_prefill_ssm
     )
 

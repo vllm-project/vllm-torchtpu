@@ -22,6 +22,7 @@ import pytest
 
 from vllm_torchtpu.kernels.ssd_scan import (
     RAGGED_SSD_CHUNK_SIZE,
+    ragged_ssd_block_rows,
     ragged_ssd_fits_vmem,
     ragged_ssd_pallas,
     ragged_ssd_supported,
@@ -95,28 +96,32 @@ def _case(
 
 
 @pytest.mark.parametrize(
-    "lens,num_tokens,chunk_size,groups",
+    "lens,num_tokens,chunk_size,groups,block_rows",
     [
         # decode rows, a chunked prefill crossing chunks, a prefill ending mid-chunk
-        ([1, 1, 1, 1, 1, 70, 100, 50], 256, 64, 1),
+        ([1, 1, 1, 1, 1, 70, 100, 50], 256, 64, 1, 1024),
         # one sequence over several chunks, padding rows after the last sequence
-        ([1, 200, 3], 240, 64, 1),
+        ([1, 200, 3], 240, 64, 1, 1024),
         # sequences aligned to chunk boundaries
-        ([64, 128, 64], 256, 64, 1),
+        ([64, 128, 64], 256, 64, 1, 1024),
         # a small token bucket
-        ([1, 1, 5], 16, 64, 1),
+        ([1, 1, 5], 16, 64, 1, 1024),
         # an empty sequence between non-empty ones
-        ([3, 0, 90, 30], 128, 64, 1),
-        ([1, 1, 150, 90], 256, 128, 1),
-        ([2, 70, 60], 132, 64, 2),
+        ([3, 0, 90, 30], 128, 64, 1, 1024),
+        ([1, 1, 150, 90], 256, 128, 1, 1024),
+        ([2, 70, 60], 132, 64, 2, 1024),
+        # two chunks per grid step: the carry and the state rings cross steps
+        ([1, 1, 150, 90], 256, 64, 1, 128),
         # the layers' chunk: decode rows, sequences over several chunks and
         # grid steps, a ragged tail
-        ([1, 1, 1, 700, 1500, 300], 2560, RAGGED_SSD_CHUNK_SIZE, 1),
+        ([1, 1, 1, 700, 1500, 300], 2560, RAGGED_SSD_CHUNK_SIZE, 1, 1024),
         # the layers' chunk on a small token bucket
-        ([1, 1, 5], 16, RAGGED_SSD_CHUNK_SIZE, 1),
+        ([1, 1, 5], 16, RAGGED_SSD_CHUNK_SIZE, 1, 1024),
     ],
 )
-def test_ragged_ssd_matches_sequential_reference(lens, num_tokens, chunk_size, groups):
+def test_ragged_ssd_matches_sequential_reference(
+    lens, num_tokens, chunk_size, groups, block_rows
+):
     head_dim = 64
     n_heads = 8 if groups == 1 else 4
     c = _case(
@@ -140,6 +145,7 @@ def test_ragged_ssd_matches_sequential_reference(lens, num_tokens, chunk_size, g
         d_state=N,
         num_out_states=max_seqs,
         chunk_size=chunk_size,
+        block_rows=block_rows,
         interpret=True,
     )
     hp = H * P
@@ -187,7 +193,20 @@ def test_ragged_ssd_supported():
 def test_ragged_ssd_vmem_bytes_grows_with_heads():
     small = ragged_ssd_vmem_bytes(8, 64, 1, 128, 64)
     assert ragged_ssd_fits_vmem(small, 64 << 20)
+    # Per-row metadata does not grow with the heads.
     assert ragged_ssd_vmem_bytes(64, 64, 8, 128, 64) > 7 * small
     assert not ragged_ssd_fits_vmem(
         ragged_ssd_vmem_bytes(128, 64, 8, 128, 64), 64 << 20
     )
+
+
+def test_ragged_ssd_block_rows_shrinks_to_fit():
+    chunk = RAGGED_SSD_CHUNK_SIZE
+    assert ragged_ssd_block_rows(8, 64, 1, 128, chunk, 64 << 20) == 1024
+    # More heads per device take fewer rows per step before giving up the kernel.
+    rows = ragged_ssd_block_rows(32, 64, 4, 128, chunk, 64 << 20)
+    assert rows is not None and chunk <= rows < 1024
+    assert ragged_ssd_fits_vmem(
+        ragged_ssd_vmem_bytes(32, 64, 4, 128, chunk, rows), 64 << 20
+    )
+    assert ragged_ssd_block_rows(128, 64, 8, 128, chunk, 64 << 20) is None
