@@ -66,6 +66,8 @@ TILE = 512  # columns a bisection loop step reads
 RING = 32  # index pages in flight
 ZERO_WORDS = 2048  # a zero tile's words: the copies that write the arena words a step's stage leaves out
 PACK_ROWS = 256  # bit rows (a step's rows times its groups) a pack loop step multiplies at once
+BISECT_UNROLL = 1  # kept-key bisection passes a loop step takes (a power of two)
+FLAG_GROUPS = 8  # column groups a ranked pack's tie flag loop step reduces
 INT32_MIN = -(2**31)
 
 
@@ -580,6 +582,40 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
             for kept_bin in range(bins):
                 merge_unit(score_chunk, g, tail + (u * bins + kept_bin) * unit_chunks, kept_bin)
 
+    # Bounds on the bisection's k-th largest kept key: every lane keeps at least ``rank`` keys at or above its
+    # ``rank``-th largest kept key and fewer than ``rank`` above it, so ``128 rank >= topk > 128 (rank - 1)`` puts
+    # the threshold between the lanes' smallest and largest ``rank``-th (``low``, ``high``).
+    rank = -(-topk // LANES)
+
+    def ranked_values(g):
+        """Rows ``g``'s ``rank``-th largest kept value per lane: the largest
+        of ``min(a-th of list 0, (rank - a)-th of list 1)`` (both lists
+        descending)."""
+        def at(kept_bin, t):
+            return kept_ref[group_rows(g), pl.ds((kept_bin * KEPT + t) * LANES, LANES)]
+
+        terms = []
+        for a in range(max(0, rank - KEPT), min(rank, KEPT) + 1):
+            parts = ([at(0, a - 1)] if a else []) + ([at(1, rank - a - 1)] if rank - a else [])
+            terms.append(functools.reduce(jnp.minimum, parts))
+        return functools.reduce(jnp.maximum, terms)
+
+    # Lane-wide (a row's bound in every lane), as each pass compares them.
+    if rank > bins * KEPT:  # fewer kept keys than topk: the bisection keeps no bit
+        low = high = jnp.full((block, LANES), INT32_MIN, jnp.int32)
+    else:
+        values = [ranked_values(g) for g in range(groups_per_block)]
+        low, high = (_float_keys(jnp.concatenate([jnp.broadcast_to(reduce(v, axis=1, keepdims=True), (ROWS, LANES))
+                                                  for v in values])) for reduce in (jnp.min, jnp.max))
+    width = high - low  # unsigned
+    # The 2-bit digits of the block's widest range (one more where its FP32 rounds up to a power of two) to SMEM,
+    # under the key conversion.
+    widest = jnp.max(jax.lax.shift_right_logical(width, 1).astype(jnp.float32), axis=0, keepdims=True)
+    width_bits = jnp.clip(jax.lax.shift_right_logical(pltpu.bitcast(widest, jnp.int32), 23) - 125, 1, 32)
+    flag_vmem[pl.ds(0, ROWS), :] = jnp.broadcast_to(jax.lax.shift_right_logical(width_bits + 1, 1), (ROWS, LANES))
+    digits_copy = pltpu.make_async_copy(flag_vmem.at[pl.ds(0, ROWS)], flag_smem.at[pl.ds(0, ROWS)], flag_sem.at[0])
+    digits_copy.start()
+
     # The kept values' int32 order keys in VMEM, which each bisection step reads.
     for i in range(bins * KEPT):
         for g in range(groups_per_block):
@@ -604,16 +640,31 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
         acc = _tree([fields(value) for value in kept()])
         return [jnp.sum(jax.lax.shift_right_logical(acc, 8 * n) & 0xFF, axis=1, keepdims=True) for n in range(sets)]
 
+    reach, limit = width ^ INT32_MIN, width + 1  # the largest offset (signed order), the clamped one
+
     def bisect_kept(i, bound):
-        """Bits ``2 i, 2 i + 1`` of the bisection (from the top): three
-        candidates counted in one pass."""
+        """Bits ``2 i, 2 i + 1`` (from the top) of the threshold's offset
+        above ``low``: three candidates counted in one pass. A candidate past
+        ``width`` counts at ``high + 1``, which fewer than ``topk`` keys reach
+        (and keeps the counted sets nested)."""
         candidates = [bound | (jnp.int32(d) << (30 - 2 * i)) for d in (1, 2, 3)]
-        counts = count_kept(lambda value: [value >= (c ^ INT32_MIN) for c in candidates], 3)
+        bars = [low + jnp.where((c ^ INT32_MIN) <= reach, c, limit) for c in candidates]
+        counts = count_kept(lambda value: [value >= bar for bar in bars], 3)
         for candidate, n in zip(candidates, counts):
             bound = jnp.where(n >= topk, candidate, bound)
         return bound
 
-    tau = jax.lax.fori_loop(0, 16, bisect_kept, jnp.zeros((block, 1), jnp.int32)) ^ INT32_MIN
+    def bisect_steps(s, bound):
+        for i in range(BISECT_UNROLL):
+            bound = bisect_kept(s * BISECT_UNROLL + i, bound)
+        return bound
+
+    # The passes above the widest range's top digit keep no bit: skipped, in whole loop steps. tau: lane-wide.
+    digits_copy.wait()
+    digits = flag_smem[0, 0]
+    steps = 16 // BISECT_UNROLL
+    tau = low + jax.lax.fori_loop(steps - (digits + BISECT_UNROLL - 1) // BISECT_UNROLL, steps, bisect_steps,
+                                  jnp.zeros((block, 1), jnp.int32))
     at_least, above = count_kept(lambda value: [(value >= tau) & (value > INT32_MIN), value > tau], 2)
     quota = topk - above
     ties = at_least - above
@@ -719,40 +770,89 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
 
     step_groups = max(1, PACK_ROWS // block)
 
-    @pl.when(jnp.logical_not(ranked))
-    def _():
-        def pack_step(first):
-            pack_words([(first + j, plain_bits(first + j)) for j in range(step_groups)])
+    # Where a row's ties at tau overflow its quota, its ties past the first ``quota`` (in column order) fall to
+    # -inf, so the plain pack below packs the ranked selection; a row whose ties fit keeps every tie, as the plain
+    # pack packs them. Only the 8-row groups holding such a row rank, over the column groups holding its ties.
+    slot = (jax.lax.broadcasted_iota(jnp.int32, (ROWS, LANES), 0) * LANES
+            + jax.lax.broadcasted_iota(jnp.int32, (ROWS, LANES), 1))  # a column group's flag
+    if scores.shape[1] // GROUP > ROWS * LANES:
+        raise ValueError("the ranked pack flags at most ROWS * LANES column groups")
+    tie_lane = group_lane[:ROWS]
 
-        @pl.loop(0, pack_groups // step_groups)
-        def _(i):
-            pack_step(i * step_groups)
+    def rank_rows(j):
+        """Rows ``j``'s (an 8-row group's) unchosen ties to -inf."""
+        rows, at = group_rows(j), slice(j * ROWS, (j + 1) * ROWS)
+        overflow, tau_rows, quota_rows = ties[at] > quota[at], tau_value[at], quota[at]
 
-        # The groups past the last whole step: one more step ending at the last group (its first groups' words
-        # written again, the same), or one group at a time where there are fewer groups than a step.
-        @pl.when((pack_groups > step_groups) & (pack_groups % step_groups > 0))
-        def _():
-            pack_step(pack_groups - step_groups)
+        def tied(g):
+            tile = scores[rows, pl.ds(pl.multiple_of(g * GROUP, GROUP), GROUP)]
+            return tile, (tile == tau_rows) & (tile > -jnp.inf) & overflow
 
-        @pl.loop(jnp.where(pack_groups < step_groups, 0, pack_groups), pack_groups)
+        def flag(i, flags):  # FLAG_GROUPS groups' reductions, independent (past the end, the last group again)
+            for t in range(FLAG_GROUPS):
+                g = jnp.minimum(i * FLAG_GROUPS + t, pack_groups - 1)
+                tile = scores[rows, pl.ds(pl.multiple_of(g * GROUP, GROUP), GROUP)]
+                # 0 exactly where an overflowing row ties (tau is finite there), else above 0 or +inf (scores
+                # are never NaN).
+                nearest = jnp.min(jnp.abs(tile - jnp.where(overflow, tau_rows, jnp.inf)), keepdims=True)
+                flags = jnp.where(slot == g, (nearest == 0).astype(jnp.int32), flags)
+            return flags
+
+        # Which column groups hold an overflowing row's ties, as scalars: through SMEM.
+        flag_vmem[pl.ds(0, ROWS), :] = jax.lax.fori_loop(0, (pack_groups + FLAG_GROUPS - 1) // FLAG_GROUPS, flag,
+                                                         jnp.zeros((ROWS, LANES), jnp.int32))
+        flag_copy = pltpu.make_async_copy(flag_vmem.at[pl.ds(0, ROWS)], flag_smem.at[pl.ds(0, ROWS)], flag_sem.at[0])
+        flag_copy.start()
+        flag_copy.wait()
+        flag_vmem[pl.ds(0, ROWS), :] = jnp.zeros((ROWS, LANES), jnp.int32)  # each row's ties so far
+
+        @pl.loop(0, pack_groups)
         def _(g):
-            pack_words([(g, plain_bits(g))])
+            @pl.when(flag_smem[g // LANES, g % LANES] > 0)
+            def _():
+                tile, tie = tied(g)
+                tie = tie.astype(jnp.int32)
+                prefix = tie
+                shift = 1
+                while shift < GROUP:
+                    prefix = prefix + jnp.where(tie_lane >= shift, pltpu.roll(prefix, shift, 1), 0)
+                    shift *= 2
+                taken = flag_vmem[pl.ds(0, ROWS), :][:, :1]
+                scores[rows, pl.ds(pl.multiple_of(g * GROUP, GROUP), GROUP)] = jnp.where(
+                    (tie > 0) & (taken + prefix - tie >= quota_rows), -jnp.inf, tile)
+                flag_vmem[pl.ds(0, ROWS), :] = jnp.broadcast_to(taken + prefix[:, GROUP - 1:GROUP], (ROWS, LANES))
 
     @pl.when(ranked)
     def _():
-        def ranked_pack(g, taken):
-            tile = scores[:, pl.ds(pl.multiple_of(g * GROUP, GROUP), GROUP)]
-            tie = ((tile == tau_value) & (tile > -jnp.inf)).astype(jnp.int32)
-            prefix = tie
-            shift = 1
-            while shift < GROUP:
-                prefix = prefix + jnp.where(group_lane >= shift, pltpu.roll(prefix, shift, 1), 0)
-                shift *= 2
-            chosen = jnp.where(taken + prefix - tie < quota, tie, 0)
-            pack_words([(g, (tile > tau_value) | (chosen > 0))])
-            return taken + prefix[:, GROUP - 1:GROUP]
+        if block == ROWS:
+            rank_rows(0)
+            return
+        # Each row's overflow, as scalars (read before rank_rows reuses the flags): through SMEM.
+        flag_vmem[...] = jnp.broadcast_to(-(ties > quota).astype(jnp.int32), (block, LANES))
+        flag_copy = pltpu.make_async_copy(flag_vmem, flag_smem, flag_sem.at[0])
+        flag_copy.start()
+        flag_copy.wait()
+        ranking = [functools.reduce(jnp.minimum, [flag_smem[j * ROWS + r, 0] for r in range(ROWS)]) < 0
+                   for j in range(groups_per_block)]
+        for j in range(groups_per_block):
+            pl.when(ranking[j])(functools.partial(rank_rows, j))
 
-        jax.lax.fori_loop(0, pack_groups, ranked_pack, jnp.zeros((block, 1), jnp.int32))
+    def pack_step(first):
+        pack_words([(first + j, plain_bits(first + j)) for j in range(step_groups)])
+
+    @pl.loop(0, pack_groups // step_groups)
+    def _(i):
+        pack_step(i * step_groups)
+
+    # The groups past the last whole step: one more step ending at the last group (its first groups' words
+    # written again, the same), or one group at a time where there are fewer groups than a step.
+    @pl.when((pack_groups > step_groups) & (pack_groups % step_groups > 0))
+    def _():
+        pack_step(pack_groups - step_groups)
+
+    @pl.loop(jnp.where(pack_groups < step_groups, 0, pack_groups), pack_groups)
+    def _(g):
+        pack_words([(g, plain_bits(g))])
 
     phase.__exit__(None, None, None)
     phase = _phase("select_out", scopes)
@@ -996,7 +1096,8 @@ def _select_call(queries, weights, window_keys, index_pages, order, segments, le
             ),
         ),
         # Steps run in order: a step fills the next one's page ring and waits the previous one's word copy-out.
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",), vmem_limit_bytes=64 * 1024**2),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",), vmem_limit_bytes=64 * 1024**2,
+                                             disable_bounds_checks=True),
         name="kimi_dsa_prefill_select",
     )
     operands = (
@@ -1192,7 +1293,7 @@ def gather_words(words, segments, *, count: int, capacity: int, tokens: int, ran
                 pltpu.SemaphoreType.DMA((2, TRANSPOSE_RING)),
             ),
         ),
-        compiler_params=pltpu.CompilerParams(collective_id=GATHER_COLLECTIVE),
+        compiler_params=pltpu.CompilerParams(collective_id=GATHER_COLLECTIVE, disable_bounds_checks=True),
         name="kimi_dsa_prefill_gather_words",
     )(segments.astype(jnp.int32), jax.lax.bitcast_convert_type(words, jnp.int32))
     return jax.lax.bitcast_convert_type(transposed, jnp.uint32)

@@ -762,6 +762,88 @@ def test_select_words_per_lane_threshold(interpret, topk):
     ].any()  # above the cached total: zero
 
 
+@pytest.mark.parametrize("rows", [32, 8])
+def test_select_words_ranks_overflowing_ties_as_the_reference(interpret, rows):
+    """Integer keys and queries with one live head make every score an exact
+    integer in any summation order, with many ties at each row's threshold
+    (most on the narrow-query rows): ``select_words`` then packs exactly
+    ``dsa_prefill.select_mask``'s selection, ties past a row's quota left out
+    by column, at 32 rows a step (four 8-row groups) and at 8."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import (
+        dsa_cache,
+        dsa_prefill,
+    )
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import (
+        dsa_prefill_select as sel,
+    )
+
+    tokens, capacity, page, count, cached, topk = 512, 16384, 512, 1, 12288, 256
+    rng = np.random.default_rng(11)
+    raw = rng.integers(-8, 9, (capacity, 128)).astype(np.float32)
+    arena_bytes, arena_exponents = dsa_cache.quantize_index_keys(
+        jnp.asarray(raw.astype(BF16))
+    )
+    pages = dsa_prefill.index_pages(arena_bytes, arena_exponents, page)
+    order = jnp.asarray(
+        [capacity // page, *rng.permutation(capacity // page)], jnp.int32
+    )
+    window_keys = dsa_cache.dequantize_index_keys(
+        *dsa_cache.quantize_index_keys(
+            jnp.asarray(rng.integers(-8, 9, (tokens, 128)).astype(BF16))
+        )
+    )
+    span = np.where(np.arange(rows) % 2 == 0, 1, 8)[:, None, None]
+    q = jnp.asarray(
+        rng.integers(-8, 9, (rows, 32, 128)).clip(-span, span).astype(np.float32)
+    )
+    w = jnp.asarray(np.eye(32, dtype=np.float32)[rng.integers(0, 32, rows)])
+    segments = jnp.asarray([0, tokens, 0, 0, cached], jnp.int32)
+    length = jnp.asarray([tokens], jnp.int32)
+    positions = jnp.arange(480, 480 + rows, dtype=jnp.int32)
+    words = sel.select_words(
+        q,
+        w,
+        window_keys,
+        pages,
+        order,
+        segments,
+        length,
+        positions,
+        count=count,
+        capacity=capacity,
+        topk=topk,
+    )
+    held = np.asarray(order)[1:]
+    arena = dsa_cache.dequantize_index_keys(
+        jnp.asarray(np.asarray(pages)[held, :page].reshape(capacity, 128)),
+        jnp.asarray(
+            np.asarray(pages)[held, page : page + page // 128].reshape(capacity)
+        ),
+    )
+    # The integer keys survive FP8, in the arena's page order.
+    np.testing.assert_array_equal(
+        np.asarray(arena), raw.reshape(-1, page, 128)[held].reshape(capacity, 128)
+    )
+    keys = jnp.concatenate((arena, window_keys))
+    valid = dsa_prefill.candidate_valid(
+        segments, length, count=count, tokens=tokens, capacity=capacity, rows=positions
+    )
+    scores = np.asarray(dsa_prefill.candidate_scores(q, w, keys))
+    kth = -np.sort(-np.where(np.asarray(valid), scores, -np.inf), axis=1)[
+        :, topk - 1 : topk
+    ]
+    overflowing = (np.where(np.asarray(valid), scores, -np.inf) >= kth).sum(1) > topk
+    assert overflowing.any() and not overflowing.all()
+    want = np.asarray(
+        dsa_prefill.pack_bits(dsa_prefill.select_mask(jnp.asarray(scores), valid, topk))
+    )
+    words = np.asarray(words)
+    np.testing.assert_array_equal(words[:, : cached // 32], want[:, : cached // 32])
+    np.testing.assert_array_equal(
+        words[:, capacity // 32 : (capacity + tokens) // 32], want[:, capacity // 32 :]
+    )
+
+
 def test_select_words_capacity_buckets_select_as_sixteen_rows(interpret, monkeypatch):
     """With a small VMEM budget, select_words splits a 131072-column capacity
     into row-step buckets (32, 16 and 8 rows a step, each holding less
