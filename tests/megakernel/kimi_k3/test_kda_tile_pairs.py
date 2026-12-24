@@ -13,10 +13,11 @@
 # limitations under the License.
 """The KDA tile body's ``pair_bufs`` mode against the per-tile one (CPU, Pallas
 TPU interpret mode), called as the stage KDA layer calls it: four head groups
-in one block of tiles, the first computing every group's update rates, each
-passing its weights to the next, the tiles shared over grid steps at odd
-boundaries, a partial last tile and a checkpoint, and a second sequence
-starting at a pair's odd tile after a partial one."""
+in each unit's block of tiles (their order reversed every other unit), the
+first computing every group's update rates, each passing its weights to the
+next and the last continuing into the next unit, the tiles shared over grid
+steps at odd boundaries, a partial last tile and a checkpoint, and a second
+sequence starting at a pair's odd tile after a partial one."""
 
 import functools
 
@@ -28,6 +29,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.kimi_k3.kernels import prefill_megakernel as k
+from vllm_torchtpu.megakernel.kimi_k3.kernels import prefill_stage
 
 pytestmark = pytest.mark.cpu_test
 
@@ -56,16 +58,18 @@ def _kernel(
     *scratch,
     tiles,
     steps,
+    units,
     paired,
 ):
     step = pl.program_id(0)
+    unit, step = step // steps, step % steps
     pair_count = 3 + len(k.kda_pair_prepared_scratch_shapes(128))
     pair_bufs = scratch[-pair_count:] if paired else None
     scratch = scratch[:-pair_count] if paired else scratch
     *scratch, rate_w_vmem, rates_vmem = scratch
     weight_vmem, partial_bufs, partial_sems, rec_vmem, hist_vmem, *kda_scratch = scratch
 
-    @pl.when(step == 0)
+    @pl.when((unit == 0) & (step == 0))
     def load_rate_weight():
         copy = pltpu.make_async_copy(ratew_ref, rate_w_vmem, kda_scratch[-1].at[0])
         copy.start()
@@ -75,12 +79,17 @@ def _kernel(
     hi = (step + 1) * GROUPS * tiles // steps
 
     @pl.loop(0, GROUPS)
-    def head_group(g):
-        begin = jnp.clip(lo - g * tiles, 0, tiles)
-        end = jnp.clip(hi - g * tiles, 0, tiles)
+    def head_group(order):
+        def group(order):
+            return jnp.where(unit % 2 == 0, order, GROUPS - 1 - order)
+
+        g = group(order)
+        begin = jnp.clip(lo - order * tiles, 0, tiles)
+        end = jnp.clip(hi - order * tiles, 0, tiles)
         starts = (begin == 0) & (end > 0)
+        base = unit * tiles
         heads = pl.ds(g * WIDTH, WIDTH)
-        following = jnp.minimum(g + 1, GROUPS - 1)
+        following = group(jnp.minimum(order + 1, GROUPS - 1))
         next_refs = tuple(
             family.at[following]
             for family in (fb_ref, proj_ref, conv_ref, alog_ref, dt_ref, norm_ref)
@@ -108,14 +117,14 @@ def _kernel(
             checkpoint=(rec_at.at[:, g], hist_at.at[:, g]),
             segments=(seg_ref, COUNT),
             tiles=(
-                begin,
-                end,
-                starts,
-                (end == tiles) & (begin < end),
-                (step == 0) & (g == 0),
-                starts,
+                base + begin,
+                base + end,
+                starts & (unit == 0),
+                (end == tiles) & (begin < end) & (unit == units - 1),
+                (unit == 0) & (step == 0) & (order == 0),
+                starts & ((unit == 0) | (order > 0)),
             ),
-            block_tiles=(0, tiles),
+            block_tiles=(base, tiles),
             projection=(
                 outw_ref.at[heads],
                 weight_vmem,
@@ -123,18 +132,31 @@ def _kernel(
                 partial_bufs,
                 partial_sems,
             ),
-            rates=(rate_w_vmem, rates_vmem, g == 0, g, GROUPS),
+            rates=(rate_w_vmem, rates_vmem, order == 0, g, GROUPS),
             next_group=(
                 next_refs + (outw_ref.at[pl.ds(following * WIDTH, WIDTH)],),
-                g < GROUPS - 1,
-                starts & (g > 0),
+                order < GROUPS - 1,
+                order > 0,
+                partial_ref.at[group(jnp.maximum(order - 1, 0))],
+                (order == GROUPS - 1) & (unit < units - 1),
+                (order == 0) & (unit > 0),
             ),
             pair_bufs=pair_bufs,
+            pair_schedule=k.KdaPairSchedule(
+                prefill_stage.KDA_EARLY_COLUMNS,
+                prefill_stage.KDA_INPUT_BEHIND,
+                prefill_stage.KDA_OUTPUT_BEHIND,
+                prefill_stage.KDA_OUTPUT_LEAD,
+                prefill_stage.KDA_EARLY_POPS_FIRST,
+                prefill_stage.KDA_EARLY_POPS_AFTER,
+            )
+            if paired
+            else None,
         )
 
 
-def _run(inputs, rows, steps, paired):
-    tiles = rows // 128
+def _run(inputs, rows, steps, paired, units=1):
+    tiles = rows // 128 // units
     weights = (
         ((128, 384), jnp.bfloat16),
         ((HIDDEN, 1536), jnp.bfloat16),
@@ -157,7 +179,7 @@ def _run(inputs, rows, steps, paired):
         *kda_scratch[:8],
         *kda_scratch[10:],
         pltpu.VMEM((HIDDEN, 128), jnp.bfloat16),
-        pltpu.VMEM((rows, 128), jnp.bfloat16),
+        pltpu.VMEM((tiles * 128, 128), jnp.bfloat16),
     )
     if paired:
         scratch += (
@@ -178,11 +200,13 @@ def _run(inputs, rows, steps, paired):
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     with pltpu.force_tpu_interpret_mode():
         call = pl.pallas_call(
-            functools.partial(_kernel, tiles=tiles, steps=steps, paired=paired),
+            functools.partial(
+                _kernel, tiles=tiles, steps=steps, units=units, paired=paired
+            ),
             out_shape=out_shape,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
-                grid=(steps,),
+                grid=(units * steps,),
                 in_specs=(hbm,) * (len(inputs) - 1),
                 out_specs=(hbm,) * len(out_shape),
                 scratch_shapes=scratch,
@@ -192,9 +216,10 @@ def _run(inputs, rows, steps, paired):
 
 
 @pytest.mark.parametrize(
-    ("rows", "steps", "split"), [(512, 5, 0), (1024, 7, 0), (512, 5, 384)]
+    ("rows", "steps", "split", "units"),
+    [(512, 5, 0, 1), (1024, 7, 0, 1), (512, 5, 384, 1), (1024, 5, 512, 2)],
 )
-def test_tile_pairs_match_single_tiles(rows, steps, split):
+def test_tile_pairs_match_single_tiles(rows, steps, split, units):
     rng = np.random.default_rng(0)
 
     def normal(shape, scale=1.0, dtype=jnp.bfloat16):
@@ -222,8 +247,8 @@ def test_tile_pairs_match_single_tiles(rows, steps, split):
         normal((GROUPS * WIDTH, HIDDEN), 0.02),
         normal((HIDDEN, 128), 0.02),
     )
-    single = _run(inputs, rows, steps, paired=False)
-    pairs = _run(inputs, rows, steps, paired=True)
+    single = _run(inputs, rows, steps, paired=False, units=units)
+    pairs = _run(inputs, rows, steps, paired=True, units=units)
     for name, a, b in zip(
         ("attended", "rec", "hist", "rec_at", "hist_at", "partial"), single, pairs
     ):
