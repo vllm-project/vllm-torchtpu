@@ -23,7 +23,11 @@ from jax.sharding import PartitionSpec as P
 from torch.tpu import pallas
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
-from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
+from vllm_torchtpu.kernels.quantized_matmul.util import (
+    quantize_tensor,
+    xla_prequantized_matmul,
+    xla_quantized_matmul,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -51,6 +55,10 @@ KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
 # (`dummy_loader`, `reload/layerwise`), where a second flip would transpose
 # back and silently corrupt the values.
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
+
+# Marker set on GDN `in_proj_qkvz` after load-time splitting into independent
+# `(qkv, z)` weights, so downstream weight-sync manifests fail closed.
+SPLIT_QKVZ_APPLIED_ATTR = "_tpu_split_qkvz_applied"
 
 
 def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jax.typing.DTypeLike:
@@ -183,6 +191,114 @@ def quantized_matmul(
     x_2d = x.reshape(-1, x.shape[-1])
     out_2d = _get_quantized_matmul_op()(x_2d, w_q, w_s, w8a16_max_rows)
     return out_2d.reshape(orig_out_shape)
+
+
+def _split_quantized_matmul_2_jax(
+    x: jax.Array,
+    w_q0: jax.Array,
+    w_s0: jax.Array,
+    w_q1: jax.Array,
+    w_s1: jax.Array,
+    w8a16_max_rows: int = 0,
+) -> tuple[jax.Array, jax.Array]:
+    """Single activation quantization + two per-channel matmuls -> (out0, out1).
+
+    Produces two independent contiguous outputs without downstream slice copies
+    while quantizing `x` only once.
+    """
+    if x.shape[1] != w_q0.shape[0] or x.shape[1] != w_q1.shape[0]:
+        raise ValueError(
+            f"Input hidden dim {x.shape[1]} must match weight hidden dims "
+            f"{w_q0.shape[0]} and {w_q1.shape[0]}."
+        )
+    if w_q0.dtype != w_q1.dtype:
+        raise ValueError(
+            f"Split weight dtypes must match, got {w_q0.dtype} and {w_q1.dtype}."
+        )
+    if w_s0.shape != (w_q0.shape[1],) or w_s1.shape != (w_q1.shape[1],):
+        raise ValueError(
+            f"Split weight scales must be 1-D matching output dims "
+            f"({w_q0.shape[1]},) and ({w_q1.shape[1]},); got {w_s0.shape} "
+            f"and {w_s1.shape}."
+        )
+    rows = x.shape[0]
+    use_w8a16 = 0 < rows <= w8a16_max_rows and jnp.issubdtype(w_q0.dtype, jnp.floating)
+    if use_w8a16:
+        return (
+            xla_quantized_matmul(x, w_q0, w_s0, quantize_activation=False),
+            xla_quantized_matmul(x, w_q1, w_s1, quantize_activation=False),
+        )
+    x_q, x_scale = quantize_tensor(x, w_q0.dtype)
+    return (
+        xla_prequantized_matmul(x_q, x_scale, w_q0, w_s0, out_dtype=x.dtype),
+        xla_prequantized_matmul(x_q, x_scale, w_q1, w_s1, out_dtype=x.dtype),
+    )
+
+
+_split_quantized_matmul_2_op: Callable | None = None
+_split_quantized_matmul_2_op_lock = Lock()
+
+
+def _get_split_quantized_matmul_2_op() -> Callable:
+    global _split_quantized_matmul_2_op
+    if _split_quantized_matmul_2_op is not None:
+        return _split_quantized_matmul_2_op
+
+    with _split_quantized_matmul_2_op_lock:
+        if _split_quantized_matmul_2_op is not None:
+            return _split_quantized_matmul_2_op
+
+        op = pallas.jax_op(
+            "pallas::split_quantized_matmul_2",
+            _split_quantized_matmul_2_jax,
+        )
+
+        def _fake_split_2(
+            x: torch.Tensor,
+            w_q0: torch.Tensor,
+            w_s0: torch.Tensor,
+            w_q1: torch.Tensor,
+            w_s1: torch.Tensor,
+            w8a16_max_rows: int = 0,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            del w_s0, w_s1, w8a16_max_rows
+            return (
+                torch.empty(x.shape[0], w_q0.shape[-1], dtype=x.dtype, device=x.device),
+                torch.empty(x.shape[0], w_q1.shape[-1], dtype=x.dtype, device=x.device),
+            )
+
+        op.register_fake(_fake_split_2)
+        _split_quantized_matmul_2_op = op
+        return op
+
+
+def split_quantized_matmul_2(
+    x: torch.Tensor,
+    w_q0: torch.Tensor,
+    w_s0: torch.Tensor,
+    w_q1: torch.Tensor,
+    w_s1: torch.Tensor,
+    w8a16_max_rows: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Torch entry point for single-quantization dual per-channel FP8 matmul.
+
+    `w_q0` (`[n_in, n_out0]`) and `w_q1` (`[n_in, n_out1]`) are in canonical
+    `(k, n)` layout with 1-D per-channel scales `w_s0` and `w_s1`.
+    """
+    if x.shape[-1] != w_q0.shape[0] or x.shape[-1] != w_q1.shape[0]:
+        raise ValueError(
+            f"Input hidden dim {x.shape[-1]} must match weight hidden dims "
+            f"{w_q0.shape[0]} and {w_q1.shape[0]}."
+        )
+    leading_shape = x.shape[:-1]
+    x_2d = x.reshape(-1, x.shape[-1])
+    out0_2d, out1_2d = _get_split_quantized_matmul_2_op()(
+        x_2d, w_q0, w_s0, w_q1, w_s1, w8a16_max_rows
+    )
+    return (
+        out0_2d.reshape(*leading_shape, w_q0.shape[-1]),
+        out1_2d.reshape(*leading_shape, w_q1.shape[-1]),
+    )
 
 
 def _quantized_matmul_fp4_jax(

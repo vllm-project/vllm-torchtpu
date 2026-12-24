@@ -30,6 +30,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.utils import replace_parameter
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from vllm_torchtpu import envs
@@ -57,7 +58,16 @@ from vllm_torchtpu.layers.adapter.gdn_linear import (
     GdnColumnParallelLinear,
     GdnInterleavedColumnParallelLinear,
 )
-from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    SPLIT_QKVZ_APPLIED_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+    split_quantized_matmul_2,
+)
+from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+    ATTN_OUT_FENCE_OP_ATTR,
+    VllmFp8LinearMethodTPU,
+)
 from vllm_torchtpu.layers.core.gdn_attention import (
     run_jax_gdn_attention,
     run_jax_gdn_attention_pcp_tp_prefill,
@@ -69,7 +79,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
-from vllm_torchtpu.utils import fresh_buffer
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 _GDN_PCP_AXIS_NAME = "pcp"
 _GDN_TP_AXIS_NAME = "tp"
@@ -389,6 +399,42 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             if pcp_enabled
             else None
         )
+        self._split_qkvz_proj_enabled = self._should_enable_split_qkvz(
+            vllm_config, pcp_enabled=pcp_enabled
+        )
+        self._split_qkvz_ready = False
+        self._qkv_w: torch.nn.Parameter | None = None
+        self._z_w: torch.nn.Parameter | None = None
+        self._qkv_s: torch.nn.Parameter | None = None
+        self._z_s: torch.nn.Parameter | None = None
+
+    def _should_enable_split_qkvz(
+        self, vllm_config: VllmConfig | None, *, pcp_enabled: bool
+    ) -> bool:
+        """Whether load-time `in_proj_qkvz` splitting is eligible."""
+        if not envs.TPU_GDN_SPLIT_QKVZ_PROJ:
+            return False
+        if not hasattr(self, "in_proj_qkvz") or hasattr(self, "in_proj_qkv"):
+            return False
+        if pcp_enabled:
+            logger.warning_once(
+                "TPU_GDN_SPLIT_QKVZ_PROJ is ignored with prefill context "
+                "parallelism: its pooled op reads merged in_proj_qkvz."
+            )
+            return False
+        if vllm_config is not None:
+            if vllm_config.lora_config is not None:
+                logger.warning_once(
+                    "TPU_GDN_SPLIT_QKVZ_PROJ is ignored when LoRA is enabled."
+                )
+                return False
+            if vllm_config.weight_transfer_config is not None:
+                logger.warning_once(
+                    "TPU_GDN_SPLIT_QKVZ_PROJ is ignored when RL weight "
+                    "transfer is enabled."
+                )
+                return False
+        return True
 
     def _keep_qkvz_layout(self, pcp_enabled: bool) -> None:
         """Keep `in_proj_qkvz` in vLLM's [n_out, n_in] layout unless
@@ -546,6 +592,81 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         """
         w = self.conv1d.weight
         self.conv1d.weight.data = fresh_buffer(w)
+        self._maybe_split_qkvz_weights()
+
+    def _maybe_split_qkvz_weights(self) -> None:
+        """Split merged per-channel FP8 `in_proj_qkvz` into `(qkv, z)` weights.
+
+        Frees the merged weight/scale buffers immediately so HBM usage stays
+        flat across all GDN layers.
+        """
+        if not self._split_qkvz_proj_enabled or self._split_qkvz_ready:
+            return
+        proj = getattr(self, "in_proj_qkvz", None)
+        if proj is None or hasattr(proj, "base_layer"):
+            return
+        if not isinstance(getattr(proj, "quant_method", None), VllmFp8LinearMethodTPU):
+            return
+        if getattr(proj, ATTN_OUT_FENCE_OP_ATTR, None) is not None:
+            return
+        if getattr(proj, "bias", None) is not None:
+            return
+        qkvz_w = getattr(proj, "weight", None)
+        qkvz_s = getattr(proj, "weight_scale", None)
+        if (
+            qkvz_w is None
+            or qkvz_s is None
+            or qkvz_w.dtype != torch.float8_e4m3fn
+            or qkvz_w.ndim != 2
+            or qkvz_s.ndim != 1
+        ):
+            return
+
+        qkv_size = self.tp_head_geometry.local_conv_dim(
+            self.head_k_dim, self.head_v_dim
+        )
+        z_size = self.value_dim // self.tp_size
+        total_out = qkv_size + z_size
+        if not getattr(proj, WEIGHT_FLIPPED_ATTR, False):
+            qkvz_w = qkvz_w.transpose(0, 1)
+        if qkvz_w.shape[1] != total_out or qkvz_s.shape != (total_out,):
+            return
+
+        w_qkv = fresh_buffer(qkvz_w[:, :qkv_size])
+        w_z = fresh_buffer(qkvz_w[:, qkv_size:])
+        s_qkv = fresh_buffer(qkvz_s[:qkv_size])
+        s_z = fresh_buffer(qkvz_s[qkv_size:])
+        self._qkv_w = torch.nn.Parameter(w_qkv, requires_grad=False)
+        self._z_w = torch.nn.Parameter(w_z, requires_grad=False)
+        self._qkv_s = torch.nn.Parameter(s_qkv, requires_grad=False)
+        self._z_s = torch.nn.Parameter(s_z, requires_grad=False)
+        replace_parameter(
+            proj,
+            "weight",
+            torch.nn.Parameter(
+                torch.empty(0, dtype=qkvz_w.dtype, device=qkvz_w.device),
+                requires_grad=False,
+            ),
+        )
+        replace_parameter(
+            proj,
+            "weight_scale",
+            torch.nn.Parameter(
+                torch.empty(0, dtype=qkvz_s.dtype, device=qkvz_s.device),
+                requires_grad=False,
+            ),
+        )
+        setattr(proj, SPLIT_QKVZ_APPLIED_ATTR, True)
+        del qkvz_w, qkvz_s
+        if w_qkv.device.type == "tpu":
+            synchronize_tensors([self._qkv_w, self._z_w, self._qkv_s, self._z_s])
+        self._split_qkvz_ready = True
+        logger.info_once(
+            "GDN in_proj_qkvz split at load time into qkv=%s and z=%s "
+            "(TPU_GDN_SPLIT_QKVZ_PROJ=1).",
+            tuple(self._qkv_w.shape),
+            tuple(self._z_w.shape),
+        )
 
     def get_state_shape(
         self,
@@ -1131,6 +1252,24 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             ba, _ = self.in_proj_ba(hidden_states)
             z, _ = self.in_proj_z(hidden_states)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
+            b, a = ba.chunk(2, dim=-1)
+            b = b.contiguous()
+            a = a.contiguous()
+        elif self._split_qkvz_ready:
+            assert self._qkv_w is not None and self._qkv_s is not None
+            assert self._z_w is not None and self._z_s is not None
+            quant_method = self.in_proj_qkvz.quant_method
+            assert isinstance(quant_method, VllmFp8LinearMethodTPU)
+            mixed_qkv, z_flat = split_quantized_matmul_2(
+                hidden_states,
+                self._qkv_w,
+                self._qkv_s,
+                self._z_w,
+                self._z_s,
+                w8a16_max_rows=quant_method.w8a16_max_rows,
+            )
+            z = z_flat.reshape(z_flat.size(0), -1, self.head_v_dim)
+            ba, _ = self.in_proj_ba(hidden_states)
             b, a = ba.chunk(2, dim=-1)
             b = b.contiguous()
             a = a.contiguous()

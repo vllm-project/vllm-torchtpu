@@ -44,6 +44,7 @@ from vllm_torchtpu.weight_sync.weight_conversion import (
 # importing torch_tpu / JAX on CPU-only hosts.
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
 DP_VOCAB_ATTR = "_tpu_dp_vocab"
+SPLIT_QKVZ_APPLIED_ATTR = "_tpu_split_qkvz_applied"
 
 ALLOWED_SYNC_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
 _ALLOWED_QUANT_METHODS = frozenset(
@@ -783,6 +784,11 @@ def _gdn_rule(
     #   1. 2 packed HF tensors for 4 logical segments (in_proj_qkv + in_proj_z)
     #   2. 1 HF tensor per logical segment (len(packed_leaves) == len(sizes))
     #   3. Single fused HF tensor (e.g. conv1d), split when tp > 1.
+    if getattr(mod, SPLIT_QKVZ_APPLIED_ATTR, False):
+        raise NotImplementedError(
+            f"{name!r}: load-time split in_proj_qkvz is not supported by "
+            "Raiden RL weight sync; disable TPU_GDN_SPLIT_QKVZ_PROJ."
+        )
     _check_leaf(name, leaf, ("weight", "bias"))
     sizes = [int(x) for x in mod_any.checkpoint_sizes]
     reps = [int(x) for x in mod_any.replication_factors]
