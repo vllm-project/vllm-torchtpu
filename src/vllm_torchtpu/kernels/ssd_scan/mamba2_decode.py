@@ -173,7 +173,9 @@ def _mamba2_decode_kernel(
                 conv_ring.at[ring, :, pl.ds(r, 1)],
                 read_sem.at[0, ring],
             ),
-            pltpu.make_async_copy(ssm_zero, ssm_ring.at[ring, r], read_sem.at[1, ring]),
+            pltpu.make_async_copy(
+                ssm_zero, ssm_ring.at[ring, r], read_sem.at[1, ring]
+            ),
         ]
 
     def wait_reads(b):
@@ -259,7 +261,9 @@ def _mamba2_decode_kernel(
                 xdt_rh = xdt_lanes[
                     h * head_dim : (h + 1) * head_dim, r * d_state : (r + 1) * d_state
                 ]
-                h_new = ssm_ring[ring, r, h] * dA[r : r + 1, h : h + 1] + xdt_rh * b_row
+                h_new = (
+                    ssm_ring[ring, r, h] * dA[r : r + 1, h : h + 1] + xdt_rh * b_row
+                )
                 ssm_ring[ring, r, h] = h_new
                 products.append(h_new * c_row)
             # Sum over d_state on sublanes after a transpose: the row comes out
@@ -428,6 +432,8 @@ def _mamba2_decode_resident_kernel(
     # XLA may stage a cache through the call's VMEM instead of keeping it in
     # VMEM across the call; the output then starts undefined. So every slot no
     # live row wrote is copied over (onto itself when the caches alias).
+    # Unrolled: a loop over the slots measured slower. Callers keep the slots
+    # few (mamba2_decode_state_fits_resident, and rows that cover most slots).
     for slot_id in range(num_slots):
         written_ref[slot_id] = 0
     for k in range(num_rows):
@@ -500,14 +506,24 @@ def mamba2_decode_fits_vmem(vmem_bytes: int, vmem_capacity_bytes: int) -> bool:
     return vmem_bytes + _VMEM_HEADROOM_BYTES <= vmem_capacity_bytes
 
 
+# The resident kernel unrolls its rows and slots into straight-line code; past
+# this its code size, not its VMEM, is the limit.
+_RESIDENT_MAX_ROWS = 64
+_RESIDENT_MAX_SLOTS = 128
+
+
 def mamba2_decode_state_fits_resident(
-    vmem_bytes_resident: int, vmem_capacity_bytes: int
+    num_rows: int, num_slots: int, vmem_bytes_resident: int, vmem_capacity_bytes: int
 ) -> bool:
     """Whether a call may take both caches whole in VMEM (``state_resident``).
 
     ``vmem_bytes_resident`` is ``mamba2_decode_vmem_bytes(..., state_resident=True)``.
-    Half the core's VMEM is left to the XLA buffers live around the call.
+    The kernel only pays off while XLA keeps the caches in VMEM across the call
+    (it stages them through the call's VMEM otherwise), so the call is held to
+    half the core's VMEM and the rest is left to the XLA buffers around it.
     """
+    if num_rows > _RESIDENT_MAX_ROWS or num_slots > _RESIDENT_MAX_SLOTS:
+        return False
     return mamba2_decode_fits_vmem(vmem_bytes_resident, vmem_capacity_bytes // 2)
 
 

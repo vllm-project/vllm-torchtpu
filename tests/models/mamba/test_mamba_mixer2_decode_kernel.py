@@ -82,22 +82,28 @@ def _run(args, n_groups):
     return [np.asarray(out, np.float32) for out in fn(*args)]
 
 
+@pytest.mark.parametrize("state_resident", [False, True])
 @pytest.mark.parametrize(
     ("num_tokens", "n", "n_groups", "with_bias"),
     [(32, 32, 1, True), (32, 21, 1, True), (16, 5, 2, False)],
 )
 def test_pure_decode_kernel_matches_xla_path(
-    monkeypatch, num_tokens, n, n_groups, with_bias
+    monkeypatch, num_tokens, n, n_groups, with_bias, state_resident
 ):
     args = _decode_batch(num_tokens, n, n_groups, with_bias=with_bias, seed=n)
+    monkeypatch.setattr(
+        mamba_mixer2, "_decode_state_resident", lambda **_: state_resident
+    )
     conv, ssm, y = _run(args, n_groups)
     monkeypatch.setattr(mamba_mixer2, "_use_decode_kernel", lambda **_: False)
     ref_conv, ref_ssm, ref_y = _run(args, n_groups)
 
     np.testing.assert_array_equal(conv, ref_conv)
-    # Interpret mode runs the kernel's f32 state update on XLA:CPU, which may
-    # contract its multiply-adds differently from the XLA path's.
-    np.testing.assert_allclose(ssm, ref_ssm, rtol=1e-5, atol=1e-4)
+    # Interpret mode runs the resident kernel's f32 state update on XLA:CPU,
+    # which contracts its multiply-adds differently from the XLA path's (on
+    # TPU it matches the ring kernel bit for bit).
+    tol = 1e-4 if state_resident else 1e-6
+    np.testing.assert_allclose(ssm, ref_ssm, rtol=tol, atol=tol)
     # y is bf16 after the gated RMSNorm: allow one bf16 ulp from the readout's
     # f32 reassociation.
     np.testing.assert_allclose(y, ref_y, rtol=1e-2, atol=1e-2)

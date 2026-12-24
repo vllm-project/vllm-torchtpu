@@ -85,15 +85,26 @@ def _decode_state_resident(
     *,
     projected_states: jax.Array,
     num_rows: int,
+    max_reqs: int,
     conv_state: jax.Array,
     recurrent_state: jax.Array,
     interpret: bool,
 ) -> bool:
     """Whether ``mamba2_decode_step`` takes both caches whole in VMEM and
-    updates each row in place, rather than copying rows through a VMEM ring."""
+    updates each row in place, rather than copying rows through a VMEM ring.
+
+    That kernel computes every row and copies every slot no live row writes,
+    so it is chosen only where pure-decode steps run full: in programs no
+    larger than a full decode batch (``num_tokens <= max_reqs``) whose rows
+    can cover more than half the slots.
+    """
+    if projected_states.shape[0] > max_reqs or 2 * num_rows <= recurrent_state.shape[0]:
+        return False
     if interpret:  # CPU tests: no TPU VMEM to fit
         return True
     return mamba2_decode_state_fits_resident(
+        num_rows,
+        recurrent_state.shape[0],
         mamba2_decode_vmem_bytes(
             num_rows,
             projected_states.shape[1],
@@ -432,6 +443,7 @@ def run_jax_mamba_mixer_local(
             state_resident=_decode_state_resident(
                 projected_states=j_projected_states,
                 num_rows=rows,
+                max_reqs=max_reqs,
                 conv_state=conv_state,
                 recurrent_state=recurrent_state,
                 interpret=interpret,
