@@ -225,9 +225,7 @@ def test_apply_skips_when_the_node_cpus_cannot_be_read(
     monkeypatch, capture_pin_logs, mode, exc
 ):
     pinned = _pin_on_node0(monkeypatch, allowed=set(range(16)))
-    monkeypatch.setattr(
-        cpu_pinning, "all_chip_devices", lambda: [(0, "0000:01:00.0")]
-    )
+    monkeypatch.setattr(cpu_pinning, "all_chip_devices", lambda: [(0, "0000:01:00.0")])
 
     def unreadable(_arg):
         raise exc
@@ -244,9 +242,7 @@ def test_apply_skips_when_the_node_cpus_cannot_be_read(
             cpu_pinning.engine_target(cpu_pinning.CpuPinningOptions(mode="core"))
             is None
         )
-        assert any(
-            "CPU pin engine skipped" in r.getMessage() for r in capture_pin_logs
-        )
+        assert any("CPU pin engine skipped" in r.getMessage() for r in capture_pin_logs)
         # Fallback when _all_step_cpus succeeds but node cpulist read/parse fails.
         monkeypatch.setattr(cpu_pinning, "_all_step_cpus", lambda: {1, 2})
         monkeypatch.setattr(
@@ -352,7 +348,6 @@ def test_apply_pins_to_the_chip_node_on_tpu(monkeypatch):
     monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
 
     run_in_isolated_process(_apply_pins_to_the_chip_node_on_tpu, timeout=180)
-
 
 
 CORES = 56  # one node: CPUs 0-55 with SMT siblings 112-167

@@ -563,9 +563,7 @@ def _apply_core(rank: int, local_rank: int, node: int, slot: int, slots: int) ->
     return True
 
 
-def apply(
-    rank: int, local_rank: int, options: CpuPinningOptions | None = None
-) -> None:
+def apply(rank: int, local_rank: int, options: CpuPinningOptions | None = None) -> None:
     """Pin this worker's threads to its chip's node (or a core slice/step core).
 
     Warns and skips when chip topology or CPU affinity is unavailable; raises
