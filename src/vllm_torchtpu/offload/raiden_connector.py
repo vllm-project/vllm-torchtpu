@@ -629,6 +629,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if self._staged is not None and self._staged.has_pending_work():
             return True
         return super().has_pending_push_work()
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
         if self._staged is not None and isinstance(
@@ -808,6 +809,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         reads its free queue)."""
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+
     # -- worker-side hooks -------------------------------------------------
     def register_kv_caches(
         self, kv_caches: Mapping[str, torch.Tensor | list[torch.Tensor]]
@@ -1005,7 +1007,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             blocks.extend(part_blocks)
         self._staging.unpack(rows, blocks)
         _enqueue_pool_writes(self._staging.pools)
-        event = _record_fence_event()
+        event = record_fence_event()
         # pyrefly: ignore[missing-attribute]  # a list once staging is on
         self._pending_unpacks.append((set(meta.staging_unpacks), event))
         # pyrefly: ignore[missing-attribute]  # a list once staging is on

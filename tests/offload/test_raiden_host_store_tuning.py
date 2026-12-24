@@ -13,10 +13,35 @@
 # limitations under the License.
 """Raiden host-store tuning keys (`HostStoreTuning`): parsing."""
 
+from dataclasses import dataclass
+
+import pytest
+
 from vllm_torchtpu.offload.raiden_store import HostStoreTuning
+
+
+@dataclass(frozen=True)
+class _SampleTuning(HostStoreTuning):
+    sample_flag: bool = False
+    sample_count: int = 0
+    untouched_flag: bool = False
 
 
 def test_defaults_are_off():
     tuning = HostStoreTuning.from_extra_config({})
     assert tuning == HostStoreTuning()
     assert tuning.non_default() == {}
+
+
+def test_from_extra_config_parses_and_validates_fields():
+    tuning = _SampleTuning.from_extra_config(
+        {"sample_flag": "true", "sample_count": "8"}
+    )
+    assert tuning == _SampleTuning(sample_flag=True, sample_count=8)
+    assert tuning.non_default() == {"sample_flag": True, "sample_count": 8}
+
+    with pytest.raises(ValueError, match="sample_count"):
+        _SampleTuning.from_extra_config({"sample_count": -1})
+
+    with pytest.raises(ValueError, match="sample_count"):
+        _SampleTuning.from_extra_config({"sample_count": True})

@@ -129,7 +129,6 @@ from vllm_torchtpu.core.kv_cache_compat import (
     group_block_size,
     group_leaf_entries,
     group_leaf_specs,
-    group_named_specs,
     group_representative_entry,
     group_representative_spec,
     is_full_attention_entry,

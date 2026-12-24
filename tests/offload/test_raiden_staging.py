@@ -1212,13 +1212,10 @@ def test_runner_reserves_staging_bytes_exactly():
 @pytest.mark.parametrize("extra", [{}, {"staging_blocks": 0}, {"skip_draft_kv": True}])
 def test_runner_reserve_skips_the_spec_without_staging_rows(extra):
     # get_kv_cache_spec sizes the KV budget on hybrid Mamba layouts, which
-    # reads this reserve: without staging rows it must not be called.
+    # reads this reserve before _kv_cache_spec is populated: without staging
+    # rows it must return 0 instead of requiring _kv_cache_spec.
     runner = _runner(extra)
-
-    def no_spec():
-        raise AssertionError("get_kv_cache_spec called")
-
-    runner.get_kv_cache_spec = no_spec
+    runner._kv_cache_spec = None
     assert runner._raiden_staging_hbm_reserve_bytes() == 0
 
 
