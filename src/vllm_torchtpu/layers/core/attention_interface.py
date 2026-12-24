@@ -1184,8 +1184,7 @@ def sparse_mla_attention_unified(
         )
     )
     if (
-        not use_union_prefill
-        and window_size is None
+        window_size is None
         and tune_glm52
         and sparsecore_gather_ring
         and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
@@ -1242,35 +1241,95 @@ def sparse_mla_attention_unified(
             )
         if use_union_prefill:
             plan_ = extra_args[0]
-            res = sparse_mla_union_kernel.sparse_mla_union_prefill(
-                ql_nope,
-                q_pe,
-                kv_cache,
-                None,
-                topk_idx,
-                block_tables_,
-                query_start_loc_,
-                request_distribution_,
-                union_plan=plan_,
-                sm_scale=sm_scale or 1.0,
-                k_scale=dequant_scale,
-                return_lse=return_lse,
-                cache_layout=cache_layout,
-                chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
-                u_tile=envs.TPU_SPARSE_MLA_UNION_U_TILE,
-                kv_block=envs.TPU_SPARSE_MLA_UNION_KV_BLOCK,
-                compute_mode=envs.TPU_SPARSE_MLA_UNION_COMPUTE_MODE,
-                sparsecore_gather_ring_slots=chunk_kwargs[
-                    "sparsecore_gather_ring_slots"
-                ],
-            )
+
+            def _run_union_branch():
+                res_u = sparse_mla_union_kernel.sparse_mla_union_prefill(
+                    ql_nope,
+                    q_pe,
+                    kv_cache,
+                    None,
+                    topk_idx,
+                    block_tables_,
+                    query_start_loc_,
+                    request_distribution_,
+                    union_plan=plan_,
+                    sm_scale=sm_scale or 1.0,
+                    k_scale=dequant_scale,
+                    return_lse=return_lse,
+                    cache_layout=cache_layout,
+                    chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
+                    u_tile=envs.TPU_SPARSE_MLA_UNION_U_TILE,
+                    kv_block=envs.TPU_SPARSE_MLA_UNION_KV_BLOCK,
+                    compute_mode=envs.TPU_SPARSE_MLA_UNION_COMPUTE_MODE,
+                    sparsecore_gather_ring_slots=chunk_kwargs[
+                        "sparsecore_gather_ring_slots"
+                    ],
+                )
+                if return_lse:
+                    out_u, lse_u = res_u
+                    return out_u[..., :lkv_dim], lse_u
+                return cast(jax.Array, res_u)[..., :lkv_dim]
+
+            def _run_fallback_branch():
+                tk_fb = topk_idx
+                owns_fb = None
+                if return_lse:
+                    owns_fb = jnp.any(tk_fb >= 0, axis=-1)
+                    tk_fb = tk_fb.at[:, 0].set(
+                        jnp.where(owns_fb, tk_fb[:, 0], jnp.int32(0))
+                    )
+                if split_q:
+                    q_fb, sk_fb = (
+                        ql_nope,
+                        {
+                            "q_pe": q_pe,
+                            **({"lse_lane_dense": True} if return_lse else {}),
+                        },
+                    )
+                else:
+                    q_fb, sk_fb = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
+                res_fb = sparse_mla_ragged_paged_attention(
+                    q_fb,
+                    kv_cache,
+                    None,
+                    tk_fb,
+                    block_tables_,
+                    query_start_loc_,
+                    request_distribution_,
+                    sm_scale=sm_scale or 1.0,
+                    k_scale=dequant_scale,
+                    return_lse=return_lse,
+                    cache_layout=cache_layout,
+                    **chunk_kwargs,
+                    **sk_fb,
+                )
+                if return_lse:
+                    out_fb, lse_fb = res_fb
+                    assert owns_fb is not None
+                    lse_fb = jnp.where(owns_fb[:, None], lse_fb, -jnp.inf)
+                    return out_fb[..., :lkv_dim], lse_fb
+                return cast(jax.Array, res_fb)[..., :lkv_dim]
+
+            max_mean_u = envs.TPU_SPARSE_MLA_UNION_MAX_MEAN_U
+            if max_mean_u > 0:
+                sg_spans = jnp.maximum(
+                    plan_.sg_ends - plan_.sg_starts, jnp.int32(0)
+                ).astype(jnp.float32)
+                mean_sg_u = jnp.mean(sg_spans)
+                res_gated = jax.lax.cond(
+                    mean_sg_u <= jnp.float32(max_mean_u),
+                    _run_union_branch,
+                    _run_fallback_branch,
+                )
+            else:
+                res_gated = _run_union_branch()
+
             if return_lse:
-                output, lse = res
-                out_slice = output[..., :lkv_dim]
+                out_slice, lse = res_gated
                 return (
                     (out_slice, lse) if skip_kv_update else (out_slice, lse, kv_cache)
                 )
-            out_slice = cast(jax.Array, res)[..., :lkv_dim]
+            out_slice = cast(jax.Array, res_gated)
             return (out_slice,) if skip_kv_update else (out_slice, kv_cache)
         if window_size is not None:
             topk_idx = kv_cache_utils.build_causal_window_indices(
@@ -1901,8 +1960,7 @@ def sparse_mla_attention(
     # The non-DCP path handles the full 1024-token prefill chunk. Keep
     # explicit chunk overrides, small requests and non-ring layouts intact.
     if (
-        not use_union_prefill
-        and window_size is None
+        window_size is None
         and tune_glm52
         and sparsecore_gather_ring
         and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
@@ -1960,38 +2018,98 @@ def sparse_mla_attention(
             )
         if use_union_prefill:
             plan_ = extra_args[0]
-            res = sparse_mla_union_kernel.sparse_mla_union_prefill(
-                ql_nope,
-                q_pe,
-                kv_cache_nope,
-                kv_cache_rope,
-                topk_idx,
-                block_tables_,
-                query_start_loc_,
-                request_distribution_,
-                union_plan=plan_,
-                sm_scale=sm_scale or 1.0,
-                k_scale=dequant_scale,
-                return_lse=return_lse,
-                cache_layout=cache_layout,
-                chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
-                u_tile=envs.TPU_SPARSE_MLA_UNION_U_TILE,
-                kv_block=envs.TPU_SPARSE_MLA_UNION_KV_BLOCK,
-                compute_mode=envs.TPU_SPARSE_MLA_UNION_COMPUTE_MODE,
-                sparsecore_gather_ring_slots=chunk_kwargs[
-                    "sparsecore_gather_ring_slots"
-                ],
-            )
-            lkv_dim = ql_nope.shape[-1]
+            lkv_dim_u = ql_nope.shape[-1]
+
+            def _run_union_split():
+                res_u = sparse_mla_union_kernel.sparse_mla_union_prefill(
+                    ql_nope,
+                    q_pe,
+                    kv_cache_nope,
+                    kv_cache_rope,
+                    topk_idx,
+                    block_tables_,
+                    query_start_loc_,
+                    request_distribution_,
+                    union_plan=plan_,
+                    sm_scale=sm_scale or 1.0,
+                    k_scale=dequant_scale,
+                    return_lse=return_lse,
+                    cache_layout=cache_layout,
+                    chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
+                    u_tile=envs.TPU_SPARSE_MLA_UNION_U_TILE,
+                    kv_block=envs.TPU_SPARSE_MLA_UNION_KV_BLOCK,
+                    compute_mode=envs.TPU_SPARSE_MLA_UNION_COMPUTE_MODE,
+                    sparsecore_gather_ring_slots=chunk_kwargs[
+                        "sparsecore_gather_ring_slots"
+                    ],
+                )
+                if return_lse:
+                    out_u, lse_u = res_u
+                    return out_u[..., :lkv_dim_u], lse_u
+                return cast(jax.Array, res_u)[..., :lkv_dim_u]
+
+            def _run_fallback_split():
+                tk_fb = topk_idx
+                owns_fb = None
+                if return_lse:
+                    owns_fb = jnp.any(tk_fb >= 0, axis=-1)
+                    tk_fb = tk_fb.at[:, 0].set(
+                        jnp.where(owns_fb, tk_fb[:, 0], jnp.int32(0))
+                    )
+                if split_q:
+                    q_fb, sk_fb = (
+                        ql_nope,
+                        {
+                            "q_pe": q_pe,
+                            **({"lse_lane_dense": True} if return_lse else {}),
+                        },
+                    )
+                else:
+                    q_fb, sk_fb = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
+                res_fb = sparse_mla_ragged_paged_attention(
+                    q_fb,
+                    kv_cache_nope,
+                    kv_cache_rope,
+                    tk_fb,
+                    block_tables_,
+                    query_start_loc_,
+                    request_distribution_,
+                    sm_scale=sm_scale or 1.0,
+                    k_scale=dequant_scale,
+                    return_lse=return_lse,
+                    cache_layout=cache_layout,
+                    **chunk_kwargs,
+                    **sk_fb,
+                )
+                if return_lse:
+                    out_fb, lse_fb = res_fb
+                    assert owns_fb is not None
+                    lse_fb = jnp.where(owns_fb[:, None], lse_fb, -jnp.inf)
+                    return out_fb[..., :lkv_dim_u], lse_fb
+                return cast(jax.Array, res_fb)[..., :lkv_dim_u]
+
+            max_mean_u = envs.TPU_SPARSE_MLA_UNION_MAX_MEAN_U
+            if max_mean_u > 0:
+                sg_spans = jnp.maximum(
+                    plan_.sg_ends - plan_.sg_starts, jnp.int32(0)
+                ).astype(jnp.float32)
+                mean_sg_u = jnp.mean(sg_spans)
+                res_gated = jax.lax.cond(
+                    mean_sg_u <= jnp.float32(max_mean_u),
+                    _run_union_split,
+                    _run_fallback_split,
+                )
+            else:
+                res_gated = _run_union_split()
+
             if return_lse:
-                output, lse = res
-                out_slice = output[..., :lkv_dim]
+                out_slice, lse = res_gated
                 return (
                     (out_slice, lse)
                     if skip_kv_update
                     else (out_slice, lse, kv_cache_nope, kv_cache_rope)
                 )
-            out_slice = cast(jax.Array, res)[..., :lkv_dim]
+            out_slice = cast(jax.Array, res_gated)
             return (
                 (out_slice,)
                 if skip_kv_update

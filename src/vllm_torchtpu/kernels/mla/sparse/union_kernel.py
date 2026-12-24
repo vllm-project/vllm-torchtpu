@@ -1237,7 +1237,7 @@ def _union_attention_pallas_kernel(
     mask_hbm_ref,  # u32[mega_chunks, 8, u_tile]
     # HBM outputs (no aliasing with q_nope_hbm_ref -> zero copy.q_hbm_ref!)
     o_out_hbm_ref,  # bf16[mega_q, num_heads, nope_dim]
-    lse_out_hbm_ref,  # f32[mega_q, num_heads]
+    lse_out_hbm_ref,  # f32[mega_q, num_heads, 1]
     # VMEM scratch
     q_nope_vmem_ref,  # bf16[chunk_q, num_heads, nope_dim] (also output staging)
     q_pe_vmem_ref,  # bf16[chunk_q, num_heads, rope_dim]
@@ -1249,7 +1249,7 @@ def _union_attention_pallas_kernel(
     bkv_nope_x2_ref,  # u32[2, kv_block, 128]
     bkv_rope_x2_ref,  # u32[2, kv_block // rope_pack, 128]
     bmask_x2_ref,  # u32[2, 8, kv_block]
-    blse_vmem_ref,  # f32[chunk_q, num_heads]
+    blse_vmem_ref,  # f32[chunk_q, num_heads, 1]
     sems_ref,  # DMA semaphores [4, 2]
     *,
     sm_scale: float,
@@ -1260,6 +1260,7 @@ def _union_attention_pallas_kernel(
     kv_block: int,
     rope_pack: int,
     compute_mode: str,
+    emit_lse: bool,
 ):
     """Pallas TPU kernel executing 16Q Block Union attention with VPU/MXU opts."""
     c = pl.program_id(0)
@@ -1330,21 +1331,26 @@ def _union_attention_pallas_kernel(
 
     def _write_empty_chunk():
         q_nope_vmem_ref[...] = jnp.zeros((chunk_q, num_heads, nope_dim), dtype=q_dtype)
-        blse_vmem_ref[...] = jnp.full((chunk_q, num_heads), -jnp.inf, dtype=jnp.float32)
         cp_o = pltpu.make_async_copy(
             q_nope_vmem_ref,
             o_out_hbm_ref.at[pl.ds(c * chunk_q, chunk_q), :, :],
             sems_ref.at[3, 0],
         )
-        cp_l = pltpu.make_async_copy(
-            blse_vmem_ref,
-            lse_out_hbm_ref.at[pl.ds(c * chunk_q, chunk_q), :],
-            sems_ref.at[3, 1],
-        )
         cp_o.start()
-        cp_l.start()
-        cp_o.wait()
-        cp_l.wait()
+        if emit_lse:
+            blse_vmem_ref[...] = jnp.full(
+                (chunk_q, num_heads, 1), -jnp.inf, dtype=jnp.float32
+            )
+            cp_l = pltpu.make_async_copy(
+                blse_vmem_ref,
+                lse_out_hbm_ref.at[pl.ds(c * chunk_q, chunk_q), :, :],
+                sems_ref.at[3, 1],
+            )
+            cp_l.start()
+            cp_o.wait()
+            cp_l.wait()
+        else:
+            cp_o.wait()
 
     def _run_chunk():
         # 1. Fetch chunk queries into VMEM once (zero HBM concat via split-Q).
@@ -1446,130 +1452,123 @@ def _union_attention_pallas_kernel(
                     assert mask_word is not None
                     bit_cols = tok_bit_cols_lo if (sg % 2 == 0) else tok_bit_cols_hi
 
-                    prev_p = None
-                    prev_alpha = None
-                    prev_t0 = 0
-                    for qs in range(q_sub_iters):
-                        t0 = sg * subgroup_q + qs * q_sub_tokens
-                        q_sub = q_full_vmem_ref[pl.ds(t0, q_sub_tokens), :, :].reshape(
-                            q_sub_rows, head_dim
-                        )
-                        s = jnp.einsum(
-                            "md,nd->mn",
-                            q_sub,
-                            kv_k,
-                            preferred_element_type=jnp.float32,
-                        )
-                        if use_fp8_qk:
-                            q_sc_sub = q_scale_vmem_ref[
+                    def _run_sg_iters(first_block: bool):
+                        prev_p = None
+                        prev_alpha = None
+                        prev_t0 = 0
+                        for qs in range(q_sub_iters):
+                            t0 = sg * subgroup_q + qs * q_sub_tokens
+                            q_sub = q_full_vmem_ref[
                                 pl.ds(t0, q_sub_tokens), :, :
-                            ].reshape(q_sub_rows, 1)
-                            s = s * q_sc_sub
-
-                        # Per-token 1-bit mask (64x smaller) broadcast across heads!
-                        valid_tok = (mask_word & bit_cols[qs]) != 0  # [q_sub_tokens, K]
-                        valid = jnp.broadcast_to(
-                            valid_tok[:, None, :], (q_sub_tokens, num_heads, kv_block)
-                        ).reshape(q_sub_rows, kv_block)
-                        s = jnp.where(valid, s, _MASK_NEG_SCORE)
-
-                        s_max = jnp.max(s, axis=1, keepdims=True)
-                        m_prev = jnp.where(
-                            is_first,
-                            jnp.full((q_sub_rows, 1), _INIT_MAX_SCORE, jnp.float32),
-                            m_vmem_ref[sg, qs],
-                        )
-                        m_new = jnp.maximum(m_prev, s_max)
-                        p = jnp.exp2(s - m_new)
-                        alpha = jnp.where(is_first, 0.0, jnp.exp2(m_prev - m_new))
-
-                        # Lane-wise sum over 128-lane chunks (no cross-lane reduce!).
-                        lanes_p = p[:, :128]
-                        for loff in range(128, kv_block, 128):
-                            lanes_p = lanes_p + p[:, loff : loff + 128]
-                        l_prev = jnp.where(
-                            is_first,
-                            jnp.zeros((q_sub_rows, 128), jnp.float32),
-                            l_lanes_vmem_ref[sg, qs],
-                        )
-                        l_lanes_vmem_ref[sg, qs] = alpha * l_prev + lanes_p
-                        m_vmem_ref[sg, qs] = m_new
-
-                        p_mat = (
-                            (p * _FP8_P_SCALE).astype(jnp.float8_e4m3fn)
-                            if use_fp8_pv
-                            else p.astype(jnp.bfloat16)
-                        )
-
-                        if prev_p is not None:
-                            assert prev_alpha is not None
-                            pv = jnp.einsum(
-                                "mn,nd->md",
-                                prev_p,
-                                kv_v,
+                            ].reshape(q_sub_rows, head_dim)
+                            s = jnp.einsum(
+                                "md,nd->mn",
+                                q_sub,
+                                kv_k,
                                 preferred_element_type=jnp.float32,
                             )
+                            if use_fp8_qk:
+                                q_sc_sub = q_scale_vmem_ref[
+                                    pl.ds(t0, q_sub_tokens), :, :
+                                ].reshape(q_sub_rows, 1)
+                                s = s * q_sc_sub
 
-                            def _store_first_prev(_pv=pv, _t0=prev_t0):
-                                o_acc_vmem_ref[pl.ds(_t0, q_sub_tokens), :, :] = (
-                                    _pv.reshape(q_sub_tokens, num_heads, nope_dim)
+                            valid_tok = (mask_word & bit_cols[qs]) != 0
+                            valid = jnp.broadcast_to(
+                                valid_tok[:, None, :],
+                                (q_sub_tokens, num_heads, kv_block),
+                            ).reshape(q_sub_rows, kv_block)
+                            s = jnp.where(valid, s, _MASK_NEG_SCORE)
+
+                            s_max = jnp.max(s, axis=1, keepdims=True)
+                            if first_block:
+                                m_new = jnp.maximum(_INIT_MAX_SCORE, s_max)
+                                p = jnp.exp2(s - m_new)
+                                lanes_p = p[:, :128]
+                                for loff in range(128, kv_block, 128):
+                                    lanes_p = lanes_p + p[:, loff : loff + 128]
+                                l_lanes_vmem_ref[sg, qs] = lanes_p
+                                alpha = None
+                            else:
+                                m_prev = m_vmem_ref[sg, qs]
+                                m_new = jnp.maximum(m_prev, s_max)
+                                p = jnp.exp2(s - m_new)
+                                alpha = jnp.exp2(m_prev - m_new)
+                                lanes_p = p[:, :128]
+                                for loff in range(128, kv_block, 128):
+                                    lanes_p = lanes_p + p[:, loff : loff + 128]
+                                l_lanes_vmem_ref[sg, qs] = (
+                                    alpha * l_lanes_vmem_ref[sg, qs] + lanes_p
                                 )
+                            m_vmem_ref[sg, qs] = m_new
 
-                            def _store_accum_prev(_pv=pv, _a=prev_alpha, _t0=prev_t0):
-                                o_prev = o_acc_vmem_ref[
-                                    pl.ds(_t0, q_sub_tokens), :, :
-                                ].reshape(q_sub_rows, nope_dim)
-                                o_acc_vmem_ref[pl.ds(_t0, q_sub_tokens), :, :] = (
-                                    _a * o_prev + _pv
-                                ).reshape(q_sub_tokens, num_heads, nope_dim)
+                            p_mat = (
+                                (p * _FP8_P_SCALE).astype(jnp.float8_e4m3fn)
+                                if use_fp8_pv
+                                else p.astype(jnp.bfloat16)
+                            )
 
-                            pl.when(is_first)(_store_first_prev)
-                            pl.when(jnp.logical_not(is_first))(_store_accum_prev)
+                            if prev_p is not None:
+                                pv = jnp.einsum(
+                                    "mn,nd->md",
+                                    prev_p,
+                                    kv_v,
+                                    preferred_element_type=jnp.float32,
+                                )
+                                if first_block:
+                                    o_acc_vmem_ref[
+                                        pl.ds(prev_t0, q_sub_tokens), :, :
+                                    ] = pv.reshape(q_sub_tokens, num_heads, nope_dim)
+                                else:
+                                    assert prev_alpha is not None
+                                    o_prev = o_acc_vmem_ref[
+                                        pl.ds(prev_t0, q_sub_tokens), :, :
+                                    ].reshape(q_sub_rows, nope_dim)
+                                    o_acc_vmem_ref[
+                                        pl.ds(prev_t0, q_sub_tokens), :, :
+                                    ] = (prev_alpha * o_prev + pv).reshape(
+                                        q_sub_tokens, num_heads, nope_dim
+                                    )
 
-                        prev_p = p_mat
-                        prev_alpha = alpha
-                        prev_t0 = t0
+                            prev_p = p_mat
+                            prev_alpha = alpha
+                            prev_t0 = t0
 
-                    assert prev_p is not None and prev_alpha is not None
-                    pv = jnp.einsum(
-                        "mn,nd->md",
-                        prev_p,
-                        kv_v,
-                        preferred_element_type=jnp.float32,
-                    )
-
-                    def _store_first_last(_pv=pv, _t0=prev_t0):
-                        o_acc_vmem_ref[pl.ds(_t0, q_sub_tokens), :, :] = _pv.reshape(
-                            q_sub_tokens, num_heads, nope_dim
+                        assert prev_p is not None
+                        pv = jnp.einsum(
+                            "mn,nd->md",
+                            prev_p,
+                            kv_v,
+                            preferred_element_type=jnp.float32,
                         )
+                        if first_block:
+                            o_acc_vmem_ref[pl.ds(prev_t0, q_sub_tokens), :, :] = (
+                                pv.reshape(q_sub_tokens, num_heads, nope_dim)
+                            )
+                        else:
+                            assert prev_alpha is not None
+                            o_prev = o_acc_vmem_ref[
+                                pl.ds(prev_t0, q_sub_tokens), :, :
+                            ].reshape(q_sub_rows, nope_dim)
+                            o_acc_vmem_ref[pl.ds(prev_t0, q_sub_tokens), :, :] = (
+                                prev_alpha * o_prev + pv
+                            ).reshape(q_sub_tokens, num_heads, nope_dim)
 
-                    def _store_accum_last(_pv=pv, _a=prev_alpha, _t0=prev_t0):
-                        o_prev = o_acc_vmem_ref[pl.ds(_t0, q_sub_tokens), :, :].reshape(
-                            q_sub_rows, nope_dim
-                        )
-                        o_acc_vmem_ref[pl.ds(_t0, q_sub_tokens), :, :] = (
-                            _a * o_prev + _pv
-                        ).reshape(q_sub_tokens, num_heads, nope_dim)
-
-                    pl.when(is_first)(_store_first_last)
-                    pl.when(jnp.logical_not(is_first))(_store_accum_last)
+                    pl.when(is_first)(lambda: _run_sg_iters(True))
+                    pl.when(jnp.logical_not(is_first))(lambda: _run_sg_iters(False))
 
             return 0
 
         lax.fori_loop(0, num_kv_blocks, kv_body, 0)
 
-        # 4. Finalize O and LSE and stream out to HBM.
-        eye_shape = (num_heads, num_heads)
-        eye = lax.broadcasted_iota(jnp.int32, eye_shape, 0) == lax.broadcasted_iota(
-            jnp.int32, eye_shape, 1
-        )
+        # 4. Finalize O and (when requested) LSE directly into [chunk_q, H, 1]
+        # with zero per-token transpose loops, then stream out to HBM.
         for sg in range(num_subgroups):
             sg_has_any = sg_ends_ref[c, sg] > sg_starts_ref[c, sg]
 
             def _fin_active(sg=sg):
                 for qs in range(q_sub_iters):
                     t0 = sg * subgroup_q + qs * q_sub_tokens
-                    m_fin = m_vmem_ref[sg, qs]
                     l_fin = jnp.sum(l_lanes_vmem_ref[sg, qs], axis=1, keepdims=True)
                     has_mass = l_fin > 0.0
                     l_safe = jnp.where(has_mass, l_fin, 1.0)
@@ -1588,26 +1587,24 @@ def _union_attention_pallas_kernel(
                         q_sub_tokens, num_heads, nope_dim
                     )
 
-                    lse_col = jnp.where(
-                        has_mass, m_fin * _LN2 + jnp.log(l_safe), -jnp.inf
-                    )
-                    for qi in range(q_sub_tokens):
-                        col = lse_col[pl.ds(qi * num_heads, num_heads), :]
-                        row = jnp.max(
-                            jnp.where(eye, jnp.broadcast_to(col, eye_shape), -jnp.inf),
-                            axis=0,
-                            keepdims=True,
+                    if emit_lse:
+                        m_fin = m_vmem_ref[sg, qs]
+                        lse_col = jnp.where(
+                            has_mass, m_fin * _LN2 + jnp.log(l_safe), -jnp.inf
                         )
-                        blse_vmem_ref[pl.ds(t0 + qi, 1), :] = row
+                        blse_vmem_ref[pl.ds(t0, q_sub_tokens), :, :] = lse_col.reshape(
+                            q_sub_tokens, num_heads, 1
+                        )
 
             def _fin_empty(sg=sg):
                 t0 = sg * subgroup_q
                 q_nope_vmem_ref[pl.ds(t0, subgroup_q), :, :] = jnp.zeros(
                     (subgroup_q, num_heads, nope_dim), dtype=q_dtype
                 )
-                blse_vmem_ref[pl.ds(t0, subgroup_q), :] = jnp.full(
-                    (subgroup_q, num_heads), -jnp.inf, dtype=jnp.float32
-                )
+                if emit_lse:
+                    blse_vmem_ref[pl.ds(t0, subgroup_q), :, :] = jnp.full(
+                        (subgroup_q, num_heads, 1), -jnp.inf, dtype=jnp.float32
+                    )
 
             pl.when(sg_has_any)(_fin_active)
             pl.when(jnp.logical_not(sg_has_any))(_fin_empty)
@@ -1617,15 +1614,18 @@ def _union_attention_pallas_kernel(
             o_out_hbm_ref.at[pl.ds(c * chunk_q, chunk_q), :, :],
             sems_ref.at[3, 0],
         )
-        cp_l = pltpu.make_async_copy(
-            blse_vmem_ref,
-            lse_out_hbm_ref.at[pl.ds(c * chunk_q, chunk_q), :],
-            sems_ref.at[3, 1],
-        )
         cp_o.start()
-        cp_l.start()
-        cp_o.wait()
-        cp_l.wait()
+        if emit_lse:
+            cp_l = pltpu.make_async_copy(
+                blse_vmem_ref,
+                lse_out_hbm_ref.at[pl.ds(c * chunk_q, chunk_q), :, :],
+                sems_ref.at[3, 1],
+            )
+            cp_l.start()
+            cp_o.wait()
+            cp_l.wait()
+        else:
+            cp_o.wait()
 
     live_chunk = (chunk_start_q < token_end) & (u_len > 0)
     pl.when(live_chunk)(_run_chunk)
@@ -1652,6 +1652,7 @@ def _run_union_tile_tpu(
     kv_block: int,
     q_sub_tokens_override: int | None,
     compute_mode: str,
+    emit_lse: bool,
     vmem_limit_bytes: int,
     unified: bool,
     sparsecore_gather_ring_slots: int,
@@ -1715,7 +1716,7 @@ def _run_union_tile_tpu(
         pltpu.VMEM((2, kv_block, 128), jnp.uint32),  # bkv_nope_x2
         pltpu.VMEM((2, kv_block // rope_pack, 128), jnp.uint32),  # bkv_rope_x2
         pltpu.VMEM((2, 8, kv_block), jnp.uint32),  # bmask_x2
-        pltpu.VMEM((chunk_q, num_heads), jnp.float32),  # blse
+        pltpu.VMEM((chunk_q, num_heads, 1), jnp.float32),  # blse
         pltpu.SemaphoreType.DMA((4, 2)),  # sems
     ]
     scalar_prefetches = (
@@ -1749,6 +1750,7 @@ def _run_union_tile_tpu(
         kv_block=kv_block,
         rope_pack=rope_pack,
         compute_mode=compute_mode,
+        emit_lse=emit_lse,
     )
     kernel = jax.named_scope(scope_name)(
         pl.pallas_call(
@@ -1767,7 +1769,7 @@ def _run_union_tile_tpu(
             ),
             out_shape=[
                 jax.ShapeDtypeStruct((mega_q, num_heads, nope_dim), q_nope.dtype),
-                jax.ShapeDtypeStruct((mega_q, num_heads), jnp.float32),
+                jax.ShapeDtypeStruct((mega_q, num_heads, 1), jnp.float32),
             ],
             name=scope_name,
         )
@@ -1780,7 +1782,7 @@ def _run_union_tile_tpu(
         gathered_rope,
         mask_padded,
     )
-    return o_out, lse_out
+    return o_out, lse_out[..., 0]
 
 
 def _unpack_sc_cache_host_jax(
@@ -2104,6 +2106,7 @@ def sparse_mla_union_prefill(
                 kv_block=kv_block,
                 q_sub_tokens_override=q_sub_tokens,
                 compute_mode=compute_mode,
+                emit_lse=True,
                 vmem_limit_bytes=vmem_limit_bytes,
                 unified=unified,
                 sparsecore_gather_ring_slots=sparsecore_gather_ring_slots,
