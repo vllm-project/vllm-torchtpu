@@ -13,8 +13,9 @@ above is tested. It also adds `patch.py`'s callback to the TPU patch registry
 and registers `config.py`'s config hook, which runs vLLM's NemotronH hook and
 then turns on the host-side `tpu_compile` dispatch options
 (`fast_compiled_call`, `lean_aot_forward`, `direct_split_call`; see
-`docs/user_guide/compilation_cache.md`) with `setdefault`, so a value passed in
-`--additional-config` still wins.
+`docs/user_guide/compilation_cache.md`) and `tpu_cpu_pinning` (each worker
+pinned to its chip's NUMA node after warmup) with `setdefault`, so a value
+passed in `--additional-config` still wins.
 
 ## How it runs
 

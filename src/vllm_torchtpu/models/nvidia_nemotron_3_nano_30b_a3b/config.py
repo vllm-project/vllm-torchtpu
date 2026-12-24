@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, cast
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 from vllm_torchtpu.compilation import compile_options
+from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -49,6 +50,9 @@ def apply_defaults(vllm_config: VllmConfig) -> None:
     if isinstance(section, dict):
         for key, value in _TPU_COMPILE_DEFAULTS.items():
             section.setdefault(key, value)
+    # Every TP worker's host loop sits on the decode step's dispatch chain, and
+    # an unpinned worker can drive its chip from the far NUMA node.
+    additional.setdefault(cpu_pinning.KEY, True)
 
 
 class TPUNemotronHForCausalLMConfig(VerifyAndUpdateConfig):
