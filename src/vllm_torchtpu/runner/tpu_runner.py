@@ -2995,47 +2995,20 @@ class TPUModelRunner(GPUModelRunner):
                 if len(next_tpu) >= len(input_ids):
                     return next_tpu[: len(input_ids)]
 
-            # Fast path 2: Cache persistent device indices to eliminate per-step
-            # H2D uploads
-            # Avoids Eager XLA overhead by relying on the compiled kernel + cached
-            # index tensors
-            subst_key = (
-                len(input_ids),
-                tuple(token_in_tpu_cur_input_indices),
-                tuple(token_in_tpu_pre_next_tokens_indices),
-            )
-            if (
-                getattr(self, "_cached_subst_key", None) == subst_key
-                and hasattr(self, "_cached_cur_input_indices")
-                and hasattr(self, "_cached_pre_next_tokens_indices")
-            ):
-                cur_input_indices = self._cached_cur_input_indices
-                pre_next_tokens_indices = self._cached_pre_next_tokens_indices
-            else:
-                idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-                _missing_mask = np.ones(len(input_ids), dtype=bool)
-                _missing_mask[token_in_tpu_cur_input_indices] = False
-                missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-                padded_token_in_tpu_cur_input_indices = np.concatenate(
-                    (token_in_tpu_cur_input_indices, missing_values)
-                )
-
-                padded_token_in_tpu_pre_next_tokens_indices = np.pad(
-                    token_in_tpu_pre_next_tokens_indices,
-                    (0, idx_pad_len),
-                    mode="constant",
-                    constant_values=-1,
-                )
-
-                cur_input_indices = torch.from_numpy(
-                    padded_token_in_tpu_cur_input_indices
-                ).to(self.device, non_blocking=True)
-                pre_next_tokens_indices = torch.from_numpy(
-                    padded_token_in_tpu_pre_next_tokens_indices
-                ).to(self.device, non_blocking=True)
-                self._cached_subst_key = subst_key
-                self._cached_cur_input_indices = cur_input_indices
-                self._cached_pre_next_tokens_indices = pre_next_tokens_indices
+        # Cache padded device indices across steps to eliminate per-step
+        # numpy construction and H2D uploads in steady-state async decode.
+        subst_key = (
+            len(input_ids),
+            token_in_tpu_cur_input_indices.tobytes(),
+            token_in_tpu_pre_next_tokens_indices.tobytes(),
+        )
+        if (
+            getattr(self, "_cached_subst_key", None) == subst_key
+            and hasattr(self, "_cached_cur_input_indices")
+            and hasattr(self, "_cached_pre_next_tokens_indices")
+        ):
+            cur_input_indices = self._cached_cur_input_indices
+            pre_next_tokens_indices = self._cached_pre_next_tokens_indices
         else:
             idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
             _missing_mask = np.ones(len(input_ids), dtype=bool)
@@ -3052,12 +3025,15 @@ class TPUModelRunner(GPUModelRunner):
                 constant_values=-1,
             )
 
-            cur_input_indices = torch.from_numpy(
-                padded_token_in_tpu_cur_input_indices
-            ).to(self.device, non_blocking=True)
-            pre_next_tokens_indices = torch.from_numpy(
-                padded_token_in_tpu_pre_next_tokens_indices
-            ).to(self.device, non_blocking=True)
+            cur_host = torch.from_numpy(padded_token_in_tpu_cur_input_indices)
+            pre_host = torch.from_numpy(padded_token_in_tpu_pre_next_tokens_indices)
+            cur_input_indices = cur_host.to(self.device, non_blocking=True)
+            pre_next_tokens_indices = pre_host.to(self.device, non_blocking=True)
+            self._cached_subst_key = subst_key
+            self._cached_cur_input_indices = cur_input_indices
+            self._cached_pre_next_tokens_indices = pre_next_tokens_indices
+            # Keep host sources alive while non-blocking uploads drain.
+            self._cached_subst_host = (cur_host, pre_host)
 
         return _substitute_placeholder_token(
             input_ids,
@@ -4140,8 +4116,8 @@ class TPUModelRunner(GPUModelRunner):
                 ).to(self.device, non_blocking=True)
 
             if self.mamba_slot_read_offsets is None:
-                request_distribution = self._request_distribution_cpu.to(
-                    self.device, non_blocking=True
+                request_distribution = self._upload_unless_unchanged(
+                    "request_distribution", self._request_distribution_cpu
                 )
             else:
                 # Replaced below by a view of the combined RPA + GDN upload;
