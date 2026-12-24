@@ -20,11 +20,11 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smo
 ```
 
 It takes ~2 h 15 min, ~50 min of it D's cold start. Expected (3600 s each, 1,280 users, 16 scored
-chips; 21 slots measured on 13f60006f0, 20 on badf128542, 24 on 5e8098a4b6):
+chips; 21 slots measured on 723467de87, 20 on badf128542, 24 on 5e8098a4b6):
 
 | `SYS_SLOTS` | M tok/$ | x | TPOT p90 | errors |
 |---|---|---|---|---|
-| 21 | 1,260 | 154.6 | 6.47 ms | 0.09% |
+| 21 | 1,302 | 160.9 | 6.22 ms | 0.04% |
 | 20 | 1,175 | 149.9 | 6.67 ms | 0.09% |
 | 24 | 1,240 | 133.6 | 7.48 ms | 0.14% |
 
