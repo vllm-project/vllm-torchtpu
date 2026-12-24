@@ -689,7 +689,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             self._share_mtp_indices
             or getattr(runner, "_pcp_enabled", False)
             or runner._dp_lockstep_enabled()
-            or token_padding.uses_device_qsl_mask(runner._token_padding_state)
+            or token_padding.device_qsl_mask_enabled(self.vllm_config)
         ):
             logger.warning_once(
                 "Row-selected draft step 0 is unsupported with IndexShare, "

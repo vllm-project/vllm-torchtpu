@@ -7241,7 +7241,9 @@ class TPUModelRunner(GPUModelRunner):
         )
         # Routing counts leave padded rows out by the same mask.
         counts_dir = moe_routing_counts_dir(self.vllm_config)
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe or counts_dir:
+        if token_padding.should_create_padding_state(
+            self.vllm_config, uses_mxfp4_moe=uses_mxfp4_moe
+        ):
             if device_qsl_mask:
                 # TODO: extend device QSL padding mask to PCP steps, MXFP4 MoE,
                 # and DFlashProposer / DSparkProposer (block-sized draft steps).

@@ -19,6 +19,12 @@ from typing import Any
 
 import torch
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_flags import (
+    MOE_DEVICE_PADDING_MASK_KEY,
+    additional_config_bool,
+    moe_routing_counts_dir,
+)
 from vllm_torchtpu.compilation.decorators import tpu_compile
 
 _padding_state: "TokenPaddingState | _RowSubsetPadding | None" = None
@@ -195,6 +201,30 @@ def uses_device_qsl_mask(state: Any) -> bool:
     return (
         isinstance(state, (TokenPaddingState, _RowSubsetPadding))
         and state.use_device_qsl_mask
+    )
+
+
+def should_create_padding_state(
+    vllm_config: Any, *, uses_mxfp4_moe: bool = False
+) -> bool:
+    """Whether `TPUModelRunner.load_model` creates a `TokenPaddingState`."""
+    return bool(
+        envs.TPU_MOE_SKIP_PADDED_TOKENS
+        or uses_mxfp4_moe
+        or moe_routing_counts_dir(vllm_config)
+    )
+
+
+def device_qsl_mask_enabled(vllm_config: Any) -> bool:
+    """Whether `vllm_config` activates `TokenPaddingState(use_device_qsl_mask=True)`.
+
+    Uses the same activation predicate as `TPUModelRunner.load_model` so callers
+    that initialize before `TokenPaddingState` is created (such as
+    `Eagle3Proposer._resolve_draft_rows`) agree with the runner.
+    """
+    return bool(
+        additional_config_bool(vllm_config, MOE_DEVICE_PADDING_MASK_KEY)
+        and should_create_padding_state(vllm_config)
     )
 
 

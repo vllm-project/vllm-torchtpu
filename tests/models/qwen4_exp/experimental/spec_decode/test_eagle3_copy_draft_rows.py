@@ -24,6 +24,11 @@ from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_chunk,
     make_proposer,
 )
+from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_flags import (
+    MOE_DEVICE_PADDING_MASK_KEY,
+    MOE_ROUTING_COUNTS_DIR_KEY,
+)
 from vllm_torchtpu.layers.adapter import token_padding
 
 
@@ -43,16 +48,21 @@ def _draft_cfg() -> SimpleNamespace:
 
 
 def _draft_rows_proposer(monkeypatch, **runner):
-    proposer = make_proposer(draft_tp=1, method="mtp")
+    monkeypatch.setattr(
+        envs, "TPU_MOE_SKIP_PADDED_TOKENS", runner.get("skip_padded", False)
+    )
+    proposer = make_proposer(
+        draft_tp=1,
+        method="mtp",
+        additional_config=runner.get("additional_config"),
+    )
     proposer.draft_model = SimpleNamespace(supports_draft_rows=True)
+    # Match TPUModelRunner.load_model() init order: _load_async_drafter()
+    # runs while _token_padding_state is still None.
     proposer.runner = SimpleNamespace(
         _pcp_enabled=runner.get("pcp", False),
         _dp_lockstep_enabled=lambda: runner.get("lockstep", False),
-        _token_padding_state=(
-            token_padding.TokenPaddingState.create(16, "cpu", use_device_qsl_mask=True)
-            if runner.get("device_qsl_mask", False)
-            else None
-        ),
+        _token_padding_state=None,
     )
     proposer._share_mtp_indices = runner.get("share", False)
     return proposer
@@ -66,7 +76,37 @@ def _draft_rows_proposer(monkeypatch, **runner):
         (True, {"share": True}, False),
         (True, {"pcp": True}, False),
         (True, {"lockstep": True}, False),
-        (True, {"device_qsl_mask": True}, False),
+        (
+            True,
+            {
+                "skip_padded": True,
+                "additional_config": {MOE_DEVICE_PADDING_MASK_KEY: True},
+            },
+            False,
+        ),
+        (
+            True,
+            {
+                "additional_config": {
+                    MOE_DEVICE_PADDING_MASK_KEY: True,
+                    MOE_ROUTING_COUNTS_DIR_KEY: "/tmp/counts",
+                }
+            },
+            False,
+        ),
+        (
+            True,
+            {"additional_config": {MOE_DEVICE_PADDING_MASK_KEY: True}},
+            True,
+        ),
+        (
+            True,
+            {
+                "skip_padded": True,
+                "additional_config": {MOE_DEVICE_PADDING_MASK_KEY: False},
+            },
+            True,
+        ),
     ],
 )
 def test_resolve_draft_rows(monkeypatch, supported, runner, expected):
