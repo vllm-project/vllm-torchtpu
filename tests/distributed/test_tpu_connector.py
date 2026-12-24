@@ -1884,10 +1884,11 @@ class TestTPURaidenConnectorScheduler:
             ({"src_controller_address": _MISSING}, False),
         ],
     )
+    @pytest.mark.parametrize("client_marker", [{}, {"_tpu_kv_params_admitted": True}])
     def test_stage3_consumer_rejects_malformed_params_at_admission(
-        self, overrides, releases
+        self, overrides, releases, client_marker
     ):
-        req = self._stage3_request(**overrides)
+        req = self._stage3_request(**overrides, **client_marker)
         blocks = MagicMock()
         blocks.get_block_ids.return_value = ([50, 51],)
 
@@ -1927,9 +1928,17 @@ class TestTPURaidenConnectorScheduler:
         else:
             assert reason is None
 
-    def test_stage3_consumer_normalizes_numeric_strings(self):
+    @pytest.mark.parametrize(
+        "client_marker",
+        [
+            {},
+            {"_tpu_kv_params_admitted": True},
+            {"_tpu_kv_params_rejected": "client"},
+        ],
+    )
+    def test_stage3_consumer_normalizes_numeric_strings(self, client_marker):
         req = self._stage3_request(
-            uuid="997", num_tokens="2047", src_data_replica_idx="0"
+            uuid="997", num_tokens="2047", src_data_replica_idx="0", **client_marker
         )
         blocks = MagicMock()
         blocks.get_block_ids.return_value = ([50, 51],)
@@ -1983,11 +1992,15 @@ class TestTPURaidenConnectorScheduler:
         assert load.source_req_id == "wire-src"
         assert req.kv_transfer_params["_remote_kv_processed"]
 
-    def test_stage3_consumer_abort_with_malformed_params_does_not_raise(self):
+    @pytest.mark.parametrize(
+        "params",
+        [{"req_id": "src", "uuid": "abc"}, {"_tpu_kv_params_admitted": True}],
+    )
+    def test_stage3_consumer_abort_with_malformed_params_does_not_raise(self, params):
         req = MagicMock()
         req.request_id = "aborted"
         req.status = RequestStatus.FINISHED_ABORTED
-        req.kv_transfer_params = {"req_id": "src", "uuid": "abc"}
+        req.kv_transfer_params = dict(params)
 
         consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
         assert consumer.request_finished(req, []) == (False, None)
