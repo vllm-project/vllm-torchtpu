@@ -19,6 +19,26 @@ def test_local_suffix_update():
     assert mask.get_local_padding_mask(8).sum().item() == 0
 
 
+def test_update_copies_through_the_upload_when_given():
+    uploads = []
+
+    def upload(host: torch.Tensor) -> torch.Tensor:
+        uploads.append(host)
+        return host.clone()
+
+    state = TokenPaddingState(
+        local_padding_mask=torch.zeros(8, dtype=torch.bool), upload=upload
+    )
+    state.update(3, 6)
+    assert len(uploads) == 1
+    assert (
+        state.get_local_padding_mask(8).tolist()
+        == [False] * 3 + [True] * 3 + [False] * 2
+    )
+    state.update(3, 6)  # unchanged rows: no second upload
+    assert len(uploads) == 1
+
+
 def test_dummy_batch_is_all_padding():
     state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
     state.update(0, 6)

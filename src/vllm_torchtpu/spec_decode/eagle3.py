@@ -22,6 +22,7 @@ from vllm_torchtpu.layers.adapter import small_all_reduce_op
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
+    stage_h2d_upload,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
@@ -3000,7 +3001,9 @@ class Eagle3Proposer:
             # Built on the host and uploaded, like the other per-step host
             # inputs: a device-side fill could compile one small program per
             # request count.
-            return torch.zeros((num_reqs, K), dtype=torch.int32).to(runner.device)
+            return stage_h2d_upload(
+                runner, torch.zeros((num_reqs, K), dtype=torch.int32)
+            )
         return [[0] * K for _ in range(num_reqs)]
 
     def _prepare_draft_inputs(
@@ -3078,9 +3081,12 @@ class Eagle3Proposer:
         )
         # The async (next_tokens_device) path recomputes last_token_indices
         # fully on-device below, only the sync / device_seed paths consume this H2D.
+        # The device_seed path stages its host->device copies
+        # (`stage_h2d_upload`): a blocking `.to()` holds the last pipeline
+        # stage's host until the copy lands, which can take hundreds of ms.
         if next_tokens_device is None:
-            last_token_indices = torch.from_numpy(last_token_indices_np).to(
-                runner.device
+            last_token_indices = stage_h2d_upload(
+                runner, torch.from_numpy(last_token_indices_np)
             )
 
         discard_set = (
@@ -3194,8 +3200,10 @@ class Eagle3Proposer:
                     for i in ov_i
                 ]
                 next_token_ids[
-                    torch.tensor(ov_i, dtype=torch.long, device=runner.device)
-                ] = torch.tensor(ov_v, dtype=next_token_ids.dtype, device=runner.device)
+                    stage_h2d_upload(runner, torch.tensor(ov_i, dtype=torch.long))
+                ] = stage_h2d_upload(
+                    runner, torch.tensor(ov_v, dtype=next_token_ids.dtype)
+                )
         else:
             assert sampled_token_ids is not None
             num_rejected_out = num_rejected_np
@@ -3251,7 +3259,9 @@ class Eagle3Proposer:
             else:
                 padded_lti_np = np.zeros(p, dtype=np.int64)
                 padded_lti_np[:num_reqs] = last_token_indices_np
-                gather_indices = torch.from_numpy(padded_lti_np).to(runner.device)
+                gather_indices = stage_h2d_upload(
+                    runner, torch.from_numpy(padded_lti_np)
+                )
 
         draft_input_ids, gather_indices = (
             chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(

@@ -6364,8 +6364,12 @@ class TPUModelRunner(GPUModelRunner):
             for module in self.model.modules()
         )
         if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
+            # A blocking copy here would hold the host until the previous
+            # forward and any transfer queued ahead of it have finished.
             self._token_padding_state = token_padding.TokenPaddingState.create(
-                self.max_num_tokens, self.device
+                self.max_num_tokens,
+                self.device,
+                upload=lambda host: stage_h2d_upload(self, host),
             )
             token_padding.set_padding_state(self._token_padding_state)
 

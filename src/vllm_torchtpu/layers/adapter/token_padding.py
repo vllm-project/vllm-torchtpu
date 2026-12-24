@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import torch
@@ -26,16 +27,25 @@ class TokenPaddingState:
     """Track token padding."""
 
     local_padding_mask: torch.Tensor
+    # Uploads a host mask without blocking the host and keeps it alive until
+    # the copy has landed (the runner's `stage_h2d_upload`); None copies
+    # synchronously.
+    upload: Callable[[torch.Tensor], torch.Tensor] | None = None
     # The padding rows [start, end) the device mask holds after the last
     # update(), or None when unknown (before the first write).
     _written: tuple[int, int] | None = field(default=None, init=False, repr=False)
 
     @classmethod
-    def create(cls, max_local_tokens: int, device) -> "TokenPaddingState":
+    def create(
+        cls,
+        max_local_tokens: int,
+        device,
+        upload: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> "TokenPaddingState":
         local_padding_mask = torch.zeros(
             max_local_tokens, dtype=torch.bool, device=device
         )
-        return cls(local_padding_mask=local_padding_mask)
+        return cls(local_padding_mask=local_padding_mask, upload=upload)
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask.
@@ -52,8 +62,11 @@ class TokenPaddingState:
             return
         host = torch.zeros(size, dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
-        # Synchronous copy since the host tensor is temporary.
-        self.local_padding_mask.copy_(host)
+        if self.upload is None:
+            # Synchronous copy since the host tensor is temporary.
+            self.local_padding_mask.copy_(host)
+        else:
+            self.local_padding_mask.copy_(self.upload(host))
         self._written = rows
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:

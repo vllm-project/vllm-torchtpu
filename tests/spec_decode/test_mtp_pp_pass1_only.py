@@ -322,6 +322,9 @@ def _prefill_run(
         _unified_kv_layout=False,
         # TPU_H2D_REUSE_STEADY's upload on the two-pass path (a plain copy).
         _upload_unless_unchanged=lambda slot, host, device=None: host.to("cpu"),
+        # stage_h2d_upload's bookkeeping (the device_seed path's uploads).
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
     )
     proposer._draft_attn_layer_names = {DRAFT_LAYER}
     proposer.draft_model = _ToyDraft(world)
