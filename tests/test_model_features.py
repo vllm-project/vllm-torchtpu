@@ -218,6 +218,17 @@ def test_graph_neutral_marker_is_read_only():
     assert model_features.GRAPH_NEUTRAL == {"compile_key": False}
 
 
+def test_reasoning_count_skip_tools_stays_out_of_the_compile_cache_key(monkeypatch):
+    # The real field is declared GRAPH_NEUTRAL, so turning it on keeps the
+    # TPU compile cache key.
+    monkeypatch.setattr(model_features, "SharedFeatures", _REAL_FEATURES)
+    monkeypatch.setattr(
+        model_features, "_current", _REAL_FEATURES(reasoning_count_skip_tools=True)
+    )
+    assert model_features.non_default() == {"reasoning_count_skip_tools": True}
+    assert model_features.compile_key_features() == {}
+
+
 def test_turn_on_goes_through_a_listed_directory(monkeypatch):
     from model_features_test_utils import TEST_ARCHITECTURE, turn_on
 
