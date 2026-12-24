@@ -44,6 +44,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner.kv_cache_qsa import NO_RING_SLOT, qsa_side_caches
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -2013,6 +2014,24 @@ class Eagle3Proposer:
             if runner._has_mamba_state
             else None
         )
+        if qsa_side_caches(runner) is None:
+            qsa_raw_ring_indices = None
+        elif chunk_ctx.position_ids_override is not None:
+            qsa_raw_ring_indices = torch.full(
+                (kernel_num_reqs,),
+                NO_RING_SLOT,
+                dtype=torch.int32,
+                device=runner.device,
+            )
+        elif (
+            chunk_ctx.qsa_raw_ring_indices is not None
+            and chunk_ctx.qsa_raw_ring_indices.shape[0] == kernel_num_reqs
+        ):
+            qsa_raw_ring_indices = chunk_ctx.qsa_raw_ring_indices
+        else:
+            qsa_raw_ring_indices = runner._build_qsa_raw_ring_indices(
+                chunk.start_index, num_reqs, kernel_num_reqs
+            )
         saved_ctx = runner._attn_metadata_builder_ctx
         runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
@@ -2022,6 +2041,7 @@ class Eagle3Proposer:
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
             mamba_state_indices=mamba_state_indices,
+            qsa_raw_ring_indices=qsa_raw_ring_indices,
             # None for real chunks; the EP-DP dummy-run pairing sets fixed
             # positions so the block-table build uses the zeroed-table branch
             # instead of slicing the real (idle-rank) block table.
@@ -2452,6 +2472,13 @@ class Eagle3Proposer:
                     [actual_num_reqs, actual_num_reqs, actual_num_reqs],
                     dtype=torch.int32,
                 ),
+            ),
+            qsa_raw_ring_indices=(
+                torch.full(
+                    (num_reqs,), NO_RING_SLOT, dtype=torch.int32, device=runner.device
+                )
+                if qsa_side_caches(runner) is not None
+                else None
             ),
             # Fixed positions => the attn-metadata build takes the dummy-safe
             # zeroed-block-table branch (attention_metadata.py) instead of

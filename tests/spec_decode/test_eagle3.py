@@ -1777,6 +1777,231 @@ def test_build_dp_dummy_draft_propagates_legacy_planner_descriptor(kv_cache_conf
     )
 
 
+def test_build_dp_dummy_draft_sets_no_ring_slot_for_qsa():
+    from vllm_torchtpu.runner.kv_cache_qsa import NO_RING_SLOT, QsaSideCaches
+
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        _dp_target_bucket=64,
+        _dp_step_max_reqs=16,
+        num_reqs_max_model_len=16,
+        max_num_reqs=16,
+        num_tokens_paddings=[16, 32, 64],
+        device=torch.device("cpu"),
+        uses_mrope=False,
+        _hidden_states_dtype=torch.bfloat16,
+        kv_cache_config=None,
+        pcp_manager=None,
+        _qsa_side_caches=QsaSideCaches([], max_num_reqs=16, num_speculative_tokens=3),
+        sequence_layout_planner=SimpleNamespace(
+            prepare_dummy=lambda **_kw: SimpleNamespace(
+                descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+            )
+        ),
+        _dp_lockstep_enabled=lambda: True,
+    )
+    proposer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=8),
+        model=SimpleNamespace(use_aux_hidden_state=False),
+    )
+
+    dummy = proposer._build_dp_dummy_draft()
+
+    qsa_indices = dummy.chunk.attn_ctx.qsa_raw_ring_indices
+    assert qsa_indices is not None
+    assert torch.equal(qsa_indices, torch.full((16,), NO_RING_SLOT, dtype=torch.int32))
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["reuse_chunk", "rebuild_real", "dummy_no_slot", "dummy_ignores_chunk_indices"],
+)
+def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+    from vllm_torchtpu.runner.kv_cache_qsa import NO_RING_SLOT, QsaSideCaches
+
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer._draft_attn_layer_names = {"draft.attn.0"}
+    rebuilt = torch.tensor([5, 6, -1, -1], dtype=torch.int32)
+    rebuild_calls = []
+
+    def fake_build_qsa(start_index, num_reqs, target_num_reqs):
+        rebuild_calls.append((start_index, num_reqs, target_num_reqs))
+        return rebuilt
+
+    runner = SimpleNamespace(
+        _has_mamba_state=False,
+        _unified_kv_layout=True,
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=4,
+        device=torch.device("cpu"),
+        _attn_metadata_builder_ctx=None,
+        empty_slot_mappings={},
+        _qsa_side_caches=QsaSideCaches([], max_num_reqs=4, num_speculative_tokens=3),
+        _build_qsa_raw_ring_indices=fake_build_qsa,
+    )
+    proposer.runner = runner
+    captured = []
+
+    def fake_build_attention_metadata(**_kwargs):
+        ctx = runner._attn_metadata_builder_ctx
+        captured.append(ctx.qsa_raw_ring_indices)
+        md = AttentionMetadata(
+            input_positions=torch.zeros(2, dtype=torch.int32),
+            block_tables=torch.zeros(1, dtype=torch.int32),
+            seq_lens=ctx.seq_lens,
+            query_start_loc=ctx.query_start_loc,
+            request_distribution=ctx.request_distribution,
+            qsa_raw_ring_indices=ctx.qsa_raw_ring_indices,
+        )
+        return {"draft.attn.0": md}, None
+
+    runner._build_attention_metadata = fake_build_attention_metadata
+    chunk_indices = (
+        torch.tensor([2, 4, -1, -1], dtype=torch.int32)
+        if mode in ("reuse_chunk", "dummy_ignores_chunk_indices")
+        else None
+    )
+    pos_override = (
+        torch.zeros(2, dtype=torch.int32)
+        if mode in ("dummy_no_slot", "dummy_ignores_chunk_indices")
+        else None
+    )
+    chunk = SimpleNamespace(
+        num_reqs=2,
+        start_index=1,
+        query_start_loc_np=np.array([0, 1, 2], dtype=np.int32),
+        attn_ctx=SimpleNamespace(
+            use_max_model_len=True,
+            seq_lens=torch.tensor([2, 3, 0, 0], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+            request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+            qsa_raw_ring_indices=chunk_indices,
+            position_ids_override=pos_override,
+            sequence_layout_descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
+        ),
+    )
+
+    md = proposer._build_draft_attn_metadata(
+        chunk,
+        step_idx=0,
+        seq_lens_delta=0,
+        num_rejected_np=np.zeros(2, dtype=np.int32),
+    )
+
+    assert len(captured) == 1
+    got = md["draft.attn.0"].qsa_raw_ring_indices
+    assert got is captured[0]
+    if mode == "reuse_chunk":
+        assert rebuild_calls == []
+        assert got is chunk_indices
+    elif mode == "rebuild_real":
+        assert rebuild_calls == [(1, 2, 4)]
+        assert got is rebuilt
+    else:
+        assert rebuild_calls == []
+        assert torch.equal(got, torch.full((4,), NO_RING_SLOT, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("use_target_md", [True, False])
+def test_build_draft_attn_metadata_qsa_preserves_ring_indices_across_loop_steps(
+    use_target_md,
+):
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+    from vllm_torchtpu.runner.kv_cache_qsa import QsaSideCaches
+
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer._draft_attn_layer_names = {"draft.attn.0"}
+    ring_indices = torch.tensor([3, 1, -1, -1], dtype=torch.int32)
+    build_calls = []
+
+    runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        _has_mamba_state=False,
+        _unified_kv_layout=False,
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=4,
+        device=torch.device("cpu"),
+        _attn_metadata_builder_ctx=None,
+        empty_slot_mappings={},
+        _qsa_side_caches=QsaSideCaches([], max_num_reqs=4, num_speculative_tokens=3),
+    )
+    proposer.runner = runner
+
+    def fake_build_attention_metadata(**kwargs):
+        build_calls.append(kwargs)
+        ctx = runner._attn_metadata_builder_ctx
+        md = AttentionMetadata(
+            input_positions=torch.zeros(2, dtype=torch.int32),
+            block_tables=torch.zeros(1, dtype=torch.int32),
+            seq_lens=ctx.seq_lens,
+            query_start_loc=ctx.query_start_loc,
+            request_distribution=ctx.request_distribution,
+            qsa_raw_ring_indices=ctx.qsa_raw_ring_indices,
+        )
+        return {"draft.attn.0": md}, None
+
+    runner._build_attention_metadata = fake_build_attention_metadata
+
+    base_seq_lens = torch.tensor([5, 9, 0, 0], dtype=torch.int32)
+    target_entry = AttentionMetadata(
+        input_positions=torch.zeros(2, dtype=torch.int32),
+        block_tables=torch.zeros(1, dtype=torch.int32),
+        seq_lens=base_seq_lens,
+        query_start_loc=torch.tensor([0, 2, 4, 4, 4], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 0, 2], dtype=torch.int32),
+        qsa_raw_ring_indices=ring_indices,
+    )
+    chunk = SimpleNamespace(
+        num_reqs=2,
+        start_index=0,
+        query_start_loc_np=np.array([0, 2, 4], dtype=np.int32),
+        attn_metadata={"draft.attn.0": target_entry} if use_target_md else None,
+        attn_ctx=SimpleNamespace(
+            use_max_model_len=True,
+            seq_lens=base_seq_lens,
+            query_start_loc=torch.tensor([0, 2, 4, 4, 4], dtype=torch.int32),
+            request_distribution=torch.tensor([0, 0, 2], dtype=torch.int32),
+            qsa_raw_ring_indices=ring_indices,
+            position_ids_override=None,
+            sequence_layout_descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
+        ),
+    )
+
+    loop_qsl = torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32)
+    loop_rd = torch.tensor([2, 2, 2], dtype=torch.int32)
+    rej = np.array([1, 0], dtype=np.int32)
+    md0 = proposer._build_draft_attn_metadata(
+        chunk, step_idx=0, seq_lens_delta=0, num_rejected_np=rej
+    )
+    md1 = proposer._build_draft_attn_metadata(
+        chunk,
+        step_idx=1,
+        seq_lens_delta=1,
+        num_rejected_np=rej,
+        loop_query_start_loc=loop_qsl,
+        loop_request_distribution=loop_rd,
+    )
+    md2 = proposer._build_draft_attn_metadata(
+        chunk,
+        step_idx=2,
+        seq_lens_delta=2,
+        num_rejected_np=rej,
+        loop_query_start_loc=loop_qsl,
+        loop_request_distribution=loop_rd,
+    )
+
+    for md in (md0, md1, md2):
+        assert md["draft.attn.0"].qsa_raw_ring_indices is ring_indices
+    assert torch.equal(md1["draft.attn.0"].seq_lens[:2], torch.tensor([5, 10]))
+    assert torch.equal(md2["draft.attn.0"].seq_lens[:2], torch.tensor([6, 11]))
+    # Step 2 must hit _draft_md_cache on both paths instead of rebuilding.
+    assert len(build_calls) == (0 if use_target_md else 2)
+
+
 @pytest.mark.tpu_test
 def test_build_draft_attn_metadata_loop_cache(device):
     """Loop iterations >= 2 must reuse the step-1 metadata objects with only
