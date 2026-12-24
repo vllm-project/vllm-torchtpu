@@ -35,10 +35,12 @@ from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streaming_topk import (
     ORDERED_NEG_INF,
-    RADIX_BUCKETS,
     _ordered_bits,
 )
-from vllm_torchtpu.kernels.deepseek_v41.index_selection.publication import Radix
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.publication import (
+    BLOCK_RADIX_BUCKETS,
+    Radix,
+)
 
 
 def default_blocks(k: int, lanes: int, forced: bool = True) -> int:
@@ -138,7 +140,7 @@ def _selection_plan(
     # that buffer for the scores of the shortlisted children.
     fetched = max(candidates, blocks * (block_size // fetch_block))
     fixed_words = (
-        RADIX_BUCKETS
+        BLOCK_RADIX_BUCKETS
         + blocks
         + max(blocks, candidates, publish)
         + k
@@ -246,7 +248,7 @@ def block_topk(
     # reuse its prefix for coarse maxima and staged folds.
     alignment = pltpu.get_tpu_info().num_lanes
     fixed = (
-        RADIX_BUCKETS
+        BLOCK_RADIX_BUCKETS
         + blocks
         + max(candidates, publish)
         + k
@@ -304,7 +306,7 @@ def block_topk(
         mesh=mesh,
         scratch_types=dict(
             **storage,
-            histogram=pltpu.VMEM((RADIX_BUCKETS,), jnp.int32),
+            histogram=pltpu.VMEM((BLOCK_RADIX_BUCKETS,), jnp.int32),
             block_ids=pltpu.VMEM((blocks,), jnp.int32),
             # Ordered key bits; first holds the published block IDs.
             keys=pltpu.VMEM((max(candidates, publish),), jnp.int32),
