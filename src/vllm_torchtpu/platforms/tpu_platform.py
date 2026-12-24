@@ -861,6 +861,20 @@ class TpuPlatform(Platform):
         # Every EP rank must hold the same placement: a rank that served
         # without it would route to experts its peers no longer hold.
         "TPU_EXPERT_PLACEMENT",
+        # Every EP rank must run the same exchange with the same buffer
+        # sizes, or their collectives no longer match.
+        "TPU_MOE_RAGGED_A2A",
+        "TPU_MOE_SKIP_PADDED_TOKENS",
+        "TPU_MOE_A2A_CAPACITY",
+        "TPU_MOE_A2A_ROUTE_CAPACITY",
+        "TPU_MOE_A2A_SC_DISPATCH",
+        "TPU_MOE_A2A_FP8_DISPATCH",
+        "TPU_MOE_ROUTE_PLAN_KERNEL",
+        "TPU_MOE_A2A_FP8_COMBINE",
+        "USE_MOE_SPARSE_CORE",
+        "ONEHOT_MOE_PERMUTE_THRESHOLD",
+        "TPU_MOE_OWNER_OUTPUT_MODE",
+        "TPU_MOE_DENSE_EXPERT_THRESHOLD",
         # Every rank must select experts the same way.
         "TPU_MOE_ROUTER_SOFTMAX_TOPK",
         # Every TP rank must take the same verify path: the candidate program
