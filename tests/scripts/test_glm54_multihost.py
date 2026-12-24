@@ -1,0 +1,161 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Check each host's GLM Loop command without importing vLLM or touching TPU."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from scripts.glm54_bench import multihost
+
+
+@pytest.fixture
+def model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("LEADER_ADDR", "leader.example")
+    monkeypatch.setenv("HOST_RANK", "0")
+    config = {
+        "model_type": "glm_loop",
+        "text_config": {"model_type": "glm_loop_text", "num_hidden_layers": 78},
+        "quantization_config": {"quant_method": "fp8"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    return tmp_path
+
+
+def _argv(model: Path, mode: str) -> list[str]:
+    return [multihost.__file__, "--mode", mode, "--model", str(model)]
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+def test_multihost_plan(model: Path, mode: str) -> None:
+    prefill = mode == "prefill"
+    hosts, pp, tp, dp, local = (2, 4, 1, 4, 2) if prefill else (4, 1, 2, 16, 4)
+    for rank in range(hosts):
+        plan = json.loads(
+            subprocess.check_output(
+                [sys.executable, *_argv(model, mode), "--dry-run"],
+                env=os.environ | {"HOST_RANK": str(rank)},
+                cwd=model,
+            )
+        )
+        argv, env = plan["argv"], plan["env"]
+        assert argv[3:5] == ["serve", str(model.resolve())]
+        flags = [a.partition("=")[0] for a in argv if a.startswith("--")]
+        assert len(flags) == len(set(flags))
+        assert {
+            "--served-model-name=glm54",
+            "--language-model-only",
+            "--skip-tokenizer-init",
+            "--load-format=auto",
+            "--gpu-memory-utilization=0.9",
+            "--kv-cache-dtype=fp8",
+            "--enable-expert-parallel",
+            "--enable-ep-weight-filter",
+            "--max-model-len=1048576",
+            "--max-num-batched-tokens=1024",
+            "--max-num-seqs=8",
+            f"--pipeline-parallel-size={pp}",
+            f"--tensor-parallel-size={tp}",
+            f"--decode-context-parallel-size={tp}",
+            f"--data-parallel-size={dp}",
+            f"--data-parallel-size-local={local}",
+            "--data-parallel-address=leader.example",
+            "--data-parallel-rpc-port=29500",
+        }.issubset(argv)
+        assert env["TPU_MULTIHOST_BACKEND"] == "mp"
+        assert not {"TPU_NAME", "TPU_WORKER_ID", "TPU_ACCELERATOR_TYPE"}.intersection(
+            env
+        )
+        if rank:
+            assert "--headless" in argv
+            assert f"--data-parallel-start-rank={rank * local}" in argv
+            assert not {"--host", "--port", "--api-server-count"}.intersection(flags)
+        else:
+            assert {"--host=0.0.0.0", "--port=8000", "--api-server-count=1"}.issubset(
+                argv
+            )
+            assert not {"--headless", "--data-parallel-start-rank"}.intersection(flags)
+        buckets = json.loads(argv[argv.index("--compilation-config") + 1])
+        if prefill:
+            assert buckets["compile_sizes"] == [16, 1024]
+            assert "--enable-chunked-prefill" in argv
+            assert "--no-async-scheduling" in argv
+            assert "--speculative-config" not in flags
+            assert env["VLLM_PP_LAYER_PARTITION"] == "26,28,28,24"
+            assert env["TPU_PP_HANDOFF_DEPTH"] == "2"
+            assert env["TPU_PARALLEL_PRECOMPILE"] == "0"
+            assert env["TPU_PRECOMPILE_PEER_REPLAY"] == "0"
+        else:
+            assert buckets["compile_sizes"] == [16, 32, 48, 1024]
+            assert "--async-scheduling" in argv
+            assert "--cp-kv-cache-interleave-size=4" in argv
+            assert "VLLM_PP_LAYER_PARTITION" not in env
+            assert json.loads(argv[argv.index("--speculative-config") + 1]) == {
+                "method": "mtp",
+                "num_speculative_tokens": 5,
+            }
+
+
+def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = json.loads((model / "config.json").read_text())
+    text = cfg["text_config"] | {"quantization_config": cfg["quantization_config"]}
+    (model / "config.json").write_text(json.dumps(text))
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4,4,8,2")
+    args = _argv(model, "decode") + [
+        "--load-format=dummy",
+        "--gpu-memory-utilization=0.75",
+    ]
+    with patch.object(sys, "argv", args), patch.object(os, "execve") as run:
+        multihost.main()
+    _, argv, env = run.call_args.args
+    assert "--load-format=dummy" in argv and "--load-format=auto" not in argv
+    assert "--gpu-memory-utilization=0.75" in argv
+    assert "VLLM_PP_LAYER_PARTITION" not in env
+    root = Path(multihost.__file__).resolve().parents[2]
+    assert env["PYTHONPATH"].split(os.pathsep)[:2] == [str(root / "src"), str(root)]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("HOST_RANK", "-1"), ("HOST_RANK", "2"), ("HOST_RANK", ""), ("LEADER_ADDR", "")],
+)
+def test_invalid_host(model, monkeypatch, capsys, key, value) -> None:
+    monkeypatch.setenv(key, value)
+    args = _argv(model, "prefill") + ["--dry-run"]
+    with patch.object(sys, "argv", args), pytest.raises(SystemExit) as exc:
+        multihost.main()
+    assert exc.value.code == 2
+    assert key in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value", "error"),
+    [
+        ("text_config", "num_hidden_layers", 12, "78-layer"),
+        ("text_config", "num_nextn_predict_layers", 0, "MTP"),
+        ("quantization_config", "quant_method", "int8", "FP8"),
+    ],
+)
+def test_invalid_checkpoint(model, section, key, value, error) -> None:
+    path = model / "config.json"
+    config = json.loads(path.read_text())
+    config[section][key] = value
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match=error):
+        multihost._check_model(model, "decode")
