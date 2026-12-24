@@ -1241,12 +1241,23 @@ def sparse_mla_attention_unified(
             )
         if use_union_prefill:
             plan_ = extra_args[0]
+            max_mean_u = envs.TPU_SPARSE_MLA_UNION_MAX_MEAN_U
+            # Prevent XLA from hoisting `kv_cache.reshape(-1, 144)` across the
+            # `lax.cond` boundary after `scatter_unified`: keeping the 3D
+            # `[num_pages, page_words, 128]` shape on the conditional tuple
+            # preserves exact 128-minor tiling and eliminates a 10.8 ms/layer
+            # 3.26 GB KV-cache re-tiling copy on Cycle 0.
+            kv_cache_read = (
+                jax.lax.optimization_barrier(kv_cache)
+                if (not skip_kv_update and max_mean_u > 0)
+                else kv_cache
+            )
 
             def _run_union_branch():
                 res_u = sparse_mla_union_kernel.sparse_mla_union_prefill(
                     ql_nope,
                     q_pe,
-                    kv_cache,
+                    kv_cache_read,
                     None,
                     topk_idx,
                     block_tables_,
@@ -1290,7 +1301,7 @@ def sparse_mla_attention_unified(
                     q_fb, sk_fb = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
                 res_fb = sparse_mla_ragged_paged_attention(
                     q_fb,
-                    kv_cache,
+                    kv_cache_read,
                     None,
                     tk_fb,
                     block_tables_,
@@ -1310,14 +1321,20 @@ def sparse_mla_attention_unified(
                     return out_fb[..., :lkv_dim], lse_fb
                 return cast(jax.Array, res_fb)[..., :lkv_dim]
 
-            max_mean_u = envs.TPU_SPARSE_MLA_UNION_MAX_MEAN_U
             if max_mean_u > 0:
                 sg_spans = jnp.maximum(
                     plan_.sg_ends - plan_.sg_starts, jnp.int32(0)
                 ).astype(jnp.float32)
-                mean_sg_u = jnp.mean(sg_spans)
+                live_sgs = jnp.maximum(
+                    jnp.sum((sg_spans > 0.0).astype(jnp.float32)), jnp.float32(1.0)
+                )
+                mean_live_sg_u = jnp.sum(sg_spans) / live_sgs
+                token_end_ = query_start_loc_[request_distribution_[2]]
+                use_union_rt = (
+                    token_end_ >= jnp.int32(envs.TPU_SPARSE_MLA_UNION_MIN_TOKENS)
+                ) & (mean_live_sg_u <= jnp.float32(max_mean_u))
                 res_gated = jax.lax.cond(
-                    mean_sg_u <= jnp.float32(max_mean_u),
+                    use_union_rt,
                     _run_union_branch,
                     _run_fallback_branch,
                 )
@@ -2093,9 +2110,16 @@ def sparse_mla_attention(
                 sg_spans = jnp.maximum(
                     plan_.sg_ends - plan_.sg_starts, jnp.int32(0)
                 ).astype(jnp.float32)
-                mean_sg_u = jnp.mean(sg_spans)
+                live_sgs = jnp.maximum(
+                    jnp.sum((sg_spans > 0.0).astype(jnp.float32)), jnp.float32(1.0)
+                )
+                mean_live_sg_u = jnp.sum(sg_spans) / live_sgs
+                token_end_ = query_start_loc_[request_distribution_[2]]
+                use_union_rt = (
+                    token_end_ >= jnp.int32(envs.TPU_SPARSE_MLA_UNION_MIN_TOKENS)
+                ) & (mean_live_sg_u <= jnp.float32(max_mean_u))
                 res_gated = jax.lax.cond(
-                    mean_sg_u <= jnp.float32(max_mean_u),
+                    use_union_rt,
                     _run_union_split,
                     _run_fallback_split,
                 )
