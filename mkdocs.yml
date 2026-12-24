@@ -108,6 +108,7 @@ nav:
   - 'Reference':
     - 'Environment Variables': reference/env_vars.md
     - 'KV Cache Offloading Metrics': reference/kv_offload_metrics.md
+    - 'Segment-Cached Tokenization': reference/segment_tokenize.md
   - 'Roadmap': roadmap.md
 
 validation:
