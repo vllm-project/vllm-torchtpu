@@ -249,8 +249,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_HOST_DFLASH_DEFER_KV_WRITEBACK",
     "TPU_HOST_LOG_GRAPH_INPUTS",
     "TPU_HOST_PREP_REUSE_VERSION",
-    # Engine-core host knobs (request transport).
+    # Engine-core host knobs (request transport, GIL switch interval).
     "TPU_COMPACT_PROMPT_WIRE",
+    "VLLM_TPU_ENGINE_SWITCH_INTERVAL_US",
     "RAY_USAGE_STATS_ENABLED",
     "TPU_NAME",
     "USE_PHASED_PROFILER",

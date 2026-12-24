@@ -240,6 +240,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_merge_multimodal_embeddings",
         "install_compact_prompt_tokens",
         "install_compact_prompt_wire",
+        "set_engine_switch_interval",
         "install_compact_sched_output",
     ]
     assert stages["platform_activation"] == (

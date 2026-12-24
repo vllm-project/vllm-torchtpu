@@ -494,6 +494,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SIBLING_HOLD_MAX_S: float = 4.0
     VLLM_TPU_PAW_LOCAL_REFRESH_STEPS: int = 0
     VLLM_TPU_ENGINE_GC_FREEZE_S: float = 0.0
+    VLLM_TPU_ENGINE_SWITCH_INTERVAL_US: int = 0
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
@@ -3634,6 +3635,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # freeze. 0 (default): off.
     "VLLM_TPU_ENGINE_GC_FREEZE_S": env_nonnegative_float(
         "VLLM_TPU_ENGINE_GC_FREEZE_S", 0.0
+    ),
+    # EngineCore: sys.setswitchinterval in microseconds (set at engine-core
+    # startup, so processes the engine core forks inherit it). A thread that wants
+    # the GIL waits up to this long for a busy thread to drop it, so the busy
+    # loop waits that long on the input thread's per-request work (block
+    # hashing of a long prompt) every time it reacquires the GIL. 0 (default):
+    # Python's default (5000).
+    "VLLM_TPU_ENGINE_SWITCH_INTERVAL_US": env_nonnegative_int(
+        "VLLM_TPU_ENGINE_SWITCH_INTERVAL_US", 0
     ),
     # MiniMax M3 DCP steps of at most this many tokens merge the attention
     # partials with one packed all-to-all instead of an LSE all-gather plus an
