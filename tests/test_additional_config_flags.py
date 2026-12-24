@@ -22,6 +22,7 @@ import pytest
 
 from vllm_torchtpu.additional_config_flags import (
     ATTN_BATCHED_RPA_KEY,
+    DCP_GQA_RS_BF16_KEY,
     DENSE_SEQUENCE_PARALLEL_KEY,
     EMIT_PLACEMENT_KEY,
     MOE_REMOTE_SCATTER_KEY,
@@ -37,6 +38,7 @@ BOOL_KEYS = [
     DENSE_SEQUENCE_PARALLEL_KEY,
     MOE_REMOTE_SCATTER_KEY,
     ATTN_BATCHED_RPA_KEY,
+    DCP_GQA_RS_BF16_KEY,
     EMIT_PLACEMENT_KEY,
 ]
 

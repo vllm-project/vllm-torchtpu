@@ -44,6 +44,19 @@ ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 
+# Opt-in bf16 reduce-scatter for GQA DCP CACHE_ONLY merge in forward_with_dcp.
+# When it helps: under GQA DCP (dcp_world_size > 1) on large [T, H * dcp, D]
+# prefill or high-token buckets where reduce-scatter ICI bytes and the
+# intermediate f32 [T, H * dcp, D] buffer dominate merge time; cuts
+# reduce-scatter traffic in half and skips materializing that f32 buffer while
+# keeping LSE all_gather, logsumexp, and weight > 0 masking in f32.
+# Kept opt-in (default false) so other models, including MLA's existing
+# TPU_DCP_RS_OUT_PRECISION path (weight_in_out_dtype=False default), keep
+# identical f32 multiply/reduce numerics until cross-model GQA DCP evals cover
+# them. Changes the compiled graph, so it stays out of
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+DCP_GQA_RS_BF16_KEY = "tpu_dcp_gqa_rs_bf16"
+
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
 # tokens still need new HBM blocks at admission; it becomes the default (and

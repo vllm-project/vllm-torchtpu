@@ -289,6 +289,7 @@ def forward_with_dcp(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    gqa_rs_bf16: bool = False,
 ) -> torch.Tensor:
     """Two-pass DCP attention forward.
     1. CACHE_ONLY: query is all-gathered by heads to attend every rank's KV
@@ -335,8 +336,14 @@ def forward_with_dcp(
 
     ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
 
+    rs_dtype = ctx_output.dtype if gqa_rs_bf16 else None
     ctx_output, ctx_lse = cp_lse_ag_out_rs(
-        ctx_output, ctx_lse, dcp_group, return_lse=True
+        ctx_output,
+        ctx_lse,
+        dcp_group,
+        return_lse=True,
+        rs_dtype=rs_dtype,
+        weight_in_out_dtype=gqa_rs_bf16,
     )
 
     new_output, new_lse = new_kernel(kv_cache, query, *shared_args)
