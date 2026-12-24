@@ -237,6 +237,9 @@ def _install_scheduler_hooks(sched: Any) -> None:
             sched.reset_prefix_cache = inst_reset
 
 
+_UNSUPPORTED_SCHEDULERS = frozenset({"SrptPrefillScheduler", "PrefillWaveScheduler"})
+
+
 def attach(engine: Any) -> None:
     """Engage deferred block frees for ``engine`` when configured and eligible."""
     if not enabled(engine.vllm_config):
@@ -246,6 +249,14 @@ def attach(engine: Any) -> None:
             "tpu_defer_fin not engaged: model_executor %s does not use "
             "SpinCondition; finished requests are freed as before",
             type(engine.model_executor).__name__,
+        )
+        return
+    sched_name = type(engine.scheduler).__name__
+    if sched_name in _UNSUPPORTED_SCHEDULERS:
+        logger.warning(
+            "tpu_defer_fin not engaged: %s checks free KV blocks before "
+            "super().schedule(); finished requests are freed as before",
+            sched_name,
         )
         return
     if not spin_wait.ensure_spin_wait_installed():
