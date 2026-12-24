@@ -124,8 +124,8 @@ def test_resolve_query_size_and_fused_group_ids():
     [
         # Prefill 64K fast path (resident SC, unwrapped ring)
         (1024, 65536, 2048, 8, None, False, False),
-        # Prefill 131K path (given maxima, wrapped ring)
-        (1024, 131072, 2048, 8, 8, True, False),
+        # Prefill 131K path (given maxima, unwrapped ring: 1024*131072 == 128M)
+        (1024, 131072, 2048, 8, 8, False, False),
         # Prefill 1M path (folded 16->8 maxima, wrapped ring)
         (1024, 1048576, 2048, 16, 8, True, False),
         # Decode DCP2 64K path (resident SC, return_scores=True)
@@ -407,6 +407,7 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
     dummy = SimpleNamespace(
         topk_tokens=8,
         kv_cache_mode="sal",
+        pcp_size=1,
         k_cache=SimpleNamespace(prefix="model.layers.0.self_attn.indexer.k_cache"),
     )
     args = (
