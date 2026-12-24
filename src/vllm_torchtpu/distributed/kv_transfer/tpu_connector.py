@@ -127,10 +127,16 @@ _STAGE3_D5_REGISTRATION_WAIT_S = 5.0
 # tpu_sync GetRequestBlockStatusResponse.Status values reported by the
 # reshard client's get_request_block_status probe.
 _STAGE3_REGISTRY_STATUS_UNKNOWN = 1
+_STAGE3_REGISTRY_STATUS_REGISTERED = 2
+_STAGE3_REGISTRY_STATUS_CLAIMED = 3
 _STAGE3_REGISTRY_STATUS_CANCELLED = 4
 # Deferred-submit re-attempts ride cheap no-forward steps, which can cycle at
 # kHz while a load waits; rate-limit the controller RPCs per parked request.
 _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S = 0.05
+# Registry probe interval for a deferred load held off the step thread
+# (TPU_RAIDEN_STAGE3_REGISTRATION_PROBE); one keys-only RPC per source
+# controller per interval, and an abort of a held load resolves at the next.
+_STAGE3_REGISTRATION_PROBE_INTERVAL_S = 0.005
 _STAGE3_REGISTRATION_CANCELLED_ERROR = "Request block registration was cancelled"
 # Pool selection is vLLM policy expressed as request data: the connector names
 # the manifest tags to move and raiden resolves them against both peers'
@@ -579,7 +585,8 @@ class _Stage3PendingSubmit:
     finish response by at least one producer scheduler step, so a consumer
     query can legitimately arrive first. Instead of spinning the worker step
     in an inline poll, the request is re-attempted once per scheduler step
-    from get_finished() until defer_deadline.
+    from get_finished() until defer_deadline, or, with a registration probe
+    interval, re-issued by the probe thread once the source registry lists it.
     """
 
     req_meta: Any
@@ -596,6 +603,9 @@ class _Stage3PendingSubmit:
     wait_logged: bool = False
     # RPC rate limiting for re-attempts.
     last_attempt_s: float = 0.0
+    # The registration probe has re-issued this load on a registry listing at
+    # least once; a further re-issue is paced like a per-step re-attempt.
+    probe_reissued: bool = False
     # The prepared coordination call, staged once per submission and reused
     # by every re-attempt (_Stage3SubmitTask).
     task: Any = None
@@ -3008,17 +3018,38 @@ class TPURaidenConnectorWorker:
         # hand results back through _stage3_submit_outcomes, drained under
         # _stage3_submit_lock at the top of each poll.
         # queue.Queue for its task tracking: join() fences "every enqueued
-        # submission has appended its outcome".
+        # submission has appended its outcome", except one held for the
+        # registration probe (TPU_RAIDEN_STAGE3_REGISTRATION_PROBE), which
+        # posts it later.
         self._stage3_submit_queue: queue.Queue = queue.Queue()
         self._stage3_submit_lock = threading.Lock()
         self._stage3_submit_outcomes: list[_Stage3SubmitOutcome] = []
         self._stage3_submit_threads: list[threading.Thread] = []
+        # With TPU_RAIDEN_STAGE3_REGISTRATION_PROBE, a deferred load's
+        # missing-registration outcome is held here, off the model-runner
+        # thread, while the probe thread polls the source registry; it is
+        # re-queued once registered, else handed to the mailbox as it came.
+        probe = (
+            not self.is_producer and dist_utils.get_stage3_registration_probe_enabled()
+        )
+        self._stage3_probe_s = _STAGE3_REGISTRATION_PROBE_INTERVAL_S if probe else 0.0
+        if self._stage3_probe_s:
+            self._require_stage3_registration_probe()
+        self._stage3_probe_cv = threading.Condition()
+        self._stage3_probe_held: dict[str, _Stage3SubmitOutcome] = {}
+        self._stage3_probe_thread: threading.Thread | None = None
+        self._stage3_probe_failures = 0
         # Model-runner-thread-only submission lifecycle: deadline per
         # RPC-in-flight request, requests abandoned at that deadline (their
         # late outcomes are discarded), and native terminal records that
         # arrived while the submission RPC was still in flight (replayed once
         # the outcome resolves). Values in the deferred map record whether
-        # the parked terminal was a failure.
+        # the parked terminal was a failure. The one exception: the
+        # registration probe thread reads the first two and refreshes a held
+        # load's present deadline when it re-issues it; the step thread
+        # cannot pop that key first because the wait budget, which bounds a
+        # hold, is capped at the same pull timeout (utils.py
+        # get_stage3_registration_wait_s).
         self._stage3_inflight_submits: dict[str, float] = {}
         self._stage3_abandoned_submits: set[str] = set()
         self._stage3_deferred_native_failures: dict[str, bool] = {}
@@ -6262,10 +6293,166 @@ class TPURaidenConnectorWorker:
                     task()
                     continue
                 outcome = self._execute_stage3_submit(task)
+                if self._stage3_hold_for_registration(outcome):
+                    continue
                 with self._stage3_submit_lock:
                     self._stage3_submit_outcomes.append(outcome)
             finally:
                 self._stage3_submit_queue.task_done()
+
+    @staticmethod
+    def _require_stage3_registration_probe() -> None:
+        from tpu_sync.api.torch import reshard_client
+
+        if not getattr(reshard_client, "SUPPORTS_REQUEST_BLOCK_STATUS", False):
+            raise RuntimeError(
+                "TPU_RAIDEN_STAGE3_REGISTRATION_PROBE needs a tpu_sync reshard "
+                "client with get_request_block_status"
+            )
+
+    def _stage3_hold_for_registration(self, outcome: _Stage3SubmitOutcome) -> bool:
+        """Submit-worker side: holds a deferrable missing-registration outcome
+        for the probe thread instead of posting it to the mailbox."""
+        pending = outcome.task.pending
+        if (
+            not self._stage3_probe_s
+            or outcome.error is None
+            or outcome.task.retry_inline
+            or pending.defer_deadline is None
+            or "Missing producer block registration" not in str(outcome.error)
+            or pending.destination_req_id in self._stage3_finished_loads_pending_cleanup
+            or time.perf_counter() + self._stage3_probe_s >= pending.defer_deadline
+        ):
+            return False
+        pending.last_attempt_s = outcome.attempted_at
+        if not pending.wait_logged:
+            pending.wait_logged = True
+            logger.info(
+                "Stage-3 deferring load until producer request-block "
+                "registrations arrive req_id=%s destination_req_id=%s uuid=%d "
+                "wait_budget_s=%.1f probe_s=%.3f",
+                pending.source_req_id,
+                pending.destination_req_id,
+                pending.uuid,
+                dist_utils.get_stage3_registration_wait_s(),
+                self._stage3_probe_s,
+            )
+        with self._stage3_probe_cv:
+            self._stage3_probe_held[pending.destination_req_id] = outcome
+            if self._stage3_probe_thread is None:
+                self._stage3_probe_thread = threading.Thread(
+                    target=self._stage3_registration_probe_loop,
+                    name=f"raiden-stage3-probe-r{self.tp_rank}",
+                    daemon=True,
+                )
+                self._stage3_probe_thread.start()
+            self._stage3_probe_cv.notify()
+        return True
+
+    def _stage3_registration_probe_loop(self) -> None:
+        while True:
+            with self._stage3_probe_cv:
+                while not self._stage3_probe_held:
+                    self._stage3_probe_cv.wait()
+            time.sleep(self._stage3_probe_s)
+            with self._stage3_probe_cv:
+                held = list(self._stage3_probe_held.values())
+            by_facade: dict[int, list[_Stage3SubmitOutcome]] = {}
+            for outcome in held:
+                by_facade.setdefault(id(outcome.task.facade), []).append(outcome)
+            for group in by_facade.values():
+                try:
+                    self._probe_stage3_held_group(group)
+                except Exception:  # pylint: disable=broad-except
+                    # Keep the thread alive for later loads; this group's
+                    # still-held outcomes resolve on the per-step path.
+                    logger.exception("Stage-3 registration probe pass failed")
+                    with self._stage3_probe_cv:
+                        returned = [
+                            self._stage3_probe_held.pop(
+                                o.task.pending.destination_req_id
+                            )
+                            for o in group
+                            if o.task.pending.destination_req_id
+                            in self._stage3_probe_held
+                        ]
+                    with self._stage3_submit_lock:
+                        self._stage3_submit_outcomes.extend(returned)
+
+    def _probe_stage3_held_group(self, group: list[_Stage3SubmitOutcome]) -> None:
+        """One registry probe for the held loads of one source controller:
+        a registered load is re-queued for its coordination RPC (any held
+        load is, at the per-step re-attempt interval); an aborted,
+        cancelled, expiring or unprobeable one goes to the mailbox unchanged,
+        where the per-step deferred path resolves it."""
+        keys = [(o.task.pending.source_req_id, int(o.task.pending.uuid)) for o in group]
+        statuses: list[int] | None = None
+        failure = None
+        try:
+            statuses = [
+                int(s) for s in group[0].task.facade.get_request_block_status(keys)
+            ]
+        except Exception as exc:  # pylint: disable=broad-except
+            failure = repr(exc)
+        if statuses is not None and len(statuses) != len(keys):
+            failure = f"{len(statuses)} statuses for {len(keys)} keys"
+            statuses = None
+        if failure is not None:
+            # A controller that cannot answer fails every hold, ~one per 50 ms
+            # per waiting load: warn once, count the rest.
+            self._stage3_probe_failures += 1
+            log = logger.warning if self._stage3_probe_failures == 1 else logger.debug
+            log(
+                "Stage-3 registration probe failed (%d so far; later ones at "
+                "debug): %s; %d deferred loads return to per-step re-attempts",
+                self._stage3_probe_failures,
+                failure,
+                len(keys),
+            )
+        now = time.perf_counter()
+        for i, outcome in enumerate(group):
+            pending = outcome.task.pending
+            status = None if statuses is None else statuses[i]
+            give_up = (
+                status is None
+                or status == _STAGE3_REGISTRY_STATUS_CANCELLED
+                or pending.destination_req_id
+                in self._stage3_finished_loads_pending_cleanup
+                or now + self._stage3_probe_s >= pending.defer_deadline
+                # The step thread abandoned the RPC at its deadline: the
+                # mailbox discards the outcome as it does any abandoned one.
+                or pending.destination_req_id not in self._stage3_inflight_submits
+                or pending.destination_req_id in self._stage3_abandoned_submits
+            )
+            registered = status in (
+                _STAGE3_REGISTRY_STATUS_REGISTERED,
+                _STAGE3_REGISTRY_STATUS_CLAIMED,
+            )
+            # Registered: re-issue now (a repeat miss waits out the interval).
+            # Unlisted: re-issue at the per-step path's pace anyway, so a
+            # registry that never lists the request is no slower than it.
+            recent = (
+                now - pending.last_attempt_s
+                < _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S
+            )
+            reissue_now = registered and not pending.probe_reissued
+            if not give_up and recent and not reissue_now:
+                continue
+            with self._stage3_probe_cv:
+                self._stage3_probe_held.pop(pending.destination_req_id, None)
+            if give_up:
+                with self._stage3_submit_lock:
+                    self._stage3_submit_outcomes.append(outcome)
+            else:
+                pending.probe_reissued |= registered
+                pending.dispatched_at = now
+                # A fresh RPC deadline, as a per-step re-dispatch sets: a value
+                # update of the key checked above, which the step thread pops
+                # only at that deadline, held at least the wait budget away.
+                self._stage3_inflight_submits[pending.destination_req_id] = now + float(
+                    dist_utils.get_p2p_wait_pull_timeout()
+                )
+                self._stage3_submit_queue.put(outcome.task)
 
     def _execute_stage3_submit(self, task: _Stage3SubmitTask) -> _Stage3SubmitOutcome:
         """Runs one coordination RPC; safe on any thread.

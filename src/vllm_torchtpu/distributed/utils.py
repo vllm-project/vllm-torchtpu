@@ -130,6 +130,18 @@ def get_stage3_registration_wait_s() -> float:
     return min(val, float(get_p2p_wait_pull_timeout()))
 
 
+def get_stage3_registration_probe_enabled() -> bool:
+    """A submit-side thread probes the source controller's registry for a
+    deferred Stage-3 load's producer registration and re-issues the load as
+    soon as it is registered (off: the load is re-attempted from
+    get_finished(), once per scheduler step, at most every 50 ms). Applies
+    only with deferred submits."""
+    return (
+        get_stage3_deferred_submit_enabled()
+        and envs.TPU_RAIDEN_STAGE3_REGISTRATION_PROBE
+    )
+
+
 def get_stage3_test_registration_delay_s() -> float:
     """TEST-ONLY fault injection: delay the producer's Stage-3 request-block
     registration by this many seconds to widen the out-of-band
