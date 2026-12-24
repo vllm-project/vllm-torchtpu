@@ -427,7 +427,7 @@ def _sc_bitset_dedup_body(
 
     mask_lo = scratch["mask_lo"]  # i32[window_size]
     mask_hi = scratch.get("mask_hi")  # i32[window_size] or None
-    topk_buf = scratch["topk_buf"]  # i32[2, topk] (double-buffered!)
+    topk_buf = scratch["topk_buf"]  # i32[2 * topk] (1D flat double-buffered)
     pt_buf = scratch["pt_buf"]  # i32[padded_pps]
     seq_buf = scratch["seq_buf"]  # i32[128]
     rmax_buf = scratch["rmax_buf"]  # i32[128]
@@ -571,12 +571,17 @@ def _sc_bitset_dedup_body(
 
                 # 2. Double-buffered DMA + scatter for queries [q_start, q_end).
                 n_seg_q = q_end - q_start
-                tk0_off = pl.multiple_of((chunk_base + q_start) * topk, hbm_align)
-                pltpu.make_async_copy(
-                    topk_hbm_ref.at[pl.ds(tk0_off, topk)],
-                    topk_buf.at[0],
-                    dma_sem.at[0],
-                ).start()
+
+                def _tk_copy(q_abs, slot):
+                    src_off = pl.multiple_of(q_abs * topk, hbm_align)
+                    dst_off = pl.multiple_of(slot * topk, hbm_align)
+                    return pltpu.make_async_copy(
+                        topk_hbm_ref.at[pl.ds(src_off, topk)],
+                        topk_buf.at[pl.ds(dst_off, topk)],
+                        dma_sem.at[slot],
+                    )
+
+                _tk_copy(chunk_base + q_start, jnp.int32(0)).start()
 
                 def _scatter_step(step_i, _):
                     q_i = q_start + step_i
@@ -585,17 +590,10 @@ def _sc_bitset_dedup_body(
 
                     @pl.when(step_i + 1 < n_seg_q)
                     def _prefetch_q():
-                        tk_nxt = pl.multiple_of(
-                            (chunk_base + q_i + 1) * topk, hbm_align
-                        )
-                        pltpu.make_async_copy(
-                            topk_hbm_ref.at[pl.ds(tk_nxt, topk)],
-                            topk_buf.at[nxt_s],
-                            dma_sem.at[nxt_s],
-                        ).start()
+                        _tk_copy(chunk_base + q_i + 1, nxt_s).start()
 
-                    buf_ref = topk_buf.at[cur_s]
-                    pltpu.make_async_copy(buf_ref, buf_ref, dma_sem.at[cur_s]).wait()
+                    _tk_copy(chunk_base + q_i, cur_s).wait()
+                    buf_base = pl.multiple_of(cur_s * topk, hbm_align)
 
                     if use_hi:
                         is_hi_q = q_i >= 32
@@ -605,7 +603,7 @@ def _sc_bitset_dedup_body(
                         )
 
                         def _sc_lo(vi):
-                            idx = buf_ref[pl.ds(vi * lanes, lanes)]
+                            idx = topk_buf[pl.ds(buf_base + vi * lanes, lanes)]
                             ok = (idx >= w_lo) & (idx < w_hi)
                             off = jnp.where(ok, idx - w_lo, 0)
                             cur = plsc.load_gather(mask_lo, [off], mask=ok)
@@ -613,7 +611,7 @@ def _sc_bitset_dedup_body(
 
                         def _sc_hi(vi):
                             assert mask_hi is not None
-                            idx = buf_ref[pl.ds(vi * lanes, lanes)]
+                            idx = topk_buf[pl.ds(buf_base + vi * lanes, lanes)]
                             ok = (idx >= w_lo) & (idx < w_hi)
                             off = jnp.where(ok, idx - w_lo, 0)
                             cur = plsc.load_gather(mask_hi, [off], mask=ok)
@@ -631,7 +629,7 @@ def _sc_bitset_dedup_body(
                         )
 
                         def _sc_only_lo(vi):
-                            idx = buf_ref[pl.ds(vi * lanes, lanes)]
+                            idx = topk_buf[pl.ds(buf_base + vi * lanes, lanes)]
                             ok = (idx >= w_lo) & (idx < w_hi)
                             off = jnp.where(ok, idx - w_lo, 0)
                             cur = plsc.load_gather(mask_lo, [off], mask=ok)
@@ -957,7 +955,7 @@ def _prepare_union_plan_sc(
     window_size = UNION_SC_WINDOW if use_hi else UNION_SC_WINDOW * 2
     scratch_types: dict[str, Any] = {
         "mask_lo": pltpu.VMEM((window_size,), jnp.int32),
-        "topk_buf": pltpu.VMEM((2, topk), jnp.int32),
+        "topk_buf": pltpu.VMEM((2 * topk,), jnp.int32),
         "pt_buf": pltpu.VMEM((padded_pps,), jnp.int32),
         "seq_buf": pltpu.VMEM((hbm_align,), jnp.int32),
         "rmax_buf": pltpu.VMEM((hbm_align,), jnp.int32),
