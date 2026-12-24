@@ -1293,7 +1293,7 @@ def test_long_srpt_reads_only_written_blocks_with_shared_prefixes(
     assert trace.first_token_step["l1"] < trace.first_token_step["g0"]
 
 
-@pytest.mark.parametrize("weight", ["0", "1"])
+@pytest.mark.parametrize("weight", ["0", "0.75", "1"])
 def test_long_srpt_weight_puts_a_deep_cached_prompt_first(
     model_dir: str, monkeypatch: pytest.MonkeyPatch, weight: str
 ) -> None:
@@ -1312,9 +1312,10 @@ def test_long_srpt_weight_puts_a_deep_cached_prompt_first(
     # 12K of 12K left orders ahead of 20K of 80K by tokens left alone, and
     # behind it once the prompt length weighs in (12K/12K > 20K/80K).
     deep_first = trace.first_token_step["deep"] < trace.first_token_step["cold"]
-    assert deep_first == (weight == "1")
+    assert deep_first == (weight != "0")
     # By fraction left (weight 1) the running giant is never passed by a cold
-    # prompt, which has all of its tokens left.
+    # prompt, which has all of its tokens left; at 0.75 a 12K cold prompt
+    # (12K^0.25 = 10.5) still passes a giant with 100K of 100K left (17.8).
     cold_first = trace.first_token_step["cold"] < trace.first_token_step["giant"]
-    assert cold_first == (weight == "0")
+    assert cold_first == (weight != "1")
     assert trace.computed["deep"] == 20_000
