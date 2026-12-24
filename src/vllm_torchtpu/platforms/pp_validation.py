@@ -140,6 +140,37 @@ def _refuse_what_slices_do_not_run(vllm_config: Any) -> None:
         )
 
 
+def _uses_multidevice_pallas_ep_kernel() -> bool:
+    """Whether any multi-device Pallas EP kernel requiring a stage mesh is on."""
+    from vllm_torchtpu import envs
+
+    return bool(
+        envs.USE_MOE_FUSED_EP_KERNEL
+        or envs.TPU_USE_ROUTING_MOE
+        or envs.FUSED_MOE_DECODE_KERNEL
+        or envs.USE_MOE_TP_DECODE_KERNEL
+        or envs.TPU_MOE_EP_HIER_RS
+    )
+
+
+def _is_glm_loop_torch_ep_stage(vllm_config: Any) -> bool:
+    """GLM-5.4 Looping PP4 with torch.distributed EP (no multi-device Pallas EP)."""
+    from vllm_torchtpu.models.vllm.glm_loop.config import GLM_LOOP_MODEL_TYPES
+
+    hf_config = vllm_config.model_config.hf_text_config
+    pc = vllm_config.parallel_config
+    return (
+        getattr(hf_config, "model_type", None) in GLM_LOOP_MODEL_TYPES
+        and pc.pipeline_parallel_size >= 4
+        and pc.tensor_parallel_size == 1
+        and pc.prefill_context_parallel_size == 1
+        and pc.decode_context_parallel_size == 1
+        and pc.data_parallel_size > 1
+        and pc.enable_expert_parallel
+        and not _uses_multidevice_pallas_ep_kernel()
+    )
+
+
 def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     """Reject configurations the TPU pipeline-parallel path does not serve.
 
@@ -190,6 +221,7 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         or (
             parallel_config.data_parallel_size > 1
             and parallel_config.enable_expert_parallel
+            and not _is_glm_loop_torch_ep_stage(vllm_config)
         )
     ) and not _torch_tpu_builds_stage_meshes():
         # A stage of several devices builds its meshes, and the hand-off its
