@@ -1323,6 +1323,32 @@ def test_replica_rows_split_evenly_between_the_copies():
             assert np.all((slots[:, k] == held[:, 0]) | (slots[:, k] == held[:, 1]))
 
 
+def test_to_slots_pallas_matches_numpy_reference_at_production_layout():
+    """moe_v2_to_slots matches NumPy at (384, 4), mixed replicas, partial tile."""
+    rng = np.random.default_rng(73)
+    experts, max_replicas = 384, 4
+    # Mixed replica counts 1..4 across >128 experts and >128 flat slots.
+    n_rep = np.array([(e % max_replicas) + 1 for e in range(experts)], dtype=np.int32)
+    table = np.full((experts, max_replicas), -1, dtype=np.int32)
+    next_slot = 0
+    for e in range(experts):
+        for r in range(n_rep[e]):
+            table[e, r] = next_slot
+            next_slot += 1
+    # 1030 * 6 = 6180 pairs (>= 4096 Pallas threshold, not a multiple of 2048 tile).
+    rows, topk, row_base = 1030, 6, 13
+    ids = rng.integers(0, experts, size=(rows, topk), dtype=np.int32)
+    got = np.asarray(
+        jax.jit(layer._to_slots)(
+            jnp.asarray(ids), jnp.asarray(table), jnp.int32(row_base)
+        )
+    )
+    tok = row_base + np.arange(rows, dtype=np.int32)[:, None]
+    rep = np.remainder(tok, n_rep[ids])
+    expected = table[ids, rep]
+    np.testing.assert_array_equal(got, expected)
+
+
 def test_expert_load_counts_the_rows_per_physical_slot():
     """With an accumulator the layer returns it plus this step's rows per
     physical slot, the same on every shard, and the output is unchanged."""

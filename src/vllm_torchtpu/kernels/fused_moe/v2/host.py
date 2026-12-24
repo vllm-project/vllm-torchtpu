@@ -710,7 +710,7 @@ def _per_sub_block(x, window):
     Index arithmetic, not data movement: the sub-block axis is expanded over
     the pairs that share it and merged away again, both inside whatever
     fusion consumes the result. Materialising a ``[.., sub, window, ..]``
-    array instead would pad a 32-wide minor axis out to a 128-lane tile.
+    array instead would pad a `window`-wide (64) minor axis out to a 128-lane tile.
     """
     n_blocks, n_sub = x.shape[:2]
     tail = x.shape[2:]
