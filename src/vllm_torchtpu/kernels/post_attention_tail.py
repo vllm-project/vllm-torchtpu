@@ -63,10 +63,10 @@ def _padded(rows: int, cols: int, itemsize: int) -> int:
 
 
 def vmem_bytes(rows: int, hidden: int, experts: int) -> int:
-    """VMEM bytes of `all_reduce_tail` at these shapes: the partial and the
-    exchange's slots, the outputs and the weights."""
+    """VMEM bytes of `all_reduce_tail` at these shapes: the sum and the
+    exchange's slots, the outputs' staging and the weights."""
     return (
-        2 * _padded(rows, hidden, 2)  # the partial, the residual out
+        _padded(rows, hidden, 2)  # the sum, then the residual
         + staged_tp32.all_reduce_slot_bytes((rows, hidden), jnp.bfloat16)
         + _padded(rows, hidden, 2)  # normalized rows
         + _padded(rows, experts, 2)  # logits
@@ -150,11 +150,15 @@ def _program(
     sg_w_hbm,
     gate_w,
     sg_w,
-    sems,
-    res_out,
     normed,
     logits,
     gate,
+    sems,
+    res_hbm,
+    normed_hbm,
+    logits_hbm,
+    gate_hbm,
+    summed,
 ):
     copies = [
         # The residual waits in `normed` until the norm overwrites it.
@@ -166,14 +170,32 @@ def _program(
     for copy in copies[1:]:
         copy.start(priority=_WEIGHT_DMA_PRIORITY)
     yield
+    # Each output goes to HBM as soon as it is final, under the work after it.
+    outs = [
+        pltpu.make_async_copy(src, dst, sems.at[3 + i])
+        for i, (src, dst) in enumerate(
+            (
+                (summed, res_hbm),
+                (normed, normed_hbm),
+                (gate, gate_hbm),
+                (logits, logits_hbm),
+            )
+        )
+    ]
     copies[0].wait()
-    _residual_norm(res_out, normed, weight, eps)
+    _residual_norm(summed, normed, weight, eps)
+    outs[0].start()
+    outs[1].start()
     copies[1].wait()
     gate[...] = jnp.broadcast_to(_shared_gate(normed, sg_w), gate.shape)
+    outs[2].start()
     copies[2].wait()
     logits[...] = _dot(normed, lambda k: gate_w[k, :], logits.shape[1]).astype(
         logits.dtype
     )
+    outs[3].start()
+    for copy in outs:
+        copy.wait()
 
 
 def all_reduce_tail(
@@ -201,16 +223,26 @@ def all_reduce_tail(
     bf16 = jnp.bfloat16
     out_shapes = ((rows, hidden), (rows, hidden), (rows, experts), (rows, _LANES))
     epilogue = staged_tp32.Epilogue(
-        operands=(residual, norm_weight, gate_weight, shared_gate_weight),
+        operands=(
+            pltpu.with_memory_space_constraint(residual, pltpu.HBM),
+            norm_weight,
+            gate_weight,
+            shared_gate_weight,
+        ),
         in_specs=(hbm, vmem, hbm, hbm),
         scratch_shapes=(
             pltpu.VMEM((hidden, experts), bf16),
             pltpu.VMEM((1, hidden), bf16),
-            pltpu.SemaphoreType.DMA((3,)),
+            pltpu.VMEM((rows, hidden), bf16),  # normalized rows
+            pltpu.VMEM((rows, experts), bf16),  # logits
+            pltpu.VMEM((rows, _LANES), bf16),  # shared gate
+            pltpu.SemaphoreType.DMA((7,)),
         ),
-        out_shapes=tuple(jax.ShapeDtypeStruct(s, bf16) for s in out_shapes),
-        out_specs=(vmem,) * len(out_shapes),
-        sum_into=0,
+        # In HBM, written by the kernel's own DMAs: XLA copies VMEM outputs
+        # out after the kernel, serially (and places unconstrained ones in
+        # VMEM).
+        out_shapes=tuple(pltpu.HBM(s, bf16) for s in out_shapes),
+        out_specs=(hbm,) * len(out_shapes),
         program=functools.partial(_program, eps),
         vmem_limit_bytes=VMEM_LIMIT_BYTES,
     )

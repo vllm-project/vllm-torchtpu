@@ -480,40 +480,46 @@ class Epilogue:
     """Work an `all_reduce` kernel runs on the summed rows, in VMEM, after
     its exchange; its outputs are the kernel's. `operands` (laid out by
     `in_specs`) and VMEM/semaphore `scratch_shapes` are its own; `out_shapes`
-    and `out_specs` the kernel's outputs; the exchange sums into output
-    `sum_into` ([r, h] of the partial's dtype), which the epilogue may then
-    overwrite.
+    and `out_specs` the kernel's outputs. With an epilogue the kernel reads
+    the partial from HBM itself (its DMA rides the entry barrier) and sums
+    it in a VMEM scratch, `summed`.
 
-    program(*operand_refs, *scratch_refs, *out_refs) is a generator: the code
-    before its first yield runs at kernel entry, beside the exchange (start
-    DMAs there: the exchange moves VMEM blocks only, so HBM is idle); the rest
-    runs once every lane has its sum, and returns."""
+    program(*operand_refs, *scratch_refs, *out_refs, summed) is a generator:
+    the code before its first yield runs at kernel entry, beside the exchange
+    (start DMAs there: the exchange moves VMEM blocks only, so HBM is idle);
+    the rest runs once every lane has its sum in `summed`, which it may
+    overwrite, and returns. Outputs in HBM (`pltpu.HBM` shapes, `pl.ANY`
+    specs) written by the program's own DMAs spare XLA's serial copies out of
+    VMEM after the kernel."""
 
     operands: tuple
     in_specs: tuple
     scratch_shapes: tuple
     out_shapes: tuple
     out_specs: tuple
-    sum_into: int
     program: Callable
     vmem_limit_bytes: int
 
 
 def _all_reduce_kernel(row, x_ref, *refs, width, stages, lanes, epilogue=None):
-    prog = None
+    prog = x_copy = None
     if epilogue is None:
         o_ref, rcv, rs_send, rs_recv, ag_send, ag_recv = refs
     else:
         n_in, n_out = len(epilogue.operands), len(epilogue.out_shapes)
         ep_in, ep_out = refs[:n_in], refs[n_in : n_in + n_out]
-        rcv, rs_send, rs_recv, ag_send, ag_recv, *ep_scratch = refs[n_in + n_out :]
-        o_ref = ep_out[epilogue.sum_into]
-        prog = epilogue.program(*ep_in, *ep_scratch, *ep_out)
+        rest = refs[n_in + n_out :]
+        rcv, rs_send, rs_recv, ag_send, ag_recv, o_ref, x_sem, *ep_scratch = rest
+        prog = epilogue.program(*ep_in, *ep_scratch, *ep_out, o_ref)
+        x_copy = pltpu.make_async_copy(x_ref, o_ref, x_sem.at[0])
+        x_copy.start()
     _, npeer = _stage_layout(stages)
     barrier = _signal_peers(row, npeer)
     if prog is not None:
         next(prog)  # the epilogue's DMAs, under the exchange
-    o_ref[...] = x_ref[...]
+        x_copy.wait()
+    else:
+        o_ref[...] = x_ref[...]
     pl.semaphore_wait(barrier, npeer)
     r = o_ref.shape[0] // lanes
 
@@ -643,12 +649,16 @@ def all_reduce(
     ] * 4
     vmem_limit = _VMEM_LIMIT_BYTES
     if epilogue is not None:
-        if epilogue.out_shapes[epilogue.sum_into] != out_shape:
-            raise ValueError("an Epilogue sums into an output of the partial's shape")
-        in_specs += list(epilogue.in_specs)
+        # In HBM: an XLA copy into VMEM would run before the kernel, unhidden.
+        operands = (pltpu.with_memory_space_constraint(x, pltpu.HBM),)
+        in_specs = [pl.BlockSpec(memory_space=pl.ANY), *epilogue.in_specs]
         operands += tuple(epilogue.operands)
         out_shape, out_specs = tuple(epilogue.out_shapes), tuple(epilogue.out_specs)
-        scratch += list(epilogue.scratch_shapes)
+        scratch += [
+            pltpu.VMEM(x.shape, x.dtype),  # the sum
+            pltpu.SemaphoreType.DMA((1,)),  # the partial's copy into it
+            *epilogue.scratch_shapes,
+        ]
         vmem_limit = epilogue.vmem_limit_bytes
     return pl.pallas_call(
         functools.partial(
