@@ -476,6 +476,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS: str = ""
     TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "64-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
@@ -3572,6 +3573,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 4 steps x 16 heads x T x 128 bf16 of VMEM: meant for small T). "" = off.
     "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE": env_str(
         "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE", ""
+    ),
+    # `<lo>-<hi>:<n>` items (`,` or `;`): pairs sends of a token count in an
+    # interval exchange a step's blocks with the sibling core in n head chunks
+    # (each merged and sent on as it lands) instead of 4 (same bits).
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS", ""
     ),
     # MiniMax M3 DCP over several KV heads: decode steps (4-bit caches, fp8
     # decode QK, TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS) whose token count

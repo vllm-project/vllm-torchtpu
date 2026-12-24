@@ -111,9 +111,11 @@ def _table():
     return msa_dcp_merge_rh.layout_table(jax.devices()[:N])
 
 
-def _run(args, send, defer=False, send_first=False, early=False, stage=False):
+def _run(args, send, defer=False, send_first=False, early=False, stage=False,
+         chunks=None):
     """``send``: None (attention, then the one-hop merge), "raw" or "pairs"
-    (`defer` / `send_first` / `early` / `stage`: the `DcpSend` fields)."""
+    (`defer` / `send_first` / `early` / `stage` / `chunks`: the `DcpSend`
+    fields)."""
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     rh_table = _table()
     # The served configuration: pairs only where the table pairs a chip's cores.
@@ -132,7 +134,7 @@ def _run(args, send, defer=False, send_first=False, early=False, stage=False):
         order = msa_dcp_send_merge.head_order(rank[0], rh_table, G * HG, G, N)
         spec = msa_dcp_send_merge.spec(
             "x", N, pairs=send == "pairs", defer=defer, send_first=send_first,
-            early=early, stage=stage,
+            early=early, stage=stage, chunks=chunks,
         )
         sel_rot = jnp.take(ins[0], order, axis=1)
         out, lse, *sent = _attend(
@@ -232,6 +234,19 @@ def test_send_merge_pairs_early_same_bits(served, reqs):
 
 
 @needs_8_tpu
+@pytest.mark.parametrize("reqs", [4, 12, 16])
+def test_send_merge_pair_chunks_same_bits(served, reqs):
+    """Pairs exchanging a step's blocks in 1 / 2 head chunks
+    (`DcpSend.chunks`): the bits of 4."""
+    args = _inputs(reqs, seed=reqs + 7)
+    jax.clear_caches()
+    ref = _run(args, send="pairs", defer=True)
+    for chunks in (1, 2):
+        got = _run(args, send="pairs", defer=True, chunks=chunks)
+        np.testing.assert_array_equal(ref, got)
+
+
+@needs_8_tpu
 @pytest.mark.parametrize("reqs", [2, 4, 16])
 def test_send_merge_stage_same_bits(served, reqs):
     """Raw sends from per-step copies, retired at the call's end
@@ -261,6 +276,10 @@ def test_early_stage_apply(monkeypatch):
     assert not msa_dcp_send_merge.spec("x", N, pairs=True, early=True).early
     assert not msa_dcp_send_merge.spec("x", N, pairs=True, stage=True).stage
     assert msa_dcp_send_merge.spec("x", N, stage=True).stage
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS",
+                        "96-128:1", raising=False)
+    assert msa_dcp_send_merge.pair_chunks(96) == 1
+    assert msa_dcp_send_merge.pair_chunks(64) == msa_attention_lse.DCP_PAIR_CHUNKS
 
 
 def test_order_ends_with_own_head():

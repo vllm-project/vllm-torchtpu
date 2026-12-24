@@ -2510,6 +2510,12 @@ def _store_unaligned_rows(o_ref, start, rows, packed, out):
     )
 
 
+# Head chunks of a `DcpSend.pairs` step's exchange with the sibling core: a
+# chunk is merged (and leaves for its owner) while the next ones land
+# (`DcpSend.chunks`'s default).
+DCP_PAIR_CHUNKS = 4
+
+
 class DcpSend(NamedTuple):
     """A one-call decode call that also sends each finished head block of
     its partial (and LSE) to the block's owner in a DCP group of `dcp` ranks
@@ -2541,6 +2547,9 @@ class DcpSend(NamedTuple):
     # whose output buffer it reuses; the drain retires them all
     # (`_dcp_send_blocks`; `msa_dcp_send_merge.stage_applies`).
     stage: bool = False
+    # `pairs`: head chunks of a step's exchange with the sibling core
+    # (`msa_dcp_send_merge.pair_chunks`).
+    chunks: int = DCP_PAIR_CHUNKS
 
 
 # The barrier semaphore of `dcp_send` calls (the DCP merges' and the TP
@@ -2549,9 +2558,6 @@ class DcpSend(NamedTuple):
 DCP_SEND_COLLECTIVE_ID = 0
 # The DMA queue of `dcp_send`'s head-block copies.
 DCP_SEND_PRIORITY = 0
-# Head chunks of a `DcpSend.pairs` step's exchange with the sibling core: a
-# chunk is merged (and leaves for its owner) while the next ones land.
-DCP_PAIR_CHUNKS = 4
 
 
 def _attention_call(
@@ -2894,7 +2900,7 @@ def _attention_call(
             num_q_heads, num_heads, dcp_send)
         assert not dcp_send.pairs or (
             num_heads == 2 * local and num_q_heads // num_heads * 2 == dcp_send.dcp
-            and local % DCP_PAIR_CHUNKS == 0
+            and local % dcp_send.chunks == 0
         ), "dcp_send pairs: two head blocks a KV head, a KV head a chip, whole chunks"
         assert not (dcp_send.pairs and dcp_send.stage), "dcp_send stage: raw sends"
     q_manual = bool(
@@ -3194,7 +3200,7 @@ def _dcp_pair_scratch(
         pltpu.VMEM((2 * local, pl.cdiv(num_tokens, _LANES) * _LANES), jnp.float32),
         pltpu.SemaphoreType.DMA((2, heads_per_step, 2)),  # sibling copy sent
         # Sibling copy received: its lse, then each head chunk of its o.
-        pltpu.SemaphoreType.DMA((2, heads_per_step, 1 + DCP_PAIR_CHUNKS)),
+        pltpu.SemaphoreType.DMA((2, heads_per_step, 1 + spec.chunks)),
         *keep,
     )
 
@@ -3269,8 +3275,8 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
     keep_o, keep_l = keep if keep else (None, None)
     me = head_ref[1]
     local = recv.shape[1]
-    n_chunk = local // DCP_PAIR_CHUNKS
-    chunks = [pl.ds(c * n_chunk, n_chunk) for c in range(DCP_PAIR_CHUNKS)]
+    n_chunk = local // spec.chunks
+    chunks = [pl.ds(c * n_chunk, n_chunk) for c in range(spec.chunks)]
     chip, core = jax.lax.div(me, 2), jax.lax.rem(me, 2)
     sib = me + 1 - 2 * core
     parity = jax.lax.rem(step, 2)

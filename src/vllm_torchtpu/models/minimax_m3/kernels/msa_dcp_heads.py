@@ -645,6 +645,7 @@ def _dcp_attend(
                 send_first=msa_dcp_send_merge.pair_send_first_applies(q_all.shape[0]),
                 early=msa_dcp_send_merge.pair_early_applies(q_all.shape[0]),
                 stage=msa_dcp_send_merge.stage_applies(q_all.shape[0]),
+                chunks=msa_dcp_send_merge.pair_chunks(q_all.shape[0]),
             ),
             msa_dcp_send_merge.head_order(
                 rank, rh_table, q_all.shape[1], num_kv_heads, dcp

@@ -59,6 +59,7 @@ DEFER_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER"
 SEND_FIRST_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST"
 EARLY_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY"
 STAGE_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE"
+CHUNKS_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS"
 DCP = 8
 _LANES = 128
 
@@ -159,6 +160,24 @@ def stage_applies(num_tokens: int) -> bool:
     return any(lo <= num_tokens <= hi for lo, hi in spans)
 
 
+def pair_chunks(num_tokens: int) -> int:
+    """Head chunks of a pairs step's exchange with the sibling core at
+    `num_tokens` (`msa_attention_lse.DcpSend.chunks`, same bits;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS ``<lo>-<hi>:<n>`` items, read
+    at trace time; else `msa_attention_lse.DCP_PAIR_CHUNKS`)."""
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS.replace(";", ",")
+    for item in filter(None, (x.strip() for x in spec.split(","))):
+        span, sep, n = item.partition(":")
+        lo, _, hi = span.partition("-")
+        if not (sep and n.isdigit() and lo.isdigit() and hi.isdigit()):
+            raise ValueError(f"{CHUNKS_ENV}={item!r}: want <lo>-<hi>:<n>")
+        if int(lo) <= num_tokens <= int(hi):
+            return int(n)
+    return msa_attention_lse.DCP_PAIR_CHUNKS
+
+
 def order_table(table, num_q_heads: int, num_kv_heads: int, dcp: int) -> np.ndarray:
     """int32 ``[dcp, G]``: the order in which each rank attends the KV heads,
     ending with its own (rank ``r``'s head blocks are KV head ``r // blocks``'s).
@@ -223,12 +242,13 @@ def tight_vmem_applies(num_tokens: int) -> bool:
 def spec(
     axis: str, dcp: int, pairs: bool = False, tight_vmem: bool = True,
     defer: bool = False, send_first: bool = False, early: bool = False,
-    stage: bool = False,
+    stage: bool = False, chunks: int | None = None,
 ) -> msa_attention_lse.DcpSend:
     return msa_attention_lse.DcpSend(
         dcp=dcp, axis=axis, pairs=pairs, tight_vmem=tight_vmem,
         defer=pairs and defer, send_first=pairs and defer and send_first,
         early=pairs and defer and early, stage=not pairs and stage,
+        chunks=msa_attention_lse.DCP_PAIR_CHUNKS if chunks is None else chunks,
     )
 
 
