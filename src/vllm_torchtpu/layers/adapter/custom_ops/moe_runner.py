@@ -30,6 +30,9 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
     adaptive_fused_moe_supported,
 )
 from vllm_torchtpu.layers.adapter import expert_placement
+from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+    optimization_barrier_op,
+)
 from vllm_torchtpu.layers.adapter.fused_moe_decode import (
     RUNNER_ARMED_ATTR,
     RUNNER_MAX_TOKENS_ATTR,
@@ -95,6 +98,8 @@ class VllmMoERunner(MoERunner):
         # a placed layer loads its experts in slot order.
         expert_placement.apply(self)
         self.capture_fn = None
+        # Built here because Dynamo cannot trace the op's first-use build.
+        self._shared_output_fence = optimization_barrier_op()
 
     @property
     def capture_fn(self) -> Callable[[torch.Tensor], None] | None:
@@ -180,6 +185,47 @@ class VllmMoERunner(MoERunner):
             or routing_moe_supported(owner)
             or _upstream_fused_output_is_reduced(self)
         )
+
+    @property
+    def _fences_shared_output(self) -> bool:
+        """Whether the shared-expert output is fenced from the add that
+        consumes the routed output.
+
+        On the expert-parallel GMM path the routed output comes back through
+        the asynchronous SparseCore combine and then the reduce-scatter.
+        Unfenced, XLA fuses the shared expert's down projection into the
+        elementwise add after the reduce-scatter, so the matmul runs after
+        both. Fenced, it is an independent op that the scheduler can place
+        while the combine is in flight. The kernels excluded here run the
+        exchange inside one program, so there is no window for the matmul to
+        fill, and the fence would only add a round trip of the output through
+        HBM.
+        """
+        if (
+            self.shared_experts is None
+            or not self.moe_config.moe_parallel_config.use_ep
+            or not envs.USE_MOE_SPARSE_CORE
+        ):
+            return False
+        owner = self._quant_method
+        return not (
+            fused_moe_ep_supported(owner)
+            or adaptive_fused_moe_supported(owner)
+            or routing_moe_supported(owner)
+            or moe_tp_decode_supported(owner)
+        )
+
+    def _maybe_reduce_shared_expert_output(
+        self,
+        shared_output: torch.Tensor | None,
+        fused_output_is_reduced: bool | None = None,
+    ) -> torch.Tensor | None:
+        shared_output = super()._maybe_reduce_shared_expert_output(
+            shared_output, fused_output_is_reduced
+        )
+        if shared_output is not None and self._fences_shared_output:
+            shared_output = self._shared_output_fence(shared_output)
+        return shared_output
 
     @property
     def picks_experts_in_route(self) -> bool:
