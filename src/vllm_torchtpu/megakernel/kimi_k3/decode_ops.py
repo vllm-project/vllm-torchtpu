@@ -60,36 +60,6 @@ from vllm_torchtpu.megakernel.kimi_k3.program import TP_SIZE, VOCAB, kernel_modu
 logger = init_logger(__name__)
 
 AXIS = "tp"
-# The carried-commit verify takes these small KDA families as one operand
-# (pack_families): with its post-state buffer and commit rows it would
-# otherwise exceed Torch's 64 operands.
-PACKED_KDA_FAMILIES = ("k_a_log", "k_conv", "k_dt", "k_norm")
-
-
-def pack_families(arrays: Sequence[jax.Array]) -> jax.Array:
-    """``arrays`` (one leading layer axis) as one uint8 ``[layers, bytes]``:
-    each layer's bytes of each array in turn."""
-    return jnp.concatenate(
-        [
-            jax.lax.bitcast_convert_type(a, jnp.uint8).reshape(a.shape[0], -1)
-            for a in arrays
-        ],
-        axis=-1,
-    )
-
-
-def unpack_families(packed: jax.Array, specs) -> list[jax.Array]:
-    """:func:`pack_families` undone; ``specs`` the arrays' ``(shape, dtype)``."""
-    arrays, start = [], 0
-    for shape, dtype in specs:
-        itemsize = jnp.dtype(dtype).itemsize
-        size = math.prod(shape[1:]) * itemsize
-        raw = packed[:, start : start + size].reshape(
-            *shape, *((itemsize,) if itemsize > 1 else ())
-        )
-        arrays.append(jax.lax.bitcast_convert_type(raw, dtype))
-        start += size
-    return arrays
 
 
 def decode_batch_sizes(max_num_seqs: int) -> tuple[int, ...]:
@@ -221,6 +191,9 @@ def decode_options(batch_size: int) -> dict:
     }
 
 
+_AWAITS_DRAFT = "K3 decode: a carried commit's rows await the draft (PendingCarry)"
+
+
 class DecodeOps:
     """Decoder weights, KDA slots and the step ops over vLLM's unified pools.
 
@@ -232,7 +205,8 @@ class DecodeOps:
     the plain step donates too. Plain decode donates pools and slots. A
     verifier donates the pools but keeps the input state banks alive until the
     post-acceptance commit donates and re-adopts them. At
-    ``KernelConfig.kda_carried_commit_shapes`` the recurrent commit waits in
+    ``KernelConfig.kda_carried_commit_shapes`` the recurrent commit (at
+    ``kda_carried_conv_shapes`` the convolution commit too) waits in
     ``_carried`` instead: reading ``slots`` commits it first (:meth:`flush_kda`).
     """
 
@@ -302,17 +276,16 @@ class DecodeOps:
         self.names: tuple[str, ...] = ()
         self._banks: list[torch.Tensor] = []  # the KDA banks (slots)
         # A deferred-states verify's recurrent post-states (post_state_buffer), a
-        # chained one's convolution post-states (conv_post_state_buffer), its
+        # chained one's convolution post-states (conv_post_state_buffer), and the
         # stacked weight families and weights in the stack's own layouts by name
-        # (_deferred_operands).
+        # of the deferred-states and carried-commit verifies (_native_weights).
         self.post_states: torch.Tensor | None = None
         self.conv_post_states: torch.Tensor | None = None
         self._stacked: tuple[torch.Tensor, ...] = ()
         # A carried-commit verify's recurrent post-states (carried_state_buffer)
-        # and its packed KDA families (_carried_operands).
+        # and its convolution post-states (carried_conv_buffer).
         self.carried_states: torch.Tensor | None = None
-        self._packed_kda: torch.Tensor | None = None
-        self._packed_kda_specs: tuple = ()
+        self.carried_conv_states: torch.Tensor | None = None
         self._native: dict[str, torch.Tensor] = {}
         self.unified_pools: list[torch.Tensor] = []  # bound by use_unified_pools
         self.pool_map: tuple[int, ...] | None = None  # MLA layer -> unified pool index
@@ -349,17 +322,36 @@ class DecodeOps:
             and (requests, rows_per) in settings.kda_carried_commit_shapes
         )
 
+    def _carries_kda_conv(self, requests: int, rows_per: int) -> bool:
+        """Whether that verify carries its convolution commit too
+        (``kda_carried_conv_shapes``)."""
+        return (
+            self._carries_kda_commit(requests, rows_per)
+            and (requests, rows_per) in kernel_config.active().kda_carried_conv_shapes
+        )
+
     def flush_kda(self) -> None:
-        """Commit a carried-commit verify's accepted recurrent post-states to
-        their slots."""
+        """Commit a carried-commit verify's accepted recurrent (and carried
+        convolution) post-states to their slots."""
         if self._carried is None:
             return
-        (requests, _), rows = self._carried
-        (recurrent,) = self._build_kda_flush(requests)(
-            self._banks[1], self.carried_state_buffer(), rows
-        )
+        (requests, rows_per), rows = self._carried
+        if rows is None:
+            raise RuntimeError(_AWAITS_DRAFT)
+        if self._carries_kda_conv(requests, rows_per):
+            banks = self._build_kda_conv_flush(requests)(
+                *self._banks,
+                self.carried_conv_buffer(),
+                self.carried_state_buffer(),
+                rows,
+            )
+        else:
+            (recurrent,) = self._build_kda_flush(requests)(
+                self._banks[1], self.carried_state_buffer(), rows
+            )
+            banks = (self._banks[0], recurrent)
         self._carried = None
-        self._banks = [self._banks[0], recurrent]
+        self._banks = list(banks)
 
     def _build_kda_flush(self, requests: int) -> Any:
         key = ("kda_flush", requests)
@@ -388,6 +380,36 @@ class DecodeOps:
             )
         return self._ops[key]
 
+    def _build_kda_conv_flush(self, requests: int) -> Any:
+        """:meth:`_build_kda_flush` of both banks (``kda_carried_conv_shapes``)."""
+        key = ("kda_conv_flush", requests)
+        if key not in self._ops:
+            paged = self.paged
+
+            def body(conv, recurrent, conv_posts, posts, rows):
+                targets, sources = rows[0, :requests], rows[0, requests:]
+                banks = paged._commit_selected_rows_pipelined(
+                    conv[0],
+                    recurrent[0],
+                    conv_posts[0],
+                    posts[0],
+                    targets,
+                    sources,
+                    recurrent.shape[1] // self.attention_dp,
+                )
+                return tuple(bank[None] for bank in banks)
+
+            self._ops[key] = register_op(
+                f"pallas::k3_kda_conv_flush_{requests}",
+                self.mesh,
+                body,
+                (P(AXIS),) * 5,
+                (P(AXIS),) * 2,
+                donate_argnums=(0, 1),
+                export_key=repr(key),
+            )
+        return self._ops[key]
+
     def carried_state_buffer(self) -> torch.Tensor:
         """The recurrent post-states buffer of the carried-commit verifies,
         rows enough for the largest; the verify op writes it in place and
@@ -399,6 +421,18 @@ class DecodeOps:
                 (rows, KDA_LAYERS, 3, 128, 128), self._banks[1].dtype
             )(self._banks[1])
         return self.carried_states
+
+    def carried_conv_buffer(self) -> torch.Tensor:
+        """The convolution post-states buffer of the verifies that carry their
+        convolution commit (``kda_carried_conv_shapes``), as
+        :meth:`carried_state_buffer`."""
+        if self.carried_conv_states is None:
+            shapes = kernel_config.active().kda_carried_conv_shapes
+            rows = max(r * k for r, k in shapes)
+            (self.carried_conv_states,) = self._build_carried_zeros(
+                (rows, *self._banks[0].shape[2:]), self._banks[0].dtype
+            )(self._banks[0])
+        return self.carried_conv_states
 
     def _null_carried_rows(self, requests: int) -> torch.Tensor:
         """A carried-commit verify's rows with nothing carried (null entries)."""
@@ -591,25 +625,20 @@ class DecodeOps:
         stacked = {n for family in STACKED_FAMILIES for n in family}
         return tuple(n for n in self.names if n not in stacked)
 
-    def _deferred_operands(
-        self, chained_rows: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, ...]:
-        """A deferred-states verify's operands: :meth:`_operands` with each
-        :data:`STACKED_FAMILIES` group as one operand after the other weights
-        (concatenated on the layer axis, read in place: the stack's
-        ``stacked_norms``), the post-state buffer after the banks and,
-        chained, the convolution post-state buffer after it and the last
-        verify's rows (:meth:`verify_batched`) after the index cache. The
-        families and the final norm are FP32, exact converts made once: a
-        BF16 ``[layers, 1, hidden]`` parameter's device layout tiles eight
-        layers' rows together, so the stack's per-layer row copies
-        took a relayout copy of each family every step (FP32 rows are
-        untiled), and the final norm lands in the attention norm's buffer.
-        Kimi-K3.1's packed MLA norms are FP32 ``[MLA layers, lanes]`` rows
-        too, read in place under both names (their BF16 slices took a
-        relayout copy each). ``k_conv`` and ``k_dt`` (FP32) come with their
-        3-row axis padded to the 4-row tile: their parameters' device layout
-        tiles another axis, so each step took a relayout copy of each."""
+    def _native_weights(self) -> tuple[torch.Tensor, ...]:
+        """The weight operands of the verifies that defer or carry their KDA
+        states: :data:`STACKED_FAMILIES` groups each as one operand after the
+        other weights (concatenated on the layer axis, read in place: the
+        stack's ``stacked_norms``). The families and the final norm are FP32,
+        exact converts made once: a BF16 ``[layers, 1, hidden]`` parameter's
+        device layout tiles eight layers' rows together, so the stack's
+        per-layer row copies took a relayout copy of each family every step
+        (FP32 rows are untiled), and the final norm lands in the attention
+        norm's buffer. Kimi-K3.1's packed MLA norms are FP32 ``[MLA layers,
+        lanes]`` rows too, read in place under both names (their BF16 slices
+        took a relayout copy each). ``k_conv`` and ``k_dt`` (FP32) come with
+        their 3-row axis padded to the 4-row tile: their parameters' device
+        layout tiles another axis, so each step took a relayout copy of each."""
         if not self._stacked:
             stacked = []
             for family in STACKED_FAMILIES:
@@ -641,11 +670,24 @@ class DecodeOps:
                     ),
                 )
             self._stacked = tuple(stacked)
-        operands = self._operands()
-        count = len(self.names)
         return (
             *(self._native.get(n, self.weights[n]) for n in self._deferred_names()),
             *self._stacked,
+        )
+
+    def _deferred_operands(
+        self, chained_rows: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, ...]:
+        """A deferred-states verify's operands: :meth:`_operands` with the
+        weights in :meth:`_native_weights`' forms, the post-state buffer after
+        the banks and, chained, the convolution post-state buffer after it and
+        the last verify's rows (:meth:`verify_batched`) after the index
+        cache."""
+        weights = self._native_weights()
+        operands = self._operands()
+        count = len(self.names)
+        return (
+            *weights,
             *operands[count : count + 2],
             self.post_state_buffer(),
             *(() if chained_rows is None else (self.conv_post_state_buffer(),)),
@@ -653,46 +695,25 @@ class DecodeOps:
             *(() if chained_rows is None else (chained_rows,)),
         )
 
-    def _pack_kda_families(self) -> tuple[torch.Tensor, tuple]:
-        """The :data:`PACKED_KDA_FAMILIES` as one operand (packed once, by an
-        op) and their per-rank ``(shape, dtype)``."""
-        if self._packed_kda is None:
-            from torch_tpu._internal.pallas.pallas import TORCH_TO_JAX_DTYPE_MAP
-
-            family = [self.weights[n] for n in PACKED_KDA_FAMILIES]
-            self._packed_kda_specs = tuple(
-                (tuple(w.shape[1:]), TORCH_TO_JAX_DTYPE_MAP[w.dtype]) for w in family
-            )
-            pack = register_op(
-                "pallas::k3_kda_family_pack",
-                self.mesh,
-                lambda *arrays: (pack_families([a[0] for a in arrays])[None],),
-                (P(AXIS),) * len(family),
-                (P(AXIS),),
-            )
-            (self._packed_kda,) = pack(*family)
-        return self._packed_kda, self._packed_kda_specs
-
-    def _carried_names(self) -> tuple[str, ...]:
-        return tuple(n for n in self.names if n not in PACKED_KDA_FAMILIES)
-
-    def _carried_operands(self, rows: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def _carried_operands(
+        self, rows: torch.Tensor, conv: bool = False
+    ) -> tuple[torch.Tensor, ...]:
         """A carried-commit verify's operands: :meth:`_operands` with the
-        :data:`PACKED_KDA_FAMILIES` as one operand after the other weights,
-        the banks without its own carried commit applied, then the post-state
-        buffer and ``rows``, the carried commit's. A chained verify's states
-        are committed first (:meth:`settle_states`)."""
+        weights in :meth:`_native_weights`' forms, the banks without its own
+        carried commit applied, then the post-state buffer, with ``conv`` the
+        convolution post-state buffer, and ``rows``, the carried commit's. A
+        chained verify's states are committed first (:meth:`settle_states`)."""
         self.settle_states()
-        packed, _ = self._pack_kda_families()
+        weights = self._native_weights()
         if any(bank is None for bank in self._banks):
             raise RuntimeError(
                 "a verify's deferred KDA states were not committed (AcceptedStates)"
             )
         return (
-            *(self.weights[n] for n in self._carried_names()),
-            packed,
+            *weights,
             *self._banks,
             self.carried_state_buffer(),
+            *((self.carried_conv_buffer(),) if conv else ()),
             rows,
             *self.unified_pools,
             *(() if self.index_cache is None else (self.index_cache,)),
@@ -933,6 +954,7 @@ class DecodeOps:
         deferred_states: tuple[tuple[int, int], ...] = (),
         aux_reads=None,
         following: dict | None = None,
+        draft_decided: tuple[tuple[int, int], ...] = (),
     ) -> list:
         """The configured primary decoder graphs, using shape-only operands.
         ``synthetic_rates``: the rates, or ``drafts -> rates`` (per draft
@@ -943,9 +965,11 @@ class DecodeOps:
         whose (non-block) op defers its recurrent KDA states (to the draft, or
         chained to the next verify, :meth:`chains_states`, which also compiles
         the commit :meth:`settle_states` runs). ``aux_reads``: as
-        :meth:`verify_batched`'s, for the greedy batched verifies. ``following``:
-        by shape, the :class:`FollowingCall` a chained verify's op runs
-        (:meth:`verify_batched`'s ``then``), compiled in it."""
+        :meth:`verify_batched`'s, for the greedy batched verifies. ``following``: by
+        shape, the :class:`FollowingCall` a chained verify's op runs
+        (:meth:`verify_batched`'s ``then``), compiled in it.
+        ``draft_decided``: the batched verify shapes whose greedy carried
+        commit the draft decides (:meth:`verify_batched`'s ``draft_decides``)."""
         from vllm_torchtpu.megakernel.compilation import CompileCall
 
         operands = self._operands()
@@ -1040,9 +1064,22 @@ class DecodeOps:
             leading = None
             if carried:
                 null_rows = self._null_carried_rows(requests)
-                leading = self._carried_operands(null_rows)
+                carried_conv = self._carries_kda_conv(requests, rows_per)
+                leading = self._carried_operands(null_rows, carried_conv)
                 calls.append(
                     CompileCall(
+                        self._build_kda_conv_flush(requests),
+                        (
+                            *self._banks,
+                            self.carried_conv_buffer(),
+                            self.carried_state_buffer(),
+                            null_rows,
+                        ),
+                        {},
+                        priority=0,
+                    )
+                    if carried_conv
+                    else CompileCall(
                         self._build_kda_flush(requests),
                         (self._banks[1], self.carried_state_buffer(), null_rows),
                         {},
@@ -1076,6 +1113,7 @@ class DecodeOps:
                     not sampled and deferred,
                     not sampled and carried,
                     None if sampled else aux_reads,
+                    not sampled and carried and (requests, rows_per) in draft_decided,
                 )
                 then = None if sampled else (following or {}).get((requests, rows_per))
                 if single:
@@ -1364,6 +1402,7 @@ class DecodeOps:
         defer_states=False,
         carry_states=False,
         aux_reads=None,
+        draft_decides=False,
         program=False,
     ) -> Any:
         """A speculative verify of ``requests`` sequences of ``rows_per``
@@ -1387,7 +1426,9 @@ class DecodeOps:
         ``carry_states``: the same outputs, the post-states in
         :meth:`carried_state_buffer`, for the next verify of the shape to read
         where they are: its operands are :meth:`_carried_operands`, and the
-        commit rows they end with are carried in (paged.carry_kda_states).
+        commit rows they end with are carried in (paged.carry_kda_states);
+        at :meth:`_carries_kda_conv` shapes the convolution post-states too,
+        in :meth:`carried_conv_buffer`, before the rows.
         Chained (:meth:`chains_states`), it also takes the last verify's rows,
         whose requests in the same rows continue from their post-states there,
         and leaves the convolution states uncommitted too, in the donated
@@ -1398,10 +1439,21 @@ class DecodeOps:
                 "a verify either defers its states to the draft or carries them"
             )
         chained = defer_states and self.chains_states(requests, rows_per)
+        carried_conv = carry_states and self._carries_kda_conv(requests, rows_per)
+        if draft_decides and not (
+            carried_conv
+            and (requests, rows_per)
+            in kernel_config.active().verify_lm_head_draft_shapes
+        ):
+            raise ValueError(
+                "the draft decides only a verify_lm_head_draft_shapes carried commit"
+            )
         key = ("verify", aux_layers, requests, rows_per, control.key(), synthetic_rates)
         key += ("block",) if block else ()
         key += ("defer_states",) if defer_states else ()
         key += ("carry_states",) if carry_states else ()
+        key += ("carried_conv",) if carried_conv else ()
+        key += ("draft_decides",) if draft_decides else ()
         key += ("chained",) if chained else ()
         key += (("aux_reads", aux_reads),) if aux_reads is not None else ()
         if key in self._ops:
@@ -1416,8 +1468,19 @@ class DecodeOps:
             sequence_rows=rows_per,
             aux_hidden_layers=tuple(aux_layers),
         )
+        # The stack lands the aux rows in request order itself.
+        group_aux = (
+            self.attention_dp == 2
+            and aux_reads is not None
+            and (requests, rows_per)
+            in kernel_config.active().verify_aux_group_rows_shapes
+        )
         if aux_reads is not None:
             options["aux_reads"] = aux_reads
+        if group_aux:
+            options["aux_group_rows"] = True
+        if draft_decides:  # the draft projects the rows (PendingCarry)
+            options["final_rows"] = True
         pool_map, owner_table = self.pool_map, self.owner_table
         pools = len(self.unified_pools)
         index = int(self.index_cache is not None)
@@ -1435,39 +1498,44 @@ class DecodeOps:
             and (requests, rows_per)
             in kernel_config.active().verify_logits_transpose_shapes
         )
+        # The stack's aux copies land the rows in request order there.
+        (megakernel,) = kernel_modules("decode_megakernel")
+        aux_group_major = (
+            self.attention_dp == 2
+            and (requests, rows_per) in megakernel.AUX_GROUP_MAJOR_SHAPES
+        )
+        if aux_group_major:
+            options["aux_group_major"] = True
 
-        if defer_states:  # _deferred_operands
+        native = defer_states or carry_states  # _native_weights
+        if native:
             names = self._deferred_names()
             count = len(names) + len(STACKED_FAMILIES)
-        packed_specs = ()
-        if carry_states:  # _carried_operands
-            names = self._carried_names()
-            count = len(names) + 1
-            _, packed_specs = self._pack_kda_families()
 
         def body(*args):
             weights = {name: args[i][0] for i, name in enumerate(names)}
             post_states = {}
-            if defer_states:  # the post-state buffer follows the banks
+            if native:
                 for stacked, family in zip(
                     args[len(names) : count], STACKED_FAMILIES, strict=True
                 ):
                     weights.update((name, stacked[0]) for name in family)
+            if defer_states:  # the post-state buffer follows the banks
                 post_states = {"recurrent_post_states": args[count + 2][0]}
                 if chained:  # the convolution post-state buffer follows it
                     post_states["convolution_post_states"] = args[count + 3][0]
                 args = args[: count + 2] + args[count + 3 + chained :]
             # The carried verify's post-state buffer and rows follow the banks.
             if carry_states:
-                packed = unpack_families(args[count - 1][0], packed_specs)
-                weights.update(zip(PACKED_KDA_FAMILIES, packed, strict=True))
                 post_states = {"recurrent_post_states": args[count + 2][0]}
-                carried_rows = args[count + 3][0]
-                args = args[: count + 2] + args[count + 4 :]
+                if carried_conv:
+                    post_states["convolution_post_states"] = args[count + 3][0]
+                carried_rows = args[count + 3 + carried_conv][0]
+                args = args[: count + 2] + args[count + 4 + carried_conv :]
             if chained:  # the last verify's rows follow the index cache
                 post_states["post_state_rows"] = args[-2][0]
                 args = args[:-2] + args[-1:]
-            if defer_states and PACKED_NORMS in weights:  # (_deferred_operands)
+            if native and PACKED_NORMS in weights:  # (_native_weights)
                 norms = weights.pop(PACKED_NORMS)
                 weights.update(m_qnorm=norms, m_knorm=norms)
             weights = unpack_mla_norms(weights)
@@ -1488,7 +1556,7 @@ class DecodeOps:
             if order is not None:
                 operands = tuple(operand[order] for operand in operands)
             if carry_states:
-                recurrent, post_states["carried_sources"] = paged.carry_kda_states(
+                carried = paged.carry_kda_states(
                     recurrent,
                     post_states["recurrent_post_states"],
                     carried_rows,
@@ -1496,7 +1564,15 @@ class DecodeOps:
                     attention_dp=self.attention_dp,
                     sequence_rows=rows_per,
                     sequence_parallel_size=options.get("sequence_parallel_size", 4),
+                    conv=(conv, post_states["convolution_post_states"])
+                    if carried_conv
+                    else None,
                 )
+                if carried_conv:
+                    conv, recurrent, post_states["carried_sources"] = carried
+                    old_conv = conv
+                else:
+                    recurrent, post_states["carried_sources"] = carried
                 old_recurrent = recurrent
             logits, aux, conv, recurrent, pool, *committed = paged.decode_paged(
                 weights,
@@ -1511,19 +1587,30 @@ class DecodeOps:
                 index_cache=index_cache,
                 **options,
                 **post_states,
-                **({"stacked_norms": STACKED_FAMILIES} if defer_states else {}),
+                **({"stacked_norms": STACKED_FAMILIES} if native else {}),
             )
+            output = logits
+            if draft_decides:  # the rows, in the stack's order, for the draft
+
+                def logits():
+                    projected = jnp.dot(
+                        output, weights["lm_head"], preferred_element_type=jnp.float32
+                    )
+                    return from_dp_group_rows(projected, self.attention_dp)
+
             if placed is not None:
-                logits = (
-                    from_dp_group_rows(logits, self.attention_dp)
-                    if transpose_logits
-                    else logits[placed]
-                )
-                aux = (
-                    from_dp_group_rows(aux, self.attention_dp, axis=1)
-                    if transpose_aux
-                    else aux[:, placed]
-                )
+                if not draft_decides:
+                    output = logits = (
+                        from_dp_group_rows(logits, self.attention_dp)
+                        if transpose_logits
+                        else logits[placed]
+                    )
+                if not (aux_group_major or group_aux):
+                    aux = (
+                        from_dp_group_rows(aux, self.attention_dp, axis=1)
+                        if transpose_aux
+                        else aux[:, placed]
+                    )
             decisions, conv, recurrent, *deferred = self._finish_verify(
                 control,
                 old_conv,
@@ -1540,10 +1627,11 @@ class DecodeOps:
                 False,
                 drafts,
                 defer_states or carry_states,
-                chained,
+                chained or carried_conv,
+                draft_decides,
             )
             return (
-                logits[None],
+                output[None],
                 aux,
                 decisions,
                 conv[None],
@@ -1555,14 +1643,16 @@ class DecodeOps:
 
         post = defer_states or carry_states
         # The sharded operands.
-        held = count + 2 + post + carry_states + chained + pools + index
+        held = count + 2 + post + carry_states + carried_conv + chained + pools + index
         in_specs = (P(AXIS),) * (held + chained) + (P(AXIS) if block else P(),)
         out_specs = (P(AXIS), P(), P(), P(AXIS), P(AXIS)) + (P(AXIS),) * (
-            pools + index + 2 * post + chained
+            pools + index + 2 * post + carried_conv + chained - draft_decides
         )
         # The carried rows are read, not donated (a null set is reused).
         donated = tuple(
-            i for i in range(count, held) if not (carry_states and i == count + 3)
+            i
+            for i in range(count, held)
+            if not (carry_states and i == count + 3 + carried_conv)
         )
         export_key = repr(
             (
@@ -1581,6 +1671,8 @@ class DecodeOps:
             + (("block",) if block else ())
             + (("defer_states",) if defer_states else ())
             + (("carry_states",) if carry_states else ())
+            + (("carried_conv",) if carried_conv else ())
+            + (("draft_decides",) if draft_decides else ())
             + (("chained",) if chained else ())
         )
         parts = ShardedProgram(
@@ -1607,7 +1699,9 @@ class DecodeOps:
 
     def _build_verify_then(self, verify: ShardedProgram, then: FollowingCall) -> Any:
         """One op running ``verify``'s program and then ``then.fn`` on its
-        logits, aux rows and decisions: one device program for both."""
+        logits, aux rows and decisions: one device program for both. The op
+        returns the verify's other outputs, not those three (a returned output
+        is copied out of the program), then ``then``'s."""
         key = ("verify_then", verify.export_key, then.key)
         if key not in self._ops:
             count = len(verify.in_specs)
@@ -1622,14 +1716,14 @@ class DecodeOps:
             def fn(*args):
                 outputs = mapped(*args[:count])
                 logits, aux, decisions = outputs[:3]
-                return (*outputs, *then.fn(aux, logits, decisions, *args[count:]))
+                return (*outputs[3:], *then.fn(aux, logits, decisions, *args[count:]))
 
             self._ops[key] = register_grouped_global_op(
                 f"{verify.name}_{then.name}",
                 self.mesh,
                 fn,
                 verify.in_specs + then.in_specs,
-                verify.out_specs + then.out_specs,
+                verify.out_specs[3:] + then.out_specs,
                 donate_argnums=verify.donated + tuple(count + i for i in then.donated),
                 export_key=repr((verify.export_key, then.key)),
             )
@@ -1651,6 +1745,7 @@ class DecodeOps:
         row_slots=None,
         aux_reads=None,
         then: FollowingCall | None = None,
+        draft_decides=False,
     ):
         """Batched verify/accept/commit with only persistent state live out:
         ``(logits, aux, decisions, accepted)``. ``defer_states`` (attention
@@ -1658,7 +1753,8 @@ class DecodeOps:
         states the next op commits (the DP2 draft), else None; at
         :meth:`chains_states` shapes None, the states left for the next
         verify. Otherwise a greedy verify of ``kda_carried_commit_shapes``
-        carries its recurrent commit to the next one (:meth:`flush_kda`).
+        carries its recurrent commit (at :meth:`_carries_kda_conv` shapes the
+        convolution commit too) to the next one (:meth:`flush_kda`).
         ``packet``: what :meth:`_build_verify_metadata` returns for ``(ids,
         state, modes)``, built by the caller's op (not with ``bank``).
         ``row_slots``: each plan row's KDA slot (the host's plan); a chained
@@ -1671,10 +1767,15 @@ class DecodeOps:
         what that device's reader takes: read it only there.
         ``then`` (a chained verify): the op runs it after the verify, in one
         device program (:meth:`_build_verify_then`), and returns
-        ``then.finish`` of its outputs instead."""
+        ``then.finish`` of its outputs instead. ``draft_decides``
+        (the draft's ``decides_verify``): a carried commit's verify returns its
+        final rows for ``logits`` and leaves its greedy decisions and commit
+        rows to the draft: ``accepted`` is a :class:`PendingCarry`."""
         block = bank is not None
         shape = (requests, rows_per)
         carry = not (block or defer_states) and self._carries_kda_commit(*shape)
+        carried_conv = carry and self._carries_kda_conv(*shape)
+        draft_decides = carry and draft_decides
         if packet is None:
             (packet,) = self._build_verify_metadata(
                 control, requests, rows_per if block else 0
@@ -1691,6 +1792,7 @@ class DecodeOps:
             defer_states,
             carry,
             aux_reads,
+            draft_decides,
         )
         op = self._build_verify_batched(*verify_args)
         chained = defer_states and self.chains_states(requests, rows_per)
@@ -1718,23 +1820,38 @@ class DecodeOps:
                 if self._carried is not None
                 else self._null_carried_rows(requests)
             )
+            if rows is None:
+                raise RuntimeError(_AWAITS_DRAFT)
             self._carried = None
-            operands = self._carried_operands(rows)
+            operands = self._carried_operands(rows, carried_conv)
         elif defer_states:
             operands = self._deferred_operands(chained_rows)
         else:
             operands = self._operands()
-        sharded, aux, decisions, conv, recurrent, *pools = self._run(
-            op, requests * rows_per, *operands, packet, *followed
-        )
-        if then is not None:
+        outputs = self._run(op, requests * rows_per, *operands, packet, *followed)
+        if then is not None:  # (_build_verify_then: not the logits, aux, decisions)
+            sharded = aux = decisions = None
+            conv, recurrent, *pools = outputs
             followed = pools[-len(then.out_specs) :]
             pools = pools[: -len(then.out_specs)]
+        else:
+            sharded, aux, decisions, conv, recurrent, *pools = outputs
         accepted = None
         if carry:
-            *pools, self.carried_states, rows = pools  # the buffer, written in place
+            if draft_decides:  # the conv buffer, written in place; the draft's rows
+                *pools, self.carried_states, self.carried_conv_states = pools
+                rows = None
+            elif carried_conv:  # the buffers, written in place
+                *pools, self.carried_states, self.carried_conv_states, rows = pools
+            else:
+                *pools, self.carried_states, rows = pools
             self._adopt(conv, recurrent, pools)
             self._carried = (shape, rows)
+            if draft_decides:
+                accepted = PendingCarry(
+                    self._banks[0].shape[1] // self.attention_dp,
+                    lambda rows: self._decide_carried(shape, rows),
+                )
             return sharded, aux, decisions, accepted
         if defer_states:
             if chained:
@@ -1757,6 +1874,13 @@ class DecodeOps:
 
     def _adopt_recurrent(self, recurrent) -> None:
         self._banks[1] = recurrent
+
+    def _decide_carried(self, shape: tuple[int, int], rows: torch.Tensor) -> None:
+        """The draft's rows of the last verify's carried commit (PendingCarry)."""
+        carried = self._carried
+        if carried is None or carried[0] != shape or carried[1] is not None:
+            raise RuntimeError("K3 decode: no carried commit awaits the draft's rows")
+        self._carried = (shape, rows)
 
     def _build_verify_metadata(self, control, requests, rows_per=0):
         """Keep the verifier within Torch's 64-operand limit. With ``rows_per``,
@@ -1826,15 +1950,21 @@ class DecodeOps:
         drafts=None,
         defer_states=False,
         chained=False,
+        draft_decides=False,
     ):
         """Acceptance and the accepted rows' KDA commit: ``(decisions, conv,
         recurrent)``. ``defer_states`` (attention DP2, null commits skipped):
         only the convolution states are committed; the recurrent bank comes
         back as it was, followed by ``new_recurrent`` and the rows' ``[targets
         | sources]`` for :class:`AcceptedStates`. ``chained``
-        (:meth:`DecodeOps.chains_states`): the convolution bank comes back as
-        it was too, ``new_conv`` before the rows, for the next verify to read
-        or :meth:`DecodeOps.settle_states` to commit."""
+        (:meth:`DecodeOps.chains_states`, or a carried convolution commit):
+        the convolution bank comes back as it was too, ``new_conv`` before the
+        rows, for the next verify to read or :meth:`DecodeOps.settle_states`
+        (:meth:`DecodeOps.flush_kda`) to commit. ``draft_decides`` (a carried
+        commit at ``KernelConfig.verify_lm_head_draft_shapes``): ``logits`` is
+        a callable returning them, called only for a step with sampled rows
+        (:func:`sampling.draft_decided_acceptance`), and the rows are left out:
+        the DP2 draft decides them (:class:`PendingCarry`)."""
         from vllm_torchtpu.megakernel.kimi_k3 import sampling
 
         requests = modes.shape[0]
@@ -1849,7 +1979,20 @@ class DecodeOps:
             and (requests, rows_per)
             in kernel_config.active().verify_greedy_reduce_shapes
         )
-        if drafts is not None:
+        if draft_decides:
+            if drafts is not None:
+                raise ValueError("a block verify decides its rows itself")
+            decisions = sampling.draft_decided_acceptance(
+                logits,
+                tokens.reshape(requests, rows_per),
+                positions.reshape(requests, rows_per)[:, 0],
+                modes,
+                control.sampling(plan),
+                synthetic_rates=synthetic_rates,
+                flat_gather=flat_gather,
+                one_reduce=one_reduce,
+            )
+        elif drafts is not None:
             decisions = sampling.block_verify(
                 logits,
                 drafts,
@@ -1871,6 +2014,10 @@ class DecodeOps:
                 flat_gather=flat_gather,
                 one_reduce=one_reduce,
             )
+        if draft_decides:  # the DP2 draft's argmax decides the rows (PendingCarry)
+            if not (defer_states and chained):
+                raise ValueError("the draft decides only a carried commit's rows")
+            return decisions, conv, recurrent, new_recurrent, new_conv
         targets = slots.reshape(requests, rows_per)[:, 0]
         # The native custom call finishes before this consumer can write the
         # donated banks. It never aliases its temporary outputs to the banks.
@@ -1925,10 +2072,23 @@ class DecodeOps:
         return decisions, conv, recurrent
 
 
-# Weight families a deferred-states verify takes as one operand a group (stacked,
-# exact FP32 converts), so its post-state buffers and a chained verify's rows fit
-# Torch's 64-operand limit; the stack reads each family at its offset
-# (stacked_norms).
+@dataclasses.dataclass
+class PendingCarry:
+    """A carried-commit verify's accepted rows, decided by the DP2 draft that
+    follows it (``KernelConfig.verify_lm_head_draft_shapes``): the draft op
+    takes ``bank`` (the KDA slots a DP group) to build each rank's ``[targets |
+    sources]`` as :meth:`DecodeOps._finish_verify` does from the decisions
+    (``dspark_dp2.make_control_update``'s ``carry_bank``) and hands them to
+    ``adopt``. Until then the carried commit cannot be flushed."""
+
+    bank: int
+    adopt: Callable[[torch.Tensor], None]
+
+
+# Weight families a deferred-states or carried-commit verify takes as one operand
+# a group (stacked, exact FP32 converts), so its post-state buffers, a chained
+# verify's rows and a carried verify's commit rows fit Torch's 64-operand limit;
+# the stack reads each family at its offset (stacked_norms).
 STACKED_FAMILIES = (("attn_norm", "ffn_norm", "attn_res", "mlp_res"),)
 
 

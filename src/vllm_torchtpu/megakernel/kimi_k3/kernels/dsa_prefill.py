@@ -32,22 +32,35 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
 _ROPE = slice(512, 576)  # the latent row's rope lanes
 
 
-def index_keys(x, latent, wk_t, knorm, *, rope_probe: bool, eps: float):
+def index_keys(x, latent, wk_t, knorm, *, rope_probe: bool, eps: float, projection=None, square_sums=None):
     """``(bytes uint8 [T, 128], exponents uint8 [T])``: the index keys of
     rows ``x`` (``[T, hidden]``, the MLA layer's normalized input) whose
     compressed KV is ``latent`` (``[T, 576]``), with the key projection
     ``wk_t`` (``[hidden, 128]``, ``x -> k``) and the key LayerNorm ``knorm``
-    (``[2, 128]``: weight, bias)."""
-    if rope_probe:
-        rope = latent[:, _ROPE]
-        projected = jnp.concatenate((rope, -rope), axis=-1)
+    (``[2, 128]``: weight, bias). ``projection``: ``(product, sums)``, the
+    key projection's F32 product and the rows' sums of its BF16 values, if
+    computed elsewhere (then ``x``, ``wk_t`` and ``rope_probe`` are unused).
+    ``square_sums``: a function giving the rows' sums of squares of ``[T,
+    128]`` F32 values, for the norm's variance (else XLA's)."""
+    if projection is not None:
+        product, sums = projection
+        key = product.astype(jnp.bfloat16).astype(jnp.float32)
+        mean = sums[:, None] / key.shape[-1]
     else:
-        projected = jax.lax.dot_general(
-            x, wk_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
-        ).astype(jnp.bfloat16)
-    key = projected.astype(jnp.float32)
-    centered = key - jnp.mean(key, axis=-1, keepdims=True)
-    variance = jnp.mean(centered * centered, axis=-1, keepdims=True)
+        if rope_probe:
+            rope = latent[:, _ROPE]
+            projected = jnp.concatenate((rope, -rope), axis=-1)
+        else:
+            projected = jax.lax.dot_general(
+                x, wk_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            ).astype(jnp.bfloat16)
+        key = projected.astype(jnp.float32)
+        mean = jnp.mean(key, axis=-1, keepdims=True)
+    centered = key - mean
+    if square_sums is None:
+        variance = jnp.mean(centered * centered, axis=-1, keepdims=True)
+    else:
+        variance = square_sums(centered)[:, None] / centered.shape[-1]
     normed = centered * jax.lax.rsqrt(variance + eps)
     weight, bias = (knorm[i].astype(jnp.float32) for i in range(2))
     return dsa_cache.quantize_index_keys((normed * weight + bias).astype(jnp.bfloat16))
@@ -89,17 +102,22 @@ def commit_index_pages(index, key_bytes, exponents, table, page_tokens: int, own
     return index
 
 
-def index_query(q_c, wq_t, x, wv_t):
+def index_query(q_c, wq_t, x, wv_t, products=None):
     """``(q f32 [R, 32, 128], w f32 [R, 32])``: rows ``q_c`` (the normalized
     query latent, ``[R, 1536]``) through the index heads ``wq_t`` (``[1536,
     32 * 128]``) as FP8 values with each head's power-of-two scale, and the
     head weights of rows ``x`` (the MLA layer's normalized input) through
     ``wv_t`` (``[hidden, 32]``) rounded to BF16, times ``32^-0.5`` rounded to
-    BF16, with the head's scale and ``128^-0.5`` folded in."""
-    q = jax.lax.dot_general(q_c, wq_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    BF16, with the head's scale and ``128^-0.5`` folded in. ``products``:
+    ``(query, weights)``, each F32 product if computed elsewhere (then its
+    two operands are unused), else None."""
+    q, v = (None, None) if products is None else products
+    if q is None:
+        q = jax.lax.dot_general(q_c, wq_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
     q = q.astype(jnp.bfloat16).astype(jnp.float32).reshape(-1, INDEX_HEADS, INDEX_DIM)
     q, scale = dsa_cache.quantize_index_queries(q)
-    v = jax.lax.dot_general(x, wv_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    if v is None:
+        v = jax.lax.dot_general(x, wv_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
     v = (v.astype(jnp.bfloat16).astype(jnp.float32) * INDEX_HEADS**-0.5).astype(jnp.bfloat16)
     return q, v.astype(jnp.float32) * scale * INDEX_DIM**-0.5
 

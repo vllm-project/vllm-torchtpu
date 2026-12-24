@@ -58,6 +58,7 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels import (
     dsa_prefix_exchange,
     kda_mxu,
     mla_sparse_prefill,
+    xla_forms,
 )
 from vllm_torchtpu.megakernel.kimi_k3.kernels import prefill_megakernel as k
 from vllm_torchtpu.megakernel.kimi_k3.kernels.rank_loader import (
@@ -83,8 +84,6 @@ KDA_EARLY_COLUMNS = 1024  # q, k and v's first 256
 KDA_INPUT_BEHIND = 6
 KDA_OUTPUT_BEHIND = 4
 KDA_OUTPUT_LEAD = 8
-KDA_EARLY_POPS_FIRST = 1
-KDA_EARLY_POPS_AFTER = 6
 # The LLO scheduler's room for potential register dependencies in the KDA layer
 # kernel (Mosaic flag): 3 packs it into fewer bundles than libtpu's default.
 KDA_REGISTER_DEPENDENCY_ROOM = 3
@@ -178,6 +177,16 @@ def _kda_edge_schedule(step, sizes, *, ring, block_tiles):
     return current, unit_tiles, unit_base, gathering, gather_block, reducing, reduce_block
 
 
+def _kda_edge_table(sizes, steps, *, ring, block_tiles):
+    """``_kda_edge_schedule`` of each of ``steps`` grid steps, then the
+    ``reducing`` and ``reduce_block`` of the step after it: ``[9, steps]``
+    int32, which a grid step reads instead of computing its schedule."""
+    with jax.ensure_compile_time_eval():
+        values = _kda_edge_schedule(jnp.arange(steps + 1, dtype=jnp.int32), sizes, ring=ring, block_tiles=block_tiles)
+        rows = [value[:steps] for value in values] + [value[1:] for value in values[-2:]]
+        return jnp.stack([row.astype(jnp.int32) for row in rows])
+
+
 def _kda_tile_shares(sizes, lengths, *, ring, blocks, block_tiles, groups):
     """``(lo, hi)``: each grid step's share ``[lo, hi)`` of the ``groups *
     block_tiles * sizes[p - 1]`` tiles that phase ``p`` (``lengths[p]``
@@ -251,10 +260,10 @@ def _kda_mix_shapes(stripe):
 
 
 def _kda_layer_kernel(
-    slot_ref, segment_ref, active_ref, tables_ref, length_ref, replace_ref, shares_ref,
+    slot_ref, segment_ref, active_ref, tables_ref, length_ref, replace_ref, shares_ref, gather_rows_ref,
     prefix_ref, blocks_ref, folded_ref, norm_ref,
     gate_family_ref, fb_family_ref, proj_family_ref, conv_family_ref,
-    alog_family_ref, dt_family_ref, kda_norm_family_ref,
+    alog_family_ref, dt_family_ref, kda_norm_family_ref, rate_family_ref,
     rec_in_ref, hist_in_ref, output_family_ref,
     normalized_ref, gathered_ref, attended_ref, rec_out_ref, hist_out_ref,
     final_ref, rec_at_ref, hist_at_ref, partial_ref,
@@ -263,7 +272,7 @@ def _kda_layer_kernel(
     """One KDA layer of a stage rank's four head groups, pipelined like the
     slice layer (``k._kda_layer_body``) over units of ``unit`` SP blocks:
     grid step ``s`` runs ring step ``s % ring`` of block ``s // ring``'s
-    window all-gather, the share ``shares_ref[:, s]`` (``_kda_tile_shares``)
+    window all-gather, the share ``shares_ref[:2, s]`` (``_kda_tile_shares``)
     of unit ``s // (ring * unit) - 1``'s KDA tiles and the reduce-scatter of
     block ``s // ring - 2 * unit`` (whose
     first partial reads start a grid step early: ``k._half_reduce_step``'s
@@ -273,10 +282,12 @@ def _kda_layer_kernel(
     (``partial_ref`` ``[4, T, hidden]``), which the reduce-scatter sums.
     ``unit_sizes`` (``_kda_edge_units``): units of these many blocks
     instead, in the phases of ``_kda_phase_lengths``; each head group runs
-    the same tiles in the same order. The four groups' update-rate columns
-    sit at lanes ``3 g`` of one ``[hidden, 128]`` weight (built at step 0),
-    and the unit's first group computes every group's update rates of a tile
-    in one product (``kda_prefill_tiled_body``'s ``rates``). The next
+    the same tiles in the same order, and ``shares_ref[2:, s]`` holds step
+    ``s``'s schedule (``_kda_edge_table``). Every rank's head groups' update-rate
+    columns sit in one ``[hidden, 128]`` weight (``rank_loader.kda_rate_weight``:
+    rank r's group g at lanes ``3 (4 r + g)``): the rank computes every
+    group's update rates of its rows as it normalizes them, and they travel
+    with the rows (``kda_prefill_tiled_body``'s ``rates``). The next
     group's weights load under each group's last tile of a unit and the
     first group's from step 0 (``kda_prefill_tiled_body``'s
     ``next_group``); the units ``continues`` (``_kda_continued_units``)
@@ -288,7 +299,7 @@ def _kda_layer_kernel(
     ring = k.half_steps(n)
     step = pl.program_id(1)
     stripe = k.window_stripe(prefix_ref.shape[0])
-    (rate_w_vmem, rates_vmem, *pair_vmem), scratch = scratch[-12:], scratch[:-12]
+    (features_vmem, features_sem, rate_w_vmem, rates_vmem, *pair_vmem), scratch = scratch[-14:], scratch[:-14]
     mix_small, gather_sems = scratch[:6], scratch[6:9]
     reduce_sems, projection_scratch = scratch[9:14], scratch[14:17]
     gate_w_vmem, rec_vmem, hist_vmem, kda_scratch = scratch[17], scratch[18], scratch[19], scratch[20:]
@@ -305,37 +316,12 @@ def _kda_layer_kernel(
             offset += size
         return result
 
-    def build_rate_weight():
-        """Head group g's update-rate columns (its projection's columns
-        ``4 * 384 ..``) at lanes ``3 g`` of ``rate_w_vmem``, the rest zero:
-        each group's 128 columns land in one copy in a column window of the
-        input projection's buffer (free before the first tile), then one
-        pass merges them."""
-        rows = 128
-        lane = jax.lax.broadcasted_iota(jnp.int32, (rows, 128), 1)
-        windows = [kda_scratch[3].at[:, pl.ds(128 * g, 128)] for g in range(groups)]
-        copies = [pltpu.make_async_copy(proj_family_ref.at[slot, g, :, pl.ds(4 * width, 128)], windows[g],
-                                        kda_scratch[-1].at[g]) for g in range(groups)]
-        for copy in copies:
-            copy.start()
-        for copy in copies:
-            copy.wait()
-
-        @pl.loop(0, rate_w_vmem.shape[0] // rows)
-        def chunk(c):
-            at = pl.ds(pl.multiple_of(c * rows, rows), rows)
-            merged = jnp.zeros((rows, 128), jnp.float32)
-            for g in range(groups):
-                columns = windows[g][at, :].astype(jnp.float32)
-                columns = pltpu.roll(columns, GROUP_HEADS * g, 1) if g else columns
-                own = (lane >= GROUP_HEADS * g) & (lane < GROUP_HEADS * (g + 1))
-                merged = jnp.where(own, columns, merged)
-            rate_w_vmem[at, :] = merged.astype(jnp.bfloat16)
+    def features_copy(b):  # stripe b's gate compression and update rates -> its rows' last 256 columns
+        return pltpu.make_async_copy(features_vmem, normalized_ref.at[pl.ds(b * stripe, stripe), 7168:], features_sem)
 
     @pl.when(step < blocks)
     @_phase("kda_normalize")
     def normalize():
-        rows = pl.ds(step * stripe, stripe)
         mix = views(_kda_mix_shapes(stripe))
         # One pipeline over the steps: the pool is the reduce's only from step blocks + 1; stripe 0's
         # store is awaited in its own step, stripe b >= 1's by step b + 2 <= ring * b, where block b's
@@ -346,35 +332,47 @@ def _kda_layer_kernel(
         )
 
         @pl.when(step == 0)
-        def load_gate():
-            copy = pltpu.make_async_copy(gate_family_ref.at[slot], gate_w_vmem, kda_scratch[-1].at[0])
-            copy.start()
-            copy.wait()
+        def load_weights():
+            copies = [pltpu.make_async_copy(family.at[slot], vmem, kda_scratch[-1].at[i]) for i, (family, vmem)
+                      in enumerate(((gate_family_ref, gate_w_vmem), (rate_family_ref, rate_w_vmem)))]
+            for copy in copies:
+                copy.start()
+            for copy in copies:
+                copy.wait()
 
-        # The gate compression of the rank's rows travels with them.
-        @functools.partial(pl.run_scoped, features=pltpu.VMEM((stripe, 128), jnp.bfloat16))
-        def exchange_features(features):
+        # The gate compression and every group's update rates of the rank's rows travel with them. A 128-column
+        # product sums each rate as the 1664-column input projection sums its last 128 columns (the same FP32
+        # partials in the same order), and each output row and column of it depends on that row and column only.
+        # Stripe b's copy is awaited where stripe b + 1 reuses the buffer (the last stripe's at step ``blocks``),
+        # before block b's gather at step ring * b; stripe 0's at once, as block 0's gather starts in this step.
+        pl.when(step > 1)(lambda: features_copy(step - 1).wait())
+        for half, weight in enumerate((gate_w_vmem, rate_w_vmem)):
+            columns = pl.ds(128 * half, 128)
             if mxu is None:
-                features[...] = k._dot(mix[2][step % 2], gate_w_vmem[...]).astype(jnp.bfloat16)
+                features_vmem[:, columns] = k._dot(mix[2][step % 2], weight[...]).astype(jnp.bfloat16)
             else:
-                def store(_, value):
-                    features[...] = value[:, :128].astype(jnp.bfloat16)
-                mxu.narrow(lambda kt: mix[2][step % 2, :, pl.ds(kt * 256, 256)], gate_w_vmem, store, rows=stripe)
-            copy = pltpu.make_async_copy(features, normalized_ref.at[rows, 7168:], gather_sems[2])
-            copy.start()
-            copy.wait()
+                def store(_, value, columns=columns):
+                    features_vmem[:, columns] = value[:, :128].astype(jnp.bfloat16)
+                mxu.narrow(lambda kt: mix[2][step % 2, :, pl.ds(kt * 256, 256)], weight, store, rows=stripe)
+        features_copy(step).start()
+        pl.when(step == 0)(lambda: features_copy(0).wait())
+
+    if blocks > 1:
+        @pl.when(step == blocks)
+        def features_landed():
+            features_copy(blocks - 1).wait()
 
     @_phase("kda_gather")
     def gather(block):
-        k._half_gather_step(tables_ref, normalized_ref, gathered_ref, *gather_sems, step=step % ring, block=block)
+        k._half_gather_step(tables_ref, normalized_ref, gathered_ref, *gather_sems, step=step % ring, block=block,
+                            owner_rows=gather_rows_ref)
 
     # The pipeline's fill waits for the first block's ring: its first sends leave before the rest of step 0's
-    # setup (the update-rate weight, then the first group's weight copies, which reuse its staging).
+    # setup (the first group's weight copies).
     @pl.when(step == 0)
     def start_window():
         k._ring_enter(tables_ref, jax.lax.axis_index("k3_sp"))  # after the first stripe: before any remote copy
         gather(0)
-        build_rate_weight()
 
     if unit_sizes is None:
         units = blocks // unit
@@ -382,8 +380,9 @@ def _kda_layer_kernel(
         current = jnp.maximum(step // (ring * unit) - 1, 0)
     else:
         units = len(unit_sizes)
-        current, unit_tiles, unit_base, gathering, gather_block, reducing, reduce_block = _kda_edge_schedule(
-            step, unit_sizes, ring=ring, block_tiles=n * stripe // 128)
+        current, unit_tiles, unit_base, gathering, gather_block, reducing, reduce_block = (
+            shares_ref[2 + i, step] for i in range(7))
+        gathering, reducing = gathering > 0, reducing > 0
     lo, hi = shares_ref[0, step], shares_ref[1, step]
 
     def handing(u):  # whether unit u is one of ``continues``
@@ -430,11 +429,10 @@ def _kda_layer_kernel(
             block_tiles=unit_tiles if unit_sizes is None else (base, unit_tiles),
             projection=(output_family_ref.at[slot, heads], projection_scratch[0],
                         partial_ref.at[g], *projection_scratch[1:]),
-            rates=(rate_w_vmem, rates_vmem, order == 0, g, groups),
+            rates=(rates_vmem, order == 0, g, groups, GROUP_HEADS * groups * jax.lax.axis_index("k3_sp")),
             next_group=next_group,
             pair_bufs=pair_vmem,
-            pair_schedule=k.KdaPairSchedule(KDA_EARLY_COLUMNS, KDA_INPUT_BEHIND, KDA_OUTPUT_BEHIND, KDA_OUTPUT_LEAD,
-                                            KDA_EARLY_POPS_FIRST, KDA_EARLY_POPS_AFTER),
+            pair_schedule=k.KdaPairSchedule(KDA_EARLY_COLUMNS, KDA_INPUT_BEHIND, KDA_OUTPUT_BEHIND, KDA_OUTPUT_LEAD),
             mxu=mxu,
         )
 
@@ -457,8 +455,7 @@ def _kda_layer_kernel(
                 deferred=(reduce_block == 0, reduce_block == blocks - 1),
             )
 
-        *_, next_reducing, next_block = _kda_edge_schedule(
-            step + 1, unit_sizes, ring=ring, block_tiles=n * stripe // 128)
+        next_reducing, next_block = shares_ref[9, step] > 0, shares_ref[10, step]
         prefetch(((step + 1) % ring == 0) & next_reducing, next_block)
         return
 
@@ -509,6 +506,8 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
         raise ValueError("the stage KDA layer projects tile pairs: an SP block must hold whole pairs of 128-row tiles")
     if n * stripe // 128 < 4:
         raise ValueError("the stage KDA layer pipelines head groups across blocks of at least two tile pairs")
+    if n * groups * GROUP_HEADS > 128:
+        raise ValueError("the stage KDA layer's update-rate weight holds every rank's head groups in 128 lanes")
     unit = _kda_unit(blocks)
     unit_sizes = _kda_edge_units(blocks, k.half_steps(n))
     if unit_sizes is None and 2 * unit * k.half_steps(n) < blocks + 2:
@@ -518,12 +517,17 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
     lengths = (unit,) * (len(sizes) + 2) if unit_sizes is None else _kda_phase_lengths(unit_sizes)
     block_steps = sum(lengths)
     unit_rows = (unit if unit_sizes is None else max(unit_sizes)) * n * stripe  # a unit's window rows
-    tables = jnp.asarray(k.mesh_ring_tables(mesh), jnp.int32)
+    tables = k.mesh_ring_tables(mesh)
+    gather_rows = jnp.asarray(k.half_gather_rows(tables, stripe))
+    tables = jnp.asarray(tables, jnp.int32)
     shares = _kda_tile_shares(sizes, lengths, ring=k.half_steps(n), blocks=blocks,
                               block_tiles=n * stripe // 128, groups=groups)
     continues = _kda_continued_units(sizes, lengths, shares, ring=k.half_steps(n), block_tiles=n * stripe // 128,
                                      groups=groups)
     shares = jnp.asarray(shares, jnp.int32)
+    if unit_sizes is not None:
+        shares = jnp.concatenate([shares, _kda_edge_table(unit_sizes, shares.shape[1], ring=k.half_steps(n),
+                                                          block_tiles=n * stripe // 128)])
     streams = len(k._half_ring_streams(width))
     pool_bytes = max(
         sum(k.pool_alias.storage_size(shape, jnp.dtype(dtype))
@@ -538,7 +542,7 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
         jax.ShapeDtypeStruct((3, 128), jnp.float32),
         jax.ShapeDtypeStruct((8, 128), jnp.float32),
     )
-    kda_scratch = k.kda_prefill_tiled_scratch_shapes(width + 128, 128, *shapes)
+    kda_scratch = k.kda_prefill_tiled_scratch_shapes(width + 256, 128, *shapes)
     scratch = (
         pltpu.VMEM((pool_bytes // 128, 128), jnp.uint8),
         *k.mixture_norm_resident_scratch_shapes(width, stripe)[4:],
@@ -557,6 +561,8 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
         pltpu.VMEM((groups, 3, 128, 128), jnp.float32),  # each group's recurrent state
         pltpu.VMEM((groups, 3, 3, 3, 128), jnp.bfloat16),  # and convolution history
         *kda_scratch[:8], *kda_scratch[10:],
+        pltpu.VMEM((stripe, 256), jnp.bfloat16),  # a stripe's gate compression and update rates
+        pltpu.SemaphoreType.DMA,  # and their copy into the normalized rows
         pltpu.VMEM((width, 128), jnp.bfloat16),  # the groups' update-rate weight
         pltpu.VMEM((unit_rows, 128), jnp.bfloat16),  # a unit's update rates
         pltpu.VMEM((2, 128, 4 * GROUP_HEADS * 128), jnp.bfloat16),  # a tile pair's input projection
@@ -567,8 +573,8 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     state = (segments, groups)
     output_shapes = (
-        jax.ShapeDtypeStruct((rows, width + 128), jnp.bfloat16),
-        jax.ShapeDtypeStruct((seq_len, width + 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, width + 256), jnp.bfloat16),  # the rows, gate compression, update rates
+        jax.ShapeDtypeStruct((seq_len, width + 256), jnp.bfloat16),
         jax.ShapeDtypeStruct((seq_len, groups * GROUP_HEADS * 128), jnp.bfloat16),
         jax.ShapeDtypeStruct((*state, 3, 128, 128), jnp.float32),
         jax.ShapeDtypeStruct((*state, 3, 3, 3, 128), jnp.bfloat16),
@@ -582,9 +588,9 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
                           unit_sizes=unit_sizes, continues=continues, explicit=explicit),
         out_shape=output_shapes,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=7,
+            num_scalar_prefetch=8,
             grid=(1, k.half_steps(n) * block_steps),
-            in_specs=(hbm,) * 14,
+            in_specs=(hbm,) * 15,
             out_specs=(hbm,) * len(output_shapes),
             scratch_shapes=scratch,
         ),
@@ -593,17 +599,17 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
             flags={"XLA_TPU_ROOM_FOR_POTENTIAL_REGISTER_DEPENDENCY": KDA_REGISTER_DEPENDENCY_ROOM},
         ),
         name="kimi_prefill_stage_kda_layer",
-        input_output_aliases={7: 5} if in_place else {},  # prefix -> the output rows
+        input_output_aliases={8: 5} if in_place else {},  # prefix -> the output rows
     )
 
     def local(prefix, blocks, folded, norm, families, rec, hist, active, length, slot,
               segment_desc, replace):
         w = {name: value[0] for name, value in families.items()}
         outputs = call(
-            slot, segment_desc, active, tables, length, replace, shares,
+            slot, segment_desc, active, tables, length, replace, shares, gather_rows,
             prefix[0], blocks[0], folded[0], norm[0],
             w["k_gate"], w["k_fb"], w["k_projection"], w["k_conv"],
-            w["k_a_log"], w["k_dt"], w["k_norm"], rec[0], hist[0], w["k_o"],
+            w["k_a_log"], w["k_dt"], w["k_norm"], w["k_rates"], rec[0], hist[0], w["k_o"],
         )
         _, _, _, new_rec, new_hist, final, rec_at, hist_at, _ = outputs
         return tuple(value[None] for value in (final, new_rec, new_hist, rec_at, hist_at))
@@ -636,7 +642,7 @@ MLA_LAYER_TRANSPOSED = {"m_kb_t": "m_kb"}
 
 
 def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, segment_desc, length, positions,
-                   *, segments, seq_len, capacity, ranks, stripe, debug=False, own_rows=False):
+                   *, segments, seq_len, capacity, ranks, stripe, debug=False, own_rows=False, index_products=None):
     """Kimi-K3.1's selection for the stage MLA layer's flash kernel
     (``mla_flash_prefill_packed``'s ``select`` and ``dense``): this rank's
     rows (window ``positions``) score the ``[arena | window]`` candidates,
@@ -651,7 +657,7 @@ def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, seg
     ``own_rows`` the words stay this rank's rows' (``[R, W]``, no exchange)
     and a dense window writes every candidate's
     (``mla_sparse_prefill.valid_words``), the words the attention reads.
-    ``debug``
+    ``index_products``: ``dsa_prefill.index_query``'s ``products``. ``debug``
     also returns the rows' ``q`` and ``w``, every candidate key (``keys``,
     ``[C + T, 128]``) and their ``scores`` (``[R, C + T]``,
     ``dsa_prefill.candidate_scores``, whatever the branch)."""
@@ -659,7 +665,7 @@ def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, seg
     desc = segment_desc[:5 * segments]
     cached = desc[4 * segments:]
     dense = jnp.all(cached + desc[segments:2 * segments] <= topk)
-    q, weights = dsa_prefill.index_query(query_latent, w["dsa_wq"], x, w["dsa_wv"])
+    q, weights = dsa_prefill.index_query(query_latent, w["dsa_wq"], x, w["dsa_wv"], products=index_products)
 
     def arena_keys():
         page = index_pages.shape[1] - dsa_cache.SCALE_ROWS
@@ -673,7 +679,7 @@ def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, seg
     def selected(_):
         words = dsa_prefill_select.select_words(
             q, weights, window_keys, index_pages, order, desc, length, positions, count=segments,
-            capacity=capacity, topk=topk, words_int32=own_rows)
+            capacity=capacity, topk=topk, run=stripe, words_int32=own_rows)
         if own_rows:
             return words
         return dsa_prefill_select.gather_words(words, desc, count=segments, capacity=capacity, tokens=seq_len,
@@ -751,13 +757,406 @@ def _sparse_words(select, desc, length, *, segments, seq_len, capacity, position
                                               rows=positions), transposed
 
 
-def _stage_mla_output(attended, gate, w, prefix, length, rows, stripe, n, latent, keys, *extra):
+# Windows whose sparse rows take the stage MLA layer's output side (the gate's product and sigmoid, the gated output
+# projection and the residual add) in _mla_gated_output at 1024 rows a rank: those where both products sum K as XLA's
+# fusions of them do on device (found by on-device comparisons of replayed orders against the fusions' outputs, libtpu
+# 0.0.50; recheck after a compiler upgrade).
+MLA_GATED_OUTPUT_WINDOWS = frozenset({8192})
+MLA_GATE_WINDOW = 1280  # K a window of the gate's sum, the remainder last: 256-deep passes chained, then popped
+MLA_GATE_COLUMNS = 256  # gate columns a step: one MXU tile, the weight block it holds; two K quarters of the output
+MLA_OUTPUT_DEPTH = 128  # K quarter of the output projection: the gated rows' unit
+MLA_OUTPUT_WINDOW = 3  # 256-deep MXU passes per K window of the output projection
+MLA_OUTPUT_COLUMNS = 256  # output columns per step: one MXU tile, the weight block it holds
+MLA_OUTPUT_CHUNK = 128  # rows per MXU accumulator
+MLA_OUTPUT_MXUS = 2  # each MXU takes half the rows, its own copy of the step's weights
+MLA_OUTPUT_ACCUMULATORS = 4  # per MXU: MLA_OUTPUT_CHUNK x 256 F32 each
+MLA_GATED_OUTPUT_VMEM = 64 * 1024**2  # the gated rows (24 MiB) and the larger phase's buffers (~23 MiB)
+
+
+def _gate_windows(hidden):
+    """The gate sum's K windows: ``MLA_GATE_WINDOW`` each, the remainder last."""
+    windows = [MLA_GATE_WINDOW] * (hidden // MLA_GATE_WINDOW)
+    return windows + ([hidden % MLA_GATE_WINDOW] if hidden % MLA_GATE_WINDOW else [])
+
+
+def _output_chunk(m, a):
+    """The rows of MXU ``m``'s accumulator ``a``."""
+    return pl.ds((m * MLA_OUTPUT_ACCUMULATORS + a) * MLA_OUTPUT_CHUNK, MLA_OUTPUT_CHUNK)
+
+
+def _with_accumulators(body):
+    """``body(accs)`` with ``MLA_OUTPUT_ACCUMULATORS`` accumulators of each MXU, cleared first."""
+    def run(*flat):
+        accs = [flat[m * MLA_OUTPUT_ACCUMULATORS:(m + 1) * MLA_OUTPUT_ACCUMULATORS] for m in range(MLA_OUTPUT_MXUS)]
+        for acc in flat:  # the accumulators are not cleared at a call's entry
+            pltpu.matmul_pop(acc)
+        body(accs)
+
+    pl.run_scoped(run, *[pltpu.ACC(m)((MLA_OUTPUT_CHUNK, 256), jnp.float32)
+                         for m in range(MLA_OUTPUT_MXUS) for _ in range(MLA_OUTPUT_ACCUMULATORS)])
+
+
+def _pop_into(accs, total):
+    for m in range(MLA_OUTPUT_MXUS):
+        for a in range(MLA_OUTPUT_ACCUMULATORS):
+            total[_output_chunk(m, a)] = total[_output_chunk(m, a)] + pltpu.matmul_pop(accs[m][a])
+
+
+def _mla_gate_kernel(table, x, w_gate, out, x_in, wbuf, total, staged, xsem, wsem, osem):
+    """``out`` = ``sigmoid(x @ w_gate[table[0]])`` in BF16, as ``_stage_mla_output`` computes the gate: per
+    ``MLA_GATE_COLUMNS`` step its weight block is pushed to both MXUs, each taking half the rows, in 256-deep passes
+    chained over each ``_gate_windows`` window, popped and added to a zeroed F32 sum in ascending K; the sum is rounded
+    to BF16 and its sigmoid taken as XLA's (exp2, +1, the approximate reciprocal, rounded to BF16)."""
+    rows, hidden = x.shape
+    layer, steps = table[0], w_gate.shape[2] // MLA_GATE_COLUMNS
+
+    def cols(c):
+        return pl.ds(pl.multiple_of(c * MLA_GATE_COLUMNS, MLA_GATE_COLUMNS), MLA_GATE_COLUMNS)
+
+    def weight_copy(c, slot):
+        return pltpu.make_async_copy(w_gate.at[layer, :, cols(c)], wbuf.at[slot], wsem.at[slot])
+
+    def store(c, slot):
+        return pltpu.make_async_copy(staged.at[slot], out.at[:, cols(c)], osem.at[slot])
+
+    x_copy = pltpu.make_async_copy(x, x_in, xsem)
+    x_copy.start()
+    weight_copy(0, 0).start()
+    x_copy.wait()
+
+    def body(accs):
+        @pl.loop(0, steps)
+        def _(c):
+            slot = c % 2
+            weight_copy(c, slot).wait()
+
+            @pl.when(c + 1 < steps)
+            def _():
+                weight_copy(c + 1, 1 - slot).start()
+
+            total[...] = jnp.zeros(total.shape, total.dtype)  # XLA adds the first window to a zeroed sum
+            start = 0
+            for window in _gate_windows(hidden):
+                for k0 in range(start, start + window, 256):
+                    j = k0 // 256 % 2  # the MXU staging registers alternate with the pass's parity
+                    for m in range(MLA_OUTPUT_MXUS):
+                        pltpu.matmul_push_rhs(wbuf[slot, k0:k0 + 256, :], j, m)
+                    for m in range(MLA_OUTPUT_MXUS):
+                        for a in range(MLA_OUTPUT_ACCUMULATORS):
+                            pltpu.matmul_acc_lhs(accs[m][a], x_in[_output_chunk(m, a), k0:k0 + 256],
+                                                 j if a == 0 else None)
+                start += window
+                _pop_into(accs, total)
+
+            pl.when(c >= 2)(lambda: store(c - 2, slot).wait())
+            for t in range(rows // MLA_OUTPUT_CHUNK):
+                r = pl.ds(t * MLA_OUTPUT_CHUNK, MLA_OUTPUT_CHUNK)
+                gate = total[r].astype(jnp.bfloat16).astype(jnp.float32)
+                staged[slot, r] = pltpu.reciprocal(1.0 + jnp.exp2(gate * -1.442695), approx=True).astype(staged.dtype)
+            store(c, slot).start()
+
+        for last in range(max(0, steps - 2), steps):
+            store(last, last % 2).wait()
+
+    _with_accumulators(body)
+
+
+def _mla_gated_projection_kernel(table, gate, attended_t, w_o, prefix, mine, out, lhs, gsem, asem, wsem, psem,
+                                 osem):
+    """``out`` = ``prefix + where(mine, (attended * gate) @ w_o[table[0]], 0)`` in BF16, as ``_stage_mla_output``
+    computes it, in two phases sharing the gated rows ``lhs`` (``[K / MLA_OUTPUT_DEPTH, rows, MLA_OUTPUT_DEPTH]``): per
+    ``MLA_GATE_COLUMNS`` step the gate times the attention (rounded to BF16) into the step's two quarters of ``lhs``;
+    then the output projection, per ``MLA_OUTPUT_COLUMNS`` step the weight block pushed to both MXUs in 256-deep passes,
+    every ``MLA_OUTPUT_WINDOW`` passes the accumulators popped and added to a zeroed F32 sum, in ascending K."""
+    rows = gate.shape[0]
+    depth = attended_t.shape[0]
+    quarters, layer = depth // MLA_OUTPUT_DEPTH, table[0]
+    gate_steps, steps = depth // MLA_GATE_COLUMNS, w_o.shape[2] // MLA_OUTPUT_COLUMNS
+    halves = MLA_GATE_COLUMNS // MLA_OUTPUT_DEPTH
+
+    def gated_rows(gate_in, attended_in):
+        def gate_cols(c):
+            return pl.ds(pl.multiple_of(c * MLA_GATE_COLUMNS, MLA_GATE_COLUMNS), MLA_GATE_COLUMNS)
+
+        def gate_copy(c, slot):
+            return pltpu.make_async_copy(gate.at[:, gate_cols(c)], gate_in.at[slot], gsem.at[slot])
+
+        def attended_copy(c, slot):
+            return pltpu.make_async_copy(attended_t.at[gate_cols(c)], attended_in.at[slot], asem.at[slot])
+
+        gate_copy(0, 0).start()
+        attended_copy(0, 0).start()
+
+        @pl.loop(0, gate_steps)
+        def _(c):
+            slot = c % 2
+
+            @pl.when(c + 1 < gate_steps)
+            def _():
+                gate_copy(c + 1, 1 - slot).start()
+                attended_copy(c + 1, 1 - slot).start()
+
+            gate_copy(c, slot).wait()
+            attended_copy(c, slot).wait()
+            for t in range(rows // MLA_OUTPUT_CHUNK):
+                r = pl.ds(t * MLA_OUTPUT_CHUNK, MLA_OUTPUT_CHUNK)
+                for h in range(halves):
+                    part = pl.ds(h * MLA_OUTPUT_DEPTH, MLA_OUTPUT_DEPTH)
+                    attended = attended_in[slot, part, r].T.astype(jnp.float32)
+                    lhs[halves * c + h, r] = (attended * gate_in[slot, r, part].astype(jnp.float32)).astype(lhs.dtype)
+
+    def output_phase(wbuf, total, prefix_in, staged):
+        def quarter(q):
+            return pl.ds(pl.multiple_of(q * MLA_OUTPUT_DEPTH, MLA_OUTPUT_DEPTH), MLA_OUTPUT_DEPTH)
+
+        def cols(c):
+            return pl.ds(pl.multiple_of(c * MLA_OUTPUT_COLUMNS, MLA_OUTPUT_COLUMNS), MLA_OUTPUT_COLUMNS)
+
+        def weight_copy(c, slot):
+            return pltpu.make_async_copy(w_o.at[layer, :, cols(c)], wbuf.at[slot], wsem.at[slot])
+
+        def prefix_copy(c, slot):
+            return pltpu.make_async_copy(prefix.at[:, cols(c)], prefix_in.at[slot], psem.at[slot])
+
+        def store(c, slot):
+            return pltpu.make_async_copy(staged.at[slot], out.at[:, cols(c)], osem.at[slot])
+
+        weight_copy(0, 0).start()
+        prefix_copy(0, 0).start()
+
+        def body(accs):
+            @pl.loop(0, steps)
+            def _(c):
+                slot = c % 2
+                weight_copy(c, slot).wait()
+
+                @pl.when(c + 1 < steps)
+                def _():
+                    weight_copy(c + 1, 1 - slot).start()
+                    prefix_copy(c + 1, 1 - slot).start()
+
+                total[...] = jnp.zeros(total.shape, total.dtype)  # XLA adds the first window to a zeroed sum
+
+                @pl.loop(0, quarters // 4)
+                def _(p):  # two passes: the MXU staging registers alternate with the pass's parity
+                    for j in range(2):
+                        i = 2 * p + j
+                        low, high = 2 * i, 2 * i + 1
+                        w = jnp.concatenate([wbuf[slot, quarter(low)], wbuf[slot, quarter(high)]], axis=0)
+                        for m in range(MLA_OUTPUT_MXUS):
+                            pltpu.matmul_push_rhs(w, j, m)
+                        for m in range(MLA_OUTPUT_MXUS):
+                            for a in range(MLA_OUTPUT_ACCUMULATORS):
+                                x_rows = jnp.concatenate([lhs[low, _output_chunk(m, a)],
+                                                          lhs[high, _output_chunk(m, a)]], axis=1)
+                                pltpu.matmul_acc_lhs(accs[m][a], x_rows, j if a == 0 else None)
+                        pl.when(i % MLA_OUTPUT_WINDOW == MLA_OUTPUT_WINDOW - 1)(lambda: _pop_into(accs, total))
+
+                prefix_copy(c, slot).wait()
+                pl.when(c >= 2)(lambda: store(c - 2, slot).wait())
+                for t in range(rows // MLA_OUTPUT_CHUNK):
+                    r = pl.ds(t * MLA_OUTPUT_CHUNK, MLA_OUTPUT_CHUNK)
+                    projected = jnp.where(mine[r] != 0, total[r], 0.0)
+                    staged[slot, r] = (prefix_in[slot, r].astype(jnp.float32) + projected).astype(staged.dtype)
+                store(c, slot).start()
+
+            for last in range(max(0, steps - 2), steps):
+                store(last, last % 2).wait()
+
+        _with_accumulators(body)
+
+    pl.run_scoped(gated_rows,
+                  pltpu.VMEM((2, rows, MLA_GATE_COLUMNS), gate.dtype),
+                  pltpu.VMEM((2, MLA_GATE_COLUMNS, rows), attended_t.dtype))
+    pl.run_scoped(output_phase,
+                  pltpu.VMEM((2, depth, MLA_OUTPUT_COLUMNS), w_o.dtype),
+                  pltpu.VMEM((rows, MLA_OUTPUT_COLUMNS), jnp.float32),
+                  pltpu.VMEM((2, rows, MLA_OUTPUT_COLUMNS), prefix.dtype),
+                  pltpu.VMEM((2, rows, MLA_OUTPUT_COLUMNS), jnp.bfloat16))
+
+
+def _mla_gate(x, w_gate, slot):
+    """The BF16 sigmoid of ``x @ w_gate[slot]`` rounded to BF16, as the stage MLA layer computes its output gate, from
+    the mixed rows ``x`` (``[rows, 7168]`` BF16) and every layer's gate projection, in one Pallas call
+    (:func:`_mla_gate_kernel`). TPU only (explicit MXU ops)."""
+    rows, hidden = x.shape
+    depth = w_gate.shape[2]
+    if x.dtype != jnp.bfloat16 or w_gate.dtype != jnp.bfloat16:
+        raise ValueError("the gate kernel takes BF16 rows and weights")
+    if (rows != MLA_OUTPUT_MXUS * MLA_OUTPUT_ACCUMULATORS * MLA_OUTPUT_CHUNK or depth % MLA_GATE_COLUMNS
+            or any(window % 256 for window in _gate_windows(hidden))):
+        raise ValueError("the gate kernel takes 1024 rows, whole MXU passes and K windows")
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    return pl.pallas_call(
+        _mla_gate_kernel,
+        out_shape=jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[hbm, hbm],
+            out_specs=hbm,
+            scratch_shapes=(
+                pltpu.VMEM((rows, hidden), x.dtype),
+                pltpu.VMEM((2, hidden, MLA_GATE_COLUMNS), w_gate.dtype),
+                pltpu.VMEM((rows, MLA_GATE_COLUMNS), jnp.float32),
+                pltpu.VMEM((2, rows, MLA_GATE_COLUMNS), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA(()),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=MLA_GATED_OUTPUT_VMEM),
+        name="kimi_prefill_stage_mla_gate",
+    )(slot.astype(jnp.int32), x, w_gate)
+
+
+def _mla_gated_output(gate, attended_t, w_o, slot, prefix, mine):
+    """``_stage_mla_output``'s ``prefix + where(mine, (attended * gate) @ w_o[slot], 0)`` in BF16, from the output gate
+    ``gate`` (:func:`_mla_gate`, ``[rows, 96 * 128]`` BF16), the attention ``attended_t`` (``[96 * 128, rows]`` BF16,
+    as XLA lays it out for its fusion of the projection) and every layer's output projection, in one Pallas call
+    (:func:`_mla_gated_projection_kernel`). TPU only (explicit MXU ops)."""
+    rows, depth, width = gate.shape[0], attended_t.shape[0], w_o.shape[2]
+    if any(a.dtype != jnp.bfloat16 for a in (attended_t, w_o, prefix)):
+        raise ValueError("the gated output kernel takes BF16 attention, weights and residual rows")
+    if (rows != MLA_OUTPUT_MXUS * MLA_OUTPUT_ACCUMULATORS * MLA_OUTPUT_CHUNK or attended_t.shape[1] != rows
+            or gate.shape[1] != depth or depth % (MLA_GATE_COLUMNS * 2 * MLA_OUTPUT_WINDOW)
+            or width % MLA_OUTPUT_COLUMNS):
+        raise ValueError("the gated output kernel takes 1024 rows, whole MXU passes, K windows and MXU tiles")
+    hbm, vmem = pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        _mla_gated_projection_kernel,
+        out_shape=jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[hbm, hbm, hbm, hbm, vmem],
+            out_specs=hbm,
+            scratch_shapes=(
+                pltpu.VMEM((depth // MLA_OUTPUT_DEPTH, rows, MLA_OUTPUT_DEPTH), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=MLA_GATED_OUTPUT_VMEM),
+        name="kimi_prefill_stage_mla_gated_output",
+    )(slot.astype(jnp.int32), gate, attended_t, w_o, prefix, mine.astype(jnp.int32)[:, None])
+
+
+# Windows whose stage group ops take the MLA layer's query, KV and index-key down-projections (with their norms'
+# row sums), its index query and head weight projections, its query up-projection, the MoE router and the routed
+# rows' norm sums in xla_forms' kernels at 1024 rows a rank (the masked flash's query up-projection at the window's
+# rows): the forms below are those of XLA's fusions of them on device (each fusion's compiled K windows and reduction
+# order, read from the device's own compile; libtpu 0.0.50, O1; recheck after a compiler upgrade).
+STAGE_DOT_FORM_WINDOWS = frozenset({8192})  # every path of these windows, the debug and flash ones too
+# The families taken in those kernels (the others stay XLA's): any subset of q_a, kv_a, index_key, router,
+# routed_sum, up (the query up-projection), index_query, head_weight, kv_sum and key_sum (all of them the default).
+STAGE_DOT_FORMS = ("q_a", "kv_a", "index_key", "router", "routed_sum", "up", "index_query", "head_weight", "kv_sum",
+                   "key_sum")
+Q_A_WINDOW = 1280  # K window of the query down-projection
+Q_A_SUM_WINDOW = 512  # its fused square sum's column window
+KV_A_WINDOW = 1536  # K window of the KV down-projection
+KV_A_SPLIT = 768  # K after which its first 256 columns pop each window too, the 1024-deep last one as well
+INDEX_KEY_WINDOW = 768  # K window of the index key projection (its BF16 row sum in one lane tile)
+ROUTER_WINDOW = 896  # K window of the router
+ROUTER_SPLIT = 768  # K after which some of its tiles pop each window too (the 128-deep remainder popped alone):
+ROUTER_SPLIT_ROW = 736  # the first 256 columns' rows from this one,
+ROUTER_SPLIT_COLUMN = 768  # and every row of the columns from this one
+ROUTED_SUM_WINDOW = 1280  # lane window of the routed rows' square sums (the MoE tail's norm)
+# The index query and head weight projections take their whole K in one window. The query up-projection does too,
+# the masked flash's in every MXU tile; the sparse rows' cuts its output into 640-column windows and splits the first
+# 256 columns of each between the two MXUs at K 768 (the KV up-projection, the masked flash's only, stays XLA's).
+Q_B_COLUMNS = 640  # output column window of the sparse rows' query up-projection
+Q_B_SPLIT = 768  # K after which each window's first 256 columns pop too
+KV_SUM_WINDOW = 512  # lane window of the KV latent's square sums (its norm)
+KEY_SUM_WINDOW = 128  # lane window of the index key's centred square sums (its norm's variance)
+
+
+def _dot_form_latents(x, families, slot, projections, *, eps, index_keys, head_weights):
+    """``k.mla_latents(x, projections)``, with ``index_keys`` the index key projection's ``(F32 product, row
+    sums of its BF16 values)`` (``dsa_prefill.index_keys``' ``projection``) and with ``head_weights`` the head
+    weight projection's F32 product (None where XLA takes them): the same values, the ``STAGE_DOT_FORMS``
+    products and sums in one ``xla_forms.dots`` call from the stacked families and the layer's ``slot``."""
+    forms = {
+        "q_a": ("m_qa", xla_forms.Product(Q_A_WINDOW, "squares", Q_A_SUM_WINDOW)),
+        "kv_a": ("m_ka", xla_forms.Product(KV_A_WINDOW, split=KV_A_SPLIT,
+                                           split_tiles=((0, xla_forms.COLUMNS, 0),))),
+        "index_key": ("dsa_wk", xla_forms.Product(INDEX_KEY_WINDOW, "rounded", xla_forms.LANES)),
+        "head_weight": ("dsa_wv", xla_forms.Product(x.shape[1])),
+    }
+    wanted = {"index_key": index_keys, "head_weight": head_weights}
+    pinned = [f for f in forms if f in STAGE_DOT_FORMS and wanted.get(f, True)]
+
+    def weight(family):
+        stacked = families[forms[family][0]][0]
+        pad = -stacked.shape[2] % xla_forms.LANES  # to the kernel's whole lane tiles: zero columns, products unread
+        return jnp.pad(stacked, ((0, 0), (0, 0), (0, pad))) if pad else stacked
+
+    out = {}
+    if pinned:
+        out = dict(zip(pinned, xla_forms.dots(x, [weight(f) for f in pinned], slot[0], [forms[f][1] for f in pinned]),
+                       strict=True))
+    if "q_a" in out:
+        query, sums = out["q_a"]
+        query_latent = (query * jax.lax.rsqrt(sums[:, None] / query.shape[1] + eps)
+                        * projections.query_normalization).astype(jnp.bfloat16)
+    else:
+        query_latent = k.mla_query_latent(x, projections, epsilon=eps)
+    if "kv_a" in out:
+        compressed = out["kv_a"][0].astype(jnp.bfloat16)
+    else:
+        compressed = k._dot(x, projections.key_value_down_projection).astype(jnp.bfloat16)
+    row_sums = None
+    if "kv_sum" in STAGE_DOT_FORMS:
+        row_sums = xla_forms.row_square_sums(compressed[:, :512].astype(jnp.float32), KV_SUM_WINDOW)
+    latent = k.mla_compressed_kv_latent(compressed, projections, epsilon=eps, row_sums=row_sums)
+    head_weights = out["head_weight"][0][:, :families["dsa_wv"][0].shape[2]] if "head_weight" in out else None
+    return query_latent, latent, out.get("index_key"), head_weights
+
+
+def _whole_k_dot(x, w):
+    """``k._dot(x, w)`` in the dot form of a fusion taking its whole K in one window (``w``: one ``[K, N]``
+    layer)."""
+    ((product, _),) = xla_forms.dots(x, [w[None]], 0, [xla_forms.Product(x.shape[1])])
+    return product
+
+
+def _scaled_query(query_latent, w):
+    """``(k._dot(query_latent, w) * k.SCALE_LOG2).astype(bfloat16)`` (the sparse rows' queries) in their fusion's
+    dot form, scaled and rounded in the kernel so the F32 product never reaches HBM."""
+    width = w.shape[1]
+    split = tuple((c, min(c + xla_forms.COLUMNS, width), 0) for c in range(0, width, Q_B_COLUMNS))
+    form = xla_forms.Product(query_latent.shape[1], split=Q_B_SPLIT, split_tiles=split, columns=Q_B_COLUMNS,
+                             scale=k.SCALE_LOG2)
+    ((query, _),) = xla_forms.dots(query_latent, [w[None]], 0, [form])
+    return query
+
+
+def _index_query_products(query_latent, families, slot, head_weights):
+    """``dsa_prefill.index_query``'s ``products``: the index query projection's in its dot form with
+    ``"index_query"`` and the head weight projection's ``head_weights``, each None where XLA takes it (in
+    ``index_query``, as without dot forms)."""
+    query = None
+    if "index_query" in STAGE_DOT_FORMS:
+        wq = families["dsa_wq"][0]
+        ((query, _),) = xla_forms.dots(query_latent, [wq], slot[0], [xla_forms.Product(wq.shape[1])])
+    return query, head_weights
+
+
+def _stage_mla_output(attended, gate, w, prefix, length, rows, stripe, n, latent, keys, *extra, kernel=None):
     """The stage MLA layer's outputs from this rank's rows' attention at every
     head (``[rows, 96 * 128]``): the gated output projection added to the
-    residual rows, the window's latents, the index keys, then ``extra``."""
-    projected = k._dot(attended * gate, w["output_projection_repacked"])
+    residual rows, the window's latents, the index keys, then ``extra``. With
+    ``kernel`` (``(w_o, slot)``: every layer's output projection and the
+    layer's index; ``gate`` from ``_mla_gate``) the projection runs in
+    ``_mla_gated_output``."""
     rank = jax.lax.axis_index("k3_sp")
     mine = k.sp_token_index(rank, jnp.arange(rows), stripe, n) < length[0]
+    if kernel is not None:
+        w_o, slot = kernel
+        output = _mla_gated_output(gate, attended.T, w_o, slot, prefix[0], mine)
+        return output[None], latent[None], *keys, *extra
+    projected = k._dot(attended * gate, w["output_projection_repacked"])
     output = prefix[0] + jnp.where(mine[:, None], projected, 0)
     return output.astype(jnp.bfloat16)[None], latent[None], *keys, *extra
 
@@ -808,14 +1207,19 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
     fields = dict(zip(k.MLA_FAMILIES, k.MLA_FIELD_NAMES, strict=True))
     names = k.MLA_FAMILIES + (() if dsa is None else STAGE_DSA_FAMILIES)
     value_kernel = n == 8 and seq_len in MLA_VALUE_KERNEL_WINDOWS
+    gated_output_kernel = n == 8 and seq_len in MLA_GATED_OUTPUT_WINDOWS
+    dot_forms = n == 8 and seq_len in STAGE_DOT_FORM_WINDOWS
+    up_dot = _whole_k_dot if dot_forms and "up" in STAGE_DOT_FORMS else k._dot  # the masked flash's q_b product
 
     def rows_attention(w, projections, x, query_latent, latent, real, window_keys, pool, group_ids,
-                       group_desc, arena_desc, arena_count, length, index_cache, gathered_index):
-        """``KernelConfig.mla_sparse_prefill`` "rows": this rank's rows at every head over their selected
-        tokens, ``[rows, 96 * 128]``. Each of the ``arena_count`` arena groups (``arena_desc``: the group's
-        sequences, the others without rows; ``group_ids``/``group_desc``: this rank's prefix pages of them)
-        holds at most one prefix arena; with one group it is the window's own. ``gathered_index``: each group's
-        index pages when already gathered (``run``'s ``index_pages``), else empty."""
+                       group_desc, arena_desc, arena_count, length, index_cache, gathered_index, index_products,
+                       output_gate=None):
+        """``KernelConfig.mla_sparse_prefill`` "rows": ``output_gate()`` (None without it) and this rank's rows at
+        every head over their selected tokens, ``[rows, 96 * 128]``. Each of the ``arena_count`` arena groups
+        (``arena_desc``: the group's sequences, the others without rows; ``group_ids``/``group_desc``: this rank's
+        prefix pages of them) holds at most one prefix arena; with one group it is the window's own.
+        ``gathered_index``: each group's index pages when already gathered (``run``'s ``index_pages``), else empty.
+        ``index_products``: ``dsa_prefill.index_query``'s ``products``."""
         heads = projections.query_up_projection.shape[-1] // 256 // n
         first = jax.lax.axis_index("k3_sp") * heads
         up_t = w.get("m_kb_t")  # None: the kernels transpose key_value_up_projection
@@ -830,7 +1234,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
         def head_values():
             """The window rows' queries, keys and values at this rank's heads (the flash path only)."""
             query, new_key, new_value = k.mla_heads(
-                in_window(query_latent), latent, projections, query_scale=k.SCALE_LOG2)
+                in_window(query_latent), latent, projections, query_scale=k.SCALE_LOG2, query_dot=up_dot)
             new_key = jnp.where(real, new_key.transpose(1, 0, 2), 0)
             new_value = jnp.where(real, new_value.transpose(1, 0, 2), 0)
             query = jax.lax.dynamic_slice_in_dim(query, first, heads, axis=1)
@@ -838,9 +1242,9 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             new_value = jax.lax.dynamic_slice_in_dim(new_value, first, heads, axis=0)
             return query, new_key, new_value
 
-        def attend(seg, ids0, desc0, dense, g):
-            """The rows over one arena (group ``g``): its sequences' descriptor ``seg`` and this rank's prefix
-            pages."""
+        def attend(seg, ids0, desc0, dense, g, output_gate=None):
+            """``output_gate()`` (None without it) and the rows over one arena (group ``g``): its sequences'
+            descriptor ``seg`` and this rank's prefix pages."""
             every = jax.lax.all_gather(desc0, "k3_sp")
             order = k.prefix_page_order(every, count=segments, page_tokens=page_tokens, slots=ids0.shape[0],
                                         capacity=prefix_capacity)
@@ -862,14 +1266,14 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 if dense and dense_below:
                     pages = jnp.where(flash, 0, pages)
                 ids0, index_pages, keys = jax.lax.optimization_barrier((ids0, index_pages, keys))
-                pages, table, sems = dsa_prefix_exchange.start_push(pool, ids0, every, pages, count=segments,
-                                                                    capacity=prefix_capacity, extra=flat)
-                table, index_pages = jax.lax.optimization_barrier((table, index_pages))
-                pushed = (pages, table, sems)
+                pushed = dsa_prefix_exchange.start_push(pool, ids0, every, pages, desc5[segments:2 * segments],
+                                                        count=segments, capacity=prefix_capacity, extra=flat)
+                table, index_pages = jax.lax.optimization_barrier((pushed.table, index_pages))
+                pushed = pushed._replace(table=table)
             select = _dsa_selection(
                 dsa, w, x, query_latent, keys, index_pages, order, seg,
                 length, positions, segments=segments, seq_len=seq_len, capacity=prefix_capacity, ranks=n,
-                stripe=stripe, debug=False, own_rows=True)
+                stripe=stripe, debug=False, own_rows=True, index_products=index_products)
             token = functools.partial(
                 mla_sparse_prefill.attend_rows, window_latent=jnp.where(real[0], latent, 0),
                 key_value_up=projections.key_value_up_projection, order=order,
@@ -877,6 +1281,15 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 rows=mla_sparse_prefill.STEP_ROWS, value_kernel=value_kernel, key_value_up_t=up_t)
             words, transposed = _sparse_words(select, desc5, length, positions=positions, segments=segments,
                                               seq_len=seq_len, capacity=prefix_capacity)
+            if pushed is not None:
+                # The relayed pages go on to the chip partners after the selection, whose time covers their
+                # crossing, and before the compaction, whose time covers the forwards. Called on every pushed window:
+                # the route is decided at run time (every window shape shares this program), and without a relay
+                # its loops run zero times.
+                table, words = jax.lax.optimization_barrier((pushed.table, words))
+                pushed = dsa_prefix_exchange.forward_push(pool, pushed._replace(table=table))
+                table, words = jax.lax.optimization_barrier((pushed.table, words))
+                pushed = pushed._replace(table=table)
 
             def exchanged_prefix(spans):
                 """The cached latents this rank's rows selected (``dsa_prefix_exchange``), their ``prefix`` and
@@ -901,18 +1314,21 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 return table, (plan["need"], plan["prefix"]), jnp.sum(plan["recv_plan"])
 
             def sparse_rows(_, exchange=False):
-                own = (k._dot(query_latent, projections.query_up_projection) * k.SCALE_LOG2).astype(jnp.bfloat16)
+                if up_dot is _whole_k_dot:
+                    own = _scaled_query(query_latent, projections.query_up_projection)
+                else:
+                    own = (k._dot(query_latent, projections.query_up_projection) * k.SCALE_LOG2).astype(jnp.bfloat16)
                 spans = mla_sparse_prefill.row_spans(desc5, length, positions, count=segments)
                 prefix = used = ready = None
                 if exchange:
                     table, prefix, used = exchanged_prefix(spans)
                 elif pushed is not None:
                     # Waited for after the compaction; a masked-flash window pushed no pages, so has none to wait for.
-                    table, used = pushed[1], order[0] * page_tokens
+                    table, used = pushed.table, order[0] * page_tokens
                     prefix = dsa_prefix_exchange.everything(prefix_capacity)
 
                     def ready(table):
-                        return dsa_prefix_exchange.finish_push(pool, (pushed[0], table, pushed[2]))
+                        return dsa_prefix_exchange.finish_push(pool, pushed._replace(table=table))
                 else:
                     table = k.gathered_prefix_pages(pool, ids0, desc0, tables, "k3_sp", count=segments,
                                                     capacity=prefix_capacity, flat_extra=flat, every=every)[0]
@@ -931,8 +1347,13 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 prefixes to meet the slice's "auto" ratio at 2048-token windows."""
                 return sparse_rows(None, exchange=choice == "on")
 
+            def gated(branch):
+                # The gate is issued first in each branch: it reads only the mixed rows, so its product can run
+                # under the branch's SparseCore calls, which a call outside the branch cannot.
+                return lambda operand: (None if output_gate is None else output_gate(), branch(operand))
+
             if not (dense and dense_below):
-                return sparse_any(None)
+                return gated(sparse_any)(None)
 
             # Short contexts: the masked flash at this rank's heads over the whole context costs less than
             # the token gathers (both exact over the same selection); the own-row words exchanged as the
@@ -960,17 +1381,17 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 attended = jax.lax.all_to_all(attended, "k3_sp", 0, 0)
                 return attended.transpose(1, 0, 2).reshape(rows, n * heads * 128)
 
-            return jax.lax.cond(flash, dense_rows, sparse_any, None)
+            return jax.lax.cond(flash, gated(dense_rows), gated(sparse_any), None)
 
         # The first arena group's pass at the top level, as one arena runs it (the window's own operands then);
         # each further group in its own cond (not a loop: inside a loop body the SparseCore gathers'
         # loop-dependent bounds reach them as scalars; passes inside conds share their buffers), its rows
         # taking its result (each row reads only its own sequence's prefix).
-        mine = attend(arena_desc[0], group_ids[0], group_desc[0], True, 0)
+        gate, mine = attend(arena_desc[0], group_ids[0], group_desc[0], True, 0, output_gate)
 
         def visit(merged, g):
             seg = arena_desc[g]
-            part = attend(seg, group_ids[g], group_desc[g], False, g)
+            _, part = attend(seg, group_ids[g], group_desc[g], False, g)
             inside = jnp.zeros((rows,), bool)
             for s in range(segments):
                 inside = inside | ((positions >= seg[s]) & (positions < seg[s] + seg[segments + s]))
@@ -982,8 +1403,8 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             return merged
 
         if arena_desc.shape[0] == 1:
-            return mine
-        return jax.lax.cond(arena_count[0] > 1, further, lambda m: m, mine)
+            return gate, mine
+        return gate, jax.lax.cond(arena_count[0] > 1, further, lambda m: m, mine)
 
     def in_window(values):
         # Every rank's rows, in window order (stripes of ``stripe`` rows round the ranks).
@@ -1002,20 +1423,36 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
              for name, value in families.items()}
         projections = k.ProjectionWeights(*(w[name] for name in k._PROJECTION_NAMES))
         x = hidden[0]
-        query_latent, latent = k.mla_latents(x, projections, epsilon=eps)
+        key_projection = index_products = key_sums = None
+        if dot_forms:
+            query_latent, latent, key_projection, head_weights = _dot_form_latents(
+                x, families, slot, projections, eps=eps, index_keys=dsa is not None and not rope_probe,
+                head_weights=dsa is not None)
+            if dsa is not None:
+                index_products = _index_query_products(query_latent, families, slot, head_weights)
+            if "key_sum" in STAGE_DOT_FORMS:
+                key_sums = functools.partial(xla_forms.row_square_sums, window=KEY_SUM_WINDOW)
+        else:
+            query_latent, latent = k.mla_latents(x, projections, epsilon=eps)
         keys, window_keys = (), None
         if dsa is not None:
             key_bytes, exponents = (in_window(part) for part in dsa_prefill.index_keys(
-                x, latent, w["dsa_wk"], w["dsa_knorm"], rope_probe=rope_probe, eps=dsa.norm_eps))
+                x, latent, w["dsa_wk"], w["dsa_knorm"], rope_probe=rope_probe, eps=dsa.norm_eps,
+                projection=key_projection, square_sums=key_sums))
             window_keys = dsa_cache.dequantize_index_keys(key_bytes, exponents)
             filled = jnp.arange(seq_len) < length.reshape(())
             keys = (jnp.where(filled[:, None], key_bytes, 0)[None],
                     jnp.where(filled, exponents, 0)[None])
-        gate = k._dot(x, w["output_gate_projection"]).astype(jnp.bfloat16)
-        gate = jax.nn.sigmoid(gate.astype(jnp.float32)).astype(jnp.bfloat16)
+        mode = "off" if dsa is None else k._config().mla_sparse_prefill
+        kernel = output_gate = None
+        if gated_output_kernel and mode == "rows" and not debug:
+            kernel, gate = (families["m_o"][0], slot), None
+            output_gate = functools.partial(_mla_gate, x, families["m_gate"][0], slot)
+        else:
+            gate = k._dot(x, w["output_gate_projection"]).astype(jnp.bfloat16)
+            gate = jax.nn.sigmoid(gate.astype(jnp.float32)).astype(jnp.bfloat16)
         real = (jnp.arange(seq_len) < length.reshape(()))[None, :, None]
         heads = projections.query_up_projection.shape[-1] // 256
-        mode = "off" if dsa is None else k._config().mla_sparse_prefill
         packed = jnp.pad(jnp.concatenate((query_latent, latent), axis=1),
                          ((0, 0), (0, MLA_PACKED - 1536 - 576)))
         if mode == "rows" and not debug:
@@ -1024,9 +1461,12 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             # (the barrier stops XLA folding the slice into the latents), so the latents keep its rounding.
             (packed,) = jax.lax.optimization_barrier((packed,))
             latent = in_window(packed[:, 1536:])[:, :576]
-            mine = rows_attention(w, projections, x, query_latent, latent, real, window_keys, pool,
-                                  group_ids, group_desc, arena_desc, arena_count, length, index_cache, gathered_index)
-            return _stage_mla_output(mine, gate, w, prefix, length, rows, stripe, n, latent, keys)
+            kernel_gate, mine = rows_attention(w, projections, x, query_latent, latent, real, window_keys, pool,
+                                               group_ids, group_desc, arena_desc, arena_count, length, index_cache,
+                                               gathered_index, index_products, output_gate)
+            if kernel is not None:
+                gate = kernel_gate
+            return _stage_mla_output(mine, gate, w, prefix, length, rows, stripe, n, latent, keys, kernel=kernel)
         window = in_window(packed)
         latent = window[:, 1536:1536 + 576]
         pages, order = k.gathered_prefix_pages(pool, ids[0], desc[0], tables, "k3_sp",
@@ -1041,7 +1481,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             """The window rows' queries, keys and values at this rank's heads: only the flash paths read
             them, so each computes them inside its own branch (the sparse rows path never does)."""
             query, new_key, new_value = k.mla_heads(
-                window[:, :1536], latent, projections, query_scale=k.SCALE_LOG2)
+                window[:, :1536], latent, projections, query_scale=k.SCALE_LOG2, query_dot=up_dot)
             new_key = jnp.where(real, new_key.transpose(1, 0, 2), 0)
             new_value = jnp.where(real, new_value.transpose(1, 0, 2), 0)
             if mode == "rows":
@@ -1058,7 +1498,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             select = _dsa_selection(
                 dsa, w, x, query_latent, window_keys, index_pages, order, segment_desc, length, positions,
                 segments=segments, seq_len=seq_len, capacity=prefix_capacity, ranks=n, stripe=stripe,
-                debug=debug)
+                debug=debug, index_products=index_products)
         checked = {name: select.pop(name) for name in ("q", "w", "keys", "scores") if name in select}
         desc5 = segment_desc[:5 * segments]
         sparse = dict(segments=segments, seq_len=seq_len, capacity=prefix_capacity)
@@ -1073,7 +1513,10 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             # The selection was exchanged for the checks: this rank's rows of it.
             words, transposed = _sparse_words(select, desc5, length, **sparse)
             words = words[:, positions] if transposed else words[positions]
-            own = (k._dot(query_latent, projections.query_up_projection) * k.SCALE_LOG2).astype(jnp.bfloat16)
+            if up_dot is _whole_k_dot:
+                own = _scaled_query(query_latent, projections.query_up_projection)
+            else:
+                own = (k._dot(query_latent, projections.query_up_projection) * k.SCALE_LOG2).astype(jnp.bfloat16)
             mine = token(own.reshape(rows, -1, 256), pages=pages, select=words,
                          transposed=transposed).reshape(rows, -1)
             # The checks read every window row at this rank's heads: the all-to-all below, reversed.
@@ -1162,6 +1605,29 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
 
 
 MOE_CAPACITY = 65536  # routes per chip's experts per window: twice the 8K mean
+# XLA compiler options the stage's group ops compile under; "" or 0 keeps XLA's default.
+STAGE_GROUP_OPTIMIZATION_LEVEL = "O2"  # "O0".."O3"
+STAGE_GROUP_MEMORY_FITTING_LEVEL = ""  # "O0".."O3"
+STAGE_GROUP_SCOPED_VMEM_KIB = 0  # XLA's scoped VMEM limit, KiB
+STAGE_GROUP_DISABLED_PASSES = "bfloat16-propagation"  # comma-separated HLO pass names
+
+
+def stage_group_options(window):
+    """The ``torch_tpu`` compiler options the STAGE_GROUP_* settings name for the group ops of ``window``
+    ({} when none does): only windows whose dot and reduce families an optimization level re-tiles run
+    in fixed forms (``STAGE_DOT_FORM_WINDOWS``; a stage runs on 8 cores) take them."""
+    options = {}
+    if window not in STAGE_DOT_FORM_WINDOWS:
+        return options
+    if STAGE_GROUP_OPTIMIZATION_LEVEL:
+        options["xla_optimization_level"] = STAGE_GROUP_OPTIMIZATION_LEVEL
+    if STAGE_GROUP_MEMORY_FITTING_LEVEL:
+        options["xla_memory_fitting_level"] = STAGE_GROUP_MEMORY_FITTING_LEVEL
+    if STAGE_GROUP_SCOPED_VMEM_KIB:
+        options["xla_tpu_scoped_vmem_limit_kib"] = str(STAGE_GROUP_SCOPED_VMEM_KIB)
+    if STAGE_GROUP_DISABLED_PASSES:
+        options["xla_disable_hlo_passes"] = STAGE_GROUP_DISABLED_PASSES
+    return options
 
 
 def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, collective_id=45, page_ring=None):
@@ -1192,7 +1658,9 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
     k.check_window(seq_len, "stage MoE", n)
     v2 = k._config().prefill_moe_v2
     if v2:
-        from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe.v2 import entry as v2_entry
+        from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe.v2 import (
+            entry as v2_entry,
+        )
 
         if not v2_entry.supports_window(seq_len):
             raise ValueError(f"prefill_moe_v2 runs windows of {v2_entry.MIN_TOKENS}..{v2_entry.MAX_TOKENS} tokens, not {seq_len}")
@@ -1200,6 +1668,7 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
     if v2: capacity = seq_len * 16      # the v2 prefill MoE keeps every route (it runs the list in passes of v2_entry.CHUNK): no fallback, so no dropping
     tables = k.mesh_ring_tables(mesh)
     tail_up = n == 8 and seq_len in k.TAIL_UP_WINDOWS
+    dot_forms = n == 8 and seq_len in STAGE_DOT_FORM_WINDOWS
     if page_ring is not None and not v2:
         raise ValueError("the prefix page ring runs in the v2 prefill MoE's GU kernel")
     prepare, ring_specs = page_ring if page_ring is not None else (None, ())
@@ -1211,8 +1680,14 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
             w[name] = w[name][slot[0]]
         rank = jax.lax.axis_index("k3_sp")
         x = hidden[0]
-        logits = jax.lax.dot_general(
-            x, w["router"], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        if dot_forms and "router" in STAGE_DOT_FORMS:
+            router = families["router"][0]
+            form = xla_forms.Product(ROUTER_WINDOW, split=ROUTER_SPLIT, split_tiles=(
+                (0, xla_forms.COLUMNS, ROUTER_SPLIT_ROW), (ROUTER_SPLIT_COLUMN, router.shape[2], 0)))
+            ((logits, _),) = xla_forms.dots(x, [router], slot[0], [form])
+        else:
+            logits = jax.lax.dot_general(
+                x, w["router"], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
         raw = jax.nn.sigmoid(logits)
         latent_local, local_ids, local_probs = fused.latent_down_packed(
             x, w["latent_down"], slot, raw, w["router_bias"], rank.reshape(1), length, ranks=n)
@@ -1246,9 +1721,12 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
                 tables, tokens=seq_len, capacity=capacity, collective_id=collective_id,
             )
         if tail_up:
+            row_sums = None
+            if dot_forms and "routed_sum" in STAGE_DOT_FORMS:
+                row_sums = xla_forms.row_square_sums(reduced, ROUTED_SUM_WINDOW)
             output = k.moe_tail_up(reduced, shared, partner, prefix[0], length, families["latent_up"][0],
                                    families["latent_norm"][0], slot, axis_name="k3_sp", eps=eps, n=n,
-                                   into=None if into is None else into[0])
+                                   into=None if into is None else into[0], row_sums=row_sums)
         else:
             shared = k._moe_sp_shared_pair_sum(shared, partner, "k3_sp")
             output = k._moe_sp_tail(reduced, shared, prefix[0], length, w, axis_name="k3_sp",
@@ -1313,35 +1791,40 @@ def _put_state(family, state, slot):
 
 
 MLA_LATENT_STATE_ROWS = 256  # window rows per transposed piece of the MLA latent state write
+MLA_LATENT_STATE_DEPTH = 6  # its pieces in flight, each way
 
 
 def _mla_latent_state_kernel(slot_ref, latent_hbm, state_in, state_hbm, rows_in, rows_out, sems):
     """Write ``latent_hbm`` (``[T, width]``) transposed into slot ``slot_ref[0]``
     of ``state_hbm`` (``[1, slots, width, T]``, ``state_in``'s buffer), one
-    ``MLA_LATENT_STATE_ROWS``-row piece at a time, loads and stores two deep."""
+    ``MLA_LATENT_STATE_ROWS``-row piece at a time, loads and stores
+    ``rows_in.shape[0]`` deep."""
     del state_in
     rows = MLA_LATENT_STATE_ROWS
+    depth = rows_in.shape[0]
     pieces = latent_hbm.shape[0] // rows
     slot = slot_ref[0]
 
     def load(i):
-        return pltpu.make_async_copy(latent_hbm.at[pl.ds(i * rows, rows)], rows_in.at[i % 2], sems.at[0, i % 2])
+        return pltpu.make_async_copy(latent_hbm.at[pl.ds(i * rows, rows)], rows_in.at[i % depth],
+                                     sems.at[0, i % depth])
 
     def store(i):
-        return pltpu.make_async_copy(rows_out.at[i % 2], state_hbm.at[0, slot, :, pl.ds(i * rows, rows)],
-                                     sems.at[1, i % 2])
+        return pltpu.make_async_copy(rows_out.at[i % depth], state_hbm.at[0, slot, :, pl.ds(i * rows, rows)],
+                                     sems.at[1, i % depth])
 
-    load(0).start()
+    for i in range(min(depth - 1, pieces)):
+        load(i).start()
 
     @pl.loop(0, pieces)
     def _(i):
         load(i).wait()
-        pl.when(i + 1 < pieces)(load(i + 1).start)
-        pl.when(i >= 2)(store(i - 2).wait)
-        rows_out[i % 2] = rows_in[i % 2].T
+        pl.when(i + depth - 1 < pieces)(load(i + depth - 1).start)  # into the buffer piece i - 1 freed
+        pl.when(i >= depth)(store(i - depth).wait)
+        rows_out[i % depth] = rows_in[i % depth].T
         store(i).start()
 
-    for i in range(max(pieces - 2, 0), pieces):
+    for i in range(max(pieces - depth, 0), pieces):
         store(i).wait()
 
 
@@ -1368,9 +1851,9 @@ def make_mla_latent_state_put(mesh, *, seq_len):
                 in_specs=(hbm, hbm),
                 out_specs=hbm,
                 scratch_shapes=(
-                    pltpu.VMEM((2, MLA_LATENT_STATE_ROWS, width), view.dtype),
-                    pltpu.VMEM((2, width, MLA_LATENT_STATE_ROWS), view.dtype),
-                    pltpu.SemaphoreType.DMA((2, 2)),
+                    pltpu.VMEM((MLA_LATENT_STATE_DEPTH, MLA_LATENT_STATE_ROWS, width), view.dtype),
+                    pltpu.VMEM((MLA_LATENT_STATE_DEPTH, width, MLA_LATENT_STATE_ROWS), view.dtype),
+                    pltpu.SemaphoreType.DMA((2, MLA_LATENT_STATE_DEPTH)),
                 ),
             ),
             input_output_aliases={2: 0},

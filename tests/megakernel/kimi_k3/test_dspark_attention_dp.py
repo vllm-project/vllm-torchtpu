@@ -726,7 +726,16 @@ def _stub_dp2_draft(monkeypatch, shapes, calls, chained=()):
         "torch_tpu._internal.sync.synchronize", lambda *a, **k: None, raising=False
     )
 
-    def op(kind, requests, control=None, rows_per=0, null_period=None, runner_rows=0):
+    def op(
+        kind,
+        requests,
+        control=None,
+        rows_per=0,
+        null_period=None,
+        runner_rows=0,
+        carry_bank=None,
+        program=False,
+    ):
         def run(*args):
             calls.append(kind)
             if kind.startswith("stack_"):
@@ -1111,7 +1120,13 @@ def test_chained_verify_runs_the_following_call_in_its_op(monkeypatch):
     ops._build_verify_batched = lambda *args, program=False: (
         verify_program if program else "op"
     )
-    ops._run = lambda op, rows, *operands: op(*operands)
+    returned = []
+
+    def run(op, rows, *operands):
+        returned.append(op(*operands))
+        return returned[-1]
+
+    ops._run = run
     then = decode_ops.FollowingCall(
         "draft",
         "k3_draft",
@@ -1141,6 +1156,8 @@ def test_chained_verify_runs_the_following_call_in_its_op(monkeypatch):
         )
 
     assert verify(24) == ("finished", (("aux", "logits", "decisions", "x", "y"),))
+    # The op does not return the logits, aux rows and decisions it consumed.
+    assert returned[-1][:5] == ("conv", "bank", "post", "conv1", "rows")
     assert ops._chain == ((24, 4), (1, 2), "rows")
     assert ops.post_states == "post" and ops.conv_post_states == "conv1"
     monkeypatch.setattr(ops, "chains_states", lambda *shape: False)

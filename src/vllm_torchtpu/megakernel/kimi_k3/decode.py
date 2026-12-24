@@ -1315,6 +1315,7 @@ class KimiDecoder:
             row_slots=row_slots,
             then=then,
             aux_reads=self.draft.aux_reads,
+            draft_decides=not block and self.draft.decides_verify(requests, rows_per),
         )
         if then is not None:
             states, emitted, self.control = verified
@@ -1418,6 +1419,11 @@ class KimiDecoder:
                 )
                 if self.draft is not None
                 else None,
+                draft_decided=tuple(
+                    shape
+                    for shape in self.spec_shapes
+                    if self.draft is not None and self.draft.decides_verify(*shape)
+                ),
             )
             if self.draft is not None:
                 calls.extend(

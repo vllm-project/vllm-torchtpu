@@ -15,8 +15,8 @@
 (``KernelConfig.kda_carried_commit_shapes``): over consecutive verifies, with
 requests moving rows, finishing, arriving and flushes in between, every
 sequence starts from the bytes the per-verify commit would have given it, and a
-flush leaves the bank the per-verify commits leave. Also: the carried verify's
-packed KDA families round-trip bit for bit."""
+flush leaves the bank the per-verify commits leave, for the recurrent bank
+alone and with the convolution bank carried too (``kda_carried_conv_shapes``)."""
 
 import jax
 import jax.numpy as jnp
@@ -24,11 +24,7 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
-from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
-    dp_group_rows,
-    pack_families,
-    unpack_families,
-)
+from vllm_torchtpu.megakernel.kimi_k3.decode_ops import dp_group_rows
 from vllm_torchtpu.megakernel.kimi_k3.kernels import paged
 
 pytestmark = pytest.mark.cpu_test
@@ -78,14 +74,27 @@ def _commit_rows(slots, accepted):
 
 def _post_states(inputs, step):
     """A stand-in for the stack: each sequence's rows from its first row's input
-    state."""
-    starts = jnp.repeat(inputs[::ROWS_PER], ROWS_PER, axis=0)
+    state (``inputs`` and the result: banks on axis 0)."""
+    starts = jnp.repeat(inputs[:, ::ROWS_PER], ROWS_PER, axis=1)
     row = jnp.arange(ROWS, dtype=jnp.float32)[:, None, None]
-    return starts * 1.5 + row + 100.0 * step
+    bank = jnp.arange(inputs.shape[0], dtype=jnp.float32)[:, None, None, None]
+    return starts * 1.5 + row + 100.0 * step - 1000.0 * bank
 
 
-def test_carried_commit_matches_per_verify_commits(monkeypatch):
+def _commit_pipelined(conv_bank, bank, conv_new, new, slots, sources, null_period):
+    """paged._commit_selected_rows_pipelined of both banks as XLA."""
+    return (
+        _commit(conv_bank, conv_new, slots, sources, null_period),
+        _commit(bank, new, slots, sources, null_period),
+    )
+
+
+@pytest.mark.parametrize("conv", [False, True], ids=["recurrent", "with_conv"])
+def test_carried_commit_matches_per_verify_commits(monkeypatch, conv):
+    """``bank`` and ``post`` stack the carried banks on axis 0 (the recurrent
+    bank, then with ``conv`` the convolution bank)."""
     monkeypatch.setattr(paged, "commit_selected_recurrent_rows", _commit)
+    monkeypatch.setattr(paged, "_commit_selected_rows_pipelined", _commit_pipelined)
     null_period = GROUP_SLOTS
     entries = DP * GROUP_SLOTS
 
@@ -93,26 +102,37 @@ def test_carried_commit_matches_per_verify_commits(monkeypatch):
         return paged._group_state_index(slots, entries, DP, 4)[1]
 
     def inputs(bank, slots):  # what the stack reads from the slots
-        return bank[state_index(slots)]
+        return bank[:, state_index(slots)]
 
     def carry(bank, post, rows, slots):
-        bank, sources = paged.carry_kda_states(
-            bank, post, rows, slots, attention_dp=DP, sequence_rows=ROWS_PER
-        )
-        from_slots = bank[state_index(slots)]
-        from_post = post[jnp.maximum(sources, 0)]
-        live = (sources >= 0)[:, None, None]
+        options = dict(attention_dp=DP, sequence_rows=ROWS_PER)
+        if conv:
+            conv_bank, recurrent, sources = paged.carry_kda_states(
+                bank[0], post[0], rows, slots, conv=(bank[1], post[1]), **options
+            )
+            bank = jnp.stack([recurrent, conv_bank])
+        else:
+            recurrent, sources = paged.carry_kda_states(
+                bank[0], post[0], rows, slots, **options
+            )
+            bank = recurrent[None]
+        from_slots = bank[:, state_index(slots)]
+        from_post = post[:, jnp.maximum(sources, 0)]
+        live = (sources >= 0)[None, :, None, None]
         return bank, sources, jnp.where(live, from_post, from_slots)
 
     def flush(bank, post, rows):
         targets, sources = rows[: rows.shape[0] // 2], rows[rows.shape[0] // 2 :]
-        return _commit(bank, post, targets, sources, null_period)
+        return jax.vmap(_commit, in_axes=(0, 0, None, None, None))(
+            bank, post, targets, sources, null_period
+        )
 
     inputs, carry, flush = _group0(inputs), _group0(carry), _group0(flush)
     rng = np.random.default_rng(3)
-    bank = jnp.asarray(rng.standard_normal((entries, *STATE)), jnp.float32)
+    banks = 1 + conv
+    bank = jnp.asarray(rng.standard_normal((banks, entries, *STATE)), jnp.float32)
     reference_bank, carried_bank = bank, bank
-    post = jnp.zeros((ROWS, *STATE), jnp.float32)
+    post = jnp.zeros((banks, ROWS, *STATE), jnp.float32)
     null_rows = jnp.zeros((2 * REQUESTS,), jnp.int32)
     rows = null_rows
     # Group 0's requests' slots (1 .. GROUP_SLOTS - 1, 0 padding); group 1's
@@ -139,7 +159,7 @@ def test_carried_commit_matches_per_verify_commits(monkeypatch):
         first_rows = np.asarray(sources)[starts][live]
         assert (first_rows // ROWS_PER == starts[live] // ROWS_PER).all()
         np.testing.assert_array_equal(
-            np.asarray(got)[starts], np.asarray(expected)[starts]
+            np.asarray(got)[:, starts], np.asarray(expected)[:, starts]
         )
         post = _post_states(got, step)
         accepted = rng.integers(0, ROWS_PER, REQUESTS)
@@ -149,31 +169,3 @@ def test_carried_commit_matches_per_verify_commits(monkeypatch):
         np.asarray(flush(carried_bank, post, rows)), np.asarray(reference_bank)
     )
     assert resumed_steps >= 8  # most verifies read carried states
-
-
-# k_a_log, k_conv, k_dt and k_norm at attention DP2 (shards stacked on axis 1).
-SPECS = (
-    ((69, 2, 3, 1), jnp.float32),
-    ((69, 2, 4, 3, 3, 128), jnp.float32),
-    ((69, 2, 3, 128), jnp.bfloat16),
-    ((69, 8, 128), jnp.float32),
-)
-
-
-def _bits(array):
-    return np.asarray(jax.lax.bitcast_convert_type(array, jnp.uint8))
-
-
-def test_pack_families_round_trips_bits():
-    rng = np.random.default_rng(0)
-    arrays = [
-        jnp.asarray(rng.standard_normal(shape), jnp.float32).astype(dtype)
-        for shape, dtype in SPECS
-    ]
-    arrays[0] = arrays[0].at[0, 0, 0, 0].set(jnp.nan)
-    packed = jax.jit(pack_families)(arrays)
-    assert packed.dtype == jnp.uint8 and packed.shape[0] == 69
-    unpacked = jax.jit(lambda p: unpack_families(p, SPECS))(packed)
-    for array, back in zip(arrays, unpacked, strict=True):
-        assert back.shape == array.shape and back.dtype == array.dtype
-        np.testing.assert_array_equal(_bits(back), _bits(array))

@@ -104,6 +104,12 @@ DEEP_RING_BUFFERS = 4  # ring slices in flight at draft_deep_ring_shapes (else 2
 LENT_W2T_DOWN = 5  # down chunks the raw w2t buffer lends (draft_lent_projection_shapes), with one o chunk
 LENT_LOGITS_O = 4  # o chunks the raw logits buffer lends (draft_lent_projection_shapes)
 ARGMAX_FIELDS = 8  # rows of a verify argmax packet sent as field rows (draft_field_row_argmax_shapes): one int32 tile
+# The verify LM head in the draft (verify_lm_head_draft_shapes) sums as the verify's XLA dot does: each output's
+# contraction parts of VERIFY_LM_PART rows accumulate on the MXU, and the parts add to zero in order in FP32.
+VERIFY_LM_PART = 1024
+VERIFY_LM_COLUMNS = 1024  # vocabulary columns a step: whole 256-column tiles on each MXU, each with the whole part
+VERIFY_LM_ROWS = 256  # verify rows a dot (at most): each weight chunk pushed into the MXUs once
+VERIFY_LM_SLOTS = 5  # [VERIFY_LM_PART, VERIFY_LM_COLUMNS] weight chunks, in the raw w2t buffer (idle until the fc)
 # The host peers (rank ^ offset) a reduction's host gather sends this rank's chunk to at draft_chip_gather_shapes, one
 # core of each other chip of the host, each relaying it to its sibling: the same core (2, 4, 6) or the other (3, 5, 7).
 CHIP_GATHER_PEERS = (3, 5, 7)
@@ -464,6 +470,74 @@ def _lent_slot_counts():
     return 8 - 1 - LENT_LOGITS_O - 2, 8 - LENT_W2T_DOWN - 1
 
 
+def _verify_lm_argmax(rows, lm_head, slots, sums, best, ident, second, semaphore):
+    """(inside the draft kernel) Each verify row's local argmax over this rank's TP32 vocabulary shard of the target's
+    LM head (the first maximum), its maximum and the largest other logit, into ``best``/``ident``/``second`` (``[TT,
+    128]``, every lane the row's): ``rows [TT, hidden]`` BF16 in VMEM, ``lm_head [hidden, 5120]`` in HBM. The logits
+    are the verify's XLA dot's: ``VERIFY_LM_COLUMNS`` columns a step, each contraction part's dot added in FP32 to the
+    step's zeroed ``sums [TT, VERIFY_LM_COLUMNS]``, the parts in order. The weight streams through ``slots``
+    (``VERIFY_LM_SLOTS`` chunks of a part and a step) on DMA semaphores ``semaphore(2 ..)``. The same maxima, ids and
+    runner-ups as the whole row's reductions, the logits being the same."""
+    TT, hidden = rows.shape
+    parts, tiles = hidden // VERIFY_LM_PART, SHARD_VOCAB // VERIFY_LM_COLUMNS
+    if parts * VERIFY_LM_PART != hidden or tiles * VERIFY_LM_COLUMNS != SHARD_VOCAB:
+        raise ValueError("the verify LM head takes whole contraction parts and column steps")
+    if TT > VERIFY_LM_ROWS:
+        raise ValueError("the verify LM head projects at most VERIFY_LM_ROWS rows a dot")
+    steps = tiles * parts
+
+    def chunk(step):
+        return slots.at[pl.ds(pl.multiple_of((step % VERIFY_LM_SLOTS) * VERIFY_LM_PART, VERIFY_LM_PART),
+                              VERIFY_LM_PART)]
+
+    def weight_copy(step):
+        tile, k = step // parts, step % parts
+        return tpu.make_async_copy(
+            lm_head.at[pl.ds(pl.multiple_of(k * VERIFY_LM_PART, VERIFY_LM_PART), VERIFY_LM_PART),
+                       pl.ds(pl.multiple_of(tile * VERIFY_LM_COLUMNS, VERIFY_LM_COLUMNS), VERIFY_LM_COLUMNS)],
+            chunk(step),
+            semaphore(2 + step % VERIFY_LM_SLOTS),
+        )
+
+    for step in range(VERIFY_LM_SLOTS - 1):
+        weight_copy(step).start()
+
+    @pl.loop(0, tiles)
+    def column_step(tile):
+        sums[...] = jnp.zeros(sums.shape, jnp.float32)
+
+        # A loop, not unrolled parts: unrolled, the parts' sums would chain on the MXU (one sum, another order).
+        @pl.loop(0, parts)
+        def add_part(k):
+            step = tile * parts + k
+
+            @pl.when(step + VERIFY_LM_SLOTS - 1 < steps)
+            def prefetch():
+                weight_copy(step + VERIFY_LM_SLOTS - 1).start()
+
+            weight_copy(step).wait()
+            sums[...] += jnp.dot(
+                rows[:, pl.ds(pl.multiple_of(k * VERIFY_LM_PART, VERIFY_LM_PART), VERIFY_LM_PART)],
+                chunk(step)[...],
+                preferred_element_type=jnp.float32,
+            )
+
+        # The running reduction over the column steps: an earlier step keeps a tie (the lowest id wins).
+        column = jax.lax.broadcasted_iota(jnp.int32, (TT, VERIFY_LM_COLUMNS), 1)
+        logits = sums[...]
+        step_best = jnp.max(logits, axis=1, keepdims=True)
+        step_id = jnp.min(jnp.where(logits == step_best, column, VERIFY_LM_COLUMNS), axis=1, keepdims=True)
+        step_second = jnp.max(jnp.where(column == step_id, NEG, logits), axis=1, keepdims=True)
+        last_best, last_id, last_second = best[:, 0:1], ident[:, 0:1], second[:, 0:1]
+        first, better = tile == 0, step_best > last_best
+        new_best = jnp.where(first | better, step_best, last_best)
+        new_id = jnp.where(first | better, step_id + tile * VERIFY_LM_COLUMNS, last_id)
+        new_second = jnp.where(first, step_second, jnp.where(better, jnp.maximum(last_best, step_second),
+                                                             jnp.maximum(last_second, step_best)))
+        for ref, value in ((best, new_best), (ident, new_id), (second, new_second)):
+            ref[...] = jnp.broadcast_to(value, (TT, 128))
+
+
 def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs: bool = False,
                whole_projections: bool = False, eager_mlp_refills: bool = False, double_fc: bool = False,
                commit_rows: int = 0, null_period: int | None = None, row_pair_wires: bool = False,
@@ -478,7 +552,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
                fc_first: bool = False, mlp_slots: int = 1, lm_ring: bool = False, early_weights: bool = False,
                mlp_lead: bool = False, paired_mlp_dots: bool = False, grouped_lm_dots: bool = False,
                projection_dots_first: bool = False, scores_first: bool = False, fc_partial_in_stage: bool = False,
-               pair_lm: bool = False, fp8: bool = False):
+               pair_lm: bool = False, fp8: bool = False,
+               verify_row_runs: tuple = (), lent_mlp_quarters: bool = False):
     """``slab_outputs``: the third output is the group's new-row slabs ``[R, layers, 2, slab_height, 2 head_dim]``
     (:func:`_commit_slabs` writes them), not the ring cache. ``whole_projections``: ``o_buf`` and ``down_buf``
     hold a layer's whole weight, fetched a layer ahead, not its first 896-column chunk. ``eager_mlp_refills``:
@@ -566,7 +641,17 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
     ``fp8`` (with ``ring_in_place``): the ring is FP8 (``dspark.ring_cache_shape``, uint8): a visit
     attends the slice's exact BF16 values with its K scales on the scores and its V scales on the probabilities,
     and writes its new rows quantized into ``dspark.RING_FP8_TILE_ROWS``-row tiles and their scales into the
-    scale tiles of their slots (slab buffers 2 and 3)."""
+    scale tiles of their slots (slab buffers 2 and 3).
+    ``verify_row_runs`` (with ``lent_projections``): the logits operand is the verify's final rows ``[TT, hidden]``
+    (BF16, in the verify stack's row order) and an operand after ``previous`` is this rank's TP32 shard of the
+    target's LM head ``[hidden, 5120]``: the kernel projects the rows through it itself (:func:`_verify_lm_argmax`)
+    instead of reading the verify's logits. A run ``(row, source, count)``: request rows ``row ..`` are stack rows
+    ``source ..`` (whole 8-row tiles). ``lent_mlp_quarters`` (with ``lent_projections``, ``early_lm_chunks`` and
+    ``lm_q_buffer``): each MLP weight streams its quarters through two slots, quarter h in slot h % 2, so a layer's
+    first two quarters land before its MLP and each later quarter's copy starts two products ahead. The second slots
+    are lent: the up weight's by ``q_buf`` (from the layer's q product, the next layer's q fetched after the MLP)
+    and the gate weight's by the raw logits buffer (from the layer's last o product, the next layer's o fetched after
+    the MLP)."""
     layers, window, hidden = c.layers, c.window, c.hidden
     if fp8 and not (ring_in_place and new_row_tiles):
         raise ValueError("the FP8 ring is written in place by new-row tiles")
@@ -631,6 +716,12 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         raise ValueError("the draft starts layer 0's weights early only into their own buffers")
     if split_copies and (FC_PIECE % (16 * COPY_PARTS) or hidden % (16 * COPY_PARTS)):
         raise ValueError("the draft splits its weight copies into whole BF16 row tiles")
+    verify_lm_head = bool(verify_row_runs)
+    if verify_lm_head and (not lent_projections or commit_rows):
+        raise ValueError("the draft projects the verify rows itself only with lent projections, without the commit")
+    if lent_mlp_quarters and (not (lent_projections and early_lm_chunks and lm_q_buffer) or fc_first or mlp_lead):
+        raise ValueError("the draft lends its MLP quarters second slots only with lent projections and the early LM "
+                         "head chunks in the q buffer")
     SEM_TWIN = SEMS_PER_SLOT + SEM_BCAST  # remote semaphores 160, 161 (slot 1's unused broadcast range)
     SEM_PAIR_H = SEM_TWIN + 2  # pair_lm: the twin's normed rows, then each staging slot's logits
     SEM_PAIR_LOGITS = SEM_PAIR_H + 1
@@ -642,6 +733,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
     def body(scalars, *refs):
         aux_hbm, positions_hbm, logits_hbm, previous_hbm = refs[:4]
         refs = refs[4:]
+        if verify_lm_head:  # logits_hbm: the verify's final rows
+            verify_lm_hbm, refs = refs[0], refs[1:]
         weights = dict(zip(WEIGHT_NAMES, refs[: len(WEIGHT_NAMES)], strict=True))
         cache_in = refs[len(WEIGHT_NAMES)]
         commit_inputs = 2 if commit_rows else 0
@@ -729,6 +822,23 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             lent_chunks["down"] = ([(ref, False) for ref in slots(pool, 0, LENT_W2T_DOWN, down_rows)]
                                    + [(fc_rows.at[pl.ds(0, down_rows)], True)]
                                    + [(ref, False) for ref in slots(down_buf, 0, down_own, down_rows)])
+
+        if verify_lm_head:  # the rows, sums and running argmax in the raw logits buffer (idle before the fc)
+            verify_views = []
+            offset = 0
+            for shape, dtype in (((TT, hidden), jnp.bfloat16), ((TT, VERIFY_LM_COLUMNS), jnp.float32),
+                                 ((TT, 128), jnp.float32), ((TT, 128), jnp.int32), ((TT, 128), jnp.float32)):
+                size = pool_alias.storage_size(shape, jnp.dtype(dtype)) // 128
+                verify_views.append(pool_alias.view(logits_raw.at[pl.ds(offset, size)], shape, dtype))
+                offset += size
+            if offset > logits_raw.shape[0]:
+                raise ValueError("the draft's logits buffer is too small for the verify rows and their sums")
+            verify_rows = verify_views[0]
+            slots_shape = (VERIFY_LM_SLOTS * VERIFY_LM_PART, VERIFY_LM_COLUMNS)
+            slots_size = pool_alias.storage_size(slots_shape, jnp.dtype(jnp.bfloat16)) // 128
+            if slots_size > w2t_raw.shape[0]:
+                raise ValueError("the draft's w2t buffer is too small for the verify LM head's weight chunks")
+            verify_slots = pool_alias.view(w2t_raw.at[pl.ds(0, slots_size)], slots_shape, jnp.bfloat16)
 
         def pump():
             if commit is not None:
@@ -1064,8 +1174,12 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         ]
         for item in small_copies:
             item.start()
-        logits_copy = copy(logits_hbm, logits_vmem, 0)  # every request's verify logits (this rank's TP32 shard)
-        logits_copy.start()
+        if verify_lm_head:  # every verify row, in the stack's row order
+            rows_copy = copy(logits_hbm, verify_rows, 0)
+            rows_copy.start()
+        else:
+            logits_copy = copy(logits_hbm, logits_vmem, 0)  # every request's verify logits (this rank's TP32 shard)
+            logits_copy.start()
         for j in range(min(R, ring_buffers)):
             ring_in(j, 0, j).start()
         if commit is not None:
@@ -1137,7 +1251,12 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         phase("g_accept")
         for item in small_copies:
             item.wait()
-        logits_copy.wait()
+        if verify_lm_head:
+            rows_copy.wait()
+            _verify_lm_argmax(verify_rows, verify_lm_hbm, verify_slots, *verify_views[1:],
+                              lambda index: dma_sems.at[index])
+        else:
+            logits_copy.wait()
         pump()
         early = {}  # early_weights: layer 0's q, kv and o copies, under the acceptance's exchange
         if early_weights:
@@ -1151,10 +1270,18 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         out_lane = jax.lax.broadcasted_iota(jnp.int32, (step, 128), 1)
         group_packets = [[] for _ in range(2)]
         for start in range(0, TT, step):
-            verify_logits = logits_vmem[pl.ds(start, step)]  # [step, 5120] FP32
-            local_best = jnp.max(verify_logits, axis=1, keepdims=True)
-            local_id = jnp.min(jnp.where(verify_logits == local_best, vocab_iota, SHARD_VOCAB), axis=1, keepdims=True)
-            local_second = jnp.max(jnp.where(vocab_iota == local_id, NEG, verify_logits), axis=1, keepdims=True)
+            if verify_lm_head:  # request rows start .. start + step from their stack rows
+                pieces = [(source + max(start - row, 0), min(row + count, start + step) - max(row, start))
+                          for row, source, count in verify_row_runs if row < start + step and start < row + count]
+                local_best, local_id, local_second = (
+                    jnp.concatenate([view[pl.ds(source, count), 0:1] for source, count in pieces], axis=0)
+                    for view in verify_views[2:])
+            else:
+                verify_logits = logits_vmem[pl.ds(start, step)]  # [step, 5120] FP32
+                local_best = jnp.max(verify_logits, axis=1, keepdims=True)
+                local_id = jnp.min(jnp.where(verify_logits == local_best, vocab_iota, SHARD_VOCAB), axis=1,
+                                   keepdims=True)
+                local_second = jnp.max(jnp.where(vocab_iota == local_id, NEG, verify_logits), axis=1, keepdims=True)
             packet = jnp.where(
                 out_lane == 0, jax.lax.bitcast_convert_type(local_best, jnp.int32),
                 jnp.where(out_lane == 1, local_id + rank * SHARD_VOCAB,
@@ -1272,6 +1399,41 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             )
         for item in rope_copies:
             item.start()
+        if lent_mlp_quarters:  # each second slot's copies take its lender's semaphore: their copies never overlap
+            quarter_shape = (hidden, MLP_QUARTER)
+            quarter_rows = pool_alias.storage_size(quarter_shape, jnp.dtype(jnp.bfloat16)) // 128
+            if quarter_rows > logits_raw.shape[0]:
+                raise ValueError("the draft's logits buffer is too small for an MLP quarter")
+            lent_slots = {"gate": (gate_buf, pool_alias.view(logits_raw.at[pl.ds(0, quarter_rows)], quarter_shape,
+                                                             jnp.bfloat16)),
+                          "up": (up_buf, q_buf.at[:, pl.ds(0, MLP_QUARTER)])}
+            lent_slot_sems = {"gate": (layer_sems["gate"], layer_sems["o"]), "up": (layer_sems["up"], layer_sems["q"])}
+
+            def lent_quarter_copy(name, layer, half):
+                slot = half % 2
+                return copy(weights[name].at[layer, :, pl.ds(half * MLP_QUARTER, MLP_QUARTER)], lent_slots[name][slot],
+                            lent_slot_sems[name][slot])
+
+            def refill_lent_quarter(name, layer, half):
+                """With ``lent_mlp_quarters``, once quarter ``half``'s product of ``name`` is done: its slot takes
+                quarter ``half + 2``, then the next layer's quarter 0 (or an LM head chunk); the last product returns
+                the second slot to its lender (the next layer's o or q, or the LM head chunk in the q buffer)."""
+                last = layer + 1 == layers
+                if half < 2:
+                    lent_quarters[name][half] = lent_quarter_copy(name, layer, half + 2)
+                    lent_quarters[name][half].start()
+                elif half == 2 and not last:
+                    lent_quarters[name][0] = lent_quarter_copy(name, layer + 1, 0)
+                    lent_quarters[name][0].start()
+                elif half == 2:
+                    chunk_copies[0 if name == "gate" else 1].start()
+                elif not last:
+                    lender = "o" if name == "gate" else "q"
+                    pending[lender] = layer_copy(lender, layer + 1)
+                    pending[lender].start()
+                elif name == "up":
+                    chunk_copies[2].start()
+
         # Anchor embeddings, from inside the group: token t's TP32 shard s = t // 5120 is held by group rank s % 16
         # (local rows (s // 16) * 5120 + t % 5120), which sends the row to the 15 group peers.
         shard = anchor_token // SHARD_VOCAB
@@ -1339,6 +1501,9 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         early_w2t = commit is None and not lent_projections
         if early_w2t and not fc_first:
             w2t_copy.start()
+        if lent_mlp_quarters:  # quarter 0 of each MLP weight is in flight; its second slot fills in layer 0
+            assert first_quarters == [0]
+            lent_quarters = {name: [quarters[name].pop(0), None] for name in ("gate", "up")}
 
         def aux_copy(i, lh):
             layer_index, lo = fc_aux_pieces(lh, hidden)[i]
@@ -1627,6 +1792,9 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             q = _bf16(_dot(h_ref[...], q_buf[...]))  # [T, 384]
             if mlp_lead:  # q_buf takes the first gate quarter; the next q weight loads after the MLP
                 refill_quarter("gate", 4 * layer)
+            elif lent_mlp_quarters:  # the q buffer is the up weight's second slot until the MLP's end
+                lent_quarters["up"][1] = lent_quarter_copy("up", layer, 1)
+                lent_quarters["up"][1].start()
             elif layer + 1 < layers:
                 pending["q"] = layer_copy("q", layer + 1)
                 pending["q"].start()
@@ -1712,6 +1880,9 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
                 handles = all_reduce_start(attended, o_buf, 0, weights["o"].at[layer], layer_sems["o"], "o")
             if mlp_lead:  # o_buf takes the first up quarter; the next o weight loads after the MLP
                 refill_quarter("up", 4 * layer)
+            elif lent_mlp_quarters:  # the o chunks are read: the logits buffer is the gate weight's second slot
+                lent_quarters["gate"][1] = lent_quarter_copy("gate", layer, 1)
+                lent_quarters["gate"][1].start()
             elif layer + 1 < layers:
                 pending["o"] = layer_copy("o", layer + 1)
                 pending["o"].start()
@@ -1724,31 +1895,44 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             phase("g_mlp")
             norm_rows(x_ref, small["ln2"][layer], h_ref)
             activations = []
-            for half in range(4):
-                quarter = 4 * layer + half
-                ahead = next_in_slot(quarter)  # the quarter this slot takes next
-                next_quarter = ahead is not None
-                quarters["gate"].pop(quarter).wait()
-                if paired_mlp_dots:
-                    quarters["up"].pop(quarter).wait()
-                gate = _bf16(_dot(h_ref[...], quarter_ref("gate", quarter)[...]))  # [T, 256] (zero padding channels)
-                eager_gate = eager_mlp_refills and not paired_mlp_dots
-                if next_quarter and eager_gate:  # streams under the up quarter's wait
-                    refill_quarter("gate", ahead)
-                elif not next_quarter and early_lm_chunks:
-                    chunk_copies[0].start()
-                if not paired_mlp_dots:
-                    quarters["up"].pop(quarter).wait()
-                up = _bf16(_dot(h_ref[...], quarter_ref("up", quarter)[...]))
-                if not next_quarter and early_lm_chunks:
-                    chunk_copies[1].start()
-                if next_quarter:
-                    if not eager_gate:
+            if lent_mlp_quarters:
+                for half in range(4):
+                    slot = half % 2
+                    lent_quarters["gate"][slot].wait()
+                    lent_quarters["up"][slot].wait()  # both first: the two products share a region, one MXU each
+                    gate = _bf16(_dot(h_ref[...], lent_slots["gate"][slot][...]))  # [T, 256] (zero padding channels)
+                    up = _bf16(_dot(h_ref[...], lent_slots["up"][slot][...]))
+                    refill_lent_quarter("gate", layer, half)
+                    refill_lent_quarter("up", layer, half)
+                    gate32 = _f32(gate)
+                    activations.append(_bf16(_f32(_bf16(gate32 * jax.nn.sigmoid(gate32))) * _f32(up)))
+                    pump()
+            else:
+                for half in range(4):
+                    quarter = 4 * layer + half
+                    ahead = next_in_slot(quarter)  # the quarter this slot takes next
+                    next_quarter = ahead is not None
+                    quarters["gate"].pop(quarter).wait()
+                    if paired_mlp_dots:
+                        quarters["up"].pop(quarter).wait()
+                    gate = _bf16(_dot(h_ref[...], quarter_ref("gate", quarter)[...]))  # [T, 256] (zero padding channels)
+                    eager_gate = eager_mlp_refills and not paired_mlp_dots
+                    if next_quarter and eager_gate:  # streams under the up quarter's wait
                         refill_quarter("gate", ahead)
-                    refill_quarter("up", ahead)
-                gate32 = _f32(gate)
-                activations.append(_bf16(_f32(_bf16(gate32 * jax.nn.sigmoid(gate32))) * _f32(up)))
-                pump()
+                    elif not next_quarter and early_lm_chunks:
+                        chunk_copies[0].start()
+                    if not paired_mlp_dots:
+                        quarters["up"].pop(quarter).wait()
+                    up = _bf16(_dot(h_ref[...], quarter_ref("up", quarter)[...]))
+                    if not next_quarter and early_lm_chunks:
+                        chunk_copies[1].start()
+                    if next_quarter:
+                        if not eager_gate:
+                            refill_quarter("gate", ahead)
+                        refill_quarter("up", ahead)
+                    gate32 = _f32(gate)
+                    activations.append(_bf16(_f32(_bf16(gate32 * jax.nn.sigmoid(gate32))) * _f32(up)))
+                    pump()
             activation = jnp.concatenate(activations, axis=1)  # [T, 1024]
             if lm_ring and layer + 1 == layers:  # the MLP quarter slots are read (with mlp_lead also q_buf and o_buf)
                 for slot in range(0 if mlp_lead else 2, 2 + 2 * mlp_slots):
@@ -1967,7 +2151,7 @@ def _commit_slabs(scalars, slabs, cache, block: int):
 
 
 def make_control_update(control, mesh, requests: int, block: int, chain_enter: bool = False,
-                        runner_rows: int = 0):
+                        runner_rows: int = 0, carry_bank: int = 0):
     """``draft._batched_fn``'s control updates after the DP2 draft (greedy, one call for all ``requests``, ``block``
     verify rows each) as one scalar kernel instead of a chain of small XLA ops: ``(vectors [RT, 128], ids, state)
     -> (emitted [RT, ROWS], state)``. Request ``j`` emits its accepted drafts' verify tokens, its bonus token, then
@@ -1977,7 +2161,10 @@ def make_control_update(control, mesh, requests: int, block: int, chain_enter: b
     outputs of the updated state, ``vectors`` and ``modes``: the next step's verify operand while its plan, modes
     and draft vectors stay the same. ``runner_rows``: a last operand ``index [runner_rows]`` (each runner row's
     request, ``RT`` a -1 row), and the tokens come in those rows, ``[runner_rows, ROWS]``, as
-    ``concatenate((emitted, -1 row))[index]`` gathers them (a negative index wraps once, then clamps)."""
+    ``concatenate((emitted, -1 row))[index]`` gathers them (a negative index wraps once, then clamps).
+    ``carry_bank`` (``decode_ops.PendingCarry``'s: the KDA slots a DP group): a last output, each rank's ``[targets |
+    sources]`` of the verify's carried KDA commit (``[32, 2 RT]``, rank-sharded) from its DP group's slots and accepted
+    counts, as ``DecodeOps._finish_verify`` builds them from the verify's decisions."""
     from jax.sharding import PartitionSpec as P
 
     R, k, total = requests, block, requests * block
@@ -1993,7 +2180,8 @@ def make_control_update(control, mesh, requests: int, block: int, chain_enter: b
         extra, refs = refs[: chain_enter + take], refs[chain_enter + take :]
         modes, index = extra[0] if chain_enter else None, extra[-1] if take else None
         emitted, state_out, *outputs, state, semaphore = refs
-        enter_out, tokens = outputs[: len(enter_sizes)], outputs[len(enter_sizes) :]
+        enter_out, tokens = outputs[: len(enter_sizes)], outputs[len(enter_sizes) : len(enter_sizes) + take]
+        carried = outputs[len(enter_sizes) + take :]
         copy_in = tpu.make_async_copy(state_in, state, semaphore.at[0])
         copy_in.start()
         copy_in.wait()
@@ -2029,6 +2217,18 @@ def make_control_update(control, mesh, requests: int, block: int, chain_enter: b
                 j = jnp.clip(jnp.where(index[i] < 0, index[i] + R + 1, index[i]), 0, R)
                 for row in range(ROWS):
                     tokens[0][row, i] = jnp.where(j == R, -1, emitted[row, jnp.minimum(j, R - 1)])
+        if carry_bank:  # this rank's group's requests: post-state row q k + accepted, bank entries s (+ bank)
+            group, share = jax.lax.axis_index("tp") // GROUP, R // 2
+
+            @pl.loop(0, share)
+            def carried_row(q):
+                j = group * share + q
+                own = ids[2 * total + j * k]
+                row = q * k + jnp.where(own == 0, k - 1, vectors[j, OUT_COUNT])
+                local = jnp.where(own == 0, 0, own - group * (carry_bank - 1))
+                for offset, value in ((0, local), (share, local + carry_bank), (2 * share, row),
+                                      (3 * share, row + share * k)):
+                    carried[0][offset + q] = value
         copy_out.wait()
 
     smem, hbm = pl.BlockSpec(memory_space=tpu.SMEM), pl.BlockSpec(memory_space=tpu.HBM)
@@ -2038,21 +2238,27 @@ def make_control_update(control, mesh, requests: int, block: int, chain_enter: b
         # Emitted rows major: the op returns them transposed, the request axis minor.
         out_shape=(jax.ShapeDtypeStruct((ROWS, R), jnp.int32), jax.ShapeDtypeStruct((control.size,), jnp.int32))
         + tuple(jax.ShapeDtypeStruct((n,), jnp.int32) for n in enter_sizes)
-        + ((jax.ShapeDtypeStruct((ROWS, runner_rows), jnp.int32),) if take else ()),
+        + ((jax.ShapeDtypeStruct((ROWS, runner_rows), jnp.int32),) if take else ())
+        + ((jax.ShapeDtypeStruct((2 * R,), jnp.int32),) if carry_bank else ()),
         in_specs=[smem, smem, hbm] + [smem] * (chain_enter + take),
-        out_specs=[smem, hbm] + [smem] * (len(enter_sizes) + take),
+        out_specs=[smem, hbm] + [smem] * (len(enter_sizes) + take + bool(carry_bank)),
         scratch_shapes=(tpu.SMEM((control.size,), jnp.int32), tpu.SemaphoreType.DMA((1,))),
     )
 
     def control_update(vectors, ids, state, *extra):
         emitted, state, *enter = update(vectors, ids, state, *extra)
+        carried = ()
+        if carry_bank:
+            *enter, rows = enter
+            carried = (rows[None],)
         if take:
             *enter, emitted = enter
-        return emitted.T, state, *enter
+        return emitted.T, state, *enter, *carried
 
     operands = 3 + chain_enter + take
     return jax.shard_map(control_update, mesh=mesh, in_specs=(P(),) * operands,
-                         out_specs=(P(),) * (2 + len(enter_sizes)), check_vma=False)
+                         out_specs=(P(),) * (2 + len(enter_sizes)) + (P("tp"),) * bool(carry_bank),
+                         check_vma=False)
 
 
 def _enter_operand_sizes(control, requests: int, block: int, packet: bool) -> tuple[int, ...]:
@@ -2132,7 +2338,8 @@ def make_enter_operand(control, mesh, requests: int, block: int, packet: bool):
 
 
 def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps: float | None = None,
-                         commit_states: bool = False, null_period: int | None = None):
+                         commit_states: bool = False, null_period: int | None = None,
+                         verify_rows: tuple[int, ...] | None = None):
     """As :func:`dspark.make_fused_draft` (greedy) for ``requests`` over both data groups: ``(weights, cache
     [32, RT, layers, window, 128], positions [1, RT, window], aux, logits [32, RT, 8, 5120], previous [1, RT,
     128], position, forced_count, forced_anchor) -> (vectors [RT, 128], cache, positions [1, RT, window])``.
@@ -2140,7 +2347,10 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
     ...]``, ``states`` a verify's post-states ``[32, N, ...]``, ``rows [32, 2 RT]`` each rank's targets, then
     sources), writes ``states[sources[i]]`` into ``bank[targets[i]]`` in place (skipping targets ``% null_period
     == 0``) and returns ``bank`` last. At ``draft_row_logits_shapes`` the logits come as the verify rows, ``[32, RT
-    block, 5120]``, not padded to 8 rows a request."""
+    block, 5120]``, not padded to 8 rows a request. ``verify_rows`` (``KernelConfig.verify_lm_head_draft_shapes``, row
+    logits): the logits operand is the verify's final rows ``[32, RT block, hidden]`` BF16, request row ``i`` at row
+    ``verify_rows[i]``, and the call takes ``verify_lm_head`` (each rank's TP32 shard of the target's LM head ``[32,
+    hidden, 5120]``) to project them itself, as the verify's logits are projected (``_verify_lm_argmax``)."""
     from jax.sharding import PartitionSpec as P
 
     if mesh.size != RANKS:
@@ -2149,6 +2359,20 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
         raise ValueError("the DP2 draft takes an even request count, a block of 2..8 (above 4: up to 16 requests)")
     if (requests, block) in _config().draft_row_logits_shapes and block not in (4, ROWS):
         raise ValueError("the DP2 draft takes row logits only for blocks of 4 or 8 rows (its own row count)")
+    verify_row_runs = ()
+    if verify_rows is not None:
+        if (requests, block) not in _config().draft_row_logits_shapes or sorted(verify_rows) != list(
+                range(requests * block)):
+            raise ValueError("the DP2 draft projects verify rows taken as rows, each row once")
+        runs = []  # (row, source, count): consecutive request rows from consecutive stack rows
+        for row, source in enumerate(verify_rows):
+            if runs and runs[-1][1] + runs[-1][2] == source:
+                runs[-1][2] += 1
+            else:
+                runs.append([row, source, 1])
+        verify_row_runs = tuple(tuple(run) for run in runs)
+        if any(value % 8 for run in verify_row_runs for value in run):
+            raise ValueError("the DP2 draft reads verify rows in whole 8-row tiles")
     eps = c.eps if eps is None else eps
     # A kernel that communicates has its outputs copied out and an aliased operand copied in (the ring cache, every
     # request's window); at these shapes it returns only the new-row slabs and a local kernel writes them.
@@ -2199,6 +2423,7 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
     scores_first = (requests, block) in _config().draft_scores_first_shapes
     fc_partial_in_stage = (requests, block) in _config().draft_fc_partial_in_stage_shapes
     pair_lm = (requests, block) in _config().draft_pair_lm_split_shapes
+    lent_mlp_quarters = (requests, block) in _config().draft_lent_mlp_quarter_shapes
     if lent_projections and (whole_projections or commit_states):
         raise ValueError("the draft lends its w2t buffer to whole o/down chunks only without whole buffers or the "
                          "state commit")
@@ -2227,20 +2452,26 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
                                                   two_hop_reductions, late_slot0_bias, split_copies, fc_first,
                                                   mlp_slots, lm_ring, early_weights, mlp_lead, paired_mlp_dots,
                                                   grouped_lm_dots, projection_dots_first, scores_first,
-                                                  fc_partial_in_stage, pair_lm, fp8)
+                                                  fc_partial_in_stage, pair_lm, fp8, verify_row_runs,
+                                                  lent_mlp_quarters=lent_mlp_quarters)
     fc_slots = (2,) if double_fc and not lent_projections else ()  # lent: the second piece in the down slots
     projection_columns = c.hidden if whole_projections else CHUNK
     RT, window, hidden = requests, c.window, c.hidden
     wire = (T // 2, CHUNK) if row_pair_wires else (T * CHUNK // 256, 128)  # one reduction partial's FP32 words
     n_aux = len(c.aux_layers)
 
-    def local(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor, *commit):
+    def local(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor, *extra):
         weights = {name: weights[name][0] for name in WEIGHT_NAMES}
         cache = cache[0]
         if cache.dtype != ring_cache_dtype(fp8) or cache.shape[-2] != ring_cache_rows(c, fp8):
             raise ValueError(f"the DP2 draft (draft_ring_fp8={fp8}) got a {cache.dtype} ring of {cache.shape[-2]} rows")
         positions = positions[0].reshape(2, R, window)  # group-major: the group on an untiled axis
-        logits = (logits[0] if row_logits else logits[0][:, :rows]).astype(jnp.float32).reshape(TT, SHARD_VOCAB)
+        commit, verify_lm = extra[:3 * commit_states], extra[3 * commit_states:]
+        verify_lm = tuple(value[0] for value in verify_lm)
+        if verify_rows is not None:  # the verify's final rows
+            logits = logits[0].reshape(TT, hidden)
+        else:
+            logits = (logits[0] if row_logits else logits[0][:, :rows]).astype(jnp.float32).reshape(TT, SHARD_VOCAB)
         previous = previous[0].reshape(2, R, 128)
         aux = aux.reshape(n_aux, RT, ROWS, hidden)[:, :, :rows].reshape(n_aux, 2, T, hidden)
         scalars = jnp.stack((position, forced_count, forced_anchor)).reshape(3 * RT).astype(jnp.int32)
@@ -2331,7 +2562,7 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
             # pair_send: the twin's rows' logits of this group's vocabulary half, a dot group a slot (pair_lm)
             *(tpu.VMEM((PAIR_LM_SEND_SLOTS, T, lm_dot_group * LM_CHUNK), jnp.float32),) * pair_lm,
         )
-        cache_index = 1 + 4 + len(WEIGHT_NAMES)
+        cache_index = 1 + 4 + len(verify_lm) + len(WEIGHT_NAMES)
         slabs_shape = (R, c.layers, 2, slab_height, 2 * c.head_dim)
         cache_outputs = () if ring_in_place else (
             jax.ShapeDtypeStruct(slabs_shape if slab_outputs else cache.shape, cache.dtype),)
@@ -2346,7 +2577,7 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
             grid_spec=tpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
                 in_specs=[pl.BlockSpec(memory_space=tpu.HBM)
-                          for _ in range(4 + len(WEIGHT_NAMES) + 1 + len(commit_inputs))],
+                          for _ in range(4 + len(verify_lm) + len(WEIGHT_NAMES) + 1 + len(commit_inputs))],
                 out_specs=[pl.BlockSpec(memory_space=tpu.HBM) for _ in range(2 + len(cache_outputs))],
                 scratch_shapes=scratch,
             ),
@@ -2354,7 +2585,8 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
             compiler_params=tpu.CompilerParams(collective_id=25, vmem_limit_bytes=64 * 1024**2,
                                                disable_bounds_checks=unchecked,
                                                disable_semaphore_checks=semaphore_unchecked),
-        )(scalars, aux, positions, logits, previous, *[weights[name] for name in WEIGHT_NAMES], cache, *commit_inputs)
+        )(scalars, aux, positions, logits, previous, *verify_lm, *[weights[name] for name in WEIGHT_NAMES], cache,
+          *commit_inputs)
         # With ring_in_place the kernel wrote the ring in place, as the bank below.
         cache_out = cache if ring_in_place else cache_out[0]
         if slab_outputs:
@@ -2367,7 +2599,8 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
         jax.shard_map(
             local,
             mesh=mesh,
-            in_specs=(P("tp"), P("tp"), P(), P(), P("tp"), P(), P(), P(), P()) + (P("tp"),) * (3 * commit_states),
+            in_specs=(P("tp"), P("tp"), P(), P(), P("tp"), P(), P(), P(), P())
+            + (P("tp"),) * (3 * commit_states + (verify_rows is not None)),
             out_specs=(P(), P("tp"), P()) + (P("tp"),) * commit_states,
             check_vma=False,
         ),
@@ -2375,10 +2608,12 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
     )
 
     def fused_draft(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor=None,
-                    commit=()):
+                    commit=(), verify_lm_head=None):
         if forced_anchor is None:
             forced_anchor = jnp.full_like(position, -1)
+        if (verify_lm_head is None) != (verify_rows is None):
+            raise ValueError("the draft takes the target's LM head exactly when it projects the verify rows")
         return program(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor,
-                       *commit)
+                       *commit, *(() if verify_lm_head is None else (verify_lm_head,)))
 
     return fused_draft

@@ -15,7 +15,8 @@
 (_aux_group_sends) against the rows the gather capture writes, on 32
 interpreted DP2 ranks. The gather capture copies _gather_dp_moe_rows' ``out``
 whole, which holds DP group d's pair p's held rows at rows (2 p + d) * held
-(the gather's pool_alias wire views do not interpret)."""
+(the gather's pool_alias wire views do not interpret). With ``group_rows`` the
+copies land them in DP group order instead, at rows (4 d + p) * held."""
 
 import os
 import subprocess
@@ -37,7 +38,12 @@ ALL_ROWS_FORMS = ((2, None), (4, None), (16, None))
 OWN_ROWS_FORMS = ((4, 2), (8, 4), (12, 8), (16, 8, 16))
 
 
-def _aux_output(mesh, held_rows, own_split, cross_peer=None):
+def _group_order(rows, held):
+    """``rows`` (the gather's order) in DP group order (from_dp_group_rows)."""
+    return rows.reshape(4, 2, held, -1).swapaxes(0, 1).reshape(rows.shape)
+
+
+def _aux_output(mesh, held_rows, own_split, cross_peer=None, group_rows=False):
     """Every rank's aux output after its direct copies of ``held_rows[rank]``."""
     import functools
 
@@ -55,7 +61,12 @@ def _aux_output(mesh, held_rows, own_split, cross_peer=None):
     def run(row, aux, semaphores, lane=None):
         if own_split is None:
             remote, own = dm._aux_rows_copies(
-                row, aux, held // 2, semaphores, cross_peer=cross_peer
+                row,
+                aux,
+                held // 2,
+                semaphores,
+                cross_peer=cross_peer,
+                group_rows=group_rows,
             )
             own, receives = (own,), remote
         else:
@@ -67,6 +78,7 @@ def _aux_output(mesh, held_rows, own_split, cross_peer=None):
                 lane,
                 semaphores,
                 cross_peer=cross_peer,
+                group_rows=group_rows,
             )
             (remote, own), receives = copies(), copies(arrivals=True)
         for copy in (*remote, *own):
@@ -105,9 +117,9 @@ def _aux_output(mesh, held_rows, own_split, cross_peer=None):
     )(jnp.asarray(held_rows))
 
 
-def _direct_copies_equal_the_gather(forms):
+def _direct_copies_equal_the_gather(forms, group_rows=False):
     """(32 CPU devices) every rank's aux output is the batch in the gather's
-    row order."""
+    row order (with ``group_rows``, in DP group order)."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import Mesh
@@ -118,17 +130,21 @@ def _direct_copies_equal_the_gather(forms):
         rng = np.random.default_rng(held)
         rows = rng.standard_normal((8 * held, HIDDEN)).astype(jnp.bfloat16)
         # Rank r holds the rows of (DP group r // 16, pair (r % 8) // 2).
-        first = ((rank % 8) // 2 * 2 + rank // 16) * held
+        pair, group = (rank % 8) // 2, rank // 16
+        first = (pair * 2 + group) * held
         held_rows = np.stack([rows[start : start + held] for start in first])
         if own_split is not None:
             # Only a core's own rows are current; the copies must not read
             # the others.
             own = np.arange(held)[None, :] < own_split
             held_rows[np.where((rank % 2 == 0)[:, None] != own)] = np.nan
-        aux = _aux_output(mesh, held_rows, own_split, *cross_peer)
+        aux = _aux_output(
+            mesh, held_rows, own_split, *cross_peer, group_rows=group_rows
+        )
+        expected = _group_order(rows, held) if group_rows else rows
         for r in range(32):
             np.testing.assert_array_equal(
-                np.asarray(aux[r]), rows, err_msg=f"held {held}, rank {r}"
+                np.asarray(aux[r]), expected, err_msg=f"held {held}, rank {r}"
             )
 
 
@@ -142,7 +158,7 @@ GROUP_READS = (
 )
 
 
-def _group_aux_output(mesh, held_rows):
+def _group_aux_output(mesh, held_rows, group_rows=False):
     """Every rank's aux output [slots, batch, hidden] after the group copies of
     ``held_rows[rank]`` (_aux_group_snapshots, then _aux_group_sends)."""
     import functools
@@ -161,7 +177,7 @@ def _group_aux_output(mesh, held_rows):
     def run(row, aux, semaphores, host):
         send, receive, own = semaphores
         pieces = [
-            dm._aux_group_pieces(row, aux.at[slot], spans)
+            dm._aux_group_pieces(row, aux.at[slot], spans, group_rows)
             for slot in range(slots)
             if (spans := [(lo, n) for s, lo, n in GROUP_READS[host] if s == slot])
         ]
@@ -202,9 +218,10 @@ def _group_aux_output(mesh, held_rows):
     )(jnp.asarray(held_rows))
 
 
-def _group_copies_equal_the_gather_where_read():
+def _group_copies_equal_the_gather_where_read(group_rows=False):
     """(32 CPU devices) every rank's aux output holds the gather's rows of its
-    DP group in the spans its local host reads."""
+    DP group in the spans its local host reads (with ``group_rows``, in DP group
+    order)."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import Mesh
@@ -216,20 +233,26 @@ def _group_copies_equal_the_gather_where_read():
     rows = rng.standard_normal((8 * held, HIDDEN)).astype(jnp.bfloat16)
     first = ((rank % 8) // 2 * 2 + rank // 16) * held
     held_rows = np.stack([rows[start : start + held] for start in first])
-    aux = np.asarray(_group_aux_output(mesh, held_rows))
+    aux = np.asarray(_group_aux_output(mesh, held_rows, group_rows))
+    expected = _group_order(rows, held) if group_rows else rows
     for r in range(32):
-        group_rows = np.concatenate(
-            [np.arange(held) + (2 * pair + r // 16) * held for pair in range(4)]
+        group = np.concatenate(
+            [
+                np.arange(held)
+                + ((4 * (r // 16) + pair) if group_rows else (2 * pair + r // 16))
+                * held
+                for pair in range(4)
+            ]
         )
         for slot, lo, columns in GROUP_READS[r // 8 % 2]:
             np.testing.assert_array_equal(
-                aux[r, slot][group_rows, lo : lo + columns],
-                rows[group_rows, lo : lo + columns],
+                aux[r, slot][group, lo : lo + columns],
+                expected[group, lo : lo + columns],
                 err_msg=f"rank {r}, slot {slot}, columns {lo}+{columns}",
             )
 
 
-def _run_on_32_ranks(forms):
+def _run_on_32_ranks(forms, group_rows=False):
     root = Path(__file__).resolve().parents[3]
     env = {
         **os.environ,
@@ -240,9 +263,9 @@ def _run_on_32_ranks(forms):
         ),
     }
     check = (
-        "_group_copies_equal_the_gather_where_read()"
+        f"_group_copies_equal_the_gather_where_read({group_rows})"
         if forms is None
-        else f"_direct_copies_equal_the_gather({forms!r})"
+        else f"_direct_copies_equal_the_gather({forms!r}, {group_rows})"
     )
     code = f"from tests.megakernel.kimi_k3 import test_aux_capture as t; t.{check}"
     done = subprocess.run(
@@ -261,3 +284,17 @@ def test_direct_copies_of_each_cores_own_rows_equal_the_gather():
 
 def test_group_copies_equal_the_gather_where_the_draft_reads():
     _run_on_32_ranks(None)
+
+
+def test_small_verify_direct_copies_land_in_group_rows():
+    _run_on_32_ranks(ALL_ROWS_FORMS, group_rows=True)
+    _run_on_32_ranks(OWN_ROWS_FORMS, group_rows=True)
+
+
+def test_direct_copies_land_in_group_rows():
+    """The B64x4 verify's direct copies (each core's 16 own rows), group_rows."""
+    _run_on_32_ranks(((32, None),), group_rows=True)
+
+
+def test_group_copies_land_in_group_rows():
+    _run_on_32_ranks(None, group_rows=True)

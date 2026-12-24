@@ -56,9 +56,11 @@ from vllm_torchtpu.megakernel.bridge import (
 from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
     FollowingCall,
+    PendingCarry,
     ShardedProgram,
     call_with_effort,
     decode_effort_options,
+    dp_group_rows,
 )
 from vllm_torchtpu.megakernel.kimi_k3.draft_mla import _bank_scores, _draft_noise
 from vllm_torchtpu.megakernel.kimi_k3.program import TP_SIZE, kernel_modules
@@ -156,6 +158,7 @@ def _batched_fn(
     pad_logits: bool = True,
     chain_enter: bool = False,
     row_take: bool = False,
+    carry_bank: int | None = None,
 ) -> Any:
     """The batched draft op's global-view function: one ``fused`` call over
     the request dimension (the draft weights stream once for all requests),
@@ -182,11 +185,22 @@ def _batched_fn(
     (``dspark_dp2.make_control_update``'s ``chain_enter``). ``row_take`` (with
     ``control_update`` built for it, ``runner_rows``): a final ``index``
     operand, and the emitted tokens come in the runner's rows
-    (``KimiDecoder._row_take``'s gather, in the control kernel)."""
+    (``KimiDecoder._row_take``'s gather, in the control kernel). ``carry_bank``
+    (``decode_ops.PendingCarry``'s, with ``control_update`` built for it): the
+    logits operand is the verify's final rows, an operand after the commit's is
+    the target's LM head, which ``fused`` (built with ``verify_rows``) projects
+    them through, and the op returns each rank's ``[targets | sources]`` of the
+    verify's carried commit (the control kernel's) after the control state. The
+    kernel matches its argmax to the drafts in ``vectors``, the drafts the
+    verify operand carries (``dspark_dp2.make_enter_operand`` builds it from
+    the same vectors; placeholder requests are forced to 0)."""
     if control_update is not None and (first or verified is not None or sampled):
         raise ValueError("the control kernel takes one greedy call of all requests")
-    if (chain_enter or row_take) and control_update is None:
-        raise ValueError("the next operand and the runner rows need the control kernel")
+    if (chain_enter or row_take or carry_bank is not None) and control_update is None:
+        raise ValueError(
+            "the next operand, the runner rows and the carried rows need the "
+            "control kernel"
+        )
     width, R, k = dspark.ROWS, requests, rows_per
     total = (requests if verified is None else verified) * k
     rows = slice(first * k, (first + R) * k)
@@ -201,6 +215,9 @@ def _batched_fn(
         modes = ()
         if chain_enter:
             args, modes = args[:-1], args[-1:]
+        verify_lm = ()
+        if carry_bank is not None:  # the target's LM head
+            args, verify_lm = args[:-1], args[-1:]
         commit = ()
         if commit_states:
             args, commit = args[:-3], args[-3:]
@@ -244,6 +261,7 @@ def _batched_fn(
             forced_anchor,
             **({"noise": _draft_noise(control, plan)} if sampled else {}),
             **({"commit": commit} if commit_states else {}),
+            **({"verify_lm_head": verify_lm[0]} if verify_lm else {}),
         )
         if commit_states:
             *scores, bank_out = scores
@@ -255,6 +273,10 @@ def _batched_fn(
             emitted, state, *enter = control_update(
                 vectors_out, ids, state, *modes, *index
             )
+            carried = ()
+            if carry_bank is not None:
+                *enter, carried_rows = enter
+                carried = (carried_rows,)
             return (
                 vectors_out[None],
                 caches_out,
@@ -262,6 +284,7 @@ def _batched_fn(
                 emitted,
                 state,
                 *commit,
+                *carried,
                 *enter,
             )
         accepted_all = vectors_out[:, dspark.OUT_COUNT]  # [R]
@@ -409,6 +432,7 @@ class DsparkDraft:
         (self.dspark,) = kernel_modules("dspark")
         self.block_verification = block_verification
         self.bank: torch.Tensor | None = None
+        self.verify_lm_head: torch.Tensor | None = None  # the target's (attach_target)
         # vLLM's synthetic_acceptance_rates: the op then accepts a drawn number
         # of drafts instead of the leading drafts that match the target.
         # synthetic_rates_by_width gives each draft width its own rates.
@@ -587,6 +611,19 @@ class DsparkDraft:
             and shape not in settings.kda_post_state_chain_shapes
         )
 
+    def decides_verify(self, requests: int, rows_per: int) -> bool:
+        """Whether this draft's greedy step after a ``requests`` x ``rows_per``
+        verify projects the verify's final rows through the target's LM head and
+        decides its carried KDA commit's rows (``decode_ops.PendingCarry``):
+        the DP2 kernel at ``KernelConfig.verify_lm_head_draft_shapes``."""
+        settings, shape = kernel_config.active(), (requests, rows_per)
+        return (
+            self.dp2 is not None
+            and settings.kda_skip_null_commits
+            and shape in settings.verify_lm_head_draft_shapes
+            and not self.takes_states(requests, rows_per)
+        )
+
     def chains_enter(self, requests: int, rows_per: int) -> bool:
         """Whether the DP2 draft op after a ``requests`` x ``rows_per`` verify
         also returns the next step's verify operand
@@ -647,7 +684,10 @@ class DsparkDraft:
 
     def attach_target(self, target_weights: dict[str, torch.Tensor]) -> None:
         """A shared-head draft's LM head and embedding (the decoder's, in the
-        kernel's layout already) and the mask token's embedding row from it."""
+        kernel's layout already) and the mask token's embedding row from it.
+        Every draft keeps the target's LM head shard for :meth:`decides_verify`
+        steps."""
+        self.verify_lm_head = target_weights["lm_head"]
         if not self.config.shared_head:
             return
         self.weights["lm_head"] = target_weights["lm_head"]
@@ -1154,7 +1194,7 @@ class DsparkDraft:
                     )
                 )
             commit = ()
-            null_period = None
+            null_period = carry_bank = None
             if state_bank is not None and self.takes_states(R, spec_rows):
                 null_period = state_bank.shape[1] // 2
                 commit = (
@@ -1164,8 +1204,21 @@ class DsparkDraft:
                 )
             elif (R, spec_rows) in followed:
                 continue  # in the verify's op (compilation_following)
+            verify = torch.empty((1, rows, c.vocab // TP_SIZE), dtype=torch.float32)
+            if self.decides_verify(R, spec_rows):  # the verify rows, the target's head
+                assert state_bank is not None
+                carry_bank = state_bank.shape[1] // 2
+                verify = torch.empty((1, rows, c.hidden), dtype=torch.bfloat16)
             key, operands = self._dp2_compile_operands(
-                control, R, spec_rows, stacked, state, commit, null_period, runner_rows
+                control,
+                R,
+                spec_rows,
+                stacked,
+                state,
+                commit,
+                null_period,
+                runner_rows,
+                carry_bank,
             )
             calls.append(
                 CompileCall(
@@ -1175,7 +1228,7 @@ class DsparkDraft:
                         torch.empty(
                             (len(self.aux_layers), rows, c.hidden), dtype=torch.bfloat16
                         ),
-                        torch.empty((1, rows, c.vocab // TP_SIZE), dtype=torch.float32),
+                        verify,
                         torch.empty((verified, 2), dtype=torch.int32),
                         operands,
                     ),
@@ -1195,12 +1248,28 @@ class DsparkDraft:
         }
 
     def _dp2_compile_operands(
-        self, control, R, spec_rows, stacked, state, commit, null_period, runner_rows
+        self,
+        control,
+        R,
+        spec_rows,
+        stacked,
+        state,
+        commit,
+        null_period,
+        runner_rows,
+        carry_bank=None,
     ) -> tuple[tuple, tuple]:
         """A DP2 draft call's :meth:`_dp2_op` arguments after the kind and its
         canonical operands without the verify's (as :meth:`_dp2_call`'s)."""
         take = self.takes_rows(R, spec_rows)
-        key = (R, control, spec_rows, null_period, runner_rows if take else 0)
+        key = (
+            R,
+            control,
+            spec_rows,
+            null_period,
+            runner_rows if take else 0,
+            carry_bank,
+        )
         operands = (
             *(self.weights[n] for n in self.names),
             stacked["cache"],
@@ -1209,6 +1278,7 @@ class DsparkDraft:
             torch.empty(4 * R * spec_rows + R * control.pages, dtype=torch.int32),
             state,
             *commit,
+            *((self.verify_lm_head,) if carry_bank is not None else ()),
             *(
                 (torch.empty(R, dtype=torch.int32),)
                 if self.chains_enter(R, spec_rows)
@@ -1332,6 +1402,7 @@ class DsparkDraft:
         rows_per: int = 0,
         null_period: int | None = None,
         runner_rows: int = 0,
+        carry_bank: int | None = None,
         program: bool = False,
     ) -> Any:
         """The DP2 step's ops: ``stack_*`` / ``unstack_*`` (the per-request
@@ -1341,15 +1412,20 @@ class DsparkDraft:
         control updates: ``_batched_fn``; with ``null_period`` it also commits
         a verify's accepted states, a bank of ``2 null_period`` slots; with
         ``runner_rows`` it returns the tokens in the runner's rows,
-        :meth:`takes_rows`). ``program``: the draft op's
-        :class:`~decode_ops.ShardedProgram` (its global-view function)."""
+        :meth:`takes_rows`; with ``carry_bank`` it projects the verify's rows and
+        returns its carried commit's rows, :meth:`decides_verify`). ``program``:
+        the draft op's :class:`~decode_ops.ShardedProgram` (its global-view
+        function)."""
         key = ("dp2", kind, requests, rows_per) + (
             (control.key(),) if control is not None else ()
         )
         key += (null_period,) if null_period is not None else ()
         key += (("rows", runner_rows),) if runner_rows else ()
+        key += (("carry", carry_bank),) if carry_bank is not None else ()
         if program:
-            self._dp2_op(kind, requests, control, rows_per, null_period, runner_rows)
+            self._dp2_op(
+                kind, requests, control, rows_per, null_period, runner_rows, carry_bank
+            )
             return self._ops[key + ("program",)]
         if key in self._ops:
             return self._ops[key]
@@ -1391,6 +1467,9 @@ class DsparkDraft:
             )
         else:
             commit = null_period is not None
+            project = carry_bank is not None
+            if project != self.decides_verify(R, rows_per):
+                raise ValueError("the carried rows' bank at decides_verify shapes only")
             fused = self.dp2.make_fused_draft_dp2(
                 c,
                 self.mesh,
@@ -1398,6 +1477,11 @@ class DsparkDraft:
                 requests=R,
                 commit_states=commit,
                 null_period=null_period,
+                verify_rows=(
+                    tuple(int(row) for row in dp_group_rows(R * rows_per, 2))
+                    if project
+                    else None
+                ),
             )
             settings, shape = kernel_config.active(), (R, rows_per)
             chain = self.chains_enter(R, rows_per)
@@ -1420,6 +1504,7 @@ class DsparkDraft:
                         rows_per,
                         chain_enter=chain,
                         runner_rows=runner_rows,
+                        carry_bank=carry_bank or 0,
                     )
                     if shape in settings.draft_control_kernel_shapes
                     else None
@@ -1427,6 +1512,7 @@ class DsparkDraft:
                 pad_logits=shape not in settings.draft_row_logits_shapes,
                 chain_enter=chain,
                 row_take=take,
+                carry_bank=carry_bank,
             )
             count = len(self.names)
             parts = ShardedProgram(
@@ -1438,11 +1524,11 @@ class DsparkDraft:
                 (P(AXIS),) * count
                 + (P(AXIS), P(), P())
                 + (P(), P(AXIS), P(), P(), P())
-                + (P(AXIS),) * (3 * commit)
+                + (P(AXIS),) * (3 * commit + project)
                 + (P(),) * chain
                 + (P(),) * take,
                 (P(), P(AXIS), P(), P(), P())
-                + (P(AXIS),) * commit
+                + (P(AXIS),) * (commit + project)
                 + (P(),) * (2 * chain),
                 (count, count + 8) if commit else (count,),
                 repr(
@@ -1458,6 +1544,7 @@ class DsparkDraft:
                     + ((("states", null_period),) if commit else ())
                     + (("enter",) if chain else ())
                     + ((("rows", runner_rows),) if take else ())
+                    + ((("carry", carry_bank),) if project else ())
                 ),
             )
             self._ops[key + ("program",)] = parts
@@ -1612,16 +1699,26 @@ class DsparkDraft:
         if vectors is None:
             (vectors,) = self._dp2_op("stack_vector", R)(*(s.vector for s in ready))
         commit = ()
-        if accepted is not None:
+        null_period = carry_bank = None
+        if isinstance(accepted, PendingCarry):  # the draft decides the verify's rows
+            carry_bank = accepted.bank
+        elif accepted is not None:
             commit = (accepted.bank, accepted.states, accepted.rows)
-        null_period = accepted.bank.shape[1] // 2 if accepted is not None else None
+            null_period = accepted.bank.shape[1] // 2
         chain = self.chains_enter(R, rows_per)
         if chain and modes is None:
             raise ValueError("the chained draft op takes the verify's modes")
         take = self.takes_rows(R, rows_per)
         if take and row_index is None:
             raise ValueError("the draft op takes the runner rows' index")
-        key = (R, control, rows_per, null_period, row_index.shape[0] if take else 0)
+        key = (
+            R,
+            control,
+            rows_per,
+            null_period,
+            row_index.shape[0] if take else 0,
+            carry_bank,
+        )
         operands = (
             *(self.weights[n] for n in self.names),
             caches,
@@ -1630,6 +1727,7 @@ class DsparkDraft:
             ids,
             control_state,
             *commit,
+            *((self.verify_lm_head,) if carry_bank is not None else ()),
             *((modes,) if chain else ()),
             *((row_index,) if take else ()),
         )

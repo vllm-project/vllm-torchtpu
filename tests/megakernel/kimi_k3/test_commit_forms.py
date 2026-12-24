@@ -84,6 +84,218 @@ def test_tile_rows_commit_writes_the_row_loops_bytes(interpret, seed):
     )
 
 
+@pytest.mark.parametrize("tile_rows", [False, True])
+def test_commit_stores_the_select_seeds(interpret, tile_rows):
+    """The fused commit with ``seeds`` writes the bytes of the commit followed by
+    dsa_cache.store_select_seeds, also where a row commits into the null block."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
+
+    rng = np.random.default_rng(3)
+    blocks_n, layers, batch, pool_map = 7, 3, 16, (2, 0, 3)
+    pools = [
+        jnp.asarray(rng.integers(0, 255, (blocks_n, 128, 4, 640), dtype=np.uint8)).view(
+            jnp.float8_e4m3fn
+        )
+        for _ in range(4)
+    ]
+    index_cache = jnp.asarray(
+        rng.integers(0, 255, (blocks_n, layers, 512 + 32, 128), dtype=np.uint8)
+    )
+    rows = jnp.asarray(rng.standard_normal((batch, layers, 640)), jnp.float8_e4m3fn)
+    positions = np.concatenate([np.arange(s, s + 4) for s in (30, 69, 990, 0)])
+    blocks = np.repeat(np.array([3, 5, -2, 0], np.int32), 4)
+    owned = np.ones(batch, bool)
+    keys = jnp.asarray(rng.integers(0, 255, (batch, layers, 128)), jnp.int32)
+    exponents = jnp.asarray(rng.integers(0, 255, (batch, layers)), jnp.int32)
+    seeds = jnp.asarray(rng.integers(-(2**31), 2**31, (layers, 128)), jnp.int32)
+
+    def commit(seeds):
+        pool_out, cache_out = paged._commit_latent_rows_fused(
+            list(pools),
+            rows,
+            jnp.asarray(positions.astype(np.int32)),
+            jnp.asarray(blocks),
+            jnp.asarray(owned),
+            pool_map,
+            (index_cache, keys, exponents),
+            tile_rows=tile_rows,
+            seeds=seeds,
+        )
+        return pool_out, cache_out
+
+    pool_out, cache_out = commit(seeds)
+    want_pools, want_cache = commit(None)
+    want_cache = dsa_cache.store_select_seeds(want_cache, seeds)
+    got_all, want_all = (*pool_out, cache_out), (*want_pools, want_cache)
+    for got, want in zip(got_all, want_all, strict=True):
+        np.testing.assert_array_equal(
+            np.asarray(got.view(jnp.uint8)), np.asarray(want.view(jnp.uint8))
+        )
+    np.testing.assert_array_equal(dsa_cache.select_seeds(cache_out), seeds)
+
+
+@pytest.fixture
+def array_interpret(monkeypatch):
+    """Array interpret mode: TPU interpret mode cannot read the sequence passes'
+    reshaped HBM tiles."""
+    monkeypatch.setattr(
+        pl, "pallas_call", functools.partial(pl.pallas_call, interpret=True)
+    )
+
+
+@pytest.mark.parametrize("consecutive", [True, False])
+@pytest.mark.parametrize("partly_owned", [False, True])
+def test_word_merges_write_the_sequence_passes_bytes(
+    array_interpret, consecutive, partly_owned
+):
+    """The sequence passes' 32-bit word merges (and, when a sequence's positions are not
+    consecutive, the row loop's word puts) write the select merges' bytes."""
+    rng = np.random.default_rng(3)
+    blocks_n, layers, batch, pool_map = 7, 3, 24, (2, 0, 3)
+    pools = [
+        jnp.asarray(rng.integers(0, 255, (blocks_n, 128, 4, 640), dtype=np.uint8)).view(
+            jnp.float8_e4m3fn
+        )
+        for _ in range(4)
+    ]
+    index_cache = jnp.asarray(
+        rng.integers(0, 255, (blocks_n, layers, 512 + 32, 128), dtype=np.uint8)
+    )
+    rows = jnp.asarray(rng.standard_normal((batch, layers, 640)), jnp.float8_e4m3fn)
+    # Six requests of four tokens: across a tile edge, each start modulo four, across a
+    # page (the last two rows in another block), and one request this rank does not own.
+    starts = (30, 69, 130, 128, 510, 263)
+    positions = np.concatenate([np.arange(s, s + 4) for s in starts]).astype(np.int32)
+    blocks = np.repeat(np.array([3, 5, 1, 6, 2, 4], np.int32), 4)
+    blocks[18:20] = 0
+    owned = np.ones(batch, bool)
+    owned[20:] = False
+    if partly_owned:  # the page-crossing request's first page on another rank
+        owned[16:18] = False
+    if not consecutive:
+        positions[9] += 1
+    keys = jnp.asarray(rng.integers(0, 255, (batch, layers, 128)), jnp.uint8)
+    exponents = jnp.asarray(rng.integers(0, 255, (batch, layers)), jnp.int32)
+    outputs = []
+    for word_merges in (False, True):
+        pool_out, cache_out = paged._commit_latent_rows_fused(
+            list(pools),
+            rows,
+            jnp.asarray(positions),
+            jnp.asarray(blocks),
+            jnp.asarray(owned),
+            pool_map,
+            (index_cache, keys, exponents),
+            sequence_rows=4,
+            layer_runs=True,
+            word_merges=word_merges,
+        )
+        outputs.append(
+            [np.asarray(p.view(jnp.uint8)) for p in pool_out] + [np.asarray(cache_out)]
+        )
+    for selects, words in zip(*outputs, strict=True):
+        np.testing.assert_array_equal(words, selects)
+    assert (outputs[0][-1] != np.asarray(index_cache)).any()
+
+
+@pytest.mark.parametrize("word_merges", [True, False])
+def test_layer_major_handoff_commits_the_batch_major_bytes(
+    array_interpret, word_merges
+):
+    """decode_paged's commit from a layer-major handoff of the group's rows
+    (decode_megakernel.layer_major_handoff) writes the bytes of its commit from the
+    batch-major handoff of the whole batch, the group's rows first."""
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
+
+    rng = np.random.default_rng(4)
+    blocks_n, layers, group_rows, pool_map = 7, 3, 24, (2, 0, 3)
+    pools = [
+        jnp.asarray(rng.integers(0, 255, (blocks_n, 128, 4, 640), dtype=np.uint8)).view(
+            jnp.float8_e4m3fn
+        )
+        for _ in range(4)
+    ]
+    index_cache = jnp.asarray(
+        rng.integers(0, 255, (blocks_n, layers, 512 + 32, 128), dtype=np.uint8)
+    )
+    # The stack's new rows: the group's rows, then the other group's.
+    new_latents = jnp.asarray(
+        rng.standard_normal((2 * group_rows, layers, 640)), jnp.bfloat16
+    )
+    # Batch-major, they leave in new-key rows 0..2 (decode_megakernel.mla_dcp_shards).
+    new_keys = jnp.stack(
+        (
+            new_latents[..., :256],
+            new_latents[..., 256:512],
+            jnp.pad(new_latents[..., 512:], ((0, 0), (0, 0), (0, 128))),
+        ),
+        axis=2,
+    )
+    codes = rng.standard_normal((2 * group_rows, layers, 1, 128))
+    exponents = np.broadcast_to(
+        rng.integers(0, 255, (2 * group_rows, layers, 1, 1)), codes.shape
+    )
+    new_values = jnp.asarray(
+        np.concatenate((codes, exponents, np.zeros_like(codes)), axis=2), jnp.bfloat16
+    )
+    # Six requests of four tokens, one across a page; the last one padding.
+    starts = (30, 69, 130, 128, 510, 263)
+    positions = np.concatenate([np.arange(s, s + 4) for s in starts]).astype(np.int32)
+    tables = np.zeros((group_rows, 2), np.int32)
+    tables[:, 0] = np.repeat(np.array([3, 5, 1, 6, 2, 4], np.int32), 4)
+    live = np.arange(group_rows) < 20
+
+    def commit(layer_major):
+        if layer_major:
+            latents = new_latents[:group_rows].transpose(1, 0, 2)
+            values = new_values[:group_rows].transpose(1, 0, 2, 3)
+        else:
+            latents = paged.latent_rows_from_handoff(new_keys)
+            values = new_values
+        key_bytes, key_exponents = dsa_cache.index_key_bytes(
+            values[:, :, 0], values[:, :, 1]
+        )
+        if not layer_major:
+            latents, key_bytes, key_exponents = (
+                x[:group_rows] for x in (latents, key_bytes, key_exponents)
+            )
+
+        def local(pools, index_cache):
+            return paged.commit_latent_rows(
+                pools,
+                latents,
+                jnp.asarray(tables),
+                jnp.asarray(positions),
+                pool_map,
+                group=1,
+                owner_table=(0,),
+                global_pages=True,
+                index_keys=(index_cache, key_bytes, key_exponents),
+                sequence_rows=4,
+                live=jnp.asarray(live),
+                layer_runs=True,
+                word_merges=word_merges,
+                layer_major=layer_major,
+            )
+
+        mesh = Mesh(np.array(jax.devices()[:1]), ("tp",))
+        run = jax.shard_map(
+            local, mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False
+        )
+        pool_out, cache_out = jax.jit(run)(list(pools), index_cache)
+        return [np.asarray(p.view(jnp.uint8)) for p in pool_out] + [
+            np.asarray(cache_out)
+        ]
+
+    batch_major = commit(False)
+    for got, want in zip(commit(True), batch_major, strict=True):
+        np.testing.assert_array_equal(got, want)
+    assert (batch_major[-1] != np.asarray(index_cache)).any()
+
+
 @pytest.mark.parametrize("rows", [128, 16])
 @pytest.mark.parametrize("block", [4, 8])
 def test_dp2_slab_commit_writes_the_kernels_slab_rows(interpret, block, rows):
@@ -437,12 +649,16 @@ def test_post_state_sources_continue_each_live_sequence_in_its_own_rows(
                     assert row <= got[row] < row + rows_per
 
 
+@pytest.mark.parametrize("carried", [False, True], ids=["post_sources", "carried"])
 @pytest.mark.parametrize("post_history", [False, True])
-def test_post_sources_read_the_post_rows_of_both_kda_states(interpret, post_history):
-    """decode_megakernel.KdaStateStream with post_sources: a sequence whose first
-    row's entry r >= 0 reads its input recurrent state (with post_history, its
-    convolution history too) from post row r, which the stream then overwrites
-    with the rows' new post-states; the others read their slots."""
+def test_post_sources_read_the_post_rows_of_both_kda_states(
+    interpret, post_history, carried
+):
+    """decode_megakernel.KdaStateStream with post_sources (``carried``: carried
+    sources, one entry a row): a sequence whose first row's entry r >= 0 reads
+    its input recurrent state (with post_history, its convolution history too)
+    from post row r, which the stream then overwrites with the rows' new
+    post-states; the others read their slots."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as kernel
 
     rng = np.random.default_rng(5)
@@ -454,6 +670,8 @@ def test_post_sources_read_the_post_rows_of_both_kda_states(interpret, post_hist
     state_posts = jnp.asarray(rng.standard_normal((rows, 2, 8, 128)), jnp.float32)
     slots = jnp.asarray([3] * rows_per + [5] * rows_per, jnp.int32)
     post_sources = jnp.asarray([2, -1, -1, -1, -1, -1, -1, -1], jnp.int32)
+    if carried:
+        post_sources = jnp.asarray([2] * rows_per + [-1] * rows_per, jnp.int32)
 
     def body(
         slots_ref,
@@ -484,7 +702,9 @@ def test_post_sources_read_the_post_rows_of_both_kda_states(interpret, post_hist
             chunks=chunks,
             slots=slots_ref,
             sequence_rows=rows_per,
-            post_sources=sources_ref,
+            null_period=banks if carried else None,
+            carried=(sources_ref, state_out) if carried else None,
+            post_sources=None if carried else sources_ref,
             post_history=post_history,
         )
         stream.prime()

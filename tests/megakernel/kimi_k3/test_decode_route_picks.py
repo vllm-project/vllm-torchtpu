@@ -27,9 +27,10 @@ pytestmark = pytest.mark.cpu_test
 TOP_K = 16
 
 
-def _argmax_tree_picks(scores, probabilities):
+def _argmax_tree_picks(scores, probabilities, last_lane=False):
     """_route_hidden_states's argmax path: each lane's best part, ties in
-    PART_TIE_ORDER, then the first lane; the winner's score becomes -inf."""
+    PART_TIE_ORDER, then the first lane (``last_lane``: the last, as the TPU
+    cross-lane argmax keeps); the winner's score becomes -inf."""
     scores = scores.copy()
     ids = np.zeros((len(scores), TOP_K), np.int32)
     for row, row_scores in enumerate(scores):
@@ -37,7 +38,11 @@ def _argmax_tree_picks(scores, probabilities):
             parts = row_scores.reshape(7, 128)
             order = decode_megakernel.PART_TIE_ORDER
             best_part = np.array(order)[np.argmax(parts[list(order)], axis=0)]
-            lane = int(np.argmax(parts[best_part, np.arange(128)]))
+            maxima = parts[best_part, np.arange(128)]
+            if last_lane:
+                lane = 127 - int(np.argmax(maxima[::-1]))
+            else:
+                lane = int(np.argmax(maxima))
             ids[row, pick] = best_part[lane] * 128 + lane
             row_scores[ids[row, pick]] = -np.inf
     return ids, np.take_along_axis(probabilities, ids, axis=1)
@@ -121,6 +126,44 @@ def test_route_picks_match_the_argmax_tree(picker, data):
     ids, picked = map(np.asarray, _picks(picker, scores, probabilities))
     np.testing.assert_array_equal(ids, want_ids)
     assert np.array_equal(picked.view(np.uint32), want_probabilities.view(np.uint32))
+
+
+@pytest.mark.parametrize(
+    "data", ["random", "ties", "forced", "lane_ties", "zeros", "six_won"]
+)
+@pytest.mark.parametrize("rows", [8, 24, 32])
+def test_held_route_rows_on_lanes_match_the_argmax_tree(data, rows):
+    """_held_route_rows_on_lanes' route rows: the argmax tree's experts in
+    order under the TPU's last-lane ties, their probability bits and the
+    probabilities' total in pick order. The pickers above run interpret
+    mode's first-lane ties; that they and this one agree on the TPU rests on
+    its cross-lane argmax keeping the last of equal lanes (jax-ml/jax#34620)."""
+    scores, probabilities = _scores(data, rows)
+    ids, picked = _argmax_tree_picks(scores, probabilities, last_lane=True)
+    if data in ("ties", "lane_ties"):  # the lane tie rule decides some picks
+        first_lane_ids, _ = _argmax_tree_picks(scores, probabilities)
+        assert not np.array_equal(ids, first_lane_ids)
+    total = np.zeros(rows, np.float32)
+    for pick in range(TOP_K):
+        total = (total + picked[:, pick]).astype(np.float32)
+    want = np.zeros((rows, 128), np.float32)
+    want[:, :TOP_K] = ids
+    want[:, TOP_K : 2 * TOP_K] = picked
+    want[:, 2 * TOP_K] = total
+
+    def kernel(scores_ref, probabilities_ref, out_ref, workspace):
+        workspace[:, :896] = scores_ref[...]
+        out_ref[...] = decode_megakernel._held_route_rows_on_lanes(
+            workspace, probabilities_ref[...], TOP_K
+        )
+
+    got = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((rows, 128), jnp.float32),
+        scratch_shapes=[pltpu.VMEM((rows, 1024), jnp.float32)],
+        interpret=True,
+    )(scores, probabilities)
+    assert np.array_equal(np.asarray(got).view(np.uint32), want.view(np.uint32))
 
 
 @pytest.mark.parametrize(

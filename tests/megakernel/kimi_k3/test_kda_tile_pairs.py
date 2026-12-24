@@ -14,7 +14,7 @@
 """The KDA tile body's ``pair_bufs`` mode against the per-tile one (CPU, Pallas
 TPU interpret mode), called as the stage KDA layer calls it: four head groups
 in each unit's block of tiles (their order reversed every other unit), the
-first computing every group's update rates, each passing its weights to the
+first taking every group's update rates from the rows, each passing its weights to the
 next and the last continuing into the next unit, the tiles shared over grid
 steps at odd boundaries, a partial last tile and a checkpoint, and a second
 sequence starting at a pair's odd tile after a partial one."""
@@ -48,7 +48,6 @@ def _kernel(
     rec_in,
     hist_in,
     outw_ref,
-    ratew_ref,
     attended_ref,
     rec_out,
     hist_out,
@@ -66,14 +65,8 @@ def _kernel(
     pair_count = 3 + len(k.kda_pair_prepared_scratch_shapes(128))
     pair_bufs = scratch[-pair_count:] if paired else None
     scratch = scratch[:-pair_count] if paired else scratch
-    *scratch, rate_w_vmem, rates_vmem = scratch
+    *scratch, rates_vmem = scratch
     weight_vmem, partial_bufs, partial_sems, rec_vmem, hist_vmem, *kda_scratch = scratch
-
-    @pl.when((unit == 0) & (step == 0))
-    def load_rate_weight():
-        copy = pltpu.make_async_copy(ratew_ref, rate_w_vmem, kda_scratch[-1].at[0])
-        copy.start()
-        copy.wait()
 
     lo = step * GROUPS * tiles // steps
     hi = (step + 1) * GROUPS * tiles // steps
@@ -132,7 +125,7 @@ def _kernel(
                 partial_bufs,
                 partial_sems,
             ),
-            rates=(rate_w_vmem, rates_vmem, order == 0, g, GROUPS),
+            rates=(rates_vmem, order == 0, g, GROUPS, 0),
             next_group=(
                 next_refs + (outw_ref.at[pl.ds(following * WIDTH, WIDTH)],),
                 order < GROUPS - 1,
@@ -147,8 +140,6 @@ def _kernel(
                 prefill_stage.KDA_INPUT_BEHIND,
                 prefill_stage.KDA_OUTPUT_BEHIND,
                 prefill_stage.KDA_OUTPUT_LEAD,
-                prefill_stage.KDA_EARLY_POPS_FIRST,
-                prefill_stage.KDA_EARLY_POPS_AFTER,
             )
             if paired
             else None,
@@ -166,7 +157,7 @@ def _run(inputs, rows, steps, paired, units=1):
         ((8, 128), jnp.float32),
     )
     kda_scratch = k.kda_prefill_tiled_scratch_shapes(
-        HIDDEN + 128,
+        HIDDEN + 256,
         128,
         *(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in weights),
     )
@@ -178,7 +169,6 @@ def _run(inputs, rows, steps, paired, units=1):
         pltpu.VMEM((GROUPS, 3, 3, 3, 128), jnp.bfloat16),
         *kda_scratch[:8],
         *kda_scratch[10:],
-        pltpu.VMEM((HIDDEN, 128), jnp.bfloat16),
         pltpu.VMEM((tiles * 128, 128), jnp.bfloat16),
     )
     if paired:
@@ -233,9 +223,15 @@ def test_tile_pairs_match_single_tiles(rows, steps, split, units):
     else:
         segments[COUNT] = rows - 12  # the second slot unused
         segments[2 * COUNT] = 256  # a checkpoint
+    hidden = normal((rows, HIDDEN + 128))
+    rates = jnp.dot(
+        hidden[:, :HIDDEN],
+        normal((HIDDEN, 128), 0.02),
+        preferred_element_type=jnp.float32,
+    )
     inputs = (
         jnp.asarray(segments),
-        normal((rows, HIDDEN + 128)),
+        jnp.concatenate((hidden, rates.astype(jnp.bfloat16)), axis=1),
         normal((GROUPS, 128, 384), 0.1),
         normal((GROUPS, HIDDEN, 1664), 0.02),
         normal((GROUPS, 4, 3, 3, 128), 0.5, jnp.float32),
@@ -245,7 +241,6 @@ def test_tile_pairs_match_single_tiles(rows, steps, split, units):
         normal((COUNT, GROUPS, 3, 128, 128), 0.1, jnp.float32),
         normal((COUNT, GROUPS, 3, 3, 3, 128)),
         normal((GROUPS * WIDTH, HIDDEN), 0.02),
-        normal((HIDDEN, 128), 0.02),
     )
     single = _run(inputs, rows, steps, paired=False, units=units)
     pairs = _run(inputs, rows, steps, paired=True, units=units)

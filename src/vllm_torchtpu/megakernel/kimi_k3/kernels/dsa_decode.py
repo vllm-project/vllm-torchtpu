@@ -697,6 +697,21 @@ def item_table(batch: int, local_tokens: int, page_tokens: int, sequence_rows: i
                  for _ in names)
 
 
+def list_block_table(batch: int, pages: int, sequence_rows: int = 1) -> tuple:
+    """The gathered fold's persistent VMEM block tile (``dsa_gather.fill_block_tile``), int32 ``[batch, 128]``: each
+    group row's pool blocks by table entry, which the step's first MLA layer fills from the block table (``pages``
+    entries a row) for every layer's lists (``IndexScorer._list_blocks``); none off
+    ``KernelConfig.dsa_gather_block_tile_shapes``, outside resolved lists by pages, with global tables or with more
+    table entries than lanes."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+    if not ((compile_size(batch, sequence_rows), sequence_rows) in _config().dsa_gather_block_tile_shapes
+            and dsa_gather.resolved(batch, sequence_rows) and dsa_gather.page_lists(batch, sequence_rows)
+            and not mla_dcp.GLOBAL_PAGES and pages <= 128):
+        return ()
+    return (pltpu.VMEM((batch, 128), jnp.int32),)
+
+
 def scoped_scratch(batch: int, debug: bool, ring: int = RING_SLOTS, sequence_rows: int = 1) -> tuple:
     """The indexer's scoped SMEM and DMA semaphores (``SCOPED_NAMES``): each
     row's pages, first item and next row with pages (``batch + 1`` entries),
@@ -892,6 +907,7 @@ class IndexScratch:
     tokens: int = 0
     seeds: tuple | None = None
     items: tuple | None = None  # item_table's SMEM, persistent over the step's MLA layers
+    list_blocks: Any = None  # list_block_table's VMEM, persistent over the step's MLA layers
 
 
 class IndexScorer:
@@ -1018,6 +1034,19 @@ class IndexScorer:
         if self.items is not None and not (self.carry and self.select_rows == batch and self.parts == 1
                                            and order is None):
             raise ValueError("the item table takes the carried one-pass scorer of rows in order")
+        # KernelConfig.dsa_gather_block_tile_shapes: the lists read each row's blocks from list_block_table.
+        self.list_blocks = scratch.list_blocks
+        if self.list_blocks is not None and (global_pages or scratch.gather is None or order is not None
+                                             or pages > self.list_blocks.shape[1]
+                                             or self.list_blocks.shape[0] != batch):
+            raise ValueError(f"the block tile takes the gathered fold's lists of {batch} rows in order over local "
+                             f"tables of at most {self.list_blocks.shape[1]} entries, not {pages}")
+        # KernelConfig.dsa_new_token_tile_shapes: _score_new_tokens stores a token's scores for its sequence's rows
+        # in one tile store (a group's rows are one aligned tile of virtual rows, in order).
+        self.new_token_tiles = (self.order is None and self.parts == 1 and self.select_rows == batch
+                                and self.new_group == 8 and 8 % sequence_rows == 0
+                                and (compile_size(batch, sequence_rows), sequence_rows)
+                                in _config().dsa_new_token_tile_shapes)
 
     def _debug_copy(self, outputs, name, source):
         return pltpu.make_async_copy(source, outputs[name].at[self.layer],
@@ -1287,6 +1316,11 @@ class IndexScorer:
                 s.starts[self._row_at(i)] = total
                 total = total + counts[i]
             s.counts[self.batch], s.starts[self.batch], s.following[self.batch] = 0, total, self.batch
+            if self.list_blocks is not None:  # the step's first MLA layer fills the tile every layer's lists read
+                from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+                pl.when(self.layer == 0)(lambda: dsa_gather.fill_block_tile(self._list_blocks(), self.batch,
+                                                                            self.pages))
             if self.items is not None:  # the step's first MLA layer builds the table the walk's fetches read
                 pl.when(self.layer == 0)(lambda: self._build_items(total))
                 first = jnp.minimum(total, self.ahead * self.units)
@@ -1643,7 +1677,7 @@ class IndexScorer:
         def entry(page):
             return jnp.minimum(page * self.group + self.owner if self.global_pages else page, self.pages - 1)
 
-        return dsa_gather.PoolBlocks(self.table_ref, row_base, entry)
+        return dsa_gather.PoolBlocks(self.table_ref, row_base, entry, self.list_blocks)
 
     def _by_pass(self, row, pick):
         """``pick(selection, pass row)`` for ``row`` (traced): of its pass's
@@ -1980,13 +2014,23 @@ class IndexScorer:
                 exponent = functools.reduce(
                     lambda out, r: jnp.where(lane[0:1] % self.new_group == r, exponents[r], out), rows[:-1],
                     exponents[-1])
-                values = []
+                values, totals = [], []
                 for j in rows:
                     total = partials[j]
                     for shift in (4, 2, 1):
                         total = total + pltpu.roll(total, shift, 0)
                     total = total * _scale(exponent)
-                    values.append([jnp.broadcast_to(total[0:1, t:t + 1], (8, 128)) for t in rows])
+                    if self.new_token_tiles:
+                        totals.append(jnp.broadcast_to(total[0:1], (8, 128)))
+                    else:
+                        values.append([jnp.broadcast_to(total[0:1, t:t + 1], (8, 128)) for t in rows])
+                if self.new_token_tiles:  # token t's tile: row j's sum of it (its sublane 0's) on sublane j
+                    sublane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+                    stacked = functools.reduce(lambda out, j: jnp.where(sublane == j, totals[j], out), rows[:-1],
+                                               totals[-1])
+                    values = [jnp.broadcast_to(stacked[:, t:t + 1], (8, 128)) for t in rows]
+            elif self.new_token_tiles:
+                values = [jnp.full((8, 128), -jnp.inf, jnp.float32)] * self.new_group
             else:
                 values = [[jnp.full((8, 128), -jnp.inf, jnp.float32)] * self.new_group for _ in rows]
             scored.append((at, batch_rows, values))
@@ -1999,6 +2043,9 @@ class IndexScorer:
         store = "index_store" not in self.skip
         sublane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0)
         lane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+        if self.new_token_tiles:
+            self._store_new_token_tiles(at, batch_rows, values)
+            return
         if store and s.new_scores is not None:
             if self.order is None:
                 s.new_scores[pl.ds(at, 8), :] = functools.reduce(
@@ -2032,6 +2079,32 @@ class IndexScorer:
                     self._store_at(plane, vrow, jnp.where(lane == token_lane, values[j][t], -jnp.inf),
                                    lane >= first_lane)
         owner_scope.__exit__(None, None, None)
+
+    def _store_new_token_tiles(self, at, batch_rows, values):
+        """:meth:`_store_new_tokens` with :attr:`new_token_tiles`, ``values[t]`` token ``t``'s tile (row ``j``'s
+        score on sublane ``j``): row ``j``'s new-token score is ``values[j]``'s sublane ``j``, and token ``t``'s
+        stores into its row and its sequence's later rows (sublanes ``t ..`` of the group's tile) are one store,
+        tokens in position order: every sublane gets the bits and the order of its own stores."""
+        s, tokens, W, rows = self.s, self.page_tokens, self.sequence_rows, range(self.new_group)
+        store = "index_store" not in self.skip
+        sublane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+        lane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+        if store and s.new_scores is not None:
+            s.new_scores[pl.ds(at, 8), :] = functools.reduce(
+                lambda out, j: jnp.where(sublane == j, values[j], out), rows[:-1], values[-1])
+        with self._region("score_owner"):
+            tests = []
+            for t in rows:
+                global_page, offset = mla_dcp.div_mod(self.position_ref[batch_rows[t]], tokens)
+                local_page, member = mla_dcp.div_mod(global_page, self.group)
+                plane, token_lane = mla_dcp.div_mod(local_page * tokens + offset, 128)
+                tests.append((member == self.owner, plane, token_lane))
+            for t, (owns, plane, token_lane) in enumerate(tests):
+                first_lane = jnp.where(owns, token_lane, 128)  # past the last lane: an unowned token stores none
+                keep = (sublane >= t) & (sublane < t - t % W + W) & (lane >= first_lane)
+                if store:
+                    pltpu.store(s.scores.at[plane, pl.ds(at, 8), :],
+                                jnp.where(lane == token_lane, values[t], -jnp.inf), mask=keep)
 
     def _score_row(self, row, new_tokens: bool = True):
         """Row ``row``'s scores. A verify sequence's rows share its pages

@@ -4175,6 +4175,33 @@ def test_grouped_new_tokens_are_the_per_row_scores(rows, width, passes, sort):
             np.testing.assert_array_equal(b.view(np.uint32), a.view(np.uint32))
 
 
+@pytest.mark.parametrize("rows, width", [(8, 4), (16, 4), (16, 8), (32, 2)])
+def test_new_token_tiles_store_the_grouped_scores(monkeypatch, rows, width):
+    """The grouped new tokens with one tile store a token for its sequence's rows
+    (KernelConfig.dsa_new_token_tile_shapes) store the scores and new-token scores
+    of one store a row bit for bit, a sequence across an owned page's start included."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    want = _scores_and_new_scores(rows, width, 1, True, False)
+    config = dsa_decode._config().replace(
+        dsa_new_token_tile_shapes=((dsa_decode.compile_size(rows, width), width),)
+    )
+    monkeypatch.setattr(dsa_decode, "_config", lambda: config)
+    tiled = []
+    store = dsa_decode.IndexScorer._store_new_token_tiles
+
+    def counted(self, *args):
+        tiled.append(args[0])
+        return store(self, *args)
+
+    monkeypatch.setattr(dsa_decode.IndexScorer, "_store_new_token_tiles", counted)
+    got = _scores_and_new_scores(rows, width, 1, True, False)
+    assert tiled
+    for a, b in zip(want, got, strict=True):
+        assert np.isfinite(a).any()
+        np.testing.assert_array_equal(b.view(np.uint32), a.view(np.uint32))
+
+
 @pytest.mark.parametrize("rows, chunk, pages", [(16, 16, 5), (32, 16, 6), (48, 24, 2)])
 def test_carried_fetch_stores_the_walked_fetchs_scores(monkeypatch, rows, chunk, pages):
     """The block-major scorer at a shape of KernelConfig.dsa_fetch_carry_shapes

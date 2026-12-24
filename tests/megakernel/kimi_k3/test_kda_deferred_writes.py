@@ -35,6 +35,9 @@ pytestmark = pytest.mark.cpu_test
         (8, 1, 3, 2),
         (3, 1, 4, 3),
         (4, 1, 4, 3),
+        (4, 1, 5, 4),
+        (3, 2, 5, 3),
+        (3, 1, 5, 4),
     ],
 )
 def test_deferred_writes_keep_each_slot_ordered(
@@ -116,6 +119,9 @@ def test_deferred_writes_keep_each_slot_ordered(
         (4, 1, 4, 2),
         (3, 1, 4, 3),
         (4, 1, 4, 3),
+        (4, 1, 5, 4),
+        (3, 2, 5, 3),
+        (3, 1, 5, 4),
     ],
 )
 def test_post_state_buffers_reuse_after_their_writes(

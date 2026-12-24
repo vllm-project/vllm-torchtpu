@@ -41,6 +41,7 @@ pages: the same bits.
 from __future__ import annotations
 
 import functools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -431,14 +432,62 @@ def table_rows(rows: int, topk: int, capacity: int, count: int, ranks: int) -> i
 # The table of every arena row: a receiver that needs every cached latent. Its rows are the arena's (no run padding:
 # runs are whole pages), so no rank waits for the selection to send, and the copies can run under it.
 PUSH_COLLECTIVE = 53
+# Of every PUSH_CYCLE pages a rank pushes, the first PUSH_DIRECT go to both cores of every other chip. The rest go to
+# one core of each other chip, the one of the sender's parity, which relays them to its chip partner (``rank ^ 1``)
+# after the selection (forward_push): one inter-chip copy of such a page a chip instead of two, and none of the
+# 2-hop copies to the diagonal chip's second core.
+PUSH_CYCLE = 8
+PUSH_DIRECT = 5
+# The route model (_relay_route), measured on an 8-core stage host (4 chips, ``rank ^ 1`` the chip partner): the push's
+# bytes a second on one inter-chip link, and a rank's selection and compaction time per (window row, key it scores),
+# the work the push runs under.
+PUSH_LINK_BYTES_PER_S = 90e9
+SELECT_KEY_SECONDS = 2.1e-11
 
 
-def arena_pages(every, *, count: int, page_tokens: int, slots: int, axis_name: str = "k3_sp"):
-    """``[slots]`` int32: the arena page of each of this rank's local prefix
-    pages (``prefill_megakernel.prefix_page_order`` inverted; ``every`` as in
+def _relays(ranks: int) -> bool:
+    """Whether the push relays pages through chip pairs: a power of two of at least two chips' ranks."""
+    return ranks >= 4 and ranks & (ranks - 1) == 0 and PUSH_DIRECT < PUSH_CYCLE
+
+
+def _relay_peers(rank, ranks: int):
+    """The rank of ``rank``'s parity on each other chip: where its relayed pages go and whose it relays."""
+    return [rank ^ (2 * k) for k in range(1, ranks // 2)] if _relays(ranks) else []
+
+
+def _relayed(pages, ranks: int, relay):
+    """How many of a rank's ``pages`` pushed pages are relayed (none unless ``relay``, :func:`_relay_route`)."""
+    if not _relays(ranks):
+        return 0
+    return relay * (pages // PUSH_CYCLE * (PUSH_CYCLE - PUSH_DIRECT)
+                    + jnp.maximum(pages % PUSH_CYCLE - PUSH_DIRECT, 0))
+
+
+def _relay_route(every, pages, lengths, *, count: int, page_tokens: int):
+    """``[1]`` int32, the same on every rank: 1 when the push relays pages
+    (:data:`PUSH_DIRECT`), 0 when it sends every page to every rank. It
+    relays when the direct route's link time (each pushed page crosses every
+    inter-chip link once) outlasts the selection and compaction it runs
+    under, priced by the keys a rank's rows score: their sequence's cached
+    tokens and its window tokens up to the row. ``every``/``pages`` as in
+    :func:`start_push`, ``lengths`` ``[count]`` each sequence's window
+    tokens."""
+    ranks = every.shape[0]
+    cached = jnp.sum(every[:, count:], axis=0).astype(jnp.float32)
+    lengths = lengths.astype(jnp.float32)
+    keys = jnp.sum(lengths * (cached + (lengths + 1) / 2)) / ranks
+    link = jnp.sum(pages).astype(jnp.float32) * (page_tokens * token_table.USED / PUSH_LINK_BYTES_PER_S)
+    return (link > keys * SELECT_KEY_SECONDS).astype(jnp.int32)[None]
+
+
+def arena_pages(every, *, count: int, page_tokens: int, slots: int, axis_name: str = "k3_sp", rank=None):
+    """``[slots]`` int32: the arena page of each of rank ``rank``'s (this
+    rank's by default) local prefix pages
+    (``prefill_megakernel.prefix_page_order`` inverted; ``every`` as in
     :func:`plan`), zero past its pages."""
     ranks = every.shape[0]
-    rank = jax.lax.axis_index(axis_name)
+    if rank is None:
+        rank = jax.lax.axis_index(axis_name)
     starts = every[:, :count] // page_tokens  # [ranks, count] local first pages
     sizes = (every[:, count:] // page_tokens).T.reshape(-1)  # runs, sequence-major then rank
     lo = (jnp.cumsum(sizes) - sizes).reshape(count, ranks).T  # [ranks, count] each run's first arena page
@@ -455,10 +504,13 @@ def everything(capacity: int):
     return jnp.full((words,), -1, jnp.int32), jnp.arange(words, dtype=jnp.int32) * CHUNK
 
 
-def _push_kernel(pages_ref, ids_ref, dest_ref, pool_hbm, table_hbm, send, recv, done, *scratch, flat, ranks):
+def _push_kernel(pages_ref, ids_ref, dest_ref, route_ref, pool_hbm, table_hbm, send, recv, relay, done, *scratch,
+                 flat, ranks):
     """:func:`start_push`: this rank's ``pages[rank]`` pool pages (``ids[1:]``)
     to their arena rows (``dest``) of its own token table, through VMEM (one
-    page a copy), and from there to every other rank's, left in flight.
+    page a copy), and from there to every other rank's, or to its chip
+    partner's and to the ranks that relay it (:data:`PUSH_DIRECT`, onto
+    ``relay``; where ``route``, :func:`_relay_route`), left in flight.
     Entry barrier: every rank's table exists; exit handshake: no rank
     signals the next call's barrier early."""
     rank = jax.lax.axis_index("k3_sp")
@@ -473,11 +525,28 @@ def _push_kernel(pages_ref, ids_ref, dest_ref, pool_hbm, table_hbm, send, recv, 
     def row(q):
         return pl.multiple_of(dest_ref[q] * flat, flat)
 
-    def push(q):
+    def copy(rows, peer, semaphore):
+        pltpu.make_async_remote_copy(rows, rows, send, semaphore, device_id=(peer,),
+                                     device_id_type=pl.DeviceIdType.MESH).start()
+
+    def direct(q):
         for rows in token_table.regions(table_hbm, row(q), flat):
             for d in range(1, ranks):
-                pltpu.make_async_remote_copy(rows, rows, send, recv, device_id=((rank + d) % ranks,),
-                                             device_id_type=pl.DeviceIdType.MESH).start()
+                copy(rows, (rank + d) % ranks, recv)
+
+    def relayed(q):
+        for rows in token_table.regions(table_hbm, row(q), flat):
+            for peer in _relay_peers(rank, ranks):
+                copy(rows, peer, relay)
+            copy(rows, rank ^ 1, recv)
+
+    def push(q):
+        if not _relays(ranks):
+            direct(q)
+            return
+        relay_page = jnp.logical_and(route_ref[0] != 0, q % PUSH_CYCLE >= PUSH_DIRECT)
+        pl.when(relay_page)(functools.partial(relayed, q))
+        pl.when(jnp.logical_not(relay_page))(functools.partial(direct, q))
 
     token_table.copy_rows(page, pages_ref[rank], row, flat, table_hbm, scratch, landed=push)
 
@@ -486,27 +555,69 @@ def _push_kernel(pages_ref, ids_ref, dest_ref, pool_hbm, table_hbm, send, recv, 
     pl.semaphore_wait(done, ranks - 1)
 
 
-def _wait_kernel(pages_ref, table_in, send, recv, table_hbm, *, flat, ranks):
-    """:func:`finish_push`: waits for :func:`_push_kernel`'s copies by their
-    size (a page's latent rows and its rope rows each)."""
+def _forward_kernel(pages_ref, dests_ref, route_ref, table_in, send, recv, relay, table_hbm, *, flat, ranks,
+                    slots):
+    """:func:`forward_push`: once every page relayed to this rank has landed
+    (``relay``), copies each on to its chip partner's table, left in flight."""
+    del table_in  # aliased to the output
+    rank = jax.lax.axis_index("k3_sp")
+    senders = _relay_peers(rank, ranks)
+
+    # One semaphore counts every sender's relayed pages: all of them land before any goes on.
+    @pl.loop(0, sum(_relayed(pages_ref[s], ranks, route_ref[0]) for s in senders))
+    def landed(_):
+        for rows in token_table.regions(table_hbm, 0, flat):
+            pltpu.make_async_copy(rows, rows, relay).wait()
+
+    kept = PUSH_CYCLE - PUSH_DIRECT
+    for s in senders:
+        @pl.loop(0, _relayed(pages_ref[s], ranks, route_ref[0]))
+        def forward(j, s=s):
+            q = j // kept * PUSH_CYCLE + PUSH_DIRECT + j % kept
+            row = pl.multiple_of(dests_ref[s * slots + q] * flat, flat)
+            for rows in token_table.regions(table_hbm, row, flat):
+                pltpu.make_async_remote_copy(rows, rows, send, recv, device_id=(rank ^ 1,),
+                                             device_id_type=pl.DeviceIdType.MESH).start()
+
+
+def _wait_kernel(pages_ref, route_ref, table_in, send, recv, table_hbm, *, flat, ranks):
+    """:func:`finish_push`: waits for :func:`_push_kernel`'s and
+    :func:`_forward_kernel`'s copies by their size (a page's latent rows and
+    its rope rows each)."""
     del table_in  # aliased to the output: the copies' source and destination stay alive until here
     rank = jax.lax.axis_index("k3_sp")
     count = pages_ref[rank]
     regions = token_table.regions(table_hbm, 0, flat)
+    relayed = _relayed(count, ranks, route_ref[0])
+    relayed_in = sum(_relayed(pages_ref[s], ranks, route_ref[0]) for s in _relay_peers(rank, ranks))
 
-    @pl.loop(0, count)
+    # Each pushed page to every other rank, or to the chip partner and the relaying ranks; each forwarded page.
+    @pl.loop(0, (count - relayed) * (ranks - 1) + relayed * (ranks // 2) + relayed_in)
     def sent(_):
         for rows in regions:
-            for _ in range(1, ranks):
-                pltpu.make_async_copy(rows, rows, send).wait()
+            pltpu.make_async_copy(rows, rows, send).wait()
 
-    @pl.loop(0, sum(pages_ref[r] for r in range(ranks)) - count)
+    # Every other rank's pages but those relayed through this rank (_forward_kernel waited for them).
+    @pl.loop(0, sum(pages_ref[r] for r in range(ranks)) - count - relayed_in)
     def received(_):
         for rows in regions:
             pltpu.make_async_copy(rows, rows, recv).wait()
 
 
-def start_push(pool, ids, every, pages, *, count: int, capacity: int, extra: int):
+class Pushed(NamedTuple):
+    """:func:`start_push`'s copies in flight: the pages each rank sends
+    (``[ranks]``), each rank's pages' arena pages (``[ranks * slots]``,
+    :func:`arena_pages`), whether the pages are relayed (``[1]``,
+    :func:`_relay_route`), the token table and the DMA semaphores (sends,
+    receives, relayed receives)."""
+    pages: jax.Array
+    dests: jax.Array
+    route: jax.Array
+    table: jax.Array
+    sems: tuple
+
+
+def start_push(pool, ids, every, pages, lengths, *, count: int, capacity: int, extra: int):
     """Starts copying every rank's prefix pages into every rank's token
     table of every arena row (``mla_sparse_prefill.token_rows_table``'s, of
     ``capacity + extra`` token rows, :func:`everything`; the
@@ -516,7 +627,8 @@ def start_push(pool, ids, every, pages, *, count: int, capacity: int, extra: int
     :func:`finish_push` runs under them. Inside ``shard_map`` over
     ``k3_sp``; ``pool``/``ids`` this rank's prefix pages, ``every`` as in
     :func:`plan`, ``pages`` ``[ranks]`` the pages each rank sends (the same
-    on every rank). Returns the state :func:`finish_push` takes."""
+    on every rank), ``lengths`` ``[count]`` each sequence's window tokens.
+    Returns the state :func:`forward_push`, then :func:`finish_push` take."""
     # The copies outlive this call: the tables and semaphores must reach finish_push as its outputs, uncopied (the
     # tables aliased through it), and nothing between the two may read the tables; an in-place write of the ``extra``
     # rows (from token ``capacity`` on, which no push writes) may. Check the compiled HLO after an XLA or layout change.
@@ -525,40 +637,71 @@ def start_push(pool, ids, every, pages, *, count: int, capacity: int, extra: int
     rows = capacity + extra
     if pool.shape[-1] != token_table.LANES or page_tokens % token_table.GRANULE or rows % token_table.GRANULE:
         raise ValueError("the push copies whole FP8 row tiles of 640-lane token rows")
-    dest = arena_pages(every, count=count, page_tokens=page_tokens, slots=ids.shape[0] - 1)
+    slots = ids.shape[0] - 1
+    dests = jnp.stack([arena_pages(every, count=count, page_tokens=page_tokens, slots=slots, rank=r)
+                       for r in range(ranks)])
+    dest = jax.lax.dynamic_index_in_dim(dests, jax.lax.axis_index("k3_sp"), keepdims=False)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     semaphore = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
     pages = pages.astype(jnp.int32)
+    route = _relay_route(every, pages, lengths, count=count, page_tokens=page_tokens)
     table, *sems = pl.pallas_call(
         functools.partial(_push_kernel, flat=page_tokens, ranks=ranks),
         out_shape=(jax.ShapeDtypeStruct((token_table.rows_of(rows), 128), jnp.int32),
-                   *(pltpu.SemaphoreType.DMA(()),) * 2),
+                   *(pltpu.SemaphoreType.DMA(()),) * 3),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=4,
             in_specs=[hbm],
-            out_specs=(hbm, *(semaphore,) * 2),
+            out_specs=(hbm, *(semaphore,) * 3),
             scratch_shapes=(pltpu.SemaphoreType.REGULAR, *token_table.scratch_shapes(page_tokens, pool.dtype)),
         ),
         compiler_params=pltpu.CompilerParams(collective_id=PUSH_COLLECTIVE),
         name="kimi_prefill_prefix_push",
-    )(pages, ids.astype(jnp.int32), dest, pool)
-    return pages, table, tuple(sems)
+    )(pages, ids.astype(jnp.int32), dest, route, pool)
+    return Pushed(pages, dests.reshape(-1), route, table, tuple(sems))
 
 
-def finish_push(pool, started):
+def forward_push(pool, started: Pushed) -> Pushed:
+    """:func:`start_push`'s state (from the same ``pool``) with the pages
+    relayed through this rank sent on to its chip partner, left in flight. It
+    waits for the relayed pages first, so call it once they have had the
+    selection's time to cross."""
+    pages, dests, route, table, sems = started
+    ranks = pages.shape[0]
+    if not _relays(ranks):
+        return started
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    semaphore = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+    table = pl.pallas_call(
+        functools.partial(_forward_kernel, flat=pool.shape[-3] * pool.shape[-2], ranks=ranks,
+                          slots=dests.shape[0] // ranks),
+        out_shape=jax.ShapeDtypeStruct(table.shape, table.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=3,
+            in_specs=[hbm, *(semaphore,) * 3],
+            out_specs=hbm,
+        ),
+        input_output_aliases={3: 0},
+        name="kimi_prefill_prefix_push_forward",
+    )(pages, dests, route, table, *sems)
+    return started._replace(table=table)
+
+
+def finish_push(pool, started: Pushed):
     """:func:`start_push`'s token table (``started``, from the same
-    ``pool``) once its copies have landed."""
-    pages, table, sems = started
+    ``pool``) once its copies have landed; after :func:`forward_push`, whose
+    copies its waits count."""
+    pages, _, route, table, sems = started
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     semaphore = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
     return pl.pallas_call(
         functools.partial(_wait_kernel, flat=pool.shape[-3] * pool.shape[-2], ranks=pages.shape[0]),
         out_shape=jax.ShapeDtypeStruct(table.shape, table.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
+            num_scalar_prefetch=2,
             in_specs=[hbm, *(semaphore,) * 2],
             out_specs=hbm,
         ),
-        input_output_aliases={1: 0},
+        input_output_aliases={2: 0},
         name="kimi_prefill_prefix_push_wait",
-    )(pages, table, *sems)
+    )(pages, route, table, *sems[:2])

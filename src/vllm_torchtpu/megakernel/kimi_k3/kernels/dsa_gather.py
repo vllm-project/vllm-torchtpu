@@ -94,6 +94,8 @@ PAGE_LISTS = {(16, 1): 16, (32, 1): 16, (48, 1): 16, (64, 1): 16, (80, 1): 16, (
 # of LAST_TRIP_PAGES more pages) rather than in a trip of their own: a trip's time is mostly its serial chain of
 # MXU dots and lane gathers, which a trip of one page pays as a full one does.
 LAST_TRIP_PAGES = 4
+# Table entries a trip of fill_block_tile's loop takes: their block-table reads overlap.
+BLOCK_TILE_UNROLL = 8
 # 8-row blocks a trip compacts together (the call's blocks' greatest common divisor with it): they share the trip's
 # dots, and each block's searches and gathers fill the others' latencies.
 GROUP_BLOCKS = 2
@@ -167,10 +169,37 @@ class GatherScratch:
 @dataclasses.dataclass(frozen=True)
 class PoolBlocks:
     """Resolved lists' pool blocks for :func:`compact` by pages: row ``row``'s local page ``page`` is pool block
-    ``table[row_base(row) + entry(page)]``; a block's eight row bases are read once."""
+    ``table[row_base(row) + entry(page)]``; a block's eight row bases are read once. ``tile``: a VMEM int32 ``[rows,
+    128]`` that :func:`fill_block_tile` filled with each row's blocks by table entry on lanes, read in place of the
+    table."""
     table: Any
     row_base: Any
     entry: Any
+    tile: Any = None
+
+
+def fill_block_tile(blocks: PoolBlocks, rows: int, pages: int) -> None:
+    """``blocks.tile``'s lane ``e`` of row ``row`` (``rows`` of them, whole 8-row blocks): pool block
+    ``table[row_base(row) + e]``, for the table entries ``e < pages`` (a row's local pages, entries in order: every
+    ``entry(page)`` :func:`compact` by pages reads)."""
+    if pages > LANES or rows % SUBLANES:
+        raise ValueError(f"a block tile holds 8-row blocks of at most {LANES} table entries, not {rows} rows of "
+                         f"{pages}")
+    sub = jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, LANES), 0)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, LANES), 1)
+
+    def block(b, _):
+        bases = [blocks.row_base(SUBLANES * b + r) for r in range(SUBLANES)]
+
+        def entry(e, tile):
+            column = functools.reduce(lambda out, r: jnp.where(sub == r, blocks.table[bases[r] + e], out),
+                                      range(SUBLANES - 1), jnp.broadcast_to(blocks.table[bases[-1] + e], sub.shape))
+            return jnp.where(lane == e, column, tile)
+
+        tile = jax.lax.fori_loop(0, pages, entry, jnp.zeros((SUBLANES, LANES), jnp.int32), unroll=BLOCK_TILE_UNROLL)
+        blocks.tile[pl.ds(pl.multiple_of(SUBLANES * b, SUBLANES), SUBLANES), :] = tile
+
+    jax.lax.fori_loop(0, rows // SUBLANES, block, None)
 
 
 def _selectors():
@@ -321,8 +350,10 @@ def _compact_by_pages(selection, scratch: GatherScratch, offset: int, blocks: Po
         out = [pl.ds(pl.multiple_of(offset + SUBLANES * b, SUBLANES), SUBLANES) for b in members]
         bounds = [selection._block_planes(b) for b in members]
         bound = functools.reduce(jnp.maximum, bounds)
-        bases = None if blocks is None else [[blocks.row_base(offset + SUBLANES * b + r) for r in range(SUBLANES)]
-                                             for b in members]
+        bases = None if blocks is None or blocks.tile is not None else [
+            [blocks.row_base(offset + SUBLANES * b + r) for r in range(SUBLANES)] for b in members]
+        # With a block tile: each block's rows' blocks by table entry, read once a group.
+        entry_tiles = None if bases is not None or blocks is None else [blocks.tile[o, :] for o in out]
 
         def trip(i, carry, pages=pages, base=0):
             first = base + 4 * pages * i
@@ -361,6 +392,8 @@ def _compact_by_pages(selection, scratch: GatherScratch, offset: int, blocks: Po
                     page = srl(first, 2) + k
                     if blocks is None:
                         high = page
+                    elif entry_tiles is not None:  # the rows' blocks at the page's table entry, on every lane
+                        high = _lanes_at(entry_tiles[j], jnp.full((SUBLANES, LANES), blocks.entry(page), jnp.int32))
                     else:
                         entry = blocks.entry(page)
                         high = jnp.zeros((SUBLANES, LANES), jnp.int32)

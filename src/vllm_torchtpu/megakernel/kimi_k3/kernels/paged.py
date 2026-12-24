@@ -34,7 +34,6 @@ KDA state in per-request slots. Two pieces serve it:
 
 from __future__ import annotations
 
-
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -46,10 +45,14 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels.decode_megakernel import (
     MLA_LAYERS,
     decode_local,
     kda_inplace_writes,
+    layer_major_handoff,
 )
 
 # Sequences whose tiles are in flight at once in the sequence-pass cache commit.
 SEQUENCE_PASS_SLOTS = 4
+# Attention DP2 verifies (requests, rows per sequence) whose fused cache commit also stores the select's seeds
+# (_commit_latent_rows_fused's ``seeds``), not XLA ops after it.
+SEED_STORE_IN_COMMIT_SHAPES = ((2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
 
 
 def latent_rows_from_handoff(new_keys):
@@ -59,7 +62,8 @@ def latent_rows_from_handoff(new_keys):
 
 
 def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, index_keys=None, tile_passes=False,
-                              tile_rows=False, sequence_rows=None):
+                              tile_rows=False, sequence_rows=None, layer_runs=False, word_merges=False, seeds=None,
+                              layer_major=False):
     """Alias all unified pools in one non-communicating cache commit.
 
     Overlap the layers' native-tile reads. Retire all writes before
@@ -74,8 +78,18 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
     row loop's.
     ``sequence_rows`` (with ``index_keys``): rows come in sequences of that
     many consecutive tokens (1: plain decode); see ``commit_sequences``.
+    ``seeds`` (with ``index_keys``): also store the select's seeds where :func:`dsa_cache.store_select_seeds`
+    does, after every row's commit.
+    ``layer_runs`` (with ``sequence_rows``): a piece's key tiles and scale tiles move in one
+    copy each over the layers (a block's layers lie together in the index cache).
+    ``word_merges`` (with ``sequence_rows`` 4 and 8-bit pools): the sequence passes merge a sequence's
+    latent, key and exponent bytes into their tiles as 32-bit words, from layer-major new rows (the same
+    bytes). ``layer_major`` (with ``word_merges``): ``rows``, ``key_bytes`` and ``exponents`` come
+    layer-major already.
     """
-    batch, layers, _ = rows.shape
+    if layer_major and not word_merges:
+        raise ValueError("only the word merges read layer-major rows")
+    layers, batch = rows.shape[:2] if layer_major else rows.shape[1::-1]
     packing, dtype = pools[0].shape[-2], pools[0].dtype
     page_tokens = pools[0].shape[-3] * packing
     tile_tokens = 8 * packing
@@ -89,7 +103,8 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
         if index_cache.shape[2] - scale_rows != page_tokens or index_cache.shape[1] != layers:
             raise ValueError("the index cache's pages must match the latent pages")
         # Row 3 + m holds each row's MLA layer m exponent byte.
-        metadata = jnp.concatenate((metadata, exponents[:batch].astype(jnp.int32).T))
+        metadata = jnp.concatenate((metadata, exponents.astype(jnp.int32) if layer_major
+                                    else exponents[:batch].astype(jnp.int32).T))
     if tile_rows:
         if index_cache is None or tile_passes or tile_tokens != scale_rows:
             raise ValueError("tile_rows commits index keys whose tiles hold the latent tiles' tokens")
@@ -104,7 +119,14 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                   & owned[None, :] & (order[None, :] < order[:, None]))
         lead = owned & ~jnp.any(shared, axis=1)
         metadata = jnp.concatenate((metadata, lead[None].astype(jnp.int32)))
+    seeded = seeds is not None
+    if seeded and index_keys is None:
+        raise ValueError("seeds are stored in the index cache the commit takes")
     sequenced = sequence_rows is not None
+    if layer_runs and not sequenced:
+        raise ValueError("layer_runs copies the sequence passes' index tiles")
+    if word_merges and not (sequence_rows == packing == 4 and scale_rows % 4 == 0 and page_tokens <= 4 * 128):
+        raise ValueError("word_merges takes a sequence's four rows as one word of the 8-bit tiles")
     if sequenced:
         if index_keys is None or tile_passes or tile_rows or batch % sequence_rows:
             raise ValueError("sequence passes commit whole sequences with their index keys")
@@ -124,6 +146,8 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
     def kernel(meta, values, *refs):
         if sequenced:
             sequence_scratch, refs = refs[-4:], refs[:-4]
+        if seeded:  # after the input index cache
+            seeds_ref, refs = refs[count + 2], refs[: count + 2] + refs[count + 3:]
         if index_keys is not None:
             keys, refs = refs[0], refs[1:]
             outputs, cache = refs[count + 1:2 * count + 1], refs[2 * count + 1]
@@ -131,6 +155,14 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
         else:
             outputs = refs[count:2 * count]
         tiles, semaphores = refs[-2:]
+
+        def put_byte(word, row, at, news, layer):
+            """``word_merges``: ``word`` (a word row of an 8-bit tile) with token ``at``'s byte from new
+            row ``row`` (byte ``row % 4`` of the word row ``row // 4`` of the layer-major ``news``)."""
+            new = news.bitcast(jnp.uint32)[layer, pl.ds(row // 4, 1)]
+            byte = (at % 4 * 8).astype(jnp.uint32)
+            moved = jnp.left_shift(jnp.right_shift(new, (row % 4 * 8).astype(jnp.uint32)) & jnp.uint32(255), byte)
+            return (word & ~jnp.left_shift(jnp.uint32(255), byte)) | moved
 
         def commit_index_row(row, position, block):
             size = cache.shape[0]
@@ -159,8 +191,12 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                 for layer in range(layers):
                     key_copy(layer, True).wait()
                     scale_copy(layer, True).wait()
-                    key_tiles[layer] = jnp.where(tile_row == slot % scale_rows, keys[pl.ds(row, 1), layer, :],
-                                                 key_tiles[layer].astype(jnp.int32)).astype(jnp.uint8)
+                    if word_merges:
+                        words, at = key_tiles.at[layer].bitcast(jnp.uint32), slot % scale_rows
+                        words[pl.ds(at // 4, 1)] = put_byte(words[pl.ds(at // 4, 1)], row, at, keys, layer)
+                    else:
+                        key_tiles[layer] = jnp.where(tile_row == slot % scale_rows, keys[pl.ds(row, 1), layer, :],
+                                                     key_tiles[layer].astype(jnp.int32)).astype(jnp.uint8)
                     scale_tiles[layer] = jnp.where((tile_row == slot // 128) & (lane == slot % 128),
                                                    meta[3 + layer, row],
                                                    scale_tiles[layer].astype(jnp.int32)).astype(jnp.uint8)
@@ -169,6 +205,27 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                 for layer in range(layers):
                     key_copy(layer, False).wait()
                     scale_copy(layer, False).wait()
+
+        def store_seeds():
+            """dsa_cache.store_select_seeds' bytes: seed byte k of layer m's lane r in row SCALE_ROWS - SEED_ROWS + k
+            of the null block's scale tile of layer m."""
+            def scale_copy(layer, reading):
+                tile, rows_ = scale_tiles.at[layer], cache.at[0, layer, pl.ds(page_tokens, scale_rows)]
+                return tpu.make_async_copy(*((rows_, tile) if reading else (tile, rows_)), index_semaphores.at[1, layer])
+
+            for layer in range(layers):
+                scale_copy(layer, True).start()
+            tile_row = jax.lax.broadcasted_iota(jnp.int32, (scale_rows, 128), 0)
+            for layer in range(layers):
+                scale_copy(layer, True).wait()
+                seed = seeds_ref[pl.ds(layer, 1), :]
+                value = scale_tiles[layer].astype(jnp.int32)
+                for k in range(dsa_cache.SEED_ROWS):
+                    value = jnp.where(tile_row == scale_rows - dsa_cache.SEED_ROWS + k, (seed >> (8 * k)) & 255, value)
+                scale_tiles[layer] = value.astype(jnp.uint8)
+                scale_copy(layer, False).start()
+            for layer in range(layers):
+                scale_copy(layer, False).wait()
 
         def commit_tile_pass(anchor):
             """Every owned row in row ``anchor``'s tile, together: the same bytes as a row at a
@@ -373,6 +430,8 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
             @pl.loop(0, batch)
             def tile_pass(row):
                 pl.when(meta[3 + layers, row] != 0)(lambda: commit_tile_rows(row))
+            if seeded:
+                store_seeds()
             return
 
         def commit_sequences():
@@ -418,6 +477,11 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                         [(cache.at[block, layer, pl.ds(page_tokens, scale_rows)], scale_buffers.at[slot, piece, layer])
                          for layer in range(layers)],
                     )
+                    if layer_runs:
+                        places = places[:1] + (
+                            [(cache.at[block, :, pl.ds(key_first, scale_rows)], key_buffers.at[slot, piece])],
+                            [(cache.at[block, :, pl.ds(page_tokens, scale_rows)], scale_buffers.at[slot, piece])],
+                        )
                     for predicate, pairs in zip(active, places, strict=True):
                         groups.append((predicate, [tpu.make_async_copy(*((hbm, vmem) if reading else (vmem, hbm)),
                                                                        semaphore) for hbm, vmem in pairs]))
@@ -478,13 +542,69 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                                 value = jnp.where(mask, meta[3 + layer, row].astype(jnp.uint8), value)
                             scale_buffers[slot, piece, layer] = value
 
+            def merge_words(s):
+                """``word_merges``: ``merge``'s bytes as 32-bit words. A word holds four consecutive token
+                rows of an 8-bit tile and a sequence's rows are one word row of the layer-major new rows,
+                so they change the first row's latent and key word row by one shift and a byte mask, and
+                the last row's by the opposite shift (one word row when they start on a multiple of
+                four); a scale tile's exponent bytes lie in its first word row."""
+                slot = s % slots
+                rows_ = [s * sequence_rows + r for r in range(sequence_rows)]
+                # Owned rows' positions are not negative: unsigned keeps the scalar arithmetic to shifts.
+                at = [meta[0, row].astype(jnp.uint32) for row in rows_]
+                skew = at[0] % 4 * 8
+                shifts = (skew, jnp.where(skew == 0, 0, 32 - skew).astype(jnp.uint32))
+                kinds = ((tile_tokens, latent_buffers, values.bitcast(jnp.uint32)),
+                         (scale_rows, key_buffers, keys.bitcast(jnp.uint32)))
+                for piece, (anchor, (latent, key, scale)) in enumerate(pieces(s)):
+                    for active, (width, buffers, news) in zip((latent, key), kinds, strict=True):
+                        @pl.when(active)
+                        def update(piece=piece, anchor=anchor, width=width, buffers=buffers, news=news):
+                            tile_of = meta[0, anchor].astype(jnp.uint32) // width
+                            word = jax.lax.broadcasted_iota(jnp.uint32, (width // 4, news.shape[-1]), 0)
+                            first = word == at[0] % width // 4
+                            mask = jnp.zeros(word.shape, jnp.uint32)
+                            for row, a in zip(rows_, at, strict=True):
+                                taken = ((meta[2, row] != 0) & (meta[1, row] == meta[1, anchor])
+                                         & (a // width == tile_of))
+                                byte = jnp.where(taken, jnp.left_shift(jnp.uint32(255), a % 4 * 8), jnp.uint32(0))
+                                mask = mask | jnp.where(word == a % width // 4, byte, jnp.uint32(0))
+                            for layer in range(layers):
+                                new = jnp.broadcast_to(news[layer, pl.ds(s, 1)], word.shape)
+                                moved = jnp.where(first, jnp.left_shift(new, shifts[0]),
+                                                  jnp.right_shift(new, shifts[1]))
+                                tile = buffers.at[slot, piece, layer].bitcast(jnp.uint32)
+                                tile[...] = (tile[...] & ~mask) | (moved & mask)
+
+                    @pl.when(scale)
+                    def update_scale(piece=piece, anchor=anchor):
+                        word = jax.lax.broadcasted_iota(jnp.uint32, (scale_rows // 4, 128), 0)
+                        lane = jax.lax.broadcasted_iota(jnp.uint32, word.shape, 1)
+                        # Token slot t's exponent: byte t / 128 of lane t % 128 of word row 0.
+                        places = [(lane == a % page_tokens % 128, a % page_tokens // 128 * 8) for a in at]
+                        mask = jnp.zeros(word.shape, jnp.uint32)
+                        for row, (hit, byte) in zip(rows_, places, strict=True):
+                            taken = (meta[2, row] != 0) & (meta[1, row] == meta[1, anchor])
+                            mask = mask | jnp.where(hit & (word == 0) & taken, jnp.left_shift(jnp.uint32(255), byte),
+                                                    jnp.uint32(0))
+                        for layer in range(layers):
+                            value = jnp.zeros(word.shape, jnp.uint32)
+                            for row, (hit, byte) in zip(rows_, places, strict=True):
+                                value = value | jnp.where(
+                                    hit, jnp.left_shift(meta[3 + layer, row].astype(jnp.uint32), byte), jnp.uint32(0))
+                            tile = scale_buffers.at[slot, piece, layer].bitcast(jnp.uint32)
+                            tile[...] = (tile[...] & ~mask) | (value & mask)
+
             for s in range(min(slots, sequences)):
                 start(s, True)
 
             @pl.loop(0, sequences)
             def sequence_pass(s):
                 wait(s, True)
-                merge(s)
+                if word_merges:
+                    merge_words(s)
+                else:
+                    merge(s)
                 start(s, False)
 
                 @pl.when(s > 0)
@@ -525,6 +645,8 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                 @pl.loop(0, trips)
                 def index_anchor(p):
                     pl.when(chosen(p, second_index))(lambda: commit_index_pass_rolled(anchor(p)))
+                if seeded:
+                    store_seeds()
                 return
 
             @pl.when(consecutive)
@@ -569,8 +691,12 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                         copy.wait()
                         token = (packing * jax.lax.broadcasted_iota(jnp.int32, (8, packing, 640), 0)
                                  + jax.lax.broadcasted_iota(jnp.int32, (8, packing, 640), 1))
-                        tiles[layer] = jnp.where(token == position % tile_tokens,
-                                                values[row, layer][None, None, :], tiles[layer])
+                        if word_merges:
+                            words, at = tiles.at[layer].bitcast(jnp.uint32), position % tile_tokens
+                            words[at // 4] = put_byte(words[at // 4], row, at, values, layer)
+                        else:
+                            tiles[layer] = jnp.where(token == position % tile_tokens,
+                                                    values[row, layer][None, None, :], tiles[layer])
                         tpu.make_async_copy(tiles.at[layer],
                                             outputs[index].at[target, pl.ds(first, 8)],
                                             semaphores.at[layer]).start()
@@ -586,6 +712,9 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
 
                 if index_keys is not None:
                     commit_index_row(row, position, block)
+
+        if seeded:
+            store_seeds()
 
     scratch = (tpu.VMEM((layers, 8, packing, 640), dtype), tpu.SemaphoreType.DMA((layers,)))
     if index_cache is None or key_bytes is None:
@@ -615,20 +744,24 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
         grid_spec=tpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=(pl.BlockSpec(memory_space=tpu.VMEM),) * 2
-                     + (pl.BlockSpec(memory_space=tpu.HBM),) * (count + 1),
+                     + (pl.BlockSpec(memory_space=tpu.HBM),) * (count + 1)
+                     + (pl.BlockSpec(memory_space=tpu.VMEM),) * seeded,
             out_specs=(pl.BlockSpec(memory_space=tpu.HBM),) * (count + 1),
             scratch_shapes=index_scratch + scratch),
         input_output_aliases={3 + i: i for i in range(count + 1)},
         name='kimi_commit_unified_pools_index')(
-            metadata, rows.astype(dtype),
-            key_bytes[:batch].astype(jnp.int32).transpose(1, 0, 2) if rolled else key_bytes[:batch].astype(jnp.int32),
-            *pools, index_cache)
+            metadata, rows.astype(dtype) if layer_major
+            else rows.astype(dtype).transpose(1, 0, 2) if word_merges else rows.astype(dtype),
+            key_bytes.astype(jnp.uint8) if layer_major
+            else key_bytes[:batch].astype(jnp.uint8).transpose(1, 0, 2) if word_merges
+            else key_bytes[:batch].astype(jnp.int32).transpose(1, 0, 2) if rolled else key_bytes[:batch].astype(jnp.int32),
+            *pools, index_cache, *((seeds,) if seeded else ()))
     return tuple(outputs[:count]), outputs[count]
 
 
 def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=mla_dcp.GROUP,
                        owner_table=None, global_pages=None, index_keys=None, tile_passes=False, tile_rows=False,
-                       sequence_rows=None, live=None):
+                       sequence_rows=None, live=None, layer_runs=False, word_merges=False, seeds=None, layer_major=False):
     """Write each row's new latent into vLLM's unified pools on the rank that
     owns its position (XLA level, inside ``shard_map`` over ``tp``): MLA layer
     ``m``'s row at position ``p`` lands in ``pools[pool_map[m]]`` at token
@@ -640,34 +773,44 @@ def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=
     exponents)`` (:func:`dsa_cache.commit_index_rows`) and return ``(pools,
     index_cache)``. ``tile_rows``: the fused commit's tile form
     (:func:`_commit_latent_rows_fused`). ``sequence_rows``: commit the fused form's rows a sequence
-    at a time (:func:`_commit_latent_rows_fused`). ``live``: whether each row is
-    a request's; padding rows (the null slot's) commit nothing."""
+    at a time (:func:`_commit_latent_rows_fused`), with ``layer_runs`` each piece's index tiles
+    in one copy a kind and with ``word_merges`` its rows merged as words. ``live``: whether each row is
+    a request's; padding rows (the null slot's) commit nothing. ``seeds`` (with ``index_keys``): then store
+    the select's seeds (:func:`dsa_cache.store_select_seeds`) too. ``layer_major``: ``rows`` is
+    ``[layers, batch, 640]`` and the index keys' bytes and exponents lead with layers too."""
     if global_pages is None:
         global_pages = mla_dcp.GLOBAL_PAGES
     member = mla_dcp.owner_index(owner_table) % group
     pools = list(pools)
     packing = pools[0].shape[-2]
     page_tokens = pools[0].shape[-3] * packing
-    pages = positions[:rows.shape[0]] // page_tokens
+    batch, layers = rows.shape[1::-1] if layer_major else rows.shape[:2]
+    pages = positions[:batch] // page_tokens
     owned = pages % group == member
     if live is not None:
-        owned &= live[:rows.shape[0]]
+        owned &= live[:batch]
     # Local tables hold one entry per ``group`` global pages.
-    blocks = block_tables[jnp.arange(rows.shape[0]), pages if global_pages else pages // group]
+    blocks = block_tables[jnp.arange(batch), pages if global_pages else pages // group]
     # One fused commit for all MLA layers; the generic scatter below handles
     # other layouts and repeated pool maps (ordered by layer, not token).
-    if (_config().fused_cache_commit
-            and (rows.shape[0] in (1, 2, 4, 8, 16, 24, 32, 40, 48, 64)
-                 or rows.shape[0] in (96, 128) and _config().attention_dp == 2)  # DP2 B48x4's and B256's group rows
-            and rows.shape[1:] == (len(pool_map), 640)
-            and 0 < len(pool_map) <= MLA_LAYERS and len(set(pool_map)) == len(pool_map)
-            and all(0 <= index < len(pools) for index in pool_map)
-            and all(pool.shape[0] > 0 and pool.shape[1:] == (128, packing, 640)
-                    and pool.dtype == pools[0].dtype for pool in pools)):
+    fused = (_config().fused_cache_commit
+             and (batch in (1, 2, 4, 8, 16, 24, 32, 40, 48, 64)
+                  or batch in (96, 128) and _config().attention_dp == 2)  # DP2 B48x4's and B256's group rows
+             and (layers, rows.shape[-1]) == (len(pool_map), 640)
+             and 0 < len(pool_map) <= MLA_LAYERS and len(set(pool_map)) == len(pool_map)
+             and all(0 <= index < len(pools) for index in pool_map)
+             and all(pool.shape[0] > 0 and pool.shape[1:] == (128, packing, 640)
+                     and pool.dtype == pools[0].dtype for pool in pools))
+    if layer_major and not (fused and word_merges):  # only the word merges read layer-major rows
+        rows = rows.swapaxes(0, 1)
+        if index_keys is not None:
+            index_keys = (index_keys[0], index_keys[1].swapaxes(0, 1), index_keys[2].swapaxes(0, 1))
+        layer_major = False
+    if fused:
         return _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, index_keys, tile_passes,
-                                         tile_rows, sequence_rows)
-    pairs = positions[:rows.shape[0]] % page_tokens // packing
-    halves = positions[:rows.shape[0]] % packing
+                                         tile_rows, sequence_rows, layer_runs, word_merges, seeds, layer_major)
+    pairs = positions[:batch] % page_tokens // packing
+    halves = positions[:batch] % packing
     # One scatter per pool for all rows; rows this rank does not own point
     # past the pool and are dropped.
     for layer, index in enumerate(pool_map):
@@ -676,9 +819,13 @@ def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=
         pools[index] = pool.at[targets, pairs, halves].set(rows[:, layer].astype(pool.dtype), mode="drop")
     if index_keys is not None:
         index_cache, key_bytes, exponents = index_keys
-        return tuple(pools), dsa_cache.commit_index_rows(index_cache, key_bytes, exponents, block_tables,
-                                                          positions, member=member, group=group,
-                                                          global_pages=global_pages, live=live)
+        index_cache = dsa_cache.commit_index_rows(index_cache, key_bytes, exponents, block_tables, positions,
+                                                  member=member, group=group, global_pages=global_pages, live=live)
+        if seeds is not None:
+            index_cache = dsa_cache.store_select_seeds(index_cache, seeds)
+        return tuple(pools), index_cache
+    if seeds is not None:
+        raise ValueError("seeds are stored in the index cache the commit takes")
     return tuple(pools)
 
 
@@ -979,7 +1126,7 @@ def _group_state_index(slots, bank_entries, dp, owners):
 
 
 def carry_kda_states(recurrent_slots, post_states, rows, slots, *, attention_dp, sequence_rows,
-                     sequence_parallel_size=4):
+                     sequence_parallel_size=4, conv=None):
     """Resolve the previous attention DP verify's carried recurrent KDA commit before this verify's stack.
 
     ``post_states`` and ``rows`` are the previous verify's (``DecodeOps._finish_verify`` with
@@ -989,15 +1136,23 @@ def carry_kda_states(recurrent_slots, post_states, rows, slots, *, attention_dp,
     them. An entry whose request continues on the same group row is left where it is and read there
     (the stack's ``carried_sources``); every other one is committed to its slot first, so each slot
     reads the bytes the commit would have written. Returns the recurrent bank and the sources
-    (``[batch]``, -1: read the slot)."""
+    (``[batch]``, -1: read the slot). ``conv``: ``(conv_slots, conv_post_states)``, the
+    convolution commit carried the same way (the same rows); returns ``(conv_slots,
+    recurrent_slots, sources)`` then."""
     entries = rows.shape[0] // 2
     targets, sources = rows[:entries], rows[entries:]
     null_period = recurrent_slots.shape[0] // attention_dp
     _, state_index = _group_state_index(slots, recurrent_slots.shape[0], attention_dp, sequence_parallel_size)
     resumed = (targets == state_index[::sequence_rows]) & (targets % null_period != 0)
-    recurrent_slots = commit_selected_recurrent_rows(recurrent_slots, post_states, jnp.where(resumed, 0, targets),
-                                                     sources, null_period)
-    return recurrent_slots, jnp.repeat(jnp.where(resumed, sources, -1), sequence_rows)
+    moved = jnp.where(resumed, 0, targets)
+    carried_sources = jnp.repeat(jnp.where(resumed, sources, -1), sequence_rows)
+    if conv is not None:
+        conv_slots, conv_post_states = conv
+        conv_slots, recurrent_slots = _commit_selected_rows_pipelined(
+            conv_slots, recurrent_slots, conv_post_states, post_states, moved, sources, null_period)
+        return conv_slots, recurrent_slots, carried_sources
+    recurrent_slots = commit_selected_recurrent_rows(recurrent_slots, post_states, moved, sources, null_period)
+    return recurrent_slots, carried_sources
 
 
 def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, block_tables,
@@ -1103,29 +1258,43 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     else:
         conv_slots = conv_slots.at[state_index].set(conv)
         recurrent_slots = recurrent_slots.at[state_index].set(recurrent)
-    latents = latent_rows_from_handoff(new_keys)
+    # Whether the stack handed the new rows out layer-major, the group's rows only.
+    layer_major = layer_major_handoff(batch_size=batch_size, attention_dp=dp,
+                                      sequence_rows=decode_options.get("sequence_rows", 1),
+                                      index_keys=index_cache is not None,
+                                      index_debug=decode_options.get("index_debug", False))
+    latents = new_keys if layer_major else latent_rows_from_handoff(new_keys)
     # Padding rows (the null slot) commit nothing: no live row reads the null block they would write.
     live = slots != 0
     if group_rows is not None:
         # The handoff holds the group's rows first; only their owners commit.
-        latents, block_tables, positions, live = (
-            latents[: group_rows.shape[0]], block_tables[group_rows], positions[group_rows], live[group_rows])
+        if not layer_major:
+            latents = latents[: group_rows.shape[0]]
+        block_tables, positions, live = block_tables[group_rows], positions[group_rows], live[group_rows]
     if index_cache is not None and _config().fused_index_commit:
         # The MLA layers hand their encoded index keys out in new-value rows 0 and 1.
         key_bytes, exponents = dsa_cache.index_key_bytes(new_values[:, :, 0], new_values[:, :, 1])
-        if group_rows is not None:  # the group's rows, as the latents above
+        if group_rows is not None and not layer_major:  # the group's rows, as the latents above
             key_bytes, exponents = key_bytes[: group_rows.shape[0]], exponents[: group_rows.shape[0]]
         sequence_rows = decode_options.get("sequence_rows", 1)
         by_sequence = dp == 2 and (batch_size // sequence_rows, sequence_rows) in _config().cache_commit_sequence_shapes
         tile_rows = (dp == 2 and (batch_size // sequence_rows, sequence_rows) in _config().commit_tile_rows_shapes
                      and not by_sequence)
+        seeds_in_commit = seeds is not None and dp == 2 and (
+            batch_size // sequence_rows, sequence_rows) in SEED_STORE_IN_COMMIT_SHAPES
+        layer_runs = (by_sequence
+                      and (batch_size // sequence_rows, sequence_rows) in _config().cache_commit_layer_run_shapes)
+        word_merges = (by_sequence and pools[0].shape[-2] == 4  # 8-bit pools: an FP8 cache
+                       and (batch_size // sequence_rows, sequence_rows) in _config().cache_commit_word_merge_shapes)
         pool, index_cache = commit_latent_rows(pools, latents, block_tables, positions, dcp_pool_map,
                                                owner_table=dcp_owner_table,
                                                index_keys=(index_cache, key_bytes, exponents),
                                                tile_passes=mla_dcp.one_sequence_of_eight(batch_size, decode_options.get("sequence_rows", 1)),
                                                tile_rows=tile_rows, sequence_rows=sequence_rows if by_sequence else None,
-                                               live=live)
-        if seeds is not None:
+                                               live=live, layer_runs=layer_runs,
+                                               word_merges=word_merges, seeds=states[-1] if seeds_in_commit else None,
+                                               layer_major=layer_major)
+        if seeds is not None and not seeds_in_commit:
             index_cache = dsa_cache.store_select_seeds(index_cache, states[-1])
         tail = (pool, index_cache, *index_debug)
     else:

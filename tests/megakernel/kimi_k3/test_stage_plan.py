@@ -17,8 +17,9 @@ per-stage mix, and the hand-offs each depth needs."""
 import pytest
 import torch
 
-from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark
+from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark, prefill_stage
 from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_stage import (
+    stage_group_options,
     stage_layers,
     stage_plan,
 )
@@ -35,28 +36,40 @@ pytestmark = pytest.mark.cpu_test
 
 PP4 = [
     {
-        "first": 0, "last": 24,
+        "first": 0,
+        "last": 24,
         "slots": {"layer": (0, 24), "kda": (0, 18), "mla": (0, 6), "moe": (0, 23)},
-        "groups": (0, 1, 2, 3, 4, 5), "final": False,
-        "kda_layers": 18, "mla_layers": 6,
+        "groups": (0, 1, 2, 3, 4, 5),
+        "final": False,
+        "kda_layers": 18,
+        "mla_layers": 6,
     },
     {
-        "first": 24, "last": 48,
+        "first": 24,
+        "last": 48,
         "slots": {"layer": (24, 48), "kda": (18, 36), "mla": (6, 12), "moe": (23, 47)},
-        "groups": (6, 7, 8, 9, 10, 11), "final": False,
-        "kda_layers": 18, "mla_layers": 6,
+        "groups": (6, 7, 8, 9, 10, 11),
+        "final": False,
+        "kda_layers": 18,
+        "mla_layers": 6,
     },
     {
-        "first": 48, "last": 72,
+        "first": 48,
+        "last": 72,
         "slots": {"layer": (48, 72), "kda": (36, 54), "mla": (12, 18), "moe": (47, 71)},
-        "groups": (12, 13, 14, 15, 16, 17), "final": False,
-        "kda_layers": 18, "mla_layers": 6,
+        "groups": (12, 13, 14, 15, 16, 17),
+        "final": False,
+        "kda_layers": 18,
+        "mla_layers": 6,
     },
     {
-        "first": 72, "last": 93,
+        "first": 72,
+        "last": 93,
         "slots": {"layer": (72, 93), "kda": (54, 69), "mla": (18, 24), "moe": (71, 92)},
-        "groups": (18, 19, 20, 21, 22), "final": True,
-        "kda_layers": 15, "mla_layers": 6,
+        "groups": (18, 19, 20, 21, 22),
+        "final": True,
+        "kda_layers": 15,
+        "mla_layers": 6,
     },
 ]
 
@@ -95,7 +108,14 @@ def test_plan_covers_every_layer_once(stages):
 def test_pp8_plan():
     plans = [stage_plan(s, 8) for s in range(8)]
     assert [(p["first"], p["last"]) for p in plans] == [
-        (0, 12), (12, 24), (24, 36), (36, 48), (48, 60), (60, 72), (72, 84), (84, 93)
+        (0, 12),
+        (12, 24),
+        (24, 36),
+        (36, 48),
+        (48, 60),
+        (60, 72),
+        (72, 84),
+        (84, 93),
     ]
     assert [p["kda_layers"] for p in plans] == [9] * 7 + [6]
     assert [p["mla_layers"] for p in plans] == [3] * 8
@@ -107,9 +127,10 @@ def test_pp8_plan():
     assert handoff_snapshots(last["first"]) == 7
     # Six KDA layers cannot hold the DSpark ring (stage.py raises for it).
     assert last["kda_layers"] < dspark.RING_STATE_LAYERS
-    assert last["kda_layers"] * dspark.RING_BLOCK_ROWS < dspark.ring_rows(
-        dspark.DraftConfig()
-    ) // 2 + 1
+    assert (
+        last["kda_layers"] * dspark.RING_BLOCK_ROWS
+        < dspark.ring_rows(dspark.DraftConfig()) // 2 + 1
+    )
 
 
 def test_unsupported_depth():
@@ -147,3 +168,21 @@ def test_stacked_states_equal_the_cat_of_slot_views():
         rows = [x[:, :, s : s + 1] if s is not None else 0 * x[:, :, :1] for s in picks]
         want = torch.cat([*rows, 0 * x[:, :, :1]], dim=2)
         assert g.dtype == want.dtype and torch.equal(g, want)
+
+
+def test_stage_group_options(monkeypatch):
+    for name in ("OPTIMIZATION_LEVEL", "MEMORY_FITTING_LEVEL"):
+        monkeypatch.setattr(prefill_stage, f"STAGE_GROUP_{name}", "")
+    monkeypatch.setattr(prefill_stage, "STAGE_GROUP_SCOPED_VMEM_KIB", 0)
+    monkeypatch.setattr(prefill_stage, "STAGE_GROUP_DISABLED_PASSES", "")
+    assert stage_group_options(8192) == {}
+    monkeypatch.setattr(prefill_stage, "STAGE_GROUP_OPTIMIZATION_LEVEL", "O2")
+    monkeypatch.setattr(prefill_stage, "STAGE_GROUP_SCOPED_VMEM_KIB", 32768)
+    assert stage_group_options(8192) == {
+        "xla_optimization_level": "O2",
+        "xla_tpu_scoped_vmem_limit_kib": "32768",
+    }
+    assert stage_group_options(4096) == {}
+    passes = "bfloat16-propagation"
+    monkeypatch.setattr(prefill_stage, "STAGE_GROUP_DISABLED_PASSES", passes)
+    assert stage_group_options(8192)["xla_disable_hlo_passes"] == passes

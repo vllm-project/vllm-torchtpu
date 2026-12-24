@@ -198,3 +198,29 @@ def test_group_orders_are_those_with_work(window):
         } | ({0} if s == 0 else set())
         first, end = prefill_stage._kda_group_orders(s, lo[s], hi[s], unit_tiles)
         assert set(range(int(first), int(end))) == worked
+
+
+@pytest.mark.parametrize("window", range(512, 16384 + 1, 512))
+def test_edge_table_holds_each_steps_schedule(window):
+    """The table the kernel reads holds each grid step's schedule and the
+    next step's reduce-scatter block, as computed per step."""
+    sizes, lengths, blocks, block_tiles = _layout(window)
+    ring = k.half_steps(RANKS)
+    if prefill_stage._kda_edge_units(blocks, ring) is None:
+        pytest.skip("no edge-unit schedule at this window")
+    steps = sum(lengths) * ring
+    table = prefill_stage._kda_edge_table(
+        sizes, steps, ring=ring, block_tiles=block_tiles
+    )
+    assert table.shape == (9, steps) and table.dtype == jnp.int32
+
+    def schedule(s):
+        return [
+            int(x)
+            for x in prefill_stage._kda_edge_schedule(
+                jnp.int32(s), sizes, ring=ring, block_tiles=block_tiles
+            )
+        ]
+
+    for s in range(steps):
+        assert [int(x) for x in table[:, s]] == schedule(s) + schedule(s + 1)[-2:]
