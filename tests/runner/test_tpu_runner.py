@@ -4679,7 +4679,7 @@ def test_sample_from_logits_float32_noise_preserves_gumbel_tail():
     assert int(out_bf16.item()) == 0
 
 
-def _recording_sampler(record):
+def _recording_sampler(record, record_temps=None):
     """A `sample_from_logits_func` stand-in that calls
     `record(u, (all_greedy, topk_candidates, apply_topk_topp))`, an omitted
     argument taking `TPUModelRunner.sample_from_logits`'s default."""
@@ -4693,6 +4693,8 @@ def _recording_sampler(record):
             arg["u"],
             (arg["all_greedy"], arg["topk_candidates"], arg["apply_topk_topp"]),
         )
+        if record_temps is not None:
+            record_temps(arg["temperatures"])
         return torch.zeros((arg["logits"].shape[0], 1), dtype=torch.int32)
 
     return sample_from_logits
@@ -4703,7 +4705,11 @@ _VOCAB_SIZE = 248320
 
 
 def _precompile_runner(
-    record, speculative_config=None, candidate_blocks=0, num_reqs_paddings=(2,)
+    record,
+    speculative_config=None,
+    candidate_blocks=0,
+    num_reqs_paddings=(2,),
+    record_temps=None,
 ):
     """A runner stand-in for `_precompile_sample_from_logits` that samples
     through `_recording_sampler(record)`. `candidate_blocks` stands for
@@ -4717,7 +4723,7 @@ def _precompile_runner(
             candidate_blocks, _VOCAB_SIZE
         ),
         _precompile_timed=lambda _name: contextlib.nullcontext(),
-        sample_from_logits_func=_recording_sampler(record),
+        sample_from_logits_func=_recording_sampler(record, record_temps=record_temps),
         speculative_config=speculative_config,
     )
 
@@ -4988,8 +4994,15 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
 
     # 1. _precompile_sample_from_logits: the full graph, the no-top-k/top-p
     # graph and the greedy graph.
-    TPUModelRunner._precompile_sample_from_logits(_precompile_runner(record_u_dtype))
+    seen_temp_dtypes: list[torch.dtype] = []
+    precompile_runner = _precompile_runner(
+        record_u_dtype,
+        record_temps=lambda temps: seen_temp_dtypes.append(temps.dtype),
+    )
+    assert precompile_runner._hidden_states_dtype == torch.bfloat16
+    TPUModelRunner._precompile_sample_from_logits(precompile_runner)
     assert seen_u_dtypes == [torch.float32] * 3
+    assert seen_temp_dtypes == [torch.float32] * 3
     seen_u_dtypes.clear()
 
     # 2. _sample_spec_verify_chunk (bonus_u and recover_u)
