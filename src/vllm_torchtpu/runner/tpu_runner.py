@@ -881,6 +881,9 @@ class TPUModelRunner(GPUModelRunner):
         self._packed_step_compiled: frozenset[tuple[int, int, int, torch.dtype]] = (
             frozenset()
         )
+        # (input_ids length, logits length) of every draft-token extraction
+        # compiled at startup; others run as eager ops.
+        self._draft_extract_compiled: frozenset[tuple[int, int]] = frozenset()
         # Sync max_num_blocks_per_req with the underlying GPUInputBatch's
         # block_table capacity if already created during super().__init__().
         # This ensures that calculations derived from max_num_blocks_per_req
@@ -2579,10 +2582,8 @@ class TPUModelRunner(GPUModelRunner):
         # Kept out of the packed program: its logits-row bucket is local to the
         # rank while the token bucket is the DP group's, a pairing warmup cannot
         # enumerate.
-        spec_decode_metadata.draft_token_ids = extract_draft_token_ids(
-            self.input_ids,
-            spec_decode_metadata.final_logits_indices,
-            spec_decode_metadata.target_logits_indices,
+        spec_decode_metadata.draft_token_ids = self._extract_verified_drafts(
+            self.input_ids, spec_decode_metadata
         )
         return seq_lens, query_start_loc, request_distribution
 
@@ -2656,6 +2657,51 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 synchronize_tensors(out)
         self._packed_step_compiled = grid
+
+    def _extract_verified_drafts(
+        self, input_ids: torch.Tensor, metadata: SpecDecodeMetadata
+    ) -> torch.Tensor:
+        """The drafts this step verifies, read from the substituted device
+        `input_ids` (the host copy holds placeholders under async scheduling)."""
+        logits = metadata.final_logits_indices
+        target = metadata.target_logits_indices
+        compiled = (
+            input_ids.dtype == logits.dtype == target.dtype == torch.int32
+            and logits.shape == target.shape
+            and (input_ids.shape[0], logits.shape[0]) in self._draft_extract_compiled
+        )
+        return extract_draft_token_ids(input_ids, logits, target, compiled=compiled)
+
+    # execute_model's grad mode, as for the packed verify step.
+    @torch.no_grad()
+    def _precompile_draft_token_extraction(self) -> None:
+        if not (self.scheduler_config.async_scheduling and self.speculative_config):
+            return
+        # The logits length is padded like a token count and never exceeds the
+        # step's tokens, nor a full verify step of every request.
+        grid = frozenset(
+            (tokens, logits)
+            for tokens in self.num_tokens_paddings
+            for logits in self._verify_step_token_buckets()
+            if logits <= tokens
+        )
+        logger.info("Draft token extraction grid: %d shapes", len(grid))
+        with self._precompile_timed("draft token extraction"):
+            for tokens, logits in grid:
+                # Distinct index tensors: dynamo guards on aliased arguments,
+                # and a step's two index tensors never alias.
+                logits_indices, target_logits_indices = (
+                    torch.zeros(logits, dtype=torch.int32).to(self.device)
+                    for _ in range(2)
+                )
+                out = extract_draft_token_ids(
+                    torch.zeros(tokens, dtype=torch.int32).to(self.device),
+                    logits_indices,
+                    target_logits_indices,
+                    compiled=True,
+                )
+                synchronize_tensors(out)
+        self._draft_extract_compiled = grid
 
     def _flush_disjoint_async_results(self) -> None:
         if self._pre_async_results is None:
@@ -4419,14 +4465,8 @@ class TPUModelRunner(GPUModelRunner):
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0
             ):
-                from vllm_torchtpu.runner.tpu_runner_async_output import (
-                    extract_draft_token_ids,
-                )
-
-                spec_decode_metadata.draft_token_ids = extract_draft_token_ids(
-                    input_ids,
-                    spec_decode_metadata.final_logits_indices,
-                    spec_decode_metadata.target_logits_indices,
+                spec_decode_metadata.draft_token_ids = self._extract_verified_drafts(
+                    input_ids, spec_decode_metadata
                 )
             draft_input_ids_src = input_ids
 
@@ -6783,6 +6823,8 @@ class TPUModelRunner(GPUModelRunner):
                     logger.info("  -- num_tokens: %d, next_len: %d", num_tokens, nlen)
         # The packed verify step embeds this substitution.
         self._precompile_packed_spec_decode_step()
+        # Both verify paths re-read the drafts after the substitution.
+        self._precompile_draft_token_extraction()
 
     def _precompile_rejection_sampler(self) -> None:
         """Warm the spec-decode verify path so it doesn't recompile at runtime.

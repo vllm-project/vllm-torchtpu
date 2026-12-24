@@ -409,15 +409,35 @@ def spec_chunk_next_inputs(
     return fn(next_tokens, drafts, num_draft, rows, num_reqs)
 
 
-def extract_draft_token_ids(
+def _extract_draft_token_ids(
     input_ids: torch.Tensor,
     logits_indices: torch.Tensor,
     target_logits_indices: torch.Tensor,
 ) -> torch.Tensor:
+    return input_ids[logits_indices[target_logits_indices + 1]]
+
+
+_extract_draft_token_ids_compiled = tpu_compile(_extract_draft_token_ids)
+
+
+def extract_draft_token_ids(
+    input_ids: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    compiled: bool = False,
+) -> torch.Tensor:
     """Gather the draft tokens the target just verified, from the (post-async-
     substitution) device ``input_ids``.
+
+    ``compiled`` runs the gathers as one program, for shapes the caller
+    compiled at startup; otherwise they run as eager ops.
     """
-    return input_ids[logits_indices[target_logits_indices + 1]]
+    fn = (
+        _extract_draft_token_ids_compiled
+        if compiled and input_ids.device.type == "tpu"
+        else _extract_draft_token_ids
+    )
+    return fn(input_ids, logits_indices, target_logits_indices)
 
 
 def substitute_placeholder_tokens_(
