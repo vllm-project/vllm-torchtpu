@@ -20,8 +20,7 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smo
 ```
 
 It takes ~2 h 15 min, ~50 min of it D's cold start. Expected (3600 s each, 1,280 users, 16 scored
-chips; 21 slots measured on
-c35dd54cff, 20 on badf128542, 24 on 5e8098a4b6):
+chips; 21 slots measured on c35dd54cff, 20 on badf128542, 24 on 5e8098a4b6):
 
 | `SYS_SLOTS` | M tok/$ | x | TPOT p90 | errors |
 |---|---|---|---|---|
@@ -30,6 +29,17 @@ c35dd54cff, 20 on badf128542, 24 on 5e8098a4b6):
 | 24 | 1,240 | 133.6 | 7.48 ms | 0.14% |
 
 Use 21: its 126 rows fill the 128-row step. 22 slots need the 192-row step, 1.9 ms slower.
+
+Our best point per dollar feeds two D slices from three P hosts (28 scored chips):
+
+```bash
+CLUSTER=cloud-tpu-shared-capacity-cdk K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1120 SYS_SLOTS=21 \
+  bash scripts/dsv41_bench/cdk/pd_run.sh sys32
+```
+
+Users and slots are per D. Each D has its own proxy, client and half of the P ranks, and prints its
+own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s): 1,259 at x 157.2 and 1,246 at
+x 156.6, errors 0.06% and 0.09%; 1,252 for the 28 chips together.
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
 `CLIENT_POD=1` gives the proxy and client a host of their own (at 1,024 users they needed ~75 GiB,

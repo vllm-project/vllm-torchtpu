@@ -17,16 +17,21 @@
 #                   (no P there; not scored), so they never squeeze P
 #   D_TOPO          ep8: D on a v7x-8; dp16: D on a v7x-16 (the       ep8
 #                   RECIPE-dp16 workbench, d16.env)
+#   K_D             D workbenches (dp16); each gets its own proxy, client  1
+#                   and 1/K_D of the P ranks. SYS_USERS and SYS_SLOTS are
+#                   per D, and each D's point is scored on its share
 #   PHASES          p_task.sh phases; SYS_USERS, SYS_SLOTS set its    smoke 1a
 #                   system phase 2, scored on all P and D chips
-#   P_JOB, D_JOB    reuse ready workbenches (P_JOB: the driving host; ""
-#                   one too old to outlive the run is replaced)
+#   P_JOB, D_JOB    reuse ready workbenches (P_JOB: the driving host;  ""
+#                   D_JOB: up to K_D of them); too old ones are replaced
 #   PEER_JOBS       reuse ready workbenches as the other P hosts      ""
 #   D_LATE          1: the proxy takes a D slot only once P answered  1
 #   D_AFFINITY      1: the proxy prefers the D rank caching the prefix 1
 #   P_API_SERVERS, D_API_SERVERS  API server processes per P host / on D 8, 16
 #   BACKEND_KEEPALIVE 1: the proxy reuses pooled P/D connections, which  0
 #                   pins load to the few API servers that accepted them
+#   P_RANKS         "<first> <count>": the only P ranks the proxy uses  "" = all
+#                   (PROXY_P_RANKS); SYS_CHIPS then scores their share  4 x K_P + D's
 #   API_TIMING      1: P and D API servers log per-request timing       0
 #   D_STREAM_INTERVAL tokens per D stream chunk (first and last are sent  16
 #                   at once); every chunk costs the proxy a relay
@@ -40,7 +45,7 @@ name=${1:?usage: pd_run.sh <name>}
 RECIPE=${RECIPE:-shyhuang-dsv41-workbench}
 IMAGE=${IMAGE:-us-central1-docker.pkg.dev/cloud-tpu-inference-test/vllm-tpu-rdna/vllm-torchtpu-dsv41-int@sha256:75b1fa611ea23893ac52124d897152ca9bb523cd2e3772b6ad70b396104d26f0}
 CLUSTER=${CLUSTER:-} MEM=${MEM:-} AGENTX_SECONDS=${AGENTX_SECONDS:-3600} P_USERS=${P_USERS:-800} CDK=${CDK:-cdk} TAGS=${TAGS:-workbench}
-K_P=${K_P:-1} D_TOPO=${D_TOPO:-ep8} PHASES=${PHASES:-smoke 1a} SYS_USERS=${SYS_USERS:-570} SYS_SLOTS=${SYS_SLOTS:-11}
+K_P=${K_P:-1} K_D=${K_D:-1} D_TOPO=${D_TOPO:-ep8} PHASES=${PHASES:-smoke 1a} SYS_USERS=${SYS_USERS:-570} SYS_SLOTS=${SYS_SLOTS:-11}
 case $D_TOPO in
   ep8) D_RECIPE=$RECIPE D_TASK=d_ep8.sh D_CHIPS=4 ;;
   dp16) D_RECIPE=$RECIPE-dp16 D_TASK=d16_task.sh D_CHIPS=8 ;;
@@ -65,8 +70,9 @@ ready() {  # ready <job>: wait <= 60 min for the pod
   local p; for _ in $(seq 360); do p=$(prefix "$1"); [[ -n $p ]] && { echo "$p"; return; }; sleep 10; done
   log "workbench $1 not ready after 60 min" >&2; exit 1
 }
+is_d16() { [[ $D_TOPO == dp16 && " ${ds[*]} " == *" $1 "* ]]; }  # is_d16 <job>: a v7x-16 D
 inbox() {  # inbox <job>: where its pods take tasks (a v7x-16's two pods share the job's)
-  if [[ $1 == "$D_JOB" && $D_TOPO == dp16 ]]; then echo "gs://cloud-devkit/jobs/$1/inbox"; else echo "$(ready "$1")/inbox"; fi
+  if is_d16 "$1"; then echo "gs://cloud-devkit/jobs/$1/inbox"; else echo "$(ready "$1")/inbox"; fi
 }
 queued_after() {  # queued_after <job>: another run's task waits or runs there (sent or started, no rc, not cancelled)
   gcloud storage ls "gs://cloud-devkit/jobs/$1/**" 2>/dev/null | awk -v own="$name-" '
@@ -88,27 +94,30 @@ lives() {  # lives <job>: created recently enough to outlive this run
   local c; c=$($CDK job list -o json | python3 -c "import json,sys; print(next((j['create_time'] for j in json.load(sys.stdin) if j['id'] == sys.argv[1]), ''))" "$1")
   [[ -n $c ]] && (( $(date -d "$c" +%s) + 43200 > $(date +%s) + AGENTX_SECONDS + 5400 ))
 }
-for v in P_JOB D_JOB; do
-  [[ -n ${!v:-} ]] && ! lives "${!v}" && { log "not reusing ${!v}: its 12 h limit ends within this run"; printf -v "$v" ''; }
-done
-read -ra peers <<< "${PEER_JOBS:-}"
-for i in "${!peers[@]}"; do lives "${peers[$i]}" || { log "not reusing ${peers[$i]}: its 12 h limit ends within this run"; unset "peers[$i]"; }; done
-peers=("${peers[@]}")
+reusable() {  # reusable <job>...: those that outlive this run, in one line
+  local j ok=(); for j in "$@"; do if lives "$j"; then ok+=("$j"); else log "not reusing $j: its 12 h limit ends within this run" >&2; fi; done
+  echo "${ok[*]}"
+}
+P_JOB=$(reusable ${P_JOB:-}); read -ra peers <<< "$(reusable ${PEER_JOBS:-})"; read -ra ds <<< "$(reusable ${D_JOB:-})"
 
 created=()
 [[ -n ${P_JOB:-} ]] || { P_JOB=$(create "$RECIPE"); created+=("$P_JOB"); }
-[[ -n ${D_JOB:-} ]] || { D_JOB=$(create "$D_RECIPE"); created+=("$D_JOB"); }
+while (( ${#ds[@]} < K_D )); do j=$(create "$D_RECIPE"); [[ -n $j ]] || break; ds+=("$j"); created+=("$j"); done
 CLIENT_POD=${CLIENT_POD:-0}; n_peers=$(( K_P - 1 + CLIENT_POD ))
 while (( ${#peers[@]} < n_peers )); do j=$(create "$RECIPE"); [[ -n $j ]] || break; peers+=("$j"); created+=("$j"); done
-[[ -n $P_JOB && -n $D_JOB && ${#peers[@]} == "$n_peers" ]] || { log "job create failed"; exit 1; }
-log "HEAD $head, P $P_JOB ${peers[*]}, D $D_JOB ($D_TOPO), image ${IMAGE##*@}, cluster ${CLUSTER:-default}"
+[[ -n $P_JOB && ${#ds[@]} == "$K_D" && ${#peers[@]} == "$n_peers" ]] || { log "job create failed"; exit 1; }
+log "HEAD $head, P $P_JOB ${peers[*]}, D ${ds[*]} ($D_TOPO), image ${IMAGE##*@}, cluster ${CLUSTER:-default}"
 outbox() { echo "gs://cloud-devkit/jobs/$1/outputs/**/outbox/$2"; }  # outbox <job> <task>
 done_glob=$(outbox "$P_JOB" "$name-p")/done
 # A reused workbench keeps an earlier run's outbox under the same task names: its rc, done and
 # d_addr would end this run before it starts.
-for j in "$P_JOB" "$D_JOB" "${peers[@]}"; do gcloud storage rm -r -q "$(outbox "$j" "$name-*")" 2>/dev/null || true; done
+for j in "$P_JOB" "${ds[@]}" "${peers[@]}"; do gcloud storage rm -r -q "$(outbox "$j" "$name-*")" 2>/dev/null || true; done
 d_cmd="D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${D_API_SERVERS:-16} API_TIMING=${API_TIMING:-0} STREAM_INTERVAL=${D_STREAM_INTERVAL:-16} P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
-d_inbox=$(inbox "$D_JOB"); submit "$d_inbox" "$name-d" "$d_cmd"
+d_inbox=() d_globs=
+for i in "${!ds[@]}"; do
+  d_inbox[i]=$(inbox "${ds[$i]}"); submit "${d_inbox[i]}" "$name-d" "$d_cmd"
+  d_globs+="$(outbox "${ds[$i]}" "$name-d")/pd/d_addr "
+done
 peer_globs= peer_inbox=()
 peer_cmd="API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} PHASES=serve P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/p_task.sh"
 for i in "${!peers[@]}"; do
@@ -117,17 +126,18 @@ for i in "${!peers[@]}"; do
 done
 PP=$(ready "$P_JOB")
 submit "$PP/inbox" "$name-p" "D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
-P_SERVE=$(( 1 - CLIENT_POD )) D_LATE=${D_LATE:-1} D_AFFINITY=${D_AFFINITY:-1} BACKEND_KEEPALIVE=${BACKEND_KEEPALIVE:-0} SYS_USERS=$SYS_USERS SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=$(( 4 * K_P + D_CHIPS )) P_PEER_GLOBS='$peer_globs' \
-D_ADDR_GLOB='$(outbox "$D_JOB" "$name-d")/pd/d_addr' bash scripts/dsv41_bench/probes/p_task.sh"
+P_SERVE=$(( 1 - CLIENT_POD )) D_LATE=${D_LATE:-1} D_AFFINITY=${D_AFFINITY:-1} BACKEND_KEEPALIVE=${BACKEND_KEEPALIVE:-0} SYS_USERS=$SYS_USERS SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=${SYS_CHIPS:-$(( (4 * K_P + D_CHIPS * K_D) / K_D ))} P_RANKS='${P_RANKS:-}' P_PEER_GLOBS='$peer_globs' \
+D_ADDR_GLOB='$d_globs' bash scripts/dsv41_bench/probes/p_task.sh"
 log "queued; P startup ~6 min, D ~35 min (v7x-16 cold: ~50), then $PHASES"
 for _ in $(seq 1440); do  # <= 4 h
   gcloud storage cat "$PP/outbox/$name-p/rc" > /dev/null 2>&1 && break
   [[ $(prefix "$P_JOB") == "$PP" ]] || { log "P pod restarted (reclaimed); rerun"; exit 1; }
   # D ended before P did (rc != 0): P would wait 2 h for its address. The workbenches stay up for reuse.
-  if gcloud storage cat "$(outbox "$D_JOB" "$name-d")/rc" 2>/dev/null | grep -qv '^0$'; then
-    for t in "$PP/inbox/$name-p" "$d_inbox/$name-d"; do echo | gcloud storage cp -q - "$t.cancel"; done
-    log "D failed (its outbox has d_server.log); reuse with P_JOB=$P_JOB PEER_JOBS='${peers[*]}' D_JOB=$D_JOB"; exit 1
-  fi
+  for j in "${ds[@]}"; do
+    gcloud storage cat "$(outbox "$j" "$name-d")/rc" 2>/dev/null | grep -qv '^0$' || continue
+    for t in "$PP/inbox/$name-p" "${d_inbox[@]/%//$name-d}"; do echo | gcloud storage cp -q - "$t.cancel"; done
+    log "D failed on $j (its outbox has d_server.log); reuse with P_JOB=$P_JOB PEER_JOBS='${peers[*]}' D_JOB='${ds[*]}'"; exit 1
+  done
   # A reclaimed v7x-8 pod restarts with an empty inbox (a v7x-16's is the job's): hand it its
   # task again; the driving P waits for peers and D long enough for one restart.
   for i in "${!peers[@]}"; do
@@ -135,19 +145,21 @@ for _ in $(seq 1440); do  # <= 4 h
     [[ $j != /inbox && $j != "${peer_inbox[i]}" ]] && { log "P host $i restarted; task resubmitted"; peer_inbox[i]=$j; submit "$j" "$name-p$i" "$peer_cmd"; }
   done
   if [[ $D_TOPO == ep8 ]]; then
-    i=$(prefix "$D_JOB")/inbox
-    [[ $i != /inbox && $i != "$d_inbox" ]] && { log "D pod restarted; task resubmitted"; d_inbox=$i; submit "$i" "$name-d" "$d_cmd"; }
+    for i in "${!ds[@]}"; do
+      j=$(prefix "${ds[$i]}")/inbox
+      [[ $j != /inbox && $j != "${d_inbox[i]}" ]] && { log "D $i restarted; task resubmitted"; d_inbox[i]=$j; submit "$j" "$name-d" "$d_cmd"; }
+    done
   fi
   sleep 10
 done
 out="$PWD/pd-$name"; mkdir -p "$out"
 gcloud storage cp -r -q "$PP/outbox/$name-p/*" "$out/"
 for j in "${created[@]}"; do
-  if [[ $j == "$D_JOB" && $D_TOPO == dp16 ]]; then i="gs://cloud-devkit/jobs/$j/inbox"; else p=$(prefix "$j"); i=${p:+$p/inbox}; fi
+  if is_d16 "$j"; then i="gs://cloud-devkit/jobs/$j/inbox"; else p=$(prefix "$j"); i=${p:+$p/inbox}; fi
   [[ -n $i ]] || continue
   if queued_after "$j"; then log "kept $j: another run queued on it"; else echo | gcloud storage cp -q - "$i/release"; fi
 done
-grep -E 'smoke|window|MISS|PASS' "$out/verdict" || true
+cat "$out/verdict" "$out"/d[0-9]/verdict 2>/dev/null | grep -E 'smoke|window|MISS|PASS' || true
 [[ " $PHASES " == *" 1a "* ]] && python3 "$repo/scripts/dsv41_bench/probes/pd_score.py" "$out/1a"
-[[ " $PHASES " == *" 2 "* ]] && find "$out/2" -name summary.tsv -exec cat {} +  # measured on all chips
+[[ " $PHASES " == *" 2 "* ]] && find "$out" -path '*/2/*' -name summary.tsv -exec cat {} +  # one per D, on its share of the chips
 log "results in $out"

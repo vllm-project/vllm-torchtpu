@@ -773,6 +773,14 @@ _HIT_DIAG = (
 
 _SESSION_AFFINITY_DP = int(os.environ.get("PROXY_SESSION_AFFINITY_DP", "0"))
 _PREFILL_INSTANCES = int(os.environ.get("PROXY_PREFILL_INSTANCES", "1"))
+# PROXY_P_RANKS="<first> <count>" (default: all): the P ranks, counted over all P hosts, this proxy
+# routes to. Two proxies, one per D, then share 3 P hosts at 12 ranks each.
+_P_FIRST, _P_RANKS = (
+    int(n)
+    for n in os.environ.get(
+        "PROXY_P_RANKS", f"0 {max(_SESSION_AFFINITY_DP, 1) * _PREFILL_INSTANCES}"
+    ).split()
+)
 _D_LATE = os.environ.get("PROXY_D_LATE", "0") == "1"  # see _ContextDecodeRouter
 _DECODE_INSTANCES = int(os.environ.get("PROXY_DECODE_INSTANCES", "1"))
 _DECODE_DP = int(os.environ.get("PROXY_DECODE_DP", str(_SESSION_AFFINITY_DP)))
@@ -986,7 +994,7 @@ class _PrefixRouter:
 
 _PREFIX_ROUTER = (
     _PrefixRouter(
-        _SESSION_AFFINITY_DP * _PREFILL_INSTANCES,
+        _P_RANKS,
         int(os.environ.get("PROXY_PREFIX_RANK_TOKENS", "8874043")),
         float(os.environ.get("PROXY_PREFIX_MIGRATE_FACTOR", "0")),
     )
@@ -1262,7 +1270,7 @@ _CONTEXT_ROUTER = (
         _DECODE_DP * _DECODE_INSTANCES,
         _env_int("PROXY_DECODE_SLOTS", 47),
         _env_int("PROXY_DECODE_RANK_TOKENS", 8874043),
-        p_ranks=max(_SESSION_AFFINITY_DP, 1) * _PREFILL_INSTANCES,
+        p_ranks=_P_RANKS,
         p_window=_env_int("PROXY_P_RANK_WINDOW", 0),
         cache_tokens=(
             _env_int("PROXY_DECODE_CACHE_TOKENS", 0)
@@ -1377,7 +1385,7 @@ async def _handle_completions(api: str, request: Request):
         if "X-data-parallel-rank" not in forwarded and _PREFIX_ROUTER is not None:
             routed = _PREFIX_ROUTER.assign(*blocks) if blocks is not None else None
             if routed is not None:
-                forwarded["X-data-parallel-rank"] = str(routed[0] % _SESSION_AFFINITY_DP)
+                forwarded["X-data-parallel-rank"] = str((_P_FIRST + routed[0]) % _SESSION_AFFINITY_DP)
                 session_key = _session_key(req_data)
         elif "X-data-parallel-rank" not in forwarded and _SESSION_ROUTER is not None:
             if (session_key := _session_key(req_data)) is not None:
@@ -1406,7 +1414,9 @@ async def _handle_completions(api: str, request: Request):
 
         # Get the next prefill client in round-robin fashion
         if routed is not None and _PREFIX_ROUTER is not None and _PREFILL_INSTANCES > 1:
-            prefill_client_info = request.app.state.prefill_clients[routed[0] // _SESSION_AFFINITY_DP]
+            prefill_client_info = request.app.state.prefill_clients[
+                (_P_FIRST + routed[0]) // _SESSION_AFFINITY_DP
+            ]
         else:
             prefill_client_info = get_next_client(request.app, "prefill")
         render_endpoint = _render_endpoint_for_api(api)

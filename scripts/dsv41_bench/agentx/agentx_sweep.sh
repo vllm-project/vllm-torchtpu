@@ -94,9 +94,11 @@ if [[ ! -s $tokenizer/tokenizer.json ]]; then
 fi
 if [[ -z ${AGENTX:-} ]]; then
   AGENTX=/root/agentx-venv/bin/agentx
+  exec 9> /tmp/agentx-venv.lock; flock 9  # two clients on one host share the venv
   [[ -x $AGENTX ]] || uv venv -q --clear -p 3.11 /root/agentx-venv >> "$out/stage.log" 2>&1
   # Every run makes the client venv exactly the pinned set, so a venv left in a reused pod cannot drift.
   uv pip sync -q -p /root/agentx-venv/bin/python "$(dirname "$0")/client-lock.txt" >> "$out/stage.log" 2>&1
+  exec 9>&-
 fi
 export HF_HOME=${HF_HOME:-/root/hf-cache}
 "$AGENTX" --version > /dev/null 2>&1 || { log "agentx unavailable"; exit 3; }

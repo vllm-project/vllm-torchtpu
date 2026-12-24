@@ -13,6 +13,9 @@
 #   1b     DCN: D prefix cache salted, 147K-token bases + 1K new tokens, concurrency ramp: GB/s
 #   2      system point: AgentX SYS_USERS users (default 570), n <= SYS_SLOTS (default 11) per D
 #          rank, full output; scored on SYS_CHIPS (default 12: one P host, D v7x-16) (not gated)
+# D_ADDR_GLOB may list several D's globs (3 P hosts for 2 D). Each D then gets its own proxy, client and
+# equal share of the P ranks, and its phases run side by side in $OUT/d<i>: one proxy process fills
+# 80-90% of a core per D. SYS_USERS, SYS_SLOTS and SYS_CHIPS are per D.
 # Every exit writes $OUT/done, which ends D's hold (d_ep8.sh). The proxy runs here, next to P.
 set -uo pipefail
 W=/workspace/vllm-torchtpu
@@ -105,24 +108,21 @@ for g in ${P_PEER_GLOBS:-}; do  # a new or reclaimed peer can take as long as D:
   [[ -n $addr ]] || { log "no peer P at $g"; exit 5; }
   P_HOSTS+=" $(gcloud storage cat "$addr")"
 done
-P_HOSTS=${P_HOSTS# }; P1=${P_HOSTS%% *}  # the first P host's /metrics feeds the reports
+P_HOSTS=${P_HOSTS# }
 log "P hosts: $P_HOSTS"
 
-for _ in $(seq 720); do  # D starts in ~35 min (cold compile: ~50), twice if reclaimed once
-  addr="$(gcloud storage ls "$D_ADDR_GLOB" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10
+D_ADDRS=()
+for g in $D_ADDR_GLOB; do  # D starts in ~35 min (cold compile: ~50), twice if reclaimed once
+  for _ in $(seq 720); do addr="$(gcloud storage ls "$g" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10; done
+  [[ -n $addr ]] || { log "no D address after 120 min"; exit 5; }
+  D_ADDRS+=("$(gcloud storage cat "$addr")")
 done
-[[ -n $addr ]] || { log "no D address after 120 min"; exit 5; }
-read -r D_IP D_PORT D_DP < <(gcloud storage cat "$addr")
-curl -sf --max-time 10 "$D_IP:$D_PORT/health" > /dev/null || { log "D at $D_IP:$D_PORT not healthy"; exit 5; }
-# The proxy's D budget: slots under the largest compiled bucket, 0.85 x a rank's KV tokens
-# (D's log: "TPU KV cache size").
-if [[ $D_DP == 16 ]]; then D_SLOTS=47 D_KV_TOKENS=7607361; else D_SLOTS=39 D_KV_TOKENS=12280000; fi
-D_RANK_TOKENS=$(( D_KV_TOKENS * 85 / 100 ))
-log "D at $D_IP:$D_PORT dp=$D_DP"
+K_D=${#D_ADDRS[@]}
 
 proxy_up() {  # proxy_up <phase> <D slots per rank> <D max tokens, 0 = off> <salt D cache 0|1>
   stop "$PROXY"
-  PREFILL_HOST=$P_HOSTS PROXY_PREFILL_INSTANCES=$(wc -w <<< "$P_HOSTS") DECODE_HOST=$D_IP DECODE_PORT=$D_PORT \
+  [[ -n ${P_RANKS:-} ]] && export PROXY_P_RANKS=$P_RANKS
+  PORT=$PORT PREFILL_HOST=$P_HOSTS PROXY_PREFILL_INSTANCES=$(wc -w <<< "$P_HOSTS") DECODE_HOST=$D_IP DECODE_PORT=$D_PORT \
     PROXY_PYTHON=python3 PROXY_D_LATE="${D_LATE:-0}" \
     PROXY_DECODE_AFFINITY="${D_AFFINITY:-0}" PROXY_DECODE_CACHE_TOKENS="$D_KV_TOKENS" \
     PROXY_BACKEND_KEEPALIVE="${BACKEND_KEEPALIVE:-0}" \
@@ -132,12 +132,12 @@ proxy_up() {  # proxy_up <phase> <D slots per rank> <D max tokens, 0 = off> <sal
     PROXY_DECODE_RANK_TOKENS="$D_RANK_TOKENS" PROXY_DECODE_MAX_TOKENS="$3" PROXY_DECODE_CACHE_SALT="$4" \
     setsid bash "$P/start_proxy.sh" > "$OUT/proxy_$1.log" 2>&1 &
   PROXY=$!
-  for _ in $(seq 60); do curl -sf -o /dev/null localhost:8000/healthcheck && return 0; sleep 2; done
+  for _ in $(seq 60); do curl -sf -o /dev/null localhost:$PORT/healthcheck && return 0; sleep 2; done
   log "proxy for $1 did not start"; exit 5
 }
 agentx() {  # agentx <phase> <users>: InferenceX AgentX replay through the proxy, P's /metrics
   local rpc="http://$P1:8100"; [[ -n ${D_TRACE_AT:-} ]] && rpc="http://$D_IP:$D_PORT"
-  DSV41_SERVER_URL=http://127.0.0.1:8000 AGENTX_METRICS_URL="http://$P1:8100" \
+  DSV41_SERVER_URL=http://127.0.0.1:$PORT AGENTX_METRICS_URL="http://$P1:8100" \
     AGENTX_RPC_URL="$rpc" AGENTX_TRACE_AT="${D_TRACE_AT:-${TRACE_AT:-}}" \
     DSV41_AGENTX_CONC="$2" DSV41_AGENTX_SECONDS="${AGENTX_SECONDS:-3600}" AGENTX_CHIPS="${SYS_CHIPS:-12}" \
     AGENTX_OUT="$OUT/$1" \
@@ -145,42 +145,66 @@ agentx() {  # agentx <phase> <users>: InferenceX AgentX replay through the proxy
   log "phase $1 agentx rc=$?"
 }
 
-for phase in $PHASES; do
-  log "phase $phase start"
-  case $phase in
-    smoke)
-      proxy_up smoke "$D_SLOTS" 0 0
-      for r in 0 $(( D_DP - 1 )); do
-        timeout --kill-after=30 280 python3 -I "$P/pd_logprob_check.py" --tokens 3000 20000 \
-          --offset $(( 100000 + r * 100000 )) --proxy "http://127.0.0.1:8000" --direct "http://$D_IP:$D_PORT" \
-          --decode-rank "$r" --corpus-glob "$W/src/**/*.py" > "$OUT/smoke_rank$r.txt" 2>&1
-      done
-      python3 "$H/bc_report.py" smoke "$OUT"/smoke_rank*.txt | tee -a "$OUT/verdict"
-      (( PIPESTATUS[0] == 0 )) || { log "STOP: DP16 receiver smoke failed"; exit 7; } ;;
-    1a)
-      proxy_up 1a "$D_SLOTS" 64 0
-      agentx 1a "$P_USERS"
-      python3 "$H/bc_report.py" 1a --level "$OUT/1a/agentx/c$P_USERS" --p-log "$OUT/p_server.log" \
-        --mem "$OUT/mem.tsv" | tee -a "$OUT/verdict"
-      (( PIPESTATUS[0] == 2 )) && { log "STOP at 1a"; exit 0; } ;;
-    1b)
-      proxy_up 1b "$D_SLOTS" 1 1
-      mkdir -p "$OUT/1b"
-      timeout --kill-after=30 900 python3 "$H/dcn_load.py" --url http://127.0.0.1:8000 \
-        --steps-out "$OUT/1b/steps.json" > "$OUT/1b/load.log" 2>&1
-      log "phase 1b load rc=$?"
-      python3 "$H/bc_report.py" 1b --p-log "$OUT/p_server.log" --steps "$OUT/1b/steps.json" \
-        | tee -a "$OUT/verdict"
-      (( PIPESTATUS[0] == 2 )) && { log "STOP at 1b: phase 2 skipped"; exit 0; } ;;
-    2)
-      proxy_up 2 "${SYS_SLOTS:-11}" 0 0
-      curl -sf --max-time 30 "$D_IP:$D_PORT/metrics" > "$OUT/d_start.prom"
-      agentx 2 "${SYS_USERS:-570}"
-      curl -sf --max-time 30 "$D_IP:$D_PORT/metrics" > "$OUT/d_end.prom"
-      python3 "$H/bc_report.py" 2 --level "$OUT/2/agentx/c${SYS_USERS:-570}" --proxy-log "$OUT/proxy_2.log" \
-        | tee -a "$OUT/verdict" ;;
-    *) log "unknown phase $phase"; exit 2 ;;
-  esac
-done
+run_phases() {  # run_phases <i>: every phase on D <i>, through a proxy on port 8000 + i
+  local hosts n; read -ra hosts <<< "$P_HOSTS"
+  read -r D_IP D_PORT D_DP <<< "${D_ADDRS[$1]}"; PORT=$(( 8000 + $1 ))
+  if (( K_D > 1 )); then
+    n=$(( ${#hosts[@]} * 8 / K_D )); P_RANKS="$(( $1 * n )) $n" OUT=$OUT/d$1; mkdir -p "$OUT"
+  fi
+  n=${P_RANKS:-0}; P1=${hosts[$(( ${n%% *} / 8 ))]}  # this D's first P host: its /metrics feeds the reports
+  curl -sf --max-time 10 "$D_IP:$D_PORT/health" > /dev/null || { log "D at $D_IP:$D_PORT not healthy"; exit 5; }
+  # The proxy's D budget: slots under the largest compiled bucket, 0.85 x a rank's KV tokens
+  # (D's log: "TPU KV cache size").
+  if [[ $D_DP == 16 ]]; then D_SLOTS=47 D_KV_TOKENS=7607361; else D_SLOTS=39 D_KV_TOKENS=12280000; fi
+  D_RANK_TOKENS=$(( D_KV_TOKENS * 85 / 100 ))
+  log "D at $D_IP:$D_PORT dp=$D_DP, P ranks ${P_RANKS:-all}"
+  for phase in $PHASES; do
+    log "phase $phase start"
+    case $phase in
+      smoke)
+        proxy_up smoke "$D_SLOTS" 0 0
+        for r in 0 $(( D_DP - 1 )); do
+          timeout --kill-after=30 280 python3 -I "$P/pd_logprob_check.py" --tokens 3000 20000 \
+            --offset $(( 100000 + r * 100000 )) --proxy "http://127.0.0.1:$PORT" --direct "http://$D_IP:$D_PORT" \
+            --decode-rank "$r" --corpus-glob "$W/src/**/*.py" > "$OUT/smoke_rank$r.txt" 2>&1
+        done
+        python3 "$H/bc_report.py" smoke "$OUT"/smoke_rank*.txt | tee -a "$OUT/verdict"
+        (( PIPESTATUS[0] == 0 )) || { log "STOP: DP16 receiver smoke failed"; exit 7; } ;;
+      1a)
+        proxy_up 1a "$D_SLOTS" 64 0
+        agentx 1a "$P_USERS"
+        python3 "$H/bc_report.py" 1a --level "$OUT/1a/agentx/c$P_USERS" --p-log "$OUT/p_server.log" \
+          --mem "$OUT/mem.tsv" | tee -a "$OUT/verdict"
+        (( PIPESTATUS[0] == 2 )) && { log "STOP at 1a"; exit 0; } ;;
+      1b)
+        proxy_up 1b "$D_SLOTS" 1 1
+        mkdir -p "$OUT/1b"
+        timeout --kill-after=30 900 python3 "$H/dcn_load.py" --url http://127.0.0.1:$PORT \
+          --steps-out "$OUT/1b/steps.json" > "$OUT/1b/load.log" 2>&1
+        log "phase 1b load rc=$?"
+        python3 "$H/bc_report.py" 1b --p-log "$OUT/p_server.log" --steps "$OUT/1b/steps.json" \
+          | tee -a "$OUT/verdict"
+        (( PIPESTATUS[0] == 2 )) && { log "STOP at 1b: phase 2 skipped"; exit 0; } ;;
+      2)
+        proxy_up 2 "${SYS_SLOTS:-11}" 0 0
+        curl -sf --max-time 30 "$D_IP:$D_PORT/metrics" > "$OUT/d_start.prom"
+        agentx 2 "${SYS_USERS:-570}"
+        curl -sf --max-time 30 "$D_IP:$D_PORT/metrics" > "$OUT/d_end.prom"
+        python3 "$H/bc_report.py" 2 --level "$OUT/2/agentx/c${SYS_USERS:-570}" --proxy-log "$OUT/proxy_2.log" \
+          | tee -a "$OUT/verdict" ;;
+      *) log "unknown phase $phase"; exit 2 ;;
+    esac
+  done
+}
+if (( K_D == 1 )); then
+  run_phases 0
+else
+  runs=() rc=0
+  for i in "${!D_ADDRS[@]}"; do
+    ( trap 'stop "$PROXY"' EXIT; run_phases "$i" ) & runs+=($!)
+  done
+  for i in "${runs[@]}"; do wait "$i" || rc=$?; done
+  (( rc == 0 )) || { log "a D's phases failed (rc $rc)"; exit "$rc"; }
+fi
 log "all phases done"
 exit 0
