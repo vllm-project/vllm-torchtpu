@@ -879,6 +879,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        *,
+        key: str | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -938,8 +940,9 @@ class TpuCompilerAdaptor(CompilerInterface):
                     e,
                 )
         logger.info(
-            "[TpuCompilerAdaptor] Backend call finished: backend=%.3fs "
+            "[TpuCompilerAdaptor] Backend call finished for %s: backend=%.3fs "
             "bundle=%.3fs serializable=%s",
+            key,
             backend_finished - started,
             time.monotonic() - backend_finished,
             entry is not None,
@@ -1018,7 +1021,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         fallback recompile is needed.
         """
         with executable_reload.track_compilation() as compile_tracker:
-            compiled_fn, entry = self._run_backend(graph, example_inputs)
+            compiled_fn, entry = self._run_backend(graph, example_inputs, key=key)
 
         def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
             assert key is not None and save_path is not None
@@ -1099,7 +1102,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         # Recompile from the caller's graph: TpuBackend mutates the graph it
         # compiles, so `graph` is no longer a pristine input.
         fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
-        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs)
+        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs, key=key)
         if saved:
             assert save_path is not None
             saved = save(entry, fallback_graph)
@@ -1510,11 +1513,14 @@ class TpuCompilerAdaptor(CompilerInterface):
                     time.monotonic() - owner_started,
                 )
                 return None
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 logger.info(
-                    "[TpuCompilerAdaptor] Timed out waiting for %s after %.3fs",
+                    "[TpuCompilerAdaptor] Timed out waiting for %s: "
+                    "owner_wait=%.3fs total_wait=%.3fs",
                     owner,
-                    time.monotonic() - owner_started,
+                    now - owner_started,
+                    now - started,
                 )
                 return None
             time.sleep(_PEER_POLL_S)

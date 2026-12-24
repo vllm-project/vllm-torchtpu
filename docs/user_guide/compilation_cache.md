@@ -75,6 +75,25 @@ vllm serve <model> --additional-config '{"tpu_compile": {"fast_compiled_call": t
 
 ## Compilation Debugging & Telemetry
 
+### Startup timings
+
+Use the bucket key or artifact path in `TpuCompilerAdaptor` INFO logs to
+follow a bucket across ranks. All durations are in seconds.
+
+- `Backend call finished`: `backend` includes TorchTPU cache lookups, so
+  it does not measure compilation alone. `bundle` times preparation of the
+  serializable entry. `serializable=True` does not guarantee a successful write.
+- `Saved compiled artifact` reports the write time. `Loaded compiled artifact`
+  separates reading and unpickling (`read_and_unpickle`) from rebuilding the
+  runnable (`rebuild`).
+- `Peer artifact lookup` reports elapsed lookup time when waiting is enabled.
+  `found=True` only means a candidate exists. It may fail the fingerprint
+  check or fail to load. Look for a successful load of that peer path.
+- If a subgroup needs its own artifact, the waiter logs how long it waited
+  for the owner to save it or report failure. On timeout, `total_wait`
+  includes the initial peer lookup and `owner_wait`. A lookup can exhaust
+  the deadline before the owner wait starts.
+
 ### `VLLM_XLA_CHECK_RECOMPILATION` (Runtime Recompilation Detector)
 
 - **Default**: `0` (Disabled)
