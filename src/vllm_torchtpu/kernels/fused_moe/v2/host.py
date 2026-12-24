@@ -1122,25 +1122,85 @@ def shard_token_gather(routing, me, *, shard_stride, rows=None):
     why the upper one is floored at zero. build_routing_tables refuses T = 0
     before any of this; the clip is written so that it would hold on its own.
     """
-    T, K = routing.pair_grid
-    # The token number of each routed pair is a counted repeat, not a
-    # division: pair i belongs to token i // K, which is the token index
-    # broadcast K times. K is the selection width and need not be a power
-    # of two, so this is the spelling that removes the division rather
-    # than the one that shifts it.
-    token_of_pair = jnp.broadcast_to(
-        jnp.arange(T, dtype=jnp.int32)[:, None], (T, K)
-    ).reshape(-1)
     row = (
         local_slab_rows(routing, me, shard_stride=shard_stride)
         if rows is None
         else rows
     )
-    gather_lo, gather_hi = gather_clamp_bounds(T)
     scattered = (
-        jnp.zeros((shard_stride,), jnp.int32).at[row].add(token_of_pair, mode="drop")
+        jnp.zeros((shard_stride,), jnp.int32)
+        .at[row]
+        .add(_token_of_pair(routing), mode="drop")
     )
+    return _clamp_token_gather(routing, scattered)
+
+
+def _token_of_pair(routing):
+    """The token number of each routed pair, [T * K]: a counted repeat, not
+    a division. Pair i belongs to token i // K, which is the token index
+    broadcast K times. K is the selection width and need not be a power of
+    two, so this is the spelling that removes the division rather than the
+    one that shifts it."""
+    T, K = routing.pair_grid
+    return jnp.broadcast_to(jnp.arange(T, dtype=jnp.int32)[:, None], (T, K)).reshape(-1)
+
+
+def _clamp_token_gather(routing, scattered):
+    """`shard_token_gather`'s clamp of the scattered token numbers."""
+    gather_lo, gather_hi = gather_clamp_bounds(routing.pair_grid[0])
     return jnp.clip(scattered, jnp.int32(gather_lo), jnp.int32(gather_hi))
+
+
+def shard_slab_scatter(routing, me, *, shard_stride, rows, scale_bits, absorb):
+    """`shard_token_gather`, the activation scale slab (`act_scale_slab_rows`
+    lane blocks of row-scale bits at `rows`, i32) and `absorb_list_entries`
+    of (slots, values) from ONE scatter: (token gather, flat scale slab or
+    None, (words, ratios) or None), the same values the three scatters give.
+
+    XLA hands each scatter to the SparseCore as its own call and runs a
+    shard's calls there one after another, each issued only once the one
+    before is done; behind the router glue and the shared expert the second
+    and third then wait with the TensorCore idle in front of the fused
+    kernel. One scatter over the concatenated destinations is one call.
+    Each table's own index goes to its section; an index past its table (a
+    pair another shard computes) goes to a distinct position past the end,
+    which the scatter drops, as each table's own scatter drops it.
+    """
+    del me
+    pieces = [(shard_stride, rows, _token_of_pair(routing))]
+    if scale_bits is not None:
+        pieces.append(
+            (act_scale_slab_rows(shard_stride) * HIDDEN_LANE_BLOCK, rows, scale_bits)
+        )
+    if absorb is not None:
+        slots, values = absorb
+        pieces.append(
+            (presum_list_rows(shard_stride) * 2 + slots.shape[0], slots, values)
+        )
+    total = sum(size for size, _, _ in pieces)
+    index, update, start, spill = [], [], 0, total
+    for size, at, value in pieces:
+        n = at.shape[0]
+        past = spill + jnp.arange(n, dtype=jnp.int32)
+        index.append(jnp.where((at >= 0) & (at < size), at + start, past))
+        update.append(value)
+        start += size
+        spill += n
+    flat = (
+        jnp.zeros((total,), jnp.int32)
+        .at[jnp.concatenate(index)]
+        .add(jnp.concatenate(update), mode="drop")
+    )
+    tables, start = [], 0
+    for size, _, _ in pieces:
+        tables.append(flat[start : start + size])
+        start += size
+    token_gather = _clamp_token_gather(routing, tables[0])
+    scale_slab = tables[1] if scale_bits is not None else None
+    entries = None
+    if absorb is not None:
+        entries = _absorb_list_split(tables[-1], shard_stride)
+    return token_gather, scale_slab, entries
 
 
 def expert_visit_list(rows, g_local):
@@ -1397,6 +1457,12 @@ def absorb_list_entries(slots, values, shard_stride):
     runs 4.5x as long."""
     lmax = presum_list_rows(shard_stride)
     entries = jnp.zeros((lmax * 2 + slots.shape[0],), jnp.int32).at[slots].add(values)
+    return _absorb_list_split(entries, shard_stride)
+
+
+def _absorb_list_split(entries, shard_stride):
+    """(words, ratios) of `absorb_list_entries`' scattered entries."""
+    lmax = presum_list_rows(shard_stride)
     return entries[:lmax], lax.bitcast_convert_type(
         entries[lmax : 2 * lmax], jnp.float32
     )

@@ -1150,6 +1150,10 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             and x.shape[0] >= _SP_PRESUM_MIN_TOKENS
             and presum_supported(x.shape[0], topk, slots, _SP_TILE_M, hidden),
             agq_min_local_tokens=_sp_agq_min_local_tokens(),
+            # One SparseCore call for the slab tables: as one each, XLA issues
+            # them one after another behind the shared expert, the second and
+            # third with the TensorCore waiting in front of the kernel.
+            one_scatter=True,
         )
 
     key = (

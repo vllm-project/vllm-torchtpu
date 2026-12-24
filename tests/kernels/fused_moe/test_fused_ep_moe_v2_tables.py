@@ -623,3 +623,111 @@ def test_presum_plan_moves_absorbed_rows_behind_the_pushed_ones(skew):
         assert n[0] == len(entries)
         for i, (_, _, _, word, ratio_i) in enumerate(entries):
             assert words.view(np.uint32)[i] == word and ratios[i] == ratio_i, (me, i)
+
+
+@pytest.mark.parametrize("presum", [False, True], ids=["plain", "presum"])
+@pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
+def test_one_slab_scatter_matches_the_separate_scatters(presum, skew):
+    """`shard_slab_scatter` gives every shard the token gather, the scale slab
+    and the pre-sum list its three scatters give, bit for bit; and drops what
+    lands past a table (an off-shard pair) rather than writing the next."""
+    ep, g_local, t_local, K, tile_m = 8, 4, 64, 4, 128
+    e_total, T = ep * g_local, ep * t_local
+    rng = np.random.default_rng(11 + skew)
+    p = rng.permutation(1.0 / np.arange(1, e_total + 1) ** (1.5 if skew else 0.0))
+    ids = np.stack(
+        [rng.choice(e_total, K, replace=False, p=p / p.sum()) for _ in range(T)]
+    ).astype(np.int32)
+    w = rng.uniform(0.1, 1.0, (T, K)).astype(np.float32)
+    ids[3], w[3] = e_total, 0.0  # a row that routes nowhere
+    block = host.routing_block(t_local, K)
+    blocks = jnp.asarray(ids.reshape(-1, block))
+    rows_by_dest = _presum_oracle(ids, w, ep, g_local, t_local)[0]
+    absorbed, offset, ratio = host.presum_absorbed(
+        blocks,
+        jnp.asarray(w.reshape(-1, block)),
+        jnp.asarray(rows_by_dest),
+        e_total=e_total,
+        ep=ep,
+        t_local=t_local,
+        topk=K,
+    )
+    stride = host.ragged_stride_bound(T, K, e_total, tile_m)
+    scale_bits = jnp.asarray(rng.integers(1, 1 << 30, T * K).astype(np.int32))
+    scale_len = host.act_scale_slab_rows(stride) * host.HIDDEN_LANE_BLOCK
+    for me in range(ep):
+        local = blocks[me * t_local * K // block : (me + 1) * t_local * K // block]
+        gathered = host.GatheredPairs(
+            expert_blocks=blocks,
+            local_blocks=local,
+            block_hist=host.pair_block_hist(local, e_total),
+            rows_by_dest=jnp.asarray(rows_by_dest),
+            n_tokens=T,
+            topk=K,
+        )
+        r = host.build_routing_tables_sharded(
+            None,
+            me,
+            gathered=gathered,
+            absorbed=absorbed if presum else None,
+            e_total=e_total,
+            ep=ep,
+            t_local=t_local,
+            block=block,
+            tile_m=tile_m,
+            shard_stride=stride,
+        )
+        rows = host.local_slab_rows(r, me, shard_stride=stride)
+        absorb = None
+        if presum:
+            transport = host.shard_transport_tables_in_blocks(
+                r, me, e_total=e_total, ep=ep
+            )
+            expert_rows, slab_base = host.shard_expert_slabs(
+                r, me, e_total=e_total, ep=ep
+            )
+            _, slots, values = host.shard_absorb_list(
+                r,
+                me,
+                blocks,
+                offset,
+                ratio,
+                rows,
+                expert_rows,
+                slab_base,
+                transport[2],
+                e_total=e_total,
+                ep=ep,
+                t_local=t_local,
+                topk=K,
+                shard_stride=stride,
+            )
+            absorb = (slots, values)
+        token, scale, entries = host.shard_slab_scatter(
+            r, me, shard_stride=stride, rows=rows, scale_bits=scale_bits, absorb=absorb
+        )
+        assert int(np.asarray(rows).max()) >= scale_len  # off-shard pairs to drop
+        np.testing.assert_array_equal(
+            np.asarray(token),
+            np.asarray(host.shard_token_gather(r, me, shard_stride=stride, rows=rows)),
+            err_msg=f"shard {me}, token gather",
+        )
+        np.testing.assert_array_equal(
+            np.asarray(scale),
+            np.asarray(
+                jnp.zeros((scale_len,), jnp.int32).at[rows].add(scale_bits, mode="drop")
+            ),
+            err_msg=f"shard {me}, scale slab",
+        )
+        if presum:
+            for got, want in zip(entries, host.absorb_list_entries(*absorb, stride)):
+                np.testing.assert_array_equal(
+                    np.asarray(got), np.asarray(want), err_msg=f"shard {me}, list"
+                )
+        else:
+            assert entries is None
+        token_only = host.shard_slab_scatter(
+            r, me, shard_stride=stride, rows=rows, scale_bits=None, absorb=None
+        )
+        np.testing.assert_array_equal(np.asarray(token_only[0]), np.asarray(token))
+        assert token_only[1] is None and token_only[2] is None

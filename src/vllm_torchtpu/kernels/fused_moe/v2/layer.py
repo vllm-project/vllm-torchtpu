@@ -51,6 +51,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     shard_count_vector,
     shard_expert_slabs,
     shard_push_tables_in_rows,
+    shard_slab_scatter,
     shard_token_gather,
     shard_transport_tables_in_blocks,
     token_gather_window_rows,
@@ -341,6 +342,7 @@ def fused_ep_moe_v2(
     tail_barrier=True,
     presum_rows=False,
     agq_min_local_tokens=AGQ_MIN_LOCAL_TOKENS,
+    one_scatter=False,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -427,6 +429,9 @@ def fused_ep_moe_v2(
     agq_min_local_tokens: the local tokens from which the slab scatters
     wait for the activation all-gather (`AGQ_MIN_LOCAL_TOKENS`); None never
     makes them wait.
+    one_scatter builds the token gather, the activation scale slab and the
+    pre-sum list in one scatter (`host.shard_slab_scatter`) rather than one
+    each: the same tables in one SparseCore call.
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -874,11 +879,24 @@ def fused_ep_moe_v2(
             slab_row, scale_bits, q_g, absorb = lax.optimization_barrier(
                 (slab_row, scale_bits, q_g, absorb)
             )
-        if absorb is not None:
-            absorb = (absorb[0], *absorb_list_entries(*absorb[1:], ragged_stride))
-        token_gather = shard_token_gather(
-            routing, me, shard_stride=ragged_stride, rows=slab_row
-        )
+        scale_flat = None
+        if one_scatter:
+            token_gather, scale_flat, entries = shard_slab_scatter(
+                routing,
+                me,
+                shard_stride=ragged_stride,
+                rows=slab_row,
+                scale_bits=scale_bits,
+                absorb=None if absorb is None else absorb[1:],
+            )
+            if absorb is not None:
+                absorb = (absorb[0], *cast(tuple, entries))
+        else:
+            if absorb is not None:
+                absorb = (absorb[0], *absorb_list_entries(*absorb[1:], ragged_stride))
+            token_gather = shard_token_gather(
+                routing, me, shard_stride=ragged_stride, rows=slab_row
+            )
         if gather_positions is not None:
             # The rows were gathered in another order than the mesh's, so
             # token t -- row t % t_local of shard t // t_local -- sits in the
@@ -911,12 +929,15 @@ def fused_ep_moe_v2(
         # either way.
         if form.quantized_activations:
             scale_rows = act_scale_slab_rows(ragged_stride)
-            scale_slab = lax.bitcast_convert_type(
-                jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
-                .at[slab_row]
-                .add(scale_bits, mode="drop"),
-                jnp.float32,
-            ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
+            if scale_flat is None:
+                scale_flat = (
+                    jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
+                    .at[slab_row]
+                    .add(scale_bits, mode="drop")
+                )
+            scale_slab = lax.bitcast_convert_type(scale_flat, jnp.float32).reshape(
+                scale_rows, HIDDEN_LANE_BLOCK
+            )
         else:
             scale_slab = None
         expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_total, ep=ep)
@@ -1160,6 +1181,7 @@ def fused_ep_moe_v2(
         bool(tail_barrier),
         bool(presum_rows),
         fence_scatters,
+        bool(one_scatter),
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),
