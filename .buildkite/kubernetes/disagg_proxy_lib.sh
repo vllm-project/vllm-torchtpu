@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The proxy in front of a 1P1D disaggregated pair, sourced by the pair's client
-# pod (disagg_benchmark.sh). start_disagg_proxy sets proxy_pid, which
-# require_proxy reads.
+# The proxy in front of a 1P1D disaggregated pair and the BigQuery upload gate,
+# both sourced by the pair's client pod (disagg_benchmark.sh).
+# start_disagg_proxy sets proxy_pid, which require_proxy reads.
 
 # start_disagg_proxy <prefill_host> <decode_host> <engine_port> <proxy_port> \
 #   [ready_timeout_secs]
@@ -67,4 +67,13 @@ require_proxy() {
   kill -0 "$proxy_pid" 2>/dev/null && return 0
   echo "ERROR: the proxy (pid $proxy_pid) exited; nothing can reach the engines."
   exit 1
+}
+
+# Succeeds only when BQ_UPLOAD=1, the build is not a PR, and it is on main or
+# outside Buildkite (BUILDKITE_BRANCH unset, a manual run). The benchmark cells
+# and the accuracy rows share it, so both reach BigQuery or neither does.
+should_upload_bq() {
+  [ "${BQ_UPLOAD:-0}" = "1" ] \
+    && [ "${BUILDKITE_PULL_REQUEST:-false}" = "false" ] \
+    && { [ -z "${BUILDKITE_BRANCH:-}" ] || [ "$BUILDKITE_BRANCH" = "main" ]; }
 }
