@@ -163,3 +163,27 @@ def test_slot_weights_follow_the_table():
 
     np.testing.assert_allclose(moe(new), ref)
     assert not np.allclose(moe(old), ref)
+
+
+def _schedule(first: int, steps: int, idle: set[int] = frozenset()) -> list[int]:
+    """Steps at which a host-only Rebalancer stub rebalances."""
+    rb = eplb.Rebalancer.__new__(eplb.Rebalancer)
+    rb.layers = {
+        3: SimpleNamespace(**{eplb.LOAD_ATTR: torch.ones(4, dtype=torch.int32)})
+    }
+    rb.steps = 0
+    rb.next_at = rb.gap = max(1, first)
+    fired = []
+    rb.rebalance = lambda: fired.append(rb.steps)
+    for step in range(1, steps + 1):
+        rb.on_step(min_tokens_across_dp=0 if step in idle else 1)
+    assert getattr(rb.layers[3], eplb.LOAD_ATTR).sum() == 0  # warmup counts dropped
+    return fired
+
+
+def test_rebalance_gaps_double_up_to_the_interval(monkeypatch):
+    monkeypatch.setenv("TPU_EPLB_INTERVAL", "2000")
+    assert _schedule(200, 9000) == [200, 600, 1400, 3000, 5000, 7000, 9000]
+    assert _schedule(0, 8) == [1, 3, 7]
+    # A due rebalance waits for a step where every rank has tokens.
+    assert _schedule(200, 700, idle={200, 201}) == [202, 602]

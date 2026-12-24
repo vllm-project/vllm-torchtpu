@@ -279,11 +279,13 @@ class Rebalancer:
         self._mesh = mesh
         self._ops: dict[tuple, object] = {}
         self.steps = 0
-        self.next_at = envs.TPU_EPLB_FIRST_STEP
+        # Rebalance early and often while the traffic mix settles, then
+        # less: the gap starts at the first step and doubles up to the cap.
+        self.next_at = self.gap = max(1, envs.TPU_EPLB_FIRST_STEP)
         self.epoch = 0
         logger.info(
             "TPU_EPLB armed: %d MoE layers, %d experts over %d EP ranks, %d slots "
-            "per rank, first rebalance at step %d, then every %d steps",
+            "per rank, first rebalance at step %d, gaps doubling to %d steps",
             len(layers),
             self.num_experts,
             self.ep,
@@ -356,7 +358,8 @@ class Rebalancer:
                 getattr(layer, LOAD_ATTR).zero_()
         self.steps += 1
         if self.steps >= self.next_at and min_tokens_across_dp > 0:
-            self.next_at = self.steps + envs.TPU_EPLB_INTERVAL
+            self.gap = min(2 * self.gap, envs.TPU_EPLB_INTERVAL)
+            self.next_at = self.steps + self.gap
             self.rebalance()
 
     def _read_loads(self) -> dict[int, np.ndarray]:

@@ -964,8 +964,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # holding copies of busy experts. Each costs one expert's weights per
     # layer, taken from the KV cache.
     "TPU_EPLB_EXTRA_SLOTS": env_int("TPU_EPLB_EXTRA_SLOTS", 0),
-    # Engine steps of served traffic counted before the first rebalance, and
-    # between rebalances after it.
+    # Engine steps of served traffic counted before the first rebalance; the
+    # gap between rebalances then doubles from it up to TPU_EPLB_INTERVAL.
     "TPU_EPLB_FIRST_STEP": env_int("TPU_EPLB_FIRST_STEP", 200),
     "TPU_EPLB_INTERVAL": env_int("TPU_EPLB_INTERVAL", 2000),
     # A layer moves only if its busiest rank's load falls by this fraction.
