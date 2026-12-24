@@ -601,3 +601,44 @@ def test_minimax_nvfp4_dummy_load_format_skips_zero_scale_inversion(
     )
     method.process_weights_after_loading(layer)
     assert super_calls == [layer]
+
+
+def test_minimax_nvfp4_non_dummy_vllm_config_inverts_scales(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a non-dummy vllm_config (real checkpoint load), scales are inverted."""
+    from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
+    from vllm_torchtpu.models.minimax_m3 import quant as quant_mod
+
+    layer = _FakeRoutedExperts(num_experts=2, activation="silu", use_ep=True)
+    layer.w13_weight_scale_2 = torch.nn.Parameter(
+        torch.tensor([[2.0, 4.0], [8.0, 16.0]], dtype=torch.float32),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale_2 = torch.nn.Parameter(
+        torch.tensor([2.0, 4.0], dtype=torch.float32), requires_grad=False
+    )
+    method = VllmMiniMaxNvfp4MoEMethod(VllmMxfp8Config(), layer.moe_config)
+    auto_cfg = SimpleNamespace(load_config=SimpleNamespace(load_format="auto"))
+    super_calls: list[object] = []
+
+    monkeypatch.setattr(quant_mod, "get_current_vllm_config_or_none", lambda: auto_cfg)
+    monkeypatch.setattr(
+        VllmNvfp4MoEMethod,
+        "process_weights_after_loading",
+        lambda self, lyr: super_calls.append(lyr),
+    )
+    method.process_weights_after_loading(layer)
+    assert super_calls == [layer]
+    torch.testing.assert_close(
+        layer.w13_weight_scale_2.data,
+        torch.tensor([[0.5, 0.25], [0.125, 0.0625]], dtype=torch.float32),
+        rtol=0.0,
+        atol=0.0,
+    )
+    torch.testing.assert_close(
+        layer.w2_weight_scale_2.data,
+        torch.tensor([0.5, 0.25], dtype=torch.float32),
+        rtol=0.0,
+        atol=0.0,
+    )

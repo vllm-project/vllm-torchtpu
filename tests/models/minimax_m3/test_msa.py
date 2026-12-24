@@ -216,16 +216,23 @@ def test_msa_short_sequence_matches_exact_dense_causal(
         init_blocks=0,
         scale=128**-0.5,
     )
+    pallas_calls = 0
+
+    def _counting_ref(*args, **kw):
+        nonlocal pallas_calls
+        pallas_calls += 1
+        return _exact_block_sparse_reference(*args, **kw)
+
     if num_tokens >= 128:
         monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
         monkeypatch.setattr(pltpu, "get_tpu_info", lambda: _FAKE_V7X_TPU_INFO)
-        monkeypatch.setattr(
-            msa_mod, "pallas_prefill_sparse_attn", _exact_block_sparse_reference
-        )
+        monkeypatch.setattr(msa_mod, "pallas_prefill_sparse_attn", _counting_ref)
 
     new_main, new_idx, out = jax.jit(
         lambda *a: msa_mod._msa_paged_attention_jax(*a, **kwargs)
     )(*inputs)
+    if num_tokens >= 128:
+        assert pallas_calls > 0
 
     q, k, v = inputs[0], inputs[1], inputs[2]
     ref = _naive_dense_causal_attention(
@@ -353,14 +360,20 @@ def test_msa_mixed_chunked_prefill_zero_tail_truncation(
     )(*inputs)
 
     # 2. Mixed-batch Pallas dispatch path (mock TPU backend + CPU reference kernel)
+    pallas_calls = 0
+
+    def _counting_ref(*args, **kw):
+        nonlocal pallas_calls
+        pallas_calls += 1
+        return _exact_block_sparse_reference(*args, **kw)
+
     monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: _FAKE_V7X_TPU_INFO)
-    monkeypatch.setattr(
-        msa_mod, "pallas_prefill_sparse_attn", _exact_block_sparse_reference
-    )
+    monkeypatch.setattr(msa_mod, "pallas_prefill_sparse_attn", _counting_ref)
     got_main, got_idx, got_out = jax.jit(
         lambda *a: msa_mod._msa_paged_attention_jax(*a, **kwargs)
     )(*inputs)
+    assert pallas_calls > 0
 
     valid_tokens = sum(n for _, n in req_specs)
     got_valid = np.asarray(got_out[:valid_tokens], dtype=np.float32)
@@ -540,11 +553,19 @@ def test_msa_prefill_stage1_512_subtiles_cpu(
         scale=128**-0.5,
     )
     ref_main, ref_idx, ref_out = msa_mod._msa_paged_attention_jax(*inputs, **kwargs)
+    pallas_calls = 0
+
+    def _counting_ref(*args, **kw):
+        nonlocal pallas_calls
+        pallas_calls += 1
+        return _exact_block_sparse_reference(*args, **kw)
+
     with monkeypatch.context() as mp:
         mp.setattr(jax, "default_backend", lambda: "tpu")
         mp.setattr(pltpu, "get_tpu_info", lambda: _FAKE_V7X_TPU_INFO)
-        mp.setattr(msa_mod, "pallas_prefill_sparse_attn", _exact_block_sparse_reference)
+        mp.setattr(msa_mod, "pallas_prefill_sparse_attn", _counting_ref)
         got_main, got_idx, got_out = msa_mod._msa_paged_attention_jax(*inputs, **kwargs)
+    assert pallas_calls > 0
 
     valid_tokens = sum(n for _, n in req_specs)
     np.testing.assert_allclose(
@@ -591,6 +612,8 @@ def test_pallas_prefill_smem_guard_falls_back_when_exceeding_capacity(
     def _fail_if_pallas(*args, **kw):
         raise AssertionError("Pallas prefill must fall back when SMEM budget overflows")
 
+    warnings_logged: list[tuple[object, ...]] = []
+
     with monkeypatch.context() as mp:
         mp.setattr(jax, "default_backend", lambda: "tpu")
         mp.setattr(
@@ -601,8 +624,22 @@ def test_pallas_prefill_smem_guard_falls_back_when_exceeding_capacity(
             ),
         )
         mp.setattr(msa_mod, "pallas_prefill_sparse_attn", _fail_if_pallas)
+        mp.setattr(
+            msa_mod.logger,
+            "warning_once",
+            lambda *args: warnings_logged.append(args),
+        )
         got_main, got_idx, got_out = msa_mod._msa_paged_attention_jax(*inputs, **kwargs)
 
+    assert len(warnings_logged) == 1
+    assert "SMEM" in str(warnings_logged[0][0])
+    assert warnings_logged[0][1:] == (
+        msa_mod._pallas_prefill_smem_bytes(1, 128, 4),
+        0,
+        1,
+        128,
+        4,
+    )
     np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
     np.testing.assert_array_equal(np.asarray(got_main), np.asarray(ref_main))
     np.testing.assert_array_equal(np.asarray(got_idx), np.asarray(ref_idx))

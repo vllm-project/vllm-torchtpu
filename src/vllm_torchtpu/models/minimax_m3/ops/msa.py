@@ -18,7 +18,8 @@ selects causal top-k pages via the block-max indexer (with `local_blocks=1`,
 `init_blocks=0`), and executes causal attention across all sequence lengths:
 - Decode / small batch (`num_tokens <= 64`): parallel JAX vmap over tokens.
 - Prefill (`num_tokens >= 128`, BF16 KV on TPU): Pallas block-sparse
-  FlashAttention kernel, plus vmap for small mixed-batch tails.
+  FlashAttention kernel (falling back to the JAX tile scan when scalar-prefetch
+  tables exceed the TPU SMEM budget), plus vmap for small mixed-batch tails.
 
 Reference semantics: upstream `vllm@v0.34.0`
 `vllm/models/minimax_m3/common/{indexer.py,sparse_attention.py}`.
@@ -32,9 +33,12 @@ import torch
 from jax.experimental.pallas import tpu as pltpu
 from torch.tpu import pallas
 
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels.msa_prefill import (
     pallas_prefill_sparse_attn,
 )
+
+logger = init_logger(__name__)
 
 _LOCAL_BLOCK_PRIORITY = 1e29
 _INIT_BLOCK_PRIORITY = 1e30
@@ -347,7 +351,7 @@ def _msa_paged_attention_jax(
         return main_pool, index_pool, out
 
     # 3. Prefill path on TPU (BF16 KV): Pallas for >=64-token requests + vmap tails.
-    can_pallas_prefill = (
+    pallas_shape_eligible = (
         num_tokens >= 128
         and num_tokens % 128 == 0
         and block_size == 128
@@ -360,9 +364,25 @@ def _msa_paged_attention_jax(
         and main_pool.shape[3] == 2
         and main_pool.shape[4] == 128
         and jax.default_backend() == "tpu"
-        and _pallas_prefill_smem_bytes(num_kv_heads, num_tokens, max_blocks)
-        <= int(pltpu.get_tpu_info().smem_capacity_bytes) - _PALLAS_SMEM_HEADROOM_BYTES
     )
+    can_pallas_prefill = False
+    if pallas_shape_eligible:
+        smem_needed = _pallas_prefill_smem_bytes(num_kv_heads, num_tokens, max_blocks)
+        smem_budget = (
+            int(pltpu.get_tpu_info().smem_capacity_bytes) - _PALLAS_SMEM_HEADROOM_BYTES
+        )
+        can_pallas_prefill = smem_needed <= smem_budget
+        if not can_pallas_prefill:
+            logger.warning_once(
+                "MiniMax-M3.1 MSA Pallas prefill scalar prefetch requires %d B "
+                "SMEM (budget %d B) for num_kv_heads=%d, num_tokens=%d, "
+                "max_blocks=%d; falling back to JAX tile scan.",
+                smem_needed,
+                smem_budget,
+                num_kv_heads,
+                num_tokens,
+                max_blocks,
+            )
     if can_pallas_prefill:
 
         def _run_pallas_for_req(target_req: jax.Array) -> jax.Array:
@@ -502,7 +522,8 @@ def _msa_paged_attention_jax(
         out = jax.lax.cond(jnp.any(tail_mask), _run_tail_tokens, lambda o: o, out_acc)
         return main_pool, index_pool, out
 
-    # 4. Non-Pallas large-bucket fallback (CPU / FP8 KV): vectorized tile scan.
+    # 4. Non-Pallas large-bucket fallback (CPU / FP8 KV / SMEM overflow):
+    # vectorized tile scan.
     tile_sz = 64 if num_tokens % 64 == 0 else num_tokens
     n_tiles = num_tokens // tile_sz
 
