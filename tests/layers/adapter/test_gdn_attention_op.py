@@ -14,6 +14,8 @@
 
 import functools
 import re
+import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -104,6 +106,17 @@ def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
         mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="float32"
     )
     return attn
+
+
+# A GDN kernel wrapper module whose kernel takes options of its own (shared
+# features `gdn_kernel_options` and `gdn_pooled_kernel_options`).
+_OPTIONS_MODULE = "_gdn_kernel_options_test_wrapper"
+
+
+def _options_module(monkeypatch):
+    module = types.ModuleType(_OPTIONS_MODULE)
+    monkeypatch.setitem(sys.modules, _OPTIONS_MODULE, module)
+    return module
 
 
 def _qwen38_gdn_attn(prefix: str, *, tp_size: int = 1):
@@ -618,6 +631,100 @@ class TestVllmGatedDeltaNetAttention:
             "pallas::gdn_attention_language_model_model_layers_30_linear_attn"
         )
         assert fake_jax_op.register_fake.call_count == 2
+
+    def test_ops_pass_no_kernel_options_by_default(self, cpu_vllm_config_context):
+        """kernels/gdn/v3 takes no options of its own: both ops hand the
+        kernel none."""
+        attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+        attn.num_spec = 3
+        built = {}
+
+        def fake_jax_op(name, wrapped_fn, **_kwargs):
+            built[name] = wrapped_fn
+            return MagicMock()
+
+        with (
+            set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "pallas.jax_op",
+                side_effect=fake_jax_op,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "gdn_attention_pooled_core_tpu",
+            ) as mock_core,
+        ):
+            attn._build_gdn_op()
+            attn._build_pooled_gdn_op()
+            (pooled_fn,) = [
+                fn
+                for name, fn in built.items()
+                if name.startswith("pallas::gdn_attention_pooled_")
+            ]
+            pooled_fn(*([MagicMock()] * 12))
+
+        (dense_fn,) = [
+            fn
+            for name, fn in built.items()
+            if not name.startswith("pallas::gdn_attention_pooled_")
+        ]
+        assert dense_fn.keywords["kernel_options"] == ()
+        assert mock_core.call_args.kwargs["kernel_options"] == ()
+
+    def test_ops_bake_in_the_kernel_options(self, cpu_vllm_config_context, monkeypatch):
+        """Each op passes its own options from the shared features to the
+        kernel; the options are part of the pooled op's key."""
+        _options_module(monkeypatch)
+        turn_on(
+            monkeypatch,
+            gdn_kernel_module=_OPTIONS_MODULE,
+            gdn_kernel_options=(("on", True),),
+            gdn_pooled_kernel_options=(("pooled_only", True),),
+        )
+        attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+        attn.num_spec = 3
+        built = {}
+
+        def fake_jax_op(name, wrapped_fn, **_kwargs):
+            built[name] = wrapped_fn
+            return MagicMock()
+
+        with (
+            set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "pallas.jax_op",
+                side_effect=fake_jax_op,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "gdn_attention_pooled_core_tpu",
+            ) as mock_core,
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "get_shared_mamba_jax_op",
+                wraps=gdn_attention_op.get_shared_mamba_jax_op,
+            ) as shared_op,
+        ):
+            attn._build_gdn_op()
+            attn._build_pooled_gdn_op()
+            (pooled_fn,) = [
+                fn
+                for name, fn in built.items()
+                if name.startswith("pallas::gdn_attention_pooled_")
+            ]
+            pooled_fn(*([MagicMock()] * 12))
+
+        (dense_fn,) = [
+            fn
+            for name, fn in built.items()
+            if not name.startswith("pallas::gdn_attention_pooled_")
+        ]
+        assert dense_fn.keywords["kernel_options"] == (("on", True),)
+        pooled_options = (("on", True), ("pooled_only", True))
+        assert mock_core.call_args.kwargs["kernel_options"] == pooled_options
+        assert shared_op.call_args.args[1][-2:] == (_OPTIONS_MODULE, pooled_options)
 
     @patch(
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_pcp_world_size",

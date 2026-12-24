@@ -68,6 +68,18 @@ class SharedFeatures:
     # (models/qwen3_5/README.md, "GDN kernel copy").
     gdn_kernel_module: str = "vllm_torchtpu.kernels.gdn.v3.wrapper"
 
+    # More keyword arguments of the `gdn_kernel_module`'s `fused_conv1d_gdn`,
+    # as (name, value) pairs: the dense and pooled GDN ops pass
+    # `gdn_kernel_options`, the pooled op also `gdn_pooled_kernel_options`
+    # (`layers/core/gdn_attention.gdn_kernel_options`). A model directory sets
+    # them only with a `gdn_kernel_module` whose kernel takes them.
+    # Off by default: kernels/gdn/v3 takes none. TODO(yinlin09): removed once
+    # the kernel paths they select move into kernels/gdn/v3 and a same-rig
+    # decode A/B of Qwen3.5 with MTP on v7x and v6e shows no step slower with
+    # them on.
+    gdn_kernel_options: tuple = ()
+    gdn_pooled_kernel_options: tuple = ()
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
