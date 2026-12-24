@@ -1191,6 +1191,15 @@ def _build_fused_ep_moe_kernel(
                 def _(b=b):
                     weight_starts(visit_sm[b], b)
 
+            if starts_next_weights:
+                # Every later visit has its weights started by the one before;
+                # the first's go out here, ahead of the entry barrier and the
+                # first tile's priming, rather than at that visit's head.
+
+                @pl.when(n_visit > 0)
+                def _():
+                    weight_starts(visit_sm[0], 0)
+
         prologue()
         _all_pairs_barrier(ep)
 
@@ -1386,48 +1395,58 @@ def _build_fused_ep_moe_kernel(
                     token_gather_sem1,
                 ).wait()
 
-        def lhs_issue_tile(row_base, live_blocks, slot, gather_slot, gather_offset):
-            """Issue one tile's activations using a resident index window."""
-
-            def issue_from(gather_smem):
-                def issue_block(i, _):
-                    """Fetch eight token rows of block i by their numbers."""
-                    for r in range(ROWBLK):
-                        token = gather_smem[gather_offset + i * ROWBLK + r]
-                        pltpu.make_async_copy(
-                            lhs_hbm.at[token],
-                            lhs_row(slot, i * ROWBLK + r),
-                            lhs_sems.at[slot],
-                        ).start()
-                    return _
-
-                lax.fori_loop(0, live_blocks, issue_block, jnp.int32(0))
-
-            @pl.when(gather_slot == 0)
-            def _():
-                issue_from(token_gather_sm0)
-
-            @pl.when(gather_slot == 1)
-            def _():
-                issue_from(token_gather_sm1)
-
-            if has_act_scale:
-                # ls rides along on the same sem. The slab is the dense
-                # lane-block view of one f32 per row, so a tile's window is
-                # the sublanes its rows fall in, not a row range.
-                assert ls_hbm is not None and ls_vm is not None
-                pltpu.make_async_copy(
-                    ls_hbm.at[pl.ds(row_base // HIDDEN_LANE_BLOCK, ls_window_rows)],
-                    ls_vm.at[slot],
-                    lhs_sems.at[slot],
-                ).start()
-
         def lhs_row(slot, row):
             """Where staged token row `row` of slot `slot` lands."""
             if word_rows is None:
                 return lhs_vm.at[slot, row]
             words, stride = word_rows
             return lhs_vm.at[slot, pl.ds(pl.multiple_of(row * stride, stride), words)]
+
+        def lhs_issue_tile(
+            row_base, live_blocks, slot, gather_slot, gather_offset, active=True
+        ):
+            """Issue one tile's activations using a resident index window,
+            when ``active``.
+
+            Straight-line, predicated starts rather than a loop: a loop is a
+            block of its own, so the row starts would run alone; unrolled,
+            `compute_tile` emits the next tile's inside the tile body, where
+            they issue under the matmul stream."""
+            # Every index first: the window reads are in bounds for any
+            # live count (`host.token_gather_window_rows`), and read ahead of
+            # the starts they do not wait behind them.
+            tokens = [
+                jnp.where(
+                    gather_slot == 0,
+                    token_gather_sm0[gather_offset + row],
+                    token_gather_sm1[gather_offset + row],
+                )
+                for row in range(tile_m)
+            ]
+            for i in range(tile_blocks):
+
+                @pl.when(jnp.logical_and(active, i < live_blocks))
+                def _(i=i):
+                    for r in range(ROWBLK):
+                        pltpu.make_async_copy(
+                            lhs_hbm.at[tokens[i * ROWBLK + r]],
+                            lhs_row(slot, i * ROWBLK + r),
+                            lhs_sems.at[slot],
+                        ).start()
+
+            if has_act_scale:
+                # ls rides along on the same sem. The slab is the dense
+                # lane-block view of one f32 per row, so a tile's window is
+                # the sublanes its rows fall in, not a row range.
+                assert ls_hbm is not None and ls_vm is not None
+
+                @pl.when(active)
+                def _():
+                    pltpu.make_async_copy(
+                        ls_hbm.at[pl.ds(row_base // HIDDEN_LANE_BLOCK, ls_window_rows)],
+                        ls_vm.at[slot],
+                        lhs_sems.at[slot],
+                    ).start()
 
         def lhs_ready_tile(live_rows, slot):
             """Wait the token rows and the scale window of one tile."""
@@ -1501,23 +1520,17 @@ def _build_fused_ep_moe_kernel(
             def _():
                 _rows_wait(send_scl_sems.at[parity], cscl_hbm, subs)
 
-        def prime_expert(e, lhs_slot, wslot, window_started):
-            """Prime expert ``e``'s metadata and first activation tile.
+        def prime_expert(e, lhs_slot, wslot):
+            """Prime the first visited expert ``e``'s first activation tile.
 
-            ``wslot`` is the scalar-memory slot this expert's group-zero index
-            window lives in -- a global alternation rather than a per-expert
-            one, so the previous expert can start it a tile early; that early
-            start is what ``window_started`` reports, and then only the wait
-            is owed. The window is a bare HBM round trip, and issued here it
-            is the one arrival at an expert's head with nothing behind it.
+            ``wslot`` is the scalar-memory slot its group-zero index window
+            lives in. Every later visit's first tile and windows go out under
+            the visit before it (`tile_body`).
             """
             rows = expert_rows_sm[e]
             slab_base = expert_base_sm[e]
 
-            @pl.when(jnp.logical_not(window_started))
-            def _():
-                issue_gather_window(slab_base, wslot)
-
+            issue_gather_window(slab_base, wslot)
             wait_gather_window(slab_base, wslot)
             _, shift = gather_dma_coords(slab_base)
             lhs_issue_tile(
@@ -1634,15 +1647,6 @@ def _build_fused_ep_moe_kernel(
                 # they have all retired by the loop's back edge, which is
                 # before this.
                 weight_starts(e, slot)
-            if starts_next_weights:
-                # Every later visit had its weights started by the one before,
-                # which is the whole point; the first has nobody to start them
-                # for it.
-
-                @pl.when(visit_i == 0)
-                def _():
-                    weight_starts(e, slot)
-
             weight_waits(e, slot)
             if presum_rows:
                 # The first visit holds no absorber (an absorber is visited
@@ -1870,14 +1874,22 @@ def _build_fused_ep_moe_kernel(
                 lhs_ready_tile(live_rows, parity)
                 other_parity = jnp.int32(1) - parity
 
-                @pl.when(t + 1 < n_tiles)
-                def _():
-                    next_t = t + 1
-                    next_group = next_t // gather_tiles
-                    next_within = lax.rem(next_t, jnp.int32(gather_tiles))
-                    next_group_slot = lax.rem(wslot + next_group, jnp.int32(2))
-                    next_group_base = slab_base + next_group * gather_payload_rows
+                has_next = t + 1 < n_tiles
+                next_t = t + 1
+                next_group = next_t // gather_tiles
+                next_within = lax.rem(next_t, jnp.int32(gather_tiles))
+                next_group_slot = lax.rem(wslot + next_group, jnp.int32(2))
+                next_group_base = slab_base + next_group * gather_payload_rows
+                # The next visit's first tile is this visit's last tile's
+                # "next tile": its rows go out under this tile's matmuls,
+                # exactly as a tile of the same visit's do.
+                has_next_visit = visit_i + 1 < n_visit
+                to_next_visit = jnp.logical_and(t + 1 == n_tiles, has_next_visit)
+                nxt = visit_sm[jnp.minimum(visit_i + 1, n_visit - 1)]
+                nxt_base, nxt_rows = expert_base_sm[nxt], expert_rows_sm[nxt]
 
+                @pl.when(has_next)
+                def _():
                     # The next group's window was issued when the previous
                     # group became current. Wait only at the boundary, then
                     # reuse the retired slot for the following group before
@@ -1894,23 +1906,64 @@ def _build_fused_ep_moe_kernel(
                                 jnp.int32(1) - next_group_slot,
                             )
 
-                    _, next_shift = gather_dma_coords(next_group_base)
-                    next_rows = jnp.minimum(rows - next_t * tile_m, tile_m)
-                    lhs_issue_tile(
-                        slab_base + next_t * tile_m,
-                        next_rows // ROWBLK,
-                        other_parity,
-                        next_group_slot,
-                        next_shift + next_within * tile_m,
-                    )
+                        # This visit's last group has begun: the slot it
+                        # leaves takes the next visit's first window, which
+                        # then has a whole tile to land.
+                        @pl.when(
+                            jnp.logical_and(
+                                following * gather_tiles >= n_tiles, has_next_visit
+                            )
+                        )
+                        def _():
+                            issue_gather_window(
+                                nxt_base, jnp.int32(1) - next_group_slot
+                            )
 
-                # The next expert's index window, a tile early. This is the
-                # only arrival the kernel waits for with nothing issued
-                # behind it, so a tile of compute is what it costs to hide.
-                @pl.when(jnp.logical_and(t + 1 == n_tiles, visit_i + 1 < n_visit))
+                # The slot this visit's last group retired takes, ahead of the
+                # next visit's first tile, either that visit's second window
+                # or, when it has only one group (so no boundary of its own
+                # to issue the one after it at), the visit after's first.
+                nxt2 = visit_sm[jnp.minimum(visit_i + 2, n_visit - 1)]
+                nxt_one_group = nxt_rows <= gather_payload_rows
+
+                @pl.when(jnp.logical_and(to_next_visit, jnp.logical_not(nxt_one_group)))
                 def _():
                     issue_gather_window(
-                        expert_base_sm[visit_sm[visit_i + 1]], next_wslot
+                        nxt_base + gather_payload_rows, jnp.int32(1) - next_wslot
+                    )
+
+                @pl.when(to_next_visit & nxt_one_group & (visit_i + 2 < n_visit))
+                def _():
+                    issue_gather_window(expert_base_sm[nxt2], jnp.int32(1) - next_wslot)
+
+                def wait_next_visit_window():
+                    """At the tile body's head, beside its other barrier: the
+                    next visit's first window, which `issue_next_rows` reads."""
+
+                    @pl.when(to_next_visit)
+                    def _():
+                        wait_gather_window(nxt_base, next_wslot)
+
+                def issue_next_rows():
+                    """The next tile's token rows -- this visit's tile t+1 or
+                    the next visit's first -- into the other slot, under this
+                    tile's matmuls (`compute_tile` calls it)."""
+                    _, next_shift = gather_dma_coords(next_group_base)
+                    _, nxt_shift = gather_dma_coords(nxt_base)
+                    lhs_issue_tile(
+                        jnp.where(has_next, slab_base + next_t * tile_m, nxt_base),
+                        jnp.where(
+                            has_next,
+                            jnp.minimum(rows - next_t * tile_m, tile_m),
+                            jnp.minimum(nxt_rows, tile_m),
+                        )
+                        // ROWBLK,
+                        other_parity,
+                        jnp.where(has_next, next_group_slot, next_wslot),
+                        jnp.where(
+                            has_next, next_shift + next_within * tile_m, nxt_shift
+                        ),
+                        jnp.logical_or(has_next, to_next_visit),
                     )
 
                 if presum_rows:
@@ -1940,8 +1993,8 @@ def _build_fused_ep_moe_kernel(
                     # A partner's expert ran in an earlier visit, and every
                     # visit drains its commits (`drain_commits`) before the
                     # next one starts, so its row is in the slab. Issued
-                    # behind the next tile's token rows, and never before
-                    # this visit (`prime_expert` runs ahead of that drain).
+                    # here, never before this visit: the rows this visit's
+                    # first tile primed went out ahead of that drain.
                     @pl.when(first_chunk > 0)
                     def _():
                         issue_partners(absorb_lo, first_chunk)
@@ -1962,6 +2015,7 @@ def _build_fused_ep_moe_kernel(
                         # the first chunks' requantization instead of running
                         # alone in front of them.
                         _slab_waiter(e, slot, first_tile)(w1_copy, 0)
+                    wait_next_visit_window()
                     if word_rows is None:
                         act_rows = (
                             lhs_vm[parity] if full else lhs_vm[parity, pl.ds(0, height)]
@@ -1975,6 +2029,8 @@ def _build_fused_ep_moe_kernel(
                         if has_act_scale
                         else None
                     )
+                    # Behind this tile's reads of its own slot.
+                    issue_next_rows()
                     w1b_row = (
                         cast(jax.Ref, w1b_vm)[pl.ds(e, 1), :] if has_w1_bias else None
                     )
@@ -2197,22 +2253,9 @@ def _build_fused_ep_moe_kernel(
                         w2s_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
                     w2_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
 
-            # Cross-expert lookahead: prime the next visited expert's first
-            # activation tile before this expert's commit drain and push. Its
-            # index window went out on the last tile, so this is the wait and
-            # not the round trip. Empty experts are absent from the visit list.
-            tiles_done = carry[0]
-
-            @pl.when(visit_i + 1 < n_visit)
-            def _():
-                nxt = visit_sm[visit_i + 1]
-                prime_expert(
-                    nxt,
-                    lax.rem(tiles_done, jnp.int32(OUT_PARITIES)),
-                    next_wslot,
-                    jnp.bool_(True),
-                )
-
+            # The next visited expert's first tile and windows went out under
+            # this expert's last tile (`issue_next_rows`). Empty experts are
+            # absent from the visit list.
             return carry[:-1] + (next_wslot,)
 
         def drain_commits(carried):
@@ -2249,7 +2292,21 @@ def _build_fused_ep_moe_kernel(
 
         @pl.when(n_visit > 0)
         def _():
-            prime_expert(visit_sm[0], jnp.int32(0), jnp.int32(0), jnp.bool_(False))
+            prime_expert(visit_sm[0], jnp.int32(0), jnp.int32(0))
+
+        # A one-group first visit has no boundary to issue the second visit's
+        # window at (`tile_body`): the slot its second group would have used
+        # takes it. (One local expert has no second visit, and visit_sm[1]
+        # would be a static out-of-bounds read.)
+        if g_local > 1:
+
+            @pl.when(
+                jnp.logical_and(
+                    n_visit > 1, expert_rows_sm[visit_sm[0]] <= gather_payload_rows
+                )
+            )
+            def _():
+                issue_gather_window(expert_base_sm[visit_sm[1]], jnp.int32(1))
 
         def push_rows(e, lo, hi=None):
             """Push the rows of expert e's remote runs that fall in its slab
