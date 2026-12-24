@@ -117,11 +117,11 @@ def _force_cleanup(server: subprocess.Popen, token: str) -> None:
 @pytest.mark.spawns_tpu_workers
 def test_ray_dp_serve(local_tpu_chip_count, tmp_path):
     if (
-        local_tpu_chip_count != 4
+        local_tpu_chip_count < 4
         or "," in os.getenv("TPU_WORKER_HOSTNAMES", "")
         or int(os.getenv("TPU_NUM_HOSTS", "1")) > 1
     ):
-        pytest.skip("Ray DP=2 × TP=2 requires a single four-chip host")
+        pytest.skip("Ray DP=2 × TP=2 requires at least four chips on one host")
 
     # psutil reads /proc PIDs and signals them in the current PID namespace.
     # Nested namespaces can assign the same numeric PID at multiple levels.

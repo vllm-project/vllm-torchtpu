@@ -139,6 +139,8 @@ Manual runs of `Qwen/Qwen3-0.6B` used DP=2 × TP=2 on one host and
 DP=2 × TP=4 across two hosts. With prefix caching enabled, both engines
 served requests from a batch of eight concurrent identical greedy prompts
 and shut down cleanly in each run. These observations cover only those runs.
+These runs used the default multiprocessing executor. Ray DP actors with
+`TPU_MULTIHOST_BACKEND=ray` still need hardware validation.
 MoE and expert parallelism (EP) still need hardware validation.
 
 Known limitations:
