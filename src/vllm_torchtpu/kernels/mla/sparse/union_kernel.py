@@ -427,16 +427,16 @@ def _sc_bitset_dedup_body(
     page_mask = page_size - 1
     page_is_po2 = (page_size & (page_size - 1)) == 0
 
-    mask_lo = scratch["mask_lo"]  # u32[window_size]
-    mask_hi = scratch.get("mask_hi")  # u32[window_size] or None
+    mask_lo = scratch["mask_lo"]  # i32[window_size]
+    mask_hi = scratch.get("mask_hi")  # i32[window_size] or None
     topk_buf = scratch["topk_buf"]  # i32[topk]
     pt_buf = scratch["pt_buf"]  # i32[padded_pps]
     seq_buf = scratch["seq_buf"]  # i32[chunk_q]
     rmax_buf = scratch["rmax_buf"]  # i32[chunk_q]
     meta_buf = scratch["meta_buf"]  # i32[16]
     f_phys = scratch["f_phys"]  # i32[flush_size + 16]
-    f_lo = scratch["f_lo"]  # u32[flush_size + 16]
-    f_hi = scratch.get("f_hi")  # u32[flush_size + 16] or None
+    f_lo = scratch["f_lo"]  # i32[flush_size + 16]
+    f_hi = scratch.get("f_hi")  # i32[flush_size + 16] or None
     len_buf = scratch["len_buf"]  # i32[16]
     dma_sem = scratch["dma_sem"]  # DMA((1,))
 
@@ -532,26 +532,24 @@ def _sc_bitset_dedup_body(
                 w_hi = w_lo + window_size
 
                 # 1. Clear bitset table.
-                z_u32 = jnp.zeros((lanes,), jnp.uint32)
+                z_i32 = jnp.zeros((lanes,), jnp.int32)
 
                 def _clear(vi):
-                    mask_lo[pl.ds(vi * lanes, lanes)] = z_u32
+                    mask_lo[pl.ds(vi * lanes, lanes)] = z_i32
                     if use_hi:
                         assert mask_hi is not None
-                        mask_hi[pl.ds(vi * lanes, lanes)] = z_u32
+                        mask_hi[pl.ds(vi * lanes, lanes)] = z_i32
 
                 plsc.parallel_loop(0, win_vecs, unroll=8)(_clear)
 
                 # 2. Scatter each query's bit into mask_lo / mask_hi.
                 def _scatter_q(q_i, _):
                     _copy_in(topk_hbm_ref.at[c, q_i], topk_buf)
-                    q_u32 = q_i.astype(jnp.uint32)
                     if use_hi:
                         is_hi_q = q_i >= 32
-                        bit_val = jnp.uint32(1) << jnp.where(
-                            is_hi_q, q_u32 - jnp.uint32(32), q_u32
-                        )
-                        bit_vec = jnp.full((lanes,), bit_val, jnp.uint32)
+                        shift = jnp.where(is_hi_q, q_i - jnp.int32(32), q_i)
+                        bit_val = lax.shift_left(jnp.int32(1), shift)
+                        bit_vec = jnp.full((lanes,), bit_val, jnp.int32)
 
                         def _sc_lo(vi):
                             idx = topk_buf[pl.ds(vi * lanes, lanes)]
@@ -575,7 +573,9 @@ def _sc_bitset_dedup_body(
                             lambda: plsc.parallel_loop(0, topk_vecs, unroll=4)(_sc_hi)
                         )
                     else:
-                        bit_vec = jnp.full((lanes,), jnp.uint32(1) << q_u32, jnp.uint32)
+                        bit_vec = jnp.full(
+                            (lanes,), lax.shift_left(jnp.int32(1), q_i), jnp.int32
+                        )
 
                         def _sc_only_lo(vi):
                             idx = topk_buf[pl.ds(vi * lanes, lanes)]
@@ -667,25 +667,25 @@ def _sc_bitset_dedup_body(
         def _flush_tail():
             # Zero the unused part of the final flush_size block so masks are 0.
             pad_end = ((final_cnt + lanes - 1) // lanes) * lanes
-            z_u32 = jnp.zeros((lanes,), jnp.uint32)
+            z_i32 = jnp.zeros((lanes,), jnp.int32)
             # Zero any lanes in [final_cnt, pad_end) and remaining flush block.
             tail_vec = pad_end - lanes
             lane_mask = (tail_vec + lax.iota(jnp.int32, lanes)) < final_cnt
             f_lo[pl.ds(tail_vec, lanes)] = jnp.where(
-                lane_mask, f_lo[pl.ds(tail_vec, lanes)], z_u32
+                lane_mask, f_lo[pl.ds(tail_vec, lanes)], z_i32
             )
             if use_hi:
                 assert f_hi is not None
                 f_hi[pl.ds(tail_vec, lanes)] = jnp.where(
-                    lane_mask, f_hi[pl.ds(tail_vec, lanes)], z_u32
+                    lane_mask, f_hi[pl.ds(tail_vec, lanes)], z_i32
                 )
 
             def _zero_rest(vi):
                 off = vi * lanes
-                f_lo[pl.ds(off, lanes)] = z_u32
+                f_lo[pl.ds(off, lanes)] = z_i32
                 if use_hi:
                     assert f_hi is not None
-                    f_hi[pl.ds(off, lanes)] = z_u32
+                    f_hi[pl.ds(off, lanes)] = z_i32
 
             lax.fori_loop(pad_end // lanes, flush_size // lanes, _zero_rest, 0)
 
@@ -781,20 +781,20 @@ def _prepare_union_plan_sc(
 
     window_size = UNION_SC_WINDOW
     scratch_types: dict[str, Any] = {
-        "mask_lo": pltpu.VMEM((window_size,), jnp.uint32),
+        "mask_lo": pltpu.VMEM((window_size,), jnp.int32),
         "topk_buf": pltpu.VMEM((topk,), jnp.int32),
         "pt_buf": pltpu.VMEM((padded_pps,), jnp.int32),
         "seq_buf": pltpu.VMEM((chunk_q,), jnp.int32),
         "rmax_buf": pltpu.VMEM((chunk_q,), jnp.int32),
         "meta_buf": pltpu.VMEM((lanes,), jnp.int32),
         "f_phys": pltpu.VMEM((flush_size + lanes,), jnp.int32),
-        "f_lo": pltpu.VMEM((flush_size + lanes,), jnp.uint32),
+        "f_lo": pltpu.VMEM((flush_size + lanes,), jnp.int32),
         "len_buf": pltpu.VMEM((lanes,), jnp.int32),
         "dma_sem": pltpu.SemaphoreType.DMA((1,)),
     }
     if use_hi:
-        scratch_types["mask_hi"] = pltpu.VMEM((window_size,), jnp.uint32)
-        scratch_types["f_hi"] = pltpu.VMEM((flush_size + lanes,), jnp.uint32)
+        scratch_types["mask_hi"] = pltpu.VMEM((window_size,), jnp.int32)
+        scratch_types["f_hi"] = pltpu.VMEM((flush_size + lanes,), jnp.int32)
 
     meta_vec = jnp.full((lanes,), jnp.asarray(token_end, jnp.int32), dtype=jnp.int32)
     topk_3d = topk_indices.reshape(num_chunks, chunk_q, topk)
@@ -816,12 +816,12 @@ def _prepare_union_plan_sc(
         padded_pps=padded_pps,
         use_hi=use_hi,
     )
-    out_phys, out_lo, out_hi, out_lens_vec = core_map_helper.kernel(
+    out_phys, out_lo_i32, out_hi_i32, out_lens_vec = core_map_helper.kernel(
         body,
         out_type=(
             jax.ShapeDtypeStruct((num_chunks, u_cap), jnp.int32),
-            jax.ShapeDtypeStruct((num_chunks, u_cap), jnp.uint32),
-            jax.ShapeDtypeStruct((num_chunks, u_cap if use_hi else lanes), jnp.uint32),
+            jax.ShapeDtypeStruct((num_chunks, u_cap), jnp.int32),
+            jax.ShapeDtypeStruct((num_chunks, u_cap if use_hi else lanes), jnp.int32),
             jax.ShapeDtypeStruct((num_chunks, lanes), jnp.int32),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -834,6 +834,8 @@ def _prepare_union_plan_sc(
         name=f"sc_mla_union_bitset_cq{chunk_q}_w{window_size}_cap{u_cap}",
     )(topk_3d, page_table, seq_ids, row_max_2d, meta_vec)
 
+    out_lo = lax.bitcast_convert_type(out_lo_i32, jnp.uint32)
+    out_hi = lax.bitcast_convert_type(out_hi_i32, jnp.uint32)
     u_lens = out_lens_vec[:, 0]
 
     # Hash tail slots past u_lens[c] across physical cache rows & zero masks.
