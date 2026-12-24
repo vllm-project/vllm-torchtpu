@@ -697,6 +697,9 @@ def test_the_accuracy_suites_pass_through_the_router(tmp_path, make_gateway):
     assert "'KUBE_DISAGG'" in proc.stdout, proc.stdout
     assert '"device_type": "tpu7x-2x2x1"' in proc.stdout, proc.stdout
     assert "unknown-device" not in proc.stdout, proc.stdout
+    # The manifest's BQ_UPLOAD=0 holds back both the cells and the accuracy rows.
+    assert not _cmd_args(calls, "parse_gke_results.py")
+    assert "=== Skipping BigQuery upload ===" in proc.stdout, proc.stdout
     assert _cmd_args(calls, "buildkite-agent")[-1] == [
         "artifact",
         "upload",
@@ -713,6 +716,8 @@ _BQ_GATE = [
     pytest.param({**_UPLOADS, "BUILDKITE_PULL_REQUEST": "123"}, False, id="pr"),
     pytest.param({**_UPLOADS, "BUILDKITE_BRANCH": "dev"}, False, id="non-main-branch"),
     pytest.param(_MAIN, False, id="bq-upload-unset"),
+    # The manifest's default.
+    pytest.param({**_UPLOADS, "BQ_UPLOAD": "0"}, False, id="bq-upload-0"),
 ]
 
 
