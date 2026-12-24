@@ -164,6 +164,25 @@ def _reset_ep_device_placement():
 
 
 @pytest.fixture(autouse=True)
+def _reset_model_all_reduce():
+    """`install_model_all_reduce` keeps the installed all-reduce for the rest
+    of the process, and the TPU compile cache key names it. Start and end
+    every test with none installed.
+
+    Resets directly instead of through `monkeypatch`, for the reason given in
+    `_reset_ep_device_placement`."""
+
+    def reset():
+        comm = sys.modules.get("vllm_torchtpu.distributed.tpu_communicator")
+        if comm is not None:
+            comm._model_all_reduce = None
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.fixture(autouse=True)
 def _reset_model_features():
     """`model_features.configure` keeps the first config with a model for the
     rest of the process, and `TpuPlatform.check_and_update_config` and
