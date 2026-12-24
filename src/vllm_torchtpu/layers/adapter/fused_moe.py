@@ -365,12 +365,6 @@ def fused_moe_gmm(
 _fused_moe_shared_kernel_cache: dict[tuple, Callable] = {}
 
 
-def _num_rows(hidden_states: torch.Tensor) -> int:
-    """Token rows of e4m3 hidden rows, which may come as int32 words
-    [T / 4, H] (TPU_MINIMAX_M3_SP_FFN_WORDS, fused_moe_func)."""
-    return hidden_states.shape[0] * (4 if hidden_states.dtype == torch.int32 else 1)
-
-
 def _get_fused_moe_shared_custom_op(
     *,
     topk: int,
@@ -430,9 +424,11 @@ def _get_fused_moe_shared_custom_op(
     def _fake(hidden_states, *args, **kwargs):
         return torch.empty_like(hidden_states)
 
-    def _fake_e4m3(hidden_q8, *args, **kwargs):
+    def _fake_e4m3(hidden_q8, hidden_row_scale, *args, **kwargs):
+        # The rows count is the scales': e4m3 rows may come as int32 words
+        # [T / 4, H] (TPU_MINIMAX_M3_SP_FFN_WORDS, fused_moe_func's rows_dtype).
         return hidden_q8.new_empty(
-            (_num_rows(hidden_q8), hidden_q8.shape[1]), dtype=torch.bfloat16
+            (hidden_row_scale.shape[0], hidden_q8.shape[1]), dtype=torch.bfloat16
         )
 
     op.register_fake(_fake_e4m3 if e4m3_rows else _fake)
@@ -1136,11 +1132,12 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
         input_partition_specs=specs,
         output_partition_specs=P(axis),
     )
-    op.register_fake(
-        lambda x, *args: x.new_empty(
-            (_num_rows(x) // n, x.shape[1]), dtype=torch.bfloat16
-        )
-    )
+    def fake(x, *args):
+        # e4m3 rows may come as int32 words: count rows by the scales (args[0]).
+        rows = args[0].shape[0] if e4m3_rows else x.shape[0]
+        return x.new_empty((rows // n, x.shape[1]), dtype=torch.bfloat16)
+
+    op.register_fake(fake)
     _fused_moe_shared_rs_cache[cache_key] = op
 
 

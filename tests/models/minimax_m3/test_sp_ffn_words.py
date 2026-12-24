@@ -179,9 +179,13 @@ class _Routed(nn.Module):
         super().__init__()
         self.bias = _p(16)
         self.quant_method = self
+        self.rows_ready = True
 
     def route_select(self, layer, x, logits):
         return torch.ops.sp_ffn_words_test.route(x, logits, self.bias)
+
+    def e4m3_rows_ready(self, layer, hidden_size):
+        return self.rows_ready
 
 
 def _meta_layer(gate_up_scale_first=False):
@@ -312,6 +316,10 @@ def test_words_keep_placeholders(monkeypatch, armed):
     monkeypatch.setattr(envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", 4 * 8192, raising=False)
     assert not layer._ffn_words(shard, shard)  # a one-hot permute step
     monkeypatch.setattr(envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", 2048, raising=False)
+    routed = layer.block_sparse_moe.experts.routed_experts
+    routed.rows_ready = False
+    assert not layer._ffn_words(shard, shard)  # the routed layer takes bf16 rows
+    routed.rows_ready = True
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_SP_FFN_WORDS", False, raising=False)
     assert not layer._ffn_words(shard, shard)
 
@@ -319,3 +327,37 @@ def test_words_keep_placeholders(monkeypatch, armed):
 def test_reordered_read_is_caught(monkeypatch, armed):
     traces = _traces(monkeypatch, _meta_layer(gate_up_scale_first=True), (4096,))
     assert compare(traces[0], traces[1]) is not None
+
+
+def test_nvfp4_e4m3_rows_ready(monkeypatch):
+    """The routed method's layer conditions for e4m3 rows: EP, the e4m3-rows
+    op prebuilt, native fp4 weights over unpadded hidden rows."""
+    from vllm_torchtpu.layers.adapter.quantization import nvfp4
+
+    method = object.__new__(nvfp4.VllmNvfp4MoEMethod)
+    method._tpu_activation_str = "swigluoai"
+    prebuilt = {"ready": True}
+    monkeypatch.setattr(
+        nvfp4, "fused_moe_shared_e4m3_ready", lambda **kw: prebuilt["ready"]
+    )
+    fp4 = torch.float4_e2m1fn_x2
+
+    def layer(**kw):
+        attrs = dict(
+            _experts_start=torch.zeros((), dtype=torch.int32),
+            moe_config=types.SimpleNamespace(experts_per_token=4),
+            w13_weight=torch.empty((2, 256, 64), dtype=fp4),
+            w2_weight=torch.empty((2, 32, 128), dtype=fp4),
+            w13_weight_scale=None,
+            w2_weight_scale=None,
+        )
+        attrs.update(kw)
+        return types.SimpleNamespace(**attrs)
+
+    assert method.e4m3_rows_ready(layer(), 256)
+    assert not method.e4m3_rows_ready(layer(), 512)  # padded hidden rows
+    assert not method.e4m3_rows_ready(layer(_experts_start=None), 256)  # no EP
+    bad = torch.empty((2, 256, 64), dtype=torch.uint8)
+    assert not method.e4m3_rows_ready(layer(w13_weight=bad), 256)  # packed carrier
+    prebuilt["ready"] = False
+    assert not method.e4m3_rows_ready(layer(), 256)

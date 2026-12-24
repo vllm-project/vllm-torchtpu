@@ -817,6 +817,32 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 armed, parts=parts, e4m3_rows=e4m3_rows, **statics
             )
 
+    def e4m3_rows_ready(self, layer: RoutedExperts, hidden_size: int) -> bool:
+        """Whether `apply_monolithic_shared` hands e4m3 rows (or their int32
+        words, TPU_MINIMAX_M3_SP_FFN_WORDS) as they are to the routed experts
+        on a step `fused_moe_gmm.e4m3_lhs_step` admits: the e4m3-rows op
+        prebuilt, expert parallelism, and `fused_moe_gmm._e4m3_lhs_applies`'
+        layer conditions (native fp4 weights over unpadded hidden rows; this
+        method has no biases and no rhs_quant_dtype). Reads dtypes and
+        shapes only (a trace's graph inputs follow first use)."""
+        layer = cast("TpuRoutedExperts", layer)
+        activation_str = self._tpu_activation_str
+        if activation_str is None or layer._experts_start is None:
+            return False
+        if not fused_moe_shared_e4m3_ready(
+            topk=layer.moe_config.experts_per_token,
+            activation=activation_str,
+            use_ep=True,
+            tp_dense=moe_tp_dense.active(layer),
+            native_experts=moe_redundant.native_experts(layer),
+            stacked=mkb_layout.ep_row(layer) is not None,
+        ):
+            return False
+        w13, w2 = mkb_layout.ep_operands(layer)[:2]
+        fp4 = torch.float4_e2m1fn_x2
+        # K-major [..., K, N]: the contracting (hidden) dim is the second last.
+        return w13.dtype == fp4 and w2.dtype == fp4 and w13.shape[-2] == hidden_size
+
     def apply_monolithic_shared(
         self,
         layer: RoutedExperts,
