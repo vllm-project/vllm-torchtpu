@@ -972,6 +972,11 @@ def _build_fused_ep_moe_kernel(
             "presum_rows reads partner rows back from the contribution slab: "
             "it takes commit_slab"
         )
+    # A slab build pushes tile t - 1 from the slab at tile t's down-slab wait
+    # (`tile_body`), a barrier the streamed body already has, rather than at
+    # tile t + 1's head: by then the commit has long landed, and the wire
+    # gets the rows most of a tile sooner. Only a streamed body has that wait.
+    pushes_mid_tile = not push_from_vmem and streams_weights
     presum_chunk = host.PRESUM_ROWS_PER_CHUNK
     presum_lmax = host.presum_list_rows(ragged_rows_alloc) if presum_rows else 0
     # An unquantized wire's scale mirror only carries ones (wire_row_and_scale),
@@ -1250,7 +1255,7 @@ def _build_fused_ep_moe_kernel(
 
             return start
 
-        def _slab_waiter(expert, slot, first_tile):
+        def _slab_waiter(expert, slot, first_tile, at_down=None):
             """`(copy, block) -> ()`: land the slab that block `block` opens,
             on the expert's first tile.
 
@@ -1261,7 +1266,9 @@ def _build_fused_ep_moe_kernel(
             anything: a later tile of the same expert reads a slab that is
             already whole, which is why the wait is predicated rather than
             issued per tile. A predicated wait is still a scheduling barrier
-            on every tile, which is why where it sits matters.
+            on every tile, which is why where it sits matters. `at_down`
+            runs right behind the down slab's wait, on every tile, so it
+            shares that barrier rather than adding one.
             """
 
             def wait(copy, block):
@@ -1271,6 +1278,9 @@ def _build_fused_ep_moe_kernel(
                 @pl.when(first_tile)
                 def _():
                     copy(expert, slot).wait()
+
+                if at_down is not None and copy is w2_copy:
+                    at_down()
 
             return wait
 
@@ -1854,7 +1864,9 @@ def _build_fused_ep_moe_kernel(
                         jnp.where(parity == 0, carried[1], carried[2]),
                         jnp.where(parity == 0, carried[3], carried[4]),
                     )
-                else:
+                elif not pushes_mid_tile:
+                    # (With mid-tile pushes tile t - 1 has already waited and
+                    # pushed what this parity held: `push_prev`.)
                     pending = jnp.where(parity == 0, carried[1], carried[2])
 
                     @pl.when(pending > 0)
@@ -1873,6 +1885,18 @@ def _build_fused_ep_moe_kernel(
                 # slot before compute, so the fetch runs under the MXU window.
                 lhs_ready_tile(live_rows, parity)
                 other_parity = jnp.int32(1) - parity
+
+                def push_prev():
+                    """Push tile t - 1 of this visit, which the other parity
+                    holds (a visit's end zeroes the counts, so t == 0 pushes
+                    nothing), from the slab once its commits have landed."""
+                    prev = jnp.where(parity == 0, carried[2], carried[1])
+
+                    @pl.when(prev > 0)
+                    def _():
+                        wait_commits(other_parity, prev)
+                        base = (t - 1) * tile_blocks
+                        push_rows(e, base, base + prev)
 
                 has_next = t + 1 < n_tiles
                 next_t = t + 1
@@ -2042,7 +2066,12 @@ def _build_fused_ep_moe_kernel(
                         w1_block, w2_block = _fp4_block_readers(
                             slot,
                             wait_slab=(
-                                _slab_waiter(e, slot, first_tile)
+                                _slab_waiter(
+                                    e,
+                                    slot,
+                                    first_tile,
+                                    at_down=push_prev if pushes_mid_tile else None,
+                                )
                                 if streams_weights
                                 else None
                             ),
@@ -2228,10 +2257,13 @@ def _build_fused_ep_moe_kernel(
 
                 commit_tile(parity, t, tile_block_base, live_blocks)
 
+                # Mid-tile pushes leave nothing pending on the other parity:
+                # its tile went out at this tile's down wait.
+                held = (0, 0) if pushes_mid_tile else carried[1:3]
                 return (
                     tile_count + 1,
-                    jnp.where(parity == 0, live_blocks, carried[1]),
-                    jnp.where(parity == 1, live_blocks, carried[2]),
+                    jnp.where(parity == 0, live_blocks, held[0]),
+                    jnp.where(parity == 1, live_blocks, held[1]),
                     wslot,
                 )
 
@@ -2387,9 +2419,10 @@ def _build_fused_ep_moe_kernel(
                 # Each tile shipped itself; there is nothing left to flush.
                 return carry
             carry = drain_commits(carry)
-            # The tile loop shipped every tile but the last two as the tile
-            # two later found it in the slab (`tile_body`).
-            push_expert(e, jnp.maximum(tiles_of(e) - 2, 0) * tile_blocks)
+            # The tile loop shipped every tile but the last one (two, without
+            # the mid-tile push) out of the slab (`tile_body`).
+            behind = 1 if pushes_mid_tile else 2
+            push_expert(e, jnp.maximum(tiles_of(e) - behind, 0) * tile_blocks)
             return carry
 
         carry0 = tuple(jnp.int32(0) for _ in range(6 if push_from_vmem else 4))
@@ -2406,8 +2439,10 @@ def _build_fused_ep_moe_kernel(
                 if moves_mirror:
                     _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
                 return
-            # The per-tile head waits consume every commit but the last one
-            # per parity; the drains below consume those.
+            # The tile loop's commit waits (at a tile's head, or at the next
+            # tile's down wait with mid-tile pushes) and each visit's
+            # drain_commits consume every commit; the drains below consume
+            # the sends and the arrivals.
             _rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS))
             _rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
             # The mirror moves whole sublanes, one per tile a run spans,
