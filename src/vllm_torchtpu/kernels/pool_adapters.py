@@ -472,7 +472,7 @@ def copy_blocks(pool, src_indices, dst_indices):
     Seeds a request's new mamba state block from its previous one whenever
     the block-table-derived state block advances (chunked-prefill boundary,
     decode crossing, or prefix-cache resume). Pairs with src == dst are
-    no-ops used as padding.
+    skipped in the kernel without issuing HBM DMAs so padding pairs are free.
 
     Valid indices are `[0, pool.shape[0])`. A pair whose src or dst is
     outside that range is replaced by the `(0, 0)` padding pair
@@ -510,26 +510,59 @@ def copy_blocks(pool, src_indices, dst_indices):
     )
 
 
+def _copy_if_different(pool_in_ref, pool_out_ref, vmem_ref, dma_sem, s, d, trailing):
+    @pl.when(s != d)
+    def _():
+        # Sequential in-then-out DMA preserves semantics when dst[i] == src[i + 1]
+        # while skipping HBM transfers for padded src == dst pairs. An explicit
+        # DMA semaphore in scratch_shapes avoids pl.run_scoped so CPU-only TPU
+        # lowering tests do not require live TPU device info.
+        src_slice = pool_in_ref.at[(pl.ds(s, 1),) + trailing]
+        dst_slice = pool_out_ref.at[(pl.ds(d, 1),) + trailing]
+        in_copy = pltpu.make_async_copy(src_slice, vmem_ref, dma_sem)
+        in_copy.start()
+        in_copy.wait()
+        out_copy = pltpu.make_async_copy(vmem_ref, dst_slice, dma_sem)
+        out_copy.start()
+        out_copy.wait()
+
+
 def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
     """The copy kernel of `copy_blocks`. It does no bounds checks: every index
     must be inside the pool. With `in_pool`, each grid step also runs
-    `pl.debug_check` on its pair's entry."""
+    `pl.debug_check` on its pair's entry. Pairs with src == dst skip both HBM
+    DMAs inside the kernel."""
     na = src_indices.shape[0]
+    if na == 0:
+        return pool
     block_shape = (1,) + pool.shape[1:]
-    pad = (0,) * (pool.ndim - 1)
+    trailing = (slice(None),) * (pool.ndim - 1)
+    scratch = [pltpu.VMEM(block_shape, pool.dtype), pltpu.SemaphoreType.DMA(())]
 
     if in_pool is None:
 
-        def _copy_kernel(src_ref, dst_ref, pool_in_ref, pool_out_ref):
-            pool_out_ref[...] = pool_in_ref[...]
+        def _copy_kernel(
+            src_ref, dst_ref, pool_in_ref, pool_out_ref, vmem_ref, dma_sem
+        ):
+            i = pl.program_id(0)
+            _copy_if_different(
+                pool_in_ref,
+                pool_out_ref,
+                vmem_ref,
+                dma_sem,
+                src_ref[i],
+                dst_ref[i],
+                trailing,
+            )
 
         return pl.pallas_call(
             _copy_kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=2,
                 grid=(na,),
-                in_specs=[pl.BlockSpec(block_shape, lambda i, s, d: (s[i],) + pad)],
-                out_specs=pl.BlockSpec(block_shape, lambda i, s, d: (d[i],) + pad),
+                in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+                out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+                scratch_shapes=scratch,
             ),
             out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
             input_output_aliases={2: 0},
@@ -537,17 +570,29 @@ def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
 
     message = _replaced_pair_message(pool.shape[0])
 
-    def _copy_kernel(src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref):
-        pl.debug_check(ok_ref[pl.program_id(0)] != 0, message)
-        pool_out_ref[...] = pool_in_ref[...]
+    def _copy_kernel(
+        src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref, vmem_ref, dma_sem
+    ):
+        i = pl.program_id(0)
+        pl.debug_check(ok_ref[i] != 0, message)
+        _copy_if_different(
+            pool_in_ref,
+            pool_out_ref,
+            vmem_ref,
+            dma_sem,
+            src_ref[i],
+            dst_ref[i],
+            trailing,
+        )
 
     return pl.pallas_call(
         _copy_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
             grid=(na,),
-            in_specs=[pl.BlockSpec(block_shape, lambda i, s, d, ok: (s[i],) + pad)],
-            out_specs=pl.BlockSpec(block_shape, lambda i, s, d, ok: (d[i],) + pad),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=scratch,
         ),
         out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         input_output_aliases={3: 0},

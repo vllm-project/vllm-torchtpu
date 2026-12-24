@@ -134,6 +134,94 @@ def test_copy_blocks_replaces_a_pair_outside_the_pool_by_the_null_pair(mode):
         np.testing.assert_array_equal(after[block], before[block])
 
 
+@pytest.mark.parametrize(
+    "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
+)
+@pytest.mark.parametrize(
+    "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
+)
+def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(mode, debug_checks):
+    """Run the real copy kernel (TPU or CPU interpret mode) across padded
+    src == dst pairs, overlapping chains, duplicate dst entries, and empty inputs."""
+    interpret = mode == "interpret"
+    with (
+        jax.default_device(jax.devices("cpu")[0])
+        if interpret
+        else contextlib.nullcontext()
+    ):
+        pool = _pool()
+        before = np.asarray(pool)
+        with (
+            pl.enable_debug_checks(debug_checks),
+            pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True))
+            if interpret
+            else contextlib.nullcontext(),
+        ):
+            # All padded (0, 0) no-ops leave the pool unchanged.
+            noop_idx = jnp.zeros((8,), dtype=jnp.int32)
+            out_noop = pool_adapters.copy_blocks(pool, noop_idx, noop_idx)
+            np.testing.assert_array_equal(np.asarray(out_noop), before)
+
+            # Mixed no-ops + overlapping chain: pool[1]=pool[0], pool[2]=pool[1].
+            src = jnp.asarray([0, 0, 1, 3, 2], dtype=jnp.int32)
+            dst = jnp.asarray([0, 1, 2, 3, 2], dtype=jnp.int32)
+            out = pool_adapters.copy_blocks(pool, src, dst)
+            expected = before.copy()
+            for s, d in zip(np.asarray(src), np.asarray(dst)):
+                expected[d] = expected[s]
+            np.testing.assert_array_equal(np.asarray(out), expected)
+
+            # Duplicate dst where later pair is a no-op (2 -> 2) preserves pool[2].
+            src_dup = jnp.asarray([0, 2, 2], dtype=jnp.int32)
+            dst_dup = jnp.asarray([2, 2, 1], dtype=jnp.int32)
+            out_dup = pool_adapters.copy_blocks(pool, src_dup, dst_dup)
+            expected_dup = before.copy()
+            expected_dup[2] = before[0]
+            expected_dup[1] = before[0]
+            np.testing.assert_array_equal(np.asarray(out_dup), expected_dup)
+
+            # Empty pair list returns pool untouched.
+            empty = jnp.zeros((0,), dtype=jnp.int32)
+            out_empty = pool_adapters.copy_blocks(pool, empty, empty)
+            np.testing.assert_array_equal(np.asarray(out_empty), before)
+
+
+@pytest.mark.parametrize("with_in_pool", [False, True])
+def test_copy_blocks_uses_hbm_vmem_scratch_and_skips_empty_launch(with_in_pool):
+    """Verify _copy_blocks_unchecked emits an HBM-spaced Pallas kernel with VMEM
+    scratch for non-empty inputs (both debug-check modes) and omits pallas_call
+    when na == 0."""
+    pool = jax.ShapeDtypeStruct((NB, BS, KH, PACK, LANES), jnp.bfloat16)
+    src = jnp.zeros((4,), dtype=jnp.int32)
+    dst = jnp.zeros((4,), dtype=jnp.int32)
+    in_pool = jnp.ones((4,), dtype=jnp.bool_) if with_in_pool else None
+
+    jaxpr = jax.make_jaxpr(pool_adapters._copy_blocks_unchecked)(
+        pool, src, dst, in_pool=in_pool
+    )
+    pallas_eqns = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
+    assert len(pallas_eqns) == 1
+    gm = pallas_eqns[0].params["grid_mapping"]
+    assert gm.num_scratch_operands == 2
+    scratch_avals = [
+        v.aval for v in pallas_eqns[0].params["jaxpr"].invars[gm.slice_scratch_ops]
+    ]
+    assert scratch_avals[0].memory_space == pltpu.VMEM
+    assert scratch_avals[1].memory_space == pltpu.SEMAPHORE
+    assert str(scratch_avals[1].dtype) == "dma_sem"
+    # Whole-pool HBM operands map with full pool shape (unlike single-block BlockSpecs).
+    for bm in gm.block_mappings[-2:]:
+        assert bm.array_aval.shape == pool.shape
+        assert tuple(bs.block_size for bs in bm.block_shape) == pool.shape
+
+    empty = jnp.zeros((0,), dtype=jnp.int32)
+    empty_in_pool = jnp.zeros((0,), dtype=jnp.bool_) if with_in_pool else None
+    empty_jaxpr = jax.make_jaxpr(pool_adapters._copy_blocks_unchecked)(
+        pool, empty, empty, in_pool=empty_in_pool
+    )
+    assert not any(e.primitive.name == "pallas_call" for e in empty_jaxpr.jaxpr.eqns)
+
+
 def test_copy_blocks_debug_check_raises_on_the_host():
     """With `pl.enable_debug_checks`, the real kernel under `jax.jit` in
     Pallas's TPU interpret mode on the host: valid pairs copy as without the
