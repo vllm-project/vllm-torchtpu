@@ -12,8 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Radix selection over ordered FP32 key bits for SparseCore `block_topk`."""
+"""11-11-10 radix selection over ordered FP32 key bits for SparseCore top-k."""
 
+import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu_sc as plsc
@@ -23,93 +24,139 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streaming_topk import (
     FP32_BITS,
     FP32_SIGN_BIT,
     ORDERED_NEG_INF,
-    RADIX_BITS,
-    RADIX_BUCKETS,
-    RADIX_MASK,
     _ordered_bits,
 )
+
+# 11-11-10 radix over 32-bit ordered FP32 keys: 3 passes max (often 2, since
+# top 22 bits cover sign + full 8-bit exponent + 13 mantissa bits) in 8 KiB.
+BLOCK_RADIX_PASSES = ((21, 11), (10, 11), (0, 10))
+BLOCK_RADIX_TOP_SHIFT, BLOCK_RADIX_TOP_BITS = BLOCK_RADIX_PASSES[0]
+BLOCK_RADIX_BUCKETS = 1 << max(bits for _, bits in BLOCK_RADIX_PASSES)
+assert sum(bits for _, bits in BLOCK_RADIX_PASSES) == FP32_BITS
 
 
 class Radix:
     """Radix selection over ordered FP32 key bits staged in VMEM.
 
-    Byte histograms refine the quota-th largest key, then one pass emits the
-    winners in candidate order, so IDs come out ascending without a sort.
+    11-11-10 histograms refine the quota-th largest key, then one pass emits
+    the winners in candidate order, so IDs come out ascending without a sort.
     """
 
     def __init__(self, histogram, lanes):
         self.histogram, self.lanes = histogram, lanes
         self.lane_ids = jnp.arange(lanes, dtype=jnp.int32)
+        self.zero_vec = jnp.zeros(lanes, jnp.int32)
 
     def positions(self, i):
         return i * self.lanes + self.lane_ids
 
-    def clear(self):
-        @plsc.parallel_loop(0, RADIX_BUCKETS, self.lanes, unroll=4)
+    def clear(self, size=BLOCK_RADIX_BUCKETS):
+        @plsc.parallel_loop(0, size, self.lanes, unroll=8)
         def clear(i):
-            self.histogram[pl.ds(i, self.lanes)] = jnp.zeros(self.lanes, jnp.int32)
+            self.histogram[pl.ds(i, self.lanes)] = self.zero_vec
 
     def add(self, bits):
-        """Count the top byte of the keys above -inf."""
-        digits = (bits >> (FP32_BITS - RADIX_BITS)).astype(jnp.int32)
+        """Count the top 11 bits of the keys above -inf."""
+        digits = (bits >> BLOCK_RADIX_TOP_SHIFT).astype(jnp.int32)
         counts, last = plsc.scan_count(digits, mask=bits > ORDERED_NEG_INF)
         plsc.addupdate_scatter(self.histogram, [digits], counts, mask=last)
 
-    def prepare(self, dest, chunks, values, unroll=4):
-        """Stage ordered bits and seed their top-byte histogram."""
-        self.clear()
+    def stage_chunks(self, dest, start_chunk, chunks, values, unroll=8):
+        """Stage ordered bits starting at `start_chunk` and accumulate counts."""
 
         @plsc.parallel_loop(0, chunks, unroll=unroll)
         def stage(i):
             bits = _ordered_bits(values(i))
-            dest[pl.ds(i * self.lanes, self.lanes)] = bits.view(dest.dtype)
+            dest[pl.ds((start_chunk + i) * self.lanes, self.lanes)] = bits.view(
+                dest.dtype
+            )
             self.add(bits)
 
-    def pivot(self, quota):
+    def prepare(self, dest, chunks, values, unroll=8):
+        """Stage ordered bits and seed their top-digit histogram."""
+        self.clear(1 << BLOCK_RADIX_TOP_BITS)
+        self.stage_chunks(dest, 0, chunks, values, unroll=unroll)
+
+    def pivot(self, quota, size=BLOCK_RADIX_BUCKETS, known_total=None):
         """The bucket holding the quota-th largest counted key."""
-        histogram, lanes = self.histogram, self.lanes
-        zero = jnp.asarray(0, jnp.int32)
+        histogram, lanes, zero_vec = self.histogram, self.lanes, self.zero_vec
+        if known_total is None:
 
-        @plsc.parallel_loop(0, RADIX_BUCKETS, lanes, carry=zero, unroll=2)
-        def total(i, running):
-            cumulative = plsc.cumsum(histogram[pl.ds(i, lanes)]) + running
-            histogram[pl.ds(i, lanes)] = cumulative
-            return cumulative[-1]
+            @plsc.parallel_loop(0, size, lanes, carry=zero_vec, unroll=8)
+            def sum_vec(i, acc):
+                return acc + histogram[pl.ds(i, lanes)]
 
-        @plsc.parallel_loop(0, RADIX_BUCKETS, lanes, carry=zero, unroll=2)
-        def find(i, bucket):
-            below = histogram[pl.ds(i, lanes)] <= total - quota
-            return bucket + plsc.all_reduce_population_count(below)[0]
+            total_vec = jnp.broadcast_to(plsc.cumsum(sum_vec)[-1], (lanes,))
+            total = total_vec[0]
+        else:
+            total = known_total
+            total_vec = jnp.full(lanes, total, jnp.int32)
 
-        bucket = jnp.minimum(find, RADIX_MASK)
-        index = jnp.maximum(bucket - self.lane_ids, 0)
-        gathered = plsc.load_gather(histogram, [index])
-        cumulative, previous = gathered[0], gathered[1]
-        count = cumulative - jnp.where(bucket > 0, previous, 0)
+        target_vec = total_vec - jnp.full(lanes, quota, jnp.int32)
+
+        @plsc.parallel_loop(
+            0, size, lanes, carry=(zero_vec, zero_vec, zero_vec), unroll=8
+        )
+        def coarse(i, state):
+            running, chunk_idx, prev_run = state
+            counts = histogram[pl.ds(i, lanes)]
+            chunk_sum = jnp.broadcast_to(plsc.cumsum(counts)[-1], (lanes,))
+            next_run = running + chunk_sum
+            below = next_run <= target_vec
+            chunk_idx = chunk_idx + below.astype(jnp.int32)
+            prev_run = jnp.where(below, next_run, prev_run)
+            return next_run, chunk_idx, prev_run
+
+        _, chunk_idx_vec, prev_run_vec = coarse
+        c_idx = jnp.minimum(chunk_idx_vec[0], size // lanes - 1)
+        win = histogram[pl.ds(c_idx * lanes, lanes)]
+        cum = prev_run_vec + plsc.cumsum(win)
+        lane_off = plsc.all_reduce_population_count(cum <= target_vec)[0]
+        b_lane = jnp.minimum(lane_off, lanes - 1)
+        bucket = c_idx * lanes + b_lane
+        is_b = self.lane_ids == b_lane
+        count = plsc.cumsum(jnp.where(is_b, win, 0))[-1]
+        cumulative = plsc.cumsum(jnp.where(is_b, cum, 0))[-1]
         return bucket, quota - (total - cumulative), total, count
 
     def threshold(self, values, chunks, quota):
-        """The quota-th largest key; the top byte's histogram is filled."""
+        """The quota-th largest key; the top digit's histogram is filled."""
         lanes = self.lanes
-        prefix, remaining, total, count = self.pivot(jnp.int32(quota))
+        prefix, remaining, total, count = self.pivot(
+            jnp.int32(quota), 1 << BLOCK_RADIX_TOP_BITS
+        )
         keep_all = total <= quota
         done = keep_all | (remaining == count)
-        remaining_bits = jnp.int32(FP32_BITS - RADIX_BITS)
-        for shift in reversed(range(0, FP32_BITS - RADIX_BITS, RADIX_BITS)):
-            self.clear()
+        remaining_bits = jnp.int32(BLOCK_RADIX_TOP_SHIFT)
+        for shift, width in BLOCK_RADIX_PASSES[1:]:
+            nbuckets = 1 << width
+            mask = nbuckets - 1
 
-            @plsc.parallel_loop(0, jnp.where(done, 0, chunks), unroll=8)
-            def refine(i, shift=shift, prefix=prefix):
-                bits = values[pl.ds(i * lanes, lanes)].view(jnp.uint32)
-                match = (bits >> (shift + RADIX_BITS)) == prefix.astype(jnp.uint32)
-                digits = ((bits >> shift) & RADIX_MASK).astype(jnp.int32)
-                counts, last = plsc.scan_count(digits, mask=match)
-                plsc.addupdate_scatter(self.histogram, [digits], counts, mask=last)
+            def run_pass(state, shift=shift, width=width, nbuckets=nbuckets, mask=mask):
+                pfx, rem, _, cnt = state
+                self.clear(nbuckets)
 
-            bucket, next_remaining, _, count = self.pivot(remaining)
-            prefix = jnp.where(done, prefix, (prefix << RADIX_BITS) | bucket)
-            remaining = jnp.where(done, remaining, next_remaining)
-            remaining_bits = jnp.where(done, remaining_bits, shift)
+                @plsc.parallel_loop(0, chunks, unroll=8)
+                def refine(i):
+                    bits = values[pl.ds(i * lanes, lanes)].view(jnp.uint32)
+                    match = (bits >> (shift + width)) == pfx.astype(jnp.uint32)
+                    digits = ((bits >> shift) & mask if shift else bits & mask).astype(
+                        jnp.int32
+                    )
+                    counts, last = plsc.scan_count(digits, mask=match)
+                    plsc.addupdate_scatter(self.histogram, [digits], counts, mask=last)
+
+                bucket, next_rem, _, next_cnt = self.pivot(
+                    rem, nbuckets, known_total=cnt
+                )
+                return (pfx << width) | bucket, next_rem, jnp.int32(shift), next_cnt
+
+            prefix, remaining, remaining_bits, count = jax.lax.cond(
+                done,
+                lambda s: s,
+                run_pass,
+                (prefix, remaining, remaining_bits, count),
+            )
             done |= remaining == count
         lower = prefix.astype(jnp.uint32) << remaining_bits.astype(jnp.uint32)
         floor = jnp.uint32(ORDERED_NEG_INF + 1)
@@ -117,13 +164,40 @@ class Radix:
         return total, lower, gate, remaining, done
 
     def select(
-        self, values, chunks, destination, ids=None, *, preserve_histogram=False
+        self,
+        values,
+        chunks,
+        destination,
+        ids=None,
+        *,
+        preserve_histogram=False,
+        saved_histogram=None,
     ):
         quota = destination.shape[0]
-        # Two quotas over the same keys share the original top-byte counts.
-        offsets = range(0, RADIX_BUCKETS if preserve_histogram else 0, self.lanes)
+        top_buckets = 1 << BLOCK_RADIX_TOP_BITS
+        if saved_histogram is not None:
+
+            @plsc.parallel_loop(0, top_buckets, self.lanes, unroll=8)
+            def save(i):
+                saved_histogram[pl.ds(i, self.lanes)] = self.histogram[
+                    pl.ds(i, self.lanes)
+                ]
+
+        offsets = (
+            range(0, top_buckets, self.lanes)
+            if (preserve_histogram and saved_histogram is None)
+            else ()
+        )
         counts = [self.histogram[pl.ds(i, self.lanes)] for i in offsets]
         cutoff = self.threshold(values, chunks, quota)
+        if saved_histogram is not None:
+
+            @plsc.parallel_loop(0, top_buckets, self.lanes, unroll=8)
+            def restore(i):
+                self.histogram[pl.ds(i, self.lanes)] = saved_histogram[
+                    pl.ds(i, self.lanes)
+                ]
+
         for i, count in zip(offsets, counts):
             self.histogram[pl.ds(i, self.lanes)] = count
         self.emit(values, chunks, quota, cutoff, destination, ids)
@@ -157,7 +231,7 @@ class Radix:
             return count + plsc.all_reduce_population_count(selected)
 
         @plsc.parallel_loop(
-            0, jnp.where(done, chunks, 0), carry=jnp.zeros(lanes, jnp.int32), unroll=8
+            0, jnp.where(done, chunks, 0), carry=self.zero_vec, unroll=8
         )
         def emit_whole(i, count):
             bits = values[pl.ds(i * lanes, lanes)].view(jnp.uint32)
@@ -166,7 +240,7 @@ class Radix:
         @plsc.parallel_loop(
             0,
             jnp.where(done, 0, chunks),
-            carry=(jnp.zeros(lanes, jnp.int32), jnp.zeros(lanes, jnp.int32)),
+            carry=(self.zero_vec, self.zero_vec),
             unroll=4,
         )
         def emit_ranked(i, state):

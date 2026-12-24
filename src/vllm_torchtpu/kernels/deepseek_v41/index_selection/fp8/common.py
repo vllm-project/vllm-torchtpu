@@ -115,26 +115,50 @@ def _weighted_selector(selector, weights, rows, *, sublanes):
     return (selector.astype(jnp.float32) * expanded).astype(jnp.bfloat16)
 
 
-def _paired_operands(x, plan, heads, *, features=False):
-    width = x.shape[-1] if features else 0
-    low = jnp.pad(x, ((0, 0), (0, width)))
-    high = jnp.pad(x, ((0, 0), (width, 0)))
+def _paired_order(rows, heads, *, features=False, sublanes=None, width=None):
+    order = rows.reshape(-1, 2, heads // 2, rows.shape[-1]).transpose(2, 1, 0, 3)
+    val = order.reshape(rows.shape).astype(rows.dtype if features else jnp.bfloat16)
+    if not features and sublanes is not None and width is not None:
+        vec = 2 * sublanes
+        val = jnp.broadcast_to(
+            val.reshape(-1, vec, 1), (val.shape[0] // vec, vec, width)
+        )
+    return val
 
-    def ordered(left, right):
-        start, end = right.start * heads, right.stop * heads
-        rows = jnp.concatenate((low[: left * heads], high[start:end]))
-        order = rows.reshape(-1, 2, heads // 2, rows.shape[-1]).transpose(2, 1, 0, 3)
-        return order.reshape(rows.shape).astype(x.dtype if features else jnp.bfloat16)
 
-    return tuple(ordered(left, right) for _, left, right in plan)
+def _paired_operands(x, plan, heads, *, features=False, sublanes=None, width=None):
+    pad = x.shape[-1] if features else 0
+    low = jnp.pad(x, ((0, 0), (0, pad)))
+    high = jnp.pad(x, ((0, 0), (pad, 0)))
+    cache = {}
+    out = []
+    for _, left, right in plan:
+        key = (left, right.start, right.stop)
+        if key not in cache:
+            start, end = right.start * heads, right.stop * heads
+            rows = jnp.concatenate((low[: left * heads], high[start:end]))
+            cache[key] = _paired_order(
+                rows, heads, features=features, sublanes=sublanes, width=width
+            )
+        out.append(cache[key])
+    return tuple(out)
 
 
 def _paired_scores(products, weights, heads, sublanes):
     """Reduce two sublane vectors at a time, then fold each query's partial sums."""
     p = products.reshape(-1, 2 * sublanes, products.shape[-1])
-    w = jnp.broadcast_to(weights.reshape(*p.shape[:2], 1), p.shape)
+    w = (
+        weights
+        if weights.shape == p.shape
+        else jnp.broadcast_to(weights.reshape(*p.shape[:2], 1), p.shape)
+    )
     total = reduce(jnp.add, p.astype(jnp.float32) * w.astype(jnp.float32))
     rows = products.shape[0] // heads
+    if rows < sublanes:
+        summed = total[:sublanes] + total[sublanes:]
+        for bit in reversed(range((sublanes // rows).bit_length() - 1)):
+            summed = summed + pltpu.roll(summed, rows << bit, axis=0)
+        return summed[:rows]
     return reduce(jnp.add, jnp.split(total, total.shape[0] // rows))
 
 
@@ -169,8 +193,50 @@ def _reduce_heads(products, weights, selector, *, sublanes, use_mxu):
     return cast(jax.Array, values)[:queries]
 
 
-def _dma_rows(src, dst, sem, count, wait=False, src_start=0, dst_start=0, size=None):
+def _dma_rows(
+    src,
+    dst,
+    sem,
+    count,
+    wait=False,
+    src_start=0,
+    dst_start=0,
+    size=None,
+    block_rows=0,
+):
     cols = slice(None) if size is None else pl.ds(0, size)
+    if (
+        block_rows
+        and not sem.shape
+        and src.ndim == 2
+        and src_start == 0
+        and src.shape[0] == block_rows
+        and dst.shape[0] >= block_rows
+    ):
+        aligned = ((dst_start % block_rows) == 0) & (count == block_rows)
+
+        def bulk():
+            source = src.at[pl.ds(0, block_rows), cols]
+            target = dst.at[
+                pl.ds(pl.multiple_of(dst_start, block_rows), block_rows), cols
+            ]
+            dma = pltpu.make_async_copy(source, target, sem)
+            (dma.wait if wait else dma.start)()
+
+        def single():
+            _dma_rows(
+                src,
+                dst,
+                sem,
+                count,
+                wait=wait,
+                src_start=src_start,
+                dst_start=dst_start,
+                size=size,
+            )
+
+        lax.cond(aligned, bulk, single)
+        return
     for local in range(min(src.shape[0], dst.shape[0])):
 
         @pl.when(local < count)
@@ -240,7 +306,19 @@ def _dense_cache(kv_cache, cache_layout):
 class DenseKernel:
     """Buffers, DMA semaphores and query bounds shared by the dense scorers."""
 
-    def __init__(self, smem, inputs, refs, config, info, layout, block):
+    def __init__(
+        self,
+        smem,
+        inputs,
+        refs,
+        config,
+        info,
+        layout,
+        block,
+        *,
+        pad_tail=True,
+        sanitize=False,
+    ):
         self.config, self.layout, self.block = config, layout, block
         self.q, weights, raw_pool, self.table = inputs
         self.pool = tuple(
@@ -253,33 +331,44 @@ class DenseKernel:
         )
         self.out, *extra, (buffers, semaphores) = refs
         self.queries, keys, self.scores = buffers[:3]
-        self.counts, self.pages, self.padding = buffers[3:6]
-        self.read_sem, self.write_sem, self.q_sem, self.page_sem, self.pad_sem = (
-            semaphores[:5]
-        )
+        self.counts, self.pages = buffers[3:5]
+        self.read_sem, self.write_sem, self.q_sem, self.page_sem = semaphores[:4]
+        buf_idx, sem_idx = 5, 4
+        if pad_tail:
+            self.padding = buffers[buf_idx]
+            self.pad_sem = semaphores[sem_idx]
+            buf_idx += 1
+            sem_idx += 1
+        else:
+            self.padding = None
+            self.pad_sem = None
         if block:
             self.maxima, self.maxima_out, self.maxima_sem = (
-                buffers[6],
+                buffers[buf_idx],
                 extra[0],
-                semaphores[5],
+                semaphores[sem_idx],
             )
+            buf_idx += 1
+            sem_idx += 1
+        if sanitize:
+            self.sanitize_buf = buffers[buf_idx]
+            self.sanitize_sem = semaphores[sem_idx]
+        else:
+            self.sanitize_buf = None
+            self.sanitize_sem = None
         self.weights = pltpu.annotate(weights, no_store=True)
         self.keys = pltpu.annotate(keys, no_store=True)
         self.tokens, self.heads, self.dim = self.q.shape
         self.lengths, self.begin = smem[1], smem[2][()]
-        self.end = self.begin + self.out.shape[0]
         self.q_tile, self.key_tile = config.query_tile, config.key_tile
-        self.query_bounds = smem[0], self.q_tile, self.end
         self.page_count = self.table.shape[-1]
-        self.tiles = self.out.shape[1] // self.key_tile
+        self.score_cols = self.table.shape[1] * self.key_tile
+        self.end = self.begin + self.out.shape[0]
+        self.query_bounds = smem[0], self.q_tile, self.end
+        self.tiles = self.table.shape[1]
         self.mxu_size, self.sublanes = info.mxu_column_size, info.num_sublanes
         self.fragments = self.key_tile // self.mxu_size
         self.parts, self.lanes = layout.page_size // PAGE_RECORDS, info.num_lanes
-        owners = jnp.repeat(jnp.arange(self.q_tile), self.heads)[:, None]
-        self.head_rows = _head_order(owners, self.q_tile, self.sublanes)
-
-    def head_selector(self, rows):
-        return (jnp.arange(self.q_tile)[:, None] == rows).astype(jnp.bfloat16)
 
     def next_query(self, query):
         return _next_query_tile(query, *self.query_bounds)
@@ -321,7 +410,7 @@ class DenseOutput(NamedTuple):
 
     rows: int
     length: int
-    block: int
+    block: int = 0
 
     def empty_result(self):
         tokens, length, block = self
@@ -335,7 +424,18 @@ class DenseOutput(NamedTuple):
         return (scores, scores[:, ::block]) if block else scores
 
 
-def _call_dense(kernel_type, static, smem, inputs, output, *, write_shape, name):
+def _call_dense(
+    kernel_type,
+    static,
+    smem,
+    inputs,
+    output,
+    *,
+    write_shape,
+    name,
+    pad_tail=True,
+    sanitize_rows=0,
+):
     """Launch a dense scorer and trim its lane-aligned outputs."""
     config, info = static[:2]
     tokens, max_model_len, block = output
@@ -346,18 +446,23 @@ def _call_dense(kernel_type, static, smem, inputs, output, *, write_shape, name)
     key_rows = key_tile // PAGE_RECORDS * PAGE_ROWS
     lanes = info.num_lanes
     maxima_tile = pl.cdiv(key_tile, block * lanes) * lanes if block else 0
-    buffers = (
+    buffers: tuple = (
         pltpu.VMEM((2 * tile, heads, dim), q.dtype),
         pltpu.VMEM((config.key_buffers, key_rows, dim), jnp.int32),
         pltpu.VMEM((4, tile, key_tile), jnp.float32),
         pltpu.SMEM((8,), jnp.int32),
         pltpu.SMEM((4 * table.shape[-1],), jnp.int32),
-        pltpu.VMEM((tile, key_tile), jnp.float32),
     )
-    sems = ((config.key_buffers,), write_shape, (2,), (4,), (2,))
+    sems: tuple = ((config.key_buffers,), write_shape, (2,), (4,))
+    if pad_tail:
+        buffers += (pltpu.VMEM((tile, key_tile), jnp.float32),)
+        sems += ((2,),)
     if block:
         buffers += (pltpu.VMEM((4, tile, maxima_tile), jnp.float32),)
         sems += (write_shape,)
+    if sanitize_rows:
+        buffers += (pltpu.VMEM((2, sanitize_rows, PAGE_RECORDS), jnp.int32),)
+        sems += ((1,),)
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
 
     columns = (width, table.shape[1] * maxima_tile) if block else (width,)
@@ -391,4 +496,6 @@ def _call_dense(kernel_type, static, smem, inputs, output, *, write_shape, name)
         maxima = maxima.reshape(tokens, -1, maxima_tile)[..., : key_tile // block]
         maxima = maxima.reshape(tokens, width // block)
         return scores[:, :max_model_len], maxima[:, : pl.cdiv(max_model_len, block)]
+    if max_model_len == width:
+        return result
     return result[:, :max_model_len]
