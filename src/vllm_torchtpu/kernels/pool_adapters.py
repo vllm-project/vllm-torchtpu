@@ -484,10 +484,11 @@ def copy_blocks(
 
     When `vmem_budget_bytes` is given, the FIFO ring scratch budget scales up to
     `min(8, vmem_budget_bytes // block_bytes)` slots; otherwise a 32 MiB
-    default fits half of 64 MiB VMEM and TPU v6e's 32 MiB scoped VMEM cap.
-    When an explicit larger budget makes ring scratch exceed 32 MiB,
-    `pltpu.CompilerParams(vmem_limit_bytes=vmem_budget_bytes * 2)` is set so
-    Pallas raises its default 32 MiB compile-time scoped VMEM cap.
+    default fits half of 64 MiB VMEM. Whenever ring scratch exceeds 16 MiB
+    (the smallest default compile-time scoped VMEM limit across supported TPU
+    generations, including TPU v5e/v5p),
+    `pltpu.CompilerParams(vmem_limit_bytes=budget * 2)` is set so Pallas raises
+    its default compile-time scoped VMEM cap automatically without XLA flags.
 
     Replaced pairs are reported only when `pl.enable_debug_checks` is set as
     the program is traced; otherwise nothing is added to the program. With it
@@ -503,11 +504,10 @@ def copy_blocks(
     src, dst = null_out_of_range_pairs(
         src_indices, dst_indices, num_blocks, in_pool=in_pool
     )
-    extra = (
-        {} if vmem_budget_bytes is None else {"vmem_budget_bytes": vmem_budget_bytes}
-    )
     if not pl.enable_debug_checks.value:
-        return _copy_blocks_unchecked(pool, src, dst, **extra)
+        return _copy_blocks_unchecked(
+            pool, src, dst, vmem_budget_bytes=vmem_budget_bytes
+        )
     # The callback only where it can run: a TPU program holds none.
     checked = lax.platform_dependent(
         in_pool,
@@ -519,13 +519,19 @@ def copy_blocks(
     # `checked` is always 0. Adding it makes the copy depend on the report, so
     # the report runs before the kernel; do not drop it as a no-op.
     return _copy_blocks_unchecked(
-        pool, src + checked.astype(src.dtype), dst, in_pool=in_pool, **extra
+        pool,
+        src + checked.astype(src.dtype),
+        dst,
+        in_pool=in_pool,
+        vmem_budget_bytes=vmem_budget_bytes,
     )
 
 
 _COPY_RING_MAX_SLOTS = 8
-# Fits half of the smallest supported 64 MiB TPU VMEM and TPU v6e's 32 MiB
-# default compile-time scoped VMEM cap.
+# Smallest default compile-time scoped VMEM limit across supported TPU
+# generations (16 MiB on TPU v5e/v5p, 32 MiB on TPU v6e).
+_COPY_MIN_SCOPED_VMEM_BYTES = 16 << 20
+# Fits half of the smallest supported 64 MiB TPU VMEM.
 _COPY_DEFAULT_RING_BUDGET_BYTES = 32 << 20
 
 
@@ -583,7 +589,8 @@ def _run_ring_copy_loop(
     Keeps up to `read_lead = max(1, num_slots // 2)` reads in flight ahead of
     write promotion (`in_copy` on `priority=0`, `out_copy` on `priority=1`),
     preventing cold read-queue drains across contiguous real pairs while
-    draining in-flight slots cleanly on RAW, WAW, or WAR hazards.
+    draining in-flight slots cleanly on RAW or WAW hazards (FIFO promotion
+    already orders WAR).
     """
     read_lead = max(1, num_slots // 2)
     zero, one, two = jnp.int32(0), jnp.int32(1), jnp.int32(2)
@@ -605,7 +612,9 @@ def _run_ring_copy_loop(
         return out
 
     def _drain(w_head, r_head, in_cnt, out_cnt, slot_src, slot_dst):
-        for step in range(read_lead):
+        # `_step_real` promotes as soon as `in_cnt == read_lead`, so at most
+        # `read_lead - 1` reads can still be pending promotion here.
+        for step in range(read_lead - 1):
             slot = (r_head + jnp.int32(step)) % n_i32
             s_k = _pick(slot_src, slot)
             d_k = _pick(slot_dst, slot)
@@ -630,12 +639,12 @@ def _run_ring_copy_loop(
         w_head, r_head, free_head, in_cnt, out_cnt, slot_src, slot_dst, slot_state = (
             carry
         )
+        # WAR (d == slot_src[k]) needs no drain: FIFO promotion waits on every
+        # older read before a newer pair starts writing.
         hazard = jnp.bool_(False)
         for k in range(num_slots):
             active = slot_state[k] != zero
-            reading = slot_state[k] == one
             hazard = hazard | (active & ((s == slot_dst[k]) | (d == slot_dst[k])))
-            hazard = hazard | (reading & (d == slot_src[k]))
 
         @pl.when(hazard)
         def _():
@@ -754,21 +763,25 @@ def _copy_blocks_unchecked(
     `pl.debug_check` on its entry. Pairs with src == dst skip both HBM DMAs
     inside the kernel; multi-pair launches within the scratch budget stream
     through an N-slot FIFO ring overlapping reads (`priority=0`) and writes
-    (`priority=1`). When an explicit `vmem_budget_bytes` makes ring scratch
-    exceed 32 MiB, `CompilerParams(vmem_limit_bytes=vmem_budget_bytes * 2)` is
-    passed so Pallas raises its default 32 MiB scoped VMEM cap."""
+    (`priority=1`). Whenever ring scratch exceeds 16 MiB,
+    `CompilerParams(vmem_limit_bytes=budget * 2)` is passed so Pallas raises
+    its default scoped VMEM cap across supported TPU generations."""
     na = src_indices.shape[0]
     if na == 0:
         return pool
     block_shape = (1,) + pool.shape[1:]
     trailing = (slice(None),) * (pool.ndim - 1)
     num_slots = _copy_ring_slots(pool, na, vmem_budget_bytes=vmem_budget_bytes)
+    budget = (
+        _COPY_DEFAULT_RING_BUDGET_BYTES
+        if vmem_budget_bytes is None
+        else vmem_budget_bytes
+    )
     block_bytes = math.prod(pool.shape[1:]) * jnp.dtype(pool.dtype).itemsize
     scratch_bytes = num_slots * block_bytes
     compiler_params = (
-        pltpu.CompilerParams(vmem_limit_bytes=vmem_budget_bytes * 2)
-        if vmem_budget_bytes is not None
-        and scratch_bytes > _COPY_DEFAULT_RING_BUDGET_BYTES
+        pltpu.CompilerParams(vmem_limit_bytes=budget * 2)
+        if scratch_bytes > _COPY_MIN_SCOPED_VMEM_BYTES
         else None
     )
     message = None if in_pool is None else _replaced_pair_message(pool.shape[0])

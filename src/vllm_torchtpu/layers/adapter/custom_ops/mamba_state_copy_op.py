@@ -84,9 +84,9 @@ def _copy_step_budget_bytes() -> int:
     """Returns the per-step VMEM byte budget for `copy_blocks`.
 
     Half of the core's VMEM is left to the compiler and the rest is divided
-    across four ring slots (`vmem_capacity_bytes // 2 // 4`, so 4 slots fit
-    within `vmem_capacity_bytes // 2`). Evaluated at trace time:
-    `get_tpu_info()` initializes the PJRT runtime.
+    across at least four ring slots (`vmem_capacity_bytes // 2 // 4`, so up to 8
+    smaller slots also fit within `vmem_capacity_bytes // 2`). Evaluated at
+    trace time: `get_tpu_info()` initializes the PJRT runtime.
     """
     return pltpu.get_tpu_info().vmem_capacity_bytes // 2 // 4
 
@@ -111,6 +111,7 @@ def _row_copy_fn(
     num_pools: int,
     split: int,
     step_rows: int,
+    *,
     vmem_budget_bytes: int | None = None,
 ):
     """Compiles the whole-row copy `pool[dst[i]] = pool[src[i]]` for one geometry.
@@ -139,12 +140,9 @@ def _row_copy_fn(
         offsets = jnp.arange(steps, dtype=src.dtype)
         src_steps = (src[:, None] * steps + offsets).reshape(-1)
         dst_steps = (dst[:, None] * steps + offsets).reshape(-1)
-        extra = (
-            {}
-            if vmem_budget_bytes is None
-            else {"vmem_budget_bytes": vmem_budget_bytes}
+        new_pool = pool_adapters.copy_blocks(
+            view, src_steps, dst_steps, vmem_budget_bytes=vmem_budget_bytes
         )
-        new_pool = pool_adapters.copy_blocks(view, src_steps, dst_steps, **extra)
         return new_pool.reshape(pool.shape), src[0]
 
     budget_suffix = "" if vmem_budget_bytes is None else f"b{vmem_budget_bytes}"

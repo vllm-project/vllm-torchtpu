@@ -174,6 +174,8 @@ def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(
             noop_idx = jnp.zeros((8,), dtype=jnp.int32)
             out_noop = pool_adapters.copy_blocks(pool, noop_idx, noop_idx)
             np.testing.assert_array_equal(np.asarray(out_noop), before)
+            if interpret:
+                assert ipc.races is not None and not ipc.races.races_found
 
             # Mixed no-ops + overlapping chain: pool[1]=pool[0], pool[2]=pool[1].
             src = jnp.asarray([0, 0, 1, 3, 2], dtype=jnp.int32)
@@ -183,6 +185,8 @@ def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(
             for s, d in zip(np.asarray(src), np.asarray(dst)):
                 expected[d] = expected[s]
             np.testing.assert_array_equal(np.asarray(out), expected)
+            if interpret:
+                assert ipc.races is not None and not ipc.races.races_found
 
             # Duplicate dst where later pair is a no-op (2 -> 2) preserves pool[2].
             src_dup = jnp.asarray([0, 2, 2], dtype=jnp.int32)
@@ -192,13 +196,13 @@ def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(
             expected_dup[2] = before[0]
             expected_dup[1] = before[0]
             np.testing.assert_array_equal(np.asarray(out_dup), expected_dup)
+            if interpret:
+                assert ipc.races is not None and not ipc.races.races_found
 
-            # Empty pair list returns pool untouched.
+            # Empty pair list returns pool untouched (omits pallas_call).
             empty = jnp.zeros((0,), dtype=jnp.int32)
             out_empty = pool_adapters.copy_blocks(pool, empty, empty)
             np.testing.assert_array_equal(np.asarray(out_empty), before)
-        if interpret:
-            assert ipc.races is not None and not ipc.races.races_found
 
 
 def _collect_unconditional_prims(jaxpr):
@@ -381,8 +385,8 @@ def test_copy_blocks_hazards_and_multibatch(
                 for s, d in zip(src_list, dst_list):
                     expected[d] = expected[s]
                 np.testing.assert_array_equal(np.asarray(out), expected)
-        if interpret:
-            assert ipc.races is not None and not ipc.races.races_found
+                if interpret:
+                    assert ipc.races is not None and not ipc.races.races_found
 
 
 @pytest.mark.parametrize(
@@ -410,27 +414,33 @@ def test_copy_ring_slots_respects_budget_and_na(shape, na, budget, expected):
 
 
 @pytest.mark.parametrize(
+    "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
+)
+@pytest.mark.parametrize(
     ("pool_shape", "budget", "expected_slots", "expected_vmem_limit"),
     [
-        ((NB, 128, 64, 2, 2, LANES), None, 4, None),  # 8 MiB default -> 32 MiB
-        ((NB, 128, 64, 2, 2, LANES), 32 << 20, 4, None),  # 8 MiB @ 32 MiB cap
-        ((NB, BS, KH, PACK, LANES), 64 << 20, 8, None),  # 64 KiB -> 512 KiB <= 32 MiB
-        ((NB, 128, 64, 2, 2, LANES), 64 << 20, 8, 128 << 20),  # 8 MiB -> 64 MiB
-        ((NB, 64, 128, 4, 2, LANES), 64 << 20, 4, 128 << 20),  # 16 MiB -> 64 MiB
+        ((NB, 64, 32, 2, 2, LANES), None, 8, None),  # 2 MiB * 8 = 16 MiB
+        ((NB, BS, KH, PACK, LANES), 64 << 20, 8, None),  # 64 KiB -> 512 KiB
+        ((NB, 64, 64, 2, 2, LANES), None, 8, 64 << 20),  # 4 MiB * 8 = 32 MiB
+        ((NB, 128, 64, 2, 2, LANES), 32 << 20, 4, 64 << 20),  # 8 MiB * 4 = 32 MiB
+        ((NB, 128, 64, 2, 2, LANES), 64 << 20, 8, 128 << 20),  # 8 MiB * 8 = 64 MiB
+        ((NB, 64, 128, 4, 2, LANES), 64 << 20, 4, 128 << 20),  # 16 MiB * 4 = 64 MiB
     ],
     ids=[
-        "default-32mib",
-        "explicit-32mib",
+        "2mib-at-16mib-boundary",
         "small-block-64mib-budget",
+        "default-32mib-scratch",
+        "explicit-32mib-budget",
         "8mib-block-64mib-budget",
         "16mib-block-64mib-budget",
     ],
 )
-def test_copy_blocks_sets_compiler_vmem_limit_only_above_32mib(
-    pool_shape, budget, expected_slots, expected_vmem_limit
+def test_copy_blocks_sets_compiler_vmem_limit_above_16mib(
+    debug_checks, pool_shape, budget, expected_slots, expected_vmem_limit
 ):
-    """Verify Pallas CompilerParams raises vmem_limit_bytes only when ring
-    scratch exceeds the 32 MiB default cap, and lowers cleanly for TPU."""
+    """Verify `copy_blocks` forwards `vmem_budget_bytes` (with debug checks off
+    and on), raises CompilerParams.vmem_limit_bytes only when ring scratch
+    exceeds 16 MiB, and lowers cleanly for TPU."""
     pool = jax.ShapeDtypeStruct(pool_shape, jnp.bfloat16)
     src = jnp.zeros((8,), dtype=jnp.int32)
     dst = jnp.zeros((8,), dtype=jnp.int32)
@@ -439,21 +449,22 @@ def test_copy_blocks_sets_compiler_vmem_limit_only_above_32mib(
         == expected_slots
     )
     extra = {} if budget is None else {"vmem_budget_bytes": budget}
-    jaxpr = jax.make_jaxpr(lambda p, s, d: pool_adapters.copy_blocks(p, s, d, **extra))(
-        pool, src, dst
-    )
-    pallas_eqns = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
-    assert len(pallas_eqns) == 1
-    cp = pallas_eqns[0].params.get("compiler_params")
-    actual_limit = cp.vmem_limit_bytes if cp is not None else None
-    assert actual_limit == expected_vmem_limit
+    with pl.enable_debug_checks(debug_checks):
+        jaxpr = jax.make_jaxpr(
+            lambda p, s, d: pool_adapters.copy_blocks(p, s, d, **extra)
+        )(pool, src, dst)
+        pallas_eqns = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
+        assert len(pallas_eqns) == 1
+        cp = pallas_eqns[0].params.get("compiler_params")
+        actual_limit = cp.vmem_limit_bytes if cp is not None else None
+        assert actual_limit == expected_vmem_limit
 
-    lowered = (
-        jax.jit(lambda p, s, d: pool_adapters.copy_blocks(p, s, d, **extra))
-        .trace(pool, src, dst)
-        .lower(lowering_platforms=("tpu",))
-    )
-    assert "_copy_kernel" in lowered.as_text()
+        lowered = (
+            jax.jit(lambda p, s, d: pool_adapters.copy_blocks(p, s, d, **extra))
+            .trace(pool, src, dst)
+            .lower(lowering_platforms=("tpu",))
+        )
+        assert "_copy_kernel" in lowered.as_text()
 
 
 def test_copy_blocks_debug_check_raises_on_the_host():

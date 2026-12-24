@@ -30,6 +30,7 @@ import numpy as np
 import pytest
 import torch
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from tests.distributed.tpu_test_utils import run_in_isolated_process
 from tests.layers.adapter.mamba_state_copy_test_utils import (
@@ -116,7 +117,7 @@ def test_valid_pairs_reach_the_copy_kernel_unchanged():
     programs copy exactly what they copied without it."""
     seen = []
 
-    def kernel(pool, src, dst, in_pool=None):
+    def kernel(pool, src, dst, in_pool=None, *, vmem_budget_bytes=None):
         seen.append((src, dst))
         return numpy_copy_blocks(pool, src, dst)
 
@@ -251,11 +252,29 @@ def test_with_debug_checks_both_programs_copy_valid_pairs_on_tpu():
     run_in_isolated_process(_copies_with_debug_checks_on_tpu)
 
 
+def test_row_copy_forwards_vmem_budget_bytes_to_copy_blocks():
+    """Verify `_row_copy_fn` forwards `vmem_budget_bytes` to `copy_blocks`."""
+    seen = []
+
+    def kernel(pool, src, dst, in_pool=None, *, vmem_budget_bytes=None):
+        seen.append(vmem_budget_bytes)
+        return numpy_copy_blocks(pool, src, dst)
+
+    pool = _rows_pool()
+    src, dst = _indices(VALID)
+    with patch.object(pool_adapters, "_copy_blocks_unchecked", kernel):
+        row_copy_program(num_pools=2, split=2, step_rows=2, vmem_budget_bytes=64 << 20)(
+            pool, src, dst
+        )
+        row_copy_program(num_pools=2, split=2, step_rows=2)(pool, src, dst)
+    assert seen == [64 << 20, None]
+
+
 @pytest.mark.parametrize(
     ("chip", "expected_step_mib", "expected_vmem_limit"),
     [
-        ("TPU_V5P", 8, None),
-        ("TPU_7X", 8, None),
+        ("TPU_V5P", 8, 64 << 20),
+        ("TPU_7X", 8, 64 << 20),
         ("TPU_V5E", 16, 128 << 20),
         ("TPU_V6E", 16, 128 << 20),
     ],
@@ -264,9 +283,7 @@ def test_copy_step_budget_and_ring_vmem_limit_across_chip_versions(
     chip, expected_step_mib, expected_vmem_limit
 ):
     """Each TPU generation sizes 4 ring slots within half of its default VMEM
-    and raises CompilerParams.vmem_limit_bytes only when scratch exceeds 32 MiB."""
-    from jax.experimental.pallas import tpu as pltpu
-
+    and raises CompilerParams.vmem_limit_bytes only when scratch exceeds 16 MiB."""
     info = pltpu.get_tpu_info_for_chip(getattr(pltpu.ChipVersion, chip), 1)
     with patch.object(mamba_state_copy_op.pltpu, "get_tpu_info", lambda: info):
         step_budget = mamba_state_copy_op._copy_step_budget_bytes()
