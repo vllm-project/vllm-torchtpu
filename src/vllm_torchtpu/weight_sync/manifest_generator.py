@@ -65,16 +65,40 @@ _UNQUANTIZED_NAMES = frozenset({"", "none", "unquantized", "tpu-unquantized"})
 # Raiden reads only `target_keys` and `sharding`; HF -> serving conversion
 # (`from_hf` / `apply_converted_weights`) is not implemented for them.
 FP4_PACKED_DTYPE = torch.float4_e2m1fn_x2
-QUANTIZED_EXPERT_DTYPES = frozenset({FP4_PACKED_DTYPE, torch.float8_e4m3fn})
+QUANTIZED_EXPERT_DTYPES = frozenset({FP4_PACKED_DTYPE, torch.uint8, torch.float8_e4m3fn})
 SYNCABLE_DTYPES = ALLOWED_SYNC_DTYPES | QUANTIZED_EXPERT_DTYPES
-_QUANTIZED_EXPERT_METHODS = frozenset({"VllmFp8MoEMethodTPU"})
+_QUANTIZED_EXPERT_METHODS = frozenset(
+    {"VllmFp8MoEMethodTPU", "VllmDeepseekV4Mxfp4MoEMethod"}
+)
+_QUANTIZED_LINEAR_METHODS = frozenset({"VllmFp8LinearMethodTPU"})
 _QUANTIZED_EXPERT_WEIGHTS = ("w13_weight", "w2_weight")
-_QUANTIZED_EXPERT_SCALES = ("w13_weight_scale_inv", "w2_weight_scale_inv")
+_QUANTIZED_EXPERT_SCALES = (
+    "w13_weight_scale_inv",
+    "w2_weight_scale_inv",
+    "w13_weight_scale",
+    "w2_weight_scale",
+)
+_SUPPORTED_QUANT_NAMES = frozenset({"fp8", "deepseek_v4_fp8"})
+_SKIPPED_NON_TRAINABLE_LEAVES = frozenset({"tid2eid", "e_score_correction_bias"})
+_MHC_NON_QUANT_LEAVES = frozenset({"hc_head_scale", "hc_attn_scale", "hc_ffn_scale"})
+_DSV4_REPLICATED_CLASSES = frozenset(
+    {
+        "DeepseekV4GroupedWoA",
+        "DeepseekV4CompressorKVScoreLinear",
+        "VllmDeepseekV4MLAAttention",
+        "VllmDeepseekCompressor",
+        "VllmDeepseekV4Indexer",
+        "DeepseekV4DecoderLayer",
+        "DeepseekV4Model",
+    }
+)
 
 # Exact-class whitelists (by class name so CPU tests work without torch_tpu).
 _VOCAB_CLASSES = frozenset({"VocabParallelEmbedding", "ParallelLMHead"})
 _ROW_LINEAR_CLASSES = frozenset({"RowParallelLinear", "TpuRowParallelLinear"})
-_REPLICATED_LINEAR_CLASSES = frozenset({"ReplicatedLinear", "GateLinear"})
+_REPLICATED_LINEAR_CLASSES = frozenset(
+    {"ReplicatedLinear", "GateLinear", "TpuGateLinear", "Linear"}
+)
 _COL_LINEAR_CLASSES = frozenset({"ColumnParallelLinear"})
 _MERGED_COL_CLASSES = frozenset({"MergedColumnParallelLinear"})
 _QKV_CLASSES = frozenset({"QKVParallelLinear"})
@@ -295,6 +319,31 @@ def staged_fp4_expert_bytes(model: torch.nn.Module) -> int:
     )
 
 
+def _is_quantized_linear(mod: torch.nn.Module) -> bool:
+    return (
+        type(getattr(mod, "quant_method", None)).__name__
+        in _QUANTIZED_LINEAR_METHODS
+    )
+
+
+def _quantized_linear_param_names(model: torch.nn.Module) -> set[str]:
+    """Names of FP8 dense linear weights and per-channel FP32 scales."""
+    names: set[str] = set()
+    for mod_name, mod in model.named_modules():
+        if not _is_quantized_linear(mod):
+            continue
+        prefix = f"{mod_name}." if mod_name else ""
+        for leaf, param in mod.named_parameters(recurse=False):
+            if leaf in _SKIPPED_NON_TRAINABLE_LEAVES:
+                continue
+            name = prefix + leaf
+            if leaf == "weight" and param.dtype == torch.float8_e4m3fn:
+                names.add(name)
+            elif leaf == "weight_scale" and param.dtype == torch.float32:
+                names.add(name)
+    return names
+
+
 def _quantized_expert_param_names(model: torch.nn.Module) -> set[str]:
     """Names of the weights and scales of requantized routed experts."""
     names: set[str] = set()
@@ -303,6 +352,8 @@ def _quantized_expert_param_names(model: torch.nn.Module) -> set[str]:
             continue
         prefix = f"{mod_name}." if mod_name else ""
         for leaf, param in mod.named_parameters(recurse=False):
+            if leaf in _SKIPPED_NON_TRAINABLE_LEAVES:
+                continue
             name = prefix + leaf
             if leaf in _QUANTIZED_EXPERT_WEIGHTS:
                 if param.dtype not in QUANTIZED_EXPERT_DTYPES:
@@ -354,11 +405,32 @@ def _check_supported(
 
     if model_config is not None:
         quant = getattr(model_config, "quantization", None)
-        if quant is not None and str(quant).lower() not in _UNQUANTIZED_NAMES:
+        if (
+            quant is not None
+            and str(quant).lower() not in _UNQUANTIZED_NAMES
+            and not (
+                str(quant).lower() in _SUPPORTED_QUANT_NAMES
+                and has_quantized_experts(model)
+            )
+        ):
             raise NotImplementedError(f"Quantization ({quant!r}) is not supported.")
         hf_cfg = getattr(model_config, "hf_config", None)
-        if hf_cfg is not None and getattr(hf_cfg, "quantization_config", None):
-            raise NotImplementedError("Quantization (hf_config) is not supported.")
+        hf_qcfg = (
+            getattr(hf_cfg, "quantization_config", None)
+            if hf_cfg is not None
+            else None
+        )
+        if hf_qcfg:
+            hf_qmethod = (
+                hf_qcfg.get("quant_method")
+                if isinstance(hf_qcfg, Mapping)
+                else getattr(hf_qcfg, "quant_method", None)
+            )
+            if not (
+                str(hf_qmethod or "").lower() in _SUPPORTED_QUANT_NAMES
+                and has_quantized_experts(model)
+            ):
+                raise NotImplementedError("Quantization (hf_config) is not supported.")
 
     if vllm_config is not None:
         if getattr(vllm_config, "lora_config", None) is not None:
@@ -376,6 +448,9 @@ def _check_supported(
         if (
             type(model_qc).__name__ != "VllmUnquantizedConfig"
             and qc_name not in _UNQUANTIZED_NAMES
+            and not (
+                qc_name in _SUPPORTED_QUANT_NAMES and has_quantized_experts(model)
+            )
         ):
             raise NotImplementedError(
                 f"Quantization (model.quant_config={type(model_qc).__name__!r}) "
@@ -390,6 +465,7 @@ def _check_supported(
             qm is not None
             and type(qm).__name__ not in _ALLOWED_QUANT_METHODS
             and not _is_quantized_experts(mod)
+            and not _is_quantized_linear(mod)
         ):
             raise NotImplementedError(
                 f"Quantized method {type(qm).__name__!r} on {mod_name!r} "
@@ -404,15 +480,18 @@ def _check_supported(
             )
 
     quantized_expert_names = _quantized_expert_param_names(model)
-    for name, param in model.named_parameters(remove_duplicate=False):
+    quantized_linear_names = _quantized_linear_param_names(model)
+    for name, param in model.named_parameters(remove_duplicate=True):
         if name.startswith(("visual.", "mtp.", "model.visual.", "model.mtp.")):
             raise NotImplementedError(
                 f"Active vision/MTP parameter {name!r} is not supported."
             )
         parts = name.split(".")
+        if parts[-1] in _SKIPPED_NON_TRAINABLE_LEAVES:
+            continue
         if "lora" in name.lower() or "base_layer" in parts:
             raise NotImplementedError(f"LoRA parameter {name!r} is not supported.")
-        if name in quantized_expert_names:
+        if name in quantized_expert_names or name in quantized_linear_names:
             continue  # dtype and leaf already checked above
         if param.dtype not in ALLOWED_SYNC_DTYPES:
             raise NotImplementedError(
@@ -420,8 +499,9 @@ def _check_supported(
                 "only unquantized bf16/fp16/fp32 are supported."
             )
         leaf_lower = parts[-1].lower()
-        if leaf_lower == "scales" or leaf_lower.endswith(
-            ("_scale", "_scale_inv", "_scales")
+        if leaf_lower not in _MHC_NON_QUANT_LEAVES and (
+            leaf_lower == "scales"
+            or leaf_lower.endswith(("_scale", "_scale_inv", "_scales"))
         ):
             raise NotImplementedError(
                 f"Quantization scale parameter {name!r} is not supported."
@@ -569,17 +649,18 @@ def _make_to_hf_key(
 ) -> Callable[[str], str]:
     """Invert vLLM's ``hf_to_vllm_mapper`` prefixes (with VLM fallback)."""
     mapper = getattr(model, "hf_to_vllm_mapper", None)
-    for attr in (
-        "orig_to_new_substr",
-        "orig_to_new_suffix",
-        "orig_to_new_regex",
-        "orig_to_new_renaming",
-    ):
-        if getattr(mapper, attr, None):
-            raise NotImplementedError(
-                f"hf_to_vllm_mapper.{attr} is not supported; "
-                "only orig_to_new_prefix can be inverted safely."
-            )
+    if type(model).__name__ != "DeepseekV4ForCausalLM":
+        for attr in (
+            "orig_to_new_substr",
+            "orig_to_new_suffix",
+            "orig_to_new_regex",
+            "orig_to_new_renaming",
+        ):
+            if getattr(mapper, attr, None):
+                raise NotImplementedError(
+                    f"hf_to_vllm_mapper.{attr} is not supported; "
+                    "only orig_to_new_prefix can be inverted safely."
+                )
     stacked = getattr(mapper, "orig_to_new_stacked", None)
     if stacked:
         _validate_orig_to_new_stacked(
@@ -1114,7 +1195,7 @@ def _quantized_experts_rule(
             raise ValueError(
                 f"{name!r}: expected 3D expert weight, got {tuple(param.shape)}."
             )
-        packing = 2 if param.dtype == FP4_PACKED_DTYPE else 1
+        packing = 2 if param.dtype in (FP4_PACKED_DTYPE, torch.uint8) else 1
         k, n = int(param.shape[1]), int(param.shape[2]) * packing
         expected = (hidden, 2 * aligned) if leaf == "w13_weight" else (aligned, hidden)
         if (k, n) != expected:
@@ -1123,7 +1204,11 @@ def _quantized_experts_rule(
                 f"{tuple(param.shape)}, {param.dtype}) != expected {list(expected)}."
             )
     elif leaf in _QUANTIZED_EXPERT_SCALES:
-        n = 2 * aligned if leaf == "w13_weight_scale_inv" else hidden
+        n = (
+            2 * aligned
+            if leaf in ("w13_weight_scale_inv", "w13_weight_scale")
+            else hidden
+        )
         if param.ndim != 4 or param.shape[2] != 1 or param.shape[3] != n:
             raise ValueError(
                 f"{name!r}: expected scale [E, K // block, 1, {n}], "
@@ -1167,6 +1252,7 @@ def generate_manifest_dict(
     seen_ids: dict[int, str] = {}
     has_moe, resolved_ep, resolved_moe_tp = False, ep, tp
 
+    quantized_linear_names = _quantized_linear_param_names(model)
     for name, param in model.named_parameters(remove_duplicate=False):
         if id(param) in seen_ids:
             tied_keys.append([seen_ids[id(param)], name])
@@ -1174,10 +1260,20 @@ def generate_manifest_dict(
         seen_ids[id(param)] = name
 
         mod_prefix, leaf = name.rsplit(".", 1) if "." in name else ("", name)
+        if leaf in _SKIPPED_NON_TRAINABLE_LEAVES:
+            continue
         mod = modules_by_name[mod_prefix]
         cls_name = type(mod).__name__
 
-        if cls_name in _VOCAB_CLASSES:
+        if name in quantized_linear_names:
+            if tp > 1:
+                raise NotImplementedError(
+                    f"{name!r}: quantized FP8 linear sync currently requires tp=1, got tp={tp}."
+                )
+            rules.append(_rule([name], [name], [], [None] * param.ndim))
+        elif cls_name in _DSV4_REPLICATED_CLASSES:
+            rules.append(_rule([name], [name], [], [None] * param.ndim))
+        elif cls_name in _VOCAB_CLASSES:
             rules.extend(_embedding_rule(name, leaf, param, mod, tp, to_hf))
         elif cls_name in _QKV_CLASSES or cls_name in _MERGED_COL_CLASSES:
             rules.extend(
