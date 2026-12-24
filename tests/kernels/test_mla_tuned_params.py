@@ -147,6 +147,7 @@ def test_k3_tp32_fp8_8k_layout_tuned_params(
     mixed = get_tuned_params(mixed_key)
     assert mixed.q_split == q_split
     assert mixed.num_kv_pages_per_block == mixed_kv_pages
+    assert mixed.num_queries_per_block == 512
 
     for max_num_tokens in (1, 3, 64, 8192):
         decode = get_decode_tuned_params(
@@ -194,7 +195,7 @@ def test_untuned_decode_block_spans_3072_tokens(
 
     assert decode.num_kv_pages_per_block == kv_pages
     assert decode.decode_batch_size == 4
-    assert logger.warning.call_args.args[1] == live_key
+    assert logger.warning_once.call_args.args[1] == live_key
 
 
 def test_decode_uses_config_key_when_live_key_misses(
@@ -215,7 +216,7 @@ def test_decode_uses_config_key_when_live_key_misses(
     )
 
     assert decode.decode_batch_size == 8
-    logger.warning.assert_not_called()
+    logger.warning_once.assert_not_called()
 
 
 def test_k3_mixed_tuned_params_require_matching_geometry(

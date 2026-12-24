@@ -1397,7 +1397,7 @@ def get_tuned_params(tuning_key: TuningKey) -> TunableParams:
     if tuning_key in tuned_params_mapping:
         return tuned_params_mapping[tuning_key]
     else:
-        logger.warning(
+        logger.warning_once(
             "No tuned parameters found for the given tuning key: %s, "
             "using default parameters",
             tuning_key,
@@ -1427,7 +1427,7 @@ def get_decode_tuned_params(
         tuned = tuned_params_mapping.get(config_key)
     if tuned is not None:
         return tuned
-    logger.warning(
+    logger.warning_once(
         "No tuned parameters found for the given tuning key: %s, "
         "using default parameters",
         live_key,
