@@ -78,7 +78,7 @@ _LOG2E = float(1.0 / math.log(2.0))
 _LN2 = float(math.log(2.0))
 _MASK_NEG_SCORE = -1e30
 _INIT_MAX_SCORE = -1e20
-_FP8_P_SCALE = 256.0
+_FP8_P_LOG2_SHIFT = 8.0  # exp2(s - (m - 8)) == 256 * exp2(s - m), zero VPU mul!
 _FP8_Q_MAX = 240.0
 
 
@@ -1281,7 +1281,8 @@ def _union_attention_pallas_kernel(
     kv_rope_block = kv_block // rope_pack
     use_fp8_qk = compute_mode == "fp8"
     use_fp8_pv = compute_mode in ("fp8", "bf16_fp8pv")
-    o_final_scale = (k_scale / _FP8_P_SCALE) if use_fp8_pv else k_scale
+    p_log2_shift = _FP8_P_LOG2_SHIFT if use_fp8_pv else 0.0
+    o_final_scale = k_scale
 
     def _start_fetch_kv(bi, slot):
         k_off = bi * kv_block
@@ -1483,7 +1484,11 @@ def _union_attention_pallas_kernel(
                             s_max = jnp.max(s, axis=1, keepdims=True)
                             if first_block:
                                 m_new = jnp.maximum(_INIT_MAX_SCORE, s_max)
-                                p = jnp.exp2(s - m_new)
+                                p = jnp.exp2(
+                                    s - (m_new - p_log2_shift)
+                                    if use_fp8_pv
+                                    else s - m_new
+                                )
                                 lanes_p = p[:, :128]
                                 for loff in range(128, kv_block, 128):
                                     lanes_p = lanes_p + p[:, loff : loff + 128]
@@ -1492,7 +1497,11 @@ def _union_attention_pallas_kernel(
                             else:
                                 m_prev = m_vmem_ref[sg, qs]
                                 m_new = jnp.maximum(m_prev, s_max)
-                                p = jnp.exp2(s - m_new)
+                                p = jnp.exp2(
+                                    s - (m_new - p_log2_shift)
+                                    if use_fp8_pv
+                                    else s - m_new
+                                )
                                 alpha = jnp.exp2(m_prev - m_new)
                                 lanes_p = p[:, :128]
                                 for loff in range(128, kv_block, 128):
@@ -1503,7 +1512,7 @@ def _union_attention_pallas_kernel(
                             m_vmem_ref[sg, qs] = m_new
 
                             p_mat = (
-                                (p * _FP8_P_SCALE).astype(jnp.float8_e4m3fn)
+                                p.astype(jnp.float8_e4m3fn)
                                 if use_fp8_pv
                                 else p.astype(jnp.bfloat16)
                             )
@@ -1589,8 +1598,9 @@ def _union_attention_pallas_kernel(
 
                     if emit_lse:
                         m_fin = m_vmem_ref[sg, qs]
+                        m_eff = (m_fin - p_log2_shift) if use_fp8_pv else m_fin
                         lse_col = jnp.where(
-                            has_mass, m_fin * _LN2 + jnp.log(l_safe), -jnp.inf
+                            has_mass, m_eff * _LN2 + jnp.log(l_safe), -jnp.inf
                         )
                         blse_vmem_ref[pl.ds(t0, q_sub_tokens), :, :] = lse_col.reshape(
                             q_sub_tokens, num_heads, 1
