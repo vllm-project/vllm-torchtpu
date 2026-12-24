@@ -248,6 +248,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
     VLLM_TPU_API_SERVER_BALANCE: bool = False
     VLLM_TPU_WORKER_CPU_CORES: int = 0
+    VLLM_TPU_WORKER_SERVING_CORE: bool = False
     VLLM_TPU_STREAM_INTERVAL: int | None = None
     VLLM_TPU_DP_SYNC_INTERVAL: int | None = None
     VLLM_TPU_INCREMENTAL_BLOCK_HASH: bool = False
@@ -1683,6 +1684,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU worker that drives it; every other vLLM process on the host keeps off
     # them (worker/cpu_partition.py). 0 leaves placement to the OS scheduler.
     "VLLM_TPU_WORKER_CPU_CORES": env_nonnegative_int("VLLM_TPU_WORKER_CPU_CORES", 0),
+    # With VLLM_TPU_WORKER_CPU_CORES: the TPU worker's serving thread gets one
+    # whole core of its block to itself from its first step on; every other
+    # thread of the worker runs on the rest of the block
+    # (cpu_partition.isolate_serving_thread).
+    "VLLM_TPU_WORKER_SERVING_CORE": env_bool("VLLM_TPU_WORKER_SERVING_CORE"),
     # API server: stream every N tokens instead of every engine step, as
     # vLLM's --stream-interval does (stream_interval.py). A latency/overhead
     # dial for deployments that configure a server role only through its

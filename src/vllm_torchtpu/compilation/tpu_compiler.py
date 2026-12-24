@@ -171,6 +171,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_API_SERVER_BALANCE",
     # Host CPU placement of the serving processes (worker/cpu_partition.py).
     "VLLM_TPU_WORKER_CPU_CORES",
+    "VLLM_TPU_WORKER_SERVING_CORE",
     # How the host calls cached compiled regions (compilation/direct_call.py).
     "VLLM_TPU_DIRECT_COMPILED_CALLS",
     # Selects the packed verify-step program over the separate ones; each

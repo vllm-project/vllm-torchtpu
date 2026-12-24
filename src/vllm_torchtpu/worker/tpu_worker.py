@@ -110,6 +110,10 @@ class TPUWorker(WorkerBase):
 
         # TPU-specific extras not in WorkerBase.
         self.devices = devices if devices is not None else []
+        # The thread of the first execute_model is the serving thread.
+        self._isolate_serving_thread = (
+            envs.VLLM_TPU_WORKER_CPU_CORES > 0 and envs.VLLM_TPU_WORKER_SERVING_CORE
+        )
         self.device_ranks = set(device.id for device in self.devices)
 
         if self.cache_config.cache_dtype == "auto":
@@ -554,6 +558,11 @@ class TPUWorker(WorkerBase):
         return self._reserve_deepseek_v41_scale_companion(available)
 
     def execute_model(self, scheduler_output):
+        if self._isolate_serving_thread:
+            from vllm_torchtpu.worker import cpu_partition
+
+            cpu_partition.isolate_serving_thread()
+            self._isolate_serving_thread = False
         return self.model_runner.execute_model(scheduler_output)
 
     def sample_tokens(self, grammar_output):

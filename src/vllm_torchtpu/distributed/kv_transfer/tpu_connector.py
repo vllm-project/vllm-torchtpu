@@ -97,6 +97,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.utils import synchronize_tensors
+from vllm_torchtpu.worker import cpu_partition
 
 logger = init_logger(__name__)
 
@@ -6283,6 +6284,8 @@ class TPURaidenConnectorWorker:
             self._stage3_submit_threads.append(thread)
 
     def _stage3_submit_worker_loop(self) -> None:
+        # Started lazily by the serving thread: off its core when isolated.
+        cpu_partition.leave_serving_core()
         while True:
             task = self._stage3_submit_queue.get()
             try:

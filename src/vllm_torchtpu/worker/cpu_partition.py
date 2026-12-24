@@ -22,6 +22,13 @@ node's core list, belong to the TPU workers; everything else is left to the
 other vLLM processes (not processes started outside vLLM, such as a Ray
 head or raylet). A worker takes the next free block on the node of the TPU
 device it opened; any other vLLM process restricts itself to the rest.
+
+Inside a block the worker's threads float. A thread that shares the serving
+thread's core (its SMT sibling) slows it down, and a KV-transfer receive
+thread copying bytes off the network does so for as long as the bytes flow.
+With VLLM_TPU_WORKER_SERVING_CORE the serving thread takes one whole core of
+the block for itself (`isolate_serving_thread`) and every other thread runs
+on the rest.
 """
 
 from __future__ import annotations
@@ -30,6 +37,7 @@ import contextlib
 import fcntl
 import glob
 import os
+import threading
 
 from vllm_torchtpu.logger import init_logger
 
@@ -206,6 +214,61 @@ def pin_worker(cores_per_device: int) -> list[int]:
         cpus,
     )
     return cpus
+
+
+# (the serving thread's CPUs, every other thread's CPUs) once the serving
+# thread is isolated
+_serving_split: tuple[set[int], set[int]] | None = None
+
+
+def isolate_serving_thread() -> None:
+    """Give the calling thread, the TPU worker's serving thread, one whole core
+    of its pinned block, and move every other thread of the process to the
+    rest of the block. Call on the serving thread after the worker's helper
+    threads exist (they keep the CPUs they get here, and so do the threads
+    they start). A thread the serving thread starts later inherits its core:
+    such a thread calls `leave_serving_core` first."""
+    global _serving_split
+    if _serving_split is not None:
+        return
+    block = sorted(os.sched_getaffinity(0))
+    path = f"/sys/devices/system/cpu/cpu{block[0]}/topology/thread_siblings_list"
+    core = set(_cpu_list(_read(path))) & set(block)
+    rest = set(block) - core
+    if not rest:
+        raise ValueError(
+            "VLLM_TPU_WORKER_SERVING_CORE needs a block of at least two cores; "
+            f"pid {os.getpid()} is pinned to CPUs {block}"
+        )
+    me = threading.get_native_id()
+    moved: set[int] = set()
+    # A second pass catches threads started while the first one ran.
+    for _ in range(3):
+        tids = {int(t) for t in os.listdir("/proc/self/task")} - moved - {me}
+        if not tids:
+            break
+        for tid in tids:
+            with contextlib.suppress(ProcessLookupError):  # exited after the listing
+                os.sched_setaffinity(tid, rest)
+        moved |= tids
+    os.sched_setaffinity(0, core)
+    _serving_split = (core, rest)
+    logger.info(
+        "VLLM_TPU_WORKER_SERVING_CORE: serving thread %d of pid %d on CPUs %s; "
+        "%d other threads on CPUs %s",
+        me,
+        os.getpid(),
+        sorted(core),
+        len(moved),
+        sorted(rest),
+    )
+
+
+def leave_serving_core() -> None:
+    """Move the calling thread off the serving thread's core, if it is
+    isolated: for helper threads the serving thread starts afterwards."""
+    if _serving_split is not None:
+        os.sched_setaffinity(0, _serving_split[1])
 
 
 def apply_host_split() -> None:
