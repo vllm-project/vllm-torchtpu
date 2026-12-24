@@ -861,6 +861,8 @@ def patch_api_server_cpu_pin(
     vllm_config: "VllmConfig | None" = None,
 ) -> bool | None:
     """Pin each API-server process at FastAPI lifespan startup."""
+    if _ENGINE_DONE:
+        return None
     opts = options(vllm_config)
     if opts.mode != "core" and _engine_node(opts) == "off":
         return None

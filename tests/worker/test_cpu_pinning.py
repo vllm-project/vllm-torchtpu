@@ -828,6 +828,8 @@ def test_validate_config_returns_early_after_pin_engine_process(monkeypatch):
         parallel_config=SimpleNamespace(distributed_executor_backend="uni"),
     )
     cpu_pinning.validate_config(cfg)
+    with pinned_launcher_modules():
+        assert cpu_pinning.patch_api_server_cpu_pin(cfg) is None
 
 
 def test_validate_config_skips_disjoint_node_in_restricted_cpuset(monkeypatch):
@@ -1216,6 +1218,7 @@ def test_migrate_to_node_branches(monkeypatch):
 )
 def test_patch_api_server_cpu_pin_lifespan(monkeypatch, pin_cfg):
     pinned: list[tuple[str, set[int]]] = []
+    monkeypatch.setattr(cpu_pinning, "_ENGINE_DONE", {})
     cfg = _config(**{cpu_pinning.KEY: pin_cfg})
 
     # Disabled config is a no-op.
