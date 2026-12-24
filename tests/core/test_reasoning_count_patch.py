@@ -185,7 +185,7 @@ def test_fast_count_subclass_fallback_and_validator_false(monkeypatch):
     stock_adapter = Qwen3ParserReasoningAdapter(_qwen3_tokenizer())
     # Force counting engine creation with a validator returning False.
     fast_adapter.count_reasoning_tokens([ord("a")])
-    stock_adapter.count_reasoning_tokens([ord("a")])
+    stock(stock_adapter, [ord("a")])
     fast_adapter._counting_parser_engine._complete_tool_call_validator = (
         lambda _t: False
     )
@@ -215,3 +215,25 @@ def test_additional_config_flag():
     assert reasoning_count_patch.enabled(_make_vllm_config(True)) is True
     with pytest.raises(ValueError, match="must be a bool"):
         reasoning_count_patch.enabled(_make_vllm_config("1"))
+
+
+def test_patch_registry_wires_vllm_config_and_platform_activation(monkeypatch):
+    from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
+
+    from vllm_torchtpu import patch_registry
+
+    target = "vllm_torchtpu.core.reasoning_count_patch:patch_reasoning_count_fast"
+    entry = next(p for p in patch_registry.PATCHES if p.target == target)
+    assert "platform_activation" in entry.stages
+    assert entry.vllm_config is True
+
+    stock = ParserEngineReasoningAdapter.count_reasoning_tokens
+    monkeypatch.setattr(ParserEngineReasoningAdapter, "count_reasoning_tokens", stock)
+    monkeypatch.setattr(
+        ParserEngineReasoningAdapter, "_tpu_count_fast", False, raising=False
+    )
+    monkeypatch.setattr(patch_registry, "PATCHES", (entry,))
+    monkeypatch.setattr(patch_registry, "_applied", set())
+    patch_registry.apply("platform_activation", vllm_config=_make_vllm_config(True))
+    assert ParserEngineReasoningAdapter.count_reasoning_tokens is not stock
+    assert target in patch_registry._applied
