@@ -947,3 +947,22 @@ def test_glm_loop_pp4_interleaved_dual_inflight_matches_pp1() -> None:
             atol=1e-4,
             rtol=1e-4,
         )
+
+
+def test_stage_pass_classes_have_distinct_forward_for_aot_cache():
+    """Cycle 0 and Cycle 1 stage passes must use distinct classes and forward
+    functions so vLLM's AOT compile cache (_model_hash_key(self.forward)) does
+    not collide across cycles on PP1/PP2."""
+    from vllm_torchtpu.models.vllm.glm_loop.model import (
+        _STAGE_PASS_CLASSES,
+        _GlmLoopCycle0StagePass,
+        _GlmLoopCycle1StagePass,
+    )
+
+    assert (_GlmLoopCycle0StagePass, _GlmLoopCycle1StagePass) == _STAGE_PASS_CLASSES
+    assert _GlmLoopCycle0StagePass is not _GlmLoopCycle1StagePass
+    assert _GlmLoopCycle0StagePass.forward is not _GlmLoopCycle1StagePass.forward
+    assert (
+        _GlmLoopCycle0StagePass.forward.__code__
+        is not _GlmLoopCycle1StagePass.forward.__code__
+    )

@@ -339,19 +339,17 @@ class _GlmLoopSlotBuilder:
         return layer
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "positions": 0,
-        "intermediate_tensors": 0,
-    }
-)
-class _GlmLoopStagePass(nn.Module):
-    """One compiled pass of a multi-pass looping PP stage (PP1 or PP2).
+class _GlmLoopStagePassBase(nn.Module):
+    """Shared base for compiled cycle passes on multi-pass looping PP stages.
 
     Holds non-owning references (via ``__dict__``) to the parent model's layer
     and damp-gate modules so ``named_parameters()`` and ``AutoWeightsLoader``
     only see the canonical ``model.layers.*`` and ``model.loop_damp_gates.*``
     names without duplicate prefixes.
+
+    Each cycle pass uses a distinct concrete subclass with its own ``forward``
+    method so vLLM's AOT compile cache (keyed by ``_model_hash_key(forward)``)
+    keeps Cycle 0 and Cycle 1 artifacts strictly separate.
     """
 
     def __init__(
@@ -376,6 +374,16 @@ class _GlmLoopStagePass(nn.Module):
         self.is_last_loop_stage = parent.pp_loop_plan.is_last_loop_stage
         self.is_final_cycle = pass_idx == parent.loop_layout.cycles - 1
 
+
+@support_torch_compile(
+    dynamic_arg_dims={
+        "positions": 0,
+        "intermediate_tensors": 0,
+    }
+)
+class _GlmLoopCycle0StagePass(_GlmLoopStagePassBase):
+    """Compiled Cycle-0 pass of a multi-pass looping PP stage (PP1 or PP2)."""
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -390,14 +398,55 @@ class _GlmLoopStagePass(nn.Module):
         if self.is_first_loop_stage:
             if residual is not None:
                 hidden_states = hidden_states + residual
-            if self.pass_idx > 0:
-                prev_cycle_input = intermediate_tensors[CYCLE_INPUT_KEY]
-                beta_prev = compute_glm_loop_damp_beta(
-                    parent.loop_damp_gates[self.pass_idx - 1], prev_cycle_input
-                )
-                hidden_states = prev_cycle_input + beta_prev * (
-                    hidden_states - prev_cycle_input
-                )
+            cycle_input_out = hidden_states
+            hidden_states = hidden_states.clone()
+            residual = None
+
+        for slot in range(self.start_slot, self.end_slot):
+            layer = parent.layers[slot]
+            hidden_states, residual = layer(positions_1d, hidden_states, residual)
+
+        out: dict[str, torch.Tensor] = {
+            "hidden_states": hidden_states,
+            "residual": residual
+            if residual is not None
+            else torch.zeros_like(hidden_states),
+        }
+        if cycle_input_out is not None:
+            out[CYCLE_INPUT_KEY] = cycle_input_out
+        return IntermediateTensors(out)
+
+
+@support_torch_compile(
+    dynamic_arg_dims={
+        "positions": 0,
+        "intermediate_tensors": 0,
+    }
+)
+class _GlmLoopCycle1StagePass(_GlmLoopStagePassBase):
+    """Compiled Cycle-1 pass of a multi-pass looping PP stage (PP1 or PP2)."""
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors,
+    ) -> IntermediateTensors:
+        parent: GlmLoopModel = self.__dict__["_parent"]
+        positions_1d = _normalize_positions(positions)
+        hidden_states = intermediate_tensors["hidden_states"]
+        residual: torch.Tensor | None = intermediate_tensors["residual"]
+
+        cycle_input_out: torch.Tensor | None = None
+        if self.is_first_loop_stage:
+            if residual is not None:
+                hidden_states = hidden_states + residual
+            prev_cycle_input = intermediate_tensors[CYCLE_INPUT_KEY]
+            beta_prev = compute_glm_loop_damp_beta(
+                parent.loop_damp_gates[self.pass_idx - 1], prev_cycle_input
+            )
+            hidden_states = prev_cycle_input + beta_prev * (
+                hidden_states - prev_cycle_input
+            )
             cycle_input_out = hidden_states
             hidden_states = hidden_states.clone()
             residual = None
@@ -425,6 +474,12 @@ class _GlmLoopStagePass(nn.Module):
         if cycle_input_out is not None:
             out[CYCLE_INPUT_KEY] = cycle_input_out
         return IntermediateTensors(out)
+
+
+_STAGE_PASS_CLASSES: tuple[type[_GlmLoopStagePassBase], ...] = (
+    _GlmLoopCycle0StagePass,
+    _GlmLoopCycle1StagePass,
+)
 
 
 @support_torch_compile(
@@ -558,8 +613,12 @@ class GlmLoopModel(DeepseekV2Model):
         # reference to `self`, so named_parameters() / load_weights() are
         # unaffected. Untouched on PP=1, PP0, and PP3.
         if self.pp_loop_plan.is_loop_stage:
+            assert len(self.pp_loop_plan.stage_passes) <= len(_STAGE_PASS_CLASSES), (
+                f"Looping PP supports at most {len(_STAGE_PASS_CLASSES)} loop cycles, "
+                f"got {len(self.pp_loop_plan.stage_passes)}."
+            )
             self._stage_pass_modules: nn.ModuleList | None = nn.ModuleList(
-                _GlmLoopStagePass(
+                _STAGE_PASS_CLASSES[pass_idx](
                     vllm_config=vllm_config,
                     prefix=f"{self.prefix}.pp{pp_rank}.cycle{pass_idx}",
                     parent=self,
