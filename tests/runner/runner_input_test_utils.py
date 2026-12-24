@@ -183,6 +183,11 @@ def _make_runner(
     runner._upload_unless_unchanged = types.MethodType(
         TPUModelRunner._upload_unless_unchanged, runner
     )
+    runner._h2d_prefetch = None
+    runner._decode_prefetch_plan = None
+    runner._take_prefetched_upload = types.MethodType(
+        TPUModelRunner._take_prefetched_upload, runner
+    )
     runner._dp_target_bucket = None
     runner._has_mamba_state = False
     # One pipeline stage: the runner embeds its own inputs.

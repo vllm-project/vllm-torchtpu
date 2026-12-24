@@ -883,7 +883,10 @@ class TPUWorker(WorkerBase):
         return self.model_runner.execute_model(scheduler_output)
 
     def sample_tokens(self, grammar_output):
-        return self.model_runner.sample_tokens(grammar_output)
+        output = self.model_runner.sample_tokens(grammar_output)
+        # From here the worker waits for the next step: stage its likely inputs.
+        self.model_runner.prefetch_decode_uploads()
+        return output
 
     def profile_pipeline_chunks(self) -> dict:
         return self.model_runner.profile_pipeline_chunks()

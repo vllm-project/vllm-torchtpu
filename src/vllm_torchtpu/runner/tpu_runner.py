@@ -796,6 +796,11 @@ class TPUModelRunner(GPUModelRunner):
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
+    # A pure-decode step's (token slice, seq_lens length, request count), and
+    # the next step's predicted uploads by slot, (host bytes, device tensor);
+    # see `prefetch_decode_uploads`.
+    _decode_prefetch_plan: tuple[slice, int, int] | None = None
+    _h2d_prefetch: dict[str, tuple[bytes, torch.Tensor]] | None = None
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
@@ -3940,14 +3945,25 @@ class TPUModelRunner(GPUModelRunner):
             subtract_rejected and not self.uses_mrope and self.device.type == "tpu"
         )
         if not self.uses_mrope and not packed_rejected:
-            self.position_ids = self.positions_cpu[local_token_slice].to(
-                self.device, non_blocking=True
+            self.position_ids = self._take_prefetched_upload(
+                "positions", self.positions_cpu[local_token_slice]
             )
         seq_lens: torch.Tensor | None = None
         if not packed_rejected:
-            seq_lens = self.seq_lens_cpu[:target_num_reqs].to(
-                self.device, non_blocking=True
+            seq_lens = self._take_prefetched_upload(
+                "seq_lens", self.seq_lens_cpu[:target_num_reqs]
             )
+        self._decode_prefetch_plan = (
+            (local_token_slice, target_num_reqs, num_reqs)
+            if max_num_scheduled_tokens_all_reqs == 1
+            and pcp_plan is None
+            and not self.uses_mrope
+            and not packed_rejected
+            and not self.speculative_config
+            and start_index == 0
+            and num_reqs == self.input_batch.num_reqs
+            else None
+        )
 
         # Async spec: seq_lens/positions were advanced optimistically (every
         # draft from the previous step assumed accepted). Subtract the real
@@ -4323,6 +4339,43 @@ class TPUModelRunner(GPUModelRunner):
         dev = host.to(self.device, non_blocking=non_blocking)
         self._h2d_reuse[slot] = (key, dev, host)
         return dev
+
+    def _take_prefetched_upload(self, slot: str, host: torch.Tensor) -> torch.Tensor:
+        """`host.to(self.device)`, or `slot`'s prefetched upload when it holds
+        the same values."""
+        prefetched = self._h2d_prefetch.pop(slot, None) if self._h2d_prefetch else None
+        if prefetched is not None and prefetched[0] == host.numpy().tobytes():
+            return prefetched[1]
+        return host.to(self.device, non_blocking=True)
+
+    def prefetch_decode_uploads(self) -> None:
+        """Upload the next step's positions and seq_lens before it is scheduled.
+
+        The worker calls this after `sample_tokens`, while it waits for the
+        next step; under async scheduling the uploads of `_prepare_inputs` sit
+        on the host chain between a step's output and the dispatch of the step
+        after next. After a single-chunk pure-decode step, the next step usually
+        decodes the same requests one token further: every position and
+        sequence length of the step's requests is one larger, and the padded
+        tail of the staging tensors is not rewritten. `_take_prefetched_upload`
+        uses an upload only when the host values it prepares are the same.
+        """
+        plan, self._decode_prefetch_plan = self._decode_prefetch_plan, None
+        self._h2d_prefetch = None
+        if plan is None:
+            return
+        token_slice, num_seq_lens, num_reqs = plan
+        self._h2d_prefetch = {}
+        for slot, host in (
+            ("positions", self.positions_cpu[token_slice]),
+            ("seq_lens", self.seq_lens_cpu[:num_seq_lens]),
+        ):
+            predicted = host.clone()
+            predicted[:num_reqs] += 1
+            self._h2d_prefetch[slot] = (
+                predicted.numpy().tobytes(),
+                stage_h2d_upload(self, predicted),
+            )
 
     def _execute_mm_encoder(
         self,
