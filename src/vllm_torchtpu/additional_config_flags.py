@@ -70,6 +70,11 @@ EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 # so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 
+# Opt-in packed int32 buffer serialization for NewRequestData.block_ids
+# (core/newreq_blkarr.py). Host-only; listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",

@@ -2398,13 +2398,25 @@ def test_qwen_wrappers_are_installed_once_across_model_loads(
 
 def test_engine_core_stage_precedes_original_entrypoint(monkeypatch):
     events = []
-    monkeypatch.setattr(patch_registry, "apply", lambda stage: events.append(stage))
+    monkeypatch.setattr(
+        patch_registry, "apply", lambda stage, **kwargs: events.append((stage, kwargs))
+    )
     run = Mock(side_effect=lambda *args, **kwargs: events.append((args, kwargs)))
     monkeypatch.setattr(
         EngineCoreProc, "_tpu_original_run_engine_core", run, raising=False
     )
-    plugin._run_engine_core_with_tpu_patches("engine", rank=2)
-    assert events == ["engine_core", (("engine",), {"rank": 2})]
+    cfg = SimpleNamespace(
+        model_config=None,
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, data_parallel_external_lb=False
+        ),
+        additional_config={},
+    )
+    plugin._run_engine_core_with_tpu_patches("engine", rank=2, vllm_config=cfg)
+    assert events == [
+        ("engine_core", {"vllm_config": cfg}),
+        (("engine",), {"rank": 2, "vllm_config": cfg}),
+    ]
 
 
 def test_multimodal_stage_refreshes_direct_imports(isolated_registry, monkeypatch):
