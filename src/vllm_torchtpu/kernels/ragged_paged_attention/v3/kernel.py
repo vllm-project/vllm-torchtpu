@@ -39,7 +39,6 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3.util import (
     get_tpu_version,
     next_power_of_2,
 )
-from vllm_torchtpu.math_utils import largest_divisor
 
 # Fraction of VMEM capacity reserved for explicit tile buffers/scratch during
 # default block-size clamping; the remaining headroom covers compiler-internal
@@ -54,15 +53,6 @@ _TPU_PREFILL_TILES: dict[int, tuple[int, int]] = {
 }
 
 _LOG2E = 1.4426950408889634
-
-
-def _should_downcast_p_to_bf16(q_dtype: Any, q_scale: float | None) -> bool:
-    """Return True iff FlashAttention-2 P downcast to bfloat16 is safe.
-
-    Downcast strictly for unquantized bfloat16 queries; never downcast for
-    float8 (or q_scale-quantized) or float32 queries.
-    """
-    return jnp.dtype(q_dtype) == jnp.bfloat16 and q_scale is None
 
 
 class RpaCase(Enum):
@@ -271,7 +261,7 @@ def get_smem_estimate_bytes(max_num_seqs, pages_per_seq):
     return cdiv(total_bits, 8)
 
 
-def _get_vmem_component_bytes(
+def get_vmem_estimate_bytes(
     actual_num_kv_heads,
     actual_num_q_heads_per_kv_head,
     actual_head_dim,
@@ -279,8 +269,7 @@ def _get_vmem_component_bytes(
     bkv_sz,
     q_dtype,
     kv_dtype,
-) -> tuple[int, int]:
-    """Return estimated (bkv_bytes, bq_and_scratch_bytes) in VMEM."""
+):
     q_packing = get_dtype_packing(q_dtype)
     kv_packing = get_dtype_packing(kv_dtype)
     num_q_heads_per_kv_head = align_to(actual_num_q_heads_per_kv_head, q_packing)
@@ -289,9 +278,10 @@ def _get_vmem_component_bytes(
         bkv_stride += 1
     head_dim = align_to(actual_head_dim, 128)
 
-    # bkv_x2_ref
-    bkv_bits = (2 * bkv_sz * bkv_stride * kv_packing * head_dim) * (32 // kv_packing)
-    bq_and_scratch_bits = (
+    total_bits = (
+        # bkv_x2_ref
+        (2 * bkv_sz * bkv_stride * kv_packing * head_dim) * (32 // kv_packing)
+        +
         # bq_x2_ref + bo_x2_ref
         2
         * (2 * actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * head_dim)
@@ -303,28 +293,7 @@ def _get_vmem_component_bytes(
         # acc_ref
         (actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * head_dim) * 32
     )
-    return cdiv(bkv_bits, 8), cdiv(bq_and_scratch_bits, 8)
-
-
-def get_vmem_estimate_bytes(
-    actual_num_kv_heads,
-    actual_num_q_heads_per_kv_head,
-    actual_head_dim,
-    bq_sz,
-    bkv_sz,
-    q_dtype,
-    kv_dtype,
-):
-    bkv_bytes, bq_and_scratch_bytes = _get_vmem_component_bytes(
-        actual_num_kv_heads,
-        actual_num_q_heads_per_kv_head,
-        actual_head_dim,
-        bq_sz,
-        bkv_sz,
-        q_dtype,
-        kv_dtype,
-    )
-    return bkv_bytes + bq_and_scratch_bytes
+    return cdiv(total_bits, 8)
 
 
 def get_kv_cache_shape(
@@ -424,7 +393,6 @@ def _ragged_paged_attention_kernel_loop(
     if case == RpaCase.DECODE:
         use_causal_mask = False
 
-    out_dtype = acc_ref.dtype
     (
         actual_num_kv_heads,
         max_num_tokens,
@@ -596,7 +564,7 @@ def _ragged_paged_attention_kernel_loop(
         l_prev = l_ref[...]
         l_ref[...] = exp_m_diff * l_prev + p_rowsum
 
-        if _should_downcast_p_to_bf16(q_dtype, q_scale):
+        if q_dtype == jnp.bfloat16:
             p = p.astype(jnp.bfloat16)
 
         return p, v, exp_m_diff
@@ -1157,7 +1125,7 @@ def _ragged_paged_attention_kernel_loop(
                 # Leave the output unwritten.
                 return
 
-            # Load acc and calculate final output using exact FP32 division (matches FA2).
+            # Load acc and compute final output with exact FP32 division (matches FA2).
             acc = acc_ref[...]
             l = broadcast_minor(l_ref[...], acc.shape)  # noqa
             out = lax.div(acc, l).astype(q_dtype)
@@ -1680,14 +1648,9 @@ def get_default_block_sizes(
     # Enforce block divisibility and VMEM budget invariants.
     bq_sz = max(1, bq_sz)
     bq_csz = math.gcd(bq_sz, max(1, min(bq_csz, bq_sz)))
+    bkv_csz = align_to(max(page_size, bkv_csz), page_size)
     bkv_sz = align_to(max(page_size, bkv_sz), page_size)
-    bkv_csz = (
-        largest_divisor(
-            bkv_sz // page_size,
-            max(1, align_to(max(page_size, bkv_csz), page_size) // page_size),
-        )
-        * page_size
-    )
+    bkv_sz = max(bkv_csz, (bkv_sz // bkv_csz) * bkv_csz)
 
     resolved_vmem_limit = (
         vmem_limit_bytes
@@ -1695,8 +1658,8 @@ def get_default_block_sizes(
         else pltpu.get_tpu_info().vmem_capacity_bytes
     )
     vmem_budget = int(resolved_vmem_limit * _VMEM_CLAMP_UTILIZATION)
-    while True:
-        bkv_bytes, bq_and_scratch_bytes = _get_vmem_component_bytes(
+    while (
+        get_vmem_estimate_bytes(
             actual_num_kv_heads,
             actual_q_heads_per_kv,
             head_dim,
@@ -1705,14 +1668,26 @@ def get_default_block_sizes(
             q_dtype,
             kv_dtype,
         )
-        if bkv_bytes + bq_and_scratch_bytes <= vmem_budget:
-            break
-        if bkv_sz > page_size and (bkv_bytes >= bq_and_scratch_bytes or bq_sz <= 1):
-            bkv_sz = max(page_size, (bkv_sz // page_size // 2) * page_size)
-            bkv_csz = (
-                largest_divisor(bkv_sz // page_size, max(1, bkv_csz // page_size))
-                * page_size
+        > vmem_budget
+    ):
+        can_fit_by_shrinking_bkv = (
+            get_vmem_estimate_bytes(
+                actual_num_kv_heads,
+                actual_q_heads_per_kv,
+                head_dim,
+                bq_sz,
+                page_size,
+                q_dtype,
+                kv_dtype,
             )
+            <= vmem_budget
+        )
+        if bkv_sz > page_size and (can_fit_by_shrinking_bkv or bq_sz <= 1):
+            if bkv_sz > bkv_csz:
+                bkv_sz = max(bkv_csz, (bkv_sz // bkv_csz // 2) * bkv_csz)
+            else:
+                bkv_sz = max(page_size, (bkv_sz // page_size // 2) * page_size)
+                bkv_csz = bkv_sz
         elif bq_sz > 1:
             bq_sz //= 2
             bq_csz = math.gcd(bq_sz, min(bq_csz, bq_sz))
