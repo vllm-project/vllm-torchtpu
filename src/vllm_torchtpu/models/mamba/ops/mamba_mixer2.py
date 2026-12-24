@@ -96,7 +96,9 @@ def _decode_state_resident(
     That kernel computes every row and copies every slot no live row writes,
     so it is chosen only where pure-decode steps run full: in programs no
     larger than a full decode batch (``num_tokens <= max_reqs``) whose rows
-    can cover more than half the slots.
+    can cover more than half the slots. Measured on NemotronH (TP8, 33 slots,
+    23 layers per decode step): the 32-token program gains 35 us per step;
+    the 16-token program loses ~60 us per step with 1-8 live rows.
     """
     if projected_states.shape[0] > max_reqs or 2 * num_rows <= recurrent_state.shape[0]:
         return False

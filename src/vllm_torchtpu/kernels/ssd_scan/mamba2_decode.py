@@ -506,8 +506,9 @@ def mamba2_decode_fits_vmem(vmem_bytes: int, vmem_capacity_bytes: int) -> bool:
     return vmem_bytes + _VMEM_HEADROOM_BYTES <= vmem_capacity_bytes
 
 
-# The resident kernel unrolls its rows and slots into straight-line code; past
-# this its code size, not its VMEM, is the limit.
+# The resident kernel unrolls its rows and slots into straight-line code
+# (~280 bundles per row, ~70 per slot): caps on its code size, set at
+# twice the largest shape measured (32 rows, 33 slots).
 _RESIDENT_MAX_ROWS = 64
 _RESIDENT_MAX_SLOTS = 128
 

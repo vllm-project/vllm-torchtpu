@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels.ssd_scan import mamba2_decode_state_fits_resident
 from vllm_torchtpu.models.mamba.ops import mamba_mixer2
 
 N_HEADS, HEAD_DIM, D_STATE, KERNEL = 8, 64, 128, 4
@@ -108,3 +109,39 @@ def test_pure_decode_kernel_matches_xla_path(
     # f32 reassociation.
     np.testing.assert_allclose(y, ref_y, rtol=1e-2, atol=1e-2)
     assert not np.any(y[n:])
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "num_rows", "max_reqs", "num_slots", "expected"),
+    [
+        (32, 32, 32, 33, True),  # a full decode batch's program
+        (16, 16, 32, 33, False),  # rows cover too few slots
+        (8192, 32, 32, 33, False),  # mixed-step program
+        (72, 72, 72, 129, False),  # more rows than the kernel unrolls
+    ],
+)
+def test_decode_state_resident_selection(
+    monkeypatch, num_tokens, num_rows, max_reqs, num_slots, expected
+):
+    monkeypatch.setattr(
+        mamba_mixer2.pltpu,
+        "get_tpu_info",
+        lambda: type("Info", (), {"vmem_capacity_bytes": 1 << 40})(),
+    )
+    conv_dim = N_HEADS * HEAD_DIM + 2 * D_STATE
+    chosen = mamba_mixer2._decode_state_resident(
+        projected_states=jnp.zeros((num_tokens, 1288), jnp.bfloat16),
+        num_rows=num_rows,
+        max_reqs=max_reqs,
+        conv_state=jnp.zeros((num_slots, KERNEL - 1, conv_dim), jnp.float32),
+        recurrent_state=jnp.zeros((num_slots, N_HEADS, HEAD_DIM, D_STATE), jnp.float32),
+        interpret=False,
+    )
+    assert chosen == expected
+
+
+def test_resident_kernel_caps_rows_and_slots():
+    big = 1 << 40
+    assert mamba2_decode_state_fits_resident(32, 33, 0, big)
+    assert not mamba2_decode_state_fits_resident(72, 100, 0, big)  # rows
+    assert not mamba2_decode_state_fits_resident(32, 129, 0, big)  # slots
