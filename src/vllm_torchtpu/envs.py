@@ -589,6 +589,7 @@ if TYPE_CHECKING:
     TPU_REUSE_UNCHANGED_BLOCK_TABLES: bool = False
     TPU_COMPACT_NEW_REQ_TOKENS: bool = False
     TPU_COMPACT_NEW_REQ_TOKENS_MIN: int = 4096
+    TPU_COMPACT_PROMPT_WIRE: bool = False
     TPU_COMPACT_SCHED_OUTPUT: bool = False
     TPU_SAMPLER_TOP_P_KERNEL: bool = False
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
@@ -4303,6 +4304,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_COMPACT_NEW_REQ_TOKENS_MIN": env_nonnegative_int(
         "TPU_COMPACT_NEW_REQ_TOKENS_MIN", 4096
     ),
+    # The API server sends a prompt of at least TPU_COMPACT_NEW_REQ_TOKENS_MIN
+    # ids to the engine core as int32 bytes instead of a msgpack int array
+    # (core/compact_prompt_tokens.py). The engine core's input thread decoded
+    # the array into a list in one C call that holds the GIL (~27 ms for 800K
+    # ids), stalling the busy loop; the bytes decode in ~1 ms and become a
+    # list in chunks. Exact (same token values). Both processes read it: set
+    # it for the API server and the engine core alike.
+    "TPU_COMPACT_PROMPT_WIRE": env_bool("TPU_COMPACT_PROMPT_WIRE", default=False),
     # A request that the previous step did not schedule sends only its
     # output-token tail in CachedRequestData.all_token_ids, not its whole
     # context (core/compact_sched_output.py). With prefill spacing, every
