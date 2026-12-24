@@ -398,9 +398,11 @@ def _col_kernel(
 
     # Scatter every source row's reduced value to its output row. Rows
     # that share a group write the same value (idempotent); rows routed to
-    # the garbage destination are harmless.
+    # the garbage destination are harmless, or skipped when
+    # `cfg.skip_garbage_writes`: they all target one HBM row and contend.
     dma_src_row_slice = refs.scratch.dma_src_row_vmem[row_slice]
     dma_dst_row_slice = refs.scratch.dma_dst_row_vmem[row_slice]
+    garbage_dst = refs.data.out.shape[0] - 1
     copies = []
     for i in range(num_simd_lanes):
         copy = pltpu.make_async_copy(
@@ -412,7 +414,13 @@ def _col_kernel(
             ],
             send_sem,
         )
-        copy.start()
+        if cfg.skip_garbage_writes:
+            pl.when(dma_dst_row_slice[i] != garbage_dst)(copy.start)
+        else:
+            copy.start()
         copies.append(copy)
-    for copy in copies:
-        copy.wait()
+    for i, copy in enumerate(copies):
+        if cfg.skip_garbage_writes:
+            pl.when(dma_dst_row_slice[i] != garbage_dst)(copy.wait)
+        else:
+            copy.wait()

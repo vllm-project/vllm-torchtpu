@@ -246,6 +246,11 @@ class Config:
         return 1
 
     @property
+    def skip_garbage_writes(self) -> bool:
+        """Whether rows routed to the garbage output row skip their scatter."""
+        return False
+
+    @property
     def col_chunk_size(self) -> int:
         """Picks the column chunk size the inner pipeline gathers at a time.
 

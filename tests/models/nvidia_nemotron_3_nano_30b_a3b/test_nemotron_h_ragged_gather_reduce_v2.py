@@ -73,8 +73,9 @@ def test_config_partitions_an_odd_lane_tile_hidden_size():
     assert cfg.num_row_partitions == 16
     assert cfg.aligned_hidden_size == 2816
     assert cfg.col_size == 1408 and cfg.num_col_chunks == 1
-    assert cfg.col_loop_unroll == 4
-    assert _config(shared_config.Config, 2048).col_loop_unroll == 1
+    assert cfg.col_loop_unroll == 4 and cfg.skip_garbage_writes
+    shared = _config(shared_config.Config, 2048)
+    assert shared.col_loop_unroll == 1 and not shared.skip_garbage_writes
 
 
 def _reference_ragged_gather_reduce(

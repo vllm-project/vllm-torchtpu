@@ -21,8 +21,8 @@ wrapper.py) at 498a0df735; changes: the legal-partitioning loop drops its
 lane-alignment condition, a hidden size that needs padding pads to a width
 with few column chunks (`aligned_hidden_size`), the wrapper pads x's columns
 to that width, and the column chunk and its compute loop are sized for this
-model (`max_col_chunk_size`, `col_loop_unroll`). The kernel itself is the
-shared one.
+model (`max_col_chunk_size`, `col_loop_unroll`, `skip_garbage_writes`). The
+kernel itself is the shared one.
 """
 
 import dataclasses
@@ -54,6 +54,13 @@ class Config(config.Config):
     @property
     def col_loop_unroll(self) -> int:
         return 4
+
+    # Rows whose group is not final in their sub-chunk (about a quarter of
+    # the routed rows at EP8, more under skewed routing) would all scatter to
+    # the one garbage row; their DMAs contend on it.
+    @property
+    def skip_garbage_writes(self) -> bool:
+        return True
 
     @property
     def num_column_partitions(self) -> int:
