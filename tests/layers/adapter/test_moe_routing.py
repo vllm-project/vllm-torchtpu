@@ -166,6 +166,53 @@ def test_select_experts_rowmax_matches_sort(monkeypatch):
     assert torch.equal(got_i, ref_i.to(torch.int32))
 
 
+@pytest.mark.parametrize(
+    ("rows", "experts", "topk", "fused"),
+    # The last two straddle the work bound: 4096 x 512 x 8 == 2**24.
+    [(64, 256, 8, True), (4096, 512, 8, True), (4097, 512, 8, False)],
+)
+def test_biased_rowmax_reads_weights_in_the_kernel_below_the_work_bound(
+    monkeypatch, rows, experts, topk, fused
+):
+    """Same routing as sort + gather, with the kernel's weight read used only
+    while it is cheaper than a separate gather."""
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(0)
+    hidden = torch.randn(rows, 8, dtype=torch.bfloat16)
+    logits = torch.randn(rows, experts)
+    layer = _routing_layer(
+        topk=topk,
+        scoring_func="sigmoid",
+        e_score_correction_bias=torch.randn(experts),
+    )
+    calls = []
+    real = moe_routing.rowmax_select_with_weights
+
+    def spy(choice, weights, k):
+        calls.append(choice.shape)
+        return real(choice, weights, k)
+
+    def run():
+        return moe_routing.select_experts(
+            hidden_states=hidden,
+            router_logits=logits,
+            topk=topk,
+            renormalize=True,
+            scoring_fn="sigmoid",
+            layer=layer,
+        )
+
+    monkeypatch.setattr(moe_routing, "rowmax_select_with_weights", spy)
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    ref_w, ref_i = run()
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "rowmax")
+    got_w, got_i = run()
+
+    assert calls == ([(rows, experts)] if fused else [])
+    assert torch.equal(got_w, ref_w)
+    assert torch.equal(got_i, ref_i.to(torch.int32))
+
+
 def test_router_topk_op_is_registered_at_import():
     """The op must exist before the first call: a lazy, lock-guarded
     registration is untraceable by Dynamo and aborts the MoE compile."""

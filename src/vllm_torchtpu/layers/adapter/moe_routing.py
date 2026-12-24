@@ -18,7 +18,10 @@ import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter import moe_routing_counts
-from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
+from vllm_torchtpu.layers.adapter.router_topk import (
+    rowmax_select,
+    rowmax_select_with_weights,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -26,6 +29,11 @@ logger = init_logger(__name__)
 # Resolved once, at import, so the compiled forward never reads the
 # environment.
 _ROUTER_TOPK = envs.TPU_MOE_ROUTER_TOPK
+
+# rows * experts * topk up to which reading the weights inside the top-k kernel
+# beats a separate gather: each pass adds a masked max. On TPU v7x the two tie
+# at 4096 x 512 x 10 and the kernel still wins by 7% at 8192 x 256 x 8.
+_FUSED_GATHER_MAX_WORK = 1 << 24
 
 
 def _get_topk_weights_dtype(
@@ -352,8 +360,13 @@ def select_experts(
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
         scores_for_choice = scores + bias
-        _, topk_ids = _topk(scores_for_choice, topk)
-        topk_weights = scores.gather(-1, topk_ids.long())
+        if _ROUTER_TOPK == "rowmax" and scores.numel() * topk <= _FUSED_GATHER_MAX_WORK:
+            topk_weights, topk_ids = rowmax_select_with_weights(
+                scores_for_choice, scores, topk
+            )
+        else:
+            _, topk_ids = _topk(scores_for_choice, topk)
+            topk_weights = scores.gather(-1, topk_ids.long())
     else:
         topk_weights, topk_ids = _topk(scores, topk)
 
