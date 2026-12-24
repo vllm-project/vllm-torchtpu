@@ -38,13 +38,13 @@ from vllm_torchtpu.multimodal import video_decode_patch
 
 PINNED_SOURCE_HASHES = {
     "decode_opencv": (
-        "a8725e87614ddcbe2742be11cefaecd8b8bce68fd038f88e62fc5f05b978aed8"
+        "8085f63a4a3efacb099d0320e41a160eb601f848139c3d70a9f99ffa1b5b8efd"
     ),
     "open_video_capture": (
         "5b14dd5a610ba31df88091fe507ee3fe191e07384b6baa10f8d8816737bdd0d9"
     ),
     "get_video_metadata": (
-        "955354bc80417a7a11752afdf03c80acd06f516298f9ba25191b6e72c37ede0a"
+        "434a725a22ba9117e602bd8517834666f41c522c5c25d062c5c4d6686b312901"
     ),
     "_read_frames_no_recovery": (
         "43166692aa75a2c3441a5747f569a531bde17eb04854a69e0a0a5982df5bb974"
@@ -204,11 +204,28 @@ def test_one_pass_decode_matches_upstream(
     else:
         monkeypatch.delenv("VLLM_TPU_ONE_PASS_VIDEO_DECODE", raising=False)
     data = make(tmp_path)
+    upstream_charges: list[tuple[int, int, int]] = []
+    orig_upstream_charge = opencv.charge_sampled_frames
+
+    def spy_upstream_charge(num_frames: int, width: int, height: int) -> None:
+        upstream_charges.append((num_frames, width, height))
+        orig_upstream_charge(num_frames, width, height)
+
+    monkeypatch.setattr(opencv, "charge_sampled_frames", spy_upstream_charge)
     want_frames, want_source, want_idx, want_valid = (
         video_decode_patch.UPSTREAM_DECODE_OPENCV(
             loader, data, target, {}, frame_recovery=frame_recovery
         )
     )
+    monkeypatch.setattr(opencv, "charge_sampled_frames", orig_upstream_charge)
+    patched_charges: list[tuple[int, int, int]] = []
+    orig_patched_charge = video_decode_patch.charge_sampled_frames
+
+    def spy_patched_charge(num_frames: int, width: int, height: int) -> None:
+        patched_charges.append((num_frames, width, height))
+        orig_patched_charge(num_frames, width, height)
+
+    monkeypatch.setattr(video_decode_patch, "charge_sampled_frames", spy_patched_charge)
     metadata = _count_calls(
         monkeypatch, opencv.OpenCVVideoBackendMixin, "get_video_metadata"
     )
@@ -238,6 +255,20 @@ def test_one_pass_decode_matches_upstream(
     assert len(read_frames) == 1 + (reread and reads_first)
     # Each read gets its own capture, opened with the bounded thread count.
     assert len(opened) == len(read_frames)
+    # Verify sampled-frame budget charging: total frames charged matches
+    # upstream whenever there is no re-read, and on a re-read the delta path
+    # never double-charges frames already billed on the first pass.
+    upstream_total = sum(n for n, _, _ in upstream_charges)
+    patched_total = sum(n for n, _, _ in patched_charges)
+    assert patched_charges, "decode_opencv must charge sampled frames"
+    if reread and reads_first:
+        assert patched_total >= upstream_total
+        assert len(patched_charges) == 1
+    else:
+        assert patched_total == upstream_total
+        assert [(w, h) for _, w, h in patched_charges] == [
+            (w, h) for _, w, h in upstream_charges
+        ]
 
 
 # The CPUs this process may use, an operator's FFmpeg thread count, and the

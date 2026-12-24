@@ -45,8 +45,6 @@ def _scheduler():
     scheduler = SimpleNamespace(
         cache_config=physical_cache_config,
         block_size=3072,
-        use_eagle=True,
-        use_eagle_block_drop=False,
         num_hash_lookahead_tokens=0,
         max_num_scheduled_tokens=16384,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -101,12 +99,11 @@ def test_mamba_split_patch_is_idempotent():
     assert Scheduler._mamba_block_aligned_split is patched_split
 
 
-def _pp4pcp8_scheduler(checkpoint_blocks: bool, drop_eagle_block: bool):
+def _pp4pcp8_scheduler(checkpoint_blocks: bool, num_hash_lookahead_tokens: int):
     """The engine-core scheduler state under PP4xPCP8 with --block-size 384."""
     scheduler, _ = _scheduler()
     scheduler.cache_config.block_size = 384
-    scheduler.use_eagle = drop_eagle_block
-    scheduler.use_eagle_block_drop = drop_eagle_block
+    scheduler.num_hash_lookahead_tokens = num_hash_lookahead_tokens
     scheduler.scheduler_config.long_prefill_token_threshold = 16384
     scheduler.mamba_has_prefill_checkpoint_blocks = checkpoint_blocks
     scheduler.mamba_prefill_checkpoint_alignment = 64 if checkpoint_blocks else None
@@ -127,13 +124,14 @@ def _schedule_prompt(scheduler, prompt_len: int, budget: int = 16384) -> list[in
 
 
 @pytest.mark.parametrize(
-    ("checkpoint_blocks", "chunks"), [(True, [8191]), (False, [3072, 5119])]
+    ("checkpoint_blocks", "chunks"), [(True, [8191]), (False, [6144, 2047])]
 )
 def test_internal_checkpoint_keeps_an_mtp_prompt_in_one_chunk(
     checkpoint_blocks, chunks
 ):
     _patch_vllm_mamba_split_scheduler_block_size()
-    scheduler = _pp4pcp8_scheduler(checkpoint_blocks, drop_eagle_block=True)
+    # MTP block hashes cover the next token.
+    scheduler = _pp4pcp8_scheduler(checkpoint_blocks, num_hash_lookahead_tokens=1)
 
     assert _schedule_prompt(scheduler, 8191) == chunks
     assert scheduler.cache_config.block_size == 384
@@ -147,6 +145,6 @@ def test_internal_checkpoint_drops_the_last_block_stop_of_a_long_prompt(
     checkpoint_blocks, chunks
 ):
     _patch_vllm_mamba_split_scheduler_block_size()
-    scheduler = _pp4pcp8_scheduler(checkpoint_blocks, drop_eagle_block=False)
+    scheduler = _pp4pcp8_scheduler(checkpoint_blocks, num_hash_lookahead_tokens=0)
 
     assert _schedule_prompt(scheduler, 19456) == chunks

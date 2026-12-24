@@ -57,7 +57,6 @@
 /tests/test_*scheduler.py @sixiang-google @yinlin09 @benliangw @qizzzh @Nanfang-Li @mrjunwan-lang @wenxindongwork
 /tests/test_pp_*.py @sixiang-google @yinlin09 @benliangw @qizzzh @Nanfang-Li @mrjunwan-lang @wenxindongwork
 /tests/test_abort_on_preemption.py @sixiang-google @yinlin09 @benliangw @qizzzh @Nanfang-Li @mrjunwan-lang @wenxindongwork
-/tests/test_eagle_block_drop.py @sixiang-google @yinlin09 @benliangw @qizzzh @Nanfang-Li @mrjunwan-lang @wenxindongwork
 
 # Compilation, Executors & KV Offload
 /src/vllm_torchtpu/compilation/ @qizzzh @Nanfang-Li @benliangw @yinlin09 @yiw-wang @maxwillzq

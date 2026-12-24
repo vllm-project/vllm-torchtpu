@@ -26,9 +26,14 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
 )
-from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_torchtpu.core.kv_cache_compat import (
+    get_mamba_num_prefill_checkpoint_blocks,
+    group_spec_for_builder,
+    is_circular_buffer_entry,
+    is_mamba_entry,
+)
 from vllm_torchtpu.kv_cache_materializer import (
     LayerKVCache,
     materialize_kv_cache_tensors,
@@ -91,25 +96,24 @@ class Qwen4ExpPooledCache:
         window = num_speculative_tokens(self.runner.vllm_config) + 1
         pages = 1
         for group in self.groups:
-            spec = group.kv_cache_spec
-            if isinstance(spec, CircularBufferSpec):
+            if is_circular_buffer_entry(group):
                 pages += active_rows
-            elif isinstance(spec, MambaSpec):
+            elif is_mamba_entry(group):
                 pages += active_rows * window
             else:
-                columns = self._table_columns(spec)
+                columns = self._table_columns(group)
                 pages += sum(
-                    min(columns, max(1, -(-seq_len // spec.block_size)))
+                    min(columns, max(1, -(-seq_len // group.block_size)))
                     for seq_len in seq_lens[:active_rows]
                 )
         return pages
 
-    def _table_columns(self, spec) -> int:
+    def _table_columns(self, group) -> int:
         return get_block_table_width(
-            spec.max_num_blocks_per_req(
+            group.max_num_blocks_per_req(
                 self.runner.vllm_config, self.runner.max_model_len
             ),
-            spec.block_size,
+            group.block_size,
         )
 
     def allocate(self, pages: int | None = None):
@@ -149,9 +153,7 @@ class Qwen4ExpPooledCache:
             else 0
         )
         min_blocks = 1 + sum(
-            group.kv_cache_spec.max_num_blocks_per_req(
-                runner.vllm_config, runner.max_model_len
-            )
+            group.max_num_blocks_per_req(runner.vllm_config, runner.max_model_len)
             for group in self.groups
         )
         blocks = pooled_pool_blocks(
@@ -197,9 +199,7 @@ class Qwen4ExpPooledCache:
 
     def _materialize(self, pages: int, *, final: bool) -> None:
         runner = self.runner
-        config = get_kv_cache_config_from_groups(
-            runner.vllm_config, self.groups, pages * self.block_bytes
-        )
+        config = get_kv_cache_config_from_groups(runner.vllm_config, self.groups, pages)
         assert config.num_blocks == pages, (config.num_blocks, pages)
         # EngineCore attaches the resolved layout after invoking the planner.
         # Profiling allocates earlier, so preserve that same final contract.
@@ -209,14 +209,14 @@ class Qwen4ExpPooledCache:
                 AttentionGroup(
                     backend=Qwen4ExpPooledQSABackend,
                     layer_names=list(group.layer_names),
-                    kv_cache_spec=group.kv_cache_spec,
+                    kv_cache_spec=group_spec_for_builder(group),
                     kv_cache_group_id=gid,
                     metadata_builders=[],
                 )
             ]
             for gid, group in enumerate(config.kv_cache_groups)
         ]
-        self.kernel_block_sizes = [g.kv_cache_spec.block_size for g in self.groups]
+        self.kernel_block_sizes = [g.block_size for g in self.groups]
         budget = compute_hbm_budget(
             [runner.device], runner.cache_config.gpu_memory_utilization
         )
@@ -387,8 +387,7 @@ class Qwen4ExpPooledCache:
         # checkpoint tensor; trace the same input (all zero: no checkpoint).
         prefill_ckpt = None
         if any(
-            isinstance(g.kv_cache_spec, MambaSpec)
-            and g.kv_cache_spec.num_prefill_checkpoint_blocks > 0
+            is_mamba_entry(g) and get_mamba_num_prefill_checkpoint_blocks(g) > 0
             for g in self.groups
         ):
             # Offsets all zero, ids all -1: no checkpoint, like serving's
@@ -398,9 +397,9 @@ class Qwen4ExpPooledCache:
                 torch.full((rows,), -1, dtype=torch.int32, device=self.runner.device),
             )
         for group in self.groups:
-            spec = group.kv_cache_spec
-            state = isinstance(spec, MambaSpec)
-            ring = isinstance(spec, CircularBufferSpec)
+            block_size = group.block_size
+            state = is_mamba_entry(group)
+            ring = is_circular_buffer_entry(group)
             # A state group's table is read only through its state and
             # checkpoint indices, so `window` columns trace it. With the tail
             # fold, serving stages each state group's whole table (the
@@ -411,23 +410,13 @@ class Qwen4ExpPooledCache:
             # s32[rows * 515] to a program built for s32[rows * 4]
             # (RuntimeProgramInputMismatch).
             wide = not state or prefill_ckpt is not None
-            columns = (
-                get_block_table_width(
-                    spec.max_num_blocks_per_req(
-                        self.runner.vllm_config, self.runner.max_model_len
-                    ),
-                    spec.block_size,
-                )
-                if wide
-                else window
-            )
+            columns = self._table_columns(group) if wide else window
             if state:
                 columns = max(columns, window)
             table = torch.zeros((rows, columns), dtype=torch.int32, device="cpu")
             for row in range(active_rows):
                 req_blocks = max(
-                    1,
-                    (int(seq_lens_cpu[row]) + spec.block_size - 1) // spec.block_size,
+                    1, (int(seq_lens_cpu[row]) + block_size - 1) // block_size
                 )
                 owned = 1 if ring else window if state else min(columns, req_blocks)
                 table[row, :owned] = torch.arange(

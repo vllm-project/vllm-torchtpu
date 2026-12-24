@@ -68,13 +68,7 @@ def test_fence_pending_device_work_rearms_ready_event(monkeypatch):
 
 def _runner(*, producer: bool, method: str | None) -> TPUModelRunner:
     runner = object.__new__(TPUModelRunner)
-    runner.speculative_config = (
-        SimpleNamespace(
-            use_eagle=lambda: method in ("eagle", "eagle3", "mtp"), method=method
-        )
-        if method
-        else None
-    )
+    runner.speculative_config = SimpleNamespace(method=method) if method else None
     runner.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_producer=producer)
     )

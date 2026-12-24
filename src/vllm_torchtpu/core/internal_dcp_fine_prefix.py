@@ -36,7 +36,6 @@ def _fine_prefix_applies(
     """Upstream's DCP conditions for partial hash hits, with the DCP factor
     taken from the group blocks instead of vLLM's DCP size."""
     from vllm.v1.core.kv_cache_utils import partial_hash_hits_enabled
-    from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
     parallel_config = vllm_config.parallel_config
     groups = kv_cache_config.kv_cache_groups
@@ -51,13 +50,7 @@ def _fine_prefix_applies(
         or scheduler_block_size % hash_block_size != 0
     ):
         return False
-    manager_classes = []
-    for group in groups:
-        manager_cls = KVCacheSpecRegistry.get_manager_class(
-            group.kv_cache_spec, group.role
-        )
-        assert manager_cls is not None, group.kv_cache_spec
-        manager_classes.append(manager_cls)
+    manager_classes = [group.manager_cls for group in groups]
     return partial_hash_hits_enabled(
         groups,
         hash_block_size,
@@ -186,14 +179,17 @@ def patch_internal_dcp_fine_prefix_hits() -> None:
 
 def _register_sequence_tail_entries(coordinator, request, full_attention_cls) -> None:
     hash_block_size = coordinator.hash_block_size
-    boundary = request.num_computed_tokens // hash_block_size * hash_block_size
+    num_computed = max(
+        0,
+        request.num_computed_tokens - coordinator.block_pool.num_hash_lookahead_tokens,
+    )
+    boundary = num_computed // hash_block_size * hash_block_size
     boundary = min(boundary, len(request.block_hashes) * hash_block_size)
     for manager in coordinator.single_type_managers:
         block_size = manager.block_size
         if (
             not isinstance(manager, full_attention_cls)
             or not manager.enable_caching
-            or manager.use_eagle
             or block_size <= hash_block_size
             or boundary % block_size == 0
         ):

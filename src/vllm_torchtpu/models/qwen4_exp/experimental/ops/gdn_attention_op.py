@@ -38,7 +38,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolBindable,
@@ -697,19 +697,20 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        spec = super().get_kv_cache_spec(vllm_config)
-        if spec is None:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        config = super().get_kv_cache_config(vllm_config)
+        if config is None:
             return None
-        assert isinstance(spec, MambaSpec)
-        return _localize_gdn_mamba_spec_for_pcp(
-            spec,
+        assert isinstance(config.spec, MambaSpec)
+        spec = _localize_gdn_mamba_spec_for_pcp(
+            config.spec,
             _get_pcp_size(vllm_config),
             num_kq_heads=self.tp_head_geometry.local_num_kq_heads,
             num_v_heads=self.tp_head_geometry.local_num_v_heads,
             d_k=self.head_k_dim,
             d_v=self.head_v_dim,
         )
+        return dataclasses.replace(config, spec=spec)
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()

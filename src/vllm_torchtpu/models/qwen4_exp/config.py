@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 import transformers.configuration_utils as _hf_config_utils
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
-from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
+from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
 from vllm_torchtpu import tpu_info
@@ -381,12 +381,32 @@ def _verify_mtp_head_shape(text_config: Qwen4ExpTextConfig) -> None:
         )
 
 
-class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
+def verify_and_update_text_config(vllm_config: VllmConfig) -> None:
+    """Run vLLM's Qwen4Exp checks and serve the text model with 1-D RoPE.
+
+    vLLM v0.35 keeps M-RoPE for a text-only Qwen4Exp. The TPU models are text
+    only and use 1-D RoPE, as vLLM v0.34's Qwen4ExpForCausalLMConfig did; with
+    equal text positions on every axis the two rotate K the same way.
+    """
+    Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+    model_config = vllm_config.model_config
+    configs = {
+        id(config): config
+        for config in (model_config.hf_config, model_config.hf_text_config)
+    }
+    for config in configs.values():
+        rope_parameters = config.__dict__.get("rope_parameters")
+        if rope_parameters is not None:
+            rope_parameters.pop("mrope_section", None)
+            rope_parameters.pop("mrope_interleaved", None)
+
+
+class TPUQwen4ExpConfig(Qwen4ExpForConditionalGenerationConfig):
     """Upstream Qwen4Exp checks, plus the features the TPU model lacks yet."""
 
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
-        Qwen4ExpForCausalLMConfig.verify_and_update_config(vllm_config)
+        verify_and_update_text_config(vllm_config)
         model_config = vllm_config.model_config
         text_config = cast("Qwen4ExpTextConfig", model_config.hf_text_config)
         parallel_config = vllm_config.parallel_config

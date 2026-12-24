@@ -19,11 +19,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
@@ -188,17 +185,19 @@ def _metadata_runner(adapter):
     bt.max_num_blocks_per_req = 4
     bt.get_cpu_tensor.return_value = torch.arange(16, dtype=torch.int32).view(4, 4)
     runner.input_batch = NS(block_table=[bt])
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
         head_size=128,
         dtype=torch.bfloat16,
         page_size_padded=16384,
     )
-    runner.kv_cache_config = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=spec)],
+    runner.kv_cache_config = NS(
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"attn.0": FullAttentionManager.layer_config(spec)}
+            )
+        ]
     )
     builder = AttentionMetadataBuilder(
         kv_cache_spec=spec,

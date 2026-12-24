@@ -156,8 +156,6 @@ def test_scheduler_mamba_split_accepts_external_kv_tokens():
     scheduler = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=16),
         block_size=16,
-        use_eagle=False,
-        use_eagle_block_drop=False,
         num_hash_lookahead_tokens=0,
         mamba_partial_cache_hit=False,
         mamba_has_prefill_checkpoint_blocks=False,
@@ -324,7 +322,6 @@ class TestTpuPlatform:
         vllm_config.cache_config = CacheConfig()
         vllm_config.cache_config.block_size = None
         vllm_config.cache_config.enable_prefix_caching = False
-        vllm_config.cache_config.mamba_cache_mode = None
         vllm_config.compilation_config = MagicMock()
         vllm_config.compilation_config.mode = MagicMock()
         vllm_config.compilation_config.compile_sizes = [16, 32]
@@ -565,7 +562,6 @@ class TestTpuPlatform:
         vllm_config.speculative_config = MagicMock(
             rejection_sample_method="standard", method="ngram"
         )
-        vllm_config.speculative_config.use_eagle.return_value = False
         vllm_config.scheduler_config.async_scheduling = True
         with pytest.raises(
             NotImplementedError,
@@ -573,35 +569,19 @@ class TestTpuPlatform:
         ):
             TpuPlatform.check_and_update_config(vllm_config)
 
-    @pytest.mark.parametrize(
-        ("mamba_cache_mode", "speculative_config", "async_scheduling", "message"),
-        [
-            ("all", None, False, "mamba_cache_mode='align'"),
-            ("align", None, True, None),
-        ],
-    )
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
         "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
     )
-    def test_check_and_update_config_validates_mamba_apc_modes(
-        self,
-        mock_prepare_env,
-        mock_apply_patches,
-        vllm_config,
-        mamba_cache_mode,
-        speculative_config,
-        async_scheduling,
-        message,
+    def test_check_and_update_config_accepts_async_hybrid_apc(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
     ):
         vllm_config.model_config.is_hybrid = True
         # A pooled GDN architecture: hybrid prefix caching needs the pool.
         vllm_config.model_config.architecture = "Qwen3_5ForConditionalGeneration"
         vllm_config.cache_config.block_size = 256
         vllm_config.cache_config.enable_prefix_caching = True
-        vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
-        vllm_config.speculative_config = speculative_config
-        vllm_config.scheduler_config.async_scheduling = async_scheduling
+        vllm_config.scheduler_config.async_scheduling = True
         # Attention-DP runs the split layout; async+APC is only rejected
         # there (the pool's seed copies support async scheduling).
         vllm_config.parallel_config.data_parallel_size = 8
@@ -609,15 +589,11 @@ class TestTpuPlatform:
         # _prepare_singlehost_tpu_env rather than the multi-host DP
         # rendezvous (which needs data_parallel_size_local < data_parallel_size).
         vllm_config.parallel_config.data_parallel_size_local = 8
-        # The non-raising row reaches the single-host DP env setup; a falsy
-        # master ip takes the code's "localhost" fallback.
+        # This reaches the single-host DP env setup; a falsy master ip takes
+        # the code's "localhost" fallback.
         vllm_config.parallel_config.data_parallel_master_ip = ""
 
-        if message is None:
-            TpuPlatform.check_and_update_config(vllm_config)
-        else:
-            with pytest.raises(NotImplementedError, match=message):
-                TpuPlatform.check_and_update_config(vllm_config)
+        TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
         "section,match",
@@ -964,13 +940,12 @@ class TestTpuPlatform:
     def test_check_and_update_config_rejects_hybrid_apc_without_pool(
         self, mock_prepare_env, mock_apply_patches, vllm_config
     ):
-        # Opting out of the pool leaves align mode with no seed copies, so a
-        # prefix-cache hit would restore no Mamba state at all.
+        # Opting out of the pool leaves no seed copies, so a prefix-cache hit
+        # would restore no Mamba state at all.
         vllm_config.model_config.is_hybrid = True
         vllm_config.model_config.architecture = "Qwen3_5ForConditionalGeneration"
         vllm_config.cache_config.block_size = 256
         vllm_config.cache_config.enable_prefix_caching = True
-        vllm_config.cache_config.mamba_cache_mode = "align"
 
         with pytest.raises(NotImplementedError, match="unified KV pool"):
             TpuPlatform.check_and_update_config(vllm_config)
@@ -1478,10 +1453,8 @@ class TestTpuPlatform:
         vllm_config.model_config.is_hybrid = is_hybrid
         vllm_config.cache_config.block_size = 256
         vllm_config.cache_config.cache_dtype = "auto"
-        if is_hybrid:
-            # Prefix caching stays off: hybrid APC without the pool is
-            # rejected earlier, by its own gate, and would mask this one.
-            vllm_config.cache_config.mamba_cache_mode = "align"
+        # Prefix caching stays off (the fixture default): hybrid APC without
+        # the pool is rejected earlier, by its own gate, and would mask this one.
         vllm_config.kv_transfer_config = KVTransferConfig(
             kv_connector="TPURaidenOffloadingConnector", kv_role="kv_both"
         )

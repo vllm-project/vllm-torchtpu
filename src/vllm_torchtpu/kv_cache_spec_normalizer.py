@@ -14,6 +14,7 @@
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from typing import Any, cast
 
 import torch
 from vllm.config import VllmConfig, set_current_vllm_config
@@ -83,7 +84,7 @@ def normalize_kv_cache_specs_for_tpu[T: KVCacheLayerEntry](
     row_compressing = sorted(
         name
         for name, entry in kv_cache_specs.items()
-        if name not in exempt and compresses_rows(unwrap_layer_spec(entry))
+        if name not in exempt and compresses_rows(entry)
     )
     if row_compressing and not (
         enable_unified_kv_layout
@@ -165,7 +166,10 @@ def packed_attention_block_sizes(
     named: dict[str, KVCacheLayerEntry] = {str(i): s for i, s in enumerate(specs)}
     if can_layers_share_block_table(named):
         return None
-    unified = unify_kv_cache_spec_page_size(named)
+    # vLLM v0.35's `unify_kv_cache_spec_page_size` accepts
+    # `dict[str, KVCacheLayerConfig]`; narrow from `KVCacheLayerEntry` for
+    # static type checking.
+    unified = unify_kv_cache_spec_page_size(cast(Any, named))
     block_sizes: dict[int, int] = {}
     unified_specs: list[KVCacheSpec] = []
     for original_entry, unified_entry in zip(specs, unified.values()):

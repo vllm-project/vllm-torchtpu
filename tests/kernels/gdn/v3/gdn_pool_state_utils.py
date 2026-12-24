@@ -27,10 +27,9 @@ kernel's layout:
 * The fp32 conv state starts at the granule right after the recurrent
   state; see `GDNConfig.conv_hbm_offset`.
 
-Import it as `kernels.gdn.v3.gdn_pool_state_utils`: `tests/` has no
-`__init__.py`, so pytest puts it on `sys.path` for `tests/conftest.py`, and
-`tests/kernels` resolves as the namespace package `kernels`. A regular
-package named `kernels` installed in site-packages would shadow it.
+Import it as `tests.kernels.gdn.v3.gdn_pool_state_utils`: it resolves through
+`pythonpath = ["."]`, avoiding shadowing by any `kernels` package installed in
+site-packages.
 """
 
 import math

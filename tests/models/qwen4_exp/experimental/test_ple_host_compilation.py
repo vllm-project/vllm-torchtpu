@@ -40,9 +40,7 @@ def launch_config(monkeypatch, instance, *, offload=True, overlap=False):
     )
     from vllm_torchtpu.models.qwen4_exp.experimental import config
 
-    monkeypatch.setattr(
-        config.Qwen4ExpForCausalLMConfig, "verify_and_update_config", lambda cfg: None
-    )
+    monkeypatch.setattr(config, "verify_and_update_text_config", lambda cfg: None)
     monkeypatch.setattr(config, "validate_config", lambda cfg: None)
     pin_plan(monkeypatch, PLE_CPU_OFFLOAD=offload, VLLM_TPU_PLE_HOST_OVERLAP=overlap)
     # Allocation capacity is unrelated to launch identity; retain real metadata.
@@ -57,9 +55,7 @@ def launch_config(monkeypatch, instance, *, offload=True, overlap=False):
         parallel_config=NS(data_parallel_size=8, tensor_parallel_size=1),
         scheduler_config=NS(max_num_seqs=8),
         compilation_config=NS(splitting_ops=None),
-        cache_config=CacheConfig(
-            block_size=128, enable_prefix_caching=False, mamba_cache_mode="none"
-        ),
+        cache_config=CacheConfig(block_size=128, enable_prefix_caching=False),
         additional_config={},
     )
     config.TPUQwen4ExpConfig.verify_and_update_config(cfg)

@@ -210,7 +210,7 @@ def test_alternative_config_drives_checkpoint_cache_and_custom_op(
         assert specs["compressed_k"].tokens_per_state == 8
         assert specs["compressed_k"].head_size == 32
         assert specs["raw_ring"].block_size == 8
-        main = model.get_kv_cache_spec(None)
+        main = model.get_kv_cache_config(None).spec
         assert main.head_size == 64 and main.num_kv_heads == 4
         if cache_dtype != "auto":
             from vllm.v1.kv_cache_interface import KVQuantMode

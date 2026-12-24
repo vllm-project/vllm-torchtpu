@@ -64,7 +64,6 @@ from vllm.model_executor.custom_op import CustomOp, op_registry_oot
 from vllm.model_executor.layers import rotary_embedding as upstream_rope
 from vllm.model_executor.layers.rotary_embedding import (
     MRotaryEmbedding,
-    MRotaryEmbeddingInterleaved,
     RotaryEmbedding,
 )
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
@@ -355,11 +354,6 @@ def _mrope_table_forward(
     base: type[MRotaryEmbedding],
 ) -> Callable[..., tuple[torch.Tensor, torch.Tensor | None]]:
     """``base``'s table forward as ``(self, positions, query, key, offsets)``."""
-    if base is MRotaryEmbeddingInterleaved:
-        # Overrides `forward` directly, without `offsets`.
-        return lambda self, positions, query, key, offsets: base.forward(
-            self, positions, query, key
-        )
     if base is Ernie4_5_VLRotaryEmbedding:
         # Its `forward_native` takes no `offsets`.
         return lambda self, positions, query, key, offsets: base.forward_native(
@@ -370,9 +364,6 @@ def _mrope_table_forward(
 
 def _make_tpu_mrope_class(base: type[MRotaryEmbedding]) -> type[MRotaryEmbedding]:
     table_forward = _mrope_table_forward(base)
-    # Upstream `MRotaryEmbeddingInterleaved.forward` accepts `key=None`
-    # (cross-layer KV sharing); the other M-RoPE forwards require a key.
-    requires_key = base is not MRotaryEmbeddingInterleaved
 
     def _mrope_forward(
         self: Any,
@@ -383,7 +374,7 @@ def _make_tpu_mrope_class(base: type[MRotaryEmbedding]) -> type[MRotaryEmbedding
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self._in_graph_spec is None:
             return table_forward(self, positions, query, key, offsets)
-        if requires_key and key is None:
+        if key is None:
             raise ValueError(f"{base.__name__} requires key states")
         return rope_in_graph.in_graph_spec_forward(
             self, positions, query, key, offsets=offsets
@@ -396,10 +387,6 @@ def _make_tpu_mrope_class(base: type[MRotaryEmbedding]) -> type[MRotaryEmbedding
         "forward_oot": _mrope_forward,
         "forward_tpu": _mrope_forward,
     }
-    if base is MRotaryEmbeddingInterleaved:
-        # MRotaryEmbeddingInterleaved overrides `forward` directly, bypassing
-        # CustomOp._forward_method.
-        attrs["forward"] = _mrope_forward
     tpu_cls = type(
         f"Tpu{base.__name__}", (rope_in_graph.Tier1InGraphRopeMixin, base), attrs
     )

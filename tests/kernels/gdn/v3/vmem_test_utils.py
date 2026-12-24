@@ -21,8 +21,8 @@ kernel measures the copy.
 import jax
 import jax.numpy as jnp
 import numpy as np
-from kernels.gdn.v3.kernel_package import GdnKernel
 
+from tests.kernels.gdn.v3.kernel_package import GdnKernel
 from vllm_torchtpu.kernels.gdn.v3 import config as v3_config
 
 _RANK_2D = 2

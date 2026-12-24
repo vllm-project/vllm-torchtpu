@@ -29,8 +29,8 @@ import torch.nn as nn
 
 from vllm_torchtpu import rope_in_graph, rope_patch
 from vllm_torchtpu.core.kv_cache_compat import (
+    get_layer_kv_cache_entry,
     get_sliding_window,
-    group_representative_entry,
     is_full_attention_entry,
     is_sliding_window_entry,
 )
@@ -1446,9 +1446,10 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             != 1
         ):
             return []
-        # The runner's specs: each layer's own `get_kv_cache_spec`, normalized to
-        # the TPU page geometry (`KVCacheManager.get_kv_cache_spec`), so the export
-        # groups the layers exactly as serving does.
+        # The runner's specs: each layer's own `get_kv_cache_spec` (or
+        # `get_kv_cache_config` on newer vLLM), normalized to the TPU page
+        # geometry (`KVCacheManager.get_kv_cache_spec`), so the export groups
+        # the layers exactly as serving does.
         from vllm.config import set_current_vllm_config
 
         specs: dict[str, Any] = {}
@@ -1456,7 +1457,7 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         # in the runner.
         with set_current_vllm_config(self._vllm_config):
             for name, layer in named_layers:
-                spec = layer.get_kv_cache_spec(self._vllm_config)
+                spec = get_layer_kv_cache_entry(layer, self._vllm_config)
                 if spec is None or not (
                     is_full_attention_entry(spec) or is_sliding_window_entry(spec)
                 ):
@@ -1474,14 +1475,13 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             return []
         result = []
         for i, group in enumerate(groups):
-            entry = group_representative_entry(group)
-            if not (is_full_attention_entry(entry) or is_sliding_window_entry(entry)):
+            if not (is_full_attention_entry(group) or is_sliding_window_entry(group)):
                 raise NotImplementedError(
-                    f"KV cache group {i} has a {type(entry).__name__}; export supports "
+                    f"KV cache group {i} has a {type(group).__name__}; export supports "
                     "full-attention and sliding-window groups"
                 )
             window = (
-                get_sliding_window(entry) if is_sliding_window_entry(entry) else None
+                get_sliding_window(group) if is_sliding_window_entry(group) else None
             )
             result.append(
                 api.KvCacheGroup(

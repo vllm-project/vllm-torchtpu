@@ -43,22 +43,23 @@ For large models such as `Qwen/Qwen3.5-397B-A17B`, `Qwen/Qwen3.5-35B-A3B-FP8`, `
 ### Align Mamba handoffs with the decode prefix cache
 
 By default the producer leaves one prompt token for the decoder to compute
-its first logits. For a Mamba decoder with prefix caching and
-`mamba_cache_mode="align"`, set these **producer** `kv_connector_extra_config`
-keys to match the **decoder**. For example:
+its first logits. For a Mamba decoder with prefix caching enabled, set these
+**producer** `kv_connector_extra_config` keys to match the **decoder**. For
+example:
 
 ```json
 {
   "destination_hash_block_size": 16,
-  "destination_drop_eagle_block": true,
   "destination_num_hash_lookahead_tokens": 0
 }
 ```
 
 The hash block size and hash lookahead are non-negative token counts (both
-default to `0`). A zero block size disables alignment. Set the boolean
-`destination_drop_eagle_block` (default `false`) to the decoder's EAGLE block
-drop setting, not merely whether speculative decoding is enabled.
+default to `0`). A zero block size disables alignment. For speculative decoding
+decoders that hash lookahead tokens (for example MTP), set
+`destination_num_hash_lookahead_tokens` to match the decoder's
+`num_hash_lookahead_tokens`. The legacy `destination_drop_eagle_block` option
+is no longer supported on vLLM v0.35+ and must be omitted or `false`.
 
 Also set `TPU_RAIDEN_PREFIX_AWARE_LOAD=1` on the **decoder**. Because aligned
 handoffs produce the same prefix for repeated prompts or follow-ups in the same
@@ -71,10 +72,10 @@ The producer stops where it publishes the recurrent state so the decoder
 can reuse that checkpoint on a later turn. Sliding-window page reclamation
 and transfer also use the same prefix. The decoder recomputes the suffix:
 for 40 tokens and 16-token blocks with zero lookahead, this costs 8 tokens
-without block drop and 24 with it, instead of 1 by default. Measure this
-trade-off for your workload. If no positive checkpoint exists (including a
-prompt of one block or less), or the cut would remove any multimodal input,
-the producer keeps the one-token handoff. Sliding-window-only models do not align.
+instead of 1 by default. Measure this trade-off for your workload. If no
+positive checkpoint exists (including a prompt of one block or less), or the
+cut would remove any multimodal input, the producer keeps the one-token
+handoff. Sliding-window-only models do not align.
 
 ### Single-Host Disaggregated Serving
 

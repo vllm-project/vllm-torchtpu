@@ -343,7 +343,7 @@ COMMON_ARGS=(
   --max-model-len 1048576
   --kv-cache-dtype fp8 --block-size 512 --cp-kv-cache-interleave-size 512
   --trust-remote-code --language-model-only
-  --mamba-cache-mode align --enable-prefix-caching
+  --enable-prefix-caching
   --enable-prompt-tokens-details
 )
 if [ "$_eval_job" = 1 ]; then

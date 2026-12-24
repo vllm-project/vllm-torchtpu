@@ -46,10 +46,18 @@ def _make_layer(
     """A RowParallelLinear stand-in: ``__new__`` without ``__init__``, which
     would need an initialised distributed group."""
 
-    def apply(layer, inp, bias_):
+    def apply(layer, inp, bias=None):
+        # `apply_flattened` only flattens contiguous N-D tensors without copying;
+        # the upstream reference run with `input_is_parallel=False` slices along
+        # dim=-1 via `torch.split` (non-contiguous 3-D views), whereas the TPU
+        # deferred-bias path calls `.contiguous()` after the split.
+        assert inp.dim() == 2 or not inp.is_contiguous(), (
+            f"expected contiguous 3-D input to be flattened to 2-D, "
+            f"got {tuple(inp.shape)}"
+        )
         out = inp @ weight_block.T
-        if bias_ is not None:
-            out = out + bias_
+        if bias is not None:
+            out = out + bias
         return out
 
     layer = TpuRowParallelLinear.__new__(TpuRowParallelLinear)
@@ -91,6 +99,7 @@ def test_registered_under_the_upstream_class_name():
     assert TpuRowParallelLinear.forward is not RowParallelLinear.forward
 
 
+@pytest.mark.parametrize("leading_shape", [(3,), (2, 3)])
 @pytest.mark.parametrize("bias_present", [True, False])
 @pytest.mark.parametrize("skip_bias_add", [False, True])
 @pytest.mark.parametrize("return_bias", [False, True])
@@ -98,6 +107,7 @@ def test_registered_under_the_upstream_class_name():
 @pytest.mark.parametrize("input_is_parallel", [True, False])
 def test_matches_upstream_tp2(
     monkeypatch,
+    leading_shape,
     bias_present,
     skip_bias_add,
     return_bias,
@@ -106,16 +116,16 @@ def test_matches_upstream_tp2(
 ):
     """Our forward == upstream's, rank by rank, on a simulated TP=2 group."""
     rng = torch.Generator().manual_seed(0)
-    out_f, in_f, tokens = 6, 8, 3
+    out_f, in_f = 6, 8
     W = torch.randn(out_f, in_f, generator=rng)
-    x = torch.randn(tokens, in_f, generator=rng)
+    x = torch.randn(*leading_shape, in_f, generator=rng)
     b = torch.randn(out_f, generator=rng) if bias_present else None
 
     # RowParallelLinear shards the INPUT dim: W = [W0 | W1] column blocks and
     # x = [x0 | x1], one block of each per rank.
     half = in_f // 2
     w_blocks = [W[:, :half], W[:, half:]]
-    x_blocks = [x[:, :half], x[:, half:]]
+    x_blocks = [x[..., :half].contiguous(), x[..., half:].contiguous()]
     if not input_is_parallel:
         # Every rank gets the whole input and takes its own block.
         x_blocks = [x, x]

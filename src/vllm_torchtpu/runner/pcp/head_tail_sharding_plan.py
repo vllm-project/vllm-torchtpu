@@ -35,7 +35,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.core.kv_cache_compat import group_leaf_specs
+from vllm_torchtpu.core.kv_cache_compat import iter_leaf_specs
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.logger import init_logger
@@ -57,7 +57,7 @@ def mla_kv_page_size(kv_cache_config: Any) -> int:
     for group in kv_cache_config.kv_cache_groups:
         sizes.update(
             int(s.block_size)
-            for s in group_leaf_specs(group)
+            for s in iter_leaf_specs(group)
             if isinstance(s, MLAAttentionSpec)
         )
     if len(sizes) != 1:

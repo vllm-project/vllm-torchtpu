@@ -13,8 +13,7 @@
 # limitations under the License.
 """Qwen3-VL family (Qwen3-VL, Qwen3-VL-MoE and Cosmos3's reasoner).
 
-This directory's TPU patches are in `patch.py`; the older ones
-(`maybe_patch_qwen3_vl`, `maybe_patch_qwen3_vl_video_prompt`) stay in
-`models/vllm/qwen3_vl_patch.py` for now, and moving them is a separate change.
-vLLM registers the models.
+This directory's TPU patches are in `patch.py`; the older `maybe_patch_qwen3_vl`
+stays in `models/vllm/qwen3_vl_patch.py` for now, and moving it is a separate
+change. vLLM registers the models.
 """

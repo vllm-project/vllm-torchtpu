@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -52,17 +53,22 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
+    can_share_block_table,
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
-    is_kv_cache_spec_uniform,
 )
 from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     HiddenStateCacheSpec,
-    KVCacheSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -210,6 +216,7 @@ def _vllm_config_for_checks(
         cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
+            enable_eplb=False,
             ubatch_size=1,
             tensor_parallel_size=tensor_parallel_size,
             enable_expert_parallel=enable_expert_parallel,
@@ -329,6 +336,7 @@ def test_config_allows_hc_sp_through_upstream_model_config_verify() -> None:
     model_config = _real_model_config(text_config)
     parallel_config = SimpleNamespace(
         enable_dbo=False,
+        enable_eplb=False,
         ubatch_size=1,
         tensor_parallel_size=2,
         pipeline_parallel_size=1,
@@ -1453,13 +1461,13 @@ def test_ple_cache_shares_the_gdn_state_spec(monkeypatch: pytest.MonkeyPatch) ->
     model = qwen4_model.Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
     ple_cache = model.layers[0].ple_cache
     gdn = model.layers[0].linear_attn
-    gdn.get_kv_cache_spec = lambda config: ("gdn spec", config)
-    gdn.get_prefill_checkpoint_alignment = lambda: 1
+    gdn.get_kv_cache_config = lambda config: ("gdn config", config)
+    gdn.get_cache_checkpoint_alignment = lambda: 1
     assert vllm_config.compilation_config.static_forward_context == {
         "model.layers.0.ple": ple_cache
     }
-    assert ple_cache.get_kv_cache_spec(vllm_config) == ("gdn spec", vllm_config)
-    assert ple_cache.get_prefill_checkpoint_alignment() == 1
+    assert ple_cache.get_kv_cache_config(vllm_config) == ("gdn config", vllm_config)
+    assert ple_cache.get_cache_checkpoint_alignment() == 1
     assert "linear_attn" not in dict(ple_cache.named_modules())
 
 
@@ -2210,7 +2218,6 @@ def _kv_grouping_vllm_config(
                 ),
             ),
             cache_config=SimpleNamespace(
-                mamba_cache_mode="align",
                 prefix_cache_retention_interval=0,
                 enable_prefix_caching=True,
                 num_gpu_blocks_override=None,
@@ -2227,6 +2234,7 @@ def _kv_grouping_vllm_config(
                 decode_context_parallel_size=1,
                 prefill_context_parallel_size=1,
             ),
+            max_in_flight_tokens=2048,
         ),
     )
 
@@ -2240,38 +2248,47 @@ def _hybrid_kv_specs(
     num_spec: int,
     num_prefill_ckpts: int = 1,
     num_draft_attn: int = 0,
-) -> dict[str, KVCacheSpec]:
-    mamba_spec = MambaSpec(
-        shapes=((1, 1),),
-        dtypes=(torch.bfloat16,),
-        block_size=block_size,
-        mamba_type="mamba2",
-        mamba_cache_mode="align",
-        page_size_padded=page_size_padded,
+) -> dict[str, KVCacheLayerConfig]:
+    mamba_spec = MambaManager.layer_config(
+        MambaSpec(
+            shapes=((1, 1),),
+            dtypes=(torch.bfloat16,),
+            block_size=block_size,
+            mamba_type="mamba2",
+            page_size_padded=page_size_padded,
+        ),
+        enable_prefix_caching=True,
         num_speculative_blocks=num_spec,
         num_prefill_checkpoint_blocks=num_prefill_ckpts,
     )
-    attn_spec = FullAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=256,
-        dtype=torch.float8_e4m3fn,
-        page_size_padded=page_size_padded,
+    attn_spec = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=256,
+            dtype=torch.float8_e4m3fn,
+            page_size_padded=page_size_padded,
+        )
     )
-    draft_attn_spec = FullAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=256,
-        dtype=torch.float8_e4m3fn,
-        page_size_padded=page_size_padded,
-        is_draft=True,
-    )
+    draft_attn_spec = replace(attn_spec, is_draft=True)
     num_target_attn = num_attn - num_draft_attn
     return {
         **{f"model.layers.{i}.linear_attn": mamba_spec for i in range(num_mamba)},
         **{f"model.layers.{i}.self_attn": attn_spec for i in range(num_target_attn)},
         **{f"mtp.layers.{i}.self_attn": draft_attn_spec for i in range(num_draft_attn)},
     }
+
+
+def _kv_cache_config_from_memory(
+    vllm_config: VllmConfig,
+    groups: list[KVCacheGroup],
+    available_memory: int,
+) -> KVCacheConfig:
+    probe = get_kv_cache_config_from_groups(vllm_config, groups, 1)
+    bytes_per_block = probe.kv_cache_tensors[0].size
+    return get_kv_cache_config_from_groups(
+        vllm_config, groups, available_memory // bytes_per_block
+    )
 
 
 @pytest.mark.parametrize(
@@ -2296,9 +2313,7 @@ def test_kv_cache_grouping_recovers_capacity_at_k3(layout: KVCacheLayout) -> Non
     pool_bytes = 17179869184
 
     default_groups = get_kv_cache_groups(vllm_config, dict(specs))
-    default_cfg = get_kv_cache_config_from_groups(
-        vllm_config, default_groups, pool_bytes
-    )
+    default_cfg = _kv_cache_config_from_memory(vllm_config, default_groups, pool_bytes)
     default_tokens, _ = get_kv_cache_capacity(vllm_config, default_cfg)
     assert [len(group.layer_names) for group in default_groups] == [37, 26]
     assert default_cfg.num_blocks == 506
@@ -2308,7 +2323,7 @@ def test_kv_cache_grouping_recovers_capacity_at_k3(layout: KVCacheLayout) -> Non
     model_groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(
         vllm_config, dict(specs)
     )
-    model_cfg = get_kv_cache_config_from_groups(vllm_config, model_groups, pool_bytes)
+    model_cfg = _kv_cache_config_from_memory(vllm_config, model_groups, pool_bytes)
     model_tokens, _ = get_kv_cache_capacity(vllm_config, model_cfg)
     assert [len(group.layer_names) for group in model_groups] == [19, 18, 26]
     assert sorted(
@@ -2332,7 +2347,7 @@ def test_kv_cache_grouping_matches_default_at_k0_and_short_context() -> None:
     )
     k0_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(k0_config, dict(k0_specs))
     assert k0_groups == get_kv_cache_groups(k0_config, dict(k0_specs))
-    k0_cfg = get_kv_cache_config_from_groups(k0_config, k0_groups, 17179869184)
+    k0_cfg = _kv_cache_config_from_memory(k0_config, k0_groups, 17179869184)
     k0_tokens, _ = get_kv_cache_capacity(k0_config, k0_cfg)
     assert k0_cfg.num_blocks == 840
     assert k0_tokens == 683853
@@ -2399,14 +2414,16 @@ def test_kv_cache_grouping_delegates_uniform_and_disabled_modes(
         get_kv_cache_groups(k3_config, {})
     )
 
-    hidden_state_specs: dict[str, KVCacheSpec] = {
+    hidden_state_specs: dict[str, KVCacheLayerConfig] = {
         **base_specs,
-        "hidden_state": HiddenStateCacheSpec(
-            block_size=896,
-            num_kv_heads=1,
-            head_size=256,
-            dtype=torch.float8_e4m3fn,
-            page_size_padded=917504,
+        "hidden_state": FullAttentionManager.layer_config(
+            HiddenStateCacheSpec(
+                block_size=896,
+                num_kv_heads=1,
+                head_size=256,
+                dtype=torch.float8_e4m3fn,
+                page_size_padded=917504,
+            )
         ),
     }
     assert Qwen4ExpForCausalLM.get_kv_cache_groups(
@@ -2416,32 +2433,35 @@ def test_kv_cache_grouping_delegates_uniform_and_disabled_modes(
     uniform_specs = {
         name: spec
         for name, spec in base_specs.items()
-        if isinstance(spec, FullAttentionSpec)
+        if issubclass(spec.manager_cls, FullAttentionManager)
     }
     assert Qwen4ExpForCausalLM.get_kv_cache_groups(
         k3_config, dict(uniform_specs)
     ) == get_kv_cache_groups(k3_config, dict(uniform_specs))
 
     # Distinct same-type attention geometries with the same padded page size
-    # bypass is_kv_cache_spec_uniform and must hit UniformTypeKVCacheSpecs.
-    uniform_type_specs: dict[str, KVCacheSpec] = {
-        "model.layers.0.self_attn": FullAttentionSpec(
-            block_size=896,
-            num_kv_heads=1,
-            head_size=256,
-            dtype=torch.float8_e4m3fn,
-            page_size_padded=917504,
+    # share one block table via can_share_block_table.
+    uniform_type_specs: dict[str, KVCacheLayerConfig] = {
+        "model.layers.0.self_attn": FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=896,
+                num_kv_heads=1,
+                head_size=256,
+                dtype=torch.float8_e4m3fn,
+                page_size_padded=917504,
+            )
         ),
-        "model.layers.1.self_attn": FullAttentionSpec(
-            block_size=896,
-            num_kv_heads=2,
-            head_size=128,
-            dtype=torch.float8_e4m3fn,
-            page_size_padded=917504,
+        "model.layers.1.self_attn": FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=896,
+                num_kv_heads=2,
+                head_size=128,
+                dtype=torch.float8_e4m3fn,
+                page_size_padded=917504,
+            )
         ),
     }
-    assert not is_kv_cache_spec_uniform(uniform_type_specs)
-    assert UniformTypeKVCacheSpecs.from_specs(uniform_type_specs) is not None
+    assert can_share_block_table(uniform_type_specs)
     assert Qwen4ExpForCausalLM.get_kv_cache_groups(
         k3_config, dict(uniform_type_specs)
     ) == get_kv_cache_groups(k3_config, dict(uniform_type_specs))
@@ -2451,8 +2471,8 @@ def test_kv_cache_grouping_delegates_uniform_and_disabled_modes(
     original_promote = kv_cache_planning._promote_local_kv_cache_specs
 
     def _promote_without_raising(
-        kv_cache_spec: dict[str, KVCacheSpec],
-    ) -> dict[str, KVCacheSpec]:
+        kv_cache_spec: dict[str, KVCacheLayerConfig],
+    ) -> dict[str, KVCacheLayerConfig]:
         try:
             return original_promote(kv_cache_spec)
         except ValueError:
@@ -2492,15 +2512,17 @@ def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
         page_size_padded=917504,
         num_spec=3,
     )
-    main_spec = FullAttentionSpec(
-        block_size=896,
-        num_kv_heads=1,
-        head_size=256,
-        dtype=torch.float8_e4m3fn,
-        page_size_padded=917504,
+    main_spec = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=896,
+            num_kv_heads=1,
+            head_size=256,
+            dtype=torch.float8_e4m3fn,
+            page_size_padded=917504,
+        )
     )
     qsa_layers = [f"model.layers.{i}.self_attn" for i in range(13)]
-    shared_spec: dict[str, KVCacheSpec] = {
+    shared_spec: dict[str, KVCacheLayerConfig] = {
         **mamba_specs,
         **{f"{layer}.attn": main_spec for layer in qsa_layers},
         **{f"{layer}.index_cache": main_spec for layer in qsa_layers},
@@ -2508,16 +2530,18 @@ def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
     groups = Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(shared_spec))
     assert [len(group.layer_names) for group in groups] == [19, 18, 26]
 
-    # A second FullAttentionSpec with the same padded page would give the index
-    # caches a group, and so a block table, of their own.
-    index_spec = FullAttentionSpec(
-        block_size=896,
-        num_kv_heads=2,
-        head_size=128,
-        dtype=torch.float8_e4m3fn,
-        page_size_padded=917504,
+    # A second FullAttention config with the same padded page would give the
+    # index caches a group, and so a block table, of their own.
+    index_spec = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=896,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+            page_size_padded=917504,
+        )
     )
-    split_spec: dict[str, KVCacheSpec] = {
+    split_spec: dict[str, KVCacheLayerConfig] = {
         **shared_spec,
         **{f"{layer}.index_cache": index_spec for layer in qsa_layers},
     }
@@ -2525,8 +2549,8 @@ def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
         Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(split_spec))
 
     # Unrelated attention layers with different same-page specs may occupy
-    # separate FullAttentionSpec groups without triggering the QSA pair guard.
-    unrelated_spec: dict[str, KVCacheSpec] = {
+    # separate FullAttention groups without triggering the QSA pair guard.
+    unrelated_spec: dict[str, KVCacheLayerConfig] = {
         **mamba_specs,
         **{f"model.layers.{i}.self_attn.attn": main_spec for i in range(13)},
         **{f"model.layers.{i + 13}.self_attn": index_spec for i in range(12)},

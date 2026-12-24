@@ -20,12 +20,11 @@ import jax
 import jax.numpy as jnp
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    MambaSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -36,6 +35,23 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     stage_block_table_uploads,
     stage_h2d_upload,
 )
+
+
+def _set_kv_cache_group(runner, gid, kv_group):
+    """Expose `kv_group` as group `gid` of the mocked runner's KV config."""
+    groups = runner.kv_cache_config.kv_cache_groups
+    if not isinstance(groups, list):
+        groups = []
+        runner.kv_cache_config.kv_cache_groups = groups
+    while len(groups) <= gid:
+        groups.append(None)
+    groups[gid] = kv_group
+
+
+def _mamba_group(layer_name, spec, **params):
+    return KVCacheGroup.from_layers(
+        {layer_name: MambaManager.layer_config(spec, **params)}
+    )
 
 
 class TestAttentionMetadataBuilderPlumbing:
@@ -71,35 +87,22 @@ class TestAttentionMetadataBuilderPlumbing:
             )
             block_tables.append(bt)
         runner.input_batch.block_table = block_tables
-        default_spec = FullAttentionSpec(
-            block_size=16,
-            num_kv_heads=2,
-            head_size=128,
-            dtype=torch.bfloat16,
-            page_size_padded=16384,
-        )
-        runner.kv_cache_config = KVCacheConfig(
-            num_blocks=max_num_blocks_per_req,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    layer_names=[f"attn.{gid}"], kv_cache_spec=default_spec
-                )
-                for gid in range(num_groups)
-            ],
-        )
         return runner
 
     def _make_builder(self, runner, kv_cache_group_id=0):
-        spec = FullAttentionSpec(
+        spec = AttentionSpec(
             block_size=16,
             num_kv_heads=2,
             head_size=128,
             dtype=torch.bfloat16,
             page_size_padded=16384,
         )
-        runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
-            layer_names=["attn.0"], kv_cache_spec=spec
+        _set_kv_cache_group(
+            runner,
+            kv_cache_group_id,
+            KVCacheGroup.from_layers(
+                {"attn.0": FullAttentionManager.layer_config(spec)}
+            ),
         )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
@@ -117,9 +120,7 @@ class TestAttentionMetadataBuilderPlumbing:
             dtypes=[torch.bfloat16, torch.float32],
             page_size_padded=16384,
         )
-        runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
-            layer_names=["gdn.0"], kv_cache_spec=spec
-        )
+        _set_kv_cache_group(runner, kv_cache_group_id, _mamba_group("gdn.0", spec))
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
             layer_names=["gdn.0"],
@@ -331,7 +332,7 @@ class TestAttentionMetadataBuilderPlumbing:
     def test_most_model_len_row_covers_the_checkpoint_blocks(self):
         """The `most_model_len` row must include the speculative blocks.
 
-        `MambaSpec.max_num_blocks_per_req` is
+        `MambaManager.max_num_blocks_per_req` is
         `cdiv(max_model_len, B) + num_speculative_blocks`, which the
         `use_max_model_len` branch picks up for free. Deriving the shorter
         row from `most_model_len` alone stops before the checkpoint group,
@@ -894,14 +895,16 @@ class TestPrefillCheckpointIds:
             shapes=[(4, 128), (8, 64, 32)],
             dtypes=[torch.bfloat16, torch.float32],
             page_size_padded=16384,
-            mamba_cache_mode="align",
+        )
+        group = _mamba_group(
+            f"gdn.{gid}",
+            spec,
+            enable_prefix_caching=True,
             num_speculative_blocks=num_speculative_blocks,
             num_prefill_checkpoint_blocks=1 if declares else 0,
             prefill_checkpoint_alignment=64 if declares else None,
         )
-        runner.kv_cache_config.kv_cache_groups[gid] = KVCacheGroupSpec(
-            layer_names=[f"gdn.{gid}"], kv_cache_spec=spec
-        )
+        _set_kv_cache_group(runner, gid, group)
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
             layer_names=[f"gdn.{gid}"],

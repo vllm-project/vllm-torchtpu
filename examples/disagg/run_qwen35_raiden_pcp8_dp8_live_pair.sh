@@ -875,7 +875,6 @@ PY
     --language-model-only
     --no-disable-hybrid-kv-cache-manager
     --attention-backend CUSTOM
-    --mamba-cache-mode align
     --enable-prompt-tokens-details
     --no-enable-log-requests
     --no-enable-prefix-caching

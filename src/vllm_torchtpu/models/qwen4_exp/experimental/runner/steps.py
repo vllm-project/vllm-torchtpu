@@ -37,9 +37,14 @@ import numpy as np
 import torch
 from vllm.distributed import get_pcp_group
 from vllm.utils.torch_utils import PIN_MEMORY
-from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_torchtpu.compilation import decorators
+from vllm_torchtpu.core.kv_cache_compat import (
+    get_mamba_num_prefill_checkpoint_blocks,
+    get_mamba_prefill_checkpoint_alignment,
+    group_block_size,
+    is_mamba_entry,
+)
 from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
@@ -463,16 +468,18 @@ class RunnerSteps(ModelHooks):
             "VLLM_TPU_MAMBA_TAIL_FOLD"
         ):
             return
-        specs = [
-            group.kv_cache_spec
+        ckpt_groups = [
+            group
             for group in kv_cache_config.kv_cache_groups
-            if isinstance(group.kv_cache_spec, MambaSpec)
-            and group.kv_cache_spec.num_prefill_checkpoint_blocks > 0
+            if is_mamba_entry(group)
+            and get_mamba_num_prefill_checkpoint_blocks(group) > 0
         ]
-        if not specs:
+        if not ckpt_groups:
             return
-        alignments = {spec.prefill_checkpoint_alignment for spec in specs}
-        block_sizes = {spec.block_size for spec in specs}
+        alignments = {
+            get_mamba_prefill_checkpoint_alignment(group) for group in ckpt_groups
+        }
+        block_sizes = {group_block_size(group) for group in ckpt_groups}
         if len(alignments) != 1 or len(block_sizes) != 1:
             raise ValueError(
                 "Mamba groups with prefill checkpoint blocks must share one "
@@ -492,18 +499,13 @@ class RunnerSteps(ModelHooks):
                 f"kv_cache_config; got {hash_block_size=} "
                 f"{cache_hit_alignment_tokens=}."
             )
-        speculative_config = self.runner.vllm_config.speculative_config
         num_hash_lookahead_tokens = self.runner.vllm_config.num_hash_lookahead_tokens
         units = PrefillCheckpointUnits(
             hash_block_size=hash_block_size,
             cache_hit_alignment_tokens=cache_hit_alignment_tokens,
-            mamba_block_size=specs[0].block_size * get_pcp_group().world_size,
+            mamba_block_size=group_block_size(ckpt_groups[0])
+            * get_pcp_group().world_size,
             alignment=alignment,
-            drop_eagle_block=(
-                speculative_config is not None
-                and speculative_config.use_eagle_block_drop()
-                and not num_hash_lookahead_tokens
-            ),
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
         self.runner._prefill_ckpt_units = units
@@ -516,12 +518,11 @@ class RunnerSteps(ModelHooks):
         logger.info(
             "GDN internal prefill checkpoints enabled: hash_block_size=%d "
             "cache_hit_alignment_tokens=%d mamba_block_size=%d alignment=%d "
-            "drop_eagle_block=%s num_hash_lookahead_tokens=%d",
+            "num_hash_lookahead_tokens=%d",
             units.hash_block_size,
             units.cache_hit_alignment_tokens,
             units.mamba_block_size,
             units.alignment,
-            units.drop_eagle_block,
             units.num_hash_lookahead_tokens,
         )
 

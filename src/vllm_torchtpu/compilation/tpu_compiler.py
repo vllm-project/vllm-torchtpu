@@ -267,9 +267,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
-    # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
-    # offsets.
-    "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
     # Scheduler block accounting for GDN/KDA groups only: block-table shapes and
     # num_gpu_blocks are the same either way, only the block ids differ.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
@@ -601,7 +598,7 @@ def compute_tpu_compilation_hash(
         "ep_device_placement": ep_device_placement_key(),
         # The GDN op traces with prefill checkpoint operands or with constant
         # None inputs depending on this gate. Its inputs (prefix_match_unit,
-        # mamba_cache_mode, the PCP and DCP sizes, TPU_GDN_PREFILL_CHECKPOINT)
+        # enable_prefix_caching, the PCP and DCP sizes, TPU_GDN_PREFILL_CHECKPOINT)
         # are hashed only through the outcome, so changing one of them without
         # flipping the gate keeps the cache.
         "gdn_prefill_checkpoint": prefill_checkpoint_enabled(vllm_config),

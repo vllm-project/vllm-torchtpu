@@ -21,7 +21,8 @@ import torch
 from vllm.config.reasoning import ReasoningConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backend import AttentionType
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
@@ -301,17 +302,18 @@ def _make_runner(
     )
     runner.input_batch = input_batch
 
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.bfloat16,
         page_size_padded=block_size * 128 * 2,
     )
+    group = KVCacheGroup.from_layers(
+        {"layer.0": FullAttentionManager.layer_config(spec)}
+    )
     runner.kv_cache_config = SimpleNamespace(
-        num_blocks=8,
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
-        has_mamba_layers=True,
+        num_blocks=8, kv_cache_groups=[group], has_mamba_layers=True
     )
 
     def fake_build_attention_metadata(**_kwargs):

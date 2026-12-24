@@ -35,9 +35,13 @@ from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLi
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backend import AttentionBackend, MultipleOf
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+)
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
+    KVCacheLayerConfig,
     KVCacheSpec,
     MLAAttentionSpec,
     get_kv_quant_mode,
@@ -125,7 +129,7 @@ def get_qsa_cache_specs(config, tp_size, cache_dtype):
     # 2..65 slots. Retain that placement allowance and budget larger raw
     # payloads explicitly; actual TPU allocation remains independently checked.
     ring_bytes = max(8192, ring_rows * (((index_dim + 127) // 128 * 128) * 2 + 8))
-    main = FullAttentionSpec(
+    main = AttentionSpec(
         block_size=QSA_BLOCK_SIZE,
         num_kv_heads=max(int(config.num_key_value_heads) // tp_size, 1),
         head_size=head_dim,
@@ -141,7 +145,7 @@ def get_qsa_cache_specs(config, tp_size, cache_dtype):
             dtype=torch.bfloat16,
             tokens_per_state=ratio,
         ),
-        "raw_ring": CircularBufferSpec(
+        "raw_ring": AttentionSpec(
             block_size=ratio,
             num_kv_heads=1,
             head_size=index_dim + 8 // 2,
@@ -157,6 +161,17 @@ def get_qsa_cache_specs(config, tp_size, cache_dtype):
         state_content_bytes=4 * ((head_dim + 127) // 128 * 128),
     )
     return main, auxiliary
+
+
+def qsa_layer_config(role: str, spec: AttentionSpec) -> KVCacheLayerConfig:
+    """Scheduler config for one QSA cache role (``get_qsa_cache_specs``).
+
+    The raw ring keeps one per-request block (``CircularBufferManager``); the
+    main and compressed caches are paged (``FullAttentionManager``).
+    """
+    if role == "raw_ring":
+        return CircularBufferManager.layer_config(spec)
+    return FullAttentionManager.layer_config(spec)
 
 
 class Qwen4ExpQSABackend(AttentionBackend):
@@ -722,8 +737,9 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             if VLLM_TPU_QSA_PREFILL_UNION_PROBE:
                 self._attach_union_probe(pool)
 
-    def get_kv_cache_spec(self, vllm_config):
-        return get_qsa_cache_specs(self.config, self.tp_size, self.cache_dtype)[0]
+    def get_kv_cache_config(self, vllm_config):
+        main = get_qsa_cache_specs(self.config, self.tp_size, self.cache_dtype)[0]
+        return qsa_layer_config("main", main)
 
     def get_auxiliary_cache_specs(self):
         return get_qsa_cache_specs(self.config, self.tp_size, self.cache_dtype)[1]

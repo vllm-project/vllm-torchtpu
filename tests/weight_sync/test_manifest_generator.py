@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import re
 from types import SimpleNamespace
 from typing import Any
 
@@ -881,3 +882,142 @@ def test_equal_width_gdn_in_proj_qkvz_tp2_round_trip() -> None:
     }
     converted = _assert_round_trip(manifest_json, hf)
     assert converted["in_proj_qkvz.weight"].shape == (16, 32)
+
+
+def test_transformers_backend_mapper_and_tp_aware_rmsnorm() -> None:
+    """Transformers-backend regex normalization and TPAwareRMSNorm round-trip."""
+
+    class TPAwareRMSNorm(nn.Module):
+        def __init__(self, hidden_size: int) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(hidden_size, dtype=torch.bfloat16))
+            self.tp_size = 2
+
+    m = Qwen2ForCausalLM(tp_size=2)
+    m.model.base_model_prefix = "model"
+    m.model.norm = TPAwareRMSNorm(m.model.norm.weight.shape[0])
+    m.hf_to_vllm_mapper = SimpleNamespace(
+        orig_to_new_regex={
+            re.compile(r"^(?!model\.)((embed_tokens|layers|norm).*)"): r"model.\1",
+            re.compile(r"^(model\.)((?!embed_tokens|layers|norm).+)"): r"\2",
+            re.compile(r"^model\.(.+\.)*(lm_head.+)"): r"\2",
+            re.compile(r"(?<!\.attn)\.attn\.([qkv]_(?:scale|zero_point))$"): (
+                r".attn.attn.\1"
+            ),
+        },
+        orig_to_new_stacked={
+            "model.layers.0.self_attn.q_proj": (
+                "model.layers.0.self_attn.qkv_proj",
+                "q",
+            ),
+            "model.layers.0.self_attn.k_proj": (
+                "model.layers.0.self_attn.qkv_proj",
+                "k",
+            ),
+            "model.layers.0.self_attn.v_proj": (
+                "model.layers.0.self_attn.qkv_proj",
+                "v",
+            ),
+            "model.layers.0.mlp.gate_proj": ("model.layers.0.mlp.gate_up_proj", 0),
+            "model.layers.0.mlp.up_proj": ("model.layers.0.mlp.gate_up_proj", 1),
+        },
+    )
+    _assert_round_trip(generate_manifest(m, tp_size=2), build_qwen2_hf_weights())
+
+    # Non-"model" base_model_prefix inverts "model." -> "<bmp>."
+    m_bmp = Qwen2ForCausalLM(tp_size=1)
+    m_bmp.model.base_model_prefix = "transformer"
+    m_bmp.hf_to_vllm_mapper = SimpleNamespace(
+        orig_to_new_regex={
+            re.compile(r"^transformer\.(.+)"): r"model.\1",
+            re.compile(r"^(?!model\.)((embed_tokens|layers|norm).*)"): r"model.\1",
+            re.compile(r"^(model\.)((?!embed_tokens|layers|norm).+)"): r"\2",
+            re.compile(r"^model\.(.+\.)*(lm_head.+)"): r"\2",
+        },
+    )
+    hf_bmp = {
+        ("transformer." + k[len("model.") :] if k.startswith("model.") else k): v
+        for k, v in build_qwen2_hf_weights().items()
+    }
+    _assert_round_trip(generate_manifest(m_bmp, tp_size=1), hf_bmp)
+
+    # Mismatched base_model_prefix or conflicting orig_to_new_prefix fails closed
+    m_bad_bmp = Qwen2ForCausalLM()
+    m_bad_bmp.model.base_model_prefix = "model"
+    m_bad_bmp.hf_to_vllm_mapper = SimpleNamespace(
+        orig_to_new_regex={re.compile(r"^transformer\.(.+)"): r"model.\1"}
+    )
+    with pytest.raises(NotImplementedError, match="orig_to_new_regex"):
+        generate_manifest(m_bad_bmp)
+
+    m_conflict = Qwen2ForCausalLM()
+    m_conflict.model.base_model_prefix = "transformer"
+    m_conflict.hf_to_vllm_mapper = SimpleNamespace(
+        orig_to_new_prefix={"other.": "model."},
+        orig_to_new_regex={re.compile(r"^transformer\.(.+)"): r"model.\1"},
+    )
+    with pytest.raises(NotImplementedError, match="Conflicting prefix inversion"):
+        generate_manifest(m_conflict)
+
+
+def test_transformers_legacy_orig_to_new_renaming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy Transformers WeightRenaming entries pass; model-specific ones fail."""
+    import sys
+
+    class _WeightRenaming:
+        def __init__(self, src: list[str], dst: list[str]) -> None:
+            self.source_patterns = src
+            self.target_patterns = dst
+
+    legacy_gamma = _WeightRenaming([r"LayerNorm\.gamma"], ["LayerNorm.weight"])
+    custom_rename = _WeightRenaming([r"\.block_sparse_moe\."], [".mlp."])
+
+    fake_conv = SimpleNamespace(
+        WeightRenaming=_WeightRenaming,
+        get_model_conversion_mapping=lambda _model, *, add_legacy=True: (
+            [legacy_gamma, custom_rename] if add_legacy else [custom_rename]
+        ),
+    )
+    fake_pkg = SimpleNamespace(conversion_mapping=fake_conv)
+    monkeypatch.setitem(sys.modules, "transformers", fake_pkg)
+    monkeypatch.setitem(sys.modules, "transformers.conversion_mapping", fake_conv)
+
+    m_ok = Qwen2ForCausalLM()
+    m_ok.hf_to_vllm_mapper = SimpleNamespace(orig_to_new_renaming=[legacy_gamma])
+    _assert_round_trip(generate_manifest(m_ok), build_qwen2_hf_weights())
+
+    m_bad = Qwen2ForCausalLM()
+    m_bad.hf_to_vllm_mapper = SimpleNamespace(
+        orig_to_new_renaming=[legacy_gamma, custom_rename]
+    )
+    with pytest.raises(NotImplementedError, match="orig_to_new_renaming"):
+        generate_manifest(m_bad)
+
+    boom = RuntimeError("broken transformers mapping")
+
+    def _raise_mapping(_model, *, add_legacy=True):
+        raise boom
+
+    broken_conv = SimpleNamespace(
+        WeightRenaming=_WeightRenaming,
+        get_model_conversion_mapping=_raise_mapping,
+    )
+    broken_pkg = SimpleNamespace(conversion_mapping=broken_conv)
+    monkeypatch.setitem(sys.modules, "transformers", broken_pkg)
+    monkeypatch.setitem(sys.modules, "transformers.conversion_mapping", broken_conv)
+
+    with pytest.raises(NotImplementedError, match="could not be verified") as exc_info:
+        generate_manifest(m_ok)
+    assert exc_info.value.__cause__ is boom
+
+    m_conv = Qwen2ForCausalLM()
+    m_conv.weight_converters = [object()]
+    with pytest.raises(NotImplementedError, match="weight_converters"):
+        generate_manifest(m_conv)
+
+    m_vlm_conv = Qwen2ForCausalLM()
+    m_vlm_conv.language_model = SimpleNamespace(weight_converters=[object()])
+    with pytest.raises(NotImplementedError, match="weight_converters"):
+        generate_manifest(m_vlm_conv)

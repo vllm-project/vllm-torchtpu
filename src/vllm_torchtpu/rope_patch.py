@@ -31,10 +31,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-from vllm.model_executor.layers.rotary_embedding import (
-    MRotaryEmbeddingInterleaved,
-    RotaryEmbedding,
-)
+from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 
 from vllm_torchtpu import rope_in_graph
@@ -49,8 +46,8 @@ def is_in_graph_rope_eligible(module: nn.Module) -> bool:
     Holds for:
     - `RotaryEmbedding`, its TPU out-of-tree `Tpu*` wrappers, and subclasses
       overriding only `_compute_inv_freq` (e.g. Llama3, NTK, Gemma4).
-    - `MRotaryEmbedding`, `MRotaryEmbeddingInterleaved`, `Ernie4_5_VLRotaryEmbedding`,
-      and `BailingMRotaryEmbedding` without YaRN scaling (`scaling_factor is None`),
+    - `MRotaryEmbedding`, `Ernie4_5_VLRotaryEmbedding`, and
+      `BailingMRotaryEmbedding` without YaRN scaling (`scaling_factor is None`),
       supporting both 1-D `[num_tokens]` and 2-D `[3, num_tokens]` positions.
 
     Excludes variants whose cache scales positions or values (YaRN `mscale`,
@@ -170,10 +167,7 @@ def patch_in_graph_rotary_embedding(
         rope.get_cos_sin = types.MethodType(
             rope_in_graph.in_graph_spec_get_cos_sin, rope
         )
-        if (
-            isinstance(rope, MRotaryEmbeddingInterleaved)
-            or getattr(rope, "mrope_dim", None) is not None
-        ):
+        if getattr(rope, "mrope_dim", None) is not None:
             rope.forward = bound
         for buf_name in ("cos_sin_cache", "cos_sin_cache_bf16"):
             if hasattr(module, "_buffers"):

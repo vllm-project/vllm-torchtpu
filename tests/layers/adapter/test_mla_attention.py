@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -405,6 +406,37 @@ def test_pallas_mla_backend_impl():
     assert out.shape == (4, 16 * 128)
 
 
+@pytest.mark.parametrize(
+    ("extra_kwargs", "expected_is_sparse"),
+    [
+        ({}, False),
+        ({"use_sparse": True}, True),
+        ({"topk_indices_buffer": torch.empty(0, dtype=torch.int32)}, True),
+    ],
+)
+def test_pallas_mla_backend_impl_is_sparse(extra_kwargs, expected_is_sparse):
+    impl = PallasMLAttentionBackendImpl(
+        num_heads=16,
+        head_size=576,
+        scale=0.125,
+        num_kv_heads=1,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+        logits_soft_cap=None,
+        attn_type="DECODER",
+        kv_sharing_target_layer_name=None,
+        q_lora_rank=1536,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        qk_head_dim=192,
+        v_head_dim=128,
+        **extra_kwargs,
+    )
+    assert impl.is_sparse is expected_is_sparse
+
+
 def _make_impl_and_layer(k_scale=2.0, num_tokens=4):
     """Real-tensor layer for exercising the forward body up to the op call.
 
@@ -751,7 +783,10 @@ def test_mla_fused_gate_requires_q_lora_rank():
 
 
 def test_mla_requires_declared_g_proj():
-    modules = SimpleNamespace(**vars(_gate_modules("none", 2)))
+    gate_modules = _gate_modules("none", 2)
+    modules = SimpleNamespace(
+        **{f.name: getattr(gate_modules, f.name) for f in fields(gate_modules)}
+    )
     del modules.g_proj
     with pytest.raises(AttributeError, match="g_proj"):
         _gate_wrapper(modules, 2)

@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME
@@ -183,6 +184,7 @@ def _glm_runner(
     runner.routed_input_transform = None
     runner.routed_output_transform = None
     runner.routed_scaling_factor = 2.5
+    runner.routed_scale_mode = RoutedScaleMode.OUTPUT
     runner.shared_expert_gate = None
     runner._shared_experts = SimpleNamespace(_layer=mlp)
     return runner
@@ -744,6 +746,7 @@ def _make_single_rank_fake_runner():
             self.routed_input_transform = None
             self.routed_output_transform = None
             self.routed_scaling_factor = 1.0
+            self.routed_scale_mode = RoutedScaleMode.ROUTER
             self.shared_expert_gate = None
             self._shared_experts = base._shared_experts
 
@@ -1225,6 +1228,9 @@ def _build_static_dispatch_runner(
     runner.routed_input_transform = None
     runner.routed_output_transform = None
     runner.routed_scaling_factor = routed_scale
+    runner.routed_scale_mode = (
+        RoutedScaleMode.OUTPUT if routed_scale != 1.0 else RoutedScaleMode.ROUTER
+    )
     runner._forward_entry = lambda h_, l_, s_, i_, _n, _u: runner._forward_impl(
         h_, l_, s_, i_
     )

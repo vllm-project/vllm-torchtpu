@@ -76,6 +76,7 @@ def _verify_quantization(quant_method: str) -> str:
     """Run vLLM's own checkpoint name check on a config declaring the method."""
     model_config = SimpleNamespace(
         quantization=None,
+        quantization_config=None,
         model_arch_config=SimpleNamespace(
             quantization_config={"quant_method": quant_method}
         ),

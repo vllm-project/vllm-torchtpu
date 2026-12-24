@@ -582,12 +582,13 @@ def update_tpu_block_size_and_slot_config(vllm_config: VllmConfig, backend_cls) 
             "mamba_block_size %s -> %s, mamba_page_size_padded %s -> %s.",
             cache_config.mamba_block_size,
             final_block_size
-            if cache_config.mamba_cache_mode == "align"
+            if cache_config.enable_prefix_caching
             else cache_config.mamba_block_size,
             cache_config.mamba_page_size_padded,
             derivation["final_block_slot_bytes"],
         )
-        if cache_config.mamba_cache_mode == "align":
-            # State follows the block table; mamba blocks are pool blocks.
+        if cache_config.enable_prefix_caching:
+            # With prefix caching vLLM caches Mamba state per block, so state
+            # follows the block table and mamba blocks are pool blocks.
             cache_config.mamba_block_size = final_block_size
         cache_config.mamba_page_size_padded = int(derivation["final_block_slot_bytes"])

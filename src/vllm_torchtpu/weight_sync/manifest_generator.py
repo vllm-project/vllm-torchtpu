@@ -27,6 +27,7 @@ supplied).
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -73,6 +74,8 @@ _NORM_CLASSES = frozenset(
     {
         "RMSNorm",
         "GemmaRMSNorm",
+        "TPAwareRMSNorm",
+        "TPAwareGemmaRMSNorm",
         "RMSNormGated",
         "LayerNorm",
     }
@@ -535,23 +538,180 @@ def _validate_orig_to_new_stacked(
             )
 
 
+_TRANSFORMERS_MISSING_BMP_RE = re.compile(
+    r"^\^\(\?!model\\\.\)\(\(([A-Za-z0-9_|]+)\)\.\*\)$"
+)
+_TRANSFORMERS_UNEXPECTED_BMP_RE = re.compile(
+    r"^\^\(model\\\.\)\(\(\?!([A-Za-z0-9_|]+)\)\.\+\)$"
+)
+_TRANSFORMERS_DIFFERENT_BMP_RE = re.compile(r"^\^([A-Za-z0-9_]+)\\\.\(\.\+\)$")
+_TRANSFORMERS_NESTED_LM_HEAD_PATTERN = r"^model\.(.+\.)*(lm_head.+)"
+_TRANSFORMERS_NESTED_ATTN_SCALE_PATTERN = (
+    r"(?<!\.attn)\.attn\.([qkv]_(?:scale|zero_point))$"
+)
+
+
+def _validate_and_invert_orig_to_new_regex(
+    regex_map: Any,
+    model: torch.nn.Module,
+) -> list[tuple[str, str]]:
+    """Allow only known vLLM Transformers-backend ``orig_to_new_regex`` entries.
+
+    vLLM's ``Transformers`` modeling backend (``Base._create_hf_to_vllm_mapper``
+    and ``NESTED_ATTN_SCALE_MAPPER``) attaches regexes that normalize base-model
+    prefixes (and nested KV-scale names). Standard checkpoints already carry the
+    canonical prefix, so the missing/unexpected/nested-``lm_head``/scale entries
+    are identity no-ops for ``to_hf``; only a non-``"model"`` ``base_model_prefix``
+    rule (``^<bmp>\\.(.+) -> model.\\1``) inverts ``"model." -> "<bmp>."``.
+    Any unrecognized regex fails closed with ``NotImplementedError``.
+    """
+    if not isinstance(regex_map, Mapping):
+        raise NotImplementedError(
+            "hf_to_vllm_mapper.orig_to_new_regex must be a mapping."
+        )
+    base_model = getattr(model, "model", None)
+    bmp = getattr(base_model, "base_model_prefix", None)
+    inv_prefixes: list[tuple[str, str]] = []
+    for raw_pat, repl in regex_map.items():
+        pat_str = raw_pat.pattern if hasattr(raw_pat, "pattern") else raw_pat
+        if not isinstance(pat_str, str) or not isinstance(repl, str):
+            raise NotImplementedError(
+                "hf_to_vllm_mapper.orig_to_new_regex entry "
+                f"{raw_pat!r}: {repl!r} is not supported."
+            )
+        if pat_str == _TRANSFORMERS_NESTED_LM_HEAD_PATTERN and repl == r"\2":
+            continue
+        if (
+            pat_str == _TRANSFORMERS_NESTED_ATTN_SCALE_PATTERN
+            and repl == r".attn.attn.\1"
+        ):
+            continue
+        if (
+            repl == r"model.\1"
+            and (m := _TRANSFORMERS_MISSING_BMP_RE.fullmatch(pat_str)) is not None
+            and all(part for part in m.group(1).split("|"))
+        ):
+            continue
+        if (
+            repl == r"\2"
+            and (m := _TRANSFORMERS_UNEXPECTED_BMP_RE.fullmatch(pat_str)) is not None
+            and all(part for part in m.group(1).split("|"))
+        ):
+            continue
+        if (
+            repl == r"model.\1"
+            and (m := _TRANSFORMERS_DIFFERENT_BMP_RE.fullmatch(pat_str)) is not None
+            and isinstance(bmp, str)
+            and m.group(1) == bmp
+            and bmp != "model"
+        ):
+            inv_prefixes.append(("model.", f"{bmp}."))
+            continue
+        raise NotImplementedError(
+            "hf_to_vllm_mapper.orig_to_new_regex entry "
+            f"{pat_str!r}: {repl!r} is not supported; "
+            "only standard Transformers backend prefix normalization is supported."
+        )
+    return inv_prefixes
+
+
+def _renaming_key(entry: Any) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    src = getattr(entry, "source_patterns", None)
+    dst = getattr(entry, "target_patterns", None)
+    if (
+        isinstance(src, (list, tuple))
+        and isinstance(dst, (list, tuple))
+        and all(isinstance(p, str) for p in src)
+        and all(isinstance(p, str) for p in dst)
+    ):
+        return (tuple(src), tuple(dst))
+    return None
+
+
+def _validate_orig_to_new_renaming(
+    renaming: Any,
+    model: torch.nn.Module,
+) -> None:
+    """Allow ``orig_to_new_renaming`` only for Transformers legacy no-op rules.
+
+    vLLM's ``Transformers`` backend populates ``orig_to_new_renaming`` from
+    ``get_model_conversion_mapping(model.model)``, which by default appends
+    Transformers' legacy checkpoint compatibility renamings (e.g. ``gamma ->
+    weight``, ``beta -> bias``). Allow entries that come strictly from
+    ``add_legacy=True`` (absent when ``add_legacy=False``); fail closed on any
+    model-specific or custom renaming.
+    """
+    if not isinstance(renaming, (list, tuple)):
+        raise NotImplementedError(
+            "hf_to_vllm_mapper.orig_to_new_renaming is not supported; "
+            "only orig_to_new_prefix can be inverted safely."
+        )
+    base_model = getattr(model, "model", None)
+    allowed_legacy: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+    if base_model is not None:
+        try:
+            from transformers.conversion_mapping import (
+                WeightRenaming,
+                get_model_conversion_mapping,
+            )
+
+            with_legacy = {
+                k
+                for m in get_model_conversion_mapping(base_model, add_legacy=True)
+                if isinstance(m, WeightRenaming) and (k := _renaming_key(m)) is not None
+            }
+            without_legacy = {
+                k
+                for m in get_model_conversion_mapping(base_model, add_legacy=False)
+                if isinstance(m, WeightRenaming) and (k := _renaming_key(m)) is not None
+            }
+            allowed_legacy = with_legacy - without_legacy
+        except Exception as exc:
+            raise NotImplementedError(
+                "hf_to_vllm_mapper.orig_to_new_renaming could not be verified "
+                f"against Transformers legacy WeightRenaming entries: {exc}"
+            ) from exc
+
+    for entry in renaming:
+        key = _renaming_key(entry)
+        if key is None or key not in allowed_legacy:
+            raise NotImplementedError(
+                "hf_to_vllm_mapper.orig_to_new_renaming entry "
+                f"{entry!r} is not supported; only standard Transformers "
+                "legacy WeightRenaming entries are allowed."
+            )
+
+
 def _make_to_hf_key(
     model: torch.nn.Module,
     packed: Mapping[str, tuple[str, ...]] | None = None,
 ) -> Callable[[str], str]:
     """Invert vLLM's ``hf_to_vllm_mapper`` prefixes (with VLM fallback)."""
     mapper = getattr(model, "hf_to_vllm_mapper", None)
+    lm = getattr(model, "language_model", None)
+    if getattr(model, "weight_converters", None) or getattr(
+        lm, "weight_converters", None
+    ):
+        raise NotImplementedError(
+            "model.weight_converters is not supported for weight sync manifest "
+            "generation."
+        )
     for attr in (
         "orig_to_new_substr",
         "orig_to_new_suffix",
-        "orig_to_new_regex",
-        "orig_to_new_renaming",
     ):
         if getattr(mapper, attr, None):
             raise NotImplementedError(
                 f"hf_to_vllm_mapper.{attr} is not supported; "
                 "only orig_to_new_prefix can be inverted safely."
             )
+    renaming = getattr(mapper, "orig_to_new_renaming", None)
+    if renaming:
+        _validate_orig_to_new_renaming(renaming, model)
+    regex_map = getattr(mapper, "orig_to_new_regex", None)
+    regex_inv_prefixes = (
+        _validate_and_invert_orig_to_new_regex(regex_map, model) if regex_map else []
+    )
     stacked = getattr(mapper, "orig_to_new_stacked", None)
     if stacked:
         _validate_orig_to_new_stacked(
@@ -564,6 +724,15 @@ def _make_to_hf_key(
         if isinstance(prefixes, dict)
         else []
     )
+    existing_new_prefixes = {new for new, _ in inv_prefixes}
+    for new_pfx, orig_pfx in regex_inv_prefixes:
+        if new_pfx in existing_new_prefixes:
+            raise NotImplementedError(
+                f"Conflicting prefix inversion for {new_pfx!r} between "
+                "orig_to_new_prefix and orig_to_new_regex."
+            )
+        inv_prefixes.append((new_pfx, orig_pfx))
+        existing_new_prefixes.add(new_pfx)
     inv_prefixes.sort(key=lambda pair: len(pair[0]), reverse=True)
 
     def _to_hf(key: str) -> str:

@@ -53,10 +53,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
-    get_mamba_prefill_checkpoint_position,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
@@ -76,10 +73,10 @@ from vllm_torchtpu.additional_config_flags import (
 )
 from vllm_torchtpu.core.kv_cache_compat import (
     KVCacheGroupEntry,
+    KVCacheLayerEntry,
     get_mamba_num_speculative_blocks,
     get_sliding_window,
     group_block_size,
-    group_leaf_entries,
     is_mamba_entry,
 )
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
@@ -308,12 +305,11 @@ def _stage3_recycled_transfer_pages(
     )
 
 
-def _stage3_group_window_tokens(group: KVCacheGroupEntry) -> int | None:
+def _stage3_group_window_tokens(
+    group_or_spec: KVCacheGroupEntry | KVCacheLayerEntry,
+) -> int | None:
     """The sliding window of a cache group, or None if it is full attention."""
-    windows = {get_sliding_window(entry) for entry in group_leaf_entries(group)}
-    if len(windows) != 1:
-        return None
-    window = next(iter(windows))
+    window = get_sliding_window(group_or_spec)
     return int(window) if window else None
 
 
@@ -344,7 +340,7 @@ def _stage3_transfer_groups(
             window_tokens=_stage3_group_window_tokens(group),
         )
         for index, group in enumerate(kv_cache_groups)
-        if not any(is_mamba_entry(entry) for entry in group_leaf_entries(group))
+        if not is_mamba_entry(group)
     )
     if not groups:
         raise ValueError(
@@ -801,14 +797,9 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         self._stage3_mamba_group_indices: list[int] = []
         speculative_depths: set[int] = set()
         for index, group in enumerate(kv_cache_config.kv_cache_groups):
-            depths = {
-                get_mamba_num_speculative_blocks(entry)
-                for entry in group_leaf_entries(group)
-                if is_mamba_entry(entry)
-            }
-            if depths:
+            if is_mamba_entry(group):
                 self._stage3_mamba_group_indices.append(index)
-                speculative_depths |= depths
+                speculative_depths.add(get_mamba_num_speculative_blocks(group))
         assert len(speculative_depths) <= 1, (
             "Stage-3 requires a uniform speculative depth across Mamba "
             f"KV cache groups: depths={speculative_depths}"
@@ -1059,11 +1050,15 @@ class TPURaidenConnectorScheduler:
         self._destination_lookahead = nonnegative(
             "destination_num_hash_lookahead_tokens"
         )
-        self._destination_drop_eagle_block = extra.get(
-            "destination_drop_eagle_block", False
-        )
-        if not isinstance(self._destination_drop_eagle_block, bool):
+        destination_drop_eagle_block = extra.get("destination_drop_eagle_block", False)
+        if not isinstance(destination_drop_eagle_block, bool):
             raise ValueError("destination_drop_eagle_block must be a boolean")
+        if destination_drop_eagle_block:
+            raise ValueError(
+                "destination_drop_eagle_block=True is no longer supported on "
+                "vLLM v0.35+ (EAGLE block drop was removed; use "
+                "destination_num_hash_lookahead_tokens instead)"
+            )
 
         # Populated by request_finished() / _stage3_register_ahead() on P.
         self.reqs_to_send: dict[ReqId, SendMeta] = {}
@@ -1116,11 +1111,10 @@ class TPURaidenConnectorScheduler:
             or not self._destination_hash_block_size
         ):
             return fallback
-        keep = get_mamba_prefill_checkpoint_position(
+        keep = get_reusable_prefix_length(
             request.num_prompt_tokens,
-            self._destination_hash_block_size,
-            self._destination_drop_eagle_block,
             num_hash_lookahead_tokens=self._destination_lookahead,
+            alignment_tokens=self._destination_hash_block_size,
         )
         if not keep or any(
             item.mm_position.offset + item.mm_position.length > keep
@@ -2392,7 +2386,7 @@ class TPURaidenConnectorWorker:
         group_ordinals: dict[str, int] = {}
         ordinal = 0
         for group in kv_cache_groups:
-            if not any(is_mamba_entry(entry) for entry in group_leaf_entries(group)):
+            if not is_mamba_entry(group):
                 continue
             for layer_name in group.layer_names:
                 group_ordinals[layer_name] = ordinal

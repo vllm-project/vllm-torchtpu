@@ -28,9 +28,9 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheLayerEntry,
     group_block_size,
     group_layer_page_size_bytes,
-    group_representative_entry,
     group_representative_spec,
     group_spec_for_builder,
     is_encoder_only_spec,
@@ -38,6 +38,7 @@ from vllm_torchtpu.core.kv_cache_compat import (
     is_mamba_entry,
     is_uniform_type_spec,
     iter_leaf_specs,
+    unwrap_layer_spec,
 )
 
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
@@ -145,18 +146,19 @@ def format_kv_cache_layout_summary(
     return "\n".join(lines)
 
 
-def compresses_rows(spec: KVCacheSpec) -> bool:
-    """Whether ``spec``'s page stores ``block_size // tokens_per_state`` rows.
+def compresses_rows(entry: KVCacheLayerEntry) -> bool:
+    """Whether ``entry``'s page stores ``block_size // tokens_per_state`` rows.
 
     True for a non-MLA full-attention spec with an int ``tokens_per_state``
     above 1, whatever packs several tokens into one stored row (a KV split
     over rank pairs, or a compressed cache). MLA specs are left out: their
     page geometry comes from the MLA backend.
     """
-    if is_uniform_type_spec(spec):
-        return any(compresses_rows(leaf) for leaf in iter_leaf_specs(spec))
+    if is_uniform_type_spec(entry):
+        return any(compresses_rows(leaf) for leaf in iter_leaf_specs(entry))
+    spec = unwrap_layer_spec(entry)
     return (
-        is_full_attention_entry(spec)
+        is_full_attention_entry(entry)
         and not isinstance(spec, MLAAttentionSpec)
         and isinstance(spec.tokens_per_state, int)
         and spec.tokens_per_state > 1
@@ -185,10 +187,7 @@ def _pool_attention_geometry(
 ) -> tuple[AttentionSpec, Any, int] | None:
     """(attention spec, backend, kernel block size) of the unified pool,
     or None when the config has no hybrid attention+mamba sharing."""
-    has_mamba = any(
-        is_mamba_entry(group_representative_entry(group))
-        for group in kv_cache_config.kv_cache_groups
-    )
+    has_mamba = any(is_mamba_entry(group) for group in kv_cache_config.kv_cache_groups)
     if not has_mamba:
         return None
     candidates = [
@@ -214,7 +213,9 @@ def _pool_attention_geometry(
             (
                 g
                 for g in candidates
-                if is_full_attention_entry(g.kv_cache_spec)
+                if is_full_attention_entry(
+                    kv_cache_config.kv_cache_groups[g.kv_cache_group_id]
+                )
                 and not isinstance(g.kv_cache_spec, MLAAttentionSpec)
                 and g.kv_cache_spec.tokens_per_state == 1
             ),
@@ -522,6 +523,8 @@ def _can_allocate_attention_cache_directly(
         if not isinstance(rep, AttentionSpec):
             return False
         if is_uniform_type_spec(group_spec_for_builder(group)):
+            return False
+        if any(leaf != rep for leaf in iter_leaf_specs(group)):
             return False
     return True
 

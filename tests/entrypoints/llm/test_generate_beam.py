@@ -30,7 +30,11 @@ from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
-from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+from vllm_torchtpu.core.kv_cache_compat import (
+    get_sliding_window,
+    group_layer_page_size_bytes,
+)
 
 pytestmark = pytest.mark.tpu_test
 
@@ -153,18 +157,13 @@ def _cache_misses(worker) -> int:
 
 def _kv_cache_group_windows(worker) -> list[int | None]:
     """Per KV cache group, its window, or None for full attention."""
-    specs = [
-        g.kv_cache_spec for g in worker.model_runner.kv_cache_config.kv_cache_groups
-    ]
-    return [
-        spec.sliding_window if isinstance(spec, SlidingWindowSpec) else None
-        for spec in specs
-    ]
+    groups = worker.model_runner.kv_cache_config.kv_cache_groups
+    return [get_sliding_window(group) for group in groups]
 
 
 def _kv_cache_page_bytes(worker) -> set[int]:
     groups = worker.model_runner.kv_cache_config.kv_cache_groups
-    return {g.kv_cache_spec.page_size_bytes for g in groups}
+    return {group_layer_page_size_bytes(g) for g in groups}
 
 
 def _graph_breaks(worker) -> int:

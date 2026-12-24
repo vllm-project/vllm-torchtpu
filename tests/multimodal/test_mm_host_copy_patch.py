@@ -30,7 +30,7 @@ PINNED_SOURCE_HASHES = {
         "b68dfda05bea53ee9522e65519f14519d6a0c2cff2f393fc3717bd2b2e23afee"
     ),
     "_reduce_data": (
-        "962c5b6c7dcfb6c39c8c269d8f3e0ed1bbc8592485861b929b3ea100fd8a39b6"
+        "aacb020fc65c22fb2cc535328d80518f1d30df48e0e78846d5b6d1b474efb9ec"
     ),
 }
 

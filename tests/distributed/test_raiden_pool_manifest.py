@@ -1360,3 +1360,25 @@ def test_kimi_manifest_rejects_a_pool_it_cannot_describe(shape, itemsize, dtype,
     pool = FakeTensor(shape, itemsize, dtype=dtype)
     with pytest.raises(rpm.ManifestError, match=match):
         kimi_pool_manifest(3, pool=pool)
+
+
+def test_group_spec_for_layer_raises_when_missing_from_kv_cache_specs():
+    import torch
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+    class _MismatchedGroup(KVCacheGroup):
+        @property
+        def layer_names(self) -> list[str]:
+            return ["model.layers.0.attn", "model.layers.1.attn"]
+
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
+    group = _MismatchedGroup(
+        kv_cache_specs={"model.layers.0.attn": spec},
+        manager_config=FullAttentionManager.layer_config(spec).manager_config,
+        block_size=16,
+    )
+    with pytest.raises(rpm.ManifestError, match="missing from its cache group"):
+        rpm._group_spec_for_layer([group], "model.layers.1.attn")

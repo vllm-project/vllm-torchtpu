@@ -30,11 +30,11 @@ from vllm.config import (
 )
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
 )
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -47,6 +47,22 @@ from vllm_torchtpu.distributed import utils as dist_utils
 BLOCK_SIZE = 16
 
 pytestmark = pytest.mark.usefixtures("raiden_pd_env")
+
+
+def _kv_cache_config() -> KVCacheConfig:
+    layer = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=1,
+            head_size=32,
+            dtype=torch.float16,
+        )
+    )
+    return KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroup.from_layers({"layer0": layer})],
+    )
 
 
 @pytest.fixture(scope="module")
@@ -123,23 +139,8 @@ def test_init_patch_installs_producer_completion_on_real_schedulers(
         additional_config={"raiden_pd_send_completion": send_completion},
         device_config=DeviceConfig(device="cpu"),
     )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=8,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer0"],
-                FullAttentionSpec(
-                    block_size=BLOCK_SIZE,
-                    num_kv_heads=1,
-                    head_size=32,
-                    dtype=torch.float16,
-                ),
-            )
-        ],
-    )
+    kv_cache_config = _kv_cache_config()
     vllm_config.cache_config.num_gpu_blocks = 8
-    register_all_kvcache_specs(vllm_config)
 
     with patch(
         "vllm.v1.core.sched.scheduler.KVConnectorFactory.create_connector",
@@ -200,23 +201,8 @@ def test_decode_inline_load_with_fail_policy_initializes_without_error(
         ),
         device_config=DeviceConfig(device="cpu"),
     )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=8,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer0"],
-                FullAttentionSpec(
-                    block_size=BLOCK_SIZE,
-                    num_kv_heads=1,
-                    head_size=32,
-                    dtype=torch.float16,
-                ),
-            )
-        ],
-    )
+    kv_cache_config = _kv_cache_config()
     vllm_config.cache_config.num_gpu_blocks = 8
-    register_all_kvcache_specs(vllm_config)
 
     with patch(
         "vllm.v1.core.sched.scheduler.KVConnectorFactory.create_connector",

@@ -17,8 +17,8 @@
 DeepSeek-V4 and GLM-5.2. It now decides from the per-layer specs of all
 workers recorded at the engine-core / worker hook, and refuses to answer
 before they are recorded. These tests pin the decision and the geometry
-`resolve_kernel_geometry` resolves on the worker and the flattened scheduler
-configs of each layout, over KV cache configs planned as vLLM plans them.
+`resolve_kernel_geometry` resolves on the worker and the scheduler configs of
+each layout, over KV cache configs planned as vLLM plans them.
 """
 
 from contextlib import nullcontext
@@ -30,14 +30,16 @@ import torch
 from vllm.config import CacheConfig
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
-    MambaSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
-    UniformTypeKVCacheSpecs,
 )
 
 from tests.offload.test_offloading_config_build_patch import (
@@ -52,36 +54,35 @@ from vllm_torchtpu.offload import raiden_store
 NUM_BLOCKS = 4
 
 
-def _config(groups: list[tuple[str, object]]) -> KVCacheConfig:
-    """A worker's KV cache config as vLLM v0.33 plans it
+def _config(groups: list[dict[str, KVCacheLayerConfig]]) -> KVCacheConfig:
+    """A worker's KV cache config as vLLM v0.35 plans it
     (`get_kv_cache_config_from_groups`): per group, one tensor for each
     distinct spec, each sized to the whole backing allocation and placed at
     its byte offset. vLLM needs a block-outermost layout only when two or
     more groups have different page sizes; TPU then sets BLHNC (DeepSeek-V4),
     and otherwise resolves the layer-outermost LBNHC (GLM-5.2, DeepSeek-V3.2,
     MiniMax M3)."""
-    kv_cache_groups = [
-        KVCacheGroupSpec(names.split(","), spec) for names, spec in groups
-    ]
+    kv_cache_groups = [KVCacheGroup.from_layers(layers) for layers in groups]
     page_sizes = {
-        leaf.page_size_bytes
+        spec.page_size_bytes
         for group in kv_cache_groups
-        for leaf in raiden_store.iter_leaf_kv_cache_specs(group.kv_cache_spec)
+        for spec in group.kv_cache_specs.values()
     }
     block_outermost = len(kv_cache_groups) > 1 and len(page_sizes) > 1
-    cache_config = CacheConfig(num_gpu_blocks_override=NUM_BLOCKS)
+    cache_config = CacheConfig()
     cache_config.kv_cache_layout = "BLHNC" if block_outermost else "LBNHC"
     vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=cache_config,
     )
-    return get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, 1 << 40)
+    return get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, NUM_BLOCKS)
 
 
-def _uniform(block_size: int, leaves: dict[str, object]) -> tuple[str, object]:
-    return ",".join(leaves), UniformTypeKVCacheSpecs(
-        block_size=block_size, kv_cache_specs=leaves
-    )
+def _full(leaves: dict[str, AttentionSpec]) -> dict[str, KVCacheLayerConfig]:
+    """Full-attention layers of one block size, which share one group."""
+    return {
+        name: FullAttentionManager.layer_config(spec) for name, spec in leaves.items()
+    }
 
 
 def _minimax_m3(*, int4: bool, layers: int = 3) -> KVCacheConfig:
@@ -93,7 +94,7 @@ def _minimax_m3(*, int4: bool, layers: int = 3) -> KVCacheConfig:
     dtype = torch.uint8 if int4 else torch.float8_e4m3fn
     kv_width = 2 * head_dim * kv_heads // (2 if int4 else 1)
     index_width = head_dim // 2 + 4 if int4 else head_dim
-    leaves: dict[str, object] = {}
+    leaves: dict[str, AttentionSpec] = {}
     for i in range(layers):
         prefix = f"model.layers.{i}.self_attn.attn"
         leaves[prefix] = MLAAttentionSpec(
@@ -109,18 +110,16 @@ def _minimax_m3(*, int4: bool, layers: int = 3) -> KVCacheConfig:
     for i in range(2):
         # The runner gives each K/V leaf at least its backend page: one fp8
         # KV head's K and V (two rows) padded to four.
-        leaves[f"draft_model.layers.{i}.self_attn.attn"] = FullAttentionSpec(
+        leaves[f"draft_model.layers.{i}.self_attn.attn"] = AttentionSpec(
             block_size=block,
             num_kv_heads=1,
             head_size=head_dim,
             dtype=torch.float8_e4m3fn,
-            sliding_window=4096,
-            is_draft=True,
             page_size_padded=PallasAttentionBackend.get_kv_cache_page_size_bytes(
                 block, 1, head_dim, torch.float8_e4m3fn
             ),
         )
-    return _config([_uniform(block, leaves)])
+    return _config([_full(leaves)])
 
 
 def _deepseek_v4() -> KVCacheConfig:
@@ -148,17 +147,16 @@ def _deepseek_v4() -> KVCacheConfig:
         dtype=torch.uint8,
         tokens_per_state=4,
     )
-    swa = SlidingWindowMLASpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=1024,
-        dtype=torch.uint8,
+    swa = SlidingWindowManager.layer_config(
+        MLAAttentionSpec(
+            block_size=128, num_kv_heads=1, head_size=1024, dtype=torch.uint8
+        ),
         sliding_window=128,
     )
     return _config(
         [
-            _uniform(block, {"l0.attn": csa, "l0.indexer": indexer, "l1.attn": hca}),
-            ("l0.swa,l1.swa", swa),
+            _full({"l0.attn": csa, "l0.indexer": indexer, "l1.attn": hca}),
+            {"l0.swa": swa, "l1.swa": swa},
         ]
     )
 
@@ -168,21 +166,20 @@ def _mla_only(*, draft: bool = False) -> KVCacheConfig:
     mla = MLAAttentionSpec(
         block_size=256, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
     )
-    leaves: dict[str, object] = {"l0": mla, "l1": mla, "mtp": mla}
+    leaves: dict[str, AttentionSpec] = {"l0": mla, "l1": mla, "mtp": mla}
     if draft:
         # An EAGLE drafter's K/V next to the target's MLA caches.
-        leaves["draft"] = FullAttentionSpec(
+        leaves["draft"] = AttentionSpec(
             block_size=256, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
         )
-        return _config([_uniform(256, leaves)])
-    return _config([("l0,l1,mtp", mla)])
+    return _config([_full(leaves)])
 
 
 def _dense() -> KVCacheConfig:
-    attn = FullAttentionSpec(
+    attn = AttentionSpec(
         block_size=256, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
     )
-    return _config([("l0,l1", attn)])
+    return _config([_full({"l0": attn, "l1": attn})])
 
 
 def _deepseek_v3_2() -> KVCacheConfig:
@@ -193,8 +190,7 @@ def _deepseek_v3_2() -> KVCacheConfig:
     block = 256
     return _config(
         [
-            _uniform(
-                block,
+            _full(
                 {
                     "l0.attn": MLAAttentionSpec(
                         block_size=block,
@@ -208,7 +204,7 @@ def _deepseek_v3_2() -> KVCacheConfig:
                         head_size=132,
                         dtype=torch.uint8,
                     ),
-                },
+                }
             )
         ]
     )
@@ -233,51 +229,34 @@ _MULTI_SHAPES_LAYOUTS = (
     "deepseek_v3_2",
 )
 
-# `resolve_kernel_geometry` on each multi-shape layout:
-# layout -> (worker config's geometry, flattened scheduler config's geometry).
+# `resolve_kernel_geometry` on each multi-shape layout, the same on the worker
+# config and on the scheduler config, which vLLM copies from a worker's.
 # The geometry is (kernel block, per-block shapes, KV dtypes, device block).
 # A full-attention leaf (the MiniMax M3 DSpark drafter's K/V layers, one fp8
 # KV head of 128) adds its backend page, K/V padded from two rows to four,
-# and its padded page bytes; it comes from the recorded specs, so the
-# scheduler sees it too. The scheduler's config keeps one MLA leaf per group,
-# so its MLA shapes are the first leaf's (#3688 makes them cover every leaf).
+# and its padded page bytes.
 _DRAFTER = (128, 1, 4, 128, 65536)
 _EXPECTED_GEOMETRY = {
     "minimax_m3_int4": (
-        (
-            128,
-            {(128, 1, 512), (128, 1, 68), (128, 1, 8), _DRAFTER},
-            {torch.uint8, torch.float32, torch.float8_e4m3fn},
-            128,
-        ),
-        (
-            128,
-            {(128, 1, 512), _DRAFTER},
-            {torch.uint8, torch.float8_e4m3fn},
-            128,
-        ),
+        128,
+        {(128, 1, 512), (128, 1, 68), (128, 1, 8), _DRAFTER},
+        {torch.uint8, torch.float32, torch.float8_e4m3fn},
+        128,
     ),
     "minimax_m3_fp8": (
-        (
-            128,
-            {(128, 1, 1024), (128, 1, 128), _DRAFTER},
-            {torch.float8_e4m3fn},
-            128,
-        ),
-        (128, {(128, 1, 1024), _DRAFTER}, {torch.float8_e4m3fn}, 128),
+        128,
+        {(128, 1, 1024), (128, 1, 128), _DRAFTER},
+        {torch.float8_e4m3fn},
+        128,
     ),
     "deepseek_v4": (
-        (256, {(64, 1, 584), (64, 1, 132), (2, 1, 1024)}, {torch.uint8}, 256),
-        (256, {(64, 1, 584)}, {torch.uint8}, 256),
+        256,
+        {(64, 1, 584), (64, 1, 132), (2, 1, 1024)},
+        {torch.uint8},
+        256,
     ),
-    "glm_5_2": (
-        (256, {(256, 1, 576), (256, 1, 256)}, {torch.uint8}, 256),
-        (256, {(256, 1, 576)}, {torch.uint8}, 256),
-    ),
-    "deepseek_v3_2": (
-        (256, {(256, 1, 576), (256, 1, 132)}, {torch.uint8}, 256),
-        (256, {(256, 1, 576)}, {torch.uint8}, 256),
-    ),
+    "glm_5_2": (256, {(256, 1, 576), (256, 1, 256)}, {torch.uint8}, 256),
+    "deepseek_v3_2": (256, {(256, 1, 576), (256, 1, 132)}, {torch.uint8}, 256),
 }
 
 
@@ -292,9 +271,9 @@ def test_vllm_planned_tensors_span_the_whole_allocation():
     # sets to the whole allocation: every leaf's page for one block, the
     # drafter's padded backend page included.
     worker = _LAYOUTS["minimax_m3_int4"]
-    leaves = worker.kv_cache_groups[0].kv_cache_spec.kv_cache_specs.values()
+    leaves = worker.kv_cache_groups[0].kv_cache_specs.values()
     drafter_pages = [
-        leaf.page_size_bytes for leaf in leaves if type(leaf) is FullAttentionSpec
+        leaf.page_size_bytes for leaf in leaves if type(leaf) is AttentionSpec
     ]
     assert drafter_pages == [_DRAFTER[-1]] * 2
     assert {t.size for t in worker.kv_cache_tensors} == {
@@ -315,8 +294,7 @@ def test_decision_needs_the_recorded_specs():
 @pytest.mark.parametrize("layout", list(_LAYOUTS))
 def test_decision_from_the_recorded_specs(layout):
     # Recorded at the engine-core / worker hook from the per-worker configs,
-    # so the scheduler, whose config keeps one spec per group, and the
-    # workers decide alike.
+    # so the scheduler and the workers decide alike.
     # deepseek_v3_eagle (one MLA geometry and a drafter K/V leaf) is not
     # multi-shape: the decision counts MLA-family geometries only.
     raiden_store.record_all_ranks_leaf_kv_cache_specs([_LAYOUTS[layout]] * 8)
@@ -325,103 +303,8 @@ def test_decision_from_the_recorded_specs(layout):
     )
 
 
-def test_resolve_kernel_geometry_rejects_heterogeneous_single_group():
-    """Single-group mixed MLA + drafter K/V (deepseek_v3_eagle) must still be
-    rejected on the single-shape path rather than silently adopting one leaf."""
-    cfg = _LAYOUTS["deepseek_v3_eagle"]
-    raiden_store.record_all_ranks_leaf_kv_cache_specs([cfg])
-    with pytest.raises(AssertionError, match="uniform full-attention"):
-        raiden_store.resolve_kernel_geometry(SimpleNamespace(), cfg)
-
-
-def test_resolve_attention_geometry_accepts_uniform_single_group():
-    """Single-group UniformTypeKVCacheSpecs with identical full-attention
-    leaves must resolve to their shared geometry."""
-    spec = FullAttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
-    )
-    cfg = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["attn.0", "attn.1"],
-                kv_cache_spec=UniformTypeKVCacheSpecs(
-                    block_size=16,
-                    kv_cache_specs={"attn.0": spec, "attn.1": spec},
-                ),
-            )
-        ],
-    )
-    vllm_config = MagicMock()
-    vllm_config.model_config.get_head_size.return_value = 64
-    vllm_config.model_config.use_mla = False
-    with patch.object(
-        raiden_store,
-        "_attention_backend_page",
-        return_value=(16, (16, 2, 64)),
-    ):
-        spec0, kbs, shape = raiden_store.resolve_attention_geometry(vllm_config, cfg)
-    assert spec0 == spec
-    assert (kbs, shape) == (16, (16, 2, 64))
-
-
-def test_resolve_attention_geometry_rejects_heterogeneous_hybrid_attention_group():
-    """Multi-group hybrid resolution must check every attention leaf in every
-    group, not only each group's representative spec."""
-    spec_a = FullAttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
-    )
-    spec_b = FullAttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
-    )
-    page_bytes = max(spec_a.page_size_bytes, spec_b.page_size_bytes)
-    spec_a = FullAttentionSpec(
-        block_size=16,
-        num_kv_heads=2,
-        head_size=64,
-        dtype=torch.bfloat16,
-        page_size_padded=page_bytes,
-    )
-    spec_b = FullAttentionSpec(
-        block_size=16,
-        num_kv_heads=2,
-        head_size=128,
-        dtype=torch.bfloat16,
-        page_size_padded=page_bytes,
-    )
-    mamba = MambaSpec(
-        block_size=16,
-        shapes=((2, 8),),
-        dtypes=(torch.bfloat16,),
-        page_size_padded=page_bytes,
-    )
-    cfg = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["attn.0", "attn.1"],
-                kv_cache_spec=UniformTypeKVCacheSpecs(
-                    block_size=16,
-                    kv_cache_specs={"attn.0": spec_a, "attn.1": spec_b},
-                ),
-            ),
-            KVCacheGroupSpec(layer_names=["mamba.0"], kv_cache_spec=mamba),
-        ],
-    )
-    with (
-        patch(
-            "vllm_torchtpu.platforms.tpu_block_size_utils.unified_kv_layout_enabled",
-            return_value=True,
-        ),
-        pytest.raises(AssertionError, match="disagree on geometry"),
-    ):
-        raiden_store.resolve_attention_geometry(SimpleNamespace(), cfg)
-
-
 @pytest.mark.parametrize("layout", _MULTI_SHAPES_LAYOUTS)
-def test_geometry_on_worker_and_flattened_scheduler_config(layout):
+def test_geometry_on_worker_and_scheduler_config(layout):
     worker = _LAYOUTS[layout]
     scheduler = generate_scheduler_kv_cache_config([worker])
     raiden_store.record_all_ranks_leaf_kv_cache_specs([worker] * 8)
@@ -443,7 +326,7 @@ def test_geometry_on_worker_and_flattened_scheduler_config(layout):
         scheduler_geometry = raiden_store.resolve_kernel_geometry(
             MagicMock(), scheduler
         )
-    assert (worker_geometry, scheduler_geometry) == _EXPECTED_GEOMETRY[layout]
+    assert worker_geometry == scheduler_geometry == _EXPECTED_GEOMETRY[layout]
 
 
 @pytest.mark.parametrize("int4", [True, False])
@@ -464,43 +347,49 @@ def test_draft_kv_layer_names_without_sliding_window_drafter(layout):
 def test_draft_kv_layer_names_keeps_target_sliding_window_layers():
     # A target sliding-window K/V layer next to MLA caches, promoted to full
     # attention under --disable-hybrid-kv-cache-manager, is not the
-    # drafter's (no KVCacheSpec.is_draft): it stays in the host store.
-    window = FullAttentionSpec(
+    # drafter's (no KVCacheLayerConfig.is_draft): it stays in the host store.
+    window = AttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.bfloat16,
-        sliding_window=4096,
     )
     mla = MLAAttentionSpec(
         block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
     )
-    config = _config([_uniform(128, {"l0.attn": mla, "l1.attn": window})])
+    config = _config([_full({"l0.attn": mla, "l1.attn": window})])
+    raiden_store.attach_draft_kv_layer_names(
+        config,
+        {
+            "l0.attn": FullAttentionManager.layer_config(mla),
+            "l1.attn": SlidingWindowManager.layer_config(window, sliding_window=4096),
+        },
+    )
     assert raiden_store.draft_kv_layer_names(config) == set()
 
 
 def test_sliding_window_spec_drafter_leaves_are_not_skipped_on_either_side():
     # With the hybrid manager on, a drafter's window layer stays a
-    # SlidingWindowSpec. The workers register only FullAttentionSpec K/V
+    # SlidingWindowManager group. The workers register only full-attention K/V
     # leaves, so the spec must not subtract its pages either: both sides see
     # no drafter layer, and skip_draft_kv raises "found no sliding-window
     # drafter K/V layers" instead of sizing the host pool past
     # cpu_bytes_to_use.
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+    from dataclasses import replace
 
     def window(is_draft):
-        return SlidingWindowSpec(
+        spec = AttentionSpec(
             block_size=128,
             num_kv_heads=1,
             head_size=128,
             dtype=torch.bfloat16,
-            sliding_window=4096,
-            is_draft=is_draft,
         )
+        cfg = SlidingWindowManager.layer_config(spec, sliding_window=4096)
+        return replace(cfg, is_draft=is_draft)
 
-    config = _config(
-        [_uniform(128, {"l0.attn": window(False), "draft.l0.attn": window(True)})]
-    )
+    layers = {"l0.attn": window(False), "draft.l0.attn": window(True)}
+    config = _config([layers])
+    raiden_store.attach_draft_kv_layer_names(config, layers)
     assert raiden_store.draft_kv_layer_names(config) == set()
     with patch.object(raiden_store, "_all_ranks_leaf_kv_cache_specs", None):
         raiden_store.record_all_ranks_leaf_kv_cache_specs([config])
@@ -517,7 +406,7 @@ def test_draft_kv_bytes_from_the_recorded_leaf_specs():
         raiden_store.record_all_ranks_leaf_kv_cache_specs([worker] * 8)
         draft = raiden_store.all_ranks_draft_kv_bytes_per_block()
     (group,) = worker.kv_cache_groups
-    leaves = group.kv_cache_spec.kv_cache_specs
+    leaves = group.kv_cache_specs
     per_worker = sum(
         leaves[name].page_size_bytes
         for name in raiden_store.draft_kv_layer_names(worker)
@@ -546,3 +435,160 @@ def test_skip_draft_kv_salts_the_namespace():
     skipped = raiden_store.derive_offload_namespace(cfg, **kwargs, skip_draft_kv=True)
     assert base != skipped
     assert base == raiden_store.derive_offload_namespace(cfg, **kwargs)
+
+
+def test_resolve_kernel_geometry_rejects_heterogeneous_single_group():
+    """Single-group mixed MLA + drafter K/V (deepseek_v3_eagle) must still be
+    rejected on the single-shape path rather than silently adopting one leaf."""
+    cfg = _LAYOUTS["deepseek_v3_eagle"]
+    raiden_store.record_all_ranks_leaf_kv_cache_specs([cfg])
+    with pytest.raises(AssertionError, match="uniform full-attention"):
+        raiden_store.resolve_kernel_geometry(SimpleNamespace(), cfg)
+
+
+def test_resolve_attention_geometry_accepts_uniform_single_group():
+    """Single-group KVCacheGroup with identical full-attention leaves must
+    resolve to their shared geometry."""
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    layer = FullAttentionManager.layer_config(spec)
+    cfg = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"attn.0": layer, "attn.1": layer}),
+        ],
+    )
+    vllm_config = MagicMock()
+    vllm_config.model_config.get_head_size.return_value = 64
+    vllm_config.model_config.use_mla = False
+    with patch.object(
+        raiden_store,
+        "_attention_backend_page",
+        return_value=(16, (16, 2, 64)),
+    ):
+        spec0, kbs, shape = raiden_store.resolve_attention_geometry(vllm_config, cfg)
+    assert spec0 == spec
+    assert (kbs, shape) == (16, (16, 2, 64))
+
+
+def test_resolve_attention_geometry_rejects_heterogeneous_hybrid_attention_group():
+    """Multi-group hybrid resolution must check every attention leaf in every
+    group, not only each group's representative spec."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheConfig,
+        KVCacheGroup,
+        MambaSpec,
+    )
+
+    spec_a = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    spec_b = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
+    page_bytes = max(spec_a.page_size_bytes, spec_b.page_size_bytes)
+    lc_a = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=64,
+            dtype=torch.bfloat16,
+            page_size_padded=page_bytes,
+        )
+    )
+    lc_b = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            page_size_padded=page_bytes,
+        )
+    )
+    lc_mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=16,
+            shapes=((2, 8),),
+            dtypes=(torch.bfloat16,),
+            page_size_padded=page_bytes,
+        )
+    )
+    cfg = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"attn.0": lc_a, "attn.1": lc_b}),
+            KVCacheGroup.from_layers({"mamba.0": lc_mamba}),
+        ],
+    )
+    with (
+        patch(
+            "vllm_torchtpu.platforms.tpu_block_size_utils.unified_kv_layout_enabled",
+            return_value=True,
+        ),
+        pytest.raises(AssertionError, match="disagree on geometry"),
+    ):
+        raiden_store.resolve_attention_geometry(SimpleNamespace(), cfg)
+
+
+def test_resolve_attention_geometry_rejects_single_group_sliding_window():
+    """On vLLM v0.35, sliding-window policy lives on `KVCacheGroup.manager_config`;
+    single-group offload geometry must still reject an all-sliding-window model."""
+    swa_layer = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+        ),
+        sliding_window=64,
+    )
+    cfg = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroup.from_layers({"attn.0": swa_layer})],
+    )
+    with pytest.raises(AssertionError, match="single-group models must be"):
+        raiden_store.resolve_attention_geometry(SimpleNamespace(), cfg)
+
+
+def test_record_all_ranks_leaf_specs_ignores_empty_projected_pp_groups():
+    """Under PP > 1, stages without layers in a group receive empty
+    `kv_cache_specs` with populated `unprojected_specs`; aggregating across all
+    workers must count only each worker's local layers."""
+    mla_spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    draft_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    mla_layer = FullAttentionManager.layer_config(mla_spec)
+    draft_layer = FullAttentionManager.layer_config(draft_spec)
+    stage0 = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"mla.0": mla_layer}),
+            KVCacheGroup(
+                kv_cache_specs={},
+                manager_config=draft_layer.manager_config,
+                block_size=draft_spec.block_size,
+                unprojected_specs=(draft_spec,),
+            ),
+        ],
+    )
+    stage1 = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"mla.1": mla_layer}),
+            KVCacheGroup.from_layers({"draft.0": draft_layer}),
+        ],
+    )
+    leaves = raiden_store.record_all_ranks_leaf_kv_cache_specs([stage0, stage1])
+    assert len(leaves) == 3
+    assert sum(1 for leaf in leaves if leaf.spec == draft_spec) == 1

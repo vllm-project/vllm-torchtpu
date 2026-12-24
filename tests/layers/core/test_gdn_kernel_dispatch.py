@@ -319,7 +319,9 @@ def _attn():
     attn.conv1d = SimpleNamespace(bias=None)
     attn.model_config = SimpleNamespace(dtype=None)
     attn.cache_config = SimpleNamespace(
-        mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="float32"
+        mamba_cache_dtype="bfloat16",
+        mamba_ssm_cache_dtype="float32",
+        use_replayssm=False,
     )
     return attn
 
@@ -332,7 +334,9 @@ def _vllm_config():
             cp_kv_cache_interleave_size=16,
             data_parallel_size=1,
         ),
-        cache_config=SimpleNamespace(block_size=16, mamba_cache_mode=None),
+        cache_config=SimpleNamespace(
+            block_size=16, enable_prefix_caching=False, use_replayssm=False
+        ),
     )
 
 

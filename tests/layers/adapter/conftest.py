@@ -47,13 +47,6 @@ def make_gdn_attention(monkeypatch):
     monkeypatch.setattr(current_platform, "current_device", lambda: torch.device("cpu"))
     monkeypatch.setattr(gdn_attention_op.pallas, "jax_op", MagicMock())
 
-    # TPU's FP8 method changes this module-level kernel factory in __init__.
-    # Restore it at teardown so the test does not leak that production side
-    # effect into other test modules.
-    from vllm.model_executor.layers.quantization import fp8
-
-    monkeypatch.setattr(fp8, "init_fp8_linear_kernel", fp8.init_fp8_linear_kernel)
-
     def make(
         tp_size,
         tp_rank,

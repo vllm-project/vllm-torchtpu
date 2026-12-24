@@ -652,11 +652,6 @@
     },
     {
       "path": "src/vllm_torchtpu/layers/adapter/custom_ops/gdn_attention_op.py",
-      "name": "bad-override",
-      "concise_description": "Class member `VllmGatedDeltaNetAttention.get_state_shape` overrides parent class `QwenGatedDeltaNetAttention` in an inconsistent manner"
-    },
-    {
-      "path": "src/vllm_torchtpu/layers/adapter/custom_ops/gdn_attention_op.py",
       "name": "not-callable",
       "concise_description": "Expected a callable, got `Tensor`"
     },
@@ -714,11 +709,6 @@
       "path": "src/vllm_torchtpu/layers/adapter/quantization/fp8.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Self@VllmFp8MoEMethodTPU` is not assignable to parameter `self` with type `VllmUnquantizedFusedMoEMethod` in function `vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method.UnquantizedFusedMoEMethod.create_weights`"
-    },
-    {
-      "path": "src/vllm_torchtpu/layers/adapter/quantization/fp8.py",
-      "name": "bad-assignment",
-      "concise_description": "`(*args: QuantKey | dtype | str | tuple[int, int] | type[FP8ScaledMMLinearKernel] | None, **kwargs: QuantKey | dtype | str | tuple[int, int] | type[FP8ScaledMMLinearKernel] | None) -> None` is not assignable to attribute `init_fp8_linear_kernel` with type `(activation_quant_key: QuantKey, weight_quant_key: QuantKey, input_dtype: dtype, out_dtype: dtype, weight_shape: tuple[int, int], force_kernel: type[FP8ScaledMMLinearKernel] | None = None, module_name: str | None = None) -> FP8ScaledMMLinearKernel | Fp8BlockScaledMMLinearKernel`"
     },
     {
       "path": "src/vllm_torchtpu/layers/adapter/quantization/nvfp4.py",
@@ -779,11 +769,6 @@
       "path": "src/vllm_torchtpu/models/vllm/deepseek_v4/attention.py",
       "name": "bad-assignment",
       "concise_description": "`(*args: Unknown, **kwargs: Unknown) -> None` is not assignable to attribute `Event` with type `type[Event]`"
-    },
-    {
-      "path": "src/vllm_torchtpu/models/vllm/deepseek_v4/attention.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `(vllm_config: VllmConfig) -> KVCacheSpec | None` is not assignable to parameter `value` with type `Module | Tensor` in function `torch.nn.modules.module.Module.__setattr__`"
     },
     {
       "path": "src/vllm_torchtpu/models/vllm/deepseek_v4/attention.py",

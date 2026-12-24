@@ -39,12 +39,15 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.engine import FinishReason
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     MambaSpec,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -170,7 +173,6 @@ def _build_decode_scheduler(
             gpu_memory_utilization=0.9,
             cache_dtype="auto",
             enable_prefix_caching=align,
-            mamba_cache_mode="align" if align else "none",
         ),
         parallel_config=ParallelConfig(),
         kv_transfer_config=KVTransferConfig(
@@ -181,50 +183,46 @@ def _build_decode_scheduler(
         device_config=DeviceConfig(device="cpu"),
     )
     if mtp:
-        # Exercise EAGLE block dropping without loading a draft model.
+        # Exercise speculative lookahead without loading a draft model.
         vllm_config.speculative_config = mock.Mock(
             method="mtp",
             num_speculative_tokens=1,
             num_speculative_tokens_per_batch_size=None,
             uses_target_hidden_states=True,
-            disable_eagle_block_drop=False,
             max_num_new_slots_for_drafting=0,
             speculator_config=mock.Mock(
-                num_lookahead_tokens=1, num_prefill_lookahead_tokens=1
+                num_lookahead_tokens=1,
+                num_prefill_lookahead_tokens=1,
+                num_scheduled_spec_tokens=1,
+                num_hash_lookahead_tokens=0,
             ),
         )
-        vllm_config.speculative_config.use_eagle_block_drop.return_value = True
-    groups = [
-        KVCacheGroupSpec(
-            ["layer0"],
-            FullAttentionSpec(
-                block_size=BLOCK_SIZE,
-                num_kv_heads=1,
-                head_size=32,
-                dtype=torch.float16,
-            ),
+    attention = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=1,
+            head_size=32,
+            dtype=torch.float16,
         )
-    ]
+    )
+    groups = [KVCacheGroup.from_layers({"layer0": attention})]
     if hybrid:
-        groups.append(
-            KVCacheGroupSpec(
-                ["layer1"],
-                MambaSpec(
-                    block_size=BLOCK_SIZE,
-                    shapes=((2, 16),),
-                    dtypes=(torch.float16,),
-                    mamba_cache_mode="align" if align else "all",
-                    num_speculative_blocks=int(mtp),
-                ),
-            )
+        mamba = MambaManager.layer_config(
+            MambaSpec(
+                block_size=BLOCK_SIZE,
+                shapes=((2, 16),),
+                dtypes=(torch.float16,),
+            ),
+            enable_prefix_caching=align,
+            num_speculative_blocks=int(mtp),
         )
+        groups.append(KVCacheGroup.from_layers({"layer1": mamba}))
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=groups,
     )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
-    register_all_kvcache_specs(vllm_config)
     monkey_init = getattr(Scheduler.__init__, "__wrapped__", Scheduler.__init__)
     # Unwrap only the base init: AsyncScheduler.__init__ must still run, since
     # its decode cadence state is read on every scheduled decode.
@@ -269,7 +267,10 @@ def _no_forward_runner_output(kv_output: KVConnectorOutput) -> ModelRunnerOutput
     )
 
 
-@pytest.mark.parametrize(("mtp", "prefix"), [(False, 32), (True, 16)])
+# vLLM v0.35.0 removed full-block EAGLE dropping (get_reusable_prefix_length
+# reserves only num_hash_lookahead_tokens), so both mtp=False and mtp=True align
+# a 40-token prompt with BLOCK_SIZE=16 to prefix=32.
+@pytest.mark.parametrize(("mtp", "prefix"), [(False, 32), (True, 32)])
 def test_aligned_load_survives_tail_replay(
     shared_model_config, scheduler_cls, mtp, prefix
 ):

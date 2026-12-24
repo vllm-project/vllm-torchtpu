@@ -2250,23 +2250,24 @@ def _decoder_attention(window: int | None) -> Any:
     layer.num_kv_heads, layer.head_size = 2, 128
     layer.sliding_window = window
     layer.impl = _pallas_impl(None)
-    layer.get_kv_cache_spec = lambda vllm_config: _kv_cache_spec(window)
+    layer.get_kv_cache_config = lambda vllm_config: _kv_cache_layer_config(window)
     return layer
 
 
-def _kv_cache_spec(window: int | None) -> Any:
-    """The KV cache spec vLLM's `Attention.get_kv_cache_spec` returns for a layer."""
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+def _kv_cache_layer_config(window: int | None) -> Any:
+    """The config vLLM's `Attention.get_kv_cache_config` returns for a layer."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
-    fields: dict[str, Any] = {
-        "block_size": 16,
-        "num_kv_heads": 2,
-        "head_size": 128,
-        "dtype": torch.bfloat16,
-    }
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
     if window is None:
-        return FullAttentionSpec(**fields)
-    return SlidingWindowSpec(**fields, sliding_window=window)
+        return FullAttentionManager.layer_config(spec)
+    return SlidingWindowManager.layer_config(spec, sliding_window=window)
 
 
 def _grouping_vllm_config() -> Any:
@@ -2372,7 +2373,7 @@ def test_a_model_without_sliding_window_layers_skips_the_spec_path(
     artifacts stay byte-identical to the ones exported before groups existed."""
     adapter = _adapter_with_layers([None, None, None], monkeypatch)
     for _, layer in adapter._named_attention_layers():
-        layer.get_kv_cache_spec = lambda vllm_config: pytest.fail("spec path ran")
+        layer.get_kv_cache_config = lambda vllm_config: pytest.fail("spec path ran")
     assert adapter.kv_cache_groups() == []
 
 
@@ -2394,7 +2395,7 @@ def test_kv_cache_groups_come_from_each_layers_own_spec(
     whose spec is full attention joins the full group whatever its attributes."""
     adapter = _adapter_with_layers([2048, None, 2048, None], monkeypatch)
     _, layer = adapter._named_attention_layers()[2]
-    layer.get_kv_cache_spec = lambda vllm_config: _kv_cache_spec(None)
+    layer.get_kv_cache_config = lambda vllm_config: _kv_cache_layer_config(None)
     groups = adapter.kv_cache_groups()
     window_layers = {n for g in groups if g.window is not None for n in g.layer_names}
     full_layers = {n for g in groups if g.window is None for n in g.layer_names}
@@ -2467,7 +2468,6 @@ def test_forward_binds_shared_kv_tensors_and_group_page_tables() -> None:
     [
         "vllm.model_executor.layers.mamba.mamba_mixer2.MambaMixer2",
         "vllm.model_executor.layers.mamba.short_conv.ShortConv",
-        "vllm.model_executor.layers.mamba.mamba_mixer.MambaMixer",
     ],
 )
 def test_layer_state_specs_reject_unsupported_recurrent_layers(cls_path: str) -> None:

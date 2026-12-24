@@ -217,7 +217,7 @@ def prefill_checkpoint_enabled(vllm_config: VllmConfig) -> bool:
     cache = vllm_config.cache_config
     parallel = vllm_config.parallel_config
     if (
-        cache.mamba_cache_mode != "align"
+        not cache.enable_prefix_caching
         or parallel.decode_context_parallel_size != 1
         or not unified_kv_layout_enabled_for_architecture(
             vllm_config.model_config.architecture
@@ -256,7 +256,6 @@ class PrefillCheckpointUnits:
     cache_hit_alignment_tokens: int
     mamba_block_size: int
     alignment: int
-    drop_eagle_block: bool
     num_hash_lookahead_tokens: int = 0
 
     def fill_offsets(
@@ -282,7 +281,6 @@ class PrefillCheckpointUnits:
                 hash_block_size=self.hash_block_size,
                 mamba_block_size=self.mamba_block_size,
                 checkpoint_alignment=self.alignment,
-                drop_eagle_block=self.drop_eagle_block,
                 cache_hit_alignment_tokens=self.cache_hit_alignment_tokens,
                 num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             )

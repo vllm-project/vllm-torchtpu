@@ -337,11 +337,11 @@ def test_patch_scheduler_plans_real_scheduler_with_xgrammar(
     from vllm.sampling_params import SamplingParams, StructuredOutputsParams
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheGroup,
     )
     from vllm.v1.request import Request, RequestStatus
     from vllm.v1.structured_output import StructuredOutputManager
@@ -403,21 +403,18 @@ def test_patch_scheduler_plans_real_scheduler_with_xgrammar(
     )
     num_blocks = 16
     vllm_config.cache_config.num_gpu_blocks = num_blocks
-    register_all_kvcache_specs(vllm_config)
+    layer_config = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=16,
+            dtype=torch.bfloat16,
+        )
+    )
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer0"],
-                FullAttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=16,
-                    dtype=torch.bfloat16,
-                ),
-            )
-        ],
+        kv_cache_groups=[KVCacheGroup.from_layers({"layer0": layer_config})],
     )
     manager = StructuredOutputManager(vllm_config)
     manager.tokenizer = _Tokenizer()

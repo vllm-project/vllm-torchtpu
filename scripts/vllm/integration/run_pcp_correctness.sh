@@ -39,7 +39,6 @@ vllm serve "$MODEL" \
   --compilation-config '{"compile_sizes":[4096]}' \
   --block-size 4096 \
   --attention-backend CUSTOM \
-  --mamba-cache-mode align \
   --prefill-context-parallel-size 8 \
   --cp-kv-cache-interleave-size 256 &
 SERVER_PID=$!

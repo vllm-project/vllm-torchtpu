@@ -100,7 +100,6 @@ spec:
               --quantization fp8 \
               --attention-backend CUSTOM \
               --block-size 8192 \
-              --mamba-cache-mode align \
               --language-model-only \
               --profiler-config='{"profiler": "torch", "torch_profiler_dir": "/usr/vllm/vllm_profile", "ignore_frontend": true}' \
               '--limit-mm-per-prompt={"image":0,"video":0}' \

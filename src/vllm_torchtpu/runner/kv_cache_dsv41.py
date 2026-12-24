@@ -26,13 +26,19 @@ import torch
 from torch import Tensor
 from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
+    AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
 )
 
+from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheLayerEntry,
+    is_circular_buffer_entry,
+    is_sliding_window_entry,
+    replace_layer_spec,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.kernels.experimental.deepseek_v41.cache import (
     ROPE_COMPANION_DIVISOR,
     ROW_BYTES,
@@ -183,8 +189,8 @@ def _min_non_rope_rows_per_block(
     return [*mla_rows, *idx_rows]
 
 
-def _pad_group_specs_to_slot_cap(
-    updated: dict[str, KVCacheSpec],
+def _pad_group_specs_to_slot_cap[T: KVCacheLayerEntry](
+    updated: dict[str, T],
     specs: list[tuple[str, Any]],
     slots: int,
     target_block_bytes: int,
@@ -194,8 +200,11 @@ def _pad_group_specs_to_slot_cap(
     unpadded_bytes = specs[0][1].real_page_size_bytes
     if slots <= 0:
         for name, spec in specs:
-            updated[name] = dataclasses.replace(
-                spec, page_size_padded=max(target_block_bytes, unpadded_bytes)
+            updated[name] = replace_layer_spec(
+                updated[name],
+                dataclasses.replace(
+                    spec, page_size_padded=max(target_block_bytes, unpadded_bytes)
+                ),
             )
         return
     if len(specs) > slots and target_block_bytes // unpadded_bytes > slots:
@@ -205,7 +214,9 @@ def _pad_group_specs_to_slot_cap(
             ((min_padded_bytes + ROW_BYTES - 1) // ROW_BYTES) * ROW_BYTES,
         )
         for name, spec in specs:
-            updated[name] = dataclasses.replace(spec, page_size_padded=padded_bytes)
+            updated[name] = replace_layer_spec(
+                updated[name], dataclasses.replace(spec, page_size_padded=padded_bytes)
+            )
 
 
 class DsV41KVCacheAllocator:
@@ -217,25 +228,26 @@ class DsV41KVCacheAllocator:
         self._zero_src_by_bucket: dict[int, Tensor] = {}
 
     @staticmethod
-    def prepare_kv_cache_specs(
-        kv_cache_specs: dict[str, KVCacheSpec],
+    def prepare_kv_cache_specs[T: KVCacheLayerEntry](
+        kv_cache_specs: dict[str, T],
         default_block_size: int,
-    ) -> dict[str, KVCacheSpec]:
+    ) -> dict[str, T]:
         mla_specs: list[tuple[str, MLAAttentionSpec]] = []
         idx_specs: list[tuple[str, MLAAttentionSpec]] = []
-        swa_specs: list[tuple[str, SlidingWindowMLASpec]] = []
-        state_specs: list[tuple[str, CircularBufferSpec]] = []
+        swa_specs: list[tuple[str, AttentionSpec]] = []
+        state_specs: list[tuple[str, AttentionSpec]] = []
 
-        for name, spec in kv_cache_specs.items():
-            if isinstance(spec, SlidingWindowMLASpec):
+        for name, entry in kv_cache_specs.items():
+            spec = unwrap_layer_spec(entry)
+            if is_circular_buffer_entry(entry) and isinstance(spec, AttentionSpec):
+                state_specs.append((name, spec))
+            elif is_sliding_window_entry(entry) and isinstance(spec, AttentionSpec):
                 swa_specs.append((name, spec))
             elif isinstance(spec, MLAAttentionSpec):
                 if name.endswith(_INDEXER_SUFFIX):
                     idx_specs.append((name, spec))
                 else:
                     mla_specs.append((name, spec))
-            elif isinstance(spec, CircularBufferSpec):
-                state_specs.append((name, spec))
 
         if not mla_specs and not idx_specs:
             return kv_cache_specs
@@ -305,8 +317,9 @@ class DsV41KVCacheAllocator:
 
         updated = dict(kv_cache_specs)
         for name, spec in (*mla_specs, *idx_specs):
-            updated[name] = dataclasses.replace(
-                spec, block_size=mla_bs, page_size_padded=None
+            updated[name] = replace_layer_spec(
+                updated[name],
+                dataclasses.replace(spec, block_size=mla_bs, page_size_padded=None),
             )
 
         # `anchor_bytes` sums MLA NoPE + separate RoPE banks and Indexer pages,
@@ -315,7 +328,8 @@ class DsV41KVCacheAllocator:
         # `_min_non_rope_rows_per_block` so vLLM's `get_kv_cache_groups` caps
         # each SWA/State group to fit.
         anchor_bytes = sum(
-            updated[name].page_size_bytes for name, _ in (*mla_specs, *idx_specs)
+            unwrap_layer_spec(updated[name]).page_size_bytes
+            for name, _ in (*mla_specs, *idx_specs)
         )
         # If non-RoPE pools still cannot fit SWA/State, budget dedicated overflow
         # rows into `target_block_bytes` so vLLM accounts for their HBM.
@@ -351,30 +365,32 @@ class DsV41KVCacheAllocator:
     ) -> tuple[
         list[tuple[str, MLAAttentionSpec]],
         list[tuple[str, MLAAttentionSpec]],
-        list[list[tuple[str, SlidingWindowMLASpec]]],
-        list[list[tuple[str, CircularBufferSpec]]],
+        list[list[tuple[str, AttentionSpec]]],
+        list[list[tuple[str, AttentionSpec]]],
     ]:
         mla_layers: list[tuple[str, MLAAttentionSpec]] = []
         idx_layers: list[tuple[str, MLAAttentionSpec]] = []
-        swa_groups: list[list[tuple[str, SlidingWindowMLASpec]]] = []
-        state_groups: list[list[tuple[str, CircularBufferSpec]]] = []
+        swa_groups: list[list[tuple[str, AttentionSpec]]] = []
+        state_groups: list[list[tuple[str, AttentionSpec]]] = []
 
         for group in kv_cache_config.kv_cache_groups:
-            swa_in_group: list[tuple[str, SlidingWindowMLASpec]] = []
-            state_in_group: list[tuple[str, CircularBufferSpec]] = []
+            swa_in_group: list[tuple[str, AttentionSpec]] = []
+            state_in_group: list[tuple[str, AttentionSpec]] = []
+            is_state_group = is_circular_buffer_entry(group)
+            is_swa_group = is_sliding_window_entry(group)
             for name in group.layer_names:
                 if name in self.runner.shared_kv_cache_layers:
                     continue
                 spec = per_layer_spec(name)
-                if isinstance(spec, SlidingWindowMLASpec):
+                if is_state_group and isinstance(spec, AttentionSpec):
+                    state_in_group.append((name, spec))
+                elif is_swa_group and isinstance(spec, AttentionSpec):
                     swa_in_group.append((name, spec))
                 elif isinstance(spec, MLAAttentionSpec):
                     if name.endswith(_INDEXER_SUFFIX):
                         idx_layers.append((name, spec))
                     else:
                         mla_layers.append((name, spec))
-                elif isinstance(spec, CircularBufferSpec):
-                    state_in_group.append((name, spec))
                 else:
                     raise ValueError(
                         f"Unsupported DeepSeek-V4.1 KV cache layer {name!r}: {spec!r}"

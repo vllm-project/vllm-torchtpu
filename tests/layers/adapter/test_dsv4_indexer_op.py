@@ -24,6 +24,7 @@ from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 from jax.sharding import PartitionSpec as P
 from vllm.config import DeviceConfig, VllmConfig
 from vllm.forward_context import set_forward_context
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_torchtpu import envs
@@ -55,8 +56,10 @@ def test_indexer_cache_spec_is_raw_uint8(block_size, expected_ratio):
     cache.cache_config = SimpleNamespace(block_size=block_size)
     cache.compress_ratio = 4
 
-    spec = cache.get_kv_cache_spec(SimpleNamespace())
+    config = cache.get_kv_cache_config(SimpleNamespace())
+    spec = config.spec
 
+    assert config.manager_cls is FullAttentionManager
     assert isinstance(spec, MLAAttentionSpec)
     assert spec.dtype == torch.uint8
     assert spec.block_size == block_size

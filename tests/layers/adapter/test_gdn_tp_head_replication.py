@@ -168,7 +168,7 @@ def test_unified_pool_declares_complete_qk_conv_state(make_gdn_attention, tp_siz
     k_heads, v_heads = _owned_heads(tp_size, 0)
     conv_dim = (2 * len(k_heads) + len(v_heads)) * HEAD_DIM
     taps = CONV_KERNEL_SIZE - 1
-    spec = attention.get_kv_cache_spec(vllm_config)
+    spec = attention.get_kv_cache_config(vllm_config).spec
 
     assert spec.shapes == ((taps, 1, conv_dim), (len(v_heads), HEAD_DIM, HEAD_DIM))
     assert spec.dtypes == (torch.float32, torch.float32)

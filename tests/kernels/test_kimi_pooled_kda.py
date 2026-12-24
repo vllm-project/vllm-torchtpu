@@ -31,13 +31,13 @@ from types import SimpleNamespace
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from kernels.gdn.v3.gdn_pool_state_utils import (
+from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+
+from tests.kernels.gdn.v3.gdn_pool_state_utils import (
     WORDS_PER_GRANULE,
     read_states,
     write_states,
 )
-from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
-
 from vllm_torchtpu.gdn_pool_layout import derive_pooled_gdn_state_layout
 from vllm_torchtpu.kernels import pool_adapters
 from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op

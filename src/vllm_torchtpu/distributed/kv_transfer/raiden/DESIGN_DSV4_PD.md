@@ -189,12 +189,9 @@ So the connector drops the dead prefix using the allocator's own formula
 (`_stage3_skipped_window_pages` in `tpu_connector.py`, with the trim in
 `_stage3_trim_window_pages`). Producer and consumer both run it on the same
 request length and page geometry, which keeps their page lists paired entry for
-entry. Each group carries its own `window_tokens` in `_Stage3TransferGroup`.
-DSv4 wraps its groups in `UniformTypeKVCacheSpecs`, which has no
-`sliding_window`, so `_stage3_transfer_groups` reads the window via
-`_stage3_group_window_tokens`, which inspects the group's leaf entries via
-`group_leaf_entries` and `get_sliding_window` (a group whose leaves have
-different windows gets `None`, i.e., the full-attention trim).
+entry. Each group carries its own `window_tokens` in `_Stage3TransferGroup`, which
+`_stage3_transfer_groups` reads via `_stage3_group_window_tokens` (using
+`get_sliding_window` on the group's `ManagerConfig`).
 
 ### 4c. The two numbers have to be one number
 

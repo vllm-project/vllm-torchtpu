@@ -51,6 +51,7 @@ def _make_manager(
         modalities=["image", "video"],
         capture_axes=(),
         padding_logics={},
+        eager_fallback_fast_path=False,
         paths=paths
         or {"default": SimpleNamespace(min_token_budget=None, allow_zero_tokens=False)},
     )
