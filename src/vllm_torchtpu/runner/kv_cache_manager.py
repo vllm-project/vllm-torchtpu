@@ -23,7 +23,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
 from vllm.config import get_layers_from_vllm_config, set_current_vllm_config
@@ -45,7 +45,10 @@ from vllm.models.deepseek_v4.attention import (
 from vllm.models.deepseek_v4.compressor import CompressorStateCache
 from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
-from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_config_builder,
+    get_kv_cache_groups,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -1272,9 +1275,7 @@ class KVCacheManager:
             block_size: Finalized attention block size. Defaults to
                 `self.runner.vllm_config.cache_config.block_size`.
         """
-        attn_modules = [
-            m for m in layers.values() if _is_kv_cache_attention_layer(m)
-        ]
+        attn_modules = [m for m in layers.values() if _is_kv_cache_attention_layer(m)]
         if not attn_modules:
             return
 
@@ -1470,9 +1471,10 @@ class KVCacheManager:
         if not mamba_entries:
             return
         # Pass a copy: `get_kv_cache_groups` mutates the input dict in-place
-        # when `disable_hybrid_kv_cache_manager=True`.
+        # when `disable_hybrid_kv_cache_manager=True`. Route through the
+        # platform builder so custom rules (e.g. "gcd") match EngineCore.
         num_mamba_groups = len(
-            get_kv_cache_groups(
+            get_kv_cache_config_builder(self.runner.vllm_config).get_kv_cache_groups(
                 self.runner.vllm_config,
                 dict(mamba_entries),
             )

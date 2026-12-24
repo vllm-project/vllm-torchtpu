@@ -84,7 +84,13 @@ def kv_cache_layer_buckets(kv_cache_spec: dict[str, Any]) -> list[list[str]]:
 def get_kv_cache_groups_uniform_page_size(
     kv_cache_spec: dict[str, KVCacheSpec], rule: str
 ) -> list[KVCacheGroupSpec]:
-    """Build uniform-page KV cache groups sized by ``kv_cache_group_size``."""
+    """Build uniform-page KV cache groups sized by ``kv_cache_group_size``.
+
+    Copied from ``vllm/v1/core/kv_cache_planning.py``
+    (``_get_kv_cache_groups_uniform_page_size``, pinned ``vllm==v0.34.0``)
+    because upstream hardcodes the ``min`` group-size rule without a
+    configurable hook, so the group-sizing step cannot be wrapped cleanly.
+    """
     layer_buckets = kv_cache_layer_buckets(kv_cache_spec)
     group_size = kv_cache_group_size([len(b) for b in layer_buckets], rule)
     grouped_layers = []
@@ -117,6 +123,12 @@ class TpuKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         vllm_config: "VllmConfig",
         kv_cache_spec: dict[str, KVCacheSpec],
     ) -> list[KVCacheGroupSpec]:
+        # Adapted from `DefaultKVCacheConfigBuilder.get_kv_cache_groups` in
+        # `vllm/v1/core/kv_cache_planning.py` (pinned `vllm==v0.34.0`). Upstream
+        # does not expose a hook to swap only the uniform-page grouping step
+        # before `HiddenStateCacheSpec` page alignment, so we copy this dispatch
+        # path and call upstream's private helpers (`_get_packed_kv_cache_groups`,
+        # `_ensure_min_page_size`, `_largest_divisor_at_most`) directly.
         rule = model_features.current().kv_cache_group_size_rule
         if vllm_config.model_config.supports_kv_cache_grouping or rule != "gcd":
             return super().get_kv_cache_groups(vllm_config, kv_cache_spec)

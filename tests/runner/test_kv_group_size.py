@@ -89,20 +89,25 @@ def test_platform_builder_cls_selects_tpu_builder_only_for_gcd(monkeypatch):
     )
 
 
-def test_tpu_builder_builds_gcd_strided_groups_and_warns_on_padding(
-    monkeypatch, caplog
-):
-    _set_rule(monkeypatch, "gcd")
-    builder = kv_group_size.TpuKVCacheConfigBuilder()
-    vllm_config = SimpleNamespace(
+def _make_builder_vllm_config():
+    return SimpleNamespace(
         model_config=SimpleNamespace(supports_kv_cache_grouping=False),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(
             mamba_page_size_padded=None,
             enable_prefix_caching=False,
+            get_resolved_kv_cache_layout=lambda: "NHD",
         ),
     )
+
+
+def test_tpu_builder_builds_gcd_strided_groups_and_warns_on_padding(
+    monkeypatch, caplog
+):
+    _set_rule(monkeypatch, "gcd")
+    builder = kv_group_size.TpuKVCacheConfigBuilder()
+    vllm_config = _make_builder_vllm_config()
 
     attn = FullAttentionSpec(
         block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
@@ -147,15 +152,7 @@ def test_tpu_builder_aligns_hidden_state_spec_alongside_gcd_groups(monkeypatch):
     """HiddenStateCacheSpec layers stay in their own page-aligned group."""
     _set_rule(monkeypatch, "gcd")
     builder = kv_group_size.TpuKVCacheConfigBuilder()
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(supports_kv_cache_grouping=False),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        attention_config=SimpleNamespace(hisparse_config=None),
-        cache_config=SimpleNamespace(
-            mamba_page_size_padded=None,
-            enable_prefix_caching=False,
-        ),
-    )
+    vllm_config = _make_builder_vllm_config()
     attn = FullAttentionSpec(
         block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
     )
@@ -351,23 +348,21 @@ def test_update_mamba_page_size_padded_two_attn_buckets_matches_planner(monkeypa
         dtypes=(torch.bfloat16,),
         mamba_cache_mode="align",
     )
-    # 2 full + 4 sliding + 6 mamba -> buckets [2, 4, 6], gcd=2 ->
-    # attn groups = 1 + 2 = 3 (old totals formula would get 6/2 = 3 only by
-    # coincidence; use 3 full + 3 sliding + 6 mamba -> gcd=3 -> 2 attn groups,
-    # vs 1 full + 3 sliding + 6 mamba -> gcd=3 -> 1+1 = 2 attn groups, whereas
-    # old totals formula on [4, 6] gives gcd=2 -> 2 attn + 3 mamba!).
+    # 1 full + 1 sliding + 4 mamba -> buckets [1, 1, 4], gcd=4 ->
+    # per-bucket attn groups = cdiv(1, 4) + cdiv(1, 4) = 2, whereas the
+    # totals formula cdiv(2, 4) would return 1.
     layers = {
         "full_0": _FakeAttn(full_spec),
-        **{f"sw_{i}": _FakeAttn(sw_spec) for i in range(3)},
-        **{f"mamba_{i}": _FakeMamba(mamba_spec) for i in range(6)},
+        "sw_0": _FakeAttn(sw_spec),
+        **{f"mamba_{i}": _FakeMamba(mamba_spec) for i in range(4)},
     }
     mgr, runner, recorded = _make_manager(monkeypatch, full_spec.page_size_bytes)
     mgr._update_mamba_page_size_padded(layers)
 
-    assert recorded["group_size"] == 3
+    assert recorded["group_size"] == 4
     assert recorded["num_attn_groups"] == 2
-    assert recorded["num_mamba_groups"] == 2
-    assert recorded["num_attn_layers"] == 4
+    assert recorded["num_mamba_groups"] == 1
+    assert recorded["num_attn_layers"] == 2
 
     padded_mamba = MambaSpec(
         block_size=16,
@@ -378,8 +373,8 @@ def test_update_mamba_page_size_padded_two_attn_buckets_matches_planner(monkeypa
     )
     planner_specs = {
         "full_0": full_spec,
-        **{f"sw_{i}": sw_spec for i in range(3)},
-        **{f"mamba_{i}": padded_mamba for i in range(6)},
+        "sw_0": sw_spec,
+        **{f"mamba_{i}": padded_mamba for i in range(4)},
     }
     planner_groups = kv_group_size.get_kv_cache_groups_uniform_page_size(
         planner_specs, "gcd"
@@ -539,3 +534,44 @@ def test_maybe_select_and_size_compact_mamba_layout_forwards_num_attn_layers():
 
     mgr.size_compact_mamba_kv_cache(avail)
     assert mgr.runner.cache_config.num_gpu_blocks_override == 30
+
+
+def test_select_attention_free_compact_mamba_layout_uses_gcd_builder(monkeypatch):
+    """Attention-free compact mamba layout routes grouping through the platform
+    builder so "gcd" yields 5 groups (not 3) for 8 small + 12 large Mamba layers."""
+    _set_rule(monkeypatch, "gcd")
+
+    small_mamba = MambaSpec(
+        block_size=16,
+        shapes=((4, 64),),
+        dtypes=(torch.bfloat16,),
+        mamba_cache_mode="align",
+    )
+    large_mamba = MambaSpec(
+        block_size=16,
+        shapes=((16, 64),),
+        dtypes=(torch.bfloat16,),
+        mamba_cache_mode="align",
+    )
+    layers = {
+        **{f"small_{i}": _FakeMamba(small_mamba) for i in range(8)},
+        **{f"large_{i}": _FakeMamba(large_mamba) for i in range(12)},
+    }
+
+    mgr = KVCacheManager.__new__(KVCacheManager)
+    mgr.runner = SimpleNamespace(vllm_config=_make_builder_vllm_config())
+    recorded: dict = {}
+    monkeypatch.setattr(
+        mgr,
+        "_maybe_select_compact_mamba_layout",
+        lambda **kw: recorded.update(kw),
+    )
+
+    mgr._select_attention_free_compact_mamba_layout(layers)
+
+    assert recorded["num_attn_groups"] == 0
+    assert recorded["num_mamba_groups"] == 5
+    assert recorded["group_size"] == 20
+    assert recorded["mamba_slot_bytes"] == (
+        8 * small_mamba.real_page_size_bytes + 12 * large_mamba.real_page_size_bytes
+    )
