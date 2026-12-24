@@ -478,7 +478,9 @@ def ring_replica_onehot_mlp_from_scores(
         out_shape=(
             jax.ShapeDtypeStruct((tokens, routes), hidden_states.dtype),
             jax.ShapeDtypeStruct((1, routes), jnp.int32),
-            jax.ShapeDtypeStruct((routes // sub, sub, n_out), hidden_states.dtype),
+            # In HBM, where the combine reads the rows: XLA would otherwise
+            # place them in VMEM and copy them out after the call.
+            pltpu.HBM((routes // sub, sub, n_out), hidden_states.dtype),
         ),
         in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), vmem, vmem, vmem, vmem]
         + [hbm] * 4,
