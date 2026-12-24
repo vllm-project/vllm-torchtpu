@@ -40,24 +40,36 @@ B = 16
 
 def _manager(num_attn_groups: int = 2, num_state_groups: int = 1) -> KVCacheManager:
     init_none_hash(sha256)
-    attn = FullAttentionSpec(
-        block_size=B, num_kv_heads=1, head_size=64, dtype=torch.float32
-    )
-    state = MambaSpec(
-        block_size=B,
-        shapes=((1, 64),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-        page_size_padded=attn.page_size_bytes,
-    )
-    groups = [
-        KVCacheGroupSpec([f"state_{i}" if i else "state"], state)
+    # Give every group its own distinct spec so HybridKVCacheCoordinator
+    # looks up each group's prefix-cache hit independently.
+    state_groups = [
+        KVCacheGroupSpec(
+            [f"state_{i}" if i else "state"],
+            MambaSpec(
+                block_size=B,
+                shapes=((1, 64 * (i + 1)),),
+                dtypes=(torch.float32,),
+                mamba_cache_mode="align",
+            ),
+        )
         for i in range(num_state_groups)
-    ] + [KVCacheGroupSpec([f"attn_{i}"], attn) for i in range(num_attn_groups)]
+    ]
+    attn_groups = [
+        KVCacheGroupSpec(
+            [f"attn_{i}"],
+            FullAttentionSpec(
+                block_size=B,
+                num_kv_heads=1,
+                head_size=64 * (i + 1),
+                dtype=torch.float32,
+            ),
+        )
+        for i in range(num_attn_groups)
+    ]
     config = KVCacheConfig(
         num_blocks=64,
         kv_cache_tensors=[],
-        kv_cache_groups=groups,
+        kv_cache_groups=state_groups + attn_groups,
         prefix_cache_retention_interval=0,
     )
     return KVCacheManager(

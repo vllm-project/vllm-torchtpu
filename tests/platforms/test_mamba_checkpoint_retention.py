@@ -366,14 +366,18 @@ def test_free_order_patch_is_inert_when_off(monkeypatch):
     monkeypatch.setattr(mcr, "_eviction_order", MagicMock(side_effect=AssertionError))
     manager = make_kv_cache_manager(PLAIN, num_blocks=96)
     assert not mcr._retains(manager.coordinator)
+    free_before = manager.block_pool.get_num_free_blocks()
     r1 = _request("r1", PROMPT)
     _run(manager, r1, num_decode=1)
+    assert manager.block_pool.get_num_free_blocks() < free_before
     manager.free(r1)
+    assert manager.block_pool.get_num_free_blocks() == free_before
     r2 = _request("r2", PROMPT + [99])
     _run(manager, r2, num_decode=1)
     blocks = manager.coordinator.pop_blocks_for_free("r2")
     assert blocks
     manager.block_pool.free_blocks(reversed(blocks))
+    assert manager.block_pool.get_num_free_blocks() == free_before
 
 
 def test_patch_registry_applies_free_order_patch_when_off(monkeypatch):
