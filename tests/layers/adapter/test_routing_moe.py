@@ -1184,3 +1184,77 @@ def test_swap_slots_fn_trades_the_planned_slots(two_devices):
     want = w.copy()
     want[1], want[slots + 3] = w[slots + 3], w[1]
     np.testing.assert_array_equal(np.asarray(got), want)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("split", [1, 2], ids=["whole", "split2"])
+@pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
+@pytest.mark.parametrize("counted", [False, True], ids=["plain", "counted"])
+def test_fused_front_matches_the_separate_kernels_bitwise(
+    two_devices, padded, split, counted
+):
+    """The routing op with input_pack, the dispatch and routing_gmm in one
+    kernel (`_routed_front`) against the same op as three kernels, on a
+    2-device mesh: the same arithmetic on the same arrays, so the outputs
+    and the counts are equal bitwise."""
+    from vllm_torchtpu.kernels import routing_moe_replicated
+
+    # Counts come in whole lane rows of experts.
+    ep, local, hidden, inter, topk, rows = 2, 64, 256, 256, 2, 64
+    rng = np.random.default_rng(8)
+    x = np.asarray(rng.standard_normal((rows, hidden)) * 0.5, jnp.bfloat16)
+    logits = np.asarray(rng.standard_normal((rows, ep * local)) * 2, jnp.bfloat16)
+    padding = np.arange(rows) >= (rows // 2 if padded else rows)
+    router = routing_moe_replicated.Router(topk=topk, weights_dtype=jnp.bfloat16)
+    assert routing_moe_replicated.supported(rows, topk, ep * local, ep, split)
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", use_sp=False)
+    put, w, shard_idx = _put_weights(
+        mesh, spec, split, _moe_operands(rng, ep, local, hidden, inter)
+    )
+    plan = bridge._moe_plan(
+        True,
+        num_tokens=rows,
+        topk=topk * split,
+        num_experts=ep * local * split,
+        intermediate_size=inter // split,
+        split=split,
+    )
+    counts = rng.integers(0, 100, (2 * ep * local // 128, 128)).astype(np.int32)
+    args = (
+        put(x, spec.act_pspec),
+        put(logits, spec.act_pspec),
+        put(padding, spec.act_pspec),
+        *w,
+        shard_idx,
+    )
+    if counted:
+        args += (put(counts, PartitionSpec()),)
+
+    def op(fused_front):
+        def run(*a):
+            return routing_moe_replicated.routing_moe(
+                *a[:8],
+                mesh=mesh,
+                activation="silu",
+                ep_axis=bridge.EP_AXIS_NAME,
+                plan=plan,
+                split=split,
+                router=router,
+                counts=a[8] if counted else None,
+                fused_front=fused_front,
+            )
+
+        return jax.jit(run)
+
+    fused, separate = op(True), op(False)
+    assert "routing_moe_dispatch" not in fused.lower(*args).as_text()
+    assert "routing_moe_dispatch" in separate.lower(*args).as_text()
+    got, want = fused(*args), separate(*args)
+    if counted:
+        np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(want[1]))
+        assert not np.array_equal(np.asarray(got[1]), counts)
+        got, want = got[0], want[0]
+    got, want = np.asarray(got, np.float32), np.asarray(want, np.float32)
+    np.testing.assert_array_equal(got[padding], 0.0)
+    np.testing.assert_array_equal(got, want)

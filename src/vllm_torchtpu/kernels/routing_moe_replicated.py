@@ -52,14 +52,22 @@ from tokamax._src.ops.experimental.routing_moe.common import (
     extended_tpu_info,
     layout_util,
 )
+from tokamax._src.ops.experimental.routing_moe.common import (
+    out_format as tk_out_format,
+)
 from tokamax._src.ops.experimental.routing_moe.common import spec as tk_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel as tk_gmm
+from tokamax._src.ops.experimental.routing_moe.gmm import memory_ref as tk_memory_ref
+from tokamax._src.ops.experimental.routing_moe.gmm import metadata as tk_metadata
 from tokamax._src.ops.experimental.routing_moe.layer import config as tk_config
 from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 from tokamax._src.ops.experimental.routing_moe.layer import spec as tk_moe_spec
+from tokamax._src.ops.experimental.routing_moe.pack import config as tk_pack_config
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as tk_pack
+from tokamax._src.ops.experimental.routing_moe.pack import plan as tk_pack_plan
+from tokamax._src.ops.experimental.routing_moe.pack import spec as tk_pack_spec
 
-from vllm_torchtpu.kernels import shared_expert_stream
+from vllm_torchtpu.kernels import routing_gmm_known_rows, shared_expert_stream
 from vllm_torchtpu.kernels.collectives import staged_tp32
 
 LANES = 128
@@ -176,8 +184,11 @@ def _dispatch(
     expert_lanes = pl.cdiv(num_experts + 1, LANES) * LANES
     f32, bf16 = jnp.float32, jnp.bfloat16
 
-    # A zero weight routes the pick to the skip id `num_experts`.
-    key = jnp.where(w == 0, num_experts, ids)
+    # A zero weight (+-0.0 bits: a compare would also flush a subnormal)
+    # routes the pick to the skip id `num_experts`. `_received_rows` counts
+    # the rows a rank receives from the same bits in the records.
+    w_bits = pltpu.bitcast(w, jnp.int32)
+    key = jnp.where((w_bits & 0x7FFFFFFF) == 0, num_experts, ids)
 
     # onehot(k)[t, e] = (token t's k-th pick is expert e).
     expert = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, expert_lanes), 1)
@@ -234,12 +245,11 @@ def _dispatch(
     # Output reduction records of this rank's tokens: [k_lo, span, w[topk]]
     # per token over the slices' picks (each weight once per slice), each
     # weight's bf16 bits in both halves of a word (tokamax combine kernel's
-    # TokenWeights), zeros after them.
+    # TokenWeights), zeros after them. `_received_rows` reads this layout.
     record = topk * split + 2
     # The rank's rows, picked by masked sums of their bits (exact: one term
     # each, and a -0.0 weight keeps its sign bit): a dynamic row slice need
     # not be tile-aligned.
-    w_bits = pltpu.bitcast(w, jnp.int32)
     w_token = jax.lax.broadcasted_iota(jnp.int32, w.shape, 0)
     first = shard_ref[0] * tokens_per_rank
     own = jnp.concatenate(
@@ -597,11 +607,12 @@ def routed_dispatch_metadata(
 
 
 def _output_reduce_config(
-    rows: tk_arg.ActivationWrapper, num_tokens: int, topk: int, plan
+    rows_spec, num_tokens: int, topk: int, plan
 ) -> tk_combine_config.Config:
-    """The config tokamax's output_reduce_unpack resolves for these rows."""
+    """The config tokamax's output_reduce_unpack resolves for rows of
+    `rows_spec`."""
     spec = tk_combine_spec.OutputReduceSpec(
-        rows=rows.spec,
+        rows=rows_spec,
         num_tokens=num_tokens,
         topk=topk,
         out_dtype=jnp.dtype(jnp.bfloat16),
@@ -1138,6 +1149,311 @@ def _routed_and_shared(
     )
 
 
+# VMEM `_routed_front` may take from routing_gmm's pipeline for the router's
+# operands, the dispatch arrays and the counts: ~0.1 MiB at 128 tokens and
+# 512 experts.
+_FRONT_MAX_VMEM_BYTES = 1 << 20
+
+
+def _received_rows(records_smem, num_tokens: int, picks: int) -> jax.Array:
+    """Rows remote scatter lands on this rank: its tokens' picks (one per
+    slice) whose weight in the records is not zero. `_dispatch` routes a
+    pick of zero weight to the skip id and every other pick to its expert,
+    whose device sends its row; the records hold each weight's bf16 bits in
+    both halves of a word, so this matches when the picks' weights are
+    bf16 values (`_route` rounds the router's to its weights dtype)."""
+    record = picks + 2
+    received = jnp.int32(0)
+    for t in range(num_tokens):
+        for k in range(picks):
+            word = records_smem[t * record + 2 + k]
+            received += ((word & 0x7FFF) != 0).astype(jnp.int32)
+    return received
+
+
+def _routed_front_kernel(
+    x_hbm,
+    logits_hbm,
+    padding_hbm,
+    shard_ref,
+    group_offset_ref,
+    weights_hbm,
+    *refs,
+    gmm_cfg,
+    pack_cfg,
+    router: "Router",
+    tokens_per_rank: int,
+    split: int,
+    counting: bool,
+):
+    """input_pack, the router's picks and their dispatch arrays
+    (`_routed_kernel`) and routing_gmm with remote scatter in one kernel.
+    The entry barrier's signals go out first and fly while the kernel packs
+    x and routes; each device then waits for the rows its records say it
+    receives (routing_gmm_known_rows) instead of exchanging row counts with
+    every peer: the staged gather that consumes the rows opens with its own
+    barrier. Rows of peers that pass the barrier while this device packs
+    and routes count on `recv_sem`, held for the whole kernel. With
+    `counting`, the counts input comes back as the last output with one
+    added per picked expert in its first rows (`dispatch_metadata`)."""
+    counts_in = refs[0] if counting else None
+    refs = refs[1:] if counting else refs
+    rows_hbm, records_hbm, x_compact_hbm = refs[:3]
+    counts_out = refs[3] if counting else None
+    refs = refs[4:] if counting else refs[3:]
+    metadata_ref, logits_ref, padding_ref, dispatch_vmem, dispatch_smem = refs[:5]
+    sems, recv_sem = refs[-2:]
+    counts_vmem = refs[5] if counting else None
+    group_sizes, scatter, gather, records = (m.reshape(m.size) for m in dispatch_smem)
+
+    routing_gmm_known_rows.signal_peers(gmm_cfg)
+    started = [
+        pltpu.make_async_copy(logits_hbm, logits_ref, sems.at[0]),
+        pltpu.make_async_copy(padding_hbm, padding_ref, sems.at[1]),
+    ]
+    if counting:
+        rows = counts_vmem.shape[0]
+        started.append(
+            pltpu.make_async_copy(counts_in.at[:rows], counts_vmem, sems.at[2])
+        )
+        if counts_in.shape[0] > rows:
+            started.append(
+                pltpu.make_async_copy(
+                    counts_in.at[rows:], counts_out.at[rows:], sems.at[3]
+                )
+            )
+    for copy in started:
+        copy.start()
+
+    def pack(**scratch):
+        tk_pack._input_pack_kernel(x_hbm, x_compact_hbm, cfg=pack_cfg, **scratch)
+
+    pl.run_scoped(pack, **tk_pack._scratch_types(pack_cfg))
+    for copy in started:
+        copy.wait()
+    _routed_kernel(
+        shard_ref,
+        logits_ref,
+        padding_ref,
+        *dispatch_vmem,
+        topk=router.topk,
+        weights_dtype=jnp.dtype(router.weights_dtype),
+        num_experts=logits_ref.shape[1],
+        tokens_per_rank=tokens_per_rank,
+        split=split,
+    )
+    copies = [
+        pltpu.make_async_copy(v, m, sems.at[i])
+        for i, (v, m) in enumerate(zip(dispatch_vmem, dispatch_smem, strict=True))
+    ]
+    copies.append(pltpu.make_async_copy(dispatch_vmem[3], records_hbm, sems.at[4]))
+    if counting:
+        # dispatch_vmem[0]: the group sizes, [rows, LANES] over the experts.
+        counts_vmem[...] += (dispatch_vmem[0][...] > 0).astype(jnp.int32)
+        copies.append(
+            pltpu.make_async_copy(counts_vmem, counts_out.at[:rows], sems.at[5])
+        )
+    for copy in copies:
+        copy.start()
+    for copy in copies:
+        copy.wait()
+    in_hbm_ref = dataclasses.replace(
+        weights_hbm, x=x_compact_hbm, gather_idx=gather, scatter_idx=scatter
+    )
+    routing_gmm_known_rows.run_pipeline(
+        tk_metadata.MetadataInputs(
+            group_sizes=group_sizes, group_offset=group_offset_ref
+        ),
+        in_hbm_ref,
+        rows_hbm,
+        metadata_ref,
+        cfg=gmm_cfg,
+        received_rows=lambda: _received_rows(
+            records, tokens_per_rank, router.topk * split
+        ),
+        recv_sem=recv_sem,
+    )
+
+
+def _vmem_bytes(*types) -> int:
+    """VMEM bytes of scratch `types` (others count none), each 2-D or more,
+    its last two dims padded to whole (sublane, lane) tiles of its dtype."""
+    total = 0
+    for t in types:
+        if getattr(t, "memory_space", None) != pltpu.VMEM:
+            continue
+        *major, rows, lanes = t.shape
+        itemsize = jnp.dtype(t.dtype).itemsize
+        sublanes = 8 * max(1, 4 // itemsize)
+        padded = pl.cdiv(rows, sublanes) * sublanes * pl.cdiv(lanes, LANES) * LANES
+        total += int(np.prod(major, dtype=np.int64)) * padded * itemsize
+    return total
+
+
+def _input_pack_config(
+    x: jax.Array, out_format, plan
+) -> tk_pack_config.InputPackConfig:
+    """The config tokamax's input_pack resolves for x (pack/kernel.py)."""
+    resolved_format = tk_out_format.ResolvedActivationFormat.create(
+        out_format,
+        default_dtype=x.dtype,
+        default_quant=tk_out_format.ResolvedSubchannel(
+            block_size=tk_out_format.tile_size
+        ),
+    )
+    spec = tk_pack_spec.InputPackSpec.create(
+        batch_size=x.shape[0],
+        dim_size=x.shape[1],
+        in_dtype=x.dtype,
+        out_format=resolved_format,
+    )
+    tpu_info = extended_tpu_info.get_extended_tpu_info()
+    resolved = tk_pack_plan.ResolvedInputPackPlan.create(
+        plan, spec=spec, tpu_info=tpu_info
+    )
+    return tk_pack_config.InputPackConfig.create(
+        spec=spec, plan=resolved, tpu_info=tpu_info
+    )
+
+
+def _routed_front(
+    x,
+    logits,
+    padding,
+    w,
+    w2,
+    shard,
+    group_offset,
+    *,
+    cfg: tk_config.RoutingMoEConfig,
+    router: "Router",
+    tokens_per_rank: int,
+    split: int,
+    counts: jax.Array | None,
+):
+    """`_routed_front_kernel` on this rank's tokens x [T, H], router logits
+    [T, E] and padding mask [T]: (routing_gmm's output rows, their spec, the
+    output reduction's records, then the counts updated or None), the arrays
+    input_pack, `routed_dispatch_metadata` and routing_gmm give apart; or
+    None when its parts would not run as they run apart, or when the router's
+    weights are not bf16 (the rows a rank waits for are counted from their
+    bf16 bits: `_received_rows`). The caller must follow it with a collective
+    over the EP group: that is the call's closing synchronisation, which the
+    next call's entry barrier relies on."""
+    num_tokens, num_experts = logits.shape
+    pack_cfg = _input_pack_config(x, cfg.gmm_in_format, cfg.plan.pack_plan)
+    if (
+        num_tokens < pack_cfg.plan.tile_rows
+        or not routed_supported(logits.dtype, num_experts)
+        or jnp.dtype(router.weights_dtype) != jnp.bfloat16
+    ):
+        return None
+    padding = padding.astype(jnp.int32).reshape(1, num_tokens)
+
+    # The operands' specs, as the unfused path computes them.
+    def front():
+        x_compact = tk_pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
+        arrays = routed_dispatch_metadata(
+            logits,
+            padding,
+            shard,
+            topk=router.topk,
+            tokens_per_rank=tokens_per_rank,
+            split=split,
+            weights_dtype=router.weights_dtype,
+            counts=counts,
+        )
+        return x_compact, arrays
+
+    x_compact, arrays = jax.eval_shape(front)
+    group_sizes, scatter, gather, records = arrays[:4]
+    if pack_cfg.spec.out_spec != x_compact.spec:
+        raise ValueError(f"input_pack resolves {x_compact.spec}, not {pack_cfg.spec}")
+    gather_arg = jax.eval_shape(lambda g: tk_arg.RoutingWrapper.create(g), gather)
+    scatter_arg = jax.eval_shape(
+        lambda s: tk_arg.RoutingWrapper.create(s, remote_axis=cfg.spec.ep_axis), scatter
+    )
+    # The dispatch kernel's output shapes (`_dispatch_call`).
+    dispatch_2d = [
+        (pl.cdiv(a.size, LANES), LANES) for a in (group_sizes, scatter, gather, records)
+    ]
+    front_vmem = [
+        pltpu.VMEM(logits.shape, logits.dtype),
+        pltpu.VMEM(padding.shape, padding.dtype),
+        tuple(pltpu.VMEM(s, jnp.int32) for s in dispatch_2d),
+        tuple(pltpu.SMEM(s, jnp.int32) for s in dispatch_2d),
+    ]
+    if counts is not None:
+        front_vmem.append(pltpu.VMEM(dispatch_2d[0], jnp.int32))
+    # VMEM held beside the pipeline for the whole kernel. (The pack's
+    # scratch is freed before the pipeline allocates its own.)
+    front_bytes = _vmem_bytes(*front_vmem[:2], *front_vmem[2], *front_vmem[4:])
+    gmm_cfg = routing_gmm_known_rows.configure(
+        x_compact.spec,
+        w,
+        w2,
+        gather_arg.spec,
+        scatter_arg.spec,
+        group_sizes.size,
+        fuse_act=cfg.spec.activation,
+        out_format=cfg.gmm_out_format,
+        custom_plan=cfg.plan.gmm_plan,
+        extra_vmem_bytes=front_bytes,
+    )
+    if front_bytes > _FRONT_MAX_VMEM_BYTES or gmm_cfg is None:
+        return None
+    # The kernel hands routing_gmm its indices in SMEM and x in HBM.
+    if not gmm_cfg.plan.smem_indices or gmm_cfg.plan.prefetched_x:
+        return None
+    weights = tk_memory_ref.PipelineInputs(
+        x=None, w=tk_gmm._weight_ref(w), w2=tk_gmm._weight_ref(w2)
+    ).with_memory_constraints()
+    out_type = [
+        pltpu.HBM(gmm_cfg.out.spec.physical_compact_shape, gmm_cfg.out.spec.dtype),
+        pltpu.HBM(dispatch_2d[3], jnp.int32),
+        # The packed x: HBM scratch of the kernel, given as an output (Pallas
+        # TPU has no HBM scratch here).
+        pltpu.HBM(x_compact.data.shape, x_compact.data.dtype),
+    ]
+    operands = [
+        pltpu.with_memory_space_constraint(x, pltpu.HBM),
+        pltpu.with_memory_space_constraint(logits, pltpu.HBM),
+        pltpu.with_memory_space_constraint(padding, pltpu.HBM),
+        pltpu.with_memory_space_constraint(shard.astype(jnp.int32), pltpu.SMEM),
+        pltpu.with_memory_space_constraint(
+            jnp.atleast_1d(group_offset).astype(jnp.int32), pltpu.SMEM
+        ),
+        weights,
+    ]
+    if counts is not None:
+        out_type.append(pltpu.HBM(counts.shape, counts.dtype))
+        operands.append(pltpu.with_memory_space_constraint(counts, pltpu.HBM))
+    outs = pl.kernel(
+        functools.partial(
+            _routed_front_kernel,
+            gmm_cfg=gmm_cfg,
+            pack_cfg=pack_cfg,
+            router=router,
+            tokens_per_rank=tokens_per_rank,
+            split=split,
+            counting=counts is not None,
+        ),
+        mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=1),
+        out_type=tuple(out_type),
+        scratch_types=(
+            tk_metadata.SortedMetadataRef.create_scratch_types(gmm_cfg),
+            *front_vmem,
+            pltpu.SemaphoreType.DMA((6,)),
+            pltpu.SemaphoreType.DMA(()),
+        ),
+        compiler_params=routing_gmm_known_rows.compiler_params(gmm_cfg, front_bytes),
+        name=gmm_cfg.kernel_name,
+        metadata=gmm_cfg.kernel_metadata,
+    )(*operands)
+    rows, records = outs[0], outs[1].reshape(-1)
+    return rows, gmm_cfg.out.spec, records, (outs[3] if counts is not None else None)
+
+
 @dataclasses.dataclass(frozen=True)
 class Router:
     """A softmax router that picks `topk` experts, renormalizes their
@@ -1165,6 +1481,7 @@ def _replicated_moe_local(
     shared: tuple = (),
     norm_eps: float | None = None,
     counts: jax.Array | None = None,
+    fused_front: bool = True,
 ):
     """tokamax's per-device routing MoE (modular._routing_moe_local) for
     replicated tokens with remote scatter: the sort, group sizes, row maps
@@ -1182,7 +1499,9 @@ def _replicated_moe_local(
     and the result is routed + gated shared expert; with the residual and the
     next layer's input norm weight after them and `norm_eps`, that layer's
     input (`_shared_expert_side`). With `counts` (`dispatch_metadata`), the
-    counts the dispatch kernel updated follow the result.
+    counts the dispatch kernel updated follow the result. With `router` and
+    `fused_front`, input_pack, the dispatch and routing_gmm run as one kernel
+    where they can (`_routed_front`).
     """
     num_tokens = x.shape[0]
     topk = b.shape[1] if router is None else router.topk
@@ -1192,36 +1511,6 @@ def _replicated_moe_local(
     shard = ep_shard_idx[:1]
     w = tk_arg.SingleWeightWrapper.create(w1, w1_scale, None, fused_gate_up=True)
     w2_arg = tk_arg.SingleWeightWrapper.create(w2, w2_scale, None)
-    x_compact = tk_pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
-
-    if router is None:
-        metadata = dispatch_metadata(
-            b,
-            a,
-            shard,
-            num_experts=local_experts * ep // split,
-            tokens_per_rank=tokens_per_rank,
-            split=split,
-            counts=counts,
-        )
-    else:
-        metadata = routed_dispatch_metadata(
-            a,
-            b,
-            shard,
-            topk=router.topk,
-            tokens_per_rank=tokens_per_rank,
-            split=split,
-            weights_dtype=router.weights_dtype,
-            counts=counts,
-        )
-    group_sizes, scatter, gather, records = metadata[:4]
-
-    def result(out):
-        if counts is None:
-            return out
-        return (*out, metadata[4]) if isinstance(out, tuple) else (out, metadata[4])
-
     # The whole experts of this device's group start at the group's first
     # whole expert, in the order of the group's slices on each member.
     # (Unsigned: signed division's sign fix-up adds scalar XLA ops per call.)
@@ -1229,20 +1518,73 @@ def _replicated_moe_local(
     if split > 1:
         group = (shard.astype(jnp.uint32) // split).astype(jnp.int32)
     group_offset = group * local_experts
-    rows = tk_gmm.routing_gmm(
-        x=x_compact,
-        w=w,
-        w2=w2_arg,
-        group_sizes=group_sizes,
-        gather=tk_arg.RoutingWrapper.create(gather),
-        scatter=tk_arg.RoutingWrapper.create(scatter, remote_axis=cfg.spec.ep_axis),
-        fuse_act=cfg.spec.activation,
-        out_format=cfg.gmm_out_format,
-        group_offset=group_offset,
-        custom_plan=cfg.plan.gmm_plan,
-    )
+
+    front = None
+    if router is not None and fused_front:
+        front = _routed_front(
+            x,
+            a,
+            b,
+            w,
+            w2_arg,
+            shard,
+            group_offset,
+            cfg=cfg,
+            router=router,
+            tokens_per_rank=tokens_per_rank,
+            split=split,
+            counts=counts,
+        )
+    if front is not None:
+        rows, rows_spec, records, updated_counts = front
+    else:
+        x_compact = tk_pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
+        if router is None:
+            metadata = dispatch_metadata(
+                b,
+                a,
+                shard,
+                num_experts=local_experts * ep // split,
+                tokens_per_rank=tokens_per_rank,
+                split=split,
+                counts=counts,
+            )
+        else:
+            metadata = routed_dispatch_metadata(
+                a,
+                b,
+                shard,
+                topk=router.topk,
+                tokens_per_rank=tokens_per_rank,
+                split=split,
+                weights_dtype=router.weights_dtype,
+                counts=counts,
+            )
+        group_sizes, scatter, gather, records = metadata[:4]
+        updated_counts = metadata[4] if counts is not None else None
+        gmm_rows = tk_gmm.routing_gmm(
+            x=x_compact,
+            w=w,
+            w2=w2_arg,
+            group_sizes=group_sizes,
+            gather=tk_arg.RoutingWrapper.create(gather),
+            scatter=tk_arg.RoutingWrapper.create(scatter, remote_axis=cfg.spec.ep_axis),
+            fuse_act=cfg.spec.activation,
+            out_format=cfg.gmm_out_format,
+            group_offset=group_offset,
+            custom_plan=cfg.plan.gmm_plan,
+        )
+        rows, rows_spec = gmm_rows.data, gmm_rows.spec
+
+    def result(out):
+        if counts is None:
+            return out
+        return (
+            (*out, updated_counts) if isinstance(out, tuple) else (out, updated_counts)
+        )
+
     reduce_cfg = _output_reduce_config(
-        rows, tokens_per_rank, topk * split, cfg.plan.combine_plan
+        rows_spec, tokens_per_rank, topk * split, cfg.plan.combine_plan
     )
     shape = (tokens_per_rank, x.shape[1])
     if shared:
@@ -1250,7 +1592,7 @@ def _replicated_moe_local(
             _routed_and_shared(
                 x,
                 records,
-                rows.data,
+                rows,
                 reduce_cfg,
                 shape,
                 ep_shard_idx,
@@ -1264,9 +1606,9 @@ def _replicated_moe_local(
     ):
         table, qs = gather_layout
         row = jnp.asarray(table)[ep_shard_idx[0]]
-        out = _output_reduce_all_gather(records, rows.data, reduce_cfg, row, qs)
+        out = _output_reduce_all_gather(records, rows, reduce_cfg, row, qs)
         return result(out.reshape(-1, out.shape[2]))
-    out = _output_reduce(records, rows.data, reduce_cfg)
+    out = _output_reduce(records, rows, reduce_cfg)
     if gather_layout is not None:
         table, qs = gather_layout
         row = jnp.asarray(table)[ep_shard_idx[0]]
@@ -1301,6 +1643,7 @@ def routing_moe(
     shared: tuple = (),
     norm_eps: float | None = None,
     counts: jax.Array | None = None,
+    fused_front: bool = True,
 ):
     """tk_modular.routing_moe for replicated tokens with remote scatter, on
     `_replicated_moe_local`: same spec, plan and sharding. gather_layout,
@@ -1312,7 +1655,8 @@ def routing_moe(
     every rank (`_replicated_moe_local`); with norm_eps, returns (residual,
     normed rows) of the next layer's input norm (`_shared_expert_side`).
     counts: int32 [R, 128], the same on every rank; returned after the result
-    with one added for each expert a token picked (`dispatch_metadata`)."""
+    with one added for each expert a token picked (`dispatch_metadata`).
+    fused_front: see `_replicated_moe_local`."""
     topk = topk_ids.shape[1] if router is None else router.topk
     moe_spec = tk_moe_spec.RoutingMoESpec.create(
         x=tk_spec.ActivationSpec(
@@ -1363,6 +1707,7 @@ def routing_moe(
             shared=rest[: len(shared)],
             norm_eps=norm_eps,
             counts=rest[len(shared)] if counted else None,
+            fused_front=fused_front,
         )
 
     out_specs = (moe_spec.out_pspec,) if norm_eps is None else (moe_spec.out_pspec,) * 2

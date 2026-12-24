@@ -125,6 +125,7 @@ if TYPE_CHECKING:
     TPU_POST_ATTENTION_TAIL: bool = True
     TPU_ROUTING_MOE_EPLB_STEPS: int = 0
     TPU_ROUTING_MOE_EPLB_SWAPS: int = 32
+    TPU_ROUTING_MOE_FUSED_FRONT: bool = True
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -972,6 +973,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_ROUTING_MOE_EPLB_STEPS": env_int("TPU_ROUTING_MOE_EPLB_STEPS", 0),
     # The most expert swaps per layer at one rebalance (routing_moe_eplb).
     "TPU_ROUTING_MOE_EPLB_SWAPS": env_int("TPU_ROUTING_MOE_EPLB_SWAPS", 32),
+    # Replicated-token routing MoE buckets whose op picks the experts run
+    # input_pack, the dispatch and routing_gmm as one kernel where they fit
+    # (routing_moe_replicated._routed_front). 0 keeps three kernels.
+    "TPU_ROUTING_MOE_FUSED_FRONT": env_bool("TPU_ROUTING_MOE_FUSED_FRONT", True),
     # Replicated-token routing MoE buckets whose op picks the experts and
     # all-gathers on staged_tp32 also run the layer's replicated shared expert,
     # its weights streamed beside the gather (kernels/shared_expert_stream.py);

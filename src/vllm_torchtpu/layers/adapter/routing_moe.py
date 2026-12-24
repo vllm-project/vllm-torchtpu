@@ -614,6 +614,7 @@ def _moe_fn(
                 shared=shared,
                 norm_eps=norm_eps,
                 counts=counts,
+                fused_front=envs.TPU_ROUTING_MOE_FUSED_FRONT,
             )
         if split > 1:
             # [tokens, topk * split]: every slice of each picked expert (ids
