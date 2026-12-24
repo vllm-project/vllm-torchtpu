@@ -137,9 +137,7 @@ def _install_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(defer_fin, "PENDING", defer_fin.collections.deque())
     monkeypatch.setattr(defer_fin, "_ORIG", {"free": Scheduler._free_request_blocks})
     monkeypatch.setattr(defer_fin, "_state", {"in_update": 0, "seq": 0})
-    monkeypatch.setattr(
-        defer_fin, "stats", dict.fromkeys(defer_fin.stats, 0)
-    )
+    monkeypatch.setattr(defer_fin, "stats", dict.fromkeys(defer_fin.stats, 0))
     monkeypatch.setattr(
         Scheduler,
         "_free_request_blocks",
@@ -315,7 +313,7 @@ class TestDeferFin:
         )
         before = list(spin_wait._WAIT_HOOKS)
         defer_fin.attach(eng)
-        assert spin_wait._WAIT_HOOKS == before
+        assert before == spin_wait._WAIT_HOOKS
 
     def test_attach_multiproc_installs_hooks_idempotently_and_wraps_bound_methods(
         self, monkeypatch: pytest.MonkeyPatch
