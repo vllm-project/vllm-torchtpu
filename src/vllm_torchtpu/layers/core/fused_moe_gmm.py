@@ -62,8 +62,7 @@ def _select_ragged_gather_reduce(version: str):
 # The non-EP combine in moe_gmm selects that kernel directly.
 ragged_gather_reduce = _select_ragged_gather_reduce(envs.RAGGED_GATHER_REDUCE_VERSION)
 
-_LHS_QUANT_BLOCK_SIZE = 512
-# Max post-AG token count for fused in-VMEM direct-permute + unpermute decode
+# Max post-AG token count for fused compact-TC-permute + VMEM-unpermute decode
 # GMM (covers both 4-chip EP8 T=192 and 16-chip EP32 T=768 + MTP5 buckets).
 _FUSED_DECODE_MAX_TOKENS = 768
 _DECODE_BUCKET_BASE = 32
@@ -262,8 +261,6 @@ def gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
-    lhs_scale=None,
-    lhs_gather_indices=None,
     unpermute_token_ids=None,
     unpermute_weights=None,
     unpermute_num_tokens=None,
@@ -286,66 +283,13 @@ def gmm_wrapper(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
-        maybe_quantize_lhs=not is_fp4_weight and lhs_scale is None,
+        maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
-        lhs_scale=lhs_scale,
-        lhs_gather_indices=lhs_gather_indices,
         unpermute_token_ids=unpermute_token_ids,
         unpermute_weights=unpermute_weights,
         unpermute_num_tokens=unpermute_num_tokens,
         bucket_base_override=bucket_base_override,
     )
-
-
-def _quantize_lhs_fp8(
-    x: jax.Array, block_size: int = _LHS_QUANT_BLOCK_SIZE
-) -> tuple[jax.Array, jax.Array]:
-    """Quantize BF16 [T, K] to float8_e4m3fn [T, K] and BF16 scale [T, K//block].
-
-    Matches gmm_v2's exact per-row block-512 absmax quantization so pre-quantized
-    FP8 permutation and direct VMEM gather stay numerically parity-matched.
-    """
-    t, k = x.shape
-    num_blocks = k // block_size
-    dtype_max = jnp.asarray(float(jnp.finfo(jnp.float8_e4m3fn).max), dtype=x.dtype)
-    zero = jnp.asarray(0.0, dtype=x.dtype)
-    one = jnp.asarray(1.0, dtype=x.dtype)
-    x_blocked = x.reshape(t, num_blocks, block_size)
-    abs_max = jnp.max(jnp.abs(x_blocked), axis=-1)
-    # Match gmm_v2's inline BF16 rounding (abs_max / 448, then 1 / scale)
-    # without XLA folding the double division into 448 / abs_max under jit.
-    scale = jax.lax.optimization_barrier(abs_max / dtype_max)
-    scale_inv = jnp.where(scale == 0, zero, jax.lax.optimization_barrier(one / scale))
-    x_q = (x_blocked * scale_inv[:, :, None]).astype(jnp.float8_e4m3fn)
-    return x_q.reshape(t, k), scale
-
-
-def _can_prequantize_fp8_lhs(
-    hidden_states: jax.Array,
-    w1: jax.Array,
-    w1_scale: jax.Array | None,
-    rhs_quant_dtype: jnp.dtype | None,
-) -> bool:
-    """Whether hidden_states can be quantized once to FP8 before MoE permute."""
-    if not _SC_PERMUTE_FUSION:
-        return False
-    if hidden_states.dtype != jnp.bfloat16:
-        return False
-    if w1.dtype != jnp.float8_e4m3fn or rhs_quant_dtype is not None:
-        return False
-    if w1_scale is None or hidden_states.shape[-1] % _LHS_QUANT_BLOCK_SIZE != 0:
-        return False
-    if w1.shape[1] != hidden_states.shape[-1]:
-        return False
-    try:
-        tpu_info = pltpu.get_tpu_info()
-    except ValueError:
-        return False
-    if tpu_info.fp8_ops_per_second <= 0:
-        return False
-    num_blocks = w1_scale.shape[1]
-    rhs_qbs = w1.shape[1] // num_blocks
-    return rhs_qbs >= tpu_info.mxu_column_size
 
 
 def _can_use_fused_decode_gmm(
@@ -364,9 +308,10 @@ def _can_use_fused_decode_gmm(
     return_rows: bool,
     topk_weights_float32: bool,
 ) -> bool:
-    """Whether small-batch EP decode can run direct-gather + fused-unpermute GMM."""
+    """Whether small-batch EP decode can run compact permute + fused unpermute GMM."""
     if (
-        return_rows
+        not _SC_PERMUTE_FUSION
+        or return_rows
         or topk_weights_float32
         or not (use_ep and use_sparse_core)
         or num_tokens <= 0
@@ -374,14 +319,24 @@ def _can_use_fused_decode_gmm(
         or num_tokens * topk <= onehot_moe_permute_threshold
     ):
         return False
-    if not _can_prequantize_fp8_lhs(hidden_states, w1, w1_scale, rhs_quant_dtype):
+    if hidden_states.dtype != jnp.bfloat16 or rhs_quant_dtype is not None:
         return False
-    if w2.dtype != jnp.float8_e4m3fn or w2_scale is None:
+    if (
+        w1.dtype != jnp.float8_e4m3fn
+        or w2.dtype != jnp.float8_e4m3fn
+        or w1_scale is None
+        or w2_scale is None
+    ):
         return False
-    tpu_info = pltpu.get_tpu_info()
+    if w1.shape[1] != hidden_states.shape[-1] or w2.shape[2] != hidden_states.shape[-1]:
+        return False
+    try:
+        tpu_info = pltpu.get_tpu_info()
+    except ValueError:
+        return False
+    if tpu_info.fp8_ops_per_second <= 0:
+        return False
     if hidden_states.shape[-1] % tpu_info.num_lanes != 0:
-        return False
-    if w2.shape[2] != hidden_states.shape[-1]:
         return False
     # Ensure BF16 compact TC permute fits comfortably inside VMEM.
     padded_tokens = ((num_tokens + tpu_info.num_lanes - 1) // tpu_info.num_lanes) * (
@@ -678,23 +633,6 @@ def prepare_routed_gmm_inputs(
                     dtype=hidden_states_local.dtype,
                 )
             x = onehot @ hidden_states_local
-        elif hidden_states_local.dtype == jnp.float8_e4m3fn:
-            # SparseCore ragged_gather_v2 natively supports 2D int8 via 4x
-            # hardware row-packing (no reshape/retiling copy), halving HBM
-            # gather bandwidth relative to BF16.
-            valid_count = group_sizes_local.sum(dtype=jnp.int32)
-            t_in = hidden_states_local.shape[0]
-            pad_rows = (-t_in) % 4
-            x_i8 = jax.lax.bitcast_convert_type(hidden_states_local, jnp.int8)
-            if pad_rows:
-                x_i8 = jnp.pad(x_i8, ((0, pad_rows), (0, 0)))
-            gathered_i8 = ragged_gather_v2(
-                x_i8,
-                token_indices_sorted,
-                jnp.array([0], dtype=jnp.int32),
-                valid_count[None],
-            )
-            x = jax.lax.bitcast_convert_type(gathered_i8, jnp.float8_e4m3fn)
         else:
             # Match uLLM/reference EP routing: materialize the valid local
             # expert prefix through SparseCore ragged_gather. Invalid
@@ -739,8 +677,6 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
-    lhs_scale: jax.Array | None = None,
-    out_dtype: jnp.dtype | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -751,7 +687,6 @@ def moe_gmm(
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
-    resolved_out_dtype = out_dtype if out_dtype is not None else x.dtype
 
     gmm1_res = gmm_wrapper(
         x,
@@ -762,9 +697,7 @@ def moe_gmm(
         group_offset,
         zero_initialize=False,
         fuse_act=activation,
-        preferred_element_type=resolved_out_dtype if lhs_scale is not None else None,
         rhs_quant_dtype=rhs_quant_dtype,
-        lhs_scale=lhs_scale,
     )
     packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
     gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
@@ -780,7 +713,6 @@ def moe_gmm(
         group_sizes,
         group_offset,
         zero_initialize=False,
-        preferred_element_type=resolved_out_dtype,
         rhs_quant_dtype=rhs_quant_dtype,
     )
     # The destination-major kernel packs source indices into 20 bits and
@@ -800,7 +732,7 @@ def moe_gmm(
             topk_weights_flat,
             valid_mask_flat,
             reduce_group_size=topk,
-        ).astype(resolved_out_dtype)
+        ).astype(x.dtype)
     if use_ep and use_sparse_core:
         if argsort_revert_indices.size <= onehot_moe_permute_threshold:
             # Use onehot + matmul for unpermutation, which can be faster
@@ -836,7 +768,7 @@ def moe_gmm(
                     topk_weights_sorted,
                     valid_count,
                     num_tokens=num_tokens,
-                ).astype(resolved_out_dtype)
+                ).astype(x.dtype)
             # Rows past the computed prefix (non-local experts under EP,
             # skipped padded tokens) are never written by the GMM; zero them
             # so stale NaNs cannot spread through the matmul (0 * NaN == NaN).
@@ -851,21 +783,21 @@ def moe_gmm(
             combine = (onehot * topk_weights[..., None] * valid_mask[..., None]).sum(
                 axis=1
             )
-            return (combine @ gmm2_res).astype(resolved_out_dtype)
+            return (combine @ gmm2_res).astype(x.dtype)
         return ragged_gather_reduce(
             gmm2_res,
             argsort_revert_indices,
             topk_weights_flat,
             valid_mask_flat,
             reduce_group_size=topk,
-        ).astype(resolved_out_dtype)
+        ).astype(x.dtype)
 
     token_hidden = gmm2_res[argsort_revert_indices]
     token_topk_hidden = token_hidden.reshape((num_tokens, topk, gmm2_res.shape[-1]))
     token_topk_hidden = token_topk_hidden * jnp.expand_dims(topk_weights, axis=-1)
     token_topk_hidden = jnp.where(valid_mask[:, :, None], token_topk_hidden, 0)
     # FP32 top-k weights can promote BF16 outputs; keep the custom-op dtype.
-    return token_topk_hidden.sum(axis=1).astype(resolved_out_dtype)
+    return token_topk_hidden.sum(axis=1).astype(x.dtype)
 
 
 def _fused_decode_ep_moe(
@@ -919,16 +851,21 @@ def _fused_decode_ep_moe(
     if argsort_revert_indices is not None:
         assert bucket_counts is not None
         group_sizes = bucket_counts[:local_num_experts]
-        token_indices_sorted = (
-            jnp.zeros_like(token_indices_flat)
-            .at[argsort_revert_indices]
-            .set(token_indices_flat, unique_indices=True)
-        )
         valid_weights_flat = jnp.where(valid_mask, topk_weights_flat, 0)
-        topk_weights_sorted = (
-            jnp.zeros_like(valid_weights_flat)
+        # Pack (token_id: uint16, bf16_weight_bits: uint16) into a single
+        # uint32 so both routing arrays permute in one scatter instead of two.
+        weight_bits = jax.lax.bitcast_convert_type(
+            valid_weights_flat.astype(jnp.bfloat16), jnp.uint16
+        ).astype(jnp.uint32)
+        packed_meta = (token_indices_flat.astype(jnp.uint32) << 16) | weight_bits
+        packed_sorted = (
+            jnp.zeros_like(packed_meta)
             .at[argsort_revert_indices]
-            .set(valid_weights_flat, unique_indices=True)
+            .set(packed_meta, unique_indices=True)
+        )
+        token_indices_sorted = (packed_sorted >> 16).astype(jnp.int32)
+        topk_weights_sorted = jax.lax.bitcast_convert_type(
+            (packed_sorted & jnp.uint32(0xFFFF)).astype(jnp.uint16), jnp.bfloat16
         )
     else:
         flat_bits = max(1, (token_indices_flat.shape[0] - 1).bit_length())
@@ -1200,20 +1137,6 @@ def fused_moe_func(
             row_info=row_info,
         )
 
-    out_dtype = hidden_states.dtype
-    use_prequant_fp8 = (
-        not return_rows
-        and use_ep
-        and use_sparse_core
-        and num_tokens * topk > onehot_moe_permute_threshold
-        and _can_prequantize_fp8_lhs(hidden_states, w1, w1_scale, rhs_quant_dtype)
-    )
-    if use_prequant_fp8:
-        permute_input, lhs_scale_tokens = _quantize_lhs_fp8(hidden_states)
-    else:
-        permute_input = hidden_states
-        lhs_scale_tokens = None
-
     (
         x,
         group_sizes,
@@ -1222,7 +1145,7 @@ def fused_moe_func(
         valid_mask,
         token_indices_sorted,
     ) = prepare_routed_gmm_inputs(
-        permute_input,
+        hidden_states,
         topk_ids,
         topk_weights,
         local_num_experts=w1.shape[0],
@@ -1232,9 +1155,6 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         row_info=row_info,
-    )
-    lhs_scale_permuted = (
-        lhs_scale_tokens[token_indices_sorted] if lhs_scale_tokens is not None else None
     )
     if padded_hidden_size != hidden_size:
         x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
@@ -1276,7 +1196,5 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
-        lhs_scale=lhs_scale_permuted,
-        out_dtype=out_dtype,
     )
     return x[:num_tokens, :hidden_size]
