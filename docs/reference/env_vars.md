@@ -220,6 +220,10 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_P2P_WAIT_PULL_TIMEOUT` | `120` | KV transfer timeout in seconds. Also sets the producer registration lease. On decode, a positive value limits how long each Stage-3 load waits for native completion after controller acceptance, excluding registration retries. Expiry triggers cancellation. With native drain support, the worker waits for in-flight copies to settle before reporting failure or recomputation. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
 
+### Parked Stage-3 send registration
+
+`--additional-config '{"tpu_stage3_park_send_registration": true}'` (default `false`) makes a pipeline Stage-3 KV producer with speculative decoding enqueue the finishing step's KV materialization without waiting, record a device event behind it, and register that step's sends at the next `process_send_load` after the event completes. Other producers ignore it with a warning. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. Off by default because parking delays send registration by one producer step (until the next `process_send_load`, eating into the consumer's registration wait window and relying on a follow-up step to drain the last parked send); it can become the default (and the key be removed) once an on/off A/B benchmark on pipeline-parallel speculative-decoding disaggregated serving confirms a producer step-time / throughput gain without increasing consumer registration timeouts or stranding sends.
+
 ---
 
 ## 6. Profiling & Developer Debugging
@@ -259,15 +263,20 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     tokens tie at the `top_k`-th logit on one shard.
   - Pure temperature (`top_k` unset, `top_p = 1.0`): exact two-level Gumbel-max
     per shard plus cross-shard logsumexp sampling.
-  - Mixed chunks combining `top_k` (`1 <= top_k <= 100`), pure-temperature, and
-    greedy rows run both paths and select per row.
+  - Every other chunk (`top_p < 1.0` without `top_k`, `top_k > 100`, or any
+    mixture of row kinds, such as `top_k <= 100` rows next to pure-temperature
+    rows) finds the global `top_k` / `top_p` cutoffs by quaternary search
+    over the sharded logits and draws via two-level Gumbel-max. Temperature
+    scaling and probabilities are `float32` on this path, so on a `bfloat16`
+    head the kept set can differ from full-logits sampling, which scales and
+    normalizes in `bfloat16`.
 
-Chunks with `top_p` without `top_k` or `top_k > 100`, and steps with logprobs,
-structured outputs, `min_tokens`, `repetition_penalty`, or
+Steps with logprobs, structured outputs, `min_tokens`, `repetition_penalty`, or
 `thinking_token_budget` fall back to full logits. Ineligible model/parallelism
 configs (`TP == 1`, speculative decoding, LoRA LM heads,
-`TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, or custom `compute_logits`)
-log one warning at load and fall back to full logits.
+`TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, an LM head vocabulary
+other than the logits', or custom `compute_logits`) log one warning at load and
+fall back to full logits.
 
 ### Min-tokens shared stop-set mask
 

@@ -32,6 +32,7 @@ from vllm_torchtpu.additional_config_flags import (
     MIN_TOKENS_SHARED_STOP_WHERE_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
+    STAGE3_PARK_SEND_REGISTRATION_KEY,
 )
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.distributed import tpu_multiport_dp
@@ -235,6 +236,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         EMIT_PLACEMENT_KEY,
         MIN_TOKENS_SHARED_STOP_WHERE_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
+        STAGE3_PARK_SEND_REGISTRATION_KEY,
         cpu_pinning.KEY,
         tpu_info.TPU_NUM_CHIPS_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
