@@ -18,12 +18,14 @@ projection alone. `patch.py` installs the patches below when that architecture
 loads; each one leaves gated MoE, the only kind main runs, on its own path.
 """
 
+import dataclasses
 import functools
 from typing import TYPE_CHECKING, cast
 
 import torch
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
+from vllm_torchtpu.kernels.megablox import gmm_v2
 from vllm_torchtpu.kernels.megablox.gmm_v2 import NON_GATED_ACTS
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.fused_moe import prebuild_fused_moe_kernel
@@ -39,6 +41,7 @@ logger = init_logger(__name__)
 
 # Wrappers installed below; finding one in place makes a repeat call a no-op.
 _WRAPPERS: set[object] = set()
+_ROW_BUCKET_WRAPPERS: set[object] = set()
 
 
 def patch_fused_moe_non_gated_activation() -> None:
@@ -132,6 +135,46 @@ def patch_gmm_combine_width() -> None:
             )
         return original(lhs, rhs, *args, fuse_act=fuse_act, **kwargs)
 
+    _WRAPPERS.add(gmm_wrapper)
+    fused_moe_gmm.gmm_wrapper = gmm_wrapper
+
+
+def routed_gmm_tiling(*args, **kwargs) -> gmm_v2.TileSizes:
+    """gmm_v2's tiling with one more row bucket between the top two.
+
+    An EP rank's experts get ~384 routed rows each in an 8192-token step
+    (8192 x top-6 / 128 experts), just past the 3 x 128-row bucket, so most m
+    tiles of the mixed step paid for 512 rows. A fifth matmul variant at 448 rows
+    takes those groups; a sixth made every call ~13 us slower (code size).
+    """
+    tiles = gmm_v2.calculate_tiling(*args, **kwargs)
+    base = tiles.bucket_base
+    # 3.5 x base must stay a whole number of bf16 sublane tiles (16 rows).
+    if tiles.tile_m != 4 * base or base % 32:
+        return tiles
+    return dataclasses.replace(
+        tiles, bucket_rows=(base, 2 * base, 3 * base, 3 * base + base // 2, 4 * base)
+    )
+
+
+def patch_gmm_row_buckets() -> None:
+    """Tile the routed-expert GEMMs with `routed_gmm_tiling`."""
+    from vllm_torchtpu.layers.core import fused_moe_gmm
+
+    original = fused_moe_gmm.gmm_wrapper
+    # The combine-width wrapper may sit on top: look down the whole chain.
+    fn = original
+    while fn is not None:
+        if fn in _ROW_BUCKET_WRAPPERS:
+            return
+        fn = getattr(fn, "__wrapped__", None)
+
+    @functools.wraps(original)
+    def gmm_wrapper(*args, **kwargs):
+        kwargs.setdefault("tile_info", routed_gmm_tiling)
+        return original(*args, **kwargs)
+
+    _ROW_BUCKET_WRAPPERS.add(gmm_wrapper)
     _WRAPPERS.add(gmm_wrapper)
     fused_moe_gmm.gmm_wrapper = gmm_wrapper
 

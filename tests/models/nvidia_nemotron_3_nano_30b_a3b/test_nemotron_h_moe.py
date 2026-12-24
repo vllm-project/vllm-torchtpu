@@ -19,6 +19,7 @@ Each test installs its patch over a monkeypatched original, so the shared
 objects are restored afterwards.
 """
 
+import dataclasses
 from types import SimpleNamespace
 
 import jax
@@ -28,6 +29,7 @@ import pytest
 import torch
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.megablox import gmm_v2 as gmm_v2_module
 from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn
 from vllm_torchtpu.layers.adapter import fused_moe as fused_moe_module
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
@@ -223,6 +225,60 @@ def test_unpadded_input_width_is_a_width_the_combine_takes_as_is(
     monkeypatch.setattr(rgr_v2.pltpu, "get_tpu_info", tpu_info)
 
     assert rgr_v2.unpadded_input_width(hidden, rows, jnp.bfloat16) == width
+
+
+@pytest.mark.parametrize(
+    ("size_m", "size_k", "size_n", "bucket_rows"),
+    [
+        (6 * 8192, 2688, 1920, (128, 256, 384, 448, 512)),
+        (6 * 8192, 1920, 2688, (128, 256, 384, 448, 512)),
+        (6 * 64, 2688, 1920, None),
+        (6 * 16, 2688, 1920, None),
+    ],
+    ids=["mixed_up", "mixed_down", "three_buckets", "one_bucket"],
+)
+def test_routed_gmm_tiling_adds_a_448_row_bucket(
+    monkeypatch, size_m, size_k, size_n, bucket_rows
+):
+    monkeypatch.setattr(gmm_v2_module.pltpu, "get_tpu_info", _tpu7x_info)
+    dims = gmm_v2_module.Dimensions(
+        size_m=size_m,
+        size_k=size_k,
+        size_n=size_n,
+        size_group=16,
+        size_lhs_group=16,
+        size_lhs_sublane=16,
+    )
+    cfgs = gmm_v2_module.InputConfigs(None, size_k, jnp.bfloat16)
+    vmem = int(_tpu7x_info().vmem_capacity_bytes * 0.9)
+    stock = gmm_v2_module.calculate_tiling(dims, cfgs, cfgs, vmem)
+
+    tiles = moe.routed_gmm_tiling(dims, cfgs, cfgs, vmem)
+
+    assert tiles.bucket_rows == bucket_rows
+    assert dataclasses.replace(tiles, bucket_rows=None) == stock
+
+
+def test_patch_gmm_row_buckets_tiles_every_routed_gemm(monkeypatch):
+    calls = []
+
+    def fake_gmm(*args, **kwargs):
+        calls.append(kwargs.get("tile_info"))
+
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", fake_gmm)
+    monkeypatch.setattr(
+        fused_moe_gmm, "ragged_gather_reduce", rgr_v2.ragged_gather_reduce_v2
+    )
+    # patch.py's order: the combine-width wrapper first, then the row buckets.
+    moe.patch_gmm_combine_width()
+    moe.patch_gmm_row_buckets()
+    moe.patch_gmm_combine_width()  # repeat calls install nothing more
+    moe.patch_gmm_row_buckets()
+    lhs = jnp.zeros((8, 256), jnp.bfloat16)
+    fused_moe_gmm.gmm_wrapper(lhs, lhs, fuse_act="relu2_no_mul")
+    fused_moe_gmm.gmm_wrapper(lhs, lhs, fuse_act="relu2_no_mul", tile_info="mine")
+
+    assert calls == [moe.routed_gmm_tiling, "mine"]
 
 
 @pytest.mark.parametrize("use_ep", [False, True])

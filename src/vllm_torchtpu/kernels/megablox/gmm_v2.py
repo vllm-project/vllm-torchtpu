@@ -297,6 +297,9 @@ class TileSizes:
     tile_k: int
     tile_n: int
     bucket_base: int
+    # Row counts of the static matmul variants an m tile picks from (ascending,
+    # the last one tile_m); None means the multiples of bucket_base.
+    bucket_rows: tuple[int, ...] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -701,9 +704,7 @@ def inner_kernel(
         else:
             acc_ref[:acc_m] = acc
 
-    def run_matmul_step(bucket_idx: int):
-        bucket_m = cfgs.tiles.bucket_base * (bucket_idx + 1)
-
+    def run_matmul_step(bucket_m: int):
         @jax.named_scope(f"bm{bucket_m}_first_last")
         def matmul_first_last():
             _matmul(is_first_k_step=True, is_last_k_step=True, bucket_m=bucket_m)
@@ -736,10 +737,19 @@ def inner_kernel(
             # one bucket when K is split, and gmm_v2 rejects such explicit tiles.
             matmul_first_last()
 
-    branches = []
-    for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
-        branches.append(functools.partial(run_matmul_step, bucket_idx=bucket_idx))
-    bucket_idx = m_end_local // cfgs.tiles.bucket_base
+    bucket_rows = cfgs.tiles.bucket_rows
+    if bucket_rows is None:
+        branches = []
+        for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
+            bucket_m = cfgs.tiles.bucket_base * (bucket_idx + 1)
+            branches.append(functools.partial(run_matmul_step, bucket_m=bucket_m))
+        # An exact multiple of bucket_base takes the next variant up (rows
+        # past m_end_local are masked, so either variant gives the same rows).
+        bucket_idx = m_end_local // cfgs.tiles.bucket_base
+    else:
+        # The smallest variant that holds rows [0, m_end_local).
+        branches = [functools.partial(run_matmul_step, bucket_m=m) for m in bucket_rows]
+        bucket_idx = sum((m_end_local > m).astype(jnp.int32) for m in bucket_rows[:-1])
     lax.switch(bucket_idx, branches)
 
 
@@ -1509,6 +1519,23 @@ def gmm_v2(
 
     # Prepare block specs.
     rhs_scale_spec = rhs_bias_spec = rhs_global_scale_spec = None
+    if tiles.bucket_rows is not None:
+        rows = tiles.bucket_rows
+        if (
+            not rows
+            or list(rows) != sorted(set(rows))
+            or rows[-1] != tiles.tile_m
+            or any(m % dims.size_lhs_sublane for m in rows)
+        ):
+            raise ValueError(
+                f"bucket_rows {rows} must ascend to tile_m={tiles.tile_m} in "
+                f"multiples of {dims.size_lhs_sublane} rows"
+            )
+        if len(rows) > 1 and pl.cdiv(dims.size_k, tiles.tile_k) > 1:
+            raise NotImplementedError(
+                f"Partial-M buckets {rows} need a single K step, but "
+                f"tile_k={tiles.tile_k} splits size_k={dims.size_k}"
+            )
     if tiles.tile_m != tiles.bucket_base and pl.cdiv(dims.size_k, tiles.tile_k) > 1:
         raise NotImplementedError(
             f"Partial-M buckets (tile_m={tiles.tile_m}, bucket_base="

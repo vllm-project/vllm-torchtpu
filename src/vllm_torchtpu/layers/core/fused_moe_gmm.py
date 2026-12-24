@@ -23,7 +23,11 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
 )
-from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    calculate_tiling,
+    get_packing_factor,
+    gmm_v2,
+)
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
@@ -256,6 +260,7 @@ def gmm_wrapper(
     preferred_element_type=None,
     rhs_quant_dtype=None,
     padded_out_size_n=None,
+    tile_info=calculate_tiling,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -277,6 +282,7 @@ def gmm_wrapper(
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
         padded_out_size_n=padded_out_size_n,
+        tile_info=tile_info,
     )
 
 

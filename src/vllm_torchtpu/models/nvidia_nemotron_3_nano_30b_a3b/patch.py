@@ -37,6 +37,7 @@ def maybe_patch_nemotron_h(model_config: "ModelConfig | None" = None) -> bool | 
     moe.patch_fused_moe_non_gated_activation()
     moe.patch_unquantized_non_gated_w13()
     moe.patch_gmm_combine_width()
+    moe.patch_gmm_row_buckets()
     moe.patch_ragged_gather_reduce_v2()
     moe.patch_decode_tp_experts_forward()
     # Read when the attention layers' RPA v3 kernel is traced.

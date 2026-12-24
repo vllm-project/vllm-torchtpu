@@ -527,6 +527,44 @@ def test_gmm_padded_out_size_n_keeps_the_computed_columns():
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("fuse_act", [None, "relu2_no_mul"])
+def test_gmm_bucket_rows_match_the_default_buckets_bitwise(fuse_act):
+    """An extra 448-row variant computes the same rows as the 512-row bucket it
+    replaces. The groups land in every variant, one spans two m tiles, and the
+    offsets leave groups straddling sublane rows."""
+    _require_tpu()
+
+    in_size, out_size = 256, 384
+    sizes = [100, 200, 300, 390, 430, 500, 700, 13]
+    group_sizes = jnp.asarray(sizes, dtype=jnp.int32)
+    batch_size = sum(sizes) + 16
+    lhs_key, rhs_key = jax.random.split(jax.random.key(2))
+    lhs = jax.random.normal(lhs_key, (batch_size, in_size), jnp.bfloat16)
+    rhs = jax.random.normal(rhs_key, (len(sizes), in_size, out_size), jnp.bfloat16)
+    rhs = (rhs / 16).astype(jnp.bfloat16)
+
+    def run(bucket_rows):
+        tiles = TileSizes(
+            tile_m=512,
+            tile_k=in_size,
+            tile_n=out_size,
+            bucket_base=128,
+            bucket_rows=bucket_rows,
+        )
+        out = gmm_v2(
+            lhs,
+            rhs,
+            group_sizes,
+            fuse_act=fuse_act,
+            zero_initialize=False,
+            tile_info=tiles,
+        )
+        return out[: sum(sizes)]
+
+    _assert_bitwise_equal(run((128, 256, 384, 448, 512)), run(None))
+
+
+@pytest.mark.tpu_test
 def test_gmm_weight_quantized_block_larger_than_tile_k():
     _require_tpu()
 
@@ -976,6 +1014,25 @@ def test_gmm_v2_rejects_partial_m_buckets_with_split_k(monkeypatch):
             jnp.full((2,), 256, dtype=jnp.int32),
             maybe_quantize_lhs=False,
             tile_info=TileSizes(tile_m=256, tile_k=1024, tile_n=256, bucket_base=64),
+        )
+
+
+@pytest.mark.parametrize("bucket_rows", [(128, 448), (128, 520), (256, 128, 512)])
+def test_gmm_v2_rejects_bucket_rows_off_the_tile(monkeypatch, bucket_rows):
+    _validation_tpu_info(monkeypatch)
+    with pytest.raises(ValueError, match="bucket_rows"):
+        gmm_v2(
+            jnp.zeros((1024, 256), jnp.bfloat16),
+            jnp.zeros((2, 256, 256), jnp.bfloat16),
+            jnp.full((2,), 512, dtype=jnp.int32),
+            maybe_quantize_lhs=False,
+            tile_info=TileSizes(
+                tile_m=512,
+                tile_k=256,
+                tile_n=256,
+                bucket_base=128,
+                bucket_rows=bucket_rows,
+            ),
         )
 
 
