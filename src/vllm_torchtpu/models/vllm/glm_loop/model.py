@@ -291,7 +291,7 @@ class _GlmLoopSlotBuilder:
             # L40..41 on PP2 inheriting L38's Top-K from PP1). Keeping it
             # distinct from shared_buffer ensures Cycle 1 on this stage reuses
             # the exact saved Cycle 0 Top-K without re-transferring from PP1.
-            self.incoming_cycle0_buffer = torch.empty_like(shared_buffer)
+            self.incoming_cycle0_buffer = torch.full_like(shared_buffer, -1)
             self.current_buffer = self.incoming_cycle0_buffer
         else:
             self.current_buffer = shared_buffer
@@ -321,7 +321,7 @@ class _GlmLoopSlotBuilder:
             # Every Cycle 0 full-indexer anchor owns a dedicated buffer so
             # subsequent anchors do not overwrite its Top-K before Cycle 1 runs.
             buffer = (
-                torch.empty_like(self.shared_buffer)
+                torch.full_like(self.shared_buffer, -1)
                 if layout.is_cycle0_slot(slot)
                 else self.shared_buffer
             )

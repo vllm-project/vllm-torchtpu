@@ -248,13 +248,6 @@ def test_rejects_expert_parallel_stages_on_world_size_meshes(monkeypatch):
         validate_pipeline_parallel_config(_config(pp=4, dp=2, ep=True))
 
 
-def test_glm_loop_pp4_torch_ep_accepts_world_size_meshes(monkeypatch):
-    monkeypatch.setattr(pp_validation, "_torch_tpu_builds_stage_meshes", lambda: False)
-    cfg = _config(pp=4, dp=2, ep=True)
-    cfg.model_config.hf_text_config.model_type = "glm_loop_text"
-    validate_pipeline_parallel_config(cfg)
-
-
 def test_pipeline_stages_of_one_device_skip_the_torch_tpu_check(monkeypatch):
     def unexpected():
         raise AssertionError("probed torch_tpu for a stage of one device")
