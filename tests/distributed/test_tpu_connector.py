@@ -10610,8 +10610,8 @@ class TestStage3TransferGroupsAndRegisterAhead:
         consumer4.vllm_config.parallel_config.decode_context_parallel_size = 2
         consumer4._stage3_grouped_prefix_loads = True
         consumer4._stage3_transfer_groups = (
-            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
-            _Stage3TransferGroup(cache_group_index=1, page_tokens=16),
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=8),
+            _Stage3TransferGroup(cache_group_index=1, page_tokens=8),
         )
         req4 = _make_req("grp-fail-dcp", dcp_size=2)
         req4.num_prompt_tokens = 64
@@ -10619,10 +10619,16 @@ class TestStage3TransferGroupsAndRegisterAhead:
         req4.kv_transfer_params["num_tokens"] = 64
         blocks4 = MagicMock()
         blocks4.get_block_ids.return_value = ([10, 11, 12, 13], [20, 21, 22, 23])
-        consumer4.update_state_after_alloc(req4, blocks4, 32)
+        with patch(f"{_MOD}.logger") as mock_logger:
+            consumer4.update_state_after_alloc(req4, blocks4, 32)
         fail4 = consumer4.reqs_to_load["grp-fail-dcp"]
         assert fail4.fail_only is True
-        assert fail4.local_block_ids == [11, 12, 13]
+        assert fail4.local_block_ids == [12, 13]
+        assert any(
+            "DCP=1" in str(arg)
+            for call in mock_logger.error.call_args_list
+            for arg in call.args
+        )
 
     def test_grouped_load_wire_args_uses_custom_destination_pages_and_dst_skip_bytes(
         self,

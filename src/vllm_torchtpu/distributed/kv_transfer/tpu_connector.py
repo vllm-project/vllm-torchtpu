@@ -570,7 +570,6 @@ class _Stage3LoweredSend:
     group_ids: tuple[tuple[int, ...], ...] = ()
 
 
-
 def _get_extra_config(vllm_config: VllmConfig) -> dict[str, Any]:
     config = vllm_config.kv_transfer_config
     if config is None:
@@ -1591,7 +1590,16 @@ class TPURaidenConnectorScheduler:
         def _incomplete_pages(
             ids: list[int], group: _Stage3TransferGroup
         ) -> str | None:
-            want = group.page_count(num_tokens)
+            logical_page_tokens = (
+                group.page_tokens * dcp_size
+                if grouped and not group.request_state
+                else group.page_tokens
+            )
+            want = (
+                group.page_count(num_tokens)
+                if group.request_state
+                else (num_tokens + logical_page_tokens - 1) // logical_page_tokens
+            )
             if request_state_groups and (
                 any(type(page) is not int or page <= 0 for page in ids)
                 or len(set(ids)) != len(ids)
@@ -1603,7 +1611,7 @@ class TPURaidenConnectorScheduler:
                 "Stage-3 FA resharding requires the complete destination "
                 "page set (prefix-suffix pulls are unsupported): "
                 f"blocks={len(ids)}, expected={want}, "
-                f"num_tokens={num_tokens}, page_tokens={group.page_tokens}"
+                f"num_tokens={num_tokens}, page_tokens={logical_page_tokens}"
             )
 
         def _destination(group: _Stage3TransferGroup) -> list[int] | None:
