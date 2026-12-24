@@ -22,6 +22,7 @@ import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.ssd_scan import (
+    RAGGED_SSD_CHUNK_SIZE,
     mamba2_decode_fits_vmem,
     mamba2_decode_state_fits_resident,
     mamba2_decode_step,
@@ -134,12 +135,12 @@ def _use_ragged_ssd(
     head_dim: int,
     n_groups: int,
     d_state: int,
-    chunk_size: int,
     dtype: jax.typing.DTypeLike,
     state_dtype: jax.typing.DTypeLike,
     interpret: bool,
 ) -> bool:
     """Whether the prefill scan runs ``ragged_ssd_pallas`` (static shapes)."""
+    chunk_size = RAGGED_SSD_CHUNK_SIZE
     if not ragged_ssd_supported(
         num_heads, head_dim, n_groups, d_state, chunk_size, dtype, state_dtype
     ):
@@ -319,7 +320,7 @@ def run_jax_mamba_mixer_local(
             n_groups=n_groups,
             d_state=d_state,
             num_out_states=k_cap,
-            chunk_size=chunk_size,
+            chunk_size=RAGGED_SSD_CHUNK_SIZE,
             interpret=interpret,
         )
         return final_states, y_final.astype(j_projected_states.dtype)
@@ -391,7 +392,6 @@ def run_jax_mamba_mixer_local(
             head_dim=head_dim,
             n_groups=n_groups,
             d_state=d_state,
-            chunk_size=chunk_size,
             dtype=j_projected_states.dtype,
             state_dtype=recurrent_state.dtype,
             interpret=interpret,

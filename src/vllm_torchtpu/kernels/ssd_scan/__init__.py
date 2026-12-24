@@ -20,6 +20,7 @@ from vllm_torchtpu.kernels.ssd_scan.mamba2_decode import (
     mamba2_decode_vmem_bytes,
 )
 from vllm_torchtpu.kernels.ssd_scan.ssd_ragged import (
+    RAGGED_SSD_CHUNK_SIZE,
     ragged_ssd_fits_vmem,
     ragged_ssd_pallas,
     ragged_ssd_supported,
@@ -32,6 +33,7 @@ from vllm_torchtpu.kernels.ssd_scan.ssd_scan import (
 )
 
 __all__ = [
+    "RAGGED_SSD_CHUNK_SIZE",
     "chunk_recurrence_pallas",
     "chunk_scan_pallas",
     "chunk_state_pallas",

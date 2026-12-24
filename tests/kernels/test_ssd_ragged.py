@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.ssd_scan import (
+    RAGGED_SSD_CHUNK_SIZE,
     ragged_ssd_fits_vmem,
     ragged_ssd_pallas,
     ragged_ssd_supported,
@@ -108,6 +109,11 @@ def _case(
         ([3, 0, 90, 30], 128, 64, 1),
         ([1, 1, 150, 90], 256, 128, 1),
         ([2, 70, 60], 132, 64, 2),
+        # the layers' chunk: decode rows, sequences over several chunks and
+        # grid steps, a ragged tail
+        ([1, 1, 1, 700, 1500, 300], 2560, RAGGED_SSD_CHUNK_SIZE, 1),
+        # the layers' chunk on a small token bucket
+        ([1, 1, 5], 16, RAGGED_SSD_CHUNK_SIZE, 1),
     ],
 )
 def test_ragged_ssd_matches_sequential_reference(lens, num_tokens, chunk_size, groups):
@@ -181,7 +187,7 @@ def test_ragged_ssd_supported():
 def test_ragged_ssd_vmem_bytes_grows_with_heads():
     small = ragged_ssd_vmem_bytes(8, 64, 1, 128, 64)
     assert ragged_ssd_fits_vmem(small, 64 << 20)
-    assert ragged_ssd_vmem_bytes(64, 64, 8, 128, 64) > 8 * small - (1 << 20)
+    assert ragged_ssd_vmem_bytes(64, 64, 8, 128, 64) > 7 * small
     assert not ragged_ssd_fits_vmem(
         ragged_ssd_vmem_bytes(128, 64, 8, 128, 64), 64 << 20
     )

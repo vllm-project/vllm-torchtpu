@@ -80,7 +80,6 @@ def test_ragged_prefill_matches_chunked_path(monkeypatch):
         head_dim=P,
         n_groups=G,
         d_state=N,
-        chunk_size=64,
         dtype=jnp.bfloat16,
         state_dtype=jnp.float32,
         interpret=True,
