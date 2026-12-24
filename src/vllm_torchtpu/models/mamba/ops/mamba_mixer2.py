@@ -151,8 +151,11 @@ def _states_from_hpn(states: jax.Array) -> jax.Array:
 def _sublane_tiles(states: jax.Array) -> jax.Array:
     """``(k, N, H * P)`` states as ``(k, N / 8, 8, H * P)``, a bitcast: XLA's
     SparseCore scatter offload stages each update row whole, and a 3-D row
-    of the transposed state does not fit its tile memory."""
+    of the transposed state does not fit its tile memory. States whose N is
+    not a multiple of 8 stay as they are."""
     k, d_state, hp = states.shape
+    if d_state % 8:
+        return states
     return states.reshape(k, d_state // 8, 8, hp)
 
 

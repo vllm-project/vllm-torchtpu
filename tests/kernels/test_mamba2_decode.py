@@ -137,6 +137,7 @@ def _step(proj, conv, ssm, w, b, heads, n, reads, slots, *, n_groups, state_resi
         (16, 5, 1),
         (16, 1, 1),
         (8, 8, 2),
+        (32, 20, 2),  # several blocks of two groups
     ],
 )
 def test_decode_step_matches_reference(num_rows, n, n_groups, state_resident):
