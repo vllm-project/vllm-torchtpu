@@ -387,7 +387,6 @@ def _call(
     )
 
 
-
 def score_key(score, col):
     """A positive 31-bit key per (bf16-valued f32 score, shard column < 2**15):
     the score's bf16 order bits (-0 as +0, so equal scores give equal keys)
@@ -440,7 +439,9 @@ def _call_fast(
         load_sem,
         lg_sem,
         e_sem,
-        *xs,  # keys: key_sem, start_sem, starts; else send_v, recv_v, send_sem, recv_sem
+        # keys: key_sem, start_sem, starts; pairs: send_v, recv_v, send_sem,
+        # recv_sem
+        *xs,
     ):
         me = rank_ref[0]
 

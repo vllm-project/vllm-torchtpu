@@ -256,4 +256,6 @@ def test_score_keys_pick_the_pair_winner():
             ci = col[s] + starts[s]
             take = (score[s] > wm) | ((score[s] == wm) & (ci < wi))
             wm, wi = jnp.where(take, score[s], wm), jnp.where(take, ci, wi)
-        np.testing.assert_array_equal(np.asarray(bg), np.asarray(wi), err_msg=str(trial))
+        np.testing.assert_array_equal(
+            np.asarray(bg), np.asarray(wi), err_msg=str(trial)
+        )
