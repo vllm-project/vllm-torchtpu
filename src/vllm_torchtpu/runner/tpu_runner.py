@@ -3458,6 +3458,11 @@ class TPUModelRunner(GPUModelRunner):
             if self._pre_async_results is not None
             else None
         )
+        cur_input_indices, pre_next_tokens_indices = (
+            self._prepare_async_token_substitution_indices(
+                start_index, num_reqs, num_scheduled_tokens_per_req, previous_positions
+            )
+        )
         # Speculative decoding metadata.
         spec_decode_metadata = None
         if self.speculative_config:
@@ -3476,14 +3481,15 @@ class TPUModelRunner(GPUModelRunner):
                         num_draft_tokens,
                         self.query_start_loc_np[1 : num_reqs + 1],
                         padded_num_reqs,
+                        # Re-read from the substituted device input ids
+                        # (_extract_verified_drafts), as their host copy holds
+                        # placeholders.
+                        drafts_on_device=bool(
+                            self.scheduler_config.async_scheduling
+                            and len(cur_input_indices) > 0
+                        ),
                     )
                 )
-
-        cur_input_indices, pre_next_tokens_indices = (
-            self._prepare_async_token_substitution_indices(
-                start_index, num_reqs, num_scheduled_tokens_per_req, previous_positions
-            )
-        )
         packed_step = None
         if spec_decode_metadata is not None and self.scheduler_config.async_scheduling:
             packed_step = self._upload_packed_spec_decode_step(
@@ -5015,6 +5021,8 @@ class TPUModelRunner(GPUModelRunner):
         Returns the rejection sampler's [num_reqs, 1 + num_spec_tokens]
         selected tokens for the chunk.
         """
+        # Set by get_spec_decode_metadata, or by the device re-read of the drafts.
+        assert md.draft_token_ids is not None
         min_toks = min_toks or {}
         min_tokens_rows = None
         if min_toks and any(cur_start_idx <= i < cur_end_idx for i in min_toks):
