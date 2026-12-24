@@ -341,7 +341,10 @@ def _mamba2_decode_resident_kernel(
     ssm_out_ref,
     written_ref,  # SMEM i32[S]: whether a live row wrote the slot
     unwritten_ref,  # SMEM i32[S]: the slots no live row wrote
-    bc_ref,  # VMEM f32[N, 2 * G * _BLOCK_ROWS * _LANES]: B, C over lanes
+    bc_ref,  # VMEM f32[N, R / 8 * 2 * G * _BLOCK_ROWS * _LANES]: B, C over lanes
+    xdt_ref,  # VMEM f32[R, H * P]: dt * x
+    decay_ref,  # VMEM f32[R, H * P]
+    x_ref,  # VMEM f32[R, H * P]: the conv output's x, for the D skip
     *,
     x_off: int,
     dt_off: int,
@@ -352,15 +355,19 @@ def _mamba2_decode_resident_kernel(
     """``_mamba2_decode_kernel`` with both caches whole in VMEM.
 
     Each row's conv window and state are read from its slot and written back
-    to it with vector loads and stores. Blocks past ``n`` are skipped; rows
-    past ``n`` in a live block compute on their slot's state and store
-    nothing.
+    to it with vector loads and stores. The conv and the update inputs of
+    every block come first, in straight-line code, so their latency chains
+    (the window gathers, the MXU broadcast) overlap one another rather than
+    each holding up its block's state rows. Blocks past ``n`` are skipped in
+    the state loop; rows past ``n`` in a live block compute on their slot's
+    state and store nothing.
     """
     num_rows = proj_ref.shape[0]
     num_slots, d_state, hp = ssm_in_ref.shape
     head_dim = hp // n_heads
     hist, _, conv_dim = conv_in_ref.shape
     n = meta_ref[0]
+    bc_width = 2 * n_groups * _BLOCK_ROWS * _LANES
 
     def slot(k):
         return meta_ref[1 + num_rows + k]
@@ -368,20 +375,22 @@ def _mamba2_decode_resident_kernel(
     def writes(k):
         return (k < n) & (slot(k) >= 0)
 
+    def carried(k):
+        return (k < n) & (meta_ref[1 + k] != 0)
+
     w = conv_w_ref[...].astype(jnp.float32)
     bias = conv_b_ref[...].astype(jnp.float32)
     a_h, d_h, dt_bias = head_ref[0:1], head_ref[1:2], head_ref[2:3]
     d_lanes = _per_head_lanes(d_h, head_dim)
 
-    def block(b, carry):
-        row0 = pl.multiple_of(b * _BLOCK_ROWS, _BLOCK_ROWS)
-        ks = [row0 + r for r in range(_BLOCK_ROWS)]
+    for b in range(num_rows // _BLOCK_ROWS):
+        rows = slice(b * _BLOCK_ROWS, (b + 1) * _BLOCK_ROWS)
+        ks = range(rows.start, rows.stop)
         # A row with no slot reads slot 0; a row that writes no state masks
         # its stores. No row needs a value this call stores, so loads come
         # from the input refs and need not wait for the stores.
         slots = [jnp.maximum(slot(k), 0) for k in ks]
-        carried = [(k < n) & (meta_ref[1 + k] != 0) for k in ks]
-        proj = proj_ref[pl.ds(row0, _BLOCK_ROWS), :].astype(jnp.float32)
+        proj = proj_ref[rows, :].astype(jnp.float32)
         x_new = proj[:, x_off : x_off + conv_dim]
         dt = jax.nn.softplus(proj[:, dt_off : dt_off + n_heads] + dt_bias)
 
@@ -390,8 +399,8 @@ def _mamba2_decode_resident_kernel(
         window = [
             jnp.concatenate(
                 [
-                    jnp.where(carried[r], conv_in_ref[j, pl.ds(slots[r], 1), :], 0.0)
-                    for r in range(_BLOCK_ROWS)
+                    jnp.where(carried(k), conv_in_ref[j, pl.ds(s, 1), :], 0.0)
+                    for k, s in zip(ks, slots)
                 ],
                 axis=0,
             )
@@ -405,27 +414,37 @@ def _mamba2_decode_resident_kernel(
             acc = jax.nn.silu(acc)
         xc = acc.astype(proj_ref.dtype).astype(jnp.float32)
         new_window = [*window[1:], x_new]
-        for r, k in enumerate(ks):
+        for r, (k, s) in enumerate(zip(ks, slots)):
             for j in range(hist):
                 pltpu.store(
-                    conv_out_ref.at[pl.ds(j, 1), pl.ds(slots[r], 1)],
+                    conv_out_ref.at[pl.ds(j, 1), pl.ds(s, 1)],
                     new_window[j][None, r : r + 1],
                     mask=jnp.full((1, 1, conv_dim), writes(k)),
                 )
-        live = row0 + jax.lax.broadcasted_iota(jnp.int32, (_BLOCK_ROWS, 1), 0) < n
-        xdt, decay = _block_update_inputs(
+        live = rows.start + jax.lax.broadcasted_iota(jnp.int32, (_BLOCK_ROWS, 1), 0) < n
+        xdt_ref[rows], decay_ref[rows] = _block_update_inputs(
             xc,
             dt,
             a_h,
             live,
-            bc_ref,
+            bc_ref.at[:, b * bc_width : (b + 1) * bc_width],
             head_dim=head_dim,
             n_groups=n_groups,
             d_state=d_state,
         )
+        x_ref[rows] = xc[:, :hp]
+
+    def block(b, carry):
+        row0 = pl.multiple_of(b * _BLOCK_ROWS, _BLOCK_ROWS)
+        ks = [row0 + r for r in range(_BLOCK_ROWS)]
+        slots = [jnp.maximum(slot(k), 0) for k in ks]
+        rows = pl.ds(row0, _BLOCK_ROWS)
+        xdt = xdt_ref[rows]
+        decay = decay_ref[rows]
+        bc_block = bc_ref.at[:, pl.ds(pl.multiple_of(b * bc_width, bc_width), bc_width)]
 
         def load(r, lanes):
-            return jnp.where(carried[r], ssm_in_ref[slots[r], :, lanes], 0.0)
+            return jnp.where(carried(ks[r]), ssm_in_ref[slots[r], :, lanes], 0.0)
 
         def store(r, lanes, value):
             pltpu.store(
@@ -441,14 +460,15 @@ def _mamba2_decode_resident_kernel(
                 functools.partial(store, r),
                 xdt,
                 decay,
-                bc_ref,
+                bc_block,
                 n_groups=n_groups,
                 rows=_BLOCK_ROWS,
             )
             for r in range(_BLOCK_ROWS)
         ]
-        y_ref[pl.ds(row0, _BLOCK_ROWS), :] = jnp.where(
-            live, jnp.concatenate(y_rows, axis=0) + d_lanes * xc[:, :hp], 0.0
+        live = row0 + jax.lax.broadcasted_iota(jnp.int32, (_BLOCK_ROWS, 1), 0) < n
+        y_ref[rows, :] = jnp.where(
+            live, jnp.concatenate(y_rows, axis=0) + d_lanes * x_ref[rows], 0.0
         )
         return carry
 
@@ -503,17 +523,20 @@ def mamba2_decode_vmem_bytes(
     rows = pl.cdiv(num_rows, _BLOCK_ROWS) * _BLOCK_ROWS
     conv_row = hist * conv_dim * 4
     ssm_row = d_state * hp * 4
-    # B and C over a vreg's lanes: the scratch and the product's result.
-    bc = 2 * (2 * n_groups * _BLOCK_ROWS * _LANES) * d_state * 4
+    # A block's B and C over a vreg's lanes.
+    bc = 2 * n_groups * _BLOCK_ROWS * _LANES * d_state * 4
     if state_resident:
+        # XLA keeps this much VMEM free around the call, which moves what it
+        # keeps in VMEM around the layer: the bound is held close (with 32 rows
+        # and both caches staged the call compiles from 25 MiB).
         return (
             rows * row_width * jnp.dtype(proj_dtype).itemsize  # proj
-            + rows * hp * 4  # y
+            + 4 * rows * hp * 4  # y; dt * x, decay and x of every row
             # The caches, twice: a cache XLA leaves in HBM is staged into the
             # call's VMEM with separate input and output buffers.
             + 2 * num_slots * (ssm_row + conv_row)
-            + bc
-            + 4 * _BLOCK_ROWS * ssm_row  # the state of a few rows in flight
+            + rows // _BLOCK_ROWS * bc  # every block's B and C
+            + _BLOCK_ROWS * ssm_row  # spills of a block's rows
             + 4 * conv_dim * 4  # weight and bias, upper bound
         )
     return (
@@ -522,7 +545,7 @@ def mamba2_decode_vmem_bytes(
         + (_RING * _BLOCK_ROWS + 1) * ssm_row  # state ring, zero state
         # Window ring; the (K - 1, 1, conv_dim) zero window pads to 8 sublanes.
         + (_RING * _BLOCK_ROWS + 8) * conv_row
-        + bc
+        + 2 * bc  # the scratch and the product's result
         + 4 * conv_dim * 4  # weight and bias, upper bound
     )
 
@@ -733,7 +756,16 @@ def _mamba2_decode_resident_step(
             in_specs=[pl.BlockSpec(memory_space=vmem)] * 6,
             out_specs=[pl.BlockSpec(memory_space=vmem)] * 3,
             scratch_shapes=[pltpu.SMEM((num_slots,), jnp.int32)] * 2
-            + [pltpu.VMEM((d_state, 2 * n_groups * _BLOCK_ROWS * _LANES), jnp.float32)],
+            + [
+                pltpu.VMEM(
+                    (
+                        d_state,
+                        num_rows // _BLOCK_ROWS * 2 * n_groups * _BLOCK_ROWS * _LANES,
+                    ),
+                    jnp.float32,
+                ),
+            ]
+            + [pltpu.VMEM((num_rows, hp), jnp.float32)] * 3,
         ),
         # Operand indices count the scalar-prefetch operand.
         input_output_aliases={5: 1, 6: 2},

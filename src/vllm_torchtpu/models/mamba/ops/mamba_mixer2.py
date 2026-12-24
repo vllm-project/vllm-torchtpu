@@ -148,6 +148,14 @@ def _states_from_hpn(states: jax.Array) -> jax.Array:
     return jnp.transpose(states, (0, 3, 1, 2)).reshape(k, d_state, n_heads * head_dim)
 
 
+def _sublane_tiles(states: jax.Array) -> jax.Array:
+    """``(k, N, H * P)`` states as ``(k, N / 8, 8, H * P)``, a bitcast: XLA's
+    SparseCore scatter offload stages each update row whole, and a 3-D row
+    of the transposed state does not fit its tile memory."""
+    k, d_state, hp = states.shape
+    return states.reshape(k, d_state // 8, 8, hp)
+
+
 def _tap_major(conv_state: jax.Array) -> jax.Array:
     """``(S, K - 1, D)`` conv cache as ``(K - 1, S, D)``: TPU lays the cache out
     tap-major (its ``K - 1`` rows would pad a tile), so this swap is a bitcast
@@ -456,12 +464,12 @@ def run_jax_mamba_mixer_local(
         new_conv_state, out_conv = _conv()
         new_states_compact, Y_final = ssm_fn(out_conv)
         updated_recurrent_state = scatter_mamba_states(
-            recurrent_state,
+            _sublane_tiles(recurrent_state),
             compact_slots,
             compact_valid_slot,
-            new_states_compact,
+            _sublane_tiles(new_states_compact),
             num_active=meta.num_nonempty_seqs,
-        )
+        ).reshape(recurrent_state.shape)
         return new_conv_state, updated_recurrent_state, Y_final
 
     def _kernel_decode_step() -> tuple[jax.Array, jax.Array, jax.Array]:
