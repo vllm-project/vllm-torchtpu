@@ -56,7 +56,9 @@ example:
 
 The hash block size and hash lookahead are non-negative token counts (both
 default to `0`). A zero block size disables alignment. For speculative decoding
-decoders that hash lookahead tokens (for example MTP), set
+decoders that hash lookahead tokens (for example MTP/EAGLE, where vLLM derives
+`num_hash_lookahead_tokens` from `--speculative-config`, e.g. `1` for EAGLE/MTP
+and `0` without speculative decoding), set
 `destination_num_hash_lookahead_tokens` to match the decoder's
 `num_hash_lookahead_tokens`. The legacy `destination_drop_eagle_block` option
 is no longer supported on vLLM v0.35+ and must be omitted or `false`.

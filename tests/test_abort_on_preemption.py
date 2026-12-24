@@ -32,7 +32,7 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.engine import FinishReason
+from vllm.v1.engine import EngineCoreEventType, FinishReason
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -273,6 +273,9 @@ def test_last_request_finishes_from_zero_token_preemption_step(
     assert terminal.request_id == request.request_id
     assert terminal.new_token_ids == []
     assert terminal.finish_reason == FinishReason.ERROR
+    assert request.num_preemptions == 1
+    assert terminal.events is not None
+    assert any(event.type == EngineCoreEventType.PREEMPTED for event in terminal.events)
     assert terminal.kv_transfer_params is not None
     assert terminal.kv_transfer_params["kv_transfer_error"]["status_name"] == (
         "model.KVCachePreempt"

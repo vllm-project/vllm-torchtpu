@@ -30,7 +30,7 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilde
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import compute_hbm_budget, synchronize_tensors
 
-from .attention import Qwen4ExpQSABackend, qsa_layer_config
+from .attention import Qwen4ExpQSABackend
 from .config import mamba_layer_config, native_cache_capacity, native_cache_specs
 
 logger = init_logger(__name__)
@@ -64,10 +64,8 @@ class Qwen4ExpCache:
                 self.specs[base + ".self_attn"] = layer.self_attn.get_kv_cache_config(
                     runner.vllm_config
                 )
-                for role, spec in layer.self_attn.get_auxiliary_cache_specs().items():
-                    self.specs[base + ".self_attn." + role] = qsa_layer_config(
-                        role, spec
-                    )
+                for role, cfg in layer.self_attn.get_auxiliary_cache_specs().items():
+                    self.specs[base + ".self_attn." + role] = cfg
             if layer.ple is not None:
                 self.specs[base + ".ple"] = mamba_layer_config(
                     runner.vllm_config,

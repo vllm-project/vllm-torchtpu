@@ -134,7 +134,7 @@ def native_cache_specs(cfg) -> dict[str, KVCacheLayerConfig]:
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    from .attention import get_qsa_cache_specs, qsa_layer_config
+    from .attention import get_qsa_cache_specs
     from .ple_geometry import ple_state_shape
 
     t = cfg.model_config.hf_text_config
@@ -144,12 +144,9 @@ def native_cache_specs(cfg) -> dict[str, KVCacheLayerConfig]:
     specs: dict[str, KVCacheLayerConfig] = {}
 
     def add_qsa(prefix):
-        specs[prefix + ".self_attn"] = qsa_layer_config("main", main)
+        specs[prefix + ".self_attn"] = main
         specs.update(
-            {
-                prefix + ".self_attn." + role: qsa_layer_config(role, spec)
-                for role, spec in auxiliary.items()
-            }
+            {prefix + ".self_attn." + role: cfg for role, cfg in auxiliary.items()}
         )
 
     for index, layer_type in enumerate(t.layer_types):

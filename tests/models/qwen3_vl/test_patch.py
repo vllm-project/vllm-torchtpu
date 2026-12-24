@@ -211,6 +211,7 @@ def test_maybe_patch_qwen3_vl_hf_text_keeps_video_outputs(
     monkeypatch.setattr(tokenizer_cls, "__call__", tokenize)
     want = run()
     calls = len(tokenized)
+    assert calls > 0
     assert patch.maybe_patch_qwen3_vl_hf_text(model_config) is None
     got = run()
     # Both the video call (via call_hf_processor) and the non-video image call

@@ -330,8 +330,9 @@ class VllmCompressorStateCache(CompressorStateCache):
         # small default at construction time -- the platform's DSv4 override
         # is not visible on any config reachable from a submodule constructor
         # -- and at that size every mode's state page floors to zero rows.
-        # `get_kv_cache_spec` recomputes it from the finalized config, which
-        # runs before `_build_compressor_op` bakes it into the kernel.
+        # `get_kv_cache_config` / `_build_state_entry` recomputes it from the
+        # finalized config, which runs before `_build_compressor_op` bakes it
+        # into the kernel.
 
     def _derive_block_size(self, kv_cache_block_size: int) -> int:
         """State tokens per page of the array that hosts this state.

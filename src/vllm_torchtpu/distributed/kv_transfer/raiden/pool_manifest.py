@@ -491,16 +491,21 @@ def gdn_state_unit_bytes(manifest: PoolManifest) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+def _layer_spec_in_group(group: Any, layer_name: str) -> Any:
+    """Look up `layer_name` in `group`'s per-layer spec map, or raise."""
+    specs = group_named_specs(group)
+    if layer_name not in specs:
+        raise ManifestError(
+            f"layer {layer_name} is missing from its cache group's "
+            f"spec map (has {sorted(specs)})"
+        )
+    return specs[layer_name]
+
+
 def _group_spec_for_layer(kv_cache_groups: Sequence[Any], layer_name: str) -> Any:
     for group in kv_cache_groups:
         if layer_name in group.layer_names:
-            specs = group_named_specs(group)
-            if layer_name not in specs:
-                raise ManifestError(
-                    f"layer {layer_name} is missing from its cache group's "
-                    f"spec map (has {sorted(specs)})"
-                )
-            return specs[layer_name]
+            return _layer_spec_in_group(group, layer_name)
     raise ManifestError(f"layer {layer_name} is in no kv cache group")
 
 
@@ -1473,13 +1478,7 @@ def _dsv4_layer_spec(group: Any, layer_name: str) -> Any:
     look up `layer_name` in the group's per-layer spec map (mirroring the
     `_per_layer_spec` unwrap in `KVCacheManager.initialize_kv_cache`).
     """
-    specs = group_named_specs(group)
-    if layer_name not in specs:
-        raise ManifestError(
-            f"DSv4 layer {layer_name} is not in its own cache group's "
-            f"spec map (has {sorted(specs)})"
-        )
-    return specs[layer_name]
+    return _layer_spec_in_group(group, layer_name)
 
 
 def _dsv4_spec_field(spec: Any, field: str, layer_name: str) -> int:

@@ -23,6 +23,10 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
 )
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
 
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import q4exp_text_config
@@ -83,21 +87,25 @@ def test_native_groups_last_blocks_and_real_capacity(
         cache_dtype=dtype,
         get_kv_cache_config=lambda cfg: Qwen4ExpQSA.get_kv_cache_config(qsa, cfg),
         get_auxiliary_cache_specs=lambda: {
-            "compressed_k": MLAAttentionSpec(
-                block_size=128,
-                num_kv_heads=1,
-                head_size=128,
-                state_content_bytes=256,
-                dtype=torch.bfloat16,
-                tokens_per_state=4,
+            "compressed_k": FullAttentionManager.layer_config(
+                MLAAttentionSpec(
+                    block_size=128,
+                    num_kv_heads=1,
+                    head_size=128,
+                    state_content_bytes=256,
+                    dtype=torch.bfloat16,
+                    tokens_per_state=4,
+                )
             ),
-            "raw_ring": AttentionSpec(
-                block_size=4,
-                num_kv_heads=1,
-                head_size=132,
-                head_size_v=0,
-                dtype=torch.bfloat16,
-                page_size_padded=8192,
+            "raw_ring": CircularBufferManager.layer_config(
+                AttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=132,
+                    head_size_v=0,
+                    dtype=torch.bfloat16,
+                    page_size_padded=8192,
+                )
             ),
         },
     )

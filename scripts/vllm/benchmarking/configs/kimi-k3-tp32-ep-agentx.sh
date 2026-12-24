@@ -21,8 +21,9 @@
 # the traces against it. Derived from kimi-k3-tp32-ep.sh; differences:
 #   - long context: MAX_MODEL_LEN 131072; the aiperf client filters traces above
 #     it, so that choice decides which traces are replayed at all
-#   - prefix caching off by default (the -apc variant turns it on, which on
-#     the hybrid KDA+MLA model aligns Mamba state to the block size)
+#   - prefix caching off by default (toggle ENABLE_PREFIX_CACHING / APC_ARGS
+#     below to turn it on, which on the hybrid KDA+MLA model aligns Mamba state
+#     to the block size)
 #   - throughput regime: MAX_NUM_SEQS = 2 x AGENTX_CONC_LIST's top concurrency,
 #     batched tokens 8192, gpu-memory-utilization 0.85 (0.7 leaves ~3 GiB/rank
 #     of KV, far too little for concurrent 128k contexts)

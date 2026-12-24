@@ -73,7 +73,6 @@ from vllm_torchtpu.additional_config_flags import (
 )
 from vllm_torchtpu.core.kv_cache_compat import (
     KVCacheGroupEntry,
-    KVCacheLayerEntry,
     get_mamba_num_speculative_blocks,
     get_sliding_window,
     group_block_size,
@@ -305,11 +304,9 @@ def _stage3_recycled_transfer_pages(
     )
 
 
-def _stage3_group_window_tokens(
-    group_or_spec: KVCacheGroupEntry | KVCacheLayerEntry,
-) -> int | None:
+def _stage3_group_window_tokens(group: KVCacheGroupEntry) -> int | None:
     """The sliding window of a cache group, or None if it is full attention."""
-    window = get_sliding_window(group_or_spec)
+    window = get_sliding_window(group)
     return int(window) if window else None
 
 

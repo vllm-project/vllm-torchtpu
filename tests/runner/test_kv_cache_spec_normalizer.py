@@ -16,6 +16,7 @@ import torch
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -24,6 +25,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from vllm_torchtpu.kv_cache_materializer import compresses_rows
 from vllm_torchtpu.kv_cache_spec_normalizer import normalize_kv_cache_specs_for_tpu
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
@@ -213,6 +215,60 @@ def test_hybrid_specs_use_uniform_page_size_when_unified_enabled(
 
     assert norm_attn.page_size_bytes == norm_mamba.page_size_bytes
     assert norm_mamba.page_size_padded == norm_attn.page_size_bytes
+
+
+def test_compresses_rows_distinguishes_sliding_window_and_full_attention_configs():
+    """`compresses_rows` and `normalize_kv_cache_specs_for_tpu` check the
+    manager policy on `KVCacheLayerConfig`, so a sliding-window layer with
+    `tokens_per_state > 1` is not misclassified as row-compressing full
+    attention."""
+    sw_entry = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            tokens_per_state=2,
+        ),
+        sliding_window=128,
+    )
+    fa_entry = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+        )
+    )
+    assert compresses_rows(sw_entry) is False
+    assert compresses_rows(fa_entry) is False
+
+    normalized = normalize_kv_cache_specs_for_tpu(
+        {"sw": sw_entry, "fa": fa_entry},
+        torch.bfloat16,
+        attention_backend=PallasAttentionBackend,
+        enable_unified_kv_layout=False,
+    )
+    assert isinstance(normalized["sw"], KVCacheLayerConfig)
+    assert normalized["sw"].manager_config.manager_cls is SlidingWindowManager
+
+    compressed_fa_entry = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            tokens_per_state=2,
+        )
+    )
+    assert compresses_rows(compressed_fa_entry) is True
+    with pytest.raises(NotImplementedError, match="tokens_per_state"):
+        normalize_kv_cache_specs_for_tpu(
+            {"compressed_fa": compressed_fa_entry},
+            torch.bfloat16,
+            attention_backend=PallasAttentionBackend,
+            enable_unified_kv_layout=False,
+        )
 
 
 def test_hybrid_specs_with_smaller_mamba_padded_size_normalizes_safely() -> None:

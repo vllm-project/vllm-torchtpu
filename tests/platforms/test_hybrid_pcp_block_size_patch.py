@@ -207,6 +207,15 @@ def test_hybrid_dcp_empty_groups_use_manager_policy():
     )
 
     attn_layer = _full_layer(block_size=512)
+    replicated_attn_layer = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=2048,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            dcp_sharded=False,
+        )
+    )
     mamba_layer = _mamba_layer(block_size=2048)
     empty_mamba_group = KVCacheGroup(
         kv_cache_specs={},
@@ -225,18 +234,21 @@ def test_hybrid_dcp_empty_groups_use_manager_policy():
         kv_cache_tensors=[],
         kv_cache_groups=[
             KVCacheGroup.from_layers({"attn": attn_layer}),
+            KVCacheGroup.from_layers({"replicated_attn": replicated_attn_layer}),
             KVCacheGroup.from_layers({"gdn": mamba_layer}),
             empty_mamba_group,
             empty_attn_group,
         ],
     )
     # With dcp=4:
-    # - attn(512, dcp_sharded=True) -> 2048, gdn(2048, dcp_sharded=False) -> 2048,
+    # - attn(512, dcp_sharded=True) -> 2048,
+    #   replicated_attn(2048, dcp_sharded=False) -> 2048,
+    #   gdn(2048, dcp_sharded=False) -> 2048,
     #   empty_mamba(2048, dcp_sharded=False) -> 2048,
     #   empty_attn(1024, dcp_sharded=True) -> 4096, so
     #   physical_scheduler_block_size = 4096 and logical_pcp_world_size = 1.
-    # - If empty_mamba were scaled by DCP, lcm would inflate to 8192 and raise
-    #   ValueError against scheduler_block_size=4096.
+    # - If replicated_attn or empty_mamba were scaled by DCP, lcm would inflate
+    #   to 8192 and raise ValueError against scheduler_block_size=4096.
     # - If empty_attn were NOT scaled by DCP, lcm would stay 2048, inferring
     #   logical_pcp_world_size = 2 and raising ValueError because hybrid PCP
     #   does not support DCP.
@@ -253,6 +265,7 @@ def test_hybrid_dcp_empty_groups_use_manager_policy():
     )
     assert isinstance(coordinator, HybridKVCacheCoordinator)
     assert [m.block_size for m in coordinator.single_type_managers] == [
+        2048,
         2048,
         2048,
         2048,

@@ -33,6 +33,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_torchtpu.core.kv_cache_compat import group_spec_for_builder
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.kv_cache_materializer import (
+    _can_allocate_attention_cache_directly,
     _pool_attention_geometry,
     format_kv_cache_layout_summary,
     materialize_kv_cache_tensors,
@@ -761,10 +762,6 @@ def test_raiden_geometry_rejects_a_row_compressing_spec():
 def test_direct_attention_allocation_rejects_mixed_attention_group():
     """A group holding two distinct attention specs must not take the direct
     allocation path."""
-    from vllm_torchtpu.kv_cache_materializer import (
-        _can_allocate_attention_cache_directly,
-    )
-
     spec_a = FullAttentionManager.layer_config(
         AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
     )

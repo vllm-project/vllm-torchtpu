@@ -41,7 +41,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    KVCacheLayerConfig,
     KVCacheSpec,
     MLAAttentionSpec,
     get_kv_quant_mode,
@@ -155,23 +154,18 @@ def get_qsa_cache_specs(config, tp_size, cache_dtype):
         ),
     }
     packing = 4 if fp8 else 2
-    main = replace(
-        main,
-        num_head_slots=(2 * main.num_kv_heads + packing - 1) // packing,
-        state_content_bytes=4 * ((head_dim + 127) // 128 * 128),
+    main = FullAttentionManager.layer_config(
+        replace(
+            main,
+            num_head_slots=(2 * main.num_kv_heads + packing - 1) // packing,
+            state_content_bytes=4 * ((head_dim + 127) // 128 * 128),
+        )
     )
+    auxiliary = {
+        "compressed_k": FullAttentionManager.layer_config(auxiliary["compressed_k"]),
+        "raw_ring": CircularBufferManager.layer_config(auxiliary["raw_ring"]),
+    }
     return main, auxiliary
-
-
-def qsa_layer_config(role: str, spec: AttentionSpec) -> KVCacheLayerConfig:
-    """Scheduler config for one QSA cache role (``get_qsa_cache_specs``).
-
-    The raw ring keeps one per-request block (``CircularBufferManager``); the
-    main and compressed caches are paged (``FullAttentionManager``).
-    """
-    if role == "raw_ring":
-        return CircularBufferManager.layer_config(spec)
-    return FullAttentionManager.layer_config(spec)
 
 
 class Qwen4ExpQSABackend(AttentionBackend):
@@ -738,8 +732,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 self._attach_union_probe(pool)
 
     def get_kv_cache_config(self, vllm_config):
-        main = get_qsa_cache_specs(self.config, self.tp_size, self.cache_dtype)[0]
-        return qsa_layer_config("main", main)
+        return get_qsa_cache_specs(self.config, self.tp_size, self.cache_dtype)[0]
 
     def get_auxiliary_cache_specs(self):
         return get_qsa_cache_specs(self.config, self.tp_size, self.cache_dtype)[1]

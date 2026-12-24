@@ -1021,3 +1021,42 @@ def test_transformers_legacy_orig_to_new_renaming(
     m_vlm_conv.language_model = SimpleNamespace(weight_converters=[object()])
     with pytest.raises(NotImplementedError, match="weight_converters"):
         generate_manifest(m_vlm_conv)
+
+
+def test_transformers_legacy_orig_to_new_renaming_real_transformers() -> None:
+    """Verify `_validate_orig_to_new_renaming` against real Transformers APIs."""
+    from transformers import Qwen2Config, Qwen2Model
+    from transformers.conversion_mapping import (
+        WeightRenaming,
+        get_model_conversion_mapping,
+    )
+
+    from vllm_torchtpu.weight_sync.manifest_generator import (
+        _renaming_key,
+        _validate_orig_to_new_renaming,
+    )
+
+    hf_model = Qwen2Model(
+        Qwen2Config(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+        )
+    )
+    non_legacy_keys = {
+        k
+        for m in get_model_conversion_mapping(hf_model, add_legacy=False)
+        if isinstance(m, WeightRenaming) and (k := _renaming_key(m)) is not None
+    }
+    legacy_entries = [
+        m
+        for m in get_model_conversion_mapping(hf_model, add_legacy=True)
+        if isinstance(m, WeightRenaming)
+        and (k := _renaming_key(m)) is not None
+        and k not in non_legacy_keys
+    ]
+    assert legacy_entries
+    _validate_orig_to_new_renaming(legacy_entries, SimpleNamespace(model=hf_model))

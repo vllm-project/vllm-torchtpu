@@ -369,14 +369,28 @@ def test_sequence_tail_entry_after_free(patched, monkeypatch, seq_tail):
 
 @pytest.mark.parametrize("seq_tail", [True, False])
 def test_sequence_tail_needs_mamba_retention(patched, monkeypatch, seq_tail):
-    # vLLM's default retention 0 keeps no Mamba checkpoint at 3B after
-    # decode, so both arms hit at the 2B boundary.
+    # Under sparse retention (retention_interval=0), vLLM v0.35's MambaManager
+    # retains the latest decode-crossed boundary on free (7B here), while
+    # intermediate decode boundaries (5B, 6B) still have no Mamba checkpoint.
+    # A next turn sharing 5B+5 tokens therefore hits only 4B in both arms; one
+    # sharing 7B+5 hits 7B only with sequence-tail registration.
     _flags(monkeypatch, fine=True, seq_tail=seq_tail)
-    manager = _manager(2, retention_interval=0)
-    a = _seq_tail_turn(manager, 2 * B + 8, 3 * B + 5)
-    assert manager.block_pool.get_cached_block(a.block_hashes[2], [0]) is None
-    hit, _ = _run(manager, _request("b", list(a.all_token_ids[: 3 * B + 5]) + [7] * 30))
-    assert hit == 2 * B
+    manager = _manager(4, retention_interval=0)
+    a = _seq_tail_turn(manager, 4 * B + 8, 7 * B + 5)
+    assert manager.block_pool.get_cached_block(a.block_hashes[4], [0]) is None
+    assert manager.block_pool.get_cached_block(a.block_hashes[6], [0]) is not None
+    hit_mid, _ = _run(
+        manager, _request("b", list(a.all_token_ids[: 5 * B + 5]) + [7] * 30)
+    )
+    assert hit_mid == 4 * B
+    hit_tip, copies = _run(
+        manager, _request("c", list(a.all_token_ids[: 7 * B + 5]) + [8] * 30)
+    )
+    if seq_tail:
+        assert hit_tip == 7 * B
+        assert len(copies) == 1
+    else:
+        assert hit_tip == 4 * B
 
 
 def test_sequence_tail_keeps_every_boundary_at_dcp_4(patched, monkeypatch):

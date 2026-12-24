@@ -43,13 +43,6 @@ from vllm_torchtpu.core.kv_cache_compat import (
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 
 
-def _resolve_kv_group(
-    runner: Any,
-    kv_cache_group_id: int,
-) -> KVCacheGroupEntry:
-    return runner.kv_cache_config.kv_cache_groups[kv_cache_group_id]
-
-
 def attention_block_table_width(
     block_table: Any,
     spec: KVCacheGroupEntry | KVCacheLayerEntry,
@@ -505,7 +498,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         # Store num_speculative_blocks for groups declaring prefill checkpoints
         # (None otherwise) so _gather_prefill_ckpt_ids knows how many trailing
         # speculative columns to scan for relocated blocks.
-        kv_group = _resolve_kv_group(runner, kv_cache_group_id)
+        kv_group = runner.kv_cache_config.kv_cache_groups[kv_cache_group_id]
         self.prefill_ckpt_spec_blocks: int | None = (
             get_mamba_num_speculative_blocks(kv_group)
             if self.is_mamba_group
@@ -578,7 +571,9 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             spec = self.kv_cache_spec
             first_spec = spec.first_spec if is_uniform_type_spec(spec) else spec
             if isinstance(first_spec, AttentionSpec):
-                kv_group = _resolve_kv_group(runner, self.kv_cache_group_id)
+                kv_group = runner.kv_cache_config.kv_cache_groups[
+                    self.kv_cache_group_id
+                ]
                 target_num_blocks = attention_block_table_width(
                     block_table_obj,
                     kv_group,

@@ -1088,7 +1088,6 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
-        KVCacheLayerConfig,
         KVCacheSpec,
         MambaSpec,
     )
@@ -1406,8 +1405,8 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     if not getattr(original_promote, "_tpu_hybrid_promote_patch", False):
 
         def patched_promote(
-            layer_configs: dict[str, KVCacheLayerConfig],
-        ) -> dict[str, KVCacheLayerConfig]:
+            layer_configs: dict[str, Any],
+        ) -> dict[str, Any]:
             try:
                 return original_promote(layer_configs)
             except ValueError:
