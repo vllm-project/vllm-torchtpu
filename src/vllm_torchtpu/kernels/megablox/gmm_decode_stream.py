@@ -35,8 +35,10 @@ the same way. Scales stored as bf16 pairs (scale_pairs) stream at half the
 bytes and are widened to the same f32 values in VMEM.
 """
 
+import contextlib
 import functools
 import math
+import os
 from typing import NamedTuple
 
 import jax
@@ -48,6 +50,15 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.kernels.megablox import gmm_v2 as _gmm
 from vllm_torchtpu.kernels.megablox import scale_pairs
+
+# MKB_KA_SCOPES=1: named scopes inside the stream (scan / fold gather / chunk loop / drain / fold combine) for
+# profiles with --xla_enable_custom_call_region_trace; off = no scopes (same program).
+_SCOPES = os.environ.get("MKB_KA_SCOPES", "") == "1"
+
+
+def _scope(name):
+    return jax.named_scope(name) if _SCOPES else contextlib.nullcontext()
+
 
 _QB = 128  # quant block rows (NVFP4 requantized to block 128)
 _NCOL = 256  # output columns per matmul (MXU width)
@@ -301,7 +312,8 @@ def _stream(
 
         return m_off + size
 
-    total = lax.fori_loop(0, group_offset + num_groups, scan, jnp.int32(0))
+    with _scope("mk_s26d1_scan"):
+        total = lax.fori_loop(0, group_offset + num_groups, scan, jnp.int32(0))
     num_ent = cnt_ref[0]
     num_chunks = num_ent * ce
 
@@ -540,8 +552,9 @@ def _stream(
                 cp.start()
 
         if fold is not None:
-            _fold_prep(fold, gathered=True)
-            _fold_gather(fold, x_ref.at[h_slot], xsem.at[0], chunk)
+            with _scope("mk_s26d2_fgather"):
+                _fold_prep(fold, gathered=True)
+                _fold_gather(fold, x_ref.at[h_slot], xsem.at[0], chunk)
 
         def body(t, carry):
             nxt = t + slots - 1
@@ -575,10 +588,12 @@ def _stream(
                 lax.switch(bidx, branches, t)
             return carry
 
-        lax.fori_loop(0, num_chunks, body, 0)
+        with _scope("mk_s26d3_loop"):
+            lax.fori_loop(0, num_chunks, body, 0)
         if fold is None:
-            wait_out(0)
-            wait_out(1)
+            with _scope("mk_s26d4_drain"):
+                wait_out(0)
+                wait_out(1)
 
     for i, fn in enumerate(under):
         pl.when(num_chunks <= i)(fn)
@@ -603,7 +618,8 @@ def _stream(
         def _():
             _fold_prep(fold, gathered=False)
 
-        _fold_combine(fold, out_hbm, osem, chunk, fold_combine_cols(chunk, fold.combine_cols))
+        with _scope("mk_s26d5_fcomb"):
+            _fold_combine(fold, out_hbm, osem, chunk, fold_combine_cols(chunk, fold.combine_cols))
 
 
 _SLOT_BLOCK = 128  # routed rows per one-hot gather / combine block
