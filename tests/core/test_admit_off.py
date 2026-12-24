@@ -541,6 +541,7 @@ class TestAdmitOff:
         assert state_during_schedule[0]["seq"] == 6
         assert admit_off._state["in_sched"] is False
         assert admit_off.PENDING == {}
+        assert admit_off.HELD == []
         # req-1 was NOT finished before/during schedule(); reissued strictly after.
         assert seen_during_schedule == [
             [
