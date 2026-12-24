@@ -554,6 +554,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_EXCHANGE_DIRECT: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC: bool = False
     TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: bool = False
+    TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SC: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
@@ -4009,6 +4010,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # candidates and output bits.
     "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER": env_bool(
         "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER", default=False
+    ),
+    # Head-parallel steps of at least this many tokens (K29 "kvhm" group
+    # gather with OVERLAP_INDEXER) send their K/V rows across the DCP group KV
+    # all-gather as the 4-bit cache's own nibbles and scales, quantized on the
+    # sending rank, instead of bf16 (msa_write.pack_kv4_rows: 392 of 768 bytes
+    # per token; the same cache bytes). 0 = off.
+    "TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS", 0
     ),
     # SCALES=1: the (synchronous) page exchange also copies each live page's
     # K/V scale rows of the destination's KV head by remote DMA, in place of

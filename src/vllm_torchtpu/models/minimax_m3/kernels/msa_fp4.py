@@ -127,6 +127,19 @@ def _hadamard_t2d_kernel(x_ref, h_ref, o_ref):
         o_ref[:, i * n : (i + 1) * n] = (y * (1.0 / n)).astype(o_ref.dtype)
 
 
+def packed_head_major_queries(
+    kv_packed: jax.Array, replicas: int, num_tokens: int
+) -> jax.Array:
+    """The head-major index queries ``[G, T, 128]`` of the group KV
+    all-gather in its 4-bit form (`msa_write.pack_kv4_rows`: rank ``h *
+    replicas + j``'s rows ``[0, T / replicas)`` are part ``j`` of head
+    ``h``'s)."""
+    dcp, rows, width = kv_packed.shape
+    part = num_tokens // replicas
+    parts = kv_packed.reshape(dcp // replicas, replicas, rows, width)[:, :, :part]
+    return parts.reshape(dcp // replicas, num_tokens, width)
+
+
 def k29_glue(lever: str) -> bool:
     """TPU_MINIMAX_M3_K29_GLUE: "+"-separated prefill glue levers ("1" =
     every lever), read at trace time."""

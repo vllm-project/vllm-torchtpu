@@ -179,20 +179,44 @@ def write_fp4(
     interpret: bool = False,
     layer: jax.Array | int | None = None,
     scale_share: int = 1,
+    kv_packed: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Rotate, quantize and write one step's K/V (``[T, G, D]``) and index keys
     (``[T, D]``) into 4-bit caches and their scale page (`msa_fp4`), in one
-    `write_caches` call.
+    `write_caches` call. `kv_packed`: the group KV all-gather in its 4-bit
+    form (`msa_write.pack_kv4_rows`; K/V already rotated and quantized), in
+    place of `k` / `v` (None); not with `layer`.
 
     Scale-page rows ``2h`` / ``2h + 1`` hold the K / V scales of head ``h``;
     the index-key scales are folded into the index pages' last word row
     (`msa_fp4.scales_in_page`). A `msa_fp4.SharedScales` view writes rows
     ``row0 + 2h`` / ``row0 + 2h + 1`` and comes back as a view.
     """
-    num_tokens, num_heads, _ = k.shape
     scale_pages, row0 = msa_fp4.split_scales(scale_cache)
     view = (lambda c: c) if layer is None else (lambda c: jax.ShapeDtypeStruct(c.shape[1:], c.dtype))
     block_size = page_size(view(kv_cache))
+    if kv_packed is not None:
+        if layer is not None:
+            raise NotImplementedError("kv_packed writes per-layer caches only")
+        num_tokens = index_k.shape[0]
+        kv_cache, index_cache, scale_cache = msa_write.write_fp4_packed_runs(
+            kv_cache,
+            index_cache,
+            scale_pages,
+            row0,
+            kv_packed,
+            index_k,
+            pages,
+            pos % block_size,
+            max_runs=msa_write.max_write_runs(
+                num_tokens,
+                num_tokens if max_num_seqs is None else max_num_seqs,
+                block_size,
+            ),
+            interpret=interpret,
+        )
+        return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
+    num_tokens, num_heads, _ = k.shape
     if _runs_in_kernel(num_tokens) and msa_write.fp4_fits(
         view(kv_cache), view(scale_pages), row0, k, v, index_k
     ):  # rotate and quantize in the write kernel

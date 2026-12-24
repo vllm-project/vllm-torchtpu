@@ -1855,11 +1855,13 @@ def _write_tokens(
     interpret: bool,
     layer: jax.Array | int | None = None,
     scale_share: int = 1,
+    kv_packed: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Write a step's K/V rows and index keys at their owner `pages`
-    (4-bit caches with `scale_cache`): ``(kv_cache, index_cache,
-    scale_cache)``. With `layer`, the caches are ``[L, ...]`` layer stacks
-    written at row `layer` (the scale pages at ``layer // scale_share``)."""
+    (4-bit caches with `scale_cache`; `kv_packed` as `msa.write_fp4`):
+    ``(kv_cache, index_cache, scale_cache)``. With `layer`, the caches are
+    ``[L, ...]`` layer stacks written at row `layer` (the scale pages at
+    ``layer // scale_share``)."""
     if scale_cache is not None:
         return msa.write_fp4(
             kv_cache,
@@ -1874,6 +1876,7 @@ def _write_tokens(
             interpret=interpret,
             layer=layer,
             scale_share=scale_share,
+            kv_packed=kv_packed,
         )
     kv_rows = jnp.concatenate([k, v], axis=-1).reshape(k.shape[0], -1)
     kv_cache, index_cache = msa.write_caches(
@@ -1904,15 +1907,17 @@ def msa_write_dcp(
     interpret: bool = False,
     layer: jax.Array | int | None = None,
     scale_share: int = 1,
+    kv_packed: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """The writes of `msa_write_and_candidates_dcp` alone, the same cache
     bytes, for a Shared layer of MSA index reuse (`index_reuse`: it attends
     over a Full layer's selection, so it scores nothing). Returns
-    ``(kv_cache, index_cache[, scale_cache])``. With `layer` (int or traced
+    ``(kv_cache, index_cache[, scale_cache])``; `kv_packed` (with `k` / `v`
+    None) as `msa.write_fp4`. With `layer` (int or traced
     int32), the caches are ``[L, ...]`` layer stacks written at row `layer`
     and the scale pages ``[L / scale_share, ...]`` at ``layer //
     scale_share`` (its `msa_fp4.SharedScales` row0 static)."""
-    num_tokens = k.shape[0]
+    num_tokens = index_k.shape[0]
     rank = rank_array(rank)[0]
     block_size = msa.page_size(_view(kv_cache, layer))
     max_num_seqs = seq_lens.shape[0]
@@ -1940,6 +1945,7 @@ def msa_write_dcp(
         interpret=interpret,
         layer=layer,
         scale_share=scale_share,
+        kv_packed=kv_packed,
     )
     if scale_cache is None:
         return kv_cache, index_cache

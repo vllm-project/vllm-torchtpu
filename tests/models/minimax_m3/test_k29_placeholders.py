@@ -21,7 +21,9 @@
   ``os.environ`` (msa_fp4.k29_glue) in the JAX bodies ("unrot2d", "rs8",
   "nocat") and, for "kvhm", when the DCP op is built (the head-major write
   and indexed ops): both DCP4 ops are built and compared
-  (`assert_same_placeholders`)."""
+  (`assert_same_placeholders`).
+- TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS (0 vs 1024) is read through ``envs``
+  while the kvhm path traces (`assert_flag_keeps_placeholders`)."""
 
 import pytest
 import torch
@@ -123,3 +125,48 @@ def test_k29_glue_keeps_placeholders(ops, monkeypatch):
         {f"K29_GLUE={s!r}": variant(s) for s in GLUE}, make_args, NUM_TOKENS
     )
     assert hm_calls, "the kvhm variant did not take the head-major gather"
+
+
+def test_kv4_gather_keeps_placeholders(ops, monkeypatch):
+    """The 4-bit group gather adds no compiled-region input."""
+    from vllm_torchtpu.models.minimax_m3.ops import msa as msa_ops
+
+    monkeypatch.setenv("TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER", "1")
+    meta = ft._Metadata(
+        *[t.to("meta") for t in ft._meta(SHAPE)], ft._empty((3,), ft.I32).to("meta")
+    )
+    caches = [ft._kv(SHAPE).to("meta"), ft._index(SHAPE).to("meta")]
+    extra = dict(
+        dcp_rank=ft._empty((1,), ft.I32).to("meta"),
+        scale_cache=ft._scale(SHAPE).to("meta"),
+        hadamard=ft._empty((ft.HEAD_DIM, ft.HEAD_DIM), ft.BF16).to("meta"),
+    )
+    op = ops[GLUE[1]]
+    packs = []
+    real_pack = msa_ops.kv4_gather_step
+
+    def spy(k, replicas):
+        packs.append(real_pack(k, replicas))
+        return packs[-1]
+
+    monkeypatch.setattr(msa_ops, "kv4_gather_step", spy)
+
+    def fn(q, k, v, iq, ik):
+        return op(q, k, v, iq, ik, *caches, meta, **extra)
+
+    def make_args(t):
+        return [
+            ft._empty((t, SHAPE["heads"], ft.HEAD_DIM), ft.BF16).to("meta"),
+            *[ft._empty((t, 1, ft.HEAD_DIM), ft.BF16).to("meta") for _ in range(3)],
+            ft._empty((t, ft.HEAD_DIM), ft.BF16).to("meta"),
+        ]
+
+    assert_flag_keeps_placeholders(
+        fn,
+        make_args,
+        flag="TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS",
+        monkeypatch=monkeypatch,
+        num_tokens=NUM_TOKENS,
+        values=(0, 1024),
+    )
+    assert True in packs and False in packs, packs
