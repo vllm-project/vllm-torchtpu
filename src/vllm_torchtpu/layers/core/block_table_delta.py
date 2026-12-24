@@ -108,6 +108,9 @@ def _versioned_subclass(base: type) -> type:
                 self._append_base += APPEND_LOG_CAPACITY
 
         def add_row(self, block_ids, row_idx):
+            # Upstream keeps the old row's tail here and in `move_row`; zero
+            # it, so `try_stage` need not read past a row's block count.
+            super().clear_row(row_idx)
             super().add_row(block_ids, row_idx)
             self._rewrote(row_idx)
 
@@ -116,6 +119,8 @@ def _versioned_subclass(base: type) -> type:
             self._rewrote(row_idx)
 
         def move_row(self, src, tgt):
+            if src != tgt:
+                super().clear_row(tgt)
             super().move_row(src, tgt)
             self._rewrote([src, tgt])
 
@@ -256,6 +261,9 @@ class BlockTableDeltaStager:
         end = start + num_reqs
         idx: list[int] = []
         vals: list[int] = []
+        # Changed runs of a joining or leaving request, thousands of entries.
+        runs: list[tuple[np.ndarray, np.ndarray]] = []
+        count = 0
         for builder, (_, bt, tnb), st in zip(
             builders, entries, layout.entries, strict=True
         ):
@@ -302,7 +310,7 @@ class BlockTableDeltaStager:
                 st.mutations = mutations
                 st.log_end = log_end
                 self.num_logged += 1
-                if len(idx) > DELTA_CAPACITY:
+                if len(idx) + count > DELTA_CAPACITY:
                     del self._layouts[key]
                     return None
                 continue
@@ -312,17 +320,19 @@ class BlockTableDeltaStager:
             mirror = region.reshape(num_reqs_padded, tnb)
             source = bt.get_cpu_tensor().numpy()[start:end]
             span = max(num_reqs, st.num_reqs)
+            common = min(num_reqs, st.num_reqs)
+            stale = versions[:common] != st.versions[:common]
+            rewritten = bt._row_rewrite[start : start + common] > st.versions[:common]
+            full_rows = np.concatenate(
+                [np.flatnonzero(rewritten), np.arange(common, span)]
+            )
             if active_cols != st.active_cols:
-                full_rows = np.arange(span)
-                app_rows: list[int] = []
-            else:
-                common = min(num_reqs, st.num_reqs)
-                changed = np.flatnonzero(versions[:common] != st.versions[:common])
-                rewritten = bt._row_rewrite[start + changed] > st.versions[changed]
-                full_rows = np.concatenate(
-                    [changed[rewritten], np.arange(common, span)]
-                )
-                app_rows = changed[~rewritten].tolist()
+                # The longest request crossed a power of two. Only rows holding
+                # blocks past the narrower width differ there: comparing every
+                # row took 11 ms at 557k context, with all EP ranks waiting.
+                narrow = min(active_cols, st.active_cols)
+                stale |= np.maximum(nblocks[:common], st.nblocks[:common]) > narrow
+            app_rows = np.flatnonzero(stale & ~rewritten).tolist()
             if full_rows.size:
                 # Rows rewritten in place, or entering / leaving the live range:
                 # compare their whole active width against the mirror.
@@ -334,21 +344,22 @@ class BlockTableDeltaStager:
                 rows = full_rows[r]
                 new = expected[r, c]
                 mirror[rows, c] = new
-                idx.extend((st.offset + rows * tnb + c).tolist())
-                vals.extend(new.tolist())
+                runs.append((st.offset + rows * tnb + c, new))
+                count += new.size
             for row in app_rows:
-                # Append-only since the snapshot: columns below the snapshot's
-                # block count, and at or past the current one, are unchanged.
-                lo = min(int(st.nblocks[row]), active_cols)
-                hi = min(int(nblocks[row]), active_cols)
-                if hi <= lo:
+                # Append-only since the snapshot: only the columns between what
+                # the device copy holds and what it should hold changed.
+                held = min(int(st.nblocks[row]), st.active_cols)
+                want = min(int(nblocks[row]), active_cols)
+                lo, hi = min(held, want), max(held, want)
+                if hi == lo:
                     continue
                 base = st.offset + row * tnb
-                new_row = source[row, lo:hi]
+                new_row = source[row, lo:hi] if want > held else np.zeros(hi - lo, int)
                 mirror[row, lo:hi] = new_row
-                idx.extend(range(base + lo, base + hi))
-                vals.extend(new_row.tolist())
-            if len(idx) > DELTA_CAPACITY:
+                runs.append((np.arange(base + lo, base + hi), new_row))
+                count += hi - lo
+            if len(idx) + count > DELTA_CAPACITY:
                 # The mirror is partially updated; rebuild from scratch.
                 del self._layouts[key]
                 return None
@@ -360,13 +371,17 @@ class BlockTableDeltaStager:
             st.rewrites = bt._bt_rewrites
             st.log_end = log_end
         self._layouts.move_to_end(key)
-        count = len(idx)
+        runs.append((np.array(idx, dtype=np.int64), np.array(vals, dtype=np.int64)))
+        count += len(idx)
         if count:
             update = np.empty((2, _delta_capacity(count)), dtype=np.int32)
-            update[0, :count] = idx
-            update[1, :count] = vals
-            update[0, count:] = idx[0]
-            update[1, count:] = vals[0]
+            np.concatenate(
+                [i for i, _ in runs], out=update[0, :count], casting="unsafe"
+            )
+            np.concatenate(
+                [v for _, v in runs], out=update[1, :count], casting="unsafe"
+            )
+            update[:, count:] = update[:, :1]
             update_dev = upload(torch.from_numpy(update))
             layout.dev = apply_block_table_delta(layout.dev, update_dev)
             self.num_delta += 1

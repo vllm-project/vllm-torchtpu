@@ -179,7 +179,9 @@ def test_randomized_walks_match_full_upload(builders, monkeypatch, log_capacity)
         if step % 11 == 5:  # drafter's targeted walk
             gids = {0, 2}
         n = num_reqs - start
-        seq = lens[start : start + n] + [0] * (padded - n)
+        # Some walks see rows whose blocks run past the active columns.
+        shown = [x // 2 if step % 5 == 2 else x for x in lens[start : start + n]]
+        seq = shown + [0] * (padded - n)
         got = _stage(runner, n, seq, padded, start, gids)
         want = _reference(builders, n, seq, padded, start, gids)
         assert set(got) == set(want)
