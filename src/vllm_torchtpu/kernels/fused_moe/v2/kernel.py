@@ -179,12 +179,7 @@ def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
     """
     rungs = envs.MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE or HEIGHT_RUNGS
     step = tile_m // rungs
-    if (
-        rungs < 2
-        or step % ROWBLK
-        or step * rungs != tile_m
-        or rows_alloc > ep * g_local * tile_m
-    ):
+    if rungs < 2 or step % ROWBLK or step * rungs != tile_m:
         return (tile_m,)
     return tuple(range(step, tile_m + 1, step))
 
@@ -2530,7 +2525,8 @@ def _build_fused_ep_moe_kernel(
             # Remote pushes go per (expert, dest) at true length; run starts
             # stay aligned, so recv positions are unchanged. Each is predicated
             # on its own length: a zero-length REMOTE DMA must never issue.
-            for d in range(ep):
+            for _ds in range(ep):
+                d = lax.rem(me + jnp.int32(1 + _ds), jnp.int32(ep))
                 region_blocks = commit_len_sm[e, d]
                 src_block = contrib_off_sm[e, d]
                 dst_block = push_dst_sm[e, d]
@@ -2793,6 +2789,15 @@ def _build_fused_ep_moe_kernel(
                 # Bounds checks cost time and change no computed value.
                 disable_bounds_checks=True,
                 **compiler_kwargs,
+            ),
+            cost_estimate=pl.CostEstimate(
+                flops=int(
+                    6 * recv_rows * hidden * (logical_intermediate_size or inter)
+                ),
+                transcendentals=int(recv_rows * (logical_intermediate_size or inter)),
+                bytes_accessed=int(
+                    recv_rows * hidden * 2 + g_local * 3 * hidden * inter // 2
+                ),
             ),
             name=name,
         )
@@ -3113,6 +3118,11 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
         out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=host.vmem_limit(), disable_bounds_checks=True
+        ),
+        cost_estimate=pl.CostEstimate(
+            flops=int(2 * t_local * topk * hidden),
+            transcendentals=0,
+            bytes_accessed=int(t_local * topk * hidden + t_local * hidden * 2),
         ),
         name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}",
     )

@@ -120,7 +120,7 @@ MAX_ROUTING_BLOCK = 256
 # its per-block table. So the quadratic term costs `pairs * window` rather
 # than `pairs * block` while the tables keep the block width. It changes no
 # table the kernel reads.
-ROUTING_WINDOW = 32
+ROUTING_WINDOW = 64
 # Below this many routed pairs per shard the plan's cost is its operation
 # COUNT, not its element count -- at the decode buckets it is ~35 small
 # operations with no hot spot -- so the window's extra prefix tables cost

@@ -543,7 +543,7 @@ def test_the_unplaced_slab_decides_at_the_one_tile_bound():
     occupied_only = kernel.density_choices(
         DENSITY_TILE_M, 49280, 56, DENSITY_EP, occupied_slots=48
     )
-    assert occupied_only == ((128,), False)
+    assert occupied_only == ((32, 64, 96, 128), False)
     both = kernel.density_choices(
         DENSITY_TILE_M,
         49280,
@@ -741,8 +741,8 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
         density_rows_alloc=unplaced,
         **extra,
     )
-    assert calls == [((128, placed, 56, 8, 48, unplaced), ((128,), False))]
-    assert kernel.density_choices(128, unplaced, 48, 8) == ((128,), False)
+    assert calls == [((128, placed, 56, 8, 48, unplaced), ((32, 64, 96, 128), False))]
+    assert kernel.density_choices(128, unplaced, 48, 8) == ((32, 64, 96, 128), False)
     assert kernel.density_choices(128, placed, 56, 8) == ((32, 64, 96, 128), True)
 
 
@@ -821,3 +821,26 @@ def test_fused_epilogue_vmem_estimate_fits_nbuf3_on_tpu7x():
         info=info,
     )
     assert slots.fits and slots.nbuf == 3
+
+
+@pytest.mark.cpu_test
+def test_to_slots_pallas_threshold_and_routing_window():
+    """Large prefill uses moe_v2_to_slots Pallas kernel; decode stays vectorized."""
+    import jax
+    from jax import export as jexport
+
+    from vllm_torchtpu.kernels.fused_moe.v2 import layer as moe_layer
+
+    assert host.ROUTING_WINDOW == 64
+
+    def _ir(rows):
+        idx = jax.ShapeDtypeStruct((rows, 6), jnp.int32)
+        slots = jax.ShapeDtypeStruct((384, 3), jnp.int32)
+        rb = jax.ShapeDtypeStruct((), jnp.int32)
+        return jexport.export(jax.jit(moe_layer._to_slots), platforms=("tpu",))(
+            idx, slots, rb
+        ).mlir_module()
+
+    assert "moe_v2_to_slots" not in _ir(128)
+    assert "moe_v2_to_slots" not in _ir(288)
+    assert "moe_v2_to_slots" in _ir(2048)

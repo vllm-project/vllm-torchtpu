@@ -28,6 +28,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
     QB4,
+    ROUTING_WINDOW_MIN_PAIRS,
     ROWBLK,
     U32_SUBLANE_TILE,
     GatheredPairs,
@@ -281,14 +282,90 @@ def _to_slots(topk_idx, expert_slot, row_base):
     step. Positions are kept, so the k combine terms keep their order.
     """
     n_rep = jnp.sum(expert_slot >= 0, axis=1, dtype=jnp.int32)
-    e = jnp.clip(topk_idx, 0, expert_slot.shape[0] - 1)
+    experts, replicas = expert_slot.shape
+    e = jnp.clip(topk_idx, 0, experts - 1)
     token = row_base + lax.broadcasted_iota(jnp.int32, topk_idx.shape, 0)
-    # TODO(Wenqin): Modulo replica selection suits flat all-to-all fabrics
-    # (e.g., NVLink), but on TPU it ignores ICI topology and local-rank
-    # locality; explore topology-aware replica routing later.
-    replica = lax.rem(token, jnp.take(n_rep, e, axis=0))
-    flat = e * expert_slot.shape[1] + replica
-    return jnp.take(expert_slot.reshape(-1), flat, axis=0)
+    if topk_idx.size < ROUTING_WINDOW_MIN_PAIRS:
+        # TODO(Wenqin): Modulo replica selection suits flat all-to-all fabrics
+        # (e.g., NVLink), but on TPU it ignores ICI topology and local-rank
+        # locality; explore topology-aware replica routing later.
+        replica = lax.rem(token, jnp.take(n_rep, e, axis=0))
+        flat = e * replicas + replica
+        return jnp.take(expert_slot.reshape(-1), flat, axis=0)
+
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    bt = 16
+    n_elem = e.size
+    tile = bt * HIDDEN_LANE_BLOCK
+    n_pad = align_up(n_elem, tile)
+    e_2d = jnp.pad(e.reshape(-1), (0, n_pad - n_elem)).reshape(
+        n_pad // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK
+    )
+    t_2d = jnp.pad(token.reshape(-1), (0, n_pad - n_elem)).reshape(
+        n_pad // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK
+    )
+    e_pad = align_up(experts, HIDDEN_LANE_BLOCK)
+    nr_win = jnp.broadcast_to(
+        jnp.pad(n_rep, (0, e_pad - experts))[None, :], (bt, e_pad)
+    )
+    flat_s = expert_slot.reshape(-1)
+    s_pad = align_up(flat_s.size, HIDDEN_LANE_BLOCK)
+    sl_win = jnp.broadcast_to(
+        jnp.pad(flat_s, (0, s_pad - flat_s.size))[None, :], (bt, s_pad)
+    )
+    e_chunks = e_pad // HIDDEN_LANE_BLOCK
+    s_chunks = s_pad // HIDDEN_LANE_BLOCK
+
+    def _k(nr_ref, sl_ref, e_ref, t_ref, out_ref):
+        ev = e_ref[...]
+        if replicas == 1:
+            flat = ev
+        else:
+            nr = jnp.ones_like(ev)
+            for c in range(e_chunks):
+                ch = nr_ref[:, c * HIDDEN_LANE_BLOCK : (c + 1) * HIDDEN_LANE_BLOCK]
+                loc = ev - c * HIDDEN_LANE_BLOCK
+                g = jnp.take_along_axis(
+                    ch, jnp.clip(loc, 0, HIDDEN_LANE_BLOCK - 1), axis=1
+                )
+                nr = jnp.where((loc >= 0) & (loc < HIDDEN_LANE_BLOCK), g, nr)
+            tv = t_ref[...]
+            rep = jnp.zeros_like(ev)
+            for r in range(2, replicas + 1):
+                rep = jnp.where(nr == r, lax.rem(tv, jnp.int32(r)), rep)
+            flat = ev * replicas + rep
+        out = jnp.zeros_like(ev)
+        for c in range(s_chunks):
+            ch = sl_ref[:, c * HIDDEN_LANE_BLOCK : (c + 1) * HIDDEN_LANE_BLOCK]
+            loc = flat - c * HIDDEN_LANE_BLOCK
+            g = jnp.take_along_axis(ch, jnp.clip(loc, 0, HIDDEN_LANE_BLOCK - 1), axis=1)
+            out = jnp.where((loc >= 0) & (loc < HIDDEN_LANE_BLOCK), g, out)
+        out_ref[...] = out
+
+    res = pl.pallas_call(
+        _k,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            in_specs=[
+                pl.BlockSpec(
+                    (bt, e_pad), lambda i: (0, 0), pl.Buffered(buffer_count=1)
+                ),
+                pl.BlockSpec(
+                    (bt, s_pad), lambda i: (0, 0), pl.Buffered(buffer_count=1)
+                ),
+                pl.BlockSpec((bt, HIDDEN_LANE_BLOCK), lambda i: (i, 0)),
+                pl.BlockSpec((bt, HIDDEN_LANE_BLOCK), lambda i: (i, 0)),
+            ],
+            out_specs=pl.BlockSpec((bt, HIDDEN_LANE_BLOCK), lambda i: (i, 0)),
+            grid=(n_pad // tile,),
+        ),
+        out_shape=jax.ShapeDtypeStruct(e_2d.shape, jnp.int32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+        name="moe_v2_to_slots",
+    )(nr_win, sl_win, e_2d, t_2d)
+    return res.reshape(-1)[:n_elem].reshape(topk_idx.shape)
 
 
 def _relabel_expert_ids_to_mesh_order(topk_idx, *, g_local, mesh_ep_ranks):
