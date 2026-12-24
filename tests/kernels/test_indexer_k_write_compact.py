@@ -151,6 +151,47 @@ def test_compact_bit_exact(layout, t):
         assert bad == 0
 
 
+@pytest.mark.parametrize("t", [512, 4096])
+def test_compact_bit_exact_when_the_bound_does_not_shrink(t):
+    """DCP2 at interleave 256 (the PP x DCP prefill): the bound is above the
+    bucket, and the rows are still compacted, bit-exactly."""
+    dcp, il, seqs, pps, layout = 2, 256, SEQS, PPS, _SAL
+    assert (
+        kv_cache_append.owned_rows_bound(
+            t, num_seqs=seqs, dcp_size=dcp, interleave_size=il
+        )
+        >= t
+    )
+    rng = np.random.default_rng(t)
+    q = np.zeros(seqs, np.int32)
+    q[:4] = [t // 2 - 37, 37, t // 4, t // 4 - 11]
+    ctx = rng.integers(0, PAGE * dcp * pps - t, size=seqs).astype(np.int32)
+    sl = jnp.asarray(np.where(q > 0, ctx + q, 0).astype(np.int32))
+    cu = jnp.asarray(np.concatenate([[0], np.cumsum(q)]).astype(np.int32))
+    pg = jnp.asarray(rng.permutation(seqs * pps).astype(np.int32).reshape(seqs, pps))
+    k = jnp.asarray(rng.integers(0, 256, size=(t, 129), dtype=np.uint8))
+    cache = _cache(rng, layout)
+
+    def run(rank, compact):
+        return kv_cache_append.coalesced_kv_append_dcp(
+            jnp.copy(cache),
+            k,
+            sl,
+            pg,
+            cu,
+            jnp.int32(rank),
+            dcp_size=dcp,
+            interleave_size=il,
+            kv_layout=layout,
+            compact=compact,
+        )
+
+    for r in range(dcp):
+        np.testing.assert_array_equal(
+            np.asarray(run(r, True)), np.asarray(run(r, False))
+        )
+
+
 @pytest.mark.parametrize("fault", ["bound_cut", "index_shift"])
 def test_fault_control(monkeypatch, fault):
     t, layout = 4096, _SAL

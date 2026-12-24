@@ -85,6 +85,8 @@ _MAX_SAFE_VMEM_BYTES = 24 * 1024 * 1024
 # Tokens per call. SMEM holds `dst_rows` and the run table (`12 B` per token),
 # so this keeps it under 600 KB.
 _MAX_TOKENS = 48 * 1024
+# Largest bucket `compact_owned_rows` compacts when its bound does not shrink it.
+_MAX_FULL_COMPACT = 8192
 
 
 def _align_to(x: int, a: int) -> int:
@@ -1136,8 +1138,11 @@ def compact_owned_rows(
     cuts both arrays to `owned_rows_bound` rows; the tail is `SKIP_ROW`.
 
     The scatter contract is unchanged: the writable rows keep their relative
-    order, so the writer forms exactly the same runs. Returns the inputs
-    untouched when the bound does not shrink them (decode buckets).
+    order, so the writer forms exactly the same runs. When the bound does not
+    shrink the arrays (many sequence slots at a wide interleave) the rows are
+    still moved to the front, so the writer's scalar walk moves no token in
+    VMEM, for buckets of up to `_MAX_FULL_COMPACT` tokens; buckets the
+    writer's no-move kernel takes (`<= 128` tokens) are returned untouched.
 
     The compaction index is `idx[j] = #{t : cumsum(valid)[t] <= j}`, the
     first token with `j + 1` writable tokens at or before it -- a dense
@@ -1150,7 +1155,10 @@ def compact_owned_rows(
         interleave_size=interleave_size,
     )
     if cap >= num_tokens:
-        return src, dst_rows
+        # The index below is a dense [cap, T] count, quadratic in T.
+        if num_tokens <= _LANES or num_tokens > _MAX_FULL_COMPACT:
+            return src, dst_rows
+        cap = num_tokens
     valid = dst_rows >= 0
     csum = jnp.cumsum(valid.astype(jnp.int32))
     j = jnp.arange(cap, dtype=jnp.int32)
