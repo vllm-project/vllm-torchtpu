@@ -241,12 +241,12 @@ class FusedOutProjTest(parameterized.TestCase):
 
         lines, users = util.hlo_graph(hlo)
         # One kernel runs the decode and the mixed phase (RPAd-..._m-...).
-        rpa_mixed = [n for n in lines if n.startswith("RPAd")]
-        self.assertLen(rpa_mixed, 1, hlo)
+        rpa = [n for n in lines if n.startswith("RPAd")]
+        self.assertLen(rpa, 1, hlo)
         out_proj_consumers, bad = set(), []
         frontier = [
             u
-            for u in users[rpa_mixed[0]]
+            for u in users[rpa[0]]
             if "index=0" in lines[u] or util.opcode(lines[u]) != "get-tuple-element"
         ]
         while frontier:
@@ -261,7 +261,7 @@ class FusedOutProjTest(parameterized.TestCase):
                 out_proj_consumers.add(n)
             elif not line.lstrip().startswith("ROOT"):
                 bad.append(line.strip()[:400])
-        print(f"{name}: RPAm -> fused_out_proj consumers:", sorted(out_proj_consumers))
+        print(f"{name}: RPA -> fused_out_proj consumers:", sorted(out_proj_consumers))
         self.assertEmpty(bad, "relayouts between batched_rpa and fused_out_proj")
         self.assertNotEmpty(out_proj_consumers)
         self.assertNotIn("reshape_transpose_reshape", hlo)

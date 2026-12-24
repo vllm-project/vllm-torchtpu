@@ -1080,7 +1080,7 @@ def rpa_kernel(
                 )
 
                 # Skip dead VMEM initialization when the kernel has no scheduled steps
-                # (e.g. RPAm on pure-decode steps).
+                # (e.g. the mixed phase on pure-decode steps).
                 @pl.when(actual_steps > 0)
                 def _init_vmem():
                     # Initialize Q to zeros to prevent NaN pollution.
