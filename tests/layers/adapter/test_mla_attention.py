@@ -410,6 +410,8 @@ def test_pallas_mla_backend_impl():
     ("extra_kwargs", "expected_is_sparse"),
     [
         ({}, False),
+        ({"use_sparse": False, "non_causal_multi_token_decode": True}, False),
+        ({"topk_indices_buffer": None}, False),
         ({"use_sparse": True}, True),
         ({"topk_indices_buffer": torch.empty(0, dtype=torch.int32)}, True),
     ],

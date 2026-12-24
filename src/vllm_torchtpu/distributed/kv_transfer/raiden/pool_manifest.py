@@ -1471,16 +1471,6 @@ def _dsv4_row_region(*, row_bytes: int, num_rows: int) -> tuple[RegionSpec, ...]
     )
 
 
-def _dsv4_layer_spec(group: Any, layer_name: str) -> Any:
-    """The per-layer spec behind a DSv4 cache group.
-
-    Role geometry (`tokens_per_state`, `num_states`) is defined per layer, so
-    look up `layer_name` in the group's per-layer spec map (mirroring the
-    `_per_layer_spec` unwrap in `KVCacheManager.initialize_kv_cache`).
-    """
-    return _layer_spec_in_group(group, layer_name)
-
-
 def _dsv4_spec_field(spec: Any, field: str, layer_name: str) -> int:
     """One geometry field off a per-layer spec, or a hard failure.
 
@@ -1551,7 +1541,7 @@ def _dsv4_classify(
             if "swa_cache" in layer_name:
                 continue
             kv_tag_by_layer[layer_name] = _dsv4_kv_tag(
-                layer_name, _dsv4_layer_spec(group, layer_name)
+                layer_name, _layer_spec_in_group(group, layer_name)
             )
 
     entries: list[Dsv4LayerEntry] = []
@@ -1616,7 +1606,7 @@ def _dsv4_classify(
                 _dsv4_check_role_rows(
                     kv_tag,
                     layer_name,
-                    _dsv4_layer_spec(group, layer_name),
+                    _layer_spec_in_group(group, layer_name),
                     arrays,
                 )
     return entries

@@ -432,6 +432,24 @@ def test_sequence_tail_skips_upstream_partial_hits(patched, monkeypatch):
     assert manager.block_pool.get_cached_block(a.block_hashes[2], [1]) is None
 
 
+def test_sequence_tail_with_lookahead_skips_uncomputed_boundary(patched, monkeypatch):
+    # With 1-token hash lookahead (MTP), a request finishing at 7B computed
+    # tokens with one newly sampled (uncomputed) token has 7 block hashes,
+    # including 7B, but the lookahead token past 7B was never computed.
+    # Sequence-tail registration must subtract lookahead and register 6B only.
+    _flags(monkeypatch, fine=True, seq_tail=True)
+    manager = _manager(4, lookahead=1, retention_interval=None)
+    a = _request("a", list(range(7 * B)), lookahead=1)
+    _run(manager, a, decode=0)
+    assert a.num_computed_tokens == 7 * B
+    a.append_output_token_ids(10_000)
+    assert len(a.block_hashes) == 7
+    manager.free(a)
+    manager.new_step_starts()
+    assert manager.block_pool.get_cached_block(a.block_hashes[5], [1]) is not None
+    assert manager.block_pool.get_cached_block(a.block_hashes[6], [1]) is None
+
+
 @pytest.mark.parametrize("allow", [True, False])
 def test_allow_partial_hash_hits_false_keeps_hits_off(patched, monkeypatch, allow):
     # A caller that passes allow_partial_hash_hits=False (vLLM's simple KV

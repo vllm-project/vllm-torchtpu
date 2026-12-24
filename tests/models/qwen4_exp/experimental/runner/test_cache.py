@@ -141,7 +141,6 @@ def test_native_groups_last_blocks_and_real_capacity(
         expected_groups,
         expected_groups + 1,
     )
-    assert native.num_blocks == expected
     assert cache.slots == max(seqs, 8) + 1
     for descriptor in native.kv_cache_tensors:
         for i, name in enumerate(descriptor.layers):

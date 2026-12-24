@@ -118,7 +118,7 @@ QSA_BLOCK_SIZE = 128
 
 
 def get_qsa_cache_specs(config, tp_size, cache_dtype):
-    """Pure planner contract; model admission validates this geometry once."""
+    """Build QSA main and auxiliary `KVCacheLayerConfig`s for the planner."""
     fp8 = cache_dtype in ("fp8", "fp8_e4m3")
     head_dim = int(config.head_dim)
     index_dim = int(config.indexer_head_dim)

@@ -22,7 +22,7 @@ import importlib.util
 from collections.abc import Mapping, Sequence
 from dataclasses import Field, replace
 from dataclasses import fields as dataclass_fields
-from typing import Any, ClassVar, Protocol, TypeGuard, cast, runtime_checkable
+from typing import Any, ClassVar, Protocol, TypeGuard, cast
 
 import torch
 from vllm.config import VllmConfig
@@ -127,7 +127,6 @@ class KVCacheGroupLike(Protocol):
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int: ...
 
 
-@runtime_checkable
 class SpecWrapperLike(Protocol):
     """Structural contract for legacy objects wrapping a `kv_cache_spec`."""
 
@@ -202,10 +201,8 @@ def _composite_spec_map(spec: object) -> Mapping[str, KVCacheSpec] | None:
 
 
 def _is_group_with_spec(obj: object) -> TypeGuard[KVCacheGroupSpecLike]:
-    """Return True for a legacy `KVCacheGroupSpec` or duck-typed test group."""
-    if KVCacheGroupSpec is not None and isinstance(obj, KVCacheGroupSpec):
-        return True
-    return not isinstance(obj, KVCacheSpec) and isinstance(obj, SpecWrapperLike)
+    """Return True for a legacy `KVCacheGroupSpec`."""
+    return KVCacheGroupSpec is not None and isinstance(obj, KVCacheGroupSpec)
 
 
 def _is_new_kv_cache_group(obj: object) -> TypeGuard[KVCacheGroupLike]:
@@ -685,7 +682,12 @@ def make_full_attention_entry(
     dtype: torch.dtype,
     **kwargs: Any,
 ) -> KVCacheLayerEntry:
-    """Build a full-attention `KVCacheLayerConfig` or `FullAttentionSpec`."""
+    """Build a full-attention `KVCacheLayerConfig` or `FullAttentionSpec`.
+
+    On vLLM v0.35+, any `sliding_window` keyword argument is ignored because
+    sliding-window policy lives on `SlidingWindowManager` rather than
+    `FullAttentionManager`.
+    """
     if HAS_KV_CACHE_LAYER_CONFIG:
         is_draft = kwargs.pop("is_draft", False)
         kwargs.pop("sliding_window", None)

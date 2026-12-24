@@ -2389,7 +2389,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         # Assign via __dict__ because MLAAttentionImpl.is_sparse is ClassVar[bool]
         # while PallasMLAttentionBackendImpl serves both dense and sparse MLA.
         self.__dict__["is_sparse"] = bool(
-            kwargs.get("use_sparse", False) or "topk_indices_buffer" in kwargs
+            kwargs.get("use_sparse", False)
+            or kwargs.get("topk_indices_buffer") is not None
         )
 
         parallel_config = getattr(

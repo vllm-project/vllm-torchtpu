@@ -75,14 +75,13 @@ def test_upstream_qwen3_next_forward_unchanged():
 
 @requires_pinned_vllm
 def test_upstream_qwen3_5_mtp_forward_unchanged():
-    """Pin the upstream Qwen3.5 drafter forward that qwen3_5_mtp.py copies."""
+    """Pin upstream's Qwen3.5 drafter forward used unpatched on vLLM v0.35+."""
     source = inspect.getsource(UPSTREAM_PREDICTOR_FORWARD)
     actual_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
     assert actual_hash == PINNED_QWEN3_5_MTP_FORWARD_HASH, (
-        "Upstream Qwen3_5MultiTokenPredictor.forward has drifted. Re-sync "
-        "src/vllm_torchtpu/models/vllm/qwen3_5_mtp.py and re-check that it "
-        "still chunks and all-gathers under SP before admitting MTP in "
-        "tpu_platform.py."
+        "Upstream Qwen3_5MultiTokenPredictor.forward has drifted. Verify that "
+        "using upstream's forward unpatched still chunks and all-gathers under "
+        "SP before admitting MTP in tpu_platform.py."
     )
 
 

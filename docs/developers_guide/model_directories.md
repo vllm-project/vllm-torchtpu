@@ -150,9 +150,9 @@ so a model directory can hold code before it registers anything.
 ## Optional behaviour
 
 `register()` cannot see the served config, so do not switch it with a new
-environment variable. Register unconditionally, and put optional behaviour in
-the config hook it registers: `verify_and_update_config(vllm_config)` runs for
-the selected architecture with the full `vllm_config` (see
+environment variable. Register unconditionally, and put config-dependent
+behaviour in the config hook it registers: `verify_and_update_config(vllm_config)`
+runs for the selected architecture with the full `vllm_config` (for example,
 `TPUBeamConfig` in `models/beam/config.py`).
 
 vLLM calls the hook once, in the process that builds `VllmConfig`

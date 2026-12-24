@@ -165,11 +165,13 @@ def compresses_rows(entry: KVCacheLayerEntry) -> bool:
     )
 
 
-def stored_rows(spec: AttentionSpec) -> int:
-    """Rows a page of ``spec`` stores: ``block_size``, or vLLM's
+def stored_rows(entry: KVCacheLayerEntry) -> int:
+    """Rows a page of ``entry`` stores: ``block_size``, or vLLM's
     ``spec.num_states`` (``block_size // tokens_per_state``) when
     :func:`compresses_rows`."""
-    if not compresses_rows(spec):
+    spec = unwrap_layer_spec(entry)
+    assert isinstance(spec, AttentionSpec)
+    if not compresses_rows(entry):
         return spec.block_size
     tokens_per_state = cast(int, spec.tokens_per_state)
     if spec.block_size % tokens_per_state:

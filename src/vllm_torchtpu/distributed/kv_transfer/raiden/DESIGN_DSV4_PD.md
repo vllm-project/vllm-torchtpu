@@ -55,7 +55,7 @@ running DP4/DP4 DeepSeek-V4-Flash pair
     5    dsv4.state.hca.g5       32 tokens   128 tokens
 ```
 
-Page size in tokens is just `group.kv_cache_spec.block_size`. The 128 comes from
+Page size in tokens is just `group.block_size`. The 128 comes from
 `_swa_block_size` in `deepseek_v4_attention_op.py`, which clamps a page to the
 window.
 

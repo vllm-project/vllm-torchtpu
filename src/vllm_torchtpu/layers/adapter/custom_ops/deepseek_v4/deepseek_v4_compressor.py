@@ -493,7 +493,7 @@ class VllmDeepseekCompressor(DeepseekCompressor):
     def compressor_op(self):
         """Built on first use, since `state_block_size` is baked in statically.
 
-        Until `get_kv_cache_spec` runs during KV cache init, that attribute
+        Until `get_kv_cache_config` runs during KV cache init, that attribute
         holds the base class's CUDA-derived value rather than what this host
         page can take, and the op would trace against the wrong geometry.
         """

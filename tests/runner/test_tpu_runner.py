@@ -930,9 +930,23 @@ def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
 
 
 def test_spec_warmup_keeps_optimistic_output_placeholders():
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
     captured = []
     requests = _warmup_requests()
-    spec = SimpleNamespace(max_num_blocks_per_req=lambda _config, _max_pos: 1)
+    group = KVCacheGroup.from_layers(
+        {
+            "layer": FullAttentionManager.layer_config(
+                AttentionSpec(
+                    block_size=256,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.bfloat16,
+                )
+            )
+        }
+    )
 
     def execute_model(so):
         if so.scheduled_cached_reqs.req_ids:
@@ -943,10 +957,11 @@ def test_spec_warmup_keeps_optimistic_output_placeholders():
     runner = SimpleNamespace(
         max_model_len=256,
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
-        kv_cache_config=SimpleNamespace(
-            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        kv_cache_config=SimpleNamespace(num_blocks=4096, kv_cache_groups=[group]),
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(max_model_len=256),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
-        vllm_config=SimpleNamespace(),
         execute_model=execute_model,
         sample_tokens=lambda _: None,
         take_draft_token_ids=lambda: None,

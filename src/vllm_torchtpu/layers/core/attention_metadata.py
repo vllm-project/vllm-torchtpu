@@ -34,7 +34,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.core.kv_cache_compat import (
     KVCacheGroupEntry,
-    KVCacheLayerEntry,
     get_mamba_num_prefill_checkpoint_blocks,
     get_mamba_num_speculative_blocks,
     group_max_num_blocks_per_req,
@@ -45,14 +44,14 @@ from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 
 def attention_block_table_width(
     block_table: Any,
-    spec: KVCacheGroupEntry | KVCacheLayerEntry,
+    group: KVCacheGroupEntry,
     vllm_config: Any,
     model_len: int | None = None,
 ) -> int:
     """Match allocated, rank-local kernel page ordinals, including block splits."""
     if model_len is None:
         return block_table.max_num_blocks_per_req
-    pages = group_max_num_blocks_per_req(spec, vllm_config, model_len)
+    pages = group_max_num_blocks_per_req(group, vllm_config, model_len)
     return min(
         pages * getattr(block_table, "blocks_per_kv_block", 1),
         block_table.max_num_blocks_per_req,

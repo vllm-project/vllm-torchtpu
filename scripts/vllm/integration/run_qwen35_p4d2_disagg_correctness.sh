@@ -146,10 +146,10 @@ export P4D2_SHORT_REPEAT_LINES="${P4D2_SHORT_REPEAT_LINES:-32}"
 export P4D2_SHORT_REPEAT_COUNT="${P4D2_SHORT_REPEAT_COUNT:-3}"
 export P4D2_LONG_REPEAT_LINES="${P4D2_LONG_REPEAT_LINES:-96}"
 export P4D2_LONG_REPEAT_COUNT="${P4D2_LONG_REPEAT_COUNT:-3}"
-# With the Qwen3.5 chat template this is about 8.7k prompt tokens. With no
-# EAGLE block drop, 768-token alignment lands at 8448 (not a 3072-token
-# scheduler boundary), while scheduler alignment lands at 6144. This makes the
-# request sensitive to physical-vs-scheduler alignment.
+# With the Qwen3.5 chat template this is about 8.7k prompt tokens. Capping the
+# prefix hit at prompt_tokens - 1 and aligning down, 768-token alignment lands
+# at 8448 (not a 3072-token scheduler boundary), while scheduler alignment lands
+# at 6144. This makes the request sensitive to physical-vs-scheduler alignment.
 export P4D2_PREFIX_HIT_PROBE_LINES="${P4D2_PREFIX_HIT_PROBE_LINES:-272}"
 export P4D2_PREFIX_HIT_PROBE_COUNT="${P4D2_PREFIX_HIT_PROBE_COUNT:-3}"
 export P4D2_LONG_SHARED_LINES="${P4D2_LONG_SHARED_LINES:-72}"

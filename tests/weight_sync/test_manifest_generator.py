@@ -1060,3 +1060,52 @@ def test_transformers_legacy_orig_to_new_renaming_real_transformers() -> None:
     ]
     assert legacy_entries
     _validate_orig_to_new_renaming(legacy_entries, SimpleNamespace(model=hf_model))
+
+
+def test_transformers_orig_to_new_regex_real_vllm() -> None:
+    """Verify `_validate_and_invert_orig_to_new_regex` against real vLLM regexes."""
+    from transformers import Qwen2Config, Qwen2Model
+    from vllm.model_executor.models.transformers.base import (
+        NESTED_ATTN_SCALE_MAPPER,
+        Base,
+    )
+
+    from vllm_torchtpu.weight_sync.manifest_generator import (
+        _validate_and_invert_orig_to_new_regex,
+    )
+
+    assert (
+        _validate_and_invert_orig_to_new_regex(
+            NESTED_ATTN_SCALE_MAPPER.orig_to_new_regex,
+            SimpleNamespace(model=None),
+        )
+        == []
+    )
+
+    for bmp, expected in [
+        ("model", []),
+        ("transformer", [("model.", "transformer.")]),
+    ]:
+        hf_model = Qwen2Model(
+            Qwen2Config(
+                vocab_size=32,
+                hidden_size=16,
+                intermediate_size=32,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+            )
+        )
+        hf_model.base_model_prefix = bmp
+        wrapper = Base.__new__(Base)
+        wrapper.model = hf_model
+        wrapper.config = hf_model.config
+        wrapper._create_hf_to_vllm_mapper()
+        assert wrapper.hf_to_vllm_mapper.orig_to_new_regex
+        assert (
+            _validate_and_invert_orig_to_new_regex(
+                wrapper.hf_to_vllm_mapper.orig_to_new_regex,
+                wrapper,
+            )
+            == expected
+        )

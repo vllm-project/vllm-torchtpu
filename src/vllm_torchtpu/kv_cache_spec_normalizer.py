@@ -110,7 +110,7 @@ def normalize_kv_cache_specs_for_tpu[T: KVCacheLayerEntry](
             normalized[layer_name] = entry
             continue
         norm_spec = _normalize_one_spec(
-            unwrap_layer_spec(entry),
+            entry,
             kv_cache_dtype,
             attention_backend=attention_backend,
             pin_page_size=pin_page_size,
@@ -413,12 +413,13 @@ def _is_deepseek_v32_indexer_spec(spec: KVCacheSpec) -> bool:
 
 
 def _normalize_one_spec(
-    spec: KVCacheSpec,
+    entry: KVCacheLayerEntry,
     kv_cache_dtype: torch.dtype,
     *,
     attention_backend: type[PallasAttentionBackend] | None,
     pin_page_size: bool = True,
 ) -> KVCacheSpec:
+    spec = unwrap_layer_spec(entry)
     if not isinstance(spec, AttentionSpec):
         return spec
 
@@ -443,7 +444,7 @@ def _normalize_one_spec(
         assert attention_backend is not None
         backend = attention_backend
     page_size = backend.get_kv_cache_page_size_bytes(
-        stored_rows(spec),
+        stored_rows(entry),
         spec.num_kv_heads,
         spec.head_size,
         kv_cache_dtype,

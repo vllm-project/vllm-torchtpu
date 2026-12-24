@@ -2884,17 +2884,33 @@ class TestNamespace(unittest.TestCase):
 class TestHybridGeometry(unittest.TestCase):
     """resolve_kernel_geometry on hybrid unified-pool group structures."""
 
+    def _wrap_group(self, spec):
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            MambaManager,
+        )
+        from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
+
+        mgr = MambaManager if isinstance(spec, MambaSpec) else FullAttentionManager
+        block_size = spec.block_size if isinstance(spec.block_size, int) else 1280
+        return KVCacheGroup(
+            kv_cache_specs={"layer": spec},
+            manager_config=mgr.config(),
+            block_size=block_size,
+        )
+
     def _resolve(self, groups, unified=True):
+        from vllm_torchtpu.core.kv_cache_compat import iter_leaf_entries
         from vllm_torchtpu.offload import raiden_store as rs
 
-        kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=s) for s in groups]
-        )
+        wrapped_groups = [self._wrap_group(s) for s in groups]
+        kv_cache_config = SimpleNamespace(kv_cache_groups=wrapped_groups)
+        leaves = tuple(iter_leaf_entries(g)[0] for g in wrapped_groups)
         backend = MagicMock()
         backend.get_kv_cache_shape.return_value = (1, 256, 8, 2, 128)
         backend.is_ssm.return_value = False
         with (
-            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", tuple(groups)),
+            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", leaves),
             patch(
                 "vllm_torchtpu.platforms.tpu_platform.TpuPlatform."
                 "_find_non_ssm_backend",
@@ -2974,7 +2990,7 @@ class TestHybridGeometry(unittest.TestCase):
             "draft.attn": drafter,
         }
         kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=self._attn_spec())]
+            kv_cache_groups=[self._wrap_group(self._attn_spec())]
         )
         with (
             patch(
@@ -2996,16 +3012,18 @@ class TestHybridGeometry(unittest.TestCase):
         # In EngineCore process, resolve attention backend via selector fallback.
         from contextlib import nullcontext
 
+        from vllm_torchtpu.core.kv_cache_compat import iter_leaf_entries
         from vllm_torchtpu.offload import raiden_store as rs
 
-        kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=self._attn_spec())]
-        )
+        group = self._wrap_group(self._attn_spec())
+        kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
         backend = MagicMock()
         backend.get_kv_cache_shape.return_value = (1, 256, 8, 2, 128)
         backend.is_ssm.return_value = False
         with (
-            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", (self._attn_spec(),)),
+            patch.object(
+                rs, "_all_ranks_leaf_kv_cache_specs", iter_leaf_entries(group)
+            ),
             patch(
                 "vllm_torchtpu.platforms.tpu_platform.TpuPlatform."
                 "_find_non_ssm_backend",
@@ -4198,9 +4216,18 @@ def _build_spec(
         vllm_config.parallel_config.data_parallel_rank if dp_index is None else dp_index
     )
     if kv_cache_config is None:
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
         kv_cache_config = SimpleNamespace(
             kv_cache_groups=kv_cache_groups
-            or [SimpleNamespace(kv_cache_spec=object())],
+            or [
+                KVCacheGroup(
+                    kv_cache_specs={},
+                    manager_config=FullAttentionManager.config(),
+                    block_size=16,
+                )
+            ],
             kv_cache_tensors=[object()],
         )
     with contextlib.ExitStack() as stack:
@@ -4283,11 +4310,20 @@ class TestAllRanksKvBytesPerBlock(unittest.TestCase):
         self.assertEqual(rs.all_ranks_kv_bytes_per_block(), 4096)
 
     def test_falls_back_to_groups_without_tensors(self):
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
         from vllm_torchtpu.offload import raiden_store as rs
 
-        group = SimpleNamespace(
-            kv_cache_spec=SimpleNamespace(page_size_bytes=256), layer_names=["a", "b"]
+        layer = FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=4,
+                num_kv_heads=1,
+                head_size=16,
+                dtype=torch.bfloat16,
+            )
         )
+        group = KVCacheGroup.from_layers({"a": layer, "b": layer})
         cfg = SimpleNamespace(
             num_blocks=4,
             hisparse_host_num_blocks=None,

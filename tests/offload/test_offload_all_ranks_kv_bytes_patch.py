@@ -22,25 +22,37 @@ derivation and the worker wrapper's config hand-off.
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import core as engine_core_module
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 from vllm_torchtpu import _patch_vllm_offload_all_ranks_kv_bytes
+from vllm_torchtpu.core.kv_cache_compat import iter_leaf_entries
 from vllm_torchtpu.offload import raiden_store
 
 
 def _worker_config(bytes_per_block, num_blocks=2):
-    leaf = SimpleNamespace(name=f"leaf-{bytes_per_block}")
+    layer = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=4,
+            num_kv_heads=1,
+            head_size=16,
+            dtype=torch.bfloat16,
+            page_size_padded=bytes_per_block,
+        )
+    )
     return SimpleNamespace(
         num_blocks=num_blocks,
         hisparse_host_num_blocks=None,
         kv_cache_tensors=[SimpleNamespace(size=bytes_per_block * num_blocks)],
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=leaf)],
+        kv_cache_groups=[KVCacheGroup.from_layers({f"leaf-{bytes_per_block}": layer})],
     )
 
 
 def _leaves(configs):
-    return tuple(cfg.kv_cache_groups[0].kv_cache_spec for cfg in configs)
+    return tuple(iter_leaf_entries(cfg.kv_cache_groups[0])[0] for cfg in configs)
 
 
 def test_engine_core_records_before_deriving_the_scheduler_config():
