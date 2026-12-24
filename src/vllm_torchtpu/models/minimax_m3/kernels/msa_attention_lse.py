@@ -164,6 +164,22 @@ _TABLE_ROW = 128  # words per table row copy (the 1D table's tile)
 _FP4_PREFETCH = 2
 # Page copies a group's start loop issues per iteration (`_kernel`).
 _START_UNROLL = 4
+# `_pair_loop`: groups whose page copies are in flight ahead of the running
+# one(s), groups ahead of a group's page start whose table rows are copied,
+# and page copies a group issues (and waits) as one straight-line block.
+_PAIR_AHEAD = 6
+_PAIR_ROW_LEAD = 4
+_PAIR_FIXED_PAGES = 8
+
+
+def _pair_defers(ring: int) -> bool:
+    """Whether `_pair_loop` on a ring of `ring` group slots defers the next
+    groups' copies to a pair's end, issues each group's first copies as one
+    block and copies table rows in one window size: a whole pair still runs
+    before deferred copies are waited only with >= 4 groups in flight
+    (`_attention_call`'s ring). Smaller rings (the fused DCP calls' and the
+    megakernel prologue's 4) keep starting the next groups first."""
+    return ring - 2 >= 4
 # Tests: `_pair_loop` calls `on_write` for a pair before its store (a fault
 # the fused DCP call's interpret-mode check must catch).
 _MUTATE_PAIR_WRITE = False
@@ -727,6 +743,7 @@ def _kernel(
     grid_step=None,
     issue_unroll: int = _START_UNROLL,
     pair_match: bool = False,
+    kv_fp8: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -797,7 +814,14 @@ def _kernel(
     parent kernel that runs this body once per step of the served call's grid
     in a loop (`mkb.dcp4_stage`); None reads them from the grid.
 
-    `issue_unroll`, `pair_match` (with `pair`): `_pair_loop`'s."""
+    `issue_unroll`, `pair_match` (with `pair`): `_pair_loop`'s.
+
+    `kv_fp8` (4-bit pages, the width bodies; the K16 loop body keeps bf16):
+    K / V go to the MXU as e4m3, which holds every int4 value exactly,
+    against bf16 queries and p: half the weight-push bytes of bf16 pages,
+    with the same products and f32 sums. The same bits as bf16 pages were
+    measured on tpu7x only; another generation's mixed dot may sum in another
+    order (the CPU's does: interpret mode keeps bf16)."""
     step_id, num_steps_ = (
         (pl.program_id(0), pl.num_programs(0)) if grid_step is None else grid_step
     )
@@ -823,6 +847,11 @@ def _kernel(
     # `precision` levers (4-bit pages, `prefill_precision_levers`).
     qk8 = fp4 and "qk8" in precision
     pv8 = fp4 and "pv8" in precision
+    kv8 = fp4 and kv_fp8 and not (qk8 or pv8)
+
+    def p_cast(p, v):  # p (times the V scales) as the p @ v dot takes it
+        return p.astype(jnp.bfloat16 if kv8 else v.dtype)
+
     exp16_t = not fp4 and "exp16" in precision
     bias_t = not fp4 and "bias" in precision
     lanemask_t = not fp4 and "lanemask" in precision
@@ -883,7 +912,12 @@ def _kernel(
     window = pages_per_step * _TABLE_ROW
     # Window copies take the smallest of `sizes` that holds the group's rows
     # (`_ROW_WINDOWS`); a slot is `window` words whatever its copy's size.
-    sizes = tuple(n for n in _ROW_WINDOWS if n < window) + (window,)
+    # `pair`: 1024 words or the whole window, two conditional copies and
+    # waits per group instead of one per size (c48's 8-row tiles at DCP 4:
+    # 1024 words hold the keys up to ~460K tokens; 512 fell back to per-page
+    # rows past ~220K).
+    windows_of = (_ROW_WINDOWS[1],) if pair and _pair_defers(ring) else _ROW_WINDOWS
+    sizes = tuple(n for n in windows_of if n < window) + (window,)
     row_slots = table_rows[1].shape[0] if table_rows is not None else 0
     windows = page_table_ref.shape[0] >= window  # a table this small: rows only
 
@@ -1596,10 +1630,10 @@ def _kernel(
                         k_int, v_int = rows[:, :head_dim], rows[:, head_dim:]
                     # int4 values are exact in fp8; scales apply around the dots.
                     values.append(
-                        v_int.astype(jnp.float8_e4m3fn if pv8 else jnp.bfloat16)
+                        v_int.astype(jnp.float8_e4m3fn if pv8 or kv8 else jnp.bfloat16)
                     )
                     keys.append(
-                        k_int.astype(jnp.float8_e4m3fn if qk8 else jnp.bfloat16)
+                        k_int.astype(jnp.float8_e4m3fn if qk8 or kv8 else jnp.bfloat16)
                     )
                     k_scales.append(sk)
                     v_scales.append(sv)
@@ -1691,7 +1725,7 @@ def _kernel(
                                 tm_j = row_mask(j, j + 1, part_heads)
                                 p_j = jnp.exp2(jnp.where(tm_j, s_j, -jnp.inf))
                                 p_sum = p_j if p_sum is None else p_sum + p_j
-                                pv_ins.append((p_j * v_scale[:, pc]).astype(v_c.dtype))
+                                pv_ins.append(p_cast(p_j * v_scale[:, pc], v_c))
                             pv_c = jax.lax.dot_general(
                                 jnp.concatenate(pv_ins, axis=1),
                                 v_c,
@@ -1714,7 +1748,7 @@ def _kernel(
                             # One dot a page, added in a chain: the MXU
                             # accumulates them in its result buffer (one
                             # pop per group, not one per page).
-                            pv_in = (p_c * v_scale[:, cols]).astype(v_c.dtype)
+                            pv_in = p_cast(p_c * v_scale[:, cols], v_c)
                             if pv is None:
                                 pv = [None] * k16_chains
                             for j in range(g1 - g0):
@@ -1733,7 +1767,7 @@ def _kernel(
                                     pv = pv + x
                             continue
                         pv_c = jax.lax.dot_general(
-                            (p_c * v_scale[:, cols]).astype(v_c.dtype),
+                            p_cast(p_c * v_scale[:, cols], v_c),
                             v_c,
                             (((1,), (0,)), ((), ())),
                             preferred_element_type=jnp.float32,
@@ -1785,7 +1819,7 @@ def _kernel(
                 l_cur = jnp.sum(p, axis=1, keepdims=True)
                 p_v = p * v_scale if fp4 else p
                 pv = jax.lax.dot_general(
-                    p_v.astype(v.dtype),
+                    p_cast(p_v, v),
                     v,
                     (((1,), (0,)), ((), ())),
                     preferred_element_type=jnp.float32,
@@ -2098,23 +2132,28 @@ def _pair_loop(
     bound, ~2.5 ops per bundle); the pair's rows (an even tile's and the
     next) fill whole packed output tiles, so they store at once instead of
     each merging into a shared one. Other steps run their groups one by one.
-    Pages stream through a ring of 4 group slots, group ``g`` in slot
-    ``g % 4``: before the groups ``[w, w + n)`` run, groups ``w + 2 ..
-    w + n + 1`` start (2 groups in flight ahead of the running ones).
+    Pages stream through a ring of ``R`` group slots (the semaphores'),
+    group ``g`` in slot ``g % R``, ``A = R - 2`` groups in flight ahead of
+    the running ones: when groups ``[w, w + n)`` run, groups ``w + A ..
+    w + A + n - 1`` start. On a ring that `_pair_defers`, a pair reads their
+    page ids inside its width body, where the scheduler hides that scalar
+    work under the MXU chain, and starts their copies at its end, and a
+    group's first `_PAIR_FIXED_PAGES` copies issue as one straight-line block
+    (slots past its count copy its slot 0's page, which the body masks)
+    waited by one wait; a smaller ring starts them ahead of the pair.
 
     With `rows` ``(copy_rows, wait_rows, row_page, window_ref, row_slots)``
     (`_kernel`'s table-row ring; the table is not in SMEM), group ``g``'s
-    table rows go to ring slot ``g % row_slots``: groups 0 and 1's at the
-    call's start, group ``g + 2``'s when group ``g``'s page copies start
-    (after they read their own rows), so every group's rows are in flight
-    for a group's start before they are waited on. The page copies are the
-    same: the same pages into the same slots.
+    table rows go to ring slot ``g % row_slots``: the first ``L`` groups' at
+    the call's start (``L = min(_PAIR_ROW_LEAD, row_slots - 2)``), group
+    ``g + L``'s when group ``g``'s are waited, before its page ids are read.
+    The same pages land in the same slots: the same bits.
 
     `on_write` (`_kernel`'s): a pair's two tiles' after their one store;
     the groups run one by one call it from their own `write`.
 
     `issue_unroll` (`_START_UNROLL` or twice it): page copies a group's start
-    loop issues per iteration (the same copies in the same order).
+    loop issues per iteration past its straight-line block (the same copies).
 
     `pair_match`: an aligned pair of a paired step runs as a pair only when
     both groups run the same width body; otherwise its groups run one by one,
@@ -2142,41 +2181,81 @@ def _pair_loop(
             )
         return out
 
+    # Groups in flight past the running pair (`_attention_call`: _PAIR_AHEAD).
+    ahead_n = ring - 2
+    assert ahead_n >= 2, ring
+    defer = _pair_defers(ring)
     if rows is not None:
         copy_rows, wait_rows, row_page, window_ref, row_slots = rows
-        assert row_slots >= 4, row_slots  # slot g + 2 is free once g starts
+        # Rows of groups w + ahead_n .. w + ahead_n + 1 + lead are live at once.
+        lead = min(_PAIR_ROW_LEAD, row_slots - 2)
+        assert lead >= 2, row_slots
+    fixed = min(_PAIR_FIXED_PAGES, pages_per_step) if defer else 0
+    has_rows = rows is not None  # (`pair_at` binds its own `rows`)
 
-    def start(group_id):
-        slot = group_id % ring
-        base = msa_attention._slot(work_meta_ref[group_id], pages_per_step, 0)
-        kv_head = group_head(group_id)
+    def start_rows(group_id):
+        """Waits group `group_id`'s table rows and copies those of the group
+        `lead` ahead (into the slot of one whose pages started)."""
+        row_slot = group_id % row_slots
+        wait_rows(group_id, row_slot, window_ref[2 * row_slot] != 0)
+        pl.when(group_id + lead < num_groups)(
+            functools.partial(copy_rows, group_id + lead)
+        )
+
+    def page_ids(group_id):
+        """The pages of group `group_id`'s first `fixed` slots, straight-line
+        (the scheduler can then hide them under a running body). Slots past
+        the group's count take slot 0's page: the body masks them. A group past
+        the last reads the last's (it is never issued)."""
+        gid = jnp.minimum(group_id, num_groups - 1) if defer else group_id
+        base = msa_attention._slot(work_meta_ref[gid], pages_per_step, 0)
+        count = work_count_ref[gid]
         if rows is not None:
-            row_slot = group_id % row_slots
+            row_slot = gid % row_slots
             fits = window_ref[2 * row_slot] != 0
             row_start = window_ref[2 * row_slot + 1]
-            wait_rows(group_id, row_slot, fits)
+
+        def page_of(g, key):
+            if rows is None:  # an empty group's block slot 0 holds key -1
+                return page_table_lib.load(
+                    page_table_ref, jnp.maximum(key, 0) if fixed else key
+                )
+            return row_page(row_slot, g, key, fits, row_start)
+
+        pages = []
+        for g in range(fixed):
+            at = jnp.where(g < count, g, 0)
+            pages.append(page_of(at, work_page_ref[base + at]))
+        return types.SimpleNamespace(
+            base=base, count=count, kv_head=group_head(gid), pages=pages,
+            page_of=page_of,
+        )
+
+    def issue(group_id, ids):
+        """Starts group `group_id`'s page copies from its `page_ids`: the
+        first `fixed` slots' as one block, the rest in a loop."""
+        slot = group_id % ring
+        for g, page in enumerate(ids.pages):
+            for copy in copies(slot, slot, page, ids.kv_head, g=g):
+                copy.start(priority=g % 2)
 
         def one(g, queue=0):
-            key = work_page_ref[base + g]
-            if rows is None:
-                page = page_table_lib.load(page_table_ref, key)
-            else:
-                page = row_page(row_slot, g, key, fits, row_start)
-            for copy in copies(slot, slot, page, kv_head, g=g):
+            page = ids.page_of(g, work_page_ref[ids.base + g])
+            for copy in copies(slot, slot, page, ids.kv_head, g=g):
                 copy.start(priority=queue)
 
-        count = work_count_ref[group_id]
+        rest = jnp.maximum(ids.count - fixed, 0) if fixed else ids.count
 
         def start_n(i, carry):
             for j in range(issue_unroll):
-                one(issue_unroll * i + j, j % 2)
+                one(fixed + issue_unroll * i + j, j % 2)
             return carry
 
-        jax.lax.fori_loop(0, count // issue_unroll, start_n, 0)
+        jax.lax.fori_loop(0, rest // issue_unroll, start_n, 0)
         if issue_unroll > _START_UNROLL:  # then at most one 4-page block
-            done = count - count % issue_unroll
+            done = ids.count - rest % issue_unroll
 
-            @pl.when(count % issue_unroll >= _START_UNROLL)
+            @pl.when(rest % issue_unroll >= _START_UNROLL)
             def _block():
                 for j in range(_START_UNROLL):
                     one(done + j, j % 2)
@@ -2185,11 +2264,27 @@ def _pair_loop(
             one(g)
             return carry
 
-        jax.lax.fori_loop(count - count % _START_UNROLL, count, start1, 0)
-        if rows is not None:
-            # Slot (g + 2) % row_slots last held group g - 2's rows (started).
-            pl.when(group_id + 2 < num_groups)(
-                functools.partial(copy_rows, group_id + 2)
+        jax.lax.fori_loop(ids.count - rest % _START_UNROLL, ids.count, start1, 0)
+
+    def issue_if(group_id, ids):
+        pl.when((group_id < num_groups) & (ids.count > 0))(
+            functools.partial(issue, group_id, ids)
+        )
+
+    def start(group_id):
+        if rows is not None and defer:
+            start_rows(group_id)
+        elif rows is not None:  # the group's own rows; group g + lead's after its copies
+            row_slot = group_id % row_slots
+            wait_rows(group_id, row_slot, window_ref[2 * row_slot] != 0)
+        ids = page_ids(group_id)
+        if defer:
+            pl.when(ids.count > 0)(functools.partial(issue, group_id, ids))
+        else:
+            issue(group_id, ids)
+        if rows is not None and not defer:
+            pl.when(group_id + lead < num_groups)(
+                functools.partial(copy_rows, group_id + lead)
             )
 
     def start_if(group_id):
@@ -2198,24 +2293,49 @@ def _pair_loop(
     def wait(group_id):
         slot = group_id % ring
         count = work_count_ref[group_id]
-        n = 1
-        while n <= pages_per_step:
-            for copy in copies(slot, slot, 0, 0, n):
-                pl.when((count & n) != 0)(copy.wait)
-            n *= 2
+
+        if fixed:
+
+            @pl.when(count > 0)  # an empty group issued nothing
+            def _block():
+                for copy in copies(slot, slot, 0, 0, fixed):
+                    copy.wait()
+
+        def _rest():  # one wait per set bit of the pages past the block
+            left = count - fixed
+            n = 1
+            while n <= pages_per_step - fixed:
+                for copy in copies(slot, slot, 0, 0, n):
+                    pl.when((left & n) != 0)(copy.wait)
+                n *= 2
+
+        if fixed:
+            pl.when(count > fixed)(_rest)
+        else:
+            _rest()
 
     lo, hi = block_start_ref[b], block_start_ref[b + 1]
 
     @pl.when(lo == 0)
-    def _first():
+    def _first():  # loops, not unrolled: once a call, so less code to fetch
+        def each(n, fn):
+            if not defer:  # the small ring's first groups, unrolled
+                for d in range(n):
+                    pl.when(d < num_groups)(functools.partial(fn, d))
+                return
+
+            def body(d, carry):
+                fn(d)
+                return carry
+
+            jax.lax.fori_loop(0, jnp.minimum(n, num_groups), body, 0)
+
         if rows is not None:
-            for d in range(2):
-                pl.when(d < num_groups)(functools.partial(copy_rows, d))
-        start_if(0)
-        start_if(1)
+            each(lead, copy_rows)
+        each(ahead_n, start)
 
     def one_by_one(w, carry):
-        start_if(w + 2)
+        start_if(w + ahead_n)
         wait(w)
         g = group(w, mode="setup")
         g.run_widths()
@@ -2229,9 +2349,15 @@ def _pair_loop(
         return carry
 
     def pair_at(w, i):
-        """Groups w, w + 1 (pair i of the step) in one body."""
-        start_if(w + 2)
-        start_if(w + 3)
+        """Groups w, w + 1 (pair i of the step) in one body. With `defer`,
+        the page ids of the two groups `ahead_n` on are read inside it (hidden
+        under its MXU chain) and their copies start at its end."""
+        ahead = (w + ahead_n, w + ahead_n + 1)
+        for nxt in ahead:
+            if not defer:
+                start_if(nxt)
+            elif has_rows:
+                pl.when(nxt < num_groups)(functools.partial(start_rows, nxt))
         wait(w)
         wait(w + 1)
         outs = ([], [])
@@ -2259,17 +2385,23 @@ def _pair_loop(
                 fits = fits & (count <= width)
 
             def both(width=width):
+                ids = [page_ids(nxt) for nxt in ahead] if defer else []
                 ga.attend(width, True)
                 gb.attend(width, True)
                 store()
+                for nxt, nxt_ids in zip(ahead, ids):
+                    issue_if(nxt, nxt_ids)
 
             pl.when(fits)(both)
 
         @pl.when(count == 0)
         def _empty():
+            ids = [page_ids(nxt) for nxt in ahead] if defer else []
             ga.empty()
             gb.empty()
             store()
+            for nxt, nxt_ids in zip(ahead, ids):
+                issue_if(nxt, nxt_ids)
 
         if on_write is not None and not _MUTATE_PAIR_WRITE:
             written()  # one of the branches above stored both tiles
@@ -2505,20 +2637,21 @@ def _attention_call(
     # stream use the cache's flat buffer, so no more VMEM up to its size).
     k16 = k16_levers() if fp4 else frozenset()
     ring = 1 + (_k16_int(k16, "r", _FP4_PREFETCH) if fp4 else 1)
-    # `pair` (decode, streamed): two running groups + two in flight.
+    # `pair` (decode, streamed): two running groups + _PAIR_AHEAD in flight.
     pair = bool(pair) and not cache_size and not transposed and row_split == 1
     if pair:
-        ring = 4
+        ring = 2 + _PAIR_AHEAD
     # Streamed pages (no page cache; `pair` only with `pair_rows`): the table
-    # stays out of SMEM, its rows copied a group ahead (two ahead measured the
-    # same). A table copies in whole rows: a plain one is padded to them, a
-    # packed one (its halves split at its length) must hold them.
+    # stays out of SMEM, its rows copied a group ahead (`pair`: _PAIR_ROW_LEAD
+    # ahead, `_pair_loop`). A table copies in whole rows: a plain one is
+    # padded to them, a packed one (its halves split at its length) must hold
+    # them.
     rows_short = page_table.shape[0] % _TABLE_ROW
     packed_short = rows_short and page_table_lib.is_packed(page_table)
     table_rows = (
         not cache_size and (not pair or bool(pair_rows)) and not packed_short
     )
-    row_slots = ring
+    row_slots = max(ring, _PAIR_ROW_LEAD + 2) if pair else ring
     if table_rows and rows_short:
         page_table = jnp.pad(page_table, (0, _TABLE_ROW - rows_short))
     # Page buffers: a ring of groups, or (page cache) one flat array of
@@ -2618,6 +2751,10 @@ def _attention_call(
             | (k1_levers() | k16_levers() | k19_levers() if fp4 else frozenset()),
             pair=pair,
             carry_full_width=carry_full_width,
+            # Decode pages as e4m3 on the MXU. Interpret mode (CPU) keeps
+            # bf16: its mixed bf16 x e4m3 dot sums in another order (lse
+            # last bits), so CPU checks compare against the bf16 path.
+            kv_fp8=pair and fp4 and not interpret,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         )
     if stacked:
