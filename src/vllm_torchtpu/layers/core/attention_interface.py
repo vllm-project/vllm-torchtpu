@@ -1295,12 +1295,15 @@ def sparse_mla_window_lse_merge_unified(
     """Fused Bank B SWA-``window_size`` attention + online LSE merge over a
     unified 576B SparseCore KV cache.
 
-    Reads ONLY the ``<= window_size - 1`` cached prefix tokens per active
-    sequence from pre-update ``kv_cache`` and attends directly over
-    ``(kv_c_normed, k_pe)`` for the current chunk, while scattering the new
-    latents into ``kv_cache`` independently (enabling SparseCore/TensorCore
-    overlap). Eliminates ``[T, H, 640]`` Q concat, per-token Bank B SC gather,
-    and separate ``merge_attn_lse_pair`` HBM round-trips.
+    Scatters the current chunk's latents into ``kv_cache`` first so the donated
+    KV buffer flows through a strictly linear SSA chain (preventing XLA
+    CopyInsertion from cloning the multi-GB KV cache when a raw parameter forks
+    into concurrent SparseCore scatter and gather custom-calls), then gathers
+    ONLY the ``<= window_size - 1`` cached prefix tokens per active sequence
+    (strictly ``< prefix_len``, disjoint from the newly written slots) and
+    attends directly over ``(kv_c_normed, k_pe)`` for the current chunk.
+    Eliminates ``[T, H, 640]`` Q concat, per-token Bank B SC gather, and
+    separate ``merge_attn_lse_pair`` HBM round-trips.
     """
     assert spec.cache_type is KVCacheType.UNIFIED
     lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
@@ -1353,14 +1356,29 @@ def sparse_mla_window_lse_merge_unified(
         request_distribution_,
         merge_enabled_,
     ):
-        # Prefix gather reads pre-update kv_cache (strictly positions < prefix_len),
-        # so the TC SWA+LSE kernel has zero RAW dependency on the SC scatter below.
+        # Write the new chunk into kv_cache BEFORE the SWA prefix gather so the
+        # donated KV buffer stays on a strictly linear SSA chain
+        # (``kv_cache_ -> scatter -> swa_window_merge``). Forking ``kv_cache_``
+        # into concurrent SC gather and SC scatter custom-calls breaks input
+        # donation on large 106L graphs and forces XLA CopyInsertion to clone
+        # the full ~1.8 GiB KV buffer at both input and output. Prefix gather
+        # only reads positions ``< prefix_len``, which are disjoint from the
+        # ``[prefix_len, seq_len)`` slots written by scatter.
+        new_kv_cache = sparse_mla_write_unified_kv_shard(
+            kv_cache_,
+            kv_c_normed_,
+            k_pe_,
+            seq_lens_,
+            block_tables_,
+            query_start_loc_,
+            spec=spec,
+        )
         merged = swa_window_merge.sparse_mla_swa_window_lse_merge(
             ql_nope_,
             q_pe_,
             kv_c_normed_,
             k_pe_,
-            kv_cache_,
+            new_kv_cache,
             None,
             prefix_out_,
             prefix_lse_,
@@ -1374,15 +1392,6 @@ def sparse_mla_window_lse_merge_unified(
             cache_layout=cache_layout,
             return_lse=return_lse,
             merge_enabled=merge_enabled_,
-        )
-        new_kv_cache = sparse_mla_write_unified_kv_shard(
-            kv_cache_,
-            kv_c_normed_,
-            k_pe_,
-            seq_lens_,
-            block_tables_,
-            query_start_loc_,
-            spec=spec,
         )
         if return_lse:
             merged_out, merged_lse = cast(tuple[jax.Array, jax.Array], merged)
@@ -2188,13 +2197,27 @@ def sparse_mla_window_lse_merge(
         request_distribution_,
         merge_enabled_,
     ):
+        # Keep donated split KV caches on a strictly linear SSA chain
+        # (scatter -> swa_window_merge) so XLA CopyInsertion never clones the
+        # full KV buffers on multi-layer graphs.
+        new_nope, new_rope = sparse_mla_write_kv_shard(
+            kv_cache_nope_,
+            kv_cache_rope_,
+            kv_c_normed_,
+            k_pe_,
+            seq_lens_,
+            block_tables_,
+            query_start_loc_,
+            nope_spec=nope_spec,
+            rope_spec=rope_spec,
+        )
         merged = swa_window_merge.sparse_mla_swa_window_lse_merge(
             ql_nope_,
             q_pe_,
             kv_c_normed_,
             k_pe_,
-            kv_cache_nope_,
-            kv_cache_rope_,
+            new_nope,
+            new_rope,
             prefix_out_,
             prefix_lse_,
             seq_lens_,
@@ -2207,17 +2230,6 @@ def sparse_mla_window_lse_merge(
             cache_layout=cache_layout,
             return_lse=return_lse,
             merge_enabled=merge_enabled_,
-        )
-        new_nope, new_rope = sparse_mla_write_kv_shard(
-            kv_cache_nope_,
-            kv_cache_rope_,
-            kv_c_normed_,
-            k_pe_,
-            seq_lens_,
-            block_tables_,
-            query_start_loc_,
-            nope_spec=nope_spec,
-            rope_spec=rope_spec,
         )
         if return_lse:
             merged_out, merged_lse = cast(tuple[jax.Array, jax.Array], merged)
