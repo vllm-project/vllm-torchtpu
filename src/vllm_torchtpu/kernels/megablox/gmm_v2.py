@@ -906,7 +906,8 @@ def inner_kernel(
     branches = []
     for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
         branches.append(functools.partial(run_matmul_step, bucket_idx=bucket_idx))
-    bucket_idx = m_end_local // cfgs.tiles.bucket_base
+    # The smallest bucket holding rows [0, m_end_local); every step has a row.
+    bucket_idx = (m_end_local - 1) // cfgs.tiles.bucket_base
     lax.switch(bucket_idx, branches)
 
 
@@ -940,11 +941,9 @@ def fill_metadata(
     metadata_ref.gm_id_to_m_offset[0] = 0
 
     @jax.named_scope("inner_tm_loop")
-    def inner_tm_loop(tm_id, curr_m_offset, *, end_m_offset, group_id):
+    def inner_tm_loop(tm_id, curr_m_offset, *, end_m_offset, group_id, gm_size):
         local_offset = curr_m_offset % cfgs.dims.size_lhs_sublane
-        tm_size = jnp.minimum(
-            cfgs.tiles.tile_m - local_offset, end_m_offset - curr_m_offset
-        )
+        tm_size = jnp.minimum(gm_size - local_offset, end_m_offset - curr_m_offset)
 
         metadata_ref.gm_id_to_group_id[tm_id] = group_id
 
@@ -987,10 +986,20 @@ def fill_metadata(
         curr_num_gm = jnp.where(should_process, curr_num_gm, 0)
         next_num_gm = num_gm + curr_num_gm
 
+        # Spread the group's rows evenly over its gm tiles, in whole buckets,
+        # instead of filling tile_m rows and leaving a short last tile. The tile
+        # count and the bucket rows computed stay the same; a short tile still
+        # streams the group's whole weight block, so it is the costly one.
+        gm_size = align_to(
+            pl.cdiv(aligned_group_size, jnp.maximum(curr_num_gm, 1)),
+            cfgs.tiles.bucket_base,
+        )
+
         tm_loop_fn = functools.partial(
             inner_tm_loop,
             end_m_offset=end_m_offset,
             group_id=group_id,
+            gm_size=gm_size,
         )
         lax.fori_loop(num_gm, next_num_gm, tm_loop_fn, start_m_offset)
 
@@ -1727,6 +1736,14 @@ def gmm_v2(
 
     # Prepare block specs.
     rhs_scale_spec = rhs_bias_spec = rhs_global_scale_spec = None
+    if tiles.tile_m % tiles.bucket_base or tiles.bucket_base % dims.size_lhs_sublane:
+        # A gm tile spans whole buckets and starts its group's later tiles on a
+        # sublane (fill_metadata).
+        raise ValueError(
+            f"tile_m ({tiles.tile_m}) must be a multiple of bucket_base "
+            f"({tiles.bucket_base}), and bucket_base of the lhs sublane block "
+            f"({dims.size_lhs_sublane})"
+        )
     if tiles.tile_m != tiles.bucket_base and pl.cdiv(dims.size_k, tiles.tile_k) > 1:
         raise NotImplementedError(
             f"Partial-M buckets (tile_m={tiles.tile_m}, bucket_base="

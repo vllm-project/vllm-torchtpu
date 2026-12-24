@@ -1050,6 +1050,65 @@ def test_gmm_prequantized_lhs_matches_reference(packed, fuse_act):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "group_sizes",
+    [
+        # Groups ending on bucket boundaries, groups spanning several gm tiles
+        # and one group that leaves a sublane-unaligned start for the next.
+        [128, 640, 1100, 3, 261, 0, 512, 1152],
+        [2049, 7, 384, 256, 1, 1023],
+    ],
+)
+def test_gmm_prequantized_lhs_splits_groups_over_tiles(group_sizes):
+    _require_tpu()
+
+    in_size, out_size = 512, 512
+    num_groups, batch_size = len(group_sizes), sum(group_sizes)
+    key_lhs, key_rhs = jax.random.split(jax.random.key(1))
+    lhs = jax.random.normal(key_lhs, (batch_size, in_size), jnp.float32)
+    lhs_q, lhs_scale = quantize_tensor(
+        lhs, jnp.float8_e4m3fn, axis=1, block_size=in_size
+    )
+    rhs = jax.random.uniform(key_rhs, (num_groups, in_size, out_size), minval=-1)
+    rhs_q, rhs_scale = quantize_tensor(
+        rhs, jnp.float8_e4m3fn, axis=1, block_size=in_size
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+    group_sizes = jnp.asarray(group_sizes, jnp.int32)
+
+    lhs_dequant = lhs_q.astype(jnp.float32) * lhs_scale
+    raw = reference_gmm(lhs_dequant, rhs_q, group_sizes, rhs_scale=rhs_scale)
+    gate, up = jnp.split(raw, 2, axis=-1)
+    expected = apply_act_fn(interleave_lane(gate, up), "silu")
+
+    actual = gmm_v2(
+        pack_fp8_lhs(lhs_q),
+        rhs_q,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        preferred_element_type=jnp.bfloat16,
+        fuse_act="silu",
+        lhs_scale=jnp.broadcast_to(lhs_scale, (batch_size, 128)),
+        tile_info=TileSizes(tile_m=512, tile_k=in_size, tile_n=256, bucket_base=128),
+    )
+    scale = float(jnp.max(jnp.abs(expected)))
+    _assert_allclose(
+        actual.astype(jnp.float32) / scale, expected / scale, atol=2e-2, rtol=0
+    )
+
+
+def test_gmm_v2_rejects_tile_m_off_the_bucket_ladder(monkeypatch):
+    _validation_tpu_info(monkeypatch)
+    with pytest.raises(ValueError, match="multiple of bucket_base"):
+        gmm_v2(
+            jnp.zeros((64, 512), jnp.bfloat16),
+            jnp.zeros((2, 512, 256), jnp.bfloat16),
+            jnp.full((2,), 32, dtype=jnp.int32),
+            tile_info=TileSizes(tile_m=192, tile_k=512, tile_n=256, bucket_base=128),
+        )
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("num_rows", [16, 40, 1024])
 def test_quantize_pack_fp8_lhs_matches_quantize_then_pack(num_rows):
     """One scale per row (amax to the fp8 maximum), then `pack_fp8_lhs`'s
