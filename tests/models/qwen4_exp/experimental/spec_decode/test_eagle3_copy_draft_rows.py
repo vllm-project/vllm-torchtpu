@@ -15,6 +15,7 @@
 model-owned EAGLE/MTP proposer."""
 
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -183,3 +184,57 @@ def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
     assert fitted.shape == (p, 2)
     assert torch.equal(fitted[:n], out[:n])
     assert (fitted[n:] == 0).all()
+
+
+@pytest.mark.parametrize(
+    "share, pcp, lockstep, expect_bound",
+    [
+        (False, False, False, True),
+        (True, False, False, False),
+        (False, True, False, False),
+        (False, False, True, False),
+    ],
+)
+def test_load_model_binds_shared_selection_only_when_draft_rows_on(
+    share, pcp, lockstep, expect_bound
+):
+    """`load_model` binds shared QSA selection only when `_resolve_draft_rows()`
+    returns True (not under IndexShare, PCP, or EP-DP lockstep)."""
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="mtp")
+    proposer.vllm_config.scheduler_config = SimpleNamespace(
+        max_num_batched_tokens=512
+    )
+    proposer.runner._pcp_enabled = pcp
+    proposer.runner._dp_lockstep_enabled = lambda: lockstep
+
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=None)
+    bound: list[tuple[object, int]] = []
+
+    def bind_shared_selection(target_model, max_tokens):
+        bound.append((target_model, max_tokens))
+        return True
+
+    draft = SimpleNamespace(
+        supports_draft_rows=True,
+        bind_shared_selection=bind_shared_selection,
+        has_own_embed_tokens=True,
+        has_own_lm_head=True,
+    )
+    proposer._load_draft_model = lambda _target: setattr(proposer, "draft_model", draft)
+    proposer._init_mtp_index_sharing = lambda: setattr(
+        proposer, "_share_mtp_indices", share
+    )
+    proposer._build_mtp_loop_model = lambda: None
+    proposer._build_mtp_fused_loop = lambda: None
+
+    with mock.patch(
+        "vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3."
+        "get_layers_from_vllm_config",
+        return_value={},
+    ):
+        proposer.load_model(target)
+
+    if expect_bound:
+        assert bound == [(target, 512)]
+    else:
+        assert bound == []
