@@ -354,11 +354,7 @@ def run_shared_expert_overlap_decoder_layer(
         return _unused_sum, residual_out
     shared, routed = parts
     routed = routed[..., : shared.shape[-1]]
-    scale_fn = getattr(runner, "_maybe_apply_routed_scale_to_output", None)
-    if callable(scale_fn):
-        routed = scale_fn(routed)
-    else:
-        scale = float(getattr(runner, "routed_scaling_factor", 1.0))
-        if scale != 1.0:
-            routed = routed * scale
+    scale = float(getattr(runner, "routed_scaling_factor", 1.0))
+    if scale != 1.0:
+        routed = routed * scale
     return routed, runner._tpu_shared_barrier_op(shared + residual_out)
