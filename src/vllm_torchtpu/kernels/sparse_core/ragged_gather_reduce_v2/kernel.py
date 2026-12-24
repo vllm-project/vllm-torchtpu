@@ -182,6 +182,11 @@ def _col_gather_spec(
     )
 
 
+def _garbage_row(refs: memory_ref.KernelRefs) -> int:
+    """The output row that takes the scatters of rows with no final value."""
+    return refs.data.out.shape[0] - 1
+
+
 def _row_kernel(
     src_indices_refs: tuple[jax.Ref, ...],
     topk_weights_refs: tuple[jax.Ref, ...],
@@ -287,7 +292,7 @@ def _row_kernel(
     # Per source row, the (VMEM source row, HBM destination row) of its
     # scatter. Rows whose group is not yet fully reduced in this sub-chunk,
     # and padding rows, are routed to a throwaway row.
-    garbage_dst = refs.data.out.shape[0] - 1
+    garbage_dst = _garbage_row(refs)
     dma_src_rows = []
     dma_dst_rows = []
     for s in range(cfg.num_row_subchunks):
@@ -402,7 +407,7 @@ def _col_kernel(
     # `cfg.skip_garbage_writes`: they all target one HBM row and contend.
     dma_src_row_slice = refs.scratch.dma_src_row_vmem[row_slice]
     dma_dst_row_slice = refs.scratch.dma_dst_row_vmem[row_slice]
-    garbage_dst = refs.data.out.shape[0] - 1
+    garbage_dst = _garbage_row(refs)
     copies = []
     for i in range(num_simd_lanes):
         copy = pltpu.make_async_copy(
