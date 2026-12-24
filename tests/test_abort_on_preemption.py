@@ -300,6 +300,7 @@ def test_capacity_preemption_skips_preempted_event_when_collect_stats_false(
     outputs = scheduler.update_from_output(terminal_step, _runner_output([]))
     terminal = outputs[2].outputs[0]
     assert terminal.finish_reason == FinishReason.ERROR
+    assert request.num_preemptions == 1
     assert not any(
         event.type == EngineCoreEventType.PREEMPTED for event in (terminal.events or ())
     )

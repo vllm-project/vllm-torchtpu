@@ -991,15 +991,33 @@ def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
     config folds to one spec per group, so both decide alike whether the KV
     cache has arrays of several shapes (`has_multi_shapes_kv_caches`).
     """
+    from vllm.v1.core import kv_cache_planning
     from vllm.v1.engine import core as engine_core_module
     from vllm.v1.worker.worker_base import WorkerWrapperBase
 
     from vllm_torchtpu.offload.raiden_store import (
+        attach_draft_kv_layer_names,
         record_all_ranks_kv_bytes_per_block,
         record_all_ranks_leaf_kv_cache_specs,
     )
 
     marker = "_tpu_all_ranks_kv_bytes_patch"
+    original_get_kv_cache_configs = engine_core_module.get_kv_cache_configs
+    if not original_get_kv_cache_configs.__dict__.get(marker, False):
+
+        def get_kv_cache_configs_tpu(vllm_config, layer_configs, *args, **kwargs):
+            raw_layers = [dict(worker_layers) for worker_layers in layer_configs]
+            kv_cache_configs = original_get_kv_cache_configs(
+                vllm_config, layer_configs, *args, **kwargs
+            )
+            for cfg, worker_layers in zip(kv_cache_configs, raw_layers):
+                attach_draft_kv_layer_names(cfg, worker_layers)
+            return kv_cache_configs
+
+        get_kv_cache_configs_tpu.__dict__[marker] = True
+        engine_core_module.get_kv_cache_configs = get_kv_cache_configs_tpu
+        kv_cache_planning.get_kv_cache_configs = get_kv_cache_configs_tpu
+
     original_generate = engine_core_module.generate_scheduler_kv_cache_config
     if not original_generate.__dict__.get(marker, False):
 
@@ -1393,11 +1411,10 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
         if module is not None:
             module.resolve_kv_cache_block_sizes = patched_resolve
 
-    # Upstream _promote_local_kv_cache_specs asserts that all workers share
-    # uniform KV cache layer configs across groups, raising ValueError when
-    # encountering heterogeneous layer configurations (e.g. hybrid
+    # Upstream _promote_local_kv_cache_specs raises ValueError when workers do
+    # not share uniform KV cache layer configs across groups, e.g. for hybrid
     # attention/Mamba models, pure linear state layers, or disaggregated PCP
-    # configurations with per-group block sizing). We patch it to catch
+    # configurations with per-group block sizing. We patch it to catch
     # ValueError and return the unmodified layer_configs dict so initialization
     # falls back cleanly to the TPU hybrid/PCP cache coordinator without
     # crashing or logging a false promotion warning.

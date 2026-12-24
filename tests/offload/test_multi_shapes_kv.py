@@ -22,6 +22,7 @@ each layout, over KV cache configs planned as vLLM plans them.
 """
 
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -119,7 +120,20 @@ def _minimax_m3(*, int4: bool, layers: int = 3) -> KVCacheConfig:
                 block, 1, head_dim, torch.float8_e4m3fn
             ),
         )
-    return _config([_full(leaves)])
+    raw_layers = {
+        name: (
+            replace(
+                SlidingWindowManager.layer_config(spec, sliding_window=4096),
+                is_draft=True,
+            )
+            if name.startswith("draft_model.")
+            else FullAttentionManager.layer_config(spec)
+        )
+        for name, spec in leaves.items()
+    }
+    cfg = _config([_full(leaves)])
+    raiden_store.attach_draft_kv_layer_names(cfg, raw_layers)
+    return cfg
 
 
 def _deepseek_v4() -> KVCacheConfig:
@@ -375,8 +389,6 @@ def test_sliding_window_spec_drafter_leaves_are_not_skipped_on_either_side():
     # no drafter layer, and skip_draft_kv raises "found no sliding-window
     # drafter K/V layers" instead of sizing the host pool past
     # cpu_bytes_to_use.
-    from dataclasses import replace
-
     def window(is_draft):
         spec = AttentionSpec(
             block_size=128,

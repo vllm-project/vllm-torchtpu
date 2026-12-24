@@ -3724,26 +3724,14 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         # The planned bytes per block cover one group, the drafter's pages
         # every group: with two groups the host pool could exceed
         # cpu_bytes_to_use.
-        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
-        from tests.offload.test_multi_shapes_kv import _config
+        from tests.offload.test_multi_shapes_kv import _config, _full
 
         (group,) = self._worker_config(sliding_window=4096).kv_cache_groups
-        leaves = group.kv_cache_spec.kv_cache_specs
+        leaves = group.kv_cache_specs
         draft = {"draft.layers.0.attn": leaves["draft.layers.0.attn"]}
         target = {k: v for k, v in leaves.items() if k not in draft}
 
-        two_groups = _config(
-            [
-                (
-                    ",".join(names),
-                    UniformTypeKVCacheSpecs(
-                        block_size=self.BLOCK_SIZE, kv_cache_specs=names
-                    ),
-                )
-                for names in (target, draft)
-            ]
-        )
+        two_groups = _config([_full(target), _full(draft)])
         with self.assertRaisesRegex(
             ValueError, r"needs a single KV cache group \(.*\), got 2"
         ):

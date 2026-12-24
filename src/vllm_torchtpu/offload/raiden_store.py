@@ -132,6 +132,7 @@ from vllm_torchtpu.core.kv_cache_compat import (
     group_total_page_size_bytes,
     is_circular_buffer_entry,
     is_full_attention_entry,
+    is_layer_config,
     is_mamba_entry,
     is_sliding_window_entry,
     iter_leaf_entries,
@@ -317,6 +318,7 @@ def all_ranks_kv_bytes_per_block() -> int | None:
 # copy of the first worker's, which lacks the layers of other pipeline stages,
 # so this is where it sees every layer. None until recorded.
 _all_ranks_leaf_kv_cache_specs: tuple[Any, ...] | None = None
+_all_ranks_draft_kv_bytes_per_block: int | None = None
 
 
 def record_all_ranks_leaf_kv_cache_specs(
@@ -327,7 +329,7 @@ def record_all_ranks_leaf_kv_cache_specs(
     Called where `record_all_ranks_kv_bytes_per_block` is, from the same list,
     so the engine core and each worker record the same specs.
     """
-    global _all_ranks_leaf_kv_cache_specs
+    global _all_ranks_leaf_kv_cache_specs, _all_ranks_draft_kv_bytes_per_block
     # Exclude unprojected_specs on empty projected groups (PP > 1): every
     # worker's config is already aggregated here, so falling back to
     # distinct_specs would double-count layers hosted on other PP stages.
@@ -336,6 +338,12 @@ def record_all_ranks_leaf_kv_cache_specs(
         for cfg in kv_cache_configs
         for group in cfg.kv_cache_groups
         for leaf in iter_leaf_entries(group, include_unprojected=False)
+    )
+    _all_ranks_draft_kv_bytes_per_block = sum(
+        leaf.page_size_bytes
+        for cfg in kv_cache_configs
+        for name, leaf in _iter_named_kv_leaves(cfg)
+        if name in draft_kv_layer_names(cfg)
     )
     return _all_ranks_leaf_kv_cache_specs
 
@@ -356,34 +364,51 @@ def _require_all_ranks_leaf_kv_cache_specs() -> tuple[Any, ...]:
     return leaves
 
 
-def is_draft_kv_leaf(leaf: Any) -> bool:
-    """A speculative drafter's sliding-window K/V leaf, which `skip_draft_kv`
-    keeps off host: a non-MLA `FullAttentionSpec` with `is_draft` (the runner
-    sets it on each drafter layer in `KVCacheManager.get_kv_cache_spec`) and
-    a `sliding_window`, as the KV cache config holds a drafter's
-    sliding-window layer with the hybrid manager off (which `skip_draft_kv`
-    requires). A `SlidingWindowSpec` leaf is not one: the workers register
-    only `FullAttentionSpec` K/V leaves (`_iter_named_kv_leaves`), so the
-    spec's bytes and the workers' skipped layers come from the same leaves."""
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec
-
+def is_draft_kv_layer_config(entry: Any) -> bool:
+    """Whether `entry` is a speculative drafter's sliding-window K/V layer
+    config (`KVCacheLayerConfig.is_draft=True`, `SlidingWindowManager`,
+    non-MLA `AttentionSpec`), which `skip_draft_kv` keeps off host once
+    promoted into a full-attention group."""
+    if not is_layer_config(entry):
+        return False
+    spec = unwrap_layer_spec(entry)
     return (
-        isinstance(leaf, FullAttentionSpec)
-        and not isinstance(leaf, MLAAttentionSpec)
-        and leaf.is_draft
-        and leaf.sliding_window is not None
+        isinstance(spec, AttentionSpec)
+        and not isinstance(spec, MLAAttentionSpec)
+        and bool(getattr(entry, "is_draft", False))
+        and is_sliding_window_entry(entry)
     )
+
+
+def attach_draft_kv_layer_names(
+    kv_cache_config: KVCacheConfig,
+    layer_configs: Mapping[str, Any],
+) -> frozenset[str]:
+    """Record a worker's promoted sliding-window drafter K/V layer names on
+    `kv_cache_config` before `KVCacheGroup` drops per-layer `is_draft` and
+    pre-promotion `SlidingWindowManager` policy.
+
+    Only names present in `_iter_named_kv_leaves(kv_cache_config)` (full-
+    attention K/V leaves) are kept, so a drafter left in a
+    `SlidingWindowManager` group (hybrid manager on) is not skipped on either
+    the scheduler or the worker side."""
+    promoted_kv_names = {name for name, _ in _iter_named_kv_leaves(kv_cache_config)}
+    draft_names = frozenset(
+        name
+        for name, entry in layer_configs.items()
+        if name in promoted_kv_names and is_draft_kv_layer_config(entry)
+    )
+    kv_cache_config.__dict__["_tpu_draft_kv_layer_names"] = draft_names
+    return draft_names
 
 
 def all_ranks_draft_kv_bytes_per_block() -> int:
     """The drafter's share of `all_ranks_kv_bytes_per_block`: the page bytes
-    of every `is_draft_kv_leaf` leaf in the specs recorded by
-    `record_all_ranks_leaf_kv_cache_specs` (RuntimeError if none were)."""
-    return sum(
-        leaf.page_size_bytes
-        for leaf in _require_all_ranks_leaf_kv_cache_specs()
-        if is_draft_kv_leaf(leaf)
-    )
+    of every promoted sliding-window drafter K/V leaf recorded across all
+    workers by `record_all_ranks_leaf_kv_cache_specs` (RuntimeError if none
+    were)."""
+    _require_all_ranks_leaf_kv_cache_specs()
+    return _all_ranks_draft_kv_bytes_per_block or 0
 
 
 def iter_leaf_kv_cache_specs(kv_cache_spec):
@@ -2247,12 +2272,13 @@ def _iter_named_kv_leaves(
 
 def draft_kv_layer_names(kv_cache_config: KVCacheConfig) -> set[str]:
     """The K/V layers of `kv_cache_config` that `skip_draft_kv` leaves out
-    of the host store: the drafter's sliding-window layers
-    (`is_draft_kv_leaf`)."""
+    of the host store: the drafter's sliding-window layers promoted into a
+    full-attention group (`attach_draft_kv_layer_names`)."""
+    recorded = kv_cache_config.__dict__.get("_tpu_draft_kv_layer_names")
+    if not recorded:
+        return set()
     return {
-        name
-        for name, leaf in _iter_named_kv_leaves(kv_cache_config)
-        if is_draft_kv_leaf(leaf)
+        name for name, _ in _iter_named_kv_leaves(kv_cache_config) if name in recorded
     }
 
 
@@ -3116,8 +3142,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             if not draft_bytes:
                 raise ValueError(
                     "TPURaidenOffloadingConnector: skip_draft_kv found no "
-                    "sliding-window drafter K/V layers (KVCacheSpec.is_draft) "
-                    "in the recorded KV cache specs"
+                    "sliding-window drafter K/V layers "
+                    "(KVCacheLayerConfig.is_draft) in the recorded KV cache specs"
                 )
             bytes_per_block_all_ranks -= draft_bytes
         assert bytes_per_block_all_ranks > 0
