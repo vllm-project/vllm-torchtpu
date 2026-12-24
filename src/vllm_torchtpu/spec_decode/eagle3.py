@@ -2982,8 +2982,11 @@ class Eagle3Proposer:
         # The writes are side effects of a deferred graph, and no draft read
         # roots it: the runner enqueues only the drafts it gets back, which
         # here are placeholders. Materialize them before the runner's KV
-        # connector saves these caches.
-        synchronize_tensors()
+        # connector saves these caches. When the runner fences the step's
+        # sampled-token copy behind them (`_fence_spec_kv_under_token_copy`),
+        # enqueuing is enough: no one sees the step's tokens before they ran,
+        # and the connector's saves wait on device events recorded after them.
+        synchronize_tensors(wait=not runner._fence_spec_kv_under_token_copy)
         if not getattr(self, "_pass1_only_logged", False):
             # Serving evidence that this path runs. The load line comes from
             # load_model, not from a step, so it does not show that.

@@ -278,7 +278,13 @@ _PREFILL1 = [
 
 
 def _prefill_run(
-    monkeypatch, *, pass1_only, num_chunks, return_device, two_pass_gate=0
+    monkeypatch,
+    *,
+    pass1_only,
+    num_chunks,
+    return_device,
+    two_pass_gate=0,
+    fence_kv=False,
 ):
     import torch._dynamo
 
@@ -325,6 +331,8 @@ def _prefill_run(
         # stage_h2d_upload's bookkeeping (the device_seed path's uploads).
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
+        # The runner fences the step's sampled-token copy behind the drafter.
+        _fence_spec_kv_under_token_copy=fence_kv,
     )
     proposer._draft_attn_layer_names = {DRAFT_LAYER}
     proposer.draft_model = _ToyDraft(world)
@@ -400,7 +408,7 @@ def test_pass1_only_writes_every_row_like_the_single_pass(
     assert torch.equal(new.world.kv, ref.world.kv)
     assert torch.equal(new.world.idx, ref.world.idx)
     # One full materialization, with no tensors named, after every chunk.
-    assert new.syncs == [((), {}, num_chunks)]
+    assert new.syncs == [((), {"wait": True}, num_chunks)]
     if return_device:
         assert isinstance(new.drafts, torch.Tensor)
         assert new.drafts.dtype == torch.int32
@@ -430,7 +438,23 @@ def test_pass1_only_holds_with_the_two_pass_gate_set(monkeypatch, num_chunks):
     assert new.world.step0_rows_seen == []
     assert torch.equal(new.world.kv, control.world.kv)
     assert torch.equal(new.world.idx, control.world.idx)
-    assert new.syncs == [((), {}, num_chunks)]
+    assert new.syncs == [((), {"wait": True}, num_chunks)]
+
+
+@pytest.mark.parametrize("num_chunks", [1, 2])
+def test_pass1_only_only_enqueues_when_the_token_copy_is_fenced(
+    monkeypatch, num_chunks
+):
+    """With the sampled-token copy fenced behind the drafter, pass 1's writes
+    are enqueued, not waited for: the tokens reach the host only after
+    them. The caches it leaves are the same."""
+    opts = dict(num_chunks=num_chunks, return_device=True)
+    waited = _prefill_run(monkeypatch, pass1_only=True, **opts)
+    fenced = _prefill_run(monkeypatch, pass1_only=True, fence_kv=True, **opts)
+
+    assert fenced.syncs == [((), {"wait": False}, num_chunks)]
+    assert torch.equal(fenced.world.kv, waited.world.kv)
+    assert torch.equal(fenced.world.idx, waited.world.idx)
 
 
 def test_pass1_only_logs_its_serving_evidence_once(monkeypatch):

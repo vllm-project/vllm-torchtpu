@@ -6035,9 +6035,11 @@ class TPUModelRunner(GPUModelRunner):
         # TPURaidenOffloadingConnector records in get_finished, would miss
         # those writes. (vLLM likewise defers wait_for_save and the metadata
         # clear past its drafter.) ngram drafts below from host tokens and
-        # writes no KV. The wait above also proves the previous forward
-        # finished, so a store deferred behind it can be handed to raiden in
-        # this step rather than the next.
+        # writes no KV. Where the drafter waited for the device above, that
+        # wait also proves the previous forward finished, so a store deferred
+        # behind it can be handed to raiden in this step rather than the next;
+        # a pass-1-only drafter under the token-copy fence does not wait, and
+        # such a store goes to raiden at a later step.
         self.maybe_wait_for_kv_save()
         (
             finished_sending,
