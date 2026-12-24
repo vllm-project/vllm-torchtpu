@@ -131,6 +131,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FFN_AG_PIECES: int = 1
     TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
     TPU_MINIMAX_M3_SP_LOCAL_ROUTE: bool = False
+    TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS: int = 0
     TPU_MOE_DENSE_FP4_MAX_TOKENS: int = 16
     TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
@@ -1401,6 +1402,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_MINIMAX_M3_SP_E4M3_QKV) and no row pieces; others are unchanged.
     "TPU_MINIMAX_M3_SP_LOCAL_ROUTE": env_bool(
         "TPU_MINIMAX_M3_SP_LOCAL_ROUTE", default=False
+    ),
+    # "full" SP steps of at least this many tokens run the attention input's
+    # e4m3 all-gather and qkv_proj as one Pallas call
+    # (kernels/collectives/ag_matmul_e4m3.py) that multiplies each row chunk
+    # as it lands, instead of a SparseCore all-gather the TensorCore waits for
+    # and the product after it. Same bits (same e4m3 x e4m3 products, f32
+    # accumulation and scaling as quant._e4m3_rows_matmul). Needs
+    # TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER, TPU_MINIMAX_M3_SP_E4M3_QKV and
+    # qar_reduce_scatter armed (TPU_MINIMAX_M3_SP_QRS: its ring and mesh on a
+    # tpu7x 2x2x1). 0 = off.
+    "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS", 0
     ),
     # "full" SP: instead of reduce-scattering o_proj's per-rank partial sums
     # (bf16 [T, hidden]), all-to-all the attention output (bf16 [T, heads/TP x

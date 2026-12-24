@@ -416,6 +416,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # The decode add + norm op's torch entry (TPU_MINIMAX_M3_DECODE_ADD_NORM).
     "vllm_torchtpu/models/minimax_m3/ops/decode_add_norm.py",
     "vllm_torchtpu/models/minimax_m3/sp_o_proj.py",
+    # The fused attention input gather + qkv_proj op's JAX body.
+    "vllm_torchtpu/models/minimax_m3/sp_ag_qkv.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion

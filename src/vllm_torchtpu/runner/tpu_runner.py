@@ -8055,6 +8055,11 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.distributed import pallas_all_reduce
 
             pallas_all_reduce.arm(self.model_config.get_hidden_size(), self.device)
+            if envs.TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS > 0:
+                # After the Pallas all-reduce: the op runs over its mesh.
+                from vllm_torchtpu.models.minimax_m3 import sp_ag_qkv
+
+                sp_ag_qkv.arm(self.model)
         if (
             envs.TPU_LM_HEAD_STREAM_A2A
             and envs.TPU_LM_HEAD_STREAM

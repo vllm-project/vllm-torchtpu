@@ -42,7 +42,13 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import index_reuse as msa_index_reuse
-from vllm_torchtpu.models.minimax_m3 import local_index_q, norm_hoist, quant, sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import (
+    local_index_q,
+    norm_hoist,
+    quant,
+    sp_ag_qkv,
+    sp_o_proj,
+)
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, msa_fp4
 from vllm_torchtpu.models.minimax_m3.ops.msa import (
     get_msa_dcp_op,
@@ -631,6 +637,9 @@ class MiniMaxM3SparseAttention(nn.Module):
     def _qkv(
         self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
     ) -> torch.Tensor:
+        if isinstance(hidden_states, sp_ag_qkv.ShardRows):
+            # Un-gathered rows: qkv_proj gathers them as it multiplies.
+            return sp_ag_qkv.ag_qkv(self, hidden_states)
         if isinstance(hidden_states, quant.NormedRows):
             method = self.qkv_proj.quant_method
             return method.apply_normed_rows(self.qkv_proj, hidden_states)
@@ -682,11 +691,13 @@ class MiniMaxM3SparseAttention(nn.Module):
 
         ``hidden_states`` may come as e4m3 rows with per-row f32 scales
         (an SP step's e4m3 all-gather), which qkv_proj contracts as e4m3, or
-        as a list of such gathered row pieces (model.py `_norm_gather_pieces`).
-        ``project=False`` returns this rank's heads before o_proj. ``qkv``
-        (with hidden_states None) is qkv_proj's output, already computed
-        (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR). ``mkb_step``: the step's MKB plan
-        (TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn): the chain runs as one MKB call."""
+        as a list of such gathered row pieces (model.py `_norm_gather_pieces`),
+        or as this rank's un-gathered e4m3 rows (`sp_ag_qkv.ShardRows`), which
+        qkv_proj gathers itself. ``project=False`` returns this rank's heads
+        before o_proj. ``qkv`` (with hidden_states None) is qkv_proj's output,
+        already computed (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR). ``mkb_step``: the
+        step's MKB plan (TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn): the chain runs
+        as one MKB call."""
         if mkb_step is not None:
             from vllm_torchtpu.models.minimax_m3 import mkb_backbone
 

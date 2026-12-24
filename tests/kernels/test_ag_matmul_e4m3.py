@@ -209,3 +209,26 @@ def test_fused_interpret_column_groups(tpu7x):
 
     got = _run(body, (q, s, w, ws))
     np.testing.assert_array_equal(got, whole)
+
+
+def _exact_inputs(r, k, n, seed):
+    """`_inputs` with a sparse ternary weight: every f32 partial sum of the
+    dot is exact, so any summation order gives the same bits."""
+    q, s, _, ws = _inputs(r, k, n, seed)
+    rng = np.random.default_rng(seed + 1)
+    w = rng.integers(-1, 2, (8 * k, n)) * (rng.random((8 * k, n)) < 0.1)
+    return q, s, jnp.asarray(w, jnp.float8_e4m3fn), ws
+
+
+@pytest.mark.parametrize("r,k,n", [(128, 256, 256), (256, 128, 384), (64, 128, 128)])
+def test_fused_interpret_bitexact(tpu7x, r, k, n):
+    """Bit for bit the XLA all-gather + dot on exact sums; a table with two
+    ring positions' owners swapped (row blocks in each other's place) is
+    caught."""
+    args = _exact_inputs(r, k, n, seed=r + k + n)
+    ref = _run(_ref, args)
+    tab = agm.layout_table(_devices())
+    np.testing.assert_array_equal(_run(_fused(tab), args), ref)
+    bad = tab.copy()
+    bad[agm.OWNER, [0, 2]] = bad[agm.OWNER, [2, 0]]
+    assert not np.array_equal(_run(_fused(bad), args), ref)

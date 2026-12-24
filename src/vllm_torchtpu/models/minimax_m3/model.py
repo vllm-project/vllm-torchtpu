@@ -54,6 +54,7 @@ from vllm_torchtpu.models.minimax_m3 import (
     norm_hoist,
     quant,
     residual_ar,
+    sp_ag_qkv,
     sp_o_proj,
 )
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
@@ -305,19 +306,38 @@ class MiniMaxM3DecoderLayer(nn.Module):
         update: torch.Tensor | None,
         fp8: bool,
         e4m3_out: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
+        shard_rows: bool = False,
+    ) -> tuple[torch.Tensor, object]:
         """(shard + update, all-gathered norm(shard + update)): one fused pass
         over the shard when it feeds an e4m3 gather and an update is pending.
-        ``e4m3_out`` returns the gathered e4m3 rows and their scales."""
+        ``e4m3_out`` returns the gathered e4m3 rows and their scales;
+        ``shard_rows`` (with ``fp8``) leaves the rows un-gathered
+        (`sp_ag_qkv.ShardRows`), for a consumer that gathers them itself."""
         if not fp8:
             if update is not None:
                 shard = shard + update
             return shard, tensor_model_parallel_all_gather(norm(shard), 0)
         shard, q, scale = self._norm_quant(norm, shard, update)
+        if shard_rows:
+            return shard, sp_ag_qkv.ShardRows(q, _gather_row_scales(scale))
         q, scale = _gather_rows_e4m3(q, scale)
         if e4m3_out:
             return shard, (q, scale)
         return shard, (q.float() * scale).to(shard.dtype)
+
+    def _attn_norm_gather(
+        self, shard: torch.Tensor, update: torch.Tensor | None
+    ) -> tuple[torch.Tensor, object]:
+        """`_norm_gather` of the attention input; its e4m3 rows stay
+        un-gathered where qkv_proj gathers them itself (`sp_ag_qkv`)."""
+        return self._norm_gather(
+            self.input_layernorm,
+            shard,
+            update,
+            envs.TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER,
+            envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
+            shard_rows=sp_ag_qkv.applies(self.self_attn, shard.shape[0] * self.tp_size),
+        )
 
     def _norm_quant(
         self, norm: GemmaRMSNorm, shard: torch.Tensor, update: torch.Tensor | None
@@ -382,14 +402,16 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 shard = _reduce_scatter_rows(attn + hidden_states / self.tp_size)
         else:
             attn_pieces = envs.TPU_MINIMAX_M3_SP_ATTN_PIECES or _ag_pieces_on()
-            gather = self._norm_gather_pieces if attn_pieces else self._norm_gather
-            shard, normed = gather(
-                self.input_layernorm,
-                shard,
-                update,
-                envs.TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER,
-                envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
-            )
+            if attn_pieces:
+                shard, normed = self._norm_gather_pieces(
+                    self.input_layernorm,
+                    shard,
+                    update,
+                    envs.TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER,
+                    envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
+                )
+            else:
+                shard, normed = self._attn_norm_gather(shard, update)
             layer_input = shard
             if sp_o_proj.applies(o_proj):
                 attn = self.self_attn(positions, normed, project=False)
@@ -620,9 +642,7 @@ def _quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return (x.float() / scale).to(torch.float8_e4m3fn), scale
 
 
-def _gather_rows_e4m3(
-    q: torch.Tensor, scale: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _gather_row_scales(scale: torch.Tensor) -> torch.Tensor:
     # TPU_TP_PALLAS_SMALL_ALL_GATHER: the f32 row scales (a few KiB) in one
     # Pallas call (None when it is not armed: XLA's all-gather as before).
     scales = None
@@ -630,6 +650,13 @@ def _gather_rows_e4m3(
         scales = pallas_all_reduce.all_gather_small(get_tp_group().ranks, scale)
     if scales is None:
         scales = tensor_model_parallel_all_gather(scale, 0)
+    return scales
+
+
+def _gather_rows_e4m3(
+    q: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    scales = _gather_row_scales(scale)
     return tensor_model_parallel_all_gather(q, 0), scales
 
 
