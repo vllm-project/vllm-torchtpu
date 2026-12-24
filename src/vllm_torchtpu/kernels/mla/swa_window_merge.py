@@ -760,8 +760,18 @@ def mla_swa_window_lse_merge_reference(
         la = lax.dynamic_slice(la_pad, (q_start, 0), (bq, num_heads))
 
         s_mat = (
-            jnp.einsum("thd,md->thm", qn.astype(jnp.float32), k_n_f32)
-            + jnp.einsum("thd,md->thm", qp.astype(jnp.float32), k_r_f32)
+            jnp.einsum(
+                "thd,md->thm",
+                qn.astype(jnp.float32),
+                k_n_f32,
+                precision=lax.Precision.HIGHEST,
+            )
+            + jnp.einsum(
+                "thd,md->thm",
+                qp.astype(jnp.float32),
+                k_r_f32,
+                precision=lax.Precision.HIGHEST,
+            )
         ) * (sm_scale * k_scale)
 
         q_pos = prefix_len + local_q_off + jnp.arange(bq, dtype=jnp.int32)
@@ -774,7 +784,10 @@ def mla_swa_window_lse_merge_reference(
         m_b = jnp.max(s_mat, axis=-1)
         p = jnp.exp(s_mat - m_b[:, :, None])
         l_b = jnp.sum(p, axis=-1)
-        pv_b = jnp.einsum("thm,md->thd", p, k_n_f32) * k_scale
+        pv_b = (
+            jnp.einsum("thm,md->thd", p, k_n_f32, precision=lax.Precision.HIGHEST)
+            * k_scale
+        )
         lse_b = m_b + jnp.log(l_b)
 
         finite_a = jnp.isfinite(la)
