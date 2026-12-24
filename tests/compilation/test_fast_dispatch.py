@@ -73,6 +73,9 @@ def test_options_default_off():
     "raw, message",
     [
         ({"fast_compiled_call": 1}, "must be a bool"),
+        ({"disable_deduplicated_calls_max_tokens": True}, "must be a int"),
+        ({"disable_deduplicated_calls_max_tokens": "64"}, "must be a int"),
+        ({"disable_deduplicated_calls_max_tokens": -1}, "must be >= 0"),
         ({"fast_call": True}, "unknown keys"),
         # Removed: warm-up compiles under serving's global state, so the
         # GLOBAL_STATE guard stays.
@@ -83,6 +86,15 @@ def test_options_default_off():
 def test_options_are_strict(raw, message):
     with pytest.raises(ValueError, match=message):
         compile_options.parse(raw)
+
+
+def test_disable_deduplicated_calls_max_tokens_parses():
+    assert compile_options.parse({"disable_deduplicated_calls_max_tokens": 64}) == (
+        CompileOptions(disable_deduplicated_calls_max_tokens=64)
+    )
+    assert compile_options.get(SimpleNamespace(additional_config=None)) == (
+        CompileOptions()
+    )
 
 
 def test_platform_import_leaves_torch_compile_alone():

@@ -715,6 +715,35 @@ def artifact_store_enabled(vllm_config: VllmConfig) -> bool:
     return enabled
 
 
+def code_layout_overrides(size: int | None, max_tokens: int = 0) -> dict[str, str]:
+    """Return per-bucket XLA code-layout options for ``size``.
+
+    Disables XLA deduplicated call outlining when the static token bucket is at
+    most ``max_tokens`` tokens (from
+    ``additional_config["tpu_compile"]["disable_deduplicated_calls_max_tokens"]``).
+    """
+    if size is None or max_tokens <= 0 or size > max_tokens:
+        return {}
+    return {"xla_tpu_enable_deduplicated_calls": "DISABLED"}
+
+
+def code_layout_options(
+    size: int | None, max_tokens: int = 0
+) -> contextlib.AbstractContextManager[Any]:
+    """Context manager applying ``code_layout_overrides(size, max_tokens)``."""
+    overrides = code_layout_overrides(size, max_tokens)
+    if not overrides:
+        return contextlib.nullcontext()
+    from torch_tpu._internal.compiler_options import custom_compiler_options
+
+    logger.info(
+        "[TpuCompilerAdaptor] Compiling the %d-token program with %s",
+        size,
+        overrides,
+    )
+    return custom_compiler_options(overrides)
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -740,6 +769,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         self._config_hash: str | None = None
         # additional_config["tpu_artifact_store"], also read in compile_factors.
         self._store_enabled = False
+        # additional_config["tpu_compile"]["disable_deduplicated_calls_max_tokens"],
+        # also read in compile_factors.
+        self._disable_deduplicated_calls_max_tokens = 0
 
     def initialize_cache(
         self, cache_dir: str, disable_cache: bool = False, prefix: str = ""
@@ -749,8 +781,13 @@ class TpuCompilerAdaptor(CompilerInterface):
 
     def compile_factors(self, vllm_config: VllmConfig) -> CompileFactors:
         """Hash TPU runtime sources that sit behind custom-op boundaries."""
+        from vllm_torchtpu.compilation import compile_options
+
         self._tpu_hash = compute_tpu_compilation_hash(vllm_config)
         self._store_enabled = artifact_store_enabled(vllm_config)
+        self._disable_deduplicated_calls_max_tokens = compile_options.get(
+            vllm_config
+        ).disable_deduplicated_calls_max_tokens
         # vLLM's own hash of the config's compile factors (what its cache dir
         # folds in as "config"), needed only for the artifact store's key.
         self._config_hash = hash_config(vllm_config) if self._store_enabled else None
@@ -884,6 +921,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -923,7 +961,10 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
-        with torch._guards.tracing(tracing_ctx):
+        with (
+            torch._guards.tracing(tracing_ctx),
+            code_layout_options(size, self._disable_deduplicated_calls_max_tokens),
+        ):
             compiled_fn = _tpu_backend(graph, example_inputs)
 
         # Read `serialize` off the object TpuBackend returned, before any
@@ -1005,6 +1046,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         was_wrapped: bool,
         fingerprint: str | None,
         replay_after_save: bool = True,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], bool]:
         """Compile `graph`, save its entry to `save_path`, and optionally rebuild.
 
@@ -1015,7 +1057,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         graph, copied again only if a fallback recompile is needed.
         """
         with executable_reload.track_compilation() as compile_tracker:
-            compiled_fn, entry = self._run_backend(graph, example_inputs)
+            compiled_fn, entry = self._run_backend(graph, example_inputs, size=size)
 
         def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
             assert key is not None and save_path is not None
@@ -1096,7 +1138,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         # Recompile from the caller's graph: TpuBackend mutates the graph it
         # compiles, so `graph` is no longer a pristine input.
         fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
-        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs)
+        compiled_fn, entry = self._run_backend(
+            fallback_graph, example_inputs, size=size
+        )
         if saved:
             assert save_path is not None
             saved = save(entry, fallback_graph)
@@ -1589,6 +1633,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             save_path,
             key,
             label=f"range {compile_range}",
+            size=size,
         )
 
         # Offer this bucket to later traces of the same model, so a graph that
@@ -1608,6 +1653,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         label: str,
         try_local: bool = False,
         replay_after_save: bool = True,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], tuple[str, str, bool] | None]:
         """Compile `graph` or replay a local/peer artifact when `save_path` is set."""
         # aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied
@@ -1710,6 +1756,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
                 replay_after_save=replay_after_save,
+                size=size,
             )
             handle = (
                 (key, save_path, was_wrapped)
@@ -1810,6 +1857,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
             # The save replaced `path` with a new file, so a store entry that
             # was a link to the stale one would still hand out the stale
