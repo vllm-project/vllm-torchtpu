@@ -711,7 +711,8 @@ def test_pair_rows_kernel_matches_the_xla_plan(ep, t_local, g_local, topk, block
     """plan_kernel.build_pair_rows (interpret mode), fed a payload carrying
     every source's build_local_ranks words and the table kernel's plan
     tables, gives routing_pairs_from_tables' pos, mirror_pos and slab_row
-    exactly, rows routed nowhere included."""
+    exactly, rows routed nowhere included; an entry whose pair computes on
+    another shard points past the slab at an element of its own."""
     from vllm_torchtpu.kernels.experimental.push_fused_moe.layer import (
         _exchange_layout,
         _pack_routing_exchange,
@@ -759,7 +760,12 @@ def test_pair_rows_kernel_matches_the_xla_plan(ep, t_local, g_local, topk, block
             out, *tables, jnp.int32(me), ep=ep, t_local=t_local, topk=topk,
             e_total=e_total, shard_stride=kw["shard_stride"], interpret=True,
         )  # fmt: skip
-        for g_arr, w_arr in zip(got, want):
+        slab_end = host.act_scale_slab_rows(kw["shard_stride"]) * 128
+        want_slab = np.asarray(want[2])
+        want_slab = np.where(
+            want_slab < slab_end, want_slab, slab_end + np.arange(want_slab.size)
+        )
+        for g_arr, w_arr in zip(got, (*want[:2], want_slab)):
             np.testing.assert_array_equal(np.asarray(g_arr), np.asarray(w_arr))
 
 
