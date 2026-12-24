@@ -111,9 +111,9 @@ def _table():
     return msa_dcp_merge_rh.layout_table(jax.devices()[:N])
 
 
-def _run(args, send, defer=False, send_first=False):
+def _run(args, send, defer=False, send_first=False, early=False, stage=False):
     """``send``: None (attention, then the one-hop merge), "raw" or "pairs"
-    (`defer` / `send_first`: `DcpSend.defer` / `DcpSend.send_first`)."""
+    (`defer` / `send_first` / `early` / `stage`: the `DcpSend` fields)."""
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     rh_table = _table()
     # The served configuration: pairs only where the table pairs a chip's cores.
@@ -131,7 +131,8 @@ def _run(args, send, defer=False, send_first=False):
             return y[None]
         order = msa_dcp_send_merge.head_order(rank[0], rh_table, G * HG, G, N)
         spec = msa_dcp_send_merge.spec(
-            "x", N, pairs=send == "pairs", defer=defer, send_first=send_first
+            "x", N, pairs=send == "pairs", defer=defer, send_first=send_first,
+            early=early, stage=stage,
         )
         sel_rot = jnp.take(ins[0], order, axis=1)
         out, lse, *sent = _attend(
@@ -213,6 +214,53 @@ def test_send_merge_pairs_send_first_same_bits(served, reqs):
     got = _run(args, send="pairs", defer=True, send_first=True)
     assert np.isfinite(got).all()
     np.testing.assert_array_equal(ref, got)
+
+
+@needs_8_tpu
+@pytest.mark.parametrize("reqs", [4, 8, 16, 64])
+def test_send_merge_pairs_early_same_bits(served, reqs):
+    """Deferring pairs whose last non-own step starts its copies before the
+    kept merge, a merged buffer per step (`DcpSend.early`), also with
+    `send_first`: the bits of the deferring pairs."""
+    args = _inputs(reqs, seed=reqs + 5)
+    jax.clear_caches()
+    for send_first in (False, True):
+        ref = _run(args, send="pairs", defer=True, send_first=send_first)
+        got = _run(args, send="pairs", defer=True, send_first=send_first, early=True)
+        assert np.isfinite(got).all()
+        np.testing.assert_array_equal(ref, got)
+
+
+@needs_8_tpu
+@pytest.mark.parametrize("reqs", [2, 4, 16])
+def test_send_merge_stage_same_bits(served, reqs):
+    """Raw sends from per-step copies, retired at the call's end
+    (`DcpSend.stage`): the bits of the raw sends."""
+    args = _inputs(reqs, seed=reqs + 6)
+    jax.clear_caches()
+    ref = _run(args, send="raw")
+    got = _run(args, send="raw", stage=True)
+    assert np.isfinite(got).all()
+    np.testing.assert_array_equal(ref, got)
+
+
+def test_early_stage_apply(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(
+        envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY", "32-64;96-128", raising=False
+    )
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE", "16-16",
+                        raising=False)
+    assert msa_dcp_send_merge.pair_early_applies(64)
+    assert not msa_dcp_send_merge.pair_early_applies(160)
+    assert msa_dcp_send_merge.stage_applies(16)
+    assert not msa_dcp_send_merge.stage_applies(32)
+    # Each field only where its send applies.
+    assert msa_dcp_send_merge.spec("x", N, pairs=True, defer=True, early=True).early
+    assert not msa_dcp_send_merge.spec("x", N, pairs=True, early=True).early
+    assert not msa_dcp_send_merge.spec("x", N, pairs=True, stage=True).stage
+    assert msa_dcp_send_merge.spec("x", N, stage=True).stage
 
 
 def test_order_ends_with_own_head():

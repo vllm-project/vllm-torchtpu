@@ -57,6 +57,8 @@ PAIRS_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS"
 TIGHT_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM"
 DEFER_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER"
 SEND_FIRST_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST"
+EARLY_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY"
+STAGE_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE"
 DCP = 8
 _LANES = 128
 
@@ -134,6 +136,29 @@ def pair_send_first_applies(num_tokens: int) -> bool:
     return any(lo <= num_tokens <= hi for lo, hi in spans)
 
 
+def pair_early_applies(num_tokens: int) -> bool:
+    """Whether a deferring pairs step starts its last non-own step's copies
+    before merging the step before, with a merged-block buffer per step
+    (`msa_attention_lse.DcpSend.early`, same bits;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY token intervals, read at trace
+    time)."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(EARLY_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def stage_applies(num_tokens: int) -> bool:
+    """Whether a raw-send step sends each grid step's blocks from a copy of
+    their own and retires them all at the call's end
+    (`msa_attention_lse.DcpSend.stage`, same bits;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE token intervals, read at trace time)."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(STAGE_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
 def order_table(table, num_q_heads: int, num_kv_heads: int, dcp: int) -> np.ndarray:
     """int32 ``[dcp, G]``: the order in which each rank attends the KV heads,
     ending with its own (rank ``r``'s head blocks are KV head ``r // blocks``'s).
@@ -197,11 +222,13 @@ def tight_vmem_applies(num_tokens: int) -> bool:
 
 def spec(
     axis: str, dcp: int, pairs: bool = False, tight_vmem: bool = True,
-    defer: bool = False, send_first: bool = False,
+    defer: bool = False, send_first: bool = False, early: bool = False,
+    stage: bool = False,
 ) -> msa_attention_lse.DcpSend:
     return msa_attention_lse.DcpSend(
         dcp=dcp, axis=axis, pairs=pairs, tight_vmem=tight_vmem,
         defer=pairs and defer, send_first=pairs and defer and send_first,
+        early=pairs and defer and early, stage=not pairs and stage,
     )
 
 
