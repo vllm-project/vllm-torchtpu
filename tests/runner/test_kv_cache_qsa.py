@@ -138,6 +138,45 @@ def test_for_runner_finds_sparse_qsa_layers_structurally(num_spec, ring_size):
     )
 
 
+def test_for_runner_includes_draft_model_qsa_layer():
+    target_layers = [_QsaLayer(0), _QsaLayer(1)]
+    draft_layer = _QsaLayer(2)
+    draft_layer.main_attn_layer_name = "mtp.layers.0.self_attn.attn"
+    runner = SimpleNamespace(
+        model=torch.nn.Sequential(torch.nn.Linear(2, 2), *target_layers),
+        drafter=SimpleNamespace(draft_model=torch.nn.Sequential(draft_layer)),
+        max_num_reqs=MAX_NUM_REQS,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+    )
+    side_caches = QsaSideCaches.for_runner(runner)
+    assert side_caches is not None
+    expected = [*target_layers, draft_layer]
+    assert all(a is b for a, b in zip(side_caches.owners, expected, strict=True))
+    assert side_caches.raw_ring_shape(draft_layer) == (
+        MAX_NUM_REQS + 1,
+        8,
+        INDEX_HEAD_DIM,
+    )
+
+
+def test_for_runner_deduplicates_shared_qsa_layer():
+    shared_layer = _QsaLayer(0)
+    draft_only = _QsaLayer(1)
+    runner = SimpleNamespace(
+        model=torch.nn.Sequential(shared_layer),
+        drafter=SimpleNamespace(
+            draft_model=torch.nn.Sequential(shared_layer, draft_only)
+        ),
+        max_num_reqs=MAX_NUM_REQS,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+    )
+    side_caches = QsaSideCaches.for_runner(runner)
+    assert side_caches is not None
+    assert len(side_caches.owners) == 2
+    assert side_caches.owners[0] is shared_layer
+    assert side_caches.owners[1] is draft_only
+
+
 def test_runner_without_sparse_qsa_layers_has_no_side_caches():
     # Only the model is read: nothing else is needed without sparse QSA.
     runner = SimpleNamespace(model=torch.nn.Linear(2, 2))

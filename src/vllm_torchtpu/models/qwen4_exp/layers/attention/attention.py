@@ -33,6 +33,7 @@ from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import (
     load_batched_rpa_op,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention.metadata import (
+    QsaCompactCache,
     StepAttnMetadata,
     read_num_valid_tokens,
     read_qsa_compact_cache,
@@ -58,10 +59,6 @@ if TYPE_CHECKING:
     from transformers import Qwen4ExpTextConfig
     from vllm.config import CacheConfig, ModelConfig
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-
-    from vllm_torchtpu.models.qwen4_exp.layers.attention.metadata import (
-        QsaCompactCache,
-    )
 
 
 class Qwen4ExpAttention(nn.Module):
@@ -302,28 +299,37 @@ class Qwen4ExpAttention(nn.Module):
     ) -> torch.Tensor | None:
         """Output of the tokamax QSA core, or None for the plain-XLA path.
 
-        Runs only when the op is loaded and a producer published this layer's
-        compact caches. tokamax writes the main KV pool itself, so ``self.attn``
-        is never called here; it only holds the cache spec, layer name and KV
-        scales.
+        Runs when the op is loaded and compact caches are available either via
+        an explicit ``QsaCompactCache`` forward-context override or via the
+        runner-bound ``indexer.index_pool``/``indexer.raw_ring`` plus
+        ``metadata.qsa_raw_ring_indices``. tokamax writes the main KV pool
+        itself, so ``self.attn`` is never called here; it only holds the cache
+        spec, layer name and KV scales.
         """
         indexer = self.indexer
         if indexer is None or indexer.tokamax_op is None:
             return None
-        cache = read_qsa_compact_cache(indexer.prefix)
-        if cache is None:
-            return None
+        override = read_qsa_compact_cache(indexer.prefix)
         main_pool = self.attn.kv_cache
         if main_pool.numel() == 0:
             # Profiling/warmup before the KV cache is bound.
-            return torch.zeros_like(q)
-        if not _tokamax_qsa_supported(
+            return (
+                torch.zeros_like(q)
+                if (override is not None or indexer.raw_ring.numel() > 0)
+                else None
+            )
+        attn_metadata = get_forward_context().attn_metadata
+        if (
+            not isinstance(attn_metadata, dict)
+            or self.attn.layer_name not in attn_metadata
+        ):
+            return None
+        metadata = cast("StepAttnMetadata", attn_metadata[self.attn.layer_name])
+        cache = _resolve_tokamax_qsa_cache(indexer, metadata, override=override)
+        if cache is None or not _tokamax_qsa_supported(
             self.desc, _tokamax_qsa_runtime(main_pool, cache)
         ):
             return None
-        attn_metadata = get_forward_context().attn_metadata
-        assert isinstance(attn_metadata, dict)
-        metadata = cast("StepAttnMetadata", attn_metadata[self.attn.layer_name])
         k_scale, v_scale = self._static_kv_scales(main_pool)
         return indexer.forward_tokamax(
             q=q,
@@ -398,6 +404,28 @@ class Qwen4ExpAttention(nn.Module):
                 return out
             case OutProj.FUSED:
                 raise NotImplementedError("OutProj.FUSED is wired in a follow-up PR.")
+
+
+def _resolve_tokamax_qsa_cache(
+    indexer: Qwen4ExpQSA,
+    metadata: StepAttnMetadata,
+    *,
+    override: QsaCompactCache | None,
+) -> QsaCompactCache | None:
+    """Compact indexer caches for tokamax QSA: override, or runner-bound."""
+    if override is not None:
+        return override
+    if (
+        indexer.index_pool.numel() > 0
+        and indexer.raw_ring.numel() > 0
+        and metadata.qsa_raw_ring_indices is not None
+    ):
+        return QsaCompactCache(
+            index_pool=indexer.index_pool,
+            raw_ring=indexer.raw_ring,
+            raw_ring_indices=metadata.qsa_raw_ring_indices,
+        )
+    return None
 
 
 def _dim(tensor: torch.Tensor, axis: int) -> int:

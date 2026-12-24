@@ -634,12 +634,19 @@ def _build_layer(
     return layer
 
 
-def _step_metadata() -> SimpleNamespace:
+def _step_metadata(
+    raw_ring_indices: torch.Tensor | None = None,
+) -> SimpleNamespace:
     return SimpleNamespace(
         query_start_loc=torch.tensor([0, _T], dtype=torch.int32),
         seq_lens=torch.tensor([_T], dtype=torch.int32),
         block_tables=torch.tensor([1, 2], dtype=torch.int32),
         request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+        qsa_raw_ring_indices=(
+            torch.tensor([0], dtype=torch.int32)
+            if raw_ring_indices is None
+            else raw_ring_indices
+        ),
     )
 
 
@@ -656,10 +663,14 @@ def _run(
     layer: Qwen4ExpAttention,
     main_pool: torch.Tensor,
     cache: QsaCompactCache | None,
+    *,
+    raw_ring_indices: torch.Tensor | None = None,
 ) -> tuple[_FakeAttn, torch.Tensor, torch.Tensor, torch.Tensor]:
     fake_attn = _FakeAttn(main_pool)
     monkeypatch.setattr(layer, "attn", fake_attn)
-    attn_metadata: dict[str, object] = {fake_attn.layer_name: _step_metadata()}
+    attn_metadata: dict[str, object] = {
+        fake_attn.layer_name: _step_metadata(raw_ring_indices=raw_ring_indices)
+    }
     if cache is not None:
         attn_metadata[qsa_compact_cache_key(_PREFIX)] = cache
     _patch_forward_context(monkeypatch, attn_metadata)
@@ -817,10 +828,12 @@ def test_tokamax_path_shared_tables_index_pool_mismatch_falls_back(
 ) -> None:
     op = _FakeTokamaxOp()
     layer = _build_layer(monkeypatch, op)
+    assert layer.indexer is not None
     shape = (2, 2, 2, 128) if case == "too_few_index_pages" else (3, 1, 2, 128)
     cache = dataclasses.replace(
         _cache(), index_pool=torch.zeros(shape, dtype=torch.bfloat16)
     )
+    layer.indexer.bind_side_caches(index_pool=cache.index_pool, raw_ring=cache.raw_ring)
     monkeypatch.setattr(
         qsa_mod,
         "qsa_attention",
@@ -848,7 +861,7 @@ def test_tokamax_path_empty_pool_returns_zeros(
 
 @pytest.mark.parametrize(
     "case",
-    ["no_compact_cache", "no_op", "odd_page", "scaled_rope", "short_ring_mtp"],
+    ["no_op", "odd_page", "scaled_rope", "short_ring_mtp"],
 )
 def test_tokamax_path_falls_back_to_plain_xla(
     monkeypatch: pytest.MonkeyPatch,
@@ -860,15 +873,16 @@ def test_tokamax_path_falls_back_to_plain_xla(
     page = 16
     cache: QsaCompactCache | None = _cache()
     rope = None
-    if case == "no_compact_cache":
-        cache = None
-    elif case == "odd_page":
+    if case == "odd_page":
         page = 12  # Not a multiple of 2 * compress_ratio.
     elif case == "scaled_rope":
         rope = {"rope_type": "linear", "rope_theta": 1e7, "factor": 2.0}
     layer = _build_layer(
         monkeypatch, None if case == "no_op" else op, rope_parameters=rope
     )
+    assert layer.indexer is not None
+    assert cache is not None
+    layer.indexer.bind_side_caches(index_pool=cache.index_pool, raw_ring=cache.raw_ring)
     if case == "short_ring_mtp":
         # K=3 speculative tokens need ring_size >= align_to(3 + 3, 4) = 8.
         monkeypatch.setattr(
@@ -884,11 +898,48 @@ def test_tokamax_path_falls_back_to_plain_xla(
 
     monkeypatch.setattr(qsa_mod, "qsa_attention", _plain_qsa)
     fake_attn, out, _, _ = _run(
-        monkeypatch, layer, _main_pool(torch.bfloat16, _D, page), cache
+        monkeypatch,
+        layer,
+        _main_pool(torch.bfloat16, _D, page),
+        cache,
     )
     assert op.calls == []
     assert fake_attn.calls == 1  # plain path: self.attn writes KV + dense out
     assert len(plain_calls) == 1
+    assert tuple(out.shape) == (_T, _HIDDEN)
+
+
+def test_tokamax_path_uses_runner_bound_side_caches_with_mtp_ring(
+    monkeypatch: pytest.MonkeyPatch,
+    single_rank: None,  # noqa: ARG001
+    bf16_default: None,  # noqa: ARG001
+) -> None:
+    """Runner-bound index_pool/raw_ring + metadata ring slots run tokamax QSA."""
+    op = _FakeTokamaxOp()
+    layer = _build_layer(monkeypatch, op)
+    assert layer.indexer is not None
+    monkeypatch.setattr(
+        layer,
+        "desc",
+        dataclasses.replace(layer.desc, num_speculative_tokens=3),
+    )
+    index_pool = torch.zeros((3, 2, 2, 128), dtype=torch.bfloat16)
+    raw_ring = torch.zeros((5, 8, 128), dtype=torch.bfloat16)
+    ring_indices = torch.tensor([3, -1], dtype=torch.int32)
+    layer.indexer.bind_side_caches(index_pool=index_pool, raw_ring=raw_ring)
+    fake_attn, out, _, _ = _run(
+        monkeypatch,
+        layer,
+        _main_pool(torch.bfloat16, _D),
+        cache=None,
+        raw_ring_indices=ring_indices,
+    )
+    assert fake_attn.calls == 0
+    assert len(op.calls) == 1
+    args, _ = op.calls[0]
+    assert args[6] is index_pool
+    assert args[7] is raw_ring
+    assert torch.equal(cast("torch.Tensor", args[15]), ring_indices)
     assert tuple(out.shape) == (_T, _HIDDEN)
 
 
