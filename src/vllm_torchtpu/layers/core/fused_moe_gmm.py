@@ -440,6 +440,14 @@ def prepare_routed_gmm_inputs(
     keeps a single code path.
     """
     num_tokens_local = hidden_states_local.shape[0]
+    lane_scale = None if row_scale is None else _lane_broadcast(row_scale)
+    if lane_scale is not None and use_ep and use_sparse_core:
+        # Broadcast before the ids feed the routing metadata: under EP the
+        # rows' all-gather is still in flight here, and left alone XLA runs
+        # the broadcast after that gather's wait, ahead of the permute.
+        lane_scale, topk_indices_local = jax.lax.optimization_barrier(
+            (lane_scale, topk_indices_local)
+        )
     topk_indices_flat = topk_indices_local.flatten()
     topk_weights_flat = topk_weights_local.flatten()
     token_indices_flat = jnp.arange(num_tokens_local, dtype=jnp.int32).repeat(topk)
@@ -575,12 +583,12 @@ def prepare_routed_gmm_inputs(
                 token_indices_sorted,
                 jnp.array([0], dtype=jnp.int32),
                 valid_count[None],
-                extra=None if row_scale is None else _lane_broadcast(row_scale),
+                extra=lane_scale,
             )
     else:
         x = hidden_states_local[token_indices_sorted]
-        if row_scale is not None:
-            x = (x, _lane_broadcast(row_scale)[token_indices_sorted])
+        if lane_scale is not None:
+            x = (x, lane_scale[token_indices_sorted])
     return (
         x,
         group_sizes_local,
