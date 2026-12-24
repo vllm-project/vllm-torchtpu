@@ -7234,7 +7234,6 @@ class TPUModelRunner(GPUModelRunner):
             self._resolve_static_pooler()
         self._needs_host_schedule = isinstance(self.model, utils.HostScheduleModel)
         self._init_token_lookback()
-        self._qsa_side_caches = QsaSideCaches.for_runner(self)
         if self.parallel_config.pipeline_parallel_size > 1:
             # A sparse model's layers share one top-k index table, and under a
             # pipeline the layer that writes it and the layers that reuse it
@@ -7318,6 +7317,9 @@ class TPUModelRunner(GPUModelRunner):
                 self.model,
                 self._async_drafter.draft_model if self._is_async_drafter else None,
             )
+
+        # After the drafter, so an MTP draft's QSA layer also gets side caches.
+        self._qsa_side_caches = QsaSideCaches.for_runner(self)
 
         # After the drafter: every placed MoE layer, the drafter's too, must
         # have had its router renumbered with its experts.
