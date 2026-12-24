@@ -1142,3 +1142,152 @@ def test_pipelined_shared_prefix_trees_read_safety_with_max_long_running(
     )
     trace = _run_pipelined(sched, arrivals)
     assert trace.reads_checked > 0
+
+
+# ---------------------------------------------------------------------------
+# Long SRPT (XCLIMB_PREFIX_AWARE_LONG_SRPT)
+# ---------------------------------------------------------------------------
+
+
+def _make_long_srpt_scheduler(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch, *, slots: int = 3, **kwargs
+) -> PrefixAwareScheduler:
+    monkeypatch.setenv("XCLIMB_PREFIX_AWARE_LONG_SRPT", "1")
+    monkeypatch.setenv("XCLIMB_PREFIX_AWARE_LONG_SRPT_SLOTS", str(slots))
+    monkeypatch.setenv("XCLIMB_PREFIX_AWARE_FILL_LONG_CHUNK", "1")
+    monkeypatch.setenv("TPU_PREFIX_AWARE_SHORT_TOKENS", "2048")
+    return _make_scheduler(
+        model_dir,
+        monkeypatch,
+        max_long_running=1,
+        step_fill=True,
+        short_prompts="first",
+        hold=True,
+        chunk=512,
+        **kwargs,
+    )
+
+
+def test_long_srpt_refuses_configs_it_cannot_order(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XCLIMB_PREFIX_AWARE_LONG_SRPT", "1")
+    with pytest.raises(NotImplementedError, match="LONG_SRPT"):
+        _make_scheduler(model_dir, monkeypatch, max_long_running=0)
+    monkeypatch.setenv("XCLIMB_PREFIX_AWARE_LONG_SRPT_SLOTS", "1")
+    with pytest.raises(NotImplementedError, match="LONG_SRPT"):
+        _make_scheduler(model_dir, monkeypatch, max_long_running=1)
+
+
+def test_long_srpt_admits_a_shorter_long_prompt_ahead_of_a_running_one(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_long_srpt_scheduler(model_dir, monkeypatch)
+    arrivals = {
+        0: [_make_request("giant", _prompt(1, 100_000))],
+        3: [_make_request("medium", _prompt(2, 16_000))],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    steps = trace.step_schedules
+    # The medium prompt takes the whole step from its arrival on, and the
+    # giant gets no tokens until the medium prompt is scheduled in full.
+    assert all(step.get("medium", 0) == 0 for step in steps[:3])
+    medium_steps = [i for i, step in enumerate(steps) if "medium" in step]
+    assert medium_steps == list(range(3, 7))
+    assert all("giant" not in steps[i] for i in medium_steps[:-1])
+    assert trace.first_token_step["medium"] < trace.first_token_step["giant"]
+    # No step is left short while prompt tokens remain to schedule.
+    busy = [sum(step.values()) for step in steps if step]
+    assert all(tokens == STEP_BUDGET for tokens in busy[:-1])
+    assert trace.computed == {"giant": 100_000, "medium": 16_000}
+
+
+def test_long_srpt_off_leaves_the_running_long_prefill_first(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XCLIMB_PREFIX_AWARE_LONG_SRPT", "0")
+    monkeypatch.setenv("XCLIMB_PREFIX_AWARE_FILL_LONG_CHUNK", "1")
+    monkeypatch.setenv("TPU_PREFIX_AWARE_SHORT_TOKENS", "2048")
+    sched = _make_scheduler(
+        model_dir,
+        monkeypatch,
+        max_long_running=1,
+        step_fill=True,
+        short_prompts="first",
+        hold=True,
+        chunk=512,
+    )
+    arrivals = {
+        0: [_make_request("giant", _prompt(1, 100_000))],
+        3: [_make_request("medium", _prompt(2, 16_000))],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    assert trace.first_token_step["giant"] < trace.first_token_step["medium"]
+
+
+def test_long_srpt_keeps_the_budget_of_waiting_and_running_shorter_prompts(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_long_srpt_scheduler(model_dir, monkeypatch)
+    arrivals = {
+        0: [_make_request("giant", _prompt(1, 100_000))],
+        2: [_make_request("medium", _prompt(2, 30_000))],
+        4: [_make_request("mid", _prompt(3, 4_000))],
+        5: [_make_request("short", _prompt(4, 1_000))],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    steps = trace.step_schedules
+    # Beside two long prefills, a 4K prompt still gets a full chunk from its
+    # arrival, and a short prompt its whole first step, as beside one.
+    assert steps[4].get("mid") == 512
+    assert steps[5].get("short") == 1_000
+    assert all(steps[i].get("mid") == 512 for i in range(7, 10))
+    # The medium prompt gets every token the others leave; the giant none.
+    for i in range(2, 10):
+        assert "giant" not in steps[i]
+        assert sum(steps[i].values()) == STEP_BUDGET
+    assert trace.computed["giant"] == 100_000
+
+
+def test_long_srpt_holds_at_most_its_slots_of_long_prefills(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_long_srpt_scheduler(model_dir, monkeypatch, slots=2)
+    arrivals = {
+        0: [_make_request("giant", _prompt(1, 100_000))],
+        2: [_make_request("medium", _prompt(2, 40_000))],
+        4: [_make_request("small", _prompt(3, 12_000))],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    steps = trace.step_schedules
+    small_first = min(i for i, step in enumerate(steps) if "small" in step)
+    # The 12K prompt waits while two long prefills hold the two slots, and is
+    # admitted once the medium one's tokens left drop to a short prompt's.
+    medium_left_at = [
+        40_000 - sum(step.get("medium", 0) for step in steps[: i + 1])
+        for i in range(len(steps))
+    ]
+    assert medium_left_at[small_first - 1] <= LONG_TOKENS
+    assert all(medium_left_at[i] > LONG_TOKENS for i in range(2, small_first - 2))
+    assert trace.first_token_step["small"] < trace.first_token_step["giant"]
+    assert trace.computed == {"giant": 100_000, "medium": 40_000, "small": 12_000}
+
+
+def test_long_srpt_reads_only_written_blocks_with_shared_prefixes(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_long_srpt_scheduler(model_dir, monkeypatch, slots=4)
+    shared = _prompt(50, 20_000)
+    arrivals: dict[int, list[Request]] = {
+        0: [_make_request("g0", _prompt(1, 90_000))],
+        1: [_make_request("t0", shared + _prompt(2, 6_000))],
+        3: [_make_request("t1", shared + _prompt(3, 14_000))],
+        4: [_make_request("s0", _prompt(4, 1_500))],
+        6: [_make_request("l1", _prompt(5, 30_000))],
+        7: [_make_request("t2", shared + _prompt(6, 9_000))],
+        9: [_make_request("s1", _prompt(7, 700))],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    assert trace.reads_checked > 0
+    assert trace.first_token_step["t0"] < trace.first_token_step["g0"]
+    assert trace.first_token_step["l1"] < trace.first_token_step["g0"]
