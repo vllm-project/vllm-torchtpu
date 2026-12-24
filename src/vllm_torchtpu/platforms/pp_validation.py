@@ -149,7 +149,7 @@ def _uses_multidevice_pallas_ep_kernel() -> bool:
         or envs.TPU_USE_ROUTING_MOE
         or envs.FUSED_MOE_DECODE_KERNEL
         or envs.USE_MOE_TP_DECODE_KERNEL
-        or envs.TPU_MOE_EP_HIER_RS
+        or envs.TPU_MOE_EP_HIER_RS != "off"
     )
 
 
