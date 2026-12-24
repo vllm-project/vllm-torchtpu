@@ -6331,3 +6331,95 @@ def test_verify_fused_compiled_matches_impl_on_tpu(device):
         True,
     ).cpu()
     assert torch.equal(got, want)
+
+
+def test_verify_fused_impl_forwards_topk_candidates(monkeypatch):
+    """`_verify_fused_impl` forwards `topk_candidates > 0` to both
+    `_sample_from_logits_impl` and `_random_rejection_sample_impl`, matching
+    the separate path."""
+    from vllm_torchtpu.layers.adapter.sample import top_k_top_p as topk_mod
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        _random_rejection_sample_impl,
+    )
+
+    gen = torch.Generator().manual_seed(11)
+    num_reqs, k = 2, 2
+    vocab = 2 * topk_mod.CANDIDATE_BLOCK
+    topk_blocks = 1
+    rows = num_reqs * (k + 1)
+    num_target = num_reqs * k
+    logits = torch.randn((rows, vocab), dtype=torch.bfloat16, generator=gen)
+    bonus_idx = torch.tensor([k, 2 * k + 1], dtype=torch.int64)
+    target_idx = torch.tensor([0, 1, 3, 4], dtype=torch.int64)
+    temps = torch.tensor([[0.8], [0.7]], dtype=torch.bfloat16)
+    top_k = torch.tensor([[16], [8]], dtype=torch.int32)
+    top_p = torch.tensor([[0.9], [0.95]], dtype=torch.float32)
+    draft_ids = torch.randint(0, vocab, (num_target,), dtype=torch.int32, generator=gen)
+    draft_lens = torch.tensor([k, k], dtype=torch.int32)
+    seg_ids = torch.tensor([0, 0, 1, 1], dtype=torch.int64)
+    grp_idx = torch.tensor([0, 1, 0, 1], dtype=torch.int32)
+    bonus_u = torch.rand((num_reqs, vocab), dtype=torch.float32, generator=gen)
+    accept_u = torch.rand((num_target,), dtype=torch.float32, generator=gen)
+    recover_u = torch.rand((num_target, vocab), dtype=torch.float32, generator=gen)
+
+    cand_calls: list[tuple[int, int]] = []
+    real_cand = topk_mod.apply_top_k_top_p_candidates
+
+    def spy_cand(x, tk, tp, num_blocks):
+        cand_calls.append((x.shape[0], num_blocks))
+        return real_cand(x, tk, tp, num_blocks)
+
+    monkeypatch.setattr(topk_mod, "apply_top_k_top_p_candidates", spy_cand)
+
+    fused = tpu_runner._verify_fused_impl(
+        logits,
+        bonus_idx,
+        target_idx,
+        temps,
+        top_k,
+        top_p,
+        bonus_u,
+        accept_u,
+        recover_u,
+        draft_ids,
+        draft_lens,
+        seg_ids,
+        grp_idx,
+        None,
+        k,
+        False,
+        topk_blocks,
+        apply_topk_topp=True,
+    )
+    # Both inner calls (bonus sampling [num_reqs] and rejection [num_target])
+    # must take the candidate path.
+    assert cand_calls == [(num_reqs, topk_blocks), (num_target, topk_blocks)]
+
+    bonus_tokens = tpu_runner._sample_from_logits_impl(
+        torch.index_select(logits, 0, bonus_idx),
+        temps,
+        bonus_u,
+        top_k,
+        top_p,
+        topk_blocks,
+        apply_topk_topp=True,
+    ).view(-1)
+    separate = _random_rejection_sample_impl(
+        draft_ids,
+        torch.index_select(logits, 0, target_idx),
+        draft_lens,
+        bonus_tokens,
+        seg_ids,
+        grp_idx,
+        k,
+        temps[seg_ids],
+        top_k[seg_ids],
+        top_p[seg_ids],
+        accept_u,
+        recover_u,
+        None,
+        False,
+        topk_blocks,
+        apply_topk_topp=True,
+    )
+    assert torch.equal(fused, separate)
