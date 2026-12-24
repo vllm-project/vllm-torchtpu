@@ -27,6 +27,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
+    compact_tc_permute_bf16,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
     ragged_gather_reduce as ragged_gather_reduce_v1,
@@ -311,8 +312,10 @@ def _quantize_lhs_fp8(
     one = jnp.asarray(1.0, dtype=x.dtype)
     x_blocked = x.reshape(t, num_blocks, block_size)
     abs_max = jnp.max(jnp.abs(x_blocked), axis=-1)
-    scale = abs_max / dtype_max
-    scale_inv = jnp.where(scale == 0, zero, one / scale)
+    # Match gmm_v2's inline BF16 rounding (abs_max / 448, then 1 / scale)
+    # without XLA folding the double division into 448 / abs_max under jit.
+    scale = jax.lax.optimization_barrier(abs_max / dtype_max)
+    scale_inv = jnp.where(scale == 0, zero, jax.lax.optimization_barrier(one / scale))
     x_q = (x_blocked * scale_inv[:, :, None]).astype(jnp.float8_e4m3fn)
     return x_q.reshape(t, k), scale
 
@@ -380,12 +383,12 @@ def _can_use_fused_decode_gmm(
         return False
     if w2.shape[2] != hidden_states.shape[-1]:
         return False
-    # Ensure single-K direct gather fits comfortably inside VMEM (x_fp8 + scales).
+    # Ensure BF16 compact TC permute fits comfortably inside VMEM.
     padded_tokens = ((num_tokens + tpu_info.num_lanes - 1) // tpu_info.num_lanes) * (
         tpu_info.num_lanes
     )
-    lhs_vmem = padded_tokens * (hidden_states.shape[-1] + tpu_info.num_lanes * 2)
-    return lhs_vmem <= int(tpu_info.vmem_capacity_bytes * 0.2)
+    lhs_vmem = padded_tokens * hidden_states.shape[-1] * 2
+    return lhs_vmem <= int(tpu_info.vmem_capacity_bytes * 0.25)
 
 
 def _can_use_sc_v3_combine(
@@ -675,27 +678,23 @@ def prepare_routed_gmm_inputs(
                     dtype=hidden_states_local.dtype,
                 )
             x = onehot @ hidden_states_local
-        elif hidden_states_local.dtype == jnp.float8_e4m3fn and (
-            hidden_states_local.shape[-1] % 512 == 0
-        ):
-            # Pack 4 FP8 columns into one int32 word so SparseCore gathers at
-            # packing=1 via pure DMA (half the bytes of BF16, zero SC vector
-            # unpack/repack).
+        elif hidden_states_local.dtype == jnp.float8_e4m3fn:
+            # SparseCore ragged_gather_v2 natively supports 2D int8 via 4x
+            # hardware row-packing (no reshape/retiling copy), halving HBM
+            # gather bandwidth relative to BF16.
             valid_count = group_sizes_local.sum(dtype=jnp.int32)
-            t_in, h_in = hidden_states_local.shape
-            x_i32 = jax.lax.bitcast_convert_type(
-                hidden_states_local.reshape(t_in, h_in // 4, 4), jnp.int32
-            )
-            gathered_i32 = ragged_gather_v2(
-                x_i32,
+            t_in = hidden_states_local.shape[0]
+            pad_rows = (-t_in) % 4
+            x_i8 = jax.lax.bitcast_convert_type(hidden_states_local, jnp.int8)
+            if pad_rows:
+                x_i8 = jnp.pad(x_i8, ((0, pad_rows), (0, 0)))
+            gathered_i8 = ragged_gather_v2(
+                x_i8,
                 token_indices_sorted,
                 jnp.array([0], dtype=jnp.int32),
                 valid_count[None],
-                copy_mode="dma",
             )
-            x = jax.lax.bitcast_convert_type(gathered_i32, jnp.float8_e4m3fn).reshape(
-                token_indices_sorted.shape[0], h_in
-            )
+            x = jax.lax.bitcast_convert_type(gathered_i8, jnp.float8_e4m3fn)
         else:
             # Match uLLM/reference EP routing: materialize the valid local
             # expert prefix through SparseCore ragged_gather. Invalid
@@ -885,12 +884,13 @@ def _fused_decode_ep_moe(
     skip_padded_tokens: bool,
     row_info: jax.Array | None,
 ) -> jax.Array:
-    """Small-batch EP decode MoE with fused VMEM direct-gather & unpermute.
+    """Small-batch EP decode MoE with compact TC permute & fused VMEM unpermute.
 
     Eliminates both SparseCore ragged_gather_v2 and fallback gather_fusion
-    (or ragged_gather_reduce_v2) by keeping pre-quantized FP8 hidden_states
-    in VMEM inside gmm_v2 gate_up and accumulating weighted outputs in FP32
-    VMEM inside gmm_v2 down, with decode-tuned bucket_base=32 tiling.
+    (or ragged_gather_reduce_v2) by gathering only the valid routed prefix in
+    128-row TensorCore blocks (bit-exact BF16) and accumulating weighted down
+    outputs directly in FP32 VMEM inside gmm_v2, with decode-tuned
+    bucket_base=32 tiling.
     """
     num_tokens = hidden_states.shape[0]
     local_num_experts = w1.shape[0]
@@ -899,7 +899,6 @@ def _fused_decode_ep_moe(
     # Guard against NaN padded tokens entering MXU one-hot matmuls (0*NaN=NaN).
     hidden_clean = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
     weights_clean = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
-    x_fp8, x_scale = _quantize_lhs_fp8(hidden_clean)
 
     topk_indices_flat = topk_ids.flatten()
     topk_weights_flat = weights_clean.flatten()
@@ -944,9 +943,14 @@ def _fused_decode_ep_moe(
         valid_weights_flat = jnp.where(valid_mask, topk_weights_flat, 0)
         topk_weights_sorted = valid_weights_flat[sorted_indices]
 
+    valid_count = group_sizes.sum(dtype=jnp.int32)
+    x_permuted = compact_tc_permute_bf16(
+        hidden_clean, token_indices_sorted, valid_count
+    )
+
     group_offset = jnp.array([0], dtype=jnp.int32)
     gmm1_res = gmm_wrapper(
-        x_fp8,
+        x_permuted,
         w1,
         w1_scale,
         w1_bias,
@@ -955,8 +959,6 @@ def _fused_decode_ep_moe(
         zero_initialize=False,
         fuse_act=activation,
         preferred_element_type=out_dtype,
-        lhs_scale=x_scale,
-        lhs_gather_indices=token_indices_sorted,
         bucket_base_override=_DECODE_BUCKET_BASE,
     )
     gmm1_res = gmm1_res[:, : w2.shape[1]]
