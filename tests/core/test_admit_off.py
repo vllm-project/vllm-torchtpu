@@ -479,11 +479,7 @@ class TestAdmitOff:
         class _Sched:
             def finish_requests(self, ids, status):
                 norm = (
-                    None
-                    if ids is None
-                    else ids
-                    if isinstance(ids, str)
-                    else list(ids)
+                    None if ids is None else ids if isinstance(ids, str) else list(ids)
                 )
                 finished_calls.append((norm, status))
                 return []
