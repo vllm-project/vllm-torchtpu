@@ -279,24 +279,7 @@ def _is_kernel_module_of_the_class(value, parents):
 @pytest.mark.parametrize("path", _SCANNED, ids=lambda p: p.name)
 def test_main_suites_reach_the_kernel_only_through_the_class(path):
     """No main suite reaches main's kernel except through its class's package,
-    so a subclass with another package cannot run main's kernel by mistake.
-    This holds for the four suites and every module under tests/ that they
-    import (`_scanned_modules`), such as vmem_test_utils.py and
-    gdn_pool_state_utils.py:
-
-    - the only import from kernels/gdn/v3 is `config as v3_config`, used in
-      annotations only, and no string names that package;
-    - nothing imports or names `gdn_v3_wrapper` or `gdn_kernel_wrapper`, or
-      imports the `v3` package object from kernels/gdn;
-    - from kernel_package.py only `V3` and `GdnKernel` are imported, and
-      `GdnKernel` is used in annotations only;
-    - every call of a layers/core GDN caller (`run_jax_gdn_attention*`),
-      directly or through `functools.partial`, passes `kernel_module=`, and
-      every `kernel_module=` value is the class's kernel module
-      (`_is_kernel_module_of_the_class`);
-    - main's package object `V3` appears only outside functions (as a class's
-      `kernel` value or a module-level parametrization input).
-    """
+    so a subclass with another package cannot run main's kernel by mistake."""
     tree = ast.parse(path.read_text())
     annotations = _annotation_nodes(tree)
     parents = {

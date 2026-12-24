@@ -366,12 +366,15 @@ def _build_ragged_case(
     previous_tokens: list[int],
     num_q_heads: int,
     seed: int,
+    causal: bool = True,
 ):
     """Inputs for a ragged batch plus a numpy log-sum-exp reference.
 
     Sequence s has `previous_tokens[s]` keys in the cache and `q_lens[s]` new
     tokens this step; query i of it sits at position `previous_tokens[s] + i`
     and, under the causal mask, attends the keys at positions 0..that one.
+    Without it (`causal=False`), every query attends all of the sequence's
+    keys.
     The reference rounds every input to bf16 first, as the kernel reads them,
     and does the rest in f32.
     """
@@ -428,7 +431,8 @@ def _build_ragged_case(
         keys = np.concatenate([old, new], axis=0)  # [kv_len, 576]
         scores = np.einsum("hqd,kd->hqk", q, keys)
         for i in range(q_lens[s]):
-            visible = scores[:, i, : previous_tokens[s] + i + 1]
+            visible_len = previous_tokens[s] + (i + 1 if causal else q_lens[s])
+            visible = scores[:, i, :visible_len]
             m = visible.max(axis=1)
             reference[q_start + i] = m + np.log(
                 np.exp(visible - m[:, None]).sum(axis=1)
@@ -521,6 +525,46 @@ def test_return_lse_with_three_heads_and_padded_tokens() -> None:
         np.asarray(lse)[: sum(q_lens)], reference, atol=1e-4, rtol=0
     )
     np.testing.assert_array_equal(np.asarray(lse)[sum(q_lens) :], 0.0)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "distribution"),
+    [
+        ({"decode_batch_size": 2}, [2, 2, 5]),
+        ({}, [2, 2, 5]),
+        ({"mixed_q_split": 2}, [2, 2, 5]),
+        ({"two_step_flash_attention": False}, [2, 2, 5]),
+        ({"chunk_prefill_size": 16}, [2, 4, 5]),
+    ],
+    ids=["batched_decode", "two_step", "q_split_2", "one_step", "chunk_prefill_16"],
+)
+def test_non_causal_attends_up_to_kv_len(kwargs, distribution) -> None:
+    """Without the causal mask, every query attends exactly its sequence's
+    kv_len keys: the slots past kv_len in the last KV block (the KV block
+    sizes here do not divide any kv_len) must not reach the softmax. In
+    batched decode the shorter sequence (kv_len 4) also meets a whole KV block
+    past its end, since the batch runs as many blocks as its longest sequence
+    (kv_len 61). The log-sum-exp is the softmax denominator, so any extra key
+    changes it."""
+    q_lens = [1, 1, 16, 16, 7]
+    previous_tokens = [60, 3, 20, 100, 9]
+    args, cache, reference = _build_ragged_case(
+        q_lens, previous_tokens, 12, seed=5, causal=False
+    )
+    _, _, lse = mla_ragged_paged_attention(
+        *args[:4],
+        cache.copy(),
+        *args[4:],
+        jnp.asarray(distribution, jnp.int32),
+        num_kv_pages_per_block=(3, 1, 2),
+        num_queries_per_block=(1, 16, 16),
+        s_dtype=jnp.float32,
+        use_causal_mask=False,
+        return_lse=True,
+        **kwargs,
+    )
+    lse.block_until_ready()
+    np.testing.assert_allclose(np.asarray(lse), reference, atol=1e-4, rtol=0)
 
 
 @pytest.mark.parametrize(

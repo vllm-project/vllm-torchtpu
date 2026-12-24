@@ -37,7 +37,10 @@ from vllm_torchtpu.distributed.aux_output_connector import (
     num_rejected_rows,
     use_capturer,
 )
-from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
+from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+    FUSED_ROUTING_KERNEL_SWITCHES,
+    VllmMoERunner,
+)
 from vllm_torchtpu.layers.adapter.routed_experts_capturer import (
     HostSnapshot,
     TPURoutedExpertsCapturer,
@@ -132,8 +135,7 @@ def _reject_uncapturable_layers(model: torch.nn.Module) -> None:
         raise NotImplementedError(
             f"--enable-return-routed-experts cannot capture MoE layers "
             f"{layer_ids}: a fused kernel picks their experts. Unset "
-            "USE_MOE_FUSED_EP_KERNEL, MOE_FUSED_EP_KERNEL_IMPL and "
-            "USE_MOE_TP_DECODE_KERNEL."
+            f"{FUSED_ROUTING_KERNEL_SWITCHES}."
         )
 
 

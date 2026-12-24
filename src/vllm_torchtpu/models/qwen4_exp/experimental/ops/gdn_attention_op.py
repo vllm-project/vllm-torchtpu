@@ -64,9 +64,6 @@ from vllm_torchtpu.layers.adapter.gdn_linear import (
     GdnInterleavedColumnParallelLinear,
 )
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
-from vllm_torchtpu.layers.core.sequence_layout import (
-    is_pcp_streaming_attention_metadata,
-)
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
@@ -130,6 +127,7 @@ if TYPE_CHECKING:
         query_start_loc: torch.Tensor
         request_distribution: torch.Tensor
         mamba_state_indices: torch.Tensor | None
+        use_pcp_streaming: bool
 
 
 def _to_jax_ssm_state_dtype(dtype: torch.dtype) -> jnp.dtype:
@@ -1677,7 +1675,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         self, hidden_states: torch.Tensor, state_pool: torch.Tensor, attn_metadata
     ) -> torch.Tensor:
         """Run the mandatory fused path for an allocated pooled PCP call."""
-        if not is_pcp_streaming_attention_metadata(attn_metadata):
+        if not attn_metadata.use_pcp_streaming:
             raise RuntimeError(
                 "PCP is configured with a unified pool, but attention "
                 "metadata does not use the PCP streaming sequence layout."
@@ -1995,7 +1993,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 )
                 if mamba_request_distribution is not None:
                     request_distribution = mamba_request_distribution
-                use_pcp_streaming = is_pcp_streaming_attention_metadata(attn_metadata)
+                use_pcp_streaming = attn_metadata.use_pcp_streaming
                 query_start_loc = attn_metadata.query_start_loc
                 seq_lens = attn_metadata.seq_lens
                 if sp_half is not None:

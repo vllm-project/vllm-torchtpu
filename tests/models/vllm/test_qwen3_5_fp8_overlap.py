@@ -368,7 +368,7 @@ def test_patched_model_init_marks_backbone_layers_and_logs_threshold(
 def test_first_layer_token_check_runs_only_when_sharded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Layer-0 token-count check fires only when the FP8 sharded path is active."""
+    """Layer-0 token-count check fires on sharded layers at any token count."""
     monkeypatch.setattr(qwen3_5_patch, "tensor_model_parallel_all_reduce", lambda x: x)
     hidden_size = 16
     layer = _make_decoder_layer(
@@ -394,9 +394,12 @@ def test_first_layer_token_check_runs_only_when_sharded(
     assert residual_out is not None
 
     layer.uses_sharded_residual = True
-    layer.fp8_overlap_min_tokens = 0
-    with pytest.raises(RuntimeError, match="token counts must match"):
-        _overlap_forward(layer, x, None, pos)
+    # The check must not depend on the token count, or the backbone traces on
+    # either side of the threshold build subgraphs with different inputs.
+    for min_tokens in (0, pos.shape[-1] + 1):
+        layer.fp8_overlap_min_tokens = min_tokens
+        with pytest.raises(RuntimeError, match="token counts must match"):
+            _overlap_forward(layer, x, None, pos)
 
 
 _BF16_FINFO = torch.finfo(torch.bfloat16)
@@ -1113,8 +1116,8 @@ class _FakeFullAttn(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
-        """Combine projected hidden states with broadcast positions."""
-        return (hidden_states @ self.w) + positions.unsqueeze(-1).to(
+        """Add (3, N) positions to the projected rows, as mrope rotary does."""
+        return (hidden_states @ self.w) + positions.sum(0).unsqueeze(-1).to(
             hidden_states.dtype
         )
 
@@ -1232,16 +1235,21 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
         captured.append((gm, split_gm, outputs))
         return gm
 
+    # Compiled as serving compiles it, forward with (3, N) positions. Dynamo
+    # names each token symbol after its argument, and the names decide which
+    # symbol survives unification. Serving keeps the positions symbol, which
+    # the traces first use at different layers unless both run the layer-0
+    # check.
     compiled = torch.compile(
-        model, backend=custom_backend, fullgraph=True, dynamic=False
+        model.forward, backend=custom_backend, fullgraph=True, dynamic=False
     )
 
     cache_dir = str(tmp_path / "aot_cache")
     with shape_variants.warmup() as session:
         ids_small = torch.randint(0, vocab_size, (small_tokens,), dtype=torch.int64)
-        pos_small = torch.arange(small_tokens, dtype=torch.int32)
+        pos_small = torch.arange(small_tokens, dtype=torch.int32).repeat(3, 1)
         mark_dynamic(ids_small, 0)
-        mark_dynamic(pos_small, 0)
+        mark_dynamic(pos_small, 1)
         out_small = compiled(ids_small, pos_small)
         assert out_small.shape == (small_tokens, d)
 
@@ -1260,12 +1268,12 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
 
         reset_dynamo()
         compiled2 = torch.compile(
-            model, backend=custom_backend, fullgraph=True, dynamic=False
+            model.forward, backend=custom_backend, fullgraph=True, dynamic=False
         )
         ids_large = torch.randint(0, vocab_size, (large_tokens,), dtype=torch.int64)
-        pos_large = torch.arange(large_tokens, dtype=torch.int32)
+        pos_large = torch.arange(large_tokens, dtype=torch.int32).repeat(3, 1)
         mark_dynamic(ids_large, 0)
-        mark_dynamic(pos_large, 0)
+        mark_dynamic(pos_large, 1)
         out_large = compiled2(ids_large, pos_large)
         assert out_large.shape == (large_tokens, d)
 

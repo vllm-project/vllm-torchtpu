@@ -109,6 +109,34 @@ def _tiny_config() -> Qwen4ExpTextConfig:
     )
 
 
+def _build_tiny_target() -> tuple[Qwen4ExpForCausalLM, torch.Tensor, torch.Generator]:
+    """The tiny float32 model, its lm_head permutation, and the generator used.
+
+    lm_head row j is LM_HEAD_SCALE times the embedding of token permutation[j].
+    A caller that draws more values continues the returned generator.
+    """
+    # Seed only the CPU generator: torch.manual_seed would also seed (and so
+    # claim) the TPU, which the engine process needs.
+    torch.default_generator.manual_seed(0)
+    config = _tiny_config()
+    model = Qwen4ExpForCausalLM(config).eval()
+    generator = torch.Generator().manual_seed(1)
+    with torch.no_grad():
+        # Perturb every parameter so no norm or gate stays at its init value.
+        for param in model.parameters():
+            param.add_(torch.randn(param.shape, generator=generator) * 0.02)
+        # A random model scores the vocabulary almost uniformly: its top-2
+        # logits sit within ~0.01 of each other, so greedy decoding flips
+        # between any two runs of different precision. Reading each token's
+        # successor off a fixed permutation of the embeddings makes the
+        # prediction decisive while every layer still adds to the residual.
+        permutation = torch.randperm(config.vocab_size, generator=generator)
+        model.lm_head.weight.copy_(
+            LM_HEAD_SCALE * model.model.embed_tokens.weight[permutation]
+        )
+    return model, permutation, generator
+
+
 def _token_logprobs(model: Qwen4ExpForCausalLM, ids: list[int]) -> torch.Tensor:
     """log p(ids[i] | ids[:i]) for i >= 1, teacher-forced."""
     with torch.no_grad():
@@ -143,24 +171,7 @@ def reference(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
     Each sequence is a random prompt plus its float32 greedy continuation;
     fp32 and bf16 hold the teacher-forced logprobs of those sequences.
     """
-    # Seed only the CPU generator: torch.manual_seed would also seed (and so
-    # claim) the TPU, which the engine process needs.
-    torch.default_generator.manual_seed(0)
-    model = Qwen4ExpForCausalLM(_tiny_config()).eval()
-    generator = torch.Generator().manual_seed(1)
-    with torch.no_grad():
-        # Perturb every parameter so no norm or gate stays at its init value.
-        for param in model.parameters():
-            param.add_(torch.randn(param.shape, generator=generator) * 0.02)
-        # A random model scores the vocabulary almost uniformly: its top-2
-        # logits sit within ~0.01 of each other, so greedy decoding flips
-        # between any two runs of different precision. Reading each token's
-        # successor off a fixed permutation of the embeddings makes the
-        # prediction decisive while every layer still adds to the residual.
-        permutation = torch.randperm(512, generator=generator)
-        model.lm_head.weight.copy_(
-            LM_HEAD_SCALE * model.model.embed_tokens.weight[permutation]
-        )
+    model, _, _ = _build_tiny_target()
     path = tmp_path_factory.mktemp("qwen4_exp_tiny")
     model.save_pretrained(path, safe_serialization=True)
     generator = torch.Generator().manual_seed(2)

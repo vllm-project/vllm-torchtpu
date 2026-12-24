@@ -24,14 +24,19 @@ import torch
 from jax.sharding import Mesh
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu.layers.adapter.attention import (
+    PallasAttentionBackend,
     PallasBatchedRPAAttentionBackend,
     PallasBatchedRPAAttentionBackendImpl,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import (
     batched_rpa_attention,
+)
+from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
+    folded_fp8_kv_geometry,
 )
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -114,12 +119,43 @@ def _run_vendored_batched_rpa(
         return out.cpu(), kv_cache.cpu()
 
 
+def _fold_head_dim(kv: torch.Tensor, num_kv_heads: int, head_dim: int) -> torch.Tensor:
+    """Unfolded HEAD_ALONG_SUBLANE fp8 pool -> the lane-folded page.
+
+    Each K/V row of ``head_dim`` lanes splits into ``head_dim // 128`` rows,
+    fold-major (all K/V rows' first 128 lanes, then the next 128), in the
+    page ``PallasAttentionBackend`` allocates for the folded geometry.
+    """
+    num_pages, page_size = kv.shape[:2]
+    fold = head_dim // 128
+    rows = 2 * num_kv_heads
+    raw = kv.view(torch.uint8)  # Reshuffle fp8 bytes without casts.
+    flat = raw.reshape(num_pages, page_size, -1, kv.shape[-1])[:, :, :rows, :head_dim]
+    folded = (
+        flat.reshape(num_pages, page_size, rows, fold, 128)
+        .permute(0, 1, 3, 2, 4)
+        .reshape(num_pages, page_size, fold * rows, 128)
+    )
+    shape = PallasAttentionBackend.get_kv_cache_shape(
+        num_pages, page_size, num_kv_heads * fold, 128, kv.dtype
+    )
+    pad = shape[2] * shape[3] - fold * rows
+    if pad:
+        folded = torch.cat(
+            [folded, folded.new_zeros(num_pages, page_size, pad, 128)], dim=2
+        )
+    return folded.reshape(shape).view(kv.dtype)
+
+
 @pytest.mark.parametrize(
     ("head_dim", "kv_cache_dtype", "torch_kv_dtype"),
     [
         (256, "bfloat16", torch.bfloat16),
         (128, "bfloat16", torch.bfloat16),
         (128, "fp8", torch.float8_e4m3fn),
+        # Folded: Batched RPA reads the lane-folded page, the vendored kernel
+        # the unfolded one.
+        (256, "fp8", torch.float8_e4m3fn),
     ],
 )
 def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
@@ -156,6 +192,20 @@ def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
     query_start_loc_cpu = torch.tensor([0, 1, total_q], dtype=torch.int32)
     distribution_cpu = torch.tensor([1, 1, 2], dtype=torch.int32)
 
+    # The pool Batched RPA gets: lane-folded where the layer registers it.
+    geometry = folded_fp8_kv_geometry(
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        kv_cache_dtype=torch_kv_dtype,
+        kv_layout=KVCacheLayout.LBNHC,
+    )
+    kv_brpa_cpu_in = kv_cache_cpu
+    if geometry is not None:
+        kv_brpa_cpu_in = _fold_head_dim(kv_cache_cpu, num_kv_heads, head_dim)
+        assert tuple(kv_brpa_cpu_in.shape) == PallasAttentionBackend.get_kv_cache_shape(
+            num_blocks, page_size, *geometry, torch_kv_dtype
+        )
+
     is_fp8 = torch_kv_dtype == torch.float8_e4m3fn
     k_scale = 0.5 if is_fp8 else 1.0
     v_scale = 2.0 if is_fp8 else 1.0
@@ -175,7 +225,7 @@ def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
     )
 
     device = torch.device("tpu")
-    kv_brpa = kv_cache_cpu.clone().to(device)
+    kv_brpa = kv_brpa_cpu_in.clone().to(device)
     out_brpa = batched_rpa_attention(
         q=q_cpu.to(device),
         k=k_cpu.to(device),
@@ -193,4 +243,7 @@ def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
 
     tol = 1e-2
     torch.testing.assert_close(out_brpa.float(), out_ref.float(), atol=tol, rtol=tol)
+    # The folded write holds the same K/V bytes as the unfolded reference.
+    if geometry is not None:
+        kv_ref = _fold_head_dim(kv_ref, num_kv_heads, head_dim)
     torch.testing.assert_close(kv_brpa_cpu.float(), kv_ref.float(), atol=0.0, rtol=0.0)

@@ -1097,11 +1097,6 @@ def _install_real_jax_callable_spies(
         "call_custom_kernel",
         fake_call_kernel,
     )
-    monkeypatch.setattr(
-        bridge.pallas_impl,
-        "_validate_pallas_mesh_world_size",
-        lambda **_kwargs: None,
-    )
     return registry, calls_seen
 
 

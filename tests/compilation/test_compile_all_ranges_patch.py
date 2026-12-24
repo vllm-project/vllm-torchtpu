@@ -91,6 +91,8 @@ def _compile(
     disable_cache=False,
     error=None,
     cached=False,
+    vllm_config=None,
+    run_ids=None,
 ):
     """(range end, peer wait in seconds) per compile, in order. A given
     `error` is raised by the first compile. With `cached`, every range is in
@@ -104,6 +106,8 @@ def _compile(
         calls.append(
             (compile_range.end, getattr(tpu_compiler._peer_wait, "timeout_s", 0.0))
         )
+        if run_ids is not None:
+            run_ids.append(getattr(tpu_compiler._peer_wait, "run_id", None))
         if error is not None:
             raise error
         return lambda *a: a
@@ -121,7 +125,7 @@ def _compile(
     # In vLLM's order: smallest range first.
     backend = SimpleNamespace(
         graph=_GRAPH,
-        vllm_config=None,
+        vllm_config=vllm_config,
         range_entries={
             Range(s, s): piecewise_backend.RangeEntry(compile_range=Range(s, s))
             for s in SIZES
@@ -162,6 +166,23 @@ def test_other_ranges_wait_for_their_owner(compile_all_ranges, monkeypatch):
     assert calls == [(4096, 0.0)] + [
         (end, 600.0) for end in [32, 64, 128, 256, 512, 1024, 2048, 16]
     ]
+
+
+def test_static_peer_wait_forwards_run_id(compile_all_ranges, monkeypatch):
+    monkeypatch.delenv("TPU_PRECOMPILE_PEER_WAIT_S", raising=False)
+    run_ids: list[str | None] = []
+    calls = _compile(
+        compile_all_ranges,
+        monkeypatch,
+        0,
+        vllm_config=SimpleNamespace(additional_config={"_peer_replay_run_id": "abc"}),
+        run_ids=run_ids,
+    )
+    assert len(run_ids) == len(calls) > 1
+    owned_ids = [rid for (_, wait), rid in zip(calls, run_ids) if wait == 0.0]
+    waited_ids = [rid for (_, wait), rid in zip(calls, run_ids) if wait > 0.0]
+    assert owned_ids == [None]
+    assert waited_ids and set(waited_ids) == {"abc"}
 
 
 @pytest.mark.parametrize("value, wait", [("1800", 1800.0), ("0", 0.0)])
