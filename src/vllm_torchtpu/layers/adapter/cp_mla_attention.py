@@ -78,6 +78,23 @@ def all_gather_heads(q: torch.Tensor, spans_pcp: bool = False) -> torch.Tensor:
     return group.all_gather(q.contiguous(), dim=1)
 
 
+def _all_gather_q_nope_pe_heads_dim0(
+    ql_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    kv_lora_rank: int,
+    group: Any,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Head-major `dim=0` fused all-gather avoiding `movedim(0, 1)` copies."""
+    q_cat_hm = torch.cat(
+        [ql_nope.transpose(0, 1), q_pe.transpose(0, 1)], dim=-1
+    ).contiguous()
+    q_dcp_hm = group.all_gather(q_cat_hm, dim=0)
+    return (
+        q_dcp_hm[..., :kv_lora_rank].transpose(0, 1),
+        q_dcp_hm[..., kv_lora_rank:].transpose(0, 1),
+    )
+
+
 def all_gather_q_nope_pe_heads(
     ql_nope: torch.Tensor,
     q_pe: torch.Tensor,
@@ -89,6 +106,8 @@ def all_gather_q_nope_pe_heads(
     group = _get_head_group(spans_pcp)
     if group is None or int(group.world_size) == 1:
         return ql_nope, q_pe
+    if ql_nope.device.type == "tpu" and envs.TPU_GLM_LOOP_FUSED_NORM_QUANT:
+        return _all_gather_q_nope_pe_heads_dim0(ql_nope, q_pe, kv_lora_rank, group)
     q_dcp = group.all_gather(torch.cat([ql_nope, q_pe], dim=-1), dim=1)
     return (
         q_dcp[..., :kv_lora_rank].contiguous(),

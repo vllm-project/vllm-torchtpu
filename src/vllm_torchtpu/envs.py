@@ -55,6 +55,8 @@ if TYPE_CHECKING:
     REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     TPU_FP8_LINEAR_W8A16_MAX_ROWS: int = 0
     TPU_GLM_LOOP_FUSED_NORM_QUANT: bool = True
+    TPU_GLM_LOOP_W8A16_MAX_ROWS: int = 64
+    TPU_GLM_LOOP_FUSED_SPARSE_Q: bool = True
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
@@ -649,6 +651,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # contiguous MLA projection layout fusions on GLM-5.4 Loop models (default on).
     "TPU_GLM_LOOP_FUSED_NORM_QUANT": env_bool(
         "TPU_GLM_LOOP_FUSED_NORM_QUANT", default=True
+    ),
+    # Small-M W8A16 threshold for GLM-5.4 Loop dense FP8 projections (default 64).
+    # Decode buckets (e.g. T=48) are weight-bandwidth bound, so keeping BF16
+    # activations eliminates per-layer dynamic FP8 quantization reductions and
+    # casts while preserving full BF16 activation precision; prefill buckets
+    # (e.g. T=1024) stay on W8A8 fused Pallas RMSNorm+FP8 kernels. Set to 0 to
+    # force W8A8 across all token buckets.
+    "TPU_GLM_LOOP_W8A16_MAX_ROWS": env_nonnegative_int(
+        "TPU_GLM_LOOP_W8A16_MAX_ROWS", 64
+    ),
+    # Enable fused Pallas q_b -> (ql_nope, q_pe) kernel (W_UK_T absorb + GPT-J
+    # RoPE in one T-major TensorCore pass) on GLM-5.4 sparse MLA layers.
+    "TPU_GLM_LOOP_FUSED_SPARSE_Q": env_bool(
+        "TPU_GLM_LOOP_FUSED_SPARSE_Q", default=True
     ),
     # Specify dtype for quantized MoE weights
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(

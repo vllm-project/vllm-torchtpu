@@ -1527,6 +1527,7 @@ class VllmTPUMLAAttention(MLAAttention):
             topk_indices=kwargs.get("topk_indices"),
             q_dcp_replicated=kwargs.get("q_dcp_replicated"),
             fused_o_proj=kwargs.get("fused_o_proj"),
+            q_fuse=kwargs.get("q_fuse"),
         )
 
 
@@ -1765,31 +1766,55 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         # `dcp_group_size` is 1 unless query replication is on, in which case
         # the projection already returned the whole DCP group's heads.
+        q_flat = q
         n_q_heads = self.num_heads * self.dcp_group_size
-        if self.q_b_proj is not None and getattr(
-            self.q_b_proj, "_tpu_qb_split_repacked", False
-        ):
-            nope_cols = n_q_heads * self.qk_nope_head_dim
-            q_nope = q[:, :nope_cols].view(-1, n_q_heads, self.qk_nope_head_dim)
-            q_pe = q[:, nope_cols:].view(-1, n_q_heads, self.qk_rope_head_dim)
-        else:
-            q = q.view(-1, n_q_heads, self.qk_head_dim)
-            q_nope, q_pe = q.split(
-                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
-            )
+        q = q.view(-1, n_q_heads, self.qk_head_dim)
+        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
 
         # Add head dim of 1 to k_pe
         k_pe = k_pe.unsqueeze(1)
 
+        q_fuse: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if self.rotary_emb is not None:
             q_pe_dtype = q_pe.dtype
             k_pe_dtype = k_pe.dtype
-            q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
-            # RoPE caches/frequencies can be fp32 and promote the rotated
-            # tensors.  Dense MLA requires new KV values to exactly match the
-            # cache dtype, and queries should remain in the activation dtype.
-            q_pe = q_pe.to(dtype=q_pe_dtype)
-            k_pe = k_pe.to(dtype=k_pe_dtype)
+            if (
+                getattr(self, "_tpu_fused_sparse_q", False)
+                and self.is_sparse
+                and not self.dcp_q_replicate
+                and llama_4_scaling is None
+                and q_flat.device.type == "tpu"
+                and fp8_linear_op.is_registered()
+                and not getattr(self.rotary_emb, "is_neox_style", True)
+                and getattr(self.rotary_emb, "rotary_dim", None)
+                == self.qk_rope_head_dim
+                and getattr(self.rotary_emb, "head_size", None) == self.qk_rope_head_dim
+            ):
+                pos_1d = positions.flatten()
+                spec = getattr(self.rotary_emb, "_in_graph_spec", None)
+                if spec is not None:
+                    cos_sin = rope_in_graph.eval_spec_cos_sin(
+                        spec, pos_1d, self.rotary_emb.cos_sin_cache.dtype
+                    )
+                else:
+                    cos_sin = self.rotary_emb.cos_sin_cache.index_select(0, pos_1d)
+                cos, sin = cos_sin.chunk(2, dim=-1)
+                rope_c = cos.repeat_interleave(2, dim=-1)
+                rope_s = torch.stack((-sin, sin), dim=-1).flatten(-2)
+                k_pe_swap = torch.stack(
+                    (k_pe[..., 1::2], k_pe[..., ::2]), dim=-1
+                ).flatten(-2)
+                k_pe = (
+                    k_pe * rope_c.unsqueeze(-2) + k_pe_swap * rope_s.unsqueeze(-2)
+                ).to(dtype=k_pe_dtype)
+                q_fuse = (q_flat.reshape(pos_1d.shape[0], -1), rope_c, rope_s)
+            else:
+                q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+                # RoPE caches/frequencies can be fp32 and promote the rotated
+                # tensors.  Dense MLA requires new KV values to exactly match the
+                # cache dtype, and queries should remain in the activation dtype.
+                q_pe = q_pe.to(dtype=q_pe_dtype)
+                k_pe = k_pe.to(dtype=k_pe_dtype)
 
         topk_indices = None
         if self.is_sparse:
@@ -1846,6 +1871,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             topk_indices=topk_indices,
             q_dcp_replicated=q_dcp_replicated,
             fused_o_proj=self.o_proj if use_fused_o_proj else None,
+            q_fuse=q_fuse,
         )
         if use_fused_o_proj:
             return attn_out
@@ -1888,34 +1914,6 @@ class VllmDeepseekScalingRotaryEmbedding(
         else:
             cos_sin = self.cos_sin_cache.index_select(0, pos)
         cos, sin = cos_sin.chunk(2, dim=-1)
-        if (
-            not self.is_neox_style
-            and query.device.type == "tpu"
-            and self.rotary_dim % 2 == 0
-            and self.head_size <= 256
-            and pos.ndim == 1
-        ):
-            num_tokens = pos.shape[0]
-            query = rope_in_graph.rotate_fp32(
-                query,
-                cos,
-                sin,
-                num_tokens=num_tokens,
-                head_size=self.head_size,
-                rotary_dim=self.rotary_dim,
-                is_neox_style=False,
-            )
-            key = rope_in_graph.rotate_fp32(
-                key,
-                cos,
-                sin,
-                num_tokens=num_tokens,
-                head_size=self.head_size,
-                rotary_dim=self.rotary_dim,
-                is_neox_style=False,
-            )
-            return query, key
-
         if self.is_neox_style:
             cos = torch.cat((cos, cos), dim=-1).unsqueeze(-2)
             sin = torch.cat((sin, sin), dim=-1).unsqueeze(-2)

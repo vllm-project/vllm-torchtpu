@@ -80,7 +80,6 @@ from vllm_torchtpu.models.vllm.glm_loop.layout import (
     remap_glm_loop_weight_name,
     resolve_glm_loop_pp_plan,
 )
-from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -155,23 +154,38 @@ def _is_eligible_fused_gated_mlp(mlp: Any) -> bool:
 
 # Traced-safe transient handoff from `post_attention_layernorm` to MoE
 # `shared_experts` inside `@support_torch_compile` (avoids mutating nn.Module
-# attributes during TorchDynamo tracing).
-_shared_prequant: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+# attributes during TorchDynamo tracing). Stores `(shared_mlp, shape, x_q, x_s)`
+# so `DeepseekV2MoE.forward`'s `.view(-1, hidden_dim)` wrapper still hits the
+# pre-quantized buffers without re-quantizing `normed_bf16`.
+_shared_prequant: tuple[nn.Module, torch.Size, torch.Tensor, torch.Tensor] | None = None
+
+
+def _effective_glm_loop_w8a16_max_rows(linear: Any) -> int:
+    base = int(getattr(getattr(linear, "quant_method", None), "w8a16_max_rows", 0))
+    return max(base, envs.TPU_GLM_LOOP_W8A16_MAX_ROWS)
 
 
 class _FusedGlmLoopSharedMLP(DeepseekV2MLP):
     """In-place retyped `DeepseekV2MLP` running fused `gate_up + SiluAndMul + down`."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        global _shared_prequant
         gate_up = self.gate_up_proj
         down = self.down_proj
-        w8a16_max_rows = int(getattr(gate_up.quant_method, "w8a16_max_rows", 0))
+        w8a16_max_rows = int(
+            getattr(
+                self,
+                "_tpu_w8a16_max_rows",
+                _effective_glm_loop_w8a16_max_rows(gate_up),
+            )
+        )
         ctx = _shared_prequant
-        if ctx is not None and x is ctx[0]:
+        if ctx is not None and ctx[0] is self and x.shape == ctx[1]:
+            _shared_prequant = None
             out = fp8_linear_op.fused_prequantized_fp8_gated_mlp(
                 x,
-                ctx[1],
                 ctx[2],
+                ctx[3],
                 gate_up.weight,
                 gate_up.weight_scale,
                 down.weight,
@@ -195,41 +209,6 @@ class _FusedGlmLoopSharedMLP(DeepseekV2MLP):
         return out
 
 
-def _repack_qb_proj_for_contiguous_split(mla_wrapper: Any) -> bool:
-    """Repack `q_b_proj` columns from `[H, nope+rope]` to `[H*nope | H*rope]`."""
-    qb = getattr(mla_wrapper, "q_b_proj", None)
-    if qb is None or getattr(qb, "_tpu_qb_split_repacked", False):
-        return bool(getattr(qb, "_tpu_qb_split_repacked", False))
-    if not _is_per_channel_fp8_linear(qb):
-        return False
-    n_heads = int(mla_wrapper.num_heads) * int(
-        getattr(mla_wrapper, "dcp_group_size", 1)
-    )
-    nope = int(mla_wrapper.qk_nope_head_dim)
-    rope = int(mla_wrapper.qk_rope_head_dim)
-    total_cols = n_heads * (nope + rope)
-    if qb.weight.shape[1] != total_cols:
-        return False
-
-    w = qb.weight.data
-    s = qb.weight_scale.data
-    k_dim = w.shape[0]
-    w_3d = w.view(k_dim, n_heads, nope + rope)
-    w_repacked = torch.cat(
-        [w_3d[:, :, :nope].reshape(k_dim, -1), w_3d[:, :, nope:].reshape(k_dim, -1)],
-        dim=1,
-    ).contiguous()
-    s_2d = s.view(n_heads, nope + rope)
-    s_repacked = torch.cat(
-        [s_2d[:, :nope].reshape(-1), s_2d[:, nope:].reshape(-1)], dim=0
-    ).contiguous()
-    qb.weight.data = w_repacked
-    qb.weight_scale.data = s_repacked
-    synchronize_tensors([qb.weight, qb.weight_scale])
-    qb._tpu_qb_split_repacked = True
-    return True
-
-
 def _forward_glm_loop_decoder_layer(
     layer: Any,
     positions: torch.Tensor,
@@ -245,10 +224,34 @@ def _forward_glm_loop_decoder_layer(
         ln = layer.input_layernorm
         eps = float(ln.variance_epsilon)
         w8a16 = int(fused_attn_in["w8a16_max_rows"])
+        mode = fused_attn_in["mode"]
         indexer_kw: torch.Tensor | None = None
-        if residual is None:
+        mla_input = residual
+        if mode == "bf16_indexer":
+            if residual is None:
+                residual = hidden_states
+                normed_bf16, x_q, x_s = fp8_linear_op.fused_rmsnorm_bf16_and_fp8_quant(
+                    hidden_states, ln.weight, eps, w8a16
+                )
+            else:
+                normed_bf16, x_q, x_s, residual = (
+                    fp8_linear_op.fused_add_rmsnorm_bf16_and_fp8_quant(
+                        hidden_states, residual, ln.weight, eps, w8a16
+                    )
+                )
+            qkv_lora = fp8_linear_op.prequantized_or_w8a16_fp8_matmul(
+                normed_bf16,
+                x_q,
+                x_s,
+                qkv_proj.weight,
+                qkv_proj.weight_scale,
+                w8a16,
+            )
+            mla_input = normed_bf16
+        elif residual is None:
             residual = hidden_states
-            if fused_attn_in["dual_indexer"]:
+            mla_input = residual
+            if mode == "dual_indexer":
                 idx_wk = mla_wrapper.indexer.wk_weights_proj
                 qkv_lora, indexer_kw = fp8_linear_op.fused_rmsnorm_fp8_dual_linear(
                     hidden_states,
@@ -270,7 +273,7 @@ def _forward_glm_loop_decoder_layer(
                     w8a16,
                 )
         else:
-            if fused_attn_in["dual_indexer"]:
+            if mode == "dual_indexer":
                 idx_wk = mla_wrapper.indexer.wk_weights_proj
                 (
                     qkv_lora,
@@ -297,9 +300,11 @@ def _forward_glm_loop_decoder_layer(
                     eps,
                     w8a16,
                 )
+            mla_input = residual
+        assert mla_input is not None
         hidden_states = mla_wrapper(
             positions,
-            residual,
+            mla_input,
             llama_4_scaling,
             qkv_lora_override=qkv_lora,
             indexer_kw_override=indexer_kw,
@@ -316,7 +321,13 @@ def _forward_glm_loop_decoder_layer(
     if fused_mlp_mode == "dense":
         mlp = layer.mlp
         ln = layer.post_attention_layernorm
-        w8a16 = int(getattr(mlp.gate_up_proj.quant_method, "w8a16_max_rows", 0))
+        w8a16 = int(
+            getattr(
+                layer,
+                "_tpu_dense_mlp_w8a16_max_rows",
+                _effective_glm_loop_w8a16_max_rows(mlp.gate_up_proj),
+            )
+        )
         hidden_states, residual = fp8_linear_op.fused_add_rmsnorm_fp8_gated_mlp(
             hidden_states,
             residual,
@@ -339,7 +350,13 @@ def _forward_glm_loop_decoder_layer(
         global _shared_prequant
         shared_mlp = layer._tpu_shared_experts_mlp
         ln = layer.post_attention_layernorm
-        w8a16 = int(getattr(shared_mlp.gate_up_proj.quant_method, "w8a16_max_rows", 0))
+        w8a16 = int(
+            getattr(
+                shared_mlp,
+                "_tpu_w8a16_max_rows",
+                _effective_glm_loop_w8a16_max_rows(shared_mlp.gate_up_proj),
+            )
+        )
         normed_bf16, x_q, x_s, residual = (
             fp8_linear_op.fused_add_rmsnorm_bf16_and_fp8_quant(
                 hidden_states,
@@ -350,7 +367,7 @@ def _forward_glm_loop_decoder_layer(
             )
         )
         prev_prequant = _shared_prequant
-        _shared_prequant = (normed_bf16, x_q, x_s)
+        _shared_prequant = (shared_mlp, normed_bf16.shape, x_q, x_s)
         try:
             hidden_states = layer.mlp(normed_bf16)
         finally:
@@ -1165,8 +1182,9 @@ def arm_glm_loop_fusions(model: nn.Module) -> int:
     counts = {
         "layers": 0,
         "attn_in": 0,
+        "attn_in_bf16_idx": 0,
         "qa_qb": 0,
-        "qb_repack": 0,
+        "fused_q": 0,
         "w_uv_o": 0,
         "dense_mlp": 0,
         "moe_shared": 0,
@@ -1201,19 +1219,27 @@ def arm_glm_loop_fusions(model: nn.Module) -> int:
                 and _is_per_channel_fp8_linear(qkv_a)
             ):
                 assert qkv_a is not None
-                qkv_w8a16 = int(getattr(qkv_a.quant_method, "w8a16_max_rows", 0))
+                qkv_w8a16 = _effective_glm_loop_w8a16_max_rows(qkv_a)
                 if has_active_indexer:
                     idx_wk = getattr(mla.indexer, "wk_weights_proj", None)
                     if _is_per_channel_fp8_linear(idx_wk):
                         layer._tpu_fused_attn_in = {
-                            "dual_indexer": True,
+                            "mode": "dual_indexer",
                             "w8a16_max_rows": qkv_w8a16,
                         }
                         counts["attn_in"] += 1
                         layer_armed = True
+                    else:
+                        layer._tpu_fused_attn_in = {
+                            "mode": "bf16_indexer",
+                            "w8a16_max_rows": qkv_w8a16,
+                        }
+                        counts["attn_in"] += 1
+                        counts["attn_in_bf16_idx"] += 1
+                        layer_armed = True
                 else:
                     layer._tpu_fused_attn_in = {
-                        "dual_indexer": False,
+                        "mode": "single",
                         "w8a16_max_rows": qkv_w8a16,
                     }
                     counts["attn_in"] += 1
@@ -1227,7 +1253,7 @@ def arm_glm_loop_fusions(model: nn.Module) -> int:
                 and _is_per_channel_fp8_linear(q_b)
             ):
                 assert q_b is not None
-                qb_w8a16 = int(getattr(q_b.quant_method, "w8a16_max_rows", 0))
+                qb_w8a16 = _effective_glm_loop_w8a16_max_rows(q_b)
                 if has_active_indexer:
                     idx_wq = getattr(mla.indexer, "wq_b", None)
                     if _is_per_channel_fp8_linear(idx_wq):
@@ -1245,8 +1271,20 @@ def arm_glm_loop_fusions(model: nn.Module) -> int:
                     counts["qa_qb"] += 1
                     layer_armed = True
 
-            if _repack_qb_proj_for_contiguous_split(mla):
-                counts["qb_repack"] += 1
+            if (
+                envs.TPU_GLM_LOOP_FUSED_SPARSE_Q
+                and bool(getattr(mla, "is_sparse", False))
+                and not bool(getattr(mla, "dcp_q_replicate", False))
+                and getattr(mla, "rotary_emb", None) is not None
+                and not getattr(mla.rotary_emb, "is_neox_style", True)
+                and int(getattr(mla, "qk_nope_head_dim", 0))
+                + int(getattr(mla, "qk_rope_head_dim", 0))
+                == 256
+                and int(getattr(mla, "kv_lora_rank", 0)) == 512
+                and int(getattr(mla, "qk_rope_head_dim", 0)) == 64
+            ):
+                mla._tpu_fused_sparse_q = True
+                counts["fused_q"] += 1
                 layer_armed = True
 
             o_proj = getattr(mla, "o_proj", None)
@@ -1255,7 +1293,9 @@ def arm_glm_loop_fusions(model: nn.Module) -> int:
                 and getattr(mla, "g_proj", None) is None
                 and _is_per_channel_fp8_linear(o_proj)
             ):
+                assert o_proj is not None
                 mla._tpu_fused_w_uv_o_proj = True
+                o_proj._tpu_w8a16_max_rows = _effective_glm_loop_w8a16_max_rows(o_proj)
                 counts["w_uv_o"] += 1
                 layer_armed = True
 
@@ -1266,7 +1306,11 @@ def arm_glm_loop_fusions(model: nn.Module) -> int:
             and getattr(post_ln, "variance_size_override", None) is None
         ):
             if isinstance(mlp, DeepseekV2MLP) and _is_eligible_fused_gated_mlp(mlp):
+                assert mlp is not None
                 layer._tpu_fused_mlp_mode = "dense"
+                layer._tpu_dense_mlp_w8a16_max_rows = (
+                    _effective_glm_loop_w8a16_max_rows(mlp.gate_up_proj)
+                )
                 counts["dense_mlp"] += 1
                 layer_armed = True
             elif isinstance(mlp, DeepseekV2MoE):
@@ -1274,8 +1318,12 @@ def arm_glm_loop_fusions(model: nn.Module) -> int:
                 if isinstance(
                     shared_mlp, DeepseekV2MLP
                 ) and _is_eligible_fused_gated_mlp(shared_mlp):
+                    assert shared_mlp is not None
                     if id(shared_mlp) not in armed_shared_mlps:
                         shared_mlp.__class__ = _FusedGlmLoopSharedMLP
+                        shared_mlp._tpu_w8a16_max_rows = (
+                            _effective_glm_loop_w8a16_max_rows(shared_mlp.gate_up_proj)
+                        )
                         armed_shared_mlps.add(id(shared_mlp))
                     layer.__dict__["_tpu_shared_experts_mlp"] = shared_mlp
                     layer.__dict__["_tpu_fused_mlp_mode"] = "moe_shared"
@@ -1288,14 +1336,16 @@ def arm_glm_loop_fusions(model: nn.Module) -> int:
     if counts["layers"]:
         logger.info(
             "Armed GLM-5.4 P1-5/OPT-D5 fusions on %d layers "
-            "(attn_in=%d, qa_qb=%d, qb_repack=%d, w_uv_o=%d, "
-            "dense_mlp=%d, moe_shared=%d).",
+            "(attn_in=%d [bf16_idx=%d], qa_qb=%d, fused_q=%d, w_uv_o=%d, "
+            "dense_mlp=%d, moe_shared=%d, w8a16_max_rows=%d).",
             counts["layers"],
             counts["attn_in"],
+            counts["attn_in_bf16_idx"],
             counts["qa_qb"],
-            counts["qb_repack"],
+            counts["fused_q"],
             counts["w_uv_o"],
             counts["dense_mlp"],
             counts["moe_shared"],
+            envs.TPU_GLM_LOOP_W8A16_MAX_ROWS,
         )
     return counts["layers"]

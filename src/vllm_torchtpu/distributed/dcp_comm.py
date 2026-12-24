@@ -19,6 +19,8 @@ from typing import Any, Literal, overload
 
 import torch
 
+from vllm_torchtpu import envs
+
 
 def weight_by_lse(
     output: torch.Tensor, lse: torch.Tensor, group: Any
@@ -43,6 +45,28 @@ def weight_by_lse(
     weighted = output.to(torch.float32) * weight
     weighted = torch.where(weight > 0, weighted, torch.zeros_like(weighted))
     return weighted, merged_lse
+
+
+def _cp_lse_ag_out_rs_dim0(
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    group: Any,
+    return_lse: bool = False,
+    rs_dtype: torch.dtype | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Head-major `dim=0` reduce-scatter avoiding `movedim(0, 1)` copies."""
+    weighted, merged_lse = weight_by_lse(output, lse, group)
+    if rs_dtype is not None:
+        weighted = weighted.to(rs_dtype)
+    weighted_hm = weighted.transpose(0, 1).contiguous()
+    merged_hm = group.reduce_scatter(weighted_hm, dim=0).to(output.dtype)
+    merged = merged_hm.transpose(0, 1)
+    if not return_lse:
+        return merged
+
+    heads = merged.shape[1]
+    start = int(group.rank_in_group) * heads
+    return merged, merged_lse[:, start : start + heads]
 
 
 @overload
@@ -91,6 +115,11 @@ def cp_lse_ag_out_rs(
     """
     if group is None or int(group.world_size) == 1:
         return (output, lse) if return_lse else output
+
+    if output.device.type == "tpu" and envs.TPU_GLM_LOOP_FUSED_NORM_QUANT:
+        return _cp_lse_ag_out_rs_dim0(
+            output, lse, group, return_lse=return_lse, rs_dtype=rs_dtype
+        )
 
     weighted, merged_lse = weight_by_lse(output, lse, group)
     if rs_dtype is not None:

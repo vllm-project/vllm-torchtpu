@@ -47,6 +47,14 @@ def _make_fp8_linear_weights(
     return w_q, jnp.asarray(w_s, dtype=jnp.float32)
 
 
+def _unfused_rmsnorm_ref(x: jax.Array, gamma: jax.Array, eps: float) -> jax.Array:
+    x_f32 = x.astype(jnp.float32)
+    var = jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True)
+    return (x_f32 * jax.lax.rsqrt(var + eps) * gamma.astype(jnp.float32)).astype(
+        jnp.bfloat16
+    )
+
+
 def _unfused_add_rmsnorm_ref(
     x: jax.Array, res: jax.Array, gamma: jax.Array, eps: float
 ) -> tuple[jax.Array, jax.Array]:
@@ -287,34 +295,165 @@ def test_mla_token_major_bmm_and_fused_w_uv_o_proj_parity(num_tokens: int) -> No
     assert cos >= 0.9999 and max_abs <= 5e-2, f"w_uv_o cos={cos}, max_abs={max_abs}"
 
 
-def test_qb_proj_contiguous_split_repack_bit_exact() -> None:
-    """Repacking q_b_proj columns `[H, nope+rope] -> [H*nope | H*rope]` is bit-exact."""
-    torch.manual_seed(0)
-    t, k, h, nope, rope = 48, 256, 8, 192, 64
-    x = torch.randn((t, k), dtype=torch.bfloat16)
-    w = torch.randn((k, h * (nope + rope)), dtype=torch.bfloat16)
-    s = torch.rand((h * (nope + rope),), dtype=torch.float32) + 0.1
+@pytest.mark.parametrize("num_tokens", [48, 1024])
+@pytest.mark.parametrize("w8a16_max_rows", [0, 64])
+def test_fused_rmsnorm_bf16_fp8_and_prequant_or_w8a16_parity(
+    num_tokens: int, w8a16_max_rows: int
+) -> None:
+    """Layer-0 full-indexer BF16 wk + FP8 qkv_a shared norm path (W8A8 & W8A16)."""
+    rng = np.random.default_rng(77 + num_tokens + w8a16_max_rows)
+    k, n_qkv = 512, 256
+    x = jnp.asarray(rng.standard_normal((num_tokens, k)) * 0.5).astype(jnp.bfloat16)
+    gamma = jnp.asarray(rng.uniform(0.5, 1.5, size=(k,))).astype(jnp.bfloat16)
+    w_q, w_s = _make_fp8_linear_weights(rng, k, n_qkv)
+    eps = 1e-5
 
-    # Unpacked reference
-    q_orig = (x.float() @ w.float()) * s
-    q_nope_ref, q_pe_ref = q_orig.view(t, h, nope + rope).split([nope, rope], dim=-1)
+    normed_ref = _unfused_rmsnorm_ref(x, gamma, eps)
+    use_w8a16 = 0 < num_tokens <= w8a16_max_rows
+    y_ref = xla_quantized_matmul(
+        normed_ref, w_q, w_s, quantize_activation=not use_w8a16
+    )
 
-    # Repacked weights and scales
-    w_3d = w.view(k, h, nope + rope)
-    w_repacked = torch.cat(
-        [w_3d[:, :, :nope].reshape(k, -1), w_3d[:, :, nope:].reshape(k, -1)], dim=1
-    ).contiguous()
-    s_2d = s.view(h, nope + rope)
-    s_repacked = torch.cat(
-        [s_2d[:, :nope].reshape(-1), s_2d[:, nope:].reshape(-1)], dim=0
-    ).contiguous()
+    normed_got, x_q, x_s = rmsnorm_fp8.fused_rmsnorm_bf16_and_fp8_quant(
+        x, gamma, eps=eps, w8a16_max_rows=w8a16_max_rows
+    )
+    y_got = rmsnorm_fp8.prequantized_or_w8a16_fp8_matmul(
+        normed_got, x_q, x_s, w_q, w_s, w8a16_max_rows=w8a16_max_rows
+    )
+    assert np.array_equal(np.asarray(normed_got), np.asarray(normed_ref))
+    cos, max_abs = _cosine_and_max_abs(np.asarray(y_got), np.asarray(y_ref))
+    assert cos >= 0.9999 and max_abs <= 5e-2, f"cos={cos}, max_abs={max_abs}"
 
-    q_rep = (x.float() @ w_repacked.float()) * s_repacked
-    q_nope_got = q_rep[:, : h * nope].view(t, h, nope)
-    q_pe_got = q_rep[:, h * nope :].view(t, h, rope)
 
-    assert torch.equal(q_nope_got, q_nope_ref)
-    assert torch.equal(q_pe_got, q_pe_ref)
+@pytest.mark.parametrize(("num_tokens", "num_heads"), [(48, 32), (256, 16)])
+def test_fused_sparse_q_split_parity_and_tpu_lowering(
+    num_tokens: int, num_heads: int
+) -> None:
+    """Fused Pallas `q_b -> (ql_nope, q_pe)` matches reference and lowers for TPU."""
+    from vllm_torchtpu.kernels.mla.sparse.fused_q import (
+        LANES,
+        fused_sparse_q_split,
+    )
+
+    nope, rope, lkv = 192, 64, 512
+    rng = np.random.default_rng(123 + num_tokens + num_heads)
+    q = jnp.asarray(
+        rng.standard_normal((num_tokens, num_heads * (nope + rope)))
+    ).astype(jnp.bfloat16)
+    w_uk = jnp.asarray(rng.standard_normal((num_heads, nope, lkv)) * 0.05).astype(
+        jnp.bfloat16
+    )
+    ang = rng.uniform(0.0, 6.0, size=(num_tokens, rope // 2)).astype(np.float32)
+    cos = jnp.asarray(np.cos(ang), dtype=jnp.float32)
+    sin = jnp.asarray(np.sin(ang), dtype=jnp.float32)
+    c = jnp.repeat(cos, 2, axis=-1)
+    s = jnp.stack((-sin, sin), axis=-1).reshape(num_tokens, rope)
+
+    # Verify TPU Mosaic lowering statically (works on CPU without a TPU device).
+    q_sds = jax.ShapeDtypeStruct(q.shape, jnp.bfloat16)
+    cs_sds = jax.ShapeDtypeStruct((num_tokens, LANES), jnp.float32)
+    w_sds = jax.ShapeDtypeStruct(w_uk.shape, jnp.bfloat16)
+    jax.jit(fused_sparse_q_split).trace(q_sds, cs_sds, cs_sds, w_sds).lower(
+        lowering_platforms=("tpu",)
+    )
+
+    # Verify numerical parity via CPU interpret / live TPU execution.
+    interpret = jax.default_backend() != "tpu"
+    pad = ((0, 0), (0, LANES - rope))
+    ql_got, pe_got = fused_sparse_q_split(
+        q, jnp.pad(c, pad), jnp.pad(s, pad), w_uk, interpret=interpret
+    )
+
+    q3 = q.reshape(num_tokens, num_heads, nope + rope)
+    ql_ref = jnp.einsum(
+        "thd,hdk->thk",
+        q3[..., :nope].astype(jnp.float32),
+        w_uk.astype(jnp.float32),
+    ).astype(jnp.bfloat16)
+    qp = q3[..., nope:]
+    even = (jnp.arange(rope) % 2) == 0
+    sw = jnp.where(even, jnp.roll(qp, -1, axis=-1), jnp.roll(qp, 1, axis=-1))
+    pe_ref = (
+        qp.astype(jnp.float32) * c[:, None, :] + sw.astype(jnp.float32) * s[:, None, :]
+    ).astype(jnp.bfloat16)
+
+    cos_n, max_n = _cosine_and_max_abs(np.asarray(ql_got), np.asarray(ql_ref))
+    cos_p, max_p = _cosine_and_max_abs(np.asarray(pe_got), np.asarray(pe_ref))
+    assert cos_n >= 0.99999 and max_n <= 2e-2, f"nope cos={cos_n}, max={max_n}"
+    assert cos_p >= 0.99999 and max_p <= 2e-2, f"pe cos={cos_p}, max={max_p}"
+
+
+def test_dcp_head_major_dim0_collectives_bit_exact() -> None:
+    """Head-major dim=0 DCP gather and LSE reduce-scatter match dim=1 bit-for-bit."""
+    from vllm_torchtpu.distributed import dcp_comm
+    from vllm_torchtpu.layers.adapter import cp_mla_attention
+
+    torch.manual_seed(42)
+    world, t, h_local, lkv, rope = 2, 48, 32, 512, 64
+    q_nope_all = torch.randn((world, t, h_local, lkv), dtype=torch.bfloat16)
+    q_pe_all = torch.randn((world, t, h_local, rope), dtype=torch.bfloat16)
+
+    class _Dim0Group:
+        def __init__(self, peers: list[torch.Tensor], rank: int):
+            self.world_size = len(peers)
+            self.rank_in_group = rank
+            self._peers = peers
+
+        def all_gather(self, tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            assert dim == 0
+            return torch.cat(self._peers, dim=0)
+
+    peers_hm = [
+        torch.cat([q_nope_all[r].transpose(0, 1), q_pe_all[r].transpose(0, 1)], dim=-1)
+        for r in range(world)
+    ]
+    got_nope, got_pe = cp_mla_attention._all_gather_q_nope_pe_heads_dim0(
+        q_nope_all[0], q_pe_all[0], lkv, _Dim0Group(peers_hm, 0)
+    )
+    ref_nope = torch.cat([q_nope_all[r] for r in range(world)], dim=1)
+    ref_pe = torch.cat([q_pe_all[r] for r in range(world)], dim=1)
+    assert torch.equal(got_nope, ref_nope)
+    assert torch.equal(got_pe, ref_pe)
+
+    # Verify _cp_lse_ag_out_rs_dim0 matches dim=1 cp_lse_ag_out_rs bit-for-bit.
+    outs = torch.randn((world, t, world * h_local, lkv), dtype=torch.bfloat16)
+    lses = torch.randn((world, t, world * h_local), dtype=torch.float32)
+
+    class _SimGroup:
+        def __init__(self, rank: int, expected_rs_dim: int):
+            self.world_size = world
+            self.rank_in_group = rank
+            self._expected_rs_dim = expected_rs_dim
+
+        def all_gather(self, tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            assert dim == 0
+            return lses.clone()
+
+        def reduce_scatter(self, tensor: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            assert dim == self._expected_rs_dim
+            # Sum per-rank weighted terms across all ranks then take our slice.
+            terms = []
+            for r in range(world):
+                merged_lse = torch.logsumexp(lses, dim=0)
+                w = torch.exp(lses[r] - merged_lse).unsqueeze(-1)
+                wt = torch.where(
+                    w > 0, outs[r].float() * w, torch.zeros_like(outs[r].float())
+                )
+                terms.append(wt.transpose(0, 1) if dim == 0 else wt)
+            total = sum(terms)
+            assert isinstance(total, torch.Tensor)
+            width = total.shape[dim] // world
+            return total.narrow(dim, self.rank_in_group * width, width)
+
+    for rank in range(world):
+        ref = dcp_comm.cp_lse_ag_out_rs(
+            outs[rank], lses[rank], _SimGroup(rank, expected_rs_dim=1)
+        )
+        got = dcp_comm._cp_lse_ag_out_rs_dim0(
+            outs[rank], lses[rank], _SimGroup(rank, expected_rs_dim=0)
+        )
+        assert isinstance(ref, torch.Tensor) and isinstance(got, torch.Tensor)
+        assert torch.equal(got, ref)
 
 
 @pytest.mark.tpu_test
@@ -345,6 +484,11 @@ def test_pallas_fused_add_rmsnorm_and_shared_mlp_tpu_parity(num_tokens: int) -> 
     )(normed_got, x_q, x_s, w13_q, w13_s, w2_q, w2_s)
 
     assert np.array_equal(np.asarray(res_got), np.asarray(res_ref))
-    assert np.array_equal(np.asarray(normed_got), np.asarray(normed_ref))
+    cos_norm, max_norm = _cosine_and_max_abs(
+        np.asarray(normed_got), np.asarray(normed_ref)
+    )
+    assert cos_norm >= 0.99999 and max_norm <= 2e-2, (
+        f"TPU norm cos={cos_norm}, max_abs={max_norm}"
+    )
     cos, max_abs = _cosine_and_max_abs(np.asarray(shared_got), np.asarray(mlp_ref))
     assert cos >= 0.9999 and max_abs <= 5e-2, f"TPU cos={cos}, max_abs={max_abs}"

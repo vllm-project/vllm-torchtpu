@@ -123,6 +123,30 @@ def _fused_add_rmsnorm_fp8_dual_linear_jax(
     )
 
 
+def _fused_rmsnorm_bf16_and_fp8_quant_jax(
+    x: jax.Array,
+    gamma: jax.Array,
+    eps: float = 1e-6,
+    w8a16_max_rows: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    return _rmsnorm_fp8.fused_rmsnorm_bf16_and_fp8_quant(
+        x, gamma, eps=eps, w8a16_max_rows=w8a16_max_rows
+    )
+
+
+def _prequantized_or_w8a16_fp8_matmul_jax(
+    x_bf16: jax.Array,
+    x_q_u8: jax.Array,
+    x_s: jax.Array,
+    w_q: jax.Array,
+    w_s: jax.Array,
+    w8a16_max_rows: int = 0,
+) -> jax.Array:
+    return _rmsnorm_fp8.prequantized_or_w8a16_fp8_matmul(
+        x_bf16, x_q_u8, x_s, w_q, w_s, w8a16_max_rows=w8a16_max_rows
+    )
+
+
 def _fused_add_rmsnorm_bf16_and_fp8_quant_jax(
     x: jax.Array,
     residual: jax.Array,
@@ -274,6 +298,48 @@ def _mla_w_uv_and_o_proj_scaled_jax(
     )
 
 
+def _fused_sparse_q_split_jax(
+    q_flat: jax.Array,
+    c: jax.Array,
+    s: jax.Array,
+    w_uk_t: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Fused Pallas `q_b` -> `(ql_nope [T, H, lkv], q_pe [T, H, rope])`."""
+    from vllm_torchtpu.kernels.mla.sparse.fused_q import (
+        LANES,
+        can_use_fused_sparse_q_split,
+        fused_sparse_q_split,
+    )
+
+    t = q_flat.shape[0]
+    h_total, nope, lkv = w_uk_t.shape
+    head_in = q_flat.shape[1] // h_total
+    rope = head_in - nope
+    if (
+        jax.default_backend() == "tpu"
+        and q_flat.dtype == jnp.bfloat16
+        and w_uk_t.dtype == jnp.bfloat16
+        and can_use_fused_sparse_q_split(t, h_total, nope, rope, lkv)
+    ):
+        pad = ((0, 0), (0, LANES - rope))
+        return fused_sparse_q_split(
+            q_flat, jnp.pad(c, pad), jnp.pad(s, pad), w_uk_t, interpret=False
+        )
+
+    # Pure JAX reference fallback for non-TPU backends or unaligned token counts.
+    q3 = q_flat.reshape(t, h_total, head_in)
+    q_nope = q3[..., :nope]
+    q_pe = q3[..., nope:]
+    ql_nope = _mla_batched_token_major_dot_jax(q_nope, w_uk_t)
+    even = (jnp.arange(rope) % 2) == 0
+    q_pe_swap = jnp.where(even, jnp.roll(q_pe, -1, axis=-1), jnp.roll(q_pe, 1, axis=-1))
+    q_pe_rot = (
+        q_pe.astype(jnp.float32) * c.astype(jnp.float32)[:, None, :]
+        + q_pe_swap.astype(jnp.float32) * s.astype(jnp.float32)[:, None, :]
+    ).astype(q_flat.dtype)
+    return ql_nope, q_pe_rot
+
+
 # The ops, built once by `register_fp8_linear_ops` outside torch.compile tracing.
 _ops: dict[str, Any] = {}
 
@@ -402,6 +468,67 @@ def register_fp8_linear_ops() -> None:
         )
 
     add_rmsnorm_dual_linear_op.register_fake(_fake_add_rmsnorm_dual_linear)
+
+    rmsnorm_bf16_fp8_op = pallas.jax_op(
+        "pallas::fused_rmsnorm_bf16_and_fp8_quant",
+        _fused_rmsnorm_bf16_and_fp8_quant_jax,
+    )
+
+    def _fake_rmsnorm_bf16_fp8(
+        x: torch.Tensor,
+        gamma: torch.Tensor,
+        eps: float = 1e-6,
+        w8a16_max_rows: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        del gamma, eps, w8a16_max_rows
+        return (
+            torch.empty_like(x),
+            x.new_empty(x.shape, dtype=torch.uint8),
+            x.new_empty((x.shape[0], 1), dtype=torch.float32),
+        )
+
+    rmsnorm_bf16_fp8_op.register_fake(_fake_rmsnorm_bf16_fp8)
+
+    prequant_or_w8a16_op = pallas.jax_op(
+        "pallas::prequantized_or_w8a16_fp8_matmul",
+        _prequantized_or_w8a16_fp8_matmul_jax,
+    )
+
+    def _fake_prequant_or_w8a16(
+        x_bf16: torch.Tensor,
+        x_q_u8: torch.Tensor,
+        x_s: torch.Tensor,
+        w_q: torch.Tensor,
+        w_s: torch.Tensor,
+        w8a16_max_rows: int = 0,
+    ) -> torch.Tensor:
+        del x_q_u8, x_s, w_s, w8a16_max_rows
+        return x_bf16.new_empty((x_bf16.shape[0], w_q.shape[-1]), dtype=x_bf16.dtype)
+
+    prequant_or_w8a16_op.register_fake(_fake_prequant_or_w8a16)
+
+    fused_sparse_q_split_op = pallas.jax_op(
+        "pallas::fused_sparse_q_split",
+        _fused_sparse_q_split_jax,
+    )
+
+    def _fake_fused_sparse_q_split(
+        q_flat: torch.Tensor,
+        c: torch.Tensor,
+        s: torch.Tensor,
+        w_uk_t: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del s
+        num_tokens = q_flat.shape[0]
+        num_heads = w_uk_t.shape[0]
+        lkv = w_uk_t.shape[2]
+        rope = c.shape[-1]
+        return (
+            q_flat.new_empty((num_tokens, num_heads, lkv), dtype=q_flat.dtype),
+            q_flat.new_empty((num_tokens, num_heads, rope), dtype=q_flat.dtype),
+        )
+
+    fused_sparse_q_split_op.register_fake(_fake_fused_sparse_q_split)
 
     add_rmsnorm_bf16_fp8_op = pallas.jax_op(
         "pallas::fused_add_rmsnorm_bf16_and_fp8_quant",
@@ -551,6 +678,9 @@ def register_fp8_linear_ops() -> None:
         rmsnorm_dual_linear=rmsnorm_dual_linear_op,
         add_rmsnorm_linear=add_rmsnorm_linear_op,
         add_rmsnorm_dual_linear=add_rmsnorm_dual_linear_op,
+        rmsnorm_bf16_fp8=rmsnorm_bf16_fp8_op,
+        prequant_or_w8a16=prequant_or_w8a16_op,
+        fused_sparse_q_split=fused_sparse_q_split_op,
         add_rmsnorm_bf16_fp8=add_rmsnorm_bf16_fp8_op,
         gated_mlp=gated_mlp_op,
         prequant_gated_mlp=prequant_gated_mlp_op,
@@ -664,6 +794,38 @@ def fused_add_rmsnorm_fp8_dual_linear(
         eps,
         w8a16_max_rows,
     )
+
+
+def fused_rmsnorm_bf16_and_fp8_quant(
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    eps: float = 1e-6,
+    w8a16_max_rows: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _ops["rmsnorm_bf16_fp8"](x, gamma, eps, w8a16_max_rows)
+
+
+def prequantized_or_w8a16_fp8_matmul(
+    x_bf16: torch.Tensor,
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    w8a16_max_rows: int = 0,
+) -> torch.Tensor:
+    return _ops["prequant_or_w8a16"](
+        x_bf16, x_q, x_scale, weight, weight_scale, w8a16_max_rows
+    )
+
+
+def fused_sparse_q_split(
+    q_flat: torch.Tensor,
+    c: torch.Tensor,
+    s: torch.Tensor,
+    w_uk_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused `q_b` -> `(ql_nope [T, H, lkv], q_pe [T, H, rope])`."""
+    return _ops["fused_sparse_q_split"](q_flat, c, s, w_uk_t)
 
 
 def fused_add_rmsnorm_bf16_and_fp8_quant(
