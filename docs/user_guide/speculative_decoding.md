@@ -13,7 +13,7 @@ Speculative decoding accelerates token generation (reducing median TPOT and end-
 | **N-Gram** | `"ngram"` | No | Prompts with repetitive structure, code edits, citations, or RAG extraction. |
 | **Suffix Decoding** | `"suffix"` | No | Speculating from a suffix tree built over prompt and prior responses. |
 
-The startup memory profile never verifies drafts, so with every method the server sets HBM aside for the sampling verify step before it sizes the KV cache, and logs it as `spec_verify_hbm_reserve_gb` in the `Memory statistics` line. It holds the verify's float32 uniforms, L × V × 4 bytes per rank, where V is the vocabulary and L the longest verify chunk's padded logits length: `--max-num-seqs` × (`num_speculative_tokens` + 1) padded to a token bucket, at most the largest bucket (normally `--max-num-batched-tokens`). For example, `--max-num-seqs 512` and `--max-num-batched-tokens 8192` with `num_speculative_tokens` 7 and V = 151,936 give L = 4,096 and 4,096 × 151,936 × 4 bytes = 2.32 GiB. Pipeline stages before the last, and MTP used only for prefill, reserve nothing.
+The startup memory profile never verifies drafts, so with every method the server sets HBM aside for the sampling verify step before it sizes the KV cache, and logs it as `spec_verify_hbm_reserve_gb` in the `Memory statistics` line. It holds the verify's float32 uniforms, L × V × 4 bytes per rank, where V is the vocabulary and L the longest verify chunk's padded logits length: `--max-num-seqs` (raised to 8 if lower) × (`num_speculative_tokens` + 1) padded to a token bucket, at most the largest bucket (normally `--max-num-batched-tokens`). For example, `--max-num-seqs 512` and `--max-num-batched-tokens 8192` with `num_speculative_tokens` 7 and V = 151,936 give L = 4,096 and 4,096 × 151,936 × 4 bytes = 2.32 GiB. Pipeline stages before the last, and MTP used only for prefill, reserve nothing.
 
 ---
 
@@ -117,7 +117,7 @@ The startup profile times decode-shaped verify steps at several request counts, 
 
 DSpark drafts greedily by default. With `"draft_sample_method": "probabilistic"`, each Markov step of a sampled request draws its draft token at the request's temperature, and the drafter keeps the distribution q it drew from. Verification then accepts a draft with probability min(1, p / q) and resamples a rejected one from max(0, p - q), where p is the target distribution. Requests at temperature 0 still draft and verify greedily. Top-k and top-p apply to the target, not to the draft, so q is the exact proposal.
 
-This command was run on one TPU v7x 2x2x1 host, where it reserved 12.46 GiB per rank for probabilistic drafting (see [HBM reserve](#hbm-reserve)), plus the 2.32 GiB verify reserve every method takes (see the top of this page):
+This command was run on one TPU v7x 2x2x1 host, where it reserved 12.46 GiB per rank for probabilistic drafting (see [HBM reserve](#hbm-reserve)). The verify reserve every method takes (see the top of this page) adds 2.32 GiB per rank on top of that:
 
 ```bash
 vllm serve Qwen/Qwen3-4B \
