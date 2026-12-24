@@ -72,7 +72,8 @@ def test_v6_decode_compute_block_is_small_and_valid(
     bkv_sz, bkv_csz = bs["bkv_sz"], bs["bkv_csz"]
     assert bkv_sz % bkv_csz == 0
     assert bkv_csz % page_size == 0
-    assert bkv_csz <= max(page_size, K._DECODE_BKV_CSZ)
+    max_csz = K._DECODE_BKV_CSZ * max(1, K.get_dtype_packing(kv_dtype) // 2)
+    assert bkv_csz <= max(page_size, max_csz)
     # The fetch block still covers up to the whole sequence (and at least one
     # compute chunk).
     assert bkv_csz <= bkv_sz <= pages_per_seq * page_size
@@ -85,7 +86,7 @@ def test_v6_decode_compute_block_is_small_and_valid(
 def test_v6_decode_fetch_block_rounds_down_to_whole_chunks(
     monkeypatch, page_size, pages_per_seq, expected_bkv_sz
 ):
-    bs = _decode_sizes(monkeypatch, 6, page_size, pages_per_seq, jnp.float8_e4m3fn)
+    bs = _decode_sizes(monkeypatch, 6, page_size, pages_per_seq, jnp.bfloat16)
     assert bs["bkv_sz"] == expected_bkv_sz
     assert bs["bkv_sz"] % bs["bkv_csz"] == 0
 
@@ -95,6 +96,8 @@ def test_v6_decode_fetch_block_stays_large(monkeypatch):
     in one block when VMEM allows it."""
     bs = _decode_sizes(monkeypatch, 6, 16, 512, jnp.float8_e4m3fn)
     assert bs["bkv_sz"] == 8192
+    assert bs["bkv_csz"] == 2 * K._DECODE_BKV_CSZ  # 8-bit KV: twice the chunk
+    bs = _decode_sizes(monkeypatch, 6, 16, 512, jnp.bfloat16)
     assert bs["bkv_csz"] == K._DECODE_BKV_CSZ
 
 
@@ -135,9 +138,9 @@ def _require_tpu() -> None:
 
 
 _WINDOW, _PAGE_SIZE, _PAGES_PER_SEQ, _CSZ = 1024, 16, 512, 512
-# (q_len, kv_len) per request: below one chunk, exactly one chunk, across
-# chunks, near max_kv (8192).
-_DECODE = ((1, 37), (1, 512), (1, 1300), (1, 8000))
+# (q_len, kv_len) per request: below one chunk, exactly one chunk (512 for
+# 16-bit KV, 1024 for 8-bit KV), across chunks, near max_kv (8192).
+_DECODE = ((1, 37), (1, 512), (1, 1024), (1, 1300), (1, 8000))
 # The window of a request's first query starts at kv_len - q_len - window + 1,
 # its first visible KV position: 3072 puts that exactly on the 2048-token fetch
 # block boundary (the whole first fetch block is skipped), 37, 900 and 1024 are
@@ -267,11 +270,13 @@ def _ref_atol(kv_dtype):
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("kv_dtype", KV_DTYPES)
 def test_chunked_decode_matches_reference_with_long_fetch_block(kv_dtype):
-    """Runs the 512-token chunk loop with explicit block sizes, so it covers the
+    """Runs the v6 chunk loop with explicit block sizes, so it covers the
     chunked path on any TPU generation (the default sizes only chunk on v6)."""
     _require_tpu()
-    bkv_csz, bkv_sz = K._decode_compute_block(_PAGES_PER_SEQ * _PAGE_SIZE, _PAGE_SIZE)
-    assert (bkv_sz, bkv_csz) == (8192, K._DECODE_BKV_CSZ)
+    bkv_csz, bkv_sz = K._decode_compute_block(
+        _PAGES_PER_SEQ * _PAGE_SIZE, _PAGE_SIZE, K.get_dtype_packing(kv_dtype)
+    )
+    assert bkv_sz == 8192 and bkv_csz < bkv_sz
 
     def run(block_sizes):
         return _run_rpa(_DECODE, "decode", block_sizes, kv_dtype, sliding_window=None)
