@@ -322,7 +322,8 @@ def test_worker_skips_chunks_the_manager_did_not_reserve(
 
 GEOMETRIES = [
     Geometry(block, hash_block, spec_blocks, eagle, budget, retention)
-    for block, hash_block in [(3072, 3072), (1024, 128), (2048, 1024)]
+    # 208: a block the TPU size derivation produces, off every power of two.
+    for block, hash_block in [(3072, 3072), (1024, 128), (2048, 1024), (208, 208)]
     for spec_blocks in (0, 1, 2)
     for eagle in (True, False)
     for budget in (16384, 8192, 4096)
