@@ -140,7 +140,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_ONEHOT_SLOTS: bool = True
     MOE_FUSED_EP_PUSH_HBM_STAGING: bool = True
     MOE_FUSED_EP_PUSH_HBM_STAGING_MIN_TOKENS: int = 65
-    MOE_FUSED_EP_PUSH_DISPATCH_AHEAD: int = 25
+    MOE_FUSED_EP_PUSH_DISPATCH_AHEAD: int = 4
     MOE_FUSED_EP_PUSH_MATMUL_SCALE_REPEAT: bool = True
     MOE_FUSED_EP_PUSH_EXCHANGE_ROW_GATHER: bool = True
     MOE_FUSED_EP_PUSH_BF16_SORT_COUNTS: bool = True
@@ -1244,7 +1244,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MOE_FUSED_EP_KERNEL_IMPL=push: how many visit positions the expert
     # kernel's own dispatch pushes run ahead of its compute (>= 1); the experts
     # per shard or more pushes every position right after the head barrier.
-    "MOE_FUSED_EP_PUSH_DISPATCH_AHEAD": env_int("MOE_FUSED_EP_PUSH_DISPATCH_AHEAD", 25),
+    # Below that, a four-bit build issues each visit's push from inside its
+    # first FFN; the other weight formats issue it between visits.
+    "MOE_FUSED_EP_PUSH_DISPATCH_AHEAD": env_int("MOE_FUSED_EP_PUSH_DISPATCH_AHEAD", 4),
     # MOE_FUSED_EP_KERNEL_IMPL=push: build the scale slab's per-pair row
     # scales with a one-hot matmul instead of jnp.repeat.
     "MOE_FUSED_EP_PUSH_MATMUL_SCALE_REPEAT": env_bool(
