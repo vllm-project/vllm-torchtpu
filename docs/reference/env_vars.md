@@ -219,6 +219,7 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
 | `TPU_P2P_WAIT_PULL_TIMEOUT` | `120` | KV transfer timeout in seconds. Also sets the producer registration lease. On decode, a positive value limits how long each Stage-3 load waits for native completion after controller acceptance, excluding registration retries. Expiry triggers cancellation. With native drain support, the worker waits for in-flight copies to settle before reporting failure or recomputation. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
+| `VLLM_TPU_KV_LOAD_STARTS_PER_STEP` | `0` | Scheduler: at most this many remote KV loads start in one schedule pass of a KV-consumer engine; the other waiting requests keep their queue order for the next pass (core/kv_load_pacing.py). 0 = no cap. Host-only. |
 
 ### Parked Stage-3 send registration
 
@@ -298,3 +299,14 @@ Enable the Raiden backend via `weight_transfer_config=WeightTransferConfig(backe
 | `tpu_raiden_rl_parallelism` | `int >= 1` (`4`) | Default parallel stream count per `RaidenWorkerSync` when `init_info` omits `parallelism`. |
 | `tpu_raiden_rl_bind_ip` | `str` (`""`) | Explicit bind/advertise IP override when `init_info` omits `bind_ip` (falls back to `get_ip()`). |
 | `tpu_raiden_rl_verify_weights` | `bool` (`False`) | Logs bound variable layouts on `init_weight_transfer_engine` and computes per-worker L1 checksums on `update_weights`. |
+
+---
+
+## 9. Prefill/Decode Serving Options (Qwen3.8 configuration)
+
+Host or kernel options of the prefill/decode configuration validated for Qwen3.8. Each defaults to unset or off, which keeps the stock behaviour; a key that changes a compiled program is keyed into the compile cache only when set.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VLLM_TPU_ADMIT_OFF` | `0` | High-concurrency decode host-cycle, scheduler, and compiler optimizations (all default-OFF): Max remote-KV admissions run during the engine core's token wait between schedule() passes (0 disables). |
+| `VLLM_TPU_ADMIT_OFF_DEFER` | `0` | With VLLM_TPU_ADMIT_OFF and the KV load pacing cap on: while a step is in flight and the waiting head is a fresh async remote-KV load, a schedule pass starts no remote load, so the wait that follows admits the head; after this many such passes with no in-wait admission, passes admit as without it (core/admit_off.py). 0 disables. Host-only. |

@@ -124,6 +124,7 @@ PATCHES = (
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    Patch("vllm_torchtpu.core.kv_load_pacing:patch_kv_load_pacing", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
@@ -266,6 +267,9 @@ PATCHES = (
 )
 
 _applied: set[str] = set()
+# Targets whose callback returned False (declined: inert in this process, may
+# apply at a later call). Bookkeeping only; nothing reads it to decide.
+_declined: set[str] = set()
 _applying: set[str] = set()
 _active_stages: set[Stage] = set()
 _lock = RLock()
@@ -330,7 +334,9 @@ def apply(
                 finally:
                     _applying.discard(patch.target)
                 if result is False:
+                    _declined.add(patch.target)
                     continue
+                _declined.discard(patch.target)
                 _applied.add(patch.target)
                 applied.append(patch.target)
         finally:
