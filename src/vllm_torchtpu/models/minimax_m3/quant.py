@@ -29,6 +29,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import (
@@ -208,8 +209,8 @@ class VllmMiniMaxNvfp4MoEMethod(VllmNvfp4MoEMethod):
         nvfp4_cfg = VllmNvfp4Config(
             is_checkpoint_nvfp4_serialized=True,
             exclude_modules=list(quant_config.ignored_layers),
+            group_size=quant_config.group_size,
         )
-        nvfp4_cfg.group_size = quant_config.group_size
         super().__init__(nvfp4_cfg, moe_config)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -220,14 +221,18 @@ class VllmMiniMaxNvfp4MoEMethod(VllmNvfp4MoEMethod):
                 f"(got {envs.MOE_REQUANTIZE_BLOCK_SIZE})."
             )
         tpu_layer = cast("TpuRoutedExperts", layer)
-        # compressed-tensors checkpoints store quant scale (`weight_global_scale`);
-        # VllmNvfp4MoEMethod expects dequant scale (`weight_scale_2 = 1 / s`).
-        tpu_layer.w13_weight_scale_2.data.copy_(
-            nvfp4_global_scale_to_scale2(tpu_layer.w13_weight_scale_2.data)
-        )
-        tpu_layer.w2_weight_scale_2.data.copy_(
-            nvfp4_global_scale_to_scale2(tpu_layer.w2_weight_scale_2.data)
-        )
+        vllm_config = get_current_vllm_config_or_none()
+        # Under `--load-format dummy`, `super().process_weights_after_loading`
+        # initializes valid positive scales via `_initialize_dummy_quantized_weights`.
+        if vllm_config is None or vllm_config.load_config.load_format != "dummy":
+            # compressed-tensors checkpoints store quant scale (`weight_global_scale`);
+            # VllmNvfp4MoEMethod expects dequant scale (`weight_scale_2 = 1 / s`).
+            tpu_layer.w13_weight_scale_2.data.copy_(
+                nvfp4_global_scale_to_scale2(tpu_layer.w13_weight_scale_2.data)
+            )
+            tpu_layer.w2_weight_scale_2.data.copy_(
+                nvfp4_global_scale_to_scale2(tpu_layer.w2_weight_scale_2.data)
+            )
         super().process_weights_after_loading(layer)
 
 

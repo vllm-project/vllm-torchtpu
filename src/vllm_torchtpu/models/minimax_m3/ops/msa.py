@@ -29,6 +29,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from torch.tpu import pallas
 
 from vllm_torchtpu.models.minimax_m3.kernels.msa_prefill import (
@@ -37,6 +38,22 @@ from vllm_torchtpu.models.minimax_m3.kernels.msa_prefill import (
 
 _LOCAL_BLOCK_PRIORITY = 1e29
 _INIT_BLOCK_PRIORITY = 1e30
+_PALLAS_SMEM_HEADROOM_BYTES = 32 * 1024
+
+
+def _pallas_prefill_smem_bytes(
+    num_kv_heads: int, num_tokens: int, max_blocks: int
+) -> int:
+    """Scalar-prefetch SMEM bytes required by `pallas_prefill_sparse_attn`."""
+    num_q_tiles = num_tokens // 128
+    # 4 int32/f32 scalar-prefetch buffers: active_blks, num_active, kv_scales,
+    # and block_tables_0.
+    return 4 * (
+        num_kv_heads * num_q_tiles * max_blocks
+        + num_kv_heads * num_q_tiles
+        + 2
+        + max_blocks
+    )
 
 
 def _token_requests(query_start_loc: jax.Array, num_tokens: int):
@@ -343,6 +360,8 @@ def _msa_paged_attention_jax(
         and main_pool.shape[3] == 2
         and main_pool.shape[4] == 128
         and jax.default_backend() == "tpu"
+        and _pallas_prefill_smem_bytes(num_kv_heads, num_tokens, max_blocks)
+        <= int(pltpu.get_tpu_info().smem_capacity_bytes) - _PALLAS_SMEM_HEADROOM_BYTES
     )
     if can_pallas_prefill:
 

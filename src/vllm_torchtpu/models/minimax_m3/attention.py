@@ -33,7 +33,10 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.models.minimax_m3.config import sparse_cfg_get
+from vllm_torchtpu.models.minimax_m3.config import (
+    SPARSE_BLOCK_SIZE_DEFAULT,
+    sparse_cfg_get,
+)
 from vllm_torchtpu.models.minimax_m3.ops.msa import msa_paged_attention
 
 _SUPPORTED_KV_DTYPES: tuple[torch.dtype, ...] = (
@@ -51,7 +54,7 @@ def resolve_tpu_kv_dtype(cache_config: CacheConfig | None) -> torch.dtype | None
     """
     if cache_config is None:
         return None
-    cache_dtype = str(getattr(cache_config, "cache_dtype", "auto")).lower().strip()
+    cache_dtype = str(cache_config.cache_dtype).lower().strip()
     if cache_dtype == "auto":
         return None
     dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE.get(cache_dtype)
@@ -138,7 +141,9 @@ class MiniMaxM3SparseAttention(nn.Module):
         self.ik_size = self.idx_head_dim  # 1 shared index_k head replicated across TP
         self.scaling = self.head_dim**-0.5
 
-        self.block_size = int(sparse_cfg_get(config, "sparse_block_size", 128))
+        self.block_size = int(
+            sparse_cfg_get(config, "sparse_block_size", SPARSE_BLOCK_SIZE_DEFAULT)
+        )
         self.topk_blocks = int(sparse_cfg_get(config, "sparse_topk_blocks", 16))
         self.local_blocks = int(sparse_cfg_get(config, "sparse_local_block", 1))
         self.init_blocks = int(sparse_cfg_get(config, "sparse_init_block", 0))

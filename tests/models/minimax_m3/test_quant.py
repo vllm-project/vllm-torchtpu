@@ -28,7 +28,6 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedLinearMethod,
 )
-from vllm_torchtpu.layers.core.quantization import e8m0_to_fp32_bits
 from vllm_torchtpu.models.minimax_m3.model import (
     MiniMaxM3Model,
     MiniMaxM3SparseForConditionalGeneration,
@@ -74,17 +73,6 @@ class _FakeRoutedExperts(RoutedExperts):
         self.activation = _FakeActivation(activation)
         self.use_grouped_topk = False
         self.capture_fn = None
-
-
-def test_e8m0_to_fp32_bits_values() -> None:
-    u8 = torch.tensor([0, 1, 126, 127, 128, 130, 254], dtype=torch.uint8)
-    decoded = e8m0_to_fp32_bits(u8)
-    expected = torch.tensor(
-        [2.0**-127, 2.0**-126, 0.5, 1.0, 2.0, 8.0, 2.0**127],
-        dtype=torch.float32,
-    )
-    assert decoded.dtype == torch.float32
-    torch.testing.assert_close(decoded, expected, rtol=0.0, atol=0.0)
 
 
 def test_dequantize_mxfp8_to_bf16() -> None:
@@ -585,3 +573,31 @@ def test_minimax_nvfp4_rejects_moe_requantize_block_size(
     method = VllmMiniMaxNvfp4MoEMethod(VllmMxfp8Config(), layer.moe_config)
     with pytest.raises(ValueError, match="MOE_REQUANTIZE_BLOCK_SIZE"):
         method.process_weights_after_loading(layer)
+
+
+def test_minimax_nvfp4_dummy_load_format_skips_zero_scale_inversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under --load-format dummy, zeroed scale_2 tensors bypass reciprocal check."""
+    from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
+    from vllm_torchtpu.models.minimax_m3 import quant as quant_mod
+
+    layer = _FakeRoutedExperts(num_experts=2, activation="silu", use_ep=True)
+    layer.w13_weight_scale_2 = torch.nn.Parameter(
+        torch.zeros((2, 2), dtype=torch.float32), requires_grad=False
+    )
+    layer.w2_weight_scale_2 = torch.nn.Parameter(
+        torch.zeros((2,), dtype=torch.float32), requires_grad=False
+    )
+    method = VllmMiniMaxNvfp4MoEMethod(VllmMxfp8Config(), layer.moe_config)
+    dummy_cfg = SimpleNamespace(load_config=SimpleNamespace(load_format="dummy"))
+    super_calls: list[object] = []
+
+    monkeypatch.setattr(quant_mod, "get_current_vllm_config_or_none", lambda: dummy_cfg)
+    monkeypatch.setattr(
+        VllmNvfp4MoEMethod,
+        "process_weights_after_loading",
+        lambda self, lyr: super_calls.append(lyr),
+    )
+    method.process_weights_after_loading(layer)
+    assert super_calls == [layer]

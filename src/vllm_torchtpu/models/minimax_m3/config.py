@@ -78,7 +78,7 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
         register_mxfp8_quant()
         model_config = vllm_config.model_config
-        text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
+        text_config = model_config.hf_text_config
         parallel_config = vllm_config.parallel_config
         cache_config = vllm_config.cache_config
 
@@ -86,17 +86,17 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
             raise NotImplementedError(
                 "MiniMax-M3.1 on TPU currently requires pipeline_parallel_size=1."
             )
-        if getattr(parallel_config, "decode_context_parallel_size", 1) > 1:
+        if parallel_config.decode_context_parallel_size > 1:
             raise NotImplementedError(
                 "MiniMax-M3.1 on TPU does not implement decode context "
                 "parallelism (decode_context_parallel_size must be 1)."
             )
-        if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1:
+        if parallel_config.prefill_context_parallel_size > 1:
             raise NotImplementedError(
                 "MiniMax-M3.1 on TPU does not implement prefill context "
                 "parallelism (prefill_context_parallel_size must be 1)."
             )
-        if getattr(vllm_config, "speculative_config", None) is not None:
+        if vllm_config.speculative_config is not None:
             raise NotImplementedError(
                 "MiniMax-M3.1 on TPU does not support speculative decoding."
             )
@@ -141,21 +141,19 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
             sparse_cfg_get(text_config, "sparse_block_size", SPARSE_BLOCK_SIZE_DEFAULT)
         )
         if cache_config is not None:
-            user_specified = bool(
-                getattr(cache_config, "user_specified_block_size", False)
-            )
+            user_specified = bool(cache_config.user_specified_block_size)
             if cache_config.block_size != required_block or not user_specified:
                 raise ValueError(
                     f"MiniMax-M3.1 MSA requires explicit --block-size {required_block} "
                     f"(got block_size={cache_config.block_size}, "
                     f"user_specified_block_size={user_specified})."
                 )
-            scheduler_config = getattr(vllm_config, "scheduler_config", None)
-            max_model_len = getattr(model_config, "max_model_len", None)
+            scheduler_config = vllm_config.scheduler_config
+            max_model_len = model_config.max_model_len
             if (
                 scheduler_config is not None
                 and max_model_len is not None
-                and getattr(scheduler_config, "max_num_seqs", None) is not None
+                and scheduler_config.max_num_seqs is not None
             ):
                 from vllm_torchtpu.layers.adapter.attention import (
                     get_tpu_min_page_size,
@@ -171,7 +169,7 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
                         "--max-model-len."
                     )
 
-        if getattr(parallel_config, "enable_expert_parallel", False):
+        if parallel_config.enable_expert_parallel:
             ep_size = (
                 parallel_config.tensor_parallel_size
                 * parallel_config.data_parallel_size

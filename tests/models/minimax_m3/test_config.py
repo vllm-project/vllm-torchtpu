@@ -225,6 +225,20 @@ def test_tpu_minimax_config_validates_block_size_and_rejects_unsupported() -> No
     with pytest.raises(ValueError, match="num_key_value_heads"):
         TPUMiniMaxM3Config.verify_and_update_config(vcfg_bad_kv_tp)  # type: ignore[arg-type]
 
+    # Exercise the `num_kv_heads >= tp` branch (valid TP=2 and invalid TP=4/KV=6).
+    vcfg_kv_ge_tp_ok = _make_valid_vllm_config(
+        tensor_parallel_size=2, enable_expert_parallel=False
+    )
+    TPUMiniMaxM3Config.verify_and_update_config(vcfg_kv_ge_tp_ok)  # type: ignore[arg-type]
+
+    vcfg_kv_ge_tp_bad = _make_valid_vllm_config(
+        tensor_parallel_size=4, enable_expert_parallel=False
+    )
+    vcfg_kv_ge_tp_bad.model_config.hf_text_config.num_attention_heads = 12
+    vcfg_kv_ge_tp_bad.model_config.hf_text_config.num_key_value_heads = 6
+    with pytest.raises(ValueError, match="num_key_value_heads"):
+        TPUMiniMaxM3Config.verify_and_update_config(vcfg_kv_ge_tp_bad)  # type: ignore[arg-type]
+
     vcfg_bad_idx = _make_valid_vllm_config()
     vcfg_bad_idx.model_config.hf_text_config.index_n_heads = 8
     with pytest.raises(NotImplementedError, match="sparse_num_index_heads"):
@@ -295,7 +309,21 @@ def test_tpu_minimax_block_size_lifecycle_with_real_cache_config(
         TpuPlatform.update_block_size_for_backend(vcfg_ok)
     assert vcfg_ok.cache_config.block_size == 128
 
-    # 3. Explicit --block-size 128 at max_num_seqs=128 (256K): SMEM needs 256.
+    # 3. Exact boundary: max_num_seqs=64 at 256K -> min_page_size=128 == required.
+    vcfg_boundary = _build(
+        CacheConfig(block_size=128), max_num_seqs=64, max_model_len=262144
+    )
+    TPUMiniMaxM3Config.verify_and_update_config(vcfg_boundary)  # type: ignore[arg-type]
+    resolve_kv_cache_layout(vcfg_boundary, [["LBNHC", "LBHNC"]])
+    with patch.object(
+        TpuPlatform,
+        "_find_non_ssm_backend",
+        return_value=PallasBatchedRPAAttentionBackend,
+    ):
+        TpuPlatform.update_block_size_for_backend(vcfg_boundary)
+    assert vcfg_boundary.cache_config.block_size == 128
+
+    # 4. Explicit --block-size 128 at max_num_seqs=128 (256K): SMEM needs 256.
     vcfg_smem = _build(
         CacheConfig(block_size=128), max_num_seqs=128, max_model_len=262144
     )
@@ -332,6 +360,21 @@ def test_resolve_tpu_kv_dtype_supports_bf16_and_e4m3_and_rejects_e5m2() -> None:
     )
     with pytest.raises(ValueError, match="fp8_e5m2"):
         resolve_tpu_kv_dtype(SimpleNamespace(cache_dtype="fp8_e5m2"))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("arch", ARCHITECTURES)
+def test_architectures_register_the_tpu_models_and_config_hooks(arch: str) -> None:
+    """MODEL_DIRECTORIES includes minimax_m3 and register() wires both archs."""
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_torchtpu.models import MODEL_DIRECTORIES, minimax_m3
+    from vllm_torchtpu.models.minimax_m3 import model as minimax_model
+
+    assert "minimax_m3" in MODEL_DIRECTORIES
+    minimax_m3.register()
+    assert ModelRegistry.models[arch].load_model_cls() is getattr(minimax_model, arch)
+    assert MODELS_CONFIG_MAP[arch] is TPUMiniMaxM3Config
 
 
 def test_minimax_register_is_lazy_and_unrelated_arch_untouched() -> None:

@@ -238,8 +238,6 @@ class MiniMaxM3Model(nn.Module):
                 if (".block_sparse_moe.experts." in name) and name not in params_dict:
                     continue
                 mapped = name.replace(weight_name, param_name)
-                if mapped.endswith(".bias") and mapped not in params_dict:
-                    continue
                 if mapped not in params_dict:
                     continue
                 param = params_dict[mapped]

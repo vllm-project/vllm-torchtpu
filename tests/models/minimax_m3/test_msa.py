@@ -11,18 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for MiniMax-M3.1 paged MSA attention dispatch and numerics."""
+"""Unit and TPU parity tests for MiniMax-M3.1 paged MSA attention."""
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from vllm_torchtpu.models.minimax_m3.ops import msa as msa_mod
+
+_FAKE_V7X_TPU_INFO = SimpleNamespace(smem_capacity_bytes=1024 * 1024)
 
 
 def _exact_block_sparse_reference(
@@ -51,7 +56,7 @@ def _exact_block_sparse_reference(
         qg = q[t_idx].astype(jnp.bfloat16).reshape(num_kv_heads, group, head_dim)
 
         def _one_head(h_idx: jax.Array) -> jax.Array:
-            blks = top_per_tok[h_idx, t_idx, :16]
+            blks = top_per_tok[h_idx, t_idx]
             valid_blk = blks >= 0
             safe_blks = jnp.where(valid_blk, blks, 0)
             pblks = block_tables_0[safe_blks]
@@ -213,6 +218,7 @@ def test_msa_short_sequence_matches_exact_dense_causal(
     )
     if num_tokens >= 128:
         monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+        monkeypatch.setattr(pltpu, "get_tpu_info", lambda: _FAKE_V7X_TPU_INFO)
         monkeypatch.setattr(
             msa_mod, "pallas_prefill_sparse_attn", _exact_block_sparse_reference
         )
@@ -348,6 +354,7 @@ def test_msa_mixed_chunked_prefill_zero_tail_truncation(
 
     # 2. Mixed-batch Pallas dispatch path (mock TPU backend + CPU reference kernel)
     monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: _FAKE_V7X_TPU_INFO)
     monkeypatch.setattr(
         msa_mod, "pallas_prefill_sparse_attn", _exact_block_sparse_reference
     )
@@ -371,7 +378,8 @@ def test_fp8_index_pool_packs_lossless_bf16_bit_exact() -> None:
     TPU-canonicalized `0xFF` (-NaN) bytes.
     """
     pool = jnp.zeros((4, 16, 1, 2, 16), dtype=jnp.float8_e4m3fn)
-    # Include values > 448, tiny values, and 0x3FFF / 0xBFFF (low byte 0xFF).
+    # Cover values > 448, tiny values, and sm==0xFF across both exp<=127 (0xBFFF)
+    # and exp>=128 (0xC07F = -3.984375, 0xFEFF).
     vals = jnp.array(
         [
             [
@@ -384,7 +392,7 @@ def test_fp8_index_pool_packs_lossless_bf16_bit_exact() -> None:
                 448.0,
                 1024.0,
                 32768.0,
-                -65504.0,
+                -3.984375,
                 1.9921875,
                 -1.9921875,
                 -0.0078125,
@@ -411,6 +419,36 @@ def test_fp8_index_pool_packs_lossless_bf16_bit_exact() -> None:
     exp1 = jax.lax.bitcast_convert_type(vals[1], jnp.uint16)
     np.testing.assert_array_equal(np.asarray(got0), np.asarray(exp0))
     np.testing.assert_array_equal(np.asarray(got1), np.asarray(exp1))
+
+    # Exhaustively verify all 65,536 BF16 bit patterns outside documented
+    # exclusions (subnormals, Inf/NaN, and 0xFF7F), including exp=128..253.
+    all_bits = np.arange(65536, dtype=np.uint16)
+    exp_bits = (all_bits >> 7) & 0xFF
+    mant_bits = all_bits & 0x7F
+    is_subnormal = (exp_bits == 0) & (mant_bits != 0)
+    is_inf_nan = exp_bits == 0xFF
+    supported_mask = (~is_subnormal) & (~is_inf_nan) & (all_bits != 0xFF7F)
+    assert supported_mask[0xC07F] and supported_mask[0xFEFF]
+    test_bits = np.where(supported_mask, all_bits, np.uint16(0)).reshape(512, 128)
+    test_bf16 = jax.lax.bitcast_convert_type(jnp.asarray(test_bits), jnp.bfloat16)
+    full_pool = jnp.zeros((32, 16, 1, 2, 128), dtype=jnp.float8_e4m3fn)
+    full_upd = msa_mod._write_ik_pool(
+        full_pool,
+        jnp.arange(512, dtype=jnp.int32),
+        jnp.ones((512,), dtype=jnp.bool_),
+        test_bf16,
+        num_kv_heads=1,
+    )
+    full_u8 = np.asarray(jax.lax.bitcast_convert_type(full_upd, jnp.uint8))
+    assert not np.any(full_u8 == 0xFF)
+    full_view = msa_mod._PagedPoolNHD(
+        full_upd, jnp.arange(32, dtype=jnp.int32)[None, :], num_reqs=1
+    )
+    full_rec = full_view.read_index_k_blocks(
+        jnp.arange(32, dtype=jnp.int32), dim=128
+    ).reshape(512, 128)
+    full_got = np.asarray(jax.lax.bitcast_convert_type(full_rec, jnp.uint16))
+    np.testing.assert_array_equal(full_got, test_bits)
 
 
 def test_sparse_decode_ignores_nan_inf_unwritten_future_slots() -> None:
@@ -504,6 +542,7 @@ def test_msa_prefill_stage1_512_subtiles_cpu(
     ref_main, ref_idx, ref_out = msa_mod._msa_paged_attention_jax(*inputs, **kwargs)
     with monkeypatch.context() as mp:
         mp.setattr(jax, "default_backend", lambda: "tpu")
+        mp.setattr(pltpu, "get_tpu_info", lambda: _FAKE_V7X_TPU_INFO)
         mp.setattr(msa_mod, "pallas_prefill_sparse_attn", _exact_block_sparse_reference)
         got_main, got_idx, got_out = msa_mod._msa_paged_attention_jax(*inputs, **kwargs)
 
@@ -514,6 +553,57 @@ def test_msa_prefill_stage1_512_subtiles_cpu(
         rtol=1e-2,
         atol=1e-3,
     )
+    np.testing.assert_array_equal(np.asarray(got_main), np.asarray(ref_main))
+    np.testing.assert_array_equal(np.asarray(got_idx), np.asarray(ref_idx))
+
+
+def test_pallas_prefill_smem_guard_falls_back_when_exceeding_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pallas prefill admission checks scalar-prefetch SMEM capacity with headroom."""
+    v7x_budget = 1024 * 1024 - msa_mod._PALLAS_SMEM_HEADROOM_BYTES
+    # Served config (Hkv=1, T=4096, 256K -> max_blocks=2048) fits with wide margin.
+    assert msa_mod._pallas_prefill_smem_bytes(1, 4096, 2048) <= v7x_budget
+    # Extreme configs (1M context or Hkv=4 at 256K) exceed 1 MiB SMEM budget.
+    assert msa_mod._pallas_prefill_smem_bytes(1, 4096, 8192) > v7x_budget
+    assert msa_mod._pallas_prefill_smem_bytes(4, 4096, 2048) > v7x_budget
+
+    inputs = _make_batch_inputs(
+        num_tokens=128,
+        req_specs=[(0, 96)],
+        block_size=128,
+        num_heads=4,
+        num_kv_heads=1,
+        head_dim=128,
+        max_blocks=4,
+        seed=53,
+    )
+    kwargs = dict(
+        num_kv_heads=1,
+        block_size=128,
+        topk_blocks=4,
+        local_blocks=1,
+        init_blocks=0,
+        scale=128**-0.5,
+    )
+    ref_main, ref_idx, ref_out = msa_mod._msa_paged_attention_jax(*inputs, **kwargs)
+
+    def _fail_if_pallas(*args, **kw):
+        raise AssertionError("Pallas prefill must fall back when SMEM budget overflows")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(jax, "default_backend", lambda: "tpu")
+        mp.setattr(
+            pltpu,
+            "get_tpu_info",
+            lambda: SimpleNamespace(
+                smem_capacity_bytes=msa_mod._PALLAS_SMEM_HEADROOM_BYTES
+            ),
+        )
+        mp.setattr(msa_mod, "pallas_prefill_sparse_attn", _fail_if_pallas)
+        got_main, got_idx, got_out = msa_mod._msa_paged_attention_jax(*inputs, **kwargs)
+
+    np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
     np.testing.assert_array_equal(np.asarray(got_main), np.asarray(ref_main))
     np.testing.assert_array_equal(np.asarray(got_idx), np.asarray(ref_idx))
 
@@ -758,6 +848,7 @@ def test_msa_paged_attention_forwards_args_and_updates_pools_in_place(
     ("num_tokens", "num_kv_heads", "req_specs"),
     [
         pytest.param(256, 1, [(640, 192), (768, 1)], id="t256_hkv1"),
+        pytest.param(256, 1, [(640, 120), (768, 1)], id="t256_empty_qtile_hkv1"),
         pytest.param(512, 1, [(640, 448), (768, 1)], id="t512_s1_subtiles_hkv1"),
         pytest.param(256, 2, [(640, 192), (768, 1)], id="t256_hkv2"),
         pytest.param(256, 4, [(640, 192), (768, 1)], id="t256_hkv4"),
