@@ -187,3 +187,31 @@ def test_rebalance_gaps_double_up_to_the_interval(monkeypatch):
     assert _schedule(0, 8) == [1, 3, 7]
     # A due rebalance waits for a step where every rank has tokens.
     assert _schedule(200, 700, idle={200, 201}) == [202, 602]
+
+
+def test_route_to_slots_permutation_table():
+    rng = np.random.default_rng(2)
+    phys2log = rng.permutation(EXPERTS)
+    layer = _layer(phys2log, EXPERTS, 1)
+    ids = torch.from_numpy(rng.integers(0, EXPERTS, (64, 8)).astype(np.int32))
+    slots = eplb.route_to_slots(layer, ids, torch.ones(ids.shape))
+    assert slots.dtype == torch.int32 and slots.shape == ids.shape
+    np.testing.assert_array_equal(phys2log[slots.numpy()], ids.numpy())
+    np.testing.assert_array_equal(
+        getattr(layer, eplb.LOAD_ATTR).numpy(),
+        np.bincount(ids.numpy().ravel(), minlength=EXPERTS),
+    )
+
+
+def test_route_to_slots_copies_beyond_256_slots():
+    """Slot ids above 256 (rank 15's slots with an extra slot each) come out
+    exact through the copies path."""
+    old = eplb.initial_placement(EXPERTS, EP, 1)
+    new, *_ = eplb_plan.plan_layer(_skewed_load(3), old, EP, EP, 0.0)
+    assert new.shape[0] == 272
+    layer = _layer(new, EXPERTS, EP)
+    rng = np.random.default_rng(4)
+    ids = torch.from_numpy(rng.integers(0, EXPERTS, (512, 8)).astype(np.int32))
+    slots = eplb.route_to_slots(layer, ids, torch.ones(ids.shape)).numpy()
+    np.testing.assert_array_equal(new[slots], ids.numpy())
+    assert slots.max() > 256

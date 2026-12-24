@@ -173,16 +173,35 @@ def route_to_slots(
         return topk_ids
     load = getattr(layer, LOAD_ATTR)
     experts = torch.arange(load.shape[0], dtype=topk_ids.dtype, device=topk_ids.device)
-    # A one-hot sum rather than a scatter-add: [T * k, E] compares are cheap
-    # on the vector units, a scatter with repeated indices is serial.
-    routed = (topk_ids.reshape(-1, 1) == experts) & (topk_weights.reshape(-1, 1) != 0)
+    # One-hot sums rather than a scatter-add or a gather: [T * k, E] compares
+    # and selects are cheap on the vector units, while a scatter with repeated
+    # indices or a gather of T * k table entries runs serially (~50 us per
+    # layer for 8192 ids on tpu7x).
+    onehot = topk_ids.reshape(-1, 1) == experts
+    routed = onehot & (topk_weights.reshape(-1, 1) != 0)
     load.add_(routed.sum(0, dtype=torch.int32))
-    ids = topk_ids.long()
+    picked = onehot.to(torch.int32)
     if table.dim() == 1:
-        return table[ids]
-    rows = torch.arange(ids.shape[0], device=ids.device).unsqueeze(1)
-    copy = torch.remainder(rows, getattr(layer, COPIES_ATTR)[ids].long())
-    return table[ids, copy]
+        slots = (picked * table).sum(-1, dtype=torch.int32)
+    else:
+        # Token row t takes copy t % copies of its expert.
+        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
+        row = rows.repeat_interleave(topk_ids.shape[1])
+        copies = (picked * getattr(layer, COPIES_ATTR)).sum(-1)
+        copy = torch.remainder(row, copies)
+        pick_copy = copy.unsqueeze(1) == torch.arange(
+            table.shape[1], device=topk_ids.device
+        )
+        # [T * k, E] x [E, copies]: every slot id of the picked expert, then
+        # the row's copy among them. A TPU f32 matmul may run as one bf16
+        # pass, exact only for integers up to 256, so the ids go through it
+        # as two base-256 digits.
+        hot = picked.to(torch.float32)
+        per_copy = (hot @ (table // 256).to(torch.float32)) * 256 + (
+            hot @ (table % 256).to(torch.float32)
+        )
+        slots = (per_copy * pick_copy).sum(-1).to(torch.int32)
+    return slots.reshape(topk_ids.shape)
 
 
 def _layer_index(layer) -> int:
