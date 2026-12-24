@@ -34,6 +34,7 @@ from vllm_torchtpu.models.inkling2_mini.kernels import (
     attn_res_norm,
     q_rel_sink,
     rel_sink_attention,
+    sharded_conv,
     short_conv,
 )
 from vllm_torchtpu.models.inkling2_mini.ops import (
@@ -996,6 +997,55 @@ _SHARDED_CONV_REQS = [
     Req(0, 9),
     Req(3, 2),
 ]
+
+
+@pytest.mark.parametrize("tp_size", [4, 16])
+def test_sharded_conv_kernel_matches_reference(tp_size: int, monkeypatch) -> None:
+    """``sharded_short_conv``'s rows from ``kernels/sharded_conv.py``
+    (interpreted) against its XLA path, every rank, with requests that start
+    inside a shard, carry state, span shards and leave padding."""
+    monkeypatch.setattr(
+        sconv.sharded_conv,
+        "sharded_conv_rows",
+        functools.partial(sharded_conv.sharded_conv_rows, interpret=True),
+    )
+    rng = np.random.default_rng(5)
+    channels, chan_offset, width, num_slots = 256, 64, 384, 12
+    max_num_seqs, num_tokens = 10, 32 * tp_size
+    lens = [1, 1, 1, 9, num_tokens - 30, 5]
+    qsl = np.full(max_num_seqs + 1, sum(lens), np.int32)
+    qsl[: len(lens) + 1] = np.cumsum([0, *lens])
+    seq_lens = np.zeros(max_num_seqs, np.int32)
+    seq_lens[: len(lens)] = np.asarray(lens) + np.asarray([7, 0, 3, 2, 40, 0])
+    dist = np.array([0, 0, len(lens)], np.int32)
+    state_indices = np.zeros(max_num_seqs, np.int32)
+    state_indices[: len(lens)] = rng.permutation(num_slots)[: len(lens)]
+    meta = tuple(map(jnp.asarray, (state_indices, qsl, dist, seq_lens)))
+    pool = _bf16(rng, (num_slots, _KERNEL - 1, width))
+    x = _bf16(rng, (num_tokens, channels))
+    taps = jnp.asarray(rng.standard_normal((_KERNEL, channels)), jnp.float32)
+    exchanged = sconv.exchange_rows(
+        x, meta[1], meta[2], tp_size=tp_size, history=_KERNEL - 1
+    )
+    sharded = jax.jit(
+        sconv.sharded_short_conv,
+        static_argnames=("tp_size", "chan_offset", "kernel"),
+    )
+    for r, shard in enumerate(jnp.split(x, tp_size)):
+        args = (shard, exchanged, pool, taps, *meta, jnp.asarray([r], jnp.int32))
+        want_y, want_pool = sharded(
+            *args, tp_size=tp_size, chan_offset=chan_offset, kernel=False
+        )
+        y, new_pool = sharded(
+            *args, tp_size=tp_size, chan_offset=chan_offset, kernel=True
+        )
+        np.testing.assert_array_equal(
+            np.asarray(new_pool).view(np.uint16),
+            np.asarray(want_pool).view(np.uint16),
+        )
+        # Bitwise on TPU; the interpreter's fp32 contractions may move a value
+        # across one bf16 rounding boundary.
+        np.testing.assert_allclose(_f64(y), _f64(want_y), rtol=2**-7, atol=0)
 
 
 @pytest.mark.parametrize("tp_size", [2, 4, 16])

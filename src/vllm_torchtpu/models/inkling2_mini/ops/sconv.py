@@ -39,6 +39,7 @@ import torch
 from torch.tpu import pallas
 
 from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
+from vllm_torchtpu.models.inkling2_mini.kernels import sharded_conv
 from vllm_torchtpu.models.inkling2_mini.kernels.short_conv import (
     short_conv,
     short_conv_chained,
@@ -279,6 +280,7 @@ def sharded_short_conv(
     *,
     tp_size: int,
     chan_offset: int,
+    kernel: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """``ragged_short_conv`` (static taps) of this rank's token shard
     ``[S, C]`` of a ``tp_size * S``-token step, same results.
@@ -286,7 +288,8 @@ def sharded_short_conv(
     ``exchanged`` is the sum over the ranks of ``exchange_rows``: the rows the
     shard's first lags read from the previous shard, and each request's last
     inputs, which every rank writes to the (replicated) pool. Slots and
-    state rows are picked by one-hot matmuls rather than gathers.
+    state rows are picked by one-hot matmuls rather than gathers. With
+    ``kernel``, the output rows are ``kernels/sharded_conv.py``'s.
     """
     shard_rows, channels = x_shard.shape
     kernel_size = taps.shape[0]
@@ -328,25 +331,36 @@ def sharded_short_conv(
     def carried(flat: jax.Array) -> list[jax.Array]:
         return [flat[:, k * channels : (k + 1) * channels] for k in range(history)]
 
-    token_window = carried(_pick_rows(sequence_ids, window))
-
     halos, tails = jnp.split(exchanged, [(tp_size - 1) * history])
     # Rank 0 reads no previous rows: a lag before row 0 precedes every request.
     previous = jax.lax.dynamic_slice_in_dim(
         halos, jnp.maximum(rank[0] - 1, 0) * history, history
     )
-    rows = jnp.concatenate([previous, x_shard])
-    weights = taps.astype(jnp.float32)
-    acc = x_shard.astype(jnp.float32)
-    for lag in range(kernel_size):
-        from_x = rows[history - lag : history - lag + shard_rows]
-        state_row = jnp.clip(history - lag + offset, 0, history - 1)
-        shifted = jnp.where(
-            (offset >= lag)[:, None], from_x, _select(state_row, token_window)
-        ).astype(jnp.float32)
-        acc = acc + weights[lag] * shifted
-    y = acc / math.sqrt(kernel_size + 1)
-    y = jnp.where((token < total_tokens)[:, None], y, 0).astype(x_shard.dtype)
+    valid = token < total_tokens
+    if kernel:
+        y = sharded_conv.sharded_conv_rows(
+            x_shard,
+            previous,
+            window.reshape(max_num_seqs, history, channels),
+            taps,
+            sequence_ids,
+            offset,
+            valid,
+        )
+    else:
+        token_window = carried(_pick_rows(sequence_ids, window))
+        rows = jnp.concatenate([previous, x_shard])
+        weights = taps.astype(jnp.float32)
+        acc = x_shard.astype(jnp.float32)
+        for lag in range(kernel_size):
+            from_x = rows[history - lag : history - lag + shard_rows]
+            state_row = jnp.clip(history - lag + offset, 0, history - 1)
+            shifted = jnp.where(
+                (offset >= lag)[:, None], from_x, _select(state_row, token_window)
+            ).astype(jnp.float32)
+            acc = acc + weights[lag] * shifted
+        y = acc / math.sqrt(kernel_size + 1)
+        y = jnp.where(valid[:, None], y, 0).astype(x_shard.dtype)
 
     # As ragged_short_conv, with each request's last inputs from `tails`.
     tails = carried(tails.reshape(max_num_seqs, history * channels))
@@ -1321,6 +1335,7 @@ def _sharded_conv_op(
         rank,
         tp_size=tp_size,
         chan_offset=chan_offset,
+        kernel=sharded_conv.supports(*x_shard.shape, taps.shape[0] - 1),
     )
     return pool, y
 
