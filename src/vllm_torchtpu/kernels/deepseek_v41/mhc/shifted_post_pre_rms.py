@@ -97,9 +97,9 @@ def shifted_post_pre_rms(
         ``early_prep`` builds tile 0's gate coefficients while the first
         activation tiles are still in flight instead of after they land.
         ``fused_gates`` computes the next gates inside the kernel instead of a
-        second ``pallas_call``; with the next call in ``GateInputMode.HBM``
-        they reach it through HBM, so they do not have to come back into VMEM
-        ahead of it (bitwise identical to the separate gate kernel).
+        second ``pallas_call``; the next call in ``GateInputMode.HBM`` DMAs
+        them itself (through HBM, or in place at decode sizes), so they are not
+        staged into VMEM ahead of it (bitwise identical to the gate kernel).
 
     ``row_start`` (static) runs the rows [row_start, row_start + T) of a
     longer batch: ``x`` and the gates are those rows, ``flat`` is the whole
@@ -482,10 +482,10 @@ def shifted_post_pre_rms(
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     gate_args = (post.reshape(t, m).T, comb.transpose(1, 2, 0), pre.T)
     if gate_input_mode == GateInputMode.HBM:
-        gate_spec = hbm
-        gate_args = tuple(
-            pltpu.with_memory_space_constraint(gate, pltpu.HBM) for gate in gate_args
-        )
+        # The kernel DMAs the gates itself: at decode sizes they are read where
+        # the previous seam left them (see _in_place_spec).
+        gate_spec = _in_place_spec(t)
+        gate_args = tuple(_hbm_unless_in_place(t, gate) for gate in gate_args)
         gate_scratch_shapes = tuple(
             pltpu.VMEM(gate.shape, gate.dtype) for gate in gate_args
         )
@@ -494,8 +494,8 @@ def shifted_post_pre_rms(
         gate_scratch_shapes = ()
     gate_shapes = ((m, gate_width), (m, gate_width), (m, m, gate_width))
     if fused_gates:
-        # Logits and square sums stay in scratch. Gates leave in VMEM: XLA
-        # evicts them to HBM behind the next ops, and the next seam DMAs them in.
+        # Logits and square sums stay in scratch. Gates leave in VMEM; the next
+        # seam DMAs them in, after XLA evicts them to HBM above decode sizes.
         param_args = tuple(
             pltpu.with_memory_space_constraint(arg, pltpu.HBM) for arg in (scale, base)
         )
@@ -741,3 +741,21 @@ def _gate_values(
             jnp.sum(comb_mix, axis=0, keepdims=True) + hc_sinkhorn_eps
         )
     return pre_mix, post_mix, comb_mix
+
+
+# Largest token count whose gates the kernel reads where the previous seam left
+# them, in VMEM (fused_gates): the kernel only DMAs them, so pinning them to HBM
+# made XLA evict each one first, and wait for it. x stays pinned: unpinned, XLA
+# stages the attention output (HBM) into VMEM before the FFN seam, and waits.
+IN_PLACE_MAX_TOKENS = 192
+
+
+def _in_place_spec(t: int) -> pl.BlockSpec:
+    space = pl.ANY if t <= IN_PLACE_MAX_TOKENS else pltpu.HBM
+    return pl.BlockSpec(memory_space=space)
+
+
+def _hbm_unless_in_place(t: int, value: jax.Array) -> jax.Array:
+    if t <= IN_PLACE_MAX_TOKENS:
+        return value
+    return pltpu.with_memory_space_constraint(value, pltpu.HBM)
