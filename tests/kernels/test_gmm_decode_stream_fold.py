@@ -313,6 +313,59 @@ def test_fold_overlap_env(monkeypatch):
         M._fold_overlap(512)
 
 
+@pytest.mark.parametrize(
+    "num_tokens,share,slots,rcap,overlap",
+    [
+        (128, 0.2, 3, 512, ""),  # small-m buckets, all rows in VMEM
+        (256, 0.15, 3, 512, "comb+hid+mask"),  # 2 token blocks, cap < T * topk
+        (192, 0.2, 3, 256, ""),  # ragged: 128 + 64 gather tiles
+        (192, 0.12, 2, 768, "comb+hid+mask"),
+    ],
+)
+@pytest.mark.parametrize("compact", [1, 2])
+def test_fold_compact_bitwise(num_tokens, share, slots, rcap, overlap, compact):
+    """TPU_MOE_DECODE_STREAM_FOLD_COMPACT: the rolled loops give the
+    straight-line kernel's output bit for bit (a NaN token included)."""
+    topk = 4
+    wts = _weights()
+    revert, gs, valid, w, _ = _routing(num_tokens, topk, 13, share)
+    assert valid <= rcap
+    hidden = jax.random.uniform(
+        jax.random.key(5), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+    hidden = hidden.at[num_tokens - 3, 7].set(jnp.nan)
+    w1, w2, s1, s2 = wts
+
+    def run(level):
+        out = S.gmm_decode_stream_fold(
+            hidden, jnp.asarray(revert), jnp.asarray(w),
+            jnp.asarray([valid], jnp.int32),
+            w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
+            fuse_act="swigluoai", chunk_rows=CHUNK, slots=slots, rcap=rcap,
+            interpret=True, overlap=overlap, compact=level,
+        )
+        return np.asarray(out.astype(jnp.float32))
+
+    want = run(0)
+    assert np.isfinite(want).all()
+    np.testing.assert_array_equal(run(compact), want)
+
+
+def test_fold_compact_env(monkeypatch):
+    """TPU_MOE_DECODE_STREAM_FOLD_COMPACT ranges: level per bucket, 0 outside,
+    level 2 by default; malformed or overlapping ranges are refused."""
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "")
+    assert M._fold_compact(192) == 0
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "128-192:1;256-256")
+    assert [M._fold_compact(t) for t in (96, 128, 192, 256, 384)] == [0, 1, 1, 2, 0]
+    for bad in ("192-128", "128-256;192-256", "128-256:3", "x"):
+        monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", bad)
+        with pytest.raises(ValueError):
+            M._fold_compact(192)
+
+
 def test_fold_overlap_keeps_placeholders(monkeypatch):
     """The flag is read inside the fused MoE op's JAX body, so the Dynamo
     fullgraph trace of the op call keeps its placeholder lists."""

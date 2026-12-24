@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import re
 from typing import NamedTuple
 
 import jax
@@ -1992,10 +1993,10 @@ def _stream_fold_plan(
         _fold_logged.add((num_tokens, rcap))
         logger.info(
             "TPU_MOE_DECODE_STREAM_FOLD_COMBINE=%s on: T=%d routed rows %d, "
-            "rows in VMEM %d (%s), stream %d:%d, overlap %r",
+            "rows in VMEM %d (%s), stream %d:%d, overlap %r, compact %d",
             envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE, num_tokens, rows, rcap,
             "all" if rcap >= rows else "more take the unfolded path", chunk, slots,
-            _fold_overlap(num_tokens),
+            _fold_overlap(num_tokens), _fold_compact(num_tokens),
         )
     return chunk, slots, rcap
 
@@ -2015,6 +2016,28 @@ def _fold_overlap(num_tokens: int) -> str:
     if bad:
         raise ValueError(f"TPU_MOE_DECODE_STREAM_FOLD_OVERLAP={raw!r}: unknown {sorted(bad)}")
     return "+".join(items)
+
+
+def _fold_compact(num_tokens: int) -> int:
+    """gmm_decode_stream_fold's compact level for this bucket from
+    TPU_MOE_DECODE_STREAM_FOLD_COMPACT: ``<lo>-<hi>[:<level>]`` token ranges
+    (level 1 or 2, default 2) separated by ``;`` or ``,``; 0 outside them."""
+    raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_COMPACT or "").strip()
+    spans = []
+    for span in filter(None, (x.strip() for x in raw.replace(",", ";").split(";"))):
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)(?:\s*:\s*([12]))?", span)
+        if m is None or int(m.group(1)) > int(m.group(2)):
+            raise ValueError(
+                f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: "
+                "want <lo>-<hi>[:<level 1|2>][;...] with lo <= hi"
+            )
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if any(lo <= s_hi and s_lo <= hi for s_lo, s_hi, _ in spans):
+            raise ValueError(
+                f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: {span!r} overlaps"
+            )
+        spans.append((lo, hi, int(m.group(3) or 2)))
+    return next((lvl for lo, hi, lvl in spans if lo <= num_tokens <= hi), 0)
 
 
 def _stream_fold_moe(
@@ -2046,6 +2069,7 @@ def _stream_fold_moe(
             overlap=_fold_overlap(num_tokens),
             combine_cols=envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS,
             layer=layer,
+            compact=_fold_compact(num_tokens),
         )
 
     def unfolded():

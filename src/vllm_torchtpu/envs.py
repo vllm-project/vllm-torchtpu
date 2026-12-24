@@ -1907,6 +1907,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS": env_int(
         "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS", 384
     ),
+    # gmm_decode_stream_fold: decode buckets ("<lo>-<hi>[:<level>]" token
+    # ranges, ";" or "," separated) whose kernel runs its once-per-entry and
+    # once-per-call loops rolled instead of straight-line: less code to load
+    # into instruction memory each call. Level 1: the activation, the
+    # write-back of an entry's rows and the combine matrix; level 2 (default):
+    # also the mask zeroing, the hidden-state sanitize and the combine's
+    # column steps. Same values. Empty = off.
+    "TPU_MOE_DECODE_STREAM_FOLD_COMPACT": env_str(
+        "TPU_MOE_DECODE_STREAM_FOLD_COMPACT", ""
+    ),
     # Output columns per step of the folded kernel's combine epilogue
     # (gmm_decode_stream_fold): 0 = gcd(chunk, 512) (today), else a multiple
     # of 128 dividing the stream chunk (e.g. 1536: 4 steps instead of 12 at
