@@ -721,6 +721,7 @@ def test_pair_rows_kernel_matches_the_xla_plan(ep, t_local, g_local, topk, block
         build_local_ranks,
         build_pair_rows,
         build_push_tables,
+        scale_scatter_end,
     )
 
     idx, kw = _wide_routing(ep, t_local, g_local, topk, block, mode, seed=3 * t_local)
@@ -760,7 +761,7 @@ def test_pair_rows_kernel_matches_the_xla_plan(ep, t_local, g_local, topk, block
             out, *tables, jnp.int32(me), ep=ep, t_local=t_local, topk=topk,
             e_total=e_total, shard_stride=kw["shard_stride"], interpret=True,
         )  # fmt: skip
-        slab_end = host.act_scale_slab_rows(kw["shard_stride"]) * 128
+        slab_end = scale_scatter_end(kw["shard_stride"])
         want_slab = np.asarray(want[2])
         want_slab = np.where(
             want_slab < slab_end, want_slab, slab_end + np.arange(want_slab.size)
