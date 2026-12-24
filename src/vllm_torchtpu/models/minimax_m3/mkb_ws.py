@@ -102,6 +102,13 @@ def r3_build(stacks) -> None:
             _R3[id(x)] = x.reshape(x.shape[0], 1, -1).to(torch.float32).contiguous()
 
 
+def r3_stacks() -> list:
+    """The prebuilt [R, 1, N] f32 copies (build order) under R3_STACKS, else none: mkb_backbone's anchor op reads them
+    first in every trace, so a trace that never runs the WS op (a larger bucket's served path in the same compile
+    range) still takes them as the same graph inputs in the same order."""
+    return list(_R3.values()) if r3_on() else []
+
+
 def r3_sub(x):
     """The op operand for a served small stack: its prebuilt [R, 1, N] f32 copy under R3_STACKS, else the stack."""
     if not r3_on():

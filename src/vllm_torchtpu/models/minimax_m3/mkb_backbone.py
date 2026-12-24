@@ -1865,6 +1865,12 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
         add(attn.scale_cache.kv_cache)
     for g in sorted(mkb_layout._STACKS):
         add(mkb_layout._STACKS[g])
+    # MODE=ws TPU_MINIMAX_M3_MK_WS_R3_STACKS: the WS op's [R, 1, N] f32 small-stack copies (a trace without the WS op
+    # never reads them: unanchored, its subgraph inputs differ from the WS trace's of the same compile range)
+    from vllm_torchtpu.models.minimax_m3 import mkb_ws
+
+    for t in mkb_ws.r3_stacks():
+        add(t)
     for k in sorted(stack_keys):
         add(norm_hoist._STACKS[k])
     # step buffers the served Kernel A / MoE path reads and the MKB path may not (or reads elsewhere)

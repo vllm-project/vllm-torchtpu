@@ -268,3 +268,46 @@ def test_unanchored_norm_stack_is_caught(env, monkeypatch):
     monkeypatch.setattr(mb, "_anchor_operands", pre_fix)
     with pytest.raises(AssertionError, match=r"placeholder lists differ[\s\S]*float32"):
         _check(norm_hoist)
+
+
+# ---- MODE=ws TPU_MINIMAX_M3_MK_WS_R3_STACKS: the WS op's [R, 1, N] f32 small-stack copies ------------------------
+# The served R3 arms died at warmup the same way ("artifact_compile_range_16_16_subgraph_0: ... (s72 >= 4096) ...
+# input 1662 of 1668 vs 1662: earlier trace (Tensor float32 (60, 1, 6144)) vs this trace (<absent>)"): only the MKB
+# op reads the R3 copies, so a served trace of the same compile range never takes them. The anchor reads them first.
+
+
+def _check_r3(norm_hoist, monkeypatch, anchored=True):
+    from vllm_torchtpu.models.minimax_m3 import mkb_ws
+
+    inner, plan = _inner(norm_hoist)
+    r3 = torch.zeros((2 * L, 1, H), dtype=torch.float32)
+    monkeypatch.setenv("TPU_MINIMAX_M3_MK_WS_R3_STACKS", "1")
+    monkeypatch.setattr(mkb_ws, "_R3", {12345: r3})
+    for s in plan.sites:  # the MKB op reads the R3 copy (the WS op's small-stack operand)
+        plan.ops[("c32split", s.idx)] = (
+            lambda *a: OPS.layer(list(a[:_N_OUT]), a[_N_OUT], list(a[_N_OUT + 1:]) + [r3]))
+    if not anchored:
+        monkeypatch.setattr(mkb_ws, "r3_stacks", lambda: [])
+    assert any(t is r3 for t in mb._anchor_operands(inner, plan)) == anchored
+    _prebuild(inner, plan)
+    assert_same_placeholders({"ws+R3": _model_forward(inner)}, _make_args, num_tokens=NUM_TOKENS)
+
+
+def test_r3_copies_anchored_mkb_and_served_traces_share_inputs(env, monkeypatch):
+    _check_r3(env, monkeypatch)
+
+
+def test_unanchored_r3_copies_are_caught(env, monkeypatch):
+    """Negative control: without the anchor read, the R3 copy is an input of the MKB trace only."""
+    with pytest.raises(AssertionError, match=r"placeholder lists differ"):
+        _check_r3(env, monkeypatch, anchored=False)
+
+
+def test_r3_stacks_flag_off_empty(monkeypatch):
+    from vllm_torchtpu.models.minimax_m3 import mkb_ws
+
+    monkeypatch.setattr(mkb_ws, "_R3", {1: torch.zeros(1)})
+    monkeypatch.setenv("TPU_MINIMAX_M3_MK_WS_R3_STACKS", "0")
+    assert mkb_ws.r3_stacks() == []
+    monkeypatch.setenv("TPU_MINIMAX_M3_MK_WS_R3_STACKS", "1")
+    assert len(mkb_ws.r3_stacks()) == 1
