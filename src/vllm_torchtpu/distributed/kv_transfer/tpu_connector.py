@@ -1338,12 +1338,11 @@ class TPURaidenConnectorScheduler:
         owner = self._stage3_active_source_req_ids.get(source_req_id or "")
         if owner is None or owner == request.request_id:
             self._enqueue_stage3_release(request)
-        if getattr(request, "abort_immediately", False):
+        if request.abort_immediately:
             # vLLM's notice for a request rejected before it reached the
             # engine: a one-token stand-in, so its params never validate.
             logger.info(
-                "Releasing the producer registration of req_id=%s, rejected "
-                "before it reached the engine",
+                "req_id=%s was rejected before it reached the engine; nothing to load",
                 request.request_id,
             )
         else:

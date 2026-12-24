@@ -617,6 +617,6 @@ def test_remote_prefill_requests_stay_out_of_async_load_queue():
     )
     req = SimpleNamespace(kv_transfer_params={"do_remote_prefill": True})
 
-    # Upstream would route it to the async KV load queue via either child.
+    # Upstream would route it to the async KV load queue via the offloading child.
     assert MultiConnector.may_load_async(connector, req)
     assert connector.may_load_async(req) is False

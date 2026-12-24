@@ -20,6 +20,7 @@ queries) are mocked at construction time so that all tests run without a real
 TPU.
 """
 
+import asyncio
 import contextlib
 import sys
 import threading
@@ -28,7 +29,7 @@ import unittest
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 import torch
@@ -40,6 +41,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.output_processor import RequestState
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -47,7 +49,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     MambaSpec,
 )
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
@@ -1377,15 +1379,18 @@ class TestTPURaidenConnectorScheduler:
             patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
         ):
             _, params = producer.request_finished(finished, [100, 101, 102])
-        # What vLLM's notify_kv_transfer_request_rejected submits: a one-token
-        # stand-in carrying the client's params, aborted as soon as it is added.
-        notice = SimpleNamespace(
-            request_id="rejected",
-            num_prompt_tokens=1,
-            num_computed_tokens=0,
-            kv_transfer_params=dict(params),
-            status=RequestStatus.FINISHED_ABORTED,
-            abort_immediately=True,
+        # The notice vLLM itself submits for a rejected request, as the engine
+        # core turns it into a scheduler request.
+        engine_core = MagicMock(add_request_async=AsyncMock())
+        asyncio.run(
+            AsyncLLM.notify_kv_transfer_request_rejected(
+                SimpleNamespace(engine_core=engine_core),  # type: ignore[arg-type]
+                "rejected",
+                params,
+            )
+        )
+        notice = Request.from_engine_core_request(
+            engine_core.add_request_async.await_args.args[0], None
         )
         connector = TPURaidenConnector.__new__(TPURaidenConnector)
         connector.connector_scheduler = consumer
@@ -1395,6 +1400,7 @@ class TestTPURaidenConnectorScheduler:
 
         with patch(f"{_MOD}.logger") as log:
             consumer.on_new_request(notice)
+            notice.status = RequestStatus.FINISHED_ABORTED
             # vLLM hands over one empty block list per KV cache group.
             assert connector.request_finished_all_groups(notice, ([],)) == (
                 False,
@@ -1976,6 +1982,7 @@ class TestTPURaidenConnectorScheduler:
         req.num_prompt_tokens = 2048
         req.prompt_token_ids = [0] * 2048
         req.status = RequestStatus.RUNNING
+        req.abort_immediately = False
         req.kv_transfer_params = _with_overrides(cls._VALID_STAGE3_PARAMS, overrides)
         return req
 
@@ -2011,6 +2018,7 @@ class TestTPURaidenConnectorScheduler:
 
         with (
             patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
+            patch(f"{_MOD}.logger.warning") as warning,
         ):
             consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
             consumer.on_new_request(req)
@@ -2019,6 +2027,10 @@ class TestTPURaidenConnectorScheduler:
             consumer.update_state_after_alloc(req, blocks, 2047)
             consumer.request_finished(req, [50, 51])
 
+        assert any(
+            "the request prefills locally" in call.args[0]
+            for call in warning.call_args_list
+        )
         assert req.kv_transfer_params[_KV_PARAMS_REJECTED]
         if releases:
             load = consumer.reqs_to_load.pop("wire-dst")
