@@ -46,6 +46,7 @@ from jax.sharding import PartitionSpec as P
 from vllm_torchtpu.distributed.pp_wave import HIDDEN_STATES
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.bridge import (
+    PreparedOp,
     hbm,
     materialize,
     register_global_op,
@@ -236,9 +237,12 @@ class StagePrefillProgram:
         self.final_weights = ("io", "common", "mla", "moe", *indexer)
         self.weights: dict[str, dict[str, torch.Tensor]] = {}
         self._ops: dict[int, dict[str, Any]] = {}
+        # Each window's ops as run dispatches them.
+        self._prepared: dict[int, dict[str, PreparedOp]] = {}
         self._groups: dict[int, torch.Tensor] = {}
         self._index_slots: dict[int, torch.Tensor] = {}
         self._one: torch.Tensor | None = None
+        self._zero_ops: dict[int, Any] = {}
 
     def load_weights(self, presharded) -> None:
         presharded = Path(presharded)
@@ -494,24 +498,54 @@ class StagePrefillProgram:
                 donate_argnums=tuple(range(2, 2 + mla_states)),
                 export_key=self.export_key("final", window),
             )
+
+        def one_arena(segments, ids, local):
+            def groups(x):
+                rest = jnp.zeros((x.shape[0], count - 1, x.shape[1]), x.dtype)
+                return jnp.concatenate([x[:, None], rest], axis=1)
+
+            desc = jnp.broadcast_to(segments[None, : 5 * count], (count, 5 * count))
+            return groups(ids), groups(local), desc
+
+        ops["one_arena"] = register_op(
+            f"pallas::{name}_one_arena_w{window}",
+            mesh,
+            one_arena,
+            (replicated, sharded, sharded),
+            (sharded, sharded, replicated),
+            export_key=self.export_key("one_arena", window),
+        )
+        zeros = self._zero_shapes(window)
+
+        def one_arena_zeros(segments, ids, local):
+            return (
+                *one_arena(segments, ids, local),
+                *(jnp.zeros(shape, dtype) for shape, dtype in zeros),
+            )
+
+        ops["one_arena_zeros"] = register_op(
+            f"pallas::{name}_one_arena_zeros_w{window}",
+            mesh,
+            one_arena_zeros,
+            (replicated, sharded, sharded),
+            (sharded, sharded, replicated) + (sharded,) * len(zeros),
+            export_key=self.export_key("one_arena_zeros", window),
+        )
         self._ops[window] = ops
+        self._prepared[window] = {key: PreparedOp(op) for key, op in ops.items()}
         return ops
 
     def _one_arena(self, window: int, segments, ids, local):
         """The arena-group operands of a window whose one arena holds every
-        cached prefix: group 0 is the window's own, the others unused."""
-        count = self.window_slots(window)
+        cached prefix: group 0 is the window's own, the others unused. One
+        device program builds them."""
+        ids, local, desc = self._ops[window]["one_arena"](segments, ids, local)
+        return ids, local, desc, self._device_one()
 
-        def groups(x):
-            rest = torch.zeros(
-                (x.shape[0], count - 1, x.shape[1]), dtype=x.dtype, device=x.device
-            )
-            return torch.cat([x[:, None], rest], dim=1)
-
+    def _device_one(self) -> torch.Tensor:
         if self._one is None:
             self._one = torch.ones(1, dtype=torch.int32).to("tpu")
-        desc = segments[: 5 * count][None].expand(count, -1).contiguous()
-        return groups(ids), groups(local), desc, self._one
+        return self._one
 
     def _slot(self, slot: int) -> torch.Tensor:
         if slot not in self._index_slots:
@@ -556,9 +590,32 @@ class StagePrefillProgram:
     def zero_states(self, window: int) -> list[torch.Tensor]:
         """The stage's KDA states (rec, hist, rec_at, hist_at) and MLA
         latents for a window (with ``dsa``, then the window's index key bytes
-        and exponents), rank-leading as the ops take them."""
+        and exponents), rank-leading as the ops take them. One device
+        program builds them."""
+        return list(self._zero_op(window)(self._device_one()))
+
+    def _zero_op(self, window: int) -> Any:
+        """An op returning each rank's :meth:`zero_states` (its operand, a
+        device scalar, is not read)."""
+        if window not in self._zero_ops:
+            shapes = self._zero_shapes(window)
+            suffix = "_dsa" if self.dsa is not None else ""
+            self._zero_ops[window] = register_op(
+                f"pallas::k3_prefill_stage{self.stage}{suffix}_zero_states_w{window}",
+                self.mesh,
+                lambda _: tuple(jnp.zeros(shape, dtype) for shape, dtype in shapes),
+                (P(),),
+                (P(AXIS),) * len(shapes),
+                export_key=self.export_key("zero_states", window),
+            )
+        return self._zero_ops[window]
+
+    def _zero_shapes(self, window: int) -> list[tuple[tuple[int, ...], Any]]:
+        """:meth:`state_shapes` with JAX dtypes."""
+        from torch_tpu._internal.pallas.pallas import TORCH_TO_JAX_DTYPE_MAP
+
         return [
-            torch.zeros(shape, dtype=dtype, device="tpu")
+            (shape, TORCH_TO_JAX_DTYPE_MAP[dtype])
             for shape, dtype in self.state_shapes(window)
         ]
 
@@ -597,23 +654,32 @@ class StagePrefillProgram:
         5 * count]`` descriptors, the number in use), ``ids``/``local`` then
         each group's (``[1, count, ...]``); None: one arena holds the
         window's cached prefixes."""
-        ops = self.build(window, page_tokens)
-        if arena_desc is None:
-            ids, local, arena_desc, arena_count = self._one_arena(
-                window, segments, ids, local
-            )
+        self.build(window, page_tokens)
+        ops = self._prepared[window]
         if (self.dsa is None) != (index is None) or (index is None) != (
             index_slots is None
         ):
             raise ValueError(
                 "K3 prefill stage: Kimi-K3.1 runs with its index-key cache and slots"
             )
-        if states is None:
-            states = self.zero_states(window)
+        # The embedding first: the host work below then runs while it does.
         if self.stage == 0:
             prefix, blocks = ops["embed"](
                 tokens, length, self.weights["io"]["embedding"]
             )
+        if arena_desc is None and states is None:
+            # One device program for both.
+            ids, local, arena_desc, *states = ops["one_arena_zeros"](
+                segments, ids, local
+            )
+            arena_count = self._device_one()
+        else:
+            if arena_desc is None:
+                ids, local, arena_desc, arena_count = self._one_arena(
+                    window, segments, ids, local
+                )
+            if states is None:
+                states = self.zero_states(window)
         from torch_tpu._internal.sync import synchronize
 
         # Keeps the zero states and arena operands out of the group op's graph.
@@ -1076,6 +1142,18 @@ class KimiPrefillStage:
                         priority=count,
                     )
                 )
+            for key in ("one_arena", "one_arena_zeros"):
+                calls.append(
+                    CompileCall(
+                        ops[key],
+                        (control[1], i32(1, 1 + self.cp_pages), i32(1, 2 * count)),
+                        {},
+                        priority=count,
+                    )
+                )
+            calls.append(
+                CompileCall(program._zero_op(window), (i32(1),), {}, priority=count)
+            )
             group_weights = program._flat(*program.group_weights)
             for key in ("group_first", "group"):
                 if key not in ops:
@@ -1308,8 +1386,10 @@ class KimiPrefillStage:
             ids, local, table, arena = self._group_operands(
                 rows, window, members, count, groups
             )
-        initial = self.program.zero_states(window)
+        # None: run builds the zero states, with the one-arena operands.
+        initial = None
         if any(state.state is not None for state in states):
+            initial = self.program.zero_states(window)
             initial[0], initial[1] = self._stack_states(states, *initial[:2])
         inputs: dict[str, Any] = {}
         if self.stage == 0:

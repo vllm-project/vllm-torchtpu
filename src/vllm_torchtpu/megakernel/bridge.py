@@ -33,6 +33,9 @@ No vLLM dependencies: the standalone tools use this module as serving does.
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
+import inspect
 import socket
 import threading
 import time
@@ -231,6 +234,95 @@ def register_global_op(
         donate_argnums=donate_argnums or None,
         configure_callable=export_cache.hook(_keyed_on_kernel_config(export_key)),
     )
+
+
+# sha256 of the torch_tpu ``JaxCallable.__call__`` source (0.2.1.dev20261017150216)
+# whose kernel call PreparedOp reproduces: another may add a step it skips.
+_PREPARED_STOCK_CALL = (
+    "fd357438431d75a46eda88265ecde070c894f46733800c9a122184bdf6451571"
+)
+
+
+@functools.cache
+def _check_stock_call() -> None:
+    from torch_tpu._internal.pallas import pallas as pallas_impl
+
+    source = inspect.getsource(pallas_impl.JaxCallable.__call__)
+    if hashlib.sha256(source.encode()).hexdigest() != _PREPARED_STOCK_CALL:
+        raise RuntimeError(
+            "torch_tpu's JaxCallable.__call__ changed: check that PreparedOp's "
+            "call still makes the kernel call it makes, then update "
+            "_PREPARED_STOCK_CALL"
+        )
+
+
+class PreparedOp:
+    """A :func:`register_op` / :func:`register_global_op` op that reuses, for
+    every later call with the operand shapes and dtypes of an earlier one,
+    what torch's custom-op dispatch and torch_tpu's ``JaxCallable.__call__``
+    derive anew on each call (argument binding, the kernel key string,
+    operand flattening, aliasing checks), which grows with the operand count.
+    The call it makes is the stock one: the same compiled kernel, operands,
+    output placeholders and donations. Only for eager calls on plain
+    tensors; compile-time calls go through the op itself. Prepared calls
+    bypass torch's dispatcher, so host profiles and dispatch modes do not
+    see them as torch ops.
+    """
+
+    def __init__(self, op: Any) -> None:
+        _check_stock_call()
+        self._op = op
+        self._callable = op._init_fn  # the op's JaxCallable
+        self._calls: dict[tuple, tuple] = {}
+
+    def __call__(self, *args: torch.Tensor) -> Any:
+        from torch_tpu._internal.pallas import pallas as pallas_impl
+
+        signature = tuple((arg.shape, arg.dtype) for arg in args)
+        prepared = self._calls.get(signature)
+        kernels = pallas_impl.tpu_torch_pallas
+        if prepared is None or not kernels.lookup_custom_kernel(*prepared[:2]):
+            # The op registers its kernel and caches the call's placeholders.
+            outputs = self._op(*args)
+            self._calls[signature] = self._prepare(args)
+            return outputs
+        name, fingerprint, output_shapes, out_tree, donate, devices = prepared
+        results = kernels.call_custom_kernel(
+            name,
+            fingerprint,
+            inputs=list(args),
+            output_shapes=output_shapes,
+            donate_argnums=donate,
+            device_assignment=devices,
+        )
+        return out_tree.unflatten(results)
+
+    def _prepare(self, args: tuple) -> tuple:
+        """The stock call's arguments for ``args``, from the caches the op's
+        first call with their signature filled."""
+        from torch_tpu._internal.pallas import pallas as pallas_impl
+
+        op = self._callable
+        if op.static_argnums or op.input_output_aliases:
+            raise TypeError(f"{op.name}: static or aliased operands")
+        if not all(
+            isinstance(arg, torch.Tensor)
+            and not (hasattr(arg, "_elem") and hasattr(arg, "_env"))
+            for arg in args
+        ):
+            raise TypeError(f"{op.name}: an operand is not a plain tensor")
+        key = pallas_impl._get_kernel_invocation_key(
+            op.trace_key, list(args), {}, op.static_argnums
+        )
+        output_shapes, out_tree = op.output_shapes[key]
+        return (
+            op.name,
+            op.kernel_key_to_mlir_fingerprint[key],
+            output_shapes,
+            out_tree,
+            [i for i in range(len(args)) if i in op._donate_argnums_set],
+            [int(d.id) for d in op.mesh.devices.flat],
+        )
 
 
 def upload(value: np.ndarray) -> torch.Tensor:
