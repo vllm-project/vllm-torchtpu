@@ -41,8 +41,10 @@ def _fresh_features() -> Iterator[None]:
 
 
 def _config(arch: str, additional: dict) -> SimpleNamespace:
+    # `architectures` too: a listed directory such as qwen3_5 reads it.
     return SimpleNamespace(
-        model_config=SimpleNamespace(architecture=arch), additional_config=additional
+        model_config=SimpleNamespace(architecture=arch, architectures=[arch]),
+        additional_config=additional,
     )
 
 
