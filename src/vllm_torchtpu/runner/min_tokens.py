@@ -47,12 +47,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 
 if TYPE_CHECKING:
     from vllm import SamplingParams
@@ -218,16 +219,19 @@ def verify_logits_rows(
 
 
 def apply_stop_table(
-    logits: torch.Tensor, stop_ids: np.ndarray, restore: np.ndarray
+    runner: Any, logits: torch.Tensor, stop_ids: np.ndarray, restore: np.ndarray
 ) -> torch.Tensor:
-    """Masks ``logits`` with a ``build_stop_table`` result."""
+    """Masks ``logits`` with a ``build_stop_table`` result; the tables reach
+    ``runner``'s device through ``stage_h2d_upload``."""
     masked = logits
     for start in range(0, stop_ids.shape[1], STOP_IDS_WIDTH):
         chunk = np.ascontiguousarray(stop_ids[:, start : start + STOP_IDS_WIDTH])
-        masked = mask_stop_tokens(masked, torch.from_numpy(chunk).to(logits.device))
+        masked = mask_stop_tokens(
+            masked, stage_h2d_upload(runner, torch.from_numpy(chunk))
+        )
     if restore.any():
         masked = restore_all_masked_rows(
-            logits, masked, torch.from_numpy(restore).to(logits.device)
+            logits, masked, stage_h2d_upload(runner, torch.from_numpy(restore))
         )
     return masked
 

@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
+from runner_input_test_utils import _substitution_runner
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.runner.tpu_runner import (
@@ -45,13 +45,7 @@ def test_env_flag_parsing(monkeypatch):
 
 def test_substitution_disabled_by_default():
     """When _fast_token_substitution is False, calls _substitute_placeholder_token."""
-    runner = SimpleNamespace(
-        _fast_token_substitution=False,
-        device=torch.device("cpu"),
-        _pre_async_results=SimpleNamespace(
-            next_tokens_tpu=torch.tensor([101, 102, 103, 104], dtype=torch.int64)
-        ),
-    )
+    runner = _substitution_runner(fast=False)
     input_ids = torch.tensor([-1, -1, -1, -1], dtype=torch.int32)
     cur_indices = np.array([0, 1, 2, 3], dtype=np.int32)
     pre_indices = np.array([0, 1, 2, 3], dtype=np.int32)
@@ -69,13 +63,7 @@ def test_substitution_disabled_by_default():
 
 def test_substitution_enabled_fast_path():
     """When _fast_token_substitution is True, direct slicing bypasses kernel."""
-    runner = SimpleNamespace(
-        _fast_token_substitution=True,
-        device=torch.device("cpu"),
-        _pre_async_results=SimpleNamespace(
-            next_tokens_tpu=torch.tensor([201, 202, 203, 204], dtype=torch.int64)
-        ),
-    )
+    runner = _substitution_runner(fast=True, next_tokens=(201, 202, 203, 204))
     input_ids = torch.tensor([-1, -1, -1, -1], dtype=torch.int32)
     cur_indices = np.array([0, 1, 2, 3], dtype=np.int32)
     pre_indices = np.array([0, 1, 2, 3], dtype=np.int32)

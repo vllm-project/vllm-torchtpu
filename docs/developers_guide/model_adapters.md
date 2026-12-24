@@ -42,7 +42,7 @@ no registration or a `None` result, so the call sites do not branch.
 | Hook | When the runner calls it | What the adapter does |
 | --- | --- | --- |
 | `bind_model(model)` | Once, after the target model loads. | Binds the model (for example, builds its cache object). |
-| `get_kv_cache_spec()` | From `KVCacheManager.get_kv_cache_spec`. | Returns the KV cache spec of each layer that needs a cache. |
+| `get_kv_cache_spec()` | From `KVCacheManager.get_kv_cache_spec`. | Returns `dict[str, KVCacheSpec]` mapping each layer name that needs a cache to its vLLM KV cache spec. On vLLM v0.34, the manager forwards this dict directly to vLLM's KV cache planner. |
 | `initialize_kv_cache(config)` | From `KVCacheManager.initialize_kv_cache`, in place of the ordinary allocation. | Allocates the cache and sets `runner.kv_cache_config` (to `config`), `runner.attn_groups`, `runner.kv_caches`, the input batch block tables and any mamba slot state. The manager sets `runner.empty_slot_mappings` before the call and checks the first three right after it. Returns the live named buffers; it may return `None` only when no KV connector is configured. The manager stashes the returned buffers for `register_kv_connector_caches()` (called after warmup compilation by default, or right after `initialize_kv_cache` returns when `additional_config["tpu_defer_kv_connector_init"]` is `False` or under `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH`) and precompiles the placeholder-token substitution (`_precompile_substitute_placeholder_token`) unless `enforce_eager` is set. |
 | `begin_step()` | Once per `execute_model` step, after request reordering. | Returns the token store that every snapshot of the step carries. |
 | `prepare_inputs(snapshot)` | Once per forward chunk, with a `ModelInputSnapshot`. | Returns the model kwargs of the chunk; the runner passes them to the model through `_forward_model_with_kwargs`, not `forward_model`, so a runner that overrides `forward_model` is rejected at load. |
@@ -67,11 +67,32 @@ path unchanged. A model overrides only the hooks it needs, in its
 | `after_warmup(runner)` | End of `capture_model`; every later step serves real requests. | No-op. | Also runs with `enforce_eager`. |
 | `try_forward(runner, inputs)` | Start of `forward_model`, with its arguments as `ForwardInputs`. | `None`: the stock model forward. | A result `(hidden_states, aux_hidden_states)` replaces the forward, so it must have the stock shapes and layout. |
 | `on_kv_cache_config(runner, kv_cache_config)` | `initialize_kv_cache`, after the prefill checkpoint units are set, before the cache is allocated. | No-op. | Must not allocate the cache; a `ModelAdapter` does that in `initialize_kv_cache`. |
-| `sample_verify_chunk(runner, chunk)` | Top of `_sample_spec_verify_chunk`, with its arguments as `VerifyChunk`. | `None`: the stock rejection sampler. | A result is the chunk's `[num_reqs, 1 + K]` selected tokens. When `chunk.mamba_indices` is set (the verify loop of `sample_tokens`), a result may instead be `(tokens, read_offsets)`, when the model's verify program also wrote the chunk's post-verify mamba read offsets: `sample_tokens` then uses these offsets and skips its own read-offset update (`_update_mamba_slot_read_offsets`). |
+| `sample_verify_chunk(runner, chunk)` | Top of `_sample_spec_verify_chunk`, with its arguments as `VerifyChunk`. | `None`: the stock rejection sampler. | A result is the chunk's `[num_reqs, 1 + K]` selected tokens. When `chunk.mamba_indices` is set (the verify loop of `sample_tokens`), a result may instead be `(tokens, read_offsets)`, when the model's verify program also wrote the chunk's post-verify mamba read offsets: `sample_tokens` then uses these offsets and skips its own read-offset update (`_update_mamba_slot_read_offsets`). A model that samples a non-greedy chunk itself takes the runner's sampling parameters and random draws, in the runner's order, from `runner/spec_verify_inputs.py` (`verify_inputs`; `warm_verify_inputs` for its `precompile`), so its tokens match the stock verify for the same seed. |
 | `verify_logits(runner, scheduler_output, hidden_states, logits_indices, md=None, cur_start_idx=0, cur_end_idx=0)` | `execute_model`, for each spec-verify chunk, with the chunk's spec-decode metadata `md` and its input-batch rows `[cur_start_idx, cur_end_idx)`. | `None`: the stock logits. | Not called for top-tokens or distributed-sampling chunks, nor in a step where a request asks for logprobs (`gather_logprobs` reads the stock logits). A result that is not stock logits needs a `sample_verify_chunk` that reads it. Under data-parallel lockstep, an idle engine's `_dummy_run` issues `compute_selected_logits` for the step, so a result must come from the same TP collective as `compute_selected_logits`, or the busy and idle engines wait on different collectives. |
 | `precompile(runner)` | `capture_model`, after the stock spec-decode precompiles (after the stock passes without an async drafter), inside `_precompile_timed` (no_grad). | No-op. | Not called with `enforce_eager`. Runs after the KV cache is sized: programs warmed here keep HBM that the KV budget does not subtract, so measure HBM after `capture_model` when a model adds programs here. |
 | `warmup_failure_is_fatal(runner, exc, *, will_retry=False)` | The spec-decode real warmup (`_warmup_spec_decode`), when a synthetic step raises: one request (`_warmup_one_spec_request`) or a batched decode/mixed step (`_warmup_spec_batch`). | `False`: the failure is logged and that warmup is skipped. | `True` re-raises after the synthetic requests are torn down. `will_retry` is `True` on a one-request warmup's first attempt, which is retried once. Never called when the spec warmup does not run (`SPEC_WARMUP=0`, `enforce_eager`, no async drafter, a non-empty batch) or for a request size the KV cache has too few blocks for. |
 | `skip_verify_precompile(runner)` | `capture_model` with an async drafter, before the stock rejection-sampler verify warm-up. | `False`: the stock verify warm-up runs. | A predicate only: `True` skips the stock verify warm-up, and the model warms the verify programs its steps run in `precompile`. The top-tokens verify warm-up runs whenever `_greedy_head_owner` is set, whatever the hook returns. |
+
+## Model-owned KV caches (`TpuOwnedKVCache`)
+
+A layer outside vLLM's built-in attention classes can declare its own KV cache
+by subclassing `TpuOwnedKVCache`
+(`src/vllm_torchtpu/layers/adapter/owned_kv_cache.py`, a subclass of
+`AttentionLayerBase`):
+
+- Implement `get_kv_cache_spec(vllm_config) -> KVCacheSpec | None` to declare
+  the layer's KV cache spec on vLLM v0.34.
+- Leave `kv_cache_shape(num_blocks)` at its default (`None`) to let
+  `normalize_kv_cache_specs_for_tpu` normalize the spec and let the attention
+  backend derive the allocated tensor shape. An integer `MLAAttentionSpec`
+  cannot use this default and must override `kv_cache_shape()`, since
+  `get_kv_cache_spec` raises `ValueError` when it is left at `None`.
+- Override `kv_cache_shape(num_blocks) -> tuple[int, ...]` to bypass
+  normalization and allocate an exact tensor shape. The spec must then be an
+  `MLAAttentionSpec`, the unified KV block pool must be off, the leading axis
+  must be `num_blocks`, the spec's page size must match `kv_cache_shape(1)`,
+  and all layers sharing a KV cache group must return the same shape.
+  `TpuOwnedKVCache` is not supported in models with Mamba layers.
 
 ## Supported configurations and limits
 

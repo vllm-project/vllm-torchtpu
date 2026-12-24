@@ -45,14 +45,8 @@ fi
 
 TAGS=("${DEST}:${TAG}")
 [[ "${MOVE_LATEST}" == "yes" ]] && TAGS+=("${DEST}:latest")
-TAG_ARGS=()
-for t in "${TAGS[@]}"; do
-    TAG_ARGS+=(--tag "${t}")
-done
 echo "--- :docker: Copying ${PROD} to ${TAGS[*]}"
-# --prefer-index=false copies the manifest as it is, so the digest on Docker
-# Hub is the staged one.
-docker buildx imagetools create --prefer-index=false "${TAG_ARGS[@]}" "${PROD}"
+copy_by_digest "${PROD}" "${TAGS[@]}"
 
 echo "--- :mag: Checking the digest on Docker Hub"
 got="$(registry_digest "${DEST}:${TAG}")"

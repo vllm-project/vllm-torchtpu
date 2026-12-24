@@ -1487,6 +1487,23 @@ def test_signature_delta_ignores_order():
     )
 
 
+def test_graph_signature_keeps_a_none_placeholder():
+    """One entry per placeholder, a None value included, so the signature
+    lines up with the arguments and an AOT artifact's stored signature reads
+    the same as main's."""
+    graph = fx.Graph()
+    unused = graph.placeholder("unused")
+    unused.meta["example_value"] = None
+    x = graph.placeholder("x")
+    x.meta["example_value"] = torch.empty(4, 8)
+    graph.output(x)
+    module = fx.GraphModule(nn.Module(), graph)
+    assert shape_variants.graph_signature(module) == (
+        "NoneType",
+        ("torch.float32", (4, 8)),
+    )
+
+
 def _token_symint(shape_env, source, hint=4):
     symbol = shape_env.create_symbol(hint, source, dynamic_dim=DimDynamic.DYNAMIC)
     return shape_env.create_symintnode(symbol, hint=hint, source=source)

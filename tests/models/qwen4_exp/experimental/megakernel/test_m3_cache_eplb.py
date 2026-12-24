@@ -26,10 +26,10 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from tests.models.qwen4_exp.experimental.ci_params import ci_cases
-from tests.models.qwen4_exp.experimental.megakernel.cpu_memory import (
+from tests.cpu_memory import (
     _reclaim_cpu_jax_memory,
 )
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from vllm_torchtpu.models.qwen4_exp.experimental import megakernel as mk
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen35
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen35_profile import (

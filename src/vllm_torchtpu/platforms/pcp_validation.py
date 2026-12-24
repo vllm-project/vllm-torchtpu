@@ -52,6 +52,20 @@ def pcp_rank0_token_count(
     return (tokens // cycle) * interleave + min(tokens % cycle, interleave)
 
 
+def pcp_max_local_tokens(
+    max_num_batched_tokens: int, max_num_seqs: int, pcp_size: int
+) -> int:
+    """Upper bound on HeadTail per-rank token counts for any schedulable step.
+
+    A rank holds disjoint sub-intervals of each request's tokens (so at most
+    ``max_num_batched_tokens`` total), and at most 1/pcp of the prefill tokens
+    plus up to 2 per prefill from rounding its two chunks up and 1 per
+    replicated decode (conservatively ``3 * max_num_seqs``).
+    """
+    tokens, pcp = int(max_num_batched_tokens), int(pcp_size)
+    return min(tokens, (tokens + pcp - 1) // pcp + 3 * int(max_num_seqs))
+
+
 def effective_step_token_budget(scheduler_config: Any) -> tuple[str, int]:
     """Return ``(flag_name, tokens)`` for the tighter scheduler step budget."""
     budget = int(scheduler_config.max_num_batched_tokens)
@@ -74,11 +88,10 @@ def interleaved_max_local_tokens(
     return ((max(1, rank0_max) + multiple - 1) // multiple) * multiple
 
 
-def is_interleaved_pcp_manager_enabled(vllm_config: Any) -> bool:
-    """Return whether ``vllm_config`` selects interleaved ``PcpManager``."""
+def is_interleaved_pcp_enabled(vllm_config: Any) -> bool:
+    """Return whether ``vllm_config`` selects interleaved PCP."""
     return (
-        envs.USE_TPU_PCP_MANAGER
-        and int(vllm_config.parallel_config.prefill_context_parallel_size) > 1
+        int(vllm_config.parallel_config.prefill_context_parallel_size) > 1
         and vllm_config.model_config is not None
         and not vllm_config.model_config.use_mla
         and select_pcp_sharding_plan(vllm_config.model_config)
@@ -90,26 +103,33 @@ def select_pcp_sharding_plan(model_config: Any) -> PcpShardingPlanName:
     if model_config.use_mla:
         if not hasattr(model_config.hf_text_config, "index_topk"):
             raise NotImplementedError(
-                "The PCP manager does not support dense MLA "
-                "(only sparse MLA or non-MLA attention)."
+                "PCP does not support dense MLA (only sparse MLA or non-MLA attention)."
             )
         return PcpShardingPlanName.HEADTAIL
     return PcpShardingPlanName.INTERLEAVED
 
 
-def _validate_hnd_interleave(kv_cache_layout: str, interleave_size: int) -> None:
-    if kv_cache_layout == "HND" and interleave_size % 128 != 0:
-        raise ValueError(
-            "PCP with HND KV cache layout requires "
-            "cp_kv_cache_interleave_size to be a multiple of 128, "
-            f"got {interleave_size}."
+def _validate_pcp_speculative_decoding(
+    method: str | None,
+    num_speculative_tokens: int,
+) -> None:
+    if method != "mtp":
+        raise NotImplementedError(
+            "PCP speculative decoding currently requires method=mtp."
+        )
+    if num_speculative_tokens != 1:
+        raise NotImplementedError(
+            "PCP MTP currently requires num_speculative_tokens=1."
         )
 
 
-def _validate_moe_expert_parallel(
-    is_moe: bool, expert_parallel: bool, pcp_size: int
-) -> None:
-    if is_moe and not expert_parallel:
+def _validate_common_pcp_config(vllm_config: Any) -> None:
+    parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.is_moe_model is True
+        and not parallel_config.enable_expert_parallel
+    ):
+        pcp_size = int(parallel_config.prefill_context_parallel_size)
         raise NotImplementedError(
             "PCP on an MoE model requires --enable-expert-parallel: "
             f"--prefill-context-parallel-size={pcp_size} without "
@@ -117,6 +137,8 @@ def _validate_moe_expert_parallel(
             "TPU MoE kernels do not implement. Add the flag, or drop "
             "--prefill-context-parallel-size."
         )
+    if vllm_config.lora_config is not None:
+        raise NotImplementedError("PCP does not support LoRA.")
 
 
 def validate_interleaved_pcp_params(
@@ -160,12 +182,17 @@ def validate_pooled_qwen_gdn_pcp_interleave(
             )
 
 
-def validate_pcp_manager_config(vllm_config: Any) -> PcpShardingPlanName:
+def validate_pcp_manager_config(
+    vllm_config: Any,
+    *,
+    kv_cache_layout: str | None = None,
+) -> PcpShardingPlanName:
     parallel_config = vllm_config.parallel_config
     model_config = vllm_config.model_config
     plan = select_pcp_sharding_plan(model_config)
     pcp_size = int(parallel_config.prefill_context_parallel_size)
     dcp_size = int(parallel_config.decode_context_parallel_size)
+    interleave_size = int(parallel_config.cp_kv_cache_interleave_size)
 
     if plan is PcpShardingPlanName.HEADTAIL:
         from vllm_torchtpu.kernels.mla.kv_cache_utils import WORD_BYTES
@@ -173,7 +200,7 @@ def validate_pcp_manager_config(vllm_config: Any) -> PcpShardingPlanName:
         tp_size = int(parallel_config.tensor_parallel_size)
         if pcp_size <= 1 or dcp_size <= 1:
             raise NotImplementedError(
-                "USE_TPU_PCP_MANAGER needs prefill and decode context parallel "
+                "Sparse MLA PCP requires prefill and decode context parallel "
                 f"sizes > 1, got pcp={pcp_size}, dcp={dcp_size}."
             )
         if dcp_size != tp_size * pcp_size:
@@ -189,19 +216,44 @@ def validate_pcp_manager_config(vllm_config: Any) -> PcpShardingPlanName:
                 f"TPU_PCP_KV_WORKSPACE_TOKENS ({envs.TPU_PCP_KV_WORKSPACE_TOKENS}); "
                 "raise TPU_PCP_KV_WORKSPACE_TOKENS or lower --max-model-len."
             )
-        interleave_size = int(parallel_config.cp_kv_cache_interleave_size)
-        if interleave_size % WORD_BYTES:
+        if interleave_size <= 0 or interleave_size % WORD_BYTES:
             raise ValueError(
-                "PCP x DCP needs --cp-kv-cache-interleave-size to be a multiple of "
-                f"{WORD_BYTES}, got {interleave_size}."
+                "PCP x DCP needs --cp-kv-cache-interleave-size to be a positive "
+                f"multiple of {WORD_BYTES}, got {interleave_size}."
+            )
+        if vllm_config.kv_transfer_config is not None:
+            raise NotImplementedError("Sparse MLA PCP does not support KV connectors.")
+        if parallel_config.pipeline_parallel_size != 1:
+            raise NotImplementedError(
+                "Sparse MLA PCP does not support pipeline parallelism."
+            )
+        if parallel_config.data_parallel_size != 1:
+            raise NotImplementedError(
+                "Sparse MLA PCP does not support data parallelism."
+            )
+        if vllm_config.speculative_config is not None:
+            raise NotImplementedError(
+                "Sparse MLA PCP does not support speculative decoding yet."
             )
     else:
-        interleave_size = int(parallel_config.cp_kv_cache_interleave_size)
+        if kv_cache_layout == "HND" and (
+            interleave_size <= 0 or interleave_size % 128 != 0
+        ):
+            raise ValueError(
+                "PCP with HND KV cache layout requires "
+                "cp_kv_cache_interleave_size to be a positive multiple of 128, "
+                f"got {interleave_size}."
+            )
         if pcp_size > 1:
             validate_pooled_qwen_gdn_pcp_interleave(
                 model_config.architecture, interleave_size
             )
         validate_interleaved_pcp_params(pcp_size, dcp_size, interleave_size)
+        spec_cfg = vllm_config.speculative_config
+        if spec_cfg is not None:
+            _validate_pcp_speculative_decoding(
+                spec_cfg.method, spec_cfg.num_speculative_tokens
+            )
 
     if model_config.is_multimodal_model and not (
         plan is PcpShardingPlanName.INTERLEAVED
@@ -209,7 +261,7 @@ def validate_pcp_manager_config(vllm_config: Any) -> PcpShardingPlanName:
         and model_config.multimodal_config.language_model_only
     ):
         raise NotImplementedError(
-            "PCP manager does not support multimodal inputs"
+            "PCP does not support multimodal inputs"
             + (
                 "; pass --language-model-only for text-only execution."
                 if plan is PcpShardingPlanName.INTERLEAVED
@@ -218,39 +270,17 @@ def validate_pcp_manager_config(vllm_config: Any) -> PcpShardingPlanName:
         )
 
     if model_config.runner_type == "pooling":
-        raise NotImplementedError("PCP manager does not support pooling models.")
-    if vllm_config.kv_transfer_config is not None:
-        raise NotImplementedError("PCP manager does not support KV connectors.")
-    _validate_moe_expert_parallel(
-        parallel_config.is_moe_model is True,
-        bool(parallel_config.enable_expert_parallel),
-        pcp_size,
-    )
-    if parallel_config.pipeline_parallel_size != 1:
-        raise NotImplementedError("PCP manager does not support pipeline parallelism.")
-    if parallel_config.data_parallel_size != 1:
-        raise NotImplementedError("PCP manager does not support data parallelism.")
-    if vllm_config.speculative_config is not None:
-        raise NotImplementedError(
-            "PCP manager does not support speculative decoding yet."
-        )
-    if vllm_config.lora_config is not None:
-        raise NotImplementedError("PCP manager does not support LoRA.")
+        raise NotImplementedError("PCP does not support pooling models.")
+    _validate_common_pcp_config(vllm_config)
     return plan
 
 
 @dataclass(frozen=True)
 class PcpStaticConfig:
     pcp_size: int
-    interleave_size: int
-    dcp_size: int
     pipeline_parallel_size: int
     async_scheduling: bool
-    speculative_enabled: bool
     speculative_method: str | None
-    num_speculative_tokens: int
-    is_moe: bool
-    expert_parallel: bool
 
     @property
     def enabled(self) -> bool:
@@ -263,38 +293,23 @@ class PcpStaticSupportValidator:
         if vllm_config is None:
             return PcpStaticConfig(
                 pcp_size=1,
-                interleave_size=1,
-                dcp_size=1,
                 pipeline_parallel_size=1,
                 async_scheduling=False,
-                speculative_enabled=False,
                 speculative_method=None,
-                num_speculative_tokens=0,
-                is_moe=False,
-                expert_parallel=False,
             )
 
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
         speculative_config = vllm_config.speculative_config
-
-        speculative_method = None
-        num_speculative_tokens = 0
-        if speculative_config is not None:
-            speculative_method = speculative_config.method
-            num_speculative_tokens = speculative_config.num_speculative_tokens
+        speculative_method = (
+            speculative_config.method if speculative_config is not None else None
+        )
 
         return PcpStaticConfig(
             pcp_size=parallel_config.prefill_context_parallel_size,
-            interleave_size=parallel_config.cp_kv_cache_interleave_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
             pipeline_parallel_size=parallel_config.pipeline_parallel_size,
             async_scheduling=bool(scheduler_config.async_scheduling),
-            speculative_enabled=speculative_config is not None,
             speculative_method=speculative_method,
-            num_speculative_tokens=num_speculative_tokens,
-            is_moe=parallel_config.is_moe_model is True,
-            expert_parallel=bool(parallel_config.enable_expert_parallel),
         )
 
     @staticmethod
@@ -304,35 +319,12 @@ class PcpStaticSupportValidator:
         kv_cache_layout: str,
     ) -> PcpStaticConfig:
         config = PcpStaticSupportValidator.from_vllm_config(vllm_config)
-        if envs.USE_TPU_PCP_MANAGER:
-            if vllm_config is None or vllm_config.model_config is None:
-                return config
-            plan = validate_pcp_manager_config(vllm_config)
-            if plan is PcpShardingPlanName.INTERLEAVED:
-                _validate_hnd_interleave(kv_cache_layout, config.interleave_size)
-            return config
         if not config.enabled:
             return config
-        _validate_hnd_interleave(kv_cache_layout, config.interleave_size)
-        if vllm_config.model_config is not None:
-            validate_pooled_qwen_gdn_pcp_interleave(
-                vllm_config.model_config.architecture,
-                config.interleave_size,
-            )
 
-        validate_interleaved_pcp_params(
-            config.pcp_size, config.dcp_size, config.interleave_size
-        )
-        _validate_moe_expert_parallel(
-            config.is_moe, config.expert_parallel, config.pcp_size
-        )
-        if config.speculative_enabled:
-            if config.speculative_method != "mtp":
-                raise NotImplementedError(
-                    "PCP speculative decoding currently requires method=mtp."
-                )
-            if config.num_speculative_tokens != 1:
-                raise NotImplementedError(
-                    "PCP MTP currently requires num_speculative_tokens=1."
-                )
+        if vllm_config.model_config is None:
+            _validate_common_pcp_config(vllm_config)
+            return config
+
+        validate_pcp_manager_config(vllm_config, kv_cache_layout=kv_cache_layout)
         return config

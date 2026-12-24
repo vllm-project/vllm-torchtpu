@@ -24,6 +24,7 @@ from jax._src.state import indexing
 from jax._src.state import types as state_types
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+from kernels.gdn.v3.kernel_package import V3
 from kernels.gdn.v3.vmem_test_utils import (
     get_vmem_declared_bytes,
     weight_refs_vmem_bytes,
@@ -36,13 +37,7 @@ from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
     config as pcp_config,
 )
-from vllm_torchtpu.kernels.gdn.v3 import (
-    compute_gdn,
-    config,
-    memory_ref,
-    tiling,
-    wrapper,
-)
+from vllm_torchtpu.kernels.gdn.v3 import config as v3_config
 
 
 def _l2_normalize(x: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:
@@ -298,6 +293,9 @@ def gdn_attention_spec_ref(
 class GDNAttentionTileSelectionTest(parameterized.TestCase):
     """Selects optimal (decode_tile, mixed_tile) across Qwen3.5-397B parallelisms."""
 
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
+
     def test_qwen3_5_397b_parallelism_tile_selection(self):
         d_k, d_v, kernel_size = 128, 128, 4
         f32 = jnp.dtype(jnp.float32)
@@ -307,9 +305,9 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
             (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
         with use_abstract_mesh(mesh):
-            limit_w1 = config.GDNConfig.get_vmem_limit_bytes(1)
-            limit_w4 = config.GDNConfig.get_vmem_limit_bytes(4)
-            mixed_limit = config.GDNConfig.get_vmem_limit_bytes()
+            limit_w1 = self.kernel.config.GDNConfig.get_vmem_limit_bytes(1)
+            limit_w4 = self.kernel.config.GDNConfig.get_vmem_limit_bytes(4)
+            mixed_limit = self.kernel.config.GDNConfig.get_vmem_limit_bytes()
 
             # (label, n_kq, n_v, b, n, w, state_dtype, expected)
             cases = [
@@ -350,7 +348,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
             for label, n_kq, n_v, b, n, w, state_dtype, expected in cases:
                 with self.subTest(label=label):
                     dim = 2 * n_kq * d_k + n_v * d_v
-                    got = tiling.get_tile_sizes(
+                    got = self.kernel.tiling.get_tile_sizes(
                         batch_size=b,
                         num_seqs=n,
                         padded_batch_size=b,
@@ -373,7 +371,9 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                     tri_b = min(cfg.triangular_block_size, mixed_tile)
                     self.assertEqual(mixed_tile % tri_b, 0, msg=label)
 
-    def _gdn_config(self, n_v, chunk_size, attention_mode=None, cfg_mod=config):
+    def _gdn_config(self, n_v, chunk_size, attention_mode=None, cfg_mod=None):
+        if cfg_mod is None:
+            cfg_mod = self.kernel.config
         if attention_mode is None:
             attention_mode = cfg_mod.AttentionMode.GDN
         n_kq = max(1, n_v // 4)
@@ -412,10 +412,13 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
         )
 
         expected_gdn = {8: 16, 16: 8, 24: 4, 32: 4, 40: 2, 48: 2, 64: 2}
-        for fork_name, cfg_mod in (("v3", config), ("gdn_pcp_fused", pcp_config)):
+        for fork_name, cfg_mod in (
+            ("v3", self.kernel.config),
+            ("gdn_pcp_fused", pcp_config),
+        ):
             for n_v in (1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 96, 128):
                 for attention_mode in cfg_mod.AttentionMode:
-                    for chunk_size in tiling.MIXED_TILE_SIZES:
+                    for chunk_size in self.kernel.tiling.MIXED_TILE_SIZES:
                         with self.subTest(
                             fork=fork_name,
                             n_v=n_v,
@@ -447,11 +450,10 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
         from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
             compute_gdn as pcp_compute_gdn,
         )
-        from vllm_torchtpu.kernels.gdn.v3 import compute_gdn, compute_kda
 
         t = jnp.tril(jnp.ones((2, 128, 128), dtype=jnp.float32))
         for fork_name, mod in (
-            ("v3", compute_gdn),
+            ("v3", self.kernel.compute_gdn),
             ("gdn_pcp_fused", pcp_compute_gdn),
         ):
             with self.subTest(fork=fork_name):
@@ -462,13 +464,15 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                     inv = mod.invert_triangular_matrix(t, block_size=block_size)
                     self.assertEqual(inv.shape, t.shape)
 
+        if not self.kernel.has_kda:
+            return
         with self.subTest(fork="v3_kda"):
             kda_bad_cfg = self._gdn_config(
-                8, 24, attention_mode=config.AttentionMode.KDA
+                8, 24, attention_mode=self.kernel.config.AttentionMode.KDA
             )
             self.assertEqual(kda_bad_cfg.triangular_block_size, 16)
             with self.assertRaisesRegex(AssertionError, "divisible"):
-                compute_kda.chunked_kda_per_seq(
+                self.kernel.compute_kda.chunked_kda_per_seq(
                     q_large=jnp.zeros((2, 24, 128), dtype=jnp.float32),
                     k_large=jnp.zeros((2, 24, 128), dtype=jnp.float32),
                     v_large=jnp.zeros((8, 24, 128), dtype=jnp.float32),
@@ -478,9 +482,9 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                     cfg=kda_bad_cfg,
                 )
             kda_ok_cfg = self._gdn_config(
-                8, 32, attention_mode=config.AttentionMode.KDA
+                8, 32, attention_mode=self.kernel.config.AttentionMode.KDA
             )
-            out, state = compute_kda.chunked_kda_per_seq(
+            out, state = self.kernel.compute_kda.chunked_kda_per_seq(
                 q_large=jnp.zeros((2, 32, 128), dtype=jnp.float32),
                 k_large=jnp.zeros((2, 32, 128), dtype=jnp.float32),
                 v_large=jnp.zeros((8, 32, 128), dtype=jnp.float32),
@@ -504,8 +508,8 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
         dim = 2 * n_kq * d_k + n_v * d_v
 
         with use_abstract_mesh(mesh):
-            limit = config.GDNConfig.get_vmem_limit_bytes(1)
-            _, mixed_override = tiling.get_tile_sizes(
+            limit = self.kernel.config.GDNConfig.get_vmem_limit_bytes(1)
+            _, mixed_override = self.kernel.tiling.get_tile_sizes(
                 batch_size=24,
                 num_seqs=1,
                 padded_batch_size=24,
@@ -547,9 +551,11 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
 
                     with (
                         mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False),
-                        mock.patch.object(wrapper.pl, "pallas_call", _fake_pallas_call),
+                        mock.patch.object(
+                            self.kernel.wrapper.pl, "pallas_call", _fake_pallas_call
+                        ),
                     ):
-                        wrapper.fused_conv1d_gdn.__wrapped__(
+                        self.kernel.wrapper.fused_conv1d_gdn.__wrapped__(
                             qkv=jnp.zeros((batch_size, dim), dtype=jnp.bfloat16),
                             b=jnp.zeros((batch_size, n_v), dtype=jnp.bfloat16),
                             a=jnp.zeros((batch_size, n_v), dtype=jnp.bfloat16),
@@ -585,7 +591,6 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
     def test_invert_triangular_matrix_block_sizes_agree(self):
         """Every power-of-two block size inverts the same matrix identically,
         so moving 24 heads from B=5 to B=4 only changes the schedule."""
-        from vllm_torchtpu.kernels.gdn.v3 import compute_gdn
 
         rng = jax.random.key(7)
         # Unit lower-triangular, as the chunked solve produces.
@@ -597,7 +602,9 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
             reference = jnp.linalg.inv(t)
             for block_size in (16, 8, 4, 2):
                 with self.subTest(block_size=block_size):
-                    inv = compute_gdn.invert_triangular_matrix(t, block_size=block_size)
+                    inv = self.kernel.compute_gdn.invert_triangular_matrix(
+                        t, block_size=block_size
+                    )
                     np.testing.assert_allclose(inv, reference, rtol=1e-4, atol=1e-4)
                     np.testing.assert_allclose(
                         jnp.einsum("bij,bjk->bik", t, inv),
@@ -615,7 +622,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
             (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
         with use_abstract_mesh(mesh):
-            limit_w1 = config.GDNConfig.get_vmem_limit_bytes(1)
+            limit_w1 = self.kernel.config.GDNConfig.get_vmem_limit_bytes(1)
             # One state slot per sequence would pick T=8 and T=4 here.
             cases = [
                 ("dp4tp2_c128_b128_f32", 8, 32, 128, 128, (4, 128)),
@@ -623,7 +630,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
             ]
             for label, n_kq, n_v, b, n, expected in cases:
                 with self.subTest(label=label):
-                    got = tiling.get_tile_sizes(
+                    got = self.kernel.tiling.get_tile_sizes(
                         batch_size=b,
                         num_seqs=n,
                         padded_batch_size=b,
@@ -655,7 +662,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
             num_sublanes = tpu_info.num_sublanes
             f32 = jnp.dtype(jnp.float32)
             bf16 = jnp.dtype(jnp.bfloat16)
-            dummy_meta = memory_ref.MetadataRef(
+            dummy_meta = self.kernel.memory_ref.MetadataRef(
                 num_tiles=None,
                 p_id_to_s_idx=None,
                 p_id_to_r_base=None,
@@ -669,20 +676,23 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
             )
             cases = [
                 (mode, n_kq, n_v, tile_size, window_size)
-                for mode in (config.GDNMode.BATCHED, config.GDNMode.PER_SEQ)
+                for mode in (
+                    self.kernel.config.GDNMode.BATCHED,
+                    self.kernel.config.GDNMode.PER_SEQ,
+                )
                 for n_kq, n_v, tile_size, window_size in (
                     (2, 8, 8, 1),
                     (2, 8, 8, 4),
                     (8, 32, 4, 1),
                     (16, 64, 32, 1),
                 )
-                if not (mode == config.GDNMode.PER_SEQ and window_size > 1)
+                if not (mode == self.kernel.config.GDNMode.PER_SEQ and window_size > 1)
             ]
             for mode, n_kq, n_v, tile_size, window_size in cases:
                 dim_size = 2 * n_kq * d_k + n_v * d_v
-                cfg = config.GDNConfig(
+                cfg = self.kernel.config.GDNConfig(
                     mode=mode,
-                    dtypes=config.Dtypes(
+                    dtypes=self.kernel.config.Dtypes(
                         act_in=f32,
                         act_out=bf16,
                         compute=f32,
@@ -697,10 +707,10 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                     num_v_heads=n_v,
                     kq_head_dim=d_k,
                     v_head_dim=d_v,
-                    attention_mode=config.AttentionMode.GDN,
+                    attention_mode=self.kernel.config.AttentionMode.GDN,
                     window_size=window_size,
                 )
-                allocs = memory_ref.create_allocs(
+                allocs = self.kernel.memory_ref.create_allocs(
                     metadata_ref=dummy_meta,
                     qkv_ref=f32,
                     b_ref=f32,
@@ -721,18 +731,24 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                     for s in cfg.get_scratch_shape_dict().values()
                     if s is not None
                 )
-                weights_bytes = weight_refs_vmem_bytes(cfg, num_lanes, num_sublanes)
+                weights_bytes = weight_refs_vmem_bytes(
+                    cfg, num_lanes, num_sublanes, kernel=self.kernel
+                )
                 declared = get_vmem_declared_bytes(
                     cfg,
                     conv_state_dim_size=dim_size,
                     num_lanes=num_lanes,
                     num_sublanes=num_sublanes,
+                    kernel=self.kernel,
                 )
                 self.assertEqual(declared, alloc_bytes + scratch_bytes + weights_bytes)
 
 
 class GDNStatePipelineRaceTest(parameterized.TestCase):
     """CPU interpret-mode checks of the state DMA pipeline."""
+
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
 
     def test_state_pipeline_has_no_dma_race(self):
         """Pallas interpret-mode vector-clock detector finds zero DMA races."""
@@ -841,7 +857,7 @@ class GDNStatePipelineRaceTest(parameterized.TestCase):
                     )
                 ),
             ):
-                (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+                (conv_out, rec_out), out = self.kernel.wrapper.fused_conv1d_gdn(
                     qkv=qkv,
                     b=b,
                     a=a,
@@ -876,10 +892,13 @@ class GDNStatePipelineRaceTest(parameterized.TestCase):
 
 
 class GDNL2NormTest(parameterized.TestCase):
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
+
     def test_l2_norm_bf16_accumulates_in_fp32(self):
         x = (jax.random.normal(jax.random.key(0), (32, 256)) * 5.0).astype(jnp.bfloat16)
-        out = compute_gdn.l2_norm(x)
-        ref = compute_gdn.l2_norm(x.astype(jnp.float32))
+        out = self.kernel.compute_gdn.l2_norm(x)
+        ref = self.kernel.compute_gdn.l2_norm(x.astype(jnp.float32))
         self.assertEqual(out.dtype, jnp.bfloat16)
         np.testing.assert_array_equal(out, ref.astype(jnp.bfloat16))
 
@@ -887,12 +906,16 @@ class GDNL2NormTest(parameterized.TestCase):
 class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
     """CPU checks for fused [k, q] recurrent GDN contractions."""
 
-    @staticmethod
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
+
+    @classmethod
     def _per_seq_token_loop_oracle(
+        cls,
         qkv: tuple[jax.Array, jax.Array, jax.Array],
         gates: tuple[jax.Array, jax.Array],
         state: jax.Array,
-        cfgs: config.GDNConfig,
+        cfgs: v3_config.GDNConfig,
     ) -> tuple[jax.Array, jax.Array]:
         """Run un-fused per-sequence 2-dot reference recurrence."""
         q_seq, k_seq, v_seq = qkv
@@ -903,7 +926,7 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
             q_curr = jnp.repeat(q_seq[:, c_idx], cfgs.v_per_kq_head, axis=0)
             k_curr = jnp.repeat(k_seq[:, c_idx], cfgs.v_per_kq_head, axis=0)
             v_curr = v_seq[:, c_idx]
-            k_curr_t = compute_gdn.fused_transpose_broadcast(
+            k_curr_t = cls.kernel.compute_gdn.fused_transpose_broadcast(
                 k_curr, src_dim=2, dst_dim=1
             )
             beta_curr = beta_seq[:, c_idx]
@@ -933,23 +956,23 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
     def _run_per_seq_reference(
         cls,
         inputs: dict[str, jax.Array],
-        cfg: config.GDNConfig,
+        cfg: v3_config.GDNConfig,
     ) -> tuple[jax.Array, jax.Array]:
         """Compute per-sequence 2-dot reference outputs and checkpoints."""
         compute_dtype = cfg.dtypes.compute
-        mask_dtype = compute_gdn.get_mask_dtype(compute_dtype)
+        mask_dtype = cls.kernel.compute_gdn.get_mask_dtype(compute_dtype)
         iota = jax.lax.broadcasted_iota(
             mask_dtype, (cfg.seq_tile_size, 1, cfg.chunk_size, 1, 1), 2
         )
         mask = iota < inputs["real_sizes"].reshape(-1, 1, 1, 1, 1).astype(mask_dtype)
-        q_masked = compute_gdn.l2_norm(
+        q_masked = cls.kernel.compute_gdn.l2_norm(
             jnp.where(mask, inputs["q_compact"].astype(compute_dtype), 0)
         ) * (cfg.kq_head_dim**-0.5)
-        k_masked = compute_gdn.l2_norm(
+        k_masked = cls.kernel.compute_gdn.l2_norm(
             jnp.where(mask, inputs["k_compact"].astype(compute_dtype), 0)
         )
         v_masked = jnp.where(mask, inputs["v_compact"].astype(compute_dtype), 0)
-        beta_ref = compute_gdn.fused_transpose_broadcast(
+        beta_ref = cls.kernel.compute_gdn.fused_transpose_broadcast(
             jnp.where(
                 mask, jax.nn.sigmoid(inputs["b_compact"].astype(compute_dtype)), 0
             ),
@@ -958,7 +981,7 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
         )[:, : cfg.num_v_heads]
         a_log_view = inputs["a_log"].reshape(1, 1, 1, 1, -1).astype(compute_dtype)
         dt_bias_view = inputs["dt_bias"].reshape(1, 1, 1, 1, -1).astype(compute_dtype)
-        gating_ref = compute_gdn.fused_transpose_broadcast(
+        gating_ref = cls.kernel.compute_gdn.fused_transpose_broadcast(
             jnp.exp(
                 jnp.where(
                     mask,
@@ -989,15 +1012,15 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
         seq_tile = 4
         n_kq, n_v, d_k, d_v = 2, 8, 128, 128
         dim = 2 * n_kq * d_k + n_v * d_v
-        dtypes = config.Dtypes(
+        dtypes = self.kernel.config.Dtypes(
             act_in=jnp.dtype(jnp.float32),
             act_out=jnp.dtype(jnp.bfloat16),
             compute=jnp.dtype(jnp.float32),
             recurrent_state=jnp.dtype(jnp.float32),
             conv_state=jnp.dtype(jnp.float32),
         )
-        cfg = config.GDNConfig(
-            mode=config.GDNMode.BATCHED,
+        cfg = self.kernel.config.GDNConfig(
+            mode=self.kernel.config.GDNMode.BATCHED,
             dtypes=dtypes,
             batch_size=seq_tile,
             dim_size=dim,
@@ -1049,9 +1072,9 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
                 cfg,
             )
 
-            jaxpr = jax.make_jaxpr(compute_gdn.recurrent_gdn, static_argnums=(9,))(
-                *args
-            )
+            jaxpr = jax.make_jaxpr(
+                self.kernel.compute_gdn.recurrent_gdn, static_argnums=(9,)
+            )(*args)
             dot_eqns = [
                 eqn for eqn in jaxpr.jaxpr.eqns if eqn.primitive.name == "dot_general"
             ]
@@ -1061,11 +1084,13 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
                 dot_eqns[0].invars[1].aval.shape, (seq_tile * n_v, d_k, d_v)
             )
 
-            out_fused, state_fused = compute_gdn.recurrent_gdn(*args)
+            out_fused, state_fused = self.kernel.compute_gdn.recurrent_gdn(*args)
 
             mask = (real_sizes > 0).reshape(seq_tile, 1, 1, 1, 1)
-            q_m = compute_gdn.l2_norm(jnp.where(mask, q_compact, 0.0)) * (d_k**-0.5)
-            k_m = compute_gdn.l2_norm(jnp.where(mask, k_compact, 0.0))
+            q_m = self.kernel.compute_gdn.l2_norm(jnp.where(mask, q_compact, 0.0)) * (
+                d_k**-0.5
+            )
+            k_m = self.kernel.compute_gdn.l2_norm(jnp.where(mask, k_compact, 0.0))
             v_m = jnp.where(mask, v_compact, 0.0)
             beta = jnp.where(mask, jax.nn.sigmoid(b_compact), 0.0)
             gating_log = jnp.exp(
@@ -1076,10 +1101,10 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
                     0.0,
                 )
             )
-            beta = compute_gdn.fused_transpose_broadcast(beta, src_dim=4, dst_dim=1)[
-                :, :n_v
-            ]
-            gating_log = compute_gdn.fused_transpose_broadcast(
+            beta = self.kernel.compute_gdn.fused_transpose_broadcast(
+                beta, src_dim=4, dst_dim=1
+            )[:, :n_v]
+            gating_log = self.kernel.compute_gdn.fused_transpose_broadcast(
                 gating_log, src_dim=4, dst_dim=1
             )[:, :n_v]
 
@@ -1124,9 +1149,9 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
         with use_abstract_mesh(mesh), jax.default_matmul_precision("highest"):
             for window_size, num_kq_heads, num_v_heads, compute_dtype, tol in cases:
                 dim_size = 2 * num_kq_heads * kq_head_dim + num_v_heads * v_head_dim
-                cfg = config.GDNConfig(
-                    mode=config.GDNMode.BATCHED,
-                    dtypes=config.Dtypes(
+                cfg = self.kernel.config.GDNConfig(
+                    mode=self.kernel.config.GDNMode.BATCHED,
+                    dtypes=self.kernel.config.Dtypes(
                         act_in=jnp.dtype(compute_dtype),
                         act_out=jnp.dtype(compute_dtype),
                         compute=jnp.dtype(compute_dtype),
@@ -1143,7 +1168,7 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
                     v_head_dim=v_head_dim,
                     num_buffers=2,
                     window_size=window_size,
-                    attention_mode=config.AttentionMode.GDN,
+                    attention_mode=self.kernel.config.AttentionMode.GDN,
                 )
                 aligned_v_heads = cfg.aligned_num_v_heads
                 real_sizes = jnp.array(
@@ -1210,9 +1235,9 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
                     inputs["dt_bias"],
                     cfg,
                 )
-                jaxpr = jax.make_jaxpr(compute_gdn.recurrent_gdn, static_argnums=(9,))(
-                    *call_args
-                )
+                jaxpr = jax.make_jaxpr(
+                    self.kernel.compute_gdn.recurrent_gdn, static_argnums=(9,)
+                )(*call_args)
                 dot_eqns = [
                     eqn
                     for eqn in jaxpr.jaxpr.eqns
@@ -1229,7 +1254,7 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
                         (seq_tile_size * num_v_heads, kq_head_dim, v_head_dim),
                     )
 
-                out, state = compute_gdn.recurrent_gdn(*call_args)
+                out, state = self.kernel.compute_gdn.recurrent_gdn(*call_args)
                 ref_out, ref_state = self._run_per_seq_reference(inputs, cfg)
 
                 np.testing.assert_allclose(
@@ -1269,10 +1294,8 @@ class GDNRecurrentDecodeFusionTest(parameterized.TestCase):
                     )
 
 
-_CHUNKED_IMPLS = (
-    ("v3", compute_gdn, config),
-    ("pcp_fused", pcp_compute_gdn, pcp_config),
-)
+# "v3" is the test class's kernel package (`kernel`); "pcp_fused" its PCP fork.
+_CHUNKED_IMPLS = ("v3", "pcp_fused")
 
 
 def _recurrent_gdn_per_seq_ref(
@@ -1301,16 +1324,24 @@ def _recurrent_gdn_per_seq_ref(
 
 
 class GDNChunkedComputeTest(parameterized.TestCase):
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
+
+    def _impl(self, impl: str):
+        """The (compute_gdn, config) modules of `impl` in `_CHUNKED_IMPLS`."""
+        if impl == "v3":
+            return self.kernel.compute_gdn, self.kernel.config
+        return pcp_compute_gdn, pcp_config
+
     @parameterized.named_parameters(
         dict(
             testcase_name=f"{impl_name}_{case_name}",
-            compute_mod=compute_mod,
-            config_mod=config_mod,
+            impl=impl_name,
             n_kq=n_kq,
             n_v=n_v,
             valid_len=valid_len,
         )
-        for impl_name, compute_mod, config_mod in _CHUNKED_IMPLS
+        for impl_name in _CHUNKED_IMPLS
         for case_name, n_kq, n_v, valid_len in (
             ("ratio_1", 2, 2, 16),
             ("ratio_2", 2, 4, 16),
@@ -1321,8 +1352,9 @@ class GDNChunkedComputeTest(parameterized.TestCase):
         )
     )
     def test_chunked_gdn_per_seq_shared_kq_heads_matches_recurrent_ref(
-        self, compute_mod, config_mod, n_kq: int, n_v: int, valid_len: int
+        self, impl: str, n_kq: int, n_v: int, valid_len: int
     ):
+        compute_mod, config_mod = self._impl(impl)
         chunk, d = 16, 128
         k0, k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(41), 6)
         q = compute_mod.l2_norm(jax.random.normal(k0, (n_kq, chunk, d))) * (d**-0.5)
@@ -1363,15 +1395,16 @@ class GDNChunkedComputeTest(parameterized.TestCase):
     @parameterized.named_parameters(
         dict(
             testcase_name=f"{impl_name}_kq{n_kq}_v{n_v}",
-            compute_mod=compute_mod,
+            impl=impl_name,
             n_kq=n_kq,
             n_v=n_v,
         )
-        for impl_name, compute_mod, _ in _CHUNKED_IMPLS
+        for impl_name in _CHUNKED_IMPLS
         for n_kq, n_v in ((8, 64), (1, 2))
     )
-    def test_pack_unpack_v_head_pairs_roundtrip(self, compute_mod, n_kq: int, n_v: int):
+    def test_pack_unpack_v_head_pairs_roundtrip(self, impl: str, n_kq: int, n_v: int):
         """Packing pairs sibling V heads per KQ group and unpacks bit-exactly."""
+        compute_mod, _ = self._impl(impl)
         d_k, d_v = 128, 128
         v_per_kq = n_v // n_kq
         half_v = v_per_kq // 2
@@ -1395,15 +1428,14 @@ class GDNChunkedComputeTest(parameterized.TestCase):
     @parameterized.named_parameters(
         dict(
             testcase_name=f"{impl_name}_{case_name}",
-            compute_mod=compute_mod,
-            config_mod=config_mod,
+            impl=impl_name,
             n_kq=n_kq,
             n_v=n_v,
             d_v=d_v,
             mxu_cols=mxu_cols,
             expect_paired=expect_paired,
         )
-        for impl_name, compute_mod, config_mod in _CHUNKED_IMPLS
+        for impl_name in _CHUNKED_IMPLS
         for case_name, n_kq, n_v, d_v, mxu_cols, expect_paired in (
             ("even_d128_mxu256_paired", 2, 16, 128, 256, True),
             ("odd_v_per_kq_unpaired", 2, 6, 128, 256, False),
@@ -1414,8 +1446,7 @@ class GDNChunkedComputeTest(parameterized.TestCase):
     )
     def test_dot_kq_with_v_heads_pairing_gate_and_jaxpr_shape(
         self,
-        compute_mod,
-        config_mod,
+        impl: str,
         n_kq: int,
         n_v: int,
         d_v: int,
@@ -1423,6 +1454,7 @@ class GDNChunkedComputeTest(parameterized.TestCase):
         expect_paired: bool,
     ):
         """`pair_v_heads` controls traced dot RHS width and preserves exact math."""
+        compute_mod, config_mod = self._impl(impl)
         chunk, d_k = 16, 128
         f32 = jnp.dtype(jnp.float32)
         cfg = config_mod.GDNConfig(
@@ -1474,6 +1506,9 @@ class GDNChunkedComputeTest(parameterized.TestCase):
 
 @pytest.mark.tpu_test
 class GDNAttentionTest(parameterized.TestCase):
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
+
     @parameterized.named_parameters(
         dict(
             testcase_name="prefill",
@@ -1589,7 +1624,7 @@ class GDNAttentionTest(parameterized.TestCase):
         conv_bias = jnp.concatenate([conv_bias_q, conv_bias_k, conv_bias_v], axis=-1)
 
         gdn_attention_jitted = jax.jit(
-            wrapper.fused_conv1d_gdn,
+            self.kernel.wrapper.fused_conv1d_gdn,
             static_argnames=["n_kq", "n_v", "d_k", "d_v", "kernel_size"],
         )
 
@@ -1719,7 +1754,7 @@ class GDNAttentionTest(parameterized.TestCase):
         )
 
         run_jitted = jax.jit(
-            wrapper.fused_conv1d_gdn,
+            self.kernel.wrapper.fused_conv1d_gdn,
             static_argnames=[
                 "n_kq",
                 "n_v",
@@ -1887,7 +1922,7 @@ class GDNAttentionTest(parameterized.TestCase):
         mixed_qkv = jnp.concatenate([query, key, value], axis=-1)
 
         run_jitted = jax.jit(
-            wrapper.fused_conv1d_gdn,
+            self.kernel.wrapper.fused_conv1d_gdn,
             static_argnames=["n_kq", "n_v", "d_k", "d_v", "kernel_size"],
         )
 
@@ -1992,7 +2027,7 @@ class GDNAttentionTest(parameterized.TestCase):
         recurrent_state_zero = jnp.zeros((num_blocks, n_v, kq_head_dim, v_head_dim))
 
         run_jitted = jax.jit(
-            wrapper.fused_conv1d_gdn,
+            self.kernel.wrapper.fused_conv1d_gdn,
             static_argnames=["n_kq", "n_v", "d_k", "d_v", "kernel_size"],
         )
         common_static = dict(
@@ -2087,13 +2122,13 @@ class GDNAttentionTest(parameterized.TestCase):
         )
 
         with self.assertRaisesRegex(ValueError, "kernel_act_dtype"):
-            wrapper.fused_conv1d_gdn(
+            self.kernel.wrapper.fused_conv1d_gdn(
                 **kwargs,
                 kernel_act_dtype=jnp.dtype(jnp.bfloat16),
             )
 
         states_ref, output_ref = gdn_attention_ref(**kwargs)
-        states, output = wrapper.fused_conv1d_gdn(
+        states, output = self.kernel.wrapper.fused_conv1d_gdn(
             **kwargs,
             kernel_conv_weight_dtype=jnp.dtype(jnp.bfloat16),
         )
@@ -2158,14 +2193,14 @@ class GDNAttentionTest(parameterized.TestCase):
             )
             with mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False):
                 fn_static = jax.jit(
-                    wrapper.fused_conv1d_gdn.__wrapped__,
+                    self.kernel.wrapper.fused_conv1d_gdn.__wrapped__,
                     static_argnames=["n_kq", "n_v", "d_k", "d_v", "kernel_size"],
                 )
                 (conv_static, rec_static), out_static = fn_static(**kwargs)
 
             with mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", True):
                 fn_dyn = jax.jit(
-                    wrapper.fused_conv1d_gdn.__wrapped__,
+                    self.kernel.wrapper.fused_conv1d_gdn.__wrapped__,
                     static_argnames=["n_kq", "n_v", "d_k", "d_v", "kernel_size"],
                 )
                 (conv_dyn, rec_dyn), out_dyn = fn_dyn(**kwargs)
@@ -2232,7 +2267,7 @@ class GDNAttentionTest(parameterized.TestCase):
 
         with mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False):
             fn_static = jax.jit(
-                wrapper.fused_conv1d_gdn.__wrapped__,
+                self.kernel.wrapper.fused_conv1d_gdn.__wrapped__,
                 static_argnames=[
                     "n_kq",
                     "n_v",
@@ -2246,7 +2281,7 @@ class GDNAttentionTest(parameterized.TestCase):
 
         with mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", True):
             fn_dyn = jax.jit(
-                wrapper.fused_conv1d_gdn.__wrapped__,
+                self.kernel.wrapper.fused_conv1d_gdn.__wrapped__,
                 static_argnames=[
                     "n_kq",
                     "n_v",
@@ -2267,7 +2302,7 @@ class GDNAttentionTest(parameterized.TestCase):
         n_kq, n_v, d_k, d_v, kernel_size = 16, 64, 128, 128, 4
         dim = 2 * n_kq * d_k + n_v * d_v
         num_seqs = 256
-        decode_tile, _ = tiling.get_tile_sizes(
+        decode_tile, _ = self.kernel.tiling.get_tile_sizes(
             batch_size=num_seqs,
             num_seqs=num_seqs,
             padded_batch_size=num_seqs,
@@ -2280,8 +2315,10 @@ class GDNAttentionTest(parameterized.TestCase):
             act_out_dtype=jnp.dtype(jnp.bfloat16),
             recurrent_state_dtype=state_dtype,
             num_lanes=pltpu.get_tpu_info().num_lanes,
-            decode_vmem_limit_bytes=config.GDNConfig.get_vmem_limit_bytes(1),
-            mixed_vmem_limit_bytes=config.GDNConfig.get_vmem_limit_bytes(),
+            decode_vmem_limit_bytes=self.kernel.config.GDNConfig.get_vmem_limit_bytes(
+                1
+            ),
+            mixed_vmem_limit_bytes=self.kernel.config.GDNConfig.get_vmem_limit_bytes(),
         )
         steps = num_seqs // decode_tile
         self.assertGreaterEqual(steps, 4)
@@ -2330,7 +2367,7 @@ class GDNAttentionTest(parameterized.TestCase):
         )
 
         for rep in range(3):
-            (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+            (conv_out, rec_out), out = self.kernel.wrapper.fused_conv1d_gdn(
                 qkv=qkv,
                 b=b,
                 a=a,
@@ -2398,7 +2435,7 @@ class GDNAttentionTest(parameterized.TestCase):
         batch_size = num_seqs * window
         num_blocks = num_seqs * window + 8
 
-        decode_tile, _ = tiling.get_tile_sizes(
+        decode_tile, _ = self.kernel.tiling.get_tile_sizes(
             batch_size=batch_size,
             num_seqs=num_seqs,
             padded_batch_size=batch_size,
@@ -2411,8 +2448,10 @@ class GDNAttentionTest(parameterized.TestCase):
             act_out_dtype=jnp.dtype(jnp.bfloat16),
             recurrent_state_dtype=jnp.dtype(jnp.float32),
             num_lanes=pltpu.get_tpu_info().num_lanes,
-            decode_vmem_limit_bytes=config.GDNConfig.get_vmem_limit_bytes(window),
-            mixed_vmem_limit_bytes=config.GDNConfig.get_vmem_limit_bytes(),
+            decode_vmem_limit_bytes=self.kernel.config.GDNConfig.get_vmem_limit_bytes(
+                window
+            ),
+            mixed_vmem_limit_bytes=self.kernel.config.GDNConfig.get_vmem_limit_bytes(),
             window_size=window,
         )
         self.assertGreaterEqual(decode_tile, 2)
@@ -2463,7 +2502,7 @@ class GDNAttentionTest(parameterized.TestCase):
         )
 
         for _ in range(3):
-            (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+            (conv_out, rec_out), out = self.kernel.wrapper.fused_conv1d_gdn(
                 qkv=qkv,
                 b=b,
                 a=a,
@@ -2553,7 +2592,7 @@ class GDNAttentionTest(parameterized.TestCase):
         )
 
         for _ in range(3):
-            (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+            (conv_out, rec_out), out = self.kernel.wrapper.fused_conv1d_gdn(
                 qkv=qkv,
                 b=b,
                 a=a,
@@ -2642,7 +2681,7 @@ class GDNAttentionTest(parameterized.TestCase):
                     # Fresh jit: the shared jitted wrapper caches by static
                     # args and shapes, not by the flag it reads at trace time.
                     fn_dyn = jax.jit(
-                        wrapper.fused_conv1d_gdn.__wrapped__,
+                        self.kernel.wrapper.fused_conv1d_gdn.__wrapped__,
                         static_argnames=[
                             "n_kq",
                             "n_v",

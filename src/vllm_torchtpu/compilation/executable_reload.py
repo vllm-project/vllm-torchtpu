@@ -13,24 +13,11 @@
 # limitations under the License.
 """torch_tpu private-structure helpers for VLLM_TPU_RELOAD_COMPILED_EXECUTABLE.
 
-Everything here encodes `torch_tpu==0.2.0` internals (`_SplitCompiledExecutable`,
-`TorchTpuCompiledExecutable._fast_runner` / `_executable`,
-`torch.tpu._clear_cache()`), so the reload workaround is removed by deleting
-this file, `tests/compilation/test_executable_reload.py`, and its callers in
-`TpuCompilerAdaptor` and `TpuPlatform`.
-
 TODO:
-1. On the next `torch_tpu` bump (`> 0.2.0`): `CompiledArtifact` exposes
-   `compiled_executables` on the base class and `TorchTpuCompiledExecutable`
-   provides `release()`, which clears `_executable` and `_fast_runner`. Update
-   `release_entry_executables` to iterate `artifact.compiled_executables` and
-   call `leaf.release()` on each `TorchTpuCompiledExecutable` leaf (still
-   skipping `NoOpCompiledArtifact`, which has no `release()`), and drop the
-   `_SplitCompiledExecutable` import.
-2. Once `torch_tpu` exposes single-entry eviction on its Tier-1
+1. Once `torch_tpu` exposes single-entry eviction on its Tier-1
    `CompilationCache`, replace the process-wide `torch.tpu._clear_cache()`
    call in `clear_tpu_tier1_cache`.
-3. Remove this module altogether once upstream `torch_tpu` / `libtpu` drops
+2. Remove this module altogether once upstream `torch_tpu` / `libtpu` drops
    compile-only host metadata natively after `CompileAndLoad` for every
    `backend="tpu"` graph.
 """
@@ -41,8 +28,8 @@ from collections.abc import Iterator
 from typing import Any
 
 import torch
-from torch_tpu._internal.compile.split_compiler import _SplitCompiledExecutable
 from torch_tpu._internal.compile.torch_tpu_compiled_executable import (
+    CompiledArtifact,
     NoOpCompiledArtifact,
     TorchTpuCompiledExecutable,
 )
@@ -110,20 +97,29 @@ def release_entry_executables(entry: Any) -> None:
         if artifact is None or id(artifact) in seen:
             return
         seen.add(id(artifact))
-        if isinstance(artifact, _SplitCompiledExecutable):
+        if isinstance(artifact, TorchTpuCompiledExecutable):
+            leaves.append(artifact)
+            return
+        if isinstance(artifact, NoOpCompiledArtifact):
+            return
+        # CompiledArtifact.compiled_executables defaults to [self], so reject
+        # subclasses that inherit it (for example dynamic or async artifacts)
+        # instead of silently skipping them via `seen`.
+        if (
+            isinstance(artifact, CompiledArtifact)
+            and type(artifact).compiled_executables
+            is not CompiledArtifact.compiled_executables
+        ):
             for sub in artifact.compiled_executables:
                 collect(sub)
-        elif isinstance(artifact, TorchTpuCompiledExecutable):
-            leaves.append(artifact)
-        elif not isinstance(artifact, NoOpCompiledArtifact):
-            raise TypeError(
-                f"Unsupported CompiledArtifact type {type(artifact).__qualname__!r} "
-                "for VLLM_TPU_RELOAD_COMPILED_EXECUTABLE."
-            )
+            return
+        raise TypeError(
+            f"Unsupported CompiledArtifact type {type(artifact).__qualname__!r} "
+            "for VLLM_TPU_RELOAD_COMPILED_EXECUTABLE."
+        )
 
     for loadable in (entry.compiled_fw, entry.compiled_bw):
         if loadable is not None:
             collect(loadable.result)
     for leaf in leaves:
-        leaf._fast_runner = None
-        leaf._executable = None
+        leaf.release()

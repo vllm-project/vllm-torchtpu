@@ -78,7 +78,7 @@ def build_host_schedule_snapshot(
     target_num_reqs: int,
     replay_tracker: BoundedReplayTracker | None,
 ) -> HostScheduleSnapshot:
-    """Build a host schedule snapshot for a ``SequenceLayoutKind.ALL`` chunk."""
+    """Build a host schedule snapshot for a non-PCP chunk."""
     pad_zeros = (0,) * (target_num_reqs - num_reqs)
     replay_starts = (
         replay_tracker.build_replay_starts(

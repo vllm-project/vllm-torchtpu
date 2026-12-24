@@ -33,6 +33,7 @@ from vllm.config import (
 from vllm.distributed import parallel_state
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.models.qwen4_exp import config as qwen4_config_mod
 from vllm_torchtpu.models.qwen4_exp.adapter import dense_attn as dense_attn_mod
 from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
@@ -175,19 +176,31 @@ def test_plan_batched_rpa_opt_in_and_admission() -> None:
     )
 
     # head_dim not a multiple of 128 falls back to RPA_V3 (bf16 so 192 hits the
-    # multiple-of-128 guard rather than the folded-fp8 guard).
+    # multiple-of-128 guard, not the fp8 dtype checks).
     for bad_head_dim in (64, 192):
         desc_bad_hd = _dense_desc(head_dim=bad_head_dim, kv_cache_dtype=torch.bfloat16)
         assert AttentionPlan.resolve(desc_bad_hd).core_attn is CoreAttn.RPA_V3
 
-    # Folded FP8 KV (head_dim > 128) falls back; bf16 head_dim=256 uses BATCHED_RPA.
-    desc_256_fp8 = _dense_desc(head_dim=256, kv_cache_dtype=torch.float8_e4m3fn)
-    assert AttentionPlan.resolve(desc_256_fp8).core_attn is CoreAttn.RPA_V3
-    with pytest.raises(ValueError, match="No compatible"):
-        AttentionPlan.resolve(desc_256_fp8, core_attn=CoreAttn.BATCHED_RPA)
+    # float8_e4m3fn with head_dim > 128 runs on the lane-folded page tokamax
+    # reads (the plan's kv_cache_geometry); bf16 stays unfolded.
+    for dtype, geometry in ((torch.float8_e4m3fn, (4, 128)), (torch.bfloat16, None)):
+        desc_256 = _dense_desc(head_dim=256, kv_cache_dtype=dtype)
+        plan_256 = AttentionPlan.resolve(desc_256)
+        assert plan_256.core_attn is CoreAttn.BATCHED_RPA
+        assert plan_256.kv_cache_geometry == geometry
 
-    desc_256_bf16 = _dense_desc(head_dim=256, kv_cache_dtype=torch.bfloat16)
-    assert AttentionPlan.resolve(desc_256_bf16).core_attn is CoreAttn.BATCHED_RPA
+    # float8_e5m2 never folds and stays on RPA_V3 at head_dim=256 too.
+    desc_256_e5m2 = _dense_desc(head_dim=256, kv_cache_dtype=torch.float8_e5m2)
+    plan_256_e5m2 = AttentionPlan.resolve(desc_256_e5m2)
+    assert plan_256_e5m2.core_attn is CoreAttn.RPA_V3
+    assert plan_256_e5m2.kv_cache_geometry is None
+    with pytest.raises(ValueError, match="No compatible"):
+        AttentionPlan.resolve(desc_256_e5m2, core_attn=CoreAttn.BATCHED_RPA)
+
+    # A forced RPA_V3 plan keeps the unfolded page even for foldable e4m3.
+    desc_256_fp8 = _dense_desc(head_dim=256)
+    plan_256_v3 = AttentionPlan.resolve(desc_256_fp8, core_attn=CoreAttn.RPA_V3)
+    assert plan_256_v3.kv_cache_geometry is None
 
 
 def test_quantize_kv_tensor_guards_zero_scale_and_clamps_out_of_range() -> None:
@@ -275,6 +288,7 @@ def _build_qwen4_attn(
     block_size: int = 16,
     attn_batched_rpa: bool = True,
     core_attn: CoreAttn | None = None,
+    head_dim: int = 128,
 ) -> tuple[Qwen4ExpAttention, Qwen4ExpTextConfig]:
     preload_calls = 0
 
@@ -290,6 +304,7 @@ def _build_qwen4_attn(
         if hasattr(mod, "get_tensor_model_parallel_world_size"):
             monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
 
+    rotary_factor = min(1.0, 128 / head_dim)
     cfg = Qwen4ExpTextConfig(
         vocab_size=512,
         hidden_size=256,
@@ -297,13 +312,19 @@ def _build_qwen4_attn(
         layer_types=["indexed_attention"],
         num_attention_heads=4,
         num_key_value_heads=2,
-        head_dim=128,
+        head_dim=head_dim,
         indexer_n_heads=4,
         indexer_kv_heads=1,
         indexer_head_dim=128,
         indexer_budget=16,
         indexer_compress_ratio=4,
-        rope_parameters={"rope_type": "default", "rope_theta": 1e7},
+        # Wider heads rotate only the dims that fit the 128-wide index head.
+        partial_rotary_factor=rotary_factor,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 1e7,
+            "partial_rotary_factor": rotary_factor,
+        },
         max_position_embeddings=512,
     )
     cache_cfg = CacheConfig(cache_dtype=cache_dtype, block_size=block_size)
@@ -478,6 +499,101 @@ def test_qwen4_attention_batched_rpa_forward_plumbs_metadata_and_scales(
     assert captured[0]["v_scale"] == expect_v_scale
 
 
+def _registered_pool(layer: Qwen4ExpAttention) -> torch.Tensor:
+    """A 4-page, 16-token pool of the geometry ``layer.attn`` registers."""
+    shape = PallasAttentionBackend.get_kv_cache_shape(
+        4, 16, layer.attn.num_kv_heads, layer.attn.head_size, torch.float8_e4m3fn
+    )
+    return torch.zeros(shape, dtype=torch.float8_e4m3fn)
+
+
+def test_qwen4_attention_batched_rpa_reads_folded_fp8_pool_with_logical_qkv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layer, _ = _build_qwen4_attn(
+        monkeypatch, cache_dtype="fp8", attn_batched_rpa=True, head_dim=256
+    )
+    assert layer.plan.core_attn is CoreAttn.BATCHED_RPA
+    assert layer.plan.kv_cache_geometry == (4, 128)
+    assert layer.kv_fold_active
+    # The cache registers 2 KV heads x 256 folded into 4 x 128 lane rows;
+    # query heads scale by the same fold.
+    assert (layer.attn.num_heads, layer.attn.num_kv_heads, layer.attn.head_size) == (
+        8,
+        4,
+        128,
+    )
+
+    captured: list[dict[str, object]] = []
+
+    def fake_batched_rpa(**kwargs: object) -> torch.Tensor:
+        captured.append(kwargs)
+        q = kwargs["q"]
+        assert isinstance(q, torch.Tensor)
+        return torch.zeros_like(q)
+
+    monkeypatch.setattr(attn_mod, "batched_rpa_attention", fake_batched_rpa)
+    num_tokens = 4
+    # The pool the layer registers: 2 KV heads x 256 folded to 4 x 128, so
+    # 8 K/V rows in 2 groups of 4 fp8 sublanes per token.
+    kv_cache = _registered_pool(layer)
+    assert kv_cache.shape == (4, 16, 2, 4, 128)
+    _, rpa_v3_calls = _attach_fake_attn_and_metadata(
+        monkeypatch, layer, kv_cache=kv_cache, num_tokens=num_tokens
+    )
+    layer(
+        torch.arange(num_tokens, dtype=torch.int64),
+        torch.zeros((num_tokens, 256), dtype=torch.bfloat16),
+    )
+    assert rpa_v3_calls == []
+    assert len(captured) == 1
+    # Tokamax folds K/V itself: q/k/v keep the logical heads and head_dim.
+    shapes = {
+        name: tuple(cast("torch.Tensor", captured[0][name]).shape)
+        for name in ("q", "k", "v")
+    }
+    assert shapes == {
+        "q": (num_tokens, 4, 256),
+        "k": (num_tokens, 2, 256),
+        "v": (num_tokens, 2, 256),
+    }
+    assert captured[0]["kv_cache"] is kv_cache
+
+
+@pytest.mark.parametrize("core", [CoreAttn.RPA_V3, CoreAttn.QSA])
+def test_qwen4_attention_unfolded_cores_refuse_a_folded_pool(
+    monkeypatch: pytest.MonkeyPatch, core: CoreAttn
+) -> None:
+    # RPA v3 and QSA (which runs RPA v3 and kernels/qsa.py) read the unfolded
+    # page; each fails fast if a lane-folded pool ever reaches it.
+    layer, _ = _build_qwen4_attn(
+        monkeypatch,
+        sparse=core is CoreAttn.QSA,
+        cache_dtype="fp8",
+        attn_batched_rpa=True,
+        head_dim=256,
+    )
+    if core is CoreAttn.RPA_V3:
+        assert layer.kv_fold_active
+        monkeypatch.setattr(
+            layer, "plan", AttentionPlan.resolve(layer.desc, core_attn=core)
+        )
+    else:
+        # Sparse plans never fold; force the flag to reach the guard.
+        assert layer.plan.core_attn is core
+        assert not layer.kv_fold_active
+        monkeypatch.setattr(layer, "kv_fold_active", True)
+    _, rpa_v3_calls = _attach_fake_attn_and_metadata(
+        monkeypatch, layer, kv_cache=_registered_pool(layer)
+    )
+    with pytest.raises(AssertionError, match="lane-folded"):
+        layer(
+            torch.arange(4, dtype=torch.int64),
+            torch.zeros((4, 256), dtype=torch.bfloat16),
+        )
+    assert rpa_v3_calls == []
+
+
 @pytest.mark.parametrize(
     ("kv_shape", "expect_batched_rpa"),
     [
@@ -590,6 +706,7 @@ def _mock_config_verify_vllm_cfg(
                 hf_text_config=text_cfg,
                 max_model_len=16,
                 architecture="Qwen4ExpForCausalLM",
+                quantization=None,
             ),
             parallel_config=SimpleNamespace(
                 pipeline_parallel_size=1,
