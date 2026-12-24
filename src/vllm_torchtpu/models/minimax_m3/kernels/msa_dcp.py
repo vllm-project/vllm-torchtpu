@@ -41,6 +41,7 @@ and runs both steps per head; the caller all-gathers the new K/V and index
 queries of the group's heads along with the query heads.
 """
 
+import dataclasses
 import functools
 import typing
 
@@ -1836,7 +1837,8 @@ def _class_candidates(
     moved 32x the bytes, which the transposing pick kernel then turned back.
 
     ``index_q [T, G, D]``: ``G > 1`` heads are folded into each request's
-    query rows (`msa.fold_index_heads`), as `msa.partial_block_scores` does.
+    query rows (`msa.fold_index_heads`), as `msa.partial_block_scores` does;
+    `msa.HeadMajorQueries` are folded from their gather (`msa.fold_head_major`).
 
     `fused_picks` (TPU_MINIMAX_M3_INDEXER_FUSED_PICKS: `prefill_slot_candidates`'
     arguments, `msa_indexer.FusedPicks`): the large class picks in its
@@ -1844,7 +1846,10 @@ def _class_candidates(
     slot ran out for by `prefill_fused_fallback`; same candidates bit for bit.
     """
     num_tokens, num_heads, _ = index_q.shape
-    if num_heads == 1:
+    if isinstance(index_q, msa.HeadMajorQueries):
+        folded, rows = msa.fold_head_major(index_q, local_lens, cu_q_lens, interpret)
+        folded = folded[:, None]
+    elif num_heads == 1:
         folded = index_q
         rows = jnp.arange(num_tokens, dtype=jnp.int32)[None]
     else:
@@ -2193,7 +2198,8 @@ def candidates_dcp(
 ) -> jax.Array:
     """The scoring half of `msa_write_and_candidates_dcp` over caches that
     already hold the step's writes: this rank's packed candidates ``[T, G *
-    2 * topk]`` (unrotated ``index_q [T, G, D]``). `tokens`: the step's
+    2 * topk]`` (unrotated ``index_q [T, G, D]``, or `msa.HeadMajorQueries`).
+    `tokens`: the step's
     `msa.token_positions`, when the caller has them. `block_size`: tokens
     per page of the KV cache (`msa.page_size`). `decode_rows`: the most query
     rows of a decode request (1 + speculative tokens); a step with more tokens
@@ -2208,7 +2214,17 @@ def candidates_dcp(
     seq_id, pos, _ = tokens
     fp4 = scale_cache is not None
     scale_row = msa_fp4.index_scale_row(num_heads) if fp4 else None
-    if fp4:
+    prefill = msa_indexer.is_prefill_step(
+        num_heads * num_tokens,
+        max_num_seqs,
+        None if decode_rows is None else num_heads * decode_rows,
+    )
+    if isinstance(index_q, msa.HeadMajorQueries):
+        # Rotated where `_class_candidates` folds them, row by row.
+        index_q = dataclasses.replace(index_q, rotate=fp4)
+        if not prefill:
+            index_q = index_q.token_major()
+    elif fp4:
         index_q = msa_fp4.rotate_queries(index_q)
     local_lens = local_seq_lens(seq_lens, block_size=block_size, rank=rank, dcp=dcp)
     candidates = functools.partial(
@@ -2221,11 +2237,7 @@ def candidates_dcp(
         dcp=dcp,
         interpret=interpret,
     )
-    if msa_indexer.is_prefill_step(
-        num_heads * num_tokens,
-        max_num_seqs,
-        None if decode_rows is None else num_heads * decode_rows,
-    ):
+    if prefill:
         if return_scores:
             raise ValueError("return_scores: decode steps only")
         prefill_depth = envs.TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS

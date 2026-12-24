@@ -3035,7 +3035,26 @@ def _get_msa_dcp_heads_indexed_op(
     if head_major:
 
         def fn(rank, q, kv_cache, scale_cache, kvq, *args, **kwargs):
-            if msa_write.is_kv4_packed(kvq):  # TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS
+            # TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: the 4-bit gather.
+            packed = msa_write.is_kv4_packed(kvq)
+            head_dim = kvq.shape[2] if packed else kvq.shape[2] // 3
+            if envs.TPU_MINIMAX_M3_HP_FOLD_HEAD_MAJOR and head_dim == 128:
+                # The indexer folds the index queries straight from the
+                # gather's head-major rows (no token-major copy).
+                blocks, block_rows, width = kvq.shape
+                reps, num_tokens = 1, block_rows  # bf16 [G, T, 3D]
+                if packed:
+                    reps = kv_head_replicas
+                    num_tokens = msa_write.kv4_packed_part(block_rows) * reps
+                index_q = msa.HeadMajorQueries(
+                    kvq.reshape(blocks * block_rows, width),
+                    num_tokens=num_tokens,
+                    num_heads=blocks // reps,
+                    reps=reps,
+                    block_rows=block_rows,
+                    lane0=0 if packed else 2 * (width // 3),
+                )
+            elif packed:
                 num_tokens = msa_write.kv4_packed_part(kvq.shape[1]) * kv_head_replicas
                 index_q = msa_fp4.packed_head_major_queries(
                     kvq, kv_head_replicas, num_tokens

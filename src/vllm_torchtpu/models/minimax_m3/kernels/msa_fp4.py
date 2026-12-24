@@ -324,6 +324,20 @@ def rotate_queries(x: jax.Array) -> jax.Array:
     return (rotate_keys(x) * (1.0 / n)).astype(x.dtype)
 
 
+def rotate_query_rows(rows: jax.Array, token_major: tuple[int, ...]) -> jax.Array:
+    """`rotate_queries` of the rows ``[N, D]`` of a token-major ``[T, H, D]``
+    array of shape `token_major`, in any order, by the path `rotate_queries`
+    takes for that array (each row rotates on its own, so the same bits)."""
+    if _k23_rot() and _rot_rows_ok(
+        jax.ShapeDtypeStruct(token_major, rows.dtype), token_major[0]
+    ):
+        # Grouped as the token-major array is: the same grid steps.
+        x = rows.reshape(-1, *token_major[1:])
+        return _pallas_hadamard(x, head_major=False).reshape(rows.shape)
+    n = rows.shape[-1]
+    return (rotate_keys(rows) * (1.0 / n)).astype(rows.dtype)
+
+
 def unrotate_output(x: jax.Array) -> jax.Array:
     """``x @ H^T / n``: undoes `rotate_keys` on an attention output over rotated values."""
     n = x.shape[-1]
