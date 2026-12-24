@@ -323,3 +323,89 @@ def blockwise_onehot_unpermute(
         topk_weights_vmem,
         route_output,
     )
+
+
+@functools.partial(jax.jit, static_argnames=("route_block",))
+def compact_tc_permute_bf16(
+    x_in: jax.Array,
+    token_indices_sorted: jax.Array,
+    valid_count: jax.Array,
+    *,
+    route_block: int = _ROUTE_BLOCK_SIZE,
+) -> jax.Array:
+    """Gather the valid prefix of routed BF16 rows on TensorCore in 128-row blocks.
+
+    Keeps ``x_in`` ([num_tokens, hidden]) resident in VMEM and loops only over
+    ``ceil(valid_count / route_block)`` blocks instead of all ``num_routes``
+    slots, avoiding SparseCore dispatch overhead at decode batch sizes while
+    staying bit-exact with ``x_in[token_indices_sorted]``.
+    """
+    num_tokens, hidden = x_in.shape
+    num_routes = token_indices_sorted.shape[0]
+    tpu_info = pltpu.get_tpu_info()
+    num_lanes = tpu_info.num_lanes
+    mxu = tpu_info.mxu_column_size
+    padded_t = ((num_tokens + num_lanes - 1) // num_lanes) * num_lanes
+    padded_m = ((num_routes + route_block - 1) // route_block) * route_block
+
+    x_pad = (
+        jnp.pad(x_in, ((0, padded_t - num_tokens), (0, 0)))
+        if padded_t != num_tokens
+        else x_in
+    )
+    ids_pad = (
+        jnp.pad(token_indices_sorted, (0, padded_m - num_routes), constant_values=-1)
+        if padded_m != num_routes
+        else token_indices_sorted
+    )
+    ids_2d = jnp.broadcast_to(ids_pad.astype(jnp.int32)[:, None], (padded_m, num_lanes))
+
+    def _body(ids_ref, out_ref, *, x_vmem):
+        toks = ids_ref[...]  # (route_block, num_lanes)
+        # Hoist selector comparisons outside the hidden-column loop.
+        col_iota = lax.broadcasted_iota(jnp.int32, (route_block, num_lanes), 1)
+        sels = [
+            (toks == (t_start + col_iota)).astype(jnp.bfloat16)
+            for t_start in range(0, padded_t, num_lanes)
+        ]
+        for h_start in range(0, hidden, mxu):
+            h_end = min(hidden, h_start + mxu)
+            h_w = h_end - h_start
+            acc = jnp.zeros((route_block, h_w), dtype=jnp.float32)
+            for chunk_idx, t_start in enumerate(range(0, padded_t, num_lanes)):
+                acc += jnp.matmul(
+                    sels[chunk_idx],
+                    x_vmem[pl.ds(t_start, num_lanes), pl.ds(h_start, h_w)],
+                    preferred_element_type=jnp.float32,
+                )
+            out_ref[:, pl.ds(h_start, h_w)] = acc.astype(jnp.bfloat16)
+
+    def _main(vc_ref, x_vmem, ids_hbm, out_hbm):
+        n_blocks = jnp.maximum(
+            1, pl.cdiv(jnp.clip(vc_ref[0], 0, padded_m), route_block)
+        )
+        pltpu.emit_pipeline(
+            functools.partial(_body, x_vmem=x_vmem),
+            grid=(n_blocks,),
+            in_specs=(pl.BlockSpec((route_block, num_lanes), lambda b: (b, 0)),),
+            out_specs=pl.BlockSpec((route_block, hidden), lambda b: (b, 0)),
+        )(ids_hbm, out_hbm)
+
+    vmem_limit_bytes = int(tpu_info.vmem_capacity_bytes * 0.9)
+    return pl.pallas_call(
+        _main,
+        out_shape=jax.ShapeDtypeStruct((padded_m, hidden), jnp.bfloat16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=vmem_limit_bytes,
+            disable_bounds_checks=True,
+        ),
+        name=f"compact_tc_permute_bf16-t_{num_tokens}-m_{num_routes}",
+    )(valid_count.reshape(1), x_pad, ids_2d)[:num_routes]

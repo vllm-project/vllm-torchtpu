@@ -29,6 +29,9 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     calculate_tiling,
     gmm_v2,
 )
+from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
+    compact_tc_permute_bf16,
+)
 from vllm_torchtpu.layers.core import fused_moe_gmm
 
 
@@ -327,6 +330,7 @@ def test_fused_moe_sc_permute_parity_on_tpu(
     experts_start = jnp.asarray(0, dtype=jnp.int32)
 
     monkeypatch.setattr(fused_moe_gmm, "_SC_PERMUTE_FUSION", False)
+    fused_moe_gmm.fused_moe_func.clear_cache()
     ref = fused_moe_gmm.fused_moe_func(
         x,
         w1,
@@ -346,6 +350,7 @@ def test_fused_moe_sc_permute_parity_on_tpu(
     )
 
     monkeypatch.setattr(fused_moe_gmm, "_SC_PERMUTE_FUSION", True)
+    fused_moe_gmm.fused_moe_func.clear_cache()
     opt = fused_moe_gmm.fused_moe_func(
         x,
         w1,
@@ -419,3 +424,34 @@ def test_fused_decode_gmm_zero_active_experts():
         bucket_base_override=32,
     )
     assert out_direct.shape == (num_tokens * topk, inter)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "num_tokens,num_routes,valid_count",
+    [
+        (192, 1536, 0),
+        (192, 1536, 192),
+        (768, 6144, 192),
+        (768, 6144, 300),
+    ],
+)
+def test_compact_tc_permute_bf16_exact_on_tpu(num_tokens, num_routes, valid_count):
+    _require_tpu()
+    rng = np.random.default_rng(77 + num_tokens + valid_count)
+    x = jnp.asarray(
+        rng.normal(0.0, 1.0, size=(num_tokens, 6144)).astype(np.float32),
+        dtype=jnp.bfloat16,
+    )
+    ids = jnp.asarray(
+        rng.integers(0, num_tokens, size=(num_routes,), dtype=np.int32),
+        dtype=jnp.int32,
+    )
+    out = compact_tc_permute_bf16(x, ids, jnp.asarray(valid_count, dtype=jnp.int32))
+    assert out.shape == (num_routes, 6144)
+    assert out.dtype == jnp.bfloat16
+    if valid_count > 0:
+        expected = x[ids[:valid_count]]
+        np.testing.assert_array_equal(
+            np.asarray(out[:valid_count]), np.asarray(expected)
+        )
