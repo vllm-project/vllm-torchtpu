@@ -19,28 +19,17 @@ climbs test by test; past the threshold the caches are dropped and freed
 memory is handed back to the OS.
 """
 
-import ctypes
-import gc
-import os
-
 import pytest
 
-_RSS_LIMIT_MIB = 2400
-
-
-def _rss_mib() -> float:
-    with open("/proc/self/statm", encoding="ascii") as statm:
-        pages = int(statm.read().split()[1])
-    return pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+from tests.cpu_memory import (
+    _CPU_JAX_GROUP_RSS_LIMIT_MIB,
+    _current_rss_mib,
+    _reclaim_cpu_jax_memory,
+)
 
 
 @pytest.fixture(autouse=True)
 def _bound_cpu_jax_memory():
     yield
-    if _rss_mib() < _RSS_LIMIT_MIB:
-        return
-    import jax
-
-    jax.clear_caches()
-    gc.collect()
-    ctypes.CDLL("libc.so.6").malloc_trim(0)
+    if _current_rss_mib() >= _CPU_JAX_GROUP_RSS_LIMIT_MIB:
+        _reclaim_cpu_jax_memory()

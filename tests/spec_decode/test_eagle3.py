@@ -24,11 +24,6 @@ from vllm.model_executor.models.deepseek_mtp import DeepSeekMultiTokenPredictor
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
-    AllSequenceLayoutPlanner,
-)
 from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
@@ -1370,7 +1365,6 @@ def _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_real):
         uses_mrope=False,
         pcp_manager=None,
         kv_cache_config=None,
-        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1506,7 +1500,6 @@ def test_run_dp_dummy_draft_sharded_replays_propose_trace(monkeypatch):
         uses_mrope=False,
         pcp_manager=None,
         kv_cache_config=None,
-        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1575,7 +1568,6 @@ def test_run_dp_dummy_draft_mtp_replays_no_combine(monkeypatch):
         uses_mrope=False,
         pcp_manager=None,
         kv_cache_config=None,
-        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     # A real Qwen3_5MoeMTP has no combine_hidden_states attribute at all;
@@ -1630,7 +1622,6 @@ def test_run_dp_dummy_draft_loop_bucket_below_num_reqs_max_model_len(monkeypatch
         uses_mrope=False,
         pcp_manager=None,
         kv_cache_config=None,
-        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1663,9 +1654,9 @@ def test_run_dp_dummy_draft_loop_bucket_below_num_reqs_max_model_len(monkeypatch
 
 
 @pytest.mark.parametrize("uses_mrope", [False, True])
-@pytest.mark.parametrize("pcp_streaming", [False, True])
+@pytest.mark.parametrize("use_pcp_streaming", [False, True])
 def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
-    monkeypatch, uses_mrope, pcp_streaming
+    monkeypatch, uses_mrope, use_pcp_streaming
 ):
     """Dummy positions must carry the rank the draft graph was compiled for.
 
@@ -1693,14 +1684,9 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
         _hidden_states_dtype=torch.float32,
         uses_mrope=uses_mrope,
         pcp_manager=(
-            SimpleNamespace(
-                sequence_layout_descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
-            )
-            if pcp_streaming
-            else None
+            SimpleNamespace(uses_pcp_streaming=True) if use_pcp_streaming else None
         ),
         kv_cache_config=None,
-        sequence_layout_planner=(None if pcp_streaming else AllSequenceLayoutPlanner()),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1730,51 +1716,7 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
         assert loop["positions"].shape == (16,)
     # The attn-metadata override stays 1-D either way and mirrors PCP streaming.
     assert first["chunk"].attn_ctx.position_ids_override.shape == (64,)
-    expected_desc = (
-        PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
-        if pcp_streaming
-        else DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-    )
-    assert first["chunk"].attn_ctx.sequence_layout_descriptor == expected_desc
-
-
-@pytest.mark.parametrize("kv_cache_config", [None, object()])
-def test_build_dp_dummy_draft_propagates_legacy_planner_descriptor(kv_cache_config):
-    proposer = make_proposer(draft_tp=1, method="mtp")
-    prepare_calls = []
-
-    def fake_prepare_dummy(*, num_tokens, num_reqs, kv_cache_initialized):
-        prepare_calls.append((num_tokens, num_reqs, kv_cache_initialized))
-        return SimpleNamespace(descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR)
-
-    proposer.runner = SimpleNamespace(
-        _unfenced_h2d_sources=[],
-        _registered_h2d_sources=set(),
-        _dp_target_bucket=64,
-        _dp_step_max_reqs=16,
-        num_reqs_max_model_len=16,
-        max_num_reqs=16,
-        num_tokens_paddings=[16, 32, 64],
-        device=torch.device("cpu"),
-        _hidden_states_dtype=torch.float32,
-        uses_mrope=False,
-        pcp_manager=None,
-        kv_cache_config=kv_cache_config,
-        sequence_layout_planner=SimpleNamespace(prepare_dummy=fake_prepare_dummy),
-        _dp_lockstep_enabled=lambda: True,
-    )
-    proposer.draft_model = SimpleNamespace(
-        config=SimpleNamespace(hidden_size=8),
-        model=SimpleNamespace(use_aux_hidden_state=False),
-    )
-
-    dummy = proposer._build_dp_dummy_draft()
-
-    assert prepare_calls == [(64, 16, kv_cache_config is not None)]
-    assert (
-        dummy.chunk.attn_ctx.sequence_layout_descriptor
-        == PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
-    )
+    assert first["chunk"].attn_ctx.use_pcp_streaming is use_pcp_streaming
 
 
 @pytest.mark.tpu_test
@@ -1815,7 +1757,7 @@ def test_build_draft_attn_metadata_loop_cache(device):
             query_start_loc="QSL",
             request_distribution="RD",
             position_ids_override=None,
-            sequence_layout_descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
+            use_pcp_streaming=False,
         ),
     )
 
@@ -1869,9 +1811,9 @@ def test_build_draft_attn_metadata_loop_cache(device):
 
 
 @pytest.mark.tpu_test
-def test_build_draft_attn_metadata_propagates_chunk_sequence_layout_descriptor(device):
-    """Rebuilding draft metadata must preserve the target chunk's sequence
-    layout descriptor; defaulting it selects an incompatible attention path."""
+def test_build_draft_attn_metadata_propagates_chunk_use_pcp_streaming(device):
+    """Rebuilding draft metadata must preserve the target chunk's PCP streaming
+    flag; defaulting it to False selects an incompatible attention path."""
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
     proposer = make_proposer(draft_tp=1, method="mtp")
@@ -1886,20 +1828,18 @@ def test_build_draft_attn_metadata_propagates_chunk_sequence_layout_descriptor(d
         empty_slot_mappings={},
     )
     proposer.runner = runner
-    captured_descriptors = []
+    captured_flags = []
 
     def fake_build_attention_metadata(**_kwargs):
         ctx = runner._attn_metadata_builder_ctx
-        captured_descriptors.append(ctx.sequence_layout_descriptor)
+        captured_flags.append(ctx.use_pcp_streaming)
         md = AttentionMetadata(
             input_positions=torch.zeros(3, device=device),
             block_tables=torch.zeros(1, dtype=torch.int32, device=device),
             seq_lens=ctx.seq_lens,
             query_start_loc=ctx.query_start_loc,
             request_distribution=ctx.request_distribution,
-            sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
-            sequence_layout_protocol=ctx.sequence_layout_descriptor.protocol,
-            sequence_layout_version=ctx.sequence_layout_descriptor.version,
+            use_pcp_streaming=ctx.use_pcp_streaming,
         )
         return {"draft.attn.0": md}, None
 
@@ -1918,7 +1858,7 @@ def test_build_draft_attn_metadata_propagates_chunk_sequence_layout_descriptor(d
                 [0, 2, 2], dtype=torch.int32, device=device
             ),
             position_ids_override=None,
-            sequence_layout_descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
+            use_pcp_streaming=True,
         ),
     )
 
@@ -1930,7 +1870,7 @@ def test_build_draft_attn_metadata_propagates_chunk_sequence_layout_descriptor(d
         num_tokens_padded=3,
     )
 
-    assert captured_descriptors == [PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR]
+    assert captured_flags == [True]
 
 
 def _target_md_chunk(device, attn_metadata, position_ids_override=None):
@@ -1951,7 +1891,7 @@ def _target_md_chunk(device, attn_metadata, position_ids_override=None):
                 [0, 2, 2], dtype=torch.int32, device=device
             ),
             position_ids_override=position_ids_override,
-            sequence_layout_descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
+            use_pcp_streaming=False,
         ),
         attn_metadata=attn_metadata,
     )
@@ -2624,7 +2564,6 @@ def test_propose_index_share_survives_dp_padding_first_pass(monkeypatch):
         _hidden_states_dtype=torch.float32,
         pcp_manager=None,
         kv_cache_config=None,
-        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
         _dp_step_num_chunks=2,
         _dp_target_bucket=2,
@@ -3492,3 +3431,12 @@ def test_max_loop_bucket_is_the_padded_max_num_reqs():
     """The loop bucket p for max_num_reqs requests: the token padding that
     holds them, not max_num_reqs itself."""
     assert _loop_inputs_proposer()._max_loop_bucket() == 32
+
+
+def test_max_loop_bucket_clamps_to_largest_token_padding():
+    """Interleaved PCP narrows num_tokens_paddings below max_num_reqs;
+    _max_loop_bucket caps at the largest compiled padding instead of raising."""
+    proposer = _loop_inputs_proposer()
+    proposer.runner.num_tokens_paddings = [512]
+    proposer.runner.max_num_reqs = 1024
+    assert proposer._max_loop_bucket() == 512

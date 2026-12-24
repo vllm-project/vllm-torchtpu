@@ -694,8 +694,15 @@ def test_resolve_head_owner_ignores_ineligible_configs_with_warning():
     lora_owner.logits_processor = MagicMock(spec=LogitsProcessorWithLoRA)
     lora_owner.logits_processor.scale = 1.0
 
+    spec_owner = _Owner(shard, 16)
+    assert (
+        distributed_sampling.resolve_head_owner(
+            spec_owner, dp_lockstep=False, speculative=True
+        )
+        is spec_owner
+    )
+
     ineligible_cases = [
-        (_Owner(shard, 16), False, True, "speculative decoding"),
         (_Owner(tp1_shard, 8), False, False, "tp_size <= 1"),
         (_Owner(shard, 16), True, False, "expert-parallel data parallelism"),
         (_Owner(dp_shard, 16), True, False, "TPU_DP_VOCAB_PARALLEL"),
@@ -1048,15 +1055,18 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
 
     chunk_spans = [(0, 1), (1, 3), (3, 4)]
     chunk_iter = iter(chunk_spans)
+    last_logits_idx: list[torch.Tensor] = []
 
     def _prepare_inputs(_so, start_index, _num_decode, _num_windowed):
         s, e = next(chunk_iter)
         assert s == start_index
         n = e - s
         empty = torch.empty(0, dtype=torch.int32)
+        logits_idx = torch.arange(n, dtype=torch.int64)
+        last_logits_idx[:] = [logits_idx]
         return (
             None,
-            torch.arange(n, dtype=torch.int64),
+            logits_idx,
             n,
             n,
             e,
@@ -1084,6 +1094,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _mtp_prefill_only=False,
         _reorder_batch_for_rpa=lambda _so: (0, 0),
         _count_input_chunks=lambda _so: (len(chunk_spans), 2),
+        _dp_lockstep_enabled=lambda: False,
         _dp_coordinated_step=lambda *_a, **_kw: (None, len(chunk_spans)),
         _dp_local_prompt_logprob_rows=lambda _so: 0,
         _dp_step_prompt_logprob_rows=0,
@@ -1106,7 +1117,6 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         num_prompt_logprobs={},
         _run_dp_dummy_chunk=MagicMock(),
         query_start_loc_np=np.zeros(4, dtype=np.int32),
-        _last_sequence_layout_plan=None,
         position_ids=torch.zeros(4, dtype=torch.int32),
         _flush_mamba_state_seed_copies=lambda: None,
         _reset_read_offsets_for_new_requests=lambda *_a: None,
@@ -1120,14 +1130,15 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _kv_cache_bundle=None,
         _stage_timing=MagicMock(),
         is_pooling_model=False,
-        pcp_manager=None,
-        sequence_layout_planner=SimpleNamespace(
-            maybe_select_logits_hidden_states=(
-                (lambda hs, _plan, idx: hs.index_select(0, idx))
-                if preselected_hidden
-                else (lambda _hs, _plan, _idx: None)
-            ),
-            finalize_hidden_states=lambda hs, _plan: hs,
+        pcp_manager=(
+            SimpleNamespace(
+                maybe_select_logits_hidden_states=lambda hs: hs.index_select(
+                    0, last_logits_idx[0]
+                ),
+                finalize_hidden_states=lambda hs: hs,
+            )
+            if preselected_hidden
+            else None
         ),
         select_sample_hidden_states=lambda h, idx: (
             select_calls.append(idx.shape[0]) or h.index_select(0, idx)
@@ -1269,9 +1280,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
 
     runner = SimpleNamespace(
         _distributed_sampling_owner=owner,
-        get_pcp_planner=lambda: SimpleNamespace(
-            uses_selected_logits_hidden_states=False
-        ),
+        pcp_manager=None,
         model_config=SimpleNamespace(get_hidden_size=lambda: 16),
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.bfloat16,

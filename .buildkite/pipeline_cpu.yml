@@ -92,12 +92,16 @@ steps:
         <<: *cpu_unit_test_defaults
         if: *pr_experimental_models
         soft_fail: true
-        parallelism: 3
+        parallelism: 12
+        env:
+          <<: *cpu_env
+          PYTEST_ADDOPTS: "-m 'not tpu_test and not multichip and not nightly'"
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
               location-prefix: "cpu-experimental-pr/"
+              split-by-example: true
               test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
               test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip and not nightly' --junit-xml={{resultPath}} {{testExamples}}"
 
@@ -128,14 +132,18 @@ steps:
         <<: *cpu_unit_test_defaults
         if: 'build.env("NIGHTLY") == "1"'
         soft_fail: true
-        # From measured shard times; .buildkite/README.md has the numbers. The
-        # shard with megakernel/test_wholestep.py needs about 210 minutes.
+        # Keep 300m headroom while bktec seeds per-example timings for
+        # megakernel/test_wholestep.py; see .buildkite/README.md.
         timeout_in_minutes: 300
-        parallelism: 6
+        parallelism: 12
+        env:
+          <<: *cpu_env
+          PYTEST_ADDOPTS: "-m 'not tpu_test and not multichip'"
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
               location-prefix: "cpu-experimental-nightly/"
+              split-by-example: true
               test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
               test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"

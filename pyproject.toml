@@ -233,6 +233,7 @@ ignore = [
 # command-line tools print to the terminal on purpose.
 "!src/**" = ["T20"]
 "src/vllm_torchtpu/tools/merge_xplane.py" = ["T20"]
+"src/vllm_torchtpu/tools/build_expert_placement.py" = ["T20"]
 
 [tool.ruff.format]
 docstring-code-format = true

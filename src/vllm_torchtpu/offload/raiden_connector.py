@@ -84,7 +84,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -97,6 +97,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.core.kv_cache_compat import is_mamba_entry
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.metrics import (
@@ -276,7 +277,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             mamba_group_ids={
                 group.group_idx
                 for group in group_configs
-                if isinstance(group.kv_cache_spec, MambaSpec)
+                if is_mamba_entry(group.kv_cache_spec)
             },
         )
         return split_external_hit(tokens_by_source, num_external_tokens)
