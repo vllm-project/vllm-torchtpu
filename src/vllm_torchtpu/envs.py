@@ -537,6 +537,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX: int = 0
     TPU_SPEC_FULL_VERIFY_KERNEL: bool = False
+    TPU_SAMPLER_TOPP_LOGIT_SEARCH: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q: bool = False
     TPU_MINIMAX_M3_MK_MOE_AR: str = ""
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
@@ -4303,6 +4304,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same tokens on fixed uniforms; the per-row sums run in another order.
     "TPU_SPEC_FULL_VERIFY_KERNEL": env_bool(
         "TPU_SPEC_FULL_VERIFY_KERNEL", default=False
+    ),
+    # With TPU_SPEC_FULL_VERIFY_KERNEL on bf16 logits: the kernel searches the
+    # top-p threshold among the bf16 logit values (16 passes over the row, not
+    # 30) and reads p(draft) from the draft's own row. Same outputs bit for bit.
+    "TPU_SAMPLER_TOPP_LOGIT_SEARCH": env_bool(
+        "TPU_SAMPLER_TOPP_LOGIT_SEARCH", default=False
     ),
     # With TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8 / i8rs: a target all-reduce
     # bucket whose rows are not a multiple of 64 (served T96, T160), which

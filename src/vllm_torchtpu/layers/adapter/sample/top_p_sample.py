@@ -66,8 +66,10 @@ def _get_skip_pad_op():
 
 def _get_full_op(skip_pad: bool):
     """`top_p_rows` with ``full`` (TPU_SPEC_FULL_VERIFY_KERNEL): the token,
-    the argmax and p(draft) per row."""
-    key = ("full", skip_pad)
+    the argmax and p(draft) per row; with TPU_SAMPLER_TOPP_LOGIT_SEARCH the
+    kernel's logit search and draft-row read (bf16 logits)."""
+    fast = envs.TPU_SAMPLER_TOPP_LOGIT_SEARCH
+    key = ("full", skip_pad, fast)
     op = _variant_ops.get(key)
     if op is None:
         import functools
@@ -75,8 +77,16 @@ def _get_full_op(skip_pad: bool):
         from torch_tpu._internal import pallas
 
         op = pallas.jax_op(
-            "pallas::top_p_rows_full" + ("_skip_pad" if skip_pad else ""),
-            functools.partial(kernel.top_p_rows, skip_pad=skip_pad, full=True),
+            "pallas::top_p_rows_full"
+            + ("_skip_pad" if skip_pad else "")
+            + ("_logit_search" if fast else ""),
+            functools.partial(
+                kernel.top_p_rows,
+                skip_pad=skip_pad,
+                full=True,
+                logit_search=fast,
+                gather_draft=fast,
+            ),
         )
         op.register_fake(_fake)
         _variant_ops[key] = op
@@ -124,7 +134,12 @@ def full_armed() -> bool:
     registered."""
     return (
         envs.TPU_SPEC_FULL_VERIFY_KERNEL
-        and ("full", envs.TPU_SAMPLER_TOP_P_SKIP_PAD) in _variant_ops
+        and (
+            "full",
+            envs.TPU_SAMPLER_TOP_P_SKIP_PAD,
+            envs.TPU_SAMPLER_TOPP_LOGIT_SEARCH,
+        )
+        in _variant_ops
     )
 
 
