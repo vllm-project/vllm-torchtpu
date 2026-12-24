@@ -49,6 +49,15 @@ _bytes = c32_layer._bytes
 # the fused round the DCP partner (who passed its own group's gather round). The first layer keeps the round (a peer may
 # still be in the previous call).
 KA_BARRIER_SKIP = os.environ.get("MKB_WS_KA_BARRIER_SKIP", "0") == "1"
+# MKB_WS_KA_SPLITBAR ("1" / "+" list of T, default off; attn="c4" only): Kernel A's per-layer barrier round split in
+# two. Every rank signals the round at its layer entry (right after its Kernel A of layer l-1 returned: its last read
+# of Kernel A's remote-written scratch and its last send into a peer's are behind it) and waits the round at Kernel A
+# entry; Kernel A runs with BARRIER_SKIP and its remote-written scratch is call-lifetime (as KA_BARRIER_SKIP). A peer
+# writes into this rank's AR scratch only in its Kernel A(l), after its wait, i.e. after this rank's signal(l): this
+# rank has left Kernel A(l-1), the only earlier use. Counts alternate: a peer signals l+1 only after its Kernel A(l),
+# which needs this rank's AR1(l) data, sent after this rank's wait(l). The wait then mostly finds the n signals there
+# (the attention stages hide the rank skew): the c4 form has no 8-rank attention round, so KA_BARRIER_SKIP's argument
+# does not hold, this one does.
 # vmem limit cap: physical 63.94 MiB (one program: no XLA prefetch needs room next to it)
 # MKB_WS_BORROW_OW_MIN_T (TP MoE): from this T the v5 stream's x_all lives in the o_w buffer (bf16 view), dead from the
 # o_proj until the next layer's o_w lands; the o_w(l+1) prefetch then starts after Kernel A(l) instead of after o_proj(l)
@@ -237,10 +246,12 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     indexer env): rope -> fp4 write -> indexer q rows -> indexer over the T rows + score-row gather -> fused stage
     from the scores ("cs" form, the pick in-call) -> o_proj; no gather / fold / candidates / all-to-all. The MoE block,
     stacks and carry are the same. c4 keeps Kernel A's per-layer barrier round (no KA barrier skip: its argument
-    leans on the c32 lane-group gather round) and has no ONEBAR / WS_IDX_EARLY form.
+    leans on the c32 lane-group gather round) unless split (ka_barrier_skip="split" / MKB_WS_KA_SPLITBAR: signal at
+    layer entry, wait at Kernel A entry), and has no ONEBAR / WS_IDX_EARLY form.
     Returns (qkv [T, Nq] of the layer after the last, residual [T, H], kv, idx, sc[, aux][, *hook outputs])."""
     assert attn in ATTN_FORMS, attn
     c4 = attn == "c4"
+    assert ka_barrier_skip != "split" or c4, "ka_barrier_skip='split': the c4 attention form only"
     g, P = geom, period
     t, d, hl, lanes = g.t, g.d, g.nq_heads, g.lanes
     nrows = lanes * t
@@ -328,7 +339,17 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     jit_spec = os.environ.get("TPU_MKB_WS_ATT_JITTER", "")
     jit_max, jit_seed = (int(x) for x in jit_spec.split(":")) if jit_spec else (0, 0)
     negctl = os.environ.get("TPU_MKB_WS_ATT_NEGCTL", "0") == "1" and not interpret and not c4  # gat_v: c32 only
-    dbg_scr = ([pltpu.SMEM((1,), I32)] if jit_max else []) + ([pltpu.SMEM((1,), I32)] if negctl else [])
+    # Kernel A split round (c4): ka_barrier_skip="split" or MKB_WS_KA_SPLITBAR
+    splitbar = c4 and (ka_barrier_skip == "split" or (ka_barrier_skip is None
+                                                       and _onebar_on(os.environ.get("MKB_WS_KA_SPLITBAR", "0"), t)))
+    # TPU_MKB_WS_KA_NEGCTL=1 (split round only, testing): a deliberately late reader of Kernel A's AR1 landing scratch
+    # (recv1 + the hier / RH blocks): its bit sum is taken before this rank's signal and compared at Kernel A entry
+    # before the wait, i.e. after the signal that lets the peers' Kernel A(l) write it. A difference perturbs row 0 of
+    # the new residual. With the plain round it can never differ (the peers' writes wait for this rank's round at Kernel
+    # A entry); under the split round + jitter it must, which shows the window the split opens is real.
+    ka_negctl = os.environ.get("TPU_MKB_WS_KA_NEGCTL", "0") == "1" and splitbar and not interpret
+    dbg_scr = ([pltpu.SMEM((1,), I32)] if jit_max else []) + ([pltpu.SMEM((1,), I32)] if negctl else []) + (
+        [pltpu.SMEM((1,), I32)] if ka_negctl else [])
     v3 = None if c4 else plan.v3_kwargs()
     oform = oproj_stage.served_oproj_form(t, hl * d, g.h)
     oscale = oproj_stage.kernel_scale(oform)
@@ -432,6 +453,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             kseg_scr = [stage.Given(kseg_p[i]) if i in kseg_p else s_ for i, s_ in enumerate(ka.parts.scratch)]
         jit_s = take(1)[0] if jit_max else None
         snap_v = take(1)[0] if negctl else None
+        ksnap_v = take(1)[0] if ka_negctl else None
         hk = WsHookRefs(hk_in, hk_out, take(len(hook.scratch)) if hook is not None else [], me_s) \
             if hook is not None else None
 
@@ -445,6 +467,22 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                     x = lax.bitcast_convert_type(x, jnp.int16).astype(I32) if half else lax.bitcast_convert_type(x, I32)
                     tot = tot + jnp.sum(x)
             return tot
+
+        def _bitsum_any(ref):  # 2-D or 3-D bf16 / f32
+            if len(ref.shape) == 3:
+                return _bitsum(ref)
+            tot = jnp.int32(0)
+            half = ref.dtype == BF16
+            step = 16 if half else 8
+            for r in range(0, ref.shape[0], step):
+                x = ref[pl.ds(r, min(step, ref.shape[0] - r)), :]
+                x = lax.bitcast_convert_type(x, jnp.int16).astype(I32) if half else lax.bitcast_convert_type(x, I32)
+                tot = tot + jnp.sum(x)
+            return tot
+
+        def ka_landing(scr):  # Kernel A's AR1 landing refs among its call-lifetime scratch (split round negctl)
+            refs = [scr[i].ref for i in ka_land_idx]
+            return [r_ for r_ in refs if str(r_.dtype) in ("bfloat16", "float32") and len(r_.shape) in (2, 3)]
 
         def jitter(lay, site):
             # pl.delay(ns): a hardware wait (a scalar spin loop was folded by the compiler: no visible skew in st1)
@@ -496,6 +534,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             sc.enter("mk_s00_layer_entry")
             if hk is not None:  # after the previous layer's AR2 (or the entry round): outside every AR window
                 hook.at_layer(lay, j, hk)
+            if splitbar:  # Kernel A's round, first half: this rank has left Kernel A(l-1)
+                if ka_negctl:
+                    ksnap_v[0] = sum(_bitsum_any(r_) for r_ in ka_landing(kseg_scr if ka_all else ka_scr))
+                for dev in range(g.n):
+                    pl.semaphore_signal(bar.at[3], inc=1, device_id=(dev,), device_id_type=pl.DeviceIdType.MESH)
             r0 = P.rows0[j]
             wp, fp = wps[r0], fps[r0]
             kr = P.row("kv", lay)
@@ -694,6 +737,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                         ops.append(h if hbm_kind[i] else stage.ToVmem(h))
                     else:
                         ops.append(None)
+                if splitbar:  # Kernel A's round, second half (its signal at layer entry)
+                    jitter(lay, 4)
+                    if ka_negctl:
+                        kbad = (sum(_bitsum_any(r_) for r_ in ka_landing(scr)) != ksnap_v[0]).astype(I32)
+                    pl.semaphore_wait(bar.at[3], g.n)
                 if skip:
                     mk.BARRIER_SKIP[0] = True  # the program entry round covers the first layer and the cross-call case
                 try:
@@ -703,6 +751,10 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 finally:
                     mk.BARRIER_SKIP[0] = False
                 jitter(lay, 3)
+                if ka_negctl:
+                    rn = res_c[1 - j % 2]
+                    row = rn[pl.ds(0, 1), :]
+                    rn[pl.ds(0, 1), :] = jnp.where(kbad > 0, row + jnp.asarray(1, row.dtype), row)
                 if negctl:
                     cnt = (_bitsum(gat_v) != snap_v[0]).astype(I32)
                     rn = res_c[1 - j % 2]
@@ -810,7 +862,10 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     skip = KA_BARRIER_SKIP if ka_barrier_skip is None else bool(ka_barrier_skip)
     # c4: no lane-group gather round per layer, the skip's argument (KA_BARRIER_SKIP) does not hold: Kernel A keeps
     # its round
-    skip = skip and not c4
+    skip = (skip and not c4) or splitbar
+    assert not splitbar or ka is None or ka_all, "split round: the EP tail or every layer KA (no mixed program)"
+    ka_land_idx = ([3] + list(range(18 if ka is not None else 11, len((ka.parts if ka is not None else parts).scratch) - 8))
+                   if ka_negctl else [])
     # borrow: the routed stage's gathered-rows buffer (v5 x_all / the EP stream lhs, ep_layer x_buf) in the o_w buffer
     borrow = t >= (BORROW_OW_MIN_T if tp else BORROW_OW_MIN_T_EP)
     if borrow:

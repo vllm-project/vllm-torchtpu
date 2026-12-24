@@ -530,6 +530,19 @@ def _negctl_fn(ops, inner):
     return inner(ops)
 
 
+def ws_period_kall_c4_sb(t, cfg, nl=None):
+    """ws_period_kall_c4 with Kernel A's round split (signal at layer entry, wait at Kernel A entry; MKB_WS_KA_SPLITBAR).
+    Must equal ws_seq_kall_c4 bitwise. Stress: TPU_MKB_WS_ATT_JITTER + TPU_MKB_WS_KA_NEGCTL (the late reader must fire)."""
+    c4_attn_env()
+    return ws_period(t, cfg, nl, moe="kall", bskip="split", pre=True, name="ws_period_kall_c4_sb", attn="c4")
+
+
+def ws_period_ep_c4_sb(t, cfg, nl=None):
+    """ws_period_ep_c4 with Kernel A's round split (MKB_WS_KA_SPLITBAR). Must equal ws_seq_ep_c4 bitwise."""
+    c4_attn_env()
+    return ws_period(t, cfg, nl, moe="ep", bskip="split", pre=True, name="ws_period_ep_c4_sb", attn="c4")
+
+
 def ws_period_kall_c4_negctl(t, cfg, nl=None):
     """ws_period_kall_c4 with one residual row perturbed: ws_seq_kall_c4:ws_period_kall_c4_negctl must differ."""
     c = ws_period_kall_c4(t, cfg, nl)

@@ -310,6 +310,38 @@ def test_ws_period_ep_c4_matches_layer_chain(served_interp, c4_env, monkeypatch,
                               _bits(np.asarray(ref[f"idx_{l:02d}"]).reshape(N, -1))), l
 
 
+@pytest.mark.parametrize("moe", ["kall", "ep"])
+def test_ws_period_c4_splitbar_matches_layer_chain(served_interp, c4_env, monkeypatch, moe):
+    """Kernel A's split round under the c4 form (ka_barrier_skip="split": signal at layer entry, wait at Kernel A
+    entry, call-lifetime AR scratch, Kernel A traced with BARRIER_SKIP) equals the per-layer chain bitwise at T8 on
+    both MoE forms (qkv, residual, caches). The interpreter runs the remote signals / waits; the race stress (jitter +
+    TPU_MKB_WS_KA_NEGCTL) is on chip (kit c4ws/sbmb)."""
+    t = 8
+    cfg = _small(monkeypatch)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    pool = harness.Pool(mesh, seed=0)
+    seq = ws_mb.ws_seq_kall_c4 if moe == "kall" else ws_mb.ws_seq_ep_c4
+    per = ws_mb.ws_period_kall_c4_sb if moe == "kall" else ws_mb.ws_period_ep_c4_sb
+    ref = _run(seq(t, cfg, nl=NL_C4), mesh, pool)
+    got = _run(per(t, cfg, nl=NL_C4), mesh, pool)
+    for k in ("qkv", "residual"):
+        assert np.isfinite(np.asarray(ref[k], np.float32)).all()
+        assert np.array_equal(_bits(ref[k]), _bits(got[k])), k
+    kv, idx = np.asarray(got["kv_stk"]), np.asarray(got["idx_stk"])
+    for l in range(NL_C4):
+        assert np.array_equal(_bits(kv.reshape(N, NL_C4, -1)[:, l]),
+                              _bits(np.asarray(ref[f"kv_{l:02d}"]).reshape(N, -1))), l
+
+
+def test_ws_period_splitbar_gate():
+    """ka_barrier_skip="split" is a c4-form knob: the c32 split attention refuses it (its own skip argument holds);
+    the env spec is ONEBAR's ("1" / "+" list of T)."""
+    with pytest.raises(AssertionError, match="split"):
+        ws_period.ws_period_call(*[None] * 15, period=None, geom=None, ep=None, ka_barrier_skip="split",
+                                 attn="c32split")
+    assert ws_period._onebar_on("8+16", 8) and not ws_period._onebar_on("8+16", 32)
+
+
 def test_c4_plan_matches_prologue(c4_env, monkeypatch):
     """ws_period.c4_plan carries prologue.prologue's tables and layer_adapter.write_plan's run tables (T8: the
     16-row-padded write; T16: the prologue's own runs), and refuses the c32 fused env (no pk)."""
