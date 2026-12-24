@@ -20,9 +20,11 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 VALID_SUBCOMMANDS = ("precheck", "run", "merge", "cancel", "help")
@@ -31,26 +33,44 @@ RUN_EXTRAS = ("perf-eval", "nightly-suite")
 MERGE_EXTRAS = ("perf-eval", "nightly-suite", "precheck-only")
 WRITE_ROLES = {"write", "maintain", "admin"}
 INFO_MARKER = "<!-- torchtpu-ci-info -->"
+MQ_STATUS_MARKER = "<!-- torchtpu-mq-status -->"
+_BOT_LOGIN = "github-actions[bot]"
+_MQ_MERGED_REASONS = {"MERGE", "ALREADY_MERGED"}
+_MQ_QUIET_REASONS = {"MANUAL", "QUEUE_CLEARED"}
+_MQ_REASON_LABELS = {
+    "CI_FAILURE": "CI failed",
+    "CI_TIMEOUT": "CI timed out",
+    "MERGE_CONFLICT": "merge conflict with the target branch",
+    "BRANCH_PROTECTIONS": "branch protection requirements were no longer met",
+    "GIT_TREE_INVALID": "GitHub could not construct the merge tree",
+    "INVALID_MERGE_COMMIT": "GitHub could not construct the merge commit",
+    "ROLL_BACK": "queue entry was rolled back",
+}
+_MAX_FAILED_JOBS_SHOWN = 10
 EXPECTED_PR_WORKFLOWS = (
     (".github/workflows/pre-commit.yml", "pre-commit"),
     (".github/workflows/pr-text.yml", "PR Text"),
 )
 HELP_TEXT = (
-    "- `/ci precheck`: re-run all non-TPU checks "
-    "(pre-commit, PR checks, CPU tests).\n"
-    "- `/ci run`: run the TPU tests now. Optionally add `perf-eval` (perf and "
-    "eval lanes) and/or `nightly-suite` (the full nightly suite, ~3–4h of TPU), "
-    "e.g. `/ci run perf-eval`.\n"
-    "- `/ci merge`: queue for merge once approved and green, same as the "
-    "**Merge when ready** button at the bottom of the GitHub PR page. "
-    "Optionally add `perf-eval` and/or `nightly-suite` to run them in the queue "
-    "too, e.g. `/ci merge perf-eval`.\n"
-    "- `/ci merge precheck-only`: queue for merge with prechecks only "
-    "(no TPU; not on `releases/*`).\n"
-    "- `/ci cancel`: stop this PR's running builds, take it out of the merge "
-    "queue, and turn off auto-merge.\n"
-    "- `/ci help`.\n\n"
-    "`/ci` commands except help need write access."
+    "- **`/ci precheck`**: re-run all non-TPU checks "
+    "(pre-commit, type check, CPU tests, wheel builds).\n"
+    "- **`/ci run`**: run the TPU tests now. Optionally add `perf-eval` "
+    "(perf and eval lanes) and/or `nightly-suite` (the full nightly suite, "
+    "~3–4h of TPU), e.g. `/ci run perf-eval`.\n"
+    "- **`/ci merge`**: queue for merge once approved and green (same as the "
+    "**Merge when ready** button on the PR page). The merge queue runs the TPU "
+    "suite on top of latest `main` before merging. Optionally add `perf-eval` "
+    "and/or `nightly-suite`, e.g. `/ci merge perf-eval`.\n"
+    "- **`/ci merge precheck-only`**: queue for merge with prechecks only "
+    "(no TPU; not allowed on `releases/*`).\n"
+    "- **`/ci cancel`**: stop this PR's running builds, take it out of the "
+    "merge queue, and turn off auto-merge.\n"
+    "- **`/ci help`**: show this list of commands.\n\n"
+    "All `/ci` commands except `help` require write access (for fork PRs, a "
+    "reviewer runs them for you). On PRs targeting branches other than `main` "
+    "and `releases/*`, pushes run only GitHub Actions pre-commit; Buildkite "
+    "builds (CPU tests, wheels, TPU) start only when someone comments "
+    "`/ci precheck` or `/ci run`."
 )
 BUILDKITE_BUILDS_URL = (
     "https://api.buildkite.com/v2/organizations/vllm/pipelines/vllm-torchtpu-ci/builds"
@@ -81,6 +101,11 @@ _DISABLE_AUTO_MERGE_MUTATION = (
     "{ pullRequest { number } } }"
 )
 _CI_LINE_RE = re.compile(r"^/ci(?:\s|$)")
+# Kept in sync with `_RELEASE_BRANCH_RE` in `.buildkite/scripts/bootstrap.py`
+# and `RELEASE_BRANCH_REGEX` in `.buildkite/release/lib.sh`.
+_RELEASE_BRANCH_RE = re.compile(
+    r"^releases/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+)
 
 
 def find_ci_line(body: str) -> str | None:
@@ -161,8 +186,12 @@ def _base_ref(pr: dict[str, Any]) -> str:
     return (pr.get("base") or {}).get("ref") or ""
 
 
+def _builds_url_for_base(base_ref: str) -> str:
+    return CANARY_BUILDS_URL if base_ref == CANARY_BASE else BUILDKITE_BUILDS_URL
+
+
 def _builds_url(pr: dict[str, Any]) -> str:
-    return CANARY_BUILDS_URL if _base_ref(pr) == CANARY_BASE else BUILDKITE_BUILDS_URL
+    return _builds_url_for_base(_base_ref(pr))
 
 
 def _is_inert(repo: str, pr_number: int, gh_token: str, *, live: bool) -> bool:
@@ -379,6 +408,7 @@ def handle_pr_info(
     *,
     draft: bool = False,
     is_bot: bool = False,
+    base_ref: str = "",
     live: bool = True,
 ) -> str | None:
     """Post the one-time CI info comment on non-draft, non-bot PRs."""
@@ -395,41 +425,87 @@ def handle_pr_info(
         if len(items) < 100:
             break
         page += 1
-    if has_write_access(repo, author, gh_token):
-        guidance = (
-            "- Every push runs non-TPU checks; comment `/ci precheck` to re-run "
-            "all non-TPU checks (pre-commit, PR checks, CPU tests).\n"
-            "- TPU tests don't run on push: comment `/ci run` to run them. Optionally "
-            "add `perf-eval` and/or `nightly-suite` (~3–4h of TPU), e.g. "
-            "`/ci run perf-eval`.\n"
-            "- To merge, click the **Merge when ready** button at the bottom of the "
-            "GitHub PR page. To run extra tests in the queue too, comment "
-            "`/ci merge perf-eval` or `/ci merge nightly-suite` instead.\n"
-            "- `/ci merge precheck-only`: queue for merge with prechecks only "
-            "(no TPU; not on `releases/*`).\n"
-            "- `/ci cancel` stops running builds and takes the PR out of the merge "
-            "queue; `/ci help` lists commands."
+    if not base_ref:
+        pr = _api_json(
+            f"https://api.github.com/repos/{repo}/pulls/{pr_number}", gh_token
         )
+        base_ref = _base_ref(pr)
+    can_write = has_write_access(repo, author, gh_token)
+    if base_ref in ("main", CANARY_BASE, ""):
+        scope = "on `main`"
+        if can_write:
+            guidance = (
+                "- **On push (prechecks only):** runs pre-commit, type check, CPU "
+                "tests, and wheel builds (no TPU). Comment `/ci precheck` to re-run "
+                "them.\n"
+                "- **To merge:** once approved and green, click **Merge when ready** "
+                "or comment `/ci merge`. The merge queue runs the TPU suite on top "
+                "of latest `main` and merges automatically.\n"
+                "  - Extra suites in the queue: `/ci merge perf-eval` or "
+                "`/ci merge nightly-suite` (~3–4h TPU).\n"
+                "- **TPU tests before merging:** comment `/ci run` (optionally add "
+                "`perf-eval` and/or `nightly-suite`).\n"
+                "- **Control & help:** `/ci cancel` stops running builds and leaves "
+                "the merge queue; `/ci help` lists all commands."
+            )
+        else:
+            guidance = (
+                "- **Fork PRs don't build on push:** you don't have write access, "
+                "so a reviewer needs to run `/ci` commands for you (`/ci help` is "
+                "open to anyone):\n"
+                "  - **`/ci precheck`**: run non-TPU checks (pre-commit, type check, "
+                "CPU tests, wheel builds).\n"
+                "  - **`/ci run`**: run the TPU tests now (optionally add "
+                "`perf-eval` and/or `nightly-suite`).\n"
+                "  - **`/ci merge`**: queue for merge once approved and green (same "
+                "as **Merge when ready**; the merge queue runs the TPU suite on top "
+                "of latest `main` before merging). Optionally add `perf-eval` "
+                "and/or `nightly-suite`.\n"
+                "  - **`/ci cancel`**: stop running builds and leave the merge queue."
+            )
+    elif _RELEASE_BRANCH_RE.match(base_ref):
+        scope = "on `releases/vX.Y.Z`"
+        if can_write:
+            guidance = (
+                "- **On push:** release PRs still run TPU tests automatically (no "
+                "merge queue on `releases/vX.Y.Z`).\n"
+                "- **On-demand commands:** `/ci precheck` (non-TPU checks only), "
+                "`/ci run` (optionally add `perf-eval` and/or `nightly-suite`), "
+                "`/ci cancel` (stop running builds), and `/ci help`."
+            )
+        else:
+            guidance = (
+                "- **Fork PRs don't build on push:** you don't have write access, "
+                "so a reviewer can run `/ci precheck` (non-TPU checks) or `/ci run` "
+                "(TPU tests; optionally add `perf-eval` and/or `nightly-suite`) "
+                "for you.\n"
+                "- **Control & help:** `/ci cancel` stops running builds; "
+                "`/ci help` is open to anyone."
+            )
     else:
-        guidance = (
-            "- Your pushes don't build until a reviewer runs `/ci precheck` (CPU "
-            "checks) or `/ci run` (TPU tests).\n"
-            "- You don't have write access, so a reviewer can run `/ci` commands "
-            "for you (`/ci help` is open to anyone):\n"
-            "  - `/ci precheck`: re-run all non-TPU checks "
-            "(pre-commit, PR checks, CPU tests).\n"
-            "  - `/ci run`: run the TPU tests now; optionally add `perf-eval` "
-            "and/or `nightly-suite`.\n"
-            "  - `/ci merge`: queue for merge once approved and green, same as the "
-            "**Merge when ready** button at the bottom of the GitHub PR page; "
-            "optionally add `perf-eval` and/or `nightly-suite`.\n"
-            "  - `/ci merge precheck-only`: queue for merge with prechecks only "
-            "(no TPU; not on `releases/*`).\n"
-            "  - `/ci cancel`: stop this PR's running builds and take it out of the "
-            "merge queue."
-        )
+        scope = "on non-`main` branches"
+        if can_write:
+            guidance = (
+                "- **On push:** pushes run only GitHub Actions pre-commit; "
+                "Buildkite builds (CPU tests, wheels, TPU) start only when someone "
+                "comments `/ci precheck` or `/ci run`.\n"
+                "- **On-demand commands:** comment `/ci precheck` (pre-commit, type "
+                "check, CPU tests, wheel builds) or `/ci run` (TPU tests; optionally "
+                "add `perf-eval` and/or `nightly-suite`).\n"
+                "- **Control & help:** `/ci cancel` stops running builds; `/ci help` "
+                "lists all commands."
+            )
+        else:
+            guidance = (
+                "- **On push:** Buildkite builds don't start automatically on "
+                "non-`main` branches, and you don't have write access—a reviewer "
+                "can run `/ci precheck` (non-TPU checks) or `/ci run` (TPU tests; "
+                "optionally add `perf-eval` and/or `nightly-suite`) for you.\n"
+                "- **Control & help:** `/ci cancel` stops running builds; "
+                "`/ci help` is open to anyone."
+            )
     body = (
-        f"✅ @{author}, thanks for the PR. How CI works here:\n\n"
+        f"✅ @{author}, thanks for the PR. How CI works {scope}:\n\n"
         f"{guidance}\n\n"
         f"{INFO_MARKER}"
     )
@@ -449,6 +525,243 @@ def handle_auto_merge_disabled(
     )
     _api_json(comments_url, gh_token, method="POST", payload={"body": body})
     return body
+
+
+def _find_mq_status_comment_id(repo: str, pr_number: int, gh_token: str) -> int | None:
+    """Return the last bot-authored merge-queue status comment ID on the PR."""
+    comments_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
+    found: int | None = None
+    page = 1
+    while True:
+        items = _api_json(f"{comments_url}?per_page=100&page={page}", gh_token)
+        for c in items:
+            user = c.get("user") if isinstance(c, dict) else None
+            login = user.get("login") if isinstance(user, dict) else ""
+            if (
+                login == _BOT_LOGIN
+                and MQ_STATUS_MARKER in (c.get("body") or "")
+                and isinstance(c.get("id"), int)
+            ):
+                found = c["id"]
+        if len(items) < 100:
+            break
+        page += 1
+    return found
+
+
+def _upsert_mq_status_comment(
+    repo: str, pr_number: int, body: str, gh_token: str, *, create: bool = True
+) -> str | None:
+    """Update the existing merge-queue status comment, or create one if `create`."""
+    comment_id = _find_mq_status_comment_id(repo, pr_number, gh_token)
+    if comment_id is not None:
+        url = f"https://api.github.com/repos/{repo}/issues/comments/{comment_id}"
+        _api_json(url, gh_token, method="PATCH", payload={"body": body})
+        return body
+    if not create:
+        return None
+    comments_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
+    _api_json(comments_url, gh_token, method="POST", payload={"body": body})
+    return body
+
+
+def _list_mq_builds(
+    base_ref: str, pr_number: int, bk_token: str
+) -> list[dict[str, Any]] | None:
+    """Return recent Buildkite merge-queue builds, or None on lookup failure."""
+    if not bk_token or not base_ref:
+        return []
+    branch_pat = urllib.parse.quote(
+        f"gh-readonly-queue/{base_ref}/pr-{pr_number}-*", safe=""
+    )
+    url = f"{_builds_url_for_base(base_ref)}?per_page=5&branch[]={branch_pat}"
+    try:
+        items = _api_json(url, bk_token)
+    except Exception as exc:
+        print(
+            f"WARNING: merge-queue build lookup failed ({_err_summary(exc)})",
+            file=sys.stderr,
+        )
+        return None
+    return items if isinstance(items, list) else []
+
+
+def _is_safe_buildkite_url(url: str) -> bool:
+    return url.startswith("https://buildkite.com/") and not any(
+        ch.isspace() or ch in "()<>" for ch in url
+    )
+
+
+def _format_build_link(build: dict[str, Any]) -> str:
+    num = build.get("number")
+    url = str(build.get("web_url") or "")
+    label = f"Build #{num}" if num is not None else "Buildkite build"
+    if _is_safe_buildkite_url(url):
+        return f"[{label}]({url})"
+    return label
+
+
+def _format_failed_jobs(build: dict[str, Any]) -> list[str]:
+    """Return sanitized markdown bullet items for blocking failed jobs."""
+    lines: list[str] = []
+    for job in build.get("jobs") or []:
+        if job.get("state") not in ("failed", "timed_out", "expired"):
+            continue
+        if job.get("retried") or job.get("soft_failed"):
+            continue
+        raw_name = str(job.get("name") or job.get("step_key") or "unnamed step")
+        name = (
+            raw_name.replace("\n", " ")
+            .replace("\r", " ")
+            .replace("<", "")
+            .replace(">", "")
+            .replace("[", "(")
+            .replace("]", ")")
+            .strip()
+        )
+        url = str(job.get("web_url") or "")
+        if _is_safe_buildkite_url(url):
+            lines.append(f"- [{name}]({url})")
+        else:
+            lines.append(f"- `{name}`")
+        if len(lines) >= _MAX_FAILED_JOBS_SHOWN:
+            break
+    return lines
+
+
+def _resolve_base_ref(repo: str, pr_number: int, gh_token: str, base_ref: str) -> str:
+    if base_ref:
+        return base_ref
+    pr = _api_json(f"https://api.github.com/repos/{repo}/pulls/{pr_number}", gh_token)
+    return _base_ref(pr)
+
+
+def handle_pr_enqueued(
+    repo: str,
+    pr_number: int,
+    gh_token: str,
+    bk_token: str,
+    *,
+    base_ref: str = "",
+    live: bool = True,
+    poll_attempts: int = 4,
+    poll_interval: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> str | None:
+    """Post or update the PR's merge-queue status comment when enqueued."""
+    if _is_inert(repo, pr_number, gh_token, live=live):
+        return None
+    base = _resolve_base_ref(repo, pr_number, gh_token, base_ref) or "main"
+    queue_url = f"https://github.com/{repo}/queue/{urllib.parse.quote(base, safe='/')}"
+    active: dict[str, Any] | None = None
+    lookup_failed = False
+    for attempt in range(max(1, poll_attempts)):
+        builds = _list_mq_builds(base, pr_number, bk_token)
+        if builds is None:
+            lookup_failed = True
+        else:
+            lookup_failed = False
+            active = next(
+                (b for b in builds if b.get("state") in ("running", "scheduled")),
+                None,
+            )
+        if active is not None or not bk_token:
+            break
+        if attempt + 1 < poll_attempts and poll_interval > 0:
+            sleep_fn(poll_interval)
+    if active is not None:
+        text = (
+            f"🚦 **Merge Queue:** Running {_format_build_link(active)} "
+            f"([view merge queue]({queue_url})).\n\n{MQ_STATUS_MARKER}"
+        )
+    elif lookup_failed:
+        text = (
+            f"🚦 **Merge Queue:** Queued for merge "
+            f"([view merge queue]({queue_url})). Could not look up the Buildkite "
+            f"build right now.\n\n{MQ_STATUS_MARKER}"
+        )
+    else:
+        text = (
+            f"🚦 **Merge Queue:** Queued for merge "
+            f"([view merge queue]({queue_url})). The Buildkite build will start "
+            f"once a merge-queue slot opens.\n\n{MQ_STATUS_MARKER}"
+        )
+    return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=True)
+
+
+def handle_pr_dequeued(
+    repo: str,
+    pr_number: int,
+    author: str,
+    gh_token: str,
+    bk_token: str,
+    *,
+    base_ref: str = "",
+    reason: str = "",
+    merged: bool = False,
+    is_bot: bool = False,
+    live: bool = True,
+) -> str | None:
+    """Update merge-queue status on dequeue and ping author on eviction."""
+    if _is_inert(repo, pr_number, gh_token, live=live):
+        return None
+    base = _resolve_base_ref(repo, pr_number, gh_token, base_ref) or "main"
+    norm_reason = reason.strip().upper()
+    if merged or norm_reason in _MQ_MERGED_REASONS:
+        builds = _list_mq_builds(base, pr_number, bk_token) or []
+        passed = next((b for b in builds if b.get("state") == "passed"), None)
+        suffix = f" ({_format_build_link(passed)})" if passed else ""
+        text = f"✅ **Merge Queue:** Merged{suffix}.\n\n{MQ_STATUS_MARKER}"
+        return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=False)
+    if norm_reason in _MQ_QUIET_REASONS:
+        text = f"⏹️ **Merge Queue:** Removed from the merge queue.\n\n{MQ_STATUS_MARKER}"
+        return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=False)
+
+    fallback_reason = (
+        norm_reason.lower().replace("_", " ") if norm_reason else "unknown reason"
+    )
+    reason_text = _MQ_REASON_LABELS.get(norm_reason, fallback_reason)
+    build: dict[str, Any] | None = None
+    failed_lines: list[str] = []
+    if norm_reason in ("CI_FAILURE", "CI_TIMEOUT"):
+        builds = _list_mq_builds(base, pr_number, bk_token) or []
+        build = builds[0] if builds else None
+        if build is not None:
+            failed_lines = _format_failed_jobs(build)
+
+    build_note = f" — {_format_build_link(build)}" if build is not None else ""
+    status_body = (
+        f"❌ **Merge Queue:** Evicted ({reason_text}){build_note}.\n\n"
+        f"{MQ_STATUS_MARKER}"
+    )
+    _upsert_mq_status_comment(repo, pr_number, status_body, gh_token, create=False)
+
+    mention = (
+        f"@{author}, " if author and not is_bot and not author.endswith("[bot]") else ""
+    )
+    if norm_reason == "MERGE_CONFLICT":
+        next_step = (
+            "Rebase onto the latest target branch to resolve conflicts, wait for "
+            "prechecks to pass, then click **Merge when ready** or comment `/ci merge`."
+        )
+    elif norm_reason == "BRANCH_PROTECTIONS":
+        next_step = (
+            "Check that required reviews and status checks are satisfied, then "
+            "click **Merge when ready** or comment `/ci merge` to re-queue."
+        )
+    else:
+        next_step = (
+            "Fix the failure—or if it looks like a flake, click **Merge when ready** "
+            "or comment `/ci merge` to re-queue."
+        )
+    parts = [f"❌ {mention}removed from the merge queue ({reason_text}){build_note}."]
+    if failed_lines:
+        parts.append("Failed step(s):\n" + "\n".join(failed_lines))
+    parts.append(next_step)
+    eviction_body = "\n\n".join(parts)
+    comments_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
+    _api_json(comments_url, gh_token, method="POST", payload={"body": eviction_body})
+    return eviction_body
 
 
 def handle_comment(
@@ -616,8 +929,31 @@ if __name__ == "__main__":
     actor, gh_tok = os.environ["ACTOR_LOGIN"], os.environ["GH_TOKEN"]
     live = os.environ.get("CI_COMMANDS_LIVE", "").lower() == "true"
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request_target":
-        if os.environ.get("GITHUB_EVENT_ACTION") == "auto_merge_disabled":
+        action = os.environ.get("GITHUB_EVENT_ACTION", "")
+        if action == "auto_merge_disabled":
             handle_auto_merge_disabled(repo, pr_num, gh_tok, live=live)
+        elif action == "enqueued":
+            handle_pr_enqueued(
+                repo,
+                pr_num,
+                gh_tok,
+                os.environ.get("BUILDKITE_API_TOKEN", ""),
+                base_ref=os.environ.get("PR_BASE_REF", ""),
+                live=live,
+            )
+        elif action == "dequeued":
+            handle_pr_dequeued(
+                repo,
+                pr_num,
+                actor,
+                gh_tok,
+                os.environ.get("BUILDKITE_API_TOKEN", ""),
+                base_ref=os.environ.get("PR_BASE_REF", ""),
+                reason=os.environ.get("DEQUEUE_REASON", ""),
+                merged=os.environ.get("PR_MERGED", "").lower() == "true",
+                is_bot=os.environ.get("ACTOR_TYPE") == "Bot",
+                live=live,
+            )
         else:
             handle_pr_info(
                 repo,
@@ -626,6 +962,7 @@ if __name__ == "__main__":
                 gh_tok,
                 draft=os.environ.get("PR_DRAFT", "").lower() == "true",
                 is_bot=os.environ.get("ACTOR_TYPE") == "Bot",
+                base_ref=os.environ.get("PR_BASE_REF", ""),
                 live=live,
             )
     else:

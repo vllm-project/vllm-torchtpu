@@ -312,11 +312,15 @@ def test_init_outside_runner_scope_runs_stock(monkeypatch):
     "use_ep, skip, expected_keys",
     [
         # (topk, activation, use_ep, rhs_quant_dtype, skip_padded_tokens,
-        #  topk_weights_float32, has_row_info, return_rows)
-        (False, False, [(_TOPK, "silu", False, None, False, False, False, False)]),
-        (False, True, [(_TOPK, "silu", False, None, True, False, True, False)]),
-        (True, False, [(_TOPK, "silu", True, None, False, False, False, False)]),
-        (True, True, [(_TOPK, "silu", True, None, True, False, True, False)]),
+        #  topk_weights_float32, has_row_info, return_rows, has_global_scale)
+        (
+            False,
+            False,
+            [(_TOPK, "silu", False, None, False, False, False, False, False)],
+        ),
+        (False, True, [(_TOPK, "silu", False, None, True, False, True, False, False)]),
+        (True, False, [(_TOPK, "silu", True, None, False, False, False, False, False)]),
+        (True, True, [(_TOPK, "silu", True, None, True, False, True, False, False)]),
     ],
 )
 def test_process_weights_after_loading_prebuilds_expected_kernels(
@@ -421,8 +425,9 @@ def test_one_compiled_forward_reads_each_steps_padding_mask(monkeypatch):
         ),
         custom_routing_function=_top_logits,
         renormalize=False,
-        # Set by VllmMoERunner; moe_routing.route reads it.
+        # Set by VllmMoERunner; moe_routing.route reads them.
         capture_fn=None,
+        _tpu_routing_counts=None,
     )
     stock_method = _method(skip_padded_tokens=False)
     mask_method = _method(skip_padded_tokens=True)

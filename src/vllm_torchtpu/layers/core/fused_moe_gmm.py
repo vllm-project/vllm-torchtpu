@@ -255,6 +255,7 @@ def gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
+    rhs_global_scale=None,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -275,6 +276,7 @@ def gmm_wrapper(
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=rhs_global_scale,
     )
 
 
@@ -572,6 +574,8 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    w1_global_scale: jax.Array | None = None,
+    w2_global_scale: jax.Array | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -593,6 +597,7 @@ def moe_gmm(
         zero_initialize=False,
         fuse_act=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=w1_global_scale,
     )
     packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
     gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
@@ -610,6 +615,7 @@ def moe_gmm(
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=w2_global_scale,
     )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
@@ -804,6 +810,8 @@ def fused_moe_func(
     topk_ids: jax.Array,
     experts_start: jax.Array | None = None,
     row_info: jax.Array | None = None,
+    w1_global_scale: jax.Array | None = None,
+    w2_global_scale: jax.Array | None = None,
     topk: int = 1,
     activation: str = "silu",
     use_ep: bool = False,
@@ -836,13 +844,32 @@ def fused_moe_func(
     With ``return_rows``, the result is the unweighted expert rows
     [num_tokens, topk, hidden] (see ``moe_gmm_rows``) instead of their
     weighted sum.
+
+    For NVFP4 compact block scales, ``w1_scale`` / ``w2_scale`` may be 3D
+    ``uint8`` (bitcast ``float8_e4m3fn``) with shape ``[E, K // block, N]``,
+    paired with required FP32 ``w1_global_scale`` / ``w2_global_scale`` of
+    shape ``[E, 1, N]`` forwarded to ``gmm_v2(..., rhs_global_scale=...)``.
     """
 
-    # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
-    # expected by gmm_v2.
-    if w1_scale is not None and w1_scale.ndim == 3:
+    # Compact 3D uint8 E4M3 block scales require their paired FP32 global scales.
+    for name, scale, gscale in (
+        ("w1_scale", w1_scale, w1_global_scale),
+        ("w2_scale", w2_scale, w2_global_scale),
+    ):
+        if (
+            scale is not None
+            and scale.ndim == 3
+            and scale.dtype == jnp.uint8
+            and gscale is None
+        ):
+            raise ValueError(
+                f"Compact 3D uint8 {name} requires its corresponding global scale."
+            )
+    # Convert 3D non-compact scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
+    # expected by gmm_v2; preserve compact 3D uint8 E4M3 scales.
+    if w1_scale is not None and w1_scale.ndim == 3 and w1_scale.dtype != jnp.uint8:
         w1_scale = jnp.expand_dims(w1_scale, 2)
-    if w2_scale is not None and w2_scale.ndim == 3:
+    if w2_scale is not None and w2_scale.ndim == 3 and w2_scale.dtype != jnp.uint8:
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     num_tokens, hidden_size = hidden_states.shape
@@ -887,6 +914,8 @@ def fused_moe_func(
     if (
         row_info is None
         and not return_rows
+        and w1_global_scale is None
+        and w2_global_scale is None
         and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD
         and can_use_dense_expert(
             hidden_states,
@@ -927,6 +956,11 @@ def fused_moe_func(
     )
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     if return_rows:
+        if w1_global_scale is not None or w2_global_scale is not None:
+            raise NotImplementedError(
+                "fused_moe_func does not support return_rows=True with "
+                "w1_global_scale or w2_global_scale."
+            )
         rows = moe_gmm_rows(
             x,
             w1,
@@ -964,5 +998,7 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
+        w1_global_scale=w1_global_scale,
+        w2_global_scale=w2_global_scale,
     )
     return x[:num_tokens, :hidden_size]

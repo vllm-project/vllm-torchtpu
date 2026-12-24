@@ -38,6 +38,7 @@ from tests.entrypoints.llm.test_lora import (
     _first_token_distributions,
     _greedy,
     _mean_total_variation,
+    _merge_adapter,
     adapters,  # noqa: F401
     merged_model,  # noqa: F401
 )
@@ -167,14 +168,20 @@ def test_lora_matches_the_adapter_merged_into_the_weights(
 
 
 @pytest.mark.nightly
-def test_lm_head_adapter_matches_one_chip(tp_size, adapters):  # noqa: F811
-    """An adapter on lm_head alone moves the output as it does on one chip."""
+def test_lm_head_adapter_matches_merged_weights(
+    tp_size,
+    adapters,  # noqa: F811
+    tmp_path,
+):
+    """An adapter on lm_head alone matches folding its delta into an untied
+    lm_head at the same TP size, avoiding a TP=1 engine in a multichip run."""
+    merged_lm_head = _merge_adapter(adapters["lm_head"].lora_path, tmp_path)
     with _engine(**LORA_ARGS, tensor_parallel_size=tp_size) as llm:
         lm_head = _first_token_distributions(llm, adapters["lm_head"])
-    with _engine(**LORA_ARGS) as llm:
-        one_chip = _first_token_distributions(llm, adapters["lm_head"])
-        one_chip_base = _first_token_distributions(llm)
+        base = _first_token_distributions(llm)
+    with _engine(model=merged_lm_head, tensor_parallel_size=tp_size) as llm:
+        merged = _first_token_distributions(llm)
 
-    tp_gap = _mean_total_variation(lm_head, one_chip)
-    adapter_effect = _mean_total_variation(one_chip, one_chip_base)
-    assert tp_gap < 0.5 * adapter_effect, (tp_gap, adapter_effect)
+    lora_gap = _mean_total_variation(lm_head, merged)
+    adapter_effect = _mean_total_variation(merged, base)
+    assert lora_gap < 0.5 * adapter_effect, (lora_gap, adapter_effect)

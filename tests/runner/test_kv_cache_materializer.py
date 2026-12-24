@@ -23,12 +23,15 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.kv_cache_materializer import (
+    _can_allocate_attention_cache_directly,
     _pool_attention_geometry,
+    compresses_rows,
     format_kv_cache_layout_summary,
     materialize_kv_cache_tensors,
     resolve_block_major_pool_layout,
@@ -861,3 +864,55 @@ def test_raiden_geometry_rejects_a_row_compressing_spec():
     )
     with pytest.raises(NotImplementedError, match="tokens_per_state"):
         resolve_attention_geometry(SimpleNamespace(), cfg)
+
+
+def test_direct_attention_allocation_rejects_mixed_attention_group():
+    """A group holding two distinct attention specs must not take the direct
+    allocation path."""
+    spec_a = FullAttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    spec_b = FullAttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
+    mixed_group = KVCacheGroupSpec(
+        layer_names=["layer.0", "layer.1"],
+        kv_cache_spec=UniformTypeKVCacheSpecs(
+            block_size=16,
+            kv_cache_specs={"layer.0": spec_a, "layer.1": spec_b},
+        ),
+    )
+    cfg = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[mixed_group],
+    )
+    assert _can_allocate_attention_cache_directly(cfg) is False
+
+
+def test_compresses_rows_handles_uniform_type_kv_cache_specs():
+    """compresses_rows must unwrap UniformTypeKVCacheSpecs instead of reading
+    tokens_per_state off the wrapper (which raises NotImplementedError)."""
+    mla = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    mla_group_spec = UniformTypeKVCacheSpecs(
+        block_size=16, kv_cache_specs={"layer.0": mla}
+    )
+    assert compresses_rows(mla_group_spec) is False
+
+    compressed_fa = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    fa_group_spec = UniformTypeKVCacheSpecs(
+        block_size=16, kv_cache_specs={"layer.0": compressed_fa}
+    )
+    assert compresses_rows(fa_group_spec) is True

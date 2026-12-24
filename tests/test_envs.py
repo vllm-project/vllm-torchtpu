@@ -18,12 +18,15 @@ under the recipes that still set the old name and change results they have
 already recorded.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.aux_output import AuxOutputConfig
 
+from vllm_torchtpu import patch_registry
+from vllm_torchtpu.platforms import tpu_platform
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 REMOVED = "USE_MOE_EP_KERNEL"
@@ -66,6 +69,7 @@ def test_startup_accepts_the_knob_unset(
     mock_prepare_env, mock_apply_patches, monkeypatch, vllm_config
 ):
     monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
 
     TpuPlatform.check_and_update_config(vllm_config)
 
@@ -80,6 +84,17 @@ def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, valu
         TpuPlatform.check_and_update_config(vllm_config)
 
 
+@pytest.mark.parametrize("value", ["1", "0", ""])
+def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value):
+    """PcpManager is now always used for PCP > 1; naming the old knob fails."""
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.setenv("USE_TPU_PCP_MANAGER", value)
+
+    with pytest.raises(ValueError, match="USE_TPU_PCP_MANAGER has been removed"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
 @pytest.mark.parametrize(
     "key",
     [
@@ -90,14 +105,33 @@ def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, valu
         "tpu_defer_kv_connector_init",
         "tpu_moe_remote_scatter",
         "tpu_attn_batched_rpa",
+        "tpu_emit_placement",
+        "tpu_stage3_park_send_registration",
     ],
 )
 def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, key):
     monkeypatch.delenv(REMOVED, raising=False)
     monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
     vllm_config.additional_config = {key: "true"}
 
     with pytest.raises(ValueError, match=key):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+def test_startup_rejects_non_bool_emit_placement_after_its_patch_ran(
+    monkeypatch, vllm_config
+):
+    """The registry runs the placement patch once per process; later configs skip it."""
+    target = "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook"
+    assert any(entry.target == target for entry in patch_registry.PATCHES)
+    monkeypatch.setattr(patch_registry, "_applied", {*patch_registry._applied, target})
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
+    vllm_config.additional_config = {"tpu_emit_placement": "true"}
+
+    with pytest.raises(ValueError, match="tpu_emit_placement"):
         TpuPlatform.check_and_update_config(vllm_config)
 
 
@@ -110,8 +144,61 @@ def test_startup_rejects_routing_moe_with_fused_ep(
 ):
     monkeypatch.delenv(REMOVED, raising=False)
     monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
     monkeypatch.setenv("TPU_USE_ROUTING_MOE", "1")
     monkeypatch.setenv(*fused_ep_env)
 
     with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE is exclusive"):
         TpuPlatform.check_and_update_config(vllm_config)
+
+
+def test_startup_rejects_a_bad_routing_gmm_vmem_fraction(monkeypatch, vllm_config):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    vllm_config.additional_config = {"tpu_routing_moe_gmm_vmem_fraction": 1.2}
+
+    with pytest.raises(ValueError, match="tpu_routing_moe_gmm_vmem_fraction"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    "fraction, routing_moe, model_type, warning",
+    [
+        (None, "0", "qwen3_5_text", None),
+        (0.8, "1", "qwen3_5_text", None),
+        (0.8, "0", "qwen3_5_text", "without TPU_USE_ROUTING_MOE=1"),
+        (0.8, "1", "qwen4_exp_text", "Qwen4Exp"),
+        (0.8, "0", "qwen4_exp_text", "Qwen4Exp"),
+    ],
+    ids=[
+        "unset",
+        "routing_moe",
+        "routing_moe_off",
+        "qwen4_exp",
+        "qwen4_exp_routing_moe_off",
+    ],
+)
+def test_routing_gmm_vmem_fraction_warns_where_nothing_reads_it(
+    monkeypatch, fraction, routing_moe, model_type, warning
+):
+    """Only TPU_USE_ROUTING_MOE layers read it. Qwen4Exp builds its own plan,
+    so pointing a Qwen4Exp server at TPU_USE_ROUTING_MOE wouldn't help."""
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    monkeypatch.setenv("TPU_USE_ROUTING_MOE", routing_moe)
+    additional_config = (
+        {} if fraction is None else {"tpu_routing_moe_gmm_vmem_fraction": fraction}
+    )
+    model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type=model_type)
+    )
+
+    tpu_platform._validate_routing_moe_gmm_vmem_fraction(
+        SimpleNamespace(additional_config=additional_config, model_config=model_config)
+    )
+
+    if warning is None:
+        assert not warn.called
+    else:
+        message, *args = warn.call_args.args
+        assert warning in message % tuple(args)

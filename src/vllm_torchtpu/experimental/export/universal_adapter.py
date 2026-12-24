@@ -28,6 +28,12 @@ import torch
 import torch.nn as nn
 
 from vllm_torchtpu import rope_in_graph, rope_patch
+from vllm_torchtpu.core.kv_cache_compat import (
+    get_sliding_window,
+    group_representative_entry,
+    is_full_attention_entry,
+    is_sliding_window_entry,
+)
 from vllm_torchtpu.experimental.export import (
     api,
     draft_model,
@@ -1413,7 +1419,6 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         from vllm.model_executor.layers.attention import Attention
         from vllm.v1.attention.backend import AttentionType
         from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
         from vllm_torchtpu.kv_cache_spec_normalizer import (
             normalize_kv_cache_specs_for_tpu,
@@ -1452,7 +1457,9 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         with set_current_vllm_config(self._vllm_config):
             for name, layer in named_layers:
                 spec = layer.get_kv_cache_spec(self._vllm_config)
-                if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+                if spec is None or not (
+                    is_full_attention_entry(spec) or is_sliding_window_entry(spec)
+                ):
                     return []
                 specs[name] = spec
             specs = normalize_kv_cache_specs_for_tpu(
@@ -1467,14 +1474,14 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             return []
         result = []
         for i, group in enumerate(groups):
-            spec = group.kv_cache_spec
-            if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+            entry = group_representative_entry(group)
+            if not (is_full_attention_entry(entry) or is_sliding_window_entry(entry)):
                 raise NotImplementedError(
-                    f"KV cache group {i} has a {type(spec).__name__}; export supports "
+                    f"KV cache group {i} has a {type(entry).__name__}; export supports "
                     "full-attention and sliding-window groups"
                 )
             window = (
-                spec.sliding_window if isinstance(spec, SlidingWindowSpec) else None
+                get_sliding_window(entry) if is_sliding_window_entry(entry) else None
             )
             result.append(
                 api.KvCacheGroup(

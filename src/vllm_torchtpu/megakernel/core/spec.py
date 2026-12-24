@@ -153,6 +153,7 @@ class ScratchReq:
     name: str
     spec: Any  # pltpu.VMEM, pltpu.SMEM, or pltpu.SemaphoreType.DMA
     phase: str = "persistent"  # "persistent" or phase tag for non-overlapping overlay
+    packed: bool = False  # True for sublane-packed 32-bit FP8 page buffers
 
 
 @dataclass(frozen=True)

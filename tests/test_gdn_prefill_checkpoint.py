@@ -341,3 +341,66 @@ def test_worker_and_manager_agree_in_random_prefills(
     boundary-state offload offer names a block holding its key's state."""
     for seed in range(2):
         run_scenario(Lockstep(geometry, scheduler_split), seed)
+
+
+@pytest.fixture
+def internal_dcp_fine_prefix(monkeypatch):
+    """Turns on `internal_dcp_fine_prefix` and installs its patch on fresh
+    copies of the vLLM attributes it wraps."""
+    from model_features_test_utils import turn_on
+    from vllm.v1.core import kv_cache_coordinator, kv_cache_utils
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.engine import core as engine_core
+
+    from vllm_torchtpu.core import internal_dcp_fine_prefix as fine_prefix
+
+    cls = kv_cache_coordinator.HybridKVCacheCoordinator
+    monkeypatch.setattr(cls, "__init__", cls.__init__)
+    monkeypatch.setattr(KVCacheManager, "free", KVCacheManager.free)
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "resolve_cache_hit_alignment_tokens",
+        kv_cache_utils.resolve_cache_hit_alignment_tokens,
+    )
+    monkeypatch.setattr(
+        engine_core,
+        "resolve_cache_hit_alignment_tokens",
+        engine_core.resolve_cache_hit_alignment_tokens,
+    )
+    monkeypatch.setattr(fine_prefix, "_installed", False)
+    fine_prefix.patch_internal_dcp_fine_prefix_hits()
+    turn_on(monkeypatch, internal_dcp_fine_prefix=True)
+
+
+INTERNAL_DCP_GEOMETRIES = [
+    Geometry(
+        1024,
+        1024,
+        spec_blocks,
+        eagle,
+        budget,
+        retention,
+        attention_block=dcp * 1024,
+    )
+    for dcp in (2, 4)
+    for spec_blocks in (0, 1)
+    for eagle in (True, False)
+    for budget in (16384, 4096)
+    for retention in (0, None)
+]
+
+
+@pytest.mark.parametrize("geometry", INTERNAL_DCP_GEOMETRIES, ids=str)
+def test_internal_dcp_fine_prefix_worker_and_manager_agree(
+    scheduler_split, upstream_block_pool, internal_dcp_fine_prefix, geometry
+):
+    """Main-KV block D times the Mamba block with vLLM DCP size 1: the engine
+    core resolves one hit alignment, the hash block, for MambaManager and the
+    worker's checkpoint units, so every checkpoint lands in the block the
+    manager reserved at the boundary it keyed."""
+    lockstep = Lockstep(geometry, scheduler_split)
+    assert lockstep.manager.coordinator.enable_partial_hash_hits
+    assert lockstep.units.cache_hit_alignment_tokens == geometry.hash_block
+    assert lockstep.mamba.cache_hit_alignment_tokens == geometry.hash_block
+    for seed in range(2):
+        run_scenario(Lockstep(geometry, scheduler_split), seed)
