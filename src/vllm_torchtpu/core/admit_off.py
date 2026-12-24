@@ -140,11 +140,18 @@ def mismatched_fingerprints() -> list[str]:
 
 
 def starts_remote_load(request: Any) -> bool:
-    """Whether the connector would be asked for this request's remote KV."""
+    """Whether the connector would be asked for this request's remote KV.
+
+    The scheduler asks the connector about every request it admits;
+    ``admit_one`` then backs out unless the connector loads asynchronously.
+    The P/D proxy forwards the producer's own params, which carry no
+    ``do_remote_prefill``: only an explicit False rules a request out.
+    """
     params = request.kv_transfer_params
     return (
         isinstance(params, dict)
-        and bool(params.get("do_remote_prefill"))
+        and bool(params)
+        and params.get("do_remote_prefill", True) is not False
         and not params.get("_remote_kv_processed")
     )
 
