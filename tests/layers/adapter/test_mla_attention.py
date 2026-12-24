@@ -638,6 +638,96 @@ def test_mla_wrapper_forwards_the_shared_topk_buffer():
     assert kwargs["topk_indices_buffer"] is modules.topk_indices_buffer
 
 
+@pytest.mark.parametrize(
+    "dcp,pcp,model_type,source,window,tokens,scale,k_scale,eligible",
+    [
+        (1, 1, "glm_loop_text", "src", 128, 1024, 1 / 16, 1.0, True),
+        (2, 1, "glm_loop_text", "src", 128, 1024, 1 / 16, 1.0, False),
+        (1, 2, "glm_loop_text", "src", 128, 1024, 1 / 16, 1.0, False),
+        (1, 1, "glm_moe_dsa", "src", 128, 1024, 1 / 16, 1.0, False),
+        (1, 1, "glm_loop_text", None, 128, 1024, 1 / 16, 1.0, False),
+        (1, 1, "glm_loop_text", "src", 256, 1024, 1 / 16, 1.0, False),
+        (1, 1, "glm_loop_text", "src", 128, 48, 1 / 16, 1.0, False),
+        (1, 1, "glm_loop_text", "src", 128, 1024, 1 / 8, 1.0, False),
+        (1, 1, "glm_loop_text", "src", 128, 1024, 1 / 16, 0.5, False),
+    ],
+)
+def test_compact_window_trace(
+    dcp, pcp, model_type, source, window, tokens, scale, k_scale, eligible
+):
+    """Trace the registered unified op. DCP gathers all 64 heads too."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.kernels.mla import kv_cache_utils as kv
+    from vllm_torchtpu.kernels.mla.sparse import window_compact
+    from vllm_torchtpu.layers.core import attention_interface as interface
+
+    impl, layer, _, _ = _make_impl_and_layer(k_scale=k_scale)
+    impl.dcp_size = dcp
+    layer.layer_name = "model.layers.54.self_attn.attn"
+    layer.loop_source_layer_name = source
+    layer.scale = scale
+    text = SimpleNamespace(model_type=model_type, loop_cycles=2)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=dcp, prefill_context_parallel_size=pcp
+        ),
+        additional_config={"loop_kv_cache_swa": False},
+    )
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("x",))
+    ctx = SimpleNamespace(mesh=mesh, vllm_config=config)
+    spec = kv.SparseMLAKVCacheSpec.create(
+        kv.KVCacheType.UNIFIED, kv.KVCacheLayout.SPARSECORE, 1025, 1024, 576, 4, 64
+    )
+
+    def gather(q, *args, **kwargs):
+        return jnp.zeros_like(q), jnp.zeros(q.shape[:2], jnp.float32)
+
+    with (
+        patch.object(
+            attention_adapter, "get_vllm_model_wrapper_context", return_value=ctx
+        ),
+        patch.object(attention_adapter.pallas, "jax_op") as register,
+        patch.object(envs, "TPU_MLA_SPARSE_SPLIT_Q", None),
+        patch.object(envs, "TPU_SPARSE_MLA_CHUNK_TOKENS", None),
+        patch.object(interface, "sparse_mla_ragged_paged_attention", gather),
+        patch.object(
+            interface,
+            "update_sparse_mla_unified_kv_cache",
+            kv.update_sparse_mla_unified_kv_cache_jax,
+        ),
+        patch.object(
+            window_compact,
+            "compact_swa128_with_fallback",
+            wraps=window_compact.compact_swa128_with_fallback,
+        ) as compact,
+    ):
+        impl._build_sparse_mla_window_lse_op(layer, window)
+        layer.mla_kv_spec = (spec,)
+        unified = register.call_args_list[0]
+        assert unified.kwargs["donate_argnums"] == (0,)
+        shape = jax.ShapeDtypeStruct
+        cache, out, lse = jax.eval_shape(
+            unified.args[1],
+            shape(spec.shape, jnp.uint32),
+            shape((tokens, 64, 512), jnp.bfloat16),
+            shape((tokens, 64, 64), jnp.bfloat16),
+            shape((tokens, 512), jnp.float8_e4m3fn),
+            shape((tokens, 64), jnp.float8_e4m3fn),
+            shape((8,), jnp.int32),
+            shape((8192,), jnp.int32),
+            shape((9,), jnp.int32),
+            shape((3,), jnp.int32),
+        )
+    assert compact.called is eligible
+    assert cache.shape == spec.shape and cache.dtype == jnp.uint32
+    assert out.shape == (tokens, 64, 512) and out.dtype == jnp.bfloat16
+    assert lse.shape == (tokens, 64) and lse.dtype == jnp.float32
+
+
 @pytest.mark.parametrize("allowed", [None, False, True])
 def test_sparse_mla_op_reads_admission_when_traced(allowed):
     """The op is built before the KV cache is allocated, so it reads the

@@ -3223,6 +3223,24 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         if layer.kv_cache_quantized_dtype is not None:
             _, k_scale, _ = self._get_kv_scales(layer)
 
+        # DCP can gather the same 64 heads as single-rank attention. Its
+        # replicated window cache uses a different merge path.
+        parallel = getattr(config, "parallel_config", None)
+        model = getattr(config, "model_config", None)
+        text = getattr(model, "hf_text_config", None)
+        compact_window = (
+            self.dcp_size == 1
+            and getattr(parallel, "decode_context_parallel_size", None) == 1
+            and getattr(parallel, "prefill_context_parallel_size", None) == 1
+            and getattr(text, "model_type", None) in ("glm_loop", "glm_loop_text")
+            and getattr(text, "loop_cycles", None) == 2
+            and getattr(layer, "loop_source_layer_name", None) is not None
+            and window_size == 128
+            and gather_ring
+            and envs.TPU_MLA_SPARSE_SPLIT_Q is not False
+            and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+        )
+
         def core_u(
             kv_cache_u: jax.Array,
             ql_nope: jax.Array,
@@ -3255,11 +3273,14 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 skip_kv_update=False,
                 return_lse=True,
                 window_size=window_size,
+                allow_compact_window=compact_window,
             )
             return new_kv, out, lse
 
+        variant = "u_compact" if compact_window else "u"
+        layer_id = layer.layer_name.replace(".", "_")
         u_op = pallas.jax_op(
-            f"pallas::sparse_mla_window_lse_u_{layer.layer_name.replace('.', '_')}",
+            f"pallas::sparse_mla_window_lse_{variant}_{layer_id}",
             core_u,
             donate_argnums=(0,),
         )
