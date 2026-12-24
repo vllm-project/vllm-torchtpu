@@ -1972,7 +1972,7 @@ class TestTPURaidenConnectorScheduler:
         consumer.request_finished(first, [])
         consumer.on_new_request(third)
 
-        assert consumer._kv_params_admitted == {"dst-c"}
+        assert consumer._kv_params_admitted == {"dst-c": "wire-src"}
         assert consumer._stage3_active_source_req_ids == {"wire-src": "dst-c"}
 
     def test_stage3_consumer_page_mismatch_fails_only_that_load(self):
@@ -1990,6 +1990,27 @@ class TestTPURaidenConnectorScheduler:
         assert load.local_block_ids == [50]
         assert load.source_req_id == "wire-src"
         assert req.kv_transfer_params["_remote_kv_processed"]
+
+    def test_stage3_consumer_abort_ignores_a_client_rejected_marker(self):
+        """A client-sent rejected key does not stop an abort from releasing the
+        producer's registration, which would otherwise stay pinned until TTL."""
+        req = self._stage3_request(_tpu_kv_params_rejected="client")
+
+        with (
+            patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
+        ):
+            consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
+            consumer.on_new_request(req)
+            req.status = RequestStatus.FINISHED_ABORTED
+            consumer.request_finished(req, [])
+
+        load = consumer.reqs_to_load.pop("wire-dst")
+        assert load.release_only
+        assert not load.report_completion
+        assert (load.source_req_id, load.uuid) == ("wire-src", 997)
+        assert consumer.reqs_to_load == {}
+        assert consumer._kv_params_admitted == {}
+        assert consumer._stage3_active_source_req_ids == {}
 
     @pytest.mark.parametrize(
         "params",

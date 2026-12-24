@@ -1097,9 +1097,11 @@ class TPURaidenConnectorScheduler:
         # Decoder: prefill (source) req_id -> the admitted destination
         # req_id.
         self._stage3_active_source_req_ids: dict[str, str] = {}
-        # Decoder admission verdicts by req_id (rejections keep the reason).
-        # They live here, not in kv_transfer_params, which the client sends.
-        self._kv_params_admitted: set[ReqId] = set()
+        # Decoder admission verdicts by req_id. They live here, not in
+        # kv_transfer_params, which the client sends. An admitted request maps
+        # to the source req_id it bound; a rejected one keeps its reason, which
+        # stays inspectable after the warning is logged.
+        self._kv_params_admitted: dict[ReqId, str] = {}
         self._kv_params_rejected: dict[ReqId, str] = {}
         # Pipeline producer register-ahead state: the scheduled requests and
         # their per-group block tables as accumulated from scheduler output,
@@ -1221,7 +1223,8 @@ class TPURaidenConnectorScheduler:
         if reason is not None:
             self._reject_kv_transfer_params(request, params, reason)
             return False
-        self._kv_params_admitted.add(request.request_id)
+        # Validation normalized req_id and bound it to this request.
+        self._kv_params_admitted[request.request_id] = params["req_id"]
         return True
 
     def _validate_load_params(
@@ -1770,14 +1773,13 @@ class TPURaidenConnectorScheduler:
     ) -> tuple[bool, dict[str, Any] | None]:
         if not self.is_producer:
             params = request.kv_transfer_params
-            if request.request_id in self._kv_params_admitted:
-                self._kv_params_admitted.remove(request.request_id)
-                source_req_id = cast(dict[str, Any], params)["req_id"]
-                if (
-                    self._stage3_active_source_req_ids.get(source_req_id)
-                    == request.request_id
-                ):
-                    del self._stage3_active_source_req_ids[source_req_id]
+            source_req_id = self._kv_params_admitted.pop(request.request_id, None)
+            if (
+                source_req_id is not None
+                and self._stage3_active_source_req_ids.get(source_req_id)
+                == request.request_id
+            ):
+                del self._stage3_active_source_req_ids[source_req_id]
             rejected = self._kv_params_rejected.pop(request.request_id, None)
             if request.status != RequestStatus.FINISHED_LENGTH_CAPPED and (
                 isinstance(params, dict) and params.get("uuid") and rejected is None
