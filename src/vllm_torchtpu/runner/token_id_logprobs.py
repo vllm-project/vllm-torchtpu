@@ -315,6 +315,7 @@ def gather_logprobs(
     target_token_ids: torch.Tensor | None = None,
     valid_mask: torch.Tensor | None = None,
     use_custom: torch.Tensor | None = None,
+    normalize: bool = True,
 ) -> LogprobsTensors:
     """Gather exact FP32 logprobs for sampled tokens plus top-k and/or custom IDs.
 
@@ -323,7 +324,8 @@ def gather_logprobs(
     `include_topk`, `max_logprobs`, and the presence of `target_token_ids` are
     static compile-time switches inside each `@torch.compile(fullgraph=True)`
     wrapper. Accepts flat 1D (`stage_chunk_inputs`) or 2D custom-ID inputs and
-    reshapes inside XLA.
+    reshapes inside XLA. `normalize=False` (the `raw_logits` /
+    `processed_logits` modes) returns the gathered logits unnormalized in FP32.
     """
     num_rows = logits.shape[0]
     token_ids = sampled_tokens.reshape(num_rows, 1).to(torch.int64)
@@ -334,7 +336,11 @@ def gather_logprobs(
     # Only the [N, 1] normalizer is materialized in FP32; the upcast feeds
     # straight into the reduction and the FP32 subtraction is done on the
     # gathered [N, k] values rather than on a full-vocab log_softmax.
-    log_normalizers = torch.logsumexp(logits.to(torch.float32), dim=-1, keepdim=True)
+    log_normalizers = (
+        torch.logsumexp(logits.to(torch.float32), dim=-1, keepdim=True)
+        if normalize
+        else torch.zeros((num_rows, 1), dtype=torch.float32, device=logits.device)
+    )
 
     if target_token_ids is None:
         token_logprobs = token_logits.to(torch.float32) - log_normalizers

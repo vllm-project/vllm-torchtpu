@@ -373,3 +373,17 @@ def sample_masked(
     is_greedy = temperatures <= SAMPLING_EPS
     final_logits = torch.where(is_greedy, logits.to(noisy_logits.dtype), noisy_logits)
     return torch.argmax(final_logits, dim=-1, keepdim=True), masked_logits
+
+
+def reconstruct_processed_logits(
+    masked_logits: torch.Tensor,
+    apply_topk_topp: bool,
+) -> torch.Tensor:
+    """Replace MASKED_LOGIT_VALUE sentinels with -inf for processed_* logprobs."""
+    if not apply_topk_topp:
+        return masked_logits
+    return torch.where(
+        masked_logits <= MASKED_LOGIT_VALUE,
+        torch.full_like(masked_logits, float("-inf")),
+        masked_logits,
+    )
