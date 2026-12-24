@@ -702,6 +702,7 @@ def _build_fused_ep_moe_kernel(
     packed_scales=False,
     tail_barrier=True,
     presum_rows=False,
+    stacked=False,
 ):
     """Build the pallas_call and the function that invokes it. ``wire_dtype``:
     `host.weight_form`'s wire override (None: the format's own wire).
@@ -728,7 +729,14 @@ def _build_fused_ep_moe_kernel(
     ``presum_rows`` (a slab build on a bf16 word-row wire) adds each tile's
     partner rows (`host.shard_absorb_list`) into their absorbers' staged
     rows before the commit: each partner row is read back from the
-    contribution slab, where its expert's earlier visit committed it."""
+    contribution slab, where its expert's earlier visit committed it.
+
+    ``stacked``: the weights and their scale tables come as ``[L, ...]``
+    stacks of every layer's (the MK backbone layout,
+    layers/adapter/mkb_layout.py) and the invoking function takes this
+    layer's row (``layer``, int32[1]), one more scalar prefetch after the
+    others: the kernel reads ``ref.at[layer]`` in place, as
+    `kernels.stacked` does, so no slice copies a stack."""
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
             f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
@@ -1014,6 +1022,8 @@ def _build_fused_ep_moe_kernel(
         rank_sm = next(it)
         # absorb_n_sm[0]: how many entries the pre-sum list holds.
         absorb_n_sm = next(it) if presum_rows else None
+        # layer_sm[0]: the stacks' row this layer reads (`stacked`).
+        layer_sm = next(it) if stacked else None
 
         def count(row):
             """Close one count's reduction on the scalar core.
@@ -1054,6 +1064,13 @@ def _build_fused_ep_moe_kernel(
         w2b_hbm = next(it) if has_w2_bias else None
         absorb_words_hbm = next(it) if presum_rows else None
         absorb_ratio_hbm = next(it) if presum_rows else None
+        if stacked:
+            # This layer's row of each stack, before any view of it (the
+            # order the grouped matmul's stacked weights take, gmm_v2).
+            row = layer_sm[0]
+            w1_hbm, w2_hbm = w1_hbm.at[row], w2_hbm.at[row]
+            if has_scales:
+                w1s_hbm, w2s_hbm = w1s_hbm.at[row], w2s_hbm.at[row]
         if rhs_packed4:
             # Packed-u32 weight stream: the four-bit [G, K, N] refs viewed as
             # [G, K//8, N] uint32, so the DMA moves half the bytes.
@@ -2575,12 +2592,13 @@ def _build_fused_ep_moe_kernel(
             f"{f'_r{rung_count}' if rung_count else ''}"
             f"{'' if tail_barrier else '_notail'}"
             f"{'_presum' if presum_rows else ''}"
+            f"{'_stacked' if stacked else ''}"
             f"_g{g_local}_c{capacity}_nb{nbuf}"
         )
         return pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=N_PREFETCH + int(presum_rows),
+                num_scalar_prefetch=N_PREFETCH + int(presum_rows) + int(stacked),
                 in_specs=[hbm] * n_inputs,
                 out_specs=[hbm] * len(out_shape),
                 scratch_shapes=tuple(scratch),
@@ -2615,11 +2633,13 @@ def _build_fused_ep_moe_kernel(
         counts,
         rank,
         absorb=None,
+        layer=None,
     ):
         """The served ragged transport form; returns arrivals and scales.
 
         absorb = (entries, words, ratios) is `host.shard_absorb_list`'s,
-        exactly where the build pre-sums."""
+        exactly where the build pre-sums; layer (int32[1]) the stacks' row,
+        exactly where the build is `stacked`."""
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
         # activation scale slab in the dense lane-block view
@@ -2682,6 +2702,12 @@ def _build_fused_ep_moe_kernel(
             if presum_rows
             else ((), ())
         )
+        if (layer is not None) != stacked:
+            raise ValueError(
+                f"the kernel was built with stacked={stacked} and the layer row "
+                f"is {'present' if layer is not None else 'absent'}"
+            )
+        layer_row = (layer.reshape(1).astype(jnp.int32),) if stacked else ()
         call = make_call(recv_rows)
         res = call(
             *tables,
@@ -2691,6 +2717,7 @@ def _build_fused_ep_moe_kernel(
             counts.astype(jnp.int32),
             rank.astype(jnp.int32),
             *absorb_n,
+            *layer_row,
             token_gather.astype(jnp.int32),
             act_q_gathered.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
             *act_scale_arg,

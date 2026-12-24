@@ -350,6 +350,7 @@ def fused_ep_moe_v2(
     agq_min_local_tokens=AGQ_MIN_LOCAL_TOKENS,
     one_scatter=False,
     small_exchange=False,
+    layer=None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -445,6 +446,10 @@ def fused_ep_moe_v2(
     synchronous all-reduce of the zero-padded payload, while a shard's
     payload fits `SMALL_EXCHANGE_MAX_BYTES`. Same bytes, in mesh order
     (shard i's payload from `rank` i).
+    layer (int32[1], stage "fused") says w1, w2 and their scales are
+    ``[L, ...]`` stacks of every layer's (the MK backbone layout), sharded
+    over the mesh axis on their expert dim, and names this layer's row,
+    which the kernel reads in place (its ``stacked`` build).
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -484,9 +489,14 @@ def fused_ep_moe_v2(
         )
     if (w1_scale is None) != (w2_scale is None):
         raise ValueError("both weight scales are supplied together or neither is")
+    stacked = layer is not None
+    if stacked and stage != "fused":
+        raise ValueError(f"stacked weights take stage 'fused'; got {stage!r}")
+    # Each stacked operand's own layer shape: the stack row the kernel reads.
+    lead = 1 if stacked else 0
     T, hidden = x.shape
-    e_total = w1.shape[0]
-    inter = w1.shape[2] // 2
+    e_total = w1.shape[lead]
+    inter = w1.shape[lead + 2] // 2
     # Where the weight scales' layout is fixed: [E, N] per output channel,
     # [E, blocks, N] per contraction block, which is what the kernel's own
     # operands are. The scales are constants of the weights, so whatever
@@ -501,8 +511,12 @@ def fused_ep_moe_v2(
             ("w1_scale", w1_scale, 2 * inter),
             ("w2_scale", w2_scale, hidden),
         ):
-            want = (e_total, s.shape[1], 1, n // 2)
-            if s.dtype != jnp.int32 or s.ndim != 4 or tuple(s.shape) != want:
+            want = (e_total, s.shape[lead + 1], 1, n // 2)
+            if (
+                s.dtype != jnp.int32
+                or s.ndim != 4 + lead
+                or tuple(s.shape[lead:]) != want
+            ):
                 raise ValueError(
                     f"packed {name} {s.dtype}{tuple(s.shape)} is not the "
                     f"bf16-pair form int32{want}"
@@ -513,7 +527,7 @@ def fused_ep_moe_v2(
             ("w1_scale", w1_scale, 2 * inter),
             ("w2_scale", w2_scale, hidden),
         ):
-            if s.ndim != ndim or s.shape[0] != e_total or s.shape[-1] != n:
+            if s.ndim != ndim + lead or s.shape[lead] != e_total or s.shape[-1] != n:
                 want = (e_total, "blocks", n) if ndim == 3 else (e_total, n)
                 raise ValueError(
                     f"{name} layout {tuple(s.shape)} is not the "
@@ -645,6 +659,7 @@ def fused_ep_moe_v2(
         # Passed only when not default, so default builds keep their cache key.
         **({} if tail_barrier else {"tail_barrier": False}),
         **({"presum_rows": True} if presum_rows else {}),
+        **({"stacked": True} if stacked else {}),
     )
 
     layout = _exchange_layout(
@@ -800,6 +815,7 @@ def fused_ep_moe_v2(
         w2s_l,
         bias_it,
         out_dtype,
+        layer_l=None,
     ):
         """Plan, kernel and combine over the gathered rows and payload."""
         me = rank_l[0, 0]
@@ -996,6 +1012,7 @@ def fused_ep_moe_v2(
             counts=counts,
             rank=rank_l,
             **({} if absorb is None else {"absorb": absorb}),
+            **({} if layer_l is None else {"layer": layer_l}),
         )
 
         # The destination's own table: one arrival row per selection slot.
@@ -1045,6 +1062,9 @@ def fused_ep_moe_v2(
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
+        layer_l = None
+        if stacked:  # the layer row rides last
+            *scales_gating_biases, layer_l = scales_gating_biases
         w1s_l, w2s_l, gate_l, hash_l, score_bias_l, x_scale_l, bias_it = (
             unpack_operands(scales_gating_biases)
         )
@@ -1069,6 +1089,7 @@ def fused_ep_moe_v2(
             w2s_l,
             bias_it,
             jnp.bfloat16 if has_x_scale else x_l.dtype,
+            layer_l,
         )
 
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
@@ -1138,8 +1159,12 @@ def fused_ep_moe_v2(
     score_bias_args = (score_bias,) if has_score_bias else ()
     hash_args = (hash_topk_ids,) if has_hash_ids else ()
     x_scale_args = (x_scale,) if has_x_scale else ()
+    # A stack's expert dim is its second: the mesh axis splits that.
+    w_spec = P(None, ax) if stacked else P(ax)
     in_specs = (
-        (P(ax),) * (5 + len(scale_args) + len(hash_args))
+        (P(ax), P(ax), w_spec, w_spec)
+        + (w_spec,) * len(scale_args)
+        + (P(ax),) * (1 + len(hash_args))
         + (P(),) * len(score_bias_args)
         + (P(ax),) * (len(x_scale_args) + len(bias_args))
     )
@@ -1155,6 +1180,9 @@ def fused_ep_moe_v2(
     if routed is not None:
         args += tuple(routed)
         in_specs += (P(ax),) * len(routed)
+    if stacked:
+        args += (layer,)
+        in_specs += (P(),)
     NS = jax.sharding.NamedSharding
     args = tuple(jax.device_put(a, NS(mesh, sp)) for a, sp in zip(args, in_specs))
     # local_fn closes over config-static values only -- the per-call data
@@ -1200,6 +1228,7 @@ def fused_ep_moe_v2(
         fence_scatters,
         bool(one_scatter),
         bool(small_exchange),
+        stacked,
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),

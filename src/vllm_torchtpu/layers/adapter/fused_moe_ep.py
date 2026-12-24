@@ -1028,18 +1028,26 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
     as they are, widened in the kernel, `_sp_block_scales`), redundant slots
     included, ships the results back on a bf16 wire and requantizes each
     weight chunk to e4m3 per column (`fused_ep_moe_v2`'s ``fp4_colscale``),
-    as the grouped matmul's fp8 x fp8 prefill path does.
+    as the grouped matmul's fp8 x fp8 prefill path does. Under the MK
+    backbone layout (TPU_MINIMAX_M3_MK_BACKBONE, `mkb_layout.ep_row`) it
+    takes the ``[L, ...]`` expert stacks and the layer's row, which the
+    kernel reads in place (bf16-pair scales only: widening an f32 table's
+    stack to the kernel's layout would copy it on every call).
     """
     from vllm.distributed import get_tp_group
 
     from vllm_torchtpu.distributed import pallas_all_reduce
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
-    from vllm_torchtpu.layers.adapter import moe_routing
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+    from vllm_torchtpu.layers.adapter import mkb_layout, moe_routing
 
     armed = pallas_all_reduce.armed_for(get_tp_group().ranks)
+    w13, w2, w13_scale, _ = mkb_layout.ep_operands(layer)
+    stacked = mkb_layout.ep_row(layer) is not None
+    lead = 1 if stacked else 0
     if (
         not layer.moe_config.moe_parallel_config.use_ep
-        or layer.w13_weight.dtype != torch.float4_e2m1fn_x2
+        or w13.dtype != torch.float4_e2m1fn_x2
         or armed is None
         or not armed.rank_ordered
     ):
@@ -1049,10 +1057,10 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         )
         return None
     mesh = armed.mesh
-    hidden = layer.w13_weight.shape[1]
-    inter = layer.w2_weight.shape[1]
+    hidden = w13.shape[lead + 1]
+    inter = w2.shape[lead + 1]
     topk = layer.moe_config.experts_per_token
-    slots = layer.w13_weight.shape[0] * mesh.shape[EP_AXIS_NAME]
+    slots = w13.shape[lead] * mesh.shape[EP_AXIS_NAME]
     needed_smem = _SMEM_OVERHEAD_BYTES + token_gather_smem_bytes(_SP_TILE_M)
     # The largest step that pre-sums sizes its list: the scheduler's cap
     # (unknown: 0), within the stride presum_supported accepts.
@@ -1067,7 +1075,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             "Fused EP SP MoE not engaged: %d B of SMEM needed", needed_smem
         )
         return None
-    rhs_qb = hidden // layer.w13_weight_scale.shape[1]
+    rhs_qb = hidden // w13_scale.shape[lead + 1]
     # The kernel rescores the picks from the logits, which equals the
     # caller's weights only for a plain top-k router.
     reason = _unsupported_routing_reason(layer, supplies_hash_ids=True)
@@ -1077,6 +1085,8 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         reason = f"weight block {rhs_qb} is not one the four-bit kernel takes"
     if reason is None and moe_routing._SIMULATION_STRATEGY is not None:
         reason = "VLLM_MOE_ROUTING_SIMULATION_STRATEGY is set"
+    if reason is None and stacked and not scale_pairs.is_packed(w13_scale):
+        reason = "stacked experts need bf16-pair scales (MOE_REQUANTIZE_SCALE_DTYPE)"
     if reason is not None:
         logger.warning_once("Fused EP SP MoE not engaged: %s", reason)
         return None
@@ -1089,25 +1099,28 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
     # MiniMax-M3.1 8192-token prefill steps.
     small_exchange = armed.gather_op is not None
     spec, whole = PartitionSpec(EP_AXIS_NAME), PartitionSpec()
+    # A stack's expert dim is its second (`mkb_layout`).
+    w_spec = PartitionSpec(None, EP_AXIS_NAME) if stacked else spec
 
     # Operands in the order the shared-in-combine SP path first reads the
     # module tensors after its router (minimax_m3 moe.py `sp_ep`): padding
     # mask, replica table, w13, w2, their scales, experts_start; the table and
     # experts_start are unread here.
-    def moe(
-        x: jax.Array,
-        x_scale: jax.Array,
-        gating: jax.Array,
-        slot_ids: jax.Array,
-        is_padding: jax.Array,
-        rx_table: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        experts_start: jax.Array,
-        rank: jax.Array,
-    ) -> jax.Array:
+    def run(
+        x,
+        x_scale,
+        gating,
+        slot_ids,
+        is_padding,
+        rx_table,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        experts_start,
+        rank,
+        layer_row,
+    ):
         del rx_table, experts_start
         # Rows may come as [T, H / 128, 128] (`fused_moe_ep_sp`): the kernel's
         # own view of them, which this reshape and its inverse in the layer
@@ -1160,6 +1173,70 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             # third with the TensorCore waiting in front of the kernel.
             one_scatter=True,
             small_exchange=small_exchange,
+            layer=layer_row,
+        )
+
+    # jax_op reads the op's schema from the annotations: one signature per
+    # layout, the stacked one taking the layer's row last.
+    def moe(
+        x: jax.Array,
+        x_scale: jax.Array,
+        gating: jax.Array,
+        slot_ids: jax.Array,
+        is_padding: jax.Array,
+        rx_table: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        experts_start: jax.Array,
+        rank: jax.Array,
+    ) -> jax.Array:
+        return run(
+            x,
+            x_scale,
+            gating,
+            slot_ids,
+            is_padding,
+            rx_table,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            experts_start,
+            rank,
+            None,
+        )
+
+    def moe_stacked(
+        x: jax.Array,
+        x_scale: jax.Array,
+        gating: jax.Array,
+        slot_ids: jax.Array,
+        is_padding: jax.Array,
+        rx_table: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        experts_start: jax.Array,
+        rank: jax.Array,
+        layer_row: jax.Array,
+    ) -> jax.Array:
+        return run(
+            x,
+            x_scale,
+            gating,
+            slot_ids,
+            is_padding,
+            rx_table,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            experts_start,
+            rank,
+            layer_row,
         )
 
     key = (
@@ -1170,16 +1247,18 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         scoring_fn,
         routed_scale,
         sharded_plan,
+        stacked,
     )
     op = _SP_OPS.get(key)
     if op is None:
         op = jax_op(
             f"{FUSED_MOE_EP_OP_NAME}_sp_{len(_SP_OPS)}",
-            moe,
+            moe_stacked if stacked else moe,
             mesh=mesh,
             input_partition_specs=(spec, spec, spec, spec, whole, whole)
-            + (spec,) * 4
-            + (whole, spec),
+            + (w_spec,) * 4
+            + (whole, spec)
+            + ((whole,) if stacked else ()),
             output_partition_specs=spec,
         )
         op.register_fake(
@@ -1192,15 +1271,16 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         _SP_OPS[key] = op
     logger.info_once(
         "Fused EP SP MoE armed | hidden=%d slots=%d topk=%d rhs_qb=%d act=%s "
-        "scoring=%s routed_scale=%s sharded_plan=%s",
+        "scoring=%s routed_scale=%s sharded_plan=%s stacked=%s",
         hidden,
-        layer.w13_weight.shape[0] * mesh.shape[EP_AXIS_NAME],
+        slots,
         topk,
         rhs_qb,
         activation,
         scoring_fn,
         routed_scale,
         sharded_plan,
+        stacked,
     )
     return op
 
@@ -1286,7 +1366,7 @@ def fused_moe_ep_sp(
     from vllm.distributed import get_tp_group
 
     from vllm_torchtpu.distributed import pallas_all_reduce
-    from vllm_torchtpu.layers.adapter import moe_redundant
+    from vllm_torchtpu.layers.adapter import mkb_layout, moe_redundant
 
     device = rows.device
     state = token_padding._padding_state
@@ -1305,6 +1385,8 @@ def fused_moe_ep_sp(
     start = getattr(layer, "_experts_start", None)
     if start is None:
         start = torch.zeros((), dtype=torch.int32, device=device)
+    # The layer's tensors, or the MK backbone's [L, ...] stacks and its row.
+    stacked = mkb_layout.ep_row(layer) is not None
     return op(
         rows,
         row_scale,
@@ -1312,12 +1394,10 @@ def fused_moe_ep_sp(
         slot_ids,
         is_padding,
         rx,
-        layer.w13_weight,
-        layer.w2_weight,
-        layer.w13_weight_scale,
-        layer.w2_weight_scale,
+        *mkb_layout.ep_operands(layer),
         start,
         pallas_all_reduce.armed_rank(get_tp_group().ranks),
+        *((mkb_layout.layer_operand(layer),) if stacked else ()),
     )
 
 

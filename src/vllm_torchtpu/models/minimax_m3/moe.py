@@ -501,8 +501,6 @@ class MiniMaxM3MoE(nn.Module):
             # A permuted layer whose router still emits logical ids would
             # need the per-step id gather (`moe_permute.to_physical`).
             return "the router emits logical ids of a permuted layer"
-        if mkb_layout.ep_row(routed) is not None:
-            return "the experts are MK backbone [L, ...] stacks"
         op = fused_moe_ep.prebuild_fused_moe_ep_sp(
             routed, routed.quant_method._tpu_activation_str
         )
