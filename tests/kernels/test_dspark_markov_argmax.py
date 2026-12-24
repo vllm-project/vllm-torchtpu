@@ -231,3 +231,29 @@ def test_fast_is_bitwise(rows, monkeypatch):
     finally:
         mk._call_fast.cache_clear()
     assert not np.array_equal(faulty, ref), "the fault went unseen"
+
+
+def test_score_keys_pick_the_pair_winner():
+    """The fast kernel's key exchange (`score_key` / `key_fields`, rows up to
+    KEY_EXCHANGE_MAX_ROWS) picks the same winner as the pair exchange: the
+    largest f32 score, equal scores (-0 == +0, -inf ties included) to the
+    lowest global id, whatever the order of the shards' starts."""
+    rng = np.random.default_rng(7)
+    vs = 25008
+    vals = np.array([-np.inf, -3.0, -0.0, 0.0, 0.5, 2.0, 7.0], np.float32)
+    for trial in range(200):
+        starts = rng.permutation(N) * vs
+        score = jnp.asarray(rng.choice(vals, size=(N, 16)), jnp.bfloat16)
+        score = score.astype(jnp.float32)
+        col = jnp.asarray(rng.integers(0, mk.padded_vocab(vs), size=(N, 16)))
+        key = mk.score_key(score, col.astype(jnp.float32))
+        order, gid = mk.key_fields(key, jnp.asarray(starts)[:, None])
+        bo, bg = order[0], gid[0]
+        wm, wi = score[0], col[0] + starts[0]
+        for s in range(1, N):
+            better = (order[s] > bo) | ((order[s] == bo) & (gid[s] < bg))
+            bo, bg = jnp.where(better, order[s], bo), jnp.where(better, gid[s], bg)
+            ci = col[s] + starts[s]
+            take = (score[s] > wm) | ((score[s] == wm) & (ci < wi))
+            wm, wi = jnp.where(take, score[s], wm), jnp.where(take, ci, wi)
+        np.testing.assert_array_equal(np.asarray(bg), np.asarray(wi), err_msg=str(trial))
