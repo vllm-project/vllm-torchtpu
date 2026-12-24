@@ -725,6 +725,7 @@ def _random_rejection_sample_with_segment_impl(
     apply_top_k: bool = True,
     row_split_rank: torch.Tensor | None = None,
     row_split_tp: int = 1,
+    gathered_split_rows: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch.
 
@@ -733,6 +734,10 @@ def _random_rejection_sample_with_segment_impl(
     recover from the residual max(0, p - q). Without it the draft is treated
     as one-hot at x: accept iff u < p(x), recover from p with x removed.
     Both are exact for the target distribution p.
+
+    ``gathered_split_rows``: `_split_verify_rows`'s result, already
+    all-gathered by the caller (`_random_rejection_sample_keyed_impl` with a
+    split bonus block); the row split then gathers nothing itself.
     """
     total_tokens = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
@@ -758,19 +763,21 @@ def _random_rejection_sample_with_segment_impl(
     if row_split_rank is not None and draft_probs is None:
         if synthetic_mode and not full_sampler:
             raise ValueError("TPU_SPEC_VERIFY_ROW_SPLIT needs the full verify work")
-        split_rows = _split_verify_rows(
-            target_logits,
-            draft_token_ids,
-            temperatures,
-            top_k,
-            top_p,
-            recover_u,
-            row_split_rank,
-            row_split_tp,
-            topk_candidates,
-            apply_topk_topp,
-            apply_top_k,
-        )
+        split_rows = gathered_split_rows
+        if split_rows is None:
+            split_rows = _split_verify_rows(
+                target_logits,
+                draft_token_ids,
+                temperatures,
+                top_k,
+                top_p,
+                recover_u,
+                row_split_rank,
+                row_split_tp,
+                topk_candidates,
+                apply_topk_topp,
+                apply_top_k,
+            )
     kernel_recovered = None
     if synthetic_mode:
         # The schedule alone decides acceptance.
@@ -1114,12 +1121,35 @@ def _split_verify_rows(
         apply_topk_topp,
         apply_top_k,
     )
-    gathered = tp_all_gather(words, dim=0)  # [rows, 3], rows in rank order
+    return _verify_words_split(tp_all_gather(words, dim=0))
+
+
+def _verify_words_split(
+    gathered: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`_split_verify_rows`'s results from the gathered ``[rows, 3]`` words
+    (rows in rank order)."""
     return (
         gathered[:, 0],
         gathered[:, 1],
         gathered[:, 2].contiguous().view(torch.float32),
     )
+
+
+def _gather_rank_blocks(*blocks: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """``tp_all_gather(block, dim=0)`` of each 32-bit block, as one all-gather
+    of every block's words packed into one row per rank: the same rank-ordered
+    concatenations, one collective launch instead of one per block."""
+    from vllm_torchtpu.distributed.pallas_all_reduce import tp_all_gather
+
+    packed = torch.cat([b.reshape(1, -1) for b in blocks], dim=1)
+    gathered = tp_all_gather(packed, dim=0)  # [tp, words]
+    out = []
+    start = 0
+    for b in blocks:
+        out.append(gathered[:, start : start + b.numel()].reshape(-1, *b.shape[1:]))
+        start += b.numel()
+    return tuple(out)
 
 
 def _verify_rows_block(
@@ -2105,6 +2135,36 @@ def _sample_bonus_block(
     `sample_bonus`; the ranks then all-gather the tokens in rank order."""
     from vllm_torchtpu.distributed.pallas_all_reduce import tp_all_gather
 
+    tokens = _bonus_block_tokens(
+        bonus_block,
+        req_temperatures,
+        req_top_k,
+        req_top_p,
+        rng_counter,
+        rank,
+        tp,
+        topk_candidates,
+        apply_topk_topp,
+        apply_top_k,
+    )
+    gathered = tp_all_gather(tokens.to(torch.int32), dim=0)  # [reqs, 1]
+    return gathered.view(-1).to(tokens.dtype)
+
+
+def _bonus_block_tokens(
+    bonus_block: torch.Tensor,
+    req_temperatures: torch.Tensor,
+    req_top_k: torch.Tensor,
+    req_top_p: torch.Tensor,
+    rng_counter: torch.Tensor,
+    rank: torch.Tensor | None,
+    tp: int,
+    topk_candidates: int,
+    apply_topk_topp: bool,
+    apply_top_k: bool,
+) -> torch.Tensor:
+    """The rank-local half of `_sample_bonus_block`: block ``rank``'s
+    ``[reqs / tp, 1]`` int64 bonus tokens, before the all-gather."""
     per_rank = bonus_block.shape[0]
     num_reqs = req_temperatures.shape[0]
     if rank is None or per_rank * tp != num_reqs:
@@ -2130,8 +2190,7 @@ def _sample_bonus_block(
             apply_topk_topp,
             apply_top_k,
         )  # [per_rank, 1] int64
-    gathered = tp_all_gather(tokens.to(torch.int32), dim=0)  # [reqs, 1]
-    return gathered.view(-1).to(tokens.dtype)
+    return tokens
 
 
 def _random_rejection_sample_keyed_impl(
@@ -2169,11 +2228,17 @@ def _random_rejection_sample_keyed_impl(
     (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD); the streams are drawn over every
     verify row (the draft ids'). ``bonus_logits`` may likewise hold only
     this rank's block of the padded_num_reqs bonus rows
-    (TPU_SPEC_VERIFY_ROW_SPLIT_BONUS): the block samples on its rows' keys
-    and the bonus tokens are all-gathered."""
+    (TPU_SPEC_VERIFY_ROW_SPLIT_BONUS): the block samples on its rows' keys,
+    and its tokens and the verify rows' results share one all-gather."""
     num_rows = draft_token_ids.shape[0]
+    accept_u = keyed_row_uniform(stream_keys(rng_counter, num_rows, STREAM_ACCEPT))
+    recover_keys = stream_keys(rng_counter, num_rows, STREAM_RECOVER)
+    row_temperatures, row_top_k, row_top_p = _segment_take(
+        segment_ids, req_temperatures, req_top_k, req_top_p
+    )
+    gathered_split_rows = None
     if bonus_logits.shape[0] != req_temperatures.shape[0]:
-        bonus_token_ids = _sample_bonus_block(
+        bonus_tokens = _bonus_block_tokens(
             bonus_logits,
             req_temperatures,
             req_top_k,
@@ -2185,6 +2250,26 @@ def _random_rejection_sample_keyed_impl(
             apply_topk_topp,
             apply_top_k,
         )
+        # A bonus block implies the verify row split (its rank): the rows'
+        # words, as `_split_verify_rows` computes them, ride the same gather.
+        words = _verify_rows_block(
+            target_logits,
+            draft_token_ids.to(torch.int64),
+            row_temperatures,
+            row_top_k,
+            row_top_p,
+            recover_keys,
+            row_split_rank,
+            row_split_tp,
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        )
+        gathered_words, gathered_bonus = _gather_rank_blocks(
+            words, bonus_tokens.to(torch.int32)
+        )
+        gathered_split_rows = _verify_words_split(gathered_words)
+        bonus_token_ids = gathered_bonus.view(-1).to(bonus_tokens.dtype)
     else:
         bonus_u = keyed_uniform(
             stream_keys(rng_counter, bonus_logits.shape[0], STREAM_BONUS),
@@ -2200,11 +2285,6 @@ def _random_rejection_sample_keyed_impl(
             apply_topk_topp,
             apply_top_k,
         ).view(-1)
-    accept_u = keyed_row_uniform(stream_keys(rng_counter, num_rows, STREAM_ACCEPT))
-    recover_keys = stream_keys(rng_counter, num_rows, STREAM_RECOVER)
-    row_temperatures, row_top_k, row_top_p = _segment_take(
-        segment_ids, req_temperatures, req_top_k, req_top_p
-    )
     out = _random_rejection_sample_with_segment_impl(
         draft_token_ids,
         target_logits,
@@ -2226,6 +2306,7 @@ def _random_rejection_sample_keyed_impl(
         apply_top_k,
         row_split_rank,
         row_split_tp,
+        gathered_split_rows,
     )
     return out, rng_counter + 1
 

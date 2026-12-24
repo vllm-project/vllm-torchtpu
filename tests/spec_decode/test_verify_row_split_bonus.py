@@ -126,6 +126,41 @@ def test_bonus_split_with_gathered_target():
         assert torch.equal(out, expected)
 
 
+@pytest.mark.parametrize("rows,reqs", [(32, 8), (256, 32)], ids=["T32", "T256"])
+def test_bonus_split_gathers_once(rows, reqs):
+    """The bonus block's tokens and the verify rows' words share one
+    all-gather per rank (one row of int32 words), with the tokens unchanged."""
+    batch = _padded_served_batch(rows, reqs, seed=5)
+    expected, _ = rs._random_rejection_sample_keyed_impl(**batch)
+    state, stub = _gather_stubs()
+    shapes = []
+
+    def counted(x, dim=0):
+        shapes.append((state["mode"], tuple(x.shape), x.dtype))
+        return stub(x, dim)
+
+    for mode in ("record", "gather"):
+        state["mode"] = mode
+        with mock.patch.object(pallas_all_reduce, "tp_all_gather", counted):
+            for r in range(TP):
+                state["rank"], state["call"] = r, 0
+                t, b = rows // TP, reqs // TP
+                out, _ = rs._random_rejection_sample_keyed_impl(
+                    **dict(
+                        batch,
+                        target_logits=batch["target_logits"][r * t : (r + 1) * t],
+                        bonus_logits=batch["bonus_logits"][r * b : (r + 1) * b],
+                    ),
+                    row_split_rank=torch.tensor([r], dtype=torch.int32),
+                    row_split_tp=TP,
+                )
+                if mode == "gather":
+                    assert torch.equal(out, expected), r
+    words = (rows // TP) * 3 + reqs // TP
+    one_row = (1, words), torch.int32
+    assert shapes == [(m, *one_row) for m in ("record", "gather") for _ in range(TP)]
+
+
 def test_bonus_block_keys_are_the_full_draw_rows():
     """A rank's bonus uniforms are rows of the full keyed bonus draw."""
     vocab, reqs = 4096, 32
