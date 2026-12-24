@@ -29,7 +29,8 @@ to build only the buckets its guards accept, and a bucket it refuses is compiled
 by a later trace and handed back through :class:`BucketExecutables`. The graph
 that stays live therefore ends up with one executable per bucket.
 
-Nothing here runs at serving time: dispatch stays vLLM's own
+Nothing here runs at serving time beyond a positional reorder of a handed-over
+bucket's arguments: dispatch stays vLLM's own
 (``PiecewiseBackend.__call__`` picks ``range_entries[Range(n, n)].runnable``),
 and each bucket is still compiled exactly once, so the number of TPU programs --
 each holding an HBM program region for the life of the process -- is unchanged.
@@ -45,7 +46,9 @@ ShapeEnv, vLLM drops that guard, and nothing here can see it.
 from __future__ import annotations
 
 import contextlib
+import operator
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -81,19 +84,22 @@ class _UncompiledRunnable:
 # ---------------------------------------------------------------------------
 
 
+def _placeholder_nodes(graph: fx.GraphModule) -> list[fx.Node]:
+    nodes = []
+    for node in graph.graph.nodes:
+        if node.op != "placeholder":
+            break
+        nodes.append(node)
+    return nodes
+
+
 def _placeholder_value(node: fx.Node) -> Any:
     return node.meta.get("example_value", node.meta.get("val"))
 
 
 def _placeholder_values(graph: fx.GraphModule) -> list[Any]:
-    values = []
-    for node in graph.graph.nodes:
-        if node.op != "placeholder":
-            break
-        value = _placeholder_value(node)
-        if value is not None:
-            values.append(value)
-    return values
+    values = (_placeholder_value(node) for node in _placeholder_nodes(graph))
+    return [value for value in values if value is not None]
 
 
 def trace_shape_env(graph: fx.GraphModule) -> Any | None:
@@ -161,23 +167,108 @@ def unsupported_reason(shape_env: Any, size: int) -> str | None:
     return None
 
 
-def _signature(graph: fx.GraphModule) -> tuple:
-    """The submodule input list a handed-over runnable has to match.
+def _meta_entry(value: Any) -> Any:
+    """A placeholder's dtype and shape, comparable across traces.
 
     Symbolic dims compare as "?", so the token dimension matches across traces
     but a structural difference -- a split graph whose subgraph takes one chunk
     in one variant and two in another -- does not.
     """
+    if value is None:
+        return None
+    if not isinstance(value, torch.Tensor):
+        return type(value).__name__
+    dims = tuple("?" if isinstance(d, torch.SymInt) else int(d) for d in value.shape)
+    return (str(value.dtype), dims)
 
-    def shape(value: Any) -> Any:
-        if not isinstance(value, torch.Tensor):
-            return type(value).__name__
-        dims = tuple(
-            "?" if isinstance(d, torch.SymInt) else int(d) for d in value.shape
-        )
-        return (str(value.dtype), dims)
 
-    return tuple(shape(value) for value in _placeholder_values(graph))
+def _signature(graph: fx.GraphModule) -> tuple:
+    """The submodule input list, by dtype and shape."""
+    return tuple(_meta_entry(value) for value in _placeholder_values(graph))
+
+
+def _input_key(node: fx.Node, position: int) -> str:
+    """The key that identifies a placeholder across two traces of one model.
+
+    Dynamo derives the name of a tensor graph input from its source, for
+    example ``l_self_parameters_w1_`` for ``self.w1``, so the same name means
+    the same tensor in both traces, and such an input is matched by name.
+    Dynamo marks these placeholders with ``meta["tensor_dict"]``.
+
+    Every other placeholder is matched by position, because its name does not
+    identify its value. ``split_module`` names a subgraph input that carries an
+    intermediate value after the node that produced it, and Dynamo numbers
+    unnamed results with a counter. For example, if trace A computes
+    ``x @ w1`` and then ``x @ w2``, and trace B computes them in the other
+    order, then ``matmul`` is ``x @ w1`` in trace A and ``x @ w2`` in trace B.
+
+    Args:
+        node: A placeholder of the submodule.
+        position: The index of the placeholder in the argument list.
+
+    Returns:
+        The placeholder name for a Dynamo tensor graph input. Otherwise the
+        name followed by its position, for example ``"matmul (input 2)"``.
+    """
+    if "tensor_dict" in node.meta:
+        return node.name
+    return f"{node.name} (input {position})"
+
+
+def _handover_inputs(graph: fx.GraphModule) -> tuple[tuple[str, Any], ...]:
+    """The submodule's arguments in call order, by key, dtype and shape.
+
+    A handed-over runnable takes its arguments positionally, and two traces of
+    one model may lift the same graph inputs in a different order. Inputs are
+    therefore matched by the keys that :func:`_input_key` returns. A graph
+    input may move to another position, and every other input has to stay
+    where it is.
+    """
+    return tuple(
+        (_input_key(node, i), _meta_entry(_placeholder_value(node)))
+        for i, node in enumerate(_placeholder_nodes(graph))
+    )
+
+
+def _input_permutation(
+    stored: Sequence[tuple[str, Any]], current: Sequence[tuple[str, Any]]
+) -> list[int] | None:
+    """Where each stored argument sits in ``current``; None unless a reordering."""
+    position = {entry: i for i, entry in enumerate(current)}
+    perm = [position.get(entry) for entry in stored]
+    if len(stored) != len(current) or None in perm:
+        return None
+    return perm
+
+
+def _signature_delta(stored: Sequence[Any], current: Sequence[Any]) -> str:
+    """The inputs only one of two traces takes, most frequent first."""
+
+    def render(counts: Counter) -> str:
+        if not counts:
+            return "nothing"
+        by_count = sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0])))
+        return ", ".join(f"{count}x {item}" for item, count in by_count)
+
+    return (
+        f"{len(stored)} inputs vs {len(current)}. "
+        f"Only in the earlier trace: {render(Counter(stored) - Counter(current))}. "
+        f"Only in this one: {render(Counter(current) - Counter(stored))}"
+    )
+
+
+def _handover_error(key: str, delta: str) -> ShapeSpecializationError:
+    return ShapeSpecializationError(
+        f"{key} was compiled by another trace of this model whose inputs "
+        f"differ beyond a reordering ({delta}). Either the graph is split, so "
+        "its subgraph boundaries move with the specialization, or the two "
+        "sides of a token-count branch lift different buffers; a bucket cannot "
+        "be handed between such traces. A split comes from "
+        "compilation_config.splitting_ops (boundaries declared by the model's "
+        "config hook or the caller, or the RPA boundaries TPU_KERNEL_ITER_MODE "
+        "adds). Give both sides of the branch the same inputs, or drop those "
+        "boundaries to serve this model."
+    )
 
 
 def graph_signature(graph: fx.GraphModule) -> tuple:
@@ -209,7 +300,7 @@ class BucketExecutables:
 
     def __init__(self) -> None:
         self._runnables: dict[
-            tuple[str | None, str], tuple[Callable[..., Any], tuple]
+            tuple[str | None, str], tuple[Callable[..., Any], tuple, tuple]
         ] = {}
         self.refused: set[int] = set()
         self.traces = 0
@@ -220,19 +311,38 @@ class BucketExecutables:
         found = self._runnables.get((cache_dir, key))
         if found is None:
             return None
-        runnable, signature = found
-        if signature != _signature(graph):
-            raise ShapeSpecializationError(
-                f"{key} was compiled by another trace of this model whose "
-                f"inputs differ ({signature} vs {_signature(graph)}). The "
-                "graph is split, so its subgraph boundaries move with the "
-                "specialization and a bucket cannot be handed between traces. "
-                "The split comes from compilation_config.splitting_ops "
-                "(boundaries declared by the model's config hook or the "
-                "caller, or the RPA boundaries TPU_KERNEL_ITER_MODE adds); "
-                "drop those boundaries to serve this model."
-            )
-        return runnable
+        runnable, stored, stored_signature = found
+        current = _handover_inputs(graph)
+        if stored == current:
+            return runnable
+        if sorted(name for name, _ in stored) != sorted(name for name, _ in current):
+            # The keys differ: a graph input was renamed, or an input that is
+            # not a graph input was renamed or moved. Match every input by
+            # position, dtype and shape, which is the rule for all inputs on
+            # main.
+            signature = _signature(graph)
+            if signature == stored_signature:
+                return runnable
+            # The delta is taken over (name, dtype/shape) pairs. Over the
+            # anonymous signature it would report nothing on either side when
+            # renamed inputs are only out of order.
+            raise _handover_error(key, _signature_delta(stored, current))
+        perm = _input_permutation(stored, current)
+        if perm is None:
+            raise _handover_error(key, _signature_delta(stored, current))
+        logger.info(
+            "[shape-variants] %s handed over with %d of %d inputs reordered",
+            key,
+            sum(j != i for j, i in enumerate(perm)),
+            len(perm),
+        )
+        # len(perm) >= 2 here, so itemgetter returns a tuple.
+        to_stored_order = operator.itemgetter(*perm)
+
+        def reordered(*args: Any) -> Any:
+            return runnable(*to_stored_order(args))
+
+        return reordered
 
     def put(
         self,
@@ -241,7 +351,11 @@ class BucketExecutables:
         graph: fx.GraphModule,
         runnable: Callable[..., Any],
     ) -> None:
-        self._runnables[(cache_dir, key)] = (runnable, _signature(graph))
+        self._runnables[(cache_dir, key)] = (
+            runnable,
+            _handover_inputs(graph),
+            _signature(graph),
+        )
 
     def needs_retrace(self, size: int) -> bool:
         """Whether a graph refused this bucket and no trace has built it yet.

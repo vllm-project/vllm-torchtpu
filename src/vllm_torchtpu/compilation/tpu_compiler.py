@@ -1200,8 +1200,14 @@ class TpuCompilerAdaptor(CompilerInterface):
         elif payload.signature != shape_variants.graph_signature(graph):
             # Not what makes the bundled entry safe -- that comes from wrapper
             # and executable being one object, with no lookup left to drift.
-            # This is the same check BucketExecutables.get already applies to
-            # the in-memory hand-over, extended across processes, and it earns
+            # This check stays positional. The in-memory hand-over in
+            # BucketExecutables.get is looser: it matches same-named inputs by
+            # name and accepts a reordered input list. The artifact path does
+            # not need that, because `load` calls runnable_for before it reads
+            # an artifact, so a trace that reorders its inputs gets a bucket
+            # built by another trace through that hand-over. An artifact whose
+            # inputs are reordered relative to this graph is refused here and
+            # recompiled, which is slower but never wrong. The check earns
             # its place because nothing else validates the entry against the
             # graph: torch_tpu injects a synthetic cache_info and stubs out
             # generate_guards_expression, and replaying a pickle we wrote

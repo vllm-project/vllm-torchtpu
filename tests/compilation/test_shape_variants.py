@@ -735,3 +735,310 @@ def test_precompile_backbone_trace_first_env_guards(
         else:
             assert dummy_runs == [16, 32]
             assert compiled_batches == []
+
+
+def _stub_graph(order, metas=None, graph_inputs=True):
+    """A GraphModule whose placeholders carry the given names and metas.
+
+    With ``graph_inputs``, each placeholder is marked the way Dynamo marks a
+    tensor graph input. Otherwise each one stands for an intermediate value
+    that ``split_module`` passes between subgraphs.
+    """
+    if metas is None:
+        metas = {
+            "hidden_states": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+            "gate_weight": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+            "dp_metadata": torch.empty(3, dtype=torch.int32),
+        }
+    graph = fx.Graph()
+    nodes = []
+    for name in order:
+        node = graph.placeholder(name)
+        node.meta["val"] = metas[name]
+        if graph_inputs:
+            node.meta["tensor_dict"] = {}
+        nodes.append(node)
+    graph.output(tuple(nodes))
+    return fx.GraphModule(nn.Module(), graph)
+
+
+STORED_ORDER = ["hidden_states", "gate_weight", "dp_metadata"]
+
+
+_ARG_FOR = {"hidden_states": "hidden", "gate_weight": "gate", "dp_metadata": "meta"}
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        ["hidden_states", "dp_metadata", "gate_weight"],  # a swap
+        # A 3-cycle. A swap is its own inverse, so only this order fails if
+        # the permutation is built in the wrong direction.
+        ["gate_weight", "dp_metadata", "hidden_states"],
+    ],
+)
+def test_handover_reorders_a_permuted_input_list(order):
+    session = shape_variants.BucketExecutables()
+    received = []
+    session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: received.append(a))
+
+    runnable = session.get("dir", "key", _stub_graph(order))
+    runnable(*(_ARG_FOR[name] for name in order))  # this trace's order
+    assert received == [("hidden", "gate", "meta")]  # the executable's order
+
+
+def test_handover_of_an_identical_input_list_returns_the_runnable():
+    session = shape_variants.BucketExecutables()
+    compiled = lambda *args: args  # noqa: E731
+    session.put("dir", "key", _stub_graph(STORED_ORDER), compiled)
+    assert session.get("dir", "key", _stub_graph(STORED_ORDER)) is compiled
+
+
+def test_handover_reorders_equal_type_inputs_by_name():
+    metas = {
+        "gate_weight": torch.empty(1, dtype=torch.int32),
+        "dp_metadata": torch.empty(1, dtype=torch.int32),
+    }
+    session = shape_variants.BucketExecutables()
+    received = []
+    session.put(
+        "dir", "key", _stub_graph(list(metas), metas), lambda *a: received.append(a)
+    )
+    runnable = session.get(
+        "dir", "key", _stub_graph(["dp_metadata", "gate_weight"], metas)
+    )
+    runnable("metadata", "weight")
+    assert received == [("weight", "metadata")]
+
+
+def test_handover_keeps_intermediate_inputs_in_position():
+    # Two subgraph inputs that carry intermediate values. Their names come from
+    # a counter, so the same name can be a different value in each trace, and
+    # these inputs are matched by position, as on main.
+    metas = {
+        "matmul": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "matmul_1": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+    }
+    session = shape_variants.BucketExecutables()
+    compiled = lambda *args: args  # noqa: E731
+    session.put(
+        "dir", "key", _stub_graph(["matmul", "matmul_1"], metas, False), compiled
+    )
+    current = _stub_graph(["matmul_1", "matmul"], metas, graph_inputs=False)
+    assert session.get("dir", "key", current) is compiled
+
+
+class _OrderedMatmuls(nn.Module):
+    """Computes x @ w1 and x @ w2 in an order that depends on the token count.
+
+    The subgraph after the sigmoid takes both products. With ``named``, the
+    products are Python variables, and Dynamo names their nodes ``a`` and
+    ``b``. Otherwise Dynamo names them ``matmul`` and ``matmul_1`` in the order
+    it computes them, so one name is a different product in each trace.
+    """
+
+    def __init__(self, named):
+        super().__init__()
+        self.named = named
+        self.w1 = nn.Parameter(torch.randn(HIDDEN, HIDDEN))
+        self.w2 = nn.Parameter(torch.randn(HIDDEN, HIDDEN))
+
+    def forward(self, x):
+        small = x.shape[0] <= 8
+        if self.named:
+            if small:
+                a = x @ self.w1
+                b = x @ self.w2
+            else:
+                b = x @ self.w2
+                a = x @ self.w1
+            return torch.sigmoid(x) * a + b
+        if small:
+            t = (x @ self.w1, x @ self.w2)
+        else:
+            u = (x @ self.w2, x @ self.w1)
+            t = (u[1], u[0])
+        return torch.sigmoid(x) * t[0] + t[1]
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_handover_between_dynamo_traces_computes_the_same_result(named):
+    """Each subgraph handed from one real Dynamo trace to the other is correct.
+
+    The two traces lift w1 and w2 in a different order. The graph is split at
+    the sigmoid with ``split_module(keep_original_order=True)``, as vLLM splits
+    at its splitting ops.
+    """
+    from torch.fx.passes.split_module import split_module
+
+    torch.manual_seed(0)
+    model = _OrderedMatmuls(named)
+    graphs = []
+
+    def capture(gm, example_inputs):
+        graphs.append(gm)
+        return gm
+
+    torch._dynamo.reset()
+    compiled = torch.compile(model, backend=capture, dynamic=True)
+    x = torch.randn(16, HIDDEN)
+    compiled(torch.randn(4, HIDDEN))
+    compiled(x)
+    assert len(graphs) == 2
+
+    def split(gm):
+        part, parts = 0, {}
+        for node in gm.graph.nodes:
+            if node.target is torch.sigmoid:
+                parts[node] = part + 1
+                part += 2
+            elif node.op not in ("placeholder", "output"):
+                parts[node] = part
+        return split_module(gm, None, parts.__getitem__, keep_original_order=True)
+
+    def inputs(gm):
+        values = []
+        for node in gm.graph.nodes:
+            if node.op != "placeholder":
+                continue
+            if isinstance(node.meta["example_value"], torch.SymInt):
+                values.append(x.shape[0])
+            else:
+                values.append({"w1": model.w1, "w2": model.w2}.get(node.name[-3:-1], x))
+        return values
+
+    def first(result):
+        return result[0] if isinstance(result, tuple) else result
+
+    expected = model(x)
+    stored, current = split(graphs[0]), split(graphs[1])
+    handovers = [(None, graphs[0], graphs[1])] + [
+        (name, getattr(stored, name), sub) for name, sub in current.named_children()
+    ]
+    for name, stored_sub, current_sub in handovers:
+        session = shape_variants.BucketExecutables()
+        session.put("dir", "key", stored_sub, stored_sub)
+        runnable = session.get("dir", "key", current_sub)
+        if name is None:  # the unsplit graph
+            result = runnable(*inputs(current_sub))
+        else:
+            target = split(graphs[1])
+            setattr(target, name, _Callable(runnable))
+            result = target(*inputs(target))
+        assert torch.allclose(first(result), expected), name
+
+
+class _Callable(nn.Module):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def forward(self, *args):
+        return self.fn(*args)
+
+
+def test_handover_of_renamed_inputs_matches_by_position():
+    renamed = {
+        "hidden": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "gate": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "meta": torch.empty(3, dtype=torch.int32),
+    }
+    session = shape_variants.BucketExecutables()
+    compiled = lambda *args: args  # noqa: E731
+    session.put("dir", "key", _stub_graph(STORED_ORDER), compiled)
+    assert session.get("dir", "key", _stub_graph(list(renamed), renamed)) is compiled
+
+
+def test_handover_of_renamed_inputs_refuses_a_positional_mismatch():
+    renamed = {
+        "hidden": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "meta": torch.empty(3, dtype=torch.int32),
+        "gate": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+    }
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: a)
+    with pytest.raises(
+        shape_variants.ShapeSpecializationError, match="TPU_KERNEL_ITER_MODE"
+    ) as excinfo:
+        session.get("dir", "key", _stub_graph(list(renamed), renamed))
+    # The same dtypes and shapes in another order: the message names the
+    # renamed placeholders instead of reporting nothing on either side.
+    assert (
+        "(3 inputs vs 3. Only in the earlier trace: "
+        "1x ('dp_metadata', ('torch.int32', (3,))), "
+        "1x ('gate_weight', ('torch.bfloat16', (8, 2))), "
+        "1x ('hidden_states', ('torch.bfloat16', (4, 8))). Only in this one: "
+        "1x ('gate', ('torch.bfloat16', (8, 2))), "
+        "1x ('hidden', ('torch.bfloat16', (4, 8))), "
+        "1x ('meta', ('torch.int32', (3,))))"
+    ) in str(excinfo.value)
+
+
+def test_handover_refuses_an_input_whose_shape_changed():
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: a)
+    changed = {
+        "hidden_states": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "gate_weight": torch.empty(HIDDEN, 4, dtype=torch.bfloat16),  # wider
+        "dp_metadata": torch.empty(3, dtype=torch.int32),
+    }
+    with pytest.raises(shape_variants.ShapeSpecializationError) as excinfo:
+        session.get(
+            "dir",
+            "key",
+            _stub_graph(["hidden_states", "dp_metadata", "gate_weight"], changed),
+        )
+    assert (
+        "(3 inputs vs 3. "
+        "Only in the earlier trace: 1x ('gate_weight', ('torch.bfloat16', (8, 2))). "
+        "Only in this one: 1x ('gate_weight', ('torch.bfloat16', (8, 4))))"
+    ) in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        # A different input. The names differ, so the inputs are matched by
+        # position, and router_bias is refused only because its shape differs
+        # from gate_weight's. A renamed input of the same shape is handed over.
+        ["hidden_states", "router_bias", "dp_metadata"],
+        ["hidden_states", "gate_weight"],  # a missing input
+    ],
+)
+def test_handover_refuses_a_different_input_set(order):
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: a)
+    metas = {
+        "hidden_states": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "gate_weight": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "router_bias": torch.empty(2, dtype=torch.bfloat16),
+        "dp_metadata": torch.empty(3, dtype=torch.int32),
+    }
+    with pytest.raises(
+        shape_variants.ShapeSpecializationError, match="TPU_KERNEL_ITER_MODE"
+    ):
+        session.get("dir", "key", _stub_graph(order, metas))
+
+
+def test_signature_delta_names_only_the_inputs_that_differ():
+    shared = [("torch.bfloat16", (4096,))] * 1245
+    stored = tuple(shared + [("torch.int32", ())] * 60 + [("torch.bool", (256,))])
+    current = tuple(shared + [("torch.int32", (8,)), ("torch.int32", (1, 1))])
+
+    delta = shape_variants._signature_delta(stored, current)
+
+    # The 1245 bfloat16 inputs both traces take are left out. Each side lists
+    # what the other trace lacks, most frequent first, then by text.
+    assert delta == (
+        "1306 inputs vs 1247. "
+        "Only in the earlier trace: 60x ('torch.int32', ()), "
+        "1x ('torch.bool', (256,)). "
+        "Only in this one: 1x ('torch.int32', (1, 1)), 1x ('torch.int32', (8,))"
+    )
+
+
+def test_signature_delta_ignores_order():
+    a = (("torch.int32", ()), ("torch.bool", (4,)))
+    assert shape_variants._signature_delta(a, a[::-1]) == (
+        "2 inputs vs 2. Only in the earlier trace: nothing. Only in this one: nothing"
+    )
