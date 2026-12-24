@@ -120,11 +120,14 @@ def _pallas_rpa_kernel_dcp(
     ),
     decode_query_size: int = 1,
     kv_page_run: int = 1,
+    writes_new_kv: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """One DCP pass (CACHE_ONLY or NEW_TOKENS_ONLY). Returns (new_kv_cache,
     output, lse). decode_query_size widens the DECODE bucket so speculative
     verify windows (K + 1 tokens) run there instead of in MIXED. kv_page_run
-    is ragged_paged_attention's promise about block_tables.
+    is ragged_paged_attention's promise about block_tables. writes_new_kv
+    (CACHE_ONLY over SEQ_ALONG_LANE pages) also writes the step's new tokens
+    into this rank's pages, as `cp_kv_write.write_new_kv_cp` would.
     cp_group_size/cp_rank select schedule_cp.CPMetadataComputer
     inside ragged_paged_attention, needed by both scopes: CACHE_ONLY to
     compute this rank's local cache length, NEW_TOKENS_ONLY to land the
@@ -134,6 +137,16 @@ def _pallas_rpa_kernel_dcp(
     import jax.numpy as jnp
 
     cp_rank_arr = jnp.array([cp_rank_val], dtype=jnp.int32)
+    kv_page_writes = None
+    if writes_new_kv:
+        kv_page_writes = _cp_kv_write.page_writes(
+            seq_lens.astype(jnp.int32),
+            block_tables.astype(jnp.int32),
+            query_start_loc.astype(jnp.int32),
+            cp_group_size=cp_group_size,
+            cp_rank=cp_rank_val,
+            page=_cp_kv_write.page_size(kv_cache.shape, kv_layout),
+        )
     output, new_kv_cache, lse = _batched_rpa_wrapper.ragged_paged_attention(
         queries=query,
         keys=key,
@@ -158,6 +171,7 @@ def _pallas_rpa_kernel_dcp(
         # The metadata rule for unreached LSE rows assumes no window.
         init_lse=sliding_window is not None,
         kv_page_run=kv_page_run,
+        kv_page_writes=kv_page_writes,
     )
     return new_kv_cache, output, lse
 
@@ -190,10 +204,11 @@ def _fake_dcp(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs):
 def _build_dcp_kernel_op(op_name: str, fn):
     """Wrap fn (a _pallas_rpa_kernel_dcp partial) as a callable kernel.
 
-    kv_cache (arg 0) is donated: CACHE_ONLY never mutates it, so its
-    returned new_kv_cache is identical to the input; NEW_TOKENS_ONLY writes
-    the new tokens into it. Either way donation lets XLA alias the output
-    onto the input pool instead of materializing a second, full-sized copy.
+    kv_cache (arg 0) is donated: CACHE_ONLY never mutates it (unless built to
+    write the new tokens), so its returned new_kv_cache is identical to the
+    input; NEW_TOKENS_ONLY writes the new tokens into it. Either way donation
+    lets XLA alias the output onto the input pool instead of materializing a
+    second, full-sized copy.
     The kv_cache.copy_ below keeps the caller's tensor validly bound to
     that (possibly aliased) result and compiles to a no-op for CACHE_ONLY.
     """
@@ -228,10 +243,16 @@ def build_dcp_kernels(
     ),
     decode_query_size: int = 1,
     kv_page_run: int = 1,
+    cache_writes_new_kv: bool = False,
 ) -> tuple:
     """Build and cache the CACHE_ONLY and NEW_TOKENS_ONLY jax_ops. The
     CACHE_ONLY op fetches runs of kv_page_run pages per DMA, so each sequence's
     block-table row must be such runs (`kernel_block_table.kernel_page_run`).
+    With cache_writes_new_kv (SEQ_ALONG_LANE), the CACHE_ONLY op also writes
+    the step's new tokens into this rank's KV pages, in place of the
+    NEW_TOKENS_ONLY pass's write, for steps `cp_kv_write.supports`: the
+    remote-DMA forward, whose merge attends the new tokens (see
+    `forward_with_dcp`).
 
     Returns:
         (cache_kernel, new_kernel) where each is callable as
@@ -258,7 +279,7 @@ def build_dcp_kernels(
         kv_layout,
         decode_query_size,
     )
-    cache_key = ("dcp_cache", *base_key, kv_page_run)
+    cache_key = ("dcp_cache", *base_key, kv_page_run, cache_writes_new_kv)
     new_key = ("dcp_new", *base_key)
 
     cached_cache = _DCP_KERNEL_REGISTRY.get(cache_key)
@@ -281,9 +302,12 @@ def build_dcp_kernels(
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
             kv_page_run=kv_page_run,
+            writes_new_kv=cache_writes_new_kv,
         )
         cached_cache = _DCP_KERNEL_REGISTRY[cache_key] = _build_dcp_kernel_op(
-            f"{_RPA_DCP_OP_PREFIX}cache_{_alloc_instance_id()}", fn
+            f"{_RPA_DCP_OP_PREFIX}{'cache_write' if cache_writes_new_kv else 'cache'}"
+            f"_{_alloc_instance_id()}",
+            fn,
         )
 
     if cached_new is None:
@@ -337,11 +361,13 @@ def build_dcp_remote_dma_ops(
     mesh (see `dcp_gather_heads` and `dcp_exchange_merge`: the merge attends
     the step's new tokens itself, as `attn` says) and the write of the new
     tokens into this rank's KV pages (`cp_kv_write`), which the
-    NEW_TOKENS_ONLY pass would do. The write is an op of its own, off the
-    mesh: a mesh jax_op does not alias a donated operand, so the KV pool would
-    be copied in and out. Build them before torch.compile traces the model
-    (the mesh cannot be built while tracing). A process is one DCP rank, so
-    one set is built per `attn`, and the op names are the same on every rank.
+    NEW_TOKENS_ONLY pass would do (for HEAD_ALONG_SUBLANE pages: the cache
+    pass writes SEQ_ALONG_LANE ones itself, `build_dcp_kernels`). The write is
+    an op of its own, off the mesh: a mesh jax_op does not alias a donated
+    operand, so the KV pool would be copied in and out. Build them before
+    torch.compile traces the model (the mesh cannot be built while tracing).
+    A process is one DCP rank, so one set is built per `attn`, and the op
+    names are the same on every rank.
 
     Each op's program holds this rank's DCP index as a constant under a name
     every rank shares, so a graph calling one is marked rank-dependent: no
@@ -462,7 +488,8 @@ def forward_with_dcp(
     merge as one-round Pallas remote DMAs instead
     (`kernels/collectives/dcp_merge.py`): the merge exchanges the cache-pass
     partials and attends the new tokens while they fly, in place of the
-    NEW_TOKENS_ONLY pass, whose KV write a small op does.
+    NEW_TOKENS_ONLY pass, whose KV write the cache pass does (SEQ_ALONG_LANE)
+    or a small op.
     """
     dcp_group = get_dcp_group()
     if dcp_group is None:
@@ -489,6 +516,28 @@ def forward_with_dcp(
     remote_dma = remote_dma_ops is not None and _use_remote_dma_dcp(
         query.shape[0], query.shape[1], kv_cache.shape, kv_layout, dcp_world_size
     )
+    # SEQ_ALONG_LANE pages take the new tokens in the cache pass itself, while
+    # its KV DMAs fly, instead of in a launch of their own after it.
+    cache_writes_new_kv = (
+        remote_dma
+        and _batched_rpa_configs.KVLayout(kv_layout)
+        == _batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+    )
+    if cache_writes_new_kv:
+        cache_kernel, _ = build_dcp_kernels(
+            sliding_window=sliding_window,
+            sm_scale=sm_scale,
+            logits_soft_cap=logits_soft_cap,
+            q_scale=q_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            cp_group_size=dcp_world_size,
+            cp_rank=dcp_rank,
+            kv_layout=kv_layout,
+            decode_query_size=decode_query_size,
+            kv_page_run=kv_page_run,
+            cache_writes_new_kv=True,
+        )
     shared_args = (
         key,
         value,
@@ -515,16 +564,17 @@ def forward_with_dcp(
         query_across_dcp = gather_heads(query.contiguous(), num_valid)
         ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
         # The merge attends the new tokens, so no NEW_TOKENS_ONLY pass runs:
-        # write them as it would.
-        write_kv(
-            kv_cache,
-            key,
-            value,
-            attn_metadata.seq_lens,
-            attn_metadata.block_tables,
-            attn_metadata.query_start_loc,
-            attn_metadata.request_distribution,
-        )
+        # write them as it would, unless the cache pass did.
+        if not cache_writes_new_kv:
+            write_kv(
+                kv_cache,
+                key,
+                value,
+                attn_metadata.seq_lens,
+                attn_metadata.block_tables,
+                attn_metadata.query_start_loc,
+                attn_metadata.request_distribution,
+            )
         output = exchange_merge(
             ctx_output,
             ctx_lse,

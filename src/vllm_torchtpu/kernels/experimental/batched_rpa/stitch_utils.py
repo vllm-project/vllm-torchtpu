@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -203,3 +206,104 @@ def stitch_new_kv_lane(
             cfgs.kv_vmem_lanes,
             cfgs=cfgs,
         )
+
+
+@dataclasses.dataclass(frozen=True)
+class PageWriter:
+    """The SEQ_ALONG_LANE page writes of `cp_kv_write.write_new_kv_cp`, inside a kernel,
+    in three parts it can place around its own work: `start` issues the page
+    reads and the new tokens' fetch, `stitch` stitches each page as it lands
+    and issues its write, `wait` waits for the writes. Refs: `writes_ref`
+    `cp_kv_write.page_writes`' rows in SMEM, `cache_hbm` the pool (written in place),
+    `new_kv_hbm` the new tokens as `wrapper.prepare_inputs` lays them out,
+    the rest `scratch_shapes`'. A page is one tile of 128 token lanes
+    (`cp_kv_write.supports`): its new lanes are stitched in and the lanes
+    past them zeroed."""
+
+    writes_ref: Any
+    num_seqs: Any
+    new_kv_hbm: Any
+    cache_hbm: Any
+    slot_seq_ref: Any
+    pages_vmem: Any
+    new_vmem: Any
+    read_sem: Any
+    write_sem: Any
+    new_sem: Any
+
+    @staticmethod
+    def scratch_shapes(cache_shape, cache_dtype, max_pages, new_kv_shape) -> list:
+        """slot -> sequence (and, last, the number of slots taken), the page
+        and new-token buffers, and the read, write and new-token semaphores."""
+        return [
+            pltpu.SMEM((max_pages + 1,), jnp.int32),
+            pltpu.VMEM((max_pages, *cache_shape[1:]), cache_dtype),
+            pltpu.VMEM(new_kv_shape, cache_dtype),
+            # A read's wait must see that page land: a DMA semaphore
+            # counts bytes, not copies.
+            pltpu.SemaphoreType.DMA((max_pages,)),
+            pltpu.SemaphoreType.DMA(()),
+            pltpu.SemaphoreType.DMA(()),
+        ]
+
+    @property
+    def _num_slots_ref(self):
+        return self.slot_seq_ref.at[self.slot_seq_ref.shape[0] - 1]
+
+    def _phys(self, i):
+        return self.writes_ref[0, i]
+
+    def _page_copy(self, slot, to_vmem):
+        hbm = self.cache_hbm.at[self._phys(self.slot_seq_ref[slot])]
+        vmem = self.pages_vmem.at[slot]
+        if to_vmem:
+            return pltpu.make_async_copy(hbm, vmem, self.read_sem.at[slot])
+        return pltpu.make_async_copy(vmem, hbm, self.write_sem)
+
+    def _new_copy(self):
+        return pltpu.make_async_copy(self.new_kv_hbm, self.new_vmem, self.new_sem)
+
+    def start(self):
+        def read(i, slot):
+            @pl.when(self._phys(i) >= 0)
+            def _():
+                self.slot_seq_ref[slot] = i
+                self._page_copy(slot, True).start()
+
+            return slot + (self._phys(i) >= 0).astype(jnp.int32)
+
+        # The new tokens come in beside the page reads.
+        self._new_copy().start()
+        self._num_slots_ref[...] = jax.lax.fori_loop(0, self.num_seqs, read, 0)
+
+    def stitch(self):
+        offset, count, src = (self.writes_ref.at[k] for k in range(1, 4))
+        self._new_copy().wait()
+        # Whole 32-bit words: a word packs a token's adjacent head-dim entries.
+        new_u32 = pltpu.bitcast(self.new_vmem[...], jnp.uint32)
+        lane = jax.lax.broadcasted_iota(jnp.int32, new_u32.shape, new_u32.ndim - 1)
+
+        def stitch(slot, carry):
+            self._page_copy(slot, True).wait()
+            i = self.slot_seq_ref[slot]
+            rolled = pltpu.roll(
+                new_u32, (offset[i] - src[i]) % new_u32.shape[-1], new_u32.ndim - 1
+            )
+            page_u32 = pltpu.bitcast(self.pages_vmem[slot], jnp.uint32)
+            stitched = jnp.where(
+                lane < offset[i],
+                page_u32,
+                jnp.where(lane < offset[i] + count[i], rolled, 0),
+            )
+            self.pages_vmem[slot] = pltpu.bitcast(stitched, self.pages_vmem.dtype)
+            self._page_copy(slot, False).start()
+            return carry
+
+        jax.lax.fori_loop(0, self._num_slots_ref[...], stitch, 0)
+
+    def wait(self):
+        def wait(slot, carry):
+            self._page_copy(slot, False).wait()
+            return carry
+
+        jax.lax.fori_loop(0, self._num_slots_ref[...], wait, 0)

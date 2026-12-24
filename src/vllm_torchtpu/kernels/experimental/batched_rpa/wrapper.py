@@ -610,6 +610,7 @@ def ragged_paged_attention(
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
     init_lse: bool = True,
+    kv_page_writes: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -692,6 +693,11 @@ def ragged_paged_attention(
             128 lanes per LSE. False needs sliding_window None: a window can
             leave a sequence's later query blocks with no KV step, which the
             metadata rule does not see.
+        kv_page_writes: With a CP CACHE_ONLY call over SEQ_ALONG_LANE pages,
+            `cp_kv_write.page_writes` of this rank for the step: the decode
+            kernel then also writes the step's new keys and values into those
+            pages, as `cp_kv_write.write_new_kv_cp` would. Needs the steps
+            `cp_kv_write.supports`.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -740,6 +746,22 @@ def ragged_paged_attention(
     head_dim = queries.shape[2]
     num_kv_heads = keys.shape[1]
     num_page_indices = page_indices.shape[0]
+
+    if kv_page_writes is not None and not (
+        attention_scope == configs.AttentionScope.CACHE_ONLY
+        and kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+        and cp_group_size is not None
+        and page_size == pltpu.get_tpu_info().num_lanes
+        and queries.shape[0] <= page_size
+        and kv_page_writes.shape == (4, max_num_seqs)
+    ):
+        raise ValueError(
+            "kv_page_writes needs a CP CACHE_ONLY call over one-tile"
+            f" SEQ_ALONG_LANE pages of at most a page of tokens; got"
+            f" {attention_scope}, {kv_layout}, cp_group_size={cp_group_size},"
+            f" page_size={page_size}, {queries.shape[0]} tokens,"
+            f" kv_page_writes {kv_page_writes.shape}"
+        )
 
     model_cfgs = configs.ModelConfigs(
         num_q_heads=num_q_heads,
@@ -939,6 +961,8 @@ def ragged_paged_attention(
             computer_cls=computer_cls,
             extra_scalars=extra_scalars,
         )
+        # One kernel writes the new tokens: the decode one, which runs first.
+        writes = kv_page_writes if mode == configs.RpaCase.DECODE else None
         result = kernel.rpa_kernel(
             cu_q_lens,
             q_offsets,
@@ -951,6 +975,8 @@ def ragged_paged_attention(
             lse_hbm_in,
             cfgs=cfgs,
             computer_cls=computer_cls,
+            page_writes=writes,
+            distribution=None if writes is None else distribution.astype(jnp.int32),
         )
         if return_lse:
             o_out, kv_out, lse_out = result

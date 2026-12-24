@@ -45,7 +45,7 @@ def _stub_kernels(monkeypatch):
     monkeypatch.setattr(schedule, "generate_rpa_metadata", lambda *a, **k: None)
     calls = []
 
-    def rpa_kernel(*args, cfgs, computer_cls):
+    def rpa_kernel(*args, cfgs, computer_cls, page_writes=None, distribution=None):
         q_hbm, kv_cache_hbm, lse_hbm = args[5], args[7], args[8]
         calls.append(type(lse_hbm))
         if isinstance(lse_hbm, jax.ShapeDtypeStruct):

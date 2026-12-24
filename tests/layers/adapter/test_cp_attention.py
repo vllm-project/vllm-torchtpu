@@ -30,6 +30,7 @@ from vllm.config import (
 )
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.batched_rpa.configs import (
     AttentionScope,
     KVLayout,
@@ -112,7 +113,10 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
             impl.initialize_kernel(layer)
         implementations.append(impl)
 
-    assert len(built) == 4  # Two layouts, two scopes; shared by matching layers.
+    # Two layouts, two scopes; shared by matching layers. With the remote-DMA
+    # ops, HND also prebuilds the cache pass that writes the new tokens.
+    num_built = 4 + (envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS > 0)
+    assert len(built) == num_built
     assert (
         implementations[0].rpa_dcp_cache_kernel
         is implementations[2].rpa_dcp_cache_kernel
@@ -158,7 +162,7 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
         # Two cached partials (value=1, weight=1 each) and one new partial
         # (value=3, weight=1), including both production LSE merges.
         torch.testing.assert_close(output, torch.full_like(query, 5 / 3))
-    assert len(built) == 4  # Forward must reuse the prebuilt ops for each layout.
+    assert len(built) == num_built  # Forward must reuse the prebuilt ops.
     assert all(type(fn.keywords["kv_layout"]) is KVLayout for fn in built)
 
 
@@ -261,3 +265,63 @@ def test_rpa_dcp_ops_are_rank_dependent(monkeypatch):
         "pallas::rpa_dcp_new",
     ]
     assert all(graph_fingerprint._schema_is_rank_dependent(n) for n in names)
+
+
+@pytest.mark.parametrize(
+    "layout,writes_in_cache_pass",
+    [(KVLayout.SEQ_ALONG_LANE, True), (KVLayout.HEAD_ALONG_SUBLANE, False)],
+)
+def test_remote_dma_forward_writes_new_kv_once(
+    monkeypatch, layout, writes_in_cache_pass
+):
+    """On the remote-DMA path the cache pass writes SEQ_ALONG_LANE pages
+    itself (its op built with writes_new_kv) and the separate write op does not
+    run; HEAD_ALONG_SUBLANE pages keep the write op and a plain cache pass."""
+    cache_writes, kv_writes = [], []
+
+    def build_op(_name, fn):
+        def kernel(_cache, query, *args):
+            if fn.keywords["attention_scope"] == AttentionScope.CACHE_ONLY:
+                cache_writes.append(fn.keywords["writes_new_kv"])
+            return torch.zeros_like(query), torch.zeros(query.shape[:2])
+
+        return kernel
+
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", build_op)
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: object())
+    monkeypatch.setattr(cp_attention, "_use_remote_dma_dcp", lambda *a: True)
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+    ops = cp_attention.DcpRemoteDmaOps(
+        gather_heads=lambda q, n: torch.cat([q, q], dim=1),
+        exchange_merge=lambda out, lse, query, *a: torch.zeros_like(query),
+        write_kv=lambda *a: kv_writes.append(a),
+        attn=cp_attention.NewTokenAttention(sm_scale=0.0625),
+    )
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([5, 6], dtype=torch.int32),
+        block_tables=torch.zeros(2, 2, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+    )
+    query, key = torch.ones(8, 8, 256), torch.ones(8, 1, 256)
+    cp_attention.forward_with_dcp(
+        layer=SimpleNamespace(),
+        query=query,
+        key=key,
+        value=key,
+        kv_cache=torch.empty(1),
+        attn_metadata=metadata,
+        sliding_window=None,
+        sm_scale=0.0625,
+        logits_soft_cap=None,
+        kv_cache_quantized_dtype=None,
+        dcp_world_size=2,
+        dcp_rank=0,
+        kv_layout=layout,
+        decode_query_size=4,
+        remote_dma_ops=ops,
+    )
+
+    assert cache_writes == [writes_in_cache_pass]
+    assert len(kv_writes) == (0 if writes_in_cache_pass else 1)

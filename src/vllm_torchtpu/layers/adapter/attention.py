@@ -1651,6 +1651,25 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     kv_page_run=self.kv_page_run,
                 )
                 if envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS > 0:
+                    seq_along_lane = batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+                    if batched_rpa_configs.KVLayout(self.kv_layout) == seq_along_lane:
+                        # The remote-DMA forward's cache pass, which also
+                        # writes the new tokens: built here, so tracing only
+                        # looks it up.
+                        _build_dcp_kernels(
+                            sliding_window=self.sliding_window,
+                            sm_scale=self.scale,
+                            logits_soft_cap=self.logits_soft_cap,
+                            q_scale=q_scale,
+                            k_scale=k_scale,
+                            v_scale=v_scale,
+                            cp_group_size=self.dcp_world_size,
+                            cp_rank=self.dcp_rank,
+                            kv_layout=self.kv_layout,
+                            decode_query_size=self.decode_query_size,
+                            kv_page_run=self.kv_page_run,
+                            cache_writes_new_kv=True,
+                        )
                     self.dcp_remote_dma_ops = _build_dcp_remote_dma_ops(
                         self.dcp_rank,
                         self.dcp_world_size,

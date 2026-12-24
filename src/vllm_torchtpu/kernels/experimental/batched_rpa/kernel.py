@@ -904,6 +904,8 @@ def rpa_kernel(
     *,
     cfgs: configs.RpaConfigs,
     computer_cls: type[schedule.BaseMetadataComputer] = schedule.BaseMetadataComputer,
+    page_writes: jax.Array | None = None,
+    distribution: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Perform batched ragged paged attention with scheduler data.
 
@@ -929,6 +931,12 @@ def rpa_kernel(
             for a fresh output whose rows this call does not reach stay
             unwritten. None when return_lse=False.
         cfgs: Configuration of the kernel.
+        page_writes: `cp_kv_write.page_writes` of the step, or None. If set
+            (SEQ_ALONG_LANE pages), the kernel also writes the new tokens of
+            sequences [0, distribution[2]) into those pages of kv_cache_hbm,
+            as `cp_kv_write.write_new_kv_cp` would, while its own DMAs fly.
+        distribution: as for `wrapper.ragged_paged_attention`; with
+            page_writes only.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -938,8 +946,34 @@ def rpa_kernel(
     """
     return_lse = cfgs.serve.return_lse
     fresh_lse = isinstance(lse_hbm, jax.ShapeDtypeStruct)
+    writes_new_kv = page_writes is not None
+    if writes_new_kv:
+        assert cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+        assert distribution is not None
+        max_pages = min(q_hbm.shape[1], page_writes.shape[1])
+        writer_scratch = stitch_utils.PageWriter.scratch_shapes(
+            kv_cache_hbm.shape, kv_cache_hbm.dtype, max_pages, new_kv_hbm.shape
+        )
 
     def ragged_paged_attention_pipeline(
+        cu_q_lens_ref: jax.Ref,
+        q_offsets_ref: jax.Ref,
+        kv_cache_lens_ref: jax.Ref,
+        kv_new_lens_ref: jax.Ref,
+        *refs: jax.Ref,
+    ):
+        # page_writes' scalar prefetches follow the first four.
+        num_writes_refs = 2 if writes_new_kv else 0
+        _pipeline(
+            cu_q_lens_ref,
+            q_offsets_ref,
+            kv_cache_lens_ref,
+            kv_new_lens_ref,
+            *refs[num_writes_refs:],
+            writes_refs=refs[:num_writes_refs],
+        )
+
+    def _pipeline(
         # Scalar prefetch.
         cu_q_lens_ref: jax.Ref,
         q_offsets_ref: jax.Ref,
@@ -955,6 +989,8 @@ def rpa_kernel(
         o_hbm_ref: jax.Ref,
         o_kv_cache_hbm_ref: jax.Ref,
         o_lse_hbm_ref: jax.Ref | None = None,
+        *,
+        writes_refs: tuple[jax.Ref, ...] = (),
     ):
         del o_kv_cache_hbm_ref
         # An aliased LSE buffer is written through its input ref.
@@ -978,6 +1014,7 @@ def rpa_kernel(
                 if cfgs.q_resident
                 else None
             ),
+            writer_scratch=writer_scratch if writes_new_kv else None,
             scratches=(
                 pltpu.VMEM(
                     cfgs.lm_scratch_shape,
@@ -993,8 +1030,28 @@ def rpa_kernel(
                 ),  # acc
             ),
         )
-        def _run(final_allocs, schedule_ref, dma_sem, q_resident_ref, scratches):
+        def _run(
+            final_allocs,
+            schedule_ref,
+            dma_sem,
+            q_resident_ref,
+            writer_scratch,
+            scratches,
+        ):
             q_alloc, kv_cache_alloc, o_alloc, lse_alloc = final_allocs
+            writer = None
+            if writes_new_kv:
+                page_writes_ref, distribution_ref = writes_refs
+                writer = stitch_utils.PageWriter(
+                    page_writes_ref,
+                    distribution_ref[2],
+                    new_kv_hbm_ref,
+                    kv_cache_hbm_ref,
+                    *writer_scratch,
+                )
+                # The page reads land while the schedule and the first KV
+                # blocks are fetched; the stitch runs in step 0's fetch wait.
+                writer.start()
             num_tokens = cfgs.serve.total_q_tokens
             q_resident_copy = (
                 pltpu.make_async_copy(
@@ -1133,10 +1190,16 @@ def rpa_kernel(
                     )
 
                 after_prologue = None
-                if q_resident_copy is not None:
-                    # In the first chunk only: the query is fetched once.
+                if q_resident_copy is not None or writer is not None:
+                    # Waits for what is fetched once per call, and the
+                    # new-token stitch: in the first chunk only.
                     def after_prologue():
-                        pl.when(start_step == 0)(q_resident_copy.wait)
+                        @pl.when(start_step == 0)
+                        def _():
+                            if q_resident_copy is not None:
+                                q_resident_copy.wait()
+                            if writer is not None:
+                                writer.stitch()
 
                 pipeline.run_manual_triple_buffer(
                     total_steps,
@@ -1158,6 +1221,10 @@ def rpa_kernel(
 
                 execute_schedule_chunk(start, size)
 
+            if writer is not None:
+                pl.when(actual_steps == 0)(writer.stitch)
+                writer.wait()
+
         _run()
 
     scalar_prefetches = (
@@ -1166,6 +1233,8 @@ def rpa_kernel(
         kv_cache_lens,
         kv_new_lens,
     )
+    if writes_new_kv:
+        scalar_prefetches += (page_writes, distribution)
     num_scalar_prefetch = len(scalar_prefetches)
     num_active_scalers = len(scalar_prefetches)
 
@@ -1212,10 +1281,7 @@ def rpa_kernel(
         name=get_kernel_name(cfgs),
         metadata=get_kernel_metadata(cfgs),
     )(
-        cu_q_lens,
-        q_offsets,
-        kv_cache_lens,
-        kv_new_lens,
+        *scalar_prefetches,
         schedule_hbm,
         q_hbm,
         new_kv_hbm,

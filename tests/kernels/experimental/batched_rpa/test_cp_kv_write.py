@@ -163,3 +163,64 @@ def test_write_catches_wrong_rank():
 )
 def test_supports(tokens, page, layout, cp, ok):
     assert cp_kv_write.supports(tokens, page, layout, cp) is ok
+
+
+def _cache_pass_jaxpr(t, scope, writes_shape=(4, MAX_SEQS)):
+    """make_jaxpr of a CP pass over SEQ_ALONG_LANE pages given page writes
+    (none for writes_shape None)."""
+    cu, kv_lens, pages, keys, values, dist = _step(t, [4], [300], 0)
+    queries = jnp.zeros((t, 2, D), jnp.bfloat16)
+    writes = None if writes_shape is None else jnp.zeros(writes_shape, jnp.int32)
+    return jax.make_jaxpr(
+        lambda pool, w: wrapper.ragged_paged_attention.__wrapped__(
+            queries,
+            keys,
+            values,
+            pool,
+            kv_lens,
+            pages,
+            cu,
+            dist,
+            sm_scale=D**-0.5,
+            k_scale=1.0,
+            v_scale=1.0,
+            cp_group_size=CP,
+            cp_rank=jnp.array([1], jnp.int32),
+            attention_scope=scope,
+            decode_query_size=4,
+            return_lse=True,
+            kv_layout=SEQ,
+            init_lse=False,
+            kv_page_writes=w,
+        )
+    )(_pool(SEQ, 0), writes)
+
+
+def test_cache_pass_writes_in_its_decode_kernel_only():
+    """With kv_page_writes, the decode kernel takes the writes and the
+    distribution as two more scalar operands; the mixed kernel does not."""
+
+    def operands(writes_shape):
+        closed = _cache_pass_jaxpr(64, configs.AttentionScope.CACHE_ONLY, writes_shape)
+        return {
+            eqn.params["name"].split("-")[0]: len(eqn.invars)
+            for eqn in closed.jaxpr.eqns
+            if eqn.primitive.name == "pallas_call"
+            and eqn.params["name"].startswith(("RPAd-", "RPAm-"))
+        }
+
+    plain, writing = operands(None), operands((4, MAX_SEQS))
+    assert writing == {"RPAd": plain["RPAd"] + 2, "RPAm": plain["RPAm"]}
+
+
+@pytest.mark.parametrize(
+    "t,scope,writes_shape",
+    [
+        (64, configs.AttentionScope.NEW_TOKENS_ONLY, (4, MAX_SEQS)),
+        (256, configs.AttentionScope.CACHE_ONLY, (4, MAX_SEQS)),
+        (64, configs.AttentionScope.CACHE_ONLY, (4, MAX_SEQS - 1)),
+    ],
+)
+def test_cache_pass_rejects_writes_it_cannot_take(t, scope, writes_shape):
+    with pytest.raises(ValueError, match="kv_page_writes"):
+        _cache_pass_jaxpr(t, scope, writes_shape)

@@ -34,6 +34,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
+from vllm_torchtpu.kernels.experimental.batched_rpa.stitch_utils import PageWriter
 
 _LANES = 128
 
@@ -57,7 +58,7 @@ def supports(
     return cp_group_size >= 2 and num_tokens <= min(page, _LANES)
 
 
-def _page_writes(kv_lens, page_indices, cu_q_lens, *, cp_group_size, cp_rank, page):
+def page_writes(kv_lens, page_indices, cu_q_lens, *, cp_group_size, cp_rank, page):
     """Per sequence, its new tokens on the page this rank owns: int32 [4, S]
     rows (physical page, -1 for none; first token in it; token count; first
     new-token index). The same in every layer of a step, so XLA computes it
@@ -128,74 +129,41 @@ def _call(cache_shape, cache_dtype, max_pages, new_kv_shape, seq_along_lane, int
             loop(num_seqs, when_owned(lambda i: row_copy(i).wait()))
             return
 
-        def page_copy(slot, to_vmem):
-            hbm, vmem = cache_hbm.at[phys[slot_seq_ref[slot]]], pages_vmem.at[slot]
-            if to_vmem:
-                return pltpu.make_async_copy(hbm, vmem, read_sem.at[slot])
-            return pltpu.make_async_copy(vmem, hbm, write_sem)
-
-        def read(i, slot):
-            @pl.when(phys[i] >= 0)
-            def _():
-                slot_seq_ref[slot] = i
-                page_copy(slot, True).start()
-
-            return slot + (phys[i] >= 0).astype(jnp.int32)
-
-        # The new tokens come in beside the page reads.
-        new_copy = pltpu.make_async_copy(new_kv_ref, new_vmem, new_sem)
-        new_copy.start()
-        num_slots = jax.lax.fori_loop(0, num_seqs, read, 0)
-        new_copy.wait()
-
-        # Whole 32-bit words: a word packs a token's adjacent head-dim entries.
-        new_u32 = pltpu.bitcast(new_vmem[...], jnp.uint32)
-        lane = jax.lax.broadcasted_iota(jnp.int32, new_u32.shape, new_u32.ndim - 1)
-
-        def stitch(slot):
-            page_copy(slot, True).wait()
-            i = slot_seq_ref[slot]
-            rolled = pltpu.roll(
-                new_u32, (offset[i] - src[i]) % _LANES, new_u32.ndim - 1
-            )
-            page_u32 = pltpu.bitcast(pages_vmem[slot], jnp.uint32)
-            stitched = jnp.where(
-                lane < offset[i],
-                page_u32,
-                jnp.where(lane < offset[i] + count[i], rolled, 0),
-            )
-            pages_vmem[slot] = pltpu.bitcast(stitched, pages_vmem.dtype)
-            page_copy(slot, False).start()
-
-        loop(num_slots, stitch)
-        loop(num_slots, lambda slot: page_copy(slot, False).wait())
+        writer = PageWriter(
+            writes_ref,
+            num_seqs,
+            new_kv_ref,
+            cache_hbm,
+            slot_seq_ref,
+            pages_vmem,
+            new_vmem,
+            read_sem,
+            write_sem,
+            new_sem,
+        )
+        writer.start()
+        writer.stitch()
+        writer.wait()
 
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     if seq_along_lane:
-        pages_shape = (max_pages, *cache_shape[1:])
-        new_shape = new_kv_shape
+        scratch = PageWriter.scratch_shapes(
+            cache_shape, cache_dtype, max_pages, new_kv_shape
+        )
+        pages_bytes = cache_dtype.itemsize * max_pages
+        for d in cache_shape[1:]:
+            pages_bytes *= d
     else:
         # Row copies: neither the page nor the new-token scratch is used.
-        pages_shape = new_shape = (8, 128)
-    pages_bytes = cache_dtype.itemsize
-    for d in pages_shape:
-        pages_bytes *= d
+        scratch = PageWriter.scratch_shapes((1, 8, 128), cache_dtype, 1, (8, 128))
+        pages_bytes = 0
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             in_specs=[any_spec, any_spec],
             out_specs=any_spec,
-            scratch_shapes=[
-                pltpu.SMEM((max_pages,), jnp.int32),
-                pltpu.VMEM(pages_shape, cache_dtype),
-                pltpu.VMEM(new_shape, cache_dtype),
-                # A read's wait must see that page land: a DMA semaphore
-                # counts bytes, not copies.
-                pltpu.SemaphoreType.DMA((max_pages,)),
-                pltpu.SemaphoreType.DMA(()),
-                pltpu.SemaphoreType.DMA(()),
-            ],
+            scratch_shapes=scratch,
         ),
         out_shape=jax.ShapeDtypeStruct(cache_shape, cache_dtype),
         input_output_aliases={3: 0},
@@ -247,7 +215,7 @@ def write_new_kv_cp(
         kv_layout=kv_layout,
         page_size=page,
     )
-    writes = _page_writes(
+    writes = page_writes(
         kv_lens.astype(jnp.int32),
         page_indices.astype(jnp.int32),
         cu_q_lens.astype(jnp.int32),
