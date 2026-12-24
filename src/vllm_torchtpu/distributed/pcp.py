@@ -23,6 +23,7 @@ from vllm_torchtpu.distributed.mesh_utils import (
     get_cp_group_layout,
     get_pipeline_stage,
     get_stage_mesh,
+    validate_rank_aligned_grid,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -101,7 +102,6 @@ def get_or_create_pcp_mesh(
     Under pipeline parallelism the mesh covers this worker's stage, whose
     ranks follow those of the stages before it.
     """
-    import torch.distributed as dist
     from torch.tpu.pallas import get_pallas_mesh
 
     layout = get_pcp_group_layout()
@@ -139,40 +139,22 @@ def get_or_create_pcp_mesh(
             np.asarray(jax.local_devices()[:1]).reshape(shape), axis_names=axis_names
         )
     else:
-        world_size = int(dist.get_world_size())
         stage, stages = get_pipeline_stage()
-        stage_size = layout.world_size * tp_size
-        if stage_size * stages != world_size:
-            raise NotImplementedError(
-                f"PCP world_size={layout.world_size} x TP={tp_size} does not "
-                f"cover the torch.distributed world={world_size}."
-            )
         if stages > 1 and tp_size > 1:
             raise NotImplementedError(
                 "A pipeline stage spans a PCP group or a TP group, not both: "
                 f"PCP world_size={layout.world_size}, TP={tp_size}."
             )
-        stage_start = stage * stage_size
-        expected_pcp_ranks = tuple(
-            range(stage_start + tp_rank, stage_start + stage_size, tp_size)
+        validate_rank_aligned_grid(
+            "PCP",
+            layout.ranks,
+            layout.rank_in_group,
+            "TP",
+            None if tp_group is None else tuple(tp_group.ranks),
+            tp_rank,
+            stage=stage,
+            stages=stages,
         )
-        if layout.ranks != expected_pcp_ranks:
-            raise RuntimeError(
-                "PCP group must follow ranks 0..N-1 reshaped as PCP x TP: "
-                f"expected={expected_pcp_ranks}, actual={layout.ranks}."
-            )
-        if tp_group is not None:
-            first = stage_start + layout.rank_in_group * tp_size
-            expected_tp_ranks = tuple(range(first, first + tp_size))
-            if (
-                tuple(tp_group.ranks) != expected_tp_ranks
-                or int(dist.get_rank()) != first + tp_rank
-            ):
-                raise RuntimeError(
-                    "TP group coordinates disagree with the rank-aligned "
-                    f"PCP x TP mesh: expected={expected_tp_ranks}, "
-                    f"actual={tuple(tp_group.ranks)}."
-                )
         if stages > 1:
             mesh = get_stage_mesh(axis_names, shape, group, layout.device_ids)
         else:
