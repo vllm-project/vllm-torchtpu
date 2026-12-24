@@ -11,11 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The gated output projection of a sequence-parallel step's attention, on the
-head outputs as the all-to-all returns them: ``[size, rows, d]``, block ``r``
-the heads rank ``r`` owns. Contracting over (block, column) takes the blocks
-where they landed; stacking them into ``[rows, size * d]`` first costs a copy
-per block."""
+"""The ends of a sequence-parallel step's attention exchange.
+
+``q_send`` builds the q all-to-all's send buffer in one kernel
+(``kernels/q_send.py``). ``gated_head_output`` is the gated output projection,
+on the head outputs as the all-to-all returns them: ``[size, rows, d]``, block
+``r`` the heads rank ``r`` owns. Contracting over (block, column) takes the
+blocks where they landed; stacking them into ``[rows, size * d]`` first costs a
+copy per block."""
 
 from __future__ import annotations
 
@@ -23,6 +26,60 @@ import jax
 import jax.numpy as jnp
 import torch
 from torch.tpu import pallas
+
+from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.models.inkling2_mini.kernels import q_send as q_send_kernel
+
+
+def q_send_applies(
+    x: torch.Tensor, weight: torch.Tensor, size: int, head_dim: int
+) -> bool:
+    """Whether ``q_send`` takes bf16 ``x`` ``[rows, hidden]`` and the ``[in,
+    out]`` ``weight``; decided from static shapes, so every rank decides
+    alike."""
+    rows, hidden = x.shape
+    return (
+        x.device.type == "tpu"
+        and shape_variants.can_branch_on_token_count()
+        and x.dtype == weight.dtype == torch.bfloat16
+        and weight.shape[0] == hidden
+        and weight.shape[1] % size == 0
+        and q_send_kernel.supports(rows, hidden, weight.shape[1] // size, head_dim)
+    )
+
+
+def q_send(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    size: int,
+    qk_clip: float,
+) -> torch.Tensor:
+    """The q send buffer ``[size, rows, width]`` of ``x`` ``[rows, hidden]``:
+    block ``d`` the l2-clipped heads rank ``d`` owns, ``l2_clip(x @ weight
+    viewed by head, qk_clip, scale)`` rounded once to ``x``'s dtype.
+    ``weight`` is ``[hidden, heads * head_dim]`` (``[in, out]``), ``scale``
+    the ``[heads, head_dim]`` ``q_scale``."""
+    return _q_send_op(x, weight, scale, size, qk_clip)
+
+
+@pallas.jax_op("pallas::inkling2_mini_q_send")
+def _q_send_op(
+    x: jax.Array, weight: jax.Array, scale: jax.Array, size: int, qk_clip: float
+) -> jax.Array:
+    return q_send_kernel.q_send(x, weight, scale, size=size, qk_clip=qk_clip)
+
+
+@_q_send_op.register_fake
+def _(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    size: int,
+    qk_clip: float,
+) -> torch.Tensor:
+    return x.new_empty((size, x.shape[0], weight.shape[1] // size))
 
 
 def gated_head_output_jax(

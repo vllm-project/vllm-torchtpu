@@ -968,8 +968,24 @@ class Inkling2Attention(nn.Module):
         # Unfused from the gating after the exchange, so the gate's matmul can
         # run while the head outputs are in flight.
         gate = self.fence(rows_proj("gate_attn", xq))
-        q = rows_proj("wq_du", xq).view(rows, -1, self.head_dim)
-        q = l2_clip(q, self.qk_clip, rows_proj.q_scale).to(dtype)
+        # [size, rows, heads * head_dim / size]: block d the heads rank d owns.
+        q_proj = rows_proj.proj["wq_du"]
+        if (
+            isinstance(q_proj.quant_method, UnquantizedLinearMethod)
+            and getattr(q_proj, WEIGHT_FLIPPED_ATTR, False)
+            and head_exchange.q_send_applies(xq, q_proj.weight, size, self.head_dim)
+        ):
+            q = head_exchange.q_send(
+                xq,
+                q_proj.weight,
+                rows_proj.q_scale,
+                size=size,
+                qk_clip=self.qk_clip,
+            )
+        else:
+            q = q_proj(xq)[0].view(rows, -1, self.head_dim)
+            q = l2_clip(q, self.qk_clip, rows_proj.q_scale).to(dtype)
+            q = q.reshape(rows, size, -1).transpose(0, 1)
         # Block d of [size, rows, width]: rank d's heads' rel (clipped by the
         # head owner) and sink, then the inputs of its KV heads. q travels
         # alone, so it reaches the attention kernel contiguous: a view of it
@@ -995,7 +1011,7 @@ class Inkling2Attention(nn.Module):
             send = torch.cat([x.transpose(0, 1) for x in pieces], dim=-1)
         # All rows, cut to the token count as ``TokenShard.gather`` cuts them.
         num_tokens = shard.num_tokens
-        q = shard.exchange(q.reshape(rows, size, -1).transpose(0, 1))
+        q = shard.exchange(q)
         q = (
             q.flatten(0, 1)
             .narrow(0, 0, num_tokens)

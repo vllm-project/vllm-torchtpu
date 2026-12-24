@@ -33,6 +33,7 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import merge_kv
 from vllm_torchtpu.models.inkling2_mini.kernels import (
     attn_res_norm,
     q_rel_sink,
+    q_send,
     rel_sink_attention,
     sharded_conv,
     short_conv,
@@ -1453,6 +1454,79 @@ def test_q_rel_sink_kernel_tolerance_catches_faults(fault: str) -> None:
             _assert_rows_close(got[output], want[output])
 
 
+# --- sequence-parallel q send buffer ------------------------------------------
+
+
+def _q_send_inputs(rows: int, size: int, heads: int, hidden: int = 4608):
+    """x, the q projection ([in, out], as the linear method flips it) and the
+    per-head scale of a sequence-parallel step, sized so the clip binds on
+    some heads (head norms ~ 11 * (1, 2, 3) against qk_clip)."""
+    rng = np.random.default_rng(rows + size)
+    x = rng.standard_normal((rows, hidden)) * rng.uniform(0.5, 1.5, (rows, 1))
+    head_scale = np.tile(np.arange(1.0, 4.0), -(-heads // 3))[:heads, None]
+    scale = 11 * head_scale * rng.uniform(0.7, 1.3, (heads, _HEAD_DIM))
+    return (
+        jnp.asarray(x, jnp.bfloat16),
+        _bf16(rng, (hidden, heads * _HEAD_DIM), hidden**-0.5),
+        jnp.asarray(scale, jnp.bfloat16),
+    )
+
+
+def _q_send_reference(x, weight, scale, size: int) -> np.ndarray:
+    """float64 ``l2_clip(x @ weight, qk_clip, scale)`` in the send layout of
+    ``Inkling2Attention.forward_token_shard``."""
+    rows, heads = x.shape[0], scale.shape[0]
+    v = (_f64(x) @ _f64(weight)).reshape(rows, heads, -1) * _f64(scale)
+    norm = np.sqrt((v * v).sum(-1, keepdims=True))
+    v = v * np.minimum(_QRS_CLIPS["qk_clip"] / (norm + 1e-6), 1.0)
+    return v.reshape(rows, size, -1).transpose(1, 0, 2)
+
+
+def _q_send_kernel(x, weight, scale, size: int, block_ranks: int = 2) -> jax.Array:
+    return q_send.q_send(
+        x, weight, scale, size=size, qk_clip=_QRS_CLIPS["qk_clip"],
+        block_ranks=block_ranks, interpret=True,
+    )  # fmt: skip
+
+
+def _assert_send_close(got: jax.Array, want: np.ndarray) -> None:
+    # Each (block, row)'s worst error against its largest value: one bf16
+    # rounding, at most ~2**-8.
+    err = np.abs(_f64(got) - want).max(-1) / np.abs(want).max(-1)
+    assert err.max() < 2**-7, err.max()
+
+
+@pytest.mark.parametrize(
+    "rows, size, heads, block_ranks",
+    [(32, 16, 48, 2), (16, 16, 48, 1), (48, 4, 12, 2), (32, 3, 9, 2)],
+)
+def test_q_send_kernel(rows: int, size: int, heads: int, block_ranks: int) -> None:
+    """The q send kernel (interpreted) against the float64 clipped q in the
+    send layout, at the model's TP16 geometry and others (a block count that
+    does not divide the ranks runs one rank a step)."""
+    x, weight, scale = _q_send_inputs(rows, size, heads)
+    got = _q_send_kernel(x, weight, scale, size, block_ranks)
+    assert got.shape == (size, rows, heads * _HEAD_DIM // size)
+    assert got.dtype == jnp.bfloat16
+    _assert_send_close(got, _q_send_reference(x, weight, scale, size))
+
+
+@pytest.mark.parametrize("fault", ["unit_scale", "heads_swapped", "ranks_rolled"])
+def test_q_send_kernel_tolerance_catches_faults(fault: str) -> None:
+    """The tolerance of ``test_q_send_kernel`` rejects q without its scale,
+    heads in the wrong order and blocks sent to the wrong ranks."""
+    x, weight, scale = _q_send_inputs(32, 16, 48)
+    want = _q_send_reference(x, weight, scale, 16)
+    if fault == "unit_scale":
+        got = _q_send_kernel(x, weight, jnp.ones_like(scale), 16)
+    elif fault == "heads_swapped":
+        got = _q_send_kernel(x, weight, scale[::-1], 16)
+    else:
+        got = jnp.roll(_q_send_kernel(x, weight, scale, 16), 1, axis=0)
+    with pytest.raises(AssertionError):
+        _assert_send_close(got, want)
+
+
 # --- torch entry points under Dynamo's fake tensors ----------------------------
 
 
@@ -1508,6 +1582,13 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
                 chan_offset=32,
             )  # fmt: skip
             assert y.shape == x.shape and rest == [None, None]
+
+        send = head_exchange.q_send(
+            torch.empty(t, 4608, dtype=torch.bfloat16),
+            torch.empty(4608, 6 * _HEAD_DIM, dtype=torch.bfloat16),
+            torch.empty(6, _HEAD_DIM, dtype=torch.bfloat16), size=2, qk_clip=1.0,
+        )  # fmt: skip
+        assert send.shape == (2, t, 3 * _HEAD_DIM) and send.dtype == torch.bfloat16
 
         heads = torch.empty(4, t, 8, dtype=torch.bfloat16)
         gate = torch.empty(t, 32, dtype=torch.bfloat16)

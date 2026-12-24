@@ -72,7 +72,7 @@ def _bf16(v: jax.Array) -> jax.Array:
     return v.astype(jnp.bfloat16).astype(jnp.float32)
 
 
-def _clip_factor(sq_sum: jax.Array, threshold: float) -> jax.Array:
+def clip_factor(sq_sum: jax.Array, threshold: float) -> jax.Array:
     """``l2_clip``'s factor, computed as XLA computes it."""
     return jnp.minimum(threshold * (1.0 / (jnp.sqrt(sq_sum) + _EPS)), 1.0)
 
@@ -85,7 +85,7 @@ def _clip_heads(
     if width % _LANES == 0:
         heads = [y[:, h * width : (h + 1) * width] for h in range(num_heads)]
         heads = [
-            v * _clip_factor(jnp.sum(v * v, axis=-1, keepdims=True), threshold)
+            v * clip_factor(jnp.sum(v * v, axis=-1, keepdims=True), threshold)
             for v in heads
         ]
         rest = y.shape[1] - num_heads * width
@@ -96,7 +96,7 @@ def _clip_heads(
     for h in range(num_heads):
         head = (lane >= h * width) & (lane < (h + 1) * width)
         sq_sum = jnp.sum(jnp.where(head, sq, 0.0), axis=-1, keepdims=True)
-        factor = jnp.where(head, _clip_factor(sq_sum, threshold), factor)
+        factor = jnp.where(head, clip_factor(sq_sum, threshold), factor)
     return y * factor
 
 
