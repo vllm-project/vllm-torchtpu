@@ -633,9 +633,9 @@ def fused_ep_moe_push(
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
-    # The wide pair kernels also return each pair's row-scale bits on a step
-    # they pad: there slab_row is laid out per source in whole tiles, unlike
-    # the row scales' repeat.
+    # The wide pair kernels also return each slab_row entry's row-scale bits
+    # on a step they pad: there slab_row's size and spacing differ from the
+    # row scales' repeat.
     pair_scale_at = (
         layout[0]
         if wide_pairs

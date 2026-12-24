@@ -351,8 +351,13 @@ N_TABLE_OUTS = 1 + 5 + 5 + 1 + 3
 
 def _store_tables(t, outs, *, ep, g):
     seg_o, small_o, kt_o, counts_o = outs[0], outs[1:6], outs[6:11], outs[11]
-    for k, part in enumerate(t["seg"]):
-        seg_o[k] = part[:g, :ep]
+    # The segment table as its consumers read it, [3, g, ep] words end to end:
+    # stored flat here rather than relaid out by XLA after the call.
+    n_seg = 3 * g * ep
+    seg_rows = jnp.concatenate([part[:g] for part in t["seg"]], 0)
+    for r, part in enumerate(_flatten_rows(seg_rows, ep, n_seg)):
+        w = min(LANES, n_seg - r * LANES)
+        seg_o[pl.ds(r * LANES, w)] = part[0, :w]
     for o, part, n in zip(small_o, t["small"], _small_sizes(g)):
         o[...] = part[0, :n]
     for o, part in zip(kt_o, t["kernel_tables"]):
@@ -370,7 +375,7 @@ def _store_tables(t, outs, *, ep, g):
 def _table_out_shapes(ep, g):
     i32 = jnp.int32
     return (
-        jax.ShapeDtypeStruct((3, g, ep), i32),
+        jax.ShapeDtypeStruct((3 * g * ep,), i32),
         *(jax.ShapeDtypeStruct((n,), i32) for n in _small_sizes(g)),
         *(jax.ShapeDtypeStruct((g, ep), i32) for _ in range(5)),
         jax.ShapeDtypeStruct((8, ep), i32),
