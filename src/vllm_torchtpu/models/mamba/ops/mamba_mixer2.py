@@ -60,6 +60,7 @@ def _use_decode_kernel(
     _, d_state, hp = recurrent_state.shape
     if not (
         projected_states.shape[0] > 0
+        and projected_states.dtype == jnp.bfloat16
         and conv_state.ndim == 3
         and conv_state.dtype == jnp.float32
         and recurrent_state.dtype == jnp.float32

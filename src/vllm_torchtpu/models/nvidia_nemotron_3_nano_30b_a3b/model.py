@@ -25,6 +25,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models import nemotron_h
 
 from vllm_torchtpu.layers.adapter import ir_ops
+from vllm_torchtpu.models.mamba.ops.mamba_mixer2 import mamba2_recurrent_state_shape
 
 
 class NemotronHForCausalLM(nemotron_h.NemotronHForCausalLM):
@@ -36,6 +37,14 @@ class NemotronHForCausalLM(nemotron_h.NemotronHForCausalLM):
         # the model-level sizing must declare the dtype the layers allocate.
         _, *rest = super().get_mamba_state_dtype_from_config(vllm_config)
         return (torch.float32, *rest)
+
+    @classmethod
+    def get_mamba_state_shape_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        # `VllmMambaMixer2.get_state_shape` stores the SSM state transposed.
+        conv_shape, ssm_shape = super().get_mamba_state_shape_from_config(vllm_config)
+        return conv_shape, mamba2_recurrent_state_shape(*ssm_shape)
 
     def process_weights_after_loading(self) -> None:
         # The `tpu` RMSNorm providers convert the weight to float32 on every

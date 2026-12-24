@@ -576,9 +576,9 @@ def mamba2_decode_step(
     """Runs one Mamba-2 decode step for the ``R`` request rows of ``proj``.
 
     Args:
-      proj: ``(R, F)`` in_proj rows, one per request, ``R % 8 == 0``; the conv
-        input is ``proj[:, x_offset : x_offset + conv_dim]`` and the raw dt is
-        ``proj[:, dt_offset : dt_offset + H]``.
+      proj: ``(R, F)`` bfloat16 in_proj rows, one per request, ``R % 8 == 0``;
+        the conv input is ``proj[:, x_offset : x_offset + conv_dim]`` and the
+        raw dt is ``proj[:, dt_offset : dt_offset + H]``.
       conv_state: ``(K - 1, S, conv_dim)`` float32 conv window cache, tap-major
         (``jnp.swapaxes`` of the slot-major cache, which TPU stores this way).
       ssm_state: ``(S, N, H * P)`` float32 SSM state cache, transposed: slot
@@ -608,6 +608,9 @@ def mamba2_decode_step(
     hist, _, conv_dim = conv_state.shape
     _, d_state, hp = ssm_state.shape
     n_heads = head_params.shape[1]
+    if proj.dtype != jnp.bfloat16:
+        # B and C reach the MXU broadcast as bf16, exact only for bf16 rows.
+        raise ValueError(f"Expected bfloat16 in_proj rows, got {proj.dtype}.")
     if hp % n_heads or (hp // n_groups) % _LANES or d_state % 8:
         raise ValueError(
             f"Unsupported state shape {ssm_state.shape} for {n_heads} heads "
