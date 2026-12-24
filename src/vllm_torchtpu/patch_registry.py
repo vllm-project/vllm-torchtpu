@@ -113,6 +113,14 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_dcp_fine_prefix_hits",
     ),
+    # Hash-unit prefix hits for DCP inside the model (model_features
+    # internal_dcp_fine_prefix, off by default).
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): Remove once vLLM's DCP
+    # hybrid coordinator hits at the hash unit.
+    Patch(
+        "vllm_torchtpu.core.internal_dcp_fine_prefix:patch_internal_dcp_fine_prefix_hits",
+        _ENGINE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
@@ -124,6 +132,13 @@ PATCHES = (
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    # TODO(vllm-project/vllm#75084): Remove this patch once the pinned vLLM
+    # includes NewRequestData.packed_block_ids.
+    Patch(
+        "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
+        _ENGINE,
+        vllm_config=True,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
