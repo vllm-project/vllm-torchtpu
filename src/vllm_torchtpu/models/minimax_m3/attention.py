@@ -635,7 +635,10 @@ class MiniMaxM3SparseAttention(nn.Module):
         )
 
     def _qkv(
-        self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+        self,
+        hidden_states: torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor]
+        | sp_ag_qkv.ShardRows,
     ) -> torch.Tensor:
         if isinstance(hidden_states, sp_ag_qkv.ShardRows):
             # Un-gathered rows: qkv_proj gathers them as it multiplies.

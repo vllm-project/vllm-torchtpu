@@ -129,30 +129,30 @@ def _make_op(mesh, n_cols: int, tab: np.ndarray):
     return op
 
 
-def _selftest(op, rank: torch.Tensor, n: int, hidden: int, cols: int) -> float:
-    """Rel L2 of one fused call on known e4m3 rows (every rank's, from one
-    seed) against the f64 host product: a row chunk gathered into the wrong
-    place shows."""
+def _selftest(op, rank: torch.Tensor, n: int, hidden: int, cols: int) -> bool:
+    """Whether one fused call on known rows (every rank's, from one seed)
+    gives the host's bits: integer e4m3 rows times a sparse ternary e4m3
+    weight sum exactly in f32 in any order, so the output must equal
+    bf16(f32(acc * scale) * w_scale) bitwise; a misplaced row chunk or a
+    wrong scale does not."""
     me = int(rank.reshape(-1)[0].item())
     rows = 4 * agm.ROW_ALIGN  # two chunks per half shard
-    rng = np.random.default_rng(97)
-    q = np.clip(rng.standard_normal((n * rows, hidden)) * 64, -448, 448)
-    s = (np.exp(rng.standard_normal((n * rows, 1))) / 448).astype(np.float32)
-    w = np.clip(rng.standard_normal((hidden, cols)) * 32, -448, 448)
-    ws = np.exp2(rng.integers(-12, -6, (cols,))).astype(np.float32)
-    q8 = torch.from_numpy(q.astype(np.float32)).to(torch.float8_e4m3fn)
-    w8 = torch.from_numpy(w.astype(np.float32)).to(torch.float8_e4m3fn)
+    gen = torch.Generator().manual_seed(97)
+    q = torch.randint(-16, 17, (n * rows, hidden), generator=gen).float()
+    s = torch.rand((n * rows, 1), generator=gen) / 448 + 1e-4
+    w = torch.randint(-1, 2, (hidden, cols), generator=gen).float()
+    w = w * (torch.rand((hidden, cols), generator=gen) < 0.1)
+    ws = torch.exp2(torch.randint(-12, -6, (cols,), generator=gen).float())
     device = rank.device
     out = op(
-        q8[me * rows : (me + 1) * rows].to(device),
-        torch.from_numpy(s).to(device),
-        w8.to(device),
-        torch.from_numpy(ws).to(device),
+        q[me * rows : (me + 1) * rows].to(torch.float8_e4m3fn).to(device),
+        s.to(device),
+        w.to(torch.float8_e4m3fn).to(device),
+        ws.to(device),
         rank,
     )
-    want = q8.double().numpy() @ w8.double().numpy() * s * ws
-    got = out.double().cpu().numpy()
-    return float(np.linalg.norm(got - want) / np.linalg.norm(want))
+    want = ((q.double() @ w.double()).float() * s * ws).to(torch.bfloat16)
+    return bool(torch.equal(out.cpu().view(torch.int16), want.view(torch.int16)))
 
 
 def arm(model: nn.Module) -> int:
@@ -187,17 +187,18 @@ def arm(model: nn.Module) -> int:
         if n_cols in _OPS:
             continue
         op = _make_op(armed.mesh, n_cols, armed.qrs_tab)
-        rel = _selftest(op, armed.rank, tp.world_size, k, n_cols)
+        exact = _selftest(op, armed.rank, tp.world_size, k, n_cols)
         seen = [None] * tp.world_size
-        torch.distributed.all_gather_object(seen, rel, group=tp.cpu_group)
-        if max(seen) >= 1e-2:
+        torch.distributed.all_gather_object(seen, exact, group=tp.cpu_group)
+        if not all(seen):
             raise RuntimeError(
-                f"ag_matmul_e4m3 [{k}, {n_cols}]: self-test failed: {seen}"
+                f"ag_matmul_e4m3 [{k}, {n_cols}]: self-test not bit-exact on ranks "
+                f"{[r for r, ok in enumerate(seen) if not ok]}"
             )
         _OPS[n_cols] = op
     logger.info(
         "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS=%d: attention input gather fused with "
-        "qkv_proj on %d layers (widths %s); self-test passed",
+        "qkv_proj on %d layers (widths %s); self-test bit-exact",
         envs.TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS,
         len(layers),
         sorted(_OPS),

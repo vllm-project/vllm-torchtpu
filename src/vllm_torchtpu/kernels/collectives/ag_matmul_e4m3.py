@@ -398,7 +398,9 @@ def ag_matmul(
     rank's rows), scale [8 R, 1] f32 (all rows, rank order), w [K, N] e4m3,
     w_scale [N] -> bf16 [8 R, N]; with ``widths`` (column groups splitting N
     in order, each a multiple of 128) one bf16 [8 R, width] per group. Call
-    under shard_map over the 1-D mesh whose order ``tab`` describes."""
+    under shard_map over the 1-D mesh whose order ``tab`` describes.
+    ``compute`` / ``comm`` False drop the products / the transfers: removal
+    arms for benchmarks, not for serving."""
     r, k = q.shape
     n = w.shape[1]
     if not applies(r, k, n):

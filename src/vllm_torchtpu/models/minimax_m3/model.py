@@ -307,7 +307,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         fp8: bool,
         e4m3_out: bool = False,
         shard_rows: bool = False,
-    ) -> tuple[torch.Tensor, object]:
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | sp_ag_qkv.ShardRows,
+    ]:
         """(shard + update, all-gathered norm(shard + update)): one fused pass
         over the shard when it feeds an e4m3 gather and an update is pending.
         ``e4m3_out`` returns the gathered e4m3 rows and their scales;
@@ -327,7 +330,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
     def _attn_norm_gather(
         self, shard: torch.Tensor, update: torch.Tensor | None
-    ) -> tuple[torch.Tensor, object]:
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | sp_ag_qkv.ShardRows,
+    ]:
         """`_norm_gather` of the attention input; its e4m3 rows stay
         un-gathered where qkv_proj gathers them itself (`sp_ag_qkv`)."""
         return self._norm_gather(

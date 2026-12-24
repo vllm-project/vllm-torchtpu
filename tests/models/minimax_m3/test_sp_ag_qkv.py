@@ -223,6 +223,22 @@ def test_below_min_tokens_keeps_the_gather(tp, monkeypatch):
     assert op.calls == 0 and {name for name, _ in got} == {"tuple"}
 
 
+def test_startup_selftest_is_bitexact(tp):
+    """`arm`'s self-test passes the kernel on every rank and fails a table
+    with two ring positions' owners swapped."""
+    tab = agm.layout_table(_devices())
+    bad = tab.copy()
+    bad[agm.OWNER, [0, 2]] = bad[agm.OWNER, [2, 0]]
+    for table, want in ((tab, [True] * TP), (bad, None)):
+        op = _KernelOp(tp, table)
+        seen = tp.run(
+            lambda r, op=op: sp_ag_qkv._selftest(
+                op, torch.tensor([[r]], dtype=torch.int32), TP, H, N
+            )
+        )
+        assert seen == want if want else not all(seen)
+
+
 def test_applies_gates(monkeypatch):
     tp = base._TP(TP)
     tp.local.rank = 0

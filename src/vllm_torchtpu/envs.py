@@ -1410,8 +1410,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and the product after it. Same bits (same e4m3 x e4m3 products, f32
     # accumulation and scaling as quant._e4m3_rows_matmul). Needs
     # TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER, TPU_MINIMAX_M3_SP_E4M3_QKV and
-    # qar_reduce_scatter armed (TPU_MINIMAX_M3_SP_QRS: its ring and mesh on a
-    # tpu7x 2x2x1). 0 = off.
+    # qar_reduce_scatter armed (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES and
+    # TPU_MINIMAX_M3_SP_QRS: its ring and mesh on a tpu7x 2x2x1). 0 = off.
     "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS", 0
     ),
