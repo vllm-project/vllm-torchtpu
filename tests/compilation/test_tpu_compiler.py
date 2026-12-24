@@ -477,6 +477,10 @@ class TestTpuCompilerCache:
                 "--xla_enable_hlo_passes_only=pass_b",
             ),
             (
+                "--xla_disable_hlo_passes=pass_a\u00a0--xla_disable_hlo_passes=pass_b",
+                "--xla_disable_hlo_passes=pass_a\u00a0--xla_disable_hlo_passes=pass_b",
+            ),
+            (
                 "--xla_disable_hlo_passes= --xla_disable_hlo_passes=",
                 "--xla_disable_hlo_passes= --xla_disable_hlo_passes=",
             ),

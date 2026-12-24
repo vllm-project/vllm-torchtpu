@@ -281,6 +281,8 @@ _TPU_COMPILE_ENV_IGNORED = {
 _CANONICAL_XLA_FLAG_RE = re.compile(r"^--([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$")
 _UNSAFE_RAW_FLAG_CHARS = frozenset({"'", '"', "\\"})
 _INDIRECT_EXPANSION_FLAGS = frozenset({"flagfile", "fromenv", "tryfromenv"})
+_XLA_FLAG_WHITESPACE = " \t\r\n"
+_XLA_FLAG_SPLIT_RE = re.compile(r"[ \t\r\n]+")
 
 _SET_LIKE_XLA_FLAGS = frozenset(
     {
@@ -530,11 +532,12 @@ def _normalize_xla_flag_env(raw: str | None) -> str | None:
     """Dedupe HLO pass-filter flags while keeping other flags in order."""
     if raw is None:
         return None
-    if any(ch in raw for ch in _UNSAFE_RAW_FLAG_CHARS):
-        return raw.strip()
-    tokens = raw.split()
-    if not tokens:
+    raw = raw.strip(_XLA_FLAG_WHITESPACE)
+    if not raw:
         return None
+    if any(ch in raw for ch in _UNSAFE_RAW_FLAG_CHARS):
+        return raw
+    tokens = _XLA_FLAG_SPLIT_RE.split(raw)
 
     parsed_tokens: list[tuple[str, str | None]] = []
     for token in tokens:

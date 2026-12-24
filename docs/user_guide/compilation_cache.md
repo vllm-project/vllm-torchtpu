@@ -51,8 +51,8 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
 - `LIBTPU_INIT_ARGS`: hashed verbatim because libtpu's flag parser is not available to this cache-key normalizer. Reordering flags, changing whitespace, or changing an override therefore produces a distinct key.
 - `XLA_FLAGS`:
     - Unset, empty, and whitespace-only values hash identically.
-    - When every whitespace-separated token has the canonical `--<name>[=<value>]` form (`[A-Za-z0-9_]` flag names, no quotes or backslashes, and no `--flagfile`/`--fromenv`/`--tryfromenv`), repeated non-empty values of `--xla_disable_hlo_passes` and `--xla_enable_hlo_passes_only` are deduplicated in place. All other flags stay in their relative input order.
-    - Strings containing quotes, backslashes, indirect-expansion flags, or non-canonical tokens keep their complete whitespace-normalized token sequence and skip HLO deduplication. Other flags are kept in input order because their parser semantics are not enumerated here.
+    - When every token is separated by a space, tab, carriage return, or line feed and has the canonical `--<name>[=<value>]` form (`name` starts with a letter or underscore and continues with letters, digits, or underscores, with no quotes or backslashes and no `--flagfile`/`--fromenv`/`--tryfromenv`), repeated non-empty values of `--xla_disable_hlo_passes` and `--xla_enable_hlo_passes_only` are deduplicated in place. All other flags stay in their relative input order.
+    - Strings containing quotes, backslashes, indirect-expansion flags, non-canonical tokens, or other separators keep their complete sequence after applying only those parser whitespace rules and skip HLO deduplication. Other flags are kept in input order because their parser semantics are not enumerated here.
 
 ## Device Placement (Multi-host EP and Single-rank Pallas)
 
