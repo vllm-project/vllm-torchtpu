@@ -49,6 +49,12 @@ from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu.additional_config_flags import DEFER_FIN_KEY
 from vllm_torchtpu.core import defer_fin, spin_wait
+from vllm_torchtpu.core.experimental.prefill_wave_scheduler import (
+    PrefillWaveScheduler,
+)
+from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import (
+    SrptPrefillScheduler,
+)
 
 BLOCK_SIZE = 16
 EOS_TOKEN_ID = 127
@@ -342,13 +348,20 @@ class TestDeferFin:
         assert spin_wait._WAIT_HOOKS == []
         assert Scheduler._free_request_blocks is orig_free
 
-        # 3. Unsupported prefill scheduler (checks free blocks before super().schedule).
-        for cls_name in ("SrptPrefillScheduler", "PrefillWaveScheduler"):
-            sched_cls = type(cls_name, (), {})
+        # 3. Unsupported prefill schedulers (and subclasses) that check free
+        # blocks before super().schedule().
+        class _CustomSrptScheduler(SrptPrefillScheduler):
+            pass
+
+        for sched_cls in (
+            SrptPrefillScheduler,
+            PrefillWaveScheduler,
+            _CustomSrptScheduler,
+        ):
             eng_sched = SimpleNamespace(
                 vllm_config=SimpleNamespace(additional_config={DEFER_FIN_KEY: True}),
                 model_executor=object.__new__(MultiprocExecutor),
-                scheduler=sched_cls(),
+                scheduler=object.__new__(sched_cls),
             )
             defer_fin.attach(eng_sched)
             assert spin_wait._WAIT_HOOKS == []
