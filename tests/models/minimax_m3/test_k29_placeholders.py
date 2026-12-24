@@ -23,8 +23,9 @@
   and indexed ops): both DCP4 ops are built and compared
   (`assert_same_placeholders`).
 - TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS (0 vs 1024) is read through ``envs``
-  while the kvhm path traces, and TPU_MINIMAX_M3_HP_FOLD_HEAD_MAJOR inside
-  the indexed op's JAX body (`assert_flag_keeps_placeholders`)."""
+  while the kvhm path traces, and TPU_MINIMAX_M3_HP_FOLD_HEAD_MAJOR /
+  TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS inside the indexed op's JAX body
+  (`assert_flag_keeps_placeholders`)."""
 
 import pytest
 import torch
@@ -154,12 +155,15 @@ def _kvhm_call(ops, monkeypatch):
     return fn, make_args
 
 
-def test_hp_fold_head_major_keeps_placeholders(ops, monkeypatch):
+@pytest.mark.parametrize(
+    "flag", ["TPU_MINIMAX_M3_HP_FOLD_HEAD_MAJOR", "TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS"]
+)
+def test_indexer_flags_keep_placeholders(ops, monkeypatch, flag):
     fn, make_args = _kvhm_call(ops, monkeypatch)
     assert_flag_keeps_placeholders(
         fn,
         make_args,
-        flag="TPU_MINIMAX_M3_HP_FOLD_HEAD_MAJOR",
+        flag=flag,
         monkeypatch=monkeypatch,
         num_tokens=NUM_TOKENS,
     )

@@ -1810,6 +1810,199 @@ def merge_head_candidates(
     return out[:num_tokens].reshape(num_tokens, num_heads, topk)
 
 
+class _PickClass(typing.NamedTuple):
+    """One tile class's picks: ``scores [n, topk]`` f32 and ``blocks [n,
+    topk]`` s32 (row = the class's query row), and where each request's rows
+    start (`msa_indexer.ClassScores`)."""
+
+    scores: jax.Array
+    blocks: jax.Array
+    first_tile: jax.Array
+    tile_start: jax.Array
+    block_q: int
+
+
+# `unfold_picks`: output tokens per tile, lanes per aligned window, and the
+# most VMEM its one grid step may hold (both classes' picks, the factor rows,
+# the output).
+_UNFOLD_TILE = 128
+_LANE = 128
+_UNFOLD_MAX_VMEM = 32 << 20
+
+
+def _unfold_vmem_bytes(classes, num_tokens: int, num_heads: int) -> int:
+    picks = sum(2 * c.scores.size * 4 for c in classes)
+    return picks + 8 * num_heads * num_tokens * 4 + num_tokens * _LANE * 4
+
+
+def unfold_picks_ok(classes, num_tokens: int, num_heads: int) -> bool:
+    """Whether `unfold_picks` takes these picks: both classes, whole lane
+    blocks of picks, whole token tiles, every head's lists in one row, and a
+    step that fits its VMEM bound."""
+    topk = classes[0].scores.shape[1]
+    return (
+        len(classes) == 2
+        and _unfold_vmem_bytes(classes, num_tokens, num_heads) <= _UNFOLD_MAX_VMEM
+        and all(c.scores.shape[0] % _LANE == 0 for c in classes)
+        and num_heads * 2 * topk <= _LANE
+        and topk % 4 == 0
+        and num_tokens % _UNFOLD_TILE == 0
+    )
+
+
+def _unfold_kernel(
+    first_ref, count_ref, start_ref, len_ref, large_ref, col_ref, row_ref,
+    s0_ref, b0_ref, s1_ref, b1_ref, f_ref, o_ref, *, heads, topk, scaled,
+):  # fmt: skip
+    """`unfold_picks`: each output tile of tokens takes, per request and head
+    crossing it, one run of its class's pick columns: two aligned lane blocks
+    of both classes rotated to the run's first column (lane = token), clipped
+    columns set to the class's first / last column, the fp8hl factor applied,
+    then one transpose puts the tokens on sublanes and the head's lists in
+    its lanes."""
+    width = 2 * topk
+    lane = jax.lax.broadcasted_iota(jnp.int32, (width, _LANE), 1)
+    is_score = jax.lax.broadcasted_iota(jnp.int32, (width, _LANE), 0) < topk
+    row = jax.lax.broadcasted_iota(jnp.int32, (_UNFOLD_TILE, heads * width), 0)
+    out_lane = jax.lax.broadcasted_iota(jnp.int32, (_UNFOLD_TILE, heads * width), 1)
+    classes = ((s0_ref, b0_ref), (s1_ref, b1_ref))
+
+    def block(s_ref, b_ref, j):
+        """Lane block `j` (clamped into the picks) as ``[2 topk, 128]``."""
+        nb = s_ref.shape[1] // _LANE
+        lanes = pl.ds(pl.multiple_of(jnp.clip(j, 0, nb - 1) * _LANE, _LANE), _LANE)
+        return jnp.concatenate([s_ref[:, lanes], b_ref[:, lanes].astype(jnp.float32)])
+
+    def rotated(lo, hi, r):
+        """Lanes ``r ..`` of the two blocks ``lo | hi``."""
+        shift = (_LANE - r) % _LANE
+        sel = lane[: lo.shape[0]] < _LANE - r
+        return jnp.where(sel, pltpu.roll(lo, shift, 1), pltpu.roll(hi, shift, 1))
+
+    def edges(s_ref, b_ref):
+        """The class's first and last column, ``[2 topk, 1]`` each."""
+        last = s_ref.shape[1] - 1
+        return (
+            block(s_ref, b_ref, 0)[:, 0:1],
+            block(s_ref, b_ref, last // _LANE)[:, last % _LANE : last % _LANE + 1],
+        )
+
+    edge = [edges(*c) for c in classes]
+
+    def tile(i, carry):
+        tok0 = i * _UNFOLD_TILE
+
+        def segment(k, acc):
+            start, length, large = start_ref[k], len_ref[k], large_ref[k] == 1
+            in_seg = (row + tok0 >= start) & (row + tok0 < start + length)
+            for h in range(heads):
+                c = col_ref[k * heads + h] + tok0 - start
+                kk = jnp.floor_divide(c, _LANE)
+                r = c - kk * _LANE
+                w = []
+                for (sr, br), (v0, vn) in zip(classes, edge):
+                    x = rotated(block(sr, br, kk), block(sr, br, kk + 1), r)
+                    x = jnp.where(lane + c < 0, v0, x)
+                    w.append(jnp.where(lane + c > sr.shape[1] - 1, vn, x))
+                x = jnp.where(large, w[1], w[0])
+                if scaled:
+                    f0 = row_ref[k * heads + h] + tok0 - start
+                    fk = jnp.floor_divide(f0, _LANE)
+                    nb = f_ref.shape[1] // _LANE
+
+                    def f_block(j, nb=nb):
+                        j = pl.multiple_of(jnp.clip(j, 0, nb - 1) * _LANE, _LANE)
+                        return f_ref[:, pl.ds(j, _LANE)]
+
+                    f = rotated(f_block(fk), f_block(fk + 1), f0 - fk * _LANE)[0:1]
+                    scale = large & is_score & (jnp.abs(x) < _UNFORCED_MAX)
+                    x = jnp.where(scale, x * f, x)
+                x = jnp.pad(x, ((h * width, (heads - 1 - h) * width), (0, 0))).T
+                take = in_seg & (out_lane >= h * width) & (out_lane < (h + 1) * width)
+                acc = jnp.where(take, x, acc)
+            return acc
+
+        first = first_ref[i]
+        acc = jnp.zeros((_UNFOLD_TILE, heads * width), jnp.float32)
+        acc = jax.lax.fori_loop(first, first + count_ref[i], segment, acc)
+        o_ref[pl.ds(pl.multiple_of(tok0, _UNFOLD_TILE), _UNFOLD_TILE), :] = acc
+        return carry
+
+    jax.lax.fori_loop(0, o_ref.shape[0] // _UNFOLD_TILE, tile, 0)
+
+
+def unfold_picks(
+    classes,
+    is_large: jax.Array,
+    cu_q_lens: jax.Array,
+    row_scale: jax.Array | None,
+    num_heads: int,
+    num_tokens: int,
+    *,
+    interpret: bool = False,
+) -> jax.Array:
+    """`_class_candidates`' packed candidates ``[T, G * 2 * topk]`` from the
+    two classes' picks (TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS), bit for bit: a
+    request's tokens of one head take consecutive columns of its class's
+    picks (``first_tile * block_q + row - tile_start``, its folded rows
+    consecutive), so each token tile copies a run per request and head
+    crossing it (`_unfold_kernel`), clipped into the class as the gather is;
+    the padding tokens after the last request are a run of the last request
+    slot. ``row_scale`` (PrefillOpt fp8hl) rescales the large class's
+    unforced scores per folded row, as the gather path does."""
+    topk = classes[0].scores.shape[1]
+    max_num_seqs = cu_q_lens.shape[0] - 1
+    total = num_tokens
+    real = cu_q_lens[-1:]
+    # Requests, then the padding tokens (as the last request slot does).
+    seg_seq = jnp.arange(max_num_seqs + 1, dtype=jnp.int32).at[-1].set(max_num_seqs - 1)
+    start = jnp.concatenate([cu_q_lens[:-1], real])
+    length = jnp.concatenate([cu_q_lens[1:] - cu_q_lens[:-1], total - real])
+    large = msa_indexer.lookup(is_large, seg_seq).astype(jnp.int32)
+    head = jnp.arange(num_heads, dtype=jnp.int32)[None, :]
+    rows0 = num_heads * start[:, None] + head * length[:, None]  # fold layout
+    col = []
+    for cls in classes:
+        tile_start = msa_indexer.lookup(cls.tile_start, seg_seq)[:, None]
+        first_tile = msa_indexer.lookup(cls.first_tile, seg_seq)[:, None]
+        col.append(first_tile * cls.block_q + rows0 - tile_start)
+    col = jnp.where(large[:, None] == 1, col[1], col[0]).reshape(-1)
+    tiles = total // _UNFOLD_TILE
+    tok0 = jnp.arange(tiles, dtype=jnp.int32) * _UNFOLD_TILE
+    count = functools.partial(jnp.searchsorted, method="compare_all")
+    first = count(start + length, tok0, side="right").astype(jnp.int32)
+    last = count(start, tok0 + _UNFOLD_TILE, side="left").astype(jnp.int32)
+    scaled = row_scale is not None
+    factor = (
+        jnp.pad(row_scale[None], ((0, 7), (0, 0)))
+        if scaled
+        else jnp.zeros((8, _LANE), jnp.float32)
+    )
+    kernel = functools.partial(
+        _unfold_kernel, heads=num_heads, topk=topk, scaled=scaled
+    )
+    picks = [x.T for c in classes for x in (c.scores, c.blocks)]  # lane-dense
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=7,
+            grid=(1,),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 5,
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        ),
+        out_shape=jax.ShapeDtypeStruct((total, num_heads * 2 * topk), jnp.float32),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=_unfold_vmem_bytes(classes, total, num_heads) + (16 << 20),
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_unfold_picks",
+    )(
+        first, last - first, start, length, large, col, rows0.reshape(-1), *picks,
+        factor,
+    )  # fmt: skip
+
+
 def _class_candidates(
     index_q: jax.Array,
     index_cache: jax.Array,
@@ -1893,7 +2086,7 @@ def _class_candidates(
             pos_fn=functools.partial(positions, block_q=plan.large_block_q),
             **fused_picks,
         )
-    picks, cols = [], []
+    classes = []
     for scored, block_q, transposed in (
         (plan.small(), plan.small_block_q, not plan.token_major),
         (plan.large(**large_kw), plan.large_block_q, True),
@@ -1917,19 +2110,41 @@ def _class_candidates(
                 col_pos,
                 live_rows=scored.num_tiles * block_q,
             )
-        picks.append(pack_candidates(s, b))
+        classes.append(_PickClass(s, b, scored.first_tile, scored.tile_start, block_q))
         large_scale = scored.row_scale
+    if envs.TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS and unfold_picks_ok(
+        classes, num_tokens, num_heads
+    ):
+        return unfold_picks(
+            classes, plan.is_large, cu_q_lens, large_scale, num_heads, num_tokens,
+            interpret=interpret,
+        )  # fmt: skip
+    return _gather_picks(
+        classes, plan.is_large, rows, seq_of_token, large_scale, num_heads, num_tokens
+    )
+
+
+def _gather_picks(
+    classes, is_large, rows, seq_of_token, large_scale, num_heads, num_tokens
+):
+    """`_class_candidates`' packed candidates ``[T, G * 2 * topk]``: each head's
+    and token's picks gathered from its class (`_PickClass`), at folded row
+    ``rows [G, T]`` of request ``seq_of_token [T]``."""
+    picks, cols = [], []
+    for cls in classes:
+        picks.append(pack_candidates(cls.scores, cls.blocks))
+        block_q = cls.block_q
         # Each head's and token's column in this class (`_class_scores`).
-        start = msa_indexer.lookup(scored.tile_start, seq_of_token)[None]
+        start = msa_indexer.lookup(cls.tile_start, seq_of_token)[None]
         off = rows - start
         col = (
-            msa_indexer.lookup(scored.first_tile, seq_of_token)[None] + off // block_q
+            msa_indexer.lookup(cls.first_tile, seq_of_token)[None] + off // block_q
         ) * block_q
         cols.append(jnp.clip(col + off % block_q, 0, picks[-1].shape[0] - 1))
     # A head's and token's picks: its large-class column if its request is
     # large, else its small-class one.
     col = jnp.where(
-        msa_indexer.lookup(plan.is_large, seq_of_token)[None],
+        msa_indexer.lookup(is_large, seq_of_token)[None],
         picks[0].shape[0] + cols[1],
         cols[0],
     )
@@ -1940,7 +2155,7 @@ def _class_candidates(
         def flat(x):
             return jnp.broadcast_to(x, col.shape).reshape(-1)
 
-        large = flat(msa_indexer.lookup(plan.is_large, seq_of_token)[None])
+        large = flat(msa_indexer.lookup(is_large, seq_of_token)[None])
         packed = jnp.where(
             large[:, None], picks[1][flat(cols[1])], picks[0][flat(cols[0])]
         )
@@ -1951,7 +2166,7 @@ def _class_candidates(
         # picked scores back in each row's own scale; forced and masked
         # scores stay as they are.
         factor = jnp.where(
-            msa_indexer.lookup(plan.is_large, seq_of_token)[None],
+            msa_indexer.lookup(is_large, seq_of_token)[None],
             large_scale[rows],
             1.0,
         ).reshape(-1, 1)

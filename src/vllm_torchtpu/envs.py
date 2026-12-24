@@ -559,6 +559,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_HP_CANDIDATE_WORDS: bool = False
     TPU_MINIMAX_M3_HP_FOLD_HEAD_MAJOR: bool = False
+    TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SC: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
@@ -4056,6 +4057,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fold's row gather. Same query rows bit for bit.
     "TPU_MINIMAX_M3_HP_FOLD_HEAD_MAJOR": env_bool(
         "TPU_MINIMAX_M3_HP_FOLD_HEAD_MAJOR", default=False
+    ),
+    # Prefill-sized indexer steps put the two tile classes' picks back in
+    # token order by run copies (msa_dcp.unfold_picks: a request's tokens of
+    # one head take consecutive pick columns), instead of concatenating the
+    # classes' padded picks and gathering every row. Same candidates.
+    "TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS": env_bool(
+        "TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS", default=False
     ),
     # SCALES=1: the (synchronous) page exchange also copies each live page's
     # K/V scale rows of the destination's KV head by remote DMA, in place of
