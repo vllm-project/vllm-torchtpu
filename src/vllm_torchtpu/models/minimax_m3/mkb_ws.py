@@ -299,7 +299,7 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
     if c4_buckets:
         c4_over = c4_trace_env()
         bad = mb.ws_attn_c4_refusals(dict(os.environ))
-        bad += c4_arm_refusals(c4_buckets, mb.ws_program_buckets(), ka_cfg, ka_buckets, first, nl)
+        bad += c4_arm_refusals(c4_buckets, mb.ws_program_buckets(), ka_cfg, ka_buckets, first, nl, moe_kind)
         bad += c4_env_refusals(c4_over)
         if bad:
             raise RuntimeError("; ".join(dict.fromkeys(bad)))
@@ -340,19 +340,23 @@ def program_ka(t: int, ka_cfg: tuple, ka_buckets) -> tuple:
     return ka_cfg if (ka_cfg and t in ka_buckets) else ()
 
 
-def c4_arm_refusals(c4_buckets, programs, ka_cfg: tuple, ka_buckets, first: int, nl: int) -> list:
-    """TPU_MINIMAX_M3_MK_WS_ATTN_C4 against the armed program: each c4 bucket is a WS program, and the program is the
-    all-KA one (the KA segment covers layers first .. first + nl - 1 and the bucket is a KA program): the only
-    verified hybrid (ws_mb ws_period_kall_c4). B2 (no KA barrier skip) is forced in ws_body, B3 (no ONEBAR form) is
-    ws_attn_c4_refusals'."""
+def c4_arm_refusals(c4_buckets, programs, ka_cfg: tuple, ka_buckets, first: int, nl: int,
+                    moe_kind: str = "ep") -> list:
+    """TPU_MINIMAX_M3_MK_WS_ATTN_C4 against the armed program: each c4 bucket is a WS program on the EP tail (no dual
+    layout), and its MoE block is one of the two verified hybrid forms: the EP tail on every layer (the bucket is not a
+    KA program; ws_mb ws_period_ep_c4) or the all-KA program (the KA segment covers layers first .. first + nl - 1 and
+    the bucket is a KA program; ws_mb ws_period_kall_c4). A partial KA segment (the runtime EP / KA branch) is not a
+    verified c4 form. B2 (no KA barrier skip) is forced in ws_body, B3 (no ONEBAR form) is ws_attn_c4_refusals'."""
     out = [f"TPU_MINIMAX_M3_MK_WS_ATTN_C4 {t}: not a WS program {tuple(programs)}" for t in c4_buckets
            if t not in programs]
-    if not ka_cfg or (ka_cfg[0], ka_cfg[1]) != (first, first + nl):
-        got = "off" if not ka_cfg else f"{ka_cfg[0]}-{ka_cfg[1] - 1}"
-        out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: needs the all-KA program (TPU_MINIMAX_M3_MK_WS_KA_LAYERS="
-                   f"{first}-{first + nl - 1}, got {got})")
-    out += [f"TPU_MINIMAX_M3_MK_WS_ATTN_C4 {t}: not in TPU_MINIMAX_M3_MK_WS_KA_BUCKETS {list(ka_buckets)}"
-            for t in c4_buckets if t not in ka_buckets]
+    if moe_kind != "ep":
+        out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: needs the EP tail (TPU_MOE_EXPERT_LAYOUT=ep), got {moe_kind}")
+    ka_full = bool(ka_cfg) and (ka_cfg[0], ka_cfg[1]) == (first, first + nl)
+    for t in c4_buckets:
+        if ka_cfg and t in ka_buckets and not ka_full:
+            out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4 {t}: a partial KA segment (TPU_MINIMAX_M3_MK_WS_KA_LAYERS="
+                       f"{ka_cfg[0]}-{ka_cfg[1] - 1}); the c4 forms are the EP tail or the all-KA program "
+                       f"({first}-{first + nl - 1})")
     return out
 
 

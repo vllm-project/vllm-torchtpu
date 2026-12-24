@@ -68,17 +68,20 @@ def test_refusals():
 
 
 def test_arm_refusals():
-    """arm_ws' checks against the armed program: WS program buckets, the all-KA program (layers 4..59), KA buckets."""
+    """arm_ws' checks against the armed program: WS program buckets, the EP tail, and a verified MoE form per c4
+    bucket (EP tail on every layer, or the all-KA program 4..59); a partial KA segment is refused."""
     ka = (4, 60, ("dsc",))
-    assert mkb_ws.c4_arm_refusals((16,), (16, 32), ka, (16, 32), 4, 56) == []
+    assert mkb_ws.c4_arm_refusals((16,), (16, 32), ka, (16, 32), 4, 56) == []      # all-KA
+    assert mkb_ws.c4_arm_refusals((16, 32), (16, 32), (), (), 4, 56) == []        # EP tail (served c16 / c32)
+    assert mkb_ws.c4_arm_refusals((16,), (16, 32), ka, (32,), 4, 56) == []        # T16 not a KA program: EP tail
+    assert mkb_ws.c4_arm_refusals((16,), (16, 32), (4, 26, ()), (32,), 4, 56) == []  # partial KA elsewhere only
     bad = {
-        "not a program": (((24,), (16, 32), ka, (16, 24, 32)), "not a WS program"),
-        "KA off": (((16,), (16, 32), (), ()), "got off"),
-        "KA partial": (((16,), (16, 32), (4, 26, ()), (16,)), "got 4-25"),
-        "not KA bucket": (((16,), (16, 32), ka, (32,)), "not in TPU_MINIMAX_M3_MK_WS_KA_BUCKETS"),
+        "not a program": (((24,), (16, 32), ka, (16, 24, 32), 4, 56), "not a WS program"),
+        "KA partial": (((16,), (16, 32), (4, 26, ()), (16,), 4, 56), "a partial KA segment"),
+        "dual": (((16,), (16, 32), (), (), 4, 56, "tp"), "needs the EP tail"),
     }
     for name, (args, needle) in bad.items():
-        out = mkb_ws.c4_arm_refusals(*args, 4, 56)
+        out = mkb_ws.c4_arm_refusals(*args)
         assert any(needle in r for r in out), (name, out)
 
 

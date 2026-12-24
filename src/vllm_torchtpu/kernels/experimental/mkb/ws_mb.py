@@ -507,6 +507,21 @@ def ws_seq_kall_c4(t, cfg, nl=None):
     return ws_seq(t, cfg, nl, moe="kall", attn="c4", name="ws_seq_kall_c4")
 
 
+def ws_period_ep_c4(t, cfg, nl=None):
+    """The hybrid on the served c16 / c32 MoE form: ws_period_ep_opt's program (Kernel A + EP routed on every layer,
+    WS_KA_PRE) with the c4 attention form (ws_period_call(attn="c4")); Kernel A keeps its per-layer barrier round (no
+    bskip under c4). Needs no TP-dense stacks. Sets C4_ATTN_ENV for the process."""
+    c4_attn_env()
+    return ws_period(t, cfg, nl, moe="ep", bskip=False, pre=True, name="ws_period_ep_c4", attn="c4")
+
+
+def ws_seq_ep_c4(t, cfg, nl=None):
+    """Reference of ws_period_ep_c4: per layer the c4 attention (layers_call attention-only), then the EP block
+    (ep_layer.ep_moe). Sets C4_ATTN_ENV for the process."""
+    c4_attn_env()
+    return ws_seq(t, cfg, nl, moe="ep", attn="c4", name="ws_seq_ep_c4")
+
+
 def _negctl_fn(ops, inner):
     """inner on the operands with residual row T - 1 scaled by 1 + 2^-6 (a pair that must differ)."""
     ops = dict(ops)
@@ -519,5 +534,13 @@ def ws_period_kall_c4_negctl(t, cfg, nl=None):
     """ws_period_kall_c4 with one residual row perturbed: ws_seq_kall_c4:ws_period_kall_c4_negctl must differ."""
     c = ws_period_kall_c4(t, cfg, nl)
     c.name = "ws_period_kall_c4_negctl"
+    c.fn = functools.partial(_negctl_fn, inner=c.fn)
+    return c
+
+
+def ws_period_ep_c4_negctl(t, cfg, nl=None):
+    """ws_period_ep_c4 with one residual row perturbed: ws_seq_ep_c4:ws_period_ep_c4_negctl must differ."""
+    c = ws_period_ep_c4(t, cfg, nl)
+    c.name = "ws_period_ep_c4_negctl"
     c.fn = functools.partial(_negctl_fn, inner=c.fn)
     return c

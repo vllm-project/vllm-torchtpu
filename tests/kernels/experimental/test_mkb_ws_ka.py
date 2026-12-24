@@ -283,6 +283,33 @@ def test_ws_period_kall_c4_matches_layer_chain(served_interp, c4_env, monkeypatc
         assert not np.array_equal(_bits(ref["qkv"]), _bits(neg["qkv"]))
 
 
+@pytest.mark.parametrize("neg", [False, True], ids=["bitwise", "negctl"])
+def test_ws_period_ep_c4_matches_layer_chain(served_interp, c4_env, monkeypatch, neg):
+    """The hybrid on the EP tail (ws_period_call(attn="c4"), moe="ep": layers_call's c4 attention + Kernel A + EP
+    routed, one program; the served c16 / c32 MoE form) equals the per-layer chain (c4 attention, then
+    ep_layer.ep_moe) bitwise at T8: qkv, residual, caches. negctl: one residual row perturbed must differ. Two tests
+    (each run of the interpreter is ~10 min); the served buckets T16 / T32 are checked on chip (ep4mb ep4pair)."""
+    t = 8
+    cfg = _small(monkeypatch)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    pool = harness.Pool(mesh, seed=0)
+    ref = _run(ws_mb.ws_seq_ep_c4(t, cfg, nl=NL_C4), mesh, pool)
+    if neg:
+        got = _run(ws_mb.ws_period_ep_c4_negctl(t, cfg, nl=NL_C4), mesh, pool)
+        assert not np.array_equal(_bits(ref["residual"]), _bits(got["residual"]))
+        return
+    got = _run(ws_mb.ws_period_ep_c4(t, cfg, nl=NL_C4), mesh, pool)
+    for k in ("qkv", "residual"):
+        assert np.isfinite(np.asarray(ref[k], np.float32)).all()
+        assert np.array_equal(_bits(ref[k]), _bits(got[k])), k
+    kv, idx = np.asarray(got["kv_stk"]), np.asarray(got["idx_stk"])
+    for l in range(NL_C4):
+        assert np.array_equal(_bits(kv.reshape(N, NL_C4, -1)[:, l]),
+                              _bits(np.asarray(ref[f"kv_{l:02d}"]).reshape(N, -1))), l
+        assert np.array_equal(_bits(idx.reshape(N, NL_C4, -1)[:, l]),
+                              _bits(np.asarray(ref[f"idx_{l:02d}"]).reshape(N, -1))), l
+
+
 def test_c4_plan_matches_prologue(c4_env, monkeypatch):
     """ws_period.c4_plan carries prologue.prologue's tables and layer_adapter.write_plan's run tables (T8: the
     16-row-padded write; T16: the prologue's own runs), and refuses the c32 fused env (no pk)."""

@@ -311,3 +311,21 @@ def test_r3_stacks_flag_off_empty(monkeypatch):
     assert mkb_ws.r3_stacks() == []
     monkeypatch.setenv("TPU_MINIMAX_M3_MK_WS_R3_STACKS", "1")
     assert len(mkb_ws.r3_stacks()) == 1
+
+
+# ---- MODE=ws TPU_MINIMAX_M3_MK_WS_ATTN_C4: the c4 program's one new operand, the step's request_distribution ------
+# (md.request_distribution, last in the WS op's operand list). begin_step's prologue op reads the step metadata
+# first (C32_META_IN), so the extra read by the MKB op must not move it: both traces keep the same inputs.
+
+
+def test_attn_c4_dist_operand_keeps_inputs(env):
+    from vllm.forward_context import get_forward_context
+
+    inner, plan = _inner(env)
+    for s in plan.sites:
+        def op(*a):
+            md = get_forward_context().attn_metadata[PREFIX.format(0)]
+            return OPS.layer(list(a[:_N_OUT]), a[_N_OUT], list(a[_N_OUT + 1:]) + [md.request_distribution])
+        plan.ops[("c32split", s.idx)] = op
+    _prebuild(inner, plan)
+    assert_same_placeholders({"ws+ATTN_C4 dist": _model_forward(inner)}, _make_args, num_tokens=NUM_TOKENS)
