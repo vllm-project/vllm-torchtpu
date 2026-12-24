@@ -1323,6 +1323,80 @@ def test_attn_res_norm_kernel_tolerance_catches_faults(fault: str) -> None:
         _assert_bf16_close(outs[0], want[0])
 
 
+@pytest.mark.parametrize(
+    "rows, num_blocks, num_queries, num_last, cached",
+    [(128, 1, 1, 1, False), (128, 4, 1, 2, True), (64, 8, 3, 1, True)],
+    ids=["one-block", "moe", "global"],
+)
+def test_attn_res_split_matches_one_call(
+    rows: int, num_blocks: int, num_queries: int, num_last: int, cached: bool
+) -> None:
+    """A mix as ``attn_res_prefix`` of its blocks and ``attn_res_norm_prefixed``
+    of the last source (interpreted) against the float64 mix and norm, within
+    the one-call kernel's tolerance; inverse RMS as the one call returns them."""
+    blocks, last, queries, weights = _attn_res_norm_inputs(
+        rows, num_blocks + 1, num_queries, num_last
+    )
+    *blocks, _ = blocks
+    kernel = functools.partial(attn_res_norm.attn_res_norm, eps=1e-6, interpret=True)
+    inv_rms = []
+    if cached:
+        _, inv_rms = kernel(
+            blocks[:-1], [blocks[-1]], queries[:1], weights[:1], last_inv_rms=True
+        )
+    mixes, lses, prefix_rms = attn_res_norm.attn_res_prefix(
+        blocks, [queries], eps=1e-6, block_inv_rms=inv_rms, interpret=True
+    )
+    outs, last_rms = attn_res_norm.attn_res_norm_prefixed(
+        (mixes, lses), last, queries, weights, eps=1e-6, last_inv_rms=True,
+        interpret=True,
+    )  # fmt: skip
+    want = _attn_res_norm_reference(blocks, last, queries, weights)
+    for out, exp in zip(outs, want, strict=True):
+        assert out.dtype == jnp.bfloat16 and out.shape == (rows, 4608)
+        _assert_bf16_close(out, exp)
+    _, want_rms = kernel(
+        blocks, last, queries, weights, block_inv_rms=inv_rms, last_inv_rms=True
+    )
+    for x, y in zip([*prefix_rms, *last_rms], want_rms, strict=True):
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+
+
+def test_attn_res_prefix_query_arrays_are_independent() -> None:
+    """One prefix call for a layer's two mixes (input and MoE queries) is
+    bitwise the two calls of one query array each."""
+    blocks, _, queries, _ = _attn_res_norm_inputs(128, 4, 3, 1)
+    moe_query = queries[:1] * 0.7
+    prefix = functools.partial(attn_res_norm.attn_res_prefix, eps=1e-6, interpret=True)
+    mixes, lses, _ = prefix(blocks, [queries, moe_query])
+    mixes_in, lses_in, _ = prefix(blocks, [queries])
+    mixes_moe, lses_moe, _ = prefix(blocks, [moe_query])
+    for x, y in zip(
+        [*mixes, *lses], [*mixes_in, *mixes_moe, *lses_in, *lses_moe], strict=True
+    ):
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+
+
+@pytest.mark.parametrize("fault", ["drop_block", "zero_lse"])
+def test_attn_res_split_tolerance_catches_faults(fault: str) -> None:
+    """The tolerance rejects a prefix missing a block and a prefix whose
+    log-sum-exps are lost (blocks and last source misweighted)."""
+    blocks, last, queries, weights = _attn_res_norm_inputs(128, 5, 1, 1)
+    *blocks, _ = blocks
+    want = _attn_res_norm_reference(blocks, last, queries, weights)
+    prefix_blocks = blocks[1:] if fault == "drop_block" else blocks
+    mixes, lses, _ = attn_res_norm.attn_res_prefix(
+        prefix_blocks, [queries], eps=1e-6, interpret=True
+    )
+    if fault == "zero_lse":
+        lses = [jnp.zeros_like(x) for x in lses]
+    outs, _ = attn_res_norm.attn_res_norm_prefixed(
+        (mixes, lses), last, queries, weights, eps=1e-6, interpret=True
+    )
+    with pytest.raises(AssertionError):
+        _assert_bf16_close(outs[0], want[0])
+
+
 # --- decode q / relative-state / sink projection ------------------------------
 
 _QRS_DIMS = dict(num_heads=3, head_dim=_HEAD_DIM, d_rel=16)
@@ -1637,6 +1711,21 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
             )  # fmt: skip
             assert (q.shape, q.dtype) == ((32, 1, 3 * _HEAD_DIM), torch.float32)
             assert rel_sink.shape == (32, 1, 3 * (_D_REL + 1))
+
+        rows_h = torch.empty(64, 4608, dtype=torch.bfloat16)
+        query, moe_query = torch.empty(3, 4608), torch.empty(1, 4608)
+        prefix, prefix_rms = attn_res.attn_res_prefix_kernel(
+            [rows_h, rows_h], [query, moe_query], 1e-6
+        )
+        assert len(prefix[0]) == len(prefix[1]) == 4 and len(prefix_rms) == 2
+        assert (
+            prefix[0][0].shape == rows_h.shape and prefix[0][0].dtype == torch.float32
+        )
+        outs, last_rms = attn_res.attn_res_norm_prefixed_kernel(
+            (prefix[0][:3], prefix[1][:3]), [rows_h], query,
+            [torch.empty(4608, dtype=torch.bfloat16)] * 3, 1e-6, last_inv_rms=True,
+        )  # fmt: skip
+        assert [o.shape for o in outs] == [rows_h.shape] * 3 and len(last_rms) == 1
 
         h = torch.empty(32, 4608, dtype=torch.bfloat16)
         norm_weight = torch.empty(4608, dtype=torch.bfloat16)

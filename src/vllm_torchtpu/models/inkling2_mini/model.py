@@ -1089,6 +1089,12 @@ class Inkling2Attention(nn.Module):
         )
 
 
+# Blocks a mix needs for ``Inkling2DecoderLayer`` to split it. At one block, a
+# 512-row bench ran a global layer's split input mix slower than one call (23.4
+# vs 21.9 us) and saved 1.4 us on a local one.
+_MIN_PREFIX_BLOCKS = 2
+
+
 def _valid_tokens(conv_metadata: tuple[torch.Tensor, ...]) -> torch.Tensor:
     """The step's unpadded rows, int32 ``[1]``: the query start of its first
     padding request (``request_distribution[2]`` counts the real ones)."""
@@ -1422,7 +1428,42 @@ class Inkling2DecoderLayer(nn.Module):
         fused = messages is None and attn_res.kernel_applies(h)
         if block_inv_rms is None:
             block_inv_rms = []
-        if fused and self.attn_query is not None:
+        # A sequence-parallel layer mixes its blocks ahead, where the step
+        # waits on the collectives that make h and a, and adds h (and a) to
+        # those mixes after them (ops/attn_res.py).
+        split = (
+            fused
+            and shard is not None
+            and len(blocks) >= _MIN_PREFIX_BLOCKS
+            and attn_res.prefix_applies(h)
+        )
+        split_attn = split and self.attn_query is not None
+        split_mlp = split and not self.is_block_boundary
+        attn_prefix = mlp_prefix = None
+        if split_attn or split_mlp:
+            queries = [self.attn_query] if split_attn else []
+            queries += [self.mlp_query] if split_mlp else []
+            (mixes, lses), inv_rms = attn_res.attn_res_prefix_kernel(
+                blocks, queries, self.eps, block_inv_rms
+            )
+            block_inv_rms += inv_rms
+            num_attn = self.attn_query.shape[0] if split_attn else 0
+            if split_attn:
+                attn_prefix = mixes[:num_attn], lses[:num_attn]
+            mlp_prefix = mixes[num_attn:], lses[num_attn:]
+        if attn_prefix is not None:
+            assert self.attn_query is not None
+            xs, inv_rms = attn_res.attn_res_norm_prefixed_kernel(
+                attn_prefix,
+                [h],
+                self.attn_query,
+                [norm.weight for norm in norms],
+                self.eps,
+                last_inv_rms=self.is_block_boundary,
+            )
+            block_inv_rms += inv_rms
+            xq, xk, xv = xs * 3 if self.is_local else xs
+        elif fused and self.attn_query is not None:
             weights = [norm.weight for norm in norms]
             xs, inv_rms = attn_res.attn_res_norm_kernel(
                 blocks,
@@ -1480,7 +1521,12 @@ class Inkling2DecoderLayer(nn.Module):
             last, partial = [a], a.float()
         else:
             last, partial = [h, a], h.float() + a.float()
-        if fused:
+        if split_mlp:
+            assert mlp_prefix is not None and a.dtype == dtype
+            (mlp_in,), _ = attn_res.attn_res_norm_prefixed_kernel(
+                mlp_prefix, last, self.mlp_query, [self.mlp_norm.weight], self.eps
+            )
+        elif fused:
             # The kernel returns last[0]'s dtype, the torch path h's.
             assert a.dtype == dtype
             (mlp_in,), inv_rms = attn_res.attn_res_norm_kernel(
