@@ -37,6 +37,7 @@ from vllm_torchtpu.core.kv_cache_compat import (
     is_full_attention_entry,
     is_mamba_entry,
     is_uniform_type_spec,
+    iter_leaf_entries,
     iter_leaf_specs,
     unwrap_layer_spec,
 )
@@ -204,10 +205,13 @@ def _pool_attention_geometry(
 
     geometry_group = candidates[0]
     spec = cast(AttentionSpec, geometry_group.kv_cache_spec)
+    geometry_entry = iter_leaf_entries(
+        kv_cache_config.kv_cache_groups[geometry_group.kv_cache_group_id]
+    )[0]
     kernel_block_size = kernel_block_size_by_gid.get(
         geometry_group.kv_cache_group_id, spec.block_size
     )
-    if compresses_rows(spec):
+    if compresses_rows(geometry_entry):
         # Describe the page by a one-row-per-token full-attention group if
         # there is one (for example an unsplit draft group), else by the
         # spec's stored rows.
@@ -238,7 +242,9 @@ def _pool_attention_geometry(
                 tokens_per_state,
             )
             kernel_block_size = spec.get_num_kernel_states(kernel_block_size)
-            spec = replace(spec, block_size=stored_rows(spec), tokens_per_state=1)
+            spec = replace(
+                spec, block_size=stored_rows(geometry_entry), tokens_per_state=1
+            )
     return spec, geometry_group.backend, kernel_block_size
 
 
@@ -303,7 +309,11 @@ def resolve_block_major_pool_layout(
     # This layout is derived from the first attention spec's block size, while
     # a pool with a row-compressing spec is allocated from its stored rows
     # (_pool_attention_geometry); the two would disagree on `split`.
-    if any(compresses_rows(s) for s in attention_specs):
+    if any(
+        compresses_rows(entry)
+        for group in kv_cache_config.kv_cache_groups
+        for entry in iter_leaf_entries(group)
+    ):
         raise NotImplementedError(
             "the block-major pool does not support attention specs whose page "
             "stores block_size // tokens_per_state rows"

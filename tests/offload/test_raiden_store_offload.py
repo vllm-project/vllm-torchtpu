@@ -2892,7 +2892,8 @@ class TestHybridGeometry(unittest.TestCase):
         from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 
         mgr = MambaManager if isinstance(spec, MambaSpec) else FullAttentionManager
-        block_size = spec.block_size if isinstance(spec.block_size, int) else 1280
+        raw_block_size = getattr(spec, "block_size", 1280)
+        block_size = raw_block_size if isinstance(raw_block_size, int) else 1280
         return KVCacheGroup(
             kv_cache_specs={"layer": spec},
             manager_config=mgr.config(),
@@ -2940,6 +2941,7 @@ class TestHybridGeometry(unittest.TestCase):
         from vllm.v1.kv_cache_interface import MambaSpec
 
         spec = MagicMock(spec=MambaSpec)
+        spec.block_size = 1280
         spec.page_size_bytes = page
         return spec
 
@@ -4217,17 +4219,19 @@ def _build_spec(
     )
     if kv_cache_config is None:
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
+        default_layer = FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=max(1, tokens_per_block // pcp_size),
+                num_kv_heads=1,
+                head_size=8,
+                dtype=torch.bfloat16,
+            )
+        )
         kv_cache_config = SimpleNamespace(
             kv_cache_groups=kv_cache_groups
-            or [
-                KVCacheGroup(
-                    kv_cache_specs={},
-                    manager_config=FullAttentionManager.config(),
-                    block_size=16,
-                )
-            ],
+            or [KVCacheGroup.from_layers({"attn": default_layer})],
             kv_cache_tensors=[object()],
         )
     with contextlib.ExitStack() as stack:

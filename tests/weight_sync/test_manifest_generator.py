@@ -1074,6 +1074,7 @@ def test_transformers_orig_to_new_regex_real_vllm() -> None:
         _validate_and_invert_orig_to_new_regex,
     )
 
+    assert NESTED_ATTN_SCALE_MAPPER.orig_to_new_regex
     assert (
         _validate_and_invert_orig_to_new_regex(
             NESTED_ATTN_SCALE_MAPPER.orig_to_new_regex,
@@ -1098,6 +1099,7 @@ def test_transformers_orig_to_new_regex_real_vllm() -> None:
         )
         hf_model.base_model_prefix = bmp
         wrapper = Base.__new__(Base)
+        torch.nn.Module.__init__(wrapper)
         wrapper.model = hf_model
         wrapper.config = hf_model.config
         wrapper._create_hf_to_vllm_mapper()

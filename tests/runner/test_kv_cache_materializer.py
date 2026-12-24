@@ -18,6 +18,7 @@ import torch
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -777,3 +778,50 @@ def test_direct_attention_allocation_rejects_mixed_attention_group():
         kv_cache_groups=[mixed_group],
     )
     assert _can_allocate_attention_cache_directly(cfg) is False
+
+
+def test_pool_attention_geometry_respects_sliding_window_policy():
+    """A sliding-window group with `tokens_per_state > 1` keeps full `block_size`
+    rows in `_pool_attention_geometry`, matching the policy-aware normalizer."""
+    sw_spec = AttentionSpec(
+        block_size=512,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=2,
+    )
+    sw_group = KVCacheGroup.from_layers(
+        {"sw": SlidingWindowManager.layer_config(sw_spec, sliding_window=128)}
+    )
+    mamba_spec = MambaSpec(block_size=512, shapes=[(4096,)], dtypes=[torch.bfloat16])
+    mamba_group = KVCacheGroup.from_layers(
+        {"mamba": MambaManager.layer_config(mamba_spec)}
+    )
+    cfg = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[sw_group, mamba_group],
+    )
+    attn_groups = [
+        [
+            AttentionGroup(
+                backend=PallasAttentionBackend,
+                layer_names=["sw"],
+                kv_cache_spec=sw_spec,
+                kv_cache_group_id=0,
+            )
+        ],
+        [
+            AttentionGroup(
+                backend=PallasAttentionBackend,
+                layer_names=["mamba"],
+                kv_cache_spec=mamba_spec,
+                kv_cache_group_id=1,
+            )
+        ],
+    ]
+    geometry = _pool_attention_geometry(cfg, attn_groups, {0: 256, 1: 512})
+    assert geometry is not None
+    spec, _backend, kernel_block_size = geometry
+    assert spec.block_size == 512
+    assert kernel_block_size == 256

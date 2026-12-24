@@ -2122,7 +2122,7 @@ def resolve_attention_geometry(
     assert groups, "TPURaidenOffloadingConnector: no KV cache groups"
     # The geometry below is derived from the full `block_size`, while a
     # row-compressing spec's page stores block_size // tokens_per_state rows.
-    if any(compresses_rows(leaf) for g in groups for leaf in iter_leaf_specs(g)):
+    if any(compresses_rows(leaf) for g in groups for leaf in iter_leaf_entries(g)):
         raise NotImplementedError(
             "TPURaidenOffloadingConnector does not support attention specs whose "
             "page stores block_size // tokens_per_state rows"

@@ -127,13 +127,6 @@ class KVCacheGroupLike(Protocol):
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int: ...
 
 
-class SpecWrapperLike(Protocol):
-    """Structural contract for legacy objects wrapping a `kv_cache_spec`."""
-
-    @property
-    def kv_cache_spec(self) -> KVCacheSpec: ...
-
-
 class PolicyCarrierLike(Protocol):
     """Structural contract for RFC #42449 part 2 objects carrying `ManagerConfig`."""
 
@@ -150,7 +143,6 @@ type KVCachePolicySubject = (
     KVCacheLayerEntry
     | KVCacheGroupEntry
     | PolicyCarrierLike
-    | SpecWrapperLike
     | UniformTypeKVCacheSpecsLike
 )
 
