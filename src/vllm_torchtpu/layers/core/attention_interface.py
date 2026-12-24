@@ -41,7 +41,7 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
 )
 from vllm_torchtpu.kernels.flash_attention.kernel import flash_attention
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
-from vllm_torchtpu.kernels.mla import kv_cache_utils
+from vllm_torchtpu.kernels.mla import kv_cache_utils, swa_window_merge
 from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     KVCacheType,
     SparseMLAKVCacheSpec,
@@ -1271,6 +1271,149 @@ def sparse_mla_attention_unified(
     return new_kv_cache, output
 
 
+def sparse_mla_window_lse_merge_unified(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    kv_cache: jax.Array,
+    prefix_out: jax.Array,
+    prefix_lse: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    mesh: Mesh,
+    spec: SparseMLAKVCacheSpec,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    *,
+    window_size: int = 128,
+    return_lse: bool = False,
+    merge_enabled: jax.Array | None = None,
+) -> tuple[jax.Array, ...]:
+    """Fused Bank B SWA-``window_size`` attention + online LSE merge over a
+    unified 576B SparseCore KV cache.
+
+    Reads ONLY the ``<= window_size - 1`` cached prefix tokens per active
+    sequence from pre-update ``kv_cache`` and attends directly over
+    ``(kv_c_normed, k_pe)`` for the current chunk, while scattering the new
+    latents into ``kv_cache`` independently (enabling SparseCore/TensorCore
+    overlap). Eliminates ``[T, H, 640]`` Q concat, per-token Bank B SC gather,
+    and separate ``merge_attn_lse_pair`` HBM round-trips.
+    """
+    assert spec.cache_type is KVCacheType.UNIFIED
+    lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
+    word_bytes = kv_cache_utils.WORD_BYTES
+    lane_bytes = kv_cache_utils.TILE_LANE_BYTES
+    assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
+        "unified sparse MLA requires fp8 nope=512 and rope=64, "
+        f"got {lkv_dim}+{rope_dim}"
+    )
+
+    cache_spec = sparse_mla_cache_partition_spec()
+    merge_arg = (
+        jnp.asarray(merge_enabled, jnp.bool_)
+        if merge_enabled is not None
+        else jnp.asarray(True, jnp.bool_)
+    )
+    in_specs = (
+        P(None, None, None),  # ql_nope
+        P(None, None, None),  # q_pe
+        P(None, None),  # kv_c_normed
+        P(None, None),  # k_pe
+        cache_spec,  # kv_cache (unified)
+        P(None, None, None),  # prefix_out
+        P(None, None),  # prefix_lse
+        P(None),  # seq_lens
+        P(None),  # block_tables
+        P(None),  # query_start_loc
+        P(None),  # request_distribution
+        P(),  # merge_enabled
+    )
+    out_specs: tuple[Any, ...] = (
+        (P(None, None, None), P(None, None), cache_spec)
+        if return_lse
+        else (P(None, None, None), cache_spec)
+    )
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
+
+    def _local(
+        ql_nope_,
+        q_pe_,
+        kv_c_normed_,
+        k_pe_,
+        kv_cache_,
+        prefix_out_,
+        prefix_lse_,
+        seq_lens_,
+        block_tables_,
+        query_start_loc_,
+        request_distribution_,
+        merge_enabled_,
+    ):
+        # Prefix gather reads pre-update kv_cache (strictly positions < prefix_len),
+        # so the TC SWA+LSE kernel has zero RAW dependency on the SC scatter below.
+        merged = swa_window_merge.sparse_mla_swa_window_lse_merge(
+            ql_nope_,
+            q_pe_,
+            kv_c_normed_,
+            k_pe_,
+            kv_cache_,
+            None,
+            prefix_out_,
+            prefix_lse_,
+            seq_lens_,
+            block_tables_,
+            query_start_loc_,
+            request_distribution_,
+            window_size=window_size,
+            sm_scale=sm_scale or 1.0,
+            k_scale=dequant_scale,
+            cache_layout=cache_layout,
+            return_lse=return_lse,
+            merge_enabled=merge_enabled_,
+        )
+        new_kv_cache = sparse_mla_write_unified_kv_shard(
+            kv_cache_,
+            kv_c_normed_,
+            k_pe_,
+            seq_lens_,
+            block_tables_,
+            query_start_loc_,
+            spec=spec,
+        )
+        if return_lse:
+            merged_out, merged_lse = cast(tuple[jax.Array, jax.Array], merged)
+            return merged_out, merged_lse, new_kv_cache
+        return cast(jax.Array, merged), new_kv_cache
+
+    results = jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(
+        ql_nope,
+        q_pe,
+        kv_c_normed,
+        k_pe,
+        kv_cache,
+        prefix_out,
+        prefix_lse,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        merge_arg,
+    )
+    if return_lse:
+        merged_out, merged_lse, new_kv_cache = results
+        return new_kv_cache, merged_out, merged_lse
+    merged_out, new_kv_cache = results
+    return new_kv_cache, merged_out
+
+
 def sparse_mla_attention_dcp_unified(
     ql_nope: jax.Array,
     q_pe: jax.Array,
@@ -1961,6 +2104,150 @@ def sparse_mla_attention(
         return (output,)
     output, new_kv_cache_nope, new_kv_cache_rope = results
     return new_kv_cache_nope, new_kv_cache_rope, output
+
+
+def sparse_mla_window_lse_merge(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    kv_cache_nope: jax.Array,
+    kv_cache_rope: jax.Array,
+    prefix_out: jax.Array,
+    prefix_lse: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    mesh: Mesh,
+    nope_spec: SparseMLAKVCacheSpec,
+    rope_spec: SparseMLAKVCacheSpec,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    *,
+    window_size: int = 128,
+    return_lse: bool = False,
+    merge_enabled: jax.Array | None = None,
+) -> tuple[jax.Array, ...]:
+    """Fused Bank B SWA-``window_size`` attention + online LSE merge over split
+    ``(nope, rope)`` sparse MLA KV caches."""
+    lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
+    word_bytes = kv_cache_utils.WORD_BYTES
+    lane_bytes = kv_cache_utils.TILE_LANE_BYTES
+    assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
+        "sparse MLA window merge requires fp8 nope=512 and rope=64, "
+        f"got {lkv_dim}+{rope_dim}"
+    )
+    if nope_spec.layout is not rope_spec.layout:
+        raise ValueError(
+            "sparse MLA window merge requires matching NoPE and RoPE layouts; "
+            f"got {nope_spec.layout.value} and {rope_spec.layout.value}"
+        )
+
+    cache_spec = sparse_mla_cache_partition_spec()
+    merge_arg = (
+        jnp.asarray(merge_enabled, jnp.bool_)
+        if merge_enabled is not None
+        else jnp.asarray(True, jnp.bool_)
+    )
+    in_specs = (
+        P(None, None, None),  # ql_nope
+        P(None, None, None),  # q_pe
+        P(None, None),  # kv_c_normed
+        P(None, None),  # k_pe
+        cache_spec,  # kv_cache_nope
+        cache_spec,  # kv_cache_rope
+        P(None, None, None),  # prefix_out
+        P(None, None),  # prefix_lse
+        P(None),  # seq_lens
+        P(None),  # block_tables
+        P(None),  # query_start_loc
+        P(None),  # request_distribution
+        P(),  # merge_enabled
+    )
+    out_specs: tuple[Any, ...] = (
+        (P(None, None, None), P(None, None), cache_spec, cache_spec)
+        if return_lse
+        else (P(None, None, None), cache_spec, cache_spec)
+    )
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    cache_layout = nope_spec.layout.value
+
+    def _local(
+        ql_nope_,
+        q_pe_,
+        kv_c_normed_,
+        k_pe_,
+        kv_cache_nope_,
+        kv_cache_rope_,
+        prefix_out_,
+        prefix_lse_,
+        seq_lens_,
+        block_tables_,
+        query_start_loc_,
+        request_distribution_,
+        merge_enabled_,
+    ):
+        merged = swa_window_merge.sparse_mla_swa_window_lse_merge(
+            ql_nope_,
+            q_pe_,
+            kv_c_normed_,
+            k_pe_,
+            kv_cache_nope_,
+            kv_cache_rope_,
+            prefix_out_,
+            prefix_lse_,
+            seq_lens_,
+            block_tables_,
+            query_start_loc_,
+            request_distribution_,
+            window_size=window_size,
+            sm_scale=sm_scale or 1.0,
+            k_scale=dequant_scale,
+            cache_layout=cache_layout,
+            return_lse=return_lse,
+            merge_enabled=merge_enabled_,
+        )
+        new_nope, new_rope = sparse_mla_write_kv_shard(
+            kv_cache_nope_,
+            kv_cache_rope_,
+            kv_c_normed_,
+            k_pe_,
+            seq_lens_,
+            block_tables_,
+            query_start_loc_,
+            nope_spec=nope_spec,
+            rope_spec=rope_spec,
+        )
+        if return_lse:
+            merged_out, merged_lse = cast(tuple[jax.Array, jax.Array], merged)
+            return merged_out, merged_lse, new_nope, new_rope
+        return cast(jax.Array, merged), new_nope, new_rope
+
+    results = jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(
+        ql_nope,
+        q_pe,
+        kv_c_normed,
+        k_pe,
+        kv_cache_nope,
+        kv_cache_rope,
+        prefix_out,
+        prefix_lse,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        merge_arg,
+    )
+    if return_lse:
+        merged_out, merged_lse, new_nope, new_rope = results
+        return new_nope, new_rope, merged_out, merged_lse
+    merged_out, new_nope, new_rope = results
+    return new_nope, new_rope, merged_out
 
 
 def sparse_mla_attention_dcp(
