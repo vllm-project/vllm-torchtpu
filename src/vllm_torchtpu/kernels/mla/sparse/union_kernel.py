@@ -420,6 +420,10 @@ def _sc_bitset_dedup_body(
          chunks.
     """
     lanes = native_sc_gather.NUM_LANES  # 16
+    lanes_shift = lanes.bit_length() - 1
+    win_shift = window_size.bit_length() - 1
+    owners_is_po2 = (num_owners & (num_owners - 1)) == 0
+    owners_shift = num_owners.bit_length() - 1
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
     topk_vecs = topk // lanes
     win_vecs = window_size // lanes
@@ -451,7 +455,7 @@ def _sc_bitset_dedup_body(
         cp.wait()
 
     def _push_out(src, dst):
-        cp = pltpu.make_async_copy(src, dst, None)
+        cp = pltpu.make_async_copy(src, dst, src_sem=dma_sem.at[0])
         cp.start()
         cp.wait()
 
@@ -523,7 +527,11 @@ def _sc_bitset_dedup_body(
 
             max_pos = lax.fori_loop(q_start, q_end, _max_q_body, jnp.int32(-1))
             num_windows = jnp.where(
-                max_pos >= 0, (max_pos + window_size) // window_size, jnp.int32(0)
+                max_pos >= 0,
+                lax.shift_right_arithmetic(
+                    max_pos + jnp.int32(window_size), jnp.int32(win_shift)
+                ),
+                jnp.int32(0),
             )
 
             def _win_body(w_idx, w_state):
@@ -666,10 +674,13 @@ def _sc_bitset_dedup_body(
         @pl.when(final_cnt > 0)
         def _flush_tail():
             # Zero the unused part of the final flush_size block so masks are 0.
-            pad_end = ((final_cnt + lanes - 1) // lanes) * lanes
+            pad_vecs = lax.shift_right_arithmetic(
+                final_cnt + jnp.int32(lanes - 1), jnp.int32(lanes_shift)
+            )
+            pad_end = lax.shift_left(pad_vecs, jnp.int32(lanes_shift))
             z_i32 = jnp.zeros((lanes,), jnp.int32)
             # Zero any lanes in [final_cnt, pad_end) and remaining flush block.
-            tail_vec = pad_end - lanes
+            tail_vec = pad_end - jnp.int32(lanes)
             lane_mask = (tail_vec + lax.iota(jnp.int32, lanes)) < final_cnt
             f_lo[pl.ds(tail_vec, lanes)] = jnp.where(
                 lane_mask, f_lo[pl.ds(tail_vec, lanes)], z_i32
@@ -680,14 +691,15 @@ def _sc_bitset_dedup_body(
                     lane_mask, f_hi[pl.ds(tail_vec, lanes)], z_i32
                 )
 
-            def _zero_rest(vi):
+            def _zero_rest(vi, _):
                 off = vi * lanes
                 f_lo[pl.ds(off, lanes)] = z_i32
                 if use_hi:
                     assert f_hi is not None
                     f_hi[pl.ds(off, lanes)] = z_i32
+                return 0
 
-            lax.fori_loop(pad_end // lanes, flush_size // lanes, _zero_rest, 0)
+            lax.fori_loop(pad_vecs, flush_size // lanes, _zero_rest, 0)
 
             can_write = final_hbm_off + flush_size <= u_cap
 
@@ -712,7 +724,13 @@ def _sc_bitset_dedup_body(
         _push_out(len_buf, out_lens_hbm_ref.at[c])
 
     # Walk all chunks owned by this subcore: owner, owner + num_owners, ...
-    chunks_for_owner = (num_chunks - 1 - owner) // num_owners + 1
+    rem_chunks = jnp.int32(num_chunks - 1) - owner
+    if owners_is_po2:
+        chunks_for_owner = (
+            lax.shift_right_arithmetic(rem_chunks, jnp.int32(owners_shift)) + 1
+        )
+    else:
+        chunks_for_owner = rem_chunks // num_owners + 1
     chunks_for_owner = jnp.where(owner < num_chunks, chunks_for_owner, jnp.int32(0))
 
     def _chunk_loop(i, _):
@@ -779,7 +797,9 @@ def _prepare_union_plan_sc(
         subcore_axis_name="subcore",
     )
 
-    window_size = UNION_SC_WINDOW
+    # 16Q/32Q only needs mask_lo (4 B/pos -> 256 KiB for 65,536 tokens = 1 pass
+    # over 60K context); 64Q uses mask_lo + mask_hi (8 B/pos -> 256 KiB for 32K).
+    window_size = UNION_SC_WINDOW if use_hi else UNION_SC_WINDOW * 2
     scratch_types: dict[str, Any] = {
         "mask_lo": pltpu.VMEM((window_size,), jnp.int32),
         "topk_buf": pltpu.VMEM((topk,), jnp.int32),
