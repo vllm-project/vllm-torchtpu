@@ -16,6 +16,7 @@ Bridge the torch gdn_attention_core op for gated deltanet attention TPU impl
 
 """
 
+import dataclasses
 import functools
 
 import jax
@@ -1116,6 +1117,56 @@ def gated_rms_norm_silu(
     return out.astype(x.dtype)
 
 
+@dataclasses.dataclass(frozen=True)
+class GdnBlockLaunch:
+    """How run_jax_gdn_block_pooled_local launches the GDN kernel."""
+
+    # q/k/v and the b|a lane tile are read straight from the projection output.
+    raw: bool
+    # Both segments run as one launch.
+    single_launch: bool
+    # The kernel applies the gated norm (z read raw).
+    fused_norm: bool
+
+
+def gdn_block_launch(
+    num_tokens: int,
+    width: int,
+    dtype: jax.typing.DTypeLike,
+    *,
+    n_kq: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+) -> GdnBlockLaunch:
+    """The launch of one rank's GDN block on a `[num_tokens, width]`
+    projection output of `dtype`."""
+    qkv_size = 2 * n_kq * d_k + n_v * d_v
+    z_end = qkv_size + n_v * d_v
+    # The kernels read q/k/v and the b|a lane tile straight from the
+    # projection output when its rows and columns fall on HBM tiles.
+    raw = (
+        num_tokens % (8 * (4 // jnp.dtype(dtype).itemsize)) == 0
+        and qkv_size <= _RAW_MAX_QKV
+        and qkv_size % _LANE_TILE == 0
+        and z_end % _LANE_TILE == 0
+        and width >= z_end + _LANE_TILE
+        and 2 * n_v <= _LANE_TILE
+    )
+    return GdnBlockLaunch(
+        raw=raw,
+        # The single launch writes each value head at a lane-tile offset.
+        single_launch=(
+            raw
+            and num_tokens <= _SINGLE_LAUNCH_MAX_TOKENS
+            and d_v % _LANE_TILE == 0
+            and n_v * d_v <= _SINGLE_LAUNCH_MAX_OUT_WIDTH
+        ),
+        # The kernel stages z one lane-aligned value head at a time.
+        fused_norm=raw and d_v % _LANE_TILE == 0,
+    )
+
+
 def run_jax_gdn_block_pooled_local(
     mixed_qkvzba: jnp.ndarray,
     recurrent_state: jnp.ndarray,
@@ -1157,19 +1208,16 @@ def run_jax_gdn_block_pooled_local(
     num_tokens = mixed_qkvzba.shape[0]
     qkv_size = 2 * n_kq * d_k + n_v * d_v
     z_end = qkv_size + n_v * d_v
-    # The kernels read q/k/v and the b|a lane tile straight from the
-    # projection output when its rows and columns fall on HBM tiles.
-    raw = (
-        num_tokens % (8 * (4 // mixed_qkvzba.dtype.itemsize)) == 0
-        and qkv_size <= _RAW_MAX_QKV
-        and qkv_size % _LANE_TILE == 0
-        and z_end % _LANE_TILE == 0
-        and mixed_qkvzba.shape[1] >= z_end + _LANE_TILE
-        and 2 * n_v <= _LANE_TILE
+    launch = gdn_block_launch(
+        num_tokens,
+        mixed_qkvzba.shape[1],
+        mixed_qkvzba.dtype,
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d_k,
+        d_v=d_v,
     )
-    # The kernel stages z one lane-aligned value head at a time.
-    fused_norm = raw and d_v % _LANE_TILE == 0
-    if raw:
+    if launch.raw:
         qkv = b = a = mixed_qkvzba
     else:
         qkv = mixed_qkvzba[:, :qkv_size]
@@ -1201,18 +1249,12 @@ def run_jax_gdn_block_pooled_local(
         recurrent_state_dtype=recurrent_state_dtype,
         num_spec_tokens=num_spec_tokens,
         conv_weight_transposed=True,
-        raw_ba_column=z_end if raw else None,
-        # The single launch writes each value head at a lane-tile offset.
-        single_launch=(
-            raw
-            and num_tokens <= _SINGLE_LAUNCH_MAX_TOKENS
-            and d_v % _LANE_TILE == 0
-            and n_v * d_v <= _SINGLE_LAUNCH_MAX_OUT_WIDTH
-        ),
-        norm_weight=norm_weight if fused_norm else None,
-        norm_eps=norm_eps if fused_norm else None,
+        raw_ba_column=z_end if launch.raw else None,
+        single_launch=launch.single_launch,
+        norm_weight=norm_weight if launch.fused_norm else None,
+        norm_eps=norm_eps if launch.fused_norm else None,
     )
-    if fused_norm:
+    if launch.fused_norm:
         return pool, core.reshape(num_tokens, n_v * d_v)
     z = mixed_qkvzba[:, qkv_size:z_end]
     normed = gated_rms_norm_silu(
