@@ -522,11 +522,20 @@ def _build_exchange_rows_tables(
         if pair_rows is None
         else (pltpu.VMEM((ep, slab_rows, LANES), jnp.int32), pltpu.SemaphoreType.DMA)
     )
+    # With the scale bits, a zeroed buffer for the scale slab's scatter, one
+    # per call: the program's single zero broadcast would be shared by every
+    # layer's scatter, which then each copies it first (on the SparseCore).
+    n_zero = 0
+    if pair_rows is not None and pair_rows[2] is not None:
+        n_zero = pair_rows[3] + pair_shapes[2].shape[0] * LANES
+        pair_scratch += (pltpu.VMEM((n_zero,), jnp.int32), pltpu.SemaphoreType.DMA)
+    zero_shapes = (jax.ShapeDtypeStruct((n_zero,), jnp.int32),) if n_zero else ()
 
     def kernel(rank_sm, idx_sm, x_hbm, src_hbm, seg3_vm, out_hbm, dst_hbm, *rest):
         outs = rest[:N_TABLE_OUTS]
         pair_o = rest[N_TABLE_OUTS : N_TABLE_OUTS + len(pair_shapes)]
         rest = rest[N_TABLE_OUTS + len(pair_shapes) :]
+        zero_o, rest = rest[: len(zero_shapes)], rest[len(zero_shapes) :]
         send_sem, recv_sem, lsem, gsem, csem, cnt_vm, r3_vm = rest[:7]
         me = rank_sm[0]
         tx._exchange(
@@ -547,9 +556,15 @@ def _build_exchange_rows_tables(
             # Every payload, read while the tables are built; the pair rows
             # then come from it and the tables' plan bases.
             n, topk, scale_at, slab_end = pair_rows
-            pay_vm, psem = rest[7:]
+            pay_vm, psem = rest[7:9]
             pay = pltpu.make_async_copy(out_hbm, pay_vm, psem)
             pay.start()
+            zero = None
+            if zero_o:
+                zero_vm, zsem = rest[9:11]
+                zero_vm[...] = jnp.zeros((n_zero,), jnp.int32)
+                zero = pltpu.make_async_copy(zero_vm, zero_o[0], zsem)
+                zero.start()
 
             def tail(t):
                 pay.wait()
@@ -558,6 +573,8 @@ def _build_exchange_rows_tables(
                     me, pay_vm, rb, mb, t["plan"][2], pair_o, ep=ep, g=g, n=n,
                     topk=topk, slab_end=slab_end, scale_at=scale_at,
                 )  # fmt: skip
+                if zero is not None:
+                    zero.wait()
 
         _tables_after_exchange(
             me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm,
@@ -574,7 +591,8 @@ def _build_exchange_rows_tables(
                 num_scalar_prefetch=2,
                 in_specs=[tx._HBM, tx._HBM, vmem],
                 out_specs=(tx._HBM, tx._HBM)
-                + (vmem,) * (N_TABLE_OUTS + len(pair_shapes)),
+                + (vmem,) * (N_TABLE_OUTS + len(pair_shapes))
+                + (tx._HBM,) * len(zero_shapes),
                 scratch_shapes=(pltpu.SemaphoreType.DMA,) * 5
                 + _table_scratch(ep, n_cnt)
                 + pair_scratch,
@@ -585,7 +603,8 @@ def _build_exchange_rows_tables(
                 jax.ShapeDtypeStruct((n_rows, *rows.shape[1:]), rows.dtype),
             )
             + _table_out_shapes(ep, g)
-            + pair_shapes,
+            + pair_shapes
+            + zero_shapes,
             compiler_params=tx._compiler_params(),
             name=_exchange_name(
                 ep,
@@ -600,7 +619,12 @@ def _build_exchange_rows_tables(
         tables, pairs = tables[:N_TABLE_OUTS], tables[N_TABLE_OUTS:]
         if pairs:
             pairs = (
-                _unpack_pair_rows(pairs, pair_rows[0] // pair_rows[1], pair_rows[1]),
+                _unpack_pair_rows(
+                    pairs[: len(pair_shapes)],
+                    pair_rows[0] // pair_rows[1],
+                    pair_rows[1],
+                )
+                + tuple(pairs[len(pair_shapes) :]),
             )
         # The raw [ep, rows, 128] payload, for build_pair_tables, then the
         # pair rows where asked.
@@ -637,7 +661,9 @@ def build_exchange_rows_tables(
     ones it maps. `pair_rows` = dict(t_local, topk, scale_at, shard_stride)
     of a step whose payload carries build_local_ranks' words adds
     build_pair_rows' outputs (one tuple, last), computed from the payload and
-    the tables in this kernel's tail."""
+    the tables in this kernel's tail; with a scale_at, that tuple ends with a
+    zeroed int32 buffer for the scale slab's scatter to take as its operand
+    (scale slab + slab_row entries long)."""
     g = e_total // ep
     if g > LANES or ep > LANES or 2 * g + 3 > LANES:
         raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")

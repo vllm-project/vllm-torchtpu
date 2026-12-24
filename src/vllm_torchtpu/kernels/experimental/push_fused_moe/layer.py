@@ -951,6 +951,7 @@ def fused_ep_moe_push(
         pair_slab = None
         # One row scale per slab_row entry, where the pair kernel built them.
         pair_bits = None
+        scatter_base = None
         scale_rows = act_scale_slab_rows(ragged_stride)
         if wide_pairs:
             # The per-pair lookups and row scales, from the payload's ranked
@@ -969,6 +970,7 @@ def fused_ep_moe_push(
             )
             pair_tables = (pos_k, mirror_k)
             pair_bits = bits[0] if bits else None
+            scatter_base = bits[1] if len(bits) > 1 else None
         elif (
             kernel_plan_tables
             and pair_kernel
@@ -1067,8 +1069,10 @@ def fused_ep_moe_push(
                 # negative, so lax's scatter needs neither jnp's negative-index
                 # wrap nor the drop mode's bounds check.
                 n_slab = scale_rows * HIDDEN_LANE_BLOCK
+                if scatter_base is None:
+                    scatter_base = jnp.zeros((n_slab + slab_row.size,), jnp.int32)
                 added = lax.scatter_add(
-                    jnp.zeros((n_slab + slab_row.size,), jnp.int32),
+                    scatter_base,
                     slab_row[:, None],
                     scale_bits,
                     lax.ScatterDimensionNumbers(
