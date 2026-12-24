@@ -1,0 +1,237 @@
+# GLM Loop serving checks
+
+## Full model, 8 or 16 physical chips
+
+These are two independent serving tests. Each TPU7x host has four physical
+chips and eight logical devices. Use the same commit and matching vLLM
+environment on every host. For PP4, use a torch-tpu build with stage-local
+Pallas meshes (the single-host test used 0.3.0). Each PP column stays
+on one host. EP spans hosts. Leave the vLLM node count at its default
+of one per replica. Use a private test network. The API listens on all
+interfaces of host 0 on port 8000 and DP uses port 29500.
+
+### Start one server process per host
+
+From the repo root, set `LEADER_ADDR` to a reachable address of host 0,
+`HOST_RANK` to the zero-based host index and `MODEL_DIR` to the local
+78-layer FP8 checkpoint directory. Supply the same model on all hosts.
+Use the cluster's own TPU worker and topology environment. Check the
+generated environment overrides and exact vLLM argv with `--dry-run`.
+
+```bash
+export LEADER_ADDR="${LEADER_ADDR:?set the address of host 0}"
+export HOST_RANK="${HOST_RANK:?set the zero-based host index}"
+export MODEL_DIR="${MODEL_DIR:?set the checkpoint directory}"
+# Choose one mode across all hosts.
+MODE=prefill  # 8 chips, ranks 0 and 1
+# MODE=decode  # 16 chips, ranks 0 through 3
+args=(--mode "$MODE" --model "$MODEL_DIR" --load-format auto)
+python scripts/glm54_bench/multihost.py "${args[@]}" --dry-run
+python scripts/glm54_bench/multihost.py "${args[@]}"
+```
+
+For a checkpoint-free bring-up, run the following on each host with
+the same mode, address and rank settings. Use an empty output directory.
+
+```bash
+python scripts/glm54_bench/prepare.py --full --output /tmp/glm-loop-full
+python scripts/glm54_bench/multihost.py --mode "$MODE" \
+    --model /tmp/glm-loop-full --load-format dummy
+```
+
+| Mode | Hosts | PP / TP / DCP | DP global / local | EP | Headless DP start ranks | Compile sizes |
+| --- | --- | --- | --- | --- | --- | --- |
+| prefill | 2 | 4 / 1 / 1 | 4 / 2 | 4 | 2 | 16, 1024 |
+| decode | 4 | 1 / 2 / 2 | 16 / 4 | 32 | 4, 8, 12 | 16, 32, 48, 1024 |
+
+Both modes use token IDs, BF16 activations, FP8 KV, EP weight filtering,
+prefix caching, 8 sequences per DP rank, 1024 batched tokens and a model
+limit of 1048576. Record the KV groups and available blocks per engine
+after startup. The limit alone says nothing about resident concurrency.
+The memory utilization target defaults to 0.90. Adjust it consistently on
+all hosts if needed and repeat the capacity check. Leave block counts on auto.
+
+- Prefill uses synchronous chunked execution and hand-off depth 2.
+  Physical layers 26/14/14/24 occupy 26/28/28/24 slots. Stage 1 sends
+  the last first-visit Top-K table (anchor 38 in the synthetic model).
+  Stage 2 reuses it in slots 40, 41, 68 and 69. The second visit shares
+  weights and has its own window KV. There is no draft model.
+- Decode uses interleave 4, asynchronous scheduling and five MTP drafts.
+  The checkpoint needs an MTP layer. A full step has up to 48 verification
+  rows per engine. Check the sampled scheduler log and per-engine counters
+  for occupancy, draft acceptance, preemption and actual output.
+
+### Run clients on host 0
+
+Wait for all engines to initialize. Run the short probe first, then use
+only the block matching the running server.
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+python scripts/glm54_bench/smoke.py --boundaries --output /tmp/boundaries.json
+```
+
+On 8 chips, exercise four and eight sequences per rank on the same server.
+
+```bash
+for c in 16 32; do
+    python scripts/glm54_bench/smoke.py --chips 8 --long-context prefill \
+        --concurrency "$c" --trials 3 --output "/tmp/prefill-c$c.json"
+done
+```
+
+On 16 chips, run the 90K baseline and the 100K capacity test separately.
+
+```bash
+for n in 90000 100000; do
+    python scripts/glm54_bench/smoke.py --chips 16 --long-context decode \
+        --concurrency 128 --decode-length "$n" --trials 3 \
+        --output "/tmp/decode-${n}-c128.json"
+done
+```
+
+| Hot prompt | Prime input → output | Expected cached tokens | Hot output |
+| ---: | ---: | ---: | ---: |
+| 61440 | 49153 → 1 | 49152 | 16 |
+| 90000 | 89986 → 64 | 88064 | 1024 |
+| 100000 | 99986 → 64 | 98304 | 1024 |
+
+Each trial uses a fresh salt per request and pins the two waves to matching
+DP ranks. The client fails on a wrong cache hit or completion length.
+Results include timings for each pair, median client wall time and final
+token IDs. The hot rate counts uncached prompt tokens for prefill and
+completion tokens for decode. It includes client serialization and I/O.
+C128 describes offered concurrency. Check engine metrics for eight running
+requests on each of the 16 ranks before claiming sustained full occupancy.
+Real-weight correctness, actual capacity and multi-host throughput require
+separate device validation.
+
+## Single-host diagnostic on 4 chips
+
+This recipe exercises a synthetic text model on one TPU7x host with eight
+logical devices. It uses the full hidden size, expert count, Top-2048 and
+128-token causal window. Original layers 0–3, 26–31 and 54–55 map to 12
+physical layers. The six middle layers run twice for 18 target slots. The
+optional MTP layer has physical index 12 and a separate draft namespace.
+
+### Run
+
+From the repo root, use a [TorchTPU installation](../../docs/getting_started/installation.md)
+with the source checkout and the matching vLLM version. No checkpoint or
+tokenizer is needed. Use a new model directory for each configuration.
+
+```bash
+python scripts/glm54_bench/prepare.py --output /tmp/glm-loop
+python scripts/glm54_bench/serve.py --model /tmp/glm-loop --mode pp1 --dry-run
+python scripts/glm54_bench/serve.py --model /tmp/glm-loop --mode pp1
+```
+
+The launcher checks the platform plugin and visible devices in a separate
+process. Use `--preflight` alone for the host report. The stage mesh check
+reports the installed API only. The single-host defaults skip the GCE
+metadata query, while the JAX probe still verifies the devices.
+
+After the server is ready, run the probe in a second terminal on the same host.
+
+```bash
+python scripts/glm54_bench/smoke.py --boundaries --output /tmp/pp1.json
+```
+
+The probe pins requests to DP rank 0. It compares 16 greedy token IDs from
+a cold 4,225-token prompt against the same prompt after priming a new cache
+salt with 4,112 matching tokens and one different token. The extra 16 matching
+tokens cover MTP hash lookahead. The probe requires exactly 4,096 cached tokens
+on extend. The 129-token suffix crosses the window length.
+A missing usage record or empty token list fails the probe.
+The optional boundary sweep checks 127/128/129, 1023/1024/1025,
+2047/2048/2049 and 4223/4224/4225 input tokens. The last three include
+a second run after priming the prefix.
+
+### Comparisons
+
+Stop the server before changing modes. Keep the same model directory and
+give each probe a fresh result path.
+
+| Mode | PP | TP | DCP | DP | EP | Draft tokens |
+| --- | --- | --- | --- | --- | --- | --- |
+| pp1 | 1 | 1 | 1 | 8 | 8 | 0 |
+| dcp1 | 1 | 2 | 1 | 4 | 8 | 0 |
+| dcp2 | 1 | 2 | 2 | 4 | 8 | 0 |
+| mtp5 | 1 | 2 | 2 | 4 | 8 | 5 |
+| pp4 | 4 | 1 | 1 | 2 | 2 | 0 |
+
+- Repeat a mode with `serve.py --retain-full-kv` to keep all Loop 1 KV while
+  preserving its window mask. Compare the probe token IDs at fixed placement.
+- In the three DP4 modes, add `--decode-batch` to **smoke.py** to request
+  eight independent sequences per DP rank. Confirm the actual scheduled
+  batch and verify rows from the server before reporting full occupancy.
+  The MTP5 scheduler logs `GLM Loop verify rows=48` only when all eight
+  sequences have five draft tokens and six scheduled positions each. The
+  returned counts reflect engine output, including length truncation.
+- For a cache replay experiment, `--num-gpu-blocks-override` on **serve.py**
+  pins a previously measured per-worker block count. This can skip memory
+  profiling. Matching the block count alone does not guarantee a cache hit.
+  The API's `num_gpu_blocks` gauge aggregates engines. Use the worker value
+  when pinning. The default `--gpu-memory-utilization=0.90` sizes the cache
+  during startup. Monitor actual peak device usage, including compile and
+  temporary buffers. For a more conservative MTP5 launch use
+  `--gpu-memory-utilization=0.75`.
+- Retain the command, package versions, layer map, page layout, block counts,
+  device memory and server logs alongside each result. A successful HTTP
+  probe alone cannot establish intermediate tensor parity, rollback behavior,
+  acceptance rate or model accuracy. Dummy initialization is shape dependent.
+  Verify identical global weights before comparing different TP layouts.
+
+### Folded prefill
+
+Use a runtime with stage-local meshes. Check the planned transfers offline,
+then verify the runtime and start a single-host, synchronous PP4 server.
+
+```bash
+python scripts/glm54_bench/folded.py --model /tmp/glm-loop
+python scripts/glm54_bench/serve.py --mode pp4 --preflight
+python scripts/glm54_bench/serve.py --mode pp4 --model /tmp/glm-loop
+```
+
+Stages own 4/2/4/2 physical layers and 4/4/8/2 execution slots. The path
+0 → 1 → 2 → 1 → 2 → 3 carries the layer-26 index table on the first
+1 → 2 transfer and the second gate's input and beta on the next. Stage 2
+retains both index tables until the return visit. Each stage processes
+one chunk at a time. The two DP columns can have different active requests.
+The launcher disables peer replay and dynamic chunk selection for PP4.
+By default sends are synchronous. Add `--pp-handoff-depth 2` to **serve.py**
+to post the next input while a stage finishes sending the last output.
+The two middle stages keep the cycle exchange synchronous. They finish
+the previous transfer before writing the next chunk's index tables. This
+limit applies to each stage, independently of the scheduler queue length.
+
+In a second terminal, exercise each column in isolation, issue concurrent
+multi-chunk requests on both columns, disconnect a stream after its first
+event, then check the original request again. Check the server's abort
+counter separately to confirm the disconnect reached the scheduler.
+
+```bash
+python scripts/glm54_bench/smoke.py --pipeline --boundaries --output /tmp/pp4.json
+```
+
+### Long-context probes
+
+Use the prefill command with the PP4 server, then switch to the DP4 MTP5
+server for decode. Each client sends eight independent requests per DP
+rank. All warmups must finish before the hot wave starts.
+
+```bash
+python scripts/glm54_bench/smoke.py --long-context prefill --output /tmp/pp4-long.json
+python scripts/glm54_bench/smoke.py --long-context decode --output /tmp/mtp5-long.json
+```
+
+| Phase | Requests | Shared prefix | Prime input → output | Hot input → output | Required hit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prefill | 16 | 49152 | 49153 → 1 | 61440 → 16 | 49152 |
+| Decode | 32 | 89984 | 89986 → 64 | 90000 → 1024 | 88064 |
+
+The prime diverges immediately after the shared prefix. A prompt ending
+exactly at 49152 can lose a page of reuse. Each paired request uses a
+fresh salt and the same DP rank. The JSON records client wall time and
+the emitted token IDs. These tests exercise the cropped model. Use server
+statistics to check actual verify batch occupancy.
