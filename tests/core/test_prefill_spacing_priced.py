@@ -33,6 +33,7 @@ def _sched(target_ms=6.0, horizon=1.0, priced=False, max_wait_s=0.0):
     s._step_s = {}
     s._bin_s = {}
     s.running = []
+    s._long_hold = False
     return s
 
 

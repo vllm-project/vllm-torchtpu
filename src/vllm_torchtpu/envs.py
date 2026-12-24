@@ -462,6 +462,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S: float = 10.0
     VLLM_TPU_PREFILL_COALESCE_TOKENS: int = 0
     VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S: float = 0.5
+    VLLM_TPU_PREFILL_LONG_LANE_TOKENS: int = 0
+    VLLM_TPU_PREFILL_LONG_LANE_CADENCE: float = 0.0
     VLLM_TPU_PREFILL_TAIL_TARGET_S: float = 0.0
     VLLM_TPU_PREFILL_TAIL_LO: float = 0.75
     VLLM_TPU_PREFILL_TAIL_HI: float = 1.5
@@ -3411,6 +3413,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pending prompt arrived this many seconds ago.
     "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S", 0.5
+    ),
+    # PrefillSpacingScheduler long-prompt lane: prompts with at least this many
+    # uncached prompt tokens left are held out of a step while requests decode,
+    # until VLLM_TPU_PREFILL_LONG_LANE_CADENCE x (their last step's long-prompt
+    # tokens / max_num_batched_tokens) steps, scaled like the decode cadence by
+    # (decoding / VLLM_TPU_PREFILL_CADENCE_REF_DECODERS) ^ _REF_POWER, have run
+    # since; shorter prompts keep prefilling under the other rules. 0 (default)
+    # turns the lane off.
+    "VLLM_TPU_PREFILL_LONG_LANE_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_LONG_LANE_TOKENS", 0
+    ),
+    "VLLM_TPU_PREFILL_LONG_LANE_CADENCE": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_LONG_LANE_CADENCE", 0.0
     ),
     # PrefillSpacingScheduler tail-aware prefill (p90 e2el target P seconds;
     # 0, the default, turns every _TAIL_ knob off). A decoding request is
