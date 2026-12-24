@@ -19,7 +19,11 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+)
 
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
@@ -140,14 +144,20 @@ def _metadata_runner(adapter):
     bt.max_num_blocks_per_req = 4
     bt.get_cpu_tensor.return_value = torch.arange(16, dtype=torch.int32).view(4, 4)
     runner.input_batch = NS(block_table=[bt])
+    spec = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.bfloat16,
+        page_size_padded=16384,
+    )
+    runner.kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=spec)],
+    )
     builder = AttentionMetadataBuilder(
-        kv_cache_spec=FullAttentionSpec(
-            block_size=16,
-            num_kv_heads=2,
-            head_size=128,
-            dtype=torch.bfloat16,
-            page_size_padded=16384,
-        ),
+        kv_cache_spec=spec,
         layer_names=["attn.0"],
         vllm_config=MagicMock(),
         device=runner.device,
@@ -216,7 +226,7 @@ def test_forward_model_passes_adapter_kwargs(model_kwargs):
         return torch.zeros(2, 4)
 
     out, aux = TPUModelRunner._forward_model_with_kwargs(
-        NS(model=model),
+        NS(model=model, _megakernel=None, _token_lookback=None),
         torch.zeros(2, dtype=torch.int32),
         torch.zeros(2, dtype=torch.int32),
         None,
@@ -277,19 +287,33 @@ def test_kv_cache_manager_delegates_spec_and_cache(monkeypatch, connector):
         gid: tuple(t.shape) for gid, t in manager.runner.empty_slot_mappings.items()
     } == {0: (0,), 1: (0,)}
     assert manager.runner.precompiled == ["substitute"]
+    assert registered == []
     if connector:
+        assert manager.has_pending_kv_connector_caches is True
+        assert manager.register_kv_connector_caches() is True
         assert list(registered[0]) == ["layer.0"]
         assert registered[1] == ("runner", manager.runner)
     else:
+        assert manager.has_pending_kv_connector_caches is False
+        assert manager.register_kv_connector_caches() is False
         assert registered == []
 
 
 def test_kv_connector_needs_the_adapter_caches(monkeypatch):
     monkeypatch.setattr(kv_cache_manager, "has_kv_transfer_group", lambda: True)
     manager = KVCacheManager.__new__(KVCacheManager)
-    manager.runner = NS()
+    manager.runner = _fresh_runner()
+    adapter = _Adapter(manager.runner)
+    full_init = adapter.initialize_kv_cache
+
+    def init_without_named_caches(config):
+        full_init(config)
+        return None
+
+    adapter.initialize_kv_cache = init_without_named_caches
+    manager.model_adapter = adapter
     with pytest.raises(NotImplementedError):
-        manager._register_kv_connector(None)
+        manager.initialize_kv_cache(NS(num_blocks=None, kv_cache_groups=[]))
 
 
 def _fresh_runner(enforce_eager=False):
@@ -450,6 +474,7 @@ def test_capture_model_precompiles_the_adapter_inputs(monkeypatch):
     runner.vllm_config = runner.device = runner.model = None
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
+    runner._megakernel = None
     runner.num_tokens_paddings = [16, 32]
     runner.num_reqs_max_model_len, runner.num_reqs_most_model_len = 4, None
     calls = []

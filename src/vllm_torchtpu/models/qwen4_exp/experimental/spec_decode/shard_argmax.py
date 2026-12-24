@@ -44,6 +44,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+)
 
 from .. import plan
 
@@ -73,18 +77,18 @@ def combine_candidates(gathered: torch.Tensor) -> torch.Tensor:
 
 
 def _usable(model: Any) -> bool:
-    lp = getattr(model, "logits_processor", None)
-    head = getattr(model, "lm_head", None)
+    """Whether ``model``'s head can take the per-shard argmax: a vocab-parallel
+    `VocabParallelEmbedding` split over the TP group the all-gather below runs
+    on, in contiguous rank-ordered shards (no added vocab, so no padded
+    added-vocab block in any shard), behind a gathering `LogitsProcessor`."""
+    lp, head = model.logits_processor, model.lm_head
     return (
-        lp is not None
-        and head is not None
-        and getattr(head, "tp_size", 1) > 1
-        and not getattr(lp, "logits_as_input", False)
-        and getattr(lp, "use_all_gather", False)
-        # Contiguous rank-ordered shards: no added-vocab interleave, and the
-        # head is split over the TP group the all-gather below runs on.
-        and getattr(head, "num_embeddings_padded", None)
-        == getattr(head, "org_vocab_size_padded", None)
+        isinstance(lp, LogitsProcessor)
+        and isinstance(head, VocabParallelEmbedding)
+        and head.tp_size > 1
+        and not lp.logits_as_input
+        and lp.use_all_gather
+        and head.shard_indices.num_added_elements_padded == 0
         and head.tp_size == get_tensor_model_parallel_world_size()
     )
 

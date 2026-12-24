@@ -84,7 +84,6 @@ def _prepare(manager, num_prefills, target_num_reqs):
         num_reqs=MAX_NUM_SEQS,
         num_scheduled_tokens_per_req=q_lens,
         total_num_scheduled_tokens=sum(q_lens),
-        use_max_model_len=False,
         target_num_reqs=target_num_reqs,
         padded_num_reqs=MAX_NUM_SEQS,
     )
@@ -111,6 +110,7 @@ def test_local_reqs_fit_the_scaled_bucket(pcp_size, num_prefills):
         assert plan.local_num_split_reqs == 2 * num_prefills
         assert plan.rep_num_reqs == MAX_NUM_SEQS - num_prefills
         assert len(plan.host_metadata["ws_page_offset"]) == target
+        assert plan.local_to_request_major_token_indices is None
 
 
 @pytest.mark.parametrize("pcp_size", [2, 4])
@@ -147,7 +147,6 @@ def test_logits_rows_cover_a_sampling_bucket_above_the_request_bucket(
         num_reqs=num_reqs,
         num_scheduled_tokens_per_req=q_lens,
         total_num_scheduled_tokens=sum(q_lens),
-        use_max_model_len=False,
         target_num_reqs=target,
         padded_num_reqs=padded,
     )
@@ -176,7 +175,6 @@ def test_resumed_request_is_split(pcp_size):
         num_reqs=len(q_lens),
         num_scheduled_tokens_per_req=q_lens,
         total_num_scheduled_tokens=sum(q_lens),
-        use_max_model_len=False,
         target_num_reqs=target,
         padded_num_reqs=len(q_lens),
     )

@@ -35,7 +35,7 @@ dependencies = [
     # torch==2.13.0 above; a mismatched pair fails at operator-registration time,
     # not at install time.
     "torchvision==0.28.0",
-    "torch_tpu==0.2.0",
+    "torch_tpu==0.3.0",
     # High-bandwidth PJRT raw-transfer / KV-cache DMA engine backing the
     # raiden KV connector (disaggregated serving) and host KV offload; the
     # import name is `tpu_sync`. The wheel bundles one extension per
@@ -43,7 +43,7 @@ dependencies = [
     # installed torch at import time. Published to PyPI as nightly .dev
     # pre-releases, so it needs no registry source below. Currently published
     # for x86_64 only.
-    "tpu-sync-torch==0.1.1.dev20261130082033; platform_machine == 'x86_64'",
+    "tpu-sync-torch==0.1.2.dev20261215081910; platform_machine == 'x86_64'",
     # Imported directly by src/vllm_torchtpu/models/vllm/qwen3_vl_patch.py and
     # qwen4_exp/, so declared here rather than leaned on as a vLLM transitive.
     #
@@ -79,7 +79,7 @@ dependencies = [
     "ray[default]==2.60.1",
     "ray[data]==2.60.1",
     # Pinned latest tokamax version.
-    "tokamax==0.0.19.dev20261205",
+    "tokamax==0.0.19.dev20261210",
 ]
 
 [project.optional-dependencies]
@@ -224,10 +224,16 @@ ignore = [
 "src/vllm_torchtpu/models/kimi_k3/megakernel/common/**" = ["B023", "E501"]
 "src/vllm_torchtpu/models/kimi_k3/megakernel/runtime_shim/**" = ["E501", "S110"]
 
+# The diff-aware function recorder, adapted from vllm-project/ci-infra and
+# kept close to it. It runs inside every Python process of a recorded CI step,
+# so nothing in it may raise: each swallowed exception is on purpose.
+".buildkite/scripts/diff_aware/fnrec*.py" = ["S110", "SIM105"]
+
 # Library code logs through vllm_torchtpu.logger. Tests, scripts and
 # command-line tools print to the terminal on purpose.
 "!src/**" = ["T20"]
 "src/vllm_torchtpu/tools/merge_xplane.py" = ["T20"]
+"src/vllm_torchtpu/tools/build_expert_placement.py" = ["T20"]
 
 [tool.ruff.format]
 docstring-code-format = true
@@ -294,6 +300,7 @@ ignore-missing-imports = [
     "tokamax", "tokamax.*",
     "torch", "torch.*",
     "torch_tpu", "torch_tpu.*",
+    "torchvision", "torchvision.*",
     "runai_model_streamer", "runai_model_streamer.*",
     "tpu_sync", "tpu_sync.*",
     "tqdm", "tqdm.*",

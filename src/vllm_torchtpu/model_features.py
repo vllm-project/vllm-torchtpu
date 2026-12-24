@@ -11,35 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Default-off shared features that a model directory turns on for its configs.
+"""Default-off shared features a model directory turns on for its configs.
 
-A package in `models.MODEL_DIRECTORIES` may define, next to ``register()``,
-``shared_features(vllm_config) -> dict``: the shared features it wants for
-this config, by `SharedFeatures` field name (``{}`` for a config that is not
-its model). Like ``register()`` it must stay import-free. `configure` collects
-them once per process, from the process's own ``VllmConfig``, before the
-lifecycle patches of that process run (platform activation, engine core
-start, worker init), and checks them against `SharedFeatures`: an unknown name
-or a value of the wrong type raises. Shared code then reads `current()`. With
-no directory asking, every feature keeps its default (off).
-
-``shared_features`` reads only ``vllm_config`` (no environment variable, file or
-other process state), and only the fields that every process sees the same (for
-example ``model_config.architectures``), not the ones
-``TpuPlatform.check_and_update_config`` or a data-parallel rank changes later.
-The fields that differ from their defaults (`non_default`) are part of the TPU
-compile cache key (``compute_tpu_compilation_hash``), so a feature that changes
-a graph never reuses a program compiled without it.
+Contract, compile cache key and graph-neutral fields: "Shared features" in
+``docs/developers_guide/model_directories.md``.
 """
 
 import dataclasses
 import importlib
+import types
 from collections.abc import Mapping
 from typing import Any
 
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Field metadata for a feature that changes no compiled program directly (see
+# `graph_neutral_fields`). Declare the field as
+# ``dataclasses.field(default=..., metadata=GRAPH_NEUTRAL)`` and say in its
+# comment why no traced program reads it. Read-only: field metadata keeps a
+# view of this mapping, so a write would change every marked field.
+GRAPH_NEUTRAL: Mapping[str, bool] = types.MappingProxyType({"compile_key": False})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,6 +45,48 @@ class SharedFeatures:
     the field is then removed. A value must have the field's type (an ``int``
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
+
+    # Runner (spec decode, hybrid models with a checkpoint window): select
+    # every group's speculative seed-copy sources and fan them out over the
+    # pool split in one compiled program per buffer set (one upload) instead
+    # of an eager gather chain per group.
+    # Off by default: it adds one compiled program per buffer set, timed only
+    # on Qwen4Exp. TODO(DRZDONG): make it the default and delete this field
+    # and the eager selection `TPUModelRunner._spec_seed_sources` (whose
+    # source rule `spec_seed_rows.spec_seed_rows_impl` repeats) once a
+    # same-rig TPU run of a second hybrid model with MTP (Qwen3.5) shows a
+    # decode step time with the field on no higher than with it off.
+    spec_seed_rows_compiled: bool = False
+
+    # The module whose `fused_conv1d_gdn` the dense and pooled GDN ops run
+    # (`layers/core/gdn_attention.gdn_kernel_wrapper`); the PCP prefills always
+    # run the default. A model directory with its own copy of the kernel names
+    # the copy for the configurations it was validated on (`models/qwen3_5`).
+    # Off by default: a copy is validated only on its own model's
+    # configurations. TODO(mshrihari3): removed once that copy's changes are
+    # folded back into kernels/gdn/v3 and the copy is deleted
+    # (models/qwen3_5/README.md, "GDN kernel copy").
+    gdn_kernel_module: str = "vllm_torchtpu.kernels.gdn.v3.wrapper"
+
+    # Engine core: prefix hits at the hash block inside a group block D times
+    # larger, with vLLM DCP size 1 (core/internal_dcp_fine_prefix.py).
+    # Off by default: only DCP inside a model gives this layout.
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): remove once vLLM's
+    # DCP hybrid coordinator hits at the hash unit.
+    # Graph-neutral: only the scheduler reads it; the runner's copy path is unchanged.
+    internal_dcp_fine_prefix: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
+    # With internal_dcp_fine_prefix: at free, also register the hash boundaries
+    # inside the request's last block. Needs a Mamba checkpoint at each of them
+    # (prefix_cache_retention_interval) to raise the hit; at 0 it is metadata only.
+    # Off by default: same layout as internal_dcp_fine_prefix.
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): removed with it.
+    # Graph-neutral, like internal_dcp_fine_prefix.
+    internal_dcp_fine_prefix_seq_tail: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
@@ -128,13 +163,34 @@ def current() -> SharedFeatures:
 def non_default() -> dict[str, Any]:
     """This process's features that differ from their defaults, by name
     (``{}`` when no directory turned one on). The TPU compile cache key
-    includes them."""
+    includes the ones that are not graph-neutral (`compile_key_features`)."""
     default = dataclasses.asdict(SharedFeatures())
     return {
         name: value
         for name, value in dataclasses.asdict(_current).items()
         if value != default[name]
     }
+
+
+def graph_neutral_fields() -> frozenset[str]:
+    """The `SharedFeatures` fields declared with ``metadata=GRAPH_NEUTRAL``.
+
+    Every compile cache key factor that carries a shared feature leaves these
+    out: `compile_key_features` here, and a model directory's own
+    ``env_factors`` (`register_compile_cache_key`) for the values it maps onto
+    them."""
+    return frozenset(
+        field.name
+        for field in dataclasses.fields(SharedFeatures)
+        if not field.metadata.get("compile_key", True)
+    )
+
+
+def compile_key_features() -> dict[str, Any]:
+    """The `non_default` features minus the `graph_neutral_fields`. The TPU
+    compile cache key includes exactly these."""
+    neutral = graph_neutral_fields()
+    return {name: value for name, value in non_default().items() if name not in neutral}
 
 
 def reset() -> None:

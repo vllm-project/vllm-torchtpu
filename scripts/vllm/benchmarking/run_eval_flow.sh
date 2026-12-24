@@ -416,6 +416,37 @@ print('$task: score=' + str(report['score']) + ' (num=' + str(report['num']) + '
     fi
 }
 
+# Structured outputs via eval_json_schema.py. The pass rule is fixed, not
+# calibrated: every response must be valid on every config, so there is one
+# shared baseline at 1.0 and no tolerance. Regression failures still route
+# through eval_regression_failed, so EVAL_SOFT_FAIL=1 turns them into a
+# warning like every other suite.
+run_json_schema_eval() {
+    local task="json_schema"
+    local pass_rule="scripts/vllm/benchmarking/baselines/eval/json_schema.pass_rule.baseline.json"
+    local eval_log="${RESULTS_DIR}/eval_check_${task}.md"
+
+    rm -f "$RESULTS_DIR/results_${task}.json"
+    echo "Running eval_json_schema.py for task: $task (task config: $JSON_SCHEMA_TASK_CONFIG, concurrency: $JSON_SCHEMA_CONCURRENCY)..."
+    if ! python3 "$SCRIPT_DIR/eval_json_schema.py" \
+        --base-url "$BASE_URL" \
+        --model "$MODEL" \
+        --task-config "$JSON_SCHEMA_TASK_CONFIG" \
+        --concurrency "$JSON_SCHEMA_CONCURRENCY" \
+        --output-json "$RESULTS_DIR/results_${task}.json"; then
+        echo "::error::eval_json_schema.py could not evaluate $task. See logs above for details."
+        fail=1
+        return
+    fi
+
+    echo "=== Checking Eval Regression for $task ==="
+    python3 scripts/vllm/benchmarking/check_regression.py \
+      --mode eval \
+      --tolerance 0 \
+      --results-dir "$RESULTS_DIR" \
+      --baseline "$pass_rule" 2>&1 | tee "$eval_log" || eval_regression_failed "$task"
+}
+
 # Single source of truth for named --eval-suites entries:
 #   "<suite>:<runner>:<scope>"
 # Scope says when `all` includes the suite: "text" always, "config_lm_eval"
@@ -429,6 +460,7 @@ EVAL_SUITE_TABLE=(
     "humaneval_plus_tpu:lm_eval:text"
     "mbpp_plus_tpu:lm_eval:text"
     "mmmu_pro:mm_eval:multimodal"
+    "json_schema:json_schema:text"
 )
 
 eval_suite_runner() {
@@ -467,20 +499,22 @@ if [ ! -f "$CONFIG_FILE" ]; then
 fi
 
 # Read config-declared suite defaults in an isolated subshell before launching.
-# Suite variables start empty so only the config file sets them, and config
-# stdout is discarded so echoed notes are never eval'd. MODEL and
-# BENCHMARK_MODE start as run_benchmarks.sh starts them, and come back under
-# CONFIG_ names so this shell's own MODEL and environment stay as they were.
+# Suite variables start empty, and JSON_SCHEMA_TASK_CONFIG at its default, so
+# only the config file sets them, and config stdout is discarded so echoed
+# notes are never eval'd. MODEL and BENCHMARK_MODE start as run_benchmarks.sh
+# starts them, and come back under CONFIG_ names so this shell's own MODEL and
+# environment stay as they were.
 _config_vars=$(
     SCRIPT_DIR="$SCRIPT_DIR" bash -c '
         set -euo pipefail
         LM_EVAL_TASKS="mmlu_llama mmlu_pro"
         EVAL_SUITES=""
         PERF_SUITES=""
+        JSON_SCHEMA_TASK_CONFIG="$SCRIPT_DIR/task_configs/json_schema_default.yaml"
         MODEL=""
         BENCHMARK_MODE="${BENCHMARK_MODE:-serving}"
         source "$1" >/dev/null
-        for var in LM_EVAL_TASKS EVAL_SUITES PERF_SUITES; do
+        for var in LM_EVAL_TASKS EVAL_SUITES PERF_SUITES JSON_SCHEMA_TASK_CONFIG; do
             printf "%s=%q\n" "$var" "${!var}"
         done
         printf "CONFIG_MODEL=%q\n" "$MODEL"
@@ -569,6 +603,13 @@ if [ -n "$effective_eval_suites" ]; then
                 ;;
         esac
     done
+fi
+
+# Checked here, before any server boots: the json_schema suite would only find
+# its task config missing after the boot and every suite that runs before it.
+if [[ " ${SELECTED_EVAL_SUITES[*]} " == *" json_schema "* ]] && [ ! -f "$JSON_SCHEMA_TASK_CONFIG" ]; then
+    echo "ERROR: JSON_SCHEMA_TASK_CONFIG of $CONFIG_NAME is not a file: $JSON_SCHEMA_TASK_CONFIG"
+    exit 1
 fi
 
 NEEDS_LIVE_SERVER=0
@@ -712,6 +753,14 @@ EXTRA_LM_EVAL_MODEL_ARGS=$(python3 -c 'import json, sys; print(json.load(open(sy
 LM_EVAL_GEN_KWARGS=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("lm_eval_gen_kwargs", ""))' "$RESULTS_DIR/config.json")
 EVAL_TOLERANCE=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["eval_tolerance"])' "$RESULTS_DIR/config.json")
 PERF_TOLERANCE=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("perf_tolerance", 0.05))' "$RESULTS_DIR/config.json")
+JSON_SCHEMA_CONCURRENCY=$(python3 -c '
+import json, sys
+max_seqs = json.load(open(sys.argv[1])).get("max_num_seqs")
+if isinstance(max_seqs, int) and not isinstance(max_seqs, bool) and max_seqs > 0:
+    print(min(16, max_seqs))
+else:
+    print(16)
+' "$RESULTS_DIR/config.json")
 
 fail=0
 
@@ -756,6 +805,9 @@ for suite in "${SELECTED_EVAL_SUITES[@]}"; do
             else
                 run_mm_eval "$suite"
             fi
+            ;;
+        json_schema)
+            run_json_schema_eval
             ;;
     esac
 done

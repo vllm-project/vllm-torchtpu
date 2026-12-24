@@ -230,6 +230,10 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         or getattr(layer, "w2_bias", None) is not None
     ):
         return "the routed experts have biases"
+    if layer.w13_weight.dtype != torch.float8_e4m3fn:
+        # MOE_REQUANTIZE_WEIGHT_DTYPE can leave this method holding int8 or
+        # fp4 experts; the kernel fuses FP8 only.
+        return f"the routed experts are {layer.w13_weight.dtype}, not FP8"
     grouped = (
         layer.use_grouped_topk
         and layer.num_expert_group > 1
@@ -603,6 +607,12 @@ def moe_tp_decode_forward(
     already all-reduced over the TP group."""
     padding = token_padding._padding_state
     assert padding is not None, "moe_tp_decode needs the token-padding mask"
+    if not isinstance(padding, token_padding.TokenPaddingState):
+        # The kernel reads the mask as a valid prefix (n_valid rows), which a
+        # padding_of_rows selection is not.
+        raise NotImplementedError(
+            "moe_tp_decode does not support padding_of_rows row selections."
+        )
     sw13, ss13, sw2, ss2, bias, rank = (getattr(layer, n) for n in _BUFFERS)
     # The usual path's scoring function; everything after it is the op.
     scores = moe_routing._apply_scoring_fn(layer.scoring_func, router_logits)

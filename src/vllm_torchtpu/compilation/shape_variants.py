@@ -45,6 +45,7 @@ ShapeEnv, vLLM drops that guard, and nothing here can see it.
 from __future__ import annotations
 
 import contextlib
+import time
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -65,6 +66,16 @@ class ShapeSpecializationError(RuntimeError):
     """A token bucket cannot be served by the graph asked to compile it."""
 
 
+class _UncompiledRunnable:
+    """Placeholder for a bucket refused by a trace; never executed."""
+
+    def __init__(self, message: str) -> None:
+        self._message = message
+
+    def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise ShapeSpecializationError(self._message)
+
+
 # ---------------------------------------------------------------------------
 # What a trace assumed about the token count
 # ---------------------------------------------------------------------------
@@ -79,9 +90,7 @@ def _placeholder_values(graph: fx.GraphModule) -> list[Any]:
     for node in graph.graph.nodes:
         if node.op != "placeholder":
             break
-        value = _placeholder_value(node)
-        if value is not None:
-            values.append(value)
+        values.append(_placeholder_value(node))
     return values
 
 
@@ -169,6 +178,129 @@ def _signature(graph: fx.GraphModule) -> tuple:
     return tuple(shape(value) for value in _placeholder_values(graph))
 
 
+def _symint_sources(graph: fx.GraphModule) -> tuple:
+    """Per placeholder: ``(root_source, expr_str)`` for a sourced SymInt, else None.
+
+    Resolves through ``ShapeEnv`` replacements so symbol identity survives traces.
+    """
+    env = trace_shape_env(graph)
+    root_name = sympy.Symbol("root", integer=True)
+
+    def source(value: Any) -> Any:
+        if not isinstance(value, torch.SymInt) or env is None:
+            return None
+        expr = env.replace(value.node.expr)
+        free = expr.free_symbols
+        if len(free) != 1:
+            return None
+        (root,) = free
+        sources = env.var_to_sources.get(root)
+        if not sources:
+            return None
+        return (sources[0].name, str(expr.subs(root, root_name)))
+
+    return tuple(source(value) for value in _placeholder_values(graph))
+
+
+def symint_permutation(
+    old: tuple[tuple, tuple], new: tuple[tuple, tuple]
+) -> list[int] | None:
+    """Map old indices to new if only sourced SymInt positions differ, else None."""
+    (old_sig, old_srcs), (new_sig, new_srcs) = old, new
+    if len(old_sig) != len(new_sig):
+        return None
+    old_rest = [i for i, v in enumerate(old_sig) if v != "SymInt"]
+    new_rest = [i for i, v in enumerate(new_sig) if v != "SymInt"]
+    if [old_sig[i] for i in old_rest] != [new_sig[i] for i in new_rest]:
+        return None
+    old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
+    new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
+    keys = [old_srcs[i] for i in old_ints]
+    new_by_key = {new_srcs[i]: i for i in new_ints}
+    if (
+        any(key is None for key in keys)
+        or None in new_by_key
+        or len(set(keys)) != len(keys)
+        or len(new_by_key) != len(new_ints)
+        or set(keys) != set(new_by_key)
+    ):
+        return None
+    perm = [0] * len(old_sig)
+    for o, n in zip(old_rest, new_rest):
+        perm[o] = n
+    for o in old_ints:
+        perm[o] = new_by_key[old_srcs[o]]
+    return perm
+
+
+def _symint_exprs(graph: fx.GraphModule) -> tuple:
+    """Per placeholder: ``(root, expr)`` for a sourced/constant SymInt, else None.
+
+    Keeps live SymPy expressions to avoid round-tripping ``FloorDiv`` via ``str``.
+    """
+    env = trace_shape_env(graph)
+
+    def expr_for(value: Any) -> Any:
+        if not isinstance(value, torch.SymInt) or env is None:
+            return None
+        expr = env.replace(value.node.expr)
+        free = expr.free_symbols
+        if len(free) == 0:
+            return (None, expr)
+        if len(free) != 1:
+            return None
+        (root,) = free
+        if not env.var_to_sources.get(root):
+            return None
+        return (root, expr)
+
+    return tuple(expr_for(value) for value in _placeholder_values(graph))
+
+
+def _symint_bucket_plan(
+    old: tuple[tuple, tuple],
+    new: tuple[tuple, tuple],
+    size: int,
+    old_exprs: tuple,
+) -> list[tuple[bool, int]] | None:
+    """Map ``new`` args to ``old`` as ``(is_arg, value)`` when SymInts are dropped.
+
+    Non-SymInts match in order; kept SymInts match by source; dropped ones use ``size``.
+    """
+    (old_sig, old_srcs), (new_sig, new_srcs) = old, new
+    old_rest = [i for i, v in enumerate(old_sig) if v != "SymInt"]
+    new_rest = [i for i, v in enumerate(new_sig) if v != "SymInt"]
+    if [old_sig[i] for i in old_rest] != [new_sig[i] for i in new_rest]:
+        return None
+    old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
+    new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
+    old_keys = {old_srcs[o] for o in old_ints if old_srcs[o] is not None}
+    if any(new_srcs[i] is None or new_srcs[i] not in old_keys for i in new_ints):
+        return None
+    new_by_key = {new_srcs[i]: i for i in new_ints}
+    if len(new_by_key) != len(new_ints):
+        return None
+    plan: list[tuple[bool, int]] = [(False, 0)] * len(old_sig)
+    for o, n in zip(old_rest, new_rest):
+        plan[o] = (True, n)
+    for o in old_ints:
+        src = old_srcs[o]
+        if src is not None and src in new_by_key:
+            plan[o] = (True, new_by_key[src])
+            continue
+        if old_exprs[o] is None:
+            return None
+        try:
+            root, expr = old_exprs[o]
+            val = expr if root is None else expr.subs(root, int(size))
+            if not val.is_number:
+                return None
+            plan[o] = (False, int(val))
+        except Exception:
+            return None
+    return plan
+
+
 def graph_signature(graph: fx.GraphModule) -> tuple:
     """:func:`_signature`, for callers outside this module.
 
@@ -189,37 +321,98 @@ class BucketExecutables:
 
     Keyed by the compile cache directory -- one per compiled module and rank --
     and vLLM's own per-(subgraph, bucket) artifact key. Compile-time only:
-    :func:`warmup` creates it and drops it, and nothing reads it while serving.
+    :func:`warmup` activates it for the warmup scope and clears the active
+    session on exit, :func:`warmup_pass` returns the closed session to its
+    caller, and nothing reads it while serving.
     Handing the object over rather than reloading the pickled artifact keeps one
     executable, and so one HBM program region, per bucket.
     """
 
     def __init__(self) -> None:
         self._runnables: dict[
-            tuple[str | None, str], tuple[Callable[..., Any], tuple]
+            tuple[str | None, str], tuple[Callable[..., Any], tuple, tuple, tuple]
         ] = {}
         self.refused: set[int] = set()
         self.traces = 0
 
     def get(
-        self, cache_dir: str | None, key: str, graph: fx.GraphModule
+        self,
+        cache_dir: str | None,
+        key: str,
+        graph: fx.GraphModule,
+        size: int | None = None,
     ) -> Callable[..., Any] | None:
         found = self._runnables.get((cache_dir, key))
         if found is None:
             return None
-        runnable, signature = found
-        if signature != _signature(graph):
-            raise ShapeSpecializationError(
-                f"{key} was compiled by another trace of this model whose "
-                f"inputs differ ({signature} vs {_signature(graph)}). The "
-                "graph is split, so its subgraph boundaries move with the "
-                "specialization and a bucket cannot be handed between traces. "
-                "The split comes from compilation_config.splitting_ops "
-                "(boundaries declared by the model's config hook or the "
-                "caller, or the RPA boundaries TPU_KERNEL_ITER_MODE adds); "
-                "drop those boundaries to serve this model."
+        runnable, signature, sources, exprs = found
+        new_signature = _signature(graph)
+        new_sources = _symint_sources(graph)
+        if signature == new_signature and sources == new_sources:
+            return runnable
+        perm = symint_permutation((signature, sources), (new_signature, new_sources))
+        if perm is not None:
+            moved = [
+                (o, n, sources[o]) if sources[o] is not None else (o, n)
+                for o, n in enumerate(perm)
+                if o != n
+            ]
+            logger.info(
+                "[shape-variants] %s adopted by trace %d with SymInt placeholders "
+                "permuted (old index <- new index[, source]): %s",
+                key,
+                self.traces,
+                moved,
             )
-        return runnable
+
+            resolved_perm = perm
+
+            def adopted(*args: Any, **kwargs: Any) -> Any:
+                return runnable(*[args[n] for n in resolved_perm], **kwargs)
+
+            return adopted
+        if size is not None:
+            plan = _symint_bucket_plan(
+                (signature, sources),
+                (new_signature, new_sources),
+                size,
+                old_exprs=exprs,
+            )
+            if plan is not None:
+                logger.info(
+                    "[shape-variants] %s adopted by trace %d with %d->%d SymInt "
+                    "placeholders bound for bucket %d",
+                    key,
+                    self.traces,
+                    sum(1 for v in signature if v == "SymInt"),
+                    sum(1 for v in new_signature if v == "SymInt"),
+                    size,
+                )
+
+                bound_plan = plan
+
+                def adapted(*args: Any, **kwargs: Any) -> Any:
+                    return runnable(
+                        *[args[v] if is_arg else v for is_arg, v in bound_plan],
+                        **kwargs,
+                    )
+
+                return adapted
+        diff = (
+            f"{signature} vs {new_signature}, sources {sources} vs {new_sources}"
+            if signature == new_signature
+            else f"{signature} vs {new_signature}"
+        )
+        raise ShapeSpecializationError(
+            f"{key} was compiled by another trace of this model whose "
+            f"inputs differ ({diff}). The "
+            "graph is split, so its subgraph boundaries move with the "
+            "specialization and a bucket cannot be handed between traces. "
+            "The split comes from compilation_config.splitting_ops "
+            "(boundaries declared by the model's config hook or the "
+            "caller, or the RPA boundaries TPU_KERNEL_ITER_MODE adds); "
+            "drop those boundaries to serve this model."
+        )
 
     def put(
         self,
@@ -228,7 +421,12 @@ class BucketExecutables:
         graph: fx.GraphModule,
         runnable: Callable[..., Any],
     ) -> None:
-        self._runnables[(cache_dir, key)] = (runnable, _signature(graph))
+        self._runnables[(cache_dir, key)] = (
+            runnable,
+            _signature(graph),
+            _symint_sources(graph),
+            _symint_exprs(graph),
+        )
 
     def needs_retrace(self, size: int) -> bool:
         """Whether a graph refused this bucket and no trace has built it yet.
@@ -275,7 +473,7 @@ def runnable_for(
     Refusing here leaves the bucket to the trace that owns it, which is the
     only one that can rebuild a wrapper matching the executable.
     """
-    ready = _session.get(cache_dir, key, graph) if _session else None
+    ready = _session.get(cache_dir, key, graph, size=size) if _session else None
     if ready is not None:
         logger.info("[shape-variants] %s handed over by an earlier trace", key)
         return ready
@@ -297,13 +495,10 @@ def runnable_for(
     assert size is not None
     _session.refused.add(size)
 
-    def refuse(*_args: Any, **_kwargs: Any) -> Any:
-        raise ShapeSpecializationError(
-            f"{key} was left to a later trace ({reason}) and never compiled; "
-            "the warmup ladder is out of step with the partition."
-        )
-
-    return refuse
+    return _UncompiledRunnable(
+        f"{key} was left to a later trace ({reason}) and never compiled; "
+        "the warmup ladder is out of step with the partition."
+    )
 
 
 def remember(
@@ -527,13 +722,55 @@ def defer(backend: Any) -> None:
 
 def refusing_runnable(key: str) -> Callable[..., Any]:
     """The runnable of a bucket an earlier, replaced trace refused: never run."""
+    return _UncompiledRunnable(
+        f"{key} belongs to a replaced trace and was never compiled there"
+    )
 
-    def refuse(*_args: Any, **_kwargs: Any) -> Any:
-        raise ShapeSpecializationError(
-            f"{key} belongs to a replaced trace and was never compiled there"
-        )
 
-    return refuse
+def warmup_pass(
+    model: torch.nn.Module,
+    vllm_config: VllmConfig,
+    token_paddings: Sequence[int],
+    run_bucket: Callable[[int], Any],
+    *,
+    trace_first: bool = False,
+) -> BucketExecutables:
+    """Run one warmup pass over ``token_paddings`` and return its session.
+
+    Iterates through ``token_paddings``, retracing ``model`` whenever a bucket
+    was refused by earlier traces, calls ``run_bucket(num_tokens)`` for each
+    bucket, and rejects any refused bucket left uncompiled at the end of the
+    pass. With ``trace_first=True``, compiles are deferred until every trace
+    is captured, compiled together, and then ``run_bucket`` runs a second pass
+    over ``token_paddings`` against the compiled executables.
+    """
+    with warmup() as buckets:
+        with trace_only() if trace_first else contextlib.nullcontext() as deferred:
+            for num_tokens in token_paddings:
+                logger.info("  -- num_tokens: %d", num_tokens)
+                if buckets.needs_retrace(num_tokens):
+                    retrace(model, vllm_config, num_tokens)
+                run_bucket(num_tokens)
+            if buckets.refused:
+                # A refusal that no trace picked up leaves an
+                # _UncompiledRunnable in the live graph, which would surface as
+                # a failed request. Fail the start instead, where it can be
+                # read.
+                raise ShapeSpecializationError(
+                    f"warmup left token buckets uncompiled: {sorted(buckets.refused)}"
+                )
+        if deferred is not None:
+            started = time.perf_counter()
+            deferred.compile()
+            logger.info(
+                "Deferred precompile of %d traces took %.1f s",
+                buckets.traces + 1,
+                time.perf_counter() - started,
+            )
+    if trace_first:
+        for num_tokens in token_paddings:
+            run_bucket(num_tokens)
+    return buckets
 
 
 def _placeholder_runnable(

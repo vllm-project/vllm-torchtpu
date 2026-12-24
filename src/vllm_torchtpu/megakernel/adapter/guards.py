@@ -17,9 +17,14 @@ config, before `create`. Config and local device facts only: no collective."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from vllm_torchtpu import _OFFLOADING_CONNECTORS
+from vllm_torchtpu.additional_config_flags import (
+    MOE_ROUTING_COUNTS_DIR_KEY,
+    moe_routing_counts_dir,
+)
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     kv_connector_names as _connector_names,
 )
@@ -34,6 +39,7 @@ from vllm_torchtpu.megakernel.core.runtime.contract import (
     UNSUPPORTED_TPU_CHIP,
     EligibilityResult,
 )
+from vllm_torchtpu.runner.model_adapters import ModelHooks, model_hooks
 
 
 def _without_vllm(exc: ModuleNotFoundError) -> bool:
@@ -129,6 +135,12 @@ def detect_parallelism(runner: RunnerProtocol, tp_size: int) -> list[str]:
     return [kind for kind, on in flags if on]
 
 
+# `requires` keys checked at bind instead of before `create`: vLLM can still
+# change them after `load_model` (`update_block_size_for_backend` runs after
+# it returns).
+BIND_REQUIRES = frozenset({"block_size"})
+
+
 def _requires_value(runner: RunnerProtocol, key: str) -> str:
     """The server's value for a `requires` key, as a lowercase string."""
     section, _, attr = REQUIRES_KEYS[key].partition(".")
@@ -143,7 +155,7 @@ def check_spec(
 ) -> EligibilityResult | None:
     """Enforce a spec's declarative fields before `create`: `chips`,
     `tp_sizes`, `collective_domain`, `parallelism`, `features`, then
-    `requires`. Returns the first
+    `requires` (except `BIND_REQUIRES`). Returns the first
     named decline (`None` if all pass). Reads config and local device facts
     only, identical on every rank: no collective."""
     tp_size = view.tp_size
@@ -180,7 +192,17 @@ def check_spec(
     el = check_runner_features(runner, spec.features)
     if el is not None:
         return el
-    for key, want in sorted(spec.requires.items()):
+    return check_requires(
+        runner, {k: v for k, v in spec.requires.items() if k not in BIND_REQUIRES}
+    )
+
+
+def check_requires(
+    runner: RunnerProtocol, requires: Mapping[str, str]
+) -> EligibilityResult | None:
+    """The first `requires` setting the server doesn't match, as a named
+    decline (`None` if all match). Config only: no collective."""
+    for key, want in sorted(requires.items()):
         got = _requires_value(runner, key)
         if got != want.lower():
             msg = (
@@ -191,6 +213,16 @@ def check_spec(
     return None
 
 
+def _model_hooks_registered(runner: Any) -> bool:
+    """Whether the model registered a model adapter or runner hooks
+    (`runner.model_adapter` / `runner.model_hooks`, set in `load_model` before
+    `maybe_create`); without a registration the runner holds the no-op base
+    `ModelHooks`."""
+    return (
+        runner.model_adapter is not None or type(model_hooks(runner)) is not ModelHooks
+    )
+
+
 def check_runner_features(
     runner: RunnerProtocol, features: frozenset[str]
 ) -> EligibilityResult | None:
@@ -198,6 +230,18 @@ def check_runner_features(
     decline (`None` if all are covered). Config only: no collective."""
     v_cfg = runner.vllm_config
     rules: list[tuple[bool, str, str]] = [
+        (
+            not runner.megakernel_forward,
+            "runner_forward_unsupported",
+            f"{type(runner).__name__} runs its own forward, which never reaches "
+            "the megakernel",
+        ),
+        (
+            _model_hooks_registered(runner),
+            "model_adapter_unsupported",
+            "a model adapter (registered model hooks) owns this model's runner "
+            "path: its steps carry model kwargs the megakernel can't consume",
+        ),
         (
             runner.supports_mm_inputs and "multimodal" not in features,
             "multimodal_inputs",
@@ -263,6 +307,21 @@ def check_runner_features(
             v_cfg.model_config.enable_sleep_mode and "sleep_mode" not in features,
             "sleep_mode_unsupported",
             "plugin does not declare sleep mode",
+        ),
+        # --enable-return-routed-experts: the stock MoE layers write the
+        # routed-expert table, and a megakernel step doesn't run them.
+        (
+            v_cfg.aux_output_config.enabled and "routed_experts" not in features,
+            "routed_experts_unsupported",
+            "plugin does not declare routed-expert output",
+        ),
+        # Routing counts: the stock MoE layers count the routes, and a
+        # megakernel step doesn't run them.
+        (
+            bool(moe_routing_counts_dir(v_cfg)),
+            "routing_counts_unsupported",
+            "steps skip the stock MoE layers, where "
+            f"{MOE_ROUTING_COUNTS_DIR_KEY!r} counts the routes",
         ),
     ]
     for bad, code, detail in rules:

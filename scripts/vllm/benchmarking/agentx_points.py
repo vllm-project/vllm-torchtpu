@@ -23,10 +23,12 @@ duplicate files within one scope.
 
 from __future__ import annotations
 
+import math
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 AGENTX_EXPORT_FILENAME = "profile_export_aiperf.json"
 HARD_TIMEOUT_FILENAME = "HARD_TIMEOUT"
@@ -35,6 +37,23 @@ HARD_TIMEOUT_FILENAME = "HARD_TIMEOUT"
 AGENTX_AGGREGATE_RE = re.compile(r"^(.+)_c([1-9]\d*)\.json$")
 CONC_DIR_RE = re.compile(r"^conc_([1-9]\d*)$")
 SPEED_GRID_FILENAME_RE = re.compile(r"^isl(\d+)_osl(\d+)_c(\d+)\.json$")
+
+# Dotted metric paths in InferenceX <label>_c<N>.json aggregates.
+AGGREGATE_OUTPUT_TPUT_PATH = "request_metrics.throughput.output.tokens_per_second"
+AGGREGATE_P90_INTVTY_PATH = "request_metrics.latency.intvty.p90"
+
+
+def dotted_get(data: Any, path: str) -> float | None:
+    """Finite numeric value at a dotted path, or None when absent or invalid."""
+    cur = data
+    for key in path.split("."):
+        if not isinstance(cur, dict) or key not in cur:
+            return None
+        cur = cur[key]
+    if isinstance(cur, bool) or not isinstance(cur, (int, float)):
+        return None
+    val = float(cur)
+    return val if math.isfinite(val) else None
 
 
 @dataclass(frozen=True)
@@ -96,7 +115,9 @@ def point_key_for_scope(root: Path, parent: Path | None, conc: int | None) -> st
     return base
 
 
-def discover_agentx_points(results_dir: Path) -> list[DiscoveredAgentxPoint]:
+def discover_agentx_points(
+    results_dir: Path, *, include_conc_dirs: bool = False
+) -> list[DiscoveredAgentxPoint]:
     """Discover all AgentX replay points under `results_dir`.
 
     Discovery rules:
@@ -107,6 +128,9 @@ def discover_agentx_points(results_dir: Path) -> list[DiscoveredAgentxPoint]:
         `conc_<N>/` ancestor are named on stderr and skipped.
       - `HARD_TIMEOUT` markers inside any `conc_<N>/` directory or on any
         ancestor inside `results_dir`.
+      - When `include_conc_dirs` is True, every `conc_<N>/` directory inside
+        `results_dir` also defines a point even when it has no export,
+        aggregate, or `HARD_TIMEOUT` marker.
 
     Raises:
         ValueError: Two aggregates or two exports map to the same
@@ -122,6 +146,18 @@ def discover_agentx_points(results_dir: Path) -> list[DiscoveredAgentxPoint]:
         match = CONC_DIR_RE.match(marker_dir.name)
         if match:
             timeout_scopes.add((marker_dir.parent, int(match.group(1))))
+
+    conc_dirs: dict[tuple[Path, int], Path] = {}
+    if include_conc_dirs:
+        for entry in sorted(results_dir.rglob("conc_*")):
+            if not entry.is_dir():
+                continue
+            resolved_dir = entry.resolve()
+            if not resolved_dir.is_relative_to(root) or resolved_dir == root:
+                continue
+            match = CONC_DIR_RE.match(resolved_dir.name)
+            if match:
+                conc_dirs[(resolved_dir.parent, int(match.group(1)))] = resolved_dir
 
     aggregates: dict[tuple[Path, int], Path] = {}
     for path in sorted(results_dir.glob("*_c*.json")):
@@ -165,10 +201,11 @@ def discover_agentx_points(results_dir: Path) -> list[DiscoveredAgentxPoint]:
         exports[scope] = path
 
     points: list[DiscoveredAgentxPoint] = []
-    for scope in set(aggregates) | set(exports) | timeout_scopes:
+    for scope in set(aggregates) | set(exports) | timeout_scopes | set(conc_dirs):
         parent_dir, conc = scope
         agg_path = aggregates.get(scope)
         exp_path = exports.get(scope)
+        conc_dir = conc_dirs.get(scope)
         hard_timeout = (
             scope in timeout_scopes
             or (
@@ -178,6 +215,12 @@ def discover_agentx_points(results_dir: Path) -> list[DiscoveredAgentxPoint]:
             or (
                 exp_path is not None
                 and has_hard_timeout_ancestor(results_dir, exp_path)
+            )
+            or (
+                conc_dir is not None
+                and has_hard_timeout_ancestor(
+                    results_dir, conc_dir / HARD_TIMEOUT_FILENAME
+                )
             )
         )
         key = (

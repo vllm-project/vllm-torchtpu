@@ -11,42 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""EP-sharded weight filtering for the Run:AI streamer and DefaultModelLoader.
+"""EP-sharded weight filtering for RunaiModelStreamerLoader and DefaultModelLoader.
 
-vLLM's ``--enable-ep-weight-filter`` skips non-local expert tensors during
-loading, but only in ``DefaultModelLoader`` (local files) and only for
-tensor names ending in ``.weight``. Neither restriction works for TPU MoE
-serving from object storage:
-
-- ``RunaiModelStreamerLoader`` (the only ``gs://`` weight path) streams the
-  FULL checkpoint into anonymous host memory on every rank. For a 1.5 TB
-  MoE checkpoint at 8 ranks/host this exceeds host RAM long before the
-  load finishes (Ray OOM kill at 95% of a 944 GB host).
-- Compressed-tensors MXFP4 checkpoints name their expert weights
-  ``.weight_packed`` / ``.weight_scale``, which the upstream filter never
-  matches.
-
-The Run:AI patch below teaches the Run:AI path to build its fetch plan from
-the safetensors headers and REQUEST ONLY the byte ranges of tensors this
-rank keeps: dense weights, plus the packed weights AND scales of its own
-experts. Skipped tensors are never fetched from storage at all.
-
-The DefaultModelLoader patch below fixes the matching gap in vLLM 0.27.0's
-local-files path: ``should_skip_weight`` only matches names ending in
-``.weight``, so for quantized MoE checkpoints it keeps every expert's
-packed/scale tensors (such as ``.weight_packed``, ``.weight_scale``,
-``.weight_scale_inv``, ``.weight_scale_2``, and ``.scale``). The patch
-replaces the predicate with one whose suffix allowlist
-(``_EXPERT_WEIGHT_SUFFIXES``) covers all of those per-expert suffixes.
-
-Divergence from upstream noted: upstream deliberately keeps every expert's
-scale tensors because some GPU backends reduce a global activation-scale
-max across experts. The TPU compressed-tensors MoE methods consume scales
-strictly per local expert (see ``compressed_tensors_moe/utils.py``), and at
-896 experts the scales alone are ~85 GB per rank, so they are filtered
-here like the packed weights. Per-expert activation ``.input_scale``
-tensors (ModelOpt NVFP4, needed globally by FlashInfer backends) are not
-in the allowlist and stay unfiltered.
+Extends vLLM's ``--enable-ep-weight-filter`` to stream only local-expert byte
+ranges in ``RunaiModelStreamerLoader``, skip per-expert weight scales and
+``.input_global_scale`` listed in ``_EXPERT_WEIGHT_SUFFIXES``, and drop tensors
+marked unused by ``model.is_unused_checkpoint_weight``. Per-expert activation
+scales needed globally (``.input_scale``) remain unfiltered. See
+``docs/user_guide/multihost.md``.
 """
 
 import functools
@@ -65,6 +37,7 @@ import torch
 from torch.distributed.constants import default_pg_timeout
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.distributed.tpu_mp_multihost import local_tpu_worker_count
 from vllm_torchtpu.logger import init_logger
 
@@ -128,7 +101,15 @@ def apply_default_runai_streamer_memory_limit(vllm_config: "VllmConfig") -> None
         # worker count. RayDistributedExecutorV2 exports LOCAL_WORLD_SIZE into
         # each worker, where the FileStreamer wrapper derives the cap at load time.
         return
-    local_ranks = local_tpu_worker_count(parallel_config)
+    # A multi-port DP rank is its own server, with data_parallel_size_local
+    # still 1 here (engine_core_kwargs raises it in its engine core), but the
+    # workers of all the server's ranks load on this host.
+    multiport_ranks = tpu_multiport_dp.local_dp_size(vllm_config)
+    local_ranks = (
+        multiport_ranks * parallel_config.local_world_size
+        if multiport_ranks
+        else local_tpu_worker_count(parallel_config)
+    )
     if local_ranks <= 1:
         return
     memory_limit = _default_runai_memory_limit(local_ranks)
@@ -148,20 +129,18 @@ def apply_default_runai_streamer_memory_limit(vllm_config: "VllmConfig") -> None
     )
 
 
-# Suffixes of per-expert tensors that are safe to skip for non-local
-# experts. Anything else (dense, shared experts, gate, norms, and NVFP4
-# ``.input_scale`` scalars needed for global activation-scale reductions) is
-# fetched by every rank. ``.scale`` is DeepSeek-V4's per-expert block scale
-# (``ffn.experts.<e>.w1.scale``), 47 GiB across all 384 experts;
-# ``.weight_scale_inv`` is block-scaled FP8's per-expert inverse scale; and
-# ``.weight_scale_2`` is ModelOpt NVFP4's per-expert global weight scale.
+# Per-expert suffixes safe to skip for non-local experts. Dense/shared tensors
+# and per-expert activation scales needed globally (``.input_scale``) remain
+# unfiltered.
 _EXPERT_WEIGHT_SUFFIXES = (
     ".weight",
     ".weight_packed",
     ".weight_scale",
-    ".weight_scale_inv",
-    ".weight_scale_2",
-    ".scale",
+    ".weight_scale_inv",  # block-scaled FP8 inverse scale
+    ".weight_scale_2",  # ModelOpt NVFP4 global weight scale
+    ".weight_global_scale",  # compressed-tensors NVFP4 global weight scale
+    ".input_global_scale",  # per-expert NVFP4 input scale dropped for remote experts
+    ".scale",  # DeepSeek-V4 per-expert MXFP4 block scale
 )
 
 # Set to ``source.is_unused_weight`` while ``DefaultModelLoader._get_weights_iterator``
@@ -192,15 +171,7 @@ def _should_skip(name: str, local_expert_ids: set[int]) -> bool:
 def _should_skip_weight_tpu(
     weight_name: str, local_expert_ids: set[int] | None
 ) -> bool:
-    """Drop-in replacement for vLLM's ``should_skip_weight``.
-
-    Same contract as upstream (``local_expert_ids=None`` means no
-    filtering), but the suffix allowlist (``_EXPERT_WEIGHT_SUFFIXES``) also
-    covers ``.weight_packed``, ``.weight_scale``, ``.weight_scale_inv``,
-    ``.weight_scale_2``, and ``.scale``, so non-local experts are skipped
-    before their bytes are read. Also skips weights marked unused by the
-    loading model's ``is_unused_checkpoint_weight``.
-    """
+    """Drop-in replacement for vLLM's ``should_skip_weight``; ``None`` keeps all."""
     if _unused_weight_predicate is not None and _unused_weight_predicate(weight_name):
         # Unused by the loading model (e.g. MTP draft). Used tensors still
         # go through the EP check below.
@@ -738,23 +709,15 @@ def patch_runai_sharded_expert_streaming() -> None:
 
 
 def patch_default_loader_ep_weight_filter() -> None:
-    """Widen ``DefaultModelLoader``'s EP weight filter to ``_EXPERT_WEIGHT_SUFFIXES``.
+    """Replace ``should_skip_weight`` in both ``weight_utils`` and ``ep_weight_filter``.
 
-    vLLM 0.27.0's ``should_skip_weight`` only skips names ending in
-    ``.weight``; quantized MoE checkpoints store per-expert packed weights
-    and scales under ``.weight_packed``, ``.weight_scale``,
-    ``.weight_scale_inv``, ``.weight_scale_2``, or ``.scale``, so the stock
-    filter reads every expert's tensors on every rank. ``weight_utils``
-    imports the predicate by value, so both module references are replaced.
-    Inert when the EP weight filter is off: ``safetensors_weights_iterator``
-    then passes ``local_expert_ids=None`` and the predicate keeps everything.
+    ``weight_utils`` imports the predicate by value, so both bindings are
+    updated. Also wraps ``_get_weights_iterator`` to forward
+    ``model.is_unused_checkpoint_weight`` via ``_unused_weight_predicate``.
 
-    The same predicate also skips tensors the loading model marks unused
-    (``model.is_unused_checkpoint_weight``, e.g. an MTP draft's main-model
-    weights). Upstream only uses that hook to drop whole shards and reads
-    every tensor of the shards it keeps. ``safetensors_weights_iterator``
-    does not take the hook, so ``_get_weights_iterator`` is wrapped to hold
-    it in ``_unused_weight_predicate`` while its iterator runs.
+    TODO(https://github.com/vllm-project/vllm/issues/76834): drop the suffix
+    override once upstream ``should_skip_weight`` filters per-expert weight
+    scales and ``.input_global_scale``.
     """
     from vllm.model_executor.model_loader import (
         default_loader,

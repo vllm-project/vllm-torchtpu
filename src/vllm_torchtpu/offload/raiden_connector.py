@@ -51,7 +51,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import VllmConfig
@@ -84,18 +84,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
     GPULoadStoreSpec,
     OffloadKey,
+    make_offload_key,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.core.kv_cache_compat import is_mamba_entry
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.metrics import (
@@ -110,7 +112,9 @@ from vllm_torchtpu.offload.raiden_store import (
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
     check_kv_leaves_registered,
+    draft_kv_layer_names,
 )
+from vllm_torchtpu.utils import record_fence_event
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
@@ -130,18 +134,6 @@ def _enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:
     from torch_tpu._internal import sync
 
     sync.synchronize(pool_tensors, wait=False)
-
-
-def _record_fence_event() -> torch.Event:
-    """Records a TPU stream event to track completion of enqueued device operations.
-
-    The event orders after work already submitted to the stream, so callers
-    enqueue the writes they need fenced (via `_enqueue_pool_writes`) before
-    recording.
-    """
-    event = torch.tpu.Event()
-    event.record()
-    return event
 
 
 def _event_is_retired(event: torch.Event) -> bool:
@@ -275,7 +267,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             mamba_group_ids={
                 group.group_idx
                 for group in group_configs
-                if isinstance(group.kv_cache_spec, MambaSpec)
+                if is_mamba_entry(group.kv_cache_spec)
             },
         )
         return split_external_hit(tokens_by_source, num_external_tokens)
@@ -369,6 +361,52 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             finished_load_jobs=finished_loads,
             failed_load_req_ids=failed_load_req_ids,
         )
+
+    def peek_external_prefix_tokens(
+        self, request: Request, num_local_tokens: int
+    ) -> int:
+        """Prompt tokens past `num_local_tokens` resident in the host store.
+
+        Side-effect free (see `ExternalPrefixProbe`). Prefix groups only: if
+        any offloaded group has a window (a sliding-window group, or a Mamba
+        group, whose window is one chunk) the estimate is 0, since its hit is a
+        suffix window that this probe does not model. That check runs before
+        the first store probe.
+        """
+        # vLLM >= 0.34 bounds cache reads per request (prefix_cache_hit_limit:
+        # 0 for skip_reading_prefix_cache, the first scored row for prompt
+        # scoring); a bounded request reads no external KV, as upstream
+        # connectors check.
+        if request.skip_reading_external_kv:
+            return 0
+        block_hashes = request.block_hashes
+        limit = max(request.num_tokens - 1, 0)
+        group_configs = [
+            group_config
+            for group_config in self.config.kv_group_configs
+            if not group_config.is_eagle_group
+        ]
+        if any(g.sliding_window_size_in_chunks is not None for g in group_configs):
+            return 0
+        hit_end: int | None = None
+        for group_config in group_configs:
+            tokens_per_chunk = group_config.tokens_per_chunk
+            hashes_per_chunk = group_config.hashes_per_chunk
+            start_chunk = num_local_tokens // tokens_per_chunk
+            keys = [
+                make_offload_key(block_hashes[idx], group_config.group_idx)
+                for idx in range(
+                    (start_chunk + 1) * hashes_per_chunk - 1,
+                    len(block_hashes),
+                    hashes_per_chunk,
+                )
+            ]
+            num_chunks = self._raiden_manager.count_resident_prefix(keys)
+            group_end = (start_chunk + num_chunks) * tokens_per_chunk
+            hit_end = group_end if hit_end is None else min(hit_end, group_end)
+        if hit_end is None:
+            return 0
+        return max(0, min(hit_end, limit) - num_local_tokens)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
@@ -511,6 +549,16 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             return self.connector_scheduler.take_events()
         return []
 
+    def peek_external_prefix_tokens(
+        self, request: Request, num_local_tokens: int
+    ) -> int:
+        """`ExternalPrefixProbe`: host-resident prompt tokens past the local hit."""
+        if self.connector_scheduler is None:
+            return 0
+        return self.connector_scheduler.peek_external_prefix_tokens(
+            request, num_local_tokens
+        )
+
     # -- worker-side hooks -------------------------------------------------
     def register_kv_caches(
         self, kv_caches: Mapping[str, torch.Tensor | list[torch.Tensor]]
@@ -532,10 +580,30 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             for name, layer_kv_cache in kv_caches.items()
             if isinstance(layer_kv_cache, torch.Tensor)
         }
+        # skip_draft_kv: the drafter's arrays stay out of the host store (the
+        # spec already sized the host pool without them).
+        spec = cast(TPURaidenStoreOffloadingSpec, self.connector_worker.spec)
+        skipped_layers = (
+            draft_kv_layer_names(kv_cache_config) if spec.skip_draft_kv else set()
+        )
+        missing = sorted(
+            name
+            for name in skipped_layers
+            if (entry := kv_caches.get(name)) is None
+            or (entry.numel() == 0 if isinstance(entry, torch.Tensor) else not entry)
+        )
+        if missing:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: skip_draft_kv found drafter "
+                f"layers {missing} in the KV config but not in kv_caches"
+            )
         check_kv_leaves_registered(self._vllm_config, kv_cache_config, layer_page_bytes)
 
         pool_storages: dict[int, tuple[torch.UntypedStorage, torch.device]] = {}
-        for layer_kv_cache in kv_caches.values():
+        skipped_storages: set[int] = set()
+        # Offloaded layers per storage, to name them if a drafter shares one.
+        storage_layers: dict[int, list[str]] = {}
+        for layer_name, layer_kv_cache in kv_caches.items():
             state_tensors = (
                 [layer_kv_cache]
                 if isinstance(layer_kv_cache, torch.Tensor)
@@ -543,7 +611,19 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             )
             for tensor in state_tensors:
                 storage = tensor.untyped_storage()
+                if layer_name in skipped_layers:
+                    skipped_storages.add(storage.data_ptr())
+                    continue
                 pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
+                storage_layers.setdefault(storage.data_ptr(), []).append(layer_name)
+        shared = skipped_storages & pool_storages.keys()
+        if shared:
+            sharing = sorted({n for ptr in shared for n in storage_layers[ptr]})
+            raise ValueError(
+                "TPURaidenOffloadingConnector: skip_draft_kv needs the drafter's "
+                f"K/V in arrays of their own; drafter layers {sorted(skipped_layers)} "
+                f"share storage with offloaded layers {sharing}"
+            )
 
         pool_tensors: list[CanonicalKVCacheTensor] = []
         for storage, device in pool_storages.values():
@@ -611,9 +691,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 "KV pool tensors must be registered before the save fence"
             )
             _enqueue_pool_writes(self._pool_sync_tensors)
-            self._pending_fences.append(
-                (set(meta.fence_job_ids), _record_fence_event())
-            )
+            self._pending_fences.append((set(meta.fence_job_ids), record_fence_event()))
 
         if self._pending_fences:
             # Non-blockingly drain retired events and acknowledge completed fences.

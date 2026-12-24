@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
-    USE_TPU_PCP_MANAGER: bool = False
     TPU_PCP_KV_WORKSPACE_TOKENS: int = 1048576
     TPU_PCP_KV_CHUNK_TOKENS: int = 65536
     JAX_PLATFORMS: str = ""
@@ -37,6 +36,7 @@ if TYPE_CHECKING:
     TPU_NAME: str | None = None
     TPU_LIBRARY_PATH: str | None = None
     TPU_WORKER_ID: str | None = None
+    TPU_WORKER_HOSTNAMES: str = ""
     TPU_VISIBLE_DEVICE_PATHS: str = ""
     LWS_WORKER_INDEX: int | None = None
     LWS_LEADER_ADDRESS: str = ""
@@ -109,6 +109,7 @@ if TYPE_CHECKING:
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
+    TPU_MOE_PACKED_DISPATCH: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
@@ -205,6 +206,8 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
+    OPENCV_FFMPEG_THREADS: str = ""
+    VLLM_TPU_ONE_PASS_VIDEO_DECODE: bool = False
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
@@ -497,9 +500,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # lane-padded tiles cost a broadcast init, a relayout copy and padded
     # copies through the LSE merge. Bit-identical outputs.
     "TPU_MLA_SPARSE_SPLIT_Q": env_bool("TPU_MLA_SPARSE_SPLIT_Q", default=False),
-    # Temporary rollout switch to run PCP through `runner/pcp/manager.py`.
-    # Removed once `PcpManager` replaces the legacy PCP path (#3733).
-    "USE_TPU_PCP_MANAGER": env_bool("USE_TPU_PCP_MANAGER", default=False),
     # PCP manager: max context tokens one forward's prefills may gather.
     "TPU_PCP_KV_WORKSPACE_TOKENS": env_int("TPU_PCP_KV_WORKSPACE_TOKENS", 1048576),
     # PCP manager: context tokens gathered per all-gather chunk.
@@ -561,6 +561,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_LIBRARY_PATH": lambda: os.getenv("TPU_LIBRARY_PATH", None),
     # Worker ID for multi-host TPU setups
     "TPU_WORKER_ID": lambda: os.getenv("TPU_WORKER_ID", None),
+    # Comma-separated peer-resolvable hostnames of every host in the slice, in
+    # TPU_WORKER_ID order, set by the TPU runtime or orchestrator. Declared for
+    # the registry and compile-cache checks; it is read raw (not via envs) by
+    # the stdlib-only probe in distributed/slicebuilder_hosts.py.
+    # TODO(https://github.com/google-pytorch/torch_tpu/issues/7040): remove with
+    # the IPv6 slicebuilder-host probe, along with its entries in
+    # _TPU_COMPILE_ENV_IGNORED and tools/check_env_reads.py.
+    "TPU_WORKER_HOSTNAMES": env_str("TPU_WORKER_HOSTNAMES", ""),
     # Comma-separated /dev/vfio/* paths injected by bare-metal K8s device plugins
     "TPU_VISIBLE_DEVICE_PATHS": env_str("TPU_VISIBLE_DEVICE_PATHS", ""),
     # 0-indexed pod ordinal injected by Kubernetes LeaderWorkerSet (LWS)
@@ -649,15 +657,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": env_optional_bool(
         "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL"
     ),
-    # Debug escape hatch; 0 opts out. On the compact-mamba layout
-    # (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0) with prefix caching off, the
-    # scheduler stops charging GDN and KDA layers one block per group per
-    # request from the attention pool: the runner keeps their state in its own
-    # slot arrays and never reads those blocks. Applies only where that holds
-    # (GDN and KDA layers, no speculative decoding, no KV connector);
-    # everything else keeps vLLM's stock accounting either way. Read by the
-    # model runner; TpuPlatform.additional_env_vars carries it to Ray workers.
-    # See core/runner_slot_mamba.py.
+    # Debug escape hatch; 0 restores stock vLLM block accounting. On the
+    # compact-mamba layout (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0) with prefix
+    # caching, speculative decoding, and KV connectors off, the scheduler skips
+    # allocating blocks for runner-owned recurrent/mamba layers (see
+    # _RUNNER_SLOT_MAMBA_TYPES in core/runner_slot_mamba.py); the runner stores
+    # their state in its own max_num_reqs + 1 slot arrays. TpuPlatform carries
+    # this flag to Ray workers via additional_env_vars.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS": env_bool(
         "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", default=True
     ),
@@ -880,6 +886,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # weight-bandwidth bound and the per-device expert load is badly
     # imbalanced. See K3_HIERARCHICAL_EP_PLAN.md.
     "TPU_MOE_HIERARCHICAL_EP": env_bool("TPU_MOE_HIERARCHICAL_EP"),
+    # Gather the MoE dispatch's hidden states and router logits in one
+    # all-gather (packed side by side along the last dim) instead of one
+    # all-gather each, when both are 2-D with one dtype; otherwise the two
+    # all-gathers stay and the reason is logged once. Exact: the packing only
+    # moves bytes. Off by default until HLO shows that XLA keeps the two
+    # all-gathers apart without it and a prefill and decode A/B shows a gain.
+    "TPU_MOE_PACKED_DISPATCH": env_bool("TPU_MOE_PACKED_DISPATCH"),
     # MoE router top-k implementation: "rowmax" (default) is the sort-free
     # k-pass selection, "sort" is torch.topk, kept as an escape hatch.
     "TPU_MOE_ROUTER_TOPK": env_with_choices(
@@ -1035,9 +1048,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_STREAMIDX_CHUNK_TOKENS"
     ),
     # Score full speculative verify windows (1 + K tokens) in the attention
-    # kernels' static query-length pass instead of the mixed pass. Only takes
-    # effect for models whose ops implement that pass (DeepSeek-V4); 0 keeps
-    # every verify window on the mixed pass.
+    # kernels' static query-length pass instead of the mixed pass. Takes effect
+    # for models whose ops implement that pass (DeepSeek-V4) and for head_dim
+    # 64 models whose every attention kernel has a PREFILL stage of 1 + K
+    # queries (runner/verify_prefill_stage.py); 0 keeps every verify window on
+    # the mixed pass.
     "TPU_SPEC_STATIC_VERIFY": env_bool("TPU_SPEC_STATIC_VERIFY", default=True),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.
@@ -1282,12 +1297,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Dequantize and pad MXFP4 expert weights on the TPU, where they already
     # sit after loading, instead of round-tripping them through host memory.
     "VLLM_TPU_MXFP4_DEVICE_DEQUANT": env_bool("VLLM_TPU_MXFP4_DEVICE_DEQUANT", True),
-    # Log the PCP sequence layout window on every step.
+    # Log the interleaved PCP token layout window on every step.
     "VLLM_TPU_DEBUG_PCP_LAYOUT": env_bool("VLLM_TPU_DEBUG_PCP_LAYOUT"),
     # Added to every worker's local rank when it binds to a physical chip.
     # worker/tpu_rank_binding.py reads it from the env mapping it is given.
     "TPU_LOCAL_RANK_OFFSET": env_int("TPU_LOCAL_RANK_OFFSET", 0),
-    # Physical device index per local rank ("0,2,1,3,4,6,5,7"); empty = native.
+    # Physical device index per local rank ("0,2,1,3,4,6,5,7"); empty leaves
+    # the chip to the binding (TpuWorkerBinding.chip).
     "VLLM_TPU_DEVICE_ORDER": lambda: os.getenv("VLLM_TPU_DEVICE_ORDER", ""),
     # Same offset for the legacy worker init path; debug only.
     "DEBUG_TPU_LOCAL_RANK_OFFSET": env_int("DEBUG_TPU_LOCAL_RANK_OFFSET", 0),
@@ -1336,6 +1352,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MM_ENCODER_FRAME_CHUNK_PATCH_SIZE": env_nonnegative_int(
         "MM_ENCODER_FRAME_CHUNK_PATCH_SIZE", 0
     ),
+    # OpenCV's FFmpeg decoder and converter thread count. When unset, video
+    # captures open with host_parallel.threads(16); a set value wins.
+    "OPENCV_FFMPEG_THREADS": env_str("OPENCV_FFMPEG_THREADS", ""),
+    # Read an OpenCV-decoded video once when its sampled frames end at the
+    # header's last frame, before upstream's seek-to-end frame count check.
+    # Skips that seek on honest constant-rate clips, but can double the decode
+    # time of long variable-rate or over-counting clips, which are read again.
+    "VLLM_TPU_ONE_PASS_VIDEO_DECODE": env_bool("VLLM_TPU_ONE_PASS_VIDEO_DECODE"),
     # Pooling models: run LAST/CLS/MEAN embed pooling through the AOT-compiled
     # static pooler over the (token, request) bucket grid. 0 falls back to the
     # eager vLLM pooler (finished-mask gating still applies).

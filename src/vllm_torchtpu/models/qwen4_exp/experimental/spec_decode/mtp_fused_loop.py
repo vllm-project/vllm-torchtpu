@@ -90,7 +90,7 @@ class _MtpFusedLoop(nn.Module):
         # greedy token (attached before the first trace, so a static choice here).
         # The MK choice is a construction-time attribute, never a branch on the token
         # count: vLLM traces one graph for every compile range, so a shape branch would
-        # freeze at the first traced bucket (za9g ShapeSpecializationError). The MK
+        # freeze at the first traced bucket (ShapeSpecializationError). The MK
         # variant is a separate program compiled only at the kernel's rows
         # (`mk_draft_compile_config`); the caller picks it per step in Python.
         mk_step = getattr(self.mtp, "mk_draft_step", None) if self.use_mk else None
@@ -152,7 +152,7 @@ def mk_draft_rows_ok(inner: Any, rows: int, rows_per_request: int) -> bool:
 def mk_draft_compile_config(vllm_config: VllmConfig, inner: Any, rows_per_request: int):
     """`(config, sizes)`: the draft config with compile sizes cut to the draft
     kernel's rows (`MkDraft.max_rows`), so the MK draft programs are never built at a
-    prefill-sized range (VMEM: 1872 MiB at 8192 rows, za9e a TPU run). Empty sizes:
+    prefill-sized range (VMEM: 1872 MiB at 8192 rows). Empty sizes:
     no MK program."""
     import copy
 
@@ -170,7 +170,7 @@ def mk_draft_compile_config(vllm_config: VllmConfig, inner: Any, rows_per_reques
     cc.compile_ranges_endpoints = []
     # Built after the stock draft programs compiled: by then the shared inductor config
     # carries the backend's pre-grad pass, which a fresh backend asserts absent
-    # (vllm backends.configure_post_pass; exos a TPU run). Give the MK programs their
+    # (vllm backends.configure_post_pass). Give the MK programs their
     # own copy without it.
     cc.inductor_compile_config = {
         k: v
@@ -268,7 +268,7 @@ def build_mk_draft_step0(
     )
     # The compile wrapper builds its backend from the *current* config, not the
     # vllm_config argument: pin it here so the caller's context cannot widen the
-    # compile sizes (za9j a TPU run).
+    # compile sizes.
     with set_current_vllm_config(vllm_config):
         return cls(
             vllm_config=vllm_config,

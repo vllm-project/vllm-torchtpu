@@ -23,6 +23,7 @@ import pytest
 import torch
 from torch import nn
 from vllm.config import ModelConfig
+from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models import bailing_moe_v3 as upstream
 from vllm.model_executor.models import config as model_configs
@@ -30,6 +31,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op as kda_ops
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models import register_model_directories
 from vllm_torchtpu.models.bailing_moe_v3 import attention as bailing
 from vllm_torchtpu.models.bailing_moe_v3.config import TPUBailingMoeV3Config
@@ -48,17 +50,23 @@ class _CpuLinear(nn.Linear):
 @pytest.fixture
 def kda_builders(monkeypatch):
     builder = Mock(return_value=Mock(side_effect=AssertionError("unexpected KDA call")))
-    monkeypatch.setattr(bailing, "build_kimi_dispatched_kda_op", builder)
+    monkeypatch.setattr(kda_ops, "build_kimi_dispatched_kda_op", builder)
     pooled_builder = Mock(
         return_value=Mock(side_effect=AssertionError("unexpected pooled KDA call"))
     )
-    monkeypatch.setattr(bailing, "build_kimi_pooled_kda_op", pooled_builder)
+    monkeypatch.setattr(kda_ops, "build_kimi_pooled_kda_op", pooled_builder)
 
     return builder, pooled_builder
 
 
 @pytest.fixture
-def make_layer(monkeypatch, kda_builders):
+def make_layer(layer_factory, kda_builders):
+    """Use stub KDA ops unless a test exercises the real custom-op bridge."""
+    return layer_factory
+
+
+@pytest.fixture
+def layer_factory(monkeypatch):
     """Build local TP projections without distributed collectives or TPU kernels."""
 
     def make(
@@ -142,8 +150,8 @@ def make_layer(monkeypatch, kda_builders):
 
 
 @pytest.fixture
-def metadata(monkeypatch):
-    value = bailing.AttentionMetadata(
+def metadata():
+    value = AttentionMetadata(
         input_positions=None,
         query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
         mamba_state_indices=torch.tensor([1], dtype=torch.int32),
@@ -151,8 +159,8 @@ def metadata(monkeypatch):
         request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
     )
     context = SimpleNamespace(attn_metadata={"model.layers.0.attention": value})
-    monkeypatch.setattr(bailing, "get_forward_context", lambda: context)
-    return value
+    with override_forward_context(context):
+        yield value
 
 
 @pytest.mark.parametrize("safe_gate", [False, True])
@@ -167,8 +175,8 @@ def test_constructor_configures_kda_ops_and_state(
         layer.prefix,
         lower_bound=lower_bound,
         eps=1e-6,
-        state_dim_first=bailing.is_conv_state_dim_first(),
         num_spec_tokens=num_spec,
+        beta_scale=1.0,
     )
     pooled_builder.assert_called_once_with(
         layer.prefix,
@@ -176,6 +184,7 @@ def test_constructor_configures_kda_ops_and_state(
         eps=1e-6,
         vllm_config=bailing.get_current_vllm_config(),
         num_spec_tokens=num_spec,
+        beta_scale=1.0,
     )
     assert layer.get_state_shape() == ((2, 1, 36), (4, 3, 3))
     assert layer.get_state_dtype() == (torch.float32, torch.float32)
@@ -287,7 +296,7 @@ def test_forward_routes_cache_and_metadata(make_layer, metadata, num_spec, poole
 @pytest.mark.parametrize("pooled", [False, True])
 @torch.inference_mode()
 def test_forward_compiles_and_writes_back_state(
-    make_layer, metadata, monkeypatch, pooled
+    layer_factory, metadata, monkeypatch, pooled
 ):
     """Keep the real bridge/fake op; replace only the TPU kernel with a CPU op."""
 
@@ -343,15 +352,8 @@ def test_forward_compiles_and_writes_back_state(
         )
 
     monkeypatch.setattr(kda_ops.pallas, "jax_op", jax_op)
-    monkeypatch.setattr(
-        bailing, "build_kimi_dispatched_kda_op", kda_ops.build_kimi_dispatched_kda_op
-    )
-    monkeypatch.setattr(
-        bailing, "build_kimi_pooled_kda_op", kda_ops.build_kimi_pooled_kda_op
-    )
-    layer = make_layer(pooled=pooled, prefix=f"test_bailing_compile_{pooled}")
-    context = SimpleNamespace(attn_metadata={layer.prefix: metadata})
-    monkeypatch.setattr(bailing, "get_forward_context", lambda: context)
+    layer = layer_factory(pooled=pooled, prefix=f"test_bailing_compile_{pooled}")
+    monkeypatch.setitem(get_forward_context().attn_metadata, layer.prefix, metadata)
     hidden = torch.arange(20, dtype=torch.bfloat16).reshape(2, 10) / 10
     positions = torch.arange(2)
     expected = torch.empty_like(hidden)
@@ -403,11 +405,7 @@ def test_conv_weight_fold_preserves_channels_and_refreshes_after_reload(
 def test_warmup_does_not_invoke_kda(make_layer, metadata, monkeypatch, missing, pooled):
     layer = make_layer(pooled=pooled)
     if missing == "metadata":
-        monkeypatch.setattr(
-            bailing,
-            "get_forward_context",
-            lambda: SimpleNamespace(attn_metadata=None),
-        )
+        monkeypatch.setattr(get_forward_context(), "attn_metadata", None)
     elif missing == "cache":
         layer.kv_cache = ()
     else:
@@ -419,21 +417,35 @@ def test_warmup_does_not_invoke_kda(make_layer, metadata, monkeypatch, missing, 
     layer._tpu_pooled_kda_op.assert_not_called()
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_pooled_forward_rejects_invalid_metadata(make_layer, metadata, streaming):
-    layer = make_layer(pooled=True)
+@pytest.mark.parametrize(
+    "pooled,streaming,error,message",
+    [
+        (True, True, NotImplementedError, "PCP streaming"),
+        (True, False, RuntimeError, "mamba_state_indices"),
+        (
+            False,
+            False,
+            NotImplementedError,
+            "a KV connector without the unified KV pool",
+        ),
+    ],
+)
+def test_forward_rejects_invalid_metadata(
+    make_layer, metadata, pooled, streaming, error, message
+):
+    layer = make_layer(pooled=pooled)
     if streaming:
         metadata.use_pcp_streaming = True
-        error, message = NotImplementedError, "PCP streaming"
     else:
         metadata.mamba_state_indices = None
-        error, message = RuntimeError, "mamba_state_indices"
-    with pytest.raises(error, match=message):
+    with pytest.raises(error, match=message) as exc_info:
         layer(
             torch.ones(2, 10, dtype=torch.bfloat16),
             torch.arange(2),
             torch.empty(2, 10, dtype=torch.bfloat16),
         )
+    assert exc_info.type is error
+    layer._tpu_kda_op.assert_not_called()
     layer._tpu_pooled_kda_op.assert_not_called()
 
 
@@ -450,12 +462,12 @@ def test_unified_pool_is_enabled_by_default(monkeypatch, architecture):
     assert not unified_kv_layout_enabled_for_architecture(architecture)
 
 
-def test_forward_rejects_missing_layer_metadata(make_layer, monkeypatch):
+def test_forward_rejects_missing_layer_metadata(make_layer):
     layer = make_layer()
-    monkeypatch.setattr(
-        bailing, "get_forward_context", lambda: SimpleNamespace(attn_metadata={})
-    )
-    with pytest.raises(KeyError) as exc_info:
+    with (
+        override_forward_context(SimpleNamespace(attn_metadata={})),
+        pytest.raises(KeyError) as exc_info,
+    ):
         layer(
             torch.ones(2, 10, dtype=torch.bfloat16),
             torch.arange(2),

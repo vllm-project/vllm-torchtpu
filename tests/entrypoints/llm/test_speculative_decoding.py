@@ -196,6 +196,16 @@ DFLASH_DP_MIN_ACCEPTANCE_RATE = 0.45
 DFLASH_DP_SIZE = 2
 DFLASH_DP_TP_SIZE = 4
 
+# Probabilistic DSpark under EP-DP lockstep needs an MoE target with a DSpark
+# draft, and DeepSeek-V4-Flash is the one there is (Qwen3-4B has no experts,
+# so vLLM rejects expert parallelism for it). dp=8 x tp=1 with expert
+# parallelism pairs every engine's draft forward.
+DSPARK_DP_SIZE = 8
+DSPARK_DP_TP_SIZE = 1
+# The sampled rows' acceptance measured 97.91% to 98.82% over five runs on
+# v7x. The floor is 0.9 x the lowest, as the single-engine test's.
+DSPARK_DP_MIN_ACCEPTANCE_RATE = 0.88
+
 
 def _qwen35_dflash_dp_kwargs() -> dict:
     return {
@@ -247,11 +257,12 @@ EAGLE3_PERF_MAX_TOKENS = 16
 
 
 def _make_sampling_config(
-    temperature: float = 0, max_tokens: int = 200
+    temperature: float = 0, max_tokens: int = 200, top_k: int = 0
 ) -> SamplingParams:
     return SamplingParams(
         temperature=temperature,
         max_tokens=max_tokens,
+        top_k=top_k,
         ignore_eos=True,
         repetition_penalty=1,
         frequency_penalty=0,
@@ -726,6 +737,183 @@ def test_dspark_correctness_greedy(
         max_num_seqs=max_num_seqs,
         async_scheduling=async_scheduling,
         extra_kwargs={"gpu_memory_utilization": 0.6},
+    )
+
+
+def _count_gathered_q(worker) -> bool:
+    """From now on, count the verify chunks this worker's drafter hands a q
+    (gather_draft_probs returns one, which the rejection sampler takes as
+    draft_probs). Returns whether the drafter samples its drafts."""
+    drafter = worker.model_runner.drafter
+    gather = drafter.gather_draft_probs
+    drafter.num_gathered_q = 0
+
+    def counted(*args):
+        q = gather(*args)
+        drafter.num_gathered_q += q is not None
+        return q
+
+    drafter.gather_draft_probs = counted
+    return drafter.probabilistic
+
+
+def _num_gathered_q(worker) -> int:
+    return worker.model_runner.drafter.num_gathered_q
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(
+    "min_acceptance_rate",
+    # Measured 93.4-95.7% (mean 94.7%) over 5 runs at engine seeds 0-4 on v7x
+    # with the sharded drafter this test uses (94.3-95.3% with a replicated
+    # one). The floor is 0.9 x mean, the margin upstream's GPU DSpark test
+    # uses.
+    [0.85],
+)
+def test_dspark_probabilistic_mixed_batch(
+    monkeypatch: pytest.MonkeyPatch, min_acceptance_rate: float
+):
+    """Probabilistic DSpark drafting in a batch of greedy and sampled rows.
+
+    Sampled rows (temperature 1, top_k 1) take the probabilistic path end to
+    end: the drafter samples at temperature 1 (top-k is not applied to the
+    draft), q is kept per request, and verification runs the min(1, p / q)
+    accept test and the max(0, p - q) recovery. With top_k 1 the target p is
+    one-hot at its argmax, so the output is still deterministic: every row
+    must match a no-spec reference, and a mismatch means the probabilistic
+    path corrupted a row. The sampled rows' acceptance rate is then the
+    drafter's hit rate on fixed text, stable enough to catch a NaN q (every
+    draft rejected) or broken draft sampling. One-hot p also makes the
+    output the same with or without q, so the workers count the verify
+    chunks that got one.
+    """
+    monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+    model_name = "Qwen/Qwen3-4B"
+    prompts = get_dspark_test_prompts()
+    # Alternate greedy and sampled rows so every step's batch mixes both.
+    greedy_rows = list(range(0, len(prompts), 2))
+    sampled_rows = list(range(1, len(prompts), 2))
+    params = [
+        _make_sampling_config(temperature=0)
+        if i in greedy_rows
+        else _make_sampling_config(temperature=1.0, top_k=1)
+        for i in range(len(prompts))
+    ]
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": len(prompts),
+        "tensor_parallel_size": _get_tensor_parallel_size(),
+        "async_scheduling": True,
+        "disable_log_stats": False,
+        "gpu_memory_utilization": 0.6,
+    }
+    speculative_config = {
+        "method": "dspark",
+        "model": "deepseek-ai/dspark_qwen3_4b_block7",
+        "num_speculative_tokens": 7,
+        # Sharded like the target: under TP > 1 a replicated drafter drafts
+        # greedily (see DSparkProposer.load_model).
+        "draft_tensor_parallel_size": _get_tensor_parallel_size(),
+        "draft_sample_method": "probabilistic",
+    }
+    with monkeypatch.context() as mp:
+        # collective_rpc ships a Python function to the TPU workers.
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        with _engine(model_name, None, kwargs) as ref_engine:
+            ref_outputs = ref_engine.generate_outputs(prompts, params)
+        with _engine(model_name, speculative_config, kwargs) as spec_engine:
+            assert all(spec_engine.collective_rpc(_count_gathered_q)), (
+                "the drafter fell back to greedy drafting"
+            )
+            spec_outputs = spec_engine.generate_outputs(prompts, params)
+            gathered = spec_engine.collective_rpc(_num_gathered_q)
+            # The sampled rows' acceptance on their own: the greedy rows'
+            # would mask a collapse in the counters of the mixed run.
+            drafted_before, accepted_before, _ = spec_engine.spec_counters()
+            spec_engine.generate_outputs(
+                [prompts[i] for i in sampled_rows], [params[i] for i in sampled_rows]
+            )
+            drafted, accepted, _ = spec_engine.spec_counters()
+
+    assert all(n > 0 for n in gathered), (
+        f"a worker never handed the rejection sampler a q: {gathered}"
+    )
+    _assert_acceptance_rate(
+        drafted - drafted_before,
+        accepted - accepted_before,
+        min_acceptance_rate,
+        "dspark (probabilistic)",
+    )
+    # Greedy and sampled rows vote separately: their params differ.
+    _assert_no_spec_divergence(
+        prompts,
+        [o.outputs[0].text for o in ref_outputs],
+        [o.outputs[0].text for o in spec_outputs],
+        group_keys=[(prompts[i], i in greedy_rows) for i in range(len(prompts))],
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.multichip
+@pytest.mark.timeout(3600)
+def test_dspark_probabilistic_mixed_batch_dp_ep():
+    """test_dspark_probabilistic_mixed_batch under EP-DP lockstep.
+
+    Expert parallelism pairs the DP engines' draft forwards, so an engine
+    whose batch is all greedy, or that replays a padding chunk, must run the
+    program a sampling engine runs; a mismatch hangs until the timeout.
+    """
+    _require_chips_for_dp(DSPARK_DP_SIZE, DSPARK_DP_TP_SIZE)
+    # Two rows per engine on average, alternating greedy and sampled.
+    prompts = get_dspark_test_prompts() * 2
+    greedy_rows = set(range(0, len(prompts), 2))
+    sampled_rows = [i for i in range(len(prompts)) if i not in greedy_rows]
+    params = [
+        _make_sampling_config(temperature=0)
+        if i in greedy_rows
+        else _make_sampling_config(temperature=1.0, top_k=1)
+        for i in range(len(prompts))
+    ]
+    kwargs = {
+        **_dsv4_dspark_kwargs(),
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": len(prompts),
+        "tensor_parallel_size": DSPARK_DP_TP_SIZE,
+        "data_parallel_size": DSPARK_DP_SIZE,
+        # As in the other DeepSeek-V4 DSpark tests.
+        "async_scheduling": False,
+    }
+    speculative_config = {
+        **_dsv4_dspark_speculative_config(),
+        "draft_sample_method": "probabilistic",
+    }
+    with _serve(DSV4_DSPARK_MODEL, None, kwargs) as ref_engine:
+        ref_texts = ref_engine.generate_each(prompts, params)
+    with _serve(DSV4_DSPARK_MODEL, speculative_config, kwargs) as spec_engine:
+        spec_texts = spec_engine.generate_each(prompts, params)
+        drafted_before, accepted_before, _ = spec_engine.spec_counters()
+        spec_engine.generate_each(
+            [prompts[i] for i in sampled_rows], [params[i] for i in sampled_rows]
+        )
+        drafted, accepted, _ = spec_engine.spec_counters()
+        server_log = _read_log(spec_engine.log_path)
+
+    assert "probabilistic drafting enabled" in server_log, (
+        "the drafter fell back to greedy drafting"
+    )
+    _assert_acceptance_rate(
+        drafted - drafted_before,
+        accepted - accepted_before,
+        DSPARK_DP_MIN_ACCEPTANCE_RATE,
+        "dspark (probabilistic, DP + EP)",
+    )
+    _assert_no_spec_divergence(
+        prompts,
+        ref_texts,
+        spec_texts,
+        group_keys=[(prompts[i], i in greedy_rows) for i in range(len(prompts))],
     )
 
 
@@ -1983,6 +2171,9 @@ _SERVE_TRANSLATED_KEYS = {
     "disable_log_stats",
     "enable_expert_parallel",
     "kv_cache_dtype",
+    "quantization",
+    "gpu_memory_utilization",
+    "trust_remote_code",
 }
 
 
@@ -2007,6 +2198,8 @@ def _serve_args(kwargs: dict) -> list[str]:
         "tensor_parallel_size",
         "data_parallel_size",
         "kv_cache_dtype",
+        "quantization",
+        "gpu_memory_utilization",
     ):
         if kwargs.get(key) is not None:
             args += [f"--{key.replace('_', '-')}", str(kwargs[key])]
@@ -2022,6 +2215,8 @@ def _serve_args(kwargs: dict) -> list[str]:
         args.append("--language-model-only")
     if kwargs.get("enable_expert_parallel"):
         args.append("--enable-expert-parallel")
+    if kwargs.get("trust_remote_code"):
+        args.append("--trust-remote-code")
     if kwargs.get("limit_mm_per_prompt") is not None:
         args += ["--limit-mm-per-prompt", json.dumps(kwargs["limit_mm_per_prompt"])]
     # Stats are on by default, which is what /metrics needs; only the
@@ -2104,6 +2299,35 @@ class _ServedEngine:
 
         with ThreadPoolExecutor(max_workers=DP_CONCURRENCY) as pool:
             return list(pool.map(one, prompts))
+
+    def generate_each(
+        self, prompts: list[str], params: list[SamplingParams]
+    ) -> list[str]:
+        """As `generate`, with each prompt's own temperature and top-k."""
+
+        def one(prompt: str, sampling: SamplingParams) -> str:
+            body = {
+                "model": self._model,
+                "prompt": prompt,
+                "max_tokens": sampling.max_tokens,
+                "temperature": sampling.temperature,
+                "ignore_eos": sampling.ignore_eos,
+            }
+            if sampling.top_k > 0:
+                body["top_k"] = sampling.top_k
+            request = urllib.request.Request(
+                f"{self._base}/v1/completions",
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(
+                request, timeout=DP_REQUEST_TIMEOUT_S
+            ) as response:
+                return json.loads(response.read().decode())["choices"][0]["text"]
+
+        with ThreadPoolExecutor(max_workers=DP_CONCURRENCY) as pool:
+            return list(pool.map(one, prompts, params))
 
     def prompt_top1_logprobs(self, prompt: str) -> list[tuple[int, float]]:
         """(top-1 token id, its logprob) at each prompt position after the first."""
@@ -2348,6 +2572,45 @@ def test_qwen35_mtp_dp_correctness_greedy(
     )
 
 
+SP_MOE_NO_FUSED_EP_LOG = "TPU_MOE_SEQUENCE_PARALLEL=1 without USE_MOE_FUSED_EP_KERNEL=1"
+
+
+@pytest.mark.multichip
+@pytest.mark.timeout(3600)
+def test_qwen35_mtp_dp_sequence_parallel_moe_correctness_greedy(
+    monkeypatch: pytest.MonkeyPatch,
+    sampling_config: SamplingParams,
+):
+    """MTP with TPU_MOE_SEQUENCE_PARALLEL=1 at DP=2, TP=4 matches greedy output."""
+    _require_chips_for_dp(2, 4)
+    speculative_config = _qwen35_mtp_speculative_config()
+    test_prompts = get_test_prompts(speculative_config)
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 4,
+        "async_scheduling": False,
+        **QWEN35_KWARGS,
+        "data_parallel_size": 2,
+        "tensor_parallel_size": 4,
+        "enable_expert_parallel": True,
+    }
+    with monkeypatch.context() as mp:
+        mp.setenv("TPU_MOE_SEQUENCE_PARALLEL", "1")
+        mp.delenv("USE_MOE_FUSED_EP_KERNEL", raising=False)
+        mp.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+        with _serve(QWEN35_MTP_DP_MODEL, None, kwargs) as ref_engine:
+            ref_texts = ref_engine.generate(test_prompts, sampling_config)
+            ref_log = _read_log(ref_engine.log_path)
+        with _serve(QWEN35_MTP_DP_MODEL, speculative_config, kwargs) as spec_engine:
+            spec_texts = spec_engine.generate(test_prompts, sampling_config)
+            spec_log = _read_log(spec_engine.log_path)
+
+    assert SP_MOE_NO_FUSED_EP_LOG in ref_log
+    assert SP_MOE_NO_FUSED_EP_LOG in spec_log
+    _assert_no_spec_divergence(test_prompts, ref_texts, spec_texts)
+
+
 @pytest.mark.nightly
 @pytest.mark.multichip
 @pytest.mark.timeout(2400)
@@ -2575,4 +2838,67 @@ def test_dsv4_dspark_performance_greedy(
         model_name=DSV4_DSPARK_MODEL,
         async_scheduling=False,
         extra_kwargs=_dsv4_dspark_kwargs(),
+    )
+
+
+# Kimi-K3 with its separate DSpark draft, Inferact/Kimi-K3-DSpark. The draft
+# is a K3DSparkModel checkpoint, so this is the only case that loads the TPU
+# K3 draft class through vLLM's draft-model path. The 75%-pruned target fits
+# one v7x host at tp=8 with expert parallelism. At ~443 GiB it does not fit
+# an agent's disk, so it streams from GCS through runai, as the
+# k3-pruned75 integration lane does; KIMI_K3_PRUNED75_MODEL points elsewhere
+# off CI. The draft was trained on the full model, so acceptance on the
+# pruned one is low; the test checks that the draft loads and leaves greedy
+# output unchanged.
+K3_DSPARK_MODEL = os.environ.get(
+    "KIMI_K3_PRUNED75_MODEL", "gs://tpu-commons-ci/moonshootai/kimi/k3-pruned75"
+)
+K3_DSPARK_DRAFT = "Inferact/Kimi-K3-DSpark"
+K3_DSPARK_TP_SIZE = 8
+# K as configs/kimi-k3-tp32-ep-agentx.sh deploys it.
+K3_DSPARK_NUM_SPECULATIVE_TOKENS = 7
+
+
+def _k3_dspark_kwargs() -> dict:
+    return {
+        "tensor_parallel_size": K3_DSPARK_TP_SIZE,
+        "enable_expert_parallel": True,
+        "enable_ep_weight_filter": True,
+        "trust_remote_code": True,
+        "language_model_only": True,
+        "limit_mm_per_prompt": {"image": 0, "video": 0},
+        # Both the target and the draft load through runai; the limit caps
+        # its host buffer, as in the integration lane.
+        "load_format": "runai_streamer",
+        "model_loader_extra_config": {"memory_limit": 16 * 1024**3},
+        "kv_cache_dtype": "fp8",
+        "block_size": 256,
+        "gpu_memory_utilization": 0.85,
+        "enable_prefix_caching": False,
+    }
+
+
+@pytest.mark.nightly
+@pytest.mark.multichip
+# 34 minutes on one v7x host, most of it two loads and two compiles of
+# the pruned target, one per engine.
+@pytest.mark.timeout(5400)
+def test_k3_dspark_correctness_greedy(
+    monkeypatch: pytest.MonkeyPatch,
+    sampling_config: SamplingParams,
+):
+    """DSpark on Kimi-K3 must not change greedy output, and its separate
+    draft checkpoint must load."""
+    _require_chips_for_dp(1, K3_DSPARK_TP_SIZE)
+    _test_correctness_helper(
+        monkeypatch,
+        sampling_config,
+        K3_DSPARK_MODEL,
+        {
+            "method": "dspark",
+            "model": K3_DSPARK_DRAFT,
+            "num_speculative_tokens": K3_DSPARK_NUM_SPECULATIVE_TOKENS,
+        },
+        async_scheduling=False,
+        extra_kwargs=_k3_dspark_kwargs(),
     )

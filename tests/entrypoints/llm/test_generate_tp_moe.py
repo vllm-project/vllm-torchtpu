@@ -21,14 +21,36 @@ module-scoped fixture conflicts with single-device tests.
 Run with: pytest tests/entrypoints/llm/test_generate_tp_moe.py -v
 """
 
+import os
+
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
+
+from vllm_torchtpu import tpu_info
+from vllm_torchtpu.models.vllm.qwen3_5_patch import _overlap_min_tokens
 
 pytestmark = pytest.mark.multichip
 
 MOE_MODEL_NAME = "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+
+QWEN35_MOE_MODEL_NAME = "Qwen/Qwen3.5-35B-A3B-FP8"
+# The FP8 all-gather threshold grows with TP, so TP2 keeps the bucket above it
+# at 4096 tokens, the smallest at TP > 1.
+QWEN35_OVERLAP_TP_SIZE = 2
+
+# TPU launch env that TpuPlatform sets for the first LLM in a process and
+# reuses after, so a test at a different TP must clear and restore it.
+_TPU_LAUNCH_ENV_KEYS = (
+    "TORCH_TPU_TOPOLOGY",
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+    "TORCH_TPU_XPROF_SESSION_ID",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "WORLD_SIZE",
+)
 
 MOE_PROMPTS = [
     "The capital of France is",
@@ -186,3 +208,90 @@ def test_moe_generate_returns_routed_experts(async_scheduling: bool):
         assert int(rows.max()) < model_config.get_num_experts(), output.prompt
         ids = np.sort(rows, axis=-1)
         assert np.all(ids[..., 1:] != ids[..., :-1]), output.prompt
+
+
+def _sharded_residual_min_tokens(worker) -> list[int]:
+    """The FP8 all-gather threshold of every backbone layer on this worker."""
+    from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer
+
+    return [
+        layer.fp8_overlap_min_tokens
+        for layer in worker.model_runner.model.modules()
+        if isinstance(layer, Qwen3_5DecoderLayer) and layer.uses_sharded_residual
+    ]
+
+
+@pytest.mark.nightly
+@pytest.mark.timeout(1800)
+def test_qwen35_moe_generate_with_fp8_overlap_across_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Qwen3.5 MoE with both overlap flags starts and generates at TP > 1.
+
+    One compile size sits below the FP8 all-gather threshold and one at it, so
+    the warmup traces the backbone on each side and hands each bucket from one
+    trace to the other. The prompts prefill in the large bucket and decode in
+    the small one, so both traces produce tokens.
+    """
+    tp_size = QWEN35_OVERLAP_TP_SIZE
+    # Count chips first, since get_chip_version() reports TPU7x when it cannot tell.
+    if _get_local_tpu_chip_count() < tp_size:
+        pytest.skip(f"needs {tp_size} TPU chips")
+    if tpu_info.get_chip_version() is not pltpu.ChipVersion.TPU_7X:
+        # About 17.5 GB of FP8 weights a chip at TP2 leaves no KV cache room
+        # on a 32 GB v6e chip.
+        pytest.skip("Qwen3.5-35B-A3B-FP8 at TP2 needs v7x HBM")
+    monkeypatch.setenv("TPU_ATTN_MOE_OVERLAP", "1")
+    monkeypatch.setenv("TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", "1")
+    # collective_rpc sends a function to the worker.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # Qwen3.5-35B-A3B hidden rows are 2048 bfloat16 values.
+    min_tokens = _overlap_min_tokens(hidden_size=2048, tp_size=tp_size, element_size=2)
+    max_num_seqs = 8
+
+    # The TP8 tests earlier in this file leave an 8-device TORCH_TPU_TOPOLOGY
+    # set; clear it for this TP2 engine and restore it after, so neither side
+    # sees the other's topology.
+    saved_env = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
+    for k in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+        os.environ.pop(k, None)
+    llm = None
+    try:
+        llm = LLM(
+            model=QWEN35_MOE_MODEL_NAME,
+            tensor_parallel_size=tp_size,
+            max_num_batched_tokens=min_tokens,
+            max_num_seqs=max_num_seqs,
+            max_model_len=min_tokens // max_num_seqs,
+            compilation_config={"compile_sizes": [16, min_tokens]},
+            # Qwen3.5 declares a vision modality; serve the text model only.
+            language_model_only=True,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+            gpu_memory_utilization=0.6,
+            seed=0,
+        )
+        thresholds = llm.collective_rpc(_sharded_residual_min_tokens)
+        outputs = llm.generate(
+            MOE_PROMPTS,
+            sampling_params=SamplingParams(
+                temperature=0.0, max_tokens=8, ignore_eos=True
+            ),
+        )
+    finally:
+        if llm is not None:
+            del llm
+        cleanup_dist_env_and_memory()
+        for k, val in saved_env.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+    _print_generation_outputs("Qwen3.5 MoE FP8 overlap", outputs)
+
+    # Both flags reached the workers, with the threshold the sizes straddle.
+    assert all(set(per_rank) == {min_tokens} for per_rank in thresholds), thresholds
+    assert len(outputs) == len(MOE_PROMPTS)
+    assert all(output.outputs[0].text.strip() for output in outputs)
+    assert "paris" in outputs[0].outputs[0].text.lower(), (
+        f"incoherent MoE output: {outputs[0].outputs[0].text!r}"
+    )

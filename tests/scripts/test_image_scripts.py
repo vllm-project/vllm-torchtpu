@@ -67,8 +67,8 @@ esac
 """
 # Build meta-data is one file per key under $META_DIR, empty unless a test or
 # a script under test sets a key. For a missing key `meta-data exists` says
-# "not found": 100 for the release-* keys of the release library, 1 for the
-# approval lookup of the nightly script. Every other call succeeds.
+# "not found": 100 for the release-* keys of the release library, else 1.
+# Every other call succeeds.
 _BUILDKITE_AGENT_STUB = """#!/bin/bash
 if [ "$1" = "meta-data" ]; then
     case "$2" in
@@ -351,6 +351,26 @@ def test_dockerhub_nightly_is_the_labeled_dev_build_and_its_tag_names_that_commi
     ]
 
 
+def test_release_branch_nightly_never_touches_docker_hub(release):
+    # PUBLISH_DOCKERHUB=1 comes from pipeline_nightly_image.yml on every
+    # branch; a release branch's images still stop at GAR.
+    completed, calls = release.run(
+        _NIGHTLY_SCRIPT,
+        BUILDKITE_COMMIT=release.head,
+        PUBLISH_DOCKERHUB="1",
+        DOCKERHUB_REPO="vllm/vllm-torchtpu",
+        DOCKERHUB_USERNAME="u",
+        DOCKERHUB_TOKEN_VLLM_TORCHTPU="t",
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert not [call for call in calls if call[0] == "login"]
+    pushes = [call[1] for call in calls if call[0] == "push"]
+    assert pushes
+    assert all(push.startswith(f"{_REGISTRY}/") for push in pushes)
+    assert {push.rsplit(":", 1)[1] for push in pushes} == {"0.29.0", "20261118-0.29.0"}
+
+
 def test_each_release_image_is_labeled_with_the_commit_it_was_built_from(release):
     completed, calls = release.run(_RELEASE_SCRIPT, BUILDKITE_COMMIT="HEAD")
 
@@ -494,4 +514,44 @@ def test_build_image_rejects_a_label_that_is_not_key_value(nightly, args, shown)
 
     assert completed.returncode == 1
     assert f"--label expects KEY=VALUE, got: {shown}" in completed.stderr
+    assert calls == []
+
+
+def test_build_image_passes_cache_and_push_flags_to_docker_build(nightly):
+    completed, calls = nightly.run(
+        _BUILD_IMAGE_SCRIPT,
+        "-t",
+        "img:tag",
+        "--cache-from",
+        "type=registry,ref=img:cache-a",
+        "--cache-from",
+        "type=registry,ref=img:cache-b",
+        "--cache-to",
+        "type=registry,ref=img:cache-a,mode=max",
+        "--cache-to",
+        "type=local,dest=/tmp/cache",
+        "--push",
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    (build,) = _builds(calls)
+    cache_from = [build[i + 1] for i, a in enumerate(build) if a == "--cache-from"]
+    cache_to = [build[i + 1] for i, a in enumerate(build) if a == "--cache-to"]
+    assert cache_from == [
+        "type=registry,ref=img:cache-a",
+        "type=registry,ref=img:cache-b",
+    ]
+    assert cache_to == [
+        "type=registry,ref=img:cache-a,mode=max",
+        "type=local,dest=/tmp/cache",
+    ]
+    assert "--push" in build
+
+
+@pytest.mark.parametrize("flag", ["--cache-from", "--cache-to"])
+def test_build_image_rejects_empty_cache_spec(nightly, flag):
+    completed, calls = nightly.run(_BUILD_IMAGE_SCRIPT, "-t", "img:tag", flag)
+
+    assert completed.returncode == 1
+    assert f"{flag} expects a cache spec" in completed.stderr
     assert calls == []

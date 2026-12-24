@@ -208,8 +208,8 @@ def test_should_populate_dp_metadata_and_clamp_idle_logits_indices_in_dummy_run(
 def test_dp_ep_dummy_run_tpu_zero_recompilation(device, monkeypatch):
     """After precompiling logits and running a dp_lockstep=False warmup on TPU,
     an idle dp_lockstep=True dummy run must compile zero new XLA graphs
-    (covering both the precompiled request-bucket rule and CPU .to(out.device)
-    index construction)."""
+    (covering both the precompiled request-bucket rule and the CPU-built index
+    staged through stage_h2d_upload)."""
     runner = _make_runner(
         num_computed_tokens=[0, 0],
         prompt_tokens=[128, 256],

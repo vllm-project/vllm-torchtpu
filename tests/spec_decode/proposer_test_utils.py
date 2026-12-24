@@ -13,10 +13,66 @@
 # limitations under the License.
 """Shared builders for the spec-decode proposer tests."""
 
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+
+class FakeHFConfig:
+    """Minimal HF config stand-in exposing dict keys as attributes."""
+
+    def __init__(self, d: dict):
+        self._d = d
+        for k, v in d.items():
+            setattr(self, k, v)
+
+    def to_dict(self) -> dict:
+        return dict(self._d)
+
+
+def make_dflash_proposer[T](
+    proposer_cls: Callable[..., T],
+    hf_dict: dict,
+    *,
+    num_speculative_tokens: int = 3,
+    draft_tp: int = 1,
+    target_tp: int = 1,
+    target_dtype: torch.dtype = torch.bfloat16,
+    head_dtype: torch.dtype = torch.bfloat16,
+    **spec_fields,
+) -> T:
+    """Construct a DFlash-family proposer on a mock CPU runner."""
+    speculative_config = SimpleNamespace(
+        num_speculative_tokens=num_speculative_tokens,
+        draft_tensor_parallel_size=draft_tp,
+        draft_model_config=SimpleNamespace(hf_config=FakeHFConfig(hf_dict)),
+        **spec_fields,
+    )
+    vllm_config = SimpleNamespace(
+        speculative_config=speculative_config,
+        model_config=SimpleNamespace(
+            max_model_len=2048,
+            dtype=target_dtype,
+            head_dtype=head_dtype,
+        ),
+        compilation_config=SimpleNamespace(
+            static_forward_context={},
+            fast_moe_cold_start=False,
+        ),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            tensor_parallel_size=target_tp,
+            is_moe_model=False,
+            use_sequence_parallel_moe=False,
+        ),
+    )
+    runner = mock.MagicMock()
+    runner.device = torch.device("cpu")
+    return proposer_cls(runner=runner, vllm_config=vllm_config)
 
 
 def make_proposer(

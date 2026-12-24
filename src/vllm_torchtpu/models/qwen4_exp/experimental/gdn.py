@@ -73,15 +73,16 @@ def prepare_gdn_input(
 class Qwen4ExpGatedDeltaNetAttention(VllmGatedDeltaNetAttention):
     """Qwen input preparation with the shared GDN operator and state handling."""
 
+    @staticmethod
     def _prepare_pooled_gdn_input(
-        self,
         mixed_qkv: jax.Array,
         seq_lens: jax.Array,
         mesh: jax.sharding.Mesh,
+        num_spec_tokens: int,
     ) -> jax.Array | Conv1DInput:
         # Speculative verify windows hold up to num_spec + 1 tokens per
         # request; keep them on the ordinary windowed-input layout, as the
         # shared GDN operator runs them for every other hybrid model.
         return prepare_gdn_input(
-            mixed_qkv, seq_lens.shape[0] * (self.num_spec + 1), mesh
+            mixed_qkv, seq_lens.shape[0] * (num_spec_tokens + 1), mesh
         )

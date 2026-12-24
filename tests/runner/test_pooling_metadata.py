@@ -198,6 +198,45 @@ def test_tpu_mean_pool_single_pass():
     assert torch.allclose(out[1], expected_r2, atol=1e-5)
 
 
+class _HostOnly(torch.Tensor):
+    """A host tensor whose `.to(...)` raises, so a test sees any copy of it."""
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        if getattr(func, "__name__", None) == "to":
+            raise AssertionError("prompt_lens_cpu was copied to a device")
+        return super().__torch_function__(func, types, args, kwargs or {})
+
+
+def test_tpu_mean_pool_single_pass_does_not_upload_prompt_lens():
+    """The single-pass branch takes each request's length from the cursor's
+    token indices, which are already on the device, instead of uploading the
+    per-call host `prompt_lens`: a non-blocking upload would read that host
+    tensor after the call returns, with nothing keeping it alive."""
+    lens = [4, 6, 1]
+    generator = torch.Generator().manual_seed(0)
+    hidden_states = torch.randn(sum(lens), 8, generator=generator)
+    metadata = PoolingMetadata(
+        prompt_lens=torch.tensor(lens, dtype=torch.int32),
+        prompt_token_ids=None,
+        prompt_token_ids_cpu=None,
+        pooling_params=[PoolingParams(task="embed") for _ in lens],
+        pooling_states=[PoolingStates() for _ in lens],
+    )
+    metadata.build_pooling_cursor(
+        num_scheduled_tokens_np=np.array(lens, dtype=np.int32),
+        seq_lens_cpu=torch.tensor(lens, dtype=torch.int32),
+        device=torch.device("cpu"),
+    )
+    cursor = metadata.get_pooling_cursor()
+    cursor.prompt_lens_cpu = cursor.prompt_lens_cpu.as_subclass(_HostOnly)
+
+    out = TPUMeanPool().forward(hidden_states, metadata)
+
+    expected = torch.stack([rows.mean(dim=0) for rows in hidden_states.split(lens)])
+    torch.testing.assert_close(out, expected)
+
+
 def test_tpu_mean_pool_chunked_prefill_online_accumulation():
     """Verify TPUMeanPool online FP32 accumulation across chunked prefill steps."""
     pooler = TPUMeanPool()

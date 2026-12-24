@@ -95,6 +95,8 @@ PATCHES = (
     # disables the guard check after a fresh aot_compile.
     Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
     # MoE routing and collectives.
+    # TODO(vllm-project/vllm#76918): Remove this patch once upstream vLLM
+    # exposes a platform hook for ParallelConfig.use_sequence_parallel_moe.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
     Patch("vllm_torchtpu:_patch_moe_explicit_pcp_collectives", _ACTIVE),
@@ -111,6 +113,14 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_dcp_fine_prefix_hits",
     ),
+    # Hash-unit prefix hits for DCP inside the model (model_features
+    # internal_dcp_fine_prefix, off by default).
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): Remove once vLLM's DCP
+    # hybrid coordinator hits at the hash unit.
+    Patch(
+        "vllm_torchtpu.core.internal_dcp_fine_prefix:patch_internal_dcp_fine_prefix_hits",
+        _ENGINE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
@@ -119,6 +129,16 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
+    # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
+    # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
+    Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    # TODO(vllm-project/vllm#75084): Remove this patch once the pinned vLLM
+    # includes NewRequestData.packed_block_ids.
+    Patch(
+        "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
+        _ENGINE,
+        vllm_config=True,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
@@ -160,6 +180,14 @@ PATCHES = (
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.
     Patch("vllm_torchtpu.layers.adapter.rotary_embedding", _ACTIVE),
+    # Multimodal inputs: the API server decodes videos and runs the HF
+    # processor; EngineCore and the TP workers copy the pixels.
+    Patch(
+        "vllm_torchtpu.multimodal.video_decode_patch:patch_opencv_one_pass_decode",
+        _ACTIVE,
+    ),
+    Patch("vllm_torchtpu.multimodal.mm_resize_patch:patch_mm_resize_strips", _ACTIVE),
+    Patch("vllm_torchtpu.multimodal.mm_host_copy_patch:patch_mm_host_copies", _ENGINE),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE
@@ -174,6 +202,28 @@ PATCHES = (
     # TODO(https://github.com/vllm-project/vllm/issues/71730): Remove once the
     # pinned vLLM lets a platform allow GQA DCP wider than a KV head's replicas.
     Patch("vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit", ("plugin_load",)),
+    # Register Mamba3Config with transformers AutoConfig and
+    # `--config-format mamba3` before any ModelConfig is parsed; kept out of
+    # models/mamba.register() so that hook stays framework-free.
+    Patch(
+        "vllm_torchtpu.models.mamba.config:register_mamba3_config",
+        ("plugin_load",),
+    ),
+    # Before create_engine_config resolves --device-ids.
+    Patch(
+        "vllm_torchtpu.distributed.tpu_multiport_dp:install_device_ids_patch",
+        ("plugin_load",),
+    ),
+    # With `tpu_emit_placement` set, logs the engine's parallel config from the
+    # API server's lifespan startup.
+    # TODO(https://github.com/vllm-project/vllm/issues/74698): Replace
+    # with vLLM's startup hook once the pinned vLLM gives a platform one that
+    # needs no `VLLM_PLUGINS` entry.
+    Patch(
+        "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook",
+        _ACTIVE,
+        vllm_config=True,
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
@@ -185,6 +235,16 @@ PATCHES = (
     ),
     Patch(
         "vllm_torchtpu.models.vllm.qwen3_vl_patch:maybe_patch_qwen3_vl_video_prompt",
+        ("platform_activation", "model_load"),
+        model_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.qwen3_vl.patch:maybe_patch_qwen3_vl_hf_text",
+        ("platform_activation", "model_load"),
+        model_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.qwen3_vl.patch:maybe_patch_qwen3_vl_budget_inputs",
         ("platform_activation", "model_load"),
         model_config=True,
     ),
@@ -207,6 +267,11 @@ PATCHES = (
         ("platform_activation", "model_load"),
         model_config=True,
         vllm_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.gemma4.patch:maybe_patch_gemma4_mm_dp_encoder",
+        ("platform_activation", "model_load"),
+        model_config=True,
     ),
     Patch(
         "vllm_torchtpu.models.bailing_moe_v3.patch:maybe_patch_bailing_moe_v3",

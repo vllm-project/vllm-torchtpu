@@ -22,7 +22,9 @@ layer runs ``fused_moe_decode`` under shard_map over the mesh for up to
 all-reduce in one Pallas call per rank.
 
 Arming happens once after the model is loaded (``arm_fused_moe_decode``), when
-the shared expert's linears have their final FP8 per-channel layout. Only
+the shared expert's linears have their final layout: FP8 per-channel, or bf16
+K-major with no scales (a bf16 checkpoint with
+``QUANTIZE_ON_LOAD_PREFIXES=experts`` quantizes only the routed experts). Only
 ``VllmMoERunner`` layers with ``dp_size == 1`` and ``pcp_size == 1`` are
 admitted. Arming keeps ``_shared_experts`` and ``routed_scaling_factor`` intact
 so ``VllmMoERunner.forward`` dispatches ``m <= max_tokens`` to the fused op
@@ -47,6 +49,7 @@ compares a signature across the EP group and raises on any mismatch.
 """
 
 import functools
+import inspect
 from typing import Any, cast
 
 import jax
@@ -71,7 +74,11 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     fused_moe_decode as _kernel_body,
 )
-from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+    _quantized_matmul_jax,
+)
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     resolve_onehot_permute_threshold,
@@ -88,6 +95,9 @@ FUSED_MOE_DECODE_OP_ATTR = "_fused_moe_decode_op"
 _QM_STATIC_DISPATCH_ATTR = "_fused_moe_decode_qm_static_dispatch"
 RUNNER_ARMED_ATTR = "_fused_moe_decode_armed"
 RUNNER_MAX_TOKENS_ATTR = "_fused_moe_decode_runner_max_tokens"
+# Whether the armed layer's shared expert is FP8 with scales (else bf16), as
+# arming decided it; the forward reads the scales only when it is.
+RUNNER_SHARED_QUANTIZED_ATTR = "_fused_moe_decode_shared_quantized"
 # One exported program per distinct closure; the mesh never enters a traced
 # frame (ops are built at arming time and only looked up in forward).
 _OPS: dict[tuple, Any] = {}
@@ -147,15 +157,21 @@ def _gmm_layer(
     )
     if routed_scale != 1.0:
         routed = routed * routed_scale
-    # Qwen2MoeMLP.forward: FP8 gate_up / down linears, SiluAndMul, and the
-    # sigmoid of the replicated expert_gate linear (DeepseekV2MLP: no gate).
+    # Qwen2MoeMLP.forward: gate_up / down linears, SiluAndMul, and the sigmoid
+    # of the replicated expert_gate linear (DeepseekV2MLP: no gate). FP8
+    # linears with per-channel scales, or bf16 ones (no scales) as
+    # VllmUnquantizedLinearMethod computes them: bf16 matmuls on [in, out].
     i_s = shared_w2.shape[0]
-    gate_up = _quantized_matmul_jax(x, shared_w1, shared_w1_scale.reshape(-1))
-    shared = _quantized_matmul_jax(
-        jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:],
-        shared_w2,
-        shared_w2_scale.reshape(-1),
-    )
+    if shared_w1_scale is None:
+        gate_up = jnp.dot(x, shared_w1)
+        shared = jnp.dot(jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:], shared_w2)
+    else:
+        gate_up = _quantized_matmul_jax(x, shared_w1, shared_w1_scale.reshape(-1))
+        shared = _quantized_matmul_jax(
+            jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:],
+            shared_w2,
+            shared_w2_scale.reshape(-1),
+        )
     if shared_gated:
         shared = (
             jax.nn.sigmoid(
@@ -190,9 +206,9 @@ def _layer(
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, and the in-op
     GMM fallback above `max_tokens` for modules compiled outside backbone
-    warmup (e.g. MTP drafters). Gated layers pass `shared_gate_weight`
-    (13-operand op); ungated layers (`shared_gated=False`) pass `None` from the
-    12-operand `_ungated_fn` op."""
+    warmup (e.g. MTP drafters). Ungated layers (`shared_gated=False`) pass
+    `shared_gate_weight=None`, and a bf16 shared expert passes None for both
+    shared scales (their operands are left out of the op, see _op_operands)."""
     start = rank[0, 1] if expert_parallel else None
     # Target-model steps above max_tokens dispatch to stock MoERunner at trace
     # time (VllmMoERunner.forward). This in-op fallback only serves modules
@@ -228,12 +244,14 @@ def _layer(
         w2.shape[0],
         n_ranks,
         w1.dtype,
+        shared_dtype=w1.dtype if shared_w1_scale is not None else shared_w1.dtype,
     )
     logger.info(
-        "Fused MoE decode kernel traced for %d tokens (%s, ring %d)",
+        "Fused MoE decode kernel traced for %d tokens (%s, ring %d, %s shared expert)",
         x.shape[0],
         "whole experts" if ib is None else f"blocked ib={ib}",
         nb,
+        "FP8" if shared_w1_scale is not None else "bf16",
     )
     return _kernel_body(
         rank[0, :1],
@@ -243,15 +261,37 @@ def _layer(
         w1_scale,
         w2_scale,
         shared_w1,
-        shared_w1_scale.reshape(1, -1),
+        None if shared_w1_scale is None else shared_w1_scale.reshape(1, -1),
         shared_w2,
-        shared_w2_scale.reshape(1, -1),
+        None if shared_w2_scale is None else shared_w2_scale.reshape(1, -1),
         shared_gate_weight.reshape(-1, 1) if shared_gated else None,
         tw,
         ti,
         n_ranks=n_ranks,
         expert_start=start,
         routed_scale=routed_scale,
+    )
+
+
+def _op_operands(shared_gated: bool, shared_quantized: bool) -> tuple[str, ...]:
+    """The op's operands in order, the order the static-dispatch trace reads
+    them in. An ungated layer has no gate operand and a bf16 shared expert no
+    scale operands: each trace lifts only the placeholders it uses, and no
+    dummy buffer is allocated."""
+    return (
+        "x",
+        "w1",
+        "w2",
+        "w1_scale",
+        "w2_scale",
+        "shared_w1",
+        *(("shared_w1_scale",) if shared_quantized else ()),
+        "shared_w2",
+        *(("shared_w2_scale",) if shared_quantized else ()),
+        *(("shared_gate_weight",) if shared_gated else ()),
+        "tw",
+        "ti",
+        "rank",
     )
 
 
@@ -263,6 +303,7 @@ def _build_op(
     max_tokens: int,
     shared_gated: bool = True,
     routed_scale: float = 1.0,
+    shared_quantized: bool = True,
 ):
     key = (
         id(mesh),
@@ -272,6 +313,7 @@ def _build_op(
         max_tokens,
         shared_gated,
         routed_scale,
+        shared_quantized,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -286,103 +328,55 @@ def _build_op(
         shared_gated=shared_gated,
         routed_scale=routed_scale,
     )
+    names = _op_operands(shared_gated, shared_quantized)
+    # Per-rank operands are sharded on axis 0; the gate is replicated.
+    in_specs = tuple(
+        PartitionSpec() if name == "shared_gate_weight" else spec for name in names
+    )
 
-    # torch_tpu infers static arguments from annotations: every operand is a
-    # jax.Array. Per-rank operands are sharded on axis 0; the gate is replicated.
-    in_specs = (spec,) * 9 + (PartitionSpec(), spec, spec, spec)
+    def per_rank(*operands: jax.Array) -> jax.Array:
+        a = dict(zip(names, operands, strict=True))
+        return local(
+            a["rank"],
+            a["x"],
+            a["w1"],
+            a["w2"],
+            a["w1_scale"],
+            a["w2_scale"],
+            a["shared_w1"],
+            a.get("shared_w1_scale"),
+            a["shared_w2"],
+            a.get("shared_w2_scale"),
+            a.get("shared_gate_weight"),
+            a["tw"],
+            a["ti"].astype(jnp.int32),
+        )
 
-    def fn(
-        x: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        shared_w1: jax.Array,
-        shared_w1_scale: jax.Array,
-        shared_w2: jax.Array,
-        shared_w2_scale: jax.Array,
-        shared_gate_weight: jax.Array,
-        tw: jax.Array,
-        ti: jax.Array,
-        rank: jax.Array,
-    ) -> jax.Array:
-        body = jax.shard_map(
-            lambda *a: local(a[-1], *a[:-1]),
+    def fn(*operands: jax.Array) -> jax.Array:
+        return jax.shard_map(
+            per_rank,
             mesh=mesh,
             in_specs=in_specs,
             out_specs=spec,
             check_vma=False,
-        )
-        return body(
-            x,
-            w1,
-            w2,
-            w1_scale,
-            w2_scale,
-            shared_w1,
-            shared_w1_scale,
-            shared_w2,
-            shared_w2_scale,
-            shared_gate_weight,
-            tw,
-            ti.astype(jnp.int32),
-            rank,
-        )
+        )(*operands)
 
-    op_fn: Any = fn
-    if not shared_gated:
-        # Omit the unused gate operand so ungated decode/prefill traces lift the
-        # same graph placeholders (and avoid allocating a dummy zero buffer).
-        in_specs = (spec,) * 12
-
-        def _ungated_body(*a: jax.Array) -> jax.Array:
-            x_, w1_, w2_, w1s_, w2s_, sw1_, sw1s_, sw2_, sw2s_, tw_, ti_, rk_ = a
-            return local(
-                rk_, x_, w1_, w2_, w1s_, w2s_, sw1_, sw1s_, sw2_, sw2s_, None, tw_, ti_
+    # torch_tpu infers static arguments from the signature's annotations:
+    # every operand is a jax.Array.
+    fn.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        [
+            inspect.Parameter(
+                name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array
             )
-
-        def _ungated_fn(
-            x: jax.Array,
-            w1: jax.Array,
-            w2: jax.Array,
-            w1_scale: jax.Array,
-            w2_scale: jax.Array,
-            shared_w1: jax.Array,
-            shared_w1_scale: jax.Array,
-            shared_w2: jax.Array,
-            shared_w2_scale: jax.Array,
-            tw: jax.Array,
-            ti: jax.Array,
-            rank: jax.Array,
-        ) -> jax.Array:
-            body = jax.shard_map(
-                _ungated_body,
-                mesh=mesh,
-                in_specs=in_specs,
-                out_specs=spec,
-                check_vma=False,
-            )
-            return body(
-                x,
-                w1,
-                w2,
-                w1_scale,
-                w2_scale,
-                shared_w1,
-                shared_w1_scale,
-                shared_w2,
-                shared_w2_scale,
-                tw,
-                ti.astype(jnp.int32),
-                rank,
-            )
-
-        op_fn = _ungated_fn
+            for name in names
+        ],
+        return_annotation=jax.Array,
+    )
 
     name = "pallas::fused_moe_decode" + (f"_{len(_OPS)}" if _OPS else "")
     op = jax_op(
         name,
-        op_fn,
+        fn,
         mesh=mesh,
         input_partition_specs=in_specs,
         output_partition_specs=spec,
@@ -410,7 +404,12 @@ def _shared_mlp_is_ungated_silu(mlp) -> bool:
 
 def _shared_slice(runner) -> tuple | None:
     """This rank's shared-expert tensors in the kernel's layout, or None. The
-    last entry, the gate weight, is None for an ungated shared expert."""
+    gate weight (last entry) is None for an ungated shared expert, and both
+    scales are None for a bf16 one."""
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedLinearMethod,
+    )
+
     shared = getattr(runner, "_shared_experts", None)
     mlp = getattr(shared, "_layer", None)
     if mlp is None:
@@ -436,16 +435,32 @@ def _shared_slice(runner) -> tuple | None:
         getattr(down, "weight", None),
         getattr(down, "weight_scale", None),
     )
-    if (
-        shared_w1 is None
-        or shared_w1_scale is None
-        or shared_w2 is None
-        or shared_w2_scale is None
-    ):
+    if shared_w1 is None or shared_w2 is None:
         return None
-    # Per-channel FP8 linears are stored K-major ([in, out]) with a 1-D scale.
-    if (
-        shared_w1_scale.dim() != 1
+    if shared_w1_scale is None and shared_w2_scale is None:
+        # A bf16 shared expert (e.g. a bf16 checkpoint with
+        # QUANTIZE_ON_LOAD_PREFIXES=experts): VllmUnquantizedLinearMethod, whose
+        # math the GMM fallback copies, with no scales and the weights flipped
+        # to K-major ([in, out]) at load.
+        if (
+            shared_w1.dtype != torch.bfloat16
+            or shared_w2.dtype != torch.bfloat16
+            or not all(
+                isinstance(
+                    getattr(lin, "quant_method", None), VllmUnquantizedLinearMethod
+                )
+                and getattr(lin, WEIGHT_FLIPPED_ATTR, False)
+                and not getattr(lin, KEEP_VLLM_LAYOUT_ATTR, False)
+                for lin in (gate_up, down)
+            )
+        ):
+            return None
+    elif (
+        shared_w1_scale is None
+        or shared_w2_scale is None
+        # Per-channel FP8 linears are stored K-major ([in, out]) with a 1-D
+        # scale.
+        or shared_w1_scale.dim() != 1
         or shared_w2_scale.dim() != 1
         or shared_w1.dtype != torch.float8_e4m3fn
     ):
@@ -464,9 +479,9 @@ def _shared_slice(runner) -> tuple | None:
     # each). The kernel's [1, N] / [H, 1] shapes are made inside the program.
     return (
         shared_w1.data,
-        shared_w1_scale.data,
+        None if shared_w1_scale is None else shared_w1_scale.data,
         shared_w2.data,
-        shared_w2_scale.data,
+        None if shared_w2_scale is None else shared_w2_scale.data,
         None if shared_gate_weight is None else shared_gate_weight.data,
     )
 
@@ -552,7 +567,11 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     shared = _shared_slice(runner)
     if shared is None:
         return None
-    shared_w1, _, shared_w2, _, shared_gate_weight = shared
+    shared_w1, shared_w1_scale, shared_w2, _, shared_gate_weight = shared
+    if shared_w1_scale is None and getattr(cfg, "in_dtype", None) != torch.bfloat16:
+        # The kernel feeds the bf16 shared expert the hidden states as they
+        # are, so they must be bf16 too.
+        return None
     w1 = cast(torch.Tensor, layer.w13_weight)
     w2 = cast(torch.Tensor, layer.w2_weight)
     w1_scale = cast(torch.Tensor, layer.w13_weight_scale_inv)
@@ -587,12 +606,23 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     return shared, expert_parallel, routed_scale
 
 
-def _check_vmem(max_tokens: int, layer, i_s: int, n_ranks: int) -> None:
+def _check_vmem(
+    max_tokens: int, layer, i_s: int, n_ranks: int, shared_bf16: bool = False
+) -> None:
     """Refuse a token cap the kernel cannot be built for, at arming rather than
     as a Mosaic VMEM error when the first bucket above it compiles."""
     e, h, two_i = layer.w13_weight.shape
     weight_dtype = jnp.dtype(str(layer.w13_weight.dtype).removeprefix("torch."))
-    need = vmem_bytes(max_tokens, h, two_i // 2, i_s, e, n_ranks, weight_dtype)
+    need = vmem_bytes(
+        max_tokens,
+        h,
+        two_i // 2,
+        i_s,
+        e,
+        n_ranks,
+        weight_dtype,
+        shared_dtype=jnp.bfloat16 if shared_bf16 else None,
+    )
     have = pltpu.get_tpu_info().vmem_capacity_bytes
     if need > have:
         raise ValueError(
@@ -662,7 +692,13 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     signature = (
         n_ranks,
         tuple(
-            (getattr(r, "layer_name", "?"), ep, shared[4] is not None, scale)
+            (
+                getattr(r, "layer_name", "?"),
+                ep,
+                shared[4] is not None,
+                scale,
+                shared[1] is not None,
+            )
             for r, shared, ep, scale in plan
         ),
     )
@@ -673,7 +709,10 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     for runner, shared, expert_parallel, routed_scale in plan:
         layer = runner.routed_experts
         w13_weight = cast(torch.Tensor, layer.w13_weight)
-        _check_vmem(max_tokens, layer, shared[2].shape[0], n_ranks)
+        shared_quantized = shared[1] is not None
+        _check_vmem(
+            max_tokens, layer, shared[2].shape[0], n_ranks, not shared_quantized
+        )
         start = get_experts_start(layer) or 0
         if _RANK_BUFFER is None:
             _RANK_BUFFER_INDEX = 0 if n_ranks == 1 else ep_mesh_index()
@@ -702,6 +741,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
                 max_tokens,
                 shared_gated,
                 routed_scale,
+                shared_quantized,
             ),
         )
         setattr(qm, _QM_STATIC_DISPATCH_ATTR, True)
@@ -709,13 +749,14 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         # so VllmMoERunner.forward dispatches m <= max_tokens to the kernel and
         # m > max_tokens to the unmodified stock MoERunner path.
         object.__setattr__(runner, RUNNER_MAX_TOKENS_ATTR, max_tokens)
+        object.__setattr__(runner, RUNNER_SHARED_QUANTIZED_ATTR, shared_quantized)
         object.__setattr__(runner, RUNNER_ARMED_ATTR, True)
         armed += 1
     # Every rank logs: the evidence that all ranks armed the same layers.
     logger.info(
         "Armed the fused MoE decode kernel on %d of %d MoE layers of the %s "
         "(ep_mesh_index %s, experts_start %s, %d ranks, "
-        "shared gate %s, routed_scale %s, up to %d tokens; "
+        "shared gate %s, shared FP8 %s, routed_scale %s, up to %d tokens; "
         "stock MoERunner above in warmup/eager, in-op GMM for modules "
         "compiled outside warmup)",
         armed,
@@ -725,6 +766,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         _RANK_BUFFER_START if armed else None,
         n_ranks,
         sorted({s[2] for s in signature[1]}),
+        sorted({s[4] for s in signature[1]}),
         sorted({s[3] for s in signature[1]}),
         max_tokens,
     )
@@ -733,14 +775,17 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
 
 def _invoke_op(
     op: Any,
-    base_args: tuple[torch.Tensor, ...],
+    base_args: tuple[torch.Tensor | None, ...],
     shared_gate_weight: torch.Tensor | None,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
 ) -> torch.Tensor:
+    # A bf16 shared expert's scales are None; the op has no operands for them
+    # (_op_operands).
+    args = [a for a in base_args if a is not None]
     if shared_gate_weight is not None:
-        return op(*base_args, shared_gate_weight, topk_weights, topk_ids, _RANK_BUFFER)
-    return op(*base_args, topk_weights, topk_ids, _RANK_BUFFER)
+        return op(*args, shared_gate_weight, topk_weights, topk_ids, _RANK_BUFFER)
+    return op(*args, topk_weights, topk_ids, _RANK_BUFFER)
 
 
 def _anchor_tensors_for_trace(
@@ -808,8 +853,13 @@ def fused_moe_decode_runner_forward(
         router_logits, _ = runner.gate(hidden_states)
 
     mlp = runner._shared_experts._layer
-    shared_w1, shared_w1_scale = mlp.gate_up_proj.weight, mlp.gate_up_proj.weight_scale
-    shared_w2, shared_w2_scale = mlp.down_proj.weight, mlp.down_proj.weight_scale
+    # A bf16 shared expert, as arming found it, has no scales (None, left
+    # out of the op).
+    shared_quantized = getattr(runner, RUNNER_SHARED_QUANTIZED_ATTR, True)
+    shared_w1 = mlp.gate_up_proj.weight
+    shared_w1_scale = mlp.gate_up_proj.weight_scale if shared_quantized else None
+    shared_w2 = mlp.down_proj.weight
+    shared_w2_scale = mlp.down_proj.weight_scale if shared_quantized else None
     gate = getattr(mlp, "expert_gate", None)
     shared_gate_weight = None if gate is None else gate.weight
     hidden_states = _anchor_tensors_for_trace(

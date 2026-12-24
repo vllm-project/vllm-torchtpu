@@ -23,6 +23,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from typing import Any
 from urllib.parse import urlparse
 
 
@@ -89,16 +90,10 @@ class ModelNotServedError(RuntimeError):
     """The model name a run would send is not one the endpoint lists."""
 
 
-def list_served_models(
+def _list_served_model_cards(
     base_url: str, *, api_key: str | None = None, timeout: float = 30.0
-) -> list[str]:
-    """Return the model ids advertised at ``<base_url>/v1/models``.
-
-    Raises:
-        ModelLookupError: The endpoint is unreachable, answers with an HTTP
-            error (failed authentication included), or does not answer with
-            a JSON model list.
-    """
+) -> list[dict[str, Any]]:
+    """Return the model cards advertised at ``<base_url>/v1/models``."""
     models_url = f"{base_url}/v1/models"
     headers: dict[str, str] = {}
     if api_key:
@@ -125,10 +120,74 @@ def list_served_models(
             "the response is not a JSON model list"
         )
     return [
-        entry["id"]
+        entry
         for entry in data
         if isinstance(entry, dict) and isinstance(entry.get("id"), str)
     ]
+
+
+def list_served_models(
+    base_url: str, *, api_key: str | None = None, timeout: float = 30.0
+) -> list[str]:
+    """Return the model ids advertised at ``<base_url>/v1/models``.
+
+    Raises:
+        ModelLookupError: The endpoint is unreachable, answers with an HTTP
+            error (failed authentication included), or does not answer with
+            a JSON model list.
+    """
+    return [
+        entry["id"]
+        for entry in _list_served_model_cards(
+            base_url, api_key=api_key, timeout=timeout
+        )
+    ]
+
+
+def resolve_model_info(
+    base_url: str,
+    *,
+    model: str | None = None,
+    api_key: str | None = None,
+    timeout: float = 30.0,
+) -> tuple[str, int | None]:
+    """Return ``(model_id, max_model_len)`` from ``<base_url>/v1/models``.
+
+    When ``model`` is provided, verifies it is among the served models and
+    raises :class:`ModelNotServedError` otherwise. When omitted, selects the
+    first non-blank model id advertised by the endpoint.
+    """
+    cards = [
+        card
+        for card in _list_served_model_cards(base_url, api_key=api_key, timeout=timeout)
+        if card["id"].strip()
+    ]
+    if not cards:
+        raise ModelLookupError(
+            f"Could not list the served models at {base_url}/v1/models: "
+            "the response contains no model ids"
+        )
+    if model:
+        listed = [card["id"] for card in cards]
+        try:
+            model_id = choose_served_model(listed, config_model=model)
+        except ModelNotServedError as err:
+            served = ", ".join(listed)
+            raise ModelNotServedError(
+                f"--model '{model}' is not a model the endpoint serves "
+                f"(it lists: {served})"
+            ) from err
+        card = next(c for c in cards if c["id"] == model_id)
+    else:
+        card = cards[0]
+        model_id = card["id"]
+    raw_len = card.get("max_model_len")
+    max_model_len = (
+        int(raw_len)
+        if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len > 0
+        else None
+    )
+    return model_id, max_model_len
 
 
 def choose_served_model(
@@ -191,15 +250,42 @@ def _resolve_model(args: list[str]) -> int:
     return 0
 
 
+def _model_info(args: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="endpoint_url.py model-info")
+    parser.add_argument("base_url")
+    parser.add_argument("--model")
+    parsed = parser.parse_args(args)
+    api_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+    if api_key == "EMPTY":
+        api_key = ""
+    try:
+        model_id, max_model_len = resolve_model_info(
+            parsed.base_url,
+            model=parsed.model or None,
+            api_key=api_key or None,
+        )
+    except ModelLookupError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    except ModelNotServedError as err:
+        print(f"ERROR: {parsed.base_url}/v1/models: {err}", file=sys.stderr)
+        return 3
+    print(f"{model_id}\t{max_model_len or 0}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if args[:1] == ["resolve-model"]:
         return _resolve_model(args[1:])
+    if args[:1] == ["model-info"]:
+        return _model_info(args[1:])
     if len(args) != 2 or args[0] != "normalize":
         print(
             "Usage: endpoint_url.py normalize <url>\n"
             "       endpoint_url.py resolve-model <url> --config-model MODEL "
-            "[--served-model-name NAME]",
+            "[--served-model-name NAME]\n"
+            "       endpoint_url.py model-info <url> [--model NAME]",
             file=sys.stderr,
         )
         return 2

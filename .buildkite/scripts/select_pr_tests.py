@@ -46,9 +46,11 @@ CONFIG_PATH = ".buildkite/ci_paths.yaml"
 _CONFIG_KEYS = frozenset({"selectable_steps", "cpu_only", "integration_scripts"})
 
 # off: select nothing. shadow: record what would be skipped, skip nothing.
-# on: skip the steps the change does not need.
-MODES = ("off", "shadow", "on")
-DEFAULT_MODE = "shadow"
+# on: skip the steps the change does not need. split: the 50/50 trial, where
+# each PR gets on or shadow by its number (split_half).
+RESOLVED_MODES = ("off", "shadow", "on")
+MODES = (*RESOLVED_MODES, "split")
+DEFAULT_MODE = "split"
 
 # Buildkite rejects a pipeline whose skip reason is over 70 characters.
 SKIP_REASON = "Diff-aware selection: this PR's changes do not need it"
@@ -72,6 +74,23 @@ SPEC_DECODE_E2E = "tests/entrypoints/llm/test_speculative_decoding.py"
 SPEC_DECODE_STEPS = frozenset(
     {"unit_tests_spec_decode_pr", "unit_tests_spec_decode_multichip_pr"}
 )
+# They leave the experimental model-folder tests out too (the CPU PR step as
+# well): those run in soft_fail steps of their own, which are not selectable.
+# bootstrap.py uploads those steps for a change to experimental model-folder
+# code (is_experimental_model_file) and no selector skips them, so a changed
+# test file there needs no selectable step.
+EXPERIMENTAL_MODEL_TESTS = "tests/models/*/experimental/**"
+EXPERIMENTAL_MODEL_TEST_FILES = "tests/models/*/experimental/**/{test_*,*_test}.py"
+UNIT_TEST_EXCLUDE = f"{{{SPEC_DECODE_E2E},{EXPERIMENTAL_MODEL_TESTS}}}"
+# Experimental model-folder code, source and tests (conftest and helpers too):
+# src/vllm_torchtpu/models/<model>/experimental/ and
+# tests/models/<model>/experimental/, one segment for <model> as the exclude
+# pattern's `*`. Any other experimental/ directory, such as
+# tests/kernels/experimental/ or tests/experimental/, holds shared code: the
+# unit-test steps collect its tests and a change there selects those steps.
+_EXPERIMENTAL_MODEL_RE = re.compile(
+    r"^(src/vllm_torchtpu|tests)/models/[^/]+/experimental/"
+)
 _TEST_FILE_RE = re.compile(r"^(test_.*|.*_test)\.py$")
 # Where test files live; ImportIndex reads them all for imports of a test module.
 _TEST_DIRS = ("tests",)
@@ -84,6 +103,16 @@ class ConfigError(ValueError):
 def is_docs_file(path: str) -> bool:
     """True if `path` is a docs or other non-code file (DOCS_RE)."""
     return bool(DOCS_RE.search(path))
+
+
+def is_experimental_model_file(path: str) -> bool:
+    """True if `path` is experimental model-folder code or a test of it.
+
+    The one rule for both `classify` and bootstrap.py's
+    `touches_experimental_models`, which uploads the steps that run those
+    tests.
+    """
+    return bool(_EXPERIMENTAL_MODEL_RE.match(path))
 
 
 # ---------------------------------------------------------------------------
@@ -225,13 +254,24 @@ def load_config(repo_root: pathlib.Path = REPO_ROOT) -> Config:
 
 
 def parse_mode(raw: str | None) -> str:
-    """Normalize CI_DIFF_AWARE_MODE. Unset or empty means shadow; any other
-    value that is not a mode means off, so a mistyped kill switch still stops
-    selection instead of running it."""
+    """Normalize CI_DIFF_AWARE_MODE. Unset or empty means the default (split);
+    any other value that is not a mode means off, so a mistyped kill switch
+    still stops selection instead of running it."""
     mode = (raw or "").strip().lower()
     if not mode:
         return DEFAULT_MODE
     return mode if mode in MODES else "off"
+
+
+def split_half(pull_request: str | None) -> str:
+    """The half of the 50/50 split a PR is in: `on` for an even PR number,
+    `shadow` for an odd one. A build with no PR number gets `shadow`, the safe
+    half. A PR's number never changes, so every build of it gets the same half.
+    """
+    number = (pull_request or "").strip()
+    if not (number.isascii() and number.isdigit()):
+        return "shadow"
+    return "on" if int(number) % 2 == 0 else "shadow"
 
 
 def matches(path: str, entry: str) -> bool:
@@ -350,6 +390,8 @@ def classify(
             return frozenset(), "unit test file"
         if path == SPEC_DECODE_E2E:
             return SPEC_DECODE_STEPS, "unit test file"
+        if is_experimental_model_file(path):
+            return frozenset(), "experimental model test file"
         return UNIT_TEST_STEPS, "unit test file"
     return None, "full build"
 
@@ -366,6 +408,8 @@ class Selection:
     full_build_file: str
     # Selectable steps the change needs; None means all of them.
     needed: frozenset[str] | None
+    # Whether `mode` (on or shadow) came from the 50/50 split.
+    split: bool = False
 
     @property
     def would_skip(self) -> tuple[str, ...]:
@@ -383,6 +427,7 @@ class Selection:
         """The build meta-data entry shadow-mode audits read."""
         return {
             "mode": self.mode,
+            "split": self.split,
             "files": self.files,
             "rules": list(self.rules),
             "full_build_file": self.full_build_file,
@@ -394,20 +439,23 @@ class Selection:
         total = len(self.selectable)
         if self.mode == "off":
             return "Diff-aware test selection is off: every PR TPU step runs."
+        where = f"50/50 split, {self.mode} half" if self.split else self.mode
         if self.full_build_file:
             return (
-                f"Diff-aware test selection ({self.mode}): every PR TPU step "
+                f"Diff-aware test selection ({where}): every PR TPU step "
                 f"runs; `{self.full_build_file}` needs the full build."
             )
         names = ", ".join(f"`{s}`" for s in self.would_skip) or "none"
         if self.mode == "shadow":
+            where = "50/50 split, shadow half" if self.split else "shadow mode"
             return (
-                "Diff-aware test selection (shadow mode, nothing skipped): this "
+                f"Diff-aware test selection ({where}, nothing skipped): this "
                 f"change would skip {len(self.would_skip)} of {total} PR TPU "
                 f"steps: {names}."
             )
+        where = " (50/50 split, on half)" if self.split else ""
         return (
-            f"Diff-aware test selection: skipped {len(self.skipped)} of "
+            f"Diff-aware test selection{where}: skipped {len(self.skipped)} of "
             f"{total} PR TPU steps: {names}."
         )
 
@@ -419,8 +467,15 @@ def select(
     mode: str,
     repo_root: pathlib.Path = REPO_ROOT,
     test_imports: ImportIndex | None = None,
+    split: bool = False,
 ) -> Selection:
-    """Take the union, over `changed_files`, of the steps each one needs."""
+    """Take the union, over `changed_files`, of the steps each one needs.
+
+    `mode` is off, shadow or on (a caller resolves split with split_half
+    first); `split` says it came from the 50/50 split, for the record.
+    """
+    if mode not in RESOLVED_MODES:
+        raise ValueError(f"select() takes one of {RESOLVED_MODES}, not {mode!r}")
     test_imports = test_imports or ImportIndex(repo_root)
     needed: set[str] = set()
     full_build_file = ""
@@ -442,6 +497,7 @@ def select(
         rules=tuple(sorted(rules)),
         full_build_file=full_build_file,
         needed=None if full_build_file else frozenset(needed),
+        split=split,
     )
 
 

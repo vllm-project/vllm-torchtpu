@@ -351,7 +351,8 @@ class LiveRowsReachTheKernelTest(parameterized.TestCase):
 
 
 class ShardedRaggedPagedAttentionPrefillStageTest(parameterized.TestCase):
-    """`chunk_prefill_size` reaches RPA v3 and gets a capped PREFILL block."""
+    """`chunk_prefill_size` reaches RPA v3 (with a capped PREFILL block) and
+    the hd64 kernel."""
 
     def _call(self, chunk_prefill_size, head_dim=128):
         q = jnp.zeros((16, 4, head_dim))
@@ -400,9 +401,20 @@ class ShardedRaggedPagedAttentionPrefillStageTest(parameterized.TestCase):
         self.assertNotIn("chunk_prefill_size", seen)
         self.assertNotIn("p_block_sizes", seen)
 
-    def test_hd64_rejects_a_prefill_stage(self):
-        with self.assertRaisesRegex(NotImplementedError, "hd64"):
+    def test_hd64_gets_the_size_without_rpa_v3_block_sizes(self):
+        seen = {}
+
+        def fake_hd64(*args, **kwargs):
+            seen.update(kwargs)
+            return args[0], args[3]
+
+        with mock.patch.object(
+            attention_interface, "ragged_paged_attention_hd64", fake_hd64
+        ):
             self._call(chunk_prefill_size=16, head_dim=64)
+        self.assertEqual(seen["chunk_prefill_size"], 16)
+        # The hd64 kernel sizes its own blocks.
+        self.assertNotIn("p_block_sizes", seen)
 
 
 class SparseMlaAttentionLayoutValidationTest(parameterized.TestCase):

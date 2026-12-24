@@ -7,7 +7,7 @@ model with vLLM itself through a `register()` function in its `__init__.py`.
 `register()` runs, in order. The legacy package
 `models/vllm/` is not a model directory: `register_models()` there registers its
 models centrally, and new code does not go under it. Its entries move into the
-directories' `register()` one model at a time (Qwen4Exp first); once it is empty
+directories' `register()` one model at a time (Muse Spark first); once it is empty
 it is removed, leaving one registration API.
 
 ## When `register()` runs
@@ -111,10 +111,38 @@ an unrelated model, still blocked, and checks that it returns `{}`.
 
 ## Adding a model directory
 
+Before opening a PR that checks in a **new** model directory or scaffold under
+`src/vllm_torchtpu/models/` or `tests/models/` (new models belong in their own
+directory rather than legacy `models/vllm/`, and this rule also covers anything
+added there):
+
+- Open a GitHub issue, or track the work in a private tracking issue or bug. Do
+  not post internal links, shortlinks, or bug IDs in the PR (R-7.12 in
+  [coding_guidance.md](coding_guidance.md)); when using a private tracker, note
+  in the PR description that a private tracking issue exists and covers the
+  items below so a reviewer can verify it privately.
+- Include all three items in the tracking issue or PR description (and link a
+  public issue in the PR description):
+    - **Executable plan**: concrete implementation, testing, and rollout steps.
+    - **Target date**: the planned date for executing the plan.
+    - **DRI**: the directly responsible individual who owns the work.
+- In the PR description, ask a `models/` code owner (`@kyuyeunk`, `@qizzzh`, or
+  `@Nanfang-Li`) to add the model to the model tracker.
+- Obtain approval from a `/src/vllm_torchtpu/models/` code owner (`@kyuyeunk`,
+  `@qizzzh`, or `@Nanfang-Li` in `.github/CODEOWNERS`).
+
+PRs that add a new model without an executable plan, target date, DRI, and
+PR-description request to update the model tracker will not be merged. Moving an
+existing model already under `models/vllm/` into its own model directory does
+not require a new onboarding issue.
+
+Once the plan is tracked and shared:
+
 1. Write `register()` in `models/<model>/__init__.py`. A model that is still
    registered in `models/vllm.register_models()` moves its entries here.
 2. Add the package name to `MODEL_DIRECTORIES` in `models/__init__.py`. This is
-   the one line outside the model directory, and the shared owners review it.
+   the one line outside the model directory, and the `models/` code owners
+   (`@kyuyeunk`, `@qizzzh`, or `@Nanfang-Li`) review it.
 
 A folder under `models/` that is not listed is never imported at plugin load,
 so a model directory can hold code before it registers anything.
@@ -157,7 +185,10 @@ scheduler, the worker's warmup. Such a feature is a field of
 `vllm_torchtpu.model_features.SharedFeatures`, off by default, and a model
 directory turns it on for its configs through `shared_features(vllm_config)`, an
 optional function next to `register()` in the package `__init__.py`. It keys off
-the architectures the directory registers itself:
+the architectures the directory registers itself, or, for a directory listed
+only for its `shared_features()` before it takes over its model's registration,
+the architectures `models/vllm.register_models()` registers for that model
+(`models/qwen3_5`, whose `register()` does nothing yet):
 
 ```python
 _ARCHITECTURES = frozenset({"MyModelForCausalLM"})
@@ -205,10 +236,31 @@ that condition holds, the shared code keeps one path and the field is removed.
 Tuning values are feature values, not new
 environment variables or `additional_config` keys.
 
-The features that differ from their defaults (`model_features.non_default()`)
-are part of the TPU compile cache key (`compute_tpu_compilation_hash`), so a
-feature that changes a graph does not reuse a program compiled without it. With
-every feature at its default the key is unchanged.
+The features that differ from their defaults and are not marked
+`GRAPH_NEUTRAL` (`model_features.compile_key_features()`) are part of the TPU
+compile cache key (`compute_tpu_compilation_hash`), so a feature that changes a
+graph does not reuse a program compiled without it. With every feature at its
+default the key is unchanged.
+
+A field may be graph-neutral only when it changes no compiled program directly,
+and another named key factor hashes each downstream change (the same rule as
+`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS` in `runner/utils.py`), for example a
+field that only the API server or the engine-core scheduler reads. Such a
+field is declared with `dataclasses.field(default=..., metadata=model_features.GRAPH_NEUTRAL)`,
+and its comment says why no traced program reads it and which factor hashes
+its downstream effect. `model_features.graph_neutral_fields()` lists these
+fields; every key factor that carries a shared feature leaves them out:
+`compile_key_features()`, and the `env_factors` a model directory registers
+with `register_compile_cache_key` for its own values that turn on a shared
+feature. `model_features.non_default()` still lists every field that differs
+from its default, graph-neutral or not.
+
+Two tests guard the marker. A test turns the real field on and checks that
+`compile_key_features()` stays empty, so dropping the marker fails.
+`test_cache_key_files_read_no_graph_neutral_field` in
+`tests/compilation/test_tpu_compiler.py` fails when a file whose bytes are in
+the key (`_iter_runtime_cache_key_files()`: kernels, ops, custom-op
+boundaries) reads a graph-neutral field, since that file builds a program.
 
 ## Order and overrides
 

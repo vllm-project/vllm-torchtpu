@@ -25,7 +25,6 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
     VllmUnquantizedFusedMoEMethod,
 )
-from vllm_torchtpu.runner import tpu_runner as runner_module
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
@@ -34,20 +33,21 @@ def _runner():
     runner = object.__new__(TPUModelRunner)
     runner._token_padding_state = None
     runner._bf16_moe_skip_policy = msp.Bf16MoeSkipPolicy(enabled=False)
-    runner._last_sequence_layout_plan = None
+    runner.pcp_manager = None
+    runner._last_non_pcp_local_num_tokens = None
+    runner._unfenced_h2d_sources = []
     return runner
 
 
 def _step(runner, valid: int, padded: int) -> None:
-    runner._last_sequence_layout_plan = SimpleNamespace(
-        kind=runner_module.SequenceLayoutKind.ALL, local_num_tokens=valid
-    )
+    runner._last_non_pcp_local_num_tokens = valid
     runner._token_padding_update(padded)
 
 
 def _supported_runner(monkeypatch):
     monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
     monkeypatch.delenv("TPU_MOE_COLLECTION_CHUNK_SIZE", raising=False)
+    monkeypatch.delenv("TPU_MOE_SEQUENCE_PARALLEL", raising=False)
     monkeypatch.delenv("USE_MOE_TP_DECODE_KERNEL", raising=False)
     monkeypatch.delenv("FUSED_MOE_DECODE_KERNEL", raising=False)
 
@@ -59,6 +59,7 @@ def _supported_runner(monkeypatch):
         prefill_context_parallel_size=1,
         decode_context_parallel_size=1,
         enable_expert_parallel=False,
+        use_sequence_parallel_moe=False,
     )
     runner.speculative_config = None
     runner.drafter = None
@@ -68,17 +69,78 @@ def _supported_runner(monkeypatch):
 
 def test_every_step_updates_padding_state_including_full_buckets():
     """Single graph: every step, full buckets included, writes the padding
-    mask and local_valid_tokens before forward."""
+    mask before forward."""
     runner = _runner()
-    state = token_padding.TokenPaddingState.create(256, "cpu", track_valid_tokens=True)
+    state = token_padding.TokenPaddingState.create(
+        256,
+        "cpu",
+        retain_host=lambda host: runner._unfenced_h2d_sources.append((host, None)),
+    )
     runner._token_padding_state = state
-    assert state.local_valid_tokens is not None
     for valid, padded in [(15, 16), (16, 16), (255, 256), (256, 256), (3, 32)]:
         _step(runner, valid, padded)
-        assert state.local_valid_tokens.tolist() == [valid]
         expected_mask = [False] * 256
         expected_mask[valid:padded] = [True] * (padded - valid)
         assert state.local_padding_mask.tolist() == expected_mask
+        assert runner._unfenced_h2d_sources[-1][0].tolist() == expected_mask
+    assert len(runner._unfenced_h2d_sources) == 5
+
+
+def test_load_model_wires_token_padding_host_retention(monkeypatch):
+    """load_model wires retain_h2d_source into TokenPaddingState for all callers."""
+    from tests.runner.test_model_hooks import patch_load_model_deps
+
+    events: list[str] = []
+    patch_load_model_deps(
+        monkeypatch, torch.nn.Linear(1, 1), events, skip_padded_tokens=True
+    )
+    runner = _runner()
+    runner.model_config = SimpleNamespace(
+        architecture="ToyPaddingForCausalLM", quantization=None
+    )
+    runner.kv_cache_manager = SimpleNamespace()
+    runner.device_config = SimpleNamespace()
+    runner.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+        additional_config={},
+    )
+    runner.load_config = None
+    runner.mesh = None
+    runner.lora_config = None
+    runner.drafter = None
+    runner.device = torch.device("cpu")
+    runner.max_num_tokens = 8
+    runner.max_num_reqs = 4
+    runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
+    runner.is_pooling_model = True
+    runner._pp_is_last = True
+    runner.speculative_config = None
+    runner._resolve_bf16_moe_skip_policy = lambda: None
+    runner._prompt_logprobs_unsupported_reason = lambda: None
+    runner._resolve_static_pooler = lambda: None
+    runner._initialize_pallas_kernels = lambda: None
+    runner._install_model_all_reduce = lambda: None
+    runner._arm_hier_reduce_scatter = lambda: None
+    runner._update_num_xla_graphs = lambda case: None
+
+    try:
+        TPUModelRunner.load_model(runner)
+        assert runner._token_padding_state is not None
+        _step(runner, 3, 6)
+        token_padding.mark_padding(1, 4)
+        runner._token_padding_state.update(2, 5)
+    finally:
+        token_padding.set_padding_state(None)
+
+    assert len(runner._unfenced_h2d_sources) == 3
+    expected = [
+        [False, False, False, True, True, True, False, False],
+        [False, True, True, True, False, False, False, False],
+        [False, False, True, True, True, False, False, False],
+    ]
+    for (host, release), want in zip(runner._unfenced_h2d_sources, expected):
+        assert host.tolist() == want
+        assert callable(release)
 
 
 def test_resolve_bf16_policy_supported_enables_skipping(monkeypatch):
@@ -86,6 +148,17 @@ def test_resolve_bf16_policy_supported_enables_skipping(monkeypatch):
     policy = runner._resolve_bf16_moe_skip_policy()
     assert policy.enabled is True
     assert policy.fallback_reason is None
+
+    # Setting TPU_MOE_SEQUENCE_PARALLEL=1 on chunked DP+EP where
+    # parallel_config.use_sequence_parallel_moe is False must still enable
+    # skipping (no layer is sequence-parallel).
+    monkeypatch.setenv("TPU_MOE_SEQUENCE_PARALLEL", "1")
+    monkeypatch.setenv("TPU_MOE_COLLECTION_CHUNK_SIZE", "16")
+    runner.parallel_config.data_parallel_size = 2
+    runner.parallel_config.enable_expert_parallel = True
+    dp_policy = runner._resolve_bf16_moe_skip_policy()
+    assert dp_policy.enabled is True
+    assert dp_policy.fallback_reason is None
 
 
 @pytest.mark.parametrize(
@@ -95,14 +168,6 @@ def test_resolve_bf16_policy_supported_enables_skipping(monkeypatch):
         (
             lambda r, mp: setattr(r.vllm_config, "quant_config", object()),
             "quantized model",
-        ),
-        (
-            lambda r, mp: setattr(r.parallel_config, "enable_expert_parallel", True),
-            "expert",
-        ),
-        (
-            lambda r, mp: setattr(r.parallel_config, "data_parallel_size", 2),
-            "data_parallel_size",
         ),
         (
             lambda r, mp: setattr(r.parallel_config, "pipeline_parallel_size", 2),
@@ -118,7 +183,13 @@ def test_resolve_bf16_policy_supported_enables_skipping(monkeypatch):
             lambda r, mp: setattr(r.parallel_config, "decode_context_parallel_size", 2),
             "decode_context_parallel_size",
         ),
-        (lambda r, mp: mp.setenv("TPU_MOE_COLLECTION_CHUNK_SIZE", "16"), "pipelined"),
+        (
+            lambda r, mp: (
+                setattr(r.parallel_config, "use_sequence_parallel_moe", True),
+                mp.setenv("TPU_MOE_COLLECTION_CHUNK_SIZE", "16"),
+            ),
+            "sequence-parallel",
+        ),
         (lambda r, mp: mp.setenv("USE_MOE_TP_DECODE_KERNEL", "1"), "fused MoE decode"),
         (lambda r, mp: mp.setenv("FUSED_MOE_DECODE_KERNEL", "1"), "fused MoE decode"),
         (lambda r, mp: setattr(r, "drafter", object()), "speculative"),
@@ -179,10 +250,7 @@ def test_draft_moe_layers_follow_the_runner_policy(monkeypatch):
     assert msp.get_active_bf16_policy() is None
     assert [m._skip_padded_tokens for m in draft_methods] == [False]
 
-    state = token_padding.TokenPaddingState.create(
-        16, "cpu", track_valid_tokens=runner._bf16_moe_skip_policy.enabled
-    )
-    assert state.local_valid_tokens is None
+    state = token_padding.TokenPaddingState.create(16, "cpu")
 
     calls: list[dict] = []
     weights = torch.full((4, 2), 0.5, dtype=torch.float32)

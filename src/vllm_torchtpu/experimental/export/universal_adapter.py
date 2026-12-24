@@ -28,11 +28,18 @@ import torch
 import torch.nn as nn
 
 from vllm_torchtpu import rope_in_graph, rope_patch
+from vllm_torchtpu.core.kv_cache_compat import (
+    get_sliding_window,
+    group_representative_entry,
+    is_full_attention_entry,
+    is_sliding_window_entry,
+)
 from vllm_torchtpu.experimental.export import (
     api,
     draft_model,
     sampling,
     tpu_lowering,
+    unified_pool,
     weight_mapper,
 )
 from vllm_torchtpu.experimental.export.trace import trace
@@ -934,6 +941,72 @@ def _recurrent_state_specs(
     return specs
 
 
+DEFAULT_RVLLM_RUNTIME_RESERVE_BYTES: int = 4 * 1024**3
+
+
+def fit_num_blocks_to_hbm_budget(
+    export_config: api.TextOnlyLLMExportConfig,
+    state_bytes_fn: Callable[[int], int],
+    gpu_memory_utilization: float,
+    kv_cache_memory_bytes: int | None = None,
+    devices: Sequence[Any] | None = None,
+    rvllm_runtime_reserve_bytes: int = DEFAULT_RVLLM_RUNTIME_RESERVE_BYTES,
+) -> tuple[int, api.TextOnlyLLMExportConfig]:
+    """Computes `num_blocks` fitting the rank's HBM budget minus runtime reserve.
+
+    Returns ``(fitted_num_blocks, updated_export_config)`` with
+    ``hbm_reserve_bytes_per_device`` recorded on the returned config.
+    """
+    from vllm_torchtpu import utils
+
+    if rvllm_runtime_reserve_bytes < 0:
+        raise ValueError(
+            "rvllm_runtime_reserve_bytes must be >= 0, got "
+            f"{rvllm_runtime_reserve_bytes}"
+        )
+    if kv_cache_memory_bytes:
+        available = kv_cache_memory_bytes
+        effective_reserve = 0
+        limit_msg = f"--kv-cache-memory-bytes {kv_cache_memory_bytes}"
+    else:
+        if devices is None:
+            devices = [torch.device("tpu")]
+        budget = utils.compute_hbm_budget(devices, gpu_memory_utilization)
+        available = budget.available
+        effective_reserve = rvllm_runtime_reserve_bytes
+        limit_msg = (
+            f"{budget.total_used} bytes in use of {budget.cap} allowed by "
+            f"--gpu-memory-utilization {gpu_memory_utilization} "
+            f"({budget.total_limit} bytes total)"
+        )
+    num_blocks = export_config.num_blocks
+    total_bytes = state_bytes_fn(num_blocks)
+    block_bytes = state_bytes_fn(num_blocks + 1) - total_bytes
+    fixed_bytes = total_bytes - num_blocks * block_bytes
+    fitted = max(available - effective_reserve - fixed_bytes, 0) // block_bytes
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        from vllm.distributed import get_world_group
+
+        t = torch.tensor([fitted], dtype=torch.int64)
+        torch.distributed.all_reduce(
+            t, op=torch.distributed.ReduceOp.MIN, group=get_world_group().cpu_group
+        )
+        fitted = int(t.item())
+    if fitted < 1:
+        raise ValueError(
+            f"no KV cache block ({block_bytes} bytes) fits in the KV budget after "
+            f"{fixed_bytes} bytes of recurrent state and "
+            f"{effective_reserve} bytes of runtime reserve: {limit_msg}; "
+            "raise the budget or pass --num-blocks"
+        )
+    updated = dataclasses.replace(
+        export_config,
+        num_blocks=fitted,
+        hbm_reserve_bytes_per_device=effective_reserve,
+    )
+    return fitted, updated
+
+
 class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
     """Universal adapter wrapping any vLLM causal LM for standardized AOT export.
 
@@ -956,6 +1029,9 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
     _draft_model: nn.Module | None = None
     # `kv_cache_groups()`, computed on first use.
     _kv_cache_groups: list[api.KvCacheGroup] | None = None
+    # Unified hybrid page pool state (default off for legacy separate pools).
+    _unified_hybrid_pool: bool = False
+    _unified_pool_layout: unified_pool.UnifiedHybridPoolLayout | None = None
 
     def __init__(
         self,
@@ -963,6 +1039,7 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         export_config: api.TextOnlyLLMExportConfig | None = None,
         *,
         vllm_config: Any = None,
+        unified_hybrid_pool: bool = False,
     ) -> None:
         if model is None and vllm_config is None:
             raise ValueError(
@@ -1004,6 +1081,38 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             self._export_config = dataclasses.replace(
                 self._export_config, uses_mrope=True
             )
+        self._init_unified_hybrid_pool(unified_hybrid_pool)
+
+    def _init_unified_hybrid_pool(self, unified_hybrid_pool: bool) -> None:
+        """Validates and enables unified hybrid page pool mode when requested."""
+        if (
+            unified_hybrid_pool
+            or self._export_config.recurrent_pages_per_slot is not None
+        ):
+            if not self._has_recurrent_layers():
+                if self._export_config.recurrent_pages_per_slot is not None:
+                    raise ValueError(
+                        "export_config.recurrent_pages_per_slot is set, "
+                        "but the model has no recurrent layers"
+                    )
+            else:
+                layout = self._build_unified_pool_layout()
+                if (
+                    self._export_config.recurrent_pages_per_slot is not None
+                    and self._export_config.recurrent_pages_per_slot
+                    != layout.pages_per_slot
+                ):
+                    raise ValueError(
+                        "export_config.recurrent_pages_per_slot "
+                        f"({self._export_config.recurrent_pages_per_slot}) != "
+                        f"layout.pages_per_slot ({layout.pages_per_slot})"
+                    )
+                self._unified_hybrid_pool = True
+                self._unified_pool_layout = layout
+                self._export_config = dataclasses.replace(
+                    self._export_config,
+                    recurrent_pages_per_slot=layout.pages_per_slot,
+                )
 
     @property
     def model(self) -> nn.Module:
@@ -1029,57 +1138,25 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         gpu_memory_utilization: float,
         kv_cache_memory_bytes: int | None = None,
         devices: Sequence[Any] | None = None,
+        rvllm_runtime_reserve_bytes: int = DEFAULT_RVLLM_RUNTIME_RESERVE_BYTES,
     ) -> int:
         """Sets `num_blocks` to the KV blocks that fit this rank's KV budget.
 
-        Same budget as `TPUWorker.determine_available_memory`: `kv_cache_memory_bytes`
-        when given, otherwise the HBM limit of `devices` (default: this rank's TPU)
-        times `gpu_memory_utilization`, minus the HBM already in use (the loaded
-        model). Recurrent state pools are sized by `num_state_slots`, not by
-        `num_blocks`, so their bytes come off the budget first and the rest is
-        divided among KV blocks. Export runs no profile pass, so activation scratch
-        has to fit in the headroom `gpu_memory_utilization` leaves. Collective: rank
-        0's artifact serves every rank, so all ranks take the minimum.
+        When `kv_cache_memory_bytes` is given, uses that exact byte budget (without
+        subtracting `rvllm_runtime_reserve_bytes`). Otherwise follows
+        `TPUWorker.determine_available_memory` (the HBM limit of `devices` times
+        `gpu_memory_utilization`, minus the HBM already in use) and subtracts
+        `rvllm_runtime_reserve_bytes` (default 4 GiB per device) plus any fixed
+        recurrent state before dividing by per-block state bytes, recording the
+        effective reserve in `hbm_reserve_bytes_per_device` on `self._export_config`.
         """
-        from vllm_torchtpu import utils
-
-        if kv_cache_memory_bytes:
-            available = kv_cache_memory_bytes
-            limit_msg = f"--kv-cache-memory-bytes {kv_cache_memory_bytes}"
-        else:
-            if devices is None:
-                devices = [torch.device("tpu")]
-            budget = utils.compute_hbm_budget(devices, gpu_memory_utilization)
-            available = budget.available
-            limit_msg = (
-                f"{budget.total_used} bytes in use of {budget.cap} allowed by "
-                f"--gpu-memory-utilization {gpu_memory_utilization} "
-                f"({budget.total_limit} bytes total)"
-            )
-        num_blocks = self._export_config.num_blocks
-        total_bytes = self._state_bytes(num_blocks)
-        block_bytes = self._state_bytes(num_blocks + 1) - total_bytes
-        fixed_bytes = total_bytes - num_blocks * block_bytes
-        fitted = max(available - fixed_bytes, 0) // block_bytes
-        if (
-            torch.distributed.is_initialized()
-            and torch.distributed.get_world_size() > 1
-        ):
-            from vllm.distributed import get_world_group
-
-            t = torch.tensor([fitted], dtype=torch.int64)
-            torch.distributed.all_reduce(
-                t, op=torch.distributed.ReduceOp.MIN, group=get_world_group().cpu_group
-            )
-            fitted = int(t.item())
-        if fitted < 1:
-            raise ValueError(
-                f"no KV cache block ({block_bytes} bytes) fits in the KV budget after "
-                f"{fixed_bytes} bytes of recurrent state: {limit_msg}; raise the "
-                "budget or pass --num-blocks"
-            )
-        self._export_config = dataclasses.replace(
-            self._export_config, num_blocks=fitted
+        fitted, self._export_config = fit_num_blocks_to_hbm_budget(
+            self._export_config,
+            self._state_bytes,
+            gpu_memory_utilization,
+            kv_cache_memory_bytes=kv_cache_memory_bytes,
+            devices=devices,
+            rvllm_runtime_reserve_bytes=rvllm_runtime_reserve_bytes,
         )
         return fitted
 
@@ -1298,6 +1375,25 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
     def _has_recurrent_layers(self) -> bool:
         return any(_is_recurrent_layer(m) for m in self._attention_layers())
 
+    def _build_unified_pool_layout(self) -> unified_pool.UnifiedHybridPoolLayout:
+        """Builds the byte-packing layout mapping recurrent slots onto KV pages."""
+        attn_layers = self._attention_layers()
+        per_layer = self._layer_state_specs(attn_layers)
+        if per_layer is None:
+            raise ValueError(
+                "unified hybrid pool requires known per-layer KV and recurrent specs"
+            )
+        kv_specs: list[api.ShapeDtypeStruct] = []
+        rec_layer_specs: list[list[api.ShapeDtypeStruct]] = []
+        for layer, specs in zip(attn_layers, per_layer, strict=True):
+            if _is_recurrent_layer(layer):
+                rec_layer_specs.append(specs)
+            else:
+                kv_specs.extend(specs)
+        return unified_pool.UnifiedHybridPoolLayout.from_specs(
+            kv_specs, rec_layer_specs
+        )
+
     def kv_cache_groups(self) -> list[api.KvCacheGroup]:
         """The KV cache groups of a model whose layers vLLM splits into several.
 
@@ -1323,7 +1419,6 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         from vllm.model_executor.layers.attention import Attention
         from vllm.v1.attention.backend import AttentionType
         from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
         from vllm_torchtpu.kv_cache_spec_normalizer import (
             normalize_kv_cache_specs_for_tpu,
@@ -1362,7 +1457,9 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         with set_current_vllm_config(self._vllm_config):
             for name, layer in named_layers:
                 spec = layer.get_kv_cache_spec(self._vllm_config)
-                if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+                if spec is None or not (
+                    is_full_attention_entry(spec) or is_sliding_window_entry(spec)
+                ):
                     return []
                 specs[name] = spec
             specs = normalize_kv_cache_specs_for_tpu(
@@ -1377,14 +1474,14 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             return []
         result = []
         for i, group in enumerate(groups):
-            spec = group.kv_cache_spec
-            if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+            entry = group_representative_entry(group)
+            if not (is_full_attention_entry(entry) or is_sliding_window_entry(entry)):
                 raise NotImplementedError(
-                    f"KV cache group {i} has a {type(spec).__name__}; export supports "
+                    f"KV cache group {i} has a {type(entry).__name__}; export supports "
                     "full-attention and sliding-window groups"
                 )
             window = (
-                spec.sliding_window if isinstance(spec, SlidingWindowSpec) else None
+                get_sliding_window(entry) if is_sliding_window_entry(entry) else None
             )
             result.append(
                 api.KvCacheGroup(
@@ -1526,7 +1623,8 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         """Control inputs beyond the standard six that `forward` takes.
 
         Recurrent layers read each request's state slot from
-        `mamba_state_indices`.
+        `mamba_state_indices` (legacy separate pool) or `mamba_state_blocks`
+        (unified hybrid page pool).
         """
         cfg = self._export_config
         groups = self.kv_cache_groups()
@@ -1537,9 +1635,22 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             ]
         if not self._has_recurrent_layers():
             return []
-        inputs: list[tuple[str, tuple[int, ...]]] = [
-            ("mamba_state_indices", (cfg.max_num_seqs,))
-        ]
+        if self._unified_hybrid_pool:
+            assert self._unified_pool_layout is not None
+            pages = self._unified_pool_layout.pages_per_slot
+            inputs: list[tuple[str, tuple[int, ...]]] = [
+                ("mamba_state_blocks", (cfg.max_num_seqs, pages))
+            ]
+            if cfg.recurrent_window > 1:
+                inputs += [
+                    ("mamba_slot_read_offsets", (cfg.num_blocks,)),
+                    (
+                        "mamba_ckpt_blocks",
+                        (cfg.max_num_seqs, cfg.recurrent_window, pages),
+                    ),
+                ]
+            return inputs
+        inputs = [("mamba_state_indices", (cfg.max_num_seqs,))]
         if cfg.recurrent_window > 1:
             # Speculative verify windows: each request's `recurrent_window`
             # consecutive slots, and per slot the checkpoint to resume from.
@@ -1553,16 +1664,26 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         """Returns the state tensors of every attention layer, in layer order.
 
         A model with KV cache groups has one KV tensor per layer slot of a group
-        instead, shared by layer `j` of every group.
+        instead, shared by layer `j` of every group. In unified hybrid pool mode,
+        only paged attention KV tensors are exported (recurrent states are packed
+        into pages of the KV pool).
         """
         cfg = self._export_config
         act_dtype_str = tpu_lowering.dtype_name(cfg.dtype)
-        per_layer = self._layer_state_specs()
+        attn_layers = self._attention_layers()
+        per_layer = self._layer_state_specs(attn_layers)
         groups = self.kv_cache_groups()
         if groups and per_layer is not None:
             num_slots = max(len(g.layer_names) for g in groups)
             return [per_layer[0][0]] * num_slots
         if per_layer is not None:
+            if self._unified_hybrid_pool:
+                return [
+                    spec
+                    for layer, specs in zip(attn_layers, per_layer, strict=True)
+                    if not _is_recurrent_layer(layer)
+                    for spec in specs
+                ]
             return [spec for specs in per_layer for spec in specs]
 
         default_kv_shape = (
@@ -1617,6 +1738,8 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
                 "table, not KV cache groups"
             )
         named = self._named_attention_layers()
+        if self._unified_hybrid_pool:
+            named = [(n, m) for n, m in named if not _is_recurrent_layer(m)]
         per_layer = self._layer_state_specs([m for _, m in named])
         sizes = [1] * len(named) if per_layer is None else [len(s) for s in per_layer]
         offsets = itertools.accumulate([0, *sizes])
@@ -2100,17 +2223,7 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         """
         num_tokens = int(input_ids.shape[0])
         attention_dist, recurrent_dist = _split_req_dist(req_dist)
-        attn_metadata = make_attention_metadata(
-            input_positions=positions,
-            block_tables=block_tables,
-            seq_lens=kv_lens,
-            query_start_loc=query_start_loc,
-            request_distribution=attention_dist,
-            mamba_state_indices=extra_controls.get("mamba_state_indices"),
-            mamba_slot_read_offsets=extra_controls.get("mamba_slot_read_offsets"),
-            mamba_ckpt_indices=extra_controls.get("mamba_ckpt_indices"),
-            mamba_request_distribution=recurrent_dist,
-        )
+        cfg = self._export_config
 
         # The model's own forward, as `tpu_runner.forward_model` calls it: whatever a
         # top-level forward does around its decoder (multimodal embedding merges,
@@ -2124,44 +2237,120 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         attn_layers = [m for _, m in named_layers]
         working_kvs = list(kv_caches)
         groups = self.kv_cache_groups()
-        per_layer = None if groups else self._layer_state_specs()
-        # Each recurrent layer binds its `[conv_state, recurrent_state]` list.
-        layer_kvs: list[list[Any]] | None = None
-        # Of a model with KV cache groups, one layer per shared KV tensor and the
-        # metadata of each layer's group.
-        slot_layers: list[Any] = []
-        metadata_by_layer: dict[str, Any] = {}
-        if groups:
-            slots = self._kv_cache_slots()
-            group_metadata = {
-                g.name: make_attention_metadata(
-                    input_positions=positions,
-                    block_tables=extra_controls[f"{g.name}_block_tables"],
-                    seq_lens=kv_lens,
-                    query_start_loc=query_start_loc,
-                    request_distribution=attention_dist,
+        unified_layout = (
+            self._unified_pool_layout if self._unified_hybrid_pool else None
+        )
+        unified_active_blocks: torch.Tensor | None = None
+        if unified_layout is not None:
+            mamba_state_blocks = extra_controls["mamba_state_blocks"]
+            p = unified_layout.pages_per_slot
+            dev = mamba_state_blocks.device
+            if cfg.recurrent_window > 1:
+                w = cfg.recurrent_window
+                mamba_ckpt_blocks = extra_controls["mamba_ckpt_blocks"]
+                mamba_slot_read_offsets = extra_controls["mamba_slot_read_offsets"]
+                active_blocks = mamba_ckpt_blocks.reshape(cfg.max_num_seqs * w, p)
+                local_state_indices: Any = (
+                    torch.arange(cfg.max_num_seqs, dtype=torch.int32, device=dev) * w
                 )
-                for g in groups
-            }
-            metadata_by_layer = {
-                name: group_metadata[g.name] for g in groups for name in g.layer_names
-            }
-            # Layers that share a tensor hold the same object, so the in-place KV
-            # write of one is what the next one reads.
-            for name, layer in named_layers:
-                layer.kv_cache = working_kvs[slots[name]]
-            first_by_slot: dict[int, Any] = {}
-            for name, layer in named_layers:
-                first_by_slot.setdefault(slots[name], layer)
-            slot_layers = [first_by_slot[j] for j in range(len(working_kvs))]
-        elif per_layer is not None and sum(map(len, per_layer)) == len(working_kvs):
-            it = iter(working_kvs)
-            layer_kvs = [[next(it) for _ in specs] for specs in per_layer]
-            for layer, bufs in zip(attn_layers, layer_kvs, strict=True):
-                layer.kv_cache = bufs if _is_recurrent_layer(layer) else bufs[0]
-        elif len(attn_layers) == len(working_kvs):
-            for layer, kv_buf in zip(attn_layers, working_kvs, strict=True):
-                layer.kv_cache = kv_buf
+                local_ckpt_indices: Any = torch.arange(
+                    cfg.max_num_seqs * w, dtype=torch.int32, device=dev
+                ).reshape(cfg.max_num_seqs, w)
+                per_seq_offsets = mamba_slot_read_offsets[
+                    mamba_state_blocks[:, 0].to(torch.int64)
+                ]
+                local_read_offsets: Any = (
+                    per_seq_offsets.unsqueeze(1)
+                    .expand(cfg.max_num_seqs, w)
+                    .reshape(cfg.max_num_seqs * w)
+                )
+            else:
+                active_blocks = mamba_state_blocks
+                local_state_indices = torch.arange(
+                    cfg.max_num_seqs, dtype=torch.int32, device=dev
+                )
+                local_ckpt_indices = None
+                local_read_offsets = None
+            unified_active_blocks = active_blocks
+            # Step 1 (Gather): extract active recurrent slots from the KV pool
+            # before running the unmodified model forward.
+            gathered_rec_layers = unified_layout.gather_recurrent_states(
+                working_kvs, active_blocks
+            )
+            kv_it = iter(working_kvs)
+            rec_it = iter(gathered_rec_layers)
+            for layer in attn_layers:
+                if _is_recurrent_layer(layer):
+                    layer.kv_cache = next(rec_it)
+                else:
+                    layer.kv_cache = next(kv_it)
+            attn_metadata = make_attention_metadata(
+                input_positions=positions,
+                block_tables=block_tables,
+                seq_lens=kv_lens,
+                query_start_loc=query_start_loc,
+                request_distribution=attention_dist,
+                mamba_state_indices=local_state_indices,
+                mamba_slot_read_offsets=local_read_offsets,
+                mamba_ckpt_indices=local_ckpt_indices,
+                mamba_request_distribution=recurrent_dist,
+            )
+            per_layer = None
+            layer_kvs: list[list[Any]] | None = None
+            slot_layers: list[Any] = []
+            metadata_by_layer: dict[str, Any] = {}
+        else:
+            attn_metadata = make_attention_metadata(
+                input_positions=positions,
+                block_tables=block_tables,
+                seq_lens=kv_lens,
+                query_start_loc=query_start_loc,
+                request_distribution=attention_dist,
+                mamba_state_indices=extra_controls.get("mamba_state_indices"),
+                mamba_slot_read_offsets=extra_controls.get("mamba_slot_read_offsets"),
+                mamba_ckpt_indices=extra_controls.get("mamba_ckpt_indices"),
+                mamba_request_distribution=recurrent_dist,
+            )
+            per_layer = None if groups else self._layer_state_specs()
+            # Each recurrent layer binds its `[conv_state, recurrent_state]` list.
+            layer_kvs = None
+            # Of a model with KV cache groups, one layer per shared KV tensor and the
+            # metadata of each layer's group.
+            slot_layers = []
+            metadata_by_layer = {}
+            if groups:
+                slots = self._kv_cache_slots()
+                group_metadata = {
+                    g.name: make_attention_metadata(
+                        input_positions=positions,
+                        block_tables=extra_controls[f"{g.name}_block_tables"],
+                        seq_lens=kv_lens,
+                        query_start_loc=query_start_loc,
+                        request_distribution=attention_dist,
+                    )
+                    for g in groups
+                }
+                metadata_by_layer = {
+                    name: group_metadata[g.name]
+                    for g in groups
+                    for name in g.layer_names
+                }
+                # Layers that share a tensor hold the same object, so the in-place KV
+                # write of one is what the next one reads.
+                for name, layer in named_layers:
+                    layer.kv_cache = working_kvs[slots[name]]
+                first_by_slot: dict[int, Any] = {}
+                for name, layer in named_layers:
+                    first_by_slot.setdefault(slots[name], layer)
+                slot_layers = [first_by_slot[j] for j in range(len(working_kvs))]
+            elif per_layer is not None and sum(map(len, per_layer)) == len(working_kvs):
+                it = iter(working_kvs)
+                layer_kvs = [[next(it) for _ in specs] for specs in per_layer]
+                for layer, bufs in zip(attn_layers, layer_kvs, strict=True):
+                    layer.kv_cache = bufs if _is_recurrent_layer(layer) else bufs[0]
+            elif len(attn_layers) == len(working_kvs):
+                for layer, kv_buf in zip(attn_layers, working_kvs, strict=True):
+                    layer.kv_cache = kv_buf
         forward_metadata: Any = attn_metadata
         if groups:
             forward_metadata = metadata_by_layer
@@ -2201,7 +2390,26 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
                 if prev_do_not_compile is not None:
                     backbone.do_not_compile = prev_do_not_compile
 
-            if slot_layers:
+            if unified_layout is not None:
+                assert unified_active_blocks is not None
+                updated_attn_kvs = [
+                    layer.kv_cache[0]
+                    if isinstance(layer.kv_cache, list)
+                    else layer.kv_cache
+                    for layer in attn_layers
+                    if not _is_recurrent_layer(layer)
+                ]
+                updated_rec_layers = [
+                    list(layer.kv_cache)
+                    for layer in attn_layers
+                    if _is_recurrent_layer(layer)
+                ]
+                # Step 3 (Scatter): pack updated recurrent states back into the
+                # updated attention KV pool in a single SSA chain.
+                updated_kvs = unified_layout.scatter_recurrent_states(
+                    updated_attn_kvs, unified_active_blocks, updated_rec_layers
+                )
+            elif slot_layers:
                 updated_kvs = [layer.kv_cache for layer in slot_layers]
             elif layer_kvs is not None:
                 updated_kvs = [

@@ -32,12 +32,15 @@ from typing import Any
 import numpy as np
 import torch
 from vllm.utils.math_utils import cdiv
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.core.kv_cache_compat import group_leaf_specs
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
+from vllm_torchtpu.platforms.pcp_validation import pcp_max_local_tokens
 from vllm_torchtpu.runner.pcp.sharding_plan import (
     PcpShardingPlan,
     assert_host_token_buffer_capacity,
@@ -49,19 +52,13 @@ logger = init_logger(__name__)
 
 def mla_kv_page_size(kv_cache_config: Any) -> int:
     """The single block size of the MLA KV cache groups (the sparse-MLA
-    cache's page size), looking inside `UniformTypeKVCacheSpecs`."""
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
-
+    cache's page size)."""
     sizes: set[int] = set()
     for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        specs = (
-            spec.kv_cache_specs.values()
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else (spec,)
-        )
         sizes.update(
-            int(s.block_size) for s in specs if isinstance(s, MLAAttentionSpec)
+            int(s.block_size)
+            for s in group_leaf_specs(group)
+            if isinstance(s, MLAAttentionSpec)
         )
     if len(sizes) != 1:
         raise ValueError(
@@ -268,17 +265,6 @@ def pcp_rank_token_counts(
     ]
 
 
-def pcp_max_local_tokens(
-    max_num_batched_tokens: int, max_num_seqs: int, pcp_size: int
-) -> int:
-    """Upper bound on `pcp_rank_token_counts` for any schedulable step.
-
-    A rank holds 1/pcp of the prefill tokens, plus up to 2 per prefill from
-    rounding its two chunks up, plus every (replicated) decode.
-    """
-    return cdiv(int(max_num_batched_tokens), int(pcp_size)) + 3 * int(max_num_seqs)
-
-
 @dataclass
 class PcpWorkspacePlan:
     """Workspace page w holds virtual page `ws_vpage[w]` of split request
@@ -419,19 +405,17 @@ class HeadTailPcpShardingPlan(PcpShardingPlan):
     def configure_kv_cache(self, kv_cache_config: Any) -> None:
         self.set_page_size(mla_kv_page_size(kv_cache_config))
 
-    def padded_num_tokens(
+    def chunk_local_padded_num_tokens(
         self,
         *,
         runner: Any,
         scheduler_output: Any,
+        start_index: int,
+        num_scheduled_tokens_per_req: Any,
     ) -> int:
-        num_reqs = runner.input_batch.num_reqs
-        q_lens = [
-            int(scheduler_output.num_scheduled_tokens[req_id])
-            for req_id in runner.input_batch.req_ids[:num_reqs]
-            if req_id is not None
-        ]
-        if not q_lens or sum(q_lens) <= 0:
+        del scheduler_output, start_index
+        q_lens = [int(n) for n in num_scheduled_tokens_per_req if int(n) > 0]
+        if not q_lens:
             return 0
         is_split = list(self.split_mask(q_lens))
         local_max = max(
@@ -442,10 +426,7 @@ class HeadTailPcpShardingPlan(PcpShardingPlan):
                 f"PCP step needs {local_max} tokens on a rank, exceeding "
                 f"max_local_num_tokens={self._max_local_num_tokens}."
             )
-        return (
-            round_up_to_bucket(runner.num_tokens_paddings, max(1, local_max))
-            * self.pcp_size
-        )
+        return round_up_to_bucket(runner.num_tokens_paddings, max(1, local_max))
 
     def _rep_window_size(self, target_num_reqs: int) -> int:
         """Decode window rows: `min(target_num_reqs, max_num_seqs)` rounded up
@@ -492,11 +473,10 @@ class HeadTailPcpShardingPlan(PcpShardingPlan):
         num_reqs: int,
         num_scheduled_tokens_per_req: Any,
         total_num_scheduled_tokens: int,
-        use_max_model_len: bool,
         target_num_reqs: int,
         padded_num_reqs: int,
     ) -> None:
-        del scheduler_output, use_max_model_len
+        del scheduler_output
         self._reset_step_state()
         num_tokens = int(total_num_scheduled_tokens)
         q_lens = [int(n) for n in num_scheduled_tokens_per_req[:num_reqs]]

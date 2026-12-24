@@ -176,11 +176,6 @@
       "concise_description": "Expected 1 positional argument, got 4"
     },
     {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/rope.py",
-      "name": "bad-override",
-      "concise_description": "Class member `CosSinRef.create` overrides parent class `BufferedRef` in an inconsistent manner"
-    },
-    {
       "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
       "name": "bad-argument-count",
       "concise_description": "Expected 1 positional argument, got 2"
@@ -409,11 +404,6 @@
       "path": "src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/vllm_adapter.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `tuple[int, ...]` is not assignable to parameter `donate_argnums` with type `list[int] | None` in function `torch_tpu._internal.pallas.pallas.JaxCallable.__init__`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/vllm_adapter.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `P` is not assignable to parameter `partition_spec` with type `tuple[str | None, ...] | None` in function `torch_tpu._internal.pallas.pallas.torch_placeholder`"
     },
     {
       "path": "src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/vllm_adapter.py",
@@ -931,24 +921,9 @@
       "concise_description": "Object of class `FunctionType` has no attribute `_tpu_qwen3_vl_vision_transformer_patch`"
     },
     {
-      "path": "src/vllm_torchtpu/offload/raiden_connector.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `tpu` in module `torch`"
-    },
-    {
       "path": "src/vllm_torchtpu/offload/raiden_store.py",
       "name": "missing-attribute",
       "concise_description": "Class `AttentionBackend` has no class attribute `get_kv_cache_shape`"
-    },
-    {
-      "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `ModuleType` has no attribute `build_app`"
-    },
-    {
-      "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `ModuleType` has no attribute `_tpu_kernel_reload_patch`"
     },
     {
       "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
@@ -989,11 +964,6 @@
       "path": "src/vllm_torchtpu/runner/kv_cache_manager.py",
       "name": "unsupported-operation",
       "concise_description": "Cannot set item in `dict[str, Tensor]`"
-    },
-    {
-      "path": "src/vllm_torchtpu/runner/mm_video_chunking.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `(**mm_kwargs: Any) -> MultiModalEmbeddings` is not assignable to parameter `value` with type `Module | Tensor` in function `torch.nn.modules.module.Module.__setattr__`"
     },
     {
       "path": "src/vllm_torchtpu/runner/speculative_decoding_manager.py",
