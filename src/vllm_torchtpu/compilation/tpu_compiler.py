@@ -327,9 +327,10 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the routing MoE op (`pallas::routing_moe`), whose body this module
     # builds with `jax_op` around tokamax's kernel.
     "vllm_torchtpu/layers/adapter/routing_moe.py",
-    # And the mesh they export with: `build_ep_mesh` decides the axis, the
-    # shape and the device order (the DeviceAssignment) the kernel runs on.
+    # And the mesh they export with: `build_ep_mesh` and `build_tp_mesh` decide
+    # the axis, shape, and device order (DeviceAssignment) the kernels run on.
     "vllm_torchtpu/distributed/ep_mesh.py",
+    "vllm_torchtpu/distributed/tp_mesh.py",
     "vllm_torchtpu/distributed/pcp.py",
     # Same reason: dcp.py owns the DCP kernels' mesh shape and device order.
     "vllm_torchtpu/distributed/dcp.py",

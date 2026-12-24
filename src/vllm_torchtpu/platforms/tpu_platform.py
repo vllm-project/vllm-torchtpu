@@ -1275,6 +1275,7 @@ class TpuPlatform(Platform):
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
             additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
+            additional_config_flags.NEWREQ_BLKARR_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         if additional_config_flags.additional_config_bool(
@@ -1461,11 +1462,19 @@ class TpuPlatform(Platform):
                     "set TPU_KERNEL_ITER_MODE=1 or drop those boundaries."
                 )
 
-        # Disable inductor-specific fusion passes (only available on CUDA).
-        compilation_config.pass_config.fuse_norm_quant = False
-        compilation_config.pass_config.fuse_act_quant = False
-        compilation_config.pass_config.fuse_attn_quant = False
-        compilation_config.pass_config.eliminate_noops = False
+        # Disable inductor-specific fusion passes (CUDA/ROCm only).
+        pass_config = compilation_config.pass_config
+        pass_config.fuse_norm_quant = False
+        pass_config.fuse_act_quant = False
+        pass_config.fuse_attn_quant = False
+        pass_config.eliminate_noops = False
+        pass_config.fuse_allreduce_rms = False
+        pass_config.fuse_act_padding = False
+        pass_config.fuse_rope_kvcache = False
+        pass_config.fuse_rope_kvcache_cat_mla = False
+        pass_config.fuse_qk_norm_rope_kvcache = False
+        pass_config.enable_qk_norm_rope_fusion = False
+        pass_config.fuse_mla_dual_rms_norm = False
 
         # Set compile_sizes to match the token padding buckets used by
         # TPUModelRunner. These are the exact shapes PiecewiseBackend
@@ -2199,9 +2208,11 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
 
 def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
     """Rejects server configs incompatible with `tpu_dense_sequence_parallel`."""
-    if not additional_config_flags.additional_config_bool(
+    enabled = additional_config_flags.additional_config_bool(
         vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
-    ):
+    )
+    additional_config_flags.dense_sp_hier_rs_mode(vllm_config)
+    if not enabled:
         return
     if vllm_config.model_config is None:
         return
