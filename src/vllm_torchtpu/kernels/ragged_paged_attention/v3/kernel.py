@@ -1615,7 +1615,7 @@ def _kv_span_dtype(q_dtype, max_kv_len: int, bkv_csz: int, sliding_window):
     return jnp.int32
 
 
-_DECODE_BKV_CSZ = 512
+_DECODE_BKV_CSZ = 4096
 
 
 def _whole_chunks(bkv_sz: int, bkv_csz: int) -> tuple[int, int]:
@@ -1625,16 +1625,18 @@ def _whole_chunks(bkv_sz: int, bkv_csz: int) -> tuple[int, int]:
     return bkv_csz, bkv_sz // bkv_csz * bkv_csz
 
 
-def _decode_compute_block(
-    bkv_sz: int, page_size: int, kv_packing: int = 2
-) -> tuple[int, int]:
-    """(bkv_csz, bkv_sz) for v6 decode: a page-aligned chunk of at most
-    _DECODE_BKV_CSZ tokens for 16-bit KV, twice that for 8-bit KV (512 fp8
-    tokens per chunk made long-context decode slower), at least one page.
-    Sub-8-bit KV is untimed and stays at the 8-bit chunk."""
-    tokens = _DECODE_BKV_CSZ * min(max(1, kv_packing // 2), 2)
-    bkv_csz = max(page_size, tokens // page_size * page_size)
-    return _whole_chunks(align_to(bkv_sz, page_size), bkv_csz)
+def _decode_compute_block(bkv_sz: int, page_size: int) -> tuple[int, int]:
+    """(bkv_csz, bkv_sz) for v6 decode: the fetch block unchanged and the
+    largest page-multiple chunk of at most _DECODE_BKV_CSZ tokens (at least one
+    page) that divides it; one chunk if that chunk is under half the cap."""
+    bkv_sz = align_to(bkv_sz, page_size)
+    pages = bkv_sz // page_size
+    cap_pages = max(1, _DECODE_BKV_CSZ // page_size)
+    chunk_pages = max(d for d in range(1, min(pages, cap_pages) + 1) if pages % d == 0)
+    bkv_csz = chunk_pages * page_size
+    if bkv_csz < _DECODE_BKV_CSZ // 2:
+        bkv_csz = bkv_sz
+    return bkv_csz, bkv_sz
 
 
 def _cap_kv_block(bs: dict[str, int], cap_tokens: int) -> tuple[int, int, int, int]:
@@ -1684,9 +1686,7 @@ def get_default_block_sizes(
                 if tpu_version == 6:
                     # Large fetch block, small compute chunks: the loop stops
                     # at kv_len only at a chunk boundary. v5 is untimed.
-                    bkv_csz, bkv_sz = _decode_compute_block(
-                        bkv_sz, page_size, kv_packing
-                    )
+                    bkv_csz, bkv_sz = _decode_compute_block(bkv_sz, page_size)
                 else:
                     bkv_csz = bkv_sz
             else:

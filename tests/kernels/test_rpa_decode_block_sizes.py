@@ -13,9 +13,10 @@
 # limitations under the License.
 """RPA v3 default decode block sizes and chunked decode.
 
-On v6 the decode compute block stays small even when the fetch block grows to
-max-model-len, and the sizes still satisfy the kernel's own checks
-(``bkv_sz % bkv_csz == 0``, ``bkv_csz % page_size == 0``). v5 keeps one compute
+On v6 the decode compute block is at most 4096 tokens (or the whole fetch
+block) even when the fetch block grows to max-model-len, and the sizes still
+satisfy the kernel's own checks (``bkv_sz % bkv_csz == 0``,
+``bkv_csz % page_size == 0``). v5 keeps one compute
 chunk per fetch block. The TPU tests run decode with explicit chunked block
 sizes against the one-chunk kernel and the reference, without and with a
 sliding window, with one or several fetch blocks per request. With a window,
@@ -53,7 +54,7 @@ def _decode_sizes(monkeypatch, tpu_version, page_size, pages_per_seq, kv_dtype):
 @pytest.mark.parametrize("kv_dtype", KV_DTYPES)
 @pytest.mark.parametrize(
     "page_size, pages_per_seq",
-    # 640 and 8208 tokens are page-aligned but not a multiple of the chunk.
+    # 640 and 8208 tokens are page-aligned but not a multiple of the cap.
     [
         (16, 512),
         (128, 64),
@@ -65,50 +66,41 @@ def _decode_sizes(monkeypatch, tpu_version, page_size, pages_per_seq, kv_dtype):
         (16, 513),
     ],
 )
-def test_v6_decode_compute_block_is_small_and_valid(
+def test_v6_decode_compute_block_is_capped_and_valid(
     monkeypatch, kv_dtype, page_size, pages_per_seq
 ):
     bs = _decode_sizes(monkeypatch, 6, page_size, pages_per_seq, kv_dtype)
     bkv_sz, bkv_csz = bs["bkv_sz"], bs["bkv_csz"]
     assert bkv_sz % bkv_csz == 0
     assert bkv_csz % page_size == 0
-    max_csz = K._DECODE_BKV_CSZ * min(max(1, K.get_dtype_packing(kv_dtype) // 2), 2)
-    assert bkv_csz <= max(page_size, max_csz)
-    # The fetch block still covers up to the whole sequence (and at least one
-    # compute chunk).
-    assert bkv_csz <= bkv_sz <= pages_per_seq * page_size
+    assert bkv_csz == bkv_sz or bkv_csz <= max(page_size, K._DECODE_BKV_CSZ)
+    # The fetch block is the v5 one: never shrunk to whole chunks.
+    v5 = _decode_sizes(monkeypatch, 5, page_size, pages_per_seq, kv_dtype)
+    assert bkv_sz == v5["bkv_sz"]
 
 
 @pytest.mark.parametrize(
-    "page_size, pages_per_seq, expected_bkv_sz",
-    [(128, 5, 512), (16, 513, 8192), (200, 3, 400)],
+    "bkv_sz, page_size, expected",
+    [
+        # Not a multiple of the cap: a smaller chunk, the same fetch block.
+        (6144, 128, (3072, 6144)),
+        (10240, 128, (2560, 10240)),
+        (8208, 16, (2736, 8208)),
+        (32640, 544, (3264, 32640)),
+        (16384, 128, (4096, 16384)),
+        (8192, 1024, (4096, 8192)),
+        (16384, 8192, (8192, 16384)),  # page above the cap: one page
+        # No page-multiple divisor of at least half the cap: one chunk.
+        (8576, 128, (8576, 8576)),  # 67 pages
+        (32536, 392, (32536, 32536)),  # 83 pages
+        # At most the cap: one chunk.
+        (640, 128, (640, 640)),
+        (4096, 16, (4096, 4096)),
+        (600, 200, (600, 600)),
+    ],
 )
-def test_v6_decode_fetch_block_rounds_down_to_whole_chunks(
-    monkeypatch, page_size, pages_per_seq, expected_bkv_sz
-):
-    bs = _decode_sizes(monkeypatch, 6, page_size, pages_per_seq, jnp.bfloat16)
-    assert bs["bkv_sz"] == expected_bkv_sz
-    assert bs["bkv_sz"] % bs["bkv_csz"] == 0
-
-
-def test_v6_decode_fetch_block_stays_large(monkeypatch):
-    """Only the compute chunk shrinks: an 8192-token sequence is still fetched
-    in one block when VMEM allows it."""
-    bs = _decode_sizes(monkeypatch, 6, 16, 512, jnp.float8_e4m3fn)
-    assert bs["bkv_sz"] == 8192
-    assert bs["bkv_csz"] == 2 * K._DECODE_BKV_CSZ  # 8-bit KV: twice the chunk
-    bs = _decode_sizes(monkeypatch, 6, 16, 512, jnp.bfloat16)
-    assert bs["bkv_csz"] == K._DECODE_BKV_CSZ
-
-
-@pytest.mark.parametrize(
-    "kv_packing, expected_csz",
-    # 16-bit and wider: 512; 8-bit: 1024; 4-bit (untimed) stays at 1024.
-    [(1, 512), (2, 512), (4, 1024), (8, 1024)],
-)
-def test_v6_decode_chunk_scales_with_kv_packing_up_to_8_bit(kv_packing, expected_csz):
-    bkv_csz, bkv_sz = K._decode_compute_block(8192, 16, kv_packing)
-    assert (bkv_csz, bkv_sz) == (expected_csz, 8192)
+def test_v6_decode_chunk_divides_fetch_block(bkv_sz, page_size, expected):
+    assert K._decode_compute_block(bkv_sz, page_size) == expected
 
 
 @pytest.mark.parametrize(
@@ -174,9 +166,9 @@ def _require_tpu() -> None:
 
 
 _WINDOW, _PAGE_SIZE, _PAGES_PER_SEQ, _CSZ = 1024, 16, 512, 512
-# (q_len, kv_len) per request: below one chunk, exactly one chunk (512 for
-# 16-bit KV, 1024 for 8-bit KV), across chunks, near max_kv (8192).
-_DECODE = ((1, 37), (1, 512), (1, 1024), (1, 1300), (1, 8000))
+# (q_len, kv_len) per request: below one chunk, exactly one 4096-token chunk,
+# across chunks, near max_kv (8192).
+_DECODE = ((1, 37), (1, 4096), (1, 4097), (1, 6000), (1, 8000))
 # The window of a request's first query starts at kv_len - q_len - window + 1,
 # its first visible KV position: 3072 puts that exactly on the 2048-token fetch
 # block boundary (the whole first fetch block is skipped), 37, 900 and 1024 are
@@ -312,9 +304,7 @@ def test_chunked_decode_matches_reference_with_long_fetch_block(kv_dtype):
     """Runs the v6 chunk loop with explicit block sizes, so it covers the
     chunked path on any TPU generation (the default sizes only chunk on v6)."""
     _require_tpu()
-    bkv_csz, bkv_sz = K._decode_compute_block(
-        _PAGES_PER_SEQ * _PAGE_SIZE, _PAGE_SIZE, K.get_dtype_packing(kv_dtype)
-    )
+    bkv_csz, bkv_sz = K._decode_compute_block(_PAGES_PER_SEQ * _PAGE_SIZE, _PAGE_SIZE)
     assert bkv_sz == 8192 and bkv_csz < bkv_sz
 
     def run(block_sizes):
@@ -326,6 +316,38 @@ def test_chunked_decode_matches_reference_with_long_fetch_block(kv_dtype):
     # The default sizes take the same path on v6.
     if K.get_tpu_version() == 6:
         np.testing.assert_allclose(run("default"), chunked, atol=1e-6)
+
+
+# 16384-token max_kv in 128-token pages: (16384, 4096) on v6.
+_DECODE_16K = ((1, 37), (1, 4096), (1, 4097), (1, 9000), (1, 16384))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("kv_dtype", KV_DTYPES)
+def test_default_decode_at_16k_matches_one_chunk_and_reference(kv_dtype):
+    """The v6 default decode sizes at 16k max_kv; other generations (per-PR CI)
+    pass the same sizes explicitly, so the chunked path always runs."""
+    _require_tpu()
+    if K.get_tpu_version() == 6:
+        bs = K.get_default_block_sizes(
+            jnp.bfloat16, kv_dtype, 8, 2, 128, 128, 16, 8, 128, case=K.RpaCase.DECODE
+        )
+        assert (bs["bkv_sz"], bs["bkv_csz"]) == (16384, 4096)
+
+    def run(block_sizes):
+        return _run_rpa(
+            _DECODE_16K,
+            "decode",
+            block_sizes,
+            kv_dtype,
+            sliding_window=None,
+            page_size=128,
+            pages_per_seq=128,
+        )
+
+    chunked = run("default" if K.get_tpu_version() == 6 else (1, 16384, 1, 4096))
+    np.testing.assert_allclose(chunked, run((1, 16384, 1, 16384)), atol=1e-2)
+    np.testing.assert_allclose(chunked, run(None), atol=_ref_atol(kv_dtype))
 
 
 @pytest.mark.tpu_test
