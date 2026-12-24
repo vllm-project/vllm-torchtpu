@@ -52,6 +52,26 @@ def ar_mode(rows: int) -> str | None:
     return "flat"
 
 
+# The largest draft bucket the stage compiles for within its 62 MiB VMEM limit (ring depth 6: 60 MiB at 96 rows,
+# deviceless tpu7x at the c32 draft geometry).
+MAX_ROWS = 96
+
+
+def stage_ar_mode(rows: int) -> str | None:
+    """The all-reduce form the stage runs at `rows`: the served form (`ar_mode`), or the two-level full form where
+    the served one is the recursive-halving kernel's with bf16 partial sums (the draft's at 64-96 rows at c32: draft
+    all-reduces never take the int8 modes, which run bf16 there) and the two-level kernel is armed in full mode. Its
+    in-kernel body takes any row count that is a multiple of 8 (TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS bounds only the
+    standalone call). Both round bf16 partial sums; the stage is not bitwise to the served step either way. None: no
+    form."""
+    mode = ar_mode(rows)
+    if (mode is None and envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE != "f32"
+            and envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE == "full"
+            and envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS > 0):
+        return "hier_full"
+    return mode
+
+
 @dataclasses.dataclass
 class DraftStage:
     op: object
@@ -177,7 +197,7 @@ def _make_op(mesh, cfg: dict):
     def body(emb, cs, seq_lens, block_tables, qsl, dcp_rank, meta, rank, wt, nw_in, nw_post, qn, kn, caches):
         t, h = emb.shape
         mp = -(-t // 16) * 16
-        mode = ar_mode(t)
+        mode = stage_ar_mode(t)
         d, rd = cfg["d"], cfg["rd"]
         half = rd // 2
         csf = cs.astype(jnp.float32)
@@ -229,9 +249,13 @@ def arm(draft_model, block_size: int):
     armed = par.armed_for(tuple(int(r) for r in tp.ranks))
     if armed is None or not armed.rank_ordered:
         refusal = "the Pallas all-reduce is not armed rank-ordered over the TP group"
-    bad = [b for b in buckets if ar_mode(b) is None or b % 8]
+    bad = [b for b in buckets if stage_ar_mode(b) is None or b % 8 or b > MAX_ROWS]
     if refusal is None and bad:
-        refusal = f"buckets {bad}: no in-kernel all-reduce form (RH) or not a multiple of 8"
+        refusal = (f"buckets {bad}: no in-kernel all-reduce form (an f32 RH, or no two-level kernel in full mode), "
+                   f"not a multiple of 8, or past {MAX_ROWS} rows")
+    if (refusal is None and any(stage_ar_mode(b) != "flat" for b in buckets)
+            and not mkbb._ar_tab(armed, 5)):
+        refusal = "a two-level bucket, but the two-level all-reduce's layout table is not built"
     attns = [layer.self_attn.attn for layer in layers]
     impls = [a.impl for a in attns]
     if refusal is None and any(getattr(i, "sharded_draft_dcp", None) is None for i in impls):
@@ -309,7 +333,7 @@ def arm(draft_model, block_size: int):
                          d=cfg["d"], swiglu=cfg["swiglu"])
     logger.info("TPU_DSPARK_DRAFT_STAGE: draft stage armed for draft buckets %s (mesh index %d, %d layers, stream "
                 "%d tiles = %.0f MiB, AR %s)", buckets, me, len(layers), wt.shape[0],
-                wt.numel() * 2 / 2**20, [ar_mode(b) for b in buckets])
+                wt.numel() * 2 / 2**20, [stage_ar_mode(b) for b in buckets])
     return stage
 
 
