@@ -346,30 +346,91 @@ def test_a_page_the_kernel_lacks_is_refused(monkeypatch):
         )
 
 
+def _multi(name, *, role, raiden_role):
+    """A ``name`` multi-connector config with ``role`` around a Raiden child
+    with ``raiden_role`` and an offloading child (``kv_both``)."""
+    return {
+        "kv_connector": name,
+        "kv_role": role,
+        "kv_connector_extra_config": {
+            "connectors": [
+                {"kv_connector": "TPURaidenConnector", "kv_role": raiden_role},
+                {"kv_connector": "TPURaidenOffloadingConnector", "kv_role": "kv_both"},
+            ]
+        },
+    }
+
+
+RAIDEN = "TPURaidenConnector"
+OFFLOAD = "TPURaidenOffloadingConnector"
+NOT_A_MULTIPLE = "not a multiple of cp_kv_cache_interleave_size=256"
+DIFFERS = "differs from cp_kv_cache_interleave_size=128"
+
+
 @pytest.mark.parametrize(
-    "kv_role,interleave,page,refusal",
+    "transfer,interleave,page,refusal",
     [
         # The guide's Step 2 prefill engine (PCP 2) with a 256-token interleave.
-        ("kv_producer", 256, 128, "not a multiple of cp_kv_cache_interleave_size=256"),
-        ("kv_producer", 128, 256, "differs from cp_kv_cache_interleave_size=128"),
-        ("kv_producer", 256, 256, None),
-        # kv_both stands in for the role of an offloading child connector
-        # (_engine builds a TPURaidenConnector config either way), which runs
-        # no seq-on-lane transfer, so only the kernel's rule applies.
-        ("kv_both", 256, 128, "not a multiple of cp_kv_cache_interleave_size=256"),
-        ("kv_both", 128, 512, None),
-        ("kv_both", 0, 128, "cp_kv_cache_interleave_size must be positive, got 0"),
+        ({"kv_connector": RAIDEN, "kv_role": "kv_producer"}, 256, 128, NOT_A_MULTIPLE),
+        ({"kv_connector": RAIDEN, "kv_role": "kv_producer"}, 128, 256, DIFFERS),
+        ({"kv_connector": RAIDEN, "kv_role": "kv_producer"}, 256, 256, None),
+        # A kv_both Raiden worker is a producer (vLLM's is_kv_producer), under
+        # either name of the connector.
+        ({"kv_connector": RAIDEN, "kv_role": "kv_both"}, 128, 512, DIFFERS),
+        ({"kv_connector": "TPUConnector", "kv_role": "kv_both"}, 128, 512, DIFFERS),
+        # An offloading connector runs no seq-on-lane transfer, so only the
+        # kernel's rule applies.
+        ({"kv_connector": OFFLOAD, "kv_role": "kv_both"}, 256, 128, NOT_A_MULTIPLE),
+        ({"kv_connector": OFFLOAD, "kv_role": "kv_both"}, 128, 512, None),
+        (
+            {"kv_connector": OFFLOAD, "kv_role": "kv_both"},
+            0,
+            128,
+            "cp_kv_cache_interleave_size must be positive, got 0",
+        ),
+        # In a multi-connector the Raiden child's own role decides, as its
+        # worker reads it from the child's config.
+        (
+            _multi("TPUMultiConnector", role="kv_producer", raiden_role="kv_producer"),
+            128,
+            512,
+            DIFFERS,
+        ),
+        (
+            _multi("MultiConnector", role="kv_both", raiden_role="kv_both"),
+            128,
+            512,
+            DIFFERS,
+        ),
+        (
+            _multi("TPUMultiConnector", role="kv_consumer", raiden_role="kv_consumer"),
+            128,
+            512,
+            None,
+        ),
+        # vLLM's is_kv_producer is true here (the offloading child is kv_both),
+        # but the Raiden child is a consumer.
+        (
+            _multi("MultiConnector", role="kv_both", raiden_role="kv_consumer"),
+            128,
+            512,
+            None,
+        ),
     ],
 )
 def test_a_pcp_page_the_pcp_kernel_or_transfer_rejects_is_refused(
-    monkeypatch, kv_role, interleave, page, refusal
+    monkeypatch, transfer, interleave, page, refusal
 ):
     """On a PCP engine the PCP streaming kernel needs a page that
-    cp_kv_cache_interleave_size divides, and a prefill engine's seq-on-lane
-    Raiden transfer needs the page equal to it; the startup check refuses any
-    other page."""
+    cp_kv_cache_interleave_size divides, and the seq-on-lane transfer of a
+    Raiden producer (kv_producer or kv_both) needs the page equal to it; the
+    startup check refuses any other page."""
+    from vllm.config import KVTransferConfig
+
     section = {"kernel_page_tokens": page}
-    with _engine(monkeypatch, kv_role=kv_role, pcp=2, section=section) as config:
+    engine = _engine(monkeypatch, kv_role="kv_producer", pcp=2, section=section)
+    with engine as config:
+        config.kv_transfer_config = KVTransferConfig(**transfer)
         config.parallel_config.cp_kv_cache_interleave_size = interleave
         layout = config.cache_config.get_resolved_kv_cache_layout()
         if refusal is None:

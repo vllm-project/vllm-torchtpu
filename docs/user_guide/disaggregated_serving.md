@@ -103,8 +103,10 @@ with a KV transfer config (`--kv-transfer-config`, or the one vLLM builds from
 `--kv-offloading-size`), this backend and this layout; any other engine logs a
 warning and keeps vLLM's page. An engine that applies it refuses at startup a
 page outside its list and, with prefill context parallelism, a page that
-`--cp-kv-cache-interleave-size` does not divide; a prefill (`kv_producer`)
-engine with prefill context parallelism also needs the page equal to that size.
+`--cp-kv-cache-interleave-size` does not divide; an engine with prefill
+context parallelism whose Raiden connector is a producer (`kv_producer` or
+`kv_both`, on its own or inside a multi-connector) also needs the page equal to
+that size.
 The command above sets neither the page nor the interleave size and keeps the
 default layout; to pin a page of 128 on that engine, run it with
 `VLLM_KV_CACHE_LAYOUT=HND`, `--cp-kv-cache-interleave-size 128` and the setting
