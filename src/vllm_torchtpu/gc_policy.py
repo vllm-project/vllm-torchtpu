@@ -209,7 +209,10 @@ def install_engine_core() -> None:
         install_trace("engine core")
     if getattr(EngineCoreProc._process_engine_step, "_tpu_gc_policy", False):
         return
-    policy = _make(envs.TPU_GC_POLICY, envs.TPU_GC_COLLECT_EVERY, "engine core")
+    collect_every = envs.TPU_GC_ENGINE_COLLECT_EVERY
+    if collect_every is None:
+        collect_every = envs.TPU_GC_COLLECT_EVERY
+    policy = _make(envs.TPU_GC_POLICY, collect_every, "engine core")
     if policy is None:
         return
     _ENGINE_POLICY = policy
