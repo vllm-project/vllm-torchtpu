@@ -900,6 +900,7 @@ class RaidenOffloadingManager(OffloadingManager):
             or (block.status == self._block_status.REMOTE and allow_remote)
         }
         return all(sub_hash in resident for sub_hash in sub_hashes)
+
     def touch(self, keys, req_context: ReqContext) -> None:
         # A lookup pins what it finds and releasing drops the entry back at
         # the Most Recently Used position, so probe-then-release is the touch:

@@ -675,6 +675,7 @@ def test_connector_records_hbm_via_bound_kv_cache_manager(monkeypatch):
         make_manager(store), block_size=BS, hybrid=True, prefix_lookup_log=True
     )
     connector = object.__new__(TPURaidenOffloadingConnector)
+    connector._kv_cache_config = kv_cache_config
     connector.connector_scheduler = sched
     connector.bind_kv_cache_manager(kv_mgr)
 
@@ -766,9 +767,7 @@ def test_wrapped_mamba_spec_classified_as_state_in_record_hbm_and_log_lookup(
     kv_mgr = NS(
         kv_cache_config=kv_cache_config,
         block_pool=pool,
-        coordinator=NS(
-            single_type_managers=[NS(block_size=BS), NS(block_size=BS)]
-        ),
+        coordinator=NS(single_type_managers=[NS(block_size=BS), NS(block_size=BS)]),
     )
     lookup_log.record_hbm(kv_mgr, req)
     attn, ckpt = getattr(req, lookup_log._HBM_ATTR)

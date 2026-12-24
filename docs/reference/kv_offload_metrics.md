@@ -48,7 +48,7 @@ Setting `"prefix_lookup_log": true` in `kv_connector_extra_config` enables per-r
 
 ### `prefix-lookup`
 
-Emitted once per request at its first offload connector lookup (`INFO` log line prefixed with `prefix-lookup `). Unless named `*_tokens`, block counts and boundaries are in scheduler blocks of `block` tokens. Tier keys are probed individually without pinning so eviction gaps do not truncate visibility and LRU order is unchanged.
+Emitted once per request at its first offload connector lookup (`INFO` log line prefixed with `prefix-lookup`). Unless named `*_tokens`, block counts and boundaries are in scheduler blocks of `block` tokens. Tier keys are probed individually without pinning so eviction gaps do not truncate visibility and LRU order is unchanged.
 
 | Field | Description |
 | :--- | :--- |
@@ -69,7 +69,7 @@ Emitted once per request at its first offload connector lookup (`INFO` log line 
 
 ### `tier-restore`
 
-Emitted once per host-tier load job when the job completes (`INFO` log line prefixed with `tier-restore `). Timestamps are `time.time()` seconds rounded to 4 decimal places.
+Emitted once per host-tier load job when the job completes (`INFO` log line prefixed with `tier-restore`). Timestamps are `time.time()` seconds rounded to 4 decimal places.
 
 | Field | Description |
 | :--- | :--- |
@@ -82,4 +82,3 @@ Emitted once per host-tier load job when the job completes (`INFO` log line pref
 | `end_lo` | Lower bound of completion time: `max(last_poll, start)`. |
 | `end` | Time when `poll_finished_jobs` or `drain_jobs` observed job completion. |
 | `ok` | Whether the load job succeeded for all keys. |
-
