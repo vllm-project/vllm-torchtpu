@@ -8,6 +8,7 @@ import bisect
 import contextlib
 import copy
 import dataclasses
+import itertools
 import math
 import os
 import time
@@ -157,6 +158,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUModelRunnerOutput,
     SpecLogprobsChunk,
     build_spec_decode_step_inputs,
+    extract_draft_token_ids,
     spec_decode_step_layout,
     split_valid_token_ids,
     substitute_placeholder_tokens_,
@@ -489,6 +491,9 @@ SAMPLING_EPS = 1e-5
 # (greedy, top_p) of the synthetic spec-decode warmup requests: one per
 # verify+sample program family (greedy, random, random with top-k/top-p).
 _SPEC_WARMUP_SAMPLING = ((True, 1.0), (False, 1.0), (False, 0.9))
+# The previous step's token dtypes a packed verify step is compiled for:
+# sample_tokens parks int32 or int64 ids, by the path that produced them.
+_PACKED_STEP_SOURCE_DTYPES = (torch.int32, torch.int64)
 # InputBatch device sampling tensors that _keep_sampling_metadata_on_host
 # points at their `<name>_cpu_tensor` twins.
 _HOST_SAMPLING_TENSORS = (
@@ -871,6 +876,11 @@ class TPUModelRunner(GPUModelRunner):
             envs.VLLM_TPU_FAST_TOKEN_SUBSTITUTION
         )
         self._packed_step_inputs: bool = bool(envs.VLLM_TPU_PACKED_STEP_INPUTS)
+        # (num_tokens, num_reqs, num_rejected rows, source dtype) of every packed
+        # verify step compiled at startup; the packed path takes no other.
+        self._packed_step_compiled: frozenset[tuple[int, int, int, torch.dtype]] = (
+            frozenset()
+        )
         # Sync max_num_blocks_per_req with the underlying GPUInputBatch's
         # block_table capacity if already created during super().__init__().
         # This ensures that calculations derived from max_num_blocks_per_req
@@ -2518,6 +2528,12 @@ class TPUModelRunner(GPUModelRunner):
             and not self.uses_mrope
             and not (self._pcp_enabled and self._mtp_enabled)
             and self.mamba_slot_read_offsets is None
+            and self._packed_step_precompiled(
+                layout_plan.global_padded_num_tokens,
+                target_num_reqs,
+                pre.spec_decode_num_rejected_tokens,
+                pre.next_tokens_tpu,
+            )
         ):
             return None
         num_tokens = layout_plan.global_padded_num_tokens
@@ -2553,17 +2569,93 @@ class TPUModelRunner(GPUModelRunner):
             seq_lens,
             query_start_loc,
             request_distribution,
-            spec_decode_metadata.draft_token_ids,
         ) = build_spec_decode_step_inputs(
             stage_h2d_upload(self, host),
             pre.next_tokens_tpu,
             pre.spec_decode_num_rejected_tokens,
-            spec_decode_metadata.final_logits_indices,
-            spec_decode_metadata.target_logits_indices,
             num_tokens,
             target_num_reqs,
         )
+        # Kept out of the packed program: its logits-row bucket is local to the
+        # rank while the token bucket is the DP group's, a pairing warmup cannot
+        # enumerate.
+        spec_decode_metadata.draft_token_ids = extract_draft_token_ids(
+            self.input_ids,
+            spec_decode_metadata.final_logits_indices,
+            spec_decode_metadata.target_logits_indices,
+        )
         return seq_lens, query_start_loc, request_distribution
+
+    def _packed_step_request_buckets(self) -> list[int]:
+        buckets = {self.num_reqs_max_model_len}
+        if self.num_reqs_most_model_len is not None:
+            buckets.add(self.num_reqs_most_model_len)
+        return sorted(buckets)
+
+    def _verify_step_token_buckets(self) -> list[int]:
+        """Token buckets up to the first that holds a full verify step of every
+        request; a larger step takes the separate path."""
+        full = self._packed_step_source_len()
+        cap = next((t for t in self.num_tokens_paddings if t >= full), None)
+        return [t for t in self.num_tokens_paddings if cap is None or t <= cap]
+
+    def _packed_step_source_len(self) -> int:
+        """The bounded length of the previous step's tokens (sample_tokens)."""
+        assert self.speculative_config is not None
+        return self.max_num_reqs * (1 + self.speculative_config.num_speculative_tokens)
+
+    def _packed_step_precompiled(
+        self,
+        num_tokens: int,
+        num_reqs: int,
+        num_rejected: torch.Tensor,
+        next_tokens: torch.Tensor,
+    ) -> bool:
+        """Whether `_precompile_packed_spec_decode_step` compiled this call."""
+        return (
+            num_rejected.dtype == torch.int32
+            and next_tokens.shape[0] == self._packed_step_source_len()
+            and (num_tokens, num_reqs, num_rejected.shape[0], next_tokens.dtype)
+            in self._packed_step_compiled
+        )
+
+    # execute_model's grad mode: dynamo guards on it, so an entry compiled with
+    # grad enabled would not serve a step.
+    @torch.no_grad()
+    def _precompile_packed_spec_decode_step(self) -> None:
+        if not (
+            self._packed_step_inputs
+            and self.scheduler_config.async_scheduling
+            and self._is_async_drafter
+            and envs.TPU_FUSED_SPEC_NEXT_INPUTS
+        ):
+            return
+        grid = frozenset(
+            itertools.product(
+                self._verify_step_token_buckets(),
+                self._packed_step_request_buckets(),
+                self.num_reqs_paddings,
+                _PACKED_STEP_SOURCE_DTYPES,
+            )
+        )
+        logger.info("Packed spec-decode step grid: %d shapes", len(grid))
+        with self._precompile_timed("packed spec-decode step inputs"):
+            for num_tokens, num_reqs, rows, source_dtype in grid:
+                layout = spec_decode_step_layout(num_tokens, num_reqs)
+                packed = torch.zeros(layout["substitution_src"].stop, dtype=torch.int32)
+                # Every slot a padding slot (source -1), as the separate
+                # substitution's precompile does.
+                packed[layout["substitution_src"]] = -1
+                source = torch.zeros(self._packed_step_source_len(), dtype=source_dtype)
+                out = build_spec_decode_step_inputs(
+                    packed.to(self.device),
+                    source.to(self.device),
+                    torch.zeros(rows, dtype=torch.int32).to(self.device),
+                    num_tokens,
+                    num_reqs,
+                )
+                synchronize_tensors(out)
+        self._packed_step_compiled = grid
 
     def _flush_disjoint_async_results(self) -> None:
         if self._pre_async_results is None:
@@ -3346,16 +3438,18 @@ class TPUModelRunner(GPUModelRunner):
                 start_index, num_reqs, num_scheduled_tokens_per_req, previous_positions
             )
         )
-        packed_step = self._upload_packed_spec_decode_step(
-            layout_plan,
-            spec_decode_metadata,
-            cur_input_indices,
-            pre_next_tokens_indices,
-            previous_positions,
-            num_scheduled_tokens_per_req,
-            target_num_reqs,
-            max(0, min(rpa_num_decode_reqs - start_index, num_reqs)),
-        )
+        packed_step = None
+        if spec_decode_metadata is not None and self.scheduler_config.async_scheduling:
+            packed_step = self._upload_packed_spec_decode_step(
+                layout_plan,
+                spec_decode_metadata,
+                cur_input_indices,
+                pre_next_tokens_indices,
+                previous_positions,
+                num_scheduled_tokens_per_req,
+                target_num_reqs,
+                max(0, min(rpa_num_decode_reqs - start_index, num_reqs)),
+            )
         if packed_step is not None:
             assert spec_decode_metadata is not None
             seq_lens, query_start_loc, request_distribution = packed_step
@@ -3378,17 +3472,9 @@ class TPUModelRunner(GPUModelRunner):
                 self.position_ids = self.positions_cpu[local_token_slice].to(
                     self.device, non_blocking=True
                 )
-            if use_max_model_len:
-                seq_lens = self.seq_lens_cpu[: self.num_reqs_max_model_len].to(
-                    self.device, non_blocking=True
-                )
-                target_num_reqs = self.num_reqs_max_model_len
-            else:
-                assert self.num_reqs_most_model_len is not None
-                seq_lens = self.seq_lens_cpu[: self.num_reqs_most_model_len].to(
-                    self.device, non_blocking=True
-                )
-                target_num_reqs = self.num_reqs_most_model_len
+            seq_lens = self.seq_lens_cpu[:target_num_reqs].to(
+                self.device, non_blocking=True
+            )
 
             # Async spec: seq_lens/positions were advanced optimistically (every
             # draft from the previous step assumed accepted). Subtract the real
@@ -6695,6 +6781,8 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     synchronize_tensors(out)
                     logger.info("  -- num_tokens: %d, next_len: %d", num_tokens, nlen)
+        # The packed verify step embeds this substitution.
+        self._precompile_packed_spec_decode_step()
 
     def _precompile_rejection_sampler(self) -> None:
         """Warm the spec-decode verify path so it doesn't recompile at runtime.

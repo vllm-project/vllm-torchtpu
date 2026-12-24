@@ -472,8 +472,6 @@ def _build_spec_decode_step_inputs(
     packed: torch.Tensor,
     next_tokens: torch.Tensor,
     num_rejected: torch.Tensor,
-    final_logits_indices: torch.Tensor,
-    target_logits_indices: torch.Tensor,
     num_tokens: int,
     num_reqs: int,
 ) -> tuple[torch.Tensor, ...]:
@@ -494,16 +492,12 @@ def _build_spec_decode_step_inputs(
         field["substitution_src"],
         next_tokens,
     )
-    draft_token_ids = extract_draft_token_ids(
-        input_ids, final_logits_indices, target_logits_indices
-    )
     return (
         input_ids,
         positions,
         seq_lens,
         field["query_start_loc"].clone(),
         field["request_distribution"].clone(),
-        draft_token_ids,
     )
 
 
@@ -514,36 +508,27 @@ def build_spec_decode_step_inputs(
     packed: torch.Tensor,
     next_tokens: torch.Tensor,
     num_rejected: torch.Tensor,
-    final_logits_indices: torch.Tensor,
-    target_logits_indices: torch.Tensor,
     num_tokens: int,
     num_reqs: int,
 ) -> tuple[torch.Tensor, ...]:
     """A verify step's device inputs from one packed upload, as one program.
 
     ``packed`` holds the int32 fields of ``spec_decode_step_layout``. Returns
-    ``(input_ids, positions, seq_lens, query_start_loc, request_distribution,
-    draft_token_ids)``: the step's token ids with the previous step's tokens
-    substituted (``substitute_placeholder_tokens_``), positions and sequence
-    lengths less the previous step's rejected drafts
-    (``subtract_num_rejected_tokens_fused``), the attention bounds, and the
-    drafts the target verifies (``extract_draft_token_ids``). Each equals what
-    those calls give on separately uploaded fields.
+    ``(input_ids, positions, seq_lens, query_start_loc, request_distribution)``:
+    the step's token ids with the previous step's tokens substituted
+    (``substitute_placeholder_tokens_``), positions and sequence lengths less
+    the previous step's rejected drafts (``subtract_num_rejected_tokens_fused``)
+    and the attention bounds. Each equals what those calls give on separately
+    uploaded fields. Its shapes are the token bucket, the request bucket, the
+    previous step's padded request count (``num_rejected``) and the bounded
+    source length (``next_tokens``), which TPUModelRunner precompiles.
     """
     fn = (
         _build_spec_decode_step_inputs_compiled
         if packed.device.type == "tpu"
         else _build_spec_decode_step_inputs
     )
-    return fn(
-        packed,
-        next_tokens,
-        num_rejected,
-        final_logits_indices,
-        target_logits_indices,
-        num_tokens,
-        num_reqs,
-    )
+    return fn(packed, next_tokens, num_rejected, num_tokens, num_reqs)
 
 
 def compute_num_rejected(
