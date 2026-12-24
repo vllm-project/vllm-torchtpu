@@ -3984,7 +3984,7 @@ def test_draft_seed_fused_flag_triggers_compiled_seed(
         scheduler_output=sched,
         next_tokens_device=fake_nt,
     )
-    assert len(compiled_dtypes) == (0 if discard_indices else 1)
+    assert len(compiled_dtypes) == (0 if discard_indices or draft_lengths_none else 1)
     assert torch.equal(fused_ids, eager_ids)
     assert torch.equal(fused_pos, eager_pos)
     assert torch.equal(fused_gather, eager_gather)
