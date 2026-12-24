@@ -1134,6 +1134,23 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         (bind_shared_selection); nothing without a draft bound."""
         sink = getattr(self, "_selection_sink", None)
         if sink is not None:
+            if selected.shape[-1] != sink.shape[-1]:
+                ratio = self.compress_ratio
+                # Compact group IDs [B, token_topk // ratio] (from whole-step
+                # megakernel L47) -> selected_tokens layout [B, token_topk + ratio - 1]
+                # expected by _selection_sink / pooled_qsa_shared_step.
+                offsets = torch.arange(
+                    ratio, dtype=selected.dtype, device=selected.device
+                )
+                tokens = torch.where(
+                    selected[:, :, None] >= 0,
+                    selected[:, :, None] * ratio + offsets,
+                    selected.new_full((), -1),
+                ).reshape(selected.shape[0], -1)
+                pad = sink.shape[-1] - tokens.shape[-1]
+                if pad > 0:
+                    tokens = torch.nn.functional.pad(tokens, (0, pad), value=-1)
+                selected = tokens
             # Both writes go through the donating row update: a slice copy_
             # into the buffer copied all of it every step (~42 us at 8192 rows).
             update_rows_(sink, selected)

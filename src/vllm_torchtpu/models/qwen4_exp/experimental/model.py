@@ -1319,6 +1319,14 @@ class Qwen4ExpBackbone(nn.Module):
         hidden = whole(hidden, positions, query_start_loc, context_lens)
         if getattr(whole, "tail", False):  # VLLM_TPU_MK_WHOLE_L47: L47 ran in the call
             assert not with_pre_last, "wholecheck needs the stock last QSA layer"
+            last_selection = getattr(whole, "last_selection", None)
+            if last_selection is not None:
+                qsa_layers = [
+                    i
+                    for i, layer in enumerate(layers)
+                    if layer.layer_type == "full_attention"
+                ]
+                layers[qsa_layers[-1]].self_attn.write_selection_sink(last_selection)
             mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
             if self.emit_mtp_hidden:
                 return mixed, hidden
