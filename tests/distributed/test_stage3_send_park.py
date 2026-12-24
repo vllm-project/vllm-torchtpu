@@ -102,12 +102,15 @@ def _worker(
     worker._stage3_draining_cancelled_load_logged = set()
     worker._stage3_cancel_receive_error_logged = set()
     worker._stage3_destination_waits = {}
+    worker._stage3_receive_waits = {}
     worker._stage3_reported_sends = set()
     worker._done_sending = set()
     worker._done_recving = set()
     worker._failed_recving = set()
     worker._suppress_done_recving = set()
     worker._reported_recving = set()
+    worker._pending_failed_recving = set()
+    worker._pending_failed_block_ids = set()
     worker._load_block_ids = {}
     worker._stage3_sharded_consumer = lambda: False
     worker._poll_finished = lambda _engine: None
