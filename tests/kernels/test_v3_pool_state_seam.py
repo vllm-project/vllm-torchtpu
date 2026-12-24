@@ -963,7 +963,8 @@ class TestPooledPrefillCheckpoint:
     ):
         """A chunk that resumes from a previous chunk's state exports the
         state after its first `offset` rows, byte for byte, as a resume over
-        only those rows would. A later prefix-cache hit resumes from it."""
+        only those rows would. A later prefix-cache hit resumes from such a
+        checkpoint (test_resume_from_checkpoint_continues_the_sequence)."""
         state_block, ckpt_block = 2, 5
         keys = iter(jax.random.split(jax.random.key(61), 2))
         ssm0 = jax.random.normal(next(keys), (1, N_V, D_K, D_V))
@@ -993,21 +994,23 @@ class TestPooledPrefillCheckpoint:
             distribution=[0, 1, 1],
         )
 
-        ckpt_idx = jnp.array([ckpt_block])
-        ckpt_ssm, ckpt_conv = _read_states(pool_ckpt, ckpt_idx)
-        split_ssm, split_conv = _read_states(pool_split, ckpt_idx)
-        np.testing.assert_array_equal(np.asarray(ckpt_conv), np.asarray(split_conv))
-        np.testing.assert_array_equal(np.asarray(ckpt_ssm), np.asarray(split_ssm))
+        np.testing.assert_array_equal(
+            _mgr_bytes(pool_ckpt, ckpt_block), _mgr_bytes(pool_split, ckpt_block)
+        )
         # The checkpoint is neither the initial nor the final state, so the
         # comparison above cannot pass by reading the wrong block.
-        final_ssm, _ = _read_states(pool_ckpt, jnp.array([state_block]))
+        ckpt_ssm, _ = _read_states(pool_ckpt, jnp.array([ckpt_block]))
+        final_ssm, final_conv = _read_states(pool_ckpt, jnp.array([state_block]))
         for other in (ssm0, final_ssm):
             assert not np.allclose(np.asarray(ckpt_ssm), np.asarray(other), atol=1e-2)
 
         tol = dict(rtol=1e-2, atol=1e-2)
         np.testing.assert_allclose(np.asarray(out_ckpt), np.asarray(out_plain), **tol)
-        plain_ssm, _ = _read_states(pool_plain, jnp.array([state_block]))
+        plain_ssm, plain_conv = _read_states(pool_plain, jnp.array([state_block]))
         np.testing.assert_allclose(np.asarray(final_ssm), np.asarray(plain_ssm), **tol)
+        np.testing.assert_allclose(
+            np.asarray(final_conv), np.asarray(plain_conv), rtol=2e-2, atol=2e-2
+        )
         for mgr in range(self.NUM_MGR):
             if mgr not in (state_block, ckpt_block):
                 np.testing.assert_array_equal(
