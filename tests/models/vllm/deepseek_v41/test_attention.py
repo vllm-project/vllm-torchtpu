@@ -1012,9 +1012,17 @@ def test_should_build_self_contained_o_proj_op_and_enforce_weight_guards(
     with set_current_vllm_config(vcfg):
         layer = DeepseekV41Attention(vcfg, "model.layers.0.attn")
 
-    # process_weights_after_loading: transpose -> idempotent -> reject bad shape.
+    # process_weights_after_loading: reject unflagged bad shape -> transpose ->
+    # idempotent -> reject flagged bad shape.
     _init_attention_weights(layer, seed=5, fp8_wo_a=True)
     orig_w = cast(torch.Tensor, layer.wo_a.weight).detach().clone()
+    layer.wo_a.weight = nn.Parameter(
+        torch.empty((3, 5), dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    with pytest.raises(ValueError, match="expected weight shape"):
+        layer.process_weights_after_loading(torch.bfloat16)
+    layer.wo_a.weight = nn.Parameter(orig_w.clone(), requires_grad=False)
+
     layer.process_weights_after_loading()
     expected_shape = (NUM_HEADS * MAIN_HEAD_DIM // O_GROUPS, O_GROUPS * O_LORA_RANK)
     transposed_w = cast(torch.Tensor, layer.wo_a.weight)
@@ -1063,9 +1071,12 @@ def test_should_build_self_contained_o_proj_op_and_enforce_weight_guards(
     with set_current_vllm_config(vcfg):
         pre_flipped = DeepseekV41Attention(vcfg, "model.layers.1.attn")
     _init_attention_weights(pre_flipped, seed=6, fp8_wo_a=True)
-    pre_w_t = cast(torch.Tensor, pre_flipped.wo_a.weight).detach().t().contiguous()
-    pre_flipped.wo_a.weight = nn.Parameter(pre_w_t.clone(), requires_grad=False)
+    pre_w_untransposed = cast(torch.Tensor, pre_flipped.wo_a.weight).detach().clone()
+    pre_w_t = pre_w_untransposed.t().contiguous()
     setattr(pre_flipped.wo_a, WEIGHT_FLIPPED_ATTR, True)
+    with pytest.raises(ValueError, match="expected weight shape"):
+        pre_flipped.process_weights_after_loading(torch.bfloat16)
+    pre_flipped.wo_a.weight = nn.Parameter(pre_w_t.clone(), requires_grad=False)
     pre_flipped.process_weights_after_loading(torch.bfloat16)
     assert torch.equal(cast(torch.Tensor, pre_flipped.wo_a.weight), pre_w_t)
 
@@ -2936,7 +2947,15 @@ def test_tpu_should_match_cpu_reference_on_physical_tpu7x(
         comp_by_seq: list[torch.Tensor] | None = None
         if lyr.compress_ratio > 0:
             assert topk_cpu is not None
-            assert int((topk_cpu >= 0).sum().item()) > 0
+            for s_idx, (q_start, q_end) in enumerate(((0, 8), (8, 16))):
+                has_valid_sparse = any(
+                    0 <= int(idx) < (pos + 1) // lyr.compress_ratio
+                    for pos, tok in enumerate(range(q_start, q_end))
+                    for idx in topk_cpu[tok].tolist()
+                )
+                assert has_valid_sparse, (
+                    f"{lyr.prefix}: seq {s_idx} had no valid compressed top-K indices"
+                )
             pcr = lyr.paged_cache_rows
             assert pcr is not None and pcr.rope is not None
             raw_cpu = pcr.raw.cpu().reshape(-1, ROW_WORDS)
