@@ -225,18 +225,38 @@ def test_split_queries_keep_sharp_softmaxes_exact():
         np.testing.assert_allclose(out[i], want, atol=5e-3 * np.abs(want).max())
 
 
-def _planes(keys):
-    """``token_keys``' layout of FP8 keys ``[R, topk, 640]``: int32 ``[R, 5, topk / 4,
-    128]``, byte ``k`` of word ``(w, j)`` of plane ``p`` key ``4 w + k``'s lane
-    ``128 p + j``."""
+@pytest.mark.parametrize("heads_per_step", [1, 2])
+def test_absorb_kernel_matches_the_einsum(heads_per_step):
+    # Integer-valued operands, so every sum is exact whatever its order.
+    rng = np.random.default_rng(5)
+    rows, heads = 64, 4
+    query = jnp.asarray(rng.integers(-8, 9, (rows, heads, 256)), jnp.bfloat16)
+    up = jnp.asarray(rng.integers(-8, 9, (512, heads * 256)), jnp.bfloat16)
+    want = sp.absorb_parts_tiles(query, up)
+    with pltpu.force_tpu_interpret_mode():
+        got = sp.absorb_parts_tiles_kernel(query, up.T, heads_per_step=heads_per_step)
+    for a, b in zip(want, got, strict=True):
+        assert a.dtype == b.dtype
+        np.testing.assert_array_equal(
+            np.asarray(a.astype(jnp.float32)), np.asarray(b.astype(jnp.float32))
+        )
+
+
+def _token_keys(keys):
+    """``token_keys``' layout of FP8 keys ``[R, topk, 640]``: int32 latent words
+    ``[R, topk, 128]``, word ``j`` of key ``t`` its lanes ``[4 j, 4 j + 4)``, and
+    int32 rope words ``[R, topk / 8, 128]``, key ``m topk / 8 + i``'s 16 (lanes
+    ``[512, 576)``) at row ``i``, lanes ``[16 m, 16 m + 16)``."""
     rows, topk, _ = keys.shape
-    b = np.asarray(jax.lax.bitcast_convert_type(keys, jnp.uint8))
-    b = b.reshape(rows, topk // 4, 4, 5, 128).transpose(0, 3, 1, 4, 2)
-    return jnp.asarray(np.ascontiguousarray(b).view(np.int32)[..., 0])
+    words = np.asarray(jax.lax.bitcast_convert_type(keys, jnp.uint8)).view(np.int32)
+    rope = words[..., 128:144].reshape(rows, 8, topk // 8, 16).transpose(0, 2, 1, 3)
+    return jnp.asarray(words[..., :128]), jnp.asarray(
+        rope.reshape(rows, topk // 8, 128)
+    )
 
 
 def test_stage_steps_zero_their_keyless_rows():
-    # The stage's layout (query tiles, token_keys' planes, STEP_ROWS rows a step)
+    # The stage's layout (query tiles, token_keys' words, STEP_ROWS rows a step)
     # with keyless rows, whose keys may be unwritten (NaN codes), after live rows
     # of their step; a live row's slots past its count read zero rows.
     rng = np.random.default_rng(3)
@@ -251,14 +271,15 @@ def test_stage_steps_zero_their_keyless_rows():
         codes[r, counts[r] :] = 0x7F if counts[r] == 0 else 0
     keys = jax.lax.bitcast_convert_type(jnp.asarray(codes), jnp.float8_e4m3fn)
     nope = (rng.standard_normal((heads, rows, 512)) * 0.1).astype(np.float32)
-    rope = np.zeros((rows // sp.TILE_ROWS, heads, sp.TILE_ROWS, 128), np.float32)
-    rope[..., :64] = jnp.asarray(
-        rng.standard_normal(rope[..., :64].shape) * 0.1
+    # The query tiles' nope and zero lanes hold values the rope part must not read.
+    query = jnp.asarray(
+        rng.standard_normal((rows // sp.TILE_ROWS, heads, sp.TILE_ROWS, 256)) * 0.1
     ).astype(jnp.bfloat16)
+    rope = np.asarray(query[..., 128:192].astype(jnp.float32))
     with pltpu.force_tpu_interpret_mode():
         out = sp.mla_sparse_rows(
-            (jnp.asarray(nope), jnp.asarray(rope)),
-            _planes(keys),
+            (jnp.asarray(nope), query),
+            _token_keys(keys),
             jnp.asarray(counts),
             rows=sp.STEP_ROWS,
             tiles=True,
@@ -272,41 +293,43 @@ def test_stage_steps_zero_their_keyless_rows():
             continue
         kr = k[r, : counts[r]]
         logits = nope[:, r] @ kr[:, :512].T
-        logits += rope[r // sp.TILE_ROWS, :, r % sp.TILE_ROWS, :64] @ kr[:, 512:576].T
+        logits += rope[r // sp.TILE_ROWS, :, r % sp.TILE_ROWS] @ kr[:, 512:576].T
         p = np.exp2(logits - logits.max(axis=1, keepdims=True))
         want = (p @ kr[:, :512]) / p.sum(axis=1, keepdims=True)
         np.testing.assert_allclose(out[r], want, atol=5e-3 * np.abs(want).max())
 
 
 def _token_table(rows):
-    """``token_rows_table``'s layout of FP8 rows ``[R, 640]`` (as uint8): latent
-    rows ``[R, 128]`` and rope units ``[R / 4, 64]`` as int32 byte planes."""
+    """``token_rows_table``'s layout of FP8 rows ``[R, 640]`` (as uint8): int32
+    ``[R * 9 / 8, 128]``, each token's latent words in one row, then each
+    eight tokens' rope words in one row."""
     count = rows.shape[0]
-    latent = rows[:, :512].reshape(count, 4, 128).transpose(0, 2, 1)
-    rope = rows[:, 512:576].reshape(count // 4, 4, 4, 16).transpose(0, 1, 3, 2)
-    return (
-        np.ascontiguousarray(latent).view(np.int32).reshape(count, 128),
-        np.ascontiguousarray(rope).view(np.int32).reshape(count // 4, 64),
-    )
+    words = np.ascontiguousarray(rows[:, :576]).view(np.int32)
+    return np.concatenate((words[:, :128], words[:, 128:].reshape(count // 8, 128)))
 
 
 def test_token_table_of_a_pushed_table_writes_only_its_window():
-    rows, window, used = 2048, 96, 700
+    rows, window, used = 2048, 128, 700
     rng = np.random.default_rng(0)
     table = rng.integers(0, 120, (rows, 640), dtype=np.uint8)
     fp8 = jax.lax.bitcast_convert_type(jnp.asarray(table), jnp.float8_e4m3fn)
     with pltpu.force_tpu_interpret_mode():
-        latent, rope = sp.token_rows_table(fp8, fp8[rows - window :], used)
+        tokens = sp.token_rows_table(fp8, fp8[rows - window :], used)
         # A pushed table: its used rows written, the window's rows not yet.
         pushed = (
-            latent.at[rows - window :].set(0),
-            rope.at[(rows - window) // 4 :].set(0),
+            tokens.at[rows - window : rows]
+            .set(0)
+            .at[(rows + (rows - window) // 8) :]
+            .set(0)
         )
         again = sp.token_rows_table(pushed, fp8[rows - window :], used)
     written = -(-used // 512) * 512
     for part in (slice(0, written), slice(rows - window, rows)):
-        want_latent, want_rope = _token_table(table[part])
-        quarter = slice(part.start // 4, part.stop // 4)
-        for got_latent, got_rope in ((latent, rope), again):
-            np.testing.assert_array_equal(np.asarray(got_latent)[part], want_latent)
-            np.testing.assert_array_equal(np.asarray(got_rope)[quarter, :64], want_rope)
+        want = _token_table(table[part])
+        latent = slice(part.start, part.stop)
+        rope = slice(rows + part.start // 8, rows + part.stop // 8)
+        for got in (tokens, again):
+            got = np.asarray(got)
+            np.testing.assert_array_equal(
+                np.concatenate((got[latent], got[rope])), want
+            )

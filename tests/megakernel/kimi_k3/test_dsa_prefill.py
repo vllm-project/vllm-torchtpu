@@ -522,13 +522,21 @@ def test_stage_group_and_final_ops_trace(monkeypatch, k31):
             )
         else:
             op = prefill_stage.make_stage_group4(mesh, **options)
+            own = {
+                name: spec((n, *mla[name].shape[2:]))
+                for name in prefill_stage.MLA_LAYER_FAMILIES
+            }
+            own.update(
+                (name, spec((n, *mla[source].shape[:1:-1])))
+                for name, source in prefill_stage.MLA_LAYER_TRANSPOSED.items()
+            )
             out = jax.eval_shape(
                 op,
                 prefix,
                 snapshots,
                 common,
                 {},
-                mla,
+                {**mla, **own},
                 {},
                 kda,
                 states,

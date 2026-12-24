@@ -240,6 +240,8 @@ class StagePrefillProgram:
         # Each window's ops as run dispatches them.
         self._prepared: dict[int, dict[str, PreparedOp]] = {}
         self._groups: dict[int, torch.Tensor] = {}
+        # _group_weights' per MLA slot, built by load_weights.
+        self._group_operands: dict[int, list[torch.Tensor]] = {}
         self._index_slots: dict[int, torch.Tensor] = {}
         self._one: torch.Tensor | None = None
         self._zero_ops: dict[int, Any] = {}
@@ -261,6 +263,7 @@ class StagePrefillProgram:
             iterator = itertools.chain(iterator, self._synthetic_indexer())
         elif self.dsa is not None:
             iterator = itertools.chain(iterator, self._presharded_indexer(presharded))
+        self._group_operands.clear()
         stats = stream_to_device(iterator, store)
         for group, names in self.names.items():
             missing = [n for n in names if n not in self.weights.get(group, {})]
@@ -269,6 +272,11 @@ class StagePrefillProgram:
                     f"K3 prefill stage: missing {group} weights {missing}"
                 )
         materialize(self.weights["moe"]["expert_ds"])
+        mla_first = self.plan["slots"]["mla"][0]
+        self._group_operands = {
+            group - mla_first: self._layer_operands(group - mla_first)
+            for group in self.plan["groups"]
+        }
         if self.rank == 0:
             logger.info(
                 "K3 prefill stage %d: core 0 weights resident (%.1f GiB) in %.1f s; "
@@ -307,6 +315,31 @@ class StagePrefillProgram:
 
     def _flat(self, *groups: str) -> list[torch.Tensor]:
         return [self.weights[g][n] for g in groups for n in self.names[g]]
+
+    def _group_weights(self, slot: int) -> list[torch.Tensor]:
+        """The weight operands of the group op whose MLA layer is at the
+        stage's MLA family slot ``slot``: ``group_weights``' families, those in
+        :data:`prefill_stage.MLA_LAYER_FAMILIES` the layer's own (``[n, ...]``,
+        copied out of the stack), then the layer's
+        :data:`prefill_stage.MLA_LAYER_TRANSPOSED`, all made by :meth:`load_weights`."""
+        return self._group_operands[slot]
+
+    def _layer_operands(self, slot: int) -> list[torch.Tensor]:
+        """:meth:`_group_weights` of ``slot``, its copies and transposes
+        materialized: a step's group ops then take only finished buffers."""
+        own = self._stage_kernels.MLA_LAYER_FAMILIES
+        copies = {n: self.weights["mla"][n][:, slot].contiguous() for n in own}
+        transposed = [
+            self.weights["mla"][n][:, slot].transpose(1, 2).contiguous()
+            for n in self._stage_kernels.MLA_LAYER_TRANSPOSED.values()
+        ]
+        for tensor in (*copies.values(), *transposed):
+            materialize(tensor)
+        return [
+            copies[n] if g == "mla" and n in own else self.weights[g][n]
+            for g in self.group_weights
+            for n in self.names[g]
+        ] + transposed
 
     def _unflat(self, args, *groups: str) -> tuple[dict, list]:
         out, index = {}, 0
@@ -376,13 +409,16 @@ class StagePrefillProgram:
                     *args,
                 ) = args
                 index, args = tuple(args[:index_operands]), args[index_operands:]
-                w, _ = self._unflat(args, *self.group_weights)
+                w, transposed = self._unflat(args, *self.group_weights)
+                own = dict(
+                    zip(stage_kernels.MLA_LAYER_TRANSPOSED, transposed, strict=True)
+                )
                 prefix, blocks, kda_state, mla_state, routes, *tap = builder(
                     prefix,
                     blocks,
                     w["common"],
                     w["kda"],
-                    {**w["mla"], **w.get("dsa", {})},
+                    {**w["mla"], **own, **w.get("dsa", {})},
                     w["moe"],
                     (rec, hist, rec_at, hist_at),
                     mla_state,
@@ -407,6 +443,7 @@ class StagePrefillProgram:
             + (replicated,) * 2
             + index_specs
             + (sharded,) * self._count(*self.group_weights)
+            + (sharded,) * len(stage_kernels.MLA_LAYER_TRANSPOSED)
         )
         for key, first in (("group", False), ("group_first", True)):
             if first and plan["groups"][0] != 0:
@@ -707,7 +744,7 @@ class StagePrefillProgram:
                 arena_desc,
                 arena_count,
                 *(indexed[mla] if indexed else ()),
-                *self._flat(*self.group_weights),
+                *self._group_weights(group - self.plan["slots"]["mla"][0]),
             )
             prefix, blocks, kda_state = outputs[0], outputs[1], outputs[2:6]
             mla_state = outputs[6 : 6 + len(mla_state)]
@@ -1154,7 +1191,7 @@ class KimiPrefillStage:
             calls.append(
                 CompileCall(program._zero_op(window), (i32(1),), {}, priority=count)
             )
-            group_weights = program._flat(*program.group_weights)
+            group_weights = program._group_weights(0)
             for key in ("group_first", "group"):
                 if key not in ops:
                     continue

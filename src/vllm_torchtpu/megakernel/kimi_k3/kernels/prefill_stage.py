@@ -617,6 +617,22 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5,
 
 
 MLA_PACKED = 2176  # gathered lanes: query latent 1536, compressed KV 576, padding
+# Windows whose sparse rows absorb their queries in mla_sparse_prefill's Pallas kernel: those where it
+# replays XLA's MXU program for the einsum at 96 heads a rank (compared in deviceless tpu7x LLO, libtpu
+# 0.0.50; recheck after a compiler upgrade or a head count change).
+MLA_ABSORB_KERNEL_WINDOWS = frozenset({8192})
+MLA_ABSORB_HEADS = 2  # heads per step of that kernel
+# Windows whose sparse rows take W_UV's product in mla_sparse_prefill.value_up_kernel at 1024 rows a rank:
+# those where it sums K as XLA's fusion of the einsum does on device at 96 heads (found by an on-device
+# comparison of replayed orders against the fusion's outputs, libtpu 0.0.50; recheck after a compiler upgrade).
+MLA_VALUE_KERNEL_WINDOWS = frozenset({8192})
+# MLA families the stage group ops take as their layer's own weight (``[n, ...]``), not stacked: the
+# attention's cond takes them as operands, and a slice of a stacked family is copied out for it.
+MLA_LAYER_FAMILIES = ("m_qb", "m_kb")
+# Layer-own weights the stage group ops also take, each a family's transpose (made once per layer): the
+# up-projection as the absorb and W_UV kernels read it (``[n, 96 * 256, 512]``), which XLA would otherwise
+# relay out from ``m_kb`` (25 MB) in every MLA layer.
+MLA_LAYER_TRANSPOSED = {"m_kb_t": "m_kb"}
 
 
 def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, segment_desc, length, positions,
@@ -747,7 +763,7 @@ def _stage_mla_output(attended, gate, w, prefix, length, rows, stripe, n, latent
 
 
 def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile=256, eps=1e-5,
-                         dsa=None, rope_probe=False, debug=False):
+                         dsa=None, rope_probe=False, debug=False, layer_families=()):
     """One MLA layer of a stage with row-local projections: each rank
     normalizes its rows and projects them to the query and KV latents and
     through the output gate of all 96 heads; an all-gather of the latents
@@ -767,6 +783,11 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
     (``[1]``); the attention keeps each row's ``dsa.index_topk`` best keys
     (``_dsa_selection``).
 
+    ``layer_families``: the names whose ``families`` are the layer's own
+    (``[n, ...]``, ``slot`` not applied), the others stacked (``[n, L, ...]``).
+    ``families`` may also hold the layer's own ``m_kb_t``
+    (:data:`MLA_LAYER_TRANSPOSED`), which the absorb and W_UV kernels then read.
+
     ``debug`` (with ``dsa``; for checks) adds a last output, a dict of this
     rank's values, each with a leading rank dim: its rows' ``q``, ``w`` and
     ``scores`` with every candidate's ``keys`` (``_dsa_selection``), the
@@ -785,6 +806,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
     mixture = k.make_mixture_norm_sp(mesh, seq_len=seq_len, eps=eps)
     fields = dict(zip(k.MLA_FAMILIES, k.MLA_FIELD_NAMES, strict=True))
     names = k.MLA_FAMILIES + (() if dsa is None else STAGE_DSA_FAMILIES)
+    value_kernel = n == 8 and seq_len in MLA_VALUE_KERNEL_WINDOWS
 
     def rows_attention(w, projections, x, query_latent, latent, real, window_keys, pool, group_ids,
                        group_desc, arena_desc, arena_count, length, index_cache, gathered_index):
@@ -795,6 +817,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
         index pages when already gathered (``run``'s ``index_pages``), else empty."""
         heads = projections.query_up_projection.shape[-1] // 256 // n
         first = jax.lax.axis_index("k3_sp") * heads
+        up_t = w.get("m_kb_t")  # None: the kernels transpose key_value_up_projection
         up = jax.lax.dynamic_slice_in_dim(projections.key_value_up_projection, first * 256, heads * 256, axis=1)
         flat = mla_sparse_prefill.table_extra(seq_len)
         page_tokens = pool.shape[-3] * pool.shape[-2]
@@ -827,6 +850,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                                                     capacity=prefix_capacity, page_tokens=page_tokens)
             desc5 = seg[:5 * segments]
             context = jnp.max(desc5[4 * segments:] + desc5[segments:2 * segments])
+            flash = context <= dense_below  # the masked flash's windows (with dense): they push no pages
             choice = config.dsa_prefill_exchange if jax.default_backend() == "tpu" else "off"
             pushed, keys = None, window_keys
             if choice == "auto":
@@ -835,7 +859,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 # their collectives, and before the selection); no pages for a window the masked flash takes.
                 pages = jnp.sum(every[:, segments:], axis=1) // page_tokens
                 if dense and dense_below:
-                    pages = jnp.where(context <= dense_below, 0, pages)
+                    pages = jnp.where(flash, 0, pages)
                 ids0, index_pages, keys = jax.lax.optimization_barrier((ids0, index_pages, keys))
                 pages, table, sems = dsa_prefix_exchange.start_push(pool, ids0, every, pages, count=segments,
                                                                     capacity=prefix_capacity, extra=flat)
@@ -849,12 +873,9 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 mla_sparse_prefill.attend_rows, window_latent=jnp.where(real[0], latent, 0),
                 key_value_up=projections.key_value_up_projection, order=order,
                 capacity=prefix_capacity, gather=_sparse_gather_to, runs=segments * n, compact=compact,
-                rows=mla_sparse_prefill.STEP_ROWS)
+                rows=mla_sparse_prefill.STEP_ROWS, value_kernel=value_kernel, key_value_up_t=up_t)
             words, transposed = _sparse_words(select, desc5, length, positions=positions, segments=segments,
                                               seq_len=seq_len, capacity=prefix_capacity)
-            if pushed is not None:
-                table, words = jax.lax.optimization_barrier((pushed[1], words))
-                pushed = dsa_prefix_exchange.finish_push(pool, (pushed[0], table, pushed[2]))
 
             def exchanged_prefix(spans):
                 """The cached latents this rank's rows selected (``dsa_prefix_exchange``), their ``prefix`` and
@@ -881,18 +902,27 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             def sparse_rows(_, exchange=False):
                 own = (k._dot(query_latent, projections.query_up_projection) * k.SCALE_LOG2).astype(jnp.bfloat16)
                 spans = mla_sparse_prefill.row_spans(desc5, length, positions, count=segments)
-                prefix = used = None
+                prefix = used = ready = None
                 if exchange:
                     table, prefix, used = exchanged_prefix(spans)
                 elif pushed is not None:
-                    table, used = pushed, order[0] * page_tokens
+                    # Waited for after the compaction; a masked-flash window pushed no pages, so has none to wait for.
+                    table, used = pushed[1], order[0] * page_tokens
                     prefix = dsa_prefix_exchange.everything(prefix_capacity)
+
+                    def ready(table):
+                        return dsa_prefix_exchange.finish_push(pool, (pushed[0], table, pushed[2]))
                 else:
                     table = k.gathered_prefix_pages(pool, ids0, desc0, tables, "k3_sp", count=segments,
                                                     capacity=prefix_capacity, flat_extra=flat, every=every)[0]
-                return token(own.reshape(rows, -1, 256), pages=table, select=words, transposed=transposed,
+                query = own.reshape(rows, -1, 256)
+                if seq_len in MLA_ABSORB_KERNEL_WINDOWS:
+                    query = mla_sparse_prefill.absorb_parts_tiles_kernel(
+                        query, projections.key_value_up_projection.T if up_t is None else up_t,
+                        heads_per_step=MLA_ABSORB_HEADS)
+                return token(query, pages=table, select=words, transposed=transposed,
                              words_as_written=True, spread_empty=True, compact_cost=True, spans=spans,
-                             prefix=prefix, used_rows=used, query_tiles=True, scan=True).reshape(rows, -1)
+                             prefix=prefix, used_rows=used, query_tiles=True, scan=True, ready=ready).reshape(rows, -1)
 
             def sparse_any(_):
                 """Exchanges the selected latents at dsa_prefill_exchange "on", every rank's pages at "off", and at
@@ -929,7 +959,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 attended = jax.lax.all_to_all(attended, "k3_sp", 0, 0)
                 return attended.transpose(1, 0, 2).reshape(rows, n * heads * 128)
 
-            return jax.lax.cond(context <= dense_below, dense_rows, sparse_any, None)
+            return jax.lax.cond(flash, dense_rows, sparse_any, None)
 
         # The first arena group's pass at the top level, as one arena runs it (the window's own operands then);
         # each further group in its own cond (not a loop: inside a loop body the SparseCore gathers'
@@ -966,7 +996,8 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
         # Each arena group's prefix operands; the first group's alone where one arena holds the window.
         group_ids, group_desc = ids[0], desc[0]
         ids, desc = ids[:, 0], desc[:, 0]
-        w = {fields.get(name, name): jax.lax.dynamic_index_in_dim(value[0], slot[0], keepdims=False)
+        w = {fields.get(name, name): value[0] if name in layer_families
+             else jax.lax.dynamic_index_in_dim(value[0], slot[0], keepdims=False)
              for name, value in families.items()}
         projections = k.ProjectionWeights(*(w[name] for name in k._PROJECTION_NAMES))
         x = hidden[0]
@@ -1101,7 +1132,8 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
         (``_index_page_ring``) ahead of the layer; empty to gather them here."""
         (pool,) = arena.pools
         hidden = mixture(prefix, blocks, folded, norm, active)
-        families = {name: families[name] for name in names}
+        families = {name: families[name] for name in names
+                    + tuple(name for name in MLA_LAYER_TRANSPOSED if name in families)}
         if (dsa is None) != (not index_cache):
             raise ValueError("the stage MLA layer takes an index-key cache exactly with dsa")
         if index_pages and (debug or k._config().mla_sparse_prefill != "rows"):
@@ -1260,6 +1292,84 @@ def _put_state(family, state, slot):
         family, state[:, None], (0, slot, *([0] * (family.ndim - 2))))
 
 
+MLA_LATENT_STATE_ROWS = 256  # window rows per transposed piece of the MLA latent state write
+
+
+def _mla_latent_state_kernel(slot_ref, latent_hbm, state_in, state_hbm, rows_in, rows_out, sems):
+    """Write ``latent_hbm`` (``[T, width]``) transposed into slot ``slot_ref[0]``
+    of ``state_hbm`` (``[1, slots, width, T]``, ``state_in``'s buffer), one
+    ``MLA_LATENT_STATE_ROWS``-row piece at a time, loads and stores two deep."""
+    del state_in
+    rows = MLA_LATENT_STATE_ROWS
+    pieces = latent_hbm.shape[0] // rows
+    slot = slot_ref[0]
+
+    def load(i):
+        return pltpu.make_async_copy(latent_hbm.at[pl.ds(i * rows, rows)], rows_in.at[i % 2], sems.at[0, i % 2])
+
+    def store(i):
+        return pltpu.make_async_copy(rows_out.at[i % 2], state_hbm.at[0, slot, :, pl.ds(i * rows, rows)],
+                                     sems.at[1, i % 2])
+
+    load(0).start()
+
+    @pl.loop(0, pieces)
+    def _(i):
+        load(i).wait()
+        pl.when(i + 1 < pieces)(load(i + 1).start)
+        pl.when(i >= 2)(store(i - 2).wait)
+        rows_out[i % 2] = rows_in[i % 2].T
+        store(i).start()
+
+    for i in range(max(pieces - 2, 0), pieces):
+        store(i).wait()
+
+
+def make_mla_latent_state_put(mesh, *, seq_len):
+    """``put(family, latent, slot)``: ``_put_state(family, latent, slot)`` for
+    the stage's MLA latents (``family`` ``[n, slots, seq_len, width]``,
+    ``latent`` ``[n, seq_len, width]``, ``slot`` an index; TPU only). On TPU
+    the family's buffer keeps the window minor (``width`` 576 is no multiple
+    of 128), so its ``[.., width, seq_len]`` view is the same buffer and a
+    kernel transposes the latents straight into it, where XLA transposes them
+    into a fresh buffer and copies that into the family's."""
+    if seq_len % MLA_LATENT_STATE_ROWS:
+        raise ValueError(f"the MLA latent state write takes windows of whole {MLA_LATENT_STATE_ROWS}-row pieces")
+
+    def local(family, latent, slot):
+        view = jnp.swapaxes(family, 2, 3)
+        width = view.shape[2]
+        hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+        view = pl.pallas_call(
+            _mla_latent_state_kernel,
+            out_shape=jax.ShapeDtypeStruct(view.shape, view.dtype),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                in_specs=(hbm, hbm),
+                out_specs=hbm,
+                scratch_shapes=(
+                    pltpu.VMEM((2, MLA_LATENT_STATE_ROWS, width), view.dtype),
+                    pltpu.VMEM((2, width, MLA_LATENT_STATE_ROWS), view.dtype),
+                    pltpu.SemaphoreType.DMA((2, 2)),
+                ),
+            ),
+            input_output_aliases={2: 0},
+            name="kimi_prefill_stage_mla_latent_state",
+        )(jnp.clip(slot, 0, view.shape[1] - 1), latent[0], view)
+        return jnp.swapaxes(view, 2, 3)
+
+    sharded = P("k3_sp")
+    put = jax.shard_map(local, mesh=mesh, in_specs=(sharded, sharded, P()), out_specs=sharded, check_vma=False)
+    return lambda family, latent, slot: put(family, latent, _scalar(slot))
+
+
+def _put_mla_states(states, updates, slot, put_latents):
+    """``_put_state`` of each MLA state family, the latents (the first) by ``put_latents``."""
+    latents, *rest = states
+    return (put_latents(latents, updates[0], slot),
+            *(_put_state(family, update, slot) for family, update in zip(rest, updates[1:], strict=True)))
+
+
 def _scalar(value):
     return jnp.asarray([value], jnp.int32)
 
@@ -1300,6 +1410,9 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
     route count of its MoE layers (``[n]``); with ``tap_offset``, then the
     residual stream entering layer ``4g + tap_offset`` (a DSpark aux layer;
     offset 0: the group's input ``prefix``).
+    ``mla_families``' :data:`MLA_LAYER_FAMILIES` and :data:`MLA_LAYER_TRANSPOSED`
+    are the group's MLA layer's own (``[n, ...]``), the others stacked as the
+    stage's.
     With ``dsa`` (``make_mla_layer_stage``), ``mla_families`` also hold the
     indexer's, ``mla_state`` is ``(latents, key bytes, exponents)`` and
     ``run`` takes ``index_cache``, the index-key cache and the MLA layer's slot.
@@ -1319,8 +1432,10 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
     kda_in_place = make_kda_layer_stage(mesh, seq_len=seq_len, segments=segments, in_place=True)
     mla = make_mla_layer_stage(mesh, seq_len=seq_len, flash_tile=mla_flash_tile,
                                segments=segments, prefix_capacity=prefix_capacity, dsa=dsa,
-                               rope_probe=rope_probe)
+                               rope_probe=rope_probe,
+                               layer_families=MLA_LAYER_FAMILIES + tuple(MLA_LAYER_TRANSPOSED))
     moe = _stage_moe(mesh, seq_len, moe_path)
+    put_latents = make_mla_latent_state_put(mesh, seq_len=seq_len)
     config = k._config()
     index_ring = (dsa is not None and config.mla_sparse_prefill == "rows" and config.prefill_moe_v2
                   and moe_path == "fused" and seq_len <= 8192)
@@ -1378,8 +1493,7 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
                     prefix, blocks, attn_res, attn_norm, attn_active, mla_families,
                     segment_desc, length, _scalar(slot), arena, index_cache, arena_groups, index_pages,
                 )
-                mla_cache = tuple(_put_state(family, update, slot)
-                                  for family, update in zip(mla_cache, updates, strict=True))
+                mla_cache = _put_mla_states(mla_cache, updates, slot, put_latents)
             ffn_input = mixture(
                 after_attention, blocks, _choose(common["mlp_res"], index - layer_lo),
                 _choose(common["ffn_norm"], index - layer_lo),
@@ -1420,6 +1534,7 @@ def make_stage_final(mesh, *, seq_len, segments, prefix_capacity, slots, mla_fla
                                segments=segments, prefix_capacity=prefix_capacity, dsa=dsa,
                                rope_probe=rope_probe)
     moe = _stage_moe(mesh, seq_len, moe_path)
+    put_latents = make_mla_latent_state_put(mesh, seq_len=seq_len)
     logits_op = k.make_prefill_logits_sp(mesh, seq_len=seq_len, layers=93, segments=segments)
     layer = 92 - slots["layer"][0]
     mla_slot, moe_slot = 23 - slots["mla"][0], 91 - slots["moe"][0]
@@ -1431,8 +1546,7 @@ def make_stage_final(mesh, *, seq_len, segments, prefix_capacity, slots, mla_fla
             prefix, blocks, _choose(common["attn_res"], layer), _choose(common["attn_norm"], layer),
             active, mla_families, segment_desc, length, _scalar(mla_slot), arena, index_cache, arena_groups,
         )
-        mla_state = tuple(_put_state(family, update, mla_slot)
-                          for family, update in zip(mla_state, updates, strict=True))
+        mla_state = _put_mla_states(mla_state, updates, mla_slot, put_latents)
         ffn_input = mixture(after_attention, blocks, _choose(common["mlp_res"], layer),
                             _choose(common["ffn_norm"], layer), active)
         prefix, routes = moe(ffn_input, after_attention, moe_families, length, _scalar(moe_slot))
