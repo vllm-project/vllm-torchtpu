@@ -80,9 +80,10 @@ Qwen3.8-2.4T, and so do every other model and the PCP prefills.
 ## Experimental kernel copies
 
 `experimental/kernels/` holds the Qwen3.8-2.4T decode profile's kernels:
-copies of shared kernels with that profile's changes (`batched_rpa/` from
-`kernels/experimental/batched_rpa`, `barrier.py` from
-`kernels/collectives/util.py`) and the kernels only this folder runs.
+copies of shared kernels with that profile's changes (`gdn/` from
+`kernels/gdn/v3`, `batched_rpa/` from `kernels/experimental/batched_rpa`,
+`barrier.py` from `kernels/collectives/util.py`) and the kernels only this
+folder runs.
 The shared originals keep main's code, and only the profile's shared features
 reach the copies.
 
