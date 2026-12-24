@@ -575,19 +575,43 @@ def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, seg
     return selection
 
 
-def _gathered_index_pages(index_cache, ids, desc, tables, *, count, capacity, page_tokens):
-    """``gathered_prefix_pages`` of the index-key cache ``index_cache`` (``[blocks, L, split * rows, 128]``,
-    ``rows`` a page's key and exponent rows; and the layer's slot) at its layer: ``[pages, rows, 128]``. The
-    pages are read from the whole cache, ``ids`` renamed to the layer's: slicing the layer out first copies
-    it whole."""
+def _layer_index_pages(index_cache, ids, page_tokens):
+    """The index-key cache ``index_cache`` (``[blocks, L, split * rows, 128]``, ``rows`` a page's key and
+    exponent rows; and the layer's slot) as pages ``[pages, rows / 4, 4, 128]``, and ``ids`` (``[..., 1 + P]``:
+    a count, then pages) renamed to the layer's: slicing the layer out first copies it whole."""
     cache, slot = index_cache
     rows = page_tokens + dsa_cache.SCALE_ROWS
     layers, split = cache.shape[1], cache.shape[2] // rows
-    pages = ids[1:]  # ids[0] is the count
-    ids = jnp.concatenate((ids[:1], (pages // split * layers + slot[0]) * split + pages % split))
-    gathered, _ = k.gathered_prefix_pages(cache.reshape(-1, rows // 4, 4, 128), ids, desc, tables, "k3_sp",
+    pages = ids[..., 1:]  # ids[..., 0] is the count
+    ids = jnp.concatenate((ids[..., :1], (pages // split * layers + slot[0]) * split + pages % split), axis=-1)
+    return cache.reshape(-1, rows // 4, 4, 128), ids
+
+
+def _gathered_index_pages(index_cache, ids, desc, tables, *, count, capacity, page_tokens):
+    """``gathered_prefix_pages`` of the index-key cache at its layer (``_layer_index_pages``): ``[pages, rows,
+    128]``."""
+    pool, ids = _layer_index_pages(index_cache, ids, page_tokens)
+    gathered, _ = k.gathered_prefix_pages(pool, ids, desc, tables, "k3_sp",
                                           count=count, capacity=capacity, page_tokens=page_tokens)
-    return gathered.reshape(-1, rows, 128)
+    return gathered.reshape(-1, page_tokens + dsa_cache.SCALE_ROWS, 128)
+
+
+def _index_page_ring(index_cache, ids, local, *, count, page_tokens):
+    """The operands of the index pages' all-gather as ``prefix_page_ring.PageRing`` runs it (inside ``shard_map``):
+    ``(counts [groups, ranks], ids [groups, 1 + P], pool)`` of every arena group (``ids``/``local``: this
+    rank's ``[1, groups, ...]``), as ``_gathered_index_pages`` gathers each group's."""
+    pool, ids = _layer_index_pages(index_cache, ids[0], page_tokens)
+    every = jax.lax.all_gather(local[0], "k3_sp")  # [ranks, groups, 2 * count]: bases, token counts
+    counts = jnp.sum(every[:, :, count:], axis=2).T // page_tokens
+    return counts.astype(jnp.int32), ids.astype(jnp.int32), pool
+
+
+def _arena_prefix(arena, arena_groups):
+    """Each arena group's prefix pages and bases, ``[ranks, groups, ...]``: the window's own where one arena
+    holds it."""
+    if arena_groups is None:
+        return arena.ids[:, None], arena.local[:, None]
+    return arena.ids, arena.local
 
 
 def _sparse_gather_to(table, index, end):
@@ -659,11 +683,12 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
     names = k.MLA_FAMILIES + (() if dsa is None else STAGE_DSA_FAMILIES)
 
     def rows_attention(w, projections, x, query_latent, latent, real, window_keys, pool, group_ids,
-                       group_desc, arena_desc, arena_count, length, index_cache):
+                       group_desc, arena_desc, arena_count, length, index_cache, gathered_index):
         """``KernelConfig.mla_sparse_prefill`` "rows": this rank's rows at every head over their selected
         tokens, ``[rows, 96 * 128]``. Each of the ``arena_count`` arena groups (``arena_desc``: the group's
         sequences, the others without rows; ``group_ids``/``group_desc``: this rank's prefix pages of them)
-        holds at most one prefix arena; with one group it is the window's own."""
+        holds at most one prefix arena; with one group it is the window's own. ``gathered_index``: each group's
+        index pages when already gathered (``run``'s ``index_pages``), else empty."""
         heads = projections.query_up_projection.shape[-1] // 256 // n
         first = jax.lax.axis_index("k3_sp") * heads
         up = jax.lax.dynamic_slice_in_dim(projections.key_value_up_projection, first * 256, heads * 256, axis=1)
@@ -685,13 +710,17 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             new_value = jax.lax.dynamic_slice_in_dim(new_value, first, heads, axis=0)
             return query, new_key, new_value
 
-        def attend(seg, ids0, desc0, dense):
-            """The rows over one arena: its sequences' descriptor ``seg`` and this rank's prefix pages."""
+        def attend(seg, ids0, desc0, dense, g):
+            """The rows over one arena (group ``g``): its sequences' descriptor ``seg`` and this rank's prefix
+            pages."""
             every = jax.lax.all_gather(desc0, "k3_sp")
             order = k.prefix_page_order(every, count=segments, page_tokens=page_tokens, slots=ids0.shape[0],
                                         capacity=prefix_capacity)
-            index_pages = _gathered_index_pages(index_cache, ids0, desc0, tables, count=segments,
-                                                capacity=prefix_capacity, page_tokens=page_tokens)
+            if gathered_index:
+                index_pages = gathered_index[g][0].reshape(-1, page_tokens + dsa_cache.SCALE_ROWS, 128)
+            else:
+                index_pages = _gathered_index_pages(index_cache, ids0, desc0, tables, count=segments,
+                                                    capacity=prefix_capacity, page_tokens=page_tokens)
             desc5 = seg[:5 * segments]
             context = jnp.max(desc5[4 * segments:] + desc5[segments:2 * segments])
             choice = config.dsa_prefill_exchange if jax.default_backend() == "tpu" else "off"
@@ -802,11 +831,11 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
         # each further group in its own cond (not a loop: inside a loop body the SparseCore gathers'
         # loop-dependent bounds reach them as scalars; passes inside conds share their buffers), its rows
         # taking its result (each row reads only its own sequence's prefix).
-        mine = attend(arena_desc[0], group_ids[0], group_desc[0], True)
+        mine = attend(arena_desc[0], group_ids[0], group_desc[0], True, 0)
 
         def visit(merged, g):
             seg = arena_desc[g]
-            part = attend(seg, group_ids[g], group_desc[g], False)
+            part = attend(seg, group_ids[g], group_desc[g], False, g)
             inside = jnp.zeros((rows,), bool)
             for s in range(segments):
                 inside = inside | ((positions >= seg[s]) & (positions < seg[s] + seg[segments + s]))
@@ -828,7 +857,8 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
         return gathered.swapaxes(0, 1).reshape(seq_len, *values.shape[1:])
 
     def local(hidden, prefix, families, segment_desc, length, slot, pool, ids, desc, arena_desc, arena_count,
-              *index_cache):
+              *index_operands):
+        index_cache, gathered_index = index_operands[:2], index_operands[2:]
         # Each arena group's prefix operands; the first group's alone where one arena holds the window.
         group_ids, group_desc = ids[0], desc[0]
         ids, desc = ids[:, 0], desc[:, 0]
@@ -859,7 +889,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             (packed,) = jax.lax.optimization_barrier((packed,))
             latent = in_window(packed[:, 1536:])[:, :576]
             mine = rows_attention(w, projections, x, query_latent, latent, real, window_keys, pool,
-                                  group_ids, group_desc, arena_desc, arena_count, length, index_cache)
+                                  group_ids, group_desc, arena_desc, arena_count, length, index_cache, gathered_index)
             return _stage_mla_output(mine, gate, w, prefix, length, rows, stripe, n, latent, keys)
         window = in_window(packed)
         latent = window[:, 1536:1536 + 576]
@@ -960,28 +990,32 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                                  *((checked,) if debug else ()))
 
     sharded, replicated = P("k3_sp"), P()
-    mapped = jax.shard_map(
-        local, mesh=mesh,
-        in_specs=(sharded, sharded, sharded, replicated, replicated, replicated,
-                  sharded, sharded, sharded, replicated, replicated) + (() if dsa is None else (sharded, replicated)),
-        out_specs=(sharded,) * (2 if dsa is None else 4 + debug), check_vma=False,
-    )
 
     def run(prefix, blocks, folded, norm, active, families, segment_desc, length, slot, arena, index_cache=(),
-            arena_groups=None):
+            arena_groups=None, index_pages=()):
+        """``index_pages``: each arena group's index pages of the layer, gathered by ``prefix_page_ring``
+        (``_index_page_ring``) ahead of the layer; empty to gather them here."""
         (pool,) = arena.pools
         hidden = mixture(prefix, blocks, folded, norm, active)
         families = {name: families[name] for name in names}
         if (dsa is None) != (not index_cache):
             raise ValueError("the stage MLA layer takes an index-key cache exactly with dsa")
-        if arena_groups is None:  # one arena: the window's descriptor and prefix operands
-            ids, local = arena.ids[:, None], arena.local[:, None]
+        if index_pages and (debug or k._config().mla_sparse_prefill != "rows"):
+            raise ValueError("only the stage MLA layer's sparse rows take gathered index pages")
+        ids, bases = _arena_prefix(arena, arena_groups)
+        if arena_groups is None:  # one arena: the window's descriptor
             arena_desc, arena_count = segment_desc[None, :5 * segments], jnp.ones((1,), jnp.int32)
         else:
-            ids, local = arena.ids, arena.local
             arena_desc, arena_count = arena_groups
-        return mapped(hidden, prefix, families, segment_desc, length, slot, pool, ids, local, arena_desc,
-                      arena_count, *index_cache)
+        mapped = jax.shard_map(
+            local, mesh=mesh,
+            in_specs=(sharded, sharded, sharded, replicated, replicated, replicated,
+                      sharded, sharded, sharded, replicated, replicated)
+            + (() if dsa is None else (sharded, replicated)) + (sharded,) * len(index_pages),
+            out_specs=(sharded,) * (2 if dsa is None else 4 + debug), check_vma=False,
+        )
+        return mapped(hidden, prefix, families, segment_desc, length, slot, pool, ids, bases, arena_desc,
+                      arena_count, *index_cache, *index_pages)
 
     return jax.jit(run)
 
@@ -989,7 +1023,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
 MOE_CAPACITY = 65536  # routes per chip's experts per window: twice the 8K mean
 
 
-def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, collective_id=45):
+def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, collective_id=45, page_ring=None):
     """One MoE layer of a stage: sequence-parallel routing, the latent
     all-gather (the shared expert's gate/up, the route exchange and the
     expert-major route sort run between its ring steps), then this chip's
@@ -1001,7 +1035,14 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
     families, length, slot)`` returns ``(output, routes)``: the new
     residual rows and the busiest chip's route count. A window whose
     busiest chip has more than ``capacity`` routes (skewed routing) takes
-    the SparseCore path instead, which keeps every route."""
+    the SparseCore path instead, which keeps every route.
+
+    ``page_ring`` (the v2 prefill MoE): ``(prepare, specs)`` of a cached prefix
+    page all-gather to run in the GU kernel (``routed_experts_v2``'s
+    ``pages``). ``run`` then takes the gather's operands after ``slot``
+    (``specs``: their partition specs), ``prepare(*operands)`` makes its
+    ``pages`` on each rank, and ``run`` returns each group's gathered pages
+    third."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe import fused
 
     n = k.check_mesh(mesh, "stage MoE")
@@ -1015,6 +1056,10 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
     capacity = min(capacity, seq_len * 16)  # no more routes than the window has
     if v2: capacity = seq_len * 16      # the v2 prefill MoE keeps every route (it runs the list in passes of v2_entry.CHUNK): no fallback, so no dropping
     tables = k.mesh_ring_tables(mesh)
+    tail_up = n == 8 and seq_len in k.TAIL_UP_WINDOWS
+    if page_ring is not None and not v2:
+        raise ValueError("the prefix page ring runs in the v2 prefill MoE's GU kernel")
+    prepare, ring_specs = page_ring if page_ring is not None else (None, ())
     selected_names = ("router", "router_bias", "latent_up", "latent_norm")
 
     def route(hidden, families, length, slot):
@@ -1029,22 +1074,27 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
         latent_local, local_ids, local_probs = fused.latent_down_packed(
             x, w["latent_down"], slot, raw, w["router_bias"], rank.reshape(1), length, ranks=n)
         # Also computed (and dropped) when the window takes the SparseCore path.
-        latent_all, shared_mid, ids, weights, counts, busiest = fused.latent_all_gather_shared(
+        latent_all, shared_mid, ids, weights, counts, busiest, *rest = fused.latent_all_gather_shared(
             latent_local, x, slot, w["shared_gu"], tables,
             local_ids, local_probs,
-            experts=896, local_experts=w["expert_gu"].shape[-3], capacity=capacity)
-        return latent_all[None], ids[None], weights[None], counts[None], shared_mid[None], busiest[0]
+            experts=896, local_experts=w["expert_gu"].shape[-3], capacity=capacity,
+            count_tables=v2_entry.gather_visit_tables(capacity) if v2 else None)
+        visits = [table[None] for table in rest[0]] if v2 else []      # v2: its first pass's visit tables
+        return latent_all[None], ids[None], weights[None], counts[None], shared_mid[None], busiest[0], visits
 
-    def experts(prefix, families, length, slot, latent_all, ids, weights, counts, shared_mid):
+    def experts(prefix, families, length, slot, latent_all, ids, weights, counts, shared_mid, visits, busiest,
+                *ring_operands):
         w = {name: value[0] for name, value in families.items()}
         for name in selected_names:
             w[name] = w[name][slot[0]]
         w["expert_layer"] = slot
+        gathered = ()
         if v2:      # the v2 prefill MoE (the expert weights are in the v2 layout, rank_loader): its ring drain runs the shared down projection, as the fused ring's
-            reduced, shared, partner = v2_entry.routed_experts_v2(
+            reduced, shared, partner, *gathered = v2_entry.routed_experts_v2(
                 latent_all[0], ids[0], weights[0], counts[0], slot, w["expert_gu"],
                 w["expert_gus"], w["expert_down"], w["expert_ds"], shared_mid[0], w["shared_down"],
-                tables, tokens=seq_len, collective_id=collective_id,
+                tables, tokens=seq_len, collective_id=collective_id, visits=[table[0] for table in visits],
+                busiest=busiest, pages=None if prepare is None else prepare(*ring_operands),
             )
         else:
             reduced, shared, partner = fused.routed_experts_ring(
@@ -1052,9 +1102,15 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
                 w["expert_gus"], w["expert_down"], w["expert_ds"], shared_mid[0], w["shared_down"],
                 tables, tokens=seq_len, capacity=capacity, collective_id=collective_id,
             )
-        shared = k._moe_sp_shared_pair_sum(shared, partner, "k3_sp")
-        output = k._moe_sp_tail(reduced, shared, prefix[0], length, w, axis_name="k3_sp",
-                                eps=eps, shared_reduced=True, n=n)
+        if tail_up:
+            output = k.moe_tail_up(reduced, shared, partner, prefix[0], length, families["latent_up"][0],
+                                   families["latent_norm"][0], slot, axis_name="k3_sp", eps=eps, n=n)
+        else:
+            shared = k._moe_sp_shared_pair_sum(shared, partner, "k3_sp")
+            output = k._moe_sp_tail(reduced, shared, prefix[0], length, w, axis_name="k3_sp",
+                                    eps=eps, shared_reduced=True, n=n)
+        if gathered:
+            return output[None], tuple(pages[None] for pages in gathered[0])
         return output[None]
 
     sharded, replicated = P("k3_sp"), P()
@@ -1062,25 +1118,28 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
     # predicate needs no partition id.
     routed = jax.shard_map(
         route, mesh=mesh, in_specs=(sharded, sharded, replicated, replicated),
-        out_specs=(sharded,) * 5 + (replicated,), check_vma=False,
+        out_specs=(sharded,) * 5 + (replicated, sharded), check_vma=False,
     )
     fused_experts = jax.shard_map(
-        experts, mesh=mesh, in_specs=(sharded,) * 2 + (replicated,) * 2 + (sharded,) * 5,
-        out_specs=sharded, check_vma=False,
+        experts, mesh=mesh, in_specs=(sharded,) * 2 + (replicated,) * 2 + (sharded,) * 6 + (replicated,) + ring_specs,
+        out_specs=sharded if prepare is None else (sharded, sharded), check_vma=False,
     )
     reference = k._make_indexed_moe_sp_ring_reference(mesh, seq_len=seq_len)
 
-    def run(hidden, prefix, families, length, slot):
+    def run(hidden, prefix, families, length, slot, *ring_operands):
         families = {name: families[name] for name in k.MOE_FAMILIES}
-        latent_all, ids, weights, counts, shared_mid, busiest = routed(hidden, families, length, slot)
+        latent_all, ids, weights, counts, shared_mid, busiest, visits = routed(hidden, families, length, slot)
         if v2:      # no fallback to the reference path (it reads the production weight layout): `capacity` is the window's worst case, so every route is kept
             output = fused_experts(prefix, families, length, slot, latent_all, ids, weights,
-                                   counts, shared_mid)
+                                   counts, shared_mid, visits, busiest, *ring_operands)
+            if prepare is not None:
+                output, pages = output
+                return output, jnp.broadcast_to(busiest, (n,)), pages
         else:
             output = jax.lax.cond(
                 busiest <= capacity,
                 lambda: fused_experts(prefix, families, length, slot, latent_all, ids, weights,
-                                      counts, shared_mid),
+                                      counts, shared_mid, visits, busiest),
                 lambda: reference(hidden, prefix, families, length, slot),
             )
         return output, jnp.broadcast_to(busiest, (n,))
@@ -1101,13 +1160,16 @@ def _scalar(value):
     return jnp.asarray([value], jnp.int32)
 
 
-def _stage_moe(mesh, seq_len, moe_path):
+def _stage_moe(mesh, seq_len, moe_path, page_ring=None):
     """``run(hidden, prefix, families, length, slot) -> (output, routes)``:
     the fused expert pipeline (``routes``: the busiest chip's route count;
     windows up to 8K, whose token sums fit VMEM) or the SparseCore path
-    (``routes`` zero)."""
+    (``routes`` zero). ``page_ring``: ``make_moe_layer_stage``'s (the fused
+    v2 pipeline only)."""
     if moe_path == "fused" and seq_len <= 8192:
-        return make_moe_layer_stage(mesh, seq_len=seq_len)
+        return make_moe_layer_stage(mesh, seq_len=seq_len, page_ring=page_ring)
+    if page_ring is not None:
+        raise ValueError("the prefix page ring runs in the fused v2 prefill MoE")
     if k._config().prefill_moe_v2:
         raise ValueError(
             f"prefill_moe_v2 loads the experts in the v2 layout, which the SparseCore path (window {seq_len}, moe_path {moe_path}) cannot read")
@@ -1136,7 +1198,10 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
     offset 0: the group's input ``prefix``).
     With ``dsa`` (``make_mla_layer_stage``), ``mla_families`` also hold the
     indexer's, ``mla_state`` is ``(latents, key bytes, exponents)`` and
-    ``run`` takes ``index_cache``, the index-key cache and the MLA layer's slot."""
+    ``run`` takes ``index_cache``, the index-key cache and the MLA layer's slot.
+    With the fused v2 MoE and the sparse rows, the MLA layer's index pages
+    are all-gathered in the GU kernel of the MoE before it (``page_ring``),
+    whose loops leave the links idle, instead of in series in the layer."""
     n = k.check_mesh(mesh, "stage group")
     if tap_offset is not None and not 0 <= tap_offset < 4:
         raise ValueError("tap_offset must name one of the group's layers")
@@ -1152,6 +1217,19 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
                                segments=segments, prefix_capacity=prefix_capacity, dsa=dsa,
                                rope_probe=rope_probe)
     moe = _stage_moe(mesh, seq_len, moe_path)
+    config = k._config()
+    index_ring = (dsa is not None and config.mla_sparse_prefill == "rows" and config.prefill_moe_v2
+                  and moe_path == "fused" and seq_len <= 8192)
+    sharded_spec, replicated_spec = P("k3_sp"), P()
+
+    @functools.cache
+    def ring_moe(page_tokens):  # the MoE before the MLA layer, gathering its index pages
+        def prepare(cache, slot, ids, local):
+            return _index_page_ring((cache, slot), ids, local, count=segments, page_tokens=page_tokens)
+
+        return _stage_moe(mesh, seq_len, moe_path, page_ring=(
+            prepare, (sharded_spec, replicated_spec, sharded_spec, sharded_spec)))
+
     dense = k.make_dense_ffn_sp(mesh, seq_len=seq_len) if first else None
     mla_states = 1 if dsa is None else 3
     layer_lo, kda_lo = slots["layer"][0], slots["kda"][0]
@@ -1164,6 +1242,7 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
         mla_cache = tuple(mla_state)
         routes = jnp.zeros((n,), jnp.int32)
         tap = None
+        index_pages = ()
         # An in-place update of one snapshot (a cond would copy all eight). The read and the write name the
         # same slice, so XLA fuses both into one pass (an indexed read would be copied out first).
         at = (0, base // 12, 0, 0)
@@ -1193,7 +1272,7 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
                 slot = group[0] - mla_lo
                 after_attention, *updates = mla(
                     prefix, blocks, attn_res, attn_norm, attn_active, mla_families,
-                    segment_desc, length, _scalar(slot), arena, index_cache, arena_groups,
+                    segment_desc, length, _scalar(slot), arena, index_cache, arena_groups, index_pages,
                 )
                 mla_cache = tuple(_put_state(family, update, slot)
                                   for family, update in zip(mla_cache, updates, strict=True))
@@ -1205,6 +1284,12 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
             if dense is not None and offset == 0:
                 prefix = dense(ffn_input, after_attention, common["dense_gu"],
                                common["dense_down"], length)
+            elif index_ring and offset == 2:
+                (pool,) = arena.pools
+                prefix, busiest, index_pages = ring_moe(pool.shape[-3] * pool.shape[-2])(
+                    ffn_input, after_attention, moe_families, length, _scalar(index - 1 - moe_lo),
+                    *index_cache, *_arena_prefix(arena, arena_groups))
+                routes = jnp.maximum(routes, busiest)
             else:
                 prefix, busiest = moe(ffn_input, after_attention, moe_families, length,
                                       _scalar(index - 1 - moe_lo))

@@ -21,6 +21,11 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels import prefill_megakernel as k
 BF16, F32, U32 = jnp.bfloat16, jnp.float32, jnp.uint32
 MIDPACK = False  # the GU kernel writes each visit's mid at the row offset given by a per-visit SMEM table (packed [rows, KDN] buffer) instead of a slot of a per-class buffer
 PARTS = False   # make() returns the kernel body and its settings instead of a jitted pallas_call (lib.gu_fused composes the three classes)
+HOOK = [None]   # called once in every visit iteration, after its weight DMAs are issued (lib.gu_fused's prefix page ring poll)
+FIRST_ISSUED = False   # the caller starts the first DEPTH visits' weight copies (make()'s ``first``) before the kernel runs; its prologue does not
+AFTER_LOOP = [None]   # called once right after the visit loop, when no weight slot is read again (lib.gu_fused starts the next class's first weights there)
+ROWS_ISSUED = [None]   # traced bool: when true, the caller has started the first GD visits' row gathers (make()'s ``rows``) and the prologue only awaits them
+NEXT_ROWS = [None]   # the next class's row-gather chunks (make()'s ``rows``): the last visit runs outside the loop and issues them over its slots instead of row gathers of its own
 def sdt():
     """dtype of the scale buffers: pre-expanded u32 words (``prefill_moe_v2_preexpand_scales``, the default) or the checkpoint's u8 exponents, expanded in the tile code"""
     return U32 if k._config().prefill_moe_v2_preexpand_scales else jnp.uint8
@@ -274,6 +279,7 @@ def make(visits, gap):
         ndn = len(range(0, DNCOLS, 2)); LASTG_CI, NCH, NSPEC = 5 + min(5, ndn), 6 + ndn, 1
     sched = [schedule_rs(), schedule_rs()] if ROWSPLIT else [schedule(0), schedule(1)]
     has_dn = any(t[0] == "d" for m in range(2) for t in sched[m])      # the loop has down chains (streams the down weights)
+    o_unread = PARTS and not has_dn      # o_ref is lib.gu_fused's scratch and no chain accumulates into it: its zeroing is skipped
     xslots = {}      # slot -> GU panels whose next-visit scales are expanded there: after the slot that pushes the panel's last tile (slot s pushes tile s + 1), so they overwrite no word still read
     for col in range(NPAN_GU):
         last = max(s_ for m in range(2) for s_, t in enumerate(sched[m]) if t[0] == "g" and t[2] == col) - 1
@@ -295,6 +301,45 @@ def make(visits, gap):
                 if last_:
                     for g_ in range(RM // 16):
                         if pop_due(gap, s_, ci_, kind_, g_) >= n_slots: carried.append((m, ci_, g_, kind_, idx_, pop_due(gap, s_, ci_, kind_, g_) - n_slots))
+
+    nch_ = CH
+    def stream_copies(refs, kind, e, slot, scales=None):
+        """DMAs of expert e into ring slot: the big weight arrays in CH row chunks, the scales in one (u8 exponents: their 112 / 48 rows split into no whole (32, 128) tiles)
+        (issued first: with expanded GU scales they are awaited a visit earlier than the weights). A loop without down chains streams no down weights.
+        ``refs``: (gw, gs, dw, ds) in HBM, their rings (gwr, gsr, dwr, dsr) and the ring's DMA semaphores. ``scales``: only the scale (True) or only the weight (False) copies."""
+        gw_ref, gs_ref, dw_ref, ds_ref, gwr, gsr, dwr, dsr, sem = refs
+        out = []
+        for src, dst, si, nch in ((gs_ref, gsr, 1, 1), (gw_ref, gwr, 0, nch_), (ds_ref, dsr, 3, 1), (dw_ref, dwr, 2, nch_)):
+            if (kind == "g") != (si < 2) or (si >= 2 and not has_dn): continue
+            if scales is not None and scales != (si % 2 == 1): continue
+            n = src.shape[1]; step = n // nch; assert n % nch == 0, (n, nch)
+            for c in range(nch):
+                out.append(pltpu.make_async_copy(src.at[e, pl.ds(c * step, step)], dst.at[slot, pl.ds(c * step, step)], sem.at[slot, si]))
+        return out
+
+    first_depth = DEPTH
+    def first(refs, vexp_ref):
+        """the first DEPTH visits' weight and scale copies, for a caller that starts them before the kernel runs (FIRST_ISSUED); ``refs`` as stream_copies'.
+        It may run while another class is traced: it reads only this class's settings, captured here."""
+        assert STREAM and DYNEXP
+        for j in range(first_depth):
+            for c in stream_copies(refs, "g", vexp_ref[j], j): c.start()
+        for j in range(first_depth - 1):
+            for c in stream_copies(refs, "d", vexp_ref[j], j): c.start()
+
+    rows_r, rows_gd = R, GD
+    def rows(x_ref, ids_ref, vstart_ref, vlen_ref, xr, gsem):
+        """the first GD visits' row gathers (visit j's into bank j) as 16-row chunks, visit by visit, and a function awaiting them all, for a caller that issues them
+        before the kernel runs (ROWS_ISSUED, NEXT_ROWS). They may run while another class is traced: they read only this class's settings, captured here."""
+        assert GATHER and FLAT and not (GSTATIC or GLIVE or GFLAT or GCONTIG or GSPLIT or GBANK0 or GNODMA or GLANES or GOUT or GHBMDST)
+        idx = FlatRows(ids_ref, vstart_ref, vlen_ref, lambda r: r); xw = x_ref.bitcast(U32)
+        def chunk(j, c):
+            for r in range(c * 16, (c + 1) * 16):
+                pltpu.make_async_copy(xw.at[pl.ds(idx[j, r], 1), 0], xr.at[j, pl.ds(raw_row(r), 1)], gsem.at[j]).start()
+        def wait():
+            for j in range(rows_gd):
+                v = xr.at[j, pl.ds(0, rows_r)]; pltpu.make_async_copy(v, v, gsem.at[j]).wait()
+        return [lambda j=j, c=c: chunk(j, c) for j in range(rows_gd) for c in range(rows_r // 16)], wait
 
     def kern(x_ref, gw_ref, gs_ref, dw_ref, ds_ref, *rest):
         if GATHER and FLAT:
@@ -358,16 +403,7 @@ def make(visits, gap):
             if DYNEXP: return vexp_ref[v]
             return v % NE if isinstance(v, int) else lax.rem(v + NE, NE)
         def copies(kind, e, slot, scales=None):
-            """DMAs of expert e into ring slot: the big weight arrays in CH row chunks, the scales in 2 (issued first: with expanded GU scales they are awaited a visit earlier than the weights).
-            A loop without down chains streams no down weights. ``scales``: only the scale (True) or only the weight (False) copies."""
-            out = []
-            for src, dst, si, nch in ((gs_ref, gsr, 1, min(CH, 2)), (gw_ref, gwr, 0, CH), (ds_ref, dsr, 3, min(CH, 2)), (dw_ref, dwr, 2, CH)):
-                if (kind == "g") != (si < 2) or (si >= 2 and not has_dn): continue
-                if scales is not None and scales != (si % 2 == 1): continue
-                n = src.shape[1]; step = n // nch
-                for c in range(nch):
-                    out.append(pltpu.make_async_copy(src.at[e, pl.ds(c * step, step)], dst.at[slot, pl.ds(c * step, step)], sem.at[slot, si]))
-            return out
+            return stream_copies((gw_ref, gs_ref, dw_ref, ds_ref, gwr, gsr, dwr, dsr, sem), kind, e, slot, scales)
 
         def gu_wait(v, slot):      # visit v's GU weights (with expanded scales its scales were waited a visit earlier)
             for c in copies("g", EXV(v), slot, scales=False if gse is not None else None): c.wait()
@@ -382,7 +418,7 @@ def make(visits, gap):
             ZG = max(0, (ZPAD - R) // 16) if (ZPAD and FINE) else 0
             ZACC = accs[-2:] if ZG else None
             A = [[[accs[(m * NA + j) * NG + g] for g in range(NG)] for j in range(NA)] for m in range(2)]
-            if STREAM:      # the first visits' weights, first: they land under the zeroing and the row-gather prologue
+            if STREAM and not FIRST_ISSUED:      # the first visits' weights, first: they land under the zeroing and the row-gather prologue
                 for j in range(DEPTH):
                     for c in copies("g", EXV(j), j): c.start()
                 for j in range(DEPTH - 1):
@@ -392,7 +428,7 @@ def make(visits, gap):
             for m in range(2):
                 for j in range(NA):
                     for g in range(NG): pltpu.matmul_pop(A[m][j][g])
-            o_ref[...] = jnp.zeros(o_ref.shape, F32)
+            if not o_unread or ZG or DUMMY or OUTPATH: o_ref[...] = jnp.zeros(o_ref.shape, F32)      # the timing-only fillers and out path read it too
             mid_ref[...] = jnp.zeros(mid_ref.shape, BF16)
             if CMB:
                 rbuf[...] = jnp.zeros(rbuf.shape, F32); stgb[...] = jnp.zeros(stgb.shape, BF16)
@@ -478,19 +514,25 @@ def make(visits, gap):
                 PRO[0] = False
                 for rg in range(R // 16): repack(0, rg)
             elif GATHER:      # visit 0's rows (bank 0)
-                for r in range(GCH * 16 if not (GCONTIG or GFLAT == 1) else 0):
-                    (rc3(idx_ref[0, r], 0, drow_abs(r), 0) if GFLAT in (2, 3) else rowcopy(idx_ref[0, r], 0, r, 0)).start()
-                for c in range(GCH if GFLAT == 1 else 0):
-                    flatchunk(0, 0, c).start()
-                for c in range(GCH if GCONTIG else 0):
-                    pltpu.make_async_copy(xw.at[pl.ds(pl.multiple_of(idx_ref[0, c * 16] // 16 * 16, 16), 16), 0], xr.at[0, pl.ds(c * 16, 16)], gsem.at[0]).start()
+                # a loop of 0 or 1 trips, not a pl.when: the LLO would predicate the issue code instead of branching around it, and the skipped issue would still take its bundles
+                own_rows = (lambda f: f()) if ROWS_ISSUED[0] is None else (lambda f: pl.loop(0, jnp.where(ROWS_ISSUED[0], 0, 1))(lambda _: f()))
+                @own_rows
+                def _():
+                    for r in range(GCH * 16 if not (GCONTIG or GFLAT == 1) else 0):
+                        (rc3(idx_ref[0, r], 0, drow_abs(r), 0) if GFLAT in (2, 3) else rowcopy(idx_ref[0, r], 0, r, 0)).start()
+                    for c in range(GCH if GFLAT == 1 else 0):
+                        flatchunk(0, 0, c).start()
+                    for c in range(GCH if GCONTIG else 0):
+                        pltpu.make_async_copy(xw.at[pl.ds(pl.multiple_of(idx_ref[0, c * 16] // 16 * 16, 16), 16), 0], xr.at[0, pl.ds(c * 16, 16)], gsem.at[0]).start()
                 gather_wait(0)
                 for rg in range(R // 16): repack(0, rg)
-                for j in range(1, GD):      # visit 1.. rows (waited and repacked inside iteration j-1)
-                    for r in range(GCH * 16 if GFLAT != 1 else 0):
-                        (rc3(idx_ref[j, r], 0 if GBANK0 else j, drow_abs(r), 0 if GBANK0 else j) if GFLAT in (2, 3) else rowcopy(idx_ref[j, r], 0 if GBANK0 else j, r, 0 if GBANK0 else j)).start()
-                    for c in range(GCH if GFLAT == 1 else 0):
-                        flatchunk(j, j, c).start()
+                @own_rows
+                def _():
+                    for j in range(1, GD):      # visit 1.. rows (waited and repacked inside iteration j-1)
+                        for r in range(GCH * 16 if GFLAT != 1 else 0):
+                            (rc3(idx_ref[j, r], 0 if GBANK0 else j, drow_abs(r), 0 if GBANK0 else j) if GFLAT in (2, 3) else rowcopy(idx_ref[j, r], 0 if GBANK0 else j, r, 0 if GBANK0 else j)).start()
+                        for c in range(GCH if GFLAT == 1 else 0):
+                            flatchunk(j, j, c).start()
             if GATHER and GWEND2 and not GSTATIC: gather_wait(1)      # visit 1's rows (needed by iteration 0's repack); visits 2..GD-1 are waited at the end of iterations 0..GD-3
             if GATHER and GWEND and not GSTATIC:
                 for j in range(1, GD): gather_wait(j)      # GWEND: rows of visits 1..GD-1 waited here (the loop only waits for the batch it issues itself)
@@ -532,7 +574,11 @@ def make(visits, gap):
                 z = zs[0]
                 for q in zs[1:]: z = z + q
                 return (z * jnp.float32(0.0)).astype(BF16)
-            def visit(i, carry):
+            peel = NEXT_ROWS[0] is not None
+            assert not peel or (GATHER and GISS and GWEND2 and GD >= 3 and REPACK_FROM and DYNV and not DMAONLY)
+            next_at = {}      # the last visit's slot -> the next class's row chunks issued there, spread evenly over its slots
+            for c_, f_ in enumerate(NEXT_ROWS[0] or ()): next_at.setdefault(c_ * n_slots // len(NEXT_ROWS[0]), []).append(f_)
+            def visit(i, carry, final=False):      # final: the last visit, run outside the loop (peel): its row gathers and repack would be of the visits past the end
                 cur, prev = lax.rem(i, 2), lax.rem(i + 1, 2)
                 mcur, mprev = lax.rem(i, NMB), lax.rem(i + NMB - 1, NMB)      # mid banks of visits i and i-1
                 pin = {'a': None, 'z': None}
@@ -566,6 +612,7 @@ def make(visits, gap):
                             for c in copies("d", EXV(i + DEPTH - 1), lax.rem(i + DEPTH - 1, NS)): c.start()
                     with sc("w_issue"):
                         pl.when(i + DEPTH < vis)(issue)
+                if HOOK[0] is not None: HOOK[0]()
                 if GATHER and not GFIRST and not (GISS and not DMAONLY):
                     for c in range(GCH): gather_chunk(i, c)
                 pending = [[], []]
@@ -683,7 +730,8 @@ def make(visits, gap):
                             if s == OUT0 - 4: pltpu.make_async_copy(stg.at[prev], stg.at[prev], osem.at[prev]).wait()      # the previous iteration's row DMAs (issued a full iteration ago)
                         elif s == OUT0 + OUTSTRIDE * (R // 16) + 6:
                             pltpu.make_async_copy(stg.at[cur], stg.at[cur], osem.at[cur]).wait()
-                    if GATHER and GISS and not DMAONLY and s % GISS == 0 and s // GISS < GCH: gather_chunk(i, s // GISS)
+                    if GATHER and GISS and not DMAONLY and s % GISS == 0 and s // GISS < GCH and not final: gather_chunk(i, s // GISS)
+                    for f_ in (next_at.get(s, ()) if final else ()): f_()
                     if GATHER and GWEND2 and not DMAONLY and s == n_slots - 1 and not GLIVE:      # end wait for the batch issued in the PREVIOUS iteration (rows of visit i+GD-1; first used by iteration i+GD-2's repack, so GD>=3)
                         gather_wait(lax.rem(i + GD - 1, GD + 1))
                     if GATHER and GWEND and not DMAONLY and s == n_slots - 1 and not GLIVE:      # proper end-of-iteration wait: the batch issued in THIS iteration (rows of visit i+GD), consumed by iteration i+GD-1's repack
@@ -695,7 +743,7 @@ def make(visits, gap):
                             pltpu.make_async_copy(vv, vv, gsem.at[GD + 1]).wait()
                         k_ = (s - RP0 - 1) // GSPREAD
                         if REPACK_FROM and not NOREPACK:
-                            for rg_, w_ in repack_units.get(s, ()): repack(lax.rem(i + 1, GD + 1) if GD > 1 else prev, rg_, prev, range(w_, w_ + REPACK_BLOCKS))
+                            for rg_, w_ in (() if final else repack_units.get(s, ())): repack(lax.rem(i + 1, GD + 1) if GD > 1 else prev, rg_, prev, range(w_, w_ + REPACK_BLOCKS))
                         elif not REPACK_FROM and s > RP0 and (s - RP0 - 1) % GSPREAD == 0 and k_ < R // 16 and not NOREPACK: repack(lax.rem(i + 1, GD + 1) if GD > 1 else prev, k_, prev)
                     if ROWSPLIT and s + 1 < n_slots:
                         kind, kk, col, ci, last, idx = sched[0][s + 1]; wtn = wtile(kind, kk, col)
@@ -764,7 +812,10 @@ def make(visits, gap):
                 for r_ in range(R): pltpu.make_async_copy(sums_ref.at[pl.ds(ctok[NIDX, r_], 1)], scache.at[0, pl.ds(r_, 1)], rsem.at[0]).start()
             if MIDOUT:      # iteration 0 waits for 'visit -2's' mid DMA: bank NMB-2 (zeros) to visit -1's junk rows, which iteration 0 then writes again
                 pltpu.make_async_copy(mid_ref.at[NMB - 2], MIDDST(vmid_ref[0] if MIDPACK else NMID - 1), msem.at[NMB - 2]).start()
-            lax.fori_loop(0, vis, visit, 0)
+            if peel:
+                lax.fori_loop(0, vis - 1, visit, 0)
+                visit(vis - 1, 0, final=True)
+            else: lax.fori_loop(0, vis, visit, 0)
             if PREPUSH:      # the last visit pushed a stale first tile: latch it into a free accumulator (no carried pop uses group 0 of accumulator 0) and drop it
                 assert not any(acc_id(c[1]) == 0 and c[2] == 0 for c in carried)
                 for m in range(2):
@@ -782,9 +833,11 @@ def make(visits, gap):
                     pltpu.make_async_copy(v, v, gsem.at[GD + 1]).wait(); return c
                 lax.fori_loop(0, visits, live_wait, 0)
             if GATHER and GNOWAIT: lax.fori_loop(0, visits + GD - 1, lambda _, c: (gather_wait(0), c)[1], 0)      # timing only (with GBANK0): every wait after the loop
-            elif GATHER and GWEND2: gather_wait(MOD(vis + GD - 1, GD + 1))      # the only unwaited batch: visit V+GD-1 (issued in the last iteration)
+            elif GATHER and GWEND2:      # the only unwaited batch: visit V+GD-1 (issued in the last iteration, unless it was peeled)
+                if not peel: gather_wait(MOD(vis + GD - 1, GD + 1))
             elif GATHER and GD > 1 and not GWEND:      # the last iterations' unused prefetches (visits V+1 .. V+GD-1)
                 for j_ in range(visits + 1, visits + GD): gather_wait(j_ % (GD + 1))
+            if AFTER_LOOP[0] is not None: AFTER_LOOP[0]()
             if DEFER and not DMAONLY:        # the last iteration's deferred pops (its SiTU pieces are not read again; its down results accumulate)
                 last_buf = MOD(vis + NMB - 1, NMB)
                 for (m_, ci_, g_, kind_, idx_, rel_) in sorted(carried, key=lambda c: c[5]):
@@ -837,7 +890,7 @@ def make(visits, gap):
     gring = gring + ([pltpu.VMEM((GD + 1, R, 8, 256) if GFLAT in (2, 3) else (GD + 1, R, 2048), U32)] if GFLAT else [])
     gring = gring + ([pltpu.VMEM((2, R, 16, 128), U32), pltpu.SemaphoreType.DMA((2,))] if OUTPATH else []) + ([pltpu.VMEM((2, (R // 8) * 14, 8, 128), U32)] if (OUTPATH and OUTDENSE) else [])
     ring = ring + gring + ([pltpu.VMEM((2, R, NDN), F32), pltpu.VMEM((R, NDN // 128, 128), BF16)] if CMB else []) + ([pltpu.VMEM((2, R, NDN // 128, 128), F32), pltpu.SemaphoreType.DMA((2,)), pltpu.SemaphoreType.DMA((2,))] if CMB == 'hbm' else []) + ([pltpu.SemaphoreType.DMA((NMB,))] if MIDOUT else []) + ([pltpu.VMEM((n_slots, 16, 8, 128), F32)] if DUMMY else []) + ([pltpu.SMEM((8,), jnp.int32)] if (DUMMY and DUMMYMODE == 'scalar') else []) + ([pltpu.SemaphoreType.DMA((1,))] if (DUMMY and DUMMYMODE in ('dwait', 'dstart', 'dnone')) else [])
-    if PARTS: return dict(kern=kern, R=R, GD=GD, NIDX=NIDX, NMID=NMID)      # the kernel body for a fused call (lib.gu_fused); the caller builds the scratch and specs
+    if PARTS: return dict(kern=kern, first=first, rows=rows, R=R, GD=GD, NIDX=NIDX, NMID=NMID)      # the kernel body for a fused call (lib.gu_fused); the caller builds the scratch and specs
     call = pl.pallas_call(kern, out_shape=(jax.ShapeDtypeStruct((R, NDN), F32), jax.ShapeDtypeStruct((GD + 1, R, KGU // 2), U32)) if GHBMDST else ((jax.ShapeDtypeStruct((R, NDN), F32), jax.ShapeDtypeStruct((NIDX * R, 16, 128), U32)) if OUTPATH else (jax.ShapeDtypeStruct((R, NDN), F32) if not MIDOUT else (jax.ShapeDtypeStruct((R, NDN), F32), jax.ShapeDtypeStruct((NMID, R, KDN), BF16)))) if not CMB else (jax.ShapeDtypeStruct((8, 128), F32), jax.ShapeDtypeStruct(((NIDX * R) if CMB == 'hbm' else NTC, NDN // 128, 128), F32)), in_specs=[hbm if (GATHER and not GVMEMSRC) else vm] + [hbm if STREAM else vm] * 4 + ([smem, smem, smem] if (GATHER and FLAT) else ([smem] if GATHER else [])) + ([smem] if DYNEXP else []) + ([smem] if DYNV else []) + ([hbm] if GFLAT else []) + ([smem] if OUTPATH else []) + ([smem, smem] if CMB else []) + ([hbm] if CMB == 'hbm' else []), out_specs=((vm, hbm) if CMB == 'hbm' else (vm, vm)) if CMB else ((vm, hbm) if (GHBMDST or OUTPATH or MIDOUT) else vm),
                           input_output_aliases=({5 + int(GATHER) + int(bool(GFLAT)) + int(OUTPATH) + 2: 1} if CMB == 'hbm' else {}),
                           scratch_shapes=[pltpu.VMEM((NMB, R, KDN), BF16), pltpu.VMEM((4, R, T), F32)] + ring,

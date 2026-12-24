@@ -40,8 +40,9 @@ SHIFTED_CLASSES = (256,)      # row classes of a pre-scaled block whose combines
 SHIFTED_GROUP = 16      # route group of a shifted class's combine
 PSCALE_PANELS = (2,)      # column-block widths (panels) whose conversion pre-scales the route rows (split.PSCALE): its f32 rows take one strided store per vector at 2 panels, two at 4 (a net loss there)
 SPARSE_POLL = True
+EVEN_CRITICAL = True      # spread the kernel's critical-path nodes evenly (Mosaic flag)
 SHARED_LOOP_UNITS = 48      # shared down units the last column block's 128-row loop runs, one in each iteration's tail (at most; the rest run in the last drain)
-EMIT_SLOTS, EMIT_PIECES = 4, 4      # a block's emit keeps EMIT_SLOTS 128-row subtotal chunks in flight, each written by EMIT_PIECES row-piece DMAs: two whole-chunk DMAs in flight leave its HBM writes latency-bound
+EMIT_SLOTS, EMIT_PIECES = 12, 4      # a block's emit keeps EMIT_SLOTS 128-row subtotal chunks in flight, staged in the block's mid-row buffer (idle once its class loops end), each written by EMIT_PIECES row-piece DMAs: four chunks (1 MB) in flight left its HBM writes latency-bound
 assert 128 % (16 * EMIT_PIECES) == 0, EMIT_PIECES      # whole bf16 tiles per piece, and the pieces cover the chunk its one wait counts
 ABL = set()      # timing-only ablations (results WRONG): noring (no polls/drains), noemit (no subtotal emit), nodrain (no per-block drains, final only), nopoll (drains only)
 
@@ -68,14 +69,15 @@ def make_dn_ring(tokens, n, collective_id=45, shared_shapes=None):      # n: rou
         if shared_shapes is not None: mid_ref, sdown_ref = refs[:2]; refs = refs[2:]
         out, sub = refs[:2]; refs = refs[2:]
         if shared_shapes is not None: partial_ref, partner_ref = refs[:2]; refs = refs[2:]
-        sends, receives, credits, stores, state, ring_meta, pcount, payload, rx, xstage, xsems, cast, csems, tok_tab, tok_rows, tok_sem = refs[:16]
-        pair_received = refs[16] if shared_shapes is not None else None
+        sends, receives, credits, stores, state, ring_meta, pcount, payload, rx, xstage, xsems, csems, tok_tab, tok_rows, tok_sem = refs[:15]
+        pair_received = refs[15] if shared_shapes is not None else None
         entry_ready = refs[-1]      # the ring entry handshake's second round
         if shared_shapes is not None:
             fused._enter_pair_exchange(RANKS)      # every rank has entered: the chip partner's `partner` output is live for the exchange copies
             assert mid_ref.dtype == shared_dtype, (mid_ref.dtype, shared_dtype)      # shared_down.loop_scratch
             units = shared_down.Units(mid_ref, sdown_ref.at[layer_ref[0]], partial_ref, partner_ref, pair_received, rows=LOCAL)
             looped = jnp.minimum(jnp.minimum(nv[0] // UB[BLOCKS[-1][1]], SHARED_LOOP_UNITS), units.units - 1)      # the units the last block's 128-row loop (RCS[0]) runs: not all
+            looped = looped - looped % units.drain_tiles      # the drain takes whole steps
         # ---- ring metadata (as fused._routed_experts)
         rank = lax.axis_index("k3_sp")
         for directed in range(6):
@@ -280,15 +282,19 @@ def make_dn_ring(tokens, n, collective_id=45, shared_shapes=None):      # n: rou
                     ring_progress(b - 1, drain=True)          # finish the previous block's ring before its subtotal buffer is overwritten
                     state[0] = 0
                 if 'noring' not in ABL: signal_peers(pltpu.get_barrier_semaphore())      # block b's ring may start here: the previous one has drained
-                # emit this block's bf16 subtotal to HBM: 128-row chunks through EMIT_SLOTS cast slots (the cast of chunk i overlaps the DMAs of the chunks before it)
+                # emit this block's bf16 subtotal to HBM: 128-row chunks through EMIT_SLOTS staging slots (the cast of chunk i overlaps the DMAs of the chunks before it)
+                halves = Rm // 128
+                assert EMIT_SLOTS <= midr_all.shape[0] * halves and cols <= midr_all.shape[2], (EMIT_SLOTS, midr_all.shape, cols)  # noqa: SIM300
+                def cast_slot(slot, rows):      # 128 rows of the mid-row buffer: no visit copy lands there after the class loops
+                    return midr_all.at[slot // halves, pl.ds(pl.multiple_of(slot % halves * 128 + rows.start, 16), rows.size), pl.ds(0, cols)]
                 def chunk_copy(slot, i, rows=pl.ds(0, 128)):  # noqa: B008
-                    return pltpu.make_async_copy(cast.at[slot, rows, pl.ds(0, cols)], sub.at[pl.ds(i * 128 + rows.start, rows.size), pl.ds(0, cols)], csems.at[slot])
+                    return pltpu.make_async_copy(cast_slot(slot, rows), sub.at[pl.ds(i * 128 + rows.start, rows.size), pl.ds(0, cols)], csems.at[slot])
                 def emit(i, c_):
                     slot = i % EMIT_SLOTS
                     @pl.when(i >= EMIT_SLOTS)
                     def _(): chunk_copy(slot, i - EMIT_SLOTS).wait()
                     vals = sums[pl.ds(i * 128, 128)].reshape(128, cols)
-                    cast[slot, :, pl.ds(0, cols)] = vals.astype(BF16)
+                    cast_slot(slot, pl.ds(0, 128))[...] = vals.astype(BF16)
                     for q in range(EMIT_PIECES): chunk_copy(slot, i, pl.ds(q * (128 // EMIT_PIECES), 128 // EMIT_PIECES)).start()      # one wait of the whole chunk takes all its pieces
                     return c_
                 if 'noemit' not in ABL:
@@ -317,7 +323,7 @@ def make_dn_ring(tokens, n, collective_id=45, shared_shapes=None):      # n: rou
     def run(tables, layer, *args):
         sc = [pltpu.SemaphoreType.DMA((STREAMS,)), pltpu.SemaphoreType.DMA((2, STREAMS)), pltpu.SemaphoreType.REGULAR((STREAMS,)), pltpu.SemaphoreType.DMA,
               pltpu.SMEM((1 + 2 * STREAMS,), jnp.int32), pltpu.SMEM((6 * stride,), jnp.int32), pltpu.SMEM((1,), jnp.int32),
-              pltpu.VMEM((LOCAL, MAXW), F32), pltpu.VMEM((2, LOCAL, MAXW), F32), pltpu.VMEM((STREAMS, LOCAL // 4, 384), BF16), pltpu.SemaphoreType.DMA((STREAMS,)), pltpu.VMEM((EMIT_SLOTS, 128, MAXW), BF16), pltpu.SemaphoreType.DMA((EMIT_SLOTS,)),
+              pltpu.VMEM((LOCAL, MAXW), F32), pltpu.VMEM((2, LOCAL, MAXW), F32), pltpu.VMEM((STREAMS, LOCAL // 4, 384), BF16), pltpu.SemaphoreType.DMA((STREAMS,)), pltpu.SemaphoreType.DMA((EMIT_SLOTS,)),
               pltpu.SMEM((tok_words,), jnp.int32), pltpu.VMEM((tok_words // 128 + 1, 128), jnp.int32), pltpu.SemaphoreType.DMA]
         out_shape = (jax.ShapeDtypeStruct((LOCAL, 3584), F32), jax.ShapeDtypeStruct((NTOK, MAXW), BF16))
         if shared_shapes is not None:
@@ -325,6 +331,8 @@ def make_dn_ring(tokens, n, collective_id=45, shared_shapes=None):      # n: rou
         sc = sc + [pltpu.SemaphoreType.REGULAR]
         return pl.pallas_call(kernel, out_shape=out_shape,
                               grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=2, in_specs=in_specs, out_specs=(hbm,) * len(out_shape), scratch_shapes=sc),
-                              compiler_params=pltpu.CompilerParams(collective_id=collective_id, vmem_limit_bytes=64 * 1024 ** 2, disable_bounds_checks=True),
+                              compiler_params=pltpu.CompilerParams(
+                                  collective_id=collective_id, vmem_limit_bytes=64 * 1024 ** 2, disable_bounds_checks=True,
+                                  flags={"XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": EVEN_CRITICAL}),
                               name="v2_dn_ring")(jnp.asarray(tables, jnp.int32), layer, *args)
     return run

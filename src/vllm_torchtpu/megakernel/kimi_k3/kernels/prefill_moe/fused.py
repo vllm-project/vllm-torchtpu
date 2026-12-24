@@ -312,17 +312,17 @@ def _stage_units(stage, per, units, steps):
     return [(1 + (stage + i) * per) * units // steps for i in (0, 1)]
 
 
-def _merge_plan(stages, steps, units, windows):
+def _merge_plan(stages, steps, units, windows, most=MERGE_SLOTS):
     """Where latent_all_gather_shared merges each of the ``stages`` network
     stages' ``windows`` windows: stage s in the units of ``per`` ring steps
     from step 1 + s ``per``, up to ``slots`` windows a unit, or, when those
-    units are too few for MERGE_SLOTS a unit, in a loop before them. Returns
+    units are too few for ``most`` a unit, in a loop before them. Returns
     ``(per, slots, in_units)``, ``in_units`` per stage."""
     per = (steps - 1) // stages
     if per < 1:
         raise ValueError("each window merge stage needs a ring step")
     counts = [end - first for first, end in (_stage_units(s, per, units, steps) for s in range(stages))]
-    in_units = [count * MERGE_SLOTS >= windows for count in counts]
+    in_units = [count * most >= windows for count in counts]
     slots = max((pl.cdiv(windows, count) for count, fits in zip(counts, in_units) if fits), default=0)
     return per, slots, in_units
 
@@ -3729,14 +3729,6 @@ def _shared_tiles(lhs, weights, fuse_act=None):
     return cfgs.tiles
 
 
-def _bucket_rows(valid, tiles):
-    """The rows of the body gmm_v2 runs for a tile of ``valid`` rows: its
-    switch over ``tile_m / bucket_base`` buckets takes ``valid // bucket_base``,
-    clamped."""
-    buckets = tiles.tile_m // tiles.bucket_base
-    return tiles.bucket_base * (min(valid // tiles.bucket_base, buckets - 1) + 1)
-
-
 _TOP16_SWEEPS = 17  # select_top16's sweeps per 128-row tile: one per pick and a first
 
 
@@ -3752,7 +3744,8 @@ def latent_down_packed(hidden_local, latent_down, layer, raw, bias, rank, length
     ``latent_down``: the resident ``[L, 7168, N]`` family.
 
     Each (column tile, row tile) unit repeats gmm_v2's tile dots exactly
-    (see _shared_tiles) and writes its 256-column products into their half;
+    (see _shared_tiles), over its valid rows rounded up to whole
+    ``bucket_base`` rows, and writes its 256-column products into their half;
     the columns from ``width`` on, which the slice dropped, are not computed.
     The selection's sweeps (select_top16's, 128 rows at a time) run between
     a unit's dots, in their basic block, so their vector work shares the
@@ -3768,7 +3761,7 @@ def latent_down_packed(hidden_local, latent_down, layer, raw, bias, rank, length
             or tn > half_width or width > latent_down.shape[-1]):
         raise ValueError("the packed latent takes full-K gmm_v2 tiles of whole MXU chunks")
     valid = [min(tm, rows - t * tm) for t in range(row_tiles)]
-    buckets = [_bucket_rows(v, tiles) for v in valid]
+    buckets = [pl.cdiv(v, tiles.bucket_base) * tiles.bucket_base for v in valid]
     kept = [len(range(c * tn, min((c + 1) * tn, width), chunk)) for c in range(columns)]  # 256-column dots
     sublane = k._get_lhs_sublane_size(hidden_local.dtype, rows)
     units = columns * row_tiles
@@ -3884,16 +3877,22 @@ def latent_down_packed(hidden_local, latent_down, layer, raw, bias, rank, length
             return pltpu.make_async_copy(packed.at[pl.ds(t * tm, size)], out.at[pl.ds(t * tm, size)],
                                          out_sems.at[0])
 
-        def products(u, c, bucket, between):
+        def products(u, c, bucket, between, before=None):
             """gmm_v2 ``inner_kernel``'s one-K-step tile: its dots in its order,
             rounded, its zero partial added to the first sublane block;
-            ``between(j)`` after the j-th dot."""
+            ``between(j)`` after the j-th dot; ``before(j)`` before it reads its
+            weight chunk."""
             x_tile = lhs[u % 2, pl.ds(0, bucket)]
             rhs = weights[c % 2]
             out = []
             for j, start in enumerate(range(0, kept[c] * chunk, chunk)):
+                if before is None:
+                    chunk_weights = rhs[:, start:start + chunk]
+                else:
+                    before(j)
+                    chunk_weights = weights[c % 2, :, pl.ds(start, chunk)]
                 acc = jnp.zeros((bucket, chunk), jnp.float32)
-                acc += jnp.matmul(x_tile, rhs[:, start:start + chunk], preferred_element_type=jnp.float32)
+                acc += jnp.matmul(x_tile, chunk_weights, preferred_element_type=jnp.float32)
                 between(j)
                 product = acc.astype(packed.dtype)
                 out.append(jnp.concatenate(
@@ -3915,8 +3914,28 @@ def latent_down_packed(hidden_local, latent_down, layer, raw, bias, rank, length
                     words = packed.at[rows_t, :, offset].bitcast(jnp.uint32)
                     words[:, 0, :] = low | (high << 16)
 
+        # Column tile 0's weights land as its first chunk and the rest (on column tile 1's semaphore, idle
+        # until that tile's copy starts after the rest lands), so the first unit's first dot waits for one chunk.
+        split = kept[0] > 1
+        first_chunk = pltpu.make_async_copy(weights_hbm.at[:, pl.ds(0, chunk)], weights.at[0, :, pl.ds(0, chunk)],
+                                            weight_sems.at[0])
+        rest = pltpu.make_async_copy(weights_hbm.at[:, pl.ds(chunk, (kept[0] - 1) * chunk)],
+                                     weights.at[0, :, pl.ds(chunk, (kept[0] - 1) * chunk)], weight_sems.at[1])
+
+        def first_weights(j):
+            if j == 0:
+                first_chunk.wait()
+            elif j == 1:
+                rest.wait()
+                if columns > 1:
+                    weight_copy(1).start()
+
         by_tile(0, lambda size: lhs_copy(0, size).start())
-        weight_copy(0).start()
+        if split:
+            first_chunk.start()
+            rest.start()
+        else:
+            weight_copy(0).start()
         # Every route tile's scores load now, so no tile's set-up waits on a
         # copy queued behind the weight and row-tile copies of later units.
         for p in range(route_tiles):
@@ -3924,12 +3943,12 @@ def latent_down_packed(hidden_local, latent_down, layer, raw, bias, rank, length
         # Column tiles unrolled: each body's stores have static destinations,
         # so they share its basic block with the dots.
         for c in range(columns):
-            weight_copy(c).wait()
-            if c + 1 < columns:
-                weight_copy(c + 1).start()
+            if c or not split:
+                weight_copy(c).wait()
+                if c + 1 < columns:
+                    weight_copy(c + 1).start()
 
-            @pl.loop(0, row_tiles)
-            def unit(t, c=c):
+            def unit(t, c=c, before=None):
                 u = c * row_tiles + t
                 first = begins[c] + t * sweeps[c]
                 (starts, started), (ends, finished) = route_tiles_in(first, first + sweeps[c])
@@ -3944,11 +3963,16 @@ def latent_down_packed(hidden_local, latent_down, layer, raw, bias, rank, length
                     for i in range(sweeps[c] * j // kept[c], sweeps[c] * (j + 1) // kept[c]):
                         sweep(first + i)
 
-                by_tile(t, lambda bucket: store(t, c, bucket, products(u, c, bucket, between)), buckets)
+                by_tile(t, lambda bucket: store(t, c, bucket, products(u, c, bucket, between, before)), buckets)
                 pl.when(ends)(lambda: finish_route_tile(finished))
                 if c == columns - 1:
                     by_tile(t, lambda size: out_copy(t, size).start())
 
+            if c == 0 and split:  # the first unit waits for its weight chunks, the rest run as before
+                unit(jnp.int32(0), before=first_weights)
+                pl.loop(1, row_tiles)(unit)
+            else:
+                pl.loop(0, row_tiles)(unit)
         for t in range(row_tiles):
             out_copy(t, valid[t]).wait()
 
@@ -4004,8 +4028,27 @@ def _pair_tile_pieces(rows, tm):
     return [case for case in cases if case[0] < case[1]]
 
 
+# The ring step at which latent_all_gather_shared's chip partners swap the
+# regions the ring's last hop would bring (k._all_gather_out_kernel's pair_step):
+# past step 0, whose chip link carries the shared gate/up rows.
+GATHER_PAIR_STEP = 1
+
+# Row tiles a latent_all_gather_shared gate/up unit takes through each
+# column tile's weights: a 128-row unit pushes every weight tile for half
+# as many products.
+GATE_UP_TILES = 2
+
+# Ring steps before the last at which latent_all_gather_shared builds its
+# ``count_tables``, after that step's gate/up units and its count piece (the
+# last): the build fills what is left of the step's hop.
+COUNT_TABLES_BACK = 2
+
+# Let the LLO scheduler move latent_all_gather_shared's DMA waits (Mosaic flag).
+GATHER_RESCHEDULE_DMA_DONES = True
+
+
 def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, route_ids, route_probs, *,
-                             experts, local_experts, capacity):
+                             experts, local_experts, capacity, count_tables=None):
     """``k._moe_latent_all_gather(latent, tables, packed=True)`` of the packed
     ``latent`` (``[rows, 2, width / 2]``, latent_down_packed's) with the gate/up
     projection of this core's half of the TP2 shared expert
@@ -4017,9 +4060,9 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
     both cores' rows (``k._moe_sp_pair_rows``), whose chip partner's half
     crosses into this kernel at step 0;
     ``shared_gu``: the resident ``[L, 7168, 2 inner]`` family, at ``layer``
-    (``[1]``). The gmm_v2 (column tile, row tile) units are spread evenly over
-    the ring steps that start a transfer, each the gmm_v2 inner kernel's dots,
-    SiTU and BF16 rounding.
+    (``[1]``). The gmm_v2 (column tile, GATE_UP_TILES row tiles) units are spread
+    evenly over the first n - 2 ring steps (see ``spread``), each the gmm_v2 inner
+    kernel's dots, SiTU and BF16 rounding of its row tiles.
     ``route_ids``/``route_probs``: this rank's top-16 expert IDs and weights
     (zero: no route), ``[rows 16 / 128, 128]`` in (token, slot) order. Step 0
     sorts them and sends them to every rank, the later steps sort the window's
@@ -4029,9 +4072,16 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
     ``[2 rows, inner]`` (``k._moe_sp_shared_down``'s input), and this rank's
     expert-major, token-major routes: each route's token and weight
     (``[capacity / 128, 128]``, zero past the last), the routes per local
-    expert, and ``[1]`` the most routes any rank's experts take."""
+    expert, and ``[1]`` the most routes any rank's experts take.
+
+    ``count_tables``: ``(shapes, build)`` of int32 tables computed from those
+    routes per local expert, or None. ``build(counts, layer, tables, scratch)``
+    fills ``tables`` (as ``shapes``) from ``counts`` with a ``[4]`` scratch, all
+    SMEM refs, and ``layer`` the scalar layer, at ring step
+    ``hops - COUNT_TABLES_BACK``, in what its hop leaves idle; the tables then follow
+    the routes in the returned tuple, as a list of HBM arrays."""
     shape = latent.shape
-    rows, width = shape[0], 2 * shape[-1]
+    rows = shape[0]
     n = tables.shape[-1]
     routes = route_ids.size
     run = max(_SORT_WINDOW, 1 << (routes - 1).bit_length())  # a rank's sorted routes, padded
@@ -4041,7 +4091,7 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
     if route_ids.shape != (routes // 128, 128) or route_probs.shape != route_ids.shape or routes % 1024:
         raise ValueError("the route exchange takes whole [8, 128] blocks of top-16 routes")
     regions = k._regions(rows, shape[-1])
-    streams, buffers = len(regions), 2
+    streams = len(regions)
     if hidden_local.shape[0] != rows:
         raise ValueError("the shared gate/up takes this core's latent rows")
     hidden = hidden_local.shape[1]
@@ -4055,15 +4105,26 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
     if tiles.tile_k != hidden or tiles.bucket_base != tm or pair % tm:
         raise ValueError("the shared gate/up must run as one-bucket, full-K gmm_v2 tiles")
     row_tiles = pair // tm
-    units = columns * row_tiles
+    tiles_per_unit = GATE_UP_TILES if row_tiles % GATE_UP_TILES == 0 else 1
+    column_units = row_tiles // tiles_per_unit
+    units = columns * column_units
     tile_pieces = _pair_tile_pieces(rows, tm)
     vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
     hops = n - 1
+    # Ring steps whose hop is long enough to hide gate/up units: the last
+    # hop crosses only the chip pair (k._all_gather_out_kernel's pair_sems).
+    spread = hops - 1
     # Each network stage of _stage_route_tasks merges every window (_merge_plan);
     # window merge_windows, past the routes, takes a unit's idle slots.
     merge_windows = n * run // _SORT_WINDOW
     merge_stages = (n * run).bit_length() - run.bit_length() + 1
-    merge_steps, merge_slots, merge_in_units = _merge_plan(merge_stages, hops, units, merge_windows)
+    merge_steps, merge_slots, merge_in_units = _merge_plan(merge_stages, spread, units, merge_windows,
+                                                            tiles_per_unit * MERGE_SLOTS)
+    table_shapes, build_tables = count_tables if count_tables is not None else ((), None)
+    # The count pieces run in steps 1 .. count_steps; the count tables build after the last.
+    count_steps = hops - (1 if count_tables is None else COUNT_TABLES_BACK)
+    if count_steps < 1:
+        raise ValueError("the count tables need a ring step after the route exchange")
 
     sublane = k._get_lhs_sublane_size(chip_rows.dtype, pair)
 
@@ -4076,15 +4137,18 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
         chunk = pltpu.get_tpu_info().mxu_column_size
         products = []
         for start in range(0, rhs.shape[1], chunk):
-            acc = jnp.zeros((tm, min(chunk, rhs.shape[1] - start)), jnp.float32)
+            acc = jnp.zeros((x.shape[0], min(chunk, rhs.shape[1] - start)), jnp.float32)
             acc += jnp.matmul(x, rhs[:, start:start + chunk], preferred_element_type=jnp.float32)
             products.append(acc)
         mid[...] = k.apply_act_fn(jnp.concatenate(products, axis=1), k.SHARED_EXPERT_ACT).astype(mid.dtype)
-        mid[pl.ds(0, sublane)] += jnp.zeros((sublane, tn), mid.dtype)
+        for tile in range(mid.shape[0] // tm):
+            mid[pl.ds(tile * tm, sublane)] += jnp.zeros((sublane, tn), mid.dtype)
 
     def kernel(tables_ref, layer_ref, x, rows_ref, gu, ids_ref, probs_ref, out, middle, tokens_out, weights_out,
-               counts_out, busiest_out, theirs, load_sems, send_sems, recv_sems, credits, store_sems, payload,
-               received, weights, weight_sems, keys, probabilities, counts, busiest, route_sems, pair_sems):
+               counts_out, busiest_out, theirs, *refs):
+        table_outs, refs = refs[:len(table_shapes)], refs[len(table_shapes):]
+        (send_sems, recv_sems, own_sem, weights, weight_sems, keys, probabilities, counts, busiest, route_sems,
+         pair_sems, hop_sems, *table_refs) = refs
         step = pl.program_id(1)
         gu = gu.at[layer_ref[0]]
         rank = lax.axis_index("k3_sp")
@@ -4103,13 +4167,13 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
             """Our sorted routes to the same rows of ``peer``'s ``ref``."""
             return pltpu.make_async_remote_copy(ref.at[own], ref.at[own], route_sems.at[2], route_sems.at[3 + i],
                                                 device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
-        # Step s < n - 1 runs units [s U / (n - 1), (s + 1) U / (n - 1)) of
+        # Step s < n - 2 runs units [s U / (n - 2), (s + 1) U / (n - 2)) of
         # the U = columns x row tiles, column-tile major and this core's rows
-        # first; the last step only receives, so no transfer would hide its
-        # units. Column tile c's weights load into slot c % 2 while tile
+        # first; the last two steps' hops are too short to hide units (see
+        # spread). Column tile c's weights load into slot c % 2 while tile
         # c - 1 runs.
-        first = jnp.minimum(step, hops) * units // hops
-        end = jnp.minimum(step + 1, hops) * units // hops
+        first = jnp.minimum(step, spread) * units // spread
+        end = jnp.minimum(step + 1, spread) * units // spread
 
         sort = keys.at[:n * run_rows], probabilities.at[:n * run_rows]
         rekey, count_tasks, stages, extract = _stage_route_tasks(
@@ -4121,7 +4185,7 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
                                             range(merge_stages), of(0))
                            for of in (lambda s: stages[s][1], lambda s: merge_in_units[s]))
         merging = (step >= 1) & (step < 1 + merge_stages * merge_steps) & in_units
-        merge_first, merge_end = _stage_units(stage, merge_steps, units, hops)
+        merge_first, merge_end = _stage_units(stage, merge_steps, units, spread)
 
         def run_task(task):
             iterations, _, emit = task
@@ -4135,9 +4199,11 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
                 live = merging & (ordinal < merge_windows)
                 _sort_window(keys, probabilities, jnp.where(live, ordinal, merge_windows), _merge_passes(group))
 
-        def row_tile(u):
-            t = u % row_tiles + half * pl.cdiv(rows, tm)
-            return jnp.where(t >= row_tiles, t - row_tiles, t)
+        def row_tiles_of(u):
+            """Unit u's row tiles, in its rows' order."""
+            for i in range(tiles_per_unit):
+                t = u % column_units * tiles_per_unit + i + half * pl.cdiv(rows, tm)
+                yield i, jnp.where(t >= row_tiles, t - row_tiles, t)
 
         def by_tile(t, use):
             """``use(pieces)`` for row tile ``t`` (see _pair_tile_pieces)."""
@@ -4166,8 +4232,8 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
                         yield t, part
 
         def all_gather():
-            k._all_gather_kernel(tables_ref, x, out, load_sems, send_sems, recv_sems, credits,
-                                 store_sems, payload, received, regions=regions, buffers=buffers)
+            k._all_gather_out_kernel(tables_ref, x, out, send_sems, recv_sems, own_sem, hop_sems, regions=regions,
+                                     pair_step=GATHER_PAIR_STEP)
 
         def by_width(c, use):
             """``use(valid)`` for column tile c, of which the first ``valid``
@@ -4196,40 +4262,48 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
 
         @pl.when(step == 0)
         def prologue():
-            for c in range(min(columns, 2)):
-                start_weights(c)
+            start_weights(0)
 
         def gate_up(lhs, mid, lhs_sems, mid_sems):
             def lhs_copies(u, act):
-                """``act`` on each copy of unit u's row tile: this core's
+                """``act`` on each copy of unit u's row tiles: this core's
                 rows from ``rows_ref``, the chip partner's from ``theirs``."""
-                slot, t = _mod_pow2(u - first, 2), row_tile(u)
+                slot = _mod_pow2(u - first, 2)
 
-                def use(parts):
+                def use(i, t, parts):
                     for j, offset, size in parts:
                         local = pl.ds(t * tm + offset - j * rows, size)
                         for mine, source in ((half == j, rows_ref), (half != j, theirs)):
                             pl.when(mine)(lambda source=source, local=local, offset=offset, size=size: act(
-                                pltpu.make_async_copy(source.at[local], lhs.at[slot, pl.ds(offset, size)],
+                                pltpu.make_async_copy(source.at[local], lhs.at[slot, pl.ds(i * tm + offset, size)],
                                                       lhs_sems.at[slot])))
-                by_tile(t, use)
+                for i, t in row_tiles_of(u):
+                    by_tile(t, functools.partial(use, i, t))
 
             def start_lhs(u):
                 # Column tile 0 reads each partner row first: wait for it.
-                pl.when(u < row_tiles)(lambda: received_rows(row_tile(u)))
+                @pl.when(u < column_units)
+                def received():
+                    for _, t in row_tiles_of(u):
+                        received_rows(t)
                 lhs_copies(u, lambda copy: copy.start())
 
-            def mid_copy(u, valid):
-                slot, c = _mod_pow2(u - first, 2), u // row_tiles
-                return pltpu.make_async_copy(mid.at[slot, :, pl.ds(0, valid)],
-                                             middle.at[pl.ds(row_tile(u) * tm, tm), pl.ds(c * tn, valid)],
-                                             mid_sems.at[slot])
+            def mid_copies(u, valid):
+                slot, c = _mod_pow2(u - first, 2), u // column_units
+                return [pltpu.make_async_copy(mid.at[slot, pl.ds(i * tm, tm), pl.ds(0, valid)],
+                                              middle.at[pl.ds(t * tm, tm), pl.ds(c * tn, valid)], mid_sems.at[slot])
+                        for i, t in row_tiles_of(u)]
 
             def mid_wait(u):
-                by_width(u // row_tiles, lambda valid: mid_copy(u, valid).wait())
+                def wait(valid):
+                    for copy in mid_copies(u, valid):
+                        copy.wait()
+                by_width(u // column_units, wait)
 
             pl.when(first < end)(lambda: start_lhs(first))
             all_gather()
+            # Under the first unit's weight wait, not after step 0's units.
+            pl.when(step == 0)(send_routes)
             for s, (crosses, _) in enumerate(stages):
 
                 @pl.when(step == 1 + s * merge_steps)
@@ -4251,17 +4325,17 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
 
             @pl.loop(first, end)
             def unit(u):
-                slot, c = _mod_pow2(u - first, 2), u // row_tiles
+                slot, c = _mod_pow2(u - first, 2), u // column_units
                 lhs_copies(u, lambda copy: copy.wait())
 
                 @pl.when(u + 1 < end)
                 def prefetch():
                     start_lhs(u + 1)
 
-                @pl.when(u % row_tiles == 0)
+                @pl.when(u % column_units == 0)
                 def column_tile():
                     wait_weights(c)
-                    pl.when(jnp.logical_and(c >= 1, c + 1 < columns))(lambda: start_weights(c + 1))
+                    pl.when(c + 1 < columns)(lambda: start_weights(c + 1))
 
                 @pl.when(u - first >= 2)
                 def reuse():
@@ -4269,7 +4343,10 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
 
                 merges(u)
                 tile_product(lhs.at[slot], weights.at[_mod_pow2(c, 2)], mid.at[slot])
-                by_width(c, lambda valid: mid_copy(u, valid).start())
+                def store(valid):
+                    for copy in mid_copies(u, valid):
+                        copy.start()
+                by_width(c, store)
 
             for back in (2, 1):
                 pl.when(end - back >= first)(lambda back=back: mid_wait(end - back))
@@ -4296,10 +4373,6 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
             for t, part in static_pieces():
                 pl.when(half == part[0])(lambda t=t, part=part: exchange(t, part).wait_send())
 
-        pl.run_scoped(gate_up, vmem((2, tm, hidden), chip_rows.dtype), vmem((2, tm, tn), chip_rows.dtype),
-                      dma((2,)), dma((2,)))
-
-        @pl.when(step == 0)
         def send_routes():
             for load in route_loads:
                 load.wait()
@@ -4311,12 +4384,35 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
                 for j, ref in enumerate((keys, probabilities)):
                     route_copy(j, ref, lax.rem(rank + i, n)).start()
 
-        for part, pieces in enumerate(_spread(count_tasks, hops - 1), 1):
+        pl.run_scoped(gate_up, vmem((2, tiles_per_unit * tm, hidden), chip_rows.dtype),
+                      vmem((2, tiles_per_unit * tm, tn), chip_rows.dtype),
+                      dma((2,)), dma((2,)))
+
+        for part, pieces in enumerate(_spread(count_tasks, count_steps), 1):
 
             @pl.when(step == part)
             def count(pieces=pieces):
                 for emit, begin, end in pieces:
                     emit(begin, end)
+
+        if build_tables is not None:
+            counts_smem, seen, *table_smem, table_sems = table_refs
+            table_copies = [pltpu.make_async_copy(source, dest, table_sems.at[1])
+                            for source, dest in zip(table_smem, table_outs)]
+
+            @pl.when(step == count_steps)
+            def count_tables_build():
+                counts_copy = pltpu.make_async_copy(counts, counts_smem, table_sems.at[0])
+                counts_copy.start()
+                counts_copy.wait()
+                build_tables(counts_smem, layer_ref[0], table_smem, seen)
+                for copy in table_copies:
+                    copy.start()
+
+            @pl.when(step == hops)
+            def count_tables_stored():
+                for copy in table_copies:
+                    copy.wait()
 
         @pl.when(step == hops)
         def export():
@@ -4332,10 +4428,14 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
 
     itemsize = chip_rows.dtype.itemsize
     weight_bytes = 2 * 2 * hidden * tn * itemsize
-    tile_bytes = (2 * tm * hidden + 2 * tm * tn) * itemsize
+    tile_bytes = (2 * tm * hidden + 2 * tm * tn) * tiles_per_unit * itemsize
     route_bytes = 2 * (n * run + _SORT_WINDOW) * 4
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    *outputs, _ = pl.pallas_call(
+    smem = pltpu.SMEM
+    table_scratch = ((smem((local_experts,), jnp.int32), smem((4,), jnp.int32),
+                      *(smem(shape.shape, shape.dtype) for shape in table_shapes), dma((2,)))
+                     if count_tables is not None else ())
+    outputs = pl.pallas_call(
         kernel,
         out_shape=(jax.ShapeDtypeStruct((n * rows, *shape[1:]), latent.dtype),
                    jax.ShapeDtypeStruct((pair, inner), chip_rows.dtype),
@@ -4343,20 +4443,17 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
                    jax.ShapeDtypeStruct((capacity // 128, 128), jnp.float32),
                    jax.ShapeDtypeStruct((local_experts,), jnp.int32),
                    jax.ShapeDtypeStruct((1,), jnp.int32),
-                   jax.ShapeDtypeStruct((rows, hidden), hidden_local.dtype)),
+                   jax.ShapeDtypeStruct((rows, hidden), hidden_local.dtype),
+                   *table_shapes),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             grid=(1, n),
             in_specs=(hbm,) * 5,
-            out_specs=(hbm,) * 7,
+            out_specs=(hbm,) * (7 + len(table_shapes)),
             scratch_shapes=(
                 dma((streams,)),
-                dma((streams,)),
-                dma((buffers, streams)),
-                pltpu.SemaphoreType.REGULAR((streams,)),
-                dma((streams,)),
-                vmem(shape, latent.dtype),
-                vmem((buffers, *shape), latent.dtype),
+                dma((hops, streams)),
+                dma,
                 vmem((2, 2, hidden, tn), chip_rows.dtype),
                 dma((2, 2)),
                 vmem((n * run_rows + _SORT_ROWS, 128), jnp.int32),
@@ -4365,17 +4462,23 @@ def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, rou
                 vmem((1,), jnp.int32),
                 dma((6,)),
                 dma((1 + row_tiles,)),
+                dma((2,)),
+                *table_scratch,
             ),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=41,
-            vmem_limit_bytes=min(3 * rows * width * 2 + weight_bytes + tile_bytes + route_bytes + 8 * 1024**2,
+            vmem_limit_bytes=min(weight_bytes + tile_bytes + route_bytes + 8 * 1024**2,
                                  pltpu.get_tpu_info().vmem_capacity_bytes),
+            disable_bounds_checks=True,
+            flags={"XLA_TPU_RESCHEDULE_DMA_DONES": GATHER_RESCHEDULE_DMA_DONES},
         ),
         name="kimi_prefill_moe_latent_ag_shared",
     )(jnp.asarray(tables, jnp.int32), layer, latent, hidden_local, shared_gu, route_ids,
       route_probs)
-    return tuple(outputs)
+    if count_tables is None:
+        return tuple(outputs[:6])
+    return (*outputs[:6], list(outputs[7:]))
 
 
 def _enter_pair_exchange(ranks):

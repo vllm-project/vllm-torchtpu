@@ -1294,14 +1294,25 @@ def _all_gather_kernel(
     regions,
     buffers,
     striped=False,
+    pair_sems=None,
+    pair_step=1,
 ):
     """Ring all-gather of every rank's rows. ``striped``: the rows are SP
     stripes (``sp_token_index``) and land in window order; otherwise owner
-    o's rows land at ``[o rows, (o + 1) rows)``."""
+    o's rows land at ``[o rows, (o + 1) rows)``.
+
+    ``pair_sems`` (DMA ``(2,)``): a stream's last hop brings its successor's
+    own region, so where the successor is the chip partner (``rank ^ 1``)
+    the partner copies that region straight into ``out`` at step
+    ``pair_step`` and the ring skips the hop, which would carry it over the
+    other cores' links."""
     tile = pl.program_id(0)
     step = pl.program_id(1)
     rank = lax.axis_index("k3_sp")
     n = tables.shape[-1]
+    if pair_sems is not None and (striped or n < 4 or not 0 < pair_step < n - 1):
+        raise ValueError("the chip-pair hop takes an unstriped ring of at least 4 ranks, from a step "
+                         "past step 0's entry barrier and before the last forward")
     positions = [tables[f, 0, rank] for f in range(3)]
     local_first = tile * payload.shape[0]
     stripe = window_stripe(x.shape[0])
@@ -1335,6 +1346,18 @@ def _all_gather_kernel(
         target = peer(pos + direction, jnp.int32(family))
         source = peer(pos - direction, jnp.int32(family))
         rows, cols = pl.ds(begin, size), pl.ds(col, width)
+        receives, forwards, last = step > 0, step < n - 1, step
+        if pair_sems is not None:
+            partner = rank ^ 1
+            # by_pair: our last hop's region comes from the partner; to_pair: ours goes to it.
+            by_pair, to_pair = target[0] == partner, source[0] == partner
+            ring_in = jnp.logical_not(jnp.logical_and(step == n - 1, by_pair))
+            receives = jnp.logical_and(receives, ring_in)
+            # Our successor takes its successor's region from its partner: drop our last forward.
+            skip = peer(pos + 2 * direction, jnp.int32(family))[0] == (target[0] ^ 1)
+            forwards = jnp.logical_and(forwards, jnp.logical_not(jnp.logical_and(step == n - 2, skip)))
+            # Without the last receive, the last store left is the previous step's.
+            last = jnp.where(ring_in, step, step - 1)
 
         def remote(index):
             return pltpu.make_async_remote_copy(
@@ -1372,9 +1395,28 @@ def _all_gather_kernel(
                 load_sems.at[s],
             ).wait()
 
-        @pl.when(step > 0)
+        def direct(begin=begin, size=size, cols=cols):
+            """Our region straight into the chip partner's ``out``."""
+            return pltpu.make_async_remote_copy(
+                x.at[part(pl.ds(local_first + begin, size), cols)],
+                out.at[part(pl.ds(tables[family, 2, rank] * x.shape[0] + tile * payload.shape[0] + begin, size), cols)],
+                pair_sems.at[0],
+                pair_sems.at[1],
+                device_id=(partner,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+
+        if pair_sems is not None:
+            # A remote copy's wait() also waits its send: wait our sends apart, without the dropped one.
+            sent = jnp.logical_and(step > 0, jnp.logical_not(jnp.logical_and(step == n - 1, skip)))
+            pl.when(sent)(lambda remote=remote: remote(step - 1).wait_send())
+
+        @pl.when(receives)
         def receive():
-            remote(step - 1).wait()
+            if pair_sems is None:
+                remote(step - 1).wait()
+            else:
+                remote(step - 1).wait_recv()
             for copy in store(step - 1):
                 copy.wait()
             payload.at[part(rows, cols)][...] = received.at[((step - 1) % buffers, *part(rows, cols))][...]
@@ -1382,10 +1424,16 @@ def _all_gather_kernel(
                 credits.at[s], 1, device_id=source, device_id_type=pl.DeviceIdType.MESH
             )
 
-        for copy in store(step):
-            copy.start()
+        def stored():
+            for copy in store(step):
+                copy.start()
 
-        @pl.when(step < n - 1)
+        if pair_sems is None:
+            stored()
+        else:
+            pl.when(ring_in)(stored)
+
+        @pl.when(forwards)
         def forward():
             @pl.when(step >= buffers)
             def acquire():
@@ -1393,11 +1441,93 @@ def _all_gather_kernel(
 
             remote(step).start()
 
+        if pair_sems is not None:
+            pl.when(jnp.logical_and(step == pair_step, to_pair))(lambda direct=direct: direct().start())
+
         @pl.when(step == n - 1)
         def finish():
-            for copy in store(step):
+            for copy in store(last):
                 copy.wait()
+            if pair_sems is not None:
+                pl.when(by_pair)(lambda direct=direct: direct().wait_recv())
+                pl.when(to_pair)(lambda direct=direct: direct().wait_send())
             pl.semaphore_wait(credits.at[s], buffers)
+
+
+def _all_gather_out_kernel(tables, x, out, send_sems, recv_sems, own_sem, pair_sems, *, regions, pair_step=1):
+    """``_all_gather_kernel(..., pair_sems=pair_sems)`` (unstriped, one row
+    tile) with every hop a copy between HBM outputs: at step s a stream sends
+    the region of the owner s ring positions behind from this rank's ``out``
+    (step 0: from ``x``) to the same rows of the target's ``out``. The rows
+    never pass through VMEM, so a hop needs no receive copy, store or
+    credit: no region of ``out`` is written twice. ``own_sem``: DMA, our rows
+    into our ``out``; ``recv_sems``: DMA ``(n - 1, streams)``, one per hop,
+    so a wait never counts a later hop's bytes."""
+    step = pl.program_id(1)
+    rank = lax.axis_index("k3_sp")
+    n = tables.shape[-1]
+    if n < 4 or not 0 < pair_step < n - 1:
+        raise ValueError("the chip-pair hop takes a ring of at least 4 ranks, from a step past step 0's "
+                         "entry barrier and before the last forward")
+    rows = x.shape[0]
+    positions = [tables[f, 0, rank] for f in range(3)]
+    partner = rank ^ 1
+
+    def part(first, size, cols):  # a packed latent ([rows, 2, 1792]) moves both halves with each column range
+        return (pl.ds(first, size), slice(None), cols) if len(x.shape) == 3 else (pl.ds(first, size), cols)
+
+    def owner(pos, family):
+        return tables[family, 1, pos % n]
+
+    def at_owner(o, begin, size, cols, family):
+        """Rows ``begin`` .. of mesh rank ``o``'s rows in ``out``."""
+        return part(tables[family, 2, o] * rows + begin, size, cols)
+
+    own = pltpu.make_async_copy(x, out.at[pl.ds(tables[0, 2, rank] * rows, rows)], own_sem)
+    pl.when(step == 0)(lambda: _ring_enter(tables, rank))
+    pl.when(step == 0)(own.start)
+
+    for s, (begin, size, col, width) in enumerate(regions):
+        family = (s // 2) % 3
+        direction = -1 if s % 2 == 0 else 1
+        pos = positions[family]
+        target = owner(pos + direction, jnp.int32(family))
+        cols = pl.ds(col, width)
+        # by_pair: our last hop's region comes from the partner; to_pair: ours goes to it.
+        by_pair, to_pair = target == partner, owner(pos - direction, jnp.int32(family)) == partner
+        ring_in = jnp.logical_not(jnp.logical_and(step == n - 1, by_pair))
+        # Our successor takes its successor's region from its partner: drop our last forward.
+        skip = owner(pos + 2 * direction, jnp.int32(family)) == (target ^ 1)
+        forwards = jnp.logical_and(step < n - 1, jnp.logical_not(jnp.logical_and(step == n - 2, skip)))
+
+        def hop(index, source=None, begin=begin, size=size, cols=cols, family=family, s=s, pos=pos,
+                direction=direction, target=target):
+            region = at_owner(owner(pos - direction * index, jnp.int32(family)), begin, size, cols, family)
+            return pltpu.make_async_remote_copy(
+                out.at[region] if source is None else source, out.at[region], send_sems.at[s],
+                recv_sems.at[index, s], device_id=(target,),
+                device_id_type=pl.DeviceIdType.MESH)
+
+        def direct(begin=begin, size=size, cols=cols, family=family):
+            """Our region straight into the chip partner's ``out``."""
+            return pltpu.make_async_remote_copy(
+                x.at[part(begin, size, cols)], out.at[at_owner(rank, begin, size, cols, family)],
+                pair_sems.at[0], pair_sems.at[1], device_id=(partner,), device_id_type=pl.DeviceIdType.MESH)
+
+        sent = jnp.logical_and(step > 0, jnp.logical_not(jnp.logical_and(step == n - 1, skip)))
+        pl.when(sent)(lambda hop=hop: hop(step - 1).wait_send())
+        pl.when(jnp.logical_and(step > 0, ring_in))(lambda hop=hop: hop(step - 1).wait_recv())
+        pl.when(jnp.logical_and(forwards, step == 0))(
+            lambda hop=hop, begin=begin, size=size, cols=cols: hop(0, x.at[part(begin, size, cols)]).start())
+        pl.when(jnp.logical_and(forwards, step > 0))(lambda hop=hop: hop(step).start())
+        pl.when(jnp.logical_and(step == pair_step, to_pair))(lambda direct=direct: direct().start())
+
+        @pl.when(step == n - 1)
+        def finish(direct=direct, by_pair=by_pair, to_pair=to_pair):
+            pl.when(by_pair)(lambda: direct().wait_recv())
+            pl.when(to_pair)(lambda: direct().wait_send())
+
+    pl.when(step == n - 1)(own.wait)
 
 
 def _project_ring_kernel(
@@ -6351,6 +6481,214 @@ def _moe_sp_tail(routed, shared, prefix_local, length, weights, *,
     output = (up + shared).astype(jnp.bfloat16)
     output = jnp.where(valid_rows[:, None], output, 0)
     return (prefix_local + output).astype(jnp.bfloat16)
+
+
+# The stage MoE tail's latent-up product in the K order XLA's tail fusion sums it in on device:
+# windows of three 256-deep MXU passes chained in one accumulator, each window popped and added to
+# an F32 sum in ascending K, the two-pass remainder last (found by an on-device comparison of
+# replayed accumulation orders against the fusion's outputs). Only these windows take the kernel.
+TAIL_UP_WINDOWS = frozenset({8192})
+TAIL_UP_PASSES = 3  # 256-deep passes per K window
+TAIL_UP_COLUMNS = 256  # output columns per MXU in a step: one MXU tile, the weight block it holds
+TAIL_UP_CHUNK = 128  # rows per MXU accumulator
+TAIL_UP_MXUS = 2  # each MXU takes its own TAIL_UP_COLUMNS of a step, over the same rows
+TAIL_UP_ACCUMULATORS = 4  # per MXU: TAIL_UP_CHUNK x 256 F32 each, its whole result buffer
+
+
+TAIL_UP_WEIGHT_SLOTS = 3  # weight blocks in flight: the next step's is awaited mid-step
+TAIL_UP_STORE_PASS = 3  # the pass of step c + 1's first half after which step c's output store starts
+TAIL_UP_COPY_PASS = 7  # the pass of a step's first half after which its copies are awaited and the next started
+TAIL_UP_WEIGHT_COPIES = 4  # concurrent copies, by K rows, of each step's weight block
+TAIL_UP_LP_SCHEDULER = True  # schedule the kernel with the LLO's LP scheduler (Mosaic flag)
+TAIL_UP_ROW_SLOTS = 4  # routed row tiles in flight while the rows are normalized
+
+
+def _moe_tail_up_kernel(table, routed, rstd, norm, up, partial, partner, prefix, valid, out, lhs, wbuf,
+                        total, rows_in, shared_in, partner_in, prefix_in, staged, wsem, rsem, isem, osem):
+    """``out`` = ``_moe_sp_tail`` of this core's rows with weight layer ``table[0]``
+    (``table[1]``: the first row of this core's half of ``partial``): the rows normalized into
+    ``lhs`` once, then per step of ``TAIL_UP_MXUS`` x 256 columns the weight block read once, each
+    MXU holding its 256 columns' weights while both take the same row loads, one half of the rows
+    at a time, the K windows summed as ``TAIL_UP_PASSES`` describes, and XLA's adds.
+
+    The steps are unrolled and every copy is issued or awaited between two of a step's passes,
+    so one step's last window and adds share their basic block with the next step's products."""
+    rows, hidden = routed.shape
+    width = TAIL_UP_MXUS * TAIL_UP_COLUMNS  # a step's columns: MXU m takes its m-th 256
+    steps, passes, depth = up.shape[2] // width, hidden // 256, 256
+    chunks = TAIL_UP_ACCUMULATORS
+    halves = rows // (chunks * TAIL_UP_CHUNK)  # both MXUs take the same rows, one half at a time
+    tiles = rows // TAIL_UP_CHUNK
+    layer, half = table[0], table[1]
+
+    def cols(c):
+        return pl.ds(c * width, width)
+
+    def weight_copies(c):
+        slot, part = c % TAIL_UP_WEIGHT_SLOTS, hidden // TAIL_UP_WEIGHT_COPIES
+        return [pltpu.make_async_copy(up.at[layer, pl.ds(i * part, part), cols(c)],
+                                      wbuf.at[slot, pl.ds(i * part, part)], wsem.at[slot])
+                for i in range(TAIL_UP_WEIGHT_COPIES)]
+
+    def row_copy(t, slot):
+        return pltpu.make_async_copy(routed.at[pl.ds(t * TAIL_UP_CHUNK, TAIL_UP_CHUNK)], rows_in.at[slot],
+                                     rsem.at[slot])
+
+    def input_copies(c):
+        mine, slot = pl.ds(pl.multiple_of(half, rows), rows), c % 2
+        return (pltpu.make_async_copy(partial.at[mine, cols(c)], shared_in.at[slot], isem.at[0, slot]),
+                pltpu.make_async_copy(partner.at[:, cols(c)], partner_in.at[slot], isem.at[1, slot]),
+                pltpu.make_async_copy(prefix.at[:, cols(c)], prefix_in.at[slot], isem.at[2, slot]))
+
+    def store(c):
+        return pltpu.make_async_copy(staged.at[c % 2], out.at[:, cols(c)], osem.at[c % 2])
+
+    for t in range(min(tiles, TAIL_UP_ROW_SLOTS)):
+        row_copy(t, t).start()
+    for copy in weight_copies(0):
+        copy.start()
+
+    def normalize(t):
+        row_copy(t, t % TAIL_UP_ROW_SLOTS).wait()
+        r = pl.ds(t * TAIL_UP_CHUNK, TAIL_UP_CHUNK)
+        # As _moe_sp_tail: (rows * rstd) * norm, rounded to BF16 once.
+        lhs[r] = ((rows_in[t % TAIL_UP_ROW_SLOTS] * rstd[r]) * norm[...]).astype(lhs.dtype)
+        if t + TAIL_UP_ROW_SLOTS < tiles:
+            row_copy(t + TAIL_UP_ROW_SLOTS, t % TAIL_UP_ROW_SLOTS).start()
+
+    # The first half's rows before the first products; the rest after the first step's odd passes.
+    if passes // 2 < tiles - chunks:
+        raise ValueError("the first step's passes normalize the second half's rows")
+    for t in range(chunks):
+        normalize(t)
+    for c in range(1, min(steps, TAIL_UP_WEIGHT_SLOTS - 1)):
+        for copy in weight_copies(c):
+            copy.start()
+    for copy in input_copies(0):
+        copy.start()
+
+    def chunk(h, a):
+        return pl.ds((h * chunks + a) * TAIL_UP_CHUNK, TAIL_UP_CHUNK)
+
+    def mxu_cols(m):
+        return pl.ds(m * TAIL_UP_COLUMNS, TAIL_UP_COLUMNS)
+
+    def epilogue(c, r, n, routed_sum):
+        slot = c % 2
+        # As _moe_sp_shared_pair_sum and _moe_sp_tail: each sum rounded to BF16.
+        shared = (shared_in[slot, r, n] + partner_in[slot, r, n]).astype(jnp.bfloat16)
+        output = (routed_sum.astype(jnp.bfloat16) + shared).astype(jnp.bfloat16)
+        output = jnp.where(valid[r] != 0, output, jnp.zeros_like(output))
+        staged[slot, r, n] = (prefix_in[slot, r, n] + output).astype(staged.dtype)
+
+    def copies(c):
+        if c + 1 < steps:
+            for copy in weight_copies(c + 1):
+                copy.wait()
+        if c + TAIL_UP_WEIGHT_SLOTS - 1 < steps:
+            for copy in weight_copies(c + TAIL_UP_WEIGHT_SLOTS - 1):
+                copy.start()
+        for copy in input_copies(c):
+            copy.wait()
+        if c + 1 < steps:  # into the slot step c - 1's adds have read
+            for copy in input_copies(c + 1):
+                copy.start()
+        if c >= 2:  # out of the slot step c's adds write
+            store(c - 2).wait()
+
+    def body(*flat):
+        accs = [flat[m * chunks:(m + 1) * chunks] for m in range(TAIL_UP_MXUS)]
+        for acc in flat:  # the accumulators are not cleared at a call's entry
+            pltpu.matmul_pop(acc)
+        for copy in weight_copies(0):
+            copy.wait()
+        for c in range(steps):
+            wslot = c % TAIL_UP_WEIGHT_SLOTS
+            for h in range(halves):
+                for k in range(passes):
+                    for m in range(TAIL_UP_MXUS):
+                        pltpu.matmul_push_rhs(wbuf[wslot, k * depth:(k + 1) * depth, mxu_cols(m)], k % 2, m)
+                    for a in range(chunks):
+                        x = lhs[chunk(h, a), k * depth:(k + 1) * depth]
+                        for m in range(TAIL_UP_MXUS):
+                            pltpu.matmul_acc_lhs(accs[m][a], x, k % 2 if a == 0 else None)
+                    if c == 0 and h == 0 and k % 2 and chunks + k // 2 < tiles:
+                        normalize(chunks + k // 2)
+                    # Before the first half's adds, which read the inputs and write the staged slot.
+                    if c > 0 and h == 0 and k == min(TAIL_UP_STORE_PASS, passes - 1):
+                        store(c - 1).start()
+                    if h == 0 and k == min(TAIL_UP_COPY_PASS, passes - 1):
+                        copies(c)
+                    if (k + 1) % TAIL_UP_PASSES and k != passes - 1:
+                        continue
+                    for a in range(chunks):
+                        for m in range(TAIL_UP_MXUS):
+                            t, n = pl.ds(a * TAIL_UP_CHUNK, TAIL_UP_CHUNK), mxu_cols(m)
+                            # XLA adds the first window to a zeroed sum.
+                            prior = total[t, n] if k >= TAIL_UP_PASSES else jnp.zeros(total[t, n].shape, total.dtype)
+                            routed_sum = prior + pltpu.matmul_pop(accs[m][a])
+                            if k == passes - 1:
+                                epilogue(c, chunk(h, a), n, routed_sum)
+                            else:
+                                total[t, n] = routed_sum
+        store(steps - 1).start()
+        for last in range(max(0, steps - 2), steps):
+            store(last).wait()
+
+    pl.run_scoped(body, *[pltpu.ACC(m)((TAIL_UP_CHUNK, TAIL_UP_COLUMNS), jnp.float32)
+                          for m in range(TAIL_UP_MXUS) for _ in range(TAIL_UP_ACCUMULATORS)])
+
+
+def moe_tail_up(routed, partial, partner, prefix_local, length, latent_up, latent_norm, slot, *, axis_name, eps,
+                n):
+    """Inside ``shard_map``: ``_moe_sp_tail(routed, _moe_sp_shared_pair_sum(partial, partner), ...)``
+    with layer ``slot`` of the stacked ``latent_up`` / ``latent_norm``, the same values, in one kernel
+    (``_moe_tail_up_kernel``) that reads each weight column once. The norm's row sums stay in XLA.
+    TPU only (explicit MXU ops)."""
+    rows, hidden = routed.shape
+    width = latent_up.shape[2]
+    if (rows != TAIL_UP_MXUS * TAIL_UP_ACCUMULATORS * TAIL_UP_CHUNK or hidden % 256
+            or width % (TAIL_UP_MXUS * TAIL_UP_COLUMNS)
+            or hidden % (16 * TAIL_UP_WEIGHT_COPIES)):
+        raise ValueError("the latent-up kernel takes 1024 rows, whole MXU passes, whole MXU tiles and weight copies of "
+                         "whole 16-row tiles")
+    for name, x in (("routed", routed), ("partial", partial), ("partner", partner)):
+        if x.dtype != jnp.float32:
+            raise ValueError(f"the latent-up kernel reads F32 {name} rows, not {x.dtype}")
+    rank = jax.lax.axis_index(axis_name)
+    valid_rows = sp_token_index(rank, jnp.arange(rows), window_stripe(rows), n) < length.reshape(())
+    rstd = jax.lax.rsqrt(jnp.mean(routed * routed, axis=1, keepdims=True) + eps)
+    norm = jax.lax.dynamic_index_in_dim(latent_norm, slot[0], keepdims=False)[:, :hidden]
+    table = jnp.stack([slot[0], rank % 2 * rows]).astype(jnp.int32)
+    hbm, vmem = pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.VMEM)
+    block = (rows, TAIL_UP_MXUS * TAIL_UP_COLUMNS)
+    return pl.pallas_call(
+        _moe_tail_up_kernel,
+        out_shape=jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[hbm, vmem, vmem, hbm, hbm, hbm, hbm, vmem],
+            out_specs=hbm,
+            scratch_shapes=(
+                pltpu.VMEM((rows, hidden), jnp.bfloat16),
+                pltpu.VMEM((TAIL_UP_WEIGHT_SLOTS, hidden, block[1]), latent_up.dtype),
+                pltpu.VMEM((TAIL_UP_ACCUMULATORS * TAIL_UP_CHUNK, block[1]), jnp.float32),
+                pltpu.VMEM((TAIL_UP_ROW_SLOTS, TAIL_UP_CHUNK, hidden), jnp.float32),
+                pltpu.VMEM((2, *block), jnp.float32),
+                pltpu.VMEM((2, *block), jnp.float32),
+                pltpu.VMEM((2, *block), jnp.bfloat16),
+                pltpu.VMEM((2, *block), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((TAIL_UP_WEIGHT_SLOTS,)),
+                pltpu.SemaphoreType.DMA((TAIL_UP_ROW_SLOTS,)),
+                pltpu.SemaphoreType.DMA((3, 2)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=64 * 1024**2,
+                                             flags={"XLA_TPU_FORCE_LP_LLO_SCHEDULER": TAIL_UP_LP_SCHEDULER}),
+        name="kimi_prefill_moe_tail_up",
+    )(table, routed, rstd, norm, latent_up, partial, partner, prefix_local.astype(jnp.bfloat16),
+      valid_rows.astype(jnp.int32)[:, None])
 
 
 def make_moe_fused_sp_repacked(mesh, *, seq_len, eps=1e-5, collective_id=42,

@@ -26,6 +26,7 @@ from jax.experimental.pallas import tpu as pltpu
 from .loops import T, F32
 
 POP_FROM = 1      # the previous unit's pops are spread over K steps POP_FROM .. KT - 2 of a unit: its last products have long left the MXU by then
+DRAIN_TILES = 2      # row tiles the last drain takes through each pushed weight tile: a unit is MXU-issue bound, and pushing a tile costs as many MXU slots as its 16 row groups' products
 
 
 def supports(rows, inner, hidden):
@@ -50,6 +51,7 @@ class Units:
         self.NG, self.KT, self.CW = self.tm // 16, inner // T, 2 * T
         self.row_tiles, self.count, self.columns = pair // self.tm, rows // self.tm, hidden // self.CW
         self.units = self.columns * self.row_tiles
+        self.drain_tiles = DRAIN_TILES if self.count % DRAIN_TILES == 0 else 1      # a drain step's row tiles: rows of one chip of the pair, under one column pair
         self.rank = lax.axis_index("k3_sp")
         self.first = (1 - (self.rank & 1)) * self.count      # the partner's row tiles are [first, first + count), taken mod row_tiles
 
@@ -170,59 +172,70 @@ def loop_scratch(rows, inner, dtype):
 
 def shared_down_overlapped(reduce, units, *, start=0):
     """``reduce(idle, polls)``: the ring drain, which calls ``idle(poll)`` after each of at least ``polls`` polls; runs units ``start`` .. ``units.units - 1``
-    (``start`` < ``units.units``: the earlier ones ran in ``loop_units``), one per poll, then takes the partner's tiles of every unit."""
-    U = units; NG, KT, row_tiles, columns, total = U.NG, U.KT, U.row_tiles, U.columns, U.units
-    pop_step = lambda g: POP_FROM + g * (KT - 1 - POP_FROM) // NG      # the K step of a unit after which it pops the previous unit's group g (both MXUs)
+    (``start`` < ``units.units``, a multiple of ``units.drain_tiles``: the earlier ones ran in ``loop_units``), ``units.drain_tiles`` of them (a step) per poll, then takes the partner's tiles of every unit."""
+    U = units; R = U.drain_tiles; NG, KT, row_tiles, columns, total = U.NG, U.KT, U.row_tiles, U.columns, U.units
+    G = R * NG      # a step's 16-row groups per MXU
+    pop_step = lambda g: POP_FROM + g * (KT - 1 - POP_FROM) // G      # the K step of a step after which it pops the previous step's group g (both MXUs)
 
     def scoped(lhs, weights, out, lhs_sems, w_sems, out_sems, *accs):
-        A = [[list(accs[(2 * p + m) * NG:(2 * p + m + 1) * NG]) for m in range(2)] for p in range(2)]      # A[p][m]: the accumulators of the units of parity p
+        A = [[list(accs[(2 * p + m) * G:(2 * p + m + 1) * G]) for m in range(2)] for p in range(2)]      # A[p][m]: the accumulators of the steps of parity p
 
         def lhs_copy(u):      # unit u's row tile into lhs[i], where the later column pairs' units of that row tile take it from
             i = U.place(u)[1]
-            return U.lhs_copy(u, lhs.at[i], lhs_sems.at[i & 1])
+            return U.lhs_copy(u, lhs.at[i], lhs_sems.at[i % (2 * R)])
 
         def w_copy(column):
             return U.w_copy(column, weights.at[column & 1], w_sems.at[column & 1])
 
-        def product(u, p):      # unit u (parity p) into A[p], popping the previous unit's A[1 - p] between its K steps (the first unit pops the cleared set)
-            wslot, i = (u // row_tiles) & 1, u % row_tiles
+        def stores(u0, q, f):      # f(unit, its rows in `out`, its semaphore) for the units of the step from u0, popped into out[q]
+            for r in range(R): f(u0 + r, out.at[q, r], out_sems.at[q, r])
+
+        def product(u0, p):      # the step from unit u0 (parity p) into A[p], popping the previous step's A[1 - p] between its K steps (the first step pops the cleared set)
+            wslot, i0 = (u0 // row_tiles) & 1, u0 % row_tiles
             for m in range(2): U.push(weights.at[wslot], 0, m, 0)
             for kk in range(KT):
                 for m in range(2):
                     if kk + 1 < KT: U.push(weights.at[wslot], kk + 1, m, (kk + 1) % 2)
-                    for g in range(NG): U.acc(A[p][m][g], lhs.at[i], g, kk)
-                for g in range(NG):
+                    for g in range(G):      # each pushed weight tile serves all R row tiles: a row's K steps accumulate in the same order as one tile alone
+                        rows = lhs.at[i0 + g // NG]
+                        pltpu.matmul_acc_lhs(A[p][m][g], rows[(g % NG) * 16:(g % NG + 1) * 16, kk * T:(kk + 1) * T], (kk % 2) if g == 0 else None)
+                for g in range(G):
                     if pop_step(g) == kk:
-                        for m in range(2): U.pop(A[1 - p][m][g], out.at[1 - p], m, g)
+                        for m in range(2): U.pop(A[1 - p][m][g], out.at[1 - p, g // NG], m, g % NG)
 
-        def unit(u, p):
-            column, i, _ = U.place(u)
-            fresh = (i == 0) | (u == start)      # the unit's column pair's weights are awaited here
-            pl.when(u - start < row_tiles)(lambda: lhs_copy(u).wait())
-            pl.when((u + 1 - start < row_tiles) & (u + 1 < total))(lambda: lhs_copy(u + 1).start())
+        def step(u0, p):
+            column, i0, _ = U.place(u0)
+            fresh = (i0 == 0) | (u0 == start)      # the step's column pair's weights are awaited here
+            @pl.when(u0 - start < row_tiles)
+            def _():
+                for r in range(R): lhs_copy(u0 + r).wait()
+            @pl.when((u0 + R - start < row_tiles) & (u0 + R < total))
+            def _():
+                for r in range(R): lhs_copy(u0 + R + r).start()
             pl.when(fresh)(lambda: w_copy(column).wait())
             pl.when(fresh & (column + 1 < columns))(lambda: w_copy(column + 1).start())      # the next column pair's weights into the other buffer
-            pl.when(u - start >= 3)(lambda: U.store_wait(u - 3, out.at[(u - 3) & 1], out_sems.at[(u - 3) & 1]))      # out[1 - p] is free for the previous unit's rows
-            product(u, p)
-            pl.when(u - start >= 1)(lambda: U.store_start(u - 1, out.at[(u - 1) & 1], out_sems.at[(u - 1) & 1]))
+            pl.when(u0 - start >= 3 * R)(lambda: stores(u0 - 3 * R, 1 - p, U.store_wait))      # out[1 - p] is free for the previous step's rows
+            product(u0, p)
+            pl.when(u0 - start >= R)(lambda: stores(u0 - R, 1 - p, U.store_start))
 
         for p in range(2):
             for m in range(2):
-                for g in range(NG): pltpu.matmul_pop(A[p][m][g])      # clear the accumulators (as the v2 loops')
-        w_copy(U.place(start)[0]).start(); lhs_copy(start).start()
+                for g in range(G): pltpu.matmul_pop(A[p][m][g])      # clear the accumulators (as the v2 loops')
+        w_copy(U.place(start)[0]).start()
+        for r in range(R): lhs_copy(start + r).start()
 
-        def poll_unit(u):
-            for p in range(2): pl.when((u & 1) == p)(lambda p=p: unit(u, p))
-        reduce(lambda poll: pl.when(start + poll < total)(lambda: poll_unit(start + poll)), total - start)
-        last = total - 1
-        pl.when(last - 2 >= start)(lambda: U.store_wait(last - 2, out.at[last & 1], out_sems.at[last & 1]))      # out[last & 1] is free
+        def poll_step(u0):
+            for p in range(2): pl.when(((u0 // R) & 1) == p)(lambda p=p: step(u0, p))
+        reduce(lambda poll: pl.when(start + poll * R < total)(lambda: poll_step(start + poll * R)), (total - start) // R)
+        last = total - R; lp = (last // R) & 1      # the last step
+        pl.when(last - 2 * R >= start)(lambda: stores(last - 2 * R, lp, U.store_wait))      # out[lp] is free
         for m in range(2):
-            for g in range(NG): U.pop(A[last & 1][m][g], out.at[last & 1], m, g)
-        U.store_start(last, out.at[last & 1], out_sems.at[last & 1])
-        pl.when(last - 1 >= start)(lambda: U.store_wait(last - 1, out.at[(last - 1) & 1], out_sems.at[(last - 1) & 1]))
-        U.store_wait(last, out.at[last & 1], out_sems.at[last & 1])
-        U.received_all(out, out_sems)
+            for g in range(G): U.pop(A[lp][m][g], out.at[lp, g // NG], m, g % NG)
+        stores(last, lp, U.store_start)
+        pl.when(last - R >= start)(lambda: stores(last - R, 1 - lp, U.store_wait))
+        stores(last, lp, U.store_wait)
+        U.received_all(out.at[:, 0], out_sems.at[:, 0])
 
-    pl.run_scoped(scoped, pltpu.VMEM((row_tiles, U.tm, U.inner), U.mid.dtype), pltpu.VMEM((2, U.inner, U.CW), U.down.dtype), pltpu.VMEM((2, U.tm, U.CW), F32),
-                  pltpu.SemaphoreType.DMA((2,)), pltpu.SemaphoreType.DMA((2,)), pltpu.SemaphoreType.DMA((2,)),
-                  *[pltpu.ACC(m)((16, T), F32) for _ in range(2) for m in range(2) for _ in range(NG)])
+    pl.run_scoped(scoped, pltpu.VMEM((row_tiles, U.tm, U.inner), U.mid.dtype), pltpu.VMEM((2, U.inner, U.CW), U.down.dtype), pltpu.VMEM((2, R, U.tm, U.CW), F32),
+                  pltpu.SemaphoreType.DMA((2 * R,)), pltpu.SemaphoreType.DMA((2,)), pltpu.SemaphoreType.DMA((2, R)),
+                  *[pltpu.ACC(m)((16, T), F32) for _ in range(2) for m in range(2) for _ in range(G)])
