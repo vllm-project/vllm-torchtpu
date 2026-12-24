@@ -455,7 +455,7 @@ def _sc_bitset_dedup_body(
         cp.wait()
 
     def _push_out(src, dst):
-        cp = pltpu.make_async_copy(src, dst, src_sem=dma_sem.at[0])
+        cp = pltpu.make_async_copy(src, dst, sem=None, src_sem=dma_sem.at[0])
         cp.start()
         cp.wait()
 
@@ -845,9 +845,8 @@ def _prepare_union_plan_sc(
             jax.ShapeDtypeStruct((num_chunks, lanes), jnp.int32),
         ),
         compiler_params=pltpu.CompilerParams(
-            use_tc_tiling_on_sc=False,
-            needs_layout_passes=True,
             disable_bounds_checks=True,
+            needs_layout_passes=False,
         ),
         scratch_types=scratch_types,
         mesh=mesh,
