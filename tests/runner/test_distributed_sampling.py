@@ -1671,9 +1671,7 @@ def test_cutoff_search_samples_greedy_small_top_k_and_pure_temp_chunk(
     runner._unfenced_h2d_sources = []
     runner._registered_h2d_sources = set()
     full_logits = _spread_logits(4, dtype)
-    temperatures, top_k, top_p = runner._build_padded_sampling_params(
-        0, 3, full_logits, temp_dtype=torch.float32
-    )
+    temperatures, top_k, top_p = runner._build_padded_sampling_params(0, 3, full_logits)
     assert top_k[:, 0].tolist() == [0, 5, 0, 0]
 
     kept_logits, tokens = _run_cutoff_search(
