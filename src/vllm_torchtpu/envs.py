@@ -272,6 +272,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS: int = 4096
     VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN: int = 8
     VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE: int = 65536
+    VLLM_TPU_DP_DECODE_RANK_SLACK: int | None = None
 
 
 def env_with_choices(
@@ -509,6 +510,22 @@ def env_positive_int_or_none(
         return value
 
     return _get_positive_int_or_none_env
+
+
+def env_nonnegative_int_or_none(env_name: str) -> Callable[[], int | None]:
+    """Optional knob that must not be negative when it is set.
+
+    Unset or empty reads as ``None`` (the feature is off).
+    """
+    parse_int = env_optional_int(env_name)
+
+    def _get_nonnegative_int_or_none_env() -> int | None:
+        value = parse_int()
+        if value is not None and value < 0:
+            raise ValueError(f"Invalid value '{value}' for {env_name}: must be >= 0.")
+        return value
+
+    return _get_nonnegative_int_or_none_env
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
@@ -1820,6 +1837,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE": env_positive_int(
         "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE", 65536
+    ),
+    # P/D decode server (core/dp_decode_rank_slack.py): a request that names
+    # its engine (X-data-parallel-rank) and loads remote KV goes to the least
+    # loaded engine instead when the named engine's waiting plus running
+    # requests exceed that engine's by more than this many. Unset: off.
+    "VLLM_TPU_DP_DECODE_RANK_SLACK": env_nonnegative_int_or_none(
+        "VLLM_TPU_DP_DECODE_RANK_SLACK"
     ),
 }
 
