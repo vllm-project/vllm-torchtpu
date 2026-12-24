@@ -2098,6 +2098,8 @@ def sparse_mla_union_prefill(
         m_lens: jax.Array,
         m_sg_s: jax.Array,
         m_sg_e: jax.Array,
+        *,
+        barrier_cache: bool = False,
     ) -> tuple[jax.Array, jax.Array]:
         start_u = tile_idx * jnp.int32(u_tile)
         t_phys = lax.dynamic_slice_in_dim(m_phys, start_u, u_tile, axis=1)
@@ -2106,11 +2108,16 @@ def sparse_mla_union_prefill(
         t_sg_s = jnp.clip(m_sg_s - start_u, 0, u_tile).astype(jnp.int32)
         t_sg_e = jnp.clip(m_sg_e - start_u, 0, u_tile).astype(jnp.int32)
         mega_start_q = mega_idx * eff_mega * chunk_q
+        kv_nope_tile = (
+            lax.optimization_barrier(cache_kv_nope)
+            if (barrier_cache and unified)
+            else cache_kv_nope
+        )
         if run_pallas:
             return _run_union_tile_tpu(
                 q_nope,
                 q_pe,
-                cache_kv_nope,
+                kv_nope_tile,
                 cache_kv_rope,
                 t_phys,
                 t_masks,
@@ -2135,7 +2142,7 @@ def sparse_mla_union_prefill(
         return _run_union_tile_reference(
             q_nope,
             q_pe,
-            cache_kv_nope,
+            kv_nope_tile,
             cache_kv_rope,
             t_phys,
             t_masks,
@@ -2181,8 +2188,19 @@ def sparse_mla_union_prefill(
         ):
             def _tile_step(t_idx, state):
                 cur_o, cur_lse = state
+                # Keep `cache_kv_nope` in its 128-minor 3D layout across the
+                # while-loop boundary so XLA WhileLoopInvariantCodeMotion
+                # never hoists `reshape(-1, 144)` into a 2D T(8,128) copy
+                # (+10.8 ms/layer on 3.26 GB unified caches).
                 t_o, t_lse = _run_tile(
-                    _m_idx, t_idx, _m_phys, _m_masks, _m_lens, _m_sg_s, _m_sg_e
+                    _m_idx,
+                    t_idx,
+                    _m_phys,
+                    _m_masks,
+                    _m_lens,
+                    _m_sg_s,
+                    _m_sg_e,
+                    barrier_cache=True,
                 )
                 return _merge_tile_lse(cur_o, cur_lse, t_o, t_lse)
 
