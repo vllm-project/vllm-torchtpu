@@ -200,12 +200,20 @@ def _mla_batched_token_major_dot_jax(
 ) -> jax.Array:
     """Token-major `[T, H, D] @ [H, D, K] -> [T, H, K]` via single `dot_general`."""
     w_cast = w.astype(x.dtype) if w.dtype != x.dtype else w
-    out = jax.lax.dot_general(
-        x,
-        w_cast,
-        dimension_numbers=(((2,), (1,)), ((1,), (0,))),
-        preferred_element_type=jnp.float32,
-    )
+    if jax.default_backend() != "tpu" and x.dtype == jnp.bfloat16:
+        out = jax.lax.dot_general(
+            x.astype(jnp.float32),
+            w_cast.astype(jnp.float32),
+            dimension_numbers=(((2,), (1,)), ((1,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+    else:
+        out = jax.lax.dot_general(
+            x,
+            w_cast,
+            dimension_numbers=(((2,), (1,)), ((1,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
     return jnp.transpose(out, (1, 0, 2)).astype(x.dtype)
 
 
@@ -215,12 +223,20 @@ def _mla_batched_token_major_dot_scaled_jax(
     w_scale: jax.Array,
 ) -> jax.Array:
     w_cast = w.astype(x.dtype) if w.dtype != x.dtype else w
-    out = jax.lax.dot_general(
-        x,
-        w_cast,
-        dimension_numbers=(((2,), (1,)), ((1,), (0,))),
-        preferred_element_type=jnp.float32,
-    )
+    if jax.default_backend() != "tpu" and x.dtype == jnp.bfloat16:
+        out = jax.lax.dot_general(
+            x.astype(jnp.float32),
+            w_cast.astype(jnp.float32),
+            dimension_numbers=(((2,), (1,)), ((1,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+    else:
+        out = jax.lax.dot_general(
+            x,
+            w_cast,
+            dimension_numbers=(((2,), (1,)), ((1,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
     out = jnp.transpose(out, (1, 0, 2))
     out = out * jnp.transpose(w_scale, (1, 0, 2)).astype(jnp.float32)
     return out.astype(x.dtype)

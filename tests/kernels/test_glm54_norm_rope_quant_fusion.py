@@ -260,7 +260,7 @@ def test_mla_token_major_bmm_and_fused_w_uv_o_proj_parity(num_tokens: int) -> No
         jnp.bfloat16
     )
     ql_ref = jnp.einsum(
-        "thd,hdk->thk", q_nope, w_uk, preferred_element_type=jnp.float32
+        "thd,hdk->thk", q_nope.astype(jnp.float32), w_uk.astype(jnp.float32)
     ).astype(jnp.bfloat16)
     ql_got = fp8_linear_op._mla_batched_token_major_dot_jax(q_nope, w_uk)
     cos, max_abs = _cosine_and_max_abs(np.asarray(ql_got), np.asarray(ql_ref))
@@ -275,7 +275,9 @@ def test_mla_token_major_bmm_and_fused_w_uv_o_proj_parity(num_tokens: int) -> No
     o_w_q, o_w_s = _make_fp8_linear_weights(rng, h * v_dim, hidden)
 
     uv_ref = (
-        jnp.einsum("thk,hkd->thd", attn_out, w_uv, preferred_element_type=jnp.float32)
+        jnp.einsum(
+            "thk,hkd->thd", attn_out.astype(jnp.float32), w_uv.astype(jnp.float32)
+        )
         .astype(jnp.bfloat16)
         .reshape(num_tokens, h * v_dim)
     )
