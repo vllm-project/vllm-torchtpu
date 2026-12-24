@@ -519,6 +519,7 @@ def test_maybe_select_and_size_compact_mamba_layout_forwards_num_attn_layers():
         max_num_reqs=9,
         _mamba_slot_stride=1,
         _mamba_num_blocks=None,
+        _uniform_mamba_layout=False,
     )
     mgr._compact_mamba_sizing = None
     mgr._available_kv_cache_hbm = lambda: avail
