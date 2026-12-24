@@ -139,7 +139,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_TAIL_BARRIER: bool = False
     MOE_FUSED_EP_PUSH_ONEHOT_SLOTS: bool = True
     MOE_FUSED_EP_PUSH_HBM_STAGING: bool = True
-    MOE_FUSED_EP_PUSH_HBM_STAGING_MIN_TOKENS: int = 65
+    MOE_FUSED_EP_PUSH_HBM_STAGING_MIN_TOKENS: int = 97
     MOE_FUSED_EP_PUSH_DISPATCH_AHEAD: int = 4
     MOE_FUSED_EP_PUSH_MATMUL_SCALE_REPEAT: bool = True
     MOE_FUSED_EP_PUSH_EXCHANGE_ROW_GATHER: bool = True
@@ -1237,9 +1237,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # straight from VMEM, since their visits carry a few rows and the fabric
     # is not the busy resource the slab keeps the tile loop off (push MoE at
     # the DSv4.1 DEP16 decode dims, ep8 bench, bit-exact: 48 tokens a shard
-    # 174.9 -> 173.6 us a layer; at 96 staging stays ahead, 193.6 vs 204.7).
+    # 174.9 -> 173.6 us a layer). With the dispatch window of
+    # MOE_FUSED_EP_PUSH_DISPATCH_AHEAD 96 tokens a shard ship from VMEM too
+    # (expert kernel 144.0 -> 140.6 us); 192 stays ahead staged (152.6 vs 155.7).
     "MOE_FUSED_EP_PUSH_HBM_STAGING_MIN_TOKENS": env_int(
-        "MOE_FUSED_EP_PUSH_HBM_STAGING_MIN_TOKENS", 65
+        "MOE_FUSED_EP_PUSH_HBM_STAGING_MIN_TOKENS", 97
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push: how many visit positions the expert
     # kernel's own dispatch pushes run ahead of its compute (>= 1); the experts
