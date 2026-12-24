@@ -112,7 +112,7 @@ def _ineligible_reason(vllm_config: "VllmConfig") -> str | None:
             "pooling models compute no logits, so busy engines would skip the "
             "lm_head collectives that idle engines run"
         )
-    mm_config = vllm_config.model_config.multimodal_config
+    mm_config = getattr(vllm_config.model_config, "multimodal_config", None)
     if vllm_config.model_config.is_multimodal_model and not (
         mm_config is not None and mm_config.language_model_only
     ):
