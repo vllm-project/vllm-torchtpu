@@ -31,6 +31,7 @@ class _FakeMQ:
     def __init__(self, items):
         self.items = collections.deque(items)
         self.reads = 0
+        self.spin_calls = []
 
     def dequeue(self, timeout=None):
         self.reads += 1
@@ -43,6 +44,7 @@ class _FakeMQ:
         return bool(self.items)
 
     def spin_until_readable(self, pending, deadline):
+        self.spin_calls.append((list(pending), deadline))
         return None
 
 
@@ -408,3 +410,95 @@ class TestFaninLate:
         ex_on.collective_rpc("execute_model", **kw)
         expected = {"method": "execute_model", **kw}
         assert calls == [("super", expected), ("late", expected)]
+
+    def test_non_block_wait_mqs_and_single_rank_and_non_ft_failures(self, monkeypatch):
+        monkeypatch.setattr(fanin_late, "stats", dict.fromkeys(fanin_late.stats, 0))
+        ok = WorkerProc.ResponseStatus.SUCCESS
+        fail = WorkerProc.ResponseStatus.FAILURE
+        fail_kv = WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT
+        agg = _FakeAgg()
+
+        # 1. non_block=True on late_ok waits only on mq0 (ignores unread mq1).
+        ex_nb, (mq0, mq1) = _make_ex([[(ok, "r0")], []], kv_agg=agg)
+        fut = fanin_late.collective_rpc_late(
+            ex_nb,
+            "execute_model",
+            args=(SimpleNamespace(has_sync_kv_loads=False),),
+            non_block=True,
+            unique_reply_rank=0,
+            kv_output_aggregator=agg,
+        )
+        assert fut.response_ready() is True
+        mq0.items.clear()
+        assert fut.response_ready() is False
+        fut.wait_for_response([], 1.0)
+        assert mq0.spin_calls == [([], 1.0)]
+        assert mq1.spin_calls == []
+
+        # Full-read (sync KV load) waits on all ranks, spinning on mq1 when mq0 ready.
+        ex_full, (fmq0, fmq1) = _make_ex([[(ok, "f0")], []], kv_agg=agg)
+        fut_full = fanin_late.collective_rpc_late(
+            ex_full,
+            "execute_model",
+            args=(SimpleNamespace(has_sync_kv_loads=True),),
+            non_block=True,
+            unique_reply_rank=0,
+            kv_output_aggregator=agg,
+        )
+        assert fut_full.response_ready() is False
+        fut_full.wait_for_response([], 2.0)
+        assert fmq0.spin_calls == []
+        assert fmq1.spin_calls == [([], 2.0)]
+
+        # 2. output_rank is not None drains prior late replies into carry and
+        # returns the single-rank reply unwrapped; failure raises RuntimeError.
+        ex_single, (sq0, sq1) = _make_ex(
+            [[(ok, "s0"), (ok, "draft-toks"), (fail, "boom")], [(ok, "s1")]],
+            kv_agg=agg,
+        )
+        assert (
+            fanin_late.collective_rpc_late(
+                ex_single,
+                "execute_model",
+                args=(SimpleNamespace(has_sync_kv_loads=False),),
+                unique_reply_rank=0,
+                kv_output_aggregator=agg,
+            )
+            == "s0"
+        )
+        draft = fanin_late.collective_rpc_late(
+            ex_single, "take_draft_token_ids", unique_reply_rank=0
+        )
+        assert draft == "draft-toks"
+        assert fanin_late._st(ex_single)["carry"] == ["s1"]
+        assert sq0.reads == 2 and sq1.reads == 1
+
+        with pytest.raises(RuntimeError, match="boom"):
+            fanin_late.collective_rpc_late(
+                ex_single, "take_draft_token_ids", unique_reply_rank=0
+            )
+
+        # 3. Default ft=False raises immediately on both FAILURE and
+        # FAILURE_WITH_KV_OUTPUT on a late rank without deferring KV outputs.
+        for status, payload, match in (
+            (fail, "worker-err", "worker-err"),
+            (fail_kv, KVConnectorOutput(), "KV connector output"),
+        ):
+            agg_noft = _FakeAgg()
+            ex_noft, _ = _make_ex(
+                [[(ok, "ok0"), (ok, "ok1")], [(status, payload)]],
+                ft=False,
+                kv_agg=agg_noft,
+            )
+            fanin_late.collective_rpc_late(
+                ex_noft,
+                "execute_model",
+                args=(SimpleNamespace(has_sync_kv_loads=False),),
+                unique_reply_rank=0,
+                kv_output_aggregator=agg_noft,
+            )
+            with pytest.raises(RuntimeError, match=match):
+                fanin_late.collective_rpc_late(
+                    ex_noft, "take_draft_token_ids", unique_reply_rank=0
+                )
+            assert agg_noft.ft_deferred == []
