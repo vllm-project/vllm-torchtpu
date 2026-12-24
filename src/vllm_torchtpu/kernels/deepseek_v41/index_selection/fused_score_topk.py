@@ -35,13 +35,17 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 from jax.experimental.xla_metadata import set_xla_metadata
 
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streaming_topk import (
+    ORDERED_NEG_INF,
+    _ordered_bits,
+)
 from vllm_torchtpu.kernels.scheduling_groups import reserve_scheduling_group_ids
 
 from .fp8 import common, dense_logits_v2, tuned
 from .fp8.cache import PAGE_RECORDS, PAGE_ROWS, PackedFP8Layout
 from .fp8.common import _dma_rows
 from .fp8.tuned import PACKED_FP8_MQA_CONFIG
-from .publication import BLOCK_RADIX_BUCKETS, Radix
+from .publication import BLOCK_RADIX_BUCKETS, BLOCK_RADIX_TOP_BITS, Radix
 
 # Limit the shared live score buffer to 512 MiB (128M FP32 elements).
 FUSED_SCORE_ELEMENTS = 1 << 27
@@ -52,8 +56,8 @@ _MAX_RING_WAVES = 8
 # while shrinking the ping-pong fetch buffer to 16 KiB.
 _FETCH_BATCH_TARGET_KEYS = 2048
 _ACK_DONE_SENTINEL = 0x3FFFFFFF
-_POLL_DELAY_NS = 1000
-_POLL_MAX_REPS = 16
+_POLL_DELAY_NS = 500
+_POLL_MAX_REPS = 4
 
 _VMEM, _SMEM, _DMA = pltpu.VMEM, pltpu.SMEM, pltpu.SemaphoreType.DMA
 _ds, _dma, _acopy = pl.ds, pltpu.make_async_copy, pltpu.async_copy
@@ -187,7 +191,9 @@ def _sc_plan(
     fetched = max(2 * bkeys, blocks * (bsz // fblk) if fine else 0)
     saved = BLOCK_RADIX_BUCKETS if publish else lanes
     pub_k = _align(blocks, align) + publish if fine and 0 < publish < flim else publish
-    kwords, lwords = max(blocks, cands, pub_k), _align(rows, align)
+    use_compact_res = not publish and not fine and bsz > 1
+    cands_pad = cands + lanes if use_compact_res else cands
+    kwords, lwords = max(blocks, cands_pad, pub_k), _align(rows, align)
     ctrl = 2 * align if wrap else align
     out_score_words = k if return_scores else lanes
     fixed = (
@@ -203,10 +209,11 @@ def _sc_plan(
     for res in (True, False) if mblk is None else (False,):
         if not res and chunk % (lanes * bsz):
             continue
+        res_fw = cands_pad if (res and use_compact_res) else lanes
         for bufs in (2, 1):
-            swords = bufs * width + lanes if res else 2 * chunk + fetched
+            swords = bufs * width + res_fw if res else 2 * chunk + fetched
             if 4 * (fixed + bufs * bw + swords) <= sc.vmem_capacity_bytes:
-                fw = lanes if res else fetched
+                fw = res_fw if res else fetched
                 a = (bw, blocks, flim, fblk, res, bufs)
                 return _ScPlan(*a, bkeys, fw, saved, kwords, lwords, fixed)
     return None
@@ -674,6 +681,7 @@ class _ScKernel:
         self.fold, self.fine = self.bsz // self.mblk, self.fblk != self.bsz
         self.rows, self.k, self.pub, self.skip, self.cache = rows, k, pub, skip, cache
         self.return_scores = return_scores
+        self.compact_res = self.res and not self.pub and not self.fine and self.bsz > 1
         self.cap, self.fslots, self.fchunk = cap, fslots, fchunk
         self.span, self.pf_max = self.lanes * self.bsz, self.given and self.fold == 1
         self.wstep = self.align // math.gcd(self.align, self.fblk)
@@ -986,13 +994,20 @@ class _ScKernel:
             else None
         )
         dst = self.keys.at[_ds(0, self.blocks)] if self.fine else self.bids
-        chosen = self.radix.select(self.maxm, b_chunks, dst)
+        if self.compact_res:
+            cutoff = self.radix.threshold(self.maxm, b_chunks, self.flim)
+            self.radix.emit(self.maxm, b_chunks, self.flim, cutoff, dst)
+            total, _, gate, _, _ = cutoff
+            chosen = jnp.minimum(total, self.flim)
+        else:
+            chosen = self.radix.select(self.maxm, b_chunks, dst)
+            gate = jnp.uint32(ORDERED_NEG_INF + 1)
         if self.fine:
             chosen = self.select_fine(row_id, rs, tokens, dst, chosen)
         pf_after = self.pf_maxima(row_id + self.stride, cur) if self.pf_max else next_pf
         if pcp is not None:
             pcp.wait()
-        return chosen, pf_after
+        return chosen, pf_after, gate
 
     def shortlist_resident(self, row_id, rs, tokens, next_pf):
         assert self.m_ref is not None and self.arena is not None
@@ -1021,7 +1036,7 @@ class _ScKernel:
         if pcp is not None:
             pcp.wait()
         pl.when(tokens > 0)(rd.wait)
-        return chosen, next_pf
+        return chosen, next_pf, jnp.uint32(ORDERED_NEG_INF + 1)
 
     def fetch_and_prepare(self, rs, tokens, chosen):
         ln, fb, bkeys, bblks = self.lanes, self.fblk, self.bkeys, self.bblks
@@ -1116,13 +1131,15 @@ class _ScKernel:
             npf = jnp.bool_(False)
         fits = tokens <= self.cap
         if self.cache:
-            chosen, npf = lax.cond(
+            chosen, npf, gate = lax.cond(
                 fits,
                 lambda: self.shortlist_resident(row_id, rs, tokens, npf),
                 lambda: self.shortlist_blocks(row_id, rs, tokens, base, pf, cur, npf),
             )
         else:
-            chosen, npf = self.shortlist_blocks(row_id, rs, tokens, base, pf, cur, npf)
+            chosen, npf, gate = self.shortlist_blocks(
+                row_id, rs, tokens, base, pf, cur, npf
+            )
         kc = pl.cdiv(chosen * self.fblk, self.lanes)
         if self.cache:
             assert self.arena is not None
@@ -1137,6 +1154,36 @@ class _ScKernel:
                 return npf
 
             npf = lax.cond(fits, prep_res, prep_fetch)
+        elif self.compact_res:
+            # Each retained block holds a key >= gate; compact candidates in
+            # order so Stage 2 radix scans only ~k..2k surviving keys.
+            rdx.clear(1 << BLOCK_RADIX_TOP_BITS)
+
+            @plsc.parallel_loop(0, kc, carry=_i32(0), unroll=4)
+            def compact_keys(i, offset):
+                owner, ids = self.expand_ids(self.bids, self.fblk, i)
+                valid = (owner >= 0) & (ids < tokens)
+                val = plsc.load_gather(self.sbufs, [base + jnp.where(valid, ids, 0)])
+                bits = _ordered_bits(val)
+                match = valid & (bits >= gate)
+                win = _ds(offset, self.lanes)
+                plsc.store_compressed(self.keys.at[win], bits.view(_i32), mask=match)
+                plsc.store_compressed(self.fetch.at[win], ids.view(_f32), mask=match)
+                rdx.add(jnp.where(match, bits, jnp.uint32(ORDERED_NEG_INF)))
+                return offset + plsc.all_reduce_population_count(match)[0]
+
+            kc = pl.cdiv(compact_keys, self.lanes)
+
+            @pl.when(compact_keys % self.lanes != 0)
+            def _():
+                start = (compact_keys // self.lanes) * self.lanes
+                win = _ds(start, self.lanes)
+                self.keys[win] = jnp.where(
+                    start + rdx.lane_ids < compact_keys,
+                    self.keys[win],
+                    _i32(ORDERED_NEG_INF),
+                )
+
         elif self.res:
             g = self.gather_from(self.sbufs, base, tokens)
             rdx.prepare(self.keys, kc, g, unroll=4)
@@ -1152,7 +1199,10 @@ class _ScKernel:
             npf = self.pf_row(nr, 0, cur)
         sel = rdx.threshold(self.keys, kc, self.k)
         self.wait_prev_out(row_id)
-        emit_ids = lambda i: self.expand_ids(self.bids, self.fblk, i)[1]  # noqa: E731
+        if self.compact_res:
+            emit_ids = lambda i: self.fetch[_ds(i * self.lanes, self.lanes)].view(_i32)  # noqa: E731
+        else:
+            emit_ids = lambda i: self.expand_ids(self.bids, self.fblk, i)[1]  # noqa: E731
         rdx.emit(
             self.keys,
             kc,
