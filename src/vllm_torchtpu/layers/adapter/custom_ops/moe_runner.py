@@ -271,29 +271,28 @@ class VllmMoERunner(MoERunner):
             # The fused program has already pushed and summed routed rows
             # back onto their token-owning PCP rank. Preserve upstream's
             # return shape for a separately-computed shared expert.
-            res = (
-                (shared_output, hidden_states)
-                if self.shared_experts is not None
-                else hidden_states
-            )
-        else:
-            res = super()._maybe_combine(shared_output, hidden_states)
+            if self.shared_experts is not None:
+                return shared_output, hidden_states
+            return hidden_states
+        return super()._maybe_combine(shared_output, hidden_states)
+
+    def _maybe_apply_routed_scale_to_output(self, shared_output, fused_output):
+        shared_out, routed_out = super()._maybe_apply_routed_scale_to_output(
+            shared_output, fused_output
+        )
         slot = getattr(self, "_tpu_shared_overlap_slot", None)
         if (
             envs.TPU_MOE_SHARED_EXPERT_OVERLAP == 2
             and slot is not None
             and slot[1]
-            and isinstance(res, tuple)
-            and len(res) == 2
+            and shared_out is not None
+            and isinstance(routed_out, torch.Tensor)
+            and routed_out.shape[0] == shared_out.shape[0]
         ):
-            shared_post, routed_post = res
-            if (
-                shared_post is not None
-                and isinstance(routed_post, torch.Tensor)
-                and routed_post.shape[0] == shared_post.shape[0]
-            ):
-                slot[0] = (shared_post, routed_post)
-        return res
+            # Capture after upstream's in-place routed_scaling_factor apply so
+            # C1b never double-scales or skips scaling.
+            slot[0] = (shared_out, routed_out)
+        return shared_out, routed_out
 
 
 def _c1b_overlap_runner(layer: Any, hidden_states: torch.Tensor) -> Any | None:
@@ -313,6 +312,8 @@ def _c1b_overlap_runner(layer: Any, hidden_states: torch.Tensor) -> Any | None:
     if hidden_states.dtype != torch.bfloat16:
         return None
     if getattr(layer, "use_sequence_parallel_moe", False):
+        return None
+    if getattr(runner, "routed_input_transform", None) is not None:
         return None
     if getattr(runner, "routed_output_transform", None) is not None:
         return None
@@ -354,7 +355,4 @@ def run_shared_expert_overlap_decoder_layer(
         return _unused_sum, residual_out
     shared, routed = parts
     routed = routed[..., : shared.shape[-1]]
-    scale = float(getattr(runner, "routed_scaling_factor", 1.0))
-    if scale != 1.0:
-        routed = routed * scale
     return routed, runner._tpu_shared_barrier_op(shared + residual_out)
