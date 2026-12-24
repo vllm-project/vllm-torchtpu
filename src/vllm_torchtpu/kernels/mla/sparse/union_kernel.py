@@ -111,7 +111,7 @@ def _lookup_trace_plan(
     page_indices: jax.Array | None,
     cu_q_lens: jax.Array,
     end_key: jax.Array,
-    cfg: tuple[int, int, int, int],
+    cfg: tuple[int, int, int, int, bool, int],
 ) -> UnionPlan | None:
     tid = id(trace_obj)
     entries = _TRACE_PLAN_CACHE.get(tid)
@@ -137,7 +137,7 @@ def _store_trace_plan(
     page_indices: jax.Array | None,
     cu_q_lens: jax.Array,
     end_key: jax.Array,
-    cfg: tuple[int, int, int, int],
+    cfg: tuple[int, int, int, int, bool, int],
     plan: UnionPlan,
 ) -> None:
     try:
@@ -399,6 +399,7 @@ def _sc_bitset_dedup_body(
     has_page_table: bool,
     padded_pps: int,
     max_valid_pos: int,
+    min_tokens: int,
     use_hi: bool,
     **scratch: Any,
 ):
@@ -456,7 +457,10 @@ def _sc_bitset_dedup_body(
 
     def _process_chunk(c):
         chunk_base = c * chunk_q
-        live_q = jnp.clip(token_end - chunk_base, 0, chunk_q)
+        eff_token_end = jnp.where(
+            token_end >= jnp.int32(min_tokens), token_end, jnp.int32(0)
+        )
+        live_q = jnp.clip(eff_token_end - chunk_base, 0, chunk_q)
         c_meta_off = pl.multiple_of(c * hbm_align, hbm_align)
         c_out_base = c * u_cap
 
@@ -903,6 +907,8 @@ def _prepare_union_plan_sc(
     total_num_pages: int,
     chunk_q: int,
     subgroup_q: int,
+    fallback_on_overflow: bool = True,
+    min_tokens: int = 0,
 ) -> UnionPlan:
     """Fast SparseCore direct-bitset token-level dedup with zero post-SC TC pass."""
     num_tokens, topk = topk_indices.shape
@@ -1003,6 +1009,7 @@ def _prepare_union_plan_sc(
         has_page_table=has_page_table,
         padded_pps=padded_pps,
         max_valid_pos=max_valid_pos,
+        min_tokens=min_tokens,
         use_hi=use_hi,
     )
     out_phys_flat, out_lo_flat, out_hi_flat, out_meta_flat = core_map_helper.kernel(
@@ -1059,7 +1066,7 @@ def _prepare_union_plan_sc(
         sg_ends=sg_ends,
     )
 
-    if chunk_slots > u_cap:
+    if fallback_on_overflow and chunk_slots > u_cap:
         overflow = jnp.max(u_lens) > u_cap
         return lax.cond(
             overflow,
@@ -1082,7 +1089,14 @@ def _prepare_union_plan_sc(
 
 @functools.partial(
     jax.jit,
-    static_argnames=("page_size", "total_num_pages", "chunk_q", "subgroup_q"),
+    static_argnames=(
+        "page_size",
+        "total_num_pages",
+        "chunk_q",
+        "subgroup_q",
+        "fallback_on_overflow",
+        "min_tokens",
+    ),
 )
 def _prepare_union_plan_impl(
     topk_indices: jax.Array,  # i32[num_tokens, topk]
@@ -1094,6 +1108,8 @@ def _prepare_union_plan_impl(
     total_num_pages: int,
     chunk_q: int = UNION_CHUNK_Q,
     subgroup_q: int = UNION_SUBGROUP_Q,
+    fallback_on_overflow: bool = True,
+    min_tokens: int = 0,
 ) -> UnionPlan:
     if _has_sparsecore_v7() and topk_indices.shape[1] % 128 == 0:
         return _prepare_union_plan_sc(
@@ -1105,6 +1121,8 @@ def _prepare_union_plan_impl(
             total_num_pages=total_num_pages,
             chunk_q=chunk_q,
             subgroup_q=subgroup_q,
+            fallback_on_overflow=fallback_on_overflow,
+            min_tokens=min_tokens,
         )
     return _prepare_union_plan_sort(
         topk_indices,
@@ -1128,9 +1146,18 @@ def prepare_union_plan_for_step(
     total_num_pages: int,
     chunk_q: int = UNION_CHUNK_Q,
     subgroup_q: int = UNION_SUBGROUP_Q,
+    fallback_on_overflow: bool = True,
+    min_tokens: int = 0,
 ) -> UnionPlan:
     """Trace-memoized union plan keyed on step-level `(topk, page, cu_q, dist)`."""
-    cfg = (page_size, total_num_pages, chunk_q, subgroup_q)
+    cfg = (
+        page_size,
+        total_num_pages,
+        chunk_q,
+        subgroup_q,
+        fallback_on_overflow,
+        min_tokens,
+    )
     trace_obj = getattr(topk_indices, "_trace", None)
     if trace_obj is not None:
         cached = _lookup_trace_plan(
@@ -1149,6 +1176,8 @@ def prepare_union_plan_for_step(
         total_num_pages=total_num_pages,
         chunk_q=chunk_q,
         subgroup_q=subgroup_q,
+        fallback_on_overflow=fallback_on_overflow,
+        min_tokens=min_tokens,
     )
     if trace_obj is not None:
         _store_trace_plan(
@@ -1167,6 +1196,8 @@ def prepare_union_plan(
     total_num_pages: int,
     chunk_q: int = UNION_CHUNK_Q,
     subgroup_q: int = UNION_SUBGROUP_Q,
+    fallback_on_overflow: bool = True,
+    min_tokens: int = 0,
 ) -> UnionPlan:
     """Computes (or reuses within the active trace) the token-level union plan."""
     num_tokens, _ = topk_indices.shape
@@ -1181,7 +1212,14 @@ def prepare_union_plan(
             f"num_tokens ({num_tokens}) must be divisible by chunk_q ({chunk_q})"
         )
 
-    cfg = (page_size, total_num_pages, chunk_q, subgroup_q)
+    cfg = (
+        page_size,
+        total_num_pages,
+        chunk_q,
+        subgroup_q,
+        fallback_on_overflow,
+        min_tokens,
+    )
     trace_obj = getattr(topk_indices, "_trace", None)
     if trace_obj is not None:
         cached = _lookup_trace_plan(
@@ -1199,6 +1237,8 @@ def prepare_union_plan(
         total_num_pages=total_num_pages,
         chunk_q=chunk_q,
         subgroup_q=subgroup_q,
+        fallback_on_overflow=fallback_on_overflow,
+        min_tokens=min_tokens,
     )
     if trace_obj is not None:
         _store_trace_plan(

@@ -637,3 +637,54 @@ def test_tpu_union_prefill_parity_vs_unmodified_mla_sparsecore_unified(
     cos = _cosine_sim(got_np, ref_np)
     assert max_abs < 5e-2, f"max_abs={max_abs}, cos={cos}"
     assert cos > 0.9995, f"cos={cos}, max_abs={max_abs}"
+
+
+@pytest.mark.tpu_test
+def test_tpu_sc_union_plan_no_sort_overflow_and_decode_short_circuit():
+    """Verifies no-sort cap overflow reporting and decode min_tokens skip."""
+    num_tokens = 256
+    topk = 2048
+    page_size = 256
+    num_pages = 128
+    total_kv = num_pages * page_size
+
+    # 1. Mixed decode+prefill chunk 0 overflowing u_cap=16,384 (20,480 unique).
+    ov_topk = np.zeros((num_tokens, topk), dtype=np.int32)
+    for t in range(10):
+        ov_topk[t] = (t * topk + np.arange(topk, dtype=np.int32)) % total_kv
+    for t in range(10, num_tokens):
+        ov_topk[t] = np.arange(topk, dtype=np.int32)
+
+    page_indices = jnp.asarray(np.arange(num_pages, dtype=np.int32))
+    cu_q_prefill = jnp.asarray([0, num_tokens], dtype=jnp.int32)
+    dist = jnp.asarray([0, 1, 1], dtype=jnp.int32)
+
+    ov_plan = union_kernel.prepare_union_plan_for_step(
+        jnp.asarray(ov_topk),
+        page_indices,
+        cu_q_prefill,
+        dist,
+        page_size=page_size,
+        total_num_pages=num_pages,
+        chunk_q=32,
+        fallback_on_overflow=False,
+        min_tokens=128,
+    )
+    assert int(ov_plan.u_lens[0]) == 10 * topk  # 20,480 > u_cap=16,384
+    assert ov_plan.u_phys.shape[1] == union_kernel.UNION_SC_CAP_32
+
+    # 2. Pure decode step inside T=256 bucket (token_end=16 < min_tokens=128)
+    # must short-circuit with zero emitted tokens.
+    cu_q_decode = jnp.asarray([0, 16], dtype=jnp.int32)
+    dec_plan = union_kernel.prepare_union_plan_for_step(
+        jnp.asarray(ov_topk),
+        page_indices,
+        cu_q_decode,
+        dist,
+        page_size=page_size,
+        total_num_pages=num_pages,
+        chunk_q=32,
+        fallback_on_overflow=False,
+        min_tokens=128,
+    )
+    assert int(jnp.max(dec_plan.u_lens)) == 0

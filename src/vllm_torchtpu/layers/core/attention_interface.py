@@ -1197,9 +1197,17 @@ def sparse_mla_attention_unified(
     # Compute (or trace-reuse across shared-indexer layers) the union plan
     # outside shard_map so all layers sharing the same topk_indices tracer
     # execute `sc_mla_union_bitset` once per full-indexer anchor.
+    # When the dynamic runtime gate (`max_mean_u > 0`) is enabled:
+    # - pass `min_tokens` so decode steps running inside a large compiled bucket
+    #   (e.g. `compile_sizes=[1024]` with `token_end <= 16`) short-circuit
+    #   `sc_mla_union_bitset` in ~5 us with zero HBM/bitset work;
+    # - disable the TC `lax.sort` cap-overflow fallback so mixed decode+prefill
+    #   chunks with `u_lens > u_cap` route directly to `gcz_128` via `use_union_rt`
+    #   (~1.5 ms instead of ~27.5 ms TC sort).
     union_plan_arg: Any = None
     if use_union_prefill:
         assert topk_indices is not None
+        use_rt_gate = envs.TPU_SPARSE_MLA_UNION_MAX_MEAN_U > 0
         union_plan_arg = sparse_mla_union_kernel.prepare_union_plan_for_step(
             topk_indices,
             block_tables,
@@ -1208,6 +1216,8 @@ def sparse_mla_attention_unified(
             page_size=kv_cache.shape[1] * 8 // 9,
             total_num_pages=kv_cache.shape[0],
             chunk_q=envs.TPU_SPARSE_MLA_UNION_CHUNK_Q,
+            fallback_on_overflow=not use_rt_gate,
+            min_tokens=(envs.TPU_SPARSE_MLA_UNION_MIN_TOKENS if use_rt_gate else 0),
         )
         in_specs = (
             *in_specs,
@@ -1330,9 +1340,12 @@ def sparse_mla_attention_unified(
                 )
                 mean_live_sg_u = jnp.sum(sg_spans) / live_sgs
                 token_end_ = query_start_loc_[request_distribution_[2]]
+                no_overflow = jnp.max(plan_.u_lens) <= jnp.int32(plan_.u_phys.shape[1])
                 use_union_rt = (
-                    token_end_ >= jnp.int32(envs.TPU_SPARSE_MLA_UNION_MIN_TOKENS)
-                ) & (mean_live_sg_u <= jnp.float32(max_mean_u))
+                    (token_end_ >= jnp.int32(envs.TPU_SPARSE_MLA_UNION_MIN_TOKENS))
+                    & no_overflow
+                    & (mean_live_sg_u <= jnp.float32(max_mean_u))
+                )
                 res_gated = jax.lax.cond(
                     use_union_rt,
                     _run_union_branch,
