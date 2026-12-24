@@ -585,8 +585,7 @@ def _fold_layout(
     num_tokens: int, num_heads: int, seq_lens: jax.Array, cu_q_lens: jax.Array
 ):
     """`fold_index_heads`' layout: each head's and token's folded row ``[H,
-    T]``, the cu table reader, and the inverse map (folded row ``r``'s source
-    token and head ``[H * T]``, by `_fold_sources`)."""
+    T]``, and the cu table reader (`_fold_sources` inverts the rows)."""
     seq_id, _, valid = token_positions(num_tokens, seq_lens, cu_q_lens)
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
     # ``lookup``: per-row reads of the small cu table by a one-hot sum. A
