@@ -769,6 +769,11 @@ def fused_ep_moe_v2(
         # A layout's spare (staging) slots never hold rows: estimate density
         # over the logical experts per shard, with the unplaced slab.
         **density_build_kwargs(e_total, e_router, ep, T, topk, capacity),
+        **(
+            {"lhs_split_rows": routed[0].shape[0] // ep}
+            if stage == "compute" and routed is not None and len(routed) == 4
+            else {}
+        ),
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
@@ -1044,7 +1049,11 @@ def fused_ep_moe_v2(
         # of the collective is longer than the scatters behind it. Same bits
         # either way; only the queue moves.
         if not use_split_sc and t_local >= AGQ_MIN_LOCAL_TOKENS:
-            slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
+            if isinstance(q_g, tuple):
+                slab_row, q_g1 = lax.optimization_barrier((slab_row, q_g[1]))
+                q_g = (q_g[0], q_g1)
+            else:
+                slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
         merged_scale_bits = None
         if use_split_sc:
             from vllm_torchtpu.kernels.fused_moe.v2.scatter import scatter_pair
@@ -1059,6 +1068,27 @@ def fused_ep_moe_v2(
         else:
             token_gather = shard_token_gather(
                 routing, me, shard_stride=ragged_stride, rows=slab_row
+            )
+        if isinstance(q_g, tuple):
+            if len(q_g) != 2:
+                raise ValueError(f"split q_g requires 2 slabs, got {len(q_g)}")
+            if gather_positions is not None:
+                raise ValueError("split q_g does not support gather_positions remap")
+            if q_g[0].shape[0] % ep != 0 or q_g[1].shape[0] % ep != 0:
+                raise ValueError(
+                    f"split q_g rows {q_g[0].shape[0]}, {q_g[1].shape[0]} "
+                    f"not divisible by ep={ep}"
+                )
+            s0 = q_g[0].shape[0] // ep
+            s1 = q_g[1].shape[0] // ep
+            if s0 <= 0 or s1 <= 0 or s0 + s1 != t_local:
+                raise ValueError(f"invalid split s0={s0} s1={s1} for t_local={t_local}")
+            src = token_gather // t_local
+            off = token_gather - src * t_local
+            token_gather = jnp.where(
+                off < s0,
+                src * s0 + off,
+                ep * s0 + src * s1 + (off - s0),
             )
         if gather_positions is not None:
             # The rows were gathered in another order than the mesh's, so
@@ -1278,6 +1308,47 @@ def fused_ep_moe_v2(
 
     def compute_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases_routed):
         """stage="compute": the layer from route's outputs, rows gathered."""
+        if routed is not None and len(routed) == 4:
+            *scales_gating_biases, g0, g1, rs0, rs1 = scales_gating_biases_routed
+            (
+                w1s_l,
+                w2s_l,
+                gate_l,
+                hash_l,
+                score_bias_l,
+                expert_slot_l,
+                expert_load_l,
+                bias_it,
+            ) = unpack_operands(scales_gating_biases)
+            row_scale_l = jnp.concatenate([rs0, rs1], axis=0)
+            (
+                topk_weights,
+                packed,
+                local_blocks,
+                block_hist,
+                row_routes,
+            ) = select_local(
+                gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
+            )
+            exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
+                ep, layout[-1]
+            )
+            return compute_local(
+                (g0, g1),
+                exchange,
+                local_blocks,
+                block_hist,
+                topk_weights,
+                row_routes,
+                rank_l,
+                w1_l,
+                w2_l,
+                w1s_l,
+                w2s_l,
+                bias_it,
+                x_l.dtype,
+                expert_load_l,
+            )
         *scales_gating_biases, q_g, topk_weights, packed = scales_gating_biases_routed
         w1s_l, w2s_l, _, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
         # Every block of q_g carries route's padding rows; drop them so token
@@ -1398,6 +1469,11 @@ def fused_ep_moe_v2(
         stage,
         gather_positions,
         logical_intermediate_size,
+        (
+            routed[0].shape[0] // ep
+            if (stage == "compute" and routed is not None and len(routed) == 4)
+            else (len(routed) if routed is not None else 0)
+        ),
     )
     body, out_specs = {
         "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),

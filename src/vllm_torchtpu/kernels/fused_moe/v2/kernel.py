@@ -875,6 +875,7 @@ def _build_fused_ep_moe_kernel(
     logical_intermediate_size=None,
     occupied_slots=None,
     density_rows_alloc=None,
+    lhs_split_rows=0,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -1276,6 +1277,23 @@ def _build_fused_ep_moe_kernel(
         # lhs_hbm is the ungathered token buffer [tokens, lane blocks, 128].
         # The wire never ships the topk weight, so it is not an operand.
         lhs_hbm = next(it)
+        lhs_hbm1 = next(it) if lhs_split_rows > 0 else None
+
+        def _issue_lhs_row(tok, dst, sem):
+            if lhs_hbm1 is None:
+                pltpu.make_async_copy(lhs_hbm.at[tok], dst, sem).start()
+            else:
+
+                @pl.when(tok < lhs_split_rows)
+                def _lo():
+                    pltpu.make_async_copy(lhs_hbm.at[tok], dst, sem).start()
+
+                @pl.when(tok >= lhs_split_rows)
+                def _hi():
+                    pltpu.make_async_copy(
+                        lhs_hbm1.at[tok - lhs_split_rows], dst, sem
+                    ).start()
+
         # The activation row scale exists only where the rows were quantized.
         ls_hbm = next(it) if has_act_scale else None
         w1_hbm, w2_hbm = (next(it) for _ in range(2))
@@ -1662,11 +1680,11 @@ def _build_fused_ep_moe_kernel(
                                 source_row, live_blocks * ROWBLK - 1
                             )
                         token = gather_smem[gather_offset + source_row]
-                        pltpu.make_async_copy(
-                            lhs_hbm.at[token],
+                        _issue_lhs_row(
+                            token,
                             lhs_vm.at[slot, i * ROWBLK + r],
                             lhs_sems.at[slot],
-                        ).start()
+                        )
                     return _
 
                 lax.fori_loop(
@@ -2101,11 +2119,11 @@ def _build_fused_ep_moe_kernel(
                             token = token_gather_sm[
                                 copy_slot * gather_window_rows + copy_offset + src_row
                             ]
-                            pltpu.make_async_copy(
-                                lhs_hbm.at[token],
+                            _issue_lhs_row(
+                                token,
                                 lhs_vm.at[copy_input_slot, dst_row],
                                 lhs_sems.at[copy_input_slot],
-                            ).start()
+                            )
                         if column == 0 and has_act_scale:
                             assert ls_hbm is not None and ls_vm is not None
                             pltpu.make_async_copy(
@@ -2714,6 +2732,7 @@ def _build_fused_ep_moe_kernel(
     # tables are there only where the build has them.
     n_inputs = (
         N_STAGING_INPUTS
+        + int(lhs_split_rows > 0)
         + N_WEIGHT_SLABS
         + int(has_act_scale)
         + N_SCALE_TABLES * int(has_scales)
@@ -2769,6 +2788,7 @@ def _build_fused_ep_moe_kernel(
             f"_g{g_local}_c{capacity}_nb{nbuf}"
             f"{'_i3' if interleave_inputs else ''}"
             f"{f'_lhscache{layout_rows}' if layout_rows is not None else ''}"
+            f"{f'_ls{lhs_split_rows}' if lhs_split_rows > 0 else ''}"
             f"{'_fe' if prefill_fp4 else ''}"
             f"{'_tw1' if trim_w1_cols is not None else ''}"
         )
@@ -2880,7 +2900,14 @@ def _build_fused_ep_moe_kernel(
             counts.astype(jnp.int32),
             rank.astype(jnp.int32),
             token_gather.astype(jnp.int32),
-            act_q_gathered.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
+            *(
+                (
+                    act_q_gathered[0].reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
+                    act_q_gathered[1].reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
+                )
+                if isinstance(act_q_gathered, tuple)
+                else (act_q_gathered.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),)
+            ),
             *act_scale_arg,
             w1,
             w2,
