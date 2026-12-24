@@ -29,6 +29,7 @@ order with each rank's per-channel scale, down_proj as every rank's
 the down projection is one contraction over the full intermediate width.
 """
 
+import jax
 import torch
 from torch import nn
 from torch_tpu._internal import pallas
@@ -134,6 +135,49 @@ _down_residual_op = pallas.jax_op(
 _down_residual_op.register_fake(
     lambda act, w, ws, residual: residual.new_empty(residual.shape)
 )
+
+
+def _first_reads(
+    logits: jax.Array,
+    gate_up_w: jax.Array,
+    gate_up_s: jax.Array,
+    down_w: jax.Array,
+    down_s: jax.Array,
+    local_gate_up_w: jax.Array,
+    local_gate_up_s: jax.Array,
+    local_down_w: jax.Array,
+    local_down_s: jax.Array,
+) -> jax.Array:
+    del gate_up_w, gate_up_s, down_w, down_s
+    del local_gate_up_w, local_gate_up_s, local_down_w, local_down_s
+    return logits
+
+
+_first_reads_op = pallas.jax_op(
+    "pallas::minimax_m3_sp_local_shared_reads", _first_reads
+)
+_first_reads_op.register_fake(lambda logits, *tensors: torch.empty_like(logits))
+
+
+def order_reads(shared_experts: nn.Module, logits: torch.Tensor) -> torch.Tensor:
+    """``logits``, after a first read of the shared expert's TP shards and
+    of its replicated copy, in one order. A trace's graph inputs follow
+    first use, and every trace of a compile range must take the same
+    inputs in the same order (compilation/shape_variants.py hands buckets
+    between traces only then). The fused EP SP step reads the copy and not
+    the shards, every other path the shards and not the copy: each MoE path
+    computes the router logits before it reads either, so routing them
+    through this op (which reads nothing it is given) puts both sets at the
+    same place in every trace."""
+    gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
+    return _first_reads_op(
+        logits,
+        gate_up.weight,
+        gate_up.weight_scale,
+        down.weight,
+        down.weight_scale,
+        *(shared_experts._buffers[name] for name in BUFFERS),
+    )
 
 
 def supported(shared_experts: nn.Module, num_rows: int) -> bool:

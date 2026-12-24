@@ -344,8 +344,16 @@ class MiniMaxM3MoE(nn.Module):
         the bits of the f32 weight's GateLinear (tier 6: x in f32, F.linear)."""
         w16 = self.gate._buffers.get(ROUTER_BF16)
         if w16 is None:
-            return self.gate(x)[0]
-        return torch.nn.functional.linear(x.to(torch.float32), w16.to(torch.float32))
+            logits = self.gate(x)[0]
+        else:
+            logits = torch.nn.functional.linear(
+                x.to(torch.float32), w16.to(torch.float32)
+            )
+        if self._sp_ep is not None:
+            # TPU_MINIMAX_M3_SP_EP_MOE: the shared expert's two weight sets
+            # are first read here in every trace (`sp_local_shared.order_reads`).
+            logits = sp_local_shared.order_reads(self.shared_experts, logits)
+        return logits
 
     def _join_pieces(
         self, pieces: list[Rows]
