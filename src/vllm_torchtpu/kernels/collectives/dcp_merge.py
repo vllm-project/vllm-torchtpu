@@ -21,9 +21,17 @@ partial and LSEs for the destination's heads, during which the rank attends
 the step's new tokens, then a local merge, instead of an LSE all-gather, an
 f32 weighting, a reduce-scatter and a NEW_TOKENS_ONLY attention pass.
 
-Partials cross and merge as [rows, D] matrices, a row per (token, head): the
+Partials merge as [rows, D] matrices in VMEM, a row per (token, head): the
 [T, H, D] form with H = 2 packs two rows per vreg tile, which made the XLA
 merge 4x slower than its bytes.
+
+The call reads its operands where their producers leave them, in HBM: the
+cache pass's output as it is ([T, R, H, D]; each rank's head block crosses as
+one strided copy), this rank's query in the projection kernel's [T, H, D], and
+the new tokens and step metadata, copied in by the kernel while its peers
+reach the barrier. Left to XLA, they were staged in VMEM by copies it can only
+issue once the cache pass, which takes all of VMEM, has ended, and relaid by
+ops that run then.
 """
 
 import functools
@@ -69,13 +77,14 @@ def _new_token_partial(cu_q_lens_ref, distribution_ref, q_ref, k_ref, v_ref, att
     sees its own sequence's new tokens up to itself.
 
     cu_q_lens_ref [max_num_seqs + 1] and distribution_ref [3]: the step's
-    sequences; q_ref [rows, D] (row = token * heads + head); k_ref, v_ref [T, D].
+    sequences; q_ref [T, heads, D]; k_ref, v_ref [T, D]. Rows are
+    token * heads + head.
     Returns the partial [rows, D] (zero for rows that see no token) and its
     log-sum-exps [rows, 1] (-inf there).
     """
-    rows = q_ref.shape[0]
-    num_tokens = k_ref.shape[0]
-    heads = rows // num_tokens
+    num_tokens, heads, head_dim = q_ref.shape
+    rows = num_tokens * heads
+    q = q_ref[...].reshape(rows, head_dim)
     key = jax.lax.broadcasted_iota(jnp.int32, (1, num_tokens), 1)
 
     def mark_end(i, end):
@@ -92,8 +101,8 @@ def _new_token_partial(cu_q_lens_ref, distribution_ref, q_ref, k_ref, v_ref, att
         visible &= token - key < attn.sliding_window
 
     scores = jax.lax.dot_general(
-        q_ref[...],
-        k_ref[...].astype(q_ref.dtype),
+        q,
+        k_ref[...].astype(q.dtype),
         (((1,), (1,)), ((), ())),
         preferred_element_type=jnp.float32,
     ) * (attn.sm_scale * attn.k_scale)
@@ -104,8 +113,8 @@ def _new_token_partial(cu_q_lens_ref, distribution_ref, q_ref, k_ref, v_ref, att
     probs = jnp.where(visible, jnp.exp(scores - peak), 0.0)
     total = jnp.sum(probs, axis=1, keepdims=True)
     out = jnp.dot(
-        probs.astype(q_ref.dtype),
-        v_ref[...].astype(q_ref.dtype),
+        probs.astype(q.dtype),
+        v_ref[...].astype(q.dtype),
         preferred_element_type=jnp.float32,
     ) * (attn.v_scale / jnp.where(total > 0, total, 1.0))
     lse = jnp.where(total > 0, peak + jnp.log(total), -jnp.inf)
@@ -113,10 +122,11 @@ def _new_token_partial(cu_q_lens_ref, distribution_ref, q_ref, k_ref, v_ref, att
 
 
 def _merge_into(merged_ref, n_valid, out_ref, lses, new_out, new_lse, num_tokens):
-    """merged_ref [rows, D] <- the LSE-weighted merge of out_ref [R, rows, D]
+    """merged_ref [rows, D] <- the LSE-weighted merge of out_ref [R, T, H, D]
     (LSEs `lses` [R, rows] f32) and the new-token partial, in f32; rows of
     tokens >= n_valid are zero."""
-    num_ranks, rows, head_dim = out_ref.shape
+    num_ranks = out_ref.shape[0]
+    rows, head_dim = merged_ref.shape
     # Rows to sublanes: one LSE column per partial.
     pad = (-num_ranks) % 8
     if pad:
@@ -137,7 +147,8 @@ def _merge_into(merged_ref, n_valid, out_ref, lses, new_out, new_lse, num_tokens
     for r in range(num_ranks):
         w = weights[:, r : r + 1]
         # where, not *: a zero-weight partial may be NaN (NaN * 0 = NaN).
-        acc = acc + jnp.where(w > 0, w * out_ref[r].astype(jnp.float32), 0.0)
+        partial = out_ref[r].reshape(rows, head_dim).astype(jnp.float32)
+        acc = acc + jnp.where(w > 0, w * partial, 0.0)
     token = jax.lax.broadcasted_iota(jnp.int32, (rows, head_dim), 0) // (
         rows // num_tokens
     )
@@ -186,41 +197,76 @@ def dcp_gather_heads(
 
 
 @functools.cache
-def _call(num_ranks, rows, head_dim, num_tokens, dtype, mesh_axis, attn, interpret):
+def _call(
+    num_ranks,
+    heads,
+    head_dim,
+    num_tokens,
+    num_seqs,
+    dtype,
+    kv_dtype,
+    mesh_axis,
+    attn,
+    interpret,
+):
     """The exchange, the new-token attention and the merge in one call: the
     attention runs while the exchange's copies fly."""
-    heads = rows // num_tokens
-    spec = _row_spec((1, None), rows, valid_rows.GRANULE * heads)
+    rows = num_tokens * heads
+    # Rows of a partial's [T, H, D] block are tokens.
+    spec = _row_spec((0, None), num_tokens, valid_rows.GRANULE)
 
     def kernel(
+        meta_hbm,
+        cu_q_lens_hbm,
+        distribution_hbm,
+        out_hbm,
+        lse_hbm,
+        q_hbm,
+        k_hbm,
+        v_hbm,
+        merged_ref,
         meta_ref,
         cu_q_lens_ref,
         distribution_ref,
-        out_hbm,
-        lse_hbm,
         q_ref,
         k_ref,
         v_ref,
-        merged_ref,
         recv_out,
         recv_lse,
+        in_sem,
         send_sem,
         recv_sem,
         local_sem,
     ):
-        me, n_valid = meta_ref[0], meta_ref[1]
-        parts = ((out_hbm, recv_out, 1), (lse_hbm, recv_lse, None))
+        inputs = [
+            pltpu.make_async_copy(src, dst, in_sem.at[i])
+            for i, (src, dst) in enumerate(
+                (
+                    (meta_hbm, meta_ref),
+                    (cu_q_lens_hbm, cu_q_lens_ref),
+                    (distribution_hbm, distribution_ref),
+                    (q_hbm, q_ref),
+                    (k_hbm, k_ref),
+                    (v_hbm, v_ref),
+                )
+            )
+        ]
+        for copy in inputs:
+            copy.start()
+        # (source, receive buffer, the source's rank axis, row axis of a block)
+        parts = ((out_hbm, recv_out, 1, 0), (lse_hbm, recv_lse, 0, None))
 
-        def block(ref, r, axis, n_rows):
-            return valid_rows.view(ref.at[r], axis and axis - 1, n_rows)
+        def block(ref, r, rank_axis, axis, n_rows):
+            view = ref.at[(slice(None),) * rank_axis + (r,)]
+            return valid_rows.view(view, axis, n_rows)
 
         def sends(n_rows):
             for step in range(1, num_ranks):
                 target = jax.lax.rem(me + step, num_ranks)
-                for i, (hbm, vmem, axis) in enumerate(parts):
+                for i, (hbm, vmem, rank_axis, axis) in enumerate(parts):
                     yield pltpu.make_async_remote_copy(
-                        block(hbm, target, axis, n_rows),
-                        block(vmem, me, axis, n_rows),
+                        block(hbm, target, rank_axis, axis, n_rows),
+                        block(vmem, me, 0, axis, n_rows),
                         send_sem.at[i, step],
                         recv_sem.at[i, me],
                         device_id={mesh_axis: target},
@@ -228,10 +274,10 @@ def _call(num_ranks, rows, head_dim, num_tokens, dtype, mesh_axis, attn, interpr
                     )
 
         def local(n_rows):
-            for i, (hbm, vmem, axis) in enumerate(parts):
+            for i, (hbm, vmem, rank_axis, axis) in enumerate(parts):
                 yield pltpu.make_async_copy(
-                    block(hbm, me, axis, n_rows),
-                    block(vmem, me, axis, n_rows),
+                    block(hbm, me, rank_axis, axis, n_rows),
+                    block(vmem, me, 0, axis, n_rows),
                     local_sem.at[i],
                 )
 
@@ -244,8 +290,8 @@ def _call(num_ranks, rows, head_dim, num_tokens, dtype, mesh_axis, attn, interpr
                 copy.wait()
             for step in range(1, num_ranks):
                 src = jax.lax.rem(me + num_ranks - step, num_ranks)
-                for i, (_, vmem, axis) in enumerate(parts):
-                    dst = block(vmem, src, axis, n_rows)
+                for i, (_, vmem, _, axis) in enumerate(parts):
+                    dst = block(vmem, src, 0, axis, n_rows)
                     pltpu.make_async_copy(dst, dst, recv_sem.at[i, src]).wait_recv()
 
         def drain_sends(n_rows):
@@ -262,28 +308,39 @@ def _call(num_ranks, rows, head_dim, num_tokens, dtype, mesh_axis, attn, interpr
             )
         # Every peer has entered the call: its receive buffers are live.
         pl.semaphore_wait(barrier, num_ranks)
-        n_valid_rows = n_valid * heads
-        valid_rows.for_valid_rows(spec, n_valid_rows, start)
+        inputs[0].wait()
+        me, n_valid = meta_ref[0], meta_ref[1]
+        valid_rows.for_valid_rows(spec, n_valid, start)
+        for copy in inputs[1:]:
+            copy.wait()
         new_out, new_lse = _new_token_partial(
             cu_q_lens_ref, distribution_ref, q_ref, k_ref, v_ref, attn
         )
-        valid_rows.for_valid_rows(spec, n_valid_rows, finish)
+        valid_rows.for_valid_rows(spec, n_valid, finish)
         lses = jnp.concatenate([recv_lse[r] for r in range(num_ranks)])
         _merge_into(merged_ref, n_valid, recv_out, lses, new_out, new_lse, num_tokens)
-        valid_rows.for_valid_rows(spec, n_valid_rows, drain_sends)
+        valid_rows.for_valid_rows(spec, n_valid, drain_sends)
 
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
-            in_specs=[any_spec, any_spec, vmem_spec, vmem_spec, vmem_spec],
+            num_scalar_prefetch=0,
+            in_specs=[hbm_spec] * 4 + [any_spec] + [hbm_spec] * 3,
             out_specs=vmem_spec,
             scratch_shapes=[
-                pltpu.VMEM((num_ranks, rows, head_dim), dtype),
+                pltpu.SMEM((2,), jnp.int32),
+                pltpu.SMEM((num_seqs + 1,), jnp.int32),
+                pltpu.SMEM((3,), jnp.int32),
+                pltpu.VMEM((num_tokens, heads, head_dim), dtype),
+                pltpu.VMEM((num_tokens, head_dim), kv_dtype),
+                pltpu.VMEM((num_tokens, head_dim), kv_dtype),
+                pltpu.VMEM((num_ranks, num_tokens, heads, head_dim), dtype),
                 # A [1, rows] block per rank, each on its own tiles.
                 pltpu.VMEM((num_ranks, 1, rows), jnp.float32),
+                pltpu.SemaphoreType.DMA((6,)),
                 pltpu.SemaphoreType.DMA((2, num_ranks)),
                 pltpu.SemaphoreType.DMA((2, num_ranks)),
                 pltpu.SemaphoreType.DMA((2,)),
@@ -319,9 +376,10 @@ def dcp_exchange_merge(
     step's new tokens (``key``, ``value`` [T, 1, D] in the KV cache dtype) as
     `attn` says.
 
-    One call: each rank sends head block d of its partial and LSEs to rank d
-    (rank-major, so each copy is one contiguous block, straight into the
-    destination's VMEM), attends the new tokens while those copies fly, then
+    One call: each rank sends head block d of its partial (one strided copy
+    out of [T, R, H, D], H * D contiguous per token) and LSEs (rank-major) to
+    rank d, straight into the destination's VMEM, attends the new tokens while
+    those copies fly, then
     merges the R cache partials and the new-token one in f32, rounded to bf16
     once (the NEW_TOKENS_ONLY pass, `cp_lse_ag_out_rs` and
     `merge_attn_results` round three times). With `n_valid` (the step's token
@@ -337,11 +395,6 @@ def dcp_exchange_merge(
             f"{num_tokens} tokens x {heads} heads: the merge needs a multiple "
             f"of 128 rows, at most {MAX_MERGE_ROWS}, and a power-of-two head count"
         )
-    out_blocks = (
-        ctx_out.reshape(num_tokens, num_ranks, heads, head_dim)
-        .transpose(1, 0, 2, 3)
-        .reshape(num_ranks, rows, head_dim)
-    )
     lse_blocks = (
         ctx_lse.astype(jnp.float32)
         .reshape(num_tokens, num_ranks, heads)
@@ -350,10 +403,12 @@ def dcp_exchange_merge(
     )
     call = _call(
         num_ranks,
-        rows,
+        heads,
         head_dim,
         num_tokens,
+        cu_q_lens.shape[0] - 1,
         jnp.dtype(query.dtype),
+        jnp.dtype(key.dtype),
         axis,
         attn,
         interpret,
@@ -361,15 +416,16 @@ def dcp_exchange_merge(
     if n_valid is None:
         n_valid = jnp.full((1,), num_tokens, jnp.int32)
     meta = jnp.stack([jnp.int32(rank), jnp.asarray(n_valid, jnp.int32).reshape(())])
+    hbm = functools.partial(pltpu.with_memory_space_constraint, memory_space=pltpu.HBM)
     merged = call(
-        meta,
-        cu_q_lens.astype(jnp.int32),
-        distribution.astype(jnp.int32),
-        out_blocks,
+        hbm(meta),
+        hbm(cu_q_lens.astype(jnp.int32)),
+        hbm(distribution.astype(jnp.int32)),
+        hbm(ctx_out.reshape(num_tokens, num_ranks, heads, head_dim)),
         lse_blocks,
-        query.reshape(rows, head_dim),
-        key.reshape(num_tokens, head_dim),
-        value.reshape(num_tokens, head_dim),
+        hbm(query),
+        hbm(key.reshape(num_tokens, head_dim)),
+        hbm(value.reshape(num_tokens, head_dim)),
     )
     return merged.reshape(num_tokens, heads, head_dim)
 
