@@ -24,7 +24,7 @@ import pytest
 import torch
 from jax import lax
 
-from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, select
+from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, select, select_biased
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 EXPERTS = 512
@@ -164,3 +164,22 @@ def test_kernel_ties_and_nan_match_the_reference():
 def test_grid_rounds_up_over_the_tuned_block(rows, grid):
     block = min(MAX_BLOCK_ROWS, rows)
     assert -(-rows // block) == grid
+
+
+@pytest.mark.parametrize("rows", [8, 64, 250, 1024, 1040])
+def test_biased_kernel_matches_gather_of_the_biased_picks(rows):
+    """``select_biased`` picks the experts ``select(scores + bias)`` picks and
+    returns the scores there, bit for bit, as the gather it replaces."""
+    rng = np.random.default_rng(rows)
+    scores = rng.random((rows, EXPERTS), dtype=np.float32)
+    scores[0, :3] = [np.nan, -0.0, 1e-40]
+    bias = (rng.standard_normal(EXPERTS) * 0.1).astype(np.float32)
+    s, b = jnp.asarray(scores), jnp.asarray(bias)
+    _, want_ids = select(s + b[None, :], TOPK, interpret=True)
+    want_w = jnp.take_along_axis(s, want_ids, axis=1)
+    got_w, got_ids = select_biased(s, b, TOPK, interpret=True)
+    np.testing.assert_array_equal(np.asarray(got_ids), np.asarray(want_ids))
+    np.testing.assert_array_equal(
+        np.asarray(lax.bitcast_convert_type(got_w, jnp.int32)),
+        np.asarray(lax.bitcast_convert_type(want_w, jnp.int32)),
+    )

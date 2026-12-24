@@ -21,7 +21,7 @@ elsewhere as the identical plain-torch algorithm in
 import torch
 from torch.tpu import pallas
 
-from vllm_torchtpu.kernels.router_topk import router_topk
+from vllm_torchtpu.kernels.router_topk import router_topk, router_topk_biased
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 
@@ -37,6 +37,8 @@ def _fake_router_topk(scores: torch.Tensor, topk: int):
 # forward, and Dynamo cannot trace a lock-guarded registration there.
 _op = pallas.jax_op("pallas::moe_router_topk", router_topk)
 _op.register_fake(_fake_router_topk)
+_biased_op = pallas.jax_op("pallas::moe_router_topk_biased", router_topk_biased)
+_biased_op.register_fake(lambda scores, bias, topk: _fake_router_topk(scores, topk))
 
 
 def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -48,3 +50,18 @@ def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.
             f"router top-k kernel expects [rows, experts], got {scores.shape}"
         )
     return _op(scores.float(), topk)
+
+
+def rowmax_select_biased(
+    scores: torch.Tensor, bias: torch.Tensor, topk: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Experts by ``rowmax_select(scores + bias, topk)``, weighted by ``scores``
+    at those experts. On TPU one kernel does both, with no gather."""
+    if scores.device.type != "tpu":
+        _, ids = rowmax_topk(scores + bias, topk)
+        return scores.gather(-1, ids.long()), ids
+    if scores.dim() != 2:
+        raise ValueError(
+            f"router top-k kernel expects [rows, experts], got {scores.shape}"
+        )
+    return _biased_op(scores.float(), bias.float().reshape(-1), topk)

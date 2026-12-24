@@ -165,6 +165,34 @@ def test_select_experts_rowmax_matches_sort(monkeypatch):
     assert torch.equal(got_i, ref_i.to(torch.int32))
 
 
+def test_select_experts_rowmax_matches_sort_with_bias(monkeypatch):
+    """With a score-correction bias, rowmax picks on scores + bias and weighs
+    by the scores, exactly as the sort path's gather does."""
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(0)
+    hidden = torch.randn(64, 8, dtype=torch.bfloat16)
+    logits = torch.randn(64, 256)
+    layer = _routing_layer(e_score_correction_bias=torch.randn(256) * 0.1)
+
+    def run():
+        return moe_routing.select_experts(
+            hidden_states=hidden,
+            router_logits=logits,
+            topk=8,
+            renormalize=True,
+            scoring_fn="sigmoid",
+            layer=layer,
+        )
+
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    ref_w, ref_i = run()
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "rowmax")
+    got_w, got_i = run()
+
+    assert torch.equal(got_w, ref_w)
+    assert torch.equal(got_i, ref_i.to(torch.int32))
+
+
 def test_router_topk_op_is_registered_at_import():
     """The op must exist before the first call: a lazy, lock-guarded
     registration is untraceable by Dynamo and aborts the MoE compile."""
@@ -174,6 +202,8 @@ def test_router_topk_op_is_registered_at_import():
 
     assert router_topk._op is not None
     assert hasattr(torch.ops.pallas, "moe_router_topk")
+    assert router_topk._biased_op is not None
+    assert hasattr(torch.ops.pallas, "moe_router_topk_biased")
 
 
 @pytest.mark.tpu_test
