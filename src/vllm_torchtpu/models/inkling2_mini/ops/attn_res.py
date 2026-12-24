@@ -16,8 +16,8 @@
 Each query mixes the unweighted-RMS-normalized sources (the block states and
 the partial block) with softmax weights of ``query . normed / sqrt(hidden)``
 over the sources, in fp32. ``block_attn_res`` is plain torch, traced into the
-model graph; ``attn_res_norm_kernel`` runs a decode-sized mix and the RMSNorm
-after it as one Pallas kernel (``kernels/attn_res_norm.py``).
+model graph; ``attn_res_norm_kernel`` runs a mix and the RMSNorm after it as
+one Pallas kernel (``kernels/attn_res_norm.py``).
 """
 
 from __future__ import annotations
@@ -30,9 +30,6 @@ from torch.tpu import pallas
 
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.models.inkling2_mini.kernels import attn_res_norm
-
-# Mixes of at most this many rows (the decode buckets) run the kernel.
-KERNEL_MAX_ROWS = 32
 
 
 def block_attn_res(
@@ -77,7 +74,6 @@ def kernel_applies(x: torch.Tensor) -> bool:
     return (
         x.device.type == "tpu"
         and shape_variants.can_branch_on_token_count()
-        and rows <= KERNEL_MAX_ROWS
         and attn_res_norm.supports(rows, hidden)
     )
 

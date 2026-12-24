@@ -1378,7 +1378,7 @@ class Inkling2DecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, PendingPieces | None]:
         """``h`` the layer input, ``blocks`` the completed blocks so far,
         ``messages`` the (q, k, v, mlp) messages of a core layer's pass >= 1.
-        ``block_inv_rms`` holds the fused decode kernel's inverse RMS of the
+        ``block_inv_rms`` holds the fused kernel's inverse RMS of the
         leading blocks; the layer appends those its kernels compute, h's
         included when h completes a block.
         With ``shard``, ``h``, ``blocks`` and the result are this rank's token
@@ -1402,7 +1402,7 @@ class Inkling2DecoderLayer(nn.Module):
                 sync = caches.conv_state.owned_columns(piece_layout)
         norms = list(self.input_norms.values())
         gates = self.message_gates
-        # The fused decode kernel takes a mix and its norms with no gate between.
+        # The fused kernel takes a mix and its norms with no gate between.
         fused = messages is None and attn_res.kernel_applies(h)
         if block_inv_rms is None:
             block_inv_rms = []
@@ -1716,7 +1716,7 @@ class Inkling2LoopModel(nn.Module):
             inputs_embeds = shard.split(inputs_embeds)
         h, blocks = inputs_embeds, []
         pending: PendingPieces | None = None
-        # The decode kernel's inverse RMS of the leading blocks.
+        # The fused kernel's inverse RMS of the leading blocks.
         block_inv_rms: list[torch.Tensor] = []
         pre_loop: tuple[torch.Tensor, list[torch.Tensor]] | None = None
         message_source: tuple[list[torch.Tensor], torch.Tensor] | None = None

@@ -57,10 +57,10 @@ LoRA, pipeline or context parallelism, prompt embeddings, EPLB.
 - `ops/`: the attention, short-conv, attention-residual and fp32-logit
   unembedding ops; `ops/sconv.py:ragged_short_conv` is the XLA reference of
   the short conv the TPU entry points run as `kernels/short_conv.py`;
-  decode-sized attention-residual mixes and the RMSNorms after them run as
+  the attention-residual mixes and the RMSNorms after them run as
   `kernels/attn_res_norm.py` (`ops/attn_res.py:kernel_applies`).
 - `kernels/`: the Pallas short conv, the Pallas rel-bias + sink paged attention
-  and the decode attention-residual mix + RMSNorm.
+  and the attention-residual mix + RMSNorm.
 
 Experimental work lives in `experimental/`, which nothing outside it imports.
 Select an experimental profile at launch, never with a new environment

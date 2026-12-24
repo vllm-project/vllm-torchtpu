@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Decode-sized Inkling2 block attention residual and the RMSNorm after it.
+"""Inkling2 block attention residual and the RMSNorm after it.
 
 Per row (fp32 throughout, as ``ops/attn_res.py:block_attn_res`` and
 ``model.py:rms_norm``), with sources ``s`` and queries ``q``:
@@ -20,11 +20,14 @@ Per row (fp32 throughout, as ``ops/attn_res.py:block_attn_res`` and
     x_q   = sum_s softmax_s(q . src_s * r_s / sqrt(H)) * r_s * src_s
     out_o = bf16(x_q * rsqrt(mean(x_q^2) + eps) * w_o)
 
-One grid-less call holds every row of a decode step, for all of a layer
-input's queries and norms: each bf16 source is read once for its sum of
-squares and query dots (its fp32 copy stays in VMEM for the weighted sum), and
-the mix is normed in VMEM. Row sums accumulate in 128-lane partials and fold
-across lanes once per source.
+One call holds every row of a step, for all of a layer input's queries and
+norms: each bf16 source is read once for its sum of squares and query dots
+(its fp32 copy stays in VMEM for the weighted sum), and the mix is normed in
+VMEM. Row sums accumulate in 128-lane partials and fold across lanes once per
+source. A decode step's rows are one grid-less block; a prefill or mixed
+step's run as a grid of row tiles, whose sources and outputs the pipeline
+moves behind the previous tile's compute. Rows are independent and every row
+runs the same instructions either way.
 
 A block's ``r_s`` is the same in every later call, so a call takes those of the
 leading blocks as earlier calls computed them (bitwise the same values, from
@@ -50,11 +53,27 @@ INV_RMS_LANES = _LANES
 _GROUP_ROWS = 16
 # Lanes per column chunk: up to 8 fp32 vregs of a 16-row group.
 _MAX_CHUNK_LANES = 512
+# Calls of at most this many rows (the decode buckets) hold them all in VMEM,
+# where XLA stages the operands behind the ops before the call.
+_WHOLE_MAX_ROWS = 32
+# Rows per grid step of a larger call. On a 512-row bench call 64-row tiles ran
+# 0-20% faster than 32-row ones; 128-row tiles need over 34 MiB of scoped VMEM
+# at 9 sources.
+_TILE_ROWS = 64
+# The grid path's scoped VMEM, of the core's 64 MiB.
+_MAX_GRID_VMEM = 48 << 20
 
 
 def supports(num_rows: int, hidden: int) -> bool:
     """Whether the kernel takes ``[num_rows, hidden]`` sources."""
     return num_rows % _GROUP_ROWS == 0 and hidden % _LANES == 0
+
+
+def _tile_rows(num_rows: int) -> int:
+    tile = _TILE_ROWS
+    while num_rows % tile:
+        tile //= 2
+    return tile
 
 
 def _chunk_lanes(hidden: int) -> int:
@@ -188,8 +207,9 @@ def attn_res_norm(
     ``[T, H]`` per norm weight, in ``last[0]``'s dtype, and the inverse RMS
     this call computes of the uncached blocks (and of the last source).
 
-    Every operand is a VMEM block of the whole array: XLA stages the block
-    states and parameters ahead of the call, behind the ops before it.
+    Up to 32 rows every operand is a VMEM block of the whole array: XLA
+    stages the block states and parameters ahead of the call, behind the ops
+    before it. More rows run as a grid of row tiles.
 
     Args:
       blocks: the block states, each ``[T, H]``.
@@ -243,15 +263,65 @@ def attn_res_norm(
         bytes_accessed=2 * elements * (num_blocks + len(last) + num_outputs)
         + 4 * rows * INV_RMS_LANES * (num_cached + num_returned),
     )
-    outs = pl.pallas_call(
-        kernel,
-        out_shape=[jax.ShapeDtypeStruct((rows, hidden), last[0].dtype)] * num_outputs
-        + [jax.ShapeDtypeStruct((rows, INV_RMS_LANES), jnp.float32)] * num_returned,
-        scratch_shapes=[
-            pltpu.VMEM((num_sources, _GROUP_ROWS, hidden), jnp.float32),
-            pltpu.VMEM((_GROUP_ROWS, hidden), jnp.float32),
-        ],
-        cost_estimate=cost,
-        interpret=interpret,
-    )(*blocks, *last, queries, *norm_weights, *block_inv_rms)
+    out_shape = [jax.ShapeDtypeStruct((rows, hidden), last[0].dtype)] * num_outputs
+    out_shape += [
+        jax.ShapeDtypeStruct((rows, INV_RMS_LANES), jnp.float32)
+    ] * num_returned
+    scratch_shapes = [
+        pltpu.VMEM((num_sources, _GROUP_ROWS, hidden), jnp.float32),
+        pltpu.VMEM((_GROUP_ROWS, hidden), jnp.float32),
+    ]
+    args = (*blocks, *last, queries, *norm_weights, *block_inv_rms)
+    if rows <= _WHOLE_MAX_ROWS:
+        outs = pl.pallas_call(
+            kernel,
+            out_shape=out_shape,
+            scratch_shapes=scratch_shapes,
+            cost_estimate=cost,
+            interpret=interpret,
+        )(*args)
+    else:
+        tile = _tile_rows(rows)
+        row_tile = pl.BlockSpec((tile, hidden), lambda i: (i, 0))
+        rms_tile = pl.BlockSpec((tile, INV_RMS_LANES), lambda i: (i, 0))
+        num_row_inputs = num_blocks + len(last)
+        in_specs = [row_tile] * num_row_inputs
+        in_specs += [pl.BlockSpec(queries.shape, lambda i: (0, 0))]
+        in_specs += [pl.BlockSpec((hidden,), lambda i: (0,))] * num_outputs
+        in_specs += [rms_tile] * num_cached
+        # Left free, XLA stages each whole row operand into VMEM before the
+        # call; in HBM, the pipeline fetches tiles behind the compute.
+        hbm = functools.partial(
+            pltpu.with_memory_space_constraint, memory_space=pltpu.HBM
+        )
+        params = num_row_inputs + 1 + num_outputs
+        args = (
+            *map(hbm, args[:num_row_inputs]),
+            *args[num_row_inputs:params],
+            *map(hbm, args[params:]),
+        )
+        # Double-buffered row tiles and parameters, the fp32 scratch, and room
+        # for Mosaic's temporaries.
+        vmem = 2 * tile * hidden * 2 * (num_row_inputs + num_outputs)
+        vmem += 2 * tile * INV_RMS_LANES * 4 * (num_cached + num_returned)
+        vmem += 2 * hidden * 4 * (num_queries + num_outputs)
+        vmem += 4 * _GROUP_ROWS * hidden * (num_sources + 1)
+        vmem += 8 << 20
+        if vmem > _MAX_GRID_VMEM:
+            raise ValueError(
+                f"{num_sources} sources of {hidden} need {vmem} B of VMEM."
+            )
+        outs = pl.pallas_call(
+            kernel,
+            out_shape=out_shape,
+            grid=(rows // tile,),
+            in_specs=in_specs,
+            out_specs=[row_tile] * num_outputs + [rms_tile] * num_returned,
+            scratch_shapes=scratch_shapes,
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel",), vmem_limit_bytes=vmem
+            ),
+            cost_estimate=cost,
+            interpret=interpret,
+        )(*args)
     return list(outs[:num_outputs]), list(outs[num_outputs:])

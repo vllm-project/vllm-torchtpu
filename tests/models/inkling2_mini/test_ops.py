@@ -1155,7 +1155,9 @@ def _assert_bf16_close(got: jax.Array, want: np.ndarray) -> None:
     np.testing.assert_allclose(_f64(got), want, rtol=2**-8, atol=1e-5)
 
 
-@pytest.mark.parametrize("rows,hidden", [(16, 4608), (32, 4608), (16, 384)], ids=str)
+@pytest.mark.parametrize(
+    "rows,hidden", [(16, 4608), (32, 4608), (16, 384), (128, 4608), (48, 384)], ids=str
+)
 @pytest.mark.parametrize("num_blocks", [0, 1, 4, 8])
 @pytest.mark.parametrize(
     "num_queries,num_last", [(1, 1), (3, 1), (1, 2)], ids=["local", "global", "moe"]
@@ -1163,8 +1165,9 @@ def _assert_bf16_close(got: jax.Array, want: np.ndarray) -> None:
 def test_attn_res_norm_kernel(
     rows: int, hidden: int, num_blocks: int, num_queries: int, num_last: int
 ) -> None:
-    """The fused decode kernel (interpreted) against the float64 mix and norm,
-    for a local, a global and an MoE layer input."""
+    """The fused kernel (interpreted) against the float64 mix and norm, for a
+    local, a global and an MoE layer input; decode rows in one block, more
+    rows on the row-tile grid."""
     blocks, last, queries, weights = _attn_res_norm_inputs(
         rows, num_blocks, num_queries, num_last, hidden
     )
@@ -1212,6 +1215,36 @@ def test_attn_res_norm_cached_inv_rms_is_bitwise(
     assert num_blocks == 0 or not np.array_equal(
         np.asarray(bad[0]), np.asarray(want[0])
     )
+
+
+@pytest.mark.parametrize("rows", [48, 128])
+@pytest.mark.parametrize(
+    "num_queries,num_last", [(1, 1), (3, 1), (1, 2)], ids=["local", "global", "moe"]
+)
+def test_attn_res_norm_grid_is_bitwise_the_decode_block(
+    rows: int, num_queries: int, num_last: int
+) -> None:
+    """A row-tile grid call computes each row as the decode block call of 16 of
+    its rows does: rows are independent and run the same instructions."""
+    blocks, last, queries, weights = _attn_res_norm_inputs(
+        rows, 4, num_queries, num_last
+    )
+    kernel = functools.partial(attn_res_norm.attn_res_norm, eps=1e-6, interpret=True)
+    _, inv_rms = kernel(
+        blocks[:2], [blocks[2]], queries[:1], weights[:1], last_inv_rms=True
+    )
+    got = kernel(blocks, last, queries, weights, block_inv_rms=inv_rms)
+    for start in range(0, rows, 16):
+        piece = slice(start, start + 16)
+        want = kernel(
+            [b[piece] for b in blocks],
+            [x[piece] for x in last],
+            queries,
+            weights,
+            block_inv_rms=[r[piece] for r in inv_rms],
+        )
+        for x, y in zip([*want[0], *want[1]], [*got[0], *got[1]], strict=True):
+            np.testing.assert_array_equal(np.asarray(x), np.asarray(y)[piece])
 
 
 @pytest.mark.parametrize(
