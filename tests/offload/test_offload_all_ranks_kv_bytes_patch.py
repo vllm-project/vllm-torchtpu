@@ -121,6 +121,7 @@ def test_engine_core_attaches_draft_kv_layer_names_from_layer_configs():
         kv_cache_tensors=[],
         kv_cache_groups=[promoted_group, sw_group],
     )
+
     def fake_get_kv_cache_configs(vllm_config, layer_configs, *args, **kwargs):
         # Simulate upstream in-place promotion overwriting the pre-promotion
         # SlidingWindowManager entry with FullAttentionManager.
