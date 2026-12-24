@@ -563,7 +563,39 @@ The recorder only sees code Python actually runs. Code inside a
 the model forward runs under `torch.compile(backend="tpu", fullgraph=True)`
 (`compilation/decorators.py`), and the layer code an integration step runs
 compiled is missing from its recording, even when a unit test that runs the
-same code eagerly records it. The step → function map built from these
-recordings must therefore treat code that can run inside a compiled region
-as unseen, so a change to it never allows a skip, unless a later change also
+same code eagerly records it. Compile-only code goes unseen the same way when
+the compile cache is warm: a process that loads its graphs from the cache
+never runs the `compilation/` code that compiles and saves them. The step →
+code map (below) holds only what ran, so the selector that reads it must
+treat code that can run inside a compiled region, and compile-only code, as
+unseen: a change to it never allows a skip, unless a later change also
 records what Dynamo traces.
+
+### Building the step → code map
+
+Once the recorded steps of a Nightly of main have ended, whatever their
+outcome, a `cpu` step folds their recordings into one map:
+`scripts/diff_aware/publish_map.sh` downloads them and runs
+`scripts/diff_aware/build_map.py`. `bootstrap.py` adds that step when it turns
+recording on (`diff_aware_map_step`), waiting on exactly the steps it set
+`CI_DIFF_AWARE_RECORD=1` on; Buildkite ignores a dependency whose step an `if`
+left out of the build. The step is `soft_fail`, so a problem shows on the
+build without failing it. The map goes up as the build artifact
+`diff_aware_map.json` and is copied to
+`gs://tpu-commons-ci/diff-aware/maps/<commit>.json`, then to `latest.json` in
+the same directory.
+
+The map lists every step that recorded, under its TPU generation and by the
+PR step it stands for: a `*_nightly` step is its `*_pr` step when
+`pipeline_tests.yml` has one, and keeps its own key otherwise. For each it
+holds every `vllm_torchtpu` and `tests/` function any of its processes
+entered, by path in the repo, and the step's health. A step is `thin`, and may
+only ever say "run", when its outcome was not `passed` or is unknown, a
+parallel job (counted from the recordings' `BUILDKITE_PARALLEL_JOB_COUNT`) or
+a pod is missing, it recorded no functions, none of its processes exited
+cleanly, or its pytest sessions passed no test. A recording without `#end`
+still counts: about a quarter of a healthy step's processes are killed
+rather than exiting. Nothing reads the map yet; Milestone 3's selector will.
+To build one from a build's recordings by hand, download its
+`diff_aware_recordings/**/*` artifacts into a directory and run
+`python3 .buildkite/scripts/diff_aware/build_map.py <dir> --commit <sha>`.

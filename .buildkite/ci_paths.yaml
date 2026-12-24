@@ -59,9 +59,9 @@ cpu_only:
   - .buildkite/pipeline_nightly_image.yml
   # Read only by the CPU typecheck step.
   - .pyrefly-baseline-full.json
-  # The diff-aware recorder: run.sh, single_host_engine.sh and
-  # multihost_entry.sh source it only when CI_DIFF_AWARE_RECORD is 1, which no
-  # PR step sets.
+  # The diff-aware recorder and step -> code map: run.sh, single_host_engine.sh
+  # and multihost_entry.sh source the recorder only when CI_DIFF_AWARE_RECORD
+  # is 1, which no PR step sets, and only a recording build runs the map step.
   - .buildkite/scripts/diff_aware/
 
 # Integration scripts run by exactly these PR steps, including through another
