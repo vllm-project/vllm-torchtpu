@@ -56,6 +56,13 @@ def test_other_steps_keep_both_ops():
     assert not fmg.combine_rs_applies(8192, H, TOPK, SLOTS, None, KS, FP8, 4)
 
 
+def test_combine_pieces_keep_both_ops(monkeypatch):
+    """TPU_MOE_TC_COMBINE_PIECES splits the combine into calls the fused
+    kernel does not take: those steps keep the chain."""
+    monkeypatch.setattr(envs, "TPU_MOE_TC_COMBINE_PIECES", 2)
+    assert not fmg.combine_rs_applies(8192, H, TOPK, SLOTS, NATIVE, KS, FP8, 4)
+
+
 def _armed(qrs: bool):
     return par._Armed(
         ranks=tuple(range(8)),

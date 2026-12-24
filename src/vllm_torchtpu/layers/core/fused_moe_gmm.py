@@ -1278,11 +1278,13 @@ def combine_rs_applies(
     shared_w_dtype,
     parts: int,
 ) -> bool:
-    """Whether an EP shared-in-combine ``fused_moe_func`` step (no dual
-    layout, unpadded hidden) reaches moe_gmm's TensorCore combine and the
-    fused combine reduce-scatter takes it (``reduce_scatter=``): past the
-    dense-expert caps and the one-hot threshold, on the groups the combine
-    plans for (``combine_experts``)."""
+    """Whether an EP shared-in-combine ``fused_moe_func`` step reaches
+    moe_gmm's TensorCore combine in one call and the fused combine
+    reduce-scatter takes it (``reduce_scatter=``): past the dense-expert caps
+    and the one-hot threshold, on the groups the combine plans for
+    (``combine_experts``), without TPU_MOE_TC_COMBINE_PIECES pieces. A dual
+    layout or a padded hidden size is not checked here: fused_moe_func
+    raises on them."""
     if not envs.USE_MOE_SPARSE_CORE:
         return False
     onehot = resolve_onehot_permute_threshold()
@@ -1296,6 +1298,8 @@ def combine_rs_applies(
         native_experts if native_experts is not None and above_cap else local_experts
     )
     args = (num_tokens, hidden, topk, experts, jnp.bfloat16, shared_k, shared_w_dtype)
+    if _combine_pieces(num_tokens, (hidden, topk, experts, jnp.bfloat16)) != 1:
+        return False
     return _tc_shared_applies(
         *args, use_ep=True, use_sparse_core=True, onehot_moe_permute_threshold=onehot
     ) and combine_rs.supported(*args, parts=parts)

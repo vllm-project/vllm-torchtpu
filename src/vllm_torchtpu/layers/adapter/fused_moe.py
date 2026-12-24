@@ -1014,8 +1014,18 @@ def _shared_rs_operand_names(
     return (
         ["hidden_states"]
         + (["hidden_row_scale"] if e4m3_rows else [])
-        + ["w1", "w2", "w1_scale", "w2_scale", "topk_weights", "topk_ids",
-           "experts_start", "shared_act", "shared_w", "shared_scale"]
+        + [
+            "w1",
+            "w2",
+            "w1_scale",
+            "w2_scale",
+            "topk_weights",
+            "topk_ids",
+            "experts_start",
+            "shared_act",
+            "shared_w",
+            "shared_scale",
+        ]
         + (["tp_dense_w", "tp_dense_s"] if tp_dense else [])
         + (["layer"] if stacked else [])
         + ["rank"]
@@ -1029,8 +1039,16 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
     cache_key = _fused_moe_shared_rs_key(**statics)
     if cache_key in _fused_moe_shared_rs_cache:
         return
-    (topk, activation, rhs_quant_dtype, skip_padded_tokens, tp_dense,
-     native_experts, stacked, e4m3_rows) = cache_key
+    (
+        topk,
+        activation,
+        rhs_quant_dtype,
+        skip_padded_tokens,
+        tp_dense,
+        native_experts,
+        stacked,
+        e4m3_rows,
+    ) = cache_key
     spec = combine_rs.RowScatter.of(armed.qrs_tab, parts)
     mesh = armed.mesh
     axis = mesh.axis_names[0]
