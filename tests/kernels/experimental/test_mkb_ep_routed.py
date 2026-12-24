@@ -155,3 +155,28 @@ def test_overlap_knobs_per_bucket():
     assert epr.overlap_knobs(spec, 16) == frozenset({"a", "b2", "d"})
     assert epr.overlap_knobs("16=a", 8) == frozenset()
     assert epr.overlap_knobs("a,b2,d", 24) == frozenset({"a", "b2", "d"})
+
+
+@pytest.mark.parametrize("ovl,chunk", [("c,d", 256), ("a,c,d", 256), ("a,c,d,h", 256), ("a,c,d,e,h", 128),
+                                       ("r", 256), ("a,d,r", 256), ("a,d,e,h,r", 128)])
+@pytest.mark.parametrize("t,rank,skew,c32", [(16, 0, True, False), (32, 3, True, True), (8, 5, False, True)])
+def test_ep_routed_col_passes_bitwise(ovl, chunk, t, rank, skew, c32):
+    """Knob c (down projections in output-column passes, the combine per pass) and knob r (gate_up reads the gathered
+    rows in place) keep the served bits."""
+    if c32 and not _HAS_PAIRS:
+        pytest.skip("no megablox.scale_pairs")
+    g, args = _case(t, rank, seed=300 + t + rank, skew=skew, c32=c32, chunk=chunk)
+    ref = np.asarray(epr.served_reference(*args, g=g, interpret=True))
+    got = np.asarray(epr.routed_call(*args, g=g, interpret=True, ovl=ovl))
+    assert np.array_equal(got.view(np.uint16), ref.view(np.uint16))
+    assert np.abs(ref.astype(np.float32)).sum() > 0
+
+
+def test_ep_routed_col_passes_no_local_route():
+    """Knob c on a rank with no local route: the passes' combines still run (zeros)."""
+    g, args = _case(16, 2, seed=7, chunk=128)
+    ids = jnp.zeros_like(args[0]).at[:, :].set(0)  # every route on rank 0's experts
+    args = (ids,) + args[1:]
+    ref = np.asarray(epr.served_reference(*args, g=g, interpret=True))
+    got = np.asarray(epr.routed_call(*args, g=g, interpret=True, ovl="a,c,d,e,h"))
+    assert np.array_equal(got.view(np.uint16), ref.view(np.uint16))

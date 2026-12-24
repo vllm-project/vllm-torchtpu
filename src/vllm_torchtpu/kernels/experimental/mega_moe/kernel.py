@@ -218,14 +218,16 @@ def _rh_bytes(mode, mp, cw):
     return sum(_nbytes(s.shape, s.dtype) for s in _rh_scratch(mode, mp, cw))
 
 
-def _rh1q1_all_reduce(src, dst, recv, xs, sems, tab_ref, me, parts, under=None, on_chunk=None):
+def _rh1q1_all_reduce(src, dst, recv, xs, sems, tab_ref, me, parts, under=None, on_chunk=None, phase="all"):
     """tp_all_reduce_rh._call1_q1 (mode i8q1: the 1hop transport, int8 reduce-scatter round + int8 all-gather, scales
     per TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS rows) on Kernel A's buffers: the same partners (DIAG = P2 of P3,
     tp_all_reduce_rh.onehop_table's row, read from the layout table here), send order, column parts and arithmetic, so
     the served kernel's bits. src [mp, h] VMEM summed over the 8 ranks into dst [mp, h]; returns the sends to wait.
     recv: [8, mp, cw] (s1_in = recv[0:4]); xs: _rh_scratch("i8q1"). No barrier round (the call's entry barrier).
     under: issued once the stage-1 sends are in flight. on_chunk(k): once per chunk k of dst as its final bf16 values
-    land (own, the 3 role chunks, then the sibling's 4)."""
+    land (own, the 3 role chunks, then the sibling's 4).
+    phase "first": stage 1 only (the sibling's chunks of src, sent; nothing waited); "second": the rest, later,
+    with stage 1's sends among those returned (rebuilt, not restarted)."""
     T = rh_ar
     mp, h = src.shape
     w = h // T._N
@@ -256,9 +258,10 @@ def _rh1q1_all_reduce(src, dst, recv, xs, sems, tab_ref, me, parts, under=None, 
     def sc_part(sref, p):  # the S live scale rows of column part p
         return sref.at[pl.ds(0, S), pl.ds(p * wp, wp)]
 
-    def remote(s_, d_, ssem, rsem, dev):
+    def remote(s_, d_, ssem, rsem, dev, start=True):
         c = pltpu.make_async_remote_copy(s_, d_, ssem, rsem, device_id=(dev,), device_id_type=_MESH)
-        c.start()
+        if start:
+            c.start()
         sends.append(c)
 
     def wait(ref, s_):
@@ -286,7 +289,9 @@ def _rh1q1_all_reduce(src, dst, recv, xs, sems, tab_ref, me, parts, under=None, 
         k = tab_ref[T.SIBORDER + i, me]
         for p in range(parts):
             remote(col(src, k, p), part(s1_in(lax.rem(k, 4)), p), sem("s1_send", i, p),
-                   sem("s1_recv", lax.rem(k, 4), p), sib)
+                   sem("s1_recv", lax.rem(k, 4), p), sib, start=phase != "second")
+    if phase == "first":
+        return sends
     if under is not None:
         under()
     # 2. pairs: the 3 role chunks quantized and sent to their owners, the own pair kept in f32.
@@ -335,7 +340,8 @@ def _rh1q1_all_reduce(src, dst, recv, xs, sems, tab_ref, me, parts, under=None, 
     return sends
 
 
-def _rh_all_reduce(src, dst, recv, red, xs, sems, tab_ref, me, mode, parts, under=None, on_chunk=None):
+def _rh_all_reduce(src, dst, recv, red, xs, sems, tab_ref, me, mode, parts, under=None, on_chunk=None,
+                   phase="all"):
     """tp_all_reduce_rh's protocol on Kernel A's buffers: src [mp, h] (VMEM) summed over the 8 ranks into dst
     [mp, h]; returns the sends to wait. Mode bf16 = the served `_call` (mode bf16), i8 / i8rs = `_call_q` (q_ag /
     not): the same partners (tab_ref = tp_all_reduce_rh.layout_table), send order, column parts and arithmetic, so
@@ -347,7 +353,8 @@ def _rh_all_reduce(src, dst, recv, red, xs, sems, tab_ref, me, mode, parts, unde
     stage-2 partner's two, the sibling's four), so the qkvn epilogue overlaps the remaining receives."""
     T = rh_ar
     if mode == "i8q1":
-        return _rh1q1_all_reduce(src, dst, recv, xs, sems, tab_ref, me, parts, under, on_chunk)
+        return _rh1q1_all_reduce(src, dst, recv, xs, sems, tab_ref, me, parts, under, on_chunk, phase)
+    assert phase == "all", ("rh: stage-1 split in mode i8q1 only", mode)
 
     def landed(k):
         if on_chunk is not None:
@@ -679,6 +686,10 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, barrier=True,
             rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6, routed=None, qkvn_late=False):
     probe, nfix = parse_probe(probe)
+    # routed knob c (mkb ep_routed): the routed stream's down projections in 2 column passes, the sibling core's half
+    # of the output first, whose share of the second all-reduce's d2d first stage then goes out under the second pass
+    col_passes = getattr(routed, "col_passes", 1) if routed is not None else 1
+    assert col_passes in (1, 2) and (col_passes == 1 or qkvn is not None and not probe), "col passes: 2, qkvn"
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
         rest = rest[4:]
@@ -778,7 +789,8 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     def chunk(ref, t):
         return ref.at[:, pl.ds(pl.multiple_of(t * cw, cw), cw)]
 
-    def all_reduce(src, recv, red, dst, sems, sib_in, local=False, shot=None, under=None, on_chunk=None):
+    def all_reduce(src, recv, red, dst, sems, sib_in, local=False, shot=None, under=None, on_chunk=None,
+                   phase="all"):
         """src [mp, h] (a VMEM ref) summed over the n ranks into dst; returns the sends to wait. Flat
         (hier None): tp_all_reduce's protocol, f32 sum in rank order, one rounding. hier "ag" / "full":
         tp_all_reduce_hier's two-level protocol on this layout ([mp, h], chunk = h / 8 columns); every element
@@ -790,15 +802,20 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         (flat, hier or rh, not shot / local): called once for each reduced column chunk t of dst as it lands in the
         all-gather (this rank's own chunk first, right after the reduce-scatter; under hier then the 3 chunks from
         the same-index cores, then the sibling's 4; under rh the stage-3 partner's, the stage-2 partner's two, then
-        the sibling's 4), so vector work on it overlaps the remaining receives."""
+        the sibling's 4), so vector work on it overlaps the remaining receives.
+        phase (rh i8q1 / hier full): "first" only sends the sibling core's half of src (the d2d first stage; a
+        parent may run it as soon as those columns are final, e.g. inside a branch), "second" does the rest later.
+        """
         assert on_chunk is None or (shot is None and not local), "on_chunk: flat, hier or rh protocol, no shot / local"
+        assert phase == "all" or (not local and shot is None and (rh is not None or hier == "full")), (phase, hier)
         if local:  # timing only: no remote transfer, own partial only
             dst[...] = src[...]
             if under is not None:
                 under()
             return []
         if rh is not None:  # tp_all_reduce_rh's protocol (sems: its flat semaphore array; no shot)
-            return _rh_all_reduce(src, dst, recv, red, sib_in, sems, tab_ref, me, rh[0], rh[1], under, on_chunk)
+            return _rh_all_reduce(src, dst, recv, red, sib_in, sems, tab_ref, me, rh[0], rh[1], under, on_chunk,
+                                  phase)
         if hier is None:  # the flat protocol's 4 semaphore rows only (no hier rows allocated)
             rs_send, rs_recv, ag_send, ag_recv = (sems.at[i] for i in range(4))
         else:
@@ -903,8 +920,11 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 t = jnp.bitwise_xor(pos, mask)
                 c = pltpu.make_async_remote_copy(chunk(src, other * _CHIPS + t), sib_in.at[t], d2d_send.at[i],
                                                  d2d_recv.at[t], device_id=(sib,), device_id_type=_MESH)
-                c.start()
+                if phase != "second":  # second: the first phase started it; rebuilt only to be waited
+                    c.start()
                 sends.append(c)
+            if phase == "first":
+                return sends
             if under is not None:
                 under()
             # 2. ICI reduce-scatter among the same-index cores of each quarter's pair sum (staged in dst: a peer's
@@ -1158,10 +1178,17 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             w_col = w_col + jnp.dot(sel, wks[j].astype(BF16), preferred_element_type=F32)
         ids_col = ids_col.astype(jnp.int32)
         _sc.enter("mk_s26_routed")
+        rkw = {}
+        if col_passes > 1:
+            assert rh is not None and rh[0] == "i8q1" or hier == "full", ("col passes: rh i8q1 / hier full", hier)
+            # the sibling core's half first: the chunks this rank's first stage sends (rh: its SIBORDER chunks,
+            # hier full: the other core's), whichever core this rank is
+            rkw["first_block"] = 1 - (tab_ref[rh_ar.OWN, me] // 4 if rh is not None else tab_ref[_CORE, me])
+            rkw["on_pass"] = lambda p: all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, phase="first")
         if defer_shared:
-            routed(ids_col, w_col, xn_v, part, shared=shared)
+            routed(ids_col, w_col, xn_v, part, shared=shared, **rkw)
         else:
-            routed(ids_col, w_col, xn_v, part)
+            routed(ids_col, w_col, xn_v, part, **rkw)
     else:
         # 5. routed experts on the TP slices (tp_dense_moe_packed body, column-tiled).
         acc[...] = jnp.zeros_like(acc)
@@ -1227,7 +1254,9 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     # second all-reduce's all-gather lands (out_ref is a VMEM scratch here). Per row, RMSNorm's rsqrt is a scalar
     # factor, so it is applied after the contraction: qkv = bf16(sum_t bf16(r_t * w_t) @ wq_t * rsqrt(mean(r^2) +
     # eps)) * s, with r = bf16(moe + residual) the next residual (bitwise, the served bf16 add).
-    def _qkvn_tail(wq_v, wq_cp):
+    def _qkvn_tail(wq_v, wq_cp, wq_rows=None):
+        """wq_rows(t) (col passes): the DMA of the qkv weight rows column chunk t contracts with, waited before
+        that chunk's contraction (else the whole weight's wq_cp before the first)."""
         nq = wq_v.shape[1]
         cn = _chunk(nq, QKV_CN)
         st = {"ss": jnp.zeros((mp, 1), F32), "acc": [jnp.zeros((mp, cn), F32) for _ in range(nq // cn)],
@@ -1235,7 +1264,11 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         sends_ = list(sends)
 
         def on_chunk(t):
-            if not st["waited"]:
+            if wq_rows is not None:
+                _sc.enter("mk_s27w_wqwait")
+                wq_rows(t).wait()
+                _sc.enter("mk_s27_ar2")
+            elif not st["waited"]:
                 _sc.enter("mk_s27w_wqwait")
                 wq_cp.wait()
                 _sc.enter("mk_s27_ar2")
@@ -1252,7 +1285,8 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 st["acc"][j] = st["acc"][j] + jnp.dot(xs, wq_v[cols, pl.ds(j * cn, cn)],
                                                       preferred_element_type=F32)
 
-        sends_ += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, False, None, None, on_chunk)
+        sends_ += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, False, None, None, on_chunk,
+                             phase="second" if col_passes > 1 else "all")
         _sc.enter("mk_s28_qkvout")
         rs = lax.rsqrt(st["ss"] * (1.0 / h) + qkvn_eps)
         for j in range(nq // cn):
@@ -1264,7 +1298,22 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         _sc.close()
 
 
-    if qkvn_late:
+    if qkvn_late and col_passes > 1:
+        # The second all-reduce's tail is shorter with col passes: the weight by column chunk's rows, this rank's
+        # own chunk (on_chunk's first) first, so the first contraction waits for 1 / n of it.
+        _sc.close()
+
+        def late_rows(wq_buf, sem):
+            def piece(t):
+                rows = pl.ds(pl.multiple_of(t * cw, cw), cw)
+                return pltpu.make_async_copy(wq_hbm.at[rows], wq_buf.at[rows], sem.at[t])
+            own = tab_ref[rh_ar.OWN, me] if rh is not None else tab_ref[_CORE, me] * _CHIPS + tab_ref[_POS, me]
+            for i in range(n):
+                piece(lax.rem(own + i, n)).start()
+            _sc.enter("mk_s27_ar2")
+            _qkvn_tail(wq_buf, None, piece)
+        pl.run_scoped(late_rows, pltpu.VMEM(tuple(wq_hbm.shape), wq_hbm.dtype), pltpu.SemaphoreType.DMA((n,)))
+    elif qkvn_late:
         _sc.close()
 
         def late(wq_buf, sem):

@@ -55,7 +55,8 @@ class EpMoe:
 def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_axis, topk=4, routed_scale=2.0,
              eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
              sw_dtype=jnp.float8_e4m3fn, moe_offset=0, scale_pairs=False, refine=0, skip_padded=False,
-             hier=None, interpret=False, router_prec="bf16", qkvn_late=None, max_bucket=None):
+             hier=None, interpret=False, router_prec="bf16", qkvn_late=None, max_bucket=None,
+             overlap=None):
     """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn).
     router_prec "bf16" (default): the router dot on bf16 rows x bf16(gate) with f32 accumulation, the bits of the
     served EP router (GateLinear F.linear(x.float(), W_f32) at torch_tpu's default precision = one bf16 pass;
@@ -63,7 +64,8 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     and flips near-tie picks (0.6-0.8% of tokens per layer).
     hier: Kernel A's AR form (EpMoe.hier): None (flat), "full" / "ag" (two-level), "rh_bf16" / "rh_i8" / "rh_i8rs"
     with an optional "@parts" (default 2; tp_all_reduce_rh; int8 modes on T % 64 != 0 run bf16, as served).
-    max_bucket: the routed stream's largest entry bucket (EpGeom.max_bucket)."""
+    max_bucket: the routed stream's largest entry bucket (EpGeom.max_bucket). overlap: the routed hook's
+    ep_routed.overlap_knobs spec (None = MKB_EP_OVERLAP), for the stream knob c builds."""
     assert router_prec in ("bf16", "f32"), router_prec
     assert hier is None or hier in ("full", "ag") or mk.rh_form(hier), hier  # the parent passes ar_tab
     mp = mk.padded_rows(t)
@@ -72,7 +74,9 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
         hier = mk.rh_normalize(hier, mp, h, n)
     geom = epr.EpGeom(t=t, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,
                       num_moves=num_moves, chunk=chunk, slots=slots, scale_pairs=bool(scale_pairs),
-                      refine=int(refine), skip_padded=bool(skip_padded), max_bucket=max_bucket)
+                      refine=int(refine), skip_padded=bool(skip_padded), max_bucket=max_bucket,
+                      col_passes=epr.COL_PASSES if "c" in epr.overlap_knobs(overlap, t) else 1,
+                      in_place="r" in epr.overlap_knobs(overlap, t))
     sparts = epr.stream_parts(geom, interpret)
     # MKB_KA_PROBE: localization only, Kernel A's timing probes (mega_moe.kernel.PROBES, e.g. ar_local / shared_off_t)
     # rows / srows / f2 / slots describe the (unused) TP-dense records: any consistent values.
@@ -113,7 +117,7 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
     probe = os.environ.get("MKB_EP_PROBE", "")  # localization only: "routed_off" skips the routed experts
     ovl = epr.overlap_knobs(ovl, t)
 
-    def hook(ids_col, w_col, xn_v, part, shared=None):
+    def hook(ids_col, w_col, xn_v, part, shared=None, on_pass=None, first_block=None):
         if probe == "routed_off":
             if shared is not None:
                 shared()
@@ -137,7 +141,8 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
             # served: shared_output + routed, one bf16 add (vLLM moe_runner); knob d adds in the combine itself
             add_to = part.at[pl.ds(0, t)] if "d" in ovl else None
             epr.routed(ids_v, w_v, xn_v.at[pl.ds(0, t)], mv_s, start_s, w13, s13, w2, s2, rout_v, scr[:n_own],
-                       scr[n_own:], g=g, skern=ep.sparts["kern"], ovl=ovl, pre=pre, under=under, add_to=add_to)
+                       scr[n_own:], g=g, skern=ep.sparts["kern"], ovl=ovl, pre=pre, under=under, add_to=add_to,
+                       on_pass=on_pass, first_block=first_block)
             if add_to is None:
                 part[pl.ds(0, t), :] = (part[pl.ds(0, t), :].astype(F32) + rout_v[...].astype(F32)).astype(BF16)
         if scratch is not None:  # the parent's (persistent) buffers
@@ -150,6 +155,8 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
         else:
             pl.run_scoped(region, *hook_scratch_shapes(ep))
     hook.takes_shared = bool(ovl & {"a", "b", "b2", "h"})
+    # knob c: Kernel A all-reduces the stream's output column passes as they finish (hook(on_pass=))
+    hook.col_passes = epr.COL_PASSES if "c" in ovl and probe not in ("routed_off", "no_stream") else 1
     return hook
 
 
@@ -207,7 +214,7 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
                   routed_scale=routed_scale, eps=eps, act=act, chunk=chunk, slots=slots,
                   gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, nq=0 if qkv_next is None else qkv_next[1].shape[1], qkvn_eps=qkvn_eps,
                   scale_pairs=s13.dtype == I32, refine=refine, skip_padded=skip_padded,
-                  hier=form, interpret=interpret)
+                  hier=form, interpret=interpret, overlap=overlap)
     # valid: rows [valid, T) are padding (Kernel A zeroes their router weights; with skip_padded they take no slot)
     mask = jnp.ones((t, 1), F32) if valid is None else (jnp.arange(t)[:, None] < valid).astype(F32)
     ops = (xa, residual, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,

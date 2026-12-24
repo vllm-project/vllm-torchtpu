@@ -164,7 +164,10 @@ def weight_chunk_copies(w_hbm, s_hbm, w_ref, s_ref, wsem, e, r, slot, chunk, kbc
             wsem.at[slot, 0],
         ),
         pltpu.make_async_copy(
-            s_hbm.at[e, pl.ds(r * kbc, kbc), 0], s_ref.at[slot], wsem.at[slot, 1]
+            s_hbm.at[e, pl.ds(r * kbc, kbc), 0],
+            # a col_passes stream's scale slots are [f / chunk, kbc, cols] (gmm_decode_stream_mlp); a k-slice fills one
+            s_ref.at[slot] if len(s_ref.shape) == 3 else s_ref.at[slot, 0],
+            wsem.at[slot, 1],
         ),
     )
 
@@ -270,6 +273,10 @@ def _stream(
     pre=None,
     under=(),
     issued=None,
+    col_passes: int = 1,
+    on_pass=None,
+    pass_block=None,
+    x_in_place: bool = False,
 ):
     """pre / under / issued: parent hooks (mkb ep_routed overlap knobs; default none = the served body). pre() runs once the
     first slots - 1 weight-chunk DMAs are in flight and before entry 0's lhs copy starts (so it may still write the
@@ -279,7 +286,21 @@ def _stream(
     first `slots` weight chunks, one per ring slot (entry 0's first gate_up
     k-slices, weight_chunk_copies(w1, s1, ..., e=entry 0's group, r=i,
     slot=i)), so neither the prologue nor step 0 does; entry 0 must exist and
-    be that group (the parent knows it from the routes alone)."""
+    be that group (the parent knows it from the routes alone).
+
+    col_passes > 1 (parent kernels, lhs / out VMEM refs): every entry's
+    gate_up streams first (its h replaces its own lhs rows, columns [0, F)),
+    then the down chunks in col_passes passes over N / col_passes output
+    columns each (per pass: each entry's k-slices of those columns, in order).
+    Each output element sums the same block products in the same order, so
+    the values are the plain stream's. x_in_place (parent kernels, lhs a VMEM
+    ref with buckets[-1] spare rows): gate_up reads the entry's lhs rows in
+    place (no row DMAs; same values). pass_block(p) (static p -> traced int,
+    default p) is the column block pass p covers. on_pass(p) runs once pass p's output
+    columns are final in out (p < col_passes - 1; the parent's own epilogue
+    follows the last), also when no chunk streams. The lhs ref (VMEM) needs
+    buckets[-1] rows past its last entry's slab: the matmuls read a bucket's
+    rows from the slab start in place."""
     k1 = w1_hbm.shape[1]
     n = w1_hbm.shape[2]
     f = w2_hbm.shape[1]
@@ -290,11 +311,23 @@ def _stream(
     qb = k1 // s1_hbm.shape[1]  # quant block rows (the scales say which)
     kbc = chunk // qb
     act_cols = math.gcd(chunk, _ACT_COLS)
-    h_slot = 2 if fold is None else 0
+    h_slot = 2 if fold is None and not x_in_place else 0  # x_in_place: x_ref holds h only
     compact = fold is not None and fold.compact >= 1
     assert issued is None or (fold is None and slots <= c1), (
         "issued: plain stream, first chunks all gate_up"
     )
+    if col_passes > 1:
+        assert fold is None and zslab is None and w_load == "tile" and bf16_from is None, (
+            "col_passes: plain stream, fp8 feed, no zero_tail"
+        )
+        _stream_cols(
+            gs_ref, go_ref, lhs_hbm, w1_hbm, s1_hbm, w2_hbm, s2_hbm, out_hbm, x_ref, a_ref, o_ref,
+            cs_ref, w_ref, s_ref, ent_ref, cnt_ref, wsem, xsem, osem, mask_ref=mask_ref,
+            num_groups=num_groups, chunk=chunk, slots=slots, buckets=buckets, fuse_act=fuse_act,
+            pre=pre, under=under, issued=issued, col_passes=col_passes, on_pass=on_pass,
+            pass_block=pass_block,
+        )
+        return
 
     # Entries in row order: each hit group split as gmm_v2's fill_metadata
     # splits it into tiles of at most mcap rows from the slab start.
@@ -431,7 +464,12 @@ def _stream(
         def _():
             a_ref[ai, 0:mb, :] = jnp.zeros((mb, n), jnp.float32)
 
-        if fold is None:
+        if x_in_place:  # gate_up reads the entry's lhs rows in place (a bucket from its slab start)
+            x = jnp.where(
+                is_w2, x_ref[h_slot, cc, 0:mb, :],
+                lhs_hbm[pl.ds(a, mb), pl.ds(pl.multiple_of(cc * chunk, chunk), chunk)],
+            )
+        elif fold is None:
             x = x_ref[xs, cc, 0:mb, :]
         else:  # gate_up reads the entry's rows in place in the routed buffer
             x = jnp.where(
@@ -537,7 +575,7 @@ def _stream(
 
     @pl.when(num_chunks > 0)
     def _():
-        for cp in x_copies(0) if fold is None and pre is None else ():
+        for cp in x_copies(0) if fold is None and pre is None and not x_in_place else ():
             cp.start()
         if fold is not None and "hid" in fold.overlap:
             # The first hidden-state block goes out ahead of the weights.
@@ -555,7 +593,7 @@ def _stream(
         if pre is not None:
             assert fold is None, "pre: plain stream only"
             pre()
-            for cp in x_copies(0):
+            for cp in x_copies(0) if not x_in_place else ():
                 cp.start()
 
         if fold is not None:
@@ -578,7 +616,7 @@ def _stream(
 
             j = t // ce
 
-            @pl.when(t % ce == 0 if fold is None else False)
+            @pl.when(t % ce == 0 if fold is None and not x_in_place else False)
             def _():
                 for cp in x_copies(j):
                     cp.wait()
@@ -619,6 +657,323 @@ def _stream(
             _fold_prep(fold, gathered=False)
 
         _fold_combine(fold, out_hbm, osem, chunk, fold_combine_cols(chunk, fold.combine_cols))
+
+
+def _stream_cols(
+    gs_ref, go_ref, lhs_ref, w1_hbm, s1_hbm, w2_hbm, s2_hbm, out_ref, x_ref, a_ref, o_ref,
+    cs_ref, w_ref, s_ref, ent_ref, cnt_ref, wsem, xsem, osem, *, mask_ref, num_groups,
+    chunk, slots, buckets, fuse_act, pre, under, issued, col_passes, on_pass, pass_block,
+):
+    """_stream with col_passes > 1 (see there): chunk t < nA = entries * c1 is
+    gate_up k-slice t % c1 of entry t // c1; then one chunk per (pass p,
+    entry j): for each down k-slice r, w2 rows [r * chunk, +chunk) x the
+    pass's npc columns in ring slot columns [r * npc, +npc) and its scale rows
+    in scale slot block r (s_ref [slots, f / chunk, kbc, cols]). The matmuls
+    read the entry's lhs / h rows in place (lhs_ref is VMEM here, with
+    buckets[-1] rows past its last entry's slab): no row copies."""
+    k1 = w1_hbm.shape[1]
+    n = w1_hbm.shape[2]
+    f = w2_hbm.shape[1]
+    mcap = buckets[-1]
+    c1 = k1 // chunk
+    cb = f // chunk
+    npc = n // col_passes
+    packed = scale_pairs.is_packed(s1_hbm)
+    qb = k1 // s1_hbm.shape[1]
+    kbc = chunk // qb
+    act_cols = math.gcd(chunk, _ACT_COLS)
+    out_cols = math.gcd(npc, _ACT_COLS)
+    assert n % (col_passes * _NCOL) == 0 and (not packed or (n // 2) % npc == 0), (n, col_passes)
+    assert cb * npc <= n and tuple(s_ref.shape[1:3]) == (cb, kbc), ("col_passes: a pass's k-slices fill one slot",
+                                                                    s_ref.shape)
+    assert o_ref.shape[-1] == npc and cs_ref.shape[-1] == npc, ("col_passes: out slabs of one pass", o_ref.shape)
+
+    group_offset = go_ref[0]
+    cnt_ref[0] = 0
+    cnt_ref[1] = 0
+    cnt_ref[2] = 0
+
+    def scan(lg, m_off):
+        g = lg - group_offset
+        size = gs_ref[lg]
+
+        @pl.when(jnp.logical_and(size > 0, g >= 0))
+        def _():
+            lo = m_off % _SUB
+            first = jnp.minimum(mcap - lo, size)
+            pieces = 1 + pl.cdiv(size - first, mcap)
+
+            def piece(p, cur):
+                rows = jnp.minimum(mcap - cur % _SUB, m_off + size - cur)
+                k = cnt_ref[0]
+                ent_ref[0, k] = g
+                ent_ref[1, k] = cur
+                ent_ref[2, k] = rows
+                cnt_ref[0] = k + 1
+                return cur + rows
+
+            lax.fori_loop(0, pieces, piece, m_off)
+
+        return m_off + size
+
+    total = lax.fori_loop(0, group_offset + num_groups, scan, jnp.int32(0))
+    num_ent = cnt_ref[0]
+    n_a = num_ent * c1
+    per_pass = num_ent
+    num_chunks = n_a + col_passes * per_pass
+    if mask_ref is not None:
+        rows_iota = lax.broadcasted_iota(jnp.int32, mask_ref.shape, 0)
+        mask_ref[...] = (rows_iota < total).astype(jnp.int32)
+
+    def ent(j):
+        m_off = ent_ref[1, j]
+        rows = ent_ref[2, j]
+        a = pl.multiple_of(m_off - m_off % _SUB, _SUB)
+        return ent_ref[0, j], m_off, rows, a
+
+    def block_of(p):
+        """The column block of (traced) pass p."""
+        if pass_block is None:
+            return p
+        b = pass_block(0)
+        for q in range(1, col_passes):
+            b = jnp.where(p == q, pass_block(q), b)
+        return b
+
+    def split_b(tb):
+        """(pass, entry) of phase-B chunk tb."""
+        p = jnp.int32(0)
+        for q in range(1, col_passes):
+            p = p + (tb >= q * per_pass).astype(jnp.int32)
+        return p, tb - p * per_pass
+
+    def copies_a(t):
+        e = ent_ref[0, jnp.minimum(t, jnp.maximum(n_a - 1, 0)) // c1]
+        return weight_chunk_copies(w1_hbm, s1_hbm, w_ref, s_ref, wsem, e, t % c1, t % slots, chunk, kbc)
+
+    def copies_b(t):
+        p, j = split_b(jnp.maximum(t - n_a, 0))
+        e = ent_ref[0, j]
+        slot = t % slots
+        cols = pl.ds(pl.multiple_of(block_of(p) * npc, npc), npc)
+        out = []
+        for r in range(cb):
+            out.append(pltpu.make_async_copy(
+                w2_hbm.at[e, pl.ds(r * chunk, chunk), cols], w_ref.at[slot, :, pl.ds(r * npc, npc)],
+                wsem.at[slot, 0]))
+            # packed pairs: whole word rows (both halves; the pass reads its half); f32: the pass's columns
+            s_src = s2_hbm.at[e, pl.ds(r * kbc, kbc), 0] if packed else s2_hbm.at[e, pl.ds(r * kbc, kbc), 0, cols]
+            s_dst = s_ref.at[slot, r] if packed else s_ref.at[slot, r, :, pl.ds(0, npc)]
+            out.append(pltpu.make_async_copy(s_src, s_dst, wsem.at[slot, 1]))
+        return out
+
+    def start_chunk(t):
+        is_a = t < n_a
+
+        @pl.when(is_a)
+        def _():
+            for cp in copies_a(t):
+                cp.start()
+
+        @pl.when(jnp.logical_not(is_a))
+        def _():
+            for cp in copies_b(t):
+                cp.start()
+
+    def wait_chunk(t):
+        is_a = t < n_a
+
+        @pl.when(is_a)
+        def _():
+            for cp in copies_a(t):
+                cp.wait()
+
+        @pl.when(jnp.logical_not(is_a))
+        def _():
+            for cp in copies_b(t):
+                cp.wait()
+
+    def out_copy(slot, a, size, p):
+        cols = pl.ds(pl.multiple_of(block_of(p) * npc, npc), npc)
+        return pltpu.make_async_copy(o_ref.at[slot, pl.ds(0, size)], out_ref.at[pl.ds(a, size), cols], osem.at[slot])
+
+    def wait_out(slot):
+        size = pl.multiple_of(cnt_ref[1 + slot], _SUB)
+
+        @pl.when(size > 0)
+        def _():
+            out_copy(slot, 0, size, 0).wait()
+            cnt_ref[1 + slot] = 0
+
+    def scales(s_slot, c0, kb, high=None):
+        """f32 scales of quant block kb, columns c0 .. c0 + 255 of the slot's scale rows (a traced high: the pass's
+        half of the bf16 pairs)."""
+        if not packed:
+            return s_slot[pl.ds(kb, 1), pl.ds(c0, _NCOL)]
+        if high is None:
+            hi = c0 >= n // 2
+            return scale_pairs.unpack_half(s_slot[pl.ds(kb, 1), pl.ds(c0 - n // 2 if hi else c0, _NCOL)], hi)
+        words = s_slot[pl.ds(kb, 1), pl.ds(c0, _NCOL)]
+        return jnp.where(high, scale_pairs.unpack_half(words, True), scale_pairs.unpack_half(words, False))
+
+    def compute_a(t, mb):
+        slot = t % slots
+        j = t // c1
+        c = t % c1
+        _, m_off, rows, a = ent(j)
+
+        @pl.when(c == 0)
+        def _():
+            a_ref[0, 0:mb, :] = jnp.zeros((mb, n), jnp.float32)
+
+        x = lhs_ref[pl.ds(a, mb), pl.ds(c * chunk, chunk)]
+        w_slot = w_ref.at[slot]
+        s_slot = s_ref.at[slot, 0]
+        for c0 in range(0, n, _NCOL):
+            acc = a_ref[0, 0:mb, c0 : c0 + _NCOL]
+            for kb in range(kbc):
+                w = w_slot[pl.ds(kb * qb, qb), pl.ds(c0, _NCOL)]
+                blk = jnp.matmul(
+                    x[:, kb * qb : (kb + 1) * qb], w.astype(jnp.float8_e4m3fn),
+                    preferred_element_type=jnp.float32,
+                )
+                acc = acc + blk * scales(s_slot, c0, kb)
+            a_ref[0, 0:mb, c0 : c0 + _NCOL] = acc
+
+        @pl.when(c == c1 - 1)
+        def _():
+            # h = act(gate, up) in the lhs dtype, into the entry's own lhs rows (its lhs is dead; other rows kept)
+            # (16-row slabs: one past the lhs rows is skipped, it holds no row of the entry)
+            i = lax.broadcasted_iota(jnp.int32, (_SUB, act_cols), 0)
+            for c0 in range(0, f, act_cols):
+                gate = a_ref[0, 0:mb, c0 : c0 + act_cols]
+                up = a_ref[0, 0:mb, f + c0 : f + c0 + act_cols]
+                hv = _gmm.gate_up_act(gate, up, fuse_act).astype(lhs_ref.dtype)
+                for sb in range(0, mb, _SUB):
+
+                    @pl.when(a + sb < lhs_ref.shape[0])
+                    def _(sb=sb, hv=hv, c0=c0):
+                        mine = jnp.logical_and(i + sb >= m_off - a, i + sb < m_off - a + rows)
+                        idx = (pl.ds(pl.multiple_of(a + sb, _SUB), _SUB), pl.ds(c0, act_cols))
+                        lhs_ref[idx] = jnp.where(mine, hv[sb : sb + _SUB], lhs_ref[idx])
+
+    def compute_b(t, mb):
+        slot = t % slots
+        p, j = split_b(t - n_a)
+        u = p * num_ent + j  # out slot sequence
+        _, m_off, rows, a = ent(j)
+        c_base = pl.multiple_of(block_of(p) * npc, npc)
+        # packed scales: a pass is one half of the pairs (asserted), its words are columns [0, npc) of the slot rows
+        high = c_base >= n // 2
+        w_slot = w_ref.at[slot]
+        s_slot = s_ref.at[slot]
+        a_ref[1, 0:mb, 0:npc] = jnp.zeros((mb, npc), jnp.float32)
+        for r in range(cb):  # per k-slice as the plain stream's chunks: load, 128-row quant blocks in order, store
+            x = lhs_ref[pl.ds(a, mb), pl.ds(r * chunk, chunk)]  # h k-slice r
+            for c0 in range(0, npc, _NCOL):
+                acc = a_ref[1, 0:mb, c0 : c0 + _NCOL]
+                for kb in range(kbc):
+                    w = w_slot[pl.ds(kb * qb, qb), pl.ds(r * npc + c0, _NCOL)]
+                    blk = jnp.matmul(
+                        x[:, kb * qb : (kb + 1) * qb], w.astype(jnp.float8_e4m3fn),
+                        preferred_element_type=jnp.float32,
+                    )
+                    if packed:
+                        words = s_slot[r, pl.ds(kb, 1), pl.ds(c0, _NCOL)]
+                        sc = jnp.where(high, scale_pairs.unpack_half(words, True),
+                                       scale_pairs.unpack_half(words, False))
+                    else:
+                        sc = s_slot[r, pl.ds(kb, 1), pl.ds(c0, _NCOL)]
+                    acc = acc + blk * sc
+                a_ref[1, 0:mb, c0 : c0 + _NCOL] = acc
+
+        os = u % 2
+        wait_out(os)  # the out rows of two chunks back have left this slot
+        i = lax.broadcasted_iota(jnp.int32, (mb, out_cols), 0)
+        lo = m_off - a
+        hi = lo + rows
+        for c0 in range(0, npc, out_cols):  # o_ref / cs_ref hold the pass's npc columns
+            col = slice(c0, c0 + out_cols)
+            y = a_ref[1, 0:mb, col].astype(o_ref.dtype)
+            y = jnp.where(i < hi, y, jnp.zeros_like(y))
+            carry = cs_ref[:, col]
+            o_ref[os, 0:_SUB, col] = jnp.where(i[:_SUB] < lo, carry, y[:_SUB])
+            if mb > _SUB:
+                o_ref[os, _SUB:mb, col] = y[_SUB:]
+        end = m_off + rows
+        is_last = j == num_ent - 1
+        final = jnp.where(is_last, pl.cdiv(end, _SUB), end // _SUB) * _SUB
+        size = pl.multiple_of(final - a, _SUB)
+
+        @pl.when(size > 0)
+        def _():
+            out_copy(os, a, size, p).start()
+            cnt_ref[1 + os] = size
+
+        cs_ref[...] = o_ref[os, pl.ds(size, _SUB), :]
+
+    branches_a = [functools.partial(compute_a, mb=mb) for mb in buckets]
+    branches_b = [functools.partial(compute_b, mb=mb) for mb in buckets]
+
+    def pass_done(q):
+        wait_out(0)
+        wait_out(1)
+        on_pass(q)
+
+    @pl.when(num_chunks > 0)
+    def _():
+        for i in range(slots - 1):
+            todo = i < num_chunks
+            if issued is not None:
+                todo = jnp.logical_and(todo, jnp.logical_not(issued))
+            pl.when(todo)(functools.partial(start_chunk, i))
+        if pre is not None:
+            pre()
+
+        def body(t, carry):
+            nxt = t + slots - 1
+            todo = nxt < num_chunks
+            if issued is not None:
+                todo = jnp.logical_and(todo, jnp.logical_or(t > 0, jnp.logical_not(issued)))
+            pl.when(todo)(functools.partial(start_chunk, nxt))
+            for i, fn in enumerate(under):
+                pl.when(t == i)(fn)
+            is_a = t < n_a
+            tb = t - n_a
+            wait_chunk(t)
+            j = jnp.where(is_a, t // c1, split_b(jnp.maximum(tb, 0))[1])
+            _, m_off, rows, a = ent(j)
+            need = m_off - a + rows
+            bidx = sum((need > b).astype(jnp.int32) for b in buckets[:-1])
+
+            @pl.when(is_a)
+            def _():
+                if len(buckets) == 1:
+                    branches_a[0](t)
+                else:
+                    lax.switch(bidx, branches_a, t)
+
+            @pl.when(jnp.logical_not(is_a))
+            def _():
+                if len(buckets) == 1:
+                    branches_b[0](t)
+                else:
+                    lax.switch(bidx, branches_b, t)
+
+            if on_pass is not None:
+                for q in range(col_passes - 1):
+                    pl.when(t == n_a + (q + 1) * per_pass - 1)(functools.partial(pass_done, q))
+            return carry
+
+        lax.fori_loop(0, num_chunks, body, 0)
+        wait_out(0)
+        wait_out(1)
+
+    for i, fn in enumerate(under):
+        pl.when(num_chunks <= i)(fn)
+    if on_pass is not None:
+        for q in range(col_passes - 1):
+            pl.when(num_chunks == 0)(functools.partial(on_pass, q))
 
 
 _SLOT_BLOCK = 128  # routed rows per one-hot gather / combine block
@@ -884,6 +1239,8 @@ def gmm_decode_stream_mlp(
     row_mask: bool = False,
     layer: jax.Array | int | None = None,
     parts: bool = False,
+    col_passes: int = 1,
+    x_in_place: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """With layer (see gmm_v2.gmm_v2), rhs1/rhs2 and their (float32) scales are
     stacked over layers and the kernel DMAs layer `layer` in place. With zero_tail, every out row past the expert-sorted prefix
@@ -909,6 +1266,14 @@ def gmm_decode_stream_mlp(
         k1, f, n, chunk_rows, slots, mcap, out_dtype.itemsize, qb, s_cols,
         size_m=size_m, row_mask=row_mask,
     )
+    # col_passes (parts only): a down chunk holds every k-slice of its pass: scale slots [f / chunk, kbc, cols]
+    s_shape = (slots, chunk_rows // qb, s_cols) if col_passes == 1 else (slots, f // chunk_rows, chunk_rows // qb, s_cols)
+    if col_passes > 1:
+        need += slots * (f // chunk_rows - 1) * _gmm.align_to(chunk_rows // qb, 8) * s_cols * 4
+        need -= 3 * mcap * k1 * 2  # no row slots: the lhs / h rows are read in place (_stream_cols)
+    elif x_in_place:
+        need -= 2 * mcap * k1 * 2  # the lhs rows are read in place: x_ref holds h only
+        need -= (2 * (mcap + _SUB) + _SUB) * (n - n // col_passes) * out_dtype.itemsize  # one pass's out columns
     if zero_tail:
         need += _SUB * n * out_dtype.itemsize
     capacity = 64 << 20 if interpret else pltpu.get_tpu_info().vmem_capacity_bytes
@@ -929,12 +1294,14 @@ def gmm_decode_stream_mlp(
         row_mask=row_mask,
     )
     scratch = [
-        pltpu.VMEM((3, k1 // chunk_rows, mcap, chunk_rows), lhs.dtype),
+        # col_passes: the matmuls read the lhs rows in place, no row slots (a stand-in keeps the scratch order)
+        pltpu.VMEM((1 if x_in_place else 3, k1 // chunk_rows, mcap, chunk_rows) if col_passes == 1
+                   else (1, 1, _SUB, _NCOL), lhs.dtype),
         pltpu.VMEM((2, mcap, n), jnp.float32),
-        pltpu.VMEM((2, mcap + _SUB, n), out_dtype),
-        pltpu.VMEM((_SUB, n), out_dtype),
+        pltpu.VMEM((2, mcap + _SUB, n // col_passes), out_dtype),
+        pltpu.VMEM((_SUB, n // col_passes), out_dtype),
         pltpu.VMEM((slots, chunk_rows, n), rhs1.dtype),
-        pltpu.VMEM((slots, chunk_rows // qb, s_cols), rhs1_scale.dtype),
+        pltpu.VMEM(s_shape, rhs1_scale.dtype),
         pltpu.SMEM((3, max_ent), jnp.int32),
         pltpu.SMEM((3,), jnp.int32),
         pltpu.SemaphoreType.DMA((slots, 2)),
@@ -946,6 +1313,7 @@ def gmm_decode_stream_mlp(
             else []
         ),
     ]
+    assert parts or (col_passes == 1 and not x_in_place), "col_passes / x_in_place: parent kernels (parts=) only"
     if parts:
         # For a parent kernel (kernels/experimental/mkb): kern(gs, go, lhs, w1, s1, w2, s2, out[, mask], *scratch);
         # lhs / out may be VMEM refs (the body moves them by DMA), the weights per-layer refs (stack.at[l]).

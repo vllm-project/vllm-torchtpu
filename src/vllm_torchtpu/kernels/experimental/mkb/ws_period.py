@@ -692,7 +692,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # borrow: the routed stage's gathered-rows buffer (v5 x_all / the EP stream lhs, ep_layer x_buf) in the o_w buffer
     borrow = t >= (BORROW_OW_MIN_T if tp else BORROW_OW_MIN_T_EP)
     if borrow:
-        xr = ws_moe_tp.x_rows(ep.cfg) if tp else -(-ep.geom.rows // 16) * 16
+        xr = ws_moe_tp.x_rows(ep.cfg) if tp else epr.x_rows(ep.geom)
         ow1_ = o_w[0]
         assert ow1_.dtype.itemsize == 1 and ow1_.shape[0] // 2 >= xr and ow1_.shape[1] == g.h, (ow1_.shape, xr)
     ka_idx = ka_remote_scratch(parts) if skip else []
