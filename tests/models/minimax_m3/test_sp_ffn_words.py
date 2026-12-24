@@ -27,6 +27,7 @@ int32 words.
 """
 
 import os
+import types
 
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
@@ -207,6 +208,7 @@ def _meta_layer(gate_up_scale_first=False):
     )
     moe.experts = nn.Module()
     moe.experts.routed_experts = _Routed()
+    moe.experts.moe_config = types.SimpleNamespace(experts_per_token=4)
     shared = object.__new__(moe_mod.MiniMaxM3MLP)
     nn.Module.__init__(shared)
     gate_up = nn.Module()
@@ -280,6 +282,8 @@ def armed(monkeypatch):
         TPU_MINIMAX_M3_SP_E4M3_SHARED=True,
         TPU_MOE_SP_E4M3_LHS=True,
         TPU_TP_PALLAS_SMALL_ALL_GATHER=True,
+        USE_MOE_SPARSE_CORE=True,
+        ONEHOT_MOE_PERMUTE_THRESHOLD=2048,
     ).items():
         monkeypatch.setattr(envs, key, value, raising=False)
     return rec
@@ -302,6 +306,12 @@ def test_words_keep_placeholders(monkeypatch, armed):
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_SP_FFN_WORDS", True, raising=False)
     assert layer._ffn_words(shard, shard)
     assert not layer._ffn_words(shard, None)  # no update pending: no fused norm
+    monkeypatch.setattr(envs, "USE_MOE_SPARSE_CORE", False, raising=False)
+    assert not layer._ffn_words(shard, shard)  # the routed experts' permute
+    monkeypatch.setattr(envs, "USE_MOE_SPARSE_CORE", True, raising=False)
+    monkeypatch.setattr(envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", 4 * 8192, raising=False)
+    assert not layer._ffn_words(shard, shard)  # a one-hot permute step
+    monkeypatch.setattr(envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", 2048, raising=False)
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_SP_FFN_WORDS", False, raising=False)
     assert not layer._ffn_words(shard, shard)
 

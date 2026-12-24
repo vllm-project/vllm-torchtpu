@@ -288,14 +288,26 @@ class MiniMaxM3MoE(nn.Module):
         routed experts' SparseCore permute reads them without the relayout an
         8-bit array takes there, and the shared expert's gate_up reads them
         by `apply_e4m3_words`. Both must take the rows as e4m3 (the step has
-        no bf16 form of them). Reads no tensor: a trace's graph inputs follow
-        first use."""
+        no bf16 form of them: `fused_moe_gmm.e4m3_lhs_step`, with the
+        one-hot threshold's bound and the dual-layout cap counted whether or
+        not the layer has one). Reads no tensor: a trace's graph inputs
+        follow first use."""
+        from vllm_torchtpu.layers.core import fused_moe_gmm
+
         gate_up = self.shared_experts.gate_up_proj
+        onehot = fused_moe_gmm.onehot_permute_threshold_bound()
         return bool(
             envs.TPU_MINIMAX_M3_SP_FFN_WORDS
             and envs.TPU_MINIMAX_M3_SP_E4M3_SHARED
             and envs.TPU_MOE_SP_E4M3_LHS
             and self.local_route_applies(num_tokens)
+            and fused_moe_gmm.e4m3_lhs_step(
+                num_tokens,
+                self.experts.moe_config.experts_per_token,
+                use_sparse_core=envs.USE_MOE_SPARSE_CORE,
+                onehot_moe_permute_threshold=onehot,
+                dual=True,
+            )
             and hasattr(gate_up.quant_method, "apply_e4m3_words")
             and gate_up.weight.dtype == torch.float8_e4m3fn
             and e4m3_words_matmul.supported(

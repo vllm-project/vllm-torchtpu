@@ -394,8 +394,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if words:
             weight = norm_hoist.gemma_weight(self.post_attention_layernorm)
             shard, q, scale, q_words = self._add_norm_quant_words(shard, update, weight)
-            scales = _gather_row_scales(scale)
-            gathered = (tensor_model_parallel_all_gather(q_words, 0), scales)
+            gathered = _gather_rows_e4m3(q_words, scale)
         else:
             shard, q, scale = self._norm_quant(
                 self.post_attention_layernorm, shard, update

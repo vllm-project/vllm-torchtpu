@@ -54,9 +54,7 @@ def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref, *wor
         words_ref[...] = pltpu.bitcast(q, jnp.int32)
 
 
-@functools.partial(
-    jax.jit, static_argnames=("eps", "block_rows", "interpret", "words")
-)
+@functools.partial(jax.jit, static_argnames=("eps", "block_rows", "interpret", "words"))
 def add_norm_quant(
     shard: jax.Array,
     update: jax.Array,

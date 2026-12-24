@@ -179,6 +179,16 @@ _COUNTING_SORT_BLOCK = 512
 _COUNTING_SORT_SCATTER_MAX_ROWS = _COUNTING_SORT_BLOCK
 
 
+def onehot_permute_threshold_bound() -> int:
+    """An upper bound of `resolve_onehot_permute_threshold` that reads no
+    device info (so a traced forward can call it): the explicit value, else
+    the auto cap."""
+    explicit = envs.ONEHOT_MOE_PERMUTE_THRESHOLD
+    if explicit is not None and explicit >= 0:
+        return explicit
+    return _ONEHOT_AUTO_CAP
+
+
 def resolve_onehot_permute_threshold() -> int:
     """Routed-row count at/below which MoE permute+combine run as TensorCore
     one-hot matmuls instead of the SparseCore gather/reduce kernels.
@@ -1779,6 +1789,26 @@ def fused_moe_func(
     return x if tc_shared else _with_shared(x, shared)
 
 
+def e4m3_lhs_step(
+    num_tokens: int, topk: int, *, use_sparse_core: bool,
+    onehot_moe_permute_threshold: int, dual: bool,
+) -> bool:
+    """`_e4m3_lhs_applies`' conditions on the step alone (no weights): an EP
+    step of ``num_tokens`` would take the SparseCore ragged gather (no
+    one-hot, dense or decode path)."""
+    decode_cap = max(
+        _DUAL_LAYOUT_MAX_TOKENS if dual else 0,
+        _DENSE_EXPERT_THRESHOLD,
+        _DENSE_FP4_MAX_TOKENS,
+        _DENSE_FP4_SPARSE_MAX_TOKENS,
+    )
+    return (
+        use_sparse_core
+        and num_tokens * topk > onehot_moe_permute_threshold
+        and num_tokens > decode_cap
+    )
+
+
 def _e4m3_lhs_applies(
     hidden_states, w1, w2, w1_bias, w2_bias, *, topk, use_ep, use_sparse_core,
     onehot_moe_permute_threshold, rhs_quant_dtype, dual,
@@ -1788,18 +1818,13 @@ def _e4m3_lhs_applies(
     `moe_gmm`'s fp4 expert MLP (no dense, decode, one-hot, fold or route-prep
     path, which all take bf16 rows) with unpadded hidden rows."""
     num_tokens, hidden_size = hidden_states.shape
-    decode_cap = max(
-        _DUAL_LAYOUT_MAX_TOKENS if dual else 0,
-        _DENSE_EXPERT_THRESHOLD,
-        _DENSE_FP4_MAX_TOKENS,
-        _DENSE_FP4_SPARSE_MAX_TOKENS,
-    )
     return (
         hidden_states.dtype == jnp.float8_e4m3fn
         and use_ep
-        and use_sparse_core
-        and num_tokens * topk > onehot_moe_permute_threshold
-        and num_tokens > decode_cap
+        and e4m3_lhs_step(
+            num_tokens, topk, use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold, dual=dual,
+        )
         and rhs_quant_dtype is None
         and w1_bias is None
         and w2_bias is None
