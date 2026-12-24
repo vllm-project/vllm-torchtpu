@@ -1839,9 +1839,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE", 65536
     ),
     # P/D decode server (core/dp_decode_rank_slack.py): a request that names
-    # its engine (X-data-parallel-rank) and loads remote KV goes to the least
-    # loaded engine instead when the named engine's waiting plus running
-    # requests exceed that engine's by more than this many. Unset: off.
+    # its engine (X-data-parallel-rank) and loads remote KV drops the name, and
+    # the front end's own choice picks its engine, when the named engine's
+    # waiting plus running requests exceed the least loaded engine's by more
+    # than this many. Unset: off.
     "VLLM_TPU_DP_DECODE_RANK_SLACK": env_nonnegative_int_or_none(
         "VLLM_TPU_DP_DECODE_RANK_SLACK"
     ),

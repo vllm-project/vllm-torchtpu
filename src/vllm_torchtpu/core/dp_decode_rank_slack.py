@@ -24,12 +24,16 @@ slows the whole server.
 With VLLM_TPU_DP_DECODE_RANK_SLACK=N, a request that names an engine and loads
 its KV from a prefill server goes to that engine only while the engine's
 waiting plus running requests exceed the least loaded engine's by at most N;
-otherwise it goes to the least loaded engine (ties taken in turn), and the
-request then names the engine it runs on. A moved request pulls its KV from the
-prefill server as any other does; it gives up only the named engine's prefix
-cache, so it pulls the part of the prompt that engine held. Requests that
-compute their own prompt keep the named engine: there the name is a prefix
-cache pin.
+otherwise the request drops its name and the front end's own choice picks its
+engine (vLLM's balancer, or the choices of core/dp_prompt_backlog.py and
+core/dp_prefix_affinity.py when they are on). vLLM's balancer counts each of its
+picks as one request per API server and starts each server's scan at another
+engine, so the API servers, which all read the same snapshot, spread the
+requests they release instead of all sending them to the least loaded engine.
+A released request pulls its KV from the prefill server as any other does; it
+gives up only the named engine's prefix cache, so it pulls the part of the
+prompt that engine held. Requests that compute their own prompt keep the named
+engine: there the name is a prefix cache pin.
 
 The loads are the ones this API server's client sees: the coordinator's last
 [waiting, running] snapshot of every engine, plus the requests this client has
@@ -68,7 +72,7 @@ class SlackStats:
     def log(self) -> None:
         logger.info(
             "dp decode rank slack: %d requests named an engine and load remote "
-            "KV, %d sent to a less loaded engine",
+            "KV, %d released to the balancer",
             self.requests,
             self.moved,
         )
@@ -77,7 +81,7 @@ class SlackStats:
 def make_router(stock, slack: int):
     """A get_core_engine_for_request that honours a KV-loading request's
     named engine only within `slack` requests of the least loaded engine,
-    and calls `stock` for every request."""
+    and otherwise lets `stock` pick as for a request that names none."""
     stats = SlackStats()
 
     def get_core_engine_for_request(self, request):
@@ -94,13 +98,11 @@ def make_router(stock, slack: int):
         least = min(loads)
         stats.requests += 1
         if loads[rank] - least > slack:
-            candidates = [idx for idx, load in enumerate(loads) if load == least]
-            rank = request.data_parallel_rank = candidates[
-                stats.moved % len(candidates)
-            ]
+            request.data_parallel_rank = None
             stats.moved += 1
-        # The stock choice does not count a request that names its engine.
-        counts[rank][0] += 1
+        else:
+            # The stock choice does not count a request that names its engine.
+            counts[rank][0] += 1
         if stats.requests % LOG_EVERY_REQUESTS == 0:
             stats.log()
         return stock(self, request)
