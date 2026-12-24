@@ -1248,6 +1248,15 @@ def test_patch_api_server_cpu_pin_lifespan(monkeypatch, pin_cfg):
     with pinned_launcher_modules():
         engine = stub_engine()
         engine.vllm_config.additional_config = {cpu_pinning.KEY: pin_cfg}
+        monkeypatch.setattr(cpu_pinning.os, "sched_getaffinity", lambda _tid: {0, 1})
+        with pytest.raises(
+            cpu_pinning.SlicePinError, match="not inside the allowed CPUs"
+        ):
+            cpu_pinning.patch_api_server_cpu_pin(engine.vllm_config)
+
+        monkeypatch.setattr(
+            cpu_pinning.os, "sched_getaffinity", lambda _tid: {0, 1, 2, 3}
+        )
         assert cpu_pinning.patch_api_server_cpu_pin(engine.vllm_config) is None
         entry = importlib.import_module("vllm.entrypoints.launchers.api_server.entry")
         run_launcher(
