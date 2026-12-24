@@ -20,7 +20,8 @@ k3_agentx_client_pod.sh starts it in place of examples/disagg/toy_proxy_server.p
 when a config sets AGENTX_PROXY=router. The engines see the same two hops
 either way: the prefill request with max_tokens=1 and no streaming, then the
 decode request carrying the kv_transfer_params the prefill answered with.
-Two stub engines record what the router sends them.
+Two stub engines record what the router sends them. The non-streaming cases
+are the requests run_eval_flow.sh's accuracy suites send through the router.
 """
 
 import json
@@ -169,6 +170,53 @@ class _StubEngine:
                             "kv_transfer_params": PREFILL_KV_PARAMS,
                         }
                     self._json(200, prefill_body)
+                    return
+                if not body.get("stream"):
+                    if is_completions:
+                        self._json(
+                            200,
+                            {
+                                "id": "cmpl-decode",
+                                "object": "text_completion",
+                                "model": "m",
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "text": "4",
+                                        "finish_reason": "stop",
+                                    }
+                                ],
+                                "usage": {
+                                    "prompt_tokens": 12,
+                                    "completion_tokens": 1,
+                                    "total_tokens": 13,
+                                },
+                            },
+                        )
+                        return
+                    self._json(
+                        200,
+                        {
+                            "id": "chatcmpl-decode",
+                            "object": "chat.completion",
+                            "model": "m",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": '{"answer": 4}',
+                                    },
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": 12,
+                                "completion_tokens": 5,
+                                "total_tokens": 17,
+                            },
+                        },
+                    )
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -355,3 +403,106 @@ def test_router_pd_fails_the_request_when_prefill_fails(
     assert failed.value.code >= 500
     assert len(prefill.requests) == 1, prefill.requests
     assert decode.requests == []
+
+
+def test_router_pd_serves_v1_models(pd_router):
+    base, _, _ = pd_router
+    with urllib.request.urlopen(f"{base}/v1/models", timeout=30) as response:
+        assert response.status == 200
+        payload = json.loads(response.read().decode())
+
+    assert payload["object"] == "list"
+    assert [entry["id"] for entry in payload["data"]] == ["m"]
+
+
+def test_router_pd_serves_v1_completions(pd_router):
+    base, prefill, decode = pd_router
+    request = {
+        "model": "m",
+        "prompt": "2+2=",
+        "max_tokens": 16,
+        "temperature": 0,
+        "stream": False,
+    }
+    req = urllib.request.Request(
+        f"{base}/v1/completions",
+        data=json.dumps(request).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as response:
+        assert response.status == 200
+        payload = json.loads(response.read().decode())
+
+    assert len(prefill.requests) == 1, prefill.requests
+    p = prefill.requests[0]
+    assert p["path"] == "/v1/completions"
+    assert p["body"]["prompt"] == "2+2="
+    assert p["body"]["max_tokens"] == 1
+    assert p["body"]["stream"] is False
+    assert p["body"]["kv_transfer_params"]["do_remote_decode"] is True
+    assert p["body"]["kv_transfer_params"]["do_remote_prefill"] is False
+
+    assert len(decode.requests) == 1, decode.requests
+    d = decode.requests[0]
+    assert d["path"] == "/v1/completions"
+    assert d["body"]["prompt"] == "2+2="
+    assert d["body"]["max_tokens"] == 16
+    assert d["body"]["stream"] is False
+    assert d["body"]["kv_transfer_params"] == PREFILL_KV_PARAMS
+
+    assert p["headers"].get("x-request-id")
+    assert p["headers"]["x-request-id"] == d["headers"].get("x-request-id")
+    assert payload["choices"][0]["text"] == "4"
+
+
+def test_router_pd_serves_non_streaming_chat_with_response_format(pd_router):
+    base, prefill, decode = pd_router
+    response_format = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "answer",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {"answer": {"type": "integer"}},
+                "required": ["answer"],
+            },
+        },
+    }
+    request = {
+        "model": "m",
+        "messages": [{"role": "user", "content": "2+2?"}],
+        "max_tokens": 32,
+        "temperature": 0,
+        "stream": False,
+        "response_format": response_format,
+    }
+    req = urllib.request.Request(
+        f"{base}/v1/chat/completions",
+        data=json.dumps(request).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as response:
+        assert response.status == 200
+        payload = json.loads(response.read().decode())
+
+    assert len(prefill.requests) == 1, prefill.requests
+    p = prefill.requests[0]
+    assert p["path"] == "/v1/chat/completions"
+    assert p["body"]["max_tokens"] == 1
+    assert p["body"]["stream"] is False
+    assert p["body"]["response_format"] == response_format
+    assert p["body"]["kv_transfer_params"]["do_remote_decode"] is True
+    assert p["body"]["kv_transfer_params"]["do_remote_prefill"] is False
+
+    assert len(decode.requests) == 1, decode.requests
+    d = decode.requests[0]
+    assert d["path"] == "/v1/chat/completions"
+    assert d["body"]["max_tokens"] == 32
+    assert d["body"]["stream"] is False
+    assert d["body"]["response_format"] == response_format
+    assert d["body"]["kv_transfer_params"] == PREFILL_KV_PARAMS
+
+    assert p["headers"].get("x-request-id")
+    assert p["headers"]["x-request-id"] == d["headers"].get("x-request-id")
+    assert payload["choices"][0]["message"]["content"] == '{"answer": 4}'
