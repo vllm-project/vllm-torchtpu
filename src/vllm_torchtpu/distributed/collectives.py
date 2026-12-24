@@ -17,7 +17,7 @@ Also the eager collective helpers for callers whose ranks do different work
 before them (`isolated_collective`, `isolated_all_gather`, `isolated_all_reduce`).
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -65,6 +65,51 @@ def quantized_all_gather(x: torch.Tensor, group: "GroupCoordinator") -> torch.Te
     return dequantize_tensor(
         rows.view(torch.float8_e4m3fn), scales, axis=-1, out_dtype=x.dtype
     )
+
+
+def _as_words(x: torch.Tensor) -> torch.Tensor:
+    """`x`'s elements as int32, one apiece, bit for bit."""
+    if x.element_size() == 4:
+        return x.view(torch.int32)
+    narrow = {2: torch.int16, 1: torch.int8}.get(x.element_size())
+    if narrow is None:
+        raise TypeError(f"all_gather_packed cannot carry {x.dtype}")
+    return x.view(narrow).to(torch.int32)
+
+
+def _from_words(words: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Inverse of `_as_words` for elements of `dtype`."""
+    if dtype.itemsize == 4:
+        return words.view(dtype)
+    return words.to({2: torch.int16, 1: torch.int8}[dtype.itemsize]).view(dtype)
+
+
+def all_gather_packed(
+    tensors: Sequence[torch.Tensor], group: "GroupCoordinator"
+) -> list[torch.Tensor]:
+    """All-gather tensors that share a leading axis in one collective.
+
+    Every element crosses as one int32 word, so each tensor comes back with its
+    own dtype and bits. A rank's words travel as one flat buffer: one
+    collective's latency instead of one per tensor, and no lane padding of a
+    narrow [rows, k] array in a tiled layout.
+
+    Args:
+        tensors: Tensors of 1-, 2- or 4-byte dtypes with the same leading size.
+        group: Group whose `all_gather` joins the ranks' rows.
+
+    Returns:
+        Each tensor gathered along its leading axis, in the order given.
+    """
+    rows = tensors[0].shape[0]
+    words = [_as_words(t.reshape(rows, -1)) for t in tensors]
+    widths = [int(w.shape[1]) for w in words]
+    packed = torch.cat(words, dim=1).reshape(-1)
+    gathered = group.all_gather(packed, dim=0).view(-1, sum(widths))
+    return [
+        _from_words(part, t.dtype).reshape(-1, *t.shape[1:])
+        for t, part in zip(tensors, gathered.split(widths, dim=1), strict=True)
+    ]
 
 
 def isolated_collective(

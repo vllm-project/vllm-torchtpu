@@ -251,8 +251,8 @@ def test_pipelined_moe_execution_flow_and_numerical_parity():
     # and 2 reduce-scatters
     ag_calls = [c for c in dp_group.call_log if c[0] == "all_gather"]
     rs_calls = [c for c in dp_group.call_log if c[0] == "reduce_scatter"]
-    # 3 tensors gathered per chunk * 2 chunks = 6 all_gather calls
-    assert len(ag_calls) == 6
+    # Rows + one packed routing buffer per chunk * 2 chunks = 4 all_gather calls
+    assert len(ag_calls) == 4
     # 1 tensor reduce-scattered per chunk * 2 chunks = 2 reduce_scatter calls
     assert len(rs_calls) == 2
 
@@ -302,7 +302,8 @@ def test_pcp_uses_chunk_pipeline_and_not_dp_collectives():
         )
 
     torch.testing.assert_close(out, hidden_states * 2.0)
-    assert len([c for c in pcp_group.call_log if c[0] == "all_gather"]) == 6
+    # Rows + one packed routing buffer per chunk * 2 chunks.
+    assert len([c for c in pcp_group.call_log if c[0] == "all_gather"]) == 4
     assert len([c for c in pcp_group.call_log if c[0] == "reduce_scatter"]) == 2
     assert dp_group.call_log == []
 
@@ -540,8 +541,9 @@ def test_fp8_all_gather_keeps_bf16_for_fp4_weights(chunk_size):
 @pytest.mark.parametrize("chunk_size", [0, 128])
 def test_fp8_all_gather_hands_fp8_rows_to_the_kernel(chunk_size):
     """FP8 weights over a hidden size that packs: each rank's rows are
-    quantized once, gathered as int32 rows with 1-D float32 scales, and handed to
-    the kernel that way, in the single-chunk and the pipelined path."""
+    quantized once, gathered as int32 rows with 1-D float32 scales (packed with
+    the routing tensors), and handed to the kernel that way, in the single-chunk
+    and the pipelined path."""
     seq_len, hidden_dim, topk = 64, 512, 2
     hidden_states = torch.randn(seq_len, hidden_dim, dtype=torch.bfloat16)
     group = _MockCollectiveGroup(world_size=4, rank=0)
@@ -604,9 +606,14 @@ def test_fp8_all_gather_hands_fp8_rows_to_the_kernel(chunk_size):
         )
 
     assert out.shape == (seq_len, hidden_dim) and out.dtype == torch.bfloat16
-    gathered = [c[2] for c in group.call_log if c[0] == "all_gather"]
-    assert gathered[:2] == [torch.int32, torch.float32]
-    assert torch.int8 not in gathered
+    gathered = [c[1:] for c in group.call_log if c[0] == "all_gather"]
+    # Per chunk: the rows, then one flat buffer of weights, ids and scales.
+    words = seq_len // len(calls) * (topk + topk + 1)
+    assert gathered[:2] == [
+        ((seq_len // len(calls), hidden_dim // 4), torch.int32),
+        ((words,), torch.int32),
+    ]
+    assert {dtype for _, dtype in gathered} == {torch.int32}
     assert calls
     for call in calls:
         assert call["hidden_states"].dtype is torch.int32
@@ -1195,11 +1202,11 @@ def test_pipelined_moe_single_chunk_dp_greater_than_one():
     assert out.shape == (seq_len, hidden_dim)
     torch.testing.assert_close(out, hidden_states * 3.0)
 
-    # In single-chunk mode (num_chunks=1): 3 all_gathers (hs, weights, ids)
-    # and 1 reduce_scatter
+    # In single-chunk mode (num_chunks=1): 2 all_gathers (hs, then weights and
+    # ids packed) and 1 reduce_scatter
     ag_calls = [c for c in dp_group.call_log if c[0] == "all_gather"]
     rs_calls = [c for c in dp_group.call_log if c[0] == "reduce_scatter"]
-    assert len(ag_calls) == 3
+    assert len(ag_calls) == 2
     assert len(rs_calls) == 1
 
 
@@ -1382,8 +1389,8 @@ def test_pipelined_moe_four_stage_pipeline():
     torch.testing.assert_close(out, hidden_states * 4.0)
     ag_calls = [c for c in dp_group.call_log if c[0] == "all_gather"]
     rs_calls = [c for c in dp_group.call_log if c[0] == "reduce_scatter"]
-    # 3 tensors * 4 chunks = 12 all_gather calls
-    assert len(ag_calls) == 12
+    # (rows + one packed routing buffer) * 4 chunks = 8 all_gather calls
+    assert len(ag_calls) == 8
     # 4 reduce_scatter calls
     assert len(rs_calls) == 4
 
@@ -1432,8 +1439,8 @@ def test_sequence_parallel_moe_pipelines_over_ep_group(dp_size):
         )
 
     torch.testing.assert_close(out, hidden_states * 2.0)
-    # 8192 / 2048 = 4 chunks: hidden + weights + ids gathered, 1 RS each.
-    assert len([c for c in ep_group.call_log if c[0] == "all_gather"]) == 12
+    # 8192 / 2048 = 4 chunks: hidden + packed weights and ids, 1 RS each.
+    assert len([c for c in ep_group.call_log if c[0] == "all_gather"]) == 8
     assert len([c for c in ep_group.call_log if c[0] == "reduce_scatter"]) == 4
     assert dp_group.call_log == []
 

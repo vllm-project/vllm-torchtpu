@@ -29,7 +29,10 @@ from jax import numpy as jnp
 from vllm.distributed.parallel_state import get_tp_group
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.distributed.collectives import quantized_all_gather
+from vllm_torchtpu.distributed.collectives import (
+    all_gather_packed,
+    quantized_all_gather,
+)
 from vllm_torchtpu.distributed.hier_reduce_scatter import moe_combine_reduce_scatter
 from vllm_torchtpu.distributed.pcp import get_pcp_group
 from vllm_torchtpu.distributed.tpu_communicator import moe_collective_group
@@ -368,18 +371,32 @@ def pipelined_fused_moe_gmm(
     )
     act_dtype = hidden_states.dtype
 
-    def _all_gather_hs(hs):
-        """The rows, all-gathered: (activations, None) or (fp8 rows, scales)."""
+    def _all_gather_inputs(hs, weights, ids):
+        """(rows, row scales or None, weights, ids), all-gathered. The routing
+        tensors and the fp8 rows' scales share one collective."""
         assert collective_group is not None
+        scales = None
         if gather_fp8_rows:
             rows, scales = quantize_rows_for_moe(hs)
-            return (
-                collective_group.all_gather(rows, dim=0),
-                collective_group.all_gather(scales, dim=0),
-            )
-        if quantize_ag:
-            return quantized_all_gather(hs, collective_group), None
-        return collective_group.all_gather(hs, dim=0), None
+            ag_rows = collective_group.all_gather(rows, dim=0)
+        elif quantize_ag:
+            ag_rows = quantized_all_gather(hs, collective_group)
+        else:
+            ag_rows = collective_group.all_gather(hs, dim=0)
+        small = {"weights": weights, "ids": ids, "scales": scales}
+        # 8-byte elements (int64 ids from a custom routing function) do not
+        # fit the packed buffer's words and keep a collective of their own.
+        packed = {
+            k: t for k, t in small.items() if t is not None and t.element_size() <= 4
+        }
+        ag = {}
+        if packed:
+            gathered = all_gather_packed(list(packed.values()), collective_group)
+            ag = dict(zip(packed, gathered, strict=True))
+        for name, t in small.items():
+            if t is not None and name not in ag:
+                ag[name] = collective_group.all_gather(t, dim=0)
+        return ag_rows, ag.get("scales"), ag.get("weights"), ag.get("ids")
 
     # Gather per-rank padding masks once (encoded as int8 because TPU
     # collectives may not support bool); single-chunk forwards pass it directly
@@ -395,16 +412,8 @@ def pipelined_fused_moe_gmm(
         if parallel_size > 1:
             # parallel_size > 1 only when collective_group is set.
             assert collective_group is not None
-            ag_hidden_states, ag_scales = _all_gather_hs(hidden_states)
-            ag_topk_weights = (
-                collective_group.all_gather(topk_weights, dim=0)
-                if topk_weights is not None
-                else None
-            )
-            ag_topk_ids = (
-                collective_group.all_gather(topk_ids, dim=0)
-                if topk_ids is not None
-                else None
+            ag_hidden_states, ag_scales, ag_topk_weights, ag_topk_ids = (
+                _all_gather_inputs(hidden_states, topk_weights, topk_ids)
             )
         else:
             ag_hidden_states = hidden_states
@@ -464,16 +473,8 @@ def pipelined_fused_moe_gmm(
     )
 
     # Prime pipeline with initial all-gather for chunk 0
-    ag_hs_curr, ag_scales_curr = _all_gather_hs(hs_slices[0])
-    ag_tw_curr = (
-        collective_group.all_gather(weights_slices[0], dim=0)
-        if weights_slices[0] is not None
-        else None
-    )
-    ag_ti_curr = (
-        collective_group.all_gather(ids_slices[0], dim=0)
-        if ids_slices[0] is not None
-        else None
+    ag_hs_curr, ag_scales_curr, ag_tw_curr, ag_ti_curr = _all_gather_inputs(
+        hs_slices[0], weights_slices[0], ids_slices[0]
     )
 
     ag_row_info_chunks = (
@@ -488,19 +489,8 @@ def pipelined_fused_moe_gmm(
         ag_hs_next = ag_scales_next = ag_tw_next = ag_ti_next = None
         # Issue asynchronous all-gather for next chunk if available
         if i + 1 < num_chunks:
-            ag_hs_next, ag_scales_next = _all_gather_hs(hs_slices[i + 1])
-            # Locals let the None checks below narrow; subscripts do not.
-            weights_next = weights_slices[i + 1]
-            ag_tw_next = (
-                collective_group.all_gather(weights_next, dim=0)
-                if weights_next is not None
-                else None
-            )
-            ids_next = ids_slices[i + 1]
-            ag_ti_next = (
-                collective_group.all_gather(ids_next, dim=0)
-                if ids_next is not None
-                else None
+            ag_hs_next, ag_scales_next, ag_tw_next, ag_ti_next = _all_gather_inputs(
+                hs_slices[i + 1], weights_slices[i + 1], ids_slices[i + 1]
             )
 
         chunk_row_info = (
