@@ -687,20 +687,47 @@ def xla_compile_options(size: int | None) -> dict[str, str]:
     )
     if bundles is not None:
         options["xla_tpu_deduplicated_hlo_min_bundle_count"] = str(int(bundles))
+    _add_bucket_options(
+        "TPU_XLA_BUCKET_OPTIONS", envs.TPU_XLA_BUCKET_OPTIONS, size, options
+    )
+    return options
+
+
+def fused_post_xla_options(tokens: int) -> dict[str, str]:
+    """XLA compiler options for the fused post-backbone program of a decode
+    step of `tokens` tokens (TPU_SPEC_FUSED_POST_XLA_OPTIONS); {} keeps the
+    compiler's defaults."""
+    options: dict[str, str] = {}
+    _add_bucket_options(
+        "TPU_SPEC_FUSED_POST_XLA_OPTIONS",
+        envs.TPU_SPEC_FUSED_POST_XLA_OPTIONS,
+        tokens,
+        options,
+    )
+    return options
+
+
+def _add_bucket_options(
+    env_name: str, spec: str, size: int, options: dict[str, str]
+) -> None:
+    """Add the `name=value+...` options `spec` gives bucket `size` to
+    `options`; an option set twice for one bucket is refused."""
     extra = _bucket_value(
-        "TPU_XLA_BUCKET_OPTIONS",
-        envs.TPU_XLA_BUCKET_OPTIONS,
-        rf"{_XLA_OPTION_RE}(?:\+{_XLA_OPTION_RE})*",
-        size,
+        env_name, spec, rf"{_XLA_OPTION_RE}(?:\+{_XLA_OPTION_RE})*", size
     )
     for option in extra.split("+") if extra is not None else ():
         name, value = option.split("=")
         if name in options:
-            raise ValueError(
-                f"TPU_XLA_BUCKET_OPTIONS: {name} for bucket {size} is set twice"
-            )
+            raise ValueError(f"{env_name}: {name} for bucket {size} is set twice")
         options[name] = value
-    return options
+
+
+def xla_options_context(options: dict[str, str]):
+    """The context that compiles the programs built inside it with the XLA
+    `options`; a no-op for {}."""
+    if not options:
+        return contextlib.nullcontext()
+    return _custom_compiler_options(options)
 
 
 def _custom_compiler_options(options: dict[str, str]):

@@ -312,6 +312,7 @@ if TYPE_CHECKING:
     TPU_DSPARK_CTX_WAIT_MIN_TOKENS: int = 0
     TPU_SPEC_FUSED_POST_BACKBONE: bool = False
     TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS: int = 0
+    TPU_SPEC_FUSED_POST_XLA_OPTIONS: str = ""
     TPU_SPEC_KV_FENCE_SKIP_OFFLOAD: bool = False
     TPU_SPEC_FUSED_POST_SPLIT_HEAD: bool = False
     TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
@@ -2704,6 +2705,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS": env_int(
         "TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS", 0
     ),
+    # XLA options for the TPU_SPEC_FUSED_POST_BACKBONE program, per decode
+    # step token count: TPU_XLA_BUCKET_OPTIONS's `LO-HI:name=value+...`
+    # entries joined by `;`, applied around the program's warm-up compile
+    # and its launches (compilation/tpu_compiler.py), e.g.
+    # `16-32:xla_enable_cross_program_prefetch=false`. For memory-placement
+    # and scheduling options; check the bits of any other. Unset: none.
+    "TPU_SPEC_FUSED_POST_XLA_OPTIONS": env_str("TPU_SPEC_FUSED_POST_XLA_OPTIONS", ""),
     # No Stage-3 token-copy fence (and no fused post-backbone refusal for
     # it) when the only KV connector is TPURaidenOffloadingConnector: its
     # kv_both role reads as a producer, but it has no consumer pulling on

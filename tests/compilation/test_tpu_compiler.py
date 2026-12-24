@@ -686,6 +686,43 @@ class TestTpuCompilerCache:
         with pytest.raises(ValueError, match="TPU_XLA_BUCKET_OPTIONS"):
             xla_compile_options(16)
 
+    def test_fused_post_xla_options_per_step_tokens(self, monkeypatch):
+        """TPU_SPEC_FUSED_POST_XLA_OPTIONS gives the fused post-backbone
+        program of the token counts it names its options, and only those;
+        the backbone buckets' options are not its."""
+        from vllm_torchtpu.compilation.tpu_compiler import fused_post_xla_options
+
+        monkeypatch.setenv("TPU_XLA_BUCKET_OPTIONS", "16-48:xla_c=0")
+        monkeypatch.setenv(
+            "TPU_SPEC_FUSED_POST_XLA_OPTIONS", "16-32:xla_a=false+xla_b=0;48:xla_a=true"
+        )
+        assert fused_post_xla_options(16) == {"xla_a": "false", "xla_b": "0"}
+        assert fused_post_xla_options(32) == {"xla_a": "false", "xla_b": "0"}
+        assert fused_post_xla_options(48) == {"xla_a": "true"}
+        assert fused_post_xla_options(64) == {}
+        monkeypatch.setenv("TPU_SPEC_FUSED_POST_XLA_OPTIONS", "16:xla_a=1+xla_a=2")
+        with pytest.raises(ValueError, match="TPU_SPEC_FUSED_POST_XLA_OPTIONS"):
+            fused_post_xla_options(16)
+
+    def test_xla_options_context_enters_options_only_when_set(self, monkeypatch):
+        import contextlib
+
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        entered = []
+
+        @contextlib.contextmanager
+        def fake_options(options):
+            entered.append(options)
+            yield
+
+        monkeypatch.setattr(tpu_compiler, "_custom_compiler_options", fake_options)
+        with tpu_compiler.xla_options_context({}):
+            pass
+        with tpu_compiler.xla_options_context({"xla_a": "false"}):
+            pass
+        assert entered == [{"xla_a": "false"}]
+
     @staticmethod
     def _peer_compilers(tmp_path, monkeypatch, n=2, peer_replay="1"):
         """Compilers for local ranks 0..n-1 of one host, with a fake backend

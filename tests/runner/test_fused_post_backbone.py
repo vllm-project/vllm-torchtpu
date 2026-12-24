@@ -1136,6 +1136,37 @@ def test_fused_launch_notes_its_sampler_variant(env):
     assert noted == [(0, True, False)] and tuple(args[19:22]) == noted[0]
 
 
+def test_fused_launch_compiles_under_its_xla_options(env, monkeypatch):
+    """TPU_SPEC_FUSED_POST_XLA_OPTIONS: the fused launch runs inside the XLA
+    options of its step's token count (a compile it triggers takes them)."""
+    import contextlib
+
+    active, seen = [], []
+
+    @contextlib.contextmanager
+    def options_ctx(options):
+        active.append(options)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    monkeypatch.setattr(T, "xla_options_context", options_ctx)
+    r = _runner([])
+    state = _state(r, fused=True)
+    tokens = state.fused_post.hidden_states.shape[0]
+    monkeypatch.setenv("TPU_SPEC_FUSED_POST_XLA_OPTIONS", f"{tokens}:xla_a=false")
+
+    def compiled_call(name, fn, *args):
+        seen.append(list(active))
+        return fn(*args)
+
+    r._compiled_call = compiled_call
+    with torch.compiler.set_stance("force_eager"):
+        TPUModelRunner._fused_post_launch(r, state)
+    assert seen == [[{"xla_a": "false"}]]
+
+
 def _warm_style(md_tuple):
     """The warm-up's draft metadata: the same shapes, its own tensors (as
     `DFlashProposer._dummy_kv_update_inputs` builds)."""

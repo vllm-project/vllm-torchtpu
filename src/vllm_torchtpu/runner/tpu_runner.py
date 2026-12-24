@@ -97,6 +97,10 @@ from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorOutput
 from vllm_torchtpu import envs, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.compilation.tpu_compiler import (
+    fused_post_xla_options,
+    xla_options_context,
+)
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
     KVSaveNanCheck,
@@ -6986,6 +6990,7 @@ class TPUModelRunner(GPUModelRunner):
         with (
             drafter.fold_contexts(draft_attn_metadata, padded_len),
             self._stage_timing.stage("fused_post_backbone"),
+            xla_options_context(fused_post_xla_options(head.hidden_states.shape[0])),
         ):
             out, counter, drafts, src, num_rejected = self._compiled_call(
                 "fused_post_backbone",
@@ -10192,7 +10197,10 @@ class TPUModelRunner(GPUModelRunner):
                     ) = drafter.dummy_fold_inputs(padded_len, padded_num_reqs, use_max)
                     drafter._fold_step_body = drafter._draft_step_body()
                     for topk_candidates, apply_topk_topp, apply_top_k in variants:
-                        with drafter.fold_contexts(draft_md, padded_len):
+                        with (
+                            drafter.fold_contexts(draft_md, padded_len),
+                            xla_options_context(fused_post_xla_options(tokens)),
+                        ):
                             out = self._fused_post_backbone(
                                 verify.hidden_states,
                                 verify.logits_indices,
