@@ -343,3 +343,38 @@ def gumbel_noise_from_uniform(u: torch.Tensor) -> torch.Tensor:
     finfo = torch.finfo(u.dtype)
     u_clamped = torch.clamp(u, min=finfo.tiny, max=1.0 - finfo.eps)
     return -torch.log(-torch.log(u_clamped))
+
+
+_F32_MAX = 3.4028234663852886e38  # torch.finfo(torch.float32).max
+
+
+def topk_mask_cutoff(
+    logits: torch.Tensor,
+    k: torch.Tensor,
+    replace_val: float = MASKED_LOGIT_VALUE,
+) -> torch.Tensor:
+    """Bitwise-identical top-k mask using a single descending top-k cutoff."""
+    w = logits.shape[-1]
+    kk = k.to(torch.int64)
+    x = torch.where(torch.isnan(logits), torch.full_like(logits, float("-inf")), logits)
+    vals = torch.topk(x, w, dim=-1, largest=True, sorted=True).values
+    v = torch.gather(vals, -1, (kk - 1).clamp(min=0, max=w - 1)).to(torch.float32)
+    v = torch.clamp(v, min=-_F32_MAX)
+    cutoff = torch.where(kk <= 0, torch.full_like(v, float("inf")), v)
+    replace_tensor = torch.full_like(logits, replace_val)
+    return torch.where(logits >= cutoff, logits, replace_tensor)
+
+
+def apply_top_k_top_p_cutoff(
+    logits: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+) -> torch.Tensor:
+    """Apply top-k (via ``topk_mask_cutoff``) and top-p masking on candidate sets."""
+    should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
+    topk_masked = topk_mask_cutoff(logits, top_k, MASKED_LOGIT_VALUE)
+    masked_logits = torch.where(should_apply_topk, topk_masked, logits)
+
+    should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
+    topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
+    return torch.where(should_apply_topp, topp_masked, masked_logits)

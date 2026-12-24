@@ -39,7 +39,7 @@ All modes carry each rank's greedy ``(max, global id)`` pair for greedy rows;
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast, overload
 
 import torch
 import torch.nn.functional as F
@@ -133,42 +133,150 @@ def _pad_to_blocks(logits: torch.Tensor, block_size: int) -> torch.Tensor:
     return logits.reshape(rows, -1, block_size)
 
 
-def _extract_candidates(
-    logits: torch.Tensor, vocab_start: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact top-``CANDIDATES_PER_SHARD`` ``(logits, global_token_ids)`` per shard.
+def _desc_keys(x: torch.Tensor, index_bits: int) -> torch.Tensor:
+    """Tie-free int32 keys ordering bf16 ``x`` by value desc, then position asc."""
+    n = x.shape[-1]
+    assert (
+        x.dtype == torch.bfloat16 and n <= (1 << index_bits) and 16 + index_bits <= 31
+    )
+    # Canonicalize -0.0 (0x8000 == -32768) to +0.0 in integer space so OpenXLA
+    # AlgebraicSimplifier cannot fold it away.
+    b = x.contiguous().view(torch.int16).to(torch.int32)
+    b = torch.where(b == -(1 << 15), 0, b)
+    v = torch.where(b < 0, b ^ 0x7FFF, b)
+    pos = torch.arange(n, device=x.device, dtype=torch.int32)
+    return v * (1 << index_bits) + ((1 << index_bits) - 1 - pos)
 
-    Direct ``torch.topk`` over a full shard (e.g. 131k columns) takes 7.7 ms on
-    TPU v7x. Filtering first by block maxima of width ``_STAGE1_BLOCK`` shrinks
-    both top-k inputs to ~4k elements (~0.34 ms on v7x) while preserving every
-    top-k token (exact unless > ``CANDIDATES_PER_SHARD - k + 1`` tokens tie at
-    the k-th logit).
+
+def _first_k_desc(x: torch.Tensor, k: int, index_bits: int) -> torch.Tensor:
+    """Indices of stable descending top-``k`` via tie-free int32 keys."""
+    return torch.topk(
+        _desc_keys(x, index_bits), k, dim=-1, largest=True, sorted=True
+    ).indices
+
+
+@overload
+def _extract_candidates(
+    logits: torch.Tensor,
+    vocab_start: torch.Tensor | int,
+    *,
+    num_candidates: int = CANDIDATES_PER_SHARD,
+    block_size: int = _STAGE1_BLOCK,
+    return_sentinel: Literal[False] = False,
+    stable: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+@overload
+def _extract_candidates(
+    logits: torch.Tensor,
+    vocab_start: torch.Tensor | int,
+    *,
+    num_candidates: int = CANDIDATES_PER_SHARD,
+    block_size: int = _STAGE1_BLOCK,
+    return_sentinel: Literal[True],
+    stable: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+
+def _extract_candidates(
+    logits: torch.Tensor,
+    vocab_start: torch.Tensor | int,
+    *,
+    num_candidates: int = CANDIDATES_PER_SHARD,
+    block_size: int = _STAGE1_BLOCK,
+    return_sentinel: bool = False,
+    stable: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Extract top-``num_candidates`` ``(logits, global_ids[, sentinel])`` per shard.
+
+    When ``return_sentinel=True``, also returns the ``(num_candidates + 1)``-th
+    largest value per row (``-inf`` when ``shard_vocab <= num_candidates``).
+    When ``stable=True``, breaks ties by ascending global ID (matching
+    ``torch.sort(..., descending=True, stable=True)``).
     """
     rows, shard_vocab = logits.shape
-    if shard_vocab <= CANDIDATES_PER_SHARD:
-        ids = torch.arange(shard_vocab, dtype=torch.int32, device=logits.device)
-        return logits, ids.unsqueeze(0).expand(rows, shard_vocab) + vocab_start
-    if shard_vocab <= CANDIDATES_PER_SHARD * _STAGE1_BLOCK:
-        vals, idx = torch.topk(logits, CANDIDATES_PER_SHARD, dim=-1, sorted=False)
-        return vals, idx.to(torch.int32) + vocab_start
+    k = num_candidates + (1 if return_sentinel else 0)
+    if shard_vocab <= num_candidates:
+        if stable:
+            vals, idx = torch.sort(logits, dim=-1, descending=True, stable=True)
+            global_ids = idx.to(torch.int32) + vocab_start
+        else:
+            vals = logits
+            ids = torch.arange(shard_vocab, dtype=torch.int32, device=logits.device)
+            global_ids = ids.unsqueeze(0).expand(rows, shard_vocab) + vocab_start
+        if return_sentinel:
+            sent = torch.full(
+                (rows, 1), float("-inf"), dtype=logits.dtype, device=logits.device
+            )
+            return vals, global_ids, sent
+        return vals, global_ids
 
-    # TODO(https://github.com/google-pytorch/torch_tpu/issues/7812): remove the
-    # clamp and -inf restore once compiled TPU topk+gather handles -inf blocks.
-    floor = torch.finfo(logits.dtype).min
-    blocks = _pad_to_blocks(logits, _STAGE1_BLOCK).clamp_min(floor)
-    block_max = blocks.amax(dim=-1)
-    top_blocks = torch.topk(
-        block_max, CANDIDATES_PER_SHARD, dim=-1, sorted=False
-    ).indices
-    gathered = torch.gather(
-        blocks, 1, top_blocks.unsqueeze(-1).expand(-1, -1, _STAGE1_BLOCK)
-    ).reshape(rows, CANDIDATES_PER_SHARD * _STAGE1_BLOCK)
-    vals, local_idx = torch.topk(gathered, CANDIDATES_PER_SHARD, dim=-1, sorted=False)
-    orig_block = torch.gather(top_blocks, 1, local_idx // _STAGE1_BLOCK)
-    global_ids = (orig_block * _STAGE1_BLOCK + (local_idx % _STAGE1_BLOCK)).to(
-        torch.int32
-    ) + vocab_start
-    vals = torch.where(vals != floor, vals, torch.full_like(vals, float("-inf")))
+    if shard_vocab <= k * block_size:
+        if stable:
+            if logits.dtype == torch.bfloat16 and shard_vocab <= 8192:
+                idx = _first_k_desc(logits, k, 13)
+                vals = torch.gather(logits, 1, idx)
+            else:
+                sorted_vals, sorted_idx = torch.sort(
+                    logits, dim=-1, descending=True, stable=True
+                )
+                vals, idx = sorted_vals[:, :k], sorted_idx[:, :k]
+        else:
+            vals, idx = torch.topk(logits, k, dim=-1, sorted=return_sentinel)
+        global_ids = idx.to(torch.int32) + vocab_start
+    else:
+        # TODO(https://github.com/google-pytorch/torch_tpu/issues/7812): remove the
+        # clamp and -inf restore once compiled TPU topk+gather handles -inf blocks.
+        floor = torch.finfo(logits.dtype).min
+        blocks = _pad_to_blocks(logits, block_size).clamp_min(floor)
+        num_blocks = blocks.shape[1]
+        block_max = blocks.amax(dim=-1)
+        if stable:
+            use_keys = (
+                logits.dtype == torch.bfloat16
+                and num_blocks <= 256
+                and k * block_size <= 8192
+            )
+            if use_keys:
+                order = _first_k_desc(block_max, k, 8)
+            else:
+                order = torch.sort(
+                    block_max, dim=-1, descending=True, stable=True
+                ).indices[:, :k]
+            top_blocks = torch.sort(order, dim=-1).values
+            gathered = torch.gather(
+                blocks, 1, top_blocks.unsqueeze(-1).expand(-1, -1, block_size)
+            ).reshape(rows, k * block_size)
+            if use_keys:
+                local_idx = _first_k_desc(gathered, k, 13)
+            else:
+                local_idx = torch.sort(
+                    gathered, dim=-1, descending=True, stable=True
+                ).indices[:, :k]
+            vals = torch.gather(gathered, 1, local_idx)
+        else:
+            top_blocks = torch.topk(block_max, k, dim=-1, sorted=False).indices
+            gathered = torch.gather(
+                blocks, 1, top_blocks.unsqueeze(-1).expand(-1, -1, block_size)
+            ).reshape(rows, k * block_size)
+            vals, local_idx = torch.topk(gathered, k, dim=-1, sorted=return_sentinel)
+        orig_block = torch.gather(
+            top_blocks, 1, torch.div(local_idx, block_size, rounding_mode="floor")
+        )
+        global_ids = (orig_block * block_size + (local_idx % block_size)).to(
+            torch.int32
+        ) + vocab_start
+        vals = torch.where(vals != floor, vals, torch.full_like(vals, float("-inf")))
+
+    if return_sentinel:
+        return (
+            vals[:, :num_candidates],
+            global_ids[:, :num_candidates],
+            vals[:, num_candidates:],
+        )
     return vals, global_ids
 
 
