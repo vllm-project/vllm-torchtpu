@@ -151,3 +151,56 @@ def test_vspace_weighted_heads_major_jax_lowers_on_tpu7x(tokens, scaled, monkeyp
             )
     ma = comp.memory_analysis()
     assert getattr(ma, "temp_size_in_bytes", 0) == 0
+
+
+@pytest.mark.parametrize(("tokens", "pieces"), [(1024, 2), (1024, 4), (512, 2)])
+@pytest.mark.parametrize("scaled", [False, True])
+def test_row_block_is_read_in_place_bit_for_bit(tokens, pieces, scaled):
+    """A merge chunk read in place from the whole partial (`start`) is
+    bitwise the kernel on that chunk's slice, and a wrong block is not."""
+    rng = np.random.default_rng(900 + tokens + pieces + int(scaled))
+    heads, latent_dim, v_head_dim = 16, 512, 256
+    o = jnp.array(rng.standard_normal((tokens, heads, latent_dim)), jnp.bfloat16)
+    if scaled:
+        w_bits = rng.integers(
+            0, 120, size=(heads, latent_dim, v_head_dim), dtype=np.uint8
+        )
+        w_uv = jnp.array(w_bits).view(jnp.float8_e4m3fn)
+        w_scale = jnp.array(
+            np.abs(rng.standard_normal((heads, 1, v_head_dim))) * 0.03 + 1e-3,
+            dtype=jnp.float32,
+        )
+    else:
+        w_uv = jnp.array(
+            rng.standard_normal((heads, latent_dim, v_head_dim)) * 0.05,
+            dtype=jnp.bfloat16,
+        )
+        w_scale = None
+    rows = tokens // pieces
+
+    def bits(x):
+        return np.asarray(x).view(np.uint16)
+
+    for piece in range(pieces):
+        w = jnp.array(
+            np.exp(rng.standard_normal((rows, heads)) - 2.0), dtype=jnp.float32
+        )
+        sliced = fused_vspace_weighted_hm(
+            o[piece * rows : (piece + 1) * rows], w, w_uv, w_scale, interpret=True
+        )
+        in_place = fused_vspace_weighted_hm(
+            o, w, w_uv, w_scale, start=piece * rows, interpret=True
+        )
+        np.testing.assert_array_equal(bits(in_place), bits(sliced))
+        if piece:
+            wrong = fused_vspace_weighted_hm(
+                o, w, w_uv, w_scale, start=(piece - 1) * rows, interpret=True
+            )
+            assert not np.array_equal(bits(wrong), bits(sliced))
+
+
+def test_row_block_start_must_be_a_whole_token_block():
+    assert can_use_fused_vspace_weighted_hm(512, 64, 512, 256, start=1024)
+    assert not can_use_fused_vspace_weighted_hm(512, 64, 512, 256, start=256)
+    assert can_use_fused_vspace_weighted_hm(256, 64, 512, 256, start=256)
+    assert not can_use_fused_vspace_weighted_hm(256, 64, 512, 256, start=128)

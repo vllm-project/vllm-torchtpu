@@ -674,12 +674,13 @@ def _merge_chunked(
         for c in range(chunks):
             pieces.append(
                 _weighted_reduce_scatter(
-                    output[c * step : (c + 1) * step],
+                    output,
                     lse_f32[c * step : (c + 1) * step],
                     gather_lse(lse_f32[c * step : (c + 1) * step], group),
                     group,
                     rs_dtype,
                     vspace=vspace,
+                    piece=(c, chunks),
                 )
             )
         return torch.cat(pieces, dim=0)
@@ -729,6 +730,14 @@ def _gather_lse_row_pairs(lse_f32: torch.Tensor, group: Any) -> torch.Tensor:
     return gathered.reshape(gathered.shape[0], -1, heads)
 
 
+def _row_block(output: torch.Tensor, piece: tuple[int, int]) -> torch.Tensor:
+    """Row block `index` of `count` equal ones of `output`, `piece = (index,
+    count)`."""
+    index, count = piece
+    step = output.shape[0] // count
+    return output[index * step : (index + 1) * step]
+
+
 def _weighted_reduce_scatter(
     output: torch.Tensor,
     lse_f32: torch.Tensor,
@@ -736,14 +745,19 @@ def _weighted_reduce_scatter(
     group: Any,
     rs_dtype: torch.dtype | None = None,
     vspace: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+    piece: tuple[int, int] = (0, 1),
 ) -> torch.Tensor:
-    """`cp_lse_ag_out_rs` after its lse gather, op for op: `lses` is
-    `[world, T, H]` for exactly `output`'s `T` rows. `vspace`
-    (TPU_DCP_MERGE_VSPACE_FUSED): the operand is built in V space."""
+    """`cp_lse_ag_out_rs` after its lse gather, op for op, on `output`'s row
+    block `piece` (`_row_block`): `lses` is `[world, T, H]` for exactly those
+    `T` rows. `vspace` (TPU_DCP_MERGE_VSPACE_FUSED): the operand is built in
+    V space, reading the rows in place."""
     merged_lse = torch.logsumexp(lses, dim=0)
     if vspace is not None:
         weight = torch.exp(lse_f32 - merged_lse)
-        return _weighted_reduce_scatter_vspace(output, weight, vspace, group, rs_dtype)
+        return _weighted_reduce_scatter_vspace(
+            output, weight, vspace, group, rs_dtype, piece=piece
+        )
+    output = _row_block(output, piece)
     # The heads-major operand feeds the f32 or the bf16 (RS_BF16=1)
     # reduce-scatter; RS_BF16=2's all-to-all keeps the tokens-major operand.
     if (
@@ -798,11 +812,15 @@ def _weighted_reduce_scatter_vspace(
     vspace: tuple[torch.Tensor, torch.Tensor | None],
     group: Any,
     rs_dtype: torch.dtype | None = None,
+    piece: tuple[int, int] = (0, 1),
 ) -> torch.Tensor:
-    """`[T, H, C]` partial, f32 `[T, H]` weights, `(W_UV [H, C, V], scale)`
-    -> this rank's `[T, H / world, V]`: the sum over ranks of
+    """`[N, H, C]` partial, f32 `[T, H]` weights of its row block `piece`
+    (`_row_block`), `(W_UV [H, C, V], scale)` -> this rank's
+    `[T, H / world, V]`: the sum over ranks of
     `where(w > 0, (o_h @ W_UV_h) * w, 0)`, reduce-scattered over heads, with
     the operand built heads-major in one computation (TPU_DCP_MERGE_VSPACE_FUSED).
+    The kernel reads the block's rows in place: slicing them here would make
+    XLA copy each block out of the partial before the call.
     Wire dtype as `_weighted_reduce_scatter_heads_major`'s."""
     w_uv, w_uv_scale = vspace
     wire = torch.bfloat16 if envs.TPU_DCP_MERGE_RS_BF16 == 1 else rs_dtype
@@ -810,8 +828,9 @@ def _weighted_reduce_scatter_vspace(
     if output.device.type == "tpu":
         from vllm_torchtpu.layers.adapter.dcp_vspace import vspace_weighted_heads_major
 
-        x = vspace_weighted_heads_major(output, weight, w_uv, w_uv_scale, wire)
+        x = vspace_weighted_heads_major(output, weight, w_uv, w_uv_scale, wire, *piece)
     else:
+        output = _row_block(output, piece)
         # The same arithmetic in torch (host tests): o's dtype operands, f32
         # accumulation, the weight on the f32 product, one rounding.
         v = torch.bmm(
@@ -898,12 +917,13 @@ def _merge_chunked_lse_gathered(
     for c in range(chunks):
         pieces.append(
             _weighted_reduce_scatter(
-                output[c * step : (c + 1) * step],
+                output,
                 lse_f32[c * step : (c + 1) * step],
                 rows[c],
                 group,
                 rs_dtype,
                 vspace=vspace,
+                piece=(c, chunks),
             )
         )
     return torch.cat(pieces, dim=0)
