@@ -238,11 +238,13 @@ def test_apply_skips_when_the_node_cpus_cannot_be_read(
     assert pinned == []
     assert any("cannot read node 0 CPUs" in r.getMessage() for r in capture_pin_logs)
     if mode == "core":
-        assert (
-            cpu_pinning.engine_target(cpu_pinning.CpuPinningOptions(mode="core"))
-            is None
-        )
-        assert any("CPU pin engine skipped" in r.getMessage() for r in capture_pin_logs)
+        with mock.patch.object(cpu_pinning.logger, "warning_once") as warn_once:
+            assert (
+                cpu_pinning.engine_target(cpu_pinning.CpuPinningOptions(mode="core"))
+                is None
+            )
+        warn_once.assert_called_once()
+        assert "CPU pin engine skipped" in warn_once.call_args.args[0]
         # Fallback when _all_step_cpus succeeds but node cpulist read/parse fails.
         monkeypatch.setattr(cpu_pinning, "_all_step_cpus", lambda: {1, 2})
         monkeypatch.setattr(
@@ -1244,7 +1246,8 @@ def test_patch_api_server_cpu_pin_lifespan(monkeypatch, pin_cfg):
     )
 
     with pinned_launcher_modules():
-        engine = stub_engine(**{cpu_pinning.KEY: pin_cfg})
+        engine = stub_engine()
+        engine.vllm_config.additional_config = {cpu_pinning.KEY: pin_cfg}
         assert cpu_pinning.patch_api_server_cpu_pin(engine.vllm_config) is None
         entry = importlib.import_module("vllm.entrypoints.launchers.api_server.entry")
         run_launcher(
