@@ -153,6 +153,7 @@ def _ragged_ssd_kernel(
     xdt_ref,  # VMEM bf16[chunks, chunk, H * P]: dt * x
     ecs_ref,  # VMEM f32[chunks, chunk, H * P]: exp(cs), per head
     cs_ref,  # VMEM f32[chunks, chunk, 3H]: segment-local cumsum of dt * A, 3 times
+    to_end_ref,  # VMEM f32[chunks, chunk, 3H]: its sum over the segment's later rows
     bt_ref,  # VMEM bf16[chunks, G, N, chunk]: B transposed
     in_buf,  # VMEM f32[_IN_RING, H * P, N]
     in_sem,  # DMA[_IN_RING]
@@ -269,14 +270,23 @@ def _ragged_ssd_kernel(
         # Segment-local inclusive cumsum of the log decay (3 copies along lanes,
         # for the expansions): its parts stack along the contraction against
         # the mask repeated 3 times.
-        p3 = dt_c * a_row_ref[...]  # [C, 3H]
+        p3_parts = jnp.concatenate(_split(dt_c * a_row_ref[...], 3), axis=0)
         cs = jax.lax.dot_general(
             tile_lanes(maskf, 3),
-            jnp.concatenate(_split(p3, 3), axis=0),
+            p3_parts,
             _NN,
             preferred_element_type=jnp.float32,
         )  # [C, 3H]
         cs_ref[j] = cs
+        # Each row's decay to its segment's last row in the chunk, summed over
+        # the later rows: its error scales with that sum, not with the cumsum.
+        later = (iota_c > iota_r) & (seq_col == seq_row) & (seq_row >= 0)
+        to_end_ref[j] = jax.lax.dot_general(
+            tile_lanes(later.astype(jnp.bfloat16), 3),
+            p3_parts,
+            _NN,
+            preferred_element_type=jnp.float32,
+        )  # [C, 3H]
         xdt = (xbc[:, :hp].astype(jnp.float32) * expand_heads(dt_c)).astype(
             jnp.bfloat16
         )
@@ -383,11 +393,13 @@ def _ragged_ssd_kernel(
                     row = r0 + jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0)
                     in_seg = (row >= b) & (row < e)
                     cs_w = cs_ref[j, pl.ds(r0, rows)]  # [rows, 3H]
-                    # The segment's decay to its last row, per row and head.
+                    # The decay over the whole segment, for the incoming state
+                    # (one cumsum value: no difference to lose precision in).
                     cs_last = jnp.sum(
                         jnp.where(row == e - 1, cs_w, 0.0), axis=0, keepdims=True
                     )  # [1, 3H]
-                    w = jnp.where(in_seg, jnp.exp(cs_last - cs_w), 0.0)
+                    # Each row's decay to the segment's last row, per head.
+                    w = jnp.where(in_seg, jnp.exp(to_end_ref[j, pl.ds(r0, rows)]), 0.0)
                     x_w = xdt_ref[j, pl.ds(r0, rows)].astype(
                         jnp.float32
                     ) * expand_heads(w)
@@ -505,7 +517,7 @@ def ragged_ssd_vmem_bytes(
     blocks = 2 * rows * (2 * (hp + 2 * n_groups * d_state) + 4 * n_heads + 2 * hp)
     params = 2 * (8 * 128 + 8 * hp + 24 * hp) * 4
     scratch = (1 + _IN_RING + _OUT_RING) * state + rows * (
-        hp * (4 + 2 + 4) + 128 * 4 + n_groups * d_state * 2
+        hp * (4 + 2 + 4) + 2 * 128 * 4 + n_groups * d_state * 2
     )
     # Live values: the per-row metadata, the incoming and new state with their
     # bf16 parts, chunk-wide float32 temporaries and the (chunk, chunk) masks,
@@ -704,6 +716,7 @@ def ragged_ssd_pallas(
                 pltpu.VMEM((chunks, chunk_size, hp), jnp.float32),
                 pltpu.VMEM((chunks, chunk_size, hp), jnp.bfloat16),
                 pltpu.VMEM((chunks, chunk_size, hp), jnp.float32),
+                pltpu.VMEM((chunks, chunk_size, 3 * n_heads), jnp.float32),
                 pltpu.VMEM((chunks, chunk_size, 3 * n_heads), jnp.float32),
                 pltpu.VMEM((chunks, n_groups, d_state, chunk_size), jnp.bfloat16),
                 pltpu.VMEM((_IN_RING, *state_shape), jnp.float32),
