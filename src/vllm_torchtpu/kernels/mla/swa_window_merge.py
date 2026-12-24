@@ -69,12 +69,12 @@ def align_to(x: int, a: int) -> int:
 def select_swa_bq(num_tokens: int, prefix_pad: int) -> int:
     """Choose a query tile size ``bq`` dividing ``prefix_pad`` (multiple of 128).
 
-    - Prefill (``T >= 128``): ``bq = 16`` (1024 query rows at H=64 -> full 8x128
-      MXU saturation, compact ~10 MB VMEM, 1/64 pipeline fill overhead).
-    - Decode / MTP (``T < 128``): ``bq = 8`` (exact 8-sublane LSE tile alignment,
-      covers both q_len=1 decode and q_len=6 MTP5 in a single tile per seq).
+    - Prefill (``T >= 128``): ``bq = 64`` (4096 query rows at H=64 -> amortizes
+      KV unpack/DMA over 64 queries while keeping ~28 MB VMEM well within v7x).
+    - Decode / MTP (``T < 128``): ``bq = 1`` (zero padded query rows for
+      q_len=1 decode and q_len=6 MTP5; 8x less decode FLOPs/VMEM than bq=8).
     """
-    target = 16 if num_tokens >= 128 else 8
+    target = 64 if num_tokens >= 128 else 1
     bq = min(target, prefix_pad)
     while bq > 1 and prefix_pad % bq != 0:
         bq //= 2
@@ -197,9 +197,9 @@ def _swa_window_lse_merge_kernel(
     # HBM inputs
     q_nope_hbm_ref,  # q_dtype[T, H, 512]
     q_pe_hbm_ref,  # q_dtype[T, H, 64]
-    curr_nope_hbm_ref,  # u8[T, 4, 128]
-    curr_rope_hbm_ref,  # u8[T, 1, 128]
-    prefix_nope_hbm_ref,  # SC: u32[S_pad, P, 128] | TC: u8[S_pad, P*4, 128]
+    curr_nope_hbm_ref,  # u32[T, 128] (0% HBM/VMEM padding; exact SC word format)
+    curr_rope_hbm_ref,  # f32[T, 128] (0% HBM/VMEM padding; 64 rope + 64 zeros)
+    prefix_nope_hbm_ref,  # u32[S_pad, P, 128] (same word format as curr_nope!)
     prefix_rope_hbm_ref,  # SC: u32[S_pad, P//4, 128] | TC: u8[S_pad, P, 128]
     prefix_out_hbm_ref,  # q_dtype[T, H, 512] (aliased with o_hbm_ref)
     prefix_lse_hbm_ref,  # f32[T, num_l_heads] (aliased with lse_out if return_lse)
@@ -223,9 +223,8 @@ def _swa_window_lse_merge_kernel(
             bpref_lse_x2_ref,
             bo_x2_ref,
             blse_out_x2_ref,
-            bcurr_nope_x2_ref,
+            bkv_nope_x2_ref,
             bcurr_rope_x2_ref,
-            bpref_nope_x2_ref,
             bpref_rope_x2_ref,
             lse_a_1d_ref,
             lse_out_1d_ref,
@@ -239,9 +238,8 @@ def _swa_window_lse_merge_kernel(
             bpref_out_x2_ref,
             bpref_lse_x2_ref,
             bo_x2_ref,
-            bcurr_nope_x2_ref,
+            bkv_nope_x2_ref,
             bcurr_rope_x2_ref,
-            bpref_nope_x2_ref,
             bpref_rope_x2_ref,
             lse_a_1d_ref,
             sems,
@@ -283,6 +281,7 @@ def _swa_window_lse_merge_kernel(
             local_q_off + t_len,
             prefix_pad + t_len,
         )
+        curr_vmem_off = jnp.where(use_prefix, prefix_pad, 0)
         return (
             seq_idx,
             q_start,
@@ -293,6 +292,7 @@ def _swa_window_lse_merge_kernel(
             needs_prefix_dma,
             curr_start,
             curr_len,
+            curr_vmem_off,
         )
 
     def _fetch_tile(tile_idx, slot, *, wait: bool):
@@ -306,6 +306,7 @@ def _swa_window_lse_merge_kernel(
             needs_prefix_dma,
             curr_start,
             curr_len,
+            curr_vmem_off,
         ) = _tile_params(tile_idx)
 
         if not wait:
@@ -321,8 +322,7 @@ def _swa_window_lse_merge_kernel(
                 sems.at[1, slot],
                 False,
             )
-            # Read Bank A's prefix_out and prefix_lse from the input HBM refs
-            # (disjoint [q_start, q_start+t_len) per tile makes aliasing safe).
+            # Disjoint [q_start, q_start+t_len) per tile makes in-place aliasing safe.
             _async_copy(
                 prefix_out_hbm_ref.at[pl.ds(q_start, t_len)],
                 bpref_out_x2_ref.at[slot, pl.ds(0, t_len)],
@@ -335,9 +335,11 @@ def _swa_window_lse_merge_kernel(
                 sems.at[3, slot],
                 False,
             )
+            # Current-chunk NOPE lands at [curr_vmem_off : curr_vmem_off+curr_len]
+            # inside the unified bkv_nope_x2 buffer (no VMEM concat or lax.cond!).
             _async_copy(
                 curr_nope_hbm_ref.at[pl.ds(curr_start, curr_len)],
-                bcurr_nope_x2_ref.at[slot, pl.ds(0, curr_len)],
+                bkv_nope_x2_ref.at[slot, pl.ds(curr_vmem_off, curr_len)],
                 sems.at[4, slot],
                 False,
             )
@@ -352,7 +354,7 @@ def _swa_window_lse_merge_kernel(
             def _start_prefix():
                 _async_copy(
                     prefix_nope_hbm_ref.at[seq_idx],
-                    bpref_nope_x2_ref.at[slot],
+                    bkv_nope_x2_ref.at[slot, pl.ds(0, prefix_pad)],
                     sems.at[6, slot],
                     False,
                 )
@@ -363,20 +365,19 @@ def _swa_window_lse_merge_kernel(
                     False,
                 )
         else:
-            for vref, s_id, sz in (
-                (bq_nope_x2_ref.at[slot, pl.ds(0, t_len)], 0, t_len),
-                (bq_pe_x2_ref.at[slot, pl.ds(0, t_len)], 1, t_len),
-                (bpref_out_x2_ref.at[slot, pl.ds(0, t_len)], 2, t_len),
-                (bpref_lse_x2_ref.at[slot, pl.ds(0, t_len)], 3, t_len),
-                (bcurr_nope_x2_ref.at[slot, pl.ds(0, curr_len)], 4, curr_len),
-                (bcurr_rope_x2_ref.at[slot, pl.ds(0, curr_len)], 5, curr_len),
+            for vref, s_id in (
+                (bq_nope_x2_ref.at[slot, pl.ds(0, t_len)], 0),
+                (bq_pe_x2_ref.at[slot, pl.ds(0, t_len)], 1),
+                (bpref_out_x2_ref.at[slot, pl.ds(0, t_len)], 2),
+                (bpref_lse_x2_ref.at[slot, pl.ds(0, t_len)], 3),
+                (bkv_nope_x2_ref.at[slot, pl.ds(curr_vmem_off, curr_len)], 4),
+                (bcurr_rope_x2_ref.at[slot, pl.ds(0, curr_len)], 5),
             ):
-                del sz
                 _async_copy(vref, vref, sems.at[s_id, slot], True)
 
             @pl.when(needs_prefix_dma)
             def _wait_prefix():
-                pn = bpref_nope_x2_ref.at[slot]
+                pn = bkv_nope_x2_ref.at[slot, pl.ds(0, prefix_pad)]
                 pr = bpref_rope_x2_ref.at[slot]
                 _async_copy(pn, pn, sems.at[6, slot], True)
                 _async_copy(pr, pr, sems.at[7, slot], True)
@@ -408,56 +409,38 @@ def _swa_window_lse_merge_kernel(
                 lse_vref = blse_out_x2_ref.at[slot, pl.ds(0, old_t_len)]
                 _async_copy(lse_vref, lse_vref, sems.at[9, slot], True)
 
-    def _unpack_prefix_kv(slot):
-        pn = bpref_nope_x2_ref.at[slot][...]
-        if sparsecore_layout:
-            pn = pltpu.bitcast(pn, jnp.uint8)
-        pn = pltpu.bitcast(pn.reshape(prefix_pad, nope_dim), jnp.float8_e4m3fn)
-
-        pr = bpref_rope_x2_ref.at[slot][...]
-        if sparsecore_layout:
-            pr = pltpu.bitcast(pr, jnp.uint8).reshape(prefix_pad, 128)
-        pr = pltpu.bitcast(pr, jnp.float8_e4m3fn)
-        return pn, pr
-
     def _load_kv(slot, use_prefix, prefix_len, local_q_off, curr_len):
-        def _with_prefix():
-            pn, pr = _unpack_prefix_kv(slot)
-            cn = pltpu.bitcast(
-                bcurr_nope_x2_ref.at[slot, pl.ds(0, prefix_pad)][...].reshape(
-                    prefix_pad, nope_dim
-                ),
-                jnp.float8_e4m3fn,
-            )
-            cr = pltpu.bitcast(
-                bcurr_rope_x2_ref.at[slot, pl.ds(0, prefix_pad)][...].reshape(
-                    prefix_pad, 128
-                ),
-                jnp.float8_e4m3fn,
-            )
-            k_nope = jnp.concatenate([pn, cn], axis=0)
-            k_rope = jnp.concatenate([pr, cr], axis=0)
-            return k_nope, k_rope, prefix_len - prefix_pad, prefix_pad + curr_len
+        # NOPE is already assembled directly in bkv_nope_x2_ref[slot] as u32[bkv, 128].
+        k_nope_u8 = pltpu.bitcast(bkv_nope_x2_ref.at[slot][...], jnp.uint8)
+        k_nope_fp8 = pltpu.bitcast(k_nope_u8.reshape(bkv, nope_dim), jnp.float8_e4m3fn)
 
-        def _curr_only():
-            k_nope = pltpu.bitcast(
-                bcurr_nope_x2_ref.at[slot][...].reshape(bkv, nope_dim),
-                jnp.float8_e4m3fn,
+        def _rope_with_prefix():
+            pr = bpref_rope_x2_ref.at[slot][...]
+            if sparsecore_layout:
+                pr = pltpu.bitcast(pr, jnp.uint8).reshape(prefix_pad, 128)
+            pr_q = pltpu.bitcast(pr, jnp.float8_e4m3fn).astype(q_dtype)
+            cr_q = bcurr_rope_x2_ref.at[slot, pl.ds(0, prefix_pad)][...].astype(q_dtype)
+            return (
+                jnp.concatenate([pr_q, cr_q], axis=0),
+                prefix_len - prefix_pad,
+                prefix_pad + curr_len,
             )
-            k_rope = pltpu.bitcast(
-                bcurr_rope_x2_ref.at[slot][...].reshape(bkv, 128),
-                jnp.float8_e4m3fn,
-            )
-            return k_nope, k_rope, prefix_len + local_q_off - prefix_pad, curr_len
 
-        k_nope, k_rope, k_base, k_valid_end = lax.cond(
-            use_prefix, _with_prefix, _curr_only
+        def _rope_curr_only():
+            return (
+                bcurr_rope_x2_ref.at[slot][...].astype(q_dtype),
+                prefix_len + local_q_off - prefix_pad,
+                curr_len,
+            )
+
+        k_rope, k_base, k_valid_end = lax.cond(
+            use_prefix, _rope_with_prefix, _rope_curr_only
         )
-        # Zero invalid KV rows so FP8 NaNs in scattered "-1" prefix slots or
-        # unused tail rows can never produce 0 * NaN = NaN in QK^T or PV.
-        row_n = lax.broadcasted_iota(jnp.int32, k_nope.shape, 0)
+        # Zero invalid KV rows before casting/dot so FP8 NaNs in scattered "-1"
+        # prefix slots or unused tail rows can never produce 0 * NaN = NaN.
+        row_n = lax.broadcasted_iota(jnp.int32, k_nope_fp8.shape, 0)
         valid_n = ((k_base + row_n) >= 0) & (row_n < k_valid_end)
-        k_nope = jnp.where(valid_n, k_nope, 0)
+        k_nope = jnp.where(valid_n, k_nope_fp8, 0).astype(q_dtype)
 
         row_r = lax.broadcasted_iota(jnp.int32, k_rope.shape, 0)
         valid_r = ((k_base + row_r) >= 0) & (row_r < k_valid_end)
@@ -465,8 +448,10 @@ def _swa_window_lse_merge_kernel(
         return k_nope, k_rope, k_base, k_valid_end
 
     def _load_prefix_lse(slot):
-        if num_q_heads % 128 == 0:
-            return bpref_lse_x2_ref.at[slot][...].reshape(bq * num_q_heads)
+        if num_q_heads % 128 == 0 and bq >= 8:
+            return bpref_lse_x2_ref.at[slot, pl.ds(0, bq)][...].reshape(
+                bq * num_q_heads
+            )
         for i in range(bq):
             start = i * num_q_heads
             lse_a_1d_ref[pl.ds(start, num_q_heads)] = bpref_lse_x2_ref.at[slot, i][
@@ -476,8 +461,10 @@ def _swa_window_lse_merge_kernel(
 
     def _store_merged_lse(slot, merged_lse):
         assert blse_out_x2_ref is not None and lse_out_1d_ref is not None
-        if num_q_heads % 128 == 0:
-            blse_out_x2_ref.at[slot][...] = merged_lse.reshape(bq, num_q_heads)
+        if num_q_heads % 128 == 0 and bq >= 8:
+            blse_out_x2_ref.at[slot, pl.ds(0, bq)][...] = merged_lse.reshape(
+                bq, num_q_heads
+            )
             return
         lse_out_1d_ref[...] = merged_lse
         for i in range(bq):
@@ -519,6 +506,7 @@ def _swa_window_lse_merge_kernel(
         _needs_prefix_dma,
         _curr_start,
         curr_len,
+        _curr_vmem_off,
     ) = _tile_params(pid)
 
     k_nope, k_rope, k_base, k_valid_end = _load_kv(
@@ -533,9 +521,7 @@ def _swa_window_lse_merge_kernel(
     s = jnp.einsum(
         "nd,md->nm", q_nope_2d, k_nope, preferred_element_type=jnp.float32
     ) + jnp.einsum("nd,md->nm", q_pe_128, k_rope, preferred_element_type=jnp.float32)
-    s *= sm_scale
-    if k_scale != 1.0:
-        s *= k_scale
+    s *= sm_scale * k_scale
 
     # Causal + sliding-window mask: 0 <= q_pos - k_pos < window_size & valid key.
     q_pos = (
@@ -552,17 +538,18 @@ def _swa_window_lse_merge_kernel(
     )
     s = jnp.where(keep, s, jnp.finfo(jnp.float32).min)
 
-    # Bank B softmax & value accumulation (512-wide only, no wasted rope/pad cols).
+    # Bank B softmax & value accumulation (native 1-pass bf16 MXU, 512-wide only).
     m_b = jnp.max(s, axis=1)  # [bq * H] f32
     p = jnp.exp(s - m_b[:, None])
     l_b = jnp.sum(p, axis=1)  # [bq * H] f32
-    pv_b = jnp.einsum("nm,md->nd", p, k_nope, preferred_element_type=jnp.float32)
-    if k_scale != 1.0:
-        pv_b *= k_scale
+    pv_b = jnp.einsum(
+        "nm,md->nd", p.astype(q_dtype), k_nope, preferred_element_type=jnp.float32
+    )
     lse_b = m_b + jnp.log(l_b)  # [bq * H] f32
 
-    # Exact float32 online LSE merge with Bank A (algebraic cancellation avoids
-    # dividing pv_b by l_b and re-multiplying by exp(lse_b - m_ab)).
+    # Exact float32 online LSE merge with Bank A using 1 scalar reciprocal per
+    # (token, head) instead of dividing across all 512 latent dimensions.
+    # k_scale is folded into wb so pv_b needs no separate elementwise scaling.
     lse_a = _load_prefix_lse(bi_slot)  # [bq * H] f32
     finite_a = (lse_a > -jnp.inf) & (lse_a < jnp.inf)
     safe_la = jnp.where(finite_a, lse_a, -jnp.inf)
@@ -570,16 +557,16 @@ def _swa_window_lse_merge_kernel(
     alpha_a = jnp.where(finite_a, jnp.exp(safe_la - m_ab), 0.0)
     alpha_b = jnp.exp(m_b - m_ab)
     denom = alpha_a + alpha_b * l_b
+    inv_denom = lax.div(jnp.ones_like(denom), denom)
+    wa = alpha_a * inv_denom
+    wb = alpha_b * inv_denom * k_scale
 
     out_a = (
         bpref_out_x2_ref.at[bi_slot][...]
         .reshape(bq * num_q_heads, nope_dim)
         .astype(jnp.float32)
     )
-    merged = lax.div(
-        alpha_a[:, None] * out_a + alpha_b[:, None] * pv_b,
-        denom[:, None],
-    )
+    merged = wa[:, None] * out_a + wb[:, None] * pv_b
     bo_x2_ref.at[bo_slot][...] = merged.astype(q_dtype).reshape(
         bq, num_q_heads, nope_dim
     )
@@ -723,7 +710,6 @@ def mla_swa_window_lse_merge_reference(
         )
         curr_len = jnp.where(use_prefix, local_q_off + t_len, prefix_pad + t_len)
 
-        # Pad curr arrays so dynamic_slice never goes out of bounds.
         curr_n_pad = jnp.pad(kv_c_normed, ((0, bkv), (0, 0)))
         curr_r_pad = jnp.pad(k_pe, ((0, bkv), (0, 0)))
 
@@ -802,7 +788,6 @@ def mla_swa_window_lse_merge_reference(
         ) / denom[:, :, None]
         merged_lse = m_ab + jnp.log(denom)
 
-        # Write only the live rows [q_start, q_start + t_len).
         tok_idx = jnp.arange(num_tokens, dtype=jnp.int32)
         in_tile = (tok_idx >= q_start) & (tok_idx < q_start + t_len)
         rel = jnp.clip(tok_idx - q_start, 0, bq - 1)
@@ -917,8 +902,6 @@ def sparse_mla_swa_window_lse_merge(
     num_seq_slots = seq_lens.shape[0]
     num_seqs = distribution[2]
 
-    # Determine SparseCore owner-batch alignment so dsa_gather_native_sc accepts
-    # any max_num_seqs (e.g. 16 in prefill, 48 in decode, 2 in unit tests).
     if sparsecore_layout:
         tpu_info = pltpu.get_tpu_info()
         sc_info = tpu_info.sparse_core if tpu_info is not None else None
@@ -982,26 +965,30 @@ def sparse_mla_swa_window_lse_merge(
             prefix_physical_idx.reshape(-1),
             num_valid_indices=num_live_prefix,
         )
-        prefix_nope_buf = gathered_nope.reshape(
-            padded_num_seqs,
-            prefix_pad * kv_cache_utils.WORD_BYTES,
-            kv_cache_utils.TILE_LANE_BYTES,
+        # Pack TC-gathered NOPE into the exact u32[S_pad, P, 128] word layout
+        # so the Pallas kernel uses one unified zero-bloat bkv_nope buffer.
+        tc_nope_fp8 = lax.bitcast_convert_type(
+            gathered_nope.reshape(-1, _NOPE_DIM), jnp.float8_e4m3fn
+        )
+        prefix_nope_buf = kv_cache_utils.pack_tokens(tc_nope_fp8, _NOPE_DIM).reshape(
+            padded_num_seqs, prefix_pad, 128
         )
         prefix_rope_buf = gathered_rope.reshape(padded_num_seqs, prefix_pad, -1)
 
-    # Current-chunk KV latents as 3D uint8 refs so dynamic-start DMA on axis 0
-    # has zero sublane alignment constraints.
-    curr_nope_u8 = lax.bitcast_convert_type(kv_c_normed, jnp.uint8).reshape(
-        num_tokens, 4, 128
-    )
-    curr_rope_u8 = jnp.pad(
-        lax.bitcast_convert_type(k_pe, jnp.uint8),
+    # Zero-bloat 2D HBM formats for current-chunk KV:
+    # - curr_nope_u32: u32[T, 128] (exact SC word format shared with scatter_unified,
+    #   0% padding, merges directly into bkv_nope_x2 alongside prefix_nope_buf).
+    # - curr_rope_f32: f32[T, 128] (0% padding on (8, 128) tiles, row-granular DMA).
+    curr_nope_u32 = kv_cache_utils.pack_tokens(kv_c_normed, _NOPE_DIM)
+    curr_rope_f32 = jnp.pad(
+        k_pe.astype(jnp.float32),
         ((0, 0), (0, 128 - _ROPE_DIM)),
-    ).reshape(num_tokens, 1, 128)
+    )
 
     # Align LSE lane dim to 128 so dynamic row-granular HBM DMA works for any
     # ragged q_start / t_len (matching mla_swa.py).
     num_l_heads = align_to(num_q_heads, 128)
+    lse_vmem_rows = max(bq, 8)
     lse_in = prefix_lse.astype(jnp.float32)
     if num_l_heads != num_q_heads:
         lse_in = jnp.pad(
@@ -1029,8 +1016,8 @@ def sparse_mla_swa_window_lse_merge(
     in_specs = [
         pl.BlockSpec(memory_space=pltpu.HBM),  # ql_nope
         pl.BlockSpec(memory_space=pltpu.HBM),  # q_pe
-        pl.BlockSpec(memory_space=pltpu.HBM),  # curr_nope_u8
-        pl.BlockSpec(memory_space=pltpu.HBM),  # curr_rope_u8
+        pl.BlockSpec(memory_space=pltpu.HBM),  # curr_nope_u32
+        pl.BlockSpec(memory_space=pltpu.HBM),  # curr_rope_f32
         pl.BlockSpec(memory_space=pltpu.HBM),  # prefix_nope_buf
         pl.BlockSpec(memory_space=pltpu.HBM),  # prefix_rope_buf
         pl.BlockSpec(memory_space=pltpu.HBM),  # prefix_out (aliased -> out)
@@ -1062,18 +1049,17 @@ def sparse_mla_swa_window_lse_merge(
         pltpu.VMEM((2, bq, num_q_heads, _NOPE_DIM), ql_nope.dtype),  # bq_nope_x2
         pltpu.VMEM((2, bq, num_q_heads, _ROPE_DIM), q_pe.dtype),  # bq_pe_x2
         pltpu.VMEM((2, bq, num_q_heads, _NOPE_DIM), prefix_out.dtype),  # bpref_out_x2
-        pltpu.VMEM((2, bq, num_l_heads), jnp.float32),  # bpref_lse_x2
+        pltpu.VMEM((2, lse_vmem_rows, num_l_heads), jnp.float32),  # bpref_lse_x2
         pltpu.VMEM((2, bq, num_q_heads, _NOPE_DIM), prefix_out.dtype),  # bo_x2
     ]
     if return_lse:
         scratch_shapes.append(
-            pltpu.VMEM((2, bq, num_l_heads), jnp.float32)  # blse_out_x2
+            pltpu.VMEM((2, lse_vmem_rows, num_l_heads), jnp.float32)  # blse_out_x2
         )
     scratch_shapes.extend(
         [
-            pltpu.VMEM((2, bkv, 4, 128), jnp.uint8),  # bcurr_nope_x2
-            pltpu.VMEM((2, bkv, 1, 128), jnp.uint8),  # bcurr_rope_x2
-            pltpu.VMEM((2, *prefix_nope_buf.shape[1:]), prefix_nope_buf.dtype),
+            pltpu.VMEM((2, bkv, 128), jnp.uint32),  # bkv_nope_x2 (unified prefix+curr!)
+            pltpu.VMEM((2, bkv, 128), jnp.float32),  # bcurr_rope_x2
             pltpu.VMEM((2, *prefix_rope_buf.shape[1:]), prefix_rope_buf.dtype),
             pltpu.VMEM((bq * num_q_heads,), jnp.float32),  # lse_a_1d_ref
         ]
@@ -1121,8 +1107,8 @@ def sparse_mla_swa_window_lse_merge(
         *scalar_prefetches,
         ql_nope,
         q_pe,
-        curr_nope_u8,
-        curr_rope_u8,
+        curr_nope_u32,
+        curr_rope_f32,
         prefix_nope_buf,
         prefix_rope_buf,
         prefix_out,
