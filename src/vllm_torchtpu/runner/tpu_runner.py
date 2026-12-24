@@ -7771,14 +7771,6 @@ class TPUModelRunner(GPUModelRunner):
 
         # Used to keep rand draws consistent across TP ranks.
         sampling_generator = self._get_sampling_generator()
-        # Seeded sampling overlay (runner/seedfix.py): requests with their own
-        # seed overwrite their slices of the shared draws with their own
-        # generator's pieces (drawn here, one fixed set per request and step).
-        self._seed_plan = (
-            _seedfix.build_plan(self, scheduler_output)
-            if _seedfix.enabled() and self.input_batch.generators
-            else None
-        )
 
         # Hand the per-chunk draft inputs to the drafter.
         if self._is_async_drafter:
@@ -7905,121 +7897,194 @@ class TPUModelRunner(GPUModelRunner):
                 discard_sampled_tokens_req_ids,
                 self._settle_in_flight_outputs,
             )
-        if self.is_pooling_model:
-            self._update_num_xla_graphs("pooling_step")
-        elif is_spec_step:
-            assert not has_distributed_sampling, (
-                "distributed_sampling chosen on a speculative verify step"
-            )
-            cur_start_idx = 0
-            all_greedy = self.input_batch.all_greedy
-            draft_chunks = (
-                state.draft_chunks
-                if len(state.draft_chunks) == len(state.logits_list)
-                else [None] * len(state.logits_list)
-            )
-            vps_chunks = state.vps_chunks or [False] * len(state.logits_list)
-            vps_fbs = state.vps_fallback or [0] * len(state.logits_list)
-            for (
-                logits,
-                num_reqs,
-                md,
-                mamba_indices,
-                boundary_plan,
-                draft_chunk,
-                vps_chunk,
-                vps_fb,
-            ) in zip(
-                state.logits_list,
-                state.num_reqs_list,
-                state.spec_decode_metadata_list,
-                mamba_idx_list,
-                boundary_plans,
-                draft_chunks,
-                vps_chunks,
-                vps_fbs,
-            ):
-                cur_end_idx = cur_start_idx + num_reqs
-                if md is not None:
-                    spec_processors: list[chunk_processors.SpecChunkProcessor] = []
-                    if tb_step is not None:
-                        tb_chunk = tb_step.spec_chunk(cur_start_idx, cur_end_idx)
-                        if tb_chunk is not None:
-                            spec_processors.append(tb_chunk)
-                    self._fused_read_offsets = (mamba_indices, num_reqs)
-                    self._fused_read_offsets_applied = False
-                    self._fused_read_offsets_row_vals = None
-                    with self._stage_timing.stage("sample"):
-                        next_tokens = self._sample_spec_verify_chunk(
-                            logits,
-                            md,
-                            grammar_output,
-                            scheduler_output,
-                            cur_start_idx,
-                            cur_end_idx,
-                            all_greedy,
-                            sampling_generator,
-                            state.top_tokens,
-                            min_toks,
-                            spec_processors,
-                            (mamba_indices, num_reqs, draft_chunk),
-                            vps=vps_chunk,
-                            vps_fallback=vps_fb,
-                        )
-                    owned_offsets = None
-                    if isinstance(next_tokens, tuple):
-                        # The model's verify also wrote the read offsets.
-                        next_tokens, owned_offsets = next_tokens
-                    combined_selected_tokens.append(next_tokens)
-                    combined_selected_tokens_real_lens.append(num_reqs)
-                    next_tokens_per_chunk.append(next_tokens)
-                    if owned_offsets is not None:
-                        read_offsets = owned_offsets
-                    elif self._fused_read_offsets_applied:
-                        read_offsets = self._fused_read_offsets_row_vals
-                    else:
-                        read_offsets = self._update_mamba_slot_read_offsets(
-                            mamba_indices, next_tokens, num_reqs
-                        )
-                    spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
-                    if needs_logprobs:
-                        # Raw verify logits, one row per draft slot and bonus
-                        # slot; each row paired with the token its slot chose.
-                        row_tokens = self.spec_logprob_row_tokens(
-                            next_tokens,
-                            md.bonus_logits_indices,
-                            md.draft_lengths,
-                            md.final_logits_indices,
-                        )
-                        verify_row_starts = np.concatenate(
-                            ([0], np.cumsum(md.draft_lengths_cpu + 1)[:-1])
-                        )
-                        logprobs_chunks.append(
-                            LogprobsChunk(
-                                tensors=token_id_logprobs.gather_chunk_logprobs(
-                                    self,
-                                    logits,
-                                    row_tokens,
-                                    cur_start_idx=cur_start_idx,
-                                    num_reqs=num_reqs,
-                                    plan=logprob_plan,
-                                    row_starts=verify_row_starts,
-                                    row_counts=md.draft_lengths_cpu + 1,
-                                ),
-                                row_starts=verify_row_starts,
+        # Seeded sampling overlay (runner/seedfix.py): requests with their own
+        # seed overwrite their slices of the shared draws with their own
+        # generator's pieces (drawn here, one fixed set per request and step).
+        self._seed_plan = (
+            _seedfix.build_plan(self, scheduler_output)
+            if _seedfix.enabled() and self.input_batch.generators
+            else None
+        )
+        try:
+            if self.is_pooling_model:
+                self._update_num_xla_graphs("pooling_step")
+            elif is_spec_step:
+                assert not has_distributed_sampling, (
+                    "distributed_sampling chosen on a speculative verify step"
+                )
+                cur_start_idx = 0
+                all_greedy = self.input_batch.all_greedy
+                draft_chunks = (
+                    state.draft_chunks
+                    if len(state.draft_chunks) == len(state.logits_list)
+                    else [None] * len(state.logits_list)
+                )
+                vps_chunks = state.vps_chunks or [False] * len(state.logits_list)
+                vps_fbs = state.vps_fallback or [0] * len(state.logits_list)
+                for (
+                    logits,
+                    num_reqs,
+                    md,
+                    mamba_indices,
+                    boundary_plan,
+                    draft_chunk,
+                    vps_chunk,
+                    vps_fb,
+                ) in zip(
+                    state.logits_list,
+                    state.num_reqs_list,
+                    state.spec_decode_metadata_list,
+                    mamba_idx_list,
+                    boundary_plans,
+                    draft_chunks,
+                    vps_chunks,
+                    vps_fbs,
+                ):
+                    cur_end_idx = cur_start_idx + num_reqs
+                    if md is not None:
+                        spec_processors: list[chunk_processors.SpecChunkProcessor] = []
+                        if tb_step is not None:
+                            tb_chunk = tb_step.spec_chunk(cur_start_idx, cur_end_idx)
+                            if tb_chunk is not None:
+                                spec_processors.append(tb_chunk)
+                        self._fused_read_offsets = (mamba_indices, num_reqs)
+                        self._fused_read_offsets_applied = False
+                        self._fused_read_offsets_row_vals = None
+                        with self._stage_timing.stage("sample"):
+                            next_tokens = self._sample_spec_verify_chunk(
+                                logits,
+                                md,
+                                grammar_output,
+                                scheduler_output,
+                                cur_start_idx,
+                                cur_end_idx,
+                                all_greedy,
+                                sampling_generator,
+                                state.top_tokens,
+                                min_toks,
+                                spec_processors,
+                                (mamba_indices, num_reqs, draft_chunk),
+                                vps=vps_chunk,
+                                vps_fallback=vps_fb,
                             )
+                        owned_offsets = None
+                        if isinstance(next_tokens, tuple):
+                            # The model's verify also wrote the read offsets.
+                            next_tokens, owned_offsets = next_tokens
+                        combined_selected_tokens.append(next_tokens)
+                        combined_selected_tokens_real_lens.append(num_reqs)
+                        next_tokens_per_chunk.append(next_tokens)
+                        if owned_offsets is not None:
+                            read_offsets = owned_offsets
+                        elif self._fused_read_offsets_applied:
+                            read_offsets = self._fused_read_offsets_row_vals
+                        else:
+                            read_offsets = self._update_mamba_slot_read_offsets(
+                                mamba_indices, next_tokens, num_reqs
+                            )
+                        spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
+                        if needs_logprobs:
+                            # Raw verify logits, one row per draft slot and bonus
+                            # slot; each row paired with the token its slot chose.
+                            row_tokens = self.spec_logprob_row_tokens(
+                                next_tokens,
+                                md.bonus_logits_indices,
+                                md.draft_lengths,
+                                md.final_logits_indices,
+                            )
+                            verify_row_starts = np.concatenate(
+                                ([0], np.cumsum(md.draft_lengths_cpu + 1)[:-1])
+                            )
+                            logprobs_chunks.append(
+                                LogprobsChunk(
+                                    tensors=token_id_logprobs.gather_chunk_logprobs(
+                                        self,
+                                        logits,
+                                        row_tokens,
+                                        cur_start_idx=cur_start_idx,
+                                        num_reqs=num_reqs,
+                                        plan=logprob_plan,
+                                        row_starts=verify_row_starts,
+                                        row_counts=md.draft_lengths_cpu + 1,
+                                    ),
+                                    row_starts=verify_row_starts,
+                                )
+                            )
+                    else:
+                        selected, logprob_logits = self._sample_plain_chunk(
+                            logits,
+                            cur_start_idx=cur_start_idx,
+                            cur_end_idx=cur_end_idx,
+                            top_tokens=state.top_tokens,
+                            all_greedy=all_greedy,
+                            sampling_generator=sampling_generator,
+                            grammar_output=grammar_output,
+                            scheduler_output=scheduler_output,
+                            is_spec_step=True,
+                            min_toks=min_toks,
+                            rep_pen=rep_pen,
+                            processors=self._plain_chunk_processors(
+                                tb_step,
+                                cur_start_idx,
+                                cur_end_idx,
+                                scheduler_output,
+                                discard_sampled_tokens_req_ids,
+                            ),
                         )
-                else:
-                    selected, logprob_logits = self._sample_plain_chunk(
+                        assert self.speculative_config is not None
+                        padded = torch.full(
+                            (
+                                selected.shape[0],
+                                self.speculative_config.num_speculative_tokens + 1,
+                            ),
+                            INVALID_TOKEN_ID,
+                            dtype=selected.dtype,
+                            device=selected.device,
+                        )
+                        padded[:, 0] = selected.view(-1)
+                        combined_selected_tokens.append(padded)
+                        combined_selected_tokens_real_lens.append(num_reqs)
+                        next_tokens_per_chunk.append(padded)
+                        if needs_logprobs:
+                            logprobs_chunks.append(
+                                LogprobsChunk(
+                                    tensors=token_id_logprobs.gather_chunk_logprobs(
+                                        self,
+                                        logprob_logits,
+                                        selected,
+                                        cur_start_idx=cur_start_idx,
+                                        num_reqs=num_reqs,
+                                        plan=logprob_plan,
+                                    ),
+                                    row_starts=np.arange(num_reqs),
+                                )
+                            )
+                        # Non-verify chunk in a spec step: reset the read offsets
+                        # (the latest state checkpoint is at the group base).
+                        self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
+                    self._update_num_xla_graphs("spec_step")
+                    cur_start_idx = cur_end_idx
+            else:
+                cur_start_idx = 0
+                all_greedy = self.input_batch.all_greedy
+                for logits, num_reqs, mamba_indices, dist_mode in zip(
+                    state.logits_list, state.num_reqs_list, mamba_idx_list, dist_modes
+                ):
+                    cur_end_idx = cur_start_idx + num_reqs
+                    # Non-spec step (prefill / plain decode): reset the mamba
+                    # read offsets so the next step resumes from the group base.
+                    self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
+                    selected_token_ids, logprob_logits = self._sample_plain_chunk(
                         logits,
                         cur_start_idx=cur_start_idx,
                         cur_end_idx=cur_end_idx,
                         top_tokens=state.top_tokens,
+                        distributed_mode=dist_mode,
                         all_greedy=all_greedy,
                         sampling_generator=sampling_generator,
                         grammar_output=grammar_output,
                         scheduler_output=scheduler_output,
-                        is_spec_step=True,
+                        is_spec_step=False,
                         min_toks=min_toks,
                         rep_pen=rep_pen,
                         processors=self._plain_chunk_processors(
@@ -8030,27 +8095,17 @@ class TPUModelRunner(GPUModelRunner):
                             discard_sampled_tokens_req_ids,
                         ),
                     )
-                    assert self.speculative_config is not None
-                    padded = torch.full(
-                        (
-                            selected.shape[0],
-                            self.speculative_config.num_speculative_tokens + 1,
-                        ),
-                        INVALID_TOKEN_ID,
-                        dtype=selected.dtype,
-                        device=selected.device,
-                    )
-                    padded[:, 0] = selected.view(-1)
-                    combined_selected_tokens.append(padded)
-                    combined_selected_tokens_real_lens.append(num_reqs)
-                    next_tokens_per_chunk.append(padded)
+                    # NOTE (NickLucche) Use the original logits (before any penalties or
+                    # temperature scaling) for the top-k logprobs. We can't enforce it
+                    # due to recompilations outside torch.compiled code, so just make
+                    # sure `sample_from_logits` does not modify the logits in-place.
                     if needs_logprobs:
                         logprobs_chunks.append(
                             LogprobsChunk(
                                 tensors=token_id_logprobs.gather_chunk_logprobs(
                                     self,
                                     logprob_logits,
-                                    selected,
+                                    selected_token_ids,
                                     cur_start_idx=cur_start_idx,
                                     num_reqs=num_reqs,
                                     plan=logprob_plan,
@@ -8058,78 +8113,27 @@ class TPUModelRunner(GPUModelRunner):
                                 row_starts=np.arange(num_reqs),
                             )
                         )
-                    # Non-verify chunk in a spec step: reset the read offsets
-                    # (the latest state checkpoint is at the group base).
-                    self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
-                self._update_num_xla_graphs("spec_step")
-                cur_start_idx = cur_end_idx
-        else:
-            cur_start_idx = 0
-            all_greedy = self.input_batch.all_greedy
-            for logits, num_reqs, mamba_indices, dist_mode in zip(
-                state.logits_list, state.num_reqs_list, mamba_idx_list, dist_modes
-            ):
-                cur_end_idx = cur_start_idx + num_reqs
-                # Non-spec step (prefill / plain decode): reset the mamba
-                # read offsets so the next step resumes from the group base.
-                self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
-                selected_token_ids, logprob_logits = self._sample_plain_chunk(
-                    logits,
-                    cur_start_idx=cur_start_idx,
-                    cur_end_idx=cur_end_idx,
-                    top_tokens=state.top_tokens,
-                    distributed_mode=dist_mode,
-                    all_greedy=all_greedy,
-                    sampling_generator=sampling_generator,
-                    grammar_output=grammar_output,
-                    scheduler_output=scheduler_output,
-                    is_spec_step=False,
-                    min_toks=min_toks,
-                    rep_pen=rep_pen,
-                    processors=self._plain_chunk_processors(
-                        tb_step,
-                        cur_start_idx,
-                        cur_end_idx,
-                        scheduler_output,
-                        discard_sampled_tokens_req_ids,
-                    ),
-                )
-                # NOTE (NickLucche) Use the original logits (before any penalties or
-                # temperature scaling) for the top-k logprobs. We can't enforce it
-                # due to recompilations outside torch.compiled code, so just make
-                # sure `sample_from_logits` does not modify the logits in-place.
-                if needs_logprobs:
-                    logprobs_chunks.append(
-                        LogprobsChunk(
-                            tensors=token_id_logprobs.gather_chunk_logprobs(
-                                self,
-                                logprob_logits,
-                                selected_token_ids,
-                                cur_start_idx=cur_start_idx,
-                                num_reqs=num_reqs,
-                                plan=logprob_plan,
-                            ),
-                            row_starts=np.arange(num_reqs),
-                        )
-                    )
 
-                # Keep the bucketed (padded) tensor; trim happens on the host
-                # inside AsyncTPUCopyState to avoid per-`num_reqs` recompiles.
-                combined_selected_tokens.append(selected_token_ids)
-                combined_selected_tokens_real_lens.append(num_reqs)
-                if self.scheduler_config.async_scheduling:
-                    # Keep the [num_reqs, 1] base buffer; _substitute_placeholder_token
-                    # flattens inside the compiled graph so torch_tpu does not emit a
-                    # standalone as_strided view program at step 1.
-                    next_tokens_tpu_chunks.append(selected_token_ids)
-                    for req_idx in range(cur_start_idx, cur_end_idx):
-                        next_token_indices[req_idx] = (
-                            next_tokens_tpu_offset + req_idx - cur_start_idx
-                        )
-                    next_tokens_tpu_offset += selected_token_ids.shape[0]
+                    # Keep the bucketed (padded) tensor; trim happens on the host
+                    # inside AsyncTPUCopyState to avoid per-`num_reqs` recompiles.
+                    combined_selected_tokens.append(selected_token_ids)
+                    combined_selected_tokens_real_lens.append(num_reqs)
+                    if self.scheduler_config.async_scheduling:
+                        # Keep the [num_reqs, 1] base buffer; _substitute_placeholder_token
+                        # flattens inside the compiled graph so torch_tpu does not emit a
+                        # standalone as_strided view program at step 1.
+                        next_tokens_tpu_chunks.append(selected_token_ids)
+                        for req_idx in range(cur_start_idx, cur_end_idx):
+                            next_token_indices[req_idx] = (
+                                next_tokens_tpu_offset + req_idx - cur_start_idx
+                            )
+                        next_tokens_tpu_offset += selected_token_ids.shape[0]
 
-                self._update_num_xla_graphs("decoding_step")
-                cur_start_idx = cur_end_idx
+                    self._update_num_xla_graphs("decoding_step")
+                    cur_start_idx = cur_end_idx
+
+        finally:
+            self._seed_plan = None
 
         # NOTE: current kv load and save get h2d/d2h copies involved.
         # Those copies are blocking. Once they become async., kv_save

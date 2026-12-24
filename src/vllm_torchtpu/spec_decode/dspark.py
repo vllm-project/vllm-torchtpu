@@ -42,6 +42,7 @@ import numpy as np
 import torch
 from vllm.config import VllmConfig
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter.custom_ops.draft_probs_update_op import (
     write_draft_probs_rows,
@@ -266,7 +267,21 @@ class DSparkProposer(DFlashProposer):
             return False
         if warmup:
             return True
-        return chunk is not None and not self.runner.input_batch.all_greedy
+        if chunk is None or self.runner.input_batch.all_greedy:
+            return False
+        # With VLLM_TPU_SEEDED_SAMPLING, draft greedily for any chunk holding a
+        # seeded row so its drafts do not depend on the shared sampling
+        # generator; verify then uses one-hot q and stays exact.
+        if (
+            envs.VLLM_TPU_SEEDED_SAMPLING
+            and self.runner.input_batch.generators
+            and any(
+                chunk.start_index <= idx < chunk.start_index + chunk.num_reqs
+                for idx in self.runner.input_batch.generators
+            )
+        ):
+            return False
+        return True
 
     def _draft_forward(
         self,

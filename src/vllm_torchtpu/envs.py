@@ -1496,10 +1496,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (input_batch.generators), overwriting their slices of the shared draws,
     # so its output is reproducible by seed (except under
     # VLLM_TPU_VPS_DRAWS=candidate, where exact-tie fallback rows read the
-    # shared uniform and in-range rows depend on verify route); unseeded rows
-    # read the same uniforms as without it. Off: seeded requests are rejected
-    # at admission, as before. Host-only (eager overlay; no compiled program
-    # changes): in _TPU_COMPILE_ENV_IGNORED.
+    # shared uniform and in-range rows depend on verify route); with DSpark
+    # probabilistic drafting, chunks holding a seeded request draft greedily so
+    # drafts do not depend on the shared generator (verify uses one-hot q and
+    # stays exact). Unseeded rows read the same uniforms as without it. Off:
+    # seeded requests are rejected at admission, as before. Host-only (eager
+    # overlay; no compiled program changes): in _TPU_COMPILE_ENV_IGNORED.
     "VLLM_TPU_SEEDED_SAMPLING": env_bool("VLLM_TPU_SEEDED_SAMPLING", default=False),
 }
 
