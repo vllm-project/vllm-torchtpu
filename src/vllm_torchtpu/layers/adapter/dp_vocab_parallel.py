@@ -233,6 +233,29 @@ def get_logits(
     return logits[:, : processor.org_vocab_size]
 
 
+def _packed_bf16_max(local: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    # Monotone signed BF16 key in the high half and inverted column in the low
+    # half. Signed zeros tie, NaNs win, and equal keys pick the first column.
+    # A single int32 max replaces the variadic value/index reduction.
+    shard_size = local.shape[-1]
+    s = local.to(torch.float32).view(torch.int32)
+    abs_bits = s & 0x7FFF0000
+    key = torch.where(s < 0, -abs_bits, abs_bits)
+    key = torch.where(abs_bits > 0x7F800000, 0x7FFF0000, key)
+    inv_cols = 65535 - torch.arange(shard_size, device=local.device, dtype=torch.int32)
+    best = (key | inv_cols).amax(dim=-1)
+    local_idx = 65535 - (best & 0xFFFF)
+    best_key = best & (-65536)
+    raw_mag = best_key.abs()
+    vals_bits = torch.where(
+        best_key < 0,
+        raw_mag | (-2147483648),
+        raw_mag,
+    )
+    vals_bits = torch.where(best_key == 0x7FFF0000, 0x7FC00000, vals_bits)
+    return vals_bits, local_idx
+
+
 def get_top_tokens(
     processor: "LogitsProcessor",
     hidden_states: torch.Tensor,
@@ -278,9 +301,24 @@ def get_top_tokens(
     )
     local = local.masked_fill(col_ids >= vocab_end, float("-inf"))
 
-    local_vals, local_idx = local.max(dim=-1)  # [dp * rows]
+    if (
+        getattr(processor, "_glm_loop_packed_rows", None) == rows
+        and getattr(lm_head, DP_VOCAB_ATTR, False)
+        and dp.world_size in (4, 16)
+        and tp.world_size == 2
+        and group.world_size == dp.world_size * tp.world_size
+        and hidden_states.shape[-1] == 6144
+        and hidden_states.dtype == local.dtype == torch.bfloat16
+        and processor.org_vocab_size == shard_size * group.world_size == 154880
+        and processor.scale == 1.0
+        and processor.soft_cap is None
+        and embedding_bias is None
+    ):
+        vals_bits, local_idx = _packed_bf16_max(local)
+    else:
+        local_vals, local_idx = local.max(dim=-1)  # [dp * rows]
+        vals_bits = local_vals.to(torch.float32).contiguous().view(torch.int32)
     global_idx = (local_idx + vocab_start).to(torch.int32)
-    vals_bits = local_vals.to(torch.float32).contiguous().view(torch.int32)
     # Pack (f32_bits, i32_idx) into one [EP, 2, rows] int32 all-to-all so each
     # slice along dim=1 is contiguous for bitcasting back to float32.
     pair = torch.stack(
@@ -349,6 +387,8 @@ class TpuLogitsProcessor(LogitsProcessor):
     is built as, through vLLM's out-of-tree PluggableLayer replacement.
     """
 
+    _glm_loop_packed_rows: int | None = None
+
     def _get_logits(
         self,
         hidden_states: torch.Tensor,
@@ -378,6 +418,28 @@ class TpuLogitsProcessor(LogitsProcessor):
         return get_top_tokens(self, hidden_states, lm_head, embedding_bias).to(
             torch.int64
         )
+
+
+def configure_glm_loop_top_tokens(
+    processor: "LogitsProcessor | None", config: "VllmConfig", *, draft: bool
+) -> None:
+    """Restrict packed top tokens to GLM Loop MTP5 verify and draft buckets."""
+    if not isinstance(processor, TpuLogitsProcessor):
+        return
+    pc = config.parallel_config
+    spec = config.speculative_config
+    if (
+        envs.TPU_DP_VOCAB_PARALLEL
+        and envs.TPU_GREEDY_TOP_TOKENS
+        and pc.pipeline_parallel_size == pc.prefill_context_parallel_size == 1
+        and pc.decode_context_parallel_size == pc.tensor_parallel_size == 2
+        and pc.data_parallel_size in (4, 16)
+        and pc.enable_expert_parallel
+        and spec is not None
+        and spec.method == "mtp"
+        and spec.num_speculative_tokens == 5
+    ):
+        processor._glm_loop_packed_rows = 16 if draft else 48
 
 
 def register_logits_processor() -> None:

@@ -23,6 +23,8 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMTP
 
+from vllm_torchtpu.layers.adapter.dp_vocab_parallel import configure_glm_loop_top_tokens
+
 
 @support_torch_compile(
     dynamic_arg_dims={
@@ -61,6 +63,9 @@ class GlmLoopMTP(DeepSeekMTP):
         super().__init__(
             vllm_config=replace(vllm_config, model_config=draft_model_config),
             prefix=resolved_prefix,
+        )
+        configure_glm_loop_top_tokens(
+            getattr(self.model, "logits_processor", None), vllm_config, draft=True
         )
 
     def forward(  # type: ignore[override]

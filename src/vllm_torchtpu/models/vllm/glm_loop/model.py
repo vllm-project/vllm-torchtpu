@@ -61,6 +61,7 @@ from vllm.model_executor.models.utils import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.layers.adapter.dp_vocab_parallel import configure_glm_loop_top_tokens
 from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.glm_loop.layout import (
     GlmLoopLayout,
@@ -624,6 +625,7 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM):
         else:
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        configure_glm_loop_top_tokens(self.logits_processor, vllm_config, draft=False)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
