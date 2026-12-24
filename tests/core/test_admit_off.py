@@ -89,6 +89,12 @@ class _StubAsyncConnector:
     def get_external_cache_hit_sources(self, req, hits):
         return None
 
+    def build_connector_meta(self, scheduler_output):
+        return None
+
+    def get_finished_count(self):
+        return None
+
 
 def _create_real_kv_consumer_scheduler(model: str) -> Scheduler:
     model_config = ModelConfig(
@@ -193,7 +199,9 @@ class TestAdmitOff:
         sched = _create_real_kv_consumer_scheduler(tiny_model)
         iq: queue.Queue = queue.Queue()
         req1 = _make_remote_req("r1")
+        req2 = _make_remote_req("r2")
         iq.put((EngineCoreRequestType.ADD, req1))
+        iq.put((EngineCoreRequestType.ADD, req2))
         deferred: collections.deque = collections.deque(
             [(EngineCoreRequestType.UTILITY, ("call-1", "reset_prefix_cache", (), {}))]
         )
@@ -209,7 +217,7 @@ class TestAdmitOff:
 
         # Non-empty _deferred_inputs prevents pulling ADD ahead of UTILITY.
         admit_off.step_window()
-        assert iq.qsize() == 1
+        assert iq.qsize() == 2
         assert "r1" not in admit_off.PENDING
 
         # Once _deferred_inputs drains, note_wait does NOT admit before
@@ -218,20 +226,35 @@ class TestAdmitOff:
         cond = SimpleNamespace()
         admit_off.note_wait(cond)
         admit_off.note_wait(cond)
-        assert iq.qsize() == 1
+        assert iq.qsize() == 2
         assert "r1" not in admit_off.PENDING
 
-        # After OPEN_AFTER_NS, step_window pulls and admits on real Scheduler.
+        # After OPEN_AFTER_NS, step_window pulls and admits r1, then r2 on a
+        # second wait iteration while r1 sits in kv_holding_waiting.
         setattr(
             cond,
             admit_off._WAIT_START,
             time.monotonic_ns() - admit_off.OPEN_AFTER_NS - 10_000,
         )
         admit_off.note_wait(cond)
-        assert iq.empty()
+        assert iq.qsize() == 1
         assert "r1" in admit_off.PENDING
         assert req1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-        assert sched.connector.updated == [("r1", 32)]
+
+        admit_off.note_wait(cond)
+        assert iq.empty()
+        assert "r2" in admit_off.PENDING
+        assert req2.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert sched.connector.updated == [("r1", 32), ("r2", 32)]
+        assert not sched.waiting
+        assert {req1, req2} <= sched.deferred_waiting
+        assert list(sched.kv_holding_waiting) == [req1, req2]
+
+        # Real Scheduler.schedule() handles both pre-admitted requests cleanly.
+        sched_out = sched.schedule()
+        assert sched_out.total_num_scheduled_tokens == 0
+        assert list(sched.kv_holding_waiting) == [req1, req2]
+
         admit_off.note_read(cond)
         assert getattr(cond, admit_off._WAIT_START) == 0
 
