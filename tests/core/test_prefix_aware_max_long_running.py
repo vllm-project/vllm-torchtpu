@@ -1291,3 +1291,30 @@ def test_long_srpt_reads_only_written_blocks_with_shared_prefixes(
     assert trace.reads_checked > 0
     assert trace.first_token_step["t0"] < trace.first_token_step["g0"]
     assert trace.first_token_step["l1"] < trace.first_token_step["g0"]
+
+
+@pytest.mark.parametrize("weight", ["0", "1"])
+def test_long_srpt_weight_puts_a_deep_cached_prompt_first(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch, weight: str
+) -> None:
+    monkeypatch.setenv("XCLIMB_PREFIX_AWARE_LONG_SRPT_WEIGHT", weight)
+    sched = _make_long_srpt_scheduler(model_dir, monkeypatch)
+    context = _prompt(60, 60_000)
+    arrivals = {
+        0: [_make_request("seed", context)],
+        20: [_make_request("giant", _prompt(1, 100_000))],
+        23: [
+            _make_request("deep", context + _prompt(2, 20_000)),
+            _make_request("cold", _prompt(3, 12_000)),
+        ],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    # 12K of 12K left orders ahead of 20K of 80K by tokens left alone, and
+    # behind it once the prompt length weighs in (12K/12K > 20K/80K).
+    deep_first = trace.first_token_step["deep"] < trace.first_token_step["cold"]
+    assert deep_first == (weight == "1")
+    # By fraction left (weight 1) the running giant is never passed by a cold
+    # prompt, which has all of its tokens left.
+    cold_first = trace.first_token_step["cold"] < trace.first_token_step["giant"]
+    assert cold_first == (weight == "0")
+    assert trace.computed["deep"] == 20_000

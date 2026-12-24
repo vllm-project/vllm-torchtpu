@@ -469,6 +469,7 @@ if TYPE_CHECKING:
     XCLIMB_SCHED_KV_PREFETCH_WAITING: int | None = None
     XCLIMB_PREFIX_AWARE_LONG_SRPT: bool = False
     XCLIMB_PREFIX_AWARE_LONG_SRPT_SLOTS: int = 3
+    XCLIMB_PREFIX_AWARE_LONG_SRPT_WEIGHT: float = 0.75
     XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD: bool = False
     XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S: str = ""
     TPU_FUSED_PROJECT_UV: bool = True
@@ -3181,14 +3182,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "XCLIMB_SCHED_KV_PREFETCH_WAITING"
     ),
     # Host-only, with TPU_PREFIX_AWARE_MAX_LONG_RUNNING: running long prefills
-    # take the step's long-prefill budget fewest prompt tokens left first, and
-    # a waiting long prompt with fewer uncached tokens than a running one has
-    # left is admitted beside it (core/prefix_aware_scheduler.py).
+    # take the step's long-prefill budget in order of prompt tokens left (see
+    # XCLIMB_PREFIX_AWARE_LONG_SRPT_WEIGHT), and a waiting long prompt that
+    # orders ahead of a running one is admitted beside it
+    # (core/prefix_aware_scheduler.py).
     "XCLIMB_PREFIX_AWARE_LONG_SRPT": env_bool("XCLIMB_PREFIX_AWARE_LONG_SRPT"),
     # Most long prefills XCLIMB_PREFIX_AWARE_LONG_SRPT lets hold KV blocks at
     # once, the ones it pauses included.
     "XCLIMB_PREFIX_AWARE_LONG_SRPT_SLOTS": env_nonnegative_int(
         "XCLIMB_PREFIX_AWARE_LONG_SRPT_SLOTS", 3
+    ),
+    # XCLIMB_PREFIX_AWARE_LONG_SRPT orders long prefills by prompt tokens left
+    # over prompt length to this power: 0 is shortest remaining first; higher
+    # values put prompts with a deeper cached context first.
+    "XCLIMB_PREFIX_AWARE_LONG_SRPT_WEIGHT": env_float(
+        "XCLIMB_PREFIX_AWARE_LONG_SRPT_WEIGHT", 0.75
     ),
     # Host-only: GLM producers register Stage-3 KV transfers ahead of the
     # forward (distributed/kv_transfer/tpu_connector.py).
