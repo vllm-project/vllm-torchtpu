@@ -88,6 +88,7 @@ def _create_scheduler(
     num_blocks: int = 11,
     enable_prefix_caching: bool = False,
     hash_additional_config: bool = False,
+    collect_stats: bool = True,
 ) -> Scheduler:
     _patch_vllm_abort_on_preemption()
     model_config = ModelConfig(
@@ -147,7 +148,7 @@ def _create_scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         block_size=BLOCK_SIZE,
-        collect_stats=True,
+        collect_stats=collect_stats,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
     # Connector transport is outside this file's contract. Detach the in-process
@@ -284,6 +285,24 @@ def test_last_request_finishes_from_zero_token_preemption_step(
     empty_step = scheduler.schedule()
     repeated = scheduler.update_from_output(empty_step, _runner_output([]))
     assert all(not batch.outputs for batch in repeated.values())
+
+
+def test_capacity_preemption_skips_preempted_event_when_collect_stats_false(
+    tiny_model: str,
+) -> None:
+    scheduler = _create_scheduler(tiny_model, num_blocks=6, collect_stats=False)
+    request = _request("no-stats", 80, client_index=2)
+    scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, _runner_output([request.request_id]))
+    terminal_step = scheduler.schedule()
+    outputs = scheduler.update_from_output(terminal_step, _runner_output([]))
+    terminal = outputs[2].outputs[0]
+    assert terminal.finish_reason == FinishReason.ERROR
+    assert not any(
+        event.type == EngineCoreEventType.PREEMPTED for event in (terminal.events or ())
+    )
 
 
 def test_decode_load_failure_and_capacity_terminal_compose_once(

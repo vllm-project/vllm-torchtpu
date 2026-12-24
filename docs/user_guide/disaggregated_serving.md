@@ -56,12 +56,12 @@ example:
 
 The hash block size and hash lookahead are non-negative token counts (both
 default to `0`). A zero block size disables alignment. For speculative decoding
-decoders that hash lookahead tokens (for example MTP/EAGLE, where vLLM derives
-`num_hash_lookahead_tokens` from `--speculative-config`, e.g. `1` for EAGLE/MTP
-and `0` without speculative decoding), set
+decoders that hash lookahead tokens (for example MTP/EAGLE), set
 `destination_num_hash_lookahead_tokens` to match the decoder's
-`num_hash_lookahead_tokens`. The legacy `destination_drop_eagle_block` option
-is no longer supported on vLLM v0.35+ and must be omitted or `false`.
+`num_hash_lookahead_tokens`. vLLM derives that value from
+`--speculative-config`, such as `1` for EAGLE/MTP and `0` without speculative
+decoding. The legacy `destination_drop_eagle_block` option is no longer
+supported on vLLM v0.35+ and must be omitted or `false`.
 
 Also set `TPU_RAIDEN_PREFIX_AWARE_LOAD=1` on the **decoder**. Because aligned
 handoffs produce the same prefix for repeated prompts or follow-ups in the same

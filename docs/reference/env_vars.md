@@ -92,6 +92,10 @@ Removed context-parallel variables. Startup fails while any of them is set:
 
 - `USE_TPU_PCP_MANAGER`: `PcpManager` is now always used when `--prefill-context-parallel-size > 1`; unset it. See [Context Parallelism](../user_guide/parallelism.md#5-context-parallelism-pcp-and-dcp).
 
+Removed speculative-decoding variables. Startup fails while any of them is set:
+
+- `VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP`: full-block EAGLE trailing-block dropping was replaced by lookahead block hashing in vLLM v0.35; unset it.
+
 ---
 
 ### Pipeline over several slices (`additional_config`)

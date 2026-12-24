@@ -842,7 +842,7 @@ class TestTPUConnector:
 
     @patch(f"{_MOD}.TPURaidenConnectorWorker")
     @patch(f"{_MOD}.TPURaidenConnectorScheduler")
-    def test_stage3_worker_connector_finds_mamba_groups_under_the_wrapper(
+    def test_stage3_worker_connector_finds_mamba_groups_in_kv_cache_group(
         self, mock_raiden_sched_cls, mock_raiden_worker_cls, raiden_pd_env
     ):
         """A worker's config can hold per-layer specs inside `KVCacheGroup`."""
@@ -7148,7 +7148,7 @@ def test_block_major_layout_reaches_the_qwen35_manifest(monkeypatch):
     assert seen["raw_tensors"] == tuple(runner.kv_cache_raw_tensors)
 
 
-def test_hybrid_admission_numbers_mamba_groups_under_the_wrapper(monkeypatch):
+def test_hybrid_admission_numbers_mamba_groups_in_kv_cache_group(monkeypatch):
     monkeypatch.setattr(
         tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"
     )

@@ -1259,6 +1259,12 @@ class TpuPlatform(Platform):
                 "USE_TPU_PCP_MANAGER has been removed; PcpManager is now always "
                 "used when --prefill-context-parallel-size > 1. Unset it."
             )
+        if "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP" in os.environ:
+            raise ValueError(
+                "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP has been removed; full-block "
+                "EAGLE trailing-block dropping was replaced by lookahead block "
+                "hashing in vLLM v0.35. Unset it."
+            )
         if envs.TPU_USE_ROUTING_MOE and envs.USE_MOE_FUSED_EP_KERNEL:
             raise ValueError(
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "

@@ -605,6 +605,32 @@ def test_split_spec_prefers_an_unsplit_group():
     assert spec is plain and kernel == 256
 
 
+def test_split_spec_ignores_unsplit_sliding_window_group():
+    """An unsplit sliding-window group is not a full-attention candidate, so
+    `_pool_attention_geometry` falls back to `stored_rows` of the split group."""
+    split, sw = _fa(512, tokens_per_state=2), _fa(128)
+    mamba = MambaSpec(block_size=256, shapes=((4, 128),), dtypes=(torch.bfloat16,))
+    cfg = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            _kv_group(["l0"], split),
+            KVCacheGroup.from_layers(
+                {"l1": SlidingWindowManager.layer_config(sw, sliding_window=64)}
+            ),
+            _kv_group(["m"], mamba),
+        ],
+    )
+    spec, _, kernel = _pool_attention_geometry(
+        cfg,
+        [[_group(0, split)], [_group(1, sw)]],
+        {0: 512, 1: 128},
+    )
+    assert spec is not sw
+    assert (spec.block_size, spec.tokens_per_state, kernel) == (256, 1, 256)
+    assert spec.page_size_bytes == split.page_size_bytes
+
+
 def test_unsplit_first_group_keeps_its_geometry():
     plain = _fa(256)
     spec, _, kernel = _pool_attention_geometry(

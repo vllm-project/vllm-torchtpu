@@ -51,7 +51,8 @@ the stock accounting, which charges blocks the runner never reads.
 ``check_runner_slot_groups`` guards the invariant this creates: a
 RunnerSlotMambaManager group has empty block-table rows, so its state must come
 from the runner's slot ids. (``RunnerSlotMambaSpec`` and
-``register_runner_slot_mamba_spec`` remain as a v0.34 compatibility shim.)
+``register_runner_slot_mamba_spec`` remain as deprecated symbol shims for
+external callers until removed in a follow-up.)
 
 Port of vllm-project/tpu-inference#3736.
 """

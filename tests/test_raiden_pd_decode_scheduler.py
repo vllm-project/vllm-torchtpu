@@ -194,9 +194,10 @@ def _build_decode_scheduler(
                 num_lookahead_tokens=1,
                 num_prefill_lookahead_tokens=1,
                 num_scheduled_spec_tokens=1,
-                num_hash_lookahead_tokens=0,
+                num_hash_lookahead_tokens=1,
             ),
         )
+        vllm_config.num_hash_lookahead_tokens = 1
     attention = FullAttentionManager.layer_config(
         AttentionSpec(
             block_size=BLOCK_SIZE,
@@ -235,7 +236,9 @@ def _build_decode_scheduler(
         )
     scheduler.connector = _FakeConsumerConnector()
     init_none_hash(sha256)
-    hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
+    hasher = get_request_block_hasher(
+        BLOCK_SIZE, sha256, vllm_config.num_hash_lookahead_tokens
+    )
     return scheduler, hasher
 
 

@@ -146,7 +146,10 @@ def native_cache_specs(cfg) -> dict[str, KVCacheLayerConfig]:
     def add_qsa(prefix):
         specs[prefix + ".self_attn"] = main
         specs.update(
-            {prefix + ".self_attn." + role: cfg for role, cfg in auxiliary.items()}
+            {
+                prefix + ".self_attn." + role: layer_cfg
+                for role, layer_cfg in auxiliary.items()
+            }
         )
 
     for index, layer_type in enumerate(t.layer_types):

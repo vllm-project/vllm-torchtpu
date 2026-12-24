@@ -1393,14 +1393,14 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
         if module is not None:
             module.resolve_kv_cache_block_sizes = patched_resolve
 
-    # Upstream _promote_local_kv_cache_specs asserts that all workers share a
-    # uniform KV cache spec across groups, raising ValueError when encountering
-    # heterogeneous layer configurations (e.g. hybrid attention/Mamba models,
-    # pure linear state layers, or disaggregated PCP configurations with
-    # per-group block sizing). We patch it to catch ValueError and return the
-    # unmodified kv_cache_spec dict so initialization falls back cleanly to the
-    # TPU hybrid/PCP cache coordinator without crashing or logging a false
-    # promotion warning.
+    # Upstream _promote_local_kv_cache_specs asserts that all workers share
+    # uniform KV cache layer configs across groups, raising ValueError when
+    # encountering heterogeneous layer configurations (e.g. hybrid
+    # attention/Mamba models, pure linear state layers, or disaggregated PCP
+    # configurations with per-group block sizing). We patch it to catch
+    # ValueError and return the unmodified layer_configs dict so initialization
+    # falls back cleanly to the TPU hybrid/PCP cache coordinator without
+    # crashing or logging a false promotion warning.
     original_promote = kv_cache_planning._promote_local_kv_cache_specs
     if not getattr(original_promote, "_tpu_hybrid_promote_patch", False):
 

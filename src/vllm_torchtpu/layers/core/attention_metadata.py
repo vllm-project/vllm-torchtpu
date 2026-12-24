@@ -586,7 +586,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                 # `num_speculative_blocks` (= window - 1) checkpoint blocks
                 # after the request's positional state block, so a mamba row
                 # is that much wider than the positional part alone. This
-                # mirrors `MambaSpec.max_num_blocks_per_req`, which the
+                # mirrors `MambaManager.max_num_blocks_per_req`, which the
                 # use_max_model_len branch above already gets for free.
                 # Without it the row stops short of the checkpoint group and
                 # `in_row` below silently redirects checkpoints to the null

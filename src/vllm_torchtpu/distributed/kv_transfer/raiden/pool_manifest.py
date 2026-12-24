@@ -53,7 +53,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm_torchtpu import envs as tpu_envs
-from vllm_torchtpu.core.kv_cache_compat import group_named_specs
+from vllm_torchtpu.core.kv_cache_compat import KVCacheGroupEntry, group_named_specs
 from vllm_torchtpu.gdn_pool_layout import (
     derive_pooled_gdn_state_layout,
     pooled_gdn_conv_state_bytes,
@@ -491,7 +491,7 @@ def gdn_state_unit_bytes(manifest: PoolManifest) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
-def _layer_spec_in_group(group: Any, layer_name: str) -> Any:
+def _layer_spec_in_group(group: KVCacheGroupEntry, layer_name: str) -> Any:
     """Look up `layer_name` in `group`'s per-layer spec map, or raise."""
     specs = group_named_specs(group)
     if layer_name not in specs:

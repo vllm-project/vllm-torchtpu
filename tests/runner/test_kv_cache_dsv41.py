@@ -785,7 +785,9 @@ def test_should_keep_shared_pools_disjoint_and_preserve_cow_and_zero_blocks_when
     runner = _make_manager_runner(vcfg, forward_ctx)
     runner.shared_kv_cache_layers = {"shared.l2.alias": "model.layers.2.attn"}
     runner.enforce_eager = False
-    cfg.kv_cache_groups[0].layer_names.append("shared.l2.alias")
+    cfg.kv_cache_groups[0].kv_cache_specs["shared.l2.alias"] = next(
+        iter(cfg.kv_cache_groups[0].kv_cache_specs.values())
+    )
 
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     allocator.bind_paged_caches(forward_ctx)

@@ -13,6 +13,8 @@
 # limitations under the License.
 """Actual native planner contracts without allocating model/checkpoint memory."""
 
+import copy
+import dataclasses
 from types import SimpleNamespace as NS
 
 import pytest
@@ -293,6 +295,18 @@ def test_native_groups_last_blocks_and_real_capacity(
     runner.may_reinitialize_input_batch = lambda *args: None
     runner._init_mamba_slot_pool = lambda slots: None
     runner.position_ids = torch.arange(16, dtype=torch.int32)
+    bad = copy.deepcopy(native)
+    non_fa_idx = next(
+        i
+        for i, g in enumerate(bad.kv_cache_groups)
+        if g.manager_config != FullAttentionManager.config()
+    )
+    bad.kv_cache_groups[non_fa_idx] = dataclasses.replace(
+        bad.kv_cache_groups[non_fa_idx],
+        manager_config=FullAttentionManager.config(),
+    )
+    with pytest.raises(ValueError, match="Unexpected native cache owner/spec"):
+        cache.initialize(bad)
     cache.initialize(native)
     rows = runner.max_num_reqs
     slots = torch.arange(1, rows + 1, dtype=torch.int32)
