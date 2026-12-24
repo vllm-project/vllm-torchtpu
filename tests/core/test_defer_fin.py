@@ -231,9 +231,15 @@ class TestDeferFin:
         defer_fin.note_wait(cond)
         assert freed == ["abort-1", "fin-1"]
 
+        # Re-added request id is flushed immediately on schedule() while an
+        # unrelated queued entry stays in PENDING and is freed later.
+        sched.update_from_output(SimpleNamespace(request_id="fin-keep"))
+        assert len(defer_fin.PENDING) == 2
         sched.requests["fin-2"] = object()
         sched.schedule()
         assert freed == ["abort-1", "fin-1", "fin-2"]
+        assert defer_fin.stats["readded"] == 1
+        assert len(defer_fin.PENDING) == 1
 
         sched.update_from_output(SimpleNamespace(request_id="fin-3"))
         spin_wait.register_wait_hooks(on_idle=defer_fin._on_idle)
@@ -245,7 +251,7 @@ class TestDeferFin:
                 q.get(block=True, timeout=0.001)
         finally:
             spin_wait.unregister_wait_hooks(on_idle=defer_fin._on_idle)
-        assert freed == ["abort-1", "fin-1", "fin-2", "fin-3"]
+        assert freed == ["abort-1", "fin-1", "fin-2", "fin-keep", "fin-3"]
 
         sched.update_from_output(SimpleNamespace(request_id="fin-stale"))
         for _ in range(defer_fin.MAX_LAG - 1):
@@ -306,14 +312,60 @@ class TestDeferFin:
         assert defer_fin.stats["reset"] == 1
         assert len(defer_fin.PENDING) == 0
 
-    def test_attach_declines_non_multiproc_executor(self):
-        eng = SimpleNamespace(
+    def test_attach_declines_disabled_non_multiproc_unsupported_sched_and_spinloop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_READ_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_IDLE_HOOKS", [])
+        orig_free = Scheduler._free_request_blocks
+        monkeypatch.setattr(Scheduler, "_free_request_blocks", orig_free)
+
+        # 1. Flag unset or False -> no-op.
+        for cfg in ({}, {DEFER_FIN_KEY: False}):
+            eng_off = SimpleNamespace(
+                vllm_config=SimpleNamespace(additional_config=cfg),
+                model_executor=object.__new__(MultiprocExecutor),
+                scheduler=SimpleNamespace(),
+            )
+            defer_fin.attach(eng_off)
+            assert spin_wait._WAIT_HOOKS == []
+            assert Scheduler._free_request_blocks is orig_free
+
+        # 2. Non-MultiprocExecutor -> refused.
+        eng_uni = SimpleNamespace(
             vllm_config=SimpleNamespace(additional_config={DEFER_FIN_KEY: True}),
             model_executor=object(),
+            scheduler=SimpleNamespace(),
         )
-        before = list(spin_wait._WAIT_HOOKS)
-        defer_fin.attach(eng)
-        assert before == spin_wait._WAIT_HOOKS
+        defer_fin.attach(eng_uni)
+        assert spin_wait._WAIT_HOOKS == []
+        assert Scheduler._free_request_blocks is orig_free
+
+        # 3. Unsupported prefill scheduler (checks free blocks before super().schedule).
+        for cls_name in ("SrptPrefillScheduler", "PrefillWaveScheduler"):
+            sched_cls = type(cls_name, (), {})
+            eng_sched = SimpleNamespace(
+                vllm_config=SimpleNamespace(additional_config={DEFER_FIN_KEY: True}),
+                model_executor=object.__new__(MultiprocExecutor),
+                scheduler=sched_cls(),
+            )
+            defer_fin.attach(eng_sched)
+            assert spin_wait._WAIT_HOOKS == []
+            assert Scheduler._free_request_blocks is orig_free
+
+        # 4. ensure_spin_wait_installed() returning False -> refused.
+        monkeypatch.setattr(spin_wait, "ensure_spin_wait_installed", lambda: False)
+        eng_spin = SimpleNamespace(
+            vllm_config=SimpleNamespace(additional_config={DEFER_FIN_KEY: True}),
+            model_executor=object.__new__(MultiprocExecutor),
+            scheduler=SimpleNamespace(),
+        )
+        defer_fin.attach(eng_spin)
+        assert spin_wait._WAIT_HOOKS == []
+        assert spin_wait._READ_HOOKS == []
+        assert spin_wait._IDLE_HOOKS == []
+        assert Scheduler._free_request_blocks is orig_free
 
     def test_attach_multiproc_installs_hooks_idempotently_and_wraps_bound_methods(
         self, monkeypatch: pytest.MonkeyPatch

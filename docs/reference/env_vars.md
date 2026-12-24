@@ -61,7 +61,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 Host-only engine-core scheduling switches (all `bool`, off by default, excluded from the compile cache key via `HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`):
 
-- `tpu_defer_fin`: Defers finished-request KV block frees out of `Scheduler.update_from_output` into engine-core message-queue waits, flushing before idle, before `reset_prefix_cache`, on `allocate_slots` pressure, or within 2 schedules. Refused (falls back to stock vLLM with a warning) when `VLLM_USE_SPINLOOP_EXT` is enabled or `model_executor` is not a `MultiprocExecutor` (e.g. `uni` or Ray). Becomes default once high-concurrency decode benchmarks confirm lower inter-step latency with zero extra preemptions.
+- `tpu_defer_fin`: Defers finished-request KV block frees out of `Scheduler.update_from_output` into engine-core message-queue waits, flushing before idle, before `reset_prefix_cache`, on `allocate_slots` pressure, or within 2 schedules. Refused (falls back to stock vLLM with a warning) when `VLLM_USE_SPINLOOP_EXT` is enabled, `model_executor` is not a `MultiprocExecutor` (e.g. `uni` or Ray), or the scheduler is `SrptPrefillScheduler` / `PrefillWaveScheduler` (which read free block counts before `super().schedule()`). Becomes default once high-concurrency decode benchmarks confirm lower inter-step latency with zero extra preemptions.
 
 ---
 
