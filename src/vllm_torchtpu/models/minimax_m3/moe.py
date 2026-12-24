@@ -30,8 +30,9 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.kernels.megablox import tc_combine
-from vllm_torchtpu.layers.adapter import moe_permute
+from vllm_torchtpu.layers.adapter import fused_moe_ep, moe_permute, moe_routing
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3 import sp_local_shared
 from vllm_torchtpu.models.minimax_m3.kernels import e4m3_words_matmul
 
 logger = init_logger(__name__)
@@ -104,7 +105,8 @@ class MiniMaxM3MLP(nn.Module):
             reduce_results=reduce_results,
             prefix=f"{prefix}.down_proj",
         )
-        limit, alpha, beta = swiglu_params(config)
+        self.swiglu = swiglu_params(config)
+        limit, alpha, beta = self.swiglu
         self.act_fn = SiluAndMulWithClamp(swiglu_limit=limit, alpha=alpha, beta=beta)
 
     def forward(self, x: Rows | list[Rows]) -> torch.Tensor:
@@ -202,6 +204,9 @@ class MiniMaxM3MoE(nn.Module):
         # reduce-scatter ops are built: (local expert slots, native experts,
         # shared Ks, shared down weight dtype).
         self._combine_rs_shape: tuple | None = None
+        # Set by `arm_sp_ep`: (the fused EP op SP steps run, the layer's
+        # native experts and expert slots per rank) (`sp_ep`).
+        self._sp_ep: tuple | None = None
 
     def forward(
         self,
@@ -479,6 +484,81 @@ class MiniMaxM3MoE(nn.Module):
         )
         return True
 
+    def arm_sp_ep(self) -> str | None:
+        """TPU_MINIMAX_M3_SP_EP_MOE, outside a traced forward: replicate the
+        shared expert (`sp_local_shared.prepare`) and build the fused EP op
+        `sp_ep` runs; returns why not (the layer then keeps its SP path)."""
+        from vllm_torchtpu.layers.adapter import mkb_layout, moe_redundant
+
+        routed = self.experts.routed_experts
+        if not self._shared_in_combine_layer():
+            return "not a shared-in-combine layer (TPU_MINIMAX_M3_SHARED_IN_COMBINE)"
+        if routed._experts_start is None:
+            return "no expert parallelism"
+        if getattr(routed, "_perm_logical_to_physical", None) is not None and not (
+            getattr(routed, "_perm_router", False)
+        ):
+            # A permuted layer whose router still emits logical ids would
+            # need the per-step id gather (`moe_permute.to_physical`).
+            return "the router emits logical ids of a permuted layer"
+        if mkb_layout.ep_row(routed) is not None:
+            return "the experts are MK backbone [L, ...] stacks"
+        op = fused_moe_ep.prebuild_fused_moe_ep_sp(
+            routed, routed.quant_method._tpu_activation_str
+        )
+        if op is None:
+            return "prebuild_fused_moe_ep_sp refused (logged above)"
+        why = sp_local_shared.prepare(self.shared_experts, self.shared_experts.swiglu)
+        if why is not None:
+            return f"the shared expert cannot be replicated: {why}"
+        slots = int(mkb_layout.ep_operands(routed)[0].shape[-3])
+        native = moe_redundant.native_experts(routed) or slots
+        self._sp_ep = (op, native, slots)
+        return None
+
+    def sp_ep_applies(self, num_tokens: int, num_rows: int) -> bool:
+        """Whether an SP step of ``num_tokens`` (``num_rows`` per rank) runs
+        `sp_ep`. Reads no tensor."""
+        return (
+            self._sp_ep is not None
+            and num_tokens >= envs.TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS
+            and sp_local_shared.supported(self.shared_experts, num_rows)
+        )
+
+    def sp_ep(
+        self,
+        q8: torch.Tensor,
+        row_scale: torch.Tensor,
+        residual: torch.Tensor,
+        ep_rows: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(``residual`` plus the shared expert's output, the routed experts'
+        sum) for this rank's own rows of an SP step (`sp_ep_applies`), from
+        its e4m3 rows ``q8`` [T / TP, H], their f32 scales [T / TP, 1] and the
+        same rows as the fused EP kernel gathers them, ``ep_rows``
+        [T / TP, H / 128, 128] (`sp_norm.ep_rows_shape`). The shared expert
+        runs on these rows from its replicated copy (`sp_local_shared`), and
+        the fused EP kernel computes the routed sum where the experts live
+        and returns each row to its owner: no FFN row all-gather, combine or
+        output reduce-scatter.
+
+        Routing is the step's own (`moe_routing.route` on these rows, as
+        TPU_MINIMAX_M3_SP_LOCAL_ROUTE routes them); every pick goes to the
+        expert's native slot, as `moe_redundant.to_physical` sends a step of
+        more than its MAX_ROUTES routes."""
+        op, native, slots = self._sp_ep
+        routed = self.experts.routed_experts
+        x = _dequant((q8, row_scale))
+        router_logits = self._router_logits(x)
+        residual = sp_local_shared.shared_residual(
+            self.shared_experts, q8, row_scale, residual
+        )
+        _, ids = moe_routing.route(routed, x, router_logits)
+        gating, slot_ids = _slot_routing(router_logits, ids, native, slots)
+        return residual, fused_moe_ep.fused_moe_ep_sp(
+            op, routed, ep_rows, row_scale, gating, slot_ids
+        )
+
     def combine_rs_armed(self, num_tokens: int, hidden: int, tp_ranks):
         """The armed qar_reduce_scatter record (`pallas_all_reduce`) when this
         layer's SP step of ``num_tokens`` gathered rows runs its combine
@@ -511,6 +591,62 @@ class MiniMaxM3MoE(nn.Module):
         ):
             return None
         return armed
+
+
+def _slot_routing(
+    router_logits: torch.Tensor, ids: torch.Tensor, native: int, slots: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(gating [T, EP * slots], slot ids [T, K]) for the fused EP kernel from
+    the router's logits [T, EP * native] and picks [T, K] (physical expert
+    ids): under redundant experts (`moe_redundant`) each rank's slots are its
+    native experts then its replica slots; the picks go to the native
+    copies, so the replica columns get -inf."""
+    ids = ids.to(torch.int32)
+    if native == slots:
+        return router_logits, ids
+    tokens, experts = router_logits.shape
+    ep = experts // native
+    gating = nn.functional.pad(
+        router_logits.view(tokens, ep, native),
+        (0, slots - native),
+        value=float("-inf"),
+    ).view(tokens, ep * slots)
+    return gating, (ids // native) * slots + ids % native
+
+
+def arm_sp_ep(model: nn.Module) -> int:
+    """TPU_MINIMAX_M3_SP_EP_MOE: arm every MoE layer's fused EP SP step
+    (`MiniMaxM3MoE.arm_sp_ep`), logging why for the layers it refuses;
+    returns the count armed. Needs TPU_MINIMAX_M3_SP_LOCAL_SHARED."""
+    layers = [m for m in model.modules() if isinstance(m, MiniMaxM3MoE)]
+    if not layers:
+        return 0
+    if not sp_local_shared.enabled():
+        logger.warning(
+            "TPU_MINIMAX_M3_SP_EP_MOE not armed: needs TPU_MINIMAX_M3_SP_LOCAL_SHARED"
+        )
+        return 0
+    refused: dict[str, int] = {}
+    for layer in layers:
+        why = layer.arm_sp_ep()
+        if why is not None:
+            refused[why] = refused.get(why, 0) + 1
+    count = len(layers) - sum(refused.values())
+    if refused:
+        logger.warning(
+            "TPU_MINIMAX_M3_SP_EP_MOE refused on %d of %d MoE layers: %s",
+            len(layers) - count,
+            len(layers),
+            refused,
+        )
+    logger.info(
+        "TPU_MINIMAX_M3_SP_EP_MOE: fused EP SP MoE armed on %d of %d MoE layers "
+        "(steps of >= %d tokens)",
+        count,
+        len(layers),
+        envs.TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS,
+    )
+    return count
 
 
 def arm_combine_rs(model: nn.Module) -> int:

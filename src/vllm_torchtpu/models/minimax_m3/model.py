@@ -103,6 +103,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self._add_norm_quant_words = get_add_norm_quant_op(
                     config.rms_norm_eps, words=True
                 )
+            if self.is_moe_layer and envs.TPU_MINIMAX_M3_SP_EP_MOE:
+                self._add_norm_quant_ep = get_add_norm_quant_op(
+                    config.rms_norm_eps, ep_rows=True
+                )
         self._decode_add_norm = None
         if envs.TPU_MINIMAX_M3_DECODE_ADD_NORM:
             decode_add_norm.validate_spec()
@@ -470,6 +474,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         piece-major order and its output is reduce-scattered per piece."""
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         tp = self.tp_size
+        if self.is_moe_layer and ffn.sp_ep_applies(shard.shape[0] * tp, shard.shape[0]):
+            # Each rank's own e4m3 rows in, its own rows' output back: the
+            # fused EP kernel moves the rows (`MiniMaxM3MoE.sp_ep`).
+            shard, q, scale, ep_rows = self._norm_rows(shard, update)
+            return ffn.sp_ep(q, scale, shard, ep_rows)
         n = (
             _ffn_pieces(shard.shape[0], tp)
             if envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES or _ag_pieces_on()
@@ -526,6 +535,23 @@ class MiniMaxM3DecoderLayer(nn.Module):
         with token_padding.padding_of_rows(rows):
             out = ffn(gathered)
         return shard, torch.cat([_reduce_scatter_rows(o) for o in out.chunk(n)])
+
+    def _norm_rows(
+        self, shard: torch.Tensor, update: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(shard + update, the post-attention norm's e4m3 rows of it, their
+        f32 scales, the rows again in `sp_norm.ep_rows_shape` for the fused
+        EP kernel's all-gather), un-gathered: one fused pass writes all four
+        where `_norm_quant` would fuse."""
+        norm = self.post_attention_layernorm
+        if (
+            update is not None
+            and envs.TPU_MINIMAX_M3_SP_FUSED_NORM
+            and _fits_sp_norm(shard)
+        ):
+            return self._add_norm_quant_ep(shard, update, norm_hoist.gemma_weight(norm))
+        shard, q, scale = self._norm_quant(norm, shard, update)
+        return shard, q, scale, q.view(sp_norm.ep_rows_shape(*q.shape))
 
     def _norm_gather_pieces(
         self,

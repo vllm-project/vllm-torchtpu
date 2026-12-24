@@ -8104,6 +8104,13 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.models.minimax_m3 import moe as minimax_m3_moe
 
             minimax_m3_moe.arm_combine_rs(self.model)
+        if envs.TPU_MINIMAX_M3_SP_EP_MOE:
+            # After the Pallas all-reduce (the op runs over its rank-ordered
+            # mesh) and before the KV pool is sized (the shared expert's
+            # replicated copy is allocated here).
+            from vllm_torchtpu.models.minimax_m3 import moe as minimax_m3_moe
+
+            minimax_m3_moe.arm_sp_ep(self.model)
         if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR > 0:
             from vllm_torchtpu.models.minimax_m3 import residual_ar
 
