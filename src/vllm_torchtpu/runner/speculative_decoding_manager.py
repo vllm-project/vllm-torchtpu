@@ -90,10 +90,11 @@ class SpeculativeDecodingManager:
             tuple[list[torch.Tensor], list[int], torch.Event | None, list[str]] | None
         ) = None
         self.spec_token_ids: dict[str, list[int]] = {}
-        # Content-keyed cache for get_spec_decode_metadata: 7 of its 8 device
-        # tensors are pure functions of (num_draft_tokens,
+        # Content-keyed cache for get_spec_decode_metadata: the 6 index and
+        # shape device tensors are pure functions of (num_draft_tokens,
         # cu_num_scheduled_tokens, padded_num_reqs), which repeat every decode
-        # step at steady state. Only draft_token_ids carries per-step values.
+        # step at steady state. Only draft_token_ids and draft_flags carry
+        # per-step values and are rebuilt on every hit.
         self._meta_cache_key: tuple | None = None
         self._meta_cache: SpecDecodeMetadata | None = None
         # (logits_indices, target_logits_indices, padded_logits_length) from

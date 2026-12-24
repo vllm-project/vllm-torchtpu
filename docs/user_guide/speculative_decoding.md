@@ -244,7 +244,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 
 ## 5. Grammar-as-a-Drafter (GaaD)
 
-Grammar-as-a-Drafter (GaaD) accelerates structured outputs (JSON schemas, regex, or EBNF grammars via `xgrammar`) by letting the grammar act as a drafter. When a request's grammar uniquely forces the next token sequence, the scheduler plans those grammar-forced tokens directly into the request's speculative draft row—either paired with another drafter (`"mtp"`, `"eagle3"`, `"dflash"`, `"dspark"`, `"ngram"`, `"suffix"`) or standalone with `"method": "gaad"`.
+Grammar-as-a-Drafter (GaaD) accelerates structured outputs (JSON schemas, regex, or EBNF grammars via `xgrammar`) by letting the grammar act as a drafter. When a request's grammar uniquely forces the next token sequence, the scheduler plans those grammar-forced tokens directly into the request's speculative draft row—either paired with another drafter (`"mtp"`, `"eagle3"`, `"dflash"`, `"dspark"`, `"ngram"`) or standalone with `"method": "gaad"`.
 
 ### Combined with a Drafter
 
