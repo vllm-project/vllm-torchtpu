@@ -35,8 +35,39 @@ import torch.nn as nn
 GLM_LOOP_REQUIRED_INDEX_TOPK = 2048
 GLM_LOOP_WINDOW_GRANULARITY = 128
 
+# vLLM counts effective slots. Each middle stage owns both visits to
+# the same physical layers so it can reuse its weights and index tables.
+_GLM_LOOP_PP4_PHASES = {
+    18: (
+        ((0, 1, 2, 3),),
+        ((4, 5), (10, 11)),
+        ((6, 7, 8, 9), (12, 13, 14, 15)),
+        ((16, 17),),
+    ),
+    106: (
+        (tuple(range(26)),),
+        (tuple(range(26, 40)), tuple(range(54, 68))),
+        (tuple(range(40, 54)), tuple(range(68, 82))),
+        (tuple(range(82, 106)),),
+    ),
+}
+
+
+def glm_loop_pp4_phases(
+    rank: int, effective_layers: int
+) -> tuple[tuple[int, ...], ...]:
+    """Return effective slots in execution order on one folded stage."""
+    return _GLM_LOOP_PP4_PHASES[effective_layers][rank]
+
+
+def glm_loop_pp4_partition(effective_layers: int) -> tuple[int, ...]:
+    return tuple(
+        sum(map(len, phases)) for phases in _GLM_LOOP_PP4_PHASES[effective_layers]
+    )
+
+
 _LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
-_GATE_RE = re.compile(r"^loop_region_gate_1_(\d+)\.(weight|bias)$")
+_GATE_RE = re.compile(r"^(?:model\.)?loop_region_gate_1_(\d+)\.(weight|bias)$")
 _EXCLUSION_LAYER_RE = re.compile(r"^(model\.)?(language_model\.)?layers\.(\d+)(\..*)?$")
 
 

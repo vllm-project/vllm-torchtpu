@@ -28,7 +28,7 @@ adding:
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -67,8 +67,11 @@ from vllm_torchtpu.models.vllm.glm_loop.layout import (
     check_glm_loop_gate_weights,
     compute_glm_loop_damp_beta,
     expand_glm_loop_config,
+    glm_loop_pp4_partition,
+    glm_loop_pp4_phases,
     remap_glm_loop_weight_name,
 )
+from vllm_torchtpu.utils import fresh_buffer
 
 
 def _normalize_positions(positions: torch.Tensor) -> torch.Tensor:
@@ -309,6 +312,34 @@ class _GlmLoopSlotBuilder:
             self.slot_buffers[slot] = buffer
         return layer
 
+    def build_pp4(self, rank: int, prefix: str) -> tuple[int, int, nn.ModuleList]:
+        """Map vLLM's contiguous local allocation to real, noncontiguous slots."""
+        phases = glm_loop_pp4_phases(rank, self.layout.effective_layers)
+        slots = tuple(i for phase in phases for i in phase)
+        offset = sum(glm_loop_pp4_partition(self.layout.effective_layers)[:rank])
+
+        def build_local(prefix: str) -> nn.Module:
+            base, index = prefix.rsplit(".", 1)
+            slot = slots[int(index) - offset]
+            return self.build(f"{base}.{slot}")
+
+        start, end, layers = make_layers(
+            self.layout.effective_layers, build_local, prefix=prefix
+        )
+        if (start, end) != (offset, offset + len(slots)):
+            raise ValueError("Inconsistent GLM Loop PP4 layer partition")
+        # Keep both named_parameters() and PP missing-weight detection in the
+        # checkpoint's effective-slot namespace, including the gaps.
+        local = {slot: layers[start + i] for i, slot in enumerate(slots)}
+        return (
+            start,
+            end,
+            nn.ModuleList(
+                local[i] if i in local else PPMissingLayer()
+                for i in range(self.layout.effective_layers)
+            ),
+        )
+
 
 @support_torch_compile(
     dynamic_arg_dims={
@@ -359,9 +390,28 @@ class GlmLoopModel(DeepseekV2Model):
             layout=layout,
             shared_buffer=self.topk_indices_buffer,
         )
-        self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers, slot_builder.build, prefix=f"{prefix}.layers"
-        )
+        self.pp4_phases: tuple[tuple[int, ...], ...] = ()
+        self.pp4_boundary_topk: torch.Tensor | None = None
+        pp = get_pp_group()
+        if pp.world_size == 4:
+            rank = pp.rank_in_group
+            self.pp4_phases = glm_loop_pp4_phases(rank, layout.effective_layers)
+            self.start_layer, self.end_layer, self.layers = slot_builder.build_pp4(
+                rank, f"{prefix}.layers"
+            )
+            # Stage 2 starts on shared indexers and consumes the incoming
+            # table via topk_indices_buffer. Only stage 1 has the producer.
+            if rank == 1:
+                # The final slot aliases the most recent full indexer on this visit.
+                self.pp4_boundary_topk = slot_builder.slot_buffers[
+                    self.pp4_phases[0][-1]
+                ]
+            if len(self.pp4_phases) == 2:
+                self.prefix = f"{self.prefix}.pp{rank}_cycle0"
+        else:
+            self.start_layer, self.end_layer, self.layers = make_layers(
+                config.num_hidden_layers, slot_builder.build, prefix=f"{prefix}.layers"
+            )
         # Keep non-parameter references to per-anchor buffers alive.
         self._cycle0_topk_buffers = list(
             {id(b): b for b in slot_builder.slot_buffers.values()}.values()
@@ -418,6 +468,37 @@ class GlmLoopModel(DeepseekV2Model):
         # Next layer may mutate residual in place; clone to protect cycle_input.
         return hidden_states.clone(), None
 
+    def _run_pp4_phase(
+        self,
+        positions: torch.Tensor,
+        inputs: IntermediateTensors,
+        phase: int,
+    ) -> IntermediateTensors:
+        """One local visit. The same stage opens both gates, but only closes gate 0."""
+        hidden = inputs["hidden_states"]
+        residual = inputs["residual"]
+        state = (
+            _GlmLoopState(inputs["cycle_input"], inputs["beta"].reshape(-1, 1))
+            if phase == 1
+            else _GlmLoopState()
+        )
+        slots = self.pp4_phases[phase]
+        if slots[0] in self.loop_layout.cycle_starts:
+            hidden, residual = self._enter_region(slots[0], hidden, residual, state)
+        positions = _normalize_positions(positions)
+        for slot in slots:
+            hidden, residual = self.layers[slot](positions, hidden, residual)
+
+        if slots[-1] + 1 == self.loop_layout.first_coda_slot:
+            hidden, _ = self._enter_region(slots[-1] + 1, hidden, residual, state)
+            residual = torch.zeros_like(hidden)
+        assert residual is not None
+        result = {"hidden_states": hidden, "residual": residual}
+        if state.cycle_input is not None:
+            assert state.beta is not None
+            result.update(cycle_input=state.cycle_input, beta=state.beta)
+        return IntermediateTensors(result)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -425,6 +506,9 @@ class GlmLoopModel(DeepseekV2Model):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        if len(self.pp4_phases) == 2:
+            assert intermediate_tensors is not None
+            return self._run_pp4_phase(positions, intermediate_tensors, 0)
         positions_1d = _normalize_positions(positions)
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -476,6 +560,26 @@ class GlmLoopModel(DeepseekV2Model):
         return hidden_states
 
 
+@support_torch_compile(dynamic_arg_dims={"positions": 0, "intermediate_tensors": 0})
+class _GlmLoopSecondPhase(nn.Module):
+    """A distinct compile wrapper: the first trace fixes the slot sequence."""
+
+    backbone: GlmLoopModel
+
+    def __init__(
+        self, *, vllm_config: VllmConfig, prefix: str, backbone: GlmLoopModel
+    ) -> None:
+        super().__init__()
+        self.prefix = prefix
+        # Keep one owner for weight loading and module traversal.
+        self.__dict__["backbone"] = backbone
+
+    def forward(
+        self, positions: torch.Tensor, intermediate_tensors: IntermediateTensors
+    ) -> IntermediateTensors:
+        return self.backbone._run_pp4_phase(positions, intermediate_tensors, 1)
+
+
 class GlmLoopForCausalLM(DeepseekV2ForCausalLM):
     """Text-only GLM-5.4 CausalLM with physical->logical weight remapping."""
 
@@ -502,6 +606,14 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM):
         self.model = self.model_cls(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        self.second_phase = None
+        if len(self.model.pp4_phases) == 2:
+            rank = get_pp_group().rank_in_group
+            self.second_phase = _GlmLoopSecondPhase(
+                vllm_config=vllm_config,
+                prefix=maybe_prefix(prefix, f"model.pp{rank}_cycle1"),
+                backbone=self.model,
+            )
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
@@ -516,6 +628,47 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM):
             self.model.make_empty_intermediate_tensors
         )
         self.set_moe_parameters()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        *,
+        loop_exchange: Callable[[IntermediateTensors], IntermediateTensors]
+        | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        first = self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if self.second_phase is None:
+            return first
+
+        assert isinstance(first, IntermediateTensors)
+        table = self.model.pp4_boundary_topk
+        if table is not None:
+            # Own the outgoing rows independently of the next indexer's donation.
+            first["boundary_topk"] = fresh_buffer(
+                table[: first["hidden_states"].shape[0]]
+            )
+        if loop_exchange is not None:
+            second = loop_exchange(first)
+        else:
+            # Local profiling and warmup have no peer. Exercise both graphs
+            # with the same argument structure as the real return trip.
+            hidden = first["hidden_states"] + first["residual"]
+            second = IntermediateTensors(
+                {
+                    "hidden_states": hidden,
+                    "residual": torch.zeros_like(hidden),
+                    "cycle_input": first["cycle_input"]
+                    if table is not None
+                    else torch.zeros_like(hidden),
+                    "beta": first["beta"]
+                    if table is not None
+                    else hidden.new_zeros((hidden.shape[0],)),
+                }
+            )
+        return self.second_phase(positions, second)
 
     def set_moe_parameters(self) -> None:
         self.num_expert_groups = getattr(self.config, "n_group", 1)

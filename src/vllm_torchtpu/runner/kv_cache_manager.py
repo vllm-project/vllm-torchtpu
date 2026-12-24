@@ -49,6 +49,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     FullAttentionSpec,
     KVCacheConfig,
+    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -97,6 +98,7 @@ from vllm_torchtpu.layers.adapter.attention import (
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -912,7 +914,19 @@ class KVCacheManager:
         # Layouts that cannot share a packed pool need separate native arrays;
         # identical geometries can still share an array across
         # groups because each block ID belongs to only one group at a time.
-        groups = get_kv_cache_groups(self.runner.vllm_config, kv_cache_specs.copy())
+        config = self.runner.vllm_config
+        if (
+            getattr(self.runner, "_glm_loop_pp", False) is True
+            and GlmLoopKVCacheOptions.from_vllm_config(config).swa
+        ):
+            # The outer stages have no local SWA layers. Grouping them alone
+            # would leave small indexer pages unpadded and force vLLM's global
+            # planner to allocate full attention for the middle stages too.
+            groups = [
+                KVCacheGroupSpec([name], spec) for name, spec in kv_cache_specs.items()
+            ]
+        else:
+            groups = get_kv_cache_groups(config, kv_cache_specs.copy())
         if len(groups) <= 1:
             return kv_cache_specs
         native_pages = {}

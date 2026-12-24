@@ -25,9 +25,11 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.glm_loop.layout import (
+    GLM_LOOP_REQUIRED_INDEX_TOPK,
     GLM_LOOP_WINDOW_GRANULARITY,
     _expand_quantization_exclusions,
     expand_glm_loop_config,
+    glm_loop_pp4_partition,
 )
 
 if TYPE_CHECKING:
@@ -304,6 +306,82 @@ def _strip_text_only_mrope_section(text_config: Any) -> None:
             setattr(text_config, attr, updated)
 
 
+def _verify_folded_pipeline(vllm_config: VllmConfig) -> None:
+    """Keep each TP1/PP4 replica on one host, with two replicas per host."""
+    parallel = vllm_config.parallel_config
+    hf = vllm_config.model_config.hf_text_config
+    shape = (
+        hf.loop_prelude_layers,
+        hf.loop_layers,
+        hf.loop_cycles,
+        hf.loop_coda_layers,
+    )
+    pattern = hf.index_topk_pattern
+    crop = (
+        shape == (4, 6, 2, 2)
+        and hf.num_hidden_layers == 18
+        and pattern == "FFFSFSSSFSSSSSSSFS"
+        and vllm_config.load_config.load_format == "dummy"
+        and parallel.data_parallel_size == 2
+    )
+    # Only the 1 -> 2 edge carries a Top-K table. All other regions
+    # must start with a local producer on the first visit.
+    full = (
+        shape == (26, 28, 2, 24)
+        and hf.num_hidden_layers == 106
+        and len(pattern) == 106
+        and all(pattern[i] == "F" for i in (0, 26, 82))
+        and pattern[54:82] == "S" * 28
+        and parallel.data_parallel_size == 4
+    )
+    if (
+        not (crop or full)
+        or hf.loop_swa_window != GLM_LOOP_WINDOW_GRANULARITY
+        or hf.index_topk != GLM_LOOP_REQUIRED_INDEX_TOPK
+        or parallel.pipeline_parallel_size != 4
+        or parallel.tensor_parallel_size != 1
+        or not parallel.enable_expert_parallel
+        or parallel.decode_context_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.nnodes != 1
+        or parallel.data_parallel_size_local != 2
+    ):
+        raise NotImplementedError(
+            "GLM Loop PP4 requires the 12-layer dummy crop (DP2) or 78-layer "
+            "model (DP4, full indexers at slots 0/26/82), local DP2, TP1, EP, "
+            "DCP1, PCP1, SWA-128 and Top2048."
+        )
+    if envs.TPU_PP_HANDOFF_DEPTH not in (1, 2):
+        raise ValueError("GLM Loop PP4 supports TPU_PP_HANDOFF_DEPTH=1 or 2.")
+    if envs.TPU_PARALLEL_PRECOMPILE or envs.TPU_PRECOMPILE_PEER_REPLAY:
+        raise NotImplementedError(
+            "GLM Loop PP4 needs matching forward order on all stages. Set "
+            "TPU_PARALLEL_PRECOMPILE=0 and TPU_PRECOMPILE_PEER_REPLAY=0."
+        )
+    scheduler = vllm_config.scheduler_config
+    if (
+        vllm_config.speculative_config is not None
+        or vllm_config.kv_transfer_config is not None
+        or scheduler.async_scheduling
+        or not scheduler.enable_chunked_prefill
+        or scheduler.max_num_batched_tokens != 1024
+    ):
+        raise NotImplementedError(
+            "GLM Loop PP4 requires synchronous 1024-token chunked prefill "
+            "without speculative decoding or KV transfer."
+        )
+    # vLLM accounts for execution slots. The folded model co-locates the
+    # two visits to each middle stage.
+    from vllm.distributed.utils import get_pp_indices
+
+    pp = parallel.pipeline_parallel_size
+    bounds = (get_pp_indices(hf.num_hidden_layers, i, pp) for i in range(pp))
+    partition = glm_loop_pp4_partition(hf.num_hidden_layers)
+    if tuple(end - start for start, end in bounds) != partition:
+        expected = ",".join(map(str, partition))
+        raise ValueError(f"GLM Loop PP4 requires VLLM_PP_LAYER_PARTITION={expected}.")
+
+
 class TPUGlmLoopConfig(VerifyAndUpdateConfig):
     """Expands physical 78 layers -> 106 slots and checks TPU constraints."""
 
@@ -329,11 +407,8 @@ class TPUGlmLoopConfig(VerifyAndUpdateConfig):
         # Validate additional_config.loop_kv_cache_swa early.
         GlmLoopKVCacheOptions.from_vllm_config(vllm_config)
 
-        parallel_config = vllm_config.parallel_config
-        if parallel_config.pipeline_parallel_size != 1:
-            raise NotImplementedError(
-                "GLM-5.4 Day-0 Route A on TPU requires pipeline_parallel_size=1."
-            )
+        if vllm_config.parallel_config.pipeline_parallel_size != 1:
+            _verify_folded_pipeline(vllm_config)
         # Upstream vLLM's GPU ParallelConfig.use_sequence_parallel_moe property
         # transiently returns True for DP>1 + TP>1 + EP before TPU's
         # _patch_sequence_parallel_moe_admission() disables it. Gate on the TPU
