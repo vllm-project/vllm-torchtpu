@@ -187,7 +187,9 @@ def test_tier_config_hook_runs_the_tiers_config():
 @pytest.mark.usefixtures("_registries")
 def test_tier_config_hook_retargets_the_mtp_draft():
     draft = SimpleNamespace(hf_config=SimpleNamespace(architectures=["Qwen4ExpMTP"]))
-    spec = SimpleNamespace(draft_model_config=draft, update_arch_=mock.Mock())
+    spec = SimpleNamespace(
+        method="mtp", draft_model_config=draft, update_arch_=mock.Mock()
+    )
     cfg = _config(_ARCH, _WITH_PLAN, spec)
     with mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config"):
         MODELS_CONFIG_MAP[_ARCH].verify_and_update_config(cfg)
@@ -196,12 +198,44 @@ def test_tier_config_hook_retargets_the_mtp_draft():
 
 
 def test_retarget_leaves_other_drafts_alone():
-    for archs in (["SomeEagle3"], ["Qwen4ExpExperimentalMTP"]):
+    # A non-MTP method is rejected later by validate_mtp_config.
+    for method, archs in (
+        ("eagle3", ["SomeEagle3"]),
+        ("mtp", ["Qwen4ExpExperimentalMTP"]),
+    ):
         draft = SimpleNamespace(hf_config=SimpleNamespace(architectures=list(archs)))
-        spec = SimpleNamespace(draft_model_config=draft, update_arch_=mock.Mock())
+        spec = SimpleNamespace(
+            method=method, draft_model_config=draft, update_arch_=mock.Mock()
+        )
         pkg._retarget_mtp_draft(_config(_ARCH, _WITH_PLAN, spec))
         assert draft.hf_config.architectures == archs
         spec.update_arch_.assert_not_called()
+
+
+@pytest.mark.usefixtures("_registries")
+@pytest.mark.parametrize(
+    "draft_archs",
+    [["Eagle3LlamaForCausalLM"], ["Qwen4MoeForCausalLM"], None],
+    ids=["separate-draft-model", "qwen4-moe-draft", "draft-is-target-config"],
+)
+def test_tier_config_hook_rejects_an_mtp_draft_that_is_not_the_tiers(draft_archs):
+    """method='mtp' whose draft is not the checkpoint's Qwen4ExpMTP fails at
+    startup instead of loading on the shared proposer."""
+    cfg = _config(_ARCH, _WITH_PLAN)
+    if draft_archs is None:
+        cfg.model_config.hf_config = SimpleNamespace(architectures=[_ARCH])
+        draft = cfg.model_config
+    else:
+        draft = SimpleNamespace(hf_config=SimpleNamespace(architectures=draft_archs))
+    cfg.speculative_config = SimpleNamespace(
+        method="mtp", draft_model_config=draft, update_arch_=mock.Mock()
+    )
+    with (
+        mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config"),
+        pytest.raises(ValueError, match="needs the checkpoint's own Qwen4ExpMTP"),
+    ):
+        MODELS_CONFIG_MAP[_ARCH].verify_and_update_config(cfg)
+    cfg.speculative_config.update_arch_.assert_not_called()
 
 
 @pytest.mark.usefixtures("_registries")
