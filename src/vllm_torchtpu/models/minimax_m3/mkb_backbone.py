@@ -1334,8 +1334,9 @@ WS_ATTN_C4_MAX_T = 128
 
 def ws_attn_c4_refusals(env: Mapping[str, str]) -> list[str]:
     """TPU_MINIMAX_M3_MK_WS_ATTN_C4 (the hybrid: c4 attention + the ws Kernel A tail): each listed bucket is a WS
-    program bucket (not a TPU_MINIMAX_M3_MK_WS_PAD src), at most WS_ATTN_C4_MAX_T rows and outside
-    TPU_MKB_WS_ATT_ONEBAR (no c4 form). Its MoE block is the EP tail (not a KA program) or the all-KA program: arm_ws
+    program bucket (not a TPU_MINIMAX_M3_MK_WS_PAD src), at most WS_ATTN_C4_MAX_T rows; the c4 trace options
+    (TPU_MINIMAX_M3_MK_WS_ATTN_C4_FUSED_OPT / _INDEXER_OPT or the defaults) a valid pk form; MKB_WS_C4_ONEBAR /
+    MKB_WS_KA_SPLITBAR lists name c4 buckets. Its MoE block is the EP tail (not a KA program) or the all-KA program: arm_ws
     (mkb_ws.c4_arm_refusals) refuses a partial KA segment and the dual tail. Empty: off, nothing checked."""
     try:
         c4 = ws_attn_c4_buckets(env.get("TPU_MINIMAX_M3_MK_WS_ATTN_C4", "") or "")
@@ -1350,16 +1351,31 @@ def ws_attn_c4_refusals(env: Mapping[str, str]) -> list[str]:
         pad = ws_pad_map(env.get("TPU_MINIMAX_M3_MK_WS_PAD", "") or "")
     except ValueError as e:
         return [str(e)]
-    onebar = str(env.get("TPU_MKB_WS_ATT_ONEBAR", "0") or "0").strip()
     for b in c4:
         if b not in wb or b in pad:
             out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: {b} must be a WS bucket with its own program "
                        f"(TPU_MINIMAX_M3_MK_WS_BUCKETS {sorted(wb)}, not a TPU_MINIMAX_M3_MK_WS_PAD src)")
         if b > WS_ATTN_C4_MAX_T:
             out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: {b} > {WS_ATTN_C4_MAX_T} rows (the fused cs form)")
-        if onebar == "1" or (onebar not in ("", "0") and str(b) in onebar.split("+")):
-            out.append(f"TPU_MINIMAX_M3_MK_WS_ATTN_C4: {b} is in TPU_MKB_WS_ATT_ONEBAR={onebar!r} (no c4 form: drop "
-                       f"{b} from it)")
+    # the c4 programs' trace options (the served T > c4 / c32 fused env is not theirs): their own fused OPT must be a
+    # valid pk form here, at env check time, not first at trace time
+    from vllm_torchtpu.models.minimax_m3 import mkb_ws
+    fo = str(env.get("TPU_MINIMAX_M3_MK_WS_ATTN_C4_FUSED_OPT", "") or "").strip() or mkb_ws.C4_FUSED_OPT
+    io = str(env.get("TPU_MINIMAX_M3_MK_WS_ATTN_C4_INDEXER_OPT", "") or "").strip() or mkb_ws.C4_INDEXER_OPT
+    out += mkb_ws.c4_env_refusals({mkb_ws.FUSED_OPT_ENV: fo, mkb_ws.INDEXER_OPT_ENV: io})
+    # TPU_MKB_WS_ATT_ONEBAR does not reach the c4 programs (their fused-round drop is MKB_WS_C4_ONEBAR); the c4-only
+    # knobs name c4 buckets
+    for name in ("MKB_WS_C4_ONEBAR", "MKB_WS_KA_SPLITBAR"):
+        v = str(env.get(name, "0") or "0").strip()
+        if v in ("", "0", "1"):
+            continue
+        try:
+            bs = {int(x) for x in v.split("+") if x}
+        except ValueError:
+            out.append(f"{name}={v!r}: \"1\" or a \"+\" list of T")
+            continue
+        if bs - set(c4):
+            out.append(f"{name}={v!r}: {sorted(bs - set(c4))} not in TPU_MINIMAX_M3_MK_WS_ATTN_C4 {sorted(c4)}")
     return out
 
 

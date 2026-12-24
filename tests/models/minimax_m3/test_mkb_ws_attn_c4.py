@@ -57,15 +57,49 @@ def test_refusals():
         "not WS": (dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_ATTN_C4="48"), "must be a WS bucket"),
         "> 128": (dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_BUCKETS="16+24+32+160", TPU_MINIMAX_M3_MK_WS_KA_BUCKETS="160",
                        TPU_MINIMAX_M3_MK_WS_ATTN_C4="160"), "> 128 rows"),
-        "onebar all": (dict(C16E_KA_C4, TPU_MKB_WS_ATT_ONEBAR="1"), "TPU_MKB_WS_ATT_ONEBAR"),
-        "onebar T16": (dict(C16E_KA_C4, TPU_MKB_WS_ATT_ONEBAR="16+32"), "TPU_MKB_WS_ATT_ONEBAR"),
+        "fused opt no pk": (dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_ATTN_C4_FUSED_OPT="pair+rows+mt+ip+pes"),
+                            "needs pk"),
+        "splitbar not c4": (dict(C16E_KA_C4, MKB_WS_KA_SPLITBAR="16+32"), "MKB_WS_KA_SPLITBAR"),
+        "c4 onebar not c4": (dict(C16E_KA_C4, MKB_WS_C4_ONEBAR="24"), "MKB_WS_C4_ONEBAR"),
         "spec": (dict(C16E_KA_C4, TPU_MINIMAX_M3_MK_WS_ATTN_C4="x"), "WS bucket list"),
     }
     for name, (env, needle) in bad.items():
         out = mb.ws_attn_c4_refusals(env)
         assert any(needle in r for r in out), (name, out)
-    # ONEBAR on another program only: fine
+    # TPU_MKB_WS_ATT_ONEBAR does not reach the c4 programs (MKB_WS_C4_ONEBAR is theirs): any value is fine
     assert mb.ws_attn_c4_refusals(dict(C16E_KA_C4, TPU_MKB_WS_ATT_ONEBAR="32")) == []
+    assert mb.ws_attn_c4_refusals(dict(C16E_KA_C4, TPU_MKB_WS_ATT_ONEBAR="1")) == []
+    c4 = mb.ws_attn_c4_buckets(C16E_KA_C4["TPU_MINIMAX_M3_MK_WS_ATTN_C4"])
+    sub = "+".join(str(b) for b in c4)
+    assert mb.ws_attn_c4_refusals(dict(C16E_KA_C4, MKB_WS_KA_SPLITBAR=sub, MKB_WS_C4_ONEBAR="1")) == []
+
+
+def test_opt_scope_overrides_env(monkeypatch):
+    """msa_dcp_fused / msa_indexer opt_scope: the trace reads the scoped options, not os.environ (c32hyb2 j-05205a63:
+    the ws_t32 c4 trace saw the served fused OPT), per thread, nested scopes restore."""
+    import threading
+
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused, msa_indexer
+    monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, "pair+rows+mt+ip+pes")
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp")
+    assert "pk" not in msa_dcp_fused.fused_opt()
+    seen = {}
+    with msa_dcp_fused.opt_scope(mkb_ws.C4_FUSED_OPT), msa_indexer.opt_scope(mkb_ws.C4_INDEXER_OPT):
+        assert "pk" in msa_dcp_fused.fused_opt() and "pair" not in msa_dcp_fused.fused_opt()
+        assert msa_indexer.decode_opt().spread and msa_indexer.decode_opt().pages == 256
+        # os.environ rewritten mid-trace (another writer): the scope still wins
+        monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, "rows")
+        assert "pk" in msa_dcp_fused.fused_opt()
+        with msa_dcp_fused.opt_scope("rows+mt"):
+            assert msa_dcp_fused.fused_opt() == frozenset({"rows", "mt"})
+        assert "pk" in msa_dcp_fused.fused_opt()
+        # another thread does not see this thread's scope
+        th = threading.Thread(target=lambda: seen.update(opt=msa_dcp_fused.fused_opt()))
+        th.start()
+        th.join()
+    assert seen["opt"] == frozenset({"rows"})
+    assert msa_dcp_fused.fused_opt() == frozenset({"rows"})
+    assert not msa_indexer.decode_opt().spread
 
 
 def test_arm_refusals():
@@ -258,7 +292,9 @@ def mocked(monkeypatch):
         return "C4PLAN"
 
     def call(plan, meta, qkv0, res0, cos_sin, *rest, **kw):
+        from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused, msa_indexer
         calls["call"] = (plan, cos_sin, rest, kw)
+        calls["opts"] = (msa_dcp_fused.fused_opt(), msa_indexer.decode_opt())
         return qkv0, res0, None, None, None
 
     monkeypatch.setattr(ws_period, "c4_plan", c4_plan)
@@ -266,13 +302,18 @@ def mocked(monkeypatch):
     return calls
 
 
-def test_body_c4_program(mocked):
+def test_body_c4_program(mocked, monkeypatch):
     """A c4 program's body: the C4Plan from the step meta (dist operand, DCP rank = vrank % dcp, one layer's caches,
     the arm's from_scores), me = the c32 prologue's vrank, cos_sin = its rows [:T], ws_period_call(attn="c4") with
     the KA barrier round kept (B2)."""
     c = mkb_ws.WsCfg(**BASE, **mkb_ws.program_c4(16, (16,), FROM, mkb_ws.c4_trace_env()))
     args, p, o = _body_args(c)
+    # the served c32 fused env in os.environ (no env_scope here): the body still traces with the c4 options
+    monkeypatch.setenv(mkb_ws.FUSED_OPT_ENV, "pair+rows+mt+rls+one+pv1+g32+ip+pes")
     qkv, resid, aux = mkb_ws.ws_body(c)(*args)
+    fo, io = mocked["opts"]
+    assert "pk" in fo
+    assert "pair" not in fo and io.spread and io.pages == 256
     assert qkv.shape == (T, NQ) and resid.shape == (T, H) and aux.shape == (1, T, H)
     (sl, bt, cu, dist, dr, kv1, idx1), kw = mocked["c4_plan"]
     assert sl is o["sl"] and bt is o["bt"] and cu is o["cu"] and dist is o["dist"]

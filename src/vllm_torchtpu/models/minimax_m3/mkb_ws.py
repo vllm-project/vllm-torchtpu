@@ -543,7 +543,22 @@ def ws_body(c: WsCfg):
         aux = res[-1] if c.aux_rows else jnp.zeros((1, t, h), BF16)
         return qkv, resid, aux
 
-    return body
+    if not c4:
+        return body
+    env = dict(c.c4_env)
+
+    def c4_body(*args):
+        # the c4 options as trace parameters (thread-local), not only os.environ: the env_scope around this body sets
+        # them too, but another os.environ writer or a concurrent scope could change what the kernels read
+        # (c32hyb2 j-05205a63: ws_t32 traced with the served fused OPT, no pk)
+        from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused, msa_indexer
+        with msa_dcp_fused.opt_scope(env[FUSED_OPT_ENV]), msa_indexer.opt_scope(env[INDEXER_OPT_ENV]):
+            opt = msa_dcp_fused.fused_opt()
+            if "pk" not in opt or opt & {"ai", "ip", "pair", "cs"}:
+                raise RuntimeError(f"MODE=ws c4 T{c.t}: traced with fused OPT {sorted(opt)} (needs pk, none of "
+                                   "ai / ip / pair / cs)")
+            return body(*args)
+    return c4_body
 
 
 def _ar_tab(ar: str | None):

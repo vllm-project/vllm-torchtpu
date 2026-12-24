@@ -48,9 +48,11 @@ Every arithmetic step is the unfused path's, so the output is bitwise equal
 merge repeats `merge_partials`' f32 ops element by element).
 """
 
+import contextlib
 import dataclasses
 import functools
 import itertools
+import threading
 
 import jax
 import jax.numpy as jnp
@@ -219,10 +221,28 @@ def takes_parts(num_tokens: int, spec: str | None = None) -> bool:
     return "ip" in opt and not opt & {"ai", "cs"}
 
 
+# opt_scope(spec): the options a trace on this thread takes instead of `FUSED_OPT_ENV` (an MKB program traced under
+# its own options, e.g. the ws c4 attention next to the served c32 fused env; a parameter, not os.environ, so no other
+# os.environ writer or thread can change what the trace reads).
+_OPT_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def opt_scope(spec: str | None):
+    prev = getattr(_OPT_TLS, "spec", None)
+    _OPT_TLS.spec = spec
+    try:
+        yield
+    finally:
+        _OPT_TLS.spec = prev
+
+
 def fused_opt(spec: str | None = None) -> frozenset:
-    """`FUSED_OPT_ENV` (or `spec`) as a set of items."""
+    """`FUSED_OPT_ENV` (or `spec`, or the thread's opt_scope) as a set of items."""
     import os
 
+    if spec is None:
+        spec = getattr(_OPT_TLS, "spec", None)
     if spec is None:
         spec = os.environ.get(FUSED_OPT_ENV, "")
     items = frozenset(

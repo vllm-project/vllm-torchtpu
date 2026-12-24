@@ -28,8 +28,10 @@ gathered back to ``[tokens, pages]``; the short (decode) requests' 128-page
 groups are lane-aligned either way and come out token-major.
 """
 
+import contextlib
 import functools
 import os
+import threading
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -500,13 +502,30 @@ def decode_k21() -> frozenset:
     return items
 
 
+# opt_scope(spec): the decode options a trace on this thread takes instead of TPU_MINIMAX_M3_INDEXER_DECODE_OPT (as
+# msa_dcp_fused.opt_scope).
+_OPT_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def opt_scope(spec: str | None):
+    prev = getattr(_OPT_TLS, "spec", None)
+    _OPT_TLS.spec = spec
+    try:
+        yield
+    finally:
+        _OPT_TLS.spec = prev
+
+
 def decode_opt() -> DecodeOpt:
     """Parse `TPU_MINIMAX_M3_INDEXER_DECODE_OPT` (read through envs, at trace
     time): comma- or ``+``-separated items, one per `DecodeOpt` field."""
     global _DECODE_OPT_LOGGED
     from vllm_torchtpu import envs
 
-    spec = envs.TPU_MINIMAX_M3_INDEXER_DECODE_OPT
+    spec = getattr(_OPT_TLS, "spec", None)
+    if spec is None:
+        spec = envs.TPU_MINIMAX_M3_INDEXER_DECODE_OPT
     opt = DecodeOpt()
     # "+" separates items too: EXTRA_SERVER_ENV-style lists split on commas.
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
