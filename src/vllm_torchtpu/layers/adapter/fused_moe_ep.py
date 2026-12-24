@@ -1251,6 +1251,11 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         routed_scale,
         sharded_plan,
         stacked,
+        hidden,
+        slots,
+        mesh,
+        small_exchange,
+        _pcp_size(layer),
     )
     op = _SP_OPS.get(key)
     if op is None:

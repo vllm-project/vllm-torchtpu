@@ -620,6 +620,33 @@ def _slot_routing(
     return gating, (ids // native) * slots + ids % native
 
 
+def _sp_ep_refusal() -> str | None:
+    """Why no layer may arm the fused EP SP step, from the serve flags."""
+    if not sp_local_shared.enabled():
+        return "needs TPU_MINIMAX_M3_SP_LOCAL_SHARED"
+    # The step quantizes the FFN rows to e4m3 for the router, the shared and
+    # the routed experts: it stands in for the e4m3-gather path, which reads
+    # them so too (`MiniMaxM3DecoderLayer._ffn_sp`).
+    unset = [
+        name
+        for name, on in (
+            ("TPU_MINIMAX_M3_SP_FP8_GATHER", envs.TPU_MINIMAX_M3_SP_FP8_GATHER),
+            ("TPU_MINIMAX_M3_SP_E4M3_QKV", envs.TPU_MINIMAX_M3_SP_E4M3_QKV),
+            ("TPU_MINIMAX_M3_SP_E4M3_SHARED", envs.TPU_MINIMAX_M3_SP_E4M3_SHARED),
+        )
+        if not on
+    ]
+    if unset:
+        return f"needs the e4m3 FFN gather ({', '.join(unset)})"
+    kernel_a = envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS > 0
+    if kernel_a and not envs.TPU_MINIMAX_M3_MK_BACKBONE:
+        # Kernel A reads the shared expert's shards without the router
+        # logits' first read (`sp_local_shared.order_reads`); only the MK
+        # backbone's anchor would then order the copy's buffers.
+        return "Kernel A (TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS) without the MK backbone"
+    return None
+
+
 def arm_sp_ep(model: nn.Module) -> int:
     """TPU_MINIMAX_M3_SP_EP_MOE: arm every MoE layer's fused EP SP step
     (`MiniMaxM3MoE.arm_sp_ep`), logging why for the layers it refuses;
@@ -627,10 +654,9 @@ def arm_sp_ep(model: nn.Module) -> int:
     layers = [m for m in model.modules() if isinstance(m, MiniMaxM3MoE)]
     if not layers:
         return 0
-    if not sp_local_shared.enabled():
-        logger.warning(
-            "TPU_MINIMAX_M3_SP_EP_MOE not armed: needs TPU_MINIMAX_M3_SP_LOCAL_SHARED"
-        )
+    why = _sp_ep_refusal()
+    if why is not None:
+        logger.warning("TPU_MINIMAX_M3_SP_EP_MOE not armed: %s", why)
         return 0
     refused: dict[str, int] = {}
     for layer in layers:
