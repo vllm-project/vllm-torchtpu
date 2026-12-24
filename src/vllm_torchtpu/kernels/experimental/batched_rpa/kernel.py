@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import functools
 from collections.abc import Callable
 from typing import cast
 
@@ -1201,16 +1202,24 @@ def rpa_kernel(
                     if cfgs.mode != configs.RpaCase.DECODE or cfgs.batch_size < 2:
                         body(cfgs)
                         return
-                    # The schedule fills lanes in order, so a decode call's
-                    # last step may leave lanes empty: when its second half
-                    # is, the step computes the first half only.
+                    # The schedule fills lanes in order (the computers'
+                    # k_loop and flush_carry), so a decode call's last step
+                    # may leave lanes empty: when its second half is, the
+                    # step computes the first half only, and leaves a carry
+                    # that no later step reads.
                     half = dataclasses.replace(
                         cfgs,
                         block=dataclasses.replace(
                             cfgs.block, batch_size=cfgs.batch_size // 2
                         ),
                     )
-                    half_empty = schedule_ref.s_idx[step, half.batch_size] == -1
+                    half_empty = functools.reduce(
+                        jnp.logical_and,
+                        [
+                            schedule_ref.s_idx[step, b] == -1
+                            for b in range(half.batch_size, cfgs.batch_size)
+                        ],
+                    )
                     pl.when(half_empty)(lambda: body(half))
                     pl.when(jnp.logical_not(half_empty))(lambda: body(cfgs))
 
