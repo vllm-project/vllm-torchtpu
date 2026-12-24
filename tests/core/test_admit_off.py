@@ -496,8 +496,22 @@ class TestAdmitOff:
     ):
         monkeypatch.setattr(admit_off, "PENDING", {"req-1": 1})
         monkeypatch.setattr(admit_off, "HELD", [])
+        monkeypatch.setattr(
+            admit_off,
+            "_state",
+            {
+                "engine": None,
+                "limit": 8,
+                "seq": 5,
+                "window_n": 8,
+                "stalled_seq": 5,
+                "in_sched": False,
+                "busy": False,
+            },
+        )
         finished_calls = []
         seen_during_schedule = []
+        state_during_schedule = []
 
         class _Sched:
             def finish_requests(self, ids, status):
@@ -509,6 +523,7 @@ class TestAdmitOff:
 
             def schedule(self):
                 seen_during_schedule.append(list(finished_calls))
+                state_during_schedule.append(dict(admit_off._state))
                 return "out"
 
         _Sched.finish_requests = admit_off.make_finish_requests(_Sched.finish_requests)
@@ -520,6 +535,12 @@ class TestAdmitOff:
         s.finish_requests(iter(["req-4"]), RequestStatus.FINISHED_ABORTED)
 
         assert s.schedule() == "out"
+        assert len(state_during_schedule) == 1
+        assert state_during_schedule[0]["in_sched"] is True
+        assert state_during_schedule[0]["window_n"] == 0
+        assert state_during_schedule[0]["seq"] == 6
+        assert admit_off._state["in_sched"] is False
+        assert admit_off.PENDING == {}
         # req-1 was NOT finished before/during schedule(); reissued strictly after.
         assert seen_during_schedule == [
             [
