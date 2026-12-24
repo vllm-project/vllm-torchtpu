@@ -300,7 +300,7 @@ def test_copy_mamba_state_rows_sizes_the_step_from_the_pool():
         mamba_state_copy_op.copy_mamba_state_rows(
             pool, torch.tensor([1]), torch.tensor([2]), num_pools=3, split=2
         )
-    assert seen["key"] == (3, 2, 3, 6 * kernel_block_bytes)
+    assert seen["key"] == (3, 2, 3, 12 * kernel_block_bytes)
 
 
 # --- selection ---------------------------------------------------------------

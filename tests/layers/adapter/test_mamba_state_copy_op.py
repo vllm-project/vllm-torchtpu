@@ -252,10 +252,15 @@ def test_with_debug_checks_both_programs_copy_valid_pairs_on_tpu():
     run_in_isolated_process(_copies_with_debug_checks_on_tpu)
 
 
-def test_copy_step_budget_bytes_uses_quarter_vmem_for_double_buffering():
+@pytest.mark.parametrize(
+    ("vmem_mib", "expected_mib"),
+    [(32, 4), (64, 8), (128, 8)],
+    ids=["32MiB->4MiB", "64MiB->8MiB", "128MiB->8MiB"],
+)
+def test_copy_step_budget_bytes_caps_four_ring_slots_in_32mib(vmem_mib, expected_mib):
     with patch.object(
         mamba_state_copy_op.pltpu,
         "get_tpu_info",
-        lambda: SimpleNamespace(vmem_capacity_bytes=32 << 20),
+        lambda: SimpleNamespace(vmem_capacity_bytes=vmem_mib << 20),
     ):
-        assert mamba_state_copy_op._copy_step_budget_bytes() == 8 << 20
+        assert mamba_state_copy_op._copy_step_budget_bytes() == expected_mib << 20

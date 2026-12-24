@@ -80,15 +80,24 @@ def copy_mamba_state_blocks(
 copy_pool_blocks = copy_mamba_state_blocks
 
 
+_COPY_MAX_SCOPED_VMEM_BYTES = 32 << 20
+
+
 def _copy_step_budget_bytes() -> int:
     """Returns the per-step VMEM byte budget for `copy_blocks`.
 
-    Reserves half of the core's VMEM for the compiler and splits the other half
-    across two ping-pong scratch banks (`vmem_capacity_bytes // 4` per step,
-    `2 * step_bytes <= vmem_capacity_bytes // 2` total). Evaluated at trace time:
-    `get_tpu_info()` initializes the PJRT runtime.
+    Caps combined scoped scratch at `min(vmem_capacity_bytes // 2, 32 MiB)` so
+    every TPU generation (including v6e with a 32 MiB default scoped VMEM limit)
+    fits 4 ring slots cleanly without extra VMEM overrides: `budget // 4`.
+    Evaluated at trace time: `get_tpu_info()` initializes the PJRT runtime.
     """
-    return pltpu.get_tpu_info().vmem_capacity_bytes // 4
+    return (
+        min(
+            pltpu.get_tpu_info().vmem_capacity_bytes // 2,
+            _COPY_MAX_SCOPED_VMEM_BYTES,
+        )
+        // 4
+    )
 
 
 def _row_copy_step_rows(rows: int, kernel_block_bytes: int, budget_bytes: int) -> int:
@@ -169,7 +178,7 @@ def copy_mamba_state_rows(
     """Copies whole manager-block rows in place within the merged block-major pool.
 
     Each `(src[i], dst[i])` pair moves `num_pools * split` kernel blocks.
-    `src` and ``dst`` are manager rows, valid in `[0, pool.shape[0])`. A pair
+    `src` and `dst` are manager rows, valid in `[0, pool.shape[0])`. A pair
     with either index outside that range changes no row: it is marked before
     the rows expand into kernel blocks, so `pool_adapters.copy_blocks`
     replaces each of its kernel-block pairs by the `(0, 0)` padding pair,
@@ -178,6 +187,6 @@ def copy_mamba_state_rows(
     kernel_block_bytes = pool[0, 0].numel() * pool.element_size()
     step_budget = _copy_step_budget_bytes()
     step_rows = _row_copy_step_rows(num_pools * split, kernel_block_bytes, step_budget)
-    return _row_copy_fn(num_pools, split, step_rows, vmem_budget_bytes=step_budget * 2)(
+    return _row_copy_fn(num_pools, split, step_rows, vmem_budget_bytes=step_budget * 4)(
         pool, src, dst
     )

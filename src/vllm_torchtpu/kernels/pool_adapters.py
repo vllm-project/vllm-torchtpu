@@ -482,9 +482,9 @@ def copy_blocks(
     (`null_out_of_range_pairs`) and changes no block. Pairs inside the pool
     are copied unchanged.
 
-    When `vmem_budget_bytes` is given, 2-slot ping-pong pipelining uses it as
-    the combined budget (`2 * block_bytes <= vmem_budget_bytes`); otherwise a
-    32 MiB default fits half of the smallest supported 64 MiB VMEM.
+    When `vmem_budget_bytes` is given, the FIFO ring scratch budget scales up to
+    `min(8, vmem_budget_bytes // block_bytes)` slots; otherwise a 32 MiB
+    default fits half of 64 MiB VMEM and TPU v6e's 32 MiB scoped VMEM cap.
 
     Replaced pairs are reported only when `pl.enable_debug_checks` is set as
     the program is traced; otherwise nothing is added to the program. With it
@@ -520,40 +520,28 @@ def copy_blocks(
     )
 
 
-_COPY_BATCH_MAX_SLOTS = 8
-_COPY_BATCH_SCRATCH_BUDGET_BYTES = 8 << 20
-# Half of the smallest supported 64 MiB TPU VMEM for 2-slot ping-pong copies.
-_COPY_DEFAULT_PIPELINED_BUDGET_BYTES = 32 << 20
+_COPY_RING_MAX_SLOTS = 8
+# Fits half of the smallest supported 64 MiB TPU VMEM and TPU v6e's 32 MiB
+# default compile-time scoped VMEM cap.
+_COPY_DEFAULT_RING_BUDGET_BYTES = 32 << 20
 
 
-def _copy_plan(pool, na: int, vmem_budget_bytes: int | None = None) -> tuple[str, int]:
-    """Selects (`mode`, `num_slots`) for `_copy_blocks_unchecked` purely from shapes.
+def _copy_ring_slots(pool, na: int, vmem_budget_bytes: int | None = None) -> int:
+    """Returns the FIFO ring slot count for `_copy_blocks_unchecked`.
 
-    - `"batched"` (`num_slots` in 3..8): blocks where >= 3 slots fit in the
-      8 MiB small-block scratch cap batch hazard-free HBM reads then writes.
-    - `"pipelined"` (2 slots): larger blocks where 2 VMEM tiles fit inside
-      the 2-slot budget (`vmem_budget_bytes` or 32 MiB default), overlapping
-      `in_copy(cur)` (`priority=0`) with `out_copy(prev)` (`priority=1`).
-    - `"single"` (1 slot): `na <= 1` or blocks exceeding the 2-slot budget.
+    Uses up to 8 VMEM slots within `vmem_budget_bytes` (32 MiB default),
+    falling back to `1` (`grid=(na,)` single-slot) when `na <= 1` or when two
+    slots do not fit in the budget.
     """
     block_bytes = math.prod(pool.shape[1:]) * jnp.dtype(pool.dtype).itemsize
     if na <= 1:
-        return ("single", 1)
-    batch_slots = min(
-        na,
-        _COPY_BATCH_MAX_SLOTS,
-        _COPY_BATCH_SCRATCH_BUDGET_BYTES // block_bytes,
-    )
-    if batch_slots > 2:
-        return ("batched", batch_slots)
-    pipe_budget = (
-        _COPY_DEFAULT_PIPELINED_BUDGET_BYTES
+        return 1
+    budget = (
+        _COPY_DEFAULT_RING_BUDGET_BYTES
         if vmem_budget_bytes is None
         else vmem_budget_bytes
     )
-    if 2 * block_bytes <= pipe_budget:
-        return ("pipelined", 2)
-    return ("single", 1)
+    return min(na, _COPY_RING_MAX_SLOTS, max(1, budget // block_bytes))
 
 
 def _copy_if_different(pool_in_ref, pool_out_ref, vmem_ref, dma_sem, s, d, trailing):
@@ -573,7 +561,7 @@ def _copy_if_different(pool_in_ref, pool_out_ref, vmem_ref, dma_sem, s, d, trail
         out_copy.wait()
 
 
-def _run_pipelined_copy_loop(
+def _run_ring_copy_loop(
     src_ref,
     dst_ref,
     ok_ref,
@@ -583,15 +571,20 @@ def _run_pipelined_copy_loop(
     in_sems,
     out_sems,
     na: int,
+    num_slots: int,
     trailing,
     message: str | None,
 ):
-    """2-bank ping-pong HBM->VMEM->HBM copy inside grid=(1,).
+    """Unified N-slot FIFO HBM->VMEM->HBM ring copy inside grid=(1,).
 
-    Overlaps `in_copy(cur)` (`priority=0`) with `out_copy(prev)` (`priority=1`)
-    across distinct VMEM banks and DMA semaphores. Only an inter-bank RAW
-    (`s == prev_dst`) drains `out_copy(prev)` before starting `in_copy(cur)`.
+    Keeps up to `read_lead = max(1, num_slots // 2)` reads in flight ahead of
+    write promotion (`in_copy` on `priority=0`, `out_copy` on `priority=1`),
+    preventing cold read-queue drains across contiguous real pairs while
+    draining in-flight slots cleanly on RAW, WAW, or WAR hazards.
     """
+    read_lead = max(1, num_slots // 2)
+    zero, one, two = jnp.int32(0), jnp.int32(1), jnp.int32(2)
+    n_i32 = jnp.int32(num_slots)
 
     def _slot(slot):
         return vmem_ref.at[(pl.ds(slot, 1),) + trailing]
@@ -602,149 +595,146 @@ def _run_pipelined_copy_loop(
     def _pout(idx):
         return pool_out_ref.at[(pl.ds(idx, 1),) + trailing]
 
+    def _pick(vals, idx):
+        out = vals[0]
+        for k in range(1, num_slots):
+            out = jnp.where(idx == jnp.int32(k), vals[k], out)
+        return out
+
+    def _drain(w_head, r_head, in_cnt, out_cnt, slot_src, slot_dst):
+        for step in range(read_lead):
+            slot = (r_head + jnp.int32(step)) % n_i32
+            s_k = _pick(slot_src, slot)
+            d_k = _pick(slot_dst, slot)
+
+            @pl.when(jnp.int32(step) < in_cnt)
+            def _(slot=slot, s_k=s_k, d_k=d_k):
+                pltpu.make_async_copy(_pin(s_k), _slot(slot), in_sems.at[slot]).wait()
+                pltpu.make_async_copy(_slot(slot), _pout(d_k), out_sems.at[slot]).start(
+                    priority=1
+                )
+
+        total = in_cnt + out_cnt
+        for step in range(num_slots):
+            slot = (w_head + jnp.int32(step)) % n_i32
+            d_k = _pick(slot_dst, slot)
+
+            @pl.when(jnp.int32(step) < total)
+            def _(slot=slot, d_k=d_k):
+                pltpu.make_async_copy(_slot(slot), _pout(d_k), out_sems.at[slot]).wait()
+
     def _body(i, carry):
-        cur_slot, prev_active, prev_dst = carry
+        w_head, r_head, free_head, in_cnt, out_cnt, slot_src, slot_dst, slot_state = (
+            carry
+        )
         if ok_ref is not None:
             pl.debug_check(ok_ref[i] != 0, message)
         s = src_ref[i]
         d = dst_ref[i]
         is_real = s != d
-        prev_slot = jnp.int32(1) - cur_slot
-        raw_hazard = is_real & prev_active & (s == prev_dst)
-        need_late_wait = is_real & prev_active & (~raw_hazard)
 
-        @pl.when(raw_hazard)
+        hazard = jnp.bool_(False)
+        for k in range(num_slots):
+            active = slot_state[k] != zero
+            reading = slot_state[k] == one
+            hazard = hazard | (active & ((s == slot_dst[k]) | (d == slot_dst[k])))
+            hazard = hazard | (reading & (d == slot_src[k]))
+        need_drain = is_real & hazard
+
+        @pl.when(need_drain)
+        def _():
+            _drain(w_head, r_head, in_cnt, out_cnt, slot_src, slot_dst)
+
+        w_head = jnp.where(need_drain, zero, w_head)
+        r_head = jnp.where(need_drain, zero, r_head)
+        free_head = jnp.where(need_drain, zero, free_head)
+        in_cnt = jnp.where(need_drain, zero, in_cnt)
+        out_cnt = jnp.where(need_drain, zero, out_cnt)
+        slot_state = tuple(jnp.where(need_drain, zero, st) for st in slot_state)
+
+        need_pop = is_real & ((in_cnt + out_cnt) == n_i32)
+        w_dst = _pick(slot_dst, w_head)
+
+        @pl.when(need_pop)
         def _():
             pltpu.make_async_copy(
-                _slot(prev_slot), _pout(prev_dst), out_sems.at[prev_slot]
+                _slot(w_head), _pout(w_dst), out_sems.at[w_head]
             ).wait()
+
+        slot_state = tuple(
+            jnp.where(need_pop & (w_head == jnp.int32(k)), zero, slot_state[k])
+            for k in range(num_slots)
+        )
+        w_head = jnp.where(need_pop, (w_head + one) % n_i32, w_head)
+        out_cnt = jnp.where(need_pop, out_cnt - one, out_cnt)
 
         @pl.when(is_real)
         def _():
             pltpu.make_async_copy(
-                _pin(s), _slot(cur_slot), in_sems.at[cur_slot]
+                _pin(s), _slot(free_head), in_sems.at[free_head]
             ).start()
 
-        @pl.when(need_late_wait)
-        def _():
-            pltpu.make_async_copy(
-                _slot(prev_slot), _pout(prev_dst), out_sems.at[prev_slot]
-            ).wait()
+        slot_src = tuple(
+            jnp.where(is_real & (free_head == jnp.int32(k)), s, slot_src[k])
+            for k in range(num_slots)
+        )
+        slot_dst = tuple(
+            jnp.where(is_real & (free_head == jnp.int32(k)), d, slot_dst[k])
+            for k in range(num_slots)
+        )
+        slot_state = tuple(
+            jnp.where(is_real & (free_head == jnp.int32(k)), one, slot_state[k])
+            for k in range(num_slots)
+        )
+        free_head = jnp.where(is_real, (free_head + one) % n_i32, free_head)
+        in_cnt = jnp.where(is_real, in_cnt + one, in_cnt)
 
-        @pl.when(is_real)
+        need_promote = is_real & (in_cnt >= jnp.int32(read_lead))
+        r_src = _pick(slot_src, r_head)
+        r_dst = _pick(slot_dst, r_head)
+
+        @pl.when(need_promote)
         def _():
-            pltpu.make_async_copy(_pin(s), _slot(cur_slot), in_sems.at[cur_slot]).wait()
+            pltpu.make_async_copy(_pin(r_src), _slot(r_head), in_sems.at[r_head]).wait()
             pltpu.make_async_copy(
-                _slot(cur_slot), _pout(d), out_sems.at[cur_slot]
+                _slot(r_head), _pout(r_dst), out_sems.at[r_head]
             ).start(priority=1)
 
+        slot_state = tuple(
+            jnp.where(need_promote & (r_head == jnp.int32(k)), two, slot_state[k])
+            for k in range(num_slots)
+        )
+        r_head = jnp.where(need_promote, (r_head + one) % n_i32, r_head)
+        in_cnt = jnp.where(need_promote, in_cnt - one, in_cnt)
+        out_cnt = jnp.where(need_promote, out_cnt + one, out_cnt)
         return (
-            jnp.where(is_real, prev_slot, cur_slot),
-            prev_active | is_real,
-            jnp.where(is_real, d, prev_dst),
+            w_head,
+            r_head,
+            free_head,
+            in_cnt,
+            out_cnt,
+            slot_src,
+            slot_dst,
+            slot_state,
         )
 
-    cur_slot, prev_active, prev_dst = lax.fori_loop(
-        0, na, _body, (jnp.int32(0), jnp.bool_(False), jnp.int32(0))
+    init_carry = (
+        zero,
+        zero,
+        zero,
+        zero,
+        zero,
+        (zero,) * num_slots,
+        (zero,) * num_slots,
+        (zero,) * num_slots,
     )
-    prev_slot = jnp.int32(1) - cur_slot
+    w_head, r_head, _, in_cnt, out_cnt, slot_src, slot_dst, _ = lax.fori_loop(
+        0, na, _body, init_carry
+    )
 
-    @pl.when(prev_active)
+    @pl.when((in_cnt + out_cnt) > zero)
     def _():
-        pltpu.make_async_copy(
-            _slot(prev_slot), _pout(prev_dst), out_sems.at[prev_slot]
-        ).wait()
-
-
-def _run_batched_copy_loop(
-    src_ref,
-    dst_ref,
-    ok_ref,
-    pool_in_ref,
-    pool_out_ref,
-    vmem_refs,
-    dma_sems,
-    na: int,
-    num_slots: int,
-    trailing,
-    message: str | None,
-):
-    """Hazard-aware multi-slot batched HBM->VMEM->HBM copy inside grid=(1,)."""
-
-    def _flush_batch(count, b_src, b_dst):
-        for slot in range(num_slots):
-
-            @pl.when(jnp.int32(slot) < count)
-            def _(slot=slot):
-                src_slice = pool_in_ref.at[(pl.ds(b_src[slot], 1),) + trailing]
-                pltpu.make_async_copy(
-                    src_slice, vmem_refs[slot], dma_sems[slot]
-                ).start()
-
-        for slot in range(num_slots):
-
-            @pl.when(jnp.int32(slot) < count)
-            def _(slot=slot):
-                src_slice = pool_in_ref.at[(pl.ds(b_src[slot], 1),) + trailing]
-                pltpu.make_async_copy(src_slice, vmem_refs[slot], dma_sems[slot]).wait()
-
-        for slot in range(num_slots):
-
-            @pl.when(jnp.int32(slot) < count)
-            def _(slot=slot):
-                dst_slice = pool_out_ref.at[(pl.ds(b_dst[slot], 1),) + trailing]
-                pltpu.make_async_copy(
-                    vmem_refs[slot], dst_slice, dma_sems[slot]
-                ).start()
-
-        for slot in range(num_slots):
-
-            @pl.when(jnp.int32(slot) < count)
-            def _(slot=slot):
-                dst_slice = pool_out_ref.at[(pl.ds(b_dst[slot], 1),) + trailing]
-                pltpu.make_async_copy(vmem_refs[slot], dst_slice, dma_sems[slot]).wait()
-
-    def _body(i, carry):
-        count, b_src, b_dst = carry
-        if ok_ref is not None:
-            pl.debug_check(ok_ref[i] != 0, message)
-        s = src_ref[i]
-        d = dst_ref[i]
-        is_real = s != d
-
-        # Flush pending copies before adding (s, d) if s or d matches any
-        # pending dst (exact RAW + WAW ordering; WAR within a batch is safe
-        # because all in_copys finish before any out_copy starts).
-        hazard = jnp.bool_(False)
-        for slot in range(num_slots):
-            hazard = hazard | (
-                (jnp.int32(slot) < count) & ((s == b_dst[slot]) | (d == b_dst[slot]))
-            )
-        need_flush = is_real & ((count == jnp.int32(num_slots)) | hazard)
-
-        @pl.when(need_flush)
-        def _():
-            _flush_batch(count, b_src, b_dst)
-
-        count_after = jnp.where(need_flush, jnp.int32(0), count)
-        new_b_src = tuple(
-            jnp.where(is_real & (count_after == jnp.int32(slot)), s, b_src[slot])
-            for slot in range(num_slots)
-        )
-        new_b_dst = tuple(
-            jnp.where(is_real & (count_after == jnp.int32(slot)), d, b_dst[slot])
-            for slot in range(num_slots)
-        )
-        new_count = jnp.where(is_real, count_after + jnp.int32(1), count_after)
-        return new_count, new_b_src, new_b_dst
-
-    zero = jnp.int32(0)
-    init_carry = (zero, (zero,) * num_slots, (zero,) * num_slots)
-    count, b_src, b_dst = lax.fori_loop(0, na, _body, init_carry)
-
-    @pl.when(count > zero)
-    def _():
-        _flush_batch(count, b_src, b_dst)
+        _drain(w_head, r_head, in_cnt, out_cnt, slot_src, slot_dst)
 
 
 def _copy_blocks_unchecked(
@@ -758,18 +748,18 @@ def _copy_blocks_unchecked(
     """The copy kernel of `copy_blocks`. It does no bounds checks: every index
     must be inside the pool. With `in_pool`, every pair also runs
     `pl.debug_check` on its entry. Pairs with src == dst skip both HBM DMAs
-    inside the kernel; small blocks batch hazard-free pairs concurrently and
-    larger blocks within the 2-slot budget overlap `in_copy` and `out_copy` via
-    ping-pong VMEM banks."""
+    inside the kernel; multi-pair launches within the scratch budget stream
+    through an N-slot FIFO ring overlapping reads (`priority=0`) and writes
+    (`priority=1`)."""
     na = src_indices.shape[0]
     if na == 0:
         return pool
     block_shape = (1,) + pool.shape[1:]
     trailing = (slice(None),) * (pool.ndim - 1)
-    mode, num_slots = _copy_plan(pool, na, vmem_budget_bytes=vmem_budget_bytes)
+    num_slots = _copy_ring_slots(pool, na, vmem_budget_bytes=vmem_budget_bytes)
     message = None if in_pool is None else _replaced_pair_message(pool.shape[0])
 
-    if mode == "single":
+    if num_slots == 1:
         scratch = [pltpu.VMEM(block_shape, pool.dtype), pltpu.SemaphoreType.DMA(())]
         grid = (na,)
 
@@ -789,10 +779,13 @@ def _copy_blocks_unchecked(
                 trailing,
             )
 
-    elif mode == "pipelined":
+    else:
         scratch = [
-            pltpu.VMEM((2,) + pool.shape[1:], pool.dtype),
-            (pltpu.SemaphoreType.DMA((2,)), pltpu.SemaphoreType.DMA((2,))),
+            pltpu.VMEM((num_slots,) + pool.shape[1:], pool.dtype),
+            (
+                pltpu.SemaphoreType.DMA((num_slots,)),
+                pltpu.SemaphoreType.DMA((num_slots,)),
+            ),
         ]
         grid = (1,)
 
@@ -800,7 +793,7 @@ def _copy_blocks_unchecked(
             src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref, vmem_ref, sems
         ):
             in_sems, out_sems = sems
-            _run_pipelined_copy_loop(
+            _run_ring_copy_loop(
                 src_ref,
                 dst_ref,
                 ok_ref,
@@ -809,29 +802,6 @@ def _copy_blocks_unchecked(
                 vmem_ref,
                 in_sems,
                 out_sems,
-                na,
-                trailing,
-                message,
-            )
-
-    else:
-        scratch = [
-            (pltpu.VMEM(block_shape, pool.dtype),) * num_slots,
-            (pltpu.SemaphoreType.DMA(()),) * num_slots,
-        ]
-        grid = (1,)
-
-        def _body_impl(
-            src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref, vmem_refs, dma_sems
-        ):
-            _run_batched_copy_loop(
-                src_ref,
-                dst_ref,
-                ok_ref,
-                pool_in_ref,
-                pool_out_ref,
-                vmem_refs,
-                dma_sems,
                 na,
                 num_slots,
                 trailing,
