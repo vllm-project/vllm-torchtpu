@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests of common/: norm, rope and layout_util.
+"""Tests of common/: norm, quant, rope and layout_util.
 
-norm and rope are checked against vLLM's formulas. Each layout
+norm, quant and rope are checked against vLLM's formulas. Each layout
 primitive runs alone in a small Pallas kernel gridded over token tiles, on
 values that are distinct per element.
 """
@@ -31,6 +31,7 @@ from vllm_torchtpu.kernels.fused_attn_proj.common import (
     layout_util,
     model_config,
     norm,
+    quantized_matmul,
     rope,
 )
 
@@ -138,6 +139,22 @@ class NormTest(_ReferenceTest):
         self.assertEqual(got.shape, (k // block, 1, block))
         bits = np.asarray(w).view(np.uint16).astype(np.uint32).reshape(got.shape)
         np.testing.assert_array_equal(got, bits | (bits << 16))
+
+
+class QuantTest(_ReferenceTest, parameterized.TestCase):
+    @parameterized.parameters(0.5, 2.0, 0.3)
+    def test_quantize_fp8_per_tensor(self, scale: float) -> None:
+        # layers/core/quantization.py: static_per_tensor_quantize_tensor.
+        # Include values beyond the fp8 range after dividing to exercise clamping.
+        extremes = jnp.array([-1000.0, -300.0, 0.0, 300.0, 1000.0], self.x.dtype)
+        x = self.x.at[0, 0, :5].set(extremes)
+        info = jnp.finfo(jnp.float8_e4m3fn)
+        want = jnp.clip(
+            x.astype(jnp.float32) / scale, float(info.min), float(info.max)
+        ).astype(jnp.float8_e4m3fn)
+        got = quantized_matmul.quantize_fp8_per_tensor(x, scale)
+        self.assertEqual(got.dtype, jnp.float8_e4m3fn)
+        util.assert_equal(got, want)
 
 
 class RopeTest(_ReferenceTest):

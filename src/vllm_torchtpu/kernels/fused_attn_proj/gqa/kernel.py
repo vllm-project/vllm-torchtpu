@@ -120,9 +120,9 @@ def fused_qkv(
       v_from_k: no v_proj; v is the raw k projection (Gemma 4 full attention).
       input_norm: the decoder input norm, a model_config.Norm value ("none",
         "rms", "rms_one_plus_w", or "rms_noscale" for bf16 weights only).
-      q_norm: per-head q norm, as input_norm.
-      k_norm: per-head k norm, as input_norm.
-      v_norm: per-head v norm, as input_norm.
+      q_norm: per-head q norm, a model_config.Norm value.
+      k_norm: per-head k norm, a model_config.Norm value.
+      v_norm: per-head v norm, a model_config.Norm value.
       rope_offset: distance between the two dims of a RoPE pair; defaults to
         n_pairs (standard NeoX). Gemma 4 full attention: head_dim // 2.
       rope_precision: a model_config.RopePrecision value. fp32 (default)

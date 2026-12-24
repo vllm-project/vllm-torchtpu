@@ -45,5 +45,8 @@ def prepare_input_norm_w(
     kind = model_config.Norm(input_norm)
     if not fp8 or kind == model_config.Norm.NONE:
         return input_norm_w
+    assert kind != model_config.Norm.RMS_NOSCALE, (
+        "rms_noscale input_norm is not supported with fp8 weights"
+    )
     assert input_norm_w is not None
     return norm.packed_bf16_weight(kind, input_norm_w, act_quant_block)

@@ -28,7 +28,9 @@ from tests.kernels.fused_attn_proj import models, util
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs as rpa_configs
 from vllm_torchtpu.kernels.fused_attn_proj.common import model_config, tiling
 from vllm_torchtpu.kernels.fused_attn_proj.gdn import config as gdn_config
+from vllm_torchtpu.kernels.fused_attn_proj.gdn import weights as gdn_weights
 from vllm_torchtpu.kernels.fused_attn_proj.gqa import config as gqa_config
+from vllm_torchtpu.kernels.fused_attn_proj.gqa import weights as gqa_weights
 from vllm_torchtpu.kernels.fused_attn_proj.out_proj import config as out_proj_config
 
 CHIPS = (pltpu.ChipVersion.TPU_7X, pltpu.ChipVersion.TPU_8T)
@@ -168,12 +170,20 @@ class TileConfigTest(parameterized.TestCase):
 class ConfigAndUtilTest(absltest.TestCase):
     def test_rms_noscale_input_norm_rejected_for_fp8_and_allowed_for_bf16(self):
         """fp8 fused_qkv/fused_gdn reject rms_noscale; bf16 fused_qkv allows it."""
+        msg = "rms_noscale input_norm is not supported with fp8 weights"
         with _on_chip(pltpu.ChipVersion.TPU_7X)[1]:
             qkv_model = models.QWEN3_5_TP8
             qkv_cfg_model = dataclasses.replace(
                 qkv_model.config,
                 input_norm=model_config.Norm.RMS_NOSCALE,
             )
+            with self.assertRaisesRegex(AssertionError, msg):
+                gqa_weights.prepare_input_norm_w(
+                    None,
+                    fp8=True,
+                    input_norm=model_config.Norm.RMS_NOSCALE,
+                    act_quant_block=qkv_cfg_model.act_quant_block,
+                )
             qkv_w = jax.ShapeDtypeStruct(
                 (qkv_model.hidden_size, qkv_cfg_model.num_cols), jnp.float8_e4m3fn
             )
@@ -182,7 +192,7 @@ class ConfigAndUtilTest(absltest.TestCase):
                 qkv_w, qkv_w_scale, None, None, None, None
             )
             qkv_x = jax.ShapeDtypeStruct((128, qkv_model.hidden_size), jnp.bfloat16)
-            with self.assertRaisesRegex(AssertionError, "rms_noscale"):
+            with self.assertRaisesRegex(AssertionError, msg):
                 gqa_config.FusedQkvConfig.create(
                     qkv_cfg_model,
                     qkv_x,
@@ -196,6 +206,14 @@ class ConfigAndUtilTest(absltest.TestCase):
             bf16_cfg_model = dataclasses.replace(
                 bf16_model.config,
                 input_norm=model_config.Norm.RMS_NOSCALE,
+            )
+            self.assertIsNone(
+                gqa_weights.prepare_input_norm_w(
+                    None,
+                    fp8=False,
+                    input_norm=model_config.Norm.RMS_NOSCALE,
+                    act_quant_block=bf16_cfg_model.act_quant_block,
+                )
             )
             bf16_w = jax.ShapeDtypeStruct(
                 (bf16_model.hidden_size, bf16_cfg_model.num_cols), jnp.bfloat16
@@ -220,6 +238,17 @@ class ConfigAndUtilTest(absltest.TestCase):
                 gdn_model.config,
                 input_norm=model_config.Norm.RMS_NOSCALE,
             )
+            in_proj_ba = jnp.zeros(
+                (gdn_cfg_model.act_quant_block, gdn_cfg_model.side_cols), jnp.bfloat16
+            )
+            with self.assertRaisesRegex(AssertionError, msg):
+                gdn_weights.prepare_weights(
+                    in_proj_ba,
+                    None,
+                    num_v_heads=gdn_cfg_model.num_v_heads,
+                    input_norm=model_config.Norm.RMS_NOSCALE,
+                    act_quant_block=gdn_cfg_model.act_quant_block,
+                )
             w = jax.ShapeDtypeStruct(
                 (gdn_model.hidden_size, gdn_cfg_model.num_cols), jnp.float8_e4m3fn
             )
@@ -227,7 +256,7 @@ class ConfigAndUtilTest(absltest.TestCase):
             ba_w = jax.ShapeDtypeStruct((gdn_model.hidden_size, 128), jnp.bfloat16)
             weights = model_config.GdnWeights(w, w_scale, ba_w, None)
             x = jax.ShapeDtypeStruct((128, gdn_model.hidden_size), jnp.bfloat16)
-            with self.assertRaisesRegex(AssertionError, "rms_noscale"):
+            with self.assertRaisesRegex(AssertionError, msg):
                 gdn_config.FusedGdnConfig.create(
                     gdn_cfg_model, x, x if gdn_cfg_model.residual else None, weights
                 )
