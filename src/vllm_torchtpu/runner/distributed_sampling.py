@@ -239,9 +239,10 @@ def select_chunk_mode(
     """Picks the sampling mode for requests ``[start, end)`` from CPU metadata.
 
     An all-greedy chunk inside a mixed multi-chunk step uses ``TOPK_TOPP``,
-    which carries the exact cross-shard argmax for greedy rows. Chunks mixing
-    ``TOPK_TOPP`` and ``PURE_TEMP`` rows return ``MIXED``. ``None`` means
-    full-logits sampling.
+    which carries the exact cross-shard argmax for greedy rows. Every chunk
+    that is neither all ``TOPK_TOPP`` rows nor all ``PURE_TEMP`` rows runs the
+    sharded cutoff search: ``SEARCH_TOPP`` when no row sets ``top_k``, else
+    ``SEARCH_TOPK_TOPP``. Returns ``None`` only for an empty chunk.
     """
     if end <= start:
         return None
@@ -257,14 +258,9 @@ def select_chunk_mode(
         return DistributedSamplingMode.TOPK_TOPP
     if bool(is_pure_temp.all()):
         return DistributedSamplingMode.PURE_TEMP
-    if bool((is_topk_topp | is_pure_temp).all()):
-        return DistributedSamplingMode.MIXED
-    logger.info_once(
-        "%s: slices with top_k > %d or top_p without top_k gather full logits",
-        VOCAB_PARALLEL_SAMPLING_KEY,
-        MAX_DISTRIBUTED_TOPK,
-    )
-    return None
+    if not bool(has_top_k.any()):
+        return DistributedSamplingMode.SEARCH_TOPP
+    return DistributedSamplingMode.SEARCH_TOPK_TOPP
 
 
 def log_step_path(mode: DistributedSamplingMode, req_ids: Sequence[str | None]) -> None:
