@@ -87,13 +87,26 @@ def _retarget_mtp_draft(vllm_config) -> None:
     dict ``--hf-overrides`` does not reach it, so the draft is always core's
     name. `SpeculativeConfig.update_arch_` re-resolves the draft's model info
     after the rename; the draft hf_config is its own object, so the target
-    keeps its architecture."""
+    keeps its architecture.
+
+    Raises ValueError for method ``mtp`` with any other draft (a separate
+    draft model, a Qwen4-MoE draft, or the target's own model config): only
+    the tier's draft gets the folder proposer."""
     spec = vllm_config.speculative_config
     if spec is None or spec.draft_model_config is None:
         return
     draft = spec.draft_model_config
     archs = list(draft.hf_config.architectures or [])
-    if draft is vllm_config.model_config or CORE_MTP_ARCHITECTURE not in archs:
+    aliased = draft is vllm_config.model_config
+    if spec.method == "mtp" and (
+        aliased or not {CORE_MTP_ARCHITECTURE, MTP_ARCHITECTURE} & set(archs)
+    ):
+        raise ValueError(
+            f"{ARCHITECTURES[0]} with method='mtp' needs the checkpoint's own "
+            f"{CORE_MTP_ARCHITECTURE} draft, got architectures {archs}; leave "
+            "'model' out of the speculative config."
+        )
+    if aliased or CORE_MTP_ARCHITECTURE not in archs:
         return
     draft.hf_config.architectures = [
         MTP_ARCHITECTURE if a == CORE_MTP_ARCHITECTURE else a for a in archs

@@ -71,7 +71,7 @@ The experimental Qwen3.8-Flash tier (`models/qwen4_exp/experimental`) serves a Q
 - Limits: the tier admits only the block128 FP8 checkpoint, BF16 activations and 128-token KV blocks. Startup also fails for pipeline or context parallelism, DBO, EPLB or elastic EP (`experimental/config.py`).
 - With the architecture override and no `model_plan`, startup fails. With a `model_plan` and no override, startup also fails: core qwen4_exp would serve the checkpoint and ignore the plan.
 - The plan is part of the compile cache key.
-- MTP (`--speculative-config '{"method": "mtp", ...}'`): vLLM names core's draft (`Qwen4ExpMTP`) for any Qwen4Exp checkpoint; the tier's config hook renames it to `Qwen4ExpExperimentalMTP`, which runs on the tier's own EAGLE/MTP proposer.
+- MTP (`--speculative-config '{"method": "mtp", ...}'`): vLLM names core's draft (`Qwen4ExpMTP`) for any Qwen4Exp checkpoint; the tier's config hook renames it to `Qwen4ExpExperimentalMTP`, which runs on the tier's own EAGLE/MTP proposer. Any other `mtp` draft (a separate draft model, a `Qwen4-MoE` draft, or the target's own model config) is rejected at startup.
 
 ---
 
