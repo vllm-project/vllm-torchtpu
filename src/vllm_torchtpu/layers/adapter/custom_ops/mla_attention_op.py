@@ -1363,13 +1363,17 @@ class VllmTPUMLAAttention(MLAAttention):
                 if hasattr(source_mla, attr):
                     setattr(self, attr, getattr(source_mla, attr))
             impl = cast(PallasMLAttentionBackendImpl, self.impl)
+            dcp_size = getattr(impl, "dcp_size", 1)
             self.sparse_mla_prefix_read_lse_op = (
                 impl._build_sparse_mla_prefix_read_lse_op(self)
             )
-            self.sparse_mla_window_lse_op = impl._build_sparse_mla_window_lse_op(
-                self, int(self.loop_swa_window or 128)
+            self.sparse_mla_window_lse_merge_op = (
+                impl._build_sparse_mla_window_lse_merge_op(
+                    self,
+                    self.loop_swa_window or 128,
+                    return_lse=dcp_size > 1,
+                )
             )
-            dcp_size = getattr(impl, "dcp_size", 1)
             self.sparse_mla_dcp_prefix_read_lse_op = None
             if dcp_size > 1:
                 self.sparse_mla_dcp_prefix_read_lse_op = (
