@@ -193,7 +193,7 @@ def warm_verify_inputs(
         num_draft_tokens=zeros((num_reqs,), torch.int32),
         segment_ids=zeros((num_tokens,), torch.int64),
         group_indices=zeros((num_tokens,), torch.int32),
-        temperatures=torch.ones((num_reqs, 1), dtype=logits_dtype).to(device),
+        temperatures=torch.ones((num_reqs, 1), dtype=torch.float32).to(device),
         top_k=zeros((num_reqs, 1), torch.int32),
         top_p=torch.ones((num_reqs, 1), dtype=torch.float32).to(device),
         bonus_u=zeros((num_reqs, vocab), torch.float32),

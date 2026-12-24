@@ -737,7 +737,7 @@ class RunnerSteps(ModelHooks):
         # [padded_num_reqs, 1] each: bonus_logits_indices gives the row count
         # and the device.
         temps, top_k, top_p = self.runner._build_padded_sampling_params(
-            cur_start_idx, cur_end_idx, md.bonus_logits_indices, temp_dtype=logits.dtype
+            cur_start_idx, cur_end_idx, md.bonus_logits_indices
         )
         topk_candidates = self.runner._sampler_topk_candidates(
             cur_start_idx, cur_end_idx, None
@@ -863,9 +863,7 @@ class RunnerSteps(ModelHooks):
         assert self.runner.rejection_sampler is not None
         assert self.runner.speculative_config is not None
         num_reqs = bonus_logits_indices.shape[0]
-        temps = torch.ones((num_reqs, 1), dtype=dummy_logits.dtype).to(
-            self.runner.device
-        )
+        temps = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.runner.device)
         top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.runner.device)
         top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.runner.device)
         candidates = [0]
@@ -1039,7 +1037,7 @@ class RunnerSteps(ModelHooks):
         device = dtype_source.device
         # Padding rows keep top_k = 1, so every row has a top-k cutoff.
         temps, top_k, top_p = self._candidate_sampling_params(
-            cur_start_idx, cur_end_idx, num_bonus, dtype_source.dtype, device
+            cur_start_idx, cur_end_idx, num_bonus, torch.float32, device
         )
         width = candidate_width(head.tp_size)
         # One draw for the bonus, accept and recover uniforms and the key of

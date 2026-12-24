@@ -100,7 +100,7 @@ def _case(
     greedy_ids = logits.argmax(-1).to(torch.int32)
     draft = torch.where(torch.from_numpy(rng.random(rows) < 0.5), greedy_ids, draft)
     draft[-1] = -1
-    temps = torch.full((num_reqs, 1), temp, dtype=torch.bfloat16)
+    temps = torch.full((num_reqs, 1), temp, dtype=torch.float32)
     temps[torch.from_numpy(rng.random(num_reqs) < greedy_frac)] = 0.0
     top_k_r = torch.full((num_reqs, 1), top_k, dtype=torch.int32)
     top_p_r = torch.full((num_reqs, 1), top_p, dtype=torch.float32)

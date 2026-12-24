@@ -334,8 +334,8 @@ def _fused_verify_steps(monkeypatch, *, read_offsets=None, topk_candidates=0):
             synthetic_conditional_rates="rates", synthetic_mode="mode"
         ),
         speculative_config=SimpleNamespace(num_speculative_tokens=2),
-        _build_padded_sampling_params=lambda start, end, bonus, temp_dtype: (
-            params.append((start, end, bonus, temp_dtype)) or ("t", "k", "p")
+        _build_padded_sampling_params=lambda start, end, bonus: (
+            params.append((start, end, bonus)) or ("t", "k", "p")
         ),
         _sampler_topk_candidates=lambda start, end, _: topk_candidates,
         mamba_slot_read_offsets=read_offsets,
@@ -396,7 +396,7 @@ def test_fused_verify_passes_the_draws_and_candidate_switches(
     logits = torch.zeros(6, 16, dtype=torch.bfloat16)
     s._fused_read_offsets = (None, 0)
     assert s._sample_spec_verify_fused(logits, md, 1, 3, torch.Generator()) == "out"
-    assert params == [(1, 3, md.bonus_logits_indices, torch.bfloat16)]
+    assert params == [(1, 3, md.bonus_logits_indices)]
     [(name, args)] = calls
     assert args[0] is logits
     assert args[1] is md.bonus_logits_indices and args[2] is md.target_logits_indices
@@ -536,7 +536,7 @@ def test_fused_verify_warmup_runs_each_candidate_variant(
     for (name, args), topk in zip(calls, candidates):
         assert name == ("one_draw" if one_draw else "three_draws")
         temps, top_k, top_p = args[3:6]
-        assert (temps.dtype, tuple(temps.shape)) == (torch.bfloat16, (4, 1))
+        assert (temps.dtype, tuple(temps.shape)) == (torch.float32, (4, 1))
         assert (top_k.dtype, tuple(top_k.shape)) == (torch.int32, (4, 1))
         assert (top_p.dtype, tuple(top_p.shape)) == (torch.float32, (4, 1))
         if one_draw:

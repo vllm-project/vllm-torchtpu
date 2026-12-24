@@ -48,6 +48,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     MASKED_LOGIT_VALUE,
     SAMPLING_EPS,
+    apply_temperature_fp32,
     apply_top_k_top_p,
     gumbel_noise_from_uniform,
 )
@@ -207,11 +208,6 @@ def greedy_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.
     return _decode_greedy(gathered)
 
 
-def _safe_temperatures(temperatures: torch.Tensor) -> torch.Tensor:
-    temps = temperatures.to(torch.float32)
-    return torch.where(temps <= SAMPLING_EPS, 1.0, temps)
-
-
 def sample_topk_topp(
     owner: torch.nn.Module,
     hidden_states: torch.Tensor,
@@ -235,7 +231,7 @@ def sample_topk_topp(
     all_logits = gathered[:, :, :num_cands].reshape(rows, -1).view(torch.float32)
     all_ids = gathered[:, :, num_cands : 2 * num_cands].reshape(rows, -1)
 
-    scaled = all_logits / _safe_temperatures(temperatures)
+    scaled = apply_temperature_fp32(all_logits, temperatures)
     masked = apply_top_k_top_p(scaled, top_k, top_p, topk_candidates=0)
     masked = torch.where(
         masked <= MASKED_LOGIT_VALUE, torch.full_like(masked, float("-inf")), masked
@@ -288,7 +284,7 @@ def sample_pure_temp(
     logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
         owner, hidden_states
     )
-    scaled = logits.to(torch.float32) / _safe_temperatures(temperatures)
+    scaled = apply_temperature_fp32(logits, temperatures)
     blocks = _pad_to_blocks(scaled, CANDIDATE_BLOCK)
     shard_lse, token_id, u_cross = _sample_within_shard(blocks, vocab_start, tp_size, u)
 
