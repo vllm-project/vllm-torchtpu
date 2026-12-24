@@ -14,6 +14,7 @@
 """Out-of-tree (OOT) custom operator layers and wrappers for
 Multi-Head Latent Attention (MLA)."""
 
+from functools import cache
 from typing import Any, ClassVar, cast
 
 import jax
@@ -62,8 +63,10 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
+from vllm_torchtpu.kernels.mla import q_prep
 from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
 from vllm_torchtpu.layers.adapter import pcp_kv_gather as kvg
+from vllm_torchtpu.layers.adapter import rotary_embedding as tpu_rope
 from vllm_torchtpu.layers.adapter.attention import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE,
     PallasMLAttentionBackendImpl,
@@ -318,6 +321,43 @@ def _fake_topk_rows_update(buf: torch.Tensor, rows: torch.Tensor) -> torch.Tenso
 
 
 _TOPK_ROWS_UPDATE_OP.register_fake(_fake_topk_rows_update)
+
+
+def _takes_prepared_q(layer: Any, dcp_size: int, pcp_kv_gather: bool) -> bool:
+    """Whether `layer` takes q absorbed and rotated by `prepare_q`: the sparse
+    single-rank path. The DCP, PCP and scaled-W_UK_T paths absorb in the impl."""
+    return (
+        layer.use_sparse
+        and not layer.dcp_q_replicate
+        and dcp_size == 1
+        and not pcp_kv_gather
+        and layer.W_UK_T.dtype == torch.bfloat16
+        and not hasattr(layer, "W_UK_T_scale")
+        and q_prep.supports_q_prep(
+            layer.num_heads, layer.qk_head_dim, layer.qk_rope_head_dim
+        )
+    )
+
+
+@cache
+def _mla_q_prep_op(rope_dim: int):
+    """`kernels.mla.q_prep.mla_q_prep` as a torch op: `(q, W_UK_T, cos_sin)`."""
+
+    def core(
+        q: jax.Array, w_uk_t: jax.Array, cos_sin: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return q_prep.mla_q_prep(q, w_uk_t, cos_sin, rope_dim=rope_dim)
+
+    def fake(q: torch.Tensor, w_uk_t: torch.Tensor, cos_sin: torch.Tensor):
+        num_heads, _, lkv_dim = w_uk_t.shape
+        return (
+            q.new_empty(q.shape[0], num_heads, lkv_dim),
+            q.new_empty(q.shape[0], num_heads, rope_dim),
+        )
+
+    op = pallas.jax_op(f"pallas::mla_q_prep_rope{rope_dim}", core)
+    op.register_fake(fake)
+    return op
 
 
 def _topk_rows(
@@ -1181,6 +1221,9 @@ class VllmTPUMLAAttention(MLAAttention):
             self.kv_cache_quantized_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE.get(
                 self.kv_cache_dtype.lower().strip()
             )
+        # Set once the weights are final (`process_weights_after_loading`).
+        self.fuses_q_prep = False
+        self.q_prep_op = None
 
     def _gather_dcp_qrep_weights(self) -> None:
         """Query replication attends with the whole DCP group's heads, so the
@@ -1307,6 +1350,20 @@ class VllmTPUMLAAttention(MLAAttention):
         if getattr(impl, "pcp_kv_gather", False):
             self.pcp_write_split_op = impl._build_pcp_write_split_op(self)
             self.pcp_prefill_op = impl._build_pcp_prefill_op(self)
+        self.fuses_q_prep = _takes_prepared_q(self, dcp_size, impl.pcp_kv_gather)
+        # Built here, not in the compiled forward: Dynamo cannot trace
+        # `pallas.jax_op`'s construction.
+        self.q_prep_op = (
+            _mla_q_prep_op(self.qk_rope_head_dim) if self.fuses_q_prep else None
+        )
+
+    def prepare_q(
+        self, q: torch.Tensor, cos_sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(ql_nope, q_pe)` from the q projection's `[T, H * qk_head_dim]`
+        output and the rope's `(cos, sin)` pairs `[T, qk_rope_head_dim]`."""
+        assert self.q_prep_op is not None
+        return self.q_prep_op(q, self.W_UK_T, cos_sin)
 
     def forward(
         self,
@@ -1328,6 +1385,7 @@ class VllmTPUMLAAttention(MLAAttention):
             output=output,
             topk_indices=kwargs.get("topk_indices"),
             q_dcp_replicated=kwargs.get("q_dcp_replicated"),
+            q_absorbed=kwargs.get("q_absorbed", False),
         )
 
 
@@ -1468,6 +1526,20 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         return self.kv_a_layernorm(kv_c), k_pe
 
+    def _fuses_q_prep(
+        self, topk_indices: torch.Tensor | None, llama_4_scaling: torch.Tensor | None
+    ) -> bool:
+        """Whether q is absorbed and rotated in one kernel (`prepare_q`)."""
+        return (
+            topk_indices is not None
+            and llama_4_scaling is None
+            and self.rotary_emb is not None
+            and not self.rotary_emb.is_neox_style
+            and self.rotary_emb.rotary_dim == self.qk_rope_head_dim
+            and tpu_rope.rotates_in_fp32_by_query_dtype_rows(self.rotary_emb)
+            and self.mla_attn.fuses_q_prep
+        )
+
     def _q_proj_layer(self):
         """The projection that produces `q`, whichever of the two is wired."""
         return self.q_b_proj if self.q_lora_rank is not None else self.q_proj
@@ -1544,23 +1616,36 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         if kv_lora is not None:
             kv_c_normed, k_pe = self._split_kv_lora(kv_lora)
 
-        # `dcp_group_size` is 1 unless query replication is on, in which case
-        # the projection already returned the whole DCP group's heads.
-        q = q.view(-1, self.num_heads * self.dcp_group_size, self.qk_head_dim)
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-
         # Add head dim of 1 to k_pe
         k_pe = k_pe.unsqueeze(1)
 
-        if self.rotary_emb is not None:
-            q_pe_dtype = q_pe.dtype
+        q_absorbed = self._fuses_q_prep(topk_indices, llama_4_scaling)
+        if q_absorbed:
+            assert self.rotary_emb is not None
+            # Rotating the unit pairs (1, 0) yields the rope's own (cos, sin).
+            unit_pairs = q.new_zeros(q.shape[0], 1, self.qk_rope_head_dim)
+            unit_pairs[..., 0::2] = 1
             k_pe_dtype = k_pe.dtype
-            q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
-            # RoPE caches/frequencies can be fp32 and promote the rotated
-            # tensors.  Dense MLA requires new KV values to exactly match the
-            # cache dtype, and queries should remain in the activation dtype.
-            q_pe = q_pe.to(dtype=q_pe_dtype)
+            cos_sin, k_pe = self.rotary_emb(positions, unit_pairs, k_pe)
             k_pe = k_pe.to(dtype=k_pe_dtype)
+            q_nope, q_pe = self.mla_attn.prepare_q(q, cos_sin.squeeze(1))
+        else:
+            # `dcp_group_size` is 1 unless query replication is on, in which
+            # case the projection already returned the whole DCP group's heads.
+            q = q.view(-1, self.num_heads * self.dcp_group_size, self.qk_head_dim)
+            q_nope, q_pe = q.split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
+            if self.rotary_emb is not None:
+                q_pe_dtype = q_pe.dtype
+                k_pe_dtype = k_pe.dtype
+                q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+                # RoPE caches/frequencies can be fp32 and promote the rotated
+                # tensors.  Dense MLA requires new KV values to exactly match
+                # the cache dtype, and queries should remain in the activation
+                # dtype.
+                q_pe = q_pe.to(dtype=q_pe_dtype)
+                k_pe = k_pe.to(dtype=k_pe_dtype)
 
         if llama_4_scaling is not None:
             q_nope *= llama_4_scaling
@@ -1591,6 +1676,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             output_shape=(q.shape[0], self.num_heads * self.v_head_dim),
             topk_indices=topk_indices,
             q_dcp_replicated=q_dcp_replicated,
+            q_absorbed=q_absorbed,
         )
 
         if output_gate is not None:

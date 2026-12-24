@@ -131,6 +131,28 @@ def test_upstream_constructors_yield_tpu_classes():
     assert isinstance(via_get_rope, tpu_rope.TpuRotaryEmbedding)
 
 
+def test_unit_pairs_rotate_to_the_rows_of_an_fp32_rope():
+    """What `prepare_q`'s caller relies on to read a rope's (cos, sin)."""
+    rope = RotaryEmbedding(64, 64, MAX_POS, 8e6, False, torch.bfloat16)
+    assert tpu_rope.rotates_in_fp32_by_query_dtype_rows(rope)
+    positions = torch.tensor([0, 5, MAX_POS - 1])
+    unit_pairs = torch.zeros(3, 1, 64, dtype=torch.bfloat16)
+    unit_pairs[..., 0::2] = 1
+    cos_sin, _ = rope.forward_native(
+        positions, unit_pairs, torch.zeros_like(unit_pairs)
+    )
+    cos, sin = rope.cos_sin_cache.to(torch.bfloat16)[positions].chunk(2, dim=-1)
+    torch.testing.assert_close(cos_sin[:, 0, 0::2], cos, rtol=0, atol=0)
+    torch.testing.assert_close(cos_sin[:, 0, 1::2], sin, rtol=0, atol=0)
+
+
+def test_mrope_does_not_rotate_by_query_dtype_rows():
+    mrope = MRotaryEmbedding(
+        HEAD, HEAD, MAX_POS, 10000.0, True, torch.bfloat16, mrope_section=[16, 24, 24]
+    )
+    assert not tpu_rope.rotates_in_fp32_by_query_dtype_rows(mrope)
+
+
 def test_mrope_apply_rotary_emb_is_fp32():
     mrope = MRotaryEmbedding(
         HEAD, HEAD, MAX_POS, 10000.0, True, torch.bfloat16, mrope_section=[16, 24, 24]

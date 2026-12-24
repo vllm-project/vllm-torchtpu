@@ -27,6 +27,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackend,
     PallasMLAttentionBackendImpl,
 )
+from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op as mla_op_module
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     VllmMLAAttention,
     VllmMultiHeadLatentAttentionWrapper,
@@ -353,6 +354,131 @@ def test_mla_wrapper_rope_preserves_activation_dtype():
     assert output.dtype == hidden_states.dtype
 
 
+class _GptjRope:
+    """GPT-J rope with fixed angles, the interface the wrapper reads."""
+
+    is_neox_style = False
+    rotary_dim = 2
+
+    def __call__(self, positions, query, key):
+        cos = torch.cos(positions.float())[:, None, None]
+        sin = torch.sin(positions.float())[:, None, None]
+
+        def rotate(x):
+            x1, x2 = x[..., 0::2].float(), x[..., 1::2].float()
+            out = torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), -1)
+            return out.flatten(-2).to(x.dtype)
+
+        return rotate(query), rotate(key)
+
+
+def _q_prep_wrapper(fuses_q_prep, rope_in_fp32=True):
+    wrapper = VllmMultiHeadLatentAttentionWrapper.__new__(
+        VllmMultiHeadLatentAttentionWrapper
+    )
+    torch.nn.Module.__init__(wrapper)
+    wrapper.kimi_preprocess = None
+    wrapper.q_lora_rank = None
+    wrapper.kv_lora_rank = 4
+    wrapper.qk_nope_head_dim = 3
+    wrapper.qk_rope_head_dim = 2
+    wrapper.qk_head_dim = 5
+    wrapper.num_heads = 2
+    wrapper.v_head_dim = 2
+    wrapper.kv_a_proj_with_mqa = lambda hidden: (
+        torch.ones((hidden.shape[0], 6), dtype=hidden.dtype),
+        None,
+    )
+    wrapper.q_proj = lambda hidden: (
+        torch.arange(hidden.shape[0] * 10, dtype=hidden.dtype).view(-1, 10),
+        None,
+    )
+    wrapper.kv_a_layernorm = lambda value: value
+    wrapper.rotary_emb = _GptjRope()
+    wrapper.is_sparse = True
+    wrapper.indexer = None
+    wrapper.skip_topk = True
+    wrapper.topk_indices_buffer = torch.zeros((3, 8), dtype=torch.int32)
+    wrapper.dcp_q_replicate = False
+    wrapper.dcp_group_size = 1
+    wrapper.g_proj = None
+    wrapper.gate_is_fused = False
+    wrapper.mla_attn = MagicMock(return_value=torch.ones((3, 4), dtype=torch.bfloat16))
+    wrapper.mla_attn.fuses_q_prep = fuses_q_prep
+    wrapper.mla_attn.prepare_q.return_value = (
+        torch.zeros(3, 2, 4, dtype=torch.bfloat16),
+        torch.zeros(3, 2, 2, dtype=torch.bfloat16),
+    )
+    wrapper.o_proj = lambda value: (value, None)
+    with patch(
+        "vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op.tpu_rope."
+        "rotates_in_fp32_by_query_dtype_rows",
+        return_value=rope_in_fp32,
+    ):
+        VllmMultiHeadLatentAttentionWrapper.forward(
+            wrapper,
+            positions=torch.tensor([0, 1, 2]),
+            hidden_states=torch.ones((3, 8), dtype=torch.bfloat16),
+        )
+    return wrapper
+
+
+def test_mla_wrapper_hands_q_and_rope_rows_to_prepare_q():
+    wrapper = _q_prep_wrapper(fuses_q_prep=True)
+    q, cos_sin = wrapper.mla_attn.prepare_q.call_args.args
+    torch.testing.assert_close(
+        q, wrapper.q_proj(torch.ones(3, 8, dtype=torch.bfloat16))[0]
+    )
+    positions = torch.tensor([0.0, 1.0, 2.0])
+    want = torch.stack((torch.cos(positions), torch.sin(positions)), -1)
+    torch.testing.assert_close(cos_sin, want.to(torch.bfloat16))
+    ql_nope, q_pe = wrapper.mla_attn.call_args.args[0]
+    want_ql, want_pe = wrapper.mla_attn.prepare_q.return_value
+    assert ql_nope is want_ql and q_pe is want_pe
+    assert wrapper.mla_attn.call_args.kwargs["q_absorbed"] is True
+
+
+@pytest.mark.parametrize("fuses_q_prep, rope_in_fp32", [(False, True), (True, False)])
+def test_mla_wrapper_without_q_prep_ropes_q_itself(fuses_q_prep, rope_in_fp32):
+    wrapper = _q_prep_wrapper(fuses_q_prep, rope_in_fp32)
+    wrapper.mla_attn.prepare_q.assert_not_called()
+    (q_nope, q_pe) = wrapper.mla_attn.call_args.args[0]
+    assert q_nope.shape == (3, 2, 3) and q_pe.shape == (3, 2, 2)
+    assert wrapper.mla_attn.call_args.kwargs["q_absorbed"] is False
+
+
+def _q_prep_layer(**overrides):
+    layer = SimpleNamespace(
+        use_sparse=True,
+        dcp_q_replicate=False,
+        W_UK_T=torch.zeros(64, 192, 512, dtype=torch.bfloat16),
+        num_heads=64,
+        qk_head_dim=256,
+        qk_rope_head_dim=64,
+    )
+    for name, value in overrides.items():
+        setattr(layer, name, value)
+    return layer
+
+
+@pytest.mark.parametrize(
+    "overrides, dcp_size, pcp_kv_gather, takes",
+    [
+        ({}, 1, False, True),
+        ({}, 2, False, False),
+        ({}, 1, True, False),
+        ({"use_sparse": False}, 1, False, False),
+        ({"dcp_q_replicate": True}, 1, False, False),
+        ({"W_UK_T_scale": torch.ones(64, 1, 512)}, 1, False, False),
+        ({"W_UK_T": torch.zeros(64, 192, 512)}, 1, False, False),
+        ({"num_heads": 8}, 1, False, False),
+    ],
+)
+def test_takes_prepared_q(overrides, dcp_size, pcp_kv_gather, takes):
+    layer = _q_prep_layer(**overrides)
+    assert mla_op_module._takes_prepared_q(layer, dcp_size, pcp_kv_gather) is takes
+
+
 def test_pallas_mla_backend_impl():
     impl = PallasMLAttentionBackendImpl(
         num_heads=16,
@@ -518,6 +644,30 @@ def test_mla_forward_sparse_dispatch_and_quantization():
         torch.bmm(op_out.transpose(0, 1), layer.W_UV).transpose(0, 1).reshape(4, -1)
     )
     torch.testing.assert_close(out, expected_out)
+
+
+def test_mla_forward_takes_an_absorbed_q_as_is():
+    """`q_absorbed`: the sparse op gets the absorbed q_nope untouched."""
+    impl, layer, inputs, _ = _make_impl_and_layer()
+    inputs["kv_cache"] = tuple(
+        torch.zeros(spec.shape, dtype=spec.torch_dtype)
+        for spec in PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+            2, 8, 576, torch.float8_e4m3fn
+        )
+    )
+    ql_nope = torch.randn(4, 16, 512)
+    inputs["q"] = (ql_nope, inputs["q"][1])
+
+    impl.forward(
+        layer=layer,
+        **inputs,
+        topk_indices=torch.zeros((4, 8), dtype=torch.int32),
+        q_absorbed=True,
+    )
+
+    _, got_ql, got_pe = layer.sparse_mla_op.call_args.args[:3]
+    torch.testing.assert_close(got_ql, ql_nope, rtol=0, atol=0)
+    torch.testing.assert_close(got_pe, inputs["q"][1], rtol=0, atol=0)
 
 
 def test_mla_forward_dense_dispatch_without_topk():

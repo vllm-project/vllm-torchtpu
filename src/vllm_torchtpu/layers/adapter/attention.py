@@ -3098,19 +3098,26 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             w_uk_t_scale = getattr(layer, "W_UK_T_scale", None)
         attn_heads = layer.num_heads * (self.dcp_size if use_qrep else 1)
 
-        # Evaluate projection matrices directly across input precision
-        # (`bfloat16`/`float16`/`fp8`) without dynamic `.to(torch.float32)` casting
-        # right before `torch.bmm`.
-        q_nope_t = q_nope.transpose(0, 1)
-        w_uk_t = (
-            w_uk_t_src.to(q_nope_t.dtype)
-            if w_uk_t_src.dtype != q_nope_t.dtype
-            else w_uk_t_src
-        )
-        ql_nope = torch.bmm(q_nope_t, w_uk_t)
-        if w_uk_t_scale is not None:
-            ql_nope = ql_nope * w_uk_t_scale
-        ql_nope = ql_nope.transpose(0, 1).to(input_dtype)
+        if kwargs.get("q_absorbed", False):
+            # `VllmTPUMLAAttention.prepare_q` already applied W_UK_T.
+            assert topk_indices is not None and self.dcp_size == 1, (
+                "an absorbed q is only taken by the single-rank sparse path"
+            )
+            ql_nope = q_nope
+        else:
+            # Evaluate projection matrices directly across input precision
+            # (`bfloat16`/`float16`/`fp8`) without dynamic `.to(torch.float32)`
+            # casting right before `torch.bmm`.
+            q_nope_t = q_nope.transpose(0, 1)
+            w_uk_t = (
+                w_uk_t_src.to(q_nope_t.dtype)
+                if w_uk_t_src.dtype != q_nope_t.dtype
+                else w_uk_t_src
+            )
+            ql_nope = torch.bmm(q_nope_t, w_uk_t)
+            if w_uk_t_scale is not None:
+                ql_nope = ql_nope * w_uk_t_scale
+            ql_nope = ql_nope.transpose(0, 1).to(input_dtype)
 
         ql_nope_flat = ql_nope.view(-1, attn_heads, layer.kv_lora_rank)
         q_pe_flat = q_pe.view(-1, attn_heads, layer.qk_rope_head_dim)
