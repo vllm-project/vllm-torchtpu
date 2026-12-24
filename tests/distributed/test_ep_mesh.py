@@ -242,6 +242,8 @@ def test_mesh_sorts_pallas_devices_by_id_and_caches_by_axis_and_ids(monkeypatch)
     assert ep.build_ep_mesh("experts") is not first
     assert made.call_args.kwargs == {"axis_names": ("experts",)}
     assert made.call_count == 2
+    # Each built mesh's device order, for ops that must share it.
+    assert ep.built_ep_mesh_orders() == ((10, 20, 30, 40),) * 2
 
 
 @pytest.mark.tpu_test
