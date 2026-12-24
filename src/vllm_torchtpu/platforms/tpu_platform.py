@@ -196,6 +196,12 @@ def _check_sparse_mla_gather_env() -> None:
             "gather ring, which needs TPU_SPARSE_MLA_GATHER_BUFFERS > 2 "
             f"(got {buffers})."
         )
+    dcp_ring = envs.TPU_DCP_MLA_GATHER_SKIP_DEAD
+    if dcp_ring in (1, 2):
+        raise ValueError(
+            "TPU_DCP_MLA_GATHER_SKIP_DEAD is the dead-stream ring's depth: 0 (off) "
+            f"or more than 2, got {dcp_ring}."
+        )
 
 
 # ---------------------------------------------------------------------------

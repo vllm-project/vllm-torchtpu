@@ -199,6 +199,7 @@ def _kernel(
     ring_in_sem: Any = None,
     ring_out_sem: Any = None,
     skip_dead: bool = False,
+    rotate_deal: bool = False,
 ):
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
     rope_out_rows = PACKED_OUT_ROWS if packed_out else QUADS_PER_ATOM
@@ -220,7 +221,12 @@ def _kernel(
     def global_atom(owner_batch, atom):
         # `skip_dead`: owner o serves atoms o, o + num_owners, ... so dead
         # streams (clustered at the high atoms of each group) spread evenly.
-        return owner + num_owners * (owner_batch * atoms_per_batch + atom)
+        step = owner_batch * atoms_per_batch + atom
+        if rotate_deal:
+            # Column (o + step) of each num_owners-atom group: rows whose dead
+            # atoms sit at fixed columns spread them over every owner.
+            return num_owners * step + ((owner + step) & (num_owners - 1))
+        return owner + num_owners * step
 
     def index_copies(owner_batch, slot):
         block = index_vmem_ref.shape[1]
@@ -1369,6 +1375,7 @@ def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
         "ring_buffers",
         "in_buffers",
         "skip_dead",
+        "rotate_deal",
     ),
 )
 def dsa_gather_native_sc(
@@ -1396,6 +1403,7 @@ def dsa_gather_native_sc(
     ring_buffers: int = 0,
     in_buffers: int = 2,
     skip_dead: bool = False,
+    rotate_deal: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -1479,6 +1487,12 @@ def dsa_gather_native_sc(
     and deals the atoms out one at a time (owner o takes atoms o, o + 32, ...)
     instead of in whole batches, so the skipped work is spread evenly over the
     subcores. Needs the ring (``in_buffers`` > 2) and ``linear_indices``.
+
+    ``rotate_deal`` (with ``skip_dead``): owner o takes atom (o + s) mod
+    owners of the s-th group of owners consecutive atoms instead of atom o,
+    so index rows of exactly that many atoms (an uncapped DCP top-k row of
+    2048 slots over 32 subcores) do not leave their dead tail atoms on the
+    same subcores every row. Same rows gathered into the same outputs.
 
     ``packed_out`` (TPU_SPARSE_MLA_GATHER_PACKED_ROPE) returns the gathered
     ROPE without its zero tail: u32[out_size // 8, 128], each atom's 16 quads
@@ -1728,6 +1742,8 @@ def dsa_gather_native_sc(
             "skip_dead needs in_buffers > 2 and linear_indices, without "
             "row_live_atoms or is_dcp_mode"
         )
+    if rotate_deal and (not skip_dead or num_owners & (num_owners - 1)):
+        raise ValueError("rotate_deal needs skip_dead and a power-of-2 owner count")
     if in_buffers > 2:
         if row_kwargs or atoms_per_batch % in_buffers:
             raise ValueError(
@@ -1775,6 +1791,7 @@ def dsa_gather_native_sc(
         packed_out=packed_out,
         in_buffers=in_buffers,
         skip_dead=skip_dead,
+        rotate_deal=rotate_deal,
     )
 
     def body(*refs, write_dst_vmem=None, write_dst_sem=None, write_sem=None, **scr):
@@ -1820,6 +1837,7 @@ def dsa_gather_native_sc(
             f"{'_packedout' if packed_out else ''}"
             f"{f'_buf{in_buffers}' if in_buffers != 2 else ''}"
             f"{'_skipdead' if skip_dead else ''}"
+            f"{'_rot' if rotate_deal else ''}"
         ),
     )(*operands)
     if kv_write is None:

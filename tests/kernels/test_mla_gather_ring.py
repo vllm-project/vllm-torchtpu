@@ -225,6 +225,55 @@ def test_skip_dead_matches_ring_on_live_streams(case):
         np.testing.assert_array_equal(np.asarray(got[3]), np.asarray(ref[3]))
 
 
+@pytest.mark.parametrize("case", ["full", "live_ragged"])
+def test_rotated_deal_matches_ring_on_live_streams(case):
+    """`rotate_deal`: rows prefix-packed as a DCP rank's top-k (each token's
+    streams past its kv_len dead, so the dead atoms sit at the high columns of
+    every 32-atom row) gather the ring's rows on every live stream."""
+    _require_tpu()
+    nope, rope, _, rng = _caches(True, seed=41)
+    tokens = 2 * TOKENS
+    count = tokens * TOPK
+    flat = rng.integers(0, PAGES * PAGE_SIZE, count, dtype=np.int32)
+    kv = rng.integers(0, TOPK + 1, tokens)
+    kv[:4] = (0, 1, 1024, TOPK)
+    stream = np.arange(TOPK) // native_sc_gather.NUM_LANES * native_sc_gather.NUM_LANES
+    dead = (stream[None, :] >= kv[:, None]).reshape(-1)
+    marked = np.where(dead, native_sc_gather.DEAD_STREAM, flat).astype(np.int32)
+    live = count if case == "full" else 37 * 1024
+    kw = dict(linear_indices=True, packed_rope=True)
+    kw.update(num_live_indices=jnp.int32(live), live_multiple=1024)
+    ref = _gather(nope, rope, flat.reshape(tokens, TOPK), 4, **kw)
+    got = _gather(
+        nope,
+        rope,
+        marked.reshape(tokens, TOPK),
+        4,
+        skip_dead=True,
+        rotate_deal=True,
+        **kw,
+    )
+    rows = np.flatnonzero(~dead[:live])
+    np.testing.assert_array_equal(np.asarray(got[0])[rows], np.asarray(ref[0])[rows])
+    quad_dead = np.repeat(dead[:live:16].reshape(-1, 4), 4, axis=1).reshape(-1)
+    quads = np.flatnonzero(~quad_dead)
+    np.testing.assert_array_equal(np.asarray(got[1])[quads], np.asarray(ref[1])[quads])
+
+
+def test_rotated_deal_needs_skip_dead():
+    with pytest.raises(ValueError, match="rotate_deal needs skip_dead"):
+        native_sc_gather.dsa_gather_native_sc(
+            jnp.zeros((1024, 128), jnp.uint32),
+            jnp.zeros((256, 128), jnp.uint32),
+            jnp.zeros((TOKENS, TOPK), jnp.int32),
+            out_size=COUNT,
+            atoms_per_batch=16,
+            linear_indices=True,
+            in_buffers=4,
+            rotate_deal=True,
+        )
+
+
 def test_skip_dead_does_not_gather_a_dead_stream():
     """Positive control: a stream marked dead whose index row is live elsewhere
     is not gathered (its output rows are not the cache rows)."""

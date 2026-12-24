@@ -768,6 +768,69 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         np.testing.assert_array_equal(np.asarray(out, np.float32)[empty], 0)
         self.assertTrue(np.all(np.isneginf(np.asarray(lse)[empty])))
 
+    @parameterized.parameters(
+        {"query_tokens": 128, "real_tokens": 100, "chunk": 64},
+        {"query_tokens": 256, "real_tokens": 256, "chunk": 256},
+    )
+    def test_dcp_gather_skip_dead_matches_window_skip(
+        self, query_tokens, real_tokens, chunk
+    ):
+        """`dcp_gather_skip_dead` (uncapped DCP): bit-exact vs the window skip,
+        with every output row of a stream it skips NaN-poisoned, so a dead row
+        the attention read would turn the output NaN. Positive control: one
+        poisoned live row does."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("SparseCore cache-layout attention requires a TPU")
+        # Around 16-slot stream, 64-slot atom and 1024-slot window edges.
+        counts = np.resize(
+            np.array([0, 1, 15, 16, 17, 64, 1000, 1023, 1024, 1025, 1040, 1100, 2048]),
+            query_tokens,
+        )
+        np.random.default_rng(7).shuffle(counts)
+        run, base, _ = self._capped_live_problem(
+            query_tokens, real_tokens, 20261224, counts=counts
+        )
+        kw = dict(base, gather_and_attention_chunk_size=chunk, is_dcp_mode=True)
+        gather = sparse_mla.native_sc_gather.dsa_gather_native_sc
+        poison_live_row = []
+
+        def poisoned(nope_c, rope_c, idx, **k):
+            nope, rope = gather(nope_c, rope_c, idx, **k)
+            assert k.get("skip_dead") and k.get("rotate_deal")
+            flat = idx.reshape(-1, sparse_mla.native_sc_gather.NUM_LANES)
+            dead = jnp.repeat(
+                flat[:, 0] == sparse_mla.native_sc_gather.DEAD_STREAM,
+                sparse_mla.native_sc_gather.NUM_LANES,
+            )
+            if poison_live_row:
+                dead = dead.at[poison_live_row[0]].set(True)
+            nan = jnp.uint32(0xFFFFFFFF)
+            nope = jnp.where(dead[:, None], nan, nope)
+            rope = jnp.where(dead[::4, None], nan, rope)
+            return nope, rope
+
+        ref, ref_lse = jax.block_until_ready(run(**kw))
+        on, on_lse = jax.block_until_ready(run(dcp_gather_skip_dead=4, **kw))
+        with mock.patch.object(
+            sparse_mla.native_sc_gather, "dsa_gather_native_sc", poisoned
+        ):
+            out, lse = jax.block_until_ready(
+                run(jit=False, dcp_gather_skip_dead=4, **kw)
+            )
+            token = int(np.argmax(counts[:chunk] > 16))
+            poison_live_row.append(token * 2048 + 3)
+            ctl, _ = jax.block_until_ready(run(jit=False, dcp_gather_skip_dead=4, **kw))
+        n = real_tokens
+        for got, got_lse in ((on, on_lse), (out, lse)):
+            np.testing.assert_array_equal(
+                np.asarray(got, np.float32)[:n], np.asarray(ref, np.float32)[:n]
+            )
+            np.testing.assert_array_equal(
+                np.asarray(got_lse)[:n], np.asarray(ref_lse)[:n]
+            )
+        self.assertFalse(np.isnan(np.asarray(out, np.float32)[:n]).any())
+        self.assertTrue(np.isnan(np.asarray(ctl, np.float32)[token]).any())
+
     @parameterized.product(
         (
             {"page_size": 256, "total_pages": 2085, "pages_per_seq": 256},

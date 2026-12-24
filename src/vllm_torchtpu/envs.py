@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_MASK_IN_KERNEL: bool = False
     TPU_DCP_MLA_FUSED_PREP: bool = False
     TPU_DCP_MLA_MIXED_LIVE: bool = False
+    TPU_DCP_MLA_GATHER_SKIP_DEAD: int = 4
     TPU_DCP_MLA_MIXED_LIVE_WIDTHS: str = ""
     TPU_MLA_DECODE_ROW_WIDTHS: str = ""
     TPU_DCP_MLA_MIXED_BODY: str = ""
@@ -731,6 +732,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kv_len are masked).
     "TPU_SPARSE_MLA_GATHER_SKIP_DEAD": env_bool(
         "TPU_SPARSE_MLA_GATHER_SKIP_DEAD", default=False
+    ),
+    # Uncapped DCP sparse MLA, chunks above TPU_DCP_MLA_SMALL_CHUNK_TOKENS: the
+    # native SparseCore gather reads only each token's live 16-slot streams
+    # (its prefix-packed [0, kv_len) of the 2048 top-k slots) with this many
+    # atoms in flight per subcore, dealing the atoms over the 32 subcores in
+    # rotation, instead of skipping whole dead 1024-slot windows only. Under
+    # DCP 2 a rank owns ~half of each row, so this about halves the rows read;
+    # the 4096-token prefill call (16 chunks) measured 6.06 -> 4.44 ms. Same
+    # outputs bit for bit (rows past kv_len are masked). 0 = the window skip.
+    "TPU_DCP_MLA_GATHER_SKIP_DEAD": env_nonnegative_int(
+        "TPU_DCP_MLA_GATHER_SKIP_DEAD", 4
     ),
     # Capped path: the native gather skips each window row's atoms past its live
     # top-k count (outputs unchanged). On by default.

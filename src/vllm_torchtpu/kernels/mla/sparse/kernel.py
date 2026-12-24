@@ -4410,6 +4410,7 @@ def prepare_outputs(
         "sparsecore_gather_ring_buffers",
         "sparsecore_gather_buffers",
         "sparsecore_gather_skip_dead",
+        "dcp_gather_skip_dead",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -4474,6 +4475,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_ring_buffers: int = 0,
     sparsecore_gather_buffers: int = 2,
     sparsecore_gather_skip_dead: bool = False,
+    dcp_gather_skip_dead: int = 0,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -4573,6 +4575,15 @@ def sparse_ragged_paged_attention(
         that run the ring (`sparsecore_gather_buffers` > 2 dividing their
         atoms per batch); the prep marks no stream elsewhere. Attention
         outputs are unchanged.
+      dcp_gather_skip_dead: Uncapped DCP chunks larger than
+        `small_chunk_tokens` (SparseCore layout): gather only each token's
+        live 16-slot streams (`[0, kv_len)` of its prefix-packed row) with
+        this many atoms in flight per subcore, the atoms dealt round-robin
+        and rotated over the subcores (`dsa_gather_native_sc(skip_dead=True,
+        rotate_deal=True)`), instead of skipping whole dead
+        `atoms_per_batch`-atom windows only. 0 = off. Rows past kv_len are
+        left unwritten, as the skipped windows already are; the attention
+        masks them, so outputs are unchanged.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -5333,6 +5344,7 @@ def sparse_ragged_paged_attention(
             sparsecore_gather_ring_buffers=sparsecore_gather_ring_buffers,
             sparsecore_gather_buffers=sparsecore_gather_buffers,
             sparsecore_gather_skip_dead=skip_dead,
+            dcp_gather_skip_dead=dcp_gather_skip_dead,
             is_dcp_mode=is_dcp_mode,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
@@ -5612,6 +5624,7 @@ def sparse_attention_chunk(
     sparsecore_gather_ring_buffers: int = 0,
     sparsecore_gather_buffers: int = 2,
     sparsecore_gather_skip_dead: bool = False,
+    dcp_gather_skip_dead: int = 0,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -6404,7 +6417,31 @@ def sparse_attention_chunk(
     tc_num_row_subchunks = 32
     dcp_gather_atoms = sparsecore_atoms_per_batch
     gather_step = native_sc_gather.OCCURRENCES_PER_ATOM
-    if (
+    # `dcp_gather_skip_dead`: mark each token's dead 16-slot streams (its row
+    # is prefix-packed, so a stream starting at or past kv_len holds no live
+    # slot) for the skipping gather below, in place of the window rewrite.
+    stream_skip = bool(
+        dcp_gather_skip_dead
+        and is_dcp_mode
+        and sparsecore_layout
+        and capped_windows is None
+        and indices is not None
+        and chunk_size > small_chunk_tokens
+        and topk % gather_step == 0
+        and native_sc_gather.live_vec_geometry(chunk_size * topk, dcp_gather_atoms)[2]
+        % dcp_gather_skip_dead
+        == 0
+    )
+    if stream_skip:
+        assert indices is not None
+        lanes = native_sc_gather.NUM_LANES
+        stream_start = jnp.arange(topk, dtype=jnp.int32) // lanes * lanes
+        indices = jnp.where(
+            stream_start[None, :] >= kv_lens[start_pos:end_pos, None],
+            native_sc_gather.DEAD_STREAM,
+            indices,
+        )
+    elif (
         is_dcp_mode
         and capped_windows is None
         and topk >= gather_step
@@ -6605,7 +6642,14 @@ def sparse_attention_chunk(
                     num_live_indices=num_valid_indices,
                     live_multiple=kernel_batch_size * topk,
                 )
-            if (
+            if stream_skip:
+                live_kwargs.update(
+                    linear_indices=True,
+                    in_buffers=dcp_gather_skip_dead,
+                    skip_dead=True,
+                    rotate_deal=True,
+                )
+            elif (
                 sparsecore_gather_ring_buffers
                 and sparsecore_gather_pipelined
                 and not is_dcp_mode
@@ -6629,7 +6673,9 @@ def sparse_attention_chunk(
                     wait_mode=sparsecore_gather_wait_mode,
                     serve_pipelined=sparsecore_gather_pipelined,
                     early_dma=sparsecore_gather_early_dma,
-                    **({"is_dcp_mode": True} if is_dcp_mode else {}),
+                    **(
+                        {"is_dcp_mode": True} if is_dcp_mode and not stream_skip else {}
+                    ),
                     **({"linear_indices": True} if linear_indices else {}),
                     packed_rope=packed_rope,
                     **({"packed_out": True} if packed_gather else {}),

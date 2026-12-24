@@ -1879,6 +1879,7 @@ def sparse_mla_attention_dcp(
             sparsecore_gather_early_dma=dcp_gather_early_dma(topk_idx.shape[0]),
             sparsecore_gather_buffers=envs.TPU_SPARSE_MLA_GATHER_BUFFERS,
             sparsecore_gather_skip_dead=envs.TPU_SPARSE_MLA_GATHER_SKIP_DEAD,
+            dcp_gather_skip_dead=envs.TPU_DCP_MLA_GATHER_SKIP_DEAD,
             lse_mask_empty=mask_in_kernel,
             fused_window_prep=fused_prep,
             mixed_live_gather=envs.TPU_DCP_MLA_MIXED_LIVE,
