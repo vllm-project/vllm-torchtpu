@@ -98,8 +98,9 @@ def _decode_state_resident(
     prefill branch is the program's cost. Measured on NemotronH (TP8, 33
     slots, 23 layers per decode step, full-depth microbenchmark): the Mamba
     decode kernels take 223 -> 147 us per step with 32 live rows, 138 -> 111
-    with 16, 94 -> 88 with 8, and 84 -> 93 with 1 (the copies of the slots no
-    live row wrote).
+    with 16, 94 -> 88 with 8, 88 -> 91 with 4 and 84 -> 93 with 1 (below ~8
+    live rows the copies of the slots no live row wrote cost more than the
+    ring kernel; those steps were host-bound there).
     """
     if projected_states.shape[0] > max_reqs:
         return False
