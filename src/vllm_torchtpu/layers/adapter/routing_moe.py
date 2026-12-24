@@ -497,6 +497,7 @@ def _moe_fn(
     split: int = 1,
     router: routing_moe_replicated.Router | None = None,
     shared_expert: bool = False,
+    norm_eps: float | None = None,
 ):
     """The JAX function _build_op exports, on global operands laid out by
     spec's partition specs. gather_layout: staged_tp32.layout of the mesh,
@@ -508,7 +509,9 @@ def _moe_fn(
     the function also takes the replicated shared expert's (gate, w13,
     w13_scale, w2) and returns routed + gated shared expert
     (routing_moe_replicated, `shared`), for the buckets whose kernel routes
-    and gathers on staged_tp32 (`shared_expert_in_op`)."""
+    and gathers on staged_tp32 (`shared_expert_in_op`); with norm_eps also
+    the residual and the next layer's input norm weight, returning (residual,
+    normed rows) (`SharedExpert`)."""
     if router is not None and (spec.use_sp or mesh_expert_order is not None):
         raise ValueError("routing in the op needs replicated tokens in mesh order")
     ep = mesh.shape[EP_AXIS_NAME]
@@ -587,6 +590,7 @@ def _moe_fn(
                 split=split,
                 router=kernel_router,
                 shared=shared,
+                norm_eps=norm_eps,
             )
         if split > 1:
             # [tokens, topk * split]: every slice of each picked expert (ids
@@ -647,6 +651,43 @@ def _moe_fn(
 
     # Every operand is annotated jax.Array: torch_tpu infers static argnums
     # from the signature and refuses an unannotated one.
+    if shared_expert and norm_eps is not None:
+
+        def moe_shared_norm(
+            x: jax.Array,
+            topk_weights: jax.Array,
+            topk_ids: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            ep_shard_idx: jax.Array,
+            shared_gate: jax.Array,
+            shared_w13: jax.Array,
+            shared_w13_scale: jax.Array,
+            shared_w2: jax.Array,
+            residual: jax.Array,
+            norm_weight: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return moe(
+                x,
+                topk_weights,
+                topk_ids,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                ep_shard_idx,
+                shared_gate,
+                shared_w13,
+                shared_w13_scale,
+                shared_w2,
+                residual,
+                norm_weight,
+            )
+
+        return moe_shared_norm
+
     if shared_expert:
 
         def moe_shared(
@@ -896,6 +937,7 @@ def _build_op(
     split: int = 1,
     router: routing_moe_replicated.Router | None = None,
     shared_expert: bool = False,
+    norm_eps: float | None = None,
 ):
     spec = _moe_spec(mesh, activation, use_sp)
     gather_layout = (
@@ -916,6 +958,17 @@ def _build_op(
         else f"_routed_top{router.topk}_{jnp.dtype(router.weights_dtype).name}"
     )
     shared = "_shared_expert" if shared_expert else ""
+    shared_operands = (
+        0
+        if not shared_expert
+        else routing_moe_replicated.SHARED_EXPERT_OPERANDS
+        if norm_eps is None
+        else routing_moe_replicated.SHARED_EXPERT_NORM_OPERANDS
+    )
+    if norm_eps is not None:
+        # The exact epsilon: ops registered under one name share a dispatch entry.
+        eps = float(norm_eps).hex().replace("-", "m").replace(".", "_")
+        shared += "_norm_eps" + eps.replace("+", "p")
     op = pallas.jax_op(
         f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{gather}{slices}"
         f"{routed}{shared}",
@@ -928,6 +981,7 @@ def _build_op(
             split,
             router,
             shared_expert,
+            norm_eps,
         ),
         mesh=mesh,
         input_partition_specs=(
@@ -939,16 +993,21 @@ def _build_op(
             spec.w1_scale_pspec,
             spec.w2_scale_pspec,
             spec.ep_shard_idx_pspec,
-            # The shared expert's gate and weights, the same on every rank.
-            *(PartitionSpec(),) * (4 if shared_expert else 0),
+            # The shared expert's operands, the same on every rank.
+            *(PartitionSpec(),) * shared_operands,
         ),
-        output_partition_specs=spec.out_pspec,
+        output_partition_specs=spec.out_pspec
+        if norm_eps is None
+        else (spec.out_pspec, spec.out_pspec),
     )
 
-    # The op returns the rows it was given, so the output shape is known
-    # without exporting.
+    # The op returns the rows it was given (with the next norm: the residual
+    # and the normalized rows), so the output shape is known without
+    # exporting.
     def _fake(x, *_args, **_kwargs):
-        return torch.empty_like(x)
+        if norm_eps is None:
+            return torch.empty_like(x)
+        return torch.empty_like(x), torch.empty_like(x)
 
     op.register_fake(_fake)
     return op
@@ -1076,7 +1135,7 @@ def prebuild_routing_moe(
         raise _refusal(reason)
 
     order = None if tuple(order) == tuple(range(ep)) else tuple(order)
-    replicated_op = routed_op = routed_shared_op = None
+    replicated_op = routed_op = routed_shared_op = build_shared = None
     if moe_config.is_sequence_parallel and envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS:
         if moe_config.dp_size > 1:
             raise _refusal(
@@ -1106,7 +1165,8 @@ def prebuild_routing_moe(
             # Kept only for a layer whose shared expert it can run (the MoE
             # runner's arm_shared_experts).
             if staged and envs.TPU_ROUTING_MOE_SHARED_EXPERT:
-                routed_shared_op = _build_op(
+                build_shared = functools.partial(
+                    _build_op,
                     mesh,
                     activation,
                     order,
@@ -1117,6 +1177,7 @@ def prebuild_routing_moe(
                     router=router,
                     shared_expert=True,
                 )
+                routed_shared_op = build_shared()
         else:
             logger.info_once(
                 "[MoE]: replicated-token routing_moe takes picked experts: %s.",
@@ -1125,6 +1186,7 @@ def prebuild_routing_moe(
     setattr(layer, ROUTING_MOE_REPLICATED_OP_ATTR, replicated_op)
     setattr(layer, ROUTING_MOE_ROUTED_OP_ATTR, routed_op)
     setattr(layer, ROUTING_MOE_ROUTED_SHARED_OP_ATTR, routed_shared_op)
+    setattr(layer, _SHARED_BUILD_ATTR, build_shared)
 
     layer.register_buffer(
         ROUTING_MOE_EP_SHARD_IDX_ATTR,
@@ -1207,6 +1269,13 @@ def routes_in_op(layer) -> bool:
     )
 
 
+# The layer attribute holding the routed shared op's builder, which takes the
+# next layer's input norm's epsilon (`arm_shared_expert_norm`), and the one
+# holding {epsilon: that op}.
+_SHARED_BUILD_ATTR = "_routing_moe_shared_build"
+ROUTING_MOE_SHARED_NORM_OPS_ATTR = "_routing_moe_shared_norm_ops"
+
+
 @dataclasses.dataclass(frozen=True)
 class SharedExpert:
     """A replicated shared expert (vLLM's Qwen2MoeMLP) as the routed shared op
@@ -1219,6 +1288,12 @@ class SharedExpert:
     w13: torch.Tensor
     w13_scale: torch.Tensor
     w2: torch.Tensor
+    # With the residual [tokens, hidden] and the next layer's input norm (a
+    # Gemma RMS norm armed by `arm_shared_expert_norm`), the op returns that
+    # layer's input: (residual + the MoE output, its norm).
+    residual: torch.Tensor | None = None
+    norm_weight: torch.Tensor | None = None
+    norm_eps: float | None = None
 
 
 # The layer attribute holding the most tokens whose replicated-token bucket
@@ -1296,6 +1371,41 @@ def drop_shared_expert_op(layer) -> None:
     """The layer's shared expert stays on the MoE runner."""
     setattr(layer, ROUTING_MOE_ROUTED_SHARED_OP_ATTR, None)
     setattr(layer, ROUTING_MOE_SHARED_MAX_TOKENS_ATTR, 0)
+    setattr(layer, ROUTING_MOE_SHARED_NORM_OPS_ATTR, None)
+
+
+def shared_expert_norm_max_tokens(layer, hidden: int, shared_intermediate: int) -> int:
+    """The most replicated tokens, up to the shared expert's own bound
+    (`arm_shared_expert`), whose bucket fits the shared expert and the next
+    layer's input norm beside the staged gather. At weight load."""
+    ep, split = _ep_and_split(layer)
+    max_tokens = getattr(layer, ROUTING_MOE_SHARED_MAX_TOKENS_ATTR, 0)
+    fit = [
+        t
+        for t in range(ep, max_tokens + 1, ep)
+        if routing_moe_replicated.shared_expert_fits(
+            t,
+            hidden,
+            shared_intermediate,
+            ep,
+            layer.moe_config.experts_per_token * split,
+            next_norm=True,
+        )
+    ]
+    return max(fit, default=0)
+
+
+def arm_shared_expert_norm(layer, eps: float) -> None:
+    """Build the layer's routed shared op variant that also runs the next
+    layer's input norm of epsilon `eps` (`SharedExpert`). At weight load, on a
+    layer armed for the shared expert."""
+    build = getattr(layer, _SHARED_BUILD_ATTR, None)
+    if build is None or getattr(layer, ROUTING_MOE_ROUTED_SHARED_OP_ATTR) is None:
+        raise RuntimeError("arm_shared_expert_norm: the layer has no routed shared op")
+    ops = dict(getattr(layer, ROUTING_MOE_SHARED_NORM_OPS_ATTR, None) or {})
+    if eps not in ops:
+        ops[eps] = build(norm_eps=float(eps))
+    setattr(layer, ROUTING_MOE_SHARED_NORM_OPS_ATTR, ops)
 
 
 def routing_moe_from_logits(
@@ -1309,7 +1419,7 @@ def routing_moe_from_logits(
     experts moe_routing.route picks, weighted alike up to the last float32
     bits before the weights' rounding (routing_moe_replicated._route). With
     `shared` (admitted by `shared_expert_in_op`), returns routed + gated
-    shared expert."""
+    shared expert; with its next norm (`SharedExpert`), that layer's input."""
     if not routes_in_op(layer):
         raise RuntimeError(
             "routing_moe_from_logits: the layer does not route in the op"
@@ -1322,15 +1432,15 @@ def routing_moe_from_logits(
     )
     if padding is None:
         padding = torch.zeros(num_tokens, dtype=torch.bool, device=hidden_states.device)
-    attr = (
-        ROUTING_MOE_ROUTED_OP_ATTR
-        if shared is None
-        else ROUTING_MOE_ROUTED_SHARED_OP_ATTR
-    )
-    extra = (
-        () if shared is None else (shared.gate, shared.w13, shared.w13_scale, shared.w2)
-    )
-    return getattr(layer, attr)(
+    if shared is None:
+        op, extra = getattr(layer, ROUTING_MOE_ROUTED_OP_ATTR), ()
+    else:
+        op = getattr(layer, ROUTING_MOE_ROUTED_SHARED_OP_ATTR)
+        extra = (shared.gate, shared.w13, shared.w13_scale, shared.w2)
+        if shared.norm_eps is not None:
+            op = getattr(layer, ROUTING_MOE_SHARED_NORM_OPS_ATTR)[shared.norm_eps]
+            extra = (*extra, shared.residual, shared.norm_weight)
+    return op(
         hidden_states,
         router_logits,
         padding,

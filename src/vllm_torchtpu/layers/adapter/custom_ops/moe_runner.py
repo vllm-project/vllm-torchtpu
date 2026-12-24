@@ -13,6 +13,7 @@
 # limitations under the License.
 """Out-of-tree (OOT) MoE runner: the TPU side of vLLM's MoE forward path."""
 
+import dataclasses
 import inspect
 from collections.abc import Callable
 from typing import Any
@@ -375,6 +376,10 @@ class VllmMoERunner(MoERunner):
     # (`forward_post_attention_tail`, 0: none) and the norm's epsilon.
     _tail_max_tokens = 0
     _tail_eps = 0.0
+    # The most tokens whose bucket also runs the next layer's input norm in
+    # the MoE output gather, and that norm's epsilon (`arm_post_attention_tail`).
+    _tail_next_max_tokens = 0
+    _tail_next_eps = 0.0
 
     def _tail_refusal(self) -> str | None:
         """Why kernels/post_attention_tail can't run this layer's tail, or
@@ -416,11 +421,15 @@ class VllmMoERunner(MoERunner):
             return f"the shared expert gate is not [{hidden}, 1] or [1, {hidden}]"
         return None
 
-    def arm_post_attention_tail(self, eps: float) -> str | None:
+    def arm_post_attention_tail(
+        self, eps: float, next_eps: float | None = None
+    ) -> str | None:
         """Run this layer's post-attention tail (RMS norm of epsilon `eps`)
         in its attention all-reduce in the replicated-token buckets that
-        fit; why not, or None. After the weights load and the staged
-        all-reduce is armed: it builds and self-tests the op."""
+        fit; why not, or None. With `next_eps`, the next layer's input norm
+        (a Gemma RMS norm of that epsilon) may also run in the MoE output
+        gather, in the buckets that fit it. After the weights load and the
+        staged all-reduce is armed: it builds and self-tests the op."""
         from vllm_torchtpu.distributed import staged_all_reduce
         from vllm_torchtpu.layers.adapter import routing_moe
 
@@ -446,6 +455,20 @@ class VllmMoERunner(MoERunner):
         )
         object.__setattr__(self, "_tail_max_tokens", max_tokens)
         object.__setattr__(self, "_tail_eps", float(eps))
+        next_max = 0
+        if next_eps is not None:
+            next_max = min(
+                max_tokens,
+                routing_moe.shared_expert_norm_max_tokens(
+                    self.routed_experts,
+                    self.moe_config.hidden_dim,
+                    self._shared_experts._layer.down_proj.weight.shape[0],
+                ),
+            )
+        if next_max:
+            routing_moe.arm_shared_expert_norm(self.routed_experts, float(next_eps))
+            object.__setattr__(self, "_tail_next_max_tokens", next_max)
+            object.__setattr__(self, "_tail_next_eps", float(next_eps))
         return None
 
     def post_attention_tail_in_op(self, hidden_states: torch.Tensor) -> bool:
@@ -462,11 +485,23 @@ class VllmMoERunner(MoERunner):
             and routing_moe.shared_expert_in_op(self.routed_experts, hidden_states)
         )
 
+    def post_attention_tail_takes_next_norm(self, hidden_states: torch.Tensor) -> bool:
+        """Whether this bucket's tail (`post_attention_tail_in_op`) also runs
+        the next layer's input norm (`forward_post_attention_tail`'s
+        next_norm_weight). Plain integer arithmetic: asked under
+        torch.compile."""
+        return bool(
+            self._tail_next_max_tokens
+            and hidden_states.shape[0] <= self._tail_next_max_tokens
+            and self.post_attention_tail_in_op(hidden_states)
+        )
+
     def forward_post_attention_tail(
         self,
         partial: torch.Tensor,
         residual: torch.Tensor,
         norm_weight: torch.Tensor,
+        next_norm_weight: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A replicated-token decode layer from its attention all-reduce on,
         for a bucket `post_attention_tail_in_op` admits: the all-reduce of
@@ -474,7 +509,10 @@ class VllmMoERunner(MoERunner):
         (norm_weight + 1), the router and the shared expert's gate as its
         epilogue (staged_all_reduce_tail), then the routing MoE op with the
         shared expert beside its gather. Returns (MoE output, the new
-        residual). Parameters and step state are first
+        residual); with the next layer's input norm weight (a bucket
+        `post_attention_tail_takes_next_norm` admits), that layer's input:
+        (the norm of residual + MoE output, that residual). Parameters and
+        step state are first
         read in the order the other buckets' traces read them (the norm's
         weight, the residual, the router gate, the sequence-parallel
         context's token counts, shared gate_up, shared down, shared gate,
@@ -505,17 +543,28 @@ class VllmMoERunner(MoERunner):
                 self.gate.weight,
                 expert_gate.weight,
             )
-            out = routing_moe.routing_moe_from_logits(
-                layer,
-                normed,
-                self.router.prepare_monolithic_logits(logits),
-                routing_moe.SharedExpert(
-                    gate=gate,
-                    w13=gate_up.weight,
-                    w13_scale=gate_up.weight_scale,
-                    w2=down.weight,
-                ),
+            shared = routing_moe.SharedExpert(
+                gate=gate,
+                w13=gate_up.weight,
+                w13_scale=gate_up.weight_scale,
+                w2=down.weight,
             )
+            logits = self.router.prepare_monolithic_logits(logits)
+            if next_norm_weight is not None:
+                # The router routes in the op: no zero expert to add.
+                residual, normed = routing_moe.routing_moe_from_logits(
+                    layer,
+                    normed,
+                    logits,
+                    dataclasses.replace(
+                        shared,
+                        residual=residual,
+                        norm_weight=next_norm_weight,
+                        norm_eps=self._tail_next_eps,
+                    ),
+                )
+                return normed, residual
+            out = routing_moe.routing_moe_from_logits(layer, normed, logits, shared)
         return self._maybe_add_zero_expert_output(out), residual
 
     def _fused_ep_owns_pcp_collectives(self) -> bool:
@@ -584,39 +633,64 @@ def arm_shared_experts(model: torch.nn.Module) -> int:
     return armed
 
 
+def _decoder_stacks(model: torch.nn.Module):
+    """(decoder layers in order, the final norm or None) of each layer stack
+    in the model: a module holding `layers` whose members have an
+    `input_layernorm`."""
+    for m in model.modules():
+        layers = getattr(m, "layers", None)
+        if not isinstance(layers, torch.nn.ModuleList):
+            continue
+        stack = [
+            layer
+            for layer in layers
+            if isinstance(getattr(layer, "input_layernorm", None), torch.nn.Module)
+        ]
+        if stack:
+            yield stack, getattr(m, "norm", None)
+
+
 def arm_post_attention_tails(model: torch.nn.Module) -> int:
     """After the staged all-reduce is armed: let each decoder layer whose MoE
     runner runs the shared expert in the routing op, and whose
     post-attention norm is a Gemma RMS norm, run its post-attention tail in
-    the attention all-reduce (`VllmMoERunner.arm_post_attention_tail`; the
-    decoder layer's forward takes it, models/vllm/qwen3_next_patch.py).
-    Returns the layers armed."""
+    the attention all-reduce (`VllmMoERunner.arm_post_attention_tail`), and
+    the next layer's input norm (or the stack's final norm) in the MoE output
+    gather when that is a Gemma RMS norm too and the layer scales nothing in
+    between. The decoder layer's and model's forwards take them
+    (models/vllm/qwen3_next_patch.py). Returns the layers armed."""
     from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 
-    layers = [
-        m
-        for m in model.modules()
-        if isinstance(getattr(m, "post_attention_layernorm", None), torch.nn.Module)
-        and isinstance(getattr(getattr(m, "mlp", None), "experts", None), VllmMoERunner)
-    ]
-    armed, why = 0, set()
-    for layer in layers:
-        norm = layer.post_attention_layernorm
-        reason = (
-            f"post-attention norm {type(norm).__name__}"
-            if type(norm) is not GemmaRMSNorm
-            else layer.mlp.experts.arm_post_attention_tail(norm.variance_epsilon)
-        )
-        if reason is None:
-            armed += 1
-        else:
-            why.add(reason)
-    if layers:
+    armed = total = 0
+    why = set()
+    for stack, final_norm in _decoder_stacks(model):
+        nexts = [layer.input_layernorm for layer in stack[1:]] + [final_norm]
+        for layer, nxt in zip(stack, nexts, strict=True):
+            runner = getattr(getattr(layer, "mlp", None), "experts", None)
+            norm = getattr(layer, "post_attention_layernorm", None)
+            if not isinstance(runner, VllmMoERunner) or norm is None:
+                continue
+            total += 1
+            if type(norm) is not GemmaRMSNorm:
+                why.add(f"post-attention norm {type(norm).__name__}")
+                continue
+            next_eps = (
+                nxt.variance_epsilon
+                if type(nxt) is GemmaRMSNorm
+                and not getattr(layer, "layer_scale", False)
+                else None
+            )
+            reason = runner.arm_post_attention_tail(norm.variance_epsilon, next_eps)
+            if reason is None:
+                armed += 1
+            else:
+                why.add(reason)
+    if total:
         logger.info(
             "Replicated-token decode layers run the post-attention tail in their "
             "all-reduce in %d of %d layers%s.",
             armed,
-            len(layers),
+            total,
             f" (others: {'; '.join(sorted(why))})" if why else "",
         )
     return armed

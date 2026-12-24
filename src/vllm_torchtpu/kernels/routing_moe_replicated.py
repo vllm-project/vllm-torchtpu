@@ -693,18 +693,78 @@ def shared_expert_combines(num_tokens: int, ep_size: int) -> bool:
     return per_rank > 0 and _COMBINE_ROWS % per_rank == 0
 
 
-def _shared_expert_side(x: jax.Array, shared: tuple, slots: int) -> staged_tp32.Side:
+# The shared expert's operands (gate, w13, w13_scale, w2), and with the next
+# layer's input norm also the residual [T, hidden] and that norm's weight.
+SHARED_EXPERT_OPERANDS = 4
+SHARED_EXPERT_NORM_OPERANDS = 6
+
+
+def _combine(prog, gate_ref, num_tokens, hidden, block, out_ref, next_norm=None):
+    """out_ref = the gathered routed rows (`block(m)`: mesh index m's) + the
+    gated expert (`prog.output`, gate_ref [T, 1] or on every lane of
+    [T, 128]), an output row tile at a time, as upstream's shared + routed add
+    rounds them. With next_norm = (normed ref, norm weight ref, eps), out_ref
+    holds the residual on entry and gets residual + that sum rounded to bf16,
+    and normed its RMS norm times (weight + 1): the next layer's input norm as
+    layers/adapter/ir_ops.fused_add_rms_norm computes it."""
+    per_rank = num_tokens // staged_tp32.NUM_DEVICES
+    ranks = _COMBINE_ROWS // per_rank  # mesh indices per output row tile
+    for t in range(num_tokens // _COMBINE_ROWS):
+        rows = slice(t * _COMBINE_ROWS, (t + 1) * _COMBINE_ROWS)
+        ss = jnp.zeros((_COMBINE_ROWS, 1), jnp.float32)
+        for c in range(0, hidden, _COMBINE_COLS):
+            cols = slice(c, c + _COMBINE_COLS)
+            routed = jnp.concatenate(
+                [block(t * ranks + i)[:, cols] for i in range(ranks)], axis=0
+            )
+            out = prog.output(gate_ref[rows, :1], rows, cols) + routed
+            if next_norm is None:
+                out_ref[rows, cols] = out
+                continue
+            new = (
+                out.astype(jnp.float32) + out_ref[rows, cols].astype(jnp.float32)
+            ).astype(out_ref.dtype)
+            out_ref[rows, cols] = new
+            new = new.astype(jnp.float32)
+            ss += jnp.sum(new * new, axis=1, keepdims=True)
+        if next_norm is None:
+            continue
+        normed, weight, eps = next_norm
+        inv = jax.lax.rsqrt(ss / hidden + eps)
+        for c in range(0, hidden, _COMBINE_COLS):
+            cols = slice(c, c + _COMBINE_COLS)
+            w = weight[cols].reshape(1, _COMBINE_COLS).astype(jnp.float32) + 1.0
+            normed[rows, cols] = (
+                out_ref[rows, cols].astype(jnp.float32) * inv * w
+            ).astype(normed.dtype)
+
+
+def _shared_expert_side(
+    x: jax.Array, shared: tuple, slots: int, norm_eps: float | None = None
+) -> staged_tp32.Side:
     """The shared expert (`shared_expert_stream`) as a staged gather's `Side`:
-    shared = (gate [T, 1], w13, w13_scale, w2) as `shared_expert_stream.
-    shared_expert` takes them (or the gate on every lane of [T, 128]). The
-    kernel's output is the gathered routed rows
-    + the gated expert [T, hidden], as upstream's shared + routed add rounds
-    them."""
-    gate, w13, w13_scale, w2 = shared
+    shared = (gate [T, 1] or on every lane of [T, 128], w13, w13_scale, w2) as
+    `shared_expert_stream.shared_expert` takes them. The kernel's output is
+    the gathered routed rows + the gated expert [T, hidden], as upstream's
+    shared + routed add rounds them. With (residual [T, hidden], norm weight
+    [hidden]) after them and `norm_eps`, its outputs are the next layer's
+    input: (residual + that sum, its Gemma RMS norm) (`_combine`)."""
+    gate, w13, w13_scale, w2, *next_norm = shared
+    if bool(next_norm) != (norm_eps is not None):
+        raise ValueError("routing_moe: the next norm needs its weights and epsilon")
     spec = shared_expert_stream.spec_for(x, w2, slots=slots)
     operands, in_specs = zip(
         *shared_expert_stream.operands(x, gate, w13, w13_scale, w2)
     )
+    scratch = shared_expert_stream.scratch_shapes(spec)
+    if next_norm:
+        operands = (*operands, *next_norm)
+        in_specs = (
+            *in_specs,
+            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+        )
+        scratch.append(pltpu.SemaphoreType.DMA((1,)))
     per_round = _SHARED_CHUNKS_PER_ROUND
     rounds = [
         (lo, min(lo + per_round, spec.chunks))
@@ -715,13 +775,18 @@ def _shared_expert_side(x: jax.Array, shared: tuple, slots: int) -> staged_tp32.
         raise ValueError(
             f"routing_moe: no shared-expert combine for {num_tokens} tokens"
         )
-    per_rank = num_tokens // staged_tp32.NUM_DEVICES
-    ranks = _COMBINE_ROWS // per_rank  # mesh indices per output row tile
 
     def program(x_ref, w13_hbm, scale_hbm, w2_hbm, gate_ref, *rest):
-        *scratch, out_ref = rest
+        if next_norm:
+            residual, weight, *rest = rest
+            *scratch_refs, sem, out_ref, normed = rest
+            # The residual waits in the output until the combine adds to it.
+            copy = pltpu.make_async_copy(residual, out_ref, sem.at[0])
+            copy.start()
+        else:
+            *scratch_refs, out_ref = rest
         prog = shared_expert_stream.Program(
-            spec, x_ref, w13_hbm, scale_hbm, w2_hbm, *scratch
+            spec, x_ref, w13_hbm, scale_hbm, w2_hbm, *scratch_refs
         )
         prog.start()
         yield
@@ -732,29 +797,46 @@ def _shared_expert_side(x: jax.Array, shared: tuple, slots: int) -> staged_tp32.
             yield []
         prog.steps(rounds[-1][1] if rounds else 0, spec.chunks)
         block = yield staged_tp32.GATHERED
-        for t in range(num_tokens // _COMBINE_ROWS):
-            rows = slice(t * _COMBINE_ROWS, (t + 1) * _COMBINE_ROWS)
-            for c in range(0, hidden, _COMBINE_COLS):
-                cols = slice(c, c + _COMBINE_COLS)
-                routed = jnp.concatenate(
-                    [block(t * ranks + i)[:, cols] for i in range(ranks)], axis=0
-                )
-                gate = gate_ref[rows, :1]
-                out_ref[rows, cols] = prog.output(gate, rows, cols) + routed
+        if next_norm:
+            copy.wait()
+        _combine(
+            prog,
+            gate_ref,
+            num_tokens,
+            hidden,
+            block,
+            out_ref,
+            (normed, weight, norm_eps) if next_norm else None,
+        )
 
+    out = jax.ShapeDtypeStruct(x.shape, jnp.bfloat16)
     return staged_tp32.Side(
         operands=tuple(operands),
         in_specs=tuple(in_specs),
-        scratch_shapes=tuple(shared_expert_stream.scratch_shapes(spec)),
-        out_shape=jax.ShapeDtypeStruct(x.shape, jnp.bfloat16),
+        scratch_shapes=tuple(scratch),
+        out_shapes=(out, out) if next_norm else (out,),
         program=program,
     )
 
 
+def _side_bytes(rows: int, hidden: int, intermediate: int, slots: int, next_norm=False):
+    """VMEM bytes of `_shared_expert_side`: its scratch, x, its outputs and
+    (next_norm) the norm weight."""
+    spec = shared_expert_stream.Spec(rows, hidden, intermediate, slots=slots)
+    outputs = (2 if next_norm else 1) * rows * hidden * 2
+    weight = 16 * hidden * 2 if next_norm else 0  # one sublane tile
+    return shared_expert_stream.vmem_bytes(spec) + rows * hidden * 2 + outputs + weight
+
+
 def _shared_expert_bytes(x: jax.Array, shared: tuple, slots: int) -> int:
-    """VMEM bytes of `_shared_expert_side`: its scratch, x and its output."""
-    spec = shared_expert_stream.spec_for(x, shared[3], slots=slots)
-    return shared_expert_stream.vmem_bytes(spec) + 2 * x.size * x.dtype.itemsize
+    """VMEM bytes of `_shared_expert_side`."""
+    return _side_bytes(
+        x.shape[0],
+        x.shape[1],
+        shared[3].shape[0],
+        slots,
+        len(shared) == SHARED_EXPERT_NORM_OPERANDS,
+    )
 
 
 # Weight chunks in flight, most first, for the shared expert beside the gather.
@@ -762,17 +844,20 @@ _SHARED_SLOTS = (4, 3, 2)
 
 
 def shared_expert_fits(
-    num_tokens: int, hidden: int, intermediate: int, ep: int, picks: int
+    num_tokens: int,
+    hidden: int,
+    intermediate: int,
+    ep: int,
+    picks: int,
+    next_norm: bool = False,
 ) -> bool:
     """Whether `_routed_and_shared` fits a bucket of `num_tokens` tokens with
-    a shared expert of `intermediate` beside the staged gather, at its fewest
-    slots, with the output reduction's scratch bounded by its 16-token batch
-    of `picks` bf16 rows per token and their f32 sums."""
-    spec = shared_expert_stream.Spec(
-        num_tokens, hidden, intermediate, slots=_SHARED_SLOTS[-1]
-    )
+    a shared expert of `intermediate` (next_norm: and the next layer's input
+    norm) beside the staged gather, at its fewest slots, with the output
+    reduction's scratch bounded by its 16-token batch of `picks` bf16 rows per
+    token and their f32 sums."""
     reduce_bound = 16 * picks * hidden * 2 + 16 * hidden * 4
-    side = shared_expert_stream.vmem_bytes(spec) + 2 * num_tokens * hidden * 2
+    side = _side_bytes(num_tokens, hidden, intermediate, _SHARED_SLOTS[-1], next_norm)
     return staged_tp32.all_gather_fits(
         (num_tokens // ep, hidden),
         jnp.bfloat16,
@@ -783,8 +868,16 @@ def shared_expert_fits(
 
 
 def _routed_and_shared(
-    x, records, rows, reduce_cfg, shape, ep_shard_idx, gather_layout, shared
-) -> jax.Array:
+    x,
+    records,
+    rows,
+    reduce_cfg,
+    shape,
+    ep_shard_idx,
+    gather_layout,
+    shared,
+    norm_eps=None,
+):
     """The routed output all-gathered with the shared expert beside the
     gather (`_replicated_moe_local`'s `shared`), summed as upstream's shared
     + routed add rounds them."""
@@ -808,7 +901,12 @@ def _routed_and_shared(
         )
     row = jnp.asarray(table)[ep_shard_idx[0]]
     return _output_reduce_all_gather(
-        records, rows, reduce_cfg, row, qs, side=_shared_expert_side(x, shared, slots)
+        records,
+        rows,
+        reduce_cfg,
+        row,
+        qs,
+        side=_shared_expert_side(x, shared, slots, norm_eps),
     )
 
 
@@ -837,6 +935,7 @@ def _replicated_moe_local(
     split: int = 1,
     router: Router | None = None,
     shared: tuple = (),
+    norm_eps: float | None = None,
 ) -> jax.Array:
     """tokamax's per-device routing MoE (modular._routing_moe_local) for
     replicated tokens with remote scatter: the sort, group sizes, row maps
@@ -851,7 +950,9 @@ def _replicated_moe_local(
     router logits [T, E] and padding mask [T] (`routed_dispatch_metadata`).
     With `shared` (gate [T, 1], w13, w13_scale, w2: `shared_expert_stream`)
     the replicated shared expert's weights stream beside the staged gather,
-    and the result is routed + gated shared expert.
+    and the result is routed + gated shared expert; with the residual and the
+    next layer's input norm weight after them and `norm_eps`, that layer's
+    input (`_shared_expert_side`).
     """
     num_tokens = x.shape[0]
     topk = b.shape[1] if router is None else router.topk
@@ -915,6 +1016,7 @@ def _replicated_moe_local(
             ep_shard_idx,
             gather_layout,
             shared,
+            norm_eps,
         )
     if gather_layout is not None and staged_tp32.all_gather_fits(
         shape, x.dtype, gather_layout[1], _output_reduce_vmem_bytes(reduce_cfg)
@@ -954,7 +1056,8 @@ def routing_moe(
     split: int = 1,
     router: Router | None = None,
     shared: tuple = (),
-) -> jax.Array:
+    norm_eps: float | None = None,
+):
     """tk_modular.routing_moe for replicated tokens with remote scatter, on
     `_replicated_moe_local`: same spec, plan and sharding. gather_layout,
     split: see `_replicated_moe_local`; with split > 1 the spec is that of
@@ -962,7 +1065,8 @@ def routing_moe(
     topk_weights and topk_ids are the router logits [T, E] and the padding
     mask [T], and the dispatch kernel picks the experts (`_route`). shared:
     the replicated shared expert's (gate, w13, w13_scale, w2), the same on
-    every rank (`_replicated_moe_local`)."""
+    every rank (`_replicated_moe_local`); with norm_eps, returns (residual,
+    normed rows) of the next layer's input norm (`_shared_expert_side`)."""
     topk = topk_ids.shape[1] if router is None else router.topk
     moe_spec = tk_moe_spec.RoutingMoESpec.create(
         x=tk_spec.ActivationSpec(
@@ -1009,6 +1113,7 @@ def routing_moe(
             split=split,
             router=router,
             shared=shared,
+            norm_eps=norm_eps,
         )
 
     return jax.shard_map(
@@ -1025,6 +1130,8 @@ def routing_moe(
             moe_spec.ep_shard_idx_pspec,
             *(jax.sharding.PartitionSpec(),) * len(shared),
         ),
-        out_specs=moe_spec.out_pspec,
+        out_specs=moe_spec.out_pspec
+        if norm_eps is None
+        else (moe_spec.out_pspec, moe_spec.out_pspec),
         check_vma=False,
     )(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx, *shared)

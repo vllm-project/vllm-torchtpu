@@ -270,8 +270,12 @@ class _TailRunner:
     def post_attention_tail_in_op(self, hidden_states):
         return routing_moe._replicated_tokens
 
-    def forward_post_attention_tail(self, partial, residual, norm_weight):
+    def forward_post_attention_tail(
+        self, partial, residual, norm_weight, next_norm_weight=None
+    ):
         self.seen.append((routing_moe._replicated_tokens, norm_weight))
+        if next_norm_weight is not None:
+            return (residual + partial) * next_norm_weight, residual + partial
         return partial * 2.0, residual + partial
 
 
@@ -313,6 +317,20 @@ def test_patched_decoder_layer_forward_post_attention_tail(monkeypatch):
     torch.testing.assert_close(out, partial * 2.0)
     torch.testing.assert_close(new_residual, residual + hidden * 0.05 + partial)
     assert seen == [(True, norm_weight)]
+    # With the next layer's input norm the layer returns that layer's input.
+    next_norm = torch.nn.Module()
+    next_norm.weight = torch.full((64,), 3.0)
+    out, new_residual = patched_decoder_layer_forward(
+        DummyLayer(), hidden, residual, torch.arange(8), next_input_layernorm=next_norm
+    )
+    torch.testing.assert_close(new_residual, residual + hidden * 0.05 + partial)
+    torch.testing.assert_close(out, new_residual * 3.0)
+    # A layer whose input is already normalized skips its input norm.
+    out, new_residual = patched_decoder_layer_forward(
+        DummyLayer(), hidden, residual, torch.arange(8), input_normed=True
+    )
+    torch.testing.assert_close(out, (hidden + 1.0) * 2.0)
+    torch.testing.assert_close(new_residual, residual + hidden + 1.0)
 
 
 class _Norm(torch.nn.Module):
@@ -363,6 +381,7 @@ class _ParamRunner(torch.nn.Module):
         self._shared_experts._layer = mlp
         self.router = SimpleNamespace(prepare_monolithic_logits=lambda x: x)
         self._tail_eps = 1e-6
+        self._tail_next_eps = 1e-6
 
     @contextlib.contextmanager
     def _sequence_parallel_context(self):
@@ -374,12 +393,17 @@ class _ParamRunner(torch.nn.Module):
     def post_attention_tail_in_op(self, hidden_states):
         return routing_moe._replicated_tokens
 
-    def forward_post_attention_tail(self, partial, residual, norm_weight):
+    def forward_post_attention_tail(
+        self, partial, residual, norm_weight, next_norm_weight=None
+    ):
         from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 
         return VllmMoERunner.forward_post_attention_tail(
-            self, partial, residual, norm_weight
+            self, partial, residual, norm_weight, next_norm_weight
         )
+
+    def post_attention_tail_takes_next_norm(self, hidden_states):
+        return routing_moe._replicated_tokens
 
     def sharded(self, x):
         mlp = self._shared_experts._layer
@@ -411,10 +435,24 @@ class _ParamLayer(torch.nn.Module):
         return hidden_states + 1.0
 
 
-def _subgraph_inputs(layer, num_tokens, rows):
+def _subgraph_inputs(layer, num_tokens, rows, next_norm=None):
     """The inputs a split subgraph of the layer's compiled graph takes, in
-    order (vLLM splits with keep_original_order), but the hidden states."""
+    order (vLLM splits with keep_original_order), but the hidden states.
+    With `next_norm`, the next layer's input norm follows the layer: fused
+    into it where the bucket's tail takes it, else after it."""
     from torch.fx.passes.split_module import split_module
+
+    def forward(layer, hidden, residual, positions):
+        if next_norm is None:
+            return patched_decoder_layer_forward(layer, hidden, residual, positions)
+        if patch_mod.fuses_next_input_norm(layer, hidden, positions.shape[-1]):
+            return patched_decoder_layer_forward(
+                layer, hidden, residual, positions, next_input_layernorm=next_norm
+            )
+        hidden, residual = patched_decoder_layer_forward(
+            layer, hidden, residual, positions
+        )
+        return next_norm(hidden, residual)
 
     seen = []
 
@@ -426,7 +464,7 @@ def _subgraph_inputs(layer, num_tokens, rows):
 
     torch._dynamo.reset()
     hidden, residual = torch.randn(rows, 64), torch.randn(rows, 64)
-    torch.compile(patched_decoder_layer_forward, backend=backend, fullgraph=True)(
+    torch.compile(forward, backend=backend, fullgraph=True)(
         layer, hidden, residual, torch.arange(num_tokens)
     )
     return seen
@@ -465,7 +503,10 @@ def test_tail_and_sharded_traces_take_inputs_in_one_order(monkeypatch):
     def routed(layer_, normed, logits, shared):
         gu = normed @ shared.w13 * shared.w13_scale
         shared_out = gu[:, : shared.w2.shape[0]] @ shared.w2 * shared.gate
-        return normed @ layer_.w13_weight @ shared.w2 + logits.sum() + shared_out
+        out = normed @ layer_.w13_weight @ shared.w2 + logits.sum() + shared_out
+        if shared.norm_weight is None:
+            return out
+        return shared.residual + out, out * shared.norm_weight
 
     monkeypatch.setattr(staged_all_reduce, "staged_all_reduce_tail", tail)
     monkeypatch.setattr(routing_moe, "routing_moe_from_logits", routed)
@@ -474,6 +515,13 @@ def test_tail_and_sharded_traces_take_inputs_in_one_order(monkeypatch):
     replicated = _subgraph_inputs(layer, num_tokens=8, rows=8)
     sharded = _subgraph_inputs(layer, num_tokens=32, rows=16)
     assert len(replicated) >= 9, replicated
+    assert replicated == sharded
+    # The next layer's input norm in the tail's gather reads its weight where
+    # the sharded trace's next layer does.
+    next_norm = _Norm(64)
+    replicated = _subgraph_inputs(layer, num_tokens=8, rows=8, next_norm=next_norm)
+    sharded = _subgraph_inputs(layer, num_tokens=32, rows=16, next_norm=next_norm)
+    assert len(replicated) >= 10, replicated
     assert replicated == sharded
 
 
@@ -515,3 +563,62 @@ def test_forward_patch_applied(monkeypatch):
         qwen3_next.Qwen3NextDecoderLayer.forward is not UPSTREAM_DECODER_LAYER_FORWARD
     )
     assert qwen3_next.Qwen3NextModel.forward is not UPSTREAM_MODEL_FORWARD
+
+
+def test_model_forward_hands_the_next_input_norm_to_fusing_layers(monkeypatch):
+    """A layer whose bucket fuses the next input norm gets that norm (the
+    next layer's, or the final one) and the next layer runs on normalized
+    rows; the final norm is then skipped."""
+    from vllm_torchtpu.models.vllm.qwen3_next_patch import patched_model_forward
+
+    calls = []
+
+    class Layer:
+        def __init__(self, fuses):
+            self.fuses = fuses
+            self.input_layernorm = object()
+
+        def __call__(self, **kwargs):
+            calls.append((self, kwargs))
+            return kwargs["hidden_states"] + 1, kwargs["hidden_states"]
+
+    layers = [Layer(True), Layer(False), Layer(True)]
+    norm_calls = []
+
+    def final_norm(hidden, residual):
+        norm_calls.append(hidden)
+        return hidden * 10, residual
+
+    model = SimpleNamespace(
+        layers=layers,
+        start_layer=0,
+        end_layer=3,
+        norm=final_norm,
+        aux_hidden_state_layers=(),
+        use_sequence_parallel=False,
+        embed_input_ids=lambda ids: torch.zeros(4, 8),
+        _maybe_add_hidden_state=lambda aux, *a: aux,
+    )
+    pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(patch_mod, "get_pp_group", lambda: pp)
+    monkeypatch.setattr(
+        patch_mod, "fuses_next_input_norm", lambda layer, h, n: layer.fuses
+    )
+    out = patched_model_forward(
+        model, torch.zeros(4, dtype=torch.long), torch.arange(4)
+    )
+    assert [k["next_input_layernorm"] for _, k in calls] == [
+        layers[1].input_layernorm,
+        None,
+        final_norm,
+    ]
+    assert [k["input_normed"] for _, k in calls] == [False, True, False]
+    assert not norm_calls  # the last layer ran the final norm
+    torch.testing.assert_close(out, torch.full((4, 8), 3.0))
+    # Without the last layer's fusion the final norm runs.
+    layers[2].fuses = False
+    calls.clear()
+    out = patched_model_forward(
+        model, torch.zeros(4, dtype=torch.long), torch.arange(4)
+    )
+    torch.testing.assert_close(out, torch.full((4, 8), 30.0))

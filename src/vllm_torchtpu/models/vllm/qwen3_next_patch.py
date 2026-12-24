@@ -73,20 +73,56 @@ def shards_tokens(num_tokens: int | torch.SymInt) -> bool:
     )
 
 
+def _tail_runner(layer, hidden_states: torch.Tensor, num_tokens):
+    """The MoE runner that runs this replicated-token bucket's post-attention
+    tail in the attention all-reduce (VllmMoERunner.
+    forward_post_attention_tail), or None."""
+    if not layer.use_attn_reduce_scatter_for_moe or shards_tokens(num_tokens):
+        return None
+    # Deferred like fp8's: routing_moe imports torch.tpu's Pallas bridge.
+    from vllm_torchtpu.layers.adapter import routing_moe
+
+    runner = getattr(layer.mlp, "experts", None)
+    with routing_moe.replicated_tokens():
+        if getattr(runner, "post_attention_tail_in_op", lambda _: False)(hidden_states):
+            return runner
+    return None
+
+
+def fuses_next_input_norm(layer, hidden_states: torch.Tensor, num_tokens) -> bool:
+    """Whether the layer's MoE output gather also runs the next layer's input
+    norm in this bucket (the model forward then hands that norm to this
+    layer and skips it in the next: `next_input_layernorm`)."""
+    runner = _tail_runner(layer, hidden_states, num_tokens)
+    if runner is None:
+        return False
+    from vllm_torchtpu.layers.adapter import routing_moe
+
+    with routing_moe.replicated_tokens():
+        return runner.post_attention_tail_takes_next_norm(hidden_states)
+
+
 def patched_decoder_layer_forward(
     self,
     hidden_states: torch.Tensor,
     residual: torch.Tensor | None,
     positions: torch.Tensor,
+    next_input_layernorm: torch.nn.Module | None = None,
+    input_normed: bool = False,
     **kwargs: object,
 ):
+    """With `next_input_layernorm` (a bucket `fuses_next_input_norm` admits)
+    the layer returns the next layer's input, its normalized rows and the
+    residual, and that layer runs with `input_normed`."""
     full_num_tokens = positions.shape[-1]
     replicated = self.use_attn_reduce_scatter_for_moe and not shards_tokens(
         full_num_tokens
     )
     sharded = self.use_attn_reduce_scatter_for_moe and not replicated
 
-    if residual is None:
+    if input_normed:
+        pass  # the previous layer's MoE output gather ran this norm
+    elif residual is None:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
     else:
@@ -116,19 +152,9 @@ def patched_decoder_layer_forward(
                 self.attn_layer_scale.to(hidden_states.dtype) + 1
             )
 
-    # The MoE runner that runs this bucket's post-attention tail in the
-    # attention all-reduce (VllmMoERunner.forward_post_attention_tail), if any.
-    tail = None
-    if replicated:
-        # Deferred like fp8's: routing_moe imports torch.tpu's Pallas bridge.
-        from vllm_torchtpu.layers.adapter import routing_moe
-
-        runner = getattr(self.mlp, "experts", None)
-        with routing_moe.replicated_tokens():
-            if getattr(runner, "post_attention_tail_in_op", lambda _: False)(
-                hidden_states
-            ):
-                tail = runner
+    tail = _tail_runner(self, hidden_states, full_num_tokens)
+    if next_input_layernorm is not None and tail is None:
+        raise RuntimeError("the next layer's input norm needs the post-attention tail")
 
     if sharded:
         _check_tokens_divide_by_tp(full_num_tokens)
@@ -138,22 +164,33 @@ def patched_decoder_layer_forward(
 
     # Fully Connected
     if tail is not None:
+        from vllm_torchtpu.layers.adapter import routing_moe
+
         with routing_moe.replicated_tokens():
             hidden_states, residual = tail.forward_post_attention_tail(
-                hidden_states, residual, self.post_attention_layernorm.weight
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                None if next_input_layernorm is None else next_input_layernorm.weight,
             )
+        # The next layer's input: no layer scale between (arm_post_attention_tails).
+        if next_input_layernorm is not None:
+            return hidden_states, residual
     else:
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-    if sharded:
-        hidden_states = self.mlp(
-            hidden_states,
-            already_sequence_parallel=True,
-        )
-    elif replicated and tail is None:
-        with routing_moe.replicated_tokens():
-            hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
-    elif not replicated:
-        hidden_states = self.mlp(hidden_states)
+        if sharded:
+            hidden_states = self.mlp(
+                hidden_states,
+                already_sequence_parallel=True,
+            )
+        elif replicated:
+            # Deferred like fp8's: routing_moe imports torch.tpu's Pallas bridge.
+            from vllm_torchtpu.layers.adapter import routing_moe
+
+            with routing_moe.replicated_tokens():
+                hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
+        else:
+            hidden_states = self.mlp(hidden_states)
 
     if self.layer_scale:
         if len(hidden_states.shape) == 2:
@@ -224,17 +261,25 @@ def patched_model_forward(
         hidden_states = hidden_states.narrow(0, 0, full_num_tokens)
 
     aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
-    for layer_idx, layer in enumerate(
-        islice(self.layers, self.start_layer, self.end_layer),
-        start=self.start_layer,
-    ):
+    layers = list(islice(self.layers, self.start_layer, self.end_layer))
+    # A layer whose MoE output gather runs the next input norm hands the next
+    # layer (or the final norm) normalized rows; captured hidden states and
+    # intermediate tensors need the MoE output itself.
+    can_fuse = not self.aux_hidden_state_layers and get_pp_group().is_last_rank
+    normed = False
+    for i, layer in enumerate(layers):
+        nxt = layers[i + 1].input_layernorm if i + 1 < len(layers) else self.norm
+        fuse = can_fuse and fuses_next_input_norm(layer, hidden_states, full_num_tokens)
         hidden_states, residual = layer(
             positions=positions,
             hidden_states=hidden_states,
             residual=residual,
+            next_input_layernorm=nxt if fuse else None,
+            input_normed=normed,
         )
+        normed = fuse
         self._maybe_add_hidden_state(
-            aux_hidden_states, layer_idx + 1, hidden_states, residual
+            aux_hidden_states, self.start_layer + i + 1, hidden_states, residual
         )
 
     if not get_pp_group().is_last_rank:
@@ -242,7 +287,8 @@ def patched_model_forward(
         return IntermediateTensors(
             {"hidden_states": hidden_states, "residual": residual}
         )
-    hidden_states, _ = self.norm(hidden_states, residual)
+    if not normed:
+        hidden_states, _ = self.norm(hidden_states, residual)
     if sharded:
         hidden_states, aux_hidden_states = all_gather_sharded_stream(
             hidden_states, aux_hidden_states, full_num_tokens

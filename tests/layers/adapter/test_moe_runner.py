@@ -284,3 +284,50 @@ def _tail_runner(*, router_flipped=True, gate_shape=(1, 64), gate_flipped=False)
 def test_post_attention_tail_takes_either_shared_gate_layout(kwargs, refused):
     reason = VllmMoERunner._tail_refusal(_tail_runner(**kwargs))
     assert (reason is not None) is refused, reason
+
+
+def test_arm_post_attention_tails_hands_each_layer_the_next_norm(monkeypatch):
+    """Each MoE layer is armed with its post-attention norm's epsilon and the
+    next layer's input norm's (the final norm's after the last layer), none
+    after a layer that scales its MoE output or before a norm that is not a
+    Gemma RMS norm."""
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+
+    from vllm_torchtpu.layers.adapter.custom_ops import moe_runner
+
+    calls = []
+    monkeypatch.setattr(
+        VllmMoERunner,
+        "arm_post_attention_tail",
+        lambda self, eps, next_eps=None: calls.append((eps, next_eps)),
+    )
+
+    def norm(cls, eps):
+        # Only the type and the epsilon are read: no CustomOp set-up.
+        n = cls.__new__(cls)
+        torch.nn.Module.__init__(n)
+        n.variance_epsilon = eps
+        return n
+
+    def layer(eps, layer_scale=False):
+        m = torch.nn.Module()
+        m.input_layernorm = norm(GemmaRMSNorm, eps + 1e-5)
+        m.post_attention_layernorm = norm(GemmaRMSNorm, eps)
+        m.mlp = torch.nn.Module()
+        runner = VllmMoERunner.__new__(VllmMoERunner)
+        torch.nn.Module.__init__(runner)
+        m.mlp.experts = runner
+        m.layer_scale = layer_scale
+        return m
+
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList(
+        [layer(1e-6), layer(2e-6, layer_scale=True), layer(3e-6)]
+    )
+    model.norm = norm(GemmaRMSNorm, 7e-6)
+    assert moe_runner.arm_post_attention_tails(model) == 3
+    assert calls == [(1e-6, 2e-6 + 1e-5), (2e-6, None), (3e-6, 7e-6)]
+    calls.clear()
+    model.norm = norm(RMSNorm, 7e-6)
+    moe_runner.arm_post_attention_tails(model)
+    assert calls[-1] == (3e-6, None)

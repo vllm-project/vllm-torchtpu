@@ -400,7 +400,7 @@ def _check_side_in_process() -> None:
                 pltpu.VMEM(y.shape, y.dtype),
                 pltpu.SemaphoreType.DMA((1,)),
             ),
-            out_shape=jax.ShapeDtypeStruct(y.shape, y.dtype),
+            out_shapes=(jax.ShapeDtypeStruct(y.shape, y.dtype),),
             program=program,
         )
 

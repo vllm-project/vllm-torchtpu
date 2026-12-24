@@ -171,7 +171,31 @@ def test_side_combine_interpret():
     assert "SIDE_OK" in out.stdout, out.stdout[-2000:]
 
 
-def _check_side_in_process() -> None:
+def test_side_next_norm_interpret():
+    """The shared-expert Side that also runs the next layer's input norm: the
+    residual + the MoE output and its RMS norm, on every rank."""
+    flags = [
+        f
+        for f in os.environ.get("XLA_FLAGS", "").split()
+        if not f.startswith(_DEVICE_COUNT_FLAG)
+    ]
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS=" ".join([*flags, f"{_DEVICE_COUNT_FLAG}=32"]),
+    )
+    out = subprocess.run(
+        [sys.executable or "python3", __file__, "norm_side"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
+    assert "SIDE_OK" in out.stdout, out.stdout[-2000:]
+
+
+def _check_side_in_process(next_norm: bool = False) -> None:
     from jax.experimental import pallas as pl
     from jax.sharding import Mesh
     from jax.sharding import PartitionSpec as P
@@ -186,6 +210,10 @@ def _check_side_in_process() -> None:
         np.random.default_rng(6).standard_normal((rows, hidden)) * 0.05, jnp.bfloat16
     )
     want = np.asarray((shared + routed).astype(jnp.float32))
+    r = np.random.default_rng(8)
+    residual = jnp.asarray(r.standard_normal((rows, hidden)), jnp.bfloat16)
+    norm_w = jnp.asarray(r.standard_normal(hidden) * 0.1, jnp.bfloat16)
+    eps = 1e-6
     mesh = Mesh(np.array(jax.devices()), ("x",))
     order = [int(i) for i in np.random.default_rng(7).permutation(32)]
     devices = []
@@ -198,8 +226,23 @@ def _check_side_in_process() -> None:
     def copy_in(r_ref, block):
         block[...] = r_ref[...]
 
-    def local(t, i, r, x, gate, w13, w13_scale, w2):
-        side = rmr._shared_expert_side(x, (gate, w13, w13_scale, w2), slots=2)
+    def local(t, i, r, x, gate, w13, w13_scale, w2, residual, norm_w):
+        if next_norm:
+            side = rmr._shared_expert_side(
+                x,
+                (
+                    jnp.broadcast_to(gate, (rows, 128)),
+                    w13,
+                    w13_scale,
+                    w2,
+                    residual,
+                    norm_w,
+                ),
+                slots=2,
+                norm_eps=eps,
+            )
+        else:
+            side = rmr._shared_expert_side(x, (gate, w13, w13_scale, w2), slots=2)
         return staged_tp32.produce_and_all_gather(
             copy_in,
             (r,),
@@ -215,8 +258,8 @@ def _check_side_in_process() -> None:
         jax.shard_map(
             local,
             mesh=mesh,
-            in_specs=(P(), P("x"), P("x"), P(), P(), P(), P(), P()),
-            out_specs=P("x"),
+            in_specs=(P(), P("x"), P("x")) + (P(),) * 7,
+            out_specs=(P("x"), P("x")) if next_norm else P("x"),
             check_vma=False,
         )
     )
@@ -230,7 +273,29 @@ def _check_side_in_process() -> None:
             w13,
             w13_scale,
             w2,
+            residual,
+            norm_w,
         )
+    if next_norm:
+        res_out, normed = (
+            np.asarray(o.astype(jnp.float32)).reshape(32, rows, hidden) for o in out
+        )
+        res_ref = np.asarray(
+            (jnp.asarray(want) + residual.astype(jnp.float32)).astype(jnp.bfloat16),
+            np.float32,
+        )
+        var = (res_ref * res_ref).mean(axis=1, keepdims=True)
+        w = np.asarray(norm_w, np.float32)[None] + 1.0
+        normed_ref = res_ref / np.sqrt(var + eps) * w
+        for m in range(32):
+            for got, ref in ((res_out[m], res_ref), (normed[m], normed_ref)):
+                err = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+                assert err < 5e-3, (m, err)
+        # Fault: the norm weight without its +1 is caught.
+        bad = res_ref / np.sqrt(var + eps) * (w - 1.0)
+        assert np.linalg.norm(normed[0] - bad) / np.linalg.norm(normed[0]) > 5e-2
+        print("SIDE_OK")
+        return
     out = np.asarray(out.astype(jnp.float32)).reshape(32, rows, hidden)
     for m in range(32):
         err = np.linalg.norm(out[m] - want) / np.linalg.norm(want)
@@ -245,3 +310,5 @@ def _check_side_in_process() -> None:
 if __name__ == "__main__":
     if sys.argv[1:] == ["side"]:
         _check_side_in_process()
+    elif sys.argv[1:] == ["norm_side"]:
+        _check_side_in_process(next_norm=True)
