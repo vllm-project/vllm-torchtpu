@@ -21,7 +21,7 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 and named for where it runs, never for a model: `on_load`, `before_capture`,
 `after_warmup`, `try_forward`, `on_kv_cache_config`,
 `warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
-`skip_verify_precompile` and `precompile`. A factory may
+`skip_verify_precompile`, `precompile` and `get_model_all_reduce`. A factory may
 return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
 the hooks apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
@@ -53,6 +53,7 @@ from vllm_torchtpu.logger import init_logger
 if TYPE_CHECKING:
     import torch
 
+    from vllm_torchtpu.distributed.tpu_communicator import ModelAllReduce
     from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 
 logger = init_logger(__name__)
@@ -191,6 +192,13 @@ class ModelHooks:
         """`capture_model`, after the stock spec-decode precompiles: warm the
         model's own programs. Runs inside `_precompile_timed` (under
         `torch.no_grad()`, as serving does)."""
+
+    def get_model_all_reduce(self, runner: Any) -> ModelAllReduce | None:
+        """`load_model`, once the model and its drafter are loaded: the TP
+        all-reduce to install (`tpu_communicator.install_model_all_reduce`),
+        or None (the default) for vLLM's all-reduce. A model that also
+        supplies its own (`SupportsModelAllReduce`) fails to load."""
+        return None
 
 
 class ModelAdapter(ModelHooks, abc.ABC):

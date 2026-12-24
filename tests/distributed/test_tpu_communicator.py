@@ -285,9 +285,13 @@ def test_model_all_reduce_compiles_without_a_graph_break(communicator, base_all_
 
 
 def test_load_model_installs_through_the_runner(monkeypatch):
+    """The runner installs the model's all-reduce with the one its hooks give
+    (`ModelHooks.get_model_all_reduce`, asked with the runner); without
+    registered hooks, None."""
     import inspect
 
     from vllm_torchtpu.runner import tpu_runner
+    from vllm_torchtpu.runner.model_adapters import ModelHooks
 
     runner_cls = tpu_runner.TPUModelRunner
     assert "self._install_model_all_reduce()" in inspect.getsource(
@@ -297,12 +301,75 @@ def test_load_model_installs_through_the_runner(monkeypatch):
     monkeypatch.setattr(
         comm,
         "install_model_all_reduce",
-        lambda model, vllm_config, device: seen.append((model, vllm_config, device)),
+        lambda model, vllm_config, device, from_hooks: seen.append(
+            (model, vllm_config, device, from_hooks)
+        ),
     )
     runner = object.__new__(runner_cls)
     runner.model, runner.vllm_config, runner.device = "model", "cfg", "dev"
     runner._install_model_all_reduce()
-    assert seen == [("model", "cfg", "dev")]
+    assert seen == [("model", "cfg", "dev", None)]
+
+    impl = _FakeAllReduce()
+    asked = []
+
+    class _Hooks(ModelHooks):
+        def get_model_all_reduce(self, runner):
+            asked.append(runner)
+            return impl
+
+    runner.model_hooks = _Hooks()
+    runner._install_model_all_reduce()
+    assert seen[1:] == [("model", "cfg", "dev", impl)]
+    assert asked == [runner]
+
+
+@pytest.mark.parametrize(
+    "make_model",
+    [
+        pytest.param(lambda: torch.nn.Linear(1, 1), id="plain_model"),
+        pytest.param(lambda: _Model(None), id="model_supplies_none"),
+    ],
+)
+def test_hooks_all_reduce_installs_when_the_model_supplies_none(
+    communicator, base_all_reduce, make_model
+):
+    """The all-reduce the model hooks give is installed when the model
+    supplies none: a plain model, or one whose get_model_all_reduce()
+    returns None."""
+    impl = _FakeAllReduce()
+    model = make_model()
+    assert comm.install_model_all_reduce(model, "cfg", "dev", impl)
+    assert impl.setups == [(model, "cfg", "dev")]
+    installed = comm._model_all_reduce
+    assert installed is not None
+    assert installed.impl is impl
+    assert installed.ranks == (0, 1)
+    communicator.ranks = [0, 1]
+    x = torch.ones(8, 128, dtype=torch.bfloat16)
+    assert torch.equal(communicator.all_reduce(x), x + 1)
+    assert base_all_reduce == []
+
+
+def test_hooks_all_reduce_refuses_a_model_all_reduce(base_all_reduce):
+    """Only one implementation serves the TP group: a model that supplies its
+    own all-reduce while its hooks give one fails at load, before either is
+    set up."""
+    own, from_hooks = _FakeAllReduce(), _FakeAllReduce()
+    with pytest.raises(NotImplementedError, match="only one can serve"):
+        comm.install_model_all_reduce(_Model(own), None, "cpu", from_hooks)
+    assert own.setups == [] and from_hooks.setups == []
+    assert comm._model_all_reduce is None
+
+
+def test_installed_model_all_reduce_names_the_installed_class(base_all_reduce):
+    """The compile cache key's name of the installed all-reduce: None until
+    one is installed and again after a load installs none."""
+    assert comm.installed_model_all_reduce() is None
+    assert comm.install_model_all_reduce(_Model(_FakeAllReduce()), None, "cpu")
+    assert comm.installed_model_all_reduce() == f"{__name__}._FakeAllReduce"
+    assert not comm.install_model_all_reduce(Mock(spec=[]), None, "cpu")
+    assert comm.installed_model_all_reduce() is None
 
 
 def _other_rank(x):

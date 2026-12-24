@@ -7474,11 +7474,17 @@ class TPUModelRunner(GPUModelRunner):
 
     def _install_model_all_reduce(self) -> None:
         """Off unless the model supplies its own all-reduce
-        (`tpu_communicator.SupportsModelAllReduce`). Its setup may run
-        collectives, so after the load."""
+        (`tpu_communicator.SupportsModelAllReduce`) or its hooks give one
+        (`ModelHooks.get_model_all_reduce`). Its setup may run collectives,
+        so after the load."""
         from vllm_torchtpu.distributed.tpu_communicator import install_model_all_reduce
 
-        install_model_all_reduce(self.model, self.vllm_config, self.device)
+        install_model_all_reduce(
+            self.model,
+            self.vllm_config,
+            self.device,
+            model_hooks(self).get_model_all_reduce(self),
+        )
 
     def _arm_hier_reduce_scatter(self) -> None:
         """Arms TPU_MOE_EP_HIER_RS once, outside Dynamo: it runs collectives."""
