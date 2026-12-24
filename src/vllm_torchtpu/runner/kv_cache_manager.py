@@ -914,7 +914,8 @@ class KVCacheManager:
         from vllm_torchtpu.models.vllm.glm_loop.config import GLM_LOOP_MODEL_TYPES
         from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 
-        hf_text = getattr(self.runner.model_config, "hf_text_config", None)
+        model_cfg = getattr(self.runner, "model_config", None)
+        hf_text = getattr(model_cfg, "hf_text_config", None)
         has_global_loop_swa = (
             getattr(hf_text, "model_type", None) in GLM_LOOP_MODEL_TYPES
             and GlmLoopKVCacheOptions.from_vllm_config(self.runner.vllm_config).swa
@@ -1098,7 +1099,14 @@ class KVCacheManager:
         loop_sources = _collect_loop_source_layers(static_ctx)
         num_regions = max(len(g.layer_names) for g in groups)
         overflow_bytes = 0
-        if loop_sources:
+        # Looping PP stages (PP1/PP2) disable region sharing in
+        # initialize_kv_cache and budget their unshared Cycle-0/Cycle-1 tensors
+        # via pp_loop_kv_budget_scale() so all PP stages keep a uniform
+        # page_size_padded. Skip overflow inflation on those stages to avoid
+        # double-counting and cross-stage page_size_padded skew.
+        pp_loop_plan = getattr(self.runner, "_pp_loop_plan", None)
+        is_loop_pp_stage = pp_loop_plan is not None and pp_loop_plan.is_loop_stage
+        if loop_sources and not is_loop_pp_stage:
             all_region_keys: list[_RegionKey] = [(idx, 0) for idx in range(num_regions)]
             layer_to_reg: dict[str, _RegionKey] = {
                 name: (idx, 0) for g in groups for idx, name in enumerate(g.layer_names)

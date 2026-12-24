@@ -515,3 +515,58 @@ def test_dp_vocab_parallel_allows_language_model_only():
         ),
     )
     assert dp_vocab_parallel._ineligible_reason(cfg_lm_only) is None  # type: ignore[arg-type]
+
+
+def test_async_scheduling_with_fused_5step_loop_and_cached_h2d():
+    """OPT-D3 (async scheduling + H2D reuse cache) composes cleanly with
+    OPT-D6 (T=8 loop bucket + fuse_step0_head 5-step loop)."""
+    proposer = _make_mtp_proposer(
+        num_tokens_paddings=[48, 512],
+        num_reqs_paddings=[8],
+        max_num_reqs=8,
+        num_speculative_tokens=5,
+    )
+    runner = proposer.runner
+    runner.num_reqs_max_model_len = 8
+    runner.num_reqs_most_model_len = 8
+    runner._h2d_reuse = {}
+    upload_calls: list[str] = []
+
+    def _upload_unless_unchanged(
+        name: str, host: torch.Tensor, *, non_blocking: bool = True
+    ) -> torch.Tensor:
+        key = (host.dtype, tuple(host.shape), host.numpy().tobytes())
+        prev = runner._h2d_reuse.get(name)
+        if prev is not None and prev[0] == key:
+            return prev[1]
+        upload_calls.append(name)
+        dev = host.clone()
+        runner._h2d_reuse[name] = (key, dev)
+        return dev
+
+    runner._upload_unless_unchanged = _upload_unless_unchanged
+
+    chunk = SimpleNamespace(
+        num_reqs=6,
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+    # Async scheduling passes a device tensor for num_rejected (shape [8]).
+    rejected_dev = torch.tensor([1, 0, 2, 0, 1, 0, 0, 0], dtype=torch.int32)
+    li1 = proposer._chunk_loop_inputs(chunk, rejected_dev)  # type: ignore[arg-type]
+    li2 = proposer._chunk_loop_inputs(chunk, rejected_dev)  # type: ignore[arg-type]
+    assert li1.rejected_dev is not None
+    assert torch.equal(li1.rejected_dev, rejected_dev)
+    assert li1.query_start_loc is li2.query_start_loc
+    assert li1.request_distribution is li2.request_distribution
+    assert upload_calls == ["eagle3_loop_qsl", "eagle3_loop_req_dist"]
+
+    # _seed_overrides with empty discard_set hits the H2D cache on repeat calls.
+    rows = torch.arange(8).numpy()
+    ov1 = proposer._seed_overrides(None, [], 0, rows, set())
+    ov2 = proposer._seed_overrides(None, [], 0, rows, set())
+    assert ov1 is ov2
+    assert upload_calls == [
+        "eagle3_loop_qsl",
+        "eagle3_loop_req_dist",
+        "eagle3_seed_overrides",
+    ]

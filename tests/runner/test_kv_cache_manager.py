@@ -3801,7 +3801,7 @@ def test_owned_cache_shape_is_budgeted_as_allocated():
     )
     mla_bytes = math.prod(mla_shape) * mla.dtype.itemsize
     backend_owned_bytes = math.prod(
-        PallasMLAttentionBackend.get_kv_cache_shape(1, 16, 1, 64, torch.uint8)
+        VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape(1, 16, 1, 64, torch.uint8)
     )
     assert backend_owned_bytes != owned.page_size_bytes  # the test discriminates
 
@@ -4508,3 +4508,108 @@ def test_plan_loop_disjoint_regions_handles_loop_kv_cache_swa_false() -> None:
     assert len({resolved[n] for n in groups[1]}) == 3
     assert resolved["l4"] == (2, 1024)
     assert overflow == []
+
+
+def test_glm54_pp4_loop_stage_no_double_budget_and_disjoint_kv() -> None:
+    """Looping PP4 stages (PP1/PP2, is_loop_stage=True) keep uniform
+    page_size_padded matching PP0/PP3 (no OPT-D1 overflow double-budgeting on
+    top of pp_loop_kv_budget_scale) while allocating disjoint Cycle-0/Cycle-1
+    backing tensors."""
+    from vllm.v1.core.kv_cache_planning import (
+        get_kv_cache_config_from_groups,
+        get_kv_cache_groups,
+    )
+    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
+    block_size = 1024
+    num_blocks = 2
+    runner = _build_mock_cpu_runner(
+        block_size=block_size,
+        kv_cache_dtype=torch.float8_e4m3fn,
+    )
+    runner.cache_config.cache_dtype = "fp8"
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = False
+    runner.vllm_config.parallel_config.pipeline_parallel_size = 4
+    runner.vllm_config.parallel_config.decode_context_parallel_size = 1
+    runner.vllm_config.additional_config = {"loop_kv_cache_swa": True}
+    runner._pp_loop_plan = SimpleNamespace(is_loop_stage=True)
+
+    # Mirror PP1/PP2 in 4-chip 20L->28L proxy: 4 physical loop layers (1 full
+    # indexer + 3 shared) -> 4 Cycle-0 Full MLA + 1 Indexer + 4 Cycle-1 SWA.
+    layers, cycle0_names, cycle1_swa_names = _build_glm54_loop_layers(
+        prelude=0,
+        loop_layers=4,
+        coda=0,
+        indexer_slots={0},
+        has_mtp=False,
+        dcp_size=1,
+        block_size=block_size,
+    )
+    runner.vllm_config.compilation_config.static_forward_context = layers
+
+    with (
+        set_current_vllm_config(runner.vllm_config),
+        patch.object(
+            TpuPlatform, "_find_non_ssm_backend", return_value=PallasMLAttentionBackend
+        ),
+        patch.object(
+            TpuPlatform,
+            "_find_dense_attention_backend",
+            return_value=PallasAttentionBackend,
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+            return_value=layers,
+        ),
+    ):
+        specs = runner.get_kv_cache_spec()
+        groups = get_kv_cache_groups(runner.vllm_config, specs.copy())
+
+        assert any(isinstance(g.kv_cache_spec, MLAAttentionSpec) for g in groups)
+        assert any(isinstance(g.kv_cache_spec, SlidingWindowMLASpec) for g in groups)
+        # Exact sparse MLA (589,824 B) + indexer (135,168 B) = 724,992 B/block,
+        # matching PP0/PP3 with zero overflow inflation.
+        page_bytes = next(iter(specs.values())).page_size_bytes
+        assert page_bytes == 589_824 + 135_168
+
+        num_regions = max(len(g.layer_names) for g in groups)
+        avail_bytes = num_blocks * num_regions * page_bytes
+        kv_cache_config = get_kv_cache_config_from_groups(
+            runner.vllm_config, groups, avail_bytes
+        )
+        assert kv_cache_config.num_blocks == num_blocks
+
+        runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+        runner.input_batch = SimpleNamespace(
+            block_table=[
+                SimpleNamespace(
+                    max_num_blocks_per_req=num_blocks,
+                    get_cpu_tensor=lambda: runner.block_table_cpu,
+                )
+                for _ in kv_cache_config.kv_cache_groups
+            ]
+        )
+        with (
+            patch("vllm_torchtpu.utils.tpu_bind_kv_cache") as mock_bind,
+            patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors"),
+            patch("vllm_torchtpu.runner.kv_cache_manager.mla_dispatch.admit_layer"),
+            patch(
+                "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+                return_value=False,
+            ),
+        ):
+            runner.initialize_kv_cache(kv_cache_config)
+
+    bound = mock_bind.call_args.args[0]
+
+    def _tensor_ids(layer_name: str) -> set[int]:
+        entry = bound[layer_name]
+        return {id(t) for t in entry} if isinstance(entry, tuple) else {id(entry)}
+
+    cycle0_tensors = {tid for n in cycle0_names for tid in _tensor_ids(n)}
+    cycle1_swa_tensors = {tid for n in cycle1_swa_names for tid in _tensor_ids(n)}
+    assert cycle0_tensors and cycle1_swa_tensors
+    assert cycle0_tensors.isdisjoint(cycle1_swa_tensors)
+    # Unshared backing on PP1/PP2: every layer gets its own unique tensors.
+    assert len(cycle0_tensors) == sum(len(_tensor_ids(n)) for n in cycle0_names)
+    assert len(cycle1_swa_tensors) == sum(len(_tensor_ids(n)) for n in cycle1_swa_names)
