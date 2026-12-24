@@ -459,6 +459,14 @@ def _issue_row_copies(src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter=False):
     lax.fori_loop(0, n_rows, one, jnp.int32(0), unroll=8)
 
 
+def scale_scatter_end(shard_stride):
+    """Where the in-bounds scale scatter's slab ends (build_pair_rows points
+    every entry with no pair on this shard past it): the scale slab's rows
+    rounded up to whole [8, 128] tiles, so the int32 buffer it writes, read
+    as [rows, 128], is a bitcast."""
+    return _align(act_scale_slab_rows(shard_stride), 8) * LANES
+
+
 def _tables_after_exchange(
     me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, *, g, tail=None,
     **kw,
@@ -672,7 +680,7 @@ def build_exchange_rows_tables(
             int(pair_rows["t_local"]) * int(pair_rows["topk"]),
             int(pair_rows["topk"]),
             pair_rows["scale_at"],
-            act_scale_slab_rows(int(pair_rows["shard_stride"])) * LANES,
+            scale_scatter_end(int(pair_rows["shard_stride"])),
         )
     return _build_exchange_rows_tables(
         ep,
@@ -1353,7 +1361,7 @@ def build_pair_rows(
     kernel's plan tables (`recv_base`/`mirror_base` [e_total], `run_base`
     [ep, g]). Same integers, except where a pair computes on another shard:
     there slab_row points past the scale slab at an element of its own
-    (act_scale_slab_rows(shard_stride) * 128 + its index), not at the plan's
+    (scale_scatter_end(shard_stride) + its index), not at the plan's
     off-shard row. slab_row holds LANES * ceil(t_local * topk / LANES)
     entries per source, source after source (pair_rows_real takes the real
     ones out); the entries past a source's t_local * topk pairs point past
@@ -1365,7 +1373,7 @@ def build_pair_rows(
     n = t_local * topk
     ke = _align(e_total, LANES)
     call = _build_pair_rows(
-        ep, g, n, topk, e_total, act_scale_slab_rows(shard_stride) * LANES,
+        ep, g, n, topk, e_total, scale_scatter_end(shard_stride),
         scale_at, interpret,
     )  # fmt: skip
     pad = ((0, ke - e_total),)

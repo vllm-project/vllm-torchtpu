@@ -553,8 +553,11 @@ def _build_push_moe_kernel(
         # source of every dispatch push. The wire never ships the topk
         # weight, so it is not an operand.
         lhs_hbm = next(it)
-        # The activation row scale exists only where the rows were quantized.
+        # The activation row scale exists only where the rows were quantized:
+        # f32, or the int32 bit patterns a scale-slab scatter leaves.
         ls_hbm = next(it) if has_act_scale else None
+        if ls_hbm is not None and ls_hbm.dtype == jnp.int32:
+            ls_hbm = ls_hbm.bitcast(jnp.float32)
         w1_hbm, w2_hbm = (next(it) for _ in range(2))
         # The weight scale tables exist only where the weights carry scales.
         w1s_hbm = next(it) if has_scales else None
@@ -1964,9 +1967,24 @@ def _build_push_moe_kernel(
                     f"{what}, and it is "
                     f"{'present' if operand is not None else 'absent'}"
                 )
+        # An int32 slab (row-scale bit patterns) may run past the slab's rows:
+        # the kernel reads only the rows it routes, and any whole lane blocks
+        # are taken as they lie, so no retile is needed to cut them off.
+        slab_words = host.act_scale_slab_rows(ragged_rows_alloc) * HIDDEN_LANE_BLOCK
+        if (
+            has_act_scale
+            and act_scales.dtype == jnp.int32
+            and (act_scales.size % HIDDEN_LANE_BLOCK or act_scales.size < slab_words)
+        ):
+            raise ValueError(
+                f"an int32 activation scale slab of {act_scales.size} words does "
+                f"not cover the {slab_words}-word slab in whole lane blocks"
+            )
         act_scale_arg = (
             (
-                act_scales.reshape(
+                act_scales.reshape(-1, HIDDEN_LANE_BLOCK)
+                if act_scales.dtype == jnp.int32
+                else act_scales.reshape(
                     host.act_scale_slab_rows(ragged_rows_alloc), HIDDEN_LANE_BLOCK
                 ),
             )

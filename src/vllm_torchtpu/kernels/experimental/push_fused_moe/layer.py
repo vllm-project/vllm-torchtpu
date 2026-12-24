@@ -67,6 +67,7 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
     build_push_tables,
     pair_rows_real,
     pair_tables_apply,
+    scale_scatter_end,
     wide_pair_tables_apply,
 )
 from vllm_torchtpu.kernels.experimental.push_fused_moe.routing import prepare_routing
@@ -1068,7 +1069,7 @@ def fused_ep_moe_push(
                 # at an element of its own past the slab: in bounds and never
                 # negative, so lax's scatter needs neither jnp's negative-index
                 # wrap nor the drop mode's bounds check.
-                n_slab = scale_rows * HIDDEN_LANE_BLOCK
+                n_slab = scale_scatter_end(ragged_stride)
                 if scatter_base is None:
                     scatter_base = jnp.zeros((n_slab + slab_row.size,), jnp.int32)
                 added = lax.scatter_add(
@@ -1082,9 +1083,9 @@ def fused_ep_moe_push(
                     ),
                     mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS,
                 )
-                scale_slab = lax.bitcast_convert_type(
-                    added[:n_slab], jnp.float32
-                ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
+                # The expert kernel takes the bit patterns as they lie, the
+                # entries past the slab included (see its act_scales).
+                scale_slab = added
             else:
                 scale_slab = lax.bitcast_convert_type(
                     jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
