@@ -113,6 +113,9 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS: int = 2048
     TPU_MINIMAX_M3_SP_QRS_PARTS: int = 2
     TPU_MINIMAX_M3_COMBINE_RS: bool = False
+    TPU_MINIMAX_M3_SP_LOCAL_SHARED: bool = False
+    TPU_MINIMAX_M3_SP_EP_MOE: bool = False
+    TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS: int = 8192
     TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_CAST_SKIP: str = "shared_experts.gate_up_proj"
     TPU_MINIMAX_M3_FP8_CAST_IN_TORCH: bool = False
@@ -1499,6 +1502,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ring's transfers, with the same bits as the two kernels. Other steps
     # keep both.
     "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=False),
+    # Replicate the MoE shared expert's weights at load (every rank's TP shard
+    # on every rank, as extra buffers beside the layer's own shards: +8/8 of
+    # the shared weights per MoE layer), so an SP step can run the shared
+    # expert on the rank's own rows and add its output to the residual rows
+    # (models/minimax_m3/sp_local_shared.py). Its consumer is
+    # TPU_MINIMAX_M3_SP_EP_MOE; without it nothing is replicated.
+    "TPU_MINIMAX_M3_SP_LOCAL_SHARED": env_bool(
+        "TPU_MINIMAX_M3_SP_LOCAL_SHARED", default=False
+    ),
+    # SP MoE steps of at least TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS tokens run
+    # the fused expert-parallel kernel (kernels/fused_moe/v2) on each rank's
+    # own rows, in place of the FFN row all-gather, the grouped matmuls, the
+    # combine and the output reduce-scatter, with the shared expert on the
+    # same rows (minimax_m3 moe.py `MiniMaxM3MoE.sp_ep`). Needs
+    # TPU_MINIMAX_M3_SP_LOCAL_SHARED; `arm_sp_ep` logs each layer it refuses.
+    "TPU_MINIMAX_M3_SP_EP_MOE": env_bool("TPU_MINIMAX_M3_SP_EP_MOE", default=False),
+    "TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS", 8192
+    ),
     # MiniMax-M3 e4m3 linears: token buckets of at least this many rows cast
     # the bf16 activations to e4m3 unscaled (clamped to +-448; no abs-max
     # pass) and run the matmul fp8 x fp8 on the MXU with f32 accumulation.

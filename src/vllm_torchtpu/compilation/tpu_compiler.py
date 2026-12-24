@@ -423,6 +423,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/minimax_m3/sp_o_proj.py",
     # The fused attention input gather + qkv_proj op's JAX body.
     "vllm_torchtpu/models/minimax_m3/sp_ag_qkv.py",
+    # The SP local shared expert's ops (TPU_MINIMAX_M3_SP_LOCAL_SHARED).
+    "vllm_torchtpu/models/minimax_m3/ops/shared_gate_up.py",
+    "vllm_torchtpu/models/minimax_m3/sp_local_shared.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion

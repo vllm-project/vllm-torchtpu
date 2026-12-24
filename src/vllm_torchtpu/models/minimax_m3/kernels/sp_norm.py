@@ -37,7 +37,9 @@ FP8_MAX = 448.0
 BLOCK_ROWS = 128
 
 
-def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref, *words):
+def _kernel(
+    eps, ep_rows, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref, *extra
+):
     r = shard_ref[...].astype(jnp.float32) + upd_ref[...].astype(jnp.float32)
     r = r.astype(jnp.bfloat16)
     res_ref[...] = r
@@ -49,12 +51,22 @@ def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref, *wor
     q = (nf * (1.0 / scale)).astype(FP8)
     normed_ref[...] = q
     scale_ref[...] = scale
-    if words:
-        (words_ref,) = words
+    if ep_rows:
+        (ep_ref,) = extra
+        ep_ref[...] = q.reshape(ep_rows_shape(*q.shape))
+    elif extra:
+        (words_ref,) = extra
         words_ref[...] = pltpu.bitcast(q, jnp.int32)
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "block_rows", "interpret", "words"))
+def ep_rows_shape(rows: int, hidden: int) -> tuple[int, int, int]:
+    """`add_norm_quant`'s ``ep_rows`` shape: each row as its lane blocks."""
+    return rows, hidden // 128, 128
+
+
+@functools.partial(
+    jax.jit, static_argnames=("eps", "block_rows", "interpret", "words", "ep_rows")
+)
 def add_norm_quant(
     shard: jax.Array,
     update: jax.Array,
@@ -64,17 +76,23 @@ def add_norm_quant(
     block_rows: int = BLOCK_ROWS,
     interpret: bool = False,
     words: bool = False,
+    ep_rows: bool = False,
 ) -> tuple[jax.Array, ...]:
     """(shard + update, e4m3 rows of rms_norm(shard + update) * weight, their
     f32 scales [S, 1]). ``weight`` is the f32 Gemma weight (1 + w), ``[H]``.
     ``words`` adds the same e4m3 rows as int32 words [S / 4, H], word row i
     holding rows 4i..4i+3 (the bytes of the e4m3 array's (32, 128) tiles):
     gathered as 32-bit words, a SparseCore kernel reads them without the
-    relayout an 8-bit array takes there (`ragged_gather_v2`'s ``rows_dtype``)."""
+    relayout an 8-bit array takes there (`ragged_gather_v2`'s ``rows_dtype``).
+    ``ep_rows`` adds instead the same e4m3 rows as [S, H / 128, 128]
+    (`ep_rows_shape`): each row's bytes contiguous, the shape
+    `fused_ep_moe_v2` all-gathers rows in, so its gather sends them without
+    XLA relaying the [S, H] rows out first."""
     rows, hidden = shard.shape
     tm = min(block_rows, rows)
     assert rows % tm == 0, (rows, tm)
     assert not words or tm % 32 == 0, tm
+    assert not (words and ep_rows) and (not ep_rows or hidden % 128 == 0), hidden
     row = pl.BlockSpec((tm, hidden), lambda i: (i, 0))
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
@@ -87,8 +105,11 @@ def add_norm_quant(
     if words:
         out_specs.append(pl.BlockSpec((tm // 4, hidden), lambda i: (i, 0)))
         out_shape.append(jax.ShapeDtypeStruct((rows // 4, hidden), jnp.int32))
+    if ep_rows:
+        out_specs.append(pl.BlockSpec(ep_rows_shape(tm, hidden), lambda i: (i, 0, 0)))
+        out_shape.append(jax.ShapeDtypeStruct(ep_rows_shape(rows, hidden), FP8))
     return pl.pallas_call(
-        functools.partial(_kernel, eps),
+        functools.partial(_kernel, eps, ep_rows),
         grid=(rows // tm,),
         in_specs=[row, row, w_spec],
         out_specs=out_specs,
