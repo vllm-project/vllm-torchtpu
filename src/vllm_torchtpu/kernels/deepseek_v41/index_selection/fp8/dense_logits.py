@@ -154,7 +154,8 @@ class _DenseKernel:
         """
         layout, pages, first = self.layout, self.tile_pages, page_slot * self.page_count
         live, unroll = self.counts[8 + page_slot], math.gcd(8, pages)
-        # Past its live pages a streamed tile loads only the first `upto`.
+        # Only pages before `upto` are repointed: callers that issue a few
+        # more past the live ones leave those their (safe) table records.
         end = pages if upto is None else upto
 
         def spread(chunk, _):
@@ -408,11 +409,14 @@ class _QueryBlock:
             else k.tile_pages
         )
         # Stages issue the prefetched tile's pages up to its live ones (whole
-        # stages); the few dead pages issued keep their table records.
+        # stages); the few dead pages issued keep their table records. Pages
+        # are whole 128-record parts, so a stage spans at most one page when
+        # it is not a whole number of pages.
         per_stage = k.mxu_size // page_size if k.mxu_size % page_size == 0 else 1
         if prefetch is not False:
             # Traced: one body serves tiles with and without a tile two ahead
-            # (then live is 0 and the stages issue no page).
+            # (then live is 0 and the stages issue no page; the count of 0
+            # this records is rewritten by `prefill` before that slot's wait).
             pl.when(prefetch)(partial(self.load_table, tile + 2, wait=True, upto=0))
             live = jnp.where(
                 prefetch, jnp.clip(k.counts[8 + metadata], 0, k.tile_pages), 0
