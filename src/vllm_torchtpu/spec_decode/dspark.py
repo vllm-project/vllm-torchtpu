@@ -280,6 +280,13 @@ class DSparkProposer(DFlashProposer):
                 for idx in self.runner.input_batch.generators
             )
         ):
+            logger.warning_once(
+                "VLLM_TPU_SEEDED_SAMPLING is enabled with DSpark probabilistic "
+                "drafting: chunks holding a seeded request draft greedily so "
+                "drafts stay independent of the shared sampling generator "
+                "(verification uses one-hot q and remains exact, though "
+                "acceptance may be lower for requests in the same chunk)."
+            )
             return False
         return True
 

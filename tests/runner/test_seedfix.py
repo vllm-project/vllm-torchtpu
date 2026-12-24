@@ -577,34 +577,21 @@ def test_dspark_probabilistic_drafts_greedily_for_seeded_chunk(monkeypatch):
     the shared sampling generator, while unseeded chunks keep probabilistic
     drafting."""
     from vllm_torchtpu.spec_decode.dspark import DSparkProposer
-    from vllm_torchtpu.spec_decode.utils import DraftChunkInputs
 
     monkeypatch.setenv("VLLM_TPU_SEEDED_SAMPLING", "1")
-    seeded_chunk = DraftChunkInputs(
-        start_index=0,
-        num_reqs=2,
-        padded_num_reqs=2,
-        query_start_loc_cpu=np.array([0, 1, 2], dtype=np.int32),
-        seq_lens_cpu=np.array([4, 4], dtype=np.int32),
-    )
-    unseeded_chunk = DraftChunkInputs(
-        start_index=2,
-        num_reqs=2,
-        padded_num_reqs=2,
-        query_start_loc_cpu=np.array([0, 1, 2], dtype=np.int32),
-        seq_lens_cpu=np.array([4, 4], dtype=np.int32),
-    )
+    seeded_chunk = NS(start_index=0, num_reqs=2)
+    unseeded_chunk = NS(start_index=2, num_reqs=2)
 
-    def _run_draft(shared_seed: int, chunk: DraftChunkInputs) -> torch.Tensor:
+    def _run_draft(shared_seed: int, chunk, generators: dict) -> torch.Tensor:
         shared_gen = torch.Generator().manual_seed(shared_seed)
         proposer = object.__new__(DSparkProposer)
         proposer.probabilistic = True
         proposer._max_draft_rows = lambda: 8  # type: ignore[method-assign]
         proposer._greedy_fallback_logged = False
-        proposer.runner = SimpleNamespace(
-            input_batch=SimpleNamespace(
+        proposer.runner = NS(
+            input_batch=NS(
                 all_greedy=False,
-                generators={1: torch.Generator().manual_seed(77)},
+                generators=generators,
             ),
             _get_sampling_generator=lambda: shared_gen,
         )
@@ -612,12 +599,21 @@ def test_dspark_probabilistic_drafts_greedily_for_seeded_chunk(monkeypatch):
             return torch.tensor([[10, 11], [20, 21]], dtype=torch.int32)
         return torch.randint(0, 100, (2, 2), generator=shared_gen, dtype=torch.int32)
 
+    gen_before = {1: torch.Generator().manual_seed(77)}
+    gen_after = {4: torch.Generator().manual_seed(77)}
+
     # Seeded chunk drafts identically regardless of the shared generator's seed.
-    d1 = _run_draft(101, seeded_chunk)
-    d2 = _run_draft(202, seeded_chunk)
+    d1 = _run_draft(101, seeded_chunk, gen_before)
+    d2 = _run_draft(202, seeded_chunk, gen_before)
     assert torch.equal(d1, d2)
 
-    # Unseeded chunk still takes probabilistic drafting from the shared generator.
-    u1 = _run_draft(101, unseeded_chunk)
-    u2 = _run_draft(202, unseeded_chunk)
+    # Unseeded chunk after a seeded row still takes probabilistic drafting.
+    u1 = _run_draft(101, unseeded_chunk, gen_before)
+    u2 = _run_draft(202, unseeded_chunk, gen_before)
     assert not torch.equal(u1, u2)
+
+    # Unseeded chunk before a seeded row (idx == start_index + num_reqs) also
+    # keeps probabilistic drafting (checks upper bound of chunk range).
+    u3 = _run_draft(101, unseeded_chunk, gen_after)
+    u4 = _run_draft(202, unseeded_chunk, gen_after)
+    assert not torch.equal(u3, u4)
