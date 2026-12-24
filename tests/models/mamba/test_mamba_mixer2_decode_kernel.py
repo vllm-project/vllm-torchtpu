@@ -148,3 +148,19 @@ def test_resident_kernel_caps_rows_and_slots():
     assert mamba2_decode_state_fits_resident(32, 33, 0, big)
     assert not mamba2_decode_state_fits_resident(72, 100, 0, big)  # rows
     assert not mamba2_decode_state_fits_resident(32, 129, 0, big)  # slots
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+def test_decode_kernel_selection_needs_bf16_rows(dtype):
+    conv_dim = N_HEADS * HEAD_DIM + 2 * D_STATE
+    chosen = mamba_mixer2._use_decode_kernel(
+        projected_states=jnp.zeros((32, 1288), dtype),
+        num_rows=32,
+        conv_state=jnp.zeros((NUM_SLOTS, KERNEL - 1, conv_dim), jnp.float32),
+        recurrent_state=jnp.zeros(
+            (NUM_SLOTS, D_STATE, N_HEADS * HEAD_DIM), jnp.float32
+        ),
+        n_groups=1,
+        interpret=True,
+    )
+    assert chosen == (dtype == jnp.bfloat16)

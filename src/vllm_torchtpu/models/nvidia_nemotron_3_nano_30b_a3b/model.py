@@ -43,8 +43,10 @@ class NemotronHForCausalLM(nemotron_h.NemotronHForCausalLM):
         cls, vllm_config: VllmConfig
     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
         # `VllmMambaMixer2.get_state_shape` stores the SSM state transposed.
-        conv_shape, ssm_shape = super().get_mamba_state_shape_from_config(vllm_config)
-        return conv_shape, mamba2_recurrent_state_shape(*ssm_shape)
+        conv_shape, ssm_shape, *rest = super().get_mamba_state_shape_from_config(
+            vllm_config
+        )
+        return conv_shape, mamba2_recurrent_state_shape(*ssm_shape), *rest
 
     def process_weights_after_loading(self) -> None:
         # The `tpu` RMSNorm providers convert the weight to float32 on every

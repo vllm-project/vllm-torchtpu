@@ -229,3 +229,23 @@ def test_non_finite_b_stays_in_its_slot(state_resident):
     others = [slots[k] for k in rows if slots[k] >= 0]
     np.testing.assert_allclose(new_ssm[others], ref_ssm[others], rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(y[rows], ref_y[rows], rtol=1e-5, atol=1e-4)
+
+
+def test_decode_step_refuses_float32_rows():
+    """B and C reach the MXU broadcast as bf16: exact for bf16 rows only."""
+    proj, conv, ssm, w, b, heads, reads, slots = _inputs(8, 8, 1)
+    hp = N_HEADS * HEAD_DIM
+    with pytest.raises(ValueError, match="bfloat16"):
+        mamba2_decode_step(
+            jnp.asarray(proj, jnp.float32),
+            jnp.swapaxes(jnp.asarray(conv), 0, 1),
+            jnp.asarray(_to_kernel_state(ssm)),
+            w,
+            b,
+            jnp.asarray(heads),
+            jnp.asarray([8, *reads, *slots], jnp.int32),
+            x_offset=hp,
+            dt_offset=hp + conv.shape[-1],
+            n_groups=1,
+            interpret=True,
+        )
