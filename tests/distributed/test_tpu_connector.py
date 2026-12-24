@@ -76,8 +76,6 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     TPURaidenConnector,
     TPURaidenConnectorScheduler,
     TPURaidenConnectorWorker,
-    _KV_PARAMS_ADMITTED,
-    _KV_PARAMS_REJECTED,
     _STAGE3_REGISTRY_STATUS_CANCELLED,
     _STAGE3_REGISTRY_STATUS_UNKNOWN,
     _Stage3ReceiveWait,
@@ -1897,12 +1895,13 @@ class TestTPURaidenConnectorScheduler:
         ):
             consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
             consumer.on_new_request(req)
+            assert "wire-dst" in consumer._kv_params_rejected
             assert consumer.get_num_new_matched_tokens(req, 0) == (0, False)
             consumer.update_state_after_alloc(req, blocks, 0)
             consumer.update_state_after_alloc(req, blocks, 2047)
             consumer.request_finished(req, [50, 51])
 
-        assert req.kv_transfer_params[_KV_PARAMS_REJECTED]
+        assert consumer._kv_params_rejected == {}
         if releases:
             load = consumer.reqs_to_load.pop("wire-dst")
             assert load.release_only
@@ -1964,7 +1963,7 @@ class TestTPURaidenConnectorScheduler:
         consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
         consumer.on_new_request(first)
         consumer.on_new_request(second)
-        assert second.kv_transfer_params[_KV_PARAMS_REJECTED]
+        assert "dst-b" in consumer._kv_params_rejected
         # Releasing would cancel the registration dst-a is about to pull.
         assert consumer.reqs_to_load == {}
 
@@ -1973,7 +1972,7 @@ class TestTPURaidenConnectorScheduler:
         consumer.request_finished(first, [])
         consumer.on_new_request(third)
 
-        assert third.kv_transfer_params[_KV_PARAMS_ADMITTED]
+        assert consumer._kv_params_admitted == {"dst-c"}
         assert consumer._stage3_active_source_req_ids == {"wire-src": "dst-c"}
 
     def test_stage3_consumer_page_mismatch_fails_only_that_load(self):

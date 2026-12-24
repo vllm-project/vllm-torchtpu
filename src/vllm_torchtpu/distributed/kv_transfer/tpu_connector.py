@@ -167,8 +167,6 @@ _STAGE3_GLM_TRANSFER_POOL_TAGS = ("mla.nope", "mla.rope", "dsa.idx")
 _STAGE3_SUBMIT_WORKERS = 4
 _STAGE3_UNREACHABLE_SOURCE_BACKOFF_S = 30.0
 
-_KV_PARAMS_ADMITTED = "_tpu_kv_params_admitted"
-_KV_PARAMS_REJECTED = "_tpu_kv_params_rejected"
 _STAGE3_LEGACY_ROUTING_FIELDS = frozenset(
     {"remote_block_ids", "remote_host", "remote_port"}
 )
@@ -1099,6 +1097,10 @@ class TPURaidenConnectorScheduler:
         # Decoder: prefill (source) req_id -> the admitted destination
         # req_id.
         self._stage3_active_source_req_ids: dict[str, str] = {}
+        # Decoder admission verdicts by req_id (rejections keep the reason).
+        # They live here, not in kv_transfer_params, which the client sends.
+        self._kv_params_admitted: set[ReqId] = set()
+        self._kv_params_rejected: dict[ReqId, str] = {}
         # Pipeline producer register-ahead state: the scheduled requests and
         # their per-group block tables as accumulated from scheduler output,
         # the uuids published ahead of the finish and not yet adopted by
@@ -1211,15 +1213,15 @@ class TPURaidenConnectorScheduler:
             )
             request.kv_transfer_params = None
             return False
-        if params.get(_KV_PARAMS_REJECTED):
+        if request.request_id in self._kv_params_rejected:
             return False
-        if params.get(_KV_PARAMS_ADMITTED):
+        if request.request_id in self._kv_params_admitted:
             return True
         reason = self._validate_load_params(request, params)
         if reason is not None:
             self._reject_kv_transfer_params(request, params, reason)
             return False
-        params[_KV_PARAMS_ADMITTED] = True
+        self._kv_params_admitted.add(request.request_id)
         return True
 
     def _validate_load_params(
@@ -1336,7 +1338,7 @@ class TPURaidenConnectorScheduler:
             request.request_id,
             reason,
         )
-        params[_KV_PARAMS_REJECTED] = reason
+        self._kv_params_rejected[request.request_id] = reason
         params["_remote_kv_processed"] = True
 
     def get_num_new_matched_tokens(
@@ -1768,17 +1770,17 @@ class TPURaidenConnectorScheduler:
     ) -> tuple[bool, dict[str, Any] | None]:
         if not self.is_producer:
             params = request.kv_transfer_params
-            if isinstance(params, dict) and params.get(_KV_PARAMS_ADMITTED):
-                source_req_id = params["req_id"]
+            if request.request_id in self._kv_params_admitted:
+                self._kv_params_admitted.remove(request.request_id)
+                source_req_id = cast(dict[str, Any], params)["req_id"]
                 if (
                     self._stage3_active_source_req_ids.get(source_req_id)
                     == request.request_id
                 ):
                     del self._stage3_active_source_req_ids[source_req_id]
+            rejected = self._kv_params_rejected.pop(request.request_id, None)
             if request.status != RequestStatus.FINISHED_LENGTH_CAPPED and (
-                isinstance(params, dict)
-                and params.get("uuid")
-                and not params.get(_KV_PARAMS_REJECTED)
+                isinstance(params, dict) and params.get("uuid") and rejected is None
             ):
                 in_flight_load = self.reqs_to_load.get(request.request_id)
                 if in_flight_load is not None or not params.get("_remote_kv_processed"):
