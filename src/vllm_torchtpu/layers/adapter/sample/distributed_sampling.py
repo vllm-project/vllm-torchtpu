@@ -139,11 +139,10 @@ def _desc_keys(x: torch.Tensor, index_bits: int) -> torch.Tensor:
     assert (
         x.dtype == torch.bfloat16 and n <= (1 << index_bits) and 16 + index_bits <= 31
     )
-    # Canonicalize -0.0 (0x8000 == -32768) to +0.0 in integer space so OpenXLA
-    # AlgebraicSimplifier cannot fold it away.
-    b = x.contiguous().view(torch.int16).to(torch.int32)
-    b = torch.where(b == -(1 << 15), 0, b)
-    v = torch.where(b < 0, b ^ 0x7FFF, b)
+    # Canonicalize all NaNs (+NaN, -NaN, arbitrary payloads) to positive quiet
+    # NaN (0x7FC0) so NaNs sort first and tie-break by ascending position.
+    x_canon = torch.where(torch.isnan(x), torch.full_like(x, float("nan")), x)
+    v = monotonic_int_keys(x_canon).to(torch.int32)
     pos = torch.arange(n, device=x.device, dtype=torch.int32)
     return v * (1 << index_bits) + ((1 << index_bits) - 1 - pos)
 

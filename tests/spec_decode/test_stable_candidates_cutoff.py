@@ -33,6 +33,15 @@ class TestExtractCandidatesAndTopkCutoff:
         logits[0, [1, 3, 7, 11, 15]] = torch.tensor(10.0, dtype=dtype)
         logits[1, :] = torch.tensor(-0.0, dtype=dtype)
         logits[1, 12] = torch.tensor(0.0, dtype=dtype)
+        if vs >= 24:
+            # Earlier block (0) has lower max (5.0) than later block (2, max 9.0),
+            # exercising the ascending block re-sort for cross-block ties.
+            logits[2] = torch.tensor(-10.0, dtype=dtype)
+            logits[2, [3, 20]] = torch.tensor(5.0, dtype=dtype)
+            logits[2, 21] = torch.tensor(9.0, dtype=dtype)
+        # Positive and negative NaNs must both sort first and tie-break by ID.
+        logits[3, 4] = torch.tensor(float("nan"), dtype=dtype)
+        logits[3, 14] = -torch.tensor(float("nan"), dtype=dtype)
         vals, ids, sent = distributed_sampling._extract_candidates(
             logits,
             100,
@@ -44,9 +53,13 @@ class TestExtractCandidatesAndTopkCutoff:
         sorted_vals, sorted_idx = torch.sort(
             logits, dim=-1, descending=True, stable=True
         )
-        assert torch.equal(vals, sorted_vals[:, :kc])
+        assert torch.equal(vals.isnan(), sorted_vals[:, :kc].isnan())
+        valid = ~sorted_vals[:, :kc].isnan()
+        assert torch.equal(vals[valid], sorted_vals[:, :kc][valid])
         assert torch.equal(ids, sorted_idx[:, :kc].to(torch.int32) + 100)
-        assert torch.equal(sent, sorted_vals[:, kc : kc + 1])
+        assert torch.equal(sent.isnan(), sorted_vals[:, kc : kc + 1].isnan())
+        s_valid = ~sorted_vals[:, kc : kc + 1].isnan()
+        assert torch.equal(sent[s_valid], sorted_vals[:, kc : kc + 1][s_valid])
 
     def test_extract_candidates_stable_bf16_sort_fallback_over_256_blocks(self):
         """bf16 with num_blocks > 256 takes the stable torch.sort fallback."""
@@ -104,12 +117,16 @@ class TestExtractCandidatesAndTopkCutoff:
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
     def test_topk_mask_cutoff_bitwise_matches_topk_mask(self, dtype):
         torch.manual_seed(2)
-        logits = torch.randn((8, 16), dtype=dtype)
+        logits = torch.randn((10, 16), dtype=dtype)
         logits[1, [2, 5, 9]] = logits[1, 2].item()
         logits[2, :] = float("-inf")
         logits[3, 0] = float("inf")
         logits[4, 3] = float("nan")
-        k = torch.tensor([[1], [3], [2], [1], [4], [0], [20], [-2]], dtype=torch.int32)
+        logits[8, 0] = float("inf")
+        logits[9, 0] = float("inf")
+        k = torch.tensor(
+            [[1], [3], [2], [1], [4], [0], [20], [-2], [0], [-1]], dtype=torch.int32
+        )
         ref = top_k_top_p.topk_mask(logits, k)
         got = top_k_top_p.topk_mask_cutoff(logits, k)
         assert torch.equal(got.isnan(), ref.isnan())
@@ -167,9 +184,11 @@ class TestExtractCandidatesAndTopkCutoff:
         assert torch.equal(tpu_sent.cpu(), cpu_sent)
         assert tpu_ids.cpu()[0].tolist() == [0, 1, 2, 3]
 
-        cand_logits = torch.randn((4, 16), dtype=torch.float32)
-        top_k = torch.tensor([[0], [4], [1], [8]], dtype=torch.int32)
-        top_p = torch.tensor([[0.9], [0.85], [1.0], [0.5]], dtype=torch.float32)
+        cand_logits = torch.randn((5, 16), dtype=torch.float32)
+        cand_logits[4, :] = float("-inf")
+        cand_logits[4, 3] = 2.0
+        top_k = torch.tensor([[0], [4], [1], [8], [4]], dtype=torch.int32)
+        top_p = torch.tensor([[0.9], [0.85], [1.0], [0.5], [1.0]], dtype=torch.float32)
         with torch.compiler.set_stance("force_eager"):
             cpu_masked = top_k_top_p.apply_top_k_top_p_cutoff(cand_logits, top_k, top_p)
         compiled_cutoff = torch.compile(

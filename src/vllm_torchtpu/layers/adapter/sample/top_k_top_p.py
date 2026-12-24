@@ -38,12 +38,15 @@ def monotonic_int_keys(x: torch.Tensor) -> torch.Tensor:
     ``-0.0`` and ``+0.0`` share one key. ``bfloat16`` maps to ``int16``; every
     other dtype is converted to ``float32`` and maps to ``int32``.
     """
-    zero = torch.zeros((), dtype=x.dtype, device=x.device)
-    canonical = torch.where(x == 0.0, zero, x)
     if x.dtype == torch.bfloat16:
-        bits = canonical.view(torch.int16)
+        bits = x.contiguous().view(torch.int16)
+        neg_zero = -(1 << 15)
     else:
-        bits = canonical.to(torch.float32).view(torch.int32)
+        bits = x.to(torch.float32).contiguous().view(torch.int32)
+        neg_zero = -(1 << 31)
+    # Canonicalize -0.0 in integer space so OpenXLA AlgebraicSimplifier cannot
+    # fold away float canonicalization.
+    bits = torch.where(bits == neg_zero, 0, bits)
     # IEEE-754 is sign-magnitude: flipping the magnitude bits of negative
     # values makes two's-complement order match float order.
     magnitude_mask = torch.iinfo(bits.dtype).max
@@ -360,9 +363,9 @@ def topk_mask_cutoff(
     vals = torch.topk(x, w, dim=-1, largest=True, sorted=True).values
     v = torch.gather(vals, -1, (kk - 1).clamp(min=0, max=w - 1)).to(torch.float32)
     v = torch.clamp(v, min=-_F32_MAX)
-    cutoff = torch.where(kk <= 0, torch.full_like(v, float("inf")), v)
+    keep = (kk > 0) & (logits >= v)
     replace_tensor = torch.full_like(logits, replace_val)
-    return torch.where(logits >= cutoff, logits, replace_tensor)
+    return torch.where(keep, logits, replace_tensor)
 
 
 def apply_top_k_top_p_cutoff(
