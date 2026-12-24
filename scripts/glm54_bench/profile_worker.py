@@ -32,6 +32,12 @@ _SAMPLING_FLAGS = (
 )
 
 
+def _packed_rows(owner):
+    processor = getattr(owner, "logits_processor", None)
+    rows = getattr(processor, "_glm_loop_packed_rows", None)
+    return rows if type(rows) is int else None
+
+
 def _sampling_snapshot(worker, phase):
     from vllm_torchtpu import envs
     from vllm_torchtpu.runner.distributed_sampling import (
@@ -65,6 +71,22 @@ def _sampling_snapshot(worker, phase):
             "distributed_sampling_owner": runner._distributed_sampling_owner
             is not None,
             "adaptive_verification": runner._adaptive_verification is not None,
+        }
+        # GLM Loop MTP uses the inner predictor's processor in draft_top_tokens.
+        # These are configured row guards, not proof of a packed kernel launch.
+        drafter = getattr(runner, "drafter", None)
+        # Read once before arming. EP-DP padding can also warm the fused loop.
+        report["fused_draft_loop"] = envs.VLLM_TPU_FUSED_DRAFT_LOOP
+        report["fused_draft_active"] = (
+            getattr(drafter, "_mtp_fused_loop", None) is not None
+        )
+        report["fused_draft_warm"] = (
+            getattr(drafter, "_mtp_fused_loop_warm", False) is True
+        )
+        draft = getattr(drafter, "draft_model", None)
+        report["packed_rows"] = {
+            "target": _packed_rows(runner._greedy_head_owner),
+            "draft": _packed_rows(getattr(draft, "model", None)),
         }
     line = json.dumps(report, sort_keys=True)
     output = (
@@ -102,8 +124,14 @@ def _runner_step(runner, scheduled, start, inputs):
         and min(src) >= 0
     ):
         substituted = len(dst)
+    # _dp_coordinated_step already made this step's CPU decision. Missing
+    # evidence must not be mistaken for a disabled path or synchronize a device.
+    vocab = getattr(runner, "_dp_vocab_logits", None)
+    greedy = getattr(runner, "_dp_step_all_top_tokens", None)
     return dict(
         timestamp_ns=time.time_ns(),
+        dp_vocab_logits=vocab if type(vocab) is bool else None,
+        dp_step_all_top_tokens=greedy if type(greedy) is bool else None,
         trial=next(iter(trials)) if len(trials) == 1 and all(matches) else None,
         indices=[int(m[2]) for m in matches if m],
         query_lengths=[int(scheduled.num_scheduled_tokens[key]) for key in keys],

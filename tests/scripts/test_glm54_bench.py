@@ -331,7 +331,20 @@ def test_memory_snapshot(tmp_path, monkeypatch):
     )
 
 
-def test_decode_profile_runner_steps(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "packed,requested,active,warm",
+    [
+        (False, False, False, False),
+        (True, False, False, False),
+        (False, True, False, False),
+        (True, True, True, False),
+        (False, True, True, True),
+        (True, True, True, True),
+    ],
+)
+def test_decode_profile_runner_steps(
+    tmp_path, monkeypatch, packed, requested, active, warm
+):
     """Drive the real GLM52 capture hook and GLM54 observer with CPU stand-ins."""
     import runpy
 
@@ -349,9 +362,10 @@ def test_decode_profile_runner_steps(tmp_path, monkeypatch):
         sys.modules, "vllm_torchtpu.utils", SimpleNamespace(synchronize_device=Mock())
     )
     envs = SimpleNamespace(
-        TPU_DP_VOCAB_PARALLEL=False,
-        TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY=False,
-        TPU_GREEDY_TOP_TOKENS=True,
+        TPU_DP_VOCAB_PARALLEL=packed,
+        TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY=packed,
+        TPU_GREEDY_TOP_TOKENS=packed,
+        VLLM_TPU_FUSED_DRAFT_LOOP=requested,
     )
     monkeypatch.setitem(sys.modules, "vllm_torchtpu", SimpleNamespace(envs=envs))
     monkeypatch.setitem(
@@ -392,33 +406,68 @@ def test_decode_profile_runner_steps(tmp_path, monkeypatch):
             self.profile_context = object() if is_start else None
 
     worker = Worker()
+    worker.init_worker_extension()  # no model_runner yet
     prepare = Mock()
     runner = worker.model_runner = SimpleNamespace(
         input_batch=SimpleNamespace(
             num_reqs=8, req_ids=keys, num_computed_tokens_cpu=[90128] * 8
         ),
-        _dp_vocab_logits=False,
-        _greedy_head_owner=object(),
+        _dp_vocab_logits=packed,
+        _dp_step_all_top_tokens=False,
+        _greedy_head_owner=None,
         _distributed_sampling_owner=None,
         _adaptive_verification=None,
         _prepare_inputs=prepare,
         _dp_coordinated_step=Mock(),
         _pre_async_results=SimpleNamespace(next_tokens_tpu=object()),
     )
-    worker.init_worker_extension()
+    if packed:
+        runner._greedy_head_owner = SimpleNamespace(
+            logits_processor=SimpleNamespace(_glm_loop_packed_rows=48)
+        )
+        runner.drafter = SimpleNamespace(
+            draft_model=SimpleNamespace(
+                logits_processor=SimpleNamespace(_glm_loop_packed_rows=999),
+                model=SimpleNamespace(
+                    logits_processor=SimpleNamespace(_glm_loop_packed_rows=16)
+                ),
+            )
+        )
+
+    if active:
+        if not packed:
+            runner.drafter = SimpleNamespace()
+        runner.drafter._mtp_fused_loop = object()
+        runner.drafter._mtp_fused_loop_warm = warm
+
+    def coordinate(tokens, chunks):
+        runner._dp_step_all_top_tokens = packed and tokens == 48
+
+    runner._dp_coordinated_step.side_effect = coordinate
     case = "decode-90k-c128"
     worker.arm_glm_profile(case)
     init = json.loads((host / "sampling-init-rank0.json").read_text())
     assert init["speculative_tokens"] == 5 and "resolved" not in init
+    assert "packed_rows" not in init
     sample = json.loads((host / f"sampling-{case}-rank0.json").read_text())
-    assert (
-        sample["resolved"]["greedy_head_owner"]
-        and not sample["resolved"]["adaptive_verification"]
-    )
+    assert not any(key.startswith("fused_draft_") for key in init)
+    assert sample["fused_draft_loop"] is requested
+    assert sample["fused_draft_active"] is active
+    assert sample["fused_draft_warm"] is warm
+    assert sample["resolved"]["greedy_head_owner"] is packed
+    assert not sample["resolved"]["adaptive_verification"]
+    assert sample["packed_rows"] == {
+        "target": 48 if packed else None,
+        "draft": 16 if packed else None,
+    }
     runner._dp_coordinated_step(40, 1)
     runner._prepare_inputs(None, 0, 0)
     for i in range(6):
         runner._dp_coordinated_step(48, 1)
+        if i == 4:
+            runner._dp_step_all_top_tokens = False
+        if i == 5:
+            del runner._dp_step_all_top_tokens
         lengths = np.full(8, 4 if i == 4 else 5)
         query = dict.fromkeys(keys, 6)
         if i == 4:
@@ -449,6 +498,15 @@ def test_decode_profile_runner_steps(tmp_path, monkeypatch):
     assert runner._prepare_inputs is prepare
     observed = json.loads((host / f"{case}-rank0.json").read_text())["runner_steps"]
     assert len(observed) == 6
+    assert all(row["dp_vocab_logits"] is packed for row in observed)
+    assert [row["dp_step_all_top_tokens"] for row in observed] == [
+        packed,
+        packed,
+        packed,
+        packed,
+        False,
+        None,
+    ]
     assert observed[0]["indices"] == list(range(0, 128, 16))
     assert observed[0]["trial"] == trial
     assert observed[0]["query_lengths"] == [6] * 8
