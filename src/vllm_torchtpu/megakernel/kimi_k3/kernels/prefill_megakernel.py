@@ -67,6 +67,8 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import itertools
+import math
 from abc import ABC, abstractmethod
 from collections import namedtuple
 from collections.abc import Callable
@@ -3194,9 +3196,26 @@ def mixture_norm_tiled_body(
         store_output(n_tiles - 2, (n_tiles - 2) % 2).wait()
 
 
+MIXTURE_ROWS = 16  # rows per chunk of the mixture's elementwise passes: one packed BF16 tile
+MIXTURE_COLUMNS = 512  # columns per chunk
+
+
+def _mixture_width(hidden):
+    return math.gcd(MIXTURE_COLUMNS, hidden)
+
+
+def _mixture_row_groups(tile):
+    return [slice(r, min(r + MIXTURE_ROWS, tile)) for r in range(0, tile, MIXTURE_ROWS)]
+
+
+def _mixture_column_groups(hidden):
+    width = _mixture_width(hidden)
+    return [slice(c, c + width) for c in range(0, hidden, width)]
+
+
 def mixture_norm_resident_body(
     active_ref, prefix_ref, blocks_ref, folded_ref, norm_ref, output_ref,
-    prefix_bufs,  # [2, tile, H] BF16
+    prefix_bufs,  # [2, tile, H] BF16; a tile's slot ends holding its mixed rows
     block_bufs,  # [2, 8, tile, H] BF16: a tile's active blocks, double-buffered across tiles
     output_bufs,  # [2, tile, H] BF16
     numerator_buf,  # [tile, H] FP32
@@ -3207,6 +3226,8 @@ def mixture_norm_resident_body(
     tile,
     eps,
     chained=None,
+    block_inverses=None,
+    block_inverses_out=None,
 ):
     """``mixture_norm_tiled_body``'s arithmetic with each active block read
     once per tile into VMEM (not twice, each copy waited at once): the next
@@ -3218,10 +3239,20 @@ def mixture_norm_resident_body(
     the call of tile 0, each call starts the next tile's rows, and tile
     t's output store is awaited in the call of tile t + 2, tile 0's in its
     own call (its rows may be read right after it) and the last two tiles'
-    in the last call."""
+    in the last call.
+
+    ``block_inverses_out`` (``(ref, bufs, sems)``: ``[T, 128]`` FP32 HBM,
+    :func:`mixture_norm_inverse_scratch_shapes`; not ``chained``): also write
+    each active block's per-row inverse RMS, block j's at lane j, the rest
+    zero. ``block_inverses`` (the same, the ref as such a call with the same
+    tile wrote it over the same blocks, at least ``active_count`` of them):
+    read those instead of computing them, the same values (a block's inverse
+    RMS does not depend on the folded or norm weights)."""
     tokens, hidden = prefix_ref.shape
     n_tiles = tokens // tile
     active_count = active_ref[0]
+    if block_inverses_out is not None and (chained is not None or block_inverses is not None):
+        raise ValueError("only an unchained call that computes the inverse RMS writes it")
 
     weights = (
         pltpu.make_async_copy(folded_ref, folded_buf, weight_sems.at[0]),
@@ -3239,7 +3270,6 @@ def mixture_norm_resident_body(
     else:
         pl.when(chained == 0)(load_weights)
     folded = folded_buf[...]
-    norm = norm_buf[...]
 
     def load_prefix(t, slot):
         return pltpu.make_async_copy(
@@ -3258,9 +3288,19 @@ def mixture_norm_resident_body(
         return pltpu.make_async_copy(
             output_bufs.at[slot], output_ref.at[pl.ds(t * tile, tile), :], output_sems.at[slot])
 
+    def load_inverses(t, slot):
+        ref, bufs, sems = block_inverses
+        return pltpu.make_async_copy(ref.at[pl.ds(t * tile, tile), :], bufs.at[slot], sems.at[slot])
+
+    def store_inverses(t, slot):
+        ref, bufs, sems = block_inverses_out
+        return pltpu.make_async_copy(bufs.at[slot], ref.at[pl.ds(t * tile, tile), :], sems.at[slot])
+
     def load_first():
         load_prefix(0, 0).start()
         each_block(lambda block: load_block(0, 0, block).start())
+        if block_inverses is not None:
+            load_inverses(0, 0).start()
 
     if chained is None:
         load_first()
@@ -3271,15 +3311,21 @@ def mixture_norm_resident_body(
         slot = t % 2
         load_prefix(t, slot).wait()
         each_block(lambda block: load_block(t, slot, block).wait())
+        if block_inverses is not None:
+            load_inverses(t, slot).wait()
 
         @pl.when((t >= 2) if chained is None else (t >= 3))  # chained: tile 0's at its call
         def wait_previous_output():
             store_output(t - 2, slot).wait()
+            if block_inverses_out is not None:
+                store_inverses(t - 2, slot).wait()
 
         @pl.when(t + 1 < n_tiles)
         def prefetch_next():
             load_prefix(t + 1, 1 - slot).start()
             each_block(lambda block: load_block(t + 1, 1 - slot, block).start())
+            if block_inverses is not None:
+                load_inverses(t + 1, 1 - slot).start()
 
         prefix = prefix_bufs.at[slot][...].astype(jnp.float32)
         prefix_score = jnp.sum(prefix * folded, axis=1)
@@ -3291,15 +3337,27 @@ def mixture_norm_resident_body(
         lane = jax.lax.broadcasted_iota(jnp.int32, (tile, 128), 1)
         scores = numerator_buf.at[:, pl.ds(0, 128)]
         scores[...] = jnp.where(lane == 8, prefix_score[:, None], -jnp.inf)
+        if block_inverses_out is not None:
+            written = block_inverses_out[1].at[slot]
+            written[...] = jnp.zeros((tile, 128), jnp.float32)
 
         for block in range(8):
             @pl.when(block < active_count)
             def score_block(block=block):
                 values = values_of(block)
                 score = jnp.sum(values * folded, axis=1)
-                score *= jax.lax.rsqrt(jnp.mean(values * values, axis=1) + eps)
-                scores[...] = jnp.where(lane == block, score[:, None], scores[...])
+                if block_inverses is None:
+                    inverse = jax.lax.rsqrt(jnp.mean(values * values, axis=1) + eps)
+                    score *= inverse
+                    score = score[:, None]
+                    if block_inverses_out is not None:
+                        written[...] = jnp.where(lane == block, inverse[:, None], written[...])
+                else:  # the same product: lane ``block`` holds this block's inverse
+                    score = score[:, None] * block_inverses[1][slot]
+                scores[...] = jnp.where(lane == block, score, scores[...])
 
+        if block_inverses_out is not None:
+            store_inverses(t, slot).start()
         panel = scores[...]
         live = panel > -jnp.inf
         exps = jnp.where(live, precision.by_rows(precision.exp, panel - jnp.max(panel, axis=1, keepdims=True)), 0.0)
@@ -3309,16 +3367,35 @@ def mixture_norm_resident_body(
         for block in range(8):
             @pl.when(block < active_count)
             def add_block(block=block):
-                numerator_buf[...] += probabilities[:, block:block + 1] * values_of(block)
+                # Register-sized chunks: one whole-block expression keeps every operand live and spills it.
+                for rows, lanes in itertools.product(_mixture_row_groups(tile), _mixture_column_groups(hidden)):
+                    numerator_buf[rows, lanes] += (
+                        probabilities[rows, block:block + 1]
+                        * block_bufs.at[slot, block][rows, lanes].astype(jnp.float32))
 
-        mixed = (numerator_buf[...] + probabilities[:, 8:9] * prefix).astype(jnp.bfloat16)
-        mixed = mixed.astype(jnp.float32)
-        normalized = (
-            mixed
-            * jax.lax.rsqrt(jnp.mean(mixed * mixed, axis=1, keepdims=True) + eps)
-            * norm
-        ).astype(jnp.bfloat16)
-        output_bufs.at[slot][...] = normalized
+        # Per row group, the mixed rows in BF16 (over its prefix rows, read) and each whole row's RMS; then the scaled
+        # rows a column chunk per loop step. Read back across the loop boundary, the BF16 rows stay out of registers
+        # (the straight-line form holds them all and spills them).
+        mixed_rows = prefix_bufs.at[slot]
+        inverses = []
+        for rows in _mixture_row_groups(tile):
+            for lanes in _mixture_column_groups(hidden):
+                mixed_rows[rows, lanes] = (
+                    numerator_buf[rows, lanes]
+                    + probabilities[rows, 8:9] * mixed_rows[rows, lanes].astype(jnp.float32)
+                ).astype(jnp.bfloat16)
+            mixed = mixed_rows[rows, :].astype(jnp.float32)
+            inverses.append(jax.lax.rsqrt(jnp.mean(mixed * mixed, axis=1, keepdims=True) + eps))
+        width = _mixture_width(hidden)
+
+        @pl.loop(0, hidden // width)
+        def scale_columns(c):
+            lanes = pl.ds(pl.multiple_of(c * width, width), width)
+            norm = norm_buf[:, lanes]
+            for rows, inverse in zip(_mixture_row_groups(tile), inverses, strict=True):
+                output_bufs.at[slot][rows, lanes] = (
+                    mixed_rows[rows, lanes].astype(jnp.float32) * inverse * norm).astype(jnp.bfloat16)
+
         store_output(t, slot).start()
 
     if chained is None:
@@ -3326,6 +3403,9 @@ def mixture_norm_resident_body(
         store_output(n_tiles - 1, (n_tiles - 1) % 2).wait()
         if n_tiles > 1:
             store_output(n_tiles - 2, (n_tiles - 2) % 2).wait()
+        if block_inverses_out is not None:
+            for t in range(max(n_tiles - 2, 0), n_tiles):
+                store_inverses(t, t % 2).wait()
         return
     tile_body(chained)
     pl.when(chained == 0)(store_output(0, 0).wait)
@@ -3353,6 +3433,12 @@ def mixture_norm_resident_scratch_shapes(hidden_size, tile):
     )
 
 
+def mixture_norm_inverse_scratch_shapes(tile):
+    """The ``bufs, sems`` of ``mixture_norm_resident_body``'s ``block_inverses``
+    (or ``block_inverses_out``)."""
+    return pltpu.VMEM((2, tile, 128), jnp.float32), pltpu.SemaphoreType.DMA((2,))
+
+
 def mixture_norm_tiled_scratch_shapes(hidden_size, tile):
     """Scratch specs in the order expected by ``mixture_norm_tiled_body``."""
     return (
@@ -3371,17 +3457,43 @@ def mixture_norm_tiled_scratch_shapes(hidden_size, tile):
     )
 
 
-def make_mixture_norm_tiled(*, seq_len, tile=256, eps=1e-5, interpret=False):
+def make_mixture_norm_tiled(*, seq_len, tile=256, eps=1e-5, interpret=False, inverses=None):
     """Build ``(prefix, blocks, folded, norm, active) -> normalized``.
 
     ``active`` is an int32 array of shape [1] with a value from 0 to 8.
     The sequence length and tile must be positive, and seq_len must be a
     multiple of tile. Inputs and output are HBM-backed in the Pallas body.
+
+    ``inverses`` (``mixture_norm_resident_body``'s ``block_inverses``):
+    ``"write"`` also returns the active blocks' inverse RMS ``[seq_len, 128]``
+    FP32, and may take a last operand shaped as ``prefix``, a buffer the
+    normalized rows are written in place of (never read: they take its memory
+    and tiling, where a tuple output's would be relaid out for its users);
+    ``"read"`` takes such an inverse RMS array, from a call over the same
+    blocks with at least ``active`` of them, as a last operand.
     """
     if seq_len <= 0 or tile <= 0 or seq_len % tile:
         raise ValueError("seq_len must be a positive multiple of tile")
+    if inverses not in (None, "write", "read"):
+        raise ValueError("inverses must be None, 'write' or 'read'")
+    inverse_shape = jax.ShapeDtypeStruct((seq_len, 128), jnp.float32)
 
-    def run(prefix, blocks, folded, norm, active):
+    def body(active_ref, *refs, into=False):
+        if inverses is None:
+            mixture_norm_resident_body(active_ref, *refs, tile=tile, eps=eps)
+            return
+        refs, inverse_scratch = refs[:-2], refs[-2:]
+        if inverses == "read":
+            prefix_ref, blocks_ref, folded_ref, norm_ref, inverse_ref, *refs = refs
+            mixture_norm_resident_body(active_ref, prefix_ref, blocks_ref, folded_ref, norm_ref, *refs,
+                                       tile=tile, eps=eps, block_inverses=(inverse_ref, *inverse_scratch))
+        else:
+            inputs, refs = refs[:4], refs[4 + into:]  # drops `into`'s ref
+            output_ref, inverse_ref, *refs = refs
+            mixture_norm_resident_body(active_ref, *inputs, output_ref, *refs, tile=tile, eps=eps,
+                                       block_inverses_out=(inverse_ref, *inverse_scratch))
+
+    def run(prefix, blocks, folded, norm, active, *extra):
         if len(prefix.shape) != 2 or prefix.shape[0] != seq_len:
             raise ValueError("prefix must have shape [seq_len, hidden]")
         hidden = prefix.shape[1]
@@ -3395,26 +3507,38 @@ def make_mixture_norm_tiled(*, seq_len, tile=256, eps=1e-5, interpret=False):
             raise ValueError("norm must be BF16 with shape [1, hidden]")
         if active.shape != (1,) or active.dtype != jnp.int32:
             raise ValueError("active must be int32 with shape [1]")
+        if inverses == "read" and (len(extra) != 1 or extra[0].shape != inverse_shape.shape):
+            raise ValueError("a reading call takes the inverse RMS [seq_len, 128] as its last operand")
+        if inverses != "read" and (len(extra) > (inverses == "write")
+                                   or any(x.shape != prefix.shape or x.dtype != prefix.dtype for x in extra)):
+            raise ValueError("only a writing call takes a buffer for its rows, shaped as prefix")
+        hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+        output = jax.ShapeDtypeStruct(prefix.shape, jnp.bfloat16)
+        aliases = {5: 0} if inverses == "write" and extra else {}  # the scalar, 4 inputs, then `into`
         call = pl.pallas_call(
-            functools.partial(mixture_norm_resident_body, tile=tile, eps=eps),
-            out_shape=jax.ShapeDtypeStruct(prefix.shape, jnp.bfloat16),
+            functools.partial(body, into=bool(aliases)),
+            out_shape=(output, inverse_shape) if inverses == "write" else output,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
-                in_specs=[pl.BlockSpec(memory_space=pltpu.HBM) for _ in range(4)],
-                out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-                scratch_shapes=mixture_norm_resident_scratch_shapes(hidden, tile),
+                in_specs=[hbm] * (4 + len(extra)),
+                out_specs=(hbm, hbm) if inverses == "write" else hbm,
+                scratch_shapes=mixture_norm_resident_scratch_shapes(hidden, tile)
+                + (() if inverses is None else mixture_norm_inverse_scratch_shapes(tile)),
             ),
+            input_output_aliases=aliases,
             name="mixture_norm_tiled",
             interpret=interpret,
             compiler_params=pltpu.CompilerParams(vmem_limit_bytes=64 * 1024**2),
         )
-        return call(active, prefix, blocks, folded, norm)
+        return call(active, prefix, blocks, folded, norm, *extra)
 
     return run
 
 
-def make_mixture_norm_sp(mesh, *, seq_len, eps=1e-5):
-    """Apply the tiled mixture/RMSNorm to each rank's T/n local rows."""
+def make_mixture_norm_sp(mesh, *, seq_len, eps=1e-5, inverses=None):
+    """Apply the tiled mixture/RMSNorm to each rank's T/n local rows;
+    ``inverses`` as :func:`make_mixture_norm_tiled`'s, the array ``[n, T/n,
+    128]``."""
     n = check_mesh(mesh, "mixture SP")
     if seq_len % n:
         raise ValueError("mixture SP requires T divisible by the ranks")
@@ -3423,16 +3547,20 @@ def make_mixture_norm_sp(mesh, *, seq_len, eps=1e-5):
     tile = min(128, local_tokens)  # resident blocks: 2 x 8 x tile rows in VMEM
     if local_tokens % tile:
         raise ValueError("local token count must be divisible by the mixture tile")
-    op = make_mixture_norm_tiled(seq_len=local_tokens, tile=tile, eps=eps)
+    op = make_mixture_norm_tiled(seq_len=local_tokens, tile=tile, eps=eps, inverses=inverses)
 
-    def local(prefix, blocks, folded, norm, active):
-        return op(prefix[0], blocks[0], folded[0], norm[0], active)[None]
+    def local(prefix, blocks, folded, norm, active, *extra):
+        out = op(prefix[0], blocks[0], folded[0], norm[0], active, *(x[0] for x in extra))
+        return tuple(x[None] for x in out) if inverses == "write" else out[None]
 
-    return jax.jit(jax.shard_map(
-        local, mesh=mesh,
-        in_specs=(P(axis_name), P(axis_name), P(axis_name), P(axis_name), P()),
-        out_specs=P(axis_name), check_vma=False,
-    ))
+    def run(prefix, blocks, folded, norm, active, *extra):
+        return jax.shard_map(
+            local, mesh=mesh,
+            in_specs=(P(axis_name), P(axis_name), P(axis_name), P(axis_name), P()) + (P(axis_name),) * len(extra),
+            out_specs=(P(axis_name),) * 2 if inverses == "write" else P(axis_name), check_vma=False,
+        )(prefix, blocks, folded, norm, active, *extra)
+
+    return jax.jit(run)
 
 
 # ============================================================================
@@ -7074,11 +7202,12 @@ def _moe_tail_up_kernel(table, routed, rstd, norm, up, partial, partner, prefix,
 
 
 def moe_tail_up(routed, partial, partner, prefix_local, length, latent_up, latent_norm, slot, *, axis_name, eps,
-                n):
+                n, into=None):
     """Inside ``shard_map``: ``_moe_sp_tail(routed, _moe_sp_shared_pair_sum(partial, partner), ...)``
     with layer ``slot`` of the stacked ``latent_up`` / ``latent_norm``, the same values, in one kernel
     (``_moe_tail_up_kernel``) that reads each weight column once. The norm's row sums stay in XLA.
-    TPU only (explicit MXU ops)."""
+    ``into``: a ``[rows, width]`` BF16 buffer the kernel writes the output in place of (never read), so
+    the output takes that buffer and its tiling. TPU only (explicit MXU ops)."""
     rows, hidden = routed.shape
     width = latent_up.shape[2]
     if (rows != TAIL_UP_MXUS * TAIL_UP_ACCUMULATORS * TAIL_UP_CHUNK or hidden % 256
@@ -7096,12 +7225,21 @@ def moe_tail_up(routed, partial, partner, prefix_local, length, latent_up, laten
     table = jnp.stack([slot[0], rank % 2 * rows]).astype(jnp.int32)
     hbm, vmem = pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.VMEM)
     block = (rows, TAIL_UP_MXUS * TAIL_UP_COLUMNS)
+    operands = (table, routed, rstd, norm, latent_up, partial, partner, prefix_local.astype(jnp.bfloat16),
+                valid_rows.astype(jnp.int32)[:, None])
+    kernel, aliases = _moe_tail_up_kernel, {}
+    if into is not None:
+        if into.shape != (rows, width) or into.dtype != jnp.bfloat16:
+            raise ValueError(f"the latent-up kernel writes BF16 [{rows}, {width}] rows, not {into.dtype}{list(into.shape)}")
+        def kernel(*refs, inputs=len(operands)):  # drops `into`'s ref  # noqa: B008
+            _moe_tail_up_kernel(*refs[:inputs], *refs[inputs + 1:])
+        operands, aliases = operands + (into,), {len(operands): 0}
     return pl.pallas_call(
-        _moe_tail_up_kernel,
+        kernel,
         out_shape=jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[hbm, vmem, vmem, hbm, hbm, hbm, hbm, vmem],
+            in_specs=[hbm, vmem, vmem, hbm, hbm, hbm, hbm, vmem] + [hbm] * bool(aliases),
             out_specs=hbm,
             scratch_shapes=(
                 pltpu.VMEM((rows, hidden), jnp.bfloat16),
@@ -7118,11 +7256,11 @@ def moe_tail_up(routed, partial, partner, prefix_local, length, latent_up, laten
                 pltpu.SemaphoreType.DMA((2,)),
             ),
         ),
+        input_output_aliases=aliases,
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=64 * 1024**2,
                                              flags={"XLA_TPU_FORCE_LP_LLO_SCHEDULER": TAIL_UP_LP_SCHEDULER}),
         name="kimi_prefill_moe_tail_up",
-    )(table, routed, rstd, norm, latent_up, partial, partner, prefix_local.astype(jnp.bfloat16),
-      valid_rows.astype(jnp.int32)[:, None])
+    )(*operands)
 
 
 def make_moe_fused_sp_repacked(mesh, *, seq_len, eps=1e-5, collective_id=42,
@@ -7696,7 +7834,220 @@ def make_norm_gather_kda_sp(mesh, *, seq_len, segments, token_ranks=None,
 # Layer 0's dense FFN, TP32 over the intermediate dimension.
 
 
-def make_dense_ffn_sp(mesh, *, seq_len):
+# The gathered gate/up product's tiles. At the 8192 window XLA computes the
+# [8192, 7168] x [7168, 9216] product in full-K windows of 640 columns (O1 HLO);
+# one 512-row Pallas dot of that width compiles to the same MXU program per row
+# (the same K split of the first 256 columns over the two MXUs), so every
+# element sums its products in the same order (compared in deviceless tpu7x
+# LLO dumps, libtpu 0.0.50; recheck after a compiler upgrade). Other windows
+# tile differently.
+DENSE_GATHER_TILE_ROWS = 512
+DENSE_GATHER_BLOCK_COLS = 640
+DENSE_GATHER_WINDOWS = frozenset({8192})
+
+
+def _dense_gate_up_gather_kernel(ring, x, w, gu, landing, lhs, weights, staged, weight_sems, store_sems,
+                                 send_sems, recv_sems, done, *, axis_name, tile_rows, block_cols):
+    """``gu`` = (every rank's rows ``x``, in rank order) @ ``w``, in BF16, the
+    gather riding both directions of the ring under the products. ``ring``:
+    the ring's ranks in cycle order, then each rank's position. The rows of
+    the ranks ``h`` hops away arrive at hop ``h`` (into ``landing``, at their
+    rank-order rows) and are forwarded on when their product starts; the
+    opposite rank's rows come half each way. Weight column blocks stream
+    through two slots, one product of ``tile_rows`` rows at a time."""
+    n = ring.shape[0] // 2
+    rows, width = x.shape[0], w.shape[1]
+    blocks = pl.cdiv(width, block_cols)
+    tail = width - (blocks - 1) * block_cols
+    rank = lax.axis_index(axis_name)
+    pos = ring[n + rank]
+    neighbours = (ring[(pos + n - 1) % n], ring[(pos + 1) % n])  # rows travel to the right, to the left
+    barrier = pltpu.get_barrier_semaphore()
+    for peer in neighbours:
+        pl.semaphore_signal(barrier, 1, device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
+    pl.semaphore_wait(barrier, 2)
+
+    def source(offset):
+        return ring[(pos + offset + n) % n]
+
+    def span(owner, hop, direction):
+        if hop < n // 2:
+            return pl.ds(owner * rows, rows)
+        return pl.ds(owner * rows + direction * (rows // 2), rows // 2)
+
+    def send(direction, hop):
+        """Hop ``hop``'s rows to the neighbour on ``direction``'s side: our own at hop 1, then those of hop - 1."""
+        sign = 1 - 2 * direction
+        owner = source(-sign * (hop - 1))
+        rows_at = span(owner, hop, direction)
+        src = x.at[pl.ds(0, rows)] if hop == 1 else landing.at[rows_at]
+        return pltpu.make_async_remote_copy(src, landing.at[rows_at], send_sems.at[direction, hop - 1],
+                                           recv_sems.at[direction, hop - 1], device_id=(neighbours[1 - direction],),
+                                           device_id_type=pl.DeviceIdType.MESH)
+
+    def receive(direction, hop):
+        sign = 1 - 2 * direction
+        rows_at = span(source(-sign * hop), hop, direction)
+        return pltpu.make_async_remote_copy(landing.at[rows_at], landing.at[rows_at], send_sems.at[direction, hop - 1],
+                                           recv_sems.at[direction, hop - 1], device_id=(neighbours[direction],),
+                                           device_id_type=pl.DeviceIdType.MESH)
+
+    for direction in (0, 1):
+        send(direction, 1).start()
+
+    def weight_copy(block, slot, cols):
+        return pltpu.make_async_copy(w.at[:, pl.ds(block * block_cols, cols)],
+                                     weights.at[slot, :, pl.ds(0, cols)], weight_sems.at[slot])
+
+    def store(owner, tile, block, slot, cols):
+        return pltpu.make_async_copy(staged.at[slot, :, pl.ds(0, cols)],
+                                     gu.at[pl.ds(owner * rows + tile * tile_rows, tile_rows),
+                                           pl.ds(block * block_cols, cols)], store_sems.at[slot])
+
+    def wait_store(index):
+        """Wait the store of product ``index`` (a wait needs only its slot and width)."""
+        by_width((index // tiles) % blocks, lambda cols: store(0, 0, 0, index % 2, cols).wait())
+
+    def by_width(block, fn):
+        """``fn(cols)`` with the block's static width (the last block is ``tail`` wide)."""
+        if isinstance(block, int):
+            fn(tail if block == blocks - 1 else block_cols)
+        elif tail == block_cols:
+            fn(block_cols)
+        else:
+            pl.when(block < blocks - 1)(lambda: fn(block_cols))
+            pl.when(block == blocks - 1)(lambda: fn(tail))
+
+    tiles = rows // tile_rows
+    weight_copy(0, 0, block_cols if blocks > 1 else tail).start()
+    # Chunk order: our rows, then hop 1 from the left and the right, ..., the opposite rank's.
+    offsets = [0] + [sign * hop for hop in range(1, n // 2) for sign in (-1, 1)] + [n // 2]
+
+    @pl.loop(0, n)
+    def _(chunk):
+        offset = jnp.int32(0)
+        for c, value in enumerate(offsets):
+            offset = jnp.where(chunk == c, value, offset)
+        owner = source(offset)
+        pl.when(chunk == 0)(lambda: pltpu.sync_copy(x, lhs))
+        for c in range(1, n - 1):
+            direction, hop = (c - 1) % 2, (c + 1) // 2
+
+            @pl.when(chunk == c)
+            def _(direction=direction, hop=hop):
+                receive(direction, hop).wait_recv()
+                send(direction, hop + 1).start()
+                pltpu.sync_copy(landing.at[pl.ds(owner * rows, rows)], lhs)
+
+        @pl.when(chunk == n - 1)
+        def _():
+            for direction in (0, 1):
+                receive(direction, n // 2).wait_recv()
+            pltpu.sync_copy(landing.at[pl.ds(owner * rows, rows)], lhs)
+
+        @pl.loop(0, blocks)
+        def _(block):
+            step = chunk * blocks + block
+            slot = step % 2
+            by_width(block, lambda cols: weight_copy(block, slot, cols).wait())
+            following = (block + 1) % blocks
+            pl.when(step + 1 < n * blocks)(
+                lambda: by_width(following, lambda cols: weight_copy(following, 1 - slot, cols).start()))
+
+            @pl.loop(0, tiles)  # one dot per loop body: two in one body compile to another MXU program
+            def _(tile):
+                index = step * tiles + tile
+                out = index % 2
+                pl.when(index >= 2)(lambda: wait_store(index - 2))
+                # The last block's dot also runs over stale columns past ``tail``; the store drops them.
+                staged[out] = jnp.dot(lhs[pl.ds(tile * tile_rows, tile_rows)], weights[slot],
+                                      preferred_element_type=jnp.float32).astype(staged.dtype)
+                by_width(block, lambda cols: store(owner, tile, block, out, cols).start())
+
+    for back in (2, 1):
+        wait_store(n * blocks * tiles - back)
+    for direction in (0, 1):
+        for hop in range(1, n // 2 + 1):
+            send(direction, hop).wait_send()
+    # Exit handshake: no rank signals the next call's barrier before its neighbours have left this one.
+    for peer in neighbours:
+        pl.semaphore_signal(done, 1, device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
+    pl.semaphore_wait(done, 2)
+
+
+def dense_gate_up_gathered(x, w, ring, *, axis_name, collective_id, tile_rows=DENSE_GATHER_TILE_ROWS,
+                           block_cols=DENSE_GATHER_BLOCK_COLS):
+    """Inside ``shard_map``: ``all_gather(x, tiled=True) @ w`` in BF16 (an F32
+    product rounded once), with the gather under the product
+    (``_dense_gate_up_gather_kernel``). ``ring``: the ranks in ring order."""
+    n, (rows, depth), width = len(ring), x.shape, w.shape[1]
+    if n % 2 or n < 4 or rows % tile_rows or (rows // 2) % 16 or w.shape[0] != depth:
+        raise ValueError("the gathered gate/up takes an even ring of 4+ ranks and whole row tiles a rank")
+    table = jnp.asarray(np.concatenate([np.asarray(ring), np.argsort(ring)]).astype(np.int32))
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    gu, _ = pl.pallas_call(
+        functools.partial(_dense_gate_up_gather_kernel, axis_name=axis_name, tile_rows=tile_rows,
+                          block_cols=block_cols),
+        out_shape=(jax.ShapeDtypeStruct((n * rows, width), x.dtype),
+                   jax.ShapeDtypeStruct((n * rows, depth), x.dtype)),  # the gathered rows
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[hbm, hbm],
+            out_specs=[hbm, hbm],
+            scratch_shapes=(
+                pltpu.VMEM((rows, depth), x.dtype),
+                pltpu.VMEM((2, depth, block_cols), w.dtype),
+                pltpu.VMEM((2, tile_rows, block_cols), x.dtype),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2, n // 2)),
+                pltpu.SemaphoreType.DMA((2, n // 2)),
+                pltpu.SemaphoreType.REGULAR,
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(collective_id=collective_id, vmem_limit_bytes=64 * 1024**2),
+        name="kimi_prefill_dense_gate_up_gather",
+    )(table, x, w)
+    return gu
+
+
+# The down product's tiles. At the 8192 window XLA computes the [8192, 4608] x
+# [4608, 7168] product in full-K windows of 128 rows x 1024 columns, every
+# output vreg summing its 18 K passes in the MXU result buffer and popped once
+# (O1 LLO). A 512-row Pallas dot of that width compiles to the same weight
+# latches in the same order (K ascending per 256-column tile), so every element
+# sums its products in the same order (compared in deviceless tpu7x LLO dumps,
+# libtpu 0.0.50; recheck after a compiler upgrade), and the SiTU that XLA fuses
+# into every column window runs once. Other windows tile differently.
+DENSE_DOWN_TILE_ROWS = 512
+DENSE_DOWN_BLOCK_COLS = 1024
+DENSE_DOWN_WINDOWS = frozenset({8192})
+
+
+def _dense_down_kernel(x, w, out):
+    out[...] = jnp.dot(x[...], w[...], preferred_element_type=jnp.float32)
+
+
+def dense_down(middle, w, *, tile_rows=DENSE_DOWN_TILE_ROWS, block_cols=DENSE_DOWN_BLOCK_COLS):
+    """``middle @ w`` in F32, weight column blocks stationary while the row
+    tiles stream past them."""
+    (rows, depth), width = middle.shape, w.shape[1]
+    if rows % tile_rows or width % block_cols or w.shape[0] != depth:
+        raise ValueError("the dense down takes whole row tiles and column blocks")
+    return pl.pallas_call(
+        _dense_down_kernel,
+        out_shape=jax.ShapeDtypeStruct((rows, width), jnp.float32),
+        grid=(width // block_cols, rows // tile_rows),
+        in_specs=[pl.BlockSpec((tile_rows, depth), lambda j, i: (i, 0)),
+                  pl.BlockSpec((depth, block_cols), lambda j, i: (0, j))],
+        out_specs=pl.BlockSpec((tile_rows, block_cols), lambda j, i: (i, j)),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary", "arbitrary"),
+                                             vmem_limit_bytes=64 * 1024**2),
+        name="kimi_prefill_dense_down",
+    )(middle, w)
+
+
+def make_dense_ffn_sp(mesh, *, seq_len, collective_id=55):
     """Layer-0 dense FFN over local rows with a TP output reduction."""
     n = check_mesh(mesh, "dense FFN SP")
     if seq_len % n:
@@ -7704,6 +8055,10 @@ def make_dense_ffn_sp(mesh, *, seq_len):
     axis_name = mesh.axis_names[0]
     local_tokens = seq_len // n
     shard = 1152 * (32 // n)  # the TP32 shards (padded 1056-column slices), concatenated
+    ring = None
+    if n == 8 and seq_len in DENSE_GATHER_WINDOWS:
+        ring = tuple(int(r) for r in mesh_ring_tables(mesh)[0, 1])
+    pallas_down = n == 8 and seq_len in DENSE_DOWN_WINDOWS
 
     def local(hidden, prefix, gate_up, down, length):
         x = hidden[0]
@@ -7715,18 +8070,23 @@ def make_dense_ffn_sp(mesh, *, seq_len):
         # weights are TP32 over the intermediate dimension, so every rank
         # applies its shard to every rank's rows (gathered in rank order) and
         # the partial outputs are reduce-scattered back to their owners.
-        x = jax.lax.all_gather(x, axis_name, tiled=True)
-        gu = jax.lax.dot_general(
-            x, gate_up[0], (((1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        ).astype(jnp.bfloat16)
+        if ring is None:
+            gu = jax.lax.dot_general(
+                jax.lax.all_gather(x, axis_name, tiled=True), gate_up[0], (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            ).astype(jnp.bfloat16)
+        else:
+            gu = dense_gate_up_gathered(x, gate_up[0], ring, axis_name=axis_name, collective_id=collective_id)
         gate, value = jnp.split(gu, 2, axis=1)
         gate, value = gate.astype(jnp.float32), value.astype(jnp.float32)
         middle = precision.situ_and_mul(gate, value, lambda x: precision.situ_sigmoid(x, xla=True)).astype(jnp.bfloat16)
-        partial = jax.lax.dot_general(
-            middle, down[0], (((1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
+        if pallas_down:
+            partial = dense_down(middle, down[0])
+        else:
+            partial = jax.lax.dot_general(
+                middle, down[0], (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
         reduced = jax.lax.psum_scatter(
             partial, axis_name, scatter_dimension=0, tiled=True,
         ).astype(jnp.bfloat16)
@@ -8102,8 +8462,174 @@ def make_prefill_stack_sp_indexed(mesh, *, seq_len=8192, depth=93, segments, pre
 #
 # The vocab-sharded embedding and each packed sequence's first-token logits.
 
+EMBED_PICK_TILE = 64  # tokens per step of the embedding's word-to-row pass
+EMBED_LOADS_IN_FLIGHT = 3  # groups of 8 row pairs the embedding's sender loads ahead
 
-def make_embedding_sp(mesh, *, seq_len):
+
+def _embedding_push_kernel(ids_ref, table, words, local, peer, target, counts, pairs, rows_buf, load_sems,
+                           send_sems, kept_sems, recv_sem, done, *, axis_name, ranks, depth):
+    """Every rank copies the table rows it holds straight to the ranks whose
+    tokens read them: token ``p``'s row (``ids_ref``, all ranks' tokens in
+    rank order) lands in row ``p % (T/n)`` of rank ``p // (T/n)``'s
+    ``words``, from the one rank whose vocab shard holds it, as the words of
+    its two halves (word c: columns c, low half, and c + H/2). A BF16 row is
+    half of each 32-bit word of its row pair in the table, so the sender
+    loads the pair, eight tokens at a time, and splits it in VMEM. The eight
+    rows past ``T/n`` take the padding of the last group; rows of ids outside
+    the vocab stay unwritten."""
+    rank = lax.axis_index(axis_name)
+    vocab, rows, half = table.shape[0], words.shape[0] - 8, words.shape[1]
+    barrier = pltpu.get_barrier_semaphore()
+    for d in range(1, ranks):
+        pl.semaphore_signal(barrier, 1, device_id=((rank + d) % ranks,), device_id_type=pl.DeviceIdType.MESH)
+    pl.semaphore_wait(barrier, ranks - 1)
+
+    def below(value, bound):  # 0 <= value < bound
+        return lax.bitcast_convert_type(value, jnp.uint32) < bound
+
+    # The held tokens' (table row, destination, row there), destinations in turn (this rank last), so every link
+    # carries copies from the start.
+    dests = [(rank + step) % ranks for step in range(1, ranks + 1)]
+    first = rank * vocab
+
+    def scan(row, carry):
+        count, received = carry
+        for step, dest in enumerate(dests, 1):
+            token = ids_ref[dest * rows + row]
+            held = below(token - first, vocab)
+            local[count], peer[count], target[count] = token - first, dest, row  # kept if held
+            count += held.astype(jnp.int32)
+            if step == ranks:
+                received += (below(token, ranks * vocab) & jnp.logical_not(held)).astype(jnp.int32)
+        return count, received
+
+    zero = jnp.int32(0)
+    count, received = lax.fori_loop(0, rows, scan, (zero, zero))
+    for s in range(8):  # pad the last group with copies of row 0 into this rank's spare rows
+        local[count + s], peer[count + s], target[count + s] = 0, rank, rows + s
+    groups = (count + 7) // 8
+
+    def pair_copy(g, s):
+        slot = g % depth
+        pair = lax.shift_right_logical(local[8 * g + s], 1) * 2
+        return pltpu.make_async_copy(table.at[pl.ds(pl.multiple_of(pair, 2), 2)], pairs.at[slot, pl.ds(2 * s, 2)],
+                                     load_sems.at[slot])
+
+    def row_copy(g, s, dest=None):
+        slot = g % 2
+        src = rows_buf.at[slot, pl.ds(s, 1)]
+        dst = words.at[pl.ds(target[8 * g + s], 1)]
+        if dest is None:
+            return pltpu.make_async_copy(src, dst, kept_sems.at[slot])
+        return pltpu.make_async_remote_copy(src, dst, send_sems.at[slot], recv_sem, device_id=(dest,),
+                                           device_id_type=pl.DeviceIdType.MESH)
+
+    def load(g):
+        for s in range(8):
+            pair_copy(g, s).start()
+
+    def wait_sends(g):
+        pl.loop(0, counts[g % 2])(lambda _: row_copy(g, 0, rank).wait_send())
+        pl.loop(0, 8 - counts[g % 2])(lambda _: row_copy(g, 0).wait())
+
+    for g in range(depth - 1):
+        pl.when(g < groups)(functools.partial(load, g))
+
+    sublane = lax.broadcasted_iota(jnp.int32, (8, 1), 0)
+
+    @pl.loop(0, groups)
+    def _(g):
+        pl.when(g + depth - 1 < groups)(lambda: load(g + depth - 1))
+        for s in range(8):
+            pair_copy(g, s).wait()
+        pl.when(g >= 2)(lambda: wait_sends(g - 2))
+        shift = jnp.zeros((8, 1), jnp.int32)
+        for s in range(8):
+            shift = jnp.where(sublane == s, (local[8 * g + s] & 1) * 16, shift)
+        both = pltpu.bitcast(pairs[g % depth], jnp.uint32)  # word (s, c): column c of pair s's rows 0 (low half), 1
+        shift = shift.astype(jnp.uint32)
+        rows_buf[g % 2] = ((both[:, :half] >> shift) & 0xFFFF) | ((both[:, half:] >> shift) << 16)
+        sent = zero
+        for s in range(8):
+            dest = peer[8 * g + s]
+            remote = dest != rank
+            pl.when(remote)(lambda s=s, dest=dest: row_copy(g, s, dest).start())
+            pl.when(jnp.logical_not(remote))(lambda s=s: row_copy(g, s).start())
+            sent += remote.astype(jnp.int32)
+        counts[g % 2] = sent
+
+    for back in (2, 1):
+        pl.when(groups >= back)(lambda back=back: wait_sends(groups - back))
+    pl.loop(0, received)(lambda _: row_copy(0, 0, rank).wait_recv())
+    # Exit handshake: no rank signals the next call's barrier before every rank has left this one.
+    for d in range(1, ranks):
+        pl.semaphore_signal(done, 1, device_id=((rank + d) % ranks,), device_id_type=pl.DeviceIdType.MESH)
+    pl.semaphore_wait(done, ranks - 1)
+
+
+def _embedding_pick_kernel(kept_ref, words_ref, out_ref):
+    """Each token's row from the words of its two halves (``kept``: 0 for a zero row)."""
+    words, half = words_ref[...], words_ref.shape[1]
+    kept = kept_ref[...] != 0
+    for part, bits in enumerate((words & 0xFFFF, words >> 16)):
+        # Zero exponent (+-0, subnormals) as +0, as the BF16 sum with the other ranks' +0 rows gives (-0 + +0 is +0;
+        # the subnormal flush is the CPU reduce-scatter's, assumed on TPU).
+        bits = jnp.where(kept & ((bits & 0x7F80) != 0), bits, 0)
+        out_ref[:, part * half:(part + 1) * half] = lax.bitcast_convert_type(bits.astype(jnp.uint16), out_ref.dtype)
+
+
+def embedding_rows(token_ids, table, valid, *, axis_name, ranks, collective_id, tile=EMBED_PICK_TILE,
+                   depth=EMBED_LOADS_IN_FLIGHT):
+    """Inside ``shard_map``: the rows of this rank's tokens (``token_ids``, all
+    ranks' ``[T]`` in rank order) from the vocab-sharded ``table``, as the
+    BF16 reduce-scatter of each rank's matched rows gives them (subnormals
+    and -0 as +0); zero for ids outside the vocab and where ``valid`` is
+    false."""
+    tokens, width = token_ids.shape[0], table.shape[1]
+    rows = tokens // ranks
+    if table.dtype != jnp.bfloat16 or table.shape[0] % 2 or width % 256:
+        raise ValueError("the embedding splits row pairs of a BF16 table: even rows, a multiple of 256 columns")
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    words = pl.pallas_call(
+        functools.partial(_embedding_push_kernel, axis_name=axis_name, ranks=ranks, depth=depth),
+        out_shape=jax.ShapeDtypeStruct((rows + 8, width // 2), jnp.uint32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[hbm],
+            out_specs=hbm,
+            scratch_shapes=(
+                *(pltpu.SMEM((tokens + 8,), jnp.int32),) * 3,  # the held tokens' table row, destination, row there
+                pltpu.SMEM((2,), jnp.int32),  # each row buffer's remote copies
+                pltpu.VMEM((depth, 16, width), table.dtype),
+                pltpu.VMEM((2, 8, width // 2), jnp.uint32),
+                pltpu.SemaphoreType.DMA((depth,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.REGULAR,
+            ),
+        ),
+        # Unchecked: every pair lies in the table (even row count, checked above) and the lists and spare rows
+        # hold the eight padding entries.
+        compiler_params=pltpu.CompilerParams(collective_id=collective_id, disable_bounds_checks=True),
+        name="kimi_prefill_embedding_push",
+    )(token_ids, table)
+    own = lax.dynamic_slice_in_dim(token_ids, lax.axis_index(axis_name) * rows, rows)
+    kept = (valid & (own >= 0) & (own < ranks * table.shape[0])).astype(jnp.int32)[:, None]
+    tile = min(tile, rows)
+    if rows % tile:
+        raise ValueError(f"the embedding's {rows} rows a rank are not a multiple of {tile}")
+    return pl.pallas_call(
+        _embedding_pick_kernel,
+        out_shape=jax.ShapeDtypeStruct((rows, width), table.dtype),
+        grid=(rows // tile,),
+        in_specs=[pl.BlockSpec((tile, 1), lambda i: (i, 0)), pl.BlockSpec((tile, width // 2), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((tile, width), lambda i: (i, 0)),
+        name="kimi_prefill_embedding_pick",
+    )(kept, words)
+
+
+def make_embedding_sp(mesh, *, seq_len, collective_id=54):
     """Embed rank-local token IDs using a vocab-sharded table."""
     n = check_mesh(mesh, "embedding SP")
     if seq_len % n:
@@ -8115,21 +8641,12 @@ def make_embedding_sp(mesh, *, seq_len):
     def local(tokens, embedding, length):
         rank = jax.lax.axis_index(axis_name)
         token_ids = jax.lax.all_gather(tokens[0], axis_name).reshape(seq_len)
-        local_ids = token_ids - rank * vocab_per_rank
-        matched = (local_ids >= 0) & (local_ids < vocab_per_rank)
         table = embedding[0]
         if table.shape != (vocab_per_rank, 7168):
             raise ValueError("embedding table has wrong per-rank shape")
-        # One rank holds each token's row and the rest add zeros, so a BF16
-        # reduce-scatter is exact.
-        partial = jnp.where(
-            matched[:, None], table[jnp.clip(local_ids, 0, vocab_per_rank - 1)], 0
-        ).astype(jnp.bfloat16)
-        hidden = jax.lax.psum_scatter(
-            partial, axis_name, scatter_dimension=0, tiled=True
-        ).astype(jnp.bfloat16)
         valid = sp_token_index(rank, jnp.arange(local_tokens), window_stripe(local_tokens), n) < length[0]
-        return jnp.where(valid[:, None], hidden, 0)[None]
+        return embedding_rows(token_ids, table, valid, axis_name=axis_name, ranks=n,
+                              collective_id=collective_id)[None]
 
     return jax.jit(jax.shard_map(
         local, mesh=mesh,

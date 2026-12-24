@@ -804,6 +804,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
     rows = seq_len // n
     stripe = k.window_stripe(rows)
     mixture = k.make_mixture_norm_sp(mesh, seq_len=seq_len, eps=eps)
+    mixture_read = k.make_mixture_norm_sp(mesh, seq_len=seq_len, eps=eps, inverses="read")
     fields = dict(zip(k.MLA_FAMILIES, k.MLA_FIELD_NAMES, strict=True))
     names = k.MLA_FAMILIES + (() if dsa is None else STAGE_DSA_FAMILIES)
     value_kernel = n == 8 and seq_len in MLA_VALUE_KERNEL_WINDOWS
@@ -1127,11 +1128,15 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
     sharded, replicated = P("k3_sp"), P()
 
     def run(prefix, blocks, folded, norm, active, families, segment_desc, length, slot, arena, index_cache=(),
-            arena_groups=None, index_pages=()):
+            arena_groups=None, index_pages=(), block_inverses=None):
         """``index_pages``: each arena group's index pages of the layer, gathered by ``prefix_page_ring``
-        (``_index_page_ring``) ahead of the layer; empty to gather them here."""
+        (``_index_page_ring``) ahead of the layer; empty to gather them here. ``block_inverses``: the blocks'
+        inverse RMS for the mixture (``k.make_mixture_norm_sp``'s ``inverses``), if already computed."""
         (pool,) = arena.pools
-        hidden = mixture(prefix, blocks, folded, norm, active)
+        if block_inverses is None:
+            hidden = mixture(prefix, blocks, folded, norm, active)
+        else:
+            hidden = mixture_read(prefix, blocks, folded, norm, active, block_inverses)
         families = {name: families[name] for name in names
                     + tuple(name for name in MLA_LAYER_TRANSPOSED if name in families)}
         if (dsa is None) != (not index_cache):
@@ -1178,7 +1183,9 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
     ``pages``). ``run`` then takes the gather's operands after ``slot``
     (``specs``: their partition specs), ``prepare(*operands)`` makes its
     ``pages`` on each rank, and ``run`` returns each group's gathered pages
-    third."""
+    third. ``run``'s ``into``: a buffer shaped as the output whose memory
+    (and tiling) the fused tail writes the output into; its values are
+    never read."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe import fused
 
     n = k.check_mesh(mesh, "stage MoE")
@@ -1219,7 +1226,7 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
         return latent_all[None], ids[None], weights[None], counts[None], shared_mid[None], busiest[0], visits
 
     def experts(prefix, families, length, slot, latent_all, ids, weights, counts, shared_mid, visits, busiest,
-                *ring_operands):
+                *ring_operands, into=None):
         w = {name: value[0] for name, value in families.items()}
         for name in selected_names:
             w[name] = w[name][slot[0]]
@@ -1240,7 +1247,8 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
             )
         if tail_up:
             output = k.moe_tail_up(reduced, shared, partner, prefix[0], length, families["latent_up"][0],
-                                   families["latent_norm"][0], slot, axis_name="k3_sp", eps=eps, n=n)
+                                   families["latent_norm"][0], slot, axis_name="k3_sp", eps=eps, n=n,
+                                   into=None if into is None else into[0])
         else:
             shared = k._moe_sp_shared_pair_sum(shared, partner, "k3_sp")
             output = k._moe_sp_tail(reduced, shared, prefix[0], length, w, axis_name="k3_sp",
@@ -1256,18 +1264,30 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
         route, mesh=mesh, in_specs=(sharded, sharded, replicated, replicated),
         out_specs=(sharded,) * 5 + (replicated, sharded), check_vma=False,
     )
-    fused_experts = jax.shard_map(
-        experts, mesh=mesh, in_specs=(sharded,) * 2 + (replicated,) * 2 + (sharded,) * 6 + (replicated,) + ring_specs,
-        out_specs=sharded if prepare is None else (sharded, sharded), check_vma=False,
-    )
+    def shard_experts(writes_into):
+        def body(*operands):
+            if writes_into:
+                *operands, into = operands
+                return experts(*operands, into=into)
+            return experts(*operands)
+        return jax.shard_map(
+            body, mesh=mesh,
+            in_specs=(sharded,) * 2 + (replicated,) * 2 + (sharded,) * 6 + (replicated,) + ring_specs
+            + (sharded,) * writes_into,
+            out_specs=sharded if prepare is None else (sharded, sharded), check_vma=False,
+        )
+
+    fused_experts, fused_experts_into = shard_experts(False), shard_experts(True)
     reference = k._make_indexed_moe_sp_ring_reference(mesh, seq_len=seq_len)
 
-    def run(hidden, prefix, families, length, slot, *ring_operands):
+    def run(hidden, prefix, families, length, slot, *ring_operands, into=None):
         families = {name: families[name] for name in k.MOE_FAMILIES}
         latent_all, ids, weights, counts, shared_mid, busiest, visits = routed(hidden, families, length, slot)
         if v2:      # no fallback to the reference path (it reads the production weight layout): `capacity` is the window's worst case, so every route is kept
-            output = fused_experts(prefix, families, length, slot, latent_all, ids, weights,
-                                   counts, shared_mid, visits, busiest, *ring_operands)
+            operands = (prefix, families, length, slot, latent_all, ids, weights, counts, shared_mid, visits,
+                        busiest, *ring_operands)
+            output = (fused_experts(*operands) if into is None or not tail_up
+                      else fused_experts_into(*operands, into))
             if prepare is not None:
                 output, pages = output
                 return output, jnp.broadcast_to(busiest, (n,)), pages
@@ -1390,7 +1410,7 @@ def _stage_moe(mesh, seq_len, moe_path, page_ring=None):
     reference = k._make_indexed_moe_sp_ring_reference(mesh, seq_len=seq_len)
     n = mesh.size
 
-    def run(hidden, prefix, families, length, slot):
+    def run(hidden, prefix, families, length, slot, into=None):  # `into`: a buffer hint the reference does not take
         return reference(hidden, prefix, families, length, slot), jnp.zeros((n,), jnp.int32)
 
     return run
@@ -1424,11 +1444,15 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
         raise ValueError("tap_offset must name one of the group's layers")
     k.check_window(seq_len, "stage group", n)
     sharding = NamedSharding(mesh, P("k3_sp"))
-    mixture = k.make_mixture_norm_sp(mesh, seq_len=seq_len)
+    # The group's first FFN mixture writes its blocks' inverse RMS, which the later separate mixtures read: the
+    # blocks and their active count do not change within a group (4-aligned inside a block's 12 layers, so the MLA
+    # layer's mixture at offset 3 has the FFN mixtures' count).
+    mixture_write = k.make_mixture_norm_sp(mesh, seq_len=seq_len, inverses="write")
+    mixture_read = k.make_mixture_norm_sp(mesh, seq_len=seq_len, inverses="read")
     kda = make_kda_layer_stage(mesh, seq_len=seq_len, segments=segments)
     # After the group's first layer the input rows are the previous MoE's output, dead once read: writing in
     # place gives the rows one tiling for the mixture norm and the MoE tail (not a relayout copy per layer).
-    # The group's input keeps a fresh output: XLA would relay it out ahead of an in-place write.
+    # The group's input keeps a fresh KDA output: XLA would relay it out ahead of an in-place KDA write.
     kda_in_place = make_kda_layer_stage(mesh, seq_len=seq_len, segments=segments, in_place=True)
     mla = make_mla_layer_stage(mesh, seq_len=seq_len, flash_tile=mla_flash_tile,
                                segments=segments, prefix_capacity=prefix_capacity, dsa=dsa,
@@ -1457,11 +1481,13 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
     def run(prefix, blocks, common, kda_families, mla_families, moe_families,
             kda_state, mla_state, length, group, segment_desc, arena, index_cache=(), arena_groups=None):
         base = group[0] * 4
+        group_input = group_rows = prefix  # group_rows: the buffer of the group input's, once its rows are dead
         kda_states = tuple(kda_state)
         mla_cache = tuple(mla_state)
         routes = jnp.zeros((n,), jnp.int32)
         tap = None
         index_pages = ()
+        inverses = None  # the blocks' inverse RMS, from the group's first FFN mixture
         # An in-place update of one snapshot (a cond would copy all eight). The read and the write name the
         # same slice, so XLA fuses both into one pass (an indexed read would be copied out first).
         at = (0, base // 12, 0, 0)
@@ -1492,13 +1518,20 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
                 after_attention, *updates = mla(
                     prefix, blocks, attn_res, attn_norm, attn_active, mla_families,
                     segment_desc, length, _scalar(slot), arena, index_cache, arena_groups, index_pages,
+                    block_inverses=inverses,
                 )
                 mla_cache = _put_mla_states(mla_cache, updates, slot, put_latents)
-            ffn_input = mixture(
+            ffn_mixture = (
                 after_attention, blocks, _choose(common["mlp_res"], index - layer_lo),
                 _choose(common["ffn_norm"], index - layer_lo),
                 _scalar(index // 12 + 1),
             )
+            if offset == 0:
+                # Into the group input's buffer, dead after the KDA layer read it (a tuple output is relaid out).
+                ffn_input, inverses = mixture_write(*ffn_mixture, group_input)
+                group_rows = ffn_input
+            else:
+                ffn_input = mixture_read(*ffn_mixture, inverses)
             if dense is not None and offset == 0:
                 prefix = dense(ffn_input, after_attention, common["dense_gu"],
                                common["dense_down"], length)
@@ -1509,8 +1542,11 @@ def make_stage_group4(mesh, *, seq_len, segments, prefix_capacity, slots, first=
                     *index_cache, *_arena_prefix(arena, arena_groups))
                 routes = jnp.maximum(routes, busiest)
             else:
+                # The group's last layer writes its rows into the input's buffer (the group's output buffer when
+                # donated), in its tiling: XLA would otherwise retile the kernel's output and relay it out at the end.
+                # The first FFN mixture's rows hold that buffer by then.
                 prefix, busiest = moe(ffn_input, after_attention, moe_families, length,
-                                      _scalar(index - 1 - moe_lo))
+                                      _scalar(index - 1 - moe_lo), into=group_rows if offset == 3 else None)
                 routes = jnp.maximum(routes, busiest)
         if tap_offset is None:
             return prefix, blocks, kda_states, mla_cache, routes

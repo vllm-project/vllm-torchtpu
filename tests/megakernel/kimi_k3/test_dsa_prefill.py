@@ -422,7 +422,13 @@ def test_stage_group_and_final_ops_trace(monkeypatch, k31):
         k, "mesh_ring_tables", lambda mesh, token_ranks=None: k.stage_ring_tables(cores)
     )
     monkeypatch.setattr(
-        k, "make_mixture_norm_sp", lambda mesh, **_: lambda prefix, *_: prefix
+        k,
+        "make_mixture_norm_sp",
+        lambda mesh, inverses=None, **_: (
+            (lambda prefix, *_: (prefix, prefix))
+            if inverses == "write"
+            else (lambda prefix, *_: prefix)
+        ),
     )
     monkeypatch.setattr(
         prefill_stage,
@@ -438,7 +444,7 @@ def test_stage_group_and_final_ops_trace(monkeypatch, k31):
     monkeypatch.setattr(
         prefill_stage,
         "_stage_moe",
-        lambda *_: lambda x, *_: (x, jnp.zeros((n,), jnp.int32)),
+        lambda *_: lambda x, *_, into=None: (x, jnp.zeros((n,), jnp.int32)),
     )
     monkeypatch.setattr(
         k,
