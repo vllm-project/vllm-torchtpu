@@ -718,6 +718,27 @@ def attend_scratch(g: AttendGeom) -> list:
     ]
 
 
+def _page_copies(num_cols, req, dst, pages_ref, cache_ref, kv_hbm, buf, sem):
+    """(condition, copy) pairs fetching request ``req``'s window pages into slot ``dst`` (none for a request with
+    no cached tokens)."""
+    live = cache_ref[req] > 0
+    return [
+        (live, pltpu.make_async_copy(kv_hbm.at[pages_ref[req * num_cols + c]], buf.at[dst, c], sem.at[dst]))
+        for c in range(num_cols)
+    ]
+
+
+def start_first_pages(g: AttendGeom, num_reqs: int, scalars, kv_hbm, scratch):
+    """Start the page copies `attend_body`'s r == 0 step would start (requests 0 .. nbuf - 2), ahead of an
+    `attend_in_parent(..., pages_started=True)` on the same scratch, whose slots and page semaphores must be idle
+    (no attention in flight on them)."""
+    pages_ref, _, cache_ref = scalars[:3]
+    buf, sem = scratch[0], scratch[3]
+    for req in range(min(g.nbuf - 1, num_reqs)):
+        for todo, cp in _page_copies(g.num_cols, req, req, pages_ref, cache_ref, kv_hbm, buf, sem):
+            pl.when(todo)(cp.start)
+
+
 def attend_body(
     g: AttendGeom,
     r,
@@ -737,13 +758,16 @@ def attend_body(
     sem,
     q_sem,
     o_sem,
+    *,
+    pages_started=False,
 ):
     """`attend_pages`' kernel for request ``r`` of ``num_programs`` (the served grid passes pl.program_id(0) /
     pl.num_programs(0); a parent `attend_in_parent`'s loop index and the static request count). Scalar refs
     (SMEM int32): pages / blocks [R * L], cache_lens / q_lens / q_starts [R] (`window_scalars`). q_hbm [T, H, D]
     and o_hbm [T, H, D] are DMA'd by row range (HBM or VMEM), kv_hbm the paged cache (HBM); lse_ref [1, 1, Q * H]
     f32, request r's row. Requests must run in order r = 0 .. num_programs - 1 (the prefetch pipeline and the
-    output write-back span requests). No collectives, no barrier."""
+    output write-back span requests). No collectives, no barrier. ``pages_started``: the first requests' page copies
+    were already started by `start_first_pages` (r == 0 starts only their query rows)."""
     num_cols, q_block, num_heads, head_dim = g.num_cols, g.q_block, g.num_heads, g.head_dim
     page_size, words, width, halves = g.page_size, g.words, g.width, g.halves
     head_ranks, sliding_window, opt = g.head_ranks, g.sliding_window, g.opt
@@ -770,18 +794,7 @@ def attend_body(
         pages and query rows."""
         # A request with no cached tokens (a draft's padding rows) has
         # nothing to fetch or attend.
-        live = cache_ref[req] > 0
-        pages = [
-            (
-                live,
-                pltpu.make_async_copy(
-                    kv_hbm.at[pages_ref[req * num_cols + c]],
-                    buf.at[dst, c],
-                    sem.at[dst],
-                ),
-            )
-            for c in range(num_cols)
-        ]
+        pages = _page_copies(num_cols, req, dst, pages_ref, cache_ref, kv_hbm, buf, sem)
         # A full block is one copy; a shorter request copies its rows one
         # by one (rows past its tokens stay stale and are masked).
         full = qlen_ref[req] == q_block
@@ -815,13 +828,17 @@ def attend_body(
             else:
                 pl.when(todo)(op)
 
+    def first(req):
+        pairs = copies(req, req)
+        return pairs[num_cols:] if pages_started else pairs
+
     @pl.when(r == 0)
     def _():
-        run(copies(0, 0), "start")
+        run(first(0), "start")
         for ahead in range(1, nbuf - 1):
             @pl.when(ahead < num_programs)
             def _():
-                run(copies(ahead, ahead), "start")
+                run(first(ahead), "start")
 
     @pl.when(r + nbuf - 1 < num_programs)
     def _():
@@ -1003,16 +1020,20 @@ def attend_in_parent(
     o_ref,
     lse_ref,
     scratch=None,
+    pages_started=False,
 ):
     """`attend_pages` (all ``num_reqs`` requests, in order) inside a parent kernel: ``scalars`` = the 5 SMEM int32
     refs of `window_scalars` (pages, blocks, cache_lens, q_lens, q_starts), shareable by every layer of a step;
     q_ref / o_ref [T, H, D] (VMEM or HBM; rows no request owns are left as they are), kv_hbm the paged cache
     (HBM / pl.ANY), lse_ref f32 [R, 1, Q * H] (the served ``native_lse`` layout). ``scratch``: the refs of
-    `attend_scratch(g)`, or None to allocate them with pl.run_scoped. Same bits as the served call."""
+    `attend_scratch(g)`, or None to allocate them with pl.run_scoped. Same bits as the served call.
+    ``pages_started``: `start_first_pages` already ran on ``scratch`` for this ``kv_hbm``."""
+    assert scratch is not None or not pages_started
 
     def run(*scr):
         def step(r, carry):
-            attend_body(g, r, num_reqs, *scalars, q_ref, kv_hbm, o_ref, lse_ref.at[pl.ds(r, 1)], *scr)
+            attend_body(g, r, num_reqs, *scalars, q_ref, kv_hbm, o_ref, lse_ref.at[pl.ds(r, 1)], *scr,
+                        pages_started=pages_started)
             return carry
 
         jax.lax.fori_loop(0, num_reqs, step, 0)

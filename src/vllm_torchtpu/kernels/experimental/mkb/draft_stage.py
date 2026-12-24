@@ -614,7 +614,7 @@ def _rope_vals(x, c, s, rd):
 
 
 def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts, *refs, layers, t, hq, d, rd, eps,
-               swiglu, arp, hier, ag, mparts, plan, total, nreq, emb_reduced, ctx=None):
+               swiglu, arp, hier, ag, mparts, plan, total, nreq, emb_reduced, ctx=None, early_pages=False):
     from vllm_torchtpu.kernels.collectives import pair_lse_merge as plm
     from vllm_torchtpu.kernels.experimental.mkb import dense_stage, layer as mkl, stage
     from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
@@ -635,12 +635,14 @@ def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts
     if ctx is not None:
         ctx_scr, rest = rest[:10], rest[10:]
     att_scr, mg_scr = rest[:6], rest[6:]
+    scal = (pages, blocks, clens, qlens, qstarts)
+    if early_pages:     # layer 0's first attention pages, ahead of the weight ring
+        cda.start_first_pages(ag, nreq, scal, caches[0], att_scr)
     st = _Stream(wt, buf, sems, total)
     st.prime()
     lead = (rank_ref, tab_ref) if hier else (rank_ref,)
     me = rank_ref[0]
     tl = dict(plan)
-    scal = (pages, blocks, clens, qlens, qstarts)
 
     def ar(src, dst):
         stage.run(arp.kern, [src], [dst], arp.scratch, lead=lead)
@@ -670,7 +672,10 @@ def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts
         pair_gather(me, q_v, qall_v, pg_bar, pg_send, pg_recv, pg_loc, heads=hq)
         if waits[i] is not None:
             waits[i]()          # this layer's context K/V is in the cache
-        cda.attend_in_parent(ag, nreq, scal, qall_v, caches[i], att_v, lse_v, scratch=att_scr)
+        cda.attend_in_parent(ag, nreq, scal, qall_v, caches[i], att_v, lse_v, scratch=att_scr,
+                             pages_started=early_pages)
+        if early_pages and i + 1 < layers:      # the next layer's first pages, under this layer's tail
+            cda.start_first_pages(ag, nreq, scal, caches[i + 1], att_scr)
         with mkl.barrier(plm, mg_bar):
             mparts.kern(meta_ref, att_v, lse_v, q_v, k_v, v_v, o_v, *mg_scr)
         for hh in range(hq):
@@ -692,7 +697,7 @@ def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts
 def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd, emb, cos2, sin2, nw_in, nw_post,
               qn, kn, wt, caches, meta, scalars, num_cols, window, sm_scale, rank, tab, depth=6, block=7,
               emb_reduced=False, attend_opt=frozenset({"pagemask", "pf3"}), dcp=2, head_ranks=2, k_scale=None,
-              v_scale=None, ctx=None):
+              v_scale=None, ctx=None, early_pages=None):
     """v2 per rank: the draft layers + lm_head in one call. emb [rows, h] (pre-AR), cos2 / sin2 [t, d] f32,
     nw_in [layers + 1, h] f32 (last = final norm), nw_post [layers, h], qn / kn [layers, d], wt [tiles, SLOT_K,
     SLOT_N], caches: layers paged e4m3 caches, meta i32 [2] (peer, dcp rank), scalars: window_scalars' 5 arrays.
@@ -702,7 +707,10 @@ def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd,
     ccos / csin [tc, d] f32 (context positions), runs = (num_runs [1], page, lo, hi, tok0) of the context tokens'
     cache slots (cda.write_kv's layout + token_runs)). wt then starts with ctx_plan's tiles (fc K blocks, wkv); the
     caches are written through (plain HBM-pinned operands, no input_output_aliases next to remote DMA: an aliased
-    operand of this collective call gets an XLA copy in and out, 2 x 640 MiB per step; mkb c32_layer.hbm_caches)."""
+    operand of this collective call gets an XLA copy in and out, 2 x 640 MiB per step; mkb c32_layer.hbm_caches).
+
+    early_pages (default: on without ctx): each layer's first attention page copies start as soon as the previous
+    layer's attention has released its buffers (layer 0's at entry), not after its q gather. Same bits."""
     from vllm_torchtpu.kernels.collectives import pair_lse_merge as plm
     from vllm_torchtpu.kernels.experimental.mkb import dense_stage
     from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
@@ -719,6 +727,10 @@ def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd,
         longest = min(ps, tc)
         cfg = dict(n=n, kb=kfc // SLOT_K, pieces=tuple(1 << b for b in reversed(range(longest.bit_length()))),
                    k_scale=k_scale, v_scale=v_scale)
+    if early_pages is None:
+        early_pages = ctx is None
+    # early pages would be fetched before the layer's context K/V write lands
+    assert ctx is None or not early_pages
     total = sum(len(x) for _, x in plan)
     assert wt.shape == (total, SLOT_K, SLOT_N), (wt.shape, total)
     nreq = scalars[2].shape[0]          # cache_lens [R]: the padded request count of the bucket
@@ -762,7 +774,7 @@ def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd,
         functools.partial(_full_body, layers=layers, t=t, hq=hq, d=d, rd=rd, eps=float(eps), swiglu=tuple(swiglu),
                           arp=arp, hier=ar_mode != "flat", ag=ag, mparts=mparts,
                           plan=tuple((nm, tuple(tuple(c) for c in x)) for nm, x in plan), total=total, nreq=nreq,
-                          emb_reduced=bool(emb_reduced), ctx=cfg),
+                          emb_reduced=bool(emb_reduced), ctx=cfg, early_pages=early_pages),
         out_shape=jax.ShapeDtypeStruct((rows, vs), BF16),
         grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=len(sc), grid=(1,), in_specs=specs,
                                                out_specs=vm, scratch_shapes=scratch),

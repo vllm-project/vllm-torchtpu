@@ -170,9 +170,10 @@ def _attend_case(dcp, ctx, t, seed=0):
     return q, cache, jnp.asarray(total), tables, cu_q, head_ranks
 
 
-def _parent_attend(q, cache, scalars, num_cols, *, kw, provide_scratch, q_in_vmem):
+def _parent_attend(q, cache, scalars, num_cols, *, kw, provide_scratch, q_in_vmem, early=False):
     """A minimal gridless parent pallas_call: the 5 scalar operands as scalar prefetch, q in VMEM (or HBM), the
-    cache in HBM, out / lse in VMEM; attend_in_parent over every request."""
+    cache in HBM, out / lse in VMEM; attend_in_parent over every request (early: its first pages started ahead by
+    start_first_pages)."""
     num_reqs = scalars[2].shape[0]
     g = cda.attend_geom(
         q.shape, q.dtype, cache.shape, cache.dtype, num_cols,
@@ -183,9 +184,12 @@ def _parent_attend(q, cache, scalars, num_cols, *, kw, provide_scratch, q_in_vme
     scr = cda.attend_scratch(g)
 
     def parent(p_ref, b_ref, c_ref, ql_ref, qs_ref, q_ref, kv_hbm, o_ref, lse_ref, *s):
+        scalars_ = (p_ref, b_ref, c_ref, ql_ref, qs_ref)
+        if early:
+            cda.start_first_pages(g, num_reqs, scalars_, kv_hbm, s)
         o_ref[...] = jnp.zeros(o_ref.shape, o_ref.dtype)
-        cda.attend_in_parent(g, num_reqs, (p_ref, b_ref, c_ref, ql_ref, qs_ref), q_ref, kv_hbm, o_ref,
-                             lse_ref, scratch=s if provide_scratch else None)
+        cda.attend_in_parent(g, num_reqs, scalars_, q_ref, kv_hbm, o_ref, lse_ref,
+                             scratch=s if provide_scratch else None, pages_started=early)
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -207,10 +211,12 @@ def _parent_attend(q, cache, scalars, num_cols, *, kw, provide_scratch, q_in_vme
     )(*scalars, q, cache)
 
 
-@pytest.mark.parametrize("provide_scratch,q_in_vmem", [(True, True), (False, True), (True, False)])
+@pytest.mark.parametrize("provide_scratch,q_in_vmem,early",
+                         [(True, True, False), (False, True, False), (True, False, False), (True, True, True),
+                          (True, False, True)])
 @pytest.mark.parametrize("ctx", [[1500], [1500, 0], [5, 4100, 700], [127, 1500, 0, 4100]])
 @pytest.mark.parametrize("window", [1024, 4096])
-def test_attend_in_parent_bitwise(provide_scratch, q_in_vmem, ctx, window):
+def test_attend_in_parent_bitwise(provide_scratch, q_in_vmem, early, ctx, window):
     dcp = 2
     t = 8 * len(ctx)  # served: T = 8 R, rows past 7 R are padding
     q, cache, seq_lens, tables, cu_q, head_ranks = _attend_case(dcp, ctx, t, seed=len(ctx))
@@ -225,7 +231,7 @@ def test_attend_in_parent_bitwise(provide_scratch, q_in_vmem, ctx, window):
             seq_lens, tables, cu_q, max_query_len=Q_BLOCK, sliding_window=window,
             page_size=cache.shape[1], dcp=dcp, head_ranks=head_ranks, rank=jnp.int32(rank))
         got_o, got_l = _parent_attend(q, cache, scalars, num_cols, kw=kw, provide_scratch=provide_scratch,
-                                      q_in_vmem=q_in_vmem)
+                                      q_in_vmem=q_in_vmem, early=early)
         assert got_l.shape == want_l.shape and got_o.shape == want_o.shape
         np.testing.assert_array_equal(_bits(got_l), _bits(want_l))
         np.testing.assert_array_equal(_bits(got_o[:live]), _bits(want_o[:live]))
